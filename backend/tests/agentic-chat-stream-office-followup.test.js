@@ -127,6 +127,64 @@ const RUNNER_OK = {
   stoppedReason: 'agent_runner',
 };
 
+test('retrying a single Word cover edit uses the verified editor even when the runner or brief misclassifies the turn', async () => {
+  const { fresh, spies, restore } = loadStream({
+    runner: { shouldRunAgentRunner: () => true },
+    editor: {
+      tryGenerateSourcePreservingDocumentEdit: async (args) => {
+        assert.deepEqual(args.fileIds, ['word1']);
+        return { content: 'Quité la portada.', artifact: {
+          id: 'ab123456', filename: 'Copia.docx', format: 'docx', validation: { passed: true },
+          downloadUrl: '/api/agent/artifact/ab123456',
+        } };
+      },
+    },
+  });
+  const openai = finalizingClient();
+  try {
+    for (const userQuery of ['quitale la portada la primera pagina y dame el docuemto',
+      'Quítale la portada y dame el documento', 'Retira la primera página']) {
+      const { res, chunks } = fakeRes();
+      const result = await fresh.runAgenticChat({
+        openai, model: 'chosen', userQuery, history: [], res,
+        requestBrief: { target: { kind: 'previous_answer' }, action: 'edit' },
+        toolContext: { userId: 'u1', chatId: 'c1', fileIds: ['word1'], prisma: {},
+          fileMetadata: [{ id: 'word1', name: 'Tesis.docx' }] },
+      });
+      assert.equal(result.stoppedReason, 'source_preserving_document_edit');
+      assert.equal(result.artifacts[0].filename, 'Copia.docx');
+      assert.match(chunks.join(''), /file_artifact/);
+    }
+    assert.equal(spies.editorCalls, 3);
+    assert.equal(spies.runnerCalls.length, 0);
+    assert.equal(openai.calls.length, 0);
+  } finally {
+    restore();
+  }
+});
+
+test('a blocked or unsuccessful Word cover retry cannot fall through to a text answer or fabricated file', async () => {
+  const { fresh, spies, restore } = loadStream({ runner: { shouldRunAgentRunner: () => true } });
+  const openai = finalizingClient();
+  try {
+    for (const permission of ['read', 'protected', 'default']) {
+      const { res, chunks } = fakeRes();
+      const result = await fresh.runAgenticChat({
+        openai, model: 'chosen', userQuery: 'Quita la portada y dame el documento', history: [], res,
+        toolContext: { userId: 'u1', chatId: 'c1', fileIds: ['word1'], prisma: {}, permission,
+          fileMetadata: [{ id: 'word1', name: 'Tesis.docx' }] },
+      });
+      assert.match(result.finalAnswer, permission === 'default' ? /portada/ : /permisos/i);
+      assert.doesNotMatch(chunks.join(''), /file_artifact/);
+    }
+    assert.equal(spies.editorCalls, 1);
+    assert.equal(spies.runnerCalls.length, 0);
+    assert.equal(openai.calls.length, 0);
+  } finally {
+    restore();
+  }
+});
+
 test('incident: the design follow-up with no upload is served by the AgentRunner, never the quick editor', async () => {
   const { fresh, spies, restore } = loadStream({ runner: { executeAgentRunnerTurn: async () => RUNNER_OK } });
   const openai = finalizingClient();

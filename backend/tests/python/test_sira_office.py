@@ -638,8 +638,13 @@ class TestVerify(Base):
                         body.remove(block)
                     data = etree.tostring(doc, encoding="utf-8", xml_declaration=True)
                 out.writestr(entry, data)
-        result = so.verify(self.long_docx, dst, self.out("cover"), dpi=60, max_detail_pages=1,
-                           expect={"removed_cover_page": True, "allowed_parts": ["word/document.xml"]})
+        with patch.object(so, "_raster", wraps=so._raster) as raster:
+            result = so.verify(self.long_docx, dst, self.out("cover"), dpi=60, max_detail_pages=1,
+                               expect={"removed_cover_page": True, "allowed_parts": ["word/document.xml"]})
+        # All shifted text pages are already candidates for comparison.
+        # Do not draw both complete documents just to discard the scans.
+        self.assertFalse(any(c.args[2] == 36 and c.args[3] for c in raster.call_args_list))
+        self.assertEqual([c.args[3] for c in raster.call_args_list if c.args[2] == 60], [[1], [1]])
         self.assertTrue(result["ok"], result["summary"])
         self.assertIn("una página menos", result["summary"])
         self.assertIn("sin detalle", result["summary"])

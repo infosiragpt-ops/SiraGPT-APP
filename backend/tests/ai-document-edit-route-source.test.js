@@ -17,6 +17,42 @@ const start = source.indexOf("  '/document-edit',");
 const end = source.indexOf("router.post('/stop-stream'", start);
 const route = source.slice(start, end);
 
+test('generate skips passage search and professional analysis only for one explicit owned Word cover operation', async () => {
+  const section = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
+  const blocks = [
+    section('function resolveFileId(', 'function isImageMime('),
+    section('const directWordCover =', '// ── Parallel enrichment'),
+    section('let operationalRagContext =', '// Attribution-driven RAG'),
+    section('let documentEnrichment =', 'let universalTaskContract ='),
+  ].join('\n');
+  const command = 'quitale la portada la primera pagina y dame el docuemto';
+  const word = { id: 'original', originalName: 'Tesis.docx' };
+  async function callsFor({ prompt = command, files = [word.id], processedFiles = [word], ...body } = {}) {
+    const calls = [];
+    await vm.runInNewContext('(async () => {\n' + blocks + '\n})()', {
+      req: { body: { files, ...body } }, prisma: {}, isAuth: true, userId: 'owner', canPersist: false,
+      verifiedCodingWorkspace: null, __publicWebReadonly: false, customGpt: null, project: null,
+      actualModel: 'chosen', actualProvider: 'chosen-provider', isSiraMiniAlias: () => false,
+      prompt, processedFiles, langResolution: null, __pr3CorefResult: null, process: { env: {} },
+      require: (name) => name === '../services/agentic-chat-stream' ? { isEnabled: () => true }
+        : require('../src/services/docx-engine/cover-request'),
+      turnProgress: { begin: () => null }, turnProgressLib: { ragProgressSink: () => ({}) },
+      rag: { getOpenAI: () => null }, operationalRag: { retrievalQueryFor: () => prompt,
+        buildRuntimeContext: async () => { calls.push('retrieval'); } },
+      documentAnalysisQuality: { buildPromptBlock: () => '' }, isImageFileRecord: () => false,
+      documentProfessionalAnalyzer: { buildEnrichedFileContext: async () => { calls.push('analysis'); } },
+      ENRICHMENT_BLOCK_ORDER: [], generateLog: { warnError: (_, err) => { throw err; } },
+    });
+    return calls;
+  }
+  assert.deepEqual(await callsFor(), []);
+  for (const input of [{ prompt: 'Resume la tesis' }, { prompt: 'Quita la portada y traduce el texto' },
+    { files: ['foreign'] }, { files: ['original', 'other'] }, { chip: 'image' }, { disableAgentic: true },
+    { processedFiles: [{ ...word, originalName: 'Tesis.pdf' }] }]) {
+    assert.deepEqual(await callsFor(input), ['retrieval', 'analysis']);
+  }
+});
+
 test('document-edit shares the /generate auth, scope and org guards', () => {
   assert.ok(start > 0 && end > start);
   assert.match(route, /authenticateToken,\s*requireScope\('ai:generate'\),\s*enforceOrgQuotaSafe,\s*enforceOrgRateLimitSafe,\s*enforceOrgBudgetSafe,/);
@@ -47,7 +83,7 @@ test('only the explicit Stop aborts; edits use the persistence-confirmed deliver
 // Execute the real route rather than duplicating its admission/metering logic.
 // Storage and the external editor are boundaries; HTTP, validation, quota and
 // delivery are the production implementations.
-async function editorHttpFixture(t, mode = 'success', user = {}) {
+async function editorHttpFixture(t, mode = 'success', user = {}, request = {}) {
   const saves = [];
   let editorCalls = 0;
   let clientCalls = 0;
@@ -76,16 +112,18 @@ async function editorHttpFixture(t, mode = 'success', user = {}) {
     isSiraMiniAlias: () => false,
     resolveGenerateProvider: (provider) => provider,
     resolveCustomConnectionForTurn: async () => ({ isCustom: false }),
-    providerConnectionReady: () => true,
+    providerConnectionReady: () => mode !== 'offline',
+    unconfiguredModelMessage: async () => 'Modelo no disponible.',
     modelRouter: { getModel: () => null },
     tryConsumePlanQuota,
     createProviderClientForRequest: () => { clientCalls++; return { client: {} }; },
     streamControllers: controllers,
-    loadUserFile: async (id, userId) => ({ id, userId, name: 'original.docx' }),
+    loadUserFile: async (id, userId) => id === 'foreign' ? null : { id, userId, name: id === 'pdf' ? 'otro.pdf' : 'original.docx' },
     saveChatAndTrackUsage: async (...args) => { saves.push(args); return { assistantMessage: { id: 'saved-assistant' } }; },
     pickedModelLabelForTurn: async () => 'Modelo elegido',
     isAbortError: (error) => error?.name === 'AbortError',
     require: (name) => {
+      if (name === '../services/docx-engine/cover-request') return require('../src/services/docx-engine/cover-request');
       if (name === '../services/agentic-chat-stream') return { resolveToolCallMode: () => 'native' };
       if (name === '../services/agent-runner/activity-trace') throw new Error('optional collector unavailable in fixture');
       if (name === '../services/document-editor/deliver-edit') return { deliverDocumentEdit };
@@ -123,12 +161,35 @@ async function editorHttpFixture(t, mode = 'success', user = {}) {
   t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
   const response = await fetch(`http://127.0.0.1:${server.address().port}/api/ai/document-edit`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ prompt: 'Corrige el título.', model: 'chosen', provider: 'chosen-provider', chatId: 'chat-1', fileIds: ['original'], streamId: 'stream-1' }),
+    body: JSON.stringify({ prompt: 'Corrige el título.', model: 'chosen', provider: 'chosen-provider', chatId: 'chat-1', fileIds: ['original'], streamId: 'stream-1', ...request }),
   });
   const text = await response.text();
   const frames = text.split('\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6)));
   return { response, text, frames, saves, editorCalls, clientCalls, controllers };
 }
+
+test('one owned DOCX cover edit needs no chat provider and still enforces permissions, ownership and quota', async (t) => {
+  const prompt = 'quitale la portada la primera pagina y dame el docuemto';
+  const ok = await editorHttpFixture(t, 'offline', {}, { prompt });
+  assert.equal(ok.response.status, 200);
+  assert.equal(ok.frames.at(-1).ok, true);
+  assert.equal(ok.clientCalls, 0);
+  assert.equal(ok.editorCalls, 1);
+  assert.equal(ok.saves[0][5], 'chosen');
+  assert.equal(ok.saves[0][14].skipUsageMetering, false);
+  for (const [overrides, status] of [
+    [{ permission: 'protected' }, 403], [{ chatId: 'wrong' }, 404],
+    [{ fileIds: ['foreign'] }, 503], [{ fileIds: ['pdf'] }, 503], [{ fileIds: ['original', 'foreign'] }, 503],
+    [{ prompt: 'Quítale la portada y cambia el título' }, 503],
+  ]) {
+    const blocked = await editorHttpFixture(t, 'offline', {}, { prompt, ...overrides });
+    assert.equal(blocked.response.status, status);
+    assert.equal(blocked.editorCalls, 0);
+  }
+  const quota = await editorHttpFixture(t, 'offline', { apiUsage: 10000, monthlyLimit: 10000 }, { prompt });
+  assert.equal(quota.response.status, 429);
+  assert.equal(quota.editorCalls, 0);
+});
 
 for (const mode of ['provider-error', 'cancelled', 'timeout', 'failed-result']) {
   test(`document-edit ${mode} persists the notice without charging successful-use quota`, async (t) => {

@@ -3609,10 +3609,18 @@ def verify(before: Optional[str], after: str, outdir: str, dpi: int = 110, expec
         text_before = _pdf_pages_text(before_pdf)
         common = min(na, nb)
         if max(na, nb) > scan_threshold_pages:
-            sb = _raster(before_pdf, os.path.join(before_dir, "scan"), 36, list(range(1, common + 1)))
-            sa = _raster(after_pdf, os.path.join(after_dir, "scan"), 36, list(range(1, common + 1)))
+            # Una portada eliminada desplaza el texto de casi todas las páginas.
+            # El barrido de píxeles solo decide los casos restantes. Un intervalo
+            # evita lanzar un proceso por página si los cambios se alternan.
+            text_changed = {n for n in range(1, common + 1)
+                            if n <= len(text_before) and n <= len(text_after)
+                            and _norm_ws(text_before[n - 1]) != _norm_ws(text_after[n - 1])}
+            remaining = [n for n in range(1, common + 1) if n not in text_changed]
+            scan = list(range(remaining[0], remaining[-1] + 1)) if remaining else []
+            sb = _raster(before_pdf, os.path.join(before_dir, "scan"), 36, scan)
+            sa = _raster(after_pdf, os.path.join(after_dir, "scan"), 36, scan)
             cand = [n for n in range(1, common + 1)
-                    if (n <= len(text_before) and n <= len(text_after) and _norm_ws(text_before[n - 1]) != _norm_ws(text_after[n - 1]))
+                    if n in text_changed
                     or page_diff(sb[n], sa[n], 36, threshold=16, classify=False)["changed"]]
             scanned = True
         else:

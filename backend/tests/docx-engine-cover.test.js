@@ -11,6 +11,7 @@ const { coverRequest } = require('../src/services/docx-engine/cover-edit');
 
 const YEAR = 'en el word puedes quitarle el año en la portada?';
 const COVER = 'quitale la portada a este documento';
+const RETURN_WORD = 'quitale la portada la primera pagina y dame el docuemto';
 const PART = 'word/document.xml';
 const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
 const p = (text) => '<w:p><w:r><w:t>' + text + '</w:t></w:r></w:p>';
@@ -63,13 +64,35 @@ test('only an unambiguous request uses the scoped Word operation', async () => {
   assert.doesNotMatch(empty.message, /Necesito un dato más/);
 });
 
+test('the first page and a request for the edited copy are a single action, never a second deletion', async () => {
+  for (const prompt of [
+    RETURN_WORD,
+    'Quítale la portada, la primera página y dame el documento',
+    'Elimina la carátula de la primera página y devuélveme el Word, por favor.',
+    'Borra la primera página del documento y entrégame el archivo editado',
+    'Quita la primera página',
+  ]) assert.equal(coverRequest(prompt), 'cover', prompt);
+  assert.equal(coverRequest('Quita el año de la portada y dame el Word'), 'year');
+  for (const prompt of [
+    'No quites la primera página', 'Explica cómo quitar la portada', 'quita la portada y la primera página',
+    'quita la primera página del capítulo 2', 'borra la portada y dame el documento en PDF',
+    'quita la portada y dame el documento y un resumen', 'quita solo el título de la primera página',
+    'quita la portada y dame el documento original', 'quita la primera y la segunda página',
+    'quita el año de la primera página', 'borra la carátula de la segunda página',
+  ]) assert.equal(coverRequest(prompt), null, prompt);
+  const original = fixture(start + date + page + body.repeat(420));
+  const result = await edit(original, RETURN_WORD, { client: undefined, render: thesisRenderer(original, COVER, introText.repeat(420)) });
+  assert.equal(result.ok, true, result.message);
+  assert.equal(xml(result.buffer), xml(fixture(body.repeat(420))));
+});
+
 test('real thesis opens after each request and retains all XML from the introduction onward', async () => {
   const original = require('node:fs').readFileSync(require('node:path').join(__dirname, 'fixtures/office/tesis_demo.docx'));
   const read = (bytes) => createDocxSession(bytes).model(PART);
   const source = read(original);
   const intro = source.paragraphs.find((item) => item.text.includes('INTRODUCCIÓN'));
   const suffix = source.xml.slice(intro.node.start);
-  for (const instruction of [YEAR, COVER]) {
+  for (const instruction of [YEAR, COVER, RETURN_WORD]) {
     const result = await editWordDocument({ buffer: original, instruction, client: emptyClient() });
     if (!await require('../src/services/docx-engine/soffice').sofficeAvailable()) {
       assert.equal(result.ok, false);
@@ -80,12 +103,12 @@ test('real thesis opens after each request and retains all XML from the introduc
     assert.equal(result.ok, true, result.message);
     const output = read(result.buffer);
     assert.ok(output.xml.endsWith(suffix));
-    if (instruction === COVER) assert.equal(output.paragraphs[0].text, intro.text);
+    if (instruction !== YEAR) assert.equal(output.paragraphs[0].text, intro.text);
     else assert.deepEqual(output.paragraphs.slice(0, 9).map((item) => item.text),
       source.paragraphs.slice(0, 9).map((item) => item.text.replace('Lima, 2024', 'Lima')));
     const { rendered, pagesAfter, pagesBefore } = result.verification.report;
     assert.equal(rendered, true);
-    assert.equal(pagesAfter, pagesBefore - Number(instruction === COVER));
+    assert.equal(pagesAfter, pagesBefore - Number(instruction !== YEAR));
   }
 });
 
@@ -144,6 +167,20 @@ test('no unbounded deletion, lone body year, ambiguous years, protected content 
     assert.equal(result.buffer, undefined);
     assert.match(result.message, /portada|carátula/i);
     assert.doesNotMatch(result.message, /Necesito un dato más/);
+  }
+});
+
+test('an inline logo surrounded by page-one text belongs to the cover, a boundary or floating logo is ambiguous', async () => {
+  const logo = '<w:p xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:r><w:drawing><wp:inline/></w:drawing></w:r></w:p>';
+  const original = fixture(start + logo + date + body);
+  const edited = await edit(original, RETURN_WORD, { render: thesisRenderer(original, COVER) });
+  assert.equal(edited.ok, true, edited.message);
+  assert.equal(xml(edited.buffer), xml(fixture(body)));
+  for (const ambiguous of [start + date + logo, start + logo.replace('wp:inline', 'wp:anchor') + date]) {
+    const source = fixture(ambiguous + body);
+    const blocked = await edit(source, RETURN_WORD, { render: thesisRenderer(source, COVER) });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.buffer, undefined);
   }
 });
 
@@ -208,14 +245,14 @@ test('chat delivers a verified downloadable Word for a fresh upload and for a fo
     message: { findMany: async () => [{ role: 'ASSISTANT', content: 'Resumen en dos párrafos.' },
       { role: 'USER', content: 'Resume', files: [{ id: upload.id, filename: upload.originalName }] }] },
   };
-  for (const [fileIds, instruction] of [[[upload.id], COVER], [[], YEAR]]) {
+  for (const [fileIds, instruction] of [[[upload.id], COVER], [[], YEAR], [[upload.id], RETURN_WORD]]) {
     const saved = [];
     const deps = {
       env: { NODE_ENV: 'test' }, artifactDir: require('node:os').tmpdir(),
       extractFileIds: (files) => (files || []).map((f) => f.id),
       readSourceBuffer: async () => ({ buffer: original, cleanup: async () => {} }),
       docxEngine: { docxEngineEnabled: () => true, editWordDocument: (args) => editWordDocument({
-        ...args, render: thesisRenderer(original, instruction),
+        ...args, render: thesisRenderer(original, instruction === YEAR ? YEAR : COVER),
       }) },
       saveArtifact: (input) => {
         saved.push(input);
@@ -223,7 +260,7 @@ test('chat delivers a verified downloadable Word for a fresh upload and for a fo
       },
     };
     const result = await runChatDocumentEdit({ prisma, userId: 'owner', chatId: 'chat', fileIds, instruction,
-      llm: { client: emptyClient(), model: 'selected' }, deps });
+      llm: { client: instruction === RETURN_WORD ? null : emptyClient(), model: 'selected' }, deps });
     assert.equal(result.ok, true, result.message);
     assert.equal(saved.length, 1);
     assert.equal(saved[0].ownerUserId, 'owner');

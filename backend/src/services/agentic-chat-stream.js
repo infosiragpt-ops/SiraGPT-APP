@@ -1546,6 +1546,19 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     const uploadedFileRefs = Array.isArray(toolContext.fileMetadata)
       ? toolContext.fileMetadata.filter((file) => file && file.name)
       : [];
+    // Regenerate carries the original upload. The brief can point to the
+    // previous error message and the generic runner can claim "dame el
+    // documento". An unambiguous cover command belongs to the Word editor.
+    const directWordCover = !codingWorkspace && Boolean(toolContext.prisma && toolContext.userId)
+      && preloopFileIds.length === 1
+      && require('./docx-engine/cover-request').isSingleWordCoverEdit(userQuery, toolContext.fileMetadata)
+      && String(toolContext.fileMetadata[0].id) === preloopFileIds[0];
+    if (directWordCover && (customGptCapabilities?.documents === false
+        || ['read', 'protected'].includes(toolContext.permission || toolContext.toolPermission || toolContext.composerPermission))) {
+      const answer = 'Los permisos actuales no permiten editar documentos. Revisa los permisos de edición.';
+      await writeSse(res, { replace: true, content: answer });
+      return finishSourcePreservingPreloop('source_preserving_document_edit_failed', answer);
+    }
     // Format of the artifact this follow-up edits (latest, or the one the
     // request names): 'pptx' / 'docx' / 'xlsx' route to the runner; an html
     // page, a script or an image stays with the chat loop.
@@ -1625,7 +1638,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         hasConversationArtifacts,
         getConversationArtifactFormat,
       } = require('./agent-runner');
-      if (toolContext.prisma && toolContext.userId && toolContext.chatId) {
+      if (!directWordCover && toolContext.prisma && toolContext.userId && toolContext.chatId) {
         try {
           prior = await hasConversationArtifacts(toolContext.prisma, {
             userId: toolContext.userId,
@@ -1645,7 +1658,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       const imageIds = new Set(uploadedFileRefs
         .filter((f) => f && isImageAttachment(f))
         .map((f) => String(f.id)));
-      const runnerClaim = !codingWorkspace && !briefTargetsPreviousAnswer && (shouldRunAgentRunner({
+      const runnerClaim = !directWordCover && !codingWorkspace && !briefTargetsPreviousAnswer && (shouldRunAgentRunner({
         files: uploadedFileRefs,
         fileIds: preloopFileIds.filter((id) => !imageIds.has(String(id))),
         hasPriorArtifacts: prior,
@@ -1702,10 +1715,10 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       && toolContext.prisma
       && toolContext.userId
       && customGptCapabilities?.documents !== false
-      && isDocumentEditRequest(userQuery)
+      && (directWordCover || isDocumentEditRequest(userQuery))
       // «agrega 2 ejemplos más a tu explicación»: an edit of the answer, not
       // of a file — the surgical editor must not claim it.
-      && !briefTargetsPreviousAnswer
+      && (directWordCover || !briefTargetsPreviousAnswer)
       // Never short-circuit "realiza una ppt de 30 slides de la tesis.pdf" into
       // source-preserving PDF annex editing — that must create a fresh .pptx.
       && !wantsNewDeckDeliverable
@@ -1716,7 +1729,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           isSourcePreservingEditRequest,
           tryGenerateSourcePreservingDocumentEdit,
         } = require('./source-preserving-document-edit');
-        if (isSourcePreservingEditRequest(userQuery, preloopFileIds)) {
+        if (directWordCover || isSourcePreservingEditRequest(userQuery, preloopFileIds)) {
           documentEditPreloopAttempted = true;
           try {
             const { createActivityTraceCollector, createArtifactThumbSaver } = require('./agent-runner/activity-trace');
@@ -1732,6 +1745,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
             userId: toolContext.userId,
             chatId: toolContext.chatId || null,
             fileIds: preloopFileIds,
+            requireWordCover: directWordCover,
             prompt: userQuery,
             displayPrompt: userQuery,
             signal,
@@ -1857,6 +1871,13 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           return finishSourcePreservingPreloop('source_preserving_document_edit_failed', answer, []);
         }
       }
+    }
+
+    if (directWordCover) {
+      const answer = 'No pude verificar la portada del Word. Conservé el original. Comprueba que la primera página esté separada del resto y vuelve a adjuntar el archivo.';
+      await writeSse(res, { replace: true, content: answer });
+      logDocRouting('source_preserving_edit', 'unverified_cover');
+      return finishSourcePreservingPreloop('source_preserving_document_edit_failed', answer);
     }
 
     // Follow-up edit of a GENERATED document (no upload in this turn) that
