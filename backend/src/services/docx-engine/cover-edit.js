@@ -5,25 +5,13 @@
 const X = require('./xml-scan');
 const { protectedReason } = require('./model');
 const { createDocxSession } = require('./session');
+const { coverRequest } = require('./cover-request');
 
 const PART = 'word/document.xml';
 const compact = (s) => String(s || '').normalize('NFC').replace(/[\s\u00ad]/gu, '');
 const BODY_HEADING = /^(?:(?:[ivxlcdm]+|\d+)[.)-]?\s+)?(?:introducci[oó]n|resumen|[ií]ndice|planteamiento del problema|cap[ií]tulo\s+(?:i|1))[.:]?$/iu;
 const noBoundary = 'No pude separar la portada del resto sin arriesgar el contenido. ¿Con qué título empieza la página que debo conservar?';
 const protectedCover = 'La portada contiene elementos protegidos o vinculados a otras páginas. Adjunta una copia editable sin esos vínculos para hacer el cambio.';
-
-// Match the whole request. A negation, quoted example, second edit or
-// directive about the study period still belongs to the selected editor.
-function coverRequest(instruction) {
-  const text = String(instruction || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
-    .replace(/[¿?¡!.,]+/g, ' ').replace(/\s+/g, ' ').trim()
-    .replace(/^(?:por favor )?(?:en (?:el|este|mi) (?:word|documento|archivo) )?(?:(?:me )?puedes |podrias )?/, '')
-    .replace(/ por favor$/, '')
-    .replace(/ (?:a este|de este|al|del|de mi|a mi) (?:documento|word|archivo)(?: de word)?$/, '');
-  const match = /^(?:quita|elimina|borra|retira)(?:r)?(?:le|me)? (?:solo |unicamente )?(?:(?:el )?ano (?:de |en ))?(?:la )?(?:caratula|portada)$/.exec(text);
-  if (!match) return null;
-  return /\bano\b/.test(text) ? 'year' : 'cover';
-}
 
 function explicitBoundary({ body, xml }) {
   for (const block of body.children) {
@@ -67,17 +55,24 @@ function renderedBoundary(model, pageTexts) {
   const first = compact(pageTexts[0]);
   const second = compact(pageTexts[1]);
   let prefix = '';
+  let pendingLogo = false;
   for (const p of model.paragraphs) {
     const text = compact(p.text);
     if (!text) {
-      // Text alone cannot place a floating object between these two pages.
-      if (p.hasObject && prefix) return null;
+      if (p.hasObject && prefix) {
+        // An inline logo flows with the text. Only include it when more
+        // confirmed first-page text follows it. An anchor may float away.
+        if (!X.descendants(p.node, 'wp:inline').length || X.descendants(p.node, 'wp:anchor').length
+          || X.descendants(p.node, 'w:pict').length || X.descendants(p.node, 'w:object').length) return null;
+        pendingLogo = true;
+      }
       continue;
     }
     if (prefix && first.includes(prefix) && p.node.parent === model.body && second.includes(text.slice(0, 64))
-      && !first.includes(prefix + text)) return { end: p.node.start };
+      && !first.includes(prefix + text)) return pendingLogo ? null : { end: p.node.start };
     prefix += text;
     if (prefix.length > first.length || !first.includes(prefix)) break;
+    pendingLogo = false;
   }
   return null;
 }

@@ -4332,6 +4332,19 @@ router.post(
         extraBlocks: __publicWebReadonly ? [] : __pr3ExtraBlocks,
       });
 
+      // Regenerate re-enters /generate. For an explicit, owned Word upload
+      // the editor reads the original bytes and verifies the page boundary.
+      // Retrieval, long excerpts and chat compaction cannot help that edit.
+      const directWordCover = Boolean(isAuth && userId && !__publicWebReadonly && !verifiedCodingWorkspace
+        && req.body.disableAgentic !== true && customGpt?.capabilities?.documents !== false
+        && !(req.body.chip || req.body.modality || req.body.generationLane || req.body.lane)
+        && Array.isArray(req.body.files) && req.body.files.length === 1
+        && processedFiles.length === 1 && !isImageFileRecord(processedFiles[0])
+        && resolveFileId(req.body.files[0]) === processedFiles[0].id
+        && require('../services/docx-engine/cover-request').isSingleWordCoverEdit(prompt, processedFiles)
+        && !isSiraMiniAlias(actualModel) && !/^typesafe$/i.test(String(actualProvider || ''))
+        && require('../services/agentic-chat-stream').isEnabled());
+
       // ── Parallel enrichment: memory + cross-chat + RLHF exemplars ────────
       // All three reads are independent (same userId/prompt, no inter-deps).
       // Running them concurrently cuts ~2 additional DB/embedding round-trips.
@@ -4340,7 +4353,7 @@ router.post(
       let crossChatBlock = '';
       let crossChatTurnsForAttribution = [];
       let feedbackBlock = '';
-      if (userId && !__publicWebReadonly) {
+      if (userId && !__publicWebReadonly && !directWordCover) {
         const _crossChatMod = (() => { try { return require('../services/cross-chat-retrieval'); } catch { return null; } })();
         const _crossChatEnabled = _crossChatMod && _crossChatMod.isEnabled && _crossChatMod.isEnabled();
         const _useSemanticEnrichment = chatLatencyPolicy.shouldUseSemanticEnrichment({
@@ -4510,7 +4523,7 @@ router.post(
       // shows «Buscando los pasajes relevantes».
       const __ragProgress = turnProgressLib.ragProgressSink(turnProgress);
       let __ragFailed = false;
-      if (userId && !__publicWebReadonly) {
+      if (userId && !__publicWebReadonly && !directWordCover) {
         try {
           operationalRagContext = await operationalRag.buildRuntimeContext({
             rag,
@@ -4853,7 +4866,7 @@ router.post(
       let documentEnrichment = null;
       let documentEnrichmentBlock = '';
       let documentAnalysisQualityBlock = '';
-      if (processedFiles.length > 0) {
+      if (processedFiles.length > 0 && !directWordCover) {
         documentAnalysisQualityBlock = documentAnalysisQuality.buildPromptBlock({
           prompt,
           files: processedFiles,
@@ -6174,7 +6187,9 @@ router.post(
       if (canPersist && !req._miniShortChitchat && historyMessages.length > 0) {
         let __compactHandle = null;
         try {
-          const __attachmentTokens = (Array.isArray(processedFiles) ? processedFiles : [])
+          // Keep normal history compaction. Only charge the prompt for
+          // attachments whose text is actually going into it.
+          const __attachmentTokens = (!directWordCover && Array.isArray(processedFiles) ? processedFiles : [])
             .reduce((acc, f) => acc + contextWindow.estimateTokens(String(f?.extractedText || '')), 0);
           const __compactionPlan = conversationCompactor.planCompaction({
             model: actualModel,
@@ -6422,7 +6437,7 @@ router.post(
       }
 
       let finalPrompt = prompt;
-      if (processedFiles.length > 0) {
+      if (processedFiles.length > 0 && !directWordCover) {
         const preserveVerbatimExtract = messageAttachments.isExactDocumentExtractionQuestion(prompt);
         const describeFileForText = (f) => {
           const displayPath = f.relativePath || f.name;
@@ -6955,7 +6970,7 @@ router.post(
       // one clarifying question, emit it as a normal assistant turn
       // and end the SSE stream. The user's next message naturally
       // becomes the disambiguating reply, no extra wiring required.
-      if (intentTriageDecision && intentTriageDecision.action === 'ask' && intentTriageDecision.question) {
+      if (!directWordCover && intentTriageDecision && intentTriageDecision.action === 'ask' && intentTriageDecision.question) {
         turnProgress.settleAll();
         turnProgress.note('clarify', 'Necesito una aclaración antes de seguir', { tool: 'plan' });
         const triageOptions = Array.isArray(intentTriageDecision.options)
@@ -7250,7 +7265,9 @@ router.post(
               // «agrega 2 ejemplos más a tu explicación»: the brief resolved
               // the target to the previous ANSWER — the edit verb must not
               // send the turn to the document editor.
-              if (documentEditRequested && (__requestBriefHints.editsPreviousAnswer || __requestBriefHints.editsInlineText)) {
+              if (directWordCover) {
+                documentEditRequested = true;
+              } else if (documentEditRequested && (__requestBriefHints.editsPreviousAnswer || __requestBriefHints.editsInlineText)) {
                 documentEditRequested = false;
                 generateLog.info('routing.request_brief_veto', { gate: 'document_edit', target: 'previous_answer' });
               }
@@ -7471,7 +7488,7 @@ router.post(
                 // rag_retrieve/docintel remain the fallback for the overflow.
                 let agenticAttachedDocuments = '';
                 try {
-                  const agenticDocs = (__chatGeneratedRefs.length ? [] : (processedFiles || []))
+                  const agenticDocs = (directWordCover || __chatGeneratedRefs.length ? [] : (processedFiles || []))
                     .filter((file) => file && !isImageMime(file.mimeType || file.type));
                   // NaN-only fallback: respect an explicit 0 (floors to the
                   // 8 KB/file minimum below) instead of `|| 120000` eating it.
@@ -10124,6 +10141,14 @@ router.post(
     const chat = await prisma.chat.findFirst({ where: { id: chatId, userId }, select: { id: true } }).catch(() => null);
     if (!chat) return res.status(404).json({ error: 'chat_not_found' });
 
+    // A single verified DOCX cover operation never calls a chat model. Use
+    // the owner's stored file, not a filename claimed by the request. The
+    // editor still resolves the latest owned version and validates the copy.
+    const { coverRequest, isSingleWordCoverEdit } = require('../services/docx-engine/cover-request');
+    const coverFiles = fileIds.length === 1 && coverRequest(prompt)
+      ? [await loadUserFile(fileIds[0], userId).catch(() => null)].filter(Boolean) : null;
+    const directCover = isSingleWordCoverEdit(prompt, coverFiles);
+
     // Same model resolution as /generate: honor the picker, then provider,
     // Custom connections, connection readiness and plan gating.
     let model = String(req.body.model || '').trim();
@@ -10137,19 +10162,19 @@ router.post(
     let actualProvider = resolveGenerateProvider(provider, model);
     let customConnection = null;
     try {
-      const custom = await resolveCustomConnectionForTurn({ provider, model, prisma });
-      if (custom.isCustom && !custom.connection) {
+      const custom = directCover ? null : await resolveCustomConnectionForTurn({ provider, model, prisma });
+      if (custom?.isCustom && !custom.connection) {
         return res.status(503).json({
           error: 'custom_connection_unavailable',
           message: 'El modelo local no tiene una conexión Custom activa. Configúrala en Admin → Conexiones.',
         });
       }
-      if (custom.connection) {
+      if (custom?.connection) {
         customConnection = custom.connection;
         actualProvider = 'Custom';
       }
     } catch (_) { /* same fail-open as /generate */ }
-    if (!customConnection && !providerConnectionReady(actualProvider)) {
+    if (!directCover && !customConnection && !providerConnectionReady(actualProvider)) {
       return res.status(503).json({
         error: 'provider_unavailable',
         message: await unconfiguredModelMessage({ model, provider: actualProvider }),
@@ -10172,18 +10197,20 @@ router.post(
     const quota = await tryConsumePlanQuota({ userId, prisma, user: req.user, hasAttachments: true });
     if (!quota.ok) return res.status(quota.status).json(quota.body);
 
-    let client;
-    try {
-      client = createProviderClientForRequest(actualProvider, req, { customConnection, model: actualModel }).client;
-    } catch (clientErr) {
-      const classified = classifyGenerateError(clientErr);
-      return res.status(503).json({ error: classified.code, message: classified.message });
-    }
+    let client = null;
     let toolCallMode = 'native';
-    try {
-      const mode = require('../services/agentic-chat-stream').resolveToolCallMode(actualProvider, actualModel);
-      if (mode === 'prompted') toolCallMode = 'prompted';
-    } catch (_) { /* native by default */ }
+    if (!directCover) {
+      try {
+        client = createProviderClientForRequest(actualProvider, req, { customConnection, model: actualModel }).client;
+      } catch (clientErr) {
+        const classified = classifyGenerateError(clientErr);
+        return res.status(503).json({ error: classified.code, message: classified.message });
+      }
+      try {
+        const mode = require('../services/agentic-chat-stream').resolveToolCallMode(actualProvider, actualModel);
+        if (mode === 'prompted') toolCallMode = 'prompted';
+      } catch (_) { /* native by default */ }
+    }
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -10213,9 +10240,9 @@ router.post(
     if (typeof editBudgetTimer.unref === 'function') editBudgetTimer.unref();
     send({ type: 'start', streamId });
 
-    const processedFiles = fileIds.length
+    const processedFiles = coverFiles || (fileIds.length
       ? (await Promise.all(fileIds.map((id) => loadUserFile(id, userId).catch(() => null)))).filter(Boolean)
-      : [];
+      : []);
     // Edición milimétrica (Fase G): the editor's stage timeline is persisted
     // with the assistant row (agent_metadata.activityTrace), like runner turns.
     let editorTrace = null;

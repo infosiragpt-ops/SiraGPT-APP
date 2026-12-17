@@ -1546,6 +1546,19 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     const uploadedFileRefs = Array.isArray(toolContext.fileMetadata)
       ? toolContext.fileMetadata.filter((file) => file && file.name)
       : [];
+    // Regenerate carries the original upload. The brief can point to the
+    // previous error message and the generic runner can claim "dame el
+    // documento". An unambiguous cover command belongs to the Word editor.
+    const directWordCover = !codingWorkspace && Boolean(toolContext.prisma && toolContext.userId)
+      && preloopFileIds.length === 1
+      && require('./docx-engine/cover-request').isSingleWordCoverEdit(userQuery, toolContext.fileMetadata)
+      && String(toolContext.fileMetadata[0].id) === preloopFileIds[0];
+    if (directWordCover && (customGptCapabilities?.documents === false
+        || ['read', 'protected'].includes(toolContext.permission || toolContext.toolPermission || toolContext.composerPermission))) {
+      const answer = 'Los permisos actuales no permiten editar documentos. Revisa los permisos de edición.';
+      await writeSse(res, { replace: true, content: answer });
+      return finishSourcePreservingPreloop('source_preserving_document_edit_failed', answer);
+    }
     // Format of the artifact this follow-up edits (latest, or the one the
     // request names): 'pptx' / 'docx' / 'xlsx' route to the runner; an html
     // page, a script or an image stays with the chat loop.
@@ -1625,7 +1638,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         hasConversationArtifacts,
         getConversationArtifactFormat,
       } = require('./agent-runner');
-      if (toolContext.prisma && toolContext.userId && toolContext.chatId) {
+      if (!directWordCover && toolContext.prisma && toolContext.userId && toolContext.chatId) {
         try {
           prior = await hasConversationArtifacts(toolContext.prisma, {
             userId: toolContext.userId,
@@ -1642,30 +1655,32 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           } catch (_) { priorArtifactFormat = null; }
         }
       }
-      const imageIds = new Set(uploadedFileRefs
-        .filter((f) => f && isImageAttachment(f))
-        .map((f) => String(f.id)));
-      const runnerClaim = !codingWorkspace && !briefTargetsPreviousAnswer && (shouldRunAgentRunner({
-        files: uploadedFileRefs,
-        fileIds: preloopFileIds.filter((id) => !imageIds.has(String(id))),
-        hasPriorArtifacts: prior,
-        priorArtifactFormat,
-        text: userQuery,
-      }) || (briefTargetsGeneratedOffice && prior && uploadedFileRefs.length === 0));
-      // The veto follows the runner's own predicate: a document noun or an
-      // Office artifact in the chat keeps the runner («crea una ppt con esta
-      // imagen de fondo», «ponle el logo a la portada»); an edit of the
-      // attached / last picture skips it.
-      try {
-        const { isImageMediaTurn } = require('./agent-runner');
-        imageEditTurn = isImageMediaTurn(userQuery, {
+      if (!directWordCover) {
+        const imageIds = new Set(uploadedFileRefs
+          .filter((f) => f && isImageAttachment(f))
+          .map((f) => String(f.id)));
+        const runnerClaim = !codingWorkspace && !briefTargetsPreviousAnswer && (shouldRunAgentRunner({
           files: uploadedFileRefs,
-          priorArtifactFormat: priorArtifactFormat || (recentImage ? 'png' : null),
-        });
-      } catch (_) { imageEditTurn = false; }
-      if (runnerClaim && !imageEditTurn) {
-        const finished = await invokeAgentRunner();
-        if (finished) return finished;
+          fileIds: preloopFileIds.filter((id) => !imageIds.has(String(id))),
+          hasPriorArtifacts: prior,
+          priorArtifactFormat,
+          text: userQuery,
+        }) || (briefTargetsGeneratedOffice && prior && uploadedFileRefs.length === 0));
+        // The veto follows the runner's own predicate: a document noun or an
+        // Office artifact in the chat keeps the runner («crea una ppt con esta
+        // imagen de fondo», «ponle el logo a la portada»); an edit of the
+        // attached / last picture skips it.
+        try {
+          const { isImageMediaTurn } = require('./agent-runner');
+          imageEditTurn = isImageMediaTurn(userQuery, {
+            files: uploadedFileRefs,
+            priorArtifactFormat: priorArtifactFormat || (recentImage ? 'png' : null),
+          });
+        } catch (_) { imageEditTurn = false; }
+        if (runnerClaim && !imageEditTurn) {
+          const finished = await invokeAgentRunner();
+          if (finished) return finished;
+        }
       }
     } catch (agentRunnerErr) {
       if (signal?.aborted) throw agentRunnerErr;
@@ -1695,17 +1710,16 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         }
       } catch (_) { /* keep the skip */ }
     }
-    if (
-      // fileIds may be empty on a follow-up that only names ## file.pptx —
-      // tryGenerate recovers the recent chat attachment via chatId.
-      !codingWorkspace && (preloopFileIds.length > 0 || Boolean(toolContext.chatId))
-      && toolContext.prisma
-      && toolContext.userId
-      && customGptCapabilities?.documents !== false
+    // A file-less follow-up can still refer to an earlier attachment.
+    const canEditDocument = !codingWorkspace && (preloopFileIds.length > 0 || Boolean(toolContext.chatId))
+      && toolContext.prisma && toolContext.userId && customGptCapabilities?.documents !== false;
+    const generalDocumentEdit = canEditDocument && !directWordCover
       && isDocumentEditRequest(userQuery)
       // «agrega 2 ejemplos más a tu explicación»: an edit of the answer, not
       // of a file — the surgical editor must not claim it.
-      && !briefTargetsPreviousAnswer
+      && !briefTargetsPreviousAnswer;
+    if (
+      (directWordCover || generalDocumentEdit)
       // Never short-circuit "realiza una ppt de 30 slides de la tesis.pdf" into
       // source-preserving PDF annex editing — that must create a fresh .pptx.
       && !wantsNewDeckDeliverable
@@ -1716,7 +1730,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           isSourcePreservingEditRequest,
           tryGenerateSourcePreservingDocumentEdit,
         } = require('./source-preserving-document-edit');
-        if (isSourcePreservingEditRequest(userQuery, preloopFileIds)) {
+        if (directWordCover || isSourcePreservingEditRequest(userQuery, preloopFileIds)) {
           documentEditPreloopAttempted = true;
           try {
             const { createActivityTraceCollector, createArtifactThumbSaver } = require('./agent-runner/activity-trace');
@@ -1732,6 +1746,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
             userId: toolContext.userId,
             chatId: toolContext.chatId || null,
             fileIds: preloopFileIds,
+            requireWordCover: directWordCover,
             prompt: userQuery,
             displayPrompt: userQuery,
             signal,
@@ -1857,6 +1872,13 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           return finishSourcePreservingPreloop('source_preserving_document_edit_failed', answer, []);
         }
       }
+    }
+
+    if (directWordCover) {
+      const answer = 'No pude verificar la portada del Word. Conservé el original. Comprueba que la primera página esté separada del resto y vuelve a adjuntar el archivo.';
+      await writeSse(res, { replace: true, content: answer });
+      logDocRouting('source_preserving_edit', 'unverified_cover');
+      return finishSourcePreservingPreloop('source_preserving_document_edit_failed', answer);
     }
 
     // Follow-up edit of a GENERATED document (no upload in this turn) that

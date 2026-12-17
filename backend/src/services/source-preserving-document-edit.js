@@ -9079,6 +9079,7 @@ async function tryGenerateSourcePreservingDocumentEdit({
   userId,
   chatId,
   fileIds = [],
+  requireWordCover = false,
   prompt,
   displayPrompt,
   signal,
@@ -9095,6 +9096,9 @@ async function tryGenerateSourcePreservingDocumentEdit({
     namedNonWordDocument = engineHit === NAMED_NON_WORD_DOCUMENT;
     if (engineHit && !namedNonWordDocument) return engineHit;
   }
+  // Never let a missing or stale Word upload fall back to a different
+  // historical file or another format's generic page editor.
+  if (requireWordCover) return null;
   if (!namedNonWordDocument && parseDocxPrecisionRequest(requestText)) {
     // Reuse the canonical ownership/version resolver. The legacy heuristic
     // selector can prefer a historical upload based on extracted-text guesses;

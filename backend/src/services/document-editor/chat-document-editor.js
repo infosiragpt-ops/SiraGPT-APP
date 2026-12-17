@@ -993,13 +993,16 @@ async function runResolvedDocumentEdit({
     if (wordFile && /\.docx$/i.test(wordFile.name) && imageEdit) {
       return await editDocxImage({ wordFile, imageEdit, instruction, prisma, userId, chatId, fileIds, signal, deps, emit });
     }
-    if (wordFile && !llm.client) return { ok: false, code: 'ENGINE_FAILED', message: MESSAGES.ENGINE_FAILED };
+    // The cover engine uses the original bytes, page map and a verified
+    // change, even when the selected model has no chat interface.
+    const directCover = wordFile && !batchContext && require('../docx-engine/cover-request').isSingleWordCoverEdit(instruction, files);
+    if (wordFile && !directCover && !llm.client) return { ok: false, code: 'ENGINE_FAILED', message: MESSAGES.ENGINE_FAILED };
     // Indent / tracked changes / paraphrases go to the office engine below.
     const wordOnOfficeEngine = Boolean(wordFile) && typeof deps.wordNeedsOfficeEngine === 'function'
       && deps.wordNeedsOfficeEngine(instruction, deps.env);
-    if (wordFile && llm.client && deps.docxEngine.docxEngineEnabled(deps.env) && !wordOnOfficeEngine) {
-      const client = buildEditorClient({ ...llm, deps: { ...deps, onFailover: (info) => deps.log('failover', info) } });
-      const extraContext = [await loadRecentUserText({ prisma, userId, chatId, instruction }), batchContext].filter(Boolean).join('\n');
+    if (wordFile && deps.docxEngine.docxEngineEnabled(deps.env) && !wordOnOfficeEngine) {
+      const client = directCover ? null : buildEditorClient({ ...llm, deps: { ...deps, onFailover: (info) => deps.log('failover', info) } });
+      const extraContext = directCover ? '' : [await loadRecentUserText({ prisma, userId, chatId, instruction }), batchContext].filter(Boolean).join('\n');
       let edited;
       try {
         let visualVerify = null;
