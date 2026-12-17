@@ -8,6 +8,7 @@ const { createDocxSession } = require('./session');
 
 const PART = 'word/document.xml';
 const compact = (s) => String(s || '').normalize('NFC').replace(/[\s\u00ad]/gu, '');
+const BODY_HEADING = /^(?:(?:[ivxlcdm]+|\d+)[.)-]?\s+)?(?:introducci[oó]n|resumen|[ií]ndice|planteamiento del problema|cap[ií]tulo\s+(?:i|1))[.:]?$/iu;
 const noBoundary = 'No pude separar la portada del resto sin arriesgar el contenido. ¿Con qué título empieza la página que debo conservar?';
 const protectedCover = 'La portada contiene elementos protegidos o vinculados a otras páginas. Adjunta una copia editable sin esos vínculos para hacer el cambio.';
 
@@ -91,22 +92,33 @@ function yearCandidate(paragraph) {
   return { paragraph, year, remove: /^año\b/iu.test(line) ? line : remove };
 }
 
+function hasPageMap(rendered) {
+  return Number.isSafeInteger(rendered?.pages) && rendered.pages > 0
+    && Array.isArray(rendered.pageTexts) && rendered.pageTexts.length === rendered.pages
+    && Boolean(compact(rendered.pageTexts[0]));
+}
+
 function prepareCoverEdit(session, kind, before) {
+  // A manual break can follow several automatically paginated chapters.
+  // It describes a boundary, never the number of the page it ends.
+  if (!hasPageMap(before) || before.pages < 2) return { question: noBoundary };
   const model = session.model(PART);
   const { xml, body, paragraphs } = model;
   const explicit = explicitBoundary(model);
   // A thesis can have an automatically paginated cover and a later manual
   // break at the end of its introduction. Never cut through page two.
-  const rendered = renderedBoundary(model, before?.pageTexts);
+  const rendered = renderedBoundary(model, before.pageTexts);
   const boundary = rendered && (!explicit || rendered.end < explicit.end) ? rendered : explicit;
   if (!boundary || body.name !== 'w:body') return { question: noBoundary };
   const { end, separator } = boundary;
   const cover = paragraphs.filter((p) => p.node.end <= end);
   const next = paragraphs.find((p) => p.node.start >= end && p.text.trim());
-  const first = compact(before?.pageTexts?.[0]);
+  const first = compact(before.pageTexts[0]);
+  const nextText = compact(next?.text).slice(0, 64);
   if (!next || !cover.some((p) => p.text.trim() || p.hasObject)
-    || cover.some((p) => /^(?:(?:[ivxlcdm]+|\d+)[.)-]?\s+)?(?:introducci[oó]n|resumen|[ií]ndice|cap[ií]tulo\s+(?:i|1))\s*$/iu.test(p.text.trim()))
-    || (before?.pageTexts && cover.some((p) => p.text.trim() && !first.includes(compact(p.text))))) {
+    || !nextText || !compact(before.pageTexts[1]).includes(nextText)
+    || cover.some((p) => BODY_HEADING.test(p.text.trim()))
+    || cover.some((p) => p.text.trim() && !first.includes(compact(p.text)))) {
     return { question: noBoundary };
   }
 
@@ -156,27 +168,22 @@ function prepareCoverEdit(session, kind, before) {
   session.changes.push({ op: 'delete_cover', target: 'document' });
   const suffix = separator ? xml.slice(end, separator.start) + xml.slice(separator.end) : xml.slice(end);
   return {
-    kind, next: compact(next.text).slice(0, 64), summary: 'Quité la portada y conservé el contenido que le sigue.',
+    kind, next: nextText, summary: 'Quité la portada y conservé el contenido que le sigue.',
     check: (reopened) => reopened.xml === xml.slice(0, body.openEnd) + suffix,
   };
 }
 
 function reviewCoverEdit(plan, buffer, before, after) {
   const reopened = createDocxSession(buffer).model(PART);
-  let passed = plan.check(reopened);
-  if (before || after) {
-    const whole = plan.kind === 'cover';
-    passed = passed && Number.isSafeInteger(before?.pages) && after?.pages > 0 && after.pages === before.pages - (whole ? 1 : 0);
-    if (passed && (before.pageTexts || after.pageTexts)) {
-      if (before.pageTexts?.length !== before.pages || after.pageTexts?.length !== after.pages) passed = false;
-    }
-    if (passed && before.pageTexts) {
-      const first = compact(after.pageTexts[0]);
-      const occurrences = (s) => compact(s).split(plan.year).length - 1;
-      passed = whole
-        ? first.includes(plan.next) && compact(before.pageTexts[1]).includes(plan.next)
-        : occurrences(before.pageTexts[0]) === occurrences(first) + 1;
-    }
+  const whole = plan.kind === 'cover';
+  let passed = hasPageMap(before) && hasPageMap(after) && before.pages >= 2
+    && after.pages === before.pages - (whole ? 1 : 0) && plan.check(reopened);
+  if (passed) {
+    const first = compact(after.pageTexts[0]);
+    const occurrences = (s) => compact(s).split(plan.year).length - 1;
+    passed = whole
+      ? first.includes(plan.next) && compact(before.pageTexts[1]).includes(plan.next)
+      : occurrences(before.pageTexts[0]) === occurrences(first) + 1;
   }
   return { passed, issues: passed ? [] : ['No pude comprobar el cambio de la portada y la conservación del resto del documento.'],
     missing_information: [], scope: plan.kind };
