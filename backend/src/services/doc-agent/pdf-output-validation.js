@@ -132,4 +132,4 @@ async function validateEditedPdf({ originalBuffer, editedBuffer, instruction = '
     : { ok: false, reason: 'pdf_edit_unverified' };
 }
 
-module.exports = { validateEditedPdf, quotedReplacementPairs, unquotedReplacementPairs };
+module.exports = { inspectPdf, validateEditedPdf, quotedReplacementPairs, unquotedReplacementPairs };

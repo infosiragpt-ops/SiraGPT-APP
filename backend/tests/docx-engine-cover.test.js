@@ -1,0 +1,199 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const PizZip = require('pizzip');
+const { editWordDocument } = require('../src/services/docx-engine');
+const { runChatDocumentEdit, toAssistantFiles } = require('../src/services/document-editor/chat-document-editor');
+const { reviewSnapshot } = require('../src/services/docx-engine/intent-review');
+const { createDocxSession } = require('../src/services/docx-engine/session');
+const { coverRequest } = require('../src/services/docx-engine/cover-edit');
+
+const YEAR = 'en el word puedes quitarle el año en la portada?';
+const COVER = 'quitale la portada a este documento';
+const PART = 'word/document.xml';
+const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+const p = (text) => '<w:p><w:r><w:t>' + text + '</w:t></w:r></w:p>';
+const start = p('PROYECTO DE INVESTIGACIÓN 2023–2026');
+const date = '<w:p><w:r><w:t>Trujillo, 20</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>26</w:t></w:r></w:p>';
+const page = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
+const body = p('INTRODUCCIÓN') + p('El estudio abarca de 2023 a 2026.');
+const xml = (buffer) => new PizZip(buffer).file(PART).asText();
+function fixture(content = start + date + page + body) {
+  const zip = new PizZip();
+  zip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>');
+  zip.file(PART, '<w:document ' + W + '><w:body>' + content + '<w:sectPr><w:pgSz w:w="11906"/></w:sectPr></w:body></w:document>');
+  zip.file('word/header1.xml', '<w:hdr ' + W + '>' + p('Facultad 2026') + '</w:hdr>');
+  zip.file('word/media/logo.png', Buffer.from([1, 2, 9]));
+  return zip.generate({ type: 'nodebuffer' });
+}
+
+function emptyClient() {
+  const calls = [];
+  return { calls, chat: { completions: { create: async (req) => {
+    calls.push(req);
+    return { choices: [{ message: { content: '' } }] };
+  } } } };
+}
+function edit(buffer, instruction, options) {
+  return editWordDocument({ buffer, filename: 'Tesis.docx', instruction, model: 'selected',
+    client: emptyClient(), render: null, ...options });
+}
+function renderPages(...pageTexts) {
+  return { pages: pageTexts.length, text: pageTexts.join('\n'), pageTexts };
+}
+
+test('only an unambiguous request uses the scoped Word operation', async () => {
+  assert.equal(coverRequest('¿Podrías quitar solo el año de la carátula, por favor?'), 'year');
+  assert.equal(coverRequest('¡Quítale la portada a este documento!'), 'cover');
+  for (const prompt of ['no quites la portada', 'quita la portada y cambia el título', 'borra el año del título', 'dame un resumen en 2 párrafos']) {
+    assert.equal(coverRequest(prompt), null);
+  }
+  const empty = await edit(fixture(), 'Edita el título');
+  assert.equal(empty.status, 'failed');
+  assert.doesNotMatch(empty.message, /Necesito un dato más/);
+});
+
+test('real thesis opens after each request and retains all XML from the introduction onward', async () => {
+  const original = require('node:fs').readFileSync(require('node:path').join(__dirname, 'fixtures/office/tesis_demo.docx'));
+  const read = (bytes) => createDocxSession(bytes).model(PART);
+  const source = read(original);
+  const intro = source.paragraphs.find((item) => item.text.includes('INTRODUCCIÓN'));
+  const suffix = source.xml.slice(intro.node.start);
+  for (const instruction of [YEAR, COVER]) {
+    const result = await editWordDocument({ buffer: original, instruction, client: emptyClient() });
+    assert.equal(result.ok, true, result.message);
+    const output = read(result.buffer);
+    assert.ok(output.xml.endsWith(suffix));
+    if (instruction === COVER) assert.equal(output.paragraphs[0].text, intro.text);
+    else assert.deepEqual(output.paragraphs.slice(0, 9).map((item) => item.text),
+      source.paragraphs.slice(0, 9).map((item) => item.text.replace('Lima, 2024', 'Lima')));
+    const { rendered, pagesAfter, pagesBefore } = result.verification.report;
+    if (rendered) assert.equal(pagesAfter, pagesBefore - Number(instruction === COVER));
+  }
+});
+
+test('the year alone is removed from a long Word cover, preserving split styles, study dates, body and other parts', async () => {
+  const original = fixture(start + date + page + body.repeat(420));
+  assert.equal(reviewSnapshot(original), null, 'larger than the full-model review window');
+  const client = emptyClient();
+  const result = await edit(original, YEAR, { client });
+  assert.equal(result.ok, true, result.message);
+  assert.equal(client.calls.length, 0);
+  assert.equal(result.verification.ok, true);
+  assert.equal(result.verification.report.intent.passed, true);
+  assert.equal(xml(result.buffer), xml(original).replace('Trujillo, 20', 'Trujillo').replace('>26</w:t>', '></w:t>'));
+  assert.deepEqual(result.verification.report.changedParts, [PART]);
+  for (const name of ['word/header1.xml', 'word/media/logo.png']) {
+    assert.deepEqual(new PizZip(result.buffer).file(name).asNodeBuffer(), new PizZip(original).file(name).asNodeBuffer());
+  }
+});
+
+test('whole cover and its separator disappear, the first body paragraph and table survive exactly', async () => {
+  const cover = start + '<w:tbl><w:tr><w:tc>' + date + '</w:tc></w:tr></w:tbl>';
+  const keep = body + '<w:tbl><w:tr><w:tc>' + p('2026') + '</w:tc></w:tr></w:tbl>';
+  const client = emptyClient();
+  for (const [end, next] of [
+    [page, keep],
+    ['<w:p><w:pPr><w:sectPr/></w:pPr></w:p>', keep],
+    ['', keep.replace('<w:p>', '<w:p><w:pPr><w:pageBreakBefore/></w:pPr>')],
+    ['', keep.replace('<w:r>', '<w:r><w:br w:type="page"/>')],
+  ]) {
+    const original = fixture(cover + end + next);
+    const result = await edit(original, COVER, { client });
+    assert.equal(result.ok, true, result.message);
+    assert.equal(xml(result.buffer), xml(fixture(next.replace('<w:pageBreakBefore/>', '').replace('<w:br w:type="page"/>', ''))));
+    assert.equal(result.filename, 'Tesis (editado).docx');
+  }
+  assert.equal(client.calls.length, 0);
+});
+
+test('no unbounded deletion, lone body year, ambiguous years, protected content or empty body', async () => {
+  for (const [text, instruction] of [
+    [start + date + body, COVER],
+    [start + page + body, YEAR],
+    [start + p('2025') + p('2026') + page + body, YEAR],
+    [start + date + p('2025') + page + body, YEAR],
+    [p('I. INTRODUCCIÓN') + p('Texto del primer capítulo') + page + body, COVER],
+    [start + p('2025') + page, COVER],
+    [start + '<w:del>' + date + '</w:del>' + page + body, COVER],
+    [start + '<w:ins>' + date + '</w:ins>' + page + body, YEAR],
+    [start + '<w:p><w:bookmarkStart w:id="1"/></w:p>' + page + body + '<w:p><w:bookmarkEnd w:id="1"/></w:p>', COVER],
+  ]) {
+    const result = await edit(fixture(text), instruction);
+    assert.equal(result.ok, false);
+    assert.equal(result.buffer, undefined);
+    assert.match(result.message, /portada|carátula/i);
+    assert.doesNotMatch(result.message, /Necesito un dato más/);
+  }
+});
+
+test('a missing separator can be proved by actual page text, never by a stale cached break', async () => {
+  const original = fixture(start + date + body);
+  const before = renderPages('PROYECTO DE INVESTIGACIÓN 2023–2026 Trujillo, 2026', 'INTRODUCCIÓN El estudio abarca de 2023 a 2026.');
+  const after = renderPages(before.pageTexts[1]);
+  const result = await edit(original, 'Elimina la carátula', { render: async (b) => b === original ? before : after });
+  assert.equal(result.ok, true, result.message);
+  assert.equal(xml(result.buffer), xml(fixture(body)));
+  const later = fixture(start + date + body + page + p('Metodología'));
+  const implicit = await edit(later, COVER, { render: async (bytes) => bytes === later
+    ? renderPages(...before.pageTexts, 'Metodología') : renderPages(before.pageTexts[1], 'Metodología') });
+  assert.equal(implicit.ok, true, implicit.message);
+  assert.equal(xml(implicit.buffer), xml(fixture(body + page + p('Metodología'))));
+  const stale = fixture(start + '<w:p><w:r><w:lastRenderedPageBreak/></w:r></w:p>' + date + body);
+  assert.equal((await edit(stale, COVER)).ok, false);
+});
+
+test('incorrect rendered results and negative visual checks block delivery even for precise cover edits', async () => {
+  const original = fixture();
+  const before = renderPages('PROYECTO DE INVESTIGACIÓN 2023–2026 Trujillo, 2026', 'INTRODUCCIÓN El estudio abarca de 2023 a 2026.');
+  for (const [instruction, after] of [
+    [YEAR, before], [COVER, before], [COVER, renderPages('Otra página')], [YEAR, renderPages('Trujillo')],
+    [COVER, { pages: 1, text: 'Sin datos de paginación' }],
+  ]) {
+    const result = await edit(original, instruction, { render: async (b) => b === original ? before : after });
+    assert.equal(result.ok, false);
+    assert.equal(result.buffer, undefined);
+  }
+  let seen;
+  const refused = await edit(original, COVER, { render: async (b) => b === original ? before : renderPages(before.pageTexts[1]),
+    visualVerify: async (options) => { seen = options; return { ok: false, checksOk: false }; } });
+  assert.equal(seen?.removedCoverPage, true);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.buffer, undefined);
+});
+
+test('chat delivers a verified downloadable Word for a fresh upload and for a follow-up after a summary', async () => {
+  const upload = { id: 'upload1', userId: 'owner', originalName: 'Proyecto.docx', path: 'doc.docx' };
+  const original = fixture();
+  const prisma = {
+    file: { findMany: async ({ where }) => where.userId === upload.userId && where.id.in.includes(upload.id) ? [upload] : [] },
+    message: { findMany: async () => [{ role: 'ASSISTANT', content: 'Resumen en dos párrafos.' },
+      { role: 'USER', content: 'Resume', files: [{ id: upload.id, filename: upload.originalName }] }] },
+  };
+  for (const [fileIds, instruction] of [[[upload.id], COVER], [[], YEAR]]) {
+    const saved = [];
+    const deps = {
+      env: { NODE_ENV: 'test' }, artifactDir: require('node:os').tmpdir(),
+      extractFileIds: (files) => (files || []).map((f) => f.id),
+      readSourceBuffer: async () => ({ buffer: original, cleanup: async () => {} }),
+      docxEngine: { docxEngineEnabled: () => true, editWordDocument: (args) => editWordDocument({ ...args, render: null }) },
+      saveArtifact: (input) => {
+        saved.push(input);
+        return { ...input, format: 'docx', id: 'abcdef', downloadUrl: '/api/agent/artifact/abcdef', sizeBytes: Buffer.from(input.base64, 'base64').length };
+      },
+    };
+    const result = await runChatDocumentEdit({ prisma, userId: 'owner', chatId: 'chat', fileIds, instruction,
+      llm: { client: emptyClient(), model: 'selected' }, deps });
+    assert.equal(result.ok, true, result.message);
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].ownerUserId, 'owner');
+    assert.equal(saved[0].validation.documentEdit.sourceFileId, upload.id);
+    const [file] = toAssistantFiles(result.artifacts);
+    assert.equal(file.validation.passed, true);
+    assert.equal(file.downloadUrl, '/api/agent/artifact/abcdef');
+    const content = createDocxSession(Buffer.from(saved[0].base64, 'base64')).model(PART).paragraphs.map((x) => x.text);
+    assert.equal(content[0], instruction === YEAR ? 'PROYECTO DE INVESTIGACIÓN 2023–2026' : 'INTRODUCCIÓN');
+    assert.ok(content.includes('El estudio abarca de 2023 a 2026.'));
+  }
+});

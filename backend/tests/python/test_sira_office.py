@@ -624,6 +624,29 @@ class TestSofficeFreshness(unittest.TestCase):
 
 @unittest.skipUnless(HAS_LO, "LibreOffice/poppler no disponibles")
 class TestVerify(Base):
+    def test_removed_cover_and_changed_pages_beyond_detail_limit(self):
+        # Removing the first page shifts every page in a long document.
+        # Beyond max_detail_pages the scan records a change without boxes.
+        dst = self.out("sin-portada.docx")
+        with zipfile.ZipFile(self.long_docx) as src, zipfile.ZipFile(dst, "w") as out:
+            for entry in src.infolist():
+                data = src.read(entry)
+                if entry.filename == "word/document.xml":
+                    doc = etree.fromstring(data)
+                    body = doc.find("{*}body")
+                    for block in list(body)[:9]:
+                        body.remove(block)
+                    data = etree.tostring(doc, encoding="utf-8", xml_declaration=True)
+                out.writestr(entry, data)
+        result = so.verify(self.long_docx, dst, self.out("cover"), dpi=60, max_detail_pages=1,
+                           expect={"removed_cover_page": True, "allowed_parts": ["word/document.xml"]})
+        self.assertTrue(result["ok"], result["summary"])
+        self.assertIn("una página menos", result["summary"])
+        self.assertIn("sin detalle", result["summary"])
+        self.assertEqual(result["visual"]["page_count_before"], result["visual"]["page_count_after"] + 1)
+        default = so.verify(self.long_docx, dst, self.out("default"), dpi=60, max_detail_pages=1)
+        self.assertFalse(default["ok"], default["summary"])
+
     def test_repeated_conversion_contains_the_latest_real_edit(self):
         from pypdf import PdfReader
         dst = self.out("repeated.docx")

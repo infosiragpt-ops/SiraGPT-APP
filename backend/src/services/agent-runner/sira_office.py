@@ -3687,7 +3687,10 @@ def verify(before: Optional[str], after: str, outdir: str, dpi: int = 110, expec
         extra = [n for n in changed_pages if n not in allowed]
         checks.append({"check": f"solo cambian las páginas {sorted(allowed)}", "ok": not extra,
                        "detail": f"también cambiaron: {extra}" if extra else None})
-    if before and expect.get("same_page_count", True) and fmt in ("docx", "pptx"):
+    if before and fmt == "docx" and expect.get("removed_cover_page") is True:
+        checks.append({"check": "una página menos al quitar la portada", "ok": na == nb - 1,
+                       "detail": f"{nb} → {na}"})
+    elif before and expect.get("same_page_count", True) and fmt in ("docx", "pptx"):
         vb = report["visual"]
         checks.append({"check": "misma cantidad de páginas", "ok": vb["page_count_before"] == vb["page_count_after"],
                        "detail": f"{vb['page_count_before']} → {vb['page_count_after']}"})
@@ -3759,6 +3762,9 @@ def summarize(report: Dict[str, Any]) -> str:
     pages_txt = []
     for p in v["pages"]:
         if p["status"] == "cambió":
+            if p.get("note") and "boxes_mm" not in p:
+                pages_txt.append(f"pág. {p['page']}: {p['note']}")
+                continue
             zones = "; ".join(f"x {b['x']:.0f}–{b['x'] + b['w']:.0f} mm, y {b['y']:.0f}–{b['y'] + b['h']:.0f} mm" for b in p["boxes_mm"][:3])
             micro = f" (+{p['micro_zones']} micro-desplazamiento(s) de kerning, sin cambio visible)" if p.get("micro_zones") else ""
             pages_txt.append(f"pág. {p['page']}: {p['zones']} zona(s), {p['changed_pct']} % [{zones}]{micro}")
