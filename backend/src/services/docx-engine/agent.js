@@ -15,6 +15,7 @@ const { createDocxSession } = require('./session');
 const { TOOL_SPECS, toOpenAiTools, makeDocxToolExecutors } = require('./tools');
 const { verifyEditedDocx } = require('./verify');
 const { reviewDocumentIntent } = require('./intent-review');
+const { coverRequest, prepareCoverEdit, reviewCoverEdit } = require('./cover-edit');
 const { throwIfAborted } = require('../../utils/abort-signals');
 const { makeDocumentResearch, requestNeedsResearch } = require('./research');
 
@@ -136,14 +137,16 @@ async function runDocxEngineEdit({
   visualVerify = null,
   web = {},
 } = {}) {
-  if (!client?.chat?.completions?.create) throw new Error('runDocxEngineEdit: client is required');
+  throwIfAborted(signal);
+  const coverKind = coverRequest(instruction);
+  if (!coverKind && !client?.chat?.completions?.create) throw new Error('runDocxEngineEdit: client is required');
   const emit = (stage) => { try { onEvent(stage); } catch { /* UI relay never breaks the edit */ } };
   const session = createDocxSession(buffer, { filename });
-  const outline = session.outline({ maxChars: 30_000 });
+  let cover = null;
 
   let originalRenderPromise = null;
   const originalRender = render ? () => {
-    if (!originalRenderPromise) originalRenderPromise = render(buffer).catch(() => null);
+    if (!originalRenderPromise) originalRenderPromise = Promise.resolve().then(() => render(buffer)).catch(() => null);
     return originalRenderPromise;
   } : null;
   if (originalRender) originalRender();
@@ -172,15 +175,26 @@ async function runDocxEngineEdit({
       return 'ERROR: Todavía no hiciste ningún cambio en el documento. Aplica las ediciones que pidió el usuario y luego llama finish; si no se puede, usa status="cannot".';
     }
     const edited = session.save();
+    let rendered;
     const verification = await verifyEditedDocx({
       originalBuffer: buffer,
       editedBuffer: edited,
       changedParts: session.changedParts(),
       expectedValues: Array.isArray(expectedValues) ? expectedValues : [],
-      render,
+      render: cover && render ? async (bytes) => {
+        rendered = await render(bytes);
+        return rendered;
+      } : render,
       originalRender,
       allowSectionChange: requestTouchesPageSetup(instruction),
     });
+    throwIfAborted(signal);
+    if (verification.ok && cover) {
+      const intent = reviewCoverEdit(cover, edited, await originalRender?.(), rendered);
+      verification.report.intent = intent;
+      verification.issues.push(...intent.issues);
+      verification.ok = intent.passed;
+    }
     let visualRun = null;
     if (verification.ok) {
       emit({ label: 'Comprobando que los cambios cumplen tu petición' });
@@ -192,12 +206,13 @@ async function runDocxEngineEdit({
           editedBuffer: edited,
           filename,
           instruction,
+          removedCoverPage: cover?.kind === 'cover' && verification.report.pageCountChanged === true,
           expectedValues: Array.isArray(expectedValues) ? expectedValues : [],
           signal,
         })).then((visual) => ({ visual }), (error) => ({ error }))
         : null;
       try {
-        const intent = await reviewDocumentIntent({ originalBuffer: buffer, editedBuffer: edited, instruction,
+        const intent = cover ? verification.report.intent : await reviewDocumentIntent({ originalBuffer: buffer, editedBuffer: edited, instruction,
           summary: String(summary || ''), client, model, signal, extraContext, researchSources: research.sources });
         verification.report.intent = intent;
         if (!intent.passed) verification.issues.push(...intent.issues);
@@ -253,6 +268,24 @@ async function runDocxEngineEdit({
     return `VERIFICACIÓN CON PROBLEMAS (ronda ${state.verifyRounds}/${MAX_VERIFY_ROUNDS}):\n- ${verification.issues.join('\n- ')}\nCorrige y vuelve a llamar finish.`;
   };
 
+  if (coverKind) {
+    emit({ label: 'Localizando la portada' });
+    const before = await originalRender?.();
+    throwIfAborted(signal);
+    if (render && !before) return { ok: false, status: 'cannot', changes: [], iterations: 0,
+      summary: 'No pude abrir la vista de páginas para comprobar la portada. El original se conserva. Inténtalo de nuevo.' };
+    cover = prepareCoverEdit(session, coverKind, before);
+    if (cover.question) return { ok: false, status: 'needs_input', summary: cover.question, changes: [], iterations: 0 };
+    emit({ label: 'Comparando la portada y el resto del documento' });
+    await onFinish({ summary: cover.summary });
+    throwIfAborted(signal);
+    if (state.status !== 'done') return { ok: false, status: 'cannot', changes: [], iterations: 0,
+      summary: 'No pude confirmar que solo cambiara lo pedido en la portada. Conservé el original. Revisa si hay saltos de página o campos automáticos.' };
+    return { ok: true, status: 'done', buffer: state.editedBuffer, summary: state.summary,
+      changes: session.changes, verification: state.verification, iterations: 0 };
+  }
+
+  const outline = session.outline({ maxChars: 30_000 });
   const executors = { ...research.executors, ...makeDocxToolExecutors(session, {
     onFinish,
     // Each tool call already has its own stage v2 row (phrase, detail,
@@ -306,7 +339,7 @@ async function runDocxEngineEdit({
       }
       return {
         ok: false,
-        status: edits ? 'failed' : 'needs_input',
+        status: edits || !text ? 'failed' : 'needs_input',
         summary: text,
         changes: session.changes,
         iterations: iteration,
