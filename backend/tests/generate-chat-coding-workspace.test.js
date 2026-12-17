@@ -112,6 +112,7 @@ async function fixture(testContext, options = {}) {
     '../services/agent-runner/activity-trace': { createActivityTraceCollector: () => ({}) },
     '../services/rlhf/reason-codes': { resolveFeedbackReasons: () => null },
     '../services/agents/agentic-trigger': require('../src/services/agents/agentic-trigger'),
+    '../services/docx-engine/cover-request': require('../src/services/docx-engine/cover-request'),
     '../services/agent-runner': require('../src/services/agent-runner'),
     '../services/agentic-chat-stream': {
       shouldUseAgenticChat: require('../src/services/agentic-chat-stream').shouldUseAgenticChat,
@@ -172,8 +173,9 @@ async function fixture(testContext, options = {}) {
     messageAttachments: require('../src/services/message-attachments'),
     loadUserFile: async (fileId, userId) => {
       assert.equal(userId, 'owner');
-      assert.equal(fileId, options.imageFile?.id);
-      return options.imageFile;
+      const file = options.imageFile || options.documentFile;
+      assert.equal(fileId, file?.id);
+      return file;
     },
     chatAttachmentRecovery: {
       ...require('../src/services/chat-attachment-recovery'),
@@ -649,6 +651,22 @@ test('GitHub consent route respects foreign chat rejection and explicit disableA
 
 
 const IMAGE_READ_REQUEST = 'Prueba de reconocimiento visual: identifica el texto exacto de la imagen y describe las dos figuras, sus colores y su posición. Responde solo con lo que observas en el archivo adjunto.';
+
+test('regenerating a cover edit enters the editor with the upload ID even without native model tools', async (testContext) => {
+  const documentFile = { id: 'word-source', name: 'Tesis.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    extractedText: 'TEXTO_PRIVADO_DE_LA_TESIS '.repeat(3702) };
+  const harness = await fixture(testContext, { documentFile, modelHasTools: false, stopAfterReady: false });
+  const prompt = 'quitale la portada la primera pagina y dame el docuemto';
+  const response = await harness.request({ prompt, files: [documentFile.id], regenerate: true });
+  assert.equal(response.status, 200);
+  assert.equal(harness.agenticRuns.length, 1);
+  const [turn] = harness.agenticRuns;
+  assert.equal(turn.userQuery, prompt);
+  assert.deepEqual(Array.from(turn.toolContext.fileIds), [documentFile.id]);
+  assert.equal(turn.toolContext.fileMetadata[0].name, documentFile.name);
+  assert.doesNotMatch(JSON.stringify([turn.history, turn.attachedDocuments, turn.userQuery]), /TEXTO_PRIVADO_DE_LA_TESIS/);
+  assert.equal(harness.plainRuns.length, 0);
+});
 
 test('uploaded image descriptions reach the selected native vision API with original pixels, not document editing', async (testContext) => {
   // Verify transport, not model perception: real PNG bytes and the actual

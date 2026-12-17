@@ -1655,30 +1655,32 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           } catch (_) { priorArtifactFormat = null; }
         }
       }
-      const imageIds = new Set(uploadedFileRefs
-        .filter((f) => f && isImageAttachment(f))
-        .map((f) => String(f.id)));
-      const runnerClaim = !directWordCover && !codingWorkspace && !briefTargetsPreviousAnswer && (shouldRunAgentRunner({
-        files: uploadedFileRefs,
-        fileIds: preloopFileIds.filter((id) => !imageIds.has(String(id))),
-        hasPriorArtifacts: prior,
-        priorArtifactFormat,
-        text: userQuery,
-      }) || (briefTargetsGeneratedOffice && prior && uploadedFileRefs.length === 0));
-      // The veto follows the runner's own predicate: a document noun or an
-      // Office artifact in the chat keeps the runner («crea una ppt con esta
-      // imagen de fondo», «ponle el logo a la portada»); an edit of the
-      // attached / last picture skips it.
-      try {
-        const { isImageMediaTurn } = require('./agent-runner');
-        imageEditTurn = isImageMediaTurn(userQuery, {
+      if (!directWordCover) {
+        const imageIds = new Set(uploadedFileRefs
+          .filter((f) => f && isImageAttachment(f))
+          .map((f) => String(f.id)));
+        const runnerClaim = !codingWorkspace && !briefTargetsPreviousAnswer && (shouldRunAgentRunner({
           files: uploadedFileRefs,
-          priorArtifactFormat: priorArtifactFormat || (recentImage ? 'png' : null),
-        });
-      } catch (_) { imageEditTurn = false; }
-      if (runnerClaim && !imageEditTurn) {
-        const finished = await invokeAgentRunner();
-        if (finished) return finished;
+          fileIds: preloopFileIds.filter((id) => !imageIds.has(String(id))),
+          hasPriorArtifacts: prior,
+          priorArtifactFormat,
+          text: userQuery,
+        }) || (briefTargetsGeneratedOffice && prior && uploadedFileRefs.length === 0));
+        // The veto follows the runner's own predicate: a document noun or an
+        // Office artifact in the chat keeps the runner («crea una ppt con esta
+        // imagen de fondo», «ponle el logo a la portada»); an edit of the
+        // attached / last picture skips it.
+        try {
+          const { isImageMediaTurn } = require('./agent-runner');
+          imageEditTurn = isImageMediaTurn(userQuery, {
+            files: uploadedFileRefs,
+            priorArtifactFormat: priorArtifactFormat || (recentImage ? 'png' : null),
+          });
+        } catch (_) { imageEditTurn = false; }
+        if (runnerClaim && !imageEditTurn) {
+          const finished = await invokeAgentRunner();
+          if (finished) return finished;
+        }
       }
     } catch (agentRunnerErr) {
       if (signal?.aborted) throw agentRunnerErr;
@@ -1708,17 +1710,16 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         }
       } catch (_) { /* keep the skip */ }
     }
-    if (
-      // fileIds may be empty on a follow-up that only names ## file.pptx —
-      // tryGenerate recovers the recent chat attachment via chatId.
-      !codingWorkspace && (preloopFileIds.length > 0 || Boolean(toolContext.chatId))
-      && toolContext.prisma
-      && toolContext.userId
-      && customGptCapabilities?.documents !== false
-      && (directWordCover || isDocumentEditRequest(userQuery))
+    // A file-less follow-up can still refer to an earlier attachment.
+    const canEditDocument = !codingWorkspace && (preloopFileIds.length > 0 || Boolean(toolContext.chatId))
+      && toolContext.prisma && toolContext.userId && customGptCapabilities?.documents !== false;
+    const generalDocumentEdit = canEditDocument && !directWordCover
+      && isDocumentEditRequest(userQuery)
       // «agrega 2 ejemplos más a tu explicación»: an edit of the answer, not
       // of a file — the surgical editor must not claim it.
-      && (directWordCover || !briefTargetsPreviousAnswer)
+      && !briefTargetsPreviousAnswer;
+    if (
+      (directWordCover || generalDocumentEdit)
       // Never short-circuit "realiza una ppt de 30 slides de la tesis.pdf" into
       // source-preserving PDF annex editing — that must create a fresh .pptx.
       && !wantsNewDeckDeliverable

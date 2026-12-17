@@ -4339,7 +4339,8 @@ router.post(
         && req.body.disableAgentic !== true && customGpt?.capabilities?.documents !== false
         && !(req.body.chip || req.body.modality || req.body.generationLane || req.body.lane)
         && Array.isArray(req.body.files) && req.body.files.length === 1
-        && processedFiles.length === 1 && resolveFileId(req.body.files[0]) === processedFiles[0].id
+        && processedFiles.length === 1 && !isImageFileRecord(processedFiles[0])
+        && resolveFileId(req.body.files[0]) === processedFiles[0].id
         && require('../services/docx-engine/cover-request').isSingleWordCoverEdit(prompt, processedFiles)
         && !isSiraMiniAlias(actualModel) && !/^typesafe$/i.test(String(actualProvider || ''))
         && require('../services/agentic-chat-stream').isEnabled());
@@ -6183,10 +6184,12 @@ router.post(
       // older turns into the chat's rolling summary BEFORE the prompt is
       // assembled, keep the recent tail verbatim and inject the summary as a
       // cacheable system block. Fail-open: any error → no compaction.
-      if (canPersist && !req._miniShortChitchat && historyMessages.length > 0 && !directWordCover) {
+      if (canPersist && !req._miniShortChitchat && historyMessages.length > 0) {
         let __compactHandle = null;
         try {
-          const __attachmentTokens = (Array.isArray(processedFiles) ? processedFiles : [])
+          // Keep normal history compaction. Only charge the prompt for
+          // attachments whose text is actually going into it.
+          const __attachmentTokens = (!directWordCover && Array.isArray(processedFiles) ? processedFiles : [])
             .reduce((acc, f) => acc + contextWindow.estimateTokens(String(f?.extractedText || '')), 0);
           const __compactionPlan = conversationCompactor.planCompaction({
             model: actualModel,
@@ -6967,7 +6970,7 @@ router.post(
       // one clarifying question, emit it as a normal assistant turn
       // and end the SSE stream. The user's next message naturally
       // becomes the disambiguating reply, no extra wiring required.
-      if (intentTriageDecision && intentTriageDecision.action === 'ask' && intentTriageDecision.question) {
+      if (!directWordCover && intentTriageDecision && intentTriageDecision.action === 'ask' && intentTriageDecision.question) {
         turnProgress.settleAll();
         turnProgress.note('clarify', 'Necesito una aclaración antes de seguir', { tool: 'plan' });
         const triageOptions = Array.isArray(intentTriageDecision.options)
