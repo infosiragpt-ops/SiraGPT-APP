@@ -836,10 +836,12 @@ function buildSemanticIntentAnalysis({
   const recent = Array.isArray(conversationHistory) ? conversationHistory.slice(-4) : [];
   const hasPicture = list => Array.isArray(list) && list.some(isImageAttachment);
   const last = recent.at(-1);
+  const current = Array.isArray(files) && files.length ? files : (last?.role === 'user' ? last.files : null);
   const contract = buildUniversalTaskContract({
     rawUserRequest: prompt,
     imageContext: {
-      hasImageAttachment: hasPicture(files) || (last?.role === 'user' && hasPicture(last.files)),
+      hasImageAttachment: hasPicture(current),
+      otherFilesOnly: Boolean(Array.isArray(current) && current.length && !hasPicture(current)),
       hasRecentImage: recent.some(message => hasPicture(message?.files)),
     },
     fileIds,
@@ -866,7 +868,7 @@ function buildSemanticIntentAnalysis({
   });
   const runtimeProfile = buildEnterpriseRuntimeProfile(contract, graph);
   const signals = buildDomainSignals(prompt, tokenIntelligence);
-  const documentUnderstandingOverride = !signals.goalCommand && (
+  const documentUnderstandingOverride = !signals.goalCommand && contract.pipeline !== 'ImagePipeline' && (
     shouldAnswerFromExistingDocument(prompt)
     || Boolean(tokenIntelligence.context?.asks_existing_document_question)
   );

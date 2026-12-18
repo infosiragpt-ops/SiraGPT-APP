@@ -740,3 +740,26 @@ test('image typography preserves quoted misspellings without converting them int
   assert.equal(brief.frame, '3:4');
   assert.doesNotMatch(directive.resolveGenerationDirective('Crea un logo 3D a la izquierda').prompt, /centered|vector style/);
 });
+
+test('brief variations request an isolated original, never a modified scene or a second source', async () => {
+  const { backgroundIntent, cutoutEligible } = require('../src/services/media/image-request-cues');
+  for (const text of [
+    'haz transparente el fondo', 'haz que el fondo sea transparente',
+    'déjalo sin fondo, porfavor', 'quítale el fondo sin cambiar el texto',
+    'quita el fondo y deja solo el logo', 'Elimina el fondo pero no modifiques el logotipo',
+    'quitale el fondo de esta imagen y dame un PNG', 'remove the background, please',
+  ]) assert.equal(backgroundIntent(text), 'cutout', text);
+  for (const text of ['cambia el fondo a blanco', 'quita el fondo y redibuja el logo',
+    'quita el fondo y ponlo en el parque', 'borra el gato del fondo', 'quita el fondo y la sombra',
+    'ponle fondo transparente y agranda el título', 'crea un logo sin fondo',
+  ]) assert.notEqual(backgroundIntent(text), 'cutout', text);
+  const params = { intent: 'cutout', sourceCount: 1, operation: 'edit', target: 'el fondo' };
+  assert.equal(cutoutEligible(params), true);
+  for (const conflicting of [{ sourceCount: 2 }, { target: 'el texto' }, { count: 2 }, { selection: {} }, { mask: 'mask' }]) {
+    assert.equal(cutoutEligible({ ...params, ...conflicting }), false);
+  }
+  const { calls, request } = await harness({ input: await logoFixture(), references: ['logo'] });
+  await request({ prompt: 'usa esta foto para una portada de Facebook', fileId: 'logo', aspectRatio: '1:1' });
+  assert.equal(calls.edit[0].aspectRatio, '16:9');
+  assert.equal(calls.generate.length, 0);
+});

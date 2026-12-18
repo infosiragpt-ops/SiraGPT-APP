@@ -216,7 +216,9 @@ const TEXT_DELIVERABLE_CUE_RE = new RegExp(`\\b(?:crea(?:me)?|genera(?:me)?|haz(
 function detectReferenceCue(text) {
   const norm = canonicalText(text);
   if (!norm || REFERENCE_CUE_QUESTION_FRAME_RE.test(norm) || TEXT_DELIVERABLE_CUE_RE.test(norm)) return false;
-  return REFERENCE_CUE_RE.test(norm);
+  return REFERENCE_CUE_RE.test(norm)
+    || (/\b(?:usa|utiliza|use) (?:esta|este|mi|la|el|this|my) (?:foto|imagen|logo|photo|image)\b/.test(norm)
+      && FOLLOWUP_DELIVERABLE_PREP_RE.test(norm));
 }
 
 // A creation request whose material is the attachment and whose DELIVERABLE

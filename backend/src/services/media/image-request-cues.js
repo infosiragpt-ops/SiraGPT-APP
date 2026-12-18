@@ -17,7 +17,7 @@ function positiveCues(text) {
 // Only a direct object counts. "Quita el perro del fondo" is an object
 // edit, and "quiero un logo sin fondo" is a new generation.
 const REMOVE = /\b(?:(?:quita(?:le|rle|r|me|s)?|quites|elimina(?:le|rle|r|me|s)?|elimines|borra(?:le|r|me)?|borres|remueve(?:le)?|retira(?:le|r)?|saca(?:le|r)?) (?:solo |unicamente )?(?:(?:el|su|este) )?fondo|(?:remove|erase|delete|strip) (?:(?:the|this|its|image|photo) ){0,2}background|background removal)\b/;
-const ALPHA = /\b(?:sin (?:el )?fondo|fondo (?:totalmente )?transparente|transparent background|background transparent|without (?:a |the )?background|no background)\b/;
+const ALPHA = /\b(?:sin (?:el )?fondo|fondo (?:(?:sea|quede) )?(?:totalmente )?transparente|transparente (?:el |su )?fondo|transparent background|background transparent|without (?:a |the )?background|no background)\b/;
 const KEEP = /\b(?:no (?:le |me )?(?:quit\w*|elimin\w*|borr\w*|remuev\w*|quiero|hagas|dejes)|sin (?:quitar|eliminar|borrar)|(?:don't|do not|never|without) (?:remov\w*|eras\w*|delet\w*))\b[^.,;]{0,28}\b(?:fondo|background)\b/;
 const REPLACE = /\b(?:sustitu\w*|reemplaz\w*|replace|swap)\b|\b(?:cambia\w*|change|pon(?:le|lo|la)?|coloca(?:lo|la)?|agrega|anade|add|use|set|put)\b[^.,;]{0,35}\b(?:otro|uno|fondo|background|paisaje|escena|blanco|negro|azul|white|black|blue|new|en|in|on)\b|\b(?:fondo|background) (?:por|con|para poner|with|to) (?!transparen)\S+/;
 const ASK = /^(?:por favor |please )?(?:como (?!portada|banner|cover|miniatura|historia|foto de perfil)|how |explica(?:me)? |ensena(?:me)? |dime como |que (?!sea|tenga|este|quede)|what |why |por que |tutorial |consejos |pasos |instrucciones |show me how |explain |describe )|\b(?:prompt para|prompt for|tutorial|pasos para|codigo para|script para|instructions for|ideas para|ayuda para aprender)\b/;
@@ -47,8 +47,8 @@ function backgroundIntent(text) {
   if (removal && !ALPHA.test(norm) && REPLACE.test(norm)) return 'replace';
   const remainder = norm.replace(REMOVE, ' ').replace(ALPHA, ' ')
     .replace(/\b(?:y )?(?:conserva|manten) el sujeto original con transparencia real\b/, ' ')
-    .replace(/\b(?:sin (?:tocar|modificar|cambiar) (?:el resto|nada mas|el logo|la imagen)|(?:y )?(?:manten|conserva) (?:el logo|el resto|todo lo demas)(?: igual| intacto)?)\b/, ' ')
-    .replace(/\b(?:y )?(?:no (?:cambies|modifiques|toques) (?:el logo|nada mas)|(?:dame|devuelve(?:me)?|entrega(?:me)?) (?:un |el )?png|deja(?:la|lo)? transparente|con transparencia(?: real)?)\b/g, ' ')
+    .replace(/\b(?:(?:y|pero) )?(?:sin (?:tocar|modificar|cambiar|alterar)|no (?:cambies|modifiques|toques|alteres)|manten|conserva|deja(?:r)? solo) (?:el resto|nada mas|el logo(?:tipo)?|la imagen|el texto|todo lo demas)(?: igual| intacto)?\b/, ' ')
+    .replace(/\b(?:y )?(?:(?:dame|devuelve(?:me)?|entrega(?:me)?) (?:un |el )?png|deja(?:la|lo)? transparente|con transparencia(?: real)?)\b/g, ' ')
     .replace(/\b(?:puedes|podrias|can you|could you|quiero|necesito|que|solo|solamente|unicamente|ahora|deja(?:la|lo|me)?|haz(?:la|lo)?|pon(?:le)?|con|me|le|a|al|de|del|en|la|el|mi|este|esta|esa|ese|imagen|foto|fotografia|logo|logotipo|archivo|adjunt[ao]|anterior|png|transparente|from|this|the|my|it|image|photo|picture|file|attached|make|with|as|just|only|transparent)\b/g, '')
     .trim();
   if ((!remainder || remainder === 'y') && !String(text).match(LITERAL)) return 'cutout';
