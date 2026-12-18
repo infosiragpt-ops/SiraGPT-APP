@@ -784,3 +784,30 @@ test('edit_image pivots implicit chat-history follow-ups on generation-only mode
   assert.equal(explicit.ok, false);
   assert.equal(explicit.code, 'image_edit_unsupported');
 });
+
+test('automatic image routing in chat edits the source even when the tool call suggests a new picture', async () => {
+  const sharp = require('sharp');
+  const file = path.join(ARTIFACT_DIR, 'mark.png');
+  await sharp({ create: { width: 120, height: 120, channels: 3, background: '#ffffff' } })
+    .composite([{ input: { create: { width: 80, height: 70, channels: 3, background: '#2b3769' } } }]).png().toFile(file);
+  const record = { id: 'mark', filename: 'mark.png', userId: 'user-1', mimeType: 'image/png', path: file };
+  const ctx = fakeCtx({ userQuery: 'quitale el fondo a esta imagen', fileIds: ['mark'], fileMetadata: [record],
+    imageModel: 'fal-ai/flux-pro/v1.1', imageProvider: 'fal',
+    prisma: { file: { findMany: async () => [record], findFirst: async () => record }, message: { findMany: async () => [] } } });
+  engineCanEdit = () => false;
+  const result = await tool('generate_image').execute({ prompt: 'a new logo' }, ctx);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.executedTool, 'edit_image');
+  assert.equal(engineCalls.edit.length + engineCalls.generate.length, 0);
+  assert.ok(ctx._events.some(e => e.type === 'file_artifact'));
+});
+
+test('automatic image routing in chat preserves numeric frames and avoids introducing a vivid default', async () => {
+  const prompt = 'Crea una imagen 9:16 en blanco y negro de un par de gatos sin logos';
+  await tool('generate_image').execute({ prompt: 'vivid cats', style: 'vivid', aspectRatio: 'square' }, fakeCtx({ userQuery: prompt }));
+  const spec = engineCalls.generate[0];
+  assert.match(spec.prompt, /blanco y negro/);
+  assert.equal(spec.aspectRatio, '9:16');
+  assert.equal(spec.n, 1);
+  assert.doesNotMatch(spec.prompt, /vivid colors|monogram|vector style/i);
+});

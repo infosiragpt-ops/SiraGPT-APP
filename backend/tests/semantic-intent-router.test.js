@@ -244,3 +244,42 @@ describe('negative-intent guards (improvement #2)', () => {
     assert.equal(out.realtimeLookup, true);
   });
 });
+
+test('ordinary chat uses the same visual operation as Images for commands and contextual follow-ups', () => {
+  const files = [{ fileId: 'brand', mimeType: 'image/png' }];
+  for (const [text, primary] of [
+    ['quitale el fondo a esta imagen', 'image_editing'],
+    ['déjala sin fondo', 'image_editing'],
+    ['haz transparente el fondo', 'image_editing'],
+    ['quiero que le quites el fondo a esta imagen', 'image_editing'],
+    ['usa esta foto para una portada de Facebook', 'image_editing'],
+    ['reemplaza el fondo por un cielo azul', 'image_editing'],
+    ['ahora en azul', 'image_editing'],
+    ['crea un banner de un gato', 'image_generation'],
+    ['un perro como portada de Facebook', 'image_generation'],
+    ['¿Puedes hacerme una imagen de un perro?', 'image_generation'],
+    ['Edita el PNG', 'image_editing'],
+    ['crea una imagen de un perro como portada de Facebook', 'image_generation'],
+  ]) {
+    const result = buildSemanticIntentAnalysis({
+      rawUserRequest: text,
+      conversationHistory: [{ role: 'user', content: text, files: primary === 'image_editing' ? files : [] }],
+    });
+    assert.equal(result.intent, 'image', text);
+    assert.equal(result.contract.primary_intent, primary, text);
+  }
+  assert.equal(buildSemanticIntentAnalysis({ rawUserRequest: 'Quítale el fondo' }).contract.primary_intent, 'image_editing');
+});
+
+test('discussing a picture, declining an edit or attaching a document does not request image work', () => {
+  for (const text of [
+    '¿Cómo quito el fondo de una imagen de un perro?', 'No le quites el fondo a esta imagen',
+    'dame una descripción de una foto de un gato', 'quiero que me expliques cómo quitar el fondo a esta foto',
+    'dame un prompt para una imagen de un perro', 'genera un texto alternativo para esta foto',
+    '¿Qué dice esta foto?', 'quita el fondo de esta diapositiva', 'quítale el fondo a este documento',
+    'traduce «crea una imagen de un perro» al inglés', 'ahora en azul', 'quita el fondo',
+  ]) {
+    const result = buildSemanticIntentAnalysis({ rawUserRequest: text, files: [{ fileId: 'doc', mimeType: 'application/pdf' }] });
+    assert.notEqual(result.intent, 'image', text);
+  }
+});

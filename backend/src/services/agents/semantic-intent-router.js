@@ -11,6 +11,7 @@
  */
 
 const crypto = require('crypto');
+const { isImageAttachment } = require('./media-intent');
 const {
   buildUniversalTaskContract,
   validateUniversalTaskContract,
@@ -830,8 +831,19 @@ function buildSemanticIntentAnalysis({
     currentPrompt: prompt,
     files,
   });
+  // The client can send the current upload on the last user message.
+  // Only picture metadata counts as visual context, never arbitrary file IDs.
+  const recent = Array.isArray(conversationHistory) ? conversationHistory.slice(-4) : [];
+  const hasPicture = list => Array.isArray(list) && list.some(isImageAttachment);
+  const last = recent.at(-1);
+  const current = Array.isArray(files) && files.length ? files : (last?.role === 'user' ? last.files : null);
   const contract = buildUniversalTaskContract({
     rawUserRequest: prompt,
+    imageContext: {
+      hasImageAttachment: hasPicture(current),
+      otherFilesOnly: Boolean(Array.isArray(current) && current.length && !hasPicture(current)),
+      hasRecentImage: recent.some(message => hasPicture(message?.files)),
+    },
     fileIds,
     tokenAnalysis: tokenIntelligence,
   });
@@ -856,7 +868,7 @@ function buildSemanticIntentAnalysis({
   });
   const runtimeProfile = buildEnterpriseRuntimeProfile(contract, graph);
   const signals = buildDomainSignals(prompt, tokenIntelligence);
-  const documentUnderstandingOverride = !signals.goalCommand && (
+  const documentUnderstandingOverride = !signals.goalCommand && contract.pipeline !== 'ImagePipeline' && (
     shouldAnswerFromExistingDocument(prompt)
     || Boolean(tokenIntelligence.context?.asks_existing_document_question)
   );

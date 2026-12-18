@@ -26,8 +26,8 @@ const fixtureDir = fs.mkdtemp(path.join(os.tmpdir(), 'image-handler-'));
 after(async () => fs.rm(await fixtureDir, { recursive: true, force: true }));
 const image = (color, width = 8, height = 4) => sharp({ create: { width, height, channels: 4, background: color } }).png().toBuffer();
 
-async function harness({ source = true, chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null } = {}) {
-  const sourceBytes = await image('#de2070'); const outputBytes = await image('#1040fa');
+async function harness({ input, source = true, chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null } = {}) {
+  const sourceBytes = input || await image('#de2070'); const outputBytes = await image('#1040fa');
   const dir = await fixtureDir;
   const sourcePath = path.join(dir, 'source.png'); await fs.writeFile(sourcePath, sourceBytes);
   const calls = { generate: [], edit: [], saves: [], messages: [], reads: 0 };
@@ -621,4 +621,145 @@ test('composer prompt obedience (FLUX 1.1 Pro): "crea una imagen de un perro cel
   );
   assert.doesNotMatch(sentPrompt, /\bbrown\b|\borange\b|\btan\b|\bgray\b|\bgrey\b|\bmerle\b|chiaroscuro|warm tungsten/i);
   assert.equal(res.body.files[0].ragArchetype, 'faithful_subject_focus');
+});
+
+async function logoFixture() {
+  return sharp(Buffer.from('<svg width="150" height="208" xmlns="http://www.w3.org/2000/svg">'
+    + '<linearGradient id="g"><stop stop-color="#27192a"/><stop offset="1" stop-color="#492236"/></linearGradient>'
+    + '<rect width="150" height="208" fill="url(#g)"/><circle cx="19" cy="27" r="3" fill="#382536"/>'
+    + '<rect x="49" y="65" rx="17" width="80" height="80" fill="#e84066"/>'
+    + '<path fill="white" d="M69 85h40v10H94v30H84V95H69z"/>'
+    + '<circle cx="110" cy="119" r="6" fill="#27192a"/></svg>')).png().toBuffer();
+}
+
+test('automatic image routing cuts out the uploaded logo without regenerating or changing model', async () => {
+  const input = await logoFixture();
+  const { request, calls } = await harness({ input, editable: false, references: ['logo'] });
+  const res = await request({ prompt: 'quitale el fondo a esta imagen', fileId: 'logo', referenceFileIds: ['logo'],
+    aspectRatio: '16:9', provider: 'Fal', model: 'fal-ai/flux-pro/v1.1' });
+  assert.equal(res.statusCode, 200, res.body.error);
+  assert.equal(calls.edit.length + calls.generate.length, 0);
+  assert.equal(calls.saves.length, 1);
+  const file = res.body.files[0];
+  assert.equal(res.body.tokens, 0);
+  assert.equal(file.parentFileId, 'logo');
+  assert.equal(file.background, 'transparent');
+  assert.deepEqual(JSON.parse(calls.messages[0].files).map(f => f.fileId), ['logo']);
+  const { data, info } = await sharp(calls.saves[0].buffer).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  assert.deepEqual([info.width, info.height], [150, 208]);
+  const pixel = (x, y) => Array.from(data.subarray((150 * y + x) * 4, (150 * y + x) * 4 + 4));
+  assert.equal(pixel(0, 0)[3], 0);
+  assert.equal(pixel(19, 27)[3], 0);
+  assert.equal(pixel(149, 207)[3], 0);
+  assert.deepEqual(pixel(89, 100), [255, 255, 255, 255]);
+  assert.deepEqual(pixel(110, 119), [39, 25, 42, 255], 'enclosed detail matching background survives');
+  assert.deepEqual(pixel(59, 100), [232, 64, 102, 255]);
+});
+
+test('automatic image routing binds real alpha for uncertain cutouts and never invents a missing source', async () => {
+  const prompt = 'Quítale el fondo a esta imagen';
+  const { request, calls } = await harness();
+  await request({ prompt, fileId: 'beach' });
+  assert.equal(calls.edit[0].background, 'transparent');
+  const missing = await harness({ source: false });
+  assert.equal((await missing.request({ prompt })).body.code, 'image_source_required');
+  assert.equal(missing.calls.generate.length, 0);
+  const blocked = await harness({ input: await logoFixture(), chatOwned: false });
+  assert.equal((await blocked.request({ prompt, fileId: 'beach' })).statusCode, 404);
+  assert.equal(blocked.calls.saves.length, 0);
+});
+
+test('automatic image routing respects replacement, additional edits and questions', async () => {
+  const { request, calls } = await harness({ input: await logoFixture() });
+  for (const prompt of ['Quita el fondo y pon uno azul', 'Pon un fondo blanco', 'Quita el perro del fondo']) {
+    await request({ prompt, fileId: 'beach' });
+    assert.equal(calls.edit.at(-1)?.background, undefined, prompt);
+  }
+  assert.equal(calls.edit.length, 3);
+  await request({ prompt: 'Quita el fondo y mejora la iluminación', fileId: 'beach' });
+  assert.equal(calls.edit.length, 4);
+  assert.equal(calls.edit[3].background, 'transparent');
+  const { detectMediaIntents } = require('../src/services/agents/media-intent');
+  const high = (text) => detectMediaIntents(text, { hasImageAttachment: true }).filter(i => i.confidence === 'high');
+  for (const text of ['Fondo transparente, por favor', 'déjala sin fondo', 'Remove the background', 'puedes quitarle el fondo?']) {
+    assert.equal(high(text)[0]?.tool, 'edit_image', text);
+  }
+  for (const text of ['¿Cómo le quito el fondo a esta imagen?', 'No le quites el fondo', 'Explícame cómo borrar el fondo', '¿Qué se ve en esta foto?']) {
+    assert.equal(high(text).length, 0, text);
+  }
+});
+
+test('automatic image routing keeps social format, explicit placement, literal text and custom colors', async () => {
+  const { request, calls } = await harness({ source: false });
+  for (const prompt of ['Crea una portada de Facebook de un perro a la izquierda sin logo ni texto en blanco y negro',
+    'Crea una imagen de un perro como portada de Facebook', 'Crea una portada de Facebook con el título «LOGO 9:16» y fondo azul #003355']) {
+    await request({ prompt });
+    const spec = calls.generate.at(-1);
+    assert.equal(spec.aspectRatio, '16:9');
+    assert.match(spec.prompt, /full.bleed/i);
+    assert.doesNotMatch(spec.prompt, /monogram|#3B82F6|centered logo|lettering inside/i);
+  }
+  assert.match(calls.generate[0].prompt, /a la izquierda/);
+  assert.doesNotMatch(calls.generate[0].prompt, /free of: [^.]*blanco y negro/);
+  assert.match(calls.generate[2].prompt, /LOGO 9:16/);
+  assert.match(calls.generate[2].prompt, /#003355/);
+});
+
+test('a direct cutout reuses the prior image without rendering a replacement or dropping extra edits', async () => {
+  const input = await logoFixture();
+  const { request, calls } = await harness({ input, editable: false });
+  const result = await request({ prompt: 'Quita el fondo por favor', model: 'fal-ai/flux-pro/v1.1', provider: 'Fal' });
+  assert.equal(result.statusCode, 200, result.body.error);
+  assert.equal(result.body.files[0].parentFileId, 'beach');
+  assert.equal(result.body.files[0].processing, 'local-cutout');
+  assert.equal(result.body.files[0].version, 3);
+  const additional = await request({ prompt: 'Quita el fondo y añade un sombrero', fileId: 'beach' });
+  assert.equal(additional.body.code, 'E_PARAMS');
+  assert.equal(calls.saves.length, 1);
+  assert.equal(calls.generate.length + calls.edit.length, 0);
+});
+
+test('cutout confidence rejects cropped, blank and corrupt images, respects cancellation and existing alpha', async () => {
+  const { cutoutBackground } = require('../src/services/media/image-cutout');
+  const input = await logoFixture();
+  const png = await cutoutBackground(input);
+  assert.ok(png);
+  const twice = await cutoutBackground(png);
+  assert.deepEqual(await sharp(twice).raw().toBuffer(), await sharp(png).raw().toBuffer());
+  const cropped = await sharp(input).extract({ left: 0, top: 0, width: 99, height: 120 }).png().toBuffer();
+  for (const inputBytes of [cropped, Buffer.from('invalid'), await image('white', 100, 100), await image('transparent', 100, 100)]) {
+    assert.equal(await cutoutBackground(inputBytes), null);
+  }
+  await assert.rejects(cutoutBackground(input, { signal: AbortSignal.abort() }), { name: 'AbortError' });
+});
+
+test('image typography preserves quoted misspellings without converting them into styles or dimensions', () => {
+  const directive = require('../src/services/agents/image-directive');
+  const brief = directive.resolveGenerationDirective('Crea una iamgen de un perro con el texto «LGOO fotos orisontal» en vertical');
+  assert.match(brief.prompt, /«LGOO fotos orisontal»/);
+  assert.equal(brief.frame, '3:4');
+  assert.doesNotMatch(directive.resolveGenerationDirective('Crea un logo 3D a la izquierda').prompt, /centered|vector style/);
+});
+
+test('brief variations request an isolated original, never a modified scene or a second source', async () => {
+  const { backgroundIntent, cutoutEligible } = require('../src/services/media/image-request-cues');
+  for (const text of [
+    'haz transparente el fondo', 'haz que el fondo sea transparente',
+    'déjalo sin fondo, porfavor', 'quítale el fondo sin cambiar el texto',
+    'quita el fondo y deja solo el logo', 'Elimina el fondo pero no modifiques el logotipo',
+    'quitale el fondo de esta imagen y dame un PNG', 'remove the background, please',
+  ]) assert.equal(backgroundIntent(text), 'cutout', text);
+  for (const text of ['cambia el fondo a blanco', 'quita el fondo y redibuja el logo',
+    'quita el fondo y ponlo en el parque', 'borra el gato del fondo', 'quita el fondo y la sombra',
+    'ponle fondo transparente y agranda el título', 'crea un logo sin fondo',
+  ]) assert.notEqual(backgroundIntent(text), 'cutout', text);
+  const params = { intent: 'cutout', sourceCount: 1, operation: 'edit', target: 'el fondo' };
+  assert.equal(cutoutEligible(params), true);
+  for (const conflicting of [{ sourceCount: 2 }, { target: 'el texto' }, { count: 2 }, { selection: {} }, { mask: 'mask' }]) {
+    assert.equal(cutoutEligible({ ...params, ...conflicting }), false);
+  }
+  const { calls, request } = await harness({ input: await logoFixture(), references: ['logo'] });
+  await request({ prompt: 'usa esta foto para una portada de Facebook', fileId: 'logo', aspectRatio: '1:1' });
+  assert.equal(calls.edit[0].aspectRatio, '16:9');
+  assert.equal(calls.generate.length, 0);
 });

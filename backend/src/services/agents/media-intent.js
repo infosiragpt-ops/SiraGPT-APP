@@ -1,5 +1,7 @@
 'use strict';
 
+const { backgroundIntent, unquoted, positiveCues, imageDiscussion, extractQuotedTypography } = require('../media/image-request-cues');
+
 /**
  * media-intent — deterministic, bilingual (ES/EN) detector that maps a
  * chat message to a concrete media-generation INTENT and extracts the
@@ -60,10 +62,11 @@ function canonicalNorm(text) {
 const VIDEO_NOUNS = /\b(videos?|videoclips?|clips?|reels?|cortometrajes?|animaciones?|animacion|metraje|trailer|teaser)\b/;
 const MUSIC_NOUNS = /\b(canciones?|cancion|musica|music|melodi(?:a|as)|instrumental(?:es)?|soundtracks?|banda sonora|jingles?|tema musical|temas musicales|beats?|songs?|tune)\b/;
 const AUDIO_NOUNS = /\b(audios?|voz|voces|narracion(?:es)?|narra|locucion(?:es)?|podcasts?|voiceover|voice over|audiolibros?|dictado|tts|speech|doblaje|voz en off)\b/;
-const IMAGE_NOUNS = /\b(imagen(?:es)?|imagenes|fotos?|fotografias?|fotografia|ilustracion(?:es)?|ilustracion|dibujos?|logos?|logotipos?|posters?|afiches?|renders?|retratos?|wallpapers?|fondo de pantalla|pinturas?|stickers?|avatares?|avatar|iconos?|portadas?|images?|image|photos?|pictures?|drawings?|illustrations?|artwork)\b/;
+const IMAGE_NOUNS = /\b(png|jpg|jpeg|webp|imagen(?:es)?|imagenes|fotos?|fotografias?|fotografia|ilustracion(?:es)?|ilustracion|dibujos?|logos?|logotipos?|posters?|afiches?|renders?|retratos?|wallpapers?|fondo de pantalla|pinturas?|stickers?|avatares?|avatar|iconos?|portadas?|banners?|miniaturas?|thumbnails?|flyers?|images?|image|photos?|pictures?|drawings?|illustrations?|artwork)\b/;
 
 // A create / transform verb makes the intent unambiguous. Bilingual stems.
 const CREATE_VERB = /\b(cr[ée]a(?:me|r|las?|los?)?|cre[ée]me|gener(?:a|ame|ar|en?|alas?)|haz(?:me|melo|lo|los|las)?|hag(?:a|ame|amos)|elabor(?:a|ame|ar)|dibuj(?:a|ame|ar)|dise[nñ](?:a|ame|ar|o)|compon(?:e|me|er|gas)|produce|produce?me|prepar(?:a|ame)|construy(?:e|eme)|quiero|necesito|dame|ponme|pon|crea\b|make|create|generate|draw|compose|produce|design|build|render|i want|i need|give me)\b/;
+const POLITE_IMAGE_CREATE = /\b(?:puedes|podrias) hacer(?:me)?\b/;
 const QUESTION_START = /^[\s¿?]*(?:que|what|como|how|por que|why|cual|cuanto|cuando)\b/;
 const DRAW_VERB_ONLY = /\b(?:dibuj(?:a|ame|amelo|ar)|pint(?:a|ame)|ilustr(?:a|ame)|draw(?:\s+me)?|sketch|paint(?:\s+me)?)\b/;
 const MEDIA_IDEATION_OR_LEARNING = /\b(?:ideas?|consejos?|tips?|sugerencias?|guiones?|guion|scripts?|storyboards?|tutorial(?:es)?|aprender|aprende|ensename|explicame)\b.{0,50}\b(?:videos?|videoclips?|clips?|reels?)\b|\b(?:videos?|videoclips?|clips?|reels?)\b.{0,50}\b(?:ideas?|consejos?|tips?|sugerencias?|guiones?|guion|scripts?|storyboards?|tutorial(?:es)?|aprender)\b/;
@@ -267,7 +270,7 @@ const EDIT_VERB = /\b(edita(?:r|me|la|lo)?|modific(?:a|ame|ar|alo|ala)|retoc(?:a
 
 // One noun list for every "existing image" reference below, so a noun added
 // here («captura») classifies the same in both forms.
-const IMAGE_REF_NOUN = 'imagen(?:es)?|foto(?:s|grafias?)?|ilustracion(?:es)?|dibujos?|logos?|logotipos?|retratos?|avatar(?:es)?|capturas?|screenshots?|images?|photos?|pictures?|drawings?';
+const IMAGE_REF_NOUN = 'png|jpg|jpeg|webp|imagen(?:es)?|foto(?:s|grafias?)?|ilustracion(?:es)?|dibujos?|logos?|logotipos?|retratos?|avatar(?:es)?|capturas?|screenshots?|images?|photos?|pictures?|drawings?';
 
 // A reference to an EXISTING image ("esta foto", "la imagen", "mi logo",
 // "the picture") — required so edit verbs inside generation requests
@@ -349,7 +352,7 @@ const NEW_SUBJECT_CREATION_GUARD_RE = /\b(?:otra|otro|nuev[oa]s?|another|differe
 const FOLLOWUP_EXCLUDE_RE = /\b(?:diapositivas?|laminas?|slides?|ppt|pptx|presentacion(?:es)?|documento|docx|word|excel|xlsx|hoja|celdas?|paginas?|parrafos?|codigo|script|funcion|programa|python|javascript|html|css|sql|videos?|clips?|cancion(?:es)?|musica|audio|voz|narracion|tabla|grafic[oa]s?|informe|reporte|archivo|texto del|redaccion|resumen)\b/;
 // A deck / document / code deliverable: never an image request, even when
 // an image is attached as material («crea una ppt con esta imagen de fondo»).
-const OFFICE_DELIVERABLE_SOURCE = 'ppt|pptx|powerpoint|presentacion(?:es)?|diapositivas?|laminas?|slides?|deck|word|docx|excel|xlsx|hoja de calculo|celdas?|html|css|codigo|script|pagina web|sitio web|documents?|spreadsheets?|presentations?';
+const OFFICE_DELIVERABLE_SOURCE = 'documentos?|ppt|pptx|powerpoint|presentacion(?:es)?|diapositivas?|laminas?|slides?|deck|word|docx|excel|xlsx|hoja de calculo|celdas?|html|css|codigo|script|pagina web|sitio web|documents?|spreadsheets?|presentations?';
 const OFFICE_DELIVERABLE_RE = new RegExp(`\\b(?:${OFFICE_DELIVERABLE_SOURCE})\\b`);
 // «ponle esta foto al excel», «put this photo in the deck»: the document is
 // the destination of the picture.
@@ -422,6 +425,7 @@ function isImageFollowupCandidate(text) {
   if (!norm || OFFICE_DELIVERABLE_RE.test(norm)) return false;
   // «crea una versión anime de esta foto» names the chat's photo as its
   // material; worth one bounded history read.
+  if (backgroundIntent(text) === 'cutout') return true;
   if (DEMONSTRATIVE_RE.test(norm) && detectReferenceCue(text)) return true;
   return detectImageFollowupEdit(norm);
 }
@@ -436,7 +440,7 @@ function isImageFollowupCandidate(text) {
  * @returns {boolean}
  */
 function detectImageEditIntent(text, opts = {}) {
-  const norm = canonicalNorm(text);
+  const norm = canonicalNorm(unquoted(text));
   if (!norm) return false;
   try {
     if (getImageDirective().detectImageReframe(text)) return true;
@@ -445,6 +449,10 @@ function detectImageEditIntent(text, opts = {}) {
   // picture sits in the chat («cambia el fondo de la diapositiva a azul»).
   if (documentDeliverableVeto(norm)) return false;
   if (LOOK_REQUEST_RE.test(norm)) return false;
+  const background = backgroundIntent(text);
+  if (imageDiscussion(text)) return false;
+  if (background === 'cutout' || (background === 'transparent-edit' && !STRICT_CREATE_VERB.test(norm))) return true;
+  if (background === 'alpha' && /\b(?:quiero|necesito|dame|want|need) (?:una?|otra?|a|an)\b/.test(norm)) return false;
   const explicitImageRef = ANY_IMAGE_REF.test(norm);
   if (FOLLOWUP_EXCLUDE_RE.test(norm) && !explicitImageRef) return false;
   // "genera una imagen como esta", "crea un banner con este logo": the
@@ -468,29 +476,15 @@ function detectImageEditIntent(text, opts = {}) {
   return false;
 }
 
-const QUOTED_LETTERING_CUE_RE = /\b(?:que\s+diga|con\s+el\s+texto|con\s+la\s+frase|con\s+el\s+titulo|con\s+las\s+palabras|letrero|rotulo|cartel\s+con|texto\s*:|titulo\s*:|with\s+(?:the\s+)?text|that\s+says|reading|saying|titled|headline)\b/;
-const QUOTED_TYPO_DELIVERABLE_RE = /\b(?:logos?|logotipos?|posters?|cartel(?:es)?|afiches?|flyers?|portadas?|covers?|banners?|miniaturas?|thumbnails?|infografi(?:a|as)|etiquetas?|packaging|empaque|camisetas?|letreros?|neones?)\b/;
 const IMAGE_DOCUMENT_GROUNDING_RE = new RegExp([
   '\\b(?:segun|basad[oa]s?\\s+en|a\\s+partir\\s+de|tomando\\s+de|descrit[oa]s?\\s+en|mencionad[oa]s?\\s+en)\\s+(?:el\\s+|la\\s+|los\\s+|las\\s+|mi\\s+|nuestro\\s+|este\\s+|esta\\s+)?(?:documento|documentos|pdf|informe|reporte|manual(?:\\s+de\\s+marca)?|guia(?:\\s+de\\s+estilo)?|brand\\s*book|presentacion|deck|archivo|ficha\\s+tecnica|brief)\\b',
   '\\b(?:manual\\s+de\\s+marca|identidad\\s+de\\s+(?:la\\s+)?marca|paleta\\s+de\\s+(?:la\\s+)?marca|colores\\s+corporativos|brand\\s+guidelines|brand\\s+book|style\\s+guide)\\b',
   '\\b(?:according\\s+to|based\\s+on|described\\s+in)\\s+(?:the\\s+|this\\s+|my\\s+|our\\s+)?(?:document|pdf|report|brand\\s+book|style\\s+guide|deck|attached\\s+file|spec|brief)\\b',
 ].join('|'));
 
-function extractQuotedImageText(rawText, norm) {
-  if (!rawText || !norm) return null;
-  if (!QUOTED_LETTERING_CUE_RE.test(norm) && !QUOTED_TYPO_DELIVERABLE_RE.test(norm)) return null;
-  const out = [];
-  for (const re of [/"([^"\n]{1,72})"/g, /«([^»\n]{1,72})»/g, /“([^”\n]{1,72})”/g]) {
-    for (const m of String(rawText).matchAll(re)) {
-      const val = String(m[1] || '').replace(/\s+/g, ' ').trim();
-      if (val && !out.includes(val)) out.push(val);
-    }
-  }
-  return out.length ? out.slice(0, 3) : null;
-}
-
 /** Extract the per-kind specs the user stated in natural language. */
 function buildSpecsForKind(kind, norm, rawText) {
+  if (kind === 'image' || kind === 'image-edit') norm = canonicalNorm(positiveCues(rawText || norm));
   const durationSeconds = parseDurationSeconds(norm);
   const orientation = detectOrientation(norm);
   const style = detectStyle(norm);
@@ -503,8 +497,8 @@ function buildSpecsForKind(kind, norm, rawText) {
     const count = detectImageCount(norm);
     if (count && count > 1) specs.count = count;
     if (style) specs.style = style;
-    const quotedText = extractQuotedImageText(rawText, norm);
-    if (quotedText) specs.quotedText = quotedText;
+    const quotedText = extractQuotedTypography(rawText);
+    if (quotedText.length) specs.quotedText = quotedText;
     if (IMAGE_DOCUMENT_GROUNDING_RE.test(norm)) specs.documentGrounded = true;
     // Exact spoken image directive: concrete frame, typo-tolerant count and
     // — for edits — an explicit target. Never overrides the coarse specs
@@ -569,7 +563,7 @@ function detectMediaIntent(text) {
   const raw = String(text == null ? '' : text);
   if (!raw.trim()) return empty;
 
-  const norm = canonicalNorm(raw);
+  const norm = canonicalNorm(unquoted(raw));
 
   let kind = null;
   if (VIDEO_NOUNS.test(norm)) kind = 'video';
@@ -582,13 +576,13 @@ function detectMediaIntent(text) {
 
   if (!kind) return empty;
 
-  const hasCreateVerb = CREATE_VERB.test(norm);
+  const hasCreateVerb = CREATE_VERB.test(norm) || (kind === 'image' && POLITE_IMAGE_CREATE.test(norm));
   const specs = buildSpecsForKind(kind, norm, raw);
 
   // Confidence: an explicit create verb next to a media noun is a clear
   // "do it" request; a bare media noun is weaker (could be conversational).
   let confidence = 'medium';
-  if (QUESTION_START.test(norm) || MEDIA_IDEATION_OR_LEARNING.test(norm)) confidence = 'low';
+  if (QUESTION_START.test(norm) || MEDIA_IDEATION_OR_LEARNING.test(norm) || (kind === 'image' && imageDiscussion(raw))) confidence = 'low';
   else if (hasCreateVerb) confidence = 'high';
 
   return {
@@ -634,7 +628,7 @@ function isImageMediaRequest(text, opts = {}) {
   try { intents = detectMediaIntents(raw, { hasImageAttachment: true, ...opts }); } catch { return false; }
   if (intents.some((i) => i && i.kind === 'image-edit')) return true;
   if (!intents.some((i) => i && i.tool === 'generate_image' && i.confidence === 'high')) return false;
-  const norm = canonicalNorm(raw);
+  const norm = canonicalNorm(unquoted(raw));
   const withoutReferences = norm.replace(ANY_IMAGE_REF_GLOBAL, ' ');
   return IMAGE_NOUNS.test(withoutReferences);
 }
@@ -651,7 +645,8 @@ function isImageMediaRequest(text, opts = {}) {
 function classifyImageRequest(text, opts = {}) {
   const raw = String(text == null ? '' : text);
   if (!raw.trim()) return { operation: null, referenceGuided: false, reason: 'empty' };
-  const norm = canonicalNorm(raw);
+  const norm = canonicalNorm(unquoted(raw));
+  if (imageDiscussion(raw)) return { operation: null, referenceGuided: false, reason: 'image-discussion' };
   try {
     if (getImageDirective().detectImageReframe(raw)) return { operation: 'reframe', referenceGuided: false, reason: 'reframe' };
   } catch { /* parser optional */ }
@@ -674,6 +669,30 @@ function classifyImageRequest(text, opts = {}) {
   return { operation: null, referenceGuided: false, reason: 'no-image-intent' };
 }
 
+// Ordinary chat has no explicit Imágenes control. A noun that describes
+// an upload is not by itself a request to render it. Use the same edit,
+// reframe, negation and document guards as the image endpoint.
+function chatImageOperation(text, opts = {}) {
+  // Do not run fuzzy image-matching on long unrelated chat transcripts.
+  const plain = normalize(unquoted(text));
+  if (plain.length > 512 && !IMAGE_NOUNS.test(plain) && !DRAW_VERB_ONLY.test(plain)
+      && !/\b(?:fondo|background)\b/.test(plain)) return null;
+  const norm = canonicalNorm(plain);
+  if (!opts.hasImageAttachment && !opts.hasRecentImage
+      && !IMAGE_NOUNS.test(norm) && !DRAW_VERB_ONLY.test(norm)
+      && !/\b(?:fondo|background)\b/.test(norm)) return null;
+  if (VIDEO_NOUNS.test(norm) || MUSIC_NOUNS.test(norm) || AUDIO_NOUNS.test(norm)
+      || LOOK_REQUEST_RE.test(norm) || documentDeliverableVeto(norm)) return null;
+  const { operation } = classifyImageRequest(text, opts);
+  if (operation === 'edit' || operation === 'reframe') return operation;
+  if (operation !== 'generate' || QUESTION_START.test(norm)) return null;
+  if (/^(?:una? |an? )?[^?]{1,90}\b(?:como (?:una? )?portada (?:de|para)|as (?:a )?(?:facebook|youtube) cover)\b/.test(norm) && !/[?¿]/.test(text)) return operation;
+  if (DRAW_VERB_ONLY.test(norm) || /^(?:una? |an? )?(?:imagen|foto|image|photo) (?:de|of) /.test(norm)) return operation;
+  const requestsCreation = CREATE_VERB.test(norm) || POLITE_IMAGE_CREATE.test(norm);
+  if (requestsCreation && IMAGE_NOUNS.test(norm.replace(ANY_IMAGE_REF_GLOBAL, ' '))) return operation;
+  return null;
+}
+
 /**
  * Multi-intent variant of detectMediaIntent: detects EVERY media kind the
  * user asked for in a single message, so "crea un video y una foto de un
@@ -693,7 +712,7 @@ function classifyImageRequest(text, opts = {}) {
 function detectMediaIntents(text, opts = {}) {
   const raw = String(text == null ? '' : text);
   if (!raw.trim()) return [];
-  const norm = canonicalNorm(raw);
+  const norm = canonicalNorm(unquoted(raw));
 
   const kinds = [];
   if (VIDEO_NOUNS.test(norm)) kinds.push('video');
@@ -707,7 +726,7 @@ function detectMediaIntents(text, opts = {}) {
 
   if (!kinds.length) return [];
 
-  const hasCreateVerb = CREATE_VERB.test(norm);
+  const hasCreateVerb = CREATE_VERB.test(norm) || (kinds.includes('image') && POLITE_IMAGE_CREATE.test(norm));
   // "que sea de noche" after an image starts like a question but is a
   // follow-up edit; the short-continuation rule already vetted it.
   const followupEdit = kinds.includes('image-edit') && Boolean(opts.hasRecentImage || opts.hasImageAttachment) && detectImageFollowupEdit(norm);
@@ -844,6 +863,7 @@ module.exports = {
   detectMediaIntents,
   detectImageEditIntent,
   classifyImageRequest,
+  chatImageOperation,
   isImageFollowupCandidate,
   isImageMediaRequest,
   isImageAttachment,

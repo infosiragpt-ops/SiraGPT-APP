@@ -40,6 +40,7 @@ const {
   diversifyDocumentSources,
   queryFocusedExcerpt,
 } = require('../rag/document-retrieval');
+const { unquoted, positiveCues, extractQuotedTypography } = require('./image-request-cues');
 const { searchVisualDirectionCorpus } = require('./image-rag-corpus');
 const {
   extractMultimodalVisualDna,
@@ -75,7 +76,7 @@ function collapseSpaces(text) {
 
 const DIRECTION_HEAD_RE = /^(?:Reference continuity lock:\s*Depict the exact same subject[\s\S]*?or signature markings(?:;\s*mandatory active attributes:[^.]+)?\.(?:\s*Compose as a clean [0-9:]+ \([^)]+\) layout with balanced breathing room around the subject and zero unintended text or UI chrome\.)?\s*|Mandatory chromatic specification:\s*[^.]+\.\s*)/i;
 const INLINE_FIDELITY_RE = /\s*(?:Exact scene specification:|Exact edit target:)\s*[\s\S]*?(?=\s*(?:Image framing requirement:|Subject visual DNA \(keep consistent[^:]*\):|Mandatory visual state:|Reference visual attributes:|Series visual continuity:|Visual direction:|$))/i;
-const DIRECTION_TAIL_RE = /\s*(?:Subject visual DNA \(keep consistent[^:]*\):|Mandatory visual state:|Reference visual attributes:|Series visual continuity:|Visual direction:|\n\nReference visual attributes:|\n\nSeries visual continuity:|\n\nVisual direction:)[\s\S]*$/i;
+const DIRECTION_TAIL_RE = /\s*(?:Strict prompt obedience:|Subject visual DNA \(keep consistent[^:]*\):|Mandatory visual state:|Reference visual attributes:|Series visual continuity:|Visual direction:|\n\nReference visual attributes:|\n\nSeries visual continuity:|\n\nVisual direction:)[\s\S]*$/i;
 
 /**
  * Strip any previously appended Image RAG enrichment so re-directing a prompt
@@ -260,39 +261,6 @@ function neutralizeNamedArtistImitation(prompt) {
     neutralized: matchedNames.length > 0,
     matchedNames,
   };
-}
-
-// ── Quoted Typography Precision Extractor ─────────────────────────────────
-
-const EXPLICIT_LETTERING_CUE_RE = /\b(?:que\s+diga|con\s+el\s+texto|con\s+la\s+frase|con\s+el\s+titulo|con\s+las\s+palabras|letrero|rotulo|cartel\s+con|texto\s*:|titulo\s*:|with\s+(?:the\s+)?text|that\s+says|reading|saying|titled|headline)\b/i;
-const TYPOGRAPHIC_DELIVERABLE_RE = /\b(?:logos?|logotipos?|posters?|cartel(?:es)?|afiches?|flyers?|portadas?|covers?|banners?|miniaturas?|thumbnails?|infografi(?:a|as)|etiquetas?|packaging|empaque|camisetas?|letreros?|neones?)\b/i;
-
-/**
- * Extract exact quoted strings intended for on-image typographic rendering.
- */
-function extractQuotedTypography(text) {
-  const raw = String(text == null ? '' : text);
-  if (!raw) return [];
-  const norm = normalizePlain(raw);
-  const hasExplicitCue = EXPLICIT_LETTERING_CUE_RE.test(norm);
-  const hasTypoDeliverable = TYPOGRAPHIC_DELIVERABLE_RE.test(norm);
-  if (!hasExplicitCue && !hasTypoDeliverable) return [];
-
-  const matches = [];
-  const quotePatterns = [
-    /"([^"\n]{1,72})"/g,
-    /«([^»\n]{1,72})»/g,
-    /“([^”\n]{1,72})”/g,
-  ];
-  for (const re of quotePatterns) {
-    for (const m of raw.matchAll(re)) {
-      const val = collapseSpaces(m[1]);
-      if (val && val.length >= 1 && val.length <= 72 && !matches.includes(val)) {
-        matches.push(val);
-      }
-    }
-  }
-  return matches.slice(0, 3);
 }
 
 // ── Document Grounding & Visual Continuity Cue Detectors ──────────────────
@@ -1160,20 +1128,31 @@ function retrieveVisualDirection(query, {
   const facets = Array.isArray(hit.facets) ? hit.facets : [];
   const isFaithfulDefault = primary.id === 'faithful_subject_focus';
 
-  const segments = [
-    primary.cameraAndOptics,
-    primary.lightingAndColor,
-  ];
-  if (!isFaithfulDefault && primary.surfaceAndMaterial) {
+  const cues = normalizePlain(facetQuery ?? query);
+  const isCover = /\b(?:portadas?|covers?|banners?|cabecera|miniaturas?|thumbnails?)\b/.test(cues);
+  const wantsFrame = /\b(?:marco|bordes?|franjas?|bandas?|margenes|mockup|framed|borders?|letterbox|padding|white bars)\b/.test(cues);
+  const explicitLayout = /\b(?:izquierda|derecha|left|right|centrad[ao]|centered|asimetrica|asymmetric)\b/.test(cues);
+  const explicitPalette = /#[0-9a-f]{3,8}\b|\b(?:blanco y negro|black and white|monocrom\w*|monochrome|paleta|palette|pastel\w*)\b/.test(cues);
+  const segments = [];
+  if (isCover && !wantsFrame) {
+    segments.push('Full-bleed cover artwork. Extend the scene all the way to all four canvas edges, without blank bands, borders, letterboxing or interface mockups. Keep essential details inside the crop-safe area while respecting the requested placement.');
+  }
+  if (isCover) {
+    segments.push('Use a clear focal hierarchy and readable silhouettes at small sizes. Include only expressly requested text and branding.');
+  } else if (!explicitLayout) {
+    segments.push(primary.cameraAndOptics);
+  }
+  if (!explicitPalette && !isCover) segments.push(primary.lightingAndColor);
+  if (!isFaithfulDefault && !isCover && primary.surfaceAndMaterial) {
     segments.push(primary.surfaceAndMaterial);
   }
   for (const facet of facets) {
     segments.push(facet.clause);
   }
-  if (!isFaithfulDefault && secondary) {
+  if (!isFaithfulDefault && secondary && !isCover && !explicitPalette && !explicitLayout) {
     segments.push(`Complementary craft (${secondary.category}): ${secondary.surfaceAndMaterial}`);
   }
-  if (!isFaithfulDefault && hit.frameSpec) {
+  if (!isFaithfulDefault && hit.frameSpec && !isCover && !explicitLayout) {
     segments.push(hit.frameSpec);
   }
   if (hit.modelGuidance && hit.modelGuidance.hint) {
@@ -1189,7 +1168,7 @@ function retrieveVisualDirection(query, {
     segments.push('Clean composition free of watermarks, signatures, UI overlays, or unintended text.');
   }
 
-  if (primary.antiArtifacts) {
+  if (primary.antiArtifacts && !isCover) {
     segments.push(primary.antiArtifacts);
   }
 
@@ -1352,12 +1331,9 @@ async function directImagePrompt({
   //    and, on history continuations like "ahora en celeste", the founding subject).
   //    Strip quoted on-image text literals before BM25 lookup so words inside
   //    quotes (e.g. `"CAFÉ AURORA"`) never trigger unrelated landscape archetypes.
-  const unquotedIntentForCorpus = intentSource
-    .replace(/«[^«»\n]{1,80}»|“[^“”\n]{1,80}”|"[^"\n]{1,80}"/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const unquotedIntentForCorpus = positiveCues(intentSource);
   const subjectContextForCorpus = visualState.originSubject
-    ? `${unquotedIntentForCorpus} ${visualState.originSubject}`
+    ? `${unquotedIntentForCorpus} ${positiveCues(visualState.originSubject)}`
     : unquotedIntentForCorpus;
   const corpusQuery = grounding.grounded
     ? `${subjectContextForCorpus} ${unquotedIntentForCorpus} ${grounding.materials.join(' ')} ${grounding.summary.slice(0, 140)}`
@@ -1439,7 +1415,16 @@ async function directImagePrompt({
   const headSegments = [];
   if (visualState.frontLockPrefix) headSegments.push(visualState.frontLockPrefix);
   headSegments.push(coreSubjectPart);
-  if (fidelitySpec.clause) headSegments.push(fidelitySpec.clause);
+  // A partial gloss can invent colours (#3B82F6 for a specified navy),
+  // detach left/right from their subjects or translate "pastel" as cake.
+  // Keep the user's literal scene in such cases, without a second competing one.
+  const literal = normalizePlain(unquoted(fidelityInput));
+  const colorSpecified = /#[\da-f]{3,8}\b|\b(?:rgb|hsl)a?\(/.test(literal);
+  const unsafeGloss = fidelitySpec.source === 'offline-compiler' && (
+    fidelitySpec.coverage < 0.8
+    || /\b(?:izquierda|derecha|tonos? pastel|colores? pastel|blanco y negro|sin (?:logos?|texto|letras))\b/.test(literal)
+  );
+  if (fidelitySpec.clause && !colorSpecified && !unsafeGloss) headSegments.push(fidelitySpec.clause);
   if (framingTailPart) headSegments.push(framingTailPart);
   let finalPrompt = collapseSpaces(headSegments.join(' '));
 

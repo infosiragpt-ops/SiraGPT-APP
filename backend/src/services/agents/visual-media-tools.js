@@ -29,6 +29,7 @@ const { saveArtifact, EXTENSION_TO_MIME, INTERNAL, ARTIFACT_DIR } = require('./t
 const { previewText, validateAgentArtifactBuffer } = INTERNAL;
 
 const imageDirective = require('./image-directive');
+const { backgroundIntent, cutoutEligible, imageDiscussion } = require('../media/image-request-cues');
 
 // ── Lazy imports (avoid circular deps / unnecessary loads) ─────────────
 
@@ -246,7 +247,7 @@ async function unsupportedEditMessage(ctx = {}, model) {
   return `${subject}. Elige un modelo de edición de imágenes (GPT Image o Gemini Flash Image) en el selector para conservar tu imagen.`;
 }
 
-const { isImageAttachment } = require('./media-intent');
+const { isImageAttachment, chatImageOperation } = require('./media-intent');
 // Ids attached in THIS turn (the loop marks ids recovered from history).
 function freshAttachmentIds(ctx = {}) {
   const recovered = new Set((Array.isArray(ctx.recoveredFileIds) ? ctx.recoveredFileIds : []).map(String));
@@ -276,7 +277,7 @@ const generateImage = {
     type: 'object',
     properties: {
       prompt: { type: 'string', description: 'Detailed description of the image to generate. More detail = better results.' },
-      style: { type: 'string', description: 'Optional style hint: "realistic", "vivid", "natural", "photographic", "digital-art", "anime", "oil-painting", "line-art". Default: "vivid".' },
+      style: { type: 'string', description: 'Optional style hint: "realistic", "vivid", "natural", "photographic", "digital-art", "anime", "oil-painting", "line-art". Omit unless the user requested a style.' },
       aspectRatio: { type: 'string', enum: ['square', 'wide', 'portrait'], description: 'Aspect ratio hint. Default: "square". wide → landscape, portrait → vertical.' },
       quality: { type: 'string', enum: ['standard', 'hd'], description: 'Quality level. Default: "standard".' },
       model: { type: 'string', description: 'Optional image model id, e.g. "gpt-image-2", "imagen-4.0-generate-001", "fal-ai/flux/schnell", "google/gemini-2.5-flash-image", "grok-2-image". Only pass it when the user asked for a specific model; omit to use the best configured provider.' },
@@ -287,6 +288,19 @@ const generateImage = {
   },
   async execute(args = {}, ctx = {}) {
     const { prompt: rawPrompt, style: styleArg, aspectRatio: ratioArg, quality: qualityArg, model, count: countArg } = args || {};
+    // A clear user edit outranks a model's choice of generate_image or
+    // a paraphrase that lost the original upload. Resolve the owned source
+    // through the same edit path, including when the source is missing.
+    const request = String(ctx.userQuery || rawPrompt || '').trim();
+    const background = backgroundIntent(request);
+    if (imageDiscussion(request)) return { ok: false, code: 'E_PARAMS', error: 'Responde a la consulta sin modificar la imagen.' };
+    const visual = chatImageOperation(request, {
+      hasImageAttachment: ctx.hasImageAttachment,
+    });
+    if (background && visual === 'edit') {
+      const edit = await editImage.execute({ instruction: request, model, quality: qualityArg, count: countArg }, ctx);
+      return { ...edit, executedTool: 'edit_image' };
+    }
     // The model often calls this tool for "la misma imagen pero vertical".
     // That is a reframe of the last image, not a new picture.
     if (imageDirective.detectImageReframe(rawPrompt)) {
@@ -327,17 +341,22 @@ const generateImage = {
       // marker lets the finalize gate credit the edit that actually ran.
       return edited && typeof edited === 'object' ? { ...edited, executedTool: 'edit_image' } : edited;
     }
-    // Spoken context fills the gaps: "dame una imagen vertical",
-    // "una imagen orisontal para la portada", "3 imágenes estilo anime".
-    // Explicit tool arguments always win over the parsed request.
-    const directive = imageDirective.resolveGenerationDirective(rawPrompt, {
+    // The user's brief outranks a model paraphrase or invented style.
+    // Preserve the tool's prompt when the image is part of a larger task.
+    const userAskedForImage = ctx.userQuery && visual === 'generate';
+    const sourcePrompt = userAskedForImage ? request : rawPrompt;
+    const directive = imageDirective.resolveGenerationDirective(sourcePrompt, {
       style: styleArg,
       aspectRatio: ratioArg,
       quality: qualityArg,
     });
     const prompt = directive.prompt;
-    const style = directive.style;
-    const aspectRatio = directive.aspectRatio;
+    const style = imageDirective.detectImageStyle(sourcePrompt) || (userAskedForImage ? undefined : styleArg);
+    // The generic "portrait" hint loses the difference between 2:3,
+    // 3:4 and 9:16. Carry exact formats through to the engine.
+    const aspectRatio = (userAskedForImage && directive.frame)
+      || (!ratioArg && ['2:3', '3:2', '4:3', '9:16'].includes(directive.frame) && directive.frame)
+      || directive.aspectRatio;
     const quality = directive.quality;
     // Explicit count wins; otherwise the spoken count; always 1..5.
     const parsedCount = Number.parseInt(countArg, 10);
@@ -359,12 +378,12 @@ const generateImage = {
         'oil-painting': 'Oil on canvas, textured brushstrokes.',
         'line-art': 'Clean line art, no fill, minimalist.',
       };
-      const styleDesc = styleHints[style] || 'Vivid colors, striking composition.';
-      const baseStyledPrompt = `${styleDesc} ${prompt}`;
+      const styleDesc = styleHints[style];
+      const baseStyledPrompt = styleDesc ? [prompt, styleDesc].join(' ') : prompt;
       const { directImagePrompt } = require('../media/image-rag-director');
       const ragDirection = await directImagePrompt({
         prompt: baseStyledPrompt,
-        rawUserPrompt: `${ctx.userQuery || ''} ${rawPrompt}`.trim(),
+        rawUserPrompt: sourcePrompt,
         style,
         imageType: directive.imageType,
         aspectRatio: directive.frame || aspectRatio,
@@ -512,7 +531,9 @@ const editImage = {
     emitEvent(ctx, 'tool_call', { tool: 'edit_image', preview: instruction });
 
     try {
-      const cleanInstruction = String(instruction || '').trim();
+      const background = backgroundIntent(ctx.userQuery || instruction);
+      if (imageDiscussion(ctx.userQuery || instruction)) return { ok: false, code: 'E_PARAMS', error: 'Responde a la consulta sin modificar la imagen.' };
+      const cleanInstruction = String(background && ctx.userQuery ? ctx.userQuery : instruction || '').trim();
       if (!cleanInstruction) return { ok: false, error: 'La instrucción de edición está vacía.' };
 
       emitEvent(ctx, 'tool_output', { tool: 'edit_image', preview: 'Buscando la imagen a editar…', partial: true });
@@ -585,7 +606,7 @@ const editImage = {
         : (imageDirective.detectReferenceDeliverableFrame(cleanInstruction)
           || (isImplicitHistoryContinuation ? imageDirective.detectFollowupDeliverableFrame(cleanInstruction) : null));
       const wordedFrame = spokenFrame || deliverableFrame;
-      const ratio = reframe ? (aspectRatio || reframe.frame) : (wordedFrame ? (aspectRatio || wordedFrame.frame) : null);
+      const ratio = reframe?.frame || wordedFrame?.frame || null;
 
       const selectedModel = ctx.imageModel || model || undefined;
       const hasCanEditHook = Object.prototype.hasOwnProperty.call(engine, 'canEditImage')
@@ -599,7 +620,14 @@ const editImage = {
       let canvas = null;
       const { prepareEditCanvas, finishEditCanvas } = require('../media/image-edit-canvas');
 
-      if (isImplicitHistoryContinuation && !canPixelEdit) {
+      const cutout = cutoutEligible({
+        intent: background, target, sourceCount: sources.length, count, selection, operation: reframe ? 'reframe' : 'edit',
+      })
+        ? await require('../media/image-cutout').cutoutBackground(source.buffer, { signal: ctx.signal })
+        : null;
+      if (cutout) {
+        result = { ok: true, images: [{ b64: cutout.toString('base64') }] };
+      } else if (isImplicitHistoryContinuation && !canPixelEdit) {
         // Generation-only model selected in chat continuation (e.g. FLUX 1.1 Pro,
         // Flux Schnell, Imagen 4, Grok 2 Image): preserve the user's chosen model
         // (AGENTS.md §13) and lock continuity via Multimodal Visual DNA + Cumulative State.
@@ -669,7 +697,7 @@ const editImage = {
           model: selectedModel,
           provider: ctx.imageProvider || undefined,
           quality: ctx.imageQuality || quality || undefined,
-          background: editDirective.operation === 'remove-background' ? 'transparent' : undefined,
+          background: !selection && editDirective.operation === 'remove-background' ? 'transparent' : undefined,
           n: count || 1,
           failover: false,
           aspectRatio: ratio,
@@ -699,7 +727,8 @@ const editImage = {
           referenceFileIds: sources.map((image) => image.fileId).filter(Boolean),
           rootFileId: source.metadata?.rootFileId || source.fileId,
           version: (Number(source.metadata?.version) || 1) + 1,
-          model: result.model, provider: result.provider, aspectRatio: lineageRatio, quality: ctx.imageQuality || quality,
+          ...(cutout ? { processing: 'local-cutout', background: 'transparent' } : { model: result.model, provider: result.provider }),
+          aspectRatio: lineageRatio, quality: ctx.imageQuality || quality,
           ...((ragEditMeta?.visualAnchor || source.metadata?.visualAnchor)
             ? { visualAnchor: ragEditMeta?.visualAnchor || source.metadata?.visualAnchor }
             : {}),

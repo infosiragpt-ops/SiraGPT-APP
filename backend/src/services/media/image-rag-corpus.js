@@ -634,7 +634,7 @@ function searchVisualDirectionCorpus(query, opts = {}) {
   // Prevent incidental background/material/prop words ("en la playa", "de cristal",
   // "con traje", "tomando café") from hijacking a foreground animal/creature prompt
   // into landscape astrophotography, 100mm insect macro, runway fashion, or food plating.
-  if (CREATURE_FOREGROUND_RE.test(normQuery) && !typeKey) {
+  if (CREATURE_FOREGROUND_RE.test(normQuery)) {
     if (!/\b(?:macro|microscop|primerisimo\s+plano|extreme\s+close[\s-]?up)\b/.test(normQuery)) {
       scoreMap.delete('macro_scientific_botanical');
     }
@@ -672,6 +672,11 @@ function searchVisualDirectionCorpus(query, opts = {}) {
     scoreMap.set(boostedType, (scoreMap.get(boostedType) || 0) + 3.2);
   }
 
+  // A pet portrait should not inherit human skin or beauty-retouching
+  // instructions, including when the caller explicitly supplied "portrait".
+  if (CREATURE_FOREGROUND_RE.test(normQuery) && !/\b(?:hombre|mujer|persona|nino|nina|man|woman|person|child|girl|boy)\b/.test(normQuery)) {
+    scoreMap.delete('editorial_portrait');
+  }
   const ranked = [...scoreMap.entries()]
     .filter(([id, sc]) => ARCHETYPE_BY_ID.has(id) && sc > 0)
     .sort((a, b) => b[1] - a[1]);

@@ -10,6 +10,7 @@
  */
 
 const Ajv = require('ajv');
+const { chatImageOperation } = require('./media-intent');
 const addFormats = require('ajv-formats');
 const { analyzeRequestTokens } = require('./request-token-intelligence');
 
@@ -727,15 +728,13 @@ function extractSourceRequirements(raw, tokenAnalysis = null, { hasFiles = false
   };
 }
 
-function inferIntentAndPipeline({ raw, fileIds = [], tokenAnalysis = null }) {
+function inferIntentAndPipeline({ raw, fileIds = [], tokenAnalysis = null, imageContext }) {
   const n = normalize(raw);
   const hasFiles = Array.isArray(fileIds) && fileIds.length > 0;
   const textOnly = hasTextOnlyDirective(raw) || Boolean(tokenAnalysis?.context?.has_text_only_directive);
   const explicitExt = inferExplicitExtension(raw, tokenAnalysis);
   const research = extractSourceRequirements(raw, tokenAnalysis, { hasFiles }).required;
   const action = matchAny(raw, [/\b(envia|enviar|correo|email|gmail|calendario|calendar|reserva|reservar|whatsapp|telegram|navegador|browser|agenda|programa una reunion)\b/i]);
-  const editImage = matchAny(raw, [/\b(edita|editar|modifica|retoca|inpaint|pincel|mascara|mask)\b/i]) && matchAny(raw, [/\b(imagen|foto|png|jpg|jpeg|webp)\b/i]);
-  const image = !editImage && matchAny(raw, [/\b(genera una imagen|crear imagen|imagen de|foto de|png|jpg|jpeg|webp)\b/i]);
   const code = matchAny(raw, [
     /\b(codigo|código|programa|script|funcion|función|api|backend|frontend|react|next\.?js|python|javascript|typescript|debug|bug|test|lint|build)\b/i,
     /\b(?:github\.com\/[\w.-]+\/[\w.-]+|git\s+clone|clona(?:r|me)?|clone(?:ar)?|fork|pull\s+request|pr\b|commit|push|sube(?:r)?\s+(?:a\s+)?(?:github|main)|repositorio|repo|checkout|branch|rama|main|ci\s+(?:verde|green)|actions?)\b/i,
@@ -761,9 +760,17 @@ function inferIntentAndPipeline({ raw, fileIds = [], tokenAnalysis = null }) {
   if (plainTranscription && privateFile) return { primary_intent: 'document_understanding', pipeline: 'RAGDocumentUnderstandingPipeline' };
   if (plainTranscription) return { primary_intent: 'direct_answer', pipeline: 'DirectAnswerPipeline' };
   const tokenRoute = inferRouteFromTokenAnalysis(tokenAnalysis);
-  if (tokenRoute) return tokenRoute;
-  if (editImage) return { primary_intent: 'image_editing', pipeline: 'ImagePipeline' };
-  if (image) return { primary_intent: 'image_generation', pipeline: 'ImagePipeline' };
+  if (tokenRoute && tokenRoute.pipeline !== 'ImagePipeline'
+      && tokenRoute.primary_intent !== 'document_understanding') return tokenRoute;
+  const visual = !textOnly && !webBuild && chatImageOperation(raw, imageContext);
+  // The generic file-analysis signal also fires on «quiero que ... esta
+  // imagen». Only direct edits of pictures outrank that signal.
+  if ((visual === 'edit' || visual === 'reframe') && !imageContext?.otherFilesOnly
+      && (tokenRoute?.primary_intent !== 'document_understanding' || imageContext?.hasImageAttachment)) {
+    return { primary_intent: 'image_editing', pipeline: 'ImagePipeline' };
+  }
+  if (tokenRoute?.primary_intent === 'document_understanding') return tokenRoute;
+  if (visual === 'generate') return { primary_intent: 'image_generation', pipeline: 'ImagePipeline' };
   if (webBuild) return { primary_intent: 'code_generation', pipeline: 'CodePipeline' };
   if (privateFile && (summarize || includesAny(n, ['analiza', 'extrae', 'segun', 'según', 'dame']))) return { primary_intent: summarize ? 'summarization' : 'document_understanding', pipeline: 'RAGDocumentUnderstandingPipeline' };
   if (research) return { primary_intent: 'research_grounding', pipeline: 'ResearchGroundingPipeline' };
@@ -1021,7 +1028,7 @@ function buildUserConstraints(raw, requiredExtension, sourceRequirements, reques
   return Array.from(new Set(constraints));
 }
 
-function buildUniversalTaskContract({ rawUserRequest, fileIds = [], now = new Date(), tokenAnalysis = null } = {}) {
+function buildUniversalTaskContract({ rawUserRequest, fileIds = [], imageContext, now = new Date(), tokenAnalysis = null } = {}) {
   const raw = String(rawUserRequest || '');
   const normalized = normalize(raw);
   const requestTokenAnalysis = tokenAnalysis || analyzeRequestTokens({ rawUserRequest: raw, fileIds });
@@ -1029,7 +1036,7 @@ function buildUniversalTaskContract({ rawUserRequest, fileIds = [], now = new Da
   const sourceRequirements = extractSourceRequirements(raw, requestTokenAnalysis, { hasFiles });
   const textOnly = hasTextOnlyDirective(raw) || Boolean(requestTokenAnalysis?.context?.has_text_only_directive);
   const explicitExt = inferExplicitExtension(raw, requestTokenAnalysis);
-  const route = inferIntentAndPipeline({ raw, fileIds, tokenAnalysis: requestTokenAnalysis });
+  const route = inferIntentAndPipeline({ raw, fileIds, imageContext, tokenAnalysis: requestTokenAnalysis });
 
   let requiredExtension = explicitExt;
   let mimeType = null;
