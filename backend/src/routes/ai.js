@@ -10960,6 +10960,11 @@ router.post(
           }
         } catch (_) { /* best-effort: leave fileId/referenceFileIds untouched */ }
       }
+      const { backgroundIntent, requiresAlpha, cutoutEligible, imageDiscussion } = require('../services/media/image-request-cues');
+      const backgroundRequest = backgroundIntent(prompt);
+      if (imageDiscussion(prompt) && !requestedOperation && !background) {
+        return res.status(400).json({ code: 'E_PARAMS', error: 'Usa el chat para consultar una imagen o indica el cambio que quieres aplicar.' });
+      }
       // «ahora en azul» from the composer arrives with no fileId: one bounded
       // history read, only for follow-up phrasings, keeps it an edit.
       let hasRecentImage = false;
@@ -10981,6 +10986,12 @@ router.post(
       let operation = resolveImageOperation({ operation: requestedOperation, prompt, fileId, referenceFileIds, selection: editSelection, maskDataUrl, hasRecentImage });
       if (operation === 'generate' && (fileId || referenceFileIds?.length || editSelection || maskDataUrl)) {
         return res.status(400).json({ error: 'Para trabajar sobre una imagen existente, elige editar.', code: 'E_PARAMS' });
+      }
+      // A spoken cutout has the same alpha contract as the viewer action.
+      // Never reinterpret it as a fresh generation when the canvas is missing.
+      if (operation === 'edit' && !editSelection && !maskDataUrl
+          && requiresAlpha(backgroundRequest)) {
+        background = 'transparent';
       }
       if (background && (operation !== 'edit' || editSelection || maskDataUrl)) {
         return res.status(400).json({ error: 'Quitar el fondo requiere editar la imagen completa.', code: 'E_PARAMS' });
@@ -11030,7 +11041,7 @@ router.post(
           ? imageDirective.detectReferenceDeliverableFrame(prompt)
           : (hasRecentImage ? imageDirective.detectFollowupDeliverableFrame(prompt) : null);
         editWordedFrame = imageDirective.detectSpokenImageFrame(prompt) || deliverable;
-        const promptAspect = (deliverable && deliverable.frame) || require('../services/agents/media-intent').resolveImageAspectRatio(prompt);
+        const promptAspect = (operation !== 'generate' && editWordedFrame?.frame) || require('../services/agents/media-intent').resolveImageAspectRatio(prompt);
         if (promptAspect) {
           explicitPromptAspect = normalizeImageAspectRatio(promptAspect);
           aspectRatio = explicitPromptAspect;
@@ -11088,11 +11099,11 @@ router.post(
       // selection, transparent background) still validate and reject below.
       let historyAnchorSource = null;
       const modelSupportsPixelEdit = !grokImageRequested
-        && imageEngine.canEditImage({ model, provider: engineProviderForPick(grokImageRequested ? 'xAI' : provider, model) });
+        && imageEngine.canEditImage({ model, provider: engineProviderForPick() });
       const canPivotToVisualDnaReply = Boolean(
         isReplyToImage && !maskDataUrl && !editSelection && !background
       );
-      if (sourceImages.length > 0 && !modelSupportsPixelEdit && (isImplicitHistoryFollowup || canPivotToVisualDnaReply)) {
+      if (!background && sourceImages.length > 0 && !modelSupportsPixelEdit && (isImplicitHistoryFollowup || canPivotToVisualDnaReply)) {
         historyAnchorSource = sourceImages[0];
         if (!explicitPromptAspect && !editWordedFrame && historyAnchorSource?.metadata?.aspectRatio) {
           aspectRatio = normalizeImageAspectRatio(historyAnchorSource.metadata.aspectRatio);
@@ -11163,12 +11174,6 @@ router.post(
         // Grok images use their own xAI API. A catalog discovery prefix is
         // not permission to route this selection through another provider.
         provider = 'xAI';
-        if (sourceImage) {
-          return res.status(400).json({
-            error: 'Este modelo permite crear imágenes nuevas. La edición de imágenes con este modelo aún no está disponible.',
-            code: 'image_edit_unsupported',
-          });
-        }
       }
 
       const IMAGE_CAPABLE_PROVIDERS = new Set(['OpenAI', 'Gemini', 'OpenRouter', 'Fal']);
@@ -11192,10 +11197,18 @@ router.post(
         });
       }
 
-      if (background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background })) {
-        return res.status(400).json({ error: 'El modelo seleccionado no admite quitar el fondo con transparencia real. Elige un modelo de edición compatible.', code: 'E_PARAMS' });
+      // After ownership, quota and catalogue checks. This local edit
+      // works on the original pixels, without sending them to another model.
+      const cutout = cutoutEligible({
+        intent: backgroundRequest, target: editTarget, sourceCount: sourceImages.length, count: imageCount,
+        selection: editSelection, mask: maskDataUrl, operation,
+      })
+        ? await require('../services/media/image-cutout').cutoutBackground(sourceImage.buffer, { signal: requestAbortController.signal })
+        : null;
+      if (!cutout && background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background })) {
+        return res.status(400).json({ error: 'No pude separar el fondo con precisión. Usa una foto con un fondo más uniforme o elige un editor con transparencia.', code: 'E_PARAMS' });
       }
-      if (sourceImage && !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) {
+      if (!cutout && sourceImage && !modelSupportsPixelEdit) {
         return res.status(400).json({ error: 'El modelo seleccionado no permite esta edición. Elige un modelo compatible.', code: 'image_edit_unsupported' });
       }
 
@@ -11255,6 +11268,7 @@ router.post(
 
       let ragMeta = null;
       const generateSingleImage = async () => {
+        if (cutout) return [{ b64: cutout.toString('base64') }];
         if (sourceImage) {
           const imageDirective = require('../services/agents/image-directive');
           let editPrompt = operation === 'reframe'
@@ -11421,7 +11435,7 @@ router.post(
       // A blank picture is a failed generation for the user even though the
       // provider answered: «Fallos de respuesta» records it off the response
       // path (never delays or changes what the user receives).
-      turnFailures.recordBlankImagesIfAny(req, imageResults, {
+      if (!cutout) turnFailures.recordBlankImagesIfAny(req, imageResults, {
         provider: (imageResults[0] && imageResults[0].provider) || provider,
         model: (imageResults[0] && imageResults[0].model) || model,
         prompt,
@@ -11450,10 +11464,10 @@ router.post(
         const imageResult = typeof imageResults[index] === 'string'
           ? { b64: imageResults[index], provider, model }
           : imageResults[index];
-        const persistedB64 = shouldFinishCanvas
+        const persistedB64 = shouldFinishCanvas && !cutout
           ? (await finishEditCanvas(Buffer.from(imageResult.b64, 'base64'), editCanvas)).toString('base64')
           : imageResult.b64;
-        const { imageUrl, fileId: newFileId, width, height } = await saveBase64Image(persistedB64, userId, prompt, aspectRatio, { preservePixels: shouldFinishCanvas });
+        const { imageUrl, fileId: newFileId, width, height } = await saveBase64Image(persistedB64, userId, prompt, aspectRatio, { preservePixels: Boolean(cutout) || shouldFinishCanvas });
         generatedFiles.push({
           type: 'image',
           url: imageUrl,
@@ -11470,8 +11484,10 @@ router.post(
           index: index + 1,
           count: imageResults.length,
           substitutedFrom: imageResult.substitutedFrom || null,
-          model: imageResult.model || model,
-          provider: imageResult.provider || provider,
+          ...(cutout ? { processing: 'local-cutout' } : {
+            model: imageResult.model || model,
+            provider: imageResult.provider || provider,
+          }),
           quality,
           requestedQuality: quality,
           ...(background ? { background } : {}),
@@ -11494,6 +11510,7 @@ router.post(
       }
 
       const primaryImageUrl = generatedFiles[0].url;
+      const imageTokens = cutout ? 0 : 1000 * generatedFiles.length;
 
       let messageId = null;
       if (chatId && preValidatedChat) {
@@ -11512,7 +11529,7 @@ router.post(
             chatId,
             role: 'ASSISTANT',
             content: primaryImageUrl,
-            tokens: 1000 * generatedFiles.length,
+            tokens: imageTokens,
             files: JSON.stringify(generatedFiles)
           }
         });
@@ -11531,7 +11548,7 @@ router.post(
 
       // ✅ Track usage (single source of truth: plan-quota.js)
       const usageModel = generatedFiles[0]?.model || model;
-      const updatedUser = await recordApiUsage({ prisma, userId, model: usageModel, tokens: 1000 * generatedFiles.length });
+      const updatedUser = cutout ? req.user : await recordApiUsage({ prisma, userId, model: usageModel, tokens: imageTokens });
 
       // Headers ya enviados arriba para sobrevivir al proxy; cerramos
       // con el payload JSON real (los espacios de heartbeat al inicio
@@ -11549,7 +11566,7 @@ router.post(
           aspectRatio,
           quality,
           imageCount: generatedFiles.length,
-          tokens: 1000 * generatedFiles.length,
+          tokens: imageTokens,
           usage: usagePayloadFor(updatedUser)
         }));
       }

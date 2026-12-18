@@ -1,5 +1,7 @@
 'use strict';
 
+const { LITERAL, backgroundIntent, requiresAlpha, positiveCues, unquoted } = require('../media/image-request-cues');
+
 /**
  * image-directive — pure, dependency-free parser that turns spoken image
  * requests into concrete generation / edit directives.
@@ -230,7 +232,7 @@ function deliverableNounToFrame(noun) {
 }
 
 function detectReferenceDeliverableFrame(text) {
-  const norm = canonicalText(text);
+  const norm = canonicalText(positiveCues(text));
   if (!norm || !detectReferenceCue(text) || !REFERENCE_CREATE_VERB_RE.test(norm)) return null;
   const withoutMaterial = norm.replace(new RegExp(`\\b(?:con|de|usando|from|with|sobre|desde|a partir de|basad[ao]s? en)\\s+(?:este|esta|estos|estas|mi|mis|this|my|la|el)\\s+${REFERENCE_IMAGE_NOUN}\\b`, 'g'), ' ');
   const match = withoutMaterial.match(FRAMED_DELIVERABLE_RE);
@@ -246,7 +248,7 @@ function detectReferenceDeliverableFrame(text) {
  * never accidentally reframe the image.
  */
 function detectFollowupDeliverableFrame(text) {
-  const norm = canonicalText(text);
+  const norm = canonicalText(positiveCues(text));
   if (!norm || /\b(?:inserta(?:r)?|pega(?:r)?|incrusta(?:r)?|adjunta(?:r)?)\b/.test(norm)) return null;
   const match = norm.match(FOLLOWUP_DELIVERABLE_PREP_RE);
   if (!match) return null;
@@ -297,7 +299,7 @@ function detectPreviousImageCue(text, { strict = false } = {}) {
  * never re-frame an edit of an existing image.
  */
 function detectSpokenImageFrame(text) {
-  const norm = canonicalText(text);
+  const norm = canonicalText(positiveCues(text));
   if (!norm) return null;
   return frameFromOrientationToken(norm);
 }
@@ -307,7 +309,7 @@ function detectSpokenImageFrame(text) {
  * Not a new generation. Returns the detected frame or null.
  */
 function detectImageReframe(text) {
-  const norm = canonicalText(text);
+  const norm = canonicalText(positiveCues(text));
   if (!norm) return null;
   // The spoken orientation decides («hazla horizontal con el logo» is 16:9,
   // not the logo's square).
@@ -358,11 +360,20 @@ function resolveReframeDirective(text, aspectRatio) {
 
 /** Fix known chat typos inside an original-cased string (for prompts). */
 function fixKnownTypos(originalText) {
-  let out = String(originalText == null ? '' : originalText);
-  for (const [re, replacement] of TYPO_REPLACEMENTS) {
-    out = out.replace(new RegExp(re.source, 'gi'), replacement);
+  const raw = String(originalText ?? '');
+  const fix = fragment => {
+    for (const [re, replacement] of TYPO_REPLACEMENTS) {
+      fragment = fragment.replace(new RegExp(re.source, 'gi'), replacement);
+    }
+    return fragment;
+  };
+  let start = 0;
+  let out = '';
+  for (const match of raw.matchAll(LITERAL)) {
+    out += fix(raw.slice(start, match.index)) + match[0];
+    start = match.index + match[0].length;
   }
-  return out.replace(/\s+/g, ' ').trim();
+  return (out + fix(raw.slice(start))).replace(/\s+/g, ' ').trim();
 }
 
 // ── Frames ────────────────────────────────────────────────────────────────
@@ -392,7 +403,7 @@ const TOOL_ORIENTATION_FOR_FRAME = {
  * @returns {{frame: string, orientation: 'square'|'portrait'|'landscape'}|null}
  */
 function detectImageFrame(text) {
-  const norm = canonicalText(text);
+  const norm = canonicalText(positiveCues(text));
   if (!norm) return null;
 
   const colon = norm.match(/\b(1:1|2:3|3:2|3:4|9:16|4:3|16:9)\b/);
@@ -409,6 +420,12 @@ function detectImageFrame(text) {
   // Full-screen vertical surfaces → tall 9:16.
   if (/\b(histori(?:a|as)|story|stories|reels?|tiktok|status|shorts?|para movil|formato movil)\b/.test(norm)) {
     return { frame: '9:16', orientation: 'portrait' };
+  }
+  // The requested surface takes precedence over a subject ("retrato de
+  // un perro para portada de Facebook") unless the user specified the frame.
+  if (/\b(?:portadas?|covers?|banners?|cabecera|thumbnail|miniatura)\b/.test(norm)) {
+    return frameFromOrientationToken(norm.replace(/\b(?:portrait|landscape)\b/g, ' '))
+      || { frame: '16:9', orientation: 'landscape' };
   }
   // Generic vertical / portrait → 3:4.
   if (/\b(vertical|retrato|portrait|mas alto que ancho)\b/.test(norm)) {
@@ -429,7 +446,7 @@ function detectImageFrame(text) {
 // ── Quality ───────────────────────────────────────────────────────────────
 
 function detectImageQuality(text) {
-  const norm = canonicalText(text);
+  const norm = canonicalText(positiveCues(text));
   if (!norm) return null;
   if (/\b(4k|ultra hd|ultra alta|calidad maxima|maxima calidad)\b/.test(norm)) return '4K';
   if (/\b(2k|hd|alta calidad|alta resolucion|alta definicion|high quality|muy nitid[oa]|super nitid[oa])\b/.test(norm)) return '2K';
@@ -463,7 +480,7 @@ function wordToCount(token) {
  * "varias imágenes" (=3).
  */
 function detectImageCount(text) {
-  const norm = canonicalText(text);
+  const norm = canonicalText(positiveCues(text));
   if (!norm) return null;
   const hasImageNoun = /\b(imagen(?:es)?|fotos?|fotografias?|ilustraciones?|images?|pictures?|versiones?|variaciones?|opciones?)\b/.test(norm);
   if (!hasImageNoun) return null;
@@ -475,8 +492,8 @@ function detectImageCount(text) {
     // drive multi-image behaviour.
     if (n != null && n > 1) return Math.min(5, Math.max(2, Math.round(n)));
   }
-  if (/\b(un par|una pareja)(?: de)?\b/.test(norm)) return 2;
-  if (/\b(varias|varios|algunas|algunos|diferentes|distintas|distintos|multiples)\b/.test(norm)) return 3;
+  if (/\b(un par|una pareja)(?: de)? (?:imagenes|fotos|fotografias|ilustraciones|versiones|opciones|variaciones)\b/.test(norm)) return 2;
+  if (/\b(varias|varios|algunas|algunos|diferentes|distintas|distintos|multiples) (?:imagenes|fotos|fotografias|ilustraciones|versiones|opciones|variaciones)\b/.test(norm)) return 3;
   return null;
 }
 
@@ -494,7 +511,7 @@ const STYLE_KEYWORDS = [
 
 /** Map free text to one of the generate_image style keys, or null. */
 function detectImageStyle(text) {
-  const norm = canonicalText(text);
+  const norm = canonicalText(positiveCues(text));
   if (!norm) return null;
   for (const [key, re] of STYLE_KEYWORDS) {
     if (re.test(norm)) return key;
@@ -506,14 +523,14 @@ const IMAGE_TYPES = [
   ['photo', /\b(foto(?:s|grafia)?s?|photograph|photo)\b/, 'photograph'],
   ['illustration', /\b(ilustracion(?:es)?|illustration)\b/, 'detailed illustration'],
   ['drawing', /\b(dibujo(?:s)?|drawing)\b/, 'clean drawing'],
+  ['cover', /\b(portada(?:s)?|cover|banner|banners|cabecera|miniatura|thumbnail)\b/, 'cover composition fitted to the requested canvas'],
   ['logo', /\b(logos?|logotipos?)\b/, 'minimal logo design, vector style, centered, no background clutter'],
   ['poster', /\b(posters?|cartel(?:es)?|flyers?|afiches?)\b/, 'poster composition with a bold layout'],
   ['portrait', /\b(retrato(?:s)?)\b/, 'portrait'],
   ['landscape', /\b(paisaje(?:s)?)\b/, 'landscape scene'],
-  ['avatar', /\b(avatar(?:es)?|foto de perfil)\b/, 'centered avatar portrait'],
-  ['sticker', /\b(stickers?|pegatinas?)\b/, 'die-cut sticker with a thick white outline'],
-  ['wallpaper', /\b(wallpapers?|fondo de pantalla)\b/, 'wallpaper composition, no text'],
-  ['cover', /\b(portada(?:s)?|cover|banner|banners|cabecera|miniatura|thumbnail)\b/, 'wide cover composition with space for a title'],
+  ['avatar', /\b(avatar(?:es)?|foto de perfil)\b/, 'avatar portrait'],
+  ['sticker', /\b(stickers?|pegatinas?)\b/, 'die-cut sticker'],
+  ['wallpaper', /\b(wallpapers?|fondo de pantalla)\b/, 'wallpaper composition'],
   ['infographic', /\b(infografi(?:a|as)|infographics?)\b/, 'structured infographic layout with clear visual modules'],
   ['diagram', /\b(diagrama(?:s)?|esquema(?:s)?|mapa(?:s)? mental(?:es)?|schematics?)\b/, 'clean schematic diagram with clear visual hierarchy'],
   ['packaging', /\b(empaque(?:s)?|packaging|envase(?:s)?)\b/, 'commercial packaging design presentation'],
@@ -522,10 +539,14 @@ const IMAGE_TYPES = [
 
 /** Detect the kind of visual requested (logo, poster, photo, …). */
 function detectImageType(text) {
-  const norm = canonicalText(text);
+  const norm = canonicalText(positiveCues(text));
   if (!norm) return null;
   for (const [type, re, descriptor] of IMAGE_TYPES) {
-    if (re.test(norm)) return { type, descriptor };
+    if (!re.test(norm)) continue;
+    if (type === 'logo' && /\b(?:izquierda|derecha|arriba|abajo|esquina|left|right|corner|top|bottom|estilo|style|3d|fotografico|realista|acuarela|watercolor)\b/.test(norm)) {
+      return { type, descriptor: 'logo design following the specified layout and style' };
+    }
+    return { type, descriptor };
   }
   return null;
 }
@@ -618,7 +639,6 @@ function stripEditPrefix(originalText) {
 // ── Edit parsing ──────────────────────────────────────────────────────────
 
 const EDIT_OPERATION_PATTERNS = [
-  ['remove-background', /\b(quit(?:a|ale|ar|emos)|elimin(?:a|ale|ar)|borr(?:a|ale|ar)|remove|erase)\b.{0,24}\b(fondo|background)\b|\bsin fondo\b|\bbackground removal\b/],
   ['remove', /\b(quit(?:a|ale|ar|emos)|elimin(?:a|ale|ar)|borr(?:a|ale|ar)|remove|erase|delete)\b/],
   ['add', /\b(agreg(?:a|ale|ar|ame)|anad(?:e|ele|ir)|add|incluy(?:e|a)|suma(?:le)?|ponle)\b/],
   ['change', /\b(cambi(?:a|ale|ar|emos)|modific(?:a|ame|ar)|conviert(?:e|elo|ela)|transforma|haz(?:la|lo|me)?|vuelv(?:e|elo|ela)|pon|change|modify|turn into|make it)\b/],
@@ -648,11 +668,13 @@ function cleanTargetPhrase(phrase) {
  */
 function parseImageEdit(text) {
   const stripped = stripEditPrefix(text);
-  const norm = canonicalText(stripped);
+  const norm = canonicalText(unquoted(stripped));
   if (!norm) return { operation: null, target: null, replacement: null, scope: 'whole', confidence: 'low' };
 
-  let operation = null;
+  const background = backgroundIntent(text);
+  let operation = requiresAlpha(background) ? 'remove-background' : null;
   for (const [name, re] of EDIT_OPERATION_PATTERNS) {
+    if (operation) break;
     if (re.test(norm)) {
       operation = name;
       break;
@@ -687,7 +709,7 @@ function parseImageEdit(text) {
     }
   }
 
-  if (operation === 'remove-background' && !target) target = 'el fondo';
+  if (operation === 'remove-background') target = 'el fondo';
 
   const scope = onlyScope ? 'target-only' : (target ? 'target' : 'whole');
   return {

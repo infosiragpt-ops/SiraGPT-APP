@@ -27,14 +27,14 @@ function normalizePlain(text) {
     .trim();
 }
 
-const QUOTED_TEXT_RE = /(?:"([^"]{1,160})"|«([^»]{1,160})»|“([^”]{1,160})”|'([^']{2,120})')/g;
+const { LITERAL: QUOTED_TEXT_RE, unquoted, positiveCues } = require('./image-request-cues');
 
 function extractQuotedTexts(prompt) {
   const raw = String(prompt == null ? '' : prompt);
   const found = [];
   const seen = new Set();
   for (const match of raw.matchAll(QUOTED_TEXT_RE)) {
-    const text = String(match[1] || match[2] || match[3] || match[4] || '').trim();
+    const text = String(match[1] || match[2] || match[3] || match[4] || match[5] || '').trim();
     if (!text) continue;
     const key = text.toLowerCase();
     if (seen.has(key)) continue;
@@ -80,7 +80,7 @@ function extractSpatialAnchors(prompt) {
 }
 
 const KEEP_INVARIANT_RE = /\b(?:sin\s+(?:cambiar|modificar|tocar|alterar|perder|mover|quitar)\s+|no\s+(?:cambies|modifiques|toques|alteres|quites|borres)\s+|manten(?:iendo|er)?\s+|conserva(?:ndo)?\s+|deja(?:ndo)?\s+igual\s+|without\s+(?:changing|altering|modifying|touching|losing|removing)\s+|do\s+not\s+(?:change|alter|modify|touch|remove)\s+|keep(?:ing)?\s+)([^,.;!?]{2,80})/gi;
-const EXCLUDE_ELEMENT_RE = /\b(?:sin|without|no\s+agregues|no\s+pongas|evita(?:ndo)?|avoid)\s+(?!cambiar|modificar|tocar|alterar|perder|mover|quitar|changing|altering|modifying|touching|losing|removing)([a-z0-9\s-]{2,48})(?=$|[,.;!?]|\s+(?:y|e|pero|con|en|and|but|with)\b)/gi;
+const EXCLUDE_ELEMENT_RE = /\b(?:sin|without|no\s+agregues|no\s+pongas|evita(?:ndo)?|avoid)\s+(?!cambiar|modificar|tocar|alterar|perder|mover|quitar|changing|altering|modifying|touching|losing|removing)([a-z0-9\s-]{2,48}?)(?=$|[,.;!?]|\s+(?:y|e|pero|con|en|and|but|with)\b)/gi;
 
 function extractPreservationExclusions(prompt) {
   const norm = normalizePlain(prompt);
@@ -190,8 +190,8 @@ function classifyImageIntent(prompt, ctx = {}) {
   const hasReferenceImages = Boolean(ctx.hasReferenceImages);
 
   const deltas = parseCompoundEditDeltas(raw);
-  const spatialAnchors = extractSpatialAnchors(raw);
-  const { keepInvariants, omitElements } = extractPreservationExclusions(raw);
+  const spatialAnchors = extractSpatialAnchors(positiveCues(raw));
+  const { keepInvariants, omitElements } = extractPreservationExclusions(unquoted(raw));
   const quotedTexts = extractQuotedTexts(raw);
   const isLocalizedCue = ONLY_LOCALIZED_RE.test(norm);
   const isCompoundEdit = deltas.length > 1;
@@ -300,6 +300,7 @@ function buildStrictGenerationContract(plan) {
   if (!plan) return '';
   const parts = [];
   if (plan.spatialAnchors.length > 0) {
+    if (plan.spatialAnchors.length > 1) parts.push('Keep each subject paired with its own requested position, count and attributes');
     parts.push(`Follow exact spatial placement requested (${plan.spatialAnchors.map((a) => a.label).join(', ')})`);
   }
   if (plan.omitElements.length > 0) {

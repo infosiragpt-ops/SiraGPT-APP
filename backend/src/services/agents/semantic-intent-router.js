@@ -11,6 +11,7 @@
  */
 
 const crypto = require('crypto');
+const { isImageAttachment } = require('./media-intent');
 const {
   buildUniversalTaskContract,
   validateUniversalTaskContract,
@@ -830,8 +831,17 @@ function buildSemanticIntentAnalysis({
     currentPrompt: prompt,
     files,
   });
+  // The client can send the current upload on the last user message.
+  // Only picture metadata counts as visual context, never arbitrary file IDs.
+  const recent = Array.isArray(conversationHistory) ? conversationHistory.slice(-4) : [];
+  const hasPicture = list => Array.isArray(list) && list.some(isImageAttachment);
+  const last = recent.at(-1);
   const contract = buildUniversalTaskContract({
     rawUserRequest: prompt,
+    imageContext: {
+      hasImageAttachment: hasPicture(files) || (last?.role === 'user' && hasPicture(last.files)),
+      hasRecentImage: recent.some(message => hasPicture(message?.files)),
+    },
     fileIds,
     tokenAnalysis: tokenIntelligence,
   });
