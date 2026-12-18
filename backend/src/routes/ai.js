@@ -1875,7 +1875,7 @@ function shouldUpgradePersistedChatTitle(currentTitle) {
   return Boolean(CHAT_TITLE_BARE_VERBS[mapped]);
 }
 
-async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent, tokens, model, processedFiles, assistantFiles = [], regenerate = false, extraMetadata = null, userPlan = null, reasoningPayload = null, agentRun = null, _attempt = 0, { observabilityLog = generatePersistenceLog, skipUsageMetering = false, rlhfFeedback = null, activityTrace = null } = {}) {
+async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent, tokens, model, processedFiles, assistantFiles = [], regenerate = false, extraMetadata = null, userPlan = null, reasoningPayload = null, agentRun = null, _attempt = 0, { observabilityLog = generatePersistenceLog, skipUsageMetering = false, documentTurn = null, rlhfFeedback = null, activityTrace = null } = {}) {
   const persistenceLog = observabilityLog && typeof observabilityLog.info === 'function'
     ? observabilityLog
     : generatePersistenceLog;
@@ -1941,7 +1941,7 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
           return { assistantMessage: null };
         }
 
-        const existingTurn = await findExistingGenerateTurn({
+        const existingTurn = documentTurn ? null : await findExistingGenerateTurn({
           chatId,
           idempotencyKey,
           streamId,
@@ -1972,7 +1972,7 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
           turnFingerprint,
         };
 
-        if (!regenerate && !existingTurn?.userMessage) {
+        if (!documentTurn && !regenerate && !existingTurn?.userMessage) {
           const userAttachedFiles = userAttachedOnly(processedFiles);
           await persistUserMessageOnce(
             chatId,
@@ -1994,8 +1994,7 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
           });
           return { assistantMessage: null, skippedEmptyAssistant: true };
         }
-        assistantMessage = await prisma.message.create({
-          data: {
+        const assistantData = {
             chatId,
             role: 'ASSISTANT',
             content: normalizedResponseContent,
@@ -2022,8 +2021,10 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
             ...(activityTrace && typeof activityTrace === 'object' && !agentRun
               ? { agentMetadata: activityTrace }
               : {}),
-          }
-        });
+        };
+        assistantMessage = documentTurn
+          ? await require('../services/document-editor/document-turn').commitDocumentReply(prisma, documentTurn, assistantData)
+          : await prisma.message.create({ data: assistantData });
 
         await prisma.chat.update({
           where: { id: chatId },
@@ -2104,7 +2105,7 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
       // Optional RLAIF: propose synthetic pairs from recent unlabeled
       // turns when the flag is on. setImmediate + fail-open — never
       // blocks persist or the generate path. Off by default.
-      if (userId && assistantMessage?.id) {
+      if (!documentTurn && userId && assistantMessage?.id) {
         setImmediate(() => {
           try {
             const rlhf = require('../services/rlhf');
@@ -2132,9 +2133,8 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
       // the increment here is harmless. Paid plans always record (they meter
       // by tokens), and so do anonymous-but-tracked turns.
       const isFreeAttachmentTurn = userPlan === 'FREE'
-        && Array.isArray(processedFiles)
-        && processedFiles.length > 0;
-      if (skipUsageMetering) {
+        && (documentTurn || (Array.isArray(processedFiles) && processedFiles.length > 0));
+      if (skipUsageMetering || (documentTurn && assistantMessage?.metadata?.documentResult?.code === 'CANCELLED')) {
         // A turn the provider never answered (the reply is only the honest
         // failure notice) must not consume the user's quota or token meter.
         persistenceLog.info('quota.metering_skipped', { reasonCode: 'model_error' });
@@ -2153,6 +2153,12 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
         success: true,
       });
     } catch (dbError) {
+      if (documentTurn) {
+        // The editor awaits persistence outside this per-process lock. A
+        // detached retry could succeed after a false failure was displayed.
+        persistenceLog.warn('document.persistence_failed', { attempt: _attempt + 1, committed: Boolean(assistantMessage) });
+        return { assistantMessage, persistError: true };
+      }
       persistenceLog.error('persistence.failed', dbError, {
         attempt: _attempt + 1,
         maxAttempts: 3,
@@ -10098,6 +10104,8 @@ router.post(
     body('fileIds').optional().isArray({ max: 10 }),
     body('streamId').optional().isString().trim().isLength({ min: 1, max: 200 }),
     body('idempotencyKey').optional().isString().trim().isLength({ min: 1, max: 200 }),
+    body('followLatest').optional().isBoolean(),
+    body('attachmentIds').optional().isArray({ max: 10 }),
     body('permission').optional().isString().isIn(['default', 'read', 'protected', 'workspace', 'full']),
   ],
   authenticateToken,
@@ -10116,7 +10124,7 @@ router.post(
         chatId: String(req.body.chatId || '').trim() || null,
         idempotencyKey: String(req.body.idempotencyKey || req.body.streamId || '').trim().slice(0, 200) || null,
         streamId: String(req.body.streamId || '').trim().slice(0, 200) || null,
-        prompt: String(req.body.prompt || ''),
+        prompt: '',
         modelPicked: String(req.body.model || '').trim() || null,
         modelLabel: lookupPickerDisplayName(String(req.body.model || '').trim()) || String(req.body.model || '').trim() || null,
       },
@@ -10141,13 +10149,25 @@ router.post(
     const chat = await prisma.chat.findFirst({ where: { id: chatId, userId }, select: { id: true } }).catch(() => null);
     if (!chat) return res.status(404).json({ error: 'chat_not_found' });
 
-    // A single verified DOCX cover operation never calls a chat model. Use
+    // A single verified local DOCX operation never calls a chat model. Use
     // the owner's stored file, not a filename claimed by the request. The
     // editor still resolves the latest owned version and validates the copy.
     const { coverRequest, isSingleWordCoverEdit } = require('../services/docx-engine/cover-request');
-    const coverFiles = fileIds.length === 1 && coverRequest(prompt)
+    const localInstruction = fileIds.length <= 1 && require('../services/document-editor/chat-document-editor').localWordInstruction(prompt);
+    const localFiles = fileIds.length === 1 && (coverRequest(prompt) || localInstruction)
       ? [await loadUserFile(fileIds[0], userId).catch(() => null)].filter(Boolean) : null;
-    const directCover = isSingleWordCoverEdit(prompt, coverFiles);
+    let historyWord = false;
+    if ((localInstruction || coverRequest(prompt)) && (!fileIds.length || (fileIds.length === 1 && /^artifact:/i.test(fileIds[0])))) {
+      try {
+        historyWord = await require('../services/document-editor/chat-document-editor')
+          .hasOwnedWordTarget({ prisma, userId, chatId, fileIds, instruction: prompt, followLatest: req.body.followLatest === true });
+      } catch {
+        return res.status(409).json({ error: 'DOCUMENT_VERSION_UNCERTAIN',
+          message: 'No pude confirmar qué versión corresponde a este chat. Revisa la copia antes de continuar.' });
+      }
+    }
+    const localWord = historyWord || isSingleWordCoverEdit(prompt, localFiles) ||
+      Boolean(localInstruction && /\.docx$/i.test(localFiles?.[0]?.originalName || localFiles?.[0]?.name || ''));
 
     // Same model resolution as /generate: honor the picker, then provider,
     // Custom connections, connection readiness and plan gating.
@@ -10162,7 +10182,7 @@ router.post(
     let actualProvider = resolveGenerateProvider(provider, model);
     let customConnection = null;
     try {
-      const custom = directCover ? null : await resolveCustomConnectionForTurn({ provider, model, prisma });
+      const custom = localWord ? null : await resolveCustomConnectionForTurn({ provider, model, prisma });
       if (custom?.isCustom && !custom.connection) {
         return res.status(503).json({
           error: 'custom_connection_unavailable',
@@ -10174,7 +10194,7 @@ router.post(
         actualProvider = 'Custom';
       }
     } catch (_) { /* same fail-open as /generate */ }
-    if (!directCover && !customConnection && !providerConnectionReady(actualProvider)) {
+    if (!localWord && !customConnection && !providerConnectionReady(actualProvider)) {
       return res.status(503).json({
         error: 'provider_unavailable',
         message: await unconfiguredModelMessage({ model, provider: actualProvider }),
@@ -10193,24 +10213,42 @@ router.post(
         upgradeRequired: true,
       });
     }
-    // Editing a document is an attachment turn for FREE metering.
-    const quota = await tryConsumePlanQuota({ userId, prisma, user: req.user, hasAttachments: true });
-    if (!quota.ok) return res.status(quota.status).json(quota.body);
-
+    const { claimDocumentTurn, updateDocumentTurn, readReply, displayFiles } = require('../services/document-editor/document-turn');
+    const editBudgetMs = Math.max(60_000, Number(process.env.SIRAGPT_DOCUMENT_EDIT_BUDGET_MS) || 8 * 60_000);
+    const followLatest = req.body.followLatest === true;
+    const attachmentIds = new Set(Array.isArray(req.body.attachmentIds) ? req.body.attachmentIds : fileIds);
+    // Files inferred from history or the open preview are edit targets, not
+    // uploads. Only user-supplied, owner-verified references go on the bubble.
+    const processedFiles = displayFiles((localFiles || (await Promise.all(fileIds.map((id) =>
+      loadUserFile(id, userId).catch(() => null)))).filter(Boolean)).filter(f => attachmentIds.has(f.id)));
     let client = null;
     let toolCallMode = 'native';
-    if (!directCover) {
-      try {
-        client = createProviderClientForRequest(actualProvider, req, { customConnection, model: actualModel }).client;
-      } catch (clientErr) {
-        const classified = classifyGenerateError(clientErr);
-        return res.status(503).json({ error: classified.code, message: classified.message });
-      }
-      try {
-        const mode = require('../services/agentic-chat-stream').resolveToolCallMode(actualProvider, actualModel);
-        if (mode === 'prompted') toolCallMode = 'prompted';
-      } catch (_) { /* native by default */ }
+    let claim;
+    try {
+      claim = await claimDocumentTurn(prisma, { userId, chatId, idempotencyKey, streamId, prompt, fileIds,
+        model, provider, permission, followLatest, processedFiles, budgetMs: editBudgetMs }, async (tx) => {
+        const quota = await tryConsumePlanQuota({ userId, prisma: tx, user: req.user, hasAttachments: true });
+        if (!quota.ok) return quota;
+        if (!localWord) {
+          try {
+            client = createProviderClientForRequest(actualProvider, req, { customConnection, model: actualModel }).client;
+          } catch (clientErr) {
+            const classified = classifyGenerateError(clientErr);
+            return { status: 503, body: { error: classified.code, message: classified.message } };
+          }
+          try {
+            const mode = require('../services/agentic-chat-stream').resolveToolCallMode(actualProvider, actualModel);
+            if (mode === 'prompted') toolCallMode = 'prompted';
+          } catch (_) { /* native by default */ }
+        }
+        return { ok: true };
+      });
+    } catch {
+      return res.status(503).json({ error: 'DOCUMENT_RESERVATION_FAILED', retryable: false,
+        message: 'No pude confirmar la reserva del turno. Revisa el historial antes de reenviar la edición.' });
     }
+    if (claim.status) return res.status(claim.status).json(claim.body);
+    const documentTurn = claim.turn;
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -10221,52 +10259,80 @@ router.post(
       if (res.writableEnded || res.destroyed) return;
       try { res.write(`data: ${JSON.stringify(payload)}\n\n`); } catch (_) { /* client detached */ }
     };
+    if (claim.replay) {
+      send(claim.replay);
+      return res.end();
+    }
     const heartbeat = setInterval(() => {
       if (res.writableEnded || res.destroyed) return;
       try { res.write(': ping\n\n'); } catch (_) { /* client detached */ }
     }, 15000);
     const controller = new AbortController();
     const controllerKey = `${userId}:${streamId}`;
+    controller.__documentEdit = chatId;
     streamControllers.set(controllerKey, controller);
     // The edit answers — or fails with a clear message — well before the
     // turn tracker's «sin cierre» (10 min): a stalled provider never keeps
     // the turn open. Luis's UPN form takes ~2–4 min with DeepSeek V4 Pro.
-    const editBudgetMs = Math.max(60_000, Number(process.env.SIRAGPT_DOCUMENT_EDIT_BUDGET_MS) || 8 * 60_000);
     let editBudgetExceeded = false;
     const editBudgetTimer = setTimeout(() => {
       editBudgetExceeded = true;
       try { controller.abort(new Error('document_edit_budget')); } catch (_) { /* already aborted */ }
     }, editBudgetMs);
     if (typeof editBudgetTimer.unref === 'function') editBudgetTimer.unref();
-    send({ type: 'start', streamId });
-
-    const processedFiles = coverFiles || (fileIds.length
-      ? (await Promise.all(fileIds.map((id) => loadUserFile(id, userId).catch(() => null)))).filter(Boolean)
-      : []);
-    // Edición milimétrica (Fase G): the editor's stage timeline is persisted
-    // with the assistant row (agent_metadata.activityTrace), like runner turns.
+    send({ type: 'start', streamId, userMessageId: documentTurn.id, startedAt: documentTurn.startedAt, budgetMs: editBudgetMs });
+    const { privateStage } = require('../services/document-editor/operation-history');
     let editorTrace = null;
     try {
-      const { createActivityTraceCollector, createArtifactThumbSaver } = require('../services/agent-runner/activity-trace');
-      editorTrace = createActivityTraceCollector({ saveThumb: createArtifactThumbSaver({ userId }) });
-    } catch (_) { editorTrace = null; }
-    const persist = async (content, assistantFiles = [], { skipUsageMetering = false } = {}) => {
-      let activityTrace = null;
-      try { activityTrace = editorTrace ? editorTrace.toMetadata() : null; } catch (_) { activityTrace = null; }
+      const { createActivityTraceCollector } = require('../services/agent-runner/activity-trace');
+      editorTrace = createActivityTraceCollector();
+    } catch (_) { /* Editing does not depend on a diagnostic collector. */ }
+    let changed = false;
+    let syncing = false;
+    const syncProgress = async () => {
+      if (syncing || controller.signal.aborted) return;
+      syncing = true;
+      const dirty = changed;
+      changed = false;
       try {
-        const saved = await saveChatAndTrackUsage(
-          userId, chatId, prompt, content, prompt.length + content.length, actualModel,
-          processedFiles, assistantFiles, false,
-          { idempotencyKey, streamId, source: 'document-editor' }, userPlan,
-          null, null, 0, { activityTrace, skipUsageMetering },
-        );
-        return saved?.assistantMessage?.id || null;
-      } catch (saveErr) {
-        console.warn('[ai/document-edit] persistence failed:', saveErr?.message || saveErr);
-        return null;
-      }
+        const status = await updateDocumentTurn(prisma, documentTurn, { trace: dirty ? editorTrace?.toMetadata() : null });
+        if (status !== 'active') {
+          controller.__siraStopReason = status === 'stop' ? 'user' : 'closed';
+          controller.abort();
+        }
+      } catch { changed ||= dirty; } finally { syncing = false; }
     };
-
+    // Bounded writes during work. A disconnected event stream never owns
+    // cancellation. A different API process can relay an explicit Stop.
+    const progressTimer = setInterval(syncProgress, 2000);
+    let outcome = { ok: false, code: 'FAILED' };
+    let confirmed = null;
+    const persist = async (content, assistantFiles = [], { skipUsageMetering = false } = {}) => {
+      const trace = editorTrace?.toMetadata({ durationMs: Date.now() - documentTurn.startedAt });
+      const activityTrace = trace && { ...trace, terminal: outcome.code || (outcome.ok ? 'DONE' : 'FAILED') };
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const saved = await saveChatAndTrackUsage(
+            userId, chatId, prompt, content, prompt.length + content.length, actualModel,
+            processedFiles, assistantFiles, false,
+            { idempotencyKey, streamId, source: 'document-editor', documentResult: outcome }, userPlan,
+            null, null, attempt, { activityTrace, skipUsageMetering, documentTurn },
+          );
+          const reply = saved?.assistantMessage;
+          if (reply?.id) {
+            if (reply.metadata?.documentResult?.code === 'CANCELLED') confirmed = {
+              type: 'done', chatId, ok: false, code: 'CANCELLED', content: reply.content, files: [], assistantMessageId: reply.id,
+            };
+            return reply.id;
+          }
+        } catch { /* The transaction may have committed before disconnection. */ }
+        try {
+          confirmed = await readReply(prisma, documentTurn, documentTurn.id);
+          if (confirmed) return confirmed.assistantMessageId;
+        } catch { /* Bound retries to persistence, never retry the edit. */ }
+      }
+      return null;
+    };
     try {
       const { runChatDocumentEdit, toAssistantFiles } = require('../services/document-editor/chat-document-editor');
       const result = await runChatDocumentEdit({
@@ -10274,6 +10340,7 @@ router.post(
         userId,
         chatId,
         fileIds,
+        followLatest,
         instruction: prompt,
         llm: { client, model: actualModel, provider: actualProvider, toolCallMode },
         signal: controller.signal,
@@ -10282,17 +10349,20 @@ router.post(
           // Stage v2 fields (callId / kind / status / description / detail /
           // thumbs) travel as-is; legacy stages keep { label, detail }.
           const frame = { ...stage, type: 'stage' };
-          try { if (editorTrace) editorTrace.push(frame); } catch (_) { /* trace never breaks the edit */ }
+          try { if (editorTrace) { editorTrace.push(privateStage(frame)); changed = true; } } catch (_) { /* trace never breaks the edit */ }
           send(frame);
         },
       });
+      controller.signal.throwIfAborted();
+      outcome = { ok: result.ok === true, ...(result.code ? { code: result.code } : {}) };
       const files = toAssistantFiles(result.artifacts || []);
       const { deliverDocumentEdit } = require('../services/document-editor/deliver-edit');
       // An unchanged document is a valid answer. Failures still belong in the
       // conversation, but must not spend the user's successful-use quota.
       const completed = result.ok === true || result.code === 'NO_CHANGES_NEEDED';
       const persistResult = (content, savedFiles) => persist(content, savedFiles, { skipUsageMetering: !completed });
-      send(await deliverDocumentEdit({ result, files, persist: persistResult, chatId }));
+      const delivery = await deliverDocumentEdit({ result, files, persist: persistResult, chatId });
+      send({ ...(confirmed || delivery), userMessageId: documentTurn.id });
     } catch (err) {
       const cancelled = !editBudgetExceeded && (controller.signal.aborted || isAbortError(err));
       // The model's provider failed: which model and which cause (sin saldo,
@@ -10321,15 +10391,17 @@ router.post(
           : providerFailure
             ? `${providerFailure} El documento original no se modificó.`
             : 'No se pudo completar la edición del documento. El original no se modificó; inténtalo de nuevo.';
-      if (!cancelled) console.error('[ai/document-edit] failed:', editBudgetExceeded ? `time budget ${editBudgetMs} ms` : (err?.message || err));
+      if (!cancelled) console.error('[ai/document-edit] failed:', editBudgetExceeded ? `time budget ${editBudgetMs} ms` : 'editor_error');
       if (editBudgetExceeded) {
         try { turnFailures.noteTurn('provider_failure', { code: 'timeout', message: `document-edit superó ${Math.round(editBudgetMs / 1000)} s` }); } catch (_) { /* tracker optional */ }
       }
+      outcome = { ok: false, code: editBudgetExceeded ? 'TIMEOUT' : cancelled ? 'CANCELLED' : 'FAILED' };
       const assistantMessageId = await persist(content, [], { skipUsageMetering: true });
-      send({ type: 'done', ok: false, code: editBudgetExceeded ? 'TIMEOUT' : cancelled ? 'CANCELLED' : 'FAILED', content, files: [], assistantMessageId, chatId });
+      send({ ...(confirmed || { type: 'done', ...outcome, content, files: [], assistantMessageId, chatId }), userMessageId: documentTurn.id });
     } finally {
       clearTimeout(editBudgetTimer);
       clearInterval(heartbeat);
+      clearInterval(progressTimer);
       if (__docTurnTap) {
         turnFailures.finishTurn(__docTurnTap, {
           userStopped: Boolean(controller.signal.aborted && controller.__siraStopReason),
@@ -10337,7 +10409,6 @@ router.post(
           // fileIds can reference previous versions/artifacts the editor
           // resolves itself — never infer «adjunto perdido» from them here.
           attachments: processedFiles.slice(0, 10).map((f) => ({
-            name: f && (f.originalName || f.name) ? String(f.originalName || f.name).slice(0, 160) : null,
             type: f && f.mimeType ? String(f.mimeType).slice(0, 80) : null,
             kind: f && f.attachmentKind ? f.attachmentKind : null,
           })),
@@ -10366,8 +10437,15 @@ router.post('/stop-stream', authenticateToken, async (req, res) => {
   // shared-key overwrite between two users reusing the same client streamId).
   const controller = streamControllers.get(`${req.user.id}:${streamId}`);
 
-  if (controller) {
-    console.log(`>>> Aborting stream with ID: ${streamId}`);
+  let documentStopped = false;
+  if (chatId && uid && (!controller || controller.__documentEdit === chatId)) {
+    try {
+      documentStopped = await require('../services/document-editor/document-turn')
+        .updateDocumentTurn(prisma, { userId: uid, chatId, streamId }, { stop: true }) === 'stop';
+    } catch { /* The local controller still works when persistence is unavailable. */ }
+  }
+  const documentOnly = req.body?.scope === 'document' || !!controller?.__documentEdit || documentStopped;
+  if (controller && (!documentOnly || (chatId && controller.__documentEdit === chatId))) {
     controller.abort();
     streamControllers.delete(`${req.user.id}:${streamId}`);
     // Turn failure tracker: an explicit Stop is the user's choice (read by
@@ -10388,7 +10466,7 @@ router.post('/stop-stream', authenticateToken, async (req, res) => {
   // explicit Stop must also cancel the persisted run and settle any in-memory
   // approval promise; merely aborting fetch is not sufficient.
   const cancelledRunIds = [];
-  if (chatId && uid && prisma.coworkRun) {
+  if (!documentOnly && chatId && uid && prisma.coworkRun) {
     try {
       const coworkControl = require('../services/cowork/control-plane');
       const permissionManager = require('../services/agent-harness/permission-manager');
@@ -10416,11 +10494,11 @@ router.post('/stop-stream', authenticateToken, async (req, res) => {
     }
   }
 
-  const stopped = Boolean(controller || cancelledRunIds.length);
+  const stopped = Boolean(controller?.signal.aborted || documentStopped || cancelledRunIds.length);
   if (!stopped) {
     // The client aborts its local fetch immediately before notifying the
     // backend, so this endpoint can legitimately arrive after cleanup.
-    console.info(`Stop request for an unknown or finished stream ID: ${streamId}`);
+    console.info('Stop requested for an unavailable stream.');
   }
   return res.status(200).json({
     message: stopped ? 'Stop signal sent.' : 'Stream not found or already finished.',

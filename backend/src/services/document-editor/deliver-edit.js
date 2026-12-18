@@ -7,7 +7,9 @@ async function deliverDocumentEdit({ result, files, persist, chatId }) {
   try { assistantMessageId = await persist(content, files); } catch { /* report below */ }
   if (!assistantMessageId) return {
     type: 'done', ok: false, code: 'DOCUMENT_HISTORY_SAVE_FAILED',
-    content: 'La edición terminó, pero no pude guardar esta versión en el chat. Descarga los archivos disponibles y vuelve a adjuntarlos para continuar; no se confirmó el guardado.',
+    content: files.length
+      ? 'No pude confirmar el guardado en el historial. Descarga los archivos disponibles y vuelve a adjuntarlos para continuar.'
+      : 'No pude confirmar el guardado del resultado en el historial. No se entregó una copia. Revisa la conversación antes de intentarlo otra vez.',
     files, assistantMessageId: null, chatId,
   };
   return {

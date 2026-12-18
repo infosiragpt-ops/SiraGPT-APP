@@ -3514,11 +3514,37 @@ def _norm_ws(s: str) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 # verify: todo junto, con un veredicto que el modelo pueda leer
 # ─────────────────────────────────────────────────────────────────────────────
+def _confirmed_insert_reflow(report, expect, nb, na, text_before, text_after):
+    """Return None outside a declared, exclusive insertion. Never infer one
+    from semantic_changes, a page count or a vision verdict alone."""
+    rules = (expect.get("preserve") or {}).get("allow", [])
+    if len(rules) != 1 or "insert_paragraph_after" not in rules[0]:
+        return None
+    guard = report.get("preserve") or {}
+    if (guard.get("ok") is not True or guard.get("complete") is not True or
+            nb < 1 or na < nb or len(text_before) != nb or len(text_after) != na or
+            any(not t.strip() for t in text_before + text_after)):
+        return False
+    def compact(text):
+        return re.sub(r"[\s\u00ad\u200b]", "", text)
+    before, after = compact("".join(text_before)), compact("".join(text_after))
+    value = compact(rules[0]["insert_paragraph_after"])
+    if not value or not before or len(after) != len(before) + len(value):
+        return False
+    # Recover the full visible source by removing exactly one insertion.
+    # A collision with an earlier identical string cannot mask a lost tail.
+    common = next((i for i, (x, y) in enumerate(zip(before, after)) if x != y), len(before))
+    pos = after.rfind(value, max(0, common - len(value)), common + len(value))
+    return pos >= 0 and after[:pos] + after[pos + len(value):] == before
+
+
 def _pdf_pages_text(pdf: str) -> List[str]:
     """Texto de cada página (una sola llamada a pdftotext; las páginas vienen separadas por \f)."""
     if not shutil.which("pdftotext"):
         return []
     r = subprocess.run(["pdftotext", "-layout", pdf, "-"], capture_output=True, text=True, timeout=180)
+    if r.returncode != 0:
+        return []
     pages = r.stdout.split("\f")
     if pages and not pages[-1].strip():
         pages = pages[:-1]
@@ -3695,10 +3721,16 @@ def verify(before: Optional[str], after: str, outdir: str, dpi: int = 110, expec
         extra = [n for n in changed_pages if n not in allowed]
         checks.append({"check": f"solo cambian las páginas {sorted(allowed)}", "ok": not extra,
                        "detail": f"también cambiaron: {extra}" if extra else None})
+    reflow = None
+    if before and fmt == "docx" and "preserve" in expect:
+        reflow = _confirmed_insert_reflow(report, expect, nb, na, text_before, text_after)
+        if reflow is not None:
+            checks.append({"check": "se conserva todo el texto visible y su orden salvo el párrafo añadido",
+                           "ok": reflow, "detail": f"{nb} → {na}"})
     if before and fmt == "docx" and expect.get("removed_cover_page") is True:
         checks.append({"check": "una página menos al quitar la portada", "ok": na == nb - 1,
                        "detail": f"{nb} → {na}"})
-    elif before and expect.get("same_page_count", True) and fmt in ("docx", "pptx"):
+    elif before and expect.get("same_page_count", reflow is not True) and fmt in ("docx", "pptx"):
         vb = report["visual"]
         checks.append({"check": "misma cantidad de páginas", "ok": vb["page_count_before"] == vb["page_count_after"],
                        "detail": f"{vb['page_count_before']} → {vb['page_count_after']}"})

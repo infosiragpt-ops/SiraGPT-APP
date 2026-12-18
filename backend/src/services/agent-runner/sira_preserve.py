@@ -15,6 +15,10 @@ parts remain protected. No subtree or wildcard permission exists. Selectors
 use only absolute child steps, optionally [N] or [@qname='literal']; no XPath
 functions, descendants, unions, variables or extension evaluation.
 
+For one plain body paragraph, an exclusive "insert_paragraph_after" rule
+can instead name the anchor and give the exact new string. Reconstructing
+the expected paragraph protects every sibling and the new style as well.
+
 The complete protected XML is compared using C14N, including comments. Prefix
 renaming or whitespace changes can be rejected conservatively. The contract is
 NOT proof of requested content or visual layout: use content/render checks too.
@@ -22,6 +26,7 @@ Limits fail closed; a bounded list of diagnostics never bounds verification.
 """
 from __future__ import annotations
 
+import copy
 import os
 import re
 import stat
@@ -108,7 +113,7 @@ def _contract(contract):
         _fail('preserve_invalid_contract', 'Lista de permisos XML inválida o demasiado grande.')
     by_part = defaultdict(list)
     for rule in rules:
-        if not isinstance(rule, dict) or set(rule) - {'part', 'xpath', 'text', 'attributes'}:
+        if not isinstance(rule, dict) or set(rule) - {'part', 'xpath', 'text', 'attributes', 'insert_paragraph_after'}:
             _fail('preserve_invalid_contract', 'Permiso XML desconocido.')
         try:
             part = _part_name(rule.get('part'))
@@ -116,6 +121,18 @@ def _contract(contract):
             _fail('preserve_invalid_contract', 'Parte inválida en el contrato.')
         if not part.lower().endswith(('.xml', '.rels')):
             _fail('preserve_invalid_contract', 'Los permisos de valores solo se aplican a partes XML.')
+        if 'insert_paragraph_after' in rule:
+            content = rule['insert_paragraph_after']
+            steps = _steps(rule.get('xpath'), ns)
+            w = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+            if (len(rules) != 1 or contract.get('added_parts') or contract.get('removed_parts')
+                    or set(rule) != {'part', 'xpath', 'insert_paragraph_after'}
+                    or part != 'word/document.xml' or not isinstance(content, str)
+                    or not content.strip() or len(content) > 8000 or any(ord(c) < 32 for c in content)
+                    or [s[0] for s in steps] != [w + 'document', w + 'body', w + 'p']):
+                _fail('preserve_invalid_contract', 'Declara solo el párrafo ancla del cuerpo y el texto exacto que se inserta.')
+            by_part[part].append((steps, False, [], content))
+            continue
         if 'text' in rule and rule['text'] is not True:
             _fail('preserve_invalid_contract', 'text solo admite true; omítelo para proteger el texto.')
         attrs = rule.get('attributes', [])
@@ -124,7 +141,7 @@ def _contract(contract):
         attrs = [_qname(attr, ns) for attr in attrs]
         if len(set(attrs)) != len(attrs) or (not rule.get('text') and not attrs):
             _fail('preserve_invalid_contract', 'El permiso XML debe autorizar valores concretos sin duplicados.')
-        by_part[part].append((_steps(rule.get('xpath'), ns), bool(rule.get('text')), attrs))
+        by_part[part].append((_steps(rule.get('xpath'), ns), bool(rule.get('text')), attrs, None))
     permissions = []
     for key in ('added_parts', 'removed_parts'):
         values = contract.get(key, [])
@@ -226,17 +243,43 @@ def _address(node):
     return tuple(reversed(address))
 
 
+def _expect_insert(anchor, content):
+    # Build from the original XML only. No output node is exempted from
+    # comparison, even when multiple paragraphs have the same text.
+    w = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+    expected = etree.Element(w + 'p')
+    props = anchor.find(w + 'pPr')
+    if props is not None:
+        props = copy.deepcopy(props)
+        for child in list(props):
+            if child.tag in (w + 'sectPr', w + 'pPrChange'):
+                props.remove(child)
+        expected.append(props)
+    run = etree.SubElement(expected, w + 'r')
+    exemplar = next((r for r in anchor.findall(w + 'r') if r.find(w + 't') is not None), None)
+    if exemplar is not None and exemplar.find(w + 'rPr') is not None:
+        run.append(copy.deepcopy(exemplar.find(w + 'rPr')))
+    node = etree.SubElement(run, w + 't')
+    node.text = content
+    if content.strip() != content or '  ' in content:
+        node.set('{' + _XML_NS + '}space', 'preserve')
+    anchor.addnext(expected)
+
+
 def _protected_xml(before, after, rules):
     a, b = _xml(before), _xml(after)
     permissions = []
     seen = set()
     # Resolve every selector BEFORE masking so one permission cannot change
     # another selector's meaning. Structural addresses include comments/PIs.
-    for steps, text, attributes in rules:
+    for steps, text, attributes, insert in rules:
         left, right = _select(a, steps), _select(b, steps)
         address = _address(left)
         if address != _address(right):
             _fail('preserve_selector_mismatch', 'El elemento autorizado cambió de posición estructural.')
+        if insert is not None:
+            _expect_insert(left, insert)
+            continue
         for field in (['#text'] if text else []) + attributes:
             if (address, field) in seen:
                 _fail('preserve_invalid_contract', 'Permisos XML superpuestos para el mismo valor.')

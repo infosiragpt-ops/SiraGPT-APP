@@ -228,16 +228,25 @@ function writeSse(res, event, payload) {
 // Returns the server-side cached partial content for an in-flight
 // stream so the UI can resume after a tab reload / reconnect.
 // See services/stream-cache.js for the lifecycle + TTL.
-router.get('/:chatId/pending-stream', authenticateToken, async (req, res) => {
+router.get('/:chatId/pending-stream', authenticateToken, requireScope('chats:read'), async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  let documentEdit;
+  try {
+    documentEdit = await require('../services/document-editor/document-turn').pendingDocumentEdit(prisma,
+      { userId: req.user.id, chatId: req.params.chatId });
+  } catch {
+    return res.status(503).json({ ok: false, error: 'DOCUMENT_STATUS_UNAVAILABLE' });
+  }
   const snapshot = await streamCache.resume(req.user.id, req.params.chatId);
   const activeTasks = taskStore.listActiveTasksForChat(req.params.chatId, req.user.id, { limit: 3 });
   const latestTask = taskStore.getLatestTaskForChat(req.params.chatId, req.user.id);
-  if (!snapshot && !activeTasks.length && !latestTask) {
+  if (!documentEdit && !snapshot && !activeTasks.length && !latestTask) {
     return res.json({ ok: true, pending: null, activeTasks: [], latestTask: null });
   }
   return res.json({
     ok: true,
     pending: snapshot,
+    documentEdit,
     activeTasks: activeTasks.map((t) => ({
       taskId: t.taskId,
       status: t.status,

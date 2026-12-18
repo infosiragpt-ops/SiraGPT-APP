@@ -862,6 +862,11 @@ function looksLikeDocumentFollowupQuestion(text) {
   if (/\b(crea|cre[aá]me|genera|gener[aá]me|construye|desarrolla|dise[ñn]a|build|create|develop|investiga en internet|busca en (la )?(web|internet)|descarga|deploy|sube a|haz una (app|web|p[aá]gina))\b/i.test(v)) {
     return false;
   }
+  // Asking for delivery status is a question about the preceding turn. The
+  // previous response supplies that status, even if the source is unavailable.
+  if (/\b(?:entregaste|completaste|terminaste|generaste|guardaste|se (?:entreg[oó]|gener[oó]|guard[oó]))\b/.test(raw)
+      && !/\b(?:lee|agrega|cambia|corrige|edita|res[uú]me\w*|analiza|muestra|contiene|dice)\b/.test(raw)) return false;
+  if (/^[¿¡]?\s*(?:(?:dame|haz(?:me)?|prepara(?:me)?)\s+)?(?:un\s+)?(?:an[aá]lisis|resumen)(?:\s+(?:breve|completo|detallado|general))?\s*[?.!]*$/.test(raw)) return true;
   if (DOC_EDIT_RE.test(v)) return true;
   if (!DOC_REFERENCE_RE.test(v)) return false;
   // Question word + document reference, or an elliptical follow-up such as

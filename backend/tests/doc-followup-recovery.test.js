@@ -235,6 +235,9 @@ describe('looksLikeDocumentFollowupQuestion — a question word alone is not a f
   test('self-contained questions never re-attach earlier files', () => {
     for (const q of [
       'cuando es 2+2?',
+      'Cuando termines, dime si entregaste la copia. Prueba de cola Zafiro.',
+      '¿Ya completaste el archivo?',
+      'Cuando termines dime si entregaste el documento.',
       '¿qué hora es?',
       '¿cómo estás?',
       '¿cuánto es 15*3?',
@@ -251,6 +254,8 @@ describe('looksLikeDocumentFollowupQuestion — a question word alone is not a f
     for (const q of [
       'resúmelo',
       'explícalo mejor',
+      'dame un análisis',
+      'Haz un resumen breve',
       'de qué trata',
       '¿qué dice en la página 3?',
       'cuál es la conclusión',
