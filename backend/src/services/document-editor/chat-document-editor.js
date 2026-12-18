@@ -19,6 +19,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const sha256 = (bytes, encoding) => require('node:crypto').createHash('sha256').update(bytes, encoding).digest('hex');
 const { composeAbortSignals } = require('../../utils/abort-signals');
 const { documentOutputIntent } = require('../document-editing/document-output-intent');
 
@@ -158,7 +159,7 @@ async function loadOwnedUploads(prisma, userId, ids) {
     .map((row) => ({ kind: 'upload', name: row.originalName || row.filename, row }));
 }
 
-function readOwnedArtifactMetadata(artifactId, userId, deps) {
+function readOwnedArtifactMetadata(artifactId, userId, deps, chatId) {
   const artifactDir = deps.artifactDir;
   const metadataPath = path.join(artifactDir, `${artifactId}.json`);
   let metadata;
@@ -168,6 +169,7 @@ function readOwnedArtifactMetadata(artifactId, userId, deps) {
     return null;
   }
   if (!metadata || String(metadata.ownerUserId || '') !== String(userId)) return null;
+  if (chatId && metadata.chatId && String(metadata.chatId) !== String(chatId)) return null;
   if (!isEditableName(metadata.filename)) return null;
   return metadata;
 }
@@ -182,6 +184,48 @@ function documentStem(name) {
     .replace(/[^a-z0-9]+/g, '');
 }
 
+function unresolvedVersion() {
+  throw new DocumentEditError('DOCUMENT_VERSION_UNCERTAIN',
+    'No pude confirmar la última copia de este chat. Indica la versión o adjúntala para continuar. No se modificó ningún archivo.');
+}
+
+// The file visible when a task was queued can have descendants by the
+// time it runs. Walk delivered parent links oldest-to-newest, never filenames.
+// A branch or a missing link needs a choice, not a fallback to the old bytes.
+async function queuedVersion({ prisma, userId, chatId, source, deps }) {
+  if (!chatId || !prisma?.message?.findMany) return unresolvedVersion();
+  const messages = await prisma.message.findMany({
+    where: { chatId, role: 'ASSISTANT', deletedAt: null, chat: { userId, deletedAt: null } },
+    select: { role: true, files: true, content: true },
+    orderBy: { timestamp: 'desc' }, take: HISTORY_SCAN_MESSAGES,
+  });
+  const refs = messages.filter(m => !m.role || m.role === 'ASSISTANT').flatMap(assistantFileRefs);
+  const anchor = refs.findIndex(ref => artifactIdFromRef(ref) === source.artifactId);
+  if (anchor < 0) return unresolvedVersion();
+  const root = sourceLineage(source).sourceFileId;
+  const chain = new Set([source.artifactId]);
+  let head = source;
+  for (const ref of refs.slice(0, anchor).reverse()) {
+    const artifactId = artifactIdFromRef(ref);
+    if (!artifactId || chain.has(artifactId)) continue;
+    const metadata = readOwnedArtifactMetadata(artifactId, userId, deps, chatId);
+    if (!metadata) {
+      if (!ref.filename || isEditableName(ref.filename)) return unresolvedVersion();
+      continue;
+    }
+    const edit = metadata.validation?.documentEdit || {};
+    if (edit.parentArtifactId === head.artifactId) {
+      if (root && root !== edit.sourceFileId) return unresolvedVersion();
+      head = { kind: 'artifact', artifactId, metadata, name: metadata.filename };
+      chain.add(artifactId);
+    } else if (chain.has(edit.parentArtifactId) || (root && root === edit.sourceFileId)
+      || (!edit.sourceFileId && documentStem(source.name) === documentStem(metadata.filename))) {
+      return unresolvedVersion();
+    }
+  }
+  return head;
+}
+
 async function latestDerivedArtifacts({ prisma, userId, chatId, uploads, deps }) {
   if (!chatId || !prisma?.message?.findMany || !uploads.length) return uploads;
   const messages = await prisma.message.findMany({
@@ -189,13 +233,13 @@ async function latestDerivedArtifacts({ prisma, userId, chatId, uploads, deps })
     select: { role: true, files: true, content: true },
     orderBy: { timestamp: 'desc' },
     take: HISTORY_SCAN_MESSAGES,
-  }).catch(() => []);
+  });
   const artifacts = (Array.isArray(messages) ? messages : [])
     .filter((message) => !message.role || message.role === 'ASSISTANT')
     .flatMap(assistantFileRefs)
     .map((ref) => {
       const artifactId = artifactIdFromRef(ref);
-      const metadata = artifactId && readOwnedArtifactMetadata(artifactId, userId, deps);
+      const metadata = artifactId && readOwnedArtifactMetadata(artifactId, userId, deps, chatId);
       return metadata ? { kind: 'artifact', name: metadata.filename, artifactId, metadata } : null;
     }).filter(Boolean);
   return uploads.map((upload) => {
@@ -243,13 +287,13 @@ async function exactNamedEditedArtifact({ prisma, userId, chatId, instruction, d
     select: { role: true, files: true, content: true },
     orderBy: { timestamp: 'desc' },
     take: HISTORY_SCAN_MESSAGES,
-  }).catch(() => []);
+  });
   const named = new Map();
   for (const message of messages) {
     if (message.role && message.role !== 'ASSISTANT') continue;
     for (const ref of assistantFileRefs(message)) {
       const artifactId = artifactIdFromRef(ref);
-      const metadata = artifactId && readOwnedArtifactMetadata(artifactId, userId, deps);
+      const metadata = artifactId && readOwnedArtifactMetadata(artifactId, userId, deps, chatId);
       if (!metadata || !namesExactVisibleArtifact(instruction, metadata.filename)) continue;
       const key = metadata.filename.normalize('NFC').toLowerCase();
       // Messages are newest-first. Repeated filenames keep the latest bytes.
@@ -274,7 +318,7 @@ async function namedHistorySources({ messages, prisma, userId, chatId, instructi
     const candidates = message.role === 'ASSISTANT'
       ? assistantFileRefs(message).map((ref) => {
         const artifactId = artifactIdFromRef(ref);
-        const metadata = artifactId && readOwnedArtifactMetadata(artifactId, userId, deps);
+        const metadata = artifactId && readOwnedArtifactMetadata(artifactId, userId, deps, chatId);
         return metadata ? { kind: 'artifact', name: metadata.filename, artifactId, metadata } : null;
       }).filter(Boolean)
       : deps.extractFileIds(message.files).map((id) => byId.get(id)).filter(Boolean);
@@ -318,7 +362,7 @@ async function namedHistorySources({ messages, prisma, userId, chatId, instructi
  * follow-up scans the conversation newest-first and takes the latest document set,
  * whether it was delivered by the assistant or uploaded by the user.
  */
-async function resolveEditSources({ prisma, userId, chatId, fileIds = [], instruction = '', allowImageOnlyFollowup = false, includeRelatedSources = false, deps }) {
+async function resolveEditSources({ prisma, userId, chatId, fileIds = [], instruction = '', allowImageOnlyFollowup = false, includeRelatedSources = false, followLatest = false, deps }) {
   // An explicit, visible filename plus "recién editado" identifies a specific
   // delivered version. A newer output with a different name may share its
   // lineage, but must not silently replace the file the user named.
@@ -349,9 +393,10 @@ async function resolveEditSources({ prisma, userId, chatId, fileIds = [], instru
       const match = /^artifact:([a-f0-9]{6,40})$/i.exec(id);
       if (match) {
         const artifactId = match[1].toLowerCase();
-        const metadata = readOwnedArtifactMetadata(artifactId, userId, deps);
+        const metadata = readOwnedArtifactMetadata(artifactId, userId, deps, chatId);
         if (!metadata) return [];
-        selected.push({ kind: 'artifact', name: metadata.filename, artifactId, metadata });
+        const source = { kind: 'artifact', name: metadata.filename, artifactId, metadata };
+        selected.push(followLatest ? await queuedVersion({ prisma, userId, chatId, source, deps }) : source);
       } else if (byId.has(id)) selected.push(byId.get(id));
       else if (!imageIds.has(id)) return [];
     }
@@ -403,7 +448,7 @@ async function resolveEditSources({ prisma, userId, chatId, fileIds = [], instru
         const artifactId = artifactIdFromRef(ref);
         if (!artifactId || seen.has(artifactId)) continue;
         seen.add(artifactId);
-        const metadata = readOwnedArtifactMetadata(artifactId, userId, deps);
+        const metadata = readOwnedArtifactMetadata(artifactId, userId, deps, chatId);
         if (metadata) {
           artifacts.push({ kind: 'artifact', name: metadata.filename, artifactId, metadata });
         }
@@ -416,7 +461,9 @@ async function resolveEditSources({ prisma, userId, chatId, fileIds = [], instru
     }
     const uploads = await loadOwnedUploads(prisma, userId, deps.extractFileIds(message.files));
     if (uploads.length) {
-      const selected = selectHistory(uploads);
+      // A failed/cancelled turn can legitimately reference the upload again.
+      // Its bubble does not supersede an earlier delivered and verified copy.
+      const selected = selectHistory(await latestDerivedArtifacts({ prisma, userId, chatId, uploads, deps }));
       if (selected) return selected;
     }
   }
@@ -493,6 +540,10 @@ async function loadSourceFiles(sources, deps) {
     if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
       throw new DocumentEditError('FILE_UNAVAILABLE', MESSAGES.FILE_UNAVAILABLE);
     }
+    const expected = source.metadata?.validation?.outputSha256;
+    if (expected && expected !== sha256(buffer)) {
+      throw new DocumentEditError('DOCUMENT_VERSION_INVALID', 'La copia guardada no coincide con la verificada. No edité una versión distinta.');
+    }
     total += buffer.length;
     if (buffer.length > MAX_FILE_BYTES || total > MAX_TOTAL_BYTES) {
       throw new DocumentEditError('FILE_TOO_LARGE', MESSAGES.FILE_TOO_LARGE);
@@ -568,7 +619,7 @@ function withTransientRetry(client, { retries = 2, baseDelayMs = 1500, sleep } =
             try {
               return await client.chat.completions.create(payload, requestOptions);
             } catch (err) {
-              if (attempt >= retries || requestOptions?.signal?.aborted || !isTransientProviderError(err)) throw err;
+              if (requestOptions?.maxRetries === 0 || attempt >= retries || requestOptions?.signal?.aborted || !isTransientProviderError(err)) throw err;
               await wait(baseDelayMs * (attempt + 1));
             }
           }
@@ -611,7 +662,9 @@ function buildEditorClient({ client, model, provider, toolCallMode, deps }) {
     adapt(toolCallMode === 'prompted' ? deps.createPromptedToolClient(client) : client, pickedProvider),
     { sleep: deps.sleep },
   );
-  return { chat: { completions: { create: (payload, options) => picked.chat.completions.create({ ...payload, model }, options) } } };
+  const { payloadForCandidate } = require('../doc-agent/llm-runtime');
+  return { chat: { completions: { create: (payload, options) => picked.chat.completions.create(
+    toolCallMode === 'prompted' ? { ...payload, model } : payloadForCandidate(payload, { provider: pickedProvider, model }), options) } } };
 }
 
 function stageFor(event) {
@@ -749,6 +802,21 @@ function sourceLineage(source) {
   };
 }
 
+// Proofs travel on the downloadable file card. Keep the counts and digests
+// without embedding a second copy of the instructions, values or page images.
+function compactProof(report = {}) {
+  const proof = {};
+  for (const field of ['changedParts', 'totalEntries', 'identicalEntries', 'tablesVerified', 'rendered',
+    'pagesBefore', 'pagesAfter', 'pageCountChanged', 'renderedContentVerified']) {
+    if (report[field] !== undefined) proof[field] = report[field];
+  }
+  if (report.intent) proof.intent = { passed: report.intent.passed === true };
+  if (report.visual) proof.visual = { checksOk: report.visual.checksOk, visionOk: report.visual.visionOk };
+  if (report.diff) proof.diff = Object.fromEntries(Object.entries(report.diff).map(([part, diff]) =>
+    [part, { complete: diff.complete, changed: diff.changed }]));
+  return proof;
+}
+
 function savedArtifact(saved, validation) {
   return { id: saved.id, filename: saved.filename, format: saved.format, mime: saved.mime,
     sizeBytes: saved.sizeBytes, downloadUrl: saved.downloadUrl, ...(validation ? { validation } : {}) };
@@ -824,6 +892,7 @@ async function runResolvedDocumentEdit({
   llm = {},
   signal,
   precisionOnly = false,
+  followLatest = false,
   onEvent = () => {},
   deps: injected = {},
 } = {}, resolved = null) {
@@ -834,7 +903,7 @@ async function runResolvedDocumentEdit({
     // it before parsing would turn an ambiguous precise follow-up into an edit
     // of the first attachment. Only the selected source is read below.
     const imageEdit = deps.parseDocxImageRequest(instruction);
-    let sources = resolved?.sources || await resolveEditSources({ prisma, userId, chatId, fileIds, instruction,
+    let sources = resolved?.sources || await resolveEditSources({ prisma, userId, chatId, fileIds, instruction, followLatest,
       includeRelatedSources: isExplicitBatch(instruction), allowImageOnlyFollowup: Boolean(imageEdit), deps });
     if (!sources.length) {
       if (precisionOnly && !deps.parseDocxPrecisionRequest(instruction)) return null;
@@ -844,10 +913,13 @@ async function runResolvedDocumentEdit({
     // resolved sources, not a second history lookup: a follow-up must patch
     // the latest delivered version, never silently return to its upload.
     const wordSources = sources.some((source) => /\.docx?$/i.test(source.name));
+    const contextual = wordSources && sources.length === 1 && /\.docx$/i.test(sources[0].name)
+      && require('../docx-engine/context-request').parseContextRequest(instruction);
     let precision = wordSources ? deps.parseDocxPrecisionRequest(precisionInstruction(instruction)) : null;
     // The exact parser deliberately supports one operation. Compound edits
     // belong to the selected-model engine as a whole, never to its first pair.
     if (wordSources && isMultiOperationRequest(instruction)) precision = null;
+    if (contextual && (precision?.error || contextual.length > 1 || contextual.some(t => t.kind !== 'replace'))) precision = null;
     // A mixed/broad batch can include a complete quoted replacement plus
     // instructions for preserving other formats. The single-Word grammar
     // cannot compile that whole request; let each selected editor interpret it
@@ -921,12 +993,13 @@ async function runResolvedDocumentEdit({
       ok: false, code: 'E_PARAMS',
       message: 'Esta edición conserva el formato original. Pide la conversión a otro formato en una petición separada; no modifiqué el documento.',
     };
-    emit({ label: 'Abriendo el documento', detail: sources.map((source) => source.name).join(', ') });
-    const files = resolved?.files || await loadSourceFiles(sources, deps);
+    const operation = require('./operation-history').operationHistory(emit, signal);
+    const files = resolved?.files || await operation('open', 'Abriendo el documento', 'document', () => loadSourceFiles(sources, deps));
     if (sources.length > 1) return runDocumentEditBatch({ prisma, userId, chatId, fileIds, instruction, llm, signal, precisionOnly, onEvent }, sources, files, deps);
     const originalSaveArtifact = deps.saveArtifact;
     deps.saveArtifact = (input) => {
-      const validation = { ...input.validation, documentEdit: sourceLineage(sources[0]) };
+      const validation = { ...input.validation, documentEdit: sourceLineage(sources[0]),
+        inputSha256: sha256(files[0].buffer), outputSha256: sha256(input.base64, 'base64') };
       // A destination names the verified output; it cannot relabel bytes as a
       // different format or assign one filename to every member of a batch.
       if (requestedOutputName && extensionOf(requestedOutputName) !== extensionOf(input.filename)) {
@@ -943,13 +1016,12 @@ async function runResolvedDocumentEdit({
     if (precision) {
       try {
         signal?.throwIfAborted();
-        emit({ label: 'Aplicando el cambio exacto' });
-        const edited = await deps.applyDocxPrecisionEdit(files[0].buffer, precision.edit);
+        const edited = await operation('exact', 'Aplicando el cambio exacto', 'edit',
+          () => deps.applyDocxPrecisionEdit(files[0].buffer, precision.edit), result => result?.validation?.passed === true);
         signal?.throwIfAborted();
         if (!Buffer.isBuffer(edited?.buffer) || !edited.buffer.length || edited.validation?.passed !== true) {
           return precisionFailure({ code: 'DOCX_EDIT_VALIDATION_FAILED', message: MESSAGES.NO_VALID_OUTPUT });
         }
-        emit({ label: 'Verificando el archivo editado' });
         const saved = deps.saveArtifact({
           filename: files[0].name,
           base64: edited.buffer.toString('base64'),
@@ -996,13 +1068,13 @@ async function runResolvedDocumentEdit({
     // The cover engine uses the original bytes, page map and a verified
     // change, even when the selected model has no chat interface.
     const directCover = wordFile && !batchContext && require('../docx-engine/cover-request').isSingleWordCoverEdit(instruction, files);
-    if (wordFile && !directCover && !llm.client) return { ok: false, code: 'ENGINE_FAILED', message: MESSAGES.ENGINE_FAILED };
+    if (wordFile && !directCover && !contextual && !llm.client) return { ok: false, code: 'ENGINE_FAILED', message: MESSAGES.ENGINE_FAILED };
     // Indent / tracked changes / paraphrases go to the office engine below.
     const wordOnOfficeEngine = Boolean(wordFile) && typeof deps.wordNeedsOfficeEngine === 'function'
       && deps.wordNeedsOfficeEngine(instruction, deps.env);
     if (wordFile && deps.docxEngine.docxEngineEnabled(deps.env) && !wordOnOfficeEngine) {
-      const client = directCover ? null : buildEditorClient({ ...llm, deps: { ...deps, onFailover: (info) => deps.log('failover', info) } });
-      const extraContext = directCover ? '' : [await loadRecentUserText({ prisma, userId, chatId, instruction }), batchContext].filter(Boolean).join('\n');
+      const client = directCover || contextual ? null : buildEditorClient({ ...llm, deps: { ...deps, onFailover: (info) => deps.log('failover', info) } });
+      const extraContext = directCover || contextual ? '' : [await loadRecentUserText({ prisma, userId, chatId, instruction }), batchContext].filter(Boolean).join('\n');
       let edited;
       try {
         let visualVerify = null;
@@ -1024,18 +1096,35 @@ async function runResolvedDocumentEdit({
         });
       } catch (err) {
         if (signal?.aborted) throw err;
-        deps.log('docx_engine_failed', { message: String(err?.message || err).slice(0, 200) });
+        const code = String(err?.code || '');
+        deps.log('docx_engine_failed', { code: /^DOCX_ENGINE_[A-Z_]+$/.test(code) ? code : 'E_PROVIDER' });
+        if (code.startsWith('DOCX_ENGINE_')) return {
+          ok: false, code: 'E_PARAMS', message: code === 'DOCX_ENGINE_PROTECTED'
+            ? 'El documento o la ubicación están protegidos. Facilita una copia editable sin protección. Conservé el original.'
+            : code === 'DOCX_ENGINE_TOO_LARGE' ? 'El archivo supera el límite de edición. Trabaja con una sección más pequeña.'
+              : code === 'DOCX_ENGINE_INVALID_DOCUMENT' ? 'No pude abrir el Word. Comprueba que sea un DOCX válido. El original se conserva.'
+                : 'No pude editar esa ubicación sin alterar la estructura. Indica otro fragmento. El original se conserva.',
+        };
         return { ok: false, code: 'ENGINE_FAILED', message: MESSAGES.ENGINE_FAILED };
       }
       signal?.throwIfAborted();
-      if (!edited.ok) return { ok: false, code: String(edited.status || 'failed').toUpperCase(), message: edited.message };
+      if (!edited.ok) {
+        if (edited.verification?.ok === false) {
+          const cause = require('../docx-engine/verification-outcome').verificationOutcome(edited.verification);
+          deps.log('docx_verification_rejected', { code: cause.code });
+          return { ok: false, ...cause };
+        }
+        return { ok: false, code: String(edited.status || 'failed').toUpperCase(), message: edited.message };
+      }
       if (edited.verification?.ok !== true || !Buffer.isBuffer(edited.buffer) || edited.buffer.length === 0) {
         return { ok: false, code: 'NO_VALID_OUTPUT', message: MESSAGES.NO_VALID_OUTPUT };
       }
       const validation = {
         passed: true,
-        ...edited.verification,
-        changes: (edited.changes || []).filter((change) => change.op !== 'warning').slice(0, 60),
+        ok: true,
+        report: compactProof(edited.verification.report),
+        changes: (edited.changes || []).filter(change => change.op !== 'warning').slice(0, 60)
+          .map(change => ({ op: change.op })),
       };
       const saved = deps.saveArtifact({
         filename: edited.filename,
@@ -1099,7 +1188,7 @@ async function runResolvedDocumentEdit({
         try { deps.log('deterministic_edit_decline', { clarification: Boolean(deterministic?.clarification) }); } catch { /* noop */ }
       } catch (err) {
         if (/^DOCX_EDIT_/.test(String(err?.code || ''))) return precisionFailure(err);
-        try { deps.log('deterministic_edit_error', { message: String(err?.message || err).slice(0, 200) }); } catch { /* noop */ }
+        try { deps.log('deterministic_edit_error', { code: 'EDITOR_FAILED' }); } catch { /* noop */ }
       }
     }
 
@@ -1126,7 +1215,7 @@ async function runResolvedDocumentEdit({
       });
     } catch (err) {
       if (signal?.aborted) throw err;
-      deps.log('engine_failed', { message: String(err?.message || err).slice(0, 200) });
+      deps.log('engine_failed', { code: 'EDITOR_FAILED' });
       return { ok: false, code: 'ENGINE_FAILED', message: MESSAGES.ENGINE_FAILED };
     }
 
@@ -1170,6 +1259,22 @@ async function runResolvedDocumentEdit({
     if (err instanceof DocumentEditError) return { ok: false, code: err.code, message: err.message };
     throw err;
   }
+}
+
+/** The route must not require a paid connection for an edit the same
+ * resolver will handle locally. Never infer this from a file name alone. */
+function localWordInstruction(instruction) {
+  if (require('../docx-engine/context-request').parseContextRequest(instruction)) return true;
+  if (isMultiOperationRequest(instruction)) return false;
+  const parsed = require('../document-editing/docx-precision-intent').parseDocxPrecisionRequest(precisionInstruction(instruction));
+  return Boolean(parsed?.edit && !parsed.error);
+}
+
+async function hasOwnedWordTarget(options) {
+  const deps = { artifactDir: require('../agents/task-tools').ARTIFACT_DIR,
+    extractFileIds: require('../message-attachments').extractFileIdsFromMessageFiles };
+  const sources = await resolveEditSources({ ...options, deps });
+  return sources.length === 1 && /\.docx$/i.test(sources[0].name);
 }
 
 function runChatDocumentEdit(options) {
@@ -1238,6 +1343,8 @@ module.exports = {
   isContentGeneratingOfficeRequest,
   assistantFileRefs,
   runChatDocumentEdit,
+  hasOwnedWordTarget,
+  localWordInstruction,
   resolveEditSources,
   loadRecentUserText,
   toAssistantFiles,

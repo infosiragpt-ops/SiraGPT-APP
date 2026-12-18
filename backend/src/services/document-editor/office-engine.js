@@ -175,7 +175,7 @@ function makeOfficeVisualVerifier({
   thumbs = true,
 } = {}) {
   if (!visualVerifyEnabled(env)) return null;
-  return async function officeVisualVerify({ originalBuffer, editedBuffer, filename, instruction, expectedValues = [], removedCoverPage = false, signal } = {}) {
+  return async function officeVisualVerify({ originalBuffer, editedBuffer, filename, instruction, expectedValues = [], checkedCells = [], removedCoverPage = false, signal } = {}) {
     if (!Buffer.isBuffer(originalBuffer) || !Buffer.isBuffer(editedBuffer)) return { ok: null, unavailable: true };
     const office = require('../agent-runner/tools.office');
     const { thumbsToDataUrls } = require('../agent-runner/loop');
@@ -206,10 +206,12 @@ function makeOfficeVisualVerifier({
           .map((v) => String(v || '').replace(/\s+/g, ' ').trim())
           .filter(Boolean)
           .slice(0, 8)
-          .map((v) => `Se ve «${v.slice(0, 120)}» en el documento`),
+          .map((v) => checkedCells?.length && /^.{1,128}?\s+[–—\-|]\s+[^:\n]{1,128}:\s*.+$/u.test(v)
+            ? `Comprueba la relación fila, columna y valor de «${v.slice(0, 160)}» en sus celdas separadas`
+            : `Se ve «${v.slice(0, 120)}» en el documento`),
         removedCoverPage
           ? 'La antigua página 2 es ahora la primera. El contenido posterior se adelanta una página y se conserva.'
-          : 'No cambia nada más del documento',
+          : 'Comprueba que el contenido y el formato ajenos al pedido se conservan en orden. Una inserción puede desplazar el texto siguiente. Rechaza pérdidas, recortes y cambios adicionales.',
       ];
       // Only the cover verifier can prove a loss of exactly one page with
       // the retained body unchanged. Every other edit keeps the default.

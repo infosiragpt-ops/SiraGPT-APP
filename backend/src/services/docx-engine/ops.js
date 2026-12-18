@@ -121,8 +121,10 @@ function textRangeSplices(xml, para, start, end, replacement) {
   const loose = [];
   for (const change of P.characterChanges(para.text.slice(start, end), replacement)) {
     const from = start + change.start; const to = start + change.end;
-    const anchor = para.map.find(({ seg }) => seg.start <= from && from < seg.end)
-      || [...para.map].reverse().find(({ seg }) => seg.start < from && from <= seg.end);
+    const anchor = change.left
+      ? para.map.find(({ seg }) => seg.start < from && from <= seg.end)
+      : para.map.find(({ seg }) => seg.start <= from && from < seg.end)
+        || [...para.map].reverse().find(({ seg }) => seg.start < from && from <= seg.end);
     if (!anchor) throw new DocxOpError('No encontré texto editable en esa posición.', 'DOCX_ENGINE_NO_TEXT');
     const seg = anchor.seg;
     if (to > seg.end) throw new DocxOpError('El cambio cruza un elemento no editable.', 'DOCX_ENGINE_PROTECTED');
@@ -225,6 +227,7 @@ function paragraphXmlClone(xml, templatePara, runsXml) {
   let pPrXml = pPr ? X.outerXml(xml, pPr) : '';
   // A cloned paragraph must never carry the section break of its template.
   pPrXml = pPrXml.replace(/<w:sectPr\b[\s\S]*?<\/w:sectPr>/g, '').replace(/<w:sectPr\b[^>]*\/>/g, '');
+  pPrXml = pPrXml.replace(/<w:pageBreakBefore\b[^>]*(?:\/>|>[\s\S]*?<\/w:pageBreakBefore>)/g, '');
   const open = X.startTag(xml, templatePara.node).replace(/\/>$/, '>').replace(/\s(?:w14:paraId|w14:textId|w:rsidR|w:rsidRDefault|w:rsidP|w:rsidRPr)="[^"]*"/g, '');
   return `${open}${pPrXml}${runsXml}</w:p>`;
 }
@@ -533,21 +536,32 @@ function opInsertParagraph(session, { after = null, before = null, text = '', st
   const anchorId = after || before;
   if (!anchorId) throw new DocxOpError('Indica "after" o "before" con el id del párrafo de referencia.', 'DOCX_ENGINE_BAD_ARGS');
   const hit = session.resolve(anchorId);
-  if (!hit || hit.entry.type !== 'paragraph') throw new DocxOpError(`"${anchorId}" no es un párrafo.`, 'DOCX_ENGINE_BAD_TARGET');
+  if (!hit || !['paragraph', 'table'].includes(hit.entry.type) || (after && before))
+    throw new DocxOpError('Indica un único párrafo o tabla de referencia.', 'DOCX_ENGINE_BAD_TARGET');
   const { model, partName } = hit;
-  const anchor = hit.entry.paragraph;
-  assertEditable(model, anchor.node);
-  let template = anchor;
+  const anchor = hit.entry.paragraph || hit.entry.table;
+  if (hit.entry.table && anchor.node.parent !== model.body)
+    throw new DocxOpError('La tabla está dentro de otro elemento. Indica un párrafo de referencia.', 'DOCX_ENGINE_PROTECTED');
+  // Adjacent to a table means a sibling in the body, never its last cell.
+  if (!hit.entry.table) assertEditable(model, anchor.node);
+  let template = hit.entry.paragraph;
+  if (!template && !style_from) {
+    const candidates = model.paragraphs.filter(p => p.node.parent === model.body && !p.props.list &&
+      !p.props.sectionBreak && !p.protectedReason && !p.hasObject && !p.props.style &&
+      !/<w:(?:numPr|pageBreakBefore|hyperlink)\b/.test(X.outerXml(model.xml, p.node)));
+    template = candidates.find(p => p.node.start >= anchor.node.end) || candidates.at(-1);
+  }
   if (style_from) {
     const s = session.resolve(style_from);
     if (!s || s.entry.type !== 'paragraph' || s.partName !== partName) throw new DocxOpError(`"style_from" debe ser un párrafo de la misma parte (${style_from}).`, 'DOCX_ENGINE_BAD_TARGET');
     template = s.entry.paragraph;
     assertEditable(model, template.node);
   }
-  let rPr = inheritedRPr(model, template);
+  let rPr = template ? inheritedRPr(model, template) : '';
   if (bold !== undefined) rPr = R.applyRunProps(rPr, { bold });
   const lines = String(text).split(/\r?\n/);
-  const xml = lines.map((line) => paragraphXmlClone(model.xml, template, newRun(rPr, line))).join('');
+  const xml = lines.map((line) => template ? paragraphXmlClone(model.xml, template, newRun(rPr, line))
+    : `<w:p>${newRun(rPr, line)}</w:p>`).join('');
   const at = after ? anchor.node.end : anchor.node.start;
   session.commit(partName, [{ start: at, end: at, text: xml }]);
   return [{ op: 'insert_paragraph', target: `${after ? 'después de' : 'antes de'} ${anchorId}`, before: '', after: describe(text, 120) }];
@@ -806,4 +820,5 @@ const OPS = {
   fill_content_control: opFillContentControl,
 };
 
-module.exports = { OPS, DocxOpError, findAll, looseKey, textRangeSplices, newRun, textToRunContent };
+module.exports = { OPS, DocxOpError, findAll, looseKey, textRangeSplices, newRun, textToRunContent,
+  formatTextSplices, paragraphXmlClone, inheritedRPr };

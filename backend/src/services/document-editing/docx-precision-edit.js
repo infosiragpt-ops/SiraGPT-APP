@@ -256,6 +256,71 @@ function planEdit(zip, edit) {
 // text nodes. Prefix/suffix trimming makes single-letter edits constant space.
 // Ties prefer substitution, so a replacement adopts the changed letter's run.
 function characterChanges(before, after) {
+  // Align words before characters. A global edit distance can put the tail
+  // of a longer word into an adjacent separator, or even the next word.
+  // Keep the old alignment *inside* each word (it can span several styles).
+  const words = /[\p{L}\p{N}\p{M}]+/gu;
+  const src = [...before.matchAll(words)];
+  const dst = [...after.matchAll(words)];
+  const parts = [];
+  if (src.length > 1 && src.length === dst.length &&
+      before.replace(words, '\0') === after.replace(words, '\0')) {
+    for (let i = 0; i < src.length; i++) {
+      if (src[i][0] === dst[i][0]) continue;
+      const shift = src[i].index;
+      for (const item of alignCharacters(src[i][0], dst[i][0])) {
+        parts.push({ ...item, start: item.start + shift, end: item.end + shift,
+          left: item.start === src[i][0].length });
+      }
+    }
+    return parts;
+  }
+  // If a single word expands to several, keep an unchanged word with both
+  // of its separators as a boundary. Only use an unambiguous, ordered
+  // anchor. Never borrow characters or style from the neighbouring run.
+  if (src.length !== dst.length && src.length > 2 && dst.length > 2) {
+    const separators = (text, matches) => {
+      const byText = new Map();
+      for (let i = 1; i + 1 < matches.length; i++) {
+        const start = matches[i - 1].index + matches[i - 1][0].length;
+        const end = matches[i + 1].index;
+        if (matches[i].index === start || matches[i].index + matches[i][0].length === end) continue;
+        const key = text.slice(start, end);
+        byText.set(key, byText.has(key) ? null : { start, end });
+      }
+      return byText;
+    };
+    const oldGaps = separators(before, src);
+    const newGaps = separators(after, dst);
+    let i = 0, j = 0;
+    const collect = (endA, endB) => {
+      const a = before.slice(i, endA), b = after.slice(j, endB);
+      for (const item of alignCharacters(a, b))
+        parts.push({ ...item, start: item.start + i, end: item.end + i, left: item.start === a.length });
+    };
+    for (const [label, a] of oldGaps) {
+      const b = newGaps.get(label);
+      if (!a || !b || a.start <= i || b.start <= j) continue;
+      collect(a.start, b.start);
+      i = a.end;
+      j = b.end;
+    }
+    if (i) {
+      collect(before.length, after.length);
+      return parts;
+    }
+  }
+  return alignCharacters(before, after).map(c => {
+    // A suffix belongs to the edited span, never to punctuation, a field
+    // or an unrelated run just beyond it. Interior seams retain affinity.
+    if (c.start === c.end && c.start > 0 && (c.start === before.length ||
+        (/[\p{L}\p{M}\p{N}]$/u.test(before.slice(0, c.start)) &&
+         !/^[\p{L}\p{M}\p{N}]/u.test(before.slice(c.start))))) c.left = true;
+    return c;
+  });
+}
+
+function alignCharacters(before, after) {
   const a = Array.from(before); const b = Array.from(after);
   let prefix = 0; let suffix = 0;
   while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix += 1;
@@ -308,9 +373,8 @@ function buildNodeEdits(plan, edit) {
   for (const match of plan.selected) for (const change of changes) {
     const start = match.start + change.start; const end = match.start + change.end;
     const nodes = match.paragraph.nodes;
-    const node = start === end
-      ? (nodes.find((item) => item.charStart <= start && start < item.charEnd)
-        || [...nodes].reverse().find((item) => item.charStart < start && start <= item.charEnd))
+    const node = change.left
+      ? nodes.find((item) => item.charStart < start && start <= item.charEnd)
       : nodes.find((item) => item.charStart <= start && start < item.charEnd);
     if (!node || end > node.charEnd || node.blocked) unsupported();
     if (!edits.has(node)) edits.set(node, []);

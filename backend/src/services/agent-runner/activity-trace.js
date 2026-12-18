@@ -82,6 +82,29 @@ function createActivityTraceCollector({
   now = () => Date.now(),
 } = {}) {
   const startedAt = now();
+  const failed = e => e.ok === false || ['error', 'cancelled', 'interrupted'].includes(e.status);
+  // Remove complete operations, never a start whose matching failure remains.
+  // Prefer failures, the first step and the end. A hard bound still applies
+  // if *all* events are errors; omitted counts every displaced frame.
+  function compact(entries, limit) {
+    if (entries.length <= limit) return entries;
+    const groups = new Map();
+    for (const e of entries) {
+      const key = e.callId || e.stageId || e;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(e);
+    }
+    const priority = group => group.some(failed) ? 3 :
+      group[0] === entries[0] || group.includes(entries.at(-1)) ? 2 :
+        group.some(e => !THINKING_STEPS.has(e.step)) ? 1 : 0;
+    const order = Array.from(groups.values()).reverse().sort((a, b) => priority(b) - priority(a));
+    const keep = new Set();
+    for (const group of order) {
+      if (keep.size + group.length <= limit) for (const entry of group) keep.add(entry);
+      else if (group.length > limit && !keep.size) for (const entry of group.slice(-limit)) keep.add(entry);
+    }
+    return entries.filter(e => keep.has(e));
+  }
   const events = [];
   let overflow = 0;
   let thumbsSaved = 0;
@@ -104,31 +127,18 @@ function createActivityTraceCollector({
         }
         if (urls.length) entry.thumbs = urls;
       }
-      if (events.length >= MAX_BUFFERED_EVENTS) { overflow += 1; return; }
       events.push(entry);
+      if (events.length > MAX_BUFFERED_EVENTS) {
+        const trimmed = compact(events, MAX_BUFFERED_EVENTS - max > max ? MAX_BUFFERED_EVENTS - max : MAX_BUFFERED_EVENTS);
+        overflow += events.length - trimmed.length;
+        events.splice(0, events.length, ...trimmed);
+      }
     } catch (_) { /* the trace never breaks the turn */ }
   }
 
-  /** ≤ max events: drop «Pensando» ticks first, then the oldest steps (keep the first). */
   function snapshot() {
-    let list = events.slice();
-    let omitted = overflow;
-    if (list.length > max) {
-      const thinking = list.filter((e) => THINKING_STEPS.has(e.step)).length;
-      let toDrop = Math.min(thinking, list.length - max);
-      if (toDrop > 0) {
-        list = list.filter((e) => {
-          if (toDrop > 0 && THINKING_STEPS.has(e.step)) { toDrop -= 1; omitted += 1; return false; }
-          return true;
-        });
-      }
-    }
-    if (list.length > max) {
-      const extra = list.length - max;
-      omitted += extra;
-      list = [list[0], ...list.slice(1 + extra)];
-    }
-    return { events: list, omitted };
+    const list = compact(events, max);
+    return { events: list, omitted: overflow + events.length - list.length };
   }
 
   function toMetadata({ durationMs = null } = {}) {

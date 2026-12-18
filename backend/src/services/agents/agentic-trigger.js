@@ -205,6 +205,13 @@ const EDIT_VERBS = new RegExp(`${STRONG_EDIT_VERBS.source}|${WEAK_EDIT_VERBS.sou
 function isDocumentEditRequest(text) {
   const t = String(text == null ? '' : text);
   if (!t.trim()) return false;
+  // Keep localized Word commands in the editor even with no generic
+  // document noun. Explanations and quoted instructions aren't commands.
+  const isolated = t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/"[^"\n]*"|'[^'\n]*'|“[^”\n]*”|«[^»\n]*»/g, '<literal>').trim();
+  if (/^(?:pon(?:le|er)?|aplica(?:r)?|marca(?:r)?|coloca(?:r)?|resalta|quita(?:r)?)\s+(?:(?:solo|unicamente)\s+)?(?:(?:en|la|el)\s+)?(?:negrita|cursiva|subrayado)\b[^.?!\n]{0,80}<literal>/.test(isolated)
+    && !/\b(?:respuesta|mensaje|chat|codigo|markdown|html|ejemplo)\b/.test(isolated)) return true;
+  if (/^(?:en (?:mi|este|el) (?:docum[e]?n?to|archivo)(?: (?:de )?(?:word|docx))?[, ]+)?ag+reg+a(?:r|me|te|le)?\s+\S/.test(isolated)) return true;
   if (isDocumentCorrectionEditRequest(t)) return true;
   if (isDocumentStyleEditRequest(t)) return true;
   if (isHighlightEditRequest(t)) return true;
