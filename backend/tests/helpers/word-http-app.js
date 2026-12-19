@@ -51,9 +51,10 @@ async function wordHttpApp() {
     if (control.beforeEdit) await control.beforeEdit(options);
     return run(options);
   });
+  const filesRouter = require('../../src/routes/files');
   const app = express();
   app.use(express.json({ limit: '2mb' }));
-  app.use('/api/files', require('../../src/routes/files'));
+  app.use('/api/files', filesRouter);
   app.use('/api/ai', require('../../src/routes/ai'));
   app.use('/api/agent', require('../../src/routes/agent-task'));
   app.use('/api/chats', require('../../src/routes/chats'));
@@ -78,19 +79,30 @@ async function wordHttpApp() {
   const edit = (prompt, fileIds, key, extra = {}) => post('/api/ai/document-edit',
     { prompt, fileIds, chatId: 'chat-1', idempotencyKey: key, streamId: 'stream-' + key,
       model: 'gpt-6-luna', provider: 'OpenAI', ...extra });
-  const close = async () => {
+  const close = async ({ asyncFileDrainTimeoutMs = 5_000 } = {}) => {
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
-    // ai.js binds tryConsumePlanQuota at import. A subsequent isolated
-    // session in the same browser test worker must bind its own real spy.
-    for (const moduleName of ['routes/ai', 'routes/files', 'services/documentRenderer']) {
-      delete require.cache[require.resolve('../../src/' + moduleName)];
+    let drainError = null;
+    try {
+      if (typeof filesRouter.waitForAsyncFileProcessing === 'function') {
+        await filesRouter.waitForAsyncFileProcessing(asyncFileDrainTimeoutMs);
+      }
+    } catch (err) {
+      drainError = err;
+    } finally {
+      // ai.js binds tryConsumePlanQuota, middleware/upload binds UPLOAD_DIR, and
+      // services/agents/task-tools (shared with routes/agent-task) binds ARTIFACT_DIR at import.
+      // Clear them so a subsequent isolated session in the same worker binds its own spy and temp dir.
+      for (const moduleName of ['routes/ai', 'routes/files', 'routes/agent-task', 'middleware/upload', 'services/documentRenderer', 'services/agents/task-tools']) {
+        delete require.cache[require.resolve('../../src/' + moduleName)];
+      }
+      auth.restore();
+      restore.forEach(fn => fn());
+      filesDb.restore();
+      fs.rmSync(root, { force: true, recursive: true });
+      for (const k of Object.keys(process.env)) if (!(k in previous)) delete process.env[k];
+      Object.assign(process.env, previous);
     }
-    auth.restore();
-    restore.forEach(fn => fn());
-    filesDb.restore();
-    fs.rmSync(root, { force: true, recursive: true });
-    for (const k of Object.keys(process.env)) if (!(k in previous)) delete process.env[k];
-    Object.assign(process.env, previous);
+    if (drainError) throw drainError;
   };
   return { app, origin, api, post, upload, edit, close, auth, db, filesDb, counts, control, root };
 }

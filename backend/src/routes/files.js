@@ -422,6 +422,15 @@ const MAX_CONCURRENT = extractFastpath.uploadConcurrency();
 const ASYNC_FILE_PROCESSING_CONCURRENCY = extractFastpath.asyncFileProcessingConcurrency();
 const asyncFileProcessingQueue = [];
 let activeAsyncFileProcessors = 0;
+const asyncFileProcessingIdleWaiters = new Set();
+
+function notifyAsyncFileProcessingIdle() {
+  if (activeAsyncFileProcessors !== 0 || asyncFileProcessingQueue.length !== 0) return;
+  for (const resolve of Array.from(asyncFileProcessingIdleWaiters)) {
+    asyncFileProcessingIdleWaiters.delete(resolve);
+    resolve();
+  }
+}
 
 function drainAsyncFileProcessingQueue() {
   while (activeAsyncFileProcessors < ASYNC_FILE_PROCESSING_CONCURRENCY && asyncFileProcessingQueue.length > 0) {
@@ -433,13 +442,48 @@ function drainAsyncFileProcessingQueue() {
       .finally(() => {
         activeAsyncFileProcessors = Math.max(0, activeAsyncFileProcessors - 1);
         drainAsyncFileProcessingQueue();
+        notifyAsyncFileProcessingIdle();
       });
   }
+  notifyAsyncFileProcessingIdle();
 }
 
 function enqueueAsyncFileProcessing(task) {
   asyncFileProcessingQueue.push(task);
   setImmediate(drainAsyncFileProcessingQueue);
+}
+
+/**
+ * Resolve once all queued/active post-upload async file processing tasks have
+ * settled, bounded by `timeoutMs`. Rejects with `ASYNC_FILE_PROCESSING_DRAIN_TIMEOUT`
+ * if work remains pending so callers never misreport an incomplete drain as clean.
+ */
+function waitForAsyncFileProcessing(timeoutMs = 5_000) {
+  if (activeAsyncFileProcessors === 0 && asyncFileProcessingQueue.length === 0) {
+    return Promise.resolve({ drained: true, active: 0, queued: 0 });
+  }
+  const limitMs = Math.max(1, Number(timeoutMs) || 5_000);
+  return new Promise((resolve, reject) => {
+    let timer = null;
+    const onIdle = () => {
+      if (timer) clearTimeout(timer);
+      asyncFileProcessingIdleWaiters.delete(onIdle);
+      resolve({ drained: true, active: 0, queued: 0 });
+    };
+    asyncFileProcessingIdleWaiters.add(onIdle);
+    timer = setTimeout(() => {
+      asyncFileProcessingIdleWaiters.delete(onIdle);
+      const err = new Error(
+        `Timed out after ${limitMs}ms waiting for async file processing to drain `
+        + `(active=${activeAsyncFileProcessors}, queued=${asyncFileProcessingQueue.length})`,
+      );
+      err.code = 'ASYNC_FILE_PROCESSING_DRAIN_TIMEOUT';
+      err.active = activeAsyncFileProcessors;
+      err.queued = asyncFileProcessingQueue.length;
+      reject(err);
+    }, limitMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
 }
 
 function extractProcessOptions() {
@@ -2318,4 +2362,5 @@ router.post('/:id/deep-ask', authenticateToken, async (req, res) => {
   }
 });
 
+router.waitForAsyncFileProcessing = waitForAsyncFileProcessing;
 module.exports = router;
