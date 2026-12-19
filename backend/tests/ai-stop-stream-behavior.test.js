@@ -174,16 +174,33 @@ test('POST /api/ai/stop-stream behavioral security, isolation, fail-open persist
           if (timer) clearTimeout(timer);
         }
         if (outcome === DRAIN_TIMED_OUT) {
-          // Abort/cancel ONLY this test call's own fetch/body resource and throw explicitly so
-          // a blocked drain can never masquerade as a clean teardown or produce a false PASS.
+          // Abort/cancel ONLY this test call's own client fetch/body resource inside a single
+          // bounded settle window so a stuck body.cancel() can never hang teardown. Aborting the
+          // client fetch does NOT prove server-side handler completion (serverCompletionConfirmed=false).
           fetchAbort.abort(new Error(`Cleanup drain timeout (${drainTimeoutMs}ms) for key=${key}`));
+          let bodyCancelSettled = 'not_applicable';
+          let cancelPromise = Promise.resolve();
           if (responseRef?.body && typeof responseRef.body.cancel === 'function') {
-            await responseRef.body.cancel().catch(() => {});
+            bodyCancelSettled = false;
+            try {
+              cancelPromise = Promise.resolve(responseRef.body.cancel()).then(
+                () => { bodyCancelSettled = true; },
+                () => { bodyCancelSettled = 'rejected'; },
+              );
+            } catch {
+              bodyCancelSettled = 'threw';
+              cancelPromise = Promise.resolve();
+            }
           }
+          let clientSettled = false;
+          const clientPromise = (bodyReadPromise || editPromise).then(
+            () => { clientSettled = true; },
+            () => { clientSettled = true; },
+          );
           let settleTimer = null;
           try {
             await Promise.race([
-              (bodyReadPromise || editPromise).then(() => {}, () => {}),
+              Promise.all([cancelPromise, clientPromise]),
               new Promise((resolve) => {
                 settleTimer = setTimeout(resolve, 500);
                 settleTimer.unref();
@@ -193,7 +210,9 @@ test('POST /api/ai/stop-stream behavioral security, isolation, fail-open persist
             if (settleTimer) clearTimeout(settleTimer);
           }
           throw new Error(
-            `Timed out after ${drainTimeoutMs}ms draining document-edit response (key=${key}, bodyReadCompleted=${bodyReadCompleted})`,
+            `Timed out after ${drainTimeoutMs}ms draining document-edit response `
+            + `(key=${key}, bodyReadCompleted=${bodyReadCompleted}, clientAbortIssued=true, `
+            + `bodyCancelSettled=${bodyCancelSettled}, clientSettled=${clientSettled}, serverCompletionConfirmed=false)`,
           );
         }
         if (outcome && typeof outcome === 'object' && outcome.drainError) {
