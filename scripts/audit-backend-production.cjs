@@ -135,24 +135,43 @@ function classifyAuditReport(report, { exceptions = [], now = Date.now() } = {})
     expect(!stack.has(name), 'Cyclic transitive audit finding');
     if (memo.has(name)) return memo.get(name);
     const next = new Set([...stack, name]);
-    const leaves = entries[name].via.flatMap((via) => typeof via === 'string' ? resolve(via, next) : [via]);
+    const allIndirect = entries[name].via.every((via) => typeof via === 'string');
+    const viaLeafGroups = entries[name].via.map((via) => typeof via === 'string' ? resolve(via, next) : [via]);
+    const leaves = viaLeafGroups.flat();
     const leafSeverity = Math.max(...leaves.map((leaf) => severity(leaf.severity)));
     const packageSeverity = severity(entries[name].severity);
-    // npm's metavulnerability score can be lower than the direct advisory
-    // (observed: monaco-editor low -> dompurify moderate). Preserve that raw
-    // report, but accept this only below our high/critical boundary and only
-    // for indirect entries. A lowered direct/high/critical finding still fails
-    // closed; this grants no advisory exception or patch attestation.
-    const nonBlockingMetaScore = entries[name].via.every((via) => typeof via === 'string')
+    // npm's metavulnerability score can be lower than the direct advisory in two
+    // strictly bounded indirect cases:
+    //   1) Below our high/critical boundary (observed: monaco-editor low -> dompurify moderate).
+    //   2) Multi-advisory indirect chain (compatible with npm Arborist's per-node
+    //      short-circuit when one dependency carries advisories of different severities,
+    //      e.g. monaco-editor moderate -> dompurify [moderate, high]). Accept ONLY when
+    //      the entry is strictly indirect, packageSeverity < leafSeverity, at least one
+    //      branch carries a leaf at exact packageSeverity, AND every branch exceeding
+    //      packageSeverity itself carries a leaf at <= packageSeverity (rejecting forged
+    //      single-leaf downgrades, direct/mixed downgrades, inflated parents, and
+    //      sibling-masking downgrades).
+    // Classification ALWAYS uses effectiveSeverity = Math.max(packageSeverity, leafSeverity),
+    // never the lowered item.severity, so high/critical parents are always classified,
+    // verified against patches/exceptions, or blocked — never hidden.
+    const nonBlockingMetaScore = allIndirect
       && packageSeverity < leafSeverity && leafSeverity < severity('high');
-    expect(leaves.length > 0 && (leafSeverity === packageSeverity || nonBlockingMetaScore),
+    const multiAdvisoryIndirectMeta = allIndirect
+      && packageSeverity < leafSeverity
+      && viaLeafGroups.some((group) => group.some((leaf) => severity(leaf.severity) === packageSeverity))
+      && viaLeafGroups.every((group) => {
+        const groupMax = Math.max(...group.map((leaf) => severity(leaf.severity)));
+        return groupMax <= packageSeverity || group.some((leaf) => severity(leaf.severity) <= packageSeverity);
+      });
+    expect(leaves.length > 0 && (leafSeverity === packageSeverity || nonBlockingMetaScore || multiAdvisoryIndirectMeta),
       'Audit package severity does not match advisory chain');
     memo.set(name, leaves); return leaves;
   }
   const blocked = []; const patchedCandidates = new Map(); const affectedPackages = []; const excepted = [];
   for (const [name, item] of Object.entries(entries)) {
     const leaves = resolve(name);
-    if (severity(item.severity) < severity('high')) continue;
+    const effectiveSeverity = Math.max(severity(item.severity), ...leaves.map((leaf) => severity(leaf.severity)));
+    if (effectiveSeverity < severity('high')) continue;
     const high = leaves.filter((leaf) => severity(leaf.severity) >= severity('high'));
     let candidate = true;
     for (const leaf of high) {

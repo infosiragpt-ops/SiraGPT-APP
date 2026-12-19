@@ -1,6 +1,6 @@
 # Third-Party Licenses
 
-Generated automatically by `scripts/generate-third-party-licenses.js`. Total third-party packages: **1505**.
+Generated automatically by `scripts/generate-third-party-licenses.js`. Total third-party packages: **1501**.
 
 > Re-run with `npm run licenses:report` after every dependency change. CI enforces that no GPL/AGPL/LGPL/CDDL/EPL/MPL-1.1/NPOSL family appears via `npm run licenses:check`.
 
@@ -196,7 +196,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `detect-libc` | 2.1.2 | Apache-2.0 | [link](https://github.com/lovell/detect-libc) |
 | `didyoumean` | 1.2.2 | Apache-2.0 | [link](https://github.com/dcporter/didyoumean.js) |
 | `docx-preview` | 0.3.7 | Apache-2.0 | [link](https://github.com/VolodymyrBaydalka/docxjs) |
-| `dompurify` | 3.4.17 | MPL-2.0 OR Apache-2.0 | [link](https://github.com/cure53/DOMPurify) |
+| `dompurify` | 3.5.1 | MPL-2.0 OR Apache-2.0 | [link](https://github.com/cure53/DOMPurify) |
 | `drizzle-orm` | 0.45.2 | Apache-2.0 | [link](https://github.com/drizzle-team/drizzle-orm) |
 | `ecdsa-sig-formatter` | 1.0.11 | Apache-2.0 | [link](https://github.com/Brightspace/node-ecdsa-sig-formatter) |
 | `ejs` | 3.1.10 | Apache-2.0 | [link](https://github.com/mde/ejs) |
@@ -358,7 +358,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@syncfusion/ej2-spreadsheet` | 32.2.9 | Custom: license | [link](https://github.com/syncfusion/ej2-javascript-ui-controls.git#master) |
 | `@syncfusion/ej2-svg-base` | 32.2.3 | Custom: license | [link](https://github.com/syncfusion/ej2-javascript-ui-controls) |
 
-## ISC (91)
+## ISC (89)
 
 | Package | Version(s) | License | Source |
 |---|---|---|---|
@@ -407,7 +407,6 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `fastq` | 1.20.1 | ISC | [link](https://github.com/mcollina/fastq) |
 | `foreground-child` | 3.3.1 | ISC | [link](https://github.com/tapjs/foreground-child) |
 | `fs.realpath` | 1.0.0 | ISC | [link](https://github.com/isaacs/fs.realpath) |
-| `fstream` | 1.0.12 | ISC | [link](https://github.com/npm/fstream) |
 | `get-caller-file` | 2.0.5 | ISC | [link](https://github.com/stefanpenner/get-caller-file) |
 | `github-slugger` | 2.0.0 | ISC | [link](https://github.com/Flet/github-slugger) |
 | `glob` | 10.5.0, 7.2.3 | ISC | [link](https://github.com/isaacs/node-glob) |
@@ -423,7 +422,6 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `internmap` | 1.0.1, 2.0.3 | ISC | [link](https://github.com/mbostock/internmap) |
 | `isexe` | 2.0.0 | ISC | [link](https://github.com/isaacs/isexe) |
 | `json-stringify-safe` | 5.0.1 | ISC | [link](https://github.com/isaacs/json-stringify-safe) |
-| `listenercount` | 1.0.1 | ISC | [link](https://github.com/jden/node-listenercount) |
 | `lru-cache` | 10.4.3, 6.0.0, 7.18.3 | ISC | [link](https://github.com/isaacs/node-lru-cache) |
 | `lucide-react` | 0.454.0 | ISC | [link](https://github.com/lucide-icons/lucide) |
 | `meriyah` | 6.1.4 | ISC | [link](https://github.com/meriyah/meriyah) |
@@ -437,7 +435,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `picocolors` | 1.1.1 | ISC | [link](https://github.com/alexeyraspopov/picocolors) |
 | `read-installed-packages` | 2.0.1 | ISC | [link](https://github.com/Semigradsky/read-installed) |
 | `read-package-json` | 6.0.4 | ISC | [link](https://github.com/npm/read-package-json) |
-| `rimraf` | 2.7.1, 5.0.10 | ISC | [link](https://github.com/isaacs/rimraf) |
+| `rimraf` | 5.0.10 | ISC | [link](https://github.com/isaacs/rimraf) |
 | `saxes` | 5.0.1, 6.0.0 | ISC | [link](https://github.com/lddubeau/saxes) |
 | `semver` | 7.7.4, 7.8.0, 7.8.5 | ISC | [link](https://github.com/npm/node-semver) |
 | `setprototypeof` | 1.2.0 | ISC | [link](https://github.com/wesleytodd/setprototypeof) |
@@ -807,10 +805,9 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `basic-auth` | 2.0.1 | MIT | [link](https://github.com/jshttp/basic-auth) |
 | `basic-ftp` | 6.2.1 | MIT | [link](https://github.com/patrickjuchli/basic-ftp) |
 | `bignumber.js` | 9.3.1 | MIT | [link](https://github.com/MikeMcl/bignumber.js) |
-| `binary` | 0.3.0 | MIT | [link](https://github.com/substack/node-binary) |
 | `binary-extensions` | 2.3.0 | MIT | [link](https://github.com/sindresorhus/binary-extensions) |
 | `bl` | 4.1.0 | MIT | [link](https://github.com/rvagg/bl) |
-| `bluebird` | 3.4.7 | MIT | [link](https://github.com/petkaantonov/bluebird) |
+| `bluebird` | 3.4.7, 3.7.2 | MIT | [link](https://github.com/petkaantonov/bluebird) |
 | `bmp-js` | 0.1.0 | MIT | [link](https://github.com/shaozilee/bmp-js) |
 | `body-parser` | 1.20.9, 2.4.0 | MIT | [link](https://github.com/expressjs/body-parser) |
 | `boolean` | 3.2.0 | MIT | [link](https://github.com/thenativeweb/boolean) |
@@ -823,7 +820,6 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `buffer` | 5.7.1 | MIT | [link](https://github.com/feross/buffer) |
 | `buffer-crc32` | 0.2.13 | MIT | [link](https://github.com/brianloveswords/buffer-crc32) |
 | `buffer-from` | 1.1.2 | MIT | [link](https://github.com/LinusU/buffer-from) |
-| `buffer-indexof-polyfill` | 1.0.2 | MIT | [link](https://github.com/sarosia/buffer-indexof-polyfill) |
 | `buildcheck` | 0.0.7 | MIT | [link](https://github.com/mscdex/buildcheck) |
 | `bullmq` | 5.76.10 | MIT | [link](https://github.com/taskforcesh/bullmq) |
 | `busboy` | 1.6.0 | MIT | [link](https://github.com/mscdex/busboy) |
@@ -835,7 +831,6 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `camelcase-css` | 2.0.1 | MIT | [link](https://github.com/stevenvachon/camelcase-css) |
 | `canvas` | 3.2.3 | MIT | [link](https://github.com/Automattic/node-canvas) |
 | `ccount` | 2.0.1 | MIT | [link](https://github.com/wooorm/ccount) |
-| `chainsaw` | 0.1.0 | MIT | [link](https://github.com/substack/node-chainsaw) |
 | `chalk` | 4.1.2 | MIT | [link](https://github.com/chalk/chalk) |
 | `character-entities` | 2.0.2 | MIT | [link](https://github.com/wooorm/character-entities) |
 | `character-entities-html4` | 2.1.0 | MIT | [link](https://github.com/wooorm/character-entities-html4) |
@@ -881,7 +876,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `crc32-stream` | 4.0.3 | MIT | [link](https://github.com/archiverjs/node-crc32-stream) |
 | `cron-parser` | 4.9.0 | MIT | [link](https://github.com/harrisiirak/cron-parser) |
 | `cross-fetch` | 4.1.0 | MIT | [link](https://github.com/lquixada/cross-fetch) |
-| `cross-spawn` | 7.0.6 | MIT | [link](https://github.com/moxystudio/node-cross-spawn) |
+| `cross-spawn` | 7.1.2 | MIT | [link](https://github.com/moxystudio/node-cross-spawn) |
 | `crypto-js` | 4.2.0 | MIT | [link](https://github.com/brix/crypto-js) |
 | `cssesc` | 3.0.0 | MIT | [link](https://github.com/mathiasbynens/cssesc) |
 | `cssstyle` | 4.6.0 | MIT | [link](https://github.com/jsdom/cssstyle) |
@@ -986,6 +981,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `franc` | 6.2.0 | MIT | [link](https://github.com/wooorm/franc.git#main) |
 | `fresh` | 0.5.2, 2.0.0 | MIT | [link](https://github.com/jshttp/fresh) |
 | `fs-constants` | 1.0.0 | MIT | [link](https://github.com/mafintosh/fs-constants) |
+| `fs-extra` | 11.3.1 | MIT | [link](https://github.com/jprichardson/node-fs-extra) |
 | `function-bind` | 1.1.2 | MIT | [link](https://github.com/Raynos/function-bind) |
 | `geist` | 1.7.0 | MIT | [link](https://github.com/vercel/geist-font) |
 | `get-east-asian-width` | 1.7.0 | MIT | [link](https://github.com/sindresorhus/get-east-asian-width) |
@@ -1068,6 +1064,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `json-schema-to-ts` | 3.1.1 | MIT | [link](https://github.com/ThomasAribart/json-schema-to-ts) |
 | `json-schema-traverse` | 1.0.0 | MIT | [link](https://github.com/epoberezkin/json-schema-traverse) |
 | `json-with-bigint` | 3.5.8 | MIT | [link](https://github.com/Ivan-Korolenko/json-with-bigint) |
+| `jsonfile` | 6.2.1 | MIT | [link](https://github.com/jprichardson/node-jsonfile) |
 | `jsonwebtoken` | 9.0.2, 9.0.3 | MIT | [link](https://github.com/auth0/node-jsonwebtoken) |
 | `jszip` | 3.10.1 | MIT OR GPL-3.0-or-later | [link](https://github.com/Stuk/jszip) |
 | `jwa` | 1.4.2, 2.0.1 | MIT | [link](https://github.com/brianloveswords/node-jwa) |
@@ -1184,7 +1181,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `mimic-response` | 3.1.0 | MIT | [link](https://github.com/sindresorhus/mimic-response) |
 | `minimist` | 1.2.8 | MIT | [link](https://github.com/minimistjs/minimist) |
 | `mitt` | 3.0.1 | MIT | [link](https://github.com/developit/mitt) |
-| `mkdirp` | 0.5.6, 1.0.4 | MIT | [link](https://github.com/substack/node-mkdirp) |
+| `mkdirp` | 1.0.4 | MIT | [link](https://github.com/isaacs/node-mkdirp) |
 | `mkdirp-classic` | 0.5.3 | MIT | [link](https://github.com/mafintosh/mkdirp-classic) |
 | `mlly` | 1.8.2 | MIT | [link](https://github.com/unjs/mlly) |
 | `modern-tar` | 0.8.6 | MIT | [link](https://github.com/ayuhito/modern-tar) |
@@ -1217,6 +1214,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `node-fetch-native` | 1.6.7 | MIT | [link](https://github.com/unjs/node-fetch-native) |
 | `node-gyp-build` | 4.8.4 | MIT | [link](https://github.com/prebuild/node-gyp-build) |
 | `node-gyp-build-optional-packages` | 5.2.2 | MIT | [link](https://github.com/prebuild/node-gyp-build) |
+| `node-int64` | 0.4.0 | MIT | [link](https://github.com/broofa/node-int64) |
 | `node-pandoc` | 0.3.0 | MIT | [link](https://github.com/eshinn/node-pandoc) |
 | `node-releases` | 2.0.54 | MIT | [link](https://github.com/chicoxyzzy/node-releases) |
 | `nodemailer` | 10.0.13 | MIT-0 | [link](https://github.com/nodemailer/nodemailer) |
@@ -1487,7 +1485,6 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `toidentifier` | 1.0.1 | MIT | [link](https://github.com/component/toidentifier) |
 | `token-types` | 6.1.2 | MIT | [link](https://github.com/Borewit/token-types) |
 | `tr46` | 0.0.3, 5.1.1 | MIT | [link](https://github.com/Sebmaster/tr46.js) |
-| `traverse` | 0.3.9 | MIT | [link](https://github.com/substack/js-traverse) |
 | `tree-sitter` | 0.22.4 | MIT | [link](https://github.com/tree-sitter/node-tree-sitter) |
 | `treeify` | 1.1.0 | MIT | [link](https://github.com/notatestuser/treeify) |
 | `trigram-utils` | 2.0.1 | MIT | [link](https://github.com/wooorm/trigram-utils) |
@@ -1519,8 +1516,9 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `unist-util-visit` | 5.1.0 | MIT | [link](https://github.com/syntax-tree/unist-util-visit) |
 | `unist-util-visit-parents` | 6.0.2 | MIT | [link](https://github.com/syntax-tree/unist-util-visit-parents) |
 | `universal-github-app-jwt` | 2.2.2 | MIT | [link](https://github.com/gr2m/universal-github-app-jwt) |
+| `universalify` | 2.0.1 | MIT | [link](https://github.com/RyanZim/universalify) |
 | `unpipe` | 1.0.0 | MIT | [link](https://github.com/stream-utils/unpipe) |
-| `unzipper` | 0.10.14 | MIT | [link](https://github.com/ZJONSSON/node-unzipper) |
+| `unzipper` | 0.12.5 | MIT | [link](https://github.com/ZJONSSON/node-unzipper) |
 | `update-browserslist-db` | 1.3.2 | MIT | [link](https://github.com/browserslist/update-db) |
 | `use-callback-ref` | 1.3.3 | MIT | [link](https://github.com/theKashey/use-callback-ref) |
 | `use-intl` | 4.12.0 | MIT | [link](https://github.com/amannn/next-intl) |
@@ -1545,7 +1543,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `whatwg-mimetype` | 4.0.0 | MIT | [link](https://github.com/jsdom/whatwg-mimetype) |
 | `whatwg-url` | 14.2.0, 5.0.0 | MIT | [link](https://github.com/jsdom/whatwg-url) |
 | `wrap-ansi` | 7.0.0, 8.1.0, 9.0.2 | MIT | [link](https://github.com/chalk/wrap-ansi) |
-| `ws` | 8.21.0, 8.22.0 | MIT | [link](https://github.com/websockets/ws) |
+| `ws` | 8.23.4 | MIT | [link](https://github.com/websockets/ws) |
 | `xml` | 1.0.1 | MIT | [link](https://github.com/dylang/node-xml) |
 | `xml-crypto` | 6.1.2 | MIT | [link](https://github.com/node-saml/xml-crypto) |
 | `xml-encryption` | 3.1.0 | MIT | [link](https://github.com/auth0/node-xml-encryption) |
@@ -1571,20 +1569,18 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `dxf-viewer` | 1.0.47 | MPL-2.0 | [link](https://github.com/vagran/dxf-viewer) |
 | `mediabunny` | 1.65.2 | MPL-2.0 | [link](https://github.com/Vanilagy/mediabunny) |
 
-## Public Domain (4)
+## Public Domain (3)
 
 | Package | Version(s) | License | Source |
 |---|---|---|---|
-| `big-integer` | 1.6.52 | Unlicense | [link](https://github.com/peterolson/BigInteger.js) |
 | `postgres` | 3.4.9 | Unlicense | [link](https://github.com/porsager/postgres) |
 | `robust-predicates` | 3.0.3 | Unlicense | [link](https://github.com/mourner/robust-predicates) |
 | `tweetnacl` | 0.14.5 | Unlicense | [link](https://github.com/dchest/tweetnacl-js) |
 
-## UNKNOWN (2)
+## UNKNOWN (1)
 
 | Package | Version(s) | License | Source |
 |---|---|---|---|
-| `buffers` | 0.1.1 | UNKNOWN | [link](https://github.com/substack/node-buffers) |
 | `openwebui-backend` | 1.3.3 | UNKNOWN |  |
 
 ## Platform-conditional native binaries

@@ -211,7 +211,7 @@
     "diff2html": "^3.4.56",
     "docx": "^8.5.0",
     "docx-preview": "^0.3.7",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.0",
     "dxf-viewer": "^1.0.47",
     "eventsource-parser": "3.0.8",
     "exceljs": "^4.4.0",
@@ -270,7 +270,7 @@
     "three": "0.161.0",
     "turndown": "^7.2.4",
     "unist-util-visit": "^5.1.0",
-    "ws": "^8.21.0",
+    "ws": "^8.23.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -336,6 +336,8 @@
       "glob": "^10.5.0"
     },
     "npm-normalize-package-bin": "3.0.0",
-    "follow-redirects": "^1.16.2"
+    "follow-redirects": "^1.16.2",
+    "cross-spawn": "^7.1.1",
+    "unzipper": "0.12.5"
   }
 }

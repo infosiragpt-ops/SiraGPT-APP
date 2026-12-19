@@ -40,6 +40,7 @@ jobs:
     timeout-minutes: 45
     env:
       DEPLOY: /home/user/deployments/iliagpt
+      PUBLISH_LOCK: /tmp/siragpt-publish.lock
       DRILL_CONTAINER: siragpt-restore-drill-${{ github.run_id }}
     steps:
       - name: Check out the restore script
@@ -54,6 +55,23 @@ jobs:
           set -Eeuo pipefail
           [[ -d "$DEPLOY" && ! -L "$DEPLOY" && -f "$DEPLOY/compose.yaml" && -f "$DEPLOY/.env" ]] \
             || { echo '::error::Unexpected Lenovo deployment paths.'; exit 1; }
+          # Never take the publication lock; wait for an in-flight publish or
+          # rollback to finish and fail immediately if production is DEGRADED.
+          SHARED_LOCK="$DEPLOY/.siragpt-publish.lock"
+          for ((i = 0; i < 60; i++)); do
+            if [[ -e "$SHARED_LOCK/degraded" ]]; then
+              echo '::error::Production lock is in DEGRADED state; refusing restore drill until verified recovery.'
+              exit 2
+            fi
+            [[ -e "$SHARED_LOCK" || -e "$PUBLISH_LOCK" ]] || break
+            sleep 10
+          done
+          if [[ -e "$SHARED_LOCK/degraded" ]]; then
+            echo '::error::Production lock entered DEGRADED state while waiting; refusing restore drill.'
+            exit 2
+          fi
+          [[ ! -e "$SHARED_LOCK" && ! -e "$PUBLISH_LOCK" ]] \
+            || { echo '::error::A publication or rollback still holds the lock after 10 minutes.'; exit 1; }
           COMPOSE=(docker compose -p iliagpt -f "$DEPLOY/compose.yaml" --env-file "$DEPLOY/.env")
           db_id="$("${COMPOSE[@]}" ps -q db)"
           [[ -n "$db_id" && "$db_id" != *$'\n'* ]] \

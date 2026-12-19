@@ -215,9 +215,13 @@ const nextConfig = {
     // `canvas` package on the server. We use react-pdf only in client
     // components, so aliasing it to `false` prevents a "Module not found:
     // Can't resolve 'canvas'" build warning without affecting runtime.
+    // Similarly, unzipper >=0.12 (pulled via exceljs during SSR bundling of
+    // lib/xlsx-client.ts) lazily requires the optional `@aws-sdk/client-s3`
+    // inside Open.s3_v3(), which neither exceljs nor SiraGPT uses.
     config.resolve.alias = {
       ...config.resolve.alias,
       canvas: false,
+      '@aws-sdk/client-s3': false,
     }
     // Inline eval-source-maps in dev push individual chunks past 7 MB,
     // which the Replit preview proxy truncates at ~1 MB. That truncation

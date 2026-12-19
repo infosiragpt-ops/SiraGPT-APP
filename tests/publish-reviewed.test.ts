@@ -261,12 +261,16 @@ for (const [reason, options, targetUpdates] of [
   })
 }
 
-test("reviewed publisher reports failed rollback verification as a critical failure", () => {
+test("reviewed publisher reports failed rollback verification as a critical failure and retains degraded locks", () => {
   const c = runCase({ upFail: true, rollbackFail: true })
   try {
     assert.equal(c.result.status, 2, c.output)
     assert.match(c.output, /CRITICAL: rollback verification failed/)
     assert.doesNotMatch(c.output, /previous release restored and verified|fixture-private-value/)
+    assert.equal(fs.existsSync(c.lock), true, "legacy lock must be retained on unverified rollback")
+    const sharedLock = path.join(c.deploy, ".siragpt-publish.lock")
+    assert.equal(fs.existsSync(sharedLock), true, "shared lock must be retained on unverified rollback")
+    assert.equal(fs.existsSync(path.join(sharedLock, "degraded")), true, "degraded receipt must be written on unverified rollback")
   } finally { c.cleanup() }
 })
 
@@ -281,6 +285,8 @@ for (const service of ["runner", "frontend"]) {
       assert.equal(c.commands.filter(x => x.command === "sleep").length, 24, "bounded first-stage rollback health wait")
       assert.match(c.output, /CRITICAL: rollback verification failed/)
       assert.doesNotMatch(c.output, /previous release restored and verified|fixture-private-value/)
+      assert.equal(fs.existsSync(c.lock), true)
+      assert.equal(fs.existsSync(path.join(c.deploy, ".siragpt-publish.lock", "degraded")), true)
     } finally { c.cleanup() }
   })
 }
@@ -342,4 +348,47 @@ test("large archive pipe preserves gzip corruption failure under pipefail", () =
   assert.equal(result.error, undefined)
   assert.notEqual(result.status, 0, "a successful consumer must not hide a failed decompressor")
   assert.match(result.stderr, /gzip/i)
+})
+
+
+test("reviewed publisher honors delegated dual-lock ownership and rejects tampered legacy_lock_held receipt", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "siragpt-publish-delegated-"))
+  try {
+    const repo = path.join(dir, "repo"), deploy = path.join(dir, "deploy"), lock = path.join(dir, "lock")
+    const shared = path.join(deploy, ".siragpt-publish.lock")
+    fs.mkdirSync(repo); fs.mkdirSync(shared, { recursive: true, mode: 0o700 }); fs.mkdirSync(lock, { mode: 0o700 })
+    fs.mkdirSync(path.join(dir, "bin"))
+    const token = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    fs.writeFileSync(path.join(deploy, ".env"), `UNRELATED_SECRET=fixture-private-value\nGIT_COMMIT=${previous}\nSIRAGPT_VERSION=previous-version\n`, { mode: 0o600 })
+    fs.writeFileSync(path.join(deploy, "compose.yaml"), "services: {}\n")
+    fs.writeFileSync(path.join(deploy, "Caddyfile"), ":80 {}\n")
+    fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ target, previous }))
+    fs.writeFileSync(path.join(dir, "commands.jsonl"), "")
+    const script = path.join(dir, "publish.sh")
+    fs.writeFileSync(script, original
+      .replace("REPO=/home/user/SiraGPT-APP", `REPO='${repo}'`)
+      .replace("DEPLOY=/home/user/deployments/iliagpt", `DEPLOY='${deploy}'`)
+      .replace("LOCK=/tmp/siragpt-publish.lock", `LOCK='${lock}'`), { mode: 0o700 })
+    for (const command of ["git", "docker", "curl", "sleep", "pg_dump", "pg_restore"]) {
+      fs.writeFileSync(path.join(dir, "bin", command), `#!${process.execPath}\n${commandFixture}`, { mode: 0o700 })
+    }
+    const baseEnv = { PATH: `${path.join(dir, "bin")}:${process.env.PATH}`, FIXTURE_ROOT: dir, SIRAGPT_LOCK_TOKEN: token, SIRAGPT_LEGACY_LOCK_HELD: "1" }
+
+    // Tampered owner without legacy_lock_held=1 MUST fail closed without removing either lock
+    fs.writeFileSync(path.join(shared, "owner"), `token=${token}\nholder=test\n`, { mode: 0o600 })
+    const bad = spawnSync("bash", [script, target, previous], { env: baseEnv, encoding: "utf8", timeout: 30_000 })
+    assert.equal(bad.status, 1)
+    assert.match(bad.stdout + bad.stderr, /Delegated legacy lock/)
+    assert.equal(fs.existsSync(shared), true)
+    assert.equal(fs.existsSync(lock), true)
+
+    // Valid legacy_lock_held=1 receipt succeeds full publish AND leaves BOTH workflow-owned locks intact
+    fs.writeFileSync(path.join(shared, "owner"), `token=${token}\nholder=publish-production-workflow\nlegacy_lock_held=1\n`, { mode: 0o600 })
+    const ok = spawnSync("bash", [script, target, previous], { env: baseEnv, encoding: "utf8", timeout: 30_000 })
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr)
+    assert.equal(fs.existsSync(shared), true, "workflow-owned shared lock must remain intact")
+    assert.equal(fs.existsSync(lock), true, "workflow-owned legacy lock must remain intact")
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

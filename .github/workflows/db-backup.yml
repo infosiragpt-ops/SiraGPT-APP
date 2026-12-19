@@ -51,13 +51,24 @@ jobs:
             || { echo '::error::Unexpected Lenovo deployment paths.'; exit 1; }
           COMPOSE=(docker compose -p iliagpt -f "$DEPLOY/compose.yaml" --env-file "$DEPLOY/.env")
 
-          # Never take the publication lock (publish refuses to start while it
-          # exists); only wait for an in-flight publication to finish.
+          # Never take the publication lock (publish/rollback refuses to start
+          # while it exists); only wait for an in-flight operation to finish,
+          # and fail closed immediately if production is in DEGRADED state.
+          SHARED_LOCK="$DEPLOY/.siragpt-publish.lock"
           for ((i = 0; i < 60; i++)); do
-            [[ -e "$PUBLISH_LOCK" ]] || break
+            if [[ -e "$SHARED_LOCK/degraded" ]]; then
+              echo '::error::Production lock is in DEGRADED state; refusing DB backup until verified recovery.'
+              exit 2
+            fi
+            [[ -e "$SHARED_LOCK" || -e "$PUBLISH_LOCK" ]] || break
             sleep 10
           done
-          [[ ! -e "$PUBLISH_LOCK" ]] || { echo '::error::A publication still holds the lock after 10 minutes.'; exit 1; }
+          if [[ -e "$SHARED_LOCK/degraded" ]]; then
+            echo '::error::Production lock entered DEGRADED state while waiting; refusing DB backup.'
+            exit 2
+          fi
+          [[ ! -e "$SHARED_LOCK" && ! -e "$PUBLISH_LOCK" ]] \
+            || { echo '::error::A publication or rollback still holds the lock after 10 minutes.'; exit 1; }
 
           db_id="$("${COMPOSE[@]}" ps -q db)"
           [[ -n "$db_id" && "$db_id" != *$'\n'* ]] \

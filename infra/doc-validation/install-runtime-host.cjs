@@ -11,7 +11,8 @@ const guards = require('./install-runtime-config.cjs');
 const { parseArchive, MEMBERS } = require('./install-runtime-apply.cjs');
 const CONFIG = '/etc/docker/daemon.json';
 const PACKAGE = path.dirname(guards.RUNTIME_PATH);
-const LOCKS = ['/tmp/siragpt-publish.lock', '/usr/local/bin/.siragpt-gvisor-install-lock'];
+const SHARED_PUBLISH_LOCK = '/home/user/deployments/iliagpt/.siragpt-publish.lock';
+const LOCKS = [SHARED_PUBLISH_LOCK, '/tmp/siragpt-publish.lock', '/usr/local/bin/.siragpt-gvisor-install-lock'];
 const SMOKE_IMAGE = 'sha256:c610fcdfb1d5b4740dd70c284ed3cb16bb857e0f7166196e36a5501df7a3aa32';
 const VALIDATOR_IMAGE = 'sha256:1a2be5c74d0291ffb120dbb5d8adb9689672858a181946adb7082c3398c4becc';
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -172,10 +173,11 @@ function saveEvidence(filename, evidence) {
   fs.renameSync(pending, filename);
   syncDirectory(path.dirname(filename));
 }
-function acquireLocks(nonce) {
+function acquireLocks(nonce, lockPaths = LOCKS) {
   const held = [];
   try {
-    for (const directory of LOCKS) {
+    for (const directory of lockPaths) {
+      requireValue(!fs.existsSync(path.join(directory, 'degraded')), 'publish_lock_degraded');
       fs.mkdirSync(directory, { mode: 0o700 });
       const stat = fs.lstatSync(directory);
       held.push({ directory, dev: stat.dev, ino: stat.ino, ownerWritten: false });
@@ -187,6 +189,7 @@ function acquireLocks(nonce) {
 }
 function releaseLocks(held, nonce) {
   for (const lock of [...held].reverse()) {
+    requireValue(!fs.existsSync(path.join(lock.directory, 'degraded')), 'publish_lock_degraded');
     const stat = fs.lstatSync(lock.directory);
     requireValue(stat.dev === lock.dev && stat.ino === lock.ino && stat.isDirectory() && !stat.isSymbolicLink(), 'lock_identity_changed');
     if (lock.ownerWritten) {
@@ -294,5 +297,5 @@ async function main() {
 }
 module.exports = { assertTrustedMetadata, assertReloadService, assertContinuity, verifyInstalledPackage, assertHost,
   configuration, daemonIdentity, snapshot, reload, acquireLocks, releaseLocks, trustedFile, syncDirectory, hash, CONFIG, SMOKE_IMAGE, VALIDATOR_IMAGE,
-  assertRecoveryConfiguration, validateImageMetadata, commitAbsentConfiguration, saveEvidence };
+  LOCKS, SHARED_PUBLISH_LOCK, assertRecoveryConfiguration, validateImageMetadata, commitAbsentConfiguration, saveEvidence };
 if (require.main === module) main().catch(error => { console.error(JSON.stringify({ failed: true, code: error.code || error.message })); process.exitCode = 1; });
