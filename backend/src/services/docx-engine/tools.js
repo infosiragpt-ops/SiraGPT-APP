@@ -123,7 +123,7 @@ const TOOL_SPECS = [
   },
   {
     name: 'insert_paragraph',
-    description: 'Inserta uno o más párrafos después (after) o antes (before) de un párrafo, copiando su estilo, sangría, espaciado y fuente (o los de style_from). "\\n" separa párrafos.',
+    description: 'Inserta uno o más párrafos después (after) o antes (before) de un párrafo o una tabla completa (t0, fuera de sus celdas), copiando su estilo, sangría, espaciado y fuente (o los de style_from). "\\n" separa párrafos.',
     input_schema: {
       type: 'object',
       properties: {
@@ -216,7 +216,7 @@ const TOOL_SPECS = [
       properties: {
         status: { type: 'string', enum: ['done', 'cannot'] },
         summary: { type: 'string', description: 'Para el usuario, en español: lista concreta de lo que cambiaste (campo → valor) y cualquier dato que no pudiste ubicar.' },
-        expected_values: { type: 'array', items: { type: 'string' }, description: 'Los valores que escribiste, para comprobar que se ven en el documento.' },
+        expected_values: { type: 'array', items: { type: 'string' }, description: 'Solo textos literales que escribiste. Para una celda devuelve el valor nuevo, sin concatenar nombres de filas ni columnas.' },
       },
       required: ['status', 'summary'],
       additionalProperties: false,

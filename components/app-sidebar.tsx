@@ -109,7 +109,7 @@ import {
   type PinnedChatsChangedDetail,
 } from "@/lib/chat/pinned-chats"
 import { useRouter, usePathname } from "next/navigation"
-import { isAgentsHomePath, agentsHomeHref } from "@/lib/agents-home-path"
+import { isAgentsHomePath, agentsHomeHref, conversationIdFromLocation, markAgentsNewChatHistoryState, syncAgentsConversationUrl } from "@/lib/agents-home-path"
 import { cn, downloadBlob } from "@/lib/utils"
 import Link from "next/link"
 import UpgradeModal from "./UpgradeModal"
@@ -1126,9 +1126,16 @@ export function AppSidebar() {
     }, 0);
 
     const hasQuery = typeof window !== "undefined" && window.location.search.length > 0
+    const hasPathChatId = typeof window !== "undefined"
+      && Boolean(conversationIdFromLocation(window.location.pathname, window.location.search))
     if (!isAgentsHomePath(pathname) || hasQuery) {
-      startNavTransition(() => { router.replace('/agentes', { scroll: false }) })
+      startNavTransition(() => { router.push('/agentes', { scroll: false }) })
     } else {
+      // Push `/agentes` (rather than replacing `/agentes/<id>`) so browser Back
+      // returns to the previous conversation and Forward returns cleanly to
+      // this empty new chat entry.
+      if (hasPathChatId) syncAgentsConversationUrl(null)
+      else markAgentsNewChatHistoryState()
       window.setTimeout(clearNavigationIntent, 0)
     }
     if (isMobile) {
@@ -1279,10 +1286,13 @@ export function AppSidebar() {
   const handleChatClick = (chatId: string) => {
     markSharedNavigationIntent("/agentes", "Chat")
     selectChat(chatId)
-    // Navigate to agents home if not already there
+    // Navigate to agents home if not already there; when already on /agentes*,
+    // keep the browser URL synced to `/agentes/<chatId>` so reload and Back/Forward
+    // stay on the selected conversation without remounting active streams.
     if (!isAgentsHomePath(pathname)) {
-      startNavTransition(() => { router.push(agentsHomeHref(`id=${chatId}`), { scroll: false }) })
+      startNavTransition(() => { router.push(agentsHomeHref(null, null, chatId), { scroll: false }) })
     } else {
+      syncAgentsConversationUrl(chatId)
       window.setTimeout(clearNavigationIntent, 0)
     }
     if (isMobile) {

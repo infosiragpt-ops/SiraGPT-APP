@@ -876,7 +876,7 @@ interface ChatContextType {
     type?: 'text' | 'image' | 'video' | 'webdev' | 'gmail' | 'google_services' | 'spotify' | 'computer-use' | 'thesis',
     content?: string,
     files?: any[],
-    options?: { codingWorkspace?: boolean; skipInitialProcessing?: boolean; isWordConnectorChat?: boolean; isExcelConnectorChat?: boolean; projectId?: string; initialIntent?: ChatIntent; model?: string; idempotencyKey?: string; pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; webSearchMode?: 'dedicated'; skills?: string[] }
+    options?: { codingWorkspace?: boolean; skipInitialProcessing?: boolean; isWordConnectorChat?: boolean; isExcelConnectorChat?: boolean; projectId?: string; initialIntent?: ChatIntent; model?: string; idempotencyKey?: string; pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; webSearchMode?: 'dedicated'; skills?: string[]; onChatCreated?: (chatId: string) => void }
   ) => Promise<any>
   selectChat: (chatId: string) => void
   addMessage: (content: string, files?: any[], chat?: any, skipUserMessage?: boolean, intentOverride?: ChatIntent, options?: AddMessageOptions) => Promise<boolean>
@@ -925,7 +925,27 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   // different chat. The actual network call still lives here.
   const bg = useBackgroundStreams()
   const [chats, setChats] = useState<Chat[]>([])
-  const [currentChat, setCurrentChat] = useState<Chat | null>(null)
+  const latestSelectedChatIdRef = useRef<string | null>(null)
+  const [currentChat, setCurrentChatState] = useState<Chat | null>(null)
+  // Keep latestSelectedChatIdRef aligned whenever callers explicitly clear
+  // currentChat (e.g. "Nuevo agente" or Back/Forward to /agentes) or switch to
+  // a newly created chat so an in-flight selectChat response never overwrites it.
+  const setCurrentChat: React.Dispatch<React.SetStateAction<Chat | null>> = useCallback((action) => {
+    if (action === null) {
+      latestSelectedChatIdRef.current = null
+    } else if (typeof action !== "function" && action?.id) {
+      latestSelectedChatIdRef.current = action.id
+    }
+    setCurrentChatState((prev) => {
+      const next = typeof action === "function" ? action(prev) : action
+      if (next === null && prev !== null) {
+        latestSelectedChatIdRef.current = null
+      } else if (next?.id && next.id !== prev?.id) {
+        latestSelectedChatIdRef.current = next.id
+      }
+      return next
+    })
+  }, [])
   const [selectedModel, setSelectedModel] = useState("")
   const selectedModelRef = useRef(selectedModel)
   selectedModelRef.current = selectedModel
@@ -1011,7 +1031,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const isStreamingRef = useRef(false)
   const currentChatRef = useRef<Chat | null>(null)
   const currentUserIdRef = useRef<string | null>(user?.id ? String(user.id) : null)
-  const latestSelectedChatIdRef = useRef<string | null>(null)
 
   useEffect(() => {
     // React StrictMode intentionally runs setup → cleanup → setup in dev, so
@@ -1530,7 +1549,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       const normalizedFileIds = displayFiles
         .map(resolveAttachmentId)
         .filter((id): id is string => Boolean(id));
-      const conversationForRouting = activeChat?.messages || currentChat?.messages || [];
+      const conversationForRouting = chat ? (chat.messages || []) : (currentChat?.messages || []);
       const historicalDocumentFileIds = !options?.codingWorkspace && normalizedFileIds.length === 0 && shouldUseExistingDocumentFileContext(content, conversationForRouting)
         ? collectRecentDocumentContextIds(conversationForRouting)
         : [];
@@ -2938,7 +2957,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     type: 'text' | 'image' | 'video' | 'webdev' | 'gmail' | 'google_services' | 'spotify' | 'computer-use' | 'thesis' = 'text',
     initialContent?: string,
     initialFiles?: any[],
-    options?: { codingWorkspace?: boolean; skipInitialProcessing?: boolean; isWordConnectorChat?: boolean; isExcelConnectorChat?: boolean; projectId?: string; initialIntent?: ChatIntent; model?: string; idempotencyKey?: string; pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; webSearchMode?: 'dedicated'; skills?: string[] }
+    options?: { codingWorkspace?: boolean; skipInitialProcessing?: boolean; isWordConnectorChat?: boolean; isExcelConnectorChat?: boolean; projectId?: string; initialIntent?: ChatIntent; model?: string; idempotencyKey?: string; pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; webSearchMode?: 'dedicated'; skills?: string[]; onChatCreated?: (chatId: string) => void }
   ) => {
     const chatModel = options?.model || selectedModel;
     if (!user || !isAuthenticated || !chatModel) return;
@@ -2953,6 +2972,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         idempotencyKey: options?.idempotencyKey,
       });
       const newChat = response.chat;
+      if (newChat?.id) {
+        options?.onChatCreated?.(newChat.id);
+      }
       // Migrate draft pins into the new conversation on the very first turn.
       const draftPins = Array.isArray(options?.pinnedAppIds) ? options.pinnedAppIds.slice(0, 4) : [];
       if (draftPins.length && newChat?.id) {

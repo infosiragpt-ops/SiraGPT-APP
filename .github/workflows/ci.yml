@@ -411,11 +411,11 @@ jobs:
       # the office engine that runs inside the document sandbox. Shard 1 has
       # LibreOffice + poppler + metric fonts, so the render/verify tests run
       # for real here instead of skipping.
-      - name: Office engine (sira_office.py) — edición milimétrica
+      - name: Office engine (sira_office.py & sira_preserve.py) — edición milimétrica
         if: matrix.shard == 1
         env:
           SIRA_FIXTURES_DIR: ${{ github.workspace }}/backend/tests/fixtures/office
-        run: python -m unittest tests/python/test_sira_office.py tests/python/test_sira_charts.py tests/python/test_sira_office_charts.py -v
+        run: python -m unittest tests/python/test_sira_office.py tests/python/test_sira_preserve.py tests/python/test_sira_charts.py tests/python/test_sira_office_charts.py -v
 
       # Fase B: the runner's office tools against the REAL sandbox + engine.
       # Backend tests are sharded round-robin and only shard 1 has LibreOffice,
@@ -425,7 +425,11 @@ jobs:
         if: matrix.shard == 1
         env:
           NODE_ENV: test
-        run: node --test tests/agent-runner-office-tools.test.js tests/agent-runner-office-evals.test.js tests/agent-runner-office-charts.test.js
+          SIRAGPT_REQUIRE_OFFICE_RENDER: '1'
+        run: |
+          node --test tests/agent-runner-office-tools.test.js tests/agent-runner-office-evals.test.js tests/agent-runner-office-charts.test.js
+          node --test tests/docx-rendered-preservation.test.js tests/document-editor-office-engine.test.js
+          node scripts/docx-offline-battery.js 20
 
       # Shard 4 discovers this bank without LibreOffice and proves that the
       # fast path fails closed. Run the same bank on shard 1 as well so its

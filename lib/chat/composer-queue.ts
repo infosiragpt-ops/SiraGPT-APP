@@ -21,9 +21,6 @@ const PERSISTED_FILE_FIELDS = [
   "type",
   "mimeType",
   "size",
-  "url",
-  "downloadUrl",
-  "path",
   "status",
   "uploadStatus",
   "processingStatus",
@@ -33,7 +30,102 @@ const PERSISTED_FILE_FIELDS = [
   "longPasteMeta",
 ] as const
 
+const MAX_PERSISTED_URL_CHARS = 2048
+const CONTROL_OR_WHITESPACE_RE = /[\u0000-\u001f\u007f\s]/
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c|00)/i
+const SAFE_APP_ASSET_PATH_PATTERNS = [
+  /^\/uploads\/(?:[^/]+\/)+[^/]+$/,
+  /^\/api\/agent\/artifact\/[a-f0-9]{6,64}$/i,
+  /^\/api\/images\/(?:[^/]+\/)*[^/]+$/,
+  /^\/api\/files\/[A-Za-z0-9_-]{1,200}\/(?:content|download|versions\/[A-Za-z0-9_-]{1,200}\/content)$/,
+  /^\/api\/docs\/jobs\/[A-Za-z0-9_-]{1,200}\/artifacts\/[A-Za-z0-9_-]{1,200}$/,
+] as const
+
+function trustedAppOrigins(): Set<string> {
+  const origins = new Set<string>()
+  const addOrigin = (raw: unknown) => {
+    if (typeof raw !== "string") return
+    const trimmed = raw.trim()
+    if (!/^https?:\/\//i.test(trimmed)) return
+    try {
+      const parsed = new URL(trimmed)
+      if (parsed.origin && parsed.origin !== "null") origins.add(parsed.origin)
+    } catch { /* ignore malformed env origin */ }
+  }
+  if (typeof window !== "undefined") addOrigin(window.location?.origin)
+  if (typeof process !== "undefined" && process.env) {
+    addOrigin(process.env.NEXT_PUBLIC_API_URL)
+    addOrigin(process.env.NEXT_PUBLIC_IMAGE_URL)
+  }
+  return origins
+}
+
+/**
+ * Keep only canonical, path-only app asset routes needed to preview queued
+ * attachments across reloads. Rejects filesystem paths, external origins,
+ * query strings, fragments, traversal segments, and non-app schemes
+ * (`data:`, `blob:`, `javascript:`, `file:`).
+ */
+export function sanitizePersistedAttachmentUrl(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined
+  const raw = value.trim()
+  if (!raw || raw.length > MAX_PERSISTED_URL_CHARS) return undefined
+  if (CONTROL_OR_WHITESPACE_RE.test(raw) || raw.includes("\\") || raw.includes("?") || raw.includes("#")) {
+    return undefined
+  }
+
+  let pathname: string | null = null
+  if (raw.startsWith("/")) {
+    if (raw.startsWith("//")) return undefined
+    pathname = raw
+  } else if (/^https?:\/\//i.test(raw)) {
+    try {
+      const parsed = new URL(raw)
+      if (parsed.username || parsed.password || parsed.search || parsed.hash) return undefined
+      if (!trustedAppOrigins().has(parsed.origin)) return undefined
+      pathname = parsed.pathname
+    } catch {
+      return undefined
+    }
+  } else {
+    return undefined
+  }
+
+  if (!pathname || pathname.includes("//") || ENCODED_TRAVERSAL_RE.test(pathname)) return undefined
+  const segments = pathname.split("/").slice(1)
+  if (segments.length === 0) return undefined
+  for (const segment of segments) {
+    if (!segment || segment === "." || segment === "..") return undefined
+    let decoded: string
+    try {
+      decoded = decodeURIComponent(segment)
+    } catch {
+      return undefined
+    }
+    if (
+      !decoded
+      || decoded === "."
+      || decoded === ".."
+      || decoded.includes("/")
+      || decoded.includes("\\")
+      || /[\u0000-\u001f\u007f]/.test(decoded)
+    ) {
+      return undefined
+    }
+  }
+
+  return SAFE_APP_ASSET_PATH_PATTERNS.some((pattern) => pattern.test(pathname!))
+    ? pathname
+    : undefined
+}
+
 export type PersistedComposerFile = Record<string, unknown>
+
+export interface PersistedDocumentEditTarget {
+  fileIds: string[]
+  followLatest: boolean
+  attachmentIds: string[]
+}
 
 export interface PersistedComposerQueueItem {
   id: string
@@ -44,6 +136,32 @@ export interface PersistedComposerQueueItem {
   idempotencyKey: string
   createdAt: string
   paused?: true
+  documentEditTarget?: PersistedDocumentEditTarget
+}
+
+const SAFE_DOC_REF_RE = /^(?:artifact:[a-f0-9]{6,40}|[A-Za-z0-9_-]{1,200})$/i
+
+function sanitizeDocumentEditTarget(value: unknown): PersistedDocumentEditTarget | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const raw = value as Record<string, unknown>
+  const cleanIds = (list: unknown): string[] => {
+    if (!Array.isArray(list)) return []
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const item of list.slice(0, 20)) {
+      if (typeof item !== "string") continue
+      const trimmed = item.trim()
+      if (!SAFE_DOC_REF_RE.test(trimmed) || seen.has(trimmed)) continue
+      seen.add(trimmed)
+      out.push(trimmed)
+    }
+    return out
+  }
+  const fileIds = cleanIds(raw.fileIds)
+  const attachmentIds = cleanIds(raw.attachmentIds)
+  const followLatest = raw.followLatest === true
+  if (!fileIds.length && !attachmentIds.length && !followLatest) return undefined
+  return { fileIds, followLatest, attachmentIds }
 }
 
 /** Display-only rows. Never append these to the conversation sent to a model. */
@@ -94,9 +212,13 @@ export function projectQueuedComposerMessages({ items, ownerId, chatId, messages
   }))
 }
 
-function storageKey(ownerId: string): string | null {
+export function composerQueueStorageKey(ownerId: string): string | null {
   const normalized = ownerId.trim()
   return normalized ? `${STORAGE_PREFIX}${encodeURIComponent(normalized)}` : null
+}
+
+function storageKey(ownerId: string): string | null {
+  return composerQueueStorageKey(ownerId)
 }
 
 function cloneJsonValue(value: unknown, depth = 0): unknown {
@@ -146,11 +268,24 @@ export function serializeComposerQueueFiles(files: unknown[]): PersistedComposer
       const value = truncateStrings(cloneJsonValue(source[field]))
       if (value !== undefined) persisted[field] = value
     }
+    const safeUrl = sanitizePersistedAttachmentUrl(source.url)
+    if (safeUrl) persisted.url = safeUrl
     const relativePath = getAttachmentRelativePath(source)
     if (relativePath) persisted.relativePath = relativePath
     if (!persisted.id && !persisted.fileId && !persisted.attachmentId) persisted.id = uploadFileId
     return encodedBytes(persisted) <= MAX_FILE_BYTES ? [persisted] : []
   })
+}
+
+export function createUnboundComposerQueueChatId(nonce?: string): string {
+  const raw = String(nonce || "").trim()
+  if (raw) {
+    return raw.startsWith("temp-chat-") ? raw : `temp-chat-${raw}`
+  }
+  const suffix = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  return `temp-chat-${suffix}`
 }
 
 export function isUnboundComposerQueueChatId(chatId: string | null | undefined): boolean {
@@ -168,18 +303,139 @@ export function adoptUnboundComposerQueueItems(
   if (!nextId || isUnboundComposerQueueChatId(nextId)) {
     return { items, changed: false }
   }
+  const prevKey = typeof previousChatId === "string" ? previousChatId.trim() || null : null
+  // Only an unbound new-chat identity (null or a specific temp-chat-* draft)
+  // may be adopted onto a newly assigned real chat ID, and ONLY items bound to
+  // that exact previousChatId are reassigned. Independent new chats, other
+  // unresolved rows, and already-bound conversations stay strictly isolated.
+  if (!isUnboundComposerQueueChatId(prevKey)) {
+    return { items, changed: false }
+  }
   let changed = false
   const adopted = items.map((item) => {
-    if (
-      isUnboundComposerQueueChatId(item.chatId)
-      || (previousChatId && item.chatId === previousChatId)
-    ) {
+    const itemKey = typeof item.chatId === "string" ? item.chatId.trim() || null : null
+    if (itemKey === prevKey) {
       changed = true
       return { ...item, chatId: nextId }
     }
     return item
   })
   return { items: adopted, changed }
+}
+
+function readStoredQueueAvailability(ownerId: string): { available: boolean; items: PersistedComposerQueueItem[] } {
+  if (typeof window === "undefined") return { available: false, items: [] }
+  const key = storageKey(ownerId)
+  if (!key) return { available: false, items: [] }
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (raw === null) return { available: true, items: [] }
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return { available: true, items: [] }
+    return {
+      available: true,
+      items: parsed
+        .map((item) => sanitizePersistedQueueItem(item, ownerId.trim()))
+        .filter((item): item is PersistedComposerQueueItem => Boolean(item))
+        .slice(-MAX_QUEUE_ITEMS),
+    }
+  } catch {
+    return { available: false, items: [] }
+  }
+}
+
+export function appendPersistedComposerQueueItem(
+  ownerId: string,
+  item: PersistedComposerQueueItem,
+  fallbackItems: readonly PersistedComposerQueueItem[] = [],
+): { items: PersistedComposerQueueItem[]; persisted: boolean } {
+  const normalizedOwner = ownerId.trim()
+  if (!normalizedOwner) {
+    const exists = fallbackItems.some((entry) => entry.id === item.id)
+    return { items: exists ? [...fallbackItems] : [...fallbackItems, item], persisted: false }
+  }
+  const { available, items: stored } = readStoredQueueAvailability(normalizedOwner)
+  const base = available ? stored : [...fallbackItems]
+  const next = base.some((entry) => entry.id === item.id) ? base : [...base, item]
+  const persisted = writePersistedComposerQueue(normalizedOwner, next)
+  if (persisted) {
+    return { items: next, persisted: true }
+  }
+  const fallbackNext = fallbackItems.some((entry) => entry.id === item.id)
+    ? [...fallbackItems]
+    : [...fallbackItems, item]
+  return { items: fallbackNext, persisted: false }
+}
+
+export function adoptPersistedComposerQueueItems(
+  ownerId: string,
+  realChatId: string,
+  previousChatId: string | null,
+  fallbackItems: readonly PersistedComposerQueueItem[] = [],
+): { items: PersistedComposerQueueItem[]; changed: boolean; persisted: boolean } {
+  const normalizedOwner = ownerId.trim()
+  const prevKey = typeof previousChatId === "string" ? previousChatId.trim() || null : null
+  if (!normalizedOwner) {
+    const adopted = adoptUnboundComposerQueueItems([...fallbackItems], realChatId, prevKey)
+    return { ...adopted, persisted: false }
+  }
+  const { available, items: stored } = readStoredQueueAvailability(normalizedOwner)
+  const combined = available ? [...stored] : [...fallbackItems]
+  if (available) {
+    const seenIds = new Set(stored.map((entry) => entry.id))
+    // Include any in-memory items for this exact unbound chat that could not be
+    // persisted earlier, without resurrecting items removed by another tab.
+    for (const entry of fallbackItems) {
+      const entryKey = typeof entry.chatId === "string" ? entry.chatId.trim() || null : null
+      if (entryKey === prevKey && !seenIds.has(entry.id)) {
+        combined.push(entry)
+        seenIds.add(entry.id)
+      }
+    }
+  }
+  const adopted = adoptUnboundComposerQueueItems(combined, realChatId, prevKey)
+  if (!adopted.changed) {
+    return { items: combined, changed: false, persisted: available }
+  }
+  const persisted = writePersistedComposerQueue(normalizedOwner, adopted.items)
+  return { items: adopted.items, changed: true, persisted }
+}
+
+export function removePersistedComposerQueueItem(
+  ownerId: string,
+  itemId: string,
+  fallbackItems: readonly PersistedComposerQueueItem[] = [],
+): { items: PersistedComposerQueueItem[]; persisted: boolean } {
+  const normalizedOwner = ownerId.trim()
+  if (!normalizedOwner) {
+    return { items: fallbackItems.filter((entry) => entry.id !== itemId), persisted: false }
+  }
+  const { available, items: stored } = readStoredQueueAvailability(normalizedOwner)
+  const base = available ? stored : fallbackItems
+  const next = base.filter((entry) => entry.id !== itemId)
+  const persisted = writePersistedComposerQueue(normalizedOwner, next)
+  return {
+    items: persisted ? next : fallbackItems.filter((entry) => entry.id !== itemId),
+    persisted,
+  }
+}
+
+export function pausePersistedComposerQueueItem(
+  ownerId: string,
+  itemId: string,
+  fallbackItems: readonly PersistedComposerQueueItem[] = [],
+): { items: PersistedComposerQueueItem[]; persisted: boolean } {
+  const normalizedOwner = ownerId.trim()
+  const markPaused = (list: readonly PersistedComposerQueueItem[]) =>
+    list.map((entry) => (entry.id === itemId ? { ...entry, paused: true as const } : entry))
+  if (!normalizedOwner) {
+    return { items: markPaused(fallbackItems), persisted: false }
+  }
+  const { available, items: stored } = readStoredQueueAvailability(normalizedOwner)
+  const hasInStored = available && stored.some((entry) => entry.id === itemId)
+  const next = markPaused(hasInStored ? stored : fallbackItems)
+  const persisted = writePersistedComposerQueue(normalizedOwner, next)
+  return { items: persisted ? next : markPaused(fallbackItems), persisted }
 }
 
 export function createPersistedComposerQueueItem(input: {
@@ -191,7 +447,9 @@ export function createPersistedComposerQueueItem(input: {
   idempotencyKey: string
   createdAt?: string
   paused?: true
+  documentEditTarget?: PersistedDocumentEditTarget
 }): PersistedComposerQueueItem {
+  const documentEditTarget = sanitizeDocumentEditTarget(input.documentEditTarget)
   return {
     id: input.id,
     ownerId: input.ownerId.trim(),
@@ -201,6 +459,7 @@ export function createPersistedComposerQueueItem(input: {
     idempotencyKey: input.idempotencyKey,
     createdAt: input.createdAt || new Date().toISOString(),
     ...(input.paused === true ? { paused: true as const } : {}),
+    ...(documentEditTarget ? { documentEditTarget } : {}),
   }
 }
 
@@ -233,6 +492,7 @@ function sanitizePersistedQueueItem(
     idempotencyKey,
     createdAt: value.createdAt.slice(0, 64),
     ...(value.paused === true ? { paused: true as const } : {}),
+    ...(value.documentEditTarget ? { documentEditTarget: value.documentEditTarget } : {}),
   })
 }
 

@@ -485,6 +485,7 @@ function createFailoverClient(candidates, { createClient = defaultCreateClient, 
 }
 
 module.exports = {
+  payloadForCandidate,
   LADDER,
   inferProvider,
   parseModelSpec,

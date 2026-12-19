@@ -813,7 +813,7 @@ const DOCX_INSTANT_CLIENT_FALLBACK_MS = 900
 export function ServerConvertedPdfRenderer({
   a, fallback, previewUrl, toolbarContainer, compactToolbar,
 }: { a: AttachmentLike; fallback: React.ReactNode; previewUrl?: string; toolbarContainer?: HTMLElement | null; compactToolbar?: boolean }) {
-  const cacheKey = previewUrl || (a.id ? String(a.id) : "")
+  const cacheKey = previewUrl || (a.artifactId ? `artifact:${a.artifactId}` : a.id ? String(a.id) : "")
   const initialCachedPdf = cacheKey ? (convertedPdfCache.get(cacheKey) ?? null) : null
   const [state, setState] = React.useState<"probing" | "ok" | "unavailable">(initialCachedPdf ? "ok" : "probing")
   const [pdfAttachment, setPdfAttachment] = React.useState<AttachmentLike | null>(initialCachedPdf)
@@ -821,7 +821,7 @@ export function ServerConvertedPdfRenderer({
   const [softClientFallback, setSoftClientFallback] = React.useState(false)
 
   React.useEffect(() => {
-    const key = previewUrl || (a.id ? String(a.id) : "")
+    const key = previewUrl || (a.artifactId ? `artifact:${a.artifactId}` : a.id ? String(a.id) : "")
     const cached = key ? (convertedPdfCache.get(key) ?? null) : null
     if (cached) {
       setPdfAttachment(cached)
@@ -961,7 +961,7 @@ function isDetachedArrayBuffer(buf: ArrayBuffer | null | undefined): boolean {
 }
 
 function cacheKeyFor(a: AttachmentLike, suffix: string): string {
-  return `${a.id || a.url || a.name || "anon"}:${suffix}`
+  return `${a.artifactId || a.id || a.url || a.name || "anon"}:${suffix}`
 }
 
 function cacheGet(key: string): CacheEntry | undefined {

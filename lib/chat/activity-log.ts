@@ -27,7 +27,7 @@ export type ActivityStep = {
   id: string
   label: string
   tool?: string
-  status: "active" | "done" | "error"
+  status: "active" | "done" | "error" | "cancelled"
   at: number
   /** Underlying runner event (tool_call, iteration_start, final…). */
   step?: string
@@ -70,6 +70,9 @@ export type ActivityEvent = {
   ok?: boolean
   status?: string
   at?: number
+  startedAt?: number
+  endedAt?: number
+  durationMs?: number
   stageId?: string
   phase?: string
   meta?: unknown
@@ -217,7 +220,9 @@ export function appendActivity(
 ): ActivityStep[] {
   const current = Array.isArray(log) ? log : []
   const callId = typeof event?.callId === "string" ? event.callId.trim() : ""
-  const failed = event?.ok === false || event?.status === "error"
+  const cancelled = event?.status === "cancelled" || event?.status === "interrupted"
+  const failed = !cancelled && (event?.ok === false || event?.status === "error")
+  const explicitDuration = cleanElapsed(event?.durationMs ?? event?.elapsedMs)
 
   // Stage v2: the result settles its own call's row.
   if (callId && event?.step === "tool_result") {
@@ -226,11 +231,13 @@ export function appendActivity(
       const prev = current[idx]
       const result = cleanText(event.detail ?? event.preview, 1200)
       const thumbs = safeThumbs(event.thumbs)
+      const computedDuration = explicitDuration ?? (Number.isFinite(now) && Number.isFinite(prev.at) && now >= prev.at ? now - prev.at : undefined)
       const next: ActivityStep = {
         ...prev,
-        status: failed ? "error" : "done",
-        ok: !failed,
-        endedAt: now,
+        status: cancelled ? "cancelled" : failed ? "error" : "done",
+        ok: !failed && !cancelled,
+        endedAt: typeof event.endedAt === "number" && Number.isFinite(event.endedAt) ? event.endedAt : now,
+        ...(computedDuration !== undefined ? { durationMs: computedDuration } : {}),
         ...(result ? { result } : {}),
         ...(thumbs.length ? { thumbs } : {}),
       }
@@ -261,7 +268,8 @@ export function appendActivity(
   const description = cleanText(event?.description, 160)
   const thumbs = safeThumbs(event?.thumbs)
   const phase = cleanText(event?.phase, 32)
-  const status: ActivityStep["status"] = failed && callId ? "error" : pairedResult ? "done" : "active"
+  const status: ActivityStep["status"] = cancelled && callId ? "cancelled" : failed && callId ? "error" : pairedResult ? "done" : "active"
+  const eventAt = typeof event?.startedAt === "number" && Number.isFinite(event.startedAt) ? event.startedAt : now
   return [
     ...settled,
     {
@@ -269,7 +277,7 @@ export function appendActivity(
       label,
       ...(event?.tool ? { tool: String(event.tool) } : {}),
       status,
-      at: now,
+      at: eventAt,
       ...(event?.step ? { step: String(event.step) } : {}),
       ...(callId ? { callId } : {}),
       ...(phase ? { phase } : {}),
@@ -278,7 +286,8 @@ export function appendActivity(
       ...(detail ? { detail } : {}),
       ...(result ? { result } : {}),
       ...(thumbs.length ? { thumbs } : {}),
-      ...(pairedResult ? { ok: !failed, endedAt: now } : {}),
+      ...(pairedResult ? { ok: !failed && !cancelled, endedAt: typeof event?.endedAt === "number" && Number.isFinite(event.endedAt) ? event.endedAt : now } : {}),
+      ...(pairedResult && explicitDuration !== undefined ? { durationMs: explicitDuration } : {}),
     },
   ]
 }
@@ -303,26 +312,56 @@ export function hasPairedActivity(log: ActivityStep[] | undefined): boolean {
   return Array.isArray(log) && log.some((step) => Boolean(step && step.callId))
 }
 
-/**
- * Timeline of a reloaded AgentRunner turn: the persisted stage events
- * (messages.agent_metadata.activityTrace, relative `at` in ms) replayed
- * through the same reducer, then settled.
- */
-export function hydrateActivityTrace(meta: unknown): ActivityStep[] {
+export type ActivityTraceSnapshot = {
+  steps: ActivityStep[]
+  omitted: number
+  durationMs: number | null
+  terminal: string | null
+}
+
+function replayActivityTraceMeta(meta: unknown, settle: boolean): ActivityTraceSnapshot {
   let parsed: any = meta
   if (typeof meta === "string") {
-    try { parsed = JSON.parse(meta) } catch { return [] }
+    try { parsed = JSON.parse(meta) } catch { return { steps: [], omitted: 0, durationMs: null, terminal: null } }
   }
-  const events = parsed && typeof parsed === "object" && Array.isArray(parsed.activityTrace) ? parsed.activityTrace : null
-  if (!events || !events.length) return []
+  if (!parsed || typeof parsed !== "object") {
+    return { steps: [], omitted: 0, durationMs: null, terminal: null }
+  }
+  const omitted = typeof parsed.omitted === "number" && Number.isFinite(parsed.omitted) && parsed.omitted > 0
+    ? Math.floor(parsed.omitted)
+    : 0
+  const durationMs = typeof parsed.durationMs === "number" && Number.isFinite(parsed.durationMs) && parsed.durationMs >= 0
+    ? parsed.durationMs
+    : null
+  const terminal = typeof parsed.terminal === "string" && parsed.terminal.trim() ? parsed.terminal.trim() : null
+  const events = Array.isArray(parsed.activityTrace) ? parsed.activityTrace : null
+  if (!events || !events.length) return { steps: [], omitted, durationMs, terminal }
   let log: ActivityStep[] = []
   for (const ev of events) {
     if (!ev || typeof ev !== "object") continue
     const at = Number.isFinite(Number(ev.at)) ? Number(ev.at) : 0
     log = appendActivity(log, ev as ActivityEvent, at)
   }
-  // Persisted `at` values are relative: settle without a wall-clock end.
-  return finalizeActivity(log, null)
+  // Persisted `at` values are relative: settled turns finalize without a wall-clock
+  // end, whereas live recovered turns keep currently running backend steps active.
+  return { steps: settle ? finalizeActivity(log, null) : log, omitted, durationMs, terminal }
+}
+
+export function extractActivityTraceMeta(meta: unknown): ActivityTraceSnapshot {
+  return replayActivityTraceMeta(meta, true)
+}
+
+export function hydrateLiveActivityTrace(meta: unknown): ActivityTraceSnapshot {
+  return replayActivityTraceMeta(meta, false)
+}
+
+/**
+ * Timeline of a reloaded AgentRunner turn: the persisted stage events
+ * (messages.agent_metadata.activityTrace, relative `at` in ms) replayed
+ * through the same reducer, then settled.
+ */
+export function hydrateActivityTrace(meta: unknown): ActivityStep[] {
+  return replayActivityTraceMeta(meta, true).steps
 }
 
 /**
@@ -362,7 +401,7 @@ export function activityToPlaceholderSteps(log: ActivityStep[] | undefined): Arr
       id: step.id,
       ...(step.tool ? { name: step.tool } : {}),
       label: step.label,
-      status: step.status === "active" ? "executing" : step.status,
+      status: step.status === "active" ? "executing" : step.status === "cancelled" ? "error" : step.status,
       at: step.at,
       ...(step.detail ? { detail: step.detail } : {}),
       ...(step.phase ? { phase: step.phase } : {}),

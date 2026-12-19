@@ -173,9 +173,26 @@ export type AgentTaskPointer = {
   displayGoal?: string | null
   updatedAt?: string | null
 }
+export type PendingDocumentEditSnapshot = {
+  userMessageId: string
+  assistantMessageId: string
+  streamId: string
+  idempotencyKey: string
+  startedAt: number
+  budgetMs: number
+  elapsedMs: number
+  stopping: boolean
+  trace?: {
+    activityTrace?: Array<Record<string, unknown>>
+    omitted?: number
+    durationMs?: number
+    terminal?: string
+  } | null
+}
 export type ChatPendingStreamEnvelope = {
   ok: boolean
   pending: Record<string, unknown> | null
+  documentEdit?: PendingDocumentEditSnapshot | null
   activeTasks: AgentTaskPointer[]
   latestTask: AgentTaskPointer | null
 }
@@ -1318,14 +1335,15 @@ export interface VoiceStudioJob {
 }
 
 export type DocumentEditStreamEvent =
-  | { type: 'start'; streamId: string }
+  | { type: 'start'; streamId: string; userMessageId?: string; startedAt?: number; budgetMs?: number }
   | {
       type: 'stage'; label: string; detail?: string
       // Stage v2 (edición milimétrica): one timeline row per tool call.
       step?: string; tool?: string; callId?: string; kind?: string; status?: string
       description?: string; preview?: string; ok?: boolean; thumbs?: string[]
+      startedAt?: number; endedAt?: number; durationMs?: number
     }
-  | { type: 'done'; ok: boolean; code?: string; content: string; files: any[]; assistantMessageId: string | null; chatId: string }
+  | { type: 'done'; ok: boolean; code?: string; content: string; files: any[]; assistantMessageId: string | null; userMessageId?: string; chatId: string }
 
 const AUTH_TOKEN_STORAGE_KEY = 'auth-token';
 
@@ -2356,10 +2374,10 @@ class ApiClient {
   //   });
   // }
 
-  async stopAIStream(streamId: string, chatId?: string | null) {
+  async stopAIStream(streamId: string, chatId?: string | null, scope?: 'document') {
     return this.request('/ai/stop-stream', {
       method: 'POST',
-      body: JSON.stringify({ streamId, ...(chatId ? { chatId } : {}) }),
+      body: JSON.stringify({ streamId, ...(chatId ? { chatId } : {}), ...(scope ? { scope } : {}) }),
     });
   }
 
@@ -4490,7 +4508,11 @@ class ApiClient {
    * keeps working after a dropped socket and persists the result itself.
    */
   async editDocumentStream(
-    data: { prompt: string; chatId: string; fileIds: string[]; model: string; provider: string; streamId: string; idempotencyKey: string; permission?: string },
+    data: {
+      prompt: string; chatId: string; fileIds: string[]; model: string; provider: string
+      streamId: string; idempotencyKey: string; permission?: string
+      followLatest?: boolean; attachmentIds?: string[]
+    },
     onEvent: (event: DocumentEditStreamEvent) => void,
     signal?: AbortSignal,
   ): Promise<void> {

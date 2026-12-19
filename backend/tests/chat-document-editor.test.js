@@ -115,7 +115,10 @@ test('attached documents are edited by the picked model client and saved as chat
   assert.equal(saved[0].chatId, 'chat-1');
   assert.equal(result.artifacts[0].downloadUrl, '/api/agent/artifact/abc1def?name=informe-editado.docx');
   assert.equal(result.summary, 'Listo. Generé el archivo **`informe-editado.docx`**.');
-  assert.deepEqual(stages.map((s) => s.label), ['Abriendo el documento', 'Editando el documento']);
+  assert.deepEqual(stages.map((s) => s.label), ['Abriendo el documento', 'Abriendo el documento', 'Editando el documento']);
+  assert.deepEqual(stages.slice(0, 2).map(s => s.step), ['tool_call', 'tool_result']);
+  assert.equal(stages[0].callId, stages[1].callId);
+  assert.equal(stages[1].ok, true);
 });
 
 test('provider-level failures never switch away from the selected client or model', async () => {

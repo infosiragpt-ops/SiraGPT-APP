@@ -66,4 +66,29 @@ describe("useChatDraft", () => {
     expect(window.localStorage.getItem("sira:chat-draft:user-a:chat-a")).toBe("borrador de A")
     expect(window.localStorage.getItem("sira:chat-draft:user-a:chat-b")).toBeNull()
   })
+
+  it("restores an unflushed (<350ms) draft immediately when navigating Back/Forward between Boreal and /agentes", () => {
+    const hook = renderHook(
+      ({ chatId }) => useChatDraft(chatId, "user-a"),
+      { initialProps: { chatId: "qa-chat-boreal" as string | null } },
+    )
+
+    // Type in Boreal and leave before the 350ms debounce flushes
+    act(() => hook.result.current.save("borrador Boreal rapido"))
+    hook.rerender({ chatId: null })
+    expect(hook.result.current.loadInitial()).toBeNull()
+
+    // Type in /agentes (__new__) and immediately press Back to Boreal (<350ms)
+    act(() => hook.result.current.save("borrador nuevo agente"))
+    hook.rerender({ chatId: "qa-chat-boreal" })
+    expect(hook.result.current.loadInitial()).toBe("borrador Boreal rapido")
+
+    // Immediately press Forward to /agentes (<350ms) -> restores __new__ draft without losing Boreal's
+    hook.rerender({ chatId: null })
+    expect(hook.result.current.loadInitial()).toBe("borrador nuevo agente")
+
+    act(() => vi.advanceTimersByTime(350))
+    expect(window.localStorage.getItem("sira:chat-draft:user-a:qa-chat-boreal")).toBe("borrador Boreal rapido")
+    expect(window.localStorage.getItem("sira:chat-draft:user-a:__new__")).toBe("borrador nuevo agente")
+  })
 })

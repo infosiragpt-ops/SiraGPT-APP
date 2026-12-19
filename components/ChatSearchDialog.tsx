@@ -23,7 +23,7 @@ import { useChatList } from "@/lib/chat-context-integrated"
 import { apiClient } from "@/lib/api"
 import { useTranslations } from "next-intl"
 import { useRouter, usePathname } from "next/navigation"
-import { isAgentsHomePath, agentsHomeHref } from "@/lib/agents-home-path"
+import { isAgentsHomePath, agentsHomeHref, syncAgentsConversationUrl } from "@/lib/agents-home-path"
 import { cn } from "@/lib/utils"
 import { ThinkingIndicator } from "@/components/ui/thinking-indicator"
 import { projectsService, type Project } from "@/lib/projects-service"
@@ -310,7 +310,9 @@ export function ChatSearchDialog({ open, onOpenChange }: ChatSearchDialogProps) 
       }
       selectChat(item.id)
       if (!isAgentsHomePath(pathname)) {
-        router.push(agentsHomeHref(`id=${item.id}`))
+        router.push(agentsHomeHref(null, null, item.id))
+      } else {
+        syncAgentsConversationUrl(item.id)
       }
       onOpenChange(false)
       setSearchQuery("")

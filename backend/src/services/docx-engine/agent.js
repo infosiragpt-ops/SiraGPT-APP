@@ -52,7 +52,10 @@ function requestAuthorsContent(instruction) {
 /** «cambia los márgenes», «ponlo horizontal», «tamaño A4»: the section may change. */
 function requestTouchesPageSetup(instruction) {
   const t = String(instruction || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-  return /\b(?:margen(?:es)?|margin\w*|orientacion|horizontal|vertical|apaisad\w*|landscape|portrait|tamano de (?:la )?(?:pagina|hoja)|a4|carta|oficio|legal|columnas?)\b/.test(t);
+  const action = /\b(?:cambia|cambiar|ajusta|ajustar|configura|establece|modifica|pon|ponlo|convierte|pasalo|usa|inserta|agrega|anade)\b/;
+  return t.split(/[,.;\n]|\s+y\s+/).some(part =>
+    action.test(part) && !/\b(?:no|sin|conserva|manten|mantenlo|respeta)\b/.test(part) &&
+    /\b(?:margenes?|margen|orientacion|en horizontal|en vertical|apaisad[oa]|landscape|portrait|tamano de (?:la )?(?:pagina|hoja|papel)|(?:formato|papel|tamano|hoja) (?:a4|carta|oficio|legal)|salto de seccion|(?:pagina|documento|texto) (?:en |a )?\d+ columnas)\b/.test(part));
 }
 
 function clipResult(text) {
@@ -119,6 +122,44 @@ function docxStepDetail(name, args = {}) {
   }
 }
 
+
+// The plan contains only locators resolved against the original. It can
+// authorize delivery only if the inverse patch recovers every other byte,
+// the package checker passes and any configured renderer opens the result.
+async function runContextEdit({ tasks, session, buffer, render, operation, signal }) {
+  const { planContextEdit, checkContextEdit } = require('./context-edit');
+  const plan = await operation('locate', 'Localizando los cambios en el documento', 'document',
+    () => planContextEdit(session, tasks), p => !p.question);
+  const pending = (status, summary, verification) => ({ ok: false, status, summary, verification, changes: [], iterations: 0 });
+  if (plan.question) return pending('needs_input', plan.question);
+  if (!plan.edits.length) return pending('no_changes_needed', 'El documento ya contiene lo solicitado. Se conserva el original sin generar otra copia.');
+  for (const { op, args, label } of plan.edits) {
+    await operation(op, label || docxStepPhrase(op), 'edit', () => plan.structural ? plan.apply() : session.apply(op, args));
+  }
+  const edited = await operation('save_copy', 'Preparando la copia de Word', 'document', () => session.save());
+  const proof = await operation('verify_scope', 'Comprobando ubicación, contenido y formato', 'check',
+    () => checkContextEdit(plan, edited), p => p.passed);
+  if (!proof.passed) return pending('cannot', proof.issues[0] + ' El original se conserva.',
+    { ok: false, report: { scopeChanged: true }, issues: proof.issues });
+  const verification = await operation('verify_package', render ? 'Abriendo y comparando la copia y el original' : 'Comprobando las partes de la copia', 'check', async () => {
+    const check = await verifyEditedDocx({
+      originalBuffer: buffer, editedBuffer: edited, changedParts: session.changedParts(),
+      expectedValues: plan.edits.map(e => e.value).filter(Boolean), structured: true,
+      contextPlan: plan, structuralPlan: plan.structural ? plan : null,
+      render, originalRender: render ? () => render(buffer) : null,
+    });
+    check.report.intent = proof;
+    return check;
+  }, v => v.ok);
+  throwIfAborted(signal);
+  if (!verification.ok) return pending('cannot', verificationFailure(verification), verification);
+  return { ok: true, status: 'done', buffer: edited, summary: '', changes: session.changes, verification, iterations: 0 };
+}
+
+function verificationFailure(v) {
+  return require('./verification-outcome').verificationOutcome(v).message;
+}
+
 /**
  * @returns {Promise<{ ok: boolean, status: 'done'|'cannot'|'needs_input'|'failed', buffer?: Buffer,
  *   summary: string, changes: object[], verification?: object, iterations: number }>}
@@ -139,9 +180,16 @@ async function runDocxEngineEdit({
 } = {}) {
   throwIfAborted(signal);
   const coverKind = coverRequest(instruction);
-  if (!coverKind && !client?.chat?.completions?.create) throw new Error('runDocxEngineEdit: client is required');
+  const tasks = !coverKind && require('./context-request').parseContextRequest(instruction);
+  if (!coverKind && !tasks && !client?.chat?.completions?.create) throw new Error('runDocxEngineEdit: client is required');
   const emit = (stage) => { try { onEvent(stage); } catch { /* UI relay never breaks the edit */ } };
-  const session = createDocxSession(buffer, { filename });
+  const operation = require('../document-editor/operation-history').operationHistory(emit, signal);
+  const session = await operation('open_docx', 'Leyendo la estructura del documento', 'document', () => {
+    const opened = createDocxSession(buffer, { filename });
+    opened.model('word/document.xml');
+    return opened;
+  });
+  if (tasks) return runContextEdit({ tasks, session, buffer, render, operation, signal });
   let cover = null;
 
   let originalRenderPromise = null;
@@ -180,18 +228,30 @@ async function runDocxEngineEdit({
       originalBuffer: buffer,
       editedBuffer: edited,
       changedParts: session.changedParts(),
+      coverPlan: cover,
+      allowAddedMarkers: session.changes.some(c => ['insert_table_row', 'insert_paragraph'].includes(c.op)),
+      preserveTables: !cover && !session.changes.some(c => ['delete_row', 'delete_table', 'insert_table_row', 'delete_paragraph'].includes(c.op)),
       expectedValues: Array.isArray(expectedValues) ? expectedValues : [],
       render: cover && render ? async (bytes) => {
         rendered = await render(bytes);
         return rendered;
       } : render,
       originalRender,
-      allowSectionChange: requestTouchesPageSetup(instruction),
+      // Text or table operations cannot authorize a global layout change.
+      // A dedicated page operation must supply an exact scope proof.
     });
     throwIfAborted(signal);
+    if (verification.ok && !cover && verification.report.pageCountChanged) {
+      // The open-ended model path has no exact inverse edit proof. Never
+      // accept a change to pagination solely from an intent/vision verdict.
+      verification.ok = false;
+      verification.report.renderedContentChanged = true;
+      verification.issues.push(verificationFailure(verification));
+    }
     if (verification.ok && cover) {
       const intent = reviewCoverEdit(cover, edited, await originalRender?.(), rendered);
       verification.report.intent = intent;
+      if (!intent.passed) verification.report.coverRejected = true;
       verification.issues.push(...intent.issues);
       verification.ok = intent.passed;
     }
@@ -206,6 +266,7 @@ async function runDocxEngineEdit({
           editedBuffer: edited,
           filename,
           instruction,
+          checkedCells: verification.report.cells,
           removedCoverPage: cover?.kind === 'cover' && verification.report.pageCountChanged === true,
           expectedValues: Array.isArray(expectedValues) ? expectedValues : [],
           signal,
@@ -218,7 +279,9 @@ async function runDocxEngineEdit({
         if (!intent.passed) verification.issues.push(...intent.issues);
       } catch (err) {
         if (signal?.aborted) throw err;
-        verification.issues.push('No se pudo verificar que la edición cumple la petición. No se entregará el archivo sin esa comprobación.');
+        const timeout = /timeout|etimedout|timed out/i.test([err?.name, err?.code, err?.message].join(' '));
+        verification.report.reviewError = timeout ? 'timeout' : err?.status || err?.code ? 'provider' : 'invalid';
+        verification.issues.push(verificationFailure(verification));
       }
       verification.ok = verification.issues.length === 0;
     }
@@ -233,12 +296,12 @@ async function runDocxEngineEdit({
         const visual = settled.visual;
         if (visual) {
           verification.report.visual = {
-            ok: visual.ok, visionOk: visual.visionOk ?? null, unavailable: Boolean(visual.unavailable),
+            ok: visual.ok, checksOk: visual.checksOk ?? null, visionOk: visual.visionOk ?? null, unavailable: Boolean(visual.unavailable),
             summary: String(visual.text || '').slice(0, 2000),
           };
           if (Array.isArray(visual.thumbs) && visual.thumbs.length) state.lastThumbs = visual.thumbs.slice(0, 2);
           const lastRound = state.verifyRounds + 1 >= MAX_VERIFY_ROUNDS;
-          if (visual.ok === false && !visual.unavailable && !(lastRound && visual.checksOk === true)) {
+          if (visual.checksOk === false || (visual.ok === false && !visual.unavailable && !(lastRound && visual.checksOk === true))) {
             verification.issues.push(...(Array.isArray(visual.issues) && visual.issues.length
               ? visual.issues
               : ['La revisión visual no confirmó el cambio pedido en el documento renderizado.']));
@@ -260,7 +323,10 @@ async function runDocxEngineEdit({
       const pages = verification.report.pagesAfter ? ` Páginas: ${verification.report.pagesBefore ?? '?'} → ${verification.report.pagesAfter}.` : '';
       return `VERIFICADO.${pages} Partes editadas: ${session.changedParts().join(', ') || 'ninguna'}; el resto del archivo es idéntico al original.`;
     }
-    if (state.verifyRounds >= MAX_VERIFY_ROUNDS) {
+    // A missing decision, context limit or unavailable renderer cannot
+    // be repaired by asking the model to resubmit the identical package.
+    if (state.verifyRounds >= MAX_VERIFY_ROUNDS || verification.report.reviewError ||
+        verification.report.intent?.tooLarge || verification.report.renderError) {
       state.finished = true;
       state.status = 'failed';
       return 'La verificación no aprobó la edición. El original se conserva y no se entregará un archivo incompleto.';
@@ -279,7 +345,7 @@ async function runDocxEngineEdit({
     emit({ label: 'Comparando la portada y el resto del documento' });
     await onFinish({ summary: cover.summary });
     throwIfAborted(signal);
-    if (state.status !== 'done') return { ok: false, status: 'cannot', changes: [], iterations: 0,
+    if (state.status !== 'done') return { ok: false, status: 'cannot', changes: [], iterations: 0, verification: state.verification,
       summary: 'No pude confirmar que solo cambiara lo pedido en la portada. Conservé el original. Revisa si hay saltos de página o campos automáticos.' };
     return { ok: true, status: 'done', buffer: state.editedBuffer, summary: state.summary,
       changes: session.changes, verification: state.verification, iterations: 0 };
@@ -309,16 +375,19 @@ async function runDocxEngineEdit({
     { role: 'user', content: userContent },
   ];
 
-  emit({ label: 'Leyendo la estructura del documento' });
+
   let nudges = 0;
   let iteration = 0;
   for (iteration = 1; iteration <= maxIterations && !state.finished; iteration += 1) {
     throwIfAborted(signal);
-    const response = await client.chat.completions.create({ model, messages, tools, tool_choice: 'auto' }, signal ? { signal } : undefined);
+    const response = await operation('request_edit', iteration === 1 ? 'Interpretando la petición con el modelo elegido' : 'Revisando el siguiente paso', 'document',
+      () => client.chat.completions.create({ model, messages, tools, tool_choice: 'auto' }, signal ? { signal } : undefined));
     throwIfAborted(signal);
     const msg = response?.choices?.[0]?.message || {};
     const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
     if (!calls.length) {
+      // A text-only reply cannot repair a failed verification or erase its cause.
+      if (state.verification?.ok === false) break;
       const text = String(msg.content || '').trim();
       messages.push({ role: 'assistant', content: text });
       const edits = session.changes.filter((c) => c.op !== 'warning').length;
@@ -339,14 +408,14 @@ async function runDocxEngineEdit({
       }
       return {
         ok: false,
-        status: edits || !text ? 'failed' : 'needs_input',
-        summary: text,
+        status: edits || !text || !/\?\s*$/.test(text) ? 'failed' : 'needs_input',
+        summary: edits ? '' : text,
         changes: session.changes,
         iterations: iteration,
       };
     }
     messages.push({ role: 'assistant', content: msg.content || null, tool_calls: calls, ...(msg.reasoning_content !== undefined ? { reasoning_content: msg.reasoning_content } : {}) });
-    for (let index = 0; index < calls.length; index += 1) {
+    for (let index = 0; index < calls.length && !state.finished; index += 1) {
       const call = calls[index];
       throwIfAborted(signal);
       const name = call?.function?.name || '';
@@ -363,10 +432,12 @@ async function runDocxEngineEdit({
       else if (state.finished) result = 'La edición ya terminó.';
       else result = await executors[name](args, { signal });
       throwIfAborted(signal);
-      const failed = /^ERROR/.test(String(result)) || /^VERIFICACI[OÓ]N CON PROBLEMAS|no aprobó la edición/i.test(String(result));
+      const failed = /^ERROR/.test(String(result)) || (name === 'finish' && state.status !== 'done');
       const thumbs = name === 'finish' && state.lastThumbs ? state.lastThumbs : null;
       emit({ step: 'tool_result', tool: name, callId, kind, status: failed ? 'error' : 'done', ok: !failed,
-        label: phrase, description: phrase, detail: String(result).slice(0, 400), ...(thumbs ? { thumbs } : {}) });
+        label: phrase, description: phrase, detail: !failed ? detail : name === 'finish' && state.verification
+          ? verificationFailure(state.verification).split('. ')[0]
+          : 'La operación no pudo completarse.', ...(thumbs ? { thumbs } : {}) });
       if (name === 'finish') state.lastThumbs = null;
       messages.push({ role: 'tool', tool_call_id: call.id || `call_${iteration}_${name}`, content: clipResult(result) });
     }
@@ -378,10 +449,11 @@ async function runDocxEngineEdit({
   if (state.status === 'done') {
     return { ok: true, status: 'done', buffer: state.editedBuffer, summary: state.summary, changes: session.changes, verification: state.verification, iterations: iteration };
   }
-  if (state.status === 'cannot') {
+  if (state.status === 'cannot' && !state.verification) {
     return { ok: false, status: 'cannot', summary: state.summary, changes: session.changes, iterations: iteration };
   }
-  return { ok: false, status: 'failed', summary: '', changes: session.changes, verification: state.verification, iterations: iteration };
+  return { ok: false, status: 'failed', failure: state.verification ? verificationFailure(state.verification) : null,
+    summary: '', changes: session.changes, verification: state.verification, iterations: iteration };
 }
 
 module.exports = { requestAuthorsContent, requestTouchesPageSetup, runDocxEngineEdit, SYSTEM_PROMPT, docxStepPhrase, DOCX_TOOL_KIND };
