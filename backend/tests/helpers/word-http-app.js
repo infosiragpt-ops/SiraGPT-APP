@@ -35,6 +35,15 @@ async function wordHttpApp() {
   for (const group of ['message', 'chat']) {
     for (const fn of Object.keys(db[group])) patch(prisma[group], fn, (...args) => db[group][fn](...args));
   }
+  // Prevent offline localWord=false turns (e.g. provider_unavailable negative controls)
+  // from leaking queries to an unconfigured real PrismaClient when DATABASE_URL is stripped.
+  if (prisma.aiModel) {
+    patch(prisma.aiModel, 'findUnique', async () => null);
+    patch(prisma.aiModel, 'findFirst', async () => null);
+  }
+  if (prisma.adminConnection) {
+    patch(prisma.adminConnection, 'findMany', async () => []);
+  }
   patch(prisma, '$transaction', fn => typeof fn === 'function' ? db.$transaction(fn) : Promise.all(fn));
   patch(require('../../src/services/rag/operational-runtime'), 'normaliseDocs', () => []);
   const auth = installAuthSessionMock({ id: 'owner', plan: 'ENTERPRISE' });
@@ -53,6 +62,11 @@ async function wordHttpApp() {
   });
   const filesRouter = require('../../src/routes/files');
   const app = express();
+  let closing = false;
+  app.use((req, res, next) => {
+    if (closing) return res.status(503).json({ error: 'test_app_closing' });
+    return next();
+  });
   app.use(express.json({ limit: '2mb' }));
   app.use('/api/files', filesRouter);
   app.use('/api/ai', require('../../src/routes/ai'));
@@ -79,32 +93,83 @@ async function wordHttpApp() {
   const edit = (prompt, fileIds, key, extra = {}) => post('/api/ai/document-edit',
     { prompt, fileIds, chatId: 'chat-1', idempotencyKey: key, streamId: 'stream-' + key,
       model: 'gpt-6-luna', provider: 'OpenAI', ...extra });
-  const close = async ({ asyncFileDrainTimeoutMs = 5_000 } = {}) => {
-    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
-    let drainError = null;
-    try {
-      if (typeof filesRouter.waitForAsyncFileProcessing === 'function') {
-        await filesRouter.waitForAsyncFileProcessing(asyncFileDrainTimeoutMs);
-      }
-    } catch (err) {
-      drainError = err;
-    } finally {
+  let finalized = false;
+  let rootRemoved = false;
+  const finalizeResources = ({ removeRoot = true } = {}) => {
+    if (!finalized) {
+      finalized = true;
       // ai.js binds tryConsumePlanQuota, middleware/upload binds UPLOAD_DIR, and
       // services/agents/task-tools (shared with routes/agent-task) binds ARTIFACT_DIR at import.
-      // Clear them so a subsequent isolated session in the same worker binds its own spy and temp dir.
+      // Clear them ONLY after async work has settled so active tasks never touch restored real
+      // Prisma delegates or deleted temp files underneath themselves.
       for (const moduleName of ['routes/ai', 'routes/files', 'routes/agent-task', 'middleware/upload', 'services/documentRenderer', 'services/agents/task-tools']) {
         delete require.cache[require.resolve('../../src/' + moduleName)];
       }
       auth.restore();
       restore.forEach(fn => fn());
       filesDb.restore();
-      fs.rmSync(root, { force: true, recursive: true });
       for (const k of Object.keys(process.env)) if (!(k in previous)) delete process.env[k];
       Object.assign(process.env, previous);
     }
-    if (drainError) throw drainError;
+    if (removeRoot && !rootRemoved) {
+      rootRemoved = true;
+      fs.rmSync(root, { force: true, recursive: true });
+    }
   };
-  return { app, origin, api, post, upload, edit, close, auth, db, filesDb, counts, control, root };
+  const finalizeDeferredCleanup = async ({ timeoutMs = 5_000, removeRoot = false } = {}) => {
+    const drain = typeof filesRouter.waitForAsyncFileProcessing === 'function'
+      ? await filesRouter.waitForAsyncFileProcessing({ timeoutMs, sealOnIdle: true })
+      : { drained: true };
+    finalizeResources({ removeRoot });
+    return {
+      cleaned: true,
+      stubsRestored: finalized,
+      rootRemoved,
+      retainedRoot: rootRemoved ? null : root,
+      drain,
+    };
+  };
+  const close = async ({ asyncFileDrainTimeoutMs = 5_000 } = {}) => {
+    closing = true;
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+    let drain = { drained: true };
+    try {
+      if (typeof filesRouter.waitForAsyncFileProcessing === 'function') {
+        drain = await filesRouter.waitForAsyncFileProcessing({
+          timeoutMs: asyncFileDrainTimeoutMs,
+          sealOnIdle: true,
+        });
+      }
+    } catch (err) {
+      // Do NOT restore stubs or delete `root` while async work is still active:
+      // doing so causes late tasks to hit real unmocked Prisma / ENOENT and
+      // destroys evidence. Mark worker tainted and expose explicit post-idle finalizer.
+      err.drainIncomplete = true;
+      err.cleanupDeferred = true;
+      err.retainedRoot = root;
+      err.cleanupState = {
+        stubsRestored: false,
+        rootRemoved: false,
+        workerTainted: true,
+      };
+      err.finalizeAfterDrain = finalizeDeferredCleanup;
+      throw err;
+    }
+    finalizeResources({ removeRoot: true });
+    return {
+      closed: true,
+      drain,
+      cleanupState: {
+        stubsRestored: finalized,
+        rootRemoved,
+        workerTainted: false,
+      },
+    };
+  };
+  return {
+    app, origin, api, post, upload, edit, close, finalizeDeferredCleanup,
+    auth, db, filesDb, counts, control, root, filesRouter,
+  };
 }
 
 async function frames(response) {

@@ -120,7 +120,7 @@ function scheduleDefaultRagIndex(userId, fileRecord) {
     // No document to index; treat the upload as terminal-ready so
     // the file row converges to a non-pending state for the UI to
     // poll. (Images / pure thumbnails land here.)
-    fileProcessingStatus.setStage(prisma, fileRecord.id, 'ready', { userId });
+    trackBackgroundPromise(fileProcessingStatus.setStage(prisma, fileRecord.id, 'ready', { userId }));
     return false;
   }
 
@@ -134,11 +134,11 @@ function scheduleDefaultRagIndex(userId, fileRecord) {
       user_id: userId,
       chars: fileRecord.extractedText ? fileRecord.extractedText.length : 0,
     }));
-    fileProcessingStatus.setStage(prisma, fileRecord.id, 'ready', { userId });
+    trackBackgroundPromise(fileProcessingStatus.setStage(prisma, fileRecord.id, 'ready', { userId }));
     return false;
   }
 
-  setImmediate(async () => {
+  scheduleTrackedImmediate(async () => {
     // Mark the entry into the async pipeline so the frontend can
     // distinguish "extraction done, still indexing" from "ready".
     // Guarded: this is the one await outside the try blocks below, so a
@@ -400,7 +400,7 @@ async function uploadToOpenAiFiles(file) {
 // id). Never make the user wait for it: run it after the upload settles and
 // patch the row when it lands.
 function scheduleOpenAiFilesUpload(prismaClient, fileRecordId, file) {
-  Promise.resolve()
+  return Promise.resolve()
     .then(() => uploadToOpenAiFiles(file))
     .then(async (openaiFileId) => {
       if (!openaiFileId) return;
@@ -422,14 +422,83 @@ const MAX_CONCURRENT = extractFastpath.uploadConcurrency();
 const ASYNC_FILE_PROCESSING_CONCURRENCY = extractFastpath.asyncFileProcessingConcurrency();
 const asyncFileProcessingQueue = [];
 let activeAsyncFileProcessors = 0;
+let activeUploadHandlers = 0;
+let activeBackgroundTasks = 0;
+let asyncWorkEpoch = 0;
+let asyncFileProcessingSealed = false;
+let asyncTasksSettled = 0;
+let asyncTasksFailed = 0;
+let asyncEnrichmentWarnings = 0;
+let lateEnqueuesBlocked = 0;
 const asyncFileProcessingIdleWaiters = new Set();
 
+function isAsyncFileProcessingIdle() {
+  return activeUploadHandlers === 0
+    && activeAsyncFileProcessors === 0
+    && asyncFileProcessingQueue.length === 0
+    && activeBackgroundTasks === 0;
+}
+
+function getAsyncFileProcessingState() {
+  return {
+    active: activeAsyncFileProcessors,
+    queued: asyncFileProcessingQueue.length,
+    activeUploadHandlers,
+    backgroundPending: activeBackgroundTasks,
+    sealed: asyncFileProcessingSealed,
+    settledTasks: asyncTasksSettled,
+    failedTasks: asyncTasksFailed,
+    enrichmentWarnings: asyncEnrichmentWarnings,
+    allSettledWithoutError: asyncTasksFailed === 0 && asyncEnrichmentWarnings === 0,
+    lateEnqueuesBlocked,
+  };
+}
+
 function notifyAsyncFileProcessingIdle() {
-  if (activeAsyncFileProcessors !== 0 || asyncFileProcessingQueue.length !== 0) return;
-  for (const resolve of Array.from(asyncFileProcessingIdleWaiters)) {
-    asyncFileProcessingIdleWaiters.delete(resolve);
-    resolve();
+  if (!isAsyncFileProcessingIdle()) return;
+  for (const onIdle of Array.from(asyncFileProcessingIdleWaiters)) {
+    asyncFileProcessingIdleWaiters.delete(onIdle);
+    onIdle();
   }
+}
+
+function trackBackgroundPromise(promise) {
+  activeBackgroundTasks += 1;
+  asyncWorkEpoch += 1;
+  Promise.resolve(promise)
+    .catch((err) => {
+      asyncTasksFailed += 1;
+      console.warn('[files] tracked background promise failed:', err?.message || err);
+    })
+    .finally(() => {
+      asyncTasksSettled += 1;
+      activeBackgroundTasks = Math.max(0, activeBackgroundTasks - 1);
+      notifyAsyncFileProcessingIdle();
+    });
+  return promise;
+}
+
+function scheduleTrackedImmediate(fn) {
+  if (asyncFileProcessingSealed) {
+    lateEnqueuesBlocked += 1;
+    console.warn('[files] blocked late background task after drain seal');
+    return false;
+  }
+  activeBackgroundTasks += 1;
+  asyncWorkEpoch += 1;
+  setImmediate(async () => {
+    try {
+      await fn();
+    } catch (err) {
+      asyncTasksFailed += 1;
+      console.warn('[files] tracked background task failed:', err?.message || err);
+    } finally {
+      asyncTasksSettled += 1;
+      activeBackgroundTasks = Math.max(0, activeBackgroundTasks - 1);
+      notifyAsyncFileProcessingIdle();
+    }
+  });
+  return true;
 }
 
 function drainAsyncFileProcessingQueue() {
@@ -438,8 +507,12 @@ function drainAsyncFileProcessingQueue() {
     activeAsyncFileProcessors += 1;
     Promise.resolve()
       .then(task)
-      .catch(err => console.warn('[files] async post-upload processing failed:', err?.message || err))
+      .catch(err => {
+        asyncTasksFailed += 1;
+        console.warn('[files] async post-upload processing failed:', err?.message || err);
+      })
       .finally(() => {
+        asyncTasksSettled += 1;
         activeAsyncFileProcessors = Math.max(0, activeAsyncFileProcessors - 1);
         drainAsyncFileProcessingQueue();
         notifyAsyncFileProcessingIdle();
@@ -449,40 +522,92 @@ function drainAsyncFileProcessingQueue() {
 }
 
 function enqueueAsyncFileProcessing(task) {
+  if (asyncFileProcessingSealed) {
+    lateEnqueuesBlocked += 1;
+    console.warn('[files] blocked late async file processing task after drain seal');
+    return false;
+  }
+  asyncWorkEpoch += 1;
   asyncFileProcessingQueue.push(task);
   setImmediate(drainAsyncFileProcessingQueue);
+  return true;
 }
 
 /**
- * Resolve once all queued/active post-upload async file processing tasks have
- * settled, bounded by `timeoutMs`. Rejects with `ASYNC_FILE_PROCESSING_DRAIN_TIMEOUT`
- * if work remains pending so callers never misreport an incomplete drain as clean.
+ * Resolve once all in-flight upload handlers, queued/active async file
+ * processors, and tracked post-response background tasks have settled and
+ * remained quiescent across a `setImmediate` turn, bounded by `timeoutMs`.
+ *
+ * Important semantics:
+ * - The deadline timer is intentionally referenced (NOT `.unref()`ed) while
+ *   waiting so a subprocess with no other referenced handles cannot exit
+ *   silently before the timeout rejects. It is always cleared on idle.
+ * - "Settled" (`drained: true`) means tasks finished without hanging, NOT
+ *   necessarily that every task succeeded without errors (`failedTasks`,
+ *   `enrichmentWarnings`, `allSettledWithoutError`).
+ * - On timeout, rejects with `ASYNC_FILE_PROCESSING_DRAIN_TIMEOUT` and
+ *   `drainIncomplete: true`; pending tasks may still be running.
  */
-function waitForAsyncFileProcessing(timeoutMs = 5_000) {
-  if (activeAsyncFileProcessors === 0 && asyncFileProcessingQueue.length === 0) {
-    return Promise.resolve({ drained: true, active: 0, queued: 0 });
-  }
-  const limitMs = Math.max(1, Number(timeoutMs) || 5_000);
+function waitForAsyncFileProcessing(timeoutOrOptions = 5_000) {
+  const opts = (timeoutOrOptions && typeof timeoutOrOptions === 'object')
+    ? timeoutOrOptions
+    : { timeoutMs: timeoutOrOptions };
+  const limitMs = Math.max(1, Number(opts.timeoutMs) || 5_000);
+  const sealOnIdle = opts.sealOnIdle === true;
+
   return new Promise((resolve, reject) => {
+    let done = false;
     let timer = null;
-    const onIdle = () => {
-      if (timer) clearTimeout(timer);
-      asyncFileProcessingIdleWaiters.delete(onIdle);
-      resolve({ drained: true, active: 0, queued: 0 });
+    let quiesceHandle = null;
+
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (quiesceHandle) { clearImmediate(quiesceHandle); quiesceHandle = null; }
+      asyncFileProcessingIdleWaiters.delete(scheduleQuiesceCheck);
     };
-    asyncFileProcessingIdleWaiters.add(onIdle);
+
+    const scheduleQuiesceCheck = () => {
+      if (done || quiesceHandle || !isAsyncFileProcessingIdle()) return;
+      const epochAtZero = asyncWorkEpoch;
+      quiesceHandle = setImmediate(() => {
+        quiesceHandle = null;
+        if (done) return;
+        if (isAsyncFileProcessingIdle() && asyncWorkEpoch === epochAtZero) {
+          done = true;
+          cleanup();
+          if (sealOnIdle) asyncFileProcessingSealed = true;
+          resolve({ drained: true, ...getAsyncFileProcessingState() });
+          return;
+        }
+        // New work arrived during the quiescence tick: keep waiting within the same deadline.
+        if (isAsyncFileProcessingIdle()) {
+          scheduleQuiesceCheck();
+        } else {
+          asyncFileProcessingIdleWaiters.add(scheduleQuiesceCheck);
+        }
+      });
+    };
+
     timer = setTimeout(() => {
-      asyncFileProcessingIdleWaiters.delete(onIdle);
+      if (done) return;
+      done = true;
+      cleanup();
+      const state = getAsyncFileProcessingState();
       const err = new Error(
         `Timed out after ${limitMs}ms waiting for async file processing to drain `
-        + `(active=${activeAsyncFileProcessors}, queued=${asyncFileProcessingQueue.length})`,
+        + `(active=${state.active}, queued=${state.queued}, uploadHandlers=${state.activeUploadHandlers}, background=${state.backgroundPending})`,
       );
       err.code = 'ASYNC_FILE_PROCESSING_DRAIN_TIMEOUT';
-      err.active = activeAsyncFileProcessors;
-      err.queued = asyncFileProcessingQueue.length;
+      err.drainIncomplete = true;
+      Object.assign(err, state);
       reject(err);
     }, limitMs);
-    if (typeof timer.unref === 'function') timer.unref();
+
+    if (isAsyncFileProcessingIdle()) {
+      scheduleQuiesceCheck();
+    } else {
+      asyncFileProcessingIdleWaiters.add(scheduleQuiesceCheck);
+    }
   });
 }
 
@@ -545,6 +670,7 @@ function schedulePostExtractEnrichment({
           `document analysis (${file.originalname})`,
         );
       } catch (analysisError) {
+        asyncEnrichmentWarnings += 1;
         console.warn('[files] document analysis failed:', analysisError.message || analysisError);
       }
       if (file.archiveParent) {
@@ -562,9 +688,11 @@ function schedulePostExtractEnrichment({
           await prismaClient.file.update({ where: { id: fileRecord.id }, data: { path: storedRef } });
         }
       } catch (offloadErr) {
+        asyncEnrichmentWarnings += 1;
         console.warn('[files] R2 offload step failed:', offloadErr?.message || offloadErr);
       }
     } catch (err) {
+      asyncEnrichmentWarnings += 1;
       console.warn('[files] post-extract enrichment failed:', err?.message || err);
     }
   });
@@ -625,7 +753,10 @@ async function appendDeferredOfficeImageOcr(filePath, fileRecord, prismaClient) 
  * Controlled concurrency prevents overloading event loop and API rate limits.
  */
 async function processFilesInParallel(files, userId, prismaClient) {
-  const results = new Array(files.length).fill(null);
+  activeUploadHandlers += 1;
+  asyncWorkEpoch += 1;
+  try {
+    const results = new Array(files.length).fill(null);
 
   for (let i = 0; i < files.length; i += MAX_CONCURRENT) {
     const batch = files.slice(i, i + MAX_CONCURRENT);
@@ -733,7 +864,7 @@ async function processFilesInParallel(files, userId, prismaClient) {
           where: { id: fileRecord.id },
           data: { mimeType: file.mimetype, extractedText: result.extractedText },
         });
-        scheduleOpenAiFilesUpload(prismaClient, fileRecord.id, file);
+        trackBackgroundPromise(scheduleOpenAiFilesUpload(prismaClient, fileRecord.id, file));
         await fileProcessingStatus.setStage(prismaClient, fileRecord.id, 'extracting', {
           userId,
           durationMs: result?.timings?.totalMs || (Date.now() - extractStarted),
@@ -768,6 +899,10 @@ async function processFilesInParallel(files, userId, prismaClient) {
     for (let j = 0; j < batchResults.length; j++) results[i + j] = batchResults[j];
   }
   return results;
+  } finally {
+    activeUploadHandlers = Math.max(0, activeUploadHandlers - 1);
+    notifyAsyncFileProcessingIdle();
+  }
 }
 
 // Move an uploaded binary (and optional thumbnail) off the VM into R2 so
@@ -878,7 +1013,7 @@ async function processFileAfterFastUpload(file, userId, prismaClient, fileRecord
       data: { mimeType: file.mimetype, extractedText: result.extractedText },
     });
     // Optional OpenAI Files id: patched in the background, never delays «ready».
-    scheduleOpenAiFilesUpload(prismaClient, fileRecord.id, file);
+    trackBackgroundPromise(scheduleOpenAiFilesUpload(prismaClient, fileRecord.id, file));
     await fileProcessingStatus.setStage(prismaClient, fileRecord.id, 'extracting', {
       userId,
       durationMs: result?.timings?.totalMs || (Date.now() - extractStarted),
@@ -911,21 +1046,26 @@ function scheduleFileAfterFastUpload(file, userId, prismaClient, fileRecord) {
   if (mediaTranscription.isMediaFile(fileRecord)) {
     // The File row is already durable. Never delete its binary if Redis is
     // temporarily unavailable: the media worker reconciles pending rows.
-    void mediaTranscription.enqueueMediaTranscription({ fileId: fileRecord.id, userId })
-      .catch(() => console.warn('[files] media queued for reconciliation', fileRecord.id));
+    trackBackgroundPromise(
+      mediaTranscription.enqueueMediaTranscription({ fileId: fileRecord.id, userId })
+        .catch(() => console.warn('[files] media queued for reconciliation', fileRecord.id)),
+    );
     return;
   }
   // Start LibreOffice PDF preview warm-up immediately upon fast-upload
   // completion (in parallel with text extraction); in-flight dedup inside
   // documentRenderer guarantees a click on /:id/render joins this exact job.
   if (documentRenderer.isConvertible(file?.mimetype || fileRecord?.mimeType, file?.originalname || fileRecord?.originalName)) {
-    void warmLibreOfficePreview(file, fileRecord);
+    trackBackgroundPromise(warmLibreOfficePreview(file, fileRecord));
   }
   enqueueAsyncFileProcessing(() => processFileAfterFastUpload(file, userId, prismaClient, fileRecord));
 }
 
 async function processFilesForAsyncPreview(files, userId, prismaClient) {
-  const results = new Array(files.length).fill(null);
+  activeUploadHandlers += 1;
+  asyncWorkEpoch += 1;
+  try {
+    const results = new Array(files.length).fill(null);
 
   for (let i = 0; i < files.length; i += MAX_CONCURRENT) {
     const batch = files.slice(i, i + MAX_CONCURRENT);
@@ -1006,13 +1146,17 @@ async function processFilesForAsyncPreview(files, userId, prismaClient) {
   }
 
   return results;
+  } finally {
+    activeUploadHandlers = Math.max(0, activeUploadHandlers - 1);
+    notifyAsyncFileProcessingIdle();
+  }
 }
 
 function scheduleCrossDocumentAnalysisWhenReady(fileIds, userId) {
   const ids = Array.from(new Set((fileIds || []).map(String).filter(Boolean))).slice(0, MAX_SIMULTANEOUS_DOCUMENTS);
   if (ids.length < 2) return;
 
-  setImmediate(async () => {
+  scheduleTrackedImmediate(async () => {
     const deadline = Date.now() + Number.parseInt(process.env.SIRAGPT_BATCH_CONTEXT_WAIT_MS || '60000', 10);
     let records = [];
     while (Date.now() < deadline) {
@@ -1036,7 +1180,7 @@ function scheduleCrossDocumentAnalysisWhenReady(fileIds, userId) {
         success: true,
       }));
     if (readyFiles.length >= 2) {
-      scheduleCrossDocumentAnalysis(readyFiles, userId).catch(err =>
+      await scheduleCrossDocumentAnalysis(readyFiles, userId).catch(err =>
         console.warn('[files] async cross-document analysis error:', err.message || err)
       );
     }
@@ -1083,8 +1227,10 @@ archiveMediaExpander.startArchiveExpansionResume({
 // a retry queues that row again. Everything else is scheduled like an upload.
 function scheduleResumedArchiveChild(child, row) {
   if (child && child.repaired && mediaTranscription.isMediaFile(row)) {
-    void mediaTranscription.enqueueMediaTranscription({ fileId: row.id, userId: row.userId, retry: true })
-      .catch(() => console.warn('[files] media queued for reconciliation', row.id));
+    trackBackgroundPromise(
+      mediaTranscription.enqueueMediaTranscription({ fileId: row.id, userId: row.userId, retry: true })
+        .catch(() => console.warn('[files] media queued for reconciliation', row.id)),
+    );
     return;
   }
   scheduleFileAfterFastUpload(child, row.userId, prisma, row);
@@ -1328,18 +1474,25 @@ router.post('/upload', authenticateToken, requireScope('files:write'), upload.ar
  * structured analysis for the chat to reference later.
  */
 function scheduleCrossDocumentAnalysis(processedFiles, userId) {
+  if (asyncFileProcessingSealed) {
+    lateEnqueuesBlocked += 1;
+    console.warn('[files] blocked late cross-document analysis after drain seal');
+    return Promise.resolve();
+  }
+  activeBackgroundTasks += 1;
+  asyncWorkEpoch += 1;
   return new Promise(resolve => {
     setImmediate(async () => {
       try {
         const fileIds = processedFiles.filter(f => f.success && f.id && f.extractedText?.length > 200).map(f => f.id);
-        if (fileIds.length < 2) { resolve(); return; }
+        if (fileIds.length < 2) { return; }
 
         const records = await prisma.file.findMany({
           where: { id: { in: fileIds }, userId },
           select: { id: true, originalName: true, extractedText: true, mimeType: true, size: true },
         });
 
-        if (records.length < 2) { resolve(); return; }
+        if (records.length < 2) { return; }
 
         // Convert to the format document-intent-analyzer expects
         const docs = records.map(r => ({
@@ -1381,9 +1534,14 @@ function scheduleCrossDocumentAnalysis(processedFiles, userId) {
         console.log('[files] intent analysis for ' + records.length + ' files: ' +
           intentResult.primaryIntent + ' (batchId=' + intentResult.batchId + ')');
       } catch (err) {
+        asyncEnrichmentWarnings += 1;
         console.warn('[files] cross-document analysis failed:', err.message || err);
+      } finally {
+        asyncTasksSettled += 1;
+        activeBackgroundTasks = Math.max(0, activeBackgroundTasks - 1);
+        notifyAsyncFileProcessingIdle();
+        resolve();
       }
-      resolve();
     });
   });
 }
@@ -2363,4 +2521,5 @@ router.post('/:id/deep-ask', authenticateToken, async (req, res) => {
 });
 
 router.waitForAsyncFileProcessing = waitForAsyncFileProcessing;
+router.getAsyncFileProcessingState = getAsyncFileProcessingState;
 module.exports = router;
