@@ -71,12 +71,12 @@ test('wordHttpApp.close() drains post-upload enrichment before restoring mocks a
       const origUpsert = prisma.documentAnalysis.upsert;
       prisma.documentAnalysis.upsert = async (...args) => {
         analyzeUpsertRanMocked = true;
-        return origUpsert(...args);
+        return origUpsert.apply(prisma.documentAnalysis, args);
       };
       documentIntelligence.analyzeFile = async (...args) => {
         analyzeStarted = true;
         await new Promise((r) => setTimeout(r, 80));
-        const res = await origAnalyze(...args);
+        const res = await origAnalyze.apply(documentIntelligence, args);
         uploadRootPresentAtFinish = fs.existsSync(h.root);
         analyzeFinished = true;
         return res;
@@ -175,7 +175,7 @@ test('wordHttpApp.close() on drain timeout preserves stubs and root while active
           sawMockedPrismaAfterTimeout = prismaClient.documentAnalysis.upsert === mockedUpsertRef;
           fs.readFileSync(opts.fileRecord.path);
           readAfterTimeoutOk = true;
-          return await origAnalyze(prismaClient, opts);
+          return await origAnalyze.apply(documentIntelligence, [prismaClient, opts]);
         } finally {
           stallSettled();
         }
@@ -262,16 +262,21 @@ test('wordHttpApp.close() waits for in-flight upload handler and post-response c
         let closeCompleted = false;
         let enrichmentRanWhileOpen = false;
         let rootExistedDuringEnrichment = false;
+        let processFileCalls = 0;
+        let lastExtractResult = null;
 
         fileProcessor.processFile = async (...args) => {
+          processFileCalls += 1;
           extractEntered();
           await extractGate;
-          return origProcessFile(...args);
+          const result = await origProcessFile.apply(fileProcessor, args);
+          lastExtractResult = result;
+          return result;
         };
         documentIntelligence.analyzeFile = async (...args) => {
           enrichmentRanWhileOpen = !closeCompleted;
           rootExistedDuringEnrichment = fs.existsSync(h.root);
-          return origAnalyze(...args);
+          return origAnalyze.apply(documentIntelligence, args);
         };
 
         const src = F.word(F.heading('Inflight Race') + F.p(F.run('Carrera de subida en curso.')) + F.last);
@@ -291,6 +296,9 @@ test('wordHttpApp.close() waits for in-flight upload handler and post-response c
         closed = true;
         await uploadPromise;
         assert.equal(closeRes.drain.drained, true);
+        assert.equal(processFileCalls, 1, 'bound fileProcessor.processFile must extract cleanly once without triggering reprocessIfNeeded');
+        assert.equal(lastExtractResult?.success, true, 'bound extraction must succeed (no EXTRACTION_FAILED)');
+        assert.match(String(lastExtractResult?.extractedText || ''), /Carrera de subida en curso/);
         assert.equal(enrichmentRanWhileOpen, true, 'post-extract enrichment enqueued by in-flight upload must finish before close() resolves');
         assert.equal(rootExistedDuringEnrichment, true, 'temp root must stay alive until late-enqueued enrichment finishes');
         assert.equal(fs.existsSync(h.root), false);
@@ -332,7 +340,7 @@ test('wordHttpApp.close() waits for in-flight upload handler and post-response c
         documentIntentAnalyzer.analyzeBatch = async (docs) => {
           batchStarted = true;
           await new Promise((r) => setTimeout(r, 90));
-          const res = await origAnalyzeBatch(docs);
+          const res = await origAnalyzeBatch.call(documentIntentAnalyzer, docs);
           batchFinishedBeforeClose = !closeDone;
           rootPresentAtBatchEnd = fs.existsSync(h.root);
           return res;
