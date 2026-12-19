@@ -192,4 +192,48 @@ describe("audit-production-allowlist process and schema gate", () => {
     assert.deepEqual(findings.accepted, [])
     assert.equal(actual.metadata.vulnerabilities.high, 1)
   })
+
+  it("accepts justified multi-advisory indirect parent while still blocking every high/critical leaf and rejecting sibling masking", () => {
+    const justified = validAuditReport()
+    justified.vulnerabilities["dompurify"] = {
+      name: "dompurify", severity: "high", nodes: ["node_modules/dompurify"],
+      via: [
+        { name: "dompurify", dependency: "dompurify", source: 1251466, severity: "moderate",
+          title: "Moderate advisory", url: "https://github.com/advisories/GHSA-qm7q-q8h9-jg8q" },
+        { name: "dompurify", dependency: "dompurify", source: 1251537, severity: "high",
+          title: "High advisory", url: "https://github.com/advisories/GHSA-hrxw-jjj6-2g2j" },
+      ],
+    }
+    justified.vulnerabilities["monaco-editor"] = {
+      name: "monaco-editor", severity: "moderate", nodes: ["node_modules/monaco-editor"],
+      via: ["dompurify"],
+    }
+    justified.metadata.vulnerabilities.high = 1
+    justified.metadata.vulnerabilities.moderate = 1
+    justified.metadata.vulnerabilities.total = 2
+
+    const validated = auditAllowlist.runAudit({ run: () => ({ status: 1, stdout: JSON.stringify(justified) }) })
+    const findings = auditAllowlist.collectFindings(validated, { minRank: 3, allowed: new Set() })
+    assert.deepEqual(findings.blocked.map((f: any) => f.key), ["dompurify:1251537"])
+    assert.deepEqual(findings.accepted, [])
+
+    // Root gate still rejects sibling masking (backend image-size isolation is verified in the test above)
+    const masked = validAuditReport()
+    masked.vulnerabilities["dep-a"] = {
+      name: "dep-a", severity: "moderate", nodes: ["node_modules/dep-a"],
+      via: [{ name: "dep-a", dependency: "dep-a", source: 111, severity: "moderate", title: "Mod", url: "https://github.com/advisories/GHSA-2222-3333-4444" }],
+    }
+    masked.vulnerabilities["dep-b"] = {
+      name: "dep-b", severity: "high", nodes: ["node_modules/dep-b"],
+      via: [{ name: "dep-b", dependency: "dep-b", source: 222, severity: "high", title: "High", url: "https://github.com/advisories/GHSA-5555-6666-7777" }],
+    }
+    masked.vulnerabilities["parent"] = {
+      name: "parent", severity: "moderate", nodes: ["node_modules/parent"],
+      via: ["dep-a", "dep-b"],
+    }
+    masked.metadata.vulnerabilities.moderate = 2
+    masked.metadata.vulnerabilities.high = 1
+    masked.metadata.vulnerabilities.total = 3
+    assert.throws(() => auditAllowlist.runAudit({ run: () => ({ status: 1, stdout: JSON.stringify(masked) }) }), /severity does not match/)
+  })
 })

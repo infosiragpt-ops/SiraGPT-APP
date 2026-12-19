@@ -264,3 +264,198 @@ test('the root gate never inherits backend exceptions; the recorded file stays v
     assert.ok(e.reason.length >= 20 && e.approvedBy.length >= 2)
   }
 })
+test('multi-advisory indirect metavuln classifies at max effective severity without hiding high/critical findings', () => {
+  const report = reportFor({
+    dompurify: packageEntry('dompurify', [
+      { ...advisory('dompurify', 'moderate', 'https://github.com/advisories/GHSA-qm7q-q8h9-jg8q'), source: 1251466 },
+      { ...advisory('dompurify', 'high', 'https://github.com/advisories/GHSA-hrxw-jjj6-2g2j'), source: 1251537 },
+    ], 'high'),
+    'monaco-editor': packageEntry('monaco-editor', ['dompurify'], 'moderate'),
+  })
+  const original = clone(report)
+  const classified = gate.classifyAuditReport(report)
+  assert.deepEqual(report, original, 'raw npm JSON must remain untouched')
+  assert.deepEqual(
+    classified.blocked.map((b: any) => `${b.package}->${b.advisoryPackage}:${b.severity}:${b.source}`).sort(),
+    [
+      'dompurify->dompurify:high:1251537',
+      'monaco-editor->dompurify:high:1251537',
+    ],
+  )
+  assert.throws(() => invoke(report), /Unpatched high\/critical backend advisories/)
+
+  // Multi-hop indirect chain and dual-branch where every high branch has a <= moderate leaf:
+  // still accepted as valid shape AND every affected ancestor is blocked at effectiveSeverity.
+  const multiHop = reportFor({
+    leaf: packageEntry('leaf', [
+      { ...advisory('leaf', 'moderate', 'https://github.com/advisories/GHSA-2222-3333-4444'), source: 111 },
+      { ...advisory('leaf', 'critical', 'https://github.com/advisories/GHSA-5555-6666-7777'), source: 222 },
+    ], 'critical'),
+    parent: packageEntry('parent', ['leaf'], 'moderate'),
+    grandparent: packageEntry('grandparent', ['parent'], 'moderate'),
+  })
+  assert.deepEqual(
+    gate.classifyAuditReport(multiHop).blocked.map((b: any) => b.package).sort(),
+    ['grandparent', 'leaf', 'parent'],
+  )
+
+  const dualJustified = reportFor({
+    depA: packageEntry('depA', [{ ...advisory('depA', 'moderate', 'https://github.com/advisories/GHSA-2222-3333-4444'), source: 311 }], 'moderate'),
+    depB: packageEntry('depB', [
+      { ...advisory('depB', 'low', 'https://github.com/advisories/GHSA-2222-3333-4445'), source: 312 },
+      { ...advisory('depB', 'high', 'https://github.com/advisories/GHSA-2222-3333-4446'), source: 313 },
+    ], 'high'),
+    parent: packageEntry('parent', ['depA', 'depB'], 'moderate'),
+  })
+  assert.deepEqual(
+    gate.classifyAuditReport(dualJustified).blocked.map((b: any) => `${b.package}->${b.advisoryPackage}:${b.severity}`).sort(),
+    ['depB->depB:high', 'parent->depB:high'],
+  )
+
+  // Two-hop via a single intermediate carrying both low and high branches:
+  // parent is accepted only through mid's combined leaf set and is STILL blocked at high.
+  const twoHopViaMid = reportFor({
+    depA: packageEntry('depA', [{ ...advisory('depA', 'low', 'https://github.com/advisories/GHSA-2222-3333-4447'), source: 411 }], 'low'),
+    depB: packageEntry('depB', [{ ...advisory('depB', 'high', 'https://github.com/advisories/GHSA-2222-3333-4448'), source: 412 }], 'high'),
+    mid: packageEntry('mid', ['depA', 'depB'], 'high'),
+    parent: packageEntry('parent', ['mid'], 'low'),
+  })
+  assert.deepEqual(
+    gate.classifyAuditReport(twoHopViaMid).blocked.map((b: any) => b.package).sort(),
+    ['depB', 'mid', 'parent'],
+  )
+})
+
+test('unjustified severity mismatches, direct/mixed downgrades, sibling masking and inflated parents still fail closed', () => {
+  // 1. Direct multi-advisory downgrade (not indirect)
+  assert.throws(() => gate.classifyAuditReport(reportFor({
+    direct: packageEntry('direct', [
+      { ...advisory('direct', 'moderate', 'https://github.com/advisories/GHSA-2222-3333-4444'), source: 501 },
+      { ...advisory('direct', 'high', 'https://github.com/advisories/GHSA-5555-6666-7777'), source: 502 },
+    ], 'moderate'),
+  })), /severity does not match/)
+
+  // 2. Mixed direct + indirect downgrade (allIndirect === false)
+  assert.throws(() => gate.classifyAuditReport(reportFor({
+    dep: packageEntry('dep', [
+      { ...advisory('dep', 'moderate', 'https://github.com/advisories/GHSA-2222-3333-4444'), source: 503 },
+      { ...advisory('dep', 'high', 'https://github.com/advisories/GHSA-5555-6666-7777'), source: 504 },
+    ], 'high'),
+    mixed: packageEntry('mixed', [
+      { ...advisory('mixed', 'moderate', 'https://github.com/advisories/GHSA-2222-3333-4445'), source: 505 },
+      'dep',
+    ], 'moderate'),
+  })), /severity does not match/)
+
+  // 3. Sibling masking: depA has low/moderate, depB ONLY has high/critical (no <= parent leaf on depB)
+  for (const [parentLevel, depBLevel] of [['low', 'high'], ['moderate', 'high'], ['moderate', 'critical']]) {
+    assert.throws(() => gate.classifyAuditReport(reportFor({
+      depA: packageEntry('depA', [{ ...advisory('depA', parentLevel, 'https://github.com/advisories/GHSA-2222-3333-4444'), source: 506 }], parentLevel),
+      depB: packageEntry('depB', [{ ...advisory('depB', depBLevel, 'https://github.com/advisories/GHSA-5555-6666-7777'), source: 507 }], depBLevel),
+      parent: packageEntry('parent', ['depA', 'depB'], parentLevel),
+    })), /severity does not match/, `sibling masking ${parentLevel} -> ${depBLevel} must throw`)
+  }
+
+  // 4. Lower parent level not present in leaves (parent low -> leaf [moderate, high], or parent moderate -> leaf [low, high])
+  assert.throws(() => gate.classifyAuditReport(reportFor({
+    leaf: packageEntry('leaf', [
+      { ...advisory('leaf', 'moderate', 'https://github.com/advisories/GHSA-2222-3333-4444'), source: 508 },
+      { ...advisory('leaf', 'high', 'https://github.com/advisories/GHSA-5555-6666-7777'), source: 509 },
+    ], 'high'),
+    parent: packageEntry('parent', ['leaf'], 'low'),
+  })), /severity does not match/)
+  assert.throws(() => gate.classifyAuditReport(reportFor({
+    leaf: packageEntry('leaf', [
+      { ...advisory('leaf', 'low', 'https://github.com/advisories/GHSA-2222-3333-4444'), source: 510 },
+      { ...advisory('leaf', 'high', 'https://github.com/advisories/GHSA-5555-6666-7777'), source: 511 },
+    ], 'high'),
+    parent: packageEntry('parent', ['leaf'], 'moderate'),
+  })), /severity does not match/)
+
+  // 5. Inflated / stale parent severity (parent high -> dep [moderate], e.g. stale simulation without recalc)
+  assert.throws(() => gate.classifyAuditReport(reportFor({
+    glob: packageEntry('glob', [{ ...advisory('glob', 'moderate', 'https://github.com/advisories/GHSA-2222-3333-4444'), source: 512 }], 'moderate'),
+    archiver: packageEntry('archiver', ['glob'], 'moderate'),
+    exceljs: packageEntry('exceljs', ['archiver'], 'high'),
+  })), /severity does not match/)
+})
+
+test('lowered multi-advisory parents still enforce image-size patch attestation and fail closed on bad patch or extra advisories', () => {
+  const patchedMulti = reportFor({
+    'image-size': packageEntry('image-size', [
+      { ...advisory('image-size', 'moderate', 'https://github.com/advisories/GHSA-2222-3333-4444'), source: 601 },
+      { ...advisory('image-size', 'high', gate.ALLOWED_URLS[0]), source: 602 },
+      { ...advisory('image-size', 'high', gate.ALLOWED_URLS[1]), source: 603 },
+    ], 'high'),
+    pptxgenjs: packageEntry('pptxgenjs', ['image-size'], 'moderate'),
+  })
+  const okRun = invoke(patchedMulti)
+  assert.equal(okRun.result.ok, true)
+  assert.deepEqual(okRun.result.affectedPackages.sort(), ['image-size', 'pptxgenjs'])
+  assert.equal(okRun.commands.length, 2, 'must still run image-size --verify')
+  // Bad patch verification MUST still fail closed
+  assert.throws(() => invoke(patchedMulti, { patch: { ...patchEvidence(), verified: false } }), /not verified/)
+
+  // Extra unpatched high/critical alongside patched image-size MUST block pptxgenjs too
+  for (const extraLevel of ['high', 'critical']) {
+    const unpatched = reportFor({
+      'image-size': packageEntry('image-size', [
+        { ...advisory('image-size', 'moderate', 'https://github.com/advisories/GHSA-2222-3333-4444'), source: 601 },
+        { ...advisory('image-size', 'high', gate.ALLOWED_URLS[0]), source: 602 },
+        { ...advisory('image-size', extraLevel, 'https://github.com/advisories/GHSA-9999-8888-7777'), source: 604 },
+      ], extraLevel),
+      pptxgenjs: packageEntry('pptxgenjs', ['image-size'], 'moderate'),
+    })
+    const c = gate.classifyAuditReport(unpatched)
+    assert.ok(c.blocked.some((b: any) => b.package === 'pptxgenjs' && b.severity === extraLevel))
+    assert.throws(() => invoke(unpatched), /Unpatched high\/critical/)
+  }
+})
+
+test('lowered multi-advisory parents honor active bounded exceptions and block on expired, critical, wrong-package or unrecorded-copy cases', () => {
+  const multiZod = (level = 'high', nodes = ['node_modules/zod']) => reportFor({
+    zod: {
+      ...packageEntry('zod', [
+        { ...advisory('zod', 'moderate', 'https://github.com/advisories/GHSA-2222-3333-4444'), source: 701 },
+        { ...advisory('zod', level, ZOD_URL), source: 702 },
+      ], level),
+      nodes,
+    },
+    openai: packageEntry('openai', ['zod'], 'moderate'),
+    '@llamaindex/openai': packageEntry('@llamaindex/openai', ['openai'], 'moderate'),
+  })
+
+  // Active unexpired exception -> classified at effectiveSeverity=high, all 3 audited in excepted, 0 blocked
+  const activeRun = runWithExceptions(multiZod('high'), [zodException()], NOW)
+  assert.equal(activeRun.error, null)
+  assert.equal(activeRun.result.ok, true)
+  assert.deepEqual(activeRun.result.blocked, [])
+  assert.deepEqual(activeRun.result.excepted.map((e: any) => e.package).sort(), ['@llamaindex/openai', 'openai', 'zod'])
+
+  // Expired exception -> ALL 3 block (lowered parents cannot slip past expiry)
+  const expiredAt = Date.parse('2026-11-09T23:59:59.999Z') + 1
+  const expiredRun = runWithExceptions(multiZod('high'), [zodException()], expiredAt)
+  assert.match(String(expiredRun.error?.message), /Unpatched high\/critical/)
+  assert.deepEqual(
+    gate.classifyAuditReport(multiZod('high'), { exceptions: [zodException()], now: expiredAt }).blocked.map((b: any) => b.package).sort(),
+    ['@llamaindex/openai', 'openai', 'zod'],
+  )
+
+  // Critical advisory -> exception NEVER covers critical; all 3 block
+  assert.deepEqual(
+    gate.classifyAuditReport(multiZod('critical'), { exceptions: [zodException()], now: NOW }).blocked.map((b: any) => b.package).sort(),
+    ['@llamaindex/openai', 'openai', 'zod'],
+  )
+
+  // Unrecorded nested copy -> all 3 block
+  assert.deepEqual(
+    gate.classifyAuditReport(multiZod('high', ['node_modules/zod', 'node_modules/extra/node_modules/zod']), { exceptions: [zodException()], now: NOW }).blocked.map((b: any) => b.package).sort(),
+    ['@llamaindex/openai', 'openai', 'zod'],
+  )
+
+  // Exception wrongly scoped to openai instead of zod -> all 3 block
+  assert.deepEqual(
+    gate.classifyAuditReport(multiZod('high'), { exceptions: [zodException({ package: 'openai', nodes: ['node_modules/openai'] })], now: NOW }).blocked.map((b: any) => b.package).sort(),
+    ['@llamaindex/openai', 'openai', 'zod'],
+  )
+})
