@@ -289,12 +289,21 @@ import ResearchResultsWorkbench from "@/components/research/ResearchResultsWorkb
 import { agentTaskService, normalizeAgentTaskErrorMessage, reduceEvent, initialAgentState, type AgentTaskState } from "@/lib/agent-task-service"
 import { findRecoveredAgentAssistantIndex } from "@/lib/agent-task-message-recovery"
 import { pickLastArtifactId } from "@/lib/document-chat-request"
-import { parseDocumentJobPointer, DocumentSandboxClientError, documentEditReference, snapshotDocumentEditTargets } from "@/lib/document-sandbox-client"
+import { parseDocumentJobPointer, DocumentSandboxClientError, collectDocumentEditReferences, documentEditReference, snapshotDocumentEditTargets } from "@/lib/document-sandbox-client"
 import { historyDocumentAttachments, resolveDocumentSandboxAdmission } from "@/lib/document-sandbox-routing"
 import { useDocumentEditorChat } from "@/lib/use-document-editor-chat"
+import { resolveUpdatedWordPreviewTarget } from "@/lib/word-preview-transition"
 import { devLog } from "@/lib/dev-log"
 import { normalizeChatInput, shouldWarnUser } from "@/lib/chat-input-normalize"
-import { agentsHomeHref, conversationIdFromLocation } from "@/lib/agents-home-path"
+import {
+  agentsHomeHref,
+  conversationIdFromLocation,
+  isAgentsHomePath,
+  isPersistableConversationId,
+  markAgentsNewChatHistoryState,
+  resolveAgentsBaseRouteDecision,
+  syncAgentsConversationUrl,
+} from "@/lib/agents-home-path"
 import { safeUUID } from "@/lib/safe-uuid"
 import { resolveGptIconImageUrl } from "@/lib/gpt-icon-url"
 const VideoGenerationComponent = dynamic(
@@ -428,8 +437,14 @@ import { collectImageUploadFileIds } from "@/lib/chat/image-references"
 import { ChatAudioPlayer, ChatVideoPlayer } from "@/components/chat/media-preview-players"
 import {
   adoptUnboundComposerQueueItems,
+  appendPersistedComposerQueueItem,
+  composerQueueStorageKey,
   createPersistedComposerQueueItem,
+  createUnboundComposerQueueChatId,
+  isUnboundComposerQueueChatId,
+  pausePersistedComposerQueueItem,
   readPersistedComposerQueue,
+  removePersistedComposerQueueItem,
   writePersistedComposerQueue,
   projectQueuedComposerMessages,
   isComposerQueueChatPaused,
@@ -5302,7 +5317,7 @@ function ChatInterfaceContent() {
     addVideoMessage,
     addThesisMessage,
     selectedModel,
-    createNewChat,
+    createNewChat: createNewChatFromContext,
     clearCurrentChat,
     setSelectedModel,
     selectedEffort,
@@ -5330,6 +5345,35 @@ function ChatInterfaceContent() {
   // memoized MessageComponent ignores callback prop changes.
   const currentChatRef = React.useRef<any>(currentChat)
   currentChatRef.current = currentChat
+  const [unboundComposerChatId, setUnboundComposerChatId] = React.useState<string>(() => createUnboundComposerQueueChatId())
+  const unboundComposerChatIdRef = React.useRef<string>(unboundComposerChatId)
+  unboundComposerChatIdRef.current = unboundComposerChatId
+  const rotateUnboundComposerChatId = React.useCallback(() => {
+    const nextId = createUnboundComposerQueueChatId()
+    unboundComposerChatIdRef.current = nextId
+    setUnboundComposerChatId(nextId)
+    return nextId
+  }, [])
+  const adoptUnboundQueueForChatRef = React.useRef<((previousChatId: string | null | undefined, nextChatId: string | null | undefined) => boolean) | null>(null)
+  const createNewChat = React.useCallback<typeof createNewChatFromContext>(
+    (type, content, files, options) => {
+      const currentId = currentChatIdRef.current
+      const sourceUnboundChatId = isUnboundComposerQueueChatId(currentId)
+        ? (currentId ?? unboundComposerChatIdRef.current)
+        : null
+      const existingOnChatCreated = options?.onChatCreated
+      return createNewChatFromContext(type, content, files, {
+        ...options,
+        onChatCreated: (chatId: string) => {
+          if (sourceUnboundChatId) {
+            adoptUnboundQueueForChatRef.current?.(sourceUnboundChatId, chatId)
+          }
+          existingOnChatCreated?.(chatId)
+        },
+      })
+    },
+    [createNewChatFromContext],
+  )
   const selectedModelRef = React.useRef<string | undefined>(selectedModel)
   selectedModelRef.current = selectedModel
   const isCurrentChatStreaming = Boolean(currentChatId && activeStreamingChatIds.includes(currentChatId))
@@ -5476,23 +5520,37 @@ function ChatInterfaceContent() {
       !!value && value !== "__new__" && !value.startsWith("temp-chat-")
     if (isRealScope(previousScope)) {
       setInput(saved && saved.trim() ? saved : "")
+      inputRef.current = saved && saved.trim() ? saved : ""
       // Real chat → "__new__" (e.g. while the next chat loads): mark the
       // restored new-chat draft as untouched so the destination's own draft
       // replaces it instead of the new-chat text leaking into that chat.
       if (scope === "__new__" && saved && saved.trim()) restoredNewDraftRef.current = saved
       return
     }
-    if (previousScope === "__new__" && isRealScope(scope) && untouchedNewDraft) {
-      setInput(prev => {
-        if (prev === untouchedNewDraft) return saved && saved.trim() ? saved : ""
-        return prev.trim() || !(saved && saved.trim()) ? prev : saved
-      })
-      return
+    if (previousScope === "__new__" && isRealScope(scope)) {
+      const hasExistingHistory = (currentChat?.messages?.length ?? 0) > 0
+      const hasDestinationDraft = Boolean(saved && saved.trim())
+      if (untouchedNewDraft || hasDestinationDraft || hasExistingHistory) {
+        setInput(prev => {
+          const nextVal = hasDestinationDraft
+            ? saved!
+            : (untouchedNewDraft && prev === untouchedNewDraft) || hasExistingHistory
+              ? ""
+              : prev
+          inputRef.current = nextVal
+          return nextVal
+        })
+        return
+      }
     }
     if (saved && saved.trim()) {
       // Only an exact match with this value counts as "untouched" later.
       if (scope === "__new__") restoredNewDraftRef.current = saved
-      setInput(prev => (prev.trim() ? prev : saved))
+      setInput(prev => {
+        const nextVal = prev.trim() ? prev : saved
+        inputRef.current = nextVal
+        return nextVal
+      })
     }
   }, [currentChat?.id, chatDraft])
   const [isGeneratingImage, setIsGeneratingImage] = React.useState(false)
@@ -6311,9 +6369,53 @@ function ChatInterfaceContent() {
     }
   }, [syncActiveLocalJobs]);
 
-  const { start: startDocumentSandbox, stop: stopDocumentSandbox } = useDocumentEditorChat({
+  const syncOpenWordPreviewToDeliveredFiles = React.useCallback((chatId: string, files: unknown[]) => {
+    if (currentChatIdRef.current !== chatId || !Array.isArray(files) || !files.length) return;
+    let updatedFromDocumentPreview = false;
+    setDocumentPreviewUrl((prev) => {
+      if (!prev) return prev;
+      const next = resolveUpdatedWordPreviewTarget(prev, files);
+      if (next) {
+        updatedFromDocumentPreview = true;
+        return next;
+      }
+      return prev;
+    });
+    if (!updatedFromDocumentPreview) {
+      setSidePreviewAttachment((prevSide) => {
+        if (!prevSide || !prevSide.url) return prevSide;
+        const asPreviewTarget = {
+          url: prevSide.url,
+          downloadUrl: prevSide.url,
+          filename: prevSide.name,
+          ...(prevSide.id ? { fileId: String(prevSide.id) } : {}),
+          ...(prevSide.artifactId ? { artifactId: String(prevSide.artifactId) } : {}),
+          versionLabel: "Original",
+        };
+        const next = resolveUpdatedWordPreviewTarget(asPreviewTarget, files);
+        if (!next) return prevSide;
+        setDocumentPreviewUrl(next);
+        setSidePreviewSiblings([]);
+        return null;
+      });
+    }
+  }, []);
+
+  const {
+    start: startDocumentSandbox,
+    stop: stopDocumentSandbox,
+    isRecoveryChecking: isDocumentEditRecoveryChecking,
+  } = useDocumentEditorChat({
     currentChat, userId: user?.id || null, selectedModel, selectProvider, setCurrentChat, selectChat,
     markBusy: markLocalJobBusy, markIdle: markLocalJobIdle, notify: (message) => toast.error(message),
+    onDocumentDelivered: syncOpenWordPreviewToDeliveredFiles,
+    onRecoveryCompleted: (chatId) => {
+      if (currentChatIdRef.current !== chatId) return;
+      const messages = currentChatRef.current?.id === chatId ? (currentChatRef.current.messages || []) : [];
+      const lastAssistant = [...messages].reverse().find((m: any) => String(m?.role || "").toUpperCase() === "ASSISTANT");
+      const files = Array.isArray((lastAssistant as any)?.files) ? (lastAssistant as any).files : [];
+      if (files.length) syncOpenWordPreviewToDeliveredFiles(chatId, files);
+    },
   });
 
   // ─── Durable agent-task recovery ───────────────────────────────────
@@ -9361,6 +9463,9 @@ But first, you need to connect your Spotify account securely using the button be
   // only changes the query string is still seen.
   const consumedUrlChatIdRef = React.useRef<string | null>(null);
   const pendingUrlChatIdRef = React.useRef<string | null>(null);
+  const suppressSavedChatRestoreRef = React.useRef<boolean>(false);
+  const clearingToNewChatIdRef = React.useRef<string | null>(null);
+  const didInitialBaseRouteSyncRef = React.useRef<boolean>(false);
   React.useEffect(() => {
     if (chatCreationInitiated.current || typeof window === 'undefined') return;
     const urlChatId = conversationIdFromLocation(window.location.pathname, window.location.search);
@@ -9368,6 +9473,8 @@ But first, you need to connect your Spotify account securely using the button be
     // consumed one, so Back to /agentes/<same id> selects it again.
     if (!urlChatId) consumedUrlChatIdRef.current = null;
     if (!urlChatId || urlChatId === consumedUrlChatIdRef.current) return;
+    suppressSavedChatRestoreRef.current = false;
+    clearingToNewChatIdRef.current = null;
     consumedUrlChatIdRef.current = urlChatId;
     if (currentChat?.id !== urlChatId) {
       pendingUrlChatIdRef.current = urlChatId;
@@ -9375,21 +9482,153 @@ But first, you need to connect your Spotify account securely using the button be
     }
   });
 
-  // Fallback: no chat open and no URL chat loading → reopen the last chat.
+  // Fallback & explicit new-chat guard on base `/agentes`:
+  // - Remount onto an explicit new-chat `/agentes` history entry (e.g. Forward
+  //   from `/agentes/<id>` back to `/agentes`) clears any stale `currentChat`
+  //   carried in ChatProvider instead of bouncing back to the previous chat.
+  // - Cold direct visit to `/agentes` with no open chat and no new-chat history
+  //   marker still reopens `localStorage.currentChatId`.
   React.useEffect(() => {
     if (chatCreationInitiated.current) return;
+    const isInitialMount = !didInitialBaseRouteSyncRef.current;
+    if (typeof window !== 'undefined') {
+      const urlId = conversationIdFromLocation(window.location.pathname, window.location.search);
+      if (!urlId && isAgentsHomePath(window.location.pathname)) {
+        const isNewChatPending = (isSending && sendingChatId === null)
+          || sendInFlightChatsRef.current.has('__new__');
+        let savedChatId: string | null = null;
+        try { savedChatId = localStorage.getItem('currentChatId'); } catch { /* storage blocked */ }
+        const decision = resolveAgentsBaseRouteDecision({
+          pathname: window.location.pathname,
+          search: window.location.search,
+          historyState: window.history.state,
+          openChatId: currentChat?.id ?? null,
+          savedChatId,
+          pendingUrlChatId: pendingUrlChatIdRef.current,
+          chatCreationInitiated: chatCreationInitiated.current,
+          isNewChatPending,
+          isInitialMount,
+          suppressSavedRestore: suppressSavedChatRestoreRef.current,
+        });
+        didInitialBaseRouteSyncRef.current = true;
+        if (decision === 'clear_to_new') {
+          suppressSavedChatRestoreRef.current = true;
+          consumedUrlChatIdRef.current = null;
+          pendingUrlChatIdRef.current = null;
+          prevSyncedChatIdRef.current = null;
+          try { localStorage.removeItem('currentChatId'); } catch { /* storage blocked */ }
+          markAgentsNewChatHistoryState();
+          if (currentChat?.id) {
+            clearingToNewChatIdRef.current = currentChat.id;
+            setCurrentChat(null);
+          }
+          return;
+        }
+        if (decision === 'restore_saved' && savedChatId) {
+          selectChat(savedChatId);
+          return;
+        }
+        if (decision === 'noop') {
+          if (!currentChat?.id && !isNewChatPending && !pendingUrlChatIdRef.current) {
+            markAgentsNewChatHistoryState();
+          }
+          return;
+        }
+      }
+    }
+    didInitialBaseRouteSyncRef.current = true;
     if (currentChat?.id) {
-      // A chat is open (the URL one or one the user picked): nothing pending.
-      pendingUrlChatIdRef.current = null;
+      // Clear pending URL load only once the requested URL chat has actually loaded
+      // (or when no specific URL chat is being waited on).
+      if (!pendingUrlChatIdRef.current || pendingUrlChatIdRef.current === currentChat.id) {
+        pendingUrlChatIdRef.current = null;
+      }
       return;
     }
     // A URL chat is still loading: don't race it with the saved one.
-    if (pendingUrlChatIdRef.current) return;
+    if (pendingUrlChatIdRef.current || suppressSavedChatRestoreRef.current) return;
 
     let savedChatId: string | null = null;
     try { savedChatId = localStorage.getItem('currentChatId'); } catch { /* storage blocked */ }
     if (savedChatId) selectChat(savedChatId);
-  }, [currentChat?.id, selectChat]);
+  }, [currentChat?.id, isSending, sendingChatId, selectChat, setCurrentChat]);
+
+  // Chat → URL sync: keep `/agentes/<id>` aligned with the active conversation
+  // across sidebar switches, search picks, forwards, and newly created chats so
+  // reloading the tab reopens the active conversation instead of a stale URL id.
+  const prevSyncedChatIdRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const openId = currentChat?.id || null;
+    if (!openId) {
+      clearingToNewChatIdRef.current = null;
+    }
+    if (pendingUrlChatIdRef.current) {
+      if (openId === pendingUrlChatIdRef.current) {
+        pendingUrlChatIdRef.current = null;
+      } else {
+        return;
+      }
+    }
+    if (isPersistableConversationId(openId)) {
+      const urlId = conversationIdFromLocation(window.location.pathname, window.location.search);
+      // Never bounce an explicit new-chat `/agentes` entry back to the stale
+      // conversation currently being cleared on mount or popstate.
+      if (!urlId && clearingToNewChatIdRef.current && clearingToNewChatIdRef.current === openId) {
+        return;
+      }
+      clearingToNewChatIdRef.current = null;
+      suppressSavedChatRestoreRef.current = false;
+      if (urlId !== openId) {
+        syncAgentsConversationUrl(openId, { replace: !urlId });
+      }
+      consumedUrlChatIdRef.current = openId;
+      prevSyncedChatIdRef.current = openId;
+    } else if (!openId && prevSyncedChatIdRef.current) {
+      const urlId = conversationIdFromLocation(window.location.pathname, window.location.search);
+      if (urlId && urlId === prevSyncedChatIdRef.current) {
+        syncAgentsConversationUrl(null, { replace: true });
+        consumedUrlChatIdRef.current = null;
+      }
+      prevSyncedChatIdRef.current = null;
+    }
+  }, [currentChat?.id]);
+
+  // Browser Back / Forward on `/agentes` and `/agentes/<id>` restores the
+  // exact conversation or empty new-chat canvas for the popped URL.
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      if (!isAgentsHomePath(window.location.pathname)) return;
+      const nextUrlId = conversationIdFromLocation(window.location.pathname, window.location.search);
+      if (!nextUrlId) {
+        const isNewChatPending = chatCreationInitiated.current
+          || sendInFlightChatsRef.current.has('__new__')
+          || Boolean(currentChatIdRef.current && currentChatIdRef.current.startsWith('temp-chat-'));
+        if (isNewChatPending) return;
+        consumedUrlChatIdRef.current = null;
+        pendingUrlChatIdRef.current = null;
+        prevSyncedChatIdRef.current = null;
+        suppressSavedChatRestoreRef.current = true;
+        try { localStorage.removeItem('currentChatId'); } catch { /* storage blocked */ }
+        markAgentsNewChatHistoryState();
+        if (currentChatIdRef.current !== null) {
+          clearingToNewChatIdRef.current = currentChatIdRef.current;
+          setCurrentChat(null);
+        }
+        return;
+      }
+      suppressSavedChatRestoreRef.current = false;
+      clearingToNewChatIdRef.current = null;
+      consumedUrlChatIdRef.current = nextUrlId;
+      if (currentChatIdRef.current !== nextUrlId) {
+        pendingUrlChatIdRef.current = nextUrlId;
+        selectChat(nextUrlId);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [selectChat, setCurrentChat]);
 
   // Note: Legacy shared chat handling has been removed.
   // Shared content is now handled exclusively by the /share pages which
@@ -10282,16 +10521,21 @@ But first, you need to connect your Spotify account securely using the button be
   // this state just drives the visible "N en cola" chip.
   const [queuedCount, setQueuedCount] = React.useState(0);
   const [queueHydrationVersion, setQueueHydrationVersion] = React.useState(0);
+  const activeQueueChatId = currentChat?.id ?? unboundComposerChatId;
+  const getActiveQueueChatId = React.useCallback(
+    () => currentChatIdRef.current ?? unboundComposerChatIdRef.current,
+    [],
+  );
   const queuedDisplayMessages = React.useMemo(() => projectQueuedComposerMessages({
     items: pendingMsgQueueRef.current,
     ownerId: queueOwnerId,
-    chatId: currentChat?.id ?? null,
+    chatId: activeQueueChatId,
     messages: currentChat?.messages ?? EMPTY_CHAT_MESSAGES,
-  }), [queueHydrationVersion, queuedCount, currentChat?.messages, currentChat?.id, queueOwnerId]);
+  }), [queueHydrationVersion, queuedCount, currentChat?.messages, activeQueueChatId, queueOwnerId]);
   const syncQueuedCount = React.useCallback((chatId?: string | null) => {
-    const cid = chatId ?? currentChatIdRef.current ?? null;
+    const cid = chatId ?? getActiveQueueChatId();
     setQueuedCount(pendingMsgQueueRef.current.filter((q) => q.chatId === cid).length);
-  }, []);
+  }, [getActiveQueueChatId]);
 
   const persistComposerQueue = React.useCallback(() => {
     if (!queueOwnerId) return false;
@@ -10299,31 +10543,67 @@ But first, you need to connect your Spotify account securely using the button be
   }, [queueOwnerId]);
 
   const pauseQueuedMessage = React.useCallback((id: string) => {
-    const entry = pendingMsgQueueRef.current.find(item => item.id === id);
-    if (!entry) return;
-    entry.paused = true;
-    persistComposerQueue();
+    const result = pausePersistedComposerQueueItem(queueOwnerId, id, pendingMsgQueueRef.current);
+    pendingMsgQueueRef.current = result.items;
+    syncQueuedCount(getActiveQueueChatId());
     setQueueHydrationVersion(version => version + 1);
-  }, [persistComposerQueue]);
+  }, [getActiveQueueChatId, queueOwnerId, syncQueuedCount]);
+
+  const adoptUnboundQueueForChat = React.useCallback((
+    previousChatId: string | null | undefined,
+    nextChatId: string | null | undefined,
+  ) => {
+    const realId = typeof nextChatId === "string" ? nextChatId.trim() : "";
+    const prevId = typeof previousChatId === "string" ? previousChatId.trim() || null : null;
+    if (!realId || isUnboundComposerQueueChatId(realId) || !isUnboundComposerQueueChatId(prevId)) {
+      return false;
+    }
+    const stored = queueOwnerId ? readPersistedComposerQueue(queueOwnerId) : [];
+    const seenIds = new Set(stored.map((entry) => entry.id));
+    const base = [...stored];
+    for (const entry of pendingMsgQueueRef.current) {
+      const entryKey = typeof entry.chatId === "string" ? entry.chatId.trim() || null : null;
+      if ((!queueOwnerId || entryKey === prevId) && !seenIds.has(entry.id)) {
+        base.push(entry);
+        seenIds.add(entry.id);
+      }
+    }
+    const adopted = adoptUnboundComposerQueueItems(base, realId, prevId);
+    if (!adopted.changed) return false;
+    pendingMsgQueueRef.current = adopted.items;
+    persistComposerQueue();
+    syncQueuedCount(currentChatIdRef.current ?? realId);
+    setQueueHydrationVersion((version) => version + 1);
+    return true;
+  }, [persistComposerQueue, queueOwnerId, syncQueuedCount]);
+  adoptUnboundQueueForChatRef.current = adoptUnboundQueueForChat;
 
   const prevComposerChatIdRef = React.useRef<string | null>(currentChat?.id ?? null);
   React.useEffect(() => {
     const previousChatId = prevComposerChatIdRef.current;
     const nextChatId = currentChat?.id ?? null;
     prevComposerChatIdRef.current = nextChatId;
-    if (!nextChatId || String(nextChatId).startsWith("temp-chat-")) return;
-    const fromNewChat = previousChatId == null || String(previousChatId).startsWith("temp-chat-");
-    if (!fromNewChat) return;
-    const adopted = adoptUnboundComposerQueueItems(
-      pendingMsgQueueRef.current,
-      nextChatId,
-      previousChatId,
-    );
-    if (!adopted.changed) return;
-    pendingMsgQueueRef.current = adopted.items;
-    persistComposerQueue();
-    syncQueuedCount(nextChatId);
-  }, [currentChat?.id, persistComposerQueue, syncQueuedCount]);
+    // Entering a brand-new conversation after any other chat rotates to a fresh
+    // unbound draft queue ID so independent new chats stay strictly isolated.
+    // Navigation/reload onto an existing chat never hijacks unresolved rows.
+    if (previousChatId != null && nextChatId == null) {
+      rotateUnboundComposerChatId();
+    }
+  }, [currentChat?.id, rotateUnboundComposerChatId]);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined" || !queueOwnerId) return;
+    const targetKey = composerQueueStorageKey(queueOwnerId);
+    if (!targetKey) return;
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== targetKey) return;
+      pendingMsgQueueRef.current = readPersistedComposerQueue(queueOwnerId);
+      syncQueuedCount(getActiveQueueChatId());
+      setQueueHydrationVersion((version) => version + 1);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [getActiveQueueChatId, queueOwnerId, syncQueuedCount]);
 
   // Hydrate tasks that the user explicitly queued while another turn was
   // running. Unlike a plain ref, this survives refreshes and browser restarts.
@@ -10332,7 +10612,7 @@ But first, you need to connect your Spotify account securely using the button be
       pendingMsgQueueRef.current = [];
       queueDrainClaimsRef.current.clear();
       hydratedQueueOwnerRef.current = "";
-      syncQueuedCount(currentChatIdRef.current);
+      syncQueuedCount(getActiveQueueChatId());
       setQueueHydrationVersion((version) => version + 1);
       return;
     }
@@ -10348,25 +10628,29 @@ But first, you need to connect your Spotify account securely using the button be
     pendingMsgQueueRef.current = Array.from(byId.values());
     hydratedQueueOwnerRef.current = queueOwnerId;
     persistComposerQueue();
-    syncQueuedCount(currentChatIdRef.current);
+    syncQueuedCount(getActiveQueueChatId());
     // Refs do not trigger effects. This version makes the drain effect observe
     // a queue restored from localStorage even if every busy flag stayed idle.
     setQueueHydrationVersion((version) => version + 1);
-  }, [persistComposerQueue, queueOwnerId, syncQueuedCount]);
+  }, [getActiveQueueChatId, persistComposerQueue, queueOwnerId, syncQueuedCount]);
 
   React.useEffect(() => {
-    syncQueuedCount(currentChat?.id ?? null);
-  }, [currentChat?.id, syncQueuedCount]);
+    syncQueuedCount(activeQueueChatId);
+  }, [activeQueueChatId, syncQueuedCount]);
 
   const restoreLastQueuedMessage = React.useCallback(() => {
-    const chatId = currentChatIdRef.current ?? null;
+    const chatId = getActiveQueueChatId();
     const index = pendingMsgQueueRef.current
       .map((item) => item.chatId === chatId && !queueDrainClaimsRef.current.has(item.id))
       .lastIndexOf(true);
     if (index < 0) return;
     const [item] = pendingMsgQueueRef.current.splice(index, 1);
     if (!item) return;
-    persistComposerQueue();
+    pendingMsgQueueRef.current = removePersistedComposerQueueItem(
+      queueOwnerId,
+      item.id,
+      pendingMsgQueueRef.current,
+    ).items;
     syncQueuedCount(chatId);
     setQueueHydrationVersion((version) => version + 1);
     // Merge with what the user is composing right now instead of overwriting
@@ -10388,20 +10672,26 @@ But first, you need to connect your Spotify account securely using the button be
     uploadedFilesRef.current = mergedFiles;
     setUploadedFiles(mergedFiles);
     window.setTimeout(() => textareaRef.current?.focus(), 0);
-  }, [chatDraft, persistComposerQueue, setUploadedFiles, syncQueuedCount]);
+  }, [chatDraft, getActiveQueueChatId, queueOwnerId, setUploadedFiles, syncQueuedCount]);
 
   const removeLastQueuedMessage = React.useCallback(() => {
-    const chatId = currentChatIdRef.current ?? null;
+    const chatId = getActiveQueueChatId();
     const index = pendingMsgQueueRef.current
       .map((item) => item.chatId === chatId && !queueDrainClaimsRef.current.has(item.id))
       .lastIndexOf(true);
     if (index < 0) return;
-    pendingMsgQueueRef.current.splice(index, 1);
-    persistComposerQueue();
+    const [removed] = pendingMsgQueueRef.current.splice(index, 1);
+    if (removed) {
+      pendingMsgQueueRef.current = removePersistedComposerQueueItem(
+        queueOwnerId,
+        removed.id,
+        pendingMsgQueueRef.current,
+      ).items;
+    }
     syncQueuedCount(chatId);
     setQueueHydrationVersion((version) => version + 1);
     toast.success("Tarea quitada de la cola");
-  }, [persistComposerQueue, syncQueuedCount]);
+  }, [getActiveQueueChatId, queueOwnerId, syncQueuedCount]);
 
   // ────────────────────────────────────────────────────────────
   // Sidebar auto-collapse — when the user turns on any composer tool
@@ -10645,6 +10935,9 @@ But first, you need to connect your Spotify account securely using the button be
         if (!isStream) {
           const researchModel = clampDeepSeekModel(currentChatRef.current?.model || selectedModelRef.current)
           if (!researchModel) throw new Error("Selecciona un modelo antes de iniciar la investigación")
+          const researchSourceUnboundId = isUnboundComposerQueueChatId(currentChatRef.current?.id)
+            ? (currentChatRef.current?.id ?? unboundComposerChatIdRef.current)
+            : null;
           const researchChat = await ensureResearchCommandChat({
             currentChat: currentChatRef.current,
             query,
@@ -10652,6 +10945,9 @@ But first, you need to connect your Spotify account securely using the button be
             createChat: (data) => apiClient.createChat(data),
             addMessage: (chatId, data) => apiClient.addMessage(chatId, data),
           })
+          if (researchSourceUnboundId && researchChat?.id) {
+            adoptUnboundQueueForChat(researchSourceUnboundId, researchChat.id)
+          }
           await selectChat(researchChat.id)
           // /research → one-shot POST over 16 sources; ask for a rich set and
           // free OA PDFs (Unpaywall, gated on SIRAGPT_RESEARCH_EMAIL server-side).
@@ -10796,10 +11092,14 @@ But first, you need to connect your Spotify account securely using the button be
     // blocks sending here. The per-message idempotency key below handles retry
     // safety once the send payload has been built.
     const sendLatchKey = currentChat?.id ?? '__new__';
+    const sourceUnboundChatId = isUnboundComposerQueueChatId(currentChat?.id)
+      ? (currentChat?.id ?? unboundComposerChatIdRef.current)
+      : null;
     const isBusy = isCurrentChatStreaming
       || isCurrentChatLocalJobBusy
       || isUploading
-      || sendInFlightChatsRef.current.has(sendLatchKey);
+      || sendInFlightChatsRef.current.has(sendLatchKey)
+      || (sourceUnboundChatId ? sendInFlightChatsRef.current.has(sourceUnboundChatId) : false);
 
     // ── Slash-command intercept ────────────────────────────────────────
     // Slash commands use their dedicated backend routes. `/research` owns its
@@ -10972,20 +11272,42 @@ But first, you need to connect your Spotify account securely using the button be
         inFlightSendKeysRef.current.delete(sendKey);
         return;
       }
+      const sandboxFromComposer = composerFiles.length > 0
+        && sandboxDecision.attachments.length > 0
+        && sandboxDecision.attachments.every((item) => composerFiles.includes(item));
+      let queuedDocEditTarget: PersistedComposerQueueItem["documentEditTarget"];
+      if (sandboxDecision.route === "edit") {
+        try {
+          queuedDocEditTarget = {
+            fileIds: collectDocumentEditReferences(sandboxDecision.attachments),
+            followLatest: !sandboxFromComposer,
+            attachmentIds: sandboxFromComposer ? collectDocumentEditReferences(composerFiles) : [],
+          };
+        } catch {
+          queuedDocEditTarget = undefined;
+        }
+      }
+      const targetQueueChatId = currentChat?.id ?? unboundComposerChatIdRef.current;
       const queuedItem = createPersistedComposerQueueItem({
         id: `queued-${safeUUID()}`,
         ownerId: queueOwnerId || "__session__",
-        chatId: currentChat?.id ?? null,
+        chatId: targetQueueChatId,
         msg,
-        files: composerFiles.length ? composerFiles : snapshotDocumentEditTargets(sandboxDecision.attachments),
+        files: composerFiles.length ? composerFiles : (queuedDocEditTarget ? [] : snapshotDocumentEditTargets(sandboxDecision.attachments)),
         idempotencyKey,
+        ...(queuedDocEditTarget ? { documentEditTarget: queuedDocEditTarget } : {}),
       });
-      pendingMsgQueueRef.current.push(queuedItem);
-      if (!persistComposerQueue()) {
+      const appended = appendPersistedComposerQueueItem(
+        queueOwnerId,
+        queuedItem,
+        pendingMsgQueueRef.current,
+      );
+      pendingMsgQueueRef.current = appended.items;
+      if (!appended.persisted) {
         toast.warning("Mensaje recibido en esta pestaña. Mantén la página abierta hasta que se envíe.");
       }
       setQueueHydrationVersion((version) => version + 1);
-      syncQueuedCount(currentChat?.id ?? null);
+      syncQueuedCount(targetQueueChatId);
       if (!queuedSend) { inputRef.current = ""; setInput(""); }
       if (!queuedSend) chatDraft.clear();
       if (!queuedSend) uploadedFilesRef.current = [];
@@ -11030,7 +11352,8 @@ But first, you need to connect your Spotify account securely using the button be
       }
     }
 
-    if (sandboxDecision.route === "edit" || sandboxDecision.route === "clarify") {
+    const queuedDocTarget = queuedSend?.documentEditTarget;
+    if (sandboxDecision.route === "edit" || sandboxDecision.route === "clarify" || queuedDocTarget) {
       if (!queuedSend) { inputRef.current = ""; setInput(""); }
       setSelectedMentionIds([]);
       setMentionMenuOpen(false);
@@ -11042,18 +11365,55 @@ But first, you need to connect your Spotify account securely using the button be
       if (!queuedSend) attachmentHashesRef.current.clear();
       const documentPreflight = new AbortController();
       let documentChatId = currentChat?.id || null;
+      let createdDocumentChatId: string | null = null;
       intentAbortControllerRef.current = documentPreflight;
       sendInFlightChatsRef.current.add(sendLatchKey);
+      if (sourceUnboundChatId) sendInFlightChatsRef.current.add(sourceUnboundChatId);
       setSendingChatId(currentChat?.id || null);
       setIsSending(true);
       try {
-        if (sandboxDecision.route === "clarify") throw new DocumentSandboxClientError("E_EDIT_AMBIGUOUS");
-        if (await startDocumentSandbox(msg, sandboxDecision.attachments, idempotencyKey, documentPreflight.signal, (chatId) => {
+        if (!queuedDocTarget && sandboxDecision.route === "clarify") throw new DocumentSandboxClientError("E_EDIT_AMBIGUOUS");
+        const targetAttachments = queuedDocTarget
+          ? queuedDocTarget.fileIds.map((id) => ({ id }))
+          : sandboxDecision.attachments;
+        const sandboxFromComposer = composerFiles.length > 0
+          && sandboxDecision.attachments.length > 0
+          && sandboxDecision.attachments.every((item) => composerFiles.includes(item));
+        const sandboxFromHistory = !sandboxFromComposer && sandboxDecision.attachments.length === 0;
+        const editOptions = queuedDocTarget
+          ? {
+              followLatest: queuedDocTarget.followLatest,
+              attachmentIds: queuedDocTarget.attachmentIds,
+              userFiles: composerFiles,
+              fromQueue: Boolean(queuedSend),
+            }
+          : {
+              followLatest: sandboxFromHistory,
+              attachmentIds: sandboxFromComposer ? collectDocumentEditReferences(composerFiles) : [],
+              userFiles: sandboxFromComposer ? composerFiles : [],
+              fromQueue: Boolean(queuedSend),
+            };
+        if (await startDocumentSandbox(msg, targetAttachments, idempotencyKey, documentPreflight.signal, (chatId) => {
           documentChatId = chatId;
+          createdDocumentChatId = chatId;
+          sendInFlightChatsRef.current.add(chatId);
+          if (sourceUnboundChatId) adoptUnboundQueueForChat(sourceUnboundChatId, chatId);
           if (intentAbortControllerRef.current === documentPreflight) setSendingChatId(chatId);
-        })) markQueuedSendSucceeded();
+        }, editOptions)) markQueuedSendSucceeded();
       } catch (error) {
-        if (!documentPreflight.signal.aborted) {
+        const busyConflict = Boolean(
+          queuedSend
+          && (
+            (error as any)?.code === "DOCUMENT_EDIT_BUSY"
+            || (error as any)?.errorData?.error === "DOCUMENT_EDIT_BUSY"
+            || (error as any)?.errorData?.code === "DOCUMENT_EDIT_BUSY"
+          ),
+        );
+        if (busyConflict && queuedSend) {
+          // Server still owns an active edit for this chat; keep the queued turn
+          // unpaused so it drains automatically once recovery observes completion.
+          queuedSendSucceededRef.current.delete(queuedSend.id);
+        } else if (!documentPreflight.signal.aborted) {
           toast.error(error instanceof Error && error.message ? error.message : "No se pudo iniciar la edición del documento. El original no se modificó.");
         }
         if (!queuedSend && (currentChatIdRef.current || '__new__') === (documentChatId || '__new__')) {
@@ -11064,6 +11424,8 @@ But first, you need to connect your Spotify account securely using the button be
       } finally {
         inFlightSendKeysRef.current.delete(sendKey);
         sendInFlightChatsRef.current.delete(sendLatchKey);
+        if (sourceUnboundChatId) sendInFlightChatsRef.current.delete(sourceUnboundChatId);
+        if (createdDocumentChatId) sendInFlightChatsRef.current.delete(createdDocumentChatId);
         if (intentAbortControllerRef.current === documentPreflight) {
           intentAbortControllerRef.current = null;
           setIsSending(false);
@@ -11190,7 +11552,7 @@ But first, you need to connect your Spotify account securely using the button be
 
     let isNewChat = !currentChat;
     let chatToUpdate = currentChat;
-    let duumychatId = `temp-chat-${Date.now()}`
+    let duumychatId = sourceUnboundChatId || createUnboundComposerQueueChatId();
 
     // Handle Word Connector - generate content directly to editor
     if (isWordConnectorActive) {
@@ -11506,8 +11868,10 @@ But first, you need to connect your Spotify account securely using the button be
     if (!hasMediaGenerator && (documentSandboxRoute === "edit" || documentSandboxRoute === "clarify")) {
       const documentPreflight = new AbortController();
       let documentChatId = currentChat?.id || null;
+      let createdDocumentChatId: string | null = null;
       intentAbortControllerRef.current = documentPreflight;
       sendInFlightChatsRef.current.add(sendLatchKey);
+      if (sourceUnboundChatId) sendInFlightChatsRef.current.add(sourceUnboundChatId);
       setSendingChatId(currentChat?.id || null);
       setIsSending(true);
       try {
@@ -11516,6 +11880,9 @@ But first, you need to connect your Spotify account securely using the button be
         if (documentSandboxRoute === "clarify") throw new DocumentSandboxClientError("E_EDIT_AMBIGUOUS");
         if (await startDocumentSandbox(msg, filesToSend, idempotencyKey, documentPreflight.signal, (chatId) => {
           documentChatId = chatId;
+          createdDocumentChatId = chatId;
+          sendInFlightChatsRef.current.add(chatId);
+          if (sourceUnboundChatId) adoptUnboundQueueForChat(sourceUnboundChatId, chatId);
           if (intentAbortControllerRef.current === documentPreflight) setSendingChatId(chatId);
         })) markQueuedSendSucceeded();
       } catch (error) {
@@ -11531,6 +11898,8 @@ But first, you need to connect your Spotify account securely using the button be
       } finally {
         inFlightSendKeysRef.current.delete(sendKey);
         sendInFlightChatsRef.current.delete(sendLatchKey);
+        if (sourceUnboundChatId) sendInFlightChatsRef.current.delete(sourceUnboundChatId);
+        if (createdDocumentChatId) sendInFlightChatsRef.current.delete(createdDocumentChatId);
         if (intentAbortControllerRef.current === documentPreflight) {
           intentAbortControllerRef.current = null;
           setIsSending(false);
@@ -11580,6 +11949,8 @@ But first, you need to connect your Spotify account securely using the button be
 
     if (sendInFlightChatsRef.current.has(sendLatchKey)) return;
     sendInFlightChatsRef.current.add(sendLatchKey);
+    if (isNewChat) sendInFlightChatsRef.current.add(duumychatId);
+    let createdRealChatId: string | null = null;
 
     // Optimistically add the user message to the UI immediately.
     const userMessage = {
@@ -11871,6 +12242,11 @@ But first, you need to connect your Spotify account securely using the button be
             ...skillSettings,
             idempotencyKey,
             pinnedAppIds: pins,
+            onChatCreated: (chatId) => {
+              createdRealChatId = chatId;
+              sendInFlightChatsRef.current.add(chatId);
+              if (duumychatId) adoptUnboundQueueForChat(duumychatId, chatId);
+            },
           });
         } else {
           deliverySucceeded = await addMessage(msg, filesToSend, chatToUpdate, true, pipelineIntent, {
@@ -12078,6 +12454,8 @@ But first, you need to connect your Spotify account securely using the button be
       setSendingChatId(null);
       intentAbortControllerRef.current = null;
       sendInFlightChatsRef.current.delete(sendLatchKey);
+      if (isNewChat) sendInFlightChatsRef.current.delete(duumychatId);
+      if (createdRealChatId) sendInFlightChatsRef.current.delete(createdRealChatId);
       inFlightSendKeysRef.current.delete(sendKey);
     }
   }
@@ -12799,13 +13177,13 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     queuedComposerSendRef.current = createPersistedComposerQueueItem({
       id: `decision-${Date.now()}`,
       ownerId: queueOwnerId || "decision",
-      chatId: currentChat?.id ?? null,
+      chatId: getActiveQueueChatId(),
       msg: reply,
       files: [],
       idempotencyKey: `decision-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     })
     void handleSendRef.current()
-  }, [currentChat?.id, queueOwnerId])
+  }, [getActiveQueueChatId, queueOwnerId])
 
   // Drain queued messages when a chat's pipeline goes idle.
   // Foreground: current chat idle → restore composer + handleSend.
@@ -12815,9 +13193,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     if (pendingMsgQueueRef.current.length === 0) return;
     const queueDrainClaims = queueDrainClaimsRef.current;
 
-    const queueChatId = currentChat?.id ?? null;
-    const currentBusy = isCurrentChatStreaming || isCurrentChatLocalJobBusy || isUploading
-      || sendInFlightChatsRef.current.has(queueChatId || '__new__');
+    const queueChatId = activeQueueChatId;
+    const currentBusy = isCurrentChatStreaming || isCurrentChatLocalJobBusy || isDocumentEditRecoveryChecking || isUploading
+      || sendInFlightChatsRef.current.has(currentChat?.id ?? '__new__')
+      || sendInFlightChatsRef.current.has(queueChatId);
 
     // 1) Prefer draining the chat the user is looking at (composer path).
     if (!currentBusy && !isComposerQueueChatPaused(pendingMsgQueueRef.current, queueChatId)) {
@@ -12832,7 +13211,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         const t = setTimeout(async () => {
           started = true;
           const claimed = pendingMsgQueueRef.current.find((item) => item.id === next.id);
-          if (!claimed) {
+          if (!claimed || getActiveQueueChatId() !== claimed.chatId) {
             queueDrainClaims.delete(next.id);
             return;
           }
@@ -12843,8 +13222,12 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
               const completedIndex = pendingMsgQueueRef.current.findIndex((item) => item.id === claimed.id);
               if (completedIndex >= 0) {
                 pendingMsgQueueRef.current.splice(completedIndex, 1);
-                persistComposerQueue();
-                syncQueuedCount(queueChatId);
+                pendingMsgQueueRef.current = removePersistedComposerQueueItem(
+                  queueOwnerId,
+                  claimed.id,
+                  pendingMsgQueueRef.current,
+                ).items;
+                syncQueuedCount(getActiveQueueChatId());
               }
             } else if (queuedSendSucceededRef.current.get(claimed.id) === false) {
               pauseQueuedMessage(claimed.id);
@@ -12873,6 +13256,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     const seenQueueChats = new Set<string>();
     const bgIndex = pendingMsgQueueRef.current.findIndex((item) => {
       if (!item.chatId) return false;
+      if (isUnboundComposerQueueChatId(item.chatId)) return false;
       if (seenQueueChats.has(item.chatId)) return false;
       seenQueueChats.add(item.chatId);
       if (isComposerQueueChatPaused(pendingMsgQueueRef.current, item.chatId)) return false;
@@ -12880,8 +13264,11 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       if (queueDrainClaims.has(item.id)) return false;
       if (activeStreamingChatIds.includes(item.chatId)) return false;
       if (activeLocalJobChatIdsRef.current.has(item.chatId)) return false;
+      if (!item.msg?.trim()) return false;
+      if (!(chats || []).some((c: any) => c?.id === item.chatId)) return false;
       // Original-file editing needs the canonical admission path. Keep these
       // queued turns until their chat is opened; never bypass it via addMessage.
+      if (item.documentEditTarget) return false;
       if (resolveDocumentSandboxAdmission(item.msg, { attachments: item.files || [] }).route) return false;
       // Media follow-ups need the opened chat's full attachment history and
       // durable agent-task path, not the background inline generate shortcut.
@@ -12923,8 +13310,12 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         const completedIndex = pendingMsgQueueRef.current.findIndex((item) => item.id === bgNext.id);
         if (completedIndex >= 0) {
           pendingMsgQueueRef.current.splice(completedIndex, 1);
-          persistComposerQueue();
-          syncQueuedCount(queueChatId);
+          pendingMsgQueueRef.current = removePersistedComposerQueueItem(
+            queueOwnerId,
+            bgNext.id,
+            pendingMsgQueueRef.current,
+          ).items;
+          syncQueuedCount(getActiveQueueChatId());
         }
       } catch (error) {
         pauseQueuedMessage(bgNext.id);
@@ -12939,17 +13330,21 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       if (!started) queueDrainClaims.delete(bgNext.id);
     };
   }, [
+    activeQueueChatId,
     currentChat,
     currentChat?.id,
     chats,
+    getActiveQueueChatId,
     isCurrentChatStreaming,
     isCurrentChatLocalJobBusy,
+    isDocumentEditRecoveryChecking,
     isUploading,
     activeStreamingChatIds,
     activeLocalJobChatIds,
     addMessage,
     persistComposerQueue,
     pauseQueuedMessage,
+    queueOwnerId,
     setUploadedFiles,
     syncQueuedCount,
     queueHydrationVersion,
@@ -12979,7 +13374,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     ) {
       // ↑ con el compositor vacío: recupera el último mensaje en cola o, si
       // no hay cola, el último mensaje enviado para editarlo y reenviarlo.
-      const chatId = currentChatIdRef.current ?? null
+      const chatId = getActiveQueueChatId()
       const hasQueued = pendingMsgQueueRef.current.some(
         (q) => q.chatId === chatId && !queueDrainClaimsRef.current.has(q.id),
       )
@@ -13083,7 +13478,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   // `clearCurrentChat`, or a fresh chat created without a seed
   // assistant turn). The previous logic only checked `!currentChat`,
   // which left cleared chats stuck on a blank ScrollArea.
-  const hasRenderableMessages = (currentChat?.messages?.length || 0) > 0
+  const hasRenderableMessages = (currentChat?.messages?.length || 0) > 0 || queuedDisplayMessages.length > 0
   const isInitial =
     !isWordConnectorActive &&
     !isExcelConnectorActive &&
@@ -14548,12 +14943,16 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     const needsRealChat = !activeChat || liveChatId.startsWith('temp-chat-');
 
     if (needsRealChat) {
+      const sourceUnboundChatId = liveChatId || unboundComposerChatIdRef.current;
       try {
         const response = await apiClient.createChat({
           title: deriveSmartChatTitle(displayGoal, filesToSend, "Nuevo chat"),
           model: selectedModel,
         });
         activeChat = response.chat;
+        if (activeChat?.id && sourceUnboundChatId) {
+          adoptUnboundQueueForChat(sourceUnboundChatId, activeChat.id);
+        }
         await selectChat(activeChat?.id ?? "");
         if (!activeChat?.id) {
           toast.error('Failed to create chat for the agent task');

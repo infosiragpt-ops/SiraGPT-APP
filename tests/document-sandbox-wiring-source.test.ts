@@ -18,7 +18,8 @@ test("document editor admission intercepts before Word/Excel connectors and neve
   assert.match(admission, /const sandboxDecision = codingWorkspace \|\| isWordConnectorActive \|\| isExcelConnectorActive/)
   assert.match(admission, /\? \{ route: null, attachments: \[\] \}\s*: resolveDocumentSandboxAdmission\(msg, \{/)
   assert.doesNotMatch(admission, /need_original|wordHtml|connectorOpen/)
-  assert.match(admission, /await startDocumentSandbox\(msg, sandboxDecision.attachments, idempotencyKey, documentPreflight.signal, \(chatId\) =>/)
+  assert.match(admission, /const targetAttachments = queuedDocTarget\s*\?\s*queuedDocTarget\.fileIds\.map\(\(id\) => \(\{ id \}\)\)\s*:\s*sandboxDecision\.attachments;/)
+  assert.match(admission, /await startDocumentSandbox\(msg, targetAttachments, idempotencyKey, documentPreflight.signal, \(chatId\) =>/)
   assert.match(admission, /return; \/\/ No silent fallback/)
   assert.ok(later > excel && legacy > later)
   const composer = source.slice(later, legacy)
@@ -33,7 +34,7 @@ test("the document editor runs on the model and provider picked in the composer"
   assert.match(source, /useDocumentEditorChat\(\{\s*currentChat, userId: user\?\.id \|\| null, selectedModel, selectProvider, setCurrentChat, selectChat,/)
   const hook = readFileSync(join(process.cwd(), "lib/use-document-editor-chat.ts"), "utf8")
   assert.match(hook, /model: context\.selectedModel,\s*provider: context\.selectProvider/)
-  assert.match(hook, /apiClient\.stopAIStream\(run\.streamId, run\.chatId\)/)
+  assert.match(hook, /apiClient\.stopAIStream\(run\.streamId, run\.chatId, "document"\)/)
 })
 test("background queue cannot bypass verified admission through the generic chat API", () => {
   const start = source.indexOf("const bgIndex = pendingMsgQueueRef.current.findIndex")

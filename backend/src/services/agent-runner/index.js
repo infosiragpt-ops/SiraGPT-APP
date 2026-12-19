@@ -1134,7 +1134,7 @@ async function collectValidOutputs(sandbox, onEvent = () => {}, editContext = {}
       continue;
     }
     if (out.valid && sources.length && editContext.isEdit) {
-      let proof = source ? verifyContentChanged(source.buffer, out.buffer, ext) : { passed: false, reason: 'source_ambiguous' };
+      let proof = source ? verifyContentChanged(source.buffer, out.buffer, ext, editContext.instruction) : { passed: false, reason: 'source_ambiguous' };
       if (proof.passed && ext === 'pptx') {
         try {
           assertBoundedOfficePackage(source.buffer);

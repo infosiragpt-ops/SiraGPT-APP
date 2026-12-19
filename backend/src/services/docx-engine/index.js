@@ -83,7 +83,7 @@ function visionItems(text) {
 function buildUserSummary({ modelSummary, changes, verification, filename }) {
   const lines = [];
   const clean = String(modelSummary || '').trim();
-  lines.push(clean || `Listo. Edité «${filename}» directamente, conservando su formato original.`);
+  lines.push(clean || `Preparé y verifiqué una copia de «${filename}».`);
   // Ground truth from the engine's change log (not the model's claim).
   const described = (changes || []).map(describeChangeForUser).filter(Boolean);
   if (described.length) {
@@ -152,11 +152,15 @@ async function editWordDocument({
     visualVerify,
   });
   if (!result.ok) {
-    const fallback = result.status === 'needs_input'
+    if (result.verification?.ok === false) {
+      const failure = require('./verification-outcome').verificationOutcome(result.verification);
+      return { ok: false, status: result.status, ...failure, changes: result.changes, verification: result.verification };
+    }
+    const fallback = result.failure || (result.status === 'no_changes_needed' ? result.summary : result.status === 'needs_input'
       ? (result.summary || 'Necesito un dato más para editar el documento.')
       : result.status === 'cannot'
         ? (result.summary || 'No es posible hacer ese cambio en este documento.')
-        : 'No pude completar la edición del documento con el modelo seleccionado. El original no se modificó; inténtalo de nuevo o reformula el cambio.';
+        : 'No pude completar la edición del documento con el modelo seleccionado. El original se conserva. Inténtalo de nuevo o precisa el cambio.');
     return { ok: false, status: result.status, message: fallback, changes: result.changes, verification: result.verification };
   }
   let outBuffer = result.buffer;

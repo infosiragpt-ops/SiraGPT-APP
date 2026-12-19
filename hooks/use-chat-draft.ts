@@ -95,10 +95,12 @@ export function useChatDraft(
   chatId: string | null | undefined,
   userId: string | null | undefined,
 ): ChatDraftApi {
-  const keyRef = React.useRef<string | null>(storageKey(userId, chatId))
+  const nextKey = storageKey(userId, chatId)
+  const keyRef = React.useRef<string | null>(nextKey)
+  keyRef.current = nextKey
   React.useEffect(() => {
-    keyRef.current = storageKey(userId, chatId)
-  }, [userId, chatId])
+    keyRef.current = nextKey
+  }, [nextKey])
 
   // Map<storageKey, latestPendingValue>. Snapshotting the key at save
   // time means a chat-switch during the debounce window cannot misroute
@@ -147,6 +149,10 @@ export function useChatDraft(
     if (typeof window === "undefined") return null
     const key = keyRef.current
     if (!key) return null
+    if (pendingByKeyRef.current.has(key)) {
+      const pending = pendingByKeyRef.current.get(key) ?? ""
+      return pending.length > 0 ? pending : null
+    }
     return safeGet(key)
   }, [])
 

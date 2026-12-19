@@ -329,6 +329,7 @@ const OFFICE_TOOL_DEFINITIONS = [
                       properties: {
                         part: { type: 'string', minLength: 1, maxLength: 1024 },
                         xpath: { type: 'string', minLength: 1, maxLength: 2048 },
+                        insert_paragraph_after: { type: 'string', minLength: 1, maxLength: 8000, description: 'Permiso exclusivo para un solo párrafo de texto plano tras el párrafo ancla de word/document.xml, sin cambios de estilo ni otras operaciones. Indica el texto exacto.' },
                         text: { type: 'boolean', enum: [true], description: 'Solo texto directo del elemento, nunca hijos ni texto posterior.' },
                         attributes: { type: 'array', minItems: 1, maxItems: 32, uniqueItems: true, items: { type: 'string' }, description: 'Valores de atributos ya presentes, con prefijos declarados si tienen namespace.' },
                       },

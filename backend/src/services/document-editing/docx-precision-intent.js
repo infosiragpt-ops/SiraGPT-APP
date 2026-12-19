@@ -52,7 +52,7 @@ function parseDocxPrecisionRequest(instruction = '') {
   // Up to six plain words may name the target between the verb and the
   // first quote («cambia el subtítulo «X» por «Y»», «cambia el nombre de la
   // empresa «X» por «Y»»); the scope words outside the pair still apply.
-  const pairRe = new RegExp(`\\b${VERB}\\s+(?:[a-z0-9]+\\s+){0,6}${MARK}\\s*(?:por|con|a|to|with|→|->)\\s*${MARK}`, 'g');
+  const pairRe = new RegExp(`\\b${VERB}\\s+((?:[a-z0-9]+\\s+){0,6})${MARK}\\s*(?:por|con|a|to|with|→|->)\\s*${MARK}`, 'g');
   const pairs = [...text.matchAll(pairRe)];
   if (!pairs.length) {
     if (preserve || values.length >= 2 || /\b(?:letra|caracter)\b/.test(text))
@@ -65,8 +65,9 @@ function parseDocxPrecisionRequest(instruction = '') {
   const pair = pairs[0];
   const before = text.slice(0, pair.index);
   if (/\b(?:no|nunca|sin)\s*$/.test(before)) return failure('INSTRUCTION_REQUIRED', 'No apliqué cambios. Indica el reemplazo que sí deseas realizar.');
-  const needle = values[Number(pair[1])];
-  const replacement = values[Number(pair[2])];
+  const preamble = pair[1] || '';
+  const needle = values[Number(pair[2])];
+  const replacement = values[Number(pair[3])];
   if (!needle.length) return failure('INSTRUCTION_REQUIRED', 'El texto original no puede estar vacío. Indica la letra, palabra o frase que deseas cambiar.');
   const edit = { needle, replacement };
   // Search only outside the actual values. "página", "todos", etc. may be
@@ -93,13 +94,13 @@ function parseDocxPrecisionRequest(instruction = '') {
   if (new Set(sourceNames.map((name) => name.toLowerCase())).size > 1)
     return failure('SOURCE_AMBIGUOUS', 'Indica un único archivo para esta edición exacta. No modifiqué ninguno.');
   const paragraph = numberedSelector(remaining, 'parrafo');
-  const occurrence = numberedSelector(remaining, '(?:coincidencia|aparicion|ocurrencia|vez)');
+  const occurrence = numberedSelector(`${preamble} ${remaining}`, '(?:coincidencia|aparicion|ocurrencia|vez)');
   if (paragraph.invalid || occurrence.invalid) return failure('INSTRUCTION_REQUIRED', 'Indica un único número de párrafo o de coincidencia, contando desde 1.');
   if (paragraph.value) edit.paragraph = paragraph.value;
   if (occurrence.value) edit.occurrence = occurrence.value;
   for (const clause of [...paragraph.clauses, ...occurrence.clauses]) remaining = remaining.replace(clause, ' ');
   const allClause = /\b(?:todas (?:las )?(?:coincidencias|apariciones|ocurrencias)|cada coincidencia|replace all)\b/;
-  if (allClause.test(remaining)) edit.all = true;
+  if (allClause.test(preamble) || allClause.test(remaining)) edit.all = true;
   remaining = remaining.replace(allClause, ' ');
   if (edit.all && edit.occurrence) return failure('INSTRUCTION_REQUIRED', 'Elige una coincidencia concreta o todas las coincidencias, no ambas.');
   const scopes = [
@@ -114,7 +115,7 @@ function parseDocxPrecisionRequest(instruction = '') {
   }
   if (/\b(?:paginas?|hojas?|titulos?|subtitulos?|portadas?|tablas?|filas?|columnas?|celdas?|secciones?|anexos?|capitulos?)\b/.test(remaining))
     return failure('UNSUPPORTED_LOCATION', 'Para localizar el cambio sin alterar el formato, indica el número de párrafo o una frase exacta que contiene. No puedo deducir con seguridad esa ubicación a partir de la página o el título.');
-  if (/\b(?:ultim[ao]|penultim[ao]|restantes|excepto|menos|antes de|despues de|segunda y|primer[ao] y|cada parrafo|todos los parrafos)\b/.test(remaining))
+  if (/\b(?:ultim[ao]|penultim[ao]|restantes|excepto|menos|antes de|despues de|segunda y|primer[ao] y|cada parrafo|todos los parrafos)\b/.test(`${preamble} ${remaining}`))
     return failure('UNSUPPORTED_LOCATION', 'Indica un único párrafo, una frase de contexto o el número de coincidencia. No apliqué un cambio de alcance aproximado.');
   // Never execute one clause and silently discard a second requested mutation.
   const instructionsOnly = remaining

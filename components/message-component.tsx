@@ -92,7 +92,7 @@ import SpotifyConnectionCard from "./SpotifyConnectionCard"
 import SpotifyResults from "./spotify-results"
 import { ThinkingPlaceholder } from "./thinking-placeholder"
 import type { MediaDeliveryProgress } from "@/hooks/use-media-delivery-progress"
-import { activityDurationMs, activitySignature, activityToPlaceholderSteps, hasPairedActivity, hydrateActivityTrace } from "@/lib/chat/activity-log";
+import { activityDurationMs, activitySignature, activityToPlaceholderSteps, extractActivityTraceMeta, hasPairedActivity } from "@/lib/chat/activity-log";
 import { OWNED_ELSEWHERE_PHASES } from "@/lib/chat/live-progress";
 import ActivityRail from "./activity-rail"
 import ThinkingTrace from "./thinking-trace"
@@ -1721,8 +1721,13 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
     // «Entendí: …» (request-brief): live on the message, persisted in metadata.
     const requestBriefView = isAssistant ? extractRequestBrief(message) : null;
     const persistedTrace = isAssistant && !liveActivity.length ? (message as any).agentMetadata : null;
-    const hydratedActivity = useMemo(() => hydrateActivityTrace(persistedTrace), [persistedTrace]);
+    const hydratedTraceMeta = useMemo(() => extractActivityTraceMeta(persistedTrace), [persistedTrace]);
+    const hydratedActivity = hydratedTraceMeta.steps;
     const activityLog: any[] = liveActivity.length ? liveActivity : hydratedActivity;
+    const documentEditMeta = isAssistant ? ((message as any).documentEditMeta || null) : null;
+    const activityOmittedCount: number = (typeof documentEditMeta?.omitted === 'number' && documentEditMeta.omitted > 0)
+        ? documentEditMeta.omitted
+        : hydratedTraceMeta.omitted;
     // The rail (AgentRunner / document editor) never draws the agent-loop
     // phases: AgenticSteps / AgentTrace own them.
     const railActivity: any[] = useMemo(
@@ -1735,13 +1740,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
     const hasRunnerTrace = isAssistant && (hasPairedActivity(activityLog)
         || ((message as any).activityRail === true && activityLog.length > 0));
     const activityLive = Boolean(isStreaming) || activityLog.some((step: any) => step && step.status === 'active');
-    const persistedTraceDuration = (() => {
-        if (liveActivity.length || !persistedTrace) return null;
-        try {
-            const meta = typeof persistedTrace === 'string' ? JSON.parse(persistedTrace) : persistedTrace;
-            return typeof meta?.durationMs === 'number' ? meta.durationMs : null;
-        } catch { return null; }
-    })();
+    const persistedTraceDuration = liveActivity.length ? null : hydratedTraceMeta.durationMs;
     const activityDuration = reasoningView.reasoningDurationMs
         ?? persistedTraceDuration
         ?? activityDurationMs(activityLog, (message as any).thinkingEndedAt);
@@ -3473,7 +3472,17 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                         ) : !message.error && hasRunnerTrace && !isThinking ? (
                             // AgentRunner turn: every tool call is one row on the
                             // rail (phrase, icon, thumbnail, what ran / came back).
-                            <ActivityRail steps={railActivity} live={activityLive} durationMs={activityLive ? null : activityDuration} />
+                            <ActivityRail
+                                steps={railActivity}
+                                live={activityLive}
+                                durationMs={activityLive ? null : activityDuration}
+                                startedAt={documentEditMeta?.startedAt ?? null}
+                                budgetMs={documentEditMeta?.budgetMs ?? null}
+                                stopping={Boolean(documentEditMeta?.stopping)}
+                                recovered={Boolean(documentEditMeta?.recovered)}
+                                omittedCount={activityOmittedCount}
+                                samplesMs={documentEditMeta?.samplesMs}
+                            />
                         ) : !message.error && (reasoningView.reasoning || reasoningView.reasoningStreaming || (hasActivityTrace && !isThinking)) ? (
                             <ThinkingTrace
                                 reasoning={reasoningView.reasoning}
@@ -3496,7 +3505,17 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                         {message.error ? (
                             <ErrorMessage onRegenerate={onRegenerate} />
                         ) : isThinking && !hasAgentTrace && hasRunnerTrace ? (
-                            <ActivityRail steps={railActivity} live durationMs={null} />
+                            <ActivityRail
+                                steps={railActivity}
+                                live
+                                durationMs={null}
+                                startedAt={documentEditMeta?.startedAt ?? null}
+                                budgetMs={documentEditMeta?.budgetMs ?? null}
+                                stopping={Boolean(documentEditMeta?.stopping)}
+                                recovered={Boolean(documentEditMeta?.recovered)}
+                                omittedCount={activityOmittedCount}
+                                samplesMs={documentEditMeta?.samplesMs}
+                            />
                         ) : isThinking && !hasAgentTrace ? (
                             <ThinkingPlaceholder
                                 stage={(message as any).progressStage || null}
@@ -3758,6 +3777,8 @@ export const areMessagePropsEqual = (prev: any, next: any) => {
     if (a.requestBrief !== b.requestBrief) return false
     if (activitySignature(a.activityLog) !== activitySignature(b.activityLog)) return false
     if (a.agentMetadata !== b.agentMetadata && agentMetadataKey(a.agentMetadata) !== agentMetadataKey(b.agentMetadata)) return false
+    const docMetaKey = (m: any) => m ? `${m.startedAt ?? ""}|${m.budgetMs ?? ""}|${m.stopping ? 1 : 0}|${m.recovered ? 1 : 0}|${m.omitted ?? 0}|${m.code ?? ""}|${Array.isArray(m.samplesMs) ? m.samplesMs.length : 0}` : ""
+    if (docMetaKey(a.documentEditMeta) !== docMetaKey(b.documentEditMeta)) return false
     // Live reasoning and the agent harness also stream while content is empty.
     if ((a.reasoning || "").length !== (b.reasoning || "").length) return false
     if (Boolean(a.reasoningStreaming) !== Boolean(b.reasoningStreaming)) return false

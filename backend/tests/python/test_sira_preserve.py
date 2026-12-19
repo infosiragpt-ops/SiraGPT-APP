@@ -80,6 +80,67 @@ class PreservationTests(unittest.TestCase):
         self.assert_preserved(self.docx, output, contract())
         self.assertEqual(hashlib.sha256(Path(self.docx).read_bytes()).hexdigest(), original)
 
+    def test_page_growth_requires_complete_insert_proof_and_preserved_visible_order(self):
+        # Actual office edit, ZIP guard and verify. Only the external render,
+        # page count, raster and text extraction are substitutes in this test.
+        value = 'Nueva revisión sintética.'
+        spec = contract(xpath='/w:document/w:body/w:p[9]', insert_paragraph_after=value)
+        out = str(self.dir / 'insert.docx')
+        self.assertTrue(office.edit(self.docx, out, [{'op': 'insert_paragraph_after', 'paragraph': 8,
+                                                      'text': value}])['ok'])
+
+        def review(expected, rendered, pages=2):
+            with patch.object(office, 'soffice_convert', side_effect=lambda src, *args: src), \
+                    patch.object(office, 'pdf_page_count', side_effect=lambda src: pages if src == out else 1), \
+                    patch.object(office, '_pdf_pages_text', side_effect=lambda src: rendered if src == out else ['Uno Dos Tres']), \
+                    patch.object(office, '_raster', return_value={}):
+                return office.verify(self.docx, out, str(self.dir / 'ver'), expect=expected)
+        moved = ['Uno ' + value, 'Dos Tres']
+        self.assertFalse(review({}, moved)['ok'])
+        self.assertFalse(review({'preserve': spec, 'only_pages': [1]}, moved)['ok'])
+        self.assertFalse(review({'preserve': spec, 'same_page_count': True}, moved)['ok'])
+        self.assertFalse(review({'preserve': spec}, moved[:1])['ok'])
+        self.assertFalse(review({'preserve': spec}, [moved[0], 'Tres'])['ok'])
+        self.assertFalse(review({'preserve': spec}, [moved[0], 'Tres Dos'])['ok'])
+        self.assertFalse(review({'preserve': spec}, [moved[0], 'Dos Tres', ''], 3)['ok'])
+        self.assertTrue(review({'preserve': spec}, moved)['ok'])
+        self.assertFalse(review({'preserve': spec, 'same_page_count': False}, [moved[0], 'Dos'])['ok'])
+        self.assertFalse(review({'preserve': spec, 'same_page_count': False}, [moved[0]], 1)['ok'])
+
+    def test_one_declared_insert_preserves_every_neighbor_and_the_inserted_style(self):
+        spec = contract(xpath='/w:document/w:body/w:p[9]', insert_paragraph_after="Nueva revisión sintética.")
+        digest = hashlib.sha256(Path(self.docx).read_bytes()).hexdigest()
+        out = str(self.dir / 'insert.docx')
+        result = office.edit(self.docx, out, [{'op': 'insert_paragraph_after', 'paragraph': 8,
+                                             'text': 'Nueva revisión sintética.'}])
+        self.assertTrue(result['ok'], result)
+        self.assert_preserved(self.docx, out, spec)
+        part = 'word/document.xml'
+        for kind in ['format', 'other', 'extra', 'remove', 'move', 'sectPr', 'value']:
+            def tamper(root):
+                paras = root.find('w:body', NS).findall('w:p', NS)
+                inserted = paras[9]
+                if kind == 'format':
+                    etree.SubElement(inserted.find('w:r', NS), office.W('rPr'))
+                elif kind == 'other':
+                    paras[8].find('.//w:t', NS).text = 'No autorizado'
+                elif kind == 'extra':
+                    inserted.addnext(etree.Element(office.W('p')))
+                elif kind == 'remove':
+                    paras[-1].getparent().remove(paras[-1])
+                elif kind == 'move':
+                    paras[2].addnext(inserted)
+                elif kind == 'value':
+                    inserted.find('.//w:t', NS).text = 'Otro texto'
+                else:
+                    etree.SubElement(inserted, office.W('sectPr'))
+            with self.subTest(kind=kind):
+                altered = self.mutate(out, part, tamper)
+                self.assertFalse(guard.verify_preservation(self.docx, altered, spec)['ok'])
+        self.assertFalse(guard.verify_preservation(self.docx, self.docx, spec)['ok'])
+        self.assertFalse(guard.verify_preservation(self.docx, out, contract())['ok'])
+        self.assertEqual(hashlib.sha256(Path(self.docx).read_bytes()).hexdigest(), digest)
+
     def test_word_same_part_one_twip_margin_change_is_rejected(self):
         output = self.mutate(self.edited_word(), 'word/document.xml',
                              lambda root: root.find('.//' + office.W('pgMar')).set(office.W('left'), '1702'))

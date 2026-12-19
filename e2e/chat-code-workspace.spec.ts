@@ -405,7 +405,8 @@ test('a completed app opens in the integrated browser, stays closed when dismiss
   await expect(page.frameLocator('[data-testid=agentes-preview-iframe]').getByRole('heading')).toHaveText('Mi aplicación')
   expect(state.requests.some(r => /^POST \/agent-computer(?:\/|$)/.test(r))).toBe(false)
   expect(state.loginHandoffRequests.some(r => /[?&]probe=1(?:&|$)/.test(r))).toBe(false)
-  expect(new URL(page.url()).pathname).toBe('/agentes')
+  // Creating a fresh chat from /agentes syncs the canonical /agentes/<id> route without leaving /agentes.
+  expect(new URL(page.url()).pathname).toBe('/agentes/code-chat')
   expect(state.errors).toEqual([])
 })
 

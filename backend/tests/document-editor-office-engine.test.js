@@ -259,9 +259,15 @@ test('runner: the intermediate versions of an office_edit chain are not delivere
 
 test('office visual verifier: real engine in a sandbox — composite + thumbnail with a renderer, honest "unavailable" without', { timeout: 300_000 }, async (t) => {
   const { spawnSync } = require('child_process');
-  if (spawnSync('python3', ['-c', 'import lxml, PIL']).status !== 0) { t.skip('python3 + lxml + Pillow requeridos'); return; }
+  const requireRender = process.env.SIRAGPT_REQUIRE_OFFICE_RENDER === '1';
+  if (spawnSync('python3', ['-c', 'import lxml, PIL']).status !== 0) {
+    if (requireRender) assert.fail('SIRAGPT_REQUIRE_OFFICE_RENDER=1: python3 + lxml + Pillow required');
+    t.skip('python3 + lxml + Pillow requeridos');
+    return;
+  }
   const has = (bin) => spawnSync('sh', ['-c', `command -v ${bin}`]).status === 0;
   const render = has('soffice') && has('pdftoppm');
+  if (requireRender && !render) assert.fail('SIRAGPT_REQUIRE_OFFICE_RENDER=1: soffice + pdftoppm required');
   const { createSandbox } = require('../src/services/doc-agent/sandbox');
   const fixture = fs.readFileSync(path.join(__dirname, 'fixtures', 'office', 'tesis_demo.docx'));
   // The edited version: the same engine edit a model would make.
@@ -320,8 +326,10 @@ test('wiring: /document-edit forwards stage v2 and persists the timeline; the ed
   const ai = read('src/routes/ai.js');
   const route = ai.slice(ai.indexOf("'/document-edit',"), ai.indexOf("router.post('/stop-stream'"));
   assert.match(route, /const frame = \{ \.\.\.stage, type: 'stage' \};/);
-  assert.match(route, /editorTrace\.push\(frame\)/);
-  assert.match(route, /null, null, 0, \{ activityTrace, skipUsageMetering \},/);
+  assert.match(route, /editorTrace\.push\(privateStage\(frame\)\)/);
+  assert.doesNotMatch(route, /editorTrace\.push\(frame\)/);
+  assert.match(route, /send\(frame\);/);
+  assert.match(route, /null, null, attempt, \{ activityTrace, skipUsageMetering, documentTurn \},/);
   const editor = read('src/services/document-editor/chat-document-editor.js');
   assert.match(editor, /deps\.makeVisualVerifier\(\{ pickedModel: llm\.model, env: deps\.env \}\)/);
   assert.match(editor, /\.\.\.\(visualVerify \? \{ visualVerify \} : \{\}\),/);

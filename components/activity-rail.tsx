@@ -18,7 +18,14 @@ import { TraceRail, TraceRailRow, type TraceRailStatus } from "@/components/trac
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { formatThinkingDuration } from "@/components/thinking-trace"
 import { apiClient } from "@/lib/api"
-import type { ActivityKind, ActivityStep } from "@/lib/chat/activity-log"
+import { activityStepDurationMs, type ActivityKind, type ActivityStep } from "@/lib/chat/activity-log"
+import {
+  elapsedDocumentEditMs,
+  estimateDocumentEditRemainingMs,
+  formatElapsedDuration,
+  formatGroundedEstimate,
+  formatStepDuration,
+} from "@/lib/document-editor-timing"
 import { cn } from "@/lib/utils"
 
 /**
@@ -46,6 +53,7 @@ const KIND_ICON: Record<ActivityKind, LucideIcon> = {
 
 function railStatus(step: ActivityStep, live: boolean): TraceRailStatus {
   if (step.status === "error") return "failed"
+  if (step.status === "cancelled") return "cancelled"
   if (step.status === "active" && live) return "running"
   return "done"
 }
@@ -107,18 +115,29 @@ function StepThumb({ src, alt, wide, onOpen }: { src: string; alt: string; wide:
   )
 }
 
-function StepRow({ step, live, onOpen }: { step: ActivityStep; live: boolean; onOpen: (url: string, alt: string) => void }) {
+function StepRow({ step, nextStep, live, onOpen }: { step: ActivityStep; nextStep?: ActivityStep | null; live: boolean; onOpen: (url: string, alt: string) => void }) {
   const [open, setOpen] = React.useState(false)
   const status = railStatus(step, live)
   const phrase = step.label
   const details = [step.detail, step.result].filter((part) => part && part.trim()).join("\n\n")
   const expandable = details.length > 0
-  const failedNote = status === "failed" ? (step.kind === "check" ? "no pasó" : "falló") : null
+  const failedNote = status === "failed"
+    ? (step.kind === "check" ? "no pasó" : "falló")
+    : status === "cancelled"
+      ? "detenido"
+      : null
+  const measuredMs = status === "running" ? undefined : activityStepDurationMs(step, nextStep)
+  const durationLabel = measuredMs !== undefined && measuredMs > 0 ? formatStepDuration(measuredMs) : null
   const thumbs = Array.isArray(step.thumbs) ? step.thumbs : []
   const label = (
     <>
       <span className="break-words">{phrase}</span>
       {failedNote ? <span className="ml-1 text-[11.5px] font-medium text-[var(--step-failed,#B45353)]">· {failedNote}</span> : null}
+      {durationLabel ? (
+        <span data-step-duration="1" className="ml-1.5 text-[11px] tabular-nums text-muted-foreground/70">
+          {durationLabel}
+        </span>
+      ) : null}
     </>
   )
   return (
@@ -175,15 +194,44 @@ export type ActivityRailProps = {
   /** The turn is still running (the active row shows the asterisk). */
   live: boolean
   durationMs?: number | null
+  /** Real server/turn start epoch ms; enables live elapsed timing without fabricating progress. */
+  startedAt?: number | null
+  budgetMs?: number | null
+  stopping?: boolean
+  recovered?: boolean
+  /** Number of earlier trace entries omitted by server-side trace compaction. */
+  omittedCount?: number
+  /** Empirical completed durations (ms) for this account & operation class; ETA renders only when grounded. */
+  samplesMs?: readonly number[]
   className?: string
 }
 
-export function ActivityRail({ steps, live, durationMs, className }: ActivityRailProps) {
+export function ActivityRail({
+  steps,
+  live,
+  durationMs,
+  startedAt = null,
+  budgetMs = null,
+  stopping = false,
+  recovered = false,
+  omittedCount = 0,
+  samplesMs,
+  className,
+}: ActivityRailProps) {
   const t = useTranslations("thinking")
   // Open by default (the thumbnails are the proof of the edit, SPEC §8 E.2);
-  // the header folds it.
+  // the header folds/expands the step history both live and after completion.
   const [collapsed, setCollapsed] = React.useState(false)
   const [preview, setPreview] = React.useState<{ url: string; alt: string } | null>(null)
+  const [nowMs, setNowMs] = React.useState<number>(() => Date.now())
+
+  React.useEffect(() => {
+    if (!live || typeof startedAt !== "number" || !Number.isFinite(startedAt)) return
+    setNowMs(Date.now())
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [live, startedAt])
+
   const rows = React.useMemo(
     () =>
       (Array.isArray(steps) ? steps : []).filter((step) => {
@@ -197,12 +245,66 @@ export function ActivityRail({ steps, live, durationMs, className }: ActivityRai
   )
   const openPreview = React.useCallback((url: string, alt: string) => setPreview({ url, alt }), [])
   if (!rows.length) return null
+
   const summary = durationMs && durationMs > 0 ? t("thoughtFor", { duration: formatThinkingDuration(durationMs) }) : t("thought")
+  const liveElapsedMs = live ? elapsedDocumentEditMs(startedAt, nowMs) : null
+  const groundedEstimate = live && liveElapsedMs !== null && samplesMs?.length
+    ? estimateDocumentEditRemainingMs({
+        elapsedMs: liveElapsedMs,
+        samplesMs,
+        budgetMs,
+        stopping,
+      })
+    : null
+  const estimateLabel = formatGroundedEstimate(groundedEstimate)
+  const showLiveHeader = live && (liveElapsedMs !== null || stopping || recovered)
+  const activeStep = [...rows].reverse().find((step) => step.status === "active") || rows[rows.length - 1]
+  const liveHeadline = stopping
+    ? "Deteniendo edición…"
+    : recovered && !rows.some((step) => step.callId)
+      ? "Recuperando edición en curso"
+      : activeStep?.label || "Procesando documento"
+  const safeOmitted = typeof omittedCount === "number" && Number.isFinite(omittedCount) && omittedCount > 0
+    ? Math.floor(omittedCount)
+    : 0
+  const totalVisibleSteps = rows.length + safeOmitted
+
   return (
     <div data-activity-rail="1" className={cn("my-2 w-full max-w-2xl font-sans", className)}>
-      {!live ? (
+      {showLiveHeader ? (
         <button
           type="button"
+          data-testid="activity-rail-live-header"
+          className="mb-1 inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 text-left text-[13px] leading-5 text-muted-foreground hover:text-foreground/85"
+          aria-expanded={!collapsed}
+          onClick={() => setCollapsed((value) => !value)}
+        >
+          <svg
+            className={cn("think-chevron h-3 w-3 shrink-0 transition-transform", !collapsed && "rotate-90")}
+            viewBox="0 0 16 16"
+            aria-hidden="true"
+          >
+            <path d="M6 3.5 11 8 6 12.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+          <span className="truncate font-medium text-foreground/85">{liveHeadline}</span>
+          <span className="text-[12px] text-muted-foreground">
+            · {totalVisibleSteps} {totalVisibleSteps === 1 ? "paso" : "pasos"}
+          </span>
+          {liveElapsedMs !== null ? (
+            <span data-testid="activity-rail-elapsed" className="text-[12px] tabular-nums text-muted-foreground">
+              · {formatElapsedDuration(liveElapsedMs)}
+            </span>
+          ) : null}
+          {estimateLabel ? (
+            <span data-testid="activity-rail-estimate" className="text-[12px] tabular-nums text-muted-foreground/80">
+              · {estimateLabel}
+            </span>
+          ) : null}
+        </button>
+      ) : !live ? (
+        <button
+          type="button"
+          data-testid="activity-rail-summary-header"
           className="mb-1 inline-flex items-center gap-1.5 text-[13px] leading-5 text-muted-foreground hover:text-foreground/85"
           aria-expanded={!collapsed}
           onClick={() => setCollapsed((value) => !value)}
@@ -215,12 +317,25 @@ export function ActivityRail({ steps, live, durationMs, className }: ActivityRai
             <path d="M6 3.5 11 8 6 12.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
           <span>{summary}</span>
+          {totalVisibleSteps > 1 ? (
+            <span className="text-[12px] text-muted-foreground/75">
+              · {totalVisibleSteps} pasos
+            </span>
+          ) : null}
         </button>
       ) : null}
-      {collapsed && !live ? null : (
+      {collapsed ? null : (
         <TraceRail>
-          {rows.map((step) => (
-            <StepRow key={step.id} step={step} live={live} onOpen={openPreview} />
+          {safeOmitted > 0 ? (
+            <div
+              data-testid="activity-rail-omitted"
+              className="pl-7 text-[11.5px] leading-4 text-muted-foreground/75"
+            >
+              {safeOmitted} {safeOmitted === 1 ? "paso previo omitido" : "pasos previos omitidos"} por límite de traza
+            </div>
+          ) : null}
+          {rows.map((step, idx) => (
+            <StepRow key={step.id} step={step} nextStep={rows[idx + 1] ?? null} live={live} onOpen={openPreview} />
           ))}
         </TraceRail>
       )}

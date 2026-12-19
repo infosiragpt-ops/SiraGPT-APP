@@ -98,3 +98,21 @@ test('a named target between the verb and the quotes is still one literal pair',
   // hands it to the selected-model engine), never guessed.
   assert.equal(parse('En el capítulo 5 cambia el subtítulo «DESARROLLO 5» por «ANÁLISIS DE RESULTADOS».').error.code, 'DOCX_EDIT_UNSUPPORTED_LOCATION');
 });
+
+test('ordinal occurrence selectors in the verb preamble are preserved and never dropped', () => {
+  assert.deepEqual(parse('Cambia solo la primera aparición de «alta» por «media».'), {
+    edit: { needle: 'alta', replacement: 'media', occurrence: 1 },
+  });
+  assert.deepEqual(parse('Cambia la primera aparición de «alta» por «media».'), {
+    edit: { needle: 'alta', replacement: 'media', occurrence: 1 },
+  });
+  assert.deepEqual(parse('Cambia la segunda aparición de «alta» por «media».'), {
+    edit: { needle: 'alta', replacement: 'media', occurrence: 2 },
+  });
+  assert.deepEqual(parse('Cambia la primera aparición de «alta» por «media» en el párrafo que contiene «Prioridad».'), {
+    edit: { needle: 'alta', replacement: 'media', context: 'Prioridad', occurrence: 1 },
+  });
+  // Negative controls: unsupported ordinal or multi-occurrence must not silently guess occurrence 1.
+  assert.equal(parse('Cambia la última aparición de «alta» por «media».').error.code, 'DOCX_EDIT_UNSUPPORTED_LOCATION');
+  assert.match(parse('Cambia la primera y segunda aparición de «alta» por «media».')?.error?.code || '', /^DOCX_EDIT_/);
+});

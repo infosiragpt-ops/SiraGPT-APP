@@ -75,7 +75,8 @@ test('only the explicit Stop aborts; edits use the persistence-confirmed deliver
   assert.match(route, /streamControllers\.set\(controllerKey, controller\)/);
   assert.doesNotMatch(route, /res\.on\('close'[^)]*abort|req\.on\('aborted'[^)]*abort/);
   assert.match(route, /require\('\.\.\/services\/document-editor\/deliver-edit'\)/);
-  assert.match(route, /send\(await deliverDocumentEdit\(\{ result, files, persist: persistResult, chatId \}\)\)/);
+  assert.match(route, /const delivery = await deliverDocumentEdit\(\{ result, files, persist: persistResult, chatId \}\)/);
+  assert.match(route, /send\(\{ \.\.\.\(confirmed \|\| delivery\), userMessageId: documentTurn\.id/);
   assert.match(route, /const assistantMessageId = await persist\(content, \[\], \{ skipUsageMetering: true \}\)/);
   assert.match(route, /streamControllers\.delete\(controllerKey\)/);
 });
@@ -107,7 +108,7 @@ async function editorHttpFixture(t, mode = 'success', user = {}, request = {}) {
     enforceOrgQuotaSafe: pass, enforceOrgRateLimitSafe: pass, enforceOrgBudgetSafe: pass,
     turnFailures: { beginTurn: () => null, noteTurn() {} },
     lookupPickerDisplayName: () => 'Modelo elegido',
-    prisma: { chat: { findFirst: async ({ where }) => where.id === 'chat-1' && where.userId === 'owner' ? { id: 'chat-1' } : null } },
+    prisma: require('./helpers/document-turn-store').turnStore(),
     honorPickerModel: (model, { provider }) => ({ model, provider }),
     isSiraMiniAlias: () => false,
     resolveGenerateProvider: (provider) => provider,
@@ -123,6 +124,8 @@ async function editorHttpFixture(t, mode = 'success', user = {}, request = {}) {
     pickedModelLabelForTurn: async () => 'Modelo elegido',
     isAbortError: (error) => error?.name === 'AbortError',
     require: (name) => {
+      if (name === '../services/document-editor/document-turn' || name === '../services/document-editor/operation-history'
+        || name === '../services/docx-engine/context-request') return require('../src/' + name.slice(3));
       if (name === '../services/docx-engine/cover-request') return require('../src/services/docx-engine/cover-request');
       if (name === '../services/agentic-chat-stream') return { resolveToolCallMode: () => 'native' };
       if (name === '../services/agent-runner/activity-trace') throw new Error('optional collector unavailable in fixture');
@@ -131,6 +134,7 @@ async function editorHttpFixture(t, mode = 'success', user = {}, request = {}) {
         failureCauseFor: () => 'billing', buildFailureMessage: () => 'El servicio no tiene saldo disponible.',
       };
       if (name === '../services/document-editor/chat-document-editor') return {
+        localWordInstruction: require('../src/services/document-editor/chat-document-editor').localWordInstruction,
         toAssistantFiles: (files) => files,
         runChatDocumentEdit: async () => {
           editorCalls++;
@@ -189,6 +193,26 @@ test('one owned DOCX cover edit needs no chat provider and still enforces permis
   const quota = await editorHttpFixture(t, 'offline', { apiUsage: 10000, monthlyLimit: 10000 }, { prompt });
   assert.equal(quota.response.status, 429);
   assert.equal(quota.editorCalls, 0);
+});
+
+test('local admission uses the real parser, requires an owned DOCX and rejects a partial instruction', async t => {
+  for (const prompt of [
+    'Cambia "Faro" por "Meta". Conserva el resto.',
+    'Agrega a Mario Sol como segundo autor de este documento.',
+  ]) {
+    const result = await editorHttpFixture(t, 'offline', {}, { prompt });
+    assert.equal(result.response.status, 200);
+    assert.equal(result.clientCalls, 0);
+    assert.equal(result.editorCalls, 1);
+    for (const fileIds of [['foreign'], ['pdf'], ['original', 'foreign']]) {
+      const rejected = await editorHttpFixture(t, 'offline', {}, { prompt, fileIds });
+      assert.equal(rejected.response.status, 503);
+      assert.equal(rejected.editorCalls, 0);
+    }
+  }
+  const mixed = await editorHttpFixture(t, 'offline', {}, { prompt: 'Cambia "Faro" por "Meta" y traduce el documento.' });
+  assert.equal(mixed.response.status, 503);
+  assert.equal(mixed.editorCalls, 0);
 });
 
 for (const mode of ['provider-error', 'cancelled', 'timeout', 'failed-result']) {

@@ -28,6 +28,10 @@ import { ThinkingIndicator } from "@/components/ui/thinking-indicator"
 import { CONVERSION_LOADING_LABEL, PREVIEW_LOADING_LABEL, fetchWithTransientRetry, resolvePreviewGate } from "@/lib/document-preview-gate"
 import { statisticalPreviewPath, readStatisticalPreviewResponse } from "@/lib/tabular-preview"
 import type { AttachmentLike } from "@/components/viewers/UnifiedDocumentViewer"
+import {
+  isSameLogicalWordDocument,
+  type PreviewVersionSnapshot,
+} from "@/lib/word-preview-transition"
 
 // Keep the full document viewer (pdf.js, DOCX/XLSX/PPTX renderers, etc.) out
 // of the eager chat bundle. The same tested PdfRenderer is loaded only when a
@@ -96,6 +100,10 @@ export type DocumentPreviewTarget =
       ready?: boolean
       status?: string
       uploadProgress?: number
+      /** Human version label when displaying an edited copy vs preserved original. */
+      versionLabel?: string
+      /** Preserved original (or previous) snapshot for one-click comparison/download. */
+      originalVersion?: PreviewVersionSnapshot | null
     }
 
 interface DocumentPreviewProps {
@@ -443,9 +451,13 @@ function derivePreviewPdfUrl(assetUrl: string): string | null {
 
 export function DocumentPreview({ url, onClose }: DocumentPreviewProps) {
   const [state, setState] = React.useState<State>({ kind: "loading" })
+  const stateKindRef = React.useRef<State["kind"]>("loading")
+  stateKindRef.current = state.kind
   // Bumped by «Reintentar» to re-run the loader effect.
   const [reloadKey, setReloadKey] = React.useState(0)
   const [isDownloading, setIsDownloading] = React.useState(false)
+  const [isRefreshingCopy, setIsRefreshingCopy] = React.useState(false)
+  const [viewingOriginal, setViewingOriginal] = React.useState(false)
   const [zoom, setZoom] = React.useState(1)
   const [activePage, setActivePage] = React.useState(1)
   const [pageCount, setPageCount] = React.useState(1)
@@ -457,35 +469,48 @@ export function DocumentPreview({ url, onClose }: DocumentPreviewProps) {
   const docxRootRef = React.useRef<HTMLDivElement | null>(null)
   const docxStyleRef = React.useRef<HTMLDivElement | null>(null)
   const [docxNativeReady, setDocxNativeReady] = React.useState(false)
+  const lastLoadedWordRef = React.useRef<PreviewVersionSnapshot | null>(null)
+
+  const originalVersion = typeof url === "string" ? null : (url.originalVersion || null)
+  const incomingIdentity = typeof url === "string" ? url : (url.artifactId || url.downloadUrl || url.url)
+  React.useEffect(() => {
+    setViewingOriginal(false)
+  }, [incomingIdentity])
+
+  const activeTarget: DocumentPreviewTarget = viewingOriginal && originalVersion ? originalVersion : url
+  const activeVersionLabel = typeof activeTarget === "string"
+    ? null
+    : (activeTarget.versionLabel || (viewingOriginal ? "Original" : null))
+
   // Resolve the URL through `normalizeBackendAssetUrl` so an absolute
   // `/uploads/...` URL the backend baked in gets rewritten to the
   // frontend's NEXT_PUBLIC_IMAGE_URL host. Fixes "Failed to fetch"
   // when BASE_URL on the server is unreachable from the browser
   // (production deploys, mixed-content, leftover localhost).
   const previewUrl = React.useMemo(() => {
-    const raw = typeof url === "string" ? url : url.url
+    const raw = typeof activeTarget === "string" ? activeTarget : activeTarget.url
     return normalizeBackendAssetUrl(raw, process.env.NEXT_PUBLIC_IMAGE_URL)
-  }, [url])
-  const downloadUrl = React.useMemo(() => typeof url === "string" ? previewUrl : (url.downloadUrl || url.url), [previewUrl, url])
+  }, [activeTarget])
+  const downloadUrl = React.useMemo(() => typeof activeTarget === "string" ? previewUrl : (activeTarget.downloadUrl || activeTarget.url), [previewUrl, activeTarget])
   // Explicit high-fidelity endpoint passed by the caller (soffice→PDF for
   // files whose bytes live at /uploads, so derivePreviewPdfUrl can't infer it).
   const explicitPdfUrl = React.useMemo(() => {
-    const raw = typeof url === "string" ? null : (url.previewPdfUrl || null)
+    const raw = typeof activeTarget === "string" ? null : (activeTarget.previewPdfUrl || null)
     return raw ? normalizeBackendAssetUrl(raw, process.env.NEXT_PUBLIC_IMAGE_URL) : null
-  }, [url])
+  }, [activeTarget])
   const previewGate = React.useMemo(() => {
-    if (typeof url === "string") {
+    if (typeof activeTarget === "string") {
       return { ready: true, phase: "ready" as const, progress: 100, label: "" }
     }
-    if (url.ready === false || url.status === "uploading") {
+    if (activeTarget.ready === false || activeTarget.status === "uploading") {
       return resolvePreviewGate({
         id: "temp-pending",
-        status: url.status || "uploading",
-        uploadProgress: url.uploadProgress,
+        status: activeTarget.status || "uploading",
+        uploadProgress: activeTarget.uploadProgress,
       })
     }
     return { ready: true, phase: "ready" as const, progress: 100, label: "" }
-  }, [url])
+  }, [activeTarget])
   const format = React.useMemo(() => {
     const fromUrl = inferFormat(previewUrl)
     // Prefer the real document type for Word files: the chat sometimes hands
@@ -493,25 +518,33 @@ export function DocumentPreview({ url, onClose }: DocumentPreviewProps) {
     // artifact is a real .docx/.doc. In that case render the original bytes
     // natively so the preview matches the document "tal cual" instead of the
     // degraded HTML version (which also avoids the fragile iframe path).
-    const nameSource = typeof url !== "string" ? (url.filename || url.downloadUrl || "") : ""
+    const nameSource = typeof activeTarget !== "string" ? (activeTarget.filename || activeTarget.downloadUrl || "") : ""
     const fromName = nameSource ? inferFormat(nameSource) : "unknown"
     if (["docx", "doc", "xlsx", "sav", "zsav", "por"].includes(fromName)) {
-      const realBytesUrl = typeof url !== "string" ? (url.downloadUrl || "") : previewUrl
+      const realBytesUrl = typeof activeTarget !== "string" ? (activeTarget.downloadUrl || "") : previewUrl
       if (realBytesUrl && !realBytesUrl.startsWith("data:")) return fromName
     }
     if (fromUrl !== "unknown") return fromUrl
     if (fromName !== "unknown") return fromName
     return fromUrl
-  }, [previewUrl, url])
+  }, [previewUrl, activeTarget])
   const filename = React.useMemo(() => {
-    if (typeof url !== "string" && url.filename) return url.filename
+    if (typeof activeTarget !== "string" && activeTarget.filename) return activeTarget.filename
     return inferFilename(downloadUrl, format)
-  }, [downloadUrl, format, url])
+  }, [downloadUrl, format, activeTarget])
   const statisticalPath = React.useMemo(() => statisticalPreviewPath({
-    artifactId: typeof url === "string" ? null : url.artifactId,
-    fileId: typeof url === "string" ? null : url.fileId,
+    artifactId: typeof activeTarget === "string" ? null : activeTarget.artifactId,
+    fileId: typeof activeTarget === "string" ? null : activeTarget.fileId,
     url: downloadUrl,
-  }), [url, downloadUrl])
+  }), [activeTarget, downloadUrl])
+  const currentWordSnapshot = React.useMemo<PreviewVersionSnapshot>(() => ({
+    url: previewUrl,
+    downloadUrl,
+    filename,
+    fileId: typeof activeTarget === "string" ? undefined : activeTarget.fileId,
+    artifactId: typeof activeTarget === "string" ? undefined : activeTarget.artifactId,
+    versionLabel: activeVersionLabel || undefined,
+  }), [previewUrl, downloadUrl, filename, activeTarget, activeVersionLabel])
   const loadStatisticalPage = React.useCallback(async (offset: number) => {
     if (!statisticalPath) throw new Error("El archivo todavía no tiene una copia disponible. Vuelve a abrirlo tras cargarlo.")
     const response = await fetchPreviewAsset(`${statisticalPath}?limit=100&offset=${offset}`)
@@ -642,9 +675,9 @@ export function DocumentPreview({ url, onClose }: DocumentPreviewProps) {
   const spreadsheetVisualAttachment = React.useMemo<AttachmentLike>(() => ({
     name: filename, url: downloadUrl,
     mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    id: typeof url === "string" ? undefined : url.fileId,
-    artifactId: typeof url === "string" ? undefined : url.artifactId,
-  }), [filename, downloadUrl, url])
+    id: typeof activeTarget === "string" ? undefined : activeTarget.fileId,
+    artifactId: typeof activeTarget === "string" ? undefined : activeTarget.artifactId,
+  }), [filename, downloadUrl, activeTarget])
   const spreadsheetPdfUrl = explicitPdfUrl || derivePreviewPdfUrl(downloadUrl) || derivePreviewPdfUrl(previewUrl) || undefined
 
   const [textCopied, setTextCopied] = React.useState(false)
@@ -737,10 +770,13 @@ export function DocumentPreview({ url, onClose }: DocumentPreviewProps) {
   }, [isOverlay, onClose])
 
   React.useEffect(() => {
+    if (isSameLogicalWordDocument(lastLoadedWordRef.current, currentWordSnapshot)) {
+      return
+    }
     setZoom(1)
     setActivePage(1)
     setPageCount(1)
-  }, [previewUrl])
+  }, [previewUrl, currentWordSnapshot])
 
   React.useEffect(() => {
     if (!canUsePreviewControls) return
@@ -925,7 +961,15 @@ export function DocumentPreview({ url, onClose }: DocumentPreviewProps) {
 
     let cancelled = false
     let blobUrl: string | null = null
-    setState({ kind: "loading" })
+    const smoothWordUpdate = format === "docx"
+      && isSameLogicalWordDocument(lastLoadedWordRef.current, currentWordSnapshot)
+      && (stateKindRef.current === "docxNative" || stateKindRef.current === "pdfBlob")
+    if (smoothWordUpdate) {
+      setIsRefreshingCopy(true)
+    } else {
+      setIsRefreshingCopy(false)
+      setState({ kind: "loading" })
+    }
 
     ;(async () => {
       try {
@@ -944,21 +988,75 @@ export function DocumentPreview({ url, onClose }: DocumentPreviewProps) {
         // the inferred agent-artifact endpoint.
         const pdfEndpoint = explicitPdfUrl || derivePreviewPdfUrl(downloadUrl) || derivePreviewPdfUrl(assetUrl)
         if (pdfEndpoint && format !== "xlsx" && format !== "csv") {
-          setState({ kind: "loading", message: CONVERSION_LOADING_LABEL })
-          try {
-            const pdfResp = await fetchPreviewAsset(pdfEndpoint)
-            if (pdfResp.ok && (pdfResp.headers.get("content-type") || "").includes("pdf")) {
-              const blob = await pdfResp.blob()
-              if (cancelled) return
-              blobUrl = URL.createObjectURL(blob)
+          if (format === "docx") {
+            // For DOCX, fetch native bytes and server-converted PDF in parallel so
+            // cold LibreOffice never stalls the preview on a blank skeleton.
+            const pdfTask = fetchPreviewAsset(pdfEndpoint)
+              .then(async (pdfResp) => (
+                pdfResp.ok && (pdfResp.headers.get("content-type") || "").includes("pdf")
+                  ? pdfResp.blob()
+                  : null
+              ))
+              .catch(() => null)
+            const docxTask = fetchPreviewAsset(assetUrl)
+              .then(async (docxResp) => (docxResp.ok ? docxResp.arrayBuffer() : null))
+              .catch(() => null)
+
+            if (!smoothWordUpdate) setState({ kind: "loading", message: CONVERSION_LOADING_LABEL })
+            const fastPdf = await Promise.race([
+              pdfTask,
+              new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 450)),
+            ])
+            if (cancelled) return
+            if (fastPdf) {
+              blobUrl = URL.createObjectURL(fastPdf)
+              lastLoadedWordRef.current = currentWordSnapshot
+              setIsRefreshingCopy(false)
               setState({ kind: "pdfBlob", url: blobUrl })
               return
             }
-          } catch {
-            // fall through to the legacy renderer
+
+            const buffer = await docxTask
+            if (cancelled) return
+            if (buffer) {
+              lastLoadedWordRef.current = currentWordSnapshot
+              setIsRefreshingCopy(false)
+              setState({ kind: "docxNative", buffer: cloneArrayBuffer(buffer) })
+              // Upgrade seamlessly to high-fidelity PDF once server conversion finishes.
+              const laterPdf = await pdfTask
+              if (!cancelled && laterPdf) {
+                blobUrl = URL.createObjectURL(laterPdf)
+                setState({ kind: "pdfBlob", url: blobUrl })
+              }
+              return
+            }
+
+            const awaitedPdf = await pdfTask
+            if (cancelled) return
+            if (awaitedPdf) {
+              blobUrl = URL.createObjectURL(awaitedPdf)
+              lastLoadedWordRef.current = currentWordSnapshot
+              setIsRefreshingCopy(false)
+              setState({ kind: "pdfBlob", url: blobUrl })
+              return
+            }
+          } else {
+            setState({ kind: "loading", message: CONVERSION_LOADING_LABEL })
+            try {
+              const pdfResp = await fetchPreviewAsset(pdfEndpoint)
+              if (pdfResp.ok && (pdfResp.headers.get("content-type") || "").includes("pdf")) {
+                const blob = await pdfResp.blob()
+                if (cancelled) return
+                blobUrl = URL.createObjectURL(blob)
+                setState({ kind: "pdfBlob", url: blobUrl })
+                return
+              }
+            } catch {
+              // fall through to the legacy renderer
+            }
+            if (cancelled) return
+            setState({ kind: "loading" })
           }
-          if (cancelled) return
-          setState({ kind: "loading" })
         }
 
         const resp = await fetchPreviewAsset(assetUrl)
@@ -992,6 +1090,8 @@ export function DocumentPreview({ url, onClose }: DocumentPreviewProps) {
         }
 
         if (format === "docx") {
+          lastLoadedWordRef.current = currentWordSnapshot
+          setIsRefreshingCopy(false)
           setState({ kind: "docxNative", buffer: cloneArrayBuffer(buffer) })
           return
         }
@@ -1015,6 +1115,7 @@ export function DocumentPreview({ url, onClose }: DocumentPreviewProps) {
         })
       } catch (err: unknown) {
         if (cancelled) return
+        setIsRefreshingCopy(false)
         const message = err instanceof Error ? err.message : "No se pudo abrir el documento."
         setState({ kind: "error", message })
       }
@@ -1022,9 +1123,10 @@ export function DocumentPreview({ url, onClose }: DocumentPreviewProps) {
 
     return () => {
       cancelled = true
+      setIsRefreshingCopy(false)
       if (blobUrl) URL.revokeObjectURL(blobUrl)
     }
-  }, [filename, format, previewUrl, downloadUrl, explicitPdfUrl, previewGate.ready, previewGate.label, reloadKey])
+  }, [filename, format, previewUrl, downloadUrl, explicitPdfUrl, previewGate.ready, previewGate.label, reloadKey, currentWordSnapshot])
 
   const previewControls = canUsePreviewControls ? (
         <nav aria-label="Navegación y zoom del documento" className="flex max-w-full justify-center">
@@ -1153,7 +1255,22 @@ export function DocumentPreview({ url, onClose }: DocumentPreviewProps) {
           {!isOverlay && <DocumentArtifactIcon format={format} />}
           <div className={cn("min-w-0 flex-1", isOverlay && "text-center")}>
             <h2 className="truncate text-sm font-semibold text-foreground" title={filename}>{filename}</h2>
-            {!isOverlay && <span className="mt-0.5 block text-xs text-muted-foreground">{formatLabel}</span>}
+            {!isOverlay && (
+              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                <span>{formatLabel}</span>
+                {activeVersionLabel && (
+                  <span data-testid="document-preview-version-label" className="truncate font-medium text-foreground/80">
+                    · {activeVersionLabel}
+                  </span>
+                )}
+                {isRefreshingCopy && (
+                  <span data-testid="document-preview-refreshing" role="status" aria-live="polite" className="inline-flex items-center gap-1 text-foreground/75">
+                    <ThinkingIndicator size="xs" label="Actualizando copia" />
+                    Actualizando copia…
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         </div>
         {inlineToolbar && toolbarSlot}
@@ -1168,6 +1285,12 @@ export function DocumentPreview({ url, onClose }: DocumentPreviewProps) {
               <DropdownMenuItem onSelect={download} disabled={isDownloading}>
                 <Download className="mr-2 h-4 w-4" />{isDownloading ? "Descargando…" : "Descargar"}
               </DropdownMenuItem>
+              {originalVersion && (
+                <DropdownMenuItem onSelect={() => setViewingOriginal((value) => !value)}>
+                  <RotateCw className="mr-2 h-4 w-4" />
+                  {viewingOriginal ? "Ver copia actualizada" : "Ver original conservado"}
+                </DropdownMenuItem>
+              )}
               {state.kind === "text" && (
                 <DropdownMenuItem onSelect={() => { void copyText() }}>
                   <Copy className="mr-2 h-4 w-4" />Copiar texto
@@ -1180,6 +1303,17 @@ export function DocumentPreview({ url, onClose }: DocumentPreviewProps) {
           </DropdownMenu>
         ) : (
           <div className={cn("flex shrink-0 items-center justify-end gap-1", inlineToolbar && "col-start-3 justify-self-end")}>
+            {originalVersion && (
+              <button
+                type="button"
+                data-testid="document-preview-version-toggle"
+                onClick={() => setViewingOriginal((value) => !value)}
+                title={viewingOriginal ? "Volver a la copia actualizada" : "Comparar con el original conservado"}
+                className="mr-1 inline-flex h-8 items-center rounded-full border border-white/60 bg-white/68 px-2.5 text-xs font-medium text-zinc-700 shadow-[inset_0_1px_0_rgba(255,255,255,0.8)] backdrop-blur-xl transition-colors hover:bg-white/90 hover:text-zinc-950 dark:border-white/10 dark:bg-white/10 dark:text-zinc-200 dark:hover:bg-white/16"
+              >
+                {viewingOriginal ? "Ver copia actualizada" : "Ver original"}
+              </button>
+            )}
             {state.kind === "text" && (
               <Button variant="ghost" size="icon" onClick={copyText} data-testid="ppt-btn-copy" className={previewIconButtonClass} title={textCopied ? "Copiado" : "Copiar texto"} aria-label={textCopied ? "Texto copiado" : "Copiar texto"}>
                 {textCopied ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
