@@ -456,7 +456,7 @@ function getAsyncFileProcessingState() {
     settledTasks: asyncTasksSettled,
     failedTasks: asyncTasksFailed,
     enrichmentWarnings: asyncEnrichmentWarnings,
-    allSettledWithoutError: asyncTasksFailed === 0 && asyncEnrichmentWarnings === 0,
+    allSettledWithoutError: isAsyncFileProcessingIdle() && asyncTasksFailed === 0 && asyncEnrichmentWarnings === 0,
     lateEnqueuesBlocked,
   };
 }

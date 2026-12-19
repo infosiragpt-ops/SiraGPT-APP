@@ -196,6 +196,7 @@ test('wordHttpApp.close() on drain timeout preserves stubs and root while active
             err
             && err.code === 'ASYNC_FILE_PROCESSING_DRAIN_TIMEOUT'
             && err.drainIncomplete === true
+            && err.allSettledWithoutError === false
             && err.cleanupDeferred === true
             && err.retainedRoot === rootDir
             && err.cleanupState?.stubsRestored === false
