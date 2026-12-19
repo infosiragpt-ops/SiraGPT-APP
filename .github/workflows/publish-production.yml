@@ -47,6 +47,7 @@ jobs:
     timeout-minutes: 90
     env:
       REPO: /home/user/SiraGPT-APP
+      DEPLOY: /home/user/deployments/iliagpt
       PUBLISH: /home/user/deployments/iliagpt/publish.sh
       ORIGIN: https://siragpt.com
     steps:
@@ -148,6 +149,69 @@ jobs:
           echo "::notice::${{ steps.target.outputs.sha }} is already the live app release — verifying the computer orchestrator"
           printf 'Already live: `%s`\n' "${{ steps.target.outputs.sha }}" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Acquire shared publication lock
+        id: lock
+        shell: bash
+        env:
+          TARGET: ${{ steps.target.outputs.sha }}
+          LIVE: ${{ steps.live.outputs.sha }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ -d "$DEPLOY" && ! -L "$DEPLOY" ]] \
+            || { echo '::error::Unexpected Lenovo deployment directory.'; exit 1; }
+          # Fail closed BEFORE mutating the checkout or holding locks if the installed
+          # $PUBLISH script on Lenovo is still legacy and lacks delegated dual-lock support.
+          # Sync deploy/iliagpt/publish-reviewed.sh to $PUBLISH in a maintenance window with
+          # siragpt-github-runner stopped before running this workflow.
+          [[ -f "$PUBLISH" && -x "$PUBLISH" && ! -L "$PUBLISH" ]] \
+            || { echo '::error::Installed publish.sh is missing, non-executable, or a symbolic link.'; exit 1; }
+          if ! grep -q 'SIRAGPT_LOCK_TOKEN' "$PUBLISH" || ! grep -q 'SIRAGPT_LEGACY_LOCK_HELD' "$PUBLISH"; then
+            echo '::error::Installed publish.sh is legacy (lacks shared/delegated dual-lock support); sync publish.sh with siragpt-github-runner stopped before publishing.'
+            exit 1
+          fi
+          SHARED_LOCK="$DEPLOY/.siragpt-publish.lock"
+          LEGACY_LOCK="${SIRAGPT_LEGACY_LOCK:-/tmp/siragpt-publish.lock}"
+          [[ ! -L "$SHARED_LOCK" && ! -L "$LEGACY_LOCK" ]] \
+            || { echo '::error::Publication lock path must not be a symbolic link.'; exit 2; }
+          if [[ -e "$SHARED_LOCK/degraded" ]]; then
+            echo '::error::Production lock is in DEGRADED state; run verified recovery (deploy/iliagpt/publish-lock.sh recover) before publishing.'
+            exit 2
+          fi
+          if ! mkdir "$SHARED_LOCK" 2>/dev/null; then
+            if [[ -e "$SHARED_LOCK/degraded" ]]; then
+              echo '::error::Production lock is in DEGRADED state; run verified recovery before publishing.'
+              exit 2
+            fi
+            echo '::error::Another publication, rollback, or runtime operation holds the shared lock; do not remove it automatically.'
+            exit 1
+          fi
+          token=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \t\r\n')
+          [[ "$token" =~ ^[0-9a-f]{32}$ ]] \
+            || { rmdir "$SHARED_LOCK" 2>/dev/null || true; echo '::error::Failed to generate lock token.'; exit 1; }
+          owner_tmp=$(mktemp "$SHARED_LOCK/.tmp.XXXXXX") \
+            || { rmdir "$SHARED_LOCK" 2>/dev/null || true; echo '::error::Failed to allocate owner receipt.'; exit 1; }
+          if ! printf 'token=%s\nholder=publish-production-workflow\nlegacy_lock_held=1\nrun_id=%s\npid=%s\nstarted_at=%s\ntarget=%s\nprevious=%s\n' \
+               "$token" "${GITHUB_RUN_ID:-unknown}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$TARGET" "$LIVE" > "$owner_tmp" \
+             || ! chmod 600 "$owner_tmp" || ! mv "$owner_tmp" "$SHARED_LOCK/owner"; then
+            rm -f "$owner_tmp"
+            rmdir "$SHARED_LOCK" 2>/dev/null || true
+            echo '::error::Failed to persist shared lock owner receipt.'
+            exit 1
+          fi
+          # Atomically acquire the container-local legacy lock as well and hold BOTH locks
+          # continuously across Fast-forward, doc-sandbox, publish.sh, orchestrator, and Finalize
+          # (eliminating TOCTOU windows against same-/tmp legacy executors).
+          if ! mkdir "$LEGACY_LOCK" 2>/dev/null; then
+            rm -f "$SHARED_LOCK/owner" && rmdir "$SHARED_LOCK" || true
+            echo '::error::Legacy /tmp/siragpt-publish.lock is already held; refusing concurrent publication.'
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          echo "SIRAGPT_LOCK_TOKEN=$token" >> "$GITHUB_ENV"
+          echo "SIRAGPT_LEGACY_LOCK_HELD=1" >> "$GITHUB_ENV"
+          echo "acquired=1" >> "$GITHUB_OUTPUT"
+
       - name: Fast-forward the Lenovo checkout to the target
         shell: bash
         env:
@@ -166,6 +230,7 @@ jobs:
           echo "Checkout at $(git rev-parse HEAD)"
 
       - name: Publish (reviewed publish.sh)
+        id: publish
         if: steps.live.outputs.sha != steps.target.outputs.sha
         shell: bash
         env:
@@ -175,6 +240,8 @@ jobs:
         # private on the Lenovo under deployments/iliagpt/backups/reviewed-*.
         run: |
           set -euo pipefail
+          umask 077
+          SHARED_LOCK="$DEPLOY/.siragpt-publish.lock"
           # Compose's reviewed publisher builds the app services, but the
           # ephemeral document sandbox is a separate Docker image on Lenovo.
           # Build it only when its directory changed (Dockerfile, capabilities
@@ -182,12 +249,26 @@ jobs:
           # backend reaches the upgraded reader before publishing the app.
           runner_tagged=0
           prior_image=''
+          write_workflow_degraded() {
+            local phase=$1 reason=$2 tmp
+            if [[ -d "$SHARED_LOCK" && ! -L "$SHARED_LOCK" ]]; then
+              tmp=$(mktemp "$SHARED_LOCK/.tmp.XXXXXX") && \
+                printf 'status=degraded\nholder=publish-production-workflow\nphase=%s\nreason=%s\ntarget=%s\nprevious=%s\ntimestamp=%s\n' \
+                  "$phase" "$reason" "$TARGET" "$LIVE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp" && \
+                chmod 600 "$tmp" && mv "$tmp" "$SHARED_LOCK/degraded" || rm -f "${tmp:-}"
+            fi
+          }
           rollback_runner_image() {
             local status=$?
             trap - EXIT
             if [[ "$status" -ne 0 && "$runner_tagged" -eq 1 ]]; then
-              docker image tag "$prior_image" siragpt-doc-sandbox:latest >/dev/null \
-                || { echo '::error::Could not restore the previous document sandbox image'; status=2; }
+              if docker image tag "$prior_image" siragpt-doc-sandbox:latest >/dev/null; then
+                rm -f "$SHARED_LOCK/mutation-state" || true
+              else
+                echo '::error::Could not restore the previous document sandbox image'
+                write_workflow_degraded doc_sandbox_rollback doc_sandbox_rollback_failed
+                status=2
+              fi
             fi
             exit "$status"
           }
@@ -201,6 +282,9 @@ jobs:
             docker build --quiet -t "$candidate" -f "$REPO/services/sandbox/runner/Dockerfile" "$REPO/services/sandbox/runner" >/dev/null
             docker run --rm --network none --entrypoint python3 "$candidate" -c 'import pandas, pyreadstat, openpyxl; print("SPSS_IMAGE_OK")'
             docker run --rm --network none --entrypoint python3 "$candidate" /opt/sira/verify_env.py
+            state_tmp=$(mktemp "$SHARED_LOCK/.tmp.XXXXXX")
+            printf 'phase=doc_sandbox_tagged\nprior_image=%s\ntarget=%s\n' "$prior_image" "$TARGET" > "$state_tmp"
+            chmod 600 "$state_tmp" && mv "$state_tmp" "$SHARED_LOCK/mutation-state"
             docker image tag "$candidate" siragpt-doc-sandbox:latest >/dev/null
             runner_tagged=1
             mapfile -t backend_ids < <(docker ps --filter label=com.docker.compose.project=iliagpt --filter label=com.docker.compose.service=backend --format '{{.ID}}')
@@ -209,10 +293,22 @@ jobs:
             expected_catalog=$(sha256sum "$REPO/backend/src/services/agent-runner/sandbox-capabilities.json" | cut -d ' ' -f 1)
             docker exec -w /app -i "${backend_ids[0]}" node - "$expected_catalog" < "$REPO/backend/scripts/verify-agent-sandbox-runtime.cjs"
           fi
-          "$PUBLISH" "$TARGET" "$LIVE"
+          publish_rc=0
+          "$PUBLISH" "$TARGET" "$LIVE" || publish_rc=$?
+          if [[ "$publish_rc" -eq 2 ]]; then
+            write_workflow_degraded publish publish_exited_2_rollback_unverified
+            exit 2
+          fi
+          if [[ "$publish_rc" -ne 0 ]]; then
+            exit "$publish_rc"
+          fi
           runner_tagged=0
+          state_tmp=$(mktemp "$SHARED_LOCK/.tmp.XXXXXX")
+          printf 'phase=app_published\ntarget=%s\n' "$TARGET" > "$state_tmp"
+          chmod 600 "$state_tmp" && mv "$state_tmp" "$SHARED_LOCK/mutation-state"
 
       - name: Verify the published backend reaches the exact document toolkit
+        id: verify_backend
         shell: bash
         run: |
           set -euo pipefail
@@ -226,6 +322,7 @@ jobs:
           docker exec -w /app -i "${backend_ids[0]}" node - "$expected_catalog" < "$REPO/backend/scripts/verify-agent-sandbox-runtime.cjs"
 
       - name: Publish and verify the existing computer orchestrator
+        id: orchestrator
         shell: bash
         env:
           TARGET: ${{ steps.target.outputs.sha }}
@@ -234,6 +331,7 @@ jobs:
           bash "$REPO/deploy/iliagpt/publish-computer-orchestrator.sh" "$TARGET"
 
       - name: Verify public release
+        id: verify_public
         shell: bash
         env:
           TARGET: ${{ steps.target.outputs.sha }}
@@ -243,3 +341,62 @@ jobs:
             -v "$REPO/scripts/verify-lenovo-release.cjs:/verify.cjs:ro" \
             node:22-alpine node /verify.cjs "$TARGET"
           printf 'Published and verified: `%s`\n' "$TARGET" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Finalize shared publication lock
+        if: always() && steps.lock.outputs.acquired == '1'
+        shell: bash
+        env:
+          TARGET: ${{ steps.target.outputs.sha }}
+          LIVE: ${{ steps.live.outputs.sha }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+          VERIFY_BACKEND_OUTCOME: ${{ steps.verify_backend.outcome }}
+          ORCH_OUTCOME: ${{ steps.orchestrator.outcome }}
+          VERIFY_PUBLIC_OUTCOME: ${{ steps.verify_public.outcome }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          SHARED_LOCK="$DEPLOY/.siragpt-publish.lock"
+          LEGACY_LOCK="${SIRAGPT_LEGACY_LOCK:-/tmp/siragpt-publish.lock}"
+          [[ -d "$SHARED_LOCK" && ! -L "$SHARED_LOCK" ]] \
+            || { echo '::error::Shared publication lock disappeared unexpectedly.'; exit 2; }
+          [[ -f "$SHARED_LOCK/owner" && ! -L "$SHARED_LOCK/owner" ]] \
+            || { echo '::error::Shared publication lock owner receipt missing.'; exit 2; }
+          actual_token=$(awk -F= '$1=="token"{sub(/^[^=]*=/,"");print;exit}' "$SHARED_LOCK/owner")
+          [[ -n "${SIRAGPT_LOCK_TOKEN:-}" && "$actual_token" == "$SIRAGPT_LOCK_TOKEN" ]] \
+            || { echo '::error::Shared publication lock ownership token mismatch.'; exit 2; }
+
+          legacy_held="${SIRAGPT_LEGACY_LOCK_HELD:-0}"
+          owner_legacy=$(awk -F= '$1=="legacy_lock_held"{sub(/^[^=]*=/,"");print;exit}' "$SHARED_LOCK/owner" 2>/dev/null || true)
+
+          retain_reason=''
+          if [[ -e "$SHARED_LOCK/degraded" ]]; then
+            retain_reason='degraded_receipt_present'
+          elif [[ "$PUBLISH_OUTCOME" == 'cancelled' || "$ORCH_OUTCOME" == 'cancelled' || "$VERIFY_BACKEND_OUTCOME" == 'cancelled' || "$VERIFY_PUBLIC_OUTCOME" == 'cancelled' ]]; then
+            retain_reason='workflow_step_cancelled_during_publish'
+          elif [[ "$PUBLISH_OUTCOME" != 'success' && -e "$SHARED_LOCK/mutation-state" ]]; then
+            retain_reason='unrecovered_mutation_state_after_publish_failure'
+          elif [[ "$PUBLISH_OUTCOME" == 'success' && ( "$VERIFY_BACKEND_OUTCOME" != 'success' || "$ORCH_OUTCOME" != 'success' || "$VERIFY_PUBLIC_OUTCOME" != 'success' ) ]]; then
+            retain_reason='post_publish_verification_or_orchestrator_failed'
+          elif [[ "$legacy_held" == '1' && ( "$owner_legacy" != '1' || ! -d "$LEGACY_LOCK" || -L "$LEGACY_LOCK" ) ]]; then
+            retain_reason='delegated_legacy_lock_missing_or_mismatched'
+          elif [[ "$legacy_held" != '1' && ( -e "$LEGACY_LOCK" || -L "$LEGACY_LOCK" ) ]]; then
+            retain_reason='unexpected_legacy_lock_held_at_finalize'
+          fi
+
+          if [[ -n "$retain_reason" ]]; then
+            if [[ ! -e "$SHARED_LOCK/degraded" ]]; then
+              tmp=$(mktemp "$SHARED_LOCK/.tmp.XXXXXX")
+              printf 'status=degraded\nholder=publish-production-workflow\nphase=finalize\nreason=%s\ntarget=%s\nprevious=%s\ntimestamp=%s\n' \
+                "$retain_reason" "$TARGET" "$LIVE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp"
+              chmod 600 "$tmp" && mv "$tmp" "$SHARED_LOCK/degraded"
+            fi
+            echo "::error::CRITICAL: retaining $SHARED_LOCK in DEGRADED state ($retain_reason); manual verified recovery required."
+            exit 2
+          fi
+
+          if [[ "$legacy_held" == '1' ]]; then
+            rmdir "$LEGACY_LOCK" || { echo '::error::Legacy publication lock directory not empty during release; retaining shared lock fail-closed.'; exit 2; }
+          fi
+          rm -f "$SHARED_LOCK/mutation-state"
+          rm -f "$SHARED_LOCK/owner"
+          rmdir "$SHARED_LOCK" || { echo '::error::Shared publication lock directory not empty during release; retaining fail-closed.'; exit 2; }

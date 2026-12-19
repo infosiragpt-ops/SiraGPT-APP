@@ -36,6 +36,7 @@ jobs:
     timeout-minutes: 60
     env:
       DEPLOY: /home/user/deployments/iliagpt
+      PUBLISH_LOCK: /tmp/siragpt-publish.lock
     steps:
       - name: Tar the live backend volumes
         id: tar
@@ -46,6 +47,24 @@ jobs:
           [[ -d "$DEPLOY" && ! -L "$DEPLOY" && -f "$DEPLOY/compose.yaml" && -f "$DEPLOY/.env" ]] \
             || { echo '::error::Unexpected Lenovo deployment paths.'; exit 1; }
           COMPOSE=(docker compose -p iliagpt -f "$DEPLOY/compose.yaml" --env-file "$DEPLOY/.env")
+
+          # Never take the publication lock; wait for an in-flight publish or
+          # rollback to finish and fail immediately if production is DEGRADED.
+          SHARED_LOCK="$DEPLOY/.siragpt-publish.lock"
+          for ((i = 0; i < 60; i++)); do
+            if [[ -e "$SHARED_LOCK/degraded" ]]; then
+              echo '::error::Production lock is in DEGRADED state; refusing volumes backup until verified recovery.'
+              exit 2
+            fi
+            [[ -e "$SHARED_LOCK" || -e "$PUBLISH_LOCK" ]] || break
+            sleep 10
+          done
+          if [[ -e "$SHARED_LOCK/degraded" ]]; then
+            echo '::error::Production lock entered DEGRADED state while waiting; refusing volumes backup.'
+            exit 2
+          fi
+          [[ ! -e "$SHARED_LOCK" && ! -e "$PUBLISH_LOCK" ]] \
+            || { echo '::error::A publication or rollback still holds the lock after 10 minutes.'; exit 1; }
           backend_id="$("${COMPOSE[@]}" ps -q backend)"
           [[ -n "$backend_id" && "$backend_id" != *$'\n'* ]] \
             || { echo '::error::Could not identify the single live iliagpt backend container.'; exit 1; }
