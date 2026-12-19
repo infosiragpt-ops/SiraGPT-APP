@@ -2948,6 +2948,17 @@ Pedido de Jorge: «la transcripción nunca debe fallar… cualquier tipo de audi
 - **Pendiente (decisión de Luis)**: rungs pagados (`TRANSCRIBE_ESCALATION_PROVIDERS=elevenlabs`, `OCR_ENSEMBLE_VERIFY_GLM`, `SIRAGPT_OCR_PDF_VISION_CLOUD`, `SIRAGPT_VIDEO_OCR_CLOUD`, `SIRAGPT_DICTATION_FREE_CLOUD`), confirmar saldo de Gemini/xAI, salto de whisper.cpp + modelo turbo/GPU, presupuesto de minutos de nube por usuario, timeout/reintentos del dictado en `lib/api.ts` (UI lock).
 - Tests (registrados): `archive-media-expander`, `audio-quality`, `audio-transcriber-{admission-lanes,intake,quality-loop}`, `elevenlabs-dictation`, `media-delivery-quality`, `media-probe`, `media-queue-lanes`, `media-video-fallback`, `ocr-engine-input`, `ocr-input`, `ocr-ladder`, `ocr-quality`, `ocr-scanned-pdf`, `transcribe-url-captions`, `transcript-tools`, `transcription-capabilities`, `transcription-hints`, `video-onscreen-text`; frontend `tests/chat-voice-studio-source.test.ts` (contrato nuevo del dictado). Envs en `docs/ENV_VARIABLES.md`.
 
+## Editor de imágenes que no pierde el hilo (added 2026-12-19)
+
+Reporte de Luis: «quiero que sea rectángulo par aportada de Facebook» tras una imagen creó un anuncio de autos ajeno y, al responder o usar el visor, devolvió dos veces el mismo cuadrado.
+- **Continuación o imagen nueva** (`backend/src/services/media/image-turn-intent.js`, puro): `continuesRecentImage` invierte el criterio del compositor de Imágenes (`resolveImageOperation({ imageComposer: true })`): con una imagen en el chat, el mensaje la EDITA salvo que describa otra («crea un logo de una cafetería», «un gato astronauta»). Los demás llamadores conservan el criterio anterior.
+- **Formato pedido**: `detectAdaptationFrame` lee «rectángulo» solo como formato (no «dibuja un rectángulo rojo»), portadas y banners; tolera «par aportada». El formato dicho gana al del origen por las tres vías (compositor, responder, visor) y en `edit_image`. `adaptationPrompt` pide recomponer el MISMO diseño con todos sus textos. Portada de Facebook 820×312 y encabezado de X 1500×500 (`canvas`).
+- **Tamaños** (`image-engine.js` `openAIImageSizeFor`): `gpt-image-2+` recibe el tamaño exacto (múltiplos de 16, ≤ 3:1); antes 16:9 salía 3:2 y se recortaba cortando texto. `gpt-image-1*` sigue con tres tamaños; un proveedor sin tamaños libres entrega 16:9.
+- **Quitar fondo** (`image-background-key.js`): si la API rechaza `background: transparent` (400), el MISMO modelo pinta un fondo plano y el color se vuelve alfa aquí. Un resultado opaco nunca se entrega.
+- **Visor**: Tamaño con formato predefinido completa la imagen con IA (`reframe`); con píxeles exactos sigue local. «Portada de Facebook» en un clic. Anotar con texto edita lo marcado; sin texto guarda los trazos. Comentar → «Aplicar comentarios». El lightbox plano sigue (decisión del 2026-09-30) y suma «Editar».
+- **Chat sin herramienta** (`lib/chat/image-followup.ts`): un pedido claro de edición justo después de una respuesta con imagen va a esa imagen; lo demás sigue en el chat.
+- Tests: `backend/tests/image-turn-intent.test.js`, `image-generation-workflow.test.js` (la frase literal por las tres vías), `tests/lib/image-followup.test.ts`, `tests/components/image-{viewer,workspace}.test.tsx`.
+
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP
 - Remoto: `origin`

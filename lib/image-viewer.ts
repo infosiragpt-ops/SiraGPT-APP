@@ -190,3 +190,17 @@ export async function rasterizeImageAnnotations(url: string, strokes: ImageViewe
     return canvas.toDataURL("image/png")
   } finally { URL.revokeObjectURL(objectUrl) }
 }
+
+/** Strokes say where, the text says what: one instruction for the editor. */
+export function annotationEditPrompt(prompt: string, strokes: ImageViewerStroke[]): string {
+  const zone = maskBoundingBox(strokes)
+  if (!zone) return prompt
+  const at = (value: number) => `${Math.round(value)} %`
+  return `${prompt}\n\nZona marcada por el usuario: desde la izquierda ${at(zone.x)}, desde arriba ${at(zone.y)}, ancho ${at(zone.width)}, alto ${at(zone.height)}. Aplica el cambio a lo marcado y conserva el resto igual.`
+}
+
+/** The notes pinned on the picture, as one edit. */
+export function commentsEditPrompt(comments: ImageViewerComment[]): string {
+  const list = comments.map((comment, index) => `${index + 1}. ${comment.text} (en el punto ${Math.round(comment.x)} % desde la izquierda, ${Math.round(comment.y)} % desde arriba)`)
+  return `Aplica estos comentarios sobre la imagen y conserva el resto igual:\n${list.join("\n")}`
+}

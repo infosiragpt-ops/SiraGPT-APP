@@ -19,6 +19,18 @@ describe('image workspace integration', () => {
     expect(mocks.props.images[0].fileId).toBe('beach')
   })
 
+  it('fills a named format with the image model and keeps exact pixels local', async () => {
+    const done = { chatId: 'chat', messageId: 'm2', files: [{ type: 'image', fileId: 'next', parentFileId: 'beach', url: '/next.png' }] }
+    mocks.generate.mockResolvedValue(done); mocks.save.mockResolvedValue(done)
+    render(<ImageWorkspace assets={[beach]} initialAssetId="beach" onClose={vi.fn()} />)
+    await act(() => mocks.props.onEdit(beach, { operation: 'resize', prompt: '', aspectRatio: '1:1', width: 900, height: 900, sourceRatio: 16 / 9 }))
+    expect(mocks.generate).toHaveBeenCalledWith(expect.objectContaining({ operation: 'reframe', aspectRatio: '1:1' }))
+    expect(mocks.save).not.toHaveBeenCalled()
+    await act(() => mocks.props.onEdit(beach, { operation: 'resize', prompt: '', aspectRatio: '900:1600', width: 900, height: 1600, sourceRatio: 16 / 9 }))
+    expect(mocks.save).toHaveBeenCalledWith('beach', expect.objectContaining({ operation: 'resize', width: 900, height: 1600 }))
+    expect(mocks.generate).toHaveBeenCalledOnce()
+  })
+
   it('persists comments without spending an image generation', async () => {
     const comments = [{ id: 'note', text: 'Mantener el horizonte', x: 50, y: 30 }]
     mocks.save.mockResolvedValue({ chatId: 'chat', messageId: 'm1', files: [{ ...beach, type: 'image', comments }] })

@@ -7,7 +7,7 @@ import { createPortal } from "react-dom"
 import { ArrowUp, Check, ChevronDown, Download, Eraser, MessageSquarePlus, Mic, MoreHorizontal, Paintbrush, Pencil, RotateCcw, Scan, Share2, Square, Trash2, Undo2, X } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { getSpeechRecognitionCtor, resolveDictationLanguage } from "@/lib/chat/composer-dictation"
-import { clampImagePan, imageBrushMask, imageFitScale, imagePoint, imageSelection, imageSelectionMask, maskBoundingBox, rasterizeImageAnnotations, readImageViewerBlob, type ImageViewerComment, type ImageViewerPoint, type ImageViewerSelection, type ImageViewerStroke } from "@/lib/image-viewer"
+import { annotationEditPrompt, clampImagePan, commentsEditPrompt, imageBrushMask, imageFitScale, imagePoint, imageSelection, imageSelectionMask, maskBoundingBox, rasterizeImageAnnotations, readImageViewerBlob, type ImageViewerComment, type ImageViewerPoint, type ImageViewerSelection, type ImageViewerStroke } from "@/lib/image-viewer"
 
 export type { ImageViewerComment, ImageViewerSelection, ImageViewerStroke } from "@/lib/image-viewer"
 export type ImageViewerOperation = "edit" | "erase" | "remove-background" | "resize" | "annotate" | "comment"
@@ -39,6 +39,8 @@ export interface ImageViewerEditRequest {
   quality?: ImageViewerQuality
   width?: number
   height?: number
+  /** Real proportions of the loaded picture, when the file has no stored size. */
+  sourceRatio?: number
   selection?: ImageViewerSelection
   /** PNG: transparent inside the edit selection, opaque outside. */
   maskDataUrl?: string
@@ -73,6 +75,8 @@ export interface ImageModalProps {
    * those belong to the image tool, not to a click on a picture in the chat.
    */
   viewOnly?: boolean
+  /** In the lightbox: opens the edit tools for this same picture. */
+  onStartEditing?: () => void
 }
 
 const ZOOMS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2]
@@ -91,7 +95,7 @@ export function ImageModal(props: ImageModalProps) {
   return createPortal(<ImageViewerSession {...props} images={images} />, document.body)
 }
 
-function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, onDownload, onShare, onDelete, onViewChat, onAddReference, initialQuality = "2K", initialMode = "edit", initialEraseTool = "box", unavailableOperations, viewOnly = false }: ImageModalProps & { images: ImageViewerAsset[] }) {
+function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, onDownload, onShare, onDelete, onViewChat, onAddReference, initialQuality = "2K", initialMode = "edit", initialEraseTool = "box", unavailableOperations, viewOnly = false, onStartEditing }: ImageModalProps & { images: ImageViewerAsset[] }) {
   const [localIndex, setLocalIndex] = React.useState(selectedIndex ?? 0)
   const index = Math.max(0, Math.min(images.length - 1, selectedIndex ?? localIndex))
   const asset = images[index]
@@ -271,9 +275,14 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
     if (next === "comment" || next === "edit") textareaRef.current?.focus()
   }
 
-  const submit = async (operation = mode) => {
-    if (!supports(operation) || !onEdit || busyRef.current) return
-    const prompt = draft.prompt.trim()
+  const submit = async (requested = mode, instruction?: string) => {
+    if (!supports(requested) || !onEdit || busyRef.current) return
+    const typed = draft.prompt.trim()
+    // Strokes plus words are an instruction about the marked zone; strokes
+    // alone are saved as drawn.
+    const annotatedEdit = requested === "annotate" && Boolean(typed) && draft.strokes.length > 0
+    const operation = annotatedEdit ? "edit" : requested
+    const prompt = instruction || (annotatedEdit ? annotationEditPrompt(typed, draft.strokes) : typed)
     if ((operation === "edit" || operation === "comment") && !prompt) { textareaRef.current?.focus(); return }
     const hasSelectionBox = Boolean(draft.selection && draft.selection.width >= 0.5 && draft.selection.height >= 0.5)
     const hasBrushMask = draft.maskStrokes.length > 0
@@ -284,6 +293,7 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
     const target = asset
     await runAction(async () => {
       const request: ImageViewerEditRequest = { operation, quality, prompt }
+      if (instruction && typed && !instruction.includes(typed)) request.prompt = `${instruction} ${typed}`
       if (operation === "erase") {
         request.prompt = prompt || "Elimina el contenido de la zona seleccionada y reconstruye el fondo. Conserva intacto el resto de la imagen."
         if (hasBrushMask) {
@@ -297,6 +307,7 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
         request.prompt = "Quita el fondo y conserva el sujeto original con transparencia real."
       } else if (operation === "resize") {
         request.prompt = prompt || "Ajusta el tamaño conservando todo el contenido y sus proporciones."
+        request.sourceRatio = naturalSize.width / naturalSize.height
         request.width = dimensions.width
         request.height = dimensions.height
         request.aspectRatio = aspectRatio || `${dimensions.width}:${dimensions.height}`
@@ -385,8 +396,8 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
     window.setTimeout(() => URL.revokeObjectURL(url), 1500)
   })
 
-  const modeLabel = mode === "annotate" ? "Guardar anotaciones" : mode === "comment" ? "Guardar comentario" : mode === "resize" ? "Aplicar tamaño" : mode === "erase" ? (draft.prompt.trim() ? "Aplicar edición a la zona" : "Borrar selección") : "Enviar edición"
-  const modeHint = mode === "annotate" ? "Dibuja sobre la imagen. Se guardará una copia y conservarás el original." : mode === "comment" ? "Marca un punto y escribe tu comentario." : mode === "erase" ? (eraseTool === "brush" ? "Pinta con el pincel la zona exacta a editar o borrar y describe el cambio abajo. Cada píxel fuera de la máscara permanece intacto." : "Arrastra sobre la zona que quieres editar o borrar. El resto de la imagen se conserva píxel por píxel.") : mode === "resize" ? "Ajustar tamaño conserva todo el contenido; puede añadir transparencia para mantener las proporciones." : null
+  const modeLabel = mode === "annotate" ? (draft.prompt.trim() && draft.strokes.length ? "Editar lo marcado" : "Guardar anotaciones") : mode === "comment" ? "Guardar comentario" : mode === "resize" ? "Aplicar tamaño" : mode === "erase" ? (draft.prompt.trim() ? "Aplicar edición a la zona" : "Borrar selección") : "Enviar edición"
+  const modeHint = mode === "annotate" ? "Marca la zona y escribe abajo qué cambiar ahí. Sin texto, se guarda una copia con tus trazos." : mode === "comment" ? "Marca un punto y escribe tu comentario. Después pulsa «Aplicar comentarios» para editar la imagen." : mode === "erase" ? (eraseTool === "brush" ? "Pinta con el pincel la zona exacta a editar o borrar y describe el cambio abajo. Cada píxel fuera de la máscara permanece intacto." : "Arrastra sobre la zona que quieres editar o borrar. El resto de la imagen se conserva píxel por píxel.") : mode === "resize" ? "Elige un formato y la imagen se completa para llenarlo sin recortar. Con píxeles exactos se conserva el contenido y puede quedar borde transparente." : null
 
   return (
     <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={titleId} data-testid="image-viewer" data-view-only={viewOnly ? "true" : undefined} className={cn("fixed inset-0 z-[10000] flex flex-col overflow-hidden bg-white text-zinc-900", viewOnly && "image-lightbox")} style={{ height: "100dvh", colorScheme: viewOnly ? "dark" : "light" }} onClick={() => { if (menu) setMenu(null) }}>
@@ -395,6 +406,7 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
         {!viewOnly && <><span className="hidden text-sm text-zinc-400 sm:inline">Biblioteca</span><span className="hidden text-zinc-300 sm:inline">/</span></>}
         <h2 id={titleId} className="min-w-0 flex-1 truncate text-sm font-medium">{asset.name}</h2>
         <button type="button" className="inline-flex h-10 items-center gap-2 rounded-full bg-zinc-950 px-3 text-sm font-medium text-white transition hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 disabled:opacity-40 sm:px-4" disabled={busy} onClick={() => onShare ? void runAction(() => onShare(asset)) : setFeedback({ text: "Esta imagen todavía no admite enlaces para compartir. Puedes descargarla.", error: true })} aria-label="Compartir imagen"><Share2 className="h-4 w-4" /><span className="hidden sm:inline">Compartir</span></button>
+        {viewOnly && onStartEditing && <button type="button" className={actionButton} onClick={onStartEditing} aria-label="Editar imagen"><Pencil className="h-4 w-4" />Editar</button>}
         <button type="button" className={iconButton} disabled={busy} onClick={() => void download()} aria-label="Descargar imagen"><Download className="h-5 w-5" /></button>
         <div className="relative" onClick={event => event.stopPropagation()}>
           <button ref={moreRef} type="button" className={iconButton} aria-label="Más opciones de imagen" aria-expanded={menu === "more"} aria-controls={`${titleId}-more`} onClick={() => setMenu(current => current === "more" ? null : "more")}><MoreHorizontal className="h-5 w-5" /></button>
@@ -435,7 +447,9 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
           {["#898989", "#ef4444", "#a5a5a5", "#18181b"].map(color => <button key={color} type="button" aria-label={`Color ${color}`} aria-pressed={annotationColor === color} className={cn("h-7 w-7 rounded-full border-2 border-white ring-1 ring-zinc-200", annotationColor === color && "ring-2 ring-zinc-700")} style={{ backgroundColor: color }} onClick={() => setAnnotationColor(color)} />)}
           <button type="button" className={iconButton} disabled={!draft.strokes.length || busy} aria-label="Deshacer último trazo" onClick={() => updateDraft(previous => ({ ...previous, strokes: previous.strokes.slice(0, -1) }))}><Undo2 className="h-4 w-4" /></button>
         </div>}
+        {mode === "comment" && savedComments.length > 0 && <button type="button" className={cn(actionButton, "border border-zinc-200 bg-white shadow-sm")} disabled={busy} onClick={() => void submit("edit", commentsEditPrompt(savedComments))}><Check className="h-4 w-4" />{savedComments.length === 1 ? "Aplicar comentario" : `Aplicar ${savedComments.length} comentarios`}</button>}
         {mode === "resize" && <div className="flex max-w-3xl flex-wrap items-center justify-center gap-2 rounded-2xl border border-zinc-200 bg-white p-2 text-xs">
+          <button type="button" className="min-h-9 rounded-lg px-2.5 hover:bg-zinc-100 disabled:opacity-40" disabled={busy} onClick={() => void submit("edit", "Adapta este diseño para portada de Facebook.")}>Portada de Facebook</button>
           {RATIOS.map(ratio => <button type="button" key={ratio} className={cn("min-h-9 rounded-lg px-2.5 hover:bg-zinc-100", aspectRatio === ratio && "bg-zinc-950 text-white hover:bg-zinc-800")} aria-pressed={aspectRatio === ratio} onClick={() => { const [w, h] = ratio.split(":").map(Number); setAspectRatio(ratio); setDimensions({ width: Math.round(Math.sqrt(naturalSize.width * naturalSize.height * w / h)), height: Math.round(Math.sqrt(naturalSize.width * naturalSize.height * h / w)) }) }}>{ratio}</button>)}
           <label className="flex items-center gap-1">Ancho<input aria-label="Ancho en píxeles" type="number" min={64} max={8192} value={dimensions.width || ""} className="h-9 w-20 rounded-lg border border-zinc-200 px-2 text-base sm:text-sm" onChange={event => { setAspectRatio(undefined); setDimensions(previous => ({ ...previous, width: Number(event.target.value) })) }} /></label>
           <span aria-hidden="true">×</span><label className="flex items-center gap-1">Alto<input aria-label="Alto en píxeles" type="number" min={64} max={8192} value={dimensions.height || ""} className="h-9 w-20 rounded-lg border border-zinc-200 px-2 text-base sm:text-sm" onChange={event => { setAspectRatio(undefined); setDimensions(previous => ({ ...previous, height: Number(event.target.value) })) }} /></label><span className="text-zinc-400">px</span>
@@ -467,7 +481,7 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
         {busy && <p role="status" className="mb-2 text-center text-xs text-zinc-500">Aplicando a esta imagen…</p>}
         <form className="mx-auto flex max-w-4xl items-center gap-1 rounded-[28px] border border-zinc-200 bg-white px-2 py-2 shadow-[0_3px_18px_rgba(0,0,0,0.05)] sm:gap-2 sm:px-3" onSubmit={event => { event.preventDefault(); void submit() }}>
           {onAddReference && <button type="button" className={iconButton} disabled={busy} aria-label="Añadir imagen de referencia" onClick={() => onAddReference(asset)}><span className="text-2xl leading-none">+</span></button>}
-          <textarea ref={textareaRef} value={draft.prompt} aria-label={mode === "comment" ? "Escribir comentario" : "Describir ediciones"} placeholder={mode === "comment" ? "Escribir comentario" : mode === "annotate" ? "Describe tus anotaciones (opcional)" : mode === "erase" ? "Describe qué cambiar en la zona marcada (o deja vacío para borrar)…" : "Describir ediciones"} rows={1} disabled={busy} className="min-h-10 min-w-0 flex-1 resize-none bg-transparent px-2 py-2 text-base leading-6 text-zinc-900 outline-none placeholder:text-zinc-400 disabled:opacity-50" onChange={event => updateDraft({ prompt: event.target.value })} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void submit() } }} />
+          <textarea ref={textareaRef} value={draft.prompt} aria-label={mode === "comment" ? "Escribir comentario" : "Describir ediciones"} placeholder={mode === "comment" ? "Escribir comentario" : mode === "annotate" ? "Describe qué cambiar en lo marcado (opcional)" : mode === "erase" ? "Describe qué cambiar en la zona marcada (o deja vacío para borrar)…" : "Describe el cambio: «para portada de Facebook», «cambia el título»…"} rows={1} disabled={busy} className="min-h-10 min-w-0 flex-1 resize-none bg-transparent px-2 py-2 text-base leading-6 text-zinc-900 outline-none placeholder:text-zinc-400 disabled:opacity-50" onChange={event => updateDraft({ prompt: event.target.value })} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void submit() } }} />
           <select aria-label="Calidad de imagen" value={quality} disabled={busy} className="h-10 max-w-24 rounded-lg bg-transparent px-1 text-xs text-zinc-500 outline-none focus-visible:ring-2 focus-visible:ring-sky-500 sm:max-w-32 sm:text-sm" onChange={event => setQuality(event.target.value as ImageViewerQuality)}><option value="1K">Estándar</option><option value="2K">Alta</option><option value="4K">Muy alta</option></select>
           <button type="button" className={cn(iconButton, recording && "bg-red-50 text-red-600")} disabled={busy} aria-label={recording ? "Detener dictado" : "Dictar edición"} aria-pressed={recording} onClick={dictate}><Mic className="h-5 w-5" /></button>
           <button type="submit" aria-label={modeLabel} title={modeLabel} disabled={busy || ((mode === "edit" || mode === "comment") && !draft.prompt.trim())} className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-zinc-950 text-white transition hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 disabled:bg-zinc-200 disabled:text-zinc-400"><ArrowUp className="h-5 w-5" /></button>

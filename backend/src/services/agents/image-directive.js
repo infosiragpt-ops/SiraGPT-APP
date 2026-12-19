@@ -60,6 +60,11 @@ const TYPO_REPLACEMENTS = [
   [/\bmimso\b/g, 'mismo'],
   [/\bseleciona\b/g, 'selecciona'],
   [/\bgeenracion\b/g, 'generacion'],
+  // «par aportada» / «para aportada»: the space slipped one letter.
+  [/\bpar\s+aportada\b/g, 'para portada'],
+  [/\bpar(?:a)?\s+a?portada\b/g, 'para portada'],
+  [/\b(?:facebok|facebbok|facbook|facebock|feisbuk|feisbook|face\s+book)\b/g, 'facebook'],
+  [/\b(?:rectagulo|retangulo|rectangulo)\b/g, 'rectangulo'],
 ];
 
 // ── Fuzzy layer: mangled media nouns / create verbs ──────────────────────

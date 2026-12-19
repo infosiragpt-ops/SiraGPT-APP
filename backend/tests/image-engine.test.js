@@ -154,7 +154,7 @@ test('generateImage routes a gpt-image model to OpenAI with the right payload', 
     assert.equal(result.model, 'gpt-image-2');
     assert.equal(result.images[0].b64, 'IMGDATA');
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].size, '1536x1024');
+    assert.equal(calls[0].size, '1792x1008'); // exact 16:9, nothing to crop
     assert.equal(calls[0].quality, 'high');
     assert.equal(calls[0].response_format, undefined); // gpt-image-* rejects it
   } finally {
@@ -576,7 +576,7 @@ test('editImage sends count, quality and the real PNG mask to the pinned OpenAI 
       imageBuffer: Buffer.from('original'), maskBuffer: Buffer.from('mask'), aspectRatio: '16:9', quality: '2K', n: 2 });
     assert.equal(result.ok, true); assert.equal(result.images.length, 2);
     assert.equal(calls.length, 1); assert.equal(calls[0].model, 'gpt-image-2');
-    assert.equal(calls[0].n, 2); assert.equal(calls[0].quality, 'high'); assert.equal(calls[0].size, '1536x1024');
+    assert.equal(calls[0].n, 2); assert.equal(calls[0].quality, 'high'); assert.equal(calls[0].size, '1792x1008');
     assert.ok(calls[0].mask);
   } finally { restoreEnv(); }
 });

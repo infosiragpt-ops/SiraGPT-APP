@@ -305,6 +305,7 @@ const FOLLOWUP_SAME_RE = /\b(?:(?:la|el|lo|esa|ese|esta|este) mism[ao](?:\s+(?:i
 // A connector that leads a continuation, with or without a lead word:
 // «ahora en azul», «pero más oscura», «now in blue», «but darker».
 const FOLLOWUP_LEAD_RE = /^(?:(?:ahora|y|pero|mejor|ok|vale|si|now|and|but|also)\b[\s,]*(?:que (?:sea|tenga|este|quede)|en|con|sin|mas|menos|de color|en color|make it|in|with|without|more|less)?|(?:que (?:sea|tenga|este|quede)|en|con|sin|mas|menos|de color|en color|make it|in|with|without|more|less))\b/;
+const FOLLOWUP_FORMAT_LEAD_RE = /^(?:(?:ahora|y|pero|mejor|ok|vale|si)\s+)?(?:(?:quiero|necesito|quisiera|prefiero|me gustaria)\s+que\s+(?:sea|este|quede|tenga)|que\s+(?:sea|quede|este)|l[ao]\s+(?:quiero|necesito)|hazl[ao]|ponl[ao]|pasal[ao]|adaptal[ao]|conviertel[ao]|dejal[ao]|ajustal[ao]|vuelvel[ao])\b/;
 // Conversational deliverable framing adaptation after an image («como portada de Facebook», «ahora para historia de Instagram»).
 const FOLLOWUP_DELIVERABLE_ADAPT_RE = /^(?:(?:ahora|y|pero|mejor|ok|vale|si|now|and|but|pasal[oa] a|adaptal[oa] (?:a|para)|conviertel[oa] en|hazl[oa]|make it)\s+)?(?:como|para|en formato|as a|into a)\s+(?:una?\s+|la\s+|el\s+|mi\s+)?(?:portadas?(?:\s+de\s+[a-z0-9]+)?|banners?(?:\s+de\s+[a-z0-9]+)?|covers?(?:\s+(?:de|for)\s+[a-z0-9]+)?|cabeceras?|posters?|cartel(?:es)?|miniaturas?|thumbnails?|wallpapers?|fondos? de pantalla|histori(?:a|as)(?:\s+de\s+[a-z0-9]+)?|story|stories|reels?|tiktok|fotos? de perfil|profile pictures?|avatar(?:es)?|stickers?)\b/;
 // Definite-article subject continuations («el gato de color celeste», «quiero el gato como portada de Facebook», «the cat in sky blue»).
@@ -405,6 +406,10 @@ function detectImageFollowupEdit(norm) {
   const deliverableAdapt = detectFollowupDeliverableAdaptation(norm);
   if (STRICT_CREATE_VERB.test(norm) && IMAGE_NOUNS.test(norm) && !FOLLOWUP_SAME_RE.test(norm) && !definiteSubject && !deliverableAdapt) return false;
   if (definiteSubject || deliverableAdapt) return true;
+  // «quiero que sea rectángulo para portada de Facebook», «hazlo horizontal»:
+  // a format for the existing picture, with no new subject.
+  if (!NEW_SUBJECT_CREATION_GUARD_RE.test(norm) && FOLLOWUP_FORMAT_LEAD_RE.test(norm)
+    && require('../media/image-turn-intent').detectAdaptationFrame(norm)) return true;
   const attribute = FOLLOWUP_ATTRIBUTE_RE.test(norm) || IMAGE_NOUNS.test(norm);
   if (EDIT_VERB.test(norm) && attribute) return true;
   if (FOLLOWUP_SAME_RE.test(norm)) return true;

@@ -64,7 +64,7 @@ test('the composer fallback: a follow-up promoted to an edit without a resolvabl
   // The previous-image cue never demotes a viewer-chosen canvas.
   assert.match(ai, /const primaryFromHistory = Boolean\(previousImageCue\) && !requestedOperation\s*&& \(!fileId \|\| \(Array\.isArray\(referenceFileIds\) && referenceFileIds\.map\(String\)\.includes\(String\(fileId\)\)\)\);/);
   // The user's words (orientation or a framed deliverable) win over the source frame.
-  assert.match(ai, /editWordedFrame = imageDirective\.detectSpokenImageFrame\(prompt\) \|\| deliverable;/);
+  assert.match(ai, /editWordedFrame = \(editSelection \|\| maskDataUrl\) \? null : \(imageDirective\.detectSpokenImageFrame\(prompt\) \|\| deliverable \|\| adaptation\);/);
   assert.match(ai, /if \(operation === 'edit' && sourceImage\?\.metadata\?\.aspectRatio && !editWordedFrame\)/);
   assert.match(ai, /if \(operation === 'edit' && !sourceImage\?\.metadata\?\.aspectRatio && !editWordedFrame && editCanvas\?\.sourceWidth/);
 });

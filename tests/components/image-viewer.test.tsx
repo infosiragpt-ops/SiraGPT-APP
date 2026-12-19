@@ -156,11 +156,46 @@ describe("image workspace", () => {
     const onEdit = vi.fn().mockResolvedValue(undefined)
     render(<ImageModal isOpen onClose={vi.fn()} images={[beach]} onEdit={onEdit} />)
     fireEvent.click(screen.getByRole("button", { name: "Tamaño", exact: true }))
-    expect(screen.getByRole("status")).toHaveTextContent("puede añadir transparencia")
+    expect(screen.getByRole("status")).toHaveTextContent("sin recortar")
     fireEvent.change(screen.getByRole("spinbutton", { name: "Ancho en píxeles" }), { target: { value: "900" } })
     fireEvent.change(screen.getByRole("spinbutton", { name: "Alto en píxeles" }), { target: { value: "1600" } })
     fireEvent.click(screen.getByRole("button", { name: "Aplicar tamaño" }))
     await waitFor(() => expect(onEdit).toHaveBeenCalledWith(beach, expect.objectContaining({ operation: "resize", width: 900, height: 1600, aspectRatio: "900:1600" })))
+  })
+
+  it("turns a drawing plus words into an edit of the marked zone", async () => {
+    const onEdit = vi.fn().mockResolvedValue(undefined)
+    render(<ImageModal isOpen onClose={vi.fn()} images={[beach]} onEdit={onEdit} />)
+    fireEvent.click(screen.getByRole("button", { name: "Anotar", exact: true }))
+    draw()
+    fireEvent.change(screen.getByRole("textbox", { name: "Describir ediciones" }), { target: { value: "Pon aquí un faro" } })
+    fireEvent.click(screen.getByRole("button", { name: "Editar lo marcado" }))
+    await waitFor(() => expect(onEdit).toHaveBeenCalledOnce())
+    expect(onEdit.mock.calls[0][1].operation).toBe("edit")
+    expect(onEdit.mock.calls[0][1].prompt).toMatch(/Pon aquí un faro[\s\S]*Zona marcada por el usuario/)
+  })
+
+  it("applies the saved comments to the picture", async () => {
+    const onEdit = vi.fn().mockResolvedValue(undefined)
+    const noted = { ...beach, comments: [{ id: "c1", text: "Cielo más azul", x: 25, y: 10 }] }
+    render(<ImageModal isOpen onClose={vi.fn()} images={[noted]} onEdit={onEdit} />)
+    fireEvent.click(screen.getByRole("button", { name: "Comentar", exact: true }))
+    fireEvent.click(screen.getByRole("button", { name: "Aplicar comentario" }))
+    await waitFor(() => expect(onEdit).toHaveBeenCalledOnce())
+    expect(onEdit.mock.calls[0][1]).toMatchObject({ operation: "edit", prompt: expect.stringContaining("Cielo más azul (en el punto 25 % desde la izquierda, 10 % desde arriba)") })
+  })
+
+  it("offers the Facebook cover in one click and the edit tools from the lightbox", async () => {
+    const onEdit = vi.fn().mockResolvedValue(undefined)
+    const onStartEditing = vi.fn()
+    const { unmount } = render(<ImageModal isOpen onClose={vi.fn()} images={[beach]} onEdit={onEdit} />)
+    fireEvent.click(screen.getByRole("button", { name: "Tamaño", exact: true }))
+    fireEvent.click(screen.getByRole("button", { name: "Portada de Facebook" }))
+    await waitFor(() => expect(onEdit).toHaveBeenCalledWith(beach, expect.objectContaining({ operation: "edit", prompt: "Adapta este diseño para portada de Facebook." })))
+    unmount()
+    render(<ImageModal isOpen onClose={vi.fn()} images={[beach]} viewOnly onStartEditing={onStartEditing} />)
+    fireEvent.click(screen.getByRole("button", { name: "Editar imagen" }))
+    expect(onStartEditing).toHaveBeenCalledOnce()
   })
 
   it("requires confirmation before deleting and shares/downloads exactly the selected asset", async () => {

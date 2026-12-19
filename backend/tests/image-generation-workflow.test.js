@@ -622,3 +622,34 @@ test('composer prompt obedience (FLUX 1.1 Pro): "crea una imagen de un perro cel
   assert.doesNotMatch(sentPrompt, /\bbrown\b|\borange\b|\btan\b|\bgray\b|\bgrey\b|\bmerle\b|chiaroscuro|warm tungsten/i);
   assert.equal(res.body.files[0].ragArchetype, 'faithful_subject_focus');
 });
+
+// «quiero que sea rectángulo par aportada de Facebook» came back as an
+// unrelated car advert, then twice as the same square.
+const REPORTED_COVER = 'quiero que sea rectángulo par aportada de Facebook';
+for (const [via, body] of [
+  ['the composer', { aspectRatio: '1:1' }],
+  ['a reply to the image', { aspectRatio: '1:1', operation: 'edit', fileId: 'beach', replyToImage: true }],
+  ['the viewer', { aspectRatio: '1:1', operation: 'edit', fileId: 'beach' }],
+]) {
+  test(`the reported Facebook cover request from ${via} edits the same image into a wide canvas`, async () => {
+    const { request, calls } = await harness({ sourceAspect: '1:1' });
+    const res = await request({ prompt: REPORTED_COVER, ...body });
+    assert.ok(!res.body.error, res.body.error);
+    assert.equal(calls.generate.length, 0); assert.equal(calls.edit.length, 1);
+    const spec = calls.edit[0];
+    assert.equal(spec.aspectRatio, '16:9');
+    assert.equal(spec.canvas.width, 820); assert.equal(spec.canvas.height, 312);
+    assert.ok(!spec.maskBuffer);
+    assert.match(spec.prompt, /MISMO diseño/); assert.match(spec.prompt, /textos palabra por palabra/);
+    assert.equal(calls.saves[0].options.preservePixels, false); // not squeezed back into the source square
+    assert.equal(calls.saves[0].options.canvas.width, 820);
+    assert.equal(res.body.files[0].parentFileId, 'beach');
+  });
+}
+
+test('a wording-only change keeps the source frame whatever the format picker says', async () => {
+  const { request, calls } = await harness();
+  const res = await request({ prompt: 'cambia el texto a HOLA', aspectRatio: '1:1' });
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(calls.generate.length, 0); assert.equal(calls.edit[0].aspectRatio, '16:9');
+});

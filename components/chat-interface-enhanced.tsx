@@ -248,6 +248,7 @@ import {
 import MessageComponent from "./message-component"
 import { useMediaDeliveryProgress } from "@/hooks/use-media-delivery-progress"
 import { pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf } from "@/lib/media-delivery-refresh"
+import { isImageEditFollowup, latestAnswerImage } from '@/lib/chat/image-followup'
 import { imageAssetsFromMessages, type WorkspaceImage } from '@/lib/image-workspace'
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
 import { ErrorBoundary } from "./error-boundary"
@@ -12182,6 +12183,17 @@ But first, you need to connect your Spotify account securely using the button be
 
 
 
+      // No tool picked, and the last answer is a picture: «quiero que sea
+      // rectángulo para portada de Facebook» edits THAT picture.
+      const followupImage = !isFreePlan && !codingWorkspace && !githubConnectionRequest && !filesToSend.length
+        && isImageEditFollowup(msg)
+        ? latestAnswerImage(chatToUpdate?.messages || [], chatToUpdate?.id) : null;
+      if (followupImage?.fileId) {
+        const delivered = await handleImageGeneration(msg, undefined, undefined, { fileId: followupImage.fileId, operation: 'edit', replyToImage: true });
+        if (delivered) markQueuedSendSucceeded();
+        return;
+      }
+
       // Mark that we started handling the message so Stop button can appear immediately
       setSendingChatId(chatToUpdate?.id || userMessage.chatId || null);
       setIsSending(true);
@@ -15944,6 +15956,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
             // A picture clicked in the conversation opens as a plain
             // lightbox; the edit toolbar only comes with the image tool.
             viewOnly={!isImageGenerationActive}
+            onStartEditing={() => { setIsVideoGenerationActive(false); setIsImageGenerationActive(true); setChatType('image'); }}
             selectedModel={selectedImageModel ? { name: selectedImageModel, provider: providerForSelectedImageModel(selectedImageModel) } : undefined}
             onClose={() => {
               setImageWorkspaceTarget(null);

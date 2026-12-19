@@ -10858,7 +10858,7 @@ function publicUploadUrl(pathname) {
   return publicBase ? `${publicBase}${relative}` : relative;
 }
 
-async function cropImageToAspectRatio(imageBuffer, aspectRatio) {
+async function cropImageToAspectRatio(imageBuffer, aspectRatio, canvas = null) {
   const ratioConfig = IMAGE_ASPECT_RATIOS[normalizeImageAspectRatio(aspectRatio)];
   const metadata = await sharp(imageBuffer).metadata();
   const width = metadata.width || 0;
@@ -10866,8 +10866,13 @@ async function cropImageToAspectRatio(imageBuffer, aspectRatio) {
 
   if (!width || !height) return imageBuffer;
 
-  const targetRatio = ratioConfig.width / ratioConfig.height;
   const currentRatio = width / height;
+  // A platform canvas («portada de Facebook») only when the model painted it;
+  // a provider limited to 16:9 keeps 16:9 instead of losing a third of the
+  // design to a crop.
+  const canvasRatio = canvas ? canvas.width / canvas.height : 0;
+  const targetRatio = canvasRatio && Math.abs(Math.log(currentRatio / canvasRatio)) < 0.06
+    ? canvasRatio : ratioConfig.width / ratioConfig.height;
 
   if (Math.abs(currentRatio - targetRatio) < 0.01) {
     return sharp(imageBuffer).png().toBuffer();
@@ -10892,7 +10897,7 @@ async function cropImageToAspectRatio(imageBuffer, aspectRatio) {
 }
 
 // Helper function to save a base64 encoded image to the filesystem
-async function saveBase64Image(base64Data, userId, prompt, aspectRatio = '1:1', { preservePixels = false } = {}) {
+async function saveBase64Image(base64Data, userId, prompt, aspectRatio = '1:1', { preservePixels = false, canvas = null } = {}) {
   if (!base64Data) {
     throw new Error('No base64 data provided to save.');
   }
@@ -10913,7 +10918,7 @@ async function saveBase64Image(base64Data, userId, prompt, aspectRatio = '1:1', 
 
 
   const rawImageBuffer = Buffer.from(stripImageDataUrl(base64Data), 'base64');
-  const imageBuffer = preservePixels ? await sharp(rawImageBuffer).png().toBuffer() : await cropImageToAspectRatio(rawImageBuffer, aspectRatio);
+  const imageBuffer = preservePixels ? await sharp(rawImageBuffer).png().toBuffer() : await cropImageToAspectRatio(rawImageBuffer, aspectRatio, canvas);
   const { width, height } = await sharp(imageBuffer).metadata();
   await fs.writeFile(filepath, imageBuffer);
 
@@ -11054,12 +11059,13 @@ router.post(
       );
       if (isImplicitHistoryFollowup && chatId) {
         try {
-          if (require('../services/agents/media-intent').isImageFollowupCandidate(prompt)) {
+          if (require('../services/agents/media-intent').isImageFollowupCandidate(prompt)
+            || require('../services/media/image-turn-intent').continuesRecentImage(prompt)) {
             hasRecentImage = await require('../services/media/image-followup-context').chatHasRecentImage(prisma, { userId: req.user.id, chatId });
           }
         } catch (_) { hasRecentImage = false; }
       }
-      let operation = resolveImageOperation({ operation: requestedOperation, prompt, fileId, referenceFileIds, selection: editSelection, maskDataUrl, hasRecentImage });
+      let operation = resolveImageOperation({ operation: requestedOperation, prompt, fileId, referenceFileIds, selection: editSelection, maskDataUrl, hasRecentImage, imageComposer: true });
       if (operation === 'generate' && (fileId || referenceFileIds?.length || editSelection || maskDataUrl)) {
         return res.status(400).json({ error: 'Para trabajar sobre una imagen existente, elige editar.', code: 'E_PARAMS' });
       }
@@ -11105,13 +11111,20 @@ router.post(
       // («logo» → 1:1) and the picker default.
       let editWordedFrame = null;
       let explicitPromptAspect = null;
+      // A finished design moved to another format («quiero que sea rectángulo
+      // para portada de Facebook»). Never for a marked zone (the canvas is
+      // fixed) or a transparent cut-out.
+      const turnIntent = require('../services/media/image-turn-intent');
+      const adaptation = (operation === 'edit' && !editSelection && !maskDataUrl && !background)
+        ? turnIntent.detectAdaptationFrame(prompt) : null;
       try {
         const imageDirective = require('../services/agents/image-directive');
         const deliverable = (fileId || referenceFileIds?.length)
           ? imageDirective.detectReferenceDeliverableFrame(prompt)
           : (hasRecentImage ? imageDirective.detectFollowupDeliverableFrame(prompt) : null);
-        editWordedFrame = imageDirective.detectSpokenImageFrame(prompt) || deliverable;
-        const promptAspect = (deliverable && deliverable.frame) || require('../services/agents/media-intent').resolveImageAspectRatio(prompt);
+        editWordedFrame = (editSelection || maskDataUrl) ? null : (imageDirective.detectSpokenImageFrame(prompt) || deliverable || adaptation);
+        const viewerFrame = requestedOperation === 'reframe' && req.body.aspectRatio;
+        const promptAspect = viewerFrame ? null : (deliverable && deliverable.frame) || (adaptation && adaptation.frame) || require('../services/agents/media-intent').resolveImageAspectRatio(prompt);
         if (promptAspect) {
           explicitPromptAspect = normalizeImageAspectRatio(promptAspect);
           aspectRatio = explicitPromptAspect;
@@ -11222,6 +11235,16 @@ router.post(
           if (derived) aspectRatio = normalizeImageAspectRatio(derived);
         } catch (_) { /* keep the picker ratio */ }
       }
+
+      // Exact proportions of the result, for models that accept free sizes:
+      // the platform's canvas, the new frame, or the source picture itself.
+      const [ratioWidth, ratioHeight] = String(aspectRatio).split(':').map(Number);
+      const platformCanvas = adaptation?.canvas || (operation === 'generate' ? turnIntent.detectPlatformCanvas(prompt) : null);
+      const targetCanvas = platformCanvas
+        ? { width: platformCanvas.width, height: platformCanvas.height }
+        : (editCanvas && !editWordedFrame
+          ? { width: editCanvas.width, height: editCanvas.height }
+          : { width: ratioWidth || 1, height: ratioHeight || 1 });
 
       if (ADMIN_MANAGED_IMAGE_MODEL_NAMES.has(model)) {
         await modelSyncService.ensureStaticCatalogModels({ types: ['IMAGE'], maxAgeMs: modelSyncService.STATIC_CATALOG_MEMO_MS });
@@ -11347,6 +11370,9 @@ router.post(
               maskBounds: editCanvas?.maskBounds || null,
               isReplyToImage,
             }).prompt;
+          if (operation === 'edit' && adaptation && sourceImages.length === 1) {
+            editPrompt = turnIntent.adaptationPrompt(prompt, adaptation, { language: imageDirective.pickEditLanguage(prompt) });
+          }
           // Several inputs whose roles are certain (viewer-chosen canvas,
           // history canvas, ranked on evidence): name the canvas and the
           // material for the editor. A coin toss or a composition gets none.
@@ -11387,7 +11413,7 @@ router.post(
             mimeType: editCanvas.mimeType,
             referenceImages: sourceImages.slice(1).map((source) => ({ buffer: source.buffer, mimeType: source.mimeType })),
             maskBuffer: editCanvas.maskBuffer,
-            model, provider: engineProviderForPick(), aspectRatio, quality, n: imageCount, background,
+            model, provider: engineProviderForPick(), aspectRatio, quality, n: imageCount, background, canvas: targetCanvas,
             failover: false,
             signal: requestAbortController.signal,
             timeoutMs: imageProviderAttemptTimeoutMs(),
@@ -11439,6 +11465,7 @@ router.post(
           model: grokImageRequested ? model.replace(/^(?:x-ai|xai)\//i, '') : model,
           provider: engineProviderForPick(),
           aspectRatio,
+          canvas: targetCanvas,
           quality,
           n: imageCount,
           signal: requestAbortController.signal,
@@ -11534,7 +11561,7 @@ router.post(
         const persistedB64 = shouldFinishCanvas
           ? (await finishEditCanvas(Buffer.from(imageResult.b64, 'base64'), editCanvas)).toString('base64')
           : imageResult.b64;
-        const { imageUrl, fileId: newFileId, width, height } = await saveBase64Image(persistedB64, userId, prompt, aspectRatio, { preservePixels: shouldFinishCanvas });
+        const { imageUrl, fileId: newFileId, width, height } = await saveBase64Image(persistedB64, userId, prompt, aspectRatio, { preservePixels: shouldFinishCanvas, canvas: platformCanvas ? targetCanvas : null });
         generatedFiles.push({
           type: 'image',
           url: imageUrl,

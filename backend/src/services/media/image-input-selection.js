@@ -20,7 +20,7 @@ async function resolveImageGenerationFileId({ fileId, chatId, generationOnly, fi
  * image ("ahora en azul", "cambia el color del logo") edit that image instead
  * of starting from a blank text-to-image prompt.
  */
-function resolveImageOperation({ operation, prompt, fileId, referenceFileIds, selection, maskDataUrl, hasRecentImage = false } = {}) {
+function resolveImageOperation({ operation, prompt, fileId, referenceFileIds, selection, maskDataUrl, hasRecentImage = false, imageComposer = false } = {}) {
   if (operation && !['generate', 'edit', 'reframe'].includes(operation)) {
     const error = new Error('La operación de imagen no es válida.');
     error.code = 'E_PARAMS'; error.status = 400; throw error;
@@ -39,6 +39,9 @@ function resolveImageOperation({ operation, prompt, fileId, referenceFileIds, se
   });
   if (classified.operation === 'reframe') return 'reframe';
   if (hasInputs || classified.operation === 'edit') return 'edit';
+  // In the image composer a message works on the picture being created unless
+  // it clearly describes another one.
+  if (imageComposer && hasRecentImage && require('./image-turn-intent').continuesRecentImage(prompt)) return 'edit';
   // New requests never inherit a historical image merely because the chosen
   // model supports editing. History is consulted only for edit/reframe.
   return 'generate';
