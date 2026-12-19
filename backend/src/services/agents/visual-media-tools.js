@@ -579,11 +579,16 @@ const editImage = {
         && freshImageIds === 0
         && editDirective.operation !== 'remove-background'
       );
+      const turnIntent = require('../media/image-turn-intent');
+      // The model may paraphrase the tool instruction: the user's words win.
+      const adaptation = (isImplicitHistoryContinuation && !reframe)
+        ? (turnIntent.detectAdaptationFrame(cleanInstruction) || turnIntent.detectAdaptationFrame(String(ctx.userQuery || ''))) : null;
+      if (adaptation) editDirective.prompt = turnIntent.adaptationPrompt(cleanInstruction, adaptation, { language: imageDirective.pickEditLanguage(cleanInstruction) });
       const spokenFrame = reframe ? null : imageDirective.detectSpokenImageFrame(cleanInstruction);
       const deliverableFrame = (reframe || spokenFrame)
         ? null
         : (imageDirective.detectReferenceDeliverableFrame(cleanInstruction)
-          || (isImplicitHistoryContinuation ? imageDirective.detectFollowupDeliverableFrame(cleanInstruction) : null));
+          || (isImplicitHistoryContinuation ? (adaptation || imageDirective.detectFollowupDeliverableFrame(cleanInstruction)) : null));
       const wordedFrame = spokenFrame || deliverableFrame;
       const ratio = reframe ? (aspectRatio || reframe.frame) : (wordedFrame ? (aspectRatio || wordedFrame.frame) : null);
 
@@ -673,6 +678,7 @@ const editImage = {
           n: count || 1,
           failover: false,
           aspectRatio: ratio,
+          canvas: adaptation?.canvas || (canvas ? { width: canvas.width, height: canvas.height } : undefined),
           signal: ctx.signal,
         });
       }
