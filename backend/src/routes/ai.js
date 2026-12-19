@@ -10432,18 +10432,10 @@ router.post('/stop-stream', authenticateToken, async (req, res) => {
   const uid = req.user?.id || req.user?.userId;
   const chatId = String(req.body?.chatId || '').trim();
 
-  // Look up the controller under the caller's own namespaced key so a user
-  // can only stop their OWN in-flight stream (no cross-tenant abort, and no
-  // shared-key overwrite between two users reusing the same client streamId).
+  // Caller-namespaced key so a user can only stop their own in-flight stream
+  // (no cross-tenant abort or collision between users reusing a streamId).
   const controller = streamControllers.get(`${req.user.id}:${streamId}`);
-
-  let documentStopped = false;
-  if (chatId && uid && (!controller || controller.__documentEdit === chatId)) {
-    try {
-      documentStopped = await require('../services/document-editor/document-turn')
-        .updateDocumentTurn(prisma, { userId: uid, chatId, streamId }, { stop: true }) === 'stop';
-    } catch { /* The local controller still works when persistence is unavailable. */ }
-  }
+  const documentStopped = await stopPersistedDocumentTurn(uid, chatId, streamId, controller);
   const documentOnly = req.body?.scope === 'document' || !!controller?.__documentEdit || documentStopped;
   if (controller && (!documentOnly || (chatId && controller.__documentEdit === chatId))) {
     controller.abort();
@@ -10507,6 +10499,17 @@ router.post('/stop-stream', authenticateToken, async (req, res) => {
     ...(!stopped ? { alreadyFinished: true } : {}),
   });
 });
+
+async function stopPersistedDocumentTurn(uid, chatId, streamId, controller) {
+  if (!chatId || !uid || (controller && controller.__documentEdit !== chatId)) return false;
+  try {
+    return await require('../services/document-editor/document-turn')
+      .updateDocumentTurn(prisma, { userId: uid, chatId, streamId }, { stop: true }) === 'stop';
+  } catch {
+    // The local controller still works when persistence is unavailable.
+    return false;
+  }
+}
 
 // // ✅ Generate AI image response
 router.post(
