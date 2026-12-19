@@ -25,6 +25,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 
 const F = require('./helpers/synthetic-word');
 const { wordHttpApp } = require('./helpers/word-http-app');
@@ -373,5 +374,205 @@ test('wordHttpApp.close() waits for in-flight upload handler and post-response c
         documentIntentAnalyzer.analyzeBatch = origAnalyzeBatch;
       },
     );
+  }
+});
+
+test('scheduleOpenAiFilesUpload registers real background work before idle on both sync and async upload callers', async () => {
+  // Real local loopback HTTP stub for OpenAI Files API (POST /files): exercises
+  // the unmodified production `scheduleOpenAiFilesUpload` -> `uploadToOpenAiFiles`
+  // -> OpenAI SDK -> `trackBackgroundPromise` -> `prisma.file.updateMany` chain
+  // without stubbing the scheduler or masking tracking.
+  let nextReplyId = 'file-local-sync-001';
+  let currentGate = Promise.resolve();
+  let onRequestHit = null;
+  const requests = [];
+
+  const mockOpenAiServer = await new Promise((resolve, reject) => {
+    const srv = http.createServer(async (req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', async () => {
+        requests.push({ method: req.method, url: req.url, bytes: Buffer.concat(chunks).length });
+        if (onRequestHit) {
+          const notify = onRequestHit;
+          onRequestHit = null;
+          notify();
+        }
+        await currentGate;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          id: nextReplyId,
+          object: 'file',
+          bytes: 128,
+          created_at: 1700000000,
+          filename: 'synthetic.docx',
+          purpose: 'assistants',
+        }));
+      });
+    });
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+
+  const mockBaseUrl = `http://127.0.0.1:${mockOpenAiServer.address().port}`;
+  const savedEnv = {
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+    OPENAI_BASE_URL: process.env.OPENAI_BASE_URL,
+    SIRAGPT_OPENAI_FILES_UPLOAD: process.env.SIRAGPT_OPENAI_FILES_UPLOAD,
+  };
+
+  try {
+    // 1) Sync upload caller (`processFilesInParallel`)
+    {
+      const h = await wordHttpApp();
+      let finalized = false;
+      let releaseSyncGate;
+      currentGate = new Promise((r) => { releaseSyncGate = r; });
+      nextReplyId = 'file-local-sync-001';
+      let hitSyncReq;
+      const syncReqReached = new Promise((r) => { hitSyncReq = r; });
+      onRequestHit = hitSyncReq;
+
+      await runWithSafeTeardown(
+        async () => {
+          process.env.OPENAI_API_KEY = 'synthetic-local-files-test-key-sync';
+          process.env.OPENAI_BASE_URL = mockBaseUrl;
+          delete process.env.SIRAGPT_OPENAI_FILES_UPLOAD;
+
+          let updateManyRootExisted = false;
+          let updateManyCalledWithId = null;
+          const origUpdateMany = prisma.file.updateMany;
+          prisma.file.updateMany = async (args) => {
+            updateManyRootExisted = fs.existsSync(h.root);
+            updateManyCalledWithId = args?.data?.openaiFileId || null;
+            return origUpdateMany.call(prisma.file, args);
+          };
+
+          const src = F.word(F.heading('OpenAI Sync') + F.p(F.run('Sincrónica rastreada.')) + F.last);
+          const form = new FormData();
+          form.append('files', new Blob([src], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }), 'Sync_OpenAI.docx');
+          const uploadRes = await h.api('/api/files/upload', { method: 'POST', body: form });
+          assert.equal(uploadRes.status, 200);
+          const uploadJson = await uploadRes.json();
+          assert.equal(uploadJson.files[0].success, true);
+          assert.equal(uploadJson.files[0].openaiFileId, null, 'sync upload must not wait for OpenAI Files');
+          const fileId = uploadJson.files[0].id;
+
+          await syncReqReached;
+          const stateBeforeClose = h.filesRouter.getAsyncFileProcessingState();
+          assert.ok(stateBeforeClose.backgroundPending >= 1, 'scheduleOpenAiFilesUpload must register pending background work synchronously');
+
+          let timeoutErr = null;
+          await assert.rejects(
+            () => h.close({ asyncFileDrainTimeoutMs: 120 }),
+            (err) => {
+              timeoutErr = err;
+              return Boolean(
+                err
+                && err.code === 'ASYNC_FILE_PROCESSING_DRAIN_TIMEOUT'
+                && err.backgroundPending >= 1
+                && err.retainedRoot === h.root
+                && err.cleanupState?.stubsRestored === false
+                && err.cleanupState?.rootRemoved === false,
+              );
+            },
+            'close() must NOT declare idle while real scheduleOpenAiFilesUpload HTTP call is in flight',
+          );
+
+          releaseSyncGate();
+          const postClean = await timeoutErr.finalizeAfterDrain({ timeoutMs: 5_000, removeRoot: true });
+          finalized = true;
+          assert.equal(postClean.cleaned, true);
+          assert.equal(postClean.rootRemoved, true);
+          assert.equal(updateManyCalledWithId, 'file-local-sync-001');
+          assert.equal(updateManyRootExisted, true, 'root must stay intact until OpenAI background patch completes');
+          assert.equal(h.filesDb.files.get(fileId).openaiFileId, 'file-local-sync-001');
+          assert.equal(fs.existsSync(h.root), false);
+        },
+        async () => {
+          releaseSyncGate();
+          if (!finalized) {
+            await h.finalizeDeferredCleanup({ timeoutMs: 5_000, removeRoot: true });
+            finalized = true;
+          }
+        },
+      );
+    }
+
+    // 2) Async upload caller (`processFileAfterFastUpload` via `asyncProcessing=true`)
+    {
+      const h = await wordHttpApp();
+      let closed = false;
+      let releaseAsyncGate;
+      currentGate = new Promise((r) => { releaseAsyncGate = r; });
+      nextReplyId = 'file-local-async-002';
+      let hitAsyncReq;
+      const asyncReqReached = new Promise((r) => { hitAsyncReq = r; });
+      onRequestHit = hitAsyncReq;
+
+      await runWithSafeTeardown(
+        async () => {
+          process.env.OPENAI_API_KEY = 'synthetic-local-files-test-key-async';
+          process.env.OPENAI_BASE_URL = mockBaseUrl;
+          delete process.env.SIRAGPT_OPENAI_FILES_UPLOAD;
+
+          let closeDone = false;
+          let updateManyBeforeClose = false;
+          let updateManyRootExisted = false;
+          const origUpdateMany = prisma.file.updateMany;
+          prisma.file.updateMany = async (args) => {
+            updateManyBeforeClose = !closeDone;
+            updateManyRootExisted = fs.existsSync(h.root);
+            return origUpdateMany.call(prisma.file, args);
+          };
+
+          const src = F.word(F.heading('OpenAI Async') + F.p(F.run('Asincrónica rastreada.')) + F.last);
+          const form = new FormData();
+          form.append('asyncProcessing', 'true');
+          form.append('files', new Blob([src], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }), 'Async_OpenAI.docx');
+          const uploadRes = await h.api('/api/files/upload', { method: 'POST', body: form });
+          assert.equal(uploadRes.status, 200);
+          const uploadJson = await uploadRes.json();
+          assert.equal(uploadJson.files[0].success, true);
+          const fileId = uploadJson.files[0].id;
+
+          await asyncReqReached;
+          const closePromise = h.close({ asyncFileDrainTimeoutMs: 5_000 }).then((res) => {
+            closeDone = true;
+            return res;
+          });
+          await new Promise((r) => setTimeout(r, 60));
+          assert.equal(closeDone, false, 'close() must NOT declare idle while async caller OpenAI upload is pending');
+
+          releaseAsyncGate();
+          const closeRes = await closePromise;
+          closed = true;
+          assert.equal(closeRes.drain.drained, true);
+          assert.equal(updateManyBeforeClose, true, 'async caller OpenAI patch must finish before close() returns');
+          assert.equal(updateManyRootExisted, true);
+          assert.equal(h.filesDb.files.get(fileId).openaiFileId, 'file-local-async-002');
+          assert.equal(fs.existsSync(h.root), false);
+        },
+        async () => {
+          releaseAsyncGate();
+          if (!closed) {
+            await h.finalizeDeferredCleanup({ timeoutMs: 5_000, removeRoot: true });
+            closed = true;
+          }
+        },
+      );
+    }
+
+    assert.equal(requests.length, 2, 'both sync and async upload callers must issue real loopback OpenAI Files requests');
+    assert.ok(requests.every((r) => r.method === 'POST' && r.url === '/files' && r.bytes > 0));
+  } finally {
+    await new Promise((resolve) => {
+      mockOpenAiServer.close(resolve);
+      mockOpenAiServer.closeAllConnections();
+    });
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });

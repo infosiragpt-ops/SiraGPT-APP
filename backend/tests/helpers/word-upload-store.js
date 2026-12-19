@@ -40,6 +40,16 @@ function installInMemoryPrisma(prisma) {
     files.set(next.id, next);
     return { ...next };
   });
+  patch(prisma.file, 'updateMany', async ({ where = {}, data = {} } = {}) => {
+    let count = 0;
+    for (const [id, row] of files.entries()) {
+      if (matches(row, where)) {
+        files.set(id, { ...row, ...data, updatedAt: new Date() });
+        count += 1;
+      }
+    }
+    return { count };
+  });
   patch(prisma.file, 'findMany', async ({ where = {} } = {}) => (
     Array.from(files.values()).filter((row) => matches(row, where)).map((row) => ({ ...row }))
   ));

@@ -400,7 +400,7 @@ async function uploadToOpenAiFiles(file) {
 // id). Never make the user wait for it: run it after the upload settles and
 // patch the row when it lands.
 function scheduleOpenAiFilesUpload(prismaClient, fileRecordId, file) {
-  return Promise.resolve()
+  const work = Promise.resolve()
     .then(() => uploadToOpenAiFiles(file))
     .then(async (openaiFileId) => {
       if (!openaiFileId) return;
@@ -412,6 +412,13 @@ function scheduleOpenAiFilesUpload(prismaClient, fileRecordId, file) {
     .catch((err) => {
       console.warn('[files] OpenAI Files background upload failed:', err?.message || err);
     });
+  // Register synchronously in module scope so every caller (sync and async)
+  // is tracked before idle is declared, while keeping this function snippet
+  // self-contained for VM-isolated unit tests (files-background-upload.test.js).
+  if (typeof trackBackgroundPromise === 'function') {
+    trackBackgroundPromise(work);
+  }
+  return work;
 }
 
 
@@ -864,7 +871,7 @@ async function processFilesInParallel(files, userId, prismaClient) {
           where: { id: fileRecord.id },
           data: { mimeType: file.mimetype, extractedText: result.extractedText },
         });
-        trackBackgroundPromise(scheduleOpenAiFilesUpload(prismaClient, fileRecord.id, file));
+        scheduleOpenAiFilesUpload(prismaClient, fileRecord.id, file);
         await fileProcessingStatus.setStage(prismaClient, fileRecord.id, 'extracting', {
           userId,
           durationMs: result?.timings?.totalMs || (Date.now() - extractStarted),
@@ -1013,7 +1020,7 @@ async function processFileAfterFastUpload(file, userId, prismaClient, fileRecord
       data: { mimeType: file.mimetype, extractedText: result.extractedText },
     });
     // Optional OpenAI Files id: patched in the background, never delays «ready».
-    trackBackgroundPromise(scheduleOpenAiFilesUpload(prismaClient, fileRecord.id, file));
+    scheduleOpenAiFilesUpload(prismaClient, fileRecord.id, file);
     await fileProcessingStatus.setStage(prismaClient, fileRecord.id, 'extracting', {
       userId,
       durationMs: result?.timings?.totalMs || (Date.now() - extractStarted),
