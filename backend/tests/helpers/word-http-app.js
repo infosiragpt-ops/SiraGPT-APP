@@ -93,6 +93,17 @@ async function wordHttpApp() {
   const edit = (prompt, fileIds, key, extra = {}) => post('/api/ai/document-edit',
     { prompt, fileIds, chatId: 'chat-1', idempotencyKey: key, streamId: 'stream-' + key,
       model: 'gpt-6-luna', provider: 'OpenAI', ...extra });
+  let serverClosePromise = null;
+  const stopServer = () => {
+    closing = true;
+    if (!serverClosePromise) {
+      serverClosePromise = new Promise(resolve => {
+        server.close(resolve);
+        server.closeAllConnections();
+      });
+    }
+    return serverClosePromise;
+  };
   let finalized = false;
   let rootRemoved = false;
   const finalizeResources = ({ removeRoot = true } = {}) => {
@@ -116,10 +127,31 @@ async function wordHttpApp() {
       fs.rmSync(root, { force: true, recursive: true });
     }
   };
+  const enrichDrainTimeoutError = (err) => {
+    // Do NOT restore stubs or delete `root` while async work is still active:
+    // doing so causes late tasks to hit real unmocked Prisma / ENOENT and
+    // destroys evidence. Mark worker tainted and expose explicit post-idle finalizer.
+    err.drainIncomplete = true;
+    err.cleanupDeferred = true;
+    err.retainedRoot = root;
+    err.cleanupState = {
+      stubsRestored: finalized,
+      rootRemoved,
+      workerTainted: true,
+    };
+    err.finalizeAfterDrain = finalizeDeferredCleanup;
+    return err;
+  };
   const finalizeDeferredCleanup = async ({ timeoutMs = 5_000, removeRoot = false } = {}) => {
-    const drain = typeof filesRouter.waitForAsyncFileProcessing === 'function'
-      ? await filesRouter.waitForAsyncFileProcessing({ timeoutMs, sealOnIdle: true })
-      : { drained: true };
+    await stopServer();
+    let drain = { drained: true };
+    try {
+      if (typeof filesRouter.waitForAsyncFileProcessing === 'function') {
+        drain = await filesRouter.waitForAsyncFileProcessing({ timeoutMs, sealOnIdle: true });
+      }
+    } catch (err) {
+      throw enrichDrainTimeoutError(err);
+    }
     finalizeResources({ removeRoot });
     return {
       cleaned: true,
@@ -130,8 +162,7 @@ async function wordHttpApp() {
     };
   };
   const close = async ({ asyncFileDrainTimeoutMs = 5_000 } = {}) => {
-    closing = true;
-    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+    await stopServer();
     let drain = { drained: true };
     try {
       if (typeof filesRouter.waitForAsyncFileProcessing === 'function') {
@@ -141,19 +172,7 @@ async function wordHttpApp() {
         });
       }
     } catch (err) {
-      // Do NOT restore stubs or delete `root` while async work is still active:
-      // doing so causes late tasks to hit real unmocked Prisma / ENOENT and
-      // destroys evidence. Mark worker tainted and expose explicit post-idle finalizer.
-      err.drainIncomplete = true;
-      err.cleanupDeferred = true;
-      err.retainedRoot = root;
-      err.cleanupState = {
-        stubsRestored: false,
-        rootRemoved: false,
-        workerTainted: true,
-      };
-      err.finalizeAfterDrain = finalizeDeferredCleanup;
-      throw err;
+      throw enrichDrainTimeoutError(err);
     }
     finalizeResources({ removeRoot: true });
     return {
