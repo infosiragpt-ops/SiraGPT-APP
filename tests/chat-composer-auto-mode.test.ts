@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import path from "node:path"
 import { describe, it } from "node:test"
-import { detectComposerAutoMode, __test } from "../lib/chat/composer-auto-mode"
+import { detectComposerAutoMode, extractSpokenImageSettings, hasExplicitSearchOrComputerCommand, __test } from "../lib/chat/composer-auto-mode"
 
 const mode = (input: string, ctx?: Parameters<typeof detectComposerAutoMode>[1]) => detectComposerAutoMode(input, ctx)?.mode ?? null
 
@@ -70,5 +72,149 @@ describe("composer auto mode — deterministic intent → tool chip", () => {
     assert.equal(__test.extractImageCount("dame 12 imagenes"), 4, "clamped to the picker maximum")
     assert.equal(__test.extractMusicDuration("una pista de 45 segundos"), 45)
     assert.equal(__test.cleanVoicePrompt("Lee este texto: buenas noches a todos"), "buenas noches a todos")
+  })
+
+  it("extracts spoken aspect ratio, quality, and count even with colloquial phrasing or typos", () => {
+    assert.deepEqual(
+      extractSpokenImageSettings("quiero que sea rectángulo par aportada de Facebook"),
+      { imageAspectRatio: "16:9" },
+    )
+    assert.deepEqual(
+      extractSpokenImageSettings("quiero que sea rectangular para portada de Facebook"),
+      { imageAspectRatio: "16:9" },
+    )
+    assert.deepEqual(
+      extractSpokenImageSettings("dame 3 versiones verticales en 4K para historia de Instagram"),
+      { imageAspectRatio: "9:16", imageCount: 3, imageQuality: "4K" },
+    )
+    assert.deepEqual(
+      extractSpokenImageSettings("quiero que sea vertical para historia de Facebook"),
+      { imageAspectRatio: "9:16" },
+    )
+    assert.deepEqual(
+      extractSpokenImageSettings("ahora en 16x9 en 2k"),
+      { imageAspectRatio: "16:9", imageQuality: "2K" },
+    )
+  })
+
+  it("keeps document deliverables mentioning a cover or image on their document mode", () => {
+    assert.equal(mode("crea un word con portada de tesis"), "docx")
+    assert.equal(mode("hazme una ppt con esta imagen de fondo"), "pptx")
+    assert.equal(mode("crea una imagen basada en este documento"), "image")
+  })
+
+  it("never auto-activates Imágenes for social post/copy text requests mentioning a photo or image, while preserving legitimate image creation", () => {
+    const imgAttachment = [{ name: "turnitin.png", mimeType: "image/png" }]
+    for (const text of [
+      "hazme un post para Facebook con esta imagen",
+      "crea un post para LinkedIn sobre esta foto",
+      "dame un copy para esta foto",
+      "dame un copy para esta imagen",
+      "dame un copy en la imagen",
+      "con esta imagen hazme un post para Facebook",
+      "dame 3 opciones de copy para esta imagen",
+      "quiero que me hagas un post para Facebook con esta imagen",
+      "genera un caption para esta imagen",
+      "dame una descripción de esta imagen",
+      "hazme un título para esta portada",
+      "make a Facebook post with this image",
+      "create a caption for this photo",
+      "escribe un copy en la imagen",
+      "escríbeme un copy en la imagen",
+      "escríbeme un copy para esta imagen",
+    ]) {
+      assert.equal(mode(text), null, `without attachment: ${text}`)
+      assert.equal(mode(text, { attachments: imgAttachment }), null, `with attachment: ${text}`)
+    }
+
+    // Legitimate image creation mentioning a post/copy as destination or detail still activates Imágenes
+    const fbImg = detectComposerAutoMode("hazme una imagen horizontal para un post para Facebook")
+    assert.equal(fbImg?.mode, "image")
+    assert.equal(fbImg?.settings.imageAspectRatio, "16:9")
+
+    const igImg = detectComposerAutoMode("genera una foto cuadrada para un post de Instagram")
+    assert.equal(igImg?.mode, "image")
+    assert.equal(igImg?.settings.imageAspectRatio, "1:1")
+
+    const bannerCopy = detectComposerAutoMode("crea un banner para Facebook con el copy Oferta")
+    assert.equal(bannerCopy?.mode, "image")
+    assert.equal(bannerCopy?.settings.imageAspectRatio, "16:9")
+
+    const leadingPost = detectComposerAutoMode("para un post de Instagram crea una imagen cuadrada de un café")
+    assert.equal(leadingPost?.mode, "image")
+    assert.equal(leadingPost?.settings.imageAspectRatio, "1:1")
+
+    // PR #1158 framing request with portada keeps image settings
+    const fbCover = detectComposerAutoMode("quiero que sea rectángulo par aportada de Facebook")
+    assert.equal(fbCover?.mode, "image")
+    assert.equal(fbCover?.settings.imageAspectRatio, "16:9")
+
+    // Mixed search/computer + generation must not flip Imágenes chip (handled by agentic runtime)
+    assert.equal(hasExplicitSearchOrComputerCommand("busca en internet tendencias de diseño 2026 y crea una imagen para Instagram"), true)
+    assert.equal(hasExplicitSearchOrComputerCommand("busca en vivo ofertas de laptops y crea un banner para Facebook"), true)
+    assert.equal(hasExplicitSearchOrComputerCommand("abre tu computadora y búscame ofertas de prendas de vestir de mujer"), true)
+    assert.equal(hasExplicitSearchOrComputerCommand("reserva una cita médica mañana"), true)
+    assert.equal(hasExplicitSearchOrComputerCommand("agenda una cita en el DMV"), true)
+    assert.equal(hasExplicitSearchOrComputerCommand("abre https://clinica.pe y reserva una cita"), true)
+    assert.equal(hasExplicitSearchOrComputerCommand("entra a https://clinica.pe y crea un banner con su logo"), true)
+    assert.equal(hasExplicitSearchOrComputerCommand("crea un banner con el texto: reserva una cita y abre https://clinica.pe"), true)
+    assert.equal(hasExplicitSearchOrComputerCommand("crea un banner usando el logo de https://clinica.pe"), true)
+    // Real navigation/open commands with QUOTED destination URLs must remain detected
+    assert.equal(hasExplicitSearchOrComputerCommand('abre "https://example.com" y luego crea un banner'), true)
+    assert.equal(hasExplicitSearchOrComputerCommand('entra a "https://example.com" y crea un banner con su logo'), true)
+    assert.equal(hasExplicitSearchOrComputerCommand('visita «https://example.com» y hazme un afiche'), true)
+    assert.equal(hasExplicitSearchOrComputerCommand("abre 'https://example.com' y reserva una cita"), true)
+    assert.equal(hasExplicitSearchOrComputerCommand('abre "www.example.com" y luego crea un banner'), true)
+    assert.notEqual(mode('abre "https://example.com" y luego crea un banner'), "image")
+    assert.notEqual(mode('entra a "https://example.com" y crea un banner con su logo'), "image")
+    assert.notEqual(mode('visita «https://example.com» y hazme un afiche'), "image")
+    // Same URL as printed text ON a banner or image stays image creation/edit
+    assert.equal(hasExplicitSearchOrComputerCommand('crea un banner con el texto "https://example.com"'), false)
+    assert.equal(hasExplicitSearchOrComputerCommand('crea un banner para Facebook que diga "https://example.com"'), false)
+    assert.equal(hasExplicitSearchOrComputerCommand('crea un banner con el texto: visita "https://example.com"'), false)
+    assert.equal(hasExplicitSearchOrComputerCommand('escribe "https://example.com" en la imagen'), false)
+    assert.equal(hasExplicitSearchOrComputerCommand('cambia el texto de la imagen a "visita https://example.com"'), false)
+    assert.equal(mode('crea un banner con el texto "https://example.com"'), "image")
+    assert.equal(mode('crea un banner para Facebook que diga "https://example.com"'), "image")
+    assert.equal(mode('crea un banner con el texto: visita "https://example.com"'), "image")
+    assert.equal(hasExplicitSearchOrComputerCommand("crea un banner para Facebook con el copy Oferta"), false)
+    assert.equal(hasExplicitSearchOrComputerCommand("cambia el copy de la imagen a Oferta"), false)
+    assert.equal(hasExplicitSearchOrComputerCommand("cambia las fuentes de la imagen y pon Oferta"), false)
+    // Quoted/printed ad copy and printed URLs on banners/posters must NOT be mistaken for booking or browsing commands
+    assert.equal(hasExplicitSearchOrComputerCommand("crea un banner para una clínica con el texto: reserva una cita"), false)
+    assert.equal(hasExplicitSearchOrComputerCommand('crea un afiche para clínica con el texto "agenda una cita hoy"'), false)
+    assert.equal(hasExplicitSearchOrComputerCommand("crea un banner para Facebook que diga https://clinica.pe"), false)
+    assert.equal(hasExplicitSearchOrComputerCommand("crea un afiche con la web www.clinica-lima.pe y el copy Oferta"), false)
+    assert.equal(hasExplicitSearchOrComputerCommand("crea un banner para una clínica con el texto: visita https://clinica.pe"), false)
+    assert.equal(hasExplicitSearchOrComputerCommand("escribe https://clinica.pe en la imagen"), false)
+    assert.equal(hasExplicitSearchOrComputerCommand("cambia el texto de la imagen a: reserva una cita"), false)
+    assert.equal(hasExplicitSearchOrComputerCommand('cambia el copy de la imagen a "busca tu oferta hoy"'), false)
+    assert.equal(mode("crea un banner para una clínica con el texto: reserva una cita"), "image")
+    assert.equal(mode('crea un afiche para clínica con el texto "agenda una cita hoy"'), "image")
+    assert.equal(mode("crea un banner para Facebook que diga https://clinica.pe"), "image")
+    assert.equal(mode("crea un afiche con la web www.clinica-lima.pe y el copy Oferta"), "image")
+    assert.equal(mode("crea un banner para una clínica con el texto: visita https://clinica.pe"), "image")
+    assert.notEqual(mode("busca en internet tendencias de diseño 2026 y crea una imagen para Instagram"), "image")
+    assert.notEqual(mode("busca en vivo ofertas de laptops y crea un banner para Facebook"), "image")
+    assert.notEqual(mode("investiga en internet precios de café en Lima y genera un afiche con los resultados"), "image")
+    assert.notEqual(mode("entra a https://clinica.pe y crea un banner con su logo"), "image")
+    assert.notEqual(mode("crea un banner con el texto: reserva una cita y abre https://clinica.pe"), "image")
+  })
+
+  it("integrates spoken image settings into handleImageGeneration while preserving PR #1158 follow-up routes", () => {
+    const chatSource = fs.readFileSync(
+      path.join(process.cwd(), "components", "chat-interface-enhanced.tsx"),
+      "utf8",
+    )
+    assert.match(chatSource, /import \{ extractSpokenImageSettings, isImageEditFollowup, latestAnswerImage \} from '@\/lib\/chat\/image-followup'/)
+    assert.match(chatSource, /const spokenImageSettings = extractSpokenImageSettings\(prompt\);/)
+    assert.match(chatSource, /aspectRatio: effectiveAspectRatio,\s*quality: effectiveQuality,\s*imageCount: effectiveImageCount,/)
+    assert.match(chatSource, /latestAnswerImage\(chatToUpdate\?\.messages \|\| \[\], chatToUpdate\?\.id\)/)
+    assert.match(chatSource, /const isAttachedImageEditTurn = !isFreePlan/)
+    assert.match(chatSource, /const explicitSearchOrComputerCommand = hasExplicitSearchOrComputerCommand\(msg\);/)
+    assert.match(chatSource, /const hasCurrentTurnMediaRoute = !hasDedicatedConnector/)
+    assert.match(chatSource, /const hasRecentImageEditFollowup = !isFreePlan/)
+    assert.match(chatSource, /&& !imageOnlyTurn\s*&& !hasCurrentTurnMediaRoute\s*&& !hasRecentImageEditFollowup/)
+    assert.match(chatSource, /const followupEditTarget = !imageEditTarget/)
   })
 })

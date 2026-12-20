@@ -248,7 +248,7 @@ import {
 import MessageComponent from "./message-component"
 import { useMediaDeliveryProgress } from "@/hooks/use-media-delivery-progress"
 import { pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf } from "@/lib/media-delivery-refresh"
-import { isImageEditFollowup, latestAnswerImage } from '@/lib/chat/image-followup'
+import { extractSpokenImageSettings, isImageEditFollowup, latestAnswerImage } from '@/lib/chat/image-followup'
 import { imageAssetsFromMessages, type WorkspaceImage } from '@/lib/image-workspace'
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
 import { ErrorBoundary } from "./error-boundary"
@@ -497,6 +497,7 @@ import {
   type VoiceModel,
 } from "@/lib/chat/media-composer-config"
 import { detectComposerAutoMode, type ComposerAutoMode } from "@/lib/chat/composer-auto-mode"
+import { hasExplicitSearchOrComputerCommand } from "@/lib/chat/composer-auto-mode"
 import {
   MEDIA_MENU_DOT_CLASS,
   MEDIA_MENU_ICON_GLYPH_CLASS,
@@ -7670,7 +7671,21 @@ But first, you need to connect your Spotify account securely using the button be
     if (shouldAutoActivateVideoGeneration(draft)) return; // owned by the video effect
     if (draftIsMediaUnderstanding) return; // a recording to transcribe/summarize, not a tool to switch on
     const decision = detectComposerAutoMode(draft, { attachments: uploadedFiles as any });
-    if (!decision) return;
+    if (!decision) {
+      if (isImageGenerationActive && !isImageAnalysisPrompt(draft)) {
+        const spoken = extractSpokenImageSettings(draft);
+        if (spoken.imageAspectRatio && IMAGE_ASPECT_RATIO_OPTIONS.some((option) => option.value === spoken.imageAspectRatio) && selectedImageAspectRatio !== spoken.imageAspectRatio) {
+          setSelectedImageAspectRatio(spoken.imageAspectRatio as ImageAspectRatio);
+        }
+        if (spoken.imageCount && (IMAGE_COUNT_OPTIONS as readonly number[]).includes(spoken.imageCount) && selectedImageCount !== spoken.imageCount) {
+          setSelectedImageCount(spoken.imageCount as ImageGenerationCount);
+        }
+        if (spoken.imageQuality && (IMAGE_QUALITY_OPTIONS as readonly string[]).includes(spoken.imageQuality) && selectedImageQuality !== spoken.imageQuality) {
+          setSelectedImageQuality(spoken.imageQuality as ImageQuality);
+        }
+      }
+      return;
+    }
     const anyToolActive =
       isWebSearchActive ||
       isImageGenerationActive ||
@@ -9982,7 +9997,7 @@ But first, you need to connect your Spotify account securely using the button be
           chunkTemps.forEach((tf, idx) => {
             const mergedFile = merged[idx];
             if (!mergedFile || !(tf.file instanceof File) || !String(tf.type || "").startsWith("image/")) return;
-            void recognizeImageWithRetry(tf.file).then((ocr) => {
+            void recognizeImageWithRetry(tf.file, { timeoutMs: 4500 }).then((ocr) => {
               if (!ocr.text) return;
               setUploadedFiles((cur: any[]) => {
                 const next = cur.map((f: any) =>
@@ -11491,23 +11506,6 @@ But first, you need to connect your Spotify account securely using the button be
       return; // Stop further execution
     }
     let filesToSend = composerFiles.length ? [...composerFiles] : mediaFollowupFiles;
-    const imageAttachments = filesToSend.filter((file: any) =>
-      String(file?.type || file?.mimeType || "").startsWith("image/"),
-    );
-    if (imageAttachments.length > 0) {
-      const wantsTranscription = looksLikeTranscriptionRequest(msg);
-      const weakOcr = imageAttachments.some((file: any) =>
-        isWeakOcrText(file?.extractedText, file?.ocr?.confidence),
-      );
-      if (wantsTranscription || weakOcr) {
-        try {
-          filesToSend = await enrichImageFilesWithClientOcr(filesToSend, {
-            prompt: msg,
-            force: wantsTranscription,
-          });
-        } catch { /* client OCR is best-effort before the model answers */ }
-      }
-    }
     const replyTargetSnapshot = replyImageTarget;
     const targetVideoDurationSnapshot = targetVideoDurationSeconds;
     const markedImage = filesToSend.find((file: any) => file?.editRegion);
@@ -11921,12 +11919,41 @@ But first, you need to connect your Spotify account securely using the button be
     // Explicit edits and ambiguous legacy edit classifications returned above;
     // remaining document questions retain their existing retrieval path.
     // Pure image-analysis turns are still kept out of the queued path because
-    // vision runs through /api/ai/generate.
+    // vision runs through /api/ai/generate. When the current prompt itself is
+    // a pure image/video creation or recent-image edit (without any explicit
+    // search/computer/browse command), let it reach its dedicated media route
+    // instead of letting incidental keywords (e.g. "Oferta" in banner copy)
+    // hijack it into handleAgentTask / openComputerPanel — while sticky chips
+    // never override explicit computer/search commands or mixed search+media turns.
+    const explicitSearchOrComputerCommand = hasExplicitSearchOrComputerCommand(msg);
+    const currentPromptAutoMode = !explicitSearchOrComputerCommand
+      ? detectComposerAutoMode(msg, { attachments: filesToSend as any })?.mode ?? null
+      : null;
+    const hasRecentImageEditFollowup = !isFreePlan
+      && !codingWorkspace
+      && !githubConnectionRequest
+      && !hasDedicatedConnector
+      && !explicitSearchOrComputerCommand
+      && !filesToSend.length
+      && isImageEditFollowup(msg)
+      && Boolean(latestAnswerImage(currentChat?.messages || [], currentChat?.id)?.fileId);
+    const hasCurrentTurnMediaRoute = !hasDedicatedConnector
+      && !explicitSearchOrComputerCommand
+      && (
+        ((((isImageGenerationActive || chatType === 'image') && currentPromptAutoMode === 'image')
+          || replyTargetSnapshot?.intent === 'edit')
+          && !isImageAnalysisPrompt(msg))
+        || ((((isVideoGenerationActive || chatType === 'video') && currentPromptAutoMode === 'video')
+          || replyTargetSnapshot?.intent === 'video')
+          && !mediaUnderstandingTurn)
+      );
     const shouldStartAgenticLoopImmediately = shouldUseWorkModeAgent
       || mediaUnderstandingTurn
       || (deterministicAgenticIntent
         && ['web_search', 'agent_task', 'math', 'viz', 'chart', 'ppt'].includes(deterministicAgenticIntent)
         && !imageOnlyTurn
+        && !hasCurrentTurnMediaRoute
+        && !hasRecentImageEditFollowup
         // Same gate as the semantic switch below: no-file analytical turns
         // (web lookups, formulas, charts) belong on the RELIABLE inline
         // /generate agentic loop, not the durable queued path. Without this,
@@ -12047,7 +12074,13 @@ But first, you need to connect your Spotify account securely using the button be
         // ("describe esta imagen", "¿qué ves?") must go to the vision chat
         // path, not the generator — fall through to normal routing.
         if (!isImageAnalysisPrompt(msg)) {
-          const delivered = await handleImageGeneration(msg, collectImageUploadFileIds(filesToSend), imageModelForSendOverride, imageEditTarget);
+          const followupEditTarget = !imageEditTarget && !isFreePlan && !codingWorkspace && !githubConnectionRequest && !filesToSend.length && isImageEditFollowup(msg)
+            ? (() => {
+                const prevImg = latestAnswerImage(chatToUpdate?.messages || [], chatToUpdate?.id);
+                return prevImg?.fileId ? { fileId: prevImg.fileId, operation: 'edit' as const, replyToImage: true } : undefined;
+              })()
+            : undefined;
+          const delivered = await handleImageGeneration(msg, collectImageUploadFileIds(filesToSend), imageModelForSendOverride, imageEditTarget || followupEditTarget, filesToSend);
           if (delivered) markQueuedSendSucceeded();
           return;
         }
@@ -12193,6 +12226,22 @@ But first, you need to connect your Spotify account securely using the button be
         if (delivered) markQueuedSendSucceeded();
         return;
       }
+      // No tool picked, and the user attached an image with clear edit phrasing
+      // («MEJORA ESTA IMAGEN CON COLORES CELESTES…»): route straight to image
+      // editing without waiting on classifyIntent.
+      const isAttachedImageEditTurn = !isFreePlan
+        && !codingWorkspace
+        && !githubConnectionRequest
+        && !hasDedicatedConnector
+        && !hasMediaGenerator
+        && !mediaUnderstandingTurn
+        && imageOnlyTurn
+        && isImageEditFollowup(msg);
+      if (isAttachedImageEditTurn) {
+        const delivered = await handleImageGeneration(msg, collectImageUploadFileIds(filesToSend), imageModelForSendOverride, imageEditTarget, filesToSend);
+        if (delivered) markQueuedSendSucceeded();
+        return;
+      }
 
       // Mark that we started handling the message so Stop button can appear immediately
       setSendingChatId(chatToUpdate?.id || userMessage.chatId || null);
@@ -12239,6 +12288,26 @@ But first, you need to connect your Spotify account securely using the button be
 
       let deliverySucceeded = true;
       const runContextPipeline = async (pipelineIntent: ChatIntent) => {
+        let contextFiles = filesToSend;
+        const imageAttachments = contextFiles.filter((file: any) =>
+          String(file?.type || file?.mimeType || "").startsWith("image/"),
+        );
+        if (imageAttachments.length > 0) {
+          const wantsTranscription = looksLikeTranscriptionRequest(msg);
+          const weakOcr = imageAttachments.some((file: any) =>
+            file?.ocr?.provider !== "tesseract.js"
+            && isWeakOcrText(file?.extractedText, file?.ocr?.confidence),
+          );
+          if (wantsTranscription || weakOcr) {
+            try {
+              contextFiles = await enrichImageFilesWithClientOcr(contextFiles, {
+                prompt: msg,
+                force: wantsTranscription,
+                timeoutMs: 4000,
+              });
+            } catch { /* client OCR is best-effort before the model answers */ }
+          }
+        }
         const pins = appPins.pinnedAppIds
         const imageSettings = selectedImageModel ? { imageModel: selectedImageModel, imageProvider: providerForSelectedImageModel(selectedImageModel), imageQuality: selectedImageQuality } : {}
         const webSearchSettings = isWebSearchActive ? { webSearchMode: 'dedicated' as const } : {}
@@ -12246,7 +12315,7 @@ But first, you need to connect your Spotify account securely using the button be
         const skillSettings = composerSkills.selectedNames.length ? { skills: composerSkills.selectedNames } : {}
         if (composerSkills.selectedNames.length) composerSkills.clear()
         if (isNewChat) {
-          await createNewChat('text', msg, filesToSend, {
+          await createNewChat('text', msg, contextFiles, {
             initialIntent: pipelineIntent,
             codingWorkspace,
             ...imageSettings,
@@ -12261,7 +12330,7 @@ But first, you need to connect your Spotify account securely using the button be
             },
           });
         } else {
-          deliverySucceeded = await addMessage(msg, filesToSend, chatToUpdate, true, pipelineIntent, {
+          deliverySucceeded = await addMessage(msg, contextFiles, chatToUpdate, true, pipelineIntent, {
             preserveComposerAttachments: Boolean(queuedSend),
             ...imageSettings,
             ...webSearchSettings,
@@ -12294,7 +12363,7 @@ But first, you need to connect your Spotify account securely using the button be
             await runContextPipeline('text');
             break;
           }
-          deliverySucceeded = await handleImageGeneration(msg, collectImageUploadFileIds(filesToSend), undefined, imageEditTarget);
+          deliverySucceeded = await handleImageGeneration(msg, collectImageUploadFileIds(filesToSend), undefined, imageEditTarget, filesToSend);
           break;
         case 'video':
           isGeneratingVideoRef.current = true;
@@ -12722,7 +12791,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     }
   }
 
-  const handleImageGeneration = async (prompt: string, files?: string[], requestedModel?: string, editTarget?: { fileId: string; operation: 'edit'; selection?: { kind: string; x: number; y: number; width: number; height: number }; replyToImage?: boolean }): Promise<boolean> => {
+  const handleImageGeneration = async (prompt: string, files?: string[], requestedModel?: string, editTarget?: { fileId: string; operation: 'edit'; selection?: { kind: string; x: number; y: number; width: number; height: number }; replyToImage?: boolean }, sourceFiles: any[] = []): Promise<boolean> => {
     let imageModelForRequest = (requestedModel || selectedImageModel || '').trim();
     let activeImageModel: any = null;
     try {
@@ -12768,6 +12837,26 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       }
       markLocalJobBusy(activeChatId, controller);
 
+      const spokenImageSettings = extractSpokenImageSettings(prompt);
+      const effectiveAspectRatio: ImageAspectRatio = (
+        spokenImageSettings.imageAspectRatio
+        && IMAGE_ASPECT_RATIO_OPTIONS.some((option) => option.value === spokenImageSettings.imageAspectRatio)
+      )
+        ? (spokenImageSettings.imageAspectRatio as ImageAspectRatio)
+        : selectedImageAspectRatio;
+      const effectiveQuality: ImageQuality = (
+        spokenImageSettings.imageQuality
+        && (IMAGE_QUALITY_OPTIONS as readonly string[]).includes(spokenImageSettings.imageQuality)
+      )
+        ? (spokenImageSettings.imageQuality as ImageQuality)
+        : selectedImageQuality;
+      const effectiveImageCount: ImageGenerationCount = (
+        spokenImageSettings.imageCount
+        && (IMAGE_COUNT_OPTIONS as readonly number[]).includes(spokenImageSettings.imageCount)
+      )
+        ? (spokenImageSettings.imageCount as ImageGenerationCount)
+        : selectedImageCount;
+
       const assistantPlaceholder = {
         id: `msg-assistant-generating-${Date.now()}`,
         chatId: activeChatId,
@@ -12775,24 +12864,38 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         content: '[GENERATING_IMAGE]',
         timestamp: new Date().toISOString(),
         metadata: JSON.stringify({
-          aspectRatio: selectedImageAspectRatio,
-          quality: selectedImageQuality,
-          imageCount: selectedImageCount,
+          aspectRatio: effectiveAspectRatio,
+          quality: effectiveQuality,
+          imageCount: effectiveImageCount,
         }),
       };
 
+      const userAttachmentSnapshot = sourceFiles.length > 0
+        ? snapshotComposerFilesForMessage(sourceFiles)
+        : [];
       const userMessage = !currentChat ? {
         id: `msg-user-image-${Date.now()}`,
         chatId: activeChatId,
         role: 'USER' as const,
         content: prompt,
         timestamp: new Date().toISOString(),
-        files: files || [],
+        files: userAttachmentSnapshot.length > 0 ? userAttachmentSnapshot : (files || []),
       } : null;
 
       setCurrentChat(prevChat => {
         const isTemporaryChat = typeof prevChat?.id === 'string' && prevChat.id.startsWith('temp-chat-');
         if (prevChat && prevChat.id !== activeChatId && !isTemporaryChat) return prevChat;
+        const tempUserFiles = isTemporaryChat
+          ? (prevChat?.messages || []).find((m: any) => m?.role === 'USER' && Array.isArray(m?.files) && m.files.length > 0)?.files
+          : null;
+        const resolvedUserMessage = userMessage
+          ? {
+              ...userMessage,
+              files: userAttachmentSnapshot.length > 0
+                ? userAttachmentSnapshot
+                : (tempUserFiles && tempUserFiles.length > 0 ? tempUserFiles : userMessage.files),
+            }
+          : null;
         const baseChat = prevChat?.id === activeChatId
           ? prevChat
           : activeChat
@@ -12800,9 +12903,19 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
             : prevChat;
 
         if (!baseChat) return prevChat;
-        const existingMessages = baseChat.messages || [];
-        const updatedMessages = userMessage
-          ? [...existingMessages, userMessage, assistantPlaceholder]
+        const rawExisting = baseChat.messages || [];
+        const lastExisting = rawExisting[rawExisting.length - 1];
+        const existingMessages = (
+          !resolvedUserMessage
+          && lastExisting?.role === 'ASSISTANT'
+          && typeof lastExisting?.id === 'string'
+          && lastExisting.id.startsWith('msg-assistant-processing-')
+          && !String(lastExisting.content || '').trim()
+        )
+          ? rawExisting.slice(0, -1)
+          : rawExisting;
+        const updatedMessages = resolvedUserMessage
+          ? [...existingMessages, resolvedUserMessage, assistantPlaceholder]
           : [...existingMessages, assistantPlaceholder];
         return { ...baseChat, messages: updatedMessages };
       });
@@ -12812,9 +12925,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         chatId: activeChatId,
         provider: imageProviderForRequest,
         model: imageModelForRequest,
-        aspectRatio: selectedImageAspectRatio,
-        quality: selectedImageQuality,
-        imageCount: selectedImageCount,
+        aspectRatio: effectiveAspectRatio,
+        quality: effectiveQuality,
+        imageCount: effectiveImageCount,
       };
 
       if (files && files[0]) {
