@@ -1,6 +1,9 @@
 import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
+import { extractSpokenImageSettings } from '@/lib/chat/image-followup'
+import { snapshotComposerFilesForMessage } from '@/lib/chat/composer-files'
+import { IMAGE_ASPECT_RATIO_OPTIONS, IMAGE_COUNT_OPTIONS, IMAGE_QUALITY_OPTIONS } from '@/lib/chat/media-composer-config'
 
 // Exercise the actual async handlers while keeping unrelated UI/services out.
 const source = readFileSync('components/chat-interface-enhanced.tsx', 'utf8')
@@ -23,6 +26,8 @@ function fixture() {
     currentChat: { id: 'chat-a', messages: [] }, currentChatIdRef: { current: 'chat-a' },
     selectedImageModel: 'image-a', selectedModel: 'text-a', selectProvider: 'provider-a',
     selectedImageAspectRatio: '1:1', selectedImageQuality: 'medium', selectedImageCount: 1,
+    IMAGE_ASPECT_RATIO_OPTIONS, IMAGE_QUALITY_OPTIONS, IMAGE_COUNT_OPTIONS,
+    extractSpokenImageSettings, snapshotComposerFilesForMessage,
     imageAbortControllerRef: { current: null }, isGeneratingImageRef: { current: false },
     resolveFreshActiveImageModel: vi.fn(async () => ({ name: 'image-a', provider: 'image-provider' })),
     providerForSelectedImageModel: vi.fn(), setSelectedImageModel: vi.fn(),
@@ -69,6 +74,7 @@ describe('queued generation keeps the independent composer draft', () => {
     const f = fixture()
     f.host.apiClient.generateImage.mockRejectedValue(new Error('Provider unavailable'))
     expect(await handler('handleImageGeneration', f.host)('Edita la referencia', ['queued-reference'])).toBe(false)
+    expect(f.host.apiClient.generateImage).toHaveBeenCalledTimes(1)
     expect(f.host.toast.error).toHaveBeenCalled()
   })
 
