@@ -128,6 +128,10 @@ if [ "${CI:-}" = "true" ]; then
   # have reported. In CI that burns the whole shard timeout and cancels an
   # otherwise green run, so force Node to exit once the test runner is done.
   NODE_TEST_ARGS+=(--test-force-exit)
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    NODE_TEST_ARGS+=(--test-reporter=spec --test-reporter-destination=stdout
+      --test-reporter=./scripts/ci-test-annotations.cjs --test-reporter-destination=stderr)
+  fi
 fi
 
 exec node "${NODE_TEST_ARGS[@]}" "${SHARD_FILES[@]}"

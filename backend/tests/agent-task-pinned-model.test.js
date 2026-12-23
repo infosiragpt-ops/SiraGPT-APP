@@ -266,7 +266,17 @@ test('«Reintentar» on a pinned task that failed keeps the pick: the snapshot r
   });
 });
 
+// These two tests invoke the runner directly, without a queue adapter to
+// reserve and claim a shared delivery. Use the local store explicitly even
+// on CI hosts with Redis. The worker-delivery fixture covers both adapters.
+function useLocalDelivery(t) {
+  const restore = rememberEnv(['REDIS_URL']);
+  t.after(restore);
+  delete process.env.REDIS_URL;
+}
+
 test('the native task runner can resume a saved read after a provider failure without repeating it', async t => {
+  useLocalDelivery(t);
   const { taskRetry, claimRetry } = require('../src/services/agents/agent-task-retry');
   const userId = 'owner', chatId = 'chat-1', taskId = 'qa-retry-task', prompt = 'Consulta la guía de ejemplo';
   const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'native-retry-store-'));
@@ -412,7 +422,8 @@ test('a manual worker starting before the producer ack resets the old terminal a
   });
 });
 
-test('boot accepts the native read boundary and the runner consumes it without a second search', async () => {
+test('boot accepts the native read boundary and the runner consumes it without a second search', async t => {
+  useLocalDelivery(t);
   const { interrupt } = require('./helpers/boot-checkpoint.cjs');
   const { resumeCheckpointedTasks } = require('../src/services/agents/agent-task-boot-recovery');
   const userId = 'owner', chatId = 'chat-boot', taskId = 'native-boot', prompt = 'Consulta la guía de ejemplo';

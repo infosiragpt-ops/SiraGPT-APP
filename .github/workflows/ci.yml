@@ -349,11 +349,25 @@ jobs:
           node --test tests/chat-generated-artifact-followup.test.js
           node scripts/verify-spss-artifacts.cjs
 
-      # Shard 1 is the only shard that runs the document-sandbox validation /
-      # documents / readiness suites (see the `matrix.shard == 1` steps below).
-      # Installing LibreOffice/Poppler on every shard would activate unrelated
-      # soffice-gated tests (e.g. agent-runner render checks) on shards that do
-      # not need these tools, so scope the install to shard 1.
+      # Round-robin PDF tests require real word positions, short-page text
+      # extraction and non-Latin fonts on any shard. Shard 1 installs these
+      # alongside the full validator below. Keep LibreOffice on shard 1.
+      - name: PDF extraction and Unicode fonts for the backend suite
+        if: matrix.shard != 1
+        run: |
+          set -euo pipefail
+          fonts=/usr/share/fonts/truetype/dejavu
+          if ! command -v pdftotext >/dev/null || [[ ! -r "$fonts/DejaVuSans.ttf" || ! -r "$fonts/DejaVuSans-Bold.ttf" || ! -r "$fonts/DejaVuSansMono.ttf" ]]; then
+            sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
+            sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 -o Acquire::http::Timeout=30 poppler-utils fonts-dejavu-core
+          fi
+          pdftotext -v
+          for face in DejaVuSans DejaVuSans-Bold DejaVuSansMono; do
+            test -r "$fonts/$face.ttf"
+          done
+
+      # Shard 1 runs the document-sandbox validation / documents / readiness
+      # suites and the separate Office checks requiring the real renderer.
       # These ~180 MB of .debs come from the Azure Ubuntu mirror, which can
       # stall for 20+ minutes (2026-10-22: 76 of 160 packages in 22 min) and
       # time out the whole shard. Keep the archives in the Actions cache: one
@@ -1113,8 +1127,10 @@ jobs:
       - name: Install dependencies
         run: npm ci --prefer-offline --no-audit --no-fund
 
-      - name: Install backend for the real preview proxy gate
-        if: matrix.shard == 1
+      # The proxy and the task/search fixtures both launch real Express
+      # routes. Neither Express nor Prisma is provided by the client lock.
+      - name: Install backend for preview and queue HTTP tests
+        if: matrix.desktop_gate || contains(matrix.specs, 'e2e/chat-followup-queue.spec.ts')
         run: |
           npm --prefix backend ci --prefer-offline --no-audit --no-fund
           npm --prefix backend exec -- prisma generate --schema backend/prisma/schema.prisma
