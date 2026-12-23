@@ -156,9 +156,16 @@ for (const mode of ["immediate goal", "delayed CSV classification"] as const) {
       await page.goto("/agentes", { waitUntil: "domcontentloaded" })
       const composer = page.locator('[data-testid="chat-composer-surface"]:visible').last()
       const input = composer.locator("textarea")
-      await expect(page.locator('[data-sidebar-new-agent="true"]:visible').first()).toBeVisible({ timeout: 30_000 })
+      // The sidebar and the lazy composer can mount independently. Check
+      // both in the same readiness window before interacting with either.
+      const attach = page.getByRole("button", { name: "Adjuntar archivos y herramientas", exact: true })
+      await Promise.all([
+        expect(page.locator('[data-sidebar-new-agent="true"]:visible').first()).toBeVisible({ timeout: 30_000 }),
+        expect(input).toBeEditable({ timeout: 30_000 }),
+        ...(csv ? [expect(attach).toBeVisible({ timeout: 30_000 })] : []),
+      ])
       if (csv) {
-        await page.getByRole("button", { name: "Adjuntar archivos y herramientas", exact: true }).click()
+        await attach.click()
         await page.locator('input[type="file"][data-accepts-any-format="true"]').setInputFiles({
           name: csvFile.name, mimeType: csvFile.mimeType, buffer: csvBody,
         })

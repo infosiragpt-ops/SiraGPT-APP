@@ -8276,6 +8276,10 @@ router.post(
                     },
                   },
                   toolContext: {
+                    userId,
+                    chatId: canPersist ? chatId : null,
+                    requestedOrganizationId: __requestedOrgIdForAi,
+                    activeOrganizationId: __orgIdForAi,
                     disableWebSearch: req.body.disableWebSearch === true,
                     disableMemory: !__memoryLease?.current(),
                     hasPreparedMemory: Boolean(preparedPrompt.allowPreparedMemory),
@@ -8283,14 +8287,10 @@ router.post(
                     mayUseMemory: async owner => __memoryLease?.current() && await mayPersistMemory(owner) && __memoryLease.current(),
                     codingWorkspace: verifiedCodingWorkspace,
                     coworkDisabled: Boolean(verifiedCodingWorkspace),
-                    userId,
                     imageModel: typeof req.body?.imageModel === 'string' ? req.body.imageModel : undefined,
                     imageProvider: typeof req.body?.imageProvider === 'string' ? toImageEngineProvider(req.body.imageProvider) : undefined,
                     imageQuality: req.body?.imageQuality,
                     permission: chatPermission,
-                    requestedOrganizationId: __requestedOrgIdForAi,
-                    activeOrganizationId: __orgIdForAi,
-                    chatId: canPersist ? chatId : null,
                     // IANA zone from the client (automations tool: «mañana a las 9» is
                     // the user's 09:00); UTC when absent or invalid. Inline on purpose:
                     // the route tests evaluate this handler in a sandbox without

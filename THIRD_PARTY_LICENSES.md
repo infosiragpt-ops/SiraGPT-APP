@@ -1,6 +1,6 @@
 # Third-Party Licenses
 
-Generated automatically by `scripts/generate-third-party-licenses.js`. Total third-party packages: **1501**.
+Generated automatically by `scripts/generate-third-party-licenses.js`. Total third-party packages: **1500**.
 
 > Re-run with `npm run licenses:report` after every dependency change. CI enforces that no GPL/AGPL/LGPL/CDDL/EPL/MPL-1.1/NPOSL family appears via `npm run licenses:check`.
 
@@ -267,13 +267,13 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `devtools-protocol` | 0.0.1704951 | BSD-3-Clause | [link](https://github.com/ChromeDevTools/devtools-protocol) |
 | `diff` | 8.0.4 | BSD-3-Clause | [link](https://github.com/kpdecker/jsdiff) |
 | `dingbat-to-unicode` | 1.0.1 | BSD-2-Clause | [link](https://github.com/mwilliamson/dingbat-to-unicode) |
-| `domelementtype` | 2.3.0 | BSD-2-Clause | [link](https://github.com/fb55/domelementtype) |
-| `domhandler` | 5.0.3 | BSD-2-Clause | [link](https://github.com/fb55/domhandler) |
-| `domutils` | 3.2.2 | BSD-2-Clause | [link](https://github.com/fb55/domutils) |
+| `domelementtype` | 2.3.0, 3.0.0 | BSD-2-Clause | [link](https://github.com/fb55/domelementtype) |
+| `domhandler` | 5.0.3, 6.0.1 | BSD-2-Clause | [link](https://github.com/fb55/domhandler) |
+| `domutils` | 4.1.2 | BSD-2-Clause | [link](https://github.com/fb55/domutils) |
 | `dotenv` | 16.6.1, 17.4.2 | BSD-2-Clause | [link](https://github.com/motdotla/dotenv) |
 | `duck` | 0.1.12 | BSD | [link](https://github.com/mwilliamson/duck.js) |
 | `duplexer2` | 0.1.4 | BSD-3-Clause | [link](https://github.com/deoxxa/duplexer2) |
-| `entities` | 2.2.0, 4.5.0, 6.0.1, 7.0.1 | BSD-2-Clause | [link](https://github.com/fb55/entities) |
+| `entities` | 2.2.0, 4.5.0, 7.0.1, 9.0.0 | BSD-2-Clause | [link](https://github.com/fb55/entities) |
 | `esquery` | 1.7.0 | BSD-3-Clause | [link](https://github.com/estools/esquery) |
 | `estraverse` | 5.3.0 | BSD-2-Clause | [link](https://github.com/estools/estraverse) |
 | `fast-uri` | 3.1.7 | BSD-3-Clause | [link](https://github.com/fastify/fast-uri) |
@@ -284,7 +284,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `json-schema-typed` | 8.0.2 | BSD-2-Clause | [link](https://github.com/RemyRylan/json-schema-typed) |
 | `license-checker-rseidelsohn` | 4.4.2 | BSD-3-Clause | [link](https://github.com/RSeidelsohn/license-checker-rseidelsohn) |
 | `lop` | 0.4.2 | BSD-2-Clause | [link](https://github.com/mwilliamson/lop) |
-| `mammoth` | 1.12.0 | BSD-2-Clause | [link](https://github.com/mwilliamson/mammoth.js) |
+| `mammoth` | 1.13.1 | BSD-2-Clause | [link](https://github.com/mwilliamson/mammoth.js) |
 | `normalize-package-data` | 5.0.0 | BSD-2-Clause | [link](https://github.com/npm/normalize-package-data) |
 | `nth-check` | 2.1.1 | BSD-2-Clause | [link](https://github.com/fb55/nth-check) |
 | `option` | 0.2.4 | BSD-2-Clause | [link](https://github.com/mwilliamson/node-options) |
@@ -295,7 +295,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `rw` | 1.3.3 | BSD-3-Clause | [link](https://github.com/mbostock/rw) |
 | `source-map` | 0.6.1 | BSD-3-Clause | [link](https://github.com/mozilla/source-map) |
 | `source-map-js` | 1.2.2 | BSD-3-Clause | [link](https://github.com/7rulnik/source-map-js) |
-| `sprintf-js` | 1.0.3, 1.1.3 | BSD-3-Clause | [link](https://github.com/alexei/sprintf.js) |
+| `sprintf-js` | 1.1.3 | BSD-3-Clause | [link](https://github.com/alexei/sprintf.js) |
 | `tough-cookie` | 5.1.2 | BSD-3-Clause | [link](https://github.com/salesforce/tough-cookie) |
 | `url-template` | 2.0.8 | BSD | [link](https://github.com/bramstein/url-template) |
 | `user-agents` | 2.1.42 | BSD-2-Clause | [link](https://github.com/intoli/user-agents) |
@@ -452,7 +452,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `yargs-parser` | 21.1.1, 22.0.0 | ISC | [link](https://github.com/yargs/yargs-parser) |
 | `zod-to-json-schema` | 3.25.2 | ISC | [link](https://github.com/StefanTerdell/zod-to-json-schema) |
 
-## MIT (1104)
+## MIT (1102)
 
 | Package | Version(s) | License | Source |
 |---|---|---|---|
@@ -786,7 +786,6 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `archiver` | 5.3.2 | MIT | [link](https://github.com/archiverjs/node-archiver) |
 | `archiver-utils` | 2.1.0, 3.0.4 | MIT | [link](https://github.com/archiverjs/archiver-utils) |
 | `arg` | 5.0.2 | MIT | [link](https://github.com/vercel/arg) |
-| `argparse` | 1.0.10, 2.0.1 | MIT | [link](https://github.com/nodeca/argparse) |
 | `aria-hidden` | 1.2.6 | MIT | [link](https://github.com/theKashey/aria-hidden) |
 | `array-find-index` | 1.0.2 | MIT | [link](https://github.com/sindresorhus/array-find-index) |
 | `array-flatten` | 1.1.1 | MIT | [link](https://github.com/blakeembrey/array-flatten) |
@@ -797,7 +796,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `asynckit` | 0.4.0 | MIT | [link](https://github.com/alexindigo/asynckit) |
 | `atomic-sleep` | 1.0.0 | MIT | [link](https://github.com/davidmarkclements/atomic-sleep) |
 | `autoprefixer` | 10.5.0 | MIT | [link](https://github.com/postcss/autoprefixer) |
-| `axios` | 1.20.0 | MIT | [link](https://github.com/axios/axios) |
+| `axios` | 1.23.0 | MIT | [link](https://github.com/axios/axios) |
 | `bail` | 2.0.2 | MIT | [link](https://github.com/wooorm/bail) |
 | `balanced-match` | 1.0.2 | MIT | [link](https://github.com/juliangruber/balanced-match) |
 | `base64-js` | 0.0.8, 1.5.1 | MIT | [link](https://github.com/beatgammit/base64-js) |
@@ -807,7 +806,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `bignumber.js` | 9.3.1 | MIT | [link](https://github.com/MikeMcl/bignumber.js) |
 | `binary-extensions` | 2.3.0 | MIT | [link](https://github.com/sindresorhus/binary-extensions) |
 | `bl` | 4.1.0 | MIT | [link](https://github.com/rvagg/bl) |
-| `bluebird` | 3.4.7, 3.7.2 | MIT | [link](https://github.com/petkaantonov/bluebird) |
+| `bluebird` | 3.7.2 | MIT | [link](https://github.com/petkaantonov/bluebird) |
 | `bmp-js` | 0.1.0 | MIT | [link](https://github.com/shaozilee/bmp-js) |
 | `body-parser` | 1.20.9, 2.4.0 | MIT | [link](https://github.com/expressjs/body-parser) |
 | `boolean` | 3.2.0 | MIT | [link](https://github.com/thenativeweb/boolean) |
@@ -913,7 +912,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `dlv` | 1.1.3 | MIT | [link](https://github.com/developit/dlv) |
 | `docx` | 8.5.0, 9.5.1 | MIT | [link](https://github.com/dolanmiu/docx) |
 | `docxtemplater` | 3.67.1 | MIT | [link](https://github.com/open-xml-templating/docxtemplater) |
-| `dom-serializer` | 2.0.0 | MIT | [link](https://github.com/cheeriojs/dom-serializer) |
+| `dom-serializer` | 2.0.0, 3.2.0 | MIT | [link](https://github.com/cheeriojs/dom-serializer) |
 | `drizzle-kit` | 0.31.10 | MIT | [link](https://github.com/drizzle-team/drizzle-orm) |
 | `dunder-proto` | 1.0.1 | MIT | [link](https://github.com/es-shims/dunder-proto) |
 | `e2b` | 1.13.2 | MIT | [link](https://github.com/e2b-dev/e2b) |
@@ -932,7 +931,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `es-module-lexer` | 2.3.0 | MIT | [link](https://github.com/guybedford/es-module-lexer) |
 | `es-object-atoms` | 1.1.1 | MIT | [link](https://github.com/ljharb/es-object-atoms) |
 | `es-set-tostringtag` | 2.1.0 | MIT | [link](https://github.com/es-shims/es-set-tostringtag) |
-| `es-toolkit` | 1.46.0 | MIT | [link](https://github.com/toss/es-toolkit) |
+| `es-toolkit` | 1.54.0 | MIT | [link](https://github.com/toss/es-toolkit) |
 | `es6-error` | 4.1.1 | MIT | [link](https://github.com/bjyoungblood/es6-error) |
 | `esbuild` | 0.25.12, 0.28.1 | MIT | [link](https://github.com/evanw/esbuild) |
 | `escalade` | 3.2.0 | MIT | [link](https://github.com/lukeed/escalade) |
@@ -1252,7 +1251,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `package-manager-detector` | 1.6.0 | MIT | [link](https://github.com/antfu-collective/package-manager-detector) |
 | `pako` | 0.2.9, 1.0.11, 2.1.0 | MIT AND Zlib | [link](https://github.com/nodeca/pako) |
 | `parse-entities` | 4.0.2 | MIT | [link](https://github.com/wooorm/parse-entities) |
-| `parse5` | 7.3.0 | MIT | [link](https://github.com/inikulin/parse5) |
+| `parse5` | 8.1.1 | MIT | [link](https://github.com/inikulin/parse5) |
 | `parse5-htmlparser2-tree-adapter` | 7.1.0 | MIT | [link](https://github.com/inikulin/parse5) |
 | `parse5-parser-stream` | 7.1.2 | MIT | [link](https://github.com/inikulin/parse5) |
 | `parseley` | 0.12.1 | MIT | [link](https://github.com/mxxii/parseley) |
@@ -1336,7 +1335,6 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `prosemirror-transform` | 1.12.0 | MIT | [link](https://github.com/prosemirror/prosemirror-transform) |
 | `prosemirror-view` | 1.42.3 | MIT | [link](git+https://code.haverbeke.berlin/prosemirror/prosemirror-view) |
 | `proxy-addr` | 2.0.8 | MIT | [link](https://github.com/jshttp/proxy-addr) |
-| `proxy-from-env` | 2.1.0 | MIT | [link](https://github.com/Rob--W/proxy-from-env) |
 | `pump` | 3.0.4 | MIT | [link](https://github.com/mafintosh/pump) |
 | `punycode` | 2.3.1 | MIT | [link](https://github.com/mathiasbynens/punycode.js) |
 | `pure-rand` | 6.1.0 | MIT | [link](https://github.com/dubzzz/pure-rand) |
@@ -1568,6 +1566,12 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@novnc/novnc` | 1.7.0 | MPL-2.0 | [link](https://github.com/novnc/noVNC) |
 | `dxf-viewer` | 1.0.47 | MPL-2.0 | [link](https://github.com/vagran/dxf-viewer) |
 | `mediabunny` | 1.65.2 | MPL-2.0 | [link](https://github.com/Vanilagy/mediabunny) |
+
+## PSF-2.0 (1)
+
+| Package | Version(s) | License | Source |
+|---|---|---|---|
+| `argparse` | 2.0.1, 3.0.5 | PSF-2.0 | [link](https://github.com/nodeca/argparse) |
 
 ## Public Domain (3)
 

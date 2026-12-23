@@ -2,16 +2,13 @@
 
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const { documentApp } = require('./helpers/document-chat-http.cjs');
 const { app, rows, chats, executions, pipeline, quota, control } = documentApp();
 const { _resetDefaultStoreForTests } = require('../src/services/document-operation-idempotency');
 
-const key = 'chat-send-fixture-123';
-const request = {
-  prompt: 'Crea un documento Word de las fuentes seleccionadas',
-  displayPrompt: 'Crear Word sobre energía', format: 'docx', chatId: 'alpha', idempotencyKey: key,
-};
+let key, request;
 let server;
 before(async () => {
   server = app.listen(0, '127.0.0.1');
@@ -19,6 +16,13 @@ before(async () => {
 });
 after(() => new Promise(resolve => { server.closeAllConnections?.(); server.close(resolve); }));
 beforeEach(() => {
+  // Each case starts with a fresh transcript. Redis receipts deliberately
+  // survive a store reset, so only retries within a case may reuse its key.
+  key = 'chat-send-' + randomUUID();
+  request = {
+    prompt: 'Crea un documento Word de las fuentes seleccionadas',
+    displayPrompt: 'Crear Word sobre energía', format: 'docx', chatId: 'alpha', idempotencyKey: key,
+  };
   for (const list of [rows, executions, pipeline, quota]) list.length = 0;
   for (const field of Object.keys(control)) delete control[field];
   chats.get('alpha').deletedAt = null;
@@ -34,6 +38,16 @@ async function post(body = request, headers = {}, signal) {
   return { status: response.status, text, events, last: events.at(-1), cache: response.headers.get('cache-control') };
 }
 function counts() { return [executions.length, pipeline.length, rows.length, quota.length]; }
+
+async function waitForStart(started, pending) {
+  // A rejected admission does not enter control.block. Surface its status
+  // immediately instead of waiting forever for a signal that cannot arrive.
+  const result = await Promise.race([started.promise, pending]);
+  if (result !== undefined) {
+    const statuses = [result].flat().map(response => response.status);
+    assert.fail('HTTP ' + statuses.join(', ') + ' completed before the document generator started');
+  }
+}
 
 test('admission checks the live owner before any lease, quota, context or generator', async () => {
   assert.equal((await post(request, { 'x-anonymous': '1' })).status, 401);
@@ -63,6 +77,8 @@ for (const durable of [true, false]) {
     control.durable = durable;
     const initial = await post(request, { 'idempotency-key': key });
     assert.equal(initial.last?.type, 'final');
+    assert.equal(initial.last.file.url, durable ? '/api/agent/artifact/local-test-file' : undefined);
+    assert.equal(initial.last.file.dataUrl, durable ? undefined : 'data:application/octet-stream;base64,Y29udGVuaWRv');
     assert.deepEqual(counts(), [1, 0, 2, 1]);
     const [prompt, answer] = rows;
     assert.equal(prompt.content, request.displayPrompt);
@@ -91,7 +107,8 @@ for (const durable of [true, false]) {
 }
 test('a cached result cannot resurrect an edited, missing or deleted pair or a deleted conversation', async () => {
   control.durable = true;
-  await post();
+  assert.equal((await post()).last?.type, 'final');
+  assert.deepEqual(counts(), [1, 0, 2, 1]);
   chats.get('alpha').deletedAt = new Date();
   const removed = await post();
   assert.equal(removed.status, 404);
@@ -117,7 +134,7 @@ test('two pending submissions share one execution and an embedded file remains r
   control.block = async () => { started.resolve(); await wait.promise; };
   const pending = post();
   try {
-    await started.promise;
+    await waitForStart(started, pending);
     assert.equal((await post()).status, 409);
     assert.equal((await post({ ...request, prompt: 'Otra operación' })).status, 409);
     assert.deepEqual(counts(), [1, 0, 0, 1]);
@@ -154,7 +171,7 @@ test('rolling back the assistant insert exposes the local copy and a save warnin
   assert.equal(JSON.parse(repeated.text).code, 'DOCUMENT_OPERATION_UNCONFIRMED');
   assert.doesNotMatch(repeated.text, /data:|Energía|local-test-file/);
   assert.deepEqual(counts(), [1, 0, 0, 1]);
-  const explicit = await post({ ...request, idempotencyKey: 'new-attempt' });
+  const explicit = await post({ ...request, idempotencyKey: key + '-new-attempt' });
   assert.ok(explicit.last.assistantMessage);
   assert.deepEqual(counts(), [2, 0, 2, 2]);
 });
@@ -188,7 +205,7 @@ test('an interrupted runner that ignores its abort signal must not persist an in
   };
   try {
     const pending = post(request, {}, abort.signal);
-    await started.promise;
+    await waitForStart(started, pending);
     abort.abort();
     await assert.rejects(pending, e => e?.name === 'AbortError');
     await Promise.race([stopped.promise, require('node:timers/promises').setTimeout(2_000, 'timeout', { ref: false })]);
@@ -220,7 +237,7 @@ test('a burst of overlapping HTTP turns takes one admission and one generator sl
     return result;
   }));
   try {
-    await started.promise;
+    await waitForStart(started, all);
     await Promise.race([submitted.promise, require('node:timers/promises').setTimeout(2_000, null, { ref: false })]);
     assert.equal(finished, 5);
     assert.deepEqual(counts(), [1, 0, 0, 1]);
@@ -236,7 +253,9 @@ test('quota rejection and a failed owner read cannot leak a claim or trigger gen
   assert.deepEqual(counts(), [0, 0, 0, 0]);
   control.failRead = false;
   control.limited = true;
-  assert.equal((await post()).status, 429);
+  const denied = post();
+  await assert.rejects(waitForStart(Promise.withResolvers(), denied), /HTTP 429 completed before/);
+  assert.equal((await denied).status, 429);
   assert.deepEqual(counts(), [0, 0, 0, 1]);
   control.limited = false;
   const fresh = await post();
@@ -245,7 +264,7 @@ test('quota rejection and a failed owner read cannot leak a claim or trigger gen
 });
 test('a new key lets the owner deliberately request another copy of an identical document', async () => {
   assert.equal((await post()).last.type, 'final');
-  assert.equal((await post({ ...request, idempotencyKey: 'new-id' })).last.type, 'final');
+  assert.equal((await post({ ...request, idempotencyKey: key + '-new-id' })).last.type, 'final');
   assert.equal(new Set(rows.map(r => r.id)).size, 4);
   assert.deepEqual(counts(), [2, 0, 4, 2]);
 });

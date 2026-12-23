@@ -1135,6 +1135,20 @@ jobs:
           npm --prefix backend ci --prefer-offline --no-audit --no-fund
           npm --prefix backend exec -- prisma generate --schema backend/prisma/schema.prisma
 
+      # The chat queue suite generates a workbook with the same Python
+      # renderer as the server before exercising the browser editor.
+      - name: Set up Python for the workbook browser tests
+        if: contains(matrix.specs, 'e2e/chat-followup-queue.spec.ts')
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Prepare the workbook renderer
+        if: contains(matrix.specs, 'e2e/chat-followup-queue.spec.ts')
+        run: |
+          python -m pip install --disable-pip-version-check --no-cache-dir 'openpyxl==3.1.5'
+          python3 -c 'from openpyxl import Workbook'
+
       # Cache the downloaded browser so the install is fast and reliable
       # (the binary CDN is the usual flake source for Playwright in CI).
       - name: Cache Playwright browsers
