@@ -11,15 +11,19 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Copy,
+  Download,
   ExternalLink,
   FileDown,
   FileText,
   GitCompareArrows,
   Play,
+  Quote,
   Save,
   Send,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -29,16 +33,26 @@ import {
   DEFAULT_RESEARCH_FILTERS,
   applyResearchResultFilters,
   dispatchResearchFollowUp,
+  buildResearchAnalysisPrompt,
   buildResearchFollowUpPrompt,
   researchCitationCount,
   researchKeyFinding,
   researchSampleSize,
   researchSourceIdentity,
   sortResearchResults,
+  type ResearchAnalysisFocus,
   type ResearchResultFilters,
   type ResearchResultSource,
   type ResearchSortMode,
 } from "@/lib/research-results"
+import {
+  downloadCitationFile,
+  formatCitationApa,
+  formatCitationBatch,
+  providerDisplayName,
+  studyTypeLabel,
+  type CitationExportStyle,
+} from "@/lib/research-citations"
 import { ResearchActions } from "@/lib/chat/research-actions"
 import { ResearchArtifactBuilder, type ArtifactSelection } from "./ResearchArtifactBuilder"
 import { cn } from "@/lib/utils"
@@ -105,6 +119,7 @@ export default function ResearchResultsWorkbench({ query, sources, compact = fal
   const [saving, setSaving] = React.useState(false)
   const [compareOpen, setCompareOpen] = React.useState(false)
   const [savedOpen, setSavedOpen] = React.useState(false)
+  const [citeMenuOpen, setCiteMenuOpen] = React.useState(false)
   const [savedSearches, setSavedSearches] = React.useState<ResearchSavedSearchRecord[]>([])
   const [savedName, setSavedName] = React.useState("")
   const [schedule, setSchedule] = React.useState<"manual" | "daily" | "weekly">("manual")
@@ -176,6 +191,39 @@ export default function ResearchResultsWorkbench({ query, sources, compact = fal
     } else dispatchResearchFollowUp(query, selectedSources)
     setCompareOpen(false)
     toast.success("Fuentes añadidas al borrador")
+  }
+
+  function runFocusedAnalysis(focus: ResearchAnalysisFocus) {
+    const chosen = selectedSources.length ? selectedSources : filtered.slice(0, 6)
+    if (!chosen.length) return
+    const prompt = buildResearchAnalysisPrompt(query, chosen, focus)
+    if (actions) {
+      if (!actions.followUp(prompt)) return
+    } else if (typeof document !== "undefined") {
+      document.dispatchEvent(new CustomEvent("siragpt:research-follow-up", { detail: { prompt } }))
+    }
+    setCompareOpen(false)
+    toast.success("Análisis preparado en el borrador")
+  }
+
+  async function copyCitations(style: CitationExportStyle, target?: ResearchResultSource[]) {
+    const chosen = target || (selectedSources.length ? selectedSources : filtered)
+    if (!chosen.length) return
+    if (style === "bibtex" || style === "ris") {
+      if (downloadCitationFile(chosen, style)) {
+        toast.success(style === "bibtex" ? "BibTeX (.bib) descargado" : "RIS (.ris) descargado")
+      }
+      setCiteMenuOpen(false)
+      return
+    }
+    const text = formatCitationBatch(chosen, style)
+    try {
+      await navigator.clipboard.writeText(text)
+      toast.success(`Referencias en ${style.toUpperCase()} copiadas`)
+      setCiteMenuOpen(false)
+    } catch {
+      toast.error("No se pudieron copiar las citas")
+    }
   }
 
   const createSavedSearch = async () => {
@@ -266,12 +314,38 @@ export default function ResearchResultsWorkbench({ query, sources, compact = fal
         <Button type="button" variant="outline" size="sm" disabled={!filtered.length} onClick={openArtifactBuilder}>
           <FileDown className="mr-2 h-4 w-4" />Crear archivo
         </Button>
+        <Button type="button" variant={citeMenuOpen ? "secondary" : "outline"} size="sm" disabled={!filtered.length} onClick={() => setCiteMenuOpen((value) => !value)} aria-expanded={citeMenuOpen}>
+          <Quote className="mr-2 h-4 w-4" />Citar
+        </Button>
         {onSave ? (
           <Button type="button" variant="outline" size="sm" disabled={!filtered.length || saving} onClick={saveVisible}>
             <BookMarked className="mr-2 h-4 w-4" />{saving ? "Guardando…" : selectedSources.length ? `Guardar ${selectedSources.length}` : "Guardar resultados"}
           </Button>
         ) : null}
       </div>
+
+      {citeMenuOpen ? (
+        <div className="flex flex-wrap items-center gap-2 border-b border-border/50 bg-muted/20 px-4 py-2.5 text-xs" aria-label="Exportar citas científicas">
+          <span className="font-medium text-muted-foreground">
+            {selectedSources.length ? `${selectedSources.length} seleccionadas:` : `${filtered.length} visibles:`}
+          </span>
+          <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={() => void copyCitations("apa")}>
+            <Copy className="mr-1.5 h-3 w-3" />APA 7
+          </Button>
+          <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={() => void copyCitations("ieee")}>
+            <Copy className="mr-1.5 h-3 w-3" />IEEE
+          </Button>
+          <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={() => void copyCitations("vancouver")}>
+            <Copy className="mr-1.5 h-3 w-3" />Vancouver
+          </Button>
+          <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={() => void copyCitations("bibtex")}>
+            <Download className="mr-1.5 h-3 w-3" />BibTeX (.bib)
+          </Button>
+          <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={() => void copyCitations("ris")}>
+            <Download className="mr-1.5 h-3 w-3" />RIS (.ris)
+          </Button>
+        </div>
+      ) : null}
 
       {filtersOpen ? (
         <div className="grid grid-cols-2 gap-3 border-b border-border/50 bg-muted/20 px-4 py-4 md:grid-cols-3 xl:grid-cols-6" aria-label="Filtros científicos">
@@ -337,19 +411,35 @@ export default function ResearchResultsWorkbench({ query, sources, compact = fal
                       </div>
                       {meta ? <p className="mt-1 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">{meta}</p> : null}
                       <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
-                        {source.studyType ? <span className="rounded bg-muted px-1.5 py-0.5">{source.studyType.replace(/_/g, " ")}</span> : null}
-                        {source.peerReviewStatus ? <span className="rounded bg-muted px-1.5 py-0.5">{source.peerReviewStatus.replace(/_/g, " ")}</span> : null}
+                        {studyTypeLabel(source.studyType) ? <span className="rounded bg-muted px-1.5 py-0.5">{studyTypeLabel(source.studyType)}</span> : null}
+                        {source.doiResolutionStatus === "resolved" ? <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300">DOI verificado</span> : null}
+                        {source.evidenceLevel === "high" ? <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 dark:text-sky-300">Evidencia alta</span> : null}
+                        {source.peerReviewStatus ? <span className="rounded bg-muted px-1.5 py-0.5">{source.peerReviewStatus === "confirmed" ? "Revisado por pares" : source.peerReviewStatus.replace(/_/g, " ")}</span> : null}
+                        {(source.sourceCount || sourceProviders(source).length) >= 2 ? <span className="rounded bg-muted px-1.5 py-0.5">{source.sourceCount || sourceProviders(source).length} índices</span> : null}
+                        {researchSampleSize(source) ? <span className="rounded bg-muted px-1.5 py-0.5">{researchSampleSize(source)}</span> : null}
                         {source.openAccess ? <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300">Acceso abierto</span> : null}
                         {source.integrityStatus && source.integrityStatus !== "clear" && source.integrityStatus !== "unknown" ? <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">{source.integrityStatus.replace(/_/g, " ")}</span> : null}
                       </div>
+                      {researchKeyFinding(source) ? (
+                        <p className="mt-2 rounded-md border border-border/50 bg-muted/25 px-2.5 py-1.5 text-xs leading-5 text-foreground/90">
+                          <span className="font-medium text-foreground">Hallazgo: </span>
+                          {researchKeyFinding(source)}
+                        </p>
+                      ) : null}
                       {isExpanded ? (
                         <div className="mt-3 space-y-3 border-t border-border/50 pt-3 text-xs leading-5 text-muted-foreground">
                           <p>{source.abstract || "Esta fuente no incluye resumen en sus metadatos."}</p>
+                          {source.methodology ? (
+                            <p><strong className="font-medium text-foreground">Metodología:</strong> {source.methodology}</p>
+                          ) : null}
+                          {source.limitations ? (
+                            <p><strong className="font-medium text-foreground">Limitaciones:</strong> {source.limitations}</p>
+                          ) : null}
                           <dl className="grid grid-cols-1 gap-x-4 gap-y-1 sm:grid-cols-2">
                             <div><dt className="font-medium text-foreground">DOI</dt><dd className="break-all">{source.doi || "No disponible"}</dd></div>
                             <div><dt className="font-medium text-foreground">Integridad</dt><dd>{source.integrityStatus || "sin alertas"}</dd></div>
                             <div><dt className="font-medium text-foreground">Resolución DOI</dt><dd>{source.doiResolutionStatus || source.doiStatus || "no comprobada"}</dd></div>
-                            <div><dt className="font-medium text-foreground">Proveedores</dt><dd>{sourceProviders(source).join(", ") || "sin identificar"}</dd></div>
+                            <div><dt className="font-medium text-foreground">Proveedores</dt><dd>{sourceProviders(source).map((p) => providerDisplayName(p)).join(", ") || "sin identificar"}</dd></div>
                           </dl>
                         </div>
                       ) : null}
@@ -360,6 +450,22 @@ export default function ResearchResultsWorkbench({ query, sources, compact = fal
                           return next
                         })} aria-expanded={isExpanded}>
                           {isExpanded ? <ChevronUp className="mr-1.5 h-3.5 w-3.5" /> : <ChevronDown className="mr-1.5 h-3.5 w-3.5" />}{isExpanded ? "Ocultar" : "Ver resumen"}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-8 px-2 text-xs"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(formatCitationApa(source))
+                              toast.success("Cita APA 7 copiada")
+                            } catch {
+                              toast.error("No se pudo copiar la cita")
+                            }
+                          }}
+                        >
+                          <Copy className="mr-1.5 h-3.5 w-3.5" />APA
                         </Button>
                         {pdfUrl ? <a href={pdfUrl} target="_blank" rel="noreferrer" className="inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium hover:bg-muted"><FileText className="h-3.5 w-3.5" />PDF</a> : null}
                         {href ? <a href={href} target="_blank" rel="noreferrer" className="inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium hover:bg-muted"><ExternalLink className="h-3.5 w-3.5" />Fuente</a> : null}
@@ -391,7 +497,16 @@ export default function ResearchResultsWorkbench({ query, sources, compact = fal
               <tbody>{selectedSources.map((source, index) => <tr key={researchSourceIdentity(source, index)} className="border-b align-top"><td className="max-w-xs p-2 font-medium">{source.title || "Sin título"}</td><td className="p-2">{source.studyType || "No identificado"}</td><td className="p-2">{researchSampleSize(source) || "No disponible"}</td><td className="max-w-sm p-2 leading-5">{researchKeyFinding(source) || "No disponible en metadatos"}</td><td className="p-2">{source.year || "—"}</td><td className="p-2">{researchCitationCount(source)}</td><td className="p-2">{source.openAccess ? "Abierto" : source.pdfUrl ? "PDF" : "Restringido"}</td><td className="p-2">{source.integrityStatus || "Sin alertas"}</td></tr>)}</tbody>
             </table>
           </div>
-          <DialogFooter><Button type="button" variant="outline" onClick={() => setCompareOpen(false)}>Cerrar</Button><Button type="button" onClick={followUp}><Send className="mr-2 h-4 w-4" />Preguntar sobre la comparación</Button></DialogFooter>
+          <DialogFooter className="flex-wrap gap-2">
+            <div className="mr-auto flex flex-wrap gap-1.5">
+              <Button type="button" variant="ghost" size="sm" onClick={() => runFocusedAnalysis("synthesize")}><Sparkles className="mr-1.5 h-3.5 w-3.5" />Sintetizar</Button>
+              <Button type="button" variant="ghost" size="sm" onClick={() => runFocusedAnalysis("methods")}>Métodos</Button>
+              <Button type="button" variant="ghost" size="sm" onClick={() => runFocusedAnalysis("gaps")}>Vacíos</Button>
+              <Button type="button" variant="ghost" size="sm" onClick={() => runFocusedAnalysis("framework")}>Marco teórico</Button>
+            </div>
+            <Button type="button" variant="outline" onClick={() => setCompareOpen(false)}>Cerrar</Button>
+            <Button type="button" onClick={followUp}><Send className="mr-2 h-4 w-4" />Preguntar sobre la comparación</Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

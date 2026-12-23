@@ -42,6 +42,66 @@ const LEXICON = [
     es: ['educacion superior', 'educación superior', 'universidad', 'universitario'],
     en: ['higher education', 'university', 'tertiary education'],
   },
+  {
+    es: ['gestion administrativa', 'gestión administrativa', 'administracion organizacional', 'administración organizacional'],
+    en: ['administrative management', 'public administration', 'organizational management'],
+  },
+  {
+    es: ['gestion publica', 'gestión pública', 'administracion publica', 'administración pública'],
+    en: ['public management', 'public administration', 'public sector management'],
+  },
+  {
+    es: ['gestion empresarial', 'gestión empresarial', 'administracion de empresas', 'administración de empresas'],
+    en: ['business management', 'business administration', 'corporate management'],
+  },
+  {
+    es: ['gestion del talento', 'gestión del talento', 'recursos humanos', 'talento humano'],
+    en: ['human resource management', 'talent management', 'human resources'],
+  },
+  {
+    es: ['transformacion digital', 'transformación digital'],
+    en: ['digital transformation', 'digitalization'],
+  },
+  {
+    es: ['cadena de suministro', 'logistica', 'logística'],
+    en: ['supply chain management', 'supply chain', 'logistics'],
+  },
+  {
+    es: ['desempeno laboral', 'desempeño laboral', 'rendimiento laboral'],
+    en: ['job performance', 'work performance', 'employee performance'],
+  },
+  {
+    es: ['satisfaccion laboral', 'satisfacción laboral'],
+    en: ['job satisfaction', 'work satisfaction'],
+  },
+  {
+    es: ['control interno', 'auditoria interna', 'auditoría interna'],
+    en: ['internal control', 'internal audit'],
+  },
+  {
+    es: ['gobierno corporativo'],
+    en: ['corporate governance'],
+  },
+  {
+    es: ['economia circular', 'economía circular'],
+    en: ['circular economy'],
+  },
+  {
+    es: ['inteligencia emocional'],
+    en: ['emotional intelligence'],
+  },
+  {
+    es: ['rendimiento academico', 'rendimiento académico', 'desempeno academico', 'desempeño académico'],
+    en: ['academic performance', 'academic achievement'],
+  },
+  {
+    es: ['desarrollo sostenible', 'desarrollo sustentable'],
+    en: ['sustainable development'],
+  },
+  {
+    es: ['comportamiento organizacional', 'cultura organizacional'],
+    en: ['organizational behavior', 'organizational culture'],
+  },
   { es: ['gestion', 'gestión', 'administracion', 'administración'], en: ['management', 'administration'] },
   { es: ['empresa', 'empresas', 'empresarial'], en: ['business', 'enterprise', 'firm', 'company'] },
   { es: ['educacion', 'educación', 'educativo', 'educativa', 'educativos', 'educativas'], en: ['education', 'educational', 'learning'] },
@@ -399,11 +459,15 @@ function analyzeQuery(rawQuery, opts = {}) {
   const englishQuery = language === 'es' ? buildEnglishQuery(terms, fullLower) : '';
   const hasEnglishQuery = Boolean(englishQuery) && englishQuery !== coreQuery;
   if (expansions.length) {
-    pushQ(`${coreQuery} ${expansions.slice(0, 8).join(' ')}`);
+    // Keep the expanded variant focused (top 2 concise terms/phrases, giving
+    // controlled discipline vocabulary priority) so AND-based indexes still hit.
+    const controlled = Array.isArray(discipline.controlledVocabulary) ? discipline.controlledVocabulary : [];
+    const prioritized = Array.from(new Set([...controlled, ...expansions])).filter((item) => expansions.includes(item));
+    pushQ(`${coreQuery} ${prioritized.slice(0, 2).join(' ')}`);
     if (!hasEnglishQuery) {
       // English-leaning: prefer expansions that look English (ascii-only words).
-      const englishish = expansions.filter((e) => /^[a-z0-9 -]+$/.test(e));
-      if (englishish.length) pushQ(englishish.slice(0, 8).join(' '));
+      const englishish = prioritized.filter((e) => /^[a-z0-9 -]+$/.test(e));
+      if (englishish.length) pushQ(englishish.slice(0, 3).join(' '));
     }
   }
   if (hasEnglishQuery) pushQ(englishQuery);

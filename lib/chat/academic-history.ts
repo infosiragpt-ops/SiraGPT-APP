@@ -1,9 +1,26 @@
 import type { Chat, Message } from "@/lib/chat-context-integrated"
-import type { AgenticSource } from "@/lib/agentic-search-service"
-import type { SearchActivityState } from "./academic-search"
+import type { AgenticDiscipline, AgenticSource, AgenticSynthesis } from "@/lib/agentic-search-service"
+import type { DoiValidationSummary, ProviderProgressState, SearchActivityState, SearchPipelineStage } from "./academic-search"
 
 export type ResearchBadge = Pick<SearchActivityState,
-  "messageId" | "label" | "percent" | "warning" | "totalCollected" | "selectedCount" | "status"> & { target?: number }
+  "messageId" | "label" | "percent" | "warning" | "totalCollected" | "selectedCount" | "status"> & {
+  target?: number
+  query?: string
+  stage?: SearchPipelineStage
+  discipline?: AgenticDiscipline
+  queries?: string[]
+  providers?: string[]
+  providerProgress?: Record<string, ProviderProgressState>
+  recentDiscoveries?: AgenticSource[]
+  corroboratedCount?: number
+  doiSummary?: DoiValidationSummary
+  synthesis?: AgenticSynthesis
+  selectedSources?: AgenticSource[]
+  startedAt?: number
+  updatedAt?: number
+  elapsedMs?: number
+  archived?: boolean
+}
 
 type ArchivedSearch = ResearchBadge & {
   archived: true
@@ -70,13 +87,30 @@ export function archivedResearch(chat: Chat | null, owner: string) {
     if (origin.source !== source || origin.idempotencyKey !== idempotencyKey) continue
     if (!Array.isArray(selectedSources) || !selectedSources.length || selectedSources.length > 100 ||
       !selectedSources.every(validArticle) || !stats || typeof stats !== "object") continue
-    const { totalCollected, selectedCount, elapsedMs } = stats as Record<string, unknown>
+    const { totalCollected, selectedCount, elapsedMs, discipline, synthesis, resolvedDoiCount, validDoiCount, unresolvedDoiCount } = stats as Record<string, unknown>
     if (typeof totalCollected !== "number" || !Number.isSafeInteger(totalCollected) ||
       selectedCount !== selectedSources.length || selectedCount > totalCollected) continue
+    const parsedDiscipline = discipline && typeof discipline === "object" && typeof (discipline as Record<string, unknown>).label === "string"
+      ? (discipline as AgenticDiscipline)
+      : undefined
+    const parsedSynthesis = synthesis && typeof synthesis === "object" && typeof (synthesis as Record<string, unknown>).overview === "string"
+      ? (synthesis as AgenticSynthesis)
+      : undefined
+    const parsedDoiSummary = typeof resolvedDoiCount === "number"
+      ? {
+          candidates: typeof validDoiCount === "number" ? validDoiCount : resolvedDoiCount,
+          resolved: resolvedDoiCount,
+          notFound: 0,
+          unavailable: typeof unresolvedDoiCount === "number" ? unresolvedDoiCount : 0,
+        }
+      : undefined
     archive.set(row.id, {
       archived: true, messageId: row.academic?.messageId || row.id, query: prompt.content,
-      label: "Investigación guardada", percent: 100, status: "complete",
+      label: "Investigación guardada", percent: 100, status: "complete", stage: "complete",
       totalCollected, selectedCount, selectedSources,
+      discipline: parsedDiscipline,
+      synthesis: parsedSynthesis,
+      doiSummary: parsedDoiSummary,
       elapsedMs: typeof elapsedMs === "number" && Number.isFinite(elapsedMs) && elapsedMs >= 0 ? elapsedMs : undefined,
     })
   }
