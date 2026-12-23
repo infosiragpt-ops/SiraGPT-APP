@@ -167,3 +167,26 @@ test('every BullMQ Worker and Queue registers an .on("error") listener', () => {
     );
   }
 });
+
+test('expected producer shutdown is local to one connection and preserves real failures', () => {
+  withIsolatedRejectionListeners(fresh => {
+    const messages = [];
+    const connection = label => {
+      const client = new EventEmitter();
+      client.disconnect = () => client.emit('end');
+      return fresh.attachRedisListeners(client, { label, logger: { warn: msg => messages.push(msg) } });
+    };
+    const producer = connection('document');
+    const worker = connection('long-running');
+    fresh.disconnectRedisProducer(producer);
+    assert.equal(fresh.isRedisRecentlyUnhealthy(), false);
+    assert.deepEqual(messages, []);
+    worker.emit('end');
+    assert.equal(fresh.isRedisRecentlyUnhealthy(), true);
+    assert.equal(messages.length, 1);
+    assert.match(messages[0], /long-running/);
+    fresh.disconnectRedisProducer(connection('another'));
+    assert.equal(fresh.getLastRedisFailureMessage(), 'long-running connection ended');
+    assert.equal(messages.length, 1);
+  });
+});

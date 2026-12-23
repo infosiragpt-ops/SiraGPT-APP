@@ -5,6 +5,9 @@
 
 const { describe, test } = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
 
 const { createAgentSdkAdapter } = require("../src/services/ai-product-os/adapters/agent-sdk-adapter");
 const { createOrchestrationAdapter } = require("../src/services/ai-product-os/adapters/orchestration-adapter");
@@ -14,6 +17,102 @@ const { createBrowserAdapter } = require("../src/services/ai-product-os/adapters
 const { createSandboxAdapter } = require("../src/services/ai-product-os/adapters/sandbox-adapter");
 const { createEvalAdapter } = require("../src/services/ai-product-os/adapters/eval-adapter");
 const { createIntegrationStack, LAYERS } = require("../src/services/ai-product-os/integration-stack");
+
+test("project inventories reuse summaries, invalidate changed files and isolate injected data", t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "packages-qa-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const cwd = path.resolve(__dirname, "..");
+  const server = path.join(tmp, "backend");
+  fs.mkdirSync(server);
+  const manifest = path.join(server, "package.json");
+  const lock = path.join(tmp, "package-lock.json");
+  const write = (file, value) => fs.writeFileSync(file, JSON.stringify(value));
+  write(manifest, { dependencies: { docx: "fixture-spec" }, scripts: { test: "ignored-script" } });
+  write(path.join(tmp, "package.json"), { devDependencies: { docx: "1", katex: "2" } });
+  write(lock, { packages: {
+    "node_modules/katex": { resolved: "ignored-source" },
+    "node_modules/other/node_modules/katex": {},
+    "node_modules/@qa/scope": {},
+  } });
+  const prefix = path.dirname(cwd) + path.sep;
+  const remap = file => typeof file === "string" && file.startsWith(prefix)
+    && /^package(-lock)?\.json$/.test(path.basename(file)) ? path.join(tmp, file.slice(prefix.length)) : file;
+  let reads = 0;
+  const originalRead = fs.readFileSync, originalStat = fs.lstatSync;
+  t.mock.method(fs, "readFileSync", (file, options) => {
+    const target = remap(file);
+    if (target !== file) reads++;
+    return originalRead(target, options);
+  });
+  t.mock.method(fs, "lstatSync", (file, options) => originalStat(remap(file), options));
+  const stack = createIntegrationStack();
+  const request = { primaryIntent: "professional_document_generation", outputFormats: ["docx"] };
+  const run = overrides => stack.dependencyReadiness(request, { cwd, env: {}, ...overrides });
+  const library = (result, id) => result.layers.flatMap(layer => layer.libraries).find(item => item.id === id);
+  const first = run();
+  assert.equal(first.package_inventory.lock_package_count, 2);
+  assert.deepEqual(library(first, "docx").installed_packages[0].scope, ["backend", "root"]);
+  assert.ok(first.summary.env_missing.includes("OLLAMA_HOST"));
+  const initialReads = reads;
+  assert.ok(initialReads > 0);
+  first.package_inventory.package_files.length = 0;
+  first.package_inventory.high_impact_families[0].examples.push("qa-mutation");
+  library(first, "docx").installed_packages[0].scope.pop();
+  const next = run({ env: { OLLAMA_HOST: "qa-setting" } });
+  assert.equal(reads, initialReads);
+  assert.equal(next.package_inventory.package_files.length, 2);
+  assert.deepEqual(library(next, "docx").installed_packages[0].scope, ["backend", "root"]);
+  assert.ok(!next.summary.env_missing.includes("OLLAMA_HOST"));
+  assert.doesNotMatch(JSON.stringify(next), /fixture-spec|ignored-script|ignored-source|qa-setting|qa-mutation/);
+
+  const injected = { test: { dependencies: { docx: "1" } } };
+  assert.deepEqual(library(run({ packageManifests: injected }), "docx").installed_packages[0].scope, ["test"]);
+  delete injected.test.dependencies.docx;
+  assert.equal(library(run({ packageManifests: injected }), "docx").status, "missing");
+  const inventory = { packages: {}, lock_packages: { one: {} }, lock_package_count: 999, package_files: [], package_lock_files: [],
+    catalog: { total_package_count: 1, high_impact_families: [], direct_high_impact: [], math_typesetting_ready: [] } };
+  assert.equal(run({ inventory }).package_inventory.lock_package_count, 1);
+  assert.equal(run().package_inventory.lock_package_count, 2);
+  assert.equal(reads, initialReads);
+
+  const prior = fs.statSync(manifest);
+  const replacement = path.join(tmp, "replacement");
+  fs.writeFileSync(replacement, originalRead(manifest, "utf8").replace("docx", "mock"));
+  fs.utimesSync(replacement, prior.atime, prior.mtime);
+  fs.renameSync(replacement, manifest);
+  assert.deepEqual(library(run(), "docx").installed_packages[0].scope, ["root"]);
+  fs.unlinkSync(lock);
+  assert.equal(run().package_inventory.lock_package_count, 0);
+  fs.writeFileSync(lock, "{");
+  assert.equal(run().package_inventory.lock_package_count, 0);
+  const failedReads = reads;
+  run();
+  assert.ok(reads > failedReads, "an unreadable scan must not be retained");
+  write(lock, { packages: { "node_modules/qa": {} } });
+  assert.equal(run().package_inventory.lock_package_count, 1);
+  write(path.join(server, "package-lock.json"), { packages: { "node_modules/docx": {} } });
+  assert.equal(run().package_inventory.lock_package_count, 2);
+});
+
+test("a different working directory is read on each call without retaining its inventory", t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "packages-external-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const cwd = path.join(tmp, "backend");
+  fs.mkdirSync(cwd);
+  const lock = path.join(cwd, "package-lock.json");
+  fs.writeFileSync(lock, JSON.stringify({ packages: { "node_modules/fixture": {} } }));
+  const original = fs.readFileSync;
+  let reads = 0;
+  t.mock.method(fs, "readFileSync", (file, options) => {
+    if (file === lock) reads++;
+    return original(file, options);
+  });
+  const stack = createIntegrationStack();
+  for (let n = 0; n < 2; n++) {
+    assert.equal(stack.dependencyReadiness({}, { cwd, env: {} }).package_inventory.lock_package_count, 1);
+  }
+  assert.equal(reads, 2);
+});
 
 function expect(actual) {
   return {

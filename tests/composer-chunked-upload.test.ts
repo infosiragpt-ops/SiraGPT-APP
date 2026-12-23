@@ -11,6 +11,7 @@ import {
   chunkedUploadPercent,
   isRetriableChunkStatus,
   planChunks,
+  proxiedBytes,
   shouldUseChunkedUpload,
 } from "../lib/composer/chunked-upload"
 import { classifyChunkFailure } from "../lib/composer/resumable-upload"
@@ -19,26 +20,31 @@ import { buildComposerUploadChunks, COMPOSER_UPLOAD_BATCH_LIMITS } from "../lib/
 const MB = 1024 * 1024
 
 describe("chunked upload planning", () => {
-  it("routes files at or above 80 MB (the proxy limit is 100 MB) to the chunked transport", () => {
-    assert.equal(CHUNKED_UPLOAD_THRESHOLD_BYTES, 80 * MB)
-    assert.equal(shouldUseChunkedUpload({ size: 80 * MB }), true)
-    assert.equal(shouldUseChunkedUpload({ size: 350 * MB }), true)
-    assert.equal(shouldUseChunkedUpload({ size: 79 * MB }), false)
+  it("keeps new multipart requests under the Next rewrite ceiling, even with legacy overrides", () => {
+    assert.equal(CHUNKED_UPLOAD_THRESHOLD_BYTES, 8 * MB)
+    assert.equal(CHUNKED_MEDIA_THRESHOLD_BYTES, 8 * MB)
+    for (const setting of [undefined, "16", "32", "80", "Infinity", "bad", "0"]) {
+      assert.equal(proxiedBytes(setting), 8 * MB)
+    }
+    assert.equal(proxiedBytes("1.5"), 1.5 * MB)
+    assert.equal(proxiedBytes("0.125"), MB)
+    for (const size of [8, 10, 11, 16, 32, 79, 80, 350]) assert.equal(shouldUseChunkedUpload({ size: size * MB }), true)
+    assert.equal(shouldUseChunkedUpload({ size: 8 * MB - 1 }), false)
     assert.equal(shouldUseChunkedUpload(null), false)
-    assert.equal(shouldUseChunkedUpload({ size: 10 * MB }, 5 * MB), true)
+    assert.equal(shouldUseChunkedUpload({ size: 6 * MB }, 5 * MB), true)
   })
 
-  it("routes audio/video from 32 MB (a 5 h lecture at 24-32 kbps is 54-72 MB) to the resumable path", () => {
-    assert.equal(CHUNKED_MEDIA_THRESHOLD_BYTES, 32 * MB)
+  it("routes recordings, including extension-only files with an earlier media threshold", () => {
     assert.equal(shouldUseChunkedUpload({ name: "clase-5h.mp3", type: "audio/mpeg", size: 60 * MB }), true)
-    assert.equal(shouldUseChunkedUpload({ name: "clase.m4a", type: "", size: 32 * MB }), true, "extension fallback")
-    assert.equal(shouldUseChunkedUpload({ name: "clase.mp4", type: "video/mp4", size: 31 * MB }), false)
-    assert.equal(shouldUseChunkedUpload({ name: "informe.pdf", type: "application/pdf", size: 60 * MB }), false, "documents keep the 80 MB rule")
-    assert.equal(shouldUseChunkedUpload({ name: "app.ts", type: "video/mp2t", size: 1 * MB }), false)
-    const files = [{ name: "notas.pdf", type: "application/pdf", size: 5 * MB }, { name: "clase.mp3", type: "audio/mpeg", size: 60 * MB }]
-    const chunks = buildComposerUploadChunks(files, ["t1", "t2"], { ...COMPOSER_UPLOAD_BATCH_LIMITS, isolate: shouldUseChunkedUpload })
+    assert.equal(shouldUseChunkedUpload({ name: "clase.m4a", type: "", size: 4 * MB }, 8 * MB, 4 * MB), true)
+    assert.equal(shouldUseChunkedUpload({ name: "clase.mp4", type: "video/mp4", size: 4 * MB - 1 }, 8 * MB, 4 * MB), false)
+    assert.equal(shouldUseChunkedUpload({ name: "informe.pdf", type: "application/pdf", size: 6 * MB }, 8 * MB, 4 * MB), false)
+    assert.equal(shouldUseChunkedUpload({ name: "app.ts", type: "video/mp2t", size: MB }), false)
+    const files = [{ name: "notas.pdf", size: 5 * MB }, { name: "anexo.pdf", size: 6 * MB }, { name: "clase.mp3", size: 60 * MB }]
+    const chunks = buildComposerUploadChunks(files, ["t1", "t2", "t3"], { ...COMPOSER_UPLOAD_BATCH_LIMITS, isolate: shouldUseChunkedUpload })
     assert.deepEqual(chunks.map((c) => [c.files.map((f) => f.name), Boolean(c.isolated)]), [
       [["notas.pdf"], false],
+      [["anexo.pdf"], false],
       [["clase.mp3"], true],
     ])
   })
@@ -56,12 +62,13 @@ describe("chunked upload planning", () => {
     for (const status of [400, 409, 413, 415, 501]) assert.equal(classifyChunkFailure(status), "fatal", String(status))
   })
 
-  it("splits into 16 MB chunks with an exact final chunk", () => {
-    assert.equal(CHUNKED_UPLOAD_CHUNK_BYTES, 16 * MB)
+  it("splits into 8 MiB chunks with an exact final chunk", () => {
+    assert.equal(CHUNKED_UPLOAD_CHUNK_BYTES, 8 * MB)
     const plans = planChunks(40 * MB + 5)
-    assert.equal(plans.length, 3)
-    assert.deepEqual(plans[0], { index: 0, start: 0, end: 16 * MB, bytes: 16 * MB })
-    assert.deepEqual(plans[2], { index: 2, start: 32 * MB, end: 40 * MB + 5, bytes: 8 * MB + 5 })
+    assert.equal(plans.length, 6)
+    assert.deepEqual(plans[0], { index: 0, start: 0, end: 8 * MB, bytes: 8 * MB })
+    assert.deepEqual(plans[5], { index: 5, start: 40 * MB, end: 40 * MB + 5, bytes: 5 })
+    assert.equal(planChunks(40 * MB + 5, 16 * MB).length, 3, "an explicit older layout retains its three original indices")
     assert.equal(plans.reduce((sum, p) => sum + p.bytes, 0), 40 * MB + 5)
     assert.deepEqual(planChunks(0), [])
     assert.equal(planChunks(10, 4).length, 3)
@@ -107,10 +114,14 @@ describe("chunked upload wiring (source contract)", () => {
   it("the engine announces, resumes from the status route, streams XHR chunks and completes", () => {
     assert.match(engine, /deps\.fetch\("\/files\/upload\/chunked\/init", \{/)
     assert.match(engine, /deps\.fetch\(`\/files\/upload\/chunked\/\$\{encodeURIComponent\(uploadId\)\}`, \{ method: "GET", signal \}\)/)
+    assert.ok(engine.includes(' + (verifyContent ? "?verifyContent=1" : "")'))
+    assert.ok(engine.includes('deps.fetch(path, { method: "GET", signal, cache: "no-store" })'))
     assert.match(engine, /const url = `\$\{base\}\/files\/upload\/chunked\/\$\{encodeURIComponent\(uploadId\)\}\/\$\{index\}`/)
     assert.match(engine, /xhr\.open\("PUT", url, true\)/)
     assert.match(engine, /body: file\.slice\(plan\.start, plan\.end\),/)
-    assert.match(engine, /deps\.fetch\(`\/files\/upload\/chunked\/\$\{encodeURIComponent\(uploadId\)\}\/complete`, \{/)
+    assert.match(engine, /const url = `\/files\/upload\/chunked\/\$\{encodeURIComponent\(uploadId\)\}\/complete` \+ \(expectedSha256 \? "-verified" : ""\)/)
+    assert.match(engine, /deps\.fetch\(url, \{\s*method: "POST",/)
+    assert.match(engine, /if \(expectedSha256 && result\?\.contentVerified !== true\) throw pause\(\)/)
     assert.match(engine, /\{ method: "DELETE", keepalive: true \}/)
   })
 
@@ -120,7 +131,11 @@ describe("chunked upload wiring (source contract)", () => {
     // A sub-batch uploads what the browser prepared (the extracted audio when
     // there is one), so the chunked branch reads the prepared files.
     assert.match(composer, /const files = prepared\.files;/)
-    assert.match(composer, /chunk\.isolated && files\.length === 1 && shouldUseChunkedUpload\(files\[0\]\)\s*\? await apiClient\.uploadFileChunked\(files\[0\], \{/)
+    assert.match(composer, /if \(chunk\.isolated && files\.length === 1 && shouldUseChunkedUpload\(files\[0\]\)\) \{\s*const response = await apiClient\.uploadFileChunked\(files\[0\], \{/)
+    // A chunked completion shares the same acceptance callback, then exits
+    // before the ordinary multipart upload and its receipt can run.
+    assert.match(composer, /if \(visit\.current\(\)\) accept\(response\)\s*return\s*\}\s*(?:\/\/[^\n]+\s*)*await visit\.receipts\.submit\(\{/)
+    assert.match(composer, /read: \(intent, signal\) => apiClient\.getUploadReceipt\(intent, signal\),\s*accept,/)
     assert.match(composer, /Hasta 1 GB por documento; audio y video hasta 10 GB \(unas 10 horas por archivo\)\./)
   })
 

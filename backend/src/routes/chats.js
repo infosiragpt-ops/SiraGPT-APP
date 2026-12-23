@@ -6,10 +6,9 @@ const { requireScope } = require('../middleware/require-scope');
 const prisma = require('../config/database');
 const conversationCompactor = require('../services/conversation-compactor');
 const OpenAI = require('openai');
-const { v4: uuidv4 } = require('uuid');
 const { serializeChat, serializeBigIntFields } = require('../utils/bigint-serializer');
 const { hydrateChatMessageAttachments } = require('../services/message-attachments');
-const { withoutMediaDeliveryState } = require('../utils/copied-message-metadata');
+const { grantShare, saveSharedTranscript } = require('../services/shared-transcript');
 const streamCache = require('../services/stream-cache');
 const taskStore = require('../services/agents/task-store');
 const { buildChatListWhere, parseBoolean, parsePositiveInt } = require('../services/chat-scope');
@@ -56,6 +55,8 @@ function pruneChatCreateIdempotencyCache() {
   }
 }
 
+const { normalizeTurnIdentifier } = require('../utils/turn-identifier');
+
 function resolveRequestIdempotencyKey(req, metadata = null) {
   const candidates = [];
   const pushCandidate = (source, path, raw, present) => {
@@ -63,8 +64,8 @@ function resolveRequestIdempotencyKey(req, metadata = null) {
     if (typeof raw !== 'string') {
       return { source, path, reason: 'must be a string' };
     }
-    const value = raw.trim();
-    if (!value || value.length > MAX_IDEMPOTENCY_KEY_CHARS) {
+    const value = normalizeTurnIdentifier(raw);
+    if (!value) {
       return { source, path, reason: `must contain 1-${MAX_IDEMPOTENCY_KEY_CHARS} characters` };
     }
     candidates.push({ source, path, value });
@@ -224,6 +225,21 @@ function writeSse(res, event, payload) {
   res.write(`data: ${JSON.stringify(payload)}\n\n`);
 }
 
+// Follow only the requested edit. Never replay a mutating POST on disconnect.
+router.get('/:chatId/document-edit/receipt', authenticateToken, requireScope('chats:read'), async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  const { normalizeKey } = require('../services/document-operation-idempotency');
+  const idempotencyKey = normalizeKey(req.get('Idempotency-Key'));
+  if (!idempotencyKey) return res.status(400).json({ code: 'DOCUMENT_EDIT_KEY_REQUIRED' });
+  try {
+    const { documentEditReceipt } = require('../services/document-editor/document-turn');
+    const result = await documentEditReceipt(prisma, { userId: req.user.id, chatId: req.params.chatId, idempotencyKey });
+    return res.status(result.status).json(result.body);
+  } catch {
+    return res.status(503).json({ code: 'DOCUMENT_STATUS_UNAVAILABLE' });
+  }
+});
+
 // GET /api/chats/:chatId/pending-stream
 // Returns the server-side cached partial content for an in-flight
 // stream so the UI can resume after a tab reload / reconnect.
@@ -324,7 +340,9 @@ router.get('/', authenticateToken, requireScope('chats:read'), async (req, res) 
         },
         skip: parseInt(skip),
         take: parseInt(limit),
-        orderBy: { updatedAt: 'desc' }
+        // Imports can share a timestamp. Keep ties stable across sidebar
+        // pages so the task dialog cannot silently skip an unchanged chat.
+        orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }]
       }),
       prisma.chat.count({
         where
@@ -377,6 +395,9 @@ router.get('/', authenticateToken, requireScope('chats:read'), async (req, res) 
     res.status(500).json({ error: 'Failed to fetch chats' });
   }
 });
+
+router.get('/work/summary', authenticateToken, requireScope('chats:read'),
+  require('../services/chat-work-summary').chatWorkRoute(prisma));
 
 // GET /api/chats/active-runs
 // Returns lightweight durable generation state for sidebar/resume UI.
@@ -674,50 +695,11 @@ router.get('/:chatId/run/:runId/stream', authenticateToken, async (req, res) => 
 // Get specific chat with messages
 router.get('/:id', authenticateToken, async (req, res) => {
   try {
-    // ETag short-circuit: compute a cheap fingerprint from chat metadata
-    // (latest message timestamp + message count) before pulling the full
-    // payload. If If-None-Match matches, return 304 immediately.
-    try {
-      const fingerprintRow = await prisma.chat.findFirst({
-        where: { id: req.params.id, userId: req.user.id, deletedAt: null },
-        select: {
-          id: true,
-          updatedAt: true,
-          _count: { select: { messages: true } },
-          messages: {
-            orderBy: { timestamp: 'desc' },
-            take: 1,
-            select: { id: true, timestamp: true, content: true, metadata: true },
-          },
-        },
-      });
-      if (fingerprintRow) {
-        const latestMessage = fingerprintRow.messages[0] || null;
-        const latestTs = latestMessage?.timestamp
-          ? new Date(latestMessage.timestamp).getTime()
-          : new Date(fingerprintRow.updatedAt || 0).getTime();
-        const count = fingerprintRow._count?.messages || 0;
-        const latestContent = typeof latestMessage?.content === 'string' ? latestMessage.content : '';
-        const latestMetadata = latestMessage?.metadata ? stableStringify(latestMessage.metadata) : '';
-        const latestDigest = crypto
-          .createHash('sha1')
-          .update(`${latestMessage?.id || ''}:${latestContent}:${latestMetadata}`)
-          .digest('hex')
-          .slice(0, 16);
-        // Agent-task updates often replace the content of the same assistant
-        // row without changing message count or timestamp. Include a digest
-        // so browser HTTP cache cannot keep showing the stale placeholder.
-        const etag = `W/"chat-${fingerprintRow.id}-${count}-${latestTs}-${latestDigest}"`;
-        res.setHeader('ETag', etag);
-        const ifNoneMatch = req.headers['if-none-match'];
-        if (ifNoneMatch && ifNoneMatch === etag) {
-          return res.status(304).end();
-        }
-      }
-    } catch (e) {
-      // Fingerprint failure is non-fatal — fall through to full read.
-    }
-
+    // Tasks can finish out of order. The most recent message and the row
+    // count may both be unchanged when an earlier answer, activity, file
+    // or title changes. Let Express validate the complete serialized body
+    // after authorization and attachment hydration, in a single detail read.
+    res.setHeader('Cache-Control', 'private, no-cache');
     const chat = await prisma.chat.findFirst({
       where: {
         id: req.params.id,
@@ -1721,116 +1703,20 @@ router.delete('/messages/:messageId/deleteMessage', authenticateToken, async (re
 });
 
 
-router.post('/:chatId/share', authenticateToken, async (req, res) => {
-  try {
-    const { chatId } = req.params;
-
-    // Verificar que el chat pertenezca al usuario
-    const chat = await prisma.chat.findFirst({
-      where: { id: chatId, userId: req.user.id }
-    });
-    if (!chat) {
-      return res.status(404).json({ error: 'Chat not found' });
-    }
-
-    let shareId = chat.shareId;
-    // Si aún no existe un shareId, generar uno nuevo único
-    if (!shareId) {
-      shareId = uuidv4();
-      await prisma.chat.update({
-        where: { id: chatId },
-        data: {
-          isShared: true,
-          shareId: shareId
-        }
-      });
-    }
-
-    // Return just the shareId, let frontend construct the full URL
-    const shareableLink = shareId;
-    res.json({ shareableLink });
-
-  } catch (error) {
-    console.error('Share chat error:', error);
-    res.status(500).json({ error: 'Failed to create share link' });
-  }
-});
-
-// Share individual message with context
-router.post('/:chatId/messages/:messageId/share', authenticateToken, async (req, res) => {
+async function createShare(req, res) {
+  res.setHeader('Cache-Control', 'private, no-store');
   try {
     const { chatId, messageId } = req.params;
-    console.log('messageId', messageId, chatId);
-
-    // Check if chat belongs to user. Load messages in conversation order
-    // (timestamp asc) and EXCLUDE soft-deleted ones: the adjacency lookup below
-    // pairs messages[index-1]/[index+1], so an unordered include could pair the
-    // wrong message, and a tombstoned (deletedAt) message must never resurface
-    // through a public share.
-    const chat = await prisma.chat.findFirst({
-      where: { id: chatId, userId: req.user.id },
-      include: {
-        messages: {
-          where: { deletedAt: null },
-          orderBy: { timestamp: 'asc' },
-        },
-      },
-    });
-    if (!chat) {
-      return res.status(404).json({ error: 'Chat not found' });
-    }
-
-    // Find the message and get its context (user message + assistant response)
-    const messageIndex = chat.messages.findIndex(msg => msg.id === messageId);
-    if (messageIndex === -1) {
-      return res.status(404).json({ error: 'Message not found' });
-    }
-
-    const targetMessage = chat.messages[messageIndex];
-    let userMessage, assistantMessage;
-
-    if (targetMessage.role === 'ASSISTANT') {
-      // If sharing an assistant message, find the preceding user message
-      assistantMessage = targetMessage;
-      userMessage = messageIndex > 0 ? chat.messages[messageIndex - 1] : null;
-    } else if (targetMessage.role === 'USER') {
-      // If sharing a user message, find the following assistant message
-      userMessage = targetMessage;
-      assistantMessage = messageIndex < chat.messages.length - 1 ? chat.messages[messageIndex + 1] : null;
-    }
-
-    if (!userMessage || !assistantMessage) {
-      return res.status(400).json({ error: 'Cannot share incomplete message pair' });
-    }
-
-    // Create or get existing share record for this message
-    let messageShare = await prisma.messageShare.findFirst({
-      where: { messageId: targetMessage.id }
-    });
-
-    if (!messageShare) {
-      const shareId = uuidv4();
-      messageShare = await prisma.messageShare.create({
-        data: {
-          id: shareId,
-          messageId: targetMessage.id,
-          chatId: chatId,
-          userMessageId: userMessage.id,
-          assistantMessageId: assistantMessage.id,
-          sharedAt: new Date()
-        }
-      });
-    }
-
-    const shareableLink = messageShare.id;
-    res.json({ shareableLink });
-
-  } catch (error) {
-    console.error('Share message error:', error);
-    res.status(500).json({ error: 'Failed to create message share link' });
+    const { status, error, shareableLink } = await grantShare(prisma, req.user.id, chatId, messageId);
+    if (error) return res.status(status).json({ error });
+    return res.json({ shareableLink });
+  } catch {
+    return res.status(500).json({ error: 'Failed to create share link' });
   }
-});
+}
 
+router.post('/:chatId/share', authenticateToken, createShare);
+router.post('/:chatId/messages/:messageId/share', authenticateToken, createShare);
 
 
 // --- Editar el mensaje de un usuario (versión mejorada) ---
@@ -1898,142 +1784,21 @@ router.put('/messages/:messageId', authenticateToken, async (req, res) => {
   }
 });
 
-// In-memory cache for deduplication (consider using Redis in production)
-const saveOperationCache = new Map();
-
-// Save shared content to user's account
+// Save only the version returned to this recipient by the active share.
 router.post('/save-shared', authenticateToken, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
   try {
-    const { shareType, shareData, title } = req.body;
-    const userId = req.user.id;
-
-    if (!shareType || !shareData) {
-      return res.status(400).json({ error: 'Missing required fields' });
+    // A newer client pins the intended recipient before reading the link.
+    // Check exact identity across cookie changes. The session alone owns it.
+    if (Object.hasOwn(req.body || {}, 'recipientId') &&
+        (typeof req.body.recipientId !== 'string' || !req.body.recipientId || req.body.recipientId !== req.user.id)) {
+      return res.status(403).json({ error: 'Session changed. Open the share again.' });
     }
-
-    // Create a deduplication key based on user, share type, and content hash
-    const contentHash = shareType === 'message'
-      ? `${shareData.userMessage?.content || ''}${shareData.assistantMessage?.content || ''}`
-      : `${shareData.chat?.messages?.map(m => m.content).join('') || ''}`;
-
-    const deduplicationKey = `${userId}-${shareType}-${contentHash.substring(0, 100)}`;
-
-    // Check if this operation was performed recently (within 10 seconds)
-    const now = Date.now();
-    const recentOperation = saveOperationCache.get(deduplicationKey);
-
-    if (recentOperation && (now - recentOperation.timestamp) < 10000) {
-      console.log('Duplicate save operation detected, returning existing result');
-      return res.json(recentOperation.result);
-    }
-
-    // Create a new chat for the user
-    const chatTitle = title || (shareType === 'message' ? 'Shared Message' : 'Shared Conversation');
-    const model = shareData.chatModel || shareData.chat?.model || 'gpt-3.5-turbo';
-
-    const newChat = await prisma.chat.create({
-      data: {
-        userId: userId,
-        title: chatTitle,
-        model: model,
-        createdAt: new Date(),
-        updatedAt: new Date()
-      }
-    });
-
-    // Add messages to the chat based on share type
-    let messages = [];
-    if (shareType === 'message') {
-      // For shared messages, add both user and assistant message
-      if (shareData.userMessage) {
-        const userMsg = await prisma.message.create({
-          data: {
-            chatId: newChat.id,
-            role: shareData.userMessage.role,
-            content: shareData.userMessage.content,
-            files: shareData.userMessage.files,
-            metadata: withoutMediaDeliveryState(shareData.userMessage.metadata),
-            timestamp: new Date()
-          }
-        });
-        messages.push(userMsg);
-      }
-
-      if (shareData.assistantMessage) {
-        const assistantMsg = await prisma.message.create({
-          data: {
-            chatId: newChat.id,
-            role: shareData.assistantMessage.role,
-            content: shareData.assistantMessage.content,
-            files: shareData.assistantMessage.files,
-            // A pending transcription stays the sharer's (its result, its Stop).
-            metadata: withoutMediaDeliveryState(shareData.assistantMessage.metadata),
-            timestamp: new Date()
-          }
-        });
-        messages.push(assistantMsg);
-      }
-    } else if (shareType === 'complete' && shareData.chat?.messages) {
-      // For complete chat sharing, batch all messages into a single
-      // createMany roundtrip (previously this was a N+1 per-message
-      // create loop). We preserve original ordering by spacing the
-      // timestamps a millisecond apart so the subsequent findUnique
-      // include returns them in deterministic order.
-      const baseTs = Date.now();
-      const rows = shareData.chat.messages.map((msgData, idx) => ({
-        chatId: newChat.id,
-        role: msgData.role,
-        content: msgData.content,
-        files: msgData.files,
-        metadata: withoutMediaDeliveryState(msgData.metadata),
-        timestamp: new Date(baseTs + idx),
-      }));
-      if (rows.length > 0) {
-        await prisma.message.createMany({ data: rows });
-      }
-      messages = rows;
-    }
-
-    // Return the new chat with its messages
-    const chatWithMessages = await prisma.chat.findUnique({
-      where: { id: newChat.id },
-      include: {
-        messages: {
-          orderBy: { timestamp: 'asc' }
-        }
-      }
-    });
-
-    const result = {
-      success: true,
-      chat: chatWithMessages,
-      chatId: newChat.id,
-      message: `Shared ${shareType === 'message' ? 'message' : 'conversation'} saved to your account successfully!`
-    };
-
-    // Cache the result for deduplication
-    saveOperationCache.set(deduplicationKey, {
-      timestamp: now,
-      result: result
-    });
-
-    // Evict stale entries unconditionally (time-based, not size-gated): under
-    // steady low traffic the map size can sit at/below 100 forever, so the old
-    // `size > 100` gate never fired and distinct-content entries (each holding a
-    // full cloned chat) leaked indefinitely. The 60s cutoff is well past the 10s
-    // dedup window, so no entry that could still be served is ever removed.
-    const cutoffTime = now - 60000; // 1 minute ago
-    for (const [key, value] of saveOperationCache.entries()) {
-      if (value.timestamp < cutoffTime) {
-        saveOperationCache.delete(key);
-      }
-    }
-
-    res.json(result);
-
-  } catch (error) {
-    console.error('Save shared content error:', error);
-    res.status(500).json({ error: 'Failed to save shared content' });
+    const { status, error, chatId, reused } = await saveSharedTranscript(prisma, req.user.id, req.body || {});
+    if (error) return res.status(status).json({ error });
+    return res.json({ success: true, chatId, reused });
+  } catch {
+    return res.status(500).json({ error: 'Failed to save shared content' });
   }
 });
 

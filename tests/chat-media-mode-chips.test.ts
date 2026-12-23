@@ -101,7 +101,8 @@ describe("composer source contract for imagenes and voz chips", () => {
       "utf8",
     )
     assert.match(composerSurface, /const canSend = requiresPromptBeforePrimarySend \? hasText : \(hasText \|\| hasAttachment\)/)
-    assert.match(composerSurface, /disabled=\{\!canSend \|\| busy\}/)
+    assert.match(composerSurface, /const blocked = busy \|\| Boolean\(holdLabel\)/)
+    assert.match(composerSurface, /disabled=\{\!canSend \|\| blocked\}/)
   })
 
   it("keeps the model picker next to imagenes and voz chips", () => {

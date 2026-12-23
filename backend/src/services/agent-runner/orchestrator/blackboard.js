@@ -44,12 +44,12 @@ function createBlackboard() {
      * per-dep final text (capped) + the artifact filenames it can find in
      * /workspace/uploads.
      */
-    upstreamContext(dependsOn = []) {
+    upstreamContext(dependsOn = [], staged = null) {
       const parts = [];
       for (const depId of dependsOn) {
         const dep = entries.get(String(depId));
         if (!dep) continue;
-        const files = (dep.outputs || [])
+        const files = staged?.get(depId) || (dep.outputs || [])
           .map((o) => o && o.name)
           .filter(Boolean);
         const lines = [`RESULTADO DEL NODO ${dep.id} (${dep.role || 'sub-agente'}):`];

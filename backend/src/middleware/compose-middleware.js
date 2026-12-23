@@ -72,15 +72,8 @@ function composeCors(app, { skip = false, corsOpts = {} } = {}) {
 function composeCompression(app, { skip = false, compressionOpts = {} } = {}) {
   if (skip) return;
   try {
-    const compression = require('compression');
-    app.use(compression({
-      filter: (req, res) => {
-        if (req.headers['accept'] === 'text/event-stream') return false;
-        if (res.getHeader('Content-Type') === 'text/event-stream') return false;
-        return compression.filter(req, res);
-      },
-      ...compressionOpts,
-    }));
+    const { responseCompression } = require('./response-compression');
+    app.use(responseCompression(compressionOpts));
   } catch (_) {
     // compression not installed
   }

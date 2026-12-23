@@ -55,7 +55,18 @@ async function findProjectForChat({ userId, chatId, db = null, projects = null }
   const projectId = await findProjectIdForChat({ userId, chatId, db: prisma });
   if (!projectId) return null;
   const svc = projects || require('./project-service');
-  return svc.getProject({ userId, id: projectId, db: prisma || undefined });
+  const expectedChat = cleanChatId(chatId);
+  const project = await svc.getProject({ userId, id: projectId, chatId: expectedChat, db: prisma || undefined });
+  // A project can be detached, reassigned or deleted between these reads.
+  // Treat that as a conflict, not an empty chat that needs provisioning.
+  if (!project || project.id !== projectId || project.deletedAt ||
+    (project.userId != null && String(project.userId) !== String(userId)) ||
+    (project.chatId ?? briefChatId(project.brief)) !== expectedChat ||
+    (project.brief !== undefined && briefChatId(project.brief) !== expectedChat)) {
+    throw bindingError('coding_project_changed', 409,
+      'El proyecto cambió durante la consulta. Vuelve a abrir el chat para comprobar el vínculo.');
+  }
+  return project;
 }
 
 function bindingError(code, status, message) {

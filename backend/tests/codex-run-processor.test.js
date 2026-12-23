@@ -499,6 +499,19 @@ test('plan run ends in waiting_approval with no finishedAt', async () => {
   assert.deepEqual(statuses, ['running', 'waiting_approval']);
 });
 
+test('an automatic build paused for a tool cannot start a second build or approve itself', async () => {
+  const d = makeDeps({ run: { mode: 'build', prompt: '[SIRAGPT_AUTOEXEC_V1]\nProyecto sintético' } });
+  const created = [];
+  const result = await processCodexRunJob({
+    runId: 'run-1', prisma: d.prisma, eventStore: d.eventStore, clock: d.clock,
+    runAgentLoop: async () => ({ status: 'waiting_approval' }),
+    runService: { createRun: async args => { created.push(args); } },
+  });
+  assert.equal(result.status, 'waiting_approval');
+  assert.equal(created.length, 0);
+  assert.equal(d.events.some(event => event.type === 'auto_continue'), false);
+});
+
 test('auto-executable plan continues into build inside the backend', async () => {
   const d = makeDeps({
     run: {
@@ -602,7 +615,7 @@ test('cancel landing after the isCancelled() check is not clobbered and emits no
         return { count: 1 };
       },
     },
-    codexProject: { async findUnique() { return { id: 'p1', name: 'Demo' }; } },
+    codexProject: { async findUnique() { return { id: 'p1', userId: 'u1', name: 'Demo' }; } },
   };
   const eventStore = { async appendEvent(runId, type, data) { events.push({ runId, type, data }); } };
   const loop = async () => { loopCalled = true; return { status: 'done' }; };
@@ -828,5 +841,43 @@ test('malformed adapter outcomes fail closed as error instead of defaulting to d
     assert.equal(res.status, 'error');
     assert.match(res.error, /AgentAdapter\.execute\(\)|unsupported outcome status/);
     assert.equal(d.runRow.status, 'error');
+  }
+});
+
+for (const variant of ['archived', 'transferred', 'gone']) {
+  test('worker refuses a queued run whose project is ' + variant + ' before starting any tools', async () => {
+    const d = makeDeps({ project: variant === 'archived' ? { deletedAt: new Date() } : { userId: 'another' } });
+    if (variant === 'gone') d.prisma.codexProject.findUnique = async () => null;
+    const calls = [];
+    const outcome = await processCodexRunJob({
+      runId: 'run-1', prisma: d.prisma, eventStore: d.eventStore, clock: d.clock, env: { NODE_ENV: 'test' },
+      triggers: { async publish() { calls.push('trigger'); } },
+      runAgentLoop: async () => { calls.push('loop'); return { status: 'done' }; },
+      runner: { async exec() { calls.push('exec'); throw Error('unexpected'); } },
+    });
+    assert.deepEqual(calls, []);
+    assert.equal(outcome.status, 'error');
+    assert.equal(d.runRow.status, 'error');
+    assert.equal(d.events.filter(event => event.type === 'run_status' && event.data.status === 'error').length, 1);
+  });
+}
+
+test('a changed resume receipt never invokes the adapter or a new instruction', async () => {
+  for (const mismatch of [{ sessionId: 'other' }, { projectId: 'p2' }, { cursorSeq: 8 }, { checkpointSha: 'abcdef1' }]) {
+    const d = makeDeps();
+    let calls = 0;
+    const receipt = { sessionId: 'run-1', cursorSeq: 7, checkpointSha: 'deadbee' };
+    const result = await processCodexRunJob({
+      runId: receipt.sessionId, prisma: d.prisma, eventStore: d.eventStore,
+      runAgentLoop: async () => { calls++; return { status: 'done' }; },
+      sessionService: { readSnapshot: async () => ({
+        version: 1, projectId: 'p1', ...receipt, loopState: { summary: 'Ficticio' }, ...mismatch,
+      }) },
+      resumeSnapshot: receipt, clock: d.clock,
+    });
+    assert.equal(calls, 0);
+    assert.equal(result.status, 'error');
+    assert.equal(d.runRow.status, 'error');
+    assert.match(result.error, /estado guardado/);
   }
 });

@@ -64,7 +64,7 @@ test('GET /api/agent-runs/:traceId — ownership, 404 on foreign, 400 on junk', 
   const steps = [{
     stepIndex: 0, type: 'tool_call', toolName: 'ping', args: null, result: null,
     status: 'completed', durationMs: 5, isError: false, createdAt: new Date(),
-    message: { id: 'm1', chatId: 'c1', chat: { userId: 'owner-1' } },
+    message: { id: 'm1', chatId: 'c1', role: 'ASSISTANT', deletedAt: null, chat: { userId: 'owner-1', deletedAt: null } },
   }];
   try {
     if (db.agentStep) db.agentStep.findMany = async () => steps;
@@ -95,12 +95,30 @@ test('GET /api/agent-runs/:traceId — ownership, 404 on foreign, 400 on junk', 
 
 test('persisted run status distinguishes model/tool failures from successful and interrupted runs', async () => {
   const { buildAgentMetadata } = require('../src/services/agent-harness/agent-steps-store');
-  for (const stoppedReason of ['model_error: step_timeout_60000ms', 'model_error: 503', 'max_steps', 'no_message', 'runtime_budget_exhausted', 'verification_failed:step_budget', 'tool_circuit_open']) {
+  for (const stoppedReason of [
+    'model_error: step_timeout_60000ms', 'model_error: 503', 'max_steps', 'no_message',
+    'runtime_budget_exhausted', 'verification_failed:step_budget', 'tool_circuit_open',
+    'finalized_guard_breaker', 'finalized_guard_breaker:plain_text:3/5',
+    'finalized_last_step_guard_override', 'tool_outcome_unknown', 'queue_outcome_unknown',
+  ]) {
     assert.equal(buildAgentMetadata({ ...RUN, stoppedReason }).status, 'failed', stoppedReason);
   }
-  for (const stoppedReason of ['finalized', 'plain_text_finalize', 'finalized_guard_breaker']) {
+  for (const stoppedReason of ['finalized', 'plain_text_finalize', 'completed', 'done', 'final']) {
     assert.equal(buildAgentMetadata({ ...RUN, stoppedReason }).status, 'completed', stoppedReason);
   }
   assert.equal(buildAgentMetadata({ ...RUN, stoppedReason: 'aborted' }).status, 'interrupted');
   assert.equal(buildAgentMetadata({ ...RUN, interrupted: true, stoppedReason: 'model_error: Request was aborted.' }).status, 'interrupted');
+});
+
+test('a guard rejection stays failed in the saved receipt even when every step succeeded', async () => {
+  const captured = {};
+  const run = { ...RUN, stoppedReason: 'finalized_guard_breaker:private reason' };
+  const result = await persistAgentRun({ prisma: fakePrisma(captured), messageId: 'm1', run });
+  assert.equal(result.ok, true, 'persistence succeeded');
+  const saved = captured.metadataUpdate.data.agentMetadata;
+  assert.equal(saved.steps.length, run.steps.length);
+  assert.ok(saved.steps.every(step => step.status === 'completed'));
+  assert.equal(saved.status, 'failed');
+  assert.equal(saved.stoppedReason, 'finalized_guard_breaker');
+  assert.doesNotMatch(JSON.stringify(saved), /private reason/);
 });

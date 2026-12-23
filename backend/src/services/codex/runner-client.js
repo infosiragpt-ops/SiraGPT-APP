@@ -143,8 +143,10 @@ function createRunnerClient({
         ),
       readEditorFile: (project, path) =>
         call('GET', `/workspace/file${queryFor(projectFor(project), { path, editor: 'true' })}`),
+      searchEditorFiles: (project, { paths, query, matchCase, wholeWord }) =>
+        call('POST', '/workspace/editor/search', bodyFor({ project: projectFor(project), paths, query, matchCase, wholeWord })),
       saveEditorFile: (project, file) =>
-        call('POST', '/workspace/write', bodyFor({ project: projectFor(project), editor: true, files: [file] })),
+        call('POST', '/workspace/editor/save', bodyFor({ project: projectFor(project), editor: true, files: [file] })),
       readBinaryFile: (project, path) =>
         call(
           'GET',

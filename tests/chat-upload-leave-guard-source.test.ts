@@ -27,10 +27,10 @@ describe("upload leave guard (source contract)", () => {
   })
 
   it("keeps isUploading on until the last concurrent upload ends", () => {
-    const handler = between("const handleAndUploadFiles = React.useCallback(async (", "}, [chatType, setUploadedFiles]);")
+    const handler = between("const handleAndUploadFiles = React.useCallback(async (", "}, [chatType, setUploadedFiles, uploadVisit]);")
     assert.doesNotMatch(handler, /setIsUploading\(false\)/, "one finished upload must not clear the shared flag")
     const begin = handler.match(/\n\s*(activeUploadsRef\.current \+= 1;\s*setIsUploading\(true\);)/)
-    const end = handler.match(/\} finally \{\s*(activeUploadsRef\.current = [^\n]+\n\s*setIsUploading\([^\n]+\);)/)
+    const end = handler.match(/\} finally \{\s*(if \(visit\.current\(\)\) \{\s*activeUploadsRef\.current = [^\n]+\n\s*setIsUploading\([^\n]+\);)/)
     assert.ok(begin, "each upload counts itself in before setting isUploading")
     assert.ok(end, "each upload counts itself out in its finally")
 
@@ -39,14 +39,18 @@ describe("upload leave guard (source contract)", () => {
     const ref = { current: 0 }
     let uploading = false
     const setIsUploading = (value: boolean) => { uploading = value }
-    const run = (code: string) => new Function("activeUploadsRef", "setIsUploading", code)(ref, setIsUploading)
+    const run = (code: string, current = true) =>
+      new Function("activeUploadsRef", "setIsUploading", "visit", code)(ref, setIsUploading, { current: () => current })
+    const finish = (current = true) => run(end[1] + "}", current)
     run(begin[1])
     run(begin[1])
-    run(end[1])
+    finish(false)
+    assert.equal(ref.current, 2, "a late response from a different chat cannot consume either counter")
+    finish()
     assert.equal(uploading, true, "the video is still uploading: the guard stays armed")
-    run(end[1])
+    finish()
     assert.equal(uploading, false, "the last upload ended: the guard is released")
-    run(end[1])
+    finish()
     assert.equal(ref.current, 0, "the counter never goes negative")
   })
 })

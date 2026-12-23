@@ -117,16 +117,21 @@ export function DocumentPageThumb({
   const kind = detectPageThumbKind(source.name, source.mimeType)
   const [page, setPage] = React.useState<DocumentFirstPage | null>(null)
 
+  const { id, name, url, file, size, mimeType } = source
   React.useEffect(() => {
     let cancelled = false
+    let objectUrl: string | undefined
     setPage(null)
-    void renderDocumentFirstPage(source).then((next) => {
+    void renderDocumentFirstPage({ id, name, url, file, size, mimeType }).then(next => {
+      if (next?.dataUrl?.startsWith("blob:")) objectUrl = next.dataUrl
       if (!cancelled) setPage(next)
+      else if (objectUrl) URL.revokeObjectURL(objectUrl)
     })
     return () => {
       cancelled = true
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [source.id, source.name, source.url, source.file, source.size, source.mimeType])
+  }, [id, name, url, file, size, mimeType])
 
   const pct = typeof progress === "number" && Number.isFinite(progress) && progress > 0
     ? Math.max(1, Math.min(99, Math.round(progress)))

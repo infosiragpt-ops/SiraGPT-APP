@@ -16,6 +16,7 @@
 const { appendEvent, stageEvent } = require('./events');
 const { appendMessage } = require('./session-store');
 const { executeTool } = require('./tools');
+const { saveToolResult } = require('./project-store');
 const { authorizeTool, canonicalTool, WRITE_TOOLS } = require('./permissions');
 const { publicModelLabel, sanitizePublicObject } = require('./display');
 const {
@@ -37,7 +38,7 @@ const DECISION_ALIASES = Object.freeze({
 
 function normalizeDecision(decision) {
   const raw = String(decision || '').trim().toLowerCase();
-  return DECISION_ALIASES[raw] || null;
+  return Object.hasOwn(DECISION_ALIASES, raw) ? DECISION_ALIASES[raw] : null;
 }
 
 function grantTool(session, toolName) {
@@ -78,14 +79,15 @@ async function executeApproved(session, pending, { signal, answers, dismissed } 
     permission: session.permission,
     signal: signal || (session.abort && session.abort.signal) || undefined,
   });
+  if (result.ok && WRITE_TOOLS.has(pending.tool)) {
+    stageEvent(session, 'verifying', { label: 'Verificando resultado', tool: pending.tool });
+    await saveToolResult(session, result);
+  }
   appendEvent(session, 'tool_result', {
     tool: pending.tool,
     ok: result.ok,
     preview: String(result.content || result.error || '').slice(0, 240),
   });
-  if (result.ok && WRITE_TOOLS.has(pending.tool)) {
-    stageEvent(session, 'verifying', { label: 'Verificando resultado', tool: pending.tool });
-  }
   appendMessage(session, {
     role: 'tool',
     content: result.content || result.error || '',
@@ -262,6 +264,8 @@ async function resolveSessionPermission(session, permissionId, decision, extras 
     decision: normalized,
     result: {
       ok: result.ok,
+      persistence: result.persistence,
+      localOnly: result.localOnly,
       code: result.code || undefined,
       preview: String(result.content || result.error || '').slice(0, 240),
     },

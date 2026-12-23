@@ -45,7 +45,7 @@ describe("chat agentic loop routing source contract", () => {
     )
     assert.match(
       deterministicBranch,
-      /if \(await handleAgentTask\(msg, filesToSend, \{ userMessageAlreadyAdded: false, idempotencyKey \}\)\) markQueuedSendSucceeded\(\);/,
+      /if \(await handleAgentTask\(msg, filesToSend, \{ userMessageAlreadyAdded: false, idempotencyKey, queuedSkills, turnRevision, onLaunchReceipt \}\)\) markQueuedSendSucceeded\(\);/,
       "the deterministic fast path must start the agent loop directly, before the normal text stream placeholder",
     )
   })
@@ -59,6 +59,7 @@ describe("chat agentic loop routing source contract", () => {
     assert.match(helper, /assistantMessageId: assistantPlaceholder\.id/)
     assert.match(helper, /deliverySucceeded = await handleAgentTask/)
     assert.match(helper, /idempotencyKey,/)
+    assert.match(helper, /queuedSkills,/)
     const handler = sliceBetween(
       "const handleAgentTask = async (",
       "function FeatureRow(",
@@ -69,6 +70,18 @@ describe("chat agentic loop routing source contract", () => {
       "createChat/selectChat must still graft a USER row with files when the live list has none",
     )
     assert.match(handler, /snapshotComposerFilesForMessage\(filesToSend\)/)
+    assert.match(source, /if \(queuedSend && \(queuedSend\.chatId !== currentChatId \|\| \(queueOwnerId && queuedSend\.ownerId !== queueOwnerId\)\)\) return/)
+    assert.match(source, /const queuedSkills = queuedSend \? pickedSkills : undefined/)
+    assert.match(handler, /const turnSkills = options\.queuedSkills \?\? composerSkills\.selectedNames/)
+    assert.match(source, /const composerSkills = useComposerSkills\(user\?\.id, currentChatId\)/)
+    const adopted = sliceBetween("if (chatDraft.adoptTemporary(temporaryId || null, id)) {", "bindSourcesChat(id,")
+    assert.match(adopted, /uploadVisit\.adopt\(temporaryId \|\| null, id\)\s*composerSkills\.bind\(id, temporaryId \|\| null\)/)
+    assert.match(adopted, /if \(temporaryId && currentChatIdRef\.current === temporaryId\) returningReader\.confirmTemporary\(temporaryId, id\)\s*\}\s*$/)
+    const sent = source.indexOf("if (!queuedSend && pickedSkills.length) composerSkills.consume()")
+    const classify = source.indexOf("await aiService.classifyIntent(", sent)
+    assert.ok(sent >= 0 && classify > sent, "only direct submissions consume picks before classification")
+    assert.doesNotMatch(source.slice(classify), /composerSkills\.(?:clear|consume)\(/,
+      "late intent and task callbacks must never consume the next turn's picks")
     assert.match(
       source,
       /const updatedMessages = \[\.\.\.\(prevChat\.messages \|\| \[\]\), userMessage, assistantPlaceholder\]/,

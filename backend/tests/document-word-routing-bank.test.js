@@ -83,10 +83,17 @@ test('document delivery policy: 2000 complex Word requests require docx auto-gen
 test('advanced document pipeline: 2000 complex Word requests still resolve to DOCX plans', () => {
   for (const prompt of buildWordBank()) {
     assert.equal(detectAdvancedDocumentFormat(prompt), 'docx', prompt);
-    assert.equal(detectAdvancedDocumentFormat(prompt, 'xlsx'), 'docx', prompt);
+    // The delivery policy resolves a format hint from the conversation.
+    // The renderer then receives the decision, or an explicit UI/API choice.
+    const policy = buildDocumentDeliveryPolicy({
+      goal: prompt, displayGoal: prompt, requestedFormat: 'xlsx',
+      files: [{ id: 'file-docx', name: 'insumo.docx' }],
+    });
+    assert.equal(detectAdvancedDocumentFormat(prompt, policy.format), 'docx', prompt);
+    assert.equal(detectAdvancedDocumentFormat(prompt, 'xlsx'), 'xlsx', 'manual Excel selection wins over the prompt');
     const plan = buildPlan({
       prompt,
-      format: 'docx',
+      format: policy.format,
       template: 'business',
       complexity: 'high',
     });

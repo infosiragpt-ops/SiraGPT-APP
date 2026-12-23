@@ -30,11 +30,12 @@
 const fs = require('fs');
 const fsPromises = require('fs/promises');
 const path = require('path');
-const { randomUUID } = require('crypto');
+const { createHash, randomUUID } = require('crypto');
 const { createKeyMutex } = require('../utils/key-mutex');
 
 const MB = 1024 * 1024;
 const DEFAULT_CHUNK_BYTES = 16 * MB;
+const PART_BYTES = 8 * MB;
 const MIN_CHUNK_BYTES = 1 * MB;
 const MAX_CHUNK_BYTES = 64 * MB;
 const HOUR_MS = 60 * 60 * 1000;
@@ -168,19 +169,69 @@ async function pathExists(p) {
   }
 }
 
+function invalidState() {
+  return new ChunkedUploadError(500, 'upload_meta_corrupt', 'No se pudo confirmar el estado de la subida.');
+}
+
+function partLength(expected, part) {
+  return Math.min(PART_BYTES, expected - part * PART_BYTES);
+}
+
+// Old metadata contains only complete indexes. Never infer progress from the
+// length of a sparse file, or turn a malformed part map into missing pieces.
+function validateLayout(meta, uploadId) {
+  if (meta?.uploadId !== uploadId || !Number.isSafeInteger(meta.size) || meta.size <= 0 ||
+      !Number.isSafeInteger(meta.chunkSize) || meta.chunkSize !== normalizeChunkSize(meta.chunkSize) ||
+      meta.totalChunks !== Math.ceil(meta.size / meta.chunkSize) || !Array.isArray(meta.received) ||
+      receivedIndexes(meta).length !== meta.received.length) throw invalidState();
+  if (meta.partSize === undefined && meta.receivedParts === undefined) return;
+  const parts = meta.receivedParts;
+  if (meta.partSize !== PART_BYTES || !parts || typeof parts !== 'object' || Array.isArray(parts)) throw invalidState();
+  const complete = new Set(meta.received);
+  for (const [key, numbers] of Object.entries(parts)) {
+    const idx = Number(key);
+    if (String(idx) !== key || !Number.isInteger(idx) || idx < 0 || idx >= meta.totalChunks || complete.has(idx)) throw invalidState();
+    const count = Math.ceil(chunkBytesFor(meta, idx) / PART_BYTES);
+    if (!Array.isArray(numbers) || !numbers.length || numbers.length >= count ||
+        numbers.some((n, i) => !Number.isInteger(n) || n < 0 || n >= count || (i > 0 && numbers[i - 1] >= n))) {
+      throw invalidState();
+    }
+  }
+}
+
+async function checkStagedBytes(userDir, meta) {
+  if (meta.finalizing || meta.completedAt) return;
+  let min = 0;
+  for (const idx of meta.received) min = Math.max(min, idx * meta.chunkSize + chunkBytesFor(meta, idx));
+  for (const [key, numbers] of Object.entries(meta.receivedParts || {})) {
+    const idx = Number(key);
+    const last = numbers[numbers.length - 1];
+    min = Math.max(min, idx * meta.chunkSize + last * PART_BYTES + partLength(chunkBytesFor(meta, idx), last));
+  }
+  const stat = await fsPromises.stat(partPathFor(userDir, meta.uploadId)).catch((err) => {
+    if (err.code === 'ENOENT') throw invalidState();
+    throw err;
+  });
+  if (!stat.isFile() || stat.size < min || stat.size > meta.size) throw invalidState();
+}
+
 async function readMeta(userDir, uploadId) {
   if (!isValidUploadId(uploadId)) throw new ChunkedUploadError(400, 'bad_upload_id', 'Identificador de subida inválido.');
   let raw;
   try {
     raw = await fsPromises.readFile(metaPathFor(userDir, uploadId), 'utf8');
-  } catch (_) {
-    throw notFoundError();
+  } catch (err) {
+    if (err.code === 'ENOENT') throw notFoundError();
+    throw err;
   }
+  let meta;
   try {
-    return JSON.parse(raw);
+    meta = JSON.parse(raw);
   } catch (_) {
-    throw new ChunkedUploadError(500, 'upload_meta_corrupt', 'El estado de la subida está dañado. Vuelve a adjuntar el archivo.');
+    throw invalidState();
   }
+  validateLayout(meta, uploadId);
+  return meta;
 }
 
 async function writeMeta(userDir, meta) {
@@ -253,7 +304,7 @@ function multerFileFor(userDir, meta, filename) {
 async function initChunkedUpload({ userDir, name, size, mimeType, chunkSize, maxBytes, checkFreeSpace = false, statfs, clientExtracted = null } = {}) {
   const total = Number(size);
   if (!userDir) throw new ChunkedUploadError(400, 'bad_owner', 'Propietario de la subida inválido.');
-  if (!Number.isFinite(total) || total <= 0) throw new ChunkedUploadError(400, 'bad_size', 'Tamaño de archivo inválido.');
+  if (!Number.isSafeInteger(total) || total <= 0) throw new ChunkedUploadError(400, 'bad_size', 'Tamaño de archivo inválido.');
   if (Number.isFinite(maxBytes) && total > maxBytes) {
     throw new ChunkedUploadError(413, 'file_too_large', `El archivo supera el máximo de ${Math.round(maxBytes / MB)} MB.`);
   }
@@ -295,16 +346,139 @@ async function initChunkedUpload({ userDir, name, size, mimeType, chunkSize, max
   };
 }
 
+// A recovery can share its name/size/date with a different document. The
+// opt-in GET proves only immutable, already acknowledged ranges, split on
+// each legacy index boundary. On verified completion the client's hashes
+// always run from byte zero, independently of the original upload layout.
+const MAX_CONTENT_BLOCKS = 1280; // 10 GiB at 8 MiB. No large request headers.
+function unavailableProof() {
+  return new ChunkedUploadError(503, 'upload_content_unavailable', 'No se pudo verificar el contenido de la subida.');
+}
+
+function checkVerification(verification) {
+  if (verification.closed?.()) throw unavailableProof();
+}
+
+function* verificationRanges(meta, full) {
+  if (full) {
+    for (let offset = 0; offset < meta.size; offset += PART_BYTES) {
+      yield { offset, length: Math.min(PART_BYTES, meta.size - offset) };
+    }
+    return;
+  }
+  const received = new Set(meta.received);
+  for (let idx = 0; idx < meta.totalChunks; idx++) {
+    const bytes = chunkBytesFor(meta, idx);
+    for (let n = 0; n * PART_BYTES < bytes; n++) {
+      if (received.has(idx) || meta.receivedParts?.[idx]?.includes(n)) {
+        yield { offset: idx * meta.chunkSize + n * PART_BYTES, length: partLength(bytes, n) };
+      }
+    }
+  }
+}
+
+async function verifiedMeta(userDir, uploadId, verification) {
+  checkVerification(verification);
+  try {
+    const meta = await readMeta(userDir, uploadId);
+    if (Date.now() > expiresAtMs(meta, resolveStaleMs())) throw notFoundError();
+    if (meta.finalizing || meta.size > MAX_CONTENT_BLOCKS * PART_BYTES ||
+        (meta.completedAt && meta.received.length !== meta.totalChunks)) throw unavailableProof();
+    return meta;
+  } catch (err) {
+    if (err instanceof ChunkedUploadError && err.status === 404) throw err;
+    throw unavailableProof();
+  }
+}
+
+async function proveContent(userDir, meta, verification, full) {
+  const expected = verification.expectedSha256;
+  if (full) {
+    if (!Array.isArray(expected) || expected.length !== Math.ceil(meta.size / PART_BYTES) ||
+        expected.some(hash => typeof hash !== 'string' || hash.length !== 64 || !/^[a-f0-9]+$/.test(hash))) {
+      throw new ChunkedUploadError(400, 'bad_content_proof', 'La lista de huellas de la subida no es válida.');
+    }
+    if (meta.received.length !== meta.totalChunks) {
+      throw new ChunkedUploadError(409, 'chunks_missing', 'Faltan trozos por subir.');
+    }
+  }
+  let location = partPathFor(userDir, meta.uploadId);
+  if (meta.completedAt) {
+    const name = meta.completedFilename;
+    if (!meta.completedFileId || typeof name !== 'string' || !name.startsWith('files-') ||
+        path.basename(name) !== name || !verification.checkCompleted) throw unavailableProof();
+    location = path.join(userDir, name);
+  }
+  const checkOwner = async () => {
+    checkVerification(verification);
+    if (meta.completedAt && !(await verification.checkCompleted({
+      id: meta.completedFileId, filename: meta.completedFilename, path: location, size: meta.size,
+    }))) throw unavailableProof();
+  };
+  try {
+    await checkOwner();
+    const fh = await fsPromises.open(location, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    try {
+      const stat = await fh.stat();
+      if (!stat.isFile() || stat.size > meta.size || ((full || meta.completedAt) && stat.size !== meta.size)) throw unavailableProof();
+      const ranges = [];
+      // Yield to the event loop on each read. Never buffer an entire file,
+      // never assume a single read fills the requested span.
+      const block = Buffer.allocUnsafe(256 * 1024);
+      for (const { offset, length } of verificationRanges(meta, full)) {
+        const hash = createHash('sha256');
+        for (let done = 0; done < length;) {
+          checkVerification(verification);
+          const wanted = Math.min(length - done, block.length);
+          const { bytesRead } = await fh.read(block, 0, wanted, offset + done);
+          if (!Number.isInteger(bytesRead) || bytesRead < 1 || bytesRead > wanted) throw unavailableProof();
+          hash.update(block.subarray(0, bytesRead));
+          done += bytesRead;
+        }
+        const sha256 = hash.digest('hex');
+        if (full && expected[ranges.length] !== sha256) {
+          throw new ChunkedUploadError(409, 'upload_content_conflict', 'El contenido guardado no coincide con el archivo seleccionado.');
+        }
+        ranges.push({ offset, length, sha256 });
+      }
+      const after = await fsPromises.lstat(location);
+      if (!after.isFile() || ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].some(k => after[k] !== stat[k])) throw unavailableProof();
+      await checkOwner();
+      if (Date.now() > expiresAtMs(meta, resolveStaleMs())) throw notFoundError();
+      return { version: 1, ranges };
+    } finally {
+      await fh.close();
+    }
+  } catch (err) {
+    if (err instanceof ChunkedUploadError) throw err;
+    throw unavailableProof();
+  }
+}
+
 /**
  * Owner-scoped status of one session: the caller resolves `userDir` from the
  * authenticated user, so another user's id simply is not found (404).
  */
-async function getChunkedUploadStatus({ userDir, uploadId, now = Date.now(), staleMs = resolveStaleMs() } = {}) {
-  const meta = await readMeta(userDir, uploadId);
+async function getChunkedUploadStatus(options = {}) {
+  if (!options.verification) return uploadStatus(options);
+  const { userDir, uploadId } = options;
+  if (!isValidUploadId(uploadId)) throw new ChunkedUploadError(400, 'bad_upload_id', 'Identificador de subida inválido.');
+  return withUploadLock(userDir, uploadId, () => uploadStatus(options));
+}
+
+async function uploadStatus({ userDir, uploadId, verification, now = Date.now(), staleMs = resolveStaleMs() }) {
+  const meta = verification ? await verifiedMeta(userDir, uploadId, verification) : await readMeta(userDir, uploadId);
   const expiresAt = expiresAtMs(meta, staleMs);
   // An unfinished session past its window is gone for the client even when
   // the sweeper has not reached it yet: resuming into it could race the sweep.
   if (!meta.completedAt && now > expiresAt) throw notFoundError();
+  let contentProof;
+  if (verification) {
+    contentProof = await proveContent(userDir, meta, verification, false);
+    checkVerification(verification);
+  } else {
+    await checkStagedBytes(userDir, meta);
+  }
   const received = receivedIndexes(meta);
   const receivedBytes = received.reduce((sum, idx) => sum + chunkBytesFor(meta, idx), 0);
   return {
@@ -316,6 +490,9 @@ async function getChunkedUploadStatus({ userDir, uploadId, now = Date.now(), sta
     totalChunks: meta.totalChunks,
     received,
     receivedBytes,
+    partSize: PART_BYTES,
+    receivedParts: meta.receivedParts || {},
+    ...(contentProof && { contentProof }),
     state: meta.completedAt ? 'completed' : (meta.finalizing ? 'finalizing' : 'uploading'),
     completed: Boolean(meta.completedAt),
     fileId: meta.completedFileId || null,
@@ -325,47 +502,112 @@ async function getChunkedUploadStatus({ userDir, uploadId, now = Date.now(), sta
   };
 }
 
-async function writeChunk({ userDir, uploadId, index, buffer } = {}) {
+// GET advertises the transport size, not a new layout. A PUT with ?part=N
+// names a zero-based, exact range within the existing index. As for ordinary
+// PUTs and complete, concurrent writers for an uploadId must use the same
+// process and volume: the per-upload mutex is local, not a distributed lock.
+async function writeChunk({ userDir, uploadId, index, part, buffer } = {}) {
   if (!isValidUploadId(uploadId)) throw new ChunkedUploadError(400, 'bad_upload_id', 'Identificador de subida inválido.');
-  return withUploadLock(userDir, uploadId, () => writeChunkLocked({ userDir, uploadId, index, buffer }));
+  return withUploadLock(userDir, uploadId, () => writeChunkLocked({ userDir, uploadId, index, part, buffer }));
 }
 
-async function writeChunkLocked({ userDir, uploadId, index, buffer }) {
+async function verifyRange(fh, expected, position) {
+  const block = Buffer.allocUnsafe(Math.min(64 * 1024, expected.length));
+  for (let offset = 0; offset < expected.length;) {
+    const length = Math.min(block.length, expected.length - offset);
+    const { bytesRead } = await fh.read(block, 0, length, position + offset);
+    if (!Number.isInteger(bytesRead) || bytesRead <= 0 || bytesRead > length) throw invalidState();
+    if (!block.subarray(0, bytesRead).equals(expected.subarray(offset, offset + bytesRead))) {
+      throw new ChunkedUploadError(409, 'chunk_part_conflict', 'Los bytes no coinciden con la parte ya recibida.');
+    }
+    offset += bytesRead;
+  }
+}
+
+async function writeRange(fh, buffer, position) {
+  for (let offset = 0; offset < buffer.length;) {
+    const { bytesWritten } = await fh.write(buffer, offset, buffer.length - offset, position + offset);
+    if (!Number.isInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > buffer.length - offset) {
+      throw new ChunkedUploadError(500, 'chunk_write_failed', 'No se pudo guardar el trozo completo.');
+    }
+    offset += bytesWritten;
+  }
+}
+
+async function writeChunkLocked({ userDir, uploadId, index, part, buffer }) {
   const meta = await readMeta(userDir, uploadId);
   if (meta.completedAt || meta.finalizing) {
     throw new ChunkedUploadError(409, 'upload_completed', 'Esta subida ya se completó; no admite más trozos.');
   }
+  if (Date.now() > expiresAtMs(meta, resolveStaleMs())) throw notFoundError();
+  const whole = part === undefined;
   const idx = Number(index);
-  if (!Number.isInteger(idx) || idx < 0 || idx >= meta.totalChunks) {
+  if (!Number.isInteger(idx) || idx < 0 || idx >= meta.totalChunks || (!whole && String(idx) !== String(index))) {
     throw new ChunkedUploadError(400, 'bad_chunk_index', `Índice de trozo inválido (0–${meta.totalChunks - 1}).`);
   }
+  const size = chunkBytesFor(meta, idx);
+  const count = Math.ceil(size / PART_BYTES);
+  if (!whole && (!['number', 'string'].includes(typeof part) || !/^(0|[1-9]\d*)$/.test(String(part)) || Number(part) >= count)) {
+    throw new ChunkedUploadError(400, 'bad_chunk_part', 'Número de parte inválido.');
+  }
+  const number = whole ? null : Number(part);
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
     throw new ChunkedUploadError(400, 'empty_chunk', 'Trozo vacío.');
   }
-  const expected = chunkBytesFor(meta, idx);
+  const expected = whole ? size : partLength(size, number);
   if (buffer.length !== expected) {
     throw new ChunkedUploadError(400, 'bad_chunk_size', `El trozo ${idx} debía medir ${expected} bytes y mide ${buffer.length}.`);
   }
-  let fh;
+  await checkStagedBytes(userDir, meta);
+  const complete = meta.received.includes(idx);
+  const prior = meta.receivedParts?.[idx] || [];
+  const ack = (chunkComplete) => ({
+    uploadId, index: idx, received: meta.received.length, totalChunks: meta.totalChunks,
+    ...(!whole && { part: number, chunkComplete }),
+  });
+  // Whole-only clients historically get their existing receipt on retry.
+  // Preserve that response without ever writing a completed index twice.
+  if (whole && complete && !meta.partSize) return ack(true);
+  const offset = idx * meta.chunkSize;
+  const ranges = whole ? Array.from({ length: count }, (_, i) => i) : [number];
+  const bytes = (n) => whole ? buffer.subarray(n * PART_BYTES, (n + 1) * PART_BYTES) : buffer;
   try {
-    fh = await fsPromises.open(partPathFor(userDir, uploadId), 'r+');
+    const fh = await fsPromises.open(partPathFor(userDir, uploadId), 'r+');
+    try {
+      // Check every overlap before filling any gap, including a transition
+      // from small parts back to a legacy whole-index PUT.
+      for (const n of ranges) {
+        if (complete || prior.includes(n)) await verifyRange(fh, bytes(n), offset + n * PART_BYTES);
+      }
+      if (complete || prior.includes(number)) return ack(complete);
+      if (!prior.length) {
+        await writeRange(fh, buffer, offset + (number ?? 0) * PART_BYTES);
+      } else {
+        for (const n of ranges) {
+          if (!prior.includes(n)) await writeRange(fh, bytes(n), offset + n * PART_BYTES);
+        }
+      }
+    } finally {
+      await fh.close();
+    }
   } catch (err) {
-    // The part vanished under the meta (sweep, manual cleanup): the session is gone.
-    if (err && err.code === 'ENOENT') throw notFoundError();
     throw mapStorageError(err);
   }
-  try {
-    await fh.write(buffer, 0, buffer.length, idx * meta.chunkSize);
-  } catch (err) {
-    throw mapStorageError(err);
-  } finally {
-    await fh.close().catch(() => {});
+  if (!whole) {
+    meta.partSize = PART_BYTES;
+    meta.receivedParts ??= {};
   }
-  if (!meta.received.includes(idx)) meta.received.push(idx);
-  meta.received.sort((a, b) => a - b);
+  const chunkComplete = whole || prior.length + 1 === count;
+  if (chunkComplete) {
+    if (meta.receivedParts) delete meta.receivedParts[idx];
+    meta.received.push(idx);
+    meta.received.sort((a, b) => a - b);
+  } else {
+    meta.receivedParts[idx] = [...prior, number].sort((a, b) => a - b);
+  }
   meta.updatedAt = new Date().toISOString();
   await writeMeta(userDir, meta);
-  return { uploadId, index: idx, received: meta.received.length, totalChunks: meta.totalChunks };
+  return ack(chunkComplete);
 }
 
 async function rollbackFinalize(userDir, meta, finalPath, partPath) {
@@ -394,13 +636,22 @@ async function rollbackFinalize(userDir, meta, finalPath, partPath) {
  * (policy rejection, DB failure) ends the session; one that throws rolls the
  * rename back so the client can retry the complete.
  */
-async function completeChunkedUpload({ userDir, uploadId, finalize } = {}) {
+async function completeChunkedUpload({ userDir, uploadId, finalize, verification } = {}) {
   if (!isValidUploadId(uploadId)) throw new ChunkedUploadError(400, 'bad_upload_id', 'Identificador de subida inválido.');
-  return withUploadLock(userDir, uploadId, () => completeChunkedUploadLocked({ userDir, uploadId, finalize }));
+  return withUploadLock(userDir, uploadId, async () => {
+    const meta = verification ? await verifiedMeta(userDir, uploadId, verification) : await readMeta(userDir, uploadId);
+    // Other callers may have supplied missing indexes after a recovery GET.
+    // Compare under the same lock as the rename, finalizer and replay.
+    if (verification) {
+      await proveContent(userDir, meta, verification, true);
+      checkVerification(verification);
+    }
+    const file = await completeChunkedUploadLocked({ userDir, uploadId, finalize, meta });
+    return verification ? { ...file, contentVerified: true } : file;
+  });
 }
 
-async function completeChunkedUploadLocked({ userDir, uploadId, finalize }) {
-  const meta = await readMeta(userDir, uploadId);
+async function completeChunkedUploadLocked({ userDir, uploadId, finalize, meta }) {
   if (meta.completedAt) {
     return {
       ...multerFileFor(userDir, meta, meta.completedFilename),
@@ -535,6 +786,8 @@ async function sweepAllChunkedUploads(rootDir, opts = {}) {
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const userDir = path.join(rootDir, entry.name);
+    // Same volume and lifecycle, independent retention and ownership.
+    await require('./upload-receipt').sweep(userDir, opts.now).catch(() => {});
     if (!(await pathExists(partsDirFor(userDir)))) continue;
     dirs += 1;
     const result = await sweepPartsDir(userDir, opts);

@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const { createHash } = require('node:crypto');
 const path = require('path');
 
 const STORE_ROOT = process.env.SIRAGPT_COWORK_STORE_DIR
@@ -34,13 +35,32 @@ function saveJson(filePath, data) {
   fs.renameSync(tmp, filePath);
 }
 
+// Stripping punctuation or truncating a long id is not a unique account
+// key. Retain an existing legacy file only when its owner is exact. New
+// non-canonical ids use a namespace outside the legacy filename alphabet.
+function memoryPath(kind, userId) {
+  const legacy = userPath(kind, userId);
+  if (!userId) return legacy;
+  const id = String(userId);
+  const encoded = createHash('sha256').update(id, 'utf16le').digest('hex');
+  const alternate = path.join(ensureDir(kind), '~' + encoded + '.json');
+  if (fs.existsSync(alternate)) return alternate;
+  if (fs.existsSync(legacy)) return loadJson(legacy, null)?.userId === id ? legacy : alternate;
+  return /^[a-zA-Z0-9._-]{1,80}$/.test(id) && id !== 'anonymous' ? legacy : alternate;
+}
+
+function memoryData(kind, userId, fallback) {
+  const row = loadJson(memoryPath(kind, userId), null);
+  return row && row.userId === String(userId) ? row : fallback;
+}
+
 function loadMemoryEntries(userId) {
-  const row = loadJson(userPath('memory', userId), { entries: [] });
+  const row = memoryData('memory', userId, { entries: [] });
   return Array.isArray(row.entries) ? row.entries : [];
 }
 
 function saveMemoryEntries(userId, entries) {
-  saveJson(userPath('memory', userId), {
+  saveJson(memoryPath('memory', userId), {
     userId: String(userId),
     updatedAt: Date.now(),
     entries: Array.isArray(entries) ? entries : [],
@@ -48,14 +68,14 @@ function saveMemoryEntries(userId, entries) {
 }
 
 function loadMemoryDocument(userId) {
-  return loadJson(userPath('memory-doc', userId), null);
+  return memoryData('memory-doc', userId, null);
 }
 
 function saveMemoryDocument(userId, doc) {
-  saveJson(userPath('memory-doc', userId), {
+  saveJson(memoryPath('memory-doc', userId), {
+    ...(doc && typeof doc === 'object' ? doc : {}),
     userId: String(userId),
     updatedAt: Date.now(),
-    ...(doc && typeof doc === 'object' ? doc : {}),
   });
 }
 
@@ -140,7 +160,7 @@ function normalizeCuratedMeta(meta) {
 }
 
 function loadCuratedMemory(userId) {
-  const row = loadJson(userPath('curated-memory', userId), { memory: [], user: [], notes: [] });
+  const row = memoryData('curated-memory', userId, { memory: [], user: [], notes: [] });
   return {
     memory: Array.isArray(row.memory) ? row.memory.map(String) : [],
     user: Array.isArray(row.user) ? row.user.map(String) : [],
@@ -156,7 +176,7 @@ function loadCuratedMemory(userId) {
 }
 
 function saveCuratedMemory(userId, stores) {
-  saveJson(userPath('curated-memory', userId), {
+  saveJson(memoryPath('curated-memory', userId), {
     userId: String(userId),
     updatedAt: Date.now(),
     memory: Array.isArray(stores?.memory) ? stores.memory.map(String) : [],

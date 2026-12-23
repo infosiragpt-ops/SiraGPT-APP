@@ -37,7 +37,16 @@ function turnStore(chatId = 'chat-1', owner = 'owner') {
     },
     message: {
       findFirst: async ({ where }) => structuredClone(rows.find(r => matches(r, where)) || null),
-      findMany: async ({ where, take }) => structuredClone(rows.filter(r => matches(r, where)).reverse().slice(0, take)),
+      findMany: async ({ where, orderBy, take }) => {
+        const history = rows.filter(r => matches(r, where));
+        // The conversation builder requests chronological turns. Keep the
+        // fixture's newest-first default for document lookups and apply the
+        // limit after ordering, as Prisma does.
+        if (orderBy?.timestamp === 'asc') {
+          history.sort((a, b) => +new Date(a.timestamp ?? 0) - +new Date(b.timestamp ?? 0));
+        } else history.reverse();
+        return structuredClone(history.slice(0, take));
+      },
       create: async ({ data }) => {
         assert.ok(!rows.some(r => r.id === data.id), 'unique message id');
         rows.push({ ...structuredClone(data), timestamp: new Date() });

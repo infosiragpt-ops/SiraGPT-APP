@@ -21,6 +21,7 @@
 
 const billing = require('../ai/billing-failover');
 const keyHealth = require('../../utils/provider-key-health');
+const { guardedRetryOptions, confirmRetry } = require('../ai/request-retry-check');
 
 const LADDER = Object.freeze([
   // DeepSeek native: V4 pro by default for document quality (AGENT_PRO_MODEL /
@@ -414,16 +415,21 @@ function createFailoverClient(candidates, { createClient = defaultCreateClient, 
     // demoted (it answered; the next request may suit it). When nobody answers
     // usably, the first unusable answer is returned so the caller can say why.
     const accept = opts && typeof opts === 'object' && typeof opts.accept === 'function' ? opts.accept : null;
+    // A caller that approved the first request may need to revalidate before
+    // resending the prompt or using a fallback provider. This is per-call,
+    // not a policy on the shared client or an option exposed to the SDK.
+    const beforeFailover = typeof opts?.beforeFailover === 'function' ? opts.beforeFailover : null;
     let requestOpts = opts;
-    if (accept) {
-      const { accept: _accept, ...rest } = opts;
-      requestOpts = rest;
+    if (accept || beforeFailover) {
+      const { accept: _accept, beforeFailover: _beforeFailover, ...rest } = opts;
+      requestOpts = beforeFailover ? guardedRetryOptions(rest, beforeFailover) : rest;
     }
     let lastError = null;
     let unusable = null;
     const passed = new Set(); // candidates already tried in this call
     const total = order.length;
     for (let i = 0; i < total; i += 1) {
+      if (i && beforeFailover) await confirmRetry(requestOpts);
       const candidate = order.find((c) => !passed.has(c));
       if (!candidate) break;
       try {
@@ -444,6 +450,7 @@ function createFailoverClient(candidates, { createClient = defaultCreateClient, 
         lastFailure = null;
         return response;
       } catch (err) {
+        if (err?.code === 'LLM_FAILOVER_DENIED') throw err;
         lastError = err;
         if (!isAbortLike(err, opts)) {
           // Before any wrapper replaces the error: the memo learns the real cause.

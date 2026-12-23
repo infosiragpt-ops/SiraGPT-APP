@@ -974,7 +974,8 @@ function buildCiraCognitiveTaskEnvelope({
     clarification_policy: {
       needs_clarification: contract.ambiguity_score >= 0.8,
       clarification_reason: contract.ambiguity_score >= 0.8 ? 'missing_critical_execution_detail' : null,
-      questions: contract.ambiguity_score >= 0.8 ? ['Que formato exacto o resultado final quieres que entregue?'] : [],
+      ...(contract.ambiguity_score >= 0.8 ? { question_kind: 'delivery_format' } : {}),
+      questions: contract.ambiguity_score >= 0.8 ? ['¿Qué formato exacto o resultado final quieres que entregue?'] : [],
       auto_assumptions_allowed: contract.ambiguity_score < 0.8,
       act_without_clarification_if_confidence_above: 0.82,
       ask_user_if_confidence_below: 0.55,
@@ -1094,6 +1095,7 @@ module.exports = {
   SIRA_EXECUTION_LAW,
   ciraTaskEnvelopeSchema,
   buildCiraCognitiveTaskEnvelope,
+  warmCiraTaskValidator() { getValidator(); },
   validateCiraCognitiveTaskEnvelope,
   buildCiraIntentEnginePrompt,
   INTERNAL: {

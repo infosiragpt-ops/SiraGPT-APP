@@ -12,12 +12,14 @@
  * itself was the problem and keeps 5xx for a site that is down.
  */
 
+const { canSearch, publicAddress } = require('../web/public-target');
+
 const BLOCKED_SCHEME = /^(javascript|data|file|vbscript|blob|about|mailto|ftp|chrome|chrome-extension):/i;
 const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 // "localhost:3000", "intranet:8080/app": a host with a port, not a scheme.
 const HOST_PORT_RE = /^[a-z0-9.-]+:\d{1,5}(?=[/?#]|$)/i;
 const DEFAULT_SEARCH_URL = 'https://www.google.com/search?q=';
-const SINGLE_LABEL_RE = /^[a-z0-9_-]+$/i;
+const SINGLE_LABEL_RE = /^[\p{L}\p{N}\p{M}\p{Extended_Pictographic}¿¡!?_-]+$/u;
 const IPV4_RE = /^\d{1,3}(\.\d{1,3}){3}$/;
 const MAX_SEARCH_QUERY_CHARS = 180;
 
@@ -53,6 +55,7 @@ function hasScheme(value) {
 
 function looksLikeSearchQuery(value) {
   const text = String(value || '').trim();
+  if (/^(?:site|filetype|intitle|inurl):\S+/i.test(text)) return true;
   if (!text || hasScheme(text)) return false;
   const authority = text.split(/[/?#]/)[0];
   if (!authority) return false;
@@ -64,15 +67,18 @@ function looksLikeSearchQuery(value) {
 }
 
 function searchUrlFor(query, env = process.env) {
-  const q = String(query || '').replace(/\s+/g, ' ').trim().slice(0, MAX_SEARCH_QUERY_CHARS);
+  const q = Array.from(String(query || '').replace(/\s+/g, ' ').trim()).slice(0, MAX_SEARCH_QUERY_CHARS).join('');
   return `${searchBaseUrl(env)}${encodeURIComponent(q)}`;
 }
 
 function sanitizeNavigateUrl(raw, env = process.env) {
   let value = String(raw || '').trim();
-  if (!value) throw invalidUrl();
+  if (!value || /[\u0000-\u001f\ud800-\udfff]/u.test(value)) throw invalidUrl();
   if (BLOCKED_SCHEME.test(value)) throw invalidUrl();
-  if (looksLikeSearchQuery(value)) return searchUrlFor(value, env);
+  if (looksLikeSearchQuery(value)) {
+    if (!canSearch(value)) throw invalidUrl();
+    return searchUrlFor(value, env);
+  }
   if (!hasScheme(value)) value = `https://${value}`;
   let parsed;
   try {
@@ -81,7 +87,7 @@ function sanitizeNavigateUrl(raw, env = process.env) {
     throw invalidUrl();
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw invalidUrl();
-  if (!parsed.hostname) throw invalidUrl();
+  if (!parsed.hostname || parsed.username || parsed.password) throw invalidUrl();
   return parsed.toString();
 }
 
@@ -91,6 +97,44 @@ function hostOf(url) {
   } catch (_) {
     return '';
   }
+}
+
+// A manual desktop address can point at a local project. The chat tools
+// accept public links only. The network policy of the remote browser still
+// has to guard DNS and redirects, just like any interactive desktop.
+function publicBrowserAddress(value) {
+  const url = publicAddress(value);
+  if (!url) return null;
+  for (const [key, query] of url.searchParams) {
+    if (/^(q|query|search)$/i.test(key) && query && !canSearch(query)) return null;
+  }
+  return url.href;
+}
+
+// After navigation, the browser may have redirected to a signed link.
+// Keep at most the public origin in that case and discard fragments.
+function observedAddress(value) {
+  if (!value) return null;
+  const address = publicBrowserAddress(value);
+  if (address) return address;
+  try { return publicBrowserAddress(new URL(value).origin); }
+  catch { return null; }
+}
+
+// Sharing a source exports an address out of the desktop. Restrict it
+// further than normal navigation and strip in-page fragments.
+function browserSourceAddress(raw) {
+  const address = publicBrowserAddress(raw);
+  if (!address) return null;
+  try {
+    const url = new URL(address);
+    if (/(?:^|[./_-])(?:oauth2?|sso|login|log-in|sign-in|signin|reset|password|auth|activate|verify|recover|invite|magic-link|checkout|billing)(?:[./_-]|$)/i.test(url.hostname + decodeURIComponent(url.pathname))) return null;
+    for (const [key, value] of url.searchParams) {
+      if (/session|passcode|ticket|credential|password|^state$|^sid$|email|redirect|callback/i.test(key) ||
+          (value && !canSearch(value))) return null;
+    }
+    return address;
+  } catch { return null; }
 }
 
 // Chromium `net::` error → stable code. Address problems are the caller's
@@ -157,6 +201,9 @@ module.exports = {
   MAX_SEARCH_QUERY_CHARS,
   classifyNavigationFailure,
   looksLikeSearchQuery,
+  publicBrowserAddress,
+  browserSourceAddress,
+  observedAddress,
   sanitizeNavigateUrl,
   searchUrlFor,
 };

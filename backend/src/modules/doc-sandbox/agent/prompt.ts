@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sha256 } from '../engine/artifacts';
 
-export const EDITOR_PROMPT_VERSION = 'preserve-v1.1.0';
+export const EDITOR_PROMPT_VERSION = 'preserve-v1.2.0';
 
 export function loadEditorPrompt(): { text: string; version: string; sha256: string } {
   const text = readFileSync(join(__dirname, 'prompts', 'editor.system.md'), 'utf8');

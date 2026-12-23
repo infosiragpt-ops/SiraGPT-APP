@@ -6,6 +6,7 @@ import { AppShell } from "@/components/app-shell"
 import { ArtifactPanelProvider } from "@/lib/artifact-panel-context"
 import { needsChatContext, needsSidebar } from "@/lib/app-wrapper-routes"
 import { isAgentsHomePath } from "@/lib/agents-home-path"
+import { useAgentsHomePrefetch } from "@/components/agents-home-surface"
 import { useAuth } from "@/lib/auth-context-integrated"
 import { ErrorBoundary } from "@/components/error-boundary"
 
@@ -47,6 +48,7 @@ function ProviderGuard({ label, children }: { label: string; children: React.Rea
 export function AppWrapper({ children }: AppWrapperProps) {
   const pathname = usePathname()
   const { user, isLoading } = useAuth()
+  useAgentsHomePrefetch(pathname, Boolean(user), isLoading)
   const agentsHome = isAgentsHomePath(pathname) && Boolean(user) && !isLoading
   const pageNeedsChatContext = needsChatContext(pathname) || agentsHome
   const pageNeedsSidebar = needsSidebar(pathname) || agentsHome

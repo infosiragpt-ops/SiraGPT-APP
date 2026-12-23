@@ -11,6 +11,12 @@ const search = source("components/ChatSearchDialog.tsx")
 const settings = source("components/settings/settings-panel.tsx")
 
 describe("sidebar trees stay off the streaming context", () => {
+  it("loads the optional Coding tree only when its sidebar is rendered", () => {
+    assert.doesNotMatch(sidebar, /\b(?:from\s*|import\s+|require\(\s*)["'][^"']*sidebar-folders-dropdown["']/)
+    assert.match(sidebar, /const SidebarFoldersDropdown = dynamic\(\s*\(\) => import\(["']\.\/sidebar\/sidebar-folders-dropdown["']\)/)
+    assert.match(sidebar, /sidebarMode === "code" && \([\s\S]*?<SidebarFoldersDropdown\s+collapsed=\{state === "closed"\}/)
+  })
+
   it("folders dropdown and ⌘K search read the list-only context", () => {
     assert.match(folders, /const \{ selectChat, currentChatId \} = useChatList\(\)/)
     assert.match(folders, /activeChatId=\{currentChatId\}/)
@@ -22,10 +28,13 @@ describe("sidebar trees stay off the streaming context", () => {
 
 describe("⌘K search in-flight state", () => {
   it("derives the spinner from typing OR the pending request and blocks Enter on stale rows", () => {
-    assert.match(search, /const \[isFetching, setIsFetching\] = React\.useState\(false\)/)
-    // A refetch of the query already on screen keeps its rows usable.
-    assert.match(search, /setIsFetching\(settledQueryRef\.current !== query\)\s*\n\s*apiClient\s*\n?\s*\.searchChats/)
-    assert.match(search, /const isSearching =\s*\n?\s*\(searchQuery\.trim\(\) !== "" && searchQuery !== debouncedQuery\) \|\| isFetching/)
+    assert.match(search, /const query = open \? searchQuery\.trim\(\) : ""/)
+    assert.match(search, /const isSearching = Boolean\(query && answer\?\.query !== query\)/)
+    assert.match(search, /if \(!open \|\| isSearching\) return \[\]/)
+    assert.match(search, /if \(!signal\.aborted\) setAnswer\(\{ query, hits:/)
+    assert.match(search, /clearTimeout\(timer\)\s+controller\.abort\(\)/)
+    // Only a changed query refetches. Chat or project updates reuse the response.
+    assert.match(search, /controller\.abort\(\)\s+\}\s+\}, \[query\]\)/)
     assert.match(search, /if \(isSearching\) return/)
   })
 })

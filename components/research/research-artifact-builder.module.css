@@ -1,0 +1,95 @@
+.dialog[role="dialog"] {
+  display: flex;
+  flex-direction: column;
+  width: min(42rem, calc(100vw - 2rem));
+  max-height: min(56rem, 92dvh);
+  max-width: none;
+  border-radius: 20px;
+  padding: 24px;
+  gap: 16px;
+}
+
+.body {
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  margin-inline: -4px;
+  padding: 4px;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 1.5rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.row > input {
+  min-width: 0;
+  width: 100%;
+}
+
+.tools {
+  display: flex;
+  gap: 2px;
+}
+
+.tools > button {
+  width: 34px;
+  height: 36px;
+}
+
+.actions {
+  flex-shrink: 0;
+  border-top: 1px solid hsl(var(--border));
+  padding-top: 14px;
+}
+
+@media (max-width: 560px) {
+  .dialog[role="dialog"] {
+    width: calc(100vw - 1rem);
+    max-height: calc(100dvh - 1rem);
+    padding: 16px;
+    gap: 12px;
+  }
+  .row {
+    grid-template-columns: 1.25rem minmax(0, 1fr);
+    gap: 4px;
+    padding-block: 4px;
+    border-bottom: 1px solid hsl(var(--border) / 0.5);
+  }
+  .tools {
+    grid-column: 2;
+    justify-self: end;
+    gap: 6px;
+  }
+  .tools > button {
+    width: 42px;
+    height: 40px;
+  }
+  .actions {
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    padding-top: 10px;
+  }
+  .actions > button {
+    min-width: 0;
+    padding-inline: 10px;
+  }
+  .format > button {
+    min-width: 0;
+    padding-inline: 6px;
+  }
+  .format > button > svg {
+    flex-shrink: 0;
+  }
+}
+@media (max-width: 359px) {
+  .actions > button svg,
+  .format > button svg {
+    display: none;
+  }
+}

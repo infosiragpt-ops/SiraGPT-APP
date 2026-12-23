@@ -20,6 +20,8 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { useChatList } from "@/lib/chat-context-integrated"
+import { useAuth } from "@/lib/auth-context-integrated"
+import { authSessionSignal } from "@/lib/authenticated-fetch"
 import { apiClient } from "@/lib/api"
 import { useTranslations } from "next-intl"
 import { useRouter, usePathname } from "next/navigation"
@@ -28,6 +30,7 @@ import { cn } from "@/lib/utils"
 import { ThinkingIndicator } from "@/components/ui/thinking-indicator"
 import { projectsService, type Project } from "@/lib/projects-service"
 import { filterProjects } from "@/lib/projects-logic"
+import { ChatHistoryRetry } from "./chat/chat-history-retry"
 
 interface ChatSearchDialogProps {
   open: boolean
@@ -113,12 +116,34 @@ function mergeSearchResults(
   )
 }
 
-export function ChatSearchDialog({ open, onOpenChange }: ChatSearchDialogProps) {
+// The sidebar can stay mounted through refreshUser(). An old open flag
+// must not reopen the search for another profile, even after A → B → A.
+export function useChatSearchOpen(owner?: string) {
+  const scope = React.useMemo(() => owner ? Symbol() : null, [owner])
+  const [active, setActive] = React.useState<symbol | null>(null)
+  const setOpen = React.useCallback((next: React.SetStateAction<boolean>) => {
+    if (!scope) return
+    setActive(previous => {
+      const show = typeof next === "function" ? next(previous === scope) : next
+      return show ? scope : previous === scope ? null : previous
+    })
+  }, [scope])
+  return [!!scope && active === scope, setOpen] as const
+}
+
+export function ChatSearchDialog(props: ChatSearchDialogProps) {
+  const { user, isAuthenticated } = useAuth()
+  if (!props.open || !isAuthenticated || !user?.id) return null
+  return <AccountSearch key={user.id} {...props} owner={user.id} />
+}
+
+function AccountSearch({ open, onOpenChange, owner }: ChatSearchDialogProps & { owner: string }) {
   const t = useTranslations("chatSearch")
   const [searchQuery, setSearchQuery] = React.useState("")
-  const [debouncedQuery, setDebouncedQuery] = React.useState("")
-  const [searchResults, setSearchResults] = React.useState<SearchResult[]>([])
-  const [isFetching, setIsFetching] = React.useState(false)
+  const query = open ? searchQuery.trim() : ""
+  const [answer, setAnswer] = React.useState<{ query: string; hits: FullTextHit[] | null } | null>(null)
+  const isSearching = Boolean(query && answer?.query !== query)
+  const serverSearchFailed = Boolean(query && answer?.query === query && answer.hits === null)
   const [activeIndex, setActiveIndex] = React.useState(0)
   const {
     chats,
@@ -126,86 +151,78 @@ export function ChatSearchDialog({ open, onOpenChange }: ChatSearchDialogProps) 
     loadMoreChats,
     hasMoreChats,
     isLoadingMore,
+    isLoadingChats,
+    retryChatList,
   } = useChatList()
   const router = useRouter()
   const pathname = usePathname()
   const inputRef = React.useRef<HTMLInputElement>(null)
   const itemRefs = React.useRef<Map<number, HTMLButtonElement | null>>(new Map())
-  const searchAbortRef = React.useRef<AbortController | null>(null)
-  const [serverSearchFailed, setServerSearchFailed] = React.useState(false)
-  // Query the displayed results answer. A refetch of that same query (the
-  // chat list or projects changed) keeps the rows valid, so it neither
-  // shows the spinner nor blocks Enter.
-  const settledQueryRef = React.useRef("")
   const [projects, setProjects] = React.useState<Project[]>([])
-
-  // Debounce search query
-  React.useEffect(() => {
-    const timer = setTimeout(() => setDebouncedQuery(searchQuery), 250)
-    return () => clearTimeout(timer)
-  }, [searchQuery])
-
-  React.useEffect(() => {
-    if (!open) {
-      setProjects([])
-      return
+  const [identity] = React.useState(authSessionSignal)
+  const live = React.useRef(false)
+  React.useLayoutEffect(() => {
+    live.current = !identity.aborted
+    const close = () => { live.current = false; onOpenChange(false) }
+    if (identity.aborted) return close()
+    identity.addEventListener("abort", close, { once: true })
+    return () => {
+      live.current = false
+      identity.removeEventListener("abort", close)
     }
+  }, [identity, onOpenChange])
+
+  // Tie both stages to this exact query. Closing, erasing or typing aborts
+  // the previous request even if the provider ignores cancellation.
+  React.useLayoutEffect(() => {
+    setAnswer(null)
+    if (!query || !live.current) return
+    const controller = new AbortController()
+    const { signal } = controller
+    const session = authSessionSignal()
+    const cancel = () => controller.abort()
+    session.addEventListener("abort", cancel, { once: true })
+    const timer = setTimeout(async () => {
+      if (signal.aborted || !live.current) return
+      try {
+        const response = await apiClient.searchChats(query, { limit: SEARCH_LIMIT, signal })
+        if (!signal.aborted) setAnswer({ query, hits: Array.isArray(response?.results) ? response.results : null })
+      } catch {
+        if (!signal.aborted) setAnswer({ query, hits: null })
+      }
+    }, 250)
+    return () => {
+      session.removeEventListener("abort", cancel)
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [query])
+
+  React.useEffect(() => {
+    if (!live.current) return
     let cancelled = false
     projectsService
       .list({ sort: "activity" })
       .then((list) => {
-        if (!cancelled) setProjects(Array.isArray(list) ? list : [])
+        if (live.current && !cancelled) setProjects(Array.isArray(list) ? list : [])
       })
       .catch(() => {
-        if (!cancelled) setProjects([])
+        if (live.current && !cancelled) setProjects([])
       })
     return () => {
       cancelled = true
     }
-  }, [open])
-
-  React.useEffect(() => {
-    return () => searchAbortRef.current?.abort()
   }, [])
 
-  // Compute results for the debounced query. With a query we hit the
-  // server-side full-text search (all history, ranked, with snippets);
-  // without one we render the locally loaded recents as before. If the
-  // backend search fails we fall back to the old title-only local filter
-  // so the dialog degrades instead of showing a dead end.
-  React.useEffect(() => {
-    const query = debouncedQuery.trim()
-    if (!query) {
-      searchAbortRef.current?.abort()
-      searchAbortRef.current = null
-      setServerSearchFailed(false)
-      setSearchResults(
-        mergeSearchResults(
-          chats.filter((chat) => chat && chat.id).map((chat) => ({
-            id: chat.id,
-            title: chat.title || "Chat sin título",
-            updatedAt: chat.updatedAt,
-            kind: "chat" as const,
-            messageCount: chat.messages?.length || 0,
-          })),
-          mapProjectResults(projects, ""),
-          "recency",
-        )
-      )
-      settledQueryRef.current = ""
-      setIsFetching(false)
-      return
-    }
-
-    const lowerQuery = query.toLowerCase()
-    const localFallback = () =>
-      chats
-        .filter((chat) => chat && chat.id)
-        .filter(
-          (chat) =>
-            chat.title?.toLowerCase().includes(lowerQuery) ||
-            chat.id.toLowerCase().includes(lowerQuery)
-        )
+  // A chat stream or a late project response must not issue another full
+  // text search. Neither clicks nor Enter can navigate stale results.
+  const searchResults = React.useMemo<SearchResult[]>(() => {
+    if (!open || isSearching) return []
+    const projectItems = mapProjectResults(projects, query)
+    if (!query || !answer?.hits) {
+      const needle = query.toLowerCase()
+      const local = chats
+        .filter((chat) => chat?.id && chat.userId === owner && (!needle || chat.title?.toLowerCase().includes(needle) || chat.id.toLowerCase().includes(needle)))
         .map((chat) => ({
           id: chat.id,
           title: chat.title || "Chat sin título",
@@ -213,70 +230,30 @@ export function ChatSearchDialog({ open, onOpenChange }: ChatSearchDialogProps) 
           kind: "chat" as const,
           messageCount: chat.messages?.length || 0,
         }))
-
-    let cancelled = false
-    searchAbortRef.current?.abort()
-    const controller = new AbortController()
-    searchAbortRef.current = controller
-
-    setIsFetching(settledQueryRef.current !== query)
-    apiClient
-      .searchChats(query, { limit: SEARCH_LIMIT, signal: controller.signal })
-      .then((response) => {
-        if (cancelled) return
-        const hits: FullTextHit[] = Array.isArray(response?.results)
-          ? response.results
-          : []
-        // Dedupe by chat: several messages of the same chat may match;
-        // the dialog navigates to chats, so keep the best-ranked hit.
-        const byChat = new Map<string, FullTextHit>()
-        for (const hit of hits) {
-          if (hit?.chatId && !byChat.has(hit.chatId)) byChat.set(hit.chatId, hit)
-        }
-        setSearchResults(
-          mergeSearchResults(
-            Array.from(byChat.values()).map((hit) => ({
-              id: hit.chatId,
-              title: hit.chatTitle || "Chat sin título",
-              updatedAt: hit.timestamp,
-              kind: "chat" as const,
-              snippet: hit.snippet || "",
-              messageId: hit.messageId,
-            })),
-            mapProjectResults(projects, query),
-            "rank",
-          )
-        )
-        setServerSearchFailed(false)
-        settledQueryRef.current = query
-        setIsFetching(false)
-      })
-      .catch((error) => {
-        if (cancelled || controller.signal.aborted) return
-        console.error("Full-text chat search failed; falling back to local titles:", error)
-        setSearchResults(mergeSearchResults(localFallback(), mapProjectResults(projects, query), "rank"))
-        setServerSearchFailed(true)
-        settledQueryRef.current = query
-        setIsFetching(false)
-      })
-
-    return () => {
-      cancelled = true
+      return mergeSearchResults(local, projectItems, query ? "rank" : "recency")
     }
-  }, [debouncedQuery, chats, projects])
-
-  // Spinner while the user is typing (query differs from the settled
-  // debounced value) AND while the full-text request is in flight, so the
-  // previous result set is never presented as the answer to the new query.
-  // Derived (not an effect) so it cannot get stuck when the debounce
-  // settles back to the same value.
-  const isSearching =
-    (searchQuery.trim() !== "" && searchQuery !== debouncedQuery) || isFetching
+    const byChat = new Map<string, FullTextHit>()
+    for (const hit of answer.hits) {
+      if (hit?.chatId && !byChat.has(hit.chatId)) byChat.set(hit.chatId, hit)
+    }
+    return mergeSearchResults(
+      Array.from(byChat.values(), (hit) => ({
+        id: hit.chatId,
+        title: hit.chatTitle || "Chat sin título",
+        updatedAt: hit.timestamp,
+        kind: "chat" as const,
+        snippet: hit.snippet || "",
+        messageId: hit.messageId,
+      })),
+      projectItems,
+      "rank",
+    )
+  }, [answer, chats, isSearching, open, owner, projects, query])
 
   // Reset keyboard cursor whenever the result set or query changes.
   React.useEffect(() => {
     setActiveIndex(0)
-  }, [debouncedQuery, open])
+  }, [query, open])
 
   React.useEffect(() => {
     if (activeIndex > searchResults.length - 1) setActiveIndex(0)
@@ -291,17 +268,18 @@ export function ChatSearchDialog({ open, onOpenChange }: ChatSearchDialogProps) 
   // Infinite scroll handler for recent chats (only when not actively searching).
   const handleScroll = React.useCallback(
     (e: React.UIEvent<HTMLDivElement>) => {
-      if (debouncedQuery.trim()) return
+      if (query || !live.current) return
       const target = e.target as HTMLDivElement
       const nearBottom =
         target.scrollHeight - target.scrollTop - target.clientHeight < 48
       if (nearBottom && hasMoreChats && !isLoadingMore) loadMoreChats()
     },
-    [debouncedQuery, hasMoreChats, isLoadingMore, loadMoreChats]
+    [query, hasMoreChats, isLoadingMore, loadMoreChats]
   )
 
   const handleChatSelect = React.useCallback(
     (item: SearchResult) => {
+      if (!live.current) return
       if (item.kind === "project") {
         router.push(`/projects/${item.id}`)
         onOpenChange(false)
@@ -343,7 +321,7 @@ export function ChatSearchDialog({ open, onOpenChange }: ChatSearchDialogProps) 
     const regex = new RegExp(`(${query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "gi")
     const parts = text.split(regex)
     return parts.map((part, index) =>
-      regex.test(part) ? (
+      index % 2 === 1 ? (
         <mark
           key={index}
           className="rounded-[3px] bg-primary/15 px-0.5 font-semibold text-foreground"
@@ -356,16 +334,13 @@ export function ChatSearchDialog({ open, onOpenChange }: ChatSearchDialogProps) 
     )
   }
 
-  React.useEffect(() => {
-    if (!open) setSearchQuery("")
-  }, [open])
-
   const resultCount = searchResults.length
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         data-chat-search-dialog="1"
+        aria-describedby={undefined}
         overlayClassName="bg-black/50"
         className="flex max-h-[min(72vh,640px)] w-[min(100vw-2rem,560px)] flex-col gap-0 overflow-hidden rounded-2xl border-zinc-200 bg-white p-0 text-zinc-900 shadow-[0_24px_80px_-20px_rgba(15,23,42,0.35)] dark:border-zinc-800/80 dark:bg-[#0E131B] dark:text-zinc-100 dark:shadow-[0_24px_80px_-20px_rgba(0,0,0,0.75)] sm:max-w-[560px]"
         showCloseButton={false}
@@ -376,6 +351,7 @@ export function ChatSearchDialog({ open, onOpenChange }: ChatSearchDialogProps) 
             <Search className="h-[18px] w-[18px] shrink-0 text-zinc-400 dark:text-zinc-500" />
             <Input
               ref={inputRef}
+              aria-label="Buscar chats y proyectos"
               placeholder="Buscar chats y proyectos"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -400,9 +376,15 @@ export function ChatSearchDialog({ open, onOpenChange }: ChatSearchDialogProps) 
 
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-white dark:bg-[#0E131B]" onScroll={handleScroll}>
           <div className="px-2 py-2">
-            {resultCount === 0 && !isSearching ? (
+            {!query && retryChatList && <ChatHistoryRetry onRetry={() => {
+              inputRef.current?.focus()
+              retryChatList()
+            }} />}
+            {isSearching || (!query && isLoadingChats && !resultCount) ? (
+              <div aria-busy="true" className="h-16" />
+            ) : !query && !resultCount && retryChatList ? null : resultCount === 0 ? (
               <div className="flex flex-col items-center justify-center px-6 py-14 text-center text-zinc-500 dark:text-zinc-400">
-                {searchQuery ? (
+                {query ? (
                   <>
                     <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-zinc-100 dark:bg-zinc-800/50">
                       <MessageSquare className="h-5 w-5 opacity-70" />
@@ -411,7 +393,7 @@ export function ChatSearchDialog({ open, onOpenChange }: ChatSearchDialogProps) 
                     <p className="mt-1 text-xs">
                       {serverSearchFailed
                         ? t("serverFallback")
-                        : t("noResultsFor", { query: searchQuery })}
+                        : t("noResultsFor", { query })}
                     </p>
                   </>
                 ) : (
@@ -459,8 +441,8 @@ export function ChatSearchDialog({ open, onOpenChange }: ChatSearchDialogProps) 
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-sm font-medium text-zinc-950 dark:text-zinc-50">
-                          {searchQuery
-                            ? highlightSearchTerm(chat.title, searchQuery)
+                          {query
+                            ? highlightSearchTerm(chat.title, query)
                             : chat.title}
                         </div>
                         {chat.snippet ? (

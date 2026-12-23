@@ -1,6 +1,8 @@
 "use client"
 
 import * as React from "react"
+import { researchLink } from "@/lib/chat/research-links"
+import { publicLink } from "@/lib/chat/browser-reader"
 import {
   ArrowDownUp,
   Bell,
@@ -14,8 +16,6 @@ import {
   FileText,
   GitCompareArrows,
   Play,
-  Plus,
-  Presentation,
   Save,
   Send,
   ShieldCheck,
@@ -29,6 +29,7 @@ import {
   DEFAULT_RESEARCH_FILTERS,
   applyResearchResultFilters,
   dispatchResearchFollowUp,
+  buildResearchFollowUpPrompt,
   researchCitationCount,
   researchKeyFinding,
   researchSampleSize,
@@ -38,14 +39,8 @@ import {
   type ResearchResultSource,
   type ResearchSortMode,
 } from "@/lib/research-results"
-import {
-  DEFAULT_RESEARCH_DOCX_OUTLINE,
-  DEFAULT_RESEARCH_PPTX_OUTLINE,
-  dispatchResearchArtifact,
-  fitResearchOutline,
-  researchArtifactContentSlides,
-  type ResearchArtifactFormat,
-} from "@/lib/research-artifacts"
+import { ResearchActions } from "@/lib/chat/research-actions"
+import { ResearchArtifactBuilder, type ArtifactSelection } from "./ResearchArtifactBuilder"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -72,12 +67,6 @@ function authorLine(source: ResearchResultSource) {
     .filter(Boolean)
   if (authors.length <= 3) return authors.join(", ")
   return `${authors.slice(0, 3).join(", ")} et al.`
-}
-
-function sourceUrl(source: ResearchResultSource) {
-  if (source.url || source.htmlUrl) return source.url || source.htmlUrl || null
-  if (source.doi) return `https://doi.org/${String(source.doi).replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "")}`
-  return source.pdfUrl || null
 }
 
 function sourceProviders(source: ResearchResultSource) {
@@ -121,11 +110,9 @@ export default function ResearchResultsWorkbench({ query, sources, compact = fal
   const [schedule, setSchedule] = React.useState<"manual" | "daily" | "weekly">("manual")
   const [notifyInApp, setNotifyInApp] = React.useState(true)
   const [savedBusy, setSavedBusy] = React.useState<string | null>(null)
-  const [artifactOpen, setArtifactOpen] = React.useState(false)
-  const [artifactFormat, setArtifactFormat] = React.useState<ResearchArtifactFormat>("docx")
-  const [artifactTitle, setArtifactTitle] = React.useState("")
-  const [artifactSlideCount, setArtifactSlideCount] = React.useState(8)
-  const [artifactOutline, setArtifactOutline] = React.useState<string[]>(DEFAULT_RESEARCH_DOCX_OUTLINE)
+  const actions = React.useContext(ResearchActions)
+  const [selection, setSelection] = React.useState<ArtifactSelection | null>(null)
+  const closeBuilder = React.useCallback(() => setSelection(null), [])
 
   React.useEffect(() => {
     setLiveSources(sources)
@@ -176,52 +163,19 @@ export default function ResearchResultsWorkbench({ query, sources, compact = fal
     }
   }
 
-  const artifactSources = selectedSources.length ? selectedSources : filtered.slice(0, 6)
-  const artifactContentSlides = researchArtifactContentSlides(artifactSlideCount, artifactSources.length > 0)
-
   const openArtifactBuilder = () => {
-    setArtifactTitle(query.trim() ? `Síntesis científica: ${query.trim()}` : "Síntesis científica")
-    setArtifactFormat("docx")
-    setArtifactOutline([...DEFAULT_RESEARCH_DOCX_OUTLINE])
-    setArtifactOpen(true)
+    const chosen = selectedSources.length ? selectedSources : filtered.slice(0, 6)
+    if (!chosen.length) return
+    setSelection({ query, scope: actions?.scope, sources: chosen, suggested: !selectedSources.length })
   }
 
-  const changeArtifactFormat = (format: ResearchArtifactFormat) => {
-    setArtifactFormat(format)
-    setArtifactOutline(format === "pptx"
-      ? fitResearchOutline(DEFAULT_RESEARCH_PPTX_OUTLINE, researchArtifactContentSlides(artifactSlideCount, artifactSources.length > 0))
-      : [...DEFAULT_RESEARCH_DOCX_OUTLINE])
-  }
-
-  const updateOutlineItem = (index: number, value: string) => {
-    setArtifactOutline((current) => current.map((item, itemIndex) => itemIndex === index ? value : item))
-  }
-
-  const moveOutlineItem = (index: number, direction: -1 | 1) => {
-    setArtifactOutline((current) => {
-      const nextIndex = index + direction
-      if (nextIndex < 0 || nextIndex >= current.length) return current
-      const next = [...current]
-      ;[next[index], next[nextIndex]] = [next[nextIndex], next[index]]
-      return next
-    })
-  }
-
-  const createResearchArtifact = () => {
-    const outline = artifactOutline.map((item) => item.trim()).filter((item) => item.length >= 3)
-    if (!artifactTitle.trim() || !outline.length || !artifactSources.length) {
-      toast.error("Completa el título, el esquema y las fuentes")
-      return
-    }
-    dispatchResearchArtifact({
-      query,
-      title: artifactTitle.trim(),
-      format: artifactFormat,
-      slideCount: artifactFormat === "pptx" ? artifactSlideCount : undefined,
-      outline: artifactFormat === "pptx" ? fitResearchOutline(outline, artifactContentSlides) : outline,
-      sources: artifactSources.slice(0, 12),
-    })
-    setArtifactOpen(false)
+  function followUp() {
+    if (!selectedSources.length) return
+    if (actions) {
+      if (!actions.followUp(buildResearchFollowUpPrompt(query, selectedSources))) return
+    } else dispatchResearchFollowUp(query, selectedSources)
+    setCompareOpen(false)
+    toast.success("Fuentes añadidas al borrador")
   }
 
   const createSavedSearch = async () => {
@@ -303,10 +257,7 @@ export default function ResearchResultsWorkbench({ query, sources, compact = fal
         <Button type="button" variant="outline" size="sm" disabled={selectedSources.length < 2} onClick={() => setCompareOpen(true)}>
           <GitCompareArrows className="mr-2 h-4 w-4" />Comparar{selectedSources.length ? ` (${selectedSources.length})` : ""}
         </Button>
-        <Button type="button" variant="outline" size="sm" disabled={!selectedSources.length} onClick={() => {
-          dispatchResearchFollowUp(query, selectedSources)
-          toast.success("Fuentes añadidas a la pregunta de seguimiento")
-        }}>
+        <Button type="button" variant="outline" size="sm" disabled={!selectedSources.length} onClick={followUp}>
           <Send className="mr-2 h-4 w-4" />Preguntar
         </Button>
         <Button type="button" variant="outline" size="sm" onClick={() => setSavedOpen(true)}>
@@ -357,8 +308,8 @@ export default function ResearchResultsWorkbench({ query, sources, compact = fal
       ) : null}
 
       <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs text-muted-foreground">
-        <span>{filtered.length} de {liveSources.length} estudios</span>
-        <span>{selectedSources.length} seleccionados</span>
+        <span>{filtered.length} de {liveSources.length} {liveSources.length === 1 ? "estudio" : "estudios"}</span>
+        <span>{selectedSources.length} {selectedSources.length === 1 ? "seleccionado" : "seleccionados"}</span>
       </div>
 
       {visible.length ? (
@@ -367,21 +318,22 @@ export default function ResearchResultsWorkbench({ query, sources, compact = fal
             const identity = researchSourceIdentity(source, index)
             const isExpanded = expanded.has(identity)
             const isSelected = selected.has(identity)
-            const href = sourceUrl(source)
+            const href = researchLink(source)
+            const pdfUrl = publicLink(source.pdfUrl || "")
             const authors = authorLine(source)
             const meta = [authors, source.year || null, source.journal || source.venue || null].filter(Boolean).join(" · ")
             return (
               <li key={identity}>
                 <article className={cn("w-full min-w-0 max-w-full overflow-hidden rounded-lg border bg-background p-3 transition-colors", isSelected ? "border-foreground/40" : "border-border/60")}>
                   <div className="flex min-w-0 items-start gap-3">
-                    <label className="mt-0.5 flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border" title="Seleccionar para comparar">
-                      <input type="checkbox" className="sr-only" checked={isSelected} onChange={() => toggleSelected(source, index)} aria-label={`Seleccionar ${source.title || "estudio"} para comparar`} />
+                    <label className="relative mt-0.5 flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border focus-within:ring-2 focus-within:ring-ring" title="Seleccionar para comparar">
+                      <input type="checkbox" className="absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0" checked={isSelected} onChange={() => toggleSelected(source, index)} aria-label={`Seleccionar ${source.title || "estudio"} para comparar`} />
                       {isSelected ? <Check className="h-4 w-4" /> : <span className="text-[11px] text-muted-foreground">{index + 1}</span>}
                     </label>
                     <div className="min-w-0 flex-1">
                       <div className="flex min-w-0 items-start justify-between gap-2">
                         <h3 className="min-w-0 flex-1 break-words text-sm font-semibold leading-5 [overflow-wrap:anywhere]">{source.title || "Fuente sin título"}</h3>
-                        <span className="shrink-0 text-xs font-medium text-muted-foreground">{researchCitationCount(source).toLocaleString()} citas</span>
+                        <span className="shrink-0 text-xs font-medium text-muted-foreground">{researchCitationCount(source).toLocaleString()} {researchCitationCount(source) === 1 ? "cita" : "citas"}</span>
                       </div>
                       {meta ? <p className="mt-1 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">{meta}</p> : null}
                       <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -409,7 +361,7 @@ export default function ResearchResultsWorkbench({ query, sources, compact = fal
                         })} aria-expanded={isExpanded}>
                           {isExpanded ? <ChevronUp className="mr-1.5 h-3.5 w-3.5" /> : <ChevronDown className="mr-1.5 h-3.5 w-3.5" />}{isExpanded ? "Ocultar" : "Ver resumen"}
                         </Button>
-                        {source.pdfUrl ? <a href={source.pdfUrl} target="_blank" rel="noreferrer" className="inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium hover:bg-muted"><FileText className="h-3.5 w-3.5" />PDF</a> : null}
+                        {pdfUrl ? <a href={pdfUrl} target="_blank" rel="noreferrer" className="inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium hover:bg-muted"><FileText className="h-3.5 w-3.5" />PDF</a> : null}
                         {href ? <a href={href} target="_blank" rel="noreferrer" className="inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium hover:bg-muted"><ExternalLink className="h-3.5 w-3.5" />Fuente</a> : null}
                         {source.integrityStatus === "clear" ? <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300"><ShieldCheck className="h-3.5 w-3.5" />Sin alertas</span> : null}
                       </div>
@@ -439,80 +391,11 @@ export default function ResearchResultsWorkbench({ query, sources, compact = fal
               <tbody>{selectedSources.map((source, index) => <tr key={researchSourceIdentity(source, index)} className="border-b align-top"><td className="max-w-xs p-2 font-medium">{source.title || "Sin título"}</td><td className="p-2">{source.studyType || "No identificado"}</td><td className="p-2">{researchSampleSize(source) || "No disponible"}</td><td className="max-w-sm p-2 leading-5">{researchKeyFinding(source) || "No disponible en metadatos"}</td><td className="p-2">{source.year || "—"}</td><td className="p-2">{researchCitationCount(source)}</td><td className="p-2">{source.openAccess ? "Abierto" : source.pdfUrl ? "PDF" : "Restringido"}</td><td className="p-2">{source.integrityStatus || "Sin alertas"}</td></tr>)}</tbody>
             </table>
           </div>
-          <DialogFooter><Button type="button" variant="outline" onClick={() => setCompareOpen(false)}>Cerrar</Button><Button type="button" onClick={() => { dispatchResearchFollowUp(query, selectedSources); setCompareOpen(false); toast.success("Comparación añadida al chat") }}><Send className="mr-2 h-4 w-4" />Preguntar sobre la comparación</Button></DialogFooter>
+          <DialogFooter><Button type="button" variant="outline" onClick={() => setCompareOpen(false)}>Cerrar</Button><Button type="button" onClick={followUp}><Send className="mr-2 h-4 w-4" />Preguntar sobre la comparación</Button></DialogFooter>
         </DialogContent>
       </Dialog>
 
-      <Dialog open={artifactOpen} onOpenChange={setArtifactOpen}>
-        <DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>Crear desde la evidencia</DialogTitle>
-            <DialogDescription>{artifactSources.length} fuentes seleccionadas para un archivo editable.</DialogDescription>
-          </DialogHeader>
-
-          <div className="space-y-5">
-            <div className="grid grid-cols-2 gap-2" role="group" aria-label="Formato del archivo">
-              <Button type="button" variant={artifactFormat === "docx" ? "default" : "outline"} onClick={() => changeArtifactFormat("docx")}>
-                <FileText className="mr-2 h-4 w-4" />Word
-              </Button>
-              <Button type="button" variant={artifactFormat === "pptx" ? "default" : "outline"} onClick={() => changeArtifactFormat("pptx")}>
-                <Presentation className="mr-2 h-4 w-4" />PowerPoint
-              </Button>
-            </div>
-
-            <label className="block space-y-1.5 text-sm font-medium">
-              Título
-              <Input value={artifactTitle} maxLength={180} onChange={(event) => setArtifactTitle(event.target.value)} />
-            </label>
-
-            {artifactFormat === "pptx" ? (
-              <label className="block space-y-1.5 text-sm font-medium">
-                Diapositivas totales
-                <Input
-                  type="number"
-                  min={2}
-                  max={40}
-                  aria-label="Diapositivas totales"
-                  value={artifactSlideCount}
-                  onChange={(event) => {
-                    const next = Math.max(2, Math.min(40, Number(event.target.value) || 8))
-                    setArtifactSlideCount(next)
-                    setArtifactOutline((current) => fitResearchOutline(current, researchArtifactContentSlides(next, artifactSources.length > 0)))
-                  }}
-                />
-                <span className="block text-xs font-normal text-muted-foreground">{artifactContentSlides} láminas de contenido, más portada{artifactSlideCount >= 5 ? ", agenda" : ""}{artifactSlideCount >= 7 && artifactSources.length ? " y fuentes" : ""}.</span>
-              </label>
-            ) : null}
-
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-sm font-medium">Esquema aprobado</span>
-                {artifactFormat === "docx" ? (
-                  <Button type="button" variant="outline" size="sm" onClick={() => setArtifactOutline((current) => [...current, `Sección ${current.length + 1}`])}>
-                    <Plus className="mr-2 h-4 w-4" />Añadir
-                  </Button>
-                ) : null}
-              </div>
-              <div className="space-y-2">
-                {artifactOutline.map((item, index) => (
-                  <div key={`outline-${index}`} className="grid grid-cols-[32px_minmax(0,1fr)_32px_32px_32px] items-center gap-2">
-                    <span className="text-center text-xs font-semibold text-muted-foreground">{index + 1}</span>
-                    <Input value={item} maxLength={120} onChange={(event) => updateOutlineItem(index, event.target.value)} aria-label={`Sección ${index + 1}`} />
-                    <Button type="button" variant="ghost" size="icon" disabled={index === 0} onClick={() => moveOutlineItem(index, -1)} aria-label={`Subir sección ${index + 1}`} title="Subir"><ChevronUp className="h-4 w-4" /></Button>
-                    <Button type="button" variant="ghost" size="icon" disabled={index === artifactOutline.length - 1} onClick={() => moveOutlineItem(index, 1)} aria-label={`Bajar sección ${index + 1}`} title="Bajar"><ChevronDown className="h-4 w-4" /></Button>
-                    <Button type="button" variant="ghost" size="icon" disabled={artifactFormat === "pptx" || artifactOutline.length <= 1} onClick={() => setArtifactOutline((current) => current.filter((_, itemIndex) => itemIndex !== index))} aria-label={`Eliminar sección ${index + 1}`} title="Eliminar"><Trash2 className="h-4 w-4" /></Button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setArtifactOpen(false)}>Cancelar</Button>
-            <Button type="button" onClick={createResearchArtifact}><FileDown className="mr-2 h-4 w-4" />Crear {artifactFormat === "pptx" ? "PowerPoint" : "Word"}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {selection && <ResearchArtifactBuilder selection={selection} close={closeBuilder} />}
 
       <Dialog open={savedOpen} onOpenChange={setSavedOpen}>
         <DialogContent className="max-w-3xl">

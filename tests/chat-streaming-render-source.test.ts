@@ -18,9 +18,10 @@ describe("chat streaming render source contract", () => {
       "only an assistant message may be removed from stable rendering as the streaming candidate"
     )
 
+    assert.match(source, /const visible = \(message: any\) => Boolean\(message\.academic\) \|\| shouldRenderChatMessage\(message\)/)
     assert.match(
       source,
-      /streamingCandidate\s*\?\s*messages\.slice\(0, -1\)\.filter\(\(message\) => shouldRenderChatMessage\(message\)\)\s*:\s*messages\.filter\(\(message\) => shouldRenderChatMessage\(message\)\)/,
+      /streamingCandidate\s*\?\s*messages\.slice\(0, -1\)\.filter\(visible\)\s*:\s*messages\.filter\(visible\)/,
       "when the last message is a user message, the full message list must remain in stable rendering"
     )
   })

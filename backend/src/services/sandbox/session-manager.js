@@ -27,6 +27,8 @@ const path = require('path');
 const os   = require('os');
 const crypto = require('crypto');
 const { pipeline } = require('stream/promises');
+const { readText, commitText } = require('./text-file');
+const { literalEdit } = require('../literal-edit');
 
 // Local-workspace TTL. Prefer SANDBOX_LOCAL_SESSION_TTL_MS: the bare
 // SANDBOX_SESSION_TTL_MS name is ALSO read by the remote sandbox
@@ -100,19 +102,21 @@ function newId() {
 
 let gcTimer = null;
 
-function runGc() {
-  const now = Date.now();
+function destroyExpired(now = Date.now()) {
+  let removed = 0;
   for (const [id, sess] of sessions) {
-    if (now - sess.lastTouched > SESSION_TTL_MS) {
-      rmSafe(sess.workdir);
-      sessions.delete(id);
-    }
+    if (now - sess.lastTouched >= SESSION_TTL_MS && destroySession(id)) removed++;
   }
+  return removed;
+}
+
+function snapshot() {
+  return { sessions: sessions.size, ttlMs: SESSION_TTL_MS, maxSessions: MAX_SESSIONS };
 }
 
 function startGc() {
   if (gcTimer) return;
-  gcTimer = setInterval(runGc, GC_INTERVAL_MS);
+  gcTimer = setInterval(destroyExpired, GC_INTERVAL_MS);
   if (typeof gcTimer.unref === 'function') gcTimer.unref();
 }
 
@@ -174,6 +178,7 @@ async function uploadToR2(localPath, r2Key, contentType = 'application/octet-str
  * @returns {{ sessionId, workdir, filename|null }}
  */
 async function createSession({ userId = null, r2Key = null, filename = null, meta = {} } = {}) {
+  if (sessions.size >= MAX_SESSIONS) destroyExpired();
   if (sessions.size >= MAX_SESSIONS) {
     throw Object.assign(new Error('sandbox_session_limit: too many active sessions'), { code: 'SESSION_LIMIT' });
   }
@@ -205,14 +210,19 @@ async function createSession({ userId = null, r2Key = null, filename = null, met
  * Returns the session record or null.
  */
 function getSession(sessionId) {
-  return sessions.get(String(sessionId || '')) || null;
+  const s = sessions.get(String(sessionId || ''));
+  if (s && Date.now() - s.lastTouched >= SESSION_TTL_MS) {
+    destroySession(sessionId);
+    return null;
+  }
+  return s || null;
 }
 
 /**
  * Reset TTL for an active session. Call this after each tool execution.
  */
 function touchSession(sessionId) {
-  const s = sessions.get(String(sessionId || ''));
+  const s = getSession(sessionId);
   if (s) s.lastTouched = Date.now();
   return Boolean(s);
 }
@@ -250,9 +260,10 @@ function readFile(sessionId, filePath, { maxBytes = 512 * 1024 } = {}) {
   try {
     const jailed = apply3h66SandboxPathJail(filePath, { kind: 'read', root: s.workdir });
     const abs = assertInsideWorkdir(s.workdir, jailed);
-    const buf = fs.readFileSync(abs);
+    const { bytes: buf, sha256 } = readText(s.workdir, abs, MAX_FILE_BYTES);
     const truncated = buf.length > maxBytes;
-    let content = buf.slice(0, maxBytes).toString('utf8');
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    let content = decoder.decode(buf.subarray(0, maxBytes), { stream: truncated });
     try {
       const w66 = require('../agent-runner/engine-3h66');
       const ad = require('../agent-runner/engine-adapter');
@@ -268,7 +279,8 @@ function readFile(sessionId, filePath, { maxBytes = 512 * 1024 } = {}) {
         if (hy && hy.text != null) content = hy.text;
       }
     } catch (_) { /* 3H66 read hygiene fail-open */ }
-    return { ok: true, content, truncated, bytes: buf.length };
+    touchSession(sessionId);
+    return { ok: true, content, truncated, bytes: buf.length, sha256 };
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -277,7 +289,7 @@ function readFile(sessionId, filePath, { maxBytes = 512 * 1024 } = {}) {
 /**
  * Write a file in the session workdir.
  */
-function writeFile(sessionId, filePath, content) {
+function writeFile(sessionId, filePath, content, { expectedSha256, createOnly = false } = {}) {
   const s = getSession(sessionId);
   if (!s) return { ok: false, error: 'session_not_found' };
   try {
@@ -307,10 +319,15 @@ function writeFile(sessionId, filePath, content) {
     const abs = assertInsideWorkdir(s.workdir, jailed);
     const bytes = Buffer.byteLength(content, 'utf8');
     if (bytes > MAX_FILE_BYTES) return { ok: false, error: `file_too_large: ${bytes} bytes` };
-    mkdirSafe(path.dirname(abs));
-    fs.writeFileSync(abs, content, 'utf8');
+    let previous;
+    if (!createOnly && (expectedSha256 !== undefined || fs.existsSync(abs))) {
+      const actual = readText(s.workdir, abs, MAX_FILE_BYTES);
+      if (expectedSha256 !== undefined && expectedSha256 !== actual.sha256) return { ok: false, error: 'changed_since_read' };
+      previous = actual.state;
+    }
+    const stored = commitText(s.workdir, abs, content, MAX_FILE_BYTES, previous);
     touchSession(sessionId);
-    return { ok: true, bytes };
+    return stored;
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -319,7 +336,7 @@ function writeFile(sessionId, filePath, content) {
 /**
  * Surgical text replacement in a file.
  */
-function patchFile(sessionId, filePath, oldText, newText) {
+function patchFile(sessionId, filePath, oldText, newText, { occurrence, replaceAll, expectedSha256 } = {}) {
   const s = getSession(sessionId);
   if (!s) return { ok: false, error: 'session_not_found' };
   try {
@@ -348,13 +365,17 @@ function patchFile(sessionId, filePath, oldText, newText) {
       }
     }
     const abs = assertInsideWorkdir(s.workdir, jailed);
-    const content = fs.readFileSync(abs, 'utf8');
-    const occurrences = content.split(oldText).length - 1;
-    if (occurrences === 0) return { ok: false, error: 'old_text_not_found' };
-    const updated = content.split(oldText).join(newText);
-    fs.writeFileSync(abs, updated, 'utf8');
+    const { bytes, state, sha256 } = readText(s.workdir, abs, MAX_FILE_BYTES);
+    if (expectedSha256 !== undefined && expectedSha256 !== sha256) return { ok: false, error: 'changed_since_read' };
+    const result = literalEdit(bytes.toString('utf8'), oldText, newText, { occurrence, replaceAll, maxBytes: MAX_FILE_BYTES });
+    if (!result.ok) {
+      const error = result.reason === 'ambiguous' ? 'old_text_not_unique'
+        : result.reason === 'not_found' ? 'old_text_not_found' : result.reason;
+      return { ok: false, error, occurrences: result.occurrences };
+    }
+    const stored = commitText(s.workdir, abs, result.next, MAX_FILE_BYTES, state);
     touchSession(sessionId);
-    return { ok: true, replacements: occurrences };
+    return { ...stored, replacements: result.occurrences };
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -392,6 +413,8 @@ module.exports = {
   getSession,
   touchSession,
   destroySession,
+  destroyExpired,
+  snapshot,
   listFiles,
   readFile,
   writeFile,

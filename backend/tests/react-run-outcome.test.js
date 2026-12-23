@@ -34,6 +34,7 @@ const failures = [
   'invalid_tool_calls', 'runtime_budget_exhausted', 'degraded_no_finalize:web',
   'control_plane_error:unavailable', 'run_failed', 'cost_budget_exhausted',
   'no_message', 'tool_unavailable:docintel_retrieve',
+  'tool_outcome_unknown', 'queue_outcome_unknown', 'step_failed', 'synthesis_error:no_message', 'tool_circuit_open',
   'source_preserving_document_edit_failed', 'agent_runner_failed',
 ];
 
@@ -65,6 +66,22 @@ test('outcome recovery never bypasses verification, resume, cancellation or budg
   }
   for (const reason of ['model_error:temporarily unavailable', 'tool_unavailable:docintel_retrieve', 'finalized']) {
     assert.equal(canRecoverAgentStopReason(reason), true, reason);
+  }
+});
+
+test('store: late checkpoints and success cannot erase an unconfirmed dispatch', t => {
+  const { store } = isolatedStore(t);
+  for (const stoppedReason of ['tool_outcome_unknown', 'queue_outcome_unknown']) {
+    const task = store.writeTaskSnapshot({ taskId: stoppedReason, userId: 'owner', status: 'running' });
+    const state = { done: true, stoppedReason, steps: [], finalText: 'Comprueba el resultado.' };
+    store.appendTaskEvent(task, { type: 'done', stoppedReason }, state);
+    store.markTaskStatus(task, 'completed');
+    store.appendTaskEvent(task, { type: 'checkpoint' }, { done: false });
+    const saved = store.readTaskSnapshot(task.taskId);
+    assert.equal(saved.status, 'failed');
+    assert.equal(saved.completedAt, null);
+    assert.deepEqual(saved.streamState, state);
+    assert.equal(saved.terminalMetricStatus, 'error');
   }
 });
 

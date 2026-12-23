@@ -2,7 +2,7 @@
 
 // Parse only a complete request. Quoted data stays opaque, including commas,
 // conjunctions and words that resemble commands. Never compile a prefix.
-const { documentOutputIntent } = require('../document-editing/document-output-intent');
+const { prepareContextRequest, change, only, fold } = require('./section-request');
 const { looseKey } = require('./ops');
 
 const roles = [
@@ -16,22 +16,12 @@ const roles = [
 ];
 const roleIndex = new Map(roles.flatMap(group => group.map(label => [label, group[0]])));
 const roleOf = (text) => roleIndex.get(looseKey(text));
-const fold = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 const monthNames = 'enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre'.split(' ');
 const datePart = '(\\d{1,2})(?: de (' + monthNames.join('|') + '|setiembre)(?: (?:de |del )?(\\d{4}))?)?';
 const datePair = new RegExp('^(?:la )?fecha(?: (de [a-z]+|del parrafo|en el parrafo|del punto \\d+(?: de la lista(?: numerada)?)?))? (?:de[l]? |del dia )?' + datePart + ' (?:a|al|por) (?:el )?' + datePart + '$', 'd');
 const add = '(?:ag+reg+a(?:r|me|te|le)?|anad(?:e|ir)|inserta(?:r)?|inclu(?:ye|ir)|incorpora(?:r)?|suma)';
-const change = '(?:cambia(?:r|me)?|sustituye|reemplaza(?:r)?|modifica(?:r)?|actualiza(?:r)?|corrige)';
-const only = '(?:(?:solo|unicamente|solamente) )?';
 const placement = '(?:bajo|debajo de|despues de|a continuacion de|al pie de)';
 const split = new RegExp('(?:\\s*(?:[,;\\n]|\\. )\\s*(?:y )?| y )(?=(?:' + change + '|' + add + ')\\b)', 'g');
-// These suffixes constrain preservation or delivery. Never discard free
-// text, a condition ("si…"), a new verb or a second location.
-const keep = '(?:conserv(?:a|ar|ando)|manten(?:er|iendo)?|preserv(?:a|ar|ando)|respet(?:a|ar|ando)|sin (?:alterar|tocar|cambiar|modificar|perder)|no (?:cambies|modifiques|alteres|toques))';
-const property = '(?:(?:el|la|los|las) )?(?:formato|estilos?|estructura|numeracion|salto(?: de pagina)?|negritas?|cursivas?|texto repetido|(?:otra|otras|demas) (?:mencion(?:es)?|aparici(?:on|ones)|coincidencias?)|contenido(?: restante)?|resto(?: del documento)?|(?:todo )?lo demas|nada mas|palabras?|texto)(?: original(?:es)?| intact[oa]s?)?';
-const delivery = '(?:entrega(?:me|r)?|devuelve(?:me)?|dame|genera) (?:una |la |el )?(?:copia(?: editada| modificada)?(?: (?:de |en )?(?:word|docx))?|(?:documento|archivo|docx|word)(?: editado)?)';
-const preservation = new RegExp('[,.;\\s]+(?:y )?(?:' + keep + ' ' + property + '(?:(?:,? y |, )' + property + '){0,6}|' +
-  delivery + '|sin inventar (?:datos|informacion)|sin cambiar (?:las )?palabras ni otros estilos|por favor)[.! ]*$');
 
 function dateValue(day, month, year) {
   const index = monthNames.indexOf(month === 'setiembre' ? 'septiembre' : month);
@@ -134,22 +124,10 @@ function parseClause(raw, values) {
 }
 
 function parseContextRequest(request) {
-  const input = String(request || '');
-  if (input.length > 6000 || /[§\uE000\uE001]/u.test(input)) return null;
-  const { sourceInstruction } = documentOutputIntent(input);
-  const values = [];
-  let raw = sourceInstruction.replace(/"([^"\r\n]*)"|“([^”\r\n]*)”|«([^»\r\n]*)»|‘([^’\r\n]*)’|'([^'\r\n]*)'/gu, (_, ...items) => {
-    values.push(items.slice(0, 5).find(s => typeof s === 'string'));
-    return '§' + (values.length - 1) + '§';
-  }).normalize('NFC').replace(/[ \t]+/g, ' ').trim().replace(/[.!]+$/, '');
-  if (/["“”«»?¿]/u.test(raw) || fold(raw).length !== raw.length) return null;
-  const lead = /^(?:por favor,? )?(?:(?:quiero que |necesito que |puedes |podrias )?)(?:en (?:el|este|mi) (?:(?:docum[e]?n?to|archivo) (?:de )?)?(?:word|docx|documento|archivo)(?: adjunto)?,? )?/.exec(fold(raw));
-  raw = raw.slice(lead[0].length);
-  for (let n = 0; n < 4; n++) {
-    const suffix = preservation.exec(fold(raw));
-    if (!suffix) break;
-    raw = raw.slice(0, suffix.index).trim().replace(/[.,;]$/, '');
-  }
+  const prepared = prepareContextRequest(request);
+  if (!prepared) return null;
+  if ('section' in prepared) return prepared.section;
+  const { raw, values } = prepared;
   const chunks = [];
   let from = 0;
   for (const m of fold(raw).matchAll(split)) {

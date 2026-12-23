@@ -1,5 +1,5 @@
 export interface CodexHealth { ok: boolean; enabled: boolean; previewOrigin?: string | null }
-export interface CodexAccess { ok: boolean; enabled: boolean; canRun: boolean; allowlistConfigured: boolean }
+export interface CodexAccess { ok: boolean; enabled: boolean; canRun: boolean; allowlistConfigured: boolean; toolPermissionReview?: boolean; planReceipts?: boolean }
 /** Metadatos públicos del repo de un proyecto clonado desde la web (nunca el token). */
 export interface CodexSourceControl {
   repository: string | null
@@ -23,6 +23,28 @@ export interface CodexProject {
   chatId?: string | null
 }
 /** Lectura completa y acotada del editor; nunca guardar una lectura parcial. */
+export type CodexEditorQuery = Readonly<{
+  query: string
+  filter: string
+  matchCase: boolean
+  wholeWord: boolean
+}>
+export type CodexEditorHit = Readonly<{
+  path: string
+  revision: string
+  /** One-based UTF-16 columns, as used by Monaco. */
+  row: number
+  column: number
+  match: string
+  before?: string
+  after?: string
+}>
+export type CodexEditorMatches = Readonly<{
+  hits: readonly CodexEditorHit[]
+  scanned: number
+  skipped: number
+  truncated: boolean
+}>
 export interface CodexEditorFile {
   ok: boolean
   path: string
@@ -60,6 +82,8 @@ export interface CodexWorkspaceChangeFile {
 }
 export interface CodexWorkspaceChanges {
   ok: boolean
+  /** Missing on older or incomplete read-only snapshots. */
+  revision?: string
   base: { branch: string; sha: string }
   head: { branch: string | null; sha: string; ahead: number }
   files: CodexWorkspaceChangeFile[]
@@ -74,6 +98,8 @@ export interface CodexWorkspaceChanges {
 }
 export interface CodexPublishWorkspacePlan {
   status: "ready_to_publish" | "github_auth_required" | "no_changes" | "manual_pr" | string
+  revision?: string
+  approval?: string
   base?: string
   branch?: string
   repository?: string
@@ -145,6 +171,7 @@ export interface CodexCompanyAssociationState {
 }
 export interface CodexRun {
   id: string
+  clientRequestId?: string
   projectId: string
   mode: string
   status: string

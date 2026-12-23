@@ -20,11 +20,12 @@
  *   POST /cron
  *
  * chat → runner wrapping executeAgentRunnerTurn (no reemplaza /api/ai/generate).
- * code → adaptador de eventos (no reemplaza el loop Codex ni la oficina 3D).
+ * code → requiere un proyecto en la ruta propia de Coding.
  */
 
 const { createGateway } = require('../services/agent-gateway');
 const { createGatewayRouter } = require('../services/agent-gateway/http');
+const { readAutomaticMemory, documentMemoryOptions } = require('../services/memory/automatic');
 
 function tryRequire(id) {
   try {
@@ -52,6 +53,7 @@ function liveMemory() {
   const searchMod = tryRequire('../services/agent-runner/memory/search');
   const persistMod = tryRequire('../services/memory-search-persist');
   return {
+    canUseAutomatically: userId => readAutomaticMemory(tryRequire('../config/database'), userId),
     async search(q, userId) {
       if (persistMod && typeof persistMod.searchUserEpisodes === 'function' && userId) {
         try {
@@ -85,8 +87,11 @@ function liveMemory() {
         try { return persistMod.persistEpisode({ userId: ep.userId, chatId: ep.chatId || ep.sessionId || ep.sessionKey, text: ep.text }); } catch (_) {}
       }
       if (f8 && typeof f8.persistEpisode === 'function') {
+        const policy = ep.runId ? await documentMemoryOptions(tryRequire('../config/database'), ep) : {};
         return f8.persistEpisode({
           userId: ep.userId,
+          store: policy.memoryStore,
+          persist: policy.persistMemory,
           chatId: ep.sessionId || ep.sessionKey,
           instruction: ep.text || ep.instruction || '',
           summary: ep.text || '',
@@ -183,47 +188,30 @@ async function chatRunner(args) {
   const runner = tryRequire('../services/agent-runner');
   const execute = runner && runner.executeAgentRunnerTurn;
   if (typeof execute !== 'function') {
-    return { ok: true, text: 'Gateway chat: turno registrado (sin AgentRunner).', stub: true, surface: 'chat' };
+    return { ok: false, code: 'adapter_unavailable', surface: 'chat' };
   }
+  const policy = await documentMemoryOptions(tryRequire('../config/database'), args);
   const result = await execute({
+    ...policy,
     instruction: args.message,
     userId: args.userId,
     chatId: args.sessionId || args.sessionKey,
     model: resolveDeepSeekModel(args.model),
     onEvent: args.onEvent,
+    signal: args.signal,
   });
   return {
     ok: Boolean(result && result.ok),
-    text: (result && (result.summary || result.finalText)) || 'Listo.',
+    text: result?.text || result?.summary || result?.finalText || '',
     surface: 'chat',
     ...result,
   };
 }
 
-/**
- * code adapter: does NOT run the Codex plan/build loop.
- * Registers the session, recalls shared memory, emits lifecycle.
- * The live /code path stays POST /api/codex/projects/:id/runs.
- */
-async function codeAdapter(args) {
-  const f8 = tryRequire('../services/agent-runner/memory');
-  let memories = [];
-  if (f8 && typeof f8.recallForTurn === 'function') {
-    memories = await f8.recallForTurn({
-      userId: args.userId,
-      chatId: args.sessionId || args.sessionKey,
-      query: args.message,
-    }).catch(() => []);
-  }
-  if (typeof args.onEvent === 'function') {
-    args.onEvent({ type: 'tool', name: 'memory.recallForTurn', ok: true, count: memories.length });
-  }
-  return {
-    ok: true,
-    text: 'Sesión code registrada en el Gateway (loop Codex intacto).',
-    surface: 'code',
-    memories,
-  };
+// Coding needs project ownership, an explicit plan and the isolated
+// workspace runner. The generic endpoint cannot perform or certify it.
+async function codeAdapter() {
+  return { ok: false, code: 'coding_project_required', surface: 'code' };
 }
 
 function createLiveGateway(opts = {}) {

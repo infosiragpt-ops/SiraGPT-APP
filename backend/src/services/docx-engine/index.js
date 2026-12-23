@@ -87,18 +87,14 @@ function buildUserSummary({ modelSummary, changes, verification, filename }) {
   // Ground truth from the engine's change log (not the model's claim).
   const described = (changes || []).map(describeChangeForUser).filter(Boolean);
   if (described.length) {
-    lines.push('', '**Cambios aplicados en el documento:**');
+    lines.push('', '**Cambios aplicados en el documento**');
     for (const d of described.slice(0, 20)) lines.push(`- ${d}`);
-    if (described.length > 20) lines.push(`- … y ${described.length - 20} cambio(s) más.`);
+    const more = described.length - 20;
+    if (more > 0) lines.push('- Y ' + (more === 1 ? 'un cambio más.' : more + ' cambios más.'));
   }
   const r = verification?.report || {};
-  const facts = [];
-  if (r.pagesAfter) {
-    if (r.pagesBefore && r.pagesBefore !== r.pagesAfter) facts.push(`${r.pagesBefore} → ${r.pagesAfter} páginas`);
-    else if (r.pagesBefore) facts.push(`${r.pagesAfter} página(s), igual que el original`);
-    else facts.push(`${r.pagesAfter} página(s)`);
-  }
-  if (facts.length) lines.push('', `Verificado: ${facts.join('; ')}.`);
+  const pages = require('./page-summary').pageSummary(r);
+  if (pages) lines.push('', pages);
   // Edición milimétrica: say whether a vision model reviewed the rendered pages.
   if (r.visual && r.visual.unavailable !== true) {
     if (r.visual.visionOk === true) lines.push('', 'Revisión visual: un modelo de visión comparó el antes y el después y confirmó el cambio.');

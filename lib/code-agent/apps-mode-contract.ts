@@ -26,7 +26,7 @@ export const APPS_STREAM_CONTRACT_PATHS = [
   "SIRA.md",
 ] as const
 
-export function buildAppsModePrompt(userText: string): string {
+export function buildAppsModePrompt(userText: string, context: readonly string[] = []): string {
   return [
     APPS_MODE_MARKER,
     "OBJETIVO: entregar software ejecutable y verificado a nivel de producto serio (calidad Claude Code / Cursor / Codex / ChatGPT Apps), no un mock visual ni un esqueleto vacío.",
@@ -90,6 +90,9 @@ export function buildAppsModePrompt(userText: string): string {
     "- Escribe archivos completos (no stubs). Prefiere MVP vertical usable sobre features a medias.",
     "- Prioriza profundidad: mejor 3 módulos reales cableados que 10 pantallas vacías.",
     "",
+    // Keep the request last. Stack detection and title generation use it
+    // independently of the app instructions and the attached reference files.
+    ...context.flatMap(block => block ? [block, ""] : []),
     "SOLICITUD DEL USUARIO:",
     userText.trim(),
   ].join("\n")

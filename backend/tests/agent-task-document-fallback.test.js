@@ -14,6 +14,38 @@ function rememberEnv(keys) {
   };
 }
 
+// This file exercises local task snapshots with synthetic persistence.
+// Deferred Prisma mirroring otherwise runs after a test has restored its mocks.
+const restorePersistence = rememberEnv(['AGENT_TASK_PRISMA_SYNC', 'AGENT_ARTIFACT_DIR']);
+const artifactDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sira-attachment-artifacts-'));
+const restoreFields = [];
+test.before(() => {
+  process.env.AGENT_TASK_PRISMA_SYNC = '0';
+  process.env.AGENT_ARTIFACT_DIR = artifactDir;
+  // No persisted index in these fixtures. Exercise the extracted-text path
+  // without secondary Prisma calls or access to a configured database.
+  const prisma = require('../src/config/database');
+  for (const [delegate, key, value] of [
+    [prisma.documentAnalysis, 'findUnique', undefined],
+    [prisma.documentAnalysis, 'upsert', undefined],
+    [prisma.documentAnalysis, 'findFirst', async () => null],
+    [prisma.file, 'findFirst', async ({ where } = {}) => {
+      if (!where?.userId || !where?.id) return null;
+      const files = await prisma.file.findMany({ where });
+      return files.find(row => row.userId === where.userId && row.id === where.id) || null;
+    }],
+  ]) {
+    const original = delegate[key];
+    restoreFields.push(() => { delegate[key] = original; });
+    delegate[key] = value;
+  }
+});
+test.after(() => {
+  for (const restore of restoreFields) restore();
+  restorePersistence();
+  fs.rmSync(artifactDir, { recursive: true, force: true });
+});
+
 function clearAgentModules() {
   for (const modulePath of [
     '../src/services/agents/agent-task-runner',
@@ -1032,8 +1064,13 @@ test('runAgentTaskJob: simple uploaded document summary bypasses ReAct and compl
     assert.equal(snapshot.streamState.stoppedReason, 'attachment_chat_fast_path');
     assert.equal(reactInvoked, false);
     assert.equal(contractInvoked, false);
-    assert.match(snapshot.streamState.finalText, /Análisis del documento adjunto/);
-    assert.match(snapshot.streamState.finalText, /salud mental universitaria/);
+    const paragraphs = snapshot.streamState.finalText.trim().split(/\n\s*\n/);
+    assert.equal(paragraphs.length, 2, 'honor the two requested paragraphs without an extra heading');
+    assert.doesNotMatch(snapshot.streamState.finalText, /Análisis del documento adjunto|^#/m);
+    assert.match(paragraphs[0], /salud mental universitaria/);
+    assert.match(paragraphs[0], /dificultades de concentracion/);
+    assert.match(paragraphs[1], /intervenciones psicoeducativas/);
+    assert.match(paragraphs[1], /regulacion del tiempo de pantalla/);
   } finally {
     prisma.file.findMany = originalFindMany;
     persistence.upsertAgentTask = originalUpsert;
@@ -1291,36 +1328,67 @@ test('runAgentTaskJob: uploaded document recovers when model runtime completes w
 
   persistence.upsertAgentTask = async () => null;
   persistence.appendAgentTaskEvent = async () => null;
-  persistence.persistGeneratedArtifact = async () => null;
+  const deliveries = [];
+  persistence.persistGeneratedArtifact = async ({ artifact }) => { deliveries.push(artifact); };
   taskContractResolver.resolveTaskContract = async ({ fallback }) => ({ contract: fallback(), source: 'test-fallback' });
-  reactAgent.run = async () => ({ finalAnswer: '', steps: [], stoppedReason: 'model_error: upstream returned empty' });
+  const prompts = [];
+  reactAgent.run = async (_client, args) => {
+    prompts.push(args.extraSystem);
+    return { finalAnswer: '', steps: [], stoppedReason: 'model_error: upstream returned empty' };
+  };
 
   try {
     const { runAgentTaskJob } = require('../src/services/agents/agent-task-runner');
     const taskStore = require('../src/services/agents/task-store');
-    const result = await runAgentTaskJob({
-      taskId: 'task-doc-empty-final-1',
-      traceId: 'trace-doc-empty-final-1',
-      user: { id: 'user-doc-empty-1', email: 'empty@example.com' },
-      goal: 'Revisa esta prediccion y dime resumen, riesgos y recomendacion profesional.',
-      displayGoal: 'Revisa esta prediccion y dime resumen, riesgos y recomendacion profesional.',
-      files: ['file-doc-empty-1'],
-      fileMetadata: [{ id: 'file-doc-empty-1', name: 'prediccion.txt', mimeType: 'text/plain' }],
-      model: 'gpt-4o',
-      maxSteps: 4,
-      maxRuntimeMs: 60_000,
-    });
+    // The second turn has a stale recent-file hint with only a plain-text
+    // upload. There is no editable base. Extraction must run on fallthrough.
+    for (const [taskId, goal, preferRecentArtifact, word = false] of [
+      ['task-doc-empty-final-1', 'Revisa esta prediccion y dime resumen, riesgos y recomendacion profesional.', false],
+      ['task-doc-stale-hint', 'Dime los riesgos y la recomendacion profesional de esta prediccion.', true],
+      ['task-doc-report', 'Revisa esta prediccion y entregame los riesgos y recomendaciones en un Word.', false, true],
+    ]) {
+      deliveries.length = 0;
+      prompts.length = 0;
+      const result = await runAgentTaskJob({
+        taskId, preferRecentArtifact,
+        traceId: 'trace-doc-empty-final-1',
+        user: { id: 'user-doc-empty-1', email: 'empty@example.com' },
+        goal,
+        displayGoal: goal,
+        files: ['file-doc-empty-1'],
+        fileMetadata: [{ id: 'file-doc-empty-1', name: 'prediccion.txt', mimeType: 'text/plain' }],
+        model: 'gpt-4o',
+        maxSteps: 4,
+        maxRuntimeMs: 60_000,
+      });
 
-    const snapshot = taskStore.getTaskSnapshotForUser('task-doc-empty-final-1', 'user-doc-empty-1');
-    assert.equal(result.status, 'completed');
-    assert.equal(snapshot.status, 'completed');
-    assert.equal(snapshot.streamState.done, true);
-    assert.equal(snapshot.streamState.error, undefined);
-    assert.equal(snapshot.streamState.stoppedReason, 'attachment_empty_response_recovery');
-    assert.ok(snapshot.streamState.steps.length >= 1, 'empty response recovery should emit at least one visible step');
-    assert.match(snapshot.streamState.finalText, /Análisis del documento adjunto/);
-    assert.match(snapshot.streamState.finalText, /ventas del proximo trimestre subiran 18/);
-    assert.match(snapshot.streamState.finalText, /Siguiente paso recomendado/);
+      const snapshot = taskStore.getTaskSnapshotForUser(taskId, 'user-doc-empty-1');
+      assert.equal(result.status, 'completed');
+      assert.equal(snapshot.status, 'completed');
+      assert.equal(snapshot.streamState.done, true);
+      assert.equal(snapshot.streamState.error, undefined);
+      assert.equal(snapshot.streamState.stoppedReason, 'attachment_empty_response_recovery');
+      assert.ok(snapshot.streamState.steps.length >= 1, 'empty response recovery should emit at least one visible step');
+      assert.equal(result.artifacts, Number(word), goal);
+      assert.equal(deliveries.length, Number(word), goal);
+      assert.equal(snapshot.documentPolicy.autoGenerate, word);
+      if (word) {
+        const [report] = deliveries;
+        assert.equal(report.format, 'docx');
+        assert.equal(path.dirname(report.path), artifactDir);
+        const zip = new (require('pizzip'))(fs.readFileSync(report.path));
+        const body = zip.file('word/document.xml').asText().replace(/<[^>]+>/g, '');
+        assert.match(body, /ventas del proximo trimestre subiran 18/);
+        assert.match(body, /costos publicitarios/);
+      } else {
+        assert.match(snapshot.streamState.finalText, /Análisis del documento adjunto/);
+        assert.match(snapshot.streamState.finalText, /ventas del proximo trimestre subiran 18/);
+        assert.match(snapshot.streamState.finalText, /Siguiente paso recomendado/);
+      }
+      assert.ok(prompts.length, 'mock model must actually run');
+      assert.match(prompts[0], /ventas del proximo trimestre subiran 18/);
+      if (!preferRecentArtifact) assert.doesNotMatch(JSON.stringify(snapshot.streamState.steps), /Editando documento original/);
+    }
   } finally {
     prisma.file.findMany = originalFindMany;
     persistence.upsertAgentTask = originalUpsert;

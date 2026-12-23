@@ -4,8 +4,15 @@ import type { ComputerBrowserState } from "@/lib/computer-navigate-client"
 const { action, read, navigate, notify, focus } = vi.hoisted(() => ({ action: vi.fn(), read: vi.fn(), navigate: vi.fn(), notify: vi.fn(), focus: vi.fn() }))
 vi.mock("@/lib/computer-navigate-client", () => ({ actComputerBrowser: action, readComputerBrowser: read, postComputerNavigate: navigate }))
 vi.mock("sonner", () => ({ toast: { error: notify } }))
-vi.mock("@/lib/authenticated-fetch", () => ({ authenticatedFetch: focus }))
-vi.mock("next-intl", () => { const t = (key: string) => key; return { useTranslations: () => t } })
+const auth = vi.hoisted(() => ({ controller: new AbortController() }))
+vi.mock("@/lib/authenticated-fetch", () => ({ authenticatedFetch: focus, authSessionSignal: () => auth.controller.signal }))
+vi.mock("next-intl", async () => {
+  const { reader } = (await import("@/messages/es.json")).default
+  const t = (key: string) => key === "checkBrowser" || key === "checkAction" || key === "checkFailed" ||
+    key === "interactiveNewTab" || key === "interactiveTabLimit" ||
+    key === "returnToReader" || key === "readerTabFailed" || key === "returnToSources" || key === "sourceTabFailed" ? reader[key] : key
+  return { useTranslations: () => t }
+})
 vi.mock("@/lib/code-workspace-context", () => ({ CODE_PREVIEW_STATE_EVENT: "preview-test", CODE_ACTIVE_DEPARTMENT_SELECTION_EVENT: "department-test", getActiveDepartmentSelection: () => null }))
 import { AgentComputerShell } from "@/components/code/agent-computer-shell"
 const browser: ComputerBrowserState = { tabs: [{ id: "a", title: "A", url: "https://example.com/a" }, { id: "b", title: "B", url: "https://example.com/b" }], activeTabId: "a", canGoBack: false, canGoForward: false, presentation: "embedded", viewport: { width: 800, height: 600 } }
@@ -21,7 +28,7 @@ async function openBrowserMenu() {
 }
 async function openDesktopApp(name: "Archivos" | "Terminal" | "Escritorio") {
   await openBrowserMenu()
-  fireEvent.click(screen.getByRole("menuitem", { name, exact: true }))
+  fireEvent.click(screen.getByRole("menuitem", { name }))
   await flush()
 }
 function annotationSurface() {
@@ -44,6 +51,387 @@ function deferred<T>() { let resolve!: (value: T) => void; const promise = new P
 beforeEach(() => { vi.stubGlobal("PointerEvent", TestPointerEvent); vi.useFakeTimers(); action.mockReset().mockResolvedValue(browser); read.mockReset().mockResolvedValue(browser); navigate.mockReset().mockResolvedValue("https://example.com/final"); notify.mockReset(); focus.mockReset().mockResolvedValue({ ok: true, json: async () => ({ ok: true }) }) })
 afterEach(async () => { cleanup(); await flush(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 describe("browser session lifecycle", () => {
+  const citation = { ...props, sourceVisit: true, allowFind: true, navigateUrl: "https://example.com/final" }
+  const freshTab = { id: "new", title: "", url: "about:blank" }
+  const created = { ...browser, activeTabId: freshTab.id, tabs: [...browser.tabs, freshTab] }
+  const fromReader = { ...props, allowFind: true, onReturnToReader: () => {} }
+  const checkButton = () => screen.getByRole("button", { name: "Comprobar estado" })
+  it.each<[string, string, ComputerBrowserState]>([
+    ["Nueva pestaña", "browser_tab_create", created],
+    ["Cerrar pestaña B", "browser_tab_close", { ...browser, tabs: browser.tabs.slice(0, 1) }],
+    ["B", "browser_tab_select", { ...browser, activeTabId: "b" }],
+    ["Atrás", "browser_back", { ...browser, tabs: [{ ...browser.tabs[0], url: "https://example.com/previous" }] }],
+    ["Adelante", "browser_forward", { ...browser, tabs: [{ ...browser.tabs[0], url: "https://example.com/next" }] }],
+    ["Recargar página", "browser_reload", browser],
+  ])("reads the current inventory after losing the receipt for %s, even after a poll", async (button, type, result) => {
+    let state: ComputerBrowserState = { ...browser, canGoBack: true, canGoForward: true }
+    let effects = 0
+    action.mockImplementation(async (_chat, _session, command) => {
+      if (command.type !== type) return state
+      effects++
+      state = result
+      throw Error("lost receipt")
+    })
+    read.mockImplementation(async () => state)
+    render(<AgentComputerShell {...props}><div /></AgentComputerShell>)
+    await flush()
+    fireEvent.click(screen.getByRole(type === "browser_tab_select" ? "tab" : "button", { name: button }))
+    await flush()
+    expect(effects).toBe(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000) })
+    expect(screen.getAllByRole("tab")).toHaveLength(result.tabs.length)
+    const tab = result.tabs.find(item => item.id === result.activeTabId)!
+    expect(screen.getByRole("textbox")).toHaveValue(tab.url === "about:blank" ? "" : tab.url)
+    expect(screen.queryByRole("button", { name: "Reintentar" })).toBeNull()
+    fireEvent.click(checkButton())
+    await flush()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(read.mock.calls.every(([chat, session]) => chat === "qa" && session === "owned")).toBe(true)
+    expect(screen.queryByRole("alert")).toBeNull()
+    expect(effects).toBe(1)
+    expect(action.mock.calls.map(call => call[2].type)).toEqual(["browser_present", type])
+    expect(navigate).not.toHaveBeenCalled()
+  })
+  it("ignores an inventory check that finishes after a new explicit tab selection", async () => {
+    const pending = deferred<ComputerBrowserState>()
+    render(<AgentComputerShell {...props}><div /></AgentComputerShell>)
+    await flush()
+    action.mockRejectedValueOnce(Error("lost"))
+    fireEvent.click(screen.getByRole("button", { name: "Nueva pestaña" }))
+    await flush()
+    read.mockReturnValueOnce(pending.promise)
+    fireEvent.click(checkButton())
+    await flush()
+    const signal = read.mock.calls[0][2] as AbortSignal
+    action.mockResolvedValueOnce({ ...browser, activeTabId: "b" })
+    fireEvent.click(screen.getByRole("tab", { name: "B" }))
+    await flush()
+    expect(signal.aborted).toBe(true)
+    await act(async () => pending.resolve(created))
+    expect(screen.getByRole("textbox")).toHaveValue(browser.tabs[1].url)
+    expect(screen.getAllByRole("tab")).toHaveLength(2)
+    expect(screen.queryByRole("alert")).toBeNull()
+    expect(action.mock.calls.map(call => call[2].type)).toEqual(["browser_present", "browser_tab_create", "browser_tab_select"])
+  })
+  it("keeps a rejected tab action separate from failed checks and a new explicit request", async () => {
+    render(<AgentComputerShell {...props}><div /></AgentComputerShell>)
+    await flush()
+    const create = screen.getByRole("button", { name: "Nueva pestaña" })
+    action.mockRejectedValueOnce(Object.assign(Error("rejected"), { status: 400 }))
+    fireEvent.click(create)
+    await flush()
+    read.mockRejectedValueOnce(Error("private detail"))
+    fireEvent.click(checkButton())
+    await flush()
+    expect(screen.getByRole("alert")).toHaveTextContent("No pude consultar las pestañas")
+    expect(document.body.textContent).not.toContain("private detail")
+    expect(screen.queryByRole("button", { name: "Reintentar" })).toBeNull()
+    fireEvent.click(checkButton())
+    await flush()
+    expect(action).toHaveBeenCalledTimes(2)
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(screen.getAllByRole("tab")).toHaveLength(2)
+    expect(screen.queryByRole("alert")).toBeNull()
+    action.mockResolvedValueOnce(created)
+    fireEvent.click(create)
+    await flush()
+    expect(action).toHaveBeenCalledTimes(3)
+    expect(screen.getAllByRole("tab")).toHaveLength(3)
+  })
+  it.each(["chat", "session", "logout", "close"])("abandons the original check on %s without sending another action", async transition => {
+    const pending = deferred<ComputerBrowserState>()
+    const view = render(<AgentComputerShell {...props}><div /></AgentComputerShell>)
+    await flush()
+    action.mockRejectedValueOnce(Error("lost"))
+    fireEvent.click(screen.getByRole("button", { name: "Nueva pestaña" }))
+    await flush()
+    read.mockReturnValueOnce(pending.promise)
+    const check = checkButton()
+    fireEvent.click(check)
+    fireEvent.click(check)
+    await flush()
+    expect(check).toBeDisabled()
+    await act(async () => { await vi.advanceTimersByTimeAsync(4100) })
+    expect(read).toHaveBeenCalledTimes(1)
+    const signal = read.mock.calls[0][2] as AbortSignal
+    if (transition === "close") view.unmount()
+    if (transition === "logout") act(() => {
+      auth.controller.abort()
+      auth.controller = new AbortController()
+    })
+    if (transition === "chat") view.rerender(<AgentComputerShell {...props} conversationId="other"><div /></AgentComputerShell>)
+    if (transition === "session") view.rerender(<AgentComputerShell {...props} browserSessionId="other"><div /></AgentComputerShell>)
+    expect(signal.aborted).toBe(true)
+    await act(async () => pending.resolve(created))
+    await flush()
+    if (transition === "logout" || transition === "close") await act(async () => { await vi.advanceTimersByTimeAsync(4100) })
+    expect(screen.queryAllByRole("tab")).toHaveLength(transition === "close" ? 0 : 2)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(action.mock.calls.filter(call => call[2].type === "browser_tab_create")).toHaveLength(1)
+    expect(navigate).not.toHaveBeenCalled()
+  })
+  it.each(["", browser.tabs[0].url, browser.tabs[1].url])("preserves all tabs without a navigation POST on reader handoff to %s", async navigateUrl => {
+    const close = vi.fn(), back = vi.fn()
+    action.mockResolvedValueOnce({ ...browser, canCreateTab: false }).mockResolvedValueOnce({ ...browser, activeTabId: "b" })
+    render(<AgentComputerShell {...fromReader} onClose={close} onReturnToReader={back} navigateUrl={navigateUrl}><div /></AgentComputerShell>)
+    await flush()
+    const select = navigateUrl === browser.tabs[1].url
+    expect(action.mock.calls.map(call => call[2].type)).toEqual(select ? ["browser_present", "browser_tab_select"] : ["browser_present"])
+    if (select) expect(action).toHaveBeenLastCalledWith("qa", "owned", { type: "browser_tab_select", tabId: "b" })
+    expect(screen.getByTestId("integrated-browser-url")).toHaveValue(browser.tabs[select ? 1 : 0].url)
+    expect(screen.getByRole("button", { name: "Cerrar navegador" })).toBeVisible()
+    await openBrowserMenu()
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    const item = screen.getByRole("menuitem", { name: "Volver al lector" })
+    expect(item).toHaveFocus()
+    fireEvent.keyDown(item, { key: "Enter" })
+    await flush()
+    expect(back).toHaveBeenCalledTimes(1)
+    expect(close).not.toHaveBeenCalled()
+    expect(navigate).not.toHaveBeenCalled()
+  })
+  it.each(["global", "source", "handoff"])("omits the reader return in the %s browser", async mode => {
+    const visit = mode === "source" ? { ...citation, navigateUrl: "" } :
+      mode === "handoff" ? { ...fromReader, allowFind: false, autoNavigate: false } : { ...props, allowFind: true }
+    render(<AgentComputerShell {...visit} onClose={vi.fn()}><div /></AgentComputerShell>)
+    await flush()
+    await openBrowserMenu()
+    expect(screen.getByRole("menu")).toBeVisible()
+    expect(screen.queryByRole("menuitem", { name: "Volver al lector" })).toBeNull()
+    expect(navigate).not.toHaveBeenCalled()
+  })
+  it.each(["source", "reader"])("confirms the final redirect in the %s tab, including its query and fragment", async kind => {
+    const final = "https://example.com/report?part=1#method"
+    action.mockResolvedValueOnce(browser).mockResolvedValueOnce(created)
+    navigate.mockResolvedValueOnce(final)
+    read.mockResolvedValue({ ...created, tabs: [...browser.tabs, { ...freshTab, url: final }] })
+    const visit = kind === "source" ? citation : { ...fromReader, navigateUrl: citation.navigateUrl }
+    render(<AgentComputerShell {...visit}><div /></AgentComputerShell>)
+    await flush()
+    expect(navigate).toHaveBeenCalledExactlyOnceWith("qa", citation.navigateUrl, "new", "owned")
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(screen.getByTestId("integrated-browser-url")).toHaveValue(final)
+    expect(screen.queryByTestId("browser-error")).toBeNull()
+  })
+  it.each(["address", "tab", "query", "fragment"])("shows the real inventory and checks a changed %s without replaying the visit", async change => {
+    const final = "https://example.com/report?part=1#method"
+    const observed = change === "address" ? browser.tabs[1].url : change === "query"
+      ? final.replace("part=1", "part=2") : change === "fragment" ? final.replace("method", "results") : final
+    const inventory = { ...created, activeTabId: change === "tab" ? "b" : "new",
+      tabs: [...browser.tabs, { ...freshTab, url: observed }] }
+    const fromSource = change === "tab" || change === "address"
+    const visit = fromSource ? citation : { ...fromReader, navigateUrl: citation.navigateUrl }
+    action.mockResolvedValueOnce(browser).mockResolvedValueOnce(created)
+    navigate.mockResolvedValueOnce(final)
+    read.mockResolvedValue(inventory)
+    render(<AgentComputerShell {...visit}><div /></AgentComputerShell>)
+    await flush()
+    expect(screen.getByTestId("integrated-browser-url")).toHaveValue(change === "tab" ? browser.tabs[1].url : observed)
+    expect(screen.getByRole("alert")).toHaveTextContent(fromSource ? "pestaña de la fuente" : "pestaña del lector")
+    expect(screen.getByRole("alert").textContent).not.toContain("example.com")
+    expect(screen.queryByRole("button", { name: "Reintentar" })).toBeNull()
+    expect(read).toHaveBeenCalledTimes(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000) })
+    expect(checkButton()).toBeEnabled()
+    fireEvent.click(checkButton())
+    await flush()
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(screen.queryByTestId("browser-error")).toBeNull()
+    expect(action.mock.calls.map(c => c[2].type)).toEqual(["browser_present", "browser_tab_create"])
+    expect(navigate).toHaveBeenCalledExactlyOnceWith("qa", citation.navigateUrl, "new", "owned")
+  })
+  it.each(["confirmed", "changed", "failed", "cancelled", "untouched"])("keeps newer input separate from a delayed %s address check", async kind => {
+    const pending = deferred<ComputerBrowserState>()
+    const actual = citation.navigateUrl
+    const observed = kind === "changed" || kind === "untouched" ? "https://example.com/different" : actual
+    read.mockImplementationOnce(async () => {
+      const inventory = await pending.promise
+      if (kind === "failed") throw Error("private detail")
+      return inventory
+    })
+    render(<AgentComputerShell {...props}><div /></AgentComputerShell>)
+    await flush()
+    const field = screen.getByTestId("integrated-browser-url")
+    const form = screen.getByTestId("integrated-browser-bar")
+    fireEvent.change(field, { target: { value: "https://example.com/start" } })
+    fireEvent.submit(form)
+    await flush()
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(field).not.toHaveAttribute("readonly")
+    const next = "https://example.com/next?q=solar"
+    if (kind !== "untouched") fireEvent.change(field, { target: { value: next } })
+    fireEvent.submit(form)
+    if (kind === "cancelled") fireEvent.keyDown(field, { key: "Escape" })
+    const inventory = { ...browser, tabs: [{ ...browser.tabs[0], url: observed }, browser.tabs[1]] }
+    await act(async () => pending.resolve(inventory))
+    await flush()
+    const unchanged = kind === "cancelled" || kind === "untouched"
+    expect(field).toHaveValue(unchanged ? observed : next)
+    if (kind === "changed" || kind === "untouched") {
+      expect(screen.getByRole("alert")).toHaveTextContent("No pude confirmar")
+      read.mockResolvedValueOnce(inventory)
+      fireEvent.click(checkButton())
+      await flush()
+      expect(screen.queryByRole("alert")).toBeNull()
+      expect(field).toHaveValue(unchanged ? observed : next)
+      expect(read).toHaveBeenCalledTimes(2)
+    } else if (kind === "failed") {
+      expect(screen.getByRole("alert")).toHaveTextContent("No se pudo abrir")
+      expect(document.body.textContent).not.toContain("private detail")
+    } else expect(screen.queryByRole("alert")).toBeNull()
+    expect(navigate).toHaveBeenCalledExactlyOnceWith("qa", "https://example.com/start", "a", "owned")
+  })
+  it.each(["conversation", "session", "close"])("ignores the late result of a visit after %s replacement", async change => {
+    const pending = deferred<ComputerBrowserState>()
+    const visit = { ...props, navigateUrl: citation.navigateUrl }
+    read.mockReturnValueOnce(pending.promise)
+    const view = render(<AgentComputerShell {...visit}><div /></AgentComputerShell>)
+    await flush()
+    expect(read).toHaveBeenCalledTimes(1)
+    if (change === "close") view.unmount()
+    else view.rerender(<AgentComputerShell {...props}
+      conversationId={change === "conversation" ? "another" : props.conversationId}
+      browserSessionId={change === "session" ? "new-session" : props.browserSessionId}><div /></AgentComputerShell>)
+    await flush()
+    await act(async () => pending.resolve({ ...browser, tabs: [{ ...browser.tabs[0], url: "https://example.org/stale" }] }))
+    await flush()
+    expect(navigate).toHaveBeenCalledTimes(1)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole("alert")).toBeNull()
+    if (change !== "close") expect(screen.getByTestId("integrated-browser-url")).toHaveValue(browser.tabs[0].url)
+  })
+  it("opens a new reader target in a confirmed fresh tab once, even on parent updates", async () => {
+    const url = "https://www.google.com/search?q=mapas%20solares"
+    action.mockResolvedValueOnce(browser).mockResolvedValueOnce(created)
+    navigate.mockResolvedValueOnce(url)
+    read.mockResolvedValue({ ...created, tabs: [...browser.tabs, { ...freshTab, url }] })
+    const view = render(<AgentComputerShell {...fromReader} navigateUrl={url}><div /></AgentComputerShell>)
+    await flush()
+    view.rerender(<AgentComputerShell {...fromReader} navigateUrl={url} onReturnToReader={vi.fn()}><div /></AgentComputerShell>)
+    await flush()
+    expect(action.mock.calls.map(call => call[2].type)).toEqual(["browser_present", "browser_tab_create"])
+    expect(navigate).toHaveBeenCalledExactlyOnceWith("qa", url, "new", "owned")
+    expect(screen.getByTestId("integrated-browser-url")).toHaveValue(url)
+    expect(screen.queryByTestId("browser-error")).toBeNull()
+  })
+  it.each(["full", "old", "late"])("never overwrites the active tab on %s reader tab confirmation", async kind => {
+    const pending = deferred<ComputerBrowserState>()
+    action.mockResolvedValueOnce({ ...browser, canCreateTab: kind !== "full" }).mockReturnValueOnce(pending.promise)
+    const view = render(<AgentComputerShell {...fromReader} navigateUrl={citation.navigateUrl}><div /></AgentComputerShell>)
+    await flush()
+    if (kind === "late") view.unmount()
+    await act(async () => pending.resolve(kind === "late" ? created : browser))
+    await flush()
+    const commands = ["browser_present"]
+    if (kind !== "full") commands.push("browser_tab_create")
+    if (kind === "late") commands.push("browser_restore")
+    expect(action.mock.calls.map(call => call[2].type)).toEqual(commands)
+    expect(navigate).not.toHaveBeenCalled()
+    if (kind !== "late") expect(screen.getByRole("alert")).toHaveTextContent(kind === "full" ? /límite de pestañas/ : /confirmar la pestaña del lector/)
+  })
+  it.each(["capacity", "lost"])("retains the %s citation warning through background sizing until explicit input", async kind => {
+    vi.stubGlobal("ResizeObserver", class { constructor(_callback: () => void) {} observe() {} disconnect() {} })
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ width: 390, height: 600, x: 0, y: 0, top: 0, left: 0, right: 390, bottom: 600, toJSON() {} })
+    const initial = { ...browser, canCreateTab: kind !== "capacity" }
+    const sized = { ...initial, viewport: { width: 390, height: 600 } }
+    action.mockImplementation(async (_chat, _session, command) => {
+      if (command.type === "browser_tab_create") throw new Error("fixture")
+      return command.type === "browser_present" ? initial : sized
+    })
+    read.mockResolvedValue(sized)
+    render(<AgentComputerShell {...citation}><div /></AgentComputerShell>)
+    await flush()
+    const warning = screen.getByRole("alert").textContent
+    expect(warning).toMatch(kind === "capacity" ? /límite de pestañas/ : /confirmar la pestaña/)
+    await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+    expect(action.mock.calls.at(-1)?.[2]).toEqual({ type: "browser_resize", width: 390, height: 600 })
+    expect(screen.queryByRole("alert")?.textContent).toBe(warning)
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000) })
+    expect(screen.queryByRole("alert")?.textContent).toBe(warning)
+    expect(screen.queryByRole("button", { name: "Reintentar" })).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Recargar página" }))
+    await flush()
+    expect(screen.queryByRole("alert")).toBeNull()
+    expect(action.mock.calls.filter(call => call[2].type === "browser_tab_create")).toHaveLength(kind === "capacity" ? 0 : 1)
+    expect(navigate).not.toHaveBeenCalled()
+  })
+  it("opens a citation in one confirmed new tab and gives keyboard focus to return", async () => {
+    action.mockResolvedValueOnce(browser).mockResolvedValueOnce(created)
+    read.mockResolvedValue({ ...created, tabs: [...browser.tabs, { ...freshTab, url: citation.navigateUrl }] })
+    const close = vi.fn()
+    const view = render(<AgentComputerShell {...citation} onClose={close}><div /></AgentComputerShell>)
+    await flush()
+    view.rerender(<AgentComputerShell {...citation} onClose={close}><div /></AgentComputerShell>)
+    await flush()
+    expect(action.mock.calls.map(call => call[2].type)).toEqual(["browser_present", "browser_tab_create"])
+    expect(navigate).toHaveBeenCalledTimes(1)
+    expect(navigate).toHaveBeenCalledWith("qa", citation.navigateUrl, "new", "owned")
+    const back = screen.getByRole("button", { name: "Volver a Fuentes" })
+    expect(back).toHaveFocus()
+    fireEvent.keyDown(back, { key: "Escape" })
+    expect(close).toHaveBeenCalledTimes(1)
+  })
+  it.each([0, 1])("reuses a matching tab %i without replaying navigation even at capacity", async index => {
+    const chosen = browser.tabs[index]
+    action.mockResolvedValueOnce({ ...browser, canCreateTab: false }).mockResolvedValueOnce({ ...browser, activeTabId: chosen.id })
+    render(<AgentComputerShell {...citation} navigateUrl={chosen.url}><div /></AgentComputerShell>)
+    await flush()
+    expect(action).toHaveBeenCalledTimes(index + 1)
+    if (index) expect(action).toHaveBeenLastCalledWith("qa", "owned", { type: "browser_tab_select", tabId: chosen.id })
+    expect(navigate).not.toHaveBeenCalled()
+    expect(screen.queryByRole("alert")).toBeNull()
+  })
+  it.each(["capacity", "lost", "old", "occupied"])("does not navigate an unconfirmed citation tab or retry on %s", async kind => {
+    action.mockResolvedValueOnce({ ...browser, canCreateTab: kind !== "capacity" })
+    if (kind === "lost") action.mockRejectedValueOnce(new Error("fixture"))
+    if (kind === "occupied") action.mockResolvedValueOnce({ ...created, tabs: [...browser.tabs, { ...freshTab, url: browser.tabs[1].url }] })
+    const view = render(<AgentComputerShell {...citation}><div /></AgentComputerShell>)
+    await flush()
+    view.rerender(<AgentComputerShell {...citation}><div /></AgentComputerShell>)
+    await flush()
+    expect(action).toHaveBeenCalledTimes(kind === "capacity" ? 1 : 2)
+    expect(navigate).not.toHaveBeenCalled()
+    expect(screen.getByRole("alert")).toBeVisible()
+    expect(screen.queryByRole("button", { name: "Reintentar" })).toBeNull()
+  })
+  it.each(["close", "session", "handoff"])("ignores the late tab response on %s before navigating", async reason => {
+    const pending = deferred<ComputerBrowserState>()
+    action.mockResolvedValueOnce(browser).mockReturnValueOnce(pending.promise)
+    const view = render(<AgentComputerShell {...citation}><div /></AgentComputerShell>)
+    await flush()
+    expect(action.mock.calls.at(-1)?.[2].type).toBe("browser_tab_create")
+    if (reason === "close") view.unmount()
+    if (reason === "session") view.rerender(<AgentComputerShell {...citation} browserSessionId="replacement"><div /></AgentComputerShell>)
+    if (reason === "handoff") {
+      view.rerender(<AgentComputerShell {...citation} allowFind={false}><div /></AgentComputerShell>)
+      view.rerender(<AgentComputerShell {...citation}><div /></AgentComputerShell>)
+    }
+    await act(async () => pending.resolve(created))
+    await flush()
+    expect(navigate).not.toHaveBeenCalled()
+    expect(action.mock.calls.filter(call => call[2].type === "browser_tab_create")).toHaveLength(1)
+  })
+  it("retires a state check when the next poll announces a full browser", async () => {
+    render(<AgentComputerShell {...props}><div /></AgentComputerShell>)
+    await flush()
+    action.mockRejectedValueOnce(new Error("capacity changed"))
+    fireEvent.click(screen.getByRole("button", { name: "Nueva pestaña" }))
+    await flush()
+    expect(screen.getByRole("button", { name: "Comprobar estado" })).toBeEnabled()
+    expect(screen.queryByRole("button", { name: "Reintentar" })).toBeNull()
+    read.mockResolvedValue({ ...browser, canCreateTab: false })
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000) })
+    expect(screen.queryByRole("button", { name: "Comprobar estado" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "Reintentar" })).toBeNull()
+    const button = screen.getByRole("button", { name: "Nueva pestaña" })
+    expect(button).toBeDisabled()
+    fireEvent.click(button)
+    await flush()
+    expect(action.mock.calls.map(call => call[2].type)).toEqual(["browser_present", "browser_tab_create"])
+    read.mockResolvedValue({ ...browser, canCreateTab: true })
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000) })
+    expect(button).toBeEnabled()
+  })
   it.each(["idle", "disconnect"])("recovers a %s viewport explicitly and reapplies the same panel size", async (failure) => {
     vi.stubGlobal("ResizeObserver", class { constructor(_callback: () => void) {} observe() {} disconnect() {} })
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ width: 390, height: 600, x: 0, y: 0, top: 0, left: 0, right: 390, bottom: 600, toJSON() {} })
@@ -241,7 +629,8 @@ describe("browser session lifecycle", () => {
     fireEvent.click(screen.getByRole("button", { name: "Recargar página" }))
     await flush()
     await act(async () => { await vi.advanceTimersByTimeAsync(4000) })
-    expect(screen.getByRole("alert")).toHaveTextContent("No se pudo completar")
+    expect(screen.getByRole("alert")).toHaveTextContent("No pude confirmar la acción")
+    expect(checkButton()).toBeEnabled()
     expect(document.body.textContent).not.toContain("SECRET")
   })
   it("restores after a pending presentation and reports restoration failure safely", async () => {

@@ -254,6 +254,14 @@ async function triageIntent({ analysis, prompt, recentTurns = [], judge, options
   // High-confidence ambiguity → ask immediately with heuristic question.
   if (needsFlag || escalationScore >= cfg.highThreshold) {
     const built = tryBuildOptions(analysis, promptText, recentTurns);
+    // A server-verified coding request already has a delivery target. This
+    // applies only to the envelope's generic format question. Keep specific
+    // missing-input or disambiguation options, including the request brief.
+    const policy = analysis?.cira_task_envelope?.clarification_policy;
+    if (cfg.codingDelivery === true && policy?.question_kind === "delivery_format"
+      && policy.questions?.length === 1 && (!built || built.source === "canonical_fallback")) {
+      return { action: "execute", reason: "coding_delivery_resolved", source: "heuristic_override", score };
+    }
     const baseQuestion = built?.question || heuristicQ;
     const question = normalizeQuestion(
       baseQuestion,

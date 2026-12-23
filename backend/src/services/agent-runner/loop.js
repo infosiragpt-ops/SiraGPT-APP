@@ -1,6 +1,13 @@
 'use strict';
 
+const { createToolRepairBudget, createTurnMeter, createStepTelemetry, applyLocalRepair } = require('./engine-control');
+const { prepareToolArguments, validateArguments } = require('./tool-contract');
+const { createExecutionLimits, ExecutionLimit, stopAtLimit } = require('./execution-limits');
+const { turnStop } = require('./token-usage');
+const { createTurnCancellation, finishCancellation } = require('./turn-cancellation');
+const { progressObserver } = require('./progress-observer');
 const { isDeepStrictEqual } = require('node:util');
+const { scopeRole, roleAcceptsBatch, rejectRoleCall } = require('./role-scope');
 const { throwIfAborted } = require('../../utils/abort-signals');
 const { parseReact, looksLikeToolUnsupportedError } = require('./react');
 const { normalizeToolTranscript, sealToolTranscriptInPlace, isToolTranscriptError } = require('./tool-transcript');
@@ -9,6 +16,7 @@ const {
   needsVerification,
   verificationNudge,
   isRendererUnavailable,
+  outputReceipt,
 } = require('./verify');
 const { shouldNudgeTimeBudget, timeBudgetNudge } = require('./time-budget');
 const { noProgressNudge } = require('./no-progress-nudge');
@@ -120,6 +128,7 @@ async function executeWith3h59Checkpoint({
   runExecutor,
   executors,
   fileEditCkpt,
+  checkActive,
 }) {
   const filePath = execArgs && (execArgs.path || execArgs.filename);
   const diffText = execArgs && (execArgs.diff || execArgs.patch);
@@ -176,11 +185,13 @@ async function executeWith3h59Checkpoint({
     : { hook: false };
 
   const readBytes = async (p) => {
+    checkActive();
     if (typeof executors.__rawRead === 'function') return executors.__rawRead(p);
     if (typeof executors.readFile === 'function') return executors.readFile(p);
     return null;
   };
   const writeBytes = async (p, bytes) => {
+    checkActive();
     if (typeof executors.__rawWrite === 'function') return executors.__rawWrite(p, bytes);
     if (typeof executors.writeFile === 'function') return executors.writeFile(p, bytes);
     return null;
@@ -279,6 +290,7 @@ async function executeWith3h59Checkpoint({
 
   let result;
   let thrown = null;
+  checkActive();
   try {
     result = await runExecutor();
   } catch (err) {
@@ -286,6 +298,8 @@ async function executeWith3h59Checkpoint({
     result = `ERROR: ${(err && err.message) || String(err)}`;
   }
 
+  // Never initiate a late restore if the operation has lost its lease.
+  checkActive();
   const flags = looksLikeTimedOutOrFailedWrite(thrown || result);
   if (hook && hook.hook === true && filePath && adapter && typeof adapter.rollbackHookOnTimedOutWrite === 'function') {
     const rb = adapter.rollbackHookOnTimedOutWrite({
@@ -947,12 +961,30 @@ function isLlmCreditError(err) {
   return /\b402\b|credit balance is too low|insufficient credits?|requires more credits|can only afford|payment required/i.test(message);
 }
 
+// One model response can request the same text more than once before
+// observing it. Share only in a fully declared, read-only batch, never
+// across messages or alongside a tool that could change the workspace.
+function documentReadGroups(calls, tools, rejected) {
+  if (calls.length < 2 || rejected.size || !Array.isArray(tools) || !tools.length) return null;
+  const byId = new Map();
+  const groups = new Map();
+  for (const { id, function: fn } of calls) {
+    if (!id || byId.has(id) || !['inspect_document', 'read_file'].includes(fn.name)) return null;
+    const args = safeParseArgs(fn.arguments);
+    if (typeof args?.path !== 'string' || !args.path || validateArguments(tools, fn.name, args)) return null;
+    const key = JSON.stringify([fn.name, Object.keys(args).sort().map(k => [k, args[k]])]);
+    if (!groups.has(key)) groups.set(key, { first: id, name: fn.name, args });
+    byId.set(id, groups.get(key));
+  }
+  return byId.size > groups.size ? byId : null;
+}
+
 // Same-turn identical-call cache: never for tools that mutate files, and
 // never for tools whose result depends on files that may have changed since
 // (office inspect/render/verify or an exec readback) — a stale verification
 // must not pass. Exec calls also need fresh output snapshots to distinguish
 // read-only inspection from a new mutation after the last verification.
-const SAME_TURN_CACHE_EXCLUDE_RE = /^(computer_|write_|str_replace|apply_patch|execute_python|execute_bash|bash|run_|generate_|create_|edit_|delete_|screenshot|browser_|office_|inspect_document|render_preview|verify_visual)/i;
+const SAME_TURN_CACHE_EXCLUDE_RE = /^(computer_|read_file|list_files|glob|grep|list_layouts|describe_image|install_sandbox_package|write_|str_replace|apply_patch|patch_file|set_slide_background|add_slide|execute_python|execute_bash|bash|run_|generate_|create_|edit_|delete_|screenshot|browser_|office_|inspect_document|render_preview|verify_visual)/i;
 
 /**
  * Edición milimétrica (Fase B): every tool may carry `description`, a short
@@ -1218,7 +1250,11 @@ function providerCannotAnswer(err, client) {
   return isProviderOutOfCredit(err?.failureProvider);
 }
 
-async function callModel({ client, model, messages, tools, signal, maxTokens, onFirstToken, repairLog = null }) {
+function isBudgetStop(error) {
+  return turnStop(error?.code);
+}
+
+async function callModel({ client, model, messages, getTurnNotes, tools, signal, maxTokens, onFirstToken, repairLog = null, turnMeter = null, cancellation }) {
   const tokenLimit = maxTokens || resolveAgentRunnerMaxTokens();
   // The request payload is a structurally valid copy of the transcript: the
   // compaction / pruning hooks may leave orphan tool results or unanswered
@@ -1228,14 +1264,24 @@ async function callModel({ client, model, messages, tools, signal, maxTokens, on
   const normalized = normalizeToolTranscript(messages);
   logTranscriptRepair(normalized, repairLog);
   // `extraMessages` ride on this request only, never on the runner's state.
-  const create = (withTools, { tokenLimit: limit = tokenLimit, extraMessages = null } = {}) => client.chat.completions.create({
-    model,
-    messages: extraMessages && extraMessages.length ? [...normalized.messages, ...extraMessages] : normalized.messages,
-    ...(withTools ? { tools, tool_choice: 'auto' } : {}),
-    ...(usesNativeOpenAiCompletionTokens(model, client)
-      ? { max_completion_tokens: limit }
-      : { max_tokens: limit }),
-  }, signal ? { signal } : undefined);
+  const create = async (withTools, { tokenLimit: requested = tokenLimit, extraMessages = null } = {}) => {
+    throwIfAborted(signal);
+    const limit = turnMeter ? turnMeter.limit(requested) : requested;
+    const outgoing = require('./memory/turn').attachMemory(normalized.messages, getTurnNotes);
+    cancellation?.start();
+    const output = await client.chat.completions.create({
+      model,
+      messages: extraMessages && extraMessages.length ? [...outgoing, ...extraMessages] : outgoing,
+      ...(withTools ? { tools, tool_choice: 'auto' } : {}),
+      ...(usesNativeOpenAiCompletionTokens(model, client)
+        ? { max_completion_tokens: limit }
+        : { max_tokens: limit }),
+    }, signal ? { signal } : undefined);
+    throwIfAborted(signal);
+    cancellation?.response(output?.usage);
+    turnMeter?.charge(output?.usage);
+    return output;
+  };
   const recoverTruncatedToolCall = async (first) => {
     let last = first;
     let budget = tokenLimit;
@@ -1247,7 +1293,7 @@ async function callModel({ client, model, messages, tools, signal, maxTokens, on
         last = escalated;
         budget = ceiling;
       } catch (err) {
-        if (isAbortLikeError(err, signal)) throw err;
+        if (isAbortLikeError(err, signal) || isBudgetStop(err)) throw err;
         // A larger reservation can be refused (402 "can only afford", 400
         // limit too high): a reservation-size problem, not an empty account.
         // Continue with the split request at the original budget.
@@ -1265,7 +1311,7 @@ async function callModel({ client, model, messages, tools, signal, maxTokens, on
       return out;
     } catch (err) {
       if (signal && signal.aborted) throw err;
-      if (err?.code === 'E_PROVIDER') throw err;
+      if (err?.code === 'E_PROVIDER' || isBudgetStop(err)) throw err;
       // A transcript-shape 400 mentions "tool_calls" but is NOT "this model
       // has no tools": retrying without tools would fail identically.
       if (isToolTranscriptError(err)
@@ -1280,7 +1326,7 @@ async function callModel({ client, model, messages, tools, signal, maxTokens, on
     retryMax: LLM_RETRY_MAX,
     // A provider memoised as unfunded (or whose key was rejected) answers
     // the same way on every retry: fail once, with the real cause.
-    shouldRetry: (err) => isTransientLlmError(err) && !providerCannotAnswer(err, client),
+    shouldRetry: (err) => !isBudgetStop(err) && isTransientLlmError(err) && !providerCannotAnswer(err, client),
     retryAfterMs: () => {
       const last = lastProviderFailure(client);
       return last && Number.isFinite(last.retryAfterMs) ? last.retryAfterMs : null;
@@ -1376,6 +1422,16 @@ function providerFailurePublicMessage(err, opts = {}) {
 // A remote execute_python/bash that timed out may still be running: a blind
 // retry doubles its side effects and can burn 3 × 130 s. Read/list tools
 // keep their retries.
+// Reads are safe to replay. A timeout or a lost response from another tool
+// gives no evidence that the remote side effect did not happen.
+const REPLAYABLE_READ = /^(?:list_files|read_file|stat_file|search_files|grep_files|glob_files|list_directory|inspect_document)$/;
+
+function unknownToolOutcome() {
+  const code = 'tool_outcome_unknown';
+  const message = 'Se perdió la confirmación de la acción. Comprueba el resultado antes de repetirla.';
+  return Object.assign(new Error(message), { code, stopLoop: true, classified: { code, message, retryable: false } });
+}
+
 const EXEC_TOOL_RE = /^(execute_python|execute_bash|bash)$/;
 const SANDBOX_EXEC_TIMEOUT_OBSERVATION = 'ERROR: el entorno de documentos no respondió a tiempo; el comando puede no haberse completado.';
 
@@ -1406,6 +1462,49 @@ function sandboxExecUncertainObservation(err) {
 
 const TURN_STOPPED_RESULT = 'no se ejecutó: el turno se detuvo antes de esta herramienta';
 
+// Scope first, then rank a bounded set. The shared tool policy expects
+// a score and a stable fact key. Compute both here so input-provided
+// fingerprints cannot displace other notes or change their ranking.
+function selectTurnMemory(hits, userId) {
+  const { candidates } = require('./memory/turn');
+  const { rankMemoryByScoreRecency } = require('./engine-layer');
+  const { contentHash } = require('../memory/fact-identity');
+  const ranked = rankMemoryByScoreRecency(candidates(hits, userId), { minScore: 0.25 });
+  const adapter = loadEngineAdapter();
+  const policy = loadEngine3h66();
+  if (!policy || !adapter) return [];
+  const result = policy.applyMemoryRetrieveClosed({
+    hits: ranked.map(row => ({ ...row, score: row.hybrid, hash: contentHash(row.text) })),
+    skipEmptyWhitespaceMemoryFacts: adapter.skipEmptyWhitespaceMemoryFacts,
+    skipMemoryIfVectorAllZeros: adapter.skipMemoryIfVectorAllZeros,
+    skipEmptyEmbeddingUpsert: adapter.skipEmptyEmbeddingUpsert,
+    memoryRetrieveDedupeByHash: adapter.memoryRetrieveDedupeByHash,
+    sortMemoryHitsByScoreDesc: adapter.sortMemoryHitsByScoreDesc,
+    capMemoryHitsReturned8: adapter.capMemoryHitsReturned8,
+  });
+  return result.ok ? result.hits : [];
+}
+
+// Include filtering, ranking and formatting in the recall budget. A slow
+// lookup must not inject stale notes after the user erased them or stopped.
+async function retrieveMemoryForLoop({ actor, query, params, supplied, retrieve, signal }) {
+  const startedAt = Date.now();
+  const w62 = loadEngine3h62();
+  const read = await w62.retrieveMemoryBeforeGenerateClosed({
+    query, userId: actor || null, chatId: params.chatId || null, signal,
+    memoryHits: supplied ? params.memoryHits : undefined,
+    retrieve: supplied ? undefined : retrieve,
+  });
+  if (read.code) return { count: 0, block: '', code: read.code };
+  const rows = selectTurnMemory(read.hits, actor);
+  const block = require('./memory/turn').buildAgentMemoryBlock(rows);
+  const elapsed = loadEngineAdapter().pgvectorMemoryQueryTimeout({
+    elapsedMs: Date.now() - startedAt, timeoutMs: read.timeoutMs,
+  });
+  if (elapsed.timedOut) return { count: 0, block: '', code: elapsed.code };
+  return { count: rows.length, block };
+}
+
 /**
  * Generic LLM → tool_call → tool_result → LLM loop.
  * Native OpenRouter/OpenAI function calling first; ReAct text fallback when
@@ -1415,10 +1514,99 @@ const TURN_STOPPED_RESULT = 'no se ejecutó: el turno se detuvo antes de esta he
  * gets a synthetic result, so a caller that re-runs the loop on the same
  * array (output retries, orchestrator) does not re-repair it every call.
  */
-async function runAgentLoop(params = {}) {
+async function runAgentLoop(params = {}, cancellation = createTurnCancellation()) {
+  // Throwing inside an optional guard's try/catch must never bypass its
+  // return and dispatch the action it just stopped.
+  const result = await runScopedLoop({ ...params, onEvent: progressObserver(params.onEvent) }, cancellation);
+  // Local file-rollback checkpoints cannot resume a model conversation.
+  return { ...result, ...cancellation.snapshot(), canResume: false };
+}
+
+async function runScopedLoop(params, cancellation) {
+  let lease;
   try {
-    return await runAgentLoopInner(params);
+    const role = scopeRole(params);
+    if (role?.error) return rejectRoleCall(role.error, params.onEvent);
+    const restricted = Boolean(params.verification || (role && params.subagentType !== 'recall'));
+    const scoped = role ? { ...params, ...role } : params;
+    const limits = params.executionLimits || createExecutionLimits(params);
+    const expired = limits.expired();
+    if (!params.signal?.aborted && expired) return stopAtLimit(expired, params.onEvent);
+    // threadId scopes a lease, not an authenticated conversation. Only the
+    // task runner supports durable transcript recovery. An explicit request
+    // to resume must never quietly dispatch a brand-new turn instead.
+    const emptyThread = params.threadId && (!Array.isArray(params.messages) || !params.messages.length);
+    if (params.resumeFrom != null || emptyThread) {
+      if (params.signal?.aborted) throw params.signal.reason || new Error('operation_aborted');
+      const code = 'checkpoint_unavailable';
+      const message = 'No se pudo reanudar el turno. Vuelve a enviar el mensaje en el chat original.';
+      params.onEvent?.({ type: 'error', code, message, retryable: false, iteration: 0 });
+      return {
+        finalText: '', iterations: 0, steps: [], stoppedReason: code,
+        verificationAttempts: 0, errorCode: code, errorMessage: message,
+      };
+    }
+    const actor = typeof params.userId === 'string' ? params.userId.trim() : '';
+    // The application runner has already prepared and scoped its notes.
+    // Standalone callers can supply one explicit adapter or an array. The
+    // low-level loop must never reach for the default user store implicitly.
+    const retrieve = typeof params.memoryRetrieve === 'function' ? params.memoryRetrieve : params.recall;
+    const supplied = Array.isArray(params.memoryHits) && params.memoryHits.length > 0;
+    let getTurnNotes = restricted ? null : params.getTurnNotes;
+    const declared = !restricted && scoped.executors && Object.hasOwn(scoped.executors, 'retrieve_memory')
+      && typeof scoped.executors.retrieve_memory === 'function' && Array.isArray(scoped.tools)
+      && scoped.tools.some(t => t?.type === 'function' && t.function?.name === 'retrieve_memory'
+        && t.function.parameters?.properties?.query?.type === 'string');
+    const prefetch = !restricted && !getTurnNotes && (supplied || typeof retrieve === 'function');
+    if (actor && (prefetch || declared)) lease = require('../memory/erasure').begin(actor);
+    const valid = () => !params.signal?.aborted && (!lease || lease.current());
+    let count = null;
+    if (prefetch) {
+      count = 0;
+      const latest = Array.isArray(params.messages)
+        ? params.messages.slice().reverse().find(m => m?.role === 'user') : null;
+      const query = typeof latest?.content === 'string' ? latest.content.trim() : '';
+      if (valid() && (supplied || query)) {
+        try {
+          const read = await limits.run(params.signal, signal => retrieveMemoryForLoop({
+            actor, query, params, supplied, retrieve, signal,
+          }));
+          if (valid()) {
+            count = read.count;
+            getTurnNotes = () => valid() ? read.block : '';
+            if (read.code) {
+              params.onEvent?.({ type: 'memory_unavailable', code: read.code, count: 0 });
+            } else if (count) {
+              params.onEvent?.({ type: 'memory_retrieved', count });
+            }
+          }
+        } catch (error) {
+          if (error instanceof ExecutionLimit) return stopAtLimit(error.code, params.onEvent);
+          // Recall is optional. A failed read never falls back to raw or
+          // cross-account data and cannot leak a provider's diagnostics.
+        }
+      }
+    }
+    const lookup = declared && require('./memory/turn').bindMemoryLookup({
+      executor: scoped.executors.retrieve_memory, userId: actor || null, chatId: params.chatId || null,
+      valid, getTurnNotes, select: selectTurnMemory,
+    });
+    const result = await runAgentLoopInner({
+      ...scoped, limits, cancellation,
+      getTurnNotes: lookup ? lookup.getBlock : getTurnNotes,
+      lookupMemory: lookup ? lookup.lookup : null,
+    }, role);
+    return count == null ? result : { ...result, memoryHits: count };
+  } catch (err) {
+    if (!params.signal?.aborted) throw err;
+    const failure = cancellation.stop(params.signal);
+    if (err !== failure) {
+      try { params.onEvent?.({ type: 'cancelled', label: 'Cancelado', reportedUsage: failure.usage }); } catch (_) { /* trace only */ }
+    }
+    await finishCancellation(params);
+    throw failure;
   } finally {
+    lease?.close();
     try {
       sealToolTranscriptInPlace(params && params.messages, { missingResultText: TURN_STOPPED_RESULT });
     } catch (_) { /* sealing is best-effort */ }
@@ -1426,12 +1614,19 @@ async function runAgentLoop(params = {}) {
 }
 
 async function runAgentLoopInner({
+  cancellation,
   client,
   model,
   messages,
   tools,
   executors,
   maxIterations = MAX_ITERATIONS_DEFAULT,
+  tokenBudget = null,
+  creditCeiling = null,
+  turnMeter = createTurnMeter(tokenBudget, creditCeiling),
+  limits,
+  repairMaxAttempts = MAX_CONSECUTIVE_REPAIR_FAILS,
+  persistStep = null,
   onEvent = () => {},
   signal,
   // Stall-guard + fence seams (optional). `kv` is any { get, set } store;
@@ -1439,8 +1634,8 @@ async function runAgentLoopInner({
   kv = null,
   threadId = null,
   stallMs = STREAM_STALL_MS_DEFAULT,
-  memoryHits = null,
-  recall = null,
+  getTurnNotes = null,
+  lookupMemory = null,
   persistRoot = null,
   // Output tokens per model call; null = SIRAGPT_AGENT_RUNNER_MAX_TOKENS /
   // default. Document turns pass 8192 (a paraphrase batch must not be cut).
@@ -1456,7 +1651,7 @@ async function runAgentLoopInner({
   // Original reference and request messages supplied by the document runner,
   // before tool images or verification nudges add more user-role messages.
   turnUserMessages = null,
-} = {}) {
+} = {}, scoped = null) {
   if (!client?.chat?.completions?.create) throw new Error('runAgentLoop: client is required');
   const wallMsOverride = Number(turnWallMs) > 0 ? Number(turnWallMs) : null;
   // One time-budget nudge per turn (time-budget.js): the model learns the
@@ -1507,14 +1702,16 @@ async function runAgentLoopInner({
   const siblingTools = [];
   const sameTurnCache = { map: new Map() };
   const fileEditCkpt = { edits: [] };
-  const webFetchTurnCache = {};
+  const webFetchTurnCache = Object.create(null);
   const observationHistory = [];
   const deadLetterHistory = [];
   const emptyModelState = {};
   const callIdInflight = {};
   const callResultStore = {};
   const turnBlockedReadPaths = [];
-  const lastToolArgsByName = {};
+  const lastToolArgsByName = new Map();
+  const repairs = createToolRepairBudget({ maxAttempts: repairMaxAttempts });
+  const telemetry = typeof persistStep === 'function' ? createStepTelemetry({ persist: persistStep }) : null;
   let firstByteAt = null;
   if (kv && threadId) {
     try {
@@ -1550,128 +1747,11 @@ async function runAgentLoopInner({
   // leave a trace. `bail` emits exactly one 'cancelled' stage event before
   // rethrowing so the SSE stream shows "Cancelado" instead of dying silently.
   let cancelledEmitted = false;
-  let consecutiveRepairFails = 0;
   const loopFingerprints = [];
-  let pinHits = Array.isArray(memoryHits) ? memoryHits.slice() : [];
   const turnStartedAt = Date.now();
-  try {
-    const w62 = loadEngine3h62();
-    if (w62 && threadId && typeof w62.hydrateSessionCheckpointClosed === 'function') {
-      const hydrated = w62.hydrateSessionCheckpointClosed({ sessionKey: threadId, root: persistRoot });
-      if (
-        hydrated &&
-        hydrated.hydrated &&
-        hydrated.state &&
-        Array.isArray(hydrated.state.messages) &&
-        hydrated.state.messages.length &&
-        Array.isArray(messages) &&
-        messages.length === 0
-      ) {
-        for (const m of hydrated.state.messages) messages.push(m);
-      }
-      try {
-        const w64 = loadEngine3h64();
-        const adapter = loadEngineAdapter();
-        if (w64 && typeof w64.applyCheckpointResumeClosed === 'function' && adapter && hydrated && hydrated.state) {
-          const resumed = w64.applyCheckpointResumeClosed({
-            resume: true,
-            persist: false,
-            state: hydrated.state,
-            payload: hydrated.state,
-            remaining: cap,
-            checkpointRemaining: hydrated.state.remaining,
-            messages: hydrated.state.messages,
-            store: new Map(),
-            replayToolResultsOnResume: adapter.replayToolResultsOnResume,
-            boundStepsOnCheckpointResume: adapter.boundStepsOnCheckpointResume,
-            crc32CheckOnCheckpointLoad: adapter.crc32CheckOnCheckpointLoad,
-            gzipCheckpointIfOver64KiB: adapter.gzipCheckpointIfOver64KiB,
-            pruneCheckpointsKeepLastN: adapter.pruneCheckpointsKeepLastN,
-            crc32StampOnCheckpointSave: adapter.crc32StampOnCheckpointSave,
-          });
-          if (resumed && resumed.ok === false) {
-            /* crc mismatch: keep live messages, do not trust ckpt bytes */
-          }
-        }
-      } catch (_) { /* 3H64 resume fail-open */ }
-    }
-    const lastUser = Array.isArray(messages)
-      ? [...messages].reverse().find((m) => m && m.role === 'user')
-      : null;
-    if (w62 && typeof w62.retrieveMemoryBeforeGenerateClosed === 'function') {
-      const retrieved = await w62.retrieveMemoryBeforeGenerateClosed({
-        query: lastUser && lastUser.content,
-        retrieve: recall,
-        memoryHits: pinHits,
-        timeoutMs: 2000,
-      });
-      if (retrieved && Array.isArray(retrieved.hits) && retrieved.hits.length) pinHits = retrieved.hits;
-      try {
-        const adapter = loadEngineAdapter();
-        if (adapter && typeof adapter.pgvectorMemoryQueryTimeout === 'function') {
-          const to = adapter.pgvectorMemoryQueryTimeout({
-            elapsedMs: retrieved && retrieved.elapsedMs,
-            timeoutMs: 2000,
-          });
-          if (to && to.timedOut) pinHits = [];
-        }
-        if (adapter && typeof adapter.skipMemoryIfScoreNaN === 'function' && pinHits.length) {
-          const nan = adapter.skipMemoryIfScoreNaN(pinHits);
-          if (nan && Array.isArray(nan.facts)) pinHits = nan.facts;
-        }
-        if (adapter && typeof adapter.rejectNaNInfinityNumbers === 'function' && pinHits.length) {
-          pinHits = pinHits.filter((h) => adapter.rejectNaNInfinityNumbers(h).ok !== false);
-        }
-        if (adapter && typeof adapter.minScoreMemoryRetrieve === 'function' && pinHits.length) {
-          const scored = adapter.minScoreMemoryRetrieve(pinHits);
-          if (scored && Array.isArray(scored.facts)) pinHits = scored.facts;
-        }
-        try {
-          const w66mem = loadEngine3h66();
-          if (w66mem && typeof w66mem.applyMemoryRetrieveClosed === 'function' && pinHits.length) {
-            const mem = w66mem.applyMemoryRetrieveClosed({
-              facts: pinHits,
-              hits: pinHits,
-              skipEmptyWhitespaceMemoryFacts: adapter.skipEmptyWhitespaceMemoryFacts,
-              skipMemoryIfVectorAllZeros: adapter.skipMemoryIfVectorAllZeros,
-              skipEmptyEmbeddingUpsert: adapter.skipEmptyEmbeddingUpsert,
-              memoryRetrieveDedupeByHash: adapter.memoryRetrieveDedupeByHash,
-              sortMemoryHitsByScoreDesc: adapter.sortMemoryHitsByScoreDesc,
-              capMemoryHitsReturned8: adapter.capMemoryHitsReturned8,
-            });
-            if (mem && Array.isArray(mem.hits)) pinHits = mem.hits;
-          }
-        } catch (_) { /* 3H66 memory retrieve fail-open */ }
-        if (typeof recall !== 'function') {
-          try {
-            const dur = require('./engine-durability');
-            if (dur && typeof dur.retrieveMemoryForLoop === 'function' && lastUser && lastUser.content && !pinHits.length) {
-              const extra = await dur.retrieveMemoryForLoop({
-                query: lastUser.content,
-                recall,
-              });
-              if (Array.isArray(extra) && extra.length) pinHits = extra;
-            }
-          } catch (_) { /* durability optional */ }
-        }
-      } catch (_) { /* adapter memory filters fail-open */ }
-    }
-    if (w62 && typeof w62.recoverPgvectorPinsClosed === 'function' && (pinHits.length || typeof recall === 'function')) {
-      const recovered = await w62.recoverPgvectorPinsClosed({
-        compacted: messages,
-        memoryHits: pinHits,
-        retrieve: recall,
-        query: lastUser && lastUser.content,
-      });
-      if (recovered && Array.isArray(recovered.hits) && recovered.hits.length) pinHits = recovered.hits;
-      if (recovered && recovered.recovered && Array.isArray(recovered.messages)) {
-        messages.length = 0;
-        for (const m of recovered.messages) messages.push(m);
-      }
-    }
-  } catch (_) { /* 3H62 fail-open */ }
   const bail = (iteration) => {
     if (!signal?.aborted) return;
+    if (cancelledEmitted) throw cancellation.stop(signal);
     let cancelUsage = null;
     try {
       const w61 = loadEngine3h61();
@@ -1825,21 +1905,19 @@ async function runAgentLoopInner({
         });
       }
     } catch (_) { /* 3H66 bash reset fail-open */ }
-    if (!cancelledEmitted) {
-      cancelledEmitted = true;
-      try { onEvent({ type: 'cancelled', iteration, label: 'Cancelado', usage: cancelUsage }); } catch (_) { /* trace only */ }
-    }
+    cancelledEmitted = true;
+    const failure = cancellation.stop(signal, cancelUsage);
     try {
-      throwIfAborted(signal);
-    } catch (err) {
-      if (err && cancelUsage) err.cancelUsage = cancelUsage;
-      throw err;
-    }
+      onEvent({ type: 'cancelled', iteration, label: 'Cancelado', usage: cancelUsage, reportedUsage: failure.usage });
+    } catch (_) { /* trace only */ }
+    throw failure;
   };
 
   try {
   for (let iteration = 1; iteration <= cap; iteration += 1) {
     bail(iteration);
+    const expired = limits.expired();
+    if (expired) return stopAtLimit(expired, onEvent, iteration, steps, verificationAttempts);
     try {
       const w64 = loadEngine3h64();
       const adapter = loadEngineAdapter();
@@ -1987,20 +2065,23 @@ async function runAgentLoopInner({
       // Query-overlap pruning can drop the active request even when the
       // remaining messages are below the token budget for full compaction.
       restorePinnedMessages(messages, pinnedContext);
-      compactMessagesInPlace(messages, { memoryHits: pinHits, pinned: pinnedContext });
-      response = await callModel({
+      compactMessagesInPlace(messages, { pinned: pinnedContext });
+      response = await limits.run(signal, modelSignal => callModel({
+        getTurnNotes,
         client,
         model,
         messages,
         tools,
-        signal,
+        signal: modelSignal,
         maxTokens,
+        turnMeter, cancellation,
         repairLog: transcriptRepairLog,
         onFirstToken: () => {
           if (modelTtfbMs === null) modelTtfbMs = Date.now() - modelTurnStart;
           firstByteAt = Date.now();
         },
-      });
+      }));
+      cancellation.content(response?.choices?.[0]?.message);
       try {
         const adapter = loadEngineAdapter();
         if (adapter && typeof adapter.abortIfFirstByteOver45s === 'function') {
@@ -2036,6 +2117,13 @@ async function runAgentLoopInner({
       lastProgressAt = Date.now();
       bail(iteration);
     } catch (err) {
+      if (signal?.aborted) bail(iteration);
+      if (err instanceof ExecutionLimit) return stopAtLimit(err.code, onEvent, iteration, steps, verificationAttempts);
+      if (isBudgetStop(err)) {
+        onEvent({ type: 'error', code: err.code, message: err.message, retryable: false, iteration });
+        return { finalText: '', iterations: iteration, steps, stoppedReason: err.code,
+          verificationAttempts, errorCode: err.code, errorMessage: err.message, tokensUsed: err.used };
+      }
       recordModelTelemetry({
         model,
         agent: 'agent_runner',
@@ -2136,6 +2224,25 @@ async function runAgentLoopInner({
       }
     }
 
+    // Map this historical spelling only when the caller explicitly
+    // declared the read tool. Never expand a role's set of allowed tools.
+    if (!scoped && lookupMemory && !Object.hasOwn(executors, 'memory')
+        && !tools.some(t => t?.function?.name === 'memory')) {
+      toolCalls = toolCalls.map(call => call?.function?.name === 'memory'
+        ? { ...call, function: { ...call.function, name: 'retrieve_memory' } }
+        : call);
+    }
+
+    // Validate the entire request before repairs can remove a disallowed
+    // sibling. Check again after aliasing, before any executor is reached.
+    if (scoped && !roleAcceptsBatch(scoped, toolCalls)) {
+      return rejectRoleCall('subagent_tool_denied', onEvent, iteration, steps, verificationAttempts);
+    }
+
+    const rejectedArgs = new Set();
+    toolCalls = prepareToolArguments(toolCalls, rejectedArgs, iteration);
+    const batchReads = documentReadGroups(toolCalls, tools, rejectedArgs);
+
     try {
       const w = loadEngine3h59();
       if (w && toolCalls.length) {
@@ -2145,10 +2252,6 @@ async function runAgentLoopInner({
           if (typeof w.stripUnknownToolCallProperties === 'function') {
             const stripped = w.stripUnknownToolCallProperties(call);
             if (stripped && stripped.call) call = stripped.call;
-          }
-          if (typeof w.inferToolNameFromCallId === 'function') {
-            const inferred = w.inferToolNameFromCallId(call, Object.keys(executors || {}));
-            if (inferred && inferred.call) call = inferred.call;
           }
           if (typeof w.repairPartialToolCallSchema === 'function') {
             const repaired = w.repairPartialToolCallSchema(call);
@@ -2192,7 +2295,12 @@ async function runAgentLoopInner({
           if (typeof argsRaw === 'string') {
             try { JSON.parse(argsRaw); } catch (_) { argsParseable = false; }
           }
-          if (argsParseable) loopFingerprints.push(call);
+          // Invalid calls use a separate per-tool retry allowance. Counting
+          // each empty placeholder as identical masks the actual failure.
+          const read = batchReads?.get(call.id);
+          if (argsParseable && !rejectedArgs.has(call.id) && (!read || read.first === call.id)) {
+            loopFingerprints.push(call);
+          }
         }
         toolCalls = next;
         if (typeof w.cutInfiniteLoopByFingerprint === 'function') {
@@ -2297,6 +2405,7 @@ async function runAgentLoopInner({
             const adapter = loadEngineAdapter();
             if (w64 && typeof w64.persistLatencyRingClosed === 'function' && adapter && modelTtfbMs != null) {
               w64.persistLatencyRingClosed({
+                includeSnapshot: false,
                 kind: 'first_token',
                 ms: modelTtfbMs,
                 observeAdapterLatency: adapter.observeAdapterLatency,
@@ -2511,6 +2620,9 @@ async function runAgentLoopInner({
       }
     } catch (_) { /* 3H67 tool-name list fail-open */ }
 
+    if (scoped && !roleAcceptsBatch(scoped, toolCalls)) {
+      return rejectRoleCall('subagent_tool_denied', onEvent, iteration, steps, verificationAttempts);
+    }
     const signedCalls = (Array.isArray(msg.tool_calls) ? msg.tool_calls : []).filter(
       (call) => typeof call?.extra_content?.google?.thought_signature === 'string'
         && call.extra_content.google.thought_signature,
@@ -2562,14 +2674,12 @@ async function runAgentLoopInner({
         }
         continue;
       }
-      const gate = needsVerification(steps);
+      const gate = needsVerification(steps, { includeTargets: true });
       if (gate.needed && gate.terminal) {
         // No renderer in this sandbox: retrying cannot help. End honestly —
         // never a «listo» without verification.
         stoppedReason = 'verification_unavailable';
-        const note = 'No pude verificar visualmente el resultado: el renderizador de documentos no está disponible en este entorno. Revisa el archivo antes de usarlo.';
-        const said = String(msg.content || '').trim();
-        finalText = said ? `${said}\n\n${note}` : note;
+        finalText = 'No pude verificar visualmente el resultado porque el renderizador de documentos no está disponible. La entrega quedó pendiente.';
         onEvent({
           type: 'final',
           text: finalText,
@@ -2577,7 +2687,7 @@ async function runAgentLoopInner({
           label: 'Sin verificación visual',
           verified: false,
         });
-        messages.push(assistantTranscriptMessage(msg));
+        messages.push(assistantTranscriptMessage({ ...msg, content: finalText }));
         return { finalText, iterations: iteration, steps, stoppedReason, verificationAttempts };
       }
       if (gate.needed && verificationAttempts < MAX_VERIFICATION_RETRIES) {
@@ -2599,28 +2709,26 @@ async function runAgentLoopInner({
         messages.push(assistantTranscriptMessage(msg));
         messages.push({
           role: 'user',
-          content: verificationNudge(verificationAttempts, gate.reason),
+          content: verificationNudge(verificationAttempts, gate.reason, gate.targets),
         });
         continue;
       }
       finalText = String(msg.content || '').trim();
       if (gate.needed) {
         stoppedReason = 'verification_failed';
-        if (!finalText) {
-          finalText = 'No pude verificar que el cambio se aplicó de verdad. Revisa el archivo o inténtalo de nuevo.';
-        }
+        finalText = 'No pude verificar la última versión del archivo después de varios intentos. La entrega quedó pendiente.';
         onEvent({
           type: 'final',
           text: finalText,
           iterations: iteration,
-          label: 'Error verificado',
+          label: 'Sin verificar',
           verified: false,
         });
       } else {
         stoppedReason = 'final';
         onEvent({ type: 'final', text: finalText, iterations: iteration, label: 'Listo', verified: true });
       }
-      messages.push(assistantTranscriptMessage(msg));
+      messages.push(assistantTranscriptMessage({ ...msg, content: finalText }));
       return { finalText, iterations: iteration, steps, stoppedReason, verificationAttempts };
     }
 
@@ -2660,12 +2768,25 @@ async function runAgentLoopInner({
     const parallelFinished = [];
     for (const call of toolCalls) {
       bail(iteration);
+      const expired = limits.expired();
+      if (expired) return stopAtLimit(expired, onEvent, iteration, steps, verificationAttempts);
+      let stopReason = null;
+      let attempted = false;
       const name = call?.function?.name || 'unknown';
       const mapped = name === 'bash' ? 'execute_bash' : name;
       let args = safeParseArgs(call?.function?.arguments);
+      // Repair before the path, enum and content guards. Recovered calls
+      // must go through the same checks as a well-formed request.
+      if (args?.__parse_error) {
+        const recovered = recoverParsedToolArgs(args.raw, call);
+        if (recovered.ok && recovered.value && !recovered.value.__parse_error) args = recovered.value;
+      }
+      const canReuseRead = /^(?:read_file|list_files)$/.test(mapped);
+      let invalidArgs = Boolean(args?.__parse_error);
       siblingTools.push({ id: call && call.id, callId: call && call.id, name: mapped });
       let result;
       let cacheHit = false;
+      let cacheCandidate = true;
       try {
         const adapter = loadEngineAdapter();
         const w63 = loadEngine3h63();
@@ -2740,7 +2861,7 @@ async function runAgentLoopInner({
                 raw: call && call.function && call.function.arguments,
                 args,
                 schema: schema66,
-                prior: lastToolArgsByName[mapped] || null,
+                prior: canReuseRead ? lastToolArgsByName.get(mapped) : null,
                 repairSingleQuotesAndCommentsInToolJson: adapter.repairSingleQuotesAndCommentsInToolJson,
                 repairUnquotedKeysInToolJson: adapter.repairUnquotedKeysInToolJson,
                 coerceTrueFalseStringsToBool: adapter.coerceTrueFalseStringsToBool,
@@ -2749,12 +2870,19 @@ async function runAgentLoopInner({
                 repairMissingRequiredFromPriorTurn: adapter.repairMissingRequiredFromPriorTurn,
               });
               if (coerced && coerced.ok === false && !(args && args.__parse_error)) {
+                invalidArgs = true;
                 const classified = classifyLoopError({ code: coerced.code || 'json_parse' });
                 result = 'ERROR: ' + classified.message + enumValidationHint(coerced.validation);
                 cacheHit = true;
               } else if (coerced && coerced.args && !coerced.args.__parse_error) {
                 args = coerced.args;
-                lastToolArgsByName[mapped] = args;
+                invalidArgs = false;
+                if (schema66?.additionalProperties === false && schema66.properties &&
+                    Object.values(schema66.properties).every(prop => !Array.isArray(prop?.type))) {
+                  const clean = applyLocalRepair(schema66, args);
+                  if (clean.ok) args = clean.args;
+                  else invalidArgs = true;
+                }
               }
             }
             const filePath66 = args && (args.path || args.file_path || args.target);
@@ -2924,10 +3052,12 @@ async function runAgentLoopInner({
               validateEnumArgs: adapter.validateEnumArgs,
               skipDuplicateWebFetchSameUrlTurn: adapter.skipDuplicateWebFetchSameUrlTurn,
             });
-            if (hyg && hyg.cacheHit && hyg.skipped && result === undefined) {
-              result = hyg.cachedResult;
-              cacheHit = true;
-            } else if (hyg && hyg.refuse) {
+            // The URL/query index remembers a boolean *before* execution.
+            // It only tells us whether to check the full result cache below.
+            // Same text with different tools, filters or limits is a new read.
+            if (hyg && w65hy.WEB_FETCH_RE?.test(mapped)) cacheCandidate = hyg.cacheHit;
+            if (hyg && hyg.refuse) {
+              if (hyg.validation || /enum|argument|schema|tool_args/.test(hyg.code || '')) invalidArgs = true;
               const classified = classifyLoopError({ code: hyg.code || 'tool_args_invalid' });
               result = 'ERROR: ' + classified.message + enumValidationHint(hyg.validation);
               cacheHit = true;
@@ -2986,7 +3116,25 @@ async function runAgentLoopInner({
             }
           }
         } catch (_) { /* computer refuse fail-closed only on explicit helper refuse */ }
-        if (adapter && typeof adapter.cacheIdenticalToolCallSameTurn === 'function'
+      } catch (_) { /* optional compatibility checks */ }
+
+      // Mandatory final check after all projections, outside the optional
+      // adapters' error handlers and before the cache or any tool effect.
+      const contractError = validateArguments(tools, mapped, rejectedArgs.has(call?.id) ? null : args);
+      if (contractError || invalidArgs) {
+        invalidArgs = true;
+        if (contractError && !result) result = contractError;
+        else if (String(result || '').startsWith('ERROR:')) {
+          result = 'ERROR: schema_invalid. ' + result.slice(6).trim();
+        } else {
+          result = 'ERROR: schema_invalid. Revisa los argumentos de la herramienta.';
+        }
+        args = {};
+        cacheHit = true;
+      }
+      try {
+        const adapter = loadEngineAdapter();
+        if (cacheCandidate && !invalidArgs && result === undefined && adapter && typeof adapter.cacheIdenticalToolCallSameTurn === 'function'
           && !SAME_TURN_CACHE_EXCLUDE_RE.test(String(mapped || name || ''))) {
           const hit = adapter.cacheIdenticalToolCallSameTurn(mapped, args, { turn: sameTurnCache });
           if (hit && hit.cacheHit) {
@@ -2995,6 +3143,19 @@ async function runAgentLoopInner({
           }
         }
       } catch (_) { /* 3H63 subagent/cache fail-open */ }
+      if (!invalidArgs && limits.isOpen(mapped)) {
+        cacheHit = true;
+        result = 'ERROR: circuit_open. La herramienta falló de forma reiterada. Elige otra estrategia.';
+      }
+      // Each ID still goes through validation, limits and the normal tool
+      // transcript. If a repair changed the request, read it independently.
+      const group = !invalidArgs && result === undefined && batchReads?.get(call.id);
+      const share = group && group.name === mapped && isDeepStrictEqual(group.args, args);
+      const replayedRead = share && group.text !== undefined;
+      if (replayedRead) {
+        result = group.text;
+        cacheHit = true;
+      }
       const description = toolCallDescription(args);
       const toolStartedAt = Date.now();
       onEvent({
@@ -3003,63 +3164,59 @@ async function runAgentLoopInner({
         tool: mapped,
         args,
         preview: previewOf(args.code || args.command || args.path || args.color || args),
-        label: description || labelForToolCall(mapped),
+        label: description || labelForToolCall(mapped, args),
         description,
         callId: call && call.id,
         viaReact,
       });
 
-      const executor = executors[mapped] || executors[name];
+      const executor = mapped === 'retrieve_memory' ? lookupMemory
+        : Object.hasOwn(executors, mapped) ? executors[mapped]
+        : Object.hasOwn(executors, name) ? executors[name] : null;
       const stepOutputs = {};
+      if (invalidArgs) {
+        const attempt = repairs.see(mapped);
+        if (attempt.exhausted) {
+          const classified = classifyLoopError({ code: 'tool_repair_exhausted' });
+          telemetry?.record({ stepIndex: steps.length, type: 'tool_call', toolName: mapped,
+            status: 'error', isError: true, result: 'tool_repair_exhausted' });
+          onEvent({ type: 'error', code: classified.code, message: classified.message,
+            retryable: classified.retryable, iteration });
+          return { finalText: '', iterations: iteration, steps, stoppedReason: 'tool_repair_exhausted',
+            verificationAttempts, errorCode: 'tool_repair_exhausted', errorMessage: classified.message };
+        }
+        if (!String(result || '').startsWith('ERROR:')) {
+          result = 'ERROR: tool arguments were not valid JSON or did not match the required schema.';
+        }
+        cacheHit = true;
+      } else {
+        repairs.reset(mapped);
+      }
       if (cacheHit && result !== undefined) {
         /* identical same-turn tool or refused subagent budget — skip execute */
-      } else if (!executor) {
-        result = `ERROR: unknown tool "${name}". Available: ${Object.keys(executors).join(', ')}`;
+      } else if (typeof executor !== 'function') {
+        result = 'ERROR: unknown tool "' + name + '". Available: ' + Object.keys(executors).join(', ');
       } else {
-        let execArgs = args;
-        if (execArgs && execArgs.__parse_error) {
-          const recovered = recoverParsedToolArgs(execArgs.raw, call);
-          if (recovered.ok && recovered.value && !recovered.value.__parse_error) {
-            consecutiveRepairFails = 0;
-            execArgs = recovered.value;
-          } else {
-            consecutiveRepairFails += 1;
-            if (consecutiveRepairFails >= MAX_CONSECUTIVE_REPAIR_FAILS) {
-              const classified = classifyLoopError({ code: 'tool_repair_exhausted' });
-              onEvent({
-                type: 'error',
-                code: classified.code,
-                message: classified.message,
-                retryable: classified.retryable,
-                iteration,
-              });
-              stoppedReason = 'tool_repair_exhausted';
-              return {
-                finalText: finalText || '',
-                iterations: iteration,
-                steps,
-                stoppedReason,
-                verificationAttempts,
-                errorCode: 'tool_repair_exhausted',
-                errorMessage: classified.message,
-              };
-            }
-            result = `ERROR: tool arguments were not valid JSON: ${execArgs.raw}`;
-          }
-        }
+        const execArgs = args;
         if (result === undefined) {
           const execTool = EXEC_TOOL_RE.test(String(name || '')) || EXEC_TOOL_RE.test(String(mapped || ''));
-          const runExecutor = async () => {
-            bail(iteration);
+          const runExecutor = async (toolSignal, checkActive) => {
+            checkActive();
+            const invoke = async () => {
+              checkActive();
+              attempted = true;
+              return executor(execArgs, { signal: toolSignal });
+            };
             // The per-call signal lets an in-flight execute_python/bash sandbox
             // command die WITH the Stop button, not just between tool calls.
             const adapter = loadEngineAdapter();
             if (adapter && typeof adapter.retryToolWithBackoff === 'function') {
               const retried = await adapter.retryToolWithBackoff(
-                async () => executor(execArgs, { signal }),
+                invoke,
                 {
                   maxAttempts: 3,
                   isRetryable: (err) => {
+                    if (!execTool && !REPLAYABLE_READ.test(mapped)) return false;
                     if (execTool && isSandboxTransportTimeout(err)) return false;
                     if (execTool && !sandboxExecNeverStarted(err)) return false;
                     try {
@@ -3080,12 +3237,12 @@ async function runAgentLoopInner({
                     }
                     return false;
                   },
-                  signal,
+                  signal: toolSignal,
                   sleepFn: retrySleepFn,
                 },
               );
+              checkActive();
               if (retried && retried.ok) {
-                consecutiveRepairFails = 0;
                 return retried.value;
               }
               if (signal?.aborted) bail(iteration);
@@ -3095,6 +3252,7 @@ async function runAgentLoopInner({
               const transient = typeof adapter.isRetryableToolFailure === 'function'
                 && adapter.isRetryableToolFailure(err);
               if (transient) {
+                if (!execTool && !REPLAYABLE_READ.test(mapped)) throw unknownToolOutcome();
                 const classified = classifyLoopError({ code: 'tool_retry_exhausted', err });
                 const stopErr = new Error(classified.message);
                 stopErr.code = 'tool_retry_exhausted';
@@ -3105,8 +3263,9 @@ async function runAgentLoopInner({
               return `ERROR: ${err?.message || String(err)}`;
             }
             try {
-              return await executor(execArgs, { signal });
+              return await invoke();
             } catch (execErr) {
+              checkActive();
               if (signal?.aborted) bail(iteration);
               if (execTool && isSandboxTransportTimeout(execErr)) return SANDBOX_EXEC_TIMEOUT_OBSERVATION;
               if (execTool && !sandboxExecNeverStarted(execErr)) return sandboxExecUncertainObservation(execErr);
@@ -3119,13 +3278,14 @@ async function runAgentLoopInner({
                     status: execErr && (execErr.status || execErr.statusCode),
                     code: execErr && execErr.code,
                   });
+                  if (retry && retry.retry && !execTool && !REPLAYABLE_READ.test(mapped)) throw unknownToolOutcome();
                   if (retry && retry.retry && typeof executor === 'function') {
-                    const again = await executor(execArgs, { signal });
+                    const again = await invoke();
                     retried = true;
                     return again;
                   }
                 }
-              } catch (_) { /* 3H60 fail-open */ }
+              } catch (error) { if (error?.stopLoop) throw error; }
               if (!retried) return `ERROR: ${execErr?.message || String(execErr)}`;
             }
             return undefined;
@@ -3136,21 +3296,46 @@ async function runAgentLoopInner({
           const snapshotFn = executors && executors[OUTPUTS_SNAPSHOT];
           const snapshotThisCall = typeof snapshotFn === 'function'
             && /^(execute_python|execute_bash|bash)$/.test(String(mapped || ''));
-          let outputsBefore = null;
-          if (snapshotThisCall) {
-            try { outputsBefore = await snapshotFn({ signal }); } catch (_) { outputsBefore = null; }
-          }
           try {
-            result = await executeWith3h59Checkpoint({
-              adapter: loadEngineAdapter(),
-              mapped,
-              execArgs,
-              runExecutor,
-              executors,
-              fileEditCkpt,
-            });
+            result = await limits.run(signal, async (toolSignal, checkActive) => {
+              let outputsBefore = null;
+              if (snapshotThisCall) {
+                try { outputsBefore = await snapshotFn({ signal: toolSignal }); } catch (_) { outputsBefore = null; }
+              }
+              checkActive();
+              const output = await executeWith3h59Checkpoint({
+                adapter: loadEngineAdapter(), mapped, execArgs, executors, fileEditCkpt,
+                runExecutor: () => runExecutor(toolSignal, checkActive),
+                checkActive,
+              });
+              checkActive();
+              if (snapshotThisCall && outputsBefore) {
+                try {
+                  const outputsAfter = await snapshotFn({ signal: toolSignal });
+                  const changed = diffOutputSnapshots(outputsBefore, outputsAfter);
+                  if (changed) {
+                    stepOutputs.changedOutputs = changed;
+                    const removed = changed.filter(path => !Object.hasOwn(outputsAfter, path));
+                    if (removed.length) stepOutputs.removedOutputs = removed;
+                    stepOutputs.mutated = changed.length > 0;
+                  }
+                } catch (_) { /* unknown → the gate stays conservative */ }
+              }
+              return output;
+            }, mapped);
           } catch (err) {
-            if (err && err.stopLoop) {
+            if (signal?.aborted) bail(iteration);
+            if (err instanceof ExecutionLimit) {
+              cacheHit = true;
+              const uncertain = attempted && !REPLAYABLE_READ.test(mapped);
+              const recoverable = attempted && !uncertain && err.code === 'tool_timeout';
+              if (!recoverable) stopReason = uncertain ? 'tool_outcome_unknown' : err.code;
+              result = 'ERROR: ' + err.code + '. ' + (uncertain
+                ? 'Acción sin confirmar. Comprueba el resultado antes de repetirla.'
+                : recoverable ? 'La lectura tardó demasiado. Prueba con una consulta más breve.' : err.message);
+            } else if (err && err.stopLoop) {
+              telemetry?.record({ stepIndex: steps.length, type: 'tool_call', toolName: mapped,
+                status: 'error', isError: true, result: err.code, durationMs: Date.now() - toolStartedAt });
               const classified = err.classified || classifyLoopError({ code: err.code || 'tool_retry_exhausted', err });
               onEvent({
                 type: 'error',
@@ -3170,18 +3355,7 @@ async function runAgentLoopInner({
                 errorMessage: classified.message,
               };
             }
-            if (signal?.aborted) bail(iteration);
-            result = `ERROR: ${err?.message || String(err)}`;
-          }
-          if (snapshotThisCall && outputsBefore) {
-            try {
-              const outputsAfter = await snapshotFn({ signal });
-              const changed = diffOutputSnapshots(outputsBefore, outputsAfter);
-              if (changed) {
-                stepOutputs.changedOutputs = changed;
-                stepOutputs.mutated = changed.length > 0;
-              }
-            } catch (_) { /* unknown → the gate stays conservative */ }
+            if (!(err instanceof ExecutionLimit)) result = `ERROR: ${err?.message || String(err)}`;
           }
           lastProgressAt = Date.now();
         }
@@ -3209,6 +3383,13 @@ async function runAgentLoopInner({
         }
       }
 
+      // A killed renderer cannot attest to a file. Stop before sanitization
+      // or a sibling edit, and before the no-output document retry loop.
+      if ((mapped === 'verify_visual' || mapped === 'render_preview')
+          && typeof result === 'string' && result.startsWith('ERROR: renderer_resource_limit. ')) {
+        stopReason = 'renderer_resource_limit';
+      }
+      if (share && attempted && !cacheHit && !stopReason && typeof result === 'string') group.text = result;
       // ── F7 (multimodal) hook — any object result ───────────────────────
       // A tool may return an object instead of a plain string
       // ({ text, __f7Image?: { base64, mediaType }, __thumbs?: [...] }).
@@ -3233,7 +3414,7 @@ async function runAgentLoopInner({
           && !SAME_TURN_CACHE_EXCLUDE_RE.test(String(mapped || name || ''))) {
           adCache.cacheIdenticalToolCallSameTurn(mapped, args, { turn: sameTurnCache, result });
         }
-        if (String(result).startsWith('ERROR:')) {
+        if (!stopReason && String(result).startsWith('ERROR:')) {
           const uniqueness = /old_str occurs more than once|old_str not found|old_str must not be empty/i.test(String(result));
           if (!uniqueness) {
             const w64 = loadEngine3h64();
@@ -3352,7 +3533,7 @@ async function runAgentLoopInner({
           }
         }
       } catch (_) { /* 3H65 result hygiene fail-open */ }
-      observationHistory.push(result);
+      if (!replayedRead) observationHistory.push(result);
       if (String(result).startsWith('ERROR:')) {
         deadLetterHistory.push({ tool: mapped, name: mapped, code: 'tool_error' });
       } else {
@@ -3368,9 +3549,12 @@ async function runAgentLoopInner({
       }
       parallelFinished.push({ id: call && call.id, call, result });
       const ok = !String(result).startsWith('ERROR:');
+      if (ok) Object.assign(stepOutputs, outputReceipt(mapped, args, result));
+      if (ok && canReuseRead) lastToolArgsByName.set(mapped, args);
       steps.push({
         iteration,
         tool: mapped,
+        ...(call?.id ? { callId: call.id } : {}),
         args,
         ok,
         resultPreview: previewOf(result, 400),
@@ -3381,6 +3565,13 @@ async function runAgentLoopInner({
         ...stepOutputs,
         ...(mapped === 'verify_visual' && !ok && isRendererUnavailable(result) ? { renderUnavailable: true } : {}),
       });
+      if (telemetry) {
+        const step = steps[steps.length - 1];
+        telemetry.record({
+          stepIndex: steps.length - 1, type: 'tool_call', toolName: mapped,
+          args, result, status: ok ? 'completed' : 'error', isError: !ok, durationMs: step.durationMs,
+        });
+      }
       // A verified Office repair is progress, not an A-B-A-B loop. Start a
       // fresh oscillation window so readback after the successful check can
       // proceed; failed checks and all other tool pairs keep the cut intact.
@@ -3391,13 +3582,14 @@ async function runAgentLoopInner({
         pinnedContext.inspectCallId = (call && call.id) || `call_${iteration}_${mapped}`;
         pinnedContext.inspectContent = String(result);
       }
+      stopReason ||= limits.record(mapped, ok, attempted);
       onEvent({
         type: 'tool_result',
         iteration,
         tool: mapped,
         ok,
         preview: previewOf(result, 400),
-        label: ok ? 'Verificando resultado' : 'Reintentando',
+        label: ok ? 'Verificando resultado' : stopReason ? 'Acción detenida' : 'Reintentando',
         description,
         callId: call && call.id,
         thumbs: thumbsEnabled ? thumbsToDataUrls(resultThumbs) : undefined,
@@ -3407,6 +3599,7 @@ async function runAgentLoopInner({
         tool_call_id: call.id || `call_${iteration}_${mapped}`,
         content: String(result),
       });
+      if (stopReason) return stopAtLimit(stopReason, onEvent, iteration, steps, verificationAttempts);
       // F7 (multimodal): hand the tool-produced image to the next LLM call.
       if (f7Image) {
         try {
@@ -3502,9 +3695,10 @@ async function runAgentLoopInner({
 
   bail(cap);
   const pendingVerification = needsVerification(steps).needed;
+  if (pendingVerification) finalText = 'No pude verificar el archivo antes de agotar los pasos.';
   onEvent({
     type: 'final',
-    text: pendingVerification ? 'No pude verificar el archivo antes de agotar los pasos.' : finalText,
+    text: finalText,
     iterations: cap,
     label: pendingVerification ? 'Sin verificar' : 'Límite de pasos',
     verified: false,
@@ -3525,6 +3719,7 @@ async function runAgentLoopInner({
         const adapter = loadEngineAdapter();
         if (w64 && typeof w64.persistLatencyRingClosed === 'function' && adapter) {
           w64.persistLatencyRingClosed({
+            includeSnapshot: false,
             kind: 'turn_end',
             startedAt: turnStartedAt,
             now: Date.now(),
@@ -3533,50 +3728,16 @@ async function runAgentLoopInner({
           });
         }
       } catch (_) { /* 3H64 turn latency fail-open */ }
-      if (w62 && threadId && typeof w62.persistSessionCheckpointClosed === 'function') {
-        const ckptState = { messages, steps, stoppedReason, finalText, remaining: Math.max(0, cap - steps.length) };
-        try {
-          const w64 = loadEngine3h64();
-          const adapter = loadEngineAdapter();
-          if (w64 && typeof w64.applyCheckpointResumeClosed === 'function' && adapter) {
-            w64.applyCheckpointResumeClosed({
-              persist: true,
-              resume: false,
-              state: ckptState,
-              payload: ckptState,
-              remaining: ckptState.remaining,
-              list: [ckptState],
-              replayToolResultsOnResume: adapter.replayToolResultsOnResume,
-              boundStepsOnCheckpointResume: adapter.boundStepsOnCheckpointResume,
-              crc32CheckOnCheckpointLoad: adapter.crc32CheckOnCheckpointLoad,
-              gzipCheckpointIfOver64KiB: adapter.gzipCheckpointIfOver64KiB,
-              pruneCheckpointsKeepLastN: adapter.pruneCheckpointsKeepLastN,
-              crc32StampOnCheckpointSave: adapter.crc32StampOnCheckpointSave,
-              persistFn: (packed) => {
-                w62.persistSessionCheckpointClosed({
-                  sessionKey: threadId,
-                  state: Object.assign({}, ckptState, {
-                    crc32: packed && packed.crc32,
-                    gzipped: packed && packed.gzipped,
-                  }),
-                  root: persistRoot,
-                });
-              },
-            });
-          } else {
-            w62.persistSessionCheckpointClosed({
-              sessionKey: threadId,
-              state: ckptState,
-              root: persistRoot,
-            });
-          }
-        } catch (_) {
-          w62.persistSessionCheckpointClosed({
-            sessionKey: threadId,
-            state: ckptState,
-            root: persistRoot,
-          });
-        }
+      // Retain only the successful completion marker for diagnostic readers
+      // that explicitly request persistence. Never write prompts, model
+      // output, tool inputs/results or a cancelled turn to this legacy store.
+      if (persistRoot && threadId && !signal?.aborted && stoppedReason === 'final'
+          && typeof w62?.persistSessionCheckpointClosed === 'function') {
+        w62.persistSessionCheckpointClosed({
+          sessionKey: threadId,
+          state: { stoppedReason, canResume: false },
+          root: persistRoot,
+        });
       }
     } catch (_) { /* 3H62 fail-open */ }
   }

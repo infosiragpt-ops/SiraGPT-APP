@@ -99,7 +99,7 @@ export class DocumentSandboxProcessor {
       if (!originalInputs.length || originalInputs.length !== storedInputs.length) throw new DocSandboxError('E_VALIDATION', 422);
       const instructionsBytes = await storage.get(scope, job.instructionsKey, undefined, controller.signal);
       const instructions = decodeDocumentInstructions(instructionsBytes);
-      const inventories = await validator.inspect(originalInputs, controller.signal);
+      const inventories = await validator.inspect(originalInputs, controller.signal, instructions);
       await repository.heartbeat(lease, leaseMs);
       const { baseUsage, previousTurns, remainingUsd, remainingTokens, remainingTurns } = calculateAttemptBudget(job, this.config);
       engine = engineFactory(this.enginePersistence(lease, baseUsage, previousTurns));
@@ -128,7 +128,7 @@ export class DocumentSandboxProcessor {
       if (!plan.notPossible.length) {
         beginPhase('editing');
         await repository.transition(lease, 'editing');
-        const edited = await engine.run(session, { ...shared, stage: 'edit', approvedPlan: plan }, (event) => this.recordEvent(lease, event));
+        const edited = await engine.run(session, { ...shared, stage: 'edit', approvedPlan: structuredClone(plan) }, (event) => this.recordEvent(lease, event));
         const classified = classifyEditedResponse(plan, edited);
         outcome = classified.outcome;
         if (outcome === 'not_possible') {

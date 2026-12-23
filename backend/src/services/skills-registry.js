@@ -1,7 +1,5 @@
 'use strict';
 
-const crypto = require('crypto');
-
 const SKILL_DIR = Object.freeze({
   information: 'information',
   document: 'document',
@@ -44,7 +42,7 @@ function registerSkill(descriptor) {
       toolCalls: descriptor.estimatedCost?.toolCalls ?? 0,
       latencyMsP95: descriptor.estimatedCost?.latencyMsP95 ?? 3000,
     },
-    clearance: descriptor.clearance || 'authenticated',
+    clearance: descriptor.clearance === undefined ? 'authenticated' : descriptor.clearance,
     failureRecovery: descriptor.failureRecovery || '',
     outputKind: descriptor.outputKind || 'text',
     tags: Array.isArray(descriptor.tags) ? [...descriptor.tags] : [],
@@ -56,6 +54,7 @@ function registerSkill(descriptor) {
     metadata: descriptor.metadata || {},
   };
 
+  if (existing) unregisterSkill(skill.id);
   registry.set(skill.id, skill);
 
   if (!categoryIndex.has(skill.category)) categoryIndex.set(skill.category, new Set());
@@ -91,12 +90,72 @@ function unregisterSkill(id) {
   return true;
 }
 
-function getSkill(id) {
-  return registry.get(id) || null;
+// Keep the catalog boundary independent of tool dispatch and billing. This
+// method receives authenticated account data only, never request parameters.
+const levels = ['public', 'authenticated', 'paid', 'enterprise', 'admin'];
+function clearanceForUser(user) {
+  if (!user?.id) return 'public';
+  switch (typeof user.plan === 'string' && user.plan.toUpperCase()) {
+    case 'PRO':
+    case 'PRO_MAX': return 'paid';
+    case 'ENTERPRISE': return 'enterprise';
+    default: return 'authenticated';
+  }
+}
+
+function allowed(skill, opts, fallback = 'authenticated') {
+  if (!skill) return false;
+  const provided = opts?.userClearance ?? opts?.clearance ?? fallback;
+  const index = levels.indexOf(skill.clearance);
+  return index >= 0 && index <= Math.max(0, levels.indexOf(provided));
+}
+
+function getSkill(id, opts) {
+  // A bare lookup is used by the internal manifest/bridge loaders for all
+  // published descriptors. Requests and execution always supply a scope.
+  const skill = registry.get(id);
+  return allowed(skill, opts, opts === undefined ? 'enterprise' : 'authenticated') ? skill : null;
+}
+
+function normalized(value) {
+  if (typeof value !== 'string') return '';
+  return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+const spanish = new Map([
+  ['rag_grounded_qa', 'responder con citas de mi biblioteca'],
+  ['web_research_citations', 'búsqueda web buscar en internet investigar fuentes referencias citas'],
+  ['deep_document_analysis', 'análisis de documentos revisar archivos analizar documento'],
+  ['cross_document_synthesis', 'comparar documentos síntesis de archivos'],
+  ['code_generation_tests', 'programación pruebas de código programar depurar'],
+  ['data_analysis_viz', 'analizar datos estadísticas gráficos tablas excel'],
+  ['presentation_generation', 'crear presentación diapositivas powerpoint pptx'],
+  ['long_running_task', 'tareas largas por etapas'],
+  ['conversational_answer', 'conversar respuesta'],
+  ['memory_enhanced_qa', 'memoria recordar preferencias'],
+  ['session_orchestration', 'historial conversaciones coordinar agentes'],
+  ['image_generation', 'generar imágenes imagen ilustración'],
+  ['document_generation', 'crear documentos word docx pdf redactar informe'],
+  ['biblioteca_deposit', 'guardar en biblioteca'],
+]);
+
+function searchable(skill) {
+  return normalized([skill.id, skill.category, skill.label, skill.description, ...skill.tags, spanish.get(skill.id)].join(' '));
+}
+
+function searchSkills(query, opts = {}) {
+  const text = normalized(query);
+  if (!text) return [];
+  return listSkills({ ...opts, query: text, limit: opts.limit ?? 20 });
 }
 
 function listSkills(opts = {}) {
-  let skills = [...registry.values()];
+  // Narrow by the requested category or tag before normalizing searchable
+  // text. Visibility always precedes matching, ranking, and limiting.
+  const candidates = opts.category ? categoryIndex.get(opts.category) : opts.tag ? tagIndex.get(opts.tag) : undefined;
+  if ((opts.category || opts.tag) && !candidates) return [];
+  const selected = candidates ? [...candidates].map(id => registry.get(id)) : [...registry.values()];
+  let skills = selected.filter(skill => allowed(skill, opts));
 
   if (opts.category) {
     skills = skills.filter(s => s.category === opts.category);
@@ -106,25 +165,17 @@ function listSkills(opts = {}) {
     skills = skills.filter(s => s.tags.includes(opts.tag));
   }
 
-  if (opts.clearance) {
-    const clearanceOrder = ['public', 'authenticated', 'paid', 'enterprise'];
-    const maxIdx = clearanceOrder.indexOf(opts.clearance);
-    if (maxIdx >= 0) {
-      skills = skills.filter(s => clearanceOrder.indexOf(s.clearance) <= maxIdx);
-    }
-  }
-
   if (opts.outputKind) {
     skills = skills.filter(s => s.outputKind === opts.outputKind);
   }
 
   if (opts.query) {
-    const q = opts.query.toLowerCase();
-    skills = skills.filter(s =>
-      s.label.toLowerCase().includes(q) ||
-      s.description.toLowerCase().includes(q) ||
-      s.tags.some(t => t.toLowerCase().includes(q))
-    );
+    const q = normalized(opts.query);
+    const terms = tokenizeIntent(q);
+    skills = skills.filter(skill => {
+      const fields = searchable(skill);
+      return Boolean(q && (fields.includes(q) || (terms.length >= 2 && terms.every(term => fields.includes(term)))));
+    });
   }
 
   skills.sort((a, b) => a.order - b.order);
@@ -146,10 +197,13 @@ function recommendSkills(intent, signals = {}) {
   const intentStr = typeof intent === 'string'
     ? intent
     : (intent && (intent.query || intent.text || intent.intent)) || '';
+  const intentLower = normalized(typeof intentStr === 'string' ? intentStr.slice(0, 1000) : '');
+  const terms = tokenizeIntent(intentLower);
   const candidates = [];
 
   for (const skill of registry.values()) {
-    const score = computeRelevanceScore(skill, intentStr, signals);
+    if (!allowed(skill, signals)) continue;
+    const score = computeRelevanceScore(skill, intentLower, terms, signals);
     if (score > 0) {
       candidates.push({ skill, score });
     }
@@ -157,60 +211,57 @@ function recommendSkills(intent, signals = {}) {
 
   candidates.sort((a, b) => b.score - a.score);
 
-  return candidates.slice(0, signals.limit || 5).map(c => c.skill);
+  const limit = Number.isInteger(signals.limit) && signals.limit >= 0 ? signals.limit : 5;
+  return candidates.slice(0, limit).map(c => c.skill);
 }
 
-function computeRelevanceScore(skill, intent, signals) {
+function computeRelevanceScore(skill, intentLower, terms, signals) {
   let score = 0;
 
-  const intentLower = (typeof intent === 'string' ? intent : '').toLowerCase();
-  const terms = tokenizeIntent(intentLower);
-  const categoryLower = skill.category.toLowerCase();
-  const descLower = skill.description.toLowerCase();
-  const labelLower = skill.label.toLowerCase();
+  const alias = normalized(spanish.get(skill.id));
+  const categoryLower = normalized(skill.category);
+  const descLower = normalized(skill.description);
+  const labelLower = normalized(skill.label);
 
   // Only credit whole-intent matches when the intent is non-empty —
   // String.includes('') is ALWAYS true, so a blank intent used to give every
   // skill +0.5 and return the first 5 as bogus "recommendations".
   if (intentLower) {
+    if (normalized(skill.id) === intentLower) score += 1;
+    if (alias.includes(intentLower)) score += 0.4;
     if (categoryLower === intentLower) score += 0.4;
     if (labelLower.includes(intentLower)) score += 0.3;
     if (descLower.includes(intentLower)) score += 0.2;
   }
   for (const term of terms) {
+    if (alias.includes(term)) score += 0.15;
     if (labelLower.includes(term)) score += 0.15;
     if (descLower.includes(term)) score += 0.1;
-    if (skill.tags.some(t => t.toLowerCase().includes(term))) score += 0.12;
+    if (skill.tags.some(t => normalized(t).includes(term))) score += 0.12;
   }
 
   if (signals.hasDocuments && skill.category === 'document') score += 0.3;
   if (signals.hasCode && skill.category === 'code') score += 0.3;
   if (signals.needsResearch && skill.category === 'research') score += 0.3;
-  if (signals.needsAnalysis && skill.category === 'analysis') score += 0.3;
+  if (signals.needsAnalysis && (skill.category === 'analysis' || skill.category === 'data')) score += 0.3;
 
-  if (signals.tags) {
-    for (const tag of signals.tags) {
+  if (Array.isArray(signals.tags)) {
+    for (const tag of new Set(signals.tags.slice(0, 50))) {
       if (skill.tags.includes(tag)) score += 0.1;
     }
   }
-
-  if (skill.clearance === 'enterprise' && signals.userClearance !== 'enterprise') score *= 0.1;
-  if (skill.clearance === 'paid' && !['paid', 'enterprise'].includes(signals.userClearance)) score *= 0.3;
 
   return score;
 }
 
 function tokenizeIntent(input) {
   const stop = new Set(['the', 'and', 'for', 'with', 'from', 'para', 'con', 'los', 'las', 'que']);
-  return String(input || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .split(/[^a-z0-9_-]+/)
-    .filter(term => term.length >= 3 && !stop.has(term));
+  const terms = input.split(/[^a-z0-9_-]+/).filter(term => term.length >= 3 && !stop.has(term));
+  return [...new Set(terms)].slice(0, 48);
 }
 
 function verifyPrerequisites(skillId, context = {}) {
-  const skill = registry.get(skillId);
+  const skill = getSkill(skillId, context);
   if (!skill) return { ok: false, missing: ['skill_not_found'] };
 
   const have = new Set();
@@ -231,32 +282,25 @@ function verifyPrerequisites(skillId, context = {}) {
   return { ok: missing.length === 0, missing };
 }
 
-function getCategories() {
-  const cats = {};
-  for (const [category, ids] of categoryIndex) {
-    cats[category] = ids.size;
+function getStats(opts = {}) {
+  const categories = new Map(), tags = new Map();
+  let totalSkills = 0;
+  // Filters need IDs, but visible counts must not use the global index sizes.
+  for (const skill of registry.values()) {
+    if (!allowed(skill, opts)) continue;
+    totalSkills++;
+    categories.set(skill.category, (categories.get(skill.category) || 0) + 1);
+    for (const tag of new Set(skill.tags)) tags.set(tag, (tags.get(tag) || 0) + 1);
   }
-  return cats;
+  return { totalSkills, categories: Object.fromEntries(categories), tags: Object.fromEntries(tags) };
 }
 
-function getTags() {
-  const tags = {};
-  for (const [tag, ids] of tagIndex) {
-    tags[tag] = ids.size;
-  }
-  return tags;
+function getCategories(opts) {
+  return getStats(opts).categories;
 }
 
-function getStats() {
-  return {
-    totalSkills: registry.size,
-    categories: Object.fromEntries(
-      [...categoryIndex.entries()].map(([k, v]) => [k, v.size])
-    ),
-    tags: Object.fromEntries(
-      [...tagIndex.entries()].map(([k, v]) => [k, v.size])
-    ),
-  };
+function getTags(opts) {
+  return getStats(opts).tags;
 }
 
 function reset() {
@@ -538,6 +582,8 @@ module.exports = {
   unregisterSkill,
   getSkill,
   listSkills,
+  searchSkills,
+  clearanceForUser,
   recommendSkills,
   verifyPrerequisites,
   getCategories,

@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 import Head from 'next/head';
 import { useRouter, useSearchParams } from 'next/navigation';
 import apiClient from '@/lib/api';
+import { useAuth } from '@/lib/auth-context-integrated';
+import { authSessionSignal } from '@/lib/authenticated-fetch';
 import {
     Download,
     Search,
@@ -82,12 +84,33 @@ const TYPE_ICON: Record<MediaType, React.ReactNode> = {
 };
 
 const MediaLibrary: React.FC = () => {
+    const { user, sessionStatus } = useAuth();
+    if (sessionStatus !== 'authenticated' || !user?.id) return null;
+    return <LibraryVisit key={user.id} />;
+};
+
+function LibraryVisit() {
+    const [session] = useState(authSessionSignal);
+    const [expired, setExpired] = useState(false);
+    React.useLayoutEffect(() => {
+        if (session.aborted) return;
+        const expire = () => setExpired(true);
+        session.addEventListener('abort', expire);
+        return () => session.removeEventListener('abort', expire);
+    }, [session]);
+    if (session.aborted || expired) return null;
+    return <LibraryContent session={session} />;
+}
+
+function LibraryContent({ session }: { session: AbortSignal }) {
+    const searchParams = useSearchParams();
     const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
     const [currentPage, setCurrentPage] = useState(1);
     const [totalPages, setTotalPages] = useState(1);
-    const [filterType, setFilterType] = useState<FilterType>('all');
+    const [filterType, setFilterType] = useState<FilterType>(() => searchParams.get('tab') === 'research' ? 'references' : 'all');
+    const [revision, refreshMedia] = React.useReducer((n: number) => n + 1, 0);
     const [searchQuery, setSearchQuery] = useState('');
     const [showModal, setShowModal] = useState(false);
     const [selectedMedia, setSelectedMedia] = useState<MediaItem | null>(null);
@@ -105,39 +128,55 @@ const MediaLibrary: React.FC = () => {
     // Surfaced alongside chat-generated artifacts in the "Apps web" tab.
     const [webappProjects, setWebappProjects] = useState<Project[]>([]);
     const router = useRouter();
-    const searchParams = useSearchParams();
-
+    // A deep link to a collection needs no media or projects request.
     useEffect(() => {
-        if (searchParams.get('tab') === 'research') setFilterType('references');
+        if (searchParams.get('tab') === 'research') {
+            setFilterType('references');
+            setCurrentPage(1);
+            closeMediaModal();
+        }
     }, [searchParams]);
 
-    const fetchMediaItems = async (page: number, typeFilter: FilterType) => {
-        if (typeFilter === 'references') {
-            setLoading(false);
-            setError(null);
-            return;
-        }
-        setLoading(true);
+    // A page, filter or account change retires the whole request, including
+    // its error/finally callbacks. An older response cannot replace this tab.
+    React.useLayoutEffect(() => {
         setError(null);
-        try {
-            const params: { page: number; limit: number; type?: MediaType } = { page, limit: 20 };
-            if (typeFilter !== 'all') {
-                params.type = typeFilter;
-            }
-            const data = await apiClient.getMediaLibrary(params);
-            setMediaItems(data.items);
-            setCurrentPage(data.currentPage);
-            setTotalPages(data.totalPages || 1);
-        } catch (err: any) {
-            setError(err.message || 'No se pudieron cargar los archivos');
-        } finally {
-            setLoading(false);
-        }
-    };
+        setLoading(filterType !== 'references');
+        setMediaItems([]);
+        setTotalPages(1);
+    }, [filterType, currentPage]);
 
     useEffect(() => {
-        fetchMediaItems(currentPage, filterType);
-    }, [currentPage, filterType]);
+        if (filterType === 'references' || session.aborted) return;
+        let cancelled = false;
+        const active = () => !cancelled && !session.aborted;
+        const params = { page: currentPage, limit: 20, type: filterType === 'all' ? undefined : filterType };
+        setLoading(true);
+        setError(null);
+        apiClient.getMediaLibrary(params)
+            .then(data => {
+                if (!active()) return;
+                if (!Array.isArray(data?.items) || data.currentPage !== currentPage ||
+                    !Number.isSafeInteger(data.totalPages) || data.totalPages < 1 ||
+                    data.items.some((item: MediaItem) => !item || !Object.hasOwn(TYPE_ICON, item.type) ||
+                        (filterType !== 'all' && item.type !== filterType))) {
+                    throw new Error('invalid_library_page');
+                }
+                if (currentPage > data.totalPages) {
+                    setCurrentPage(data.totalPages);
+                    return;
+                }
+                setMediaItems(data.items);
+                setTotalPages(data.totalPages);
+            })
+            .catch(() => {
+                if (active()) setError('No se pudieron cargar los archivos.');
+            })
+            .finally(() => {
+                if (active()) setLoading(false);
+            });
+        return () => { cancelled = true; };
+    }, [currentPage, filterType, revision, session]);
 
     // Pull the user's "App web" projects for the webapp/all tabs. Failures
     // are non-fatal — the artifact grid still renders without them.
@@ -150,7 +189,7 @@ const MediaLibrary: React.FC = () => {
         projectsService
             .list({ sort: 'activity' })
             .then((projects) => {
-                if (!cancelled) setWebappProjects(projects);
+                if (!cancelled && !session.aborted) setWebappProjects(Array.isArray(projects) ? projects : []);
             })
             .catch(() => {
                 if (!cancelled) setWebappProjects([]);
@@ -158,7 +197,7 @@ const MediaLibrary: React.FC = () => {
         return () => {
             cancelled = true;
         };
-    }, [filterType]);
+    }, [filterType, session]);
 
     // Apply the same client-side search to project cards.
     const visibleProjects = useMemo(() => {
@@ -185,15 +224,13 @@ const MediaLibrary: React.FC = () => {
         setWebappPreviewHtml('');
         apiClient
             .getMediaArtifactBlob(source)
-            .then((blob) => {
-                if (cancelled) return;
+            .then(async (blob) => {
+                if (cancelled || session.aborted) return;
+                const text = selectedMedia.type === 'webapp' ? await blob.text() : '';
+                if (cancelled || session.aborted) return;
                 objectUrl = URL.createObjectURL(blob);
+                setWebappPreviewHtml(text);
                 setArtifactUrl(objectUrl);
-                if (selectedMedia.type === 'webapp') {
-                    blob.text().then((text) => {
-                        if (!cancelled) setWebappPreviewHtml(text);
-                    }).catch(() => {});
-                }
             })
             .catch((e: any) => {
                 if (!cancelled) setArtifactError(e?.message || 'No se pudo cargar el archivo');
@@ -205,7 +242,7 @@ const MediaLibrary: React.FC = () => {
             cancelled = true;
             if (objectUrl) URL.revokeObjectURL(objectUrl);
         };
-    }, [selectedMedia]);
+    }, [selectedMedia, session]);
 
     const handleNextPage = () => {
         if (currentPage < totalPages) setCurrentPage((prev) => prev + 1);
@@ -240,29 +277,23 @@ const MediaLibrary: React.FC = () => {
     // "Open in new tab" for a webapp artifact. The tab gets a static
     // wrapper that embeds the artifact bytes (fetched with auth) into
     // a sandboxed opaque-origin iframe — never top-level agent HTML.
-    const openWebappInNewTab = (source: string | null, filename: string) => {
-        if (!source) return;
-        apiClient
-            .getMediaArtifactBlob(source)
-            .then((blob) => blob.text())
-            .then((text) => {
-                const payload = JSON.stringify(text).replace(/</g, '\\u003c');
-                const escapedTitle = filename.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
-                const wrapper = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapedTitle}</title>
-<style>html,body{margin:0;height:100%;background:#fff}iframe{display:block;width:100%;height:100%;border:0}</style>
-</head><body><iframe id="frame" sandbox="allow-scripts allow-forms allow-popups allow-modals" title="${escapedTitle}"></iframe>
-<script>
-(function(){
-  var doc = ${payload};
-  var f = document.getElementById('frame');
-  f.srcdoc = doc;
-})();
-</script></body></html>`;
-                const url = URL.createObjectURL(new Blob([wrapper], { type: 'text/html' }));
-                window.open(url, '_blank', 'noopener,noreferrer');
-                setTimeout(() => URL.revokeObjectURL(url), 30_000);
-            })
-            .catch(() => {});
+    // Open the reviewed text synchronously inside an isolated iframe.
+    // The local preview URL is a blob and cannot be read via the API.
+    const openWebappInNewTab = (html: string, filename: string) => {
+        if (session.aborted) return;
+        const wrapper = document.implementation.createHTMLDocument(filename);
+        wrapper.body.style.margin = '0';
+        const frame = wrapper.createElement('iframe');
+        frame.title = filename;
+        frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-popups allow-modals');
+        frame.style.cssText = 'display:block;width:100vw;height:100vh;border:0';
+        frame.srcdoc = html;
+        wrapper.body.append(frame);
+        const url = URL.createObjectURL(new Blob(['<!doctype html>', wrapper.documentElement.outerHTML], {
+            type: 'text/html;charset=utf-8',
+        }));
+        window.open(url, '_blank', 'noopener,noreferrer');
+        setTimeout(() => URL.revokeObjectURL(url), 30_000);
     };
 
     const closeMediaModal = () => {
@@ -378,11 +409,14 @@ const MediaLibrary: React.FC = () => {
                 <ResearchLibrary />
             ) : <>
             {loading && <p className="text-gray-600 text-center py-10">Cargando archivos…</p>}
-            {error && <p className="text-red-500 text-center py-10">Error: {error}</p>}
+            {error && <div role="alert" className="flex flex-wrap items-center justify-center gap-3 py-6 text-sm">
+                <p>{error}</p>
+                <button type="button" className="min-h-11 rounded-lg border px-4" onClick={refreshMedia}>Reintentar</button>
+            </div>}
 
             <div className="library-grid grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 xl:grid-cols-5">
                 {visibleProjects.map((project) => (
-                    <div
+                    <button type="button"
                         key={`project-${project.id}`}
                         className="library-card group cursor-pointer aspect-square"
                         onClick={() => router.push(`/projects/${project.id}`)}
@@ -395,11 +429,12 @@ const MediaLibrary: React.FC = () => {
                             </p>
                             <span className="text-xs text-[hsl(var(--muted-foreground))]">Empresa · App web</span>
                         </div>
-                    </div>
+                    </button>
                 ))}
                 {visibleItems.length > 0 ? (
                     visibleItems.map((item) => (
-                        <div
+                        <button type="button"
+                            aria-label={item.filename || item.prompt || TAB_LABELS[item.type]}
                             key={`${item.messageId}-${item.fileId || item.url || item.id}-${item.type}-${item.timestamp}`}
                             className="library-card group cursor-pointer aspect-square"
                             onClick={() => handleItemClick(item)}
@@ -456,10 +491,10 @@ const MediaLibrary: React.FC = () => {
                                     <Play className="w-8 h-8 text-[hsl(var(--foreground))]/80 opacity-0 group-hover:opacity-100 transition-opacity" />
                                 </div>
                             )}
-                        </div>
+                        </button>
                     ))
                 ) : (
-                    visibleProjects.length === 0 && !loading && (
+                    visibleProjects.length === 0 && !loading && !error && (
                         <div className="col-span-full library-empty py-12 px-6 flex flex-col items-center gap-4 text-center">
                             <div className="library-empty-badge">
                                 <Sparkles className="w-7 h-7" />
@@ -500,7 +535,7 @@ const MediaLibrary: React.FC = () => {
                     assets={imageAssets}
                     initialAssetId={imageAssetFromFile(selectedMedia, selectedMedia.chatId, selectedMedia.messageId).id}
                     onClose={closeMediaModal}
-                    onChanged={() => fetchMediaItems(currentPage, filterType)}
+                    onChanged={refreshMedia}
                 />
             )}
             {showModal && selectedMedia && selectedMedia.type !== 'image' && (
@@ -567,7 +602,7 @@ const MediaLibrary: React.FC = () => {
                                                         sandbox="allow-scripts allow-forms allow-popups allow-modals"
                                                     />
                                                     <button
-                                                        onClick={() => openWebappInNewTab(artifactUrl, selectedMedia.filename || 'App web')}
+                                                        onClick={() => openWebappInNewTab(webappPreviewHtml, selectedMedia.filename || 'App web')}
                                                         className="inline-flex items-center justify-center gap-2 bg-gray-700 hover:bg-gray-600 text-white px-4 py-2 rounded-lg text-sm font-medium transition self-center"
                                                     >
                                                         <ExternalLink className="w-4 h-4" />
@@ -629,6 +664,6 @@ const MediaLibrary: React.FC = () => {
             </>}
         </div>
     );
-};
+}
 
 export default MediaLibrary;

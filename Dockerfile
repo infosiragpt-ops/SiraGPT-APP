@@ -99,6 +99,9 @@ ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV HOSTNAME=0.0.0.0
 ENV PORT=3000
+# Next owns /api/health/ready before rewrites. A relative public API URL
+# cannot identify the sibling backend from inside this frontend container.
+ENV SIRA_DOCKER_HEALTH_ORIGIN=http://backend:5000
 
 # ─── Copy standalone output ─────────────────────────────────
 # Next.js `output: 'standalone'` copies minimal runtime files:

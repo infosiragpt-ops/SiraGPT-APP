@@ -440,6 +440,7 @@ async function compactChat({
   prisma,
   chatId,
   userId = null,
+  disableMemory = false,
   rows,
   previousSummary = '',
   previousMeta = null,
@@ -453,6 +454,7 @@ async function compactChat({
   if (!chatId || list.length === 0) return { ok: false, reason: 'nothing-to-compact' };
   if (inFlight.has(chatId)) return inFlight.get(chatId);
 
+  const memoryLease = userId && !disableMemory ? require('./memory/erasure').begin(userId) : null;
   const job = (async () => {
     const transcript = buildTranscript(list, { previousSummary, env });
     let summary = await summarizeWithModel({ transcript, previousSummary, complete, env });
@@ -485,30 +487,35 @@ async function compactChat({
     // Compaction is the natural moment to keep what matters: the folded
     // turns are about to leave the context, so durable facts in them go to
     // the user's memory vault (fire-and-forget, never blocks the turn).
-    scheduleMemoryExtraction({ userId, chatId, transcript, env });
+    if (memoryLease?.current()) scheduleMemoryExtraction({ userId, chatId, transcript, env, prisma });
     return { ok: true, summary, until, meta, coveredMessages: list.length, source };
   })().catch((error) => ({ ok: false, reason: error && error.message ? error.message : String(error) }))
-    .finally(() => inFlight.delete(chatId));
+    .finally(() => { memoryLease?.close(); inFlight.delete(chatId); });
 
   inFlight.set(chatId, job);
   return job;
 }
 
-function scheduleMemoryExtraction({ userId, chatId, transcript, env = process.env } = {}) {
+function scheduleMemoryExtraction({ userId, chatId, transcript, prisma, env = process.env } = {}) {
   if (!userId || !transcript) return false;
   const flag = String(env.SIRAGPT_COMPACTION_MEMORY || '').toLowerCase();
   if (flag === '0' || flag === 'off' || flag === 'false') return false;
-  setImmediate(async () => {
+  require('./memory/erasure').defer(userId, async lease => {
     try {
+      const { readAutomaticMemory } = require('./memory/automatic');
+      if (!await readAutomaticMemory(prisma, userId) || !lease.current()) return;
       // eslint-disable-next-line global-require
       const ltm = require('./long-term-memory');
       // eslint-disable-next-line global-require
       const client = require('./memory-llm-client').createMemoryLlmClient({ env });
       if (!client || typeof ltm.extractFacts !== 'function') return;
-      const facts = await ltm.extractFacts(client, String(transcript).slice(0, 12000), '');
-      if (!Array.isArray(facts) || !facts.length) return;
+      const facts = await ltm.extractFacts(client, String(transcript).slice(0, 12000), '',
+        async () => await readAutomaticMemory(prisma, userId) && lease.current());
+      if (!lease.current() || !Array.isArray(facts) || !facts.length) return;
       // eslint-disable-next-line global-require
-      const out = await require('./memory/vault').recordFacts(userId, facts, { source: `compaction:${String(chatId).slice(0, 40)}` });
+      const out = await require('./memory/vault').recordFacts(userId, facts, {
+        source: `compaction:${String(chatId).slice(0, 40)}`, automatic: true,
+      });
       if (out.stored || out.updated) console.log(`[context-compaction] memory kept ${out.stored} new / ${out.updated} reinforced fact(s) from folded turns (chat ${chatId})`);
     } catch (err) {
       console.warn(`[context-compaction] memory extraction skipped: ${err && err.message}`);

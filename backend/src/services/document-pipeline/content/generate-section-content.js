@@ -1,5 +1,6 @@
 const { DEFAULT_MODEL, resolveContentClient } = require('./llm-client');
-const { SECTION_CONTENT_SCHEMA, buildSystemPrompt, buildUserPrompt } = require('./prompts');
+const { SECTION_CONTENT_SCHEMA, TABLE_SECTION_SCHEMA, buildSystemPrompt, buildUserPrompt } = require('./prompts');
+const { tableTarget, normalizeTable } = require('../report-blocks');
 
 const REQUEST_TIMEOUT_MS = 25_000;
 
@@ -53,7 +54,8 @@ async function generateSectionContent({
   const effectiveModel = model && provider === resolved.provider ? model : resolved.model;
   const systemPrompt = buildSystemPrompt({ language, template: plan.template });
 
-  const tasks = plan.sections.map(async (section) => {
+  const tableIndex = tableTarget(plan);
+  const tasks = plan.sections.map(async (section, index) => {
     try {
       const completion = await client.chat.completions.create({
         model: effectiveModel,
@@ -70,7 +72,7 @@ async function generateSectionContent({
             }),
           },
         ],
-        response_format: { type: 'json_schema', json_schema: SECTION_CONTENT_SCHEMA },
+        response_format: { type: 'json_schema', json_schema: index === tableIndex ? TABLE_SECTION_SCHEMA : SECTION_CONTENT_SCHEMA },
         temperature: 0.4,
       }, { signal, timeout: REQUEST_TIMEOUT_MS });
 
@@ -79,11 +81,12 @@ async function generateSectionContent({
       const parsed = JSON.parse(raw);
       return {
         section,
+        ...(index === tableIndex ? { table: normalizeTable(parsed.table) } : {}),
         paragraph: String(parsed.paragraph || '').trim() || fallbackBlock(section).paragraph,
         bullets: Array.isArray(parsed.bullets) && parsed.bullets.length > 0
-          ? parsed.bullets.map((b) => String(b).trim()).filter(Boolean).slice(0, 5)
-          : fallbackBlock(section).bullets,
-        notes: String(parsed.notes || '').trim() || fallbackBlock(section).notes,
+          ? parsed.bullets.map((b) => String(b).trim()).filter(Boolean)
+          : [],
+        notes: String(parsed.notes || '').trim(),
       };
     } catch (err) {
       // One section failing should not poison the whole presentation.

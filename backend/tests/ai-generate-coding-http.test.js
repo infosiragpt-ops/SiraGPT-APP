@@ -1,0 +1,338 @@
+'use strict';
+
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { codingHttpApp, codingBody, projectId, projectName, steps, answer, update } = require('./helpers/coding-http-app');
+
+let h;
+before(async () => { h = await codingHttpApp(); });
+after(async () => {
+  if (!h) return;
+  await h.close();
+  assert.deepEqual(h.unexpected, []);
+  assert.deepEqual(h.failures, []);
+});
+
+function parse(text) {
+  const lines = text.trim().split('\n');
+  const frames = lines.filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+  return { lines, frames, cursor: lines.find(line => line.startsWith('id: '))?.slice(4),
+    text: frames.reduce((all, frame) => frame.replace ? frame.content : all + (frame.content || ''), '') };
+}
+
+test('Coding intent cannot replace the account gate', async () => {
+  const allowed = process.env.CODEX_AGENT_ALLOWED_USER_IDS;
+  process.env.CODEX_AGENT_ALLOWED_USER_IDS = 'someone-else';
+  try {
+    const response = await h.generate(codingBody('forbidden', { codingWorkspace: true }));
+    assert.equal(response.status, 403);
+    assert.equal((await response.json()).error, 'coding_forbidden');
+    assert.deepEqual(h.calls, []);
+    assert.deepEqual(h.effects, []);
+    assert.equal(h.counts.quota, 0);
+  } finally { process.env.CODEX_AGENT_ALLOWED_USER_IDS = allowed; }
+});
+
+test('A disabled control plane blocks a new Coding run before queue and quota', async () => {
+  const prior = process.env.SIRAGPT_AGENT_HARNESS;
+  process.env.SIRAGPT_AGENT_HARNESS = '0';
+  try {
+    const response = await h.generate(codingBody('harness-disabled', { permission: 'protected' }));
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error, 'coding_harness_unavailable');
+    assert.deepEqual(h.calls, []);
+    assert.deepEqual(h.effects, []);
+    assert.equal(h.counts.quota, 0);
+    assert.equal(h.db.rows.length, 0);
+  } finally {
+    if (prior == null) delete process.env.SIRAGPT_AGENT_HARNESS;
+    else process.env.SIRAGPT_AGENT_HARNESS = prior;
+  }
+});
+
+test('HTTP generator opens the bound Coding workspace and proves its changes on disk', async () => {
+  const body = codingBody('edit-on-disk');
+  const response = await h.generate(body);
+  const raw = await response.text();
+  assert.equal(response.status, 200, raw.slice(-480));
+  const result = parse(raw);
+  const diagnostic = JSON.stringify({ tail: raw.slice(-640), calls: h.calls.map(c => c.name),
+    effects: h.effects, unexpected: h.unexpected, failures: h.failures, plainCalls: h.generations.length });
+  assert.deepEqual(result.frames.filter(f => f.type === 'coding_workspace'),
+    [{ type: 'coding_workspace', chatId: 'chat-1', projectId, projectName }], diagnostic);
+  assert.equal(fs.readFileSync(h.file, 'utf8'), update, diagnostic);
+  assert.deepEqual(h.calls.map(c => c.name), steps.map(([name]) => name), diagnostic);
+  assert.equal(result.lines.filter(line => line === 'data: [DONE]').length, 1);
+  const saved = /^```agent-task-state\n([^\n]+)\n```\n\n([\s\S]*)$/u.exec(result.text);
+  assert.ok(saved, 'one agent state followed by user-visible text');
+  const state = JSON.parse(saved[1]);
+  assert.equal(saved[2], answer);
+  assert.equal(state.finalText, answer);
+  assert.equal(state.done, true);
+  assert.deepEqual(state.steps.flatMap(step => step.toolCalls.map(call => call.tool)), steps.map(([name]) => name));
+  assert.ok(state.steps.every(step => step.status === 'done'), JSON.stringify(state.steps.map(step => [step.status, step.label])));
+  assert.deepEqual(h.effects.map(e => e.action), ['list', 'inspect', 'save', 'test', 'inspect']);
+  assert.ok(h.effects.every(e => e.id === projectId));
+  assert.ok(h.calls.every(({ offered }) => offered.every(name =>
+    /^(project_|web_search$|read_url$|update_plan$|finalize$)/.test(name))), h.calls[0].offered.join(', '));
+  assert.match(h.calls[1].observation, /app\.test\.js/);
+  assert.match(h.calls[2].observation, /exports = 1/);
+  assert.match(h.calls[4].observation, /exports two/);
+  assert.match(h.calls[5].observation, /exports = 2/);
+  assert.deepEqual(h.db.rows.map(row => row.role), ['USER', 'ASSISTANT']);
+  assert.equal(h.db.rows[1].content, answer);
+  const metadata = h.db.rows[1].agentMetadata;
+  assert.ok(metadata?.traceId);
+  assert.ok(h.trace.length > 0);
+  assert.equal(metadata.steps.length, h.trace.length);
+  assert.ok(h.trace.every(row => row.messageId === h.db.rows[1].id && row.traceId === metadata.traceId));
+  assert.deepEqual(h.trace.filter(row => row.toolName).map(row => row.toolName), steps.slice(0, -1).map(([name]) => name));
+  assert.equal(metadata.toolCalls, 5);
+  assert.equal(h.counts.quota, 1);
+  assert.equal(h.counts.usage, 1);
+  assert.ok(result.cursor);
+  const snapshot = () => [h.calls.length, h.effects.length, h.counts.quota, h.counts.usage, h.db.rows.length, h.trace.length];
+  const beforeReplay = snapshot();
+  const response2 = await h.generate(body, result.cursor);
+  assert.equal(response2.status, 200);
+  const replay = parse(await response2.text());
+  assert.equal(replay.text, result.text);
+  assert.equal(replay.frames.filter(f => f.type === 'coding_workspace').length, 1);
+  assert.deepEqual(snapshot(), beforeReplay);
+  assert.equal(h.generations.length, 0);
+});
+
+for (const change of ['file', 'binding']) {
+  test('Coding stops before another model request on a concurrent ' + change + ' change', async () => {
+    const concurrent = 'module.exports = 77;\n';
+    const start = { calls: h.calls.length, effects: h.effects.length, trace: h.trace.length };
+    const chatId = 'chat-1';
+    fs.writeFileSync(h.file, 'module.exports = 1;\n');
+    h.script.index = 0;
+    h.script.beforeCall = name => {
+      if (name !== 'project_write') return;
+      if (change === 'binding') h.binding.current = { ...h.project, id: 'other-project' };
+      else fs.writeFileSync(h.file, concurrent);
+    };
+    try {
+      const body = codingBody('race-' + change, { chatId });
+      const response = await h.generate(body);
+      assert.equal(response.status, 200);
+      const result = parse(await response.text());
+      const visible = result.text.split('\n').at(-1);
+      assert.equal(fs.readFileSync(h.file, 'utf8'), change === 'file' ? concurrent : 'module.exports = 1;\n');
+      assert.match(visible, change === 'file' ? /archivo (?:ya )?cambió/i : /proyecto.*cambió/i);
+      assert.doesNotMatch(visible, /pasó la prueba|actualicé/i);
+      assert.deepEqual(h.calls.slice(start.calls).map(c => c.name), ['project_list', 'project_read', 'project_write']);
+      const effects = h.effects.slice(start.effects);
+      assert.ok(effects.every(e => e.id === projectId));
+      assert.ok(!effects.some(e => e.action === 'test' || e.action === 'write'));
+      assert.equal(h.generations.length, 0);
+      assert.equal(h.db.rows.at(-1).agentMetadata?.status, 'failed');
+      assert.equal(h.db.rows.at(-1).content, visible);
+      assert.ok(h.trace.slice(start.trace).some(step => step.toolName === 'project_write' && step.isError));
+    } finally {
+      h.script.beforeCall = null;
+      h.binding.current = h.project;
+    }
+  });
+}
+
+test('HTTP harness validates a long file after the command without returning the entire source to the model', async () => {
+  const { longUpdate, initial } = require('./helpers/coding-http-app');
+  fs.writeFileSync(h.file, initial);
+  h.script.index = 0;
+  h.script.steps = steps.map(([name, args]) => [name, name === 'project_write' ? { ...args, content: longUpdate } : args]);
+  try {
+    const result = parse(await (await h.generate(codingBody('long-readback'))).text());
+    assert.equal(fs.readFileSync(h.file, 'utf8'), longUpdate);
+    assert.equal(result.text.split('\n').at(-1), answer);
+    assert.equal(h.script.index, 6);
+    const page = JSON.parse(h.calls.at(-1).observation);
+    assert.ok(page.content.length < longUpdate.length);
+    assert.ok(page.complete && page.truncated && page.next);
+    assert.equal(h.db.rows.at(-1).content, answer);
+  } finally { h.script.steps = steps; }
+});
+
+for (const mode of ['allow', 'deny', 'conflict', 'deny-command', 'allow-edit']) {
+  test('Code reviews stay live and private with the real permission route on ' + mode, { timeout: 20000 }, async () => {
+    const { initial, editSteps } = require('./helpers/coding-http-app');
+    const approved = mode.startsWith('allow');
+    h.script.steps = mode === 'allow-edit' ? editSteps : steps;
+    const { createHash } = require('node:crypto');
+    const sha = value => createHash('sha256').update(value).digest('hex');
+    const start = { calls: h.calls.length, effects: h.effects.length, trace: h.trace.length };
+    fs.writeFileSync(h.file, initial);
+    h.script.index = 0;
+    const body = codingBody('protected-' + mode, { permission: 'protected' });
+    const response = await h.generate(body);
+    assert.equal(response.status, 200);
+    const decoder = new TextDecoder();
+    let raw = '', action;
+    const reader = response.body.getReader();
+    try {
+      while (!action) {
+        const part = await reader.read();
+        if (part.done) break;
+        raw += decoder.decode(part.value, { stream: true });
+        const line = raw.split('\n').slice(0, -1).find(line => line.startsWith('data: {') && line.includes('"permission_request"'));
+        if (line) action = JSON.parse(line.slice(6));
+      }
+      assert.ok(action, JSON.stringify({ steps: h.calls.slice(start.calls).map(c => c.name),
+        actions: h.effects.slice(start.effects).map(e => e.action), answer: parse(raw).text.split('\n').at(-1) }));
+      const { permissionId } = action;
+      const url = '/api/agent/permission/' + permissionId + '/project-review?chatId=';
+      const decide = decision => h.post('/api/agent/permission', { permissionId, decision });
+      try {
+        assert.equal(action.name, mode === 'allow-edit' ? 'project_edit' : 'project_write');
+        assert.equal(action.allowChatScope, false);
+        assert.deepEqual(JSON.parse(action.args), { chatId: 'chat-1', projectId, path: 'app.js',
+          revision: sha(initial), output: sha(update), bytes: Buffer.byteLength(update) });
+        assert.equal((await decide('allow')).status, 409);
+        assert.equal((await h.api(url + 'other-chat')).status, 404);
+        const read = await h.api(url + 'chat-1');
+        assert.equal(read.status, 200);
+        assert.match(read.headers.get('cache-control'), /no-store/);
+        assert.deepEqual(await read.json(), { ...JSON.parse(action.args), permissionId, before: initial, after: update });
+        assert.equal(fs.readFileSync(h.file, 'utf8'), initial);
+        if (mode === 'conflict') fs.writeFileSync(h.file, 'module.exports = 88;\n');
+        const permission = await decide(mode === 'deny' ? 'deny' : 'allow');
+        assert.equal(permission.status, 200);
+        assert.equal((await decide('allow')).status, 404);
+        assert.equal((await h.api(url + 'chat-1')).status, 404);
+      } finally { await decide('deny'); }
+      const commandExpected = approved || mode === 'deny-command';
+      let command;
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        raw += decoder.decode(part.value, { stream: true });
+        if (command) continue;
+        const line = raw.split('\n').slice(0, -1).filter(line =>
+          line.startsWith('data: {') && line.includes('"permission_request"'))[1];
+        if (!line) continue;
+        command = JSON.parse(line.slice(6));
+        const id = command.permissionId;
+        const reviewUrl = '/api/agent/permission/' + id + '/project-review?chatId=chat-1';
+        const resolve = decision => h.post('/api/agent/permission', { permissionId: id, decision });
+        try {
+          assert.equal(commandExpected, true);
+          assert.notEqual(id, permissionId);
+          assert.equal(command.name, 'project_exec');
+          assert.equal(command.allowChatScope, false);
+          assert.equal((await resolve('allow')).status, 409);
+          const details = JSON.stringify(steps[3][1]);
+          const meta = { chatId: 'chat-1', projectId, action: 'project_exec', output: sha(details), bytes: Buffer.byteLength(details) };
+          assert.deepEqual(JSON.parse(command.args), meta);
+          const review = await h.api(reviewUrl);
+          assert.equal(review.status, 200);
+          assert.deepEqual(await review.json(), { ...meta, permissionId: id, details });
+          assert.equal(h.effects.slice(start.effects).some(e => e.action === 'test'), false);
+          assert.equal((await resolve(approved ? 'allow' : 'deny')).status, 200);
+          assert.equal((await resolve('allow')).status, 404);
+        } finally { await resolve('deny'); }
+      }
+      const result = parse(raw);
+      assert.equal(result.frames.filter(f => f.type === 'permission_request').length, commandExpected ? 2 : 1);
+      assert.equal(h.effects.slice(start.effects).filter(e => e.action === 'test').length, approved ? 1 : 0);
+      const expected = commandExpected ? update : mode === 'deny' ? initial : 'module.exports = 88;\n';
+      assert.equal(fs.readFileSync(h.file, 'utf8'), expected);
+      const writes = h.effects.slice(start.effects).filter(e => e.action === 'save');
+      assert.equal(writes.length, mode === 'deny' ? 0 : 1);
+      assert.equal(h.calls.length - start.calls, approved ? 6 : mode === 'deny-command' ? 4 : 3);
+      assert.match(h.db.rows.at(-1).content, approved ? /Pasó la prueba/ : mode.startsWith('deny') ? /no se autorizó/ : /archivo cambió/);
+      assert.doesNotMatch(raw, /module\.exports|Ejecutando project_|--test|exports two/);
+      assert.doesNotMatch(JSON.stringify([h.db.rows.at(-1), h.trace.slice(start.trace)]), /module\.exports|exports two/);
+      assert.equal(h.generations.length, 0);
+    } finally { await reader.cancel().catch(() => {}); }
+  });
+}
+
+test('the Coding reply retains safe activity if trace storage fails and replay has no new effects', { timeout: 30000 }, async () => {
+  const { initial } = require('./helpers/coding-http-app');
+  fs.writeFileSync(h.file, initial);
+  h.script.index = 0;
+  h.script.steps = steps;
+  const current = () => [h.calls.length, h.effects.length, h.counts.quota, h.counts.usage, h.db.rows.length, h.trace.length];
+  const before = current();
+  const create = h.db.agentStep.createMany;
+  let failures = 0;
+  h.db.agentStep.createMany = async () => {
+    failures++;
+    throw Error('synthetic trace unavailable');
+  };
+  try {
+    const body = codingBody('trace-unavailable');
+    const response = await h.generate(body);
+    const result = parse(await response.text());
+    assert.equal(response.status, 200);
+    assert.equal(failures, 1);
+    const after = current();
+    assert.deepEqual(after.map((n, i) => n - before[i]), [steps.length, 5, 1, 1, 2, 0]);
+    assert.equal(fs.readFileSync(h.file, 'utf8'), update);
+    const saved = h.db.rows.at(-1);
+    assert.equal(saved.role, 'ASSISTANT');
+    assert.equal(saved.content, answer);
+    assert.ok(saved.agentMetadata?.steps?.length);
+    const { publicAgentMetadata } = require('../src/services/agent-harness/trace-values');
+    const safe = publicAgentMetadata(saved.agentMetadata);
+    assert.equal(safe.traceId, undefined);
+    assert.equal(safe.status, 'completed');
+    assert.deepEqual(safe.steps.filter(s => s.type === 'tool_call').map(s => s.toolName), steps.slice(0, -1).map(([name]) => name));
+    assert.doesNotMatch(JSON.stringify(safe), /pendingTrace|app\.js|argsPreview|resultPreview|module.exports|synthetic trace|model/i);
+    assert.ok(result.cursor);
+    const replay = await h.generate(body, result.cursor);
+    assert.equal(replay.status, 200);
+    assert.equal(parse(await replay.text()).text, result.text);
+    assert.deepEqual(current(), after);
+    assert.equal(failures, 1);
+  } finally {
+    h.db.agentStep.createMany = create;
+  }
+});
+
+test('a Coding lookup after inspecting app.js keeps the requested site and restores only the public citation', async () => {
+  const search = require('../src/services/agents/web-search');
+  const prompt = 'En este proyecto revisa app.js y busca en la web Panel solar site:docs.example.org -site:old.docs.example.org';
+  const queries = [];
+  const url = 'https://docs.example.org/ficha';
+  search.setProviders([{ id: 'fixture', async search(query) {
+    queries.push(query);
+    return ['old.docs.example.org', 'other.example.org', 'docs.example.org'].map(host => ({
+      url: 'https://' + host + '/ficha', title: 'Panel solar ' + host, snippet: 'Panel solar de prueba.',
+    }));
+  } }]);
+  const start = h.calls.length;
+  const effects = h.effects.length;
+  const before = fs.readFileSync(h.file, 'utf8');
+  try {
+    h.script.index = 0;
+    h.script.steps = [['project_list', {}], ['project_read', { path: 'app.js' }],
+      ['web_search', { query: 'Panel solar referencia' }], ['finalize', {
+        answer: 'La ficha [1] menciona un panel solar. Esta observación está basada en la documentación ficticia del ejemplo y no altera el código del proyecto.',
+      }]];
+    const response = await h.generate(codingBody('coding-scope', { prompt, permission: 'default' }));
+    assert.equal(response.status, 200);
+    const { frames } = parse(await response.text());
+    assert.deepEqual(h.calls.slice(start).map(c => c.name), ['project_list', 'project_read', 'web_search', 'finalize']);
+    assert.deepEqual(h.effects.slice(effects).map(e => e.action), ['list', 'inspect']);
+    assert.equal(fs.readFileSync(h.file, 'utf8'), before);
+    assert.deepEqual(queries, ['Panel solar referencia']);
+    const refs = frames.filter(event => event.type === 'web_sources');
+    assert.equal(refs.length, 1);
+    assert.deepEqual(refs[0].sources.map(row => [row.url, row.contextIncluded]), [[url, true]]);
+    assert.equal(JSON.parse(h.calls.at(-1).observation).results[0].citationIndex, 1);
+    const reopened = await h.api('/api/chats/chat-1');
+    assert.equal(reopened.status, 200);
+    const { metadata } = (await reopened.json()).chat.messages.at(-1);
+    const saved = typeof metadata === 'string' ? JSON.parse(metadata) : metadata;
+    assert.deepEqual(saved.webSources, refs[0].sources);
+    assert.equal(saved.webSearchMeta.query, refs[0].query);
+    assert.doesNotMatch(JSON.stringify(refs), /module\.exports|old\.docs\.example\.org\/ficha/);
+  } finally {
+    search.resetProviders();
+    search.clearCache();
+  }
+});

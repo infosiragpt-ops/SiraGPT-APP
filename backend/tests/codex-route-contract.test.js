@@ -56,7 +56,7 @@ const restoreRunner = mockResolvedModule(runnerPath, {
     },
     stopDev: async () => ({ ok: true }),
     exportWorkspace: async (project) => { runnerCalls.push(['exportWorkspace', project]); return { ok: true, project, files: 5 }; },
-    exec: async (project, cmd) => { runnerCalls.push(['exec', project, cmd]); return { ok: true, exitCode: 0, stdout: 'src/main.tsx\nindex.html\npackage.json\n', stderr: '' }; },
+    exec: async (project, cmd) => { runnerCalls.push(['exec', project, cmd]); return { ok: true, exitCode: 0, stdout: 'src/main.tsx\0index.html\0package.json\0', stderr: '' }; },
     readFile: async (project, path) => { runnerCalls.push(['readFile', project, path]); return { ok: true, path, content: '<html></html>' }; },
   }),
   runnerDevUrl: () => 'http://localhost:5173',
@@ -992,7 +992,7 @@ test('GET /projects/:id/files lists source files (sorted) via the runner', async
   const res = await request(buildApp()).get('/api/codex/projects/p1/files');
   assert.equal(res.status, 200);
   assert.deepEqual(res.body.files, ['index.html', 'package.json', 'src/main.tsx']);
-  assert.deepEqual(runnerCalls.at(-1), ['exec', 'p1', ['git', 'ls-files', '-co', '--exclude-standard']]);
+  assert.deepEqual(runnerCalls.at(-1), ['exec', 'p1', ['git', 'ls-files', '-co', '--exclude-standard', '-z']]);
 });
 
 test('GET /projects/:id/file reads a file via the runner; requires ?path', async () => {

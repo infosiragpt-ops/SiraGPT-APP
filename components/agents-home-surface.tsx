@@ -35,36 +35,33 @@ function AgentsHomeLoading() {
   )
 }
 
-const ChatInterface = dynamic(
-  () => import("@/components/chat-interface-enhanced"),
-  { ssr: false, loading: AgentsHomeLoading },
-)
-
-// Same module specifier as the dynamic() above: webpack serves both from one chunk.
 const prefetchChatInterface = () => import("@/components/chat-interface-enhanced")
+const ChatInterface = dynamic(prefetchChatInterface, { ssr: false, loading: AgentsHomeLoading })
 
 function hasStoredSession(): boolean {
   try {
     return Boolean(window.localStorage.getItem("auth-token"))
   } catch {
-    // Storage blocked: assume a session may exist and let the prefetch run.
-    return true
+    // With no session hint, defer loading to the authenticated render.
+    return false
   }
+}
+
+// AppWrapper mounts before AuthGuard resolves. Fetch only the module on
+// agents routes. Verification and rendering still belong to the guards.
+export function useAgentsHomePrefetch(pathname: string | null, user: boolean, isLoading: boolean) {
+  const agents = pathname === AGENTS_HOME_PATH || pathname?.startsWith(AGENTS_HOME_PATH + "/")
+  React.useEffect(() => {
+    if (!agents) return
+    if (user || (isLoading && hasStoredSession())) {
+      void prefetchChatInterface().catch(() => {})
+    }
+  }, [agents, isLoading, user])
 }
 
 export function AgentsHomeSurface() {
   const { user, isLoading } = useAuth()
   const router = useRouter()
-
-  // Overlap the chat chunk download with the /auth/me round-trip instead of
-  // requesting it only after auth resolves (webpack dedupes the import, so
-  // the dynamic() above resolves from cache). Skipped for visitors with no
-  // session, who are about to be redirected to the login page.
-  React.useEffect(() => {
-    if (user || (isLoading && hasStoredSession())) {
-      void prefetchChatInterface().catch(() => {})
-    }
-  }, [isLoading, user])
 
   React.useEffect(() => {
     if (isLoading || user) return

@@ -32,11 +32,11 @@ function hasVisionClient(client) {
 // pixels, so without one the tool is not offered at all: production
 // 2026-10-08 wired it to the loop's text model (DeepSeek V4 Flash), every call
 // failed, and three failed calls in a row cut a turn whose deck was finished.
-function extraToolDefinitions({ env = process.env, vision: visionAvailable = true } = {}) {
+function extraToolDefinitions({ env = process.env, vision: visionAvailable = true, allowComputer = true } = {}) {
   const defs = [];
   if (flags.visionEnabled(env) && visionAvailable) defs.push(...vision.VISION_TOOL_DEFINITIONS);
   if (flags.voiceEnabled(env)) defs.push(...voice.VOICE_TOOL_DEFINITIONS);
-  if (flags.computerEnabled(env)) defs.push(...computer.COMPUTER_TOOL_DEFINITIONS);
+  if (allowComputer && flags.computerEnabled(env)) defs.push(...computer.COMPUTER_TOOL_DEFINITIONS);
   return defs;
 }
 
@@ -51,6 +51,7 @@ function extraToolDefinitions({ env = process.env, vision: visionAvailable = tru
  */
 function extraExecutors({
   env = process.env,
+  allowComputer = true,
   sandbox,
   client = null,
   model = null,
@@ -71,7 +72,7 @@ function extraExecutors({
     executors.transcribe_audio = voice.makeTranscribeAudioExecutor({ sandbox, openaiClient, env, owner });
     executors.speak = voice.makeSpeakExecutor({ sandbox, synthesize, env });
   }
-  if (flags.computerEnabled(env)) {
+  if (allowComputer && flags.computerEnabled(env)) {
     const built = computer.makeComputerExecutors({ env, driver: computerDriver });
     Object.assign(executors, built.executors);
     computerCleanup = built.cleanup;
@@ -101,11 +102,12 @@ function prepareF7Extras({
   openaiClient = null,
   synthesize = null,
   computerDriver = null,
+  allowComputer = true,
   owner = null,
 } = {}) {
-  const toolDefinitions = extraToolDefinitions({ env, vision: hasVisionClient(client) });
+  const toolDefinitions = extraToolDefinitions({ env, vision: hasVisionClient(client), allowComputer });
   const { executors, cleanup } = extraExecutors({
-    env, sandbox, client, model, format, openaiClient, synthesize, computerDriver, owner,
+    env, sandbox, client, model, format, openaiClient, synthesize, computerDriver, owner, allowComputer,
   });
   const imageParts = flags.visionEnabled(env)
     ? vision.collectImageAttachments(files, { env })

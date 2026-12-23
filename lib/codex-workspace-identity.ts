@@ -13,6 +13,12 @@ const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const CUID_RE = /^c[a-z0-9]{20,}$/i
 
+/** Authenticated builders never import an unowned browser workspace. Legacy
+ * standalone callers keep their data under the original, untouched keys. */
+export function workspaceStorageKey(key: string, ownerId?: string): string {
+  return ownerId === undefined ? key : `code-workspace:owner:${encodeURIComponent(ownerId)}:${key}`
+}
+
 export function isLocalCodexWorkspaceId(value: string | null | undefined): boolean {
   return String(value || "").trim().startsWith("local:")
 }

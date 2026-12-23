@@ -16,6 +16,25 @@ describe("authenticatedFetch", () => {
     localStorage.clear()
   })
 
+  it("canceling a scoped CSRF read leaves shared callers on their own original request", async () => {
+    const shared = Promise.withResolvers<Response>()
+    const scoped = Promise.withResolvers<Response>()
+    const fetchImpl = vi.fn<typeof fetch>().mockReturnValueOnce(shared.promise).mockReturnValueOnce(scoped.promise)
+    const { csrfManager } = createAuthenticatedFetch({ apiBaseUrl: API_BASE, fetchImpl, readCsrfCookie: () => null })
+    const controller = new AbortController()
+    const first = csrfManager.getToken()
+    const canceled = csrfManager.getToken(true, controller.signal)
+    const second = csrfManager.getToken()
+    controller.abort()
+    scoped.resolve(jsonResponse(200, { csrfToken: "late" }))
+    expect(await canceled).toBeNull()
+    expect(fetchImpl.mock.calls[0][1]?.signal).toBeUndefined()
+    expect(fetchImpl.mock.calls[1][1]?.signal?.aborted).toBe(true)
+    shared.resolve(jsonResponse(200, { csrfToken: "shared" }))
+    expect(await Promise.all([first, second, csrfManager.getToken()])).toEqual(["shared", "shared", "shared"])
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
   it("always includes credentials on a trusted GET and uses the optional localStorage bearer", async () => {
     localStorage.setItem("auth-token", "local-bearer")
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(200, { ok: true }))
@@ -31,7 +50,7 @@ describe("authenticatedFetch", () => {
   })
 
   it("obtains and caches one CSRF token for cookie-only mutations", async () => {
-    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchImpl = vi.fn<typeof fetch>(async input => {
       if (String(input) === `${API_BASE}/auth/csrf-token`) {
         return jsonResponse(200, { csrfToken: "csrf-cached" })
       }
@@ -39,7 +58,7 @@ describe("authenticatedFetch", () => {
     })
     const authenticatedFetch = createAuthenticatedFetch({
       apiBaseUrl: API_BASE,
-      fetchImpl: fetchImpl as typeof fetch,
+      fetchImpl,
       getBearerToken: () => null,
       readCsrfCookie: () => null,
     })

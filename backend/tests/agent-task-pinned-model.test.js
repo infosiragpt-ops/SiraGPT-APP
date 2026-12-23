@@ -12,80 +12,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-function rememberEnv(keys) {
-  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
-  return () => {
-    for (const [key, value] of Object.entries(previous)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  };
-}
-
-function clearAgentModules() {
-  for (const modulePath of [
-    '../src/services/agents/agent-task-runner',
-    '../src/services/agents/task-store',
-  ]) {
-    try { delete require.cache[require.resolve(modulePath)]; } catch { /* ignore */ }
-  }
-}
-
-async function withTaskEnv(label, reactRun, fn) {
-  const restoreEnv = rememberEnv([
-    'OPENROUTER_API_KEY', 'CEREBRAS_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'DEEPSEEK_API_KEY', 'XAI_API_KEY',
-    'AGENT_TASK_STORE_DIR', 'AGENT_TASK_MODEL_FAILOVER', 'AGENT_TASK_AGENT_RUNNER', 'AGENT_TASK_LLM_RECOVERY', 'NODE_ENV',
-  ]);
-  const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), `siragpt-pinned-${label}-`));
-  delete process.env.OPENROUTER_API_KEY;
-  process.env.CEREBRAS_API_KEY = 'test-cerebras-key';
-  process.env.OPENAI_API_KEY = 'test-openai-key';
-  process.env.GEMINI_API_KEY = 'test-gemini-key';
-  delete process.env.DEEPSEEK_API_KEY;
-  process.env.AGENT_TASK_STORE_DIR = storeDir;
-  process.env.AGENT_TASK_MODEL_FAILOVER = '1';
-  process.env.AGENT_TASK_AGENT_RUNNER = '0';
-  process.env.AGENT_TASK_LLM_RECOVERY = '0';
-  process.env.NODE_ENV = 'test';
-  clearAgentModules();
-  const billing = require('../src/services/ai/billing-failover');
-  billing.__resetForTests();
-
-  const persistence = require('../src/services/agents/agent-task-persistence');
-  const reactAgent = require('../src/services/react-agent');
-  const taskContractResolver = require('../src/services/agents/task-contract-resolver');
-  const original = {
-    upsert: persistence.upsertAgentTask,
-    append: persistence.appendAgentTaskEvent,
-    artifact: persistence.persistGeneratedArtifact,
-    run: reactAgent.run,
-    resolve: taskContractResolver.resolveTaskContract,
-  };
-  persistence.upsertAgentTask = async () => null;
-  persistence.appendAgentTaskEvent = async () => null;
-  persistence.persistGeneratedArtifact = async () => null;
-  const resolverCalls = [];
-  taskContractResolver.resolveTaskContract = async (args) => {
-    resolverCalls.push({ model: args.model, provider: args.provider, pinned: args.pinned });
-    return { contract: args.fallback(), source: 'test-fallback' };
-  };
-  reactAgent.run = reactRun;
-  try {
-    const { runAgentTaskJob } = require('../src/services/agents/agent-task-runner');
-    const taskStore = require('../src/services/agents/task-store');
-    await fn({ runAgentTaskJob, taskStore, billing, resolverCalls });
-  } finally {
-    persistence.upsertAgentTask = original.upsert;
-    persistence.appendAgentTaskEvent = original.append;
-    persistence.persistGeneratedArtifact = original.artifact;
-    reactAgent.run = original.run;
-    taskContractResolver.resolveTaskContract = original.resolve;
-    fs.rmSync(storeDir, { recursive: true, force: true });
-    clearAgentModules();
-    billing.__resetForTests();
-    restoreEnv();
-  }
-}
+const { withReadRetry, withTaskEnv, rememberEnv, payload } = require('./helpers/agent-retry-runner.cjs');
 
 const NO_CREDIT = {
   finalAnswer: 'Hubo un problema temporal con el modelo y no pude completar la respuesta.',
@@ -93,22 +20,6 @@ const NO_CREDIT = {
   stoppedReason: 'model_error: 402 Insufficient credits',
   modelError: { status: 402, code: null, message: '402 Insufficient credits', reason: 'billing' },
 };
-
-function payload(taskId, extra = {}) {
-  return {
-    taskId,
-    traceId: `trace-${taskId}`,
-    user: { id: `user-${taskId}`, email: 'pinned@example.com' },
-    goal: 'Redacta una respuesta breve y responde solo en el chat.',
-    displayGoal: 'Redacta una respuesta breve y responde solo en el chat.',
-    files: [],
-    fileMetadata: [],
-    documentPolicy: { mode: 'chat_only', autoGenerate: false },
-    maxSteps: 4,
-    maxRuntimeMs: 60_000,
-    ...extra,
-  };
-}
 
 test('a picked model keeps its provider: no ladder, the exact cause in Spanish, memo still fed', async () => {
   const models = [];
@@ -355,6 +266,225 @@ test('«Reintentar» on a pinned task that failed keeps the pick: the snapshot r
   });
 });
 
+test('the native task runner can resume a saved read after a provider failure without repeating it', async t => {
+  const { taskRetry, claimRetry } = require('../src/services/agents/agent-task-retry');
+  const userId = 'owner', chatId = 'chat-1', taskId = 'qa-retry-task', prompt = 'Consulta la guía de ejemplo';
+  const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'native-retry-store-'));
+  t.after(() => fs.rmSync(storeDir, { recursive: true, force: true }));
+  await withReadRetry({ storeDir, userId, chatId, taskId, prompt }, async ({ run, taskStore, stats }) => {
+    assert.equal(taskStore.getTaskStoreDir(), storeDir);
+    assert.equal(stats().requests, 2);
+    const failed = taskStore.getTaskSnapshotForUser(taskId, userId);
+    const cp = failed.runnerCheckpoint;
+    // Keep the internal execution plan once on the durable task. Replaying a
+    // stream must not multiply it per attempt or expose raw transport IDs.
+    const checkMetas = (snapshot, count) => {
+      assert.equal(snapshot.model, 'gpt-4o');
+      assert.ok(snapshot.agenticOperatingCore?.validation);
+      const metas = snapshot.events.filter(evt => evt.type === 'meta');
+      assert.equal(metas.length, count);
+      assert.equal(metas.at(-1).agenticOperatingCore?.core_id, snapshot.agenticOperatingCore.core_id);
+      // A second attempt can get a new plan ID. Its receipt must not
+      // rewrite the identity recorded before the interruption.
+      assert.deepEqual(metas[0], failed.events.find(evt => evt.type === 'meta'));
+      for (const evt of metas) {
+        const bytes = Buffer.byteLength(JSON.stringify(evt));
+        assert.ok(bytes <= 32768, 'unbounded meta event of ' + bytes + ' bytes');
+        assert.equal(evt.taskId, taskId);
+        assert.equal(evt.goal, prompt);
+        assert.ok(evt.tools.includes('web_search'));
+        assert.ok(evt.seq > 0 && evt.id && evt.ts);
+        assert.equal(evt.runtimeProvider, undefined);
+        assert.equal(evt.runtimeModel, undefined);
+        assert.notEqual(evt.model, snapshot.model);
+        assert.equal(evt.taskContract, undefined);
+        assert.ok(evt.agenticOperatingCore?.core_id);
+        assert.equal(evt.executionProfile?.version, snapshot.executionProfile.version);
+      }
+    };
+    checkMetas(failed, 1);
+    const searchEvents = failed.events.filter(evt => ['tool_call', 'tool_output'].includes(evt.type));
+    const offer = taskRetry(failed);
+    // Partial progress, a late step or an unrelated tool must never
+    // stand in for the confirmed search receipt.
+    const change = (record, patch) => failed.events.map(evt => evt === record ? { ...evt, ...patch } : evt);
+    for (const events of [
+      failed.events.filter(evt => evt !== searchEvents[0]),
+      failed.events.filter(evt => evt !== searchEvents[2]),
+      change(searchEvents[2], { stepId: 'unrelated' }),
+      change(searchEvents[2], { ok: false }),
+      change(searchEvents[0], { tool: 'write_file' }),
+      change(searchEvents[2], { ts: new Date(Date.parse(cp.savedAt) + 1).toISOString() }),
+    ]) assert.equal(taskRetry({ ...failed, events }).allowed, false);
+    assert.equal(taskRetry({ ...failed, runnerCheckpoint: { ...cp, toolUsageMap: { web_search: 0 } } }).allowed, false);
+    const retry = claimRetry(failed, offer.attemptId);
+    assert.equal(retry.allowed, true);
+    try {
+      taskStore.updateTaskSnapshot(taskId, userId, { retryPending: true }, { ifCurrent: failed });
+      await run({ id: retry.jobId, data: payload(taskId, {
+        user: { id: userId }, chatId, goal: prompt, displayGoal: prompt, model: failed.model, modelPinned: failed.modelPinned,
+        retryOf: taskId, manualRetry: true, resumeCheckpoint: cp,
+      }) });
+    } finally {
+      retry.release();
+    }
+    const saved = taskStore.getTaskSnapshotForUser(taskId, userId);
+    const { reads, requests, results, rows } = stats();
+    assert.equal(saved.status, 'completed', JSON.stringify(results));
+    assert.equal(saved.runnerCheckpoint, null);
+    checkMetas(saved, 2);
+    assert.equal(reads, 1);
+    assert.equal(requests, 3);
+    assert.deepEqual(rows.map(row => row.role), ['USER', 'ASSISTANT']);
+    assert.equal(rows[0].content, prompt);
+    assert.match(rows[1].content, /La guía identifica la referencia azul/);
+  });
+  assert.ok(fs.existsSync(path.join(storeDir, taskId + '.json')), 'the caller still owns the supplied store');
+});
+
+test('interleaved step receipts preserve search sources, identity and terminal status', () => {
+  const { INTERNAL } = require('../src/routes/agent-task');
+  const first = { type: 'step_start', id: 's1', label: 'Preparando respuesta final' };
+  const call = stepId => ({ type: 'tool_call', tool: 'web_search', stepId, preview: 'private query' });
+  const output = stepId => ({
+    type: 'tool_output', tool: 'web_search', stepId, ok: true, resultCount: 1, preview: 'private detail',
+    sources: [{ title: stepId, url: 'https://example.org/' + stepId, diagnostic: 'private' }],
+  });
+  for (const label of ['Sintetizando evidencia', 'Preparando respuesta final']) {
+    const second = { type: 'step_start', id: 's2', label };
+    for (const merged of [true, false]) {
+      let state = INTERNAL.initialAgentState();
+      const send = evt => { state = INTERNAL.reduceAgentState(state, evt); };
+      send(first);
+      if (!merged) send(call('s1'));
+      send(second);
+      if (merged) send(call('s1'));
+      send(call('s2'));
+      send(second);
+      assert.equal(state.steps.length, merged ? 1 : 2);
+      assert.equal(state.steps[0].id, 's1');
+      if (merged) assert.equal(state.steps[0].activeStepId, 's2');
+      send({ ...output('s2'), partial: true });
+      send(output('s1'));
+      send({ type: 'step_done', id: 's1', ok: true });
+      assert.equal(state.steps.at(-1).status, 'running');
+      send(output('s2'));
+      send({ type: 'step_done', id: 's2', ok: true });
+      send({ type: 'step.updated', id: 's2', label: 'late update' });
+      send(second);
+      send({ type: 'step_done', id: 's2', ok: false });
+      assert.ok(state.steps.every(row => row.status === 'done'));
+      const saved = INTERNAL.toSerializableAgentState(state);
+      const calls = saved.steps.flatMap(row => row.toolCalls.map(item => [item.stepId || row.id, item.output]));
+      assert.equal(calls.length, 2);
+      for (const [id, result] of calls) {
+        assert.equal(result.resultCount, 1);
+        assert.deepEqual(result.sources, [{ title: id, url: 'https://example.org/' + id }]);
+      }
+      assert.doesNotMatch(JSON.stringify(saved), /private|late update/);
+    }
+  }
+});
+
+test('a manual worker starting before the producer ack resets the old terminal and keeps the attempt identity', async () => {
+  await withTaskEnv('early-retry', async () => ({
+    finalAnswer: 'Resultado del segundo intento.', steps: [], stoppedReason: 'finalized',
+  }), async ({ runAgentTaskJob, taskStore }) => {
+    const taskId = 'early-retry-task';
+    const input = payload(taskId, { retryOf: taskId, manualRetry: true, model: 'gpt-4o', modelPinned: true });
+    taskStore.writeTaskSnapshot({
+      taskId, userId: input.user.id, jobId: 'first', status: 'cancelled', retryPending: true,
+      streamState: { done: true, errorCode: 'E_CANCELLED', error: 'Stopped' },
+      events: [{ type: 'error', code: 'E_CANCELLED', seq: 1 }], lastEventSeq: 1,
+    });
+    // The Temporal activity supplies an id but no BullMQ progress callback.
+    await runAgentTaskJob(input, { id: 'second', attemptsMade: 0, data: input });
+    const row = taskStore.getTaskSnapshotForUser(taskId, input.user.id);
+    assert.equal(row.jobId, 'second');
+    assert.equal(row.status, 'completed');
+    assert.equal(row.retryPending, false);
+    assert.equal(row.streamState.errorCode, undefined);
+    assert.equal(row.streamState.finalText, 'Resultado del segundo intento.');
+    assert.equal(row.events.filter(event => event.type === 'repair_attempt' && event.status === 'queued').length, 1);
+    const replay = require('../src/services/agents/agent-task-event-resume').buildTaskEventsResumePayload(row, { after: 1 });
+    assert.equal(replay.ackedTerminal, false);
+    assert.equal(replay.lastError, null);
+  });
+});
+
+test('boot accepts the native read boundary and the runner consumes it without a second search', async () => {
+  const { interrupt } = require('./helpers/boot-checkpoint.cjs');
+  const { resumeCheckpointedTasks } = require('../src/services/agents/agent-task-boot-recovery');
+  const userId = 'owner', chatId = 'chat-boot', taskId = 'native-boot', prompt = 'Consulta la guía de ejemplo';
+  await withReadRetry({ userId, chatId, taskId, prompt }, async ({ taskStore, stats }) => {
+    // Reconstruct a process interruption at the native saved step, before
+    // the fixture's scripted provider failure. Keep the real tool receipts,
+    // loop trace and message IDs, with a synthetic running history at boot.
+    const failed = taskStore.readTaskSnapshot(taskId);
+    const boundary = failed.events.findLastIndex(e => e.type === 'checkpoint' && e.status === 'saved');
+    assert.ok(boundary > 0);
+    const events = failed.events.slice(0, boundary + 1);
+    const task = {
+      ...failed, events, lastEventSeq: events.at(-1).seq, status: 'running', failedAt: null, stats: null,
+      terminalMetricRecorded: false, terminalMetricStatus: null, updatedAt: failed.runnerCheckpoint.savedAt,
+      streamState: { done: false, steps: failed.streamState.steps, meta: failed.streamState.meta },
+    };
+    const jobs = [];
+    const result = await resumeCheckpointedTasks({
+      taskStore, ...interrupt(taskStore, task),
+      enqueue: async (data, { jobId }) => { jobs.push({ data, id: jobId }); return { id: jobId }; },
+    });
+    assert.equal(result.resumed, 1);
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].data.bootResume, true);
+    assert.equal(jobs[0].data.manualRetry, undefined);
+    assert.equal(jobs[0].data.modelPinned, true);
+    const { runAgentTaskJob } = require('../src/services/agents/agent-task-runner');
+    await runAgentTaskJob(jobs[0].data, jobs[0]);
+    assert.equal(taskStore.readTaskSnapshot(taskId).status, 'completed');
+    assert.equal(stats().reads, 1);
+    assert.equal(stats().requests, 3);
+    assert.deepEqual(stats().rows.map(row => row.role), ['USER', 'ASSISTANT']);
+    assert.match(stats().rows[1].content, /referencia azul/);
+  });
+});
+
+test('a fresh or retry run uses only its explicitly supplied checkpoint, never one from a late disk read', async () => {
+  const { interruptedRead } = require('./helpers/boot-checkpoint.cjs');
+  const supplied = interruptedRead('confirmed').runnerCheckpoint;
+  const unrelated = { ...supplied, savedAt: '2025-01-01T00:00:00.000Z' };
+  const received = [];
+  await withTaskEnv('resume-binding', async (_client, args) => {
+    received.push(args.resumeCheckpoint);
+    return { finalAnswer: 'Respuesta ficticia.', steps: [], stoppedReason: 'finalized' };
+  }, async ({ runAgentTaskJob, taskStore }) => {
+    const get = taskStore.getTaskSnapshotForUser;
+    // Another process publishes old progress after the current worker
+    // entered its running state. It cannot authorize this run to resume.
+    taskStore.getTaskSnapshotForUser = (...args) => {
+      const snapshot = get(...args);
+      return snapshot?.status === 'running' ? { ...snapshot, runnerCheckpoint: unrelated } : snapshot;
+    };
+    try {
+      for (const retry of [false, true]) {
+        for (const explicit of [false, true]) {
+          const taskId = 'binding-' + retry + '-' + explicit;
+          const input = payload(taskId, {
+            model: 'gpt-4o', modelPinned: true,
+            ...(retry ? { retryOf: taskId, manualRetry: true } : {}),
+            ...(explicit ? { resumeCheckpoint: supplied } : {}),
+          });
+          await runAgentTaskJob(input, retry ? { id: 'replacement', data: input } : null);
+          assert.deepEqual(received.at(-1), explicit ? supplied : null, taskId);
+        }
+      }
+      assert.equal(received.length, 4);
+    } finally {
+      taskStore.getTaskSnapshotForUser = get;
+    }
+  });
+});
+
 test('boot resume re-enqueues a pinned task with modelPinned (and an unpinned one without)', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'siragpt-pinned-boot-'));
   const restoreEnv = rememberEnv(['AGENT_TASK_STORE_DIR']);
@@ -364,16 +494,17 @@ test('boot resume re-enqueues a pinned task with modelPinned (and an unpinned on
   try {
     const taskStore = require('../src/services/agents/task-store');
     const bootRecovery = require('../src/services/agents/agent-task-boot-recovery');
-    const checkpoint = { v: 1, stepsCompleted: 3, messages: [{ role: 'user', content: 'q' }] };
-    taskStore.writeTaskSnapshot({ taskId: 'boot-pinned', userId: 'u1', status: 'error', agentGoal: 'g', displayGoal: 'g', model: 'grok-4.7', modelPinned: true, runnerCheckpoint: checkpoint });
-    taskStore.writeTaskSnapshot({ taskId: 'boot-free', userId: 'u1', status: 'error', agentGoal: 'g', displayGoal: 'g', model: 'gpt-4o', runnerCheckpoint: checkpoint });
+    const { interruptedRead, interrupt } = require('./helpers/boot-checkpoint.cjs');
+    const fixture = interrupt(taskStore,
+      interruptedRead('boot-pinned', { model: 'grok-4.7', modelPinned: true }),
+      interruptedRead('boot-free'));
     assert.equal(taskStore.readTaskSnapshot('boot-pinned').modelPinned, true);
     assert.equal(taskStore.readTaskSnapshot('boot-free').modelPinned, false);
     const enqueued = [];
     await bootRecovery.resumeCheckpointedTasks({
       env: { REDIS_URL: 'redis://x' },
       taskStore,
-      recoveredRows: [{ taskId: 'boot-pinned', userId: 'u1' }, { taskId: 'boot-free', userId: 'u1' }],
+      ...fixture,
       enqueue: async (job, opts) => { enqueued.push(job); return { id: opts.jobId }; },
     });
     const byId = Object.fromEntries(enqueued.map((job) => [job.taskId, job]));

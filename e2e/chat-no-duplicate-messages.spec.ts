@@ -1,46 +1,40 @@
 import { expect, test } from "@playwright/test"
+import { bubble, chatId, open, setup, type StoredMessage } from "./helpers/followup-queue"
 
-/**
- * Duplication guard (DOM level) — "sigue duplicando los mensajes".
- *
- * Each rendered message bubble carries a unique `data-message-id`
- * (components/message-component.tsx). The optimistic-UI reconciliation bug
- * used to leave an optimistic turn AND its server twin both mounted, so the
- * same message appeared twice. `dedupeMessages` now collapses those at both
- * the merge and render layers (see lib/message-preservation.ts +
- * tests/message-dedupe.test.ts for the deterministic unit coverage).
- *
- * This spec is the end-to-end symptom check: whatever messages the /chat
- * surface renders, no two bubbles may share a `data-message-id`. It is
- * intentionally CI-safe — an anonymous visitor may be redirected to auth or
- * land on an empty conversation, in which case there are simply zero bubbles
- * and the invariant holds vacuously. It never sends a message (which would
- * require a seeded user + a live model), so it cannot flake.
- */
-test("no two chat bubbles share a data-message-id", async ({ page }) => {
-  const response = await page.goto("/agentes", { waitUntil: "domcontentloaded", timeout: 60_000 })
-  expect(response, "navigation should resolve").not.toBeNull()
-  expect(
-    response!.ok() || (response!.status() >= 300 && response!.status() < 400),
-    `chat route returned ${response!.status()}`,
-  ).toBe(true)
-  await page.waitForLoadState("domcontentloaded", { timeout: 30_000 })
-
-  // Give any client-side hydration / message hydrate a brief, bounded window
-  // to mount bubbles, then snapshot the ids. We don't wait for a specific
-  // count — zero is a valid (vacuous) state.
-  await page.waitForTimeout(1_500)
-
-  const ids = await page.locator("[data-message-id]").evaluateAll((nodes) =>
-    nodes.map((n) => n.getAttribute("data-message-id")).filter((v): v is string => !!v),
-  )
-
-  const duplicates = ids.filter((id, i) => ids.indexOf(id) !== i)
-  expect(
-    duplicates,
-    `duplicate message bubbles rendered for ids: ${[...new Set(duplicates)].join(", ")}`,
-  ).toEqual([])
-
-  // Sanity: when bubbles DO render, unique-id count equals total count.
-  expect(new Set(ids).size).toBe(ids.length)
-})
+// Every scenario must render messages in a known test conversation. No live
+// model, unseeded account, fixed hydration delay or empty DOM can pass this.
+for (const width of [390, 1366]) {
+  test("persisted repeats stay visible while extra copies collapse at " + width, async ({ page }) => {
+    await page.setViewportSize({ width, height: 850 })
+    const state = await setup(page, "text")
+    const prompt = "Resume las conclusiones de la jornada."
+    const answer = "La sesión terminó a las cinco."
+    const pair = (id: string, key: string, ms: number): StoredMessage[] => {
+      const metadata = JSON.stringify({ idempotencyKey: key })
+      const timestamp = new Date(Date.parse(state.messages[1].timestamp) + ms).toISOString()
+      return [
+        { id: "user-" + id, chatId, role: "USER", content: prompt, timestamp, metadata },
+        { id: "answer-" + id, chatId, role: "ASSISTANT", content: answer, timestamp, metadata },
+      ]
+    }
+    const first = pair("north", "confirmed-north", 1000)
+    const echo = pair("echo", "confirmed-north", 1200)
+    const second = pair("south", "confirmed-south", 1350)
+    state.messages.push(...first, ...echo, ...second, ...second)
+    const ids = ["initial-user", "initial-assistant", "user-north", "answer-north", "user-south", "answer-south"]
+    const verify = async () => {
+      await expect(bubble(page, prompt)).toHaveCount(2)
+      const articles = page.locator("article[data-message-id]")
+      await expect(articles).toHaveCount(ids.length)
+      const visible = await articles.evaluateAll(nodes => nodes.map(node => node.getAttribute("data-message-id")))
+      expect(visible).toEqual(ids)
+      expect(new Set(visible).size).toBe(ids.length)
+      await expect(articles.filter({ hasText: answer })).toHaveCount(2)
+    }
+    await open(page)
+    await verify()
+    await page.reload({ waitUntil: "domcontentloaded" })
+    await verify()
+    expect(state.calls).toEqual([])
+  })
+}

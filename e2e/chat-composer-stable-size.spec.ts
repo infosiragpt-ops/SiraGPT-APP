@@ -37,6 +37,7 @@ const catalogModels = [
 ]
 
 const chat = {
+  userId: user.id,
   id: "composer-size-chat",
   title: "Composer size QA",
   model: model.name,
@@ -239,20 +240,27 @@ test("desktop composer keeps the approved width across text, attachment, tool, a
   await page.goto("/agentes", { waitUntil: "domcontentloaded", timeout: 120_000 })
   await expect(page.getByTestId("chat-composer-surface")).toBeVisible({ timeout: 120_000 })
 
+  // A legacy, accountless full-access selection must not authorize this account.
+  const access = page.getByTestId("composer-permission-chip")
+  await expect(access).toHaveAttribute("data-level", "default")
+  await access.click()
+  await page.locator('[data-permission-level="full"]').click()
+  await expect(access).toHaveAttribute("data-level", "full")
   const approved = await composerMetrics(page)
-  expect(approved.width).toBeGreaterThan(764)
-  expect(approved.width).toBeLessThan(772)
-  expect(approved.height).toBeGreaterThan(108)
-  expect(approved.height).toBeLessThan(116)
+  // Wide workspaces share 69.5vw (up to 65rem) between the transcript and the composer.
+  expect(approved.width).toBeGreaterThan(999)
+  expect(approved.width).toBeLessThan(1002)
+  expect(approved.height).toBeGreaterThan(184)
+  expect(approved.height).toBeLessThan(188)
   expect(approved.borderTopWidth).toBe("1px")
-  expect(approved.borderRadius).toBe("20px")
+  expect(approved.borderRadius).toBe("32px")
   expect(approved.backgroundColor).toBe("rgb(255, 255, 255)")
   expect(approved.backdropFilter).toBe("none")
   expect(approved.beforeContent).toBe("none")
   expect(approved.modelBackgroundColor).toBe("rgba(0, 0, 0, 0)")
   expect(approved.modelBorderColor).toBe("rgba(0, 0, 0, 0)")
   expect(approved.textareaOutlineStyle).toBe("none")
-  expect(approved.placeholder).toBe("Escribe un mensaje…")
+  expect(approved.placeholder).toBe("Escribe un mensaje a SiraGPT…")
   expect(approved.permissionLabel).toBe("")
   expect(approved.permissionAria).toBe("Permisos: Acceso completo")
   expect(approved.permissionTitle).toBe("Acceso completo")
@@ -306,7 +314,9 @@ test("desktop composer keeps the approved width across text, attachment, tool, a
   expect(multiline.height).toBeGreaterThan(approved.height)
   expect(multiline.stacked).toBe(true)
   expect(multiline.modelBelowText).toBe(true)
-  expect(multiline.modelBottomGap).toBeLessThanOrEqual(16)
+  // The larger send target centers the model label 21 px above the border.
+  expect(multiline.modelBottomGap).toBeGreaterThanOrEqual(19)
+  expect(multiline.modelBottomGap).toBeLessThanOrEqual(23)
 
   await page.evaluate(() => {
     window.dispatchEvent(new CustomEvent("sira:reuse-attachment", {
@@ -337,7 +347,7 @@ test("desktop composer keeps the approved width across text, attachment, tool, a
   })
   await page.goto("/agentes?id=composer-size-chat", { waitUntil: "domcontentloaded", timeout: 120_000 })
   await expect(page.getByTestId("chat-composer-surface")).toBeVisible({ timeout: 120_000 })
-  await expect.poll(async () => (await composerMetrics(page)).width).toBeGreaterThan(764)
+  await expect.poll(async () => (await composerMetrics(page)).width).toBeGreaterThan(999)
   const inConversation = await composerMetrics(page)
   expectSameComposerWidth(inConversation, approved)
 })
@@ -442,7 +452,7 @@ test("context popover and model menu with effort submenu use real data", async (
   await expect(fastToggle).toHaveAttribute("aria-pressed", "false")
   await fastToggle.click()
   await expect(fastToggle).toHaveAttribute("aria-pressed", "true")
-  await expect.poll(() => page.evaluate(() => localStorage.getItem("sira.composer.fast"))).toBe("1")
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("sira.composer.session:v2:composer-size-user") || "{}").fast)).toBe(true)
   await page.screenshot({ path: "test-results/composer-toolbar.png", clip: await page.locator('[data-testid="chat-composer-surface"]:visible').last().boundingBox() || undefined })
 
   await page.reload({ waitUntil: "domcontentloaded" })
@@ -455,7 +465,9 @@ test("composer popovers remain inside a mobile viewport", async ({ page }) => {
   await mockChatApi(page, state)
 
   await page.goto("/agentes?id=composer-size-chat", { waitUntil: "domcontentloaded", timeout: 120_000 })
-  await page.getByTestId("composer-context-trigger").press("Enter")
+  const contextTrigger = page.getByTestId("composer-context-trigger")
+  await expect(contextTrigger).toBeVisible({ timeout: 120_000 })
+  await contextTrigger.press("Enter")
   const contextMenu = page.getByTestId("composer-context-menu")
   await expect(contextMenu).toBeVisible({ timeout: 120_000 })
 
@@ -493,8 +505,8 @@ test("conversation content rail aligns with the composer on desktop, narrow pane
   await expect(page.getByTestId("chat-composer-surface")).toBeVisible({ timeout: 120_000 })
 
   const desktop = await conversationAlignmentMetrics(page)
-  expect(desktop.composerWidth).toBeGreaterThan(764)
-  expect(desktop.composerWidth).toBeLessThan(772)
+  expect(desktop.composerWidth).toBeGreaterThan(999)
+  expect(desktop.composerWidth).toBeLessThan(1002)
   await expectConversationAlignedWithComposer(page)
 
   // Sidebar/panel width changes must recenter the shared rail in its pane.

@@ -61,7 +61,15 @@ function buildDeps(overrides = {}) {
 }
 
 test("runSearchBrain: runs 3 phases and records per-provider traces", async () => {
-  const deps = buildDeps();
+  const stages = [];
+  const deps = buildDeps({
+    callLLM: async ({ user }) => {
+      const scoring = user.includes("CANDIDATES:");
+      stages.push(scoring ? "rerank" : "decompose");
+      const answer = scoring ? { scores: [{ idx: 1, score: 9 }] } : { subqueries: [{ text: "sub q", language: "en" }] };
+      return { content: JSON.stringify(answer) };
+    },
+  });
   const out = await runSearchBrain({
     query: "melatonin circadian",
     sources: ["openalex", "crossref"],
@@ -71,9 +79,18 @@ test("runSearchBrain: runs 3 phases and records per-provider traces", async () =
   assert.equal(out.providers.length, 2);
   assert.ok(out.providers.every((p) => p.count >= 1));
   assert.ok(out.results.length >= 1);
-  // reranked=true means the LLM was called for reranking (even if the
-  // stub's JSON body didn't parse into valid score entries).
+  assert.deepEqual(stages, ["decompose", "rerank"]);
   assert.equal(out.reranked, true);
+  assert.equal(out.results[0].rerankScore, 9);
+});
+
+test("runSearchBrain: a decomposer reply is not evidence of valid ranking scores", async () => {
+  const out = await runSearchBrain({
+    query: "melatonin circadian", sources: ["openalex", "crossref"], maxResults: 5, deps: buildDeps(),
+  });
+  assert.ok(out.results.length > 0);
+  assert.equal(out.reranked, false);
+  assert.ok(out.results.every(result => result.rerankScore === undefined));
 });
 
 test("runSearchBrain: provider error recorded with ok=false", async () => {

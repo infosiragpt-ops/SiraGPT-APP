@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { useChatCodingWorkspace, useCloudCodingProjects, useChatCodingPreview } from "@/hooks/use-chat-coding-workspace"
 import { coreCodexApi } from "@/lib/codex/api/core"
+import { invalidateAuthSession } from "@/lib/authenticated-fetch"
 import { projectsCodexApi } from "@/lib/codex/api/projects"
 import { CODING_WORKSPACE_READY_EVENT, emitCodingWorkspaceReady } from "@/lib/chat/coding-workspace-event"
 import { CODING_PREVIEW_READY_EVENT, emitCodingPreviewReady, readyCodingPreviewPath } from "@/lib/chat/coding-preview-event"
@@ -34,7 +35,7 @@ describe("chat cloud workspace ownership", () => {
     expect(result.current.workspace).toBeNull()
     await act(async () => { second.resolve(project("b", "chat-b")) })
     expect(result.current.workspace?.projectId).toBe("b")
-    rerender({ chatId: "chat-c" })
+    await act(async () => { rerender({ chatId: "chat-c" }) })
     expect(result.current.workspace).toBeNull()
   })
 
@@ -47,8 +48,31 @@ describe("chat cloud workspace ownership", () => {
     expect(result.current.workspace).toBeNull()
     await act(async () => { emitCodingWorkspaceReady({ chatId: "chat-a", projectId: "a", projectName: "A" }, "user-a", "chat-a") })
     expect(result.current.workspace?.projectId).toBe("a")
-    rerender({ userId: "user-b" })
+    await act(async () => { rerender({ userId: "user-b" }) })
     expect(result.current.workspace).toBeNull()
+  })
+
+  it("does not let an earlier lookup override the current live project", async () => {
+    const earlier = deferred<CodexProject>()
+    vi.mocked(projectsCodexApi.getProjectByChat).mockReturnValueOnce(earlier.promise)
+    const { result } = renderHook(() => useChatCodingWorkspace("user-a", "chat-a"))
+    await act(async () => { emitCodingWorkspaceReady({ chatId: "chat-a", projectId: "fresh", projectName: "A" }, "user-a", "chat-a") })
+    await act(async () => { earlier.resolve(project("stale", "chat-a")) })
+    expect(result.current.workspace?.projectId).toBe("fresh")
+  })
+
+  it("rechecks the binding when revisiting a chat after navigation", async () => {
+    const later = deferred<CodexProject>()
+    vi.mocked(projectsCodexApi.getProjectByChat).mockResolvedValueOnce(project("first", "a"))
+      .mockRejectedValueOnce(new Error("missing")).mockReturnValueOnce(later.promise)
+    const { result, rerender } = renderHook(({ id }) => useChatCodingWorkspace("u", id), { initialProps: { id: "a" } })
+    await waitFor(() => expect(result.current.workspace?.projectId).toBe("first"))
+    await act(async () => { rerender({ id: "b" }) })
+    rerender({ id: "a" })
+    expect(result.current.workspace).toBeNull()
+    expect(result.current.resolvedChatId).toBeNull()
+    await act(async () => { later.resolve(project("updated", "a")) })
+    expect(result.current.workspace?.projectId).toBe("updated")
   })
 
   it("reload discovers the durable binding without creating a project", async () => {
@@ -56,6 +80,55 @@ describe("chat cloud workspace ownership", () => {
     const { result } = renderHook(() => useChatCodingWorkspace("user-a", "chat-a"))
     await waitFor(() => expect(result.current.workspace?.projectId).toBe("a"))
     expect(projectsCodexApi.getProjectByChat).toHaveBeenCalledWith("chat-a")
+  })
+
+  it.each([401, 403, 404, 409, 422, "malformed", "wrong-chat"])("clears a previous grant on recheck %s", async reason => {
+    const lookup = vi.mocked(projectsCodexApi.getProjectByChat).mockResolvedValueOnce(project("p1", "a"))
+    const { result } = renderHook(() => useChatCodingWorkspace("owner", "a"))
+    await waitFor(() => expect(result.current.workspace?.projectId).toBe("p1"))
+    if (reason === "wrong-chat") lookup.mockResolvedValueOnce(project("p1", "b"))
+    else lookup.mockRejectedValueOnce(Object.assign(new Error("invalid"), { status: reason }))
+    await act(async () => { result.current.onProjectReady(true, "p1") })
+    expect(result.current.workspace).toBeNull()
+    expect(result.current.projectCheck).toBeUndefined()
+    expect(lookup).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([undefined, "p2"])("requires the exact verified project to keep a binding after a timeout (%s)", async id => {
+    vi.mocked(projectsCodexApi.getProjectByChat).mockResolvedValueOnce(project("p1", "a"))
+      .mockRejectedValueOnce(new DOMException("late", "TimeoutError"))
+    const { result } = renderHook(() => useChatCodingWorkspace("owner", "a"))
+    await waitFor(() => expect(result.current.workspace?.projectId).toBe("p1"))
+    await act(async () => { result.current.onProjectReady(true, id) })
+    expect(result.current.workspace).toBeNull()
+    expect(result.current.projectCheck).toBeUndefined()
+  })
+
+  it("never adopts a prior editor's pending retry after an account or session change", async () => {
+    const delayed = deferred<CodexProject>()
+    const lookup = vi.mocked(projectsCodexApi.getProjectByChat)
+      .mockResolvedValueOnce(project("p1", "a"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockReturnValueOnce(delayed.promise)
+      .mockResolvedValueOnce(project("p2", "a"))
+      .mockRejectedValueOnce(new DOMException("late", "TimeoutError"))
+    const { result, rerender } = renderHook(({ user }) => useChatCodingWorkspace(user, "a"), { initialProps: { user: "one" } })
+    await waitFor(() => expect(result.current.workspace?.projectId).toBe("p1"))
+    await act(async () => { result.current.onProjectReady(true, "p1") })
+    expect(result.current.projectCheck).toBe("interrupted")
+    await act(async () => { result.current.onProjectReady(true, "p1") })
+    expect(result.current.projectCheck).toBe("checking")
+    await act(async () => { rerender({ user: "two" }) })
+    await act(async () => { delayed.resolve(project("p1", "a")) })
+    expect(result.current.workspace?.projectId).toBe("p2")
+    expect(result.current.projectCheck).toBeUndefined()
+    await act(async () => { result.current.onProjectReady(true, "p2") })
+    expect(result.current.projectCheck).toBe("interrupted")
+    await act(async () => { invalidateAuthSession() })
+    await act(async () => { result.current.onProjectReady(true, "p2") })
+    expect(result.current.workspace).toBeNull()
+    expect(result.current.projectCheck).toBeUndefined()
+    expect(lookup).toHaveBeenCalledTimes(5)
   })
 
   it("reports the chat as resolved only after its own lookup settles (bound or not)", async () => {

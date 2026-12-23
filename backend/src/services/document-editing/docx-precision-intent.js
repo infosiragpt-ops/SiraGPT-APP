@@ -1,6 +1,7 @@
 'use strict';
 
 const { documentOutputIntent } = require('./document-output-intent');
+const { mention, normalizeOccurrenceNotation } = require('./occurrence-notation');
 
 // Literal replacement is a data operation, not a request to rewrite a document.
 // Only instruction text is normalized; quoted document text is kept verbatim.
@@ -20,11 +21,17 @@ function quotedInstruction(raw) {
     values.push(value);
     return `\uE000${values.length - 1}\uE001`;
   });
-  return { values, text: normalize(text) };
+  return { values, text: normalizeOccurrenceNotation(normalize(text)) };
+}
+
+const ordinals = Object.keys(ORDINALS).join('|');
+const occurrenceWord = /\b(?:coincidencias?|aparicion(?:es)?|ocurrencias?|mencion(?:es)?|vez|veces)\b/;
+const positionWord = new RegExp('\\b(?:' + ordinals + '|(?:ante)?(?:pen)?ultim[ao]|#?\\d+\\w*)\\b');
+function occurrenceFailure() {
+  return failure('OCCURRENCE_REQUIRED', 'Indica una sola aparición contando desde 1, por ejemplo «la segunda aparición», o pide todas las coincidencias. No modifiqué el documento.');
 }
 
 function numberedSelector(text, unit) {
-  const ordinals = Object.keys(ORDINALS).join('|');
   const numeric = [...text.matchAll(new RegExp(`\\b${unit}\\s*(?:numero\\s*|n[.º°]\\s*|#\\s*)?(\\d+)\\b`, 'g'))];
   const ordinal = [...text.matchAll(new RegExp(`\\b(${ordinals})\\s+${unit}\\b`, 'g'))];
   const matches = [...numeric.map((m) => Number(m[1])), ...ordinal.map((m) => ORDINALS[m[1]])];
@@ -52,9 +59,11 @@ function parseDocxPrecisionRequest(instruction = '') {
   // Up to six plain words may name the target between the verb and the
   // first quote («cambia el subtítulo «X» por «Y»», «cambia el nombre de la
   // empresa «X» por «Y»»); the scope words outside the pair still apply.
-  const pairRe = new RegExp(`\\b${VERB}\\s+((?:[a-z0-9]+\\s+){0,6})${MARK}\\s*(?:por|con|a|to|with|→|->)\\s*${MARK}`, 'g');
+  const pairRe = new RegExp(`\\b${VERB}\\s+((?:#?[a-z0-9]+\\s+){0,6})${MARK}\\s*(?:por|con|a|to|with|→|->)\\s*${MARK}`, 'g');
   const pairs = [...text.matchAll(pairRe)];
   if (!pairs.length) {
+    if (occurrenceWord.test(text) && /\uE000\d+\uE001\s*(?:por|con|a|to|with|→|->)\s*\uE000\d+\uE001/.test(text))
+      return occurrenceFailure();
     if (preserve || values.length >= 2 || /\b(?:letra|caracter)\b/.test(text))
       return failure('INSTRUCTION_REQUIRED', 'Indica el cambio literal entre comillas, por ejemplo: cambia "a" por "á" en el párrafo que contiene "frase identificadora". El original no se modificó.');
     return null;
@@ -65,14 +74,18 @@ function parseDocxPrecisionRequest(instruction = '') {
   const pair = pairs[0];
   const before = text.slice(0, pair.index);
   if (/\b(?:no|nunca|sin)\s*$/.test(before)) return failure('INSTRUCTION_REQUIRED', 'No apliqué cambios. Indica el reemplazo que sí deseas realizar.');
-  const preamble = pair[1] || '';
+  const qualifier = pair[1];
   const needle = values[Number(pair[2])];
   const replacement = values[Number(pair[3])];
   if (!needle.length) return failure('INSTRUCTION_REQUIRED', 'El texto original no puede estar vacío. Indica la letra, palabra o frase que deseas cambiar.');
   const edit = { needle, replacement };
   // Search only outside the actual values. "página", "todos", etc. may be
   // legitimate replacement text and must never become a scope selector.
-  let remaining = text.slice(0, pair.index) + ' ' + text.slice(pair.index + pair[0].length);
+  // Only a plain description (e.g. "el nombre de la empresa") can be
+  // discarded. An ordinal before the quote belongs to this very pair.
+  // Parse it together with suffixes so conflicts cannot broaden the edit.
+  const keep = occurrenceWord.test(qualifier) || positionWord.test(qualifier);
+  let remaining = before + ' ' + (keep ? qualifier : '') + ' ' + text.slice(pair.index + pair[0].length);
   const contexts = [...remaining.matchAll(new RegExp(`\\b(?:parrafo|frase|texto)\\s+(?:que\\s+)?(?:contiene|dice|incluye|comienza\\s+con|empieza\\s+con)\\s*${MARK}`, 'g'))];
   if (contexts.length > 1) return failure('INSTRUCTION_REQUIRED', 'Indica una sola frase de contexto para ubicar el cambio.');
   if (contexts.length) {
@@ -94,15 +107,20 @@ function parseDocxPrecisionRequest(instruction = '') {
   if (new Set(sourceNames.map((name) => name.toLowerCase())).size > 1)
     return failure('SOURCE_AMBIGUOUS', 'Indica un único archivo para esta edición exacta. No modifiqué ninguno.');
   const paragraph = numberedSelector(remaining, 'parrafo');
-  const occurrence = numberedSelector(`${preamble} ${remaining}`, '(?:coincidencia|aparicion|ocurrencia|vez)');
-  if (paragraph.invalid || occurrence.invalid) return failure('INSTRUCTION_REQUIRED', 'Indica un único número de párrafo o de coincidencia, contando desde 1.');
+  const occurrence = numberedSelector(remaining, mention);
+  if (occurrence.invalid) return occurrenceFailure();
+  if (paragraph.invalid) return failure('INSTRUCTION_REQUIRED', 'Indica un único número de párrafo o de coincidencia, contando desde 1.');
   if (paragraph.value) edit.paragraph = paragraph.value;
   if (occurrence.value) edit.occurrence = occurrence.value;
   for (const clause of [...paragraph.clauses, ...occurrence.clauses]) remaining = remaining.replace(clause, ' ');
-  const allClause = /\b(?:todas (?:las )?(?:coincidencias|apariciones|ocurrencias)|cada coincidencia|replace all)\b/;
-  if (allClause.test(preamble) || allClause.test(remaining)) edit.all = true;
+  const allClause = /\b(?:todas (?:las )?(?:coincidencias|apariciones|ocurrencias|menciones|veces)|cada coincidencia|replace all)\b/;
+  if (allClause.test(remaining)) edit.all = true;
   remaining = remaining.replace(allClause, ' ');
-  if (edit.all && edit.occurrence) return failure('INSTRUCTION_REQUIRED', 'Elige una coincidencia concreta o todas las coincidencias, no ambas.');
+  // A single "última aparición" without section scope is a location the
+  // paragraph resolver cannot handle. Keep conflicting ordinals local.
+  const lastMention = /\bultim[ao]\s+(?:aparicion|mencion|coincidencia|ocurrencia|vez)\b/;
+  if ((edit.all && edit.occurrence) || occurrenceWord.test(remaining.replace(lastMention, ' ')) ||
+      ((edit.occurrence || edit.all) && positionWord.test(remaining))) return occurrenceFailure();
   const scopes = [
     ['header', /\bencabezados?\b/], ['footer', /\bpie(?:s)? de pagina\b/],
     ['footnote', /\bnotas? al pie\b/], ['endnote', /\bnotas? (?:al final|finales)\b/],
@@ -115,7 +133,7 @@ function parseDocxPrecisionRequest(instruction = '') {
   }
   if (/\b(?:paginas?|hojas?|titulos?|subtitulos?|portadas?|tablas?|filas?|columnas?|celdas?|secciones?|anexos?|capitulos?)\b/.test(remaining))
     return failure('UNSUPPORTED_LOCATION', 'Para localizar el cambio sin alterar el formato, indica el número de párrafo o una frase exacta que contiene. No puedo deducir con seguridad esa ubicación a partir de la página o el título.');
-  if (/\b(?:ultim[ao]|penultim[ao]|restantes|excepto|menos|antes de|despues de|segunda y|primer[ao] y|cada parrafo|todos los parrafos)\b/.test(`${preamble} ${remaining}`))
+  if (/\b(?:ultim[ao]|penultim[ao]|restantes|excepto|menos|antes de|despues de|segunda y|primer[ao] y|cada parrafo|todos los parrafos)\b/.test(`${qualifier} ${remaining}`))
     return failure('UNSUPPORTED_LOCATION', 'Indica un único párrafo, una frase de contexto o el número de coincidencia. No apliqué un cambio de alcance aproximado.');
   // Never execute one clause and silently discard a second requested mutation.
   const instructionsOnly = remaining
@@ -137,4 +155,4 @@ function parseDocxPrecisionRequest(instruction = '') {
   return { edit, ...(sourceNames.length ? { sourceFilename: sourceNames[0] } : {}) };
 }
 
-module.exports = { parseDocxPrecisionRequest };
+module.exports = { parseDocxPrecisionRequest, quotedInstruction };

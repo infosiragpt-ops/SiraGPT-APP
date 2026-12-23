@@ -1,0 +1,25 @@
+.sheet-list-options {
+  display: flex;
+  flex-wrap: wrap;
+  list-style: none;
+  gap: .38rem;
+  padding: 0;
+  margin: 0;
+}
+.sheet-list-options li {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  background: var(--studio-tint);
+  border-radius: .5rem;
+  border: 1px solid var(--studio-edge);
+  padding: .25rem .6rem;
+  font-size: .88rem;
+}
+.sheet-scroll button[data-list=true]::after {
+  display: inline-block;
+  margin-inline-start: .4em;
+  vertical-align: middle;
+  border: .3em solid transparent;
+  border-top-color: currentColor;
+  content: "";
+}

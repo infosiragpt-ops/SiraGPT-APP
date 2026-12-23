@@ -673,8 +673,16 @@ const TOOLS = {
 
   edit_file: {
     kind: 'file_write',
-    description: 'Edita un archivo: reemplaza la aparición EXACTA de `find` por `replace`. Si `find` aparece más de una vez, falla salvo que pases replaceAll:true — amplía `find` con más contexto para hacerlo único. Falla si `find` no existe.',
-    parameters: { type: 'object', properties: { path: { type: 'string' }, find: { type: 'string' }, replace: { type: 'string' }, replaceAll: { type: 'boolean', description: 'Reemplazar TODAS las apariciones (opcional).' } }, required: ['path', 'find', 'replace'] },
+    description: 'Edita un archivo leído. Para seleccionar una repetición exacta usa occurrence (1, 2, …). Sin número exige una coincidencia única o replaceAll:true. No combines las dos opciones.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' }, find: { type: 'string', minLength: 1 }, replace: { type: 'string' },
+        occurrence: { type: 'integer', minimum: 1, maximum: 100000, description: 'Número de aparición literal, contando desde 1, incluso si se solapan.' },
+        replaceAll: { type: 'boolean', description: 'Sustituye todas las coincidencias sin solaparlas.' },
+      },
+      required: ['path', 'find', 'replace'],
+    },
     commandFor: () => null,
     pathFor: (args) => args?.path || null,
     async execute(args, ctx) {
@@ -718,8 +726,18 @@ const TOOLS = {
         // to the file. On miss, returns actionable closest-lines / already-applied hint.
         // eslint-disable-next-line global-require
         const { applyEdit } = require('./edit-matching');
-        const result = applyEdit(content, args.find, args.replace, { replaceAll: !!args.replaceAll });
+        const result = applyEdit(content, args.find, args.replace, { replaceAll: args.replaceAll, occurrence: args.occurrence });
         if (!result.ok) {
+          if (args.occurrence !== undefined || ['invalid_selection', 'not_text', 'edit_too_large'].includes(result.reason)) {
+            const summary = result.reason === 'invalid_selection' ? 'Selección de texto inválida'
+              : result.reason === 'edit_too_large' ? 'La edición supera el límite'
+                : result.reason === 'not_text' ? 'Se requiere texto Unicode válido'
+                  : 'No existe esa aparición literal';
+            return {
+              isError: true, summary,
+              observation: summary + '. Vuelve a leer el archivo. Usa un fragmento exacto y el número de aparición desde 1, o replaceAll:true por separado.',
+            };
+          }
           if (result.reason === 'ambiguous') {
             const allowReplaceAll = result.strategy !== 'line-trimmed';
             return {
@@ -739,7 +757,8 @@ const TOOLS = {
         await ctx.runner.writeFiles(ctx.project, [{ path: args.path, content: result.next }]);
         fileState.markWritten(args.path, result.next);
         const n = result.occurrences;
-        const via = result.strategy === 'line-trimmed'
+        const via = args.occurrence !== undefined ? ' — aparición ' + args.occurrence
+          : result.strategy === 'line-trimmed'
           ? ' — coincidencia por líneas, indentación del archivo conservada'
           : result.strategy === 'unicode-normalized'
             ? ' — coincidencia tipográfica normalizada'
@@ -1152,6 +1171,7 @@ const TOOLS = {
             runner: ctx.runner,
             project: ctx.project,
             userId: ctx.userId || (ctx.project && ctx.project.userId) || null,
+            readPersonalMemory: ctx.readPersonalMemory,
             webSearch: ctx.webSearch,
             env: ctx.env,
             llmTurn: ctx.llmTurn,

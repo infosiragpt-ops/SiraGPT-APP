@@ -28,10 +28,14 @@
  *   log.query({ model?, tenantId?, status?, since?, until?, limit? })
  *   log.size() / log.snapshot() / log.clear()
  *
- * `meta` is shallow-cloned and string fields run through the redactor.
- * Nested objects are JSON-stringified, redacted, and parsed back, so
- * even deeply-nested PII gets scrubbed.
+ * Clone metadata at admission. Redact leaf strings before serialization so
+ * a cyclic object or a quoted replacement never restores the raw payload.
  */
+
+const { redactPayloadDeep, REDACTION_CENSOR } = require('../../utils/log-redaction');
+
+const { mask } = require('../../utils/pii-mask');
+const idPolicy = new Set(['dni_pe', 'passport', 'nino', 'aadhaar']);
 
 const DEFAULT_CAPACITY = 5000;
 const DEFAULT_MAX_AGE_MS = 24 * 60 * 60_000;
@@ -49,21 +53,14 @@ const PII_PATTERNS = [
 
 function defaultRedactor(s) {
   if (typeof s !== 'string' || !s) return s;
-  let out = s;
+  let out = /\b(?:dni|pasaporte|passport|aadhaar|id|ni|nino|national)\b/i.test(s) ? mask(s, { policy: idPolicy }) : s;
   for (const p of PII_PATTERNS) out = out.replace(p.re, p.token);
   return out;
 }
 
-function deepRedact(value, redactor) {
-  if (value == null) return value;
-  if (typeof value === 'string') return redactor(value);
-  if (typeof value !== 'object') return value;
-  try {
-    const json = JSON.stringify(value);
-    return JSON.parse(redactor(json));
-  } catch {
-    return value;
-  }
+function deepRedact(value, redactor = defaultRedactor) {
+  try { return redactPayloadDeep(value, { redactor, jsonOnly: true }); }
+  catch { return REDACTION_CENSOR; }
 }
 
 function createProviderAuditLog(opts = {}) {
@@ -106,12 +103,12 @@ function createProviderAuditLog(opts = {}) {
     pruneAge(t);
     const row = {
       ts: t,
-      model: redactor(String(model)),
-      tenantId: tenantId == null ? null : redactor(String(tenantId)),
-      status: typeof status === 'string' ? status : 'unknown',
+      model: deepRedact(String(model), redactor),
+      tenantId: tenantId == null ? null : deepRedact(String(tenantId), redactor),
+      status: typeof status === 'string' ? deepRedact(status, redactor) : 'unknown',
       latencyMs: Number.isFinite(Number(latencyMs)) ? Math.max(0, Math.floor(Number(latencyMs))) : 0,
-      errorCode: errorCode == null ? null : redactor(String(errorCode)),
-      requestId: requestId == null ? null : redactor(String(requestId)),
+      errorCode: errorCode == null ? null : deepRedact(String(errorCode), redactor),
+      requestId: requestId == null ? null : deepRedact(String(requestId), redactor),
       meta: meta == null ? null : deepRedact(meta, redactor),
     };
     events.push(row);

@@ -31,7 +31,8 @@ const SUBAGENT_ALLOWED = Object.freeze({
   ]),
   review: Object.freeze([
     'read_file', 'list_files', 'glob', 'grep', 'retrieve_memory',
-    'load_skill', 'render_preview', 'execute_python',
+    // An arbitrary program can modify the same files a reviewer reads.
+    'load_skill', 'render_preview',
   ]),
 });
 const SIDE_EFFECT_METHODS = Object.freeze([
@@ -205,6 +206,12 @@ function createIdempotencyStore({ ttlMs = IDEMPOTENCY_TTL_MS, now = null } = {})
         return { ok: true, status: 'replay', response: rec.response, hash: h, code: 'idempotency_replay' };
       }
       return { ok: true, status: 'in_flight', hash: h, code: 'duplicate_turn' };
+    },
+    // Only release a reservation that never reached the queue. Never
+    // forget a completed outcome or a different payload.
+    abandon(key, hash) {
+      const rec = map.get(key);
+      return !!rec && !rec.done && rec.hash === hash && map.delete(key);
     },
     remember(key, response) {
       const rec = map.get(String(key || ''));

@@ -57,6 +57,17 @@ describe('composer permission policy', () => {
     const approved = authorizeComposerTool('protected', 'write', { approved: true });
     assert.equal(approved.allowed, true);
     assert.equal(authorizeComposerTool('protected', 'bash').allowed, true);
+    assert.equal(authorizeComposerTool('protected', 'project_edit').needsPermission, true);
+    assert.equal(authorizeComposerTool('read', 'project_edit', { approved: true }).denied, true);
+  });
+
+  it('requires a separate approval for project commands that can change the workspace', () => {
+    for (const tool of ['project_exec', 'project_preview_start', 'project_preview_stop']) {
+      assert.equal(authorizeComposerTool('protected', tool).needsPermission, true);
+      assert.equal(authorizeComposerTool('read', tool).denied, true);
+      assert.equal(authorizeComposerTool('workspace', tool).allowed, true);
+    }
+    assert.equal(authorizeComposerTool('protected', 'project_preview_status').allowed, true);
   });
 
   it('scopes Workspace away from host escape tools', () => {

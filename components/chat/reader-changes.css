@@ -1,0 +1,61 @@
+.reader-changes {
+  margin-block: .5rem 1rem;
+  border: 1px solid var(--workspace-hairline);
+  border-radius: .8rem;
+  padding-inline: 1rem;
+  line-height: 1.5;
+  font-size: .95rem;
+  color: var(--workspace-ink);
+}
+.reader-changes summary {
+  padding-block: .8rem;
+  cursor: pointer;
+  color: var(--workspace-accent);
+  font-weight: 600;
+}
+.reader-changes :is(summary, button):focus-visible {
+  outline: 2px solid var(--workspace-accent);
+  outline-offset: 2px;
+  border-radius: .35rem;
+}
+.reader-changes[open] { padding-bottom: 1rem; }
+.reader-changes > p, .reader-changes time { color: var(--workspace-subtle); }
+.reader-changes > p + p { margin-top: .6rem; }
+.reader-changes .reader-change-partial {
+  padding-inline-start: .75rem;
+  border-inline-start: .2rem solid #d19428;
+  color: var(--workspace-ink);
+}
+.reader-change-navigation {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: .35rem;
+  margin-top: .75rem;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.reader-change-navigation button {
+  display: grid;
+  place-items: center;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  border-radius: .6rem;
+  border: 1px solid var(--workspace-hairline);
+}
+.reader-change-navigation svg { width: 1.1rem; height: 1.1rem; }
+.reader-change-navigation button:enabled:hover { color: var(--workspace-accent); background: var(--workspace-fill); }
+.reader-change-navigation button:disabled { opacity: .35; cursor: default; }
+.reader-change-pair { display: grid; gap: .75rem; margin-top: .75rem; }
+.reader-change-pair > div { min-width: 0; padding: .75rem; background: var(--workspace-fill); border-radius: .625rem; }
+.reader-change-pair :is(time, span), .reader-changes li > span { display: block; color: var(--workspace-subtle); font-size: .875rem; }
+.reader-change-pair p, .reader-changes blockquote { white-space: pre-wrap; font: 1.05rem/1.55 var(--workspace-serif); margin-top: .25rem; }
+.reader-change-pair span { margin-top: .75rem; }
+.reader-change-pair mark { background: #f69d8654; color: inherit; }
+.reader-change-pair [data-side=after] mark { background: #43c69d4d; }
+.reader-changes h4 { font-weight: 600; margin-block: 1rem .3rem; }
+.reader-changes li { border-top: 1px solid var(--workspace-hairline); margin-top: .8rem; padding-top: .8rem; }
+.reader-changes li strong { display: block; font-size: .9rem; margin-top: .4rem; }
+@container reader (min-width: 34rem) {
+  .reader-change-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

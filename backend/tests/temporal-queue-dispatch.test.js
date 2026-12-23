@@ -286,3 +286,60 @@ test('enqueueAgentTask: rejects payload without taskId before checking Temporal'
   );
   assert.equal(temporalChecked, false);
 });
+
+test('an uncertain Temporal acknowledgement on a guarded launch cannot dispatch again via BullMQ', async () => {
+  const error = new Error('unconfirmed launch');
+  const queue = freshQueueModule({
+    temporalClientStub: {
+      shouldUseTemporalForTaskType: () => true,
+      startAgentTaskWorkflow: async () => { throw error; },
+    },
+  });
+  await assert.rejects(queue.enqueueAgentTask({ taskId: 'guarded' }, { requireConfirmation: true }),
+    err => err === error);
+});
+
+test('manual dispatch uses the attempt identity on Temporal and never falls back after a lost receipt', async () => {
+  const received = [];
+  const queue = freshQueueModule({
+    temporalClientStub: {
+      shouldUseTemporalForTaskType: () => true,
+      startAgentTaskWorkflow: async input => {
+        received.push(input.idempotencyKey);
+        if (received.length > 1) throw new Error('lost receipt');
+        return { workflowId: input.idempotencyKey, runId: 'example-run' };
+      },
+    },
+  });
+  const payload = { taskId: 'task', retryOf: 'task', manualRetry: true };
+  const opts = { jobId: 'retry-same-key', requireConfirmation: true };
+  await assert.rejects(queue.enqueueAgentTask(payload), /manual_retry_identity_required/);
+  assert.equal((await queue.enqueueAgentTask(payload, opts)).id, opts.jobId);
+  await assert.rejects(queue.enqueueAgentTask(payload, opts), /lost receipt/);
+  assert.deepEqual(received, [opts.jobId, opts.jobId]);
+});
+
+test('the Temporal activity passes the attempt id and rejects duplicate manual deliveries', async () => {
+  const code = require('node:fs').readFileSync(path.resolve(__dirname,
+    '../src/services/agents/temporal/activities/agent-task.activity.js'), 'utf8');
+  const info = { attempt: 1, workflowExecution: { workflowId: 'attempt' } };
+  const calls = [];
+  const modules = {
+    '@temporalio/activity': {
+      Context: { current: () => ({ info }) },
+      ApplicationFailure: { create: props => Object.assign(new Error(props.message), props) },
+    },
+    '../../agent-task-runner': { runAgentTaskJob: async (_data, job) => {
+      calls.push(job.id);
+      throw new Error('lost receipt');
+    } },
+    '../../../../utils/task-error-classifier': { classifyTaskError: () => ({ retryable: true }) },
+  };
+  const ctx = { module: { exports: {} }, require: name => modules[name], setInterval, clearInterval };
+  require('node:vm').runInNewContext(code, ctx);
+  const deliver = () => ctx.module.exports.runAgentTaskActivity({ manualRetry: true, taskId: 'task' });
+  await assert.rejects(deliver(), err => err.nonRetryable === true);
+  info.attempt = 2;
+  await assert.rejects(deliver(), err => err.nonRetryable === true);
+  assert.deepEqual(calls, ['attempt']);
+});

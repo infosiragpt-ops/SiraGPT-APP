@@ -105,7 +105,7 @@ test('capabilities: env + caller overrides win over the family table', () => {
 
 // ── tool-registry ───────────────────────────────────────────────────────────
 
-function sampleRegistry() {
+function sampleRegistry(confirmTool = 'guarded_tool') {
   const registry = createToolRegistry();
   registry.register({
     name: 'echo_tool',
@@ -115,7 +115,7 @@ function sampleRegistry() {
     execute: async (args) => ({ echoed: args.text }),
   });
   registry.register({
-    name: 'guarded_tool',
+    name: confirmTool,
     description: 'guarded',
     inputSchema: z.object({}).strict(),
     permissionTier: 'confirm',
@@ -192,6 +192,8 @@ test('event-stream: start→executing→result ordering, monotonic seq, agent_do
 
   assert.equal(run.steps.length, 2); // reasoning + tool_call
   assert.equal(run.steps[0].type, 'reasoning');
+  assert.equal(run.steps[0].result, null);
+  assert.doesNotMatch(JSON.stringify({ run, frames }), /pienso/);
   assert.equal(run.steps[1].status, 'completed');
 });
 
@@ -286,7 +288,7 @@ test('event-stream: persisted results are capped at 30k chars with an explicit m
 test('permission gate: confirm tool pauses, allow resumes, always_allow caches per chat', async (t) => {
   t.after(() => permissionManager.resetForTests());
   permissionManager.resetForTests();
-  const registry = sampleRegistry();
+  const registry = sampleRegistry('web_fetch');
   const frames = [];
   const events = createAgentEventStream({
     write: async (f) => frames.push(f),
@@ -294,13 +296,14 @@ test('permission gate: confirm tool pauses, allow resumes, always_allow caches p
     permission: permissionManager,
     ctxInfo: { chatId: 'chat1', userId: 'user1' },
   });
-  const [guarded] = events.wrapTools([registry.toAgentTool('guarded_tool')]);
+  const [guarded] = events.wrapTools([registry.toAgentTool('web_fetch')]);
 
   const pendingRun = guarded.execute({}, {});
   await new Promise((r) => setTimeout(r, 20));
   const request = frames.find((f) => f.type === 'permission_request');
   assert.ok(request, 'permission_request must be emitted');
-  assert.equal(request.name, 'guarded_tool');
+  assert.equal(request.name, 'web_fetch');
+  assert.equal(request.allowChatScope, true);
 
   // Wrong user cannot answer someone else's stream
   const stranger = permissionManager.resolvePermission({ permissionId: request.permissionId, decision: 'allow', userId: 'attacker' });
@@ -310,7 +313,12 @@ test('permission gate: confirm tool pauses, allow resumes, always_allow caches p
   const answer = permissionManager.resolvePermission({ permissionId: request.permissionId, decision: 'always_allow_in_chat', userId: 'user1' });
   assert.equal(answer.ok, true);
   assert.deepEqual(await pendingRun, { ok: true });
-  assert.equal(permissionManager.isAlwaysAllowed('chat1', 'guarded_tool'), true);
+  const resolution = frames.find(f => f.type === 'permission_resolved');
+  assert.equal(resolution.id, request.id);
+  assert.equal(resolution.permissionId, request.permissionId);
+  assert.equal(permissionManager.isAlwaysAllowed('chat1', 'web_fetch', 'user1'), true);
+  assert.equal(permissionManager.isAlwaysAllowed('chat1', 'web_fetch', 'user2'), false);
+  assert.equal(permissionManager.isAlwaysAllowed('chat1', 'web_fetch'), false);
 
   // Second call skips the card entirely (cached allow)
   const before = frames.filter((f) => f.type === 'permission_request').length;

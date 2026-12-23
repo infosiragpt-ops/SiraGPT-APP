@@ -1,0 +1,114 @@
+.code-text-title,
+.code-text-title button,
+.code-text-options,
+.code-text-options label,
+.code-text-options button,
+.code-text-summary span,
+.code-text-search [role=option] > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.code-text-title { padding-right: 31px; flex: none; }
+.code-text-title h2 { font-size: 17px; line-height: 1.25; }
+.code-text-title button, .code-text-search .code-path-search button {
+  color: var(--code-muted);
+  min-width: 32px;
+  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  flex: none;
+}
+.code-text-title button:hover, .code-text-search .code-path-search button:hover { background-color: var(--code-hover); }
+.code-text-search .code-path-search button[aria-pressed=true] { background: var(--code-active); color: var(--code-accent); }
+.code-text-title button.code-open-contents {
+  color: var(--code-accent);
+  margin-left: auto;
+  font-size: 13px;
+  font-weight: 500;
+  padding-inline: 9px;
+}
+.code-text-search .code-path-search { gap: 4px; padding-right: 6px; }
+.code-text-search .code-path-search > svg { margin-right: 5px; flex: none; }
+.code-text-search :is(button, input[type=checkbox]):focus-visible, .code-text-title button:focus-visible {
+  outline: 2px solid var(--code-accent);
+  outline-offset: 2px;
+}
+.code-text-options {
+  flex-wrap: wrap;
+  margin-top: 10px;
+  column-gap: 14px;
+}
+.code-text-options input[type=text] {
+  min-width: 0;
+  flex: 1 1 120px;
+  background: none;
+  border: 1px solid hsl(var(--border));
+  font-size: 14px;
+  border-radius: 9px;
+  height: 37px;
+  padding: 0 11px;
+}
+.code-text-options input[type=text]:focus { border-color: var(--code-accent); outline: none; }
+.code-text-options label { font-size: 13px; cursor: pointer; color: var(--code-muted); }
+.code-text-options input[type=checkbox] { width: 16px; height: 16px; accent-color: #1556dc; }
+.code-text-options button {
+  padding: 8px 13px;
+  color: white;
+  border-radius: 9px;
+  background: #1556dc;
+  font-size: 14px;
+  font-weight: 500;
+}
+.code-text-options button:hover { background: #0f49c2; }
+.code-text-options button:disabled { opacity: .5; }
+.code-text-search [role=alert], .code-text-summary { font-size: 13px; line-height: 1.5; }
+.code-text-search [role=alert] { color: hsl(var(--destructive)); }
+.code-text-search .code-text-summary:empty, .code-text-search [role=listbox]:empty { display: none; }
+.code-text-search.code-quick-open [role=option] { display: block; line-height: 1.5; padding: 11px 12px; }
+.code-text-search [role=option] bdi {
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 550;
+  direction: rtl;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+.code-text-search [role=option] span {
+  color: var(--code-muted);
+  font-size: 12px;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.code-text-search [role=option] code {
+  display: block;
+  font-family: ui-monospace, monospace;
+  color: hsl(var(--foreground));
+  font-size: 13px;
+  padding-left: 26px;
+  padding-top: 3px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.code-text-search [role=option] mark { color: inherit; background: #ffbe3659; border-radius: 2px; }
+.code-text-search [role=option] small { color: var(--code-muted); font-size: 12px; flex: none; }
+.code-text-search [role=option] code small { margin-left: 9px; font-family: inherit; }
+@media (max-width: 490px) {
+  .code-text-options { gap: 7px; }
+  .code-text-options input[type=text] { font-size: 16px; flex-basis: 68px; }
+  .code-text-options button { padding-inline: 10px; min-height: 38px; }
+  .code-text-options button span { display: none; }
+  .code-text-search [role=option] code { padding-left: 0; }
+  .code-text-title h2 { font-size: 16px; }
+}
+@media (max-width: 362px) {
+  .code-text-title button.code-open-contents { padding-inline: 2px; gap: 4px; }
+  .code-text-title button.code-open-contents svg { display: none; }
+  .code-text-search .code-path-search > svg { display: none; }
+  .code-text-options label { gap: 4px; font-size: 12px; }
+}

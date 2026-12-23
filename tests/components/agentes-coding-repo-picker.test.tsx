@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import {
@@ -120,6 +120,139 @@ describe("CodingRepoPicker", () => {
     vi.mocked(projectsCodexApi.cloneRepository).mockReset()
   })
 
+  const branches = (repo: string, defaultBranch: string, names = [defaultBranch]) => ({
+    owner: "acme", repo, defaultBranch, count: names.length,
+    branches: names.map(name => ({ name, protected: false, commitSha: "f" })),
+  })
+  const bind = () => screen.getByTestId("agentes-coding-repo-bind")
+  const open = async () => {
+    vi.mocked(githubService.status).mockResolvedValue({ connected: true, configured: true })
+    vi.mocked(githubService.listRepos).mockResolvedValue({ repos, count: 2, page: 1 })
+    const onBound = vi.fn()
+    const view = render(<CodingRepoPicker chatId="chat1" onBound={onBound} />)
+    fireEvent.click(screen.getByTestId("agentes-coding-repo-trigger"))
+    const options = await screen.findAllByTestId("agentes-coding-repo-option")
+    return { view, options, onBound }
+  }
+
+  it.each(["éxito", "error"])("una respuesta antigua de ramas (%s) no sustituye la rama ya elegida", async outcome => {
+    const slow = Promise.withResolvers<ReturnType<typeof branches>>()
+    vi.mocked(githubService.listBranches).mockReturnValueOnce(slow.promise)
+      .mockResolvedValueOnce(branches("docs", "main", ["main", "revisar"]))
+    const { options } = await open()
+    fireEvent.click(options[0])
+    fireEvent.click(options[1])
+    fireEvent.change(await screen.findByLabelText("Rama"), { target: { value: "revisar" } })
+    await act(async () => {
+      if (outcome === "éxito") slow.resolve(branches("app", "production-main"))
+      else slow.reject(new Error("Descartada"))
+    })
+    expect(options[1]).toHaveAttribute("aria-pressed", "true")
+    expect(screen.getByTestId("agentes-coding-repo-branch")).toHaveValue("revisar")
+    expect(projectsCodexApi.cloneRepository).not.toHaveBeenCalled()
+    vi.mocked(projectsCodexApi.cloneRepository).mockRejectedValueOnce(new Error("Prueba"))
+    fireEvent.click(bind())
+    await screen.findByRole("alert")
+    expect(projectsCodexApi.cloneRepository).toHaveBeenCalledExactlyOnceWith({
+      chatId: "chat1", repoUrl: "https://github.com/acme/docs", name: "docs", branch: "revisar",
+    })
+  })
+
+  it("impide abrir una rama todavía oculta y requiere elegir si falta la predeterminada", async () => {
+    const slow = Promise.withResolvers<ReturnType<typeof branches>>()
+    vi.mocked(githubService.listBranches).mockReturnValueOnce(slow.promise)
+    const { options } = await open()
+    fireEvent.click(options[0])
+    expect(screen.queryByLabelText("Rama")).toBeNull()
+    expect(bind()).toBeDisabled()
+    await act(async () => slow.resolve(branches("app", "production-main", ["feat/x"])))
+    expect(screen.getByLabelText("Rama")).toHaveValue("")
+    expect(bind()).toBeDisabled()
+    fireEvent.change(screen.getByLabelText("Rama"), { target: { value: "feat/x" } })
+    expect(bind()).toBeEnabled()
+    fireEvent.change(screen.getByLabelText("Buscar repositorio"), { target: { value: "docs" } })
+    expect(bind()).toBeDisabled()
+    expect(screen.queryByLabelText("Rama")).toBeNull()
+    expect(projectsCodexApi.cloneRepository).not.toHaveBeenCalled()
+  })
+
+  it("descarta las ramas de otro repositorio y permite volver a seleccionar", async () => {
+    vi.mocked(githubService.listBranches).mockResolvedValueOnce(branches("docs", "main"))
+      .mockResolvedValueOnce(branches("app", "production-main"))
+    const { options } = await open()
+    fireEvent.click(options[0])
+    expect(await screen.findByRole("alert")).toHaveTextContent("repositorio")
+    expect(bind()).toBeDisabled()
+    fireEvent.click(options[0])
+    expect(await screen.findByLabelText("Rama")).toHaveValue("production-main")
+    expect(bind()).toBeEnabled()
+  })
+
+  it("descarta una vinculación tardía al cambiar de chat sin despachar otra", async () => {
+    vi.mocked(githubService.listBranches).mockResolvedValueOnce(branches("app", "feat/x"))
+    const later = Promise.withResolvers<typeof cloneResult>()
+    vi.mocked(projectsCodexApi.cloneRepository).mockReturnValueOnce(later.promise)
+    const { view, options, onBound } = await open()
+    fireEvent.click(options[0])
+    await screen.findByLabelText("Rama")
+    const button = bind()
+    act(() => { button.click(); button.click() })
+    expect(projectsCodexApi.cloneRepository).toHaveBeenCalledTimes(1)
+    view.rerender(<CodingRepoPicker chatId="chat2" onBound={onBound} />)
+    await act(async () => later.resolve(cloneResult))
+    expect(onBound).not.toHaveBeenCalled()
+    expect(screen.queryByRole("dialog")).toBeNull()
+    expect(projectsCodexApi.cloneRepository).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    [401, "session_expired", "Vuelve a iniciar sesión y revisa el repositorio y la rama"],
+    [401, "github_auth_required", "Conecta GitHub"],
+    [403, "csrf_invalid", "Actualiza la página y revisa el repositorio y la rama"],
+    [403, "forbidden", "no tiene permiso"],
+  ] as const)("explica el rechazo %s %s y conserva la selección sin repetirlo", async (status, error, message) => {
+    vi.mocked(githubService.listBranches).mockResolvedValueOnce(branches("app", "feat/x"))
+    vi.mocked(projectsCodexApi.cloneRepository).mockRejectedValueOnce({ status, body: { error } })
+    const { options, onBound } = await open()
+    fireEvent.click(options[0])
+    await screen.findByLabelText("Rama")
+    fireEvent.click(bind())
+    expect(await screen.findByRole("alert")).toHaveTextContent(message)
+    expect(screen.getByLabelText("Rama")).toHaveValue("feat/x")
+    expect(projectsCodexApi.cloneRepository).toHaveBeenCalledTimes(1)
+    expect(onBound).not.toHaveBeenCalled()
+  })
+
+  it("un recibo de otro chat o rama no abre el proyecto equivocado", async () => {
+    vi.mocked(githubService.listBranches).mockResolvedValueOnce(branches("app", "feat/x"))
+    vi.mocked(projectsCodexApi.cloneRepository).mockResolvedValueOnce({ ...cloneResult, chatId: "other" })
+      .mockResolvedValueOnce({ ...cloneResult, sourceControl: { ...cloneResult.sourceControl, sourceBranch: "otra" } })
+    const { options, onBound } = await open()
+    fireEvent.click(options[0])
+    await screen.findByLabelText("Rama")
+    for (let i = 1; i <= 2; i++) {
+      fireEvent.click(bind())
+      expect(await screen.findByRole("alert")).toHaveTextContent("vinculación")
+      expect(projectsCodexApi.cloneRepository).toHaveBeenCalledTimes(i)
+      expect(onBound).not.toHaveBeenCalled()
+    }
+  })
+
+  it("cerrar durante la carga y volver a abrir recupera la lista sin adoptar el resultado previo", async () => {
+    const status = Promise.withResolvers<{ connected: boolean; configured: boolean }>()
+    vi.mocked(githubService.status).mockReturnValueOnce(status.promise)
+      .mockResolvedValueOnce({ connected: true, configured: true })
+    vi.mocked(githubService.listRepos).mockResolvedValue({ repos, count: 2, page: 1 })
+    render(<CodingRepoPicker chatId="chat1" onBound={vi.fn()} />)
+    const toggle = screen.getByTestId("agentes-coding-repo-trigger")
+    fireEvent.click(toggle)
+    fireEvent.click(toggle)
+    fireEvent.click(toggle)
+    await act(async () => status.resolve({ connected: false, configured: false }))
+    expect(await screen.findAllByTestId("agentes-coding-repo-option")).toHaveLength(2)
+    expect(githubService.listRepos).toHaveBeenCalledTimes(1)
+  })
+
   it("muestra el chip del repo vinculado (nombre, rama, privado) y ningún selector", () => {
     render(
       <CodingRepoPicker
@@ -139,7 +272,14 @@ describe("CodingRepoPicker", () => {
   it("sin GitHub conectado ofrece Conectar y vincula un repo público por URL con rama manual", async () => {
     vi.mocked(githubService.status).mockResolvedValue({ connected: false, configured: true } as never)
     vi.mocked(githubService.connectUrl).mockResolvedValue({ url: "https://github.com/login/oauth/authorize?x=1" })
-    vi.mocked(projectsCodexApi.cloneRepository).mockResolvedValue(cloneResult as never)
+    const receipt = {
+      ...cloneResult,
+      sourceControl: { ...cloneResult.sourceControl, fullName: "sst/opencode", repository: "https://github.com/sst/opencode", sourceBranch: "dev" },
+      project: { ...cloneResult.project, sourceControl: {
+        fullName: "sst/opencode", repository: "https://github.com/sst/opencode.git", sourceBranch: "dev",
+      } },
+    }
+    vi.mocked(projectsCodexApi.cloneRepository).mockResolvedValue(receipt)
     const navigate = vi.fn()
     const onBound = vi.fn()
     render(<CodingRepoPicker chatId="chat1" onBound={onBound} navigate={navigate} />)
@@ -162,7 +302,7 @@ describe("CodingRepoPicker", () => {
     fireEvent.change(branchInput, { target: { value: "dev" } })
 
     fireEvent.click(screen.getByTestId("agentes-coding-repo-bind"))
-    await waitFor(() => expect(onBound).toHaveBeenCalledWith(cloneResult))
+    await waitFor(() => expect(onBound).toHaveBeenCalledWith(receipt))
     expect(projectsCodexApi.cloneRepository).toHaveBeenCalledWith({
       name: "opencode",
       repoUrl: "https://github.com/sst/opencode",

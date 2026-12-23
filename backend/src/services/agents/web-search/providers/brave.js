@@ -132,6 +132,7 @@ function braveFetch(url, opts) {
   const cfg = retryConfig();
   if (!cfg.maxRetries) return braveFetchOnce(url, opts);
   return withRetry(() => braveFetchOnce(url, opts), {
+    signal: opts.signal,
     maxRetries: cfg.maxRetries,
     baseDelayMs: cfg.baseDelayMs,
     maxDelayMs: 2000,

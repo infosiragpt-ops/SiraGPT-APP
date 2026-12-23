@@ -32,11 +32,16 @@ vi.mock("next/navigation", () => ({
   usePathname: () => mockPathname.value,
 }))
 
+vi.mock("@/lib/auth-context-integrated", () => ({
+  useAuth: () => ({ user: { id: "qa-owner" }, isAuthenticated: true }),
+}))
+
 vi.mock("@/lib/chat-context-integrated", () => {
   const listValue = {
     chats: [
-      { id: "qa-chat-alta", title: "QA Word · Dos «alta» mismo párrafo", updatedAt: "2026-12-18T10:00:00Z" },
-      { id: "qa-chat-boreal", title: "QA Word · Presupuesto Boreal", updatedAt: "2026-12-18T10:05:00Z" },
+      { id: "qa-other", userId: "qa-other-owner", title: "Another user's document", updatedAt: "2026-12-18T10:10:00Z" },
+      { id: "qa-chat-alta", userId: "qa-owner", title: "QA Word · Dos «alta» mismo párrafo", updatedAt: "2026-12-18T10:00:00Z" },
+      { id: "qa-chat-boreal", userId: "qa-owner", title: "QA Word · Presupuesto Boreal", updatedAt: "2026-12-18T10:05:00Z" },
     ],
     selectChat: mockSelectChat,
     currentChat: { id: "qa-chat-alta" },
@@ -418,6 +423,7 @@ describe("agents conversation URL sync & reload preservation", () => {
       await Promise.resolve()
     })
 
+    expect(screen.queryByText("Another user's document")).toBeNull()
     // On Alta, pick Boreal from search
     fireEvent.click(screen.getByText("QA Word · Presupuesto Boreal"))
     expect(mockSelectChat).toHaveBeenCalledWith("qa-chat-boreal")

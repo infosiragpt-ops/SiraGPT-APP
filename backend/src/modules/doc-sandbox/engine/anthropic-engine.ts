@@ -371,7 +371,8 @@ export class AnthropicSandboxEngine implements SandboxEngine {
       output: { originalName: primary.name, captureAlias: `document-output.${primary.format}`, inputId: primary.id },
       trustedInventory: request.inventory ?? null,
       approvedPlan: request.approvedPlan ?? null,
-      contracts: contractExamples(primary.id, primary.name, Object.fromEntries(session.inputs.map((file) => [file.id, file.sha256]))),
+      contracts: contractExamples(primary.id, primary.name, Object.fromEntries(session.inputs.map((file) => [file.id, file.sha256])),
+        request.stage === 'edit' ? request.approvedPlan : undefined),
       exports: request.stage === 'plan' ? ['edit_plan.json', 'manifest.json']
         : ['edit_plan.json', 'result.json', 'recipe.zip', `document-output.${primary.format}`, 'manifest.json'],
     };

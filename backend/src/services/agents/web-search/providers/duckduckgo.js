@@ -30,6 +30,7 @@ const CHALLENGE_RE = /anomaly-modal|challenge-form|anomaly\.js|bots use DuckDuck
 async function search(query, { maxResults = 5, signal, locale } = {}) {
   const limit = Math.max(1, Math.min(Number(maxResults) || 5, 15));
   const out = await searchInstantAnswer(query, { maxResults: limit, signal, locale });
+  signal?.throwIfAborted();
   if (out.length >= limit) return uniqueResults(out, limit);
 
   let htmlResults;

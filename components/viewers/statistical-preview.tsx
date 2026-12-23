@@ -3,6 +3,8 @@
 import React from "react"
 import { ThinkingIndicator } from "@/components/ui/thinking-indicator"
 import { cn } from "@/lib/utils"
+import { isVersionProblem } from "@/lib/documents/version-error"
+import { VersionNotice } from "@/components/doc/version-notice"
 import { assertStatisticalPreview, statisticalCellText, type StatisticalPreview } from "@/lib/tabular-preview"
 
 export function StatisticalDataPreview({ loadPage }: { loadPage: (offset: number) => Promise<unknown> }) {
@@ -23,7 +25,11 @@ export function StatisticalDataPreview({ loadPage }: { loadPage: (offset: number
     }).catch((err: unknown) => { if (!cancelled) setError(err instanceof Error ? err.message : "No se pudo abrir el archivo estadístico.") }).finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
   }, [offset, loadPage, reload])
-  if (error) return <div role="alert" className="p-6 text-sm"><p>{error}</p><button onClick={() => setReload((value) => value + 1)} className="mt-3 rounded border px-3 py-2">Reintentar</button></div>
+  if (error) return <div role="alert" className="p-6 text-sm">
+    <p>{isVersionProblem(error) ? <VersionNotice problem={error} /> : error}</p>
+    {(!isVersionProblem(error) || error === "versionUnavailable") &&
+      <button onClick={() => setReload((value) => value + 1)} className="mt-3 rounded border px-3 py-2">Reintentar</button>}
+  </div>
   if (!data) return <div role="status" className="flex h-full items-center justify-center gap-2 text-sm"><ThinkingIndicator size="sm" />Leyendo datos y variables…</div>
   return <div data-testid="statistical-preview" className="flex h-full min-h-0 flex-col bg-background text-foreground">
     <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs">

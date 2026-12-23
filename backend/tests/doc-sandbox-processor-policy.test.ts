@@ -123,6 +123,9 @@ test('run preparation deduplicates formats in original order and sorts only supp
   assert.equal(prepared.budget, budget);
   assert.equal(prepared.signal, signal);
   assert.deepEqual(prepared.inventory, { inputs: inventories, previousValidationReport: null });
+  const copy = (prepared.inventory as { inputs: typeof inventories }).inputs;
+  copy[0]!.data = 'different provider target';
+  assert.equal(inventories[0]!.data, 'private original inventory');
   assert.equal(Object.hasOwn(prepared, 'stage'), false);
   assert.equal(Object.hasOwn(prepared, 'approvedPlan'), false);
   assert.deepEqual(originals.map(file => file.format), formats);

@@ -27,15 +27,19 @@ const ROUTE_PATH = path.join(__dirname, '..', 'src', 'routes', 'ai.js');
 const src = fs.readFileSync(ROUTE_PATH, 'utf8');
 
 test('generate handler has an early chat-ownership (IDOR) gate', () => {
-  // The gate must select only the owner column for a cheap PK lookup.
-  assert.match(
-    src,
-    /prisma\.chat\.findUnique\(\{\s*where:\s*\{\s*id:\s*chatId\s*\},\s*select:\s*\{\s*userId:\s*true\s*\}/,
-    'ownership gate must look up the chat owner by id (select userId only)',
-  );
+  // Owner and soft-deletion are checked before relation reads. The same
+  // primary-key lookup collects only the scalars required for GET replay.
+  const gate = src.slice(src.indexOf('IDOR guard'), src.indexOf('const codingWorkspaceService'));
+  assert.match(gate, /prisma\.chat\.findUnique\(\{\s*where:\s*\{\s*id:\s*chatId\s*\},\s*select:\s*resumeChatSelect,\s*\}\)/);
+  const select = src.match(/const resumeChatSelect = Object\.freeze\(\{([^}]+)\}\)/);
+  assert.ok(select);
+  assert.deepEqual(select[1].split(',').map(field => field.trim()).filter(Boolean).sort(), [
+    'id', 'userId', 'createdAt', 'deletedAt', 'projectId', 'customGptId', 'coworkWorkspaceId',
+    'organizationId', 'isShared', 'shareId', 'sharedAt', 'isWordConnectorChat', 'isExcelConnectorChat',
+  ].map(field => field + ': true').sort());
 });
 
-test('gate rejects a foreign chat with 404 and aborts the stream', () => {
+test('gate rejects a foreign or deleted chat with 404 and aborts the stream', () => {
   // Pull the gate block and assert it compares owners and bails on mismatch.
   const gateIdx = src.indexOf('IDOR guard');
   assert.ok(gateIdx > -1, 'IDOR guard comment must be present');
@@ -43,8 +47,8 @@ test('gate rejects a foreign chat with 404 and aborts the stream', () => {
 
   assert.match(
     gateBlock,
-    /__chatOwner\s*&&\s*__chatOwner\.userId\s*!==\s*userId/,
-    'gate must block when the persisted chat owner is a different user',
+    /__chatOwner\s*&&\s*\(__chatOwner\.userId\s*!==\s*userId\s*\|\|\s*__chatOwner\.deletedAt\s*!=\s*null\)/,
+    'gate must block on a different owner or soft deletion',
   );
   assert.match(
     gateBlock,
@@ -68,22 +72,9 @@ test('gate only runs for persistable (authenticated + chatId) turns', () => {
   );
 });
 
-test('gate fails open on a transient DB error (no broken chats on a blip)', () => {
-  const gateIdx = src.indexOf('IDOR guard');
-  const gateBlock = src.slice(gateIdx, gateIdx + 1200);
-  assert.match(
-    gateBlock,
-    /catch\s*\(\s*ownerErr\s*\)/,
-    'gate must wrap the lookup in try/catch so a DB hiccup does not break generation',
-  );
-  // The catch must NOT itself return/throw a failure response — it logs and
-  // continues, so a transient DB error degrades to the pre-fix behavior
-  // rather than turning every generation into a 404.
-  const catchIdx = gateBlock.indexOf('catch (ownerErr)');
-  const catchBody = gateBlock.slice(catchIdx, catchIdx + 200);
-  assert.doesNotMatch(
-    catchBody,
-    /res\.status\(/,
-    'the catch handler must not send a failure response (fail-open, log only)',
-  );
+test('gate retries a transient DB error once and blocks on inconclusive ownership', () => {
+  const gateBlock = src.slice(src.indexOf('IDOR guard'), src.indexOf('const codingWorkspaceService'));
+  assert.match(gateBlock, /await lookupOwner\(\)\.catch/);
+  assert.match(gateBlock, /if \(signal\.aborted\) throw error;\s*return lookupOwner\(\);/);
+  assert.match(gateBlock, /catch \(ownerErr\)[^}]*controller\.abort\(\);\s*return res\.status\(503\)/);
 });

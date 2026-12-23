@@ -6,6 +6,7 @@
  * OpenClaw idea rewritten: events are sequenced and resumable. No source copied.
  */
 
+const crypto = require('node:crypto');
 const { authorizeEventReplay } = require('../agents/session-isolation');
 
 const DEFAULT_MAX = 200;
@@ -15,6 +16,7 @@ function createEventLog({ max = DEFAULT_MAX, ttlMs = DEFAULT_TTL_MS } = {}) {
   const rings = new Map(); // sessionKey -> frames[]
   const hashes = new Map(); // sessionKey -> Map(hash -> at)
   const owners = new Map(); // sessionKey -> ownerUserId
+  const saving = new Map();
   const sweepState = { lastSweepAt: 0 };
   const watermarks = new Map();
   // 3H16: per-session seq (strict event order on the single gateway).
@@ -35,6 +37,9 @@ function createEventLog({ max = DEFAULT_MAX, ttlMs = DEFAULT_TTL_MS } = {}) {
     const key = String(sessionKey || '');
     const owner = String(ownerUserId || '').trim();
     if (!key || !owner) return '';
+    const previous = ownerOf(key);
+    if (previous && previous !== owner) return '';
+    if (!previous && rings.get(key)?.length) return '';
     owners.set(key, owner);
     return owner;
   }
@@ -42,13 +47,18 @@ function createEventLog({ max = DEFAULT_MAX, ttlMs = DEFAULT_TTL_MS } = {}) {
   function remember(sessionKey, frame, meta = {}) {
     const key = String(sessionKey || '');
     if (!key || !frame) return 0;
-    stampOwner(key, meta && meta.ownerUserId);
+    if (meta.ownerUserId && !stampOwner(key, meta.ownerUserId)) return 0;
     const list = prune(rings.get(key) || [], Date.now());
-    const lastSeq = list.length ? Number(list[list.length - 1].seq) || 0 : 0;
+    const lastSeq = list.length ? Number(list[list.length - 1].seq) || 0 : watermark(key);
+    const requested = Number(frame.seq);
+    const hasSourceSeq = Number.isSafeInteger(requested) && requested > 0;
+    if (hasSourceSeq && requested <= lastSeq) return list.length;
     let seq;
     try {
       const stamped = require('../agent-runner/engine-completion').stampMonotonicSeq(lastSeq, frame.seq);
-      seq = stamped.seq;
+      // Live events are allocated here. Imported frames carry a cursor
+      // which must retain gaps so a subscriber can detect missing history.
+      seq = hasSourceSeq ? requested : stamped.seq;
     } catch (_) {
       seq = frame.seq != null ? Number(frame.seq) : lastSeq + 1;
       if (!Number.isFinite(seq) || seq !== lastSeq + 1) seq = lastSeq + 1;
@@ -56,7 +66,7 @@ function createEventLog({ max = DEFAULT_MAX, ttlMs = DEFAULT_TTL_MS } = {}) {
     const stamped = {
       ...frame,
       seq,
-      id: frame.id != null ? frame.id : seq,
+      id: seq,
       at: frame.at || Date.now(),
     };
     try {
@@ -78,60 +88,74 @@ function createEventLog({ max = DEFAULT_MAX, ttlMs = DEFAULT_TTL_MS } = {}) {
       parity.watermarkLastEventId(watermarks, key, stamped.seq);
     } catch (_) { /* optional */ }
     rings.set(key, prune(list, Date.now()));
+    if (meta.onStored) meta.onStored(stamped);
     try {
       const ops = require('../agent-runner/engine-ops');
       const kept = rings.get(key) || [];
       const dropped = Math.max(0, beforeLen - kept.length);
       if (dropped > 0) ops.recordReplayMetrics({ frames: kept, dropped, truncated: true });
     } catch (_) { /* optional */ }
-    try {
-      const dur = require('../agent-runner/engine-durability');
-      Promise.resolve(dur.persistEventFrame(dur.getSharedKv(), key, stamped)).catch(() => {});
-    } catch (_) { /* fail-open in-memory ring */ }
+    if (!meta.restoring) {
+      // The KV adapter performs a read/merge/write. Serialize appends
+      // from this instance so a burst does not lose earlier frames.
+      const name = storageKey(key);
+      const pending = (saving.get(name) || Promise.resolve()).then(() => {
+        const dur = require('../agent-runner/engine-durability');
+        return dur.persistEventFrame(dur.getSharedKv(), name, stamped);
+      }).catch(() => 0);
+      saving.set(name, pending);
+      pending.then(() => { if (saving.get(name) === pending) saving.delete(name); });
+    }
     return list.length;
+  }
+
+  // Never recover the old unscoped KV list under a new account. A caller
+  // cannot change the owner by including it as request metadata.
+  function storageKey(key) {
+    return 'gw2-' + crypto.createHash('sha256').update(JSON.stringify([ownerOf(key), key])).digest('hex');
+  }
+
+  function canReplay(key, meta) {
+    if (meta.actorUserId == null && !meta.requireOwner) return true;
+    const owner = ownerOf(key);
+    if (meta.ownerUserId && meta.ownerUserId !== owner) return false;
+    return authorizeEventReplay({
+      ownerUserId: owner, actorUserId: meta.actorUserId,
+      sessionKnown: !!owner,
+    }).allowed;
   }
 
   function replayFrom(sessionKey, lastId, meta = {}) {
     const key = String(sessionKey || '');
-    if (meta.actorUserId != null || meta.requireOwner) {
-      const auth = authorizeEventReplay({
-        ownerUserId: meta.ownerUserId || ownerOf(key),
-        actorUserId: meta.actorUserId,
-        sessionKnown: rings.has(key) || Boolean(ownerOf(key) || meta.ownerUserId),
-      });
-      if (!auth.allowed) return [];
-    }
+    if (!key || !canReplay(key, meta)) return [];
     const n = Number(lastId) || 0;
     const list = prune(rings.get(key) || [], Date.now());
-    rings.set(key, list);
-    let local = list.filter((f) => Number(f && (f.seq != null ? f.seq : f.id)) > n);
-    try {
-      const { fillSseGaps, rememberIdempotent } = require('../agent-runner/engine-hardening');
-      local = fillSseGaps(local, n).frames;
-    } catch (_) { /* no fill */ }
-    if (local.length) return local;
-    // Durable Last-Event-ID resume after backend recreate (empty in-memory ring).
-    try {
-      const dur = require('../agent-runner/engine-durability');
-      const pending = dur.replayEventFrames(dur.getSharedKv(), key, n);
-      if (pending && typeof pending.then === 'function') {
-        // Sync API: hydrate from a cached last-replay if a prior await populated rings.
-        return local;
-      }
-      if (Array.isArray(pending) && pending.length) return pending;
-    } catch (_) { /* in-memory only */ }
-    return local;
+    if (list.length) rings.set(key, list);
+    const local = list.filter(f => f.seq > n);
+    const { fillSseGaps } = require('../agent-runner/engine-hardening');
+    return fillSseGaps(local, n).frames;
   }
 
-  async function replayFromDurable(sessionKey, lastId) {
-    const local = replayFrom(sessionKey, lastId);
-    if (local.length) return local;
+  async function replayFromDurable(sessionKey, lastId, meta = {}) {
+    const key = String(sessionKey || '');
+    if (!key || !canReplay(key, meta)) return [];
+    const name = storageKey(key);
+    await saving.get(name);
+    if (storageKey(key) !== name || !canReplay(key, meta)) return [];
+    const local = replayFrom(key, lastId, meta);
+    if (local.length && !local.some(f => f.type === 'sse_gap')) return local;
     try {
       const dur = require('../agent-runner/engine-durability');
-      return await dur.replayEventFrames(dur.getSharedKv(), String(sessionKey || ''), lastId);
-    } catch (_) {
-      return [];
-    }
+      const frames = await dur.replayEventFrames(dur.getSharedKv(), name, lastId);
+      if (storageKey(key) !== name || !canReplay(key, meta)) return [];
+      const since = Date.now() - ttlMs;
+      const valid = frames.filter(f => f && f.type !== 'sse_gap' && f.at >= since && Number.isSafeInteger(f.seq));
+      if (!valid.length) return local;
+      const bySeq = new Map(valid.map(f => [f.seq, f]));
+      for (const f of local) if (f.type !== 'sse_gap') bySeq.set(f.seq, f);
+      const { fillSseGaps } = require('../agent-runner/engine-hardening');
+      return fillSseGaps([...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-max), lastId).frames;
+    } catch { return local; }
   }
 
   function lastSeq(sessionKey) {
@@ -159,10 +183,12 @@ function createEventLog({ max = DEFAULT_MAX, ttlMs = DEFAULT_TTL_MS } = {}) {
       rings.clear();
       hashes.clear();
       owners.clear();
+      watermarks.clear();
     } else {
       rings.delete(String(sessionKey));
       hashes.delete(String(sessionKey));
       owners.delete(String(sessionKey));
+      watermarks.delete(String(sessionKey));
     }
   }
 
@@ -198,19 +224,18 @@ function createEventLog({ max = DEFAULT_MAX, ttlMs = DEFAULT_TTL_MS } = {}) {
   function reapOrphans(now) {
     return orphans.closeStale(now);
   }
-  async function hydrate(sessionKey, lastId) {
-    try {
-      const control = require('../agent-runner/engine-control');
-      const dur = require('../agent-runner/engine-durability');
-      return await control.hydrateSseRingFromRedis({
-        eventLog: { remember, replayFrom },
-        kv: dur.getSharedKv(),
-        sessionKey,
-        lastEventId: lastId,
-      });
-    } catch (_) {
-      return { ok: false, frames: replayFrom(sessionKey, lastId), replayed: 0, code: 'sse_resume' };
+  async function hydrate(sessionKey, lastId = 0, meta = {}) {
+    const key = String(sessionKey || '');
+    const name = storageKey(key);
+    const remote = await replayFromDurable(key, lastId, meta);
+    if (!key || storageKey(key) !== name || !canReplay(key, meta)) {
+      return { ok: false, frames: [], replayed: 0, code: 'forbidden' };
     }
+    for (const f of remote) {
+      if (f.type !== 'sse_gap') remember(key, f, { restoring: true });
+    }
+    const frames = replayFrom(key, lastId, meta);
+    return { ok: true, frames, replayed: frames.length, code: null };
   }
 
   return { remember, replayFrom, replayFromDurable, lastSeq, watermark, size, clear, pruneHashes, attachStream, beatStream, reapOrphans, hydrate, ownerOf, stampOwner };

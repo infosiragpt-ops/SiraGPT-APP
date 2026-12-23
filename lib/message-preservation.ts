@@ -36,6 +36,22 @@ export const isPlaceholderSentinel = (value: unknown) => PLACEHOLDER_SENTINEL_RE
 
 const AGENT_TASK_STATE_RE = /^```agent-task-state\s*\n([\s\S]*?)\n```\s*/;
 
+// A streamed chat answer can include a completed progress card while the
+// persisted message stores only the prose. Accept that representation change
+// only if the final text and the entire visible suffix both match the row.
+export function sameDeliveredAssistantText(local: string, saved: string): boolean {
+  if (typeof local !== 'string' || typeof saved !== 'string' || !saved.trim()) return false;
+  if (local === saved) return true;
+  const match = local.match(AGENT_TASK_STATE_RE);
+  if (!match || local.slice(match[0].length) !== saved) return false;
+  try {
+    const card = JSON.parse(match[1]);
+    return card?.done === true && (card.status == null || card.status === 'completed') &&
+      !card.error && !card.errorCode && !card.stoppedReason && card.finalText === saved &&
+      Array.isArray(card.artifacts) && card.artifacts.length === 0;
+  } catch { return false; }
+}
+
 export type AgentTaskContentInfo = {
   hasEnvelope: boolean;
   done: boolean;
@@ -180,17 +196,6 @@ const hasFiles = (value: unknown) => {
  * records after tool pipelines. User turns are source-of-truth for the UI:
  * once the user sees their own text, a later server payload must not erase it.
  */
-const isOptimisticTempId = (id?: unknown) =>
-  typeof id === 'string' && /^msg-(?:user|ai|temp|assistant-processing)-/.test(id);
-
-const sameUserContent = (a: ChatMessageLike, b: ChatMessageLike) => {
-  const ta = asText(a?.content).trim();
-  const tb = asText(b?.content).trim();
-  if (!ta || !tb) return false;
-  // Tolerate trivial whitespace differences (server may collapse newlines).
-  return ta.replace(/\s+/g, ' ') === tb.replace(/\s+/g, ' ');
-};
-
 const mediaDeliveryKey = (message: ChatMessageLike) => {
   const metadata = parseTurnMetadata(message.metadata);
   return metadata.source === 'media-delivery'
@@ -203,10 +208,23 @@ export function mergeMessagesPreservingUserContent<TMessage extends ChatMessageL
 ): TMessage[] {
   const localById = new Map<string, TMessage>();
   const localUsersByOrdinal: TMessage[] = [];
+  const localUsersByTurn = new Map<string, TMessage>();
+  const matchedUsers = new Map<TMessage, TMessage>();
+  const knownIds = new Set<string>();
+  const knownTurns = new Set<string>();
 
   for (const message of localMessages) {
     if (message?.id) localById.set(message.id, message);
-    if (isUserMessage(message)) localUsersByOrdinal.push(message);
+    if (!isUserMessage(message)) continue;
+    localUsersByOrdinal.push(message);
+    const key = turnIdentityKey(message);
+    if (key) localUsersByTurn.set(key, message);
+  }
+  for (const incoming of incomingMessages) {
+    if (!isUserMessage(incoming)) continue;
+    if (incoming.id) knownIds.add(incoming.id);
+    const key = turnIdentityKey(incoming);
+    if (key) knownTurns.add(key);
   }
 
   // A composer placeholder and its streamed answer can coexist locally.
@@ -226,35 +244,37 @@ export function mergeMessagesPreservingUserContent<TMessage extends ChatMessageL
     }
   }
 
-  // Pass 1 - preserve content of user messages that survived the server round-trip.
-  // Hardened against the "text shrinks to empty" regression: when looking for
-  // a local match we now also try matching by content prefix (recovers across
-  // a re-issued chat object where the optimistic id was lost) AND we always
-  // pick the LONGER of incoming.content vs localMatch.content for user turns
-  // - user input is immutable from the user's POV, so the most-detailed
-  // version we ever rendered must survive.
+  // A receipt or the persisted message id wins over position. Reserve known
+  // matches first so a partial refresh cannot borrow a newer upload from a
+  // different turn. Legacy records may have only text or an empty echo.
   let userOrdinal = -1;
   let asstOrdinal = -1;
   const enriched: TMessage[] = incomingMessages.map((incoming) => {
     if (isUserMessage(incoming)) {
       userOrdinal += 1;
-      let localMatch: TMessage | undefined =
-        (incoming.id ? localById.get(incoming.id) : undefined) ||
-        localUsersByOrdinal[userOrdinal];
-
-      // Extra match attempt: same-content user message anywhere in local.
-      // Catches the case where ordinal alignment is off because the server
-      // returned more or fewer user messages than the local snapshot.
+      const key = turnIdentityKey(incoming);
+      const byId = incoming.id ? localById.get(incoming.id) : undefined;
+      const byTurn = key ? localUsersByTurn.get(key) : undefined;
+      const legacy = (candidate: TMessage | undefined) => {
+        if (!candidate || matchedUsers.has(candidate) || candidate.id && knownIds.has(candidate.id)) return false;
+        const otherKey = turnIdentityKey(candidate);
+        if (otherKey && (key || knownTurns.has(otherKey))) return false;
+        return attachmentsCompatible(candidate, incoming);
+      };
+      let localMatch = byId && isUserMessage(byId) ? byId : byTurn;
       if (!localMatch) {
-        const incomingText = asText(incoming.content).trim();
-        if (incomingText) {
-          localMatch = localUsersByOrdinal.find(l => sameUserContent(l, incoming));
+        const ordinal = localUsersByOrdinal[userOrdinal];
+        if (legacy(ordinal) && (!hasText(incoming.content) || sameContentNormalized(ordinal, incoming))) {
+          localMatch = ordinal;
+        } else if (hasText(incoming.content)) {
+          localMatch = localUsersByOrdinal.find(candidate =>
+            sameContentNormalized(candidate, incoming) && legacy(candidate));
         }
       }
 
       if (!localMatch) return incoming;
-
       const next: TMessage = { ...incoming };
+      matchedUsers.set(localMatch, next);
 
       const incomingText = asText(next.content);
       const localText = asText(localMatch.content);
@@ -329,25 +349,13 @@ export function mergeMessagesPreservingUserContent<TMessage extends ChatMessageL
     return preserveOrphanAssistantMessages(enriched, localMessages);
   }
 
-  const incomingUserIds = new Set<string>();
-  const incomingUsers: TMessage[] = [];
-  for (const m of enriched) {
-    if (!isUserMessage(m)) continue;
-    if (m.id) incomingUserIds.add(String(m.id));
-    incomingUsers.push(m);
-  }
-
   const orphans: { localIndex: number; message: TMessage }[] = [];
   for (let i = 0; i < localMessages.length; i++) {
     const local = localMessages[i];
-    if (!isUserMessage(local)) continue;
-    // Server-side ids (cuid/ulid) survive round-trips. Optimistic temp ids
-    // (msg-user-${ts}) won't appear in the server response, so we match
-    // those by content instead.
-    const surfacesById = local.id && !isOptimisticTempId(local.id) && incomingUserIds.has(String(local.id));
-    if (surfacesById) continue;
-    const surfacesByContent = incomingUsers.some(incoming => sameUserContent(incoming, local));
-    if (surfacesByContent) continue;
+    if (!isUserMessage(local) || matchedUsers.has(local)) continue;
+    if (local.id && knownIds.has(local.id)) continue;
+    const key = turnIdentityKey(local);
+    if (key && knownTurns.has(key)) continue;
     orphans.push({ localIndex: i, message: local });
   }
 
@@ -363,19 +371,15 @@ export function mergeMessagesPreservingUserContent<TMessage extends ChatMessageL
   // stays consistent with what the user actually saw).
   const result: TMessage[] = [...enriched];
   for (const { localIndex, message } of orphans) {
-    // Find the next assistant message AFTER this user turn in localMessages.
-    let anchorAssistantId: string | null = null;
-    for (let j = localIndex + 1; j < localMessages.length; j++) {
-      const m = localMessages[j] as ChatMessageLike;
-      if (!isUserMessage(m) && m?.role) {
-        anchorAssistantId = (m.id as string) || null;
-        break;
-      }
-    }
+    // Prefer the next surviving row. An earlier upload may still be in
+    // flight when a partial history response already includes its successor.
     let insertIdx = result.length;
-    if (anchorAssistantId) {
-      const idx = result.findIndex(m => (m as ChatMessageLike).id === anchorAssistantId);
-      if (idx >= 0) insertIdx = idx;
+    for (let j = localIndex + 1; j < localMessages.length; j++) {
+      const row = localMessages[j];
+      const matched = matchedUsers.get(row);
+      const idx = matched ? result.indexOf(matched)
+        : row?.id && !isUserMessage(row) ? result.findIndex(m => m.id === row.id) : -1;
+      if (idx >= 0) { insertIdx = idx; break; }
     }
     if (insertIdx === result.length) {
       const localAssistantCountBefore = localMessages
@@ -501,7 +505,7 @@ const richerMessage = <T extends DedupeMessageLike>(a: T, b: T): T => {
   } as T
 };
 
-const isStableMessage = (message?: DedupeMessageLike) => {
+export const isStableMessage = (message?: DedupeMessageLike) => {
   const id = message?.id ? String(message.id) : '';
   return Boolean(id) && !OPTIMISTIC_ID_RE.test(id);
 };
@@ -531,17 +535,27 @@ const attachmentIdentity = (file: unknown): string => {
   const url = typeof meta.url === 'string' ? meta.url : '';
   if (!name && !url) return '';
   const size = typeof meta.size === 'number' ? String(meta.size) : '';
-  return `meta:${name}:${size}:${url}`;
+  return 'meta:' + JSON.stringify([name, size, url]);
 };
 
-// Attachments agree when either side has none (the server row may still be
-// id-only and the optimistic chip gets grafted onto it) or when they share at
-// least one file. Two different uploads are two different turns.
-const attachmentsCompatible = (a: DedupeMessageLike, b: DedupeMessageLike) => {
-  const idsA = parseMessageFiles(a?.files).map(attachmentIdentity).filter(Boolean);
-  const idsB = parseMessageFiles(b?.files).map(attachmentIdentity).filter(Boolean);
-  if (idsA.length === 0 || idsB.length === 0) return true;
-  return idsA.some((identity) => idsB.includes(identity));
+// A common file does not establish identity: two distinct turns can refer
+// to the same template with different data. Match unordered complete sets.
+// An optimistic echo can lack file metadata until the upload resolves.
+const attachmentsCompatible = (a: DedupeMessageLike, b: DedupeMessageLike, allowMissing = true) => {
+  if (!a.files && !b.files) return true;
+  const left = parseMessageFiles(a.files);
+  const right = parseMessageFiles(b.files);
+  if (!left.length || !right.length) return allowMissing || left.length === right.length;
+  if (left.length !== right.length) return false;
+  const ids = new Set(left.map(attachmentIdentity));
+  if (ids.has('') || ids.size !== left.length) return false;
+  return right.every(file => ids.delete(attachmentIdentity(file)));
+};
+
+const samePersistedCopy = (a: DedupeMessageLike, b: DedupeMessageLike) => {
+  if (!sameContentNormalized(a, b)) return false;
+  const key = turnIdentityKey(a);
+  return key === turnIdentityKey(b) && attachmentsCompatible(a, b, !!key);
 };
 
 // A stable assistant row that already holds an answer: plain text, or an
@@ -629,7 +643,7 @@ export function dedupeMessages<TMessage extends DedupeMessageLike>(
     // Live placeholder is `msg-ai-…` (empty). DB row is `cmti…` with the
     // same idempotencyKey. Match by turn identity even when content differs
     // so getChat replaces Pensando without a reload.
-    if (candidateKey && otherKey && candidateKey === otherKey) return true;
+    if (candidateKey && otherKey) return candidateKey === otherKey;
     if (!sameContentNormalized(other, candidate)) return false;
     // Same text is not the same turn when the attachments differ (a second
     // video sent with the composer's automatic «Analiza los archivos
@@ -687,7 +701,7 @@ export function dedupeMessages<TMessage extends DedupeMessageLike>(
     if (
       bothStable &&
       String(prev.role || '').toUpperCase() === String(message.role || '').toUpperCase() &&
-      sameContentNormalized(prev, message)
+      samePersistedCopy(prev, message)
     ) {
       collapsedAdjacent[collapsedAdjacent.length - 1] = richerMessage(prev, message);
       continue;
@@ -725,11 +739,11 @@ export function dedupeMessages<TMessage extends DedupeMessageLike>(
       Number.isFinite(userGapMs) &&
       userGapMs >= 0 &&
       userGapMs <= DUPLICATE_PAIR_WINDOW_MS &&
-      sameContentNormalized(userA, userB)
+      samePersistedCopy(userA, userB) &&
+      samePersistedCopy(assistantA, assistantB) &&
+      isAnsweredAssistant(assistantA)
     ) {
-      collapsedPairs.push(userA, sameContentNormalized(assistantA, assistantB)
-        ? richerMessage(assistantA, assistantB)
-        : assistantA);
+      collapsedPairs.push(richerMessage(userA, userB), richerMessage(assistantA, assistantB));
       i += 3;
       continue;
     }

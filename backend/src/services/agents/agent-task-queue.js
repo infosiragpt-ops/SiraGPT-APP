@@ -134,8 +134,73 @@ function getAgentTaskQueue() {
   return queue;
 }
 
+async function reserveAttempt(adapter, payload, opts) {
+  const q = getAgentTaskQueue();
+  if (payload.bootResume) {
+    // A stale local snapshot cannot overrule a live worker or an existing
+    // completion. Check ownership of the previous delivery before dispatch.
+    const prior = await q.getJob(payload.previousJobId);
+    if (prior && await prior.getState() !== 'failed') throw new Error('retry_attempt_changed');
+    if (adapter === 'temporal') {
+      const client = await require('./temporal/temporal-client').getTemporalClient();
+      const previous = await client.workflow.getHandle(payload.previousJobId).describe();
+      if (previous?.status?.name !== 'FAILED') throw new Error('retry_attempt_changed');
+    }
+  }
+  await require('./agent-task-admission').reserveAttempt(await q.client, getQueueName(), adapter, payload, opts.jobId);
+}
+
+function closeUnconfirmedDelivery(payload, jobId) {
+  const store = require('./task-store');
+  const current = store.readTaskSnapshot(payload.taskId);
+  if (!current || current.userId !== String(payload.user?.id) || current.chatId !== payload.chatId ||
+      current.jobId !== jobId || current.retryPending || current.cancelRequestedAt || current.cancelledAt ||
+      current.streamState?.done || !['running', 'queued'].includes(current.status)) return false;
+  const event = {
+    type: 'error', code: 'E_ATTEMPT_UNCONFIRMED', reason: 'queue_outcome_unknown', retryable: false,
+    message: 'La tarea se detuvo porque no pude confirmar el último paso. Revisa el resultado antes de repetir el pedido.',
+  };
+  return Boolean(store.appendTaskEvent({ ...current, status: 'error' }, event, {
+    ...current.streamState, done: true, error: event.message, errorCode: event.code, retryable: false,
+  }));
+}
+
+async function claimAgentTaskDelivery(adapter, payload, jobId, redelivered = false) {
+  const snapshot = require('./task-store').readTaskSnapshot(payload.taskId);
+  const guarded = payload.manualRetry || payload.bootResume;
+  if (snapshot && (snapshot.userId !== String(payload.user?.id) || snapshot.chatId !== payload.chatId)) return false;
+  if (!guarded && snapshot?.jobId && snapshot.jobId !== jobId) return false;
+  // A worker's disk may still describe an older attempt. For this specific
+  // attempt a known terminal state or Stop is a veto, never an authorization.
+  if (snapshot?.jobId === jobId && (snapshot.cancelRequestedAt || snapshot.cancelledAt ||
+      snapshot.streamState?.done || !['running', 'queued'].includes(snapshot.status))) return false;
+  const admission = require('./agent-task-admission');
+  const redis = guarded || process.env.REDIS_URL ? await getAgentTaskQueue().client : null;
+  if (redelivered || !guarded) {
+    if (redis && !await admission.currentDelivery(redis, getQueueName(), payload.taskId, jobId)) return false;
+    // A stalled worker might have finished a write after the last local
+    // checkpoint. Only an explicitly admitted retry can run again.
+    if (redelivered) {
+      throw Object.assign(new Error('Unconfirmed delivery'), { code: 'queue_outcome_unknown' });
+    }
+    return true;
+  }
+  return admission.claimDelivery(redis, getQueueName(), adapter, payload, jobId);
+}
+
 async function enqueueAgentTask(payload, opts = {}) {
   if (!payload?.taskId) throw new Error('taskId is required');
+  if (payload.manualRetry && (!opts.jobId || !opts.requireConfirmation)) throw new Error('manual_retry_identity_required');
+  if (payload.bootResume && (!payload.previousJobId || !opts.jobId || !opts.requireConfirmation)) {
+    throw new Error('boot_retry_identity_required');
+  }
+  const retry = payload.manualRetry || payload.bootResume;
+  const reserve = async adapter => {
+    if (retry && (payload.user?.id || payload.bootResume)) {
+      await withEnqueueTimeout(reserveAttempt(adapter, payload, opts),
+        readPositiveInt(opts.timeoutMs, getQueueEnqueueTimeoutMs()), payload.taskId);
+    }
+  };
 
   // Per-task-type Temporal opt-in. When `USE_TEMPORAL_FOR_<TYPE>=1` is
   // set AND `TEMPORAL_ADDRESS` is configured, dispatch to a Temporal
@@ -155,20 +220,28 @@ async function enqueueAgentTask(payload, opts = {}) {
     // eslint-disable-next-line global-require
     const { shouldUseTemporalForTaskType, startAgentTaskWorkflow } = require('./temporal/temporal-client');
     if (shouldUseTemporalForTaskType(resolvedTaskType)) {
+      await reserve('temporal');
       const handle = await startAgentTaskWorkflow({
         taskType: resolvedTaskType,
         jobData: { ...payload, taskType: resolvedTaskType },
-        idempotencyKey: payload.taskId,
+        // The original workflow rejects a second start with its id. Manual
+        // retries use one new id per failed attempt, shared by all producers.
+        idempotencyKey: retry ? opts.jobId : payload.taskId,
       });
       if (handle) {
         console.log(`[agent-task-queue] dispatched via temporal taskId=${payload.taskId} taskType=${resolvedTaskType} workflowId=${handle.workflowId} runId=${handle.runId}`);
         return { id: handle.workflowId, _temporal: true };
       }
+      if (retry) throw new Error('retry_outcome_unknown');
     }
   } catch (err) {
+    // The workflow start may have reached Temporal. For a guarded browser
+    // launch do not concurrently dispatch the same effect through BullMQ.
+    if (opts.requireConfirmation) throw err;
     console.warn(`[agent-task-queue] temporal dispatch failed taskId=${payload.taskId}, falling back to bullmq: ${err && err.message || err}`);
   }
 
+  await reserve('bullmq');
   const q = getAgentTaskQueue();
   const addPromise = q.add('agent-task', payload, {
     jobId: opts.jobId || payload.taskId,
@@ -212,6 +285,9 @@ async function waitForQueueReady(timeoutMs = 1500) {
 async function cancelQueuedTask(taskId) {
   if (!taskId) return { cancelled: false };
   const q = getAgentTaskQueue();
+  // Removing a job frees its BullMQ id. Fence it first, including when a
+  // different replica or Temporal owns the delivery.
+  await require('./agent-task-admission').recordStop(await q.client, getQueueName(), taskId);
   const job = await q.getJob(String(taskId));
   if (!job) return { cancelled: false, reason: 'not_found' };
   const state = await job.getState();
@@ -257,6 +333,8 @@ async function closeAgentTaskQueue({ force = false } = {}) {
 }
 
 module.exports = {
+  claimAgentTaskDelivery,
+  closeUnconfirmedDelivery,
   cancelQueuedTask,
   waitForQueueReady,
   closeAgentTaskQueue,

@@ -76,6 +76,29 @@ and never produce a 503 on their own.
 | `process` | yes |
 | `queue` | no — a stalled BullMQ should not 503 the synchronous chat path |
 | `model_providers` | no — purely env-config introspection |
+| `engine_loop` | no — local checks of the agent loop's dependencies, only on the full report |
+
+### Agent loop diagnostic
+
+The public report includes the scope `local_contracts`, the number of
+checks and the number that failed. It never returns the tool catalogue,
+private counters, exceptions or paths. A failure degrades the full report
+and leaves the readiness and liveness routes unchanged.
+
+The internal `checkEngineLoop()` result distinguishes behavioral checks
+in `details.probes` from the inventory of callable helpers. One check
+called `exports` verifies the inventory. The remaining checks use fresh
+synthetic inputs, including a truncated write, a rejected extra argument,
+a late usage report after cancellation and a gap in event sequence numbers.
+`scriptedLatency.durationMs` times that local work, including any module
+loading. It does not measure a model response. The two optional counter
+summaries are process-local totals.
+
+An exported helper does not establish that a service uses it. For example,
+`processGroupKill` means the process group helper can be loaded. It says
+nothing about whether a live runner uses it. The probe never kills processes,
+opens a database, reads memories, runs an agent, sends traffic or charges
+an account. Use isolated integration tests to assess those dependencies.
 
 ## When to add a check
 

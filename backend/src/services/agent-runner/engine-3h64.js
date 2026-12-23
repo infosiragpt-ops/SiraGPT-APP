@@ -152,6 +152,7 @@ function persistLatencyRingClosed({
   dir,
   observeAdapterLatency,
   adapterLatencySnapshot,
+  includeSnapshot = true,
 } = {}) {
   const t = Number(now) || Date.now();
   const start = Number(startedAt);
@@ -174,10 +175,12 @@ function persistLatencyRingClosed({
     wave: WAVE,
   });
   let live = null;
-  if (typeof adapterLatencySnapshot === 'function') {
+  if (includeSnapshot && typeof adapterLatencySnapshot === 'function') {
     try { live = adapterLatencySnapshot(); } catch (_) { live = null; }
   }
-  const ring = readLatencyRingClosed({ dir: root });
+  // The SSE writer only records a sample. Recomputing percentiles there
+  // rereads two growing files twice a turn while the client is waiting.
+  const ring = includeSnapshot ? readLatencyRingClosed({ dir: root }) : null;
   return {
     ok: true,
     persisted,

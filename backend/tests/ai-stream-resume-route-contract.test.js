@@ -5,6 +5,8 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { compileFunction } = require('node:vm');
+const streamResume = require('../src/services/ai/stream-resume');
 
 const ROUTE_PATH = path.join(__dirname, '..', 'src', 'routes', 'ai.js');
 const source = fs.readFileSync(ROUTE_PATH, 'utf8');
@@ -18,6 +20,22 @@ test('SSE resume cursors are signed and bound to user + chat before store access
     source,
     /if \(!decodeOwnedStreamResumeCursor\(parsed\.streamId, userId, chatId\)\) \{[\s\S]{0,260}return res\.status\(403\)/,
   );
+});
+
+test('GET and legacy POST authenticate and scope replay before sharing the same follower path', () => {
+  const from = source.indexOf("router.get(\n  '/generate/replay',");
+  const to = source.indexOf("router.post(\n  '/generate',", from);
+  assert.ok(from > 0 && to > from);
+  const read = source.slice(from, to);
+  assert.match(read, /authenticateToken,\s*requireScope\('ai:generate'\),/);
+  const signed = read.indexOf('decodeOwnedStreamResumeCursor(');
+  const owner = read.indexOf('prisma.chat.findUnique(');
+  const access = read.indexOf('personalReplayContext(');
+  const open = read.indexOf('streamResume.openExisting(');
+  const attach = read.indexOf('attachResumeFollower(');
+  assert.ok(signed > 0 && signed < owner && owner < access && access < open && open < attach);
+  assert.doesNotMatch(read, /streamResume\.(?:open|touch|append|complete|fail)\(|tryConsumePlanQuota|claimStreamController/);
+  assert.match(source.slice(to), /return attachResumeFollower\(res, resumeSession,/);
 });
 
 test('failed streams stay pending and cannot be marked complete by finally', () => {
@@ -90,6 +108,62 @@ test('active high-water frames replay before follower subscription without advan
       < source.indexOf('activeResume.subscribers.add(res)'),
   );
   assert.match(source, /X-Stream-Cursor', `\$\{resumeSession\.streamId\}:\$\{resumeSession\.record\.chunks\.length\}`/);
+});
+
+// Exercise the actual route blocks in isolation. Only the socket, Redis,
+// optional telemetry and workspace lookup are local stand-ins.
+test('an intact socket keeps its live tail, but a reconnect never receives a superseded prefix or false DONE', async t => {
+  const section = (start, end) => {
+    const from = source.indexOf(start);
+    const to = source.indexOf(end, from + start.length);
+    assert.ok(from >= 0 && to > from);
+    return source.slice(from, to);
+  };
+  const wrap = compileFunction(section('// Wrap res.write to capture future content frames', '\n      }\n\n      turnStop.guard(res);'),
+    ['res', 'streamResume', 'sid', 'activeResume', 'broadcast', 'stoppedTurn', 'require']);
+  const attach = compileFunction('const getReplay = false;\n' +
+    section('const activeResume = activeResumeStreams.get(resumeSession.streamId);', '\n}\n\n// A read never enters generate admission'),
+    ['streamResume', 'res', 'resumeSession', 'activeResumeStreams', 'setSseHeaders', 'codingWorkspaceService',
+      'chatId', 'codingAccess', 'inclusiveReplayStartFromRing', 'resumeReplayPosition']);
+  const cap = streamResume.DEFAULT_MAX_CHUNKS;
+  const sid = 'synthetic';
+  let raw = JSON.stringify({ chunks: Array(cap - 1).fill('x'), complete: false });
+  const fake = { get: async () => raw, set: async (_, data) => { raw = data; } };
+  streamResume._setInjectedRedis(fake);
+  t.after(() => streamResume._resetForTests());
+  const output = [];
+  const socket = { write: frame => output.push(frame) };
+  const active = { nextPosition: cap - 1, frames: [], subscribers: new Set(), resumeDegraded: false };
+  wrap(socket, streamResume, sid, active, () => {}, false, () => ({}));
+  const reconnect = (record, owner) => {
+    const frames = [];
+    const res = { write: frame => frames.push(frame), end: () => {}, once: () => {} };
+    attach(streamResume, res, { streamId: sid, record, isResume: true },
+      new Map(owner ? [[sid, owner]] : []), () => {}, { codingWorkspaceEvent: () => null },
+      'chat-a', {}, (_chunks, pos) => pos - 1, cap);
+    return frames.join('');
+  };
+  socket.write('data: {"content":"obsolete"}\n\n');
+  socket.write('data: {"replace":true,"content":"correction"}\n\n');
+  socket.write('data: {"content":" final"}\n\n');
+  socket.write('data: [DONE]\n\n');
+  const live = output.join('');
+  assert.match(live, /correction[\s\S]* final[\s\S]*\[DONE\]/);
+  assert.equal(live.match(/stream_resume_degraded/g)?.length, 1);
+  const stale = { chunks: ['obsolete'], complete: false };
+  const during = reconnect(stale, active);
+  assert.equal(active.subscribers.size, 0);
+  await streamResume.complete(sid, { expectedChunks: active.nextPosition, resumeDegraded: active.resumeDegraded });
+  streamResume._resetForTests();
+  streamResume._setInjectedRedis(fake);
+  const after = reconnect((await streamResume.openExisting({ streamId: sid })).record);
+  for (const replay of [during, after]) {
+    assert.match(replay, /"error":"stream_resume_degraded"/);
+    assert.match(replay, /"retryable":false/);
+    assert.doesNotMatch(replay, /obsolete|\[DONE\]/);
+  }
+  const exact = { chunks: Array(cap).fill('valid'), complete: true, completedChunks: cap };
+  assert.match(reconnect(exact), /valid[\s\S]*\[DONE\]/);
 });
 
 function makeCursor(streamId, userId, chatId, secret) {

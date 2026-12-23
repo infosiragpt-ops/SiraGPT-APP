@@ -594,3 +594,63 @@ test('a document turn with a missing selected API returns visible E_PROVIDER', a
     else process.env.XAI_API_KEY = previous;
   }
 });
+
+test('beforeFailover is local to the request and must approve each extra provider', async () => {
+  const sent = [];
+  const client = rt.createFailoverClient(['first', 'second', 'third'].map(provider => ({ provider })), {
+    createClient: candidate => ({ chat: { completions: { create: async (_, opts) => {
+      sent.push({ provider: candidate.provider, opts });
+      return { ok: candidate.provider === 'third' };
+    } } } }),
+  });
+  const payload = { messages: [{ role: 'user', content: 'fixture' }] };
+  let checks = 0;
+  const accept = response => response.ok;
+  await assert.rejects(client.chat.completions.create(payload, {
+    accept, timeout: 123, beforeFailover: async () => ++checks === 1,
+  }), { code: 'LLM_FAILOVER_DENIED' });
+  assert.equal(checks, 2);
+  assert.deepEqual(sent, [
+    { provider: 'first', opts: { timeout: 123, maxRetries: 0 } },
+    { provider: 'second', opts: { timeout: 123, maxRetries: 0 } },
+  ]);
+  assert.deepEqual(await client.chat.completions.create(payload, { accept }), { ok: true });
+  assert.deepEqual(sent.slice(2).map(row => row.provider), ['first', 'second', 'third']);
+});
+
+test('parameter corrections on the same provider recheck approval and never expose the callback to its SDK', async () => {
+  const { wrapOpenAIChatClient } = require('../src/services/ai/openai-sampling-params');
+  const { createAnthropicStreamingClient } = require('../src/services/ai/first-party-chat-clients');
+  for (const provider of ['OpenAI', 'Anthropic']) {
+    for (const allowed of [false, true]) {
+      let checks = 0;
+      const sent = [];
+      const create = async (request, options) => {
+        sent.push({ request, options });
+        if (sent.length === 1) {
+          const issue = provider === 'OpenAI' ? "Unsupported value: 'temperature'" : 'unsupported thinking parameter';
+          throw httpError(400, issue);
+        }
+        return { content: [{ type: 'text', text: 'ok' }], choices: [{ message: { content: 'ok' } }] };
+      };
+      const model = provider === 'OpenAI' ? 'fixture-' + allowed : 'claude-sonnet-5';
+      const llm = rt.createFailoverClient([{ provider, model }], {
+        createClient: () => provider === 'OpenAI'
+          ? wrapOpenAIChatClient({ chat: { completions: { create } } }, { log: { warn() {} } })
+          : createAnthropicStreamingClient({ apiKey: 'fixture', sdkClient: { messages: { create } } }),
+      });
+      const result = llm.chat.completions.create({
+        messages: [{ role: 'user', content: 'Ejemplo de prueba' }],
+        ...(provider === 'OpenAI' ? { temperature: 0.3 } : { thinking: { type: 'disabled' } }),
+      }, { maxRetries: 3, beforeFailover: async () => { checks++; return allowed; } });
+      if (allowed) assert.equal((await result).choices[0].message.content, 'ok');
+      else await assert.rejects(result, { code: 'LLM_FAILOVER_DENIED' });
+      assert.equal(checks, 1);
+      assert.equal(sent.length, allowed ? 2 : 1);
+      for (const { options } of sent) {
+        assert.equal(options.maxRetries, 0);
+        assert.equal('beforeFailover' in options, false);
+      }
+    }
+  }
+});

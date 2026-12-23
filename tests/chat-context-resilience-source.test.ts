@@ -59,7 +59,7 @@ describe("chat context resilience source contract", () => {
     const addMessage = sliceBetween(context, "const addMessage = useCallback(", "  const retryPendingMessage")
     assert.match(
       addMessage,
-      /if \(isUserStopped\(\)\) \{\s*bg\.cancel\(activeChat\.id\);\s*\} else \{\s*bg\.fail\(activeChat\.id/,
+      /if \(isUserStopped\(\)\) \{\s*bg\.cancel\(activeChat\.id, controller\);\s*\} else \{\s*bg\.fail\(activeChat\.id/,
     )
   })
 

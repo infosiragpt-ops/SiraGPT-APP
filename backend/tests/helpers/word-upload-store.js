@@ -21,7 +21,12 @@ function installInMemoryPrisma(prisma) {
   const matches = (row, where = {}) => {
     if (where.id && typeof where.id === 'string' && row.id !== where.id) return false;
     if (where.id?.in && !where.id.in.map(String).includes(String(row.id))) return false;
+    // Receipt admission looks for IDs in one upload key's inclusive range.
+    if (typeof where.id?.gte === 'string' && String(row.id) < where.id.gte) return false;
+    if (typeof where.id?.lte === 'string' && String(row.id) > where.id.lte) return false;
+    if (typeof where.id?.startsWith === 'string' && !String(row.id).startsWith(where.id.startsWith)) return false;
     if (where.userId && String(row.userId) !== String(where.userId)) return false;
+    if (where.deletedAt === null && row.deletedAt != null) return false;
     if (where.fileId && String(row.fileId) !== String(where.fileId)) return false;
     if (where.validationPassed !== undefined && row.validationPassed !== where.validationPassed) return false;
     return true;

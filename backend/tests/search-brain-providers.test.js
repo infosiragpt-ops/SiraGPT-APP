@@ -157,3 +157,33 @@ test("searchWebOfScience: soft-skips when no real WOS_API_KEY is configured", as
     else process.env.WOS_API_KEY = prior;
   }
 });
+
+for (const source of ["openalex", "crossref", "semantic", "pubmed", "scielo", "doaj", "wos", "scopus"]) {
+  test(source + " cancels the pending HTTP read and skips a pre-cancelled launch", async t => {
+    const controller = new AbortController();
+    let inner;
+    const gate = Promise.withResolvers();
+    const fake = t.mock.method(globalThis, "fetch", (_, { signal }) => {
+      inner = signal;
+      return gate.promise;
+    });
+    const opts = { signal: controller.signal, apiKey: "fixture-only" };
+    const pending = REGISTRY[source]("energía", opts);
+    controller.abort();
+    gate.resolve({ ok: false });
+    assert.deepEqual(await pending, []);
+    assert.equal(inner?.aborted, true);
+    assert.deepEqual(await REGISTRY[source]("energía", opts), []);
+    assert.equal(fake.mock.callCount(), 1);
+  });
+}
+
+test("PubMed skips the second request if stopped after the search", async t => {
+  const controller = new AbortController();
+  const request = t.mock.method(globalThis, "fetch", async () => ({
+    ok: true,
+    json: async () => { controller.abort(); return { esearchresult: { idlist: ["123"] } }; },
+  }));
+  assert.deepEqual(await REGISTRY.pubmed("algas", { signal: controller.signal }), []);
+  assert.equal(request.mock.callCount(), 1);
+});

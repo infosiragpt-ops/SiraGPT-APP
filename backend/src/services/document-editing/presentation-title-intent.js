@@ -4,8 +4,9 @@
 // existing slide is NOT a request to append a slide or regenerate a deck.
 const ORDINALS = Object.freeze({ primer: 1, primera: 1, primero: 1, first: 1,
   segunda: 2, segundo: 2, second: 2, tercera: 3, tercero: 3, tercer: 3, third: 3,
-  cuarta: 4, cuarto: 4, quinta: 5, quinto: 5, sexta: 6, sexto: 6,
-  septima: 7, septimo: 7, octava: 8, octavo: 8, novena: 9, noveno: 9, decima: 10, decimo: 10 });
+  cuarta: 4, cuarto: 4, fourth: 4, quinta: 5, quinto: 5, fifth: 5, sexta: 6, sexto: 6, sixth: 6,
+  septima: 7, septimo: 7, seventh: 7, octava: 8, octavo: 8, eighth: 8, novena: 9, noveno: 9, ninth: 9,
+  decima: 10, decimo: 10, tenth: 10 });
 const UNIT = '(?:diapositivas?|laminas?|landin\\w*|slides?)';
 const NUMERIC_SLIDE = `${UNIT}\\s*(?:n(?:ro|umero)?\\.?\\s*|#\\s*)?(\\d{1,3})\\b`;
 const normalize = (value) => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
@@ -156,4 +157,4 @@ function parsePresentationTitleEdit(requestText = '', { slides = [] } = {}) {
   if (title.length > 160) return null;
   return { kind: 'set_slide_title', slideNumber, title };
 }
-module.exports = { slideNumberFromRequest, resolveSlideScope, isScopedSlideMutation, parsePresentationTitleEdit, documentReferenceText };
+module.exports = { ORDINALS, maskDocumentFilenames, slideNumberFromRequest, resolveSlideScope, isScopedSlideMutation, parsePresentationTitleEdit, documentReferenceText };

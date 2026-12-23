@@ -15,6 +15,8 @@
 const { runBranchName, isSafeBranchName } = require('./git-workflow');
 const { gitCommitAll, boundedCommitText } = require('./workspace');
 
+const { OUTPUT_LIMIT } = require('./publication-files');
+
 const DIFF_CAP = 500_000;
 const MAX_FILES = 500;
 const MAX_UNTRACKED_DIFFS = 40;
@@ -41,7 +43,7 @@ async function git(runner, projectId, args, { okExit = [0] } = {}) {
   if (!runner || typeof runner.exec !== 'function') throw new TypeError('runner.exec is required');
   const out = await runner.exec(projectId, ['git', ...args]);
   const exitCode = Number.isInteger(out?.exitCode) ? out.exitCode : 1;
-  if (!okExit.includes(exitCode)) {
+  if (out?.timedOut || !okExit.includes(exitCode)) {
     throw new WorkspaceChangesError('git_failed', `git ${args[0]} failed (exit ${exitCode})`, 502, {
       operation: args[0],
       detail: String(out?.stderr || out?.stdout || '').slice(0, 400),
@@ -147,7 +149,7 @@ function countDiffLines(diffText) {
  * Snapshot de solo lectura: archivos cambiados frente a `baseBranch` (commits
  * por delante + working tree + untracked), diff unificado (cap) y resumen.
  */
-async function getWorkspaceChanges({ runner, projectId, baseBranch, diffCap = DIFF_CAP } = {}) {
+async function getWorkspaceChanges({ runner, projectId, baseBranch, diffCap = DIFF_CAP, forReview = false } = {}) {
   if (!projectId) throw new WorkspaceChangesError('project_required', 'projectId is required', 400);
   const base = sanitizeBase(baseBranch);
 
@@ -163,13 +165,20 @@ async function getWorkspaceChanges({ runner, projectId, baseBranch, diffCap = DI
   const aheadOut = await git(runner, projectId, ['rev-list', '--count', `${base}..HEAD`], { okExit: [0, 128] });
   const ahead = aheadOut.exitCode === 0 ? Number.parseInt(aheadOut.stdout, 10) || 0 : 0;
 
-  const nameStatus = parseNameStatus((await git(runner, projectId, ['diff', '--name-status', '-z', base])).stdout);
-  const numstat = parseNumstat((await git(runner, projectId, ['diff', '--numstat', '-z', base])).stdout);
-  const porcelain = parsePorcelain(
-    (await git(runner, projectId, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])).stdout,
-  );
-
-  let diff = (await git(runner, projectId, ['diff', base])).stdout;
+  let truncated = false;
+  const checked = async (args, options) => {
+    const out = await git(runner, projectId, args, options);
+    if (out.stdout.length >= OUTPUT_LIMIT) truncated = true;
+    return out.stdout;
+  };
+  const nameStatus = parseNameStatus(await checked(['diff', '--name-status', '-z', base]));
+  const numstat = parseNumstat(await checked(['diff', '--numstat', '-z', base]));
+  const porcelain = parsePorcelain(await checked(['status', '--porcelain=v1', '-z', '--untracked-files=all']));
+  if (nameStatus.length + porcelain.untracked.length > MAX_FILES) truncated = true;
+  // Binary changes and mode-only changes must participate in the review,
+  // independently of line counts. Avoid repository-specific diff drivers.
+  const options = forReview ? ['--full-index', '--no-textconv', '--no-ext-diff'] : [];
+  let diff = await checked(['diff', ...options, base]);
   const files = nameStatus.slice(0, MAX_FILES).map((entry) => {
     const stat = numstat.get(entry.path) || { additions: 0, deletions: 0, binary: false };
     return {
@@ -189,18 +198,19 @@ async function getWorkspaceChanges({ runner, projectId, baseBranch, diffCap = DI
     if (tracked.has(path)) continue;
     let additions = 0;
     let binary = false;
+    let mode;
     if (inlined < MAX_UNTRACKED_DIFFS && diff.length < diffCap) {
       // eslint-disable-next-line no-await-in-loop
-      const out = await git(runner, projectId, ['diff', '--no-index', '--', '/dev/null', path], { okExit: [0, 1] });
+      const output = await checked(['diff', '--no-index', ...options, '--', '/dev/null', path], { okExit: [0, 1] });
       inlined += 1;
-      binary = /^Binary files /m.test(out.stdout);
-      additions = binary ? 0 : countDiffLines(out.stdout).additions;
-      if (out.stdout) diff += `${diff && !diff.endsWith('\n') ? '\n' : ''}${out.stdout}`;
-    }
-    files.push({ path, status: 'untracked', additions, deletions: 0, binary, uncommitted: true });
+      if (forReview) mode = /^new file mode (100644|100755)$/m.exec(output)?.[1];
+      binary = /^Binary files /m.test(output);
+      additions = binary ? 0 : countDiffLines(output).additions;
+      if (output) diff += (diff && !diff.endsWith('\n') ? '\n' : '') + output;
+    } else truncated = true;
+    files.push({ path, status: 'untracked', additions, deletions: 0, binary, uncommitted: true, ...(mode ? { mode } : {}) });
   }
 
-  let truncated = false;
   if (diff.length > diffCap) {
     diff = `${diff.slice(0, diffCap)}\n…[diff truncado]`;
     truncated = true;
@@ -234,7 +244,7 @@ function workspaceRunId(projectId, now = new Date()) {
  * Agent), sin tocar la rama base. Working tree limpio y sin commits por
  * delante ⇒ `no_changes` y ninguna mutación.
  */
-async function prepareWorkspaceBranch({ runner, projectId, baseBranch, runId, title, body = '' } = {}) {
+async function prepareWorkspaceBranch({ runner, projectId, baseBranch, runId, title, body = '', exclusive = false } = {}) {
   if (!projectId) throw new WorkspaceChangesError('project_required', 'projectId is required', 400);
   const base = sanitizeBase(baseBranch);
   const workBranch = runBranchName(runId);
@@ -248,7 +258,16 @@ async function prepareWorkspaceBranch({ runner, projectId, baseBranch, runId, ti
   const dirty = porcelain.dirtyPaths.size > 0 || porcelain.untracked.length > 0;
   if (!dirty && ahead === 0) return { status: 'no_changes', branch: null, commitSha: null, committed: false };
 
-  await git(runner, projectId, ['checkout', '-B', workBranch]);
+  // The approval's unique branch doubles as a reservation on the shared
+  // workspace. Never reset an existing reservation after an uncertain result.
+  if (exclusive) {
+    const checkout = await git(runner, projectId, ['checkout', '-b', workBranch], { okExit: [0, 1, 128] });
+    if (checkout.exitCode !== 0) {
+      throw new WorkspaceChangesError('workspace_revision_changed', 'No se pudo reservar la rama. Comprueba los PR y actualiza los cambios.', 409);
+    }
+  } else {
+    await git(runner, projectId, ['checkout', '-B', workBranch]);
+  }
   let commitSha;
   if (dirty) {
     const message = boundedCommitText(title, 120) || 'feat(agentes): cambios desde el chat';

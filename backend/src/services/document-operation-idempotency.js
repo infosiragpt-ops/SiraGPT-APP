@@ -5,6 +5,8 @@ const {
   createIdempotencyStore,
 } = require('../middleware/idempotency');
 
+const { documentArtifactId, documentArtifactSet } = require('./document-artifact-reference');
+
 const DEFAULT_LOCK_MS = 15 * 60 * 1000;
 const DEFAULT_TTL_SECONDS = 24 * 60 * 60;
 let defaultStore = null;
@@ -14,12 +16,7 @@ function getDefaultStore() {
   return defaultStore;
 }
 
-function normalizeKey(value) {
-  if (typeof value !== 'string') return null;
-  const key = value.trim();
-  if (!key || key.length > 200 || !/^[A-Za-z0-9._~:/+=@-]+$/.test(key)) return null;
-  return key;
-}
+const { normalizeDocumentKey: normalizeKey } = require('../utils/turn-identifier');
 
 function fingerprintBody(body = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return computeBodyHash(body);
@@ -36,6 +33,10 @@ function classifyExisting(existing, bodyHash, normalizedKey) {
   if (!existing) return { outcome: 'new', key: normalizedKey };
   if ((existing.bodyHash ?? null) !== (bodyHash ?? null)) {
     return { outcome: 'conflict', key: normalizedKey };
+  }
+  if (existing.state === 'unconfirmed'
+      || (existing.state === 'pending' && existing.activeUntil && existing.activeUntil <= Date.now())) {
+    return { outcome: 'unconfirmed', key: normalizedKey };
   }
   if (existing.state === 'final') {
     return { outcome: 'replay', key: normalizedKey, result: existing.result || null };
@@ -69,33 +70,44 @@ function durableFileUrl(file = {}) {
   return null;
 }
 
-function compactResult(result = {}) {
-  const content = typeof result.content === 'string' ? result.content.slice(0, 12_000) : '';
-  const durableUrl = result.file && typeof result.file === 'object'
-    ? durableFileUrl(result.file)
+function compactFile(source, format) {
+  const durableUrl = source && typeof source === 'object'
+    ? durableFileUrl(source)
     : null;
-  const file = result.file && typeof result.file === 'object'
+  const artifactId = durableUrl && source.type === 'doc' && documentArtifactId(source.artifactId);
+  return source && typeof source === 'object'
     ? {
-        id: result.file.id || null,
+        id: source.id || null,
+        ...(artifactId ? { artifactId } : {}),
+        ...(source.type === 'doc' ? { type: 'doc' } : {}),
         url: durableUrl,
         downloadUrl: durableUrl,
-        filename: result.file.filename || result.file.name || null,
-        format: result.file.format || result.format || null,
-        mime: result.file.mime || result.file.mimeType || null,
-        sizeBytes: Number(result.file.sizeBytes || result.file.size) || null,
+        filename: source.filename || source.name || null,
+        format: source.format || format || null,
+        mime: source.mime || source.mimeType || null,
+        sizeBytes: Number(source.sizeBytes || source.size) || null,
       }
     : null;
+}
+
+function compactResult(result = {}) {
+  const content = typeof result.content === 'string' ? result.content.slice(0, 12_000) : '';
+  const downloads = documentArtifactSet(result.files, result.file)
+    ? result.files.map(item => compactFile(item, result.format)) : null;
+  const file = downloads ? downloads[0] : compactFile(result.file, result.format);
   return {
     chatId: result.chatId || null,
     assistantMessageId: result.assistantMessageId || null,
     content,
     format: result.format || file?.format || null,
     file,
+    ...(downloads ? { files: downloads } : {}),
+    ...(result.partial === true ? { partial: true } : {}),
     assistantMessage: result.assistantMessageId ? {
       id: result.assistantMessageId,
       role: 'ASSISTANT',
       content,
-      files: file ? [file] : [],
+      files: downloads || (file ? [file] : []),
     } : null,
     completedAt: new Date().toISOString(),
   };
@@ -107,6 +119,8 @@ function buildDocumentReplayFrame(result = {}) {
     type: 'final',
     content: typeof replay.content === 'string' ? replay.content : '',
     file: replay.file && typeof replay.file === 'object' ? replay.file : null,
+    ...(documentArtifactSet(replay.files, replay.file) ? { files: replay.files } : {}),
+    ...(replay.partial === true ? { partial: true } : {}),
     format: replay.format || replay.file?.format || null,
     assistantMessage: replay.assistantMessage && typeof replay.assistantMessage === 'object'
       ? replay.assistantMessage
@@ -130,7 +144,13 @@ async function beginDocumentOperation({
 
   const bodyHash = fingerprintBody(body);
   const scopeKey = buildScopeKey(userId, route, normalizedKey);
+  if (!bodyHash) return { outcome: 'conflict', key: normalizedKey };
   const claim = await store.tryAcquire(scopeKey, bodyHash, lockMs);
+  // The shared store may allow ordinary reads to proceed during an outage.
+  // Starting a generator without a real claim would risk duplicating work.
+  if (claim.uncoordinated || (!claim.acquired && !claim.existing)) {
+    return { outcome: 'busy', key: normalizedKey };
+  }
 
   if (!claim.acquired) {
     return classifyExisting(claim.existing || null, bodyHash, normalizedKey);
@@ -138,19 +158,36 @@ async function beginDocumentOperation({
 
   const leaseToken = claim.leaseToken || null;
   let settled = false;
+  let dispatched = false;
+
+  // A short lease is enough before quota admission. Once a chat producer
+  // could have created a file, a missing transcript is *not* proof it never
+  // ran. Retain only a hash, even when the process dies before finalizing.
+  const releaseOrStop = async () => {
+    if (!dispatched) return store.release(scopeKey, leaseToken);
+    return store.putIfLease(scopeKey, leaseToken, { state: 'unconfirmed', bodyHash }, ttlSeconds);
+  };
   return {
     outcome: 'acquired',
     key: normalizedKey,
+    async sealForDispatch() {
+      if (settled || dispatched || typeof store.putIfLease !== 'function') return false;
+      const confirmed = await store.putIfLease(scopeKey, leaseToken, {
+        state: 'pending', leaseToken, bodyHash, activeUntil: Date.now() + lockMs,
+      }, ttlSeconds);
+      dispatched = confirmed === true;
+      return dispatched;
+    },
     async complete(result) {
       if (settled) return;
       const compact = compactResult(result);
       // A data:/blob: URL only works in the originating browser response.
       // Caching it without its bytes would turn every retry for 24 hours into
-      // a successful-looking but non-downloadable replay. Release the claim
-      // so the client can safely regenerate until durable storage succeeds.
+      // a successful-looking but non-downloadable replay. Legacy standalone
+      // calls release the claim. Sealed chat turns stay protected.
       if (result?.file && !compact.file?.downloadUrl) {
         settled = true;
-        await store.release(scopeKey, leaseToken);
+        await releaseOrStop();
         return false;
       }
       try {
@@ -158,20 +195,20 @@ async function beginDocumentOperation({
         // never overwrite the newer retry's pending or final record.
         const stored = typeof store.putIfLease === 'function'
           ? await store.putIfLease(scopeKey, leaseToken, {
-          state: 'final',
-          bodyHash,
-          result: compact,
+            state: 'final',
+            bodyHash,
+            result: compact,
           }, ttlSeconds)
           : false;
         if (stored === false) {
-          await store.release(scopeKey, leaseToken);
+          await releaseOrStop();
           settled = true;
           return false;
         }
         settled = true;
         return true;
       } catch (error) {
-        try { await store.release(scopeKey, leaseToken); } catch { /* preserve original storage error */ }
+        try { await releaseOrStop(); } catch { /* preserve original storage error */ }
         settled = true;
         throw error;
       }
@@ -179,7 +216,7 @@ async function beginDocumentOperation({
     async fail() {
       if (settled) return;
       settled = true;
-      await store.release(scopeKey, leaseToken);
+      await releaseOrStop();
     },
   };
 }

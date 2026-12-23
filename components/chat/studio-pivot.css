@@ -1,0 +1,87 @@
+.studio-shell.studio-pivot {
+  width: min(43rem, 95vw);
+  max-height: min(47rem, 93dvh);
+  height: auto;
+  border-radius: 1.25rem;
+}
+.studio-pivot .studio-head, .studio-pivot .studio-bottom { padding: .9rem 1.25rem; }
+.studio-pivot-scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; scroll-padding-block: 1.2rem; }
+.studio-pivot-body, .studio-pivot-fields { display: grid; min-width: 0; gap: .75rem; grid-template-columns: minmax(0, 1fr); }
+.studio-pivot-body { padding: 1rem 1.25rem 1.25rem; }
+.studio-pivot-body :is(p, span) {
+  font-size: .85rem;
+  line-height: 1.5;
+  color: var(--studio-weak);
+  overflow-wrap: anywhere;
+}
+.studio-pivot-body label, .studio-pivot-label { font-size: .86rem; font-weight: 500; min-width: 0; }
+.studio-pivot-body :is(input, select) {
+  display: block;
+  margin-top: .22rem;
+  width: 100%;
+  min-width: 0;
+  padding: .44rem .6rem;
+  border: 1px solid var(--studio-edge);
+  border-radius: .6rem;
+  color: hsl(var(--foreground));
+  background: hsl(var(--background));
+  font-size: .92rem;
+  font-weight: 400;
+  line-height: 1.38;
+  text-overflow: ellipsis;
+}
+.studio-pivot-source, .studio-pivot-config {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  align-items: start;
+  gap: 1.25rem;
+}
+.studio-pivot-source { align-items: end; }
+.studio-pivot-source input { font-variant-numeric: tabular-nums; text-transform: uppercase; }
+.studio-pivot-source span { display: flex; align-items: center; gap: .4rem; min-height: 2.25rem; }
+.studio-pivot-source svg { color: var(--studio-blue); }
+.studio-pivot-config { border-top: 1px solid var(--studio-edge); padding-top: .85rem; }
+.studio-pivot-label { display: flex; align-items: baseline; justify-content: space-between; gap: .6rem; margin-bottom: .3rem; }
+.studio-pivot-label strong { font-weight: 550; }
+.studio-pivot-report { min-width: 0; }
+.studio-pivot-table { max-height: 19.9rem; overflow: auto; border: 1px solid var(--studio-edge); border-radius: .72rem; }
+.studio-pivot-table:focus-visible { outline: 2px solid var(--studio-blue); outline-offset: 2px; }
+.studio-pivot-table table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  text-align: left;
+  font-size: .86rem;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.studio-pivot-table :is(th,td) { padding: .58rem .75rem; min-width: 6rem; overflow-wrap: anywhere; text-align: start; }
+.studio-pivot-table :is(th,td):nth-child(2) { text-align: end; }
+.studio-pivot-table td { white-space: nowrap; }
+.studio-pivot-table tbody th { font-weight: 400; }
+.studio-pivot-table tbody tr + tr > * { border-top: 1px solid var(--studio-edge); }
+.studio-pivot-table :is(thead,tfoot) { position: sticky; background: var(--studio-tint); }
+.studio-pivot-table :is(thead,tfoot) > tr > * { font-weight: 550; }
+.studio-pivot-table thead { top: 0; }
+.studio-pivot-table tfoot { bottom: 0; color: var(--studio-blue); }
+.studio-pivot .studio-error { margin: 0 1.25rem .7rem; max-height: 16dvh; overflow: auto; padding: .5rem .75rem; }
+.studio-shell.studio-pivot .studio-bottom { display: flex; gap: .6rem; }
+.studio-pivot .studio-status { white-space: normal; line-height: 1.38; }
+@media (max-width: 650px) {
+  .studio-pivot .studio-head, .studio-pivot-body, .studio-shell.studio-pivot .studio-bottom { padding: .8rem .95rem; }
+  .studio-pivot-config { grid-template-columns: minmax(0, 1fr); gap: .9rem; }
+  .studio-pivot-body :is(input, select) { min-height: 44px; font-size: 1rem; }
+  .studio-pivot-source { grid-template-columns: minmax(0, 1fr); gap: .3rem; }
+  .studio-pivot-source span { min-height: auto; }
+  .studio-pivot-fields { grid-template-columns: repeat(2, minmax(0,1fr)); gap: .6rem; }
+  .studio-pivot-fields label:last-child { grid-column: 1 / -1; }
+  .studio-shell.studio-pivot .studio-bottom { flex-wrap: wrap; }
+  .studio-shell.studio-pivot .studio-bottom > * { flex: 1 0 100%; }
+  .studio-pivot .studio-status { padding: 0; font-size: .77rem; }
+  .studio-pivot .studio-error { margin-inline: .95rem; }
+  .studio-shell.studio-pivot button, .studio-shell .sheet-go [data-testid=pivot-start] { min-height: 44px; min-width: 44px; }
+}
+@media (max-height: 460px) {
+  .studio-shell.studio-pivot .studio-head, .studio-shell.studio-pivot .studio-bottom { padding-block: .35rem; }
+  .studio-pivot .studio-status { max-height: 3rem; overflow: auto; }
+}

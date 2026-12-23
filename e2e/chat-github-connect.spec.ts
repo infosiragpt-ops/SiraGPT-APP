@@ -8,7 +8,7 @@ test.use({ viewport: { width: 1440, height: 900 } })
 const chatId = 'github-chat'
 const handoffId = '18a3ccf1-600a-4f36-a799-4a6b4c1e6f90'
 const user = { id: 'github-owner', name: 'Valeria', email: 'qa@example.test', plan: 'PRO', isAdmin: true }
-const chat = { id: chatId, title: 'Aplicación GitHub', model: 'grok-4.6', messages: [], createdAt: '2026-09-30T00:00:00Z', updatedAt: '2026-09-30T00:00:00Z' }
+const chat = { id: chatId, userId: user.id, title: 'Aplicación GitHub', model: 'grok-4.6', messages: [], createdAt: '2026-09-30T00:00:00Z', updatedAt: '2026-09-30T00:00:00Z' }
 const otherChat = { ...chat, id: 'github-other-chat', title: 'Otra conversación' }
 const project = { id: 'github-project', name: 'Aplicación GitHub', status: 'ready', chatId, workspacePath: null, previewUrl: null, error: null }
 

@@ -52,6 +52,13 @@ function fullRead(action) {
     && !obs.cached_result && obs.truncated === false && obs.offset === 0 && sanitizeRelPath(obs.path) === action.args.path;
 }
 
+function checkedRead(action, ctx, expected) {
+  const obs = action.observation;
+  return positiveObservation(obs) && !obs.cached_result && typeof obs.content === 'string'
+    && sanitizeRelPath(obs.path) === action.args.path && obs.complete === true
+    && ctx?.projectFileTurn?.verifies?.(obs, expected) === true;
+}
+
 // Recognize actual executable entrypoints, not an echoed command or a shell
 // wrapper which can mask failures with `|| true`. Output still needs proof.
 function commandKind(cmd) {
@@ -125,7 +132,8 @@ function checkedExecution(action, actions) {
     const previous = actions.filter(item => item.index < action.index);
     const snapshot = previous.filter(item => item.args.path === 'package.json' && (fullRead(item)
       || (item.tool === 'project_write' && positiveObservation(item.observation) && typeof item.args.content === 'string'))).at(-1);
-    if (!snapshot || previous.some(item => item.index > snapshot.index && item.tool === 'project_exec')) return false;
+    if (!snapshot || previous.some(item => item.index > snapshot.index && (item.tool === 'project_exec'
+      || (item.tool === 'project_edit' && item.args.path === 'package.json')))) return false;
     try {
       const pkg = JSON.parse(snapshot.tool === 'project_read' ? snapshot.observation.content : snapshot.args.content);
       const script = pkg.scripts?.[cmd[1] === 'run' ? cmd[2] : cmd[1]];
@@ -189,15 +197,16 @@ function createCodingFinalizeGuard({ userQuery, projectId, userId, chatId }) {
     const reads = [], checks = [];
     for (const action of actions) {
       const { tool, args, observation: obs, index } = action;
-      if (tool === 'project_write') {
+      if (tool === 'project_write' || tool === 'project_edit') {
         lastWrite = index;
         const path = sanitizeRelPath(args.path);
-        const valid = path && positiveObservation(obs) && obs.path === path && typeof args.content === 'string'
-          && obs.bytes === Buffer.byteLength(args.content, 'utf8');
+        const valid = path && positiveObservation(obs) && obs.path === path && (tool === 'project_edit'
+          ? ctx?.projectFileTurn?.verifiesEdit?.(obs, args) === true
+          : typeof args.content === 'string' && obs.bytes === Buffer.byteLength(args.content, 'utf8'));
         if (!valid) { failed.set(`write:${path || ''}`, 'Una escritura no está confirmada. Repite y verifica el archivo.'); continue; }
         failed.delete(`write:${path}`); writes.set(path, action); lastWrite = index;
       }
-      if (tool === 'project_read' && fullRead(action)) reads.push(action);
+      if (tool === 'project_read' && (fullRead(action) || checkedRead(action, ctx))) reads.push(action);
       if (tool === 'project_exec') {
         lastExec = index;
         const cmd = args.cmd;
@@ -227,9 +236,16 @@ function createCodingFinalizeGuard({ userQuery, projectId, userId, chatId }) {
     const claims = extractClaims(answer);
     const wroteClaim = claims.some(claim => ['file_created', 'doc_edited'].includes(claim.kind));
     if (contract.mutation || wroteClaim) {
-      if (!writes.size) return failure('E_CODING_WRITE_REQUIRED', 'Guarda los cambios solicitados con project_write y comprueba el archivo real.', ['project_write']);
-      const unverified = [...writes.entries()].filter(([path, written]) => !reads.some(read => read.index > Math.max(written.index, lastExec)
-        && read.observation.path === path && read.observation.content === written.args.content)).map(([path]) => path);
+      if (!writes.size) return failure('E_CODING_WRITE_REQUIRED', 'Guarda los cambios solicitados con project_edit o project_write y comprueba el archivo real.', ['project_write']);
+      const unverified = [...writes.entries()].filter(([path, written]) => {
+        const read = reads.filter(item => item.observation.path === path).at(-1);
+        if (!read || read.index <= Math.max(written.index, lastExec)) return true;
+        if (written.tool === 'project_edit') {
+          return !checkedRead(read, ctx) || read.observation.revision !== written.observation.revision;
+        }
+        return !(fullRead(read) && read.observation.content === written.args.content)
+          && !checkedRead(read, ctx, written.args.content);
+      }).map(([path]) => path);
       if (unverified.length) return failure('E_CODING_READBACK_REQUIRED', `Después de los comandos, relee completos y comprueba estos archivos: ${unverified.slice(0, 10).join(', ')}. No basta un prefijo ni el diff contra la rama base.`, ['project_read']);
     } else if (contract.review && !reads.some(read => read.observation.content.trim())) {
       return failure('E_CODING_READ_REQUIRED', 'Lee el contenido completo de al menos un archivo relevante; listar nombres no comprueba el código.', ['project_read']);

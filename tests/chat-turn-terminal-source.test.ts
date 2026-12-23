@@ -41,22 +41,32 @@ describe("chat turn terminal contract", () => {
   })
 
   it("settles the placeholder on close, error and catch so Pensando cannot stick", () => {
-    assert.match(source, /function finalizeAssistantPlaceholder\(msg: any, opts: \{ error\?: string \| null; markEmpty\?: boolean \} = \{\}\)/)
-    assert.match(source, /reasoningStreaming: false, progressStage: undefined/)
-    assert.match(source, /error: GENERATE_ERROR_COPY\.empty/)
+    const terminal = sliceBetween("function finalizeAssistantPlaceholder(", "function getRegenerationAttempt(")
+    assert.match(terminal, /opts: \{ error\?: string \| null; markEmpty\?: boolean; contextRetry\?: ContextRetry; turnReview\?: TurnReview \} = \{\}/)
+    assert.match(terminal, /settledTrace\(settleActivity\(msg\), opts\.error \? "transport_closed" : "cancelled"\)/)
+    assert.match(terminal, /contextRetry: opts\.contextRetry, turnReview: opts\.turnReview/)
+    assert.match(terminal, /reasoningStreaming: false, progressStage: undefined/)
+    assert.match(terminal, /error: GENERATE_ERROR_COPY\.empty/)
 
-    const onClose = sliceBetween("// onClose: Jab stream khatam ho jaye", "(error) => {\n              streamFailed = true")
+    const onClose = sliceBetween("async function onChatReplyClose()", "function onChatReplyError(error)")
     assert.match(onClose, /finishReasoning\(\)/)
     assert.match(onClose, /if \(!finalPartial && !recoveredOnClose && !isUserStopped\(\)\) \{\s*finalizePlaceholder\(\{ markEmpty: true \}\)/)
 
-    const onError = sliceBetween("(error) => {\n              streamFailed = true", "            controller.signal,")
+    const onError = sliceBetween("function onChatReplyError(error)", "            controller.signal,")
     assert.match(onError, /finishReasoning\(\)/)
-    assert.match(onError, /finalizePlaceholder\(\{ error: chatErrorText\(error/)
-    assert.match(onError, /finalizeAssistantPlaceholder\(msg, \{ error: quotaMessage \}\)/)
+    assert.match(onError, /finalizePlaceholder\(\{\s*error: \(fromComposerQueue \|\| turnAccepted\) && failure\.kind === 'transport' \? GENERATE_ERROR_COPY\.unconfirmed\s*: chatErrorText\(error/)
+    assert.match(onError, /contextRetry: !fromComposerQueue && !turnAccepted && failure\.kind === 'context' \? retryForContext\(\) : undefined/)
+    assert.match(onError, /if \(!userStopped && !turnAccepted\) \{\s*if \(!fromComposerQueue && failure\.retryable/)
+    const review = sliceBetween("const reviewFailure =", "const retryForContext =")
+    assert.match(review, /reviewForFailure\(kind, error, receipt\)\s*if \(review \|\| \(!fromComposerQueue && !turnAccepted\)\) return review/)
+    assert.match(review, /reviewForFailure\('unconfirmed', error, receipt\)\s*: \{ mode: 'blocked' \}/)
+    assert.match(onError, /turnReview: reviewFailure\(failure\.kind, error\)/)
+    const settledQuota = /finalizeAssistantPlaceholder\(msg, \{ error: quotaMessage, turnReview: reviewFailure\(failure\.kind, error\) \}\)/
+    assert.match(onError, settledQuota)
 
     const catchBlock = sliceBetween("} catch (error: any) {\n        streamFailed = true;", "      } finally {")
-    assert.match(catchBlock, /finalizeAssistantPlaceholder\(msg, \{ error: failureText \}\)/)
-    assert.match(catchBlock, /finalizeAssistantPlaceholder\(msg, \{ error: quotaMessage \}\)/)
+    assert.match(catchBlock, /finalizeAssistantPlaceholder\(msg, \{ error: failureText, contextRetry: retry, turnReview: review \}\)/)
+    assert.match(catchBlock, settledQuota)
 
     const finalizePlaceholder = sliceBetween("const finalizePlaceholder = (opts", "// STEP 3: Nayi streaming API call karein")
     assert.match(finalizePlaceholder, /finalizeAssistantPlaceholder\(msg, opts\)/)
@@ -70,26 +80,29 @@ describe("chat turn terminal contract", () => {
   })
 
   it("marks non-retryable failures terminal and keeps retryable ones automatic with a floor", () => {
-    const onError = sliceBetween("(error) => {\n              streamFailed = true", "            controller.signal,")
-    assert.match(onError, /if \(failure\.retryable && !\(error as any\)\?\.contentDelivered\) \{\s*scheduleTurnRetry\(activeChat\.id, turnIdempotencyKey, pendingOwnerId, \{\s*retryAfterMs: failure\.retryAfterMs,\s*minDelayMs: PENDING_REPLAY_MIN_DELAY_MS/)
-    assert.match(onError, /\} else \{\s*markTurnTerminal\(activeChat\.id, turnIdempotencyKey, pendingOwnerId, failure\.kind\)/)
+    const onError = sliceBetween("function onChatReplyError(error)", "            controller.signal,")
+    assert.match(onError, /if \(!fromComposerQueue && failure\.retryable && !\(error as any\)\?\.contentDelivered\) \{\s*scheduleTurnRetry\(activeChat\.id, turnIdempotencyKey, pendingVersion, \{\s*retryAfterMs: failure\.retryAfterMs,\s*minDelayMs: PENDING_REPLAY_MIN_DELAY_MS/)
+    assert.match(onError, /\} else \{\s*markTurnTerminal\(activeChat\.id, turnIdempotencyKey, pendingVersion, failure\.kind\)/)
   })
 
   it("leases the turn before the generate call and releases it in finally", () => {
     const addMessage = sliceBetween("const addMessage = useCallback(", "  const retryPendingMessage = useCallback")
-    const leaseIndex = addMessage.indexOf("markTurnInFlight(activeChat.id, turnIdempotencyKey, pendingOwnerId)")
-    const enableIndex = addMessage.indexOf("enableAutomaticRetry(")
+    assert.match(addMessage, /const pendingVersion = \{\s*ownerId: pendingOwnerId,\s*expected: pendingMessage \?\? getPendingTurn\(activeChat\.id, turnIdempotencyKey, pendingOwnerId\)/)
+    assert.match(addMessage, /if \(retryablePending\) pendingVersion\.expected = retryablePending/)
+    const leaseIndex = addMessage.indexOf("markTurnInFlight(activeChat.id, turnIdempotencyKey, pendingVersion)")
+    const prepareIndex = addMessage.indexOf("prepareTurnDispatch(")
     const generateIndex = addMessage.indexOf("await apiClient.generateAIStream(")
-    assert.ok(enableIndex >= 0 && leaseIndex > enableIndex, "lease right after enableAutomaticRetry")
+    assert.ok(prepareIndex >= 0 && leaseIndex > prepareIndex, "persist the pause before leasing")
+    assert.doesNotMatch(addMessage, /enableAutomaticRetry\(/, "no fresh POST by default on reload")
     assert.ok(generateIndex > leaseIndex, "lease before the generate call")
-    assert.match(addMessage, /refreshTurnLease\(activeChat\.id, turnIdempotencyKey, pendingOwnerId\);\s*\}, TURN_LEASE_REFRESH_MS\)/)
+    assert.match(addMessage, /refreshTurnLease\(activeChat\.id, turnIdempotencyKey, pendingVersion\);\s*\}, TURN_LEASE_REFRESH_MS\)/)
     // Hidden tabs throttle timers: stream activity refreshes the lease too.
     assert.match(addMessage, /\(chunk\) => \{\s*touchTurnLease\(\);/)
     assert.match(addMessage, /onActivity: \(text: string, event\?: ActivityEvent\) => \{\s*touchTurnLease\(\);/)
 
     const finallyBlock = sliceBetween("      } finally {\n        if (turnLeaseTimer)", "      return terminalSucceeded;")
     assert.match(finallyBlock, /clearInterval\(turnLeaseTimer\)/)
-    assert.match(finallyBlock, /releaseTurnLease\(activeChat\.id, turnIdempotencyKey, pendingOwnerId\)/)
+    assert.match(finallyBlock, /releaseTurnLease\(activeChat\.id, turnIdempotencyKey, pendingVersion\)/)
   })
 
   it("defers a pending replay leased by another tab or already in flight here", () => {
@@ -98,7 +111,7 @@ describe("chat turn terminal contract", () => {
       "  useEffect(() => {",
     )
     const leaseIndex = retry.indexOf("isTurnLeasedByAnotherTab(msg.chatId, pendingTurnKey, msg.ownerId)")
-    const flightIndex = retry.indexOf("apiClient.isGenerateTurnInFlight(pendingTurnKey)")
+    const flightIndex = retry.indexOf("apiClient.isGenerateTurnInFlight(pendingTurnKey, msg.chatId)")
     const addIndex = retry.indexOf("await addMessage(")
     assert.ok(leaseIndex >= 0 && flightIndex >= 0 && addIndex >= 0)
     assert.ok(leaseIndex < addIndex && flightIndex < addIndex, "both checks run before addMessage")
@@ -123,8 +136,15 @@ describe("chat turn terminal contract", () => {
       "const retryPendingMessage = useCallback(async (msg: PendingMessage): Promise<PendingRetryResult> => {",
       "  useEffect(() => {",
     )
-    assert.match(retry, /const replayState = pendingTurnReplayState\(messages, msg\)\s*if \(replayState === 'answered'\) return 'success'/)
-    assert.match(retry, /if \(replayState === 'superseded'\) \{\s*markTurnTerminal\(msg\.chatId, pendingTurnKey, msg\.ownerId, 'superseded'\)\s*return 'defer'/)
+    assert.match(retry, /const replayState = pendingTurnReplayState\(messages, msg\)/)
+    assert.match(retry, /if \(replayState === 'answered' && confirmedTurnPair\(targetChat, receipt\)\) \{\s*return 'success'/)
+    assert.equal(retry.match(/return 'success'/g)?.length, 1)
+    assert.match(retry, /const version = \{ ownerId: msg\.ownerId, expected: msg \}/)
+    assert.match(retry, /hasLegacyRegeneration\(targetChat, receipt, pendingTurn\.userIndex\)\) \{\s*clearPendingTurn\(msg\.chatId, pendingTurnKey, version\)\s*return 'defer'/)
+    assert.match(retry, /await apiClient\.getChat\(msg\.chatId, \{ signal, cache: 'no-store', readOnly: true \}\)/)
+    assert.match(addMessage, /onTurnAccepted: rememberAcceptance/)
+    assert.match(addMessage, /markTurnTerminal\(activeChat\.id, turnIdempotencyKey, pendingVersion, 'turn_accepted'\)/)
+    assert.match(retry, /if \(replayState === 'superseded'\) \{\s*markTurnTerminal\(msg\.chatId, pendingTurnKey, version, 'superseded'\)\s*return 'defer'/)
     const recheck = retry.indexOf("const storedTurn = getPendingTurn(msg.chatId, pendingTurnKey, msg.ownerId)")
     const add = retry.indexOf("await addMessage(")
     assert.ok(recheck > 0 && recheck < add, "stored draft re-checked right before the replay")

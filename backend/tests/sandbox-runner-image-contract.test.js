@@ -116,11 +116,14 @@ test('every sandbox gets the engine at tmp/sira_office.py, fail-open', async () 
     writeFile: async (rel, content) => { writes.push({ rel, content: Buffer.from(content) }); },
   });
   assert.equal(installed, true);
-  assert.deepEqual(writes.map(({ rel }) => rel), ['tmp/sira_preserve.py', 'tmp/sira_office.py']);
+  assert.deepEqual(writes.map(({ rel }) => rel), ['tmp/sira_preserve.py', 'tmp/sira_sheet.py', 'tmp/sira_office.py']);
   assert.ok(writes[0].content.equals(
     fs.readFileSync(path.join(REPO, 'backend/src/services/agent-runner/sira_preserve.py')),
   ), 'the staged verifier must be the one tested with the image');
-  assert.ok(writes[1].content.length > 50_000, 'the whole engine must be written');
+  assert.ok(writes[1].content.equals(
+    fs.readFileSync(path.join(REPO, 'backend/src/services/agent-runner/sira_sheet.py')),
+  ), 'the sandbox needs the tested spreadsheet rules');
+  assert.ok(writes[2].content.length > 50_000, 'the whole engine must be written');
 
   // A build without the file never breaks the runner.
   const missing = await runner.installSiraOfficeEngine(

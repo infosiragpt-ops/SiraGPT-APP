@@ -1,5 +1,7 @@
 'use strict';
 
+const { stripTrailingCommas } = require('./tool-contract');
+
 /**
  * 3H32 — engine adapter layer for /chat + /code.
  * 3H33 extends (does not smash) 3H32: read line-numbers, last-N bodies,
@@ -3801,7 +3803,7 @@ function jsonRepairTrailingComma(raw) {
   if (typeof raw === 'object') return { ok: true, value: raw, repaired: false, code: null };
   const s = String(raw);
   try { return { ok: true, value: JSON.parse(s), repaired: false, code: null }; } catch (_) { /* repair */ }
-  const stripped = s.replace(/,(\s*[}\]])/g, '$1');
+  const stripped = stripTrailingCommas(s);
   try {
     return { ok: true, value: JSON.parse(stripped), repaired: stripped !== s, code: null };
   } catch (_) {

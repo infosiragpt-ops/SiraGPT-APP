@@ -27,7 +27,9 @@ function isAppsModePrompt(value) {
 }
 
 function normalizePrompt(value) {
-  return String(value || '').replace(/\r\n/g, '\n').trim();
+  // Trim only the outer envelope. Internal whitespace belongs to the
+  // request, including attached text files and CRLF-sensitive literals.
+  return String(value || '').trim();
 }
 
 function isAutoExecutePrompt(value) {

@@ -8,6 +8,9 @@ test('browser controls preserve existing authenticated desktop ownership and rep
   const auth = installAuthSessionMock();
   let enabled = true, failure = false, navigationFailure;
   const requests = [], controls = [], reads = [];
+  const handoff = require('../src/services/computer/login-handoff');
+  let currentAddress = async () => 'https://atlas.example.org/solar?year=2026#borrador';
+  let sourceReads = 0;
   const validateBrowserAction = require('../src/services/computer/live-page').validateBrowserAction;
   const browser = { tabs: [{ id: 'target-1', title: 'Página', url: 'https://example.com/' }], activeTabId: 'target-1', canGoBack: true, canGoForward: false, presentation: 'embedded', viewport: { width: 1000, height: 700 } };
   // The HTTP fixture derives the member from the same verified auth session.
@@ -32,6 +35,13 @@ test('browser controls preserve existing authenticated desktop ownership and rep
         }
       },
       browserState: async (session, _env, signal) => { reads.push({ session, signal }); return browser; },
+      activePageAddress: async (session, tabId, _env, signal) => {
+        assert.equal(session.sessionId, 'owned-desktop');
+        assert.ok(signal instanceof AbortSignal);
+        assert.equal(tabId, 'target-1');
+        sourceReads++;
+        return currentAddress();
+      },
       navigatePage: async () => { if (navigationFailure) throw navigationFailure; return { ok: true, url: 'https://example.com/' }; },
       browserAction: async (session, action, _env, signal) => {
         validateBrowserAction(action);
@@ -62,6 +72,44 @@ test('browser controls preserve existing authenticated desktop ownership and rep
     const res = await request(identityApp).get('/api/agent-computer/activity?browser=1&sessionId=owned-desktop').set('Authorization', auth.authHeader);
     assert.equal(res.status, 200); assert.equal(res.body.conversationBound, false);
     returnedOwner = chatOwner;
+  });
+  await t.test('a source check returns only the confirmed public link in the existing session', async () => {
+    const source = (conversationId = 'chat-a') => request(identityApp)
+      .get('/api/agent-computer/browser-source')
+      .query({ sessionId: 'owned-desktop', conversationId, tabId: 'target-1', userId: 'untrusted' })
+      .set('Authorization', auth.authHeader);
+    const out = await source().expect(200);
+    assert.deepEqual(out.body, { ok: true, userId: auth.user.id, conversationId: 'chat-a', sessionId: 'owned-desktop',
+      tabId: 'target-1', url: 'https://atlas.example.org/solar?year=2026' });
+    returnedOwner = homeOwner;
+    assert.equal((await source('').expect(200)).body.conversationId, null);
+    returnedOwner = chatOwner;
+    await source('chat-b').expect(409);
+    assert.equal(sourceReads, 2);
+    for (const value of [
+      null, 'about:blank', 'http://localhost:3000', 'https://demo.example.org/?code=PRIVADO',
+      'https://demo.example.org/?q=nombre%40example.org', 'https://demo.example.org/invite/PRIVADO',
+      'https://demo.example.org/?sid=PRIVADO', 'https://demo.example.org/sign-in',
+      'https://demo.example.org/%76erify?id=PRIVADO', 'https://demo.example.org/?destination=token%3DPRIVADO',
+    ]) {
+      currentAddress = async () => value;
+      const refused = await source().expect(409);
+      assert.deepEqual(refused.body, { error: 'browser_source_unavailable' });
+    }
+    currentAddress = async () => {
+      handoff.beginTakeover({ user: auth.user, conversationId: 'chat-a', kind: 'password' });
+      return 'https://atlas.example.org/solar';
+    };
+    try {
+      await source().expect(409);
+      const count = sourceReads;
+      await source().expect(409);
+      assert.equal(sourceReads, count);
+    } finally { handoff.resetTakeoverForTests(); }
+    currentAddress = async () => { throw Error('PRIVADO'); };
+    const failed = await source().expect(502);
+    assert.doesNotMatch(JSON.stringify(failed.body), /PRIVADO/);
+    assert.equal(controls.length, 0);
   });
   await t.test('actions report only returned browser state and use the requested existing session', async () => {
     const res = await send('browser_tab_select');

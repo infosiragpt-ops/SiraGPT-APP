@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { afterEach, describe, it, expect, vi } from 'vitest'
 import { createSSEParser, openRunStream } from '@/lib/codex/run-stream'
 
 describe('createSSEParser', () => {
@@ -27,6 +27,14 @@ describe('createSSEParser', () => {
     const p = createSSEParser()
     const out = p.push('data: {"seq":1,"type":"x"}\r\n\r\n')
     expect(out).toHaveLength(1)
+  })
+
+  it('parses a CRLF separator split at every byte boundary', () => {
+    const raw = 'data: {"seq":1,"type":"run_status"}\r\n\r\n'
+    for (let i = 0; i <= raw.length; i++) {
+      const parser = createSSEParser()
+      expect([...parser.push(raw.slice(0, i)), ...parser.push(raw.slice(i))]).toEqual([{ seq: 1, type: 'run_status' }])
+    }
   })
 })
 
@@ -201,5 +209,114 @@ describe('openRunStream', () => {
     expect(calledUrl).not.toContain('token=tok')
     expect(calledUrl).toContain('/codex/runs/run-1/stream')
     expect(new Headers(calledInit?.headers).get('Authorization')).toBe('Bearer tok')
+  })
+})
+
+describe('interrupted Codex transport', () => {
+  afterEach(() => vi.useRealTimers())
+
+  it('ignores a foreign terminal frame before the cursor or callback can observe it', async () => {
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => streamResponse([]))
+      .mockResolvedValueOnce(streamResponse([
+        'data: {"seq":1,"type":"run_status","data":{"status":"running"}}\n\n',
+        'data: {"runId":"b","seq":2,"type":"run_status","data":{"status":"done"}}\n\n',
+      ]))
+      .mockResolvedValueOnce(streamResponse([
+        'data: {"runId":"a","seq":2,"type":"run_status","data":{"status":"cancelled"}}\n\n',
+        'data: {"runId":"a","seq":3,"type":"run_status","data":{"status":"done"}}\n\n',
+      ]))
+    const statuses: string[] = []
+    const handle = openRunStream({
+      runId: 'a', fetchImpl, onEvent: () => {}, onStatus: s => statuses.push(s), maxBackoffMs: 1,
+    })
+    await handle.done
+    expect(statuses).toEqual(['running', 'cancelled'])
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(String(fetchImpl.mock.calls[1][0])).toContain('afterSeq=1')
+    expect(new Headers(fetchImpl.mock.calls[1][1]?.headers).get('Last-Event-ID')).toBe('1')
+  })
+
+  it('backs off across transport failures and yields when the service stays unavailable', async () => {
+    vi.useFakeTimers()
+    const attempts: number[] = []
+    const start = Date.now()
+    const fetchImpl = vi.fn(async () => {
+      attempts.push(Date.now() - start)
+      return new Response('', { status: 503 })
+    })
+    const handle = openRunStream({ runId: 'a', fetchImpl, onEvent: () => {} })
+    const done = expect(handle.done).rejects.toThrow('unavailable after repeated reconnects')
+    await vi.advanceTimersByTimeAsync(120_000)
+    await done
+    expect(attempts).toEqual([0, 500, 1500, 3500, 7500, 15500])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('cancels an in-progress reconnect delay right away', async () => {
+    vi.useFakeTimers()
+    const fetchImpl = vi.fn(async () => streamResponse([]))
+    const handle = openRunStream({ runId: 'a', fetchImpl, onEvent: () => {} })
+    await vi.advanceTimersByTimeAsync(1)
+    expect(vi.getTimerCount()).toBe(1)
+    handle.close()
+    await handle.done
+    expect(vi.getTimerCount()).toBe(0)
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it('uses the server delay for a rate limit without an extra transport retry', async () => {
+    vi.useFakeTimers()
+    const fetchImpl = vi.fn(async () => streamResponse(['data: {"seq":1,"type":"run_status","data":{"status":"done"}}\n\n']))
+      .mockResolvedValueOnce(new Response('', { status: 429, headers: { 'Retry-After': '7' } }))
+    const handle = openRunStream({ runId: 'a', fetchImpl, onEvent: () => {} })
+    await vi.advanceTimersByTimeAsync(6999)
+    expect(fetchImpl).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1)
+    await handle.done
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('keeps a healthy heartbeat alive but releases a stalled reader and its watchdog', async () => {
+    vi.useFakeTimers()
+    const cancel = vi.fn()
+    let source!: ReadableStreamDefaultController<Uint8Array>
+    const fetchImpl = vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+      start(ctrl) { source = ctrl }, cancel,
+    })))
+    const handle = openRunStream({ runId: 'a', fetchImpl, onEvent: () => {} })
+    const done = expect(handle.done).rejects.toThrow('idle beyond three heartbeats')
+    await vi.advanceTimersByTimeAsync(25_000)
+    source.enqueue(new TextEncoder().encode('data: {"type":"heartbeat"}\n\n'))
+    await vi.advanceTimersByTimeAsync(74_999)
+    expect(cancel).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    await done
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(fetchImpl).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('closes an uncooperative reader and skips a response arriving after close', async () => {
+    const cancel = vi.fn()
+    const stream = () => new Response(new ReadableStream<Uint8Array>({ cancel }))
+    const blocked = Promise.withResolvers<void>()
+    const onEvent = vi.fn()
+    const handle = openRunStream({ runId: 'a', fetchImpl: async () => stream(), onOpen: () => blocked.resolve(), onEvent })
+    await blocked.promise
+    handle.close()
+    await handle.done
+    expect(cancel).toHaveBeenCalledOnce()
+    const late = Promise.withResolvers<Response>()
+    const started = Promise.withResolvers<void>()
+    const onOpen = vi.fn()
+    const second = openRunStream({ runId: 'b', onOpen, onEvent, fetchImpl: async () => { started.resolve(); return late.promise } })
+    await started.promise
+    second.close()
+    late.resolve(stream())
+    await second.done
+    expect(cancel).toHaveBeenCalledTimes(2)
+    expect(onEvent).not.toHaveBeenCalled()
+    expect(onOpen).not.toHaveBeenCalled()
   })
 })

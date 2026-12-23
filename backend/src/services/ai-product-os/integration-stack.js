@@ -1007,7 +1007,7 @@ function buildDependencyReadiness(input = {}, options = {}) {
       package_files: inventory.package_files,
       package_lock_files: inventory.package_lock_files,
       package_count: Object.keys(inventory.packages).length,
-      lock_package_count: Object.keys(inventory.lock_packages || {}).length,
+      lock_package_count: options.inventory ? Object.keys(inventory.lock_packages || {}).length : inventory.lock_package_count,
       expanded_library_catalog_count: inventory.catalog.total_package_count,
       high_impact_family_count: inventory.catalog.high_impact_families.length,
       high_impact_families: inventory.catalog.high_impact_families,
@@ -1085,19 +1085,61 @@ function inferNpmCandidates(library) {
   return unique([id, name].filter(Boolean));
 }
 
+const serverDirectory = path.resolve(__dirname, "../../..");
+const projectDirectories = new Set([serverDirectory, path.dirname(serverDirectory)]);
+let projectInventory = null;
+
+function packageCandidates(cwd, name) {
+  return unique([".", "backend", "..", "../backend"].map(dir => path.resolve(cwd, dir, name)));
+}
+
+// One slot, only for the running application's root/backend. Observe missing
+// candidates too: adding a lockfile must invalidate a previously valid scan.
+function projectSnapshot(files) {
+  const stamps = [];
+  try {
+    for (const file of files) {
+      const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!info) continue;
+      if (!projectDirectories.has(path.dirname(file)) || !info.isFile()) return null;
+      stamps.push([file, info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":"));
+    }
+  } catch {
+    return null;
+  }
+  return { stamp: stamps.join("|"), count: stamps.length };
+}
+
 function loadPackageInventory({ cwd = process.cwd(), packageManifests = null } = {}) {
+  if (packageManifests) return summarizePackages(normalizePackageManifests(packageManifests), { packages: {}, files: [] });
+  const manifests = packageCandidates(cwd, "package.json");
+  const locks = packageCandidates(cwd, "package-lock.json");
+  const files = [...manifests, ...locks];
+  const project = projectDirectories.has(path.resolve(cwd));
+  const snapshot = project && projectSnapshot(files);
+  if (snapshot && projectInventory?.stamp === snapshot.stamp) return structuredClone(projectInventory.inventory);
+  if (project) projectInventory = null;
+  const inventory = summarizePackages(readPackageManifests(manifests), readPackageLockInventory(locks));
+  // Don't cache partial scans, unreadable JSON, or a change during parsing.
+  // Callers can freely modify returned arrays without affecting later turns.
+  if (snapshot && snapshot.count === inventory.package_files.length + inventory.package_lock_files.length
+    && snapshot.stamp === projectSnapshot(files)?.stamp) {
+    projectInventory = { stamp: snapshot.stamp, inventory: structuredClone(inventory) };
+  }
+  return inventory;
+}
+
+function summarizePackages(manifests, lockInventory) {
   const packages = {};
   const packageFiles = [];
-  const manifests = packageManifests ? normalizePackageManifests(packageManifests) : readPackageManifests(cwd);
-  const lockInventory = packageManifests ? { packages: {}, files: [] } : readPackageLockInventory(cwd);
 
   for (const { scope, file, manifest } of manifests) {
     if (!manifest || typeof manifest !== "object") continue;
     if (file) packageFiles.push(file);
     for (const dependencyType of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
-      for (const [name, version] of Object.entries(manifest[dependencyType] || {})) {
+      for (const name of Object.keys(manifest[dependencyType] || {})) {
         if (!packages[name]) {
-          packages[name] = { version, scopes: [], dependency_types: [] };
+          packages[name] = { scopes: [], dependency_types: [] };
         }
         if (!packages[name].scopes.includes(scope)) packages[name].scopes.push(scope);
         if (!packages[name].dependency_types.includes(dependencyType)) packages[name].dependency_types.push(dependencyType);
@@ -1107,7 +1149,7 @@ function loadPackageInventory({ cwd = process.cwd(), packageManifests = null } =
 
   return {
     packages,
-    lock_packages: lockInventory.packages,
+    lock_package_count: Object.keys(lockInventory.packages).length,
     package_files: unique(packageFiles),
     package_lock_files: lockInventory.files,
     catalog: buildPackageLibraryCatalog({ packages, lock_packages: lockInventory.packages }),
@@ -1129,19 +1171,9 @@ function normalizePackageManifests(packageManifests) {
   }));
 }
 
-function readPackageManifests(cwd) {
-  const candidates = [
-    path.join(cwd, "package.json"),
-    path.join(cwd, "backend", "package.json"),
-    path.join(cwd, "..", "package.json"),
-    path.join(cwd, "..", "backend", "package.json"),
-  ];
-  const seen = new Set();
+function readPackageManifests(candidates) {
   const manifests = [];
-  for (const candidate of candidates) {
-    const file = path.resolve(candidate);
-    if (seen.has(file)) continue;
-    seen.add(file);
+  for (const file of candidates) {
     const manifest = readJsonSafe(file);
     if (!manifest) continue;
     manifests.push({
@@ -1153,30 +1185,16 @@ function readPackageManifests(cwd) {
   return manifests;
 }
 
-function readPackageLockInventory(cwd) {
-  const candidates = [
-    path.join(cwd, "package-lock.json"),
-    path.join(cwd, "backend", "package-lock.json"),
-    path.join(cwd, "..", "package-lock.json"),
-    path.join(cwd, "..", "backend", "package-lock.json"),
-  ];
-  const seen = new Set();
-  const packages = {};
+function readPackageLockInventory(candidates) {
+  const packages = Object.create(null);
   const files = [];
-  for (const candidate of candidates) {
-    const file = path.resolve(candidate);
-    if (seen.has(file)) continue;
-    seen.add(file);
+  for (const file of candidates) {
     const lockfile = readJsonSafe(file);
     if (!lockfile || typeof lockfile !== "object") continue;
     files.push(file);
-    for (const [packagePath, entry] of Object.entries(lockfile.packages || {})) {
+    for (const packagePath of Object.keys(lockfile.packages || {})) {
       const name = packageNameFromLockPath(packagePath);
-      if (!name) continue;
-      if (!packages[name]) {
-        packages[name] = { version: entry?.version || null, lock_files: [] };
-      }
-      if (!packages[name].lock_files.includes(file)) packages[name].lock_files.push(file);
+      if (name) packages[name] = true;
     }
   }
   return { packages, files: unique(files) };

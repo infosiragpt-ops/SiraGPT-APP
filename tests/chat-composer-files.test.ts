@@ -6,6 +6,7 @@ import {
   collectMessageFileIds,
   collectProcessingFileIds,
   collectUploadFileIds,
+  composerFileHold,
   describeMediaTranscriptionProgress,
   isAudioComposerFile,
   isVideoComposerFile,
@@ -22,6 +23,23 @@ import {
 } from "../lib/chat/composer-files"
 
 describe("chat composer files", () => {
+  it("holds send for any unread or missing document while allowing durable background media", () => {
+    const pdf = { id: "report", name: "resultados.pdf" }
+    const ready = { ...pdf, processingStage: "ready" }
+    assert.equal(composerFileHold([]), null)
+    assert.equal(composerFileHold([ready], true), "uploadingAttachments")
+    assert.equal(composerFileHold([ready, { status: "uploading" }]), "uploadingAttachments")
+    assert.equal(composerFileHold([ready, { name: "sin-id.txt" }]), "missingAttachments")
+    assert.equal(composerFileHold([ready, { ...pdf, processingStage: "validating" }]), "readingAttachments")
+    assert.equal(composerFileHold([{ ...pdf, status: "processing" }]), "readingAttachments")
+    assert.equal(composerFileHold([ready, { ...pdf, processingStage: "failed" }]), "failedAttachments")
+    assert.equal(composerFileHold([{ ...ready, status: "processing" }]), null)
+    for (const processingStage of ["uploaded", "extracting", "failed"]) {
+      assert.equal(composerFileHold([ready, { name: "voz.wav", id: "recording", processingStage }]), null)
+    }
+    assert.equal(composerFileHold([{ name: "voz.wav", status: "failed" }]), "failedAttachments")
+  })
+
   it("normalizes uploaded file ids and excludes empty optimistic records", () => {
     assert.deepEqual(collectUploadFileIds([
       " direct-id ",

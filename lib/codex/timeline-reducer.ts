@@ -51,7 +51,7 @@ export type TimelineItem =
   | { kind: 'file_patch'; id: string; path: string; patch: string; truncated: boolean }
   | { kind: 'executive_summary'; id: string; summary: ExecutiveSummary }
   | { kind: 'action_required'; id: string; patternId: string; title: string; rawError: string; blockedCapabilities: string[]; remediationUrl?: string }
-  | { kind: 'tool_permission'; id: string; permissionId: string; toolName: string; humanDescription: string; argsPreview?: Record<string, unknown>; decision?: 'allow' | 'deny' }
+  | { kind: 'tool_permission'; id: string; permissionId: string; toolName: string; humanDescription: string; argsPreview?: Record<string, unknown>; decision?: 'allow' | 'deny' | 'conflict' }
 
 // Per-task plan status carried by the plan_updated event (TodoWrite parity).
 export type PlanTaskStatus = 'pending' | 'in_progress' | 'completed'
@@ -96,6 +96,10 @@ function replaceItem(items: TimelineItem[], idx: number, next: TimelineItem): Ti
 }
 
 export function timelineReducer(state: TimelineState, event: CodexEventEnvelope): TimelineState {
+  return applyEvent(state, event)
+}
+
+function applyEvent(state: TimelineState, event: CodexEventEnvelope, batchSeen?: Set<number>): TimelineState {
   const seq = typeof event.seq === 'number' ? event.seq : undefined
   // Dedup: ignore an already-applied seq (reconnection / replay overlap).
   if (seq !== undefined && state.seen.has(seq)) return state
@@ -266,7 +270,8 @@ export function timelineReducer(state: TimelineState, event: CodexEventEnvelope)
       const idx = items.findIndex((item) => item.kind === 'tool_permission' && item.permissionId === data.permissionId)
       if (idx >= 0) {
         const item = items[idx] as Extract<TimelineItem, { kind: 'tool_permission' }>
-        items = replaceItem(items, idx, { ...item, decision: data.decision === 'allow' ? 'allow' : 'deny' })
+        const decision = item.decision || !['allow', 'deny'].includes(data.decision) ? 'conflict' : data.decision
+        items = replaceItem(items, idx, { ...item, decision })
       }
       break
     }
@@ -275,7 +280,7 @@ export function timelineReducer(state: TimelineState, event: CodexEventEnvelope)
       return state // unknown type: ignore, don't break the timeline
   }
 
-  const seen = seq !== undefined ? new Set(state.seen).add(seq) : state.seen
+  const seen = seq !== undefined ? (batchSeen ?? new Set(state.seen)).add(seq) : state.seen
   const lastSeq = seq !== undefined && seq > state.lastSeq ? seq : state.lastSeq
   return { items, status, lastSeq, seen, planProgress }
 }
@@ -291,6 +296,12 @@ export function markPlanApproved(state: TimelineState): TimelineState {
 }
 
 /** Reduce a whole event list (replay). */
-export function reduceEvents(events: CodexEventEnvelope[], from?: TimelineState): TimelineState {
-  return events.reduce(timelineReducer, from || initialTimelineState())
+export function reduceEvents(events: readonly CodexEventEnvelope[], from = initialTimelineState()): TimelineState {
+  let next = from
+  for (const event of events) {
+    // Only the first accepted sequence needs a copy. Later steps in this
+    // batch may reuse that private Set; the caller's snapshot stays immutable.
+    next = applyEvent(next, event, next.seen === from.seen ? undefined : next.seen)
+  }
+  return next
 }

@@ -1,33 +1,30 @@
 /**
- * Chunked upload planning (pure). Production runs behind a Cloudflare proxy
- * that rejects any single request body above 100 MB, so large media (a
- * lecture recording, a meeting video) must travel in chunks. This module
- * decides which files take that path and how they are split; the transport
- * lives in `lib/api.ts` (`uploadFileChunked`, engine in `./resumable-upload`).
+ * New transfers must fit the smallest hop, including Next's request clone.
+ * Previously accepted chunk sizes still identify their original byte ranges.
  */
 
 import { isMediaUpload } from "../attachment-ingest"
+import { MAX_PROXIED_UPLOAD_BYTES } from "./upload-batching"
 
 function envInt(value: string | undefined, fallback: number): number {
   const n = Number(value)
   return Number.isFinite(n) && n > 0 ? n : fallback
 }
 
-/** Files at or above this size never fit a single proxied request. */
+export function proxiedBytes(valueInMiB: string | undefined): number {
+  const requested = Math.floor(envInt(valueInMiB, 8) * 1024 * 1024)
+  return Math.max(1024 * 1024, Math.min(requested, MAX_PROXIED_UPLOAD_BYTES))
+}
+
+/** Both limits may be reduced for unstable connections. */
 export const CHUNKED_UPLOAD_THRESHOLD_BYTES =
-  envInt(process.env.NEXT_PUBLIC_CHUNKED_UPLOAD_THRESHOLD_MB, 80) * 1024 * 1024
+  proxiedBytes(process.env.NEXT_PUBLIC_CHUNKED_UPLOAD_THRESHOLD_MB)
 
-/**
- * Audio/video go chunked much earlier: a 5 h lecture at 24-32 kbps weighs
- * 54-72 MB, and the chunked path is the one that survives a dropped
- * connection (resume) and reports bytes/speed/ETA.
- */
 export const CHUNKED_MEDIA_THRESHOLD_BYTES =
-  envInt(process.env.NEXT_PUBLIC_CHUNKED_MEDIA_THRESHOLD_MB, 32) * 1024 * 1024
+  proxiedBytes(process.env.NEXT_PUBLIC_CHUNKED_MEDIA_THRESHOLD_MB)
 
-/** Chunk size: comfortably under the proxy limit, few round-trips. */
 export const CHUNKED_UPLOAD_CHUNK_BYTES =
-  envInt(process.env.NEXT_PUBLIC_CHUNKED_UPLOAD_CHUNK_MB, 16) * 1024 * 1024
+  proxiedBytes(process.env.NEXT_PUBLIC_CHUNKED_UPLOAD_CHUNK_MB)
 
 /** Chunks in flight at once (2-3 fill a lossy / high-RTT uplink; capped at 4). */
 export const CHUNKED_UPLOAD_PARALLEL =

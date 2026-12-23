@@ -5,9 +5,26 @@ import { deriveSmartChatTitle } from "@/lib/chat/smart-chat-title"
 import { detectCodingIntent } from "@/lib/software-build-intent"
 import { useChatGithubConnect } from "@/hooks/use-chat-github-connect"
 import { GITHUB_CONNECTION_CANCEL_EVENT, GITHUB_RESUME_TEXT, isExplicitGithubConnectRequest } from "@/lib/chat/github-connect-handoff"
+import type { OriginalSource, CopyAction } from "@/lib/documents/original"
+import type { ReadingDraft } from "@/lib/documents/reader-report"
+import type { AnswerSource } from "@/lib/chat/answer-source"
+import { WorkspaceActions, WorkspaceMemory, WorkspaceModes, WorkspaceWelcome } from "@/components/chat/workspace-controls"
+import { useWorkspaceMode } from "@/lib/chat/use-workspace-mode"
+import { useSourcesPanel } from "@/components/chat/use-sources-panel"
+import { QuoteChip } from "@/components/agentes/coding-quote"
+import { useReaderBrowserSession, useReviewedReadings } from "@/hooks/use-reviewed-readings"
+import { sendReadingQuestion } from "@/lib/chat/send-reading-question"
+import type { AskAboutReading } from "@/components/chat/reader-excerpts"
+import { useCodingQuote } from "@/hooks/use-coding-quote"
+import { useComposerUploads } from "@/hooks/use-composer-uploads"
+import { UploadCopyConfirmation, type UploadCopyChoice } from "@/components/chat/upload-copy-confirmation"
+import { useImageForward } from "@/hooks/use-image-forward"
+import { quoteQuestion } from "@/lib/agentes-coding/editor-quote"
 import { useChatCodingWorkspace, useChatCodingPreview } from "@/hooks/use-chat-coding-workspace"
+import { useEditorDraftBuffer } from "@/hooks/use-editor-draft-buffer"
 import { OfficeFileIcon } from "@/components/office-file-icon"
 import * as React from "react"
+import NextImage from "next/image"
 import dynamic from "next/dynamic"
 import {
   Paperclip,
@@ -62,6 +79,7 @@ import {
   LOGIN_HANDOFF_WINDOW_EVENT,
   emitLoginHandoff,
   isLiveComputerUsePrompt,
+  requestsInteractiveComputer,
   chatMessageFromDetail,
   shouldPostHandoffChatMessage,
   buildHandoffAssistantMessage,
@@ -87,7 +105,7 @@ import { CredentialWarning } from "@/components/credential-warning"
 import { ComposerCharCounter } from "@/components/composer-char-counter"
 import { Input } from "@/components/ui/input"
 import { useChat, useModelsAndFiles } from "@/lib/chat-context-integrated"
-import { ChatTitleMenu } from "@/components/chat/chat-title-menu"
+import { ChatTitleMenu, SKILL_CREATOR } from "@/components/chat/chat-title-menu"
 import { ChatComputerBadge } from "@/components/chat/chat-computer-badge"
 import { SkillsMenu } from "@/components/chat/skills-menu"
 import { SkillChips } from "@/components/chat/skill-chips"
@@ -156,13 +174,11 @@ import {
 } from "@/components/chat/image-action-menu"
 import { ImageForwardDialog } from "@/components/chat/ImageForwardDialog"
 import {
-  IMAGE_FORWARD_EVENT,
   IMAGE_PRECISION_EDIT_EVENT,
   IMAGE_REPLY_EVENT,
   IMAGE_TO_VIDEO_EVENT,
   formatVideoDurationEs,
   type ChatImageActionPayload,
-  type ImageForwardEventDetail,
   type ImageToVideoEventDetail,
 } from "@/lib/chat/image-actions"
 import {
@@ -209,8 +225,8 @@ import {
   shouldDetachAgentTaskRecovery,
 } from "@/lib/api"
 import { serializeBranchedMessageMetadata } from "@/lib/chat/branch-metadata"
-import { authenticatedFetch } from "@/lib/authenticated-fetch"
-import { clampDeepSeekModel } from "@/lib/sse-client"
+import { authenticatedFetch, authSessionSignal, captureAuthSession, isAuthSessionCurrent } from "@/lib/authenticated-fetch"
+import { planCommand, researchQueryIssue } from "@/lib/chat/composer-command"
 import { shouldRecoverImageGenerationViaPolling } from "@/lib/image-generation-recovery"
 import { track } from "@/lib/analytics"
 import { aiService, buildProfessionalCapabilityPrompt, classifyIntentFastPath, extractRequestedVideoAspectRatio, extractRequestedVideoAudio, extractRequestedVideoDurationSeconds, extractRequestedVideoResolution, isComputerRequestPrompt, isImageAnalysisPrompt, isImageOnlyAttachmentTurn, PROFESSIONAL_CAPABILITY_CONTRACTS, shouldQueueAttachmentAgentTask, shouldAutoActivateVideoGeneration, shouldRouteTextPromptThroughAgenticRuntime, shouldRouteThroughAgenticRuntime, shouldRouteWorkModePromptThroughAgentTask, type ChatIntent } from "@/lib/ai-service"
@@ -273,29 +289,28 @@ const VoiceStudioModal = dynamic(
   () => import("./voice/voice-studio-modal"),
   { ssr: false, loading: () => null },
 )
-import { agenticSearchService, type AgenticEvent, type AgenticSource } from "@/lib/agentic-search-service"
-import { isAcademicResearchPrompt, shouldUseDedicatedAcademicSearch } from "@/lib/academic-search-intent"
-import {
-  RESEARCH_FOLLOW_UP_EVENT,
-  buildScientificPapersMessage,
-  ensureResearchCommandChat,
-  type ResearchResultSource,
-} from "@/lib/research-results"
-import {
-  RESEARCH_ARTIFACT_EVENT,
-  buildResearchArtifactPrompt,
-  type ResearchArtifactRequest,
-} from "@/lib/research-artifacts"
-import ResearchResultsWorkbench from "@/components/research/ResearchResultsWorkbench"
+import { useAcademicSearch } from "@/lib/chat/use-academic-search"
+import type { ResearchBadge, ResearchDetail } from "@/lib/chat/academic-history"
+import { ResearchProgress } from "@/components/chat/research-progress"
+import { shouldUseDedicatedAcademicSearch } from "@/lib/academic-search-intent"
+import type { ResearchResultSource } from "@/lib/research-results"
+import { researchArtifactLabel, researchArtifactIssue, type ResearchArtifactRequest } from "@/lib/research-artifacts"
+import { ResearchActions } from "@/lib/chat/research-actions"
+import { withTaskOutcome } from "@/lib/agent-task-outcome"
+import { TaskRetryContext, type TaskRetryHost, type FollowTask } from "@/components/task-retry-controls"
 import { agentTaskService, normalizeAgentTaskErrorMessage, reduceEvent, initialAgentState, type AgentTaskState } from "@/lib/agent-task-service"
-import { findRecoveredAgentAssistantIndex } from "@/lib/agent-task-message-recovery"
+import { abortAttachedTask, findRecoveredAgentAssistantIndex } from "@/lib/agent-task-message-recovery"
 import { pickLastArtifactId } from "@/lib/document-chat-request"
 import { parseDocumentJobPointer, DocumentSandboxClientError, collectDocumentEditReferences, documentEditReference, snapshotDocumentEditTargets } from "@/lib/document-sandbox-client"
+import { isQuoteTurn } from "@/lib/agentes-coding/quote-message"
+import { readingPromptLinks } from "@/lib/chat/citation-review"
+import { documentPromptLinks, documentRevision, type RevisionDispatch } from "@/lib/document-revisions"
+import { isActiveCatalogSelection } from "@/lib/chat/catalog-model"
 import { historyDocumentAttachments, resolveDocumentSandboxAdmission } from "@/lib/document-sandbox-routing"
 import { useDocumentEditorChat } from "@/lib/use-document-editor-chat"
 import { resolveUpdatedWordPreviewTarget } from "@/lib/word-preview-transition"
 import { devLog } from "@/lib/dev-log"
-import { normalizeChatInput, shouldWarnUser } from "@/lib/chat-input-normalize"
+import { MAX_CHAT_INPUT_CHARS, normalizeChatInput, shouldWarnUser } from "@/lib/chat-input-normalize"
 import {
   agentsHomeHref,
   conversationIdFromLocation,
@@ -353,7 +368,13 @@ const CoworkPanel = dynamic(
   () => import("@/components/chat/cowork-panel"),
   { ssr: false, loading: () => <div className="h-full border-l border-border/40 bg-background" /> },
 )
-const ChatCodingPanel = dynamic(() => import("@/components/chat/chat-coding-panel"), { ssr: false });
+const SearchActivityPanel = dynamic(() => import("@/components/chat/search-activity-panel"), { ssr: false, loading: SidePanelLoading })
+const DocumentStudio = dynamic(() => import("@/components/chat/document-studio"), { ssr: false })
+const WorkspaceBrowser = dynamic(() => import("@/components/chat/workspace-browser"), { ssr: false })
+const ChatCodingPanel = dynamic(() => import("@/components/chat/chat-coding-panel"), {
+  ssr: false,
+  loading: () => <ChatToolPanelLoading label="Abriendo el editor de código…" />,
+});
 const ChatAgentComputerPanel = dynamic(
   () => import("@/components/chat/chat-agent-computer-panel"),
   { ssr: false, loading: () => <div className="h-full border-l border-border/40 bg-background" data-testid="chat-agent-computer-loading" /> },
@@ -395,10 +416,14 @@ import { dedupeFiles } from "@/lib/attachments/file-hash"
 import { getAttachmentRelativePath, prepareFolderSelection } from "@/lib/attachments/folder-selection"
 import { extractAudioMeta, extractVideoMeta, scheduleMediaMetadata } from "@/lib/attachments/media-meta"
 import { defaultAttachmentRegistry } from "@/lib/attachments/registry"
-import { useChatDraft } from "@/hooks/use-chat-draft"
-import { COMPOSER_PREFILL_EVENT, consumeComposerPrefill, requestNavigation } from "@/lib/chat/chat-actions"
+import { recoverLegacyProjectDraft, useChatDraft } from "@/hooks/use-chat-draft"
+import { requestNavigation } from "@/lib/chat/chat-actions"
+import { useComposerPrefill } from "@/hooks/use-composer-prefill"
 import { hasUserTurnForGoal } from "@/lib/chat/agent-task-turn"
 import { useMemoryStatus } from "@/lib/chat/use-memory-status"
+import { useSettings } from "@/lib/settings-context"
+import { buildReaderDraft, readSourceLines, READER_SELECTION_MAX } from "@/lib/chat/reader-sources"
+import { publicLink } from "@/lib/chat/browser-reader"
 import { useVisualViewportCssVars } from "@/hooks/use-visual-viewport-css-vars"
 import { buildComposerUploadChunks, COMPOSER_UPLOAD_BATCH_LIMITS } from "@/lib/composer/upload-batching"
 import { DEFAULT_PARALLEL_UPLOADS, runUploadQueue, uploadConcurrencyFor } from "@/lib/composer/upload-scheduler"
@@ -420,10 +445,8 @@ import {
   getAudioMediaMeta,
   getFileProcessingStage,
   isAudioComposerFile,
-  isComposerFileProcessingPending,
+  composerFileHold,
   collectProcessingFileIds,
-  isComposerFileSendBlockedByFailure,
-  isComposerFileUploadPending,
   isVideoComposerFile,
   isMediaFollowupPrompt,
   isMediaUnderstandingTurn,
@@ -438,20 +461,20 @@ import { collectImageUploadFileIds } from "@/lib/chat/image-references"
 import { ChatAudioPlayer, ChatVideoPlayer } from "@/components/chat/media-preview-players"
 import {
   adoptUnboundComposerQueueItems,
-  appendPersistedComposerQueueItem,
-  composerQueueStorageKey,
+  isUnboundComposerQueueChatId,
+  type QueuedTurnChoices,
   createPersistedComposerQueueItem,
   createUnboundComposerQueueChatId,
-  isUnboundComposerQueueChatId,
-  pausePersistedComposerQueueItem,
-  readPersistedComposerQueue,
-  removePersistedComposerQueueItem,
-  writePersistedComposerQueue,
   projectQueuedComposerMessages,
   isComposerQueueChatPaused,
+  editableQueueIndex,
   type QueuedComposerMessage,
   type PersistedComposerQueueItem,
 } from "@/lib/chat/composer-queue"
+import { QueueConfirmation } from "@/components/chat/queue-confirmation"
+import { installQueueDelivery, type Delivery } from "@/lib/chat/queue-confirmation"
+import type { SaveQueuedLaunch } from "@/lib/chat/queued-launch"
+import { openComposerQueueSession, type ComposerQueueSession } from "@/lib/chat/composer-queue-session"
 import { extractChatDecisionRequestFromMessages } from "@/lib/chat-work-status"
 import { ChatDecisionPanel } from "@/components/chat/decision-panel"
 import {
@@ -496,7 +519,10 @@ import {
   type VoiceLanguage,
   type VoiceModel,
 } from "@/lib/chat/media-composer-config"
+import { composerBlocksTools, composerDisablesAgentic, composerRevision, readComposerPermission, sameComposerRevision, supportsBackgroundTask } from "@/lib/chat/composer-session"
 import { detectComposerAutoMode, type ComposerAutoMode } from "@/lib/chat/composer-auto-mode"
+import { currentPageFind, declinesWebSearch } from "@/backend/src/services/computer/web-search-directive"
+import type { FindInReader } from "@/components/chat/workspace-browser"
 import {
   MEDIA_MENU_DOT_CLASS,
   MEDIA_MENU_ICON_GLYPH_CLASS,
@@ -592,7 +618,7 @@ const normalizeRecoveredAgentTaskState = (value: unknown, taskId?: string | null
     : null
   const normalizedTaskId = taskId || parsed.meta?.taskId || legacyTaskId
   const normalizedStatus = String(parsed.status || "").toLowerCase()
-  return {
+  return withTaskOutcome({
     ...initialAgentState,
     ...parsed,
     meta: normalizedTaskId
@@ -610,7 +636,7 @@ const normalizeRecoveredAgentTaskState = (value: unknown, taskId?: string | null
     evidenceRefs: Array.isArray(parsed.evidenceRefs) ? parsed.evidenceRefs : [],
     finalText: typeof parsed.finalText === "string" ? parsed.finalText : "",
     done: Boolean(parsed.done) || normalizedStatus === "completed",
-  }
+  })
 }
 
 const parseAgentTaskMessageState = (content: unknown): AgentTaskState | null => {
@@ -697,130 +723,6 @@ const shouldUseLatestImageForVideo = (prompt: string) =>
 const collectLatestGeneratedImageUrls = (messages: any[] = []) =>
   collectLatestVideoReferenceUrls(messages, (file: any) => resolveImageAttachmentUrl(file, process.env.NEXT_PUBLIC_IMAGE_URL))
 
-type SearchActivityStatus = "running" | "complete" | "error" | "aborted"
-type SearchActivityEntryStatus = "running" | "complete" | "warning" | "error"
-
-type SearchActivityEntry = {
-  id: string
-  title: string
-  body?: string
-  meta?: string
-  at: number
-  status: SearchActivityEntryStatus
-  sources?: AgenticSource[]
-}
-
-type SearchActivityState = {
-  messageId: string
-  query: string
-  target: number
-  batchSize: number
-  topK: number
-  providers: string[]
-  startedAt: number
-  updatedAt: number
-  status: SearchActivityStatus
-  totalCollected: number
-  dedupedCount?: number
-  selectedCount?: number
-  selectedSources?: AgenticSource[]
-  elapsedMs?: number
-  entries: SearchActivityEntry[]
-}
-
-// `ImageAspectRatioMark` was extracted to
-// `components/chat/ComposerInlineDisplays.tsx` to keep this file
-// scannable. It is imported at the top and used unchanged below.
-
-const SEARCH_ACTIVITY_MAX_ENTRIES = 140
-const ACADEMIC_DEFAULT_TOP_K = 10
-
-const SPANISH_SMALL_NUMBERS: Record<string, number> = {
-  un: 1,
-  uno: 1,
-  una: 1,
-  dos: 2,
-  tres: 3,
-  cuatro: 4,
-  cinco: 5,
-  seis: 6,
-  siete: 7,
-  ocho: 8,
-  nueve: 9,
-  diez: 10,
-  once: 11,
-  doce: 12,
-  trece: 13,
-  catorce: 14,
-  quince: 15,
-  veinte: 20,
-}
-
-function inferAcademicSearchCount(query: string) {
-  const normalized = (query || "")
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/\s+/g, " ")
-    .trim()
-
-  const numeric = normalized.match(/\b(?:dame|busca|encuentra|selecciona|incluye|necesito|quiero)?\s*(\d{1,3})\s+(?:articulos?|fuentes|referencias|papers?|estudios|documentos)\b/)
-    || normalized.match(/\b(?:articulos?|fuentes|referencias|papers?|estudios|documentos)\s+(\d{1,3})\b/)
-  if (numeric) {
-    const count = Number(numeric[1])
-    if (Number.isFinite(count)) return Math.min(Math.max(count, 1), 100)
-  }
-
-  const words = Object.keys(SPANISH_SMALL_NUMBERS).join("|")
-  const wordPattern = new RegExp(`\\b(${words})\\s+(?:articulos?|fuentes|referencias|papers?|estudios|documentos)\\b`, "i")
-  const wordMatch = normalized.match(wordPattern)
-  if (wordMatch) return SPANISH_SMALL_NUMBERS[wordMatch[1]] || ACADEMIC_DEFAULT_TOP_K
-
-  return ACADEMIC_DEFAULT_TOP_K
-}
-
-function targetForAcademicSearch(topK: number) {
-  // Keep the search rigorous without collecting 500 records for simple
-  // "dame 5 artículos" prompts. Larger requests still get a broad pool.
-  return Math.min(500, Math.max(50, topK * 20))
-}
-
-function escapeHtml(value: string) {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;")
-}
-
-function formatActivityDuration(ms: number) {
-  const total = Math.max(0, Math.floor(ms / 1000))
-  const minutes = Math.floor(total / 60)
-  const seconds = total % 60
-  return minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`
-}
-
-function sourceHref(source: AgenticSource) {
-  if (source.url) return source.url
-  if (source.doi) return `https://doi.org/${source.doi.replace(/^https?:\/\/doi\.org\//i, "")}`
-  if (source.pdfUrl) return source.pdfUrl
-  return null
-}
-
-function sourceMeta(source: AgenticSource) {
-  const venue = [
-    source.journal || source.source || null,
-    source.volume ? `${source.volume}${source.issue ? `(${source.issue})` : ""}` : null,
-    source.pages || null,
-  ].filter(Boolean).join(", ")
-  return [
-    source.year ? String(source.year) : null,
-    venue || null,
-    source.doi ? `DOI ${source.doi.replace(/^https?:\/\/doi\.org\//i, "")}` : null,
-  ].filter(Boolean).join(" · ")
-}
-
 type DetectedLink = {
   raw: string
   url: string
@@ -898,331 +800,6 @@ function ComposerInlineLinkHighlights({ value }: { value: string }) {
 }
 
 
-function buildSearchActivityEntry(evt: AgenticEvent, index: number, at: number): SearchActivityEntry | null {
-  switch (evt.type) {
-    case "start":
-      return {
-        id: `${evt.type}-${at}-${index}`,
-        title: "Preparando búsqueda profesional",
-        body: `Consulta: ${evt.query}`,
-        meta: `Objetivo ${evt.target} · lotes de ${evt.batchSize} · top ${evt.topK}` +
-          (evt.discipline && evt.discipline.id !== "general" ? ` · ${evt.discipline.label}` : "") +
-          ` · ${evt.providers.join(", ")}`,
-        at,
-        status: "running",
-      }
-    case "batch":
-      return {
-        id: `${evt.type}-${evt.batchN}-${at}`,
-        title: `${evt.provider} · lote ${evt.batchN}`,
-        body: `${evt.unique} fuentes nuevas, ${evt.received} recibidas, ${evt.duplicates} duplicadas.`,
-        meta: `${evt.totalCollected}/${evt.target} recopiladas`,
-        at,
-        status: "running",
-        sources: evt.sources.slice(0, 3),
-      }
-    case "batch_error":
-      return {
-        id: `${evt.type}-${evt.batchN}-${at}`,
-        title: `${evt.provider} tuvo un error parcial`,
-        body: evt.error,
-        meta: `${evt.totalCollected} fuentes conservadas`,
-        at,
-        status: "warning",
-      }
-    case "provider_done":
-      return {
-        id: `${evt.type}-${evt.provider}-${at}`,
-        title: `${evt.provider} completado`,
-        body: `${evt.contributed} fuentes aportadas.`,
-        meta: `${evt.reason}` + (typeof evt.durationMs === "number" ? ` · ${formatActivityDuration(evt.durationMs)}` : ""),
-        at,
-        status: "complete",
-      }
-    case "collection_done":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Recopilación completada",
-        body: `${evt.totalCollected} fuentes encontradas, ${evt.deduped} únicas.`,
-        meta: `${evt.requestedCalls} llamadas · ${evt.stopReason || "completo"} · ${formatActivityDuration(evt.elapsedMs)}`,
-        at,
-        status: "complete",
-      }
-    case "ranking_start":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Seleccionando fuentes de mayor calidad",
-        body: evt.message,
-        meta: `${evt.pool} candidatas · top ${evt.topK}`,
-        at,
-        status: "running",
-      }
-    case "rerank_error":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Reranking parcial",
-        body: evt.error,
-        meta: "Se continúa con orden heurístico.",
-        at,
-        status: "warning",
-      }
-    case "validation_start":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Comprobando identificadores DOI",
-        body: evt.message,
-        meta: `${evt.candidates} DOI candidatos`,
-        at,
-        status: "running",
-      }
-    case "validation_done":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Comprobación DOI completada",
-        body: `${evt.resolved} resueltos, ${evt.notFound} no localizados.`,
-        meta: `${evt.unavailable} no disponibles`,
-        at,
-        status: evt.notFound > 0 ? "warning" : "complete",
-      }
-    case "validation_error":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Comprobación DOI parcial",
-        body: evt.error,
-        meta: "La búsqueda conserva los resultados y evita afirmar resolución.",
-        at,
-        status: "warning",
-      }
-    case "systematic_review":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Cribado sistemático completado",
-        body: `${evt.prisma.screening.recordsScreened} registros cribados; ${evt.prisma.screening.recordsExcluded} excluidos y ${evt.prisma.screening.recordsUncertain} en duda.`,
-        meta: `${evt.protocol.framework?.toUpperCase() || "Protocolo"} · certeza preliminar ${evt.certainty.level}`,
-        at,
-        status: "complete",
-      }
-    case "selected":
-      return {
-        id: `${evt.type}-${at}`,
-        title: `Top ${evt.topK} seleccionado`,
-        body: evt.rerankerWasUsed ? "Selección refinada con reranker." : "Selección heurística por relevancia y metadatos.",
-        meta: `${evt.sources.length} fuentes listas para síntesis`,
-        at,
-        status: "complete",
-        sources: evt.sources.slice(0, 5),
-      }
-    case "summary":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Redactando síntesis final",
-        body: "El informe ya está entrando al mensaje del chat.",
-        at,
-        status: "running",
-      }
-    case "done":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Búsqueda lista",
-        body: `${evt.stats.selectedCount} fuentes seleccionadas de ${evt.stats.dedupedCount} únicas.`,
-        meta: evt.stats.elapsedMs ? formatActivityDuration(evt.stats.elapsedMs) : undefined,
-        at,
-        status: "complete",
-      }
-    case "saved":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Resultado guardado en el chat",
-        body: "La respuesta final quedó persistida.",
-        at,
-        status: "complete",
-      }
-    case "persist_error":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "No se pudo persistir el resultado",
-        body: evt.error,
-        at,
-        status: "warning",
-      }
-    case "aborted":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Búsqueda detenida",
-        body: evt.reason,
-        meta: evt.provider ? `${evt.provider}${evt.round ? ` · ronda ${evt.round}` : ""}` : undefined,
-        at,
-        status: "warning",
-      }
-    case "error":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Error en la búsqueda",
-        body: evt.message,
-        at,
-        status: "error",
-      }
-    default:
-      return null
-  }
-}
-
-function applySearchActivityEvent(activity: SearchActivityState, evt: AgenticEvent): SearchActivityState {
-  const at = Date.now()
-  const entry = buildSearchActivityEntry(evt, activity.entries.length, at)
-  const entries = entry
-    ? [...activity.entries, entry].slice(-SEARCH_ACTIVITY_MAX_ENTRIES)
-    : activity.entries
-  const next: SearchActivityState = { ...activity, updatedAt: at, entries }
-
-  switch (evt.type) {
-    case "start":
-      next.query = evt.query
-      next.target = evt.target
-      next.batchSize = evt.batchSize
-      next.topK = evt.topK
-      next.providers = evt.providers
-      next.status = "running"
-      break
-    case "batch":
-      next.totalCollected = evt.totalCollected
-      next.target = evt.target
-      next.status = "running"
-      break
-    case "collection_done":
-      next.totalCollected = evt.totalCollected
-      next.dedupedCount = evt.deduped
-      next.elapsedMs = evt.elapsedMs
-      break
-    case "ranking_start":
-      next.topK = evt.topK
-      break
-    case "selected":
-      next.selectedCount = evt.sources.length
-      next.selectedSources = evt.sources
-      break
-    case "done":
-      next.status = "complete"
-      next.totalCollected = evt.stats.totalCollected
-      next.dedupedCount = evt.stats.dedupedCount
-      next.selectedCount = evt.stats.selectedCount
-      next.elapsedMs = evt.stats.elapsedMs
-      break
-    case "aborted":
-      next.status = "aborted"
-      break
-    case "error":
-      next.status = "error"
-      break
-    default:
-      break
-  }
-
-  return next
-}
-
-function SearchActivityPanel({ activity, onClose, onSave }: { activity: SearchActivityState; onClose: () => void; onSave: (activity: SearchActivityState, sources?: ResearchResultSource[]) => Promise<void> }) {
-  const [view, setView] = React.useState<"process" | "results">(
-    activity.status === "complete" && activity.selectedSources?.length ? "results" : "process",
-  )
-  const elapsed = activity.elapsedMs ?? activity.updatedAt - activity.startedAt
-  const statusLabel = activity.status === "complete"
-    ? "Completado"
-    : activity.status === "aborted"
-      ? "Detenido"
-      : activity.status === "error"
-        ? "Error"
-        : "En curso"
-
-  return (
-    <div className="flex h-full flex-col bg-background">
-      <div className="flex items-center justify-between border-b border-border/50 px-5 py-4">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <h2 className="text-base font-semibold">Actividad</h2>
-            <span className="text-sm text-muted-foreground">· {formatActivityDuration(elapsed)}</span>
-          </div>
-          <p className="mt-1 truncate text-xs text-muted-foreground">{statusLabel} · {activity.totalCollected}/{activity.target} fuentes</p>
-        </div>
-        <Button variant="ghost" size="icon" className="h-8 w-8 rounded-full" onClick={onClose} aria-label="Cerrar actividad">
-          <X className="h-4 w-4" />
-        </Button>
-      </div>
-
-      <div className="border-b border-border/40 px-5 py-3">
-        <div className="rounded-2xl border border-border/50 bg-muted/25 p-3">
-          <div className="text-[11px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">Consulta</div>
-          <p className="mt-1 line-clamp-3 text-sm leading-6 text-foreground">{activity.query}</p>
-          <div className="mt-3 flex flex-wrap gap-2 text-[11px] text-muted-foreground">
-            <span className="rounded-full bg-background px-2 py-1">Top {activity.topK}</span>
-            <span className="rounded-full bg-background px-2 py-1">Lotes {activity.batchSize}</span>
-            <span className="rounded-full bg-background px-2 py-1">{activity.providers.length || 0} proveedores</span>
-          </div>
-        </div>
-      </div>
-
-      <div className="flex gap-1 border-b border-border/40 px-5 py-2" role="tablist" aria-label="Vista de investigación">
-        <Button type="button" variant={view === "process" ? "secondary" : "ghost"} size="sm" role="tab" aria-selected={view === "process"} onClick={() => setView("process")}>Proceso</Button>
-        <Button type="button" variant={view === "results" ? "secondary" : "ghost"} size="sm" role="tab" aria-selected={view === "results"} disabled={!activity.selectedSources?.length} onClick={() => setView("results")}>Resultados{activity.selectedSources?.length ? ` (${activity.selectedSources.length})` : ""}</Button>
-      </div>
-
-      {view === "results" && activity.selectedSources?.length ? (
-        <ScrollArea className="flex-1">
-          <ResearchResultsWorkbench
-            compact
-            query={activity.query}
-            sources={activity.selectedSources}
-            onSave={(sources) => onSave(activity, sources)}
-          />
-        </ScrollArea>
-      ) : (
-        <ScrollArea className="flex-1"><div className="px-5 py-5">
-          <div className="mb-3 text-sm font-medium text-muted-foreground">Proceso</div>
-          <div className="space-y-5">
-            {activity.entries.map((entry, entryIndex) => (
-              <div key={entry.id} className="relative pl-6">
-                <span className={cn(
-                  "absolute left-0 top-1.5 h-2.5 w-2.5 rounded-full ring-4 ring-background",
-                  // Monochrome: status reads from fill/shape, color only for errors.
-                  entry.status === "complete" && "bg-foreground",
-                  entry.status === "running" && "bg-foreground/40 motion-safe:animate-pulse",
-                  entry.status === "warning" && "border-2 border-foreground bg-background",
-                  entry.status === "error" && "bg-destructive",
-                )} />
-                {entryIndex < activity.entries.length - 1 && (
-                  <span className="absolute left-[4px] top-5 h-[calc(100%+0.75rem)] w-px bg-border/60" />
-                )}
-                <div className="text-sm font-medium leading-5 text-foreground">{entry.title}</div>
-                {entry.body && <div className="mt-1 text-sm leading-6 text-muted-foreground">{entry.body}</div>}
-                {entry.meta && <div className="mt-1 text-xs text-muted-foreground/80">{entry.meta}</div>}
-                {entry.sources && entry.sources.length > 0 && (
-                  <div className="mt-2 space-y-1.5">
-                    {entry.sources.map((source, index) => {
-                      const href = sourceHref(source)
-                      return (
-                        <div key={`${entry.id}-source-${index}`} className="rounded-lg border border-border/40 bg-muted/20 px-2.5 py-2">
-                          {href ? (
-                            <a href={href} target="_blank" rel="noreferrer" className="line-clamp-2 text-xs font-medium text-sky-700 hover:underline dark:text-sky-300">
-                              {source.title || href}
-                            </a>
-                          ) : (
-                            <div className="line-clamp-2 text-xs font-medium">{source.title || "Fuente sin título"}</div>
-                          )}
-                          <div className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">{sourceMeta(source)}</div>
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        </div></ScrollArea>
-      )}
-    </div>
-  )
-}
-
 // Selected Text Display Component
 // `SelectedTextDisplay` was extracted to
 // `components/chat/ComposerInlineDisplays.tsx` and is imported above.
@@ -1266,6 +843,8 @@ const ActionsDropdown = ({
   setAudioTab,
   composerSkills,
   handleAndUploadFiles,
+  uploadVisit,
+  openStudio,
   isUploading,
   isWebSearching,
   isLoading,
@@ -1287,7 +866,9 @@ const ActionsDropdown = ({
 
 }: any) => {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const tStudio = useTranslations("studio")
   const folderInputRef = React.useRef<HTMLInputElement | null>(null);
+  const pendingPick = React.useRef<{ current: () => boolean } | null>(null)
   const [isOpen, setIsOpen] = React.useState(false);
   const [appsOpen, setAppsOpen] = React.useState(false);
   const [mobileAppsOpen, setMobileAppsOpen] = React.useState(false);
@@ -1298,10 +879,15 @@ const ActionsDropdown = ({
 
   const handleFileUpload = (event?: Event | React.SyntheticEvent) => {
     event?.preventDefault?.();
+    pendingPick.current = uploadVisit.capture() ?? null
+    if (!pendingPick.current) return
     fileInputRef.current?.click();
   };
 
   const handleFilesSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const opened = pendingPick.current
+    pendingPick.current = null
+    if (opened && !opened.current()) { e.target.value = ""; return }
     if (e.target.files) {
       // Per-batch funnel event (not per-file) — captures the user's
       // intent to attach with non-PII shape (count + total bytes).
@@ -1322,10 +908,15 @@ const ActionsDropdown = ({
 
   const handleFolderUpload = (event?: Event | React.SyntheticEvent) => {
     event?.preventDefault?.();
+    pendingPick.current = uploadVisit.capture() ?? null
+    if (!pendingPick.current) return
     folderInputRef.current?.click();
   };
 
   const handleFolderSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const opened = pendingPick.current
+    pendingPick.current = null
+    if (opened && !opened.current()) { e.target.value = ""; return }
     const selection = prepareFolderSelection(Array.from(e.target.files || []));
     e.target.value = '';
     if (selection.skipped > 0) {
@@ -1472,7 +1063,9 @@ const ActionsDropdown = ({
 
   // «Memoria activa» (light-blue check) once the user has something in
   // Ajustes → Memoria; fetched lazily the first time the menu opens.
-  const memoryStatus = useMemoryStatus(isOpen);
+  const { user: memoryOwner } = useAuth();
+  const { automaticMemory, settings: memorySettings } = useSettings();
+  const memoryStatus = useMemoryStatus(isOpen, memoryOwner?.id ?? null);
 
   const connectorItems = [
     {
@@ -1483,7 +1076,7 @@ const ActionsDropdown = ({
       disabled: isProcessingGmail,
       dotClassName: "bg-red-500",
       iconClassName: "bg-red-100 dark:bg-red-900/20",
-      icon: <img src="/icons/google.png" alt="" aria-hidden="true" className="h-4 w-4" />,
+      icon: <NextImage unoptimized width={16} height={16} src="/icons/google.png" alt="" aria-hidden="true" className="h-4 w-4" />,
       onClick: handleGmailToggle,
     },
     {
@@ -1494,7 +1087,7 @@ const ActionsDropdown = ({
       disabled: isProcessingGoogleServices,
       dotClassName: "bg-blue-500",
       iconClassName: "bg-blue-100 dark:bg-blue-900/20",
-      icon: <img src="/icons/google-calendar.png" alt="" aria-hidden="true" className="h-4 w-4" />,
+      icon: <NextImage unoptimized width={16} height={16} src="/icons/google-calendar.png" alt="" aria-hidden="true" className="h-4 w-4" />,
       onClick: handleGoogleCalendarToggle,
     },
     {
@@ -1505,7 +1098,7 @@ const ActionsDropdown = ({
       disabled: isProcessingGoogleServices,
       dotClassName: "bg-green-500",
       iconClassName: "bg-green-100 dark:bg-green-900/20",
-      icon: <img src="/icons/google-drive.png" alt="" aria-hidden="true" className="h-4 w-4" />,
+      icon: <NextImage unoptimized width={16} height={16} src="/icons/google-drive.png" alt="" aria-hidden="true" className="h-4 w-4" />,
       onClick: handleGoogleDriveToggle,
     },
     {
@@ -1516,7 +1109,7 @@ const ActionsDropdown = ({
       disabled: isProcessingSpotify,
       dotClassName: "bg-green-500",
       iconClassName: "bg-green-100 dark:bg-green-900/20",
-      icon: <img src="/icons/spotify.png" alt="" aria-hidden="true" className="h-4 w-4" />,
+      icon: <NextImage unoptimized width={16} height={16} src="/icons/spotify.png" alt="" aria-hidden="true" className="h-4 w-4" />,
       onClick: handleSpotifyToggle,
     },
     {
@@ -1706,6 +1299,17 @@ const ActionsDropdown = ({
           />
           {/* Agent Skills follow the document and folder upload actions. */}
           {composerSkills ? <SkillsMenu skills={composerSkills} /> : null}
+          <DropdownMenuItem className="liquid-menu-item" data-testid="composer-documents" onSelect={() => openStudio("new")}>
+            <div className="flex w-full items-center gap-3">
+              <div className="liquid-icon flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-blue-100 dark:bg-blue-900/20">
+                <FileText className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="liquid-label text-sm font-medium">{tStudio("title")}</div>
+                <div className="truncate text-xs text-muted-foreground">{tStudio("menuHint")}</div>
+              </div>
+            </div>
+          </DropdownMenuItem>
           {/* Web Search */}
           <DropdownMenuItem
             className="liquid-menu-item"
@@ -1913,10 +1517,10 @@ const ActionsDropdown = ({
               <div className="min-w-0 flex-1">
                 <div className="liquid-label font-medium text-sm">Memoria</div>
                 <div className="truncate text-xs text-muted-foreground">
-                  {memoryStatus.active ? `Activa · ${memoryStatus.count} ${memoryStatus.count === 1 ? "recuerdo" : "recuerdos"}` : "Lo que Sira recuerda de ti"}
+                  {memorySettings.capabilities?.memories === false ? "Desactivada" : !automaticMemory || memoryStatus.unavailable ? "Estado no disponible" : memoryStatus.active ? `Activa · ${memoryStatus.count} ${memoryStatus.count === 1 ? "recuerdo" : "recuerdos"}` : "Lo que Sira recuerda de ti"}
                 </div>
               </div>
-              {memoryStatus.active && (
+              {automaticMemory && memoryStatus.active && (
                 <span className="sira-status-pill--celeste shrink-0" data-testid="composer-memory-active" aria-label="Memoria activa">
                   <Check className="h-3 w-3" strokeWidth={2.75} aria-hidden="true" />
                   Activa
@@ -1940,19 +1544,13 @@ const getFileIcon = (file: any) => {
   const isImage = file.type?.startsWith('image/');
 
   if (isImage && file.url) {
-    const baseUrl = process.env.NEXT_PUBLIC_IMAGE_URL || "";
-    const imageUrl = baseUrl + file.url;
-
-    return (
-      <img
-        src={imageUrl}
-        alt={file.name}
-        className="h-full w-full object-cover" // Yeh classes <img> ko apne parent container mein fit karengi
-      />
-    );
+    const imageUrl = resolveImageAttachmentUrl(file, process.env.NEXT_PUBLIC_IMAGE_URL)
+    if (imageUrl) return (
+      <NextImage unoptimized width={32} height={32} src={imageUrl}
+        alt={file.name || ""} className="h-full w-full object-cover" />
+    )
   }
 
-  // Non-image files ke liye, purana logic use karein (wrapped icon)
   const extension = file.name?.split('.').pop()?.toLowerCase();
 
   switch (extension) {
@@ -2070,6 +1668,9 @@ const ActiveOptionsDisplay = React.memo(function ActiveOptionsDisplay({
   onFileProcessingStatusChange,
   moveFile,
 }: ActiveOptionsDisplayProps) {
+  const tStudio = useTranslations("studio")
+  const tUploads = useTranslations("composer")
+  const previewedUpload = React.useRef<string | null>(null)
   // Screen-reader announcement for keyboard reordering (aria-live).
   const [reorderAnnouncement, setReorderAnnouncement] = React.useState("");
   // Inline expanded preview for "PEGADO" text-snippet chips.
@@ -2140,7 +1741,15 @@ const ActiveOptionsDisplay = React.memo(function ActiveOptionsDisplay({
           const progress = isUploading
             ? Math.max(0, Math.min(100, rawProgress ?? 0))
             : (rawProgress || 0);
+          const uploadPhaseLabel = !isUploading ? undefined
+            : file.uploadPhase === "preparing" ? tUploads("uploadPreparing", { percent: file.preparedPercent })
+            : file.uploadPhase === "checking" ? tUploads("uploadVerifying")
+            : file.uploadPhase === "reconnecting" ? tUploads("uploadReconnecting")
+            : file.uploadPhase === "completing" ? tUploads("uploadCompleting")
+            : undefined
           const isFailed = file.status === 'failed';
+          const reviewLabel = file.needsCopyConfirmation ? tUploads("uploadCopyReview") : undefined
+          const retryLabel = reviewLabel || (file.uploadCheck ? "Comprobar subida" : "Reintentar subida");
           const longPasteMeta = getLongPasteMetadata(file);
           const imageSizeClass = uploadedFiles.length > 1 ? 'h-[4.5rem] w-[4.5rem]' : 'h-20 w-20';
           const attachment = viewerSiblings[index];
@@ -2148,8 +1757,18 @@ const ActiveOptionsDisplay = React.memo(function ActiveOptionsDisplay({
             && !isUploading
             && canOpenComposerPreview({ id: resolveUploadFileId(file), status: file.status })
             && attachmentHasPreviewSource(attachment);
+          const uploadId = resolveUploadFileId(file)
+          const readyToast = "upload-ready-" + uploadId
+          const announceReady = () => {
+            if (!uploadId || previewedUpload.current === uploadId) return
+            toast.success(tStudio("readyNotice", { name: file.name || file.originalName || tStudio("untitled") }), { id: readyToast })
+          }
           const openPreview = () => {
             if (!canPreview || !attachment) return;
+            if (uploadId) {
+              previewedUpload.current = uploadId
+              toast.dismiss(readyToast)
+            }
             if (onPreviewAttachment) {
               onPreviewAttachment(attachment, viewerSiblings, index);
             } else {
@@ -2205,7 +1824,7 @@ const ActiveOptionsDisplay = React.memo(function ActiveOptionsDisplay({
               title={isFailed
                 ? `Subida fallida: ${file.uploadError || 'error'}`
                 : isUploading
-                  ? 'Subiendo…'
+                  ? uploadPhaseLabel || 'Subiendo…'
                   : canPreview
                     ? (thumbProgress.busy && thumbProgress.label ? `Ver documento · ${thumbProgress.label}` : 'Ver documento')
                     : (thumbProgress.label || 'Preparando documento')}
@@ -2231,22 +1850,17 @@ const ActiveOptionsDisplay = React.memo(function ActiveOptionsDisplay({
                 <>
                   <div className="h-full w-full rounded-md overflow-hidden bg-gray-100 dark:bg-muted/40 flex items-center justify-center relative">
                     {file.preview ? (
-                      <img src={file.preview} alt={file.name} className="h-full w-full object-cover" />
-                    ) : file.url ? (
-                      <img
-                        src={`${process.env.NEXT_PUBLIC_IMAGE_URL || ""}${file.url}`}
-                        alt={file.name}
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      getFileIcon(file)
-                    )}
+                      <NextImage unoptimized width={80} height={80} src={file.preview} alt={file.name || ""}
+                        className="h-full w-full object-cover" />
+                    ) : getFileIcon(file)}
 
                     {isUploading && (
                       <div className="absolute inset-0 bg-black/50 flex items-center justify-center">
                         <div className="text-center">
                           <ThinkingIndicator size="md" className="text-white mx-auto mb-1" />
-                          <span className="text-white text-xs font-medium">{Math.round(progress)}%</span>
+                          <span className="block max-w-16 text-white text-[10px] font-medium leading-3" aria-live="polite">
+                            {uploadPhaseLabel || `${Math.round(progress)}%`}
+                          </span>
                         </div>
                       </div>
                     )}
@@ -2259,12 +1873,12 @@ const ActiveOptionsDisplay = React.memo(function ActiveOptionsDisplay({
                           size="sm"
                           className="h-7 w-7 p-0 rounded-full bg-white/95 hover:bg-white text-red-600"
                           onClick={(e) => { e.stopPropagation(); retryUpload(file); }}
-                          title="Reintentar subida"
-                          aria-label="Reintentar subida"
+                          disabled={Boolean(file.checkingUpload)} title={retryLabel}
+                          aria-label={retryLabel}
                         >
                           <RefreshCw className="h-3.5 w-3.5" />
                         </Button>
-                        <span className="text-[9.5px] text-white font-medium">Reintentar</span>
+                        <span className="text-[9.5px] text-white font-medium">{reviewLabel ? tUploads("uploadCopyShort") : file.uploadCheck ? "Comprobar" : "Reintentar"}</span>
                       </div>
                     )}
                   </div>
@@ -2284,7 +1898,7 @@ const ActiveOptionsDisplay = React.memo(function ActiveOptionsDisplay({
                 <>
                   <FileProcessingStatusSync
                     fileId={isUploading ? null : resolveUploadFileId(file)}
-                    onReady={() => toast.success(`Documento listo: ${file.name}`)}
+                    onReady={announceReady}
                     onStatusChange={(status) => onFileProcessingStatusChange?.(file, status)}
                   />
                   <ComposerDocumentRow
@@ -2292,11 +1906,14 @@ const ActiveOptionsDisplay = React.memo(function ActiveOptionsDisplay({
                     mimeType={file.type || file.mimeType}
                     details={[getAttachmentRelativePath(file), describeAttachmentKind(file).label, formatChipBytes(file.size)].filter(Boolean).join(" · ")}
                     uploading={isUploading}
-                    progress={thumbProgress}
+                    progress={uploadPhaseLabel ? { ...thumbProgress, label: uploadPhaseLabel } : thumbProgress}
                     canPreview={canPreview}
                     onOpen={openPreview}
                     onRemove={() => removeFile(index)}
                     onRetry={retryUpload ? () => retryUpload(file) : undefined}
+                    reviewLabel={reviewLabel}
+                    checkOnly={file.uploadCheck}
+                    checking={file.checkingUpload}
                     onKeyDown={(event) => {
                       if (event.key === "Delete" || event.key === "Backspace") {
                         event.preventDefault();
@@ -2470,7 +2087,7 @@ const ActiveOptionsDisplay = React.memo(function ActiveOptionsDisplay({
                           uploading={isUploading}
                           uploadProgress={progress}
                           fileId={file.id}
-                          onReady={() => toast.success(`Documento listo: ${file.name}`)}
+                          onReady={announceReady}
                           onStatusChange={(status) => onFileProcessingStatusChange?.(file, status)}
                         />
                       </div>
@@ -2488,8 +2105,8 @@ const ActiveOptionsDisplay = React.memo(function ActiveOptionsDisplay({
                         size="sm"
                         className="h-5 w-5 p-0 hover:bg-red-500/10 rounded-full text-red-600 dark:text-red-400"
                         onClick={(e) => { e.stopPropagation(); retryUpload(file); }}
-                        title="Reintentar subida"
-                        aria-label="Reintentar subida"
+                        disabled={Boolean(file.checkingUpload)} title={retryLabel}
+                        aria-label={retryLabel}
                       >
                         <RefreshCw className="h-3.5 w-3.5" />
                       </Button>
@@ -2510,12 +2127,13 @@ const ActiveOptionsDisplay = React.memo(function ActiveOptionsDisplay({
               {(isAudio || isVideo) && (
                 <div className="flex min-h-7 items-center justify-between gap-2 px-2 py-1 text-[11px] text-muted-foreground" data-testid="media-attachment-status" aria-live="polite">
                   <span className="min-w-0 truncate" title={isFailed ? (file.processingError || file.uploadError || "No se pudo transcribir") : undefined}>
-                    {isUploading ? (progress > 0 ? `Subiendo ${progress}%` : "En cola de subida")
-                      : isFailed ? (resolveUploadFileId(file) ? "No se pudo transcribir" : "Subida fallida")
+                    {isUploading ? (uploadPhaseLabel || (progress > 0 ? `Subiendo ${progress}%` : "En cola de subida"))
+                      : isFailed ? (file.uploadCheck || reviewLabel ? (file.checkingUpload ? "Comprobando…" : "Sin confirmar") :
+                        resolveUploadFileId(file) ? "No se pudo transcribir" : "Subida fallida")
                       : isActiveProcessingStage(getFileProcessingStage(file)) || file.status === "processing" ? (describeMediaTranscriptionProgress(file.processingProgress) || "Transcribiendo…")
                       : "Listo para analizar"}
                   </span>
-                  {isFailed && retryUpload && <button type="button" className="shrink-0 underline underline-offset-2" onClick={(e) => { e.stopPropagation(); retryUpload(file); }} aria-label={`Reintentar ${file.name}`}>Reintentar</button>}
+                  {isFailed && retryUpload && <button type="button" className="shrink-0 underline underline-offset-2" onClick={(e) => { e.stopPropagation(); retryUpload(file); }} disabled={Boolean(file.checkingUpload)} aria-label={`${reviewLabel || (file.uploadCheck ? "Comprobar subida de" : "Reintentar")} ${file.name}`}>{reviewLabel ? tUploads("uploadCopyShort") : file.uploadCheck ? "Comprobar" : "Reintentar"}</button>}
                 </div>
               )}
             </motion.div>
@@ -2746,10 +2364,10 @@ const ActiveToolsDisplay = ({
     </span>
   );
   const activeConnectors = [
-    isGmailActive && { id: 'gmail', label: 'Gmail', icon: <img src="/icons/google.png" alt="Gmail" className="h-4 w-4" /> },
-    isGoogleCalendarActive && { id: 'calendar', label: 'Calendar', icon: <img src="/icons/google-calendar.png" alt="Google Calendar" className="h-4 w-4" /> },
-    isGoogleDriveActive && { id: 'drive', label: 'Drive', icon: <img src="/icons/google-drive.png" alt="Google Drive" className="h-4 w-4" /> },
-    isSpotifyActive && { id: 'spotify', label: 'Spotify', icon: <img src="/icons/spotify.png" alt="Spotify" className="h-4 w-4" /> },
+    isGmailActive && { id: 'gmail', label: 'Gmail', icon: <NextImage unoptimized width={16} height={16} src="/icons/google.png" alt="Gmail" className="h-4 w-4" /> },
+    isGoogleCalendarActive && { id: 'calendar', label: 'Calendar', icon: <NextImage unoptimized width={16} height={16} src="/icons/google-calendar.png" alt="Google Calendar" className="h-4 w-4" /> },
+    isGoogleDriveActive && { id: 'drive', label: 'Drive', icon: <NextImage unoptimized width={16} height={16} src="/icons/google-drive.png" alt="Google Drive" className="h-4 w-4" /> },
+    isSpotifyActive && { id: 'spotify', label: 'Spotify', icon: <NextImage unoptimized width={16} height={16} src="/icons/spotify.png" alt="Spotify" className="h-4 w-4" /> },
     isWordConnectorActive && { id: 'word', label: 'Word', icon: <OfficeFileIcon kind="word" size={16} className="h-4 w-4" title="Word" /> },
     isExcelConnectorActive && { id: 'excel', label: 'Excel', icon: <OfficeFileIcon kind="excel" size={16} className="h-4 w-4" title="Excel" /> },
     isComputerUseActive && { id: `computer-use-${activeComputerUseMode}`, label: computerUseAppMeta[activeComputerUseMode].label, icon: activeComputerUseIcon },
@@ -4493,7 +4111,6 @@ const NavbarModelSelector = React.memo(function NavbarModelSelector({
     const customGptCreatorId = customGpt?.creatorId || customGpt?.creator?.id;
     const isCustomGptOwner = Boolean(user?.id && customGptCreatorId && customGptCreatorId === user.id);
     const customGptIconSrc = resolveGptIconImageUrl(customGptIcon, {
-      token: typeof window !== "undefined" ? window.localStorage.getItem("auth-token") : null,
       baseUrl: process.env.NEXT_PUBLIC_IMAGE_URL || process.env.NEXT_PUBLIC_API_URL,
     });
     const customGptTextIcon = String(customGptIcon || "").trim();
@@ -4504,8 +4121,7 @@ const NavbarModelSelector = React.memo(function NavbarModelSelector({
 
     const GptIcon = () => customGptIconSrc ? (
       <span className="grid h-8 w-8 shrink-0 place-items-center overflow-hidden rounded-full bg-background ring-1 ring-border/60 shadow-sm">
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img
+        <NextImage unoptimized width={32} height={32}
           src={customGptIconSrc}
           alt={`${customGptName} icon`}
           className="h-full w-full object-cover"
@@ -5150,17 +4766,20 @@ type ChatMessageListProps = {
   chatId: string | null
   messages: any[]
   pendingMessages: QueuedComposerMessage[]
+  researchCards: ReadonlyMap<string, ResearchBadge>
+  onOpenResearch: (id: string) => void
   isStreaming: boolean
   radixViewport: HTMLElement | null
   user: any
   onRegenerate: (messageId: string) => void | Promise<void>
   onBranch: (messageId: string) => void | Promise<void>
-  updateMessageInChat: (messageId: string, newContent: string, files?: any[]) => void
+  updateMessageInChat: (messageId: string, newContent: string, files?: any[]) => RevisionDispatch
   onToggleSplitView: (content: any) => void
   onDocumentPreview: (target: DocumentPreviewTarget) => void
   onAttachmentPreview: (attachment: AttachmentLike, siblings: AttachmentLike[], index: number) => void
   onImagePreview: (asset: WorkspaceImage) => void
   focusImageMessage?: { id: string; request: number } | null
+  onCreateDocument: (answer: AnswerSource) => void
   onOpenSources: (payload: { sources: any[]; activity: any; memory?: any[]; memoryMeta?: any; messageId?: string }) => void
 }
 
@@ -5172,6 +4791,8 @@ type ChatMessageListProps = {
 const ChatMessageList = React.memo(function ChatMessageList({
   chatId,
   messages: rawMessages,
+  researchCards,
+  onOpenResearch,
   pendingMessages,
   isStreaming,
   radixViewport,
@@ -5185,6 +4806,7 @@ const ChatMessageList = React.memo(function ChatMessageList({
   onImagePreview,
   focusImageMessage,
   onOpenSources,
+  onCreateDocument,
 }: ChatMessageListProps) {
   const cloudProgress = useMediaDeliveryProgress({ chatId, ownerId: user?.id ?? null, messages: rawMessages })
   const { stableMessages, streamingMessage } = React.useMemo(() => {
@@ -5192,14 +4814,15 @@ const ChatMessageList = React.memo(function ChatMessageList({
     // the second catches duplicates that become adjacent after hidden tool and
     // metadata messages are removed.
     const messages = dedupeMessages(rawMessages)
+    const visible = (message: any) => Boolean(message.academic) || shouldRenderChatMessage(message)
     const lastMessage = messages[messages.length - 1]
     const streamingCandidate = isStreaming && isAssistantMessage(lastMessage)
       ? lastMessage
       : null
     const stable = dedupeMessages(
       streamingCandidate
-        ? messages.slice(0, -1).filter((message) => shouldRenderChatMessage(message))
-        : messages.filter((message) => shouldRenderChatMessage(message))
+        ? messages.slice(0, -1).filter(visible)
+        : messages.filter(visible)
     )
     const streaming = streamingCandidate && shouldRenderChatMessage(streamingCandidate, true)
       ? streamingCandidate
@@ -5219,7 +4842,22 @@ const ChatMessageList = React.memo(function ChatMessageList({
     [stableMessages, streamingMessage, pendingMessages],
   )
   const liveMessageId = streamingMessage?.id ?? null
+  const readingPrompts = React.useMemo(() => readingPromptLinks(stableMessages, chatId), [stableMessages, chatId])
+  const reviewTargets = React.useMemo(() => documentPromptLinks(stableMessages, chatId), [stableMessages, chatId])
+  const [review, setReview] = React.useState<{ chatId: string; id: string } | null>(null)
+  const openReview = React.useCallback((id: string) => {
+    if (chatId) setReview({ chatId, id })
+  }, [chatId])
+  const clearReview = React.useCallback(() => setReview(null), [])
   const imageMessageScrollRef = React.useRef<import('react-virtuoso').VirtuosoHandle>(null)
+  // A long chat can have the question outside Virtuoso's mounted window.
+  // The user row takes focus and acknowledges the request once mounted.
+  React.useEffect(() => {
+    if (!review) return
+    const index = renderItems.findIndex(row => row.id === review.id && row.role === "USER")
+    if (review.chatId !== chatId || index < 0) return clearReview()
+    imageMessageScrollRef.current?.scrollToIndex({ index, align: 'center', behavior: 'auto' })
+  }, [chatId, clearReview, renderItems, review])
   // `renderItems` is a new array on every token flush, so the focus request
   // is handled once per `request`; otherwise it would re-center the old image
   // and steal focus from the composer on every streaming frame.
@@ -5246,6 +4884,7 @@ const ChatMessageList = React.memo(function ChatMessageList({
 
   const renderItem = (message: any) => {
     const live = message.id === liveMessageId
+    const research = researchCards.get(message.id)
     // Same element type at every keyed position: only the class and the
     // aria attributes toggle. No nested aria-live here: the parent
     // role="log" already announces additions (and is aria-busy while
@@ -5259,10 +4898,17 @@ const ChatMessageList = React.memo(function ChatMessageList({
         aria-label={live ? "Respuesta del asistente en progreso" : undefined}
       >
         <ErrorBoundary label={`message:${message.id}`}>
-          <MessageComponent
+          {research ? <ResearchProgress badge={research} onOpen={onOpenResearch} /> : message.academic?.warning && (
+            <p role="status" className="my-3 text-sm text-muted-foreground">{message.academic.warning}</p>
+          )}
+          {(!message.academic || message.content) && <MessageComponent
             message={message}
             user={user}
             onRegenerate={message.queued ? () => {} : onRegenerate}
+            reviewPromptId={reviewTargets.get(message.id)}
+            readingPrompt={readingPrompts.get(message.id)}
+            onReviewPrompt={reviewTargets.has(message.id) ? openReview : undefined}
+            onRevisionFocused={review && review.chatId === chatId && message.id === review.id ? clearReview : undefined}
             onBranch={live || message.queued ? undefined : onBranch}
             updateMessageInChat={message.queued ? () => {} : updateMessageInChat}
             readonlyQueued={message.queued === true}
@@ -5273,7 +4919,8 @@ const ChatMessageList = React.memo(function ChatMessageList({
             onAttachmentPreview={onAttachmentPreview}
             onImagePreview={onImagePreview}
             onOpenSources={live ? undefined : onOpenSources}
-          />
+            onCreateDocument={live || message.queued ? undefined : onCreateDocument}
+          />}
         </ErrorBoundary>
       </div>
     )
@@ -5306,7 +4953,11 @@ export default function ChatInterface() {
 
 function ChatInterfaceContent() {
   const tComposer = useTranslations("composer")
+  const tQuote = useTranslations("codingQuote")
+  const tReading = useTranslations("readerExcerpts")
+  const tSourceBrowser = useTranslations("reader")
   const tChat = useTranslations("chat")
+  const tDocument = useTranslations("studio")
   const { active: activeArtifact, close: closeArtifactPanel } = useArtifactPanel()
   const { user } = useAuth()
 
@@ -5328,6 +4979,7 @@ function ChatInterfaceContent() {
     uploadedFiles,
     selectChat,
     setUploadedFiles,
+    getUploadSignal,
     chatType, setChatType,
     availableModels, regenerateMessage,
     editAndRegenerate,
@@ -5339,6 +4991,16 @@ function ChatInterfaceContent() {
 
   const [input, setInput] = React.useState("")
   const currentChatId = currentChat?.id ?? null
+  const { choice: workspaceChoice, selectMode, bindChat } = useWorkspaceMode(user?.id || "", currentChatId)
+  const { data: sourcesPanelData, open: showSources, close: closeSources, dismiss: dismissSources,
+    bindChat: bindSourcesChat, visit: visitSource, returnToSources, citationSession, readSearch } = useSourcesPanel(user?.id || "", currentChat)
+  const [memoryOpen, setMemoryOpen] = React.useState(false)
+  const [studio, setStudio] = React.useState<"new" | "edit" | { scope: string; answer?: AnswerSource; source?: OriginalSource; prepared?: ReadingDraft } | null>(null)
+  const workspaceScope = JSON.stringify([user?.id, currentChatId])
+  React.useEffect(() => { setStudio(null) }, [workspaceScope])
+  const openAnswerDocument = React.useCallback((answer: AnswerSource) => {
+    setStudio({ answer, scope: workspaceScope })
+  }, [workspaceScope])
   const currentChatIdRef = React.useRef<string | null>(currentChatId)
   currentChatIdRef.current = currentChatId
   // Live refs so stable (identity-fixed) callbacks like `branchMessage` can
@@ -5358,7 +5020,7 @@ function ChatInterfaceContent() {
   const adoptUnboundQueueForChatRef = React.useRef<((previousChatId: string | null | undefined, nextChatId: string | null | undefined) => boolean) | null>(null)
   const createNewChat = React.useCallback<typeof createNewChatFromContext>(
     (type, content, files, options) => {
-      const currentId = currentChatIdRef.current
+      const currentId = options?.temporaryChatId ?? currentChatIdRef.current
       const sourceUnboundChatId = isUnboundComposerQueueChatId(currentId)
         ? (currentId ?? unboundComposerChatIdRef.current)
         : null
@@ -5400,36 +5062,18 @@ function ChatInterfaceContent() {
   // The Stop disc shows its existing spinner while the cancel request runs.
   const [cancellingDeliveryChatId, setCancellingDeliveryChatId] = React.useState<string | null>(null)
   const chatDecisionRequest = React.useMemo(
-    () => extractChatDecisionRequestFromMessages(currentChat?.messages),
-    [currentChat?.messages],
+    () => extractChatDecisionRequestFromMessages(currentChat?.messages, currentChat?.id),
+    [currentChat?.messages, currentChat?.id],
   )
   // Per-chat draft persistence. The composer's text is saved (debounced)
   // to localStorage scoped by chatId and restored when the user comes
   // back to the same conversation after a reload or accidental
   // navigation. See hooks/use-chat-draft.ts for the contract.
-  const chatDraft = useChatDraft(currentChat?.id, user?.id)
-  const lastRestoredDraftScopeRef = React.useRef<string | null>(null)
-  // «Convertir en habilidad» (title menu) opens a fresh chat with a brief
-  // for skill-creator: pick it up on the new chat, or live if we are
-  // already on one. The new-chat reset fires on the next tick, so the live
-  // path waits a beat before writing the composer.
-  const applyPrefillRef = React.useRef<(text: string) => void>(() => {})
-  applyPrefillRef.current = (text: string) => {
-    const value = String(text || "").trim()
-    if (!value) return
-    setInput(value)
-    chatDraft.save(value)
-  }
-  React.useEffect(() => {
-    if (!currentChat?.id) applyPrefillRef.current(consumeComposerPrefill() || "")
-    const onPrefill = (event: Event) => {
-      const text = (event as CustomEvent<{ text?: string }>).detail?.text || ""
-      consumeComposerPrefill()
-      window.setTimeout(() => applyPrefillRef.current(text), 80)
-    }
-    window.addEventListener(COMPOSER_PREFILL_EVENT, onPrefill)
-    return () => window.removeEventListener(COMPOSER_PREFILL_EVENT, onPrefill)
-  }, [currentChat?.id])
+  const tProject = useTranslations("projects")
+  const chatDraft = useChatDraft(currentChat?.id, user?.id, () => toast.warning(tProject("draftUnavailable")))
+  const { loadInitial: loadChatDraft } = chatDraft
+  const draftScope = JSON.stringify([user?.id, currentChatId])
+  const lastRestoredDraftScopeRef = React.useRef(draftScope)
   const [isRecording, setIsRecording] = React.useState(false)
   const [isDictationTranscribing, setIsDictationTranscribing] = React.useState(false)
   const inputRef = React.useRef("")
@@ -5442,30 +5086,18 @@ function ChatInterfaceContent() {
   const dictationWantListeningRef = React.useRef(false)
   const dictationNativeFallbackStartedRef = React.useRef(false)
   const dictationShouldTranscribeRecordingRef = React.useRef(false)
-  const [searchActivities, setSearchActivities] = React.useState<Record<string, SearchActivityState>>({})
-  const [activeSearchActivityId, setActiveSearchActivityId] = React.useState<string | null>(null)
+  const { cards: researchCards, active: activeSearchActivity, setActive: setActiveSearchActivityId, run: runAcademicSearch, busy: academicBusy } =
+    useAcademicSearch(String(user?.id || ""), currentChat, setCurrentChat)
 
-  // Project launcher prefill — when a user starts a chat from the
-  // project detail page, their typed draft is stashed under
-  // "project-prefill:<chatId>" in sessionStorage. We read it once the
-  // chat is loaded here and move it into the composer input so they
-  // don't lose their draft crossing the boundary between pages. We
-  // deliberately do NOT auto-send — the user might want to edit
-  // before firing off the prompt.
+  // Current project launches use the normal per-account draft. Only a
+  // matching legacy project chat can import a previous session handoff.
   React.useEffect(() => {
-    if (typeof window === "undefined") return
-    if (!currentChat?.id) return
-    const key = `project-prefill:${currentChat.id}`
-    try {
-      const draft = sessionStorage.getItem(key)
-      if (draft) {
-        setInput(prev => prev.trim() ? prev : draft)
-        sessionStorage.removeItem(key)
-      }
-    } catch {
-      /* private-mode / blocked storage — harmless */
-    }
-  }, [currentChat?.id])
+    if (!user?.id || !currentChat?.project?.id) return
+    const restored = recoverLegacyProjectDraft(user.id, currentChat, Boolean(inputRef.current || loadChatDraft()))
+    if (!restored) return
+    setInput(prev => prev || restored.text)
+    if (!restored.saved) toast.warning(tProject("draftUnavailable"))
+  }, [currentChat, user?.id, loadChatDraft, tProject])
 
   React.useEffect(() => {
     if (typeof window === "undefined") return
@@ -5497,63 +5129,35 @@ function ChatInterfaceContent() {
     }
   }, [])
 
-  // Restore a previously saved composer draft when entering a chat.
-  // Runs AFTER the project-prefill effect so an explicit project draft
-  // still wins. Each chat id is restored at most once per mount; further
-  // typing is captured by handleTextareaChange below.
-  // Leaving a real conversation swaps in the destination's own draft (or
-  // empty): the previous chat's text is already saved under its own key
-  // (useChatDraft snapshots the key on save), and carrying it over would
-  // save/send it in the wrong chat. New chat → created chat keeps today's
-  // carry-over, except an untouched `__new__` draft restored while the
-  // chat was still loading (reload of /agentes/<id>), which is replaced.
-  const restoredNewDraftRef = React.useRef<string | null>(null)
+  // Scope changes replace both the visible text and the send buffer before
+  // paint. Only bindCreatedChat can move a follow-up to a confirmed chat.
+  React.useLayoutEffect(() => {
+    if (lastRestoredDraftScopeRef.current === draftScope) return
+    lastRestoredDraftScopeRef.current = draftScope
+    const saved = loadChatDraft() ?? ""
+    inputRef.current = saved
+    setInput(saved)
+  }, [draftScope, loadChatDraft])
+
+  // A skill from the title menu belongs to the accepted brief, never
+  // to an unrelated draft already saved in the new chat.
+  const composerSkills = useComposerSkills(user?.id, currentChatId);
+  const { catalog: skillCatalog, select: selectSkill } = composerSkills;
+  const prefillOwner = currentChat && currentChat.userId !== user?.id ? null : user?.id
+  useComposerPrefill({
+    ownerId: prefillOwner, chatId: currentChatId, draft: chatDraft, inputRef, setInput,
+    onOccupied: () => toast.warning(tComposer("prefillOccupied")),
+    onCreateSkill: accepted => {
+      composerSkills.clear()
+      if (accepted) selectSkill(SKILL_CREATOR)
+    },
+  })
+
+  // On first mount an explicit project or demo prefill still wins.
   React.useEffect(() => {
-    if (typeof window === "undefined") return
-    const scope = currentChat?.id ?? "__new__"
-    const previousScope = lastRestoredDraftScopeRef.current
-    if (previousScope === scope) return
-    lastRestoredDraftScopeRef.current = scope
-    const saved = chatDraft.loadInitial()
-    const untouchedNewDraft = restoredNewDraftRef.current
-    restoredNewDraftRef.current = null
-    const isRealScope = (value: string | null) =>
-      !!value && value !== "__new__" && !value.startsWith("temp-chat-")
-    if (isRealScope(previousScope)) {
-      setInput(saved && saved.trim() ? saved : "")
-      inputRef.current = saved && saved.trim() ? saved : ""
-      // Real chat → "__new__" (e.g. while the next chat loads): mark the
-      // restored new-chat draft as untouched so the destination's own draft
-      // replaces it instead of the new-chat text leaking into that chat.
-      if (scope === "__new__" && saved && saved.trim()) restoredNewDraftRef.current = saved
-      return
-    }
-    if (previousScope === "__new__" && isRealScope(scope)) {
-      const hasExistingHistory = (currentChat?.messages?.length ?? 0) > 0
-      const hasDestinationDraft = Boolean(saved && saved.trim())
-      if (untouchedNewDraft || hasDestinationDraft || hasExistingHistory) {
-        setInput(prev => {
-          const nextVal = hasDestinationDraft
-            ? saved!
-            : (untouchedNewDraft && prev === untouchedNewDraft) || hasExistingHistory
-              ? ""
-              : prev
-          inputRef.current = nextVal
-          return nextVal
-        })
-        return
-      }
-    }
-    if (saved && saved.trim()) {
-      // Only an exact match with this value counts as "untouched" later.
-      if (scope === "__new__") restoredNewDraftRef.current = saved
-      setInput(prev => {
-        const nextVal = prev.trim() ? prev : saved
-        inputRef.current = nextVal
-        return nextVal
-      })
-    }
-  }, [currentChat?.id, chatDraft])
+    const saved = loadChatDraft()
+    if (saved?.trim()) setInput(prev => prev.trim() ? prev : saved)
+  }, [loadChatDraft])
   const [isGeneratingImage, setIsGeneratingImage] = React.useState(false)
   const [selectedImageAspectRatio, setSelectedImageAspectRatio] = React.useState<ImageAspectRatio>("1:1")
   const [selectedImageQuality, setSelectedImageQuality] = React.useState<ImageQuality>("2K")
@@ -5888,11 +5492,13 @@ function ChatInterfaceContent() {
     return () => { cancelled = true; if (timer) clearTimeout(timer); };
   }, [processingWatchKey, setUploadedFiles]);
 
-  const handlePasteCaptureActionRef = React.useRef<(action: PasteCaptureAction, result: PasteCaptureResult) => void>(() => {})
+  const handlePasteCaptureActionRef = React.useRef<
+    (action: PasteCaptureAction, result: PasteCaptureResult, source?: "text/plain") => void
+  >(() => {})
 
   const handlePasteCaptureAction = React.useCallback(
     (action: PasteCaptureAction, result: PasteCaptureResult) => {
-      handlePasteCaptureActionRef.current(action, result)
+      handlePasteCaptureActionRef.current(action, result, "text/plain")
     },
     []
   )
@@ -6013,48 +5619,15 @@ function ChatInterfaceContent() {
       setTimeout(() => textareaRef.current?.focus(), 0);
     };
 
-    const onImageForward = (event: Event) => {
-      const detail = (event as CustomEvent<ImageForwardEventDetail>).detail;
-      if (!detail?.url) return;
-      if (detail.mode === "new-chat") {
-        clearCurrentChat();
-        setIsVideoGenerationActive(false);
-        setTargetVideoDurationSeconds(null);
-        setTimeout(() => {
-          setReplyImageTarget({ ...detail, intent: "edit" });
-          if (detail.fileId) {
-            setUploadedFiles([{
-              id: detail.fileId,
-              fileId: detail.fileId,
-              tempId: detail.fileId,
-              name: detail.name || "Imagen.png",
-              originalName: detail.name || "Imagen.png",
-              type: "image/png",
-              mimeType: "image/png",
-              url: detail.url,
-              preview: detail.url,
-              status: "completed",
-            }]);
-          }
-          textareaRef.current?.focus();
-        }, 0);
-        toast.success("Imagen lista en un nuevo chat.");
-        return;
-      }
-      setForwardImageTarget(detail);
-    };
-
     window.addEventListener(IMAGE_REPLY_EVENT, onImageReply);
     window.addEventListener(IMAGE_PRECISION_EDIT_EVENT, onImagePrecisionEdit);
     window.addEventListener(IMAGE_TO_VIDEO_EVENT, onImageToVideo);
-    window.addEventListener(IMAGE_FORWARD_EVENT, onImageForward);
     return () => {
       window.removeEventListener(IMAGE_REPLY_EVENT, onImageReply);
       window.removeEventListener(IMAGE_PRECISION_EDIT_EVENT, onImagePrecisionEdit);
       window.removeEventListener(IMAGE_TO_VIDEO_EVENT, onImageToVideo);
-      window.removeEventListener(IMAGE_FORWARD_EVENT, onImageForward);
     };
-  }, [availableModels, clearCurrentChat, selectedVideoModel, selectedVideoResolution, setChatType, setUploadedFiles, videoModelsForComposer]);
+  }, [availableModels, selectedVideoModel, selectedVideoResolution, setChatType, videoModelsForComposer]);
 
   // "Reuse-in-prompt" bridge — UnifiedDocumentViewer dispatches a
   // CustomEvent on the window when the user clicks the Reply icon in
@@ -6143,17 +5716,9 @@ function ChatInterfaceContent() {
   // very first render of a long chat falls back to a plain map (one
   // tick of full-list reconciliation, then Virtuoso owns it).
   const [radixViewport, setRadixViewport] = React.useState<HTMLElement | null>(null);
-  // Re-resolved after EVERY render (one querySelector; setState bails out on
-  // the same element). The ScrollArea remounts when the chat hydrates or the
-  // list switches renderer, so a viewport captured only on chat-id change
-  // went stale: no scroll events reached the tracker and «Ir al final» never
-  // showed after scrolling up.
-  React.useEffect(() => {
-    const viewport = scrollAreaRef.current?.querySelector(
-      '[data-radix-scroll-area-viewport]'
-    ) as HTMLElement | null;
-    if (viewport && viewport.isConnected && viewport !== radixViewport) setRadixViewport(viewport);
-  });
+  // The ScrollArea forwards the actual viewport via a callback ref. When
+  // hydration swaps the list we detach observers and track the replacement
+  // without looking up a DOM node on every streamed token.
 
   // ── Scroll-to-bottom pill ────────────────────────────────────────
   // Tracks whether the user is currently at the bottom of the message
@@ -6299,9 +5864,6 @@ function ChatInterfaceContent() {
 
   // Local sending / intent state so Stop button appears immediately on Enter
   const [isSending, setIsSending] = React.useState(false);
-  // Agent Skills picked in «+ → Skills» — they ride the next message only.
-  const composerSkills = useComposerSkills();
-  const { catalog: skillCatalog, select: selectSkill } = composerSkills;
   const ensureSkillsLoadedRef = React.useRef(composerSkills.ensureLoaded);
   ensureSkillsLoadedRef.current = composerSkills.ensureLoaded;
   const [sendingChatId, setSendingChatId] = React.useState<string | null>(null);
@@ -6313,6 +5875,8 @@ function ChatInterfaceContent() {
   // chat A was responding and silently no-op'ed every send in chat B / a fresh
   // "Nuevo chat" — the "can't use another chat while one is answering" bug.
   const sendInFlightChatsRef = React.useRef<Set<string>>(new Set());
+  const activeStreamIdsRef = React.useRef(activeStreamingChatIds)
+  activeStreamIdsRef.current = activeStreamingChatIds
   const intentAbortControllerRef = React.useRef<AbortController | null>(null);
   // Separate controller for the agentic search so Stop can cancel the
   // SSE stream without clobbering other in-flight requests (intent
@@ -6323,6 +5887,8 @@ function ChatInterfaceContent() {
   const agentTaskIdsByChatRef = React.useRef<Map<string, string>>(new Map());
   const agentTaskRecoveryControllersRef = React.useRef<Map<string, AbortController>>(new Map());
   const agentTaskRecoveryWakeKeysRef = React.useRef<Map<string, string>>(new Map());
+  const taskRetryLocksRef = React.useRef(new Map<string, symbol>());
+  const manualTaskTargetsRef = React.useRef(new Map<string, FollowTask>());
   const terminalAgentTaskIdsByChatRef = React.useRef<Map<string, Set<string>>>(new Map());
   const activeLocalJobChatIdsRef = React.useRef<Set<string>>(new Set());
   const [activeLocalJobChatIds, setActiveLocalJobChatIds] = React.useState<string[]>([]);
@@ -6345,19 +5911,11 @@ function ChatInterfaceContent() {
     const onCancel = (event: Event) => {
       const taskId = String((event as CustomEvent<{ taskId?: string }>).detail?.taskId || "")
       if (!taskId) return
-      const matchesCurrent = currentAgentTaskIdRef.current === taskId
-      let matchesChat = false
-      agentTaskIdsByChatRef.current.forEach((id) => {
-        if (id === taskId) matchesChat = true
-      })
-      if (!matchesCurrent && !matchesChat) return
-      const scoped = currentChatId ? localJobControllersRef.current.get(currentChatId) : null
-      const controller = searchAbortControllerRef.current || scoped
-      controller?.abort()
+      abortAttachedTask(taskId, agentTaskIdsByChatRef.current, localJobControllersRef.current)
     }
     window.addEventListener("agent-task-cancel", onCancel)
     return () => window.removeEventListener("agent-task-cancel", onCancel)
-  }, [currentChatId])
+  }, [])
 
   const markLocalJobIdle = React.useCallback((chatId?: string | null, controller?: AbortController) => {
     if (!chatId) return;
@@ -6405,8 +5963,10 @@ function ChatInterfaceContent() {
   const {
     start: startDocumentSandbox,
     stop: stopDocumentSandbox,
+    follow: followDocumentSandbox,
     isRecoveryChecking: isDocumentEditRecoveryChecking,
   } = useDocumentEditorChat({
+    externalRecovery: true,
     currentChat, userId: user?.id || null, selectedModel, selectProvider, setCurrentChat, selectChat,
     markBusy: markLocalJobBusy, markIdle: markLocalJobIdle, notify: (message) => toast.error(message),
     onDocumentDelivered: syncOpenWordPreviewToDeliveredFiles,
@@ -6427,9 +5987,13 @@ function ChatInterfaceContent() {
   // not call cancelTask, so switching chats never stops server-side work.
   React.useEffect(() => {
     const chatId = currentChatId;
-    if (!chatId) return;
-    if (localJobControllersRef.current.has(chatId)) return;
+    if (!chatId || isUnboundComposerQueueChatId(chatId)) return;
+    if (localJobControllersRef.current.has(chatId) || taskRetryLocksRef.current.has(chatId)) {
+      void followDocumentSandbox(chatId, null)
+      return
+    }
     if (agentTaskRecoveryControllersRef.current.has(chatId)) return;
+    const manual = manualTaskTargetsRef.current.get(chatId);
 
     const controller = new AbortController();
     const { signal } = controller;
@@ -6503,13 +6067,14 @@ function ChatInterfaceContent() {
 
     void (async () => {
       try {
-        let pendingEnvelope: Awaited<ReturnType<typeof apiClient.getChatPendingStream>> | null = null;
+        let pendingEnvelope: Awaited<ReturnType<typeof apiClient.getChatPendingStream>> | null =
+          manual ? { ok: true, pending: null, latestTask: null, activeTasks: [] } : null;
         // A handed-off task already owns the same-chat queue lock. Keep its
         // discovery retry alive (also while the user reads another chat) until
         // the durable endpoint answers; releasing on an unknown result could
         // overlap queued work with a still-running server task.
         const maxDiscoveryAttempts = recoveredTaskId ? Number.POSITIVE_INFINITY : 3;
-        for (let attempt = 0; attempt < maxDiscoveryAttempts && !signal.aborted; attempt += 1) {
+        for (let attempt = 0; !manual && attempt < maxDiscoveryAttempts && !signal.aborted; attempt += 1) {
           try {
             pendingEnvelope = await apiClient.getChatPendingStream(chatId);
             if (pendingEnvelope?.ok) break;
@@ -6520,13 +6085,26 @@ function ChatInterfaceContent() {
           await waitForAgentTaskRecoveryPoll(Math.min(5000, 400 * (attempt + 1)), signal);
         }
         if (signal.aborted) return;
-        if (!pendingEnvelope?.ok) return;
+        if (!pendingEnvelope?.ok) {
+          // A failed discovery must not make a restored edit look unsent.
+          for (const item of pendingMsgQueueRef.current) {
+            if (item.ownerId === user?.id && item.chatId === chatId && item.documentEditTarget) item.paused = true
+          }
+          await followDocumentSandbox(chatId, null)
+          return
+        }
 
+        // One in-flight edit already owns this chat. Follow its exact server
+        // receipt before the restored queue or a generic agent can run here.
+        const pendingEdit = !recoveredTaskId && !localJobControllersRef.current.has(chatId)
+          ? pendingEnvelope.documentEdit : null
+        if (await followDocumentSandbox(chatId, pendingEdit)) return;
+        if (signal.aborted) return;
         const messages = currentChatRef.current?.id === chatId
           ? (currentChatRef.current.messages || [])
           : [];
         const localCandidate = findRecoverableAgentTaskMessage(messages);
-        const taskPointer = resolveChatAgentTaskForRecovery(
+        const taskPointer = manual ? { taskId: manual.taskId, status: "queued" } : resolveChatAgentTaskForRecovery(
           pendingEnvelope,
           localCandidate?.taskId || null,
           Boolean(localCandidate),
@@ -6547,7 +6125,7 @@ function ChatInterfaceContent() {
 
         const matchingCandidate = findRecoverableAgentTaskMessage(messages, taskId);
         recoveredTaskId = taskId;
-        bubbleMessageId = matchingCandidate?.message?.id || null;
+        bubbleMessageId = manual?.messageId || matchingCandidate?.message?.id || null;
         agentTaskIdsByChatRef.current.set(chatId, taskId);
         markLocalJobBusy(chatId);
 
@@ -6567,12 +6145,22 @@ function ChatInterfaceContent() {
         }
         upsertRecoveredBubble(taskId, state, taskPointer?.status);
 
-        let cursor = 0;
+        let cursor = manual?.after || 0;
         let failedPolls = 0;
         while (!signal.aborted) {
           let payload: Awaited<ReturnType<typeof agentTaskService.getTaskEvents>> | null = null;
           try {
             payload = await agentTaskService.getTaskEvents(taskId, cursor, { signal });
+            if (signal.aborted) return;
+            // An older mirror can briefly return the failed attempt. It must
+            // not settle this turn or overwrite another job's transcript.
+            if (payload?.ok && (
+              (payload.taskId && payload.taskId !== taskId) ||
+              (payload.chatId && payload.chatId !== chatId) ||
+              (payload.streamState?.meta?.taskId && payload.streamState.meta.taskId !== taskId) ||
+              (manual && (payload.taskId !== taskId || payload.chatId !== chatId ||
+                (manual.jobId && payload.jobId !== manual.jobId)))
+            )) payload = null;
           } catch (error: any) {
             if (signal.aborted || error?.name === "AbortError") return;
           }
@@ -6646,6 +6234,7 @@ function ChatInterfaceContent() {
       } finally {
         const ownsRecoveryController = recoveryControllers.get(chatId) === controller;
         if ((reachedTerminal || recoveryDetached) && !signal.aborted) {
+          if (manual && manualTaskTargetsRef.current.get(chatId) === manual) manualTaskTargetsRef.current.delete(chatId);
           let terminalIds = terminalAgentTaskIdsByChatRef.current.get(chatId) || new Set<string>();
           if (reachedTerminal && recoveredTaskId) {
             terminalIds.add(recoveredTaskId);
@@ -6717,6 +6306,9 @@ function ChatInterfaceContent() {
         } else if (ownsRecoveryController) {
           recoveryControllers.delete(chatId);
         }
+        if (ownsRecoveryController && !signal.aborted && pendingMsgQueueRef.current.some(item => item.chatId === chatId)) {
+          setQueueHydrationVersion(version => version + 1);
+        }
       }
     })();
 
@@ -6732,7 +6324,7 @@ function ChatInterfaceContent() {
         recoveryControllers.delete(chatId);
       }
     };
-  }, [agentTaskRecoveryHydrationNonce, currentChatId, markLocalJobBusy, markLocalJobIdle, setCurrentChat]);
+  }, [agentTaskRecoveryHydrationNonce, currentChatId, user?.id, followDocumentSandbox, markLocalJobBusy, markLocalJobIdle, setCurrentChat]);
 
   // Recovery polls are browser-only. Teardown may stop the poll, but it
   // must NEVER cancel the server job (Word/doc outlives the SSE socket).
@@ -6774,24 +6366,54 @@ function ChatInterfaceContent() {
   const [codePanelOpen, setCodePanelOpen] = React.useState(false);
   const [codePanelInitialPane, setCodePanelInitialPane] = React.useState<"editor" | "preview">("editor");
   const [codeOpening, setCodeOpening] = React.useState(false);
-  const { workspace: codeWorkspace, onProjectReady: onCodeProjectReady, resolvedChatId: codeWorkspaceResolvedChatId } = useChatCodingWorkspace(user?.id, currentChat?.id);
+  const { workspace: codeWorkspace, onProjectReady: onCodeProjectReady, resolvedChatId: codeWorkspaceResolvedChatId, projectCheck } = useChatCodingWorkspace(user?.id, currentChat?.id);
+  const codeDraftBuffer = useEditorDraftBuffer(user?.id, currentChat?.id, codeWorkspace?.projectId)
   const readyCodePreview = useChatCodingPreview(codeWorkspace);
+  const codingQuote = useCodingQuote(codeWorkspace, user?.id, currentChatId)
+  const [copyChoice, setCopyChoice] = React.useState<UploadCopyChoice | null>(null)
+  const releaseUploads = React.useCallback((files: WeakSet<object>, unmounted: boolean) => {
+    activeUploadsRef.current = 0
+    uploadAbortByTempRef.current.clear()
+    cancelledTempIdsRef.current.clear()
+    // A new visit starts with a separate dedupe index. A delayed reader
+    // of the old set must never see hashes from the new draft.
+    attachmentHashesRef.current = new Set()
+    attachmentHashByIdRef.current = new Map()
+    setUploadedFiles((rows: any[]) => {
+      const kept = rows.filter(row => !files.has(row?.file) || (unmounted && row.status !== "uploading" && !row.uploadCheck))
+      if (kept.length === rows.length) return rows
+      uploadedFilesRef.current = kept
+      return kept
+    })
+    if (!unmounted) {
+      setCopyChoice(null)
+      setUploadProgress({})
+      setIsUploading(false)
+    }
+  }, [setUploadedFiles])
+  const uploadVisit = useComposerUploads({
+    owner: currentChat?.userId && currentChat.userId !== user?.id ? "" : user?.id || "",
+    chatId: currentChatId,
+    projectId: currentChat?.projectId ?? currentChat?.project?.id ?? null,
+    workspaceId: codeWorkspace?.projectId ?? null,
+  }, getUploadSignal, releaseUploads)
   React.useEffect(() => {
     setCodePanelOpen(false);
   }, [user?.id, currentChat?.id]);
-  const [computerPanelOpen, setComputerPanelOpen] = React.useState(false);
+  // Match before mounting any panel children: an effect-only close would
+  // already have requested a desktop for the next conversation.
+  const [computerTarget, setComputerTarget] = React.useState<string | null>(null)
+  const computerPanelOpen = Boolean(user?.id) && computerTarget === workspaceScope
+  const [readerMode, setReaderMode] = React.useState(false)
+  const readerOpen = readerMode && computerPanelOpen
+  const codingView = codePanelOpen || workspaceChoice === "coding"
   const [computerBrowserMode, setComputerBrowserMode] = React.useState(false);
   const [computerProjectPreview, setComputerProjectPreview] = React.useState(false);
-  const computerPreviewChatRef = React.useRef({ userId: user?.id, chatId: currentChat?.id });
-  React.useEffect(() => {
-    const previous = computerPreviewChatRef.current;
-    computerPreviewChatRef.current = { userId: user?.id, chatId: currentChat?.id };
-    if (computerProjectPreview && (previous.userId !== user?.id || previous.chatId !== currentChat?.id)) {
-      setComputerPanelOpen(false);
-      setComputerProjectPreview(false);
-    }
-  }, [user?.id, currentChat?.id, computerProjectPreview]);
   const [computerNavigateUrl, setComputerNavigateUrl] = React.useState("");
+  const [readerVisit, setReaderVisit] = React.useState(false)
+  const [computerSource, setComputerSource] = React.useState(false)
+  const visitingSource = Boolean(computerSource && computerPanelOpen && sourcesPanelData?.visit)
+  const sourcesSwitch = React.useRef<{ blocked: boolean; pause?: () => void }>({ blocked: false })
   const [computerAgentNavigating, setComputerAgentNavigating] = React.useState(false);
   const [loginHandoffActive, setLoginHandoffActive] = React.useState(false);
   const [loginHandoffSite, setLoginHandoffSite] = React.useState("");
@@ -6814,7 +6436,7 @@ function ChatInterfaceContent() {
       window.localStorage.setItem(WORK_MODE_STORAGE_KEY, value ? '1' : '0');
     } catch { /* storage can be disabled without breaking chat */ }
   }, []);
-  const [isWebSearchActive, setIsWebSearchActive] = React.useState(false);
+  const { webSearch: isWebSearchActive, setWebSearch: setIsWebSearchActive } = chatDraft;
   const isWebSearchActiveRef = React.useRef(isWebSearchActive);
   React.useEffect(() => {
     isWebSearchActiveRef.current = isWebSearchActive;
@@ -6951,7 +6573,7 @@ function ChatInterfaceContent() {
     setComputerUseAppMode(null);
     setIsWordConnectorActive(false);
     setIsExcelConnectorActive(false);
-  }, []);
+  }, [setIsWebSearchActive]);
 
   /**
    * Resets all tools, connectors, and UI states - used when switching chats or clicking "Nuevo chat"
@@ -6965,7 +6587,10 @@ function ChatInterfaceContent() {
         window.sessionStorage.removeItem("siragpt.composer.videoMode");
       }
     } catch {}
-    closeAllToolsAndConnectors();
+    // The sidebar dispatches its reset after navigation. Keep the draft
+    // being restored for this member's new-chat surface.
+    const homeDraft = currentChatIdRef.current ? null : loadChatDraft();
+    closeAllToolsAndConnectors({ preserveWebSearch: Boolean(currentChatIdRef.current || homeDraft?.trim()) });
 
     // Reset chat type
     setChatType('text');
@@ -6973,9 +6598,12 @@ function ChatInterfaceContent() {
     // Reset other UI states
     setShowAudioPanel(false);
     setCoworkPanelOpen(false);
-    setComputerPanelOpen(false);
+    setComputerTarget(null);
+    setStudio(null);
+    setSidePreviewAttachment(null);
+    setSidePreviewSiblings([]);
     setDocumentPreviewUrl(null);
-    setSourcesPanelData(null);
+    closeSources();
     setActiveSearchActivityId(null);
     setSplitViewContent(null);
     setComposerPreviewIndex(null);
@@ -6984,7 +6612,7 @@ function ChatInterfaceContent() {
     setUploadedFiles([]);
     attachmentHashesRef.current.clear();
     setUploadProgress({});
-    setInput('');
+    if (!currentChatIdRef.current) setInput(homeDraft || "");
     setSelectedImageModel(DEFAULT_IMAGE_MODEL);
     setSelectedVideoModel(DEFAULT_VIDEO_MODEL);
 
@@ -6993,7 +6621,7 @@ function ChatInterfaceContent() {
     setComputerUseStatus('idle');
     setComputerUseAppMode(null);
     setComputerUseScreenshot(null);
-  }, [closeAllToolsAndConnectors, setChatType, clearReasoning, setUploadedFiles]);
+  }, [setActiveSearchActivityId, closeAllToolsAndConnectors, setChatType, clearReasoning, setUploadedFiles, closeSources, loadChatDraft]);
 
   const markImageGenerationStopped = React.useCallback(() => {
     setCurrentChat(prevChat => {
@@ -7043,11 +6671,21 @@ function ChatInterfaceContent() {
     }
   }, [selectChat]);
 
+  const cancellingTasksRef = React.useRef(new Set<string>())
   const stopActiveGeneration = React.useCallback(() => {
     window.dispatchEvent(new CustomEvent(GITHUB_CONNECTION_CANCEL_EVENT, { detail: { userId: user?.id, chatId: currentChatId } }));
     const targetChatId = currentChatId;
     // Stop is an acknowledged server cancellation, not just an aborted SSE reader.
     if (stopDocumentSandbox(targetChatId)) return;
+    // A new-chat preflight can coexist with background jobs. Stop only its
+    // admission, without consulting the last task ID from another chat.
+    if (!targetChatId && sendingChatId === null && intentAbortControllerRef.current &&
+        sendInFlightChatsRef.current.has(unboundComposerChatIdRef.current)) {
+      intentAbortControllerRef.current.abort()
+      intentAbortControllerRef.current = null
+      setIsSending(false)
+      return
+    }
     // Nothing runs here but a transcription handed off to the background:
     // Stop cancels it (a running turn is stopped first, by the code below).
     if (targetChatId && backgroundDeliveryStopRef.current) {
@@ -7057,28 +6695,40 @@ function ChatInterfaceContent() {
     const scopedController = targetChatId ? localJobControllersRef.current.get(targetChatId) : null;
     const ownsSendingState = !targetChatId || sendingChatId === targetChatId;
 
-    if (intentAbortControllerRef.current && ownsSendingState) {
-      intentAbortControllerRef.current.abort();
-      intentAbortControllerRef.current = null;
-    }
     const scopedTaskId = targetChatId ? agentTaskIdsByChatRef.current.get(targetChatId) : null;
     const fallbackTaskId = currentAgentTaskIdRef.current;
     // A visible chat may be recovering task A while a foreground task B runs
     // elsewhere. Never fall back to B when Stop was clicked from A.
     const taskId = targetChatId ? scopedTaskId : fallbackTaskId;
     if (taskId) {
-      // A recovered task has no foreground controller. Keep its ownership map
-      // until the durable poll observes cancellation; otherwise the same-chat
-      // queue could start before the server has actually stopped it.
-      if (scopedTaskId && targetChatId && scopedController) {
-        agentTaskIdsByChatRef.current.delete(targetChatId);
+      // Do not release the chat queue until the server confirms Stop.
+      // The same task may have completed while cancellation was in transit.
+      const pending = cancellingTasksRef.current
+      if (pending.has(taskId)) return
+      pending.add(taskId)
+      const stillCurrent = () => (!targetChatId || agentTaskIdsByChatRef.current.get(targetChatId) === taskId)
+        && (!scopedController || !scopedController.signal.aborted)
+      const unconfirmed = () => {
+        if (stillCurrent() && currentChatIdRef.current === targetChatId) {
+          toast.error('No se confirmó la cancelación. Comprueba el estado de la tarea.')
+        }
       }
-      if (fallbackTaskId === taskId) {
-        currentAgentTaskIdRef.current = null;
-      }
-      void agentTaskService.cancelTask(taskId).catch((err) => {
-        console.warn('Failed to cancel agent task:', err);
-      });
+      void agentTaskService.cancelTask(taskId).then(result => {
+        if (!result.ok) { unconfirmed(); return }
+        if (!stillCurrent()) return
+        if (scopedTaskId && targetChatId && scopedController) {
+          if (localJobControllersRef.current.get(targetChatId) === scopedController) scopedController.abort()
+        } else if (!targetChatId && currentAgentTaskIdRef.current === taskId) {
+          searchAbortControllerRef.current?.abort()
+        }
+        // A recovered task has no foreground controller. Its GET remains
+        // attached until it observes the terminal record itself.
+      }).catch(unconfirmed).finally(() => pending.delete(taskId))
+      return
+    }
+    if (intentAbortControllerRef.current && ownsSendingState) {
+      intentAbortControllerRef.current.abort();
+      intentAbortControllerRef.current = null;
     }
     if (scopedController) {
       scopedController.abort();
@@ -7526,7 +7176,6 @@ But first, you need to connect your Spotify account securely using the button be
   const [targetVideoDurationSeconds, setTargetVideoDurationSeconds] = React.useState<number | null>(null);
   const targetVideoDurationRef = React.useRef<number | null>(null);
   targetVideoDurationRef.current = targetVideoDurationSeconds;
-  const [forwardImageTarget, setForwardImageTarget] = React.useState<ChatImageActionPayload | null>(null);
   const [pinnedChatImages, setPinnedChatImages] = React.useState<PinnedChatImage[]>([]);
   const [imageMessageFocus, setImageMessageFocus] = React.useState<{ id: string; request: number } | null>(null);
   // Only parse the conversation's images while the workspace is open: messages
@@ -7555,17 +7204,31 @@ But first, you need to connect your Spotify account securely using the button be
     const params = new URLSearchParams(window.location.search);
     const messageId = params.get('message');
     if (params.get('id') === currentChat?.id && messageId) setImageMessageFocus({ id: messageId, request: Date.now() });
-  }, [currentChat?.id]);
+  }, [currentChat?.id, user?.id]);
   React.useEffect(() => {
     const syncPins = () => setPinnedChatImages(getPinnedImages(currentChatIdRef.current));
     window.addEventListener(PINNED_IMAGES_EVENT, syncPins);
     return () => window.removeEventListener(PINNED_IMAGES_EVENT, syncPins);
   }, []);
-  const [sourcesPanelData, setSourcesPanelData] = React.useState<{ sources: any[]; activity: any; memory?: any[]; memoryMeta?: any; messageId?: string } | null>(null);
   const [composerPreviewIndex, setComposerPreviewIndex] = React.useState<number | null>(null);
   const [sidePreviewAttachment, setSidePreviewAttachment] = React.useState<AttachmentLike | null>(null);
   const [sidePreviewSiblings, setSidePreviewSiblings] = React.useState<AttachmentLike[]>([]);
-  const activeSearchActivity = activeSearchActivityId ? searchActivities[activeSearchActivityId] : null;
+  const clearDocumentPreviews = React.useCallback(() => {
+    setDocumentPreviewUrl(null)
+    setComposerPreviewIndex(null)
+    setSidePreviewAttachment(null)
+    setSidePreviewSiblings([])
+  }, [])
+  React.useEffect(clearDocumentPreviews, [clearDocumentPreviews, workspaceScope])
+  const copyAction: CopyAction | undefined = user?.id ? {
+    label: tDocument("editTab"),
+    open: source => {
+      // Leave any fullscreen viewer before opening the editor. Neither
+      // the modal nor its pending read may transfer to another chat.
+      clearDocumentPreviews()
+      setStudio({ scope: workspaceScope, source })
+    },
+  } : undefined
   const searchActivityPanelOpen = Boolean(activeSearchActivity);
   const autoVideoActivationRef = React.useRef(false);
   // An attached recording is never input for Video or Voz, and a draft about
@@ -7583,6 +7246,7 @@ But first, you need to connect your Spotify account securely using the button be
   }, [input, uploadedFiles, currentChat?.messages]);
 
   React.useEffect(() => {
+    if (parseSlashPrefix(input.trim())) return;
     const wantsVideo = shouldAutoActivateVideoGeneration(input)
       && !composerHasMediaAttachment
       && !draftIsMediaUnderstanding;
@@ -7656,9 +7320,9 @@ But first, you need to connect your Spotify account securely using the button be
     setChatType,
   ]);
 
-  // Auto mode for the other tools (Imágenes / Música / Voz / Búsqueda web):
+  // Auto mode for the other tools (Imágenes / Música / Voz):
   // the text itself says which tool the user wants ("crea una imagen de…",
-  // "compón una canción…", "narra este texto…", "busca en internet…"), so the
+  // "compón una canción…", "narra este texto…"), so the
   // matching chip switches on with the settings the prompt implies — the
   // user never has to open the "+" menu first. Same contract as the video
   // auto-activation above: never overrides a tool the user already chose,
@@ -7666,7 +7330,7 @@ But first, you need to connect your Spotify account securely using the button be
   const autoModeActivationRef = React.useRef<{ mode: ComposerAutoMode; input: string } | null>(null);
   React.useEffect(() => {
     const draft = (input || "").trim();
-    if (draft.length < 6) return;
+    if (draft.length < 6 || parseSlashPrefix(draft)) return;
     if (shouldAutoActivateVideoGeneration(draft)) return; // owned by the video effect
     if (draftIsMediaUnderstanding) return; // a recording to transcribe/summarize, not a tool to switch on
     const decision = detectComposerAutoMode(draft, { attachments: uploadedFiles as any });
@@ -7721,10 +7385,6 @@ But first, you need to connect your Spotify account securely using the button be
       autoModeActivationRef.current = { mode: 'voice', input: draft };
       return;
     }
-    if (decision.mode === 'web_search') {
-      setIsWebSearchActive(true);
-      autoModeActivationRef.current = { mode: 'web_search', input: draft };
-    }
   }, [
     chatType,
     closeAllToolsAndConnectors,
@@ -7749,19 +7409,7 @@ But first, you need to connect your Spotify account securely using the button be
     uploadedFiles,
   ]);
 
-  React.useEffect(() => {
-    setActiveSearchActivityId(null);
-  }, [currentChat?.id]);
-
-  const openSearchActivityPanel = React.useCallback((messageId: string) => {
-    setActiveSearchActivityId(messageId);
-  }, []);
-
-  const closeSearchActivityPanel = React.useCallback(() => {
-    setActiveSearchActivityId(null);
-  }, []);
-
-  const saveSearchActivityToLibrary = React.useCallback(async (activity: SearchActivityState, sources?: ResearchResultSource[]) => {
+  const saveSearchActivityToLibrary = React.useCallback(async (activity: ResearchDetail, sources?: ResearchResultSource[]) => {
     const selection = sources?.length ? sources : activity.selectedSources
     if (!selection?.length) return
     try {
@@ -7776,108 +7424,6 @@ But first, you need to connect your Spotify account securely using the button be
     }
   }, []);
 
-  React.useEffect(() => {
-    const onResearchFollowUp = (event: Event) => {
-      const prompt = (event as CustomEvent<{ prompt?: string }>).detail?.prompt
-      if (!prompt) return
-      setInput(prompt)
-      setActiveSearchActivityId(null)
-    }
-    document.addEventListener(RESEARCH_FOLLOW_UP_EVENT, onResearchFollowUp)
-    return () => document.removeEventListener(RESEARCH_FOLLOW_UP_EVENT, onResearchFollowUp)
-  }, [])
-
-  React.useEffect(() => {
-    const onResearchArtifact = (event: Event) => {
-      const request = (event as CustomEvent<ResearchArtifactRequest>).detail
-      if (!request?.sources?.length || !request?.outline?.length) return
-
-      void (async () => {
-        const model = currentChatRef.current?.model || selectedModelRef.current
-        if (!model) {
-          toast.error("Selecciona un modelo antes de crear el archivo")
-          return
-        }
-
-        let chatId = currentChatRef.current?.id as string | undefined
-        const controller = new AbortController()
-        const toastId = toast.loading(request.format === "pptx" ? "Preparando presentación científica…" : "Preparando documento científico…", { duration: Infinity })
-
-        try {
-          if (!chatId) {
-            const created = await apiClient.createChat({
-              title: request.title.slice(0, 80),
-              model,
-            })
-            chatId = (created?.chat || created)?.id
-            if (!chatId) throw new Error("No se pudo crear la conversación")
-            await selectChat(chatId)
-          }
-
-          markLocalJobBusy(chatId, controller)
-          let streamError = ""
-          let completed = false
-          const prompt = buildResearchArtifactPrompt(request)
-
-          await apiClient.generateDocStream({
-            prompt,
-            displayPrompt: request.format === "pptx"
-              ? `Crear PowerPoint científico: ${request.title}`
-              : `Crear Word científico: ${request.title}`,
-            chatId,
-            model,
-            format: request.format,
-            template: "academic",
-            complexity: "high",
-            outline: request.outline,
-            researchSources: request.sources,
-          }, (streamEvent) => {
-            if (streamEvent?.type === "stage") {
-              toast.loading(streamEvent.label || "Construyendo archivo…", {
-                id: toastId,
-                duration: Infinity,
-                description: Number.isFinite(streamEvent.pct) ? `${streamEvent.pct}%` : undefined,
-              })
-            } else if (streamEvent?.type === "error") {
-              streamError = streamEvent.error || "No se pudo generar el archivo"
-            } else if (streamEvent?.type === "final") {
-              completed = true
-            }
-          }, { signal: controller.signal })
-
-          if (streamError) throw new Error(streamError)
-          if (!completed) throw new Error("La generación terminó sin entregar un archivo")
-          await selectChat(chatId)
-          toast.success(request.format === "pptx" ? "Presentación científica lista" : "Documento científico listo", {
-            id: toastId,
-            description: "Disponible para revisar y descargar",
-          })
-        } catch (error: any) {
-          if (controller.signal.aborted || error?.name === "AbortError") {
-            toast.info("Generación de documento detenida", { id: toastId })
-          } else {
-            toast.error(error?.message || "No se pudo crear el archivo", { id: toastId })
-          }
-        } finally {
-          if (chatId) markLocalJobIdle(chatId, controller)
-        }
-      })()
-    }
-
-    document.addEventListener(RESEARCH_ARTIFACT_EVENT, onResearchArtifact)
-    return () => document.removeEventListener(RESEARCH_ARTIFACT_EVENT, onResearchArtifact)
-  }, [markLocalJobBusy, markLocalJobIdle, selectChat])
-
-  const handleMessageAreaClick = React.useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    const target = event.target instanceof HTMLElement ? event.target : null;
-    const trigger = target?.closest<HTMLElement>('[data-search-activity-id]');
-    if (!trigger) return;
-    const messageId = trigger.dataset.searchActivityId;
-    if (!messageId) return;
-    event.preventDefault();
-    event.stopPropagation();
-    openSearchActivityPanel(messageId);
-  }, [openSearchActivityPanel]);
   const [shareModalOpen, setShareModalOpen] = React.useState(false);
   const [shareUrl, setShareUrl] = React.useState<string | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = React.useState(false);
@@ -8440,7 +7986,7 @@ But first, you need to connect your Spotify account securely using the button be
 
   const handleDocumentPreview = React.useCallback((url: DocumentPreviewTarget) => {
     setSplitViewContent(null)
-    setSourcesPanelData(null)
+    closeSources()
     setComposerPreviewIndex(null)
     setSidePreviewAttachment(null)
     setSidePreviewSiblings([])
@@ -8450,12 +7996,12 @@ But first, you need to connect your Spotify account securely using the button be
       return balanced
     })
     setDocumentPreviewUrl(url);
-  }, []);
+  }, [closeSources]);
 
   const handleAttachmentPreview = React.useCallback((attachment: AttachmentLike, siblings: AttachmentLike[] = [], index = 0) => {
     setSplitViewContent(null);
     setDocumentPreviewUrl(null);
-    setSourcesPanelData(null);
+    closeSources();
     setComposerPreviewIndex(null);
     setActiveSearchActivityId(null);
     setSplitRatio((current) => {
@@ -8466,17 +8012,22 @@ But first, you need to connect your Spotify account securely using the button be
     const normalizedSiblings = siblings.length > 0 ? siblings : [attachment];
     setSidePreviewSiblings(normalizedSiblings);
     setSidePreviewAttachment(normalizedSiblings[index] || attachment);
-  }, []);
+  }, [setActiveSearchActivityId, closeSources]);
 
   // Open the integrated "Fuentes" pane for a message. Mirrors
   // handleDocumentPreview: clears the other right-pane tenants (so the pane
   // isn't suppressed by a stale viewer), rebalances the split, and stores the
   // message's sources. The reverse direction (closing Fuentes when another
   // pane opens) is enforced by the mutual-exclusion effect below.
-  const handleOpenSources = React.useCallback((payload: { sources: any[]; activity: any; memory?: any[]; memoryMeta?: any; messageId?: string }) => {
-    const hasSources = Array.isArray(payload?.sources) && payload.sources.length > 0;
-    const hasMemory = Array.isArray(payload?.memory) && payload.memory.length > 0;
-    if (!payload || (!hasSources && !hasMemory)) return;
+  const handleOpenSources = React.useCallback((payload: { messageId?: string }) => {
+    if (sourcesSwitch.current.blocked) { toast.info(tSourceBrowser("finishBrowserTask")); return }
+    if (!showSources(payload?.messageId)) return;
+    sourcesSwitch.current.pause?.()
+    setComputerTarget(null)
+    setReaderVisit(false)
+    setComputerSource(false)
+    setComputerBrowserMode(false)
+    setComputerNavigateUrl("")
     setSplitViewContent(null);
     setDocumentPreviewUrl(null);
     setComposerPreviewIndex(null);
@@ -8492,8 +8043,7 @@ But first, you need to connect your Spotify account securely using the button be
       try { localStorage.setItem(SPLIT_STORAGE_KEY, String(balanced)); } catch { /* ignore */ }
       return balanced;
     });
-    setSourcesPanelData(payload);
-  }, [closeArtifactPanel, setShowAudioPanel]);
+  }, [setActiveSearchActivityId, closeArtifactPanel, setShowAudioPanel, showSources, tSourceBrowser]);
 
   // ── Bifurcar conversación ───────────────────────────────────────────────
   // Forks the current chat into a brand-new conversation containing a copy of
@@ -8996,6 +8546,7 @@ But first, you need to connect your Spotify account securely using the button be
       }
       contextTray={
         <>
+          {codingQuote.quote && <QuoteChip quote={codingQuote.quote} remove={codingQuote.remove} />}
           {pinnedChatImages.length > 0 && (
             <PinnedImagesBar
               items={pinnedChatImages}
@@ -9134,7 +8685,7 @@ But first, you need to connect your Spotify account securely using the button be
             enterKeyHint="send"
             data-link-highlights={hasDetectedLinks ? "true" : undefined}
             placeholder={
-              replyImageTarget?.intent === "video"
+              codingQuote.quote ? tQuote("question") : replyImageTarget?.intent === "video"
                 ? "Describe el movimiento y la escena del video a partir de esta imagen…"
                 : replyImageTarget?.intent === "edit"
                   ? "Describe exactamente qué editar o cambiar en esta imagen…"
@@ -9160,9 +8711,10 @@ But first, you need to connect your Spotify account securely using the button be
                                   ? tComposer("placeholderWord")
                                   : isWorkModeActive
                                     ? "Describe el resultado que quieres obtener"
-                                    : chatDecisionRequest
+                                    : chatDecisionRequest?.allowCustomReply
                                       ? "O responde directamente…"
-                                      : tComposer("placeholderDefault")
+                                      : codingView ? tComposer(codeWorkspace ? "projectPlaceholder" : "codingPlaceholder")
+                                      : isInitial ? tComposer("homePlaceholder") : tComposer("placeholderDefault")
             }
             className={cn(
               "composer-textarea textarea-scrollbar min-h-[24px] min-w-0 w-full resize-none border-none bg-transparent",
@@ -9212,7 +8764,8 @@ But first, you need to connect your Spotify account securely using the button be
             input={input}
             hasAttachment={uploadedFiles.length > 0}
             requiresPromptBeforePrimarySend={requiresPromptBeforePrimarySend}
-            busy={isUploading}
+            busy={attachmentHold === "uploadingAttachments" || attachmentHold === "readingAttachments"}
+            holdLabel={attachmentHold ? tComposer(attachmentHold) : undefined}
             isStopButtonVisible={isStopButtonVisible}
             pendingStop={pendingStop || (Boolean(currentChatId) && cancellingDeliveryChatId === currentChatId)}
             isCurrentChatStreaming={isCurrentChatStreaming}
@@ -9380,6 +8933,7 @@ But first, you need to connect your Spotify account securely using the button be
   // Listen for "Nuevo chat" button click to reset all states
   React.useEffect(() => {
     const handleResetChatState = () => {
+      uploadVisit.reset()
       devLog('🔄 Resetting all chat states (New Chat clicked)');
       autoVideoActivationRef.current = false;
       resetAllToolsAndConnectors();
@@ -9392,7 +8946,7 @@ But first, you need to connect your Spotify account securely using the button be
     return () => {
       window.removeEventListener('resetChatState', handleResetChatState);
     };
-  }, [resetAllToolsAndConnectors]);
+  }, [resetAllToolsAndConnectors, uploadVisit]);
 
   // Sidebar «··· Más» → Video / Voz / Imagen / Música opens a fresh chat with
   // that mode selected. The launch is picked up on mount (navigation from
@@ -9467,6 +9021,35 @@ But first, you need to connect your Spotify account securely using the button be
   const suppressSavedChatRestoreRef = React.useRef<boolean>(false);
   const clearingToNewChatIdRef = React.useRef<string | null>(null);
   const didInitialBaseRouteSyncRef = React.useRef<boolean>(false);
+  const imageForward = useImageForward({
+    owner: currentChat && currentChat.userId !== user?.id ? "" : user?.id || "",
+    chatId: currentChatId,
+    chats,
+    getUploadSignal,
+    occupied: Boolean(isUploading || uploadedFiles.length || replyImageTarget),
+    streaming: activeStreamingChatIds,
+    selectChat,
+    openDraft: () => {
+      // Opening the local new-chat surface must never call DELETE /messages.
+      try { localStorage.removeItem("currentChatId") } catch { /* storage blocked */ }
+      pendingUrlChatIdRef.current = null
+      setCurrentChat(null)
+      resetAllToolsAndConnectors()
+    },
+    apply: image => {
+      const destination = image.chatId || null
+      if (conversationIdFromLocation(window.location.pathname, window.location.search)) {
+        try {
+          window.history.replaceState(null, "", agentsHomeHref(null, null, destination))
+          consumedUrlChatIdRef.current = destination
+        } catch { /* navigation state is also held in the chat provider */ }
+      }
+      setIsVideoGenerationActive(false)
+      setTargetVideoDurationSeconds(null)
+      setReplyImageTarget({ ...image, intent: "edit" })
+      textareaRef.current?.focus()
+    },
+  })
   React.useEffect(() => {
     if (chatCreationInitiated.current || typeof window === 'undefined') return;
     const urlChatId = conversationIdFromLocation(window.location.pathname, window.location.search);
@@ -9496,7 +9079,7 @@ But first, you need to connect your Spotify account securely using the button be
       const urlId = conversationIdFromLocation(window.location.pathname, window.location.search);
       if (!urlId && isAgentsHomePath(window.location.pathname)) {
         const isNewChatPending = (isSending && sendingChatId === null)
-          || sendInFlightChatsRef.current.has('__new__');
+          || sendInFlightChatsRef.current.has(unboundComposerChatIdRef.current);
         let savedChatId: string | null = null;
         try { savedChatId = localStorage.getItem('currentChatId'); } catch { /* storage blocked */ }
         const decision = resolveAgentsBaseRouteDecision({
@@ -9604,7 +9187,7 @@ But first, you need to connect your Spotify account securely using the button be
       const nextUrlId = conversationIdFromLocation(window.location.pathname, window.location.search);
       if (!nextUrlId) {
         const isNewChatPending = chatCreationInitiated.current
-          || sendInFlightChatsRef.current.has('__new__')
+          || sendInFlightChatsRef.current.has(unboundComposerChatIdRef.current)
           || Boolean(currentChatIdRef.current && currentChatIdRef.current.startsWith('temp-chat-'));
         if (isNewChatPending) return;
         consumedUrlChatIdRef.current = null;
@@ -9685,8 +9268,11 @@ But first, you need to connect your Spotify account securely using the button be
   const handleAndUploadFiles = React.useCallback(async (
     files: FileList,
     sourceChannel: string = 'picker',
+    createAnotherCopy = false,
   ) => {
     if (files.length === 0) return;
+    const visit = uploadVisit.capture()
+    if (!visit) return false
 
     let filesToUpload = Array.from(files);
 
@@ -9725,6 +9311,7 @@ But first, you need to connect your Spotify account securely using the button be
     let batchHashes: Map<File, string> | null = null;
     try {
       const { unique, duplicates, hashes } = await dedupeFiles(filesToUpload, attachmentHashesRef.current);
+      if (!visit.current()) return false
       if (duplicates.length > 0) {
         toast.info(duplicates.length === 1
           ? `"${duplicates[0].name}" ya está adjunto — duplicado omitido.`
@@ -9734,12 +9321,11 @@ But first, you need to connect your Spotify account securely using the button be
       filesToUpload = unique;
       batchHashes = hashes;
     } catch { /* hash dedup is best-effort */ }
-
-    // Idempotency key — backend dedupes retries of the SAME batch attempt.
-    const idempotencyKey = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    if (!visit.current()) return false
 
     // Build temp objects with stable IDs we can map to per-file progress.
     const tempFiles = filesToUpload.map((file) => {
+      visit.files.add(file)
       const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const preview = shouldCreateLocalMediaPreview(file) ? URL.createObjectURL(file) : null;
       const longPasteMeta = getLongPasteMetadata(file);
@@ -9765,6 +9351,7 @@ But first, you need to connect your Spotify account securely using the button be
     });
 
     setUploadedFiles((cur: any[]) => {
+      if (!visit.current()) return cur
       const next = [...cur, ...tempFiles];
       uploadedFilesRef.current = next;
       return next;
@@ -9776,9 +9363,10 @@ But first, you need to connect your Spotify account securely using the button be
     tempFiles.forEach((tf) => {
       const mime = tf.type || '';
       const applyMediaMeta = (meta: { durationSeconds?: number; peaks?: number[]; thumbnailDataUrl?: string | null } | null) => {
-        if (!meta) return;
+        if (!meta || !visit.current()) return;
         tf.mediaMeta = { ...(tf.mediaMeta || {}), ...meta };
         setUploadedFiles((cur: any[]) => {
+          if (!visit.current()) return cur
           const next = cur.map(f => (f.tempId === tf.tempId ? { ...f, mediaMeta: tf.mediaMeta } : f));
           uploadedFilesRef.current = next;
           return next;
@@ -9812,12 +9400,14 @@ But first, you need to connect your Spotify account securely using the button be
         isolate: shouldUseChunkedUpload,
       });
       let failedChunkCount = 0;
+      let acceptedUploads = 0;
 
       // One sub-batch (a multipart request of small files, or ONE large media
       // file on the chunked transport). Sub-batches run through a bounded
       // parallel queue below: 100 recordings no longer wait for each other
       // one by one, and each one still keeps its own cancel and progress.
       const processChunk = async (chunk: (typeof uploadChunks)[number], chunkIndex: number, queueSignal?: AbortSignal) => {
+        if (!visit.current()) return
         const chunkTemps = chunk.temps;
         const chunkTempIds = new Set(chunkTemps.map(tf => tf.tempId));
         // Every chip of this sub-batch was removed before it started: skip it.
@@ -9845,6 +9435,7 @@ But first, you need to connect your Spotify account securely using the button be
           const prepared = await prepareMediaForUpload(chunk.files, {
             signal: chunkAbort.signal,
             onProgress: (index, fraction) => {
+              if (!visit.current()) return
               const tf = chunkTemps[index];
               if (!tf) return;
               const pct = Math.round(fraction * EXTRACTION_PROGRESS_SHARE);
@@ -9853,6 +9444,7 @@ But first, you need to connect your Spotify account securely using the button be
               setUploadProgress(prev => (pct > (prev[tf.tempId] || 0) ? { ...prev, [tf.tempId]: pct } : prev));
             },
           });
+          if (!visit.current()) return
           const files = prepared.files;
           const isExtracted = (file: File) => prepared.clientExtracted.has(file);
           // A file whose extraction ran but came back empty-handed uploads the
@@ -9864,7 +9456,9 @@ But first, you need to connect your Spotify account securely using the button be
           // Large selections are split into bounded multipart requests so
           // 400 documents do not exceed the edge/body-size guard. An extracted
           // recording already spent its first share on the extraction.
+          let lastUploadStage = ""
           const reportChunkProgress = (pct: number) => {
+            if (!visit.current()) return
             setUploadProgress(prev => {
               const next = { ...prev };
               chunkTemps.forEach((tf, idx) => {
@@ -9877,143 +9471,206 @@ But first, you need to connect your Spotify account securely using the button be
           // Aligned with the multipart parts (one entry per file, null when it
           // was not extracted): two files with the same name never swap it.
           const extractedByIndex = files.map((f) => (prepared.clientExtracted.get(f) as Record<string, unknown> | undefined) ?? null);
-          const response: any = chunk.isolated && files.length === 1 && shouldUseChunkedUpload(files[0])
-            ? await apiClient.uploadFileChunked(files[0], {
+          const accept = (response: any) => {
+            if (!response.files) {
+              failedChunkCount += 1;
+              setUploadedFiles((cur: any[]) => {
+                if (!visit.current()) return cur
+                const next = cur.map(f => chunkTempIds.has(f.tempId) ? { ...f, status: 'failed', uploadError: 'Respuesta sin archivos' } : f);
+                uploadedFilesRef.current = next;
+                return next;
+              });
+              toast.error('La subida falló. Toca el ícono de reintento en el archivo.');
+              return;
+            }
+
+            // Snap this sub-batch to 100% and swap temps for server entries.
+            setUploadProgress(prev => {
+              const next = { ...prev };
+              chunkTemps.forEach(tf => { next[tf.tempId] = 100; });
+              return next;
+            });
+            const failedServerFiles = response.files.filter((f: any) => f?.success === false);
+            // A video whose audio alone reached the server: attaching it again
+            // uploads it whole (frames, subtitles, on-screen text need it).
+            files.forEach((file, idx) => {
+              if (isExtracted(file) && response.files[idx]?.success !== false && mediaKindOf(chunk.files[idx]) === 'video') {
+                extractedSourceMemory().remember(chunk.files[idx]);
+              }
+            });
+            if (failedServerFiles.length > 0) {
+              failedChunkCount += 1;
+              const grouped: Record<string, number> = {};
+              failedServerFiles.forEach((f: any) => {
+                const reason = f?.error || 'No se pudo procesar el archivo.';
+                grouped[reason] = (grouped[reason] || 0) + 1;
+              });
+              Object.entries(grouped).forEach(([reason, n]) => {
+                toast.error(n > 1 ? `${reason} (${n} archivos)` : reason);
+              });
+            }
+            const merged = response.files.map((f: any, idx: number) => {
+              const failed = f?.success === false || (f?.processingStage || f?.stage) === 'failed';
+              const processingStage = f?.processingStage || f?.stage || null;
+              return {
+                ...f,
+                // Rejected parts in a receipt carry just an index and an error.
+                // Keep a recognizable local label without inventing an upload id.
+                ...(f.success === false ? {
+                  name: chunkTemps[idx]?.name || f.name || f.originalName,
+                  size: chunkTemps[idx]?.size ?? f.size,
+                  type: chunkTemps[idx]?.type || f.type || f.mimeType,
+                } : {}),
+                // Keep the tempId so chip identity (animations, hash bookkeeping,
+                // cancel tracking) survives the temp → server swap.
+                tempId: chunkTemps[idx]?.tempId ?? f.tempId,
+                file: chunkTemps[idx]?.file ?? f.file,
+                preview: chunkTemps[idx]?.preview ?? f.preview,
+                sourceChannel,
+                relativePath: chunkTemps[idx]?.relativePath || null,
+                longPasteMeta: chunkTemps[idx]?.longPasteMeta ?? f.longPasteMeta,
+                isLongPasteDocument: chunkTemps[idx]?.isLongPasteDocument || Boolean(f.isLongPasteDocument),
+                mediaMeta: chunkTemps[idx]?.mediaMeta ?? f.mediaMeta ?? null,
+                processingStage,
+                status: failed
+                  ? ('failed' as const)
+                  : isActiveProcessingStage(processingStage)
+                    ? ('processing' as const)
+                    : ('ready' as const),
+                uploadError: failed ? (f?.error || 'No se pudo procesar el archivo.') : f?.uploadError,
+              };
+            // A chip removed while its upload was in flight acts as CANCEL —
+            // do not resurrect it when the XHR completes.
+            }).filter((m: any, idx: number) => !cancelledTempIdsRef.current.has(chunkTemps[idx]?.tempId));
+            acceptedUploads += merged.filter((m: any) => m.status !== 'failed' && resolveUploadFileId(m)).length;
+            setUploadedFiles((cur: any[]) => {
+              if (!visit.current()) return cur
+              const byTemp = new Map(merged.map((m: any) => [m.tempId, m]));
+              // Swap each temp chip in place and only if it is still in the
+              // composer, so drop order and manual reordering are kept, and a
+              // chip removed or cleared (e.g. by Nuevo chat) is never brought back.
+              let keptChunkTemp = false;
+              const next = cur.map((f: any) => {
+                if (!chunkTempIds.has(f.tempId)) return f;
+                keptChunkTemp = true;
+                return byTemp.get(f.tempId)
+                  ?? { ...f, status: 'failed', uploadError: 'Respuesta sin archivos' };
+              });
+              // Server entries with no temp chip of their own (more files than
+              // were sent) are still appended, as before, while the batch is
+              // still in the composer.
+              if (keptChunkTemp) {
+                merged.forEach((m: any) => { if (!chunkTempIds.has(m.tempId)) next.push(m); });
+              }
+              uploadedFilesRef.current = next;
+              return next;
+            });
+            chunkTemps.forEach(tf => {
+              const mergedFile = merged.find((file: any) => file.tempId === tf.tempId);
+              if (!mergedFile || !(tf.file instanceof File) || !String(tf.type || "").startsWith("image/")) return;
+              void recognizeImageWithRetry(tf.file).then((ocr) => {
+                if (!ocr.text || !visit.current()) return;
+                setUploadedFiles((cur: any[]) => {
+                  if (!visit.current()) return cur
+                  const next = cur.map((f: any) =>
+                    f.tempId === tf.tempId
+                      ? {
+                          ...f,
+                          extractedText: ocr.text,
+                          ocr: {
+                            ...(f.ocr || {}),
+                            confidence: ocr.confidence,
+                            provider: "tesseract.js",
+                            clientPreprocess: true,
+                            retries: ocr.retries,
+                          },
+                        }
+                      : f
+                  );
+                  uploadedFilesRef.current = next;
+                  return next;
+                });
+              }).catch(() => {});
+            });
+
+            setTimeout(() => {
+              if (!visit.current()) return
+              setUploadProgress(prev => {
+                const next = { ...prev };
+                chunkTemps.forEach(tf => { delete next[tf.tempId]; });
+                return next;
+              });
+            }, 500);
+          }
+
+          if (chunk.isolated && files.length === 1 && shouldUseChunkedUpload(files[0])) {
+            const response = await apiClient.uploadFileChunked(files[0], {
               sourceChannel,
               signal: chunkAbort.signal,
-              onProgress: reportChunkProgress,
+              createAnotherCopy,
+              resumeScope: JSON.stringify([
+                visit.destination.owner, visit.destination.workspaceId, visit.destination.projectId, visit.destination.chatId,
+              ]),
+              onProgress: (percent, _loaded, total, stats) => {
+                if (!visit.current() || chunkAbort.signal.aborted) return
+                const phase = stats?.phase || "uploading"
+                // Reading bytes for local verification is not network progress.
+                const preparedPercent = phase === "preparing" && total > 0
+                  ? 5 * Math.floor((stats.preparedBytes ?? 0) * 20 / total) : 0
+                if (phase === "uploading" || phase === "completing") reportChunkProgress(percent)
+                const stage = phase + ":" + preparedPercent
+                if (stage === lastUploadStage) return
+                lastUploadStage = stage
+                setUploadedFiles((cur: any[]) => {
+                  if (!visit.current()) return cur
+                  const next = cur.map(f => f.status === "uploading" && chunkTempIds.has(f.tempId)
+                    ? { ...f, uploadPhase: phase, preparedPercent } : f)
+                  uploadedFilesRef.current = next
+                  return next
+                })
+              },
               clientExtracted: prepared.clientExtracted.get(files[0]) ?? null,
               // A re-extraction is a different encode (new Ogg serials) of the
               // same size and date: never join it to an older session's parts.
               ...(isExtracted(files[0]) ? { resume: false } : {}),
             })
-            : await apiClient.uploadFiles(filesToFileList(files), {
+            if (visit.current()) accept(response)
+            return
+          }
+
+          // Never recover by sending another multipart request. The original
+          // order identifies the parts even after a reorder or chip removal.
+          await visit.receipts.submit({
+            ids: chunkTemps.map(tf => tf.tempId), index: chunkIndex,
+            chatId: visit.destination.chatId, signal: visit.signal,
+            current: () => visit.current() && !chunkAbort.signal.aborted &&
+              chunkTemps.some(tf => !cancelledTempIdsRef.current.has(tf.tempId)),
+            send: ({ key, chatId }) => apiClient.uploadFiles(filesToFileList(files), {
               sourceChannel,
-              idempotencyKey: `${idempotencyKey}-${chunkIndex + 1}`,
+              idempotencyKey: key, uploadReceipt: { chatId },
               asyncProcessing: true,
               signal: chunkAbort.signal,
               onProgress: reportChunkProgress,
               ...(extractedByIndex.some(Boolean) ? { clientExtracted: extractedByIndex } : {}),
-            });
-
-          if (!response.files) {
-            failedChunkCount += 1;
-            setUploadedFiles((cur: any[]) => {
-              const next = cur.map(f => chunkTempIds.has(f.tempId) ? { ...f, status: 'failed', uploadError: 'Respuesta sin archivos' } : f);
-              uploadedFilesRef.current = next;
-              return next;
-            });
-            toast.error('La subida falló. Toca el ícono de reintento en el archivo.');
-            return;
-          }
-
-          // Snap this sub-batch to 100% and swap temps for server entries.
-          setUploadProgress(prev => {
-            const next = { ...prev };
-            chunkTemps.forEach(tf => { next[tf.tempId] = 100; });
-            return next;
-          });
-          const failedServerFiles = response.files.filter((f: any) => f?.success === false);
-          // A video whose audio alone reached the server: attaching it again
-          // uploads it whole (frames, subtitles, on-screen text need it).
-          files.forEach((file, idx) => {
-            if (isExtracted(file) && response.files[idx]?.success !== false && mediaKindOf(chunk.files[idx]) === 'video') {
-              extractedSourceMemory().remember(chunk.files[idx]);
-            }
-          });
-          if (failedServerFiles.length > 0) {
-            failedChunkCount += 1;
-            const grouped: Record<string, number> = {};
-            failedServerFiles.forEach((f: any) => {
-              const reason = f?.error || 'No se pudo procesar el archivo.';
-              grouped[reason] = (grouped[reason] || 0) + 1;
-            });
-            Object.entries(grouped).forEach(([reason, n]) => {
-              toast.error(n > 1 ? `${reason} (${n} archivos)` : reason);
-            });
-          }
-          const merged = response.files.map((f: any, idx: number) => {
-            const failed = f?.success === false || (f?.processingStage || f?.stage) === 'failed';
-            const processingStage = f?.processingStage || f?.stage || null;
-            return {
-              ...f,
-              // Keep the tempId so chip identity (animations, hash bookkeeping,
-              // cancel tracking) survives the temp → server swap.
-              tempId: chunkTemps[idx]?.tempId ?? f.tempId,
-              file: chunkTemps[idx]?.file ?? f.file,
-              preview: chunkTemps[idx]?.preview ?? f.preview,
-              sourceChannel,
-              relativePath: chunkTemps[idx]?.relativePath || null,
-              longPasteMeta: chunkTemps[idx]?.longPasteMeta ?? f.longPasteMeta,
-              isLongPasteDocument: chunkTemps[idx]?.isLongPasteDocument || Boolean(f.isLongPasteDocument),
-              mediaMeta: chunkTemps[idx]?.mediaMeta ?? f.mediaMeta ?? null,
-              processingStage,
-              status: failed
-                ? ('failed' as const)
-                : isActiveProcessingStage(processingStage)
-                  ? ('processing' as const)
-                  : ('ready' as const),
-              uploadError: failed ? (f?.error || 'No se pudo procesar el archivo.') : f?.uploadError,
-            };
-          // A chip removed while its upload was in flight acts as CANCEL —
-          // do not resurrect it when the XHR completes.
-          }).filter((m: any, idx: number) => !cancelledTempIdsRef.current.has(chunkTemps[idx]?.tempId));
-          setUploadedFiles((cur: any[]) => {
-            const byTemp = new Map(merged.map((m: any) => [m.tempId, m]));
-            // Swap each temp chip in place and only if it is still in the
-            // composer, so drop order and manual reordering are kept, and a
-            // chip removed or cleared (e.g. by Nuevo chat) is never brought back.
-            let keptChunkTemp = false;
-            const next = cur.map((f: any) => {
-              if (!chunkTempIds.has(f.tempId)) return f;
-              keptChunkTemp = true;
-              return byTemp.get(f.tempId)
-                ?? { ...f, status: 'failed', uploadError: 'Respuesta sin archivos' };
-            });
-            // Server entries with no temp chip of their own (more files than
-            // were sent) are still appended, as before, while the batch is
-            // still in the composer.
-            if (keptChunkTemp) {
-              merged.forEach((m: any) => { if (!chunkTempIds.has(m.tempId)) next.push(m); });
-            }
-            uploadedFilesRef.current = next;
-            return next;
-          });
-          chunkTemps.forEach((tf, idx) => {
-            const mergedFile = merged[idx];
-            if (!mergedFile || !(tf.file instanceof File) || !String(tf.type || "").startsWith("image/")) return;
-            void recognizeImageWithRetry(tf.file).then((ocr) => {
-              if (!ocr.text) return;
+            }),
+            read: (intent, signal) => apiClient.getUploadReceipt(intent, signal),
+            accept,
+            hold: (message, checking) => {
               setUploadedFiles((cur: any[]) => {
-                const next = cur.map((f: any) =>
-                  f.tempId === tf.tempId
-                    ? {
-                        ...f,
-                        extractedText: ocr.text,
-                        ocr: {
-                          ...(f.ocr || {}),
-                          confidence: ocr.confidence,
-                          provider: "tesseract.js",
-                          clientPreprocess: true,
-                          retries: ocr.retries,
-                        },
-                      }
-                    : f
-                );
-                uploadedFilesRef.current = next;
-                return next;
-              });
-            }).catch(() => {});
-          });
-
-          setTimeout(() => {
-            setUploadProgress(prev => {
-              const next = { ...prev };
-              chunkTemps.forEach(tf => { delete next[tf.tempId]; });
-              return next;
-            });
-          }, 500);
+                if (!visit.current()) return cur
+                const next = cur.map(f => chunkTempIds.has(f.tempId)
+                  ? { ...f, status: 'failed', uploadError: message, uploadCheck: true, checkingUpload: checking } : f)
+                uploadedFilesRef.current = next
+                return next
+              })
+              if (!checking) {
+                failedChunkCount += 1
+                toast.info(message)
+              }
+            },
+          })
         } catch (chunkError: any) {
+          if (!visit.current()) return
           // Cancelled by the user (every chip removed): no failure toast, the
           // chips are already gone.
           if (chunkError?.name === 'AbortError' && chunkTemps.every(tf => cancelledTempIdsRef.current.has(tf.tempId))) return;
@@ -10021,13 +9678,15 @@ But first, you need to connect your Spotify account securely using the button be
           console.error('File upload chunk failed:', chunkError);
           const reason = chunkError?.message || 'Error de subida';
           setUploadedFiles((cur: any[]) => {
-            const next = cur.map(f => chunkTempIds.has(f.tempId) ? { ...f, status: 'failed', uploadError: reason } : f);
+            if (!visit.current()) return cur
+            const next = cur.map(f => chunkTempIds.has(f.tempId)
+              ? { ...f, status: 'failed', uploadError: reason, needsCopyConfirmation: chunkError?.needsCopyConfirmation === true } : f);
             uploadedFilesRef.current = next;
             return next;
           });
           toast.error(reason);
         } finally {
-          chunkTemps.forEach(tf => uploadAbortByTempRef.current.delete(tf.tempId));
+          if (visit.current()) chunkTemps.forEach(tf => uploadAbortByTempRef.current.delete(tf.tempId));
         }
       };
 
@@ -10036,13 +9695,16 @@ But first, you need to connect your Spotify account securely using the button be
       // settles every failure itself, so the queue only sequences the work.
       await runUploadQueue(
         uploadChunks.map((chunk, chunkIndex) => ({ id: String(chunkIndex), run: (signal: AbortSignal) => processChunk(chunk, chunkIndex, signal) })),
-        { concurrency: uploadConcurrencyFor(uploadChunks.length, DEFAULT_PARALLEL_UPLOADS) },
+        { concurrency: uploadConcurrencyFor(uploadChunks.length, DEFAULT_PARALLEL_UPLOADS), signal: visit.signal },
       ).done;
+      if (!visit.current()) return false
 
       if (filesToUpload.length >= 25 && failedChunkCount === 0) {
         toast.success(`${filesToUpload.length} archivos recibidos. SiraGPT los analizará en segundo plano.`);
       }
+      return failedChunkCount === 0 && acceptedUploads === filesToUpload.length;
     } catch (error: any) {
+      if (!visit.current()) return false
       console.error('File upload failed:', error);
       const reason = error?.message || 'Error de subida';
       toast.error(reason);
@@ -10050,6 +9712,7 @@ But first, you need to connect your Spotify account securely using the button be
       // re-dragging the file.
       const tempIds = new Set(tempFiles.map(tf => tf.tempId));
       setUploadedFiles((cur: any[]) => {
+        if (!visit.current()) return cur
         const next = cur.map(f => tempIds.has(f.tempId) ? { ...f, status: 'failed', uploadError: reason } : f);
         uploadedFilesRef.current = next;
         return next;
@@ -10057,21 +9720,30 @@ But first, you need to connect your Spotify account securely using the button be
       // Previews are intentionally KEPT alive on failure so the chip
       // can render its thumbnail next to the retry button.
     } finally {
-      activeUploadsRef.current = Math.max(0, activeUploadsRef.current - 1);
-      setIsUploading(activeUploadsRef.current > 0);
-      setUploadProgress(prev => {
-        const next = { ...prev };
-        tempFiles.forEach(tf => { delete next[tf.tempId]; });
-        return next;
-      });
+      if (visit.current()) {
+        activeUploadsRef.current = Math.max(0, activeUploadsRef.current - 1);
+        setIsUploading(activeUploadsRef.current > 0);
+        setUploadProgress(prev => {
+          const next = { ...prev };
+          tempFiles.forEach(tf => { delete next[tf.tempId]; });
+          return next;
+        });
+      }
     }
-  }, [chatType, setUploadedFiles]);
+  }, [chatType, setUploadedFiles, uploadVisit]);
 
   /**
    * Retry an upload that previously failed. Reuses the in-memory File
    * object stored on the chip — no need for the user to re-drop.
    */
   const retryUpload = React.useCallback(async (failedFile: any) => {
+    if (failedFile.uploadCheck) {
+      // Checking a lost receipt has no path to handleAndUploadFiles, even
+      // after a 404, a late callback, or a change of account.
+      const visit = uploadVisit.capture()
+      if (visit?.current() && visit.files.has(failedFile.file)) await visit.receipts.check(failedFile.tempId)
+      return
+    }
     const durableId = resolveUploadFileId(failedFile);
     if (durableId && (isAudioComposerFile(failedFile) || isVideoComposerFile(failedFile))) {
       updateUploadedFileById(durableId, (current: any) => ({ ...current, status: "processing", processingStage: "uploaded", processingError: null, uploadError: null }));
@@ -10088,21 +9760,38 @@ But first, you need to connect your Spotify account securely using the button be
       return;
     }
     const hashKey = failedFile.tempId || failedFile.id;
-    const failedHash = attachmentHashByIdRef.current.get(hashKey);
-    if (failedHash) attachmentHashesRef.current.delete(failedHash);
-    attachmentHashByIdRef.current.delete(hashKey);
-    setUploadedFiles((cur: any[]) => {
-      const next = cur.filter(f => (f.tempId || f.id) !== hashKey);
-      uploadedFilesRef.current = next;
-      return next;
-    });
-    await handleAndUploadFiles(filesToFileList([localFile]), failedFile.sourceChannel || 'retry');
-  }, [handleAndUploadFiles, setUploadedFiles, updateUploadedFileById]);
+    const send = async (anotherCopy: boolean) => {
+      const failedHash = attachmentHashByIdRef.current.get(hashKey);
+      if (failedHash) attachmentHashesRef.current.delete(failedHash);
+      attachmentHashByIdRef.current.delete(hashKey);
+      setUploadedFiles((cur: any[]) => {
+        const next = cur.filter(f => (f.tempId || f.id) !== hashKey);
+        uploadedFilesRef.current = next;
+        return next;
+      });
+      await handleAndUploadFiles(filesToFileList([localFile]), failedFile.sourceChannel || 'retry', anotherCopy);
+    }
+    if (!failedFile.needsCopyConfirmation) return send(false)
+    const visit = uploadVisit.capture()
+    if (!visit?.current() || !visit.files.has(localFile)) return
+    let accepted = false
+    setCopyChoice({
+      name: localFile.name,
+      accept() {
+        if (accepted || !visit.current() || !uploadedFilesRef.current.some(
+          f => f.tempId === failedFile.tempId && f.file === localFile && f.needsCopyConfirmation,
+        )) return
+        accepted = true
+        void send(true)
+      },
+    })
+  }, [handleAndUploadFiles, setUploadedFiles, updateUploadedFileById, uploadVisit]);
 
   React.useEffect(() => {
-    handlePasteCaptureActionRef.current = (action: PasteCaptureAction, result: PasteCaptureResult) => {
+    handlePasteCaptureActionRef.current = (action, result, source) => {
       if (action === "attach_document") {
-        const documentFile = createLongPasteDocumentFile(result.normalizedText);
+        // Never replace sanitized Markdown with the clipboard's plain mirror.
+        const documentFile = createLongPasteDocumentFile(source === "text/plain" ? result.rawText : result.normalizedText);
         const { accepted, rejected } = validateBatch([documentFile], {
           existingCount: uploadedFilesRef.current.length,
           existingMediaCount: uploadedFilesRef.current.filter(isMediaUpload).length,
@@ -10146,6 +9835,7 @@ But first, you need to connect your Spotify account securely using the button be
   const handleDragIn = (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    if (studio) return;
     dragCounter.current++;
     if (dtHasFiles(e.dataTransfer)) {
       setIsDragging(true);
@@ -10155,6 +9845,7 @@ But first, you need to connect your Spotify account securely using the button be
   const handleDragOut = (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    if (studio) return;
     dragCounter.current--;
     if (dragCounter.current === 0) {
       setIsDragging(false);
@@ -10162,6 +9853,7 @@ But first, you need to connect your Spotify account securely using the button be
   };
 
   const handleDrop = async (e: React.DragEvent) => {
+    if (studio) { e.preventDefault(); e.stopPropagation(); return }
     if (!dtHasFiles(e.dataTransfer)) {
       setIsDragging(false);
       dragCounter.current = 0;
@@ -10173,8 +9865,10 @@ But first, you need to connect your Spotify account securely using the button be
     dragCounter.current = 0;
     // Traverse dropped directories + subfolders synchronously captured from DataTransfer
     // before awaiting, or fall back to flat file extraction.
+    const visit = uploadVisit.capture()
+    if (!visit) return
     const all = await extractFilesFromDataTransferAsync(e.dataTransfer);
-    if (all.length === 0) return;
+    if (!visit.current() || all.length === 0) return;
     const { accepted, rejected } = validateBatch(all, {
       existingCount: uploadedFilesRef.current.length,
       existingMediaCount: uploadedFilesRef.current.filter(isMediaUpload).length,
@@ -10217,6 +9911,7 @@ But first, you need to connect your Spotify account securely using the button be
   // appears regardless of where the drag is hovering.
   React.useEffect(() => {
     const onDragEnter = (e: DragEvent) => {
+      if (studio) return;
       if (!e.dataTransfer || !e.dataTransfer.types || !e.dataTransfer.types.includes('Files')) return;
       e.preventDefault();
       dragCounter.current++;
@@ -10236,6 +9931,7 @@ But first, you need to connect your Spotify account securely using the button be
       if (dragCounter.current === 0) setIsDragging(false);
     };
     const onDrop = async (e: DragEvent) => {
+      if (studio) { e.preventDefault(); return }
       if (!e.dataTransfer) return;
       const target = e.target;
       if (
@@ -10246,8 +9942,10 @@ But first, you need to connect your Spotify account securely using the button be
       e.preventDefault();
       setIsDragging(false);
       dragCounter.current = 0;
+      const visit = uploadVisit.capture()
+      if (!visit) return
       const all = await extractFilesFromDataTransferAsync(e.dataTransfer);
-      if (all.length === 0) return;
+      if (!visit.current() || all.length === 0) return;
       const { accepted, rejected } = validateBatch(all, {
         existingCount: uploadedFilesRef.current.length,
         existingMediaCount: uploadedFilesRef.current.filter(isMediaUpload).length,
@@ -10283,7 +9981,7 @@ But first, you need to connect your Spotify account securely using the button be
       window.removeEventListener('drop', onDrop);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [studio, uploadVisit, handleAndUploadFiles]);
 
   // Hand-off from GlobalDropRedirector — when a file is dropped on a
   // non-/chat page the redirector navigates here and stashes the
@@ -10397,7 +10095,8 @@ But first, you need to connect your Spotify account securely using the button be
           case 'text-snippet-chip':
             // "PEGADO" chip — long pasted text becomes an expandable,
             // removable .txt attachment to keep the bar clean.
-            handlePasteCaptureActionRef.current('attach_document', analyzePastedContent(action.text));
+            handlePasteCaptureActionRef.current('attach_document', analyzePastedContent(action.text),
+              action.text === text ? 'text/plain' : undefined);
             break;
           case 'rich-html': {
             // Word / Google Docs rich paste → sanitized Markdown that
@@ -10472,6 +10171,7 @@ But first, you need to connect your Spotify account securely using the button be
   // isn't focused (e.g., user paste into the canvas while reading a
   // previous message). Matches Slack/Discord UX.
   React.useEffect(() => {
+    if (studio) return
     const onDocPaste = (e: ClipboardEvent) => {
       // CRITICAL: skip if the React onPaste handler on the textarea
       // already handled this event — `defaultPrevented` is set by the
@@ -10502,7 +10202,7 @@ But first, you need to connect your Spotify account securely using the button be
     };
     document.addEventListener('paste', onDocPaste);
     return () => document.removeEventListener('paste', onDocPaste);
-  }, [handleClipboardPaste]);
+  }, [handleClipboardPaste, studio]);
 
   // Soft rate-limit queue — instead of dropping a message when the
   // composer is busy streaming a prior turn, we park it in this ref and
@@ -10515,144 +10215,284 @@ But first, you need to connect your Spotify account securely using the button be
   const queuedSendSucceededRef = React.useRef<Map<string, boolean>>(new Map());
   const queueDrainClaimsRef = React.useRef<Set<string>>(new Set());
   const hydratedQueueOwnerRef = React.useRef("");
+  const queueSessionRef = React.useRef<ComposerQueueSession | null>(null)
+  const [peerQueues, setPeerQueues] = React.useState<{ owner: string; chats: Set<string | null>; coordinated: boolean } | null>(null)
   const queueOwnerId = user?.id ? String(user.id) : "";
-  // Reactive mirror of the per-chat queued-message count so the composer can
-  // SHOW the user that their extra tasks (sent while the agent is thinking)
-  // are queued and will run in order. The ref above is the source of truth;
-  // this state just drives the visible "N en cola" chip.
-  const [queuedCount, setQueuedCount] = React.useState(0);
+  const returningReader = useReviewedReadings(queueOwnerId, currentChatId, {
+    projectId: currentChat?.projectId,
+    relatedProjectId: currentChat?.project?.id,
+    workspaceId: codeWorkspace?.projectId,
+  })
+  const readerFindRef = React.useRef<FindInReader | null>(null)
+  const readerSession = useReaderBrowserSession(queueOwnerId, currentChatId, readerOpen || (computerPanelOpen && readerVisit))
+  // Drain claims live in refs. Publish a snapshot on queue mutations so
+  // a background completion cannot overwrite the active chat's count.
+  const [queueSnapshot, setQueueSnapshot] = React.useState<readonly PersistedComposerQueueItem[]>([])
   const [queueHydrationVersion, setQueueHydrationVersion] = React.useState(0);
   const activeQueueChatId = currentChat?.id ?? unboundComposerChatId;
-  const getActiveQueueChatId = React.useCallback(
-    () => currentChatIdRef.current ?? unboundComposerChatIdRef.current,
-    [],
-  );
-  const queuedDisplayMessages = React.useMemo(() => projectQueuedComposerMessages({
-    items: pendingMsgQueueRef.current,
-    ownerId: queueOwnerId,
-    chatId: activeQueueChatId,
-    messages: currentChat?.messages ?? EMPTY_CHAT_MESSAGES,
-  }), [queueHydrationVersion, queuedCount, currentChat?.messages, activeQueueChatId, queueOwnerId]);
-  const syncQueuedCount = React.useCallback((chatId?: string | null) => {
-    const cid = chatId ?? getActiveQueueChatId();
-    setQueuedCount(pendingMsgQueueRef.current.filter((q) => q.chatId === cid).length);
-  }, [getActiveQueueChatId]);
+  const syncQueuedCount = React.useCallback(() => {
+    setQueueSnapshot(pendingMsgQueueRef.current.map(item => ({ ...item })))
+  }, [])
+  const activeQueue = React.useMemo(() => queueSnapshot.filter(item =>
+    item.ownerId === queueOwnerId && (item.chatId === activeQueueChatId || (!currentChatId && item.chatId === null && item.paused))),
+    [queueSnapshot, queueOwnerId, activeQueueChatId, currentChatId])
+  const queuedCount = activeQueue.length
+  const pausedQueue = activeQueue.some(item => item.paused)
+  const unconfirmedQueue = activeQueue.find(item => item.paused && item.dispatching)
+  const peerQueue = peerQueues?.owner === queueOwnerId && (peerQueues.chats.has(activeQueueChatId) || (!currentChatId && peerQueues.chats.has(null)))
+  const reviewOnly = peerQueues?.owner === queueOwnerId && !peerQueues.coordinated
+  const peerNotice = reviewOnly ? "queuePeerUnverified" : "queuePeer"
+  const localQueueReview = reviewOnly && !peerQueue && !unconfirmedQueue && activeQueue.some(item => item.paused && !item.tabLease)
+  // Orphans from an unfinished previous visit can only be reviewed on home.
+  // Never adopt a null row into a new conversation.
+  const reviewQueueChatId = !currentChatId && activeQueue.some(item => item.chatId === null && item.paused)
+    ? null : activeQueueChatId
+  const queuedDisplayMessages = React.useMemo(() => {
+    if (!activeQueue.length) return []
+    const project = (chatId: string | null) => projectQueuedComposerMessages({
+      items: activeQueue, ownerId: queueOwnerId, chatId,
+      messages: currentChat?.messages ?? EMPTY_CHAT_MESSAGES,
+    })
+    return currentChatId ? project(currentChatId) : [...project(null), ...project(activeQueueChatId)]
+  }, [activeQueue, currentChat?.messages, currentChatId, activeQueueChatId, queueOwnerId])
 
   const persistComposerQueue = React.useCallback(() => {
-    if (!queueOwnerId) return false;
-    return writePersistedComposerQueue(queueOwnerId, pendingMsgQueueRef.current);
+    const session = queueSessionRef.current
+    if (!session || session.ownerId !== queueOwnerId) return Promise.resolve(false)
+    return session.save(pendingMsgQueueRef.current)
   }, [queueOwnerId]);
 
   const pauseQueuedMessage = React.useCallback((id: string) => {
-    const result = pausePersistedComposerQueueItem(queueOwnerId, id, pendingMsgQueueRef.current);
-    pendingMsgQueueRef.current = result.items;
-    syncQueuedCount(getActiveQueueChatId());
+    const entry = pendingMsgQueueRef.current.find(item => item.id === id);
+    if (!entry) return;
+    entry.paused = true;
+    persistComposerQueue();
+    syncQueuedCount()
     setQueueHydrationVersion(version => version + 1);
-  }, [getActiveQueueChatId, queueOwnerId, syncQueuedCount]);
+  }, [persistComposerQueue, syncQueuedCount]);
 
+  // Bind follow-ups on confirmed creation only. A sidebar click while a
+  // new chat is loading is not evidence that it owns the waiting messages.
+  const queueOwnerRef = React.useRef(queueOwnerId)
+  queueOwnerRef.current = queueOwnerId
+  // A retry is admitted by the server for one completed attempt. Reserve
+  // its own chat synchronously while asking, then pass the receipt to the
+  // existing background poll. A hidden chat can pick up that receipt later.
+  const retryHost = React.useMemo<TaskRetryHost | null>(() => {
+    const chatId = currentChatId
+    const ownerId = queueOwnerId
+    if (!chatId || !ownerId) return null
+    return { ownerId, chatId, reserve(taskId, messageId) {
+      const chat = currentChatRef.current
+      if (ownerId !== queueOwnerRef.current || chatId !== currentChatIdRef.current ||
+          chat?.id !== chatId || isCurrentChatStreaming || sendInFlightChatsRef.current.has(chatId) ||
+          agentTaskRecoveryControllersRef.current.has(chatId) || activeLocalJobChatIdsRef.current.has(chatId) ||
+          localJobControllersRef.current.has(chatId) || taskRetryLocksRef.current.has(chatId)) return null
+      const messages = chat.messages || []
+      const index = findRecoveredAgentAssistantIndex(messages, { chatId, taskId })
+      if (index < 0 || messages[index].id !== messageId) return null
+      const lock = Symbol()
+      taskRetryLocksRef.current.set(chatId, lock)
+      markLocalJobBusy(chatId)
+      const owns = () => taskRetryLocksRef.current.get(chatId) === lock && ownerId === queueOwnerRef.current
+      return {
+        release() {
+          if (!owns()) return
+          taskRetryLocksRef.current.delete(chatId)
+          markLocalJobIdle(chatId)
+        },
+        follow(jobId, after = 0) {
+          if (!owns()) return false
+          taskRetryLocksRef.current.delete(chatId)
+          terminalAgentTaskIdsByChatRef.current.get(chatId)?.delete(taskId)
+          manualTaskTargetsRef.current.set(chatId, { taskId, jobId, after, messageId })
+          agentTaskIdsByChatRef.current.set(chatId, taskId)
+          if (currentChatIdRef.current === chatId) setAgentTaskRecoveryHydrationNonce(value => value + 1)
+          return true
+        },
+      }
+    } }
+  }, [currentChatId, isCurrentChatStreaming, markLocalJobBusy, markLocalJobIdle, queueOwnerId])
+
+  const researchActions = React.useMemo(() => {
+    const inConversation = () => Boolean(queueOwnerId && currentChatId && queueOwnerRef.current === queueOwnerId
+      && currentChatIdRef.current === currentChatId && !isUnboundComposerQueueChatId(currentChatId))
+    return {
+      scope: workspaceScope,
+      followUp: (prompt: string) => {
+        if (!inConversation()) return false
+        setInput(previous => previous.endsWith(prompt) ? previous : previous ? previous + "\n\n" + prompt : prompt)
+        setActiveSearchActivityId(null)
+        requestAnimationFrame(() => { if (inConversation()) textareaRef.current?.focus() })
+        return true
+      },
+      create: (request: ResearchArtifactRequest) => {
+        const chat = currentChatRef.current
+        if (!inConversation() || !chat?.id || chat.id !== currentChatId) {
+          toast.error("Vuelve a abrir la investigación desde su conversación.")
+          return false
+        }
+        const issue = researchArtifactIssue(request)
+        if (issue) {
+          toast.error(issue)
+          return false
+        }
+        const latch = sendInFlightChatsRef.current
+        if (isCurrentChatStreaming || activeLocalJobChatIdsRef.current.has(chat.id) || latch.has(chat.id)
+          || isUploading || pendingMsgQueueRef.current.some(item => item.ownerId === queueOwnerId && item.chatId === chat.id)) {
+          toast.info("Termina los envíos pendientes en este chat antes de crear el archivo.")
+          return false
+        }
+        latch.add(chat.id)
+        setActiveSearchActivityId(null)
+        void addMessage(researchArtifactLabel(request), [], chat, false, "doc", {
+          researchArtifact: request, preserveComposerAttachments: true, idempotencyKey: safeUUID(),
+        }).then(started => {
+          if (!started && inConversation()) toast.error("Revisa la conversación antes de crear el archivo.")
+        }).catch(() => {
+          if (inConversation()) toast.error("No se pudo iniciar la creación del archivo.")
+        }).finally(() => latch.delete(chat.id))
+        return true
+      },
+    }
+  }, [workspaceScope, queueOwnerId, currentChatId, isCurrentChatStreaming, isUploading, setActiveSearchActivityId, addMessage])
   const adoptUnboundQueueForChat = React.useCallback((
     previousChatId: string | null | undefined,
     nextChatId: string | null | undefined,
   ) => {
-    const realId = typeof nextChatId === "string" ? nextChatId.trim() : "";
-    const prevId = typeof previousChatId === "string" ? previousChatId.trim() || null : null;
-    if (!realId || isUnboundComposerQueueChatId(realId) || !isUnboundComposerQueueChatId(prevId)) {
-      return false;
+    if (!queueOwnerId || queueOwnerRef.current !== queueOwnerId || !previousChatId || !nextChatId) return false
+    const adopted = adoptUnboundComposerQueueItems(
+      pendingMsgQueueRef.current, nextChatId, previousChatId, queueOwnerId, false,
+    )
+    if (!adopted.changed) return false
+    pendingMsgQueueRef.current = adopted.items
+    void persistComposerQueue()
+    syncQueuedCount()
+    setQueueHydrationVersion(version => version + 1)
+    return true
+  }, [persistComposerQueue, queueOwnerId, syncQueuedCount])
+  adoptUnboundQueueForChatRef.current = adoptUnboundQueueForChat
+
+  const previousQueueScope = React.useRef({ owner: queueOwnerId, chat: currentChatId })
+  React.useLayoutEffect(() => {
+    const previous = previousQueueScope.current
+    previousQueueScope.current = { owner: queueOwnerId, chat: currentChatId }
+    if (previous.owner !== queueOwnerId || (previous.chat !== null && currentChatId === null)) {
+      rotateUnboundComposerChatId()
     }
-    const stored = queueOwnerId ? readPersistedComposerQueue(queueOwnerId) : [];
-    const seenIds = new Set(stored.map((entry) => entry.id));
-    const base = [...stored];
-    for (const entry of pendingMsgQueueRef.current) {
-      const entryKey = typeof entry.chatId === "string" ? entry.chatId.trim() || null : null;
-      if ((!queueOwnerId || entryKey === prevId) && !seenIds.has(entry.id)) {
-        base.push(entry);
-        seenIds.add(entry.id);
+  }, [currentChatId, queueOwnerId, rotateUnboundComposerChatId])
+
+  function bindCreatedChat(id: string, temporaryId: string | null = null, background = false) {
+    if (!queueOwnerId || queueOwnerRef.current !== queueOwnerId || !isUnboundComposerQueueChatId(currentChatId)) return
+    if (!background) {
+      bindChat(id, temporaryId)
+      if (chatDraft.adoptTemporary(temporaryId || null, id)) {
+        uploadVisit.adopt(temporaryId || null, id)
+        composerSkills.bind(id, temporaryId || null)
+        if (temporaryId && currentChatIdRef.current === temporaryId) returningReader.confirmTemporary(temporaryId, id)
       }
+      bindSourcesChat(id, temporaryId || currentChatId)
     }
-    const adopted = adoptUnboundComposerQueueItems(base, realId, prevId);
-    if (!adopted.changed) return false;
-    pendingMsgQueueRef.current = adopted.items;
-    persistComposerQueue();
-    syncQueuedCount(currentChatIdRef.current ?? realId);
-    setQueueHydrationVersion((version) => version + 1);
-    return true;
-  }, [persistComposerQueue, queueOwnerId, syncQueuedCount]);
-  adoptUnboundQueueForChatRef.current = adoptUnboundQueueForChat;
-
-  const prevComposerChatIdRef = React.useRef<string | null>(currentChat?.id ?? null);
-  React.useEffect(() => {
-    const previousChatId = prevComposerChatIdRef.current;
-    const nextChatId = currentChat?.id ?? null;
-    prevComposerChatIdRef.current = nextChatId;
-    // Entering a brand-new conversation after any other chat rotates to a fresh
-    // unbound draft queue ID so independent new chats stay strictly isolated.
-    // Navigation/reload onto an existing chat never hijacks unresolved rows.
-    if (previousChatId != null && nextChatId == null) {
-      rotateUnboundComposerChatId();
-    }
-  }, [currentChat?.id, rotateUnboundComposerChatId]);
-
-  React.useEffect(() => {
-    if (typeof window === "undefined" || !queueOwnerId) return;
-    const targetKey = composerQueueStorageKey(queueOwnerId);
-    if (!targetKey) return;
-    const onStorage = (event: StorageEvent) => {
-      if (event.key !== null && event.key !== targetKey) return;
-      pendingMsgQueueRef.current = readPersistedComposerQueue(queueOwnerId);
-      syncQueuedCount(getActiveQueueChatId());
-      setQueueHydrationVersion((version) => version + 1);
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, [getActiveQueueChatId, queueOwnerId, syncQueuedCount]);
+    adoptUnboundQueueForChat(temporaryId || currentChatId || unboundComposerChatId, id)
+  }
 
   // Hydrate tasks that the user explicitly queued while another turn was
   // running. Unlike a plain ref, this survives refreshes and browser restarts.
   React.useEffect(() => {
+    if (hydratedQueueOwnerRef.current && hydratedQueueOwnerRef.current !== queueOwnerId) {
+      // Drop browser subscriptions on an identity change. This does not
+      // issue a server cancellation on behalf of the new account.
+      for (const controller of localJobControllersRef.current.values()) controller.abort()
+      for (const controller of agentTaskRecoveryControllersRef.current.values()) controller.abort()
+      localJobControllersRef.current.clear()
+      agentTaskRecoveryControllersRef.current.clear()
+      manualTaskTargetsRef.current.clear()
+      taskRetryLocksRef.current.clear()
+      terminalAgentTaskIdsByChatRef.current.clear()
+      agentTaskRecoveryWakeKeysRef.current.clear()
+      agentTaskIdsByChatRef.current.clear()
+      activeLocalJobChatIdsRef.current.clear()
+      currentAgentTaskIdRef.current = null
+      searchAbortControllerRef.current = null
+      setIsWebSearching(false)
+      syncActiveLocalJobs()
+    }
     if (!queueOwnerId) {
       pendingMsgQueueRef.current = [];
       queueDrainClaimsRef.current.clear();
       hydratedQueueOwnerRef.current = "";
-      syncQueuedCount(getActiveQueueChatId());
+      syncQueuedCount();
       setQueueHydrationVersion((version) => version + 1);
       return;
     }
-    const stored = readPersistedComposerQueue(queueOwnerId);
     if (hydratedQueueOwnerRef.current !== queueOwnerId) {
-      queueDrainClaimsRef.current.clear();
+      pendingMsgQueueRef.current = []
+      queueDrainClaimsRef.current.clear()
+      syncQueuedCount()
     }
-    const live = hydratedQueueOwnerRef.current === queueOwnerId
-      ? pendingMsgQueueRef.current
-      : [];
-    const byId = new Map<string, PersistedComposerQueueItem>();
-    for (const item of [...stored, ...live]) byId.set(item.id, item);
-    pendingMsgQueueRef.current = Array.from(byId.values());
-    hydratedQueueOwnerRef.current = queueOwnerId;
-    persistComposerQueue();
-    syncQueuedCount(getActiveQueueChatId());
-    // Refs do not trigger effects. This version makes the drain effect observe
-    // a queue restored from localStorage even if every busy flag stayed idle.
-    setQueueHydrationVersion((version) => version + 1);
-  }, [getActiveQueueChatId, persistComposerQueue, queueOwnerId, syncQueuedCount]);
+    hydratedQueueOwnerRef.current = queueOwnerId
+    const session = openComposerQueueSession({
+      ownerId: queueOwnerId,
+      onPeers(chats, coordinated) {
+        if (queueSessionRef.current === session && queueOwnerRef.current === queueOwnerId) {
+          setPeerQueues({ owner: queueOwnerId, chats, coordinated })
+        }
+      },
+      onInvalidate(ids) {
+        if (queueSessionRef.current !== session || queueOwnerRef.current !== queueOwnerId) return
+        pendingMsgQueueRef.current = pendingMsgQueueRef.current.filter(row => !ids.has(row.id))
+        syncQueuedCount()
+        setQueueHydrationVersion(version => version + 1)
+      },
+      onRestore(items) {
+        if (queueSessionRef.current !== session || queueOwnerRef.current !== queueOwnerId) return
+        const byId = new Map([...items, ...pendingMsgQueueRef.current].map(item => [item.id, item]))
+        pendingMsgQueueRef.current = Array.from(byId.values())
+        syncQueuedCount()
+        setQueueHydrationVersion((version) => version + 1)
+      },
+    })
+    queueSessionRef.current = session
+    return () => {
+      session.close()
+      if (queueSessionRef.current === session) queueSessionRef.current = null
+    }
+  }, [queueOwnerId, syncQueuedCount, syncActiveLocalJobs]);
 
-  React.useEffect(() => {
-    syncQueuedCount(activeQueueChatId);
-  }, [activeQueueChatId, syncQueuedCount]);
+  async function confirmDelivery(item: PersistedComposerQueueItem, result: Delivery, signal: AbortSignal) {
+    const session = queueSessionRef.current
+    const live = pendingMsgQueueRef.current.find(row => row.id === item.id)
+    if (!session || !live || !item.chatId) return false
+    const current = () => !signal.aborted && queueSessionRef.current === session &&
+      live.ownerId === queueOwnerRef.current && live.chatId === currentChatIdRef.current &&
+      live.ownerId === item.ownerId && live.chatId === item.chatId &&
+      live.idempotencyKey === item.idempotencyKey && live.msg === item.msg &&
+      live.paused === true && live.dispatching === true && !queueDrainClaimsRef.current.has(live.id) &&
+      pendingMsgQueueRef.current.includes(live) && Boolean(installQueueDelivery(currentChatRef.current, item, result))
+    return session.confirm(live, current, () => {
+      pendingMsgQueueRef.current = pendingMsgQueueRef.current.filter(row => row !== live)
+      setCurrentChat(prev => queueOwnerRef.current === item.ownerId ?
+        installQueueDelivery(prev, item, result) ?? prev : prev)
+      syncQueuedCount()
+      setQueueHydrationVersion(version => version + 1)
+      toast.success(tComposer("queueDelivered"))
+    })
+  }
 
   const restoreLastQueuedMessage = React.useCallback(() => {
-    const chatId = getActiveQueueChatId();
-    const index = pendingMsgQueueRef.current
-      .map((item) => item.chatId === chatId && !queueDrainClaimsRef.current.has(item.id))
-      .lastIndexOf(true);
+    const chatId = reviewQueueChatId;
+    const index = editableQueueIndex(pendingMsgQueueRef.current, queueOwnerRef.current, chatId, queueDrainClaimsRef.current);
     if (index < 0) return;
     const [item] = pendingMsgQueueRef.current.splice(index, 1);
     if (!item) return;
-    pendingMsgQueueRef.current = removePersistedComposerQueueItem(
-      queueOwnerId,
-      item.id,
-      pendingMsgQueueRef.current,
-    ).items;
-    syncQueuedCount(chatId);
+    if (item.paused) {
+      // A later message must not jump ahead while the first is in the composer.
+      const following = pendingMsgQueueRef.current.find(next =>
+        next.ownerId === item.ownerId && next.chatId === chatId && !queueDrainClaimsRef.current.has(next.id))
+      if (following) following.paused = true
+    }
+    persistComposerQueue();
+    syncQueuedCount();
     setQueueHydrationVersion((version) => version + 1);
     // Merge with what the user is composing right now instead of overwriting
     // it: the queued message goes first, the in-progress draft after it.
@@ -10673,26 +10513,18 @@ But first, you need to connect your Spotify account securely using the button be
     uploadedFilesRef.current = mergedFiles;
     setUploadedFiles(mergedFiles);
     window.setTimeout(() => textareaRef.current?.focus(), 0);
-  }, [chatDraft, getActiveQueueChatId, queueOwnerId, setUploadedFiles, syncQueuedCount]);
+  }, [chatDraft, reviewQueueChatId, persistComposerQueue, setUploadedFiles, syncQueuedCount]);
 
   const removeLastQueuedMessage = React.useCallback(() => {
-    const chatId = getActiveQueueChatId();
-    const index = pendingMsgQueueRef.current
-      .map((item) => item.chatId === chatId && !queueDrainClaimsRef.current.has(item.id))
-      .lastIndexOf(true);
+    const chatId = reviewQueueChatId;
+    const index = editableQueueIndex(pendingMsgQueueRef.current, queueOwnerRef.current, chatId, queueDrainClaimsRef.current);
     if (index < 0) return;
-    const [removed] = pendingMsgQueueRef.current.splice(index, 1);
-    if (removed) {
-      pendingMsgQueueRef.current = removePersistedComposerQueueItem(
-        queueOwnerId,
-        removed.id,
-        pendingMsgQueueRef.current,
-      ).items;
-    }
-    syncQueuedCount(chatId);
+    pendingMsgQueueRef.current.splice(index, 1);
+    persistComposerQueue();
+    syncQueuedCount();
     setQueueHydrationVersion((version) => version + 1);
     toast.success("Tarea quitada de la cola");
-  }, [getActiveQueueChatId, queueOwnerId, syncQueuedCount]);
+  }, [reviewQueueChatId, persistComposerQueue, syncQueuedCount]);
 
   // ────────────────────────────────────────────────────────────
   // Sidebar auto-collapse — when the user turns on any composer tool
@@ -10722,8 +10554,13 @@ But first, you need to connect your Spotify account securely using the button be
   //   · Guarded for SSR / non-browser environments.
   // ────────────────────────────────────────────────────────────
   const prevAnyToolActiveRef = React.useRef<boolean>(false);
+  const sidebarDraftRef = React.useRef(draftScope)
   const anyToolActive =
     !!isWebSearchActive ||
+    chatType === "thesis" ||
+    chatType === "image" ||
+    chatType === "video" ||
+    !!showAudioPanel ||
     !!isSpotifyActive ||
     !!isImageGenerationActive ||
     !!isVideoGenerationActive ||
@@ -10734,15 +10571,13 @@ But first, you need to connect your Spotify account securely using the button be
     !!isWordConnectorActive ||
     !!isExcelConnectorActive;
   React.useEffect(() => {
-    if (isSidebarMobile) {
-      prevAnyToolActiveRef.current = anyToolActive;
-      return;
-    }
-    if (anyToolActive && !prevAnyToolActiveRef.current) {
+    const navigated = sidebarDraftRef.current !== draftScope
+    sidebarDraftRef.current = draftScope
+    if (!navigated && !isSidebarMobile && anyToolActive && !prevAnyToolActiveRef.current) {
       setSidebarOpen(false);
     }
     prevAnyToolActiveRef.current = anyToolActive;
-  }, [anyToolActive, isSidebarMobile, setSidebarOpen]);
+  }, [draftScope, anyToolActive, isSidebarMobile, setSidebarOpen]);
 
   // ────────────────────────────────────────────────────────────
   // Resizable split — chat ↔ right panel (Word/Excel/preview).
@@ -10759,6 +10594,7 @@ But first, you need to connect your Spotify account securely using the button be
   const SPLIT_MIN_RATIO = 34;
   const SPLIT_MAX_RATIO = 66;
   const [splitRatio, setSplitRatio] = React.useState<number>(50);
+  const [customSplit, setCustomSplit] = React.useState(false);
   const [isDraggingSplit, setIsDraggingSplit] = React.useState(false);
   const splitContainerRef = React.useRef<HTMLDivElement | null>(null);
 
@@ -10768,6 +10604,7 @@ But first, you need to connect your Spotify account securely using the button be
       const raw = localStorage.getItem(SPLIT_STORAGE_KEY);
       const n = raw ? parseFloat(raw) : NaN;
       if (!Number.isNaN(n)) {
+        setCustomSplit(true);
         setSplitRatio(Math.max(SPLIT_MIN_RATIO, Math.min(SPLIT_MAX_RATIO, n)));
       }
     } catch { /* storage unavailable — stick with default */ }
@@ -10793,6 +10630,7 @@ But first, you need to connect your Spotify account securely using the button be
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0) return;
       const pct = ((ev.clientX - rect.left) / rect.width) * 100;
+      setCustomSplit(true);
       setSplitRatio(clampSplitRatio(pct, rect.width));
     };
     const onUp = () => {
@@ -10807,6 +10645,7 @@ But first, you need to connect your Spotify account securely using the button be
 
   const resetSplitRatio = React.useCallback(() => {
     const next = clampSplitRatio(50);
+    setCustomSplit(true);
     setSplitRatio(next);
     try { localStorage.setItem(SPLIT_STORAGE_KEY, String(next)); } catch { /* ignore */ }
   }, [clampSplitRatio]);
@@ -10844,7 +10683,7 @@ But first, you need to connect your Spotify account securely using the button be
       return balanced;
     });
     setComposerPreviewIndex(index);
-  }, [uploadedFiles]);
+  }, [setActiveSearchActivityId, uploadedFiles]);
   const handleComposerAttachmentPreview = React.useCallback((
     _attachment: AttachmentLike,
     _siblings: AttachmentLike[],
@@ -10860,216 +10699,50 @@ But first, you need to connect your Spotify account securely using the button be
     }
   }, [composerPreviewIndex, uploadedFiles.length]);
 
-  // Auto-collapse sidebar when any workspace tool activates (connectors,
-  // web search, media gen, thesis, Voice Studio, Computer Use, etc.) so
-  // the main panel stays clean and wide. Same rules: no auto-reopen;
-  // skip on mobile (overlay sidebar).
-  React.useEffect(() => {
-    if (isSidebarMobile) return;
-    const toolWorkspaceActive =
-      isWordConnectorActive ||
-      isExcelConnectorActive ||
-      isImageGenerationActive ||
-      isVideoGenerationActive ||
-      isWebSearchActive ||
-      chatType === "thesis" ||
-      chatType === "image" ||
-      chatType === "video" ||
-      showAudioPanel ||
-      isGmailActive ||
-      isGoogleCalendarActive ||
-      isGoogleDriveActive ||
-      isSpotifyActive ||
-      isComputerUseActive;
-    if (toolWorkspaceActive) {
-      setSidebarOpen(false);
-    }
-  }, [
-    isSidebarMobile,
-    setSidebarOpen,
-    isWordConnectorActive,
-    isExcelConnectorActive,
-    isImageGenerationActive,
-    isVideoGenerationActive,
-    isWebSearchActive,
-    chatType,
-    showAudioPanel,
-    isGmailActive,
-    isGoogleCalendarActive,
-    isGoogleDriveActive,
-    isSpotifyActive,
-    isComputerUseActive,
-  ]);
+  function activeComposerTools() {
+    return [
+      (isImageGenerationActive || chatType === "image") && "image",
+      (isVideoGenerationActive || chatType === "video") && "video",
+      isMusicGenerationActive && "music", isVoiceGenerationActive && "voice",
+      isGmailActive && "gmail", isGoogleCalendarActive && "calendar", isGoogleDriveActive && "drive",
+      isSpotifyActive && "spotify", isComputerUseActive && "computer", chatType === "thesis" && "thesis",
+      isWordConnectorActive && "word", isExcelConnectorActive && "excel",
+    ].filter(Boolean).join(",")
+  }
 
   // ── Slash-command dispatcher ───────────────────────────────────────────
-  // Routes parsed slash commands (/goal, /research) to dedicated backends.
-  // Streams progress events via SSE or persists scientific result cards.
-  //
-  // `/goal` remains a meta-action. `/research` creates or reuses a chat and
-  // persists both the query and the scientific result card.
-  // Resolves true only when the command produced its result; false tells
-  // handleSend to give the user's text back to the composer.
-  const runSlashCommand = React.useCallback(async (slash: { command: string; remainder: string }): Promise<boolean> => {
-    const query = slash.remainder.trim();
-    if (!query) {
-      toast.info(`Escribe una consulta después de /${slash.command} (p. ej. /${slash.command} avances en X)`);
-      return false;
-    }
-    const token = (typeof window !== "undefined" ? localStorage.getItem("token") : null) || "";
-
-    if (slash.command === "goal" || slash.command === "research") {
-      const endpoint = slash.command === "goal" ? "/api/research-agent/stream" : "/api/scientific-search";
-      const isStream = slash.command === "goal";
-
-      const toastId = toast.loading(
-        slash.command === "goal"
-          ? `🎯 Goal agent activado — buscando papers...`
-          : `🔬 Buscando "${query}" en arXiv/PubMed/OpenAlex/CrossRef/Europe PMC...`,
-        { duration: Infinity },
-      );
-
-      try {
-        const apiBase = (typeof window !== "undefined" && (window as any).NEXT_PUBLIC_API_URL) ||
-          (process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000/api");
-        const url = apiBase.replace(/\/$/, "") + endpoint.replace(/^\/api/, "");
-
-        if (!isStream) {
-          const researchModel = clampDeepSeekModel(currentChatRef.current?.model || selectedModelRef.current)
-          if (!researchModel) throw new Error("Selecciona un modelo antes de iniciar la investigación")
-          const researchSourceUnboundId = isUnboundComposerQueueChatId(currentChatRef.current?.id)
-            ? (currentChatRef.current?.id ?? unboundComposerChatIdRef.current)
-            : null;
-          const researchChat = await ensureResearchCommandChat({
-            currentChat: currentChatRef.current,
-            query,
-            model: researchModel,
-            createChat: (data) => apiClient.createChat(data),
-            addMessage: (chatId, data) => apiClient.addMessage(chatId, data),
-          })
-          if (researchSourceUnboundId && researchChat?.id) {
-            adoptUnboundQueueForChat(researchSourceUnboundId, researchChat.id)
-          }
-          await selectChat(researchChat.id)
-          // /research → one-shot POST over 16 sources; ask for a rich set and
-          // free OA PDFs (Unpaywall, gated on SIRAGPT_RESEARCH_EMAIL server-side).
-          const request = await apiClient.prepareMutatingFetch({
-            method: "POST",
-            headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-            body: JSON.stringify({ query, limit: 25, unpaywall: true }),
-          });
-          const res = await authenticatedFetch(url, request);
-          if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
-          const data = await res.json();
-          // Rank by citations (most-cited first) for the student; nulls last.
-          const ranked = Array.isArray(data.papers)
-            ? [...data.papers].sort(
-                (a: any, b: any) => (Number(b?.citations) || 0) - (Number(a?.citations) || 0),
-              )
-            : [];
-          const payload = {
-            query,
-            count: typeof data.count === "number" ? data.count : ranked.length,
-            providers: Array.isArray(data.providers) ? data.providers : [],
-            papers: ranked.slice(0, 25),
-          };
-          // Persist a rich, clear result card in the conversation instead of a
-          // vanishing toast: an assistant message carrying a ```scientific-papers```
-          // fenced block that MessageComponent renders as PapersResultCard.
-          if (ranked.length > 0) {
-            await apiClient.addMessage(researchChat.id, {
-              role: "ASSISTANT",
-              content: buildScientificPapersMessage(payload),
-            })
-            await selectChat(researchChat.id)
-            toast.success(`📚 ${payload.count} artículos · ${payload.providers.length} fuentes`, {
-              id: toastId,
-              duration: 4000,
-              description: "Ordenados por número de citas ↓",
-            });
-            return true;
-          }
-          toast.error(`Sin resultados para “${query}”. Prueba términos en inglés o más específicos.`, {
-            id: toastId,
-            duration: 6000,
-          });
-          return false;
-        } else {
-          // /goal → SSE stream the agent phases
-          const request = await apiClient.prepareMutatingFetch({
-            method: "POST",
-            headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-            body: JSON.stringify({ query, depth: "standard" }),
-          });
-          const res = await authenticatedFetch(url, request);
-          if (!res.ok || !res.body) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let buf = "";
-          let papersSeen = 0;
-          let findingsSeen = 0;
-          let pagesSeen = 0;
-          let lastReport: any = null;
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buf += decoder.decode(value, { stream: true });
-            // SSE frames separated by blank line
-            const frames = buf.split("\n\n");
-            buf = frames.pop() || "";
-            for (const frame of frames) {
-              const m = frame.match(/^data:\s*(.*)$/m);
-              if (!m) continue;
-              try {
-                const evt = JSON.parse(m[1]);
-                if (evt.type === "paper") papersSeen++;
-                if (evt.type === "finding") findingsSeen++;
-                if (evt.type === "page") pagesSeen++;
-                if (evt.type === "phase") {
-                  toast.loading(`🎯 ${evt.phase}: ${evt.label} · ${papersSeen} papers · ${pagesSeen} pages · ${findingsSeen} findings`, { id: toastId });
-                }
-                if (evt.type === "report") lastReport = evt.report;
-              } catch { /* malformed frame */ }
-            }
-          }
-          if (lastReport) {
-            toast.success(`✅ Goal completado — ${lastReport.stats.findingsExtracted} findings · ${lastReport.stats.papersFound} papers`, {
-              id: toastId,
-              duration: 8000,
-              description: "Reporte copiado al portapapeles — pégalo en el chat para discutirlo.",
-            });
-            await copyTextSafe(lastReport.report);
-            return true;
-          }
-          toast.error(`⚠️ Goal terminado sin reporte`, { id: toastId });
-          return false;
-        }
-      } catch (err: any) {
-        // Never leak the transport status ("HTTP 502") or English copy.
-        const msg = /^HTTP \d+$/.test(String(err?.message || "")) || !err?.message
-          ? `No se pudo completar /${slash.command}. Vuelve a intentarlo en unos segundos.`
-          : friendlyGenerateError(err);
-        toast.error(msg, { id: toastId, duration: 6000 });
-        return false;
-      }
-    }
-
-    if (slash.command === "summarize") {
-      toast.info(`/summarize "${query.slice(0, 80)}..."`);
-      // Future: route to a summarization endpoint with current chat + attachments
-      return false;
-    }
-
-    toast.error(`Comando desconocido: /${slash.command}`);
-    return false;
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectChat]);
-
   const handleSend = async () => {
+    const turnSession = authSessionSignal()
     const queuedSend = queuedComposerSendRef.current;
     queuedComposerSendRef.current = null;
-    if (queuedSend) queuedSendSucceededRef.current.set(queuedSend.id, false);
+    if (queuedSend && (queuedSend.chatId !== currentChatId || (queueOwnerId && queuedSend.ownerId !== queueOwnerId))) return
+    // Decision replies also borrow the send routine but have no durable
+    // queue entry. Never allocate a lease or keep results for those replies.
+    const tracked = queuedSend && queueDrainClaimsRef.current.has(queuedSend.id) &&
+      pendingMsgQueueRef.current.includes(queuedSend) ? queuedSend : undefined
+    if (tracked) queuedSendSucceededRef.current.set(tracked.id, false)
+    if (!tracked && peerQueue) {
+      toast.info(tComposer(peerNotice))
+      return
+    }
+    const foreground = activeComposerTools()
+    const choices: QueuedTurnChoices = queuedSend ? (queuedSend.choices || {}) : {
+      accessRevision: composerRevision(queueOwnerId),
+      workspaceMode: workspaceChoice || undefined,
+      webSearchMode: isWebSearchActive ? "dedicated" : undefined,
+      workMode: isWorkModeActive || undefined,
+      skills: composerSkills.selectedNames,
+      pinnedAppIds: appPins.pinnedAppIds,
+      foreground,
+    }
+    // A different connector may be active when a turn reaches the front.
+    // Pause for review before switching the destination of a queued action.
+    if (queuedSend && ((choices.foreground || "") !== foreground ||
+        !sameComposerRevision(queueOwnerId, choices.accessRevision))) return
+    const pickedSkills = choices.skills || []
+    const queuedSkills = queuedSend ? pickedSkills : undefined
     const markQueuedSendSucceeded = () => {
-      if (queuedSend) queuedSendSucceededRef.current.set(queuedSend.id, true);
+      if (tracked) queuedSendSucceededRef.current.set(tracked.id, true)
     };
     let composerFiles = queuedSend
       ? [...queuedSend.files]
@@ -11080,48 +10753,144 @@ But first, you need to connect your Spotify account securely using the button be
     // "is it empty?" check, and so we can warn on catastrophic pastes.
     const normalized = normalizeChatInput(queuedSend?.msg ?? inputRef.current);
     if (shouldWarnUser(normalized)) {
-      toast.error(
-        `El mensaje supera el límite (${normalized.originalLength.toLocaleString()} caracteres). Se recortó al máximo permitido.`,
-        { duration: 4500 },
-      );
+      toast.error(tComposer("inputTooLong", { limit: MAX_CHAT_INPUT_CHARS }), { duration: 4500 })
+      return
     }
     const rawMsg = normalized.value.trim();
     if (!rawMsg && composerFiles.length === 0) return;
+
+    // A selected excerpt is data for one explicit text answer. Keep it out
+    // of media detection, commands, mentions and the durable composer queue.
+    const quote = !queuedSend && codingQuote.quote
+    if (quote) {
+      const target = currentChat
+      if (!target || target.id !== quote.chatId || currentChatIdRef.current !== target.id ||
+        quote.userId !== user?.id || codeWorkspace?.projectId !== quote.projectId) {
+        toast.error(tQuote("changed"))
+        return
+      }
+      if (isCurrentChatStreaming || isCurrentChatLocalJobBusy || sendInFlightChatsRef.current.has(target.id)) {
+        toast.info(tQuote("wait"))
+        return
+      }
+      if (foreground || chatType !== "text" || composerFiles.length || isUploading || replyImageTarget ||
+          choices.webSearchMode || choices.workMode || pickedSkills.length || selectedMentionIds.length ||
+          parseSlashPrefix(rawMsg) || target.customGptId || target.customGpt?.id) {
+        toast.info(tQuote("other"))
+        return
+      }
+      const request = quoteQuestion(quote, inputRef.current, {
+        instruction: tQuote("instruction"), local: tQuote("local"), saved: tQuote("saved"),
+      })
+      if (!request) { toast.info(tQuote("length")); return }
+      if (!codingQuote.take()) { toast.error(tQuote("changed")); return }
+      sendInFlightChatsRef.current.add(target.id)
+      inputRef.current = ""
+      setInput("")
+      chatDraft.clear()
+      try {
+        const confirmed = await addMessage(request, [], target, false, "text", {
+          answerOnly: true, codeReviewProjectId: quote.projectId, workspaceMode: "chat",
+          accessRevision: choices.accessRevision, idempotencyKey: "chat-send-" + safeUUID(),
+        })
+        if (!confirmed && currentChatIdRef.current === target.id) toast.info(tQuote("failed"))
+      } catch {
+        if (currentChatIdRef.current === target.id) toast.error(tQuote("failed"))
+      } finally { sendInFlightChatsRef.current.delete(target.id) }
+      return
+    }
+
+    // Decide on the submitted message. An edited or abandoned draft must
+    // never leave the manual search switch on for a later turn.
+    const slash = parseSlashPrefix(rawMsg)
+    // Find in the visible article before any routing, queueing or draft
+    // clearing. Never interpret a previously queued send as a local command.
+    if (!queuedSend && !slash && !codingView && !foreground && chatType === "text" &&
+        !composerFiles.length && !isUploading && !replyImageTarget && !choices.webSearchMode &&
+        !choices.workMode && !pickedSkills.length && !selectedMentionIds.length &&
+        !currentChat?.customGptId && !currentChat?.customGpt?.id) {
+      const term = currentPageFind(rawMsg)
+      if (term !== null) {
+        if (turnSession.aborted || currentChatIdRef.current !== currentChatId || queueOwnerRef.current !== queueOwnerId ||
+            (currentChat?.userId && currentChat.userId !== queueOwnerId) || studio || chatDecisionRequest ||
+            document.querySelector("dialog[open], [aria-modal=true]:not([data-state=closed]), [role=dialog][data-state=open]")) return
+        if (!readerOpen || !readerFindRef.current?.(queueOwnerId, currentChatId, term)) {
+          toast.info(tSourceBrowser("findFromChat"))
+        }
+        return
+      }
+    }
+    const researchCommand = slash?.command === "research"
+    const goalCommand = slash?.command === "goal"
+    const summarizing = slash?.command === "summarize"
+    const readerLinks = choices.webSearchMode === "dedicated" ? readSourceLines(rawMsg) : []
+    const selectedReaderTurn = readerLinks.length > 0
+    const webDeclined = declinesWebSearch(rawMsg)
+    if (webDeclined && !queuedSend && !selectedReaderTurn) choices.webSearchMode = undefined
+    if (selectedReaderTurn) {
+      if (composerFiles.length || foreground || chatType === "computer-use" || (!queuedSend && replyImageTarget)) {
+        toast.error(tComposer("sourceConflict"))
+        return
+      }
+      if (shouldWarnUser(normalized) || readerLinks.length > READER_SELECTION_MAX || readerLinks.some(link => !publicLink(link))) {
+        toast.error(tComposer(shouldWarnUser(normalized) ? "sourceLength" : readerLinks.length > READER_SELECTION_MAX
+          ? "sourceLimit" : "sourceInvalid"))
+        return
+      }
+    }
+    const wantsDesktop = !webDeclined && !researchCommand && !summarizing && !selectedReaderTurn && requestsInteractiveComputer(rawMsg)
+    if (!slash && !queuedSend && !choices.webSearchMode && !choices.workMode && !foreground && !wantsDesktop &&
+        composerFiles.length === 0 && detectComposerAutoMode(rawMsg)?.mode === "web_search") {
+      choices.webSearchMode = "dedicated"
+    }
+    const turnPermission = readComposerPermission(queueOwnerId)
+    const publicSearchAllowed = !webDeclined && turnPermission !== "workspace" && !composerDisablesAgentic(turnPermission, queueOwnerId)
+    if (!slash && choices.webSearchMode === "dedicated" && !publicSearchAllowed) {
+      toast.info("Los ajustes de este turno no permiten búsquedas externas.")
+      return
+    }
+    const turnWebSearch = choices.webSearchMode === "dedicated" && !wantsDesktop && !slash
+    const inlineWebLookup = turnWebSearch && composerFiles.length === 0
+    const turnRevision = choices.accessRevision || composerRevision(queueOwnerId)
+    const dispatchSession = queueSessionRef.current
+    const onLaunchReceipt: SaveQueuedLaunch | undefined = tracked ? async launch => {
+      const current = () => queueSessionRef.current === dispatchSession &&
+        tracked.ownerId === queueOwnerRef.current && tracked.chatId === currentChatIdRef.current &&
+        queueDrainClaimsRef.current.has(tracked.id) && pendingMsgQueueRef.current.includes(tracked) &&
+        sameComposerRevision(tracked.ownerId, turnRevision)
+      return Boolean(dispatchSession && current() && await dispatchSession.recordLaunch(tracked, launch, current) && current())
+    } : undefined
+    const allowTaskWorker = supportsBackgroundTask(turnPermission, queueOwnerId) && !inlineWebLookup
 
     // If a send is already being processed FOR THIS CHAT, ignore accidental
     // double-submit. Keyed per chat so a stream running in another chat never
     // blocks sending here. The per-message idempotency key below handles retry
     // safety once the send payload has been built.
-    const sendLatchKey = currentChat?.id ?? '__new__';
-    const sourceUnboundChatId = isUnboundComposerQueueChatId(currentChat?.id)
-      ? (currentChat?.id ?? unboundComposerChatIdRef.current)
-      : null;
+    // A free-standing first turn owns the provisional ID of this visit.
+    // Reusing a sentinel here would park the first message of a second chat
+    // behind a different chat's stream, before a server ID could be created.
+    const sendLatchKey = currentChat?.id ?? unboundComposerChatId;
     const isBusy = isCurrentChatStreaming
+      || currentChat?.id?.startsWith("temp-chat-")
       || isCurrentChatLocalJobBusy
       || isUploading
-      || sendInFlightChatsRef.current.has(sendLatchKey)
-      || (sourceUnboundChatId ? sendInFlightChatsRef.current.has(sourceUnboundChatId) : false);
+      || sendInFlightChatsRef.current.has(sendLatchKey);
 
-    // ── Slash-command intercept ────────────────────────────────────────
-    // Slash commands use their dedicated backend routes. `/research` owns its
-    // chat persistence so new and existing conversations behave identically.
-    const slash = parseSlashPrefix(rawMsg);
-    if (slash) {
-      if (!queuedSend) { inputRef.current = ""; setInput(""); }
-      let ok = false;
-      try {
-        ok = await runSlashCommand(slash);
-      } catch (err: any) {
-        toast.error(friendlyGenerateError(err) || `No se pudo completar /${slash.command}.`);
-      }
-      // A queued slash is consumed either way (retrying it would loop).
-      if (ok || queuedSend) markQueuedSendSucceeded();
-      // Give the text back when the command did not produce a result.
-      if (!ok) setInput(prev => prev || rawMsg);
-      return;
+    const command = slash ? planCommand(slash, {
+      attachments: composerFiles.length,
+      custom: Boolean(currentChat?.customGptId || currentChat?.customGpt?.id),
+      otherTool: !!foreground || chatType === "computer-use" || selectedReaderTurn || (!queuedSend && !!replyImageTarget),
+      coding: choices.workspaceMode === "coding",
+      selectedSkills: pickedSkills.length > 0,
+      hasAnswer: Boolean(currentChat?.messages?.some(row => row.role === "ASSISTANT" && row.content?.trim())),
+      waiting: !!isBusy, publicSearch: publicSearchAllowed, background: allowTaskWorker,
+    }) : null
+    if (command?.problem) {
+      toast.info(command.problem)
+      return
     }
 
-    const mentionPayload = resolveMentionedApps(rawMsg, selectedMentionIds, mentionHealthById, undefined, mentionRegistryIds)
+    const mentionPayload = resolveMentionedApps(rawMsg, queuedSend ? [] : selectedMentionIds, mentionHealthById, undefined, mentionRegistryIds)
     if (mentionPayload.needsConnect[0]) {
       toast.message(MENTION_COPY.connectPrompt(mentionPayload.needsConnect[0].name))
     }
@@ -11129,35 +10898,14 @@ But first, you need to connect your Spotify account securely using the button be
       toast.message(MENTION_COPY.unavailableDetail(mentionPayload.unavailable[0].name))
     }
 
-    if (composerFiles.some(isComposerFileUploadPending)) {
-      toast.info("Espera a que el documento llegue al 100% antes de enviarlo.", { duration: 2200 });
+    const fileHold = composerFileHold(composerFiles, !queuedSend && isUploading);
+    if (fileHold) {
+      if (fileHold === "failedAttachments" || fileHold === "missingAttachments") toast.error(tComposer(fileHold));
+      else toast.info(tComposer(fileHold), { duration: 2600 });
       return;
     }
 
-    const processingFiles = composerFiles.filter(isComposerFileProcessingPending);
-    if (processingFiles.length > 0) {
-      const firstName = processingFiles[0]?.name || processingFiles[0]?.originalName || "el documento";
-      toast.info(
-        processingFiles.length === 1
-          ? `Espera a que SiraGPT termine de leer "${firstName}" antes de enviarlo.`
-          : `Espera a que SiraGPT termine de leer ${processingFiles.length} documentos antes de enviarlos.`,
-        { duration: 2600 },
-      );
-      return;
-    }
-
-    if (composerFiles.some(isComposerFileSendBlockedByFailure)) {
-      toast.error("No se pudo adjuntar el documento. Reintenta la subida antes de enviar.");
-      return;
-    }
-
-    const missingFileIds = composerFiles.filter((file: any) => !resolveUploadFileId(file));
-    if (missingFileIds.length > 0) {
-      toast.error("El documento no esta listo para enviarse. Vuelve a adjuntarlo si el problema continua.");
-      return;
-    }
-
-    const msg = rawMsg || buildFileOnlyPrompt(composerFiles);
+    const msg = command?.prompt || rawMsg || buildFileOnlyPrompt(composerFiles);
     const codingIntent = detectCodingIntent(msg, {
       hasWorkspace: Boolean(codeWorkspace),
       hasAttachments: composerFiles.length > 0,
@@ -11172,8 +10920,8 @@ But first, you need to connect your Spotify account securely using the button be
       && !isVoiceGenerationActive && !isMusicGenerationActive
       && !isWordConnectorActive && !isExcelConnectorActive && !isGmailActive
       && !isGoogleCalendarActive && !isGoogleDriveActive && !isSpotifyActive && !isComputerUseActive
-      && isExplicitGithubConnectRequest(msg);
-    const codingWorkspace = !githubConnectionRequest && codingIntent.active && !isWordConnectorActive && !isExcelConnectorActive
+      && !slash && !selectedReaderTurn && isExplicitGithubConnectRequest(msg);
+    const codingWorkspace = !researchCommand && !summarizing && (!goalCommand || choices.workspaceMode === "coding") && choices.workspaceMode !== "chat" && !turnWebSearch && !githubConnectionRequest && codingIntent.active && !isWordConnectorActive && !isExcelConnectorActive
       && !isGmailActive && !isGoogleCalendarActive && !isGoogleDriveActive && !isSpotifyActive && !isComputerUseActive;
     // A turn about a recording — the attached audio/video, or this chat's
     // latest media batch («quiero la transcripción de este video», «resume la
@@ -11183,28 +10931,39 @@ But first, you need to connect your Spotify account securely using the button be
     // Drive, Spotify and Computer own their turn: with one of them active a
     // message never borrows the last recording.
     const connectorOwnsTurn = isGmailActive || isGoogleCalendarActive || isGoogleDriveActive
-      || isSpotifyActive || isComputerUseActive;
-    const mediaFollowupFiles = !codingWorkspace && composerFiles.length === 0
+      || isSpotifyActive || isComputerUseActive || selectedReaderTurn;
+    const mediaFollowupFiles = !researchCommand && !summarizing && !codingWorkspace && composerFiles.length === 0
       ? resolveMediaFollowupFiles(msg, currentChat?.messages || []).filter(() => !connectorOwnsTurn)
       : [];
-    const mediaUnderstandingTurn = !codingWorkspace
+    const mediaUnderstandingTurn = !researchCommand && !codingWorkspace
       && (mediaFollowupFiles.length > 0 || isMediaUnderstandingTurn(msg, composerFiles));
     // Capture the visible document before a busy chat queues this turn. New
     // attachments win; Word/Excel connectors keep their own open document.
-    const sandboxDecision = codingWorkspace || isWordConnectorActive || isExcelConnectorActive
+    const sandboxDecision = researchCommand || summarizing || codingWorkspace || isWordConnectorActive || isExcelConnectorActive || selectedReaderTurn
       ? { route: null, attachments: [] }
       : resolveDocumentSandboxAdmission(msg, {
         attachments: composerFiles,
         historyAttachments: historyDocumentAttachments(currentChat?.messages || []),
-        previewAttachments: [documentPreviewUrl, composerPreviewAttachment, sidePreviewAttachment].filter(Boolean),
+        previewAttachments: queuedSend ? [] : [documentPreviewUrl, composerPreviewAttachment, sidePreviewAttachment].filter(Boolean),
       });
+    const shouldUseAcademicSearch = researchCommand || (!slash && !selectedReaderTurn && !codingWorkspace &&
+      !wantsDesktop && !foreground && !mediaUnderstandingTurn && !sandboxDecision.route &&
+      shouldUseDedicatedAcademicSearch(msg, {
+        attachmentCount: composerFiles.length,
+        customGptId: currentChat?.customGptId,
+        customGpt: currentChat?.customGpt,
+      }))
+    if (shouldUseAcademicSearch) {
+      const issue = publicSearchAllowed ? researchQueryIssue(msg) : "Los ajustes de este turno no permiten búsquedas externas."
+      if (issue) { toast.info(issue); return }
+    }
     const fileKey = (composerFiles.length ? composerFiles : sandboxDecision.attachments)
       .map((file: any) => documentEditReference(file) || resolveUploadFileId(file) || file?.id || file?.name || file?.originalName || "")
       .filter(Boolean)
       .sort()
       .join(",");
     // A deliberately repeated prompt during another turn is a new message.
-    const sendKey = `${currentChat?.id || "new"}:${selectedModel || "model"}:${msg}:${fileKey}${isBusy ? `:${safeUUID()}` : ""}`;
+    const sendKey = `${sendLatchKey}:${selectedModel || "model"}:${msg}:${fileKey}${isBusy ? `:${safeUUID()}` : ""}`;
     const nowForSendKey = Date.now();
     inFlightSendKeysRef.current.forEach((entry, key) => {
       if (nowForSendKey - entry.startedAt > 120_000) inFlightSendKeysRef.current.delete(key);
@@ -11275,40 +11034,50 @@ But first, you need to connect your Spotify account securely using the button be
       }
       const sandboxFromComposer = composerFiles.length > 0
         && sandboxDecision.attachments.length > 0
-        && sandboxDecision.attachments.every((item) => composerFiles.includes(item));
+        && sandboxDecision.attachments.every(item => composerFiles.includes(item));
       let queuedDocEditTarget: PersistedComposerQueueItem["documentEditTarget"];
-      if (sandboxDecision.route === "edit") {
-        try {
+      let queueFiles: unknown[]
+      try {
+        queueFiles = composerFiles.length ? composerFiles : snapshotDocumentEditTargets(sandboxDecision.attachments)
+        if (sandboxDecision.route === "edit") {
           queuedDocEditTarget = {
             fileIds: collectDocumentEditReferences(sandboxDecision.attachments),
-            followLatest: !sandboxFromComposer,
+            // Keep a pinned preview fixed. Only an implicit history follow-up
+            // may advance to the copy delivered by the preceding edit.
+            followLatest: sandboxDecision.attachments.length === 0,
             attachmentIds: sandboxFromComposer ? collectDocumentEditReferences(composerFiles) : [],
-          };
-        } catch {
-          queuedDocEditTarget = undefined;
+          }
         }
+      } catch {
+        toast.error(tComposer("queueIncomplete"))
+        inFlightSendKeysRef.current.delete(sendKey)
+        return
       }
-      const targetQueueChatId = currentChat?.id ?? unboundComposerChatIdRef.current;
       const queuedItem = createPersistedComposerQueueItem({
         id: `queued-${safeUUID()}`,
         ownerId: queueOwnerId || "__session__",
-        chatId: targetQueueChatId,
-        msg,
-        files: composerFiles.length ? composerFiles : (queuedDocEditTarget ? [] : snapshotDocumentEditTargets(sandboxDecision.attachments)),
+        chatId: activeQueueChatId,
+        msg: slash ? rawMsg : msg,
+        files: queueFiles,
         idempotencyKey,
-        ...(queuedDocEditTarget ? { documentEditTarget: queuedDocEditTarget } : {}),
+        choices,
+        documentEditTarget: queuedDocEditTarget,
       });
-      const appended = appendPersistedComposerQueueItem(
-        queueOwnerId,
-        queuedItem,
-        pendingMsgQueueRef.current,
-      );
-      pendingMsgQueueRef.current = appended.items;
-      if (!appended.persisted) {
-        toast.warning("Mensaje recibido en esta pestaña. Mantén la página abierta hasta que se envíe.");
+      // Never submit a partial instruction or quietly drop an attachment.
+      if (queuedItem.paused || queuedItem.files.length !== queueFiles.length || queuedItem.msg !== (slash ? rawMsg : msg)) {
+        toast.error(tComposer("queueIncomplete"))
+        inFlightSendKeysRef.current.delete(sendKey)
+        return
       }
+      if (pickedSkills.length) composerSkills.consume()
+      pendingMsgQueueRef.current.push(queuedItem);
+      void persistComposerQueue().then(saved => {
+        if (!saved && queueOwnerRef.current === queuedItem.ownerId && pendingMsgQueueRef.current.includes(queuedItem)) {
+          toast.warning(tComposer("queueLocal"))
+        }
+      })
       setQueueHydrationVersion((version) => version + 1);
-      syncQueuedCount(targetQueueChatId);
+      syncQueuedCount();
       if (!queuedSend) { inputRef.current = ""; setInput(""); }
       if (!queuedSend) chatDraft.clear();
       if (!queuedSend) uploadedFilesRef.current = [];
@@ -11369,11 +11138,11 @@ But first, you need to connect your Spotify account securely using the button be
       let createdDocumentChatId: string | null = null;
       intentAbortControllerRef.current = documentPreflight;
       sendInFlightChatsRef.current.add(sendLatchKey);
-      if (sourceUnboundChatId) sendInFlightChatsRef.current.add(sourceUnboundChatId);
       setSendingChatId(currentChat?.id || null);
       setIsSending(true);
       try {
         if (!queuedDocTarget && sandboxDecision.route === "clarify") throw new DocumentSandboxClientError("E_EDIT_AMBIGUOUS");
+        if (!sameComposerRevision(queueOwnerId, turnRevision)) throw new DocumentSandboxClientError("E_PLAN_GATE")
         const targetAttachments = queuedDocTarget
           ? queuedDocTarget.fileIds.map((id) => ({ id }))
           : sandboxDecision.attachments;
@@ -11385,7 +11154,7 @@ But first, you need to connect your Spotify account securely using the button be
           ? {
               followLatest: queuedDocTarget.followLatest,
               attachmentIds: queuedDocTarget.attachmentIds,
-              userFiles: composerFiles,
+              userFiles: queuedDocTarget.attachmentIds.length ? composerFiles : [],
               fromQueue: Boolean(queuedSend),
             }
           : {
@@ -11395,12 +11164,12 @@ But first, you need to connect your Spotify account securely using the button be
               fromQueue: Boolean(queuedSend),
             };
         if (await startDocumentSandbox(msg, targetAttachments, idempotencyKey, documentPreflight.signal, (chatId) => {
+          bindCreatedChat(chatId);
           documentChatId = chatId;
           createdDocumentChatId = chatId;
           sendInFlightChatsRef.current.add(chatId);
-          if (sourceUnboundChatId) adoptUnboundQueueForChat(sourceUnboundChatId, chatId);
           if (intentAbortControllerRef.current === documentPreflight) setSendingChatId(chatId);
-        }, editOptions)) markQueuedSendSucceeded();
+        }, editOptions, onLaunchReceipt)) markQueuedSendSucceeded();
       } catch (error) {
         const busyConflict = Boolean(
           queuedSend
@@ -11411,13 +11180,16 @@ But first, you need to connect your Spotify account securely using the button be
           ),
         );
         if (busyConflict && queuedSend) {
-          // Server still owns an active edit for this chat; keep the queued turn
-          // unpaused so it drains automatically once recovery observes completion.
-          queuedSendSucceededRef.current.delete(queuedSend.id);
+          // After a launch has a stream ID, even a 409 can identify our own
+          // in-flight edit. Keep the reservation and let the queue offer GET
+          // verification. Only a pre-launch conflict may be deferred.
+          if (!tracked || tracked.launch === undefined) queuedSendSucceededRef.current.delete(queuedSend.id);
         } else if (!documentPreflight.signal.aborted) {
           toast.error(error instanceof Error && error.message ? error.message : "No se pudo iniciar la edición del documento. El original no se modificó.");
         }
-        if (!queuedSend && (currentChatIdRef.current || '__new__') === (documentChatId || '__new__')) {
+        if (!queuedSend && !turnSession.aborted && queueOwnerRef.current === queueOwnerId &&
+            (currentChatIdRef.current ?? unboundComposerChatIdRef.current) === (documentChatId ?? sendLatchKey)) {
+          inputRef.current = msg;
           setInput(msg);
           uploadedFilesRef.current = composerFiles;
           setUploadedFiles(composerFiles);
@@ -11425,7 +11197,6 @@ But first, you need to connect your Spotify account securely using the button be
       } finally {
         inFlightSendKeysRef.current.delete(sendKey);
         sendInFlightChatsRef.current.delete(sendLatchKey);
-        if (sourceUnboundChatId) sendInFlightChatsRef.current.delete(sourceUnboundChatId);
         if (createdDocumentChatId) sendInFlightChatsRef.current.delete(createdDocumentChatId);
         if (intentAbortControllerRef.current === documentPreflight) {
           intentAbortControllerRef.current = null;
@@ -11508,7 +11279,7 @@ But first, you need to connect your Spotify account securely using the button be
         } catch { /* client OCR is best-effort before the model answers */ }
       }
     }
-    const replyTargetSnapshot = replyImageTarget;
+    const replyTargetSnapshot = queuedSend ? null : replyImageTarget;
     const targetVideoDurationSnapshot = targetVideoDurationSeconds;
     const markedImage = filesToSend.find((file: any) => file?.editRegion);
     const imageEditTarget = markedImage ? {
@@ -11537,6 +11308,9 @@ But first, you need to connect your Spotify account securely using the button be
         ...filesToSend,
       ];
     }
+    // Consume the admitted turn's chips with its text, before slow intent
+    // routing. A queued replay carries its own snapshot, never live picks.
+    if (!queuedSend && pickedSkills.length) composerSkills.consume()
     if (!queuedSend) { inputRef.current = ""; setInput(""); }
     if (!queuedSend) { setReplyImageTarget(null); setTargetVideoDurationSeconds(null); }
     setSelectedMentionIds([]);
@@ -11551,9 +11325,9 @@ But first, you need to connect your Spotify account securely using the button be
     if (!queuedSend) setUploadedFiles([]);
     if (!queuedSend) attachmentHashesRef.current.clear();
 
-    let isNewChat = !currentChat;
+    const isNewChat = !currentChat;
     let chatToUpdate = currentChat;
-    let duumychatId = sourceUnboundChatId || createUnboundComposerQueueChatId();
+    const provisionalChatId = sendLatchKey;
 
     // Handle Word Connector - generate content directly to editor
     if (isWordConnectorActive) {
@@ -11565,9 +11339,10 @@ But first, you need to connect your Spotify account securely using the button be
         if (!activeChat) {
           const newChat = await createNewChat('text', msg, undefined, {
             skipInitialProcessing: true,
+            onCreated: id => bindCreatedChat(id),
             isWordConnectorChat: true
           });
-          activeChat = (newChat as any) || currentChat;
+          activeChat = newChat || currentChat;
 
           if (activeChat?.id) {
             await selectChat(activeChat.id);
@@ -11670,9 +11445,10 @@ But first, you need to connect your Spotify account securely using the button be
         if (!activeChat) {
           const newChat = await createNewChat('text', msg, undefined, {
             skipInitialProcessing: true,
+            onCreated: id => bindCreatedChat(id),
             isExcelConnectorChat: true
-          } as any);
-          activeChat = (newChat as any) || currentChat;
+          });
+          activeChat = newChat || currentChat;
 
           if (activeChat?.id) {
             await selectChat(activeChat.id);
@@ -11865,33 +11641,36 @@ But first, you need to connect your Spotify account securely using the button be
       || isVideoGenerationActive;
     // Word/Excel connector generation already returned above. Explicit edits
     // were admitted before those returns so they cannot be skipped here.
-    const documentSandboxRoute = codingWorkspace ? null : resolveDocumentSandboxAdmission(msg, { attachments: filesToSend }).route;
+    const documentSandboxRoute = researchCommand || summarizing || codingWorkspace ? null : resolveDocumentSandboxAdmission(msg, { attachments: filesToSend }).route;
     if (!hasMediaGenerator && (documentSandboxRoute === "edit" || documentSandboxRoute === "clarify")) {
       const documentPreflight = new AbortController();
       let documentChatId = currentChat?.id || null;
       let createdDocumentChatId: string | null = null;
       intentAbortControllerRef.current = documentPreflight;
       sendInFlightChatsRef.current.add(sendLatchKey);
-      if (sourceUnboundChatId) sendInFlightChatsRef.current.add(sourceUnboundChatId);
       setSendingChatId(currentChat?.id || null);
       setIsSending(true);
       try {
         // The old classifier is broader than an editing authorization (it
         // even matches discussion). Clarify instead of invoking its editor.
         if (documentSandboxRoute === "clarify") throw new DocumentSandboxClientError("E_EDIT_AMBIGUOUS");
+        if (!sameComposerRevision(queueOwnerId, turnRevision)) throw new DocumentSandboxClientError("E_PLAN_GATE")
         if (await startDocumentSandbox(msg, filesToSend, idempotencyKey, documentPreflight.signal, (chatId) => {
+          bindCreatedChat(chatId);
           documentChatId = chatId;
           createdDocumentChatId = chatId;
           sendInFlightChatsRef.current.add(chatId);
-          if (sourceUnboundChatId) adoptUnboundQueueForChat(sourceUnboundChatId, chatId);
           if (intentAbortControllerRef.current === documentPreflight) setSendingChatId(chatId);
-        })) markQueuedSendSucceeded();
+        }, { attachmentIds: collectDocumentEditReferences(filesToSend), followLatest: false,
+          userFiles: filesToSend, fromQueue: Boolean(queuedSend) }, onLaunchReceipt)) markQueuedSendSucceeded();
       } catch (error) {
         if (!documentPreflight.signal.aborted) {
           toast.error(error instanceof Error && error.message ? error.message : "No se pudo iniciar la edición del documento. El original no se modificó.");
         }
         // Preserve the user's draft when preflight rejects a model, permission or input.
-        if (!queuedSend && (currentChatIdRef.current || '__new__') === (documentChatId || '__new__')) {
+        if (!queuedSend && !turnSession.aborted && queueOwnerRef.current === queueOwnerId &&
+            (currentChatIdRef.current ?? unboundComposerChatIdRef.current) === (documentChatId ?? sendLatchKey)) {
+          inputRef.current = msg;
           setInput(msg);
           uploadedFilesRef.current = filesToSend;
           setUploadedFiles(filesToSend);
@@ -11899,7 +11678,6 @@ But first, you need to connect your Spotify account securely using the button be
       } finally {
         inFlightSendKeysRef.current.delete(sendKey);
         sendInFlightChatsRef.current.delete(sendLatchKey);
-        if (sourceUnboundChatId) sendInFlightChatsRef.current.delete(sourceUnboundChatId);
         if (createdDocumentChatId) sendInFlightChatsRef.current.delete(createdDocumentChatId);
         if (intentAbortControllerRef.current === documentPreflight) {
           intentAbortControllerRef.current = null;
@@ -11909,20 +11687,17 @@ But first, you need to connect your Spotify account securely using the button be
       }
       return; // No silent fallback to the legacy document editor or another provider.
     }
-    const shouldUseWorkModeAgent = isWorkModeActive
+    const shouldUseWorkModeAgent = !summarizing && choices.workMode === true && !turnWebSearch
       && !hasDedicatedConnector
       && !hasMediaGenerator
       && shouldRouteWorkModePromptThroughAgentTask(msg, filesToSend);
-    const shouldUseAcademicSearch = shouldUseDedicatedAcademicSearch(msg, {
-      attachmentCount: filesToSend.length,
-      customGptId: currentChat?.customGptId,
-      customGpt: currentChat?.customGpt,
-    });
+    // A chosen URL is a bounded read. Do not forward an attachment's
+    // question, a coding prompt or a custom assistant's input to indexes.
     // Explicit edits and ambiguous legacy edit classifications returned above;
     // remaining document questions retain their existing retrieval path.
     // Pure image-analysis turns are still kept out of the queued path because
     // vision runs through /api/ai/generate.
-    const shouldStartAgenticLoopImmediately = shouldUseWorkModeAgent
+    const shouldStartAgenticLoopImmediately = goalCommand || shouldUseWorkModeAgent
       || mediaUnderstandingTurn
       || (deterministicAgenticIntent
         && ['web_search', 'agent_task', 'math', 'viz', 'chart', 'ppt'].includes(deterministicAgenticIntent)
@@ -11934,29 +11709,80 @@ But first, you need to connect your Spotify account securely using the button be
         // straight into the agent-task pipeline and the chat froze on
         // "Analizando solicitud" whenever the worker/relay hiccupped.
         && shouldRouteTextPromptThroughAgenticRuntime(msg, filesToSend));
-    const shouldStartAgenticLoopForCurrentMessage = !githubConnectionRequest && !codingWorkspace && shouldStartAgenticLoopImmediately && !shouldUseAcademicSearch;
+    const shouldStartAgenticLoopForCurrentMessage = !(turnWebSearch && !filesToSend.length) && allowTaskWorker && !githubConnectionRequest && !codingWorkspace && shouldStartAgenticLoopImmediately && !shouldUseAcademicSearch && (!summarizing || mediaUnderstandingTurn);
 
     if (shouldStartAgenticLoopForCurrentMessage) {
+      sendInFlightChatsRef.current.add(sendLatchKey);
       try {
-        if (isLiveComputerUsePrompt(msg)) {
-          openComputerPanel({ browser: true, url: browserUrlFromPrompt(msg) });
-        }
-        if (await handleAgentTask(msg, filesToSend, { userMessageAlreadyAdded: false, idempotencyKey })) markQueuedSendSucceeded();
+        if (await handleAgentTask(msg, filesToSend, { userMessageAlreadyAdded: false, idempotencyKey, queuedSkills, turnRevision, onLaunchReceipt })) markQueuedSendSucceeded();
       } finally {
+        sendInFlightChatsRef.current.delete(sendLatchKey);
         inFlightSendKeysRef.current.delete(sendKey);
+        if (queueOwnerRef.current === queueOwnerId && pendingMsgQueueRef.current.some(row => row.chatId === sendLatchKey)) {
+          setQueueHydrationVersion(version => version + 1)
+        }
       }
       return;
     }
 
     if (sendInFlightChatsRef.current.has(sendLatchKey)) return;
     sendInFlightChatsRef.current.add(sendLatchKey);
-    if (isNewChat) sendInFlightChatsRef.current.add(duumychatId);
     let createdRealChatId: string | null = null;
+
+    // Research owns one question/answer pair from the first frame through
+    // the final save receipt. Avoid creating a second assistant placeholder.
+    if (shouldUseAcademicSearch) {
+      const controller = new AbortController()
+      const allowed = () => queueOwnerRef.current === queueOwnerId && !!queueOwnerId &&
+        sameComposerRevision(queueOwnerId, turnRevision) && !controller.signal.aborted
+      let target = currentChatId
+      let started = false
+      const releaseCreation = () => {
+        if (intentAbortControllerRef.current === controller) {
+          intentAbortControllerRef.current = null
+          setIsSending(false)
+          setSendingChatId(null)
+        }
+      }
+      try {
+        if (!allowed()) return
+        if (!target) {
+          intentAbortControllerRef.current = controller
+          setSendingChatId(null)
+          setIsSending(true)
+          const created = await createNewChat("text", msg, [], {
+            idempotencyKey, skipInitialProcessing: true,
+            shouldSelect: () => allowed() && currentChatIdRef.current === currentChatId,
+            onCreated: id => bindCreatedChat(id), pinnedAppIds: choices.pinnedAppIds || [],
+          })
+          releaseCreation()
+          if (!allowed()) return
+          target = created?.id || null
+          if (!target) throw new Error("chat_unavailable")
+        }
+        if (localJobControllersRef.current.has(target)) return
+        started = true
+        markLocalJobBusy(target, controller)
+        if (await runAcademicSearch({ chatId: target, query: msg, turn: idempotencyKey, controller, catalog: researchCommand })) {
+          markQueuedSendSucceeded()
+        }
+      } catch {
+        if (allowed()) toast.error("No se pudo iniciar la búsqueda. Revisa tu conexión.")
+      } finally {
+        releaseCreation()
+        if (target && started) markLocalJobIdle(target, controller)
+        if (!started && !queuedSend && !controller.signal.aborted && currentChatIdRef.current === currentChatId &&
+            queueOwnerRef.current === queueOwnerId) setInput(previous => previous || rawMsg)
+        sendInFlightChatsRef.current.delete(sendLatchKey)
+        inFlightSendKeysRef.current.delete(sendKey)
+      }
+      return
+    }
 
     // Optimistically add the user message to the UI immediately.
     const userMessage = {
       id: `msg-user-${Date.now()}`,
-      chatId: currentChat?.id || duumychatId,
+      chatId: currentChat?.id || provisionalChatId,
       role: 'USER' as const,
       content: msg,
       timestamp: new Date().toISOString(),
@@ -11965,7 +11791,7 @@ But first, you need to connect your Spotify account securely using the button be
     };
     const assistantPlaceholder = {
       id: `msg-assistant-processing-${Date.now()}`,
-      chatId: currentChat?.id || duumychatId,
+      chatId: currentChat?.id || provisionalChatId,
       role: 'ASSISTANT' as const,
       content: '',
       timestamp: new Date().toISOString(),
@@ -11980,6 +11806,10 @@ But first, you need to connect your Spotify account securely using the button be
         customGptId: null,
         customGpt: null,
       };
+      chatDraft.startTemporary(tempChat.id)
+      if (!queuedSend && inlineWebLookup && selectedReaderTurn && currentChatIdRef.current === null &&
+          queueOwnerRef.current === queueOwnerId) returningReader.startTemporary(tempChat.id, readerLinks)
+      uploadVisit.adopt(null, tempChat.id)
       setCurrentChat(tempChat as any);
       chatToUpdate = tempChat as any;
     } else {
@@ -11991,20 +11821,12 @@ But first, you need to connect your Spotify account securely using the button be
     }
 
 
+    const intentController = new AbortController();
     try {
       // After optimistic update, run the logic.
       // For existing chats, we pass `true` to `addMessage` to skip re-adding the user message.
       // For new chats, `createNewChat` will handle creating the chat, and the context will replace the temp chat.
 
-      // «Búsqueda web» runs the academic batch (arXiv, Crossref…) only for
-      // scholarly asks. News, prices and everything else answer in the chat
-      // with a forced web search: «noticias de hoy en Lima» used to search
-      // academic indexes and die at 136 s with «Búsqueda fallida».
-      if (shouldUseAcademicSearch || (isWebSearchActive && isAcademicResearchPrompt(msg))) {
-        await handleWebSearch(msg);
-        markQueuedSendSucceeded();
-        return;
-      }
       if (isGmailActive) {
         await handleGmailCommand(msg);
         markQueuedSendSucceeded();
@@ -12162,7 +11984,7 @@ But first, you need to connect your Spotify account securely using the button be
         if (computerUseReasoning.length > 0) {
           const reasoningMessage = {
             id: `msg-computer-use-${Date.now()}`,
-            chatId: currentChat?.id || duumychatId,
+            chatId: currentChat?.id || provisionalChatId,
             role: 'ASSISTANT' as const,
             content: 'Computer Use Agent is working...',
             timestamp: new Date().toISOString(),
@@ -12198,21 +12020,19 @@ But first, you need to connect your Spotify account securely using the button be
       setSendingChatId(chatToUpdate?.id || userMessage.chatId || null);
       setIsSending(true);
       // Classify intent (can be aborted via Stop button)
-      const intentController = new AbortController();
       intentAbortControllerRef.current = intentController;
 
       const existingRoutingMessages = chatToUpdate?.messages || [];
       const routingMessages = existingRoutingMessages.some((message: any) => message?.id === userMessage.id)
         ? existingRoutingMessages
         : [...existingRoutingMessages, userMessage];
-      const intent = codingWorkspace || githubConnectionRequest ? 'text' : await aiService.classifyIntent(
+      const intent = codingWorkspace || githubConnectionRequest || summarizing || (turnWebSearch && !filesToSend.length) ? 'text' : await aiService.classifyIntent(
         msg,
         routingMessages,
         intentController.signal
       );
 
-      // Clear controller once done
-      intentAbortControllerRef.current = null;
+      if (turnSession.aborted || intentController.signal.aborted) return
 
       if (intent === 'image' || intent === 'video') {
         const hasNonImageFiles = filesToSend.some(
@@ -12224,6 +12044,7 @@ But first, you need to connect your Spotify account securely using the button be
           // instead of being dropped. Only documents still get the toast.
           if (attachmentsBesideImagesAreMedia(filesToSend)) {
             if (await handleAgentTask(msg, filesToSend, {
+              queuedSkills, turnRevision, onLaunchReceipt,
               userMessageAlreadyAdded: true,
               assistantMessageId: assistantPlaceholder.id,
               idempotencyKey,
@@ -12239,16 +12060,21 @@ But first, you need to connect your Spotify account securely using the button be
 
       let deliverySucceeded = true;
       const runContextPipeline = async (pipelineIntent: ChatIntent) => {
-        const pins = appPins.pinnedAppIds
+        if (tracked) tracked.dispatching = true
+        const pins = choices.pinnedAppIds || []
         const imageSettings = selectedImageModel ? { imageModel: selectedImageModel, imageProvider: providerForSelectedImageModel(selectedImageModel), imageQuality: selectedImageQuality } : {}
-        const webSearchSettings = isWebSearchActive ? { webSearchMode: 'dedicated' as const } : {}
-        // Picked skills ride this message only, then the chips clear (claude.ai).
-        const skillSettings = composerSkills.selectedNames.length ? { skills: composerSkills.selectedNames } : {}
-        if (composerSkills.selectedNames.length) composerSkills.clear()
+        const webSearchSettings = turnWebSearch ? { webSearchMode: 'dedicated' as const } : {}
+        const skillSettings = pickedSkills.length ? { skills: pickedSkills } : {}
         if (isNewChat) {
-          await createNewChat('text', msg, filesToSend, {
+          const created = await createNewChat('text', msg, filesToSend, {
+            fromComposerQueue: Boolean(tracked),
             initialIntent: pipelineIntent,
+            temporaryChatId: provisionalChatId,
+            onCreated: (id, background) => bindCreatedChat(id, provisionalChatId, background),
+            accessRevision: turnRevision,
+            workspaceMode: choices.workspaceMode,
             codingWorkspace,
+            answerOnly: summarizing,
             ...imageSettings,
             ...webSearchSettings,
             ...skillSettings,
@@ -12257,25 +12083,34 @@ But first, you need to connect your Spotify account securely using the button be
             onChatCreated: (chatId) => {
               createdRealChatId = chatId;
               sendInFlightChatsRef.current.add(chatId);
-              if (duumychatId) adoptUnboundQueueForChat(duumychatId, chatId);
             },
           });
+          if (queuedSend) deliverySucceeded = Boolean(created)
         } else {
           deliverySucceeded = await addMessage(msg, filesToSend, chatToUpdate, true, pipelineIntent, {
+            optimisticTurn: { userMessageId: userMessage.id, assistantMessageId: assistantPlaceholder.id },
+            fromComposerQueue: Boolean(tracked),
             preserveComposerAttachments: Boolean(queuedSend),
             ...imageSettings,
             ...webSearchSettings,
             ...skillSettings,
             idempotencyKey,
             mentionedApps: mentionPayload.mentionedApps,
+            accessRevision: turnRevision,
+            workspaceMode: choices.workspaceMode,
             codingWorkspace,
+            answerOnly: summarizing,
             pinnedAppIds: pins,
           });
         }
       };
 
       const runClassifiedAgentTask = async () => {
+        // An intent fallback must not override the web chip or lose the
+        // turn's restrictions by switching to an unattended worker.
+        if (!allowTaskWorker) return runContextPipeline("text")
         deliverySucceeded = await handleAgentTask(msg, filesToSend, {
+          queuedSkills, turnRevision, onLaunchReceipt,
           userMessageAlreadyAdded: true,
           assistantMessageId: assistantPlaceholder.id,
           idempotencyKey,
@@ -12339,7 +12174,7 @@ But first, you need to connect your Spotify account securely using the button be
           // the RELIABLE inline /generate agentic loop. Uploaded-document
           // work, including source-preserving edits, runs on the durable
           // agent-task path so file artifacts and validation are persisted.
-          if (shouldRouteTextPromptThroughAgenticRuntime(msg, filesToSend)) {
+          if (allowTaskWorker && shouldRouteTextPromptThroughAgenticRuntime(msg, filesToSend)) {
             await runClassifiedAgentTask();
           } else {
             await runContextPipeline(intent);
@@ -12356,7 +12191,7 @@ But first, you need to connect your Spotify account securely using the button be
           }
           break;
         case 'text':
-          if (shouldRouteTextPromptThroughAgenticRuntime(msg, filesToSend)) {
+          if (allowTaskWorker && shouldRouteTextPromptThroughAgenticRuntime(msg, filesToSend)) {
             await runClassifiedAgentTask();
           } else {
             await runContextPipeline(intent);
@@ -12462,12 +12297,17 @@ But first, you need to connect your Spotify account securely using the button be
         return { ...prevChat, messages: updatedMessages };
       });
     } finally {
-      setIsSending(false);
-      setSendingChatId(null);
-      intentAbortControllerRef.current = null;
+      if (intentAbortControllerRef.current === intentController) {
+        setIsSending(false);
+        setSendingChatId(null);
+        intentAbortControllerRef.current = null;
+      }
       sendInFlightChatsRef.current.delete(sendLatchKey);
-      if (isNewChat) sendInFlightChatsRef.current.delete(duumychatId);
       if (createdRealChatId) sendInFlightChatsRef.current.delete(createdRealChatId);
+      if (!turnSession.aborted && queueOwnerRef.current === queueOwnerId &&
+          pendingMsgQueueRef.current.some(item => item.chatId === (createdRealChatId || sendLatchKey))) {
+        setQueueHydrationVersion(version => version + 1)
+      }
       inFlightSendKeysRef.current.delete(sendKey);
     }
   }
@@ -13189,31 +13029,48 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     queuedComposerSendRef.current = createPersistedComposerQueueItem({
       id: `decision-${Date.now()}`,
       ownerId: queueOwnerId || "decision",
-      chatId: getActiveQueueChatId(),
+      chatId: currentChatIdRef.current,
       msg: reply,
       files: [],
+      choices: { accessRevision: composerRevision(queueOwnerId) },
       idempotencyKey: `decision-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     })
     void handleSendRef.current()
-  }, [getActiveQueueChatId, queueOwnerId])
+  }, [queueOwnerId])
+
+  const decisionPanel = chatDecisionRequest ? (
+    <ChatDecisionPanel
+      key={chatDecisionRequest.permissionId || chatDecisionRequest.runId || chatDecisionRequest.questions.map((question) => question.id).join("|")}
+      request={chatDecisionRequest}
+      onReply={sendDecisionReply}
+    />
+  ) : null
+  // A full-screen desktop hides the chat dock. Keep a single decision in
+  // the live panel and return it to chat if the person closes the browser.
+  const browserReview = chatDecisionRequest?.browserInput && computerPanelOpen && computerBrowserMode &&
+    !readerMode && !computerProjectPreview && !loginHandoffActive ? {
+      panel: decisionPanel, point: chatDecisionRequest.browserPoint, site: chatDecisionRequest.permissionTarget,
+    } : undefined
 
   // Drain queued messages when a chat's pipeline goes idle.
   // Foreground: current chat idle → restore composer + handleSend.
   // Background: other idle chats → addMessage directly so work continues
   // while the user is reading a different conversation.
   React.useEffect(() => {
-    if (pendingMsgQueueRef.current.length === 0) return;
+    if (!queueOwnerId || hydratedQueueOwnerRef.current !== queueOwnerId || pendingMsgQueueRef.current.length === 0) return;
     const queueDrainClaims = queueDrainClaimsRef.current;
 
     const queueChatId = activeQueueChatId;
-    const currentBusy = isCurrentChatStreaming || isCurrentChatLocalJobBusy || isDocumentEditRecoveryChecking || isUploading
-      || sendInFlightChatsRef.current.has(currentChat?.id ?? '__new__')
+    const currentBusy = isUnboundComposerQueueChatId(queueChatId)
+      || (queueChatId && agentTaskRecoveryControllersRef.current.has(queueChatId))
+      || pendingMsgQueueRef.current.some(item => item.chatId === queueChatId && queueDrainClaims.has(item.id))
+      || isCurrentChatStreaming || isCurrentChatLocalJobBusy || isDocumentEditRecoveryChecking || isUploading
       || sendInFlightChatsRef.current.has(queueChatId);
 
     // 1) Prefer draining the chat the user is looking at (composer path).
     if (!currentBusy && !isComposerQueueChatPaused(pendingMsgQueueRef.current, queueChatId)) {
       const nextIndex = pendingMsgQueueRef.current.findIndex(
-        (item) => item.chatId === queueChatId && !queueDrainClaims.has(item.id),
+        (item) => item.ownerId === queueOwnerId && item.chatId === queueChatId && !queueDrainClaims.has(item.id),
       );
       if (nextIndex >= 0) {
         const next = pendingMsgQueueRef.current[nextIndex];
@@ -13223,29 +13080,41 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         const t = setTimeout(async () => {
           started = true;
           const claimed = pendingMsgQueueRef.current.find((item) => item.id === next.id);
-          if (!claimed || getActiveQueueChatId() !== claimed.chatId) {
+          if (!claimed || claimed.ownerId !== queueOwnerRef.current || claimed.chatId !== currentChatIdRef.current) {
             queueDrainClaims.delete(next.id);
             return;
           }
-          queuedComposerSendRef.current = claimed;
+          const session = queueSessionRef.current
           try {
+            const reserved = await session?.begin(claimed)
+            if (!session || queueSessionRef.current !== session || queueOwnerRef.current !== claimed.ownerId) return
+            if (!reserved) {
+              pauseQueuedMessage(claimed.id)
+              return
+            }
+            if (claimed.chatId !== currentChatIdRef.current || !pendingMsgQueueRef.current.includes(claimed)) {
+              await session.defer(claimed.id)
+              return
+            }
+            queuedComposerSendRef.current = claimed;
             await handleSendRef.current();
+            if (queueSessionRef.current !== session || queueOwnerRef.current !== claimed.ownerId) return
             if (queuedSendSucceededRef.current.get(claimed.id) === true) {
               const completedIndex = pendingMsgQueueRef.current.findIndex((item) => item.id === claimed.id);
               if (completedIndex >= 0) {
                 pendingMsgQueueRef.current.splice(completedIndex, 1);
-                pendingMsgQueueRef.current = removePersistedComposerQueueItem(
-                  queueOwnerId,
-                  claimed.id,
-                  pendingMsgQueueRef.current,
-                ).items;
-                syncQueuedCount(getActiveQueueChatId());
+                persistComposerQueue();
+                syncQueuedCount();
               }
             } else if (queuedSendSucceededRef.current.get(claimed.id) === false) {
               pauseQueuedMessage(claimed.id);
-              toast.error("El mensaje sigue pendiente. Usa Editar última para revisarlo y volver a enviarlo.");
+              toast.info("La cola está en pausa. Revisa el mensaje antes de volver a enviarlo.");
+            } else {
+              // The composer became busy and declined the item before I/O.
+              await session.defer(claimed.id)
             }
           } catch (error) {
+            if (queueSessionRef.current !== session) return
             pauseQueuedMessage(claimed.id);
             console.error("No se pudo procesar la tarea en cola; se conservará para reintentar.", error);
           } finally {
@@ -13267,17 +13136,20 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     // of one kept for its opened chat (the order is the user's).
     const seenQueueChats = new Set<string>();
     const bgIndex = pendingMsgQueueRef.current.findIndex((item) => {
-      if (!item.chatId) return false;
-      if (isUnboundComposerQueueChatId(item.chatId)) return false;
+      if (item.ownerId !== queueOwnerId || !item.chatId || isUnboundComposerQueueChatId(item.chatId)) return false;
       if (seenQueueChats.has(item.chatId)) return false;
       seenQueueChats.add(item.chatId);
       if (isComposerQueueChatPaused(pendingMsgQueueRef.current, item.chatId)) return false;
-      if (item.chatId === queueChatId) return false;
+      if (item.chatId === queueChatId || item.choices?.workMode || item.choices?.foreground) return false;
       if (queueDrainClaims.has(item.id)) return false;
-      if (activeStreamingChatIds.includes(item.chatId)) return false;
+      if (activeStreamingChatIds.includes(item.chatId) || sendInFlightChatsRef.current.has(item.chatId)) return false;
       if (activeLocalJobChatIdsRef.current.has(item.chatId)) return false;
       if (!item.msg?.trim()) return false;
       if (!(chats || []).some((c: any) => c?.id === item.chatId)) return false;
+      if (agentTaskRecoveryControllersRef.current.has(item.chatId)) return false;
+      // Commands need their original chat context. Research needs the
+      // public query check and its own one-pair transaction, never addMessage.
+      if (parseSlashPrefix(item.msg) || shouldUseDedicatedAcademicSearch(item.msg, { attachmentCount: item.files?.length })) return false;
       // Original-file editing needs the canonical admission path. Keep these
       // queued turns until their chat is opened; never bypass it via addMessage.
       if (item.documentEditTarget) return false;
@@ -13309,10 +13181,37 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     const t = setTimeout(async () => {
       started = true;
       try {
+        if (bgNext.ownerId !== queueOwnerRef.current || !pendingMsgQueueRef.current.includes(bgNext)) return
+        if (!sameComposerRevision(bgNext.ownerId, bgNext.choices?.accessRevision)) {
+          pauseQueuedMessage(bgNext.id)
+          return
+        }
+        const session = queueSessionRef.current
+        const reserved = await session?.begin(bgNext)
+        if (!session || queueSessionRef.current !== session || bgNext.ownerId !== queueOwnerRef.current) return
+        if (!reserved || !sameComposerRevision(bgNext.ownerId, bgNext.choices?.accessRevision)) {
+          pauseQueuedMessage(bgNext.id)
+          return
+        }
+        if (!pendingMsgQueueRef.current.includes(bgNext) || currentChatIdRef.current === bgNext.chatId ||
+            !bgNext.chatId || activeStreamIdsRef.current.includes(bgNext.chatId) ||
+            activeLocalJobChatIdsRef.current.has(bgNext.chatId) || agentTaskRecoveryControllersRef.current.has(bgNext.chatId) ||
+            sendInFlightChatsRef.current.has(bgNext.chatId)) {
+          await session.defer(bgNext.id)
+          return
+        }
+        bgNext.dispatching = true
         const delivered = await addMessage(bgNext.msg, files, targetChat, false, undefined, {
+          fromComposerQueue: true,
+          accessRevision: bgNext.choices?.accessRevision,
+          workspaceMode: bgNext.choices?.workspaceMode,
+          webSearchMode: bgNext.choices?.webSearchMode,
+          skills: bgNext.choices?.skills,
+          pinnedAppIds: bgNext.choices?.pinnedAppIds,
           preserveComposerAttachments: true,
           idempotencyKey: bgNext.idempotencyKey,
         });
+        if (bgNext.ownerId !== queueOwnerRef.current) return
         if (!delivered) {
           pauseQueuedMessage(bgNext.id);
           return;
@@ -13322,12 +13221,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         const completedIndex = pendingMsgQueueRef.current.findIndex((item) => item.id === bgNext.id);
         if (completedIndex >= 0) {
           pendingMsgQueueRef.current.splice(completedIndex, 1);
-          pendingMsgQueueRef.current = removePersistedComposerQueueItem(
-            queueOwnerId,
-            bgNext.id,
-            pendingMsgQueueRef.current,
-          ).items;
-          syncQueuedCount(getActiveQueueChatId());
+          persistComposerQueue();
+          syncQueuedCount();
         }
       } catch (error) {
         pauseQueuedMessage(bgNext.id);
@@ -13346,7 +13241,6 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     currentChat,
     currentChat?.id,
     chats,
-    getActiveQueueChatId,
     isCurrentChatStreaming,
     isCurrentChatLocalJobBusy,
     isDocumentEditRecoveryChecking,
@@ -13386,10 +13280,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     ) {
       // ↑ con el compositor vacío: recupera el último mensaje en cola o, si
       // no hay cola, el último mensaje enviado para editarlo y reenviarlo.
-      const chatId = getActiveQueueChatId()
-      const hasQueued = pendingMsgQueueRef.current.some(
-        (q) => q.chatId === chatId && !queueDrainClaimsRef.current.has(q.id),
-      )
+      const hasQueued = editableQueueIndex(pendingMsgQueueRef.current, queueOwnerId, reviewQueueChatId, queueDrainClaimsRef.current) >= 0
       if (hasQueued) {
         e.preventDefault()
         restoreLastQueuedMessage()
@@ -13436,6 +13327,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       // the XHR completion merge doesn't resurrect the chip, and free its
       // dedup hash so the user can re-attach the same file later.
       if (removed?.tempId) cancelledTempIdsRef.current.add(removed.tempId);
+      if (removed?.tempId) uploadVisit.remove(removed.tempId)
       // Abort the transfer once every chip sharing its request is removed
       // (large media always travels alone, so it aborts at once).
       const inflight = removed?.tempId ? uploadAbortByTempRef.current.get(removed.tempId) : undefined;
@@ -13454,7 +13346,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       if (current === index) return null;
       return index < current ? current - 1 : current;
     });
-  }, [setUploadedFiles])
+  }, [setUploadedFiles, uploadVisit])
 
   // Keyboard reordering of attachment chips (Alt+←/→ on a focused chip).
   // Preserves every other invariant: send order == visual order.
@@ -13518,6 +13410,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   );
   const isMediaToolActive = isImageGenerationActive || isVoiceGenerationActive || isMusicGenerationActive || isVideoGenerationActive;
   const shouldInlineActiveTools = isMediaToolActive || isWebSearchActive;
+  const attachmentHold = composerFileHold(uploadedFiles, isUploading);
   const requiresPromptBeforePrimarySend =
     isImageGenerationActive ||
     isVoiceGenerationActive ||
@@ -13530,7 +13423,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   );
   const isNewChatAdmissionPending = Boolean(
     !currentChatId && isSending && sendingChatId === null
-    && sendInFlightChatsRef.current.has('__new__') && intentAbortControllerRef.current
+    && sendInFlightChatsRef.current.has(unboundComposerChatIdRef.current) && intentAbortControllerRef.current
   );
   // Media flags (image/voice/video/PPT/music) are GLOBAL booleans, but the
   // Stop button must only take over the composer in the chat that OWNS the
@@ -13625,11 +13518,29 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
 
 
   const previewUsesOverlay = useDocumentPreviewOverlay();
-  const documentPreviewOpen = Boolean(
-    documentPreviewUrl ||
-    composerPreviewAttachment ||
-    sidePreviewAttachment
-  );
+  const previewAttachment = composerPreviewAttachment ?? sidePreviewAttachment
+  const previewSiblings = composerPreviewAttachment ? composerPreviewSiblings : sidePreviewSiblings
+  const documentPreviewOpen = Boolean(documentPreviewUrl || previewAttachment)
+  // Both layouts preview the exact same version. On phones a panel in the
+  // chat flex row would leave just half a screen for the document.
+  const documentViewer = documentPreviewUrl ? (
+    <DocumentPreview url={documentPreviewUrl} copyAction={copyAction} onClose={clearDocumentPreviews} />
+  ) : previewAttachment ? (
+    <UnifiedDocumentViewer
+      variant={previewUsesOverlay ? "modal" : "panel"}
+      open
+      onClose={clearDocumentPreviews}
+      attachment={previewAttachment}
+      copyAction={copyAction}
+      siblings={previewSiblings}
+      onNavigate={next => {
+        const idx = previewSiblings.indexOf(next)
+        if (idx < 0) return
+        if (composerPreviewAttachment) setComposerPreviewIndex(idx)
+        else setSidePreviewAttachment(previewSiblings[idx])
+      }}
+    />
+  ) : null
   const rightPanelActive = Boolean(
     codePanelOpen ||
     coworkPanelOpen ||
@@ -13642,13 +13553,40 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     isExcelConnectorActive ||
     activeArtifact
   );
-  // On phones every right-pane tenant (Fuentes, search activity, audio,
-  // Word/Excel, artifacts) takes the full screen: a desktop split cannot fit.
-  const coworkMobileFullscreen = Boolean(rightPanelActive && isSidebarMobile);
-  const effectiveSplitRatio = splitRatio;
+  // A tablet with the sidebar expanded can have less room than a phone in
+  // landscape. Measure the actual container and reserve the divider as well.
+  const [narrowSplit, setNarrowSplit] = React.useState(false)
+  React.useLayoutEffect(() => {
+    const area = splitContainerRef.current
+    if (!area || !rightPanelActive) return
+    const measure = () => setNarrowSplit(area.clientWidth < SPLIT_LEFT_MIN_PX + SPLIT_RIGHT_MIN_PX + 6)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(area)
+    return () => observer.disconnect()
+  }, [rightPanelActive])
+  const coworkMobileFullscreen = Boolean(rightPanelActive && (isSidebarMobile || narrowSplit));
+  // A full-screen workspace hides the chat dock. Keep one live decision
+  // visible, including on phones where Coding can open during generation.
+  const workspaceDecision = coworkMobileFullscreen && !browserReview && !loginHandoffActive
+    && chatDecisionRequest?.kind !== "clarification" ? decisionPanel : null
+  const effectiveSplitRatio = customSplit ? splitRatio : codePanelOpen ? 40 : readerOpen ? 43 : splitRatio;
 
   // Mutual exclusion: the Fuentes pane is the lowest-priority right-pane
   // tenant, so if any other viewer becomes active while it's open, close it.
+  // A memoized message may retain its callback after the right pane changes.
+  sourcesSwitch.current = {
+    blocked: Boolean(codePanelOpen || coworkPanelOpen || loginHandoffActive || chatDecisionRequest?.browserInput ||
+      isComputerUseActive || (computerPanelOpen && (!computerBrowserMode || computerProjectPreview || computerAgentNavigating))),
+    pause: readerOpen ? returningReader.pause : undefined,
+  }
+  React.useEffect(() => {
+    if (!computerSource || visitingSource) return
+    setComputerSource(false)
+    if (computerPanelOpen) setComputerTarget(null)
+    returnToSources()
+  }, [computerSource, visitingSource, computerPanelOpen, returnToSources])
+
   // handleOpenSources clears the others when opening, so this only fires when
   // a different pane opens afterwards (e.g. a streamed search, a doc preview).
   React.useEffect(() => {
@@ -13656,7 +13594,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     if (
       showAudioPanel ||
       coworkPanelOpen ||
-      computerPanelOpen ||
+      (computerPanelOpen && !visitingSource) ||
       searchActivityPanelOpen ||
       documentPreviewUrl ||
       composerPreviewAttachment ||
@@ -13665,10 +13603,12 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       isExcelConnectorActive ||
       activeArtifact
     ) {
-      setSourcesPanelData(null);
+      dismissSources();
     }
   }, [
     sourcesPanelData,
+    dismissSources,
+    visitingSource,
     showAudioPanel,
     coworkPanelOpen,
     computerPanelOpen,
@@ -13696,7 +13636,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     ) {
       setCodePanelOpen(false);
       setCoworkPanelOpen(false);
-      setComputerPanelOpen(false);
+      setComputerTarget(null);
     }
   }, [
     codePanelOpen,
@@ -13716,10 +13656,28 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   // the computer panel once (the poll re-reports an active takeover every tick).
   const postedHandoffKeysRef = React.useRef(new Set<string>());
   const openedHandoffKeyRef = React.useRef<string | null>(null);
+  const lastPanel = React.useRef({ scope: workspaceScope, owner: user?.id })
+  React.useEffect(() => {
+    if (lastPanel.current.scope === workspaceScope) return
+    if (lastPanel.current.owner !== user?.id) postedHandoffKeysRef.current.clear()
+    lastPanel.current = { scope: workspaceScope, owner: user?.id }
+    openedHandoffKeyRef.current = null
+    setLoginHandoffActive(false)
+    setLoginHandoffSite("")
+    setLoginHandoffKind("")
+    if (computerTarget === workspaceScope) return // explicitly bound on chat creation
+    setComputerTarget(null)
+    setReaderMode(false)
+    setComputerBrowserMode(false)
+    setComputerProjectPreview(false)
+    setComputerAgentNavigating(false)
+    setComputerNavigateUrl("")
+  }, [user?.id, workspaceScope, computerTarget])
+
 
   const injectHandoffChat = React.useCallback((detail: LoginHandoffDetail) => {
     const chatId = String(detail.conversationId || currentChatIdRef.current || "").trim();
-    if (!detail.active || !chatId) return;
+    if (!detail.active || !chatId || chatId !== currentChatIdRef.current) return;
     const chatMessage = chatMessageFromDetail(detail);
     if (!chatMessage) return;
     setCurrentChat((prev) => {
@@ -13751,43 +13709,178 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       setComposerPreviewIndex(null);
       setSidePreviewAttachment(null);
       setSidePreviewSiblings([]);
-      setSourcesPanelData(null);
+      closeSources();
       setIsWordConnectorActive(false);
       setIsExcelConnectorActive(false);
       closeArtifactPanel();
       setCoworkPanelOpen(false);
-      setComputerPanelOpen(false);
+      sourcesSwitch.current.pause?.()
+      setComputerTarget(null);
       setCodePanelInitialPane(initialPane);
       setCodePanelOpen(true);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "No se pudo abrir el espacio de código");
     } finally { setCodeOpening(false); }
-  }, [codeOpening, codeWorkspace, closeArtifactPanel]);
+  }, [setActiveSearchActivityId, codeOpening, codeWorkspace, closeArtifactPanel, closeSources]);
 
-  const openComputerPanel = React.useCallback((opts?: { browser?: boolean; url?: string; agentNavigating?: boolean; projectPreview?: boolean }) => {
+  const openComputerPanel = React.useCallback((opts?: { reader?: boolean; browser?: boolean; url?: string; source?: boolean; fromReader?: boolean; agentNavigating?: boolean; projectPreview?: boolean; createdChatId?: string }) => {
     setShowAudioPanel(false);
     setActiveSearchActivityId(null);
     setDocumentPreviewUrl(null);
     setComposerPreviewIndex(null);
     setSidePreviewAttachment(null);
     setSidePreviewSiblings([]);
-    setSourcesPanelData(null);
+    if (!opts?.source) closeSources();
+    setComputerSource(Boolean(opts?.source))
+    setReaderVisit(Boolean(opts?.fromReader))
     setIsWordConnectorActive(false);
     setIsExcelConnectorActive(false);
     closeArtifactPanel();
     setCoworkPanelOpen(false);
     setCodePanelOpen(false);
-    setComputerBrowserMode(Boolean(opts?.browser));
+    setReaderMode(Boolean(opts?.reader));
+    setComputerBrowserMode(Boolean(opts?.browser || opts?.reader));
     setComputerProjectPreview(Boolean(opts?.browser && opts?.projectPreview));
     setComputerAgentNavigating(Boolean(opts?.agentNavigating));
     setComputerNavigateUrl(opts?.url || "");
-    setComputerPanelOpen(true);
-    // The browser can use the authenticated member desktop on /agentes home.
-    // Opening it does not create a chat; conversation desktops remain isolated.
-    if (!opts?.browser && !currentChatIdRef.current) {
-      void createNewChat("text", undefined, undefined, { skipInitialProcessing: true });
+    const id = opts?.createdChatId || currentChatIdRef.current || null
+    const target = JSON.stringify([user?.id, id])
+    setComputerTarget(target)
+    // A home browser belongs to this member. Only the explicit desktop
+    // command may transfer to the new conversation it just created.
+    if (!opts?.browser && !opts?.reader && !id) {
+      void createNewChat("text", undefined, undefined, {
+        skipInitialProcessing: true,
+        onCreated: chatId => setComputerTarget(previous =>
+          previous === target ? JSON.stringify([user?.id, chatId]) : previous),
+      })
     }
-  }, [closeArtifactPanel, createNewChat]);
+  }, [setActiveSearchActivityId, closeArtifactPanel, createNewChat, user?.id, closeSources]);
+  // A click on Coding can reveal an existing project. It must never create
+  // one. Re-open only on the first binding after that explicit choice.
+  const pendingEditor = React.useRef(false)
+  React.useEffect(() => {
+    if (workspaceChoice !== "coding") { pendingEditor.current = false; return }
+    if (!pendingEditor.current || !codeWorkspace || rightPanelActive || loginHandoffActive) return
+    pendingEditor.current = false
+    void openCodePanel()
+  }, [codeWorkspace, workspaceChoice, rightPanelActive, loginHandoffActive, openCodePanel])
+
+  function prepareDraft(value: string) {
+    setInput(value)
+    chatDraft.save(value)
+    window.requestAnimationFrame(() => {
+      resizeComposerTextarea()
+      textareaRef.current?.focus()
+      textareaRef.current?.setSelectionRange(value.length, value.length)
+    })
+  }
+
+  const askAboutReadings: AskAboutReading = (request, readings) => {
+    if (!readerOpen || !queueOwnerId || queueOwnerRef.current !== queueOwnerId ||
+        currentChatIdRef.current !== currentChatId || (currentChat?.userId && currentChat.userId !== queueOwnerId) ||
+        (currentChatId && isUnboundComposerQueueChatId(currentChatId))) return tReading("noChat")
+    if (!isActiveCatalogSelection(selectedModel, availableModels)) return tReading("model")
+    const sending = sendInFlightChatsRef.current
+    const pending = () => pendingMsgQueueRef.current.some(item => item.ownerId === queueOwnerId &&
+      (item.chatId === activeQueueChatId || (!currentChatId && item.chatId === null && item.paused)))
+    if (isCurrentChatStreaming || isCurrentChatLocalJobBusy || (isSending && sendingChatId === currentChatId) ||
+        pending() || sending.has(activeQueueChatId)) return tReading("busy")
+    const draft = () => Boolean(inputRef.current.trim() || textareaRef.current?.value?.trim() || uploadedFilesRef.current.length)
+    if (draft() || activeComposerTools() || chatType !== "text" || codingQuote.quote || isUploading ||
+        isWorkModeActive || isWebSearchActive || selectedMentionIds.length || composerSkills.selectedNames.length ||
+        replyImageTarget || currentChat?.customGptId || currentChat?.customGpt?.id) return tReading("other")
+
+    // An uncached project chat can already be selected while the reader
+    // still shows the new-chat surface. Bind creation to this visit only.
+    const visit = currentChat ? undefined : getUploadSignal?.(null)
+    if (visit === null || visit?.aborted) return tReading("noChat")
+    const revision = composerRevision(queueOwnerId)
+    const session = captureAuthSession()
+    const controller = new AbortController()
+    const available = () => !visit?.aborted && !controller.signal.aborted && isAuthSessionCurrent(session) &&
+      queueOwnerRef.current === queueOwnerId && sameComposerRevision(queueOwnerId, revision)
+    let target = currentChatId
+    const failed = () => {
+      if (available() && currentChatIdRef.current === target) toast.info(tReading("failed"))
+    }
+    returningReader.pause()
+    setComputerTarget(null)
+    void sendReadingQuestion({
+      request, owner: queueOwnerId, chat: currentChat, key: "chat-send-" + safeUUID(),
+      revision, sending, unboundChatId: unboundComposerChatId, createNewChat, addMessage,
+      selectedChatId: () => currentChatIdRef.current,
+      canSend: () => available() && !draft() && !pending(),
+      beginCreation: () => {
+        intentAbortControllerRef.current = controller
+        setSendingChatId(null)
+        setIsSending(true)
+        return () => {
+          if (intentAbortControllerRef.current !== controller) return
+          intentAbortControllerRef.current = null
+          setSendingChatId(null)
+          setIsSending(false)
+        }
+      },
+      onSelect: id => {
+        target = id
+        bindChat(id)
+        returningReader.hold(readings, id)
+      },
+    }).then(status => { if (status !== "sent") failed() }).catch(failed)
+    return undefined
+  }
+
+  // Resume is strictly a local edit. Never select a tool, submit, or flush
+  // queued work. A peer tab may have saved a draft since this pane opened.
+  function resumeSourceSearch() {
+    const query = readSearch?.()
+    if (!query || !currentChatId || !queueOwnerId || queueOwnerRef.current !== queueOwnerId ||
+        currentChatIdRef.current !== currentChatId) return
+    const visit = getUploadSignal?.(currentChatId)
+    if (visit === null || visit?.aborted) return
+    const editor = textareaRef.current
+    if (!editor || editor.disabled || editor.readOnly || editor.value || input || inputRef.current ||
+        uploadedFiles.length || uploadedFilesRef.current.length || isUploading || isRecording || isDictationTranscribing ||
+        codingView || codingQuote.quote || replyImageTarget || studio || chatDecisionRequest || sourcesSwitch.current.blocked ||
+        activeComposerTools() || chatType !== "text" || isWorkModeActive || selectedMentionIds.length ||
+        composerSkills.selectedNames.length || appPins.pinnedAppIds.length || isSendingForCurrentChat ||
+        isCurrentChatStreaming || isCurrentChatLocalJobBusy || sendInFlightChatsRef.current.has(currentChatId) ||
+        peerQueue || pendingMsgQueueRef.current.some(row => row.ownerId === queueOwnerId && row.chatId === currentChatId) ||
+        loadChatDraft()) {
+      toast.info(tSourceBrowser("resumeSearchBusy"))
+      return
+    }
+    const session = authSessionSignal()
+    inputRef.current = query
+    setInput(query)
+    chatDraft.save(query)
+    if (coworkMobileFullscreen) dismissSources()
+    window.requestAnimationFrame(() => {
+      if (session.aborted || visit?.aborted || queueOwnerRef.current !== queueOwnerId || currentChatIdRef.current !== currentChatId ||
+          textareaRef.current !== editor || editor.value !== query) return
+      resizeComposerTextarea()
+      editor.focus()
+      editor.setSelectionRange(query.length, query.length)
+    })
+  }
+
+  function useWebSource(links: readonly string[]) {
+    const next = buildReaderDraft(inputRef.current, links, {
+      label: tComposer("insertSource"), one: tComposer("sourcePrompt"), many: tComposer("comparePrompt"),
+    })
+    if ("error" in next) return tComposer(next.error === "limit" ? "sourceLimit" :
+      next.error === "length" ? "sourceLength" : "sourceInvalid")
+    prepareDraft(next.text)
+    setIsWebSearchActive(true)
+    if (currentChatId === null) returningReader.include(readerOpen ? links : [])
+    if (coworkMobileFullscreen) {
+      if (readerOpen) returningReader.pause()
+      if (visitingSource) closeSources()
+      setComputerTarget(null)
+    }
+  }
+
   // Show each verified app in the existing browser panel once. The code
   // button still opens files; readiness never starts a desktop session.
   const presentedCodePreviewsRef = React.useRef(new Set<string>());
@@ -13797,28 +13890,38 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     if (presentedCodePreviewsRef.current.has(key)) return;
     if (loginHandoffActive) return;
     presentedCodePreviewsRef.current.add(key);
-    if (!codePanelOpen) openComputerPanel({ browser: true, projectPreview: true });
-  }, [readyCodePreview, codePanelOpen, loginHandoffActive, openComputerPanel]);
+    if (!codePanelOpen && !readerOpen && workspaceChoice !== "coding") openComputerPanel({ browser: true, projectPreview: true });
+  }, [readyCodePreview, codePanelOpen, loginHandoffActive, openComputerPanel, readerOpen, workspaceChoice]);
 
   // Header laptop (next to the chat title): toggles this chat's computer.
   const toggleComputerPanel = React.useCallback(() => {
-    if (computerPanelOpen && !computerBrowserMode) setComputerPanelOpen(false);
+    if (computerPanelOpen && !computerBrowserMode) setComputerTarget(null);
     else openComputerPanel();
   }, [computerBrowserMode, computerPanelOpen, openComputerPanel]);
 
+  function toggleBrowserPanel() {
+    if (computerPanelOpen && computerBrowserMode && !readerMode) return setComputerTarget(null)
+    if (readerOpen) returningReader.pause()
+    // The globe reveals the live browser without sending the reader address.
+    openComputerPanel(codeWorkspace ? { browser: true, projectPreview: true } : { browser: true, fromReader: readerOpen })
+  }
+
+  const panelParamHandled = React.useRef(false)
   React.useEffect(() => {
-    if (typeof window === "undefined") return;
-    const params = new URLSearchParams(window.location.search);
-    const computer = params.get("computer");
-    if (computer === "1" || computer === "true") openComputerPanel();
-    const browser = params.get("browser");
-    if (browser === "1" || browser === "true") openComputerPanel({ browser: true });
-    const login = params.get("login");
+    if (panelParamHandled.current || !user?.id || typeof window === "undefined") return
+    const target = conversationIdFromLocation(window.location.pathname, window.location.search)
+    if (target && target !== currentChatId) return
+    panelParamHandled.current = true
+    const params = new URLSearchParams(window.location.search)
+    const computer = params.get("computer")
+    const browser = params.get("browser")
+    const login = params.get("login")
     if (login === "1" || login === "true") {
-      setLoginHandoffActive(true);
-      openComputerPanel();
-    }
-  }, [openComputerPanel]);
+      setLoginHandoffActive(true)
+      openComputerPanel()
+    } else if (browser === "1" || browser === "true") openComputerPanel({ browser: true })
+    else if (computer === "1" || computer === "true") openComputerPanel()
+  }, [openComputerPanel, currentChatId, user?.id])
 
   // Old code links still open the existing project's editor after lookup.
   // A normal request prepares the cloud project without opening this panel.
@@ -13840,7 +13943,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       if (!detail?.url) return;
       const id = String(detail.conversationId || "").trim();
       const openId = String(currentChatIdRef.current || "").trim();
-      if (id && openId && id !== openId) return;
+      if (!id || id !== openId) return;
       openComputerPanel({ browser: true, url: detail.url, agentNavigating: true });
     };
     window.addEventListener(COMPUTER_NAVIGATE_WINDOW_EVENT, onNavigate as EventListener);
@@ -13854,7 +13957,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       if (!detail) return;
       const id = String(detail.conversationId || "").trim();
       const openId = String(currentChat?.id || "").trim();
-      if (id && openId && id !== openId) return;
+      if (id !== openId || openId !== (currentChatIdRef.current || "")) return;
       if (detail.active) {
         setLoginHandoffActive(true);
         if (detail.site) setLoginHandoffSite(String(detail.site));
@@ -13897,7 +14000,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
           { credentials: "include", signal: AbortSignal.timeout(12_000) },
         );
         const body = await res.json().catch(() => ({}));
-        if (cancelled || !res.ok) return;
+        if (cancelled || !res.ok || currentChatIdRef.current !== chatId ||
+            (body?.conversationId != null && body.conversationId !== chatId)) return;
         if (body && body.active) {
           setLoginHandoffActive(true);
           if (body.site) setLoginHandoffSite(String(body.site));
@@ -13922,6 +14026,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         } else if (body && body.active === false) {
           // A later takeover opens the panel again.
           openedHandoffKeyRef.current = null;
+          setLoginHandoffActive(false)
+          setLoginHandoffSite("")
+          setLoginHandoffKind("")
         }
       } catch {
         /* handoff poll is best-effort */
@@ -13931,7 +14038,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     };
     // Poll fast only while a takeover can actually happen (computer panel
     // open, computer use on, a turn streaming or a takeover in progress).
-    const fast = (computerPanelOpen && !computerProjectPreview) || isComputerUseActive || isCurrentChatStreaming || loginHandoffActive;
+    const fast = (computerPanelOpen && !computerProjectPreview && !readerMode) || isComputerUseActive || isCurrentChatStreaming || loginHandoffActive;
     void pull();
     const timer = window.setInterval(() => void pull(), fast ? 2500 : 15000);
     const onWake = () => { if (document.visibilityState !== "hidden") void pull(); };
@@ -13943,7 +14050,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       document.removeEventListener("visibilitychange", onWake);
       window.removeEventListener("online", onWake);
     };
-  }, [currentChat?.id, openComputerPanel, computerPanelOpen, computerProjectPreview, isComputerUseActive, isCurrentChatStreaming, loginHandoffActive, injectHandoffChat]);
+  }, [currentChat?.id, openComputerPanel, computerPanelOpen, computerProjectPreview, readerMode, isComputerUseActive, isCurrentChatStreaming, loginHandoffActive, injectHandoffChat]);
 
   // Shared props bundle for <ActionsDropdown /> (the "+" tools button).
   // It renders in two spots: inline with the textarea while NO tool is
@@ -13975,8 +14082,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     closeAllToolsAndConnectors,
     setAudioTab,
     handleAndUploadFiles,
+    uploadVisit,
+    openStudio: setStudio,
     isUploading,
-    isWebSearching: isCurrentChatLocalJobBusy && isWebSearching,
+    isWebSearching: academicBusy || (isCurrentChatLocalJobBusy && isWebSearching),
     isLoading: isCurrentChatLoading,
     isGeneratingImage: isCurrentChatLocalJobBusy && isGeneratingImage,
     isGeneratingVideo: isCurrentChatLocalJobBusy && isGeneratingVideo,
@@ -14057,432 +14166,6 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       window.removeEventListener("orientationchange", scheduleSync);
     };
   }, [syncChatLayoutVars, scheduleComposerTextareaResize, isInitial, hasActiveTools, rightPanelActive]);
-
-  const handleWebSearch = async (searchQuery: string) => {
-    if (!searchQuery) {
-      toast.error('Please enter a search query');
-      return;
-    }
-
-    let activeChat = currentChat;
-    const isNewChat = !activeChat;
-
-    if (!activeChat) {
-      try {
-        const response = await apiClient.createChat({
-          title: `🔍 Web Search: ${searchQuery.substring(0, 30)}`,
-          model: selectedModel,
-        });
-        activeChat = response.chat;
-        await selectChat(activeChat?.id ?? "");
-        if (!activeChat?.id) {
-          toast.error('Failed to create chat for web search');
-          return;
-        }
-      } catch (error) {
-        toast.error('Failed to create chat for web search');
-        console.error("Error creating chat for web search:", error);
-        return;
-      }
-    }
-
-    setIsWebSearching(true);
-    markLocalJobBusy(activeChat.id);
-    const requestedTopK = inferAcademicSearchCount(searchQuery);
-    const searchTarget = targetForAcademicSearch(requestedTopK);
-    const searchBatchSize = Math.min(20, Math.max(5, requestedTopK));
-
-    try {
-      // Only add user message for new chat (existing chat already has it from handleSend)
-      if (isNewChat) {
-        const userMessage = {
-          id: `msg-user-${Date.now()}`,
-          chatId: activeChat.id,
-          role: 'USER' as const,
-          content: `🔍 Web Search: ${searchQuery}`,
-          timestamp: new Date().toISOString(),
-        };
-
-        setCurrentChat(prevChat => {
-          if (!prevChat || prevChat.id !== activeChat.id) return prevChat;
-          const updatedMessages = [...(prevChat.messages || []), userMessage];
-          return { ...prevChat, messages: updatedMessages };
-        });
-      }
-
-      // Add a placeholder AI message for the search results
-      const aiMessage = {
-        id: `msg-ai-${Date.now() + 1}`, // Ensure unique ID
-        chatId: activeChat.id,
-        role: 'ASSISTANT' as const,
-        content: 'Searching the web...', // Initial loading state
-        timestamp: new Date().toISOString(),
-      };
-
-      // Add AI message to chat
-      setCurrentChat(prevChat => {
-        if (!prevChat || prevChat.id !== activeChat.id) return prevChat;
-        const updatedMessages = [...(prevChat.messages || []), aiMessage];
-        return { ...prevChat, messages: updatedMessages };
-      });
-
-      setSearchActivities(prev => ({
-        ...prev,
-        [aiMessage.id]: {
-          messageId: aiMessage.id,
-          query: searchQuery,
-          target: searchTarget,
-          batchSize: searchBatchSize,
-          topK: requestedTopK,
-          providers: [],
-          startedAt: Date.now(),
-          updatedAt: Date.now(),
-          status: "running",
-          totalCollected: 0,
-          entries: [],
-        },
-      }));
-
-      // The chat bubble stays minimal, but it is now a real activity
-      // trigger. ReactMarkdown renders this controlled raw HTML through
-      // the central rehype-sanitize schema; the parent message list
-      // delegates clicks by data-search-activity-id so we do not need
-      // to mutate MessageComponent.
-      //
-      // The badge now carries:
-      //   - phase label (Buscando · Recopilando · Seleccionando · Validando · Sintetizando)
-      //   - a real determinate progress bar (0-100%)
-      //   - an inline counter (12/50 fuentes)
-      //   - per-provider chips with their counts (Scopus 8 · OpenAlex 12 · …)
-      //   - elapsed time
-      // It is fully accessible (role=status, aria-live=polite) so screen
-      // readers announce the phase changes.
-      const renderStatus = (state: {
-        label: string;
-        percent?: number;
-        counter?: string;
-        providers?: Array<{ name: string; count: number }>;
-        phase?: string;
-        elapsedMs?: number;
-      }) => {
-        const safeLabel = escapeHtml(state.label);
-        const pct = Math.max(0, Math.min(100, Math.round(state.percent ?? 0)));
-        const counter = state.counter ? `<span class="agentic-search-status__counter">${escapeHtml(state.counter)}</span>` : "";
-        const elapsed = typeof state.elapsedMs === "number"
-          ? `<span class="agentic-search-status__elapsed">${(state.elapsedMs / 1000).toFixed(0)}s</span>` : "";
-        const chips = (state.providers || [])
-          .filter(p => p && p.count > 0)
-          .slice(0, 6)
-          .map(p => `<span class="agentic-search-status__chip"><b>${escapeHtml(p.name)}</b><i>${p.count}</i></span>`)
-          .join("");
-        const chipRow = chips ? `<span class="agentic-search-status__chips" aria-hidden="true">${chips}</span>` : "";
-        return (
-          `<button type="button" class="agentic-search-status" role="status" aria-live="polite" ` +
-          `data-search-activity-id="${escapeHtml(aiMessage.id)}" ` +
-          `aria-label="Abrir actividad de búsqueda: ${safeLabel}">` +
-          `<span class="agentic-search-status__head">` +
-          `<span class="agentic-search-status__bars" aria-hidden="true"><span></span><span></span><span></span></span>` +
-          `<span class="agentic-search-status__label">${safeLabel}</span>` +
-          (counter || "") + (elapsed || "") +
-          `<span class="agentic-search-status__hint">Actividad</span>` +
-          `</span>` +
-          `<progress class="agentic-search-status__progress" value="${pct}" max="100">${pct}%</progress>` +
-          chipRow +
-          `</button>`
-        );
-      };
-
-      const updateBubble = (content: string) => {
-        setCurrentChat(prev => {
-          if (!prev || prev.id !== activeChat.id) return prev;
-          const newMessages = prev.messages.map(msg =>
-            msg.id === aiMessage.id ? { ...msg, content } : msg
-          );
-          return { ...prev, messages: newMessages };
-        });
-      };
-
-      // Local progress state — the badge re-renders on every event so the
-      // user sees real motion (counter, %, providers, elapsed seconds).
-      const t0 = Date.now();
-      const progress = {
-        phase: "init" as "init" | "search" | "collect" | "rank" | "select" | "synth" | "validate" | "done",
-        label: "Iniciando búsqueda profesional…",
-        percent: 5,
-        counter: "" as string,
-        providers: [] as Array<{ name: string; count: number }>,
-      };
-      const renderProgress = () => renderStatus({
-        label: progress.label,
-        percent: progress.percent,
-        counter: progress.counter,
-        providers: progress.providers,
-        phase: progress.phase,
-        elapsedMs: Date.now() - t0,
-      });
-
-      // Seed the bubble with the initial animated state right away so
-      // the user sees motion the instant they trigger the search.
-      updateBubble(renderProgress());
-
-      // Wire the Stop button: composer Stop reads searchAbortControllerRef
-      // and calls abort(), which propagates through the SSE fetch and —
-      // via req.on('close') in search-agentic.js — tears down the
-      // orchestrator mid-run. No wasted provider quota.
-      const controller = new AbortController();
-      searchAbortControllerRef.current = controller;
-      markLocalJobBusy(activeChat.id, controller);
-
-      let finalSummary = '';
-      let aborted = false;
-      let selectedSources: AgenticSource[] = [];
-      let summaryArrived = false;
-      let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
-      const recordSearchEvent = (evt: AgenticEvent) => {
-        setSearchActivities(prev => {
-          const current = prev[aiMessage.id];
-          if (!current) return prev;
-          return { ...prev, [aiMessage.id]: applySearchActivityEvent(current, evt) };
-        });
-      };
-
-      const bumpProvider = (name: string, count: number) => {
-        const i = progress.providers.findIndex(p => p.name === name);
-        if (i >= 0) progress.providers[i].count += Math.max(0, count);
-        else progress.providers.push({ name, count });
-      };
-
-      // Build a polished, validated client-side summary as a fallback
-      // when the LLM-driven `summary` event takes too long. Uses the
-      // exact `selected.sources` we already have, so we never block
-      // the user behind a slow rerank/synthesis call.
-      const buildClientSummary = (sources: AgenticSource[]): string => {
-        if (!Array.isArray(sources) || sources.length === 0) return "";
-        const validate = (s: any) => {
-          const checks: string[] = [];
-          const hasDoi = s.doiStatus === "format_valid" || (!!s.doi && /^10\.\d{4,9}\//i.test(String(s.doi)));
-          if (s.doiResolutionStatus === "resolved") checks.push("✓ DOI resuelto en línea");
-          else if (s.doiResolutionStatus === "not_found") checks.push("⚠ DOI no localizado");
-          else if (hasDoi) checks.push("DOI con formato válido; resolución no confirmada");
-          else if (s.url) checks.push("✓ URL");
-          else checks.push("⚠ sin enlace");
-          const yr = parseInt(String(s.year || s.published || ""), 10);
-          const cutoff = new Date().getUTCFullYear() - 5;
-          if (Number.isFinite(yr)) checks.push(yr >= cutoff ? "✓ reciente" : `⚠ ${yr}`);
-          const url = String(s.url || s.doi || "").toLowerCase();
-          if (/(\.edu|\.gov|\.ac\.|scielo|pubmed|crossref|wiley|springer|elsevier|nature)/.test(url)) {
-            checks.push("✓ autoridad");
-          }
-          if (Number(s.sourceCount) >= 2) checks.push(`✓ ${s.sourceCount} índices`);
-          if (s.publicationStage === "preprint") checks.push("⚠ preprint: sin revisión por pares confirmada");
-          else if (s.peerReviewStatus === "confirmed") checks.push("✓ revisión por pares confirmada");
-          else if (s.peerReviewStatus === "likely_peer_reviewed") checks.push("publicado en revista; revisión por pares no confirmada");
-          if (s.studyType && s.studyType !== "unknown") checks.push(`tipo: ${String(s.studyType).replace(/_/g, " ")}`);
-          if (s.integrityStatus === "corrected") checks.push("corrección registrada");
-          if (s.integrityStatus === "expression_of_concern") checks.push("⚠ expresión de preocupación");
-          if (s.integrityStatus === "retracted") checks.push("⚠ retractado");
-          return checks.join(" · ");
-        };
-        const lines: string[] = [];
-        lines.push(`## Resultados científicos priorizados`);
-        lines.push(``);
-        const crossValidated = sources.filter((source) => Number(source.sourceCount) >= 2).length;
-        lines.push(`Encontré ${sources.length} ${sources.length === 1 ? "fuente" : "fuentes"} relevante${sources.length === 1 ? "" : "s"}, ordenadas por precisión temática, calidad de metadatos, autoridad del índice y coincidencia entre bases.`);
-        if (crossValidated > 0) {
-          lines.push(`${crossValidated} ${crossValidated === 1 ? "resultado fue corroborado" : "resultados fueron corroborados"} por más de una base académica.`);
-        }
-        lines.push(``);
-        sources.forEach((s: any, idx: number) => {
-          const link = s.doiResolvedUrl || (s.doi ? `https://doi.org/${s.doi}` : (s.url || ""));
-          const title = link ? `[${(s.title || "(sin título)").trim()}](${link})` : (s.title || "(sin título)").trim();
-          const meta = [
-            (s.authors && s.authors.length > 0) ? (Array.isArray(s.authors) ? s.authors.slice(0, 3).join(", ") : String(s.authors)) : null,
-            s.year ? `(${s.year})` : null,
-            s.journal || null,
-          ].filter(Boolean).join(" · ");
-          lines.push(`${idx + 1}. **${title}**`);
-          if (meta) lines.push(`   _${meta}_`);
-          lines.push(`   ${validate(s)}`);
-          lines.push(``);
-        });
-        return lines.join("\n");
-      };
-
-      await agenticSearchService.runStream(
-        {
-          query: searchQuery,
-          chatId: activeChat.id,
-          target: searchTarget,
-          batchSize: searchBatchSize,
-          topK: requestedTopK,
-          signal: controller.signal,
-        },
-        {
-          onEvent: (evt) => {
-            recordSearchEvent(evt);
-            // Translate the verbose event stream into a real progress
-            // state — counter + percent + provider chips + elapsed —
-            // so the user sees motion AND substance.
-            switch (evt.type) {
-              case 'start':
-                progress.phase = "search";
-                progress.label = `Buscando “${evt.query}”…`;
-                progress.percent = 10;
-                progress.counter = "";
-                updateBubble(renderProgress());
-                break;
-              case 'batch': {
-                progress.phase = "collect";
-                const total = Math.max(1, evt.target || 1);
-                const done = Math.min(total, evt.totalCollected || 0);
-                progress.label = "Recopilando fuentes";
-                progress.counter = `${done}/${total} fuentes`;
-                progress.percent = 10 + Math.round((done / total) * 50);  // 10→60%
-                if ((evt as any).provider) bumpProvider(String((evt as any).provider), Math.max(0, Number((evt as any).unique) || 0));
-                updateBubble(renderProgress());
-                break;
-              }
-              case 'collection_done':
-                progress.phase = "collect";
-                progress.label = "Recopilación completa";
-                progress.counter = `${evt.totalCollected} fuentes únicas`;
-                progress.percent = 65;
-                updateBubble(renderProgress());
-                break;
-              case 'ranking_start':
-                progress.phase = "rank";
-                progress.label = `Validando y rankeando ${evt.pool} fuentes`;
-                progress.counter = `top ${evt.topK}`;
-                progress.percent = 75;
-                updateBubble(renderProgress());
-                break;
-              case 'validation_start':
-                progress.phase = "validate";
-                progress.label = "Comprobando DOI en línea";
-                progress.counter = `${evt.candidates} candidatos`;
-                progress.percent = 82;
-                updateBubble(renderProgress());
-                break;
-              case 'validation_done':
-                progress.phase = "validate";
-                progress.label = "Comprobación DOI completada";
-                progress.counter = `${evt.resolved} resueltos`;
-                progress.percent = 86;
-                updateBubble(renderProgress());
-                break;
-              case 'validation_error':
-                progress.phase = "validate";
-                progress.label = "Comprobación DOI parcial";
-                progress.counter = "sin afirmaciones no verificadas";
-                progress.percent = 86;
-                updateBubble(renderProgress());
-                break;
-              case 'systematic_review':
-                progress.phase = "validate";
-                progress.label = "Cribado sistemático completado";
-                progress.counter = `${evt.prisma.screening.recordsExcluded} excluidos · ${evt.prisma.screening.recordsUncertain} en duda`;
-                progress.percent = 87;
-                updateBubble(renderProgress());
-                break;
-              case 'selected':
-                progress.phase = "select";
-                progress.label = `Selección lista · ${evt.topK} fuentes finalistas`;
-                progress.counter = "";
-                progress.percent = 88;
-                selectedSources = (evt as any).sources || [];
-                // Render a PRELIMINARY answer immediately — the user
-                // already has the validated list even if the LLM
-                // synthesis stalls. The badge stays above so the user
-                // knows the polished summary is still cooking.
-                {
-                  const preview = buildClientSummary(selectedSources);
-                  if (preview) updateBubble(renderProgress() + "\n\n" + preview);
-                  else updateBubble(renderProgress());
-                }
-                // 12s safety net: if the polished `summary` event
-                // doesn't arrive, finalize with the client-side one
-                // so the user always gets a complete answer.
-                if (!fallbackTimer) {
-                  fallbackTimer = setTimeout(() => {
-                    if (summaryArrived || aborted) return;
-                    const fallback = buildClientSummary(selectedSources);
-                    if (fallback) {
-                      finalSummary = fallback;
-                      progress.phase = "done";
-                      progress.label = "Resultado validado";
-                      progress.percent = 100;
-                      updateBubble(fallback);
-                    }
-                  }, 12000);
-                }
-                break;
-              case 'aborted':
-                aborted = true;
-                break;
-              default:
-                break;
-            }
-          },
-          onSummary: (markdown) => {
-            summaryArrived = true;
-            if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
-            finalSummary = markdown;
-            updateBubble(markdown);
-          },
-          onDone: (stats) => {
-            if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
-            if (aborted) return;
-            const tail = `\n\n---\n*Búsqueda agéntica · ${stats.totalCollected} fuentes recopiladas · ${stats.dedupedCount} únicas · ${stats.selectedCount} seleccionadas` +
-              (stats.elapsedMs ? ` · ${(stats.elapsedMs / 1000).toFixed(1)}s` : '') + `*`;
-            // Always end with a synthesized answer — never with the
-            // progress badge. If we never got a server summary, use
-            // the client-side fallback we built from `selected`.
-            const body = finalSummary || buildClientSummary(selectedSources) || "_No se recuperaron fuentes válidas para esta búsqueda._";
-            updateBubble(body + tail);
-            markLocalJobIdle(activeChat.id, controller);
-            setIsWebSearching(false);
-            searchAbortControllerRef.current = null;
-            toast.success('Búsqueda agéntica completada');
-            if (activeChat?.id) selectChat(activeChat.id);
-          },
-          onError: (error) => {
-            // AbortError is the Stop-button path — cleanup silently.
-            if (controller.signal.aborted || /abort/i.test(error.message || '')) {
-              recordSearchEvent({ type: "aborted", reason: "Cancelado por el usuario" });
-              updateBubble('🛑 Búsqueda detenida por el usuario.');
-              markLocalJobIdle(activeChat.id, controller);
-              setIsWebSearching(false);
-              searchAbortControllerRef.current = null;
-              return;
-            }
-            console.error('Agentic search failed:', error);
-            recordSearchEvent({ type: "error", message: error.message || 'Agentic search failed' });
-            const errorMessage = error.message || 'Agentic search failed';
-            if (isMonthlyLimitError(errorMessage)) {
-              setSubscribeOpen(true);
-              toast.error('Tu plan necesita una mejora para continuar.');
-              updateBubble('Tu plan necesita una mejora para continuar usando búsqueda web.');
-              markLocalJobIdle(activeChat.id, controller);
-              setIsWebSearching(false);
-              searchAbortControllerRef.current = null;
-              return;
-            }
-            toast.error(errorMessage);
-            updateBubble(`❌ **Búsqueda fallida:** ${errorMessage}`);
-            markLocalJobIdle(activeChat.id, controller);
-            setIsWebSearching(false);
-            searchAbortControllerRef.current = null;
-          },
-        },
-      );
-
-    } catch (error: any) {
-      console.error('Web search failed:', error);
-      toast.error(error.message || 'Web search failed');
-      markLocalJobIdle(activeChat?.id);
-      setIsWebSearching(false);
-    }
-  };
 
   // ─── Voice generation (deterministic text-to-speech) ─────────────────
   // Voice mode used to route through the agentic loop with a prompt that
@@ -14774,9 +14457,57 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   // Stable wrapper passed to the memoized MessageComponent. A ref keeps the
   // latest closure (isVoiceGenerationActive can toggle after the message
   // rendered) while the callback identity stays constant so memo isn't broken.
-  const editRegenRef = React.useRef<(messageId: string, newContent: string, files?: any[]) => void>(() => {});
+  const editRegenRef = React.useRef<(messageId: string, newContent: string, files?: any[]) => RevisionDispatch>(() => "keep");
   React.useEffect(() => {
     editRegenRef.current = (messageId: string, newContent: string, files?: any[]) => {
+      const chat: typeof currentChat = currentChatRef.current
+      const message = chat?.messages?.find(item => item.id === messageId && item.role === "USER")
+      if (!chat?.id || !message || message.chatId !== chat.id || !queueOwnerId || chat.id !== currentChatId
+        || (chat.userId && chat.userId !== queueOwnerId)) return "keep"
+      if (isQuoteTurn(message)) return "keep"
+      const prompt = newContent.trim()
+      const revision = documentRevision(message, prompt)
+      if (revision) {
+        if (revision.kind === "draft") {
+          if (inputRef.current.trim() || textareaRef.current?.value?.trim() || uploadedFilesRef.current.length) {
+            toast.info("Hay un borrador en el chat. Guárdalo antes de mover esta instrucción.")
+            return "keep"
+          }
+          inputRef.current = prompt
+          setInput(prompt)
+          chatDraft.save(prompt)
+          requestAnimationFrame(() => { if (currentChatIdRef.current === chat.id) textareaRef.current?.focus() })
+          return "accepted"
+        }
+        const latch = sendInFlightChatsRef.current
+        if (!prompt || prompt.length > 8000 || !isActiveCatalogSelection(selectedModel, availableModels)) {
+          toast.error("Revisa la instrucción y el modelo elegido antes de continuar.")
+          return "keep"
+        }
+        if (isCurrentChatStreaming || chat.id.startsWith("temp-chat-") || activeLocalJobChatIdsRef.current.has(chat.id)
+          || latch.has(chat.id) || isUploading || pendingMsgQueueRef.current.some(item =>
+            item.ownerId === queueOwnerId && item.chatId === chat.id)) {
+          toast.info("Espera a que terminen los envíos pendientes de esta conversación.")
+          return "keep"
+        }
+        if (composerBlocksTools(readComposerPermission(queueOwnerId))) {
+          toast.info("Los permisos del chat no permiten crear otra copia.")
+          return "keep"
+        }
+        latch.add(chat.id)
+        const key = safeUUID()
+        const request = revision.kind === "attached"
+          ? startDocumentSandbox(prompt, revision.attachments, key, undefined, undefined, "attached")
+          : addMessage(prompt, [], chat, false, "doc", {
+            preserveComposerAttachments: true, idempotencyKey: key, documentRevision: true,
+          })
+        void request.catch(error => {
+          if (currentChatIdRef.current === chat.id && currentChatRef.current?.userId === queueOwnerId) {
+            toast.error(error instanceof Error ? error.message : "No pude crear la copia. La conversación se conserva.")
+          }
+        }).finally(() => { latch.delete(chat.id) })
+        return "accepted"
+      }
       if (isVoiceGenerationActive) {
         void handleVoiceEditResend(messageId, newContent);
         return;
@@ -14785,7 +14516,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     };
   });
   const editAndRegenerateRouter = React.useCallback((messageId: string, newContent: string, files?: any[]) => {
-    editRegenRef.current(messageId, newContent, files);
+    return editRegenRef.current(messageId, newContent, files);
   }, []);
 
   const handleMusicGeneration = async (msg: string, filesToSend: any[] = []) => {
@@ -14928,61 +14659,83 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   const handleAgentTask = async (
     goalText: string,
     filesToSend: any[] = [],
-    options: { userMessageAlreadyAdded?: boolean; assistantMessageId?: string; displayGoal?: string; idempotencyKey?: string } = {},
+    options: { userMessageAlreadyAdded?: boolean; assistantMessageId?: string; displayGoal?: string; idempotencyKey?: string; queuedSkills?: string[]; turnRevision?: string; onLaunchReceipt?: SaveQueuedLaunch } = {},
   ): Promise<boolean> => {
     if (!goalText) {
       toast.error('Please enter a task');
       return false;
     }
-    if (isLiveComputerUsePrompt(goalText)) {
-      openComputerPanel({ browser: true, url: browserUrlFromPrompt(goalText) });
+    const taskOwner = queueOwnerId
+    const ownsTask = () => Boolean(taskOwner) && queueOwnerRef.current === taskOwner
+    const visible = currentChatRef.current
+    // A delayed classifier can finish after the optimistic chat has rendered.
+    // Accept only this visit's placeholder and this exact turn, even if a
+    // different chat contains a verbatim copy of the prompt.
+    const ownsOptimisticChat = currentChatId === null && options.userMessageAlreadyAdded &&
+      !!options.idempotencyKey && !!options.assistantMessageId &&
+      currentChatIdRef.current === unboundComposerChatId && visible?.id === unboundComposerChatId &&
+      (!visible.userId || visible.userId === taskOwner) &&
+      visible.messages?.some((row: any) => row.id === options.assistantMessageId && row.role === "ASSISTANT") &&
+      hasUserTurnForGoal(visible.messages, goalText, undefined, options.idempotencyKey)
+    if (!ownsTask() || (currentChatIdRef.current !== currentChatId && !ownsOptimisticChat)) return false
+    const taskPermission = readComposerPermission(taskOwner)
+    const taskRevision = options.turnRevision ?? composerRevision(taskOwner)
+    if (!sameComposerRevision(taskOwner, taskRevision) || !supportsBackgroundTask(taskPermission, taskOwner)) {
+      toast.error("Esta tarea necesita revisión en el chat. Se conservó el mensaje.")
+      return false
     }
     const { userMessageAlreadyAdded = false, assistantMessageId, displayGoal = goalText } = options;
     const turnIdempotencyKey = options.idempotencyKey?.trim() || undefined;
     const turnMetadata = turnIdempotencyKey ? JSON.stringify({ idempotencyKey: turnIdempotencyKey }) : undefined;
     const systemContract = PROFESSIONAL_CAPABILITY_CONTRACTS.agent_task || '';
     // Skills picked in «+ → Skills» ride this task only (claude.ai).
-    const turnSkills = composerSkills.selectedNames;
-    if (turnSkills.length) composerSkills.clear();
+    const turnSkills = options.queuedSkills ?? composerSkills.selectedNames;
 
-    // «Abre tu computadora y …» — show the live screen without asking for a
-    // second click: the right-hand computer panel opens with the run.
-    if (isComputerRequestPrompt(goalText)) {
-      openComputerPanel({ browser: true });
-    }
     let activeChat = currentChatRef.current;
     const liveChatId = activeChat?.id != null ? String(activeChat.id) : '';
     const needsRealChat = !activeChat || liveChatId.startsWith('temp-chat-');
 
     if (needsRealChat) {
-      const sourceUnboundChatId = liveChatId || unboundComposerChatIdRef.current;
       try {
         const response = await apiClient.createChat({
           title: deriveSmartChatTitle(displayGoal, filesToSend, "Nuevo chat"),
           model: selectedModel,
+          ...(turnIdempotencyKey ? { idempotencyKey: turnIdempotencyKey } : {}),
         });
         activeChat = response.chat;
-        if (activeChat?.id && sourceUnboundChatId) {
-          adoptUnboundQueueForChat(sourceUnboundChatId, activeChat.id);
-        }
-        await selectChat(activeChat?.id ?? "");
-        if (!activeChat?.id) {
-          toast.error('Failed to create chat for the agent task');
-          return false;
-        }
+        if (activeChat?.userId && activeChat.userId !== taskOwner) return false;
+        if (!ownsTask() || (currentChatIdRef.current || '') !== liveChatId) return false;
+        if (!activeChat?.id) throw new Error('chat_creation_failed');
+        bindCreatedChat(activeChat.id, liveChatId);
+        await selectChat(activeChat.id);
+        if (!ownsTask() || ![liveChatId, activeChat.id].includes(currentChatIdRef.current || '')) return false;
       } catch (err) {
-        toast.error('Failed to create chat for the agent task');
+        if (ownsTask()) toast.error('No se pudo crear el chat para esta tarea.');
         return false;
       }
     }
 
+    if (!sameComposerRevision(taskOwner, taskRevision) || taskPermission !== readComposerPermission(taskOwner) ||
+        !supportsBackgroundTask(taskPermission, taskOwner)) {
+      toast.info("Los permisos cambiaron. Revisa el mensaje antes de enviarlo.");
+      return false;
+    }
+    // Bind to the confirmed chat before opening a computer. The agent
+    // performs the authorized navigation. Never send the task as a search
+    // query or issue a second navigation from the browser panel.
+    if (isLiveComputerUsePrompt(goalText) || isComputerRequestPrompt(goalText)) {
+      openComputerPanel({ browser: true, agentNavigating: true, createdChatId: activeChat.id,
+        url: browserUrlFromPrompt(displayGoal, { automatic: true }) })
+    }
+    const controller = new AbortController();
+    const ownsStream = () => ownsTask() && localJobControllersRef.current.get(activeChat.id) === controller;
     setIsWebSearching(true); // reuse the busy flag — Stop button is wired the same way
-    markLocalJobBusy(activeChat.id);
+    markLocalJobBusy(activeChat.id, controller);
 
     const isTempChatId = (id: unknown) => typeof id === 'string' && id.startsWith('temp-chat-');
     const shouldAdoptTempOntoReal = (prev: any) => Boolean(
       prev &&
-      isTempChatId(prev.id) &&
+      prev.id === liveChatId && isTempChatId(prev.id) &&
       activeChat?.id &&
       !isTempChatId(activeChat.id) &&
       prev.id !== activeChat.id,
@@ -15007,6 +14760,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
           metadata: turnMetadata,
         };
         setCurrentChat(prev => {
+          if (!ownsTask()) return prev;
           const adoptingTemp = shouldAdoptTempOntoReal(prev);
           if (!prev) return { ...activeChat, messages: [userMessage] } as any;
           if (prev.id !== activeChat.id && !adoptingTemp) return prev;
@@ -15060,6 +14814,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         metadata: turnMetadata,
       };
       setCurrentChat(prev => {
+        if (!ownsTask()) return prev;
         const adoptingTemp = shouldAdoptTempOntoReal(prev);
         if (!prev) {
           const seeded = (currentChatRef.current?.messages || []).filter(Boolean);
@@ -15091,7 +14846,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         const fenced = '```agent-task-state\n' + JSON.stringify(state) + '\n```' +
           (state.finalText ? '\n\n' + state.finalText : '');
         setCurrentChat(prev => {
-          if (!prev || prev.id !== activeChat.id) return prev;
+          if (!ownsTask() || !prev || prev.id !== activeChat.id) return prev;
           return {
             ...prev,
             messages: prev.messages.map(m => m.id === aiMessage.id ? { ...m, content: fenced } : m),
@@ -15099,9 +14854,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         });
       };
 
-      const controller = new AbortController();
       searchAbortControllerRef.current = controller;
-      markLocalJobBusy(activeChat.id, controller);
       currentAgentTaskIdRef.current = null;
 
       let state: AgentTaskState = makeInitialTaskState();
@@ -15111,21 +14864,28 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         const fileMetadata = buildAgentFileMetadata(filesToSend);
         for await (const evt of agentTaskService.runIterator({
           goal: goalText,
+          onLaunchReceipt: options.onLaunchReceipt,
           displayGoal,
+          permission: taskPermission,
+          idempotencyKey: turnIdempotencyKey,
           systemContract,
           files: fileIds,
           fileMetadata,
           chatId: activeChat.id,
-          lastArtifactId: pickLastArtifactId(currentChatRef.current?.messages || activeChat?.messages),
+          lastArtifactId: pickLastArtifactId(activeChat.messages || []),
           model: selectedModel,
           maxSteps: 80,
           maxRuntimeMs: 2 * 60 * 60 * 1000,
           ...(turnSkills.length ? { skills: turnSkills } : {}),
           signal: controller.signal,
         })) {
+          if (controller.signal.aborted || !ownsStream()) {
+            taskWasAborted = true;
+            break;
+          }
           const taskIdFromEvent = (evt as any).taskId;
           if (taskIdFromEvent) {
-            currentAgentTaskIdRef.current = taskIdFromEvent;
+            if (searchAbortControllerRef.current === controller) currentAgentTaskIdRef.current = taskIdFromEvent;
             agentTaskIdsByChatRef.current.set(activeChat.id, taskIdFromEvent);
           }
           const eventType = (evt as any).type;
@@ -15141,16 +14901,18 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         // The renderer hides itself when state.done && !state.error
         // && !hasDeliverable, so without this nudge the user sees a
         // blank message after the spinner disappears.
+        if (!ownsStream()) return false;
         const finalTextEmpty = !state.finalText || !state.finalText.trim();
         const noArtifacts = !state.artifacts || state.artifacts.length === 0;
         if (!state.done) {
-          state = { ...state, done: true, error: state.error || 'stream_closed_without_done' };
+          state = { ...state, done: true, error: state.error || normalizeAgentTaskErrorMessage('stream_closed_without_done') };
           updateBubble(state);
         } else if (!state.error && finalTextEmpty && noArtifacts) {
-          state = { ...state, error: 'El asistente no devolvió respuesta. Reintenta o reformula el pedido.' };
+          state = { ...state, error: 'La respuesta terminó sin texto. Comprueba el resultado de la tarea.' };
           updateBubble(state);
         }
       } catch (err: any) {
+        if (!ownsStream()) return false;
         if (controller.signal.aborted || /abort/i.test(err?.message || '')) {
           taskWasAborted = true;
           state = { ...state, done: true, error: 'aborted' };
@@ -15163,13 +14925,15 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       }
 
       markLocalJobIdle(activeChat.id, controller);
-      setIsWebSearching(false);
-      searchAbortControllerRef.current = null;
-      currentAgentTaskIdRef.current = null;
+      if (searchAbortControllerRef.current === controller) {
+        setIsWebSearching(false);
+        searchAbortControllerRef.current = null;
+        currentAgentTaskIdRef.current = null;
+      }
       if (taskWasAborted || state.error === 'aborted') {
         toast.info('Tarea detenida');
       } else if (state.error) {
-        toast.error(state.error);
+        toast.error(normalizeAgentTaskErrorMessage(state.error));
       } else if (state.stoppedReason === 'media_delivery_handoff') {
         // The transcription goes on in the background; nothing finished yet.
         toast.info('Sigo transcribiendo: te aviso aquí cuando termine');
@@ -15187,12 +14951,14 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       }
       return !taskWasAborted && !state.error;
     } catch (err: any) {
-      console.error('Agent task failed:', err);
-      toast.error(err?.message || 'Agent task failed');
-      markLocalJobIdle(activeChat?.id);
-      setIsWebSearching(false);
-      searchAbortControllerRef.current = null;
-      currentAgentTaskIdRef.current = null;
+      if (!ownsStream()) return false;
+      toast.error(normalizeAgentTaskErrorMessage(err));
+      markLocalJobIdle(activeChat?.id, controller);
+      if (searchAbortControllerRef.current === controller) {
+        setIsWebSearching(false);
+        searchAbortControllerRef.current = null;
+        currentAgentTaskIdRef.current = null;
+      }
       return false;
     }
   };
@@ -15212,14 +14978,29 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   }
 
   return (
+    <TaskRetryContext.Provider value={retryHost}>
+    <ResearchActions.Provider value={researchActions}>
     <div
       ref={chatViewportRef}
-      className="chat-viewport flex flex-col relative overflow-hidden"
+      className="chat-viewport sira-workspace flex flex-col relative overflow-hidden"
+      data-initial={isInitial}
+      data-mode={codingView ? "coding" : "chat"}
+      data-split={rightPanelActive}
       onDragEnter={handleDragIn}
       onDragOver={handleDrag}
       onDragLeave={handleDragOut}
       onDrop={handleDrop}
     >
+      {studio && (typeof studio === "string" || studio.scope === workspaceScope) && (
+        <DocumentStudio key={workspaceScope} start={typeof studio === "string" ? studio : studio.source ? "edit" : "new"}
+          source={typeof studio === "string" ? undefined : studio.source}
+          prepared={typeof studio === "string" ? undefined : studio.prepared}
+          answer={typeof studio === "string" ? undefined : studio.answer} onClose={() => setStudio(null)}
+          onAttach={async file => {
+            if (currentChatId !== currentChatIdRef.current || queueOwnerRef.current !== queueOwnerId) return false
+            return Boolean(await handleAndUploadFiles(filesToFileList([file]), "document-studio"))
+          }} />
+      )}
       {isDragging && (
         <div className="absolute inset-0 z-50 flex items-center justify-center bg-background/80 p-6 backdrop-blur-sm">
           <div className="composer-drop-ants pointer-events-none absolute inset-4 rounded-3xl" aria-hidden />
@@ -15266,7 +15047,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
               }
             : undefined}
           className={cn(
-            "relative h-full min-w-0 flex-col overflow-hidden",
+            "workspace-chat-pane relative h-full min-w-0 flex-col overflow-hidden",
             coworkMobileFullscreen ? "hidden" : "flex",
             !rightPanelActive && "w-full",
             voiceStudioOpen && voiceStudioTab === "voices" && "md:pr-[320px]",
@@ -15306,18 +15087,40 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                     <SidebarOvalIcon className="h-[18px] w-[18px]" />
                   </button>
                 ) : null}
-                {/* Claude-style: laptop = this chat's computer, then the title menu. */}
+                {!isInitial && <>
                 <ChatComputerBadge working={isForegroundWorkRunning} active={computerPanelOpen && !computerBrowserMode} onOpen={toggleComputerPanel} />
                 <ChatTitleMenu
+                  ownerId={prefillOwner}
                   chat={currentChat?.id ? { id: currentChat.id, title: currentChat.title, isPinned: (currentChat as any).isPinned } : null}
                 />
+                </>}
               </div>
+              <WorkspaceModes mode={codingView ? "coding" : "chat"} onSelect={mode => {
+                selectMode(mode)
+                pendingEditor.current = mode === "coding" && !codeWorkspace
+                if (mode === "chat") setCodePanelOpen(false)
+                else if (codeWorkspace && !codePanelOpen) void openCodePanel()
+                else if (readerOpen) {
+                  returningReader.pause()
+                  setComputerTarget(null)
+                }
+              }} />
               <div className="chat-header-actions flex shrink-0 items-center gap-0.5">
+                <WorkspaceMemory key={user?.id} open={memoryOpen} onOpenChange={setMemoryOpen} />
+                {(!isInitial || codingView || hasActiveTools || uploadedFiles.length > 0 || readerOpen || (isSidebarMobile && input.length > 0)) && (
+                  <button type="button" className="workspace-icon workspace-reader-toggle" title={tComposer("searchAction")}
+                    aria-label={tComposer("searchAction")} data-testid="workspace-open-reader" aria-pressed={readerOpen}
+                    onClick={() => readerOpen ? setComputerTarget(null) : openComputerPanel({ reader: true })}>
+                    <Search />
+                  </button>
+                )}
                 {codeWorkspace && (
                   <Button
                     variant={codePanelOpen ? "secondary" : "ghost"}
                     size="icon"
-                    onClick={() => codePanelOpen ? setCodePanelOpen(false) : void openCodePanel()}
+                    onClick={() => { pendingEditor.current = false
+                      if (codePanelOpen) setCodePanelOpen(false)
+                      else { selectMode("coding"); void openCodePanel() } }}
                     title={`Código · ${codeWorkspace.projectName}`}
                     aria-label="Código"
                     aria-pressed={codePanelOpen}
@@ -15328,10 +15131,14 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                     <Code2 className="h-[18px] w-[18px]" />
                   </Button>
                 )}
+                {isInitial ? (
+                  <ChatComputerBadge working={isForegroundWorkRunning} active={computerPanelOpen && !computerBrowserMode} onOpen={toggleComputerPanel}
+                    className="chat-header-icon-btn chat-computer-action h-9 w-9" />
+                ) : (
                 <Button
                   variant={computerPanelOpen && !computerBrowserMode ? "secondary" : "ghost"}
                   size="icon"
-                  onClick={() => computerPanelOpen && !computerBrowserMode ? setComputerPanelOpen(false) : openComputerPanel()}
+                  onClick={() => computerPanelOpen && !computerBrowserMode ? setComputerTarget(null) : openComputerPanel()}
                   title="Computadora"
                   aria-label="Computadora"
                   aria-pressed={computerPanelOpen && !computerBrowserMode}
@@ -15340,13 +15147,14 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                 >
                   <Monitor className="h-[18px] w-[18px]" />
                 </Button>
+                )}
                 <Button
-                  variant={computerPanelOpen && computerBrowserMode ? "secondary" : "ghost"}
+                  variant={computerPanelOpen && computerBrowserMode && !readerMode ? "secondary" : "ghost"}
                   size="icon"
-                  onClick={() => computerPanelOpen && computerBrowserMode ? setComputerPanelOpen(false) : openComputerPanel(codeWorkspace ? { browser: true, projectPreview: true } : { browser: true })}
+                  onClick={toggleBrowserPanel}
                   title="Navegador"
                   aria-label="Navegador"
-                  aria-pressed={computerPanelOpen && computerBrowserMode}
+                  aria-pressed={computerPanelOpen && computerBrowserMode && !readerMode}
                   data-testid="chat-browser-button"
                   className="chat-header-icon-btn chat-browser-action h-9 w-9 rounded-md text-muted-foreground hover:text-foreground"
                 >
@@ -15504,18 +15312,25 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
 
           {isInitial ? (
             <div className="canvas-ambient chat-initial-stage flex flex-1 items-center justify-center">
-              <div className="chat-composer-frame">
-                  <div className="space-y-3">
+              <div className="chat-composer-frame workspace-home">
+                {!composerExpanded && <WorkspaceWelcome coding={codingView} />}
+                <div className="space-y-3">
                   <CredentialWarning text={input} />
                   {renderChatComposer()}
-
-                  {/* <p className="text-center text-xs text-muted-foreground">
-                {isWebSearchActive
-                      ? 'Press Enter to search the web, Shift+Enter for new line'
-                      : 'Press Enter to send, Shift+Enter for new line'
-                }
-              </p> */}
                 </div>
+                {!composerExpanded && !hasActiveTools && !uploadedFiles.length && !readerOpen && (
+                  <WorkspaceActions coding={codingView} onStudio={setStudio} onSearch={() => openComputerPanel({ reader: true })}
+                    onFiles={files => { void handleAndUploadFiles(files) }}
+                    onFormat={skill => {
+                      composerSkills.select(skill)
+                      prepareDraft(tComposer("newDocument", { format: skill.title }) + input)
+                    }}
+                    onPrompt={text => prepareDraft(text + input)}
+                    onPlan={text => {
+                      setIsWorkModeActive(true)
+                      prepareDraft(text + input)
+                    }} />
+                )}
               </div>
             </div>
           ) : (
@@ -15528,7 +15343,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                       the message list and push the composer dock off a short
                       (mobile) viewport — the "la barra de chat desaparece"
                       bug after the 2nd message. */}
-                  <ScrollArea className="chat-message-scroll flex-1 min-h-0 w-full" ref={scrollAreaRef} onClickCapture={handleMessageAreaClick}>
+                  <ScrollArea className="chat-message-scroll flex-1 min-h-0 w-full" ref={scrollAreaRef} viewportRef={setRadixViewport}>
                     <div
                       role="log"
                       aria-live="polite"
@@ -15539,6 +15354,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                       <ChatMessageList
                         chatId={currentChat?.id ?? null}
                         messages={currentChat?.messages ?? EMPTY_CHAT_MESSAGES}
+                        researchCards={researchCards}
+                        onOpenResearch={setActiveSearchActivityId}
                         pendingMessages={queuedDisplayMessages}
                         isStreaming={isCurrentChatStreaming}
                         radixViewport={radixViewport}
@@ -15552,6 +15369,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                         onImagePreview={openImageWorkspace}
                         focusImageMessage={imageMessageFocus}
                         onOpenSources={handleOpenSources}
+                        onCreateDocument={openAnswerDocument}
                       />
                       <div
                         ref={chatLogEndRef}
@@ -15565,37 +15383,46 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
 
                   <div ref={chatComposerDockRef} className="chat-composer-dock sticky bottom-0 left-0 right-0 z-10">
                     <div className="chat-composer-frame relative flex flex-col gap-2">
-                      {chatDecisionRequest ? (
-                        <ChatDecisionPanel
-                          key={chatDecisionRequest.permissionId || chatDecisionRequest.runId || chatDecisionRequest.questions.map((question) => question.id).join("|")}
-                          request={chatDecisionRequest}
-                          onReply={sendDecisionReply}
-                        />
-                      ) : null}
+                      {!browserReview && !workspaceDecision ? decisionPanel : null}
                       {/* Queued-tasks chip — while the agent is thinking the
                           user can keep sending; messages park in a queue and
                           run in order. This makes that visible (the queue is
                           otherwise a silent ref). */}
+                      {(peerQueue || localQueueReview) && (
+                        <p role="status" data-testid={peerQueue ? "peer-queue" : "queue-local-review"} className="mx-auto mb-1 max-w-md px-3 text-center text-xs text-muted-foreground">
+                          {peerQueue ? tComposer(peerNotice) : tComposer("queueLocalReview", { action: tComposer("queueReviewAction") })}
+                        </p>
+                      )}
+                      {unconfirmedQueue && (
+                        <QueueConfirmation
+                          key={JSON.stringify([queueOwnerId, currentChatId, unconfirmedQueue.id])}
+                          item={unconfirmedQueue}
+                          busy={peerQueue || isCurrentChatStreaming || isCurrentChatLocalJobBusy || (isSending && sendingChatId === currentChatId)}
+                          onConfirmed={(result, signal) => confirmDelivery(unconfirmedQueue, result, signal)}
+                        />
+                      )}
                       {queuedCount > 0 && (
                         <div className="flex items-center justify-center" aria-live="polite">
                           <div className="inline-flex items-center gap-1 rounded-full border border-border/55 bg-muted/50 p-1 pl-2.5 text-[11px] font-medium text-muted-foreground">
                             <span className="relative flex h-1.5 w-1.5">
-                              <span className="absolute inline-flex h-full w-full motion-safe:animate-ping rounded-full bg-[hsl(var(--accent-violet))] opacity-75" />
+                              {!pausedQueue && <span className="absolute inline-flex h-full w-full motion-safe:animate-ping rounded-full bg-[hsl(var(--accent-violet))] opacity-75" />}
                               <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-[hsl(var(--accent-violet))]" />
                             </span>
-                            <span>{queuedCount} {queuedCount === 1 ? "tarea en cola" : "tareas en cola"}</span>
+                            <span>{queuedCount} {pausedQueue
+                              ? (queuedCount === 1 ? "tarea en pausa" : "tareas en pausa")
+                              : (queuedCount === 1 ? "tarea en cola" : "tareas en cola")}</span>
                             <button
                               type="button"
                               onClick={restoreLastQueuedMessage}
                               className="inline-flex h-11 items-center rounded-full px-2.5 text-foreground/80 transition-colors hover:bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:h-7"
                             >
-                              Editar última
+                              {pausedQueue ? tComposer("queueReviewAction") : "Editar última"}
                             </button>
                             <button
                               type="button"
                               onClick={removeLastQueuedMessage}
-                              aria-label="Quitar última tarea de la cola"
-                              title="Quitar última tarea"
+                              aria-label={pausedQueue ? "Quitar la tarea en pausa" : "Quitar última tarea de la cola"}
+                              title={pausedQueue ? "Quitar la tarea en pausa" : "Quitar última tarea"}
                               className="inline-grid h-11 w-11 place-items-center rounded-full text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:h-7 sm:w-7"
                             >
                               <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -15732,6 +15559,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
             )}
             <div
               style={{
+                maxWidth: coworkMobileFullscreen ? '100%' : `calc(100% - ${SPLIT_LEFT_MIN_PX + 6}px)`,
                 width: coworkMobileFullscreen
                   ? '100%'
                   : showAudioPanel
@@ -15745,13 +15573,29 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                   : `clamp(${SPLIT_RIGHT_MIN_PX}px, ${100 - effectiveSplitRatio}%, 62%)`,
                 transition: isDraggingSplit ? undefined : 'width 300ms ease',
               }}
-              className="h-full min-w-0 overflow-hidden shrink-0"
+              className="relative h-full min-w-0 overflow-hidden shrink-0"
             >
+              {workspaceDecision && (
+                <div className="absolute inset-x-0 bottom-0 z-40 max-w-full px-2 pt-3" data-testid="workspace-decision"
+                  style={{ paddingBottom: "max(.5rem, env(safe-area-inset-bottom))" }}>
+                  {workspaceDecision}
+                </div>
+              )}
               {codePanelOpen && codeWorkspace && currentChat?.id && (
-                <ChatCodingPanel key={`${user?.id || 'anon'}:${currentChat.id}`} chatId={currentChat.id} userId={user?.id} initialPane={codePanelInitialPane}
+                <ChatCodingPanel key={codeDraftBuffer?.scope} chatId={currentChat.id} userId={user?.id} initialPane={codePanelInitialPane}
+                  draftBuffer={codeDraftBuffer}
                   previewRevision={readyCodePreview?.revision || 0}
                   onClose={() => setCodePanelOpen(false)}
-                  onProjectReady={onCodeProjectReady} />
+                  onQuote={quote => {
+                    if (quote.chatId !== currentChatIdRef.current || quote.userId !== user?.id) return "changed"
+                    const problem = codingQuote.include(quote)
+                    if (problem) return problem
+                    if (coworkMobileFullscreen) setCodePanelOpen(false)
+                    window.requestAnimationFrame(() => {
+                      if (currentChatIdRef.current === quote.chatId) textareaRef.current?.focus()
+                    })
+                  }}
+                  projectCheck={projectCheck} onProjectReady={onCodeProjectReady} />
               )}
               {coworkPanelOpen && currentChat?.id && (
                 <CoworkPanel
@@ -15759,7 +15603,31 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                   onClose={() => setCoworkPanelOpen(false)}
                 />
               )}
-              {computerPanelOpen && (!computerProjectPreview || codeWorkspace) && (
+              {readerOpen && (
+                <WorkspaceBrowser key={JSON.stringify([user?.id, currentChatId])}
+                  owner={user?.id || ""} chatId={currentChatId || null}
+                  onClose={() => {
+                    setComputerTarget(null)
+                    window.requestAnimationFrame(() => {
+                      if (document.activeElement === document.body) textareaRef.current?.focus({ preventScroll: true })
+                    })
+                  }}
+                  onUse={useWebSource}
+                  reviewed={returningReader.readings}
+                  pauseRef={returningReader.pauseRef}
+                  findRef={readerFindRef}
+                  onReviewedOpen={returningReader.consume}
+                  onAsk={askAboutReadings}
+                  onEdit={prepared => {
+                    if (currentChatId !== currentChatIdRef.current || queueOwnerRef.current !== queueOwnerId) return
+                    setStudio({ scope: workspaceScope, prepared })
+                  }}
+                  onInteractive={url => {
+                    returningReader.pause()
+                    openComputerPanel({ browser: true, url, fromReader: true })
+                  }} />
+              )}
+              {computerPanelOpen && (!computerSource || visitingSource) && !readerMode && (!computerProjectPreview || codeWorkspace) && (
                 <ChatAgentComputerPanel
                   key={`${user?.id || "anon"}:${currentChat?.id || "none"}:${computerProjectPreview ? codeWorkspace?.projectId : computerBrowserMode ? "browser" : "desktop"}`}
                   conversationId={currentChat?.id || ""}
@@ -15768,15 +15636,20 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                   loginHandoffKind={loginHandoffKind}
                   startExpanded={computerBrowserMode || loginHandoffActive}
                   initialDock={computerBrowserMode ? "browser" : "desktop"}
-                  navigateUrl={computerNavigateUrl}
+                  citationSession={visitingSource ? citationSession : undefined}
+                  readerSession={readerVisit ? readerSession : undefined}
+                  onReturnToReader={readerVisit ? () => openComputerPanel({ reader: true }) : undefined}
+                  navigateUrl={computerSource ? sourcesPanelData?.visit?.url || "" : computerNavigateUrl}
                   agentNavigating={computerAgentNavigating}
+                  browserReview={browserReview}
+                  browserWorkspace={user?.id && !computerProjectPreview ? { owner: user.id, onUse: useWebSource } : undefined}
                   projectPreview={computerProjectPreview && codeWorkspace ? {
                     projectId: codeWorkspace.projectId,
                     projectName: codeWorkspace.projectName,
                     revision: readyCodePreview?.revision || 0,
                   } : undefined}
                   onClose={() => {
-                    setComputerPanelOpen(false)
+                    setComputerTarget(null)
                     setComputerBrowserMode(false)
                     setComputerProjectPreview(false)
                     setComputerNavigateUrl("")
@@ -15865,48 +15738,13 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
               )}
               {!codePanelOpen && !coworkPanelOpen && !computerPanelOpen && !showAudioPanel && activeSearchActivity && (
                 <SearchActivityPanel
+                  key={activeSearchActivity.messageId}
                   activity={activeSearchActivity}
-                  onClose={closeSearchActivityPanel}
+                  onClose={() => setActiveSearchActivityId(null)}
                   onSave={saveSearchActivityToLibrary}
                 />
               )}
-              {!codePanelOpen && !coworkPanelOpen && !computerPanelOpen && !showAudioPanel && !activeSearchActivity && documentPreviewUrl && (
-                <DocumentPreview
-                  url={documentPreviewUrl}
-                  onClose={() => setDocumentPreviewUrl(null)}
-                />
-              )}
-              {!codePanelOpen && !coworkPanelOpen && !computerPanelOpen && !showAudioPanel && !activeSearchActivity && !documentPreviewUrl && composerPreviewAttachment && (
-                <UnifiedDocumentViewer
-                  variant="panel"
-                  className="h-full"
-                  open={true}
-                  onClose={() => setComposerPreviewIndex(null)}
-                  attachment={composerPreviewAttachment}
-                  siblings={composerPreviewSiblings}
-                  onNavigate={(next) => {
-                    const idx = composerPreviewSiblings.findIndex(s => s === next || (next.id && s.id === next.id));
-                    if (idx >= 0) setComposerPreviewIndex(idx);
-                  }}
-                />
-              )}
-              {!codePanelOpen && !coworkPanelOpen && !computerPanelOpen && !showAudioPanel && !activeSearchActivity && !documentPreviewUrl && !composerPreviewAttachment && sidePreviewAttachment && (
-                <UnifiedDocumentViewer
-                  variant="panel"
-                  className="h-full"
-                  open={true}
-                  onClose={() => {
-                    setSidePreviewAttachment(null);
-                    setSidePreviewSiblings([]);
-                  }}
-                  attachment={sidePreviewAttachment}
-                  siblings={sidePreviewSiblings}
-                  onNavigate={(next) => {
-                    const idx = sidePreviewSiblings.findIndex(s => s === next || (next.id && s.id === next.id));
-                    if (idx >= 0) setSidePreviewAttachment(sidePreviewSiblings[idx]);
-                  }}
-                />
-              )}
+              {!codePanelOpen && !coworkPanelOpen && !computerPanelOpen && !showAudioPanel && !activeSearchActivity && !previewUsesOverlay && documentViewer}
               {!codePanelOpen && !coworkPanelOpen && !computerPanelOpen && !showAudioPanel && !activeSearchActivity && !composerPreviewAttachment && !sidePreviewAttachment && isWordConnectorActive && (
                 <React.Suspense fallback={<div className="h-full w-full animate-pulse bg-muted/30" aria-hidden="true" />}>
                   <WordConnector
@@ -15934,13 +15772,20 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
               {!codePanelOpen && !coworkPanelOpen && !computerPanelOpen && !showAudioPanel && !activeSearchActivity && activeArtifact && !isWordConnectorActive && !isExcelConnectorActive && !documentPreviewUrl && !composerPreviewAttachment && !sidePreviewAttachment && (
                 <ArtifactPanel />
               )}
-              {!codePanelOpen && !coworkPanelOpen && !computerPanelOpen && !showAudioPanel && !activeSearchActivity && !activeArtifact && !isWordConnectorActive && !isExcelConnectorActive && !documentPreviewUrl && !composerPreviewAttachment && !sidePreviewAttachment && sourcesPanelData && (
+              {!codePanelOpen && !coworkPanelOpen && (!computerPanelOpen || visitingSource) && !showAudioPanel && !activeSearchActivity && !activeArtifact && !isWordConnectorActive && !isExcelConnectorActive && !documentPreviewUrl && !composerPreviewAttachment && !sidePreviewAttachment && sourcesPanelData && (
                 <SourcesPanel
+                  key={sourcesPanelData.key}
+                  browsing={visitingSource}
+                  onResumeSearch={readSearch && !codingView ? resumeSourceSearch : undefined}
+                  onBrowse={(index, url) => {
+                    if (sourcesSwitch.current.blocked) { toast.info(tSourceBrowser("finishBrowserTask")); return }
+                    if (visitSource(index, url)) openComputerPanel({ browser: true, source: true })
+                  }}
                   sources={sourcesPanelData.sources}
                   activity={sourcesPanelData.activity}
                   memory={sourcesPanelData.memory}
                   memoryMeta={sourcesPanelData.memoryMeta}
-                  onClose={() => setSourcesPanelData(null)}
+                  onClose={dismissSources}
                 />
               )}
             </div>
@@ -15966,101 +15811,12 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
             onViewChat={focusImageMessage}
           />
         )}
-        <ImageForwardDialog
-          image={forwardImageTarget}
-          chats={chats || []}
-          currentChatId={currentChat?.id}
-          onClose={() => setForwardImageTarget(null)}
-          onForwardToNewChat={(img) => {
-            setForwardImageTarget(null);
-            clearCurrentChat();
-            setIsVideoGenerationActive(false);
-            setTargetVideoDurationSeconds(null);
-            setTimeout(() => {
-              setReplyImageTarget({ ...img, intent: "edit" });
-              if (img.fileId) {
-                setUploadedFiles([{
-                  id: img.fileId,
-                  fileId: img.fileId,
-                  tempId: img.fileId,
-                  name: img.name || "Imagen.png",
-                  originalName: img.name || "Imagen.png",
-                  type: "image/png",
-                  mimeType: "image/png",
-                  url: img.url,
-                  preview: img.url,
-                  status: "completed",
-                }]);
-              }
-              textareaRef.current?.focus();
-            }, 0);
-            toast.success("Imagen reenviada a un nuevo chat.");
-          }}
-          onForwardToChat={async (targetChatId, img) => {
-            setForwardImageTarget(null);
-            await selectChat(targetChatId);
-            setTimeout(() => {
-              setReplyImageTarget({ ...img, chatId: targetChatId, intent: "edit" });
-              if (img.fileId) {
-                setUploadedFiles((prev: any[]) => [
-                  {
-                    id: img.fileId,
-                    fileId: img.fileId,
-                    tempId: img.fileId,
-                    name: img.name || "Imagen.png",
-                    originalName: img.name || "Imagen.png",
-                    type: "image/png",
-                    mimeType: "image/png",
-                    url: img.url,
-                    preview: img.url,
-                    status: "completed",
-                  },
-                  ...prev.filter((file: any) => String(file?.fileId || file?.id || "") !== String(img.fileId)),
-                ]);
-              }
-              textareaRef.current?.focus();
-            }, 60);
-            toast.success("Imagen reenviada al chat seleccionado.");
-          }}
-        />
-        {previewUsesOverlay && documentPreviewUrl && (
-          <DocumentPreview
-            url={documentPreviewUrl}
-            onClose={() => setDocumentPreviewUrl(null)}
-          />
-        )}
-        {previewUsesOverlay && !documentPreviewUrl && composerPreviewAttachment && (
-          <UnifiedDocumentViewer
-            variant="panel"
-            className="h-full"
-            open={true}
-            onClose={() => setComposerPreviewIndex(null)}
-            attachment={composerPreviewAttachment}
-            siblings={composerPreviewSiblings}
-            onNavigate={(next) => {
-              const idx = composerPreviewSiblings.findIndex(s => s === next || (next.id && s.id === next.id));
-              if (idx >= 0) setComposerPreviewIndex(idx);
-            }}
-          />
-        )}
-        {previewUsesOverlay && !documentPreviewUrl && !composerPreviewAttachment && sidePreviewAttachment && (
-          <UnifiedDocumentViewer
-            variant="panel"
-            className="h-full"
-            open={true}
-            onClose={() => {
-              setSidePreviewAttachment(null);
-              setSidePreviewSiblings([]);
-            }}
-            attachment={sidePreviewAttachment}
-            siblings={sidePreviewSiblings}
-            onNavigate={(next) => {
-              const idx = sidePreviewSiblings.findIndex(s => s === next || (next.id && s.id === next.id));
-              if (idx >= 0) setSidePreviewAttachment(sidePreviewSiblings[idx]);
-            }}
-          />
-        )}
+        <ImageForwardDialog {...imageForward} />
+        {copyChoice && <UploadCopyConfirmation choice={copyChoice} dismiss={() => setCopyChoice(null)} />}
+        {previewUsesOverlay && documentViewer}
       </div>
-    </div >
+    </div>
+    </ResearchActions.Provider>
+    </TaskRetryContext.Provider>
   )
 }

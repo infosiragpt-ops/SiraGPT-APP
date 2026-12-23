@@ -964,7 +964,7 @@ test('a job stopped from another process leaves a row asked for again alone; a S
 });
 
 test('a copy of a hand-off saved from a share keeps its words, not the sharer\'s transcription', () => {
-  const { withoutMediaDeliveryState } = require('../src/utils/copied-message-metadata');
+  const { sharedMetadata, withoutMediaDeliveryState } = require('../src/utils/copied-message-metadata');
   const handoff = { stoppedReason: 'media_delivery_handoff', mediaDeliveryHandoff: 'md_1', transcriptionFileIds: ['a'], servedBy: 'media_batch' };
   assert.deepEqual(withoutMediaDeliveryState(handoff), { transcriptionFileIds: ['a'], servedBy: 'media_batch', mediaDeliveryCopy: true });
   assert.equal(withoutMediaDeliveryState(JSON.stringify({ mediaDeliveryAmended: 'md_2', stoppedReason: 'media_delivery_amended' })),
@@ -973,9 +973,11 @@ test('a copy of a hand-off saved from a share keeps its words, not the sharer\'s
   assert.equal(withoutMediaDeliveryState(plain), plain, 'other metadata is untouched');
   assert.equal(withoutMediaDeliveryState(null), null);
   assert.equal(withoutMediaDeliveryState('not json'), 'not json');
-  const route = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'routes', 'chats.js'), 'utf8');
-  const save = route.slice(route.indexOf("router.post('/save-shared'"), route.indexOf('// Return the new chat with its messages'));
-  assert.equal((save.match(/metadata: withoutMediaDeliveryState\(/g) || []).length, 3, 'message, reply and whole-chat copies');
+  // GET and import now share one projection (both HTTP paths exercised by
+  // shared-transcript.test.js). No original recording IDs may reach either.
+  for (const value of [handoff, JSON.stringify(handoff), { mediaDeliveryAmended: 'md_2' }, { mediaDeliveryCopy: true }]) {
+    assert.deepEqual(sharedMetadata(value), { mediaDeliveryCopy: true });
+  }
 });
 
 // The real analysis and translation (defaultAnalyze), not a stub: a Stop

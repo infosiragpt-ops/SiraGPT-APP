@@ -49,8 +49,6 @@ describe('GET /chats/:id · slim detail', () => {
     const calls = [];
     prisma.chat.findFirst = async (args) => {
       calls.push(args);
-      // First call is the ETag fingerprint (select); second is the full read.
-      if (args.select) return null;
       return {
         id: 'chat-1',
         userId: auth.user.id,
@@ -75,7 +73,9 @@ describe('GET /chats/:id · slim detail', () => {
       .set('Authorization', auth.authHeader);
 
     assert.equal(res.status, 200);
-    const fullRead = calls.find((args) => args.include);
+    assert.equal(calls.length, 1, 'no second lookup or lossy chat fingerprint');
+    assert.equal(res.headers['cache-control'], 'private, no-cache');
+    const fullRead = calls[0];
     assert.ok(fullRead, 'the full read runs');
     const kb = fullRead.include.customGpt.select.knowledgeFiles.select;
     assert.deepEqual(kb, { id: true, originalName: true, mimeType: true, size: true });
@@ -88,6 +88,36 @@ describe('GET /chats/:id · slim detail', () => {
     assert.equal(body.includes(SECRET_KB_TEXT), false);
     assert.equal(res.body.chat.customGpt.knowledgeFiles[0].originalName, 'apuntes.pdf');
     assert.equal(res.body.chat.customGpt.knowledgeFiles[0].size, 1024);
+  });
+
+  test('revalidates the visible body after an earlier task finishes in place', async () => {
+    const app = buildRouteTestApp('/chats', reloadModule('../src/routes/chats'));
+    const answer = { id: 'answer', role: 'ASSISTANT', timestamp: new Date(10), content: 'Leyendo', files: null,
+      metadata: { status: 'running' } };
+    const later = { id: 'later', role: 'USER', timestamp: new Date(20), content: 'Otra consulta', files: null };
+    let reads = 0;
+    prisma.chat.findFirst = async args => {
+      reads++;
+      assert.deepEqual(args.where, { id: 'chat-1', userId: auth.user.id, deletedAt: null });
+      return { id: 'chat-1', userId: auth.user.id, title: 'Conversación', messages: [{ ...answer }, { ...later }] };
+    };
+    const get = tag => {
+      const response = request(app).get('/chats/chat-1').set('Authorization', auth.authHeader);
+      return tag ? response.set('If-None-Match', tag) : response;
+    };
+    const first = await get().expect(200);
+    const tag = first.headers.etag;
+    assert.ok(tag);
+    await get(tag).expect(304);
+    answer.content = 'Resultado';
+    const newer = await get(tag).expect(200);
+    assert.equal(newer.body.chat.messages[0].content, 'Resultado');
+    answer.metadata = { status: 'completed' };
+    const completed = await get(newer.headers.etag).expect(200);
+    assert.equal(completed.body.chat.messages[0].metadata.status, 'completed');
+    assert.deepEqual(completed.body.chat.messages[1], first.body.chat.messages[1]);
+    await get(completed.headers.etag).expect(304);
+    assert.equal(reads, 5);
   });
 });
 
@@ -160,6 +190,7 @@ describe('GET /chats · slim list', () => {
     assert.equal(res.status, 200);
     assert.equal(indexReads, 1, 'the task index is read once for the whole page, not once per chat');
 
+    assert.deepEqual(findManyArgs.orderBy, [{ updatedAt: 'desc' }, { id: 'desc' }]);
     assert.deepEqual(findManyArgs.omit, {
       contextSummary: true, contextSummaryMeta: true, googleCalendarContext: true, draftText: true,
     });
@@ -188,6 +219,28 @@ describe('taskStore.listActiveTasksForChats', () => {
     };
   });
   afterEach(() => restoreEnv());
+
+  test('a stale index never reports a different account, chat, task or completed state as active', () => {
+    const user = 'batch-user';
+    const thread = 'c1';
+    const pathToIndex = path.join(process.env.AGENT_TASK_STORE_DIR, '_index.json');
+    const record = { taskId: 'work', userId: user, chatId: thread, status: 'executing' };
+    taskStore.writeTaskSnapshot(record);
+    const index = fs.readFileSync(pathToIndex);
+    for (const change of [{ userId: 'other' }, { chatId: 'other' }, { taskId: 'different' }, { status: 'completed' }]) {
+      fs.writeFileSync(path.join(process.env.AGENT_TASK_STORE_DIR, 'work.json'), JSON.stringify({ ...record, ...change }));
+      assert.equal(taskStore.listActiveTasksForChats([thread], user).size, 0);
+      assert.deepEqual(taskStore.listActiveTasksForChat(thread, user), []);
+      assert.equal(taskStore.getLatestTaskForChat(thread, user)?.status ?? null, change.status || null);
+      assert.deepEqual(fs.readFileSync(pathToIndex), index);
+    }
+    taskStore.writeTaskSnapshot(record);
+    for (const absent of [null, '', undefined]) {
+      assert.equal(taskStore.listActiveTasksForChats([thread], absent).size, 0);
+      assert.deepEqual(taskStore.listActiveTasksForChat(thread, absent), []);
+      assert.equal(taskStore.getLatestTaskForChat(thread, absent), null);
+    }
+  });
 
   test('matches the singular helper chat by chat and honours limitPerChat', () => {
     const user = 'batch-user';

@@ -81,9 +81,13 @@ describe("theme boot script", () => {
 })
 
 describe("settings provider", () => {
-  it("reads localStorage in the state initializer and applies vars in a layout effect", () => {
+  it("loads display and account preferences from localStorage before applying layout variables", () => {
     const settings = source("lib/settings-context.tsx")
-    assert.match(settings, /React\.useState<SettingsShape>\(\(\) => \{[\s\S]{0,300}localStorage\.getItem\(STORAGE_KEY\)/)
+    assert.match(settings, /function readSettings\(key: string\)[\s\S]{0,130}localStorage\.getItem\(key\)/)
+    assert.match(settings, /const storageKey = owner \? STORAGE_KEY \+ ":account:" \+ encodeURIComponent\(owner\)/)
+    assert.match(settings, /const viewKey = owner \? storageKey \+ ":" \+ authSessionGeneration\(\) : storageKey/)
+    assert.match(settings, /<AccountSettings key=\{viewKey\} storageKey=\{storageKey\} owner=\{owner\}/)
+    assert.match(settings, /React\.useState<SettingsShape>\(\(\) => \{[\s\S]{0,140}displaySettings\(readSettings\(STORAGE_KEY\)\)[\s\S]{0,90}owner \? mergeDeep\(defaults, readSettings\(storageKey\)\) : defaults/)
     assert.match(settings, /React\.useLayoutEffect\(\(\) => \{ applyPreviewVars\(settings\) \}, \[settings\]\)/)
   })
 })

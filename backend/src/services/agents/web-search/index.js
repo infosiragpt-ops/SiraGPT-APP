@@ -24,9 +24,14 @@
  *   }
  */
 
+const { createHash } = require('node:crypto');
+const { resolveSearchScope, providerQuery, siteAllowed } = require('../../web/search-scope');
+const { publicAddress } = require('../../web/public-target');
+const { resultFields } = require('./result-identity');
 const auditLog = require('../audit-log');
 const relevance = require('./relevance');
 const queryIntelligence = require('./query-intelligence');
+const { runWithTimeout } = require('./provider-deadline');
 
 // Detected query language → a locale providers understand (Wikipedia language,
 // DuckDuckGo `kl` region). Used only when the caller didn't pass an explicit
@@ -140,9 +145,28 @@ function noteProviderError(provider, errorClass) {
 // A Map preserves insertion order in JS, so an LRU is just "delete +
 // re-insert on hit, evict oldest when over capacity". TTL is enforced
 // lazily on read so we never need a background timer.
+// Encode fields separately, with no ambiguous delimiters or raw queries
+// in the cache. Locale tags are case insensitive, account IDs are exact.
+function searchCacheKey(query, locale, userId, ...options) {
+  return createHash('sha256')
+    .update(JSON.stringify([userId ?? null, query, (locale || '').toLowerCase(), ...options]))
+    .digest('hex');
+}
+
+function normalizeRows(rows, provider, domains, excludeDomains) {
+  const normalized = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || typeof row.title !== 'string') continue;
+    const address = publicAddress(row.url);
+    if (!address || (domains && !siteAllowed(address.hostname, domains, excludeDomains))) continue;
+    normalized.push(resultFields(row, address, provider.id));
+  }
+  return normalized;
+}
+
 class LruTtlCache {
   constructor({ max = DEFAULT_CACHE_MAX, ttlMs = DEFAULT_CACHE_TTL_MS } = {}) {
-    this.max = max;
+    this.max = Math.max(0, max);
     this.ttlMs = ttlMs;
     this.map = new Map();
   }
@@ -153,7 +177,7 @@ class LruTtlCache {
     const key = this._key(query, locale);
     const hit = this.map.get(key);
     if (!hit) return null;
-    if (Date.now() - hit.at > this.ttlMs) {
+    if (Date.now() - hit.at >= this.ttlMs) {
       this.map.delete(key);
       return null;
     }
@@ -187,29 +211,16 @@ const SWR_CACHE_MAX = Number.parseInt(process.env.SIRAGPT_WEBSEARCH_CACHE_MAX ||
 const manyCache = new LruTtlCache({ max: SWR_CACHE_MAX, ttlMs: SWR_TTL_MS });
 
 // ── timeout wrapper ──────────────────────────────────────────────────
-function withTimeout(promiseFactory, ms) {
-  const ctrl = new AbortController();
-  let timer = null;
-  const timed = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      // Reject the race FIRST, then signal-abort the provider so the
-      // race winner is deterministically our timeout error (not the
-      // provider's own "aborted" rejection that fires synchronously
-      // from the abort listener).
-      reject(new Error(`timeout after ${ms}ms`));
-      try { ctrl.abort(); } catch (_) { /* best-effort */ }
-    }, ms);
-    if (timer && typeof timer.unref === 'function') timer.unref();
-  });
-  const run = Promise.resolve().then(() => promiseFactory(ctrl.signal));
-  return Promise.race([run, timed]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
+function withTimeout(promiseFactory, ms, parent) {
+  return runWithTimeout(promiseFactory, ms, parent).promise;
 }
 
 // ── adapter entry point ──────────────────────────────────────────────
 async function search(query, opts = {}) {
-  const q = typeof query === 'string' ? query.trim() : '';
+  opts.signal?.throwIfAborted();
+  const scope = resolveSearchScope(typeof query === 'string' ? query.trim() : '', opts);
+  if (!scope) return { results: [], provider: null, cached: false, attempts: [], invalidScope: true };
+  const { query: q, domains, excludeDomains } = scope;
   if (!q) {
     return { results: [], provider: null, cached: false, attempts: [] };
   }
@@ -222,16 +233,14 @@ async function search(query, opts = {}) {
   const includeNews = opts.includeNews === true;
   const includeScientific = opts.includeScientific === true
     || (opts.includeScientific !== false && isScientificQuery(q));
-  // Fresh queries must not return a stale cache entry, so fold the
-  // freshness hint into the cache bucket WITHOUT touching the cache's
-  // (query, locale) signature or the real locale passed to providers.
-  const cacheBucket = [locale || '', freshness ? `f=${freshness}` : '', includeNews ? 'news' : '', includeScientific ? 'sci' : '']
-    .filter(Boolean).join('|') || null;
-
-  const cached = cache.get(q, cacheBucket);
+  // Keep the legacy case-insensitive anonymous lookup. Authenticated
+  // queries, including exact document IDs, are scoped case-sensitively.
+  const key = searchCacheKey(opts.userId ? q : q.toLowerCase(), locale, opts.userId,
+    maxResults, freshness, includeNews, includeScientific, domains, excludeDomains);
+  const cached = cache.get(key, null);
   if (cached) {
     return {
-      results: cached.results.slice(0, maxResults),
+      results: cached.results.slice(0, maxResults).map(r => ({ ...r })),
       provider: cached.provider,
       cached: true,
       attempts: [],
@@ -253,22 +262,15 @@ async function search(query, opts = {}) {
     }
     try {
       const results = await withTimeout(
-        (signal) => p.search(q, { maxResults, locale, signal, freshness, includeNews }),
-        timeoutMs,
+        (signal) => p.search(providerQuery(p.id, q, domains), { maxResults, locale, signal, freshness, includeNews }),
+        timeoutMs, opts.signal,
       );
-      const list = Array.isArray(results) ? results : [];
-      const normalised = list
-        .filter((r) => r && typeof r.url === 'string' && typeof r.title === 'string')
-        .map((r) => ({
-          title: String(r.title).slice(0, 240),
-          url: String(r.url),
-          snippet: String(r.snippet || '').slice(0, 600),
-          source: r.source || p.id,
-        }));
+      opts.signal?.throwIfAborted();
+      const normalised = normalizeRows(results, p, domains, excludeDomains);
       attempts.push({ id: p.id, ok: true, ms: Date.now() - start, count: normalised.length });
       if (normalised.length === 0) continue; // try next provider
-      const value = { results: normalised, provider: p.id };
-      cache.set(q, cacheBucket, value);
+      const value = { results: normalised.map(r => ({ ...r })), provider: p.id };
+      cache.set(key, null, value);
       // Audit WITHOUT the raw query — only its length — so secrets the
       // user might paste don't leak into the log feed.
       auditLog.audit({
@@ -283,6 +285,7 @@ async function search(query, opts = {}) {
       });
       return { results: normalised.slice(0, maxResults), provider: p.id, cached: false, attempts };
     } catch (err) {
+      opts.signal?.throwIfAborted();
       // Never log the raw error message — node-fetch errors embed the
       // full request URL (which contains the user's query string),
       // which would leak the query into audit logs and violate the
@@ -323,7 +326,10 @@ async function search(query, opts = {}) {
 // higher quality (irrelevant academic papers are filtered out instead of
 // hijacking casual prompts).
 async function searchMany(query, opts = {}) {
-  const q = typeof query === 'string' ? query.trim() : '';
+  opts.signal?.throwIfAborted();
+  const scope = resolveSearchScope(typeof query === 'string' ? query.trim() : '', opts);
+  if (!scope) return { results: [], provider: null, providers: [], cached: false, attempts: [], invalidScope: true };
+  const { query: q, domains, excludeDomains } = scope;
   if (!q) {
     return { results: [], provider: null, providers: [], cached: false, attempts: [] };
   }
@@ -359,20 +365,14 @@ async function searchMany(query, opts = {}) {
     return { results: [], provider: null, providers: [], cached: false, attempts: [] };
   }
 
-  // Fold the result-shaping opts (fan-out width + relevance floor) into the key
-  // so a differently-configured call can't be served another bucket's payload.
-  // For all current callers these are constants (1 / 0.3), so the happy-path
-  // cache hit/miss and returned results are byte-identical. The freshness/news
-  // suffix is CONDITIONAL — the no-freshness key stays byte-identical to before,
-  // and a fresh/news call gets its own bucket (placed before `:q` so a query
-  // literally containing ':f=' can't collide with a real freshness bucket).
-  const cacheKey = `${includeScientific ? 'sci' : 'gen'}:${maxResults}:${variantCount}:${minScore}${freshness ? `:f=${freshness}` : ''}${includeNews ? ':news' : ''}:${q}`;
+  const cacheKey = searchCacheKey(q, locale, opts.userId, maxResults,
+    freshness, includeNews, includeScientific, variantCount, minScore, domains, excludeDomains);
 
   // Stale-while-revalidate: serve a cached payload instantly; if it has aged
   // past the freshness window, kick off a non-blocking background refresh so
   // the NEXT turn is current — the user never waits on the network.
   if (opts._force !== true) {
-    const cachedHit = manyCache.get(cacheKey, locale);
+    const cachedHit = manyCache.get(cacheKey, null);
     if (cachedHit) {
       const age = Date.now() - (cachedHit.at || 0);
       if (age > SWR_FRESH_MS && opts._background !== true) {
@@ -381,9 +381,9 @@ async function searchMany(query, opts = {}) {
           .catch(() => { /* best-effort refresh */ });
       }
       return {
-        results: cachedHit.results.slice(0, maxResults),
+        results: cachedHit.results.slice(0, maxResults).map(r => ({ ...r })),
         provider: cachedHit.provider,
-        providers: cachedHit.providers,
+        providers: [...cachedHit.providers],
         cached: true,
         attempts: [],
       };
@@ -406,26 +406,26 @@ async function searchMany(query, opts = {}) {
     for (const sq of searchQueries) tasks.push({ p, sq });
   }
   const attempts = [];
+  // An outer search may have already spent time on paid providers. Reserve
+  // up to 100 ms for ranking its partial hits before it aborts this aggregate.
+  const started = Date.now();
+  const remaining = Number.isFinite(opts.deadlineAt) ? Math.max(0, opts.deadlineAt - started) : Infinity;
+  const rankBudget = Math.min(100, Math.floor(remaining / 10));
+  const deadline = started + Math.min(timeoutMs, remaining - rankBudget);
   const settled = await Promise.allSettled(
     tasks.map(async ({ p, sq }) => {
       const start = Date.now();
       try {
         const results = await withTimeout(
-          (signal) => p.search(sq, { maxResults: perProvider, locale, signal, freshness, includeNews }),
-          timeoutMs,
+          (signal) => p.search(providerQuery(p.id, sq, domains), { maxResults: perProvider, locale, signal, freshness, includeNews }),
+          deadline - start, opts.signal,
         );
-        const list = Array.isArray(results) ? results : [];
-        const normalised = list
-          .filter((r) => r && typeof r.url === 'string' && typeof r.title === 'string')
-          .map((r) => ({
-            title: String(r.title).slice(0, 240),
-            url: String(r.url),
-            snippet: String(r.snippet || '').slice(0, 600),
-            source: r.source || p.id,
-          }));
+        opts.signal?.throwIfAborted();
+        const normalised = normalizeRows(results, p, domains, excludeDomains);
         attempts.push({ id: p.id, ok: true, ms: Date.now() - start, count: normalised.length, variant: sq !== q || undefined });
         return normalised;
       } catch (err) {
+        if (opts.signal?.aborted) return [];
         const errorClass = classifyError(err);
         noteProviderError(p, errorClass);
         attempts.push({ id: p.id, ok: false, ms: Date.now() - start, error: errorClass, variant: sq !== q || undefined });
@@ -434,6 +434,7 @@ async function searchMany(query, opts = {}) {
     }),
   );
 
+  opts.signal?.throwIfAborted();
   const merged = [];
   for (const s of settled) {
     if (s.status === 'fulfilled' && Array.isArray(s.value)) merged.push(...s.value);
@@ -442,7 +443,7 @@ async function searchMany(query, opts = {}) {
   // Diversity: cap results per domain for general-web queries so one site
   // can't dominate; scientific queries skip the cap (each doi.org/arxiv path
   // is a distinct paper). Aggregator hosts are exempt inside rankAndFilter.
-  const perDomain = includeScientific
+  const perDomain = includeScientific || domains.length
     ? undefined
     : (Number.parseInt(process.env.SIRAGPT_WEBSEARCH_PER_DOMAIN || '', 10) || 6);
 
@@ -455,7 +456,9 @@ async function searchMany(query, opts = {}) {
   const provider = providersUsed.length ? `aggregate:${providersUsed.length}` : null;
 
   if (ranked.length > 0) {
-    manyCache.set(cacheKey, locale, { results: ranked, provider, providers: providersUsed, at: Date.now() });
+    manyCache.set(cacheKey, null, {
+      results: ranked.map(r => ({ ...r })), provider, providers: [...providersUsed], at: Date.now(),
+    });
   }
 
   // Audit WITHOUT the raw query (only its length) — same rule as search().

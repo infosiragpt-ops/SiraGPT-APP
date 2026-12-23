@@ -74,12 +74,12 @@ test('enqueueCodexRun forwards an explicit jobId to BullMQ in every call shape',
   try {
     await runQueue.enqueueCodexRun({
       runId: 'r1',
-      jobId: 'r1:r1',
+      jobId: 'r1-boot-r1',
       resumeSnapshot: { sessionId: 'r1', cursorSeq: 9, checkpointSha: 'deadbee' },
     }); // boot-recovery resume shape
-    await runQueue.enqueueCodexRun({ runId: 'r1' }, { jobId: 'r1:rq5' }); // opts shape
+    await runQueue.enqueueCodexRun({ runId: 'r1' }, { jobId: 'r1-boot-q-abcd' }); // opts shape
     await runQueue.enqueueCodexRun({ runId: 'r1' }); // default: idempotent on runId
-    assert.deepEqual(adds.map((a) => a.opts.jobId), ['r1:r1', 'r1:rq5', 'r1']);
+    assert.deepEqual(adds.map((a) => a.opts.jobId), ['r1-boot-r1', 'r1-boot-q-abcd', 'r1']);
     assert.ok(adds.every((a) => a.name === 'codex-run' && a.data.runId === 'r1'));
     assert.deepEqual(adds[0].data.resumeSnapshot, { sessionId: 'r1', cursorSeq: 9, checkpointSha: 'deadbee' });
   } finally {

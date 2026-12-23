@@ -61,15 +61,17 @@ export function persistLastEventId(chatId: string, lastEventId?: string | null):
 }
 
 
+type StreamChange = { controller: AbortController; replace?: boolean }
+
 type Ctx = {
   streams: Map<string, BackgroundStream>
   activeCount: number
   register: (chatId: string, title: string, controller: AbortController) => void
-  appendChunk: (chatId: string, chunk: string) => void
+  appendChunk: (chatId: string, chunk: string, change?: StreamChange) => void
   rememberEventId: (chatId: string, lastEventId: string) => void
-  complete: (chatId: string) => void
-  fail: (chatId: string, error: string) => void
-  cancel: (chatId: string) => void
+  complete: (chatId: string, controller?: AbortController) => void
+  fail: (chatId: string, error: string, controller?: AbortController) => void
+  cancel: (chatId: string, controller?: AbortController) => void
   dismiss: (chatId: string) => void
   get: (chatId: string) => BackgroundStream | undefined
 }
@@ -140,17 +142,17 @@ export function BackgroundStreamsProvider({ children }: { children: React.ReactN
   // Token-level appends are high-frequency — we throttle the render
   // trigger to ~5 Hz so sidebar counters stay snappy without
   // re-rendering on every token.
-  const appendChunk = React.useCallback((chatId: string, chunk: string) => {
+  const appendChunk = React.useCallback((chatId: string, chunk: string, change?: StreamChange) => {
     const s = streamsRef.current.get(chatId)
-    if (!s) return
+    if (!s || s.status !== "streaming" || (change && s.controller !== change.controller)) return
     const next = new Map(streamsRef.current)
-    next.set(chatId, { ...s, partialContent: s.partialContent + chunk })
+    next.set(chatId, { ...s, partialContent: change?.replace ? chunk : s.partialContent + chunk })
     // Make the complete content synchronously visible to `get()` even when
     // this token falls inside the render-throttle window.
     streamsRef.current = next
     const now = Date.now()
     const last = lastChunkTick.current.get(chatId) ?? 0
-    if (now - last > 200) {
+    if (change?.replace || now - last > 200) {
       lastChunkTick.current.set(chatId, now)
       setStreams(next)
     }
@@ -165,9 +167,10 @@ export function BackgroundStreamsProvider({ children }: { children: React.ReactN
     streamsRef.current = next
   }, [])
 
-  const complete = React.useCallback((chatId: string) => {
+  // A late callback must not settle a newer turn in the same conversation.
+  const complete = React.useCallback((chatId: string, controller?: AbortController) => {
     const s = streamsRef.current.get(chatId)
-    if (!s) return
+    if (!s || s.status !== "streaming" || (controller && controller !== s.controller)) return
     const next = new Map(streamsRef.current)
     next.set(chatId, { ...s, status: "done" })
     publish(next)
@@ -176,7 +179,7 @@ export function BackgroundStreamsProvider({ children }: { children: React.ReactN
     // completed-state blue dot before garbage-collecting the stream.
     const timer = setTimeout(() => {
       const cur = streamsRef.current.get(chatId)
-      if (cur && cur.status === "done") {
+      if (cur?.controller === s.controller && cur.status === "done") {
         const afterGc = new Map(streamsRef.current)
         afterGc.delete(chatId)
         streamsRef.current = afterGc
@@ -187,18 +190,18 @@ export function BackgroundStreamsProvider({ children }: { children: React.ReactN
     gcTimersRef.current.set(chatId, timer)
   }, [clearGcTimer, publish])
 
-  const fail = React.useCallback((chatId: string, error: string) => {
+  const fail = React.useCallback((chatId: string, error: string, controller?: AbortController) => {
     const s = streamsRef.current.get(chatId)
-    if (!s) return
+    if (!s || s.status !== "streaming" || (controller && controller !== s.controller)) return
     clearGcTimer(chatId)
     const next = new Map(streamsRef.current)
     next.set(chatId, { ...s, status: "error", error })
     publish(next)
   }, [clearGcTimer, publish])
 
-  const cancel = React.useCallback((chatId: string) => {
+  const cancel = React.useCallback((chatId: string, controller?: AbortController) => {
     const s = streamsRef.current.get(chatId)
-    if (!s) return
+    if (!s || (controller && controller !== s.controller)) return
     try { s.controller.abort() } catch { /* already aborted */ }
     clearGcTimer(chatId)
     lastChunkTick.current.delete(chatId)
@@ -221,6 +224,12 @@ export function BackgroundStreamsProvider({ children }: { children: React.ReactN
   React.useEffect(() => () => {
     gcTimersRef.current.forEach((timer) => clearTimeout(timer))
     gcTimersRef.current.clear()
+    const previous = streamsRef.current
+    streamsRef.current = new Map()
+    lastChunkTick.current.clear()
+    for (const stream of previous.values()) {
+      if (stream.status === "streaming") stream.controller.abort()
+    }
   }, [])
 
   const value = React.useMemo<Ctx>(() => ({

@@ -228,17 +228,75 @@ async function extractPptxSlides(filePath, opts = {}) {
   return { ok: true, reason: 'pptx_xml', slides, skipped, ...formatPptxExtraction({ slides, skipped }) };
 }
 
+// Poppler may return a single enormous page or a very large number of
+// short ones. Yield on either bound, including when OCR planning is off.
+// Keep slices of the original string so no page needs assembling twice.
+function* preparePopplerText(output) {
+  const source = String(output || '');
+  const pages = [];
+  const stride = 256 * 1024;
+  let pageStart = 0;
+  let contentStart = -1;
+  let contentEnd = 0;
+  let totalChars = 0;
+  let text = '';
+
+  function finishPage() {
+    // A pathological stream of form feeds should fall through to the PDF
+    // reader rather than allocating millions of empty page descriptors.
+    if (pages.length >= 100_000) throw new Error('pdftotext_page_budget');
+    const page = pages.length + 1;
+    const value = contentStart < 0 ? '' : source.slice(pageStart, contentEnd);
+    pages.push({ page, text: value });
+    if (contentStart >= 0) {
+      totalChars += contentEnd - contentStart;
+      // A flat join would synchronously copy the entire text layer.
+      text += '\n[page ' + page + ']\n' + value;
+    }
+    contentStart = -1;
+  }
+
+  for (let offset = 0; offset < source.length; offset += stride) {
+    const chunk = source.slice(offset, offset + stride);
+    let start = 0;
+    while (start < chunk.length) {
+      const cut = chunk.indexOf('\f', start);
+      const end = cut < 0 ? chunk.length : cut;
+      const segment = chunk.slice(start, end).trimEnd();
+      if (segment.length) {
+        contentEnd = offset + start + segment.length;
+        if (contentStart < 0) contentStart = contentEnd - segment.trimStart().length;
+      }
+      if (cut < 0) break;
+      finishPage();
+      start = cut + 1;
+      pageStart = offset + start;
+      if (pages.length % 512 === 0) yield;
+    }
+    if (offset + stride < source.length) yield;
+  }
+  // Only the last empty split field is synthetic. Retain interior blank
+  // pages and their physical numbers, since these can be scans.
+  if (!pages.length || contentStart >= 0) finishPage();
+  return { pages, pageCount: pages.length, totalChars, text };
+}
+
 function splitPdftotextPages(stdout) {
-  const rawPages = String(stdout || '').split('\f');
-  const pages = rawPages.map((text, i) => ({
-    page: i + 1,
-    // trimEnd, not /\s+$/: the regex backtracks over every whitespace run of
-    // a giant page (same character set, linear time).
-    text: String(text || '').trimEnd(),
-  }));
-  while (pages.length > 1 && !pages[pages.length - 1].text.trim()) pages.pop();
-  const totalChars = pages.reduce((n, p) => n + p.text.trim().length, 0);
-  return { pages, totalChars, pageCount: pages.length };
+  const steps = preparePopplerText(stdout);
+  let result = steps.next();
+  while (!result.done) result = steps.next();
+  const { pages, pageCount, totalChars } = result.value;
+  return { pages, pageCount, totalChars };
+}
+
+async function readPopplerText(stdout) {
+  const steps = preparePopplerText(stdout);
+  let result = steps.next();
+  while (!result.done) {
+    await new Promise(resolve => setImmediate(resolve));
+    result = steps.next();
+  }
+  return result.value;
 }
 
 /**
@@ -255,14 +313,10 @@ async function tryPdftotext(filePath, opts = {}) {
       timeout,
       maxBuffer: 20 * 1024 * 1024,
     });
-    const split = splitPdftotextPages(stdout);
-    if (split.totalChars < 20) {
+    const { text, ...split } = await readPopplerText(stdout);
+    if (split.totalChars === 0) {
       return { used: false, reason: 'empty', ...split, text: '' };
     }
-    const text = split.pages
-      .filter((p) => p.text.trim())
-      .map((p) => `\n[page ${p.page}]\n${p.text}`)
-      .join('');
     // Text-layer quality: «has ≥ 20 characters» is not «has text». A layer of
     // stamps / page numbers only, or a broken one ((cid:NN), U+FFFD,
     // mojibake), still needs OCR — the caller reads `textLayer.kind`
@@ -272,8 +326,19 @@ async function tryPdftotext(filePath, opts = {}) {
     let textLayer = null;
     try {
       const mixedPdf = require('./document/mixed-pdf');
-      if (mixedPdf.textLayerCheckEnabled()) textLayer = await mixedPdf.planTextLayerOcrAsync(split.pages);
+      if (mixedPdf.textLayerCheckEnabled()) {
+        textLayer = await mixedPdf.planTextLayerOcrAsync(split.pages);
+        if (textLayer.counts.short && !opts.signal?.aborted) {
+          try {
+            const { verifyShortPages } = require('./document/pdf-short-text');
+            textLayer = await verifyShortPages(filePath, split.pages, textLayer, opts.signal);
+          } catch { /* Preserve the original OCR plan on verification errors. */ }
+        }
+      }
     } catch { textLayer = null; }
+    if (split.totalChars < 20 && !(textLayer?.kind === 'text' && textLayer.verifiedShortPages?.length)) {
+      return { used: false, reason: 'empty', ...split, text: '' };
+    }
     return { used: true, reason: 'pdftotext', text, ...split, textLayer };
   } catch (err) {
     const reason = err && err.code === 'ENOENT' ? 'unavailable' : (err?.message || 'failed');

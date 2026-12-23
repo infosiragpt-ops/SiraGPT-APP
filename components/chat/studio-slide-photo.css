@@ -1,0 +1,59 @@
+.studio-photos .studio-head h2 { margin-right: auto; }
+.studio-photos .photo-reserved {
+  position: absolute;
+  border: 1px dashed #8994a6;
+  background: repeating-linear-gradient(-45deg, #f3f6fa 0 5px, #dce3ed 5px 7px);
+}
+.studio-photos .slide-box-paper .photo-frame {
+  outline: 2px solid #1459bc;
+  outline-offset: -2px;
+  border-radius: 0;
+  cursor: move;
+  overflow: hidden;
+  background: #fff;
+}
+.studio-photos .slide-box-paper .photo-frame[data-overlap="true"] { outline: 3px solid #aa2828; outline-offset: -3px; }
+.studio-photos .slide-box-paper .photo-frame:focus-visible { box-shadow: 0 0 0 2px #fff, 0 0 0 4px #1459bc; }
+.studio-photos .photo-frame img { width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+.studio-photos .slide-box-settings :is(select, input) { min-width: 0; max-width: 100%; width: 100%; }
+.studio-photos .slide-box-settings input[type=range] { padding: 0; height: 2rem; accent-color: var(--studio-blue); cursor: pointer; }
+.studio-photos .slide-photo-picker {
+  display: flex;
+  align-items: center;
+  position: relative;
+  min-width: 0;
+  min-height: 46px;
+  gap: .6rem;
+  margin-top: .3rem;
+  padding: .45rem .7rem;
+  color: var(--studio-blue);
+  border: 1px solid var(--studio-edge);
+  border-radius: .72rem;
+  background: var(--studio-tint);
+}
+.studio-photos .slide-photo-picker:focus-within { outline: 2px solid var(--studio-blue); outline-offset: 2px; }
+.studio-photos .slide-photo-picker > span { flex-shrink: 0; font-size: .85rem; }
+.studio-photos .slide-photo-picker bdi {
+  font-size: .82rem;
+  color: hsl(var(--foreground));
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* Keep one native file control over the translated label and filename.
+   The visible outline follows its focus, including keyboard navigation. */
+.studio-photos .slide-box-settings .slide-photo-picker input[type=file] {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.studio-photos .slide-photo-picker input::file-selector-button { cursor: pointer; }
+.studio-photos .slide-box-settings label { min-width: 0; font-variant-numeric: tabular-nums; }
+@media (max-width:780px) {
+  .studio-photos .slide-box-settings input[type=range] { height: 2.75rem; }
+  .studio-photos .slide-box-surface { padding: .65rem; }
+  .studio-photos .studio-bottom button { min-height: 44px; }
+}

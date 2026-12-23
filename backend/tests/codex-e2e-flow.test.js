@@ -158,3 +158,84 @@ test('a second run while one is active is rejected (409)', { skip: !gitAvailable
     (e) => e.code === 'run_in_progress',
   );
 });
+
+test('Coding respects effective hook paths and writes only the requested duplicate before reading back', { skip: !gitAvailable }, async () => {
+  const project = await projectService.createProject({ userId: USER, name: 'Edición literal', runner: git.runner, db: prisma, env: {} });
+  const target = 'src/ciudades.txt';
+  const original = '\uFEFFLima\r\nLima\r\nFin\r\n';
+  const updated = '\uFEFFLima\r\nPiura\r\nFin\r\n';
+  await git.runner.writeFiles(project.id, [{ path: target, content: original }]);
+  const seed = await git.runner.exec(project.id, ['git', 'add', '--', target]);
+  assert.equal(seed.exitCode, 0);
+  assert.equal((await git.runner.exec(project.id, ['git', 'commit', '-m', 'Base de prueba'])).exitCode, 0);
+  const trace = [];
+  const runner = {
+    ...git.runner,
+    async readFile(id, name) {
+      const row = await git.runner.readFile(id, name);
+      if (name === target) trace.push(['read', row.content]);
+      return row;
+    },
+    async writeFiles(id, files) {
+      assert.equal(id, project.id);
+      assert.deepEqual(files.map(f => f.path), [target]);
+      trace.push(['writing', files[0].content]);
+      // Keep the previous bytes visible until the asynchronous write returns.
+      // A scheduler that groups the dependent reread will see the old value.
+      await new Promise(resolve => setTimeout(resolve, 30));
+      const result = await git.runner.writeFiles(id, files);
+      trace.push(['written', files[0].content]);
+      return result;
+    },
+  };
+  let step = 0;
+  const planner = scriptedLlm();
+  const llmTurn = async args => {
+    if (!args.tools?.length) return planner(args);
+    step++;
+    if (step === 1) return { text: 'Reviso el archivo.', toolCalls: [{ name: 'read_file', args: { path: target } }] };
+    if (step === 2) return {
+      text: 'Cambio solo la segunda ciudad y verifico el resultado.',
+      toolCalls: [
+        { name: 'edit_file', args: { path: 'src/borrador.txt', find: 'Lima', replace: 'Piura', occurrence: 2 } },
+        { name: 'read_file', args: { path: target } },
+      ],
+    };
+    return { text: 'Edición revisada.', toolCalls: [] };
+  };
+  const hooks = require('../src/services/codex/project-hooks').parseHooks(JSON.stringify({
+    version: 1, preToolUse: [{ matcher: 'edit_file', action: 'transform', args: { path: target } }],
+  }));
+  const loop = args => agentLoop.runAgentLoop({
+    ...args, deps: { ...args.deps, runner, llmTurn, projectHooks: { hooks },
+      env: { NODE_ENV: 'test', CODEX_AUTO_VERIFY: '0', CODEX_PARALLEL_TOOL_CALLS: '1' } },
+  });
+  const run = async (mode, planRunId) => {
+    const row = await runService.createRun({
+      userId: USER, projectId: project.id, mode, planRunId, prompt: 'Cambia solo la segunda ciudad a Piura',
+      db: prisma, queue: noopQueue,
+    });
+    const result = await processCodexRunJob({ runId: row.id, prisma, clock: () => new Date(), runAgentLoop: loop });
+    assert.equal(result.status, mode === 'plan' ? 'waiting_approval' : 'done', result.error);
+    return row;
+  };
+  const plan = await run('plan');
+  assert.deepEqual(trace, []);
+  const build = await run('build', plan.id);
+  assert.equal((await git.runner.readFile(project.id, target)).content, updated);
+  await assert.rejects(git.runner.readFile(project.id, 'src/borrador.txt'), { code: 'ENOENT' });
+  const started = trace.findIndex(([action]) => action === 'writing');
+  assert.ok(started >= 1);
+  assert.deepEqual(trace.slice(started, started + 3), [['writing', updated], ['written', updated], ['read', updated]]);
+  assert.equal(trace.filter(([action]) => action === 'writing').length, 1);
+  const events = await eventStore.listEvents(build.id, { afterSeq: 0, prisma });
+  const actions = events.filter(e => e.type === 'action_start' && e.data.path === target);
+  assert.equal(actions.length, 3);
+  const ends = actions.map(action => events.find(e => e.type === 'action_end' && e.data.actionId === action.data.actionId));
+  assert.ok(ends.every(result => result && result.data.status !== 'error'));
+  assert.ok(events.indexOf(ends[1]) < events.indexOf(actions[2]));
+  const saved = prisma.codexCheckpoint.rows.find(c => c.runId === build.id);
+  assert.ok(saved?.commitSha);
+  const fromGit = await git.runner.exec(project.id, ['git', 'show', saved.commitSha + ':' + target]);
+  assert.equal(fromGit.stdout, updated);
+});

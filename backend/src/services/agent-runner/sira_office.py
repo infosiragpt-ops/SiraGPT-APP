@@ -24,7 +24,7 @@ CLI (stdout = JSON):
   python3 sira_office.py layouts '{"path": "uploads/plantilla.pptx"}'
   (también: --args-file ruta.json en lugar del JSON en línea)
 
-Dependencias: Python 3.9+, lxml, Pillow. Binarios: soffice (LibreOffice),
+Dependencias: Python 3.9+, lxml, Pillow, sira_sheet (XLSX) y openpyxl (fórmulas). Binarios: soffice (LibreOffice),
 pdftoppm y pdftotext (poppler-utils). Fuentes recomendadas: Carlito, Caladea,
 Liberation (métricas compatibles con Calibri, Cambria, Arial, Times New Roman).
 """
@@ -45,6 +45,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -117,6 +118,16 @@ class EditError(Exception):
     """Error de una operación: se devuelve al modelo como texto, nunca se silencia."""
 
 
+class RendererLimit(EditError):
+    """The sandbox cannot complete this render. A content edit will not fix it."""
+
+
+def _office_plain(value: Any, label: str, limit: int) -> str:
+    if not isinstance(value, str) or len(value) > limit or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", value):
+        raise EditError(f"{label} debe ser texto válido de hasta {limit} caracteres")
+    return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _norm_hex(color: str) -> str:
     c = str(color or "").strip().lstrip("#").upper()
     if not re.fullmatch(r"[0-9A-F]{6}", c):
@@ -143,6 +154,8 @@ class OfficePackage:
         self._xml: Dict[str, etree._Element] = {}
         self.modified: set = set()
         self.removed: set = set()
+        self.created: set = set()
+        self.scoped_backgrounds: Dict[str, Optional[etree._Element]] = {}
 
     @property
     def names(self) -> List[str]:
@@ -187,7 +200,7 @@ class OfficePackage:
                 zi.create_system = info.create_system
                 out.writestr(zi, payload)
         os.replace(tmp, dst)
-        return sorted(self.modified | self.removed)
+        return sorted(self.modified | self.removed | self.created)
 
     # relaciones ---------------------------------------------------------------
     @staticmethod
@@ -490,6 +503,36 @@ def docx_paragraphs(pkg: OfficePackage, part: str = "word/document.xml") -> List
     return out
 
 
+def _w_read_only(paragraphs):
+    """Protect a field across paragraph boundaries, retaining physical indices.
+
+    A single-paragraph citation still goes through the finer per-run checks.
+    An unclosed outer field cannot make the rest of its result writable.
+    """
+    protected, depth = set(), 0
+    for p in paragraphs:
+        was_inside = depth > 0
+        for fld in p.iter(W("fldChar")):
+            if next(fld.iterancestors(W("p")), None) is not p:
+                continue
+            kind = fld.get(W("fldCharType"))
+            if kind == "begin":
+                depth += 1
+            elif kind == "end":
+                depth = max(0, depth - 1)
+        if (was_inside or depth or p.find(".//" + W("sdt")) is not None or
+                any(a.tag in (W("sdt"), W("sdtContent"), W("fldSimple")) for a in p.iterancestors())):
+            protected.add(p)
+    return protected
+
+
+def _w_require_writable(paragraphs, targets):
+    protected = _w_read_only(paragraphs)
+    if any(p in protected for p in targets):
+        raise EditError("el párrafo forma parte de un campo o control de contenido de solo lectura; "
+                        "usa inspect y elige un párrafo editable del cuerpo")
+
+
 def _w_runs(p: etree._Element) -> List[etree._Element]:
     runs: List[etree._Element] = []
 
@@ -542,6 +585,168 @@ def docx_para_text(p: etree._Element) -> str:
 def _w_style(p: etree._Element) -> Optional[str]:
     ps = p.find(f"{W('pPr')}/{W('pStyle')}")
     return ps.get(W("val")) if ps is not None else None
+
+
+_OUTLINE_TAG = "SiraOutline_v1_"
+_OUTLINE_MARK = "_SiraOutline_"
+
+
+def _outline_markup(title, depth, rows):
+    """Exact native v1 layout from lib/documents/word-contents.ts.
+
+    Reconstruct only for comparison. Never replace an incoming field or
+    trust the tag alone as permission to write into a content control.
+    """
+    def el(tag, *children, text=None, **attrs):
+        node = etree.Element(W(tag), {W(k): str(v) for k, v in attrs.items()})
+        node.extend(children)
+        node.text = text
+        return node
+
+    props = el("sdtPr", el("alias", val=title), el("tag", val=_OUTLINE_TAG + str(depth)),
+               el("docPartObj", el("docPartGallery", val="Table of Contents"), el("docPartUnique")))
+    content = el("sdtContent", el("p",
+        el("pPr", el("keepNext"), el("spacing", before=120, after=250), el("outlineLvl", val=9)),
+        el("r", el("rPr", el("b"), el("color", val="182B49"), el("sz", val=38)), el("t", text=title))))
+    for i, (key, level, text) in enumerate(rows):
+        top = level == 1
+        p = el("p", el("pPr", el("keepLines"),
+                       el("spacing", before=95 if top else 0, after=100, line=288, lineRule="auto"),
+                       el("ind", left=(level - 1) * 300), el("outlineLvl", val=9)))
+        if not i:
+            instruction = el("instrText", text=f' TOC \\o "1-{depth}" \\u \\h \\z \\n ')
+            instruction.set(XML_SPACE, "preserve")
+            p.extend([el("r", el("fldChar", fldCharType="begin")), el("r", instruction),
+                      el("r", el("fldChar", fldCharType="separate"))])
+        font = el("rPr")
+        if top:
+            font.append(el("b"))
+        font.extend([el("color", val="193E74" if top else "265DA5"), el("sz", val=24 if top else 22)])
+        p.append(el("hyperlink", el("r", font, el("t", text=text)), anchor=_OUTLINE_MARK + key, history=1))
+        if i == len(rows) - 1:
+            p.append(el("r", el("fldChar", fldCharType="end")))
+        content.append(p)
+    return el("sdt", props, content)
+
+
+def _outline_matches(node, expected):
+    # Ignore namespace prefix spelling, compare all attributes, mixed
+    # content and descendants, including the ordering of the field runs.
+    return (node.tag == expected.tag and node.attrib == expected.attrib and
+            node.text == expected.text and len(node) == len(expected) and
+            all(a.tail == b.tail and _outline_matches(a, b) for a, b in zip(node, expected)))
+
+
+def _outline_level(node):
+    level = node.find(f"{W('pPr')}/{W('outlineLvl')}")
+    if level is not None:
+        raw = level.get(W("val"), "")
+        return int(raw) + 1 if re.fullmatch(r"[0-8]", raw) else 0
+
+
+def _outline_styles(pkg):
+    styles = {}
+    if pkg.has("word/styles.xml"):
+        for style in pkg.xml("word/styles.xml").findall(W("style")):
+            if style.get(W("type")) != "paragraph":
+                continue
+            level = _outline_level(style)
+            name = style.find(W("name"))
+            if level is None and name is not None:
+                m = re.fullmatch(r"(?:heading|t[ií]tulo)\s*([1-9])", name.get(W("val"), "").strip(), re.I)
+                level = int(m[1]) if m else 0
+            styles[style.get(W("styleId"), "")] = level or 0
+    return styles
+
+
+def _outline_headings(body, styles):
+    result = {}
+    for p in body.iterchildren(W("p")):
+        level = _outline_level(p)
+        if level is None:
+            level = styles.get(_w_style(p), 0)
+        if level or any(m.get(W("name"), "").lower().startswith(_OUTLINE_MARK.lower())
+                        for m in p.iter(W("bookmarkStart"))):
+            label = "".join(t.text or "" for t in p.iter(W("t"))).strip()
+            result[p] = (level, label)
+    return result
+
+
+def _outline_snapshot(pkg):
+    root = pkg.xml("word/document.xml")
+    tags = [t for t in root.iter(W("tag")) if t.get(W("val"), "").startswith(_OUTLINE_TAG)]
+    if not tags and not any(m.get(W("name"), "").lower().startswith(_OUTLINE_MARK.lower())
+                            for m in root.iter(W("bookmarkStart"))):
+        return None
+    body = root.find(W("body"))
+    if body is None:
+        return None
+    styles = _outline_styles(pkg)
+    return root, body, styles, tags, _outline_headings(body, styles)
+
+
+def _refresh_outline(snapshot):
+    if snapshot is None:
+        return 0
+    root, body, styles, tags, before = snapshot
+    after = _outline_headings(body, styles)
+    if before == after:
+        return 0
+
+    def require(condition):
+        if not condition:
+            raise EditError("no se puede actualizar el índice con seguridad. Mantén sus títulos y marcadores "
+                            "o cambia el índice desde Esquema en el editor de Word.")
+
+    require(list(before) == list(after))
+    require(len(tags) == 1 and len(body) > 0 and body[0].tag == W("sdt"))
+    raw = tags[0].get(W("val"))[len(_OUTLINE_TAG):]
+    require(re.fullmatch("[1-6]", raw))
+    depth = int(raw)
+    control = body[0]
+    alias = control.find(f"{W('sdtPr')}/{W('alias')}")
+    title = alias.get(W("val"), "") if alias is not None else ""
+    require(title and title.strip() == title and len(title.encode("utf-16-le")) <= 160
+            and not re.search(r"[\t\n\r]", title))
+    counts = {}
+    for marker in root.iter(W("bookmarkStart"), W("bookmarkEnd")):
+        key = marker.get(W("id"), "")
+        if re.fullmatch(r"[+]?[0-9]{1,16}", key):
+            n = int(key)
+            counts[n] = counts.get(n, 0) + 1
+    anchors = [m for m in root.iter(W("bookmarkStart"))
+               if m.get(W("name"), "").lower().startswith(_OUTLINE_MARK.lower())]
+    require(0 < len(anchors) <= 500)
+    rows, changes = [], {}
+    for p, (level, text) in before.items():
+        new_level, updated = after[p]
+        require(new_level == level)
+        if level > depth or not text and not updated:
+            continue
+        require(level and text and updated)
+        for label in (text, updated):
+            require(len(label.encode("utf-16-le")) <= 1000 and not re.search(r"[\r\n\t]", label))
+        offset = int(bool(len(p)) and p[0].tag == W("pPr"))
+        require(len(p) > offset + 2)
+        start, end = p[offset], p[-1]
+        key = start.get(W("id"), "")
+        require(re.fullmatch(r"[1-9]\d{0,8}", key) and counts.get(int(key)) == 2)
+        require(start.tag == W("bookmarkStart") and not len(start) and not start.text and
+                start.attrib == {W("id"): key, W("name"): _OUTLINE_MARK + key})
+        require(end.tag == W("bookmarkEnd") and not len(end) and not end.text and end.attrib == {W("id"): key})
+        require(not any(e.tag in _OUTLINE_UNSAFE for e in p.iter()))
+        if text != updated:
+            changes[len(rows)] = updated
+        rows.append((key, level, text))
+    require(len(rows) == len(anchors) and _outline_matches(control, _outline_markup(title, depth, rows)))
+    labels = [link.find(f"{W('r')}/{W('t')}") for link in control.iter(W("hyperlink"))]
+    for i, value in changes.items():
+        labels[i].text = value
+    return len(changes)
+
+
+_OUTLINE_UNSAFE = {W(t) for t in ("ins", "del", "delText", "moveFrom", "moveTo", "sdt", "br", "cr",
+                                  "fldChar", "instrText", "fldSimple", "vanish", "webHidden", "specVanish")}
 
 
 def _w_run_fmt(r: etree._Element) -> Dict[str, Any]:
@@ -606,6 +811,7 @@ def docx_inspect(pkg: OfficePackage, *, query: Optional[str] = None, start: int 
         if mar is not None:
             page["margins_mm"] = {k: twips_to_mm(mar.get(W(k), 0)) for k in ("top", "bottom", "left", "right")}
     paras = docx_paragraphs(pkg)
+    read_only = _w_read_only(paras)
     tables = list(doc.iter(W("tbl")))
     tbl_index = {id(t): n for n, t in enumerate(tables)}
     items = []
@@ -627,7 +833,9 @@ def docx_inspect(pkg: OfficePackage, *, query: Optional[str] = None, start: int 
             rows = [x for x in tbl if x.tag == W("tr")]
             cells = [x for x in tr if x.tag == W("tc")]
             item["table"] = {"t": tbl_index.get(id(tbl)), "row": rows.index(tr), "col": cells.index(tc)}
-        if any(s.kind == "fld" for s in docx_segments(p)):
+        if p in read_only:
+            item["read_only"] = True
+        if p in read_only or any(s.kind == "fld" for s in docx_segments(p)):
             item["has_field"] = True
         if detail or q_low:
             item["runs"] = _w_para_fmt_runs(p)
@@ -641,9 +849,7 @@ def docx_inspect(pkg: OfficePackage, *, query: Optional[str] = None, start: int 
                   "images": sum(1 for n in pkg.names if n.startswith("word/media/")),
                   "words": sum(len(docx_para_text(p).split()) for p in paras)},
         "paragraphs": items,
-        "tables": [{"t": n, "rows": len([x for x in t if x.tag == W("tr")]),
-                    "cols": max((len([c for c in tr if c.tag == W("tc")]) for tr in t if tr.tag == W("tr")), default=0)}
-                   for n, t in enumerate(tables)][:50],
+        "tables": [_table_info(pkg, n, table) for n, table in enumerate(tables[:50])],
     }
     if scope == "all":
         extra = {}
@@ -855,59 +1061,419 @@ def _spans(segs: List[Seg]) -> List[Tuple[int, int]]:
 
 
 def _find_all(text: str, needle: str, ignore_case: bool) -> List[int]:
-    if not needle:
-        raise EditError("«find» no puede estar vacío")
-    hay, ndl = (text.lower(), needle.lower()) if ignore_case else (text, needle)
-    out, i = [], hay.find(ndl)
+    if not isinstance(needle, str) or not needle:
+        raise EditError("«find» debe ser un texto que no esté vacío")
+    if type(ignore_case) is not bool:
+        raise EditError("«ignore_case» debe ser true o false")
+    # Lowercasing the whole paragraph shifts offsets after e.g. İ. Match a
+    # literal directly against the original run text, with no normalization.
+    if ignore_case:
+        return [m.start() for m in re.finditer(re.escape(needle), text, re.IGNORECASE)]
+    out, i = [], text.find(needle)
     while i >= 0:
         out.append(i)
-        i = hay.find(ndl, i + len(ndl))
+        i = text.find(needle, i + len(needle))
     return out
+
+
+def _select_matches(op, hits, ambiguous):
+    want_all = op.get("all", False)
+    occurrence = op.get("occurrence")
+    if type(want_all) is not bool:
+        raise EditError("«all» debe ser true o false")
+    if want_all:
+        if occurrence is not None:
+            raise EditError("elige «occurrence» o «all», no se pueden combinar")
+        return hits
+    if occurrence is None:
+        if len(hits) > 1:
+            raise EditError(ambiguous)
+        return hits
+    if type(occurrence) is not int or not 1 <= occurrence <= len(hits):
+        raise EditError(f"occurrence={occurrence} fuera de rango. Usa un entero entre 1 y {len(hits)}")
+    return [hits[occurrence - 1]]
 
 
 def _para_at(pkg: OfficePackage, idx: Any, part: str = "word/document.xml") -> etree._Element:
     paras = docx_paragraphs(pkg, part)
-    try:
-        i = int(idx)
-    except (TypeError, ValueError):
-        raise EditError(f"«paragraph» debe ser un número de párrafo (recibí {idx!r})")
-    if not 0 <= i < len(paras):
-        raise EditError(f"el párrafo {i} no existe (el documento tiene {len(paras)}, índices 0–{len(paras) - 1})")
+    i = _word_index({"paragraph": idx}, "paragraph", len(paras))
+    _w_require_writable(paras, [paras[i]])
     return paras[i]
+
+
+_W_STRUCTURE_OPS = {"insert_row", "insert_column", "delete_row", "delete_column"}
+_W_TABLE_MAX = 12000
+_W_GRID_UNSAFE = {W(name) for name in (
+    "gridBefore", "gridAfter", "gridSpan", "hMerge", "vMerge", "sectPr", "numPr", "ins", "del",
+    "cellIns", "cellDel", "cellMerge", "moveFrom", "moveTo", "cnfStyle", "vanish", "webHidden", "specVanish",
+)}
+
+
+def _plain_cell_paragraphs(cell):
+    ps = cell.findall(W("p"))
+    if not ps or any(el.tag not in (W("tcPr"), W("p")) for el in cell):
+        raise EditError("se requiere una celda de texto sin objetos incrustados")
+    for p in ps:
+        if any(el.tag not in (W("pPr"), W("r")) for el in p):
+            raise EditError("la celda incluye controles, enlaces, marcas o campos que deben conservarse")
+        for run in p.findall(W("r")):
+            if any(el.tag not in (W("rPr"), W("t"), W("tab"), W("br"), W("cr"), W("noBreakHyphen"))
+                   for el in run):
+                raise EditError("una celda contiene imágenes, referencias o contenido complejo")
+    return ps
+
+
+def _write_word_paragraph(p, text):
+    if text and not docx_segments(p):
+        if (any(e.tag not in (W("pPr"), W("r")) for e in p)
+                or any(e.tag != W("rPr") for r in p.findall(W("r")) for e in r)):
+            raise EditError("el párrafo vacío contiene objetos o campos")
+        run = p.find(W("r"))
+        if run is None:
+            run = etree.SubElement(p, W("r"))
+        t = etree.SubElement(run, W("t"))
+        t.text = text
+        _preserve_space(t, text, True)
+        return {"changed": True}
+    return apply_text_diff(lambda: docx_segments(p), text, is_word=True)
+
+
+def _replace_cell(pkg, part, cell, value, track, author, date):
+    # A tracked cell correction stays inside the existing paragraph. Structural
+    # changes need their own revision markup and cannot be passed off as tracked.
+    staged = copy.deepcopy(cell)
+    ps = _plain_cell_paragraphs(staged)
+    if any(el.tag in _W_GRID_UNSAFE or el.tag.endswith("Change") for el in staged.iter() if isinstance(el.tag, str)):
+        raise EditError("no se admite esta celda combinada, oculta o con revisiones")
+    if track:
+        if len(ps) != 1 or any(c in value + _cell_value(cell) for c in ("\n", "\t")):
+            raise EditError("con control de cambios edita una celda simple de un párrafo")
+        _w_tracked_replace(ps[0], pkg.xml(part), 0, len(_cell_value(cell)), value, author, date)
+    else:
+        if "\t" in value:
+            raise EditError("para tabulaciones conserva el párrafo o inserta una fila completa")
+        lines = value.split("\n")
+        if len(lines) > 501:
+            raise EditError("demasiados párrafos en una celda")
+        for i, text in enumerate(lines):
+            if i < len(ps):
+                _write_word_paragraph(ps[i], text)
+            else:
+                p = etree.SubElement(staged, W("p"))
+                props = ps[-1].find(W("pPr"))
+                if props is not None:
+                    p.append(copy.deepcopy(props))
+                _write_word_paragraph(p, text)
+        for p in ps[len(lines):]:
+            staged.remove(p)
+    if _cell_value(staged) != value:
+        raise EditError("no pude confirmar el texto de la celda")
+    cell.getparent().replace(cell, staged)
+    pkg.touch(part)
+
+
+def _plain_grid(pkg: OfficePackage, table):
+    """Validate the entire table before changing any row, column or width."""
+    if table.getparent().tag != W("body") or any(el.tag not in (W("tblPr"), W("tblGrid"), W("tr")) for el in table):
+        raise EditError("la tabla debe estar directamente en el cuerpo de Word, sin tablas anidadas ni controles")
+    if pkg.has("word/settings.xml"):
+        settings = pkg.xml("word/settings.xml")
+        protection = settings.find(W("documentProtection"))
+        track = settings.find(W("trackRevisions"))
+        off = ("false", "off", "0")
+        if ((protection is not None and protection.get(W("enforcement"), "1") not in off)
+                or (track is not None and track.get(W("val"), "1") not in off)):
+            raise EditError("la estructura de una tabla con protección o control de cambios no se puede alterar")
+    grid = table.find(W("tblGrid"))
+    rows = table.findall(W("tr"))
+    if (grid is None or not 1 <= len(grid) <= 63 or not 1 <= len(rows) <= 2000 or len(grid) * len(rows) > _W_TABLE_MAX
+            or any(col.tag != W("gridCol") for col in grid)):
+        raise EditError("la tabla necesita una cuadrícula rectangular de hasta 63 columnas, 2000 filas y 12000 celdas")
+    widths = []
+    for col in grid:
+        value = col.get(W("w"), "")
+        if not re.fullmatch(r"\d{1,6}", value) or int(value) <= 0:
+            raise EditError("se necesitan anchos de columna explícitos")
+        widths.append(int(value))
+    for el in table.iter():
+        if not isinstance(el.tag, str) or el.tag in _W_GRID_UNSAFE or el.tag.endswith("Change"):
+            raise EditError("no se admiten celdas combinadas, listas, texto oculto ni revisiones en la tabla")
+    for row in rows:
+        cells = row.findall(W("tc"))
+        if len(cells) != len(grid) or any(e.tag not in (W("trPr"), W("tc")) for e in row):
+            raise EditError("no todas las filas comparten la misma cuadrícula simple")
+        for cell, width in zip(cells, widths):
+            tcw = cell.find(f"{W('tcPr')}/{W('tcW')}")
+            if tcw is None or tcw.get(W("type")) != "dxa" or tcw.get(W("w")) != str(width):
+                raise EditError("el ancho de cada celda debe coincidir con su columna")
+            _plain_cell_paragraphs(cell)
+    return grid, rows, widths
+
+
+def _table_info(pkg, index, table):
+    rows = table.findall(W("tr"))
+    info = {"t": index, "rows": len(rows), "cols": max((len(tr.findall(W("tc"))) for tr in rows), default=0)}
+    try:
+        _plain_grid(pkg, table)
+        info["structural_editable"] = True
+    except EditError as exc:
+        info.update(structural_editable=False, reason=str(exc))
+    return info
+
+
+def _cell_value(cell):
+    return "\n".join(docx_para_text(p) for p in cell.findall(W("p")))
+
+
+def _word_index(op, key, limit):
+    n = op.get(key)
+    if type(n) is not int or not 0 <= n < limit:
+        raise EditError(f"«{key}» debe ser un entero entre 0 y {limit - 1} según inspect_document")
+    return n
+
+
+def _copy_cell(source, value):
+    # Inherit formatting without duplicating the source's text, anchors or
+    # paragraph IDs. Tabs and line breaks remain literal Word content.
+    cell = etree.Element(W("tc"))
+    cell.append(copy.deepcopy(source.find(W("tcPr"))))
+    p0 = source.find(W("p"))
+    para_style = p0.find(W("pPr"))
+    run_style = p0.find(f"{W('r')}/{W('rPr')}")
+    for line in value.split("\n"):
+        p = etree.SubElement(cell, W("p"))
+        if para_style is not None:
+            p.append(copy.deepcopy(para_style))
+        r = etree.SubElement(p, W("r"))
+        if run_style is not None:
+            r.append(copy.deepcopy(run_style))
+        for i, fragment in enumerate(line.split("\t")):
+            if i:
+                etree.SubElement(r, W("tab"))
+            t = etree.SubElement(r, W("t"))
+            t.text = fragment
+            _preserve_space(t, fragment, True)
+    return cell
+
+
+def _table_values(values, count):
+    if not isinstance(values, list) or len(values) != count:
+        raise EditError(f"indica exactamente {count} textos en orden, uno por celda")
+    result = [_office_plain(value, "Cada celda", 4096) for value in values]
+    if sum(len(s) for s in result) > 24000 or sum(s.count("\n") + s.count("\t") for s in result) > 500:
+        raise EditError("la fila o columna contiene demasiado texto o demasiados saltos")
+    return result
+
+
+def _inspect_word_table(pkg, options):
+    tables = list(pkg.xml("word/document.xml").iter(W("tbl")))
+    n = _word_index(options, "table", len(tables))
+    table = tables[n]
+    info = _table_info(pkg, n, table)
+    out = {"format": "docx", "table": info}
+    if "row" not in options and "col" not in options:
+        return out
+    if not info["structural_editable"]:
+        raise EditError(info["reason"])
+    rows = table.findall(W("tr"))
+    if "row" in options:
+        out["row"] = _word_index(options, "row", info["rows"])
+        rows = [rows[out["row"]]]
+    if "col" in options:
+        out["col"] = _word_index(options, "col", info["cols"])
+        values = [_cell_value(row.findall(W("tc"))[out["col"]]) for row in rows]
+    else:
+        values = [_cell_value(cell) for cell in rows[0].findall(W("tc"))]
+    out["values"] = _table_values(values, len(values))
+    if len(json.dumps(out, ensure_ascii=False).encode("utf-8")) > 28000:
+        raise EditError("la selección de tabla es demasiado grande, indica fila y columna")
+    return out
+
+
+def _word_table_checks(pkg, expected):
+    if not pkg or not isinstance(expected, list) or not 1 <= len(expected) <= 25:
+        return [{"check": "se requieren de 1 a 25 tablas de un DOCX", "ok": False}]
+    tables = list(pkg.xml("word/document.xml").iter(W("tbl")))
+    seen, results = set(), []
+    for spec in expected:
+        ok, label = False, "dimensiones y contenido de tabla"
+        try:
+            if not isinstance(spec, dict) or set(spec) - {"table", "rows", "cols", "cells"} or len(spec) < 2:
+                raise EditError("especificación no admitida")
+            n = _word_index(spec, "table", len(tables))
+            if n in seen:
+                raise EditError("tabla repetida")
+            seen.add(n)
+            label = f"dimensiones o celdas de la tabla {n}"
+            grid, rows, _ = _plain_grid(pkg, tables[n])
+            for key, actual in (("rows", len(rows)), ("cols", len(grid))):
+                if key in spec and (type(spec[key]) is not int or spec[key] != actual):
+                    raise EditError("dimensiones distintas")
+            cells = spec.get("cells", [])
+            if "cells" in spec and (not isinstance(cells, list) or not 1 <= len(cells) <= 100):
+                raise EditError("selección de celdas no válida")
+            addresses = set()
+            for cell in cells:
+                if not isinstance(cell, dict) or set(cell) != {"row", "col", "text"}:
+                    raise EditError("dirección incompleta")
+                r = _word_index(cell, "row", len(rows))
+                c = _word_index(cell, "col", len(grid))
+                if (r, c) in addresses:
+                    raise EditError("celda repetida")
+                addresses.add((r, c))
+                value = _office_plain(cell["text"], "«text»", 24000)
+                if _cell_value(rows[r].findall(W("tc"))[c]) != value:
+                    raise EditError("valor inesperado")
+            ok = True
+        except EditError as exc:
+            label += " (" + str(exc) + ")"
+        results.append({"check": label, "ok": ok})
+    return results
+
+
+def _edit_grid_rows(table, rows, width, index, insert, values):
+    header = f"{W('trPr')}/{W('tblHeader')}"
+    if index < len(rows) and rows[index].find(header) is not None:
+        raise EditError("conserva las filas de encabezado que se repiten en cada página")
+    if not insert:
+        row = rows[index]
+        if len(rows) <= 1:
+            raise EditError("no se puede borrar la única fila")
+        if [_cell_value(c) for c in row.findall(W("tc"))] != values:
+            raise EditError("la fila no coincide con «expected», vuelve a inspeccionar la tabla")
+        table.remove(row)
+        return
+    if len(rows) >= 2000 or (len(rows) + 1) * width > _W_TABLE_MAX:
+        raise EditError("la nueva fila excede el límite de la tabla")
+    source = rows[min(index, len(rows) - 1)]
+    new = etree.Element(W("tr"))
+    props = source.find(W("trPr"))
+    if props is not None:
+        style = copy.deepcopy(props)
+        remove_children(style, {W("tblHeader")})
+        new.append(style)
+    for cell, text in zip(source.findall(W("tc")), values):
+        new.append(_copy_cell(cell, text))
+    if index == len(rows):
+        table.append(new)
+    else:
+        rows[index].addprevious(new)
+
+
+def _edit_grid_columns(grid, rows, widths, index, insert, values):
+    # Preserve total width and the untouched columns. Insertion shares
+    # its neighbor's space. Deletion gives that space back.
+    if insert:
+        if len(grid) >= 63 or (len(grid) + 1) * len(rows) > _W_TABLE_MAX:
+            raise EditError("la nueva columna excede el límite de la tabla")
+        donor = max(0, index - 1)
+        allocated = widths[donor] // 2
+        if allocated < 240:
+            raise EditError("la columna contigua es demasiado estrecha para dividir su ancho")
+        kept = widths[donor] - allocated
+    else:
+        if len(grid) <= 1:
+            raise EditError("no se puede borrar la única columna")
+        if [_cell_value(row.findall(W("tc"))[index]) for row in rows] != values:
+            raise EditError("la columna no coincide con «expected», vuelve a inspeccionar la tabla")
+        donor = index - 1 if index else 1
+        kept = widths[donor] + widths[index]
+    grid[donor].set(W("w"), str(kept))
+    if insert:
+        col = etree.Element(W("gridCol"))
+        col.set(W("w"), str(allocated))
+        grid.insert(index, col)
+    else:
+        grid.remove(grid[index])
+    width_path = f"{W('tcPr')}/{W('tcW')}"
+    for row, value in zip(rows, values):
+        cells = row.findall(W("tc"))
+        cells[donor].find(width_path).set(W("w"), str(kept))
+        if not insert:
+            row.remove(cells[index])
+            continue
+        cell = _copy_cell(cells[donor], value)
+        cell.find(width_path).set(W("w"), str(allocated))
+        if index == len(cells):
+            row.append(cell)
+        else:
+            cells[index].addprevious(cell)
+
+
+def _docx_table_edit(pkg, op, part, track):
+    if part != "word/document.xml" or track:
+        raise EditError("la edición estructural requiere una tabla del cuerpo sin control de cambios")
+    kind = op["op"]
+    tables = list(pkg.xml(part).iter(W("tbl")))
+    n = _word_index(op, "table", len(tables))
+    table = tables[n]
+    _w_require_writable(docx_paragraphs(pkg, part), table.iter(W("p")))
+    grid, rows, widths = _plain_grid(pkg, table)
+    insert, by_row = kind.startswith("insert"), kind.endswith("_row")
+    key = "row" if by_row else "col"
+    index = _word_index(op, key, (len(rows) if by_row else len(grid)) + int(insert))
+    values = _table_values(op.get("values" if insert else "expected"), len(grid) if by_row else len(rows))
+    # Work on a detached copy. Invalid structural content cannot contaminate
+    # another successful operation, even for a caller using partial=True.
+    staged = copy.deepcopy(table)
+    new_grid = staged.find(W("tblGrid"))
+    new_rows = staged.findall(W("tr"))
+    if by_row:
+        _edit_grid_rows(staged, new_rows, len(grid), index, insert, values)
+    else:
+        _edit_grid_columns(new_grid, new_rows, widths, index, insert, values)
+    matrix = [[_cell_value(c) for c in r.findall(W("tc"))] for r in rows]
+    if by_row:
+        if insert:
+            matrix.insert(index, values)
+        else:
+            matrix.pop(index)
+    else:
+        for r, text in zip(matrix, values):
+            if insert:
+                r.insert(index, text)
+            else:
+                r.pop(index)
+    actual = [[_cell_value(c) for c in r.findall(W("tc"))] for r in staged.findall(W("tr"))]
+    if actual != matrix or sum(int(col.get(W("w"))) for col in new_grid) != sum(widths):
+        raise EditError("no pude confirmar el texto o el ancho de la tabla editada")
+    table.getparent().replace(table, staged)
+    pkg.touch(part)
+    return {"op": kind, "table": n, key: index, "rows": len(matrix), "cols": len(new_grid)}
 
 
 def docx_apply(pkg: OfficePackage, op: Dict[str, Any], *, track: bool, author: str, date: str) -> Dict[str, Any]:
     kind = op.get("op")
     part = op.get("part", "word/document.xml")
+    editable_parts = set(docx_text_parts(pkg, "all")) if "part" in op or "scope" in op else {part}
+    if not isinstance(part, str) or part not in editable_parts:
+        raise EditError("«part» debe identificar el cuerpo, un encabezado, un pie o una parte de notas")
     if kind == "replace_text":
         find, repl = op.get("find"), op.get("replace", "")
         if find is None:
             raise EditError("replace_text necesita «find»")
-        ignore_case = bool(op.get("ignore_case", False))
-        occurrence = op.get("occurrence")
-        want_all = bool(op.get("all", False))
-        parts = [part] if "part" in op else docx_text_parts(pkg, op.get("scope", "body"))
+        ignore_case = op.get("ignore_case", False)
+        scope = op.get("scope", "body")
+        if scope == "all" and ("paragraph" in op or "part" in op):
+            raise EditError("«paragraph» se cuenta dentro de una sola parte. Elige «part» o quita scope=all")
+        parts = [part] if "part" in op else docx_text_parts(pkg, scope)
         candidates = []  # (part, paragraph_index, p, pos)
         for pt in parts:
+            if pt not in editable_parts:
+                raise EditError("la parte no admite edición de texto")
             paras = docx_paragraphs(pkg, pt)
-            idxs = [int(op["paragraph"])] if "paragraph" in op and pt == "word/document.xml" else range(len(paras))
+            idxs = [_word_index(op, "paragraph", len(paras))] if "paragraph" in op else range(len(paras))
             for i in idxs:
-                if not 0 <= i < len(paras):
-                    raise EditError(f"el párrafo {i} no existe")
                 for pos in _find_all(docx_para_text(paras[i]), find, ignore_case):
                     candidates.append((pt, i, paras[i], pos))
         if not candidates:
             where = f" en el párrafo {op['paragraph']}" if "paragraph" in op else ""
             raise EditError(f"no encontré «{find}»{where}. Usa inspect con query para ubicar el texto exacto")
-        if not want_all:
-            if occurrence is None and len(candidates) > 1:
-                locs = ", ".join(f"párrafo {c[1]}" for c in candidates[:8])
-                raise EditError(f"«{find}» aparece {len(candidates)} veces ({locs}). "
-                                "Indica «paragraph», «occurrence» (1 = la primera) o «all»: true")
-            n = int(occurrence or 1)
-            if not 1 <= n <= len(candidates):
-                raise EditError(f"occurrence={n} fuera de rango (hay {len(candidates)} coincidencias)")
-            candidates = [candidates[n - 1]]
+        locs = ", ".join(f"párrafo {c[1]}" for c in candidates[:8])
+        candidates = _select_matches(op, candidates, f"«{find}» aparece {len(candidates)} veces ({locs}). "
+                                     "Indica «paragraph», «occurrence» (1 = la primera) o «all»: true")
+        for pt in {candidate[0] for candidate in candidates}:
+            _w_require_writable(docx_paragraphs(pkg, pt), (p for path, _, p, _ in candidates if path == pt))
         where = []
         # de atrás hacia adelante dentro de cada párrafo para no desplazar offsets
         for pt, i, p, pos in sorted(candidates, key=lambda c: (c[0], c[1], -c[3])):
@@ -928,7 +1494,7 @@ def docx_apply(pkg: OfficePackage, op: Dict[str, Any], *, track: bool, author: s
         if track:
             res = _w_tracked_replace(p, pkg.xml(part), 0, len(before), text, author, date)
         else:
-            res = apply_text_diff(lambda: docx_segments(p), text, is_word=True)
+            res = _write_word_paragraph(p, text)
         if res.get("changed"):
             pkg.touch(part)
         return {"op": kind, "paragraph": int(op["paragraph"]), "before": before[:200], "after": docx_para_text(p)[:200]}
@@ -995,14 +1561,15 @@ def docx_apply(pkg: OfficePackage, op: Dict[str, Any], *, track: bool, author: s
     if kind == "set_format":
         p = _para_at(pkg, op.get("paragraph"), part)
         text = docx_para_text(p)
-        if op.get("find"):
-            hits = _find_all(text, op["find"], bool(op.get("ignore_case", False)))
+        if "find" in op:
+            hits = _find_all(text, op["find"], op.get("ignore_case", False))
             if not hits:
                 raise EditError(f"no encontré «{op['find']}» en el párrafo {op['paragraph']}")
-            n = int(op.get("occurrence", 1))
-            if len(hits) > 1 and "occurrence" not in op and not op.get("all"):
-                raise EditError(f"«{op['find']}» aparece {len(hits)} veces en el párrafo; indica «occurrence» o «all»")
-            ranges = [(h, h + len(op["find"])) for h in (hits if op.get("all") else [hits[n - 1]])]
+            chosen = _select_matches(op, hits, f"«{op['find']}» aparece {len(hits)} veces en el párrafo. "
+                                     "Indica «occurrence» o «all»")
+            ranges = [(h, h + len(op["find"])) for h in chosen]
+        elif "occurrence" in op:
+            raise EditError("«occurrence» requiere «find»")
         else:
             ranges = [(0, len(text))]
         fmt = {k: op[k] for k in ("bold", "italic", "underline", "size_pt", "color", "font", "highlight") if k in op}
@@ -1058,36 +1625,38 @@ def docx_apply(pkg: OfficePackage, op: Dict[str, Any], *, track: bool, author: s
         pkg.touch(part)
         return {"op": kind, "paragraph": int(op["paragraph"]), "applied": applied}
 
+    if kind in _W_STRUCTURE_OPS:
+        return _docx_table_edit(pkg, op, part, track)
+
     if kind == "set_cell_text":
         doc = pkg.xml(part)
         tables = list(doc.iter(W("tbl")))
-        t, row, col = int(op.get("table", -1)), int(op.get("row", -1)), int(op.get("col", -1))
-        if not 0 <= t < len(tables):
-            raise EditError(f"la tabla {t} no existe (hay {len(tables)})")
-        rows = [x for x in tables[t] if x.tag == W("tr")]
-        if not 0 <= row < len(rows):
-            raise EditError(f"la fila {row} no existe en la tabla {t} (hay {len(rows)})")
-        cells = [x for x in rows[row] if x.tag == W("tc")]
-        if not 0 <= col < len(cells):
-            raise EditError(f"la columna {col} no existe en la fila {row} (hay {len(cells)})")
-        ps = [x for x in cells[col] if x.tag == W("p")]
-        before = "\n".join(docx_para_text(x) for x in ps)
-        res = apply_text_diff(lambda: docx_segments(ps[0]), str(op.get("text", "")), is_word=True)
-        for extra in ps[1:]:
-            if docx_para_text(extra):
-                replace_range_inplace(docx_segments(extra), 0, len(docx_para_text(extra)), "", is_word=True)
-        if res.get("changed") or len(ps) > 1:
-            pkg.touch(part)
-        return {"op": kind, "table": t, "row": row, "col": col, "before": before[:200], "after": str(op.get("text", ""))[:200]}
+        t = _word_index(op, "table", len(tables))
+        rows = tables[t].findall(W("tr"))
+        row = _word_index(op, "row", len(rows))
+        cells = rows[row].findall(W("tc"))
+        col = _word_index(op, "col", len(cells))
+        cell = cells[col]
+        _w_require_writable(docx_paragraphs(pkg, part), cell.iter(W("p")))
+        before = _cell_value(cell)
+        if "expected_text" in op and op["expected_text"] != before:
+            raise EditError("la celda cambió, vuelve a inspeccionar la tabla")
+        value = op.get("text")
+        if type(value) in (int, float) and math.isfinite(value):
+            value = str(value)
+        text = _office_plain(value, "«text»", 24000)
+        if before != text:
+            _replace_cell(pkg, part, cell, text, track, author, date)
+        return {"op": kind, "table": t, "row": row, "col": col, "before": before[:200], "after": text[:200]}
 
     raise EditError(f"operación desconocida para docx: «{kind}». Usa replace_text, set_paragraph_text, "
-                    "insert_paragraph_after, delete_paragraph, set_format, set_paragraph_format o set_cell_text")
+                    "insert_paragraph_after, delete_paragraph, set_format, set_paragraph_format, set_cell_text, insert_row, delete_row, insert_column o delete_column")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # EXCEL (.xlsx)
 # ─────────────────────────────────────────────────────────────────────────────
-_REF_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d+)$")
+_REF_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6})$")
 _BUILTIN_NUMFMT = {0: "General", 1: "0", 2: "0.00", 3: "#,##0", 4: "#,##0.00", 9: "0%", 10: "0.00%",
                    11: "0.00E+00", 12: "# ?/?", 13: "# ??/??", 14: "mm-dd-yy", 15: "d-mmm-yy", 16: "d-mmm",
                    17: "mmm-yy", 18: "h:mm AM/PM", 19: "h:mm:ss AM/PM", 20: "h:mm", 21: "h:mm:ss",
@@ -1113,8 +1682,10 @@ def idx_to_col(n: int) -> str:
 def parse_ref(ref: str) -> Tuple[str, int, int]:
     m = _REF_RE.match(str(ref).strip())
     if not m:
-        raise EditError(f"referencia de celda inválida «{ref}» (usa p. ej. C5)")
+        raise EditError(f"referencia de celda inválida «{str(ref)[:64]}» (usa p. ej. C5)")
     col, row = m.group(1).upper(), int(m.group(2))
+    if col_to_idx(col) > 16384 or row > 1048576:
+        raise EditError(f"referencia fuera de A1:XFD1048576 «{col}{row}»")
     return f"{col}{row}", col_to_idx(col), row
 
 
@@ -1142,10 +1713,12 @@ def xl_sheets(pkg: OfficePackage) -> List[Dict[str, str]]:
 
 def _xl_sheet_part(pkg: OfficePackage, sheet: Any) -> str:
     sheets = xl_sheets(pkg)
-    if sheet is None:
+    if sheets and sheet is None:
         return sheets[0]["part"]
-    for i, s in enumerate(sheets):
-        if s["name"] == sheet or str(i + 1) == str(sheet):
+    if type(sheet) is int and 1 <= sheet <= len(sheets):
+        return sheets[sheet - 1]["part"]
+    for s in sheets:
+        if s["name"] == sheet:
             return s["part"]
     names = ", ".join(s["name"] for s in sheets)
     raise EditError(f"la hoja «{sheet}» no existe (hojas: {names})")
@@ -1170,7 +1743,7 @@ def _xl_cell_value(c: etree._Element, sst: List[str]) -> Tuple[Any, Optional[str
     raw = v.text if v is not None else None
     if t == "s" and raw is not None:
         idx = int(raw)
-        return (sst[idx] if idx < len(sst) else None), formula, "s"
+        return (sst[idx] if 0 <= idx < len(sst) else None), formula, "s"
     if t == "inlineStr":
         return "".join(x.text or "" for x in c.iter(S("t"))), formula, "s"
     if t == "b":
@@ -1424,9 +1997,9 @@ def _xl_protected_ranges(root: etree._Element) -> List[Tuple[str, str, str, int,
         add("merge", merge.get("ref", ""))
     for cell in root.findall(f"{S('sheetData')}/{S('row')}/{S('c')}"):
         formula = cell.find(S("f"))
-        if formula is not None and formula.get("t") == "array":
+        if formula is not None and formula.get("t") in ("array", "shared", "dataTable"):
             anchor = cell.get("r", "")
-            add("array", formula.get("ref") or anchor, anchor)
+            add(formula.get("t"), formula.get("ref") or anchor, anchor)
     return ranges
 
 
@@ -1441,7 +2014,9 @@ def _xl_guard_value_edit(pkg: OfficePackage, part: str, root: etree._Element,
     for kind, area, anchor, c1, r1, c2, r2 in index[part]:
         if not (c1 <= col <= c2 and r1 <= row <= r2):
             continue
-        if kind == "merge" and ref == anchor:
+        if kind == "shared" or (kind == "merge" and ref == anchor):
+            # A direct edit may detach a single shared follower. The master
+            # stays guarded in _xl_edit_values. Bulk edits refuse the group.
             continue
         sheet = next(s["name"] for s in xl_sheets(pkg) if s["part"] == part)
         if kind == "merge":
@@ -1452,77 +2027,415 @@ def _xl_guard_value_edit(pkg: OfficePackage, part: str, root: etree._Element,
     return ref
 
 
-def xlsx_apply(pkg: OfficePackage, op: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
-    kind = op.get("op")
-    part = _xl_sheet_part(pkg, op.get("sheet"))
-    root = pkg.xml(part)
-    sst = _xl_shared_strings(pkg)
-    if kind == "set_cell":
-        if "value" not in op and "formula" not in op:
-            raise EditError("set_cell necesita «value» o «formula»")
-        ref = _xl_guard_value_edit(pkg, part, root, op.get("ref", ""), state)
-        cell = _xl_get_cell(root, ref, create=True)
-        before = _xl_cell_value(cell, sst)
-        f_old = cell.find(S("f"))
-        if f_old is not None and f_old.get("t") == "shared" and f_old.get("ref"):
-            raise EditError(f"{cell.get('r')} es la celda maestra de una fórmula compartida ({f_old.get('ref')}); "
-                            "cambiarla rompería las demás. Edita las celdas dependientes por separado")
-        if f_old is not None and f_old.get("t") == "array":
-            raise EditError(f"{cell.get('r')} es parte de una fórmula matricial; no se edita celda por celda")
-        had_formula = f_old is not None
-        for ch in list(cell):
-            if ch.tag in (S("f"), S("v"), S("is")):
-                cell.remove(ch)
-        cell.attrib.pop("t", None)
-        if "formula" in op and op["formula"] is not None:
-            f = etree.SubElement(cell, S("f"))
-            f.text = str(op["formula"]).lstrip("=")
-            state["formulas_touched"] = True
+def _xl_rules():
+    try:
+        import sira_sheet
+    except ImportError as exc:
+        raise EditError("no está disponible el módulo de operaciones de Excel") from exc
+    return sira_sheet
+
+
+def _xl_rectangle(area):
+    try:
+        return _xl_rules().rectangle(area)
+    except ValueError as exc:
+        raise EditError(str(exc)) from exc
+
+
+def _xl_inputs(op, sheet, names):
+    rules = _xl_rules()
+    kind = op["op"]
+    single = kind == "set_cell"
+    if single:
+        if ("value" in op) == ("formula" in op):
+            raise EditError("set_cell necesita exactamente «value» o «formula»")
+        area = parse_ref(op.get("ref"))[0]
+    else:
+        if not op.get("sheet"):
+            raise EditError(f"{kind} requiere la hoja de destino")
+        area = op.get("range")
+        allowed = {"op", "sheet", "range", "expected", "values" if kind == "set_range" else "formula"}
+        if not set(op) <= allowed:
+            raise EditError(f"parámetros desconocidos para {kind}")
+    bounds = _xl_rectangle(area)
+    x, y, x2, y2 = bounds
+    width, height = x2 - x + 1, y2 - y + 1
+    formula = kind == "fill_formula" or (single and "formula" in op)
+    try:
+        expected = None
+        if "expected" in op:
+            expected = [[op["expected"]]] if single else rules.matrix(op, "expected", width, height)
+        if formula:
+            grid = rules.formulas(op.get("formula"), bounds, sheet, names)
         else:
-            val = op["value"]
-            if isinstance(val, bool):
-                cell.set("t", "b")
-                etree.SubElement(cell, S("v")).text = "1" if val else "0"
-            elif isinstance(val, (int, float)):
-                etree.SubElement(cell, S("v")).text = repr(val) if isinstance(val, float) else str(val)
-            elif val is None or val == "":
-                pass
+            grid = [[op["value"]]] if single else rules.matrix(op, "values", width, height)
+            size = 0
+            for row in grid:
+                for value in row:
+                    rules.checked_scalar(value)
+                    if isinstance(value, str):
+                        size += len(value.encode("utf-8"))
+                        if size > 2_000_000:
+                            raise ValueError("divide el contenido en bloques más pequeños")
+    except ValueError as exc:
+        raise EditError(str(exc)) from exc
+    return bounds, grid, formula, expected
+
+
+def _xl_check_regions(pkg, part, root, state, bounds, single):
+    left, top, right, bottom = bounds
+    if single:
+        _xl_guard_value_edit(pkg, part, root, f"{idx_to_col(left)}{top}", state)
+    else:
+        index = state.setdefault("protected_ranges", {})
+        if part not in index:
+            index[part] = _xl_protected_ranges(root)
+        for kind, area, anchor, c1, r1, c2, r2 in index[part]:
+            if left <= c2 and c1 <= right and top <= r2 and r1 <= bottom:
+                raise EditError(f"el bloque se cruza con un rango protegido ({kind}: {area})")
+    # Renaming a header via the cell alone desynchronises the table XML.
+    # Replacing cells in calculated columns can be undone on the next open.
+    tables = root.find(S("tableParts"))
+    for table_ref in tables if tables is not None else []:
+        rel = pkg.rels(part).get(table_ref.get(q("r", "id")))
+        if not rel or not rel[0].endswith("/table") or not pkg.has(rel[1]):
+            raise EditError("tabla de Excel sin definición local")
+        table = pkg.xml(rel[1])
+        ends = table.get("ref", "").split(":")
+        _, c1, r1 = parse_ref(ends[0])
+        _, c2, r2 = parse_ref(ends[-1])
+        if left > c2 or right < c1 or top > r2 or bottom < r1:
+            continue
+        if top < r1 + int(table.get("headerRowCount", 1)) or bottom > r2 - int(table.get("totalsRowCount", 0)):
+            raise EditError("no se puede sustituir directamente el encabezado o total de una tabla de Excel")
+        for col, field in enumerate(table.findall(f"{S('tableColumns')}/{S('tableColumn')}"), c1):
+            if left <= col <= right and field.find(S("calculatedColumnFormula")) is not None:
+                raise EditError("el rango contiene una columna calculada de tabla")
+
+
+def _xl_stage_rows(root, bounds):
+    # Index the relevant rows once, without enumerating the empty space
+    # before a sparse block. Prepare replacements off-tree until every cell
+    # passes its precondition, even when edit(partial=True) is requested.
+    left, top, right, bottom = bounds
+    data = root.find(S("sheetData"))
+    if data is None:
+        raise EditError("la hoja no contiene una cuadrícula editable")
+    existing, previous = {}, 0
+    for index, row in enumerate(data):
+        if row.tag != S("row"):
+            continue
+        pos = int(row.get("r", 0))
+        if pos <= previous:
+            raise EditError("filas sin dirección o fuera de orden")
+        previous = pos
+        if pos >= top:
+            existing[pos] = (index, row)
+        if pos > bottom:
+            break
+    cursor = next((i for n, (i, _) in existing.items() if n > bottom), len(data))
+    result = []
+    for pos in range(bottom, top - 1, -1):
+        if pos in existing:
+            cursor, original = existing[pos]
+            row = copy.deepcopy(original)
+        else:
+            original = None
+            row = etree.Element(S("row"), r=str(pos))
+        cells, insert_at = {}, len(row)
+        last_col = 0
+        for index, cell in enumerate(row):
+            if cell.tag != S("c"):
+                insert_at = index
+                break
+            ref, col, num = parse_ref(cell.get("r"))
+            if num != pos or col <= last_col:
+                raise EditError(f"dirección ambigua en {ref}")
+            last_col = col
+            if col > right:
+                insert_at = index
+                break
+            if col >= left:
+                cells[col] = (index, cell)
+        result.append((cursor, original, row, cells, insert_at))
+    return data, result
+
+
+def _xl_write_one(cell, value, formula):
+    for child in list(cell):
+        if child.tag in (S("f"), S("v"), S("is")):
+            cell.remove(child)
+    cell.attrib.pop("t", None)
+    # The value must precede any extension list. Inline literals cannot be
+    # executed as formulas and do not alter shared strings in other cells.
+    if formula:
+        node = etree.Element(S("f"))
+        node.text = value
+    elif value is None or value == "":
+        return
+    elif isinstance(value, bool):
+        cell.set("t", "b")
+        node = etree.Element(S("v"))
+        node.text = "1" if value else "0"
+    elif isinstance(value, (int, float)):
+        node = etree.Element(S("v"))
+        node.text = repr(value)
+    else:
+        cell.set("t", "inlineStr")
+        node = etree.Element(S("is"))
+        text = etree.SubElement(node, S("t"))
+        text.text = value
+        if value != value.strip():
+            text.set(XML_SPACE, "preserve")
+    cell.insert(0, node)
+
+
+def _xl_edit_values(pkg, op, state, part, root):
+    rules = _xl_rules()
+    sheets = xl_sheets(pkg)
+    name = next(s["name"] for s in sheets if s["part"] == part)
+    single = op["op"] == "set_cell"
+    bounds, grid, formula, expected = _xl_inputs(op, name, [s["name"] for s in sheets])
+    left, top, right, bottom = bounds
+    _xl_check_regions(pkg, part, root, state, bounds, single)
+    data, staged = _xl_stage_rows(root, bounds)
+    sst = _xl_shared_strings(pkg)
+    replacements, changed, shared = [], 0, 0
+    formulas_changed = False
+    result = {"op": op["op"], "sheet": name}
+    if not single:
+        result.update(range=op["range"], cells=(right - left + 1) * (bottom - top + 1))
+    for cursor, original, row, cells, insert_at in staged:
+        pos = int(row.get("r"))
+        dirty = False
+        for col in range(right, left - 1, -1):
+            ref = f"{idx_to_col(col)}{pos}"
+            insert_at, cell = cells.get(col, (insert_at, None))
+            if cell is None:
+                old, expr, data_type = None, None, "n"
             else:
-                text = str(val)
-                if pkg.has("xl/sharedStrings.xml"):
-                    sroot = pkg.xml("xl/sharedStrings.xml")
-                    idx = None
-                    for i, si in enumerate(sroot.findall(S("si"))):
-                        t = si.find(S("t"))
-                        if t is not None and len(si) == 1 and (t.text or "") == text:
-                            idx = i
-                            break
-                    if idx is None:
-                        si = etree.SubElement(sroot, S("si"))
-                        t = etree.SubElement(si, S("t"))
-                        t.text = text
-                        if text != text.strip():
-                            t.set(XML_SPACE, "preserve")
-                        idx = len(sroot.findall(S("si"))) - 1
-                        sroot.set("uniqueCount", str(idx + 1))
-                        pkg.touch("xl/sharedStrings.xml")
-                    sroot.set("count", str(int(sroot.get("count", idx)) + 1))
-                    pkg.touch("xl/sharedStrings.xml")
-                    cell.set("t", "s")
-                    etree.SubElement(cell, S("v")).text = str(idx)
-                else:
-                    cell.set("t", "inlineStr")
-                    is_ = etree.SubElement(cell, S("is"))
-                    etree.SubElement(is_, S("t")).text = text
-            if had_formula:
-                state["formulas_touched"] = True
-        _xl_update_dimension(root, cell.get("r"))
+                old, expr, data_type = _xl_cell_value(cell, sst)
+                f = cell.find(S("f"))
+                if f is not None and f.get("t") == "shared" and (f.get("ref") or not single):
+                    raise EditError(f"{ref} forma parte de una fórmula compartida")
+                if cell.get("cm") or cell.get("vm") or (data_type == "s" and old is None):
+                    raise EditError(f"{ref} tiene metadatos o valores complejos que no se pueden sustituir")
+            if expected is not None:
+                check = expected[pos - top][col - left]
+                if (data_type == "e" and expr is None) or not rules.matches(old, expr, check):
+                    raise EditError(f"{name}!{ref} ya no coincide con «expected». Inspecciona de nuevo el rango")
+            elif not single and (old is not None or expr is not None):
+                raise EditError(f"{name}!{ref} tiene contenido. Inspecciona el rango y proporciona «expected»")
+            value = grid[pos - top][col - left]
+            if not formula and value == "":
+                value = None
+            same = (expr == value if formula else
+                    expr is None and data_type != "e" and rules.same_scalar(old, value))
+            if single:
+                result.update(ref=ref, before={"value": old, "formula": expr},
+                              after={"value": old if same else (None if formula else value),
+                                     "formula": value if formula else None})
+            if same:
+                continue
+            if cell is None:
+                cell = etree.Element(S("c"), r=ref)
+                row.insert(insert_at, cell)
+                _xl_inherit_style(root, row, cell, col)
+                row.attrib.pop("spans", None)
+            if cell.get("t") == "s":
+                shared += 1
+            _xl_write_one(cell, value, formula)
+            formulas_changed |= formula or expr is not None
+            changed += 1
+            dirty = True
+        if dirty:
+            replacements.append((cursor, original, row))
+    if changed:
+        # Rows were visited from the bottom. Inserting lower rows first keeps
+        # the original offsets valid for all remaining replacements.
+        for cursor, original, row in replacements:
+            if original is not None:
+                data.replace(original, row)
+            else:
+                data.insert(cursor, row)
+        if shared and pkg.has("xl/sharedStrings.xml"):
+            strings = pkg.xml("xl/sharedStrings.xml")
+            # Optional counts become stale. Do not remove or renumber items:
+            # other sheets, rich text runs and phonetic annotations use them.
+            if "count" in strings.attrib or "uniqueCount" in strings.attrib:
+                strings.attrib.pop("count", None)
+                strings.attrib.pop("uniqueCount", None)
+                pkg.touch("xl/sharedStrings.xml")
+        if formulas_changed:
+            state["formulas_touched"] = True
+        _xl_update_dimension(root, f"{idx_to_col(left)}{top}")
+        _xl_update_dimension(root, f"{idx_to_col(right)}{bottom}")
         _xl_mark_recalc(pkg)
         pkg.touch(part)
-        after = _xl_cell_value(cell, _xl_shared_strings(pkg))
-        return {"op": kind, "sheet": op.get("sheet"), "ref": cell.get("r"),
-                "before": {"value": before[0], "formula": before[1]},
-                "after": {"value": after[0], "formula": after[1]}}
+    return {**result, "changed": changed}
+
+
+def _xl_tab_key(name):
+    if (not isinstance(name, str) or not name or name != name.strip()
+            or name.startswith("'") or name.endswith("'")
+            or re.search(r"[\x00-\x1f\x7f:\\/?*\[\]\u202a-\u202e\u2066-\u2069\ud800-\udfff\ufffe\uffff]|_x[\da-fA-F]{4}_", name)
+            or len(name.encode("utf-16le")) > 62):
+        raise EditError("nombre de hoja inválido, usa entre 1 y 31 caracteres compatibles con Excel")
+    key = unicodedata.normalize("NFKC", name).upper()
+    if key == "HISTORY":
+        raise EditError("nombre de hoja reservado")
+    return key
+
+
+def _xl_extend_titles(pkg, names, name):
+    """Only extend the conventional Worksheets vector. Preserve custom metadata."""
+    part = "docProps/app.xml"
+    if not pkg.has(part):
+        return
+    props = pkg.xml(part)
+    headings = props.find("{*}HeadingPairs/{*}vector")
+    titles = props.find("{*}TitlesOfParts/{*}vector")
+    if headings is None or titles is None or len(headings) != 2 or len(titles) != len(names):
+        return
+    count = headings[1].find("{*}i4")
+    if (count is not None and count.text == str(len(names)) and headings[0].findtext("{*}lpstr") == "Worksheets"
+            and [item.text for item in titles.findall("{*}lpstr")] == names):
+        etree.SubElement(titles, titles[0].tag).text = name
+        count.text = str(len(names) + 1)
+        titles.set("size", count.text)
+        pkg.touch(part)
+
+
+def _xl_new_tab(pkg, name):
+    book = "xl/workbook.xml"
+    root = pkg.xml(book)
+    sheets = root.find(S("sheets"))
+    if (root.tag != S("workbook") or sheets is None or len(root.findall(S("sheets"))) != 1
+            or not 0 < len(sheets) < 32 or any(node.tag != S("sheet") for node in sheets)):
+        raise EditError("se necesita un libro XLSX compatible con menos de 32 hojas")
+    locks = root.findall(S("workbookProtection"))
+    if (len(locks) > 1 or any(lock.attrib or len(lock) or lock.text for lock in locks)
+            or any(root.find(S(k)) is not None for k in ("fileSharing", "externalReferences", "pivotCaches", "customWorkbookViews"))):
+        raise EditError("estructura del libro protegida o no compatible con añadir hojas")
+    names = [node.get("name") for node in sheets]
+    if len({_xl_tab_key(n) for n in names + [name]}) != len(names) + 1:
+        raise EditError("nombre de hoja duplicado, elige uno distinto")
+    ids = [node.get("sheetId", "") for node in sheets]
+    if (any(not re.fullmatch(r"[1-9][0-9]{0,4}", v) or int(v) >= 65535 for v in ids)
+            or len(set(ids)) != len(ids)):
+        raise EditError("identificadores de hoja no compatibles")
+
+    used = {n.casefold() for n in pkg.names}
+    if (len(used) != len(pkg.names) or any(re.search(
+            r"(?:^|/)(?:_xmlsignatures|vbaproject|activex|externallinks|macrosheets|calcchain|embeddings)\b", n)
+            for n in used)):
+        raise EditError("paquete con firmas, macros, vínculos o partes no compatibles")
+    types = pkg.xml("[Content_Types].xml")
+    overrides = {}
+    for node in types:
+        content = node.get("ContentType", "")
+        if re.search(r"macroEnabled|vbaProject|digital-signature|calcChain", content, re.I):
+            raise EditError("tipo de contenido no compatible con añadir hojas")
+        if node.tag == q("ct", "Override"):
+            target = node.get("PartName", "").lstrip("/")
+            if not target or target in overrides:
+                raise EditError("tipos de contenido ambiguos")
+            overrides[target] = content
+            used.add(target.casefold())
+
+    prefix = "application/vnd.openxmlformats-officedocument.spreadsheetml."
+    rels = pkg.xml(pkg.rels_name(book))
+    rids = {rel.get("Id", "").casefold() for rel in rels}
+    kind = NS["r"] + "/worksheet"
+    links = {rel.get("Id"): rel for rel in rels if rel.get("Type") == kind}
+    if (types.tag != q("ct", "Types") or rels.tag != q("rel", "Relationships")
+            or overrides.get(book) != prefix + "sheet.main+xml" or len(rels) != len(rids) or "" in rids
+            or len(links) != len(sheets) or _next_rid(rels).casefold() in rids
+            or any(rel.get("TargetMode", "Internal") != "Internal" or rel.get("Type", "").endswith(
+                ("/calcChain", "/externalLink", "/vbaProject")) for rel in rels)):
+        raise EditError("relaciones de libro no compatibles")
+    paths = set()
+    for sheet, info in zip(sheets, xl_sheets(pkg)):
+        part = info["part"]
+        if (sheet.get(q("r", "id")) not in links or info["state"] not in ("visible", "hidden", "veryHidden")
+                or not re.fullmatch(r"xl/worksheets/[^/]+\.xml", part) or not pkg.has(part)
+                or part in paths or overrides.get(part) != prefix + "worksheet+xml"
+                or pkg.xml(part).tag != S("worksheet")):
+            raise EditError("relación de hoja ausente o ambigua")
+        paths.add(part)
+    for i in range(1, 10001):
+        part = f"xl/worksheets/sheet{i}.xml"
+        if part not in used and pkg.rels_name(part) not in used:
+            return root, sheets, names, str(max(map(int, ids)) + 1), part, prefix + "worksheet+xml"
+    raise EditError("sin espacio para otra hoja")
+
+
+def _xl_add_sheet(pkg, op, state):
+    if set(op) != {"op", "sheet", "values"}:
+        raise EditError("add_sheet requiere «sheet» y «values», sin otros parámetros")
+    name, rows = op["sheet"], op["values"]
+    _xl_tab_key(name)
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], list) or not rows[0]:
+        raise EditError("add_sheet requiere una matriz rectangular no vacía")
+    width, height = len(rows[0]), len(rows)
+    total = state.get("new_sheet_cells", 0) + width * height
+    if width * height > 5000 or total > 12000:
+        raise EditError("máximo 5000 celdas por hoja nueva y 12000 por lote")
+    area = f"A1:{idx_to_col(width)}{height}"
+    _xl_inputs({"op": "set_range", "sheet": name, "range": area, "values": rows}, name, [name])
+    book, tabs, names, sheet_id, part, content_type = _xl_new_tab(pkg, name)
+
+    # Stage every literal off-package first. A rejected operation must not
+    # leave an empty tab or relationship behind, even with partial=True.
+    root = etree.Element(S("worksheet"), nsmap={None: NS["s"]})
+    etree.SubElement(root, S("dimension"), ref=area)
+    header = height > 1 and all(isinstance(value, str) and value.strip() for value in rows[0])
+    if header and book.find("s:bookViews/s:workbookView", NS) is not None:
+        view = etree.SubElement(etree.SubElement(root, S("sheetViews")), S("sheetView"), workbookViewId="0")
+        etree.SubElement(view, S("pane"), ySplit="1", topLeftCell="A2", activePane="bottomLeft", state="frozen")
+    cols = etree.SubElement(root, S("cols"))
+    for i, column in enumerate(zip(*rows), 1):
+        size = min(50, max(10, 2 + max(len(str(v)) for v in column)))
+        etree.SubElement(cols, S("col"), min=str(i), max=str(i), width=str(size), customWidth="1")
+    body = etree.SubElement(root, S("sheetData"))
+    written = 0
+    for y, values in enumerate(rows, 1):
+        row = etree.SubElement(body, S("row"), r=str(y))
+        for x, value in enumerate(values, 1):
+            if value is None or value == "":
+                continue
+            if isinstance(value, str) and re.search(r"_x[0-9A-Fa-f]{4}_|\r", value):
+                raise EditError("texto de Excel no compatible, usa saltos de línea LF y evita escapes _xNNNN_")
+            _xl_write_one(etree.SubElement(row, S("c"), r=f"{idx_to_col(x)}{y}"), value, False)
+            written += 1
+    if not written:
+        raise EditError("la hoja debe incluir datos")
+    if header:
+        etree.SubElement(root, S("autoFilter"), ref=area)
+    payload = etree.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
+    _xl_extend_titles(pkg, names, name)
+    _pkg_add_part(pkg, part, payload)
+    _ct_override(pkg, part, content_type)
+    rid = _add_rel(pkg, "xl/workbook.xml", NS["r"] + "/worksheet", _rel_target("xl/workbook.xml", part))
+    etree.SubElement(tabs, S("sheet"), name=name, sheetId=sheet_id).set(q("r", "id"), rid)
+    _xl_mark_recalc(pkg)
+    book.find(S("calcPr")).set("calcCompleted", "0")
+    pkg.touch("xl/workbook.xml")
+    state["new_sheet_cells"] = total
+    return {"op": "add_sheet", "sheet": name, "range": area, "changed": written, "part": part}
+
+
+def xlsx_apply(pkg: OfficePackage, op: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
+    kind = op.get("op")
+    if kind == "add_sheet":
+        return _xl_add_sheet(pkg, op, state)
+    part = _xl_sheet_part(pkg, op.get("sheet"))
+    root = pkg.xml(part)
+    lock = root.find(S("sheetProtection"))
+    if lock is not None and lock.get("sheet", "1") not in ("0", "false"):
+        raise EditError("la hoja está protegida")
+    if kind in ("set_cell", "set_range", "fill_formula"):
+        return _xl_edit_values(pkg, op, state, part, root)
     if kind == "set_cell_style":
         rng = op.get("range") or op.get("ref")
         if not rng:
@@ -1530,7 +2443,9 @@ def xlsx_apply(pkg: OfficePackage, op: Dict[str, Any], state: Dict[str, Any]) ->
         fmt = {k: op[k] for k in ("bold", "italic", "color", "fill", "number_format", "h_align", "font_size") if k in op}
         if not fmt:
             raise EditError("set_cell_style necesita bold, italic, color, fill, number_format, h_align o font_size")
-        styles = state.setdefault("styles", XlStyles(pkg))
+        if "styles" not in state:
+            state["styles"] = XlStyles(pkg)
+        styles = state["styles"]
         cache = state.setdefault("style_cache", {})
         refs = expand_range(rng)
         for ref in refs:
@@ -1540,14 +2455,16 @@ def xlsx_apply(pkg: OfficePackage, op: Dict[str, Any], state: Dict[str, Any]) ->
             _xl_update_dimension(root, ref)
         pkg.touch(part)
         return {"op": kind, "sheet": op.get("sheet"), "cells": len(refs), "format": fmt}
-    raise EditError(f"operación desconocida para xlsx: «{kind}». Usa set_cell o set_cell_style")
+    raise EditError(f"operación desconocida para xlsx: «{kind}». Usa set_cell, set_range, fill_formula, add_sheet o set_cell_style")
 
 
-def xlsx_cells(pkg: OfficePackage, part: str) -> Dict[str, Dict[str, Any]]:
+def xlsx_cells(pkg: OfficePackage, part: str, selected=None) -> Dict[str, Dict[str, Any]]:
     sst = _xl_shared_strings(pkg)
     out = {}
     root = pkg.xml(part)
     for c in root.iter(S("c")):
+        if selected is not None and c.get("r") not in selected:
+            continue
         v, f, t = _xl_cell_value(c, sst)
         if v is None and f is None and not c.get("s"):
             continue
@@ -1975,26 +2892,35 @@ def chart_checks(pkg, fmt, expectations):
     return checks
 
 
-def xlsx_inspect(pkg: OfficePackage, *, query: Optional[str] = None, limit: int = 300, sheet: Any = None) -> Dict[str, Any]:
+def xlsx_inspect(pkg: OfficePackage, *, query: Optional[str] = None, limit: int = 300, sheet: Any = None,
+                 area: Optional[str] = None) -> Dict[str, Any]:
     styles = XlStyles(pkg)
     out = {"format": "xlsx", "sheets": []}
     q_low = query.lower() if query else None
-    budget = limit
-    selected_sheet = next((sh["name"] for i, sh in enumerate(xl_sheets(pkg), 1)
-                           if sh["name"] == sheet or str(i) == str(sheet)), sheet) if sheet is not None else None
+    budget = max(1, min(5000, limit))
+    sheets = xl_sheets(pkg)
+    selected_part = _xl_sheet_part(pkg, sheet) if sheet is not None else None
+    selected_sheet = next((s["name"] for s in sheets if s["part"] == selected_part), None)
+    if area is not None:
+        if selected_part is None or query:
+            raise EditError("para leer un rango indica «sheet» y «range» sin filtro de texto")
+        _xl_rectangle(area)
+    refs = expand_range(area) if area is not None else None
     chart_inventory = native_charts(pkg, "xlsx", sheet=selected_sheet)
     out["charts_truncated"] = chart_inventory["truncated"]
-    for i, sh in enumerate(xl_sheets(pkg)):
-        if sheet is not None and sh["name"] != sheet and str(i + 1) != str(sheet):
+    for i, sh in enumerate(sheets):
+        if selected_part is not None and sh["part"] != selected_part:
             continue
         root = pkg.xml(sh["part"])
         dim = root.find(S("dimension"))
-        cells = xlsx_cells(pkg, sh["part"])
+        cells = xlsx_cells(pkg, sh["part"], set(refs) if refs else None)
         items = []
-        for ref, info in cells.items():
+        for ref in refs or cells:
+            info = cells.get(ref, {"value": None, "formula": None, "s": 0})
             if q_low and q_low not in str(info["value"]).lower() and q_low not in str(info["formula"] or "").lower():
                 continue
             if budget <= 0:
+                out["truncated"] = True
                 break
             item = {"ref": ref, "value": info["value"]}
             if info["formula"] is not None:
@@ -2012,8 +2938,6 @@ def xlsx_inspect(pkg: OfficePackage, *, query: Optional[str] = None, limit: int 
             "charts": [c for c in chart_inventory["charts"] if c.get("sheet") == sh["name"]],
             "merged": [m.get("ref") for m in merged][:50] if merged is not None else [],
         })
-    if budget <= 0:
-        out["truncated"] = True
     return out
 
 
@@ -2179,10 +3103,9 @@ def _pp_find_shape(pkg: OfficePackage, slide_part: str, shape: Any):
 
 def _pp_slide_part(pkg: OfficePackage, slide: Any) -> str:
     parts = pp_slide_parts(pkg)
-    try:
-        n = int(slide)
-    except (TypeError, ValueError):
-        raise EditError("«slide» debe ser el número de lámina (1 = la primera)")
+    if type(slide) is not int and not (isinstance(slide, str) and re.fullmatch(r"[1-9][0-9]{0,8}", slide)):
+        raise EditError("«slide» debe ser el número entero de lámina (1 = la primera)")
+    n = int(slide)
     if not 1 <= n <= len(parts):
         raise EditError(f"la lámina {n} no existe (hay {len(parts)})")
     return parts[n - 1]
@@ -2193,11 +3116,13 @@ def _pp_abs(T, g):
     return [g[0] * sx + tx, g[1] * sy + ty, g[2] * sx, g[3] * sy]
 
 
-def pptx_inspect(pkg: OfficePackage, *, query: Optional[str] = None, slide: Any = None, limit: int = 400) -> Dict[str, Any]:
+def pptx_inspect(pkg: OfficePackage, *, query: Optional[str] = None, slide: Any = None, limit: int = 400,
+                 detail: bool = False) -> Dict[str, Any]:
     cx, cy = pp_slide_size(pkg)
     out = {"format": "pptx", "slide_size_mm": {"w": emu_to_mm(cx), "h": emu_to_mm(cy)}, "slides": []}
     q_low = query.lower() if query else None
     budget = limit
+    style_budget = 60
     chart_inventory = native_charts(pkg, "pptx", slide=slide)
     out["charts_truncated"] = chart_inventory["truncated"]
     for n, part in enumerate(pp_slide_parts(pkg), start=1):
@@ -2237,7 +3162,12 @@ def pptx_inspect(pkg: OfficePackage, *, query: Optional[str] = None, slide: Any 
                 item["in_group"] = gc.get("name") if gc is not None else True
             if text:
                 item["text"] = text if len(text) <= 300 else text[:300] + "…"
-                szs = sorted({int(r.get("sz")) / 100 for r in el.iter(A("rPr")) if r.get("sz")})
+                if detail:
+                    runs, incomplete = _ppt_style_runs(el, style_budget)
+                    style_budget -= len(runs)
+                    item.update(style_runs=runs, style_runs_truncated=incomplete)
+                szs = sorted({int(r.get("sz")) / 100 for r in el.iter(A("rPr"))
+                              if re.fullmatch("[0-9]{1,6}", r.get("sz", ""))})
                 if szs:
                     item["font_pt"] = szs
             sppr = el.find(P("spPr"))
@@ -2245,12 +3175,22 @@ def pptx_inspect(pkg: OfficePackage, *, query: Optional[str] = None, slide: Any 
                 sf = sppr.find(f"{A('solidFill')}/{A('srgbClr')}")
                 if sf is not None:
                     item["fill"] = sf.get("val")
+                geom = sppr.find(A("prstGeom"))
+                if geom is not None:
+                    item["preset"] = geom.get("prst")
+            if c is not None and c.get("descr"):
+                item["alt"] = c.get("descr")[:500]
             shapes.append(item)
             budget -= 1
             if budget <= 0:
                 break
-        if shapes or not q_low:
-            out["slides"].append({"n": n, "part": part, "layout": layout_name, "shapes": shapes,
+        try:
+            _, _, note = _slide_notes(pkg, part)
+            info = {"notes": note[:1200], "notes_truncated": len(note) > 1200} if note else {}
+        except EditError:
+            note, info = "", {"notes_unavailable": True}
+        if shapes or not q_low or q_low in note.lower():
+            out["slides"].append({"n": n, "part": part, "layout": layout_name, "shapes": shapes, **info,
                                   "charts": [c for c in chart_inventory["charts"] if c.get("slide") == n]})
         if budget <= 0:
             out["truncated"] = True
@@ -2307,6 +3247,7 @@ def _pkg_add_part(pkg: OfficePackage, name: str, payload: bytes) -> None:
         zi = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
         zi.compress_type = zipfile.ZIP_DEFLATED
         pkg.infos.append(zi)
+    pkg.created.add(name)
     pkg.data[name] = payload
     pkg._xml.pop(name, None)
     pkg.modified.discard(name)
@@ -2529,40 +3470,684 @@ def _register_slide(pkg: OfficePackage, part: str, position: Optional[int]) -> i
     return number
 
 
-def _clone_part_tree(pkg: OfficePackage, part: str, depth: int = 0) -> str:
-    """Clona una parte y, recursivamente, las partes propias (gráficos, incrustados)."""
-    m = re.match(r"^(.*?)(\d+)(\.[a-z0-9]+)$", part)
-    prefix, suffix = (m.group(1), m.group(3)) if m else (part + "-copy", "")
-    new_part = _next_part_name(pkg, prefix, suffix) if m else part.replace(suffix, "") + "-copy" + suffix
-    _pkg_add_part(pkg, new_part, pkg.data[part])
+_PRESENTATION = "ppt/presentation.xml"
+_REL_NOTES_MASTER = NS["r"] + "/notesMaster"
+_REL_THEME = NS["r"] + "/theme"
+_CT_NOTES = "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"
+_CT_NOTES_MASTER = "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml"
+
+
+def _ppt_shape_id(tree) -> int:
+    used = {int(c.get("id")) for c in tree.iter(P("cNvPr")) if (c.get("id") or "").isdigit()}
+    n = 1
+    while n in used:
+        n += 1
+    return n
+
+
+def _ppt_shape(tree, name: str, *, ph=None, textbox=False):
+    sp = etree.Element(P("sp"))
+    nv = etree.SubElement(sp, P("nvSpPr"))
+    etree.SubElement(nv, P("cNvPr"), id=str(_ppt_shape_id(tree)), name=name)
+    props = etree.SubElement(nv, P("cNvSpPr"))
+    if textbox:
+        props.set("txBox", "1")
+    pr = etree.SubElement(nv, P("nvPr"))
+    if ph is not None:
+        etree.SubElement(props, A("spLocks"), noGrp="1")
+        etree.SubElement(pr, P("ph"), **ph)
+    etree.SubElement(sp, P("spPr"))
+    # A slide's optional extension list must remain the last child.
+    ext = tree.find(P("extLst"))
+    if ext is None:
+        tree.append(sp)
+    else:
+        tree.insert(tree.index(ext), sp)
+    return sp
+
+
+def _ppt_bounds(pr, x, y, w, h):
+    xf = etree.SubElement(pr, A("xfrm"))
+    etree.SubElement(xf, A("off"), x=str(x), y=str(y))
+    etree.SubElement(xf, A("ext"), cx=str(w), cy=str(h))
+
+
+def _ppt_save_part(pkg, part, root, content_type):
+    _pkg_add_part(pkg, part, etree.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True))
+    _ct_override(pkg, part, content_type)
+
+
+def _ppt_single_rel(pkg, part, typ):
+    """A slide, its notes, and their master use one internal relationship each."""
+    rn = pkg.rels_name(part)
+    if not pkg.has(rn):
+        return None
+    links = [r for r in pkg.xml(rn) if r.get("Type") == typ]
+    if not links:
+        return None
+    rel = links[0]
+    key = rel.get("Id")
+    if len(links) != 1 or not key or rel.get("TargetMode") == "External" or not rel.get("Target"):
+        raise EditError("relación interna de la presentación ambigua o no compatible")
+    matches = [r for r in pkg.xml(rn) if r.get("Id") == key]
+    target = pkg.rels(part)[key][1]
+    if len(matches) != 1 or not pkg.has(target):
+        raise EditError("relación de la presentación dañada")
+    return target
+
+
+_PPT_GEOMETRY = (
+    "rect", "roundRect", "ellipse", "triangle", "rtTriangle", "diamond", "hexagon", "pentagon",
+    "parallelogram", "chevron", "rightArrow", "leftArrow", "downArrow", "upArrow", "star5", "cloud",
+)
+
+
+def _ppt_text_properties(op, *, inserting=False):
+    fmt = {}
+    if inserting:
+        fmt["size_pt"] = _ppt_number(op, "size_pt", 5, 200, 18)
+    elif "size_pt" in op:
+        fmt["size_pt"] = _ppt_number(op, "size_pt", 1, 4000)
+    if "font" in op:
+        font = _office_plain(op["font"], "«font»", 80).strip()
+        if not font or "\n" in font or "\t" in font:
+            raise EditError("indica una fuente válida")
+        fmt["font"] = font
+    for key in ("bold", "italic", "underline"):
+        if key in op:
+            if not isinstance(op[key], bool):
+                raise EditError(f"«{key}» debe ser booleano")
+            fmt[key] = op[key]
+    if "color" in op:
+        fmt["color"] = _norm_hex(op["color"])
+    return fmt
+
+
+def _ppt_format_spans(el, op):
+    """Find visible spans in reading order, before splitting any runs."""
+    whole = op.get("whole_paragraph", False)
+    if type(whole) is not bool:
+        raise EditError("«whole_paragraph» debe ser true o false")
+    searching = "find" in op
+    if not searching and op.get("occurrence") is not None:
+        raise EditError("«occurrence» requiere «find»")
+    matches = []
+    for p in _pp_paras(el):
+        text = "".join(s.text for s in pptx_segments(p))
+        if searching:
+            offsets = _find_all(text, op["find"], op.get("ignore_case", False))
+            matches.extend((p, pos, pos + len(op["find"]), len(text)) for pos in offsets)
+        elif text:
+            matches.append((p, 0, len(text), len(text)))
+        if len(matches) > 10000:
+            raise EditError("demasiadas coincidencias de formato. Acota la búsqueda a un texto más largo.")
+    if not matches:
+        raise EditError("no había texto que formatear" + (f" con «{op['find']}»" if searching else ""))
+    if searching:
+        matches = _select_matches(op, matches, f"«{op['find']}» aparece {len(matches)} veces en la forma. "
+                                  "Indica «occurrence» o «all»")
+    spans = {}
+    for p, a, b, length in matches:
+        if whole:
+            spans[p] = [(0, length)]
+        else:
+            spans.setdefault(p, []).append((a, b))
+    return spans, len(matches)
+
+
+def _ppt_run_slice(seg, start, end, fmt):
+    out = etree.Element(A("r"), dict(seg.run.attrib))
+    rpr = seg.run.find(A("rPr"))
+    if rpr is not None:
+        rpr = copy.deepcopy(rpr)
+        out.append(rpr)
+    etree.SubElement(out, A("t"), dict(seg.node.attrib)).text = seg.text[start:end]
+    if end == len(seg.text):
+        out.tail = seg.run.tail
+    if fmt:
+        if rpr is None:
+            rpr = etree.Element(A("rPr"))
+            out.insert(0, rpr)
+        _a_apply_rpr(rpr, fmt)
+    return out
+
+
+def _ppt_format_text(el, op):
+    fmt = _ppt_text_properties(op)
+    if not fmt:
+        raise EditError("set_text_format necesita size_pt, bold, italic, underline, color o font")
+    spans, matches = _ppt_format_spans(el, op)
+    # Stage the full operation. A later field, extension or impossible
+    # selection must not leak earlier changes into a partial batch.
+    staged, touched, budget = [], 0, 16 * 1024 * 1024
+    for p, ranges in spans.items():
+        offset, i = 0, 0
+        for seg in pptx_segments(p):
+            base, offset = offset, offset + len(seg.text)
+            while i < len(ranges) and ranges[i][1] <= base:
+                i += 1
+            if i == len(ranges):
+                break
+            if not seg.text or ranges[i][0] >= offset or seg.kind == "sep":
+                continue
+            if seg.kind == "fld":
+                raise EditError("la selección coincide con un campo dinámico. Selecciona solo texto de la forma.")
+            if ([n.tag for n in seg.run] not in ([A("t")], [A("rPr"), A("t")]) or len(seg.node) or
+                    seg.run.find(f"{A('rPr')}/{A('extLst')}") is not None):
+                raise EditError("el fragmento contiene propiedades complejas de PowerPoint")
+            # Bound cloned properties (e.g. hyperlinks) even if many matches
+            # share a single original run. Split only at selected edges.
+            per_piece = 96 + sum(len(etree.tostring(n)) for n in seg.run if n.tag != A("t"))
+            pieces, cursor, j = [], 0, i
+            while j < len(ranges) and ranges[j][0] < offset:
+                a, b = max(0, ranges[j][0] - base), min(len(seg.text), ranges[j][1] - base)
+                budget -= (1 + int(cursor < a) + int(b < len(seg.text))) * per_piece
+                if budget < 0 or touched >= 12000:
+                    raise EditError("demasiados fragmentos de texto. Selecciona menos coincidencias.")
+                if cursor < a:
+                    pieces.append(_ppt_run_slice(seg, cursor, a, None))
+                pieces.append(_ppt_run_slice(seg, a, b, fmt))
+                touched += 1
+                cursor, j = b, j + 1
+            if cursor < len(seg.text):
+                pieces.append(_ppt_run_slice(seg, cursor, len(seg.text), None))
+            staged.append((seg.run, pieces))
+    if not touched:
+        raise EditError("la selección no contiene texto editable")
+    for run, pieces in staged:
+        for piece in pieces:
+            run.addprevious(piece)
+        run.getparent().remove(run)
+    return {"matches": matches, "runs_formatted": touched, "format": fmt}
+
+
+def _ppt_direct_attributes(rpr):
+    """Report only explicit run properties. Inherited styles remain unknown."""
+    out = {}
+    if rpr is None:
+        return out
+    for key, attr in (("bold", "b"), ("italic", "i")):
+        if rpr.get(attr) in ("0", "1", "false", "true"):
+            out[key] = rpr.get(attr) in ("1", "true")
+    if rpr.get("u") in ("sng", "none"):
+        out["underline"] = rpr.get("u") == "sng"
+    if re.fullmatch("[0-9]{1,6}", rpr.get("sz", "")) and 100 <= int(rpr.get("sz")) <= 400000:
+        out["size_pt"] = int(rpr.get("sz")) / 100
+    faces = [child.get("typeface") for key in ("latin", "ea", "cs") for child in rpr.findall(A(key))]
+    if len(faces) == 3 and len(set(faces)) == 1 and faces[0] and len(faces[0]) <= 80:
+        out["font"] = faces[0]
+    fill_types = {A(k) for k in ("solidFill", "noFill", "gradFill", "blipFill", "pattFill", "grpFill")}
+    fills = [child for child in rpr if child.tag in fill_types]
+    if len(fills) == 1 and fills[0].tag == A("solidFill") and len(fills[0]) == 1:
+        rgb = fills[0][0]
+        if rgb.tag == A("srgbClr") and not len(rgb) and re.fullmatch("[a-fA-F0-9]{6}", rgb.get("val", "")):
+            out["color"] = rgb.get("val").upper()
+    return out
+
+
+def _ppt_explicit_style(rpr, fmt):
+    actual = _ppt_direct_attributes(rpr)
+    return all(actual.get(k) == (round(100 * v) / 100 if k == "size_pt" else v) for k, v in fmt.items())
+
+
+def _ppt_style_runs(el, remaining):
+    runs = []
+    for i, p in enumerate(_pp_paras(el)):
+        offset = 0
+        for seg in pptx_segments(p):
+            if len(runs) >= remaining:
+                return runs, True
+            run = {"paragraph": i, "offset": offset, "kind": seg.kind, "text": seg.text[:120]}
+            run.update(_ppt_direct_attributes(seg.run.find(A("rPr"))))
+            runs.append(run)
+            if len(seg.text) > 120:
+                run["text_truncated"] = True
+            offset += len(seg.text)
+    return runs, any(r.get("text_truncated") for r in runs)
+
+
+def _ppt_style_trace(p, spans, fmt=None):
+    # A native editor may split a run while styling a phrase. Compare the
+    # unselected styles by character offsets, independent of run boundaries.
+    remaining, text, offset, i, covered = [], [], 0, 0, 0
+    for seg in pptx_segments(p):
+        text.append(seg.text)
+        end = offset + len(seg.text)
+        props = seg.run.findall(A("rPr"))
+        rpr = props[0] if len(props) == 1 else None
+        signature = (etree.tostring(seg.run, with_tail=False) if seg.kind != "t" else
+                     etree.tostring(rpr, method="c14n", exclusive=True) if rpr is not None else b"")
+        while offset < end:
+            while i < len(spans) and spans[i][1] <= offset:
+                i += 1
+            selected = i < len(spans) and spans[i][0] <= offset
+            until = min(end, spans[i][int(selected)]) if i < len(spans) else end
+            if selected:
+                if seg.kind != "t" or fmt is not None and not _ppt_explicit_style(rpr, fmt):
+                    raise EditError("el fragmento no tiene el formato explícito solicitado")
+                covered += until - offset
+            elif remaining and remaining[-1][1:] == (offset, seg.kind, signature):
+                remaining[-1] = (remaining[-1][0], until, seg.kind, signature)
+            else:
+                remaining.append((offset, until, seg.kind, signature))
+            offset = until
+    if covered != sum(b - a for a, b in spans):
+        raise EditError("no se pudo comprobar todo el fragmento")
+    return "".join(text), remaining
+
+
+def _ppt_check_style(pkg, original, spec):
+    allowed = {"slide", "shape", "find", "occurrence", "all", "ignore_case", "preserve_others",
+               "bold", "italic", "underline", "color", "font", "size_pt"}
+    if (not isinstance(spec, dict) or not spec.keys() <= allowed or type(spec.get("slide")) is not int or
+            type(spec.get("shape")) not in (int, str) or not str(spec["shape"]).strip() or
+            not isinstance(spec.get("find"), str) or not 1 <= len(spec["find"]) <= 4000 or
+            type(spec.get("preserve_others", False)) is not bool):
+        return False
+    def shape(doc):
+        part = _pp_slide_part(doc, spec["slide"])
+        return _pp_find_shape(doc, part, spec["shape"])[0]
+
+    fmt = _ppt_text_properties(spec)
+    if not fmt:
+        return False
+    target = shape(pkg)
+    spans, _ = _ppt_format_spans(target, spec)
+    paragraphs = _pp_paras(target)
+    previous = None
+    if spec.get("preserve_others"):
+        if original is None:
+            return False
+        source = shape(original)
+        if _pp_nv(source).find(P("cNvPr")).get("id") != _pp_nv(target).find(P("cNvPr")).get("id"):
+            return False
+        previous = _pp_paras(source)
+        if len(previous) != len(paragraphs):
+            return False
+    for i, p in enumerate(paragraphs):
+        ranges = spans.get(p, [])
+        if ranges or previous is not None:
+            trace = _ppt_style_trace(p, ranges, fmt)
+            if previous is not None and trace != _ppt_style_trace(previous[i], ranges):
+                return False
+    return True
+
+
+def _slide_style_checks(pkg, original, specs):
+    if pkg is None or not isinstance(specs, list) or not 1 <= len(specs) <= 50:
+        return [{"check": "de 1 a 50 requisitos de estilo en una presentación PPTX", "ok": False}]
+    checks = []
+    for i, spec in enumerate(specs):
+        try:
+            ok = _ppt_check_style(pkg, original, spec)
+        except (EditError, KeyError, TypeError, ValueError, etree.LxmlError):
+            ok = False
+        checks.append({"check": f"formato de diapositiva, requisito {i + 1}", "ok": ok})
+    return checks
+
+
+def _ppt_number(op, key, low, high, default=None):
+    value = op.get(key, default)
+    if type(value) not in (int, float) or not low <= value <= high:
+        raise EditError(f"«{key}» debe ser un número entre {low} y {high}")
+    return value
+
+
+def _ppt_paint(parent, color):
+    if color == "none":
+        etree.SubElement(parent, A("noFill"))
+    else:
+        etree.SubElement(etree.SubElement(parent, A("solidFill")), A("srgbClr"), val=color)
+
+
+def _ppt_auto_ink(fill):
+    # Greater WCAG contrast of white and black on a solid RGB fill.
+    channels = [int(fill[i:i+2], 16) / 255 for i in (0, 2, 4)]
+    linear = [c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4 for c in channels]
+    light = sum(c * w for c, w in zip(linear, (.2126, .7152, .0722)))
+    return "000000" if (light + .05) ** 2 >= .0525 else "FFFFFF"
+
+
+def _ppt_insert_shape(pkg, op):
+    """Insert one addressable text box or preset without rasterizing the source."""
+    box = op["op"] == "insert_textbox"
+    part = _pp_slide_part(pkg, op.get("slide"))
+    tree = pkg.xml(part).find(f"{P('cSld')}/{P('spTree')}")
+    if tree is None:
+        raise EditError("la lámina no tiene árbol de formas")
+    preset = op.get("preset", "rect")
+    if preset not in _PPT_GEOMETRY or (box and preset != "rect"):
+        raise EditError("geometría de forma no compatible")
+    width, height = pp_slide_size(pkg)
+    x, y, w, h = [mm_to_emu(_ppt_number(op, k, 0, 1500)) for k in ("x_mm", "y_mm", "w_mm", "h_mm")]
+    if min(w, h) < mm_to_emu(.1) or x + w > width or y + h > height:
+        raise EditError("la caja debe tener tamaño positivo y caber en la lámina")
+    fill = op.get("fill", "none" if box else "2454B8")
+    stroke = op.get("line_color", "none")
+    if fill != "none":
+        fill = _norm_hex(fill)
+    if stroke != "none":
+        stroke = _norm_hex(stroke)
+    line_pt = _ppt_number(op, "line_width_pt", .1, 24, 1)
+    if "line_width_pt" in op and stroke == "none":
+        raise EditError("indica «line_color» para dibujar un contorno")
+    value = _office_plain(op.get("text", ""), "«text»", 5000)
+    if not value.strip() and (box or (fill == "none" and stroke == "none")):
+        raise EditError("falta texto visible o una forma con relleno o contorno")
+    if value.count("\n") > 100:
+        raise EditError("divide el texto en varios cuadros")
+    label = "Texto" if box else "Forma"
+    names = {n.get("name", "").strip().casefold() for n in tree.iter(P("cNvPr"))}
+    sid = _ppt_shape_id(tree)
+    name = _office_plain(op.get("name", f"{label} {sid}"), "«name»", 120).strip()
+    if "name" not in op:
+        i = sid
+        while name.casefold() in names:
+            i += 1
+            name = f"{label} {i}"
+    if not name or name.isdecimal() or name.casefold() in names or re.search(r"[\r\n\t]", name):
+        raise EditError("da un nombre único a la forma que no sea un id numérico")
+    alt = _office_plain(op.get("alt", ""), "«alt»", 500)
+    behind = None
+    if "before_shape" in op:
+        behind, _, group = _pp_find_shape(pkg, part, op["before_shape"])
+        if group is not None or behind.getparent() is not tree:
+            raise EditError("«before_shape» debe identificar una forma sin agrupar de la misma lámina")
+    align = {"left": "l", "center": "ctr", "right": "r", "justify": "just"}
+    vertical = {"top": "t", "middle": "ctr", "bottom": "b"}
+    ha = op.get("align", "left" if box else "center")
+    va = op.get("valign", "top" if box else "middle")
+    if not isinstance(ha, str) or ha not in align or not isinstance(va, str) or va not in vertical:
+        raise EditError("alineación no compatible")
+    fmt = _ppt_text_properties(op, inserting=True)
+    if "color" not in op and fill != "none":
+        fmt["color"] = _ppt_auto_ink(fill)
+    if value.strip() and fmt.get("color") == fill:
+        raise EditError("el texto debe distinguirse del relleno")
+    sp = _ppt_shape(tree, name, textbox=box)
+    if behind is not None:
+        behind.addprevious(sp)
+    if alt:
+        _pp_nv(sp).find(P("cNvPr")).set("descr", alt)
+    pr = sp.find(P("spPr"))
+    _ppt_bounds(pr, x, y, w, h)
+    etree.SubElement(etree.SubElement(pr, A("prstGeom"), prst=preset), A("avLst"))
+    _ppt_paint(pr, fill)
+    line = etree.SubElement(pr, A("ln"), w=str(round(line_pt * EMU_PER_PT)))
+    _ppt_paint(line, stroke)
+    tx = _new_txbody(value.split("\n"))
+    body = tx.find(A("bodyPr"))
+    body.set("anchor", vertical[va])
+    body.set("wrap", "square")
+    etree.SubElement(body, A("normAutofit"))
+    for para in tx.findall(A("p")):
+        para.insert(0, etree.Element(A("pPr"), algn=align[ha]))
+        _a_apply_rpr(para.find(f"{A('r')}/{A('rPr')}"), fmt)
+    sp.append(tx)
+    pkg.touch(part)
+    return {"op": op["op"], "slide": int(op["slide"]), "id": str(sid), "shape": name,
+            "preset": preset, "fill": fill, "x_mm": emu_to_mm(x), "y_mm": emu_to_mm(y),
+            "w_mm": emu_to_mm(w), "h_mm": emu_to_mm(h)}
+
+
+def _notes_tree(tag):
+    root = etree.Element(P(tag), nsmap={k: NS[k] for k in ("a", "r", "p")})
+    tree = etree.SubElement(etree.SubElement(root, P("cSld")), P("spTree"))
+    nv = etree.SubElement(tree, P("nvGrpSpPr"))
+    etree.SubElement(nv, P("cNvPr"), id="1", name="")
+    etree.SubElement(nv, P("cNvGrpSpPr"))
+    etree.SubElement(nv, P("nvPr"))
+    etree.SubElement(tree, P("grpSpPr"))
+    return root, tree
+
+
+def _notes_master(pkg: OfficePackage) -> str:
+    master = _ppt_single_rel(pkg, _PRESENTATION, _REL_NOTES_MASTER)
+    if master:
+        if pkg.xml(master).tag != P("notesMaster"):
+            raise EditError("el patrón de notas de la presentación no es válido")
+        return master
+    pres = pkg.xml(_PRESENTATION)
+    if pres.find(P("notesMasterIdLst")) is not None:
+        raise EditError("la referencia al patrón de notas está incompleta")
+    # Reuse the existing deck theme. Do not borrow notes from another slide.
+    theme = _ppt_single_rel(pkg, _PRESENTATION, _REL_THEME)
+    if theme is None:
+        for typ, part in pkg.rels(_PRESENTATION).values():
+            if typ.endswith("/slideMaster") and pkg.has(part):
+                theme = _ppt_single_rel(pkg, part, _REL_THEME)
+                if theme:
+                    break
+    if not theme or pkg.xml(theme).tag != A("theme"):
+        raise EditError("no se encontró el tema para el patrón de notas")
+    root, tree = _notes_tree("notesMaster")
+    size = pres.find(P("notesSz"))
+    if size is None:
+        raise EditError("faltan las dimensiones de la página de notas")
+    width, height = int(size.get("cx", 0)), int(size.get("cy", 0))
+    sw, sh = pp_slide_size(pkg)
+    if min(sw, sh, width, height) <= 0:
+        raise EditError("dimensiones de página no válidas")
+    scale = min(width * .84 / sw, height * .41 / sh)
+    w, h = round(sw * scale), round(sh * scale)
+    pic = _ppt_shape(tree, "Diapositiva", ph={"type": "sldImg", "idx": "2"})
+    _ppt_bounds(pic.find(P("spPr")), (width - w) // 2, (height // 2 - h) // 2, w, h)
+    body = _ppt_shape(tree, "Notas", ph={"type": "body", "idx": "3"})
+    _ppt_bounds(body.find(P("spPr")), round(width * .08), round(height * .53),
+                round(width * .84), round(height * .39))
+    body.append(_new_txbody([""]))
+    colors = {f"accent{i}": f"accent{i}" for i in range(1, 7)}
+    etree.SubElement(root, P("clrMap"), bg1="lt1", tx1="dk1", bg2="lt2", tx2="dk2",
+                     hlink="hlink", folHlink="folHlink", **colors)
+    master = _next_part_name(pkg, "ppt/notesMasters/notesMaster", ".xml")
+    _ppt_save_part(pkg, master, root, _CT_NOTES_MASTER)
+    _add_rel(pkg, master, _REL_THEME, _rel_target(master, theme))
+    rid = _add_rel(pkg, _PRESENTATION, _REL_NOTES_MASTER, _rel_target(_PRESENTATION, master))
+    refs = etree.Element(P("notesMasterIdLst"))
+    etree.SubElement(refs, P("notesMasterId"), {q("r", "id"): rid})
+    masters = pres.find(P("sldMasterIdLst"))
+    pres.insert(0 if masters is None else pres.index(masters) + 1, refs)
+    pkg.touch(_PRESENTATION)
+    return master
+
+
+def _create_notes(pkg: OfficePackage, part: str, value: str) -> str:
+    master = _notes_master(pkg)
+    root, tree = _notes_tree("notes")
+    seen = set()
+    for shape in pkg.xml(master).findall(f"{P('cSld')}/{P('spTree')}/{P('sp')}"):
+        ph = _pp_ph(shape)
+        kind = ph.get("type") if ph is not None else None
+        if kind not in ("sldImg", "body", "sldNum"):
+            continue
+        if kind in seen:
+            raise EditError("hay marcadores repetidos en el patrón de notas")
+        seen.add(kind)
+        data = {k: ph.get(k) for k in ("type", "idx", "sz", "orient") if ph.get(k)}
+        sp = _ppt_shape(tree, {"sldImg": "Diapositiva", "body": "Notas", "sldNum": "Número"}[kind], ph=data)
+        if kind == "body":
+            sp.append(_new_txbody(value.split("\n")))
+    if "body" not in seen:
+        raise EditError("el patrón de notas no tiene cuerpo editable")
+    etree.SubElement(etree.SubElement(root, P("clrMapOvr")), A("masterClrMapping"))
+    notes = _next_part_name(pkg, "ppt/notesSlides/notesSlide", ".xml")
+    _ppt_save_part(pkg, notes, root, _CT_NOTES)
+    _add_rel(pkg, notes, _REL_NOTES_MASTER, _rel_target(notes, master))
+    _add_rel(pkg, notes, _REL_SLIDE, _rel_target(notes, part))
+    _add_rel(pkg, part, _REL_NOTES, _rel_target(part, notes))
+    return notes
+
+
+def _slide_notes(pkg: OfficePackage, part: str):
+    notes = _ppt_single_rel(pkg, part, _REL_NOTES)
+    if not notes:
+        return None, None, ""
+    root = pkg.xml(notes)
+    if (root.tag != P("notes") or _ppt_single_rel(pkg, notes, _REL_SLIDE) != part
+            or not _ppt_single_rel(pkg, notes, _REL_NOTES_MASTER)):
+        raise EditError("las notas no pertenecen a esta lámina o falta su patrón")
+    bodies = []
+    for sp in root.findall(f"{P('cSld')}/{P('spTree')}/{P('sp')}"):
+        ph = _pp_ph(sp)
+        if ph is not None and ph.get("type") == "body":
+            bodies.append(sp)
+    if len(bodies) != 1:
+        raise EditError("no se encontró un único cuerpo de notas editable")
+    return notes, bodies[0], _pp_text(bodies[0])
+
+
+def _write_notes_body(body, value):
+    tx = body.find(P("txBody"))
+    if tx is None:
+        body.append(_new_txbody(value.split("\n")))
+        return
+    if any(el.tag in (A("fld"), A("hlinkClick"), A("hlinkMouseOver"), A("hlinkHover"),
+                      A("extLst"), A("br"), q("mc", "AlternateContent")) for el in tx.iter()):
+        raise EditError("las notas contienen enlaces, campos o contenido que no se puede sustituir sin pérdida")
+    # Keep the body properties, paragraph styles and identical paragraphs.
+    # A changed paragraph inherits its own run style, never a linked field.
+    old = tx.findall(A("p"))
+    lines = value.split("\n")
+    for i, line in enumerate(lines):
+        if i < len(old):
+            if _pp_text(old[i]) != line:
+                if pptx_segments(old[i]):
+                    apply_text_diff(lambda: pptx_segments(old[i]), line, is_word=False)
+                else:
+                    _notes_empty_paragraph(old[i], line)
+            continue
+        tx.append(_new_txbody([line]).find(A("p")))
+    for para in old[len(lines):]:
+        tx.remove(para)
+
+
+def _notes_empty_paragraph(para, line):
+    run = _new_txbody([line]).find(f"{A('p')}/{A('r')}")
+    end = para.find(A("endParaRPr"))
+    para.insert(para.index(end) if end is not None else len(para), run)
+
+
+def _notes_checks(pkg, expected):
+    """Read speaker text from the relationship graph, not the rendered page."""
+    if not pkg or not isinstance(expected, list) or not 1 <= len(expected) <= 100:
+        return [{"check": "se requieren de 1 a 100 notas de un PPTX", "ok": False}]
+    checks, seen = [], set()
+    parts = pp_slide_parts(pkg)
+    for item in expected:
+        n = item.get("slide") if isinstance(item, dict) else None
+        valid = (type(n) is int and 1 <= n <= len(parts) and n not in seen and set(item) == {"slide", "text"})
+        if not valid:
+            checks.append({"check": "nota con lámina única y texto explícito", "ok": False})
+            continue
+        seen.add(n)
+        try:
+            text = _office_plain(item["text"], "«text»", 16000)
+            ok = _slide_notes(pkg, parts[n - 1])[2] == text
+        except EditError:
+            ok = False
+        checks.append({"check": f"texto exacto de las notas de la lámina {n}", "ok": ok})
+    return checks
+
+
+def pp_set_notes(pkg: OfficePackage, part: str, text: str, *, expected=None, append=False):
+    text = _office_plain(text, "«text»", 16000)
+    if not isinstance(append, bool):
+        raise EditError("«append» debe ser booleano")
+    notes, body, before = _slide_notes(pkg, part)
+    if expected is not None and before != _office_plain(expected, "«expected_text»", 16000):
+        raise EditError("las notas cambiaron, vuelve a inspeccionar la lámina")
+    value = "\n".join(filter(None, (before, text))) if append else text
+    if len(value) > 16000 or value.count("\n") > 500:
+        raise EditError("las notas superan el máximo de 16000 caracteres o 501 párrafos")
+    if value != before:
+        if notes:
+            if any(s != part and any(t == _REL_NOTES and v == notes for t, v in pkg.rels(s).values())
+                   for s in pp_slide_parts(pkg)):
+                raise EditError("las notas están compartidas con otra lámina")
+            _write_notes_body(body, value)
+            pkg.touch(notes)
+        else:
+            _create_notes(pkg, part, value)
+        if _slide_notes(pkg, part)[2] != value:
+            raise EditError("no se pudo confirmar el texto de las notas")
+    return {"changed": value != before, "characters": len(value)}
+
+
+def _clone_part_tree(pkg: OfficePackage, part: str, *, owned: Optional[Dict[str, str]] = None,
+                     slide: Optional[str] = None, depth: int = 0) -> str:
+    """Keep owners distinct, including edits staged earlier in this atomic batch."""
+    if owned is None:
+        owned = {}
+    if part in owned:
+        return owned[part]
+    if depth > 12 or len(owned) >= 256 or not pkg.has(part):
+        raise EditError("no pude copiar todas las partes internas de la lámina")
+    stem, suffix = posixpath.splitext(part)
+    prefix = re.sub(r"[0-9]+$", "", stem)
+    if stem == prefix:
+        prefix += "-copy"
+    new_part = _next_part_name(pkg, prefix, suffix)
+    if pkg.has(pkg.rels_name(new_part)):
+        raise EditError("la parte nueva tiene relaciones huérfanas en la presentación")
+    owned[part] = new_part
+    _pkg_add_part(pkg, new_part, pkg._serialize(part) if part in pkg.modified else pkg.data[part])
     ct = _ct_content_type(pkg, part)
     if ct:
         _ct_override(pkg, new_part, ct)
+
     rn = pkg.rels_name(part)
-    if pkg.has(rn) and depth < 3:
-        root = copy.deepcopy(pkg.xml(rn))
-        for r in list(root):
-            typ = r.get("Type", "")
-            if r.get("TargetMode") == "External":
-                continue
-            if typ.endswith(_REL_NOTES):
-                root.remove(r)
-                continue
-            if any(typ.endswith(t) for t in _CLONE_REL_TYPES):
-                target = r.get("Target", "")
-                resolved = target.lstrip("/") if target.startswith("/") else \
-                    posixpath.normpath(posixpath.join(posixpath.dirname(part), target))
-                if pkg.has(resolved):
-                    cloned = _clone_part_tree(pkg, resolved, depth + 1)
-                    r.set("Target", _rel_target(new_part, cloned))
-        payload = b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n' + etree.tostring(root, encoding="UTF-8")
-        _pkg_add_part(pkg, pkg.rels_name(new_part), payload)
+    if not pkg.has(rn):
+        if slide:
+            raise EditError("faltan las relaciones de las notas del orador")
+        return new_part
+    root = copy.deepcopy(pkg.xml(rn))
+    backlinks = 0
+    notes = 0
+    for rel in root:
+        typ = rel.get("Type", "")
+        if rel.get("TargetMode") == "External":
+            if typ in (_REL_NOTES, _REL_SLIDE):
+                raise EditError("relación de lámina o de notas externa")
+            continue
+        target = rel.get("Target", "")
+        resolved = target.lstrip("/") if target.startswith("/") else \
+            posixpath.normpath(posixpath.join(posixpath.dirname(part), target))
+        if slide and typ == _REL_SLIDE and resolved == slide:
+            backlinks += 1
+            rel.set("Target", _rel_target(new_part, owned[slide]))
+        elif typ == _REL_NOTES:
+            notes += 1
+            if depth != 0 or notes > 1 or not pkg.has(resolved) or pkg.xml(resolved).tag != P("notes"):
+                raise EditError("relación de notas ambigua o incompleta")
+            clone = _clone_part_tree(pkg, resolved, owned=owned, slide=part, depth=depth + 1)
+            rel.set("Target", _rel_target(new_part, clone))
+        elif typ.endswith(_CLONE_REL_TYPES):
+            clone = _clone_part_tree(pkg, resolved, owned=owned, depth=depth + 1)
+            rel.set("Target", _rel_target(new_part, clone))
+    if slide and backlinks != 1:
+        raise EditError("las notas no apuntan de manera inequívoca a la lámina de origen")
+    payload = etree.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
+    _pkg_add_part(pkg, pkg.rels_name(new_part), payload)
     return new_part
 
 
-def pp_duplicate_slide(pkg: OfficePackage, slide: Any, position: Optional[int] = None) -> Tuple[str, int]:
+def pp_duplicate_slide(pkg: OfficePackage, slide: Any, position: Optional[int] = None,
+                       *, include_scoped_background: bool = False) -> Tuple[str, int]:
+    if not isinstance(include_scoped_background, bool):
+        raise EditError("«include_scoped_background» debe ser booleano")
     src = _pp_slide_part(pkg, slide)
     new_part = _clone_part_tree(pkg, src)
+    # A background change explicitly scoped to certain slides in this batch
+    # does not expand its target list just because those slides were cloned.
+    if src in pkg.scoped_backgrounds and not include_scoped_background:
+        csld = pkg.xml(new_part).find(P("cSld"))
+        previous = pkg.scoped_backgrounds[src]
+        current = csld.find(P("bg"))
+        if current is not None:
+            csld.remove(current)
+        if previous is not None:
+            csld.insert(0, copy.deepcopy(previous))
+        pkg.touch(new_part)
     number = _register_slide(pkg, new_part, position)
     return new_part, number
 
@@ -2602,13 +4187,17 @@ def pp_move_slide(pkg: OfficePackage, slide: Any, position: int) -> int:
     return pos
 
 
-def pp_set_slide_background(pkg: OfficePackage, slide: Any, color: str) -> Dict[str, Any]:
+def pp_set_slide_background(pkg: OfficePackage, slide: Any, color: str, *, scoped=True) -> Dict[str, Any]:
     part = _pp_slide_part(pkg, slide)
     root = pkg.xml(part)
     csld = root.find(P("cSld"))
     if csld is None:
         raise EditError("la lámina no tiene cSld")
     old = csld.find(P("bg"))
+    if scoped and part not in pkg.scoped_backgrounds:
+        pkg.scoped_backgrounds[part] = copy.deepcopy(old)
+    elif not scoped:
+        pkg.scoped_backgrounds.pop(part, None)
     if old is not None:
         csld.remove(old)
     bg = etree.Element(P("bg"))
@@ -2735,14 +4324,16 @@ def build_from_template(template: str, dst: str, *, title: Optional[str] = None,
                       bullets=item.get("bullets"), body=item.get("body"))
         if item.get("chart"):
             warnings.append(f"lámina {n}: la gráfica nativa no se insertó; añádela con python-pptx sobre {dst}")
-        if item.get("notes"):
-            warnings.append(f"lámina {n}: las notas del orador no se insertaron")
+        if "notes" in item:
+            pp_set_notes(pkg, part, item["notes"])
         created.append({"slide": n, "layout": lay["name"], "role": role})
     if closing:
         lay = _pick_layout(layouts, "closing")
         part, n = _new_slide_from_layout(pkg, lay["part"])
         pp_fill_slide(pkg, part, title=closing.get("title", "Gracias"), subtitle=closing.get("subtitle"),
                       bullets=closing.get("bullets"))
+        if "notes" in closing:
+            pp_set_notes(pkg, part, closing["notes"])
         created.append({"slide": n, "layout": lay["name"], "role": "closing"})
     if not created and not keep_sample_slides:
         raise EditError("sin título ni outline no hay nada que construir; pasa `outline` con las láminas reales")
@@ -2755,6 +4346,7 @@ def build_from_template(template: str, dst: str, *, title: Optional[str] = None,
             if _PLACEHOLDER_TEXT_RE.search(txt):
                 leftovers.append(n)
     return {"ok": True, "dst": dst, "template": template, "slides": len(pp_slide_parts(check)),
+            "notes_count": sum(bool(_slide_notes(check, pp_slide_parts(check)[item["slide"] - 1])[2]) for item in created),
             "removed_sample_slides": removed, "created": created, "layouts": [{"index": l["index"], "name": l["name"]} for l in layouts],
             "leftover_placeholder_text_on": leftovers, "warnings": warnings, "parts_changed": len(changed)}
 
@@ -2764,17 +4356,26 @@ def pptx_apply_slide_op(pkg: OfficePackage, op: Dict[str, Any]) -> Optional[Dict
     kind = op.get("op")
     if kind == "list_layouts":
         return {"op": kind, "layouts": pp_layouts(pkg)}
+    if kind in ("insert_textbox", "insert_shape"):
+        return _ppt_insert_shape(pkg, op)
+    if kind == "set_slide_notes":
+        part = _pp_slide_part(pkg, op.get("slide"))
+        result = pp_set_notes(pkg, part, op.get("text"), expected=op.get("expected_text"), append=op.get("append", False))
+        return {"op": kind, "slide": int(op["slide"]), **result}
     if kind == "add_slide":
         layouts = pp_layouts(pkg)
         lay = _pick_layout(layouts, str(op.get("role") or "content"), op.get("layout"))
         part, n = _new_slide_from_layout(pkg, lay["part"], position=op.get("position"))
         filled = pp_fill_slide(pkg, part, title=op.get("title"), subtitle=op.get("subtitle"),
                                bullets=op.get("bullets"), body=op.get("body"))
+        if "notes" in op:
+            pp_set_notes(pkg, part, op["notes"])
         return {"op": kind, "slide": n, "layout": lay["name"], "filled": filled}
     if kind == "duplicate_slide":
         if op.get("slide") is None:
             raise EditError("duplicate_slide necesita «slide» (la lámina a copiar)")
-        part, n = pp_duplicate_slide(pkg, op["slide"], op.get("position"))
+        part, n = pp_duplicate_slide(pkg, op["slide"], op.get("position"),
+                                     include_scoped_background=op.get("include_scoped_background", False))
         if any(k in op for k in ("title", "subtitle", "bullets", "body")):
             # Reemplazo de texto SOLO en los placeholders indicados; el resto se copia tal cual.
             root = pkg.xml(part)
@@ -2793,6 +4394,8 @@ def pptx_apply_slide_op(pkg: OfficePackage, op: Dict[str, Any]) -> Optional[Dict
                         or str(op.get("body", "")).split("\n")
                     _fill_placeholder(el, lines)
             pkg.touch(part)
+        if "notes" in op:
+            pp_set_notes(pkg, part, op["notes"])
         return {"op": kind, "source": int(op["slide"]), "slide": n}
     if kind == "delete_slide":
         if op.get("slide") is None:
@@ -2814,7 +4417,9 @@ def pptx_apply_slide_op(pkg: OfficePackage, op: Dict[str, Any]) -> Optional[Dict
             targets = [op["slide"]]
         elif targets == "all":
             targets = list(range(1, len(pp_slide_parts(pkg)) + 1))
-        done = [pp_set_slide_background(pkg, s, op["color"]) for s in targets]
+        if not isinstance(targets, list) or not targets:
+            raise EditError("«slides» requiere una lista no vacía o «all»")
+        done = [pp_set_slide_background(pkg, s, op["color"], scoped=op.get("slides") != "all") for s in targets]
         return {"op": kind, "slides": [d["slide"] for d in done], "fill": _norm_hex(op["color"])}
     return None
 
@@ -2825,9 +4430,11 @@ def pptx_apply(pkg: OfficePackage, op: Dict[str, Any]) -> Dict[str, Any]:
         find, repl = op.get("find"), op.get("replace", "")
         if find is None:
             raise EditError("replace_text necesita «find»")
-        ignore_case = bool(op.get("ignore_case", False))
+        ignore_case = op.get("ignore_case", False)
         parts = pp_slide_parts(pkg)
-        slides = [int(op["slide"])] if op.get("slide") is not None else list(range(1, len(parts) + 1))
+        if "slide" in op and type(op["slide"]) is not int:
+            raise EditError("«slide» debe ser un entero (1 = la primera)")
+        slides = [op["slide"]] if "slide" in op else list(range(1, len(parts) + 1))
         cands = []
         for n in slides:
             part = _pp_slide_part(pkg, n)
@@ -2843,14 +4450,9 @@ def pptx_apply(pkg: OfficePackage, op: Dict[str, Any]) -> Dict[str, Any]:
                         cands.append((n, part, el, ap, pos))
         if not cands:
             raise EditError(f"no encontré «{find}» en las láminas indicadas. Usa inspect con query")
-        if not op.get("all"):
-            if op.get("occurrence") is None and len(cands) > 1:
-                raise EditError(f"«{find}» aparece {len(cands)} veces (láminas {sorted({c[0] for c in cands})}); "
-                                "indica «slide», «shape», «occurrence» o «all»: true")
-            k = int(op.get("occurrence") or 1)
-            if not 1 <= k <= len(cands):
-                raise EditError(f"occurrence={k} fuera de rango (hay {len(cands)})")
-            cands = [cands[k - 1]]
+        slide_numbers = sorted({c[0] for c in cands})
+        cands = _select_matches(op, cands, f"«{find}» aparece {len(cands)} veces (láminas {slide_numbers}). "
+                                "Indica «slide», «shape», «occurrence» o «all»: true")
         where = []
         for n, part, el, ap, pos in sorted(cands, key=lambda c: (c[0], id(c[3]), -c[4])):
             replace_range_inplace(pptx_segments(ap), pos, pos + len(find), repl, is_word=False)
@@ -2949,31 +4551,13 @@ def pptx_apply(pkg: OfficePackage, op: Dict[str, Any]) -> Dict[str, Any]:
         return {"op": kind, **label, "fill": op.get("color") or "none"}
 
     if kind == "set_text_format":
-        fmt = {k: op[k] for k in ("size_pt", "bold", "italic", "underline", "color", "font") if k in op}
-        if not fmt:
-            raise EditError("set_text_format necesita size_pt, bold, italic, underline, color o font")
-        touched = 0
-        for ap in _pp_paras(el):
-            text = "".join(s.text for s in pptx_segments(ap))
-            if op.get("find") and op["find"] not in text:
-                continue
-            for r in [x for x in ap if x.tag in (A("r"), A("fld"))]:
-                t = r.find(A("t"))
-                if op.get("find") and (t is None or op["find"] not in (t.text or "")) and not op.get("whole_paragraph"):
-                    continue
-                rpr = r.find(A("rPr"))
-                if rpr is None:
-                    rpr = etree.Element(A("rPr"), lang="es-PE")
-                    r.insert(0, rpr)
-                _a_apply_rpr(rpr, fmt)
-                touched += 1
-        if not touched:
-            raise EditError("no había texto que formatear" + (f" con «{op['find']}»" if op.get("find") else ""))
+        result = _ppt_format_text(el, op)
         pkg.touch(part)
-        return {"op": kind, **label, "runs_formatted": touched, "format": fmt}
+        return {"op": kind, **label, **result}
 
     raise EditError(f"operación desconocida para pptx: «{kind}». Usa replace_text, set_shape_text, set_geometry, "
-                    "set_fill, set_text_format, add_slide, duplicate_slide, delete_slide, move_slide, "
+                    "set_fill, set_text_format, insert_textbox, insert_shape, set_slide_notes, "
+                    "add_slide, duplicate_slide, delete_slide, move_slide, "
                     "set_slide_background o list_layouts")
 
 
@@ -2985,12 +4569,20 @@ def inspect(path: str, **kw) -> Dict[str, Any]:
     if fmt == "pdf":
         raise EditError("inspect trabaja con docx, xlsx y pptx; para PDF usa render")
     pkg = OfficePackage(path)
+    if "range" in kw and fmt != "xlsx":
+        raise EditError("«range» requiere una hoja de Excel")
+    if "table" in kw or "row" in kw or "col" in kw:
+        if fmt != "docx" or "table" not in kw:
+            raise EditError("indica una tabla de Word para consultar filas y columnas")
+        return _inspect_word_table(pkg, kw)
     if fmt == "docx":
         return docx_inspect(pkg, query=kw.get("query"), start=int(kw.get("start", 0)), limit=int(kw.get("limit", 200)),
                             detail=bool(kw.get("detail", False)), scope=kw.get("scope", "body"))
     if fmt == "xlsx":
-        return xlsx_inspect(pkg, query=kw.get("query"), limit=int(kw.get("limit", 300)), sheet=kw.get("sheet"))
-    return pptx_inspect(pkg, query=kw.get("query"), slide=kw.get("slide"), limit=int(kw.get("limit", 400)))
+        return xlsx_inspect(pkg, query=kw.get("query"), limit=int(kw.get("limit", 300)),
+                            sheet=kw.get("sheet"), area=kw.get("range"))
+    return pptx_inspect(pkg, query=kw.get("query"), slide=kw.get("slide"), limit=int(kw.get("limit", 400)),
+                        detail=bool(kw.get("detail", False)))
 
 
 def edit(src: str, dst: str, ops: List[Dict[str, Any]], *, track_changes: bool = False,
@@ -3006,6 +4598,7 @@ def edit(src: str, dst: str, ops: List[Dict[str, Any]], *, track_changes: bool =
     pkg = OfficePackage(src)
     date = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     applied, errors, state = [], [], {}
+    outline = _outline_snapshot(pkg) if fmt == "docx" else None
     for i, op in enumerate(ops):
         try:
             if not isinstance(op, dict) or "op" not in op:
@@ -3033,6 +4626,12 @@ def edit(src: str, dst: str, ops: List[Dict[str, Any]], *, track_changes: bool =
                 "note": "No se escribió ningún archivo (edición atómica). Corrige la operación que falló y reintenta."}
     if not applied:
         return {"ok": False, "written": False, "applied": [], "errors": errors}
+    try:
+        updates = _refresh_outline(outline)
+    except EditError as exc:
+        # A partial write must not leave a misleading table of contents.
+        errors.append({"index": None, "op": "word_contents", "error": str(exc)})
+        return {"ok": False, "written": False, "applied": [], "errors": errors}
     changed = pkg.save(dst)
     # autocomprobación: el ZIP abre y cada parte tocada vuelve a parsear
     check = OfficePackage(dst)
@@ -3040,7 +4639,8 @@ def edit(src: str, dst: str, ops: List[Dict[str, Any]], *, track_changes: bool =
         if check.has(name) and name.endswith((".xml", ".rels")):
             etree.fromstring(check.data[name], _PARSER)
     return {"ok": not errors, "written": True, "dst": dst, "applied": applied, "errors": errors,
-            "changed_parts": changed, "track_changes": bool(track_changes)}
+            "changed_parts": changed, "track_changes": bool(track_changes),
+            **({"index_updates": updates} if updates else {})}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3081,8 +4681,11 @@ def soffice_convert(src: str, outdir: str, target: str = "pdf", timeout: int = 1
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
-            raise EditError(f"LibreOffice tardó más de {timeout} s convirtiendo «{os.path.basename(src)}»")
+            raise RendererLimit(f"LibreOffice tardó más de {timeout} s en la conversión")
         if r.returncode != 0:
+            if r.returncode in (-9, 137) or re.search(r"std::bad_alloc|cannot allocate memory|out of memory",
+                                                       r.stderr or "", re.I):
+                raise RendererLimit("se interrumpió la conversión de LibreOffice por falta de recursos")
             raise EditError(f"LibreOffice falló convirtiendo {os.path.basename(src)} (código {r.returncode}): {(r.stderr or r.stdout)[-300:]}")
         generated = os.path.join(attempt, os.path.basename(out))
         try:
@@ -3417,6 +5020,7 @@ def xlsx_changes(A_: OfficePackage, B_: OfficePackage, limit: int = 60) -> List[
     out = []
     sa = {s["name"]: s["part"] for s in xl_sheets(A_)}
     sb = {s["name"]: s["part"] for s in xl_sheets(B_)}
+    same_value = _xl_rules().same_scalar
     for name in sorted(set(sa) | set(sb)):
         if name not in sa or name not in sb:
             out.append({"type": "hoja " + ("nueva" if name in sb else "borrada"), "sheet": name})
@@ -3424,7 +5028,8 @@ def xlsx_changes(A_: OfficePackage, B_: OfficePackage, limit: int = 60) -> List[
         ca, cb = xlsx_cells(A_, sa[name]), xlsx_cells(B_, sb[name])
         for ref in sorted(set(ca) | set(cb), key=lambda r: (int(_REF_RE.match(r).group(2)), col_to_idx(_REF_RE.match(r).group(1)))):
             x, y = ca.get(ref, {}), cb.get(ref, {})
-            if (x.get("value"), x.get("formula")) != (y.get("value"), y.get("formula")):
+            if (x.get("formula") != y.get("formula") or
+                    not same_value(x.get("value"), y.get("value"))):
                 out.append({"type": "valor", "cell": f"{name}!{ref}", "before": x.get("value"), "after": y.get("value"),
                             "formula_before": x.get("formula"), "formula_after": y.get("formula")})
             elif x.get("s") != y.get("s"):
@@ -3453,6 +5058,13 @@ def pptx_changes(A_: OfficePackage, B_: OfficePackage, limit: int = 60) -> List[
                                     "rpr": "".join(etree.tostring(r).decode() for r in el.iter(A("rPr")))}
             return res
         sa, sb = shapes(A_, pa[n - 1]), shapes(B_, pb[n - 1])
+        try:
+            previous, current = _slide_notes(A_, pa[n - 1])[2], _slide_notes(B_, pb[n - 1])[2]
+            if previous != current:
+                out.append({"type": "notas del orador", "slide": n, "shape": "Notas",
+                            "before": len(previous), "after": len(current)})
+        except EditError:
+            pass  # A nonstandard notes page does not prevent comparing visible shapes.
         for sid in sorted(set(sa) | set(sb), key=lambda v: int(v) if str(v).isdigit() else 0):
             x, y = sa.get(sid), sb.get(sid)
             if x is None or y is None:
@@ -3483,28 +5095,81 @@ def semantic_changes(before: str, after: str) -> List[Dict[str, Any]]:
     return []
 
 
+def _xl_selected_cells(pkg, specs):
+    sheets = xl_sheets(pkg)
+    by_name = {s["name"]: s["part"] for s in sheets}
+    parts, selected = {}, {}
+    for spec in specs:
+        if not isinstance(spec, str) or not spec or len(spec) > 128:
+            raise EditError("se necesita una dirección de Excel como Hoja!C5")
+        name, sep, raw = spec.rpartition("!")
+        if not sep:
+            name = sheets[0]["name"]
+        elif name not in by_name and re.fullmatch(r"'(?:[^']|'')+'", name):
+            name = name[1:-1].replace("''", "'")
+        if name not in by_name:
+            selected[spec] = {"error": f"hoja «{name}» no existe"}
+            continue
+        ref = parse_ref(raw)[0]
+        group = parts.setdefault(by_name[name], {})
+        if ref in group:
+            raise EditError(f"dirección duplicada en las comprobaciones de {spec}")
+        group[ref] = spec
+    for part, refs in parts.items():
+        found = xlsx_cells(pkg, part, refs)
+        for ref, spec in refs.items():
+            selected[spec] = found.get(ref, {"value": None, "formula": None})
+    return selected
+
+
 def recalc_values(path: str, cells: List[str]) -> Dict[str, Any]:
-    """Recalcula una COPIA con LibreOffice y devuelve los valores de `cells` ("Hoja1!C5" o "C5")."""
-    tmp = tempfile.mkdtemp(prefix="sira-recalc-")
-    try:
+    """Recalcula una COPIA con LibreOffice y devuelve los valores de cells."""
+    with tempfile.TemporaryDirectory(prefix="sira-recalc-") as tmp:
         src = os.path.join(tmp, "in_" + os.path.basename(path))
         shutil.copy(path, src)
         out = soffice_convert(src, os.path.join(tmp, "out"), "xlsx")
-        pkg = OfficePackage(out)
-        sheets = xl_sheets(pkg)
-        res = {}
-        for spec in cells:
-            sheet, ref = (spec.split("!", 1) if "!" in spec else (sheets[0]["name"], spec))
-            sheet = sheet.strip("'")
-            part = next((s["part"] for s in sheets if s["name"] == sheet), None)
-            if part is None:
-                res[spec] = {"error": f"hoja «{sheet}» no existe"}
-                continue
-            c = _xl_get_cell(pkg.xml(part), ref, create=False)
-            res[spec] = _xl_cell_value(c, _xl_shared_strings(pkg))[0] if c is not None else None
-        return res
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        results = {}
+        for spec, cell in _xl_selected_cells(OfficePackage(out), cells).items():
+            if "error" in cell:
+                results[spec] = cell
+            elif cell.get("type") == "e" or (cell["formula"] is not None and cell["value"] is None):
+                results[spec] = {"error": cell["value"] or "fórmula sin resultado"}
+            else:
+                results[spec] = cell["value"]
+        return results
+
+
+def _xl_verify(path, fmt, kind, expected):
+    if fmt != "xlsx" or not isinstance(expected, dict) or not 1 <= len(expected) <= 200:
+        return [{"check": f"{kind} requiere un libro y de 1 a 200 direcciones de Excel", "ok": False}]
+    try:
+        native = _xl_selected_cells(OfficePackage(path), expected)
+        recalculated = recalc_values(path, list(expected)) if kind == "cells" else {}
+    except RendererLimit:
+        raise
+    except EditError as exc:
+        return [{"check": str(exc), "ok": False}]
+    checks = []
+    for spec, want in expected.items():
+        cell = native[spec]
+        if kind == "formulas":
+            expr = cell.get("formula")
+            got = ("=" + expr) if expr is not None else None
+            ok = (isinstance(want, str) and want.startswith("=") and len(want) > 1
+                  and not want.startswith("=(compartida si=") and got == want)
+            label = "fórmula guardada"
+        else:
+            got = recalculated[spec]
+            rules = _xl_rules()
+            # LibreOffice can coerce types on an XLSX round-trip. Literal
+            # cells must agree in the delivered XML and in the working copy.
+            ok = "error" not in cell and rules.same_scalar(got, want, recalc=True)
+            if cell.get("formula") is None:
+                ok = ok and cell.get("type") != "e" and rules.same_scalar(cell.get("value"), want)
+            label = "recalculado"
+        checks.append({"check": f"{spec} = {repr(want)[:150]} ({label})", "ok": ok,
+                       "detail": f"valor: {repr(got)[:150]}"})
+    return checks
 
 
 def _norm_ws(s: str) -> str:
@@ -3734,15 +5399,11 @@ def verify(before: Optional[str], after: str, outdir: str, dpi: int = 110, expec
         vb = report["visual"]
         checks.append({"check": "misma cantidad de páginas", "ok": vb["page_count_before"] == vb["page_count_after"],
                        "detail": f"{vb['page_count_before']} → {vb['page_count_after']}"})
-    if expect.get("cells") and fmt == "xlsx":
-        vals = recalc_values(after, list(expect["cells"].keys()))
-        for spec, want in expect["cells"].items():
-            got = vals.get(spec)
-            if isinstance(want, (int, float)) and isinstance(got, (int, float)):
-                ok = abs(float(got) - float(want)) <= 1e-6 * max(1.0, abs(float(want)))
-            else:
-                ok = str(got) == str(want)
-            checks.append({"check": f"{spec} = {want} (recalculado)", "ok": ok, "detail": f"valor: {got}"})
+    for key in ("cells", "formulas"):
+        if key in expect:
+            results = _xl_verify(after, fmt, key, expect[key])
+            checks.extend(results)
+            report[key] = {"checked": len(results), "ok": bool(results) and all(c["ok"] for c in results)}
     if expect.get("allowed_parts") and "parts" in report:
         allowed = set(expect["allowed_parts"])
         bad = [n for n in report["parts"]["changed"] + report["parts"]["added"] + report["parts"]["removed"] if n not in allowed]
@@ -3751,6 +5412,20 @@ def verify(before: Optional[str], after: str, outdir: str, dpi: int = 110, expec
     if "charts" in expect:
         checks.extend(chart_checks(OfficePackage(after), fmt, expect["charts"]) if fmt in ("xlsx", "pptx")
                       else [{"check": "gráficas nativas requieren XLSX o PPTX", "ok": False}])
+    if "tables" in expect:
+        tables = _word_table_checks(OfficePackage(after) if fmt == "docx" else None, expect["tables"])
+        report["tables"] = {"ok": all(item["ok"] for item in tables), "checked": len(tables)}
+        checks.extend(tables)
+    if "slide_styles" in expect:
+        styles = _slide_style_checks(OfficePackage(after) if fmt == "pptx" else None,
+                                      OfficePackage(before) if before and detect_format(before) == "pptx" else None,
+                                      expect["slide_styles"])
+        report["slide_styles"] = {"ok": all(item["ok"] for item in styles), "checked": len(styles)}
+        checks.extend(styles)
+    if "notes" in expect:
+        notes = _notes_checks(OfficePackage(after) if fmt == "pptx" else None, expect["notes"])
+        report["notes"] = {"ok": all(item["ok"] for item in notes), "checked": len(notes)}
+        checks.extend(notes)
     report["checks"] = checks
     report["ok"] = all(c["ok"] for c in checks)
     report["summary"] = summarize(report)
@@ -3872,6 +5547,8 @@ def main(argv: List[str]) -> int:
         else:
             args = json.load(sys.stdin)
         result = _dispatch(cmd, args)
+    except RendererLimit as exc:
+        result = {"ok": False, "error": str(exc), "infra": True, "code": "renderer_resource_limit"}
     except EditError as exc:
         result = {"ok": False, "error": str(exc)}
     except KeyError as exc:

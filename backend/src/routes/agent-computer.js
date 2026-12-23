@@ -34,7 +34,7 @@ const {
   chromeMaximizeOrLaunch,
 } = require('../services/computer/chrome-desktop-flags');
 const { desktopAppFocusCommand } = require('../services/computer/desktop-app-focus');
-const { sanitizeNavigateUrl, classifyNavigationFailure } = require('../services/computer/navigate-url');
+const { sanitizeNavigateUrl, classifyNavigationFailure, browserSourceAddress } = require('../services/computer/navigate-url');
 
 const pexec = promisify(execFile);
 const router = express.Router();
@@ -566,6 +566,51 @@ router.post('/sessions/:id/action', requireFlag, authenticateToken, async (req, 
   }
 });
 
+
+// Explicit user action only. This endpoint never provisions a desktop, loads
+// the page from the network, saves a memory or submits a message.
+router.get('/browser-source', requireFlag, authenticateToken, async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  try {
+    const session = await existingMemberDesktop(req, res);
+    if (!session) return;
+    const identity = identityFor(req);
+    const paused = () => loginHandoff.getTakeover({ identity }).active;
+    const unavailable = () => res.status(409).json({ error: 'browser_source_unavailable' });
+    if (paused()) return unavailable();
+    const tabId = req.query.tabId;
+    const { activePageAddress } = require('../services/computer/live-page');
+    const url = browserSourceAddress(await activePageAddress(session, tabId, process.env, requestAbortSignal(req)));
+    if (!url || paused()) return unavailable();
+    return res.json({ ok: true, userId: memberId(req), conversationId: identity.conversationId,
+      sessionId: session.sessionId, tabId, url });
+  } catch (err) {
+    return failComputer(res, browserFailure(err, 'browser_source_failed'), 'browser_source_failed');
+  }
+});
+
+// The query is ephemeral. No new session, handoff, browser navigation,
+// memory, action transcript or automatic provider request for this lookup.
+router.post('/browser-find', requireFlag, authenticateToken, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const { validSearch } = require('../services/computer/find-in-page');
+    if (!validSearch(req.body)) return res.status(400).json({ error: 'browser_action_invalid' });
+    const session = await existingMemberDesktop(req, res);
+    if (!session) return;
+    const identity = identityFor(req);
+    const paused = () => loginHandoff.getTakeover({ identity }).active;
+    const unavailable = () => res.status(409).json({ error: 'browser_find_unavailable' });
+    if (paused()) return unavailable();
+    const { findActiveText } = require('../services/computer/live-page');
+    const result = await findActiveText(session, req.body, requestAbortSignal(req), paused);
+    if (!result || paused()) return unavailable();
+    return res.json({ ok: true, userId: memberId(req), conversationId: identity.conversationId,
+      sessionId: session.sessionId, tabId: req.body.tabId, result });
+  } catch (err) {
+    return failComputer(res, browserFailure(err, 'browser_find_failed'), 'browser_find_failed');
+  }
+});
 
 // Live browser progress for the side-panel chip ("Viendo google.com - clic -
 // paso 3"). Read-only and side-effect free: never creates a session, only

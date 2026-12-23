@@ -1,5 +1,6 @@
 'use strict';
 
+const { toPdfJsData } = require('../../utils/pdf-js-input');
 const { extname } = require('node:path');
 const { screenshotContentBlock } = require('./browser-check');
 
@@ -32,7 +33,7 @@ async function extractPdfText(buffer, { pdfParseImpl = null } = {}) {
   // parser without native/network dependencies.
   // eslint-disable-next-line global-require
   const parse = pdfParseImpl || require('pdf-parse');
-  const result = await parse(buffer);
+  const result = await parse(toPdfJsData(buffer));
   return {
     pages: Number(result?.numpages) || null,
     text: String(result?.text || '').replace(/\u0000/g, '').trim().slice(0, MAX_PDF_TEXT_CHARS),

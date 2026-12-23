@@ -33,7 +33,7 @@ const checkpointServiceDefault = require('./checkpoint-service');
 const { createSandboxClient } = require('./sandbox-provider');
 const {
   createSessionService,
-  snapshotIsResumable,
+  snapshotForRun,
 } = require('./session-service');
 const autonomousRunPolicy = require('./autonomous-run-policy');
 const usageLedger = require('./usage-ledger');
@@ -299,6 +299,9 @@ function guardedCheckpointService(service, signal) {
  */
 async function processCodexRunJob({
   runId,
+  jobId,
+  disableMemory = true,
+  recordPlanCheck,
   prisma = defaultPrisma,
   eventStore = eventStoreDefault,
   runAgentLoop,
@@ -323,10 +326,19 @@ async function processCodexRunJob({
   // Idempotency: only a freshly-queued run should be processed.
   if (queuedRun.status !== 'queued') return { status: queuedRun.status, skipped: true };
 
+  // A previous job can arrive after a restart or permission decision. Only
+  // the delivery the database expects may take ownership. The initial worker
+  // can beat the HTTP enqueue acknowledgement, so bind its id in this claim.
+  if (jobId && (queuedRun.jobId || runId) !== jobId) {
+    return { status: queuedRun.status, skipped: true, claimLost: true };
+  }
+  const expected = jobId === runId ? { OR: [{ jobId: null }, { jobId }] } : jobId ? { jobId } : {};
+  const delivery = jobId ? { jobId } : {};
+  const running = { id: runId, status: 'running', ...delivery };
   const startedAt = new Date(nowIso(clock));
   const claim = await prisma.codexRun.updateMany({
-    where: { id: runId, status: 'queued' },
-    data: { status: 'running', startedAt },
+    where: { id: runId, status: 'queued', ...expected },
+    data: { status: 'running', startedAt, ...delivery },
   });
   if (claim?.count !== 1) {
     const current = await prisma.codexRun.findUnique({ where: { id: runId } }).catch(() => null);
@@ -350,13 +362,13 @@ async function processCodexRunJob({
 
   async function isCancelled() {
     const fresh = await prisma.codexRun.findUnique({ where: { id: runId } }).catch(() => null);
-    return fresh?.status === 'cancelled';
+    return fresh?.status === 'cancelled' || Boolean(jobId && fresh && fresh.jobId !== jobId);
   }
 
   async function finishCancelled() {
     if (!controller.signal.aborted) controller.abort(new CancelledRunError('setup'));
     await prisma.codexRun
-      .update({ where: { id: runId }, data: { finishedAt: new Date(nowIso(clock)) } })
+      .updateMany({ where: { id: runId, status: 'cancelled', ...delivery }, data: { finishedAt: new Date(nowIso(clock)) } })
       .catch(() => {});
     return { status: 'cancelled' };
   }
@@ -388,10 +400,18 @@ async function processCodexRunJob({
   };
 
   await assertRunActive('run load');
-  project = run.projectId
-    ? await prisma.codexProject.findUnique({ where: { id: run.projectId } }).catch(() => null)
+  // Ownership can change between enqueue and dispatch. Do not hand tools
+  // a stale workspace or publish completion signals to a different owner.
+  const loadedProject = run.projectId && run.userId
+    ? await prisma.codexProject.findUnique({
+      where: { id: run.projectId, userId: run.userId, deletedAt: null },
+    })
     : null;
   await assertRunActive('project load');
+  if (!loadedProject || loadedProject.id !== run.projectId || loadedProject.userId !== run.userId || loadedProject.deletedAt) {
+    throw new Error('No se encontró el proyecto activo de esta tarea.');
+  }
+  project = loadedProject;
 
   const agentRun = {
     ...run,
@@ -443,10 +463,11 @@ async function processCodexRunJob({
   } catch (err) {
     if (err?.code === 'CODEX_RUN_CANCELLED' || err?.isTimeout) throw err;
     const error = String(err?.message || err);
-    await prisma.codexRun.update({
-      where: { id: runId },
+    const failed = await prisma.codexRun.updateMany({
+      where: running,
       data: { status: 'error', error, finishedAt: new Date(nowIso(clock)) },
     });
+    if (failed?.count !== 1) return { status: 'cancelled', raced: true };
     await eventStore.appendEvent(runId, 'run_status', { status: 'error' }, { prisma });
     await publishTerminalSignals({
       run,
@@ -464,9 +485,20 @@ async function processCodexRunJob({
   let nativeSessionService = sessionService;
   let nativeResumeSnapshot = null;
   let nativeCheckpointService = checkpointService;
+  let memoryVeto = true;
 
   if (adapter === nativeCodexAdapter) {
     await assertRunActive('native setup');
+    // A queued flag cannot grant permission. Re-read the current profile
+    // with the same timeout and cancellation guard as other setup work.
+    if (disableMemory === false) {
+      const { admissionVeto, optionalMemory } = require('./user-memory');
+      memoryVeto = await runSetupPhase('memory preference', async () => {
+        if (await admissionVeto({ userId: run.userId, prisma, env })) return true;
+        if (run.mode !== 'plan') return false;
+        return !await optionalMemory(() => recordPlanCheck(startedAt.getTime()));
+      });
+    }
     nativeRunner = nativeRunner || createSandboxClient();
     nativeRunner = guardedRunner(nativeRunner, controller.signal);
     nativeCheckpointService = guardedCheckpointService(checkpointService, controller.signal);
@@ -474,27 +506,20 @@ async function processCodexRunJob({
       nativeSessionService = nativeSessionService || createSessionService({ db: prisma, clock });
     }
 
-    if (
-      nativeSessionService
-      && resumeSnapshot?.sessionId === run.id
-      && Number.isSafeInteger(resumeSnapshot.cursorSeq)
-    ) {
-      try {
-        const stored = await runSetupPhase('session read', () => nativeSessionService.readSnapshot({
-          projectId: run.projectId,
-          sessionId: run.id,
-        }));
-        if (
-          snapshotIsResumable(stored)
-          && stored.cursorSeq === resumeSnapshot.cursorSeq
-          && (!resumeSnapshot.checkpointSha || stored.checkpointSha === resumeSnapshot.checkpointSha)
-        ) {
-          nativeResumeSnapshot = stored.loopState || null;
-        }
-      } catch (error) {
-        if (error?.code === 'CODEX_RUN_CANCELLED' || error?.isTimeout) throw error;
-        // The loop falls back to the latest durable context_snapshot event.
+    if (resumeSnapshot) {
+      // A resume is not a new instruction. If its cursor has changed, an
+      // unverified fallback could replay work or reuse another project.
+      const snapshotError = 'No se pudo verificar el estado guardado de esta tarea.';
+      if (!nativeSessionService || resumeSnapshot.sessionId !== run.id) throw new Error(snapshotError);
+      const stored = await runSetupPhase('session read', () => nativeSessionService.readSnapshot({
+        projectId: run.projectId,
+        sessionId: run.id,
+      }));
+      if (!snapshotForRun(stored, run) || stored.cursorSeq !== resumeSnapshot.cursorSeq ||
+        (stored.checkpointSha ?? null) !== (resumeSnapshot.checkpointSha ?? null)) {
+        throw new Error(snapshotError);
       }
+      nativeResumeSnapshot = stored.loopState || null;
     }
 
     if (run.mode === 'build' && defaultOnFeature(env, 'CODEX_RUN_BRANCHES')) {
@@ -560,10 +585,11 @@ async function processCodexRunJob({
       await assertRunActive('branch result');
       if (!branch?.ok) {
         const error = `run branch setup failed (${branch?.code || 'unknown'}): ${String(branch?.detail || '').slice(0, 1000)}`;
-        await prisma.codexRun.update({
-          where: { id: runId },
+        const failed = await prisma.codexRun.updateMany({
+          where: running,
           data: { status: 'error', error, finishedAt: new Date(nowIso(clock)) },
         });
+        if (failed?.count !== 1) return { status: 'cancelled', raced: true };
         await eventStore.appendEvent(runId, 'run_status', { status: 'error' }, { prisma });
         await publishTerminalSignals({
           run,
@@ -656,6 +682,7 @@ async function processCodexRunJob({
         prisma,
         eventStore,
         env: runtimeEnv,
+        disableMemory: memoryVeto,
         clock,
         runner: nativeRunner,
         checkpointService: nativeCheckpointService,
@@ -685,7 +712,7 @@ async function processCodexRunJob({
   // only stamp finishedAt — emitting again would duplicate the terminal event.
   if (await isCancelled()) {
     await prisma.codexRun
-      .update({ where: { id: runId }, data: { finishedAt: new Date(nowIso(clock)) } })
+      .updateMany({ where: { id: runId, status: 'cancelled', ...delivery }, data: { finishedAt: new Date(nowIso(clock)) } })
       .catch(() => {});
     // cancelRun owns the terminal event, webhook, metric and fallback ledger.
     // Re-publishing here would double-count the same cancellation.
@@ -701,7 +728,7 @@ async function processCodexRunJob({
   // someone else already finalized it, so we MUST NOT emit a second run_status
   // (which would duplicate the terminal event and could revert `cancelled`).
   const flip = await prisma.codexRun.updateMany({
-    where: { id: runId, status: 'running' },
+    where: running,
     data: {
       status,
       error: errorMsg,
@@ -844,7 +871,7 @@ async function processCodexRunJob({
 
   let autoContinuedRunId = null;
   let autoContinueError = null;
-  if (status === 'waiting_approval' && runtimePolicy.autoExecute) {
+  if (run.mode === 'plan' && status === 'waiting_approval' && runtimePolicy.autoExecute) {
     try {
       const service = runService || require('./run-service');
       const buildRun = await service.createRun({
@@ -857,6 +884,7 @@ async function processCodexRunJob({
         reasoningEffort: run.reasoningEffort,
         planRunId: run.id,
         autoExecute: true,
+        disableMemory: memoryVeto,
         db: prisma,
       });
       autoContinuedRunId = buildRun?.id || null;
@@ -910,12 +938,12 @@ async function processCodexRunJob({
 
     const error = String(err?.message || err).slice(0, 2000);
     const flip = await prisma.codexRun.updateMany({
-      where: { id: runId, status: 'running' },
+      where: running,
       data: { status: 'error', error, finishedAt: new Date(nowIso(clock)) },
     }).catch(() => ({ count: 0 }));
     if (flip?.count === 1) {
       await eventStore.appendEvent(runId, 'run_status', { status: 'error' }, { prisma }).catch(() => {});
-      await publishTerminalSignals({
+      if (project) await publishTerminalSignals({
         run,
         project,
         status: 'error',

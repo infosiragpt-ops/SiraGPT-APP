@@ -116,7 +116,7 @@ function sameParts(before, after, names) {
 
 // A transport/ZIP success is not an edit. Ignore packaging timestamps and
 // core metadata so a repacked unchanged document cannot become a deliverable.
-function verifyContentChanged(before, after, format, instruction = '') {
+function verifyContentChanged(before, after, format, instruction = '', { redesign = false } = {}) {
   if (!Buffer.isBuffer(before) || !Buffer.isBuffer(after) || !after.length) return { passed: false, reason: 'missing_buffer' };
   if (before.equals(after)) return { passed: false, reason: 'unchanged_document' };
   if (!['docx', 'pptx', 'xlsx'].includes(format)) return { passed: true, scope: 'bytes_changed_only' };
@@ -138,6 +138,7 @@ function verifyContentChanged(before, after, format, instruction = '') {
           return { passed: false, reason: 'unauthorized_word_delta' };
         return { passed: true, scope: 'requested_word_delta_and_unchanged_other_parts' };
       }
+      if (redesign) return require('../docx-engine/redesign-proof').checkWordRedesign(a, b);
       return require('../docx-engine/preservation').checkRunnerDocx(a, b);
     }
     return { passed: true, scope: 'package_content_changed_only' };

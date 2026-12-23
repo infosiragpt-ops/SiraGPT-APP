@@ -150,6 +150,25 @@ function mcpToolName(toolName, args) {
   return null;
 }
 
+// Receipts and transcripts are durable. Do not copy arbitrary tool inputs
+// (document bodies, headers, environment, shell arguments or credentials).
+// Approval still binds the full effective arguments via permissionBindingHash.
+function permissionPreview(name, args) {
+  const input = asObject(args);
+  const argsPreview = {};
+  const target = mcpToolName(name, input);
+  if (target) argsPreview.tool = target.slice(0, 160);
+  if (typeof input.path === 'string' && /^[\w./ -]{1,180}$/.test(input.path) &&
+      !/(?:^|\/)\.|secret|credential|token|passwd|password|private|\.pem\b|\.key\b/i.test(input.path)) {
+    argsPreview.path = input.path;
+  }
+  const cmd = Array.isArray(input.cmd) ? input.cmd.join(' ') : input.command;
+  if (typeof cmd === 'string' && /^(?:git (?:status|diff|log)|(?:npm|yarn|pnpm) (?:run )?(?:build|test|lint|typecheck))$/.test(cmd)) {
+    argsPreview.command = cmd;
+  }
+  return { humanDescription: `Ejecutar ${target || name}`, argsPreview };
+}
+
 function mcpAllowMatchers(project) {
   const permissions = asObject(asObject(project?.brief).permissions);
   const values = permissions.mcpAllowWithoutApproval;
@@ -210,6 +229,7 @@ function permissionBindingHash({
 }
 
 module.exports = {
+  permissionPreview,
   MAX_HOOKS,
   parseHooks,
   loadProjectHooks,

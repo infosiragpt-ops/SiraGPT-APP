@@ -4,6 +4,8 @@
  * entries like the design grid does for visual projects.
  */
 
+import { workspaceStorageKey } from "./codex-workspace-identity"
+
 export type CodexProjectKind = "local-folder" | "project"
 
 export type CodexProjectEntry = {
@@ -52,38 +54,43 @@ function safeParse(raw: string | null): CodexProjectEntry[] {
   }
 }
 
-export function listCodexProjects(): CodexProjectEntry[] {
+export function listCodexProjects(ownerId?: string): CodexProjectEntry[] {
   const store = storage()
   if (!store) return []
-  const rows = safeParse(store.getItem(STORAGE_KEY))
-  return rows.sort((a, b) => b.updatedAt - a.updatedAt)
+  try {
+    const rows = safeParse(store.getItem(workspaceStorageKey(STORAGE_KEY, ownerId)))
+    return rows.sort((a, b) => b.updatedAt - a.updatedAt)
+  } catch {
+    return []
+  }
 }
 
-export function upsertCodexProject(entry: Omit<CodexProjectEntry, "updatedAt"> & { updatedAt?: number }): CodexProjectEntry[] {
+export function upsertCodexProject(entry: Omit<CodexProjectEntry, "updatedAt"> & { updatedAt?: number }, ownerId?: string): CodexProjectEntry[] {
   const store = storage()
   if (!store) return []
-  const existing = listCodexProjects().find((row) => row.id === entry.id)
+  const rows = listCodexProjects(ownerId)
+  const existing = rows.find((row) => row.id === entry.id)
   const next: CodexProjectEntry = {
     ...existing,
     ...entry,
     updatedAt: entry.updatedAt ?? Date.now(),
   }
-  const without = listCodexProjects().filter((row) => row.id !== next.id)
+  const without = rows.filter((row) => row.id !== next.id)
   const merged = [next, ...without].slice(0, MAX_ENTRIES)
   try {
-    store.setItem(STORAGE_KEY, JSON.stringify(merged))
+    store.setItem(workspaceStorageKey(STORAGE_KEY, ownerId), JSON.stringify(merged))
   } catch {
     /* quota — fail soft */
   }
   return merged
 }
 
-export function removeCodexProject(id: string): CodexProjectEntry[] {
+export function removeCodexProject(id: string, ownerId?: string): CodexProjectEntry[] {
   const store = storage()
   if (!store) return []
-  const merged = listCodexProjects().filter((row) => row.id !== id)
+  const merged = listCodexProjects(ownerId).filter((row) => row.id !== id)
   try {
-    store.setItem(STORAGE_KEY, JSON.stringify(merged))
+    store.setItem(workspaceStorageKey(STORAGE_KEY, ownerId), JSON.stringify(merged))
   } catch {
     /* fail soft */
   }

@@ -265,6 +265,13 @@ function boundTranscript(entries, { maxEntries, maxBytes }) {
   return { entries: bounded, encoded };
 }
 
+function snapshotForRun(snapshot, run) {
+  return snapshotIsResumable(snapshot)
+    && snapshot.sessionId === run.id && snapshot.projectId === run.projectId
+    && (snapshot.checkpointSha == null || (typeof snapshot.checkpointSha === 'string' &&
+      /^[0-9a-f]{7,64}$/i.test(snapshot.checkpointSha)));
+}
+
 function snapshotIsResumable(snapshot) {
   return Boolean(
     snapshot
@@ -601,6 +608,7 @@ module.exports = {
   artifactPaths,
   parseJsonLines,
   snapshotIsResumable,
+  snapshotForRun,
   requireSessionId,
   CodexSessionError,
   DEFAULT_MAX_ENTRIES,

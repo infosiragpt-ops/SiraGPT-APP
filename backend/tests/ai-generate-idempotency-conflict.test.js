@@ -8,9 +8,11 @@
  * finally wrote SSE frames onto that JSON response (Caddy EOF / 502
  * on /agentes).
  *
- * The generate handler is too large to load in-process, so this file
- * asserts the live wiring on source — same pattern as
- * ai-generate-chat-idor-guard.test.js.
+ * Saving the second answer under a conflicting key is refused. Running
+ * its tools anyway could silently change files. Keep the JSON rejection
+ * before SSE opens and protect the original post-hook fix. The HTTP test
+ * in scripts/workspace-qa/agent-history-http.cjs parses the whole response,
+ * verifies the resulting records and checks the file and action counters.
  */
 
 const { test } = require('node:test');
@@ -26,31 +28,16 @@ const activeStart = src.indexOf('const activeGenerateTurnKey = buildActiveGenera
 assert.ok(activeStart >= 0 && preflightIdx > activeStart, 'generate idempotency block must exist');
 const generateIdempotencySource = src.slice(activeStart, preflightIdx);
 
-test('idempotency payload conflict does not 409 or call respondGenerateTurnError', () => {
+test('a stored payload conflict exits before action dispatch without falling through to a new turn', () => {
   const conflictIdx = generateIdempotencySource.indexOf('if (duplicateTurn?.idempotencyConflict)');
-  assert.ok(conflictIdx >= 0, 'duplicateTurn idempotencyConflict branch must exist');
-  const conflictBlock = generateIdempotencySource.slice(conflictIdx, conflictIdx + 280);
-
-  assert.match(
-    conflictBlock,
-    /generateLog\.warn\(\s*'idempotency\.payload_conflict'/,
-    'conflict must log and continue as a new turn',
-  );
-  assert.doesNotMatch(
-    conflictBlock,
-    /respondGenerateTurnError/,
-    'payload conflict must not call respondGenerateTurnError',
-  );
-  assert.doesNotMatch(
-    conflictBlock,
-    /IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD/,
-    'payload conflict must not return the reused-key 409',
-  );
-  assert.doesNotMatch(
-    conflictBlock,
-    /status\(409\)/,
-    'payload conflict must not send HTTP 409',
-  );
+  const end = generateIdempotencySource.indexOf('else if (duplicateTurn?.assistantMessage)', conflictIdx);
+  assert.ok(conflictIdx >= 0 && end > conflictIdx);
+  const block = generateIdempotencySource.slice(conflictIdx, end);
+  assert.match(block, /generateLog\.warn\(\s*'idempotency\.payload_conflict'/);
+  assert.match(block, /return respondGenerateTurnError\(res, \{\s*code: 'idempotency_conflict',[\s\S]*?retryable: false/);
+  assert.doesNotMatch(block, /IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD|res\.write|setSseHeaders/);
+  assert.match(src, /if \(!res\.headersSent\) \{[\s\S]{0,150}return res\.status\(409\)\.json\(/);
+  assert.match(generateIdempotencySource, /completed_turn_check_failed[\s\S]{0,160}return res\.status\(503\)\.json\(/);
 });
 
 test('in-memory payload conflict blocks a live owner but permits a settled transport-id reuse', () => {

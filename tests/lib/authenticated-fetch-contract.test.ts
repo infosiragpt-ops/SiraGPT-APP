@@ -123,8 +123,8 @@ const RAW_FETCH_ALLOWLIST: RawFetchAllowance[] = [
   },
   {
     file: "components/document-preview.tsx",
-    reason: "Data/blob or external preview branch after trusted Sira assets use authenticatedFetch.",
-    accepts: (text) => text === "fetch(normalized)",
+    reason: "Data/blob or external preview with cancellation after trusted Sira assets use authenticatedFetch.",
+    accepts: (text) => text === "fetch(normalized, { signal })",
   },
   {
     file: "lib/document-first-page.ts",
@@ -193,7 +193,7 @@ const RAW_FETCH_ALLOWLIST: RawFetchAllowance[] = [
   {
     file: "lib/attachment-url.ts",
     reason: "Presigned external/blob asset download with a 403 re-presign retry; the presign refresh itself uses authenticatedFetch.",
-    accepts: (text) => text === "fetch(url, init)" || text === "fetch(next, init)",
+    accepts: (text) => text === 'fetch(url.href, { signal, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store", redirect: signedObject(url) ? "error" : "follow" })',
   },
   {
     file: "lib/authenticated-fetch.ts",
@@ -306,11 +306,6 @@ const RAW_FETCH_ALLOWLIST: RawFetchAllowance[] = [
     reason: "Public HEAD readiness probe.",
     accepts: (text) => text.includes("/health/ready") && isNonMutatingFetchCall(text),
   },
-  {
-    file: "lib/utils.ts",
-    reason: "Public/external blob download helper.",
-    accepts: (text) => text === "fetch(href)" || text === "fetch(href, init)",
-  },
 ]
 
 function sourceFiles(root: string): string[] {
@@ -325,6 +320,9 @@ function sourceFiles(root: string): string[] {
 
 function rawFetchCalls(file: string): string[] {
   const source = fs.readFileSync(file, "utf8")
+  // Parse only possible matches. TypeScript also normalizes Unicode escapes
+  // inside identifiers, so escaped spellings still go through the AST.
+  if (!source.includes("fetch") && !source.includes("\\u")) return []
   const parsed = ts.createSourceFile(
     file,
     source,
@@ -368,10 +366,12 @@ describe("authenticated Sira fetch contract", () => {
     expect(violations, "services bypassing the shared authenticated transport").toEqual([])
   })
 
-  it("rejects raw fetch calls across frontend trees outside the explicit public/external allowlist", () => {
-    const violations: string[] = []
-
-    for (const rootName of FETCH_SCAN_ROOTS) {
+  // Keep every source tree under the same rule. Independent cases identify
+  // the affected tree and keep a cold parse of the others out of its budget.
+  it.each(FETCH_SCAN_ROOTS)(
+    "rejects raw fetch calls in %s outside the explicit public/external allowlist",
+    (rootName) => {
+      const violations: string[] = []
       for (const file of sourceFiles(path.join(ROOT, rootName))) {
         const relative = path.relative(ROOT, file).replaceAll(path.sep, "/")
         for (const call of rawFetchCalls(file)) {
@@ -381,10 +381,9 @@ describe("authenticated Sira fetch contract", () => {
           if (!allowed) violations.push(`${relative}: ${call.slice(0, 140)}`)
         }
       }
-    }
-
-    expect(violations, "raw fetch calls require a narrow public/external exception").toEqual([])
-  })
+      expect(violations, "raw fetch calls require a narrow public/external exception").toEqual([])
+    },
+  )
 
   it("keeps required public transports on raw fetch", () => {
     const missing = RAW_FETCH_ALLOWLIST

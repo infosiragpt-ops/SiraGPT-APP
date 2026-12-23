@@ -4,8 +4,10 @@
 import { authenticatedFetch } from "./authenticated-fetch"
 import { devLog } from "./dev-log"
 import { isLiveComputerUsePrompt } from "./computer-login-handoff"
+import { declinesWebSearch, permittedWebInstruction } from "../backend/src/services/computer/web-search-directive"
 import { isSoftwareBuildRequest } from "./software-build-intent"
 import { isGeneratedArtifactReadRequest, isSavXlsxPairEditRequest } from "./generated-artifact-read-intent"
+import { isReadOnlyDocumentReview, isReadingConfirmation, isReviewOnlyRequest, wordReviewScope } from "../backend/src/services/document-editing/review-intent"
 import { fileConversionTarget } from "./file-conversion-intent"
 
 export interface IntentAnalysis {
@@ -480,14 +482,7 @@ export function shouldEditExistingDocument(
 ): boolean {
   const normalized = normalizePrompt(prompt)
   if (!normalized) return false
-  // Describing an edit or explicitly preserving the original does not grant
-  // editing authority. Keep genuinely mixed read/edit requests conservative.
-  const command = normalized.replace(/^[¿¡]\s*/, '').replace(/^(?:por favor\s*[, :]?\s*)+/, '')
-  const readOnly = /^(?:explica\b|describe\b|dime\s+(?:si|como|que)\b|no\s+(?:edites|reescribas)\b)/.test(command)
-    || (/^(?:resume|analiza|revisa)\b/.test(command)
-      && /\b(?:sin (?:editar|modificar|cambiar)|no (?:edites|modifiques|cambies))\b/.test(command))
-  const asksForMutation = /(?:[,;.]|\by\b|\bluego\b|\bdespues\b)\s*(?:cambia|edita|modifica|corrige|reemplaza|reescribe|elimina|agrega)\b/.test(command)
-  if (readOnly && !asksForMutation) return false
+  if (isReadOnlyDocumentReview(normalized)) return false
   const hasDocumentContext = hasDocumentAttachmentContext(conversationHistory)
   if (
     hasDocumentContext
@@ -528,7 +523,9 @@ export function shouldAnswerFromExistingDocument(
   const explicitReference = EXISTING_DOCUMENT_REFERENCE_RE.test(normalized)
   const historyHasDocument = hasDocumentAttachmentContext(conversationHistory)
   if (!explicitReference && !historyHasDocument) return false
-  if (!DOCUMENT_UNDERSTANDING_RE.test(normalized)) return false
+  const review = (explicitReference && /\brevis(?:a|ar|ame)\b/.test(normalized)) ||
+    (isReviewOnlyRequest(prompt) && (explicitReference || /\b(?:archivos?|documentos?|informes?|version(?:es)?|copias?|original(?:es)?|word|docx|adjuntos?|parrafos?|contradicciones)\b/.test(normalized)))
+  if (!review && !DOCUMENT_UNDERSTANDING_RE.test(normalized) && !isReadingConfirmation(prompt)) return false
 
   // Implicit-reattachment guard: when the prompt does NOT explicitly name a
   // document ("del Word", "ese archivo"…) and we're only inferring intent from a
@@ -551,6 +548,16 @@ export function shouldUseExistingDocumentFileContext(
   // Generated download cards are resolved by the server using owner + chat.
   // Reattaching an older upload would hide the validated SAV/XLSX delivery.
   if (isGeneratedArtifactReadRequest(prompt)) return false
+  // A delivered editing copy has an artifact ID, not an upload ID. Sending
+  // the older upload as a fresh attachment hides the actual requested copy.
+  const scope = wordReviewScope(prompt)
+  if (scope === "latest" || scope === "compare" || scope === "ambiguous") return false
+  if (scope && Array.isArray(conversationHistory)) {
+    const hasDelivery = conversationHistory.some((message) => parseFilesFromMessage(message).some((file) =>
+      (file?.artifactId || /\/api\/agent\/artifact\//.test(file?.url || "")) &&
+      (file.format === "docx" || /\.docx$/i.test(file.name || file.filename || ""))))
+    if (hasDelivery) return false
+  }
   return shouldAnswerFromExistingDocument(prompt, conversationHistory)
     || shouldEditExistingDocument(prompt, conversationHistory)
 }
@@ -697,7 +704,7 @@ const signalIntentFromText = (text: string): ChatIntent | null => {
     return 'agent_task'
   }
 
-  if (asksForExternalResearch || asksForRealtimeLookup || asksForUrlReference) return 'web_search'
+  if ((asksForExternalResearch || asksForRealtimeLookup || asksForUrlReference) && !declinesWebSearch(text)) return 'web_search'
   if (ROUTING_PATTERNS.architecturePlan.test(normalized)) return 'plan'
   if (ROUTING_PATTERNS.artifact.test(normalized)) return 'artifact'
   if (ROUTING_PATTERNS.math.test(normalized)) return 'math'
@@ -766,6 +773,7 @@ export function buildIntentAttributionGraph(
   const hasDocumentContext = allFiles.some(isDocumentLikeAttachment)
   const hasSpreadsheetContext = allFiles.some(isSpreadsheetLikeAttachment)
   const editsExistingDocument = hasDocumentContext
+    && !isReadOnlyDocumentReview(normalized)
     && !OUTPUT_FORMAT_REQUEST_RE.test(normalized)
     && (
       EXISTING_DOCUMENT_EDIT_RE.test(normalized)
@@ -1150,7 +1158,7 @@ export function isAmbiguousPrompt(prompt: string): boolean {
 
 /** True when the user explicitly asks the agent to use its computer/browser. */
 export function isComputerRequestPrompt(prompt: string): boolean {
-  return ROUTING_PATTERNS.computerRequest.test(normalizePrompt(prompt))
+  return ROUTING_PATTERNS.computerRequest.test(permittedWebInstruction(prompt))
 }
 
 export function classifyIntentFastPath(prompt: string): ChatIntent | null {
@@ -1161,7 +1169,7 @@ export function classifyIntentFastPath(prompt: string): ChatIntent | null {
   if (isGeneratedArtifactReadRequest(prompt)) return 'agent_task'
 
   if (GOAL_COMMAND_RE.test(prompt)) return 'agent_task'
-  if (isLinkTranscriptionRequest(prompt)) return 'web_search'
+  if (isLinkTranscriptionRequest(prompt) && !declinesWebSearch(prompt)) return 'web_search'
 
   // Ambiguous comes first — under-specified prompts route to the
   // clarifying-question contract rather than being guessed at as 'text'.
@@ -1182,7 +1190,7 @@ export function classifyIntentFastPath(prompt: string): ChatIntent | null {
   // "Abre tu computadora y …" — the user is explicitly asking for the
   // agent computer. Route to the agentic runtime (tools + steps) instead
   // of the plain model, which would truthfully answer it has no browser.
-  if (ROUTING_PATTERNS.computerRequest.test(lc)) return 'agent_task'
+  if (isComputerRequestPrompt(prompt)) return 'agent_task'
 
   // Media generation wins over research keywords: «créame un audio con lo
   // siguiente: Juan vende papas en el mercado» must create audio, not fall
@@ -1208,7 +1216,7 @@ export function classifyIntentFastPath(prompt: string): ChatIntent | null {
     return 'agent_task'
   }
 
-  if (asksForExternalResearch || asksForRealtimeLookup || asksForUrlReference) return 'web_search'
+  if ((asksForExternalResearch || asksForRealtimeLookup || asksForUrlReference) && !declinesWebSearch(prompt)) return 'web_search'
   if (ROUTING_PATTERNS.architecturePlan.test(lc)) return 'plan'
   if (ROUTING_PATTERNS.artifact.test(lc)) return 'artifact'
   if (ROUTING_PATTERNS.math.test(lc)) return 'math'

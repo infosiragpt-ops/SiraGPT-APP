@@ -59,9 +59,16 @@ function listXlsxSheets(buffer) {
   const zip = new PizZip(buffer);
   const workbookXml = zip.file('xl/workbook.xml')?.asText() || '';
   const relsXml = zip.file('xl/_rels/workbook.xml.rels')?.asText() || '';
-  const relTarget = {};
-  for (const m of relsXml.matchAll(/<Relationship\b[^>]*Id="([^"]+)"[^>]*Target="([^"]+)"[^>]*\/?>/g)) {
-    relTarget[m[1]] = m[2].replace(/^\/?xl\//, '').replace(/^\.\//, '');
+  const relTarget = new Map();
+  // XML attributes have no prescribed order. openpyxl emits Target before Id
+  // and an absolute /xl/... path, ExcelJS emits Id first and a relative path.
+  for (const [tag] of relsXml.matchAll(/<Relationship\b[^>]*>/g)) {
+    const { Id, Target, TargetMode } = Object.fromEntries(
+      [...tag.matchAll(/\s(Id|Target|TargetMode)\s*=\s*(["'])(.*?)\2/g)].map(m => [m[1], m[3]]),
+    );
+    if (!Id || !Target || (TargetMode && TargetMode !== 'Internal')) continue;
+    if (relTarget.has(Id)) throw new Error('identificador de relación de hoja ambiguo');
+    relTarget.set(Id, Target.replace(/^\/?xl\//, '').replace(/^\.\//, ''));
   }
   const hasCharts = zip.file(/^xl\/charts\//).length > 0;
   const hasTables = zip.file(/^xl\/tables\//).length > 0;
@@ -71,7 +78,7 @@ function listXlsxSheets(buffer) {
     const name = (/name="([^"]*)"/.exec(tag) || [])[1] || '';
     const rid = (/r:id="([^"]+)"/.exec(tag) || [])[1] || '';
     const sheetId = (/sheetId="([^"]+)"/.exec(tag) || [])[1] || '';
-    let target = relTarget[rid] || '';
+    let target = relTarget.get(rid) || '';
     if (target && !target.startsWith('worksheets/') && !target.startsWith('xl/')) {
       target = `worksheets/${target}`;
     }
@@ -287,7 +294,27 @@ function formatRange({ buffer, sheet, range, column, numberFormat, currency }) {
 }
 
 // ── Public op: set a single cell's value (number / string / formula) ────────
-function setCellValue({ buffer, sheet, cellRef, value }) {
+// Excel stores at most 15 significant digits. Numeric cells also erase
+// lexical details such as an identifier's leading zeros. Honour explicit
+// text when converting to a number would change a quoted representation.
+function cellValueKind(raw, quoted) {
+  if (raw.startsWith('=')) return 'formula';
+  if (!/^-?\d+(?:\.\d+)?$/.test(raw)) return 'string';
+  const number = Number(raw);
+  const digits = raw.replace(/[-.]/g, '').replace(/^0+/, '');
+  const exact = /^-?(?:0|[1-9]\d{0,14})(?:\.\d+)?$/.test(raw)
+    && !/[1-9]/.test(digits.slice(15)) && Number.isFinite(number) && !Object.is(number, -0)
+    && (!digits || Math.abs(number) >= 2.2250738585072014e-308);
+  if (quoted) return exact && String(number) === raw ? 'number' : 'string';
+  if (!exact) {
+    const error = new Error('Indica un número de hasta 15 cifras significativas sin ceros iniciales o usa comillas para conservar el texto exacto. No se guardó una copia.');
+    error.code = 'XLSX_CELL_PRECISION_REQUIRED';
+    throw error;
+  }
+  return 'number';
+}
+
+function setCellValue({ buffer, sheet, cellRef, value, quoted = false }) {
   const sc = splitCellRef(cellRef);
   if (!sc) throw new Error(`referencia de celda inválida: ${cellRef}`);
   const zip = new PizZip(buffer);
@@ -295,14 +322,13 @@ function setCellValue({ buffer, sheet, cellRef, value }) {
   let sheetXml = zip.file(target.partName)?.asText();
   if (!sheetXml) throw new Error(`no pude leer la hoja «${target.name}»`);
 
-  const raw = String(value).trim();
-  const isFormula = raw.startsWith('=');
-  const isNumber = !isFormula && raw !== '' && /^-?\d[\d.,]*%?$/.test(raw) && !Number.isNaN(Number(raw.replace(/,/g, '')));
+  const raw = quoted ? String(value) : String(value).trim();
+  const valueKind = cellValueKind(raw, quoted);
   let body; let cellAttrExtra = '';
-  if (isFormula) {
+  if (valueKind === 'formula') {
     body = `<f>${xmlEscape(raw.slice(1))}</f>`;
-  } else if (isNumber) {
-    body = `<v>${xmlEscape(raw.replace(/,/g, ''))}</v>`;
+  } else if (valueKind === 'number') {
+    body = `<v>${raw}</v>`;
   } else {
     cellAttrExtra = ' t="inlineStr"';
     body = `<is><t xml:space="preserve">${xmlEscape(raw)}</t></is>`;
@@ -348,7 +374,7 @@ function setCellValue({ buffer, sheet, cellRef, value }) {
     buffer: zip.generate({ type: 'nodebuffer' }),
     sheetName: target.name,
     address: `${sc.col}${sc.row}`,
-    valueKind: isFormula ? 'formula' : isNumber ? 'number' : 'string',
+    valueKind,
     partName: target.partName,
   };
 }
@@ -356,6 +382,7 @@ function setCellValue({ buffer, sheet, cellRef, value }) {
 module.exports = {
   listXlsxSheets,
   formatRange,
+  cellValueKind,
   setCellValue,
   // helpers exported for tests
   colLetterToIndex,

@@ -24,6 +24,7 @@ async function workbook({ multi = false } = {}) {
   sheet.addRow(['Febrero', 110, 210, { formula: 'B3+C3', result: 320 }, 'Conservar']);
   sheet.getCell('B3').font = { name: 'Arial', bold: true, color: { argb: 'FF123456' } };
   sheet.getCell('C3').numFmt = '0.00';
+  sheet.getCell('D3').numFmt = '#,##0.000';
   if (multi) {
     wb.addWorksheet('Costos').addRows([['Mes', 'Total'], ['Enero', 20], ['Febrero', 30]]);
     wb.addWorksheet('No tocar').addRow(['Mantener íntegro']);
@@ -52,6 +53,15 @@ function unchangedParts(before, after, allowed) {
   for (const name of names) if (!allowed.includes(name)) assert.deepEqual(b.file(name).asNodeBuffer(), a.file(name).asNodeBuffer(), name);
 }
 
+function recalculationParts(input, output, allowed) {
+  unchangedParts(input, output, [...allowed, 'xl/workbook.xml']);
+  const workbookXml = buffer => new PizZip(buffer).file('xl/workbook.xml').asText();
+  const original = workbookXml(input);
+  const pending = original.replace(/(<calcPr\b[^>]*?)\/>/, '$1 fullCalcOnLoad="1" forceFullCalc="1" calcCompleted="0"/>');
+  assert.notEqual(pending, original);
+  assert.equal(workbookXml(output), pending, 'only recalculation flags change in workbook metadata');
+}
+
 async function edit(input, extension, request) {
   const sourcePath = path.join(dir, `source-${Math.random().toString(36).slice(2)}.${extension}`);
   fs.writeFileSync(sourcePath, input);
@@ -71,8 +81,11 @@ test('two cell assignments in one instruction both land; styles, formulas and ch
   assert.match(afterXml, /<c\b[^>]*r="B3"[^>]*><v>500<\/v>/);
   assert.match(afterXml, /<c\b[^>]*r="C3"[^>]*><v>700<\/v>/);
   const cell = (xml, ref) => xml.match(new RegExp(`<c\\b[^>]*r="${ref}"[^>]*>[\\s\\S]*?</c>`))?.[0];
-  assert.equal(cell(afterXml, 'D3'), cell(beforeZip.file('xl/worksheets/sheet1.xml').asText(), 'D3'));
-  unchangedParts(input, output, ['xl/worksheets/sheet1.xml']);
+  const beforeXml = beforeZip.file('xl/worksheets/sheet1.xml').asText();
+  assert.match(cell(beforeXml, 'D3'), /<v>320<\/v>/);
+  assert.equal(cell(afterXml, 'D3'), cell(beforeXml, 'D3').replace('<v>320</v>', ''), 'only stale result is removed');
+  assert.equal(cell(afterXml, 'D2'), cell(beforeXml, 'D2'), 'independent result and style remain byte-identical');
+  recalculationParts(input, output, ['xl/worksheets/sheet1.xml']);
   assert.deepEqual(result.validation.documentEdit, { sourceFileId: sourceFile.id, sourceFilename: sourceFile.originalName, parentArtifactId: null });
 });
 
@@ -86,7 +99,7 @@ test('different named sheets retain their own scopes and quoted text/formulas ar
   assert.equal(wb.getWorksheet('Costos').getCell('B3').value, 700);
   assert.equal(wb.getWorksheet('Ventas Perú').getCell('E3').value, 'Investigación y Desarrollo');
   assert.equal(wb.getWorksheet('Ventas Perú').getCell('D3').value.formula, 'SUM(B3,C3)');
-  unchangedParts(input, output, ['xl/worksheets/sheet1.xml', 'xl/worksheets/sheet2.xml']);
+  recalculationParts(input, output, ['xl/worksheets/sheet1.xml', 'xl/worksheets/sheet2.xml']);
 });
 
 test('a polite prefix never drops the first requested cell update', async () => {
@@ -122,7 +135,7 @@ test('quoted literal values may contain conditions and qualifiers as their actua
   const wb = new ExcelJS.Workbook(); await wb.xlsx.load(output);
   assert.equal(wb.getWorksheet(1).getCell('E3').value, text);
   assert.equal(wb.getWorksheet(1).getCell('B3').value, -20.25);
-  unchangedParts(input, output, ['xl/worksheets/sheet1.xml']);
+  recalculationParts(input, output, ['xl/worksheets/sheet1.xml']);
 });
 
 test('quoted replacements and slide titles cannot hide conditions or unexplained extra instructions', async () => {
@@ -157,7 +170,7 @@ test('cell write and number format both apply to one workbook without losing the
   assert.equal(wb.getWorksheet(1).getCell('B3').value, 500);
   assert.match(wb.getWorksheet(1).getCell('C3').numFmt, /€/);
   assert.equal(wb.getWorksheet(1).getCell('D3').value.formula, 'B3+C3');
-  unchangedParts(input, output, ['xl/worksheets/sheet1.xml', 'xl/styles.xml']);
+  recalculationParts(input, output, ['xl/worksheets/sheet1.xml', 'xl/styles.xml']);
 });
 
 test('literal text replacement and a cell write share the surgical workbook path', async () => {
@@ -169,7 +182,7 @@ test('literal text replacement and a cell write share the surgical workbook path
   assert.equal(wb.getWorksheet(1).getCell('E3').value, 'Revisado');
   assert.equal(wb.getWorksheet(1).getCell('B3').value, 500);
   assert.equal(wb.getWorksheet(1).getCell('D3').value.formula, 'B3+C3');
-  unchangedParts(input, output, ['xl/worksheets/sheet1.xml']);
+  recalculationParts(input, output, ['xl/worksheets/sheet1.xml']);
 });
 
 test('multiple slide scopes and repeated source text edit only the requested slides', async () => {
@@ -240,7 +253,7 @@ test('complete preservation and delivery clauses still allow every explicit cell
   const wb = new ExcelJS.Workbook(); await wb.xlsx.load(output);
   assert.equal(wb.getWorksheet(1).getCell('B3').value, 500);
   assert.equal(wb.getWorksheet(1).getCell('C3').value, 700);
-  unchangedParts(input, output, ['xl/worksheets/sheet1.xml']);
+  recalculationParts(input, output, ['xl/worksheets/sheet1.xml']);
 });
 
 test('unrecognized Office edits never create a sheet/slide containing the instruction', async () => {

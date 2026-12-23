@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const streamControl = require('../src/services/ai/stream-control');
 const os = require('node:os');
 const imageVision = require('../src/services/image-attachment-vision');
 const visionRuntime = require('../src/services/ai/vision-runtime');
@@ -65,7 +66,13 @@ async function fixture(testContext, options = {}) {
   const passthrough = (_req, _res, next) => next();
   const prisma = {
     chat: {
-      findUnique: async () => ({ userId: options.foreignChat ? 'other-user' : 'owner' }),
+      findUnique: async () => {
+        if (options.ownerFailures > 0) {
+          options.ownerFailures--;
+          throw new Error("fixture ownership unavailable");
+        }
+        return { userId: options.foreignChat ? 'other-user' : 'owner', customGpt: options.customGpt };
+      },
       findFirst: async ({ where }) => where.userId === 'owner' && where.id === 'chat-first'
         ? { id: where.id }
         : null,
@@ -97,6 +104,8 @@ async function fixture(testContext, options = {}) {
     error(_event, error) { errors.push(error); },
   };
   const dynamicModules = {
+    '../services/composer-permission': require('../src/services/composer-permission'),
+    '../services/agent-harness/run-agent-turn': require('../src/services/agent-harness/run-agent-turn'),
     '../services/codex/chat-coding-workspace': {
       ...workspace,
       prepareChatCodingWorkspace: async (input) => {
@@ -111,6 +120,8 @@ async function fixture(testContext, options = {}) {
     '../services/turn-progress': turnProgress,
     '../services/agent-runner/activity-trace': { createActivityTraceCollector: () => ({}) },
     '../services/rlhf/reason-codes': { resolveFeedbackReasons: () => null },
+    '../services/computer/browser-policy': require('../src/services/computer/browser-policy'),
+    '../services/computer/web-search-directive': require('../src/services/computer/web-search-directive'),
     '../services/agents/agentic-trigger': require('../src/services/agents/agentic-trigger'),
     '../services/docx-engine/cover-request': require('../src/services/docx-engine/cover-request'),
     '../services/agent-runner': require('../src/services/agent-runner'),
@@ -132,6 +143,7 @@ async function fixture(testContext, options = {}) {
     '../services/agents/generated-artifact-followup': { resolveChatGeneratedArtifactFollowup: async () => [] },
   };
   const context = {
+    setSseHeaders: require('../src/utils/sse-headers').setSseHeaders,
     router, body, validationResult, Buffer, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     process: { env: {} },
     console: { log() {}, warn() {}, info() {} },
@@ -141,6 +153,10 @@ async function fixture(testContext, options = {}) {
     createGenerateLogger: () => logger, summarizeGenerateRequest: () => ({}),
     turnFailures: { beginTurn: () => null },
     prisma, streamControllers,
+    loadConversationContext: require('../src/services/ai/conversation-context').loadConversationContext,
+    ...streamControl,
+    ...require('../src/middleware/turn-identity'),
+    ...require('../src/utils/turn-identifier'),
     claimStreamController: turnIdentity.claimStreamController,
     markActiveGenerateTurnClientDetached: turnIdentity.markActiveGenerateTurnClientDetached,
     createClientGoneWriter,
@@ -156,6 +172,10 @@ async function fixture(testContext, options = {}) {
     findExistingGenerateTurn: async () => null,
     promptInjectionDetector: { detect: () => ({ detected: false }) },
     agentFilters: { runPre: async () => {}, runPost: async () => {} },
+    ...require('../src/services/ai/turn-stop'),
+    ...require('../src/services/ai/turn-stop-relay'),
+    ...require('../src/services/memory/automatic'),
+    memoryErasure: require('../src/services/memory/erasure'),
     streamResume: { generateStreamId: () => 'resume-first' },
     encodeStreamResumeCursor: () => null,
     langPolicy: { resolveResponseLanguage: async () => ({ language: 'es' }) },
@@ -202,7 +222,18 @@ async function fixture(testContext, options = {}) {
     longTermMemory: { buildMemoryBlock: () => '' },
     rag: { getOpenAI: () => null },
     getMemoryAdapter: () => null,
-    webSearchPlanned: () => false,
+    webSearchPlanned: (prompt, opts) => {
+      options.observeWeb?.(prompt, opts);
+      return Boolean(options.webFetch || options.freeSearch);
+    },
+    sanitizeWebSearchQuery: require('../src/orchestration/gateway-adapter').sanitizeWebSearchQuery,
+    enrichWithWebSearch: (prompt, opts) => {
+      if (!options.freeSearch) assert.equal(opts.readerOnly, true);
+      return require('../src/orchestration/gateway-adapter').enrichWithWebSearch(prompt, {
+        ...opts, env: {}, webFetch: options.webFetch,
+        freeSearch: options.freeSearch || { search: async () => assert.fail('a selected source must never trigger discovery') },
+      });
+    },
     routeSupportsVision: visionRuntime.modelSupportsVision,
     conversationCompactor: { loadChatSummaryState: async () => null, historyWhere: (chatId) => ({ chatId }) },
     contextWindow: {
@@ -266,6 +297,10 @@ async function fixture(testContext, options = {}) {
   const fileIdEnd = routeSource.indexOf('\nfunction isImageMime(', fileIdStart);
   assert.ok(fileIdStart >= 0 && fileIdEnd > fileIdStart);
   vm.runInNewContext(routeSource.slice(fileIdStart, fileIdEnd), context, { filename: routeFile });
+  const resumeStart = routeSource.indexOf('const resumeChatSelect =');
+  const resumeEnd = routeSource.indexOf("router.get(\n  '/generate/replay',", resumeStart);
+  assert.ok(resumeStart >= 0 && resumeEnd > resumeStart && resumeEnd < generateStart);
+  vm.runInNewContext(routeSource.slice(resumeStart, resumeEnd), context, { filename: routeFile });
   vm.runInNewContext(routeSource.slice(generateStart, generateEnd), context, { filename: routeFile });
   vm.runInNewContext(routeSource.slice(stopStart, stopEnd), context, { filename: routeFile });
   const app = express();
@@ -278,7 +313,7 @@ async function fixture(testContext, options = {}) {
         const event = JSON.parse(line.slice(6));
         events.push(event);
         if (options.stopAfterReady !== false && event.type === 'coding_workspace') {
-          const controller = streamControllers.get(`owner:${req.body.streamId}`);
+          const controller = streamControllers.get(streamControl.streamControlKey('owner', req.body.streamId, req.body.chatId));
           controller.__siraStopReason = 'fixture_after_workspace_ready';
           controller.abort();
         }
@@ -462,11 +497,19 @@ test('disabled access, disabled tools and foreign chats reject before provisioni
 test('Stop during quota preflight cancels the first coding turn without provisioning', async (testContext) => {
   const harness = await fixture(testContext, { holdQuota: true });
   const pending = harness.request();
-  await harness.quotaEntered.promise;
-  const stopped = await harness.request({}, '/stop-stream');
-  assert.equal(stopped.status, 200);
-  assert.equal(JSON.parse(stopped.text).stopped, true);
-  harness.quotaReleased.resolve();
+  try {
+    // Fail on an early route error as well as the request's own timeout.
+    // Waiting only for quotaEntered would leave this fixture open forever.
+    await Promise.race([
+      harness.quotaEntered.promise,
+      pending.then(response => assert.fail('Turn ended before quota preflight, HTTP ' + response.status)),
+    ]);
+    const stopped = await harness.request({}, '/stop-stream');
+    assert.equal(stopped.status, 200);
+    assert.equal(JSON.parse(stopped.text).stopped, true);
+  } finally {
+    harness.quotaReleased.resolve();
+  }
   const response = await pending;
   assert.equal(response.status, 200);
   assert.equal(harness.projects.length, 0);
@@ -697,4 +740,183 @@ test('uploaded image descriptions reach the selected native vision API with orig
   assert.ok(promptText.includes(IMAGE_READ_REQUEST));
   assert.match(response.text, /QA-731/);
   assert.match(response.text, /data: \[DONE\]/);
+});
+
+test('explicit chat and public search never prepare a project, even on a coding-shaped prompt', async (t) => {
+  for (const choice of [{ workspaceMode: 'chat' }, { webSearchMode: 'dedicated', workspaceMode: 'coding' }]) {
+    const harness = await fixture(t, { budgetAllowed: false });
+    const response = await harness.request({ ...choice, codingWorkspace: true });
+    assert.equal(response.status, 200);
+    assert.equal(harness.workspaceResolutions.some(result => result.active), false);
+    assert.equal(harness.projects.length, 0);
+    assert.equal(harness.calls.includes('create-project'), false);
+  }
+});
+
+test('a mode is a preference and cannot bypass project authorization or open a project on a greeting', async (t) => {
+  const harness = await fixture(t, { budgetAllowed: false });
+  await harness.request({ workspaceMode: 'coding', prompt: 'hola', codingWorkspace: true });
+  assert.deepEqual(harness.workspaceResolutions, [{ ok: true, active: false }]);
+  assert.equal(harness.projects.length, 0);
+  const invalid = await harness.request({ workspaceMode: 'unknown' });
+  assert.equal(invalid.status, 400);
+  assert.equal(harness.projects.length, 0);
+});
+
+test('a transient ownership error retries once and a persistent failure blocks before any side effects', async (t) => {
+  const outage = await fixture(t, { ownerFailures: 2, budgetAllowed: false });
+  const blocked = await outage.request();
+  assert.equal(blocked.status, 503);
+  assert.deepEqual(outage.calls, []);
+  assert.deepEqual(outage.persistedTurns, []);
+  const other = await fixture(t, { ownerFailures: 1, foreignChat: true });
+  assert.equal((await other.request()).status, 404);
+  assert.deepEqual(other.calls, []);
+  const recovered = await fixture(t, { ownerFailures: 1 });
+  assert.equal((await recovered.request()).status, 200);
+  assert.equal(recovered.projects.length, 1);
+});
+
+test('dedicated page turn plans a constrained URL read and never a project or direct action', async (t) => {
+  const plans = [];
+  const harness = await fixture(t, { budgetAllowed: false, observeWeb: (q, options) => plans.push([q, options]) });
+  const prompt = 'Analiza esta fuente y cita los datos relevantes\nFuente https://docs.example.org/atlas';
+  const result = await harness.request({ webSearchMode: 'dedicated', prompt, workspaceMode: 'coding' });
+  assert.equal(result.status, 200);
+  assert.equal(harness.projects.length, 0);
+  assert.equal(plans.length, 1);
+  assert.equal(plans[0][0], prompt);
+  assert.equal(plans[0][1].readerOnly, true);
+  assert.equal(plans[0][1].directUrlGrounding, true);
+  assert.ok(plans[0][1].signal);
+});
+
+test('an explicit public web lookup still plans one read in read-only mode, without provisioning a coding project', async t => {
+  for (const target of ['fuentes sobre energía solar', 'https://docs.example.org/atlas']) {
+    const lookups = [];
+    const harness = await fixture(t, { budgetAllowed: false, observeWeb: (q, options) => lookups.push([q, options]) });
+    const prompt = 'Busca en la web ' + target;
+    const result = await harness.request({ prompt, webSearchMode: 'dedicated', permission: 'read',
+      disableAgentic: true, workspaceMode: 'coding' });
+    assert.equal(result.status, 200);
+    assert.equal(harness.projects.length, 0);
+    assert.equal(lookups.length, 1);
+    assert.equal(lookups[0][0], prompt);
+    assert.equal(lookups[0][1].mode, 'dedicated');
+    assert.equal(lookups[0][1].readerOnly, target.startsWith('https'));
+    assert.ok(lookups[0][1].signal);
+  }
+});
+
+test('conflicting or unknown composer aliases fail before project creation and generation', async t => {
+  for (const flags of [{ permission: 'default', toolPermission: 'read' }, { composerPermission: 'unknown' }]) {
+    const harness = await fixture(t);
+    const result = await harness.request(flags);
+    assert.equal(result.status, 400);
+    assert.equal(harness.projects.length, 0);
+    assert.deepEqual(harness.persistedTurns, []);
+  }
+});
+
+for (const available of [true, false]) {
+  test('dedicated reader streams and saves counts even with incomplete evidence available=' + available, async t => {
+    const calls = [];
+    const harness = await fixture(t, {
+      webFetch: async ({ url }) => {
+        calls.push(url);
+        if (available && url.endsWith('?lang=es')) {
+          return { url, status: 200, title: 'Ficha ' + url, text: 'Zona solar ' + url, truncated: true };
+        }
+        throw new Error('offline fixture');
+      },
+    });
+    const source = 'https://docs.example.org/Solar_(Peru)?lang=es';
+    const missing = 'https://docs.example.org/falla';
+    const prompt = 'Compara las fuentes del borrador local\nFuente ' + source + '\nFuente ' + missing;
+    const result = await harness.request({ webSearchMode: 'dedicated', prompt, workspaceMode: 'coding' });
+    assert.equal(result.status, 200, result.text);
+    assert.deepEqual(calls, [source, missing], result.text);
+    const event = harness.events.find(frame => frame.type === 'web_sources');
+    assert.ok(event, result.text);
+    const expected = { requested: 2, fetched: available ? 1 : 0, partial: available ? 1 : 0, skipped: 0 };
+    assert.deepEqual(event.readerCoverage, expected);
+    assert.equal(event.sources.length, expected.fetched);
+    assert.equal(event.query, '');
+    assert.doesNotMatch(JSON.stringify(event), /lang=es|borrador local|falla|offline fixture/);
+    if (available) {
+      assert.equal(event.sources[0].url, '');
+      assert.equal(event.sources[0].urlWithheld, true);
+      assert.equal(event.sources[0].readerIndex, 1);
+      assert.equal(event.sources[0].truncated, true);
+      assert.match(event.sources[0].snippet, /Zona solar/);
+    }
+    assert.equal(harness.plainRuns.length, 1, result.text);
+    assert.equal(harness.projects.length + harness.agenticRuns.length + harness.artifactRuns.length, 0);
+    assert.equal(harness.persistedTurns.length, 1);
+    const saved = harness.persistedTurns[0][9];
+    assert.deepEqual(saved.webSearchMeta.readerCoverage, expected);
+    assert.equal(saved.webSearchMeta.query, '');
+    assert.equal(saved.webSources.length, expected.fetched);
+    // The route runs in a VM. Compare its serialized metadata to the SSE frame.
+    assert.deepEqual(JSON.parse(JSON.stringify(saved.webSources)), event.sources);
+    const { withoutMediaDeliveryState } = require('../src/utils/copied-message-metadata');
+    const copied = withoutMediaDeliveryState(JSON.stringify({ ...saved, mediaDeliveryHandoff: {} }));
+    assert.deepEqual(JSON.parse(copied).webSources, event.sources);
+    assert.doesNotMatch(copied, /lang=es|Solar_\(Peru\)/);
+  });
+}
+
+test('agent receives the number of prepared results while SSE and history keep the full list', async t => {
+  const rows = Array.from({ length: 19 }, (_, i) => ({
+    url: 'https://journal' + i + '.example.org/reports', title: 'Informe ' + (i + 1), snippet: 'Cifra ' + (i + 1),
+  }));
+  for (const [mode, expected] of [['dedicated', 12], ['auto', 8]]) {
+    let calls = 0;
+    const harness = await fixture(t, { freeSearch: { search: async () => {
+      calls++;
+      return { provider: 'fixture', results: rows };
+    } } });
+    const result = await harness.request({ prompt: 'Busca en la web noticias de energía hoy', workspaceMode: 'chat', webSearchMode: mode });
+    assert.equal(result.status, 200);
+    const frames = harness.events.filter(event => event.type === 'web_sources');
+    assert.equal(frames.length, 1);
+    const sources = frames[0].sources;
+    assert.equal(sources.length, rows.length);
+    assert.equal(harness.agenticRuns.length, 1);
+    assert.equal(harness.agenticRuns[0].webGrounding.sources, expected);
+    assert.deepEqual(sources.map(s => s.contextIncluded), rows.map((_, i) => i < expected));
+    assert.equal(harness.persistedTurns.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(harness.persistedTurns[0][9].webSources)), sources);
+    assert.equal(calls, 1);
+  }
+});
+
+test('an explicit refusal prevents automatic and dedicated URL lookups and reaches chat tool policy', async t => {
+  for (const webSearchMode of ['auto', 'dedicated']) {
+    const lookups = [];
+    const harness = await fixture(t, { observeWeb: q => lookups.push(q) });
+    const prompt = 'Analiza los resultados de hoy sin buscar en la web. URL mencionada https://docs.example.org/atlas';
+    const result = await harness.request({ prompt, workspaceMode: 'chat', webSearchMode });
+    assert.equal(result.status, 200, result.text.slice(0, 140));
+    assert.deepEqual(lookups, []);
+    assert.equal(harness.projects.length, 0);
+    assert.equal(harness.agenticRuns.length, 1);
+    assert.equal(harness.agenticRuns[0].toolContext.disableWebSearch, true);
+  }
+});
+
+test('web-disabled GPTs and requests for the live browser skip the parallel public search', async t => {
+  for (const [prompt, customGpt, webSearchMode] of [
+    ['Busca en la web https://docs.example.org/atlas', { id: 'local-assistant', capabilities: { webBrowsing: false } }, 'dedicated'],
+    ['Busca en la web energía solar', { id: 'local-assistant', capabilities: { webBrowsing: false } }],
+    ['Busca en el navegador integrado energía solar', null],
+    ['En esa página escribe Arequipa y pulsa Enter', null],
+  ]) {
+    const lookups = [];
+    const harness = await fixture(t, { budgetAllowed: false, customGpt, observeWeb: q => lookups.push(q) });
+    const result = await harness.request({ prompt, webSearchMode, workspaceMode: 'chat' });
+    assert.equal(result.status, 200, result.text.slice(0, 140));
+    assert.deepEqual(lookups, [], prompt);
+    assert.equal(harness.projects.length, 0);
+  }
 });

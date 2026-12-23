@@ -7,14 +7,26 @@ import type {
   CodexTranscriptEntry,
 } from "./types"
 import { arrayOrEmpty, requestCodex as req } from "./core"
+import { authSessionSignal } from "../../authenticated-fetch"
+import { automaticMemoryRestricted } from "../../chat/automatic-memory"
+
+function runBody(body: object) {
+  return JSON.stringify(automaticMemoryRestricted(authSessionSignal())
+    ? { ...body, disableMemory: true }
+    : body)
+}
 
 export const runsCodexApi = {
-  createRun: (projectId: string, body: { mode: "plan" | "build"; prompt?: string; model?: string; tier?: string; reasoningEffort?: string; planRunId?: string; autoExecute?: boolean }) =>
-    req<{ run: CodexRun }>(`/projects/${projectId}/runs`, { method: "POST", body: JSON.stringify(body) }).then((r) => r.run),
+  createRun: (projectId: string, body: { mode: "plan" | "build"; prompt?: string; model?: string; tier?: string; reasoningEffort?: string; planRunId?: string; autoExecute?: boolean; clientRequestId?: string }) =>
+    req<{ run: CodexRun }>(`/projects/${projectId}/runs`, {
+      method: "POST", body: runBody(body), singleDispatch: Boolean(body.clientRequestId),
+    }).then((r) => r.run),
   listRuns: (projectId: string) =>
     req<{ runs?: unknown }>(`/projects/${projectId}/runs`, { cache: "no-store" })
       .then((r) => arrayOrEmpty<CodexRun>(r?.runs)),
-  getRun: (projectId: string, runId: string) => req<{ run: CodexRun }>(`/projects/${projectId}/runs/${runId}`).then((r) => r.run),
+  getRun: (projectId: string, runId: string, signal?: AbortSignal) =>
+    req<{ run: CodexRun }>(`/projects/${projectId}/runs/${runId}`,
+      signal ? { signal, cache: "no-store", singleDispatch: true } : undefined).then((r) => r.run),
   cancelRun: (runId: string) => req<{ run: CodexRun }>(`/runs/${runId}/cancel`, { method: "POST" }).then((r) => r.run),
   cancelRunFamily: (runId: string) => req<{ runs: CodexRun[]; cancelledRunIds: string[] }>(
     `/runs/${runId}/cancel-family`,
@@ -35,7 +47,14 @@ export const runsCodexApi = {
   resolveToolPermission: (runId: string, permissionId: string, decision: "allow" | "deny") =>
     req<{ run: CodexRun }>(`/runs/${runId}/tool-permission`, {
       method: "POST",
+      singleDispatch: true,
       body: JSON.stringify({ permissionId, decision }),
+    }).then((r) => r.run),
+  reviewToolPermission: (runId: string, permissionId: string) =>
+    req<{ run: CodexRun }>(`/runs/${runId}/tool-permission/review`, {
+      method: "POST",
+      singleDispatch: true,
+      body: JSON.stringify({ permissionId }),
     }).then((r) => r.run),
   getTranscript: (projectId: string, runId: string, afterSeq = 0, limit = 200) =>
     req<{ transcript: { sessionId: string; entries: CodexTranscriptEntry[]; malformed: number; firstSeq: number | null; lastSeq: number | null } }>(
@@ -66,7 +85,7 @@ export const runsCodexApi = {
   ) =>
     req<{ run: CodexRun }>(`/projects/${projectId}/runs`, {
       method: "POST",
-      body: JSON.stringify({
+      body: runBody({
         mode: "build",
         planRunId,
         tier,

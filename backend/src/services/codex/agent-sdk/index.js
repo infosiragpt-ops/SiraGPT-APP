@@ -300,18 +300,6 @@ async function freshFileTree(runner, project, signal = null) {
  * the run timeline as it happens; `deps.customAgents` extends the registry
  * with workspace-defined specialists.
  */
-async function sharedMemoryIndex(deps = {}) {
-  const userId = deps.userId || (deps.project && deps.project.userId) || null;
-  if (!userId || deps.sharedMemory === false) return '';
-  try {
-    // eslint-disable-next-line global-require
-    const block = await require('../../memory/vault').buildIndexBlock(userId, { maxLines: 8, maxChars: 1200, tools: false });
-    return block ? `Memoria compartida del usuario (índice):\n${block}` : '';
-  } catch {
-    return '';
-  }
-}
-
 async function runSubagent({ name, task, context = '', model = null, effort = null, deps = {} }) {
   const fail = (result) => ({ ok: false, agent: name, result, steps: 0, toolCallsCount: 0, actions: [], durationMs: 0, tokensIn: 0, tokensOut: 0 });
   const custom = deps.customAgents && typeof deps.customAgents === 'object' ? deps.customAgents : {};
@@ -348,10 +336,14 @@ async function runSubagent({ name, task, context = '', model = null, effort = nu
   const tree = await freshFileTree(runner, project, signal);
   const userParts = [String(task)];
   if (context) userParts.push(`Contexto del proyecto:\n${context}`);
-  // Shared memory: every specialist sees the same always-loaded index as the
-  // main loop (Postgres-backed, so a write by one is visible to the others).
-  const memoryIndex = await sharedMemoryIndex(deps);
-  if (memoryIndex) userParts.push(memoryIndex);
+  const { personalMemoryReader, userMemoryEnabled } = require('../user-memory');
+  const userId = deps.userId || project?.userId;
+  const sharing = deps.sharedMemory !== false && deps.disableMemory !== true && userMemoryEnabled(env)
+    && (!project?.userId || project.userId === userId);
+  const readPersonalMemory = deps.readPersonalMemory || personalMemoryReader({
+    userId, project, env, prisma: deps.prisma,
+    disableMemory: deps.disableMemory, sharedMemory: deps.sharedMemory,
+  });
   if (tree) userParts.push(`Archivos actuales del workspace:\n${tree}`);
   const messages = [
     {
@@ -390,8 +382,16 @@ async function runSubagent({ name, task, context = '', model = null, effort = nu
     if (signal?.aborted) return cancelled(step);
     let turn;
     try {
+      const index = sharing && await readPersonalMemory(userId, id =>
+        require('../../memory/vault').buildIndexBlock(id, { maxLines: 8, maxChars: 1200, tools: false }));
+      if (signal?.aborted) return cancelled(step);
+      const request = index ? [
+        messages[0],
+        { role: 'user', content: `${messages[1].content}\n\nMemoria compartida del usuario (índice):\n${index}` },
+        ...messages.slice(2),
+      ] : messages;
       turn = await llmTurn({
-        messages,
+        messages: request,
         tools: registry,
         signal,
         env,

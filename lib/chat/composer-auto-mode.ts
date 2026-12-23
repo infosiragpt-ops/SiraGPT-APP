@@ -5,9 +5,8 @@
  * "haz un video de…", "compón una canción…", "narra este texto", "busca en
  * internet…": the request itself says which tool the user wants. This pure,
  * deterministic classifier turns that into a composer mode + the settings the
- * text implies (aspect ratio, count, quality, duration…) so the right chip
- * switches on with sensible defaults before the send — the user never has to
- * open the "+" menu first.
+ * text implies (aspect ratio, count, quality, duration…). Web search is a
+ * per-turn routing decision at send time, independent of the manual switch.
  *
  * Reuses the routing vocabulary of lib/ai-service.ts (video/music/voice media
  * patterns, image-analysis guard, output-format requests) and mirrors the
@@ -25,6 +24,7 @@ import {
 } from "@/lib/ai-service"
 import { isAudioComposerFile, isMediaUnderstandingTurn, isVideoComposerFile } from "@/lib/chat/composer-files"
 import { detectDocumentChatFormat } from "@/lib/document-chat-request"
+import { currentPageFind, permittedWebInstruction } from "../../backend/src/services/computer/web-search-directive"
 
 export type ComposerAutoMode = "image" | "video" | "music" | "voice" | "web_search" | "docx" | "xlsx" | "pptx"
 
@@ -88,7 +88,7 @@ const QUESTION_OR_IDEATION_RE =
   /^(?:que|qu[eé]|cual|cu[aá]l|como|c[oó]mo|por que|por qu[eé]|cuando|cu[aá]ndo|donde|d[oó]nde|quien|qui[eé]n|cuanto|cu[aá]nto|explica|explicame|dime|cuentame|recomienda|sugiere|ideas? (?:de|para)|opciones (?:de|para))\b/i
 
 const WEB_SEARCH_RE =
-  /\b(?:busca(?:me|r)?|buscalo|investiga(?:me|r)?|averigua(?:me|r)?|consulta(?:me|r)?|search|look up|google(?:a|alo|ar)?)\b[^.?!]{0,60}\b(?:en (?:internet|la web|google|la red|linea|online)|online|noticias|ultim(?:a|as|o|os) (?:noticias|novedades)|actualizad[oa]|hoy|esta semana|este mes|precio actual|cotizaci[oó]n)\b|\b(?:ultim(?:as|os) noticias|noticias de hoy|que paso hoy|que esta pasando|tendencias actuales)\b/i
+  /\b(?:busca(?:me|r)?|buscalo|investiga(?:me|r)?|averigua(?:me|r)?|consulta(?:me|r)?|search|look up|google(?:a|alo|ar)?)\b[^.?!]{0,60}\b(?:en (?:internet|(?:la )?web(?! of science\b)|google|la red|linea|online)|online|noticias|ultim(?:a|as|o|os) (?:noticias|novedades)|actualizad[oa]|hoy|esta semana|este mes|precio actual|cotizaci[oó]n)\b|\b(?:ultim(?:as|os) noticias|noticias de hoy|que paso hoy|que esta pasando|tendencias actuales)\b/i
 
 const DOC_CREATE_RE =
   /\b(?:cr(?:ea|eame|ear)|gener(?:a|ame|ar)|haz(?:me)?|hace(?:r|me)|dame|quiero|necesito|elabora(?:me|r)?|redacta(?:me|r)?|prepara(?:me|r)?|arma(?:me|r)?|construye(?:me|r)?|exporta(?:me|r|lo|la|los|las)?|descarga(?:me|r|lo|la)?|convierte(?:lo|la|me|r)?|pasa(?:lo|la|me|r)?|make|create|generate|write|build|export)\b[^.?!]{0,80}\b(?:word|docx?|excel|xlsx?|hoja de calculo|spreadsheet|ppt|pptx|power ?point|presentaci[oó]n|diapositivas|slides?|deck|documento|informe|reporte|memoria|ensayo|monografia|tesis|carta|oficio|solicitud|curriculum|cv|contrato|acta|plantilla|tabla dinamica|cronograma)\b/i
@@ -248,7 +248,7 @@ export function detectComposerAutoMode(input: string, ctx: ComposerAutoContext =
     }
   }
 
-  if (WEB_SEARCH_RE.test(normalized)) {
+  if (currentPageFind(raw) === null && WEB_SEARCH_RE.test(permittedWebInstruction(raw))) {
     return { mode: "web_search", confidence: "medium", settings: {}, cleanedPrompt: raw.trim(), reason: "web-search" }
   }
 

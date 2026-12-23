@@ -339,3 +339,38 @@ test('resolveAgentModelFailoverRuntimes skips providers whose key was rejected',
     keyHealth.clear();
   }
 });
+
+test('reviews are read-only unless the user also asks for changes', () => {
+  const fileIds = ['source.docx'];
+  const runner = require('../src/services/agent-runner');
+  for (const request of [
+    'Revisa esta predicción y dime resumen, riesgos y recomendación profesional.',
+    'Revisa el informe profesional y dime si hay errores de redacción',
+    'Por favor, revisa el Word e indica los riesgos sin modificar el original',
+    'Analiza el documento y señala las correcciones sin editar nada',
+    'Explica cómo reemplazar un título de este Word',
+    'Describe cómo insertar un gráfico en este Excel',
+    'Dime si se puede editar el documento',
+    'No edites nada de mi documento',
+    'Resume este documento sin modificar el original',
+    'Revisa el documento completo',
+  ]) {
+    assert.equal(shouldRunSourcePreservingEdit({ request, fileIds }), false, request);
+    assert.equal(runner.shouldRunAgentRunner({ text: request, fileIds, priorArtifactFormat: 'docx' }), false, request);
+    assert.equal(runner.isRunnerOnlyDocumentTurn(request, { priorArtifactFormat: 'docx' }), false, request);
+  }
+  for (const request of [
+    'Revisa el Word y corrige los errores de redacción',
+    'Revisa el archivo y agrega una tabla de riesgos',
+    'Describe el documento y cambia el título',
+    'Revisa el archivo e inserta la tabla',
+    'Edita el informe y hazlo profesional',
+    'Revisa la ortografía de este Word',
+    'Reemplaza «recomendaciones» por «hallazgos» en el documento',
+  ]) {
+    assert.equal(shouldRunSourcePreservingEdit({ request, fileIds }), true, request);
+  }
+  assert.equal(shouldRunSourcePreservingEdit({
+    request: 'Revisa el informe y dime los riesgos sin modificarlo', preferRecentArtifact: true, fileIds,
+  }), false);
+});

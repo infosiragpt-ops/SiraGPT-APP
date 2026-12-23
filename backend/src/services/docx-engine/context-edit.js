@@ -4,7 +4,8 @@
 // reopened result is checked independently against these preconditions.
 const X = require('./xml-scan');
 const { createDocxSession } = require('./session');
-const { looseKey, findAll, formatTextSplices, inheritedRPr, paragraphXmlClone, newRun, textRangeSplices } = require('./ops');
+const { looseKey, findAll, formatTextSplices, inheritedRPr, paragraphXmlClone, newRun, textRangesSplices } = require('./ops');
+const { sectionIndex, sectionTarget } = require('./section-scope');
 const { locateCell } = require('./table-proof');
 const { roleOf } = require('./context-request');
 
@@ -82,7 +83,6 @@ function insertion(m, anchor, side, value, template) {
 function replacement(m, p, from, value, cell, occurrence = null) {
   if (!p || p.protectedReason || p.hasObject || p.textbox || X.descendants(p.node, 'w:hyperlink').length)
     return missing('La ubicación contiene campos, enlaces o elementos protegidos. ¿Qué texto editable debo cambiar?');
-  if (p.text === value || from === value) return noChange;
   const hits = findAll(p.text, from, { matchCase: true });
   if (!from.trim()) return missing('¿Qué fragmento exacto y único debo reemplazar en esa ubicación?');
   const chosen = occurrence !== null
@@ -91,10 +91,16 @@ function replacement(m, p, from, value, cell, occurrence = null) {
   if (!chosen) return missing('¿Qué fragmento exacto y único debo reemplazar en esa ubicación?');
   const { start, end } = chosen;
   const next = p.text.slice(0, start) + value + p.text.slice(end);
+  // Preserve an already complete label when the match is unique. With
+  // repeated text only the selected span is replaced, even if the inserted
+  // text happens to equal the entire old paragraph. Keep no-ops as
+  // constraints so conflicting or overlapping clauses still fail.
+  if (from === value || next === p.text || (hits.length === 1 && p.text === value))
+    return { unchanged: true, p, start, end, op: 'replace_text' };
   return { op: cell ? 'set_cell' : 'replace_text',
     args: cell
       ? { cell: cell.id, text: value }
-      : { target: p.id, find: from, replace: value, match_case: true, ...(occurrence !== null ? { occurrence } : {}) },
+      : { target: p.id, find: from, replace: value, match_case: true, occurrence: occurrence ?? 1 },
     p, next, start, end, value };
 }
 
@@ -126,7 +132,11 @@ function listPoint(m, session, number, suffix = null) {
   return [list[number - 1]];
 }
 
-function resolve(session, m, task) {
+function resolve(session, m, task, sections) {
+  if (task.kind === 'sectionReplace') {
+    const target = sectionTarget(sections, task);
+    return target.question ? target : replacement(m, target.paragraph, task.from, task.value, null, target.occurrence);
+  }
   if (task.kind === 'person') return personPlan(m, task);
   if (task.kind === 'invalidDate') return missing('¿Qué fecha válida debo usar, con día, mes y año?');
   if (task.kind === 'afterTable') {
@@ -218,13 +228,24 @@ function planContextEdit(session, tasks) {
     ? planStructure(session, tasks[0])
     : missing('Para poder verificar la estructura, indica ese cambio por separado.');
   const before = main(session);
+  const sections = tasks.some(t => t.kind === 'sectionReplace') ? sectionIndex(session, before) : null;
   const edits = [];
+  const constraints = [];
   for (const task of tasks) {
-    const change = resolve(session, before, task);
+    const change = resolve(session, before, task, sections);
     if (change.question) return change;
+    if (change.unchanged && !change.p) continue;
+    const same = constraints.filter(e => e.p ? e.p === change.p : e.slot === change.slot);
+    if (same.some(e => e.op !== 'replace_text' || change.op !== 'replace_text' ||
+        (e.start < change.end && change.start < e.end)))
+      return missing('Hay indicaciones distintas para la misma ubicación. ¿Qué cambio debe quedar allí?');
+    constraints.push(change);
     if (change.unchanged) continue;
-    if (edits.some(e => e.p ? e.p === change.p : e.slot === change.slot)) return missing('Hay indicaciones distintas para la misma ubicación. ¿Qué cambio debe quedar allí?');
-    edits.push(change);
+    // Work right to left within a paragraph. A replacement containing
+    // another needle must not become the target of a subsequent edit.
+    const later = edits.find(e => e.p === change.p && e.start < change.start);
+    if (later) edits.splice(edits.indexOf(later), 0, change);
+    else edits.push(change);
   }
   return { before, edits };
 }
@@ -261,8 +282,11 @@ function checkContextEdit(plan, bytes) {
   if (current.length !== before.paragraphs.length) return fail();
   for (const e of edits.filter(e => e.p)) {
     const orig = e.p;
+    const ranges = edits.filter(edit => edit.p === orig);
+    if (ranges[0] !== e) continue;
     const p = current[before.paragraphs.indexOf(orig)];
-    if (!p || p.text !== e.next || p.cell !== orig.cell) return fail();
+    const next = ranges.length === 1 ? e.next : X.applySplices(orig.text, ranges.map(r => ({ start: r.start, end: r.end, text: r.value })));
+    if (!p || p.text !== next || p.cell !== orig.cell) return fail();
     if (e.op === 'set_format') {
       if (raw(after, p) !== e.expected) return fail();
       undo.push({ start: p.node.start, end: p.node.end, text: raw(before, orig) });
@@ -271,7 +295,7 @@ function checkContextEdit(plan, bytes) {
     if (p.map.length !== orig.map.length) return fail();
     // Bound every changed w:t and its attributes too. An equal paragraph
     // string can still hide letters moved into the wrong run.
-    const textPatches = textRangeSplices(before.xml, orig, e.start, e.end, e.value)
+    const textPatches = textRangesSplices(before.xml, orig, ranges)
       .map(s => ({ ...s, start: s.start - orig.node.start, end: s.end - orig.node.start }));
     if (X.applySplices(raw(before, orig), textPatches) !== raw(after, p)) return fail();
     const restore = [];
@@ -279,7 +303,7 @@ function checkContextEdit(plan, bytes) {
       const old = orig.map[i].seg;
       if (seg.kind !== old.kind) return fail();
       if (seg.text === old.text) continue;
-      if (old.kind !== 't' || old.end <= e.start || old.start >= e.end) return fail();
+      if (old.kind !== 't' || !ranges.some(r => old.end > r.start && old.start < r.end)) return fail();
       restore.push({ start: seg.node.start - p.node.start, end: seg.node.end - p.node.start, text: X.outerXml(before.xml, old.node) });
     }
     if (X.applySplices(raw(after, p), restore) !== raw(before, orig)) return fail();

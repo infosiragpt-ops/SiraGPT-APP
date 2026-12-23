@@ -45,7 +45,7 @@ describe("fast upload wiring (composer + transport + server)", () => {
 
   it("runs the upload sub-batches through the bounded parallel queue instead of a serial loop", () => {
     assert.match(chatInterface, /import \{ DEFAULT_PARALLEL_UPLOADS, runUploadQueue, uploadConcurrencyFor \} from "@\/lib\/composer\/upload-scheduler"/)
-    assert.match(chatInterface, /await runUploadQueue\(\s*\n\s*uploadChunks\.map\(\(chunk, chunkIndex\) => \(\{ id: String\(chunkIndex\), run: \(signal: AbortSignal\) => processChunk\(chunk, chunkIndex, signal\) \}\)\),\s*\n\s*\{ concurrency: uploadConcurrencyFor\(uploadChunks\.length, DEFAULT_PARALLEL_UPLOADS\) \},\s*\n\s*\)\.done;/)
+    assert.match(chatInterface, /await runUploadQueue\(\s*\n\s*uploadChunks\.map\(\(chunk, chunkIndex\) => \(\{ id: String\(chunkIndex\), run: \(signal: AbortSignal\) => processChunk\(chunk, chunkIndex, signal\) \}\)\),\s*\n\s*\{ concurrency: uploadConcurrencyFor\(uploadChunks\.length, DEFAULT_PARALLEL_UPLOADS\), signal: visit\.signal \},\s*\n\s*\)\.done;/)
     assert.doesNotMatch(chatInterface, /for \(let chunkIndex = 0; chunkIndex < uploadChunks\.length; chunkIndex \+= 1\)/)
     // Every early exit of the former loop body is a return of processChunk now.
     assert.match(chatInterface, /toast\.error\('La subida falló\. Toca el ícono de reintento en el archivo\.'\);\s*\n\s*return;/)

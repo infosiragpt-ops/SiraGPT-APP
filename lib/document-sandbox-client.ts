@@ -1,3 +1,6 @@
+import { parseHighlightRequest } from "../backend/src/modules/doc-sandbox/shared/pdf-highlight-intent"
+import { isReviewOnlyRequest } from "../backend/src/services/document-editing/review-intent"
+import { isSectionReplacement } from "../backend/src/services/docx-engine/section-request"
 import { authenticatedFetch } from "./authenticated-fetch"
 import { getNormalizedApiBaseUrl } from "./api-base-url"
 import { getAttachmentLocalFile } from "./document-viewer-attachment"
@@ -144,9 +147,27 @@ function reviewRequestsCorrection(text: string): boolean {
 /** Language-only explicit-edit detector. Attachments are resolved by the admission helper. */
 export function looksLikeExplicitDocumentEdit(prompt: string): boolean {
   const text = prompt.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim()
-  if (isGeneratedArtifactReadRequest(prompt)) return false
+  if (isGeneratedArtifactReadRequest(prompt) || isReviewOnlyRequest(prompt)) return false
   if (isNewDocumentCreationRequest(prompt)) return false
   if (/^no (?:cambies|cambiar|modifiques) nada\b/.test(text)) return true
+  // The same parser supplies the server's exact occurrence. A question or
+  // negation around a quoted phrase must never be permission to highlight it.
+  const unquoted = text.replace(QUOTED_EDIT_TEXT_RE, " ")
+  if (/\b(?:seccion|apartado|capitulo|section|chapter)\b/.test(text)) {
+    // Only a complete structural command takes this path. A quoted example,
+    // a question or an instruction reported by a third party is not consent.
+    if (isSectionReplacement(prompt)) return true
+    if (/\b(?:cambia|reemplaza|sustituye|modifica|replace|change|substitute|update)\b/.test(text) &&
+        (/[?¿]/.test(unquoted) || /^["'“«‘]/.test(text) || /\b(?:si|excepto|salvo|if|unless|except)\b/.test(unquoted) ||
+          /\b(?:escribio|escribe|dijo|dice|pidio|solicito|pregunto|explica|ejemplo|wrote|writes|said|says|asked|requests?|requested|explain|example)\b/.test(unquoted)))
+      return false
+  }
+  const lead = unquoted.replace(/^[¿¡]\s*/, "").replace(EDIT_COURTESY_RE, "")
+  if (/\b(?:resalt\w*|subray\w*|destac\w*|highlight\w*)\b/.test(unquoted) && (
+    /^(?:como|que significa|explica\w*|por que|dime si|how|explain|why)\b/.test(lead) ||
+    /\b(?:no|sin|never|don't|do not)\s+(?:(?:lo|la|las|los|me|debes|deberias|vayas a|quiero que|puedes|ever)\s+){0,2}(?:resalt\w*|subray\w*|destac\w*|highlight\w*)\b/.test(lead)
+  )) return false
+  if (parseHighlightRequest(prompt)?.kind === "pdf_highlight") return true
   if (reviewRequestsCorrection(text)) return true
   if (transformThenPlaceInDocument(text)) return true
   if (clauseLooksLikeEdit(text)) return true
@@ -372,8 +393,8 @@ export function createDocumentSandboxClient(options: ClientOptions = {}) {
       limits: { maxFiles: integer(limits.maxFiles) ? Math.min(limits.maxFiles, 10) : 0,
         maxFileBytes: integer(limits.maxFileBytes) ? Math.min(limits.maxFileBytes, 50 * 1024 * 1024) : 0 } }
   }
-  async function prepare(prompt: string, attachments: readonly unknown[], model: string, signal?: AbortSignal) {
-    const permission = (options.readPermission || readComposerPermission)()
+  async function prepare(prompt: string, attachments: readonly unknown[], model: string, signal?: AbortSignal, ownerId?: string | null) {
+    const permission = options.readPermission?.() ?? readComposerPermission(ownerId)
     if (composerBlocksTools(permission)) throw new DocumentSandboxClientError("E_PLAN_GATE")
     const caps = await capabilities(model, signal)
     if (!caps.enabled || !caps.ready) throw new DocumentSandboxClientError("E_NOT_READY")

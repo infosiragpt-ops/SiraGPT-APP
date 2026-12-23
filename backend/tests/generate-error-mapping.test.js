@@ -209,3 +209,25 @@ test('an annotated error gets the 100% transparent copy (model + cause), code un
   assert.equal(t.code, 'E_TIMEOUT');
   assert.match(t.message, /^Grok 4\.7 no pudo responder: su proveedor no está respondiendo ahora\./);
 });
+
+test('a conversation read failure has fixed copy independent of its rejected value and is not reclassified as billing', async () => {
+  const { loadConversationContext } = require('../src/services/ai/conversation-context');
+  const underlying = Object.assign(new Error('sin crédito, fallo ficticio privado'), { code: 'E_PROVIDER' });
+  for (const culprit of ['user', 'chat', 'organization']) {
+    const db = Object.fromEntries(['user', 'chat', 'organization'].map(name => [name, {
+      findUnique: async () => { if (name === culprit) throw underlying; return {}; },
+    }]));
+    const options = { userId: 'u', chatId: 'c', orgId: 'o', existingChat: true };
+    await assert.rejects(loadConversationContext(db, options), error => {
+      assert.equal(error.code, 'E_CONTEXT_UNAVAILABLE');
+      assert.doesNotMatch(error.message, /privado/);
+      const failure = classifyGenerateError(Object.assign(error, { siraFailureReason: 'billing' }));
+      assert.deepEqual(failure, {
+        code: 'E_CONTEXT_UNAVAILABLE', message: 'No pude cargar los datos de esta conversación. Vuelve a intentarlo.',
+      });
+      return true;
+    });
+    const signal = AbortSignal.abort();
+    await assert.rejects(loadConversationContext(db, { ...options, signal }), { name: 'AbortError', message: 'Generation stopped' });
+  }
+});

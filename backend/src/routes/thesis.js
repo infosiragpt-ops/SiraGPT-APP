@@ -1,3 +1,4 @@
+const { toPdfJsData } = require('../utils/pdf-js-input');
 const express = require('express');
 const { body, validationResult } = require('express-validator');
 const { authenticateToken } = require('../middleware/auth');
@@ -857,7 +858,7 @@ async function searchResearchGate(topic, sessionId, page, screenshotsDir) {
                         }
 
                         if (pdfParse) {
-                          const pdfData = await pdfParse(Buffer.from(pdfBuffer));
+                          const pdfData = await pdfParse(toPdfJsData(Buffer.from(pdfBuffer)));
                           pdfText = pdfData.text;
                           console.log(`    ✅ PDF text extracted successfully (${pdfText.length} characters)`);
                         } else {

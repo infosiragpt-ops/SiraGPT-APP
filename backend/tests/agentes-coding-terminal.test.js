@@ -366,6 +366,7 @@ test('HTTP open + exec + SSE ready when flag is on (injectable auth)', async () 
   const sb = sandbox();
   const session = await sb.createSession({ userId: 'terminal-owner', execImpl: echoExec() });
   const app = express();
+  app.use(require('../src/middleware/response-compression').responseCompression());
   app.use(express.json());
   app.use('/api/agentes-coding', createAgentesCodingRouter({
     env: ON,
@@ -415,10 +416,14 @@ test('HTTP open + exec + SSE ready when flag is on (injectable auth)', async () 
       const req = http.get({
         hostname: '127.0.0.1',
         port,
+        headers: { 'Accept-Encoding': 'br, gzip' },
         path: `/api/agentes-coding/sessions/${session.id}/terminal/${payload.channel.channelId}/stream`,
       }, (res) => {
         assert.equal(res.statusCode, 200);
         assert.match(res.headers['content-type'], /text\/event-stream/);
+        assert.equal(res.headers['content-encoding'], undefined);
+        assert.equal(res.headers['x-accel-buffering'], 'no');
+        assert.match(res.headers['cache-control'], /no-transform/);
         let buf = '';
         res.on('data', (c) => {
           buf += c.toString('utf8');

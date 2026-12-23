@@ -122,6 +122,22 @@ test('delete returns false and emits onError when redis throws', async () => {
   assert.equal(captured.op, 'del');
 });
 
+test('ordered publication distinguishes a newer answer from unavailable Redis and rejects invalid tickets', async () => {
+  const redis = makeFakeRedis();
+  const errors = [];
+  const store = new RedisStore({ redis, onError: op => errors.push(op) });
+  assert.equal(await store.reserveOrder('a', 3000), null);
+  assert.equal(await store.setIfNewer('a', { title: 'test' }, 3000, '123'), null);
+  assert.deepEqual(errors, ['reserveOrder', 'setIfNewer']);
+  let calls = 0;
+  redis.eval = async () => { calls++; return 0; };
+  assert.equal(await store.setIfNewer('a', null, 3000, '123'), false);
+  assert.equal(await store.setIfNewer('a', null, 3000, 'not an order'), null);
+  assert.equal(await store.reserveOrder('a', 0), null);
+  assert.equal(calls, 1);
+  assert.equal(redis.calls.set.length, 0);
+});
+
 test('createRedisStore returns null when REDIS_URL is unset and no client is supplied', () => {
   const out = createRedisStore({});
   assert.equal(out, null);

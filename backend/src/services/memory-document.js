@@ -125,6 +125,7 @@ function enforceCap(entries) {
  * @returns {{added:number, updated:number}}
  */
 function recordFacts(userId, facts) {
+  if (require('./memory/erasure').erasing(userId)) return { added: 0, updated: 0 };
   if (DISABLED || !userId || !Array.isArray(facts) || facts.length === 0) {
     return { added: 0, updated: 0 };
   }
@@ -263,6 +264,7 @@ function buildDocumentBlock(userId, opts = {}) {
 }
 
 function addEntry(userId, { text, category } = {}) {
+  if (require('./memory/erasure').erasing(userId)) throw new Error('memory_clear_in_progress');
   if (!userId) throw new Error('userId required');
   const clean = cleanText(text);
   if (!clean || clean.length < 2) throw new Error('text required');
@@ -322,6 +324,14 @@ function deleteEntry(userId, id) {
   return true;
 }
 
+function forgetExact(userId, text) {
+  if (!userId || !text) return;
+  const { sameText } = require('./memory/fact-identity');
+  const entries = loadEntries(userId);
+  const next = entries.filter(entry => !sameText(entry.text, text));
+  if (entries.length !== next.length) persist(userId, next);
+}
+
 function clear(userId) {
   if (!userId) return false;
   persist(userId, []);
@@ -336,6 +346,7 @@ module.exports = {
   addEntry,
   updateEntry,
   deleteEntry,
+  forgetExact,
   clear,
   renderMarkdown,
   looksLikePii,

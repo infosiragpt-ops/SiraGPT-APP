@@ -1,5 +1,7 @@
 'use strict';
 
+const { CONTEXT_CODE } = require('./conversation-context');
+
 /**
  * Complete an /api/ai/generate SSE response after a provider 4xx/5xx.
  * Caddy turns an unterminated event-stream (headers flushed, no [DONE]/end)
@@ -104,6 +106,9 @@ function transparentFailureMessage(err) {
  * the classified one (E_PROVIDER for billing). Never the provider's raw text.
  */
 function classifyGenerateError(err) {
+  if (err?.code === CONTEXT_CODE) {
+    return { code: CONTEXT_CODE, message: 'No pude cargar los datos de esta conversación. Vuelve a intentarlo.' };
+  }
   const base = classifyGenerateErrorCore(err);
   const transparent = transparentFailureMessage(err);
   if (transparent && base.code !== 'E_GITHUB_CONNECT' && base.code !== 'E_SANDBOX') {
@@ -250,7 +255,12 @@ function endGenerateSse(res) {
 function closeGenerateSseWithError(res, opts) {
   const payload = writeGenerateSseError(res, opts);
   endGenerateSse(res);
-  if (res && typeof res === 'object') res._siraGenerateSseClosed = true;
+  if (res && typeof res === 'object') {
+    res._siraGenerateSseClosed = true;
+    // This is the same public payload written to the SSE socket. Retain it
+    // for subscribers when the provider closes the owner via the raw writer.
+    if (payload && !payload.recovered) res._siraGenerateSseError = payload;
+  }
   return payload;
 }
 

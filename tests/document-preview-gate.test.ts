@@ -153,3 +153,35 @@ test("transient gateway statuses are retried until the backend is back", async (
   const gaveUp = await fetchWithTransientRetry(async () => new Response("", { status: 502 }), [1, 1], async () => {})
   assert.equal(gaveUp.status, 502)
 })
+
+for (const phase of ["before", "response", "retry", "drop"] as const) {
+  test("preview cancellation suppresses later requests during " + phase, async () => {
+    const ctrl = new AbortController()
+    let calls = 0
+    let cancelled = 0
+    if (phase === "before") ctrl.abort()
+    await assert.rejects(fetchWithTransientRetry(async () => {
+      calls++
+      if (phase === "response" || phase === "drop") ctrl.abort()
+      if (phase === "drop") throw new TypeError("transport ended")
+      return new Response(new ReadableStream({ cancel() { cancelled++ } }), { status: phase === "response" ? 200 : 503 })
+    }, { signal: ctrl.signal }, async () => { ctrl.abort() }), { name: "AbortError" })
+    assert.equal(calls, phase === "before" ? 0 : 1)
+    assert.equal(cancelled, phase === "response" || phase === "retry" ? 1 : 0)
+  })
+}
+
+test("a cancelled backoff does not wait for the next scheduled request", async () => {
+  const ctrl = new AbortController()
+  let calls = 0
+  let released!: () => void
+  const early = new Promise<void>(resolve => { released = resolve })
+  const pending = fetchWithTransientRetry(async () => {
+    calls++
+    return new Response(new ReadableStream({ cancel() { released() } }), { status: 502 })
+  }, { signal: ctrl.signal })
+  await early
+  ctrl.abort()
+  await assert.rejects(pending, { name: "AbortError" })
+  assert.equal(calls, 1)
+})

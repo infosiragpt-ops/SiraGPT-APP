@@ -25,11 +25,13 @@
 
 const { RunnerError } = require('../codex/runner-client');
 
-const MAX_PATH_CHARS = 500;
+const {
+  MAX_PATH_CHARS, EDITOR_MAX_BYTES: WRITE_MAX_CONTENT_BYTES, sanitizeRelPath,
+  protectedEditorPath: isBlockedSecretPath, listEditorFiles,
+} = require('../codex/editor-file-contract');
 const READ_DEFAULT_LINES = 200;
 const READ_MAX_LINES = 2000;
 const READ_MAX_CHARS = 80000;
-const WRITE_MAX_CONTENT_BYTES = 500 * 1024;
 const EXEC_MAX_ARGS = 64;
 const EXEC_MAX_ARG_CHARS = 4000;
 const EXEC_MAX_TOTAL_CHARS = 32000;
@@ -37,40 +39,6 @@ const EXEC_DEFAULT_TIMEOUT_MS = 30000;
 const EXEC_MIN_TIMEOUT_MS = 1000;
 const EXEC_MAX_TIMEOUT_MS = 120000;
 const OUTPUT_MAX_CHARS = 20000;
-
-const BLOCKED_BASENAMES = new Set([
-  '.env',
-  '.env.local',
-  '.env.development',
-  '.env.production',
-  '.env.test',
-  'id_rsa',
-  'id_dsa',
-  'id_ecdsa',
-  'id_ed25519',
-]);
-
-function sanitizeRelPath(raw) {
-  const p = String(raw || '').trim();
-  if (!p || p.includes('\0')) return null;
-  if (p.length > MAX_PATH_CHARS) return null;
-  if (p === '.' || p === '..') return null;
-  // Absolute (POSIX/Windows), drive letters, backslashes and any parent
-  // segment are outside the project jail.
-  if (p.startsWith('/') || /^[A-Za-z]:/.test(p) || p.includes('\\')) return null;
-  const segs = p.split('/');
-  for (const s of segs) {
-    if (!s || s === '.' || s === '..') return null;
-  }
-  return p;
-}
-
-function isBlockedSecretPath(relPath) {
-  const base = String(relPath || '').split('/').pop();
-  if (BLOCKED_BASENAMES.has(base)) return true;
-  if (/^\.env\./.test(base) && base !== '.env.example') return true;
-  return false;
-}
 
 function truncateText(value, maxChars = OUTPUT_MAX_CHARS) {
   const s = String(value || '');
@@ -95,7 +63,7 @@ function depsFromCtx(ctx) {
       runner = null;
     }
   }
-  return { binding, runner };
+  return { binding: require('../codex/project-tool-scope').toolBinding(ctx, binding), runner };
 }
 
 /**
@@ -123,6 +91,9 @@ async function resolveBoundProject(ctx) {
     project = null;
   }
   if (!project || !project.id) {
+    if (ctx?.codingWorkspace?.projectId) return { error: {
+      ok: false, code: 'project_changed', message: 'No se pudo confirmar el proyecto de este turno. Detente y pide que se revise el vínculo del chat.',
+    } };
     return {
       error: {
         ok: false,
@@ -154,30 +125,15 @@ async function projectRead(args, ctx) {
   if (bound.error) return bound.error;
   const { runner } = depsFromCtx(ctx);
   if (!runner) return runnerUnavailable();
-  let out;
-  try {
-    out = await runner.readFile(bound.project.id, rel);
-  } catch (err) {
-    return { ok: false, code: 'runner_unreachable', message: String((err && err.message) || err) };
-  }
-  const content = String((out && out.content) || '');
-  const lines = content.split('\n');
-  const offset = Math.max(0, Math.floor(Number(args && args.offset) || 0));
-  const limit = Math.min(READ_MAX_LINES, Math.max(1, Math.floor(Number((args && args.limit) || READ_DEFAULT_LINES))));
-  const slice = lines.slice(offset, offset + limit).join('\n');
-  const capped = truncateText(slice, READ_MAX_CHARS);
-  return {
-    ok: true,
-    path: rel,
-    offset,
-    limit,
-    totalLines: lines.length,
-    content: capped.text,
-    truncated: capped.truncated || offset + limit < lines.length,
-  };
+  const turn = ctx.projectFileTurn ??= require('../codex/project-file-turn').createProjectFileTurn();
+  return turn.read({
+    runner, userId: ctx.userId, chatId: ctx.chatId, projectId: bound.project.id, signal: ctx.signal,
+    path: rel, offset: args.offset ?? 0, column: args.column ?? 0,
+    limit: Math.min(READ_MAX_LINES, Math.max(1, args.limit ?? READ_DEFAULT_LINES)), maxChars: READ_MAX_CHARS,
+  });
 }
 
-async function projectWrite(args, ctx) {
+async function projectWrite(args, ctx, editing = false) {
   const rel = sanitizeRelPath(args && args.path);
   if (!rel) {
     return { ok: false, code: 'bad_path', message: 'path debe ser relativo al proyecto (sin .., absolutos ni \\0).' };
@@ -186,25 +142,50 @@ async function projectWrite(args, ctx) {
     return { ok: false, code: 'blocked_secret', message: 'Escribir secretos (.env, claves) está bloqueado.' };
   }
   const content = typeof (args && args.content) === 'string' ? args.content : null;
-  if (content == null) {
+  if (!editing && content == null) {
     return { ok: false, code: 'bad_path', message: 'content debe ser string.' };
   }
-  if (Buffer.byteLength(content, 'utf8') > WRITE_MAX_CONTENT_BYTES) {
+  if (editing && (Object.hasOwn(args, 'content') || !Array.isArray(args.edits))) {
+    return { ok: false, code: 'invalid_edits', message: 'Usa edits para cambiar fragmentos del archivo.' };
+  }
+  if (!editing && Buffer.byteLength(content, 'utf8') > WRITE_MAX_CONTENT_BYTES) {
     return { ok: false, code: 'content_too_large', message: `content supera ${WRITE_MAX_CONTENT_BYTES} bytes.` };
   }
   const bound = await resolveBoundProject(ctx);
   if (bound.error) return bound.error;
   const { runner } = depsFromCtx(ctx);
   if (!runner) return runnerUnavailable();
-  try {
-    const output = await runner.writeFiles(bound.project.id, [{ path: rel, content }]);
-    if (output?.ok !== true || output.written !== 1) {
-      return { ok: false, code: 'incomplete_write', message: 'El ejecutor no confirmó el archivo guardado. Vuelve a leerlo antes de continuar.' };
-    }
-  } catch (err) {
-    return { ok: false, code: 'runner_unreachable', message: String((err && err.message) || err) };
+  const turn = ctx.projectFileTurn ??= require('../codex/project-file-turn').createProjectFileTurn();
+  const projectId = bound.project.id;
+  const input = { runner, userId: ctx.userId, chatId: ctx.chatId, projectId,
+    path: rel, signal: ctx.signal, approved: ctx.reviewedProjectEdit };
+  if (editing) return turn.edit({ ...input, edits: args.edits },
+    async () => (await resolveBoundProject(ctx)).project?.id === projectId);
+  return turn.write({ ...input, content });
+}
+
+async function prepareProjectReview(args, ctx, signal, name = 'project_write') {
+  if (!['project_write', 'project_edit'].includes(name)) {
+    const bound = await resolveBoundProject(ctx);
+    if (bound.error) return bound.error;
+    const projectId = bound.project.id;
+    return require('../codex/project-action-review').prepareProjectAction({
+      action: name, args, projectId, chatId: ctx.chatId, signal,
+      stillBound: async () => (await resolveBoundProject(ctx)).project?.id === projectId,
+    });
   }
-  return { ok: true, path: rel, bytes: Buffer.byteLength(content, 'utf8') };
+  const path = sanitizeRelPath(args?.path);
+  if (!path || isBlockedSecretPath(path) || !ctx?.projectFileTurn || !ctx.userId || !ctx.chatId) {
+    return { ok: false, code: 'review_unavailable', message: 'No se pudo preparar la revisión del archivo.' };
+  }
+  const bound = await resolveBoundProject(ctx);
+  if (bound.error) return bound.error;
+  const projectId = bound.project.id;
+  const { runner } = depsFromCtx(ctx);
+  const input = { runner, projectId, userId: ctx.userId, chatId: ctx.chatId, path, signal };
+  const stillBound = async () => (await resolveBoundProject(ctx)).project?.id === projectId;
+  if (name === 'project_edit') return ctx.projectFileTurn.prepareEditReview({ ...input, edits: args.edits }, stillBound);
+  return ctx.projectFileTurn.prepareReview({ ...input, content: args.content }, stillBound);
 }
 
 function normalizeExecCmd(raw) {
@@ -274,22 +255,24 @@ const projectListTool = {
       if (bound.error) return bound.error;
       const { runner } = depsFromCtx(ctx);
       if (!runner) return runnerUnavailable();
-      const out = await runner.exec(bound.project.id, ['git', 'ls-files', '--cached', '--others', '--exclude-standard'], { timeoutMs: 15000 });
-      if (!out?.ok) return { ok: false, code: 'list_failed', message: 'No se pudieron listar los archivos del proyecto.' };
-      const files = String(out.stdout || '').split('\n').filter((p) => p && sanitizeRelPath(p) && !isBlockedSecretPath(p));
-      return { ok: true, files: files.slice(0, 2000), truncated: files.length > 2000 };
+      const listing = await listEditorFiles(runner, bound.project.id, { timeoutMs: 15000 });
+      if (!listing) return { ok: false, code: 'list_failed', message: 'No se pudieron listar los archivos del proyecto.' };
+      const { files, truncated } = listing;
+      return { ok: true, files: files.slice(0, 2000), truncated: truncated || files.length > 2000 };
     } catch (_) { return runnerUnavailable(); }
   },
 };
 
 const projectReadTool = {
   name: 'project_read',
-  description: 'Read a text file from this chat\'s linked web project (Codex workspace). Use to inspect code, configs or docs before editing. Line-based offset/limit, output capped. Fails with no_project when the chat has no linked project yet — clone the user\'s repo with project_clone_repo first.',
+  description: 'Read text from the linked project. Use before editing. If next is present, pass its zero-based offset and column to read the next page. For a full replacement read until complete is true. A shortened page never counts as reading the entire file.',
+  cacheable: false,
   parameters: {
     type: 'object',
     properties: {
       path: { type: 'string', description: 'Project-relative file path, e.g. "src/App.tsx".' },
       offset: { type: 'integer', minimum: 0, description: 'First line (0-based). Default 0.' },
+      column: { type: 'integer', minimum: 0, description: 'Resume within a long line using next.column. Default 0.' },
       limit: { type: 'integer', minimum: 1, maximum: READ_MAX_LINES, description: 'Max lines. Default 200.' },
     },
     required: ['path'],
@@ -306,7 +289,7 @@ const projectReadTool = {
 
 const projectWriteTool = {
   name: 'project_write',
-  description: 'Create or overwrite a text file in this chat\'s linked web project. Use after project_read for changes the user asked for. Single file per call, 500KB cap. Secret files (.env, private keys) are blocked. Fails with no_project when the chat has no linked project yet.',
+  description: 'Create a new UTF-8 file, or replace one file in the linked project after reading its complete current version in this turn. The executor checks that the version is still current. 500 KB limit. Never bypass a conflict with a command.',
   parameters: {
     type: 'object',
     properties: {
@@ -321,6 +304,38 @@ const projectWriteTool = {
       return await projectWrite(args || {}, ctx || {});
     } catch (err) {
       return { ok: false, code: 'internal', message: String((err && err.message) || err) };
+    }
+  },
+};
+
+const projectEditTool = {
+  name: 'project_edit',
+  description: 'Apply an atomic batch of literal replacements to a fully read project file. All targets refer to the same original. For duplicate text include more context or the exact zero-based offset and column. No regular expressions. Preserve whitespace, line endings and indent. Never retry a conflict with a command.',
+  parameters: {
+    type: 'object',
+    properties: {
+      path: { type: 'string', description: 'Project-relative path from project_read.' },
+      edits: {
+        type: 'array', minItems: 1, maxItems: require('../codex/project-edits').MAX_EDITS,
+        items: { type: 'object', additionalProperties: false,
+          properties: {
+            oldText: { type: 'string', minLength: 1, description: 'Exact nonempty original text, including whitespace.' },
+            newText: { type: 'string', description: 'Literal replacement. Use an empty string for a deletion.' },
+            offset: { type: 'integer', minimum: 0, description: 'Zero-based line where oldText starts.' },
+            column: { type: 'integer', minimum: 0, description: 'Zero-based UTF-16 column on offset. Requires offset.' },
+          },
+          required: ['oldText', 'newText'],
+        },
+      },
+    },
+    required: ['path', 'edits'],
+    additionalProperties: false,
+  },
+  execute: async (args, ctx) => {
+    try {
+      return await projectWrite(args || {}, ctx || {}, true);
+    } catch {
+      return { ok: false, code: 'internal', message: 'No se pudo comprobar la edición del proyecto.' };
     }
   },
 };
@@ -347,9 +362,11 @@ const projectExecTool = {
 };
 
 module.exports = {
+  prepareProjectReview,
   projectListTool,
   projectReadTool,
   projectWriteTool,
+  projectEditTool,
   projectExecTool,
   MAX_PATH_CHARS,
   READ_DEFAULT_LINES,

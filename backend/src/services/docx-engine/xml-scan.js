@@ -145,6 +145,19 @@ function startTag(xml, node) {
   return xml.slice(node.start, node.openEnd);
 }
 
+function attributes(xml, node) {
+  const tag = startTag(xml, node);
+  const raw = tag.slice(1 + node.name.length, node.selfClosing ? -2 : -1);
+  const attrs = [];
+  const rest = raw.replace(/\s+([^\s"'<>=]+)\s*=\s*("[^"]*"|'[^']*')/g, (_, name, value) => {
+    attrs.push([name, value.slice(1, -1)]);
+    return '';
+  });
+  if (rest.trim()) throw new Error('invalid_attributes');
+  attrs.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return attrs;
+}
+
 function attr(xml, node, name) {
   const tag = startTag(xml, node);
   const re = new RegExp(`\\s${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=\\s*("([^"]*)"|'([^']*)')`);
@@ -196,6 +209,7 @@ module.exports = {
   innerXml,
   outerXml,
   startTag,
+  attributes,
   attr,
   child,
   childrenNamed,

@@ -549,7 +549,6 @@ describe("Word preview version transitions & queue target preservation", () => {
         expect(downloadUrlAsFileMock).toHaveBeenCalledWith(
           "/api/agent/artifact/bbbb2222",
           "Acta_Ficticia.docx",
-          expect.any(Object),
         )
       })
 
@@ -564,7 +563,6 @@ describe("Word preview version transitions & queue target preservation", () => {
         expect(downloadUrlAsFileMock).toHaveBeenLastCalledWith(
           "/api/files/up-1/content",
           "Acta_Ficticia.docx",
-          expect.any(Object),
         )
       })
     } finally {

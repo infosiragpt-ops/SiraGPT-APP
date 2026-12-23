@@ -17,8 +17,10 @@ const {
 const { scanBuffer } = require('../security/secret-scanner');
 
 const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
-const MAX_PR_FILES = 240;
-const MAX_PR_FILE_BYTES = 1_500_000;
+const {
+  SelfHostingError, MAX_PR_FILES, MAX_PR_FILE_BYTES,
+  RAW_DIFF, parseRawDiff, readPublicationBytes, fileRevision, treeRevision,
+} = require('./publication-files');
 const MAX_PR_TITLE_CHARS = 120;
 const MAX_PR_BODY_CHARS = 60_000;
 const BLOCKED_PR_PATHS = [
@@ -27,15 +29,6 @@ const BLOCKED_PR_PATHS = [
   /(^|\/)(?:id_rsa|id_ed25519|credentials|secrets?)(?:\.|$)/i,
   /\.(?:pem|key|p12|pfx|jks|keystore)$/i,
 ];
-
-class SelfHostingError extends Error {
-  constructor(code, message, details = null) {
-    super(message);
-    this.name = 'SelfHostingError';
-    this.code = code;
-    this.details = details;
-  }
-}
 
 function splitAllowlist(value) {
   if (Array.isArray(value)) return value.map(String).map((item) => item.trim()).filter(Boolean);
@@ -126,7 +119,7 @@ function sourceBranchName(value) {
 
 async function execGit(runner, projectId, args, opts = {}) {
   const out = await runner.exec(projectId, ['git', ...args], opts);
-  if (out?.exitCode === 0) return out;
+  if (out?.exitCode === 0 && !out.timedOut) return out;
   throw new SelfHostingError(
     'git_operation_failed',
     'repository bootstrap failed',
@@ -225,10 +218,6 @@ async function prepareSelfHostedProject({
   };
 }
 
-function parseNullList(value) {
-  return String(value || '').split('\0').map((row) => row.trim()).filter(Boolean);
-}
-
 function cleanPullRequestTitle(value, fallback) {
   const title = String(value || '')
     .replace(/[\u0000-\u001f\u007f]+/g, ' ')
@@ -244,15 +233,6 @@ function cleanPullRequestBody(value, fallback) {
     .trim()
     .slice(0, MAX_PR_BODY_CHARS);
   return body || fallback;
-}
-
-async function readGitMode(runner, projectId, path) {
-  const out = await execGit(runner, projectId, ['ls-files', '-s', '--', path]);
-  const mode = String(out.stdout || '').trim().split(/\s+/, 1)[0];
-  if (!['100644', '100755'].includes(mode)) {
-    throw new SelfHostingError('unsupported_git_entry', `unsupported git mode for ${path}`);
-  }
-  return mode;
 }
 
 function assertPublishableFile(path, content) {
@@ -272,30 +252,17 @@ function assertPublishableFile(path, content) {
 }
 
 async function collectPullRequestChanges({ runner, projectId, baseBranch, runBranch }) {
-  const changedOut = await execGit(
-    runner,
-    projectId,
-    ['diff', '--name-only', '-z', '--diff-filter=ACMRT', `${baseBranch}...${runBranch}`],
-  );
-  const deletedOut = await execGit(
-    runner,
-    projectId,
-    ['diff', '--name-only', '-z', '--diff-filter=D', `${baseBranch}...${runBranch}`],
-  );
-  const changed = parseNullList(changedOut.stdout);
-  const deleted = parseNullList(deletedOut.stdout);
-  if (changed.length + deleted.length > MAX_PR_FILES) {
-    throw new SelfHostingError('pull_request_too_large', `pull request exceeds ${MAX_PR_FILES} files`);
-  }
+  const out = await execGit(runner, projectId, [...RAW_DIFF, `${baseBranch}...${runBranch}`, '--']);
   const files = [];
-  for (const path of changed) {
-    const read = await runner.readFile(projectId, path);
-    const content = String(read?.content ?? '');
-    if (Buffer.byteLength(content, 'utf8') > MAX_PR_FILE_BYTES) {
-      throw new SelfHostingError('pull_request_file_too_large', `${path} exceeds ${MAX_PR_FILE_BYTES} bytes`);
+  const deleted = [];
+  for (const entry of parseRawDiff(out.stdout)) {
+    if (entry.deleted) {
+      deleted.push(entry.path);
+      continue;
     }
-    assertPublishableFile(path, content);
-    files.push({ path, content, mode: await readGitMode(runner, projectId, path) });
+    const content = await readPublicationBytes(runner, projectId, entry);
+    assertPublishableFile(entry.path, content);
+    files.push({ path: entry.path, content, mode: entry.mode });
   }
   return { files, deleted };
 }
@@ -312,6 +279,7 @@ async function publishSelfHostedPullRequest({
   allowedHosts,
   env = process.env,
   octokitFactory = null,
+  reviewed = null,
 } = {}) {
   const repository = validateRepositoryUrl(repositoryUrl, {
     allowedRepositories,
@@ -335,6 +303,22 @@ async function publishSelfHostedPullRequest({
       'dedicated repository-scoped GitHub token required to publish the pull request',
     );
   }
+  // A workspace approval pins the exact committed bytes *before* opening
+  // a transport. Do not reread the live files between individual blobs.
+  let changes;
+  if (reviewed) {
+    changes = await collectPullRequestChanges({
+      runner, projectId, baseBranch: reviewed.baseSha, runBranch: reviewed.commitSha,
+    });
+    const tree = treeRevision([
+      ...changes.files.map(file => fileRevision(file.path, file.mode, file.content)),
+      ...changes.deleted.map(path => fileRevision(path, '000000', null)),
+    ]);
+    if (tree !== reviewed.tree) {
+      throw new SelfHostingError('workspace_revision_changed', 'La copia preparada no coincide con la revisión.');
+    }
+    await reviewed.revalidate();
+  }
   const createOctokit = octokitFactory || github.createDefaultOctokit;
   const octokit = await createOctokit({
     token,
@@ -349,17 +333,17 @@ async function publishSelfHostedPullRequest({
   const baseTreeSha = baseCommit.data?.tree?.sha;
   if (!baseTreeSha) throw new SelfHostingError('base_tree_missing', 'base tree not found');
   const localBase = await execGit(runner, projectId, ['rev-parse', baseBranch]);
-  if (String(localBase.stdout || '').trim() !== baseSha) {
+  if (String(localBase.stdout || '').trim() !== baseSha || (reviewed && reviewed.baseSha !== baseSha)) {
     throw new SelfHostingError(
       'base_branch_diverged',
       'remote base branch advanced; refresh or rebase before publishing',
     );
   }
 
-  const changes = await collectPullRequestChanges({
+  changes ??= await collectPullRequestChanges({
     runner,
     projectId,
-    baseBranch,
+    baseBranch: baseSha,
     runBranch: workBranch,
   });
   if (!changes.files.length && !changes.deleted.length) {
@@ -375,10 +359,11 @@ async function publishSelfHostedPullRequest({
     '- Sin merge directo.',
   ].join('\n'));
   const tree = [];
+  if (reviewed) await reviewed.revalidate();
   for (const file of changes.files) {
     const blob = await octokit.rest.git.createBlob({
       ...repo,
-      content: Buffer.from(file.content, 'utf8').toString('base64'),
+      content: file.content.toString('base64'),
       encoding: 'base64',
     });
     tree.push({ path: file.path, mode: file.mode, type: 'blob', sha: blob.data.sha });

@@ -453,6 +453,70 @@ function collectExportDirectory(root, rawRel, limits = {}) {
   return collectExportFiles(abs, limits);
 }
 
+// Literal search accepts only the editor's already enumerated source paths.
+// No user text is interpreted as a command, regex or filesystem glob. Never
+// return a whole file, even when the file is too large or its encoding fails.
+function searchEditorFiles(root, input) {
+  const { paths, query, matchCase, wholeWord } = input || {};
+  if (!Array.isArray(paths) || paths.length > 500 || new Set(paths).size !== paths.length ||
+      typeof query !== 'string' || !query.trim() || query.length > 128 ||
+      /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(query) ||
+      typeof matchCase !== 'boolean' || typeof wholeWord !== 'boolean') throw publicError('invalid_request');
+  const literal = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const word = '[\\p{L}\\p{M}\\p{N}_$]';
+  const needle = new RegExp(wholeWord ? '(?<!' + word + ')' + literal + '(?!' + word + ')' : literal, matchCase ? 'gu' : 'giu');
+  const hits = [];
+  let scanned = 0, skipped = 0, size = 0;
+  const result = truncated => ({ hits, scanned, skipped, truncated });
+  for (const path of paths) {
+    let file;
+    try {
+      if (typeof path !== 'string' || editorRelativePath(path) !== path || shouldIgnoreExport(path) ||
+          path.split('/').some(part => part.startsWith('.')) ||
+          /(?:^|[\/_.-])(?:credentials?|secrets?|passwords?|tokens?|private.?key|api.?keys?|id_rsa)(?:[\/_.-]|$)/i.test(path) ||
+          /\.(?:pem|key|pfx|crt|p12|der|env|kdbx|jks|keystore|log|lock|bak|sqlite|db)$/i.test(path)) {
+        skipped++;
+        continue;
+      }
+      file = safeReadEditorFile(root, path);
+    } catch (error) {
+      if (!['protected_path', 'binary_file', 'file_not_found', 'unsafe_path', 'invalid_request', 'file_conflict', 'file_busy']
+        .includes(error.publicCode)) throw error;
+      skipped++;
+      continue;
+    }
+    if (file.readOnly) { skipped++; continue; }
+    size += file.sizeBytes;
+    if (size > 8 * 1024 * 1024) return result(true);
+    scanned++;
+    const content = file.content.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+    let row = 1, start = 0, end = content.indexOf('\n'), privateLine;
+    for (const m of content.matchAll(needle)) {
+      if (hits.length >= 150) return result(true);
+      while (end !== -1 && m.index > end) {
+        row++;
+        start = end + 1;
+        end = content.indexOf('\n', start);
+        privateLine = undefined;
+      }
+      const lineEnd = end < 0 ? content.length : end;
+      if (privateLine == null) {
+        privateLine = lineEnd - start > 2000 ||
+          /password|passwd|token|secret|api[_-]?key|authorization|bearer\s|private.?key|[\w+.-]+:\/\/[^/\s]+@|[a-z0-9_+=/-]{48}/i
+            .test(content.slice(start, lineEnd));
+      }
+      const hit = { path, revision: file.revision, row, column: m.index - start + 1, match: m[0] };
+      if (!privateLine) {
+        const offset = m.index + m[0].length;
+        hit.before = content.slice(Math.max(start, m.index - 56), m.index).replace(/^[\udc00-\udfff]/, '');
+        hit.after = content.slice(offset, Math.min(lineEnd, offset + 56)).replace(/[\ud800-\udbff]$/, '');
+      }
+      hits.push(hit);
+    }
+  }
+  return result(false);
+}
+
 async function readStdin() {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
@@ -462,11 +526,11 @@ async function readStdin() {
 async function main() {
   const action = process.argv[2];
   const root = process.cwd();
-  if (process.platform === 'linux' && !kernelLockHeld && ['write', 'save-editor', 'read-editor'].includes(action)) {
+  if (process.platform === 'linux' && !kernelLockHeld && ['write', 'save-editor', 'read-editor', 'search-editor'].includes(action)) {
     assertRoot(root);
     const child = spawnSync('flock', ['--exclusive', '--nonblock', '--conflict-exit-code', '75', root,
       process.execPath, __filename, '--workspace-locked', ...process.argv.slice(2)], {
-      cwd: root, input: ['write', 'save-editor'].includes(action) ? await readStdin() : undefined,
+      cwd: root, input: ['write', 'save-editor', 'search-editor'].includes(action) ? await readStdin() : undefined,
       encoding: 'utf8', maxBuffer: 4_000_000,
     });
     // A rejected flock can close stdin while spawnSync is still writing the
@@ -482,6 +546,11 @@ async function main() {
   if (action === 'write') {
     const payload = JSON.parse(await readStdin());
     const result = safeWriteFiles(root, payload.files, payload.limits);
+    process.stdout.write(JSON.stringify({ ok: true, ...result }));
+    return;
+  }
+  if (action === 'search-editor') {
+    const result = searchEditorFiles(root, JSON.parse(await readStdin()));
     process.stdout.write(JSON.stringify({ ok: true, ...result }));
     return;
   }
@@ -539,6 +608,7 @@ module.exports = {
   safeWriteFiles,
   safeReadFile,
   safeReadEditorFile,
+  searchEditorFiles,
   safeSaveEditorFile,
   editorRelativePath,
   EDITOR_MAX_BYTES,

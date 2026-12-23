@@ -32,11 +32,13 @@ describe("always-on computer — pane acquire, validate, heartbeat, honest error
     assert.match(pane, /aislar\|isolation\|login\|permiso\|forbidden\|unauthorized/)
   })
 
-  it("revalidates a cached session before trusting it (stale tabs, restarts)", () => {
+  it("checks the issued session before rendering and never reuses a local desktop cache", () => {
     const pane = source("components/code/department-computer-pane.tsx")
     assert.match(pane, /validateAgentSession/)
     assert.match(pane, /\/agent-computer\/sessions\/\$\{encodeURIComponent\(id\)\}/)
-    assert.match(pane, /sessionCache\.delete\(cacheKey\(chatId \|\| null\)\)/)
+    assert.doesNotMatch(pane, /sessionCache/)
+    assert.match(pane, /row\.sessionId !== expected\.sessionId/)
+    assert.match(pane, /validateAgentSession\(issued, conversationId, signal\)/)
   })
 
   it("heartbeats the live session and rebuilds after consecutive misses", () => {

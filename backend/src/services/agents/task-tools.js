@@ -22,11 +22,14 @@ const os = require('node:os');
 const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { writeJsonAtomicSync } = require('../../utils/atomic-json-write');
+const { raceWithSignal } = require('../../utils/async-guard');
+const { executionSignal } = require('../agent-harness/tool-lifetime');
 const crypto = require('crypto');
 const objectStorage = require('../object-storage');
 const sandbox = require('./code-sandbox');
 const isolatedRunner = require('./isolated-code-runner');
-const { materializeArtifactSource, readArtifactMetadata } = require('./artifact-local-source');
+const { artifactDirectory, materializeArtifactSource, readArtifactMetadata, VERIFY_ARTIFACT_MAX_BYTES } = require('./artifact-local-source');
+const { artifactIdFor, storedArtifactIdentity } = require('./artifact-identity');
 const { MAX_SIMULTANEOUS_DOCUMENTS } = require('../../config/document-batch-limits');
 const {
   MIN_QUALITY_SCORE,
@@ -51,17 +54,12 @@ function getAgenticBatch() {
 // route can serve them via GET /api/agent/artifact/:id. We derive a
 // stable id from SHA1(content) so re-generating the same payload
 // doesn't create duplicate files on disk.
-const ARTIFACT_DIR = process.env.AGENT_ARTIFACT_DIR
-  || path.join(process.cwd(), 'uploads', 'agent-artifacts');
+const ARTIFACT_DIR = artifactDirectory(process.env, process.cwd());
 
 function ensureArtifactDir() {
   if (!fs.existsSync(ARTIFACT_DIR)) {
     fs.mkdirSync(ARTIFACT_DIR, { recursive: true });
   }
-}
-
-function artifactIdFor(buf, scope = '') {
-  return crypto.createHash('sha1').update(scope).update(buf).digest('hex').slice(0, 16);
 }
 
 const EXTENSION_TO_MIME = {
@@ -133,9 +131,6 @@ const ADVANCED_DOCUMENT_FORMATS = new Set(['docx', 'xlsx', 'pptx', 'pdf', 'csv',
 
 const ACTIVE_TEXT_ARTIFACT_EXTENSIONS = new Set(['html', 'htm', 'svg', 'json']);
 const ACTIVE_TEXT_ARTIFACT_MAX_BYTES = 2 * 1024 * 1024;
-// Match the document sandbox's 100 MiB output ceiling. Verification fails
-// explicitly above it; it never reports a truncated document as verified.
-const VERIFY_ARTIFACT_MAX_BYTES = 100 * 1024 * 1024;
 
 const DANGEROUS_ARTIFACT_EXTENSIONS = new Set([
   'app', 'apk', 'bat', 'cmd', 'com', 'cpl', 'dll', 'dmg', 'exe', 'gadget',
@@ -244,8 +239,9 @@ function saveArtifact({ filename, base64, mime, ownerUserId, chatId, validation,
   const buf = Buffer.from(base64 || '', 'base64');
   const ext = path.extname(clean).slice(1).toLowerCase() || 'bin';
   assertArtifactSizeWithinLimit(ext, buf);
-  const scope = `${ownerUserId || 'anonymous'}:${chatId || 'no-chat'}:`;
-  const id = artifactIdFor(Buffer.concat([Buffer.from(clean), buf]), scope);
+  const identity = storedArtifactIdentity({ ownerUserId, chatId, filename: clean, validation });
+  identity.update(buf);
+  const id = identity.finish();
   // Version lineage lives with the existing artifact; it cannot override
   // ownership, storage paths or identity supplied by the artifact system.
   const imageVersion = imageMetadata ? {
@@ -1510,6 +1506,7 @@ const describeImage = {
 
 const webSearch = {
   name: 'web_search',
+  abortOnTimeout: true,
   description: 'Run the agentic multi-provider search (Web of Science + Scopus + OpenAlex + SciELO + Semantic Scholar + Crossref + PubMed + DOAJ). Returns a compact list of top sources with title, authors, year, journal, doi, url. Use when the user asks for real citations, fresh data, or academic references.',
   parameters: {
     type: 'object',
@@ -1521,12 +1518,16 @@ const webSearch = {
     required: ['query'],
     additionalProperties: false,
   },
-  async execute({ query, topK, target }, ctx = {}) {
+  async execute({ query, topK, target }, ctx = {}, readSignal) {
+    const signal = executionSignal(ctx.signal, ctx.callSignal, readSignal);
+    const stopped = { ok: false, error: 'aborted', sources: [] };
+    if (signal.aborted) return stopped;
     if (typeof query !== 'string' || !query.trim()) {
       ctx.onEvent?.({ type: 'tool_output', tool: 'web_search', ok: false, preview: 'empty query' });
       return { ok: false, error: 'web_search requires a non-empty "query"', sources: [] };
     }
     ctx.onEvent?.({ type: 'tool_call', tool: 'web_search', preview: query });
+    if (signal.aborted) return stopped;
     const { runAgenticBatch } = getAgenticBatch();
     // Defense-in-depth: clamp into the schema bounds so a caller
     // bypassing JSON-schema validation can't ask for 0 or 5_000 sources.
@@ -1534,15 +1535,18 @@ const webSearch = {
     const safeTarget = clampInt(target, { min: 20, max: 500, defaultValue: 100 });
     let selected = [];
     let stats = null;
-    try {
+    // A provider may ignore cancellation. Release the caller immediately and
+    // stop consuming its iterator before publishing or requesting another batch.
+    const collect = async () => {
       for await (const evt of runAgenticBatch({
         query,
         target: safeTarget,
         batchSize: 10,
         topK: safeTopK,
         mailto: ctx.userEmail || process.env.SEARCH_BRAIN_MAILTO,
-        signal: ctx.signal,
+        signal,
       })) {
+        if (signal.aborted || evt.type === 'aborted') return false;
         if (evt.type === 'batch') {
           ctx.onEvent?.({
             type: 'tool_output',
@@ -1550,13 +1554,20 @@ const webSearch = {
             preview: `${evt.provider}: +${evt.unique} (${evt.totalCollected}/${evt.target})`,
             partial: true,
           });
+          if (signal.aborted) return false;
         } else if (evt.type === 'selected') {
           selected = evt.sources || [];
         } else if (evt.type === 'done') {
           stats = evt.stats;
         }
       }
+      return true;
+    };
+    try {
+      const completed = await raceWithSignal(collect(), signal);
+      if (!completed || signal.aborted) return stopped;
     } catch (err) {
+      if (signal.aborted) return stopped;
       ctx.onEvent?.({ type: 'tool_output', tool: 'web_search', ok: false, preview: err.message || String(err) });
       return { ok: false, error: err.message || String(err), sources: [] };
     }
@@ -1925,7 +1936,40 @@ const createDocument = {
 
 // ─── Tool 5: read_skill_file (RAG read) ─────────────────────────────────
 
-const ragRetrieve = {
+// These dependencies do not accept AbortSignal. Stop waiting for an in-flight
+// read, ignore its late notifications and fence each subsequent file/stage.
+// Keep ctx.signal as the original turn identity for other task integrations.
+function interruptibleRead(tool) {
+  return {
+    ...tool,
+    abortOnTimeout: true,
+    async execute(input, ctx = {}, readSignal) {
+      if (!ctx.signal && !ctx.callSignal && !readSignal) return tool.execute(input, ctx);
+      const signal = executionSignal(ctx.signal, ctx.callSignal, readSignal);
+      const stopped = { ok: false, error: 'aborted' };
+      if (signal.aborted) return stopped;
+      const current = {
+        ...ctx,
+        onEvent(event) { if (!signal.aborted) ctx.onEvent?.(event); },
+      };
+      try {
+        const pending = tool.execute(input, current, signal);
+        // The synchronous tool_call consumer can cancel immediately.
+        if (signal.aborted) {
+          pending.catch(() => {});
+          return stopped;
+        }
+        const value = await raceWithSignal(pending, signal);
+        return signal.aborted ? stopped : value;
+      } catch (err) {
+        if (signal.aborted) return stopped;
+        throw err;
+      }
+    },
+  };
+}
+
+const ragRetrieve = interruptibleRead({
   name: 'rag_retrieve',
   description: 'Retrieve up to K chunks from the user\'s private knowledge collection using the production RAG stack (query expansion + hybrid BM25/vector + MMR + graph expansion when indexed). Use when the user refers to uploaded docs, project files, PDFs, or says "según mis archivos".',
   parameters: {
@@ -1938,7 +1982,7 @@ const ragRetrieve = {
     required: ['query'],
     additionalProperties: false,
   },
-  async execute({ query, k, collection }, ctx = {}) {
+  async execute({ query, k, collection }, ctx = {}, signal) {
     if (!ctx.userId) {
       return { ok: false, error: 'rag_retrieve requires an authenticated userId in ctx' };
     }
@@ -1947,6 +1991,7 @@ const ragRetrieve = {
     }
     const safeK = clampInt(k, { min: 1, max: 20, defaultValue: 4 });
     ctx.onEvent?.({ type: 'tool_call', tool: 'rag_retrieve', preview: query });
+    if (signal?.aborted) return;
     try {
       const rag = require('../rag-service');
       const hits = await rag.retrieve(ctx.userId, collection || ctx.collection || 'default', query, safeK, {
@@ -1964,7 +2009,7 @@ const ragRetrieve = {
       return { ok: false, error: err.message };
     }
   },
-};
+});
 
 // ─── Tool 5b: self_rag_answer (Self-RAG critique loop) ─────────────────
 //
@@ -2169,7 +2214,7 @@ function getPrismaForTool(ctx = {}) {
   try { return require('../../config/database'); } catch { return null; }
 }
 
-const docintelAnalyze = {
+const docintelAnalyze = interruptibleRead({
   name: 'docintel_analyze',
   description: 'Analyze uploaded documents with the siraGPT Document Intelligence layer: MIME-aware text extraction, OCR evidence, structural chunks, table detection, and coverage. Use when the user says analiza, resume, transcribe, extrae, que dice, segun el documento, or asks about attached files.',
   parameters: {
@@ -2180,7 +2225,7 @@ const docintelAnalyze = {
     },
     additionalProperties: false,
   },
-  async execute({ fileIds = [], force = false } = {}, ctx = {}) {
+  async execute({ fileIds = [], force = false } = {}, ctx = {}, signal) {
     const prisma = getPrismaForTool(ctx);
     const ids = resolveToolFileIds(fileIds, ctx);
     ctx.onEvent?.({ type: 'tool_call', tool: 'docintel_analyze', preview: `${ids.length} archivo(s)` });
@@ -2190,6 +2235,7 @@ const docintelAnalyze = {
     const analyses = [];
     const errors = [];
     for (const fileId of ids) {
+      if (signal?.aborted) return;
       try {
         const analysis = await documentIntelligence.analyzeFile(prisma, {
           userId: ctx.userId,
@@ -2231,9 +2277,9 @@ const docintelAnalyze = {
       _preview: `${analyses.length} documento(s) analizados${previewSuffix}`,
     };
   },
-};
+});
 
-const docintelRetrieve = {
+const docintelRetrieve = interruptibleRead({
   name: 'docintel_retrieve',
   description: 'Retrieve grounded evidence chunks from analyzed documents. Returns text snippets with page/sheet/slide/section references. Use before answering factual questions about uploaded files.',
   parameters: {
@@ -2246,7 +2292,7 @@ const docintelRetrieve = {
     required: ['query'],
     additionalProperties: false,
   },
-  async execute({ query, fileIds = [], limit }, ctx = {}) {
+  async execute({ query, fileIds = [], limit }, ctx = {}, signal) {
     const prisma = getPrismaForTool(ctx);
     if (typeof query !== 'string' || !query.trim()) {
       return { ok: false, error: 'docintel_retrieve requires a non-empty "query"' };
@@ -2260,11 +2306,13 @@ const docintelRetrieve = {
     const evidence = [];
     const analysisIds = [];
     for (const fileId of ids) {
+      if (signal?.aborted) return;
       const analysis = await documentIntelligence.analyzeFile(prisma, {
         userId: ctx.userId,
         fileId,
       });
       if (analysis?.id) analysisIds.push(analysis.id);
+      if (signal?.aborted) return;
       const result = await documentIntelligence.retrieveEvidence(prisma, {
         userId: ctx.userId,
         fileId,
@@ -2305,9 +2353,9 @@ const docintelRetrieve = {
       _preview: `${clipped.length} fragmentos recuperados`,
     };
   },
-};
+});
 
-const docintelExtractTables = {
+const docintelExtractTables = interruptibleRead({
   name: 'docintel_extract_tables',
   description: 'Return normalized tables detected in uploaded spreadsheets, CSV files, Word/PDF markdown tables, and document extracts. Use for KPI, tablas, calculos, datos, and Excel-style analysis.',
   parameters: {
@@ -2318,7 +2366,7 @@ const docintelExtractTables = {
     },
     additionalProperties: false,
   },
-  async execute({ fileIds = [], limit } = {}, ctx = {}) {
+  async execute({ fileIds = [], limit } = {}, ctx = {}, signal) {
     const prisma = getPrismaForTool(ctx);
     const ids = resolveToolFileIds(fileIds, ctx);
     const safeLimit = clampInt(limit, { min: 1, max: 20, defaultValue: 10 });
@@ -2329,8 +2377,10 @@ const docintelExtractTables = {
     const tables = [];
     const errors = [];
     for (const fileId of ids) {
+      if (signal?.aborted) return;
       try {
         await documentIntelligence.analyzeFile(prisma, { userId: ctx.userId, fileId });
+        if (signal?.aborted) return;
         const fileTables = await documentIntelligence.getTablesForFile(prisma, { userId: ctx.userId, fileId });
         tables.push(...fileTables.map((table) => ({
           id: table.id,
@@ -2358,9 +2408,9 @@ const docintelExtractTables = {
       _preview: `${clipped.length} tabla(s) normalizadas${previewSuffix}`,
     };
   },
-};
+});
 
-const docintelCompare = {
+const docintelCompare = interruptibleRead({
   name: 'docintel_compare',
   description: 'Compare two or more uploaded documents or versions using Document Intelligence evidence, terms, counts, tables and warnings. Use when the user asks comparar, diferencias, cambios, versiones, similitudes, or cross-document analysis.',
   parameters: {
@@ -2372,11 +2422,12 @@ const docintelCompare = {
     },
     additionalProperties: false,
   },
-  async execute({ fileIds = [], query = '', limit } = {}, ctx = {}) {
+  async execute({ fileIds = [], query = '', limit } = {}, ctx = {}, signal) {
     const prisma = getPrismaForTool(ctx);
     const ids = resolveToolFileIds(fileIds, ctx);
     const safeLimit = clampInt(limit, { min: 1, max: 12, defaultValue: 6 });
     ctx.onEvent?.({ type: 'tool_call', tool: 'docintel_compare', preview: `${ids.length} documento(s)` });
+    if (signal?.aborted) return;
     if (!prisma || !ctx.userId) {
       return { ok: false, error: 'docintel_compare requires prisma and authenticated userId' };
     }
@@ -2415,7 +2466,7 @@ const docintelCompare = {
       _preview: `${comparison.documents?.length || 0} documentos comparados`,
     };
   },
-};
+});
 
 // ─── Cowork Agent Tools ──────────────────────────────────────────────────
 
@@ -2443,7 +2494,7 @@ function getComparisonEngine() {
   return _comparisonEngine;
 }
 
-const deepAnalyze = {
+const deepAnalyze = interruptibleRead({
   name: 'deep_analyze',
   description: 'Perform deep professional document analysis: domain detection (legal/financial/academic/medical/technical/business), entity extraction (PII, money, dates, IPs), risk assessment, quality scoring (A-F grade), structure mapping, auto-tagging. Use for professional-grade document analysis beyond basic text extraction.',
   parameters: {
@@ -2456,11 +2507,12 @@ const deepAnalyze = {
     required: ['text'],
     additionalProperties: false,
   },
-  async execute({ text, fileName = '', mimeType = '' } = {}, ctx = {}) {
+  async execute({ text, fileName = '', mimeType = '' } = {}, ctx = {}, signal) {
     if (!text || typeof text !== 'string') {
       return { ok: false, error: 'deep_analyze requires non-empty "text"' };
     }
     ctx.onEvent?.({ type: 'tool_call', tool: 'deep_analyze', preview: previewText(text, 120) });
+    if (signal?.aborted) return;
     try {
       const analyzer = getDeepDocAnalyzer();
       const result = await analyzer.analyzeDeep(text, {
@@ -2486,7 +2538,7 @@ const deepAnalyze = {
       return { ok: false, error: err.message };
     }
   },
-};
+});
 
 const autoFile = {
   name: 'auto_file',
@@ -2520,7 +2572,7 @@ const autoFile = {
   },
 };
 
-const memoryRecall = {
+const memoryRecall = interruptibleRead({
   name: 'memory_recall',
   description: 'Recall facts from the active memory system. Searches long-term and short-term memory by relevance. Use when you need user preferences, past context, or persistent facts about the user.',
   parameters: {
@@ -2532,12 +2584,13 @@ const memoryRecall = {
     required: ['query'],
     additionalProperties: false,
   },
-  async execute({ query, limit } = {}, ctx = {}) {
+  async execute({ query, limit } = {}, ctx = {}, signal) {
     if (!query || typeof query !== 'string') {
       return { ok: false, error: 'memory_recall requires a "query"' };
     }
     const safeLimit = clampInt(limit, { min: 1, max: 20, defaultValue: 5 });
     ctx.onEvent?.({ type: 'tool_call', tool: 'memory_recall', preview: previewText(query, 120) });
+    if (signal?.aborted) return;
     try {
       const memory = getActiveMemory();
       const results = memory.recall(ctx.userId, query, { limit: safeLimit });
@@ -2558,7 +2611,7 @@ const memoryRecall = {
       return { ok: false, error: err.message };
     }
   },
-};
+});
 
 const compareDocuments = {
   name: 'compare_documents',

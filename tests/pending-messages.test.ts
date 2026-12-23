@@ -34,6 +34,8 @@ let store: Record<string, string> = {}
 function installFakeLocalStorage() {
   store = {}
   const fakeLocalStorage = {
+    get length() { return Object.keys(store).length },
+    key(index: number) { return Object.keys(store)[index] ?? null },
     getItem(key: string) {
       return key in store ? store[key] : null
     },
@@ -368,7 +370,9 @@ describe("pending-messages · retryAll", () => {
     }, { ownerId: "user-b" })
 
     assert.equal(sent, 0)
-    assert.deepEqual(result, { retried: 0, stillPending: 1 })
+    assert.deepEqual(result, { retried: 0, stillPending: 0 })
+    assert.equal(count("user-a"), 1)
+    assert.equal(count("user-b"), 0)
     assert.equal(getForChat("chat-1")?.attempts, 0)
     assert.equal(getForChat("chat-1")?.ownerId, "user-a")
   })

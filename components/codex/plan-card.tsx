@@ -17,7 +17,7 @@ export interface PlanCardProps {
   tasks: any[]
   approved: boolean
   waiting?: boolean
-  /** Plan toggle is on → the run is planning-only; do not offer "Aprobar y construir". */
+  /** Planning stops at the user's explicit approval. */
   planOnly?: boolean
   onApprove?: () => Promise<void> | void
   onAdjust?: () => void
@@ -64,8 +64,9 @@ export function PlanCard({ architecture, pages, components, tasks, approved, wai
 
           {!approved && (
             <div className="mt-3 flex items-center gap-2">
-              {/* Plan toggle on → planning-only run: never offer the build path. */}
-              {!planOnly && (
+              {/* The plan-only selector forbids automatic execution. The
+                  signed-in owner can still explicitly approve the ready plan. */}
+              {waiting && onApprove && (
                 <button type="button" onClick={approve} disabled={busy} className="flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-violet-500 disabled:opacity-50">
                   {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Hammer className="h-3.5 w-3.5" />} {t("plan.approve")}
                 </button>

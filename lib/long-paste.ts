@@ -1017,7 +1017,9 @@ export function createLongPasteDocumentFile(input: string, now: Date = new Date(
       ? metadata.detectedMime
       : "text/plain"
 
-  const file = new File([metadata.text], metadata.filename, {
+  // Detection, previews and the filename use normalized text. The file
+  // must keep the supplied content, including empty edge cells in a TSV.
+  const file = new File([input], metadata.filename, {
     type: mime,
     lastModified: now.getTime(),
   }) as FileWithLongPaste

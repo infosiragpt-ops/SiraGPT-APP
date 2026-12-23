@@ -13,12 +13,17 @@ function block(start: string, length = 2600): string {
 
 describe("chat message list: streaming continuity, scroll follow and focus", () => {
   it("renders the live answer in the same keyed list so it never remounts at completion", () => {
-    const list = block("const renderItems = React.useMemo(", 5200)
+    const start = source.indexOf("const renderItems = React.useMemo(")
+    const end = source.indexOf("ChatMessageList.displayName", start)
+    assert.ok(start >= 0 && end > start)
+    const list = source.slice(start, end)
     assert.match(list, /\[\.\.\.stableMessages, \.\.\.\(streamingMessage \? \[streamingMessage\] : \[\]\), \.\.\.pendingMessages\]/)
     assert.match(list, /<div\s+key=\{message\.id\}\s+className=\{live \? "streaming-message" : undefined\}/)
     assert.match(list, /data=\{renderItems\}/)
     assert.match(list, /renderItems\.length > 40/)
     assert.match(list, /initialTopMostItemIndex=\{\{ index: 'LAST', align: 'end' \}\}/)
+    assert.match(list, /computeItemKey=\{\(_, message\) => message\.id\}/)
+    assert.match(list, /itemContent=\{\(_, message\) => renderItem\(message\)\}/)
     assert.match(list, /renderItems\.map\(renderItem\)/)
     // No separate trailing streaming subtree and no nested live region.
     assert.doesNotMatch(list, /\{streamingMessage && \(/)
@@ -56,9 +61,12 @@ describe("chat message list: streaming continuity, scroll follow and focus", () 
     assert.doesNotMatch(source, /className="chat-log-end sr-only"\s+tabIndex=\{-1\}\s+aria-hidden="true"/)
   })
 
-  it("swaps the composer draft when leaving a real chat instead of carrying it over", () => {
-    const effect = block("const restoredNewDraftRef = React.useRef<string | null>(null)", 1800)
-    assert.match(effect, /if \(isRealScope\(previousScope\)\) \{\s*setInput\(saved && saved\.trim\(\) \? saved : ""\)/)
+  it("swaps the composer and send buffer on every change of account or chat", () => {
+    assert.match(source, /const draftScope = JSON\.stringify\(\[user\?\.id, currentChatId\]\)/)
+    const effect = block("if (lastRestoredDraftScopeRef.current === draftScope) return", 460)
+    assert.match(source, /const \{ loadInitial: loadChatDraft \} = chatDraft/)
+    assert.match(effect, /const saved = loadChatDraft\(\) \?\? ""\s+inputRef\.current = saved\s+setInput\(saved\)/)
+    assert.match(effect, /\[draftScope, loadChatDraft\]/)
   })
 
   it("keeps heavy, rarely visible panels out of the initial chat chunk", () => {
@@ -71,8 +79,11 @@ describe("chat message list: streaming continuity, scroll follow and focus", () 
   })
 
   it("keeps the search activity timeline monochrome with color only for errors", () => {
-    assert.match(source, /entry\.status === "complete" && "bg-foreground"/)
-    assert.match(source, /entry\.status === "error" && "bg-destructive"/)
-    assert.doesNotMatch(source, /entry\.status === "running" && "bg-sky-500"/)
+    const activity = fs.readFileSync(path.join(process.cwd(), "components/chat/search-activity-panel.tsx"), "utf8")
+    assert.match(source, /const SearchActivityPanel = dynamic\(/)
+    assert.match(source, /<SearchActivityPanel\s/)
+    assert.match(activity, /entry\.status === "complete" && "bg-foreground"/)
+    assert.match(activity, /entry\.status === "error" && "bg-destructive"/)
+    assert.doesNotMatch(activity, /entry\.status === "running" && "bg-sky-500"/)
   })
 })

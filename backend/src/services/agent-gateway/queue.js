@@ -15,9 +15,11 @@
 function createSessionQueue() {
   const lanes = new Map();
   const writers = new Map();
+  const writerClaims = new Map();
   const abortFlags = new Map();
   const sessionAborted = new Map();
   const pending = new Map();
+  const pendingByUser = new Map();
   const inFlightIdem = new Map();
   const MAX_PENDING = 8;
 
@@ -79,34 +81,48 @@ function createSessionQueue() {
       throw err;
     }
   }
+  // The HTTP gateway needs a synchronous admission decision. A rejected
+  // job must not supersede an accepted writer or consume its retry key.
   function enqueue(sessionKey, fn, opts = {}) {
+    const result = schedule(sessionKey, fn, opts, false);
+    return result.error ? Promise.reject(result.error) : result;
+  }
+  function enqueueWriter(sessionKey, fn, opts) {
+    const result = schedule(sessionKey, fn, opts, true);
+    if (result.error) throw result.error;
+    return result;
+  }
+  function schedule(sessionKey, fn, opts, writer) {
     const key = String(sessionKey || '');
-    if (!key) return Promise.reject(new Error('sessionKey es obligatorio'));
-    if (typeof fn !== 'function') return Promise.reject(new Error('enqueue requiere una funcion'));
-    if (sessionAborted.get(key)) {
+    if (!key) return { error: new Error('sessionKey es obligatorio') };
+    if (typeof fn !== 'function') return { error: new Error('enqueue requiere una funcion') };
+    if (!writer && sessionAborted.get(key)) {
       const err = new Error('session_aborted');
       err.code = 'session_aborted';
-      return Promise.reject(err);
+      return { error: err };
     }
     const queued = pending.get(key) || 0;
     if (queued >= MAX_PENDING) {
       const err = new Error('session_queue_full');
       err.code = 'session_queue_full';
-      return Promise.reject(err);
+      return { error: err };
     }
+    // FIFO and the writer are per conversation. The existing per-account
+    // limit covers all admitted turns on this gateway instance. Anonymous
+    // internal callers retain the lane limit without sharing a key space.
+    const userKey = String(opts?.userId || opts?.user_id || '').trim();
     try {
       const adPend = loadAdapter();
-      const userKey = String((opts && (opts.userId || opts.user_id)) || key);
       if (adPend && typeof adPend.maxPendingGeneratePerUser === 'function') {
-        const over = adPend.maxPendingGeneratePerUser(userKey, queued);
+        const over = adPend.maxPendingGeneratePerUser(userKey || key, userKey ? pendingByUser : queued);
         if (over && over.ok === false) {
           const err = new Error('generate_overloaded');
           err.code = 'generate_overloaded';
-          return Promise.reject(err);
+          return { error: err };
         }
       }
     } catch (pendErr) {
-      if (pendErr && pendErr.code === 'generate_overloaded') return Promise.reject(pendErr);
+      if (pendErr && pendErr.code === 'generate_overloaded') return { error: pendErr };
     }
     try {
       const adWait = loadAdapter();
@@ -116,13 +132,7 @@ function createSessionQueue() {
           const err = new Error('generate_overloaded');
           err.code = 'generate_overloaded';
           err.retryAfterSec = wait.retryAfterSec;
-          return Promise.reject(err);
-        }
-        if (wait && wait.ok === false) {
-          const err = new Error('generate_overloaded');
-          err.code = 'generate_overloaded';
-          err.retryAfterSec = wait.retryAfterSec;
-          return Promise.reject(err);
+          return { error: err };
         }
         if (typeof adWait.queueMaxWait60sThen503 === 'function') {
           const waited = Number((opts && (opts.waitedMs || opts.queuedMs)) || queued * 8000);
@@ -132,18 +142,7 @@ function createSessionQueue() {
             err.code = 'queue_wait';
             err.status = 503;
             err.retryAfterSec = qwait.retryAfterSec;
-            return Promise.reject(err);
-          }
-        }
-        if (typeof adWait.queueMaxWait60sThen503 === 'function') {
-          const waited = Number((opts && (opts.waitedMs || opts.queuedMs)) || queued * 8000);
-          const qwait = adWait.queueMaxWait60sThen503({ waitedMs: waited, maxMs: 60000 });
-          if (qwait && qwait.reject) {
-            const err = new Error('queue_wait');
-            err.code = 'queue_wait';
-            err.status = 503;
-            err.retryAfterSec = qwait.retryAfterSec;
-            return Promise.reject(err);
+            return { error: err };
           }
         }
         if (typeof adWait.queueFairShareExtraSlotIfWaitOver20s === 'function') {
@@ -156,7 +155,7 @@ function createSessionQueue() {
             const err = new Error('queue_generate_cap');
             err.code = 'queue_generate_cap';
             err.status = 429;
-            return Promise.reject(err);
+            return { error: err };
           }
         }
         if (typeof adWait.rejectStaleIdempotencyKeyOver1h === 'function') {
@@ -165,92 +164,50 @@ function createSessionQueue() {
             const err = new Error('idempotency_stale');
             err.code = 'idempotency_stale';
             err.status = 409;
-            return Promise.reject(err);
+            return { error: err };
           }
         }
       }
     } catch (waitErr) {
-      if (waitErr && waitErr.code === 'generate_overloaded') return Promise.reject(waitErr);
+      if (waitErr && waitErr.code === 'generate_overloaded') return { error: waitErr };
     }
     const idemRaw = opts && opts.idempotencyKey != null ? String(opts.idempotencyKey) : '';
-    const idem = idemRaw ? `${key}:${idemRaw}` : '';
+    const idem = idemRaw ? JSON.stringify([key, idemRaw]) : '';
     if (idem && inFlightIdem.has(idem)) {
       const err = new Error('duplicate_turn');
       err.code = 'duplicate_turn';
-      return Promise.reject(err);
-    }
-    if (idem && inFlightIdem.has(idem)) {
-      const err = new Error('duplicate_turn');
-      err.code = 'duplicate_turn';
-      return Promise.reject(err);
+      return { error: err };
     }
     try {
       const adIdent = loadAdapter();
       if (adIdent && typeof adIdent.rejectIdenticalPromptInflightSameSession === 'function') {
         const inflightRows = (jobRecords.get(key) || []).filter((j) => j && j.running).map((j) => ({
           sessionKey: key,
-          prompt: (j && (j.prompt || j.text)) || (opts && (opts.prompt || opts.text)) || '',
+          prompt: j.prompt || j.text || '',
         }));
         const ident = adIdent.rejectIdenticalPromptInflightSameSession({
           sessionKey: key,
           prompt: (opts && (opts.prompt || opts.text || opts.userPrompt)) || '',
-          inflight: inflightRows.concat([{ sessionKey: key, prompt: (opts && (opts.prompt || opts.text || opts.userPrompt)) || '', _self: true }]).filter((r) => !r._self),
+          inflight: inflightRows,
         });
         if (ident && ident.reject) {
           const err = new Error('identical_prompt_inflight');
           err.code = 'identical_prompt_inflight';
-          return Promise.reject(err);
+          return { error: err };
         }
       }
     } catch (identErr) {
-      if (identErr && identErr.code === 'identical_prompt_inflight') return Promise.reject(identErr);
+      if (identErr && identErr.code === 'identical_prompt_inflight') return { error: identErr };
     }
     try {
       const ad = loadAdapter();
-      if (ad && typeof ad.dropDuplicateInFlightGenerate === 'function') {
-        const producer = String((opts && opts.runId) || idem || `q_${enqueueSeq + 1}`);
-        const dup = ad.dropDuplicateInFlightGenerate(key, producer);
-        if (dup && dup.dropped) {
-          let queued = false;
-          try {
-            const fair = typeof ad.acquireFairGenerateLock === 'function'
-              ? ad.acquireFairGenerateLock(key, producer)
-              : null;
-            queued = Boolean(fair && fair.queued);
-            if (fair && fair.ok === false && !fair.queued) {
-              const err = new Error('queue_fairness');
-              err.code = 'queue_fairness';
-              return Promise.reject(err);
-            }
-          } catch (_) {}
-          if (!queued) {
-            const err = new Error('duplicate_turn');
-            err.code = 'duplicate_turn';
-            return Promise.reject(err);
-          }
-        } else {
-          try {
-            if (typeof ad.acquireFairGenerateLock === 'function') ad.acquireFairGenerateLock(key, producer);
-          } catch (_) {}
-        }
-        try {
-          if (typeof ad.stealLockIfHeartbeatExpired === 'function' && opts && opts.lockHeartbeatAt != null) {
-            ad.stealLockIfHeartbeatExpired({
-              holder: opts.lockHolder,
-              heartbeatAt: opts.lockHeartbeatAt,
-              requester: producer,
-              now: Date.now(),
-            });
-          }
-        } catch (_) {}
-      }
       if (ad && typeof ad.expireGatewayClaimTtl === 'function') ad.expireGatewayClaimTtl(key);
       if (ad && typeof ad.sessionGenerateRateLimit === 'function') {
         const rate = ad.sessionGenerateRateLimit(key);
         if (rate && rate.ok === false) {
           const err = new Error('rate_limited');
           err.code = 'rate_limited';
-          return Promise.reject(err);
+          return { error: err };
         }
       }
       if (ad && typeof ad.idempotentGenerateByRequestId === 'function' && opts && opts.requestId) {
@@ -261,7 +218,7 @@ function createSessionQueue() {
         if (idemReq && idemReq.pending && idemReq.code === 'duplicate_turn') {
           const err = new Error('duplicate_turn');
           err.code = 'duplicate_turn';
-          return Promise.reject(err);
+          return { error: err };
         }
       }
       if (ad && typeof ad.clockSkewSafeTtl === 'function' && opts && opts.issuedAt != null) {
@@ -269,7 +226,7 @@ function createSessionQueue() {
         if (skew && skew.expired) {
           const err = new Error(skew.code || 'session_lock_stale');
           err.code = skew.code || 'session_lock_stale';
-          return Promise.reject(err);
+          return { error: err };
         }
       }
       if (ad && typeof ad.consumeGenerateResumeToken === 'function' && opts && opts.resumeToken) {
@@ -277,13 +234,14 @@ function createSessionQueue() {
         if (tok && tok.ok === false) {
           const err = new Error(tok.code || 'resume_conflict');
           err.code = tok.code || 'resume_conflict';
-          return Promise.reject(err);
+          return { error: err };
         }
       }
       if (ad && typeof ad.issueGenerateResumeToken === 'function' && opts && opts.patchResume) {
         opts.resumeIssued = ad.issueGenerateResumeToken(key);
       }
     } catch (_) {}
+    if (writer) claimWriter(key, opts.runId);
     pending.set(key, queued + 1);
     enqueueSeq += 1;
     const jobAt = Date.now();
@@ -293,7 +251,7 @@ function createSessionQueue() {
     const made = runtime && typeof runtime.makeQueueJob === 'function'
       ? runtime.makeQueueJob({ sessionKey: key, idempotencyKey: idemRaw, enqueuedAt: jobAt })
       : { ok: true, job: { id: `q_${enqueueSeq}`, sessionKey: key, enqueuedAt: jobAt, cancelled: false, running: false } };
-    const job = made.job;
+    const job = { ...made.job, prompt: opts.prompt || opts.text || '' };
     const list = jobRecords.get(key) || [];
     list.push(job);
     try {
@@ -338,8 +296,19 @@ function createSessionQueue() {
     jobRecords.set(key, list);
 
     const prev = lanes.get(key) || Promise.resolve();
+    const producer = String(opts.runId || idem || job.id);
+    let permit;
     const runFn = () => {
       assertJobRunnable(key, job);
+      // FIFO already owns the waiters. Keep an in-flight claim only
+      // while executing, and release the same claim on every exit.
+      const ad = loadAdapter();
+      permit = ad?.dropDuplicateInFlightGenerate?.(key, producer);
+      if (permit?.dropped) {
+        const error = new Error('duplicate_turn');
+        error.code = 'duplicate_turn';
+        throw error;
+      }
       job.running = true;
       const corr = loadCorrectness();
       if (corr && typeof corr.getSharedCancelGate === 'function') {
@@ -350,17 +319,22 @@ function createSessionQueue() {
       }
       return fn();
     };
+    if (userKey) pendingByUser.set(userKey, (pendingByUser.get(userKey) || 0) + 1);
     const next = prev.then(runFn, runFn);
     const tracked = next.finally(() => {
-      try {
-        const ad = loadAdapter();
-        if (ad && typeof ad.releaseFairGenerateLock === 'function') {
-          ad.releaseFairGenerateLock(key, String((opts && opts.runId) || idem || job.id || ''));
-        }
-      } catch (_) {}
+      if (userKey) {
+        const remaining = (pendingByUser.get(userKey) || 1) - 1;
+        if (remaining > 0) pendingByUser.set(userKey, remaining);
+        else pendingByUser.delete(userKey);
+      }
+      permit?.release?.();
       job.running = false;
       const left = (pending.get(key) || 1) - 1;
-      if (left <= 0) pending.delete(key);
+      if (left <= 0) {
+        pending.delete(key);
+        lanes.delete(key);
+        enqueueAt.delete(key);
+      }
       else pending.set(key, left);
       if (idem) inFlightIdem.delete(idem);
       const remain = (jobRecords.get(key) || []).filter((j) => j !== job);
@@ -382,6 +356,7 @@ function createSessionQueue() {
       const life = loadLifecycle();
       if (life && typeof life.claimSingleGateway === 'function') {
         const claim = life.claimSingleGateway(key, String(runId), { steal: true });
+        if (claim.ok) writerClaims.set(key, claim);
         if (!claim.ok) {
           const err = new Error('gateway_busy');
           err.code = 'gateway_busy';
@@ -480,7 +455,11 @@ function createSessionQueue() {
 
   function releaseWriter(sessionKey, runId) {
     const key = String(sessionKey || '');
-    if (writers.get(key) === String(runId)) writers.delete(key);
+    if (writers.get(key) !== String(runId)) return;
+    writers.delete(key);
+    writerClaims.get(key)?.release?.();
+    writerClaims.delete(key);
+    abortFlags.delete(key);
   }
 
   function snapshot() {
@@ -506,6 +485,7 @@ function createSessionQueue() {
 
   return {
     enqueue,
+    enqueueWriter,
     patchGenerateResume(sessionKey, resumeToken, opts) {
       const ad = loadAdapter();
       if (ad && typeof ad.patchGenerateResumeToken === 'function') {
@@ -523,6 +503,13 @@ function createSessionQueue() {
     activeWriterRunId,
     releaseWriter,
     snapshot,
+    forgetIdle(key) {
+      if (pending.has(key) || writers.has(key)) return false;
+      sessionAborted.delete(key);
+      cancelledJobs.delete(key);
+      abortFlags.delete(key);
+      return true;
+    },
     size: () => lanes.size,
     nackGap(frames, lastId, requestedId) {
       const corr = loadCorrectness();

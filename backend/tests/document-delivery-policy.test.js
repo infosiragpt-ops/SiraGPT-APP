@@ -396,3 +396,29 @@ test('DocumentDeliveryPolicy ignores assistant wording when classifying user int
   assert.notEqual(policy.mode, 'doc_required');
   assert.equal(policy.autoGenerate, false);
 });
+
+test('a review in chat stays in chat after recovery, an explicit downloadable report still ships', () => {
+  const files = ['source'];
+  for (const goal of [
+    'Revisa esta predicción y dime resumen, riesgos y recomendación profesional.',
+    'Revisa el informe y dime si hay errores en la redacción',
+    'Revisa el documento completo',
+    'Analiza toda la hoja y enumera las recomendaciones sin cambiar el archivo',
+  ]) {
+    for (const finalText of ['', 'Resumen del documento Word. '.repeat(360)]) {
+      const policy = buildDocumentDeliveryPolicy({ goal, displayGoal: goal, files, finalText });
+      assert.equal(policy.mode, 'chat_only', goal);
+      assert.equal(policy.autoGenerate, false, goal);
+    }
+  }
+  for (const goal of [
+    'Revisa esta predicción y dime los riesgos en un Word',
+    'Revisa el archivo y entrégame los riesgos en un Word',
+    'Revisa la ortografía del Word y corrige los errores',
+  ]) {
+    const policy = buildDocumentDeliveryPolicy({ goal, displayGoal: goal, files });
+    assert.equal(policy.mode, 'doc_required', goal);
+    assert.equal(policy.autoGenerate, true, goal);
+    assert.equal(policy.format, 'docx', goal);
+  }
+});

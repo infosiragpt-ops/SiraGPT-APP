@@ -50,6 +50,23 @@ Descargas mediadas con autenticación, firma de máximo 600 s y comprobación de
 tombstone durante la transferencia. No hay URLs públicas de objetos. Borrar
 revoca accesos nuevos; bytes ya descargados no pueden recuperarse.
 
+## Resaltar una frase en PDF
+
+En la versión `preserve-v1.2.0` de este módulo, el inspector localiza una frase
+entre comillas en una sola línea de texto por coincidencia. Admite selección por
+página y aparición, todas las apariciones (hasta 100), color y comentario.
+Las selecciones ambiguas requieren aclaración. La validación reconstruye un
+archivo de referencia, comprueba la posición y conserva los flujos de contenido
+de cada página. Mantiene las comprobaciones de qpdf, de texto y de renderizado.
+No permite formularios, firmas ni PDF cifrados en este recorrido.
+
+Antes de actualizar, finalizar los trabajos de la versión anterior con sus
+workers originales. Cada trabajo fija la versión del prompt. La imagen de
+validación y el worker deben corresponder a esta versión. Un inspector antiguo
+que omite la selección se rechaza. La receta Python se envía únicamente al editar
+un plan de resaltado aprobado. El servidor no ejecuta las recetas del modelo.
+La ruta interactiva `/api/ai/document-edit` tiene su propio editor y pruebas.
+
 ## Configuración y compilación
 
 Desde la raíz: `npm --prefix backend run db:generate` y

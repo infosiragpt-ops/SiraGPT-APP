@@ -12,6 +12,7 @@
  */
 
 import * as React from "react"
+import { useTranslations } from "next-intl"
 import {
   Brain,
   Briefcase,
@@ -27,12 +28,19 @@ import {
   User,
   X,
 } from "lucide-react"
+import { readerCoverage } from "@/lib/chat/reader-sources"
+import { browserSourceAddress } from "@/lib/chat/browser-reader"
 import { apiClient } from "@/lib/api"
+import { authSessionSignal } from "@/lib/authenticated-fetch"
 import {
   Favicon,
+  ReaderLabel,
+  ReaderReport,
+  SourceCount,
   domainOf,
   formatElapsed,
   safeHref,
+  visibleSources,
   type ChipActivity,
   type ChipMemoryItem,
   type ChipMemoryMeta,
@@ -44,6 +52,9 @@ interface SourcesPanelProps {
   activity?: ChipActivity
   memory?: ChipMemoryItem[]
   memoryMeta?: ChipMemoryMeta
+  onBrowse?: (index: number, url: string) => void
+  onResumeSearch?: () => void
+  browsing?: boolean
   onClose: () => void
 }
 
@@ -87,9 +98,19 @@ function formatAge(ageMs?: number | null): string {
   return `hace ${Math.floor(days / 30)} mes`
 }
 
-export function SourcesPanel({ sources, activity, memory, memoryMeta, onClose }: SourcesPanelProps) {
+export function SourcesPanel({ sources, activity, memory, memoryMeta, onClose, onBrowse, browsing, onResumeSearch }: SourcesPanelProps) {
+  const reader = useTranslations("reader")
+  const returnFocus = React.useRef<HTMLButtonElement | null>(null)
+  const closeButton = React.useRef<HTMLButtonElement>(null)
+  React.useLayoutEffect(() => {
+    if (browsing) return
+    const back = returnFocus.current
+    returnFocus.current = null
+    if (back?.isConnected) back.focus()
+    else closeButton.current?.focus({ preventScroll: true })
+  }, [browsing])
   const safeSources = React.useMemo(
-    () => (Array.isArray(sources) ? sources.filter(Boolean) : []),
+    () => visibleSources(sources),
     [sources],
   )
   const safeMemory = React.useMemo(
@@ -108,20 +129,39 @@ export function SourcesPanel({ sources, activity, memory, memoryMeta, onClose }:
   // immediately while the DELETE round-trips.
   const [forgotten, setForgotten] = React.useState<Set<string>>(new Set())
   const [forgetting, setForgetting] = React.useState<Set<string>>(new Set())
+  const deletions = React.useRef(new Map<string, AbortController>())
+  const session = authSessionSignal()
+  React.useLayoutEffect(() => {
+    const pending = deletions.current
+    const stop = () => {
+      for (const controller of pending.values()) controller.abort()
+      pending.clear()
+    }
+    session.addEventListener("abort", stop, { once: true })
+    return () => {
+      session.removeEventListener("abort", stop)
+      stop()
+    }
+  }, [session])
 
   const visibleMemory = React.useMemo(
     () => safeMemory.filter((m) => !m.id || !forgotten.has(m.id)),
     [safeMemory, forgotten],
   )
   const hasSources = safeSources.length > 0
+  const coverage = readerCoverage(activity?.readerCoverage, safeSources.length)
   const hasMemory = visibleMemory.length > 0
   const memoryReason = memoryMeta?.reason || ""
 
   const handleForget = React.useCallback(async (item: ChipMemoryItem) => {
-    if (!item.id) return
+    if (!item.id || session.aborted || deletions.current.has(item.id)) return
     const id = item.id
+    const controller = new AbortController()
+    deletions.current.set(id, controller)
     setForgetting((prev) => new Set(prev).add(id))
-    const ok = await apiClient.forgetMemory(id)
+    const ok = await apiClient.forgetMemory(id, controller.signal)
+    if (controller.signal.aborted || session.aborted || deletions.current.get(id) !== controller) return
+    deletions.current.delete(id)
     setForgetting((prev) => {
       const next = new Set(prev)
       next.delete(id)
@@ -130,19 +170,23 @@ export function SourcesPanel({ sources, activity, memory, memoryMeta, onClose }:
     if (ok) {
       setForgotten((prev) => new Set(prev).add(id))
     }
-  }, [])
+  }, [session])
 
   // Esc closes the panel, matching the other right-pane viewers.
   React.useEffect(() => {
+    if (browsing) return
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose()
+      if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing &&
+        (event.target === document.body || (event.target instanceof Node && closeButton.current?.closest("[data-sources-panel]")?.contains(event.target)))) {
+        onClose()
+      }
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [onClose])
+  }, [onClose, browsing])
 
   return (
-    <div className="flex h-full flex-col overflow-y-auto bg-background">
+    <div data-sources-panel hidden={browsing} className={browsing ? "hidden" : "flex h-full flex-col overflow-y-auto bg-background"}>
       {/* Header */}
       <div className="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-background/95 px-5 py-4 backdrop-blur">
         <div className="flex items-baseline gap-2">
@@ -151,6 +195,7 @@ export function SourcesPanel({ sources, activity, memory, memoryMeta, onClose }:
         </div>
         <button
           type="button"
+          ref={closeButton}
           onClick={onClose}
           className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           aria-label="Cerrar"
@@ -269,8 +314,7 @@ export function SourcesPanel({ sources, activity, memory, memoryMeta, onClose }:
         </div>
       ) : null}
 
-      {/* Thinking / steps — only meaningful when web sources were searched */}
-      {hasSources ? (
+      {coverage ? <ReaderReport coverage={coverage} sources={safeSources} /> : hasSources ? (
       <div className="px-5 py-4">
         <h3 className="mb-3 text-sm font-medium text-muted-foreground">Pensando</h3>
         <ol className="relative space-y-4 border-l border-border pl-5">
@@ -278,9 +322,15 @@ export function SourcesPanel({ sources, activity, memory, memoryMeta, onClose }:
             <span className="absolute -left-[27px] top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-muted text-muted-foreground">
               <Search className="h-2.5 w-2.5" />
             </span>
-            <p className="text-sm font-medium text-foreground">
+            <p className="break-words text-sm font-medium text-foreground">
               Buscando fuentes{query ? ` sobre "${query}"` : ""}
             </p>
+            {onResumeSearch && query && !browsing ? (
+              <button type="button" onClick={onResumeSearch} title={reader("resumeSearchHint")}
+                className="inline-flex min-h-11 items-center rounded-sm text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2">
+                {reader("resumeSearch")}
+              </button>
+            ) : null}
             {previewDomains.length > 0 ? (
               <div className="mt-2 flex flex-wrap gap-1.5">
                 {previewDomains.map((d) => (
@@ -305,8 +355,7 @@ export function SourcesPanel({ sources, activity, memory, memoryMeta, onClose }:
               <Globe className="h-2.5 w-2.5" />
             </span>
             <p className="text-sm text-foreground">
-              Analizando {safeSources.length}{" "}
-              {safeSources.length === 1 ? "fuente encontrada" : "fuentes encontradas"}
+              <SourceCount sources={safeSources} />
             </p>
           </li>
           <li className="relative">
@@ -334,7 +383,9 @@ export function SourcesPanel({ sources, activity, memory, memoryMeta, onClose }:
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                    <span className="truncate">{d || "fuente"}</span>
+                    {(s.readerIndex != null || s.urlWithheld || typeof s.contextIncluded === "boolean") &&
+                      <ReaderLabel source={s} order={i + 1} />}
+                    {!s.urlWithheld && <span className="truncate">{d || "fuente"}</span>}
                     {href ? (
                       <ExternalLink className="h-3 w-3 flex-shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
                     ) : null}
@@ -349,7 +400,7 @@ export function SourcesPanel({ sources, activity, memory, memoryMeta, onClose }:
               </>
             )
             return (
-              <li key={`${s.url}-${i}`}>
+              <li key={`${s.url}-${i}`} className="min-w-0">
                 {href ? (
                   <a
                     href={href}
@@ -361,6 +412,19 @@ export function SourcesPanel({ sources, activity, memory, memoryMeta, onClose }:
                   </a>
                 ) : (
                   <div className="group flex gap-3 rounded-lg p-2">{inner}</div>
+                )}
+                {onBrowse && href && browserSourceAddress(href) === href && (
+                  <button type="button" data-testid="browse-citation"
+                    aria-label={reader("browseCitationNumber", { number: s.readerIndex ?? i + 1 })}
+                    className="inline-flex min-h-10 max-w-full items-center gap-2 rounded-md px-2 text-left text-sm font-medium text-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={event => {
+                      if (browsing || session.aborted) return
+                      returnFocus.current = event.currentTarget
+                      onBrowse(i, href)
+                    }}>
+                    <Globe aria-hidden className="h-4 w-4 shrink-0" />
+                    <span className="min-w-0 break-words">{reader("browseCitation")}</span>
+                  </button>
                 )}
               </li>
             )

@@ -10,7 +10,7 @@ const source = fs.readFileSync(
 
 describe("chat stream error preservation contract", () => {
   it("keeps the pending draft and streamed assistant tail visible after failure", () => {
-    const errorStart = source.indexOf('(error) => {\n              streamFailed = true')
+    const errorStart = source.indexOf('function onChatReplyError(error)')
     const errorEnd = source.indexOf('            controller.signal,', errorStart)
     assert.ok(
       errorStart >= 0 && errorEnd > errorStart,
@@ -28,10 +28,10 @@ describe("chat stream error preservation contract", () => {
       "the error callback must retain pending storage for retry")
     assert.doesNotMatch(errorBlock, /bg\.complete\(/,
       "the error callback must not mark the background stream done")
-    assert.match(errorBlock, /markTurnTerminal\(activeChat\.id, turnIdempotencyKey, pendingOwnerId, failure\.kind\)/,
+    assert.match(errorBlock, /markTurnTerminal\(activeChat\.id, turnIdempotencyKey, pendingVersion, failure\.kind\)/,
       "a non-retryable failure keeps the draft for a manual retry only")
-    assert.match(errorBlock, /if \(failure\.retryable && !\(error as any\)\?\.contentDelivered\) \{/,
-      "only retryable kinds with nothing painted yet stay automatic")
+    assert.match(errorBlock, /if \(!fromComposerQueue && failure\.retryable && !\(error as any\)\?\.contentDelivered\) \{/,
+      "only retryable direct sends with nothing painted yet stay automatic")
 
     assert.match(
       source,
@@ -50,9 +50,9 @@ describe("chat stream error preservation contract", () => {
     const finallyEnd = source.indexOf('      }\n    },', finallyStart)
     assert.ok(finallyStart >= 0 && finallyEnd > finallyStart)
     const finallyBlock = source.slice(finallyStart, finallyEnd)
-    assert.match(finallyBlock, /markChatIdle\(activeChat\.id, streamId\)/,
+    assert.match(finallyBlock, /markChatIdle\(activeChat\.id, streamId, controller\)/,
       "a failed stream must release the active-stream guard")
-    assert.match(finallyBlock, /if \(!streamFailed && terminalSucceeded\) \{\s*bg\.complete\(activeChat\.id\)/,
+    assert.match(finallyBlock, /if \(!streamFailed && terminalSucceeded\) \{\s*bg\.complete\(activeChat\.id, controller\)/,
       "finally must not convert a failed background stream into done")
   })
 })

@@ -4,6 +4,7 @@ const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const net = require('net');
+const { once } = require('node:events');
 const path = require('path');
 const { createOrchestrator } = require('../../services/computer-orchestrator/server');
 const { createDockerRuntime, waitForTcpPort } = require('../../services/computer-orchestrator/docker-runtime');
@@ -37,15 +38,35 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function reservePort() {
-  return new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.listen(0, '127.0.0.1', () => {
-      const { port } = probe.address();
-      probe.close((err) => (err ? reject(err) : resolve(port)));
-    });
-    probe.on('error', reject);
+// Do not release an ephemeral listener while waiting: another test can
+// acquire the same port and make the readiness probe succeed prematurely.
+// Hold a non-listening local endpoint until this fixture starts accepting.
+async function holdPort(t) {
+  const host = '127.0.0.1';
+  const anchor = net.createServer(socket => socket.on('error', error => {
+    if (error.code !== 'ECONNRESET') throw error;
+  }));
+  const holder = new net.Socket();
+  t.after(() => {
+    holder.destroy();
+    anchor.close();
   });
+  anchor.listen(0, host);
+  await once(anchor, 'listening');
+  holder.connect({ host, port: anchor.address().port, localAddress: host });
+  await once(holder, 'connect');
+  const port = holder.localPort;
+  const server = net.createServer();
+  t.after(() => closeServer(server));
+  return {
+    port,
+    get listening() { return server.listening; },
+    async open() {
+      holder.resetAndDestroy();
+      server.listen(port, host);
+      await once(server, 'listening');
+    },
+  };
 }
 
 function closeServer(server) {
@@ -201,27 +222,17 @@ describe('siragpt-computer-orchestrator session contract', () => {
     assert.doesNotMatch(src, /DEFAULT_API\s*=\s*['"]v1\.43['"]/);
   });
 
-  test('POST /sessions does not resolve before desktop 6080 accepts', async () => {
+  test('POST /sessions does not resolve before desktop 6080 accepts', async t => {
     const userId = 'waitnovnc';
     const container = containerNameFor(userId);
-    const port = await reservePort();
-    let listening = false;
-    const novnc = net.createServer();
-    const listenLater = setTimeout(() => {
-      // The kernel accepts the probe's connect as soon as listen() binds,
-      // BEFORE the 'listening' callback runs: a probe landing in that window
-      // read as «resolved before 6080 accepted» (CI shard 2, 2026-10-08).
-      // Flag at the call — never earlier than this timer, never later than
-      // the first accepted connection.
-      novnc.listen(port, '127.0.0.1');
-      listening = true;
-    }, 280);
+    const novnc = await holdPort(t);
+    let listeningAtResponse = false;
 
     const runtime = createDockerRuntime({
       readCpuAffinityImpl: () => '0-31',
       requestImpl: mockDockerMissingThenCreate(container),
       network: 'bridge',
-      novncPort: port,
+      novncPort: novnc.port,
       novncWaitIntervalMs: 40,
       novncWaitTimeoutMs: 3000,
     });
@@ -230,47 +241,38 @@ describe('siragpt-computer-orchestrator session contract', () => {
     try {
       let settled = false;
       const pending = postSession(srv.url, userId).then((out) => {
+        listeningAtResponse = novnc.listening;
         settled = true;
         return out;
       });
       await delay(120);
       assert.equal(settled, false, 'session create must wait for noVNC TCP 6080');
-      assert.equal(listening, false);
+      assert.equal(novnc.listening, false);
 
+      // Open only after observing a pending request, even on slow CI workers.
+      await novnc.open();
       const { res, body } = await pending;
-      assert.equal(listening, true);
+      assert.equal(listeningAtResponse, true, 'no session before the real local listener opens');
       assert.equal(settled, true);
       assert.equal(res.status, 201);
       assert.equal(body.sessionId, sessionIdFor(userId));
       assert.equal(body.container, container);
     } finally {
-      clearTimeout(listenLater);
       await srv.close();
-      await closeServer(novnc);
     }
   });
 
-  test('reused running desktop still waits until 6080 accepts', async () => {
+  test('reused running desktop still waits until 6080 accepts', async t => {
     const userId = 'reusenovnc';
     const container = containerNameFor(userId);
-    const port = await reservePort();
-    let listening = false;
-    const novnc = net.createServer();
-    const listenLater = setTimeout(() => {
-      // The kernel accepts the probe's connect as soon as listen() binds,
-      // BEFORE the 'listening' callback runs: a probe landing in that window
-      // read as «resolved before 6080 accepted» (CI shard 2, 2026-10-08).
-      // Flag at the call — never earlier than this timer, never later than
-      // the first accepted connection.
-      novnc.listen(port, '127.0.0.1');
-      listening = true;
-    }, 280);
+    const novnc = await holdPort(t);
+    let listeningAtResponse = false;
 
     const runtime = createDockerRuntime({
       readCpuAffinityImpl: () => '0-31',
       requestImpl: mockDockerAlreadyRunning(container),
       network: 'bridge',
-      novncPort: port,
+      novncPort: novnc.port,
       novncWaitIntervalMs: 40,
       novncWaitTimeoutMs: 3000,
     });
@@ -279,20 +281,21 @@ describe('siragpt-computer-orchestrator session contract', () => {
     try {
       let settled = false;
       const pending = postSession(srv.url, userId).then((out) => {
+        listeningAtResponse = novnc.listening;
         settled = true;
         return out;
       });
       await delay(120);
       assert.equal(settled, false, 'reuse must still wait for noVNC');
+      // Open only after observing a pending request, even on slow CI workers.
+      await novnc.open();
       const { res, body } = await pending;
-      assert.equal(listening, true);
+      assert.equal(listeningAtResponse, true, 'no session before the real local listener opens');
       assert.ok(res.status === 200 || res.status === 201);
       assert.equal(body.reused, true);
       assert.equal(body.container, container);
     } finally {
-      clearTimeout(listenLater);
       await srv.close();
-      await closeServer(novnc);
     }
   });
 
@@ -320,21 +323,16 @@ describe('siragpt-computer-orchestrator session contract', () => {
 });
 
 describe('waitForTcpPort', () => {
-  test('resolves only after the port starts accepting connections', async () => {
-    const port = await reservePort();
-    const server = net.createServer();
-    const pending = waitForTcpPort('127.0.0.1', port, { intervalMs: 30, timeoutMs: 1500 });
+  test('resolves only after the port starts accepting connections', async t => {
+    const server = await holdPort(t);
+    const pending = waitForTcpPort('127.0.0.1', server.port, { intervalMs: 30, timeoutMs: 1500 });
     let ready = false;
     pending.then(() => { ready = true; }).catch(() => {});
     await delay(80);
     assert.equal(ready, false);
-    await new Promise((resolve, reject) => {
-      server.listen(port, '127.0.0.1', resolve);
-      server.on('error', reject);
-    });
+    await server.open();
     await pending;
     assert.equal(ready, true);
-    await closeServer(server);
   });
 });
 
@@ -658,7 +656,6 @@ async function dockerExecFixture(t, { createStatus = 201, startStatus = 101, ins
   const http = require('node:http');
   const os = require('node:os');
   const { spawn } = require('node:child_process');
-  const { once } = require('node:events');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sira-exec-'));
   const socketPath = path.join(dir, 'engine.sock');
   const sockets = new Set(), children = new Set(), requests = [], execs = new Map();

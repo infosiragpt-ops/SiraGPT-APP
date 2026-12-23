@@ -10,7 +10,7 @@
 const crypto = require('crypto');
 const { DEFAULT_AGENT_ID, resolveAgentId, getAgent } = require('./agents');
 const { createWorkspace } = require('./workspace');
-const { snapshot, restore, safeId } = require('./project-store');
+const { snapshot, restore, projectKey } = require('./project-store');
 const { publicPlan } = require('./plan-handoff');
 const { DEFAULT_TITLE, isDefaultTitle } = require('./session-title');
 const { describePending } = require('./question-tool');
@@ -56,14 +56,14 @@ async function createSession({
   const workspace = await createWorkspace(id);
   const now = Date.now();
   const rawTitle = String(title || '').trim();
-  const projectKey = safeId(chatId || projectId);
+  const key = projectKey(chatId || projectId);
   const session = {
     id,
     userId: String(userId || ''),
     agentId,
     model: String(model || ''),
     title: rawTitle && !isDefaultTitle(rawTitle) ? rawTitle.slice(0, 200) : DEFAULT_TITLE,
-    chatId: projectKey || null,
+    chatId: key || null,
     persistEnv,
     status: 'idle',
     createdAt: now,
@@ -78,8 +78,13 @@ async function createSession({
     permission: 'default',
     plan: null,
   };
-  if (projectKey && session.userId) {
-    await restore(workspace, session.userId, projectKey, persistEnv);
+  if (key && session.userId) {
+    try {
+      await restore(workspace, session.userId, key, persistEnv);
+    } catch (err) {
+      await workspace.destroy().catch(() => {});
+      throw err;
+    }
   }
   sessions.set(id, session);
   return session;
@@ -97,7 +102,7 @@ function requireOwnedSession(id, userId) {
     err.status = 404;
     throw err;
   }
-  if (userId && session.userId && session.userId !== String(userId)) {
+  if (!session.userId || !userId || session.userId !== String(userId)) {
     const err = new Error('sesión no encontrada');
     err.code = 'session_not_found';
     err.status = 404;
@@ -107,7 +112,12 @@ function requireOwnedSession(id, userId) {
 }
 
 function switchAgent(session, agentId) {
-  session.agentId = resolveAgentId(agentId, { allowInternal: false });
+  const next = resolveAgentId(agentId, { allowInternal: false });
+  if (session.agentId !== next) {
+    session.pendingPermissions.clear();
+    session.permissionGrants.clear();
+  }
+  session.agentId = next;
   session.updatedAt = Date.now();
   return session;
 }
@@ -128,11 +138,34 @@ function appendMessage(session, message) {
 
 function abortSession(session) {
   session.status = 'cancelled';
+  session.pendingPermissions.clear();
   session.updatedAt = Date.now();
   if (session.abort) {
     try { session.abort.abort(); } catch { /* already aborted */ }
   }
   return session;
+}
+
+function requireIdle(session) {
+  if (session.abort) {
+    const err = new Error('Ya hay una operación en curso en esta sesión.');
+    err.code = 'session_busy';
+    err.status = 409;
+    throw err;
+  }
+}
+
+// A prompt and an approved action touch the same workspace. Keep the lock
+// until the operation settles, even if a running tool is slow to stop.
+async function withSessionOperation(session, signal, run) {
+  requireIdle(session);
+  const controller = new AbortController();
+  session.abort = controller;
+  try {
+    return await run(signal ? AbortSignal.any([signal, controller.signal]) : controller.signal);
+  } finally {
+    if (session.abort === controller) session.abort = null;
+  }
 }
 
 function listUserSessions(userId) {
@@ -156,7 +189,7 @@ async function destroySession(session) {
 function sweepExpired(now = Date.now(), ttlMs = DEFAULT_TTL_MS) {
   const dead = [];
   for (const session of sessions.values()) {
-    if (now - session.updatedAt > ttlMs) dead.push(session);
+    if (!session.abort && now - session.updatedAt > ttlMs) dead.push(session);
   }
   return Promise.all(dead.map((session) => destroySession(session)));
 }
@@ -170,6 +203,8 @@ module.exports = {
   createSession,
   getSession,
   requireOwnedSession,
+  requireIdle,
+  withSessionOperation,
   switchAgent,
   appendMessage,
   abortSession,

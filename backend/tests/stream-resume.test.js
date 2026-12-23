@@ -77,6 +77,26 @@ describe('open / append / load (memory fallback)', () => {
     assert.deepEqual(second.record.chunks, ['partial']);
   });
 
+  test('read-only replay is granted at creation, never by a follower or append, and reads cannot renew it', async () => {
+    let now = 0;
+    streamResume._setNowForTests(() => now);
+    const context = '2026-01-01T00:00:00.000Z';
+    const legacy = await streamResume.open({ streamId: 'legacy' });
+    const attempt = await streamResume.open({ streamId: legacy.streamId, getReplayCreatedAt: context });
+    assert.equal(attempt.isResume, true);
+    assert.equal(attempt.record.getReplayCreatedAt, undefined);
+    const owner = await streamResume.open({ streamId: 'personal', ttlSeconds: 10, getReplayCreatedAt: context });
+    assert.equal(owner.record.getReplayCreatedAt, context);
+    const follower = await streamResume.open({ streamId: owner.streamId, getReplayCreatedAt: 'new' });
+    assert.equal(follower.record.getReplayCreatedAt, context);
+    now = 9_999;
+    assert.equal((await streamResume.openExisting({ streamId: owner.streamId })).record.getReplayCreatedAt, context);
+    now += 2;
+    assert.equal((await streamResume.openExisting({ streamId: owner.streamId })).found, false);
+    await streamResume.append(owner.streamId, 'later');
+    assert.equal((await streamResume.load(owner.streamId)).getReplayCreatedAt, undefined);
+  });
+
   test('openExisting does not create a missing explicit resume record', async () => {
     const result = await streamResume.openExisting({ streamId: 'expired-cursor' });
     assert.equal(result.isResume, true);
@@ -99,6 +119,16 @@ describe('open / append / load (memory fallback)', () => {
     await streamResume.fail(streamId, 'upstream_timeout');
     const record = await streamResume.load(streamId);
     assert.equal(record.error, 'upstream_timeout');
+  });
+
+  test('resumes preserve public failure codes without trusting arbitrary labels or retry hints', async () => {
+    const { streamId } = await streamResume.open({});
+    await streamResume.fail(streamId, 'context unavailable', { code: 'E_CONTEXT_UNAVAILABLE', retryable: true });
+    const record = await streamResume.load(streamId);
+    assert.equal(record.errorCode, 'E_CONTEXT_UNAVAILABLE');
+    assert.equal(record.retryable, undefined);
+    await streamResume.fail(streamId, 'failed again', { code: 'private cause' });
+    assert.equal((await streamResume.load(streamId)).errorCode, undefined);
   });
 
   test('destroy removes the record', async () => {
@@ -151,6 +181,126 @@ describe('open / append / load (memory fallback)', () => {
 });
 
 describe('injected redis backend', () => {
+  test('GET marker survives serialized append, touch, Stop, failure and restart without a second write on read', async () => {
+    for (const state of ['complete', 'failure', 'stopped']) {
+      const context = '2026-01-01T00:00:00.000Z';
+      let raw;
+      let writes = 0;
+      const fake = { get: async () => raw, set: async (_, value) => { writes++; raw = value; } };
+      streamResume._setInjectedRedis(fake);
+      const { streamId } = await streamResume.open({ getReplayCreatedAt: context });
+      assert.equal(JSON.parse(raw).getReplayCreatedAt, context);
+      await streamResume.append(streamId, 'A');
+      await streamResume.touch(streamId);
+      if (state === 'failure') await streamResume.fail(streamId, 'unavailable');
+      else await streamResume.complete(streamId, { stoppedByUser: state === 'stopped' });
+      streamResume._resetForTests();
+      streamResume._setInjectedRedis(fake);
+      const before = writes;
+      const { record } = await streamResume.openExisting({ streamId });
+      assert.equal(record.getReplayCreatedAt, context);
+      assert.equal(record.complete, state !== 'failure');
+      assert.equal(!!record.stoppedByUser, state === 'stopped');
+      assert.equal(writes, before);
+    }
+  });
+
+  test('only a verified terminal count can certify an exact-cap replay after eviction', async () => {
+    const cap = streamResume.DEFAULT_MAX_CHUNKS;
+    const chunks = Array(cap).fill('x');
+    assert.equal(streamResume.isReplayDegraded({ chunks, complete: true }), true);
+    assert.equal(streamResume.isReplayDegraded({ chunks: ['legacy'], complete: true }), false);
+    let raw = JSON.stringify({ chunks: chunks.slice(1), complete: false });
+    const fake = { get: async () => raw, set: async (_, data) => { raw = data; } };
+    streamResume._setInjectedRedis(fake);
+    const id = 'exact-boundary';
+    await streamResume.append(id, 'final', { position: cap });
+    await streamResume.complete(id, { expectedChunks: cap });
+    streamResume._resetForTests();
+    streamResume._setInjectedRedis(fake);
+    const { record } = await streamResume.openExisting({ streamId: id });
+    assert.equal(record.completedChunks, cap);
+    assert.equal(record.chunks.at(-1), 'final');
+    assert.equal(streamResume.isReplayDegraded(record), false);
+    assert.equal(streamResume.isReplayDegraded({ ...record, chunks: record.chunks.slice(1) }), true);
+    assert.equal(streamResume.isReplayDegraded({ chunks: ['first', null], completedChunks: 2, complete: true }), true);
+    assert.equal(streamResume.isReplayDegraded(record, { resumeDegraded: true }), true);
+  });
+
+  test('a failed Redis append can recover when the owner commits every local frame together', async () => {
+    let raw;
+    const fake = {
+      get: async () => raw,
+      set: async (_, data) => {
+        if (!JSON.parse(data).complete) throw new Error('offline');
+        raw = data;
+      },
+    };
+    streamResume._setInjectedRedis(fake);
+    const id = 'retained-owner';
+    await streamResume.append(id, 'before', { position: 1 });
+    await streamResume.append(id, 'after', { position: 2, replace: true });
+    await streamResume.complete(id, { expectedChunks: 2 });
+    const record = JSON.parse(raw);
+    assert.equal(streamResume.isReplayDegraded(record), false);
+    assert.equal(record.complete, true);
+    assert.deepEqual(record.chunks, ['', 'after']);
+  });
+
+  test('the owner repeats a lost degradation marker at completion, even after losing its local cache', async () => {
+    const id = 'lost-warning';
+    let raw = JSON.stringify({ chunks: ['discarded'], complete: false });
+    let failNext = true;
+    const fake = {
+      get: async () => raw,
+      set: async (_, data) => {
+        if (failNext) { failNext = false; throw new Error('offline'); }
+        raw = data;
+      },
+    };
+    streamResume._setInjectedRedis(fake);
+    await streamResume.markDegraded(id);
+    assert.equal(streamResume.isReplayDegraded(await streamResume.load(id)), true);
+    assert.equal(JSON.parse(raw).complete, false);
+    streamResume._resetForTests();
+    streamResume._setInjectedRedis(fake);
+    await streamResume.complete(id, { expectedChunks: 1, resumeDegraded: true });
+    await streamResume.complete(id, { expectedChunks: 0 });
+    const record = JSON.parse(raw);
+    assert.equal(streamResume.isReplayDegraded(record), true);
+    assert.equal(record.complete, false);
+    assert.equal(record.error, 'stream_resume_degraded');
+    assert.doesNotMatch(raw, /discarded/);
+  });
+
+  for (const lost of ['middle', 'last']) {
+    test(`a lost ${lost} write never shifts later positions or certifies a prefix`, async () => {
+      const id = 'missing-chunk';
+      let raw = JSON.stringify({ chunks: ['old'], complete: false });
+      let failNext = true;
+      const fake = {
+        get: async () => raw,
+        set: async (_, data) => {
+          if (failNext) { failNext = false; throw new Error('offline'); }
+          raw = data;
+        },
+      };
+      streamResume._setInjectedRedis(fake);
+      await streamResume.append(id, 'correction', { position: 2, replace: true });
+      streamResume._resetForTests();
+      streamResume._setInjectedRedis(fake);
+      if (lost === 'middle') {
+        await streamResume.append(id, 'suffix', { position: 3 });
+        assert.equal(streamResume.isReplayDegraded(JSON.parse(raw)), true);
+      }
+      await streamResume.complete(id, { expectedChunks: lost === 'middle' ? 3 : 2 });
+      const record = JSON.parse(raw);
+      assert.equal(streamResume.isReplayDegraded(record), true);
+      assert.equal(record.complete, false);
+      assert.deepEqual(record.chunks, []);
+    });
+  }
+
   test('uses injected client for get/set/del', async () => {
     const calls = [];
     const fake = {
@@ -170,6 +320,30 @@ describe('injected redis backend', () => {
     const stored = await streamResume.load(session.streamId);
     assert.equal(stored.complete, true);
     assert.deepEqual(stored.chunks, ['chunk-1']);
+  });
+
+  test('pending writes and two replacements preserve IDs and erase obsolete text in the serialized record', async () => {
+    let raw;
+    const fake = { get: async () => raw, set: async (_key, data) => { raw = data; } };
+    streamResume._setInjectedRedis(fake);
+    const { streamId } = await streamResume.open({});
+    const positions = await Promise.all([
+      streamResume.append(streamId, 'Old'),
+      streamResume.append(streamId, ' alternative', { replace: true }),
+      streamResume.append(streamId, '', { replace: true }),
+      streamResume.append(streamId, 'discard'),
+      streamResume.append(streamId, 'Final', { replace: true }),
+      streamResume.append(streamId, ' result.'),
+      streamResume.complete(streamId),
+    ]);
+    assert.deepEqual(positions.slice(0, 6), [1, 2, 3, 4, 5, 6]);
+    assert.doesNotMatch(raw, /Old|alternative|discard/);
+    streamResume._resetForTests();
+    streamResume._setInjectedRedis(fake);
+    const { record } = await streamResume.openExisting({ streamId });
+    assert.equal(record.complete, true);
+    assert.equal(record.replaceAt, 5);
+    assert.deepEqual(record.chunks, ['', '', '', '', 'Final', ' result.']);
   });
 
   test('redis errors do not break the request path', async () => {

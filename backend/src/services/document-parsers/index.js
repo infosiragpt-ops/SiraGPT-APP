@@ -2,6 +2,7 @@
 
 const path = require("path");
 const fs = require("fs").promises;
+const { toPdfJsData } = require("../../utils/pdf-js-input");
 const { getLogger } = require("../agents/structured-logger");
 const { resolveProcessMimeType } = require("../fileProcessor");
 
@@ -225,7 +226,7 @@ async function tryParserById(parserId, filePath, options, mimeType) {
     case "pdf-parse": {
       const pdf = require("pdf-parse");
       const dataBuffer = await fs.readFile(filePath);
-      const data = await pdf(dataBuffer);
+      const data = await pdf(toPdfJsData(dataBuffer));
       return {
         text: data.text,
         parser: "pdf-parse",

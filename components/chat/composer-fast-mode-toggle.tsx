@@ -3,7 +3,8 @@
 import * as React from "react"
 import { Zap } from "lucide-react"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { readComposerFastMode, writeComposerFastMode } from "@/lib/chat/composer-session"
+import { useAuth } from "@/lib/auth-context-integrated"
+import { readComposerFastMode, writeComposerFastMode, subscribeComposerSession } from "@/lib/chat/composer-session"
 import { cn } from "@/lib/utils"
 
 /**
@@ -12,11 +13,9 @@ import { cn } from "@/lib/utils"
  * model menu, so this control is a single pressed/unpressed switch.
  */
 export function ComposerFastModeToggle() {
-  const [fast, setFast] = React.useState(false)
-
-  React.useEffect(() => {
-    setFast(readComposerFastMode())
-  }, [])
+  const { user } = useAuth()
+  const fast = React.useSyncExternalStore(subscribeComposerSession,
+    () => readComposerFastMode(user?.id), () => false)
 
   const label = fast ? "Modo rápido activado" : "Modo rápido desactivado"
   return (
@@ -28,11 +27,7 @@ export function ComposerFastModeToggle() {
           aria-pressed={fast}
           aria-label={label}
           className={cn("composer-effort-chip composer-fast-toggle", fast && "is-on")}
-          onClick={() => {
-            const next = !fast
-            setFast(next)
-            writeComposerFastMode(next)
-          }}
+          onClick={() => writeComposerFastMode(!fast, user?.id)}
         >
           <Zap
             className="h-3.5 w-3.5 shrink-0"

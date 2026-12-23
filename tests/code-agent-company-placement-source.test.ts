@@ -20,8 +20,9 @@ describe("agent company placement", () => {
   it("does not re-enter React while bootstrapping a fresh session store", () => {
     assert.match(
       contextSource,
-      /setChatSessionStore\(ensureDefaultSession\(workspaceSessionKey, readCodeChatStore\(\)\)\)/,
+      /setChatSessionStore\(ensureDefaultSession\(workspaceSessionKey, readCodeChatStore\(ownerId\)\)\)/,
     )
+    assert.match(sessionsSource, /workspaceStorageKey\(STORAGE_KEY, storageOwner\)/)
     assert.match(sessionsSource, /window\.setTimeout\(fire, 0\)/)
     assert.doesNotMatch(sessionsSource, /queueMicrotask\(fire\)/)
   })

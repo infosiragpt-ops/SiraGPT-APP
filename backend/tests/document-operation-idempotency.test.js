@@ -178,3 +178,88 @@ test('unsafe idempotency keys are rejected before they can reach a response head
   assert.equal(result.outcome, 'invalid_key');
   assert.equal(store._size(), 0);
 });
+
+test('document generation refuses an uncoordinated claim or one that disappeared between reads', async () => {
+  for (const value of [{ acquired: true, uncoordinated: true }, { acquired: false, existing: null }]) {
+    const op = await begin({ tryAcquire: async () => value });
+    assert.equal(op.outcome, 'busy');
+    assert.equal(op.complete, undefined);
+  }
+});
+
+test('only an explicit document artifact id survives compact replay as an editable version', async () => {
+  const url = '/api/agent/artifact/ba93d0527e876644?name=example.docx';
+  for (const artifactId of ['ba93d0527e876644', null, undefined, 'invalid-id', 'abcde', 'a'.repeat(41), ['ba93d0527e876644']]) {
+    const store = createInMemoryIdempotencyStore();
+    const op = await begin(store);
+    await op.complete({
+      assistantMessageId: 'message',
+      file: { type: 'doc', artifactId, url, filename: 'example.docx', format: 'docx' },
+    });
+    const replay = buildDocumentReplayFrame((await begin(store)).result);
+    assert.equal(replay.file.type, 'doc');
+    assert.equal(replay.file.artifactId, artifactId === 'ba93d0527e876644' ? artifactId : undefined);
+    assert.deepEqual(replay.assistantMessage.files, [replay.file]);
+    assert.equal(replay.file.url, url);
+  }
+});
+
+test('a compact document set preserves its order and editable ids without inline or local data', async () => {
+  const files = ['docx', 'xlsx'].map((format, index) => {
+    const artifactId = 'fedcb' + index;
+    return {
+      type: 'doc', format, artifactId, url: '/api/agent/artifact/' + artifactId,
+      filename: 'example.' + format, path: '/tmp/not-a-download', htmlPreview: 'private-fixture',
+    };
+  });
+  const store = createInMemoryIdempotencyStore();
+  const op = await begin(store);
+  await op.complete({ content: 'Parcial', file: files[0], files, partial: true });
+  const replay = buildDocumentReplayFrame((await begin(store)).result);
+  assert.equal(replay.partial, true);
+  assert.deepEqual(replay.files.map(f => f.artifactId), files.map(f => f.artifactId));
+  assert.deepEqual(replay.file, replay.files[0]);
+  assert.deepEqual(replay.files.map(f => f.url), files.map(f => f.url));
+  assert.doesNotMatch(JSON.stringify(replay), /not-a-download|private-fixture/);
+});
+
+test('a sealed producer survives failure, expiry of the initial lease and loss of completion', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  for (const mode of ['abort', 'crash', 'lost_store']) {
+    const store = createInMemoryIdempotencyStore();
+    const first = await begin(store, { lockMs: 50, ttlSeconds: 60 });
+    assert.equal(await first.sealForDispatch(), true);
+    assert.equal(await first.sealForDispatch(), false);
+    assert.equal((await begin(store)).outcome, 'in_progress');
+    t.mock.timers.tick(51);
+    if (mode === 'abort') await first.fail();
+    if (mode === 'lost_store') {
+      store.putIfLease = async () => false;
+      assert.equal(await first.complete({ chatId: 'chat', assistantMessageId: 'answer' }), false);
+    }
+    const pending = await begin(store);
+    assert.equal(pending.outcome, 'unconfirmed');
+    assert.equal(pending.result, undefined);
+    assert.equal((await begin(store, { body: { prompt: 'changed' } })).outcome, 'conflict');
+    t.mock.timers.tick(60_001);
+    const replacement = await begin(store);
+    assert.equal(replacement.outcome, 'acquired');
+    await first.fail();
+    assert.equal((await begin(store)).outcome, 'in_progress', 'a stale producer cannot expose the replacement');
+    await replacement.fail();
+  }
+});
+
+test('a producer losing ownership before dispatch cannot renew another admission', async () => {
+  let clock = 1_000;
+  const store = createInMemoryIdempotencyStore({ now: () => clock });
+  const stale = await begin(store, { lockMs: 50 });
+  clock += 51;
+  const next = await begin(store);
+  assert.equal(await stale.sealForDispatch(), false);
+  await stale.fail();
+  assert.equal(await next.sealForDispatch(), true);
+  assert.equal((await begin(store)).outcome, 'in_progress');
+  await next.fail();
+  assert.equal((await begin(store)).outcome, 'unconfirmed');
+});

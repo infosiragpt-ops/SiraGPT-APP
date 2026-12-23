@@ -1,0 +1,114 @@
+.studio-shell.studio-transfer {
+  width: min(47rem, 94vw);
+  height: auto;
+  max-height: min(49rem, 94dvh);
+}
+/* Fieldsets lay out their children inside an anonymous box. The scroll
+ * parent must be an ordinary flex item to clip above the fixed actions. */
+.studio-transfer .transfer-window {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.studio-transfer .transfer-body {
+  border: 0;
+  display: flex;
+  flex-direction: column;
+  gap: .9rem;
+  min-width: 0;
+  min-height: 0;
+  padding: 1.2rem 1.5rem;
+}
+.transfer-body > * { flex-shrink: 0; min-width: 0; }
+.transfer-settings { display: flex; flex-wrap: wrap; gap: .9rem; }
+.transfer-settings label {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: .38rem;
+  flex: 1 1 9rem;
+  color: var(--studio-weak);
+  font-size: .82rem;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.transfer-settings label:first-child { flex: 2 1 15.5rem; }
+.studio-shell .transfer-settings :is(select, input) { width: 100%; color: hsl(var(--foreground)); }
+.transfer-count { font-size: .86rem; font-weight: 550; }
+.studio-shell .transfer-trigger {
+  color: var(--studio-blue);
+  background: var(--studio-tint);
+  padding: .4rem .65rem;
+  font-weight: 520;
+  font-size: .8rem;
+}
+.transfer-scroll, .transfer-source pre {
+  max-height: min(32dvh, 19rem);
+  overflow: auto;
+  border: 1px solid var(--studio-edge);
+  border-radius: .75rem;
+  font-size: .855rem;
+  font-variant-numeric: tabular-nums;
+  scroll-padding-top: 2.4rem;
+}
+.transfer-scroll:focus-visible, .transfer-source pre:focus-visible, .studio-transfer summary:focus-visible {
+  outline: 2px solid var(--studio-blue);
+  outline-offset: 1px;
+}
+.transfer-scroll table { width: 100%; border-collapse: separate; border-spacing: 0; line-height: 1.4; }
+.transfer-scroll :is(th,td) {
+  padding: .56rem .8rem;
+  min-width: 5rem;
+  max-width: 16rem;
+  white-space: pre-wrap;
+  text-align: start;
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+  border-bottom: 1px solid var(--studio-edge);
+}
+.transfer-scroll th {
+  position: sticky;
+  top: 0;
+  background: var(--studio-tint);
+  font-size: .79rem;
+  font-weight: 550;
+  z-index: 1;
+}
+.transfer-scroll tbody tr:last-child td { border-bottom: none; }
+.transfer-scroll tr:hover td { background: #337bff08; }
+.studio-shell .transfer-scroll select {
+  min-height: 2rem;
+  font-size: .825rem;
+  width: auto;
+  min-width: 7rem;
+  padding: .32rem .5rem;
+}
+.transfer-tree { list-style: none; margin: 0; padding: .4rem 0; }
+.transfer-tree li { display: flex; align-items: baseline; padding: .4rem .75rem; gap: .5rem; }
+.transfer-tree i { width: .7rem; height: .7rem; border-radius: 4px; flex-shrink: 0; }
+.transfer-tree span { display: block; overflow-wrap: anywhere; }
+.transfer-tree strong { font-weight: 550; }
+.transfer-tree span span { color: var(--studio-weak); font-size: .8rem; }
+.studio-transfer summary { cursor: pointer; color: var(--studio-blue); font-size: .825rem; }
+.transfer-source pre {
+  background: var(--studio-tint);
+  white-space: pre;
+  margin-top: .5rem;
+  padding: .85rem;
+  font-size: .8rem;
+}
+.studio-transfer .studio-error { padding: .7rem; border-radius: .75rem; }
+.studio-transfer .studio-error button { border: 1px solid currentColor; margin-top: .4rem; }
+.studio-transfer .studio-bottom { justify-content: flex-end; }
+.studio-transfer .studio-status { flex: 1; }
+@media (max-width: 640px) {
+  .studio-shell.studio-transfer { width: 100vw; max-height: 100dvh; border-radius: 0; }
+  .studio-transfer .transfer-body { gap: .78rem; padding: .95rem; }
+  .transfer-settings { gap: .65rem; }
+  .transfer-settings label { flex-basis: 7.7rem; }
+  .transfer-settings label:first-child { flex-basis: 100%; }
+  .transfer-scroll :is(th, td) { padding: .55rem .5rem; min-width: 3.6rem; }
+  .studio-transfer .studio-status { flex-basis: 100%; }
+  .studio-transfer .studio-bottom .studio-primary { width: 100%; }
+  .studio-shell .transfer-scroll select { font-size: 1rem; min-width: 8rem; padding-inline: .36rem; }
+}

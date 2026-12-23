@@ -43,9 +43,9 @@ function levelOf(lvl) {
 function createStructuredLogger(opts = {}) {
   const level = LEVEL_TO_INDEX[opts.level] !== undefined ? opts.level : DEFAULT_LEVEL;
   const minIdx = LEVEL_TO_INDEX[level];
-  const bindings = opts.bindings && typeof opts.bindings === 'object' ? { ...opts.bindings } : {};
   const sink = typeof opts.sink === 'function' ? opts.sink : (line) => { try { process.stdout.write(line + '\n'); } catch { /* swallow */ } };
   const redactor = typeof opts.redactor === 'function' ? opts.redactor : defaultRedactor;
+  const bindings = opts.bindings && typeof opts.bindings === 'object' ? deepRedact(opts.bindings, redactor) : {};
   const samplingRates = (opts.samplingRates && typeof opts.samplingRates === 'object') ? opts.samplingRates : {};
   const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
   const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
@@ -67,12 +67,15 @@ function createStructuredLogger(opts = {}) {
     const line = {
       ts: now(),
       level: lvl,
-      msg: typeof msg === 'string' ? redactor(msg) : redactor(String(msg)),
+      msg: deepRedact(String(msg), redactor),
       ...bindings,
     };
     if (fields && typeof fields === 'object') {
-      for (const [k, v] of Object.entries(fields)) {
-        line[k] = deepRedact(v, redactor);
+      const safe = deepRedact(fields, redactor);
+      if (safe && typeof safe === 'object') {
+        for (const [k, v] of Object.entries(safe)) {
+          if (k !== '__proto__') line[k] = v;
+        }
       }
     }
     let serialized;

@@ -1,3 +1,5 @@
+import { parseHighlightRequest } from "../backend/src/modules/doc-sandbox/shared/pdf-highlight-intent"
+import { mention } from "../backend/src/services/document-editing/occurrence-notation"
 import { shouldEditExistingDocument } from "./ai-service"
 import { parseMessageFiles } from "./chat/composer-files"
 import { documentAttachment, documentEditReference, looksLikeExplicitDocumentEdit, isExplicitDocumentEdit, isNewDocumentCreationRequest } from "./document-sandbox-client"
@@ -38,12 +40,20 @@ export function mentionsDocumentTarget(prompt: string): boolean {
   return DOCUMENT_TARGET_RE.test(prompt.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, ""))
 }
 
+// A period in a numbered occurrence is not a sentence boundary. Mask just
+// that character on the routing copy, keeping the 80-character guard and
+// the actual prompt (including any quoted abbreviations) unchanged.
+const occurrencePeriod = new RegExp(
+  "\\b(\\d+)\\.(?=ª\\s+(?:(?:y|o)\\s+(?:la\\s+)?\\d+\\.?ª\\s+)?" + mention + "\\b)" +
+  "|\\b(" + mention + "\\s+n)\\.(?=[º°]\\s*\\d+\\b)", "g",
+)
+
 function hasLiteralDocumentReplacement(prompt: string): boolean {
   const text = prompt.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
   const quoted = /"[^"\n]*"|'[^'\n]*'|“[^”\n]*”|«[^»\n]*»/g
   const values = text.match(quoted) || []
   if (values.length < 2) return false
-  const command = text.replace(quoted, "<literal>")
+  const command = text.replace(quoted, "<literal>").replace(occurrencePeriod, "$1$2 ")
   // Do not let an old document hijack a new code/chat task. Quoted document
   // content itself can contain these words; only the instruction is checked.
   if (/\b(?:codigo|script|proyecto|repositorio|respuesta|mensaje|modelo|proveedor|cuenta)\b/.test(command)) return false
@@ -84,7 +94,9 @@ export function resolveDocumentSandboxAdmission(
     if (shouldEditExistingDocument(prompt, composer)) return { route: "clarify", attachments: composer }
     return { route: null, attachments: [] }
   }
-  if (explicit && (mentionsDocumentTarget(prompt) || hasLiteralDocumentReplacement(prompt))) {
+  const mark = explicit ? parseHighlightRequest(prompt) : null
+  if (explicit && (mentionsDocumentTarget(prompt) || hasLiteralDocumentReplacement(prompt) ||
+      (mark?.kind === "pdf_highlight" && mark.scope.page !== undefined))) {
     // The visible document is the explicit target, even when a newer one lives
     // in the chat. Only an unpinned follow-up delegates latest-version lookup.
     if (preview) return { route: "edit", attachments: [preview] }

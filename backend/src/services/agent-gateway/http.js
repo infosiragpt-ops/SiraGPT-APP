@@ -14,13 +14,14 @@ const {
 function json(res, status, body) {
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'private, no-store');
   res.end(JSON.stringify(body));
 }
 
-function failHttp(res, code, extra) {
+function failHttp(res, code) {
   const c = String(code || 'internal_error');
-  const body = publicError(c, extra);
-  return json(res, httpStatusFor(c), {
+  const body = publicError(c);
+  return json(res, c === 'queue_rejected' ? 429 : c === 'idempotency_conflict' || c === 'duplicate_turn' ? 409 : httpStatusFor(c), {
     ...body,
     error: { code: c, message: c },
   });
@@ -57,9 +58,11 @@ function actorUserId(req) {
   return (req && req.user && req.user.id) ? String(req.user.id) : '';
 }
 
-function queryOf(req, name) {
-  // placeholder no-op kept for parseLastEventId import below
+function tokenOf(req, body) {
+  return req.headers?.['idempotency-key'] || body?.idempotencyKey;
+}
 
+function queryOf(req, name) {
   if (req.query && req.query[name] != null) return String(req.query[name]);
   try {
     return new URL(req.url, 'http://local').searchParams.get(name);
@@ -85,9 +88,10 @@ function createGatewayRouter(gateway) {
         const out = await gateway.handleFrame(conn, {
           type: 'req', id: body.id || 'http-connect', method: 'connect', params,
         });
-        json(res, out.ok ? 200 : 400, out);
+        if (!out.ok) return failHttp(res, out.error?.code || 'bad_request');
+        json(res, 200, out);
       } catch (err) {
-        return failHttp(res, (err && err.code) || 'bad_request', { message: err && err.message });
+        return failHttp(res, (err && err.code) || 'bad_request');
       }
     },
 
@@ -107,12 +111,13 @@ function createGatewayRouter(gateway) {
           userId,
           message,
           model: body.model,
-          idempotencyKey: body.idempotencyKey,
-        });
+          disableMemory: body.disableMemory === true,
+          idempotencyKey: tokenOf(req, body),
+        }, { replay: true });
         json(res, 202, { ok: true, ...started });
       } catch (err) {
         const code = (err && err.code) || 'bad_request';
-        return failHttp(res, code, { message: err && err.message });
+        return failHttp(res, code);
       }
     },
 
@@ -126,7 +131,7 @@ function createGatewayRouter(gateway) {
         const out = gateway.abortSession(sessionKey, body.reason || 'user_abort', userId);
         json(res, 200, { ok: true, ...out });
       } catch (err) {
-        return failHttp(res, (err && err.code) || 'bad_request', { message: err && err.message });
+        return failHttp(res, (err && err.code) || 'bad_request');
       }
     },
 
@@ -142,11 +147,11 @@ function createGatewayRouter(gateway) {
         const out = await gateway.waitForRun(runId, body.timeoutMs, userId);
         json(res, 200, { ok: true, ...out });
       } catch (err) {
-        json(res, 400, { ok: false, error: { message: err.message, code: err.code } });
+        return failHttp(res, err?.code || 'bad_request');
       }
     },
 
-    events(req, res) {
+    async events(req, res) {
       const sessionKey = queryOf(req, 'sessionKey');
       if (!sessionKey) return json(res, 400, { ok: false, error: { message: 'sessionKey es obligatorio' } });
       const userId = actorUserId(req);
@@ -174,9 +179,15 @@ function createGatewayRouter(gateway) {
         const status = isolation.code === 'user_required' ? 401 : 403;
         return json(res, status, { ok: false, error: { code: isolation.code, message: isolation.message } });
       }
+      if (gateway.ready) {
+        try { await gateway.ready(sessionKey, userId); }
+        catch { return failHttp(res, 'retry_unavailable'); }
+      }
+      if (res.destroyed || res.writableEnded) return;
       res.statusCode = 200;
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Cache-Control', 'private, no-store, no-transform');
+      res.setHeader('X-Accel-Buffering', 'no');
       res.setHeader('Connection', 'keep-alive');
       if (typeof res.flushHeaders === 'function') res.flushHeaders();
       try { require('../observability/sse-event-id').attachSseIds(res, req, { resume: true }); } catch (_) {} // 3H10 leftover SSE ids
@@ -197,7 +208,7 @@ function createGatewayRouter(gateway) {
       const unsub = gateway.subscribe(sessionKey, (frame) => {
         const eventId = frame.id || frame.seq || '';
         res.write(`${eventId !== '' ? `id: ${eventId}\n` : ''}event: ${frame.event || 'message'}\ndata: ${JSON.stringify(frame)}\n\n`);
-      });
+      }, userId);
       const keep = setInterval(() => { try { res.write(': ping\n\n'); } catch (_) { /* closed */ } }, 15000);
       if (keep.unref) keep.unref();
       const close = () => { clearInterval(keep); unsub(); };
@@ -216,7 +227,7 @@ function createGatewayRouter(gateway) {
         let persistHits = [];
         try {
           const reg = require('../skills-registry');
-          if (typeof reg.searchSkills === 'function') registryHits = reg.searchSkills(q, { clearance: 'authenticated', limit: 20 });
+          registryHits = reg.searchSkills(q, { clearance: reg.clearanceForUser(req.user), limit: 20 });
         } catch (_) { /* optional */ }
         try {
           const persist = require('../skills-persist');
@@ -235,9 +246,10 @@ function createGatewayRouter(gateway) {
       if (!userId) return failHttp(res, 'user_required');
       const name = queryOf(req, 'name') || '';
       const out = await gateway.handleFrame({ handshakeDone: true, userId }, {
-        type: 'req', id: 'http-skills-d', method: 'skills.delete', params: { name, userId },
+        type: 'req', id: 'http-skills-d', method: 'skills.delete', params: { name, userId, idempotencyKey: tokenOf(req) },
       });
-      json(res, out.ok ? 200 : 400, out.ok ? out.payload : out);
+      if (!out.ok) return failHttp(res, out.error?.code || 'bad_request');
+      json(res, 200, out.payload);
     },
 
     async skillsLoad(req, res) {
@@ -260,12 +272,13 @@ function createGatewayRouter(gateway) {
         if (String(body.body || '').length > 16000) return failHttp(res, 'payload_too_long');
         const out = await gateway.handleFrame({ handshakeDone: true, userId }, {
           type: 'req', id: 'http-skills-p', method: 'skills.persist',
-          params: { name: body.name, body: body.body, description: body.description, userId },
+          params: { name: body.name, body: body.body, description: body.description, userId, idempotencyKey: tokenOf(req, body) },
         });
         if (out && out.payload && out.payload.error) return failHttp(res, out.payload.error);
-        json(res, out.ok ? 201 : 400, out.ok ? out.payload : out);
+        if (!out.ok) return failHttp(res, out.error?.code || 'bad_request');
+        json(res, 201, out.payload);
       } catch (err) {
-        return failHttp(res, (err && err.code) || 'bad_request', { message: err && err.message });
+        return failHttp(res, (err && err.code) || 'bad_request');
       }
     },
 
@@ -289,12 +302,13 @@ function createGatewayRouter(gateway) {
         if (text.length > 4000) return failHttp(res, 'payload_too_long');
         const out = await gateway.handleFrame({ handshakeDone: true, userId }, {
           type: 'req', id: 'http-mem-p', method: 'memory.persist',
-          params: { text: body.text, chatId: body.chatId, userId },
+          params: { text: body.text, chatId: body.chatId, userId, idempotencyKey: tokenOf(req, body) },
         });
         if (out && out.payload && out.payload.error) return failHttp(res, out.payload.error);
-        json(res, out.ok ? 201 : 400, out.ok ? out.payload : out);
+        if (!out.ok) return failHttp(res, out.error?.code || 'bad_request');
+        json(res, 201, out.payload);
       } catch (err) {
-        return failHttp(res, (err && err.code) || 'bad_request', { message: err && err.message });
+        return failHttp(res, (err && err.code) || 'bad_request');
       }
     },
 
@@ -303,9 +317,10 @@ function createGatewayRouter(gateway) {
       if (!userId) return failHttp(res, 'user_required');
       const chatId = queryOf(req, 'chatId') || '';
       const out = await gateway.handleFrame({ handshakeDone: true, userId }, {
-        type: 'req', id: 'http-mem-d', method: 'memory.delete', params: { chatId, userId },
+        type: 'req', id: 'http-mem-d', method: 'memory.delete', params: { chatId, userId, idempotencyKey: tokenOf(req) },
       });
-      json(res, out.ok ? 200 : 400, out.ok ? out.payload : out);
+      if (!out.ok) return failHttp(res, out.error?.code || 'bad_request');
+      json(res, 200, out.payload);
     },
 
     async cronGet(req, res) {
@@ -323,12 +338,13 @@ function createGatewayRouter(gateway) {
         const userId = actorUserId(req);
         if (!userId) return failHttp(res, 'user_required');
         const out = await gateway.handleFrame({ handshakeDone: true, userId }, {
-          type: 'req', id: 'http-cron-c', method: 'cron.create', params: { ...body, userId },
+          type: 'req', id: 'http-cron-c', method: 'cron.create', params: { ...body, userId, idempotencyKey: tokenOf(req, body) },
         });
         if (out && out.payload && out.payload.error) return failHttp(res, out.payload.error);
-        json(res, out.ok ? 201 : 400, out.ok ? out.payload : out);
+        if (!out.ok) return failHttp(res, out.error?.code || 'bad_request');
+        json(res, 201, out.payload);
       } catch (err) {
-        return failHttp(res, (err && err.code) || 'bad_request', { message: err && err.message });
+        return failHttp(res, (err && err.code) || 'bad_request');
       }
     },
 
@@ -337,9 +353,10 @@ function createGatewayRouter(gateway) {
       if (!userId) return failHttp(res, 'user_required');
       const id = queryOf(req, 'id') || '';
       const out = await gateway.handleFrame({ handshakeDone: true, userId }, {
-        type: 'req', id: 'http-cron-d', method: 'cron.delete', params: { id, userId },
+        type: 'req', id: 'http-cron-d', method: 'cron.delete', params: { id, userId, idempotencyKey: tokenOf(req) },
       });
-      json(res, out.ok ? 200 : 400, out.ok ? out.payload : out);
+      if (!out.ok) return failHttp(res, out.error?.code || 'bad_request');
+      json(res, 200, out.payload);
     },
 
     dlq(req, res) {
@@ -377,7 +394,7 @@ function createGatewayRouter(gateway) {
         const out = dlq.ack({ userId, runId: body.runId });
         return json(res, 200, { ok: true, acked: Number(out && out.acked) || 0 });
       } catch (err) {
-        return failHttp(res, (err && err.code) || 'bad_request', { message: err && err.message });
+        return failHttp(res, (err && err.code) || 'bad_request');
       }
     },
   };

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
-import { findRecoveredAgentAssistantIndex } from '../lib/agent-task-message-recovery';
+import { abortAttachedTask, findRecoveredAgentAssistantIndex } from '../lib/agent-task-message-recovery';
 import { parseDocumentJobPointer } from '../lib/document-sandbox-client';
 import { mergeMessagesPreservingUserContent, parseAgentTaskContent } from '../lib/message-preservation';
 
@@ -185,4 +185,20 @@ test('an old long terminal failure cannot overwrite a different incoming task', 
     [{ ...assistant(), content: next }], [{ ...assistant(), content: old }],
   );
   assert.equal(merged[0].content, next);
+});
+
+test('the cancellation from an old card never aborts the foreground chat or a recovery poll', () => {
+  const first = new AbortController();
+  const last = new AbortController();
+  const ids = new Map([['a', 'first'], ['b', 'last'], ['c', 'poll']]);
+  const streams = new Map([['a', first], ['b', last]]);
+  assert.equal(abortAttachedTask('poll', ids, streams), false);
+  assert.equal(abortAttachedTask('unknown', ids, streams), false);
+  assert.equal(abortAttachedTask('first', ids, streams), true);
+  assert.equal(first.signal.aborted, true);
+  assert.equal(abortAttachedTask('first', ids, streams), false);
+  assert.equal(last.signal.aborted, false);
+  ids.set('a', 'last');
+  assert.equal(abortAttachedTask('last', ids, streams), false);
+  assert.equal(last.signal.aborted, false);
 });

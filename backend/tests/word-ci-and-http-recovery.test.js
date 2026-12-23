@@ -131,7 +131,13 @@ test('HTTP simulation: styled fictitious DOCX edit preserves styles/original, st
 });
 
 test('HTTP regression (QA Finding #1): two «alta» occurrences in the same paragraph edit only the requested occurrence, preserve run styles & original, and fail closed on ambiguity', { timeout: 120_000 }, async (t) => {
-  const h = await wordHttpApp();
+  // Verify each uploaded source without spawning five optional preview
+  // conversions. The edit, download and DOCX render checks remain real.
+  const previewInputs = [];
+  const h = await wordHttpApp({ renderUploadPreview: async file => {
+    previewInputs.push(F.digest(fs.readFileSync(file.path)));
+    return { engine: 'fixture' };
+  } });
   t.after(() => h.close());
 
   const body = [
@@ -219,4 +225,5 @@ test('HTTP regression (QA Finding #1): two «alta» occurrences in the same para
   assert.equal(lastRes.status, 503);
   assert.equal((await lastRes.json()).error, 'provider_unavailable');
   assert.equal(F.digest(fs.readFileSync(h.filesDb.files.get(negFileId).path)), originalHash);
+  assert.deepEqual(previewInputs, Array(positiveCases.length + 1).fill(originalHash));
 });

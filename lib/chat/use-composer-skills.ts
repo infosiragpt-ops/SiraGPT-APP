@@ -9,10 +9,10 @@
  * are cleared after send, like Claude's skill chips.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 
 import { apiClient, type ChatSkillSummary } from "@/lib/api"
-import { consumeTrySkill, SKILLS_CHANGED_EVENT, TRY_SKILL_EVENT } from "@/lib/chat/skills-events"
+import { clearTrySkill, consumeTrySkill, trialSkill, SKILLS_CHANGED_EVENT, TRY_SKILL_EVENT } from "@/lib/chat/skills-events"
 
 export const MAX_COMPOSER_SKILLS = 3
 
@@ -53,43 +53,55 @@ export function filterSkills(catalog: ChatSkillSummary[], query: string): ChatSk
   return catalog.filter((s) => `${s.name} ${s.title} ${s.description}`.toLowerCase().includes(q))
 }
 
-export function useComposerSkills(): ComposerSkills {
+export function useComposerSkills(ownerId: string | undefined | null, chatId: string | null) {
+  // Object identity distinguishes A → B → A from one uninterrupted session.
+  const owner = useMemo(() => ({ id: ownerId }), [ownerId])
+  const scope = useMemo(() => ({ owner, chatId }), [owner, chatId])
+  const current = useRef<typeof scope | null>(null)
+  const previous = useRef<typeof scope | null>(null)
+  const promotion = useRef<{ source: typeof scope; id: string } | null>(null)
+  const pending = useRef<unknown>(null)
   const [catalog, setCatalog] = useState<ChatSkillSummary[]>(BUILTIN_COMPOSER_SKILLS)
   const [status, setStatus] = useState<ComposerSkillsStatus>("idle")
   const [selected, setSelected] = useState<ChatSkillSummary[]>([])
-  const inFlight = useRef(false)
+  const inFlight = useRef<{ owner: typeof owner } | null>(null)
 
   const load = useCallback(() => {
-    if (inFlight.current) return
-    inFlight.current = true
+    if (!owner.id || current.current?.owner !== owner || inFlight.current) return
+    const request = { owner }
+    inFlight.current = request
     setStatus("loading")
     apiClient
       .listChatSkills()
       .then((res) => {
+        if (request !== inFlight.current || current.current?.owner !== owner) return
         // The server already drops switched-off skills: an empty list means
         // «no active skills», so it replaces the built-in placeholder.
         const list = Array.isArray(res?.skills) ? res.skills.filter((s) => s && typeof s.name === "string") : []
         setCatalog(list)
         setStatus("ready")
       })
-      .catch(() => setStatus("error"))
-      .finally(() => {
-        inFlight.current = false
+      .catch(() => {
+        if (request === inFlight.current && current.current?.owner === owner) setStatus("error")
       })
-  }, [])
+      .finally(() => {
+        if (request === inFlight.current) inFlight.current = null
+      })
+  }, [owner])
 
   const ensureLoaded = useCallback(() => {
     if (status === "idle") load()
   }, [load, status])
 
   const toggle = useCallback((skill: ChatSkillSummary) => {
-    setSelected((current) => toggleSkillSelection(current, skill))
-  }, [])
+    if (current.current === scope) setSelected(items => toggleSkillSelection(items, { ...skill }))
+  }, [scope])
 
   // Pick a skill without toggling it off when it is already chosen («Probar», «/»).
   const select = useCallback((skill: ChatSkillSummary) => {
-    setSelected((current) => (current.some((s) => s.name === skill.name) ? current : toggleSkillSelection(current, skill)))
-  }, [])
+    if (current.current === scope) setSelected(items =>
+      items.some(s => s.name === skill.name) ? items : toggleSkillSelection(items, { ...skill }))
+  }, [scope])
 
   // Ajustes → Skills changed something: refresh the catalog the next time
   // (or right now, when it was already loaded) so «+ → Skills» and «/» match.
@@ -98,36 +110,86 @@ export function useComposerSkills(): ComposerSkills {
   useEffect(() => {
     const onChanged = () => {
       if (statusRef.current === "idle") return
-      inFlight.current = false
+      if (current.current?.owner !== owner) return
+      inFlight.current = null
       load()
     }
     window.addEventListener(SKILLS_CHANGED_EVENT, onChanged)
     return () => window.removeEventListener(SKILLS_CHANGED_EVENT, onChanged)
-  }, [load])
+  }, [load, owner])
 
-  // «Probar» from Descubrir: a pending handoff on mount, or a live one.
-  useEffect(() => {
-    const pending = consumeTrySkill()
-    if (pending) select(pending)
-    const onTry = (event: Event) => {
-      const skill = (event as CustomEvent<ChatSkillSummary>).detail
-      consumeTrySkill()
-      if (skill?.name) select(skill)
+  // Never apply «Probar» to the source chat. An already mounted composer
+  // must witness the handoff. Storage covers a remount in the same tab.
+  useLayoutEffect(() => {
+    const prior = previous.current
+    previous.current = current.current = scope
+    if (prior && prior.owner !== owner) {
+      inFlight.current = null
+      setCatalog(BUILTIN_COMPOSER_SKILLS)
+      setStatus("idle")
+    }
+    const move = promotion.current
+    promotion.current = null
+    if (prior && prior !== scope && !(move?.source === prior && prior.owner === owner && move.id === chatId)) {
+      setSelected([])
+    }
+    const brief = pending.current
+    pending.current = null
+    if (owner.id && !chatId && (brief || !prior)) {
+      const stored = consumeTrySkill(owner.id)
+      const skill = brief ? trialSkill(brief, owner.id) : stored
+      if (skill) select(skill)
+    } else {
+      clearTrySkill()
+    }
+    function onTry(event: Event) {
+      const detail: unknown = (event as CustomEvent).detail
+      const skill = trialSkill(detail, owner.id)
+      if (skill && chatId) {
+        pending.current = detail
+        return
+      }
+      clearTrySkill()
+      if (skill) select(skill)
     }
     window.addEventListener(TRY_SKILL_EVENT, onTry)
-    return () => window.removeEventListener(TRY_SKILL_EVENT, onTry)
-  }, [select])
+    return () => {
+      current.current = null
+      window.removeEventListener(TRY_SKILL_EVENT, onTry)
+    }
+  }, [scope, owner, chatId, select])
 
   const remove = useCallback((name: string) => {
-    setSelected((current) => current.filter((s) => s.name !== name))
-  }, [])
+    if (current.current === scope) setSelected(items => items.filter(s => s.name !== name))
+  }, [scope])
 
-  const clear = useCallback(() => setSelected([]), [])
+  const clear = useCallback(() => {
+    if (current.current === scope) setSelected([])
+  }, [scope])
+
+  // A file preflight can outlive this selection. Each pick has its own
+  // identity, so removing and re-adding the same skill is a fresh choice.
+  const consume = useCallback(() => {
+    if (current.current !== scope || !selected.length) return
+    setSelected(items => items.filter(item => !selected.includes(item)))
+  }, [scope, selected])
+
+  // The acknowledgement callback belongs to the original home composer.
+  // Only its named temporary chat can pass a follow-up to the real chat.
+  const bind = useCallback((id: string, temporary: string | null = null) => {
+    const from = current.current
+    if (!owner.id || !from || from.owner !== owner || !id || id.startsWith("temp-chat-")) return
+    if (temporary === null ? from !== scope || !!from.chatId
+      : !temporary.startsWith("temp-chat-") || from.chatId !== temporary) return
+    promotion.current = { source: from, id }
+  }, [scope, owner])
 
   const selectedNames = useMemo(() => selected.map((s) => s.name), [selected])
   const isSelected = useCallback((name: string) => selectedNames.includes(name), [selectedNames])
 
   return {
+    bind,
+    consume,
     catalog,
     status,
     selected,

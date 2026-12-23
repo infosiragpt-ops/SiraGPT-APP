@@ -13,6 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const taskStorePrismaSync = require('./task-store-prisma-sync');
+const { createTaskIndex, project: projectTaskIndex } = require('./task-index');
 const agentMetrics = require('./metrics');
 const { statusForAgentStopReason } = require('./react-run-outcome');
 const {
@@ -65,8 +66,13 @@ function sanitizeTaskRecord(record = {}) {
       ? String(record.userClearance).toLowerCase()
       : 'authenticated',
     chatId: record.chatId || null,
+    disableMemory: record.disableMemory === true,
+    userMessageId: record.userMessageId || null,
     assistantMessageId: record.assistantMessageId || null,
     jobId: record.jobId || null,
+    // Persisted before enqueue. A lost acknowledgement must never turn an
+    // old terminal snapshot back into an offer to run another attempt.
+    retryPending: record.retryPending === true,
     queueName: record.queueName || record.queue || null,
     traceId: record.traceId || null,
     documentPolicy: record.documentPolicy || null,
@@ -122,29 +128,84 @@ function sanitizeTaskRecord(record = {}) {
   };
 }
 
-function atomicWriteJson(filePath, payload) {
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  const fd = fs.openSync(tmp, 'w');
-  try {
-    fs.writeSync(fd, JSON.stringify(payload, null, 2));
-    try { fs.fsyncSync(fd); } catch { /* fsync best-effort on platforms that disallow it */ }
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(tmp, filePath);
+const SNAPSHOT_CHANGED = new Error('task-store: snapshot changed during write');
+const REVISION_OPTIONS = { bigint: true, throwIfNoEntry: false };
+
+function sameRevision(left, right) {
+  return left && right && left.dev === right.dev && left.ino === right.ino
+    && left.ctimeNs === right.ctimeNs && left.size === right.size;
 }
 
-function writeTaskSnapshot(record) {
+function atomicWriteJson(filePath, payload, { ifAbsent = false, revision, temporary: tmp }) {
+  // Write compact JSON. Short writes report bytes, which can split a UTF-8
+  // code point, so retry from the byte offset in the same encoded buffer.
+  const bytes = Buffer.from(JSON.stringify(payload));
+  const fd = fs.openSync(tmp, 'wx');
+  try {
+    try {
+      let offset = 0;
+      while (offset < bytes.length) {
+        const remaining = bytes.length - offset;
+        const written = fs.writeSync(fd, bytes, offset, remaining);
+        if (!Number.isSafeInteger(written) || written <= 0 || written > remaining) {
+          throw Object.assign(new Error('task-store: incomplete JSON write'), { code: 'EIO' });
+        }
+        offset += written;
+      }
+      try { fs.fsyncSync(fd); } catch (err) {
+        // Some filesystems do not support fsync. A real I/O or disk-space
+        // failure must never publish a potentially incomplete replacement.
+        if (!['EINVAL', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(err?.code)) throw err;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (ifAbsent) {
+      // Publish only a complete, flushed file and never replace a worker's
+      // snapshot. A read followed by rename would still race another process.
+      try { fs.linkSync(tmp, filePath); } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+        return false;
+      } finally {
+        try { fs.unlinkSync(tmp); } catch { /* never remove the destination */ }
+      }
+    } else {
+      if (revision) {
+        // Catch replacements while preparing/flushing the bytes. This is not
+        // a filesystem CAS: another process may still race the final rename.
+        const latest = fs.statSync(filePath, REVISION_OPTIONS);
+        if (!sameRevision(latest, revision)) throw SNAPSHOT_CHANGED;
+      }
+      fs.renameSync(tmp, filePath);
+    }
+    return true;
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* Preserve the original failure. */ }
+    throw err;
+  }
+}
+
+function persistSnapshot(snapshot, options) {
+  let committed = false;
+  try {
+    indexSnapshot(snapshot, temporary => {
+      committed = atomicWriteJson(snapshotPathFor(snapshot.taskId), snapshot, { ...options, temporary });
+      return committed;
+    });
+  } catch (err) {
+    if (!committed) throw err;
+    // The snapshot was already durably published. Never replay its mutation.
+    console.warn('[task-store] index update failed for', snapshot.taskId, '-', err?.message || err);
+  }
+  return committed;
+}
+
+function writeTaskSnapshot(record, { ifAbsent = false, revision } = {}) {
   const snapshot = sanitizeTaskRecord(record);
   if (!snapshot.taskId) throw new Error('task-store: taskId is required');
   if (!snapshot.userId) throw new Error('task-store: userId is required');
   snapshot.updatedAt = snapshot.updatedAt || nowIso();
-  atomicWriteJson(snapshotPathFor(snapshot.taskId), snapshot);
-  try { updateIndexForSnapshot(snapshot); } catch (err) {
-    // Snapshot is durable; a failed index update silently drops the task from
-    // every index-backed listing/jobId lookup until a rebuild — surface it.
-    console.warn('[task-store] index update failed for', snapshot.taskId, '-', err?.message || err);
-  }
+  if (!persistSnapshot(snapshot, { ifAbsent, revision })) return null;
   taskStorePrismaSync.schedulePrismaSync(snapshot);
   return snapshot;
 }
@@ -165,9 +226,39 @@ function getTaskSnapshotForUser(taskId, userId) {
   return snapshot;
 }
 
-function updateTaskSnapshot(taskId, userId, patch = {}) {
+// One fresh parse per synchronous mutation. If a replica replaced the file
+// while we worked, discard the temporary bytes and recompute from disk.
+// No cache, no waiting, no replay of an already published mutation.
+function mutateCurrentSnapshot(taskId, userId, mutate) {
+  const file = snapshotPathFor(taskId);
+  let jobId;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const revision = fs.statSync(file, REVISION_OPTIONS);
+    if (!revision) return attempt ? null : mutate(null);
+    const current = getTaskSnapshotForUser(taskId, userId);
+    if (!current || current.taskId !== String(taskId)) return null;
+    if (attempt && current.jobId !== jobId) return null;
+    jobId = current.jobId;
+    try {
+      return mutate(current, revision, attempt > 0);
+    } catch (error) {
+      if (error !== SNAPSHOT_CHANGED) throw error;
+    }
+  }
+  throw Object.assign(new Error('task-store: snapshot kept changing'), { code: 'EAGAIN' });
+}
+
+function updateTaskSnapshot(taskId, userId, patch = {}, { ifCurrent } = {}) {
   const existing = getTaskSnapshotForUser(taskId, userId);
   if (!existing) return null;
+  // Compare inside the synchronous read/modify/write, before touching the
+  // reservation. A worker can advance while a route checks chat ownership.
+  // This is a local guard; independent producers use the same queue job id.
+  if (ifCurrent && JSON.stringify(existing) !== JSON.stringify(ifCurrent)) return null;
+  return commitTaskPatch(taskId, existing, patch);
+}
+
+function commitTaskPatch(taskId, existing, patch, revision) {
   const next = sanitizeTaskRecord({
     ...existing,
     ...patch,
@@ -175,12 +266,7 @@ function updateTaskSnapshot(taskId, userId, patch = {}) {
     events: patch.events || existing.events,
     checkpoints: patch.checkpoints || existing.checkpoints,
   });
-  atomicWriteJson(snapshotPathFor(taskId), next);
-  try { updateIndexForSnapshot(next); } catch (err) {
-    // A failed index update here leaves a stale index status (e.g. a task that
-    // just went terminal still shows as running) — surface it.
-    console.warn('[task-store] index update failed for', next.taskId, '-', err?.message || err);
-  }
+  persistSnapshot(next, { revision });
   return next;
 }
 
@@ -212,10 +298,156 @@ function saveRunnerCheckpoint(taskId, userId, checkpoint) {
   return updateTaskSnapshot(taskId, userId, { runnerCheckpoint: checkpoint });
 }
 
+function checkRunningTask(task, current) {
+  if (!current || current.taskId !== task.taskId || current.userId !== String(task.userId)
+      || current.chatId !== (task.chatId || null) || current.jobId !== task.jobId || current.retryPending) return 'stale';
+  if (current.cancelRequestedAt || current.cancelledAt || current.status === 'cancelled') return 'cancelled';
+  return current.status === 'running' && !current.streamState?.done ? null : 'stale';
+}
+
+// A synchronous receipt check for the gap between a database read and
+// the first insert. No Redis or database call inside the transaction. A
+// replacement or in-place change invalidates the previous check.
+function watchRunningTask(task) {
+  const file = snapshotPathFor(task.taskId);
+  let previous;
+  return () => {
+    const revision = fs.statSync(file, REVISION_OPTIONS);
+    if (!revision) return 'stale';
+    if (previous && revision.dev === previous.dev && revision.ino === previous.ino
+        && revision.ctimeNs === previous.ctimeNs && revision.size === previous.size) return null;
+    const blocked = checkRunningTask(task, readTaskSnapshot(task.taskId));
+    previous = blocked ? null : revision;
+    return blocked;
+  };
+}
+
 function appendTaskEvent(snapshotLike, event, streamState, options = {}) {
   if (!snapshotLike?.taskId || !snapshotLike?.userId || !event) return null;
+  if (options.ifRunning) {
+    return mutateCurrentSnapshot(snapshotLike.taskId, snapshotLike.userId, (current, revision) =>
+      checkRunningTask(snapshotLike, current) ? null :
+        persistTaskEvent(current, snapshotLike, event, streamState, options, revision));
+  }
   const existing = getTaskSnapshotForUser(snapshotLike.taskId, snapshotLike.userId)
     || sanitizeTaskRecord(snapshotLike);
+  return persistTaskEvent(existing, snapshotLike, event, streamState, options);
+}
+
+function persistTaskEvent(existing, snapshotLike, event, streamState, options, revision) {
+  const next = applyTaskEvent(existing, snapshotLike, event, streamState, options);
+  if (next === existing) return existing;
+  const written = persistTerminalMetricObservation({
+    current: existing,
+    observedStatus: next.status,
+    persist: (markerPatch) => writeTaskSnapshot({ ...next, ...markerPatch }, { revision }),
+  });
+  taskStorePrismaSync.schedulePrismaSync(written, next.events.at(-1));
+  return written;
+}
+
+// Only contiguous, already reduced pairs with no intermediate side effects.
+// Starts, retries, terminal transitions and standalone events keep their
+// individual persistence boundary and terminal notification path.
+function appendTaskEvents(task, entries, options = {}) {
+  const stale = { snapshot: null, events: [], reason: 'stale' };
+  if (!task?.taskId || !task.userId || task.status !== 'running') return stale;
+  const first = entries?.[0]?.event;
+  const second = entries?.[1]?.event;
+  const valid = (first?.type === 'queue_status' && first.status === 'running' && second?.type === 'document_policy')
+    || (first?.type === 'step_done' && ['step_start', 'checkpoint'].includes(second?.type));
+  if (!Array.isArray(entries) || entries.length !== 2 || !valid
+      || entries.some(entry => !entry.streamState || entry.streamState.done)) {
+    throw new Error('task-store: expected an active event pair');
+  }
+  return mutateCurrentSnapshot(task.taskId, task.userId, (existing, revision) => {
+    if (!existing || String(existing.jobId || '') !== String(task.jobId || '')
+        || entries.some(({ event }) => (event.jobId && String(event.jobId) !== String(existing.jobId || ''))
+          || (event.taskId && String(event.taskId) !== existing.taskId))
+        || (task.chatId && String(task.chatId) !== String(existing.chatId || ''))
+        || existing.retryPending) return stale;
+    if (existing.cancelRequestedAt || existing.status === 'cancelled') {
+      return { snapshot: existing, events: [], reason: 'cancelled' };
+    }
+    if (!['queued', 'running'].includes(existing.status) || existing.streamState?.done) return stale;
+    let next = existing;
+    const events = [];
+    for (const { event, streamState } of entries) {
+      next = sanitizeTaskRecord(applyTaskEvent(next, task, event, streamState, options));
+      // Keep both stamped events even when the replay window is only one.
+      events.push(next.events.at(-1));
+    }
+    const snapshot = writeTaskSnapshot(next, { revision });
+    for (const event of events) taskStorePrismaSync.schedulePrismaSync(snapshot, event);
+    return { snapshot, events };
+  }) || stale;
+}
+
+// Build the producer's initial event log in memory. After publishing, only
+// the worker may advance it. A late queue/policy event must never rewind a
+// running or terminal task while the producer is awaiting its SQL mirror.
+function createQueuedSnapshot(record, entries = [], options = {}) {
+  let next = sanitizeTaskRecord(record);
+  if (next.status !== 'queued' || !next.jobId) throw Error('invalid_queue_snapshot');
+  for (const { event, streamState } of entries) {
+    next = applyTaskEvent(next, next, event, streamState, options);
+    if (next.status !== 'queued') throw Error('invalid_queue_event');
+  }
+  return writeTaskSnapshot(next, { ifAbsent: true });
+}
+
+// Publish a worker only after checking the exact receipt we're replacing.
+// There may be no file yet (the worker won the enqueue race). Never replace
+// a producer's competing first write, or append diagnostics to a stale job.
+function startWorkerTask({ taskId, userId, jobId }, admission, build, options = {}) {
+  const commit = (existing, revision) => {
+    const skip = admission.check(existing);
+    if (skip) return { skip };
+    const record = build(existing);
+    const replacement = existing && existing.jobId !== jobId;
+    if (!existing && admission.confirm) {
+      record.runnerCheckpoint = admission.resumeCheckpoint || null;
+      record.userClearance = admission.clearance;
+    }
+    if (existing && !replacement) {
+      record.runnerCheckpoint = existing.runnerCheckpoint;
+      record.artifacts = existing.artifacts;
+      record.streamState = existing.streamState || record.streamState;
+    }
+    const events = [];
+    let next = record;
+    if (replacement) {
+      record.runnerCheckpoint = admission.resumeCheckpoint || null;
+      record.userClearance = admission.clearance;
+      // The admitted retry beat its producer's ACK. Publish the boundary
+      // and the new job together, preserving the prior replay log.
+      const event = { type: 'repair_attempt', status: 'queued', message: 'Nuevo intento en cola.',
+        ...(admission.bootResume ? { bootResume: true } : {}) };
+      const queued = applyTaskEvent(existing, { ...record, status: 'queued' }, event, record.streamState, options);
+      events.push(queued.events.at(-1));
+      next = { ...record, events: queued.events, lastEventSeq: queued.lastEventSeq, checkpoints: queued.checkpoints };
+    }
+    if (admission.attribution) {
+      next = applyTaskEvent(next, next, admission.attribution, next.streamState, options);
+      events.push(next.events.at(-1));
+    }
+    const written = writeTaskSnapshot(next, { revision, ifAbsent: !existing });
+    if (!written) return null;
+    for (const event of events) taskStorePrismaSync.schedulePrismaSync(written, event);
+    record.events = written.events;
+    record.checkpoints = written.checkpoints;
+    record.lastEventSeq = written.lastEventSeq;
+    return { record };
+  };
+  // The producer can also win the retry ACK race by replacing the prior
+  // job id. Re-read only the expected job and recheck Stop in either case.
+  return mutateCurrentSnapshot(taskId, userId, commit)
+    || mutateCurrentSnapshot(taskId, userId, (current, revision) =>
+      current?.jobId === jobId ? commit(current, revision) : null)
+    || { skip: { taskId, skipped: true } };
+}
+
+function applyTaskEvent(existing, snapshotLike, event, streamState, options) {
   const lastSeq = Number.isFinite(Number(existing.lastEventSeq))
     ? Number(existing.lastEventSeq)
     : Math.max(0, ...(existing.events || []).map((evt) => Number(evt.seq) || 0));
@@ -245,7 +477,7 @@ function appendTaskEvent(snapshotLike, event, streamState, options = {}) {
     ? existing.status
     : snapshotLike.status || existing.status);
   const nextState = explicitRetry
-    ? { ...(streamState || existing.streamState), done: false, error: undefined, stoppedReason: undefined }
+    ? { ...(streamState || existing.streamState), done: false, error: undefined, errorCode: undefined, stoppedReason: undefined }
     : streamState || existing.streamState;
   const events = trimEvents([...(existing.events || []), stamped], options.eventLimit || DEFAULT_EVENT_LIMIT);
   const checkpoints = [...(existing.checkpoints || [])];
@@ -265,9 +497,15 @@ function appendTaskEvent(snapshotLike, event, streamState, options = {}) {
     ...(explicitRetry ? {
       jobId: String(snapshotLike.jobId),
       queueName: snapshotLike.queueName || existing.queueName,
+      retryPending: false,
+      failedAt: null,
+      completedAt: null,
+      stats: null,
       cancelledAt: null,
       cancelRequestedAt: null,
     } : {}),
+    disableMemory: snapshotLike.disableMemory === true || existing.disableMemory === true,
+    userMessageId: snapshotLike.userMessageId || existing.userMessageId || null,
     assistantMessageId: snapshotLike.assistantMessageId || existing.assistantMessageId || null,
     streamState: nextState,
     events,
@@ -295,13 +533,7 @@ function appendTaskEvent(snapshotLike, event, streamState, options = {}) {
     else current.push(stamped.artifact);
     next.artifacts = current;
   }
-  const written = persistTerminalMetricObservation({
-    current: existing,
-    observedStatus: status,
-    persist: (markerPatch) => writeTaskSnapshot({ ...next, ...markerPatch }),
-  });
-  taskStorePrismaSync.schedulePrismaSync(written, stamped);
-  return written;
+  return next;
 }
 
 function shouldCheckpoint(event) {
@@ -468,9 +700,18 @@ function persistTerminalMetricObservation({
   return written;
 }
 
-function markTaskStatus(taskLike, status, patch = {}) {
+function markTaskStatus(taskLike, status, patch = {}, { ifRunning = false } = {}) {
   if (!taskLike?.taskId || !taskLike?.userId) return null;
-  const existing = getTaskSnapshotForUser(taskLike.taskId, taskLike.userId);
+  return mutateCurrentSnapshot(taskLike.taskId, taskLike.userId, (existing, revision, changed) => {
+    if (ifRunning && checkRunningTask(taskLike, existing)) return null;
+    if (existing?.jobId && taskLike.jobId && String(existing.jobId) !== String(taskLike.jobId)) return null;
+    if (changed && ((existing.cancelRequestedAt && status !== 'cancelled')
+        || (TERMINAL_STATUSES.has(existing.status) && status !== existing.status))) return existing;
+    return markCurrentStatus(taskLike, status, patch, existing, revision);
+  });
+}
+
+function markCurrentStatus(taskLike, status, patch, existing, revision) {
   // Defend against legacy producers treating every closed stream as success.
   // Explicit queued/running transitions remain available for a user retry.
   if (status === 'completed' && ['failed', 'error', 'cancelled'].includes(existing?.status) && existing.streamState?.done) {
@@ -498,8 +739,8 @@ function markTaskStatus(taskLike, status, patch = {}) {
     observedStatus: status,
     persist: (markerPatch) => {
       const nextPatch = { ...statusPatch, ...markerPatch };
-      if (!existing) return writeTaskSnapshot({ ...taskLike, ...nextPatch });
-      return updateTaskSnapshot(taskLike.taskId, taskLike.userId, nextPatch);
+      if (!existing) return writeTaskSnapshot({ ...taskLike, ...nextPatch }, { ifAbsent: true });
+      return commitTaskPatch(taskLike.taskId, existing, nextPatch, revision);
     },
   });
 
@@ -535,62 +776,36 @@ function indexPath() {
   return path.join(ensureDir(), INDEX_FILE);
 }
 
-function readIndex() {
-  try {
-    const p = indexPath();
-    if (!fs.existsSync(p)) return {};
-    return JSON.parse(fs.readFileSync(p, 'utf8'));
-  } catch {
-    return {};
-  }
+const { readIndex, inspectIndex, indexSnapshot, removeFromIndex, removeDeleted, maintainIndex } = createTaskIndex({
+  indexPath, snapshotPathFor, safeTaskId, atomicWriteJson,
+});
+
+function updateIndexForSnapshot(snapshot) {
+  if (!snapshot?.taskId || !snapshot.userId) return;
+  indexSnapshot(snapshot.createdAt || snapshot.updatedAt ? snapshot : { ...snapshot, updatedAt: nowIso() });
 }
 
 function writeIndex(index) {
-  atomicWriteJson(indexPath(), index);
-}
-
-function updateIndexForSnapshot(snapshot) {
-  if (!snapshot?.taskId || !snapshot?.userId) return;
-  const index = readIndex();
-  index[snapshot.taskId] = {
-    userId: snapshot.userId,
-    status: snapshot.status || 'running',
-    chatId: snapshot.chatId || null,
-    jobId: snapshot.jobId || null,
-    createdAt: snapshot.createdAt || snapshot.updatedAt || new Date().toISOString(),
-    updatedAt: snapshot.updatedAt || snapshot.createdAt || new Date().toISOString(),
-  };
-  writeIndex(index);
-}
-
-function removeFromIndex(taskId) {
-  const index = readIndex();
-  delete index[taskId];
-  writeIndex(index);
+  maintainIndex(() => ({ ...index }));
 }
 
 function rebuildIndex() {
+  return maintainIndex(scanIndex);
+}
+
+function scanIndex() {
   const dir = ensureDir();
   const index = {};
   for (const entry of fs.readdirSync(dir)) {
     if (!entry.endsWith('.json') || entry === INDEX_FILE) continue;
     try {
       const snapshot = JSON.parse(fs.readFileSync(path.join(dir, entry), 'utf8'));
-      if (snapshot.taskId && snapshot.userId) {
-        index[snapshot.taskId] = {
-          userId: snapshot.userId,
-          status: snapshot.status || 'running',
-          chatId: snapshot.chatId || null,
-          jobId: snapshot.jobId || null,
-          createdAt: snapshot.createdAt || snapshot.updatedAt || '',
-          updatedAt: snapshot.updatedAt || snapshot.createdAt || '',
-        };
-      }
-    } catch {
-      // skip corrupt
+      if (!snapshot?.userId || snapshot.taskId + '.json' !== entry) throw new SyntaxError('Invalid task snapshot');
+      projectTaskIndex(index, snapshot);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err; // no partial replacement on an incomplete scan
     }
   }
-  writeIndex(index);
   return index;
 }
 
@@ -602,7 +817,7 @@ function listTaskSnapshotsForUser(userId, { limit = 50, useIndex = true } = {}) 
 
   if (useIndex) {
     // Fast path: read the index, then load only matching snapshots
-    const index = readIndex();
+    const index = readIndex(userId);
     const matching = Object.entries(index)
       .filter(([, meta]) => String(meta.userId) === String(userId || ''))
       .sort((a, b) => Date.parse(b[1].updatedAt || 0) - Date.parse(a[1].updatedAt || 0))
@@ -650,8 +865,30 @@ function deleteTaskSnapshot(taskId, userId, { force = false } = {}) {
   } catch (err) {
     if (err.code !== 'ENOENT') return { ok: false, reason: 'unlink_failed' };
   }
-  try { removeFromIndex(taskId); } catch { /* index is best-effort */ }
+  try { removeDeleted(taskId, userId); } catch { /* index is best-effort */ }
   return { ok: true };
+}
+
+// The staging directory is private to this cleanup. A live writer can
+// invalidate it before publishing a new attempt. Never unlink the public
+// name after a check that could have gone stale in another process.
+function retireSnapshot({ taskId, userId, full, revision }) {
+  let retired = false;
+  try {
+    removeDeleted(taskId, userId, temporary => {
+      if (!sameRevision(fs.statSync(full, REVISION_OPTIONS), revision)) return false;
+      fs.renameSync(full, temporary);
+      try { fs.unlinkSync(temporary); } catch (error) {
+        // Restore only if the original name is still free.
+        fs.linkSync(temporary, full);
+        try { fs.unlinkSync(temporary); } catch { /* retry orphan cleanup later */ }
+        throw error;
+      }
+      retired = true;
+      return true;
+    });
+  } catch { /* skipped, replaced, or the index needs repair */ }
+  return retired;
 }
 
 function pruneTaskSnapshots({
@@ -661,52 +898,45 @@ function pruneTaskSnapshots({
   const dir = ensureDir();
   const cutoff = Date.now() - retentionMs;
   let deleted = 0;
-  let deletedCorrupt = 0;
   let deletedOverflow = 0;
   const survivors = [];
+  const terminal = new Set(['completed', 'error', 'failed', 'cancelled']);
 
   for (const entry of fs.readdirSync(dir)) {
     if (!entry.endsWith('.json') || entry === INDEX_FILE) continue;
     const full = path.join(dir, entry);
     try {
+      const revision = fs.statSync(full, REVISION_OPTIONS);
+      if (!revision) continue;
       const snapshot = JSON.parse(fs.readFileSync(full, 'utf8'));
-      const updated = Date.parse(snapshot.updatedAt || snapshot.createdAt || 0);
-      const running = snapshot.status === 'running' || snapshot.status === 'queued';
-      if (!running && Number.isFinite(updated) && updated < cutoff) {
-        fs.unlinkSync(full);
-        removeFromIndex(snapshot.taskId);
-        deleted++;
-        continue;
+      const updatedAt = Date.parse(snapshot?.updatedAt || snapshot?.createdAt || '');
+      if (!snapshot?.userId || !snapshot.taskId || snapshot.taskId + '.json' !== entry ||
+          safeTaskId(snapshot.taskId) !== snapshot.taskId || !Number.isFinite(updatedAt)) continue;
+      const running = !terminal.has(snapshot.status) || snapshot.retryPending === true;
+      const row = { full, revision, taskId: snapshot.taskId, userId: snapshot.userId, updatedAt, running };
+      if (!running && updatedAt < cutoff) {
+        if (retireSnapshot(row)) deleted++;
+      } else {
+        survivors.push(row);
       }
-      survivors.push({ full, taskId: snapshot.taskId, updatedAt: Number.isFinite(updated) ? updated : 0, running });
-    } catch {
-      try { fs.unlinkSync(full); } catch { /* ignore */ }
-      deleted++;
-      deletedCorrupt++;
-    }
+    } catch { /* unreadable or incomplete is not evidence of completion */ }
   }
 
-  // Size-cap: if too many snapshots remain, drop the oldest non-running
-  // ones. Running/queued tasks are preserved even past the cap so live
-  // work isn't destroyed; the cap is best-effort.
+  // The cap is best-effort. Only confirmed terminal tasks may be removed.
   if (Number.isFinite(maxFiles) && survivors.length > maxFiles) {
-    const overflow = survivors
-      .filter((row) => !row.running)
-      .sort((a, b) => a.updatedAt - b.updatedAt);
-    let toRemove = survivors.length - maxFiles;
+    const overflow = survivors.filter(row => !row.running).sort((a, b) => a.updatedAt - b.updatedAt);
     for (const row of overflow) {
-      if (toRemove <= 0) break;
-      try {
-        fs.unlinkSync(row.full);
-        removeFromIndex(row.taskId);
+      if (survivors.length - deletedOverflow <= maxFiles) break;
+      if (retireSnapshot(row)) {
         deleted++;
         deletedOverflow++;
-        toRemove--;
-      } catch { /* ignore */ }
+      }
     }
   }
 
-  return { deleted, deletedCorrupt, deletedOverflow };
+  try { require('./task-launch').prune(dir); } catch { /* retry on the next regular sweep */ }
+  // Keep the historical counter but never infer a safe deletion from a parse failure.
+  return { deleted, deletedCorrupt: 0, deletedOverflow };
 }
 
 function getTaskStoreStats({ useIndex = true } = {}) {
@@ -772,22 +1002,31 @@ function getTaskStoreStats({ useIndex = true } = {}) {
   return stats;
 }
 
-function listActiveTasksForChat(chatId, userId, { limit = 10 } = {}) {
-  if (!chatId) return [];
-  const index = readIndex();
-  const active = new Set(['running', 'queued', 'planning', 'executing', 'verifying', 'shipping']);
-  const matches = Object.entries(index)
-    .filter(([, meta]) => String(meta.chatId || '') === String(chatId))
-    .filter(([, meta]) => !userId || String(meta.userId) === String(userId))
-    .filter(([, meta]) => active.has(String(meta.status || '')))
-    .sort((a, b) => Date.parse(b[1].updatedAt || 0) - Date.parse(a[1].updatedAt || 0))
-    .slice(0, limit);
-  const rows = [];
-  for (const [taskId] of matches) {
-    const snapshot = readTaskSnapshot(taskId);
-    if (snapshot) rows.push(snapshot);
+const ACTIVE_CHAT_TASKS = new Set(['running', 'queued', 'planning', 'executing', 'verifying', 'shipping']);
+
+// The index and snapshots are separate atomic writes. A lookup can race
+// an update or follow an outdated entry. Only the selected snapshot can
+// attest to the current scope, identity and phase.
+function readIndexedSnapshot(taskId) {
+  try {
+    const row = JSON.parse(fs.readFileSync(snapshotPathFor(taskId), 'utf8'));
+    if (!row || typeof row !== 'object' || Array.isArray(row)) throw new SyntaxError('Invalid task snapshot');
+    return row;
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err; // a read failure cannot confirm that the chat is idle
   }
-  return rows;
+}
+
+function readIndexedChatTask(taskId, chatId, userId) {
+  if (!userId || !chatId || !taskId || safeTaskId(taskId) !== taskId || taskId === '_index') return null;
+  const task = readIndexedSnapshot(taskId);
+  return task?.taskId === taskId && task.userId === userId && task.chatId === chatId ? task : null;
+}
+
+function listActiveTasksForChat(chatId, userId, { limit = 10 } = {}) {
+  if (!chatId || !userId || limit <= 0) return [];
+  return listActiveTasksForChats([chatId], userId, { limitPerChat: limit }).get(chatId) || [];
 }
 
 /**
@@ -800,26 +1039,29 @@ function listActiveTasksForChat(chatId, userId, { limit = 10 } = {}) {
 function listActiveTasksForChats(chatIds, userId, { limitPerChat = 1 } = {}) {
   const wanted = new Set((Array.isArray(chatIds) ? chatIds : []).map((id) => String(id || '')).filter(Boolean));
   const byChat = new Map();
-  if (!wanted.size) return byChat;
-  const index = readIndex();
-  const active = new Set(['running', 'queued', 'planning', 'executing', 'verifying', 'shipping']);
+  if (!userId || !wanted.size) return byChat;
+  const index = readIndex(userId);
   const grouped = new Map();
   for (const [taskId, meta] of Object.entries(index)) {
     const chatId = String((meta && meta.chatId) || '');
     if (!wanted.has(chatId)) continue;
-    if (userId && String(meta.userId) !== String(userId)) continue;
-    if (!active.has(String(meta.status || ''))) continue;
+    if (meta.userId !== userId) continue;
+    if (!ACTIVE_CHAT_TASKS.has(meta.status)) continue;
     if (!grouped.has(chatId)) grouped.set(chatId, []);
     grouped.get(chatId).push([taskId, meta]);
   }
   for (const [chatId, entries] of grouped) {
     entries.sort((a, b) => Date.parse(b[1].updatedAt || 0) - Date.parse(a[1].updatedAt || 0));
     const rows = [];
-    for (const [taskId] of entries.slice(0, Math.max(1, Number(limitPerChat) || 1))) {
-      const snapshot = readTaskSnapshot(taskId);
-      if (snapshot) rows.push(snapshot);
+    const limit = Math.max(1, Math.trunc(Number(limitPerChat)) || 1);
+    // Apply the result limit to verified rows, not stale pointers. Bound
+    // the extra I/O on a damaged index to one default account's capacity.
+    const end = Math.min(entries.length, limit + 3);
+    for (let i = 0; i < end && rows.length < limit; i++) {
+      const snapshot = readIndexedChatTask(entries[i][0], chatId, userId);
+      if (snapshot && ACTIVE_CHAT_TASKS.has(snapshot.status)) rows.push(snapshot);
     }
-    byChat.set(chatId, rows);
+    if (rows.length) byChat.set(chatId, rows);
   }
   return byChat;
 }
@@ -829,14 +1071,14 @@ function listActiveTasksForChats(chatIds, userId, { limitPerChat = 1 } = {}) {
  * Indexed lookup — no full directory scan.
  */
 function getLatestTaskForChat(chatId, userId) {
-  if (!chatId) return null;
-  const index = readIndex();
+  if (!chatId || !userId) return null;
+  const index = readIndex(userId);
   const candidates = Object.entries(index)
-    .filter(([, meta]) => String(meta.chatId || '') === String(chatId))
-    .filter(([, meta]) => !userId || String(meta.userId) === String(userId))
+    .filter(([, meta]) => meta?.chatId === chatId)
+    .filter(([, meta]) => meta.userId === userId)
     .sort((a, b) => Date.parse(b[1].updatedAt || 0) - Date.parse(a[1].updatedAt || 0));
   if (!candidates.length) return null;
-  return readTaskSnapshot(candidates[0][0]);
+  return readIndexedChatTask(candidates[0][0], chatId, userId);
 }
 
 /**
@@ -846,30 +1088,39 @@ function getLatestTaskForChat(chatId, userId) {
  */
 function getTaskByJobId(jobId, userId) {
   if (!jobId) return null;
-  const index = readIndex();
+  const index = readIndex(userId);
   const matches = Object.entries(index)
     .filter(([, meta]) => String(meta.jobId || '') === String(jobId)
       && (!userId || String(meta.userId) === String(userId)))
     .sort((a, b) => Date.parse(b[1].updatedAt || 0) - Date.parse(a[1].updatedAt || 0));
   if (!matches.length) return null;
-  return readTaskSnapshot(matches[0][0]);
+  // The queue may already have published a retry between the index read
+  // and this snapshot. Never resolve the prior handle to its replacement.
+  const [taskId, meta] = matches[0];
+  const row = readIndexedSnapshot(taskId);
+  if (!row || row.taskId !== taskId || row.userId !== meta.userId ||
+      (row.chatId || null) !== (meta.chatId || null) || String(row.jobId || '') !== String(jobId)) return null;
+  return row;
 }
 
 /**
  * Return only the running/queued tasks for a user, sorted newest-first.
  * Uses the index for an O(N_user) scan instead of reading every snapshot.
  */
-function getRunningTasksForUser(userId, { limit = 50 } = {}) {
-  const index = readIndex();
+function getRunningTasksForUser(userId, { limit = 50, includePendingRetries = false } = {}) {
+  const index = readIndex(userId);
   const matches = Object.entries(index)
     .filter(([, meta]) => String(meta.userId) === String(userId || ''))
-    .filter(([, meta]) => meta.status === 'running' || meta.status === 'queued')
+    .filter(([, meta]) => meta.status === 'running' || meta.status === 'queued'
+      || (includePendingRetries && meta.retryPending))
     .sort((a, b) => Date.parse(b[1].updatedAt || 0) - Date.parse(a[1].updatedAt || 0))
     .slice(0, limit);
   const rows = [];
   for (const [taskId] of matches) {
-    const snapshot = readTaskSnapshot(taskId);
-    if (snapshot) rows.push(snapshot);
+    const snapshot = getTaskSnapshotForUser(taskId, userId);
+    if (snapshot && snapshot.taskId === taskId &&
+        (snapshot.status === 'running' || snapshot.status === 'queued' ||
+         (includePendingRetries && snapshot.retryPending))) rows.push(snapshot);
   }
   return rows;
 }
@@ -880,7 +1131,7 @@ function getRunningTasksForUser(userId, { limit = 50 } = {}) {
  * dashboard call doesn't walk the entire store.
  */
 function getUserTaskMetrics(userId, { lookbackMs = 7 * 24 * 60 * 60 * 1000 } = {}) {
-  const index = readIndex();
+  const index = readIndex(userId);
   const userTaskIds = Object.entries(index)
     .filter(([, meta]) => String(meta.userId) === String(userId || ''))
     .map(([taskId]) => taskId);
@@ -900,7 +1151,7 @@ function getUserTaskMetrics(userId, { lookbackMs = 7 * 24 * 60 * 60 * 1000 } = {
   let durationSamples = 0;
 
   for (const taskId of userTaskIds) {
-    const snapshot = readTaskSnapshot(taskId);
+    const snapshot = getTaskSnapshotForUser(taskId, userId);
     if (!snapshot) continue;
     metrics.totalTasks++;
     const status = snapshot.status || 'unknown';
@@ -965,21 +1216,17 @@ function findStaleRunningTasks({ staleAfterMs = DEFAULT_STALE_RUNNING_MS } = {})
 function touchTaskHeartbeat(taskId, userId) {
   if (!taskId || !userId) return null;
   try {
-    const existing = getTaskSnapshotForUser(taskId, userId);
-    if (!existing) return null;
-    if (existing.status !== 'running' && existing.status !== 'queued') return existing;
-    const stamp = nowIso();
-    const streamState = existing.streamState && typeof existing.streamState === 'object'
-      ? existing.streamState
-      : {};
-    return updateTaskSnapshot(taskId, userId, {
-      updatedAt: stamp,
-      lastEventAt: stamp,
-      streamState: {
-        ...streamState,
+    return mutateCurrentSnapshot(taskId, userId, (existing, revision) => {
+      if (!existing || (existing.status !== 'running' && existing.status !== 'queued')) return existing;
+      const stamp = nowIso();
+      const streamState = existing.streamState && typeof existing.streamState === 'object'
+        ? existing.streamState
+        : {};
+      return commitTaskPatch(taskId, existing, {
+        updatedAt: stamp,
         lastEventAt: stamp,
-        heartbeatAt: stamp,
-      },
+        streamState: { ...streamState, lastEventAt: stamp, heartbeatAt: stamp },
+      }, revision);
     });
   } catch {
     return null;
@@ -1076,8 +1323,7 @@ function compactSnapshotEvents(taskId, userId, { keepRecent = 200 } = {}) {
     events: [...head, ...events.slice(cutoff)],
     updatedAt: nowIso(),
   });
-  atomicWriteJson(snapshotPathFor(snapshot.taskId), next);
-  try { updateIndexForSnapshot(next); } catch { /* index is best-effort */ }
+  persistSnapshot(next);
   return { compacted: cutoff, eventCount: next.events.length };
 }
 
@@ -1157,13 +1403,16 @@ function getDefaultArtifactDir() {
     || path.join(process.cwd(), 'uploads', 'agent-artifacts');
 }
 
-function collectReferencedArtifactIds() {
+function collectReferencedArtifactIds({ requireComplete = false } = {}) {
   const dir = ensureDir();
   const referenced = new Set();
   for (const entry of fs.readdirSync(dir)) {
     if (!entry.endsWith('.json') || entry === INDEX_FILE) continue;
     try {
       const snapshot = JSON.parse(fs.readFileSync(path.join(dir, entry), 'utf8'));
+      if (requireComplete && (!snapshot?.userId || snapshot.taskId + '.json' !== entry ||
+          (snapshot.artifacts != null && !Array.isArray(snapshot.artifacts)) ||
+          (snapshot.events != null && !Array.isArray(snapshot.events)))) return null;
       const artifacts = Array.isArray(snapshot.artifacts) ? snapshot.artifacts : [];
       for (const artifact of artifacts) {
         if (artifact && typeof artifact.id === 'string') referenced.add(artifact.id);
@@ -1174,7 +1423,7 @@ function collectReferencedArtifactIds() {
         if (evt?.type === 'file_artifact' && evt?.artifact?.id) referenced.add(evt.artifact.id);
       }
     } catch {
-      // skip corrupt — pruneTaskSnapshots will reap it
+      if (requireComplete) return null;
     }
   }
   return referenced;
@@ -1196,7 +1445,8 @@ function cleanupOrphanedArtifacts({
     result.missingDir = true;
     return result;
   }
-  const referenced = collectReferencedArtifactIds();
+  const referenced = collectReferencedArtifactIds({ requireComplete: true });
+  if (!referenced) return result; // no complete proof that any artifact is orphaned
   const cutoff = Date.now() - graceMs;
   const entries = fs.readdirSync(artifactDir);
   // Build id → [files] map so we can remove the metadata + payload together.
@@ -1223,7 +1473,7 @@ function cleanupOrphanedArtifacts({
       try {
         const meta = JSON.parse(fs.readFileSync(path.join(artifactDir, metaName), 'utf8'));
         createdAt = Date.parse(meta.createdAt || 0) || 0;
-      } catch { /* fall through, treat as unknown age */ }
+      } catch { continue; } // a failed metadata read cannot establish age
     }
     // No metadata: fall back to the payload mtime so we still respect a grace window.
     if (!createdAt) {
@@ -1231,10 +1481,10 @@ function cleanupOrphanedArtifacts({
         try {
           const stat = fs.statSync(path.join(artifactDir, file));
           createdAt = Math.max(createdAt, stat.mtimeMs || 0);
-        } catch { /* ignore */ }
+        } catch { createdAt = 0; break; }
       }
     }
-    if (createdAt && createdAt > cutoff) continue;
+    if (!createdAt || createdAt > cutoff) continue;
     for (const file of files) {
       const full = path.join(artifactDir, file);
       try {
@@ -1385,6 +1635,9 @@ module.exports = {
   INDEX_FILE,
   MAX_SNAPSHOT_BYTES,
   appendTaskEvent,
+  appendTaskEvents,
+  createQueuedSnapshot,
+  startWorkerTask,
   saveRunnerCheckpoint,
   cleanupOrphanedArtifacts,
   collectReferencedArtifactIds,
@@ -1408,7 +1661,7 @@ module.exports = {
   markTaskStatus,
   pruneAndCleanup,
   pruneTaskSnapshots,
-  readIndex,
+  readIndex: inspectIndex,
   readTaskSnapshot,
   rebuildIndex,
   recoverStaleRunningTasks,
@@ -1421,6 +1674,7 @@ module.exports = {
   updateTaskSnapshot,
   verifyAllSnapshots,
   verifySnapshotIntegrity,
+  watchRunningTask,
   writeIndex,
   writeTaskSnapshot,
 };

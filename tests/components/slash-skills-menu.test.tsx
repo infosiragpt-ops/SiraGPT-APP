@@ -60,25 +60,28 @@ describe("«/» lists skills (claude.ai)", () => {
 
 describe("composer skills hook", () => {
   it("picks up a pending «Probar» skill on mount and live ones afterwards", () => {
-    requestTrySkill({ name: "citas-apa", title: "Citas APA 7", description: "APA", source: "catalog" })
-    const { result } = renderHook(() => useComposerSkills())
+    requestTrySkill({ name: "citas-apa", title: "Citas APA 7", description: "APA", source: "catalog" }, "alice")
+    const { result } = renderHook(() => useComposerSkills("alice", null))
     expect(result.current.selectedNames).toEqual(["citas-apa"])
-    act(() => { requestTrySkill({ name: "sql-avanzado", title: "SQL", description: "SQL", source: "catalog" }) })
+    act(() => { requestTrySkill({ name: "sql-avanzado", title: "SQL", description: "SQL", source: "catalog" }, "alice") })
     expect(result.current.selectedNames).toEqual(["citas-apa", "sql-avanzado"])
-    act(() => { requestTrySkill({ name: "sql-avanzado", title: "SQL", description: "SQL", source: "catalog" }) })
+    act(() => { requestTrySkill({ name: "sql-avanzado", title: "SQL", description: "SQL", source: "catalog" }, "alice") })
     expect(result.current.selectedNames).toEqual(["citas-apa", "sql-avanzado"])
-    expect(consumeTrySkill()).toBeNull()
+    expect(consumeTrySkill("alice")).toBeNull()
   })
 
   it("ignores a stale «Probar» handoff", () => {
-    window.sessionStorage.setItem("sira:try-skill", JSON.stringify({ skill: { name: "vieja" }, at: Date.now() - 10 * 60 * 1000 }))
-    const { result } = renderHook(() => useComposerSkills())
+    window.sessionStorage.setItem("sira:try-skill:owner", "alice")
+    window.sessionStorage.setItem("sira:try-skill:v2", JSON.stringify({
+      ownerId: "alice", skill: skills[0], at: Date.now() - 10 * 60 * 1000,
+    }))
+    const { result } = renderHook(() => useComposerSkills("alice", null))
     expect(result.current.selectedNames).toEqual([])
   })
 
   it("an empty server list (every skill switched off) replaces the built-in placeholder", async () => {
     api.listChatSkills.mockResolvedValue({ ok: true, skills: [] })
-    const { result } = renderHook(() => useComposerSkills())
+    const { result } = renderHook(() => useComposerSkills("alice", null))
     expect(result.current.catalog.length).toBeGreaterThan(0)
     act(() => { result.current.ensureLoaded() })
     await waitFor(() => expect(result.current.status).toBe("ready"))
@@ -87,7 +90,7 @@ describe("composer skills hook", () => {
 
   it("reloads the catalog when Ajustes → Skills changes something", async () => {
     api.listChatSkills.mockResolvedValue({ ok: true, skills })
-    const { result } = renderHook(() => useComposerSkills())
+    const { result } = renderHook(() => useComposerSkills("alice", null))
     act(() => { result.current.ensureLoaded() })
     await waitFor(() => expect(result.current.status).toBe("ready"))
     expect(api.listChatSkills).toHaveBeenCalledTimes(1)

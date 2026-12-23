@@ -31,7 +31,7 @@ const HANDLERS = {
 };
 
 async function executeSkill(skillId, ctx = {}) {
-  const skill = skillsRegistry.getSkill(skillId);
+  const skill = skillsRegistry.getSkill(skillId, ctx);
   if (!skill) {
     return { ok: false, error: `unknown_skill: ${skillId}` };
   }

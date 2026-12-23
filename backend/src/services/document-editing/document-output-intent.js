@@ -4,7 +4,9 @@
 // exclusion list: the same name may also identify the original elsewhere.
 const QUOTED = '"[^"\\r\\n]*"|“[^”\\r\\n]*”|«[^»\\r\\n]*»|\'[^\'\\r\\n]*\'|‘[^’\\r\\n]*’|`[^`\\r\\n]*`';
 const EXT = '(?:docx?|xlsx?|xlsm|pptx?|pdf|csv|txt|md)';
-const BARE_NAME = `[\\p{L}\\p{N}_-][^\\s"'“”«»‘’\x60<>/\\\\,;:!?()\\[\\]{}]*\\.${EXT}(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}])`;
+// Keep the backtick escape in the regular expression. Decoding it in this
+// template literal makes the optimized browser chunk syntactically invalid.
+const BARE_NAME = `[\\p{L}\\p{N}_-][^\\s"'“”«»‘’\\x60<>/\\\\,;:!?()\\[\\]{}]*\\.${EXT}(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}])`;
 const TARGET = `(?:${QUOTED}|${BARE_NAME})`;
 const OBJECT = '(?:(?:el|la|un|una|the|a)\\s+)?(?:(?:archivo|documento|resultado|copia|versi[oó]n|file|document|result|copy|version)(?:\\s+(?:editad[oa]|revisad[oa]|edited|revised|final))?\\s+)?';
 const AS = '(?:como|as|con\\s+(?:el\\s+)?nombre(?:\\s+de)?)\\s+';

@@ -1,6 +1,6 @@
 import type { Cell, Worksheet } from "exceljs"
 import type { CSSProperties } from "react"
-import { xlsxCellToText } from "./xlsx-client"
+import { xlsxCellToText, xlsxDisplayValue } from "./xlsx-client"
 
 export const SHEET_PAGE_ROWS = 100
 export const SHEET_MAX_COLUMNS = 200
@@ -26,14 +26,13 @@ function excelColor(color: { argb?: string; theme?: number; tint?: number } | un
 }
 
 /** Display cached results. Never execute workbook formulas or external links. */
-export function spreadsheetCellText(cell: Pick<Cell, "value" | "numFmt">): string {
-  const raw = cell.value
-  const value = raw && typeof raw === "object" && ("formula" in raw || "sharedFormula" in raw) ? raw.result : raw
+export function spreadsheetCellText(cell: Pick<Cell, "value" | "numFmt"> & { readonly result?: unknown }): string {
+  const value = xlsxDisplayValue(cell)
   if (value instanceof Date) {
     if (!cell.numFmt || cell.numFmt === "General") return value.toISOString().slice(0, 10)
     return new Intl.DateTimeFormat("es-PE", { timeZone: "UTC", ...( /[hs]/i.test(cell.numFmt) ? { hour: "2-digit", minute: "2-digit" } : { day: "2-digit", month: "2-digit", year: "numeric" }) }).format(value)
   }
-  if (typeof value !== "number" || !cell.numFmt || cell.numFmt === "General") return xlsxCellToText(raw)
+  if (typeof value !== "number" || !cell.numFmt || cell.numFmt === "General") return xlsxCellToText(value)
   const format = cell.numFmt.split(";")[value < 0 ? 1 : 0] || cell.numFmt.split(";")[0]
   const pattern = format.replace(/"[^"]*"|\[[^\]]*\]|\\./g, "")
   if (!/[0#]/.test(pattern)) return String(value)
@@ -81,7 +80,7 @@ export function spreadsheetDimensions(sheet: Worksheet) {
 
 export function spreadsheetMergeSpans(sheet: Worksheet, firstRow: number, lastRow: number, maxColumn: number) {
   const spans = new Map<string, { rowSpan: number; colSpan: number }>()
-  const covered = new Set<string>()
+  const covered = new Map<string, { row: number; column: number }>()
   for (const range of sheet.model.merges || []) {
     const match = /^([A-Z]+)(\d+):([A-Z]+)(\d+)$/.exec(range)
     if (!match) continue
@@ -90,7 +89,10 @@ export function spreadsheetMergeSpans(sheet: Worksheet, firstRow: number, lastRo
     const left = columnIndex(match[1]), right = Math.min(maxColumn, columnIndex(match[3]))
     if (top > bottom || left > right) continue
     spans.set(`${top}:${left}`, { rowSpan: bottom - top + 1, colSpan: right - left + 1 })
-    for (let r = top; r <= bottom; r++) for (let c = left; c <= right; c++) if (r !== top || c !== left) covered.add(`${r}:${c}`)
+    const anchor = { row: top, column: left }
+    for (let r = top; r <= bottom; r++) for (let c = left; c <= right; c++) {
+      if (r !== top || c !== left) covered.set(`${r}:${c}`, anchor)
+    }
   }
   return { spans, covered }
 }

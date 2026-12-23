@@ -1,8 +1,9 @@
 'use strict';
 
 const path = require('node:path');
-const { readArtifactMetadata } = require('./artifact-local-source');
-const { ARTIFACT_DIR } = require('./task-tools');
+const { readArtifactMetadata, artifactDirectory } = require('./artifact-local-source');
+// Classifying a runner prompt must not initialize the document generator.
+const ARTIFACT_DIR = artifactDirectory();
 const { MAX_SIMULTANEOUS_DOCUMENTS } = require('../../config/document-batch-limits');
 
 // A follow-up should use the deliverables from one completed turn, not an

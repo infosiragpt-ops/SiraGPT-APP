@@ -13,6 +13,7 @@
  */
 
 const fs = require('fs');
+const { documentArtifactId } = require('../document-artifact-reference');
 const path = require('path');
 const { createSandbox } = require('../doc-agent/sandbox');
 const { verifySandboxRuntime } = require('./runtime-verification');
@@ -20,10 +21,13 @@ const { createDocumentTurnQueue } = require('./document-turn-queue');
 const { isValidOoxml, DEFAULT_MODEL, resolveMaxRuntimeMs } = require('../doc-agent');
 const { parseModelSpec, keyFor, resolveDocAgentCandidates, createFailoverClient, defaultCreateClient } = require('../doc-agent/llm-runtime');
 const { composeAbortSignals, throwIfAborted } = require('../../utils/abort-signals');
+const { isReadOnlyDocumentReview } = require('../document-editing/review-intent');
 const { fileConversionTarget } = require('./conversion-intent');
 const { buildAgentRunnerPrompt } = require('./prompt');
-const { loadConversationContext, conversationContextMessage } = require('./conversation-context');
-const { TOOL_DEFINITIONS, VETTED_INSTALL_TOOL_DEFINITION, makeToolExecutors, officeEngineEnabled } = require('./tools');
+const { conversationContextMessage } = require('./conversation-context');
+const { prepareTurnSources, readTurnContext, inputFailure } = require('./turn-sources');
+const { TOOL_DEFINITIONS, WEB_TOOL_DEFINITIONS, VETTED_INSTALL_TOOL_DEFINITION, makeToolExecutors, officeEngineEnabled } = require('./tools');
+const { declinesWebSearch } = require('../computer/web-search-directive');
 const { installOfficeEngine, ENGINE_REL: OFFICE_ENGINE_REL } = require('./tools.office');
 const { createOfficeFailureReporter, verificationFailureFromSteps } = require('./turn-failure-hook');
 const sandboxPackages = require('./sandbox-packages/policy');
@@ -33,7 +37,10 @@ const { recordVerify, recordOfficeTurn } = require('./office-metrics');
 const { validateSavOutput } = require('./sav-validation');
 const { validateMediaOutput, MEDIA_PATH_RE } = require('./media-validation');
 const { applySavXlsxDeliveryGate, createSavXlsxFinalEventGate } = require('./sav-xlsx-delivery');
-const { needsVerification } = require('./verify');
+const { selectOfficeDelivery } = require('./office-delivery');
+const { requestedOfficeFormat } = require('./format-intent');
+const DOCUMENT_EDITING_POLICY = require('../document-editing/client-policy.json').join('\n');
+const { needsVerification, outputVersions, isUnchangedCopy } = require('./verify');
 const { auditPptxDesign } = require('../document-pipeline/pptx-design-audit');
 const { preserveUnchangedPptxSourceIssues } = require('../document-pipeline/pptx-design-preservation');
 
@@ -119,7 +126,7 @@ function documentTurnMaxTokens(names = [], env = process.env, { creatingNewFile 
   return creatingNewFile ? 4096 : null;
 }
 
-const VISION_NOTE_RE = /revisi[oó]n visual|modelo de visi[oó]n|sin visi[oó]n|no hubo revisi[oó]n/i;
+const VISION_NOTE_RE = /\b(?:sin|no hubo|no se (?:hizo|realiz[oó]|ejecut[oó]))\s+(?:(?:una|la)\s+)?(?:revisi[oó]n (?:visual|con (?:un )?modelo de visi[oó]n)|(?:modelo de )?visi[oó]n)\b/i;
 /**
  * The reply must say when no vision model looked at the result (SPEC §6.1.5):
  * the automatic checks ran, a model did not see the image.
@@ -128,14 +135,17 @@ function withVisionHonesty(finalText, lastVerify) {
   const text = String(finalText || '');
   if (!lastVerify || !lastVerify.passed || lastVerify.visionOk !== null) return text;
   if (VISION_NOTE_RE.test(text)) return text;
-  const note = 'Verificación automática: se renderizaron las páginas, se compararon antes y después y se revisó el texto; no hubo revisión con modelo de visión.';
+  // A creation may have no previous version or explicit text checks.
+  const note = 'El archivo pasó los controles automáticos. En este paso no hubo revisión con modelo de visión.';
   return text ? `${text}\n\n${note}` : note;
 }
+const { createTurnMeter } = require('./engine-control');
+const { createTurnCancellation } = require('./turn-cancellation');
+const { progressObserver } = require('./progress-observer');
+const { createExecutionLimits, ExecutionLimit, stopAtLimit, serializableOptions } = require('./execution-limits');
 const { runAgentLoop, MAX_ITERATIONS_DEFAULT, isLlmCreditError } = require('./loop');
 const { logProviderFailure } = require('./provider-failure-diagnostics');
 const {
-  resolveTurnFiles,
-  assertSelectedSavXlsxInputs,
   persistOutputs,
   hasConversationArtifacts,
   getConversationArtifactFormat,
@@ -144,11 +154,11 @@ const {
 } = require('./artifacts');
 const {
   isAsyncEnabled,
-  enqueueAgentRunnerJob,
-  waitForAgentRunnerJob,
+  runQueuedDocument,
 } = require('./queue');
 
 const MAX_OUTPUT_RETRIES = 3;
+const { TERMINAL_TOOL_FAILURES, terminalOutcome } = require('./terminal-outcome');
 const { trySurgicalPresentationFollowup } = require('./surgical-followup');
 const { isScopedSlideMutation, parsePresentationTitleEdit } = require('../document-editing/presentation-title-intent');
 // «Crea una ppt con este formato» + Plantilla.pptx: the attachment is the FORMAT
@@ -174,13 +184,14 @@ async function prepareF8Extras({
   prisma = null,
   memoryStore = null,
   mcpToolLoader = null,
+  signal,
 } = {}) {
   const out = { memoryBlock: '', toolDefinitions: [], executors: {} };
   try {
     const memory = require('./memory');
     if (userId && memory.memoryEnabled()) {
       const memories = await memory.recallForTurn({
-        userId, chatId, query: instruction, store: memoryStore,
+        userId, chatId, query: instruction, store: memoryStore, signal,
       });
       out.memoryBlock = memory.buildAgentMemoryBlock(memories);
     }
@@ -624,7 +635,7 @@ function isQuestionOrAdviceRequest(text) {
   const raw = String(text || '').trim();
   const t = normalizeIntentText(raw);
   if (!t) return false;
-  if (DESIGN_QUESTION_RE.test(t) || ADVICE_RE.test(t)) return true;
+  if (isReadOnlyDocumentReview(raw) || DESIGN_QUESTION_RE.test(t) || ADVICE_RE.test(t)) return true;
   if (POLITE_REQUEST_RE.test(t)) return false;
   return /\?\s*$/.test(raw) || /^¿/.test(raw);
 }
@@ -712,6 +723,7 @@ function shouldRunAgentRunner({
   // A request for software that converts documents still asks for code.
   // Reuse the chat's canonical classifier before looking at format nouns.
   if (require('../agents/software-build-intent').detectCodingIntent(t).active) return false;
+  if (isReadOnlyDocumentReview(t)) return false;
   const imageTurn = isImageMediaTurn(t, { files, priorArtifactFormat });
   // Text-only runner-only claims (create-a-doc, style/color follow-ups). The
   // design-upgrade branch of isRunnerOnlyDocumentTurn is NOT a claim on its
@@ -800,6 +812,7 @@ function isCreateOrStyleRunnerOnly(text, { imageTurn = false } = {}) {
 function isRunnerOnlyDocumentTurn(text, { priorArtifactFormat = null, files = [] } = {}) {
   const t = String(text || '');
   if (require('../agents/software-build-intent').detectCodingIntent(t).active) return false;
+  if (isReadOnlyDocumentReview(t)) return false;
   if (fileConversionTarget(t)) return true;
   const imageTurn = isImageMediaTurn(t, { files, priorArtifactFormat });
   if (isCreateOrStyleRunnerOnly(t, { imageTurn })) return true;
@@ -1134,7 +1147,8 @@ async function collectValidOutputs(sandbox, onEvent = () => {}, editContext = {}
       continue;
     }
     if (out.valid && sources.length && editContext.isEdit) {
-      let proof = source ? verifyContentChanged(source.buffer, out.buffer, ext, editContext.instruction) : { passed: false, reason: 'source_ambiguous' };
+      let proof = source ? verifyContentChanged(source.buffer, out.buffer, ext, editContext.instruction,
+        { redesign: editContext.wordRedesign === true }) : { passed: false, reason: 'source_ambiguous' };
       if (proof.passed && ext === 'pptx') {
         try {
           assertBoundedOfficePackage(source.buffer);
@@ -1250,25 +1264,15 @@ function dropPreviousTurnOutputs(outputs = [], previous = new Map(), onEvent = (
  */
 function noChangesNeeded(steps = []) {
   const edits = (Array.isArray(steps) ? steps : []).filter((s) => s && s.tool === 'office_edit' && s.ok !== false);
-  return edits.length > 0 && edits.every((s) => /^\{"unchanged":true/.test(String(s.resultPreview || '')));
+  return edits.length > 0 && edits.every(isUnchangedCopy);
 }
 
-/**
- * An office_edit chain (first edit → verification → correction) leaves every
- * version in outputs/; only the LAST link is the deliverable. An output that a
- * later successful office_edit used as its `src` is an intermediate version
- * and is not delivered (never drops everything).
- */
+// Use the verification history, including subsequent writes that reuse
+// a name. A missing final copy must not resurrect a superseded draft.
 function dropIntermediateOutputs(outputs = [], steps = []) {
-  const consumed = new Set();
-  for (const step of Array.isArray(steps) ? steps : []) {
-    if (!step || step.tool !== 'office_edit' || step.ok === false) continue;
-    const src = String((step.args && (step.args.src || step.args.path)) || '').replace(/^\/?workspace\//, '');
-    if (src.startsWith('outputs/')) consumed.add(src.slice('outputs/'.length));
-  }
-  if (!consumed.size) return outputs;
-  const kept = outputs.filter((out) => !consumed.has(out.name));
-  return kept.length ? kept : outputs;
+  const { retired } = outputVersions(Array.isArray(steps) ? steps : []);
+  if (!retired.size) return outputs;
+  return outputs.filter(out => !retired.has('outputs/' + out.name));
 }
 
 function rejectedPptxOutputs(outputs, steps) {
@@ -1294,12 +1298,21 @@ function pptxRepairFeedback(outputs, steps) {
 async function runAgentRunner({
   files = [],
   instruction,
+  routingPrompt,
+  // An orchestrated child receives a generated instruction which includes
+  // data from earlier nodes. Only the user's own request decides web access.
+  webDeclinedByOrchestrator,
+  disableWebSearch = false,
+  standaloneDocument = false,
   conversationContext = null,
   model,
   client,
   onEvent = () => {},
   driver,
   maxIterations = MAX_ITERATIONS_DEFAULT,
+  tokenBudget = null,
+  creditCeiling, startedAtMs, turnDeadlineMs, toolTimeoutOverrides, errorBudgetMax, toolCircuitThreshold,
+  repairMaxAttempts, sharedToolLimits,
   signal,
   chatId = null,
   userId = null,
@@ -1307,6 +1320,7 @@ async function runAgentRunner({
   // F4: optional system-prompt suffix (role prompt of an orchestrated
   // sub-agent). Empty for normal single-runner turns.
   systemAppend = '',
+  verificationStart = null,
   // "Provider:model" picked in the composer (runnerModelSpec): first rung.
   pickedModel = null,
   // F4: text-producing sub-agents (researcher/data_analyst/verifier) may
@@ -1333,8 +1347,11 @@ async function runAgentRunner({
   mcpToolLoader = null,
   persistMemory = true,
 } = {}) {
-  const task = String(instruction || '').trim();
-  if (!task) throw new Error('runAgentRunner: instruction is required');
+  const modelInstruction = String(instruction || '').trim();
+  if (!modelInstruction) throw new Error('runAgentRunner: instruction is required');
+  const task = routingPrompt || modelInstruction;
+  const noWeb = disableWebSearch === true || (webDeclinedByOrchestrator ?? declinesWebSearch(task));
+  const turnTools = noWeb ? TOOL_DEFINITIONS.filter(tool => !WEB_TOOL_DEFINITIONS.includes(tool)) : TOOL_DEFINITIONS;
   let llm = client || null;
   const resolvedModel = model || defaultModel();
 
@@ -1344,7 +1361,9 @@ async function runAgentRunner({
   });
   // F3: guarantee exactly ONE 'cancelled' trace per aborted run, no matter
   // where the abort lands (inside the loop, between phases, in the sandbox).
-  const rawOnEvent = onEvent;
+  const rawOnEvent = progressObserver(onEvent);
+  const cancellation = createTurnCancellation();
+  const memoryLease = require('../memory/erasure').begin(userId);
   const pairFinalEvents = createSavXlsxFinalEventGate(task, rawOnEvent);
   let cancelledSeen = false;
   onEvent = (ev) => {
@@ -1358,7 +1377,16 @@ async function runAgentRunner({
   let f7 = null; // F7 (multimodal) extras — cleaned up in finally
   try {
     throwIfAborted(abortScope.signal);
-    const surgical = CREATE_DOC_RE.test(task) ? null : trySurgicalPresentationFollowup({ instruction: task, files });
+    if (Number.isSafeInteger(turnDeadlineMs) && turnDeadlineMs > 0) {
+      const now = Date.now();
+      startedAtMs = Number.isSafeInteger(startedAtMs) && startedAtMs > 0 ? Math.min(startedAtMs, now) : now;
+      if (now - startedAtMs >= turnDeadlineMs) {
+        return { ...stopAtLimit('turn_deadline', onEvent), outputs: [], driver, model: resolvedModel };
+      }
+    }
+    const verifying = verificationStart !== null;
+    const reviewTargets = [];
+    const surgical = verifying || CREATE_DOC_RE.test(task) ? null : trySurgicalPresentationFollowup({ instruction: task, files });
     if (surgical) return surgical;
     // This is an output-integrity gate, not the document-routing classifier:
     // same-format artifacts returned from an existing-file turn must contain
@@ -1392,7 +1420,9 @@ async function runAgentRunner({
     sandbox = await createSandbox({
       driver,
       signal: abortScope.signal,
-      persistKey: chatId || null,
+      // The queue, output and trace still belong to this chat. Only the
+      // workspace is temporary for a new, independent document.
+      persistKey: standaloneDocument ? null : chatId || null,
       onWait: onSandboxWait,
     });
     // The remote driver allocates its container on the first I/O. A new-file
@@ -1428,6 +1458,7 @@ async function runAgentRunner({
       }
       await sandbox.putFile(`uploads/${name}`, f.buffer);
       names.push(name);
+      if (verifying && i >= verificationStart) reviewTargets.push('uploads/' + name);
       if (f.isPriorArtifact) priorNames.push(name);
       else if (f.fileId) stagedUploads.push({ rel: `uploads/${name}`, fileId: String(f.fileId) });
     }
@@ -1499,8 +1530,8 @@ async function runAgentRunner({
     };
 
     // ── F8 hook: memoria recall (DATA) + tools extra (skills / MCP) ────────
-    const f8 = await prepareF8Extras({
-      userId, chatId, instruction: task, prisma, memoryStore, mcpToolLoader,
+    const f8 = standaloneDocument || verifying ? { memoryBlock: '', toolDefinitions: [], executors: {} } : await prepareF8Extras({
+      userId, chatId, instruction: task, prisma, memoryStore, mcpToolLoader, signal: abortScope.signal,
     });
     const pairEdit = require('../agents/generated-artifact-followup').isSavXlsxPairEditRequest(task);
     const isCreateRequest = !pairEdit && (isCreateDocumentRequest(task) || requestsSavExcelDelivery(task));
@@ -1511,7 +1542,7 @@ async function runAgentRunner({
     // (collectValidOutputs → verifyTemplateLineage) or it is not delivered.
     const templateIntent = detectTemplateIntent({ prompt: task, fileNames: names, priorArtifactNames: priorNames });
     let templateFill = null;
-    if (templateIntent.isTemplateFill) {
+    if (!verifying && templateIntent.isTemplateFill) {
       creatingNewFile = true;
       const staged = files.find((f) => f && Buffer.isBuffer(f.buffer) && sanitizeUploadName(f.name, files.indexOf(f)) === templateIntent.templateFile)
         || files.find((f) => f && Buffer.isBuffer(f.buffer) && String(f.name || '').split(/[\\/]/).pop() === templateIntent.templateFile);
@@ -1544,9 +1575,11 @@ async function runAgentRunner({
     // agent task) gets it.
     // The file it restyles: the last edited version first, else the upload.
     const designSource = [...priorNames, ...names].find((n) => OFFICE_FILE_RE.test(String(n))) || null;
-    const designUpgrade = !creatingNewFile && !templateFill
+    const designTarget = resolveDesignTarget(task, { priorArtifactFormat: designSource });
+    const designUpgrade = !verifying && !creatingNewFile && !templateFill
       && Boolean(designSource)
-      && isDesignUpgradeRequest(task, { officeTarget: resolveDesignTarget(task, { priorArtifactFormat: designSource }) });
+      && isDesignUpgradeRequest(task, { officeTarget: designTarget });
+    editContext.wordRedesign = designUpgrade && designTarget === 'docx';
     const designTheme = designUpgrade ? designThemeForTask(task) : null;
     if (designTheme) {
       try {
@@ -1572,10 +1605,12 @@ async function runAgentRunner({
       && TOOL_DEFINITIONS.includes(VETTED_INSTALL_TOOL_DEFINITION)
       ? require('./sandbox-packages/vetting').sharedVetter()
       : null;
+    // A retry or a later step cannot re-attach facts after the user cleared
+    // memory. The provider-only block never enters the persisted transcript.
+    const getTurnNotes = () => memoryLease.current() ? f8.memoryBlock : '';
     const baseSystem = buildAgentRunnerPrompt({
       fileNames: names,
       priorArtifactNames: priorNames,
-      memoryBlock: f8.memoryBlock,
       creatingNewFile,
       designUpgrade,
       designTheme,
@@ -1607,8 +1642,8 @@ async function runAgentRunner({
       : baseSystem;
     const messages = [
       { role: 'system', content: system },
-      ...[conversationContextMessage(conversationContext)].filter(Boolean),
-      { role: 'user', content: task },
+      ...[conversationContextMessage(standaloneDocument ? null : conversationContext)].filter(Boolean),
+      { role: 'user', content: modelInstruction },
     ];
 
     let lastVerify = null;
@@ -1631,6 +1666,8 @@ async function runAgentRunner({
           thumbs: agentThumbsEnabled(),
           onVerify: (v) => { lastVerify = v; verifies.push(v); recordVerify(v); },
         },
+        // Only the authenticated runner context may determine search ownership.
+        web: { userId, ...(noWeb ? { enabled: false } : {}) },
         // The user's words pick the deck theme when the model passes none.
         deck: { prompt: task },
         capability: { policy: packagePolicy, onGap: onCapabilityGap, onInstall: onCapabilityInstall, vetter: packageVetter },
@@ -1640,6 +1677,35 @@ async function runAgentRunner({
     const loopMaxTokens = documentTurnMaxTokens(names, process.env, {
       creatingNewFile: creatingNewFile && creationBudgetEligible,
     });
+
+    // The critic has a separate permission set. Do not enter direct edit or
+    // no-output retry paths, attach personal memories or deliver its report.
+    if (verifying) {
+      const uploads = names.map(name => 'uploads/' + name);
+      const verification = require('./orchestrator/verification').createVerification({ uploads, targets: reviewTargets });
+      const result = await runAgentLoop({
+        client: llm, model: resolvedModel, modelLabel: runnerModelLabel(pickedModel || resolvedModel),
+        subagentType: 'review', verification, tools: turnTools, executors,
+        messages: [
+          { role: 'system', content: [systemAppend, 'Staged files: ' + JSON.stringify(uploads),
+            'Deliveries to inspect: ' + JSON.stringify(reviewTargets)].join('\n') },
+          { role: 'user', content: modelInstruction },
+        ],
+        maxIterations, maxTokens: loopMaxTokens, tokenBudget, repairMaxAttempts, sharedToolLimits,
+        creditCeiling, startedAtMs, turnDeadlineMs, toolTimeoutOverrides, errorBudgetMax, toolCircuitThreshold,
+        signal: abortScope.signal,
+        onEvent(event) {
+          // A model verdict is only shown after checking the inspection record.
+          const stage = verification.progress(event);
+          if (stage) onEvent(stage);
+        },
+      }, cancellation);
+      throwIfAborted(abortScope.signal);
+      if (sandboxPreparationError) throw sandboxPreparationError;
+      const review = result.stoppedReason === 'final' ? verification.summary(result) : { finalText: '' };
+      const steps = result.steps.map(({ iteration, tool, ok, durationMs }) => ({ iteration, tool, ok, durationMs }));
+      return { ...result, ...review, steps, outputs: [], driver: sandbox.driver, model: resolvedModel };
+    }
 
     // Deterministic fast-paths are allowed ONLY for exact edits on an
     // EXISTING pptx (paint a color, append a thanks slide). Creating a NEW
@@ -1798,6 +1864,7 @@ async function runAgentRunner({
       const { prepareF7Extras } = require('./multimodal');
       f7 = prepareF7Extras({
         files,
+        allowComputer: !noWeb,
         sandbox: toolSandbox,
         // describe_image looks at pixels: it rides the vision ladder (the
         // façade picks the model per call), never the loop's text model.
@@ -1819,8 +1886,8 @@ async function runAgentRunner({
       ...((f7 && f7.toolDefinitions) || []),
     ];
     const loopTools = extraDefs.length
-      ? [...TOOL_DEFINITIONS, ...extraDefs]
-      : TOOL_DEFINITIONS;
+      ? [...turnTools, ...extraDefs]
+      : turnTools;
     const loopExecutors = {
       ...executors,
       ...((f7 && f7.executors) || {}),
@@ -1828,7 +1895,27 @@ async function runAgentRunner({
     // ── end F7 hook ──────────────────────────────────────────────────────
 
     const turnUserMessages = messages.filter((message) => message.role === 'user');
+    const turnMeter = createTurnMeter(tokenBudget, creditCeiling);
+    // All model passes, including no-output repairs, share one deadline,
+    // error allowance and tool failure history.
+    const turnWallMs = documentTurnWallMs(process.env, { creatingNewFile });
+    const executionLimits = createExecutionLimits({
+      turnWallMs, startedAtMs, turnDeadlineMs, toolTimeoutOverrides, errorBudgetMax, toolCircuitThreshold, sharedToolLimits,
+    });
+    // A step limit is terminal. Release deferred progress without collecting,
+    // publishing, or retrying the files left in the sandbox.
+    const stopBeforeCollection = (result) => {
+      if (result.stoppedReason === 'max_iterations') {
+        const pending = assessDelivery(result).verificationNeeded || requestsSavExcelDelivery(task);
+        pairFinalEvents.release({ ok: false, result, deliveryBlocked: true });
+        throwIfAborted(abortScope.signal);
+        if (pending) onEvent({ type: 'outputs', count: 0, names: [], label: 'Sin verificar' });
+        throwIfAborted(abortScope.signal);
+      }
+      return { ...result, outputs: [], driver: sandbox.driver, model: resolvedModel };
+    };
     let result = await runAgentLoop({
+      turnMeter, executionLimits, repairMaxAttempts, getTurnNotes,
       client: llm,
       model: resolvedModel,
       modelLabel: runnerModelLabel(pickedModel || resolvedModel),
@@ -1841,10 +1928,10 @@ async function runAgentRunner({
       maxTokens: loopMaxTokens,
       turnWallMs: documentTurnWallMs(process.env, { creatingNewFile }),
       turnUserMessages,
-    });
+    }, cancellation);
     throwIfAborted(abortScope.signal);
-    if (result.stoppedReason === 'E_PROVIDER') {
-      return { ...result, outputs: [], driver: sandbox.driver, model: resolvedModel };
+    if (result.stoppedReason === 'E_PROVIDER' || Object.hasOwn(TERMINAL_TOOL_FAILURES, result.stoppedReason)) {
+      return stopBeforeCollection(result);
     }
     outputs = await collectTurnOutputs();
 
@@ -1882,6 +1969,7 @@ async function runAgentRunner({
           + 'If this is the last attempt and it still fails, report the error honestly.',
       });
       result = await runAgentLoop({
+        turnMeter, executionLimits, repairMaxAttempts, getTurnNotes,
         client: llm,
         model: resolvedModel,
         modelLabel: runnerModelLabel(pickedModel || resolvedModel),
@@ -1894,10 +1982,10 @@ async function runAgentRunner({
         maxTokens: loopMaxTokens,
         turnWallMs: documentTurnWallMs(process.env, { creatingNewFile }),
         turnUserMessages,
-      });
+      }, cancellation);
       throwIfAborted(abortScope.signal);
-      if (result.stoppedReason === 'E_PROVIDER') {
-        return { ...result, outputs: [], driver: sandbox.driver, model: resolvedModel };
+      if (result.stoppedReason === 'E_PROVIDER' || Object.hasOwn(TERMINAL_TOOL_FAILURES, result.stoppedReason)) {
+        return stopBeforeCollection(result);
       }
       outputs = await collectTurnOutputs();
     }
@@ -1962,16 +2050,19 @@ async function runAgentRunner({
         summary: delivery.blocked ? 'El trabajo no terminó o no se verificó; no se entregó.' : result.finalText,
         outputNames: deliverableOutputs.filter((o) => o.valid !== false).map((o) => o.name),
         store: memoryStore,
-        persist: persistMemory,
+        persist: persistMemory && !standaloneDocument && memoryLease.current(),
       });
     } catch (_) { /* memory is best-effort */ }
     return { ...result, outputs: deliverableOutputs, driver: sandbox.driver, model: resolvedModel };
   } catch (err) {
     if (abortScope.signal.aborted) {
-      try { onEvent({ type: 'cancelled', label: 'Cancelado' }); } catch (_) { /* trace only */ }
+      const failure = cancellation.stop(abortScope.signal);
+      try { onEvent({ type: 'cancelled', label: 'Cancelado', reportedUsage: failure.usage }); } catch (_) { /* trace only */ }
+      throw failure;
     }
     throw err;
   } finally {
+    memoryLease.close();
     // F7: release the computer-use driver (if one was materialised).
     try { if (f7) await f7.cleanup(); } catch (_) { /* best effort */ }
     // Cancel path included: destroy() removes the docker container / kills
@@ -1984,14 +2075,57 @@ async function runAgentRunner({
  * Chat entry: load prior artifacts, run the loop, persist outputs as
  * download cards. Used by agentic-chat-stream as the generic preloop.
  */
-async function runAgentRunnerForChat({
+async function runAgentRunnerForChat(params = {}) {
+  if (params.onEvent) params = { ...params, onEvent: progressObserver(params.onEvent) };
+  // Keep the erasure boundary open from before the first read until the
+  // receipt exists. Re-opening it after persistence could revive a turn
+  // that the user erased while storage was still writing.
+  const lease = require('../memory/erasure').begin(params.userId);
+  try {
+    let prepared;
+    try { prepared = await prepareTurnSources(params, loadFilesByIds); }
+    catch (error) { return inputFailure(error, params.onEvent); }
+    return await deliverChatTurn(prepared, lease);
+  } finally { lease.close(); }
+}
+
+// Apply the same contract to the chat, queue and orchestration before a
+// single download card, storage record or memory note can be created.
+function prepareDelivery({ instruction, sourceFiles = [], run, completion, onEvent }) {
+  const outputs = (run.outputs || []).filter(o => o && o.valid !== false && Buffer.isBuffer(o.buffer) && o.buffer.length);
+  if (!outputs.length || requestsSavExcelDelivery(instruction)) return { outputs };
+  const sourceFormats = new Set(sourceFiles.filter(file => /\.(?:docx|xlsx|pptx)$/i.test(file.name)).map(file => officeFamily(file.name)));
+  const editing = sourceFormats.size > 0 && (SOURCE_COPY_RE.test(instruction) ||
+    (!isCreateDocumentRequest(instruction) && (FOLLOWUP_EDIT_VERB_RE.test(normalizeIntentText(instruction))
+      || STYLE_EDIT_RE.test(instruction) || isDesignUpgradeRequest(instruction) || isScopedSlideMutation(instruction))));
+  const selection = selectOfficeDelivery({
+    instruction, sourceFiles, outputs, nodes: run.nodes,
+    editFormat: editing && sourceFormats.size === 1 ? [...sourceFormats][0] : null,
+    createFormat: !sourceFiles.length && isCreateDocumentRequest(instruction) ? requestedOfficeFormat(instruction) : null,
+  });
+  if (!selection.error) return selection;
+  const summary = selection.error;
+  const stoppedReason = 'requested_artifact_missing';
+  onEvent({ type: 'output_invalid', reason: stoppedReason, message: summary });
+  completion.settle({ complete: false, artifacts: [], summary });
+  return { failure: {
+    ok: false, skipped: false, summary, stoppedReason, errorMessage: summary, artifacts: [],
+    steps: run.steps || [], iterations: run.iterations, driver: run.driver,
+    tokensUsed: run.tokensUsed, estimatedResponses: run.estimatedResponses,
+    ...(run.orchestrated ? { orchestrated: true, runId: run.runId, nodes: run.nodes } : {}),
+  } };
+}
+
+async function deliverChatTurn({
   prisma,
   userId,
   chatId,
-  fileIds = [],
-  fileMetadata = [],
-  attachedFiles = [],
+  sourceFiles,
+  priorArtifactId,
   instruction,
+  routingPrompt,
+  disableWebSearch,
+  standaloneDocument = false,
   conversationContext,
   model,
   pickedModel = null,
@@ -2000,50 +2134,35 @@ async function runAgentRunnerForChat({
   onEvent = () => {},
   driver,
   maxIterations,
+  tokenBudget, repairMaxAttempts,
+  creditCeiling, startedAtMs, turnDeadlineMs, toolTimeoutOverrides, errorBudgetMax, toolCircuitThreshold,
   saveArtifact,
+  memoryStore = null,
+  persistMemory = true,
   // Agent Skills picked in the composer («+ → Skills») — names only.
   skills = [],
-} = {}) {
+}, lease) {
   const requestedPair = requestsSavExcelDelivery(instruction);
-  const pendingPairCompletionEvents = [];
-  const runnerEvent = requestedPair ? (event) => {
-    // The runner verifies bytes before this entry point stores them. Delay a
-    // successful final/output announcement until both downloads exist.
-    if (event && ((event.type === 'final' && event.verified !== false && event.label !== 'Sin verificar')
-      || (event.type === 'outputs' && event.count > 0 && event.label === 'Listo'))) {
-      pendingPairCompletionEvents.push(event);
-      return;
-    }
-    onEvent(event);
-  } : onEvent;
-  let loaded = attachedFiles;
-  const selectedPair = require('../agents/generated-artifact-followup').isSavXlsxPairEditRequest(instruction)
-    && Array.isArray(fileIds) && fileIds.length > 0;
-  // Resolve explicit pair IDs from their owner-scoped records even if an
-  // in-memory attachment array was supplied without fileId metadata.
-  if ((selectedPair || !loaded || !loaded.length) && prisma && userId && Array.isArray(fileIds) && fileIds.length) {
-    loaded = await loadFilesByIds({ prisma, userId, fileIds, fileMetadata });
-  }
-  assertSelectedSavXlsxInputs({ instruction, fileIds, loadedFiles: loaded });
-  const resolved = await resolveTurnFiles({
-    prisma,
-    userId,
-    chatId,
-    attachedFiles: loaded,
-    instruction,
-  });
+  const { withholdCompletion, persistenceOutcome, rememberDelivery } = require('./delivery-confirmation');
+  const completion = withholdCompletion(onEvent);
+  const runnerEvent = completion.observe;
   const run = await runAgentRunner({
-    files: resolved.files,
+    files: sourceFiles,
     instruction,
-    conversationContext: conversationContext === undefined
-      ? await loadConversationContext({ prisma, userId, chatId, instruction })
-      : conversationContext,
+    routingPrompt,
+    disableWebSearch,
+    standaloneDocument,
+    conversationContext,
     model,
     pickedModel,
     client,
     onEvent: runnerEvent,
+    // The lower-level runner only knows the sandbox output names.
+    memoryStore, persistMemory: false,
     driver,
     maxIterations,
+    tokenBudget, repairMaxAttempts,
+    creditCeiling, startedAtMs, turnDeadlineMs, toolTimeoutOverrides, errorBudgetMax, toolCircuitThreshold,
     signal,
     chatId,
     userId,
@@ -2058,8 +2177,10 @@ async function runAgentRunnerForChat({
   // download card or report success for it, including on iteration limits.
   throwIfAborted(signal);
   const delivery = assessDelivery(run);
-  const valid = delivery.blocked ? []
-    : (run.outputs || []).filter((o) => o && o.valid !== false && o.buffer && o.buffer.length);
+  const selection = delivery.blocked ? { outputs: [] }
+    : prepareDelivery({ instruction: routingPrompt || instruction, sourceFiles, run, completion, onEvent });
+  if (selection.failure) return selection.failure;
+  const valid = selection.outputs;
   const persisted = await persistOutputs({
     outputs: valid,
     userId,
@@ -2068,54 +2189,56 @@ async function runAgentRunnerForChat({
     onEvent,
     saveArtifact,
     atomicSavXlsxPair: requestedPair,
+    signal,
   });
+  throwIfAborted(signal);
   const artifacts = persisted.filter((artifact) => artifact?.id && artifact?.downloadUrl && !artifact.error);
   // A missing format is an incomplete *partial* delivery. With no delivered
   // files, preserve the loop's real failure (provider, quota, timeout, etc.).
   const missingFormats = artifacts.length ? missingRequestedSavExcel(instruction, artifacts) : [];
-  const persistenceFailed = valid.length > 0 && !artifacts.length;
+  const saved = persistenceOutcome(valid.length, artifacts);
   const rejectedEdit = !valid.length && (run.outputs || []).some((output) => output.validation?.passed === false);
-  const summary = delivery.verificationNeeded
+  const summary = Object.hasOwn(TERMINAL_TOOL_FAILURES, run.stoppedReason)
+    ? TERMINAL_TOOL_FAILURES[run.stoppedReason]
+    : delivery.verificationNeeded
     ? 'No pude verificar los archivos generados. No entregué un resultado sin comprobar; vuelve a intentarlo.'
     : delivery.blocked
       ? 'No pude completar los archivos solicitados. No entregué un resultado parcial; vuelve a intentarlo.'
     : missingFormats.length
     ? `No pude completar los dos archivos solicitados: falta ${missingFormats.join(' y ')}. ${artifacts.length ? `Solo entregué ${artifacts.map((artifact) => artifact.filename).join(', ')}.` : 'No entregué archivos.'} Inténtalo de nuevo; no asumiré que el archivo faltante existe.`
-    : persistenceFailed ? 'La edición no pudo guardarse como archivo descargable. No entregué un resultado; vuelve a intentarlo.'
+    : saved.summary ? saved.summary
     : rejectedEdit ? 'No pude verificar el cambio solicitado en el documento original. No entregué una copia sin cambios ni una edición incorrecta.'
     : requestedPair && artifacts.length ? completedSavExcelSummary(artifacts, run.savXlsxVerification)
-    : artifacts.length ? (String(run.finalText || '').trim() || `Listo. Generé ${artifacts.map((a) => a.filename).join(', ')}.`)
+    : artifacts.length ? ((!selection.filtered && String(run.finalText || '').trim()) || `Listo. Generé ${artifacts.map((a) => a.filename).join(', ')}.`)
       : run.stoppedReason === 'edit_not_applied' ? String(run.finalText || 'No se aplicó la edición.')
         : 'No pude producir un archivo verificado. No entregué un resultado sin comprobar.';
-  if (requestedPair && pendingPairCompletionEvents.length) {
-    const completePair = !delivery.blocked && artifacts.length === 2 && missingFormats.length === 0;
-    for (const event of pendingPairCompletionEvents) {
-      try {
-        onEvent(completePair ? event : event.type === 'outputs'
-          ? { ...event, count: 0, names: [], label: 'Sin verificar' }
-          : { ...event, text: summary, label: 'Sin verificar', verified: false });
-      } catch { /* UI must never fail the run */ }
-    }
+  const complete = !delivery.blocked && artifacts.length > 0 && !missingFormats.length && !saved.partial;
+  if (run.stoppedReason === 'final' && (complete || saved.partial)) {
+    await rememberDelivery(lease, { userId, chatId, instruction, summary, memoryStore, persistMemory, standaloneDocument, artifacts });
   }
+  throwIfAborted(signal);
+  completion.settle({ complete, artifacts, summary });
   // A loop that "finished" without a deliverable is a no_output failure for
   // the caller — 'final'/'fast_path' only describe HOW the loop stopped.
-  let failReason = persistenceFailed ? 'artifact_persistence_failed' : run.stoppedReason || 'no_output';
+  let failReason = saved.failed ? 'artifact_persistence_failed' : run.stoppedReason || 'no_output';
   if (failReason === 'final' || failReason === 'fast_path') failReason = 'no_output';
   return {
-    ok: !delivery.blocked && artifacts.length > 0 && missingFormats.length === 0,
+    ok: complete,
+    ...(saved.partial ? { partial: true } : {}),
     summary,
     artifacts,
     steps: run.steps || [],
     iterations: run.iterations,
     driver: run.driver,
     stoppedReason: delivery.blocked ? run.stoppedReason
-      : missingFormats.length ? 'requested_artifact_missing' : artifacts.length ? 'agent_runner' : failReason,
+      : missingFormats.length ? 'requested_artifact_missing'
+        : saved.partial ? 'artifact_persistence_partial' : artifacts.length ? 'agent_runner' : failReason,
     // The delivery gate can block a turn for being incomplete, but it must
     // not replace the provider's primary failure when no file was produced.
     errorMessage: !artifacts.length && run.errorMessage ? run.errorMessage
-      : delivery.blocked || missingFormats.length ? summary
+      : delivery.blocked || missingFormats.length || saved.summary ? summary
         : null,
-    priorArtifactId: resolved.latest?.id || null,
+    priorArtifactId,
   };
 }
 
@@ -2127,13 +2250,14 @@ async function runAgentRunnerForChat({
 const AGENT_RUNNER_FAILURE_COPY = {
   no_llm: 'no hay un modelo de IA disponible para el agente (falta configurar o habilitar la clave del proveedor)',
   llm_402: 'el proveedor de IA rechazó la petición por falta de créditos (HTTP 402); recarga créditos del modelo y vuelve a intentarlo',
+  artifact_persistence_failed: 'no se pudieron guardar los archivos descargables',
+  artifact_persistence_partial: 'solo se guardaron algunos de los archivos solicitados',
   no_output: 'el agente terminó sin producir un archivo verificado',
   verification_failed: 'el agente no pudo verificar que el archivo quedara correcto',
   max_iterations: 'el agente agotó sus pasos sin producir un archivo verificado',
   turn_wall: 'el agente agotó el tiempo máximo del turno antes de terminar y verificar el archivo; si ya había generado uno, no se entregó sin verificar',
   wall_clock: 'el agente agotó el tiempo máximo del turno antes de terminar y verificar el archivo; si ya había generado uno, no se entregó sin verificar',
   subtask_no_progress: 'el agente encadenó tres pasos fallidos seguidos y se detuvo para no girar en vacío',
-  exception: 'el agente falló con un error inesperado',
   // Transient infrastructure: the document sandbox was full / slow.
   sandbox_capacity: 'el entorno de documentos está ocupado; reintenta en un momento',
   sandbox_timeout: 'el entorno de documentos tardó demasiado en responder; reintenta en un momento',
@@ -2174,8 +2298,8 @@ function buildAgentRunnerFailureMessage(reason, detail) {
   const key = String(reason || 'no_output');
   // The code stays structured (stoppedReason / reason); the visible text is
   // the loop's exact cause, without an «E_PROVIDER:» prefix.
+  if (Object.hasOwn(TERMINAL_TOOL_FAILURES, key)) return TERMINAL_TOOL_FAILURES[key];
   if (key === 'E_PROVIDER') return `No pude generar el documento. ${publicRunnerProviderDetail(detail) || RUNNER_PROVIDER_MESSAGE}`;
-  if (key === 'E_QUOTA') return `E_QUOTA: ${detail || 'Este chat tiene demasiadas ediciones pendientes. Espera a que terminen y vuelve a intentarlo.'}`;
   const why = AGENT_RUNNER_FAILURE_COPY[key] || `el agente no pudo completar la tarea (${key})`;
   const extra = detail ? ` Detalle técnico: ${String(detail).slice(0, 300)}` : '';
   return `No pude generar el documento: ${why}. `
@@ -2190,11 +2314,19 @@ function buildAgentRunnerFailureMessage(reason, detail) {
 const documentTurnQueue = createDocumentTurnQueue();
 
 function executeAgentRunnerTurn(params = {}) {
+  // The caller's deadline includes time spent behind earlier document turns.
+  params = { ...params, ...serializableOptions(params) };
+  if (params.onEvent) params.onEvent = progressObserver(params.onEvent);
   return documentTurnQueue.run({
+    startedAtMs: params.startedAtMs,
+    turnDeadlineMs: params.turnDeadlineMs,
     userId: params.userId,
     chatId: params.chatId,
     signal: params.signal,
   }, () => executeAgentRunnerTurnUnlocked(params)).catch((error) => {
+    if (error instanceof ExecutionLimit) {
+      return { ...stopAtLimit(error.code, params.onEvent), ok: false, skipped: false, summary: '', artifacts: [] };
+    }
     if (error?.code !== 'E_QUOTA' || error?.reason !== 'document_turn_queue_full') throw error;
     return {
       ok: false,
@@ -2209,7 +2341,7 @@ function executeAgentRunnerTurn(params = {}) {
 }
 
 async function executeAgentRunnerTurnUnlocked(params = {}) {
-  const instruction = String(params.instruction || '');
+  const instruction = String(params.routingPrompt || params.instruction || '');
   // Without an LLM only the PAINT fast-path can deliver: a color plus a style
   // edit ("ponlas rosadas") or an attached/prior pptx to repaint. Creating a
   // NEW deck always requires the LLM (content must match the topic), so a
@@ -2236,8 +2368,10 @@ async function executeAgentRunnerTurnUnlocked(params = {}) {
   }
   // Resolve once before dispatch: queued workers and specialists see the same
   // owner-scoped source, even if the conversation advances later.
-  if (params.conversationContext === undefined) {
-    params = { ...params, conversationContext: await loadConversationContext(params) };
+  if (params.standaloneDocument) {
+    params = { ...params, conversationContext: null };
+  } else if (params.conversationContext === undefined) {
+    params = { ...params, conversationContext: await readTurnContext(params) };
   }
   // F4 — genuinely multi-step goals run the hierarchical orchestrator
   // (planner → specialized sub-agents, each a full AgentRunner loop) instead
@@ -2274,37 +2408,50 @@ async function executeAgentRunnerTurnUnlocked(params = {}) {
       };
     }
   }
-  if (isAsyncEnabled() && !params.forceSync && !params.client) {
+  if (isAsyncEnabled() && !params.forceSync && !params.client && params.userId) {
+    let connection;
     try {
-      const { createRedisConnection } = require('../agents/agent-task-queue');
-      const connection = params.redis || createRedisConnection({
-        label: 'agent-runner-pub',
-        enableOfflineQueue: false,
+      connection = params.redis || require('../agents/agent-task-queue').createRedisConnection({
+        label: 'agent-runner-pub', enableOfflineQueue: false,
+        maxRetriesPerRequest: 1, connectTimeout: 5_000, commandTimeout: 5_000,
       });
-      const { jobId } = await enqueueAgentRunnerJob({
-        instruction: params.instruction,
-        userId: params.userId,
-        chatId: params.chatId,
-        fileIds: params.fileIds,
-        model: params.model,
-        pickedModel: params.pickedModel || null,
-        skills: Array.isArray(params.skills) ? params.skills : [],
-        conversationContext: params.conversationContext,
-      }, { connection: params.queueConnection || connection });
-      onEventSafe(params.onEvent, { type: 'stage', label: 'Agente trabajando', tool: 'agent_runner', jobId });
-      return await waitForAgentRunnerJob({
-        jobId,
-        connection,
-        onEvent: params.onEvent,
-        signal: params.signal,
-      });
-    } catch (err) {
-      // User cancellation must unwind, NEVER restart the turn in-process —
-      // waitForAgentRunnerJob has already propagated the cancel to the worker.
-      if (params.signal?.aborted || err?.name === 'AbortError') throw err;
-      try { console.warn('[agent-runner] async path failed, in-process:', err && err.message); } catch (_) { /* ignore */ }
+    } catch { /* No producer exists yet. Local execution is still safe. */ }
+    if (connection) {
+      try {
+        return await runQueuedDocument({
+          instruction: params.instruction,
+          routingPrompt: params.routingPrompt,
+          userId: params.userId,
+          disableMemory: params.disableMemory === true,
+          disableWebSearch: params.disableWebSearch === true,
+          chatId: params.chatId,
+          fileIds: params.fileIds,
+          fileMetadata: params.fileMetadata,
+          model: params.model,
+          pickedModel: params.pickedModel || null,
+          tokenBudget: params.tokenBudget,
+          repairMaxAttempts: params.repairMaxAttempts,
+          ...serializableOptions(params),
+          skills: Array.isArray(params.skills) ? params.skills : [],
+          standaloneDocument: params.standaloneDocument,
+          conversationContext: params.conversationContext,
+        }, {
+          connection, queueConnection: params.queueConnection || connection,
+          onEvent: params.onEvent, signal: params.signal,
+          runLocal: () => runLocalDocument(params),
+        });
+      } finally {
+        if (!params.redis) {
+          try { require('../agents/redis-resilience').disconnectRedisProducer(connection); }
+          catch { /* already closed */ }
+        }
+      }
     }
   }
+  return runLocalDocument(params);
+}
+
+async function runLocalDocument(params) {
   try {
     return await runAgentRunnerForChat(params);
   } catch (err) {
@@ -2328,10 +2475,6 @@ async function executeAgentRunnerTurnUnlocked(params = {}) {
   }
 }
 
-function onEventSafe(onEvent, ev) {
-  try { if (typeof onEvent === 'function') onEvent(ev); } catch (_) { /* ignore */ }
-}
-
 /**
  * /api/doc/generate entry — AgentRunner FIRST, pipeline ONLY when the runner
  * does not claim the request.
@@ -2350,11 +2493,13 @@ function onEventSafe(onEvent, ev) {
 async function runAgentRunnerForDocRoute({
   prisma,
   userId,
+  disableMemory = false,
   chatId = null,
   prompt,
   // Compatibility for callers that specify routing text separately. Prior
   // source material belongs in conversationContext, never in the prompt.
   routingPrompt = null,
+  standaloneDocument = false,
   conversationContext,
   fileIds = [],
   model,
@@ -2369,23 +2514,38 @@ async function runAgentRunnerForDocRoute({
 } = {}) {
   const text = String(prompt || '').trim();
   if (!text) return null;
-  const routingText = String(routingPrompt || '').trim() || text;
+  // The upload client appends an exact, shared editing policy. Its examples
+  // mention unrelated formats and "create", which would bypass edit proofs.
+  // Keep all guidance for the model and ignore only that entire suffix for
+  // routing, edit checks and delivery, never a partial or embedded quotation.
+  const supplied = String(routingPrompt || '').trim() || text;
+  const routingText = fileIds.length && supplied.endsWith(DOCUMENT_EDITING_POLICY)
+    ? supplied.slice(0, -DOCUMENT_EDITING_POLICY.length).trim() || supplied : supplied;
   let prior = false;
   let priorArtifactFormat = null;
-  if (prisma && userId && chatId) {
+  if (!standaloneDocument && prisma && userId && chatId) {
     try {
       prior = await hasConversationArtifacts(prisma, { userId, chatId });
       if (prior) priorArtifactFormat = await getConversationArtifactFormat(prisma, { userId, chatId, instruction: routingText });
     } catch (_) { /* routing falls back to what was read */ }
   }
   if (!shouldRunAgentRunner({ fileIds, hasPriorArtifacts: prior, priorArtifactFormat, text: routingText })) return null;
+  const sendStage = progressObserver(onStage);
+  const memoryOptions = await require('../memory/automatic').documentMemoryOptions(prisma, {
+    userId, disableMemory, standaloneDocument,
+  });
   const ran = await executeAgentRunnerTurn({
     prisma,
     userId,
+    ...memoryOptions,
     chatId,
     fileIds,
     instruction: text,
-    conversationContext,
+    // Grounding guidance appended by the server can mention several formats.
+    // Only the user's original request specifies the files to deliver.
+    ...(routingText !== text ? { routingPrompt: routingText } : {}),
+    standaloneDocument,
+    conversationContext: standaloneDocument ? null : conversationContext,
     model,
     pickedModel,
     client,
@@ -2397,41 +2557,46 @@ async function runAgentRunnerForDocRoute({
       // F3: one canonical stage shape for every runner step (tool_call /
       // tool_result / retry / thought / cancelled), Spanish label + tool name.
       const stage = toStageEvent(ev);
-      if (stage) onEventSafe(onStage, stage);
+      if (stage) sendStage(stage);
     },
   });
   const failure = (reason, detail, message = null) => ({
     agentRunnerClaimed: true,
     failed: true,
+    ...(terminalOutcome(ran) || reason === 'no_llm' ? { retryable: false } : {}),
     reason: String(reason || 'no_output'),
     message: message || buildAgentRunnerFailureMessage(reason, detail),
   });
-  if (!ran || !ran.ok || !Array.isArray(ran.artifacts) || !ran.artifacts.length) {
+  const partial = ran?.partial === true && ran.stoppedReason === 'artifact_persistence_partial';
+  if (!ran || (!ran.ok && !partial) || !Array.isArray(ran.artifacts) || !ran.artifacts.length) {
     const reason = ran?.stoppedReason || 'no_output';
+    if (reason === 'requested_artifact_missing') return failure(reason, null, terminalOutcome(ran));
     // A picked model without a connection is named with the exact cause.
     const unconfigured = String(reason) === 'E_PROVIDER'
       ? await runnerUnconfiguredFailureMessage(pickedModel, { prisma })
       : null;
     return failure(reason, ran?.errorMessage || null, unconfigured);
   }
-  const artifact = ran.artifacts.find((a) => a && a.downloadUrl) || ran.artifacts[0];
-  if (!artifact || !artifact.downloadUrl) {
-    return failure('no_output', 'artifact sin downloadUrl');
-  }
+  if (ran.artifacts.some(a => !a?.downloadUrl)) return failure('no_output', 'artifact sin downloadUrl');
+  const files = ran.artifacts.map(artifact => ({
+    type: 'doc',
+    format: artifact.format,
+    title: artifact.filename,
+    explanation: ran.reviewPending ? 'Archivo guardado. Revisión pendiente.' : 'Archivo generado por el agente.',
+    filename: artifact.filename,
+    artifactId: documentArtifactId(artifact.id),
+    url: artifact.downloadUrl,
+    dataUrl: null,
+    mime: artifact.mime,
+    size: artifact.sizeBytes,
+  }));
   return {
     content: ran.summary,
-    format: artifact.format,
-    file: {
-      type: 'doc',
-      format: artifact.format,
-      title: artifact.filename,
-      explanation: 'Generado y verificado por el agente.',
-      filename: artifact.filename,
-      url: artifact.downloadUrl,
-      dataUrl: null,
-      mime: artifact.mime,
-      size: artifact.sizeBytes,
-    },
+    format: files[0].format,
+    file: files[0],
+    ...(files.length > 1 ? { files } : {}),
+    ...(partial ? { partial: true } : {}),
+    ...(ran.reviewPending ? { reviewPending: true } : {}),
     artifacts: ran.artifacts,
   };
 }
@@ -2443,7 +2608,8 @@ async function runAgentRunnerForDocRoute({
  * that would drop it anyway (the chat sandbox caps uploads at 64 MB) never
  * pull a 1 GB video into this process just to throw it away.
  */
-async function loadFilesByIds({ prisma, userId, fileIds, fileMetadata = [], maxBytesPerFile = null }) {
+async function loadFilesByIds({ prisma, userId, fileIds, fileMetadata = [], maxBytesPerFile = null, signal }) {
+  throwIfAborted(signal);
   if (!prisma?.file || !userId) return [];
   const ids = fileIds.map(String).filter(Boolean);
   if (!ids.length) return [];
@@ -2452,6 +2618,7 @@ async function loadFilesByIds({ prisma, userId, fileIds, fileMetadata = [], maxB
   const rows = await prisma.file.findMany({
     where: { id: { in: ids }, userId: String(userId) },
   });
+  throwIfAborted(signal);
   const rowById = new Map(rows.map((r) => [String(r.id), r]));
   const orderedRows = ids.map((id) => rowById.get(id)).filter(Boolean);
   const out = [];
@@ -2460,6 +2627,7 @@ async function loadFilesByIds({ prisma, userId, fileIds, fileMetadata = [], maxB
   const fs = require('fs/promises');
   const cap = Number(maxBytesPerFile) > 0 ? Number(maxBytesPerFile) : null;
   for (const row of orderedRows) {
+    throwIfAborted(signal);
     const relativePath = metaMap.get(String(row.id))?.relativePath || undefined;
     const declared = Number(row.size);
     if (cap && Number.isFinite(declared) && declared > cap) {
@@ -2473,7 +2641,7 @@ async function loadFilesByIds({ prisma, userId, fileIds, fileMetadata = [], maxB
         buffer = read.buffer;
         await read.cleanup().catch(() => {});
       } else if (row.path) {
-        buffer = await fs.readFile(row.path);
+        buffer = await fs.readFile(row.path, { signal });
       }
       if (Buffer.isBuffer(buffer) && buffer.length) {
         if (cap && buffer.length > cap) {
@@ -2495,8 +2663,8 @@ const { toStageEvent, STAGE_LABELS } = require('./trace');
 function shouldOrchestrate(text, ctx) {
   return require('./orchestrator').shouldOrchestrate(text, ctx);
 }
-function steerAgentOrchestratorRun(runId, message) {
-  return require('./orchestrator').steer(runId, message);
+function steerAgentOrchestratorRun(runId, message, scope) {
+  return require('./orchestrator').steer(runId, message, scope);
 }
 function orchestratorEnabled(env) {
   return require('./orchestrator').orchestratorEnabled(env);
@@ -2535,6 +2703,12 @@ module.exports = {
   toStageEvent,
   STAGE_LABELS,
   runAgentRunner,
+  // Check the same boot-time definitions and live executor switch as the
+  // eventual specialist. This reports capability, not network availability.
+  researcherCanSearch() {
+    return require('./tools').webToolsEnabled()
+      && ['web_search', 'web_fetch'].every(name => TOOL_DEFINITIONS.some(tool => tool.function.name === name));
+  },
   runAgentRunnerForChat,
   runAgentRunnerForDocRoute,
   prepareF8Extras,
@@ -2570,7 +2744,9 @@ module.exports = {
   hasConversationArtifacts,
   getConversationArtifactFormat,
   collectValidOutputs,
+  prepareDelivery,
   assessDelivery,
   missingRequestedSavExcel,
+  requestsSavExcelDelivery,
   completedSavExcelSummary,
 };

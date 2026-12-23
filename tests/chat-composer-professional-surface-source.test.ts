@@ -312,10 +312,10 @@ describe("professional chat composer surface source contract", () => {
     )
     for (const copy of [
       "Seguir la política configurada del agente.",
-      "Lectura dentro de la raíz de la sesión; se bloquean las escrituras y los comandos.",
-      "Sin tools de escritura hasta que exista un revisor de aprobación.",
-      "La computadora sigue acotada a /workspace de esta conversación.",
-      "Sin revisor; los archivos y comandos no tienen restricciones extra.",
+      "Responde en el chat sin ejecutar herramientas ni editar archivos.",
+      "Pide tu aprobación para escribir. Bloquea las ediciones directas sin revisión.",
+      "Limita el trabajo del agente a los recursos de este espacio.",
+      "Autoriza más acciones en esta pestaña. Se mantienen los controles del servidor.",
     ]) {
       assert.ok(permissionMenu.includes(copy), `missing permission description: ${copy}`)
     }

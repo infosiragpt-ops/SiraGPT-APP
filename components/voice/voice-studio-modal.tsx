@@ -862,9 +862,12 @@ function VoicesPanel({
   const [deleting, setDeleting] = React.useState<string | null>(null)
   const [testText, setTestText] = React.useState("Hola, soy tu nueva voz en SiraGPT. ¿Qué creamos hoy?")
   const [testing, setTesting] = React.useState(false)
-  const recorderRef = React.useRef<MediaRecorder | null>(null)
-  const chunksRef = React.useRef<Blob[]>([])
-  const timerRef = React.useRef<number | null>(null)
+  const captureRef = React.useRef<{
+    recorder: MediaRecorder
+    startedAt: number
+    stoppedAt?: number
+    limit?: number
+  } | null>(null)
   const streamRef = React.useRef<MediaStream | null>(null)
   const fileInputRef = React.useRef<HTMLInputElement | null>(null)
 
@@ -894,7 +897,6 @@ function VoicesPanel({
     if (ctx && ctx.state !== "closed") void ctx.close().catch(() => {})
     setLevel(0)
   }, [])
-  const recordingStartRef = React.useRef(0)
   const aliveRef = React.useRef(true)
   React.useEffect(() => {
     aliveRef.current = true
@@ -943,40 +945,37 @@ function VoicesPanel({
   }
   const stopRecording = React.useCallback(() => {
     stopMeter()
-    if (timerRef.current) {
-      window.clearInterval(timerRef.current)
-      timerRef.current = null
+    const capture = captureRef.current
+    captureRef.current = null
+    if (capture) {
+      if (capture.limit != null) window.clearTimeout(capture.limit)
+      capture.stoppedAt = performance.now()
+      if (capture.recorder.state !== "inactive") capture.recorder.stop()
     }
-    const recorder = recorderRef.current
-    if (recorder && recorder.state !== "inactive") recorder.stop()
-    recorderRef.current = null
     streamRef.current?.getTracks().forEach((t) => t.stop())
     streamRef.current = null
     setRecording(false)
   }, [stopMeter])
-  const stopRecordingRef = React.useRef(stopRecording)
-  stopRecordingRef.current = stopRecording
 
-  React.useEffect(() => () => {
-    stopRecordingRef.current()
-  }, [])
+  React.useEffect(() => () => stopRecording(), [stopRecording])
 
   React.useEffect(() => {
-    if (!recording) return
-    const startedAt = recordingStartRef.current || Date.now()
+    const capture = captureRef.current
+    if (!recording || !capture) return
     let frame = 0
     const tick = () => {
-      const seconds = Math.floor((Date.now() - startedAt) / 1000)
+      if (captureRef.current !== capture) return
+      const seconds = Math.floor((performance.now() - capture.startedAt) / 1000)
       setElapsed((current) => (current === seconds ? current : seconds))
       if (seconds >= MAX_RECORD_SECONDS) {
-        stopRecordingRef.current()
+        stopRecording()
         return
       }
       frame = window.requestAnimationFrame(tick)
     }
     frame = window.requestAnimationFrame(tick)
     return () => window.cancelAnimationFrame(frame)
-  }, [recording])
+  }, [recording, stopRecording])
 
   const startMeter = (stream: MediaStream) => {
     stopMeter()
@@ -1024,6 +1023,8 @@ function VoicesPanel({
 
   const startRecording = async () => {
     const requestId = ++selectionRef.current
+    const current = () => aliveRef.current && requestId === selectionRef.current
+    stop()
     setRequestingMic(true)
     try {
       if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices?.getUserMedia) {
@@ -1031,7 +1032,7 @@ function VoicesPanel({
         return
       }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-      if (!aliveRef.current || requestId !== selectionRef.current) {
+      if (!current()) {
         stream.getTracks().forEach((t) => t.stop())
         return
       }
@@ -1041,43 +1042,50 @@ function VoicesPanel({
         MediaRecorder.isTypeSupported(m),
       )
       const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
-      chunksRef.current = []
+      // Recording events can arrive after close, a new take, or a file
+      // selection. Never share chunks or permission callbacks between them.
+      const chunks: Blob[] = []
+      const capture: NonNullable<typeof captureRef.current> = { recorder, startedAt: performance.now() }
+      captureRef.current = capture
       recorder.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) chunksRef.current.push(e.data)
+        if (current() && e.data.size > 0) chunks.push(e.data)
       }
       recorder.onstop = () => {
+        if (captureRef.current === capture) stopRecording()
+        if (!current() || !chunks.length) return
         const type = recorder.mimeType || "audio/webm"
-        const blob = new Blob(chunksRef.current, { type })
+        const blob = new Blob(chunks, { type })
         const ext = /mp4/.test(type) ? "m4a" : /ogg/.test(type) ? "ogg" : "webm"
-        if (blob.size > 0 && aliveRef.current) {
-          const duration = (Date.now() - recordingStartRef.current) / 1000
-          setSample({ blob, filename: `grabacion.${ext}`, source: "record", duration })
-          setLab(null)
-          if (duration < 10) setSampleError("Se requieren al menos 10 segundos de audio")
-          else if (duration <= MAX_RECORD_SECONDS + 0.5) {
-            void analyzeAudioBlob(blob).then((report) => {
-              if (aliveRef.current) setLab(report)
-            })
-          }
+        const duration = ((capture.stoppedAt ?? performance.now()) - capture.startedAt) / 1000
+        setSample({ blob, filename: `grabacion.${ext}`, source: "record", duration })
+        setLab(null)
+        if (duration < 10) setSampleError("Se requieren al menos 10 segundos de audio")
+        else if (duration > MAX_RECORD_SECONDS + 0.5) setSampleError("La muestra debe durar entre 10 y 20 segundos")
+        else {
+          void analyzeAudioBlob(blob).then((report) => {
+            if (current()) setLab(report)
+          })
         }
       }
-      recorderRef.current = recorder
-      selectionRef.current += 1
       setSample(null)
       setLab(null)
       setSampleError("")
       setDetails(false)
       setConsent(false)
       setChecking(false)
-      recordingStartRef.current = Date.now()
       recorder.start(250)
+      // The visual counter may pause in a background tab.
+      capture.limit = window.setTimeout(() => {
+        if (captureRef.current === capture) stopRecording()
+      }, MAX_RECORD_SECONDS * 1000)
       setElapsed(0)
       setRecording(true)
     } catch (err) {
+      if (!current()) return
       toast.error(errorMessage(err, "No se pudo acceder al micrófono"))
       stopRecording()
     } finally {
-      if (aliveRef.current) setRequestingMic(false)
+      if (current()) setRequestingMic(false)
     }
   }
 
@@ -1601,13 +1609,14 @@ function VoicesPanel({
                           </span>
                           <button
                             type="button"
+                            disabled={requestingMic}
                             onClick={() => (playingKey === "sample" ? stop() : play("sample", sample.blob))}
                           >
                             {playingKey === "sample" ? "Detener" : "Escuchar"}
                           </button>
                           <button
                             type="button"
-                            disabled={recording}
+                            disabled={recording || requestingMic}
                             onClick={() => {
                               selectionRef.current += 1
                               stop()
@@ -1637,7 +1646,7 @@ function VoicesPanel({
                         </p>
                         <Button
                           type="button"
-                          disabled={!validSample || recording || checking}
+                          disabled={!validSample || recording || requestingMic || checking}
                           onClick={() => setDetails(true)}
                           className={cn(PRIMARY_BUTTON, "rounded-lg")}
                         >

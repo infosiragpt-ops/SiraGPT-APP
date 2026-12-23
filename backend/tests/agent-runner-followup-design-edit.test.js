@@ -963,7 +963,8 @@ d.save('informe.docx')
   });
   assert.match(client.calls[0][0].content, /DESIGN WORKFLOW/);
   const out = (result.outputs || []).find((o) => o.valid !== false && o.name === 'informe-v2.docx');
-  assert.ok(out, `delivered informe-v2.docx (stopped: ${result.stoppedReason})`);
+  assert.ok(out, `delivered informe-v2.docx (stopped: ${result.stoppedReason}, validation: ${(result.outputs || []).map(o => o.validation?.reason)})`);
+  assert.equal(out.validation?.scope, 'word_presentation_only');
   assert.equal(result.stoppedReason, 'final');
   assert.ok((result.steps || []).some((step) => step.tool === 'verify_visual' && step.ok === true));
   const documentXml = new PizZip(out.buffer).file('word/document.xml').asText();
@@ -999,7 +1000,8 @@ d.save('memoria.docx')
     maxIterations: 6,
   });
   const out = (result.outputs || []).find((o) => o.valid !== false && o.name === 'memoria-v2.docx');
-  assert.ok(out, `delivered memoria-v2.docx (stopped: ${result.stoppedReason})`);
+  assert.ok(out, `delivered memoria-v2.docx (stopped: ${result.stoppedReason}, validation: ${(result.outputs || []).map(o => o.validation?.reason)})`);
+  assert.equal(out.validation?.scope, 'word_presentation_only');
   assert.equal(result.stoppedReason, 'final');
   assert.ok((result.steps || []).some((step) => step.tool === 'verify_visual' && step.ok === true), 'verify_visual passed');
 });

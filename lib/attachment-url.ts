@@ -1,3 +1,9 @@
+import { getNormalizedApiBaseUrl, getSameOriginApiBaseUrl } from "./api-base-url"
+import {
+  authenticatedFetch, authSessionSignal, captureAuthSession, createAuthenticatedFetch,
+  isAuthSessionCurrent, isTrustedSiraApiUrl,
+} from "./authenticated-fetch"
+
 const DEFAULT_BACKEND_ASSET_BASE_URL = "http://localhost:5000";
 
 function stripApiSuffix(value: string) {
@@ -151,36 +157,82 @@ export function appendUploadAuthToken(url: unknown, _token?: string | null) {
 }
 
 
+function parseDownloadTarget(value: string): URL {
+  const raw = value.trim()
+  if (!raw || /[\x00-\x1f]/.test(raw)) throw new Error("invalid_download")
+  const url = new URL(raw, getBrowserOrigin() || DEFAULT_BACKEND_ASSET_BASE_URL)
+  if (!["https:", "http:", "data:", "blob:"].includes(url.protocol) || url.username || url.password) {
+    throw new Error("invalid_download")
+  }
+  return url
+}
+
+function signedObject(url: URL) {
+  return url.protocol === "https:" && url.searchParams.has("X-Amz-Signature") &&
+    url.searchParams.has("X-Amz-Date") && url.searchParams.has("X-Amz-Expires")
+}
+
 export async function refreshPresignedUrl(url: string): Promise<string | null> {
-  const raw = String(url || "").trim()
-  if (!raw) return null
   try {
-    const { authenticatedFetch } = await import("./authenticated-fetch")
-    const { getNormalizedApiBaseUrl } = await import("./api-base-url")
-    const base = getNormalizedApiBaseUrl().replace(/\/+$/, "")
+    const raw = parseDownloadTarget(url)
+    if (!signedObject(raw)) return null
+    const session = captureAuthSession()
+    const base = getSameOriginApiBaseUrl()
     const res = await authenticatedFetch(`${base}/artifacts/re-presign`, {
-      method: "POST",
+      method: "POST", signal: authSessionSignal(), redirect: "error", cache: "no-store",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: raw }),
+      // Never forward a storage credential to the application or its request logs.
+      body: JSON.stringify({ url: raw.origin + raw.pathname }),
     })
     if (!res.ok) return null
     const body = await res.json().catch(() => null) as { url?: unknown } | null
-    const next = typeof body?.url === "string" ? body.url.trim() : ""
-    return next || null
+    const next = typeof body?.url === "string" ? parseDownloadTarget(body.url) : null
+    // A renewal may rotate the signed query but cannot silently switch the
+    // object being downloaded or turn an external GET into a private API call.
+    if (!isAuthSessionCurrent(session) || !next || !signedObject(next) || next.hash ||
+      next.origin !== raw.origin || next.pathname !== raw.pathname) return null
+    return next.href
   } catch {
     return null
   }
 }
 
-export async function fetchWithPresignRetry(
-  url: string,
-  init?: RequestInit,
-): Promise<Response> {
-  const first = await fetch(url, init)
-  if (first.status !== 403 && !isExpiredPresignUrl(url)) return first
-  const next = await refreshPresignedUrl(url)
-  if (!next || next === url) return first
-  return fetch(next, init)
+function fetchDownloadAsset(url: URL, signal: AbortSignal): Promise<Response> {
+  signal.throwIfAborted()
+  if (url.protocol === "https:" || url.protocol === "http:") {
+    const apiBase = process.env.NEXT_PUBLIC_API_URL ? getNormalizedApiBaseUrl() : getSameOriginApiBaseUrl()
+    const apiOrigin = new URL(apiBase, getBrowserOrigin() || DEFAULT_BACKEND_ASSET_BASE_URL).origin
+    const privateOptions = { signal, cache: "no-store", redirect: "error" } as const
+    if (!signedObject(url) && isTrustedSiraApiUrl(url, apiBase)) {
+      return authenticatedFetch(url.href, privateOptions)
+    }
+    if (!signedObject(url) && url.pathname.startsWith("/uploads/") &&
+      (url.origin === getBrowserOrigin() || url.origin === apiOrigin)) {
+      const readUpload = createAuthenticatedFetch({ apiBaseUrl: url.origin })
+      return readUpload(url.href, privateOptions)
+    }
+  }
+  // Public links and storage capabilities must work with no session headers,
+  // even when a caller used to supply its own Authorization header.
+  return fetch(url.href, { signal, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store", redirect: signedObject(url) ? "error" : "follow" })
+}
+
+export async function fetchWithPresignRetry(url: string): Promise<Response> {
+  const session = captureAuthSession()
+  const signal = authSessionSignal()
+  const check = (res: Response) => {
+    if (isAuthSessionCurrent(session)) return res
+    void res.body?.cancel().catch(() => {})
+    throw new DOMException("Session changed", "AbortError")
+  }
+  const target = parseDownloadTarget(url)
+  const first = check(await fetchDownloadAsset(target, signal))
+  if (first.ok || !signedObject(target) || (first.status !== 403 && !isExpiredPresignUrl(url))) return first
+  const next = await refreshPresignedUrl(target.href)
+  check(first)
+  if (!next || next === target.href) return first
+  void first.body?.cancel().catch(() => {})
+  return check(await fetchDownloadAsset(parseDownloadTarget(next), signal))
 }
 
 export function isExpiredPresignUrl(url: unknown, nowMs = Date.now()): boolean {

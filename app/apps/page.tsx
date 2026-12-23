@@ -1,7 +1,7 @@
 "use client"
 
 /**
- * /apps — Claude Code / Codex-style software builder + Enterprise Agents SDK.
+ * /apps — Software builder + Enterprise Agents SDK.
  *
  * Agent-first layout:
  *   - Primary: full-height Codex App Builder (plan → auto-build → preview,
@@ -27,9 +27,9 @@ const CodexAgentPanel = dynamic(
 
 type Tab = "builder" | "agents" | "keys" | "usage"
 
-const TABS: { id: Tab; label: string; icon: React.ElementType; hint?: string }[] = [
-  { id: "builder", label: "Builder", icon: Boxes, hint: "Claude Code mode" },
-  { id: "agents", label: "Agents SDK", icon: Bot, hint: "Enterprise" },
+const TABS: { id: Tab; label: string; icon: React.ElementType }[] = [
+  { id: "builder", label: "Builder", icon: Boxes },
+  { id: "agents", label: "Agents SDK", icon: Bot },
   { id: "keys", label: "API Keys", icon: Key },
   { id: "usage", label: "Usage", icon: BarChart3 },
 ]
@@ -37,9 +37,7 @@ const TABS: { id: Tab; label: string; icon: React.ElementType; hint?: string }[]
 export default function AppsPage() {
   return (
     <AppsGate>
-      <CodeWorkspaceProvider>
-        <AppsShell />
-      </CodeWorkspaceProvider>
+      <AppsShell />
     </AppsGate>
   )
 }
@@ -48,9 +46,9 @@ function AppsShell() {
   const [tab, setTab] = React.useState<Tab>("builder")
 
   return (
-    <div className="flex h-screen min-w-0 flex-col overflow-hidden bg-zinc-950 text-zinc-100">
-      <header className="flex h-11 shrink-0 items-center gap-1 border-b border-white/10 px-2 sm:px-3">
-        <div className="mr-2 hidden items-center gap-1.5 sm:flex">
+    <div data-apps-shell className="flex min-w-0 flex-col overflow-hidden bg-zinc-950 text-zinc-100">
+      <header className="flex min-h-12 min-w-0 shrink-0 items-center gap-1 overflow-x-auto border-b border-white/10 px-2 sm:px-3">
+        <div className="mr-2 hidden shrink-0 items-center gap-1.5 sm:flex">
           <Sparkles className="h-3.5 w-3.5 text-violet-300" />
           <span className="text-xs font-semibold tracking-wide text-zinc-200">SiraGPT APPS</span>
         </div>
@@ -59,24 +57,18 @@ function AppsShell() {
             key={t.id}
             type="button"
             onClick={() => setTab(t.id)}
-            title={t.hint}
+            aria-pressed={tab === t.id}
             className={
-              "flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors sm:px-3 " +
+              "flex min-h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 text-xs font-medium transition-colors sm:min-h-9 sm:px-3 " +
               (tab === t.id
-                ? "bg-violet-500/20 text-violet-100 ring-1 ring-violet-500/40"
+                ? "bg-white/10 text-white ring-1 ring-white/10"
                 : "text-zinc-400 hover:bg-white/5 hover:text-zinc-200")
             }
           >
-            <t.icon className="h-3.5 w-3.5" />
+            <t.icon aria-hidden className="hidden h-3.5 w-3.5 sm:block" />
             <span>{t.label}</span>
           </button>
         ))}
-        <div className="ml-auto hidden items-center gap-2 text-[10px] text-zinc-500 md:flex">
-          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300/90">
-            Claude Code mode
-          </span>
-          <span>Subagents · Plan/Build · Preview · Sandbox · Enterprise SDK</span>
-        </div>
       </header>
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -102,20 +94,20 @@ function AppsShell() {
 }
 
 function AppsGate({ children }: { children: React.ReactNode }) {
-  const { user, isLoading } = useAuth()
+  const { user, isLoading, sessionStatus } = useAuth()
   const router = useRouter()
 
   React.useEffect(() => {
     if (!isLoading && !user) router.replace("/auth/login?next=/apps")
   }, [isLoading, router, user])
 
-  if (isLoading || !user) return <AppsSkeleton />
-  return <>{children}</>
+  if (isLoading || sessionStatus !== "authenticated" || !user?.id) return <AppsSkeleton />
+  return <CodeWorkspaceProvider key={user.id} ownerId={String(user.id)}>{children}</CodeWorkspaceProvider>
 }
 
 function AppsSkeleton() {
   return (
-    <div className="flex h-screen min-w-0 flex-col overflow-hidden bg-zinc-950 text-zinc-100">
+    <div data-apps-shell className="flex min-w-0 flex-col overflow-hidden bg-zinc-950 text-zinc-100">
       <div className="flex h-11 shrink-0 items-center gap-3 border-b border-white/10 px-3">
         <div className="h-4 w-28 animate-pulse rounded bg-white/10" />
         <div className="h-4 w-20 animate-pulse rounded bg-white/10" />

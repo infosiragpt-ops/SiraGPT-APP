@@ -182,9 +182,16 @@ test("a processing failure remains visible below its compact row and retains ret
   const open = row.getByRole("button", { name: `Abrir ${pdfName}`, exact: true })
   await expect(open).toHaveAttribute("aria-disabled", "true")
   await expect(row.getByRole("button", { name: `Reintentar ${pdfName}`, exact: true })).toBeVisible()
-  const openBox = await open.boundingBox()
-  const errorBox = await failure.boundingBox()
-  expect(errorBox!.y).toBeGreaterThanOrEqual(openBox!.y + openBox!.height)
+  // The attachment grows while the error slides in. Reading the two boxes
+  // on different frames can compare positions from different layouts.
+  const status = await failure.getAttribute("id")
+  expect(status).toBeTruthy()
+  await expect(open).toHaveAttribute("aria-describedby", status!)
+  await expect.poll(() => open.evaluate((button, id) => {
+    const message = document.getElementById(id)
+    if (!message) throw Error("No accessible file status")
+    return message.getBoundingClientRect().top - button.getBoundingClientRect().bottom
+  }, status!)).toBeGreaterThanOrEqual(0)
   await composer.screenshot({ path: testInfo.outputPath("document-error.png"), animations: "disabled" })
 })
 

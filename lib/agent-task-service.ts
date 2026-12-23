@@ -1,9 +1,14 @@
 "use client"
 
-import { authenticatedFetch } from "./authenticated-fetch"
+import { taskLaunchLookupPath, taskLaunchReceipt } from "./agent-task-recovery-key"
+import { authenticatedFetch, authSessionSignal, captureAuthSession, isAuthSessionCurrent } from "./authenticated-fetch"
+import { parseQueuedLaunch, type SaveQueuedLaunch } from "./chat/queued-launch"
+import { automaticMemoryRestricted } from "./chat/automatic-memory"
+import { getSameOriginApiBaseUrl } from "./api-base-url"
 import { streamSseJson, agentTaskResumeHeaders } from "./sse-client"
 import { resolveCatalogModel } from "./chat/catalog-model"
 import { upsertMonotonicStep } from "./run-trace"
+import { withTaskOutcome } from "./agent-task-outcome"
 
 /**
  * agent-task-service — SSE adapter for POST /api/agent/task.
@@ -16,7 +21,7 @@ import { upsertMonotonicStep } from "./run-trace"
  *     a single message bubble in sync)
  */
 
-const API_ROOT = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000/api"
+const API_ROOT = getSameOriginApiBaseUrl()
 
 export type AgenticIcon = "python" | "bash" | "search" | "doc" | "verify" | "thought" | "check"
 
@@ -81,7 +86,7 @@ export type AgentTaskEvent =
   | { type: "framework_status"; taskId?: string; version?: string; active?: Record<string, unknown>; frameworks?: Record<string, any>; observability?: Record<string, unknown> | null; ts?: string; seq?: number }
   | { type: "human_approval_required"; taskId?: string; approvalId?: string; tool?: string; action?: string; reason?: string; payload?: Record<string, unknown> | null; ts?: string; seq?: number }
   | { type: "human_approval_resolved"; taskId?: string; approvalId?: string; decision: "approve" | "reject" | "edit" | string; payload?: Record<string, unknown> | null; resolvedBy?: string | null; ts?: string; seq?: number }
-  | { type: "checkpoint"; id?: string; label?: string; message?: string; status?: string; payload?: Record<string, unknown> | null; ts?: string; seq?: number }
+  | { type: "checkpoint"; resumedWebSearch?: boolean; id?: string; label?: string; message?: string; status?: string; payload?: Record<string, unknown> | null; ts?: string; seq?: number }
   | { type: "quality_gate"; id?: string; gate?: string; label?: string; passed: boolean; score?: number | null; overallScore?: number | null; summary?: string; message?: string; payload?: Record<string, unknown> | null; ts?: string; seq?: number }
   | { type: "repair_attempt"; attempt?: number; status?: string; message?: string; ts?: string; seq?: number }
   | { type: "document_policy"; policy?: DocumentPolicy; documentPolicy?: DocumentPolicy; seq?: number }
@@ -108,6 +113,11 @@ export type AgentTaskEvent =
 
 export interface AgentTaskRunArgs {
   goal: string
+  idempotencyKey?: string
+  /** Local queue reservation, completed before a single POST leaves this tab. */
+  onLaunchReceipt?: SaveQueuedLaunch
+  disableMemory?: true
+  permission?: import("./chat/composer-session").ComposerPermissionId
   displayGoal?: string
   systemContract?: string
   files?: string[]
@@ -181,55 +191,54 @@ export class AgentTaskIdleTimeoutError extends Error {
 export class AgentTaskEmptyStreamError extends Error {
   readonly code = "empty_stream"
   constructor() {
-    super("El asistente cerró la respuesta sin generar texto. Reintenta.")
+    super("La respuesta terminó sin texto. Comprueba el resultado de la tarea.")
     this.name = "AgentTaskEmptyStreamError"
   }
 }
 
 export function normalizeAgentTaskErrorMessage(err: unknown): string {
-  const raw = String((err as any)?.message || err || "Agent task failed")
-  if (/failed to fetch|networkerror|load failed|fetch failed/i.test(raw)) {
-    return "El backend se reinició o se perdió la conexión durante la tarea. Reintenta."
+  const data = err && typeof err === "object" ? err as { code?: unknown; message?: unknown; name?: unknown } : {}
+  const raw = typeof data.message === "string" ? data.message.trim() : typeof err === "string" ? err.trim() : ""
+  const code = typeof data.code === "string" ? data.code : ""
+  const fallback = "No se pudo completar la tarea. Comprueba su estado antes de continuar."
+  const detail = code + " " + raw
+  if (/tool_outcome_unknown|queue_outcome_unknown|write_hash_mismatch|retry_outcome_unknown|E_ATTEMPT_UNCONFIRMED/i.test(detail)) {
+    return "Se perdió la confirmación de la acción. Revisa el resultado antes de volver a intentarlo."
   }
-  if (/redis|redis_url/i.test(raw)) {
-    return "Runtime agentico no disponible: Redis no está activo."
-  }
-  if (/idle_timeout|AgentTaskIdleTimeoutError/i.test(raw)) {
-    return "El asistente dejó de enviar actualizaciones. Reintenta el pedido."
-  }
-  if (/worker_stalled|dejó de responder|dejo de responder/i.test(raw)) {
-    return "El worker dejó de responder. La tarea se cerró para que no quede en progreso infinito. Puedes reintentar."
-  }
-  if (/empty_stream|AgentTaskEmptyStreamError/i.test(raw)) {
-    return "El asistente cerró la respuesta sin generar texto. Reintenta."
-  }
-  // ── New friendly maps for common backend failure modes ──────────
-  // 401 / token-related: surface "session expired" instead of a raw
-  // stack trace so the user knows what to do next.
-  if (/\b401\b|unauthorized|invalid[_ -]?token|jwt[_ -]?(expired|invalid)/i.test(raw)) {
-    return "Tu sesión expiró. Inicia sesión de nuevo para continuar."
-  }
-  // 429 / rate-limit: rephrase with the action the user should take.
-  if (/\b429\b|rate[_ -]?limit|too many requests|quota[_ -]?exceeded/i.test(raw)) {
-    return "Has alcanzado el límite del plan. Espera unos minutos o actualiza tu plan."
-  }
-  // 5xx: tell the user it's our side and they can retry.
-  if (/\b50[0-9]\b|internal server error|bad gateway|service unavailable/i.test(raw)) {
-    return "El servidor tuvo un problema. Reintenta en unos segundos."
-  }
-  // Provider-side errors (OpenAI/Anthropic/Gemini) commonly leak
-  // their model name + a vague reason — wrap with a recovery hint.
-  if (/insufficient[_ -]?quota|context[_ -]?length|maximum context length/i.test(raw)) {
-    return "El mensaje superó el contexto del modelo. Acórtalo o divide la consulta."
-  }
-  if (/model.*not.*(?:found|available|exist)|invalid[_ -]?model/i.test(raw)) {
-    return "El modelo seleccionado no está disponible. Cámbialo desde el selector y reintenta."
-  }
-  // Generic "aborted" — the user pressed Stop. Surface a quiet line
-  // instead of "Error: aborted".
-  if (/^aborted$|AbortError|user[_ -]?cancelled/i.test(raw)) {
+  if (data.name === "AbortError" || raw === "aborted" || /AbortError|user[_ -]?cancelled|E_CANCELLED/i.test(detail)) {
     return "Tarea detenida."
   }
+  if (/failed to fetch|networkerror|load failed|fetch failed|stream_closed_without_done|se perdió la conexión durante la tarea/i.test(detail)) {
+    return "Se perdió la conexión. Comprueba el estado de la tarea antes de repetirla."
+  }
+  if (/redis|redis_url/i.test(detail)) return "La cola de tareas no está disponible. Comprueba el estado de la tarea."
+  if (/idle_timeout|AgentTaskIdleTimeoutError|worker_stalled|dejó de responder|dejo de responder|dejó de enviar actualizaciones/i.test(detail)) {
+    return "No hay actualizaciones recientes. Comprueba si la tarea sigue en curso."
+  }
+  if (/empty_stream|AgentTaskEmptyStreamError|cerró la respuesta sin generar texto/i.test(detail)) {
+    return "La respuesta terminó sin texto. Comprueba el resultado de la tarea."
+  }
+  if (/\b401\b|unauthorized|invalid[_ -]?token|jwt[_ -]?(expired|invalid)/i.test(detail)) {
+    return "Tu sesión expiró. Inicia sesión de nuevo para continuar."
+  }
+  if (/insufficient[_ -]?quota|quota[_ -]?exceeded|E_QUOTA/i.test(detail)) {
+    return "No hay cuota disponible para esta operación. Comprueba el estado de la tarea."
+  }
+  if (/\b429\b|rate[_ -]?limit|too many requests/i.test(detail)) {
+    return "Hay demasiadas solicitudes. Espera antes de consultar el estado de la tarea."
+  }
+  if (/\b50[0-9]\b|internal server error|bad gateway|service unavailable/i.test(detail)) {
+    return "El servidor no confirmó el resultado. Comprueba el estado de la tarea."
+  }
+  if (/context[_ -]?length|maximum context length/i.test(detail)) {
+    return "El mensaje superó el contexto del modelo. Acórtalo o divide la consulta."
+  }
+  if (/model.*not.*(?:found|available|exist)|invalid[_ -]?model/i.test(detail)) {
+    return "El modelo seleccionado no está disponible. Cámbialo desde el selector y reintenta."
+  }
+  // Keep short document diagnoses, including quoted selections. Never turn
+  // a transport object, provider dump or stack trace into a task label.
+  if (!raw || raw.length > 600 || /[\r\n]|^\s*[\[{]|\b(?:openai|anthropic|gemini|deepseek|claude|gpt-[\w.-]+|bearer|sk-|model_id|api[_ -]?key|traceback|stack|ECONN\w*)\b|https?:\/\/|(?:^|\s)\/(?:home|tmp|var|workspace|app)\//i.test(raw)) return fallback
   return raw
 }
 
@@ -328,6 +337,7 @@ async function* recoverClosedStreamEvents(
   timeoutMs: number,
   signal?: AbortSignal,
   inFlightMaxMs = DEFAULT_IN_FLIGHT_RECOVERY_MAX_MS,
+  queuedChatId?: string,
 ): AsyncGenerator<AgentTaskEvent> {
   if (!taskId || signal?.aborted || timeoutMs <= 0) return
   const startedAt = Date.now()
@@ -338,7 +348,7 @@ async function* recoverClosedStreamEvents(
   while (!signal?.aborted && Date.now() <= deadline && Date.now() <= hardDeadline) {
     let payload: Awaited<ReturnType<typeof getTaskEvents>> | null = null
     try {
-      payload = await getTaskEvents(taskId, cursor, { signal })
+      payload = await getTaskEvents(taskId, cursor, { signal, readOnly: !!queuedChatId })
     } catch {
       payload = null
     }
@@ -346,6 +356,7 @@ async function* recoverClosedStreamEvents(
     if (payload && payload.ok === false) {
       if (TERMINAL_LOOKUP_STATUSES.has(Number(payload.statusCode) || 0)) return
     } else if (payload?.ok) {
+      if (queuedChatId && (payload.taskId !== taskId || payload.chatId !== queuedChatId)) return
       const events = Array.isArray(payload.events) ? payload.events : []
       let sawProgress = false
       for (const evt of events) {
@@ -404,15 +415,60 @@ async function* recoverClosedStreamEvents(
 
     const remaining = Math.min(deadline, hardDeadline) - Date.now()
     if (remaining <= 0) break
-    // Leave slack so a fresh/in-flight poll can run again after the wait.
-    await waitForRecoveryPoll(Math.min(CLOSED_STREAM_RECOVERY_POLL_MS, Math.max(20, remaining - 10)), signal)
+    // Tiny recovery windows also need time for a second poll. Ten ms of
+    // slack can be lost to one render or a busy event loop.
+    const wait = Math.min(CLOSED_STREAM_RECOVERY_POLL_MS, Math.max(20, Math.floor(remaining / 2)))
+    await waitForRecoveryPoll(wait, signal)
   }
 }
 
+// A connection can close after the initial POST was accepted and before
+// its first frame arrived. Only use authenticated GETs to recover that gap.
+async function findAcceptedTask(path: string, serialized: string, ms: number, signal?: AbortSignal, readOnly = false) {
+  if (ms <= 0 || signal?.aborted) return null
+  const lookup = await taskLaunchLookupPath(path, serialized).catch(() => null)
+  if (!lookup || signal?.aborted) return null
+  const timeout = Math.min(10_000, ms)
+  const stop = new AbortController()
+  const onAbort = () => stop.abort()
+  const timer = setTimeout(onAbort, timeout)
+  const end = Date.now() + timeout
+  signal?.addEventListener("abort", onAbort, { once: true })
+  try {
+    for (let attempt = 0; !stop.signal.aborted && Date.now() < end; attempt++) {
+      try {
+        const response = await authenticatedFetch(API_ROOT + lookup, {
+          method: "GET", credentials: "include", cache: "no-store", headers: authHeader(), signal: stop.signal,
+          ...(readOnly ? { redirect: "error" as const } : {}),
+        }, { retryTransient: false, singleDispatch: readOnly })
+        if (stop.signal.aborted) return null
+        if (response.status === 200) {
+          const value = await response.json()
+          return value?.ok === true && typeof value.taskId === "string" &&
+            /^[a-zA-Z0-9_-]{1,120}$/.test(value.taskId) ? value.taskId as string : null
+        }
+        if (![202, 404, 502, 503, 504].includes(response.status)) return null
+        // A missing receipt can be a race with admission. Bound retries on
+        // older servers and on requests that never made it to the server.
+        if (response.status === 404 && attempt >= 3) return null
+      } catch { /* transient transport failure or cancellation */ }
+      await waitForRecoveryPoll(Math.min(200 * (attempt + 1), 1000, Math.max(1, end - Date.now())), stop.signal)
+    }
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener("abort", onAbort)
+    stop.abort()
+  }
+  return null
+}
+
 export async function* runIterator(args: AgentTaskRunArgs): AsyncGenerator<AgentTaskEvent> {
-  const { signal, idleTimeoutMs, closedStreamRecoveryMs, inFlightRecoveryMaxMs, endpoint, ...body } = args
+  const { signal: parent, idleTimeoutMs, closedStreamRecoveryMs, inFlightRecoveryMaxMs, endpoint, onLaunchReceipt, ...body } = args
+  const session = onLaunchReceipt ? captureAuthSession() : null
+  const signal = session ? (parent ? AbortSignal.any([parent, authSessionSignal()]) : authSessionSignal()) : parent
   const locked = resolveCatalogModel(body.model || "deepseek-v4-flash")
   body.model = locked.name
+  if (automaticMemoryRestricted(authSessionSignal())) body.disableMemory = true
   const postPath = endpoint && endpoint.trim() ? endpoint.trim() : "/agent/task"
   const idleMs = typeof idleTimeoutMs === "number" && idleTimeoutMs > 0
     ? idleTimeoutMs
@@ -434,27 +490,6 @@ export async function* runIterator(args: AgentTaskRunArgs): AsyncGenerator<Agent
     else signal.addEventListener("abort", onUpstreamAbort, { once: true })
   }
 
-  const resp = await authenticatedFetch(`${API_ROOT}${postPath}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...authHeader() },
-    body: JSON.stringify(body),
-    signal: internal.signal,
-  }).finally(() => {
-    // The signal listener stays attached for the lifetime of the
-    // generator — only remove the abort hook here on a fast failure
-    // (the response itself never began streaming).
-  })
-  if (!resp.ok) {
-    let msg = `HTTP ${resp.status}`
-    try {
-      const j = await resp.json()
-      if (j?.error) msg = j.error
-      else if (j?.errors?.[0]?.msg) msg = j.errors[0].msg
-    } catch { /* non-JSON */ }
-    throw new Error(msg)
-  }
-  if (!resp.body) throw new Error("Stream body missing")
-
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   let timedOut = false
 
@@ -472,42 +507,84 @@ export async function* runIterator(args: AgentTaskRunArgs): AsyncGenerator<Agent
   let lastSeq = 0
   let terminalSeen = false
 
+  let transportError: unknown
+  let indeterminate = false
   try {
+    const serialized = JSON.stringify(body)
+    if (onLaunchReceipt && session) {
+      // Fingerprint the final wire payload after model pinning and the memory
+      // veto. Reconstructing this later from current settings is unreliable.
+      const valid = () => !signal?.aborted && isAuthSessionCurrent(session) &&
+        (body.disableMemory === true || !automaticMemoryRestricted(authSessionSignal()))
+      const launch = parseQueuedLaunch(await taskLaunchReceipt(postPath, serialized).catch(() => null), body.chatId || null)
+      if (!launch || !valid() || await onLaunchReceipt(launch).catch(() => false) !== true || !valid()) {
+        throw new Error("No se pudo reservar la tarea. Revisa el mensaje en la cola.")
+      }
+    }
     armIdleTimer()
     try {
-      for await (const event of streamSseJson<AgentTaskEvent>(resp.body, {
+      const resp = await authenticatedFetch(API_ROOT + postPath, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeader() },
+        body: serialized,
         signal: internal.signal,
-        // Reset the idle timer on every successful chunk — even an
-        // empty heartbeat keeps the stream alive.
-        onChunk: armIdleTimer,
-      })) {
-        taskId = eventTaskId(event) || taskId
-        lastSeq = Math.max(lastSeq, eventSeq(event))
-        terminalSeen = terminalSeen || isTerminalEvent(event)
-        yield event
+        ...(onLaunchReceipt ? { redirect: "error" as const } : {}),
+      }, onLaunchReceipt ? { singleDispatch: true, csrfSignal: internal.signal } : undefined)
+      if (!resp.ok) {
+        indeterminate = [502, 503, 504].includes(resp.status)
+        let msg = "HTTP " + resp.status
+        try {
+          const j = await resp.json()
+          if (j?.message) msg = j.message
+          else if (j?.error) msg = j.error
+          else if (j?.errors?.[0]?.msg) msg = j.errors[0].msg
+        } catch { /* non-JSON */ }
+        if (!indeterminate) {
+          // A definite rejection (including a 409) must never attach an
+          // older run merely because its error message mentions a network.
+          throw Object.assign(new Error(msg), { rejected: true })
+        }
+        throw new Error(msg)
       }
-      if (!terminalSeen && taskId && !signal?.aborted) {
-        for await (const event of recoverClosedStreamEvents(taskId, lastSeq, recoveryMs, signal, inFlightMaxMs)) {
+      if (resp.body) {
+        for await (const event of streamSseJson<AgentTaskEvent>(resp.body, {
+          signal: internal.signal,
+          onChunk: armIdleTimer,
+        })) {
+          if (signal?.aborted) return
+          taskId = eventTaskId(event) || taskId
           lastSeq = Math.max(lastSeq, eventSeq(event))
           terminalSeen = terminalSeen || isTerminalEvent(event)
           yield event
-          if (terminalSeen) break
         }
       }
-    } catch (err: any) {
-      if (signal?.aborted) throw err
-      if (taskId && !terminalSeen && isRecoverableAgentTaskStreamDrop(err, { timedOut })) {
-        for await (const event of recoverClosedStreamEvents(taskId, lastSeq, recoveryMs, signal, inFlightMaxMs)) {
-          lastSeq = Math.max(lastSeq, eventSeq(event))
-          terminalSeen = terminalSeen || isTerminalEvent(event)
-          yield event
-          if (terminalSeen) return
-        }
-        if (terminalSeen) return
-      }
-      if (timedOut) throw new AgentTaskIdleTimeoutError(idleMs)
-      throw err
+    } catch (err) {
+      if (signal?.aborted) return
+      if (terminalSeen) return
+      if ((err as { rejected?: boolean })?.rejected ||
+          (!indeterminate && !isRecoverableAgentTaskStreamDrop(err, { timedOut }))) throw err
+      transportError = err
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer)
     }
+
+    if (terminalSeen || signal?.aborted) return
+    if (!taskId && body.idempotencyKey) {
+      taskId = await findAcceptedTask(postPath, serialized, recoveryMs, signal, !!onLaunchReceipt)
+    }
+    if (signal?.aborted) return
+    if (taskId) {
+      for await (const event of recoverClosedStreamEvents(taskId, lastSeq, recoveryMs, signal, inFlightMaxMs,
+        onLaunchReceipt ? body.chatId : undefined)) {
+        if (signal?.aborted) return
+        yield event
+        if (isTerminalEvent(event)) return
+      }
+    }
+    if (signal?.aborted) return
+    if (timedOut) throw new AgentTaskIdleTimeoutError(idleMs)
+    if (transportError) throw transportError
+    if (body.idempotencyKey) throw new Error("No se pudo confirmar el resultado. Revisa la tarea en el chat antes de reenviarla.")
   } finally {
     if (idleTimer) clearTimeout(idleTimer)
     if (signal) signal.removeEventListener("abort", onUpstreamAbort)
@@ -518,6 +595,7 @@ export interface AgentTaskState {
   meta?: { taskId?: string; goal?: string; model?: string; runtimeModel?: string; runtimeProvider?: string; tools?: string[]; executionProfile?: Record<string, unknown>; intentAlignmentProfile?: Record<string, unknown>; taskPlan?: Record<string, unknown>; frameworks?: AgentFrameworkStatus; assistantMessageId?: string }
   steps: Array<{
     id: string
+    activeStepId?: string
     label: string
     icon?: AgenticIcon
     // The model's natural-language reasoning for this step (1-2 sentences),
@@ -532,6 +610,7 @@ export interface AgentTaskState {
     detail?: string
     toolCalls: Array<{
       tool: string
+      stepId?: string
       preview?: string
       language?: string
       codePreview?: string
@@ -552,7 +631,7 @@ export interface AgentTaskState {
   frameworks?: AgentFrameworkStatus | null
   observability?: Record<string, unknown> | null
   approvals: AgentApprovalState[]
-  checkpoints: Array<{ id: string; label: string; status: string; payload?: Record<string, unknown> | null; ts?: string }>
+  checkpoints: Array<{ resumedWebSearch?: boolean; id: string; label: string; status: string; payload?: Record<string, unknown> | null; ts?: string }>
   qualityGates: Array<{ id: string; label: string; passed: boolean; score?: number | null; summary?: string; payload?: Record<string, unknown> | null; ts?: string }>
   repairs: Array<{ attempt: number; status: string; message: string; ts?: string }>
   finalText: string
@@ -648,6 +727,7 @@ export function reduceEvent(prevState: AgentTaskState, evt: AgentTaskEvent): Age
           id: evt.id || `checkpoint-${(state.checkpoints || []).length + 1}`,
           label: evt.label || evt.message || "Checkpoint",
           status: evt.status || "saved",
+          ...(evt.status === "resumed" && evt.resumedWebSearch === true ? { resumedWebSearch: true } : {}),
           ts: evt.ts,
         }].slice(-20),
       }
@@ -716,7 +796,7 @@ export function reduceEvent(prevState: AgentTaskState, evt: AgentTaskEvent): Age
       return {
         ...state,
         steps: state.steps.map((step) =>
-          step.id === updateId
+          (step.activeStepId || step.id) === updateId && step.status === "running"
             ? {
               ...step,
               label: (evt as { label?: string }).label || step.label,
@@ -729,7 +809,7 @@ export function reduceEvent(prevState: AgentTaskState, evt: AgentTaskEvent): Age
     }
     case "tool_call": {
       const callStepId = evt.stepId || `tool-${state.steps.length + 1}`
-      const callSteps = state.steps.some(s => s.id === callStepId)
+      const callSteps = state.steps.some(s => s.id === callStepId || s.activeStepId === callStepId)
         ? state.steps
         : [...state.steps, {
           id: callStepId,
@@ -741,17 +821,17 @@ export function reduceEvent(prevState: AgentTaskState, evt: AgentTaskEvent): Age
       return {
         ...state,
         steps: callSteps.map(s =>
-          s.id === callStepId
+          s.id === callStepId || s.activeStepId === callStepId
             // Keep the preview (e.g. the search query) — the Claude-style
             // trace renders it as the visible line for the tool call.
-            ? { ...s, toolCalls: [...s.toolCalls, { tool: evt.tool, preview: evt.preview }] }
+            ? { ...s, toolCalls: [...s.toolCalls, { tool: evt.tool, preview: evt.preview, ...(s.activeStepId ? { stepId: callStepId } : {}) }] }
             : s
         ),
       }
     }
     case "tool_output": {
       const outputStepId = evt.stepId || `tool-${state.steps.length + 1}`
-      const outputSteps = state.steps.some(s => s.id === outputStepId)
+      const outputSteps = state.steps.some(s => s.id === outputStepId || s.activeStepId === outputStepId)
         ? state.steps
         : [...state.steps, {
           id: outputStepId,
@@ -772,18 +852,19 @@ export function reduceEvent(prevState: AgentTaskState, evt: AgentTaskEvent): Age
       return {
         ...state,
         steps: outputSteps.map(s => {
-          if (s.id !== outputStepId) return s
+          if (s.id !== outputStepId && s.activeStepId !== outputStepId) return s
           const calls = [...s.toolCalls]
           // Attach the output to the most recent unattached call for this tool.
           let attached = false
           for (let i = calls.length - 1; i >= 0; i--) {
-            if (calls[i].tool === evt.tool && (!calls[i].output || isPartial)) {
+            if (calls[i].tool === evt.tool && (!calls[i].output || isPartial) &&
+                (!s.activeStepId || (calls[i].stepId || s.id) === outputStepId)) {
               if (!isPartial) calls[i] = { ...calls[i], output }
               attached = true
               break
             }
           }
-          if (!attached && !isPartial) calls.push({ tool: evt.tool, output })
+          if (!attached && !isPartial) calls.push({ tool: evt.tool, output, ...(s.activeStepId ? { stepId: outputStepId } : {}) })
           return { ...s, toolCalls: calls }
         }),
       }
@@ -793,7 +874,7 @@ export function reduceEvent(prevState: AgentTaskState, evt: AgentTaskEvent): Age
       return {
         ...state,
         steps: state.steps.map(s =>
-          s.id === evt.id ? { ...s, status: (evt as { ok?: boolean }).ok === false ? "error" : "done" } : s
+          (s.activeStepId || s.id) === evt.id ? { ...s, status: (evt as { ok?: boolean }).ok === false ? "error" : "done" } : s
         ),
       }
     case "file_artifact": {
@@ -837,7 +918,7 @@ export function reduceEvent(prevState: AgentTaskState, evt: AgentTaskEvent): Age
       return { ...state, finalText: evt.markdown }
     case "done":
     case "run.succeeded":
-      return { ...state, done: true, stoppedReason: (evt as { stoppedReason?: string }).stoppedReason, currentActivity: null }
+      return withTaskOutcome({ ...state, done: true, stoppedReason: evt.stoppedReason, currentActivity: null })
     case "error":
     case "run.failed":
       return { ...state, done: true, error: (evt as { message?: string }).message || "run_failed", currentActivity: null }
@@ -912,7 +993,7 @@ export async function runStream(args: AgentTaskRunArgs, cbs: RunStreamCallbacks 
 
 export async function cancelTask(taskId: string): Promise<{ ok: boolean; taskId?: string; status?: string; error?: string }> {
   const resp = await authenticatedFetch(`${API_ROOT}/agent/task/${encodeURIComponent(taskId)}/cancel`, {
-    method: "POST",
+    method: "POST", credentials: "include", signal: AbortSignal.timeout(15_000),
     headers: { "Content-Type": "application/json", ...authHeader() },
   })
   let payload: any = null
@@ -921,21 +1002,38 @@ export async function cancelTask(taskId: string): Promise<{ ok: boolean; taskId?
   } catch {
     payload = null
   }
-  if (!resp.ok) {
-    return { ok: false, error: payload?.error || `HTTP ${resp.status}` }
+  if (!resp.ok || payload?.ok === false || payload?.taskId !== taskId || payload?.status !== "cancelled") {
+    return { ok: false, error: payload?.error || "cancel_not_confirmed" }
   }
-  return { ok: true, taskId: payload?.taskId, status: payload?.status }
+  return { ok: true, taskId, status: payload.status }
 }
 
-export async function retryTask(taskId: string): Promise<{ ok: boolean; taskId?: string; jobId?: string; status?: string; queue?: string; error?: string }> {
-  const resp = await authenticatedFetch(`${API_ROOT}/agent/task/${encodeURIComponent(taskId)}/retry`, {
-    method: "POST",
+export type AgentRetryOption = {
+  attemptId: string
+  mode: "resume" | "restart"
+}
+
+/** This is a new execution. Never replay this POST to discover whether it ran. */
+export async function retryTask(
+  taskId: string, attemptId: string, chatId: string, permission: import("./chat/composer-session").ComposerPermissionId,
+  signal?: AbortSignal,
+) {
+  if (!chatId.trim() || !attemptId.trim() || attemptId.length > 256) return { ok: false as const }
+  const response = await authenticatedFetch(`${API_ROOT}/agent/task/${encodeURIComponent(taskId)}/retry`, {
+    method: "POST", credentials: "include", signal,
     headers: { "Content-Type": "application/json", ...authHeader() },
-  })
-  let payload: any = null
-  try { payload = await resp.json() } catch { payload = null }
-  if (!resp.ok) return { ok: false, error: payload?.error || `HTTP ${resp.status}` }
-  return { ok: true, taskId: payload?.taskId, jobId: payload?.jobId, status: payload?.status, queue: payload?.queue }
+    body: JSON.stringify({
+      attemptId, chatId, permission,
+      ...(automaticMemoryRestricted(authSessionSignal()) ? { disableMemory: true } : {}),
+    }),
+  }, { singleDispatch: true })
+  const receipt = await response.json().catch(() => null)
+  if (!response.ok || receipt?.ok !== true || receipt.taskId !== taskId ||
+      receipt.status !== "queued" || typeof receipt.jobId !== "string" || !receipt.jobId.trim() ||
+      !Number.isSafeInteger(receipt.after) || receipt.after < 0) {
+    return { ok: false as const, statusCode: response.status }
+  }
+  return { ok: true as const, taskId, jobId: receipt.jobId as string, after: receipt.after as number }
 }
 
 export async function resolveApproval(
@@ -957,10 +1055,14 @@ export async function resolveApproval(
 export async function getTaskEvents(
   taskId: string,
   after = 0,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; readOnly?: boolean } = {},
 ): Promise<{
   ok: boolean
   events: AgentTaskEvent[]
+  taskId?: string
+  chatId?: string | null
+  jobId?: string | null
+  retry?: { allowed: boolean; mode?: string | null; attemptId?: string; reason?: string }
   status?: string
   statusCode?: number
   streamState?: AgentTaskState
@@ -971,15 +1073,21 @@ export async function getTaskEvents(
   const resp = await authenticatedFetch(`${API_ROOT}/agent/task/${encodeURIComponent(taskId)}/events?after=${encodeURIComponent(String(after))}`, {
     method: "GET",
     credentials: "include",
+    cache: "no-store",
     headers: { ...authHeader(), ...agentTaskResumeHeaders(after ? String(after) : null) },
     signal: options.signal,
-  })
+    ...(options.readOnly ? { redirect: "error" as const } : {}),
+  }, { singleDispatch: options.readOnly })
   let payload: any = null
   try { payload = await resp.json() } catch { payload = null }
-  if (!resp.ok) return { ok: false, events: [], statusCode: resp.status, error: payload?.error || `HTTP ${resp.status}` }
+  if (!resp.ok || !payload || payload.ok === false) return { ok: false, events: [], statusCode: resp.status, error: payload?.error || `HTTP ${resp.status}` }
   return {
     ok: true,
-    events: payload?.events || [],
+    taskId: payload?.taskId,
+    chatId: payload?.chatId,
+    jobId: payload?.jobId,
+    retry: payload?.retry,
+    events: Array.isArray(payload?.events) ? payload.events : [],
     status: payload?.status,
     streamState: payload?.streamState,
     lastError: typeof payload?.lastError === "string" ? payload.lastError : undefined,

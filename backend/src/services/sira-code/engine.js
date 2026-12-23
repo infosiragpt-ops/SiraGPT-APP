@@ -16,6 +16,8 @@ const {
   createSession,
   getSession,
   requireOwnedSession,
+  requireIdle,
+  withSessionOperation,
   switchAgent: switchStoredAgent,
   abortSession,
   publicSession,
@@ -85,15 +87,15 @@ function emitAgentSwitch(session, nextAgentId) {
 
 function switchAgent(id, agentId, userId) {
   const session = requireOwnedSession(id, userId);
+  requireIdle(session);
   emitAgentSwitch(session, agentId);
   return publicSession(session);
 }
 
 async function prompt(id, text, opts = {}) {
   const session = requireOwnedSession(id, opts.userId);
-  if (opts.agent) emitAgentSwitch(session, opts.agent);
-  if (opts.permission != null) session.permission = opts.permission;
   const result = await runPrompt(session, text, {
+    prepare: opts.agent ? () => emitAgentSwitch(session, opts.agent) : undefined,
     llmTurn: opts.llmTurn,
     model: opts.model,
     maxSteps: opts.maxSteps,
@@ -101,7 +103,7 @@ async function prompt(id, text, opts = {}) {
     signal: opts.signal,
     chip: opts.chip,
     attachments: opts.attachments,
-    permission: opts.permission != null ? opts.permission : session.permission,
+    permission: opts.permission,
   });
   return sanitizePublicObject({
     ...result,
@@ -112,8 +114,9 @@ async function prompt(id, text, opts = {}) {
 
 function abort(id, userId) {
   const session = requireOwnedSession(id, userId);
+  const alreadyCancelled = session.status === 'cancelled';
   abortSession(session);
-  stageEvent(session, 'cancelled', { label: 'Cancelado' });
+  if (!alreadyCancelled) stageEvent(session, 'cancelled', { label: 'Cancelado' });
   return { ok: true, session: publicSession(session) };
 }
 
@@ -137,7 +140,8 @@ async function listFiles(id, userId) {
 
 async function resolvePermission(id, permissionId, decision, userId, extras = {}) {
   const session = requireOwnedSession(id, userId);
-  const payload = await resolveSessionPermission(session, permissionId, decision, extras);
+  const payload = await withSessionOperation(session, undefined, () =>
+    resolveSessionPermission(session, permissionId, decision, extras));
   return publicResolvePayload(payload, session);
 }
 

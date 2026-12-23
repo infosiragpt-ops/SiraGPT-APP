@@ -19,6 +19,7 @@ let createImpl = async (args) => ({ id: 'run-1', projectId: args.projectId, mode
 const restoreRunService = mockResolvedModule(require.resolve('../src/services/codex/run-service'), {
   RunServiceError,
   createRun: async (args) => { calls.push(['createRun', args]); return createImpl(args); },
+  resolveToolPermission: async args => { calls.push(['resolve', args]); return { id: args.runId }; },
   cancelRun: async (args) => { calls.push(['cancelRun', args]); return { id: args.runId, status: 'cancelled' }; },
   cancelRunFamily: async (args) => {
     calls.push(['cancelRunFamily', args]);
@@ -135,4 +136,33 @@ test('GET /projects/:id/runs lists project runs', async () => {
   assert.equal(res.status, 200);
   assert.equal(res.body.runs.length, 1);
   assert.equal(res.headers['cache-control'], 'no-store');
+});
+
+test('reviewing an interrupted approval uses a distinct request with no vote', async () => {
+  const path = '/api/codex/runs/run-1/tool-permission';
+  const body = { permissionId: 'perm-one', userId: 'other' };
+  await request(app()).post(path).send({ ...body, decision: 'review' }).expect(400);
+  await request(app()).post(path + '/review').send({ ...body, decision: 'allow' }).expect(400);
+  await request(app()).post(path + '/review').send(body).expect(200);
+  await request(app()).post(path).send({ ...body, decision: 'deny' }).expect(200);
+  assert.deepEqual(calls.filter(row => row[0] === 'resolve').map(row => row[1]),
+    ['review', 'deny'].map(decision => ({ userId: 'u-1', runId: 'run-1', permissionId: 'perm-one', decision })));
+});
+
+test('Apps plan receipts accept only a scoped plan UUID and ignore client-selected ownership/internal keys', async () => {
+  const path = '/api/codex/projects/p1/runs';
+  const clientRequestId = 'c925658a-12a7-48a5-bba2-e3a26b9f8c55';
+  const access = await request(app()).get('/api/codex/access').expect(200);
+  assert.equal(access.body.planReceipts, true);
+  assert.equal(access.body.toolPermissionReview, true);
+  await request(app()).post(path).send({ mode: 'plan', clientRequestId: 'invalid' }).expect(400);
+  await request(app()).post(path).send({ mode: 'build', planRunId: 'p', clientRequestId }).expect(400);
+  await request(app()).post(path).send({ mode: 'plan', clientRequestId,
+    userId: 'other', projectId: 'other', idempotencyKey: 'internal' }).expect(201);
+  const runs = calls.filter(c => c[0] === 'createRun');
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0][1].clientRequestId, clientRequestId);
+  assert.equal(runs[0][1].userId, 'u-1');
+  assert.equal(runs[0][1].projectId, 'p1');
+  assert.equal(runs[0][1].idempotencyKey, undefined);
 });

@@ -851,8 +851,8 @@ async function resolveTranscriptionFileIds(prisma, {
 // behaviour — they only make sense on the chat's document. Prod 2026-09-27:
 // «cuando es 2+2?» re-attached the chat's (a+b)² screenshot to the new
 // message and re-sent it to the model.
-const DOC_QUESTION_RE = /\b(qu[eé]|cu[aá]l(es)?|c[oó]mo|cu[aá]ndo|d[oó]nde|qui[eé]n(es)?|cu[aá]nto?s?|por qu[eé]|what|which|who|where|when|how|why|resume|res[uú]men|res[uú]me\w*|resumir|explica\w*|expl[ií]ca\w*|analiza\w*|an[aá]li[sz]\w*|de qu[eé] trata|menciona|dice|trata|contiene|summary|about|tell me)\b/i;
-const DOC_EDIT_RE = /\b(agrega\w*|a[ñn]ad\w*|borr\w*|elimin\w*|quit\w*|reemplaz\w*|complet\w*|rellen\w*|corrig\w*|edit[ae]\w*|modific\w*|insert\w*|cambi\w*)\b/i;
+const DOC_QUESTION_RE = /\b(revis(?:a|ar|alo|ala|ame)|qu[eé]|cu[aá]l(es)?|c[oó]mo|cu[aá]ndo|d[oó]nde|qui[eé]n(es)?|cu[aá]nto?s?|por qu[eé]|what|which|who|where|when|how|why|resume|res[uú]men|res[uú]me\w*|resumir|explica\w*|expl[ií]ca\w*|analiza\w*|an[aá]li[sz]\w*|de qu[eé] trata|menciona|dice|trata|contiene|summary|about|tell me)\b/i;
+const DOC_EDIT_RE = /\b(agrega\w*|a[ñn]ad\w*|borr\w*|elimin\w*|quit\w*|reemplaz\w*|complet(?:a|e|ar)(?:me|lo|la|los|las|le)?|rellen\w*|corrig\w*|edit[ae]\w*|modific\w*|insert\w*|cambi\w*)\b/i;
 const DOC_REFERENCE_RE = /\b(documento|archivo|adjunto|fichero|pdf|word|docx?|excel|xlsx?|hoja|tabla|pptx?|diapositivas?|presentaci[oó]n|informe|reporte|tesis|investigaci[oó]n|art[ií]culo|t[ií]tulo|autor(es|a)?|objetivos?|conclusi[oó]n(es)?|resultados?|metodolog[ií]a|marco te[oó]rico|introducci[oó]n|antecedentes|justificaci[oó]n|hip[oó]tesis|variables?|secci[oó]n|cap[ií]tulo|p[aá]gina|p[aá]rrafo|anexos?|referencias|bibliograf[ií]a|celda|columna|fila|contenido|texto|imagen|foto|captura|transcripci[oó]n|audio|video|document|file|attachment|title|author|report|paper|page|section|chapter|research|de arriba|anterior|previo|mismo|misma)\b|\b(res[uú]me|expl[ií]ca|anal[ií]za|trad[uú]ce|revisa|corrige|l[eé]e)(lo|la|los|las)\b|\bde qu[eé] trata\b|\bqu[eé] dice\b/i;
 
 function looksLikeDocumentFollowupQuestion(text) {

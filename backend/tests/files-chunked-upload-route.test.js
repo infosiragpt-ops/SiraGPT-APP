@@ -184,6 +184,228 @@ describe('chunked upload HTTP · resume, idempotent complete, disk safety', () =
     assert.equal(anonymous.status, 401);
   });
 
+  test('a legacy upload can resume the same index in smaller PUTs without a second file or job', async () => {
+    const app = buildApp();
+    const partSize = 8 * MB;
+    const header = auth.authHeader;
+    const size = 2 * partSize + 19;
+    const root = '/api/files/upload/chunked';
+    const init = await request(app).post(root + '/init').set('Authorization', header)
+      .send({ name: 'legacy.mp3', mimeType: 'audio/mpeg', size, chunkSize: 2 * partSize });
+    assert.equal(init.status, 201);
+    const { uploadId } = init.body;
+    const url = root + '/' + uploadId;
+    const status = () => request(app).get(url).set('Authorization', header);
+    const sendPart = (n, buffer, owner = header) => request(app).put(url + '/0?part=' + n)
+      .set('Authorization', owner).type('application/octet-stream').send(buffer);
+    const finish = () => request(app).post(url + '/complete').set('Authorization', header).send({});
+    assert.equal((await putChunk(app, header, uploadId, 1, Buffer.alloc(19, 0x22))).status, 200);
+    const before = await status();
+    assert.equal(before.body.chunkSize, 2 * partSize);
+    assert.equal(before.body.partSize, partSize);
+    assert.deepEqual(before.body.receivedParts, {});
+    assert.deepEqual(before.body.received, [1]);
+    for (const part of ['0&part=1', '0.5', '', '-1', '2']) {
+      const bad = await sendPart(part, Buffer.alloc(1));
+      assert.equal(bad.status, 400);
+      assert.equal(bad.body.code, 'bad_chunk_part');
+    }
+    const other = installAuthSessionMock({ id: 'http-user-2', email: 'other@example.com' });
+    try {
+      assert.equal((await sendPart(0, Buffer.alloc(1), other.authHeader)).status, 404);
+    } finally {
+      other.restore();
+    }
+    const tail = Buffer.alloc(partSize, 0x33);
+    const first = await sendPart(1, tail);
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.body, { uploadId, index: 0, part: 1, chunkComplete: false, received: 1, totalChunks: 2 });
+    assert.deepEqual((await sendPart(1, tail)).body, first.body, 'lost ACK is safe to repeat');
+    const progress = await status();
+    assert.deepEqual(progress.body.received, [1]);
+    assert.equal(progress.body.receivedBytes, 19);
+    assert.deepEqual(progress.body.receivedParts, { 0: [1] });
+    assert.match(progress.headers['cache-control'], /no-store/);
+    assert.equal((await finish()).body.code, 'chunks_missing');
+    assert.equal(creates, 0);
+    assert.equal(enqueued.length, 0);
+    tail[tail.length - 1]++;
+    const conflict = await sendPart(1, tail);
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.code, 'chunk_part_conflict');
+    const final = await sendPart(0, mp3Bytes(partSize));
+    assert.equal(final.status, 200);
+    assert.deepEqual(final.body, { uploadId, index: 0, part: 0, chunkComplete: true, received: 2, totalChunks: 2 });
+    const done = await status();
+    assert.deepEqual(done.body.receivedParts, {});
+    assert.deepEqual(done.body.received, [0, 1]);
+    assert.equal(done.body.receivedBytes, size);
+    const file = await finish();
+    assert.equal(file.status, 200);
+    assert.equal(file.body.files[0].success, true);
+    assert.equal(file.body.files[0].size, size);
+    assert.equal((await finish()).body.replayed, true);
+    assert.equal(creates, 1);
+    assert.equal(enqueued.length, 1);
+  });
+
+  test('only verified requests send interim progress, retaining both success and conflict status', async t => {
+    const app = express();
+    const pulses = [];
+    app.use((req, res, next) => {
+      const write = res.writeProcessing.bind(res);
+      res.writeProcessing = (...args) => {
+        write(...args);
+        pulses.push([req.method, res.headersSent]);
+      };
+      next();
+    });
+    app.use(buildApp());
+    const header = auth.authHeader;
+    const { uploadId } = (await initUpload(app, header, { size: 47 })).body;
+    const url = '/api/files/upload/chunked/' + uploadId;
+    const body = mp3Bytes(47);
+    assert.equal((await putChunk(app, header, uploadId, 0, body)).status, 200);
+    const digest = require('node:crypto').createHash('sha256').update(body).digest('hex');
+    const store = require('../src/services/chunked-upload-store');
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    for (const method of ['getChunkedUploadStatus', 'completeChunkedUpload']) {
+      const original = store[method];
+      t.mock.method(store, method, options => {
+        t.mock.timers.tick(10_000);
+        return original(options);
+      });
+    }
+    const api = request(app);
+    assert.equal((await api.get(url).set('Authorization', header)).status, 200);
+    assert.equal((await api.get(url + '?verifyContent=1').set('Authorization', header)).status, 200);
+    const finish = hash => api.post(url + '/complete-verified').set('Authorization', header).send({ expectedSha256: [hash] });
+    assert.equal((await finish('0'.repeat(64))).status, 409);
+    assert.equal(creates, 0);
+    assert.equal((await finish(digest)).body.contentVerified, true);
+    assert.equal((await api.post(url + '/complete').set('Authorization', header).send({})).body.replayed, true);
+    assert.equal(creates, 1);
+    t.mock.timers.tick(60_000);
+    assert.deepEqual(pulses, [['GET', false], ['POST', false], ['POST', false]]);
+  });
+
+  test('verified recovery checks confirmed ranges before finalize or replay and rejects remote or deleted files', async () => {
+    const app = buildApp();
+    const { createHash } = require('node:crypto');
+    const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+    const header = auth.authHeader;
+    const root = '/api/files/upload/chunked';
+    const init = await request(app).post(root + '/init').set('Authorization', header)
+      .send({ name: 'legacy.mp3', mimeType: 'audio/mpeg', size: 8 * MB + 33, chunkSize: 16 * MB });
+    assert.equal(init.status, 201);
+    const { uploadId } = init.body;
+    const url = root + '/' + uploadId;
+    const status = (query = '?verifyContent=1', who = header) => request(app).get(url + query).set('Authorization', who);
+    const put = (number, bytes) => request(app).put(url + '/0?part=' + number)
+      .set('Authorization', header).type('application/octet-stream').send(bytes);
+    const finish = (expectedSha256, who = header) => request(app).post(url + '/complete-verified')
+      .set('Authorization', who).send({ expectedSha256 });
+    const first = mp3Bytes(8 * MB);
+    const tail = Buffer.alloc(33, 0x67);
+    const expected = [digest(first), digest(tail)];
+    const wrong = [digest(tail), digest(first)];
+    assert.equal((await status('')).body.contentProof, undefined, 'normal GET has no proof overhead');
+    assert.equal((await status('?verifyContent=1&verifyContent=1')).status, 400);
+    assert.deepEqual((await status()).body.contentProof, { version: 1, ranges: [] });
+    assert.equal((await put(1, tail)).status, 200);
+    const partial = await status();
+    assert.equal(partial.status, 200);
+    assert.match(partial.headers['cache-control'], /no-store/);
+    assert.deepEqual(partial.body.contentProof, { version: 1, ranges: [{ offset: 8 * MB, length: tail.length, sha256: expected[1] }] });
+    assert.deepEqual(partial.body.received, []);
+    assert.deepEqual(partial.body.receivedParts, { 0: [1] });
+    assert.equal((await finish(expected)).body.code, 'chunks_missing');
+    assert.equal((await put(0, first)).status, 200);
+    const active = await status();
+    assert.deepEqual(active.body.contentProof, { version: 1, ranges: [
+      { offset: 0, length: first.length, sha256: expected[0] },
+      { offset: first.length, length: tail.length, sha256: expected[1] },
+    ] });
+    for (const proof of [undefined, null, 'text', [expected[0]], [expected[0], 'A'.repeat(64)]]) {
+      const bad = await finish(proof);
+      assert.equal(bad.status, 400);
+      assert.equal(bad.body.code, 'bad_content_proof');
+    }
+    const conflict = await finish(wrong);
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.code, 'upload_content_conflict');
+    assert.equal(conflict.body.contentVerified, undefined);
+    assert.equal(creates, 0);
+    assert.equal(enqueued.length, 0);
+    assert.deepEqual((await status()).body, active.body, 'no changes after a mismatch or verification GET');
+    const other = installAuthSessionMock({ id: 'http-user-2', email: 'other@example.com' });
+    try {
+      assert.equal((await status('?verifyContent=1', other.authHeader)).status, 404);
+      assert.equal((await finish(expected, other.authHeader)).status, 404);
+    } finally {
+      other.restore();
+    }
+    const pair = await Promise.all([finish(expected), finish(expected)]);
+    const completed = pair.find(r => !r.body.replayed);
+    const repeated = pair.find(r => r.body.replayed);
+    assert.equal(repeated?.body.contentVerified, true);
+    assert.equal(repeated.body.files[0].id, 'file-1');
+    assert.equal(completed.status, 200, JSON.stringify(completed.body));
+    assert.equal(completed.body.contentVerified, true);
+    assert.equal(completed.body.files[0].id, 'file-1');
+    assert.match(completed.headers['cache-control'], /no-store/);
+    const done = await status();
+    assert.equal(done.body.completed, true);
+    assert.deepEqual(done.body.contentProof, active.body.contentProof);
+    assert.equal((await finish(wrong)).body.code, 'upload_content_conflict');
+    const replay = await finish(expected);
+    assert.equal(replay.body.replayed, true);
+    assert.equal(replay.body.contentVerified, true);
+    assert.equal(replay.body.files[0].id, 'file-1');
+
+    const row = rows.get('file-1');
+    const local = row.path;
+    row.path = 's3://example.invalid/synthetic.mp3';
+    assert.ok(fs.existsSync(local), 'a leftover local copy does not prove the current remote object');
+    for (const response of [await status(), await finish(expected)]) {
+      assert.equal(response.status, 503);
+      assert.equal(response.body.code, 'upload_content_unavailable');
+      assert.equal(response.body.contentProof, undefined);
+      assert.equal(response.body.contentVerified, undefined);
+      assert.match(response.headers['cache-control'], /no-store/);
+    }
+    row.path = local;
+    row.deletedAt = new Date();
+    assert.equal((await status()).status, 404);
+    assert.equal((await finish(expected)).status, 404);
+    row.deletedAt = null;
+    fs.unlinkSync(local);
+    assert.equal((await status()).status, 503);
+    assert.equal((await finish(expected)).status, 503);
+    assert.equal(creates, 1);
+    assert.equal(enqueued.length, 1);
+  });
+
+  test('verified completion accepts 1280 SHA-256 entries in JSON and refuses larger or shorter vectors', async () => {
+    const app = buildApp();
+    const { authHeader } = auth;
+    const root = '/api/files/upload/chunked';
+    const chunkSize = 8 * MB;
+    const size = 1280 * chunkSize;
+    // Only empty metadata is created. No 10 GiB payload or backing file.
+    fsPromises.statfs = async () => ({ bsize: MB, bavail: 2 * 10240 });
+    const init = await request(app).post(root + '/init').set('Authorization', authHeader)
+      .send({ name: 'legacy.mp3', mimeType: 'audio/mpeg', size, chunkSize });
+    assert.equal(init.status, 201);
+    const finish = count => request(app).post(root + '/' + init.body.uploadId + '/complete-verified')
+      .set('Authorization', authHeader).send({ expectedSha256: Array(count).fill('b'.repeat(64)) });
+    assert.equal((await finish(1280)).body.code, 'chunks_missing');
+    assert.equal((await finish(1279)).body.code, 'bad_content_proof');
+    assert.equal((await finish(1281)).body.code, 'bad_content_proof');
+    assert.equal(creates, 0);
+    assert.equal(enqueued.length, 0);
+  });
+
   test('a repeated complete returns the same File row without a second insert or transcription', async () => {
     const app = buildApp();
     const size = MB + 10;
@@ -361,4 +583,36 @@ describe('multipart upload gate · media cap vs document cap (MAX_FILE_SIZE=50)'
     const leftovers = fs.existsSync(userDir) ? fs.readdirSync(userDir).filter((f) => !f.startsWith('.')) : [];
     assert.deepEqual(leftovers, [], 'the partial document is removed');
   });
+});
+
+test('verification pulses stop after completion, a failed read, a closed connection or unsupported transport', async t => {
+  const { withUploadVerificationPulse } = require('../src/middleware/upload-verification-pulse');
+  const { EventEmitter } = require('node:events');
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  for (const mode of ['normal', 'operation-error', 'close', 'finish', 'sent', 'write-error', 'unsupported']) {
+    const res = new EventEmitter();
+    let pulses = 0;
+    if (mode !== 'unsupported') {
+      res.writeProcessing = () => {
+        pulses++;
+        if (mode === 'write-error') throw new Error('transport stopped');
+      };
+    }
+    const operation = withUploadVerificationPulse(res, async () => {
+      t.mock.timers.tick(9999);
+      assert.equal(pulses, 0);
+      t.mock.timers.tick(1);
+      if (mode === 'close' || mode === 'finish') res.emit(mode);
+      if (mode === 'sent') res.headersSent = true;
+      t.mock.timers.tick(20_000);
+      if (mode === 'operation-error') throw new Error('incomplete read');
+      return 409;
+    });
+    if (mode === 'operation-error') await assert.rejects(operation, /incomplete read/);
+    else assert.equal(await operation, 409);
+    assert.equal(res.listenerCount('close'), 0);
+    assert.equal(res.listenerCount('finish'), 0);
+    t.mock.timers.tick(30_000);
+    assert.equal(pulses, mode === 'unsupported' ? 0 : (mode === 'normal' || mode === 'operation-error') ? 3 : 1, mode);
+  }
 });

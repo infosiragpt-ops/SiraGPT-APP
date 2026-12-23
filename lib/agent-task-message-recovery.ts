@@ -47,3 +47,24 @@ export function findRecoveredAgentAssistantIndex(
   }
   return -1;
 }
+
+/** The steps card cancels a task, not the latest foreground stream. A
+ * recovered task has no attached controller. Its poll must remain active
+ * to observe the server's final state before another turn can start. */
+export function abortAttachedTask(
+  taskId: string,
+  idsByChat: ReadonlyMap<string, string>,
+  controllers: ReadonlyMap<string, AbortController>,
+): boolean {
+  if (!taskId) return false
+  let owner: string | undefined
+  for (const [chat, id] of idsByChat) {
+    if (id !== taskId) continue
+    if (owner !== undefined) return false
+    owner = chat
+  }
+  const controller = owner ? controllers.get(owner) : undefined
+  if (!controller || controller.signal.aborted) return false
+  controller.abort()
+  return true
+}

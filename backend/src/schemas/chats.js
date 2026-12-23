@@ -13,7 +13,7 @@ const { z } = require('zod');
 const CHAT_MESSAGE_ROLES = ['USER', 'ASSISTANT'];
 const MAX_CHAT_TITLE_CHARS = 500;
 const MAX_MODEL_ID_CHARS = 120;
-const MAX_IDEMPOTENCY_KEY_CHARS = 200;
+const { MAX_IDEMPOTENCY_KEY_CHARS, normalizeTurnIdentifier } = require('../utils/turn-identifier');
 const MAX_MESSAGE_CONTENT_CHARS = (() => {
   const fromEnv = Number(process.env.SIRAGPT_MAX_MESSAGE_CHARS);
   return Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : 100_000;
@@ -23,7 +23,8 @@ const IdempotencyKeySchema = z
   .string()
   .trim()
   .min(1, { message: 'chats.idempotency_key.required' })
-  .max(MAX_IDEMPOTENCY_KEY_CHARS, { message: 'chats.idempotency_key.too_long' });
+  .max(MAX_IDEMPOTENCY_KEY_CHARS, { message: 'chats.idempotency_key.too_long' })
+  .refine(key => Boolean(normalizeTurnIdentifier(key)), { message: 'chats.idempotency_key.invalid' });
 
 // Models accepted by /api/ai/generate — keep this list loose (any non-empty
 // string up to a sane cap) because the model catalog evolves and we don't

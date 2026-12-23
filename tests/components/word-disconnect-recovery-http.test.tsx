@@ -11,7 +11,7 @@ import { clearDocumentEditDurations } from "@/lib/document-editor-timing"
  * - Spawns an isolated Express backend (`word-http-server-harness.js`) on 127.0.0.1:0.
  * - Uses the REAL `ApiClient` (`lib/api.ts`) + REAL `useDocumentEditorChat` hook over real HTTP.
  * - Simulates client-side TCP/SSE stream disconnects while the isolated server keeps running.
- * - Counts exact HTTP `POST /api/ai/document-edit`, `GET /pending-stream`, backend engine executions,
+ * - Counts exact HTTP `POST /api/ai/document-edit`, `GET /document-edit/receipt`, backend engine executions,
  *   and enforces a negative control against double-launching while disconnected/recovering.
  *
  * Scope boundary: Express routers, SSE, auth middleware, DOCX engine and artifact storage are REAL;
@@ -35,9 +35,10 @@ interface ServerMetrics {
 function startHarness(): Promise<{ proc: ChildProcessWithoutNullStreams; info: HarnessInfo }> {
   return new Promise((resolve, reject) => {
     const script = path.resolve(process.cwd(), "backend/tests/helpers/word-http-server-harness.js")
-    const proc = spawn(process.execPath, [script], {
+    const guard = path.resolve(process.cwd(), "scripts/workspace-qa/loopback.cjs")
+    const proc = spawn(process.execPath, ["--require", guard, script], {
       cwd: path.resolve(process.cwd(), "backend"),
-      env: { PATH: process.env.PATH || "", HOME: process.env.HOME || "", TMPDIR: process.env.TMPDIR || "/tmp" },
+      env: { NODE_ENV: "test", PATH: process.env.PATH || "", HOME: process.env.HOME || "", TMPDIR: process.env.TMPDIR || "/tmp" },
       stdio: ["pipe", "pipe", "pipe"],
     })
     let buf = ""
@@ -92,6 +93,28 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
   const realFetch = globalThis.fetch.bind(globalThis)
   const originalNextPublicApiUrl = process.env.NEXT_PUBLIC_API_URL
 
+  function observeReceipts(info: HarnessInfo, key: string) {
+    const endpoint = `${info.origin}/api/chats/${info.chatId}/document-edit/receipt`
+    const attempts: Array<{ exact: boolean; status?: number }> = []
+    const request = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (!url.includes("/document-edit/receipt")) return realFetch(input, init)
+      const attempt: typeof attempts[number] = { exact: url === endpoint && init?.method === "GET" &&
+        new Headers(init.headers).get("Idempotency-Key") === key && !init.body && init.cache === "no-store" }
+      attempts.push(attempt)
+      const response = await realFetch(input, init)
+      attempt.status = response.status
+      return response
+    }
+    return {
+      request,
+      statuses: () => {
+        expect(attempts.every(item => item.exact)).toBe(true)
+        return attempts.map(item => item.status)
+      },
+    }
+  }
+
   afterEach(() => {
     cleanup()
     globalThis.fetch = realFetch
@@ -101,10 +124,11 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
     clearDocumentEditDurations()
   })
 
-  it("mid-stream disconnect triggers automatic /pending-stream recovery with 1 POST, 1 engine run, zero idle gap, and blocks double-launch", async () => {
+  it("mid-stream disconnect triggers automatic receipt recovery with 1 POST, 1 engine run, zero idle gap, and blocks double-launch", async () => {
     const { proc, info } = await startHarness()
     try {
       const { apiClient, useDocumentEditorChat } = await loadClientModules(info.origin, info.token)
+      const receipts = observeReceipts(info, "idem-cut-1")
 
       const uploadRes = await realFetch(`${info.origin}/_test/upload-fictitious`, { method: "POST" })
       const { fileId, originalHash } = await uploadRes.json() as { fileId: string; originalHash: string }
@@ -115,7 +139,7 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
       let cutTriggered = false
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input)
-        const resp = await realFetch(input, init)
+        const resp = await receipts.request(input, init)
         if (!cutTriggered && init?.method === "POST" && url.endsWith("/ai/document-edit") && resp.ok && resp.body) {
           cutTriggered = true
           const upstream = resp.body.getReader()
@@ -182,8 +206,9 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
       })
 
       // Launch the single Word edit; client socket will drop right after `start`.
-      await act(async () => {
-        await view.result.current.start(
+      let running!: Promise<boolean>
+      act(() => {
+        running = view.result.current.start(
           "Cambia solo la primera aparición de «alta» por «media».",
           [{ id: fileId, name: "Recuperacion_Ficticia.docx" }],
           "idem-cut-1",
@@ -194,13 +219,17 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
       })
 
       // Confirm server is still running inside beforeEdit and client has NOT become idle prematurely.
-      await realFetch(`${info.origin}/_test/wait-before-edit`)
+      await act(async () => {
+        await realFetch(`${info.origin}/_test/wait-before-edit`)
+      })
 
-      // Wait for the client UI to AUTOMATICALLY poll /pending-stream (no manual call!).
-      await waitFor(async () => {
-        const m = await (await realFetch(`${info.origin}/_test/metrics`)).json() as ServerMetrics
-        expect(m.http.getPendingStream).toBeGreaterThanOrEqual(2)
+      // Confirm the recovered stream and exact read before releasing the edit.
+      await waitFor(() => {
+        expect(cutTriggered).toBe(true)
+        expect(receipts.statuses()).toContain(202)
+        expect(view.result.current.currentChat.messages[1]?.documentEditMeta?.recovered).toBe(true)
       }, { timeout: 5000 })
+      expect(busyEvents).toHaveLength(1)
 
       // Must NOT have released busy state during disconnect→recovery handoff!
       expect(idleEvents.length).toBe(0)
@@ -240,7 +269,12 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
       expect(recoveringAssistants[0].documentEditMeta?.recovered).toBe(true)
 
       // Release server edit so it finishes and persists the edited Word copy.
-      await realFetch(`${info.origin}/_test/release`, { method: "POST" })
+      await act(async () => {
+        await realFetch(`${info.origin}/_test/release`, { method: "POST" })
+        await running
+      })
+      expect(receipts.statuses().at(-1)).toBe(200)
+      expect(receipts.statuses().filter(status => status === 200)).toHaveLength(1)
 
       // UI automatically detects completion, reloads persisted messages, notifies recovery complete, and becomes idle.
       await waitFor(() => {
@@ -251,6 +285,8 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
       const finalMetrics = await (await realFetch(`${info.origin}/_test/metrics`)).json() as ServerMetrics
       // Exactly 1 UI POST + 1 intentional rogue control POST = 2 total HTTP POSTs, and EXACTLY 1 engine/usage/quota execution!
       expect(finalMetrics.http.postDocumentEdit).toBe(2)
+      expect(finalMetrics.http.getPendingStream).toBe(1)
+      expect(onDocumentDelivered).toHaveBeenCalledExactlyOnceWith(info.chatId, finalMetrics.messages[1].files)
       expect(finalMetrics.http.postStopStream).toBe(0)
       expect(finalMetrics.http.getChat).toBeGreaterThanOrEqual(1)
       expect(finalMetrics.counts).toEqual({ engine: 1, usage: 1, quota: 1 })
@@ -288,31 +324,36 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
     }
   }, 30_000)
 
-  it("true drop-vs-completion race: server finishes BEFORE first /pending-stream poll (returns documentEdit: null), UI still reconciles automatically with 1 POST and 1 execution", async () => {
+  it("true drop-vs-completion race: server finishes BEFORE first receipt GET (returns terminal 200), UI still reconciles automatically with 1 POST and 1 execution", async () => {
     const { proc, info } = await startHarness()
     try {
       const { apiClient, useDocumentEditorChat } = await loadClientModules(info.origin, info.token)
+      const receipts = observeReceipts(info, "idem-race-1")
 
       const uploadRes = await realFetch(`${info.origin}/_test/upload-fictitious`, { method: "POST" })
       const { fileId, originalHash } = await uploadRes.json() as { fileId: string; originalHash: string }
 
-      // Sever client SSE stream right after `start`, AND delay the first `/pending-stream` poll
-      // until the server has ALREADY persisted the completed turn (forcing `documentEdit: null` on poll #1).
+      // Sever client SSE stream right after `start`, AND delay the first receipt GET
+      // until the server has ALREADY persisted the completed turn (forcing a terminal receipt on read #1).
       let cutTriggered = false
-      let firstPendingPollDelayed = false
+      let firstReceiptDelayed = false
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input)
-        if (!firstPendingPollDelayed && url.includes("/pending-stream")) {
-          firstPendingPollDelayed = true
-          // Wait until server finished and persisted both USER + ASSISTANT messages.
-          for (let i = 0; i < 60; i += 1) {
-            const m = await (await realFetch(`${info.origin}/_test/metrics`)).json() as ServerMetrics
-            if (m.messages.length >= 2) break
-            await new Promise((r) => setTimeout(r, 25))
-          }
-          return realFetch(input, init)
+        if (!firstReceiptDelayed && url.includes("/document-edit/receipt")) {
+          // Wait for the transaction to close, even on a busy CPU. If the
+          // receipt deadline expires, never release a stale GET from the gate.
+          await waitFor(async () => {
+            const metrics = await realFetch(`${info.origin}/_test/metrics`, { signal: init?.signal })
+            const { messages } = await metrics.json() as ServerMetrics
+            expect(messages[0]?.metadata?.documentEdit?.state).toBe("closed")
+            expect(messages[1]?.role).toBe("ASSISTANT")
+            expect(messages[1]?.files).toHaveLength(1)
+          }, { timeout: 6500, interval: 100 })
+          init?.signal?.throwIfAborted()
+          firstReceiptDelayed = true
+          return receipts.request(input, init)
         }
-        const resp = await realFetch(input, init)
+        const resp = await receipts.request(input, init)
         if (!cutTriggered && init?.method === "POST" && url.endsWith("/ai/document-edit") && resp.ok && resp.body) {
           cutTriggered = true
           const upstream = resp.body.getReader()
@@ -371,7 +412,10 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
 
       const finalMetrics = await (await realFetch(`${info.origin}/_test/metrics`)).json() as ServerMetrics
       expect(finalMetrics.http.postDocumentEdit).toBe(1)
-      expect(finalMetrics.http.getPendingStream).toBeGreaterThanOrEqual(1)
+      expect(cutTriggered).toBe(true)
+      expect(firstReceiptDelayed).toBe(true)
+      expect(receipts.statuses()).toEqual([200])
+      expect(finalMetrics.http.getPendingStream).toBe(1)
       expect(finalMetrics.http.getChat).toBeGreaterThanOrEqual(1)
       expect(finalMetrics.http.postStopStream).toBe(0)
       expect(finalMetrics.counts).toEqual({ engine: 1, usage: 1, quota: 1 })
@@ -382,10 +426,11 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
     }
   }, 30_000)
 
-  it("pre-start transport drop + transient /pending-stream error still recovers automatically with 1 POST, 1 execution, zero idle gap, and blocks double-launch", async () => {
+  it("pre-start transport drop + transient receipt error still recovers automatically with 1 POST, 1 execution, zero idle gap, and blocks double-launch", async () => {
     const { proc, info } = await startHarness()
     try {
       const { apiClient, useDocumentEditorChat } = await loadClientModules(info.origin, info.token)
+      const receipts = observeReceipts(info, "idem-prestart-1")
 
       const uploadRes = await realFetch(`${info.origin}/_test/upload-fictitious`, { method: "POST" })
       const { fileId, originalHash } = await uploadRes.json() as { fileId: string; originalHash: string }
@@ -393,7 +438,7 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
 
       // Drop client fetch with a TypeError BEFORE returning the SSE Response (so `start` never arrives),
       // AFTER the isolated server has already admitted the POST and entered `beforeEdit`.
-      // Also fail the VERY FIRST `/pending-stream` poll with a transient network error to verify retry resilience.
+      // Also fail the first receipt GET with a transient network error to verify retry resilience.
       let droppedPreStart = false
       let failedFirstPoll = false
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -401,16 +446,16 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
         if (!droppedPreStart && init?.method === "POST" && url.endsWith("/ai/document-edit")) {
           droppedPreStart = true
           // Fire the real POST, wait until server admits it, then simulate client TCP reset before any SSE frame arrives.
-          const realRespPromise = realFetch(input, init)
+          const realRespPromise = receipts.request(input, init)
           await realFetch(`${info.origin}/_test/wait-before-edit`)
           void realRespPromise.then((r) => r.body?.cancel().catch(() => {})).catch(() => {})
           throw new TypeError("TCP reset before SSE start frame")
         }
-        if (droppedPreStart && !failedFirstPoll && url.includes("/pending-stream")) {
+        if (droppedPreStart && !failedFirstPoll && url.includes("/document-edit/receipt")) {
           failedFirstPoll = true
           throw new TypeError("transient network blip on first recovery poll")
         }
-        return realFetch(input, init)
+        return receipts.request(input, init)
       }) as typeof fetch
 
       const idleEvents: number[] = []
@@ -436,18 +481,22 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
         return { ...editor, currentChat }
       })
 
-      await act(async () => {
-        await view.result.current.start(
+      let running!: Promise<boolean>
+      act(() => {
+        running = view.result.current.start(
           "Cambia la segunda aparición de «alta» por «media».",
           [{ id: fileId, name: "Recuperacion_Ficticia.docx" }],
           "idem-prestart-1",
         )
       })
 
-      // Recovery retries past the first transient failure and reaches `/pending-stream`.
-      await waitFor(async () => {
-        const m = await (await realFetch(`${info.origin}/_test/metrics`)).json() as ServerMetrics
-        expect(m.http.getPendingStream).toBeGreaterThanOrEqual(1)
+      // The first attempted read failed in transit. A fresh GET must
+      // confirm the active turn before the held engine is released.
+      await waitFor(() => {
+        expect(droppedPreStart).toBe(true)
+        expect(failedFirstPoll).toBe(true)
+        expect(receipts.statuses()).toContain(202)
+        expect(view.result.current.currentChat.messages[1]?.documentEditMeta?.recovered).toBe(true)
       }, { timeout: 6000 })
 
       // Still busy (zero premature idle gap) and double-launch is blocked locally without a 2nd POST!
@@ -461,7 +510,12 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
       // Single assistant bubble (matched by streamId, not duplicated!).
       expect(view.result.current.currentChat.messages.filter((m: any) => m.role === "ASSISTANT")).toHaveLength(1)
 
-      await realFetch(`${info.origin}/_test/release`, { method: "POST" })
+      await act(async () => {
+        await realFetch(`${info.origin}/_test/release`, { method: "POST" })
+        await running
+      })
+      expect(receipts.statuses().at(-1)).toBe(200)
+      expect(receipts.statuses().filter(status => status === 200)).toHaveLength(1)
 
       await waitFor(() => {
         expect(onRecoveryCompleted).toHaveBeenCalledWith(info.chatId)
@@ -471,7 +525,7 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
       const finalMetrics = await (await realFetch(`${info.origin}/_test/metrics`)).json() as ServerMetrics
       expect(finalMetrics.http.postDocumentEdit).toBe(1)
       expect(finalMetrics.http.postStopStream).toBe(0)
-      expect(finalMetrics.http.getPendingStream).toBeGreaterThanOrEqual(2)
+      expect(finalMetrics.http.getPendingStream).toBe(1)
       expect(finalMetrics.http.getChat).toBeGreaterThanOrEqual(1)
       expect(finalMetrics.counts).toEqual({ engine: 1, usage: 1, quota: 1 })
       expect(finalMetrics.currentOriginalHash).toBe(originalHash)
@@ -497,15 +551,18 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
     const { proc, info } = await startHarness()
     try {
       const { apiClient, useDocumentEditorChat } = await loadClientModules(info.origin, info.token)
+      const receipts = observeReceipts(info, "idem-offline-1")
       const uploadRes = await realFetch(`${info.origin}/_test/upload-fictitious`, { method: "POST" })
       const { fileId, originalHash } = await uploadRes.json() as { fileId: string; originalHash: string }
 
+      let posts = 0
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input)
         if (init?.method === "POST" && url.endsWith("/ai/document-edit")) {
+          posts += 1
           throw new TypeError("offline before POST reached server")
         }
-        return realFetch(input, init)
+        return receipts.request(input, init)
       }) as typeof fetch
 
       const idleEvents: number[] = []
@@ -540,13 +597,16 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
       expect(onRecoveryCompleted).not.toHaveBeenCalled()
       const finalMetrics = await (await realFetch(`${info.origin}/_test/metrics`)).json() as ServerMetrics
       expect(finalMetrics.http.postDocumentEdit).toBe(0)
-      // 1 passive mount check + 1 post-disconnect check (read-only).
-      expect(finalMetrics.http.getPendingStream).toBeGreaterThanOrEqual(1)
-      expect(finalMetrics.http.getPendingStream).toBeLessThanOrEqual(2)
-      expect(finalMetrics.http.getChat).toBe(1)
+      expect(posts).toBe(1)
+      // Only the initial discovery and bounded exact receipt checks. Nothing
+      // authorizes replaying the write or treating a different answer as this one.
+      expect(finalMetrics.http.getPendingStream).toBe(1)
+      expect(receipts.statuses()).toEqual([404, 404, 404, 404])
+      expect(finalMetrics.http.getChat).toBe(0)
+      expect(finalMetrics.messages).toHaveLength(0)
       expect(finalMetrics.counts).toEqual({ engine: 0, usage: 0, quota: 0 })
       expect(finalMetrics.currentOriginalHash).toBe(originalHash)
-      expect(view.result.current.currentChat.messages[1].content).toContain("offline before POST reached server")
+      expect(view.result.current.currentChat.messages[1].content).toContain("No pude confirmar la edición")
     } finally {
       await stopHarness(proc)
     }

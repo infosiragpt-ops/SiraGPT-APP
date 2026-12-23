@@ -1,10 +1,15 @@
-import { act, cleanup, render } from "@testing-library/react"
+import { act, cleanup, fireEvent, render } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const { transport, emitted } = vi.hoisted(() => ({ transport: vi.fn(), emitted: vi.fn() }))
 vi.mock("@/lib/authenticated-fetch", () => ({ authenticatedFetch: transport }))
 vi.mock("@/lib/api-base-url", () => ({ getSameOriginApiBaseUrl: () => "/api" }))
-vi.mock("@/components/code/agent-computer-shell", () => ({ AgentComputerShell: () => null }))
+vi.mock("@/components/code/agent-computer-shell", () => ({
+  AgentComputerShell: ({ onToggleMaximize }: { onToggleMaximize: () => void }) => <>
+    <button type="button" onClick={onToggleMaximize}>Maximizar</button>
+    <input aria-label="URL" onKeyDown={e => { if (e.key === "Escape") e.preventDefault() }} />
+  </>,
+}))
 vi.mock("@/components/code/department-computer-pane", () => ({ DepartmentComputerPane: () => null }))
 vi.mock("@/components/agentes/coding-preview-pane", () => ({ CodingPreviewPane: () => null }))
 vi.mock("@/components/chat/integrated-browser-bar", () => ({ IntegratedBrowserBar: () => null }))
@@ -20,6 +25,7 @@ vi.mock("@/lib/computer-login-handoff", () => ({
 }))
 
 import ChatAgentComputerPanel from "@/components/chat/chat-agent-computer-panel"
+import { coworkApi } from "@/lib/cowork-api"
 
 const props = { conversationId: "browser-chat", initialDock: "browser" as const, onClose: () => {} }
 const response = (body: unknown = {}) => ({ ok: true, json: async () => body })
@@ -41,8 +47,44 @@ beforeEach(() => {
   vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility)
   transport.mockReset().mockImplementation(async () => response())
   emitted.mockReset()
+  vi.mocked(coworkApi.ensureWorkspace).mockClear()
+  vi.mocked(coworkApi.listScheduledTasks).mockClear()
 })
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks() })
+
+it("provisions routines only for the compact desktop and does not repeat on collapse", async () => {
+  const view = render(<ChatAgentComputerPanel {...props} citationSession={{ current: null }} navigateUrl="https://example.org/source" />)
+  await flush()
+  expect(coworkApi.ensureWorkspace).not.toHaveBeenCalled()
+  expect(coworkApi.listScheduledTasks).not.toHaveBeenCalled()
+  view.unmount()
+  const desktop = render(<ChatAgentComputerPanel {...props} initialDock="desktop" />)
+  await flush()
+  expect(coworkApi.ensureWorkspace).toHaveBeenCalledWith("browser-chat")
+  expect(coworkApi.listScheduledTasks).toHaveBeenCalledWith("cw")
+  fireEvent.click(desktop.getByTestId("chat-computer-expand"))
+  fireEvent.click(desktop.getByTestId("chat-computer-collapse"))
+  await flush()
+  expect(coworkApi.ensureWorkspace).toHaveBeenCalledTimes(1)
+  expect(coworkApi.listScheduledTasks).toHaveBeenCalledTimes(1)
+})
+
+it("only an unclaimed Escape from the computer restores the maximized pane", async () => {
+  const view = render(<><textarea aria-label="Chat" /><ChatAgentComputerPanel {...props} /></>)
+  await flush()
+  const pane = view.getByTestId("chat-agent-computer-panel")
+  const maximize = view.getByRole("button", { name: "Maximizar" })
+  fireEvent.click(maximize)
+  expect(pane).toHaveAttribute("data-full-screen", "1")
+  fireEvent.keyDown(view.getByLabelText("URL"), { key: "Escape" })
+  expect(pane).toHaveAttribute("data-full-screen", "1")
+  fireEvent.keyDown(view.getByLabelText("Chat"), { key: "Escape" })
+  expect(pane).toHaveAttribute("data-full-screen", "1")
+  fireEvent.keyDown(maximize, { key: "Escape", isComposing: true })
+  expect(pane).toHaveAttribute("data-full-screen", "1")
+  fireEvent.keyDown(maximize, { key: "Escape" })
+  expect(pane).toHaveAttribute("data-full-screen", "0")
+})
 
 describe("chat computer auxiliary polling", () => {
   it("does no hidden work and refreshes immediately once visible without forcing a live probe", async () => {

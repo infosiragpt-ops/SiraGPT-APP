@@ -136,14 +136,32 @@ function selectWorkbookWorksheets(workbook, { maxSheets = getXlsxMaxSheets() } =
 }
 
 async function readXlsxFile(filePath) {
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.readFile(filePath);
-  return workbook;
+  // ExcelJS materializes the entire file. Match fileProcessor's in-memory
+  // ceiling here too, before allocating for a direct read or reprocessing.
+  const configured = Number.parseInt(process.env.SIRAGPT_MEMORY_SAFE_MAX_BYTES, 10);
+  const limit = configured > 0 ? configured : 150 * 1024 * 1024;
+  const handle = await require('node:fs/promises').open(filePath, 'r');
+  let buffer;
+  try {
+    const { size } = await handle.stat();
+    if (!Number.isSafeInteger(size) || size <= 0 || size > limit) {
+      throw Object.assign(new Error('El tamaño del libro no permite leerlo en memoria.'), { code: 'XLSX_READ_LIMIT' });
+    }
+    buffer = await handle.readFile();
+    if (buffer.length !== size) throw new Error('El archivo cambió durante la lectura.');
+  } finally {
+    await handle.close();
+  }
+  return readXlsxBuffer(buffer);
 }
 
 async function readXlsxBuffer(buffer) {
   const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(buffer);
+  if (Buffer.isBuffer(buffer) && buffer.includes('xl/drawings/')) {
+    await require('./document-editing/xlsx-read-drawings').loadWithDrawings(workbook, buffer);
+  } else {
+    await workbook.xlsx.load(buffer);
+  }
   return workbook;
 }
 

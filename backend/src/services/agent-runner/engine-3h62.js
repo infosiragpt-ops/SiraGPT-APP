@@ -334,8 +334,8 @@ function resumeGenerateFromPersistedIdClosed({
 }
 
 /**
- * Persist a session checkpoint to disk (and optional store) so a process
- * restart can hydrate instead of relying on an in-memory Map.
+ * Explicit local checkpoint storage. A key identifies the record only.
+ * It cannot establish permission to resume a model conversation.
  */
 function persistSessionCheckpointClosed({
   sessionKey,
@@ -343,7 +343,7 @@ function persistSessionCheckpointClosed({
   store,
   root,
 } = {}) {
-  const key = String(sessionKey || '');
+  const key = typeof sessionKey === 'string' ? sessionKey : '';
   if (!key) return { persisted: false, skipped: true, code: null };
   const rec = {
     sessionKey: key,
@@ -351,7 +351,9 @@ function persistSessionCheckpointClosed({
     at: Date.now(),
   };
   if (store instanceof Map) store.set(key, rec);
-  else if (store && typeof store === 'object') store[key] = rec;
+  else if (store && typeof store === 'object') {
+    Object.defineProperty(store, key, { value: rec, writable: true, enumerable: true, configurable: true });
+  }
   try {
     atomicWriteJson(filePathFor(SESSION_CKPT_DIR, key, root), rec);
   } catch (_) { /* file persist best-effort */ }
@@ -363,31 +365,21 @@ function hydrateSessionCheckpointClosed({
   store,
   root,
 } = {}) {
-  const key = String(sessionKey || '');
+  const key = typeof sessionKey === 'string' ? sessionKey : '';
   if (!key) return { hydrated: false, state: null, code: null };
-  if (store instanceof Map && store.has(key)) {
-    const rec = store.get(key);
+  const cached = store instanceof Map ? store.has(key)
+    : store && typeof store === 'object' && Object.hasOwn(store, key);
+  const record = cached
+    ? (store instanceof Map ? store.get(key) : store[key])
+    : readJson(filePathFor(SESSION_CKPT_DIR, key, root));
+  // The legacy filename normalizes and truncates the key. Even when a
+  // caller supplied a cache, require the original, exact key on the record.
+  if (record && Object.hasOwn(record, 'sessionKey') && record.sessionKey === key
+      && Object.hasOwn(record, 'state') && record.state && typeof record.state === 'object') {
     return {
       hydrated: true,
-      state: rec && rec.state,
-      source: 'store',
-      code: 'session_ckpt_hydrate',
-    };
-  }
-  if (store && typeof store === 'object' && store[key]) {
-    return {
-      hydrated: true,
-      state: store[key].state,
-      source: 'store',
-      code: 'session_ckpt_hydrate',
-    };
-  }
-  const file = readJson(filePathFor(SESSION_CKPT_DIR, key, root));
-  if (file && file.state) {
-    return {
-      hydrated: true,
-      state: file.state,
-      source: 'file',
+      state: record.state,
+      source: cached ? 'store' : 'file',
       code: 'session_ckpt_hydrate',
     };
   }
@@ -742,6 +734,7 @@ async function retrieveMemoryBeforeGenerateClosed({
   recall,
   store,
   retrieve,
+  signal,
   memoryHits,
   timeoutMs = PGVECTOR_QUERY_TIMEOUT_MS,
   minScore = MEMORY_MIN_SCORE,
@@ -808,20 +801,20 @@ async function retrieveMemoryBeforeGenerateClosed({
 
   let timedOut = false;
   let rawHits = [];
+  let timer;
+  const ac = new AbortController();
+  const stop = () => ac.abort();
   try {
-    const work = Promise.resolve(retrieveFn({
-      query,
-      userId,
-      chatId,
-      store,
-      recall,
-    }));
-    const raced = await Promise.race([
-      work.then((hits) => ({ hits, timedOut: false })),
-      new Promise((resolve) => {
-        setTimeout(() => resolve({ hits: [], timedOut: true }), cap);
-      }),
-    ]);
+    const stopped = new Promise(resolve => {
+      ac.signal.addEventListener('abort', () => resolve({ hits: [], timedOut: true }), { once: true });
+    });
+    if (signal?.aborted) stop();
+    else signal?.addEventListener('abort', stop, { once: true });
+    timer = setTimeout(stop, cap);
+    const work = ac.signal.aborted ? stopped : Promise.resolve(retrieveFn({
+      query, userId, chatId, store, recall, signal: ac.signal,
+    })).then(hits => ({ hits, timedOut: false }));
+    const raced = await Promise.race([work, stopped]);
     timedOut = raced.timedOut === true;
     rawHits = timedOut ? [] : (Array.isArray(raced.hits) ? raced.hits : []);
   } catch (err) {
@@ -836,6 +829,9 @@ async function retrieveMemoryBeforeGenerateClosed({
       via: 'retrieve',
       code,
     };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
   }
   const elapsedMs = Math.max(0, (typeof now === 'function' ? now() : Date.now()) - started);
   if (timedOut || elapsedMs >= cap) {

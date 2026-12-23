@@ -122,6 +122,35 @@ describe("ai-service · deterministic intent routing", () => {
       assert.equal(shouldEditExistingDocument(prompt, history), false, prompt)
     }
     assert.equal(shouldEditExistingDocument("describe el documento y cambia el título", history), true)
+    for (const prompt of [
+      "Revisa esta predicción y dime resumen, riesgos y recomendación profesional.",
+      "Revisa el informe profesional y dime si hay errores de redacción",
+      "Por favor, revisa el Word e indica los riesgos sin modificar el original",
+      "Analiza el documento y señala las correcciones sin editar nada",
+      "Explica cómo reemplazar un título de este Word",
+      "Describe cómo insertar un gráfico en este Excel",
+      "Dime si se puede editar el documento",
+      "No edites nada de mi documento",
+      "Resume este documento sin modificar el original",
+      "Revisa el documento completo",
+    ]) {
+      assert.equal(shouldEditExistingDocument(prompt, history), false, prompt)
+    }
+    for (const prompt of [
+      "Revisa el Word y corrige los errores de redacción",
+      "Revisa el archivo y agrega una tabla de riesgos",
+      "Describe el documento y cambia el título",
+      "Revisa el archivo e inserta la tabla",
+      "Edita el informe y hazlo profesional",
+      "Revisa la ortografía de este Word",
+      "Reemplaza «recomendaciones» por «hallazgos» en el documento",
+    ]) {
+      assert.equal(shouldEditExistingDocument(prompt, history), true, prompt)
+    }
+    assert.equal(shouldAnswerFromExistingDocument("Revisa el documento completo", history), true)
+    assert.equal(shouldUseExistingDocumentFileContext("Revisa mi calendario", history), false)
+    assert.equal(shouldUseExistingDocumentFileContext("Revisa esta página https://example.org", history), false)
+    assert.equal(shouldAnswerFromExistingDocument("Revisa el Word y dime si hay errores", history), true)
   })
 
   it("routes document follow-up questions like title lookup through the agent runtime", async () => {

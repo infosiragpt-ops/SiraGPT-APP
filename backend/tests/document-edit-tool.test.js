@@ -116,7 +116,114 @@ test('sandbox batches use one baseline per source and save nothing when a later 
     assert.ok(calls.every((call) => call.files.length === 1));
     assert.deepEqual(calls.map((call) => call.files[0].buffer.toString()), ['original-one', 'original-two']);
     assert.equal(saves.length, complete ? 2 : 0);
-    if (complete) assert.deepEqual(saves.map((input) => input.validation.documentEdit.sourceFileId), ['f1', 'f2']);
+    if (complete) {
+      assert.deepEqual(saves.map(input => input.validation.documentEdit.sourceFileId), ['f1', 'f2']);
+      const hash = bytes => require('node:crypto').createHash('sha256').update(bytes).digest('hex');
+      for (const [i, input] of saves.entries()) {
+        assert.equal(input.validation.inputSha256, hash(fs.readFileSync(paths[i])));
+        assert.equal(input.validation.outputSha256, hash(Buffer.from(input.base64, 'base64')));
+      }
+    }
+  }
+});
+
+test('sandbox cards index only verified edits of the same current upload, once per output', async t => {
+  const { word, p, run, digest } = require('./helpers/synthetic-word');
+  const { saveArtifact } = require('../src/services/agents/task-tools');
+  const source = word(p(run('Borrador inicial')));
+  const output = word(p(run('Copia con cambios')));
+  const filename = 'Revisión.docx';
+  const input = tmpFileWith(source);
+  t.after(() => fs.rmSync(input, { force: true }));
+  const upload = { id: 'f1', userId: 'u1', projectId: 'p1', deletedAt: null,
+    originalName: filename, path: input, size: source.length };
+  const chat = { id: 'c1', userId: 'u1', projectId: 'p1', deletedAt: null };
+  const project = { id: 'p1', userId: 'u1', deletedAt: null };
+  const scoped = row => async ({ where }) => Object.entries(where).every(([key, value]) => row[key] === value) ? row : null;
+
+  async function edit({ uploaded = upload, file = uploaded, chatRow = chat, projectRow = project, bytes = output,
+    name = 'Copia.docx', damaged = false, unavailable = false, wrongRoot = false, inProcess } = {}) {
+    const events = [], writes = [];
+    const prisma = fakePrisma([uploaded]);
+    prisma.$transaction = async fn => fn(prisma);
+    prisma.file.findFirst = scoped(file);
+    prisma.$queryRaw = async (query, id, userId) => {
+      const row = query[0].includes('FROM files') ? file : query[0].includes('FROM chats') ? chatRow : projectRow;
+      return row.id === id && row.userId === userId && !row.deletedAt ? [row] : [];
+    };
+    prisma.fileVersion = {
+      findFirst: async () => ({ version: 3 }),
+      create: async ({ data }) => {
+        writes.push(data);
+        if (unavailable) throw new Error('synthetic index unavailable');
+        return { ...data, id: 'version-4' };
+      },
+    };
+    const tool = buildDocumentEditTool({
+      prisma,
+      sourcePreservingEdit: inProcess ? { tryGenerateSourcePreservingDocumentEdit: async () => inProcess } : SP_NULL,
+      runDocumentAgent: async () => ({ stoppedReason: 'final', outputs: [{ name, buffer: bytes, valid: true }] }),
+      saveArtifact(input) {
+        const artifact = saveArtifact(wrongRoot ? { ...input, validation: { ...input.validation,
+          documentEdit: { ...input.validation.documentEdit, sourceFileId: 'f2' } } } : input);
+        if (damaged) {
+          const other = Buffer.from(bytes);
+          other[other.length - 1] ^= 1;
+          fs.writeFileSync(artifact.path, other);
+        }
+        return artifact;
+      },
+    });
+    const result = await tool.execute({ instruction: 'Edita el documento.' }, baseCtx({ onEvent: e => events.push(e) }));
+    assert.equal(result.ok, true);
+    assert.equal(events.length, 1);
+    assert.deepEqual(fs.readFileSync(input), source);
+    return { card: events[0].artifact, writes };
+  }
+
+  const { card, writes } = await edit();
+  assert.equal(writes.length, 1);
+  assert.equal(card.sourceFileId, upload.id);
+  assert.deepEqual(card.documentVersion, { id: 'version-4', version: 4, sourceFileId: upload.id });
+  const [row] = writes;
+  assert.equal(row.fileId, upload.id);
+  assert.equal(row.userId, upload.userId);
+  assert.equal(row.createdByChatId, chat.id);
+  assert.equal(row.artifactId, card.id);
+  assert.equal(row.filename, card.filename);
+  assert.equal(row.validationPassed, true);
+  const saved = JSON.parse(fs.readFileSync(path.join(ARTIFACT_DIR, card.id + '.json')));
+  const copy = fs.readFileSync(path.join(ARTIFACT_DIR, saved.storedRelPath));
+  assert.deepEqual(copy, output);
+  assert.deepEqual(row.editPlan, { type: 'document_edit', inputSha256: digest(source), outputSha256: digest(copy) });
+  const preserved = await edit({ inProcess: { content: 'Edición previa', artifact: card,
+    validation: card.validation, version: card.documentVersion } });
+  assert.deepEqual(preserved.card.documentVersion, card.documentVersion);
+  assert.deepEqual(preserved.writes, []);
+
+  const personal = await edit({ uploaded: { ...upload, projectId: null }, chatRow: { ...chat, projectId: null } });
+  assert.equal(personal.writes.length, 1);
+  assert.deepEqual(personal.card.documentVersion, card.documentVersion);
+
+  for (const [label, change] of [
+    ['unchanged', { bytes: source }],
+    ['conversion', { name: 'Salida.txt', bytes: Buffer.from('Contenido de otra extensión') }],
+    ['trashed', { file: { ...upload, deletedAt: new Date() } }],
+    ['other owner', { file: { ...upload, userId: 'other' } }],
+    ['replaced upload', { file: { ...upload, path: input + '.new' } }],
+    ['other chat owner', { chatRow: { ...chat, userId: 'other' } }],
+    ['other project', { chatRow: { ...chat, projectId: null } }],
+    ['removed project', { projectRow: { ...project, deletedAt: new Date() } }],
+    ['foreign project', { projectRow: { ...project, userId: 'other' } }],
+    ['stale file size', { uploaded: { ...upload, size: source.length + 1 } }],
+    ['wrong source in saved metadata', { wrongRoot: true }],
+    ['stored copy changed', { damaged: true }],
+    ['index unavailable', { unavailable: true }],
+  ]) {
+    const attempt = await edit(change);
+    assert.equal(attempt.writes.length, change.unavailable ? 1 : 0, label);
+    assert.equal(attempt.card.documentVersion, undefined, label);
+    assert.ok(attempt.card.downloadUrl, label);
   }
 });
 

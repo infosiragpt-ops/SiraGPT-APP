@@ -1,0 +1,27 @@
+.sheet-number-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .2rem .9rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.sheet-number-status bdi { font-weight: 550; color: hsl(var(--foreground)); }
+.sira-range-review .sheet-number-preview small { display: block; font-size: .8rem; margin-top: .25rem; }
+.sira-range-review .sheet-number-preview bdi { color: hsl(var(--foreground)); }
+.sira-range-review .sheet-number-preview td:last-child bdi { color: inherit; }
+@media (max-width: 760px) {
+  .sira-range-dialog .sira-range-modes:has([data-mode=number]) {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .sira-range-dialog .sira-range-modes:has([data-mode=number]) button[data-mode] {
+    grid-column: span 2;
+  }
+  .sira-range-dialog .sira-range-modes:has([data-mode=number]) button:is([data-mode=number], [data-mode=view]) {
+    grid-column: span 3;
+    flex-direction: row;
+    min-height: max(44px, 2.75rem);
+    gap: .36rem;
+  }
+  .sira-range-review .sheet-number-preview th:first-child { width: 3.3rem; }
+}

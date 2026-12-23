@@ -33,6 +33,7 @@ const user = {
 }
 
 const chat = {
+  userId: user.id,
   id: "mobile-chat",
   title: "Mobile responsive QA",
   model: models[0].name,
@@ -307,7 +308,8 @@ test("390px mobile model and tools menus stay inside the viewport", async ({ pag
 
 test("390px mobile chat stays pinned when visualViewport is reduced by a simulated keyboard", async ({ page }) => {
   await openMobileChat(page, 390, 844, { visualViewportHeight: 520 })
-
+  await page.evaluate(async () => { await document.fonts.ready })
+  const initial = await layoutMetrics(page)
   const textarea = page.locator(".chat-composer-dock textarea")
   await textarea.focus()
   await textarea.fill([
@@ -318,9 +320,12 @@ test("390px mobile chat stays pinned when visualViewport is reduced by a simulat
     "Linea cinco",
     "Linea seis",
   ].join("\n"))
-  await page.waitForTimeout(250)
-
+  // The input resizes in a later frame. Check the expanded composer,
+  // never an intermediate or collapsed state caught by a fixed delay.
+  await expect.poll(async () => (await layoutMetrics(page)).composerHeight).toBeGreaterThan(initial.composerHeight + 60)
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
   const metrics = await layoutMetrics(page)
+  expect(metrics.composerHeight).toBeGreaterThan(initial.composerHeight + 60)
   expect(metrics.viewportHeight).toBeLessThanOrEqual(521)
   expect(metrics.keyboardHeight).toBeGreaterThanOrEqual(320)
   expect(metrics.keyboardState).toBe("open")

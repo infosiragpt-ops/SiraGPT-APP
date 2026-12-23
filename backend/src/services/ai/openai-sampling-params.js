@@ -23,6 +23,7 @@
  * keeps `temperature`).
  */
 
+const { confirmRetry } = require('./request-retry-check');
 const SAMPLING_PARAMS = Object.freeze(['temperature', 'top_p', 'presence_penalty', 'frequency_penalty']);
 const DEFAULT_ONLY_RE = /^(?:gpt-6|gpt-5|o1|o3|o4)(?:$|[-_.\d])/i;
 const UNSUPPORTED_VALUE_RE = /Unsupported (?:value|parameter):?\s*'?(temperature|top_p|presence_penalty|frequency_penalty)'?/i;
@@ -119,6 +120,7 @@ function wrapOpenAIChatClient(client, { provider = 'OpenAI', log = console } = {
       const param = payload && typeof payload === 'object' ? unsupportedSamplingParamFromError(err) : null;
       if (!param || !Object.prototype.hasOwnProperty.call(payload, param)) throw err;
       rememberUnsupported(payload.model, param);
+      await confirmRetry(options);
       try {
         log.warn(`[openai-sampling] ${provider}:${payload.model} rejected '${param}' (${String(err.message || '').slice(0, 120)}); retrying without it and memoising the model`);
       } catch (_) { /* logging is advisory */ }

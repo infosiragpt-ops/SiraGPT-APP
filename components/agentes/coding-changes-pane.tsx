@@ -24,6 +24,7 @@ import type {
   CodexWorkspaceChanges,
 } from "@/lib/codex/api/types"
 import { cn } from "@/lib/utils"
+import "./coding-changes.css"
 
 export type CodingChangesPaneProps = {
   projectId: string | null
@@ -80,6 +81,10 @@ function publishErrorMessage(err: unknown): string {
   const e = err as { status?: number; body?: { error?: string; message?: string }; message?: string }
   const code = e?.body?.error || ""
   switch (code) {
+    case "workspace_revision_changed":
+    case "workspace_review_required":
+    case "unsupported_git_entry":
+      return "No se pudo verificar la revisión. Actualiza los cambios y vuelve a revisar el plan."
     case "github_auth_required":
       return "Conecta tu cuenta de GitHub para crear el PR desde el chat."
     case "base_branch_diverged":
@@ -98,7 +103,28 @@ function publishErrorMessage(err: unknown): string {
   }
 }
 
-export function CodingChangesPane({ projectId, sourceControl = null, fileVersion, onOpenFile }: CodingChangesPaneProps) {
+function completeReview(changes: CodexWorkspaceChanges): boolean {
+  return !changes.truncated && changes.files.length === changes.filesChanged &&
+    !!changes.repository?.url?.trim() && typeof changes.revision === "string" && /^[0-9a-f]{64}$/.test(changes.revision)
+}
+
+function matchesReview(plan: CodexPublishWorkspacePlan, changes: CodexWorkspaceChanges): boolean {
+  return completeReview(changes) && plan.revision === changes.revision &&
+    typeof plan.approval === "string" && !!plan.approval.trim() &&
+    plan.hasGithubToken === true && !!plan.branch && plan.base === changes.base.branch &&
+    plan.files === changes.filesChanged && plan.files === changes.files.length &&
+    plan.repository === changes.repository?.url &&
+    (plan.additions === undefined || plan.additions === changes.additions) &&
+    (plan.deletions === undefined || plan.deletions === changes.deletions)
+}
+
+export function CodingChangesPane(props: CodingChangesPaneProps) {
+  // Never carry a title, a plan or an in-flight result to another destination.
+  const { projectId, sourceControl: source } = props
+  return <ProjectChanges key={JSON.stringify([projectId, source?.repository, source?.webUrl, source?.fullName, source?.sourceBranch, source?.defaultBranch])} {...props} />
+}
+
+function ProjectChanges({ projectId, sourceControl = null, fileVersion, onOpenFile }: CodingChangesPaneProps) {
   const [changes, setChanges] = React.useState<CodexWorkspaceChanges | null>(null)
   const [loading, setLoading] = React.useState(false)
   const [error, setError] = React.useState("")
@@ -107,31 +133,80 @@ export function CodingChangesPane({ projectId, sourceControl = null, fileVersion
   const [plan, setPlan] = React.useState<CodexPublishWorkspacePlan | null>(null)
   const [publishing, setPublishing] = React.useState(false)
   const [publishError, setPublishError] = React.useState("")
+  const [needsReview, setNeedsReview] = React.useState(false)
+  const warning = React.useRef<HTMLSpanElement>(null)
+
+  React.useLayoutEffect(() => {
+    if (publishError) warning.current?.scrollIntoView?.({ block: "nearest" })
+  }, [publishError])
   const [result, setResult] = React.useState<CodexPublishWorkspaceResult | null>(null)
   const repoLinked = Boolean(projectId && sourceControl)
+  // The GET route projects webUrl first and falls back to the clone URL.
+  // A previous project may still be in the same chat after the link changes.
+  const destination = (sourceControl?.webUrl || sourceControl?.repository || "").trim()
+  const fullName = sourceControl?.fullName
+  const branch = (sourceControl?.sourceBranch || sourceControl?.defaultBranch || "main").trim()
+  const planId = React.useId()
+  const planDetails = React.useRef<HTMLSpanElement>(null)
+  const reviewForm = React.useRef<HTMLDivElement>(null)
+  const createButton = React.useRef<HTMLButtonElement>(null)
+  const returnFocus = React.useRef(false)
+
+  React.useLayoutEffect(() => {
+    if (plan?.status === "ready_to_publish") {
+      planDetails.current?.focus()
+      // Where there is room, reveal both choices with the description.
+      // For zoomed or very small windows leave focus on the scope first.
+      const form = reviewForm.current
+      if (form?.parentElement && form.offsetHeight <= form.parentElement.clientHeight) {
+        form.scrollIntoView?.({ block: "nearest" })
+      }
+    } else if (returnFocus.current) {
+      returnFocus.current = false
+      createButton.current?.focus()
+    }
+  }, [plan])
+
+  const review = React.useRef<AbortController | null>(null)
+  const action = React.useRef<"plan" | "confirm" | null>(null)
 
   const load = React.useCallback(async () => {
-    if (!projectId || !sourceControl) return
+    if (!projectId || !repoLinked) return
+    review.current?.abort()
+    const controller = new AbortController()
+    review.current = controller
+    if (action.current === "plan") {
+      action.current = null
+      setPublishing(false)
+    }
+    setPlan(null)
+    setPublishError("")
+    setNeedsReview(false)
+    setChanges(null)
     setLoading(true)
     setError("")
     try {
-      const out = await projectsCodexApi.getWorkspaceChanges(projectId)
+      const out = await projectsCodexApi.getWorkspaceChanges(projectId, controller.signal)
+      if (controller.signal.aborted) return
+      if (!out.ok || out.base.branch !== branch || (out.repository &&
+          (!destination || out.repository.url !== destination || (fullName && fullName !== out.repository.fullName)))) {
+        setError("Comprueba el repositorio y la rama. Esta respuesta no coincide con el proyecto abierto.")
+        return
+      }
       setChanges(out)
       setSelectedPath((prev) => (prev && out.files.some((f) => f.path === prev) ? prev : null))
     } catch (err) {
-      setError(publishErrorMessage(err))
+      if (!controller.signal.aborted) setError(publishErrorMessage(err))
     } finally {
-      setLoading(false)
+      if (!controller.signal.aborted) setLoading(false)
     }
-  }, [projectId, sourceControl])
+  }, [projectId, repoLinked, branch, destination, fullName])
 
-  React.useEffect(() => {
-    setChanges(null)
-    setPlan(null)
+  React.useLayoutEffect(() => {
     setResult(null)
-    setPublishError("")
     if (!repoLinked) return
     void load()
+    return () => review.current?.abort()
     // fileVersion: el shell lo sube cuando el agente o el usuario cambian archivos.
   }, [load, fileVersion, repoLinked])
 
@@ -141,36 +216,72 @@ export function CodingChangesPane({ projectId, sourceControl = null, fileVersion
     [sections, selectedPath],
   )
 
+  function reportReviewFailure(err: unknown) {
+    const code = (err as { body?: { error?: string } } | null)?.body?.error
+    if (code === "workspace_revision_changed" || code === "workspace_review_required" ||
+        code === "unsupported_git_entry") setNeedsReview(true)
+    setPublishError(publishErrorMessage(err))
+  }
+
   async function handleCreatePr() {
-    if (!projectId || publishing) return
+    const signal = review.current?.signal
+    if (!projectId || needsReview || !changes?.files.length || !completeReview(changes) || !signal || signal.aborted || loading || action.current) return
+    action.current = "plan"
     setPublishing(true)
     setPublishError("")
     setResult(null)
     try {
-      const out = await projectsCodexApi.publishWorkspace(projectId, { title: title.trim() || undefined, confirm: false })
-      // 200 solo cuando no hay cambios.
-      setPlan(out.plan)
+      const out = await projectsCodexApi.publishWorkspace(projectId, {
+        title: title.trim() || undefined, confirm: false, revision: changes.revision,
+      })
+      if (signal.aborted) return
+      // Only a 428 matching the visible changes may offer confirmation.
+      if (out.plan?.status === "no_changes") setPlan(out.plan)
+      else {
+        setNeedsReview(true)
+        setPublishError("No se pudo comprobar el plan. Actualiza los cambios.")
+      }
     } catch (err) {
+      if (signal.aborted) return
       const e = err as { status?: number; body?: { plan?: CodexPublishWorkspacePlan } }
-      if (e?.status === 428 && e.body?.plan) setPlan(e.body.plan)
-      else setPublishError(publishErrorMessage(err))
+      const next = e?.status === 428 ? e.body?.plan : undefined
+      if (next?.status === "ready_to_publish" && !matchesReview(next, changes)) {
+        setNeedsReview(true)
+        setPublishError("El plan ya no coincide con los cambios revisados. Actualiza los cambios.")
+      } else if (next) setPlan(next)
+      else reportReviewFailure(err)
     } finally {
-      setPublishing(false)
+      if (!signal.aborted) {
+        action.current = null
+        setPublishing(false)
+      }
     }
   }
 
   async function handleConfirmPr() {
-    if (!projectId || publishing) return
+    if (!projectId || action.current || loading || !changes || review.current?.signal.aborted ||
+      plan?.status !== "ready_to_publish" || !matchesReview(plan, changes)) return
+    // Consume this approval before dispatch. A failed acknowledgement is
+    // never a reason to resubmit it or to accept an older planning response.
+    action.current = "confirm"
+    setPlan(null)
     setPublishing(true)
     setPublishError("")
     try {
-      const out = await projectsCodexApi.publishWorkspace(projectId, { title: title.trim() || undefined, confirm: true })
+      const out = await projectsCodexApi.publishWorkspace(projectId, {
+        title: title.trim() || undefined, confirm: true, revision: changes.revision, approval: plan.approval,
+      })
+      if (review.current?.signal.aborted) return
       setResult(out)
-      setPlan(null)
       await load()
     } catch (err) {
-      setPublishError(publishErrorMessage(err))
+      const status = (err as { status?: number } | null)?.status
+      if (!status || status === 408 || status >= 500) {
+        setNeedsReview(true)
+        setPublishError("No se pudo confirmar la publicación. Comprueba si el PR ya existe antes de volver a intentarlo.")
+      } else reportReviewFailure(err)
     } finally {
+      action.current = null
       setPublishing(false)
     }
   }
@@ -187,15 +298,14 @@ export function CodingChangesPane({ projectId, sourceControl = null, fileVersion
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col text-xs" data-testid="agentes-coding-changes">
-      <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-1.5">
+    <div className="code-changes flex h-full min-h-0 flex-col text-xs" data-testid="agentes-coding-changes">
+      <div className="code-changes-head flex flex-wrap items-center gap-2 border-b border-border px-3 py-1.5">
         <GitBranch className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-        <span className="text-muted-foreground">
+        <span className="code-changes-base text-muted-foreground">
           {changes ? (
             <>
               <span className="font-medium text-foreground">{changes.head.branch || changes.head.sha.slice(0, 7)}</span>
-              {" → "}
-              {changes.base.branch}
+              {changes.head.branch !== changes.base.branch && " → " + changes.base.branch}
               {changes.head.ahead > 0 ? ` · ${changes.head.ahead} commit${changes.head.ahead === 1 ? "" : "s"} por delante` : ""}
             </>
           ) : (
@@ -214,7 +324,7 @@ export function CodingChangesPane({ projectId, sourceControl = null, fileVersion
           type="button"
           className="ml-auto inline-flex h-7 items-center gap-1 rounded-md border border-border px-2"
           onClick={() => void load()}
-          disabled={loading}
+          disabled={loading || publishing}
           data-testid="agentes-coding-changes-refresh"
         >
           <RefreshCw className="h-3 w-3" aria-hidden="true" />
@@ -228,8 +338,8 @@ export function CodingChangesPane({ projectId, sourceControl = null, fileVersion
         </p>
       ) : null}
 
-      <div className="grid min-h-0 flex-1 grid-cols-[minmax(160px,220px)_minmax(0,1fr)]">
-        <ul className="min-h-0 overflow-auto border-r border-border" data-testid="agentes-coding-changes-files">
+      <div className="code-changes-main">
+        <ul className="code-changes-list border-border" aria-label="Archivos con cambios" data-testid="agentes-coding-changes-files">
           {changes && changes.files.length === 0 ? (
             <li className="px-3 py-2 text-muted-foreground" data-testid="agentes-coding-changes-empty">
               Sin cambios frente a {changes.base.branch}.
@@ -242,13 +352,10 @@ export function CodingChangesPane({ projectId, sourceControl = null, fileVersion
               <li key={file.path}>
                 <button
                   type="button"
-                  className={cn(
-                    "flex w-full items-center gap-2 px-2 py-1 text-left hover:bg-muted/60",
-                    active && "bg-muted",
-                  )}
+                  className="flex w-full items-center gap-2 px-2 py-1 text-left"
                   onClick={() => setSelectedPath(active ? null : file.path)}
                   onDoubleClick={() => onOpenFile?.(file.path)}
-                  title={`${meta.label}${file.from ? ` (antes ${file.from})` : ""}${file.uncommitted ? " · sin commit" : ""}`}
+                  title={`${file.path} · ${meta.label}${file.from ? ` (antes ${file.from})` : ""}${file.uncommitted ? " · sin commit" : ""}`}
                   aria-pressed={active}
                   data-testid="agentes-coding-changes-file"
                 >
@@ -264,7 +371,8 @@ export function CodingChangesPane({ projectId, sourceControl = null, fileVersion
         </ul>
 
         <pre
-          className="min-h-0 overflow-auto p-2 font-mono text-[11px] leading-relaxed"
+          className="code-changes-diff font-mono leading-relaxed"
+          role="region" tabIndex={0} aria-label={selectedPath ? "Diferencias en " + selectedPath : "Diferencias de todos los archivos"}
           data-testid="agentes-coding-changes-diff"
         >
           {visibleSections.length === 0 && changes ? (
@@ -298,7 +406,8 @@ export function CodingChangesPane({ projectId, sourceControl = null, fileVersion
         </pre>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 border-t border-border px-3 py-1.5" data-testid="agentes-coding-changes-pr">
+      <div ref={reviewForm} className="code-publish flex flex-wrap items-center gap-2 border-t border-border px-3 py-1.5"
+        data-review={plan?.status === "ready_to_publish"} data-testid="agentes-coding-changes-pr">
         <GitPullRequest className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
         {result?.pullRequest?.url ? (
           <a
@@ -321,7 +430,7 @@ export function CodingChangesPane({ projectId, sourceControl = null, fileVersion
           <input
             className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2"
             value={title}
-            onChange={(event) => setTitle(event.target.value)}
+            onChange={(event) => { setTitle(event.target.value); setPlan(null) }}
             placeholder={`Título del PR (base ${sourceControl.sourceBranch || "main"})`}
             aria-label="Título del PR"
             maxLength={120}
@@ -330,7 +439,13 @@ export function CodingChangesPane({ projectId, sourceControl = null, fileVersion
           />
         ) : null}
         {plan ? (
-          <span className="text-muted-foreground" data-testid="agentes-coding-changes-plan">
+          <span className="code-publish-plan text-muted-foreground" data-testid="agentes-coding-changes-plan"
+            ref={planDetails} id={planId} tabIndex={-1}>
+            {plan.status === "ready_to_publish" && (
+              <strong className="block font-medium text-foreground">
+                {changes?.repository?.fullName || destination} · Todos los archivos
+              </strong>
+            )}
             {plan.status === "no_changes"
               ? "Sin cambios que publicar."
               : plan.status === "github_auth_required"
@@ -338,30 +453,44 @@ export function CodingChangesPane({ projectId, sourceControl = null, fileVersion
                 : `${plan.files ?? 0} archivo${plan.files === 1 ? "" : "s"} → ${plan.branch} contra ${plan.base}`}
           </span>
         ) : null}
-        {publishing ? <ThinkingIndicator size="xs" label="Publicando" /> : null}
+        {publishing ? <ThinkingIndicator size="xs" label={action.current === "confirm" ? "Abriendo PR" : "Preparando revisión"} /> : null}
         {plan && plan.status === "ready_to_publish" ? (
-          <button
-            type="button"
-            className="h-7 rounded-md bg-primary px-3 text-primary-foreground disabled:opacity-50"
-            onClick={handleConfirmPr}
-            disabled={publishing}
-            data-testid="agentes-coding-changes-pr-confirm"
-          >
-            Confirmar y abrir PR
-          </button>
+          <>
+            <button
+              type="button"
+              className="h-7 rounded-md bg-primary px-3 text-primary-foreground disabled:opacity-50"
+              aria-describedby={planId}
+              onClick={event => { if (event.detail < 2) void handleConfirmPr() }}
+              disabled={publishing || loading}
+              data-testid="agentes-coding-changes-pr-confirm"
+            >
+              Confirmar y abrir PR
+            </button>
+            <button type="button" className="h-7 rounded-md border border-border px-3"
+              onClick={() => { returnFocus.current = true; setPlan(null) }}
+              aria-label="Cancelar revisión">
+              Cancelar
+            </button>
+          </>
         ) : !result ? (
           <button
             type="button"
             className="h-7 rounded-md border border-border px-3 disabled:opacity-50"
+            ref={createButton}
             onClick={handleCreatePr}
-            disabled={publishing || !changes || changes.files.length === 0}
+            disabled={publishing || loading || needsReview || !changes || changes.files.length === 0 || !completeReview(changes)}
             data-testid="agentes-coding-changes-pr-create"
           >
-            Crear PR
+            Revisar PR
           </button>
         ) : null}
+        {changes && (changes.files.length > 0 || changes.truncated) && !completeReview(changes) ? (
+          <span role="status" className="text-muted-foreground">
+            Crear un PR requiere una revisión completa. {changes.truncated ? "Reduce el conjunto de cambios." : "Actualiza los cambios para comprobarla."}
+          </span>
+        ) : null}
         {publishError ? (
-          <span className="text-destructive" role="alert" data-testid="agentes-coding-changes-pr-error">
+          <span ref={warning} className="text-destructive" role="alert" data-testid="agentes-coding-changes-pr-error">
             {publishError}
           </span>
         ) : null}

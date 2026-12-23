@@ -59,6 +59,55 @@ test('agentic framework status reports fallbacks without credentials', async () 
   else process.env.OPENAI_API_KEY = previousOpenAi;
 });
 
+test('framework checks reuse only project lock flags, including legacy entries, and refresh on replacement or removal', async t => {
+  const cwd = path.resolve(__dirname, '..');
+  const server = path.join(cwd, 'package-lock.json');
+  const client = path.resolve(cwd, '..', 'package-lock.json');
+  const nested = path.join(cwd, 'backend', 'package-lock.json');
+  const data = new Map([
+    [server, { dependencies: { langsmith: {}, ai: {} } }],
+    [client, { packages: { 'node_modules/@ai-sdk/openai': {}, 'node_modules/@ai-sdk/langchain': {}, 'node_modules/@ai-sdk/react': {} } }],
+  ]);
+  let inode = 13n;
+  const counts = new Map();
+  const originalRead = fs.readFileSync, originalStat = fs.lstatSync;
+  const paths = [server, client, nested];
+  t.mock.method(process, 'cwd', () => cwd);
+  t.mock.method(fs, 'lstatSync', (file, options) => {
+    if (!paths.includes(file)) return originalStat(file, options);
+    return data.has(file) ? { isFile: () => true, dev: 9n, ino: file === client ? inode : 6n, size: 100n, mtimeNs: 1n, ctimeNs: 2n } : undefined;
+  });
+  t.mock.method(fs, 'readFileSync', (file, options) => {
+    if (!paths.includes(file)) return originalRead(file, options);
+    counts.set(file, (counts.get(file) || 0) + 1);
+    if (!data.has(file)) throw new Error('fixture missing');
+    return JSON.stringify(data.get(file));
+  });
+  const run = tools => buildAgenticFrameworkStatus({ tools });
+  const first = await run([{ name: 'tool_A' }]);
+  assert.equal(first.frameworks.vercelAi.ready, true);
+  assert.equal(first.frameworks.langsmith.installed, true);
+  first.frameworks.vercelAi.packages.vercelAi.installed = false;
+  const second = await run([{ name: 'tool_B' }]);
+  assert.deepEqual(second.frameworks.langchain.registeredTools, ['tool_B']);
+  assert.equal(second.frameworks.vercelAi.packages.vercelAi.installed, true);
+  assert.deepEqual(counts, new Map([[server, 1], [client, 1]]));
+
+  // A replacement can preserve mtime and size. A nested module is not
+  // evidence for the exact top-level frontend package.
+  inode++;
+  data.set(client, { packages: { 'node_modules/other/node_modules/@ai-sdk/openai': {} } });
+  assert.equal((await run()).frameworks.vercelAi.packages.vercelAiOpenai.installed, false);
+  assert.equal(counts.get(client), 2);
+  assert.equal(counts.get(server), 1);
+  data.delete(server);
+  assert.equal((await run()).frameworks.langsmith.installed, false);
+  data.set(server, { packages: { 'node_modules/langsmith': {} } });
+  const restored = await run();
+  assert.equal(restored.frameworks.langsmith.installed, true);
+  assert.equal(restored.frameworks.vercelAi.packages.vercelAi.installed, false);
+});
+
 test('Semantic Kernel-compatible adapter supports plugins, memory and agents', async () => {
   const kernel = createSemanticKernelAdapter();
   kernel.registerPlugin('Research', {

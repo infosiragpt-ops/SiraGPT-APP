@@ -32,6 +32,8 @@
  *   POST /workspace/worktree/recover-base { project, run, baseBranch }
  *                   → preserve a dirty base in refs/sira/recovery/*.
  *   POST /workspace/write { project, files[] } → write files (paths sanitized)
+ *   POST /workspace/editor/search             → literal matches in selected project sources
+ *   POST /workspace/editor/save               → revision-checked single file save
  *   GET  /workspace/file?project&path          → read a text file (cap 200k)
  *   GET  /workspace/file-binary?project&path   → read binary as base64 (cap 6MB)
  *   POST /workspace/exec  { project, cmd[], timeoutMs } → allowlisted exec
@@ -60,6 +62,7 @@ const {
 const { dirname } = require("node:path");
 const {
   sanitizeProjectId,
+  editorSearchPlan,
   createWorkspaceMutationGuard,
   sanitizeRunId,
   resolveProjectRelPath,
@@ -597,7 +600,7 @@ function filesystemHelperError(code, message = code) {
 
 function callFilesystemHelper(projectId, args, options = {}) {
   const operation = () => callFilesystemHelperUnserialized(projectId, args, options);
-  if (["write", "save-editor", "read-editor"].includes(args[0])) {
+  if (["write", "save-editor", "read-editor", "search-editor"].includes(args[0])) {
     return workspaceMutationGuard.run(options.cwd || projectDirOf(projectId), operation);
   }
   return operation();
@@ -1381,7 +1384,10 @@ Bun.serve({
       }
     }
 
-    if (url.pathname === "/workspace/write" && req.method === "POST") {
+    // A dedicated path is fail-closed on an older runner that would ignore
+    // an editor flag on a normal batch write. Keep accepting former clients.
+    const checkedSave = url.pathname === "/workspace/editor/save";
+    if ((checkedSave || url.pathname === "/workspace/write") && req.method === "POST") {
       const body = await req.json().catch(() => ({}));
       const id = sanitizeProjectId(body.project);
       const rawRunId = body.run == null || body.run === "" ? null : body.run;
@@ -1397,7 +1403,7 @@ Bun.serve({
         const status = ["worktree_not_found", "project_not_found"].includes(error.code) ? 404 : 409;
         return Response.json({ ok: false, error: error.code || "workspace_unavailable" }, { status });
       }
-      if (body.editor === true) {
+      if (checkedSave || body.editor === true) {
         if (rawRunId != null || files.length !== 1) return Response.json({ ok: false, error: "invalid_request" }, { status: 400 });
         try {
           const result = await callFilesystemHelper(id, ["save-editor"], {
@@ -1435,6 +1441,22 @@ Bun.serve({
         return Response.json({ ok: true, written: result.written });
       } catch (error) {
         return Response.json({ ok: false, error: error.code || "filesystem_operation_failed" }, { status: error.code === "file_busy" ? 409 : 500 });
+      }
+    }
+
+    if (url.pathname === "/workspace/editor/search" && req.method === "POST") {
+      const plan = editorSearchPlan(await req.json().catch(() => null));
+      if (!plan) return Response.json({ ok: false, error: "invalid_request" }, { status: 400 });
+      try {
+        const { id, runId, args, input } = plan;
+        const workspace = ensureWorkspaceDirectory(id, runId);
+        const result = await callFilesystemHelper(id, args, { cwd: workspace.dir, input });
+        return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+      } catch (error) {
+        const code = error.code || "filesystem_operation_failed";
+        const status = ["worktree_not_found", "project_not_found"].includes(code) ? 404
+          : ["file_busy", "workspace_unavailable"].includes(code) ? 409 : code === "invalid_request" ? 400 : 500;
+        return Response.json({ ok: false, error: code }, { status });
       }
     }
 

@@ -54,9 +54,8 @@ describe("uniform document artifact cards", () => {
     fireEvent.click(screen.getByRole("button", { name: "Ver documento: Informe original.pptx" }))
     expect(preview).toHaveBeenCalledExactlyOnceWith({ url: "/api/agent/artifact/original", downloadUrl: "/api/agent/artifact/original", filename: "Informe original.pptx" })
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Descargar documento: Informe original.pptx" })) })
-    expect(download).toHaveBeenCalledWith("/api/agent/artifact/original", "Informe original.pptx", {
-      credentials: "include", headers: { Authorization: "Bearer synthetic-component-test-token" },
-    })
+    // Authentication is decided in the transport, once the target is known.
+    expect(download).toHaveBeenCalledExactlyOnceWith("/api/agent/artifact/original", "Informe original.pptx")
     expect(successToast).not.toHaveBeenCalled()
     expect(screen.getByText("Informe anual")).toBeTruthy()
     expect(screen.getByText("Generado y verificado por el agente")).toBeTruthy()

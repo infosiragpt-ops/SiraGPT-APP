@@ -20,11 +20,12 @@
  * Public API:
  *   countPdfMetrics(buffer)
  *     -> Promise<{ ok, reason?, pages, textLength, sizeBytes, hasMagic }>
- *   validatePdfRender({ buffer, prompt, sourceText })
+ *   validatePdfRender({ buffer, prompt, sourceText, verifyText? })
  *     -> Promise<{ ok, reason?, pages, textLength, sizeBytes,
  *                  contentExpected }>
  */
 
+const { toPdfJsData } = require('../../utils/pdf-js-input');
 const PDF_MAGIC = Buffer.from('%PDF-');
 const MIN_PDF_BYTES = 200;          // smaller than this is structurally impossible
 const MIN_TEXT_CHARS_DEFAULT = 5;   // anything shorter is "essentially empty"
@@ -54,7 +55,7 @@ function looksLikePdf(buffer) {
   return head.indexOf(PDF_MAGIC) >= 0;
 }
 
-async function countPdfMetrics(buffer) {
+async function countPdfMetrics(buffer, verifyText) {
   if (!buffer || (Buffer.isBuffer(buffer) && buffer.length === 0)) {
     return { ok: false, reason: 'empty_buffer', pages: 0, textLength: 0, sizeBytes: 0, hasMagic: false };
   }
@@ -65,7 +66,7 @@ async function countPdfMetrics(buffer) {
   let parsed;
   try {
     const pdfParse = await loadPdfParse();
-    parsed = await pdfParse(buffer, { max: 0 }); // max:0 = parse everything
+    parsed = await pdfParse(toPdfJsData(buffer), { max: 0 }); // max:0 = parse everything
   } catch (err) {
     return {
       ok: false,
@@ -80,6 +81,13 @@ async function countPdfMetrics(buffer) {
   const textLength = (parsed?.text || '').trim().length;
   if (pages <= 0) {
     return { ok: false, reason: 'zero_pages', pages, textLength, sizeBytes, hasMagic: true };
+  }
+  if (verifyText) {
+    // Do not return the extracted text or include it in diagnostics.
+    let intactBody = false;
+    try { intactBody = (await verifyText(parsed.text || '')) === true; } catch { /* comparison unavailable */ }
+    if (!intactBody) return { ok: false, intactBody, reason: 'text_mismatch', pages, textLength, sizeBytes, hasMagic: true };
+    return { ok: true, intactBody, pages, textLength, sizeBytes, hasMagic: true };
   }
   return { ok: true, pages, textLength, sizeBytes, hasMagic: true };
 }
@@ -141,8 +149,8 @@ function expectsTextContent(text) {
 
 // ── Top-level validator ────────────────────────────────────────────────
 
-async function validatePdfRender({ buffer, prompt, sourceText, minTextChars } = {}) {
-  const metrics = await countPdfMetrics(buffer);
+async function validatePdfRender({ buffer, prompt, sourceText, minTextChars, verifyText } = {}) {
+  const metrics = await countPdfMetrics(buffer, verifyText);
   const contentExpected = expectsTextContent(prompt) || expectsTextContent(sourceText);
   if (!metrics.ok) {
     return { ...metrics, contentExpected };

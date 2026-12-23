@@ -150,6 +150,26 @@ test('every SPEC scenario prompt reaches an edit path on /generate (never a medi
   // with «¿Quieres que genere una imagen…?»: the RLCD media question now
   // yields to a document edit turn.
   const ai = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'ai.js'), 'utf8');
-  assert.match(ai, /__documentEditTurn = \(typeof processedFiles !== 'undefined'[\s\S]{0,200}isDocumentEditRequest\(prompt\)/);
+  const start = ai.indexOf('let __documentEditTurn = false;');
+  const end = ai.indexOf('if (__documentEditTurn && req._rlcdMedia.ask)', start);
+  assert.ok(start >= 0 && end > start, 'the media question must check for a real document edit first');
+  const guard = new (require('node:vm').Script)(ai.slice(start, end) + '\n__documentEditTurn;');
+  function checkMediaGuard(processedFiles, prompt) {
+    return guard.runInNewContext({
+      processedFiles, prompt,
+      isImageMime: mime => String(mime).startsWith('image/'),
+      require: name => {
+        assert.equal(name, '../services/agents/agentic-trigger');
+        return { isDocumentEditRequest };
+      },
+    });
+  }
+  const photo = { type: 'image/png' };
+  const yearChange = 'Cambia 2024 por 2025 en la portada.';
+  assert.equal(checkMediaGuard(docx, yearChange), true);
+  assert.equal(checkMediaGuard([photo, ...docx], yearChange), true);
+  assert.equal(checkMediaGuard([photo], yearChange), false);
+  assert.equal(checkMediaGuard([], yearChange), false);
+  assert.equal(checkMediaGuard(docx, 'Resume los puntos principales'), false);
   assert.match(ai, /if \(!__documentEditTurn && req\._rlcdMedia\.ask && req\._rlcdMedia\.question/);
 });

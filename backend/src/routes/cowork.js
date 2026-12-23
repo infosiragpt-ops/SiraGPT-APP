@@ -391,15 +391,15 @@ router.post('/sessions/:sessionId/send', authenticateToken, coworkRateLimit, asy
 
 router.get('/skills', optionalAuth, (req, res) => {
   try {
+    const clearance = skillsRegistry.clearanceForUser(req.user);
     const skills = skillsRegistry.listSkills({
       category: firstQueryString(req.query.category) || undefined,
       tag: firstQueryString(req.query.tag) || undefined,
       query: firstQueryString(req.query.query) || undefined,
       limit: req.query.limit !== undefined ? clampQueryLimit(req.query.limit, undefined) : undefined,
-      clearance: req.user?.plan?.toLowerCase() || 'public',
+      clearance,
     });
-    const categories = skillsRegistry.getCategories();
-    const tags = skillsRegistry.getTags();
+    const { categories, tags } = skillsRegistry.getStats({ clearance });
     res.json({ skills, categories, tags });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -419,7 +419,7 @@ router.get('/skills/recommend', optionalAuth, (req, res) => {
       // Cap the tag list — recommendSkills scores O(skills × tags), so an
       // unbounded comma string would be a CPU/memory amplification vector.
       tags: tags ? tags.split(',').slice(0, 50).map((t) => t.trim()).filter(Boolean) : [],
-      userClearance: req.user?.plan?.toLowerCase() || 'public',
+      userClearance: skillsRegistry.clearanceForUser(req.user),
     });
     res.json({ skills });
   } catch (err) {
@@ -435,6 +435,7 @@ router.post('/enrich', authenticateToken, coworkRateLimit, async (req, res) => {
     }
     const userId = req.user.id;
     const result = await coworkEngine.enrichAIRequest(userId, content, {
+      plan: req.user.plan,
       chatId,
       model,
     });

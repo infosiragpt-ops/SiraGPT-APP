@@ -482,12 +482,36 @@ describe('scientific_search tool manifest', () => {
 });
 
 describe('progress events in chat SSE', () => {
-  it('sendProgress function is defined in ai.js', () => {
-    const fs = require('fs');
-    const src = fs.readFileSync(require.resolve('../src/routes/ai'), 'utf8');
-    assert.ok(src.includes('sendProgress'), 'ai.js should define sendProgress');
-    assert.ok(src.includes('Procesando solicitud'), 'should emit initial progress');
-    assert.ok(src.includes('Generando respuesta'), 'should emit generation progress');
+  it('announces processing and actual model generation before the answer and settles both steps', async t => {
+    const { generateHttpApp, turn, fixtureAnswer } = require('./helpers/generate-http-app');
+    const h = await generateHttpApp();
+    t.after(() => h.close());
+    h.control.reply = async ({ send, progress }) => {
+      progress({ type: 'attempt_start', model: 'deepseek-v4-flash', attempt: 1, maxAttempts: 2 });
+      progress({ type: 'first_byte', model: 'deepseek-v4-flash', kind: 'content', ms: 790 });
+      send(fixtureAnswer);
+      return fixtureAnswer;
+    };
+    const response = await h.generate(turn('actual-stages', { progressProtocol: 2 }));
+    assert.equal(response.status, 200);
+    const data = (await response.text()).split('\n').filter(line => line.startsWith('data: '));
+    const frames = data.filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+    const stages = frames.filter(frame => frame.type === 'stage');
+    const before = frames.findIndex(frame => frame.content === fixtureAnswer);
+    const steps = ['understanding', 'model'].map(phase => {
+      const start = stages.find(f => f.phase === phase && f.step === 'tool_call');
+      assert.ok(start?.stageId && start.label, 'missing start ' + phase);
+      const end = stages.find(f => f.stageId === start.stageId && f.step === 'tool_result');
+      assert.ok(end?.label, 'missing completion ' + phase);
+      assert.ok(frames.indexOf(start) < frames.indexOf(end));
+      assert.ok(frames.indexOf(end) < before);
+      return start;
+    });
+    assert.match(steps[0].label, /Analizando/);
+    assert.match(steps[1].label, /Conectando/);
+    assert.ok(frames.indexOf(steps[0]) < frames.indexOf(steps[1]));
+    assert.equal(data.at(-1), 'data: [DONE]');
+    assert.deepEqual(h.unexpected, []);
   });
 });
 

@@ -56,15 +56,7 @@ function paragraphSignatures(xml, root = X.scan(xml)) {
 // meaning in XML. Never sort the children, omit revision data or rely on a
 // regex looking for the last closing section tag.
 function sectionSignature(xml, node) {
-  const tag = X.startTag(xml, node);
-  const raw = tag.slice(1 + node.name.length, node.selfClosing ? -2 : -1);
-  const attrs = [];
-  const rest = raw.replace(/\s+([^\s"'<>=]+)\s*=\s*("[^"]*"|'[^']*')/g, (_, name, value) => {
-    attrs.push([name, value.slice(1, -1)]);
-    return '';
-  });
-  if (rest.trim()) throw new Error('section_attributes');
-  attrs.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const attrs = X.attributes(xml, node);
   const contents = [];
   let position = node.openEnd;
   for (const child of node.children) {

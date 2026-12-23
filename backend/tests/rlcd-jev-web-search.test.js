@@ -162,12 +162,12 @@ test('wiring: web_search tool applies the filter, the agentic loop honours the j
   const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
   const tools = read('src/services/agents/agent-tools.js');
   assert.match(tools, /require\('\.\.\/rlcd\/jev-web-filter'\)/);
-  assert.match(tools, /webFilter\.filterResults\(\{ query, results, chatId: args\?\.chatId \|\| null, ledger: rlcd\.ledger \}\)/);
+  assert.match(tools, /webFilter\.filterResults\(\{ query, results, chatId: ctx\?\.chatId \|\| null, ledger: rlcd\.ledger \}\)/);
   assert.match(tools, /\.\.\.\(jev \? \{ jev \} : \{\}\),/);
   const stream = read('src/services/agentic-chat-stream.js');
   assert.match(stream, /webSearchIntent = null,/);
   assert.match(stream, /const jevWebTool = webSearchIntent && webSearchIntent\.force && availableToolNames\.has\(webSearchIntent\.tool\) \? webSearchIntent\.tool : null;/);
-  assert.match(stream, /if \(!initialToolChoice && jevWebTool\) initialToolChoice = jevWebTool;/);
+  assert.match(stream, /if \(!preferLiveBrowser && !initialToolChoice && jevWebTool\) initialToolChoice = jevWebTool;/);
   assert.match(stream, /freshness: \(args && args\.freshness\) \|\| webSearchIntent\.freshness/);
   assert.match(stream, /Jev \(juez de turno\) estima que esta petición necesita fuentes actuales/);
   const ai = read('src/routes/ai.js');

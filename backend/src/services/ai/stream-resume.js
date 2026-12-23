@@ -13,11 +13,11 @@
  *  2. process.env.REDIS_URL via lazy ioredis require
  *  3. In-process Map fallback (single-instance only — fine for MVP and tests)
  *
- * Every record is JSON: { chunks: string[], complete: boolean, error?: string }
- * The position is the **count of frames already sent** (i.e. chunks.length
- * at the time of the last successful flush). On resume the client sends
- * `Last-Event-ID: <streamId>:<position>` and the handler replays
- * `chunks.slice(position)` before continuing.
+ * Records have chunks: string[], complete: boolean, error?: string, errorCode?: string and
+ * optionally replaceAt, the 1-based position of the latest replacement.
+ * Positions never shift. The route replays inclusively from the browser's
+ * cursor or the last correction, whichever is newer. Earlier text is erased
+ * in place when a correction arrives. Legacy records remain append-only.
  *
  * Failure policy: every Redis call is best-effort. A storage error
  * downgrades to "no resume available" — the request path is never broken.
@@ -62,9 +62,10 @@ function _runExclusive(streamId, fn) {
   const next = prev.then(() => fn(), () => fn());
   // Track the tail; prune when this op is the last one standing.
   _opChains.set(streamId, next);
-  next.finally(() => {
+  const release = () => {
     if (_opChains.get(streamId) === next) _opChains.delete(streamId);
-  });
+  };
+  next.then(release, release);
   return next;
 }
 
@@ -240,7 +241,7 @@ function generateStreamId() {
  *
  * @returns {Promise<{ streamId, record, isResume }>}
  */
-async function open({ streamId = null, ttlSeconds = DEFAULT_TTL_SECONDS } = {}) {
+async function open({ streamId = null, ttlSeconds = DEFAULT_TTL_SECONDS, getReplayCreatedAt = null } = {}) {
   if (streamId) {
     const fromMem = _memoryGet(streamId);
     if (fromMem) return { streamId, record: fromMem, isResume: true };
@@ -249,6 +250,9 @@ async function open({ streamId = null, ttlSeconds = DEFAULT_TTL_SECONDS } = {}) 
   }
   const id = streamId || generateStreamId();
   const record = { chunks: [], complete: false, error: null, ttlSeconds };
+  // Only the original owner can opt in. Never upgrade an existing or
+  // legacy session on read, retry, append or renewal.
+  if (getReplayCreatedAt) record.getReplayCreatedAt = getReplayCreatedAt;
   // Persist initial empty record so a fast reconnect finds it
   _memorySet(id, record, ttlSeconds);
   await _redisSet(id, record, ttlSeconds);
@@ -278,17 +282,59 @@ async function openExisting({ streamId } = {}) {
   return { streamId, record: null, found: false, storeError: fromRedis.storeError, isResume: true };
 }
 
-/**
- * Append a chunk to the session. Returns the new position (1-based length).
- * Chunks beyond DEFAULT_MAX_CHUNKS are dropped silently — keeps memory bounded.
- */
-async function _appendImpl(streamId, chunk, ttlSeconds) {
+// Before the count was verified at completion, a record exactly at the cap
+// could be a truncated prefix. Only a live owner or the final count can
+// disambiguate it. Older, shorter records remain readable.
+function isReplayDegraded(record, active) {
+  if (active?.resumeDegraded || record?.resumeDegraded || !Array.isArray(record?.chunks)) return true;
+  const count = record.chunks.length;
+  if (count > DEFAULT_MAX_CHUNKS) return true;
+  for (const chunk of record.chunks) if (typeof chunk !== 'string') return true;
+  if (record.completedChunks != null) return record.complete !== true || record.completedChunks !== count;
+  if (count < DEFAULT_MAX_CHUNKS) return false;
+  return !(active && active.nextPosition === count && !active.resumeDegraded);
+}
+
+// Never replay a discarded draft: the missing frame may be a replacement.
+// Keep the error on disk for older replicas that do not know this flag.
+function degradeRecord(record) {
+  record.resumeDegraded = true;
+  record.complete = false;
+  record.chunks = [];
+  delete record.completedChunks;
+  delete record.replaceAt;
+  if (!record.error) record.error = 'stream_resume_degraded';
+}
+
+async function markDegraded(streamId, { ttlSeconds = DEFAULT_TTL_SECONDS } = {}) {
+  if (!streamId) return;
+  return _runExclusive(streamId, async () => {
+    const record = _memoryGet(streamId) || await _redisGet(streamId) || { ttlSeconds };
+    degradeRecord(record);
+    _memorySet(streamId, record, ttlSeconds);
+    await _redisSet(streamId, record, ttlSeconds);
+  });
+}
+
+/** Append a chunk. An assigned position prevents a lost write shifting later ids. */
+async function _appendImpl(streamId, chunk, ttlSeconds, replace, position) {
   let record = _memoryGet(streamId) || await _redisGet(streamId);
   if (!record) {
     record = { chunks: [], complete: false, error: null, ttlSeconds };
   }
-  if (record.complete) return record.chunks.length;
-  if (record.chunks.length < DEFAULT_MAX_CHUNKS && typeof chunk === 'string' && chunk.length > 0) {
+  if (record.complete || record.resumeDegraded || typeof chunk !== 'string' || (!chunk && !replace)) {
+    return record.chunks?.length || 0;
+  }
+  if (!Array.isArray(record.chunks) || record.chunks.length >= DEFAULT_MAX_CHUNKS
+    || (position != null && position !== record.chunks.length + 1)) {
+    degradeRecord(record);
+  } else {
+    if (replace) {
+      // Keep IDs monotone for already-connected readers. Never replay the
+      // discarded draft, even when a provider deliberately clears it to ''.
+      record.chunks.fill('');
+      record.replaceAt = record.chunks.length + 1;
+    }
     record.chunks.push(chunk);
   }
   _memorySet(streamId, record, ttlSeconds);
@@ -298,9 +344,9 @@ async function _appendImpl(streamId, chunk, ttlSeconds) {
   return record.chunks.length;
 }
 
-async function append(streamId, chunk, { ttlSeconds = DEFAULT_TTL_SECONDS } = {}) {
+async function append(streamId, chunk, { ttlSeconds = DEFAULT_TTL_SECONDS, replace = false, position } = {}) {
   if (!streamId) return 0;
-  return _runExclusive(streamId, () => _appendImpl(streamId, chunk, ttlSeconds));
+  return _runExclusive(streamId, () => _appendImpl(streamId, chunk, ttlSeconds, replace === true, position));
 }
 
 /**
@@ -331,38 +377,56 @@ async function touch(streamId, options = {}) {
  * Mark the session complete (graceful end of stream). Caller may also
  * delete the record afterwards to release storage early.
  */
-async function _completeImpl(streamId, ttlSeconds) {
-  let record = _memoryGet(streamId) || await _redisGet(streamId);
-  if (!record) return;
-  record.complete = true;
+async function _completeImpl(streamId, ttlSeconds, stoppedByUser, expectedChunks, resumeDegraded) {
+  const stored = _memoryGet(streamId) || await _redisGet(streamId);
+  if (!stored && !resumeDegraded && expectedChunks == null) return;
+  const record = stored || { ttlSeconds };
+  // Even if the earlier warning write failed or this process evicted its
+  // prefix, the owner's terminal snapshot cannot certify a partial record.
+  if (resumeDegraded || record.resumeDegraded || !Array.isArray(record.chunks)
+    || (expectedChunks != null && expectedChunks !== record.chunks.length)) {
+    degradeRecord(record);
+  } else {
+    record.complete = true;
+    if (expectedChunks != null) record.completedChunks = expectedChunks;
+  }
+  if (stoppedByUser === true) record.stoppedByUser = true;
   _memorySet(streamId, record, ttlSeconds);
   await _redisSet(streamId, record, ttlSeconds);
 }
 
-async function complete(streamId, { ttlSeconds = DEFAULT_TTL_SECONDS } = {}) {
+async function complete(streamId, {
+  ttlSeconds = DEFAULT_TTL_SECONDS, stoppedByUser = false, expectedChunks, resumeDegraded = false,
+} = {}) {
   if (!streamId) return;
   // Serialized after any in-flight appends so it can't read a pre-append
   // snapshot and a late append can't resurrect complete:false on Redis.
-  return _runExclusive(streamId, () => _completeImpl(streamId, ttlSeconds));
+  return _runExclusive(streamId, () => _completeImpl(streamId, ttlSeconds, stoppedByUser, expectedChunks, resumeDegraded));
 }
 
 /**
  * Record a fatal stream error. Resumes that hit this will see it and
  * surface to the client.
  */
-async function _failImpl(streamId, message, ttlSeconds) {
+const PUBLIC_CODES = new Set([
+  'E_CONTEXT_UNAVAILABLE', 'E_TIMEOUT', 'E_PROVIDER', 'E_GITHUB_CONNECT', 'E_SANDBOX',
+  'turn_unconfirmed', 'E_PARAMS', 'E_QUOTA', 'E_CONTENT', 'provider_unavailable', 'connection_unavailable',
+]);
+async function _failImpl(streamId, message, ttlSeconds, code) {
   let record = _memoryGet(streamId) || await _redisGet(streamId);
   if (!record) {
     record = { chunks: [], complete: false, error: null, ttlSeconds };
   }
   record.error = String(message || 'stream_failed');
+  if (PUBLIC_CODES.has(code)) record.errorCode = code;
+  else delete record.errorCode;
   _memorySet(streamId, record, ttlSeconds);
   await _redisSet(streamId, record, ttlSeconds);
 }
 
-async function fail(streamId, message, { ttlSeconds = DEFAULT_TTL_SECONDS } = {}) {
+async function fail(streamId, message, { ttlSeconds = DEFAULT_TTL_SECONDS, code } = {}) {
   if (!streamId) return;
-  return _runExclusive(streamId, () => _failImpl(streamId, message, ttlSeconds));
+  return _runExclusive(streamId, () => _failImpl(streamId, message, ttlSeconds, code));
 }
 
 async function destroy(streamId) {
@@ -388,6 +452,8 @@ module.exports = {
   open,
   openExisting,
   append,
+  markDegraded,
+  isReplayDegraded,
   touch,
   complete,
   fail,

@@ -210,7 +210,45 @@ const nextConfig = {
     }
   },
 
-  webpack: (config, { dev }) => {
+  webpack: (config, { dev, isServer, webpack }) => {
+    // Preserve the connector's complete skin and bundled icons, but
+    // serve the app with its own fonts even without external network access.
+    config.module.rules.push({
+      test: /[\\/]@syncfusion[\\/]ej2-base[\\/]styles[\\/]tailwind\.css$/,
+      enforce: 'pre',
+      use: [{ loader: projectRoot + '/scripts/local-spreadsheet-fonts.cjs' }],
+    })
+    if (!isServer) {
+      if (!dev && config.optimization?.splitChunks?.cacheGroups) {
+        // Next's framework and large-library groups retain priority. Only
+        // share small modules used by several routes, keeping the language
+        // grammars out of the initial chat, sign-in and account pages.
+        const shared = (name, test, minChunks = 3) => ({
+          name, test, minChunks, priority: 15, enforce: true, minSize: 0, reuseExistingChunk: true,
+        })
+        Object.assign(config.optimization.splitChunks.cacheGroups, {
+          workspaceUI: shared('ui-primitives', /[\\/]node_modules[\\/](?:@radix-ui|@floating-ui|class-variance-authority|next-themes|react-remove-scroll|react-style-singleton|react-remove-scroll-bar|use-sidecar|aria-hidden)[\\/]/),
+          workspaceIcons: shared('ui-icons', /[\\/]node_modules[\\/]lucide-react[\\/]/),
+          sharedControls: shared('ui-controls', /[\\/]components[\\/]ui[\\/][^\\/]+\.[jt]sx?$/),
+          sharedGrammars: {
+            ...shared('syntax-shared', /[\\/]node_modules[\\/]@shikijs[\\/]langs[\\/]/, 2),
+            chunks: 'async',
+          },
+        })
+      }
+      // The client bundle targets Next's modern browsers (all support ES2017
+      // async functions). Webpack uses an async wrapper for noVNC's top-level
+      // codec probe even when static module top-level await isn't available.
+      config.output.environment = { ...config.output.environment, asyncFunction: true }
+      // PptxGenJS declares node:fs and node:https as browser:false. Webpack
+      // handles the URI scheme before reading that map. Resolve just those
+      // optional Node imports inside this package to their browser:false names.
+      config.plugins.push(new webpack.NormalModuleReplacementPlugin(/^node:(fs|https)$/, resource => {
+        if (/[\\/]pptxgenjs[\\/]dist$/.test(resource.context)) {
+          resource.request = resource.request.slice("node:".length)
+        }
+      }))
+    }
     // pdfjs-dist (used by react-pdf) optionally requires the Node-only
     // `canvas` package on the server. We use react-pdf only in client
     // components, so aliasing it to `false` prevents a "Module not found:

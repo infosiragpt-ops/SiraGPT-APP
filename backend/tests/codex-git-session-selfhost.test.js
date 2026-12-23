@@ -659,7 +659,7 @@ test('OT-12: rollback query scopes checkpoints to the requested project and run'
   assert.equal(result.status, 404);
   assert.deepEqual(query.where, {
     id: 'checkpoint-other-project',
-    project: { userId: 'u1' },
+    project: { userId: 'u1', deletedAt: null },
     projectId: 'p1',
     runId: 'run-1',
   });
@@ -787,26 +787,24 @@ test('OT-10: allowlisted HTTPS repository creates an isolated branch and PR desc
 
 test('OT-10: GitHub publication creates a bounded branch commit and opens a PR without merging', async () => {
   const calls = [];
+  const contents = Buffer.from('export const ready = true;\n');
+  const blobId = require('node:crypto').createHash('sha1').update('blob ' + contents.length + '\0').update(contents).digest('hex');
+  const base = 'b'.repeat(40);
   const runner = {
     async exec(_projectId, command) {
       const key = command.join(' ');
-      if (key.includes('--diff-filter=ACMRT')) {
-        return { exitCode: 0, stdout: 'src/app.js\0', stderr: '' };
+      if (key.includes('--raw')) {
+        assert.ok(command.includes(base + '...run/selfhost-p1'));
+        const stdout = ':100644 100644 ' + base + ' ' + blobId + ' M\0src/app.js\0'
+          + ':100644 000000 ' + base + ' ' + '0'.repeat(40) + ' D\0src/old.js\0';
+        return { exitCode: 0, stdout, stderr: '' };
       }
-      if (key.includes('--diff-filter=D')) {
-        return { exitCode: 0, stdout: 'src/old.js\0', stderr: '' };
-      }
-      if (key === 'git ls-files -s -- src/app.js') {
-        return { exitCode: 0, stdout: `100644 ${'a'.repeat(40)} 0\tsrc/app.js\n`, stderr: '' };
-      }
-      if (key === 'git rev-parse main') {
-        return { exitCode: 0, stdout: 'base-sha\n', stderr: '' };
-      }
-      throw new Error(`unexpected runner command: ${key}`);
+      if (key === 'git rev-parse main') return { exitCode: 0, stdout: base, stderr: '' };
+      throw new Error('unexpected runner command: ' + key);
     },
-    async readFile(_projectId, filePath) {
+    async readBinaryFile(_projectId, filePath) {
       assert.equal(filePath, 'src/app.js');
-      return { content: 'export const ready = true;\n' };
+      return { ok: true, path: filePath, bytes: contents.length, contentBase64: contents.toString('base64') };
     },
   };
   let getRefCount = 0;
@@ -816,7 +814,7 @@ test('OT-10: GitHub publication creates a bounded branch commit and opens a PR w
         async getRef(args) {
           calls.push(['getRef', args]);
           getRefCount += 1;
-          if (getRefCount === 1) return { data: { object: { sha: 'base-sha' } } };
+          if (getRefCount === 1) return { data: { object: { sha: base } } };
           const error = new Error('missing branch');
           error.status = 404;
           throw error;
@@ -875,6 +873,7 @@ test('OT-10: GitHub publication creates a bounded branch commit and opens a PR w
   assert.equal(result.pullRequest.number, 17);
   assert.equal(result.files, 1);
   assert.equal(result.deleted, 1);
+  assert.equal(calls.find(([name]) => name === 'createBlob')[1].content, contents.toString('base64'));
   const commitCall = calls.find(([name]) => name === 'createCommit')[1];
   const pullCall = calls.find(([name]) => name === 'createPull')[1];
   assert.equal(commitCall.message.includes('\n'), false);
