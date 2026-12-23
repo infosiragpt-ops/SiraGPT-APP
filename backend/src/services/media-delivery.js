@@ -1466,7 +1466,9 @@ async function defaultAnalyze({ rows, delivery, prisma, signal = null }) {
     err.code = 'selected_model_unavailable';
     if (pinned) {
       try {
-        const label = typeof runner.pinnedModelLabel === 'function' ? runner.pinnedModelLabel(profile) : '';
+        const label = typeof runner.namePinnedModel === 'function'
+          ? await runner.namePinnedModel(profile, prisma)
+          : (typeof runner.pinnedModelLabel === 'function' ? runner.pinnedModelLabel(profile) : '');
         err.userMessage = require('./ai/billing-failover').buildFailureMessage({ modelLabel: label, reason: 'unconfigured' }) || null;
       } catch (_) { err.userMessage = null; }
     }

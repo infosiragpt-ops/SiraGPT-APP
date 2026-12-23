@@ -1,5 +1,6 @@
 'use strict';
 const { fileConversionTarget } = require('./conversion-intent');
+const { isNaturalCreateRequest } = require('./create-intent');
 
 /**
  * Explicit Word / PPT / Excel format claims.
@@ -17,6 +18,8 @@ function requestedOfficeFormat(text = '') {
   const conversion = fileConversionTarget(t);
   if (conversion) return conversion === 'docx' ? 'docx' : null;
 
+  // «crear una ppt de…» wants the file exactly like «crea una ppt de…».
+  const wanted = CREATE_OR_WANT_RE.test(t) || isNaturalCreateRequest(t);
   const forbidExcel = /\b((?:sin|no|ni)\s+(?:convertirlo\s+a\s+)?(?:excel|xlsx))\b/i.test(t);
   const forbidPpt = /\b((?:sin|no|ni)\s+(?:convertirlo\s+a\s+)?(?:ppt|pptx|powerpoint|presentaci[oó]n(?:es)?))\b/i.test(t);
   const forbidWord = /\b((?:sin|no|ni)\s+(?:word|docx))\b/i.test(t);
@@ -35,9 +38,9 @@ function requestedOfficeFormat(text = '') {
     /\b(powerpoint|\.pptx)\b/i.test(visible)
     || (
       /\bpresentaci[oó]n(?:es)?\b/i.test(visible)
-      && (CREATE_OR_WANT_RE.test(t) || forbidExcel || forbidWord || /\b(diapositiv|slides?|ppt)\b/i.test(visible))
+      && (wanted || forbidExcel || forbidWord || /\b(diapositiv|slides?|ppt)\b/i.test(visible))
     )
-    || (/\b(ppt|pptx|diapositiv)/i.test(visible) && (CREATE_OR_WANT_RE.test(t) || forbidExcel || forbidWord))
+    || (/\b(ppt|pptx|diapositiv)/i.test(visible) && (wanted || forbidExcel || forbidWord))
   );
 
   if (explicitWord && !forbidWord) return 'docx';
@@ -46,7 +49,7 @@ function requestedOfficeFormat(text = '') {
   if (/\barchivo\s+pptx\b/i.test(t) || /\.pptx\b/i.test(t)) return 'pptx';
   if (forbidExcel && !forbidWord && /\b(informe|documento|redact|ensayo|word|docx)\b/i.test(t)) return 'docx';
 
-  if (CREATE_OR_WANT_RE.test(t)) {
+  if (wanted) {
     if (/\b(excel|xlsx)\b/i.test(t) && !forbidExcel && !writeVerb && !forbidPpt) return 'xlsx';
     if (/\b(word|docx)\b/i.test(t) && !forbidWord) return 'docx';
     if (/\b(ppt|pptx|powerpoint|presentaci|diapositiva|slides?)\b/i.test(t) && !forbidPpt) return 'pptx';

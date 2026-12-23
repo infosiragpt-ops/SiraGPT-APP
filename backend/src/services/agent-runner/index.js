@@ -23,6 +23,7 @@ const { parseModelSpec, keyFor, resolveDocAgentCandidates, createFailoverClient,
 const { composeAbortSignals, throwIfAborted } = require('../../utils/abort-signals');
 const { isReadOnlyDocumentReview } = require('../document-editing/review-intent');
 const { fileConversionTarget } = require('./conversion-intent');
+const { isNaturalCreateRequest } = require('./create-intent');
 const { buildAgentRunnerPrompt } = require('./prompt');
 const { conversationContextMessage } = require('./conversation-context');
 const { prepareTurnSources, readTurnContext, inputFailure } = require('./turn-sources');
@@ -318,13 +319,21 @@ const CREATE_DECK_PHRASE_RE = /\b(?:quiero|necesito|requiero|quisiera|me\s+gusta
 const SANDBOX_FILE_NOUN_RE = /(?<![\p{L}\d])(?:\.?(?:dxf|stl|epub|kmz|kml|gpx|midi|odt|ods|odp|rtf|ics|parquet|sqlite)|\.mid|autocad|plano(?:s)?\s+(?:en\s+)?(?:cad|dxf)|modelos?\s+3d|impresi[oó]n\s+3d|libros?\s+electr[oó]nicos?|e-?books?|c[oó]digos?\s+qr|qr\s+codes?|c[oó]digos?\s+de\s+barras|barcodes?)(?![\p{L}\d])/iu;
 const SANDBOX_FILE_VERB_RE = /\b(?:dame|exporta|exportalo|expórtalo|genera|generalo|genéralo|convierte|conviertelo|conviértelo|dibuja|dibujame|dibújame|modela|modelame|modélame|give\s+me|export|generate|draw)\b/i;
 
+/** A new document asked for with the imperative list or in everyday words. */
+function asksForNewDocument(text) {
+  const t = String(text || '');
+  return CREATE_DOC_RE.test(t) || isNaturalCreateRequest(t);
+}
+
 /**
  * Create-a-document request: verb + document noun, a presentation asked for
- * in any of its usual phrasings, or a creation verb + a file format only the
- * sandbox produces («hazme un plano en DXF», «genera un STL de la pieza»).
+ * in any of its usual phrasings, an everyday wording («crear una ppt de…»,
+ * «me haces un word con…», «ppt de la célula»), or a creation verb + a file
+ * format only the sandbox produces («hazme un plano en DXF»).
  */
 function isCreateDocumentRequest(text) {
   const t = String(text || '');
+  if (isNaturalCreateRequest(t)) return true;
   if (CREATE_DOC_RE.test(t) && DOC_NOUN_RE.test(t)) return true;
   if (CREATE_DECK_VERB_RE.test(t) && DECK_NOUN_RE.test(t)) return true;
   if (isSandboxFileRequest(t)) return true;
@@ -1181,7 +1190,7 @@ async function collectValidOutputs(sandbox, onEvent = () => {}, editContext = {}
     // slides. Generation, redesign and ambiguous/multi-part edits stay strict.
     if (!audit.passed && editContext.isEdit
       && out.validation?.scope === 'requested_slide_title_and_unchanged_other_parts'
-      && !CREATE_DOC_RE.test(String(editContext.instruction || ''))
+      && !asksForNewDocument(editContext.instruction)
       && !isDesignUpgradeRequest(editContext.instruction, { officeTarget: 'pptx' })) {
       const sources = (editContext.files || []).filter((file) => /\.pptx$/i.test(String(file.name || '')));
       const source = resolveOutputEditSource(out.name, sources);
@@ -1386,7 +1395,7 @@ async function runAgentRunner({
     }
     const verifying = verificationStart !== null;
     const reviewTargets = [];
-    const surgical = verifying || CREATE_DOC_RE.test(task) ? null : trySurgicalPresentationFollowup({ instruction: task, files });
+    const surgical = verifying || asksForNewDocument(task) ? null : trySurgicalPresentationFollowup({ instruction: task, files });
     if (surgical) return surgical;
     // This is an output-integrity gate, not the document-routing classifier:
     // same-format artifacts returned from an existing-file turn must contain
@@ -1400,7 +1409,7 @@ async function runAgentRunner({
     const editContext = { files, instruction: task,
       isEdit: !earlyTemplate.isTemplateFill
         && files.some((file) => Buffer.isBuffer(file?.buffer))
-        && (!CREATE_DOC_RE.test(task) || SOURCE_COPY_RE.test(task)) };
+        && (!asksForNewDocument(task) || SOURCE_COPY_RE.test(task)) };
     // Capacity queue progress (remote driver): one visible checkpoint when
     // the wait starts and another every ~10 s, so the user sees the turn is
     // alive instead of an instant «sandbox service 429» failure.

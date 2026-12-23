@@ -139,6 +139,64 @@ test('wrapOpenAIChatClient: strips up front, retries once without the rejected k
   await assert.rejects(() => other.chat.completions.create({ model: 'gpt-4o', temperature: 0.5 }), /Invalid schema/);
 });
 
+const TOOLS = [{ type: 'function', function: { name: 'finalize', parameters: { type: 'object', properties: {} } } }];
+
+function toolRejection(model) {
+  return Object.assign(new Error(`400 Function tools with reasoning_effort are not supported for ${model} in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.`), { status: 400 });
+}
+
+function recordingClient(reply) {
+  const calls = [];
+  const client = { chat: { completions: { create: async (params, options) => {
+    calls.push({ params: { ...params }, options });
+    return reply(params, calls.length);
+  } } } };
+  return { client: sampling.wrapOpenAIChatClient(client, { log: { warn() {} } }), calls };
+}
+
+test('function tools: GPT-6 Sol / Luna go out at effort "none", nothing else changes', async () => {
+  const { client, calls } = recordingClient(() => ({ ok: true }));
+  const caller = { model: 'gpt-6-luna', messages: [], tools: TOOLS, tool_choice: 'auto' };
+  await client.chat.completions.create(caller);
+  assert.equal(calls[0].params.reasoning_effort, 'none');
+  assert.equal('reasoning_effort' in caller, false, 'the caller payload is never mutated');
+  // The API refuses any other effort with tools: the composer's level cannot apply here.
+  await client.chat.completions.create({ model: 'gpt-6-sol-2026-11-20', messages: [], tools: TOOLS, reasoning_effort: 'high' });
+  assert.equal(calls[1].params.reasoning_effort, 'none');
+  // Without tools the model keeps its reasoning.
+  await client.chat.completions.create({ model: 'gpt-6-luna', messages: [], reasoning_effort: 'high' });
+  assert.equal(calls[2].params.reasoning_effort, 'high');
+  await client.chat.completions.create({ model: 'gpt-6-luna', messages: [], tools: [] });
+  assert.equal('reasoning_effort' in calls[3].params, false);
+  for (const model of ['gpt-4o', 'gpt-5.1', 'gpt-6-mini', 'o4-mini']) {
+    await client.chat.completions.create({ model, messages: [], tools: TOOLS });
+    assert.equal('reasoning_effort' in calls.at(-1).params, false, model);
+  }
+  assert.equal(calls.length, 8, 'no retries');
+});
+
+test('function tools: an unknown model that rejects them is repaired once, remembered, and never retried for another cause', async () => {
+  const { client, calls } = recordingClient((params) => {
+    if (params.temperature !== undefined) throw unsupported('temperature', params.temperature);
+    if (params.tools && params.reasoning_effort !== 'none') throw toolRejection(params.model);
+    return { ok: true };
+  });
+  // Two different 400s in a row are both repaired.
+  await client.chat.completions.create({ model: 'gpt-next', messages: [], tools: TOOLS, temperature: 0.3 }, { signal: 'kept' });
+  assert.deepEqual(calls.map(({ params }) => [params.temperature, params.reasoning_effort]), [[0.3, undefined], [undefined, undefined], [undefined, 'none']]);
+  assert.ok(calls.every(({ options }) => options.signal === 'kept'));
+  await client.chat.completions.create({ model: 'gpt-next', messages: [], tools: TOOLS, temperature: 0.3 });
+  assert.equal(calls.length, 4, 'the next call needs no repair');
+
+  const stubborn = recordingClient((params) => { throw toolRejection(params.model); });
+  await assert.rejects(() => stubborn.client.chat.completions.create({ model: 'gpt-next-2', messages: [], tools: TOOLS }), /Function tools with reasoning_effort/);
+  assert.equal(stubborn.calls.length, 2, 'one repair, then the real error');
+
+  assert.equal(sampling.isToolEffortRejection(Object.assign(new Error('set reasoning_effort to none'), { status: 429 })), false);
+  assert.equal(sampling.isToolEffortRejection(Object.assign(new Error('400'), { status: 400, error: { message: toolRejection('m').message } })), true);
+  assert.equal(sampling.isToolEffortRejection(Object.assign(new Error('Invalid schema for function'), { status: 400 })), false);
+});
+
 test('source contract: every first-party OpenAI client and the chat retry go through the shared helper', () => {
   const ai = read('routes/ai.js');
   assert.match(ai, /require\('\.\.\/services\/ai\/openai-sampling-params'\)/);

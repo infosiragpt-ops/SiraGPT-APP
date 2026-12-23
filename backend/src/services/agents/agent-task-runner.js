@@ -146,6 +146,34 @@ function buildFinalizeProfile(executionProfile, universalTaskContract) {
   };
 }
 
+// Lookups over the user's own files. Their job is to put the file's text in
+// front of the model.
+const ATTACHMENT_READING_TOOLS = Object.freeze(['docintel_analyze', 'docintel_retrieve', 'rag_retrieve', 'self_rag_answer']);
+
+/**
+ * The finalize guard of one task. The model is sent back once to read the
+ * attached files with the lookup tools. If it answers again without them, the
+ * answer stands as long as the prompt already carries the files' text: three
+ * rejections in a row used to throw a good answer away and tell the user «No
+ * pude verificar que se haya completado lo solicitado». Every other gate (web
+ * sources, files to deliver, tests) keeps blocking.
+ */
+function createFinalizeGuard({ validate = validateAgentTaskFinalize, attachedText = '', ...gates }) {
+  const hasAttachedText = countUsefulWords(attachedText) >= DEFAULT_THIN_THRESHOLD;
+  let sentBackToRead = false;
+  return ({ steps, unavailableTools = [] }) => {
+    const guard = validate({ ...gates, steps, unavailableTools });
+    if (guard?.ok === true || !hasAttachedText) return guard;
+    const missing = Array.isArray(guard?.missingTools) ? guard.missingTools : [];
+    if (!missing.length || !missing.every((tool) => ATTACHMENT_READING_TOOLS.includes(tool))) return guard;
+    if (!sentBackToRead) {
+      sentBackToRead = true;
+      return guard;
+    }
+    return validate({ ...gates, steps, unavailableTools: [...unavailableTools, ...ATTACHMENT_READING_TOOLS] });
+  };
+}
+
 function buildOpenClawRuntimeProfile({ goal, userId = null, chatId = null, fileIds = [], model = null, context = {} } = {}) {
   try {
     return openclawCapabilityKernel.buildCapabilityProfile({
@@ -1779,6 +1807,7 @@ function pinnedModelFailureMessage(profile, result) {
 
 /** The picked model's display name ('' when unknown; never a raw id). */
 function pinnedModelLabel(profile) {
+  if (profile?.pickedLabel) return profile.pickedLabel;
   const provider = profile?.detected?.provider || '';
   let modelLabel = '';
   try { modelLabel = require('../turn-progress').displayNameFor(profile?.displayModel, provider) || ''; } catch (_) { modelLabel = ''; }
@@ -1786,6 +1815,22 @@ function pinnedModelLabel(profile) {
     try { modelLabel = require('../ai/billing-failover').publicModelLabel(profile?.displayModel, provider) || ''; } catch (_) { modelLabel = ''; }
   }
   return modelLabel;
+}
+
+/**
+ * Read the picked model's name the way the chat does: most models are named
+ * only in the admin row the picker lists (GPT 6 Luna), so the copy said «El
+ * modelo elegido». Bounded read, once per task, only when a message needs it.
+ */
+async function namePinnedModel(profile, client = prisma) {
+  if (!profile || profile.pickedLabel) return pinnedModelLabel(profile);
+  try {
+    const label = await require('../ai/picked-model-label').resolvePickedModelLabel({
+      model: profile.displayModel, provider: profile.detected?.provider || '', prisma: client,
+    });
+    if (label) profile.pickedLabel = label;
+  } catch (_) { /* the generic wording stays */ }
+  return pinnedModelLabel(profile);
 }
 
 /** Same provider and model id (case-insensitive, vendor slug ignored). */
@@ -2806,6 +2851,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
             );
             const visualDescription = String((described && typeof described === 'object' ? described.text : described) || '').trim();
             if (visualDescription && modelPinned === true && described && typeof described === 'object' && described.picked !== true) {
+              await namePinnedModel(runtimeModelProfile);
               emit({
                 type: 'checkpoint',
                 label: visionSwitchLabel(runtimeModelProfile, described.provider, described.model),
@@ -2929,6 +2975,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
         );
         const visualDescription = described && typeof described === 'object' ? described.text : described;
         if (visualDescription && modelPinned === true && described && typeof described === 'object' && described.picked !== true) {
+          await namePinnedModel(runtimeModelProfile);
           emit({
             type: 'checkpoint',
             label: visionSwitchLabel(runtimeModelProfile, described.provider, described.model),
@@ -3179,6 +3226,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
         payload: { reason: runtimeClientResolution.unavailable || 'unconfigured', modelKept: true },
       });
       let unavailableMessage = null;
+      await namePinnedModel(runtimeModelProfile);
       try {
         unavailableMessage = require('../ai/billing-failover').buildFailureMessage({
           modelLabel: pinnedModelLabel(runtimeModelProfile),
@@ -3899,6 +3947,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
         // and the timeline names it (as the chat does).
         if (visionAnswer && modelPinned === true && vision && typeof vision === 'object' && vision.pickedOnly !== true
           && !sameRuntime(vision.provider, vision.model, runtimeModelProfile.detected?.provider, runtimeModelProfile.displayModel)) {
+          await namePinnedModel(runtimeModelProfile);
           emit({
             type: 'checkpoint',
             label: visionSwitchLabel(runtimeModelProfile, vision.provider, vision.model),
@@ -3919,6 +3968,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
             }
             : null;
           if (failed) recordAgentRunFailure(vision.provider || runtimeModelProfile.detected?.provider || '', failed);
+          await namePinnedModel(runtimeModelProfile);
           pickedVisionFailure = (failed && pinnedModelFailureMessage(runtimeModelProfile, failed))
             || pinnedModelGenericFailureMessage(runtimeModelProfile);
         }
@@ -5169,12 +5219,11 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
             : [],
         }),
       ctx: toolCtx,
-      finalizeGuard: ({ steps, unavailableTools }) => validateAgentTaskFinalize({
+      finalizeGuard: createFinalizeGuard({
         finalizeProfile,
         openclawRuntimeProfile,
         taskPlan,
-        steps,
-        unavailableTools,
+        attachedText: hasAttachedFiles ? uploadedFileContext : '',
       }),
       onCompact: ({ step, removedMessages, chars }) => {
         try { console.log(`[agent-task-runner] trace compacted at step ${step}: -${removedMessages} msgs, ${chars} chars (task ${taskId})`); } catch (_) {}
@@ -5299,6 +5348,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
       // Which model, which cause (sin saldo / clave rechazada / no responde /
       // límite por minuto…), instead of react-agent's generic apology; an
       // unknown cause still names the model and says it was not switched.
+      await namePinnedModel(runtimeModelProfile);
       finalMarkdown = pinnedModelFailureMessage(runtimeModelProfile, result)
         || pinnedModelGenericFailureMessage(runtimeModelProfile);
       emit({
@@ -5825,12 +5875,14 @@ module.exports = {
   runAgentTaskJob,
   summarizeForChat,
   buildFinalizeProfile,
+  createFinalizeGuard,
   buildOpenAICompatibleClient,
   classifyTaskError,
   presentTaskError,
   toAgentTaskErrorEvent,
   normalizeAgentRuntimeModel,
   pinnedModelLabel,
+  namePinnedModel,
   applyAgentRuntimeResolution,
   runnerPickedModelSpec,
   resolveAgentRuntimeClient,
