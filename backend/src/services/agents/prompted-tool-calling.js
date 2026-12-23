@@ -44,28 +44,53 @@ function safeParseArgs(raw) {
   try { return JSON.parse(String(raw)); } catch { return {}; }
 }
 
+/** `detailed` spells out enums and the shape of array items / nested objects. */
+function describeType(prop, detailed) {
+  const type = prop && prop.type ? prop.type : 'any';
+  if (!detailed) return type;
+  if (Array.isArray(prop?.enum) && prop.enum.length) return prop.enum.map((v) => JSON.stringify(v)).join(' | ');
+  if (type === 'array') return `[${describeType(prop.items, true)}, …]`;
+  if (type === 'object' && prop.properties) return describeSchema(prop, { detailed: true, maxChars: 0 });
+  return type;
+}
+
 /**
  * Compact, LLM-facing one-liner for a JSON Schema: property names with type
  * and required markers. Weak models follow this far better than raw schemas.
  */
-function describeSchema(parameters) {
+function describeSchema(parameters, { detailed = false, maxChars = MAX_SCHEMA_CHARS } = {}) {
   if (!parameters || typeof parameters !== 'object' || !parameters.properties) return '{}';
   const required = new Set(Array.isArray(parameters.required) ? parameters.required : []);
   const parts = Object.entries(parameters.properties).map(([key, prop]) => {
-    const type = prop && prop.type ? prop.type : 'any';
     const req = required.has(key) ? '' : '?';
-    return `"${key}"${req}: ${type}`;
+    return `"${key}"${req}: ${describeType(prop, detailed)}`;
   });
-  return truncate(`{ ${parts.join(', ')} }`, MAX_SCHEMA_CHARS);
+  const line = `{ ${parts.join(', ')} }`;
+  return maxChars > 0 ? truncate(line, maxChars) : line;
 }
+
+const DEFAULT_CLOSING_RULE = '- To deliver the final answer, call the `finalize` tool the same way: {"tool": "finalize", "args": {"answer": "<markdown>"}}. Never write the final answer as plain prose without finalize.';
+const DEFAULT_EXAMPLE = [
+  'Necesito datos actuales, así que busco primero.',
+  '```tool_call',
+  '{"tool": "web_search", "args": {"query": "tipo de cambio dolar peru hoy"}}',
+  '```',
+];
 
 /**
  * System-prompt block describing the registry + the tool_call protocol.
+ *
+ * A loop with its own terminal tool passes `closingRule` (how a run ends) and
+ * an `example` taken from its own registry: a model told to end with
+ * `finalize` in a registry that ends with `finish` obeys one of the two and
+ * its edits are lost. `detailed` keeps whole descriptions, enums and item
+ * shapes, for registries whose arguments cannot be guessed.
  * @param {Array<{name:string,description:string,parameters:object}>} registry
  */
-function buildPromptedToolsBlock(registry) {
+function buildPromptedToolsBlock(registry, { closingRule = DEFAULT_CLOSING_RULE, example = DEFAULT_EXAMPLE, detailed = false, maxCalls = 3 } = {}) {
   const tools = (Array.isArray(registry) ? registry : []).filter((t) => t && t.name);
-  const lines = tools.map((t) => `- ${t.name}: ${truncate(t.description, MAX_TOOL_DESC_CHARS)}\n  args: ${describeSchema(t.parameters)}`);
+  const lines = tools.map((t) => `- ${t.name}: ${truncate(t.description, detailed ? 1200 : MAX_TOOL_DESC_CHARS)}\n  args: ${
+    describeSchema(t.parameters, detailed ? { detailed: true, maxChars: 1600 } : {})}`);
   return [
     'TOOL-CALL PROTOCOL (this runtime has no native function calling — follow this EXACTLY):',
     'To use a tool, end your message with one fenced block per call, nothing after it:',
@@ -75,15 +100,12 @@ function buildPromptedToolsBlock(registry) {
     'Rules:',
     '- Write a 1-2 sentence thought BEFORE the block, then the block(s). No text after the last block.',
     '- "tool" must be EXACTLY one of the names listed below. "args" must be a single JSON object matching that tool\'s args.',
-    '- One step at a time: emit at most 3 tool_call blocks per message, and only when they are independent.',
+    `- One step at a time: emit at most ${maxCalls} tool_call blocks per message, and only when they are independent.`,
     '- After each call you will receive a message starting with [TOOL_RESULT]. Read it before deciding the next step.',
-    '- To deliver the final answer, call the `finalize` tool the same way: {"tool": "finalize", "args": {"answer": "<markdown>"}}. Never write the final answer as plain prose without finalize.',
+    closingRule,
     '',
     'Worked example:',
-    'Necesito datos actuales, así que busco primero.',
-    '```tool_call',
-    '{"tool": "web_search", "args": {"query": "tipo de cambio dolar peru hoy"}}',
-    '```',
+    ...example,
     '',
     'Available tools:',
     ...lines,
@@ -122,6 +144,36 @@ function extractBareJsonObjects(text) {
     }
   }
   return out;
+}
+
+/**
+ * JSON.parse, then one tolerant pass for the two slips chat models make when
+ * they write a call by hand: raw line breaks or tabs inside a string and a
+ * trailing comma. Anything else stays invalid (null).
+ */
+function parseCallJson(raw) {
+  const text = String(raw == null ? '' : raw).trim();
+  if (!text) return null;
+  try { return JSON.parse(text); } catch { /* tolerant pass below */ }
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (const ch of text) {
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      else if (ch === '\n') { out += '\\n'; continue; }
+      else if (ch === '\r') continue;
+      else if (ch === '\t') { out += '\\t'; continue; }
+      out += ch;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    if ((ch === '}' || ch === ']') && /,\s*$/.test(out)) out = out.replace(/,\s*$/, '');
+    out += ch;
+  }
+  try { return JSON.parse(out); } catch { return null; }
 }
 
 function toToolCall(obj, index) {
@@ -166,15 +218,20 @@ function parsePromptedToolCalls(content, knownNames = null) {
   // a stray prose object with a "tool" key should be left alone unless it names
   // a real tool. Fixes raw tool_call markup leaking into the user's answer when
   // the model named an unknown/misspelled tool.
-  const handle = (rawJson, requireKnown) => {
-    let obj;
-    try { obj = JSON.parse(rawJson); } catch { return false; }
-    const call = toToolCall(obj, toolCalls.length);
+  const accept = (obj, requireKnown) => {
+    // One fence may carry a list, or the OpenAI envelope written by hand.
+    const list = Array.isArray(obj) ? obj : (Array.isArray(obj?.tool_calls) ? obj.tool_calls : null);
+    if (list) return list.length > 0 && list.map((item) => accept(item, requireKnown)).some(Boolean);
+    const call = toToolCall(obj?.type === 'function' && obj.function ? { ...obj.function } : obj, toolCalls.length);
     if (!call) return false;
     const isKnown = !known || known.has(call.function.name);
     if (requireKnown && !isKnown) return false;
     if (isKnown) toolCalls.push(call);
     return true;
+  };
+  const handle = (rawJson, requireKnown) => {
+    const obj = parseCallJson(rawJson);
+    return obj ? accept(obj, requireKnown) : false;
   };
 
   FENCED_CALL_RE.lastIndex = 0;
@@ -290,6 +347,7 @@ module.exports = {
   // Exposed for unit tests:
   describeSchema,
   extractBareJsonObjects,
+  parseCallJson,
   PROMPTED_PREFERRED_ORDER,
   PROMPTED_MAX_TOOLS_DEFAULT,
 };

@@ -125,7 +125,8 @@ async function verifyEditedDocx({
       } else report.tablesVerified = true;
     }
     try {
-      const coverProof = name === 'word/document.xml' && coverPlan?.kind === 'cover' &&
+      // Removing or adding the whole cover: the plan attests every other byte.
+      const coverProof = name === 'word/document.xml' && ['cover', 'add'].includes(coverPlan?.kind) &&
         coverPlan.check(require('./session').createDocxSession(editedBuffer).model(name));
       const { diff, reason } = compareStories(before, after, { name, allowSectionChange,
         exactProof: coverProof || authorizedStructure, allowAddedMarkers });
@@ -216,6 +217,8 @@ async function verifyEditedDocx({
         } else if (proof === true) report.renderedContentVerified = true;
       }
       const rendered = normalizeText(after.text);
+      report.visibleAfter = rendered.length;
+      if (before) report.visibleBefore = normalizeText(before.text).length;
       // pdftotext interleaves table columns line by line, so a value written
       // into a narrow cell ("Coherente con las variables de estudio.") rarely
       // survives as one contiguous string. When the value IS in the story XML,

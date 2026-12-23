@@ -175,7 +175,7 @@ function makeOfficeVisualVerifier({
   thumbs = true,
 } = {}) {
   if (!visualVerifyEnabled(env)) return null;
-  return async function officeVisualVerify({ originalBuffer, editedBuffer, filename, instruction, expectedValues = [], checkedCells = [], removedCoverPage = false, signal } = {}) {
+  return async function officeVisualVerify({ originalBuffer, editedBuffer, filename, instruction, expectedValues = [], checkedCells = [], removedCoverPage = false, pagesMayChange = false, signal } = {}) {
     if (!Buffer.isBuffer(originalBuffer) || !Buffer.isBuffer(editedBuffer)) return { ok: null, unavailable: true };
     const office = require('../agent-runner/tools.office');
     const { thumbsToDataUrls } = require('../agent-runner/loop');
@@ -216,7 +216,9 @@ function makeOfficeVisualVerifier({
       // Only the cover verifier can prove a loss of exactly one page with
       // the retained body unchanged. Every other edit keeps the default.
       const out = await executors.verify_visual({ before: beforeRel, after: afterRel, checklist,
-        ...(removedCoverPage ? { expect: { removed_cover_page: true, allowed_parts: ['word/document.xml'] } } : {}),
+        ...(removedCoverPage ? { expect: { removed_cover_page: true, allowed_parts: ['word/document.xml'] } }
+          // The engine already matched the new pages to the text that was added.
+          : pagesMayChange ? { expect: { same_page_count: false } } : {}),
       }, { signal });
       const text = typeof out === 'string' ? out : String((out && out.text) || '');
       if (/renderer_unavailable|no está instalado/.test(text)) return { ok: null, unavailable: true, text };

@@ -212,6 +212,10 @@ function isDocumentEditRequest(text) {
   if (/^(?:pon(?:le|er)?|aplica(?:r)?|marca(?:r)?|coloca(?:r)?|resalta|quita(?:r)?)\s+(?:(?:solo|unicamente)\s+)?(?:(?:en|la|el)\s+)?(?:negrita|cursiva|subrayado)\b[^.?!\n]{0,80}<literal>/.test(isolated)
     && !/\b(?:respuesta|mensaje|chat|codigo|markdown|html|ejemplo)\b/.test(isolated)) return true;
   if (/^(?:en (?:mi|este|el) (?:docum[e]?n?to|archivo)(?: (?:de )?(?:word|docx))?[, ]+)?ag+reg+a(?:r|me|te|le)?\s+\S/.test(isolated)) return true;
+  // «crea una portada para este documento», «hazle una carátula a mi tesis»:
+  // the verb creates, the file is the one the user already has.
+  const cover = require('../docx-engine/cover-request').coverAddRequest(t);
+  if (cover && (cover.named || cover.replace)) return true;
   if (isDocumentCorrectionEditRequest(t)) return true;
   if (isDocumentStyleEditRequest(t)) return true;
   if (isHighlightEditRequest(t)) return true;
