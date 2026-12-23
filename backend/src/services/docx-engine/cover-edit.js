@@ -184,4 +184,4 @@ function reviewCoverEdit(plan, buffer, before, after) {
     missing_information: [], scope: plan.kind };
 }
 
-module.exports = { coverRequest, prepareCoverEdit, reviewCoverEdit };
+module.exports = { coverRequest, prepareCoverEdit, reviewCoverEdit, explicitBoundary, renderedBoundary, hasPageMap, compact, BODY_HEADING };
