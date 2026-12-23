@@ -7,7 +7,7 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "postinstall": "node scripts/image-size-security-patch.cjs",
+    "postinstall": "node scripts/image-size-security-patch.cjs && node scripts/selector-dom-adapter.cjs",
     "security:verify-image-size": "node scripts/image-size-security-patch.cjs --verify",
     "dev": "nodemon index.js",
     "start": "node  index.js",

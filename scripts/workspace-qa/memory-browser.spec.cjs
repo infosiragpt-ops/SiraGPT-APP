@@ -278,6 +278,87 @@ for (const width of [390, 1366]) {
   });
 }
 
+test('memory settings reconcile lost save and delete receipts without replay or draft loss', async ({ page }, info) => {
+  const cleanup = [];
+  const t = { after: fn => cleanup.unshift(fn), diagnostic: text => info.annotations.push({ type: 'local', description: text }) };
+  try {
+    const pg = await postgres(t);
+    const { sql, pgSocket } = await pg(t, 'memory_browser');
+    await sql.query(current);
+    await sql.query(shared);
+    const rows = async () => (await sql.query('SELECT id, user_id, content, category, source FROM user_memories')).rows;
+    const server = await start(t, info, pgSocket, 'lost-receipts');
+    await page.setViewportSize({ width: 1366, height: 900 });
+    const { errors } = await workspace(page, server.api);
+    const receipts = [];
+    const writes = () => server.events.filter(e => e.request?.startsWith('/api/memory') && ['POST', 'DELETE'].includes(e.method))
+      .map(e => e.method + ' ' + e.request);
+    // Forward the browser's actual mutation once. Only interrupt its response
+    // after Express has returned the committed result. All reads use workspace.
+    const interrupt = (method, resource) => page.route(url => url.pathname === '/api' + resource && !url.search, async route => {
+      const request = route.request();
+      if (!['127.0.0.1', 'localhost'].includes(new URL(request.url()).hostname)) return route.abort();
+      if (request.method() !== method) return route.fallback();
+      const response = await route.fetch({ url: server.api + resource, maxRedirects: 0, maxRetries: 0 });
+      receipts.push({
+        method, status: response.status(), result: await response.json(),
+        account: await request.headerValue('x-memory-account'), revision: await request.headerValue('if-match'),
+      });
+      if (method === 'POST') return route.abort('connectionreset');
+      return route.fulfill({ status: response.status(), contentType: 'application/json', body: '{"ok":' });
+    });
+    const listAfter = async action => {
+      const [response] = await Promise.all([
+        page.waitForResponse(r => r.request().method() === 'GET' && new URL(r.url()).pathname === '/api/memory'),
+        action(),
+      ]);
+      expect(response.status()).toBe(200);
+      return (await response.json()).entries;
+    };
+    await interrupt('POST', '/memory');
+    await page.getByTestId('workspace-memory').click();
+    const dialog = page.getByRole('dialog');
+    const note = dialog.getByLabel('Nuevo recuerdo');
+    const add = dialog.getByRole('button', { name: 'Añadir', exact: true });
+    const text = 'Prefiero los informes de prueba con dos columnas.';
+    await expect(dialog.getByText(/Aún no hay nada/)).toBeVisible();
+    expect(await rows()).toEqual([]);
+    await note.fill(text);
+    await dialog.getByRole('combobox').selectOption('preference');
+    const entries = await listAfter(() => add.click());
+    await expect(dialog.getByRole('alert')).toContainText('No se pudo confirmar el guardado. Comprueba la lista antes de repetir.');
+    await expect(note).toHaveValue(text);
+    await expect(dialog.getByRole('listitem').getByText(text, { exact: true })).toBeVisible();
+    await expect(add).toBeEnabled();
+    expect(receipts).toEqual([{
+      method: 'POST', status: 201, account: 'workspace-owner', revision: null,
+      result: expect.objectContaining({ created: true, entry: expect.objectContaining({ id: expect.any(String), text }) }),
+    }]);
+    const { id } = receipts[0].result.entry;
+    expect(entries).toEqual([expect.objectContaining({ id, text, revision: expect.stringMatching(/^[a-f0-9]{32}$/) })]);
+    expect(await rows()).toEqual([{ id, user_id: 'workspace-owner', content: text, category: 'preference', source: 'manual' }]);
+    await expect.poll(writes).toEqual(['POST /api/memory']);
+
+    const resource = '/memory/' + encodeURIComponent(id);
+    await interrupt('DELETE', resource);
+    page.once('dialog', d => d.accept());
+    expect(await listAfter(() => dialog.getByLabel('Borrar recuerdo').click())).toEqual([]);
+    await expect(dialog.getByRole('alert')).toContainText('No se pudo confirmar el borrado. Comprueba la lista antes de repetir.');
+    await expect(dialog.getByText(/Aún no hay nada/)).toBeVisible();
+    await expect(note).toHaveValue(text);
+    await expect(add).toBeEnabled();
+    expect(receipts.slice(1)).toEqual([{
+      method: 'DELETE', status: 200, account: 'workspace-owner', revision: '"memory-' + entries[0].revision + '"', result: { ok: true },
+    }]);
+    expect(await rows()).toEqual([]);
+    await expect.poll(writes).toEqual(['POST /api/memory', 'DELETE /api' + resource]);
+    expect(server.events.filter(e => e.failure || e.executed || e.unexpected)).toEqual([]);
+    expect(errors).toEqual([]);
+  } finally {
+    for (const close of cleanup) await close();
+  }
+});
+
 // Exercise the same browser and API boundary with a real persisted preview.
 // The account and chat list are fixtures. There is no model or tool execution.
 test('project activity filters join a saved preview to private PostgreSQL steps without replay', async ({ page, request }, info) => {

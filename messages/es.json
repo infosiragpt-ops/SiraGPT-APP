@@ -770,7 +770,7 @@
     "remember": "Guardar enlace en memoria",
     "memoryPrompt": "¿Guardar este enlace en tu memoria para futuras conversaciones?",
     "saved": "Enlace guardado",
-    "saveFailed": "No pude guardar el enlace. Revisa tu memoria antes de volver a intentarlo.",
+    "saveFailed": "No pude confirmar si se guardó el enlace. Revisa Memoria antes de volver a intentarlo.",
     "invalid": "Usa una consulta o una dirección pública sin credenciales.",
     "auth": "Inicia sesión para usar la lectura web.",
     "unsupported": "No encontré texto legible en esta página. Prueba el modo interactivo.",

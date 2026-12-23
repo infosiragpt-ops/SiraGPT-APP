@@ -4397,34 +4397,54 @@ class ApiClient {
   async getMemory(owner?: string): Promise<{ entries: any[]; markdown: string; stats: { total: number; byCategory: Record<string, number> } }> {
     return this.request('/memory', { headers: memoryCondition(undefined, owner), cache: 'no-store', timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true });
   }
+  // One dispatch, including during session refresh. A missing receipt can
+  // mean the change already took effect. Let the caller reconcile by reading.
+  private async writeMemory(endpoint: string, options: RequestInit & { timeoutMs?: number }) {
+    try {
+      return await this.request(endpoint, {
+        ...options, redirect: 'error', timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true,
+      }, true);
+    } catch (cause) {
+      const error = cause as { name?: string; status?: number; code?: string; errorData?: unknown };
+      if (error.status === 0 || (error.status === 408 && !error.code) || error.name === 'SyntaxError') {
+        throw requestError(error.status ?? 502, { error: 'memory_write_unconfirmed' });
+      }
+      // The generic 5xx path retains the JSON but omits its machine code.
+      // Preserve explicit partial-clear results for the settings panel.
+      if (error.status && error.status >= 500 && error.errorData && !error.code) {
+        throw requestError(error.status, error.errorData);
+      }
+      throw cause;
+    }
+  }
   async addMemoryEntry(text: string, category?: string, expectedAccount?: string): Promise<{ entry: any; created?: boolean; bookmarkPreserved?: boolean }> {
-    return this.request('/memory', {
-      method: 'POST', maxRetries: 0, suppressFailureLog: true,
+    return this.writeMemory('/memory', {
+      method: 'POST',
       headers: memoryCondition(undefined, expectedAccount), body: JSON.stringify({ text, category }),
     });
   }
   async updateMemoryEntry(id: string, patch: { text?: string; category?: string }, revision?: string, owner?: string): Promise<{ entry: any }> {
-    return this.request(`/memory/${encodeURIComponent(id)}`, {
-      method: 'PATCH', maxRetries: 0, suppressFailureLog: true,
+    return this.writeMemory(`/memory/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
       headers: memoryCondition(revision, owner), body: JSON.stringify(patch),
     });
   }
   async deleteMemoryEntry(id: string, revision?: string, owner?: string): Promise<{ ok: boolean }> {
-    return this.request(`/memory/${encodeURIComponent(id)}`, {
-      method: 'DELETE', maxRetries: 0, suppressFailureLog: true, headers: memoryCondition(revision, owner),
+    return this.writeMemory(`/memory/${encodeURIComponent(id)}`, {
+      method: 'DELETE', headers: memoryCondition(revision, owner),
     });
   }
   async clearMemory(owner?: string): Promise<{ ok: boolean }> {
-    return this.request('/memory', { method: 'DELETE', headers: memoryCondition(undefined, owner), maxRetries: 0, suppressFailureLog: true });
+    return this.writeMemory('/memory', { method: 'DELETE', headers: memoryCondition(undefined, owner) });
   }
   async getMemoryConsolidation(owner?: string): Promise<{ enabled: boolean; reports: MemoryConsolidationReport[] }> {
     return this.request('/memory/consolidation', { headers: memoryCondition(undefined, owner), cache: 'no-store', timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true });
   }
   async runMemoryConsolidation(owner?: string): Promise<{ ok: boolean; skipped: string | null; report: MemoryConsolidationReport | null }> {
-    return this.request('/memory/consolidation/run', { method: 'POST', headers: memoryCondition(undefined, owner), maxRetries: 0, timeoutMs: 180_000, suppressFailureLog: true });
+    return this.writeMemory('/memory/consolidation/run', { method: 'POST', headers: memoryCondition(undefined, owner), timeoutMs: 180_000 });
   }
   async revertMemoryConsolidation(id: string, owner?: string): Promise<{ ok: boolean; restored: number; report: MemoryConsolidationReport }> {
-    return this.request(`/memory/consolidation/${encodeURIComponent(id)}/revert`, { method: 'POST', headers: memoryCondition(undefined, owner), maxRetries: 0, suppressFailureLog: true });
+    return this.writeMemory(`/memory/consolidation/${encodeURIComponent(id)}/revert`, { method: 'POST', headers: memoryCondition(undefined, owner) });
   }
 
   async changePassword(data: { currentPassword: string; newPassword: string }) {

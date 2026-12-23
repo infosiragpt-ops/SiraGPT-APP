@@ -123,6 +123,7 @@ async function fixture(testContext, options = {}) {
     '../services/computer/browser-policy': require('../src/services/computer/browser-policy'),
     '../services/computer/web-search-directive': require('../src/services/computer/web-search-directive'),
     '../services/agents/agentic-trigger': require('../src/services/agents/agentic-trigger'),
+    '../services/document-editing/review-intent': require('../src/services/document-editing/review-intent'),
     '../services/docx-engine/cover-request': require('../src/services/docx-engine/cover-request'),
     '../services/agent-runner': require('../src/services/agent-runner'),
     '../services/agentic-chat-stream': {

@@ -13,7 +13,10 @@ const otherChat = { ...chat, id: 'github-other-chat', title: 'Otra conversación
 const project = { id: 'github-project', name: 'Aplicación GitHub', status: 'ready', chatId, workspacePath: null, previewUrl: null, error: null }
 
 type Receipt = 'pending' | 'success' | 'error'
-async function setup(page: Page, options: { blocked?: boolean; connected?: boolean; duplicate?: boolean; coop?: boolean; plainChat?: boolean; fresh?: boolean } = {}) {
+async function setup(page: Page, options: { blocked?: boolean; connected?: boolean; duplicate?: boolean; coop?: boolean; plainChat?: boolean; fresh?: boolean; withHistory?: boolean } = {}) {
+  const peer = options.withHistory ? { ...otherChat, messages: [
+    { id: 'peer-answer', chatId: otherChat.id, role: 'ASSISTANT', content: 'Informe de otra sesión.', timestamp: otherChat.updatedAt },
+  ] } : otherChat
   const generated: Record<string, unknown>[] = []
   const connects: URL[] = []
   const receipts: URL[] = []
@@ -49,10 +52,10 @@ async function setup(page: Page, options: { blocked?: boolean; connected?: boole
     if (path === '/payments/subscription') return json(route, { plan: 'PRO', status: 'active', apiUsage: 0, monthlyLimit: 100000 })
     if (path === '/chats') {
       if (request.method() === 'POST') { createdChat = true; return json(route, { chat }) }
-      return json(route, { chats: createdChat ? [chat, otherChat] : [], pagination: { page: 1, total: createdChat ? 2 : 0, pages: 1 } })
+      return json(route, { chats: createdChat ? [chat, peer] : [], pagination: { page: 1, total: createdChat ? 2 : 0, pages: 1 } })
     }
     if (path === `/chats/${chatId}`) return json(route, { chat })
-    if (path === `/chats/${otherChat.id}`) return json(route, { chat: otherChat })
+    if (path === `/chats/${otherChat.id}`) return json(route, { chat: peer })
     if (path.endsWith('/messages') && request.method() === 'POST') return json(route, { message: { ...request.postDataJSON(), id: `message-${Date.now()}`, chatId, timestamp: new Date().toISOString() } })
     if (path === '/codex/health') return json(route, { ok: true, enabled: true })
     if (path === '/codex/access') return json(route, { ok: true, enabled: true, canRun: true })
@@ -205,20 +208,41 @@ test('callbacks with a foreign origin, source or handoff cannot resume the task'
   await expect.poll(() => state.generated.length, { timeout: 15_000 }).toBe(2)
 })
 
-test('another visible chat never receives the pending GitHub continuation', async ({ page }) => {
-  const state = await setup(page)
-  const popup = await startPopup(page, state)
-  await page.getByText(otherChat.title, { exact: true }).first().click()
-  await expect(page.getByRole('button', { name: `Cambiar el nombre del chat: ${otherChat.title}`, exact: true })).toBeVisible()
-  state.setReceipt('success')
-  state.setConnected(true)
-  await state.callback(popup)
-  await expect.poll(() => state.receipts.length).toBeGreaterThan(0)
-  expect(state.generated).toHaveLength(1)
-  await page.getByText(chat.title, { exact: true }).first().click()
-  await expect.poll(() => state.generated.length, { timeout: 15_000 }).toBe(2)
-  expect(state.generated[1].chatId).toBe(chatId)
-})
+for (const withHistory of [false, true]) {
+  test('another visible chat never receives the pending GitHub continuation ' + (withHistory ? 'with history' : 'when empty'), async ({ page }) => {
+    const state = await setup(page, { withHistory })
+    const popup = await startPopup(page, state)
+    const row = (id: string) => page.locator(`[data-chat-row-id="${id}"]`)
+    await row(otherChat.id).click()
+    await expect(row(otherChat.id)).toHaveAttribute('aria-current', 'page')
+    await expect(page.getByTestId('chat-code-button')).toHaveCount(0)
+    // Empty chats show the composer without a rename menu.
+    if (withHistory) {
+      await expect(page.getByText('Informe de otra sesión.', { exact: true })).toBeVisible()
+      await expect(page.getByRole('button', { name: `Cambiar el nombre del chat: ${otherChat.title}`, exact: true })).toBeVisible()
+    } else {
+      await expect(page.getByTestId('chat-title-rename-trigger')).toHaveCount(0)
+    }
+    const before = state.requests.length
+    state.setReceipt('success')
+    state.setConnected(true)
+    await state.callback(popup)
+    // A pending poll from the original chat is not evidence that this new
+    // receipt reached the connected-account check in the other chat.
+    await expect.poll(() => {
+      const requests = state.requests.slice(before)
+      const receipt = requests.indexOf('GET /github/connect/status')
+      return receipt >= 0 && requests.indexOf('GET /github/status', receipt + 1) > receipt
+    }, { timeout: 15_000 }).toBe(true)
+    await expect(row(otherChat.id)).toHaveAttribute('aria-current', 'page')
+    expect(state.generated).toHaveLength(1)
+    await row(chat.id).click()
+    await expect(row(chat.id)).toHaveAttribute('aria-current', 'page')
+    await expect.poll(() => state.generated.length, { timeout: 15_000 }).toBe(2)
+    expect(state.generated[1].chatId).toBe(chatId)
+    expect(state.errors).toEqual([])
+  })
+}
 
 test('reload restores only the same owner pending IDs and never stores provider credentials', async ({ page }) => {
   const state = await setup(page)

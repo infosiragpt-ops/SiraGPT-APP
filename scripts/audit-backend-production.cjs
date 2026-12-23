@@ -225,6 +225,7 @@ function runBackendAuditGate({
   root = ROOT,
   run = spawnSync,
   print = (text) => process.stdout.write(text),
+  annotate = reportBlockedDependencies,
   now = Date.now(),
   exceptions = loadExceptions(EXCEPTIONS_FILE, { now }),
 } = {}) {
@@ -253,7 +254,7 @@ function runBackendAuditGate({
   if (classification.excepted.length) {
     print(`[backend-audit] time-boxed exceptions (NOT fixed; owner-approved, they block again when they expire): ${JSON.stringify(classification.excepted)}\n`);
   }
-  reportBlockedDependencies('backend', classification.blocked.map((item) => item.advisoryPackage));
+  annotate('backend', classification.blocked.map((item) => item.advisoryPackage));
   expect(classification.blocked.length === 0, `Unpatched high/critical backend advisories: ${JSON.stringify(classification.blocked)}`);
   let evidence = null;
   if (classification.patchedCandidates.length) {

@@ -73,6 +73,9 @@ it(producing ? "captures the exact launch before a lost response" : "recovers af
       }
       const noop = () => {}
       const view = renderHook(() => useDocumentEditorChat({
+        // Match the chat panel. It owns discovery, and this sender vanishes
+        // before any receipt checks. Only the fresh process can recover.
+        externalRecovery: true,
         currentChat: { id: chatId, userId: owner, title: "QA", model: "gpt-6-luna", messages: [], createdAt: "", updatedAt: "" },
         userId: owner, selectedModel: "gpt-6-luna", selectProvider: "OpenAI",
         selectChat: async () => {}, setCurrentChat: noop, markBusy: noop, markIdle: noop, notify: noop,

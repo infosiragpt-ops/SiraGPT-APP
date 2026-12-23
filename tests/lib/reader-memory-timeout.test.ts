@@ -11,9 +11,9 @@ const query = { kind: "search", value: "energía solar", site: "example.org", fr
 const url = "https://example.org/synthetic"
 const tick = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
 
-// Resolve HTTP 200 immediately, then wait for the transport to abort an
+// Deliver the response headers immediately, then wait for the transport to abort an
 // incomplete JSON body. No network, accounts or providers are involved.
-function stall() {
+function stall(status = 200) {
   http.mockImplementationOnce(async (_, init) => new Response(new ReadableStream({
     start(stream) {
       stream.enqueue(new TextEncoder().encode("{"))
@@ -21,7 +21,7 @@ function stall() {
         stream.error(new DOMException("Request aborted", "AbortError"))
       }, { once: true })
     },
-  }), { status: 200, headers: { "Content-Type": "application/json" } }))
+  }), { status, headers: { "Content-Type": "application/json" } }))
 }
 
 function checkRead(index: number, owner: string) {
@@ -153,4 +153,92 @@ it.each(["getMemory", "getMemoryConsolidation"] as const)("bounds the body of %s
   await expect(pending).resolves.toMatchObject({ status: 408 })
   expect(http).toHaveBeenCalledOnce()
   checkRead(0, "owner")
+})
+
+const owner = "dueño-sintético"
+const revision = "a".repeat(32)
+const entry = { id: "item", text: "Nota de prueba", category: "work" }
+const writes = [
+  { name: "add", method: "POST", status: 201, path: "/memory", receipt: { entry, created: true },
+    send: () => api.addMemoryEntry(entry.text, entry.category, owner) },
+  { name: "edit", method: "PATCH", status: 200, path: "/memory/item", receipt: { entry },
+    send: () => api.updateMemoryEntry(entry.id, { text: entry.text }, revision, owner) },
+  { name: "remove", method: "DELETE", status: 200, path: "/memory/item", receipt: { ok: true },
+    send: () => api.deleteMemoryEntry(entry.id, revision, owner) },
+  { name: "clear", method: "DELETE", status: 200, path: "/memory",
+    receipt: { ok: true, documentCleared: true, contextCleared: true, vectorCleared: true },
+    send: () => api.clearMemory(owner) },
+  { name: "consolidate", method: "POST", status: 200, path: "/memory/consolidation/run", timeout: 180_000,
+    receipt: { ok: true, skipped: "too_few_entries", report: null }, send: () => api.runMemoryConsolidation(owner) },
+  { name: "revert", method: "POST", status: 200, path: "/memory/consolidation/a%2Fb/revert",
+    receipt: { ok: true, restored: 3, report: { id: "a/b" } }, send: () => api.revertMemoryConsolidation("a/b", owner) },
+]
+
+it.each(writes)("releases an unconfirmed $name at its deadline without replaying it", async write => {
+  stall(write.status)
+  const pending = write.send().catch(error => error)
+  await tick((write.timeout ?? 30_000) - 1)
+  expect(http).toHaveBeenCalledOnce()
+  const [url, init] = http.mock.calls[0]
+  expect(String(url).endsWith(write.path)).toBe(true)
+  expect(init?.method).toBe(write.method)
+  expect(init?.redirect).toBe("error")
+  const headers = new Headers(init?.headers)
+  expect(headers.get("X-Memory-Account")).toBe(encodeURIComponent(owner))
+  expect(headers.get("If-Match")).toBe(write.path.endsWith("/item") ? `"memory-${revision}"` : null)
+  expect(init?.signal?.aborted).toBe(false)
+  await tick(2)
+  expect(init?.signal?.aborted).toBe(true)
+  await expect(pending).resolves.toMatchObject({
+    status: 408, statusCode: 408, code: "memory_write_unconfirmed",
+    errorData: { error: "memory_write_unconfirmed" },
+  })
+  await tick(60_000)
+  expect(http).toHaveBeenCalledOnce()
+})
+
+it.each(writes)("keeps the complete $name receipt and clears its deadline", async write => {
+  http.mockResolvedValueOnce(Response.json(write.receipt, { status: write.status }))
+  await expect(write.send()).resolves.toEqual(write.receipt)
+  await tick((write.timeout ?? 30_000) + 1)
+  expect(http.mock.calls[0][1]?.signal?.aborted).toBe(false)
+  expect(http).toHaveBeenCalledOnce()
+})
+
+it("expires stalled preparation without sending a clear request", async () => {
+  vi.mocked(authenticatedFetch.csrfManager.getToken).mockRestore()
+  stall()
+  const pending = api.clearMemory(owner).catch(error => error)
+  await tick(30_001)
+  expect(http.mock.calls[0][1]?.signal?.aborted).toBe(true)
+  await expect(pending).resolves.toMatchObject({ status: 408 })
+  expect(http).toHaveBeenCalledOnce()
+  expect(http.mock.calls[0][1]?.method).toBe("GET")
+  expect(String(http.mock.calls[0][0])).toMatch(/\/auth\/csrf-token$/)
+})
+
+it.each([
+  { status: 0, fail: () => Promise.reject(new TypeError("Failed to fetch")) },
+  { status: 502, fail: () => Promise.resolve(new Response("{", { status: 201 })) },
+])("does not replay an interrupted or malformed receipt ($status)", async ({ status, fail }) => {
+  http.mockImplementationOnce(fail)
+  await expect(api.addMemoryEntry(entry.text, entry.category, owner)).rejects.toMatchObject({
+    status, statusCode: status, code: "memory_write_unconfirmed",
+  })
+  expect(http).toHaveBeenCalledOnce()
+})
+
+it.each([
+  { status: 401, data: { error: "unauthorized" }, send: writes[3].send },
+  { status: 403, data: { error: "csrf_invalid" }, send: writes[0].send },
+  { status: 409, data: { error: "memory_account_changed" }, send: writes[0].send },
+  { status: 412, data: { error: "memory_changed" }, send: writes[1].send },
+  { status: 429, data: { error: "memory_write_rate_limited" }, send: writes[0].send },
+  { status: 500, data: { error: "memory_vector_clear_failed", partial: true, documentCleared: true, vectorCleared: false }, send: writes[3].send },
+  { status: 503, data: { error: "memory_clear_unavailable", partial: true }, send: writes[3].send },
+  { status: 409, data: { error: "already_reverted" }, send: writes[5].send },
+])("preserves the server's memory rejection and partial results ($status)", async ({ status, data, send }) => {
+  http.mockResolvedValueOnce(Response.json(data, { status }))
+  await expect(send()).rejects.toMatchObject({ status, statusCode: status, code: data.error, errorData: data })
+  expect(http).toHaveBeenCalledOnce()
 })

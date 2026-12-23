@@ -770,7 +770,7 @@
     "remember": "Save link to memory",
     "memoryPrompt": "Save this link in memory for future conversations?",
     "saved": "Link saved",
-    "saveFailed": "Could not save the link. Check your memory before trying again.",
+    "saveFailed": "Could not confirm whether the link was saved. Check Memory before trying again.",
     "invalid": "Use a search query or a public URL without credentials.",
     "auth": "Sign in to use the reader.",
     "unsupported": "No readable text on this page. Try interactive mode.",

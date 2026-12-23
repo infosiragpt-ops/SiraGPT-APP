@@ -64,6 +64,23 @@ it.each([
   expect(add).not.toHaveBeenCalled()
 })
 
+it("unlocks an unconfirmed save without dropping the draft, replaying or claiming a result", async () => {
+  const onTelemetry = vi.fn()
+  render(<MessageActionRail {...input} onTelemetry={onTelemetry} />)
+  add.mockRejectedValueOnce({ status: 408, code: "memory_write_unconfirmed" })
+  await open()
+  fireEvent.click(button())
+  expect((await screen.findByRole("alert")).textContent).toContain("saveError")
+  const draft = screen.getByRole("textbox", { name: "rememberText" }) as HTMLTextAreaElement
+  expect(draft.disabled).toBe(false)
+  expect(draft.value).toBe(text)
+  fireEvent.click(screen.getByRole("button", { name: "rememberCancel" }))
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(add).toHaveBeenCalledTimes(1)
+  expect(toast).not.toHaveBeenCalled()
+  expect(refresh).not.toHaveBeenCalled()
+})
+
 it("rejects stale memoized props when the live user differs", async () => {
   owner.id = "bob"
   render(<MessageActionRail {...input} />)

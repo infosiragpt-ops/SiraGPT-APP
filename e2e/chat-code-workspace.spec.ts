@@ -217,7 +217,8 @@ test('reload restores the draft with its original revision and rejects remote ch
   // Recovery already knows the revision is stale. Save must open a
   // comparison using another read, without attempting a conflicting PUT.
   const review = page.getByTestId('coding-file-review')
-  await expect(review.locator('.monaco-diff-editor').first()).toBeVisible()
+  await expect(review).toBeVisible()
+  await expect(review.locator('.monaco-diff-editor').first()).toBeVisible({ timeout: 30_000 })
   await expect(review).toContainText('revisión manual')
   await expect(review).toContainText('9')
   await expect(review).toContainText('7')
@@ -536,7 +537,8 @@ diskTest('disk editor stages a three-way suggestion without writing and rechecks
   await expect(compare).toBeVisible()
   expect(writes()).toBe(1)
   await compare.click()
-  await expect(review.locator('.monaco-diff-editor').first()).toBeVisible()
+  await expect(review).toBeVisible()
+  await expect(review.locator('.monaco-diff-editor').first()).toBeVisible({ timeout: 30_000 })
   await expect(review).toContainText('12')
   await expect(review).toContainText('23')
   await expect(save).toBeDisabled()
@@ -572,7 +574,8 @@ diskTest('disk editor on mobile keeps overlapping edits separate and asks before
   await writeFile(disk.file, remote)
   await save.click()
   await compare.click()
-  await expect(review.locator('.monaco-diff-editor').first()).toBeVisible()
+  await expect(review).toBeVisible()
+  await expect(review.locator('.monaco-diff-editor').first()).toBeVisible({ timeout: 30_000 })
   await expect(review).toContainText('revisión manual')
   await expect(review.getByRole('button', { name: 'Combinar en borrador' })).toHaveCount(0)
   await page.screenshot({ path: info.outputPath('editor-manual-mobile.png') })
@@ -746,7 +749,7 @@ test('mobile pane controls fit with or without the tree and creating a file is e
   await check()
   await ide.getByRole('button', { name: 'Diferencias', exact: true }).click()
   await check()
-  await expect(ide.locator('.monaco-diff-editor').first()).toBeVisible()
+  await expect(ide.locator('.monaco-diff-editor').first()).toBeVisible({ timeout: 30_000 })
   await ide.getByRole('button', { name: 'Editor', exact: true }).click()
   await expect(ide.locator('.monaco-editor').first()).toBeVisible()
   expect(state.errors).toEqual([])
@@ -778,6 +781,9 @@ diskTest('Git listing preserves Unicode file identity from picker through save o
   await filter.fill('n\u0303andu\u0301')
   await expect(page.getByTestId('coding-quick-open').getByRole('option')).toHaveText('análisis/Ñandú 2026.ts')
   await filter.press('Enter')
+  await expect(ide.getByTestId('coding-path')).toHaveAttribute('title', 'análisis/Ñandú 2026.ts')
+  // The first file selected via the picker loads Monaco just like openFile().
+  await expect(ide.locator('.monaco-editor').first()).toBeVisible({ timeout: 30_000 })
   await expect(ide.locator('.view-lines').first()).toContainText('277')
   const next = 'export const resumen = 408;\n'
   await replaceEditor(page, next)
