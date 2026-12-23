@@ -18,9 +18,17 @@
  *      without the offending parameter and the model is memoised so later
  *      calls skip it without a round-trip.
  *
- * `wrapOpenAIChatClient(client)` applies both to an OpenAI SDK client whose
- * transport is api.openai.com (never OpenRouter, where `openai/gpt-6-sol`
- * keeps `temperature`).
+ * Function tools have the same two layers. Chat Completions accepts them on
+ * the newest reasoning models only at effort "none" («Function tools with
+ * reasoning_effort are not supported for gpt-… in /v1/chat/completions. To use
+ * function tools, use /v1/responses or set reasoning_effort to 'none'»).
+ * Prod 2026-12-23: every agent task on GPT 6 Luna — a deck, the summary of an
+ * attached Word — ended in «El modelo elegido no pudo responder», because the
+ * task loop sent its tools without that field.
+ *
+ * `wrapOpenAIChatClient(client)` applies all of it to an OpenAI SDK client
+ * whose transport is api.openai.com (never OpenRouter, where
+ * `openai/gpt-6-sol` keeps `temperature`).
  */
 
 const { confirmRetry } = require('./request-retry-check');
@@ -28,8 +36,13 @@ const SAMPLING_PARAMS = Object.freeze(['temperature', 'top_p', 'presence_penalty
 const DEFAULT_ONLY_RE = /^(?:gpt-6|gpt-5|o1|o3|o4)(?:$|[-_.\d])/i;
 const UNSUPPORTED_VALUE_RE = /Unsupported (?:value|parameter):?\s*'?(temperature|top_p|presence_penalty|frequency_penalty)'?/i;
 
+const TOOL_EFFORT_RE = /^gpt-6(?:\.\d+)?-(?:sol|luna|astra)(?:$|[-_.])/i;
+const TOOL_EFFORT_REJECTED_RE = /function tools? with reasoning_effort|set reasoning_effort to ['"]?none/i;
+
 // model (lowercase, provider prefix stripped) → Set<param>
 const remembered = new Map();
+// Models this process saw reject function tools at their default effort.
+const toolsWithoutEffort = new Set();
 
 function normalizeModel(model) {
   return String(model || '').trim().replace(/^openai\//i, '').toLowerCase();
@@ -99,12 +112,54 @@ function stripUnsupportedSampling(model, payload) {
   return payload;
 }
 
+function carriesFunctionTools(payload) {
+  return Boolean(payload && Array.isArray(payload.tools) && payload.tools.length > 0);
+}
+
+/** True when this model takes function tools only at effort "none". */
+function toolsNeedEffortNone(model) {
+  const name = normalizeModel(model);
+  return Boolean(name) && (TOOL_EFFORT_RE.test(name) || toolsWithoutEffort.has(name));
+}
+
+/** The 400 that names the combination of function tools and reasoning effort. */
+function isToolEffortRejection(err) {
+  if (!err) return false;
+  const status = Number(err.status || err.statusCode || (err.response && err.response.status) || 0);
+  if (status && status !== 400) return false;
+  const nested = err.error && typeof err.error === 'object' ? String(err.error.message || '') : '';
+  return TOOL_EFFORT_REJECTED_RE.test(`${err.message || ''} ${nested}`);
+}
+
+/** Copy of the payload without anything this model is known to reject. */
+function acceptedPayload(payload) {
+  const next = stripUnsupportedSampling(payload.model, { ...payload });
+  if (carriesFunctionTools(next) && toolsNeedEffortNone(next.model)) next.reasoning_effort = 'none';
+  return next;
+}
+
+/** What to change after a 400 this module understands, or null. */
+function repairRejectedPayload(err, payload) {
+  const param = unsupportedSamplingParamFromError(err);
+  if (param && Object.prototype.hasOwnProperty.call(payload, param)) {
+    rememberUnsupported(payload.model, param);
+    const next = { ...payload };
+    delete next[param];
+    return { kind: 'sampling', rejected: `'${param}'`, action: 'without it', next };
+  }
+  if (carriesFunctionTools(payload) && payload.reasoning_effort !== 'none' && isToolEffortRejection(err)) {
+    toolsWithoutEffort.add(normalizeModel(payload.model));
+    return { kind: 'tools', rejected: 'function tools at its reasoning effort', action: 'at effort none', next: { ...payload } };
+  }
+  return null;
+}
+
 /**
  * Wrap `client.chat.completions.create` so every OpenAI first-party call
- * strips the known-unsupported knobs and retries once (without the named
- * parameter) on «Unsupported value: 'temperature'». Idempotent; returns the
- * same client. Streaming and non-streaming calls behave the same because the
- * 400 is raised before the first byte.
+ * leaves out what the model is known to reject, and a 400 that names the
+ * problem is repaired and retried: once per kind, never for another cause.
+ * Idempotent; returns the same client. Streaming and non-streaming calls
+ * behave the same because the 400 is raised before the first byte.
  */
 function wrapOpenAIChatClient(client, { provider = 'OpenAI', log = console } = {}) {
   const completions = client && client.chat && client.chat.completions;
@@ -112,22 +167,22 @@ function wrapOpenAIChatClient(client, { provider = 'OpenAI', log = console } = {
   if (completions.__siraSamplingGuard) return client;
   const original = completions.create.bind(completions);
   const guarded = async function create(params, options) {
-    const payload = params && typeof params === 'object' ? { ...params } : params;
-    if (payload && typeof payload === 'object') stripUnsupportedSampling(payload.model, payload);
-    try {
-      return await original(payload, options);
-    } catch (err) {
-      const param = payload && typeof payload === 'object' ? unsupportedSamplingParamFromError(err) : null;
-      if (!param || !Object.prototype.hasOwnProperty.call(payload, param)) throw err;
-      rememberUnsupported(payload.model, param);
-      await confirmRetry(options);
+    if (!params || typeof params !== 'object') return original(params, options);
+    let payload = acceptedPayload(params);
+    const repaired = new Set();
+    for (;;) {
       try {
-        log.warn(`[openai-sampling] ${provider}:${payload.model} rejected '${param}' (${String(err.message || '').slice(0, 120)}); retrying without it and memoising the model`);
-      } catch (_) { /* logging is advisory */ }
-      const retry = { ...payload };
-      stripUnsupportedSampling(retry.model, retry);
-      delete retry[param];
-      return original(retry, options);
+        return await original(payload, options);
+      } catch (err) {
+        const repair = repairRejectedPayload(err, payload);
+        if (!repair || repaired.has(repair.kind)) throw err;
+        repaired.add(repair.kind);
+        await confirmRetry(options);
+        try {
+          log.warn(`[openai-sampling] ${provider}:${payload.model} rejected ${repair.rejected} (${String(err.message || '').slice(0, 120)}); retrying ${repair.action} and memoising the model`);
+        } catch (_) { /* logging is advisory */ }
+        payload = acceptedPayload(repair.next);
+      }
     }
   };
   try {
@@ -139,7 +194,7 @@ function wrapOpenAIChatClient(client, { provider = 'OpenAI', log = console } = {
   return client;
 }
 
-function __resetForTests() { remembered.clear(); }
+function __resetForTests() { remembered.clear(); toolsWithoutEffort.clear(); }
 
 module.exports = {
   SAMPLING_PARAMS,
@@ -149,6 +204,8 @@ module.exports = {
   samplingParamsToStrip,
   stripUnsupportedSampling,
   unsupportedSamplingParamFromError,
+  toolsNeedEffortNone,
+  isToolEffortRejection,
   wrapOpenAIChatClient,
   __resetForTests,
 };

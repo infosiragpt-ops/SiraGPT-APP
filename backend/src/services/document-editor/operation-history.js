@@ -31,6 +31,7 @@ module.exports = { operationHistory };
 // arguments, text previews, thumbnails or provider-generated identifiers.
 const labels = {
   open_docx: 'Leyendo la estructura del documento', locate: 'Localizando los cambios en el documento',
+  cover_pages: 'Revisando la primera página', cover_data: 'Reuniendo los datos de la portada', insert_cover: 'Armando la portada',
   request_edit: 'Consultando al modelo elegido', save_copy: 'Preparando la copia de Word',
   verify_scope: 'Comprobando ubicación, contenido y formato', verify_package: 'Verificando la copia',
   verify_intent: 'Comprobando la petición', verify_visual: 'Revisando las páginas',

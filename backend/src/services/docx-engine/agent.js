@@ -16,8 +16,16 @@ const { TOOL_SPECS, toOpenAiTools, makeDocxToolExecutors } = require('./tools');
 const { verifyEditedDocx } = require('./verify');
 const { reviewDocumentIntent } = require('./intent-review');
 const { coverRequest, prepareCoverEdit, reviewCoverEdit } = require('./cover-edit');
+const { coverAddRequest } = require('./cover-request');
 const { throwIfAborted } = require('../../utils/abort-signals');
 const { makeDocumentResearch, requestNeedsResearch } = require('./research');
+
+// A cover asked in words the direct path does not know: same data, same proof.
+const INSERT_COVER_SPEC = {
+  name: 'insert_cover',
+  description: 'Agrega al inicio una portada (carátula, hoja de presentación) en su propia página, cuando el usuario la pide y el documento no la tiene. Solo datos que consten en el documento o en su mensaje; lo que falte queda señalado. Llámala antes que cualquier otro cambio y no intentes hacerla con insert_paragraph.',
+  input_schema: require('./cover-add').COVER_TOOL.function.parameters,
+};
 
 const MAX_ITERATIONS = 32;
 const MAX_VERIFY_ROUNDS = 2;
@@ -30,7 +38,7 @@ const SYSTEM_PROMPT = [
   '1. Lee la estructura (ya tienes el esquema inicial abajo; usa doc_read/doc_find para detalles). Cada elemento tiene un id (p12, t0.r2.c1, h1.p0…).',
   '2. Entiende la intención real del usuario y relaciónala con los campos del documento, aunque la escriba de forma informal. Por ejemplo, «soy Ana Torres» corresponde al campo de nombres del firmante, «mi área es contabilidad» al campo de área o especialidad, «soy doctora» al grado académico y «mi carnet es 123» al campo de documento de identidad.',
   '3. Escribe valores limpios y profesionales: corrige errores de tipeo evidentes del usuario, tildes y mayúsculas de nombres propios e instituciones. En campos de «Apellidos y nombres» respeta el orden que pide la etiqueta. No inventes datos PERSONALES que el usuario no dio (nombres, DNI, fechas, cifras): esos campos se dejan como están. En cambio, cuando pide que agregues comentarios, observaciones, sugerencias, justificaciones o descripciones, espera que TÚ los redactes: escríbelos breves, profesionales y coherentes con cada ítem y con las marcas ya existentes (p. ej. X en SÍ → observación favorable); no le pidas el texto.',
-  '4. Usa la herramienta adecuada: fill_field para «Etiqueta: valor» (formularios, celdas con etiqueta, líneas punteadas); set_cell/set_cells para celdas concretas de una tabla (p. ej. marcar X en la columna SÍ o NO de cada ítem, vaciar una X con text=""); replace_text para cambiar redacción existente; insert_paragraph/insert_table_row solo si el usuario pide agregar contenido; set_format solo si pide cambiar formato; set_checkbox para casillas.',
+  '4. Usa la herramienta adecuada: fill_field para «Etiqueta: valor» (formularios, celdas con etiqueta, líneas punteadas); set_cell/set_cells para celdas concretas de una tabla (p. ej. marcar X en la columna SÍ o NO de cada ítem, vaciar una X con text=""); replace_text para cambiar redacción existente; insert_paragraph/insert_table_row solo si el usuario pide agregar contenido; set_format solo si pide cambiar formato; set_checkbox para casillas; insert_cover si pide una portada que el documento no tiene.',
   '5. Si un dato no tiene un campo en el documento, colócalo donde un editor humano lo pondría (p. ej. el nombre y DNI en el bloque de firma) o, si no hay un lugar natural, no lo fuerces y dilo en el resumen. NUNCA pegues la petición del usuario como texto, NUNCA agregues anexos, títulos ni secciones que no pidió, NUNCA reescribas el documento completo.',
   '6. Revisa el resultado de cada herramienta (muestra antes → después). Si algo quedó mal, usa undo o corrige.',
   'Si necesitas información externa para cumplir el pedido, usa web_search y después web_fetch para leer las fuentes antes de escribir. Estas herramientas, cuando están disponibles, solo consultan la web pública. Cita las fuentes realmente leídas donde corresponda; nunca inventes autores, enlaces, fechas, cifras ni referencias. Si no puedes verificar un dato necesario, no lo incorpores como hecho y explica la limitación. No busques para una simple corrección que ya puede hacerse con el documento y los datos del usuario.',
@@ -103,6 +111,7 @@ function docxStepPhrase(name, args = {}) {
     case 'replace_text': return args.find ? `Reemplazando ${quoteShort(args.find)}` : 'Reemplazando texto';
     case 'insert_paragraph': return 'Agregando un párrafo';
     case 'insert_table_row': return 'Agregando una fila a la tabla';
+    case 'insert_cover': return 'Armando la portada';
     case 'delete': return 'Eliminando contenido';
     case 'set_format': return 'Aplicando formato';
     case 'set_checkbox': return 'Marcando una casilla';
@@ -161,6 +170,30 @@ function verificationFailure(v) {
 }
 
 /**
+ * Text that was added or removed moves the pages after it: a paragraph on a
+ * full page is one page more. Everything the user had is already proved intact
+ * and in order (verify.js); what stays forbidden is a page that appears or
+ * disappears with no text to explain it.
+ */
+function pagesFollowText({ pagesBefore, pagesAfter, visibleBefore, visibleAfter } = {}) {
+  const pages = pagesAfter - pagesBefore;
+  const text = visibleAfter - visibleBefore;
+  return Boolean(pages && text) && (pages > 0) === (text > 0) && Math.abs(pages) <= 1 + Math.ceil(Math.abs(text) / 400);
+}
+
+/**
+ * What the model said instead of editing, when it is something the user must
+ * read: a question, a missing datum, why it cannot be done. A claim of work
+ * («Listo, ya lo hice») is never relayed: no change was made.
+ */
+function explainsItself(text) {
+  const said = String(text || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+  if (said.length < 12 || said.length > 2000) return false;
+  if (/\b(?:listo|hecho|ya (?:lo|la|los|las|esta|quedo)|aqui (?:esta|tienes)|(?:agregu|anadi|cambi|actualic|modifiqu|complet|corregi|inser?t|elimin|reemplac)(?:e|o)\b(?! que)|done|i(?:'ve| have) |updated|added)\b/.test(said)) return false;
+  return /[¿?]|\b(?:necesito|necesitaria|falta(?:n|ria)?|indicame|indica|dime|enviame|envia|comparte|proporciona\w*|confirma\w*|no (?:puedo|es posible|se puede|encuentro|encontre|hay|tengo|veo|aparece|consta|contiene|existe)|i need|please provide|could you|cannot|can't|there is no)\b/.test(said);
+}
+
+/**
  * @returns {Promise<{ ok: boolean, status: 'done'|'cannot'|'needs_input'|'failed', buffer?: Buffer,
  *   summary: string, changes: object[], verification?: object, iterations: number }>}
  */
@@ -177,10 +210,13 @@ async function runDocxEngineEdit({
   extraContext = '',
   visualVerify = null,
   web = {},
+  // What an earlier step of this same request already did and proved.
+  completed = '',
 } = {}) {
   throwIfAborted(signal);
-  const coverKind = coverRequest(instruction);
-  const tasks = !coverKind && require('./context-request').parseContextRequest(instruction);
+  const coverKind = !completed && coverRequest(instruction);
+  const newCover = !completed && !coverKind && coverAddRequest(instruction);
+  const tasks = !coverKind && !newCover && require('./context-request').parseContextRequest(instruction);
   if (!coverKind && !tasks && !client?.chat?.completions?.create) throw new Error('runDocxEngineEdit: client is required');
   const emit = (stage) => { try { onEvent(stage); } catch { /* UI relay never breaks the edit */ } };
   const operation = require('../document-editor/operation-history').operationHistory(emit, signal);
@@ -199,7 +235,45 @@ async function runDocxEngineEdit({
   } : null;
   if (originalRender) originalRender();
 
-  const state = { finished: false, status: null, summary: '', verification: null, editedBuffer: null, verifyRounds: 0, authorNudged: false, lastThumbs: null };
+  /**
+   * The cover, then whatever else the message asks. The ordinary editor
+   * continues on the copy that already has its cover, and a verified cover is
+   * not thrown away because the rest failed: what is missing is said.
+   */
+  const coverThenRest = async ({ request, answer = null, more }) => {
+    const made = await require('./cover-add').addCover({ session, buffer, filename, instruction, extraContext, answer,
+      request: { ...request, otherEdits: more }, client, model, signal, render, originalRender, operation });
+    if (!more || !(made.ok || made.exists)) {
+      return made.ok
+        ? { ok: true, status: 'done', buffer: made.buffer, summary: made.summary, changes: made.changes, verification: made.verification, iterations: 1 }
+        : { ok: false, status: made.status, summary: made.summary, changes: [], verification: made.verification, iterations: 1 };
+    }
+    let rest;
+    try {
+      rest = await runDocxEngineEdit({ buffer: made.ok ? made.buffer : buffer, filename, instruction, client, model, signal, onEvent, render,
+        maxIterations, extraContext, visualVerify, web,
+        completed: `La portada ya está ${made.ok ? 'agregada y comprobada' : 'en el documento'}: no la agregues ni la cambies. Haz lo demás que pide el usuario; si no pidió nada más, llama a finish con status="done".` });
+    } catch (err) {
+      if (signal?.aborted || !made.ok) throw err;
+      rest = { ok: false, summary: '' };
+    }
+    if (!made.ok) return { ...rest, status: rest.status === 'nothing_else' ? made.status : rest.status, summary: [made.summary, rest.summary].filter(Boolean).join('\n\n') };
+    if (rest.ok) {
+      const { report } = rest.verification;
+      const first = made.verification.report;
+      report.pagesBefore = first.pagesBefore;
+      report.pageCountChanged = report.pagesAfter !== first.pagesBefore;
+      if (report.intent) report.intent.missing_information = [...new Set([...first.intent.missing_information, ...(report.intent.missing_information || [])])];
+      return { ...rest, summary: [made.summary, rest.summary].filter(Boolean).join('\n\n'), changes: [...made.changes, ...rest.changes] };
+    }
+    const why = rest.verification?.ok === false ? verificationFailure(rest.verification).replace(/ No entregué una copia\. El original se conserva\.$/, '')
+      : rest.failure?.replace(/ El original se conserva\./, '') || rest.summary || 'El modelo elegido no completó esa parte.';
+    return { ok: true, status: 'done', buffer: made.buffer, changes: made.changes, verification: made.verification, iterations: 1,
+      summary: rest.status === 'nothing_else' ? made.summary : `${made.summary}\n\n**Falta lo demás que pediste.** ${why}` };
+  };
+  if (newCover) return coverThenRest({ request: newCover, more: newCover.otherEdits });
+
+  const state = { finished: false, status: null, summary: '', verification: null, editedBuffer: null, verifyRounds: 0, authorNudged: false, lastThumbs: null, cover: null };
   const authorsContent = requestAuthorsContent(instruction);
   const research = makeDocumentResearch(web);
 
@@ -219,6 +293,11 @@ async function runDocxEngineEdit({
     if (requestNeedsResearch(instruction) && research.sources.length === 0) {
       return 'ERROR: La petición requiere consultar fuentes, pero todavía no has leído ninguna fuente verificable. Usa web_search y web_fetch antes de completar la edición. Si la consulta no está disponible o no encuentras evidencia, termina con status="cannot" y explica qué falta; no inventes referencias.';
     }
+    if (completed && !session.changes.some((c) => c.op !== 'warning')) {
+      state.finished = true;
+      state.status = 'nothing_else';
+      return 'Entendido: no había nada más que hacer.';
+    }
     if (!session.changes.some((c) => c.op !== 'warning')) {
       return 'ERROR: Todavía no hiciste ningún cambio en el documento. Aplica las ediciones que pidió el usuario y luego llama finish; si no se puede, usa status="cannot".';
     }
@@ -230,6 +309,7 @@ async function runDocxEngineEdit({
       changedParts: session.changedParts(),
       coverPlan: cover,
       allowAddedMarkers: session.changes.some(c => ['insert_table_row', 'insert_paragraph'].includes(c.op)),
+      allowedDeletions: cover ? null : session.deletionBudget?.() || null,
       preserveTables: !cover && !session.changes.some(c => ['delete_row', 'delete_table', 'insert_table_row', 'delete_paragraph'].includes(c.op)),
       expectedValues: Array.isArray(expectedValues) ? expectedValues : [],
       render: cover && render ? async (bytes) => {
@@ -241,7 +321,8 @@ async function runDocxEngineEdit({
       // A dedicated page operation must supply an exact scope proof.
     });
     throwIfAborted(signal);
-    if (verification.ok && !cover && verification.report.pageCountChanged) {
+    const reflow = !cover && verification.report.pageCountChanged === true && pagesFollowText(verification.report);
+    if (verification.ok && !cover && verification.report.pageCountChanged && !reflow) {
       // The open-ended model path has no exact inverse edit proof. Never
       // accept a change to pagination solely from an intent/vision verdict.
       verification.ok = false;
@@ -268,13 +349,14 @@ async function runDocxEngineEdit({
           instruction,
           checkedCells: verification.report.cells,
           removedCoverPage: cover?.kind === 'cover' && verification.report.pageCountChanged === true,
+          pagesMayChange: reflow,
           expectedValues: Array.isArray(expectedValues) ? expectedValues : [],
           signal,
         })).then((visual) => ({ visual }), (error) => ({ error }))
         : null;
       try {
         const intent = cover ? verification.report.intent : await reviewDocumentIntent({ originalBuffer: buffer, editedBuffer: edited, instruction,
-          summary: String(summary || ''), client, model, signal, extraContext, researchSources: research.sources });
+          summary: String(summary || ''), client, model, signal, extraContext, completed, researchSources: research.sources });
         verification.report.intent = intent;
         if (!intent.passed) verification.issues.push(...intent.issues);
       } catch (err) {
@@ -352,18 +434,25 @@ async function runDocxEngineEdit({
   }
 
   const outline = session.outline({ maxChars: 30_000 });
-  const executors = { ...research.executors, ...makeDocxToolExecutors(session, {
+  const coverTool = !completed;
+  const executors = { ...research.executors, ...(coverTool ? { insert_cover: async (args) => {
+    if (session.changes.some((c) => c.op !== 'warning')) return 'ERROR: La portada va antes que cualquier otro cambio. Deshaz lo hecho con undo, llama a insert_cover y después repite los demás cambios.';
+    state.cover = args || {};
+    state.finished = true;
+    return 'Portada en preparación.';
+  } } : {}), ...makeDocxToolExecutors(session, {
     onFinish,
     // Each tool call already has its own stage v2 row (phrase, detail,
     // status): a second «Editando el documento» row per edit was noise.
     onEdit: () => {},
   }) };
-  const tools = [...toOpenAiTools(TOOL_SPECS), ...research.tools];
+  const tools = [...toOpenAiTools(coverTool ? [...TOOL_SPECS.slice(0, -1), INSERT_COVER_SPEC, TOOL_SPECS.at(-1)] : TOOL_SPECS), ...research.tools];
   const userContent = [
     `Documento: «${filename}»`,
     '',
     'Petición del usuario:',
     String(instruction || '').trim(),
+    completed ? `\nYa hecho en esta misma petición: ${completed}` : '',
     extraContext ? `\nContexto adicional del chat:\n${String(extraContext).slice(0, 4000)}` : '',
     '',
     'Esquema del documento (ids para las herramientas):',
@@ -401,15 +490,21 @@ async function runDocxEngineEdit({
         messages.push({ role: 'user', content: AUTHOR_CONTENT_NUDGE });
         continue;
       }
-      if (!edits && nudges < 1 && text.length < 1200 && !/\?\s*$/.test(text)) {
+      if (!edits && nudges < 2 && !/\?\s*$/.test(text)) {
         nudges += 1;
-        messages.push({ role: 'user', content: 'Aplica las ediciones con las herramientas (no las describas). Si falta un dato imprescindible, pregúntalo; si no se puede, llama finish con status="cannot".' });
+        messages.push({ role: 'user', content: nudges === 1
+          ? 'Aplica las ediciones con las herramientas (no las describas). Si falta un dato imprescindible, pregúntalo; si no se puede, llama finish con status="cannot".'
+          : 'El Word sigue sin cambios: el texto suelto no edita el archivo. Llama ahora a la herramienta de edición que corresponda, o a finish con status="cannot" y, en summary, lo que el usuario debe saber o responder.' });
         continue;
       }
+      const relayed = !edits && explainsItself(text);
       return {
         ok: false,
-        status: edits || !text || !/\?\s*$/.test(text) ? 'failed' : 'needs_input',
-        summary: edits ? '' : text,
+        status: relayed ? 'needs_input' : 'failed',
+        summary: relayed ? text : '',
+        failure: relayed ? null : edits
+          ? 'El modelo elegido dejó la edición a medias, así que no la entregué. El original se conserva. Inténtalo de nuevo o divide el cambio en partes.'
+          : 'El modelo elegido respondió sin aplicar ningún cambio en el Word. El original se conserva. Inténtalo de nuevo o precisa el cambio.',
         changes: session.changes,
         iterations: iteration,
       };
@@ -432,7 +527,7 @@ async function runDocxEngineEdit({
       else if (state.finished) result = 'La edición ya terminó.';
       else result = await executors[name](args, { signal });
       throwIfAborted(signal);
-      const failed = /^ERROR/.test(String(result)) || (name === 'finish' && state.status !== 'done');
+      const failed = /^ERROR/.test(String(result)) || (name === 'finish' && !['done', 'nothing_else'].includes(state.status));
       const thumbs = name === 'finish' && state.lastThumbs ? state.lastThumbs : null;
       emit({ step: 'tool_result', tool: name, callId, kind, status: failed ? 'error' : 'done', ok: !failed,
         label: phrase, description: phrase, detail: !failed ? detail : name === 'finish' && state.verification
@@ -443,6 +538,9 @@ async function runDocxEngineEdit({
     }
   }
 
+  if (state.cover) return coverThenRest({ request: {}, answer: state.cover, more: true });
+  if (state.status === 'nothing_else') return { ok: false, status: 'nothing_else', summary: '', changes: [], iterations: iteration };
+
   // Exhausting the budget is not completion: a partial edit may be a valid ZIP
   // while still missing most of the user's request. Only explicit finish plus
   // structural/render/intent verification can authorize delivery.
@@ -452,8 +550,9 @@ async function runDocxEngineEdit({
   if (state.status === 'cannot' && !state.verification) {
     return { ok: false, status: 'cannot', summary: state.summary, changes: session.changes, iterations: iteration };
   }
-  return { ok: false, status: 'failed', failure: state.verification ? verificationFailure(state.verification) : null,
+  return { ok: false, status: 'failed', failure: state.verification ? verificationFailure(state.verification)
+    : 'La edición superó el número de pasos previsto y quedó a medias, así que no la entregué. El original se conserva. Divide el cambio en partes.',
     summary: '', changes: session.changes, verification: state.verification, iterations: iteration };
 }
 
-module.exports = { requestAuthorsContent, requestTouchesPageSetup, runDocxEngineEdit, SYSTEM_PROMPT, docxStepPhrase, DOCX_TOOL_KIND };
+module.exports = { requestAuthorsContent, requestTouchesPageSetup, runDocxEngineEdit, pagesFollowText, explainsItself, SYSTEM_PROMPT, docxStepPhrase, DOCX_TOOL_KIND };

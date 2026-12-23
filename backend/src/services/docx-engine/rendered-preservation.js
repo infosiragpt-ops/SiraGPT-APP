@@ -55,7 +55,7 @@ function bodyOnly(a, b, zip) {
 }
 
 function knownChanges(source, result, plan) {
-  const position = e => e.p?.node.start ?? plan.before?.body.children[e.slot]?.start ?? Infinity;
+  const position = e => e.p?.node.start ?? e.anchorStart ?? plan.before?.body.children[e.slot]?.start ?? Infinity;
   const changes = plan.edits.filter(e => !['set_format', 'sectionBreak'].includes(e.op))
     .sort((a,b) => position(a) - position(b) || (a.start ?? 0) - (b.start ?? 0));
   let i = 0, j = 0;

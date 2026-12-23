@@ -639,3 +639,49 @@ test("an exact PDF highlight binds to the active attachment, including occurrenc
     'Revisa el documento y resalta las ideas principales',
   ]) assert.notEqual(resolveDocumentSandboxAdmission(prompt, { attachments: [pdf] }).route, "edit", prompt)
 })
+
+test("every way of asking for a cover edits the Word the user has, and only those", () => {
+  const word = [{ id: "cmfile000000000000000001", name: "tesis.docx" }]
+  for (const text of ["agrega la portada en este docuemto word porfavor", "crea una portada para este documento", "hazle una carátula a mi tesis",
+    "necesito una portada para este trabajo", "genera la portada de este documento con los datos que tiene", "reemplaza la portada", "rehaz la portada"]) {
+    assert.deepEqual(resolveDocumentSandboxAdmission(text, { attachments: word }), { route: "edit", attachments: word }, text)
+    assert.equal(resolveDocumentSandboxAdmission(text, { historyAttachments: word }).route, "edit", text)
+    assert.equal(resolveDocumentSandboxAdmission(text, {}).route, null, "with no file it is not an edit")
+  }
+  for (const text of ["¿cómo agrego una portada?", "crea una portada de facebook para mi negocio", "¿qué debe llevar la portada?", "dame un resumen en un solo párrafo"]) {
+    assert.equal(resolveDocumentSandboxAdmission(text, { attachments: word }).route, null, text)
+  }
+})
+
+test("follow-up author/advisor edits and location-first edit clauses route to document edit", () => {
+  const word = [{ id: "cmfile000000000000000002", name: "tesis-investigacion.docx" }]
+  for (const prompt of [
+    "Agrega un autor más: Luis Carrera",
+    "Agrega al word un autor más: Luis Carrera",
+    "Agrega al asesor Dr. Pérez",
+    "Añade una tesista: Ana Torres",
+    "en el word agrega un autor más: Luis Carrera",
+    "en la tabla elimina la fila 3",
+    "en la portada quita el año 2024",
+  ]) {
+    assert.equal(looksLikeExplicitDocumentEdit(prompt), true, prompt)
+    assert.deepEqual(
+      resolveDocumentSandboxAdmission(prompt, { attachments: word }),
+      { route: "edit", attachments: word },
+      prompt,
+    )
+    assert.equal(
+      resolveDocumentSandboxAdmission(prompt, { historyAttachments: word }).route,
+      "edit",
+      prompt,
+    )
+  }
+  for (const prompt of [
+    "¿quién es el autor del documento?",
+    "dime quién es el asesor en esta tesis",
+    "¿cuántos tesistas aparecen en la portada?",
+  ]) {
+    assert.equal(looksLikeExplicitDocumentEdit(prompt), false, prompt)
+    assert.equal(resolveDocumentSandboxAdmission(prompt, { historyAttachments: word }).route, null, prompt)
+  }
+})

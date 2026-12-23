@@ -2959,6 +2959,34 @@ Reporte de Luis: «quiero que sea rectángulo par aportada de Facebook» tras un
 - **Chat sin herramienta** (`lib/chat/image-followup.ts`): un pedido claro de edición justo después de una respuesta con imagen va a esa imagen; lo demás sigue en el chat.
 - Tests: `backend/tests/image-turn-intent.test.js`, `image-generation-workflow.test.js` (la frase literal por las tres vías), `tests/lib/image-followup.test.ts`, `tests/components/image-{viewer,workspace}.test.tsx`.
 
+## Documentos con GPT 6 Luna y portada en un Word (added 2026-12-23)
+
+Capturas de Luis: con GPT 6 Luna y un Word adjunto, «dame un resumen…» daba «El modelo elegido no pudo
+responder…» y «agrega la portada en este docuemto word porfavor», «No pude completar la edición del
+documento con el modelo seleccionado…».
+- **Herramientas con GPT-6**: OpenAI las acepta en Chat Completions solo con `reasoning_effort: 'none'`
+  (`ai/openai-sampling-params.js`); el fallo nombra el modelo (`namePinnedModel`), el guard de cierre pide
+  leer el adjunto una vez y respeta la respuesta si el prompt ya trae su texto, y «crear una ppt…» en
+  infinitivo o a secas llega al creador (`agent-runner/create-intent.js`).
+- **Portada** (`docx-engine/cover-request.js` `coverAddRequest`, `cover-add.js`): «agrega / ponle / hazle /
+  crea una portada…» (también con erratas; la misma regla en el navegador, `lib/document-sandbox-client.ts`,
+  y en `isDocumentEditRequest`). El modelo elegido solo dice los DATOS (`set_cover`), y cada uno debe constar
+  en el documento o en el mensaje: lo inventado se descarta, las etiquetas del propio archivo («Tesista: …»)
+  completan y mandan sobre un nombre de la bibliografía, y lo que falta queda entre corchetes y en el resumen.
+  Aquí se compone (fuente del documento, sección propia, sin encabezados, página 0) y se prueba en la copia
+  reabierta: cada byte posterior es el original, una página más y las demás iguales. Si ya hay portada no se
+  duplica: «reemplaza la portada» la rehace. «… y corrige la ortografía» sigue en el editor sobre la copia con
+  portada; si esa parte falla se entrega la portada y se dice. Otras formas de pedirla: herramienta `insert_cover`.
+- **Modelos sin herramientas nativas** (`document-editor/prompted-tool-client.js`): el editor de Word cierra
+  con `finish` y nunca se le ofrece `finalize`; cambios y cierre en un mismo mensaje ya no pierden los cambios;
+  JSON con saltos de línea o coma final se lee, y un bloque ilegible se pide otra vez.
+- **Motor de Word** (`docx-engine/agent.js`): lo que el modelo pregunta o explica llega al usuario
+  (`explainsItself`; un «listo» sin cambios, no); el número de páginas puede variar si lo explica el texto
+  añadido o quitado (`pagesFollowText`); un documento largo se revisa por las zonas que cambiaron
+  (`intent-review.changedRegions`) en vez de rechazarse por tamaño.
+- Tests: `backend/tests/{agent-task-gpt6-tools,docx-engine-cover-add,docx-engine-chat-models}.test.js`, casos en
+  `openai-sampling-params`, `agent-runner-create-routing` y `tests/document-sandbox-client.test.ts`.
+
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP
 - Remoto: `origin`
