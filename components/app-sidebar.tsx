@@ -122,6 +122,8 @@ import { SKILL_NEW_CHAT_EVENT } from "@/lib/chat/skills-events"
 import { CHAT_ACTION_EVENT, NAVIGATE_EVENT, type ChatActionDetail } from "@/lib/chat/chat-actions"
 import { useCloudCodingProjects } from "@/hooks/use-chat-coding-workspace"
 import { SidebarMoreMedia } from "./sidebar/sidebar-more-media"
+import { CodingSidebar, CodingSidebarHeaderToggle } from "./sidebar/coding-sidebar"
+import { requestWorkspaceMode, useSyncedWorkspaceMode } from "@/lib/chat/workspace-mode-sync"
 import { announceMediaModeLaunch, storeMediaModeLaunch } from "@/lib/chat/media-mode-launch"
 import type { MediaMode } from "@/lib/chat/media-mode-chips"
 import { registerAgentCompanySlot } from "@/lib/agent-company-slot"
@@ -1443,6 +1445,8 @@ export function AppSidebar() {
 
   // Check if we're on GPTs page
   const isOnChatPage = isAgentsHomePath(activePathname)
+  const syncedWorkspaceMode = useSyncedWorkspaceMode()
+  const isCodingSidebarActive = isOnChatPage && syncedWorkspaceMode === "coding"
   const isOnLibraryPage = activePathname.startsWith('/library')
   const isOnConnectAppsPage = activePathname === '/conexiones' || activePathname.startsWith('/conexiones/')
   const isOnGPTsPage = activePathname.startsWith('/gpts')
@@ -1461,31 +1465,47 @@ export function AppSidebar() {
             state === "closed" && "hidden",
           )}
         >
-          {/* Brand lockup (Sira mark + «SiraGPT») on the left; the only
-              control on the right is the collapse toggle (Luis, 2026-10-01:
-              the bell and the new-chat disc left this strip — «Nuevo agente»
-              lives in the nav row below and ⌘N still works). */}
-          <div
-            className="sidebar-brand flex min-w-0 items-center gap-2 pl-0.5"
-            data-testid="sidebar-brand"
-          >
-            <SiraMark
-              size={22}
-              title="SiraGPT"
-              className="h-[22px] w-[22px] shrink-0 text-[color:var(--brand)]"
-            />
-            <span className="sidebar-brand__wordmark truncate text-[15px] leading-none">
-              SiraGPT
-            </span>
-          </div>
-          <SidebarChromeTooltip label="Contraer barra lateral ⌘B">
-            <SidebarTrigger
-              aria-label="Contraer barra lateral ⌘B"
-              className={HEADER_TOGGLE_BTN}
-            >
-              <SidebarOvalIcon className="h-5 w-5" />
-            </SidebarTrigger>
-          </SidebarChromeTooltip>
+          {isCodingSidebarActive ? (
+            <>
+              <SidebarChromeTooltip label="Contraer barra lateral ⌘B">
+                <SidebarTrigger
+                  aria-label="Contraer barra lateral ⌘B"
+                  className="h-8 w-8 shrink-0 rounded-lg text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground active:bg-muted focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <SidebarOvalIcon className="h-[18px] w-[18px]" />
+                </SidebarTrigger>
+              </SidebarChromeTooltip>
+              <CodingSidebarHeaderToggle />
+            </>
+          ) : (
+            <>
+              {/* Brand lockup (Sira mark + «SiraGPT») on the left; the only
+                  control on the right is the collapse toggle (Luis, 2026-10-01:
+                  the bell and the new-chat disc left this strip — «Nuevo agente»
+                  lives in the nav row below and ⌘N still works). */}
+              <div
+                className="sidebar-brand flex min-w-0 items-center gap-2 pl-0.5"
+                data-testid="sidebar-brand"
+              >
+                <SiraMark
+                  size={22}
+                  title="SiraGPT"
+                  className="h-[22px] w-[22px] shrink-0 text-[color:var(--brand)]"
+                />
+                <span className="sidebar-brand__wordmark truncate text-[15px] leading-none">
+                  SiraGPT
+                </span>
+              </div>
+              <SidebarChromeTooltip label="Contraer barra lateral ⌘B">
+                <SidebarTrigger
+                  aria-label="Contraer barra lateral ⌘B"
+                  className={HEADER_TOGGLE_BTN}
+                >
+                  <SidebarOvalIcon className="h-5 w-5" />
+                </SidebarTrigger>
+              </SidebarChromeTooltip>
+            </>
+          )}
         </div>
         {/* Collapsed state keeps a single, predictable affordance. */}
         <div className={cn("relative", state === "open" && "hidden")}>
@@ -1507,6 +1527,34 @@ export function AppSidebar() {
         </div>
       </SidebarHeader>
 
+      {/* Dedicated Coding Mode sidebar (sessions by workspace + pinned repos).
+          Chat agéntico keeps its exact standard layout below. */}
+      {isCodingSidebarActive ? (
+        <CodingSidebar
+          sidebarState={state}
+          isMobile={isMobile}
+          activePathname={activePathname}
+          currentChatId={currentChatId}
+          chats={sidebarVisibleChats}
+          cloudCodingProjects={cloudCodingProjects}
+          chatFolders={chatFolders}
+          namedChatFolders={namedChatFolders}
+          isChatPinned={isChatPinned}
+          isChatRunning={(chatId) => bgStreams.get(chatId)?.status === "streaming"}
+          onNewSession={() => {
+            startNewChat()
+            window.setTimeout(() => requestWorkspaceMode("coding"), 0)
+          }}
+          onOpenSearch={handleSearchClick}
+          onSelectChat={handleChatClick}
+          onNavigate={navigate}
+          onPrefetch={prefetchOnHover}
+          onMarkIntent={markNavigationIntent}
+          onCloseMobile={closeMobileSidebar}
+          onSelectMedia={startNewChat}
+        />
+      ) : (
+        <>
       {/* New Chat, Search, and Library buttons — chat mode only (the
           Code mode sidebar is the APPS workspace tree). */}
       <div
@@ -2534,6 +2582,8 @@ export function AppSidebar() {
           </SidebarGroup>
         )}
       </SidebarContent>
+        </>
+      )}
 
       <SidebarFooter className="border-t border-border/40 p-2">
         {/* Guest preview (public home): the user menu makes no sense

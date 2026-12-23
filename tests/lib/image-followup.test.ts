@@ -1,10 +1,19 @@
 import { describe, expect, it } from "vitest"
-import { isImageEditFollowup, latestAnswerImage } from "@/lib/chat/image-followup"
+import { isAttachedImageEditPrompt, isImageEditFollowup, latestAnswerImage } from "@/lib/chat/image-followup"
 
 describe("image follow-up without a tool", () => {
   it("edits the picture on clear edit wording", () => {
-    for (const text of ["quiero que sea rectángulo par aportada de Facebook", "cambia el título a HOLA", "hazlo más grande", "quita el fondo", "hazla vertical", "para portada de facebook", "ponle borde celeste"]) {
+    for (const text of ["quiero que sea rectángulo par aportada de Facebook", "cambia el título a HOLA", "hazlo más grande", "quita el fondo", "hazla vertical", "para portada de facebook", "ponle borde celeste", "ponle un sombrero", "modifícala en estilo acuarela", "edítala con fondo de playa", "quítale las gafas", "hazla en blanco y negro"]) {
       expect(isImageEditFollowup(text), text).toBe(true)
+    }
+  })
+
+  it("recognizes direct edit instructions for attached images without selecting a tool", () => {
+    for (const text of ["quítale el fondo", "ponle un sombrero", "modifícala en estilo acuarela", "edítala con fondo de playa", "cambia el color del fondo a azul", "hazla en blanco y negro"]) {
+      expect(isAttachedImageEditPrompt(text), text).toBe(true)
+    }
+    for (const text of ["describe esta imagen", "¿qué color tiene el fondo?", "cambia de tema", "ponlo en un word", "transcribe la foto"]) {
+      expect(isAttachedImageEditPrompt(text), text).toBe(false)
     }
   })
 

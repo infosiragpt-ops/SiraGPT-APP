@@ -9,6 +9,8 @@ import type { OriginalSource, CopyAction } from "@/lib/documents/original"
 import type { ReadingDraft } from "@/lib/documents/reader-report"
 import type { AnswerSource } from "@/lib/chat/answer-source"
 import { WorkspaceActions, WorkspaceMemory, WorkspaceModes, WorkspaceWelcome } from "@/components/chat/workspace-controls"
+import { CodingControlBar } from "@/components/chat/coding-control-bar"
+import { publishWorkspaceMode, WORKSPACE_MODE_REQUEST_EVENT } from "@/lib/chat/workspace-mode-sync"
 import { useWorkspaceMode } from "@/lib/chat/use-workspace-mode"
 import { useSourcesPanel } from "@/components/chat/use-sources-panel"
 import { QuoteChip } from "@/components/agentes/coding-quote"
@@ -264,7 +266,7 @@ import {
 import MessageComponent from "./message-component"
 import { useMediaDeliveryProgress } from "@/hooks/use-media-delivery-progress"
 import { pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf } from "@/lib/media-delivery-refresh"
-import { isImageEditFollowup, latestAnswerImage } from '@/lib/chat/image-followup'
+import { isAttachedImageEditPrompt, isImageEditFollowup, latestAnswerImage } from '@/lib/chat/image-followup'
 import { imageAssetsFromMessages, type WorkspaceImage } from '@/lib/image-workspace'
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
 import { ErrorBoundary } from "./error-boundary"
@@ -941,25 +943,6 @@ const ActionsDropdown = ({
     setIsWebSearchActive(!isWebSearchActive);
   };
 
-  const handleImageGenerationToggle = () => {
-    if (isGeneratingImage) {
-      setIsImageGenerationActive(true);
-      setChatType('image');
-      return;
-    }
-
-    const newState = !isImageGenerationActive;
-
-    if (newState) {
-      closeAllToolsAndConnectors();
-      setChatType('image');
-    } else {
-      setChatType('text');
-    }
-
-    setIsImageGenerationActive(newState);
-  };
-
   const handleVideoGenerationToggle = () => {
     const newState = !isVideoGenerationActive;
 
@@ -1396,33 +1379,6 @@ const ActionsDropdown = ({
           <div className="px-2.5 pb-0.5 pt-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-muted-foreground/80">
             Generar con IA
           </div>
-
-          {/* Image Generation */}
-          <DropdownMenuItem
-            className="liquid-menu-item"
-            onClick={handleImageGenerationToggle}
-            disabled={isPremiumPreviewSwitchDisabled}
-          >
-            <div className="flex items-center gap-3 w-full">
-              <div className={MEDIA_MENU_ICON_WRAP_CLASS}>
-                <Palette className={MEDIA_MENU_ICON_GLYPH_CLASS} />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="liquid-label font-medium text-sm">
-                  {isImageGenerationActive ? 'Imágenes activas' : 'Imágenes'}
-                </div>
-                <div className="truncate text-xs text-muted-foreground">
-                  {isGeneratingImage ? 'Generando ahora' : 'Genera imágenes con IA'}
-                </div>
-              </div>
-              {(isImageGenerationActive || isGeneratingImage) && (
-                <div className={cn(MEDIA_MENU_DOT_CLASS, isGeneratingImage && "animate-pulse")} />
-              )}
-              {isFreePlan && (
-                <Badge variant="secondary" className="text-xs">Pro</Badge>
-              )}
-            </div>
-          </DropdownMenuItem>
 
           {/* Voz / Audio quick action — opens Voice Studio on TTS tab */}
           <DropdownMenuItem
@@ -6454,6 +6410,21 @@ function ChatInterfaceContent() {
   const [readerMode, setReaderMode] = React.useState(false)
   const readerOpen = readerMode && computerPanelOpen
   const codingView = codePanelOpen || workspaceChoice === "coding"
+  React.useEffect(() => {
+    publishWorkspaceMode(codingView ? "coding" : "chat")
+  }, [codingView])
+  React.useEffect(() => {
+    const onRequestMode = (event: Event) => {
+      const requested = (event as CustomEvent<"chat" | "coding">).detail
+      if (requested !== "chat" && requested !== "coding") return
+      selectMode(requested)
+      if (requested === "chat") {
+        setCodePanelOpen(false)
+      }
+    }
+    window.addEventListener(WORKSPACE_MODE_REQUEST_EVENT, onRequestMode)
+    return () => window.removeEventListener(WORKSPACE_MODE_REQUEST_EVENT, onRequestMode)
+  }, [selectMode])
   const [computerBrowserMode, setComputerBrowserMode] = React.useState(false);
   const [computerProjectPreview, setComputerProjectPreview] = React.useState(false);
   const [computerNavigateUrl, setComputerNavigateUrl] = React.useState("");
@@ -7399,13 +7370,8 @@ But first, you need to connect your Spotify account securely using the button be
     const alreadyFlipped = autoModeActivationRef.current?.input === draft;
 
     if (decision.mode === 'image') {
-      if (!isImageGenerationActive) {
-        if (anyToolActive || alreadyFlipped) return;
-        closeAllToolsAndConnectors();
-        setIsImageGenerationActive(true);
-        setChatType('image');
-        autoModeActivationRef.current = { mode: 'image', input: draft };
-      }
+      // Images create & edit automatically from normal chat — extract any
+      // prompt-implied settings silently without popping a sticky Imágenes chip.
       const { imageAspectRatio, imageCount, imageQuality } = decision.settings;
       if (imageAspectRatio && IMAGE_ASPECT_RATIO_OPTIONS.some((option) => option.value === imageAspectRatio) && selectedImageAspectRatio !== imageAspectRatio) {
         setSelectedImageAspectRatio(imageAspectRatio as ImageAspectRatio);
@@ -8876,8 +8842,8 @@ But first, you need to connect your Spotify account securely using the button be
       // Reset generation modes when switching chats, except while an image
       // request is actively using the current composer mode.
       if (isGeneratingImageRef.current) {
-        setIsImageGenerationActive(true);
-        setChatType('image');
+        // Automatic image generation stays non-sticky in normal chat mode.
+        setChatType('text');
       } else if (isGeneratingVoiceRef.current) {
         setIsVoiceGenerationActive(true);
         setChatType('text');
@@ -8913,11 +8879,9 @@ But first, you need to connect your Spotify account securely using the button be
     wordHydrationRef.current = null;
     const isCurrentHydration = () => !cancelled && currentChatRef.current?.id === hydrationChatId;
 
-    // Close all connectors first when switching chats, but keep the image
-    // tool visibly selected while its request is still running.
+    // Close all connectors first when switching chats.
     if (isGeneratingImageRef.current) {
-      setIsImageGenerationActive(true);
-      setChatType('image');
+      setChatType('text');
     } else if (isGeneratingVoiceRef.current) {
       setIsVoiceGenerationActive(true);
       setChatType('text');
@@ -12022,12 +11986,32 @@ But first, you need to connect your Spotify account securely using the button be
 
 
       // No tool picked, and the last answer is a picture: «quiero que sea
-      // rectángulo para portada de Facebook» edits THAT picture.
+      // rectángulo para portada de Facebook» or «ponle sombrero» edits THAT picture.
       const followupImage = !isFreePlan && !codingWorkspace && !githubConnectionRequest && !filesToSend.length
         && isImageEditFollowup(msg)
         ? latestAnswerImage(chatToUpdate?.messages || [], chatToUpdate?.id) : null;
       if (followupImage?.fileId) {
         const delivered = await handleImageGeneration(msg, undefined, undefined, { fileId: followupImage.fileId, operation: 'edit', replyToImage: true });
+        if (delivered) markQueuedSendSucceeded();
+        return;
+      }
+
+      // No tool picked, and the user attached image(s) with an edit request:
+      // edit directly from chat without selecting any manual tool.
+      const attachedImageIds = !isFreePlan && !codingWorkspace && !githubConnectionRequest
+        && filesToSend.length > 0
+        && isImageOnlyAttachmentTurn(filesToSend)
+        && !isImageAnalysisPrompt(msg)
+        && isAttachedImageEditPrompt(msg)
+        ? collectImageUploadFileIds(filesToSend)
+        : [];
+      if (attachedImageIds.length > 0) {
+        const delivered = await handleImageGeneration(
+          msg,
+          attachedImageIds,
+          undefined,
+          { fileId: attachedImageIds[0], operation: 'edit' },
+        );
         if (delivered) markQueuedSendSucceeded();
         return;
       }
@@ -12205,6 +12189,9 @@ But first, you need to connect your Spotify account securely using the button be
           } else {
             await runClassifiedAgentTask();
           }
+          break;
+        case 'ambiguous':
+          await runContextPipeline('ambiguous');
           break;
         case 'text':
           if (allowTaskWorker && shouldRouteTextPromptThroughAgenticRuntime(msg, filesToSend)) {
@@ -12588,8 +12575,6 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     }
 
     if (!activeImageModel?.name) {
-      setIsImageGenerationActive(true);
-      setChatType('image');
       toast.error('Activa un modelo de imagen en Admin Models antes de generar.');
       return false;
     }
@@ -12598,20 +12583,34 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       setSelectedImageModel(imageModelForRequest);
     }
     const imageProviderForRequest = activeImageModel.provider || providerForSelectedImageModel(imageModelForRequest);
+    const promptImageDecision = detectComposerAutoMode(prompt);
+    const effectiveAspectRatio = (
+      promptImageDecision?.settings.imageAspectRatio && IMAGE_ASPECT_RATIO_OPTIONS.some((o) => o.value === promptImageDecision.settings.imageAspectRatio)
+        ? promptImageDecision.settings.imageAspectRatio
+        : selectedImageAspectRatio
+    ) as ImageAspectRatio;
+    const effectiveQuality = (
+      promptImageDecision?.settings.imageQuality && (IMAGE_QUALITY_OPTIONS as readonly string[]).includes(promptImageDecision.settings.imageQuality)
+        ? promptImageDecision.settings.imageQuality
+        : selectedImageQuality
+    ) as ImageQuality;
+    const effectiveCount = (
+      promptImageDecision?.settings.imageCount && (IMAGE_COUNT_OPTIONS as readonly number[]).includes(promptImageDecision.settings.imageCount)
+        ? promptImageDecision.settings.imageCount
+        : selectedImageCount
+    ) as ImageGenerationCount;
 
     imageAbortControllerRef.current?.abort();
     const controller = new AbortController();
     imageAbortControllerRef.current = controller;
     isGeneratingImageRef.current = true;
     setIsGeneratingImage(true);
-    setIsImageGenerationActive(true);
-    setChatType('image');
 
     let activeChat = currentChat as any;
     let activeChatId = activeChat?.id as string | undefined;
     try {
       if (!activeChatId) {
-        const newChat = await createNewChat('image', prompt, undefined, {
+        const newChat = await createNewChat('text', prompt, undefined, {
           skipInitialProcessing: true,
           model: imageModelForRequest,
         } as any);
@@ -12631,9 +12630,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         content: '[GENERATING_IMAGE]',
         timestamp: new Date().toISOString(),
         metadata: JSON.stringify({
-          aspectRatio: selectedImageAspectRatio,
-          quality: selectedImageQuality,
-          imageCount: selectedImageCount,
+          aspectRatio: effectiveAspectRatio,
+          quality: effectiveQuality,
+          imageCount: effectiveCount,
         }),
       };
 
@@ -12668,9 +12667,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         chatId: activeChatId,
         provider: imageProviderForRequest,
         model: imageModelForRequest,
-        aspectRatio: selectedImageAspectRatio,
-        quality: selectedImageQuality,
-        imageCount: selectedImageCount,
+        aspectRatio: effectiveAspectRatio,
+        quality: effectiveQuality,
+        imageCount: effectiveCount,
       };
 
       if (files && files[0]) {
@@ -15107,6 +15106,11 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                     <SidebarOvalIcon className="h-[18px] w-[18px]" />
                   </button>
                 ) : null}
+                {isInitial && codingView && (
+                  <span className="coding-session-label truncate" data-testid="coding-new-session-title">
+                    Nueva sesión
+                  </span>
+                )}
                 {!isInitial && <>
                 <ChatComputerBadge working={isForegroundWorkRunning} active={computerPanelOpen && !computerBrowserMode} onOpen={toggleComputerPanel} />
                 <ChatTitleMenu
@@ -15337,6 +15341,23 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                 <div className="space-y-3">
                   <CredentialWarning text={input} />
                   {renderChatComposer()}
+                  {codingView && (
+                    <CodingControlBar
+                      activeProjectName={codeWorkspace?.projectName ?? null}
+                      modelLabel={(() => {
+                        const activeName = currentChat?.model || selectedModel
+                        const found = availableModels.find((m: any) => m?.name === activeName || m?.id === activeName)
+                        return found?.displayName || found?.label || found?.name || activeName || null
+                      })()}
+                      effortLabel={selectedEffort === "max" ? "Máximo" : selectedEffort === "high" ? "Alto" : selectedEffort === "medium" ? "Medio" : selectedEffort === "low" ? "Bajo" : null}
+                      onSelectProjectChat={(projectChatId) => { void selectChat(projectChatId) }}
+                      onOpenRepoPrompt={() => prepareDraft(tComposer("repoPrompt") + input)}
+                      onFocusModelPicker={() => {
+                        const trigger = document.querySelector<HTMLButtonElement>(".chat-model-trigger")
+                        trigger?.click()
+                      }}
+                    />
+                  )}
                 </div>
                 {!composerExpanded && !hasActiveTools && !uploadedFiles.length && !readerOpen && (
                   <WorkspaceActions coding={codingView} onStudio={setStudio} onSearch={() => openComputerPanel({ reader: true })}

@@ -20,6 +20,7 @@ import {
   extractRequestedVideoDurationSeconds,
   extractRequestedVideoResolution,
   isImageAnalysisPrompt,
+  isImplicitImageCreationPrompt,
   shouldAutoActivateVideoGeneration,
 } from "@/lib/ai-service"
 import { isAudioComposerFile, isMediaUnderstandingTurn, isVideoComposerFile } from "@/lib/chat/composer-files"
@@ -212,8 +213,13 @@ export function detectComposerAutoMode(input: string, ctx: ComposerAutoContext =
     return { mode: "voice", confidence: "medium", settings: {}, cleanedPrompt: cleanVoicePrompt(raw), reason: "voice-create" }
   }
 
-  // Image: needs a create verb + picture noun; analysis prompts stay on chat.
-  if (IMAGE_CREATE_RE.test(normalized) && !IMAGE_FALSE_POSITIVE_RE.test(normalized) && !isImageAnalysisPrompt(raw)) {
+  // Image: explicit image creation OR direct visual-subject creation
+  // ("crea un burro", "dibuja un león"). Analysis prompts stay on vision chat.
+  if (
+    (IMAGE_CREATE_RE.test(normalized) || isImplicitImageCreationPrompt(raw))
+    && !IMAGE_FALSE_POSITIVE_RE.test(normalized)
+    && !isImageAnalysisPrompt(raw)
+  ) {
     // An attached document + "crea una imagen" usually means "based on this" — still image.
     const settings: ComposerAutoSettings = {}
     const count = extractImageCount(normalized)

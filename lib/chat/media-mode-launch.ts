@@ -1,6 +1,7 @@
 /**
- * Sidebar «··· Más» → Video / Voz / Imagen / Música: start a fresh chat with
- * that media mode already selected in the composer.
+ * Sidebar «··· Más» → Video / Voz / Música: start a fresh chat with
+ * that media mode already selected in the composer. Image creation & editing
+ * run directly from plain chat without selecting a manual tool.
  *
  * The request is stored for the next composer mount (navigating from
  * /library, /gpts… mounts the chat after the click) and also announced live
@@ -10,11 +11,13 @@
 
 import type { MediaMode } from "./media-mode-chips"
 
+export type MediaLaunchMode = MediaMode
+
 export const MEDIA_MODE_LAUNCH_EVENT = "sira:media-mode-launch"
 const MEDIA_MODE_LAUNCH_KEY = "sira:media-mode-launch"
 const MEDIA_MODE_LAUNCH_TTL_MS = 60 * 1000
 
-export const MEDIA_LAUNCH_MODES: readonly MediaMode[] = Object.freeze(["video", "voice", "image", "music"])
+export const MEDIA_LAUNCH_MODES: readonly MediaMode[] = Object.freeze(["video", "voice", "music"])
 
 export const MEDIA_LAUNCH_LABELS: Readonly<Record<MediaMode, string>> = Object.freeze({
   video: "Video",

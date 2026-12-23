@@ -21,7 +21,12 @@ describe("composer auto mode wiring (source contract)", () => {
       /if \(shouldAutoActivateVideoGeneration\(draft\)\) return; \/\/ owned by the video effect/,
       "video keeps its own contract-pinned effect",
     )
-    assert.match(chatInterface, /if \(decision\.mode === 'image'\) \{[\s\S]{0,400}setIsImageGenerationActive\(true\);[\s\S]{0,80}setChatType\('image'\);/)
+    assert.match(chatInterface, /if \(decision\.mode === 'image'\) \{[\s\S]{0,600}setSelectedImageAspectRatio\(imageAspectRatio as ImageAspectRatio\)/)
+    assert.doesNotMatch(
+      chatInterface.slice(chatInterface.indexOf("if (decision.mode === 'image') {"), chatInterface.indexOf("if (decision.mode === 'music') {")),
+      /setIsImageGenerationActive\(true\)/,
+      "image creation must run directly from chat without activating a sticky manual chip",
+    )
     assert.match(chatInterface, /setSelectedImageAspectRatio\(imageAspectRatio as ImageAspectRatio\)/)
     assert.match(chatInterface, /setSelectedImageCount\(imageCount as ImageGenerationCount\)/)
     assert.match(chatInterface, /setSelectedImageQuality\(imageQuality as ImageQuality\)/)

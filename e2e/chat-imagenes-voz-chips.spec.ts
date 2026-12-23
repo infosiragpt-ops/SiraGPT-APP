@@ -179,30 +179,33 @@ async function assertChipIsBlackAndWhite(chip: ReturnType<Page["locator"]>) {
   expect(isMonochromeCssColor(paint.color), `color ${paint.color}`).toBe(true)
 }
 
-test("imagenes flow: B&W chip, settings, empty send disabled, mocked generate", async ({ page }) => {
+test("imagenes flow: direct automatic generation from chat without manual selector or sticky chip", async ({ page }) => {
+  let imageReqBody: any = null
   await mockMediaChatApi(page)
+  await page.route("**/api/ai/generate-image", async (route) => {
+    try { imageReqBody = route.request().postDataJSON() } catch { imageReqBody = {} }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ok: true,
+        images: [{ url: "/uploads/mock-burro.png", fileId: "mock-burro" }],
+      }),
+    })
+  })
   const composer = await openChatComposer(page)
   await openPlusMenu(page)
-  await page.getByRole("menuitem", { name: /Genera imágenes/ }).click()
-
-  const chip = page.getByTestId("imagenes-mode-chip")
-  await assertChipIsBlackAndWhite(chip)
-
-  const textarea = composer.locator("textarea").first()
-  await expect(textarea).toHaveAttribute("placeholder", /image/i)
-
-  const send = composer.locator("button.composer-send-button").first()
-  await expect(send).toBeDisabled()
-
-  await page.getByRole("button", { name: /Configurar imagen/ }).click()
-  const ratio = page.getByRole("radio", { name: "1:1" }).first()
-  if (await ratio.count()) await ratio.click()
+  await expect(page.getByRole("menuitem", { name: /Genera imágenes/ })).toHaveCount(0)
   await page.keyboard.press("Escape")
 
-  await textarea.fill("un gato astronauta en blanco y negro")
+  const textarea = composer.locator("textarea").first()
+  const send = composer.locator("button.composer-send-button").first()
+  await textarea.fill("crea un burro")
+  await expect(page.getByTestId("imagenes-mode-chip")).toHaveCount(0)
   await expect(send).toBeEnabled()
   await send.click()
-  await expect(chip).toBeVisible()
+  await expect.poll(() => imageReqBody?.prompt).toBe("crea un burro")
+  await expect(page.getByTestId("imagenes-mode-chip")).toHaveCount(0)
 })
 
 test("voz flow: B&W chip, Spanish placeholder, grayscale settings, mocked generate", async ({ page }) => {

@@ -106,9 +106,9 @@ async function openAgentes(page: Page, viewport = { width: 1440, height: 900 }) 
   await expect(page.locator('[data-testid="chat-composer-surface"]:visible').last()).toBeVisible({ timeout: 120_000 })
 }
 
-const CHIPS = { video: "video-mode-chip", voice: "voz-mode-chip", image: "imagenes-mode-chip", music: "musica-mode-chip" } as const
+const CHIPS = { video: "video-mode-chip", voice: "voz-mode-chip", music: "musica-mode-chip" } as const
 
-test("«Más» sits under Empresas and lists Video, Voz, Imagen y Música", async ({ page }) => {
+test("«Más» sits under Empresas and lists Video, Voz y Música (without manual Imagen selector)", async ({ page }) => {
   await mockApi(page, [])
   await openAgentes(page)
   const more = page.getByTestId("sidebar-more-media")
@@ -121,11 +121,11 @@ test("«Más» sits under Empresas and lists Video, Voz, Imagen y Música", asyn
   const panel = page.getByTestId("sidebar-more-media-panel")
   await expect(panel).toBeVisible()
   const labels = (await panel.getByRole("menuitem").allInnerTexts()).map((t) => t.split("\n")[0].trim())
-  expect(labels).toEqual(["Video", "Voz", "Imagen", "Música"])
+  expect(labels).toEqual(["Video", "Voz", "Música"])
   await page.screenshot({ path: "test-results/sidebar-more-media.png" })
 })
 
-for (const mode of ["video", "voice", "image", "music"] as const) {
+for (const mode of ["video", "voice", "music"] as const) {
   test(`«Más → ${mode}» opens a new chat with that mode selected`, async ({ page }) => {
     await mockApi(page, [])
     await openAgentes(page)
