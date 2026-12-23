@@ -43,6 +43,8 @@ export interface AgenticSource {
   rerankScore?: number
   retrievalScore?: number
   qualityScore?: number
+  evidenceScore?: number
+  evidenceLevel?: "high" | "moderate" | "low"
   sources?: string[]
   sourceCount?: number
   doiStatus?: "missing" | "format_valid" | "format_invalid"
@@ -59,6 +61,32 @@ export interface AgenticSource {
   editorialStatus?: string
   screening?: { decision: "include" | "exclude" | "uncertain"; reasons: string[]; stage: string }
   riskOfBias?: { level: "high" | "some_concerns" | "unknown"; basis: string; recommendedTool: string; requiresFullTextAssessment: boolean }
+  sampleSizes?: Array<number | string>
+  keyFinding?: string | null
+  findingDirection?: "positive" | "negative" | "mixed" | "neutral" | null
+  methodology?: string
+  limitations?: string
+}
+
+export interface AgenticSynthesis {
+  overview: string
+  stats: {
+    count: number
+    yearRange: { from: number; to: number } | null
+    medianYear: number | null
+    byYear: Record<string, number>
+    openAccess: number
+    openAccessRate: number
+    withDoi: number
+    totalCitations: number
+    studyTypes: Record<string, number>
+  }
+  themes: Array<{ keyword: string; label: string; count: number; paperIndexes: number[] }>
+  consensus: string[]
+  contradictions: string[]
+  gaps: string[]
+  keyFindings: Array<{ paperIndex: number; title: string; year?: number | null; sentence: string; direction?: string }>
+  qualityBreakdown: { high: number; moderate: number; low: number }
 }
 
 export interface AgenticSystematicReview {
@@ -133,8 +161,9 @@ export type AgenticEvent =
   | { type: "validation_error"; error: string }
   | ({ type: "systematic_review" } & AgenticSystematicReview)
   | { type: "selected"; topK: number; rerankerWasUsed: boolean; sources: AgenticSource[] }
+  | ({ type: "synthesis" } & AgenticSynthesis)
   | { type: "summary"; markdown: string }
-  | { type: "done"; stats: { totalCollected: number; totalMatches?: number; dedupedCount: number; selectedCount: number; validatedCount?: number; validDoiCount?: number; resolvedDoiCount?: number; unresolvedDoiCount?: number; preprintCount?: number; integrityFilteredCount?: number; systematicReview?: boolean; screeningExcludedCount?: number; screeningUncertainCount?: number; elapsedMs?: number; rerankerWasUsed?: boolean; searchAudit?: { stopReason: string; target: number; targetReached: boolean; roundsExecuted: number; requestedCalls: number; returnedMatches: number; uniqueCandidates: number; filtered: number; integrityFiltered: number; limits: AgenticSearchLimits; discipline: AgenticDiscipline; providers: Record<string, AgenticProviderStats> } } }
+  | { type: "done"; stats: { totalCollected: number; totalMatches?: number; dedupedCount: number; selectedCount: number; validatedCount?: number; validDoiCount?: number; resolvedDoiCount?: number; unresolvedDoiCount?: number; preprintCount?: number; integrityFilteredCount?: number; systematicReview?: boolean; screeningExcludedCount?: number; screeningUncertainCount?: number; elapsedMs?: number; rerankerWasUsed?: boolean; discipline?: AgenticDiscipline; synthesis?: AgenticSynthesis | null; searchAudit?: { stopReason: string; target: number; targetReached: boolean; roundsExecuted: number; requestedCalls: number; returnedMatches: number; uniqueCandidates: number; filtered: number; integrityFiltered: number; limits: AgenticSearchLimits; discipline: AgenticDiscipline; providers: Record<string, AgenticProviderStats> } } }
   | { type: "saved"; dbMessage: SavedResearch | null }
   | { type: "persist_error"; error: string }
   | { type: "aborted"; reason: string; provider?: string; round?: number }
@@ -303,6 +332,9 @@ export async function runStream(
         case "selected":
           callbacks.onSelected?.(evt.sources)
           callbacks.onProgressText?.(`✨ **Top ${evt.topK} seleccionado**${evt.rerankerWasUsed ? " con reranker LLM" : " (heurístico)"}.\n\n---\n\n`)
+          break
+        case "synthesis":
+          if (evt.overview) callbacks.onProgressText?.(`📊 **Síntesis de evidencia:** ${evt.overview}\n\n`)
           break
         case "summary":
           callbacks.onSummary?.(evt.markdown)

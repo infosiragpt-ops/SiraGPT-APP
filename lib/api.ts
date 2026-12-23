@@ -5376,7 +5376,13 @@ class ApiClient {
     return this.request('/research-library/audit', { method: 'POST', body: JSON.stringify(data) });
   }
 
-  async getResearchCitationGraph(data: { collectionId?: string; referenceIds?: string[]; limit?: number; organizationId?: string }) {
+  async getResearchCitationGraph(data: {
+    collectionId?: string
+    referenceIds?: string[]
+    sources?: Array<{ title?: string | null; doi?: string | null; year?: number | null; url?: string | null; citationCount?: number | null }>
+    limit?: number
+    organizationId?: string
+  }) {
     return this.request('/research-library/citation-graph', { method: 'POST', body: JSON.stringify(data), timeoutMs: 60000 });
   }
 

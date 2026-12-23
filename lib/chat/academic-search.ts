@@ -1,7 +1,31 @@
-import type { AgenticEvent, AgenticSource, SavedResearch, AcademicSearchError } from "../agentic-search-service"
+import type {
+  AgenticDiscipline,
+  AgenticEvent,
+  AgenticSource,
+  AgenticSynthesis,
+  AgenticSystematicReview,
+  SavedResearch,
+  AcademicSearchError,
+} from "../agentic-search-service"
 
 type SearchActivityStatus = "running" | "complete" | "error" | "aborted"
 type SearchActivityEntryStatus = "running" | "complete" | "warning" | "error"
+export type SearchPipelineStage = "preparing" | "collecting" | "ranking" | "validating" | "synthesizing" | "saving" | "complete" | "aborted" | "error"
+
+export type ProviderProgressState = {
+  state: "active" | "done" | "error"
+  contributed: number
+  confirmations: number
+  durationMs?: number
+  reason?: string
+}
+
+export type DoiValidationSummary = {
+  candidates?: number
+  resolved: number
+  notFound: number
+  unavailable: number
+}
 
 type SearchActivityEntry = {
   id: string
@@ -20,15 +44,25 @@ export type SearchActivityState = {
   turn: string
   label: string
   percent: number
+  stage: SearchPipelineStage
   warning?: string
   report: string
   receipt?: SavedResearch
   messageId: string
   query: string
+  queries?: string[]
+  discipline?: AgenticDiscipline
   target: number
   batchSize: number
   topK: number
   providers: string[]
+  providerProgress: Record<string, ProviderProgressState>
+  recentDiscoveries: AgenticSource[]
+  corroboratedCount: number
+  doiSummary?: DoiValidationSummary
+  synthesis?: AgenticSynthesis
+  systematicReview?: AgenticSystematicReview
+  rerankerWasUsed?: boolean
   startedAt: number
   updatedAt: number
   status: SearchActivityStatus
@@ -89,9 +123,11 @@ export function inferAcademicSearchCount(query: string, fallback = ACADEMIC_DEFA
 }
 
 function targetForAcademicSearch(topK: number) {
-  // Keep the search rigorous without collecting 500 records for simple
-  // "dame 5 artículos" prompts. Larger requests still get a broad pool.
-  return Math.min(500, Math.max(50, topK * 20))
+  // Focused requests ("búscame 2 artículos") get a rigorous yet fast 12× pool
+  // (~24 unique records across top indexes) instead of blocking on 50+, while
+  // broad reviews still scale up to 500 records.
+  if (topK <= 5) return Math.max(24, topK * 12)
+  return Math.min(500, Math.max(50, topK * 15))
 }
 
 export function formatActivityDuration(ms: number) {
@@ -215,6 +251,15 @@ function buildSearchActivityEntry(evt: AgenticEvent, index: number, at: number):
         status: "complete",
         sources: evt.sources.slice(0, 5),
       }
+    case "synthesis":
+      return {
+        id: `${evt.type}-${at}`,
+        title: "Síntesis de evidencia completada",
+        body: evt.overview,
+        meta: `${evt.themes.length} ejes temáticos · ${evt.keyFindings.length} hallazgos clave`,
+        at,
+        status: "complete",
+      }
     case "summary":
       return {
         id: `${evt.type}-${at}`,
@@ -275,9 +320,10 @@ export function newAcademicSearch(ownerId: string, chatId: string, turn: string,
   const now = Date.now()
   return {
     ownerId, chatId, turn, messageId, query, topK, target: targetForAcademicSearch(topK),
-    batchSize: Math.min(20, Math.max(5, topK)), startedAt: now, updatedAt: now,
-    providers: [], entries: [], count: 0, totalCollected: 0, report: "", status: "running",
-    label: "Preparando la búsqueda", percent: 5,
+    batchSize: Math.min(20, Math.max(8, topK * 3)), startedAt: now, updatedAt: now,
+    providers: [], providerProgress: {}, recentDiscoveries: [], corroboratedCount: 0,
+    entries: [], count: 0, totalCollected: 0, report: "", status: "running",
+    stage: "preparing", label: "Preparando la búsqueda", percent: 5,
   }
 }
 
@@ -287,78 +333,160 @@ export function advanceSearch(current: SearchActivityState, event: AgenticEvent)
   if (current.status !== "running") return current
   const at = Date.now()
   const entry = buildSearchActivityEntry(event, current.count, at)
-  const next = { ...current, updatedAt: at }
+  const next: SearchActivityState = { ...current, updatedAt: at }
   if (entry) {
     next.entries = [...current.entries, { ...entry, id: String(current.count) }].slice(-SEARCH_ACTIVITY_MAX_ENTRIES)
     next.count++
   }
-  function phase(label: string, percent: number) {
+  function phase(label: string, percent: number, stage?: SearchPipelineStage) {
     next.label = label
     next.percent = Math.max(current.percent, Math.min(100, percent))
+    if (stage) next.stage = stage
   }
   switch (event.type) {
-    case "start":
+    case "start": {
       next.providers = event.providers
+      next.queries = event.queries
+      next.discipline = event.discipline
       next.target = event.target
       next.batchSize = event.batchSize
       next.topK = event.topK
-      phase("Buscando en índices académicos", 10)
+      const progress: Record<string, ProviderProgressState> = {}
+      for (const provider of event.providers) {
+        progress[provider] = { state: "active", contributed: 0, confirmations: 0 }
+      }
+      next.providerProgress = progress
+      phase("Buscando en índices académicos", 10, "collecting")
       break
-    case "batch":
+    }
+    case "batch": {
       next.totalCollected = event.totalCollected
       next.target = event.target
-      phase("Recopilando fuentes", 10 + Math.round(50 * Math.min(1, event.totalCollected / Math.max(1, event.target))))
+      next.corroboratedCount = current.corroboratedCount + (event.confirmations || 0)
+      const prevProvider = current.providerProgress[event.provider] || { state: "active", contributed: 0, confirmations: 0 }
+      next.providerProgress = {
+        ...current.providerProgress,
+        [event.provider]: {
+          ...prevProvider,
+          state: "active",
+          contributed: prevProvider.contributed + event.unique,
+          confirmations: prevProvider.confirmations + (event.confirmations || 0),
+        },
+      }
+      if (Array.isArray(event.sources) && event.sources.length > 0) {
+        const incoming = event.sources.filter((s) => s?.title)
+        const existingKeys = new Set(current.recentDiscoveries.map((s) => s.doi || s.title))
+        const merged = [...incoming.filter((s) => !existingKeys.has(s.doi || s.title)), ...current.recentDiscoveries]
+        next.recentDiscoveries = merged.slice(0, 6)
+      }
+      phase("Recopilando fuentes", 10 + Math.round(50 * Math.min(1, event.totalCollected / Math.max(1, event.target))), "collecting")
       break
-    case "collection_done":
+    }
+    case "batch_error": {
+      const prevProvider = current.providerProgress[event.provider] || { state: "active", contributed: 0, confirmations: 0 }
+      next.providerProgress = {
+        ...current.providerProgress,
+        [event.provider]: { ...prevProvider, state: prevProvider.contributed > 0 ? "done" : "error" },
+      }
+      break
+    }
+    case "provider_done": {
+      const prevProvider = current.providerProgress[event.provider] || { state: "done", contributed: 0, confirmations: 0 }
+      next.providerProgress = {
+        ...current.providerProgress,
+        [event.provider]: {
+          ...prevProvider,
+          state: event.reason === "errors" && event.contributed === 0 ? "error" : "done",
+          contributed: Math.max(prevProvider.contributed, event.contributed),
+          durationMs: event.durationMs ?? prevProvider.durationMs,
+          reason: event.reason,
+        },
+      }
+      break
+    }
+    case "collection_done": {
       next.totalCollected = event.totalCollected
       next.dedupedCount = event.deduped
-      phase("Revisando los resultados", 65)
+      if (event.discipline) next.discipline = event.discipline
+      if (event.queries) next.queries = event.queries
+      const finalized: Record<string, ProviderProgressState> = { ...current.providerProgress }
+      for (const [key, value] of Object.entries(finalized)) {
+        if (value.state === "active") finalized[key] = { ...value, state: "done" }
+      }
+      next.providerProgress = finalized
+      phase("Revisando los resultados", 65, "ranking")
       break
+    }
     case "ranking_start":
       next.topK = event.topK
-      phase("Ordenando las fuentes", 75)
+      phase("Ordenando las fuentes", 75, "ranking")
       break
     case "validation_start":
-      phase("Comprobando identificadores DOI", 82)
+      next.doiSummary = { candidates: event.candidates, resolved: 0, notFound: 0, unavailable: 0 }
+      phase("Comprobando identificadores DOI", 82, "validating")
       break
     case "validation_done":
-      phase("Comprobación de DOI terminada", 86)
+      next.doiSummary = {
+        candidates: current.doiSummary?.candidates,
+        resolved: event.resolved,
+        notFound: event.notFound,
+        unavailable: event.unavailable,
+      }
+      phase("Comprobación de DOI terminada", 86, "validating")
       break
     case "validation_error":
-      phase("Comprobación de DOI parcial", 86)
+      phase("Comprobación de DOI parcial", 86, "validating")
       break
     case "systematic_review":
-      phase("Revisando criterios de selección", 87)
+      next.systematicReview = event
+      phase("Revisando criterios de selección", 87, "synthesizing")
       break
     case "selected":
       next.selectedSources = event.sources.slice(0, 100)
       next.selectedCount = next.selectedSources.length
-      phase("Preparando el informe", 90)
+      next.rerankerWasUsed = event.rerankerWasUsed
+      phase("Preparando el informe", 90, "synthesizing")
+      break
+    case "synthesis":
+      next.synthesis = event
+      phase("Sintetizando evidencia científica", 93, "synthesizing")
       break
     case "summary":
       next.report = event.markdown
-      phase("Guardando el informe", 95)
+      phase("Guardando el informe", 95, "saving")
       break
     case "done":
       next.totalCollected = event.stats.totalCollected
       next.dedupedCount = event.stats.dedupedCount
       next.selectedCount = event.stats.selectedCount
       next.elapsedMs = event.stats.elapsedMs
-      phase("Confirmando el guardado", 98)
+      if (event.stats.discipline) next.discipline = event.stats.discipline
+      if (event.stats.synthesis) next.synthesis = event.stats.synthesis
+      if (typeof event.stats.resolvedDoiCount === "number") {
+        next.doiSummary = {
+          candidates: current.doiSummary?.candidates ?? event.stats.validDoiCount,
+          resolved: event.stats.resolvedDoiCount,
+          notFound: current.doiSummary?.notFound ?? 0,
+          unavailable: current.doiSummary?.unavailable ?? (event.stats.unresolvedDoiCount || 0),
+        }
+      }
+      phase("Confirmando el guardado", 98, "saving")
       break
     case "saved":
       if (!event.dbMessage) return failSearch(current, "save")
       next.receipt = event.dbMessage
       next.status = "complete"
-      phase("Investigación completada", 100)
+      phase("Investigación completada", 100, "complete")
       break
     case "aborted":
       next.status = "aborted"
+      next.stage = "aborted"
       next.label = "Búsqueda detenida"
       break
     case "error":
     case "persist_error":
       next.status = "error"
+      next.stage = "error"
       next.label = next.report ? "Informe disponible" : "Búsqueda incompleta"
       break
   }
