@@ -74,6 +74,38 @@ test("the two modes preserve drafts, never provision on click, and use document 
   expect(state.errors).toEqual([])
 })
 
+test("the reader keeps one accessible workspace heading, the search draft and focus across split and full width", async ({ page }) => {
+  const { editor, errors, sent } = await fixture(page)
+  const top = page.getByRole("heading", { level: 1 })
+  const welcome = "¿En qué trabajamos?"
+  const draft = "Revisa los resultados"
+  await expect(top).toHaveText(welcome)
+  await editor.fill(draft)
+  await page.getByTestId("workspace-search").click()
+  const reader = page.getByTestId("workspace-reader")
+  const address = reader.getByRole("textbox")
+  const query = "bibliotecas de la Sierra"
+  await expect(address).toBeFocused()
+  await address.fill(query)
+
+  for (const [width, height] of [[1440, 860], [768, 860], [320, 860], [1440, 420], [1440, 860]]) {
+    await page.setViewportSize({ width, height })
+    await expect(top).toHaveCount(1)
+    await expect(top).toHaveText(width === 1440 ? welcome : "Espacio de trabajo")
+    await expect(reader.getByRole("heading", { level: 2, name: "Navegador", exact: true })).toBeAttached()
+    await expect(address).toHaveValue(query)
+    await expect(address).toBeFocused()
+    await expect(editor).toHaveValue(draft)
+  }
+
+  await reader.getByLabel("Cerrar navegador").click()
+  await expect(top).toHaveCount(1)
+  await expect(top).toHaveText(welcome)
+  await expect(editor).toHaveValue(draft)
+  for (const path of ["/search/reader", "/ai/generate", "/agent/task"]) expect(sent(path)).toEqual([])
+  expect(errors).toEqual([])
+})
+
 test("reader is explicit, navigates safely, preserves history, and sends a source once after user submission", async ({ page }) => {
   const state = await fixture(page)
   await state.editor.fill("Usa fuentes fiables.")
@@ -457,6 +489,10 @@ for (const width of [320, 390, 430]) {
     await editor.fill(draft)
     await expect(editor).toBeFocused()
     await expect(page.getByTestId("workspace-actions")).toBeHidden()
+    const title = page.getByRole("heading", { level: 1 })
+    await expect(title).toHaveText("¿En qué trabajamos?")
+    await expect(page.locator(".workspace-welcome")).toHaveCSS("position", "absolute")
+    await expect(page.locator(".workspace-welcome")).toHaveCSS("width", "1px")
     const trigger = page.getByTestId("workspace-open-reader")
     await expect(trigger).toBeVisible()
     await expect(trigger).toBeInViewport({ ratio: 1 })

@@ -13582,6 +13582,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     return () => observer.disconnect()
   }, [rightPanelActive])
   const coworkMobileFullscreen = Boolean(rightPanelActive && (isSidebarMobile || narrowSplit));
+  // The reader and other panels start at h2. When the chat is hidden, keep
+  // the primary heading outside it without moving the active panel or its focus.
+  const useWorkspaceHeading = coworkMobileFullscreen || (isInitial && composerExpanded)
   // A full-screen workspace hides the chat dock. Keep one live decision
   // visible, including on phones where Coding can open during generation.
   const workspaceDecision = coworkMobileFullscreen && !browserReview && !loginHandoffActive
@@ -15007,6 +15010,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       onDragLeave={handleDragOut}
       onDrop={handleDrop}
     >
+      {useWorkspaceHeading && <h1 className="sr-only">{tComposer("workspace")}</h1>}
       {studio && (typeof studio === "string" || studio.scope === workspaceScope) && (
         <DocumentStudio key={workspaceScope} start={typeof studio === "string" ? studio : studio.source ? "edit" : "new"}
           source={typeof studio === "string" ? undefined : studio.source}
@@ -15329,7 +15333,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
           {isInitial ? (
             <div className="canvas-ambient chat-initial-stage flex flex-1 items-center justify-center">
               <div className="chat-composer-frame workspace-home">
-                {!composerExpanded && <WorkspaceWelcome coding={codingView} />}
+                {!useWorkspaceHeading && <WorkspaceWelcome coding={codingView} />}
                 <div className="space-y-3">
                   <CredentialWarning text={input} />
                   {renderChatComposer()}

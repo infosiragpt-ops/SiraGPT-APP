@@ -383,7 +383,9 @@ body:has(.sira-workspace) .workspace-new-chat { width: 1.3rem; height: 1.3rem; }
   .sira-workspace:is([data-chat-input-focused=true], [data-chat-keyboard=open]) .workspace-home {
     margin-bottom: 0;
   }
-  .sira-workspace:is([data-chat-input-focused=true], [data-chat-keyboard=open]) :is(.workspace-welcome,.workspace-actions) { display: none; }
+  /* Keep the heading available to screen readers while the keyboard is open. */
+  .sira-workspace:is([data-chat-input-focused=true], [data-chat-keyboard=open]) .workspace-welcome { @apply sr-only; }
+  .sira-workspace:is([data-chat-input-focused=true], [data-chat-keyboard=open]) :is(.sira-wave,.workspace-actions) { display: none; }
   .sira-workspace:is([data-chat-input-focused=true], [data-chat-keyboard=open]) .chat-initial-stage {
     padding-bottom: calc(.375rem + var(--chat-mobile-bottom-clearance));
     padding-top: 0;
@@ -417,7 +419,8 @@ body:has(.sira-workspace) .workspace-new-chat { width: 1.3rem; height: 1.3rem; }
   .workspace-actions { margin-top: 1.25rem; }
 }
 @media (max-height: 510px) {
-  .workspace-welcome { display: none; }
+  .workspace-welcome { @apply sr-only; }
+  .workspace-welcome .sira-wave { display: none; }
   .workspace-actions button { height: 2.4rem; }
 }
 @media (prefers-reduced-motion: reduce) {
