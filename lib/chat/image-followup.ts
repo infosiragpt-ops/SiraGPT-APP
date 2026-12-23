@@ -18,9 +18,12 @@ const FORMAT_RE =
 const FORMAT_LEAD_RE =
   /^(?:(?:ahora|pero|y|mejor|ok|vale|si|listo|bien)[\s,]+)*(?:(?:quiero|necesito|quisiera|prefiero|me gustaria)\s+que\s+(?:sea|este|quede|tenga)|que (?:sea|quede|este|tenga)|(?:lo|la) (?:quiero|necesito)|hazl[oa]|ponl[oa]|pasal[oa]|adaptal[oa]|conviertel[oa]|dejal[oa]|en|para|como)\b/
 const EDIT_LEAD_RE =
-  /^(?:(?:ahora|pero|y|mejor|ok|vale|si|listo|bien|por favor|porfavor|me gusta)[\s,]+)*(?:pero\s+)?(?:cambia(?:le|lo|la)?|quita(?:le|lo|la)?|elimina(?:le|lo|la)?|borra(?:le|lo|la)?|agrega(?:le|lo|la)?|anade(?:le|lo|la)?|pon(?:le|lo|la)|hazl[oa]|mejora(?:lo|la)?|corrige(?:lo|la)?|ajusta(?:lo|la)?|aumenta|reduce|centra(?:lo|la)?|mueve(?:lo|la)?|reemplaza|sustituye|recorta(?:lo|la)?|adapta(?:lo|la)?|conviertel[oa]|aclara(?:lo|la)?|oscurece(?:lo|la)?|usa|mas|menos|sin|change|remove|add|replace|make it|fix|move|crop|resize)\b/
+  /^(?:(?:ahora|pero|y|mejor|ok|vale|si|listo|bien|por favor|porfavor|me gusta)[\s,]+)*(?:pero\s+)?(?:cambia(?:le|lo|la)?|modifica(?:le|lo|la|me)?|edita(?:le|lo|la|me)?|retoca(?:le|lo|la|me)?|transforma(?:lo|la)?|vuelve(?:lo|la)?|quita(?:le|lo|la)?|elimina(?:le|lo|la)?|borra(?:le|lo|la)?|agrega(?:le|lo|la)?|anade(?:le|lo|la)?|pon(?:le|lo|la)|coloca(?:le|lo|la)?|mete(?:le|lo|la)?|hazl[oa]|mejora(?:lo|la)?|corrige(?:lo|la)?|ajusta(?:lo|la)?|aumenta|reduce|centra(?:lo|la)?|mueve(?:lo|la)?|reemplaza|sustituye|recorta(?:lo|la)?|adapta(?:lo|la)?|conviertel[oa]|aclara(?:lo|la)?|oscurece(?:lo|la)?|pinta(?:le|lo|la)?|usa|mas|menos|sin|en estilo|estilo|change|edit|modify|retouch|transform|turn it|remove|add|put|replace|make it|fix|move|crop|resize)\b/
+const DIRECT_CLITIC_EDIT_RE =
+  /^(?:(?:ahora|pero|y|mejor|ok|vale|si|listo|bien|por favor|porfavor)[\s,]+)*(?:modifica(?:le|lo|la)|edita(?:le|lo|la)|retoca(?:le|lo|la)|transforma(?:lo|la)|vuelve(?:lo|la)|ponle|quitale|cambiale|agregale|anadele|borrale|eliminale|hazl[oa]|conviertel[oa]|adaptal[oa]|recortal[oa]|pinta(?:le|lo|la))\b/
 const PICTURE_PART_RE =
-  /\b(?:imagen|foto|diseno|fondo|color(?:es)?|logo|titulo|texto|letras?|tipografia|fuente|borde|marco|sombra|luz|brillo|contraste|estilo|tamano|rojo|roja|azul|celeste|verde|amarill[oa]|naranja|morad[oa]|rosad[oa]|negr[oa]|blanc[oa]|gris|dorad[oa]|oscur[oa]|clar[oa]|grande|pequen[oa]|background|colou?r|title|text|font|darker|lighter|bigger|smaller)\b/
+  /\b(?:imagen|foto|diseno|fondo|color(?:es)?|logo|titulo|texto|letras?|tipografia|fuente|borde|marco|sombra|luz|brillo|contraste|estilo|tamano|rojo|roja|azul|celeste|verde|amarill[oa]|naranja|morad[oa]|rosad[oa]|negr[oa]|blanc[oa]|gris|dorad[oa]|oscur[oa]|clar[oa]|grande|pequen[oa]|acuarela|anime|cartoon|caricatura|pixel|3d|realista|fotorrealista|ilustracion|oleo|blanco y negro|sepia|vintage|neon|cyberpunk|minimalista|playa|bosque|noche|dia|atardecer|cielo|sol|luna|sombrero|lentes|gafas|ropa|vestido|traje|pose|cara|rostro|sonrisa|ojos|pelo|cabello|persona|animal|escena|paisaje|background|colou?r|title|text|font|darker|lighter|bigger|smaller|style|hat|glasses|beach|night|sunset)\b/
+const NON_IMAGE_EDIT_RE = /\b(?:cambia de tema|de tema|el tema)\b/
 
 function normalize(text: string): string {
   return String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\s+/g, " ").trim()
@@ -29,9 +32,27 @@ function normalize(text: string): string {
 export function isImageEditFollowup(text: string): boolean {
   const value = normalize(text)
   if (!value || value.split(" ").length > 40) return false
-  if (QUESTION_RE.test(value) || OTHER_DELIVERABLE_RE.test(value) || NEW_PICTURE_RE.test(value) || isImageAnalysisPrompt(text)) return false
+  if (QUESTION_RE.test(value) || OTHER_DELIVERABLE_RE.test(value) || NEW_PICTURE_RE.test(value) || NON_IMAGE_EDIT_RE.test(value) || isImageAnalysisPrompt(text)) return false
+  if (DIRECT_CLITIC_EDIT_RE.test(value) && value.split(" ").length >= 2) return true
   return (FORMAT_LEAD_RE.test(value) && (FORMAT_RE.test(value) || PICTURE_PART_RE.test(value)))
     || (EDIT_LEAD_RE.test(value) && (PICTURE_PART_RE.test(value) || FORMAT_RE.test(value)))
+}
+
+/**
+ * True when the user attaches an image directly in normal chat (with zero
+ * manual tool selected) and asks to modify/edit/transform it — e.g.
+ * "quítale el fondo", "ponle un sombrero", "modifícala en estilo acuarela",
+ * "cambia el color del vestido a rojo". Questions/analysis stay on vision chat.
+ */
+export function isAttachedImageEditPrompt(text: string): boolean {
+  const value = normalize(text)
+  if (!value || value.split(" ").length > 50) return false
+  if (QUESTION_RE.test(value) || OTHER_DELIVERABLE_RE.test(value) || NON_IMAGE_EDIT_RE.test(value) || isImageAnalysisPrompt(text)) return false
+  if (DIRECT_CLITIC_EDIT_RE.test(value)) return true
+  if (/^(?:por favor\s+)?(?:edita|modifica|retoca|transforma|convierte|cambia|quita|elimina|borra|agrega|anade|pon|mejora|restaura|colorea|recorta|edit|modify|retouch|remove|replace|change|add|make|turn)\b/.test(value)) {
+    return PICTURE_PART_RE.test(value) || FORMAT_RE.test(value) || /\b(?:esta|la)\s+(?:imagen|foto|fotografia|ilustracion)\b/.test(value)
+  }
+  return FORMAT_LEAD_RE.test(value) && (FORMAT_RE.test(value) || PICTURE_PART_RE.test(value))
 }
 
 /** The picture of the LAST answer: a text answer in between ends the edit. */

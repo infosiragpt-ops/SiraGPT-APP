@@ -130,9 +130,28 @@ const BARE_FILLERS = new Set([
 ]);
 const BARE_JUNK = new Set(['null', 'undefined', 'none', 'nan', 'test', 'asdf', 'xxx']);
 
+function looksLikeUnintelligiblePrompt(promptText) {
+  const s = String(promptText || '').trim();
+  if (!s) return false;
+  if (/\d\s*[-+*/^%=]\s*\d/.test(s)) return false;
+  const norm = s.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '');
+  if (!/[a-z0-9]/i.test(norm)) return true;
+  const words = norm.split(/\s+/).filter(Boolean);
+  if (words.length > 3) return false;
+  return words.every((w) => {
+    const letters = w.replace(/[^a-z]/g, '');
+    if (letters.length < 4) return false;
+    if (/^(.)\1{3,}$/.test(letters)) return true;
+    if (!/[aeiou]/.test(letters) && letters.length >= 5 && !/^(?:rhythm|myths?|crypts?|glyphs?|nymphs?|lynch|synths?|psych|trysts?)$/.test(letters)) return true;
+    if (/^(?:asdf|sdfg|dfgh|fghj|ghjk|hjkl|qwer|wert|erty|zxcv|xcvb|cvbn)/.test(letters)) return true;
+    return false;
+  });
+}
+
 function isBareRequest(promptText) {
   const text = String(promptText || '').trim();
   if (!text) return false;
+  if (looksLikeUnintelligiblePrompt(text)) return true;
   if (looksLikeVagueRequest(text)) return true;
   const norm = text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '');
   if (!/\p{L}/u.test(norm)) {
@@ -164,7 +183,13 @@ function looksLikeVagueRequest(promptText) {
   // Resto de heurísticas requieren prompt cortish (filtra detalle largo)
   if (!isShortish) return null;
   // 1. Acciones genéricas sin objeto concreto
-  if (/^(?:algo|cualquier(?:a)?\s+cosa|lo\s+que\s+sea|haz(?:me)?\s+algo|hazme\s+uno|dame\s+uno)\b/.test(t)) {
+  if (
+    /^(?:algo|cualquier(?:a)?\s+cosa|lo\s+que\s+sea|haz(?:me)?\s+algo|hazme\s+uno|dame\s+uno)\b/.test(t)
+    || (
+      /^(?:por\s+favor\s+)?(?:crea(?:me)?|genera(?:me)?|haz(?:me)?|prepara(?:me)?|arma(?:me)?|necesito|quiero)\s+(?:algo|una?\s+(?:cosa|material|contenido))\b/.test(t)
+      && !/\b(?:word|docx?|excel|xlsx?|ppt|pptx?|powerpoint|presentaci[oó]n|pdf|imagen|foto|logo|video|audio|voz|canci[oó]n|m[uú]sica|c[oó]digo|web|app)\b/.test(t)
+    )
+  ) {
     return "generic_action";
   }
   // 2. Verbos de transformación sin fuente
@@ -249,6 +274,18 @@ async function triageIntent({ analysis, prompt, recentTurns = [], judge, options
   // cannot segment Japanese/Chinese/Korean text.
   if (CJK_TEXT_RE.test(promptText) && /[？?]/.test(promptText)) {
     return { action: "execute", reason: "cjk_question", source: "heuristic_override", score };
+  }
+
+  // Unintelligible / keyboard-smash input on a fresh chat → ask immediately
+  // instead of guessing or fabricating an answer.
+  if (!hasHistory && looksLikeUnintelligiblePrompt(promptText)) {
+    return {
+      action: "ask",
+      question: "No entendí bien tu petición. ¿Me puedes explicar con un poco más de detalle qué necesitas?",
+      reason: "unintelligible_prompt",
+      source: "heuristic",
+      score: Math.max(score, 0.9),
+    };
   }
 
   // High-confidence ambiguity → ask immediately with heuristic question.

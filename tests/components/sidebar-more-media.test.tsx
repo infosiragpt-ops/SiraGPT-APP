@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest"
 import { SidebarMoreMedia } from "@/components/sidebar/sidebar-more-media"
 
 describe("SidebarMoreMedia", () => {
-  it("opens a panel with Video, Voz, Imagen y Música and launches the picked mode", () => {
+  it("opens a panel with Video, Voz y Música and launches the picked mode", () => {
     const onSelect = vi.fn()
     render(
       <SidebarMoreMedia
@@ -20,7 +20,8 @@ describe("SidebarMoreMedia", () => {
     expect(trigger.textContent).toContain("Más")
     fireEvent.click(trigger)
     const panel = screen.getByTestId("sidebar-more-media-panel")
-    expect(panel.textContent).toMatch(/Video.*Voz.*Imagen.*Música/s)
+    expect(panel.textContent).toMatch(/Video.*Voz.*Música/s)
+    expect(panel.textContent).not.toContain("Imagen")
     fireEvent.click(screen.getByTestId("sidebar-more-media-music"))
     expect(onSelect).toHaveBeenCalledWith("music")
     expect(screen.queryByTestId("sidebar-more-media-panel")).toBeNull()
@@ -51,7 +52,7 @@ describe("SidebarMoreMedia keyboard (WAI-ARIA menu button)", () => {
     const { trigger } = renderMore()
     press("ArrowDown")
     const items = screen.getAllByRole("menuitem")
-    expect(items).toHaveLength(4)
+    expect(items).toHaveLength(3)
     expect(trigger.getAttribute("aria-expanded")).toBe("true")
     expect(document.activeElement).toBe(items[0])
   })
@@ -70,11 +71,11 @@ describe("SidebarMoreMedia keyboard (WAI-ARIA menu button)", () => {
     press("ArrowDown")
     expect(document.activeElement).toBe(items[1])
     press("End")
-    expect(document.activeElement).toBe(items[3])
+    expect(document.activeElement).toBe(items[2])
     press("ArrowDown")
     expect(document.activeElement).toBe(items[0])
     press("ArrowUp")
-    expect(document.activeElement).toBe(items[3])
+    expect(document.activeElement).toBe(items[2])
     press("Home")
     expect(document.activeElement).toBe(items[0])
   })

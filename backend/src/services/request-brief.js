@@ -1059,6 +1059,27 @@ function hasInlineSource(raw, words) {
   return words >= 45;
 }
 
+function looksLikeUnintelligible(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return false;
+  if (/\d\s*[-+*/^%=]\s*\d/.test(s)) return false;
+  const folded = fold(s);
+  if (!/[a-z0-9]/i.test(folded)) return true;
+  const words = folded.split(/\s+/).filter(Boolean);
+  if (words.length > 3) return false;
+  return words.every((w) => {
+    const letters = w.replace(/[^a-z]/g, '');
+    if (letters.length < 4) return false;
+    if (/^(.)\1{3,}$/.test(letters)) return true;
+    if (!/[aeiou]/.test(letters) && letters.length >= 5 && !/^(?:rhythm|myths?|crypts?|glyphs?|nymphs?|lynch|synths?|psych|trysts?)$/.test(letters)) return true;
+    if (/^(?:asdf|sdfg|dfgh|fghj|ghjk|hjkl|qwer|wert|erty|zxcv|xcvb|cvbn)/.test(letters)) return true;
+    return false;
+  });
+}
+
+const VAGUE_CREATE_RE = /^(?:por favor\s+)?(?:crea(?:me)?|genera(?:me)?|haz(?:me)?|prepara(?:me)?|arma(?:me)?|necesito|quiero)\s+(?:algo|una?\s+(?:cosa|material|contenido))\b/i;
+const CONCRETE_DELIVERABLE_RE = /\b(?:word|docx?|excel|xlsx?|ppt|pptx?|powerpoint|presentacion|pdf|csv|imagen|foto|logo|dibujo|video|audio|voz|cancion|musica|codigo|html|app|aplicacion|pagina web|sitio web|grafico|diagrama)\b/i;
+
 function detectAmbiguity(text, raw, ctx) {
   const { action, target, attachments, hasPrevAssistant, deliverables, words, priorArtifact } = ctx;
   const reasons = [];
@@ -1066,6 +1087,17 @@ function detectAmbiguity(text, raw, ctx) {
   let question = null;
   let options = [];
   let note = '';
+
+  if (looksLikeUnintelligible(raw) && !attachments.length) {
+    reasons.push('unintelligible');
+    score = Math.max(score, 0.9);
+    question = 'No entendí bien tu petición. ¿Me puedes explicar con un poco más de detalle qué necesitas?';
+    options = [
+      { label: 'Responder una pregunta', value: 'text' },
+      { label: 'Crear un documento o archivo', value: 'docx' },
+      { label: 'Crear una imagen o diseño', value: 'image' },
+    ];
+  }
 
   const conflict = FORMAT_CONFLICT_RE.exec(text);
   if (conflict && conflict[1] !== conflict[2]) {
@@ -1088,6 +1120,23 @@ function detectAmbiguity(text, raw, ctx) {
     options = [
       { label: 'Voy a adjuntar el archivo', value: 'attach' },
       { label: 'Te pego el texto aquí', value: 'paste' },
+    ];
+  }
+  if (
+    !reasons.length
+    && !attachments.length
+    && !hasPrevAssistant
+    && words <= 8
+    && VAGUE_CREATE_RE.test(text)
+    && !CONCRETE_DELIVERABLE_RE.test(text)
+  ) {
+    reasons.push('vague_deliverable');
+    score = Math.max(score, 0.85);
+    question = '¿Qué tipo de resultado quieres que prepare exactamente?';
+    options = [
+      { label: 'Responder aquí en el chat', value: 'text' },
+      { label: 'Crear un documento (Word / PDF)', value: 'docx' },
+      { label: 'Crear una presentación o Excel', value: 'pptx' },
     ];
   }
   if (target.kind === 'previous_answer' && target.assumed && priorArtifact) {

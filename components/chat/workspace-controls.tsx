@@ -65,8 +65,8 @@ export function WorkspaceMemory({ open, onOpenChange }: { open: boolean; onOpenC
 export function WorkspaceWelcome({ coding }: { coding: boolean }) {
   const t = useTranslations("composer")
   return (
-    <div className="workspace-welcome">
-      <SiraWave coding={coding} />
+    <div className="workspace-welcome" data-coding={coding ? "true" : undefined}>
+      {!coding && <SiraWave coding={false} />}
       <h1>{coding ? t("codingTitle") : t("homeTitle")}</h1>
     </div>
   )
@@ -90,7 +90,7 @@ export function WorkspaceActions({ coding, onSearch, onFormat, onFiles, onStudio
   const filePicker = useRef<HTMLInputElement>(null)
   const focusMoved = useRef(false)
   return (
-    <div className="workspace-actions" data-testid="workspace-actions">
+    <div className="workspace-actions" data-testid="workspace-actions" data-coding={coding ? "true" : undefined}>
       {coding ? (
         <>
           <button type="button" onClick={() => onPrompt(t("buildPrompt"))}><AppWindow />{t("buildApp")}</button>

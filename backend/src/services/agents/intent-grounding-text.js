@@ -122,8 +122,8 @@ function buildGroundingPromptBlock(detection) {
     '',
     'Reglas:',
     '- Máximo 2 frases en el preámbulo, idioma del usuario.',
-    '- NO pidas confirmación bloqueante — ejecuta inmediatamente después del preámbulo.',
-    '- Si la petición es ambigua, infiere razonablemente y declara los supuestos en el preámbulo.',
+    '- Si la petición es clara, NO pidas confirmación bloqueante — ejecuta inmediatamente después del preámbulo.',
+    '- Si NO entiendes la petición o falta un dato crítico que podría producir un resultado equivocado, DETENTE antes de ejecutar y haz UNA sola pregunta corta para aclarar.',
     '- NO repitas el preámbulo en respuestas siguientes del mismo chat (solo turno inicial de la tarea).',
   ];
   return lines.join('\n');

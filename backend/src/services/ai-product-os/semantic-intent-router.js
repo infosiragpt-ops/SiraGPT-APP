@@ -418,8 +418,23 @@ function matchesWebAppAsk(lc) {
   return /\b(crea(?:r|me)?|build|construye|implementa(?:r)?|genera(?:r)?|haz(?:me)?)\b.*\b(web|website|webpage|p[aá]gina\s+web|sitio\s+web|landing|portfolio|tienda\s+online|ecommerce|next\.?js|app\s+web|SaaS)\b/i.test(lc);
 }
 
+const IMPLICIT_IMAGE_NON_VISUAL_RE = /\b(documento|archivo|word|docx?|pdf|excel|xlsx?|csv|ppt|pptx?|powerpoint|presentacion(?:es)?|diapositiva(?:s)?|informe(?:s)?|reporte(?:s)?|ensayo(?:s)?|tesis|resumen(?:es)?|carta(?:s)?|correo(?:s)?|e-?mail|mensaje(?:s)?|articulo(?:s)?|post|copy|guion|historia|cuento|poema|contrato|curriculum|cv|lista|tabla|matriz|esquema|plan(?:es)?|roadmap|cronograma|horario|presupuesto|propuesta|estrategia|campana|manual|guia|tutorial|curso|clase|examen|cuestionario|encuesta|ejercicio|problema|pregunta|ejemplo|explicacion|analisis|diagnostico|evaluacion|foda|pitch|receta|menu|dieta|rutina|nombre|titulo|slogan|frase|texto|parrafo|app|aplicacion|web|website|pagina|sitio|landing|tienda|ecommerce|juego|videojuego|bot|chatbot|agente|api|backend|frontend|codigo|code|script|programa|software|sistema|plataforma|dashboard|panel|calculadora|formulario|componente|funcion|base de datos|sql|servidor|repo|algoritmo|html|css|js|ts|python|react|json|svg|mermaid|video|clip|animacion|audio|voz|podcast|cancion|musica|pista|letra|grafic[ao]s?|chart|plot|diagrama|flujo|organigrama|plano|wireframe|prototipo|figma|algo|cosa|uno|proyecto|negocio|empresa|startup|marca|producto|servicio|idea|solucion|concepto|tarea|evento|reunion|material|contenido)\b/i;
+
 function matchesImageAsk(lc) {
-  return /\b(genera(?:r|me)?|crea(?:r|me)?|haz(?:me)?|disena(?:r|me)?|diseña(?:r|me)?|p[oó]ntame|dibuja(?:me)?)\s+(?:una?\s+)?(?:imagen|foto|ilustraci[oó]n|render|wallpaper|logo)/i.test(lc);
+  if (/\b(genera(?:r|me)?|crea(?:r|me)?|haz(?:me)?|disena(?:r|me)?|diseña(?:r|me)?|pinta(?:me|r)?|dibuja(?:me|r)?|ilustra(?:me|r)?)\s+(?:una?\s+)?(?:imagen|foto|ilustraci[oó]n|render|wallpaper|logo|dibujo|retrato|caricatura|poster|afiche|banner)/i.test(lc)) {
+    return true;
+  }
+  const trimmed = String(lc || "").trim();
+  if (/[?¿]/.test(trimmed) || IMPLICIT_IMAGE_NON_VISUAL_RE.test(trimmed)) return false;
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length < 2 || words.length > 22) return false;
+  if (/^(?:por favor\s+)?(?:dibuja(?:me|r)?|pinta(?:me|r)?|ilustra(?:me|r)?|caricaturiza(?:me|r)?|draw|paint|sketch|illustrate)\b/i.test(trimmed)) {
+    return true;
+  }
+  if (words.length >= 3 && /^(?:por favor\s+)?(?:crea(?:me|r)?|genera(?:me|r)?|haz(?:me)?|disena(?:me|r)?|create|generate|make\s+me)\s+(?:un|una|unos|unas|a|an)\s+[a-z0-9]/i.test(trimmed)) {
+    return true;
+  }
+  return false;
 }
 
 function matchesVideoAsk(lc) {

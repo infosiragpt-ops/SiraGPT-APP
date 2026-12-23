@@ -3019,7 +3019,7 @@
     "homeTitle": "What are we working on?",
     "codingTitle": "What are we building?",
     "homePlaceholder": "Message SiraGPT…",
-    "codingPlaceholder": "Describe the app you want to create…",
+    "codingPlaceholder": "Describe a task or ask a question",
     "projectPlaceholder": "Ask for a project change…",
     "searchAction": "Search the web",
     "createDocument": "Create document",
