@@ -24,9 +24,29 @@ const runner = require('../src/services/agents/isolated-code-runner');
 const { INTERNAL } = require('../src/services/agents/task-tools');
 const { Semaphore } = require('../src/utils/async-semaphore');
 
+test('the harness honours the sandbox tool deadline beyond its 120 s default', async t => {
+  const { createAgentEventStream } = require('../src/services/agent-harness/event-stream');
+  const stream = createAgentEventStream({ write: async () => {} });
+  const budget = INTERNAL.pythonExec.timeoutMs;
+  const [probe] = stream.wrapTools([{
+    name: 'deadline_probe',
+    timeoutMs: budget,
+    execute: () => new Promise(() => {}),
+  }]);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let settled = false;
+  const result = probe.execute({}, {}).then(() => 'unexpected success', error => error.message)
+    .finally(() => { settled = true; });
+  t.mock.timers.tick(budget - 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false, 'must not cut a long sandbox tool short');
+  t.mock.timers.tick(1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, true, 'a stuck tool must stop at its own deadline');
+  assert.match(await result, /tool_timeout.*deadline_probe/);
+});
+
 test('sandbox tools declare a harness timeout above their real ceiling (the harness default is 120 s)', () => {
-  const harness = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'agent-harness', 'event-stream.js'), 'utf8');
-  assert.match(harness, /const toolTimeoutMs = Number\(tool\.timeoutMs\) > 0/, 'the harness honours tool.timeoutMs');
   assert.equal(INTERNAL.pythonExec.timeoutMs, 240_000);
   assert.equal(INTERNAL.bashExec.timeoutMs, 240_000);
   assert.equal(INTERNAL.createDocument.timeoutMs, 240_000);

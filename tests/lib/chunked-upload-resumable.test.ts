@@ -308,17 +308,25 @@ describe("uploadFileChunked · resumable, parallel, honest", () => {
       onProgress: (_p, _l, _t, stats) => labels.push(stats.label),
     })
     upload.then(() => { settled = true }, () => { settled = true })
-    for (let i = 0; i < 600 && !settled; i += 1) {
-      await vi.advanceTimersByTimeAsync(500)
-      if (server.networkDown && outageUntil && Date.now() >= outageUntil) server.networkDown = false
-    }
+    // Reading the file and WebCrypto run outside the simulated clock. Start
+    // measuring the outage only once the second chunk has actually landed.
+    await vi.waitFor(() => expect(server.networkDown).toBe(true), { interval: 10 })
+    await vi.advanceTimersByTimeAsync(outageUntil - Date.now() - 1)
+    expect(settled).toBe(false)
+    expect(server.log).not.toContain("complete")
+    expect(labels).toContain("Conexión perdida — reanudando")
+    await vi.advanceTimersByTimeAsync(1)
+    server.networkDown = false
+    // Allow the next retry (30 s plus jitter), then let native reads finish.
+    await vi.advanceTimersByTimeAsync(40_000)
+    await vi.waitFor(() => expect(settled).toBe(true), { interval: 10 })
     const result = await upload
     expect(result.files?.[0]).toMatchObject({ id: "file-1" })
     expect(server.deletes).toHaveLength(0)
     expect(server.log.filter((l) => l === "init")).toHaveLength(1)
     expect(server.putAttempts.get(0)).toBe(1)
     expect(server.putAttempts.get(1)).toBe(1)
-    expect(labels).toContain("Conexión perdida — reanudando")
+    expect(server.log).toContain("status")
     vi.useRealTimers()
     expect(await assembled([...server.sessions.values()][0])).toBe(CONTENT)
   })

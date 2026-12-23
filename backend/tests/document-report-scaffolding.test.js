@@ -45,7 +45,10 @@ test('agent attachment fast path lets the picked model write the answer before s
   const fast = src.slice(src.indexOf('if (deterministicAttachmentAnswer) {'), src.indexOf('if (!openai && hasAttachedFiles) {'));
   assert.match(fast, /const modelWrittenMarkdown = openai\s*\?\s*await buildLlmAttachmentRecoveryAnswer/);
   assert.match(fast, /pinnedRuntime: fastPathPinnedKept/);
-  assert.match(fast, /const recoveredMarkdown = modelWrittenMarkdown \|\| buildBibliographyFallbackAnswer/);
+  // Preserve the chosen model's answer. A Word review must report a failed
+  // model explicitly instead of returning a bibliography or sentence extract.
+  assert.match(fast, /const recoveredMarkdown = modelWrittenMarkdown \|\| \(wordReview &&\s*'[^']*no pude completar la revisión[^']*'\) \|\| buildBibliographyFallbackAnswer\(/);
+  assert.match(fast, /buildBibliographyFallbackAnswer\(\{[^}]*\}\) \|\| buildAttachmentGroundedFallbackAnswer\(/);
   // The model prompt ignores report chrome and carries the exact format directive.
   assert.match(src, /stripReportScaffolding\(stripScaffolding\(uploadedFileContext\)\)/);
   assert.match(src, /ignora la portada del reporte/);

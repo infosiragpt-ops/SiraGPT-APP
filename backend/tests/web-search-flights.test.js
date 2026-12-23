@@ -2,10 +2,27 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
 const { getEventListeners } = require('node:events');
-const { setImmediate: turn } = require('node:timers/promises');
+const { setImmediate: turn, setTimeout: delay } = require('node:timers/promises');
 const { createSearchFlights } = require('../src/services/agents/web-search/search-flights');
 const search = require('../src/services/agents/web-search/fast-search');
+
+// _resetForTests clears L1, not the Redis shared by CI workers. Keep the
+// default cache policy (injecting opts.redis disables flight sharing).
+const fixture = randomUUID();
+
+// A real Redis miss can take multiple event-loop turns. Observe both
+// provider startup and reader joins before we abort or release a flight.
+// Node 22.13 (our minimum) does not yet provide TestContext.waitFor.
+async function waitForFlight(tasks, starts, joins) {
+  const limit = AbortSignal.timeout(2000);
+  while (!limit.aborted && (tasks.length < starts || search.getMetrics().counters.sharedCalls < joins)) {
+    await delay(5);
+  }
+  assert.equal(tasks.length, starts);
+  assert.equal(search.getMetrics().counters.sharedCalls, joins);
+}
 
 function fakeProvider(t, run) {
   search._internal._resetForTests();
@@ -27,11 +44,10 @@ test('two refreshes share the scoped provider, not a warm answer, and cancellati
     tasks.push({ signal, ...task });
     return task.promise;
   });
-  const run = (extra = {}) => search.fastSearch('actualidad', { userId: 'alice', ...extra });
+  const run = (extra = {}) => search.fastSearch('actualidad ' + fixture, { userId: 'alice', ...extra });
   const first = run();
   const simultaneous = run({ refresh: true });
-  await turn();
-  assert.equal(tasks.length, 1);
+  await waitForFlight(tasks, 1, 1);
   tasks[0].resolve(hits('before'));
   await Promise.all([first, simultaneous]);
   const ctrl = new AbortController();
@@ -40,8 +56,7 @@ test('two refreshes share the scoped provider, not a warm answer, and cancellati
   const other = run({ refresh: true, userId: 'bob' });
   const scoped = run({ refresh: true, domains: ['docs.example.org'] });
   assert.equal((await run()).results[0].title, 'before');
-  await turn();
-  assert.equal(tasks.length, 4);
+  await waitForFlight(tasks, 4, 2);
   ctrl.abort();
   await assert.rejects(stopped, { name: 'AbortError' });
   assert.equal(tasks[1].signal.aborted, false);
@@ -226,10 +241,9 @@ test('closing the first, last or middle reader only cancels that reader while ot
     return task.promise;
   });
   const readers = Array.from({ length: 6 }, () => new AbortController());
-  const run = controller => search.fastSearch('atlas solar', { userId: 'alice', signal: controller.signal });
+  const run = controller => search.fastSearch('atlas solar ' + fixture, { userId: 'alice', signal: controller.signal });
   const all = Promise.allSettled(readers.map(run));
-  await turn();
-  assert.equal(tasks.length, 1);
+  await waitForFlight(tasks, 1, 5);
   for (const i of [0, 5, 2]) readers[i].abort(new Error('left ' + i));
   assert.equal(tasks[0].signal.aborted, false);
   tasks[0].resolve(hits());
@@ -259,11 +273,10 @@ test('an immediate retry is independent of late completion from a cancelled flig
     tasks.push({ ...task, signal });
     return task.promise;
   });
-  const run = signal => search.fastSearch('Reintento', { userId: 'alice', signal });
+  const run = signal => search.fastSearch('Reintento ' + fixture, { userId: 'alice', signal });
   const a = new AbortController(), b = new AbortController();
   const cancelled = Promise.allSettled([run(a.signal), run(b.signal)]);
-  await turn();
-  assert.equal(tasks.length, 1);
+  await waitForFlight(tasks, 1, 1);
   a.abort();
   assert.equal(tasks[0].signal.aborted, false);
   b.abort();
@@ -271,13 +284,14 @@ test('an immediate retry is independent of late completion from a cancelled flig
   const retry = run();
   tasks[0].resolve(hits('obsolete'));
   for (const result of await cancelled) assert.equal(result.reason.name, 'AbortError');
-  await turn();
-  assert.equal(tasks.length, 2);
+  await waitForFlight(tasks, 2, 1);
   const another = run();
-  await turn();
-  assert.equal(tasks.length, 2);
+  await waitForFlight(tasks, 2, 2);
   tasks[1].resolve(hits('current'));
-  for (const result of await Promise.all([retry, another])) assert.equal(result.results[0].title, 'current');
+  for (const result of await Promise.all([retry, another])) {
+    assert.equal(result.cached, false);
+    assert.equal(result.results[0].title, 'current');
+  }
   const cached = await run();
   assert.equal(cached.cached, true);
   assert.equal(cached.results[0].title, 'current');
@@ -290,7 +304,7 @@ test('distinct accounts, scopes, eligibility, languages, freshness, sizes and ca
     requested.push([actor, q]);
     return hits(actor + '/' + requested.length);
   });
-  const run = (extra = {}, q = 'CERA') => search.fastSearch(q, { userId: 'alice', ...extra });
+  const run = (extra = {}, q = 'CERA') => search.fastSearch(q + ' ' + fixture, { userId: 'alice', ...extra });
   const calls = [run(), run(), run({ userId: 'bob' }), run({ domains: ['example.org'] }),
     run({ excludeDomains: ['otros.example.org'] }), run({ aggregateOnly: true }),
     run({ locale: 'es' }), run({ freshness: 'day' }), run({ maxResults: 1 }), run({}, 'cera')];
@@ -306,7 +320,7 @@ test('anonymous and explicitly injected searches execute separately; failures le
   let attempts = 0;
   const fail = async () => { attempts++; throw new Error('service unavailable'); };
   fakeProvider(t, fail);
-  const run = opts => search.fastSearch('test offline', opts);
+  const run = opts => search.fastSearch('test offline ' + fixture, opts);
   const opts = { userId: 'alice' };
   const custom = { ...opts, ladder: [{ id: 'offline', enabled: () => true, run: fail }] };
   const answers = await Promise.all([run(opts), run(opts), run({}), run({}), run(custom), run(custom)]);
