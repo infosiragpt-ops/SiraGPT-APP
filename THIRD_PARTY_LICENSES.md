@@ -1028,7 +1028,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `iconv-lite` | 0.4.24, 0.6.3, 0.7.3 | MIT | [link](https://github.com/ashtuchkin/iconv-lite) |
 | `icu-minify` | 4.12.0 | MIT | [link](https://github.com/amannn/next-intl) |
 | `ignore` | 7.0.5 | MIT | [link](https://github.com/kaelzhang/node-ignore) |
-| `image-size` | 1.2.1 | MIT | [link](https://github.com/image-size/image-size) |
+| `image-size` | 1.2.1, 2.4.0 | MIT | [link](https://codeberg.org/image-size/image-size) |
 | `immediate` | 3.0.6 | MIT | [link](https://github.com/calvinmetcalf/immediate) |
 | `immer` | 10.2.0, 11.1.4 | MIT | [link](https://github.com/immerjs/immer) |
 | `inline-style-parser` | 0.2.7 | MIT | [link](https://github.com/remarkablemark/inline-style-parser) |

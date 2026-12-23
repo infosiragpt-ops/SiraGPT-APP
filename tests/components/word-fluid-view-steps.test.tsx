@@ -34,7 +34,7 @@ const api = vi.hoisted(() => ({
   createChat: vi.fn(),
   editDocumentStream: vi.fn(),
   stopAIStream: vi.fn(async () => ({ message: "Stop signal sent." })),
-  getChatPendingStream: vi.fn(async () => ({ ok: true, pending: null, documentEdit: null, activeTasks: [], latestTask: null })),
+  getChatPendingStream: vi.fn(async (_chatId: string, _signal?: AbortSignal) => ({ ok: true, pending: null, documentEdit: null, activeTasks: [], latestTask: null })),
   getMediaArtifactBlob: vi.fn(async () => new Blob(["x"], { type: "image/jpeg" })),
 }))
 
@@ -183,6 +183,38 @@ function createEditorHarness(userId = "user-a", chatId = "chat-word-1") {
 }
 
 describe("useDocumentEditorChat · recovery, stop scope, lineage, and concurrency", () => {
+  it("cancels only the unfinished discovery read when a local edit takes over", async () => {
+    const late = Promise.withResolvers<Awaited<ReturnType<typeof api.getChatPendingStream>>>()
+    api.getChatPendingStream.mockReturnValueOnce(late.promise)
+    const view = createEditorHarness("user-a", "chat-word-1")
+    expect(view.result.current.isRecoveryChecking).toBe(true)
+    expect(api.getChatPendingStream).toHaveBeenCalledTimes(1)
+    const [chat, signal] = api.getChatPendingStream.mock.calls[0]
+    expect(chat).toBe("chat-word-1")
+    expect(signal?.aborted).toBe(false)
+
+    api.editDocumentStream.mockImplementationOnce(async (_payload, emit, live) => {
+      expect(signal?.aborted).toBe(true)
+      expect(live.aborted).toBe(false)
+      emit({ type: "start", streamId: "edit-1", userMessageId: "deu123", startedAt: Date.now(), budgetMs: 480_000 })
+      emit({ type: "done", ok: true, chatId: chat, content: "Copia lista.", assistantMessageId: "dea123", userMessageId: "deu123",
+        files: [{ type: "doc", filename: "Carta-copia.docx", format: "docx", url: "/api/agent/artifact/carta-copia" }] })
+    })
+    await act(async () => {
+      await view.result.current.start("Corrige el título", [{ id: "doc-1", name: "Carta.docx" }], "key-1")
+      late.resolve({ ok: true, pending: null, documentEdit: null, activeTasks: [], latestTask: null })
+    })
+    expect(view.result.current.isRecoveryChecking).toBe(false)
+    expect(view.result.current.currentChat?.messages).toMatchObject([
+      { id: "deu123", role: "USER" },
+      { id: "dea123", role: "ASSISTANT", content: "Copia lista." },
+    ])
+    expect(api.editDocumentStream).toHaveBeenCalledTimes(1)
+    expect(api.stopAIStream).not.toHaveBeenCalled()
+    expect(view.result.current.spies.onDocumentDelivered).toHaveBeenCalledTimes(1)
+    expect(view.result.current.spies.markIdle).toHaveBeenCalledTimes(1)
+  })
+
   it("recovers an active server documentEdit from /pending-stream, supports Stop with scope=document, and reconciles on completion", async () => {
     const startedAt = Date.now() - 8_000
     let pollCount = 0

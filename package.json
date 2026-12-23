@@ -340,6 +340,9 @@
     "npm-normalize-package-bin": "3.0.0",
     "follow-redirects": "^1.16.2",
     "cross-spawn": "^7.1.1",
-    "unzipper": "0.12.5"
+    "unzipper": "0.12.5",
+    "pptxgenjs": {
+      "image-size": "2.4.0"
+    }
   }
 }

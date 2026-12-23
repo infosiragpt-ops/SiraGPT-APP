@@ -242,10 +242,13 @@ const nextConfig = {
             priority: 16,
           },
           // The stream parser otherwise ships in dozens of app chunks.
+          // Download, clipboard and error handling are dependencies of the
+          // common controls, including both static and lazy route entries.
+          sharedUtilities: shared('ui-utilities', /[\\/]lib[\\/](?:utils|native[\\/]clipboard|documents[\\/](?:model|version-error))\.ts$/),
           sharedRuntime: shared('runtime-common', /[\\/](?:node_modules[\\/]eventsource-parser[\\/]|lib[\\/](?:agents-home-path|sse-client|client-logs|plans-catalog)\.ts$|components[\\/]auth-guard\.tsx$|hooks[\\/]use-mobile\.tsx$)/),
           sharedWorkspace: shared('workspace-common', /[\\/](?:lib[\\/](?:projects-service|github-service|attachment-url|rich-clipboard)\.ts|components[\\/]office-file-icon\.tsx|backend[\\/]src[\\/]config[\\/]document-batch-policy\.js)$/, 2),
           sharedDocumentTools: {
-            ...shared('document-tools', /[\\/]lib[\\/]documents[\\/](?:xml-package|epub-package|slide-(?:duplicate|item|insert|frame|picture|order)|word-(?:image-xml|picture|defaults)|workbook-(?:calculation|append)|json-fields|pdf-(?:layout|marks)|model|studio|presenter)\.ts$/, 2),
+            ...shared('document-tools', /[\\/]lib[\\/]documents[\\/](?:xml-package|epub-package|slide-(?:duplicate|item|insert|frame|picture|order)|word-(?:image-xml|picture|defaults)|workbook-(?:calculation|append)|json-fields|pdf-(?:layout|marks)|studio|presenter)\.ts$/, 2),
             chunks: 'async',
           },
           sharedGrammars: {

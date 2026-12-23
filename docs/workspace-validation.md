@@ -33,6 +33,20 @@ En la misma carpeta, `report.html` permite revisar el estado de cada grupo sin c
 
 El resumen final separa los grupos fallidos de los omitidos. Un cambio de fuentes invalida la ronda completa incluso cuando cada grupo terminó correctamente. Las pruebas de [planificación del ejecutor](../scripts/workspace-qa/check-suite.test.cjs) incluyen ambos casos. Antes de compilar se comprueba que los catálogos sean JSON válido y que las traducciones de referencia en español e inglés coincidan en claves y argumentos ICU. Evita ejecutar `types` al mismo tiempo que `build` sobre el mismo directorio. Next.js reemplaza los archivos de tipos mientras compila.
 
+## Recuperación de ediciones desde el chat
+
+Los ensayos distinguen el envío del editor de la consulta de estado. Usa los mismos módulos de Node y el navegador indicados en esta guía. Los archivos de prueba se crean a partir de texto ficticio.
+
+| Prueba | Qué mide | Qué sustituye |
+| --- | --- | --- |
+| [Word por HTTP](../tests/components/word-disconnect-recovery-http.test.tsx) | Un servidor Express local recibe el archivo y ejecuta la edición. Se corta la lectura del flujo en el cliente. Se comprueban los recibos, la copia descargada, el hash del original y los contadores del motor. | Sesión, persistencia de Prisma y validación de oficina. |
+| [Lecturas con límite de tiempo](../tests/lib/chat-recovery-deadlines.test.ts) | Se entregan cabeceras y una parte de un JSON. Al vencer la espera o cancelarla, la lectura termina sin iniciar otra operación. | Red y reloj. |
+| [Pestañas y cola](../e2e/chat-queue-tabs.spec.ts) | Chromium abre el compositor, mantiene los borradores y comprueba la cola de la cuenta y el chat en el almacenamiento del navegador. | Los manejadores de Playwright simulan las respuestas HTTP. |
+
+Para repetir los dos primeros grupos, ejecuta `node node_modules/vitest/vitest.mjs run --maxWorkers=1 tests/components/word-disconnect-recovery-http.test.tsx tests/components/word-fluid-view-steps.test.tsx tests/lib/chat-recovery-deadlines.test.ts`. Para el tercero, usa `node scripts/workspace-qa/check.cjs build` y después `node scripts/workspace-qa/check.cjs ui chat-queue-tabs.spec.ts`.
+
+El primer ensayo HTTP introduce además un segundo POST explícito mientras está ocupado el motor. Se esperan dos solicitudes HTTP en total, una del editor y otra del control, un rechazo 409 y una única ejecución. En el caso desconectado antes de llegar al servidor se esperan cero ejecuciones. El arranque de cada proceso Express tiene un límite independiente del tiempo que se concede a la edición.
+
 ## Saludos y coste de preparación
 
 Desde la raíz, con las dependencias locales disponibles, ejecuta `node scripts/workspace-qa/check.cjs backend tests/ai-generate-greetings-http.test.js tests/usage-service.test.js tests/usage-text-token-performance.test.js tests/ai-message-token-accounting.test.js`.

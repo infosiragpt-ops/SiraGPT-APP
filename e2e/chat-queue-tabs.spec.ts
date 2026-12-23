@@ -756,7 +756,10 @@ test("three failed discovery reads visibly pause a live Word queue and preserve 
     // Use a real, newly parked edit. Importing an old lease or a legacy
     // Word row would pause it on hydration, hiding the live failure.
     await queueBehind(page, state.calls, edit)
-    await expect.poll(() => reads).toBe(1)
+    // A first GET can hit its own deadline while the page is busy. Count
+    // that failure in the same three-attempt budget verified below.
+    await expect.poll(() => reads).toBeGreaterThanOrEqual(1)
+    expect(reads).toBeLessThanOrEqual(3)
     const input = page.locator('[data-testid="chat-composer-surface"]:visible textarea').last()
     await input.fill(later)
     await input.press("Enter")

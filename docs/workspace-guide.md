@@ -46,6 +46,8 @@ La cola y el chat admiten hasta 100.000 unidades de texto UTF-16 por mensaje. Al
 
 Las copias de la cola no están cifradas por la aplicación. Se guardan en el navegador por cuenta e incluyen el texto, las opciones y los datos de los adjuntos ya subidos. No se comparten entre dispositivos. Si falta espacio o el navegador no puede coordinar las pestañas, mantén abierta la actual y guarda tu texto antes de salir. Las entradas recuperadas sin coordinación requieren revisión.
 
+Si Sira no puede confirmar el estado de una edición tras varios intentos, la cola de esa conversación muestra **En pausa**. Vuelve al chat para comprobar si ya hay una entrega. Si aparece **Revisar pendiente**, puedes recuperar el pedido y los adjuntos disponibles en el borrador antes de decidir si lo envías de nuevo.
+
 ### Si se pierde la conexión o cambias de cuenta
 
 Si aparece **No se pudo cargar el historial**, elige **Volver a cargar chats** en la barra lateral o en la búsqueda sin texto. Puedes seguir escribiendo mientras se consulta la lista. La acción conserva tu borrador y no envía mensajes.

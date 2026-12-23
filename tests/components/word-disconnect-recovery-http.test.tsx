@@ -2,7 +2,7 @@ import * as React from "react"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import path from "node:path"
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { clearDocumentEditDurations } from "@/lib/document-editor-timing"
 
@@ -46,7 +46,7 @@ function startHarness(): Promise<{ proc: ChildProcessWithoutNullStreams; info: H
     const timeout = setTimeout(() => {
       proc.kill("SIGTERM")
       reject(new Error(`Harness start timeout. stderr: ${stderr.slice(0, 400)}`))
-    }, 20_000)
+    }, 45_000)
 
     proc.stderr.on("data", (chunk) => { stderr += chunk.toString() })
     proc.stdout.on("data", (chunk) => {
@@ -90,6 +90,17 @@ async function loadClientModules(origin: string, token: string) {
 }
 
 describe("UI automatic disconnect recovery against real isolated HTTP server", () => {
+  // Start a clean Express process before timing the edit. Loading its
+  // dependency graph under concurrent CI load can otherwise consume the
+  // entire 30 s operation budget before the first HTTP request.
+  let harness: Awaited<ReturnType<typeof startHarness>>
+  beforeEach(async () => {
+    harness = await startHarness()
+    const { proc } = harness
+    // A timed-out test can exit before its own finally block.
+    return () => stopHarness(proc)
+  }, 50_000)
+
   const realFetch = globalThis.fetch.bind(globalThis)
   const originalNextPublicApiUrl = process.env.NEXT_PUBLIC_API_URL
 
@@ -125,7 +136,7 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
   })
 
   it("mid-stream disconnect triggers automatic receipt recovery with 1 POST, 1 engine run, zero idle gap, and blocks double-launch", async () => {
-    const { proc, info } = await startHarness()
+    const { proc, info } = harness
     try {
       const { apiClient, useDocumentEditorChat } = await loadClientModules(info.origin, info.token)
       const receipts = observeReceipts(info, "idem-cut-1")
@@ -204,6 +215,10 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
         })
         return { ...editor, currentChat }
       })
+
+      // Finish the passive GET before exercising this case. A new foreground
+      // edit can cancel that GET before it ever reaches the HTTP listener.
+      await waitFor(() => expect(view.result.current.isRecoveryChecking).toBe(false), { timeout: 5000 })
 
       // Launch the single Word edit; client socket will drop right after `start`.
       let running!: Promise<boolean>
@@ -325,7 +340,7 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
   }, 30_000)
 
   it("true drop-vs-completion race: server finishes BEFORE first receipt GET (returns terminal 200), UI still reconciles automatically with 1 POST and 1 execution", async () => {
-    const { proc, info } = await startHarness()
+    const { proc, info } = harness
     try {
       const { apiClient, useDocumentEditorChat } = await loadClientModules(info.origin, info.token)
       const receipts = observeReceipts(info, "idem-race-1")
@@ -397,6 +412,10 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
         return { ...editor, currentChat }
       })
 
+      // Finish the passive GET before exercising this case. A new foreground
+      // edit can cancel that GET before it ever reaches the HTTP listener.
+      await waitFor(() => expect(view.result.current.isRecoveryChecking).toBe(false), { timeout: 5000 })
+
       await act(async () => {
         await view.result.current.start(
           "Cambia solo la primera aparición de «alta» por «media».",
@@ -427,7 +446,7 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
   }, 30_000)
 
   it("pre-start transport drop + transient receipt error still recovers automatically with 1 POST, 1 execution, zero idle gap, and blocks double-launch", async () => {
-    const { proc, info } = await startHarness()
+    const { proc, info } = harness
     try {
       const { apiClient, useDocumentEditorChat } = await loadClientModules(info.origin, info.token)
       const receipts = observeReceipts(info, "idem-prestart-1")
@@ -480,6 +499,10 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
         })
         return { ...editor, currentChat }
       })
+
+      // Finish the passive GET before exercising this case. A new foreground
+      // edit can cancel that GET before it ever reaches the HTTP listener.
+      await waitFor(() => expect(view.result.current.isRecoveryChecking).toBe(false), { timeout: 5000 })
 
       let running!: Promise<boolean>
       act(() => {
@@ -548,7 +571,7 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
   }, 30_000)
 
   it("negative control: offline pre-start failure that never reached server confirms absence read-only, surfaces error, preserves original, and sends 0 retries", async () => {
-    const { proc, info } = await startHarness()
+    const { proc, info } = harness
     try {
       const { apiClient, useDocumentEditorChat } = await loadClientModules(info.origin, info.token)
       const receipts = observeReceipts(info, "idem-offline-1")
@@ -580,6 +603,10 @@ describe("UI automatic disconnect recovery against real isolated HTTP server", (
         })
         return { ...editor, currentChat }
       })
+
+      // Finish the passive GET before exercising this case. A new foreground
+      // edit can cancel that GET before it ever reaches the HTTP listener.
+      await waitFor(() => expect(view.result.current.isRecoveryChecking).toBe(false), { timeout: 5000 })
 
       await act(async () => {
         await view.result.current.start(
