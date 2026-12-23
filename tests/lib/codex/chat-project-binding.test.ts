@@ -34,6 +34,17 @@ describe("codex chat↔project binding client", () => {
     expect(calls.some((url) => url.includes("/projects/by-chat/chat-1"))).toBe(true)
   })
 
+  it.each([
+    { chatId: "other", project: { id: "p" } },
+    { chatId: "chat", project: { chatId: "other", id: "p" } },
+    { chatId: "chat", project: { chatId: "chat", id: "../p" } },
+    { project: { chatId: "chat", id: "p" } },
+  ])("rejects cross-chat or incomplete project bindings on lookup and creation %j", async payload => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(payload)))
+    await expect(projectsCodexApi.getProjectByChat("chat")).rejects.toThrow(/comprobar el proyecto/)
+    await expect(projectsCodexApi.ensureProjectForChat("chat")).rejects.toThrow(/comprobar el proyecto/)
+  })
+
   it("getProjectByChat propaga el 404 como project_not_found", async () => {
     vi.stubGlobal(
       "fetch",

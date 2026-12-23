@@ -27,8 +27,9 @@ class PlanValidationError extends Error {
   }
 }
 
-function resolveMaxNodes(env = process.env) {
-  const raw = Math.floor(Number(env.SIRAGPT_ORCHESTRATOR_MAX_NODES));
+function resolveMaxNodes(env = process.env, requested = null) {
+  const raw = Number.isSafeInteger(requested) && requested > 0
+    ? requested : Math.floor(Number(env.SIRAGPT_ORCHESTRATOR_MAX_NODES));
   if (Number.isFinite(raw) && raw >= 1) return Math.min(12, raw);
   return MAX_NODES_DEFAULT;
 }
@@ -145,18 +146,26 @@ function validatePlan(raw, { maxNodes = resolveMaxNodes(), completedIds = [] } =
 
 /**
  * Generator-critic (F4 scope: ONE verifier pass, no best-of-n): when the
- * plan produces a high-stakes deliverable (document/code) and declares no
- * verifier, append one verifier node depending on every high-stakes sink.
+ * plan produces a high-stakes deliverable, cover each producer. A verifier
+ * that is itself a prerequisite cannot depend on its successors.
  */
-function ensureVerifier(plan, { completedIds = [] } = {}) {
+function ensureVerifier(plan, { completedIds = [], pendingReview = [] } = {}) {
   const nodes = plan.nodes;
-  if (nodes.some((n) => n.role === 'verifier')) return plan;
   const highStakes = nodes.filter((n) => HIGH_STAKES_ROLES.has(n.role));
-  if (!highStakes.length) return plan;
+  // Replanning can remove a pending reviewer but cannot erase a file
+  // already produced. External dependencies remain on the blackboard.
+  const previous = pendingReview.filter(id => completedIds.includes(id));
+  if (!highStakes.length && !previous.length) return plan;
   const dependedOn = new Set();
   for (const node of nodes) for (const dep of node.dependsOn) dependedOn.add(dep);
-  const sinks = highStakes.filter((n) => !dependedOn.has(n.id));
-  const targets = (sinks.length ? sinks : highStakes).map((n) => n.id);
+  const targets = [...new Set([...previous, ...highStakes.map(n => n.id)])];
+  const reviewers = nodes.filter(n => n.role === 'verifier');
+  if (reviewers.length) {
+    const last = reviewers.findLast(n => !dependedOn.has(n.id));
+    if (!last) return plan; // Intermediate review only. Do not start another paid turn.
+    const dependsOn = [...new Set([...last.dependsOn, ...targets])];
+    return { ...plan, nodes: nodes.map(n => n === last ? { ...n, dependsOn } : n) };
+  }
   let id = 'verificacion';
   const used = new Set([...nodes.map((n) => n.id), ...completedIds.map(String)]);
   while (used.has(id)) id = `${id}_`;
@@ -174,15 +183,18 @@ function ensureVerifier(plan, { completedIds = [] } = {}) {
   };
 }
 
-function buildPlannerSystemPrompt({ maxNodes }) {
+function buildPlannerSystemPrompt({ maxNodes, webAvailable = false }) {
+  const research = webAvailable
+    ? 'For current information use web_search and web_fetch. Read sources before citing them and retain their URLs. Report unavailable sources. Never send private file contents or memory to search.'
+    : 'Public search and web reading are unavailable in this run. Report the limitation if the user requests live information. Never present remembered facts as checked sources.';
   return `You are the DIRECTOR of SiraGPT's agent orchestra. Decompose the user's multi-step goal into the SMALLEST useful DAG of subtasks (prefer 2-3 nodes, hard max ${maxNodes}).
 
-Available specialist roles (each runs a full sandboxed agent with code-execution tools):
-- researcher: synthesises findings from the PROVIDED FILES and its own knowledge. It has NO web access.
+Available specialist roles (each has its own sandbox and permissions):
+- researcher: starts with provided files. ${research}
 - data_analyst: computes real numbers from data files with Python.
 - coder: writes AND runs code.
 - document_editor: produces/edits the final document deliverable (pptx/docx/xlsx/md).
-- verifier: inspects deliverables against the goal (critic pass). Add ONE verifier after the final document/code node.
+- verifier: inspects existing deliverables with constrained read and preview tools. Add ONE verifier depending on all final document/code nodes. It cannot run code or change a deliverable.
 
 Respond with ONLY a JSON object, no prose, no markdown fences:
 {"nodes":[{"id":"n1","role":"researcher","goal":"…","dependsOn":[],"budget":{"maxIterations":6,"maxTokens":16000}}, …]}
@@ -216,6 +228,7 @@ function buildReplanUserPrompt({ instruction, completed, remaining, steering }) 
 async function defaultPlanner(context) {
   const {
     phase = 'initial',
+    webAvailable = false,
     instruction,
     conversationContext = null,
     fileNames = [],
@@ -234,7 +247,7 @@ async function defaultPlanner(context) {
   const response = await client.chat.completions.create({
     model,
     messages: [
-      { role: 'system', content: buildPlannerSystemPrompt({ maxNodes }) },
+      { role: 'system', content: buildPlannerSystemPrompt({ maxNodes, webAvailable }) },
       ...[require('../conversation-context').conversationContextMessage(conversationContext)].filter(Boolean),
       { role: 'user', content: user },
     ],

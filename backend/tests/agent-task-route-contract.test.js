@@ -748,3 +748,17 @@ test('chat-task-scope: prisma validates chat ownership', async () => {
   assert.equal(denied.ok, false);
   assert.equal(denied.status, 404);
 });
+
+test('a scoped agent requires the current nondeleted chat, even when storage is unavailable', async () => {
+  const input = { body: { chatId: 'owned' }, userId: 'user-1' };
+  const check = chatTaskScope.assertChatScopeForAgentTask;
+  assert.equal((await check(input)).status, 503);
+  assert.equal((await check({ ...input, userId: undefined })).status, 401);
+  const queries = [];
+  const ok = await check({ ...input, prisma: { chat: { findFirst: async query => {
+    queries.push(query);
+    return { id: 'owned' };
+  } } } });
+  assert.ok(ok.ok);
+  assert.deepEqual(queries[0].where, { id: 'owned', userId: 'user-1', deletedAt: null });
+});

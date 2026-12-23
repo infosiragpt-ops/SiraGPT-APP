@@ -124,6 +124,107 @@ test('writeTaskSnapshot: rejects missing userId', () => {
   assert.throws(() => taskStore.writeTaskSnapshot({ taskId: 't' }), /userId/);
 });
 
+test('compact snapshots and index handle short UTF-8 writes before fsync and atomic replacement', t => {
+  const dir = freshDir();
+  const { writeSync, fsyncSync, renameSync } = fs;
+  const order = [];
+  let split = 0;
+  t.mock.method(fs, 'writeSync', (fd, bytes, offset, length) => {
+    assert.ok(Buffer.isBuffer(bytes));
+    // Force the first write to end inside a four-byte character in each file.
+    const boundary = bytes.indexOf('🌎') + 1;
+    if (!offset && boundary > 0) {
+      split++;
+      return writeSync(fd, bytes, 0, boundary);
+    }
+    return writeSync(fd, bytes, offset, Math.min(73, length));
+  });
+  t.mock.method(fs, 'fsyncSync', fd => { order.push('sync'); return fsyncSync(fd); });
+  t.mock.method(fs, 'renameSync', (from, to) => { order.push(path.basename(to)); return renameSync(from, to); });
+  const saved = taskStore.writeTaskSnapshot({
+    taskId: 'utf8', userId: 'user-🌎', displayGoal: 'Guía de investigación en español, 東京.',
+    runnerCheckpoint: { stepsCompleted: 1, messages: [{ content: 'Una línea\ny otra.' }] },
+  });
+  assert.equal(split, 2);
+  assert.deepEqual(order, ['sync', 'utf8.json', 'sync', taskStore.INDEX_FILE]);
+  const snapshot = fs.readFileSync(taskStore.snapshotPathFor(saved.taskId), 'utf8');
+  const index = fs.readFileSync(taskStore.indexPath(), 'utf8');
+  assert.equal(snapshot, JSON.stringify(saved));
+  assert.equal(index, JSON.stringify(taskStore.readIndex()));
+  assert.equal(JSON.parse(index).utf8.userId, saved.userId);
+  assert.deepEqual(fs.readdirSync(dir).sort(), [taskStore.INDEX_FILE, 'utf8.json'].sort());
+});
+
+test('a legacy indented snapshot changed by another writer invalidates a stale retry and keeps its checkpoint', () => {
+  freshDir();
+  const prior = taskStore.writeTaskSnapshot({ taskId: 'legacy', userId: 'user', displayGoal: 'Original' });
+  const checkpoint = { stepsCompleted: 1, messages: [{ content: 'Confirmación' }] };
+  const external = { ...prior, displayGoal: 'Actualizado', runnerCheckpoint: checkpoint };
+  const file = taskStore.snapshotPathFor(prior.taskId);
+  fs.writeFileSync(file, JSON.stringify(external, null, 2));
+  const index = { ...taskStore.readIndex(), other: { userId: 'peer', status: 'running' } };
+  fs.writeFileSync(taskStore.indexPath(), JSON.stringify(index, null, 2));
+  assert.equal(taskStore.updateTaskSnapshot('legacy', 'user', { retryPending: true }, { ifCurrent: prior }), null);
+  assert.deepEqual(taskStore.getTaskSnapshotForUser('legacy', 'user'), external);
+  assert.equal(taskStore.getTaskSnapshotForUser('legacy', 'peer'), null);
+  const next = taskStore.appendTaskEvent(prior, { type: 'checkpoint', label: 'Guardado' });
+  assert.deepEqual(next.runnerCheckpoint, checkpoint);
+  assert.equal(next.displayGoal, external.displayGoal);
+  assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(next));
+  assert.deepEqual(taskStore.readIndex().other, index.other);
+});
+
+for (const failure of ['full disk', 'zero bytes', 'fsync', 'rename']) {
+  test('an interrupted snapshot keeps its predecessor and removes only the temporary file: ' + failure, t => {
+    const dir = freshDir();
+    const task = { taskId: 'kept', userId: 'owner', displayGoal: 'Anterior' };
+    taskStore.writeTaskSnapshot(task);
+    const before = () => fs.readdirSync(dir).sort().map(file => [file, fs.readFileSync(path.join(dir, file), 'utf8')]);
+    const originals = before();
+    const { writeSync } = fs;
+    const error = Object.assign(new Error('fixture'), { code: failure === 'full disk' ? 'ENOSPC' : 'EIO' });
+    if (failure === 'fsync' || failure === 'rename') {
+      t.mock.method(fs, failure + 'Sync', () => { throw error; });
+    } else {
+      t.mock.method(fs, 'writeSync', (fd, bytes, offset) => {
+        if (!offset) return writeSync(fd, bytes, 0, 9);
+        if (failure === 'zero bytes') return 0;
+        throw error;
+      });
+    }
+    assert.throws(() => taskStore.writeTaskSnapshot({ ...task, displayGoal: 'No confirmar' }), { code: error.code });
+    assert.deepEqual(before(), originals);
+  });
+}
+
+test('a failed index replacement keeps the prior index intact and the committed snapshot can rebuild it', t => {
+  const dir = freshDir();
+  const prior = taskStore.writeTaskSnapshot({ taskId: 'repair', userId: 'user', status: 'running' });
+  const bytesBefore = fs.readFileSync(taskStore.indexPath());
+  const { writeSync } = fs;
+  let writes = 0;
+  const short = t.mock.method(fs, 'writeSync', (fd, bytes, offset, length) => {
+    if (++writes === 1) return writeSync(fd, bytes, offset, length);
+    if (!offset) return writeSync(fd, bytes, 0, 4);
+    throw Object.assign(new Error('fixture'), { code: 'EIO' });
+  });
+  const warning = t.mock.method(console, 'warn', () => {});
+  taskStore.writeTaskSnapshot({ ...prior, status: 'completed' });
+  short.mock.restore();
+  assert.equal(warning.mock.callCount(), 1);
+  // The compact file stays byte-for-byte intact. The read view overlays
+  // the committed snapshot while the journal awaits a successful fold.
+  assert.deepEqual(fs.readFileSync(taskStore.indexPath()), bytesBefore);
+  assert.equal(taskStore.readTaskSnapshot('repair').status, 'completed');
+  assert.equal(taskStore.readIndex().repair.status, 'completed');
+  assert.equal(fs.readdirSync(dir).length, 3);
+  assert.equal(fs.readdirSync(taskStore.indexPath() + '.writing').length, 1);
+  assert.deepEqual(fs.readFileSync(taskStore.indexPath()), bytesBefore);
+  assert.equal(taskStore.rebuildIndex().repair.status, 'completed');
+  assert.equal(JSON.parse(fs.readFileSync(taskStore.indexPath(), 'utf8')).repair.status, 'completed');
+  assert.equal(fs.readdirSync(dir).length, 2);
+});
+
 // ─── appendTaskEvent ──────────────────────────────────────────────────────
 
 test('appendTaskEvent: returns null when snapshot identifiers are missing', () => {

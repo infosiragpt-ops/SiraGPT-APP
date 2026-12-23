@@ -71,12 +71,17 @@ describe("resolveRateLimitConfig", () => {
 });
 
 describe('document generation admission controls', () => {
-  test('/api/doc and /api/doc-agent use the expensive tier without also consuming the general tier', () => {
+  test('/api/doc and /api/doc-agent use the expensive tier without also consuming the general tier', async () => {
     const indexSource = fs.readFileSync(require.resolve('../index.js'), 'utf8');
     assert.match(indexSource, /app\.use\('\/api\/doc', expensiveLimiter\)/);
     assert.match(indexSource, /app\.use\('\/api\/doc-agent', expensiveLimiter\)/);
-    assert.match(indexSource, /apiLimiterSpecificPrefixes\s*=\s*\[[\s\S]*'\/api\/doc\/'/);
-    assert.match(indexSource, /apiLimiterSpecificPrefixes\s*=\s*\[[\s\S]*'\/api\/doc-agent'/);
+    const { createApp } = require('./helpers/limiter-app');
+    const client = createApp({ api: 1, expensive: 2 });
+    assert.equal((await client.post('/api/doc/generate')).headers['ratelimit-remaining'], '1');
+    assert.equal((await client.post('/api/doc-agent/run')).headers['ratelimit-remaining'], '0');
+    assert.equal((await client.post('/api/doc/generate')).status, 429);
+    assert.equal((await client.get('/api/chats')).status, 200);
+    assert.equal((await client.get('/api/chats')).status, 429);
   });
 
   test('/api/doc/generate replays completed operations before charging plan quota', () => {

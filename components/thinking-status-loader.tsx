@@ -109,9 +109,19 @@ export function useThrottledAnnouncement(text: string, enabled: boolean, key = "
   React.useEffect(() => {
     if (!enabled || !key || key === lastKey.current) return
     lastKey.current = key
-    if (Date.now() - lastAt.current < ANNOUNCE_MIN_GAP_MS) return
-    lastAt.current = Date.now()
-    setAnnounced(latest.current)
+    const announce = () => {
+      lastAt.current = Date.now()
+      setAnnounced(latest.current)
+    }
+    const remaining = ANNOUNCE_MIN_GAP_MS - (Date.now() - lastAt.current)
+    if (remaining <= 0) {
+      announce()
+      return
+    }
+    // A burst can start and finish well before the next elapsed-time
+    // announcement. Coalesce to the latest real stage at the end of the gap.
+    const timer = window.setTimeout(announce, remaining)
+    return () => window.clearTimeout(timer)
   }, [enabled, key])
   return enabled ? announced : text
 }

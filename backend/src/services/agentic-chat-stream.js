@@ -35,7 +35,12 @@
    */
 
   const reactAgent = require('./react-agent');
+  const { unconfirmedMessage } = require('./agents/unconfirmed-action');
+  const { privateLabel } = require('./agent-harness/interactive-controls');
   const agentTools = require('./agents/agent-tools');
+  const browserPolicy = require('./computer/browser-policy');
+  const { declinesWebSearch, currentPageFind } = require('./computer/web-search-directive');
+  const { runnerMemoryOptions, withoutMemoryTools, guardMemoryTools } = require('./memory/automatic');
   const conversationUnderstanding = require('./conversation-understanding');
   const { cloneProjectTool } = require('./agents/clone-project-tool');
   const { hostBashTool } = require('./agents/host-bash-tool');
@@ -313,7 +318,7 @@ function applyCustomGptCapabilityGates(tools, capabilities) {
 
   const blocked = new Set();
   if (capabilities.webBrowsing === false) {
-    ['web_search', 'web_fetch', 'read_url', 'web_extract', 'deep_search', 'x_search'].forEach((name) => blocked.add(name));
+    browserPolicy.WEB_TOOLS.forEach(name => blocked.add(name));
   }
   if (capabilities.imageGeneration === false) {
     ['generate_image', 'generate_video', 'generate_speech', 'generate_music'].forEach((name) => blocked.add(name));
@@ -463,16 +468,7 @@ function liveResultDetail(obs) {
   return '';
 }
 
-// A failed tool, by category — the full cause stays in the step reasoning.
-function liveErrorCategory(text) {
-  const t = String(text || '');
-  if (/time ?out|timed out|tiempo agotado|ETIMEDOUT/i.test(t)) return 'tiempo agotado';
-  if (/\b(401|403)\b|unauthori[sz]ed|forbidden|permission|permiso|denied|denegad/i.test(t)) return 'sin permiso';
-  if (/\b404\b|not found|no encontr/i.test(t)) return 'no encontrado';
-  if (/ECONN|ENOTFOUND|network|fetch failed|socket hang up|conexi[oó]n/i.test(t)) return 'conexión fallida';
-  if (/budget|l[ií]mite|limit|exhausted|agotad/i.test(t)) return 'límite alcanzado';
-  return 'falló la ejecución';
-}
+const { liveErrorCategory } = require('./agent-harness/tool-error-label');
 
 function guardCategoryEs(category) {
   switch (String(category || '')) {
@@ -572,6 +568,21 @@ function isValidatedSourcePreservingResult(item) {
   return Boolean(item?.artifact?.id && sourcePreservingResultValidation(item)?.passed === true);
 }
 
+// An edit can still link its upload when the optional version index is down.
+// Project only the public fields of a matching version into the chat history.
+function documentHistoryFields(artifact, fileIds) {
+  const { sourceFileId, documentVersion, validation } = artifact;
+  const recordedSource = validation?.documentEdit?.sourceFileId;
+  const isId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(value);
+  if (validation?.passed !== true || !isId(sourceFileId) || !fileIds.includes(sourceFileId) ||
+      (recordedSource != null && recordedSource !== sourceFileId)) return {};
+  if (documentVersion == null) return { sourceFileId };
+  const { id, version } = documentVersion;
+  if (documentVersion.sourceFileId !== sourceFileId || !isId(id) ||
+      !Number.isSafeInteger(version) || version < 1) return {};
+  return { sourceFileId, documentVersion: { id, version, sourceFileId } };
+}
+
 function isSourcePreservingValidationError(err) {
   return Boolean(
     err?.validationOnlyFailure
@@ -580,29 +591,7 @@ function isSourcePreservingValidationError(err) {
   );
 }
 
-// Turn the model's per-step "thought" into a clean, user-facing reasoning
-// line for the chat timeline (Claude-style transparency). Strips code fences,
-// tool-state/JSON blobs and tool-call syntax, collapses whitespace, and caps
-// the length so the narration stays a tidy 1-2 sentences.
-const REASONING_MAX_CHARS = Number(process.env.AGENTIC_REASONING_MAX_CHARS) || 280;
-function sanitizeReasoning(raw) {
-  let s = String(raw == null ? '' : raw);
-  if (!s.trim()) return '';
-  s = s.replace(/```[\s\S]*?```/g, ' ');           // drop fenced blocks
-  s = s.replace(/\{[\s\S]*\}/g, ' ');               // drop JSON-ish blobs
-  s = s.replace(/<\/?[^>]+>/g, ' ');                // drop stray tags
-  s = s.replace(/\s+/g, ' ').trim();
-  if (!s) return '';
-  // Skip lines that are still just an identifier / tool name.
-  if (/^[a-z][a-z0-9]*(?:[_-][a-z0-9]+)+$/i.test(s)) return '';
-  if (s.length > REASONING_MAX_CHARS) s = `${s.slice(0, REASONING_MAX_CHARS - 1).trim()}…`;
-  return s;
-}
-
-// Normalise a failed tool observation's error into a short, single-line,
-// user-facing message. A tool failure (web_fetch timeout, python_exec raise,
-// bad args, permission denied…) should tell the user WHY it failed instead of
-// rendering a bare red badge with no detail — Claude-style transparency.
+// Extract an internal error for classification before choosing a public label.
 // Handles string | Error | { error|message|detail|reason } observation shapes.
 function extractObservationError(obs) {
   if (!obs || typeof obs !== 'object') return '';
@@ -678,7 +667,17 @@ function buildThreadWorkContext(history, userQuery, { includeTranscript = true }
   return lines.join('\n');
 }
 
+function privateToolError(obs) {
+  const code = String(obs?.error || '');
+  if (code === 'composer_read_only') return 'Solo lectura';
+  if (code.startsWith('permission_denied')) return 'Permiso denegado';
+  if (code === 'approval_unavailable') return 'Aprobación no disponible';
+  return 'No se completó la operación privada';
+}
+
 function stageLabelFor(toolName, args) {
+  const label = privateLabel(toolName);
+  if (label) return label;
   const fn = STAGE_LABELS[toolName];
   if (fn) return fn(args) || toolName;
   return `Ejecutando ${toolName}`;
@@ -778,6 +777,8 @@ const HANDLED_AGENTIC_STOP_REASONS = new Set([
   'finalized',
   'media_delivery_handoff',
   'plain_text_finalize',
+  'tool_outcome_unknown',
+  'queue_outcome_unknown',
   'finalized_last_step_guard_override',
   'source_preserving_document_edit',
   'source_preserving_document_validation_failed',
@@ -789,6 +790,7 @@ const HANDLED_AGENTIC_STOP_REASONS = new Set([
   // answer — never fall through to the plain stream or the generic pipeline.
   'agent_runner_failed',
   'generated_artifact_read_failed',
+  'coding_interrupted',
   // A direct byte comparison has already produced the final, verified result
   // (or an honest read error). The HTTP route must not ask a model to replace it.
   'generated_artifact_compare_verified',
@@ -916,6 +918,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       || isDocumentEditRequest(text)
       || customGptPolicy.requiresSkill;
   }
+  if (browserPolicy.interactiveBrowserRequest(text) && !browserPolicy.webBlocked(customGptCapabilities)) return true;
   if (isGithubRepoWorkRequest(text)) return true;
   if (AGENTIC_PROMPT_HINT.test(text)) return true;
   // Typo-tolerant media detection (canonicalised text): «cre aun aimgen de
@@ -1064,10 +1067,8 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
   }
 
   function serializeSentinel(state) {
-    // The renderer round-trips this through JSON.parse, so we deliberately
-    // cap the payload — long observation strings would otherwise inflate
-    // the persisted message body without helping the UI.
-    return SENTINEL_FENCE_OPEN + JSON.stringify(state) + SENTINEL_FENCE_CLOSE;
+    const { chatProgressMeta } = require('./agents/task-presentation');
+    return SENTINEL_FENCE_OPEN + JSON.stringify({ ...state, meta: chatProgressMeta(state.meta) }) + SENTINEL_FENCE_CLOSE;
   }
 
   function buildPersistedContent(state, finalAnswer) {
@@ -1128,6 +1129,18 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
    * the normal completion/failure paths inside remain the source of truth.
    */
   async function runAgenticChat(opts) {
+    // A directly invoked agent and the HTTP route must agree, including
+    // the document preloop. Do not persist a refusal on a reused context.
+    if (opts?.toolContext?.disableWebSearch === true || browserPolicy.webBlocked(opts?.customGptCapabilities) ||
+        declinesWebSearch(opts?.userQuery)) {
+      opts = { ...opts, webSearchIntent: null, webGrounding: null, preparedWebSources: null,
+        toolContext: { ...opts?.toolContext, disableWebSearch: true } };
+    } else if (opts?.pageFind ?? (currentPageFind(opts?.userQuery) !== null)) {
+      // Finding literal text on the selected page may use already permitted
+      // live controls. A public search is not a substitute for a missing tab.
+      opts = { ...opts, pageFind: true, webSearchIntent: null, webGrounding: null,
+        preparedWebSources: null, collectSearchSources: false, dedicatedSearch: false };
+    }
     const toolContext = (opts && opts.toolContext) || null;
     let outcome = 'completed';
     try {
@@ -1143,7 +1156,10 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         try { clearInterval(toolContext.__coworkHeartbeat); } catch (_) { /* noop */ }
         toolContext.__coworkHeartbeat = null;
       }
-      if (outcome === 'completed') await closeDanglingCoworkRun(toolContext, 'completed', null);
+      if (outcome === 'completed') {
+        const stopped = require('./ai/turn-stop').explicitStopSignal(opts?.signal)?.aborted;
+        await closeDanglingCoworkRun(toolContext, stopped ? 'cancelled' : 'completed', null);
+      }
     }
   }
 
@@ -1272,6 +1288,11 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       emit: payload => writeSse(res, payload),
     });
     const codingWorkspace = Boolean(toolContext.codingWorkspace?.projectId);
+    const blockPublicSearch = opts.pageFind === true || toolContext.disableWebSearch === true;
+    const composerPermission = require('./composer-permission').resolveComposerPermission(toolContext);
+    // The deterministic fast paths do not have an approval stream. Under
+    // restrictions, let the reviewed tool loop handle changes instead.
+    const directChanges = !['read', 'protected'].includes(composerPermission);
     const softwareBuildTurn = !codingWorkspace && isSoftwareBuildRequest(userQuery) && !isExplicitDocumentRequest(userQuery);
     const githubPrTurn = !codingWorkspace && isGithubPrRequest(userQuery);
     const githubLocalPreviewTurn = !codingWorkspace && isGithubLocalPreviewRequest(userQuery);
@@ -1431,7 +1452,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         );
       }
     }
-    if (githubLocalPreviewTurn && toolContext.userId) {
+    if (directChanges && githubLocalPreviewTurn && toolContext.userId) {
       try {
         const previewTools = require('./agents/project-preview-tools');
         const svc = (toolContext.projectTools && toolContext.projectTools.previewService)
@@ -1481,7 +1502,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           return finishSourcePreservingPreloop('project_preview_error', answer, []);
         } catch (_) { /* continue the LLM loop */ }
       }
-    } else if (githubPrTurn && toolContext.userId) {
+    } else if (directChanges && githubPrTurn && toolContext.userId) {
       try {
         const { classifyGenerateError } = require('./ai/generate-sse-close');
         const mvp = require('./construir-mvp');
@@ -1554,7 +1575,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       && require('./docx-engine/cover-request').isSingleWordCoverEdit(userQuery, toolContext.fileMetadata)
       && String(toolContext.fileMetadata[0].id) === preloopFileIds[0];
     if (directWordCover && (customGptCapabilities?.documents === false
-        || ['read', 'protected'].includes(toolContext.permission || toolContext.toolPermission || toolContext.composerPermission))) {
+        || !directChanges)) {
       const answer = 'Los permisos actuales no permiten editar documentos. Revisa los permisos de edición.';
       await writeSse(res, { replace: true, content: answer });
       return finishSourcePreservingPreloop('source_preserving_document_edit_failed', answer);
@@ -1568,6 +1589,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     // agentRunnerFailure and returns null.
     const invokeAgentRunner = async () => {
       agentRunnerClaimedTurn = true;
+      let ran;
       try {
         const { executeAgentRunnerTurn } = require('./agent-runner');
         try {
@@ -1579,8 +1601,10 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         const runnerStartStage = { type: 'stage', label: 'Agente trabajando', tool: 'agent_runner' };
         if (agentRunnerTrace) agentRunnerTrace.push(runnerStartStage);
         await writeSse(res, runnerStartStage);
-        const ran = await executeAgentRunnerTurn({
+        ran = await executeAgentRunnerTurn({
           prisma: toolContext.prisma,
+          ...runnerMemoryOptions(toolContext.disableMemory !== true, toolContext.mayUseMemory),
+          disableWebSearch: blockPublicSearch,
           userId: toolContext.userId,
           chatId: toolContext.chatId || null,
           fileIds: preloopFileIds,
@@ -1606,30 +1630,29 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
             })()).catch(() => {});
           },
         });
-        if (ran && ran.ok && Array.isArray(ran.artifacts) && ran.artifacts.length) {
-          await writeSse(res, { replace: true, content: ran.summary });
-          logDocRouting('agent_runner');
-          return finishSourcePreservingPreloop('agent_runner', ran.summary, ran.artifacts);
-        }
-        if (ran?.stoppedReason === 'requested_artifact_missing') {
-          // The runner may have produced a useful Excel while failing to make
-          // the requested SAV. Keep that card, but never claim the pair is done.
-          await writeSse(res, { replace: true, content: ran.summary });
-          logDocRouting('agent_runner_failed', 'requested_artifact_missing');
-          return finishSourcePreservingPreloop('agent_runner_failed', ran.summary, ran.artifacts || []);
-        }
-        agentRunnerFailure = {
-          reason: ran?.stoppedReason || 'no_output',
-          detail: ran?.errorMessage || null,
-        };
       } catch (agentRunnerErr) {
         if (signal?.aborted) throw agentRunnerErr;
-        try { console.warn('[agentic-chat] agent-runner failed:', agentRunnerErr && agentRunnerErr.message || agentRunnerErr); } catch (_) {}
-        agentRunnerFailure = {
-          reason: 'exception',
-          detail: agentRunnerErr?.message || String(agentRunnerErr),
-        };
+        // Losing a response after dispatch does not rule out a saved file.
+        ran = { ok: false, stoppedReason: 'exception', retryable: false };
       }
+      if (ran && ran.ok && Array.isArray(ran.artifacts) && ran.artifacts.length) {
+        try { await writeSse(res, { replace: true, content: ran.summary }); }
+        catch (err) { if (signal?.aborted) throw err; }
+        logDocRouting('agent_runner');
+        return finishSourcePreservingPreloop('agent_runner', ran.summary, ran.artifacts);
+      }
+      const terminal = require('./agent-runner/terminal-outcome').terminalOutcome(ran);
+      if (terminal) {
+        // Even a dropped connection must not reopen the editor.
+        try { await writeSse(res, { replace: true, content: terminal }); }
+        catch (err) { if (signal?.aborted) throw err; }
+        logDocRouting('agent_runner_failed', ran.stoppedReason);
+        return finishSourcePreservingPreloop('agent_runner_failed', terminal, ran.artifacts || []);
+      }
+      agentRunnerFailure = {
+        reason: ran?.stoppedReason || 'no_output',
+        detail: ran?.errorMessage || null,
+      };
       return null;
     };
     try {
@@ -1677,13 +1700,13 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
             priorArtifactFormat: priorArtifactFormat || (recentImage ? 'png' : null),
           });
         } catch (_) { imageEditTurn = false; }
-        if (runnerClaim && !imageEditTurn) {
+        if (directChanges && runnerClaim && !imageEditTurn) {
           const finished = await invokeAgentRunner();
           if (finished) return finished;
         }
       }
     } catch (agentRunnerErr) {
-      if (signal?.aborted) throw agentRunnerErr;
+      if (signal?.aborted || agentRunnerClaimedTurn) throw agentRunnerErr;
       try { console.warn('[agentic-chat] agent-runner failed:', agentRunnerErr && agentRunnerErr.message || agentRunnerErr); } catch (_) {}
     }
     // A DESIGN upgrade («agrégale más diseño», «hazla más profesional») is
@@ -1711,7 +1734,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       } catch (_) { /* keep the skip */ }
     }
     // A file-less follow-up can still refer to an earlier attachment.
-    const canEditDocument = !codingWorkspace && (preloopFileIds.length > 0 || Boolean(toolContext.chatId))
+    const canEditDocument = directChanges && !codingWorkspace && (preloopFileIds.length > 0 || Boolean(toolContext.chatId))
       && toolContext.prisma && toolContext.userId && customGptCapabilities?.documents !== false;
     const generalDocumentEdit = canEditDocument && !directWordCover
       && isDocumentEditRequest(userQuery)
@@ -1989,7 +2012,9 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       if (skillPicker.isSkillPickerEnabled()) {
         const skillRunnerMod = require('./agents/skill-runner');
         const descriptors = typeof skillRunnerMod.listSkillDescriptors === 'function'
-          ? skillRunnerMod.listSkillDescriptors({ clearance: (opts && opts.clearance) || null, ...(allowedSkillSet ? { allowedSkillIds: Array.from(allowedSkillSet) } : {}) })
+          ? skillRunnerMod.listSkillDescriptors({ clearance: (opts && opts.clearance) || null,
+            disableWebSearch: blockPublicSearch,
+            ...(allowedSkillSet ? { allowedSkillIds: Array.from(allowedSkillSet) } : {}) })
           : [];
         const picked = await skillPicker.pickSkills({
           query: userQuery,
@@ -2037,13 +2062,27 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       }
     }
 
-    let tools = toolsOverride || buildDefaultTools({
+    const activeBrowserRequest = browserPolicy.interactiveBrowserRequest(userQuery);
+    const searchSources = opts.collectSearchSources && !toolsOverride && !toolContext.disableWebSearch
+      ? require('./web/turn-search-sources').createTurnSearchSources({
+        userId: toolContext.userId, chatId: toolContext.chatId, signal, prompt: userQuery,
+        initial: opts.preparedWebSources, dedicated: opts.dedicatedSearch,
+      }) : null;
+    // Establish the final Coding allowlist BEFORE wrapping tools. Replacing
+    // wrapped definitions afterwards loses human approval, scoped execution,
+    // timeout handling and the trusted result events.
+    let tools = codingWorkspace ? require('./codex/chat-coding-workspace').codingTools({
+      researchTools: applyCustomGptCapabilityGates(baseWebTools(userQuery, searchSources), customGptCapabilities),
+    }) : toolsOverride || buildDefaultTools({
       userQuery,
+      pageFind: opts.pageFind,
+      searchSources,
       selection: generatedArtifactRefs.length && selection
         ? { ...selection, signals: { ...(selection.signals || {}), hasCode: true } }
         : selection,
       clearance: toolContext && toolContext.clearance,
       capabilities: customGptCapabilities,
+      toolContext,
       skillPolicy: runtimeSkillPolicy,
       chatId: toolContext && toolContext.chatId,
       userId: toolContext && toolContext.userId,
@@ -2055,7 +2094,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     // BEFORE the harness wrap (so each action call emits typed SSE events).
     // Only when the GPT defines actions; kill switch SIRAGPT_GPT_ACTIONS_ENABLED=0.
     // Fail-open: a builder error never breaks the turn.
-    if (!toolsOverride && Array.isArray(customGptActions) && customGptActions.length) {
+    if (!codingWorkspace && !toolsOverride && Array.isArray(customGptActions) && customGptActions.length) {
       const actionsGate = String(process.env.SIRAGPT_GPT_ACTIONS_ENABLED || '').trim().toLowerCase();
       if (actionsGate !== '0' && actionsGate !== 'off') {
         try {
@@ -2080,7 +2119,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     // Boot failures are fail-open; explicit blocks from trusted system
     // plugins and user cancellation remain authoritative.
     let pluginLifecycle = null;
-    if (!toolsOverride) {
+    if (!codingWorkspace && !toolsOverride) {
       try {
         pluginLifecycle = await prepareAgentPluginLifecycle({
           userId: toolContext.userId || null,
@@ -2090,7 +2129,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         });
         tools = pluginLifecycle.addPluginSkills(tools, {
           enabled: customGptCapabilities?.skillsEnabled !== false,
-          ctx: { clearance: toolContext?.clearance || null },
+          ctx: { clearance: toolContext?.clearance || null, disableWebSearch: blockPublicSearch },
           allowedSkillIds: Array.isArray(customGptAgentPolicy.allowedSkillIds)
             ? customGptAgentPolicy.allowedSkillIds
             : null,
@@ -2204,7 +2243,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       }
     }
 
-    if (toolContext?.prisma && toolContext?.userId) {
+    if (!codingWorkspace && toolContext?.prisma && toolContext?.userId) {
       try {
         const appRuntime = require('./apps');
         __appsBlock = await appRuntime.buildUserAppsPrompt(toolContext.prisma, toolContext.userId, {
@@ -2226,7 +2265,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     // leaves the original toolset untouched. Skipped for toolsOverride
     // callers (tests pin the legacy frame contract). Env: SIRAGPT_AGENT_HARNESS=0.
     let __harness = null;
-    if (!toolsOverride) {
+    if (codingWorkspace || !toolsOverride) {
       try {
         const { attachHarness } = require('./agent-harness/run-agent-turn');
         __harness = await attachHarness({
@@ -2242,7 +2281,8 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           provider,
           // Weak prompted models already struggle with the core toolset —
           // don't hand them third-party MCP tools on top.
-          mcpEnabled: toolCallMode === 'native',
+          mcpEnabled: !codingWorkspace && toolCallMode === 'native',
+          restrictToSuppliedTools: codingWorkspace,
           // Attachment IDs (ownership-verified upstream) — gates document_edit.
           fileIds: Array.isArray(toolContext.fileIds) ? toolContext.fileIds.filter(Boolean) : [],
           workspaceId: toolContext.workspaceId || null,
@@ -2251,13 +2291,12 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           // permission_request when this is 'protected'.
           // RLCD × Jev tool guard reads the user's request to judge each call.
           userQuery: typeof userQuery === 'string' ? userQuery : null,
-          composerPermission: toolContext.permission
-            || toolContext.toolPermission
-            || toolContext.composerPermission
-            || 'default',
+          composerPermission,
         });
-        if (__harness) tools = applyCustomGptCapabilityGates(__harness.tools, customGptCapabilities);
+        if (codingWorkspace && !__harness) throw Object.assign(new Error('No está disponible el control de permisos del proyecto.'), { code: 'coding_harness_unavailable' });
+        if (__harness) tools = __harness.tools;
       } catch (harnessErr) {
+        if (codingWorkspace) throw harnessErr;
         if (__coworkRun) {
           await require('./cowork/control-plane').finishRun(toolContext.prisma, {
             runId: __coworkRun.id,
@@ -2278,10 +2317,11 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     const imageGuarded = withImageEditGuard(tools);
     tools = imageGuarded.tools;
     const imageGuard = imageGuarded.guard;
-    if (toolCallMode === 'prompted' && !toolsOverride) {
+    if (toolCallMode === 'prompted' && !toolsOverride && !codingWorkspace) {
       try {
         const { capToolsForPrompted } = require('./agents/prompted-tool-calling');
         const pinned = [
+          ...browserPolicy.browserPins(userQuery),
           ...mediaIntents.map((intent) => intent && intent.tool),
           ...(customGptAgentPolicy.requiresSkill ? ['run_skill', 'run_skill_pipeline'] : []),
           ...(artifactDeliveryContract.active && !softwareBuildTurn ? ['create_document', 'verify_artifact'] : []),
@@ -2309,10 +2349,29 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         console.warn('[agentic-chat] prompted tool cap failed (using full set):', capErr && capErr.message);
       }
     }
-    if (codingWorkspace) tools = require('./codex/chat-coding-workspace').codingTools({
-      researchTools: applyCustomGptCapabilityGates(baseWebTools(), customGptCapabilities),
-    });
+    // Apply the policy again to any extra tools contributed by the plugins
+    // or harness. An unavailable harness must not disable capability checks.
+    if (!toolsOverride) tools = applyCustomGptCapabilityGates(tools, customGptCapabilities);
+    // A caller can opt out of public web access even in a normal chat.
+    // Filter after registration and Coding replacement, before choosing a tool.
+    if (toolContext.disableWebSearch === true) tools = tools.filter(tool => !browserPolicy.WEB_TOOLS.includes(tool.name));
+    else if (opts.pageFind) tools = tools.filter(tool => !browserPolicy.PUBLIC_WEB_TOOLS.includes(tool.name));
+    // A tool can add personal context to a previously unpersonalized turn.
+    // The next step (and any adapter retry) must recheck that transcript.
+    let hasPersonalContext = toolContext.hasPreparedMemory === true;
+    const reviewPrompt = async () => {
+      try { return await toolContext.mayReusePrompt() === true; }
+      catch { return false; }
+    };
+    if (toolContext.disableMemory === true) tools = withoutMemoryTools(tools);
+    else if (toolContext.mayUseMemory) tools = guardMemoryTools(tools, toolContext.userId, toolContext.mayUseMemory,
+      () => { hasPersonalContext = true; });
     const availableToolNames = new Set(tools.map((tool) => tool && tool.name).filter(Boolean));
+    // Keep the local link classification to avoid reviving older attachments.
+    // Only a permitted downloader receives the source hint and longer budget.
+    const canTranscribeUrl = availableToolNames.has('transcribe_url');
+    const liveBrowserReady = browserPolicy.LIVE_BROWSER_TOOLS.every(name => availableToolNames.has(name));
+    const preferLiveBrowser = activeBrowserRequest && liveBrowserReady;
     let initialToolChoice = mediaIntent?.tool && mediaIntent.confidence === 'high' && availableToolNames.has(mediaIntent.tool)
       ? mediaIntent.tool
       : null;
@@ -2325,13 +2384,23 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     // Jev said the turn REQUIRES current web sources: open with the search tool
     // it picked (web / academic / X / GitHub) unless a media intent already won.
     const jevWebTool = webSearchIntent && webSearchIntent.force && availableToolNames.has(webSearchIntent.tool) ? webSearchIntent.tool : null;
-    if (!initialToolChoice && jevWebTool) initialToolChoice = jevWebTool;
+    if (!preferLiveBrowser && !initialToolChoice && jevWebTool) initialToolChoice = jevWebTool;
     // The route already ran the opening web search and injected its results:
     // the model starts from them instead of searching the same thing again.
-    const preGroundedSources = Math.max(0, Math.floor(Number(webGrounding && webGrounding.sources) || 0));
+    // Check what survived history compaction before relying on any source.
+    // An advisory count can cap further work but cannot satisfy a gate.
+    const announced = Math.max(0, Math.floor(Number(webGrounding && webGrounding.sources) || 0));
+    const first = safeHistory?.[0];
+    const currentWeb = announced && opts.preparedWebSources && first?.role === 'system'
+      ? require('../orchestration/gateway-adapter').currentWebSearchBlock(opts.preparedWebSources, {
+        signal, userId: toolContext.userId, chatId: toolContext.chatId, prompt: userQuery,
+        historyBlock: textFromMessageContent(first.content),
+      }, announced) : '';
+    const historyForPrompt = buildAgentHistoryBlock(safeHistory, currentWeb);
+    const preGroundedSources = currentWeb && historyForPrompt.includes(currentWeb) ? announced : 0;
     if (preGroundedSources > 0 && initialToolChoice === 'web_search') initialToolChoice = null;
-    const webLookupLimit = webSearchBudget({ preGroundedSources });
-    const webReadLimit = webReadBudget({ preGroundedSources });
+    const webLookupLimit = webSearchBudget({ preGroundedSources: announced });
+    const webReadLimit = webReadBudget({ preGroundedSources: announced });
     // Jev's freshness window becomes the default when the model omits it.
     if (webSearchIntent && webSearchIntent.freshness) {
       for (const tool of tools) {
@@ -2458,7 +2527,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     // web data and no media tool was force-selected, force the FIRST step to be
     // a web_search so the model cannot answer "no tengo información" from stale
     // memory. The model still controls every step after the first.
-    if (!initialToolChoice && preGroundedSources === 0 && availableToolNames.has('web_search')) {
+    if (!preferLiveBrowser && !initialToolChoice && preGroundedSources === 0 && availableToolNames.has('web_search')) {
       try {
         const { detectWebSearchIntent } = require('./web-search-intent');
         const wsi = detectWebSearchIntent(userQuery);
@@ -2477,6 +2546,16 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       availableToolNames,
       artifactDeliveryContract,
     });
+    // One server search, regardless of its source count. Keep additional
+    // lookups for strict research and all unrelated completion requirements.
+    if (preGroundedSources > 0 && executionProfile.requiredTools.includes('web_search')) {
+      const remaining = (executionProfile.minimumToolCalls.web_search || 1) - 1;
+      if (remaining > 0) executionProfile.minimumToolCalls.web_search = remaining;
+      else {
+        executionProfile.requiredTools = executionProfile.requiredTools.filter(name => name !== 'web_search');
+        delete executionProfile.minimumToolCalls.web_search;
+      }
+    }
     if (generatedArtifactRefs.length) {
       const { requireGeneratedArtifactRead } = require('./agents/generated-artifact-followup');
       const readProfile = requireGeneratedArtifactRead({ requiredTools: [], minimumToolCalls: {} }, generatedArtifactRefs);
@@ -2538,7 +2617,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     // class itself — give the turn the tool's own budget plus room to answer.
     const isLinkTranscription = Boolean(mediaLink) || (/https?:\/\/\S+/i.test(userQuery) && /\b(?:transcri|trascri|transcir|subt[ií]tul|qu[eé] dice|qu[eé] dicen)/i.test(userQuery));
     let maxRuntimeOverride = isAutonomous ? Math.max(maxRuntimeMs, 15 * 60 * 1000) : maxRuntimeMs;
-    if (isLinkTranscription) {
+    if (canTranscribeUrl && isLinkTranscription) {
       const transcribeBudget = require('./agent-harness/tools/transcribe-url-tool').toolTimeoutMs(process.env);
       maxRuntimeOverride = Math.max(maxRuntimeOverride, transcribeBudget + 5 * 60 * 1000);
     }
@@ -2595,10 +2674,6 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       toolCalls: [],
     });
     await writeSse(res, { replace: true, content: serializeSentinel(state) });
-
-    // One bounded transcript: do not duplicate/re-truncate the already-fitted
-    // history in the inferred-goals block. The current query stays separate.
-    const historyForPrompt = buildAgentHistoryBlock(safeHistory);
 
     let pluginPromptBlock = '';
     if (pluginLifecycle) {
@@ -2672,7 +2747,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       __coworkMemoryBlock,
       __appsBlock,
       buildThreadWorkContext(safeHistory, userQuery, { includeTranscript: false }),
-      mediaLinkContextBlock(mediaLink),
+      canTranscribeUrl ? mediaLinkContextBlock(mediaLink) : '',
       'Este hilo es una sesion agentica autónoma: decide, usa herramientas, observa resultados, corrige y finaliza solo cuando tengas una respuesta verificable o la tarea esté completa.',
       'Estándar de calidad (nivel experto): en tareas difíciles piensa antes de actuar (descompón el problema, explicita supuestos y casos límite, verifica cada paso); responde con la conclusión primero; distingue lo que SABES de lo que INFIERES de lo que NO SABES y NUNCA inventes datos, cifras, citas, fuentes ni APIs; cuando dudes, verifica con una herramienta en vez de adivinar; admite y corrige tus errores directamente, sin adular.',
       'Si el usuario dice "todavía no funciona", "sigue", "arregla", "no sirve", o similar, revisa TODO el historial del hilo para entender qué se pidió antes, qué se hizo, qué falló, y continúa desde donde se quedó. No empieces de cero.',
@@ -2685,20 +2760,32 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       '  4. Ejecuta `npm test` o la suite de pruebas respectiva para verificar.',
       '  5. Si las pruebas pasan, haz `git add`, `git commit`, `git push` al repositorio.',
       '  6. Usa `check_ci_status` o `monitor_ci` para verificar GitHub Actions hasta verde; si CI falla, informa el fallo exacto y no afirmes que quedó en verde.',
-      'Cuando el usuario pega el enlace de un video, audio, clase o grabación y pide transcribirlo, subtitularlo, resumir lo que se dice o saber qué dicen en cierto minuto: usa `transcribe_url` con `start`/`end` exactamente como lo pidió («del minuto 1.5 al 10» → start "1:30", end "10:00"; sin rango = todo). La herramienta entra sola a páginas de reproductor (navegador headless) y usa las cookies guardadas del usuario. Si devuelve `media_login_required`, transmite su `userMessage` tal cual (dos caminos: adjuntar el video/audio, o adjuntar UNA vez el archivo cookies.txt de ese sitio, que queda guardado para los próximos enlaces); si devuelve `cookies.saved: true`, dile que su sesión quedó guardada. Nunca digas que no puedes transcribir enlaces sin haber llamado a la herramienta.',
+      canTranscribeUrl
+        ? 'Cuando el usuario pega el enlace de un video, audio, clase o grabación y pide transcribirlo, subtitularlo, resumir lo que se dice o saber qué dicen en cierto minuto: usa `transcribe_url` con `start`/`end` exactamente como lo pidió («del minuto 1.5 al 10» → start "1:30", end "10:00"; sin rango = todo). La herramienta entra sola a páginas de reproductor (navegador headless) y usa las cookies guardadas del usuario. Si devuelve `media_login_required`, transmite su `userMessage` tal cual (dos caminos: adjuntar el video/audio, o adjuntar UNA vez el archivo cookies.txt de ese sitio, que queda guardado para los próximos enlaces); si devuelve `cookies.saved: true`, dile que su sesión quedó guardada. Nunca digas que no puedes transcribir enlaces sin haber llamado a la herramienta.'
+        : '',
       'Grabaciones de este chat (audios y videos ya transcritos): para saber qué se dice en un minuto concreto o dónde se habla de algo usa `transcript_lookup` («minuto 95» → start "1:35:00"; o `query` con las palabras) y cita las marcas [hh:mm:ss]; nunca respondas sobre un minuto que no leíste con esa herramienta, porque el historial solo trae el comienzo de las transcripciones largas. Si el usuario dice que un tramo se escuchó mal o pide volver a transcribirlo, usa `retranscribe_range` con ese tramo y los nombres o el idioma que haya dado, y transmite su `userMessage` tal cual. Para «el hablante 2 es la Dra. Rojas» usa `rename_speaker`.',
       'Recordatorios y automatizaciones: cuando el usuario pida que le recuerdes algo, que le avises o envíes algo a una hora o con una frecuencia («recuérdame en 20 minutos…», «mañana a las 9 avísame…», «cada lunes a las 9 mándame el resumen…», «cada 10 minutos revisa si…», «todos los días a las 8…»), o quiera ver, pausar o borrar sus programaciones: usa `automations` (action create/list/pause/resume/remove, `schedule` con sus palabras exactas, `prompt` como instrucción completa para la ejecución futura). La herramienta interpreta la hora en la zona horaria del usuario y la ejecución responderá en ESTE chat; repite al usuario la hora/frecuencia exacta del `summary` para que pueda corregirla. Si no dijo cuándo, pregúntale antes de crear nada. Nunca afirmes que algo quedó programado sin haber llamado a la herramienta.',
-      'Usa `memory_recall` cuando el pedido dependa de preferencias o contexto persistente del usuario.',
-      'Memoria persistente: el índice del usuario ya está en el system prompt. Abre un tema con `memory_read_topic`, busca con `memory_search` (grep primero), recupera lo hablado en otros chats con `chat_history_search`, busca en Drive/Gmail del usuario con `connector_search`, y guarda hechos nuevos y duraderos con `memory_write` en esta misma conversación (nunca secretos ni detalles efímeros). Si el usuario pide olvidar algo, usa `memory_forget`.',
-      preGroundedSources > 0
+      ...(toolContext.disableMemory === true ? [] : [
+        'Usa `memory_recall` cuando el pedido dependa de preferencias o contexto persistente del usuario.',
+        'Memoria persistente: el índice del usuario ya está en el system prompt. Abre un tema con `memory_read_topic`, busca con `memory_search` (grep primero), recupera lo hablado en otros chats con `chat_history_search` y guarda hechos nuevos y duraderos con `memory_write` en esta misma conversación (nunca secretos ni detalles efímeros). Si el usuario pide olvidar algo, usa `memory_forget`.',
+      ]),
+      availableToolNames.has('connector_search') ? 'Busca en Drive/Gmail del usuario con `connector_search`.' : '',
+      preGroundedSources > 0 && executionProfile.minimumToolCalls.web_search
+        ? 'Tienes resultados en «Fresh Web Context». Contrástalos con otra búsqueda web antes de responder y conserva los filtros solicitados.'
+        : preGroundedSources > 0
         ? `Ya tienes ${preGroundedSources} resultados web recientes para esta pregunta en «Fresh Web Context»: responde con ellos y cita sus enlaces. Usa \`web_search\` solo si falta un dato concreto (hasta ${webLookupLimit} búsquedas y ${webReadLimit} lecturas de página en este turno).`
         : '',
-      webSearchIntent && webSearchIntent.suggest
+      !preferLiveBrowser && webSearchIntent?.suggest && availableToolNames.has(webSearchIntent.tool) &&
+        !(preGroundedSources > 0 && webSearchIntent.tool === 'web_search')
         ? `Jev (juez de turno) estima que esta petición necesita fuentes actuales (${webSearchIntent.need === 'web_required' ? 'imprescindible' : 'recomendable'}): busca con \`${webSearchIntent.tool}\`${webSearchIntent.freshness ? ` usando freshness=${webSearchIntent.freshness}` : ''} antes de afirmar datos que cambian con el tiempo, y cita las URLs.`
         : '',
       'Para continuidad entre conversaciones (el usuario dice "lo que hablamos antes", "retoma", "¿en qué quedamos?", "mis chats", "la sesión de ayer"): usa `session_list` para ver sus sesiones recientes, `session_search` para encontrar un tema concreto, y `session_history` para abrir una sesión por su id y leer el hilo completo antes de continuar. Solo accedes a sesiones del propio usuario.',
       'Usa `rag_retrieve`, `self_rag_answer` o `docintel_*` cuando el usuario mencione archivos, documentos, PDFs, tablas o conocimiento privado.',
-      'Si la respuesta depende de hechos que pueden haber cambiado, datos en tiempo real, cifras, fechas, precios, noticias, o de cualquier cosa que no sepas con certeza absoluta, DEBES usar la computadora en vivo (`computer_navigate` / `computer_screenshot`) o `web_search` (y luego `web_extract` o `read_url`) ANTES de responder. Nunca respondas "no tengo información", "no tengo acceso a internet" o "mis datos llegan hasta cierta fecha" sin haber ejecutado primero una herramienta. Cada chat TIENE una computadora en vivo. Cita las fuentes con enlaces markdown.',
+      preferLiveBrowser
+        ? 'El usuario pidió operar el navegador de este chat. Usa computer_screenshot para observar la pestaña y verificar cada resultado. Para abrir una URL usa computer_navigate una sola vez. Actúa solo sobre controles identificados y autorizados. No envíes la conversación completa ni campos privados a buscadores. Si no puedes verificar la acción, indícalo.'
+        : availableToolNames.has('web_search')
+          ? 'Para datos actuales o inciertos usa web_search, lee fuentes disponibles y cita los enlaces que sustentan tu respuesta. Distingue la búsqueda pública de una acción en una pestaña.'
+          : 'Usa únicamente las fuentes y herramientas disponibles en este turno. Si faltan datos recientes, indica qué queda sin verificar.',
       require('./agents/isolated-code-runner').resolveCodeExecutionMode(process.env) === 'isolated'
         ? 'Para calculos, analisis de datos, graficos, conversiones de archivos o verificacion deterministica, usa `python_exec` (Python) o `bash_exec` (terminal: soffice, pandoc, ffmpeg, pdftotext, tesseract…). Ambos trabajan en la computadora aislada de este chat: los archivos que el usuario adjuntó en este turno están en uploads/, lo que guardes en outputs/ se valida y se entrega solo como descarga, y /workspace se conserva entre llamadas del chat. Cuando generes codigo no trivial, usa `run_tests` antes de finalizar.'
         : 'Para calculos, transformaciones de datos o verificacion deterministica, usa `python_exec`. Cuando generes codigo no trivial, usa `run_tests` antes de finalizar.',
@@ -2712,7 +2799,12 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         : 'Cuando el usuario pida uno o varios archivos descargables, usa `create_document` para cada entregable y despues `verify_artifact` para cada id devuelto; no finalices si alguna verificacion muestra un archivo vacio o incorrecto. No finalices con solo texto si pidio crear, descargar, exportar o convertir un Word/Excel/PPT/PDF/SVG/CSV/Markdown.',
       'Cuando el usuario pida editar su Word/Excel/PPT/PDF subido, usa `document_edit` cuando este disponible. Pasa una sola instruccion completa con TODOS los cambios pedidos (corregir, mejorar, agregar, borrar, reemplazar, completar, formatear o convertir), trata el archivo original como solo lectura, crea una nueva copia en el mismo formato salvo que pida otro, conserva estructura/logos/tablas/formulas/hojas/encabezados/diseno tanto como sea posible, y modifica solo lo solicitado. No finalices con recomendaciones o una lista de cambios sin entregar archivo.',
       'No afirmes que modificaste repositorios, GitHub o el filesystem local si ninguna herramienta disponible lo hizo realmente.',
-      require('./computer/login-handoff').POLICY_ES,
+      liveBrowserReady
+        ? [
+          'Cada chat TIENE una computadora en vivo cuando se habilita esta función. Solo puedes usar la de este chat. Comprueba que esté disponible antes de afirmar que hiciste algo en ella.',
+          require('./computer/login-handoff').LOGIN_POLICY_ES,
+        ].join('\n')
+        : 'Este turno no ofrece control de la computadora en vivo. Nunca solicites contraseñas, códigos de acceso o tarjetas en el chat.',
       attachedDocuments
         ? `\n=== DOCUMENTOS ADJUNTOS POR EL USUARIO (texto ya extraído) ===\nAnaliza este contenido DIRECTAMENTE para responder. NUNCA digas que no tienes acceso al documento ni que el usuario debe reenviarlo: el texto está aquí. Si necesitas más detalle del que aparece (el contenido puede venir recortado), usa \`rag_retrieve\` o \`docintel_*\` sobre estos mismos archivos.\n${attachedDocuments}\n=== FIN DOCUMENTOS ADJUNTOS ===`
         : '',
@@ -2820,6 +2912,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           downloadUrl: a.downloadUrl,
           previewHtml: a.previewHtml || null,
           validation: a.validation || null,
+          ...documentHistoryFields(a, preloopFileIds),
           category: a.category || null,
           kind: a.kind || a.category || null,
           durationSeconds: Number(a.durationSeconds) || null,
@@ -2840,15 +2933,12 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     // for any ai:generate user. Low-risk tools are allow-by-default so the
     // ~80 web/RAG/visual tools keep working untouched.
     const { createChatToolGate } = require('./agents/chat-tool-policy');
-    const composerPermission = toolContext.permission
-      || toolContext.toolPermission
-      || toolContext.composerPermission
-      || 'default';
     const toolGate = createChatToolGate({
       permission: composerPermission,
       // Protegido writes are allowed through ONLY when the harness reviewer
       // above is live; it pauses them on permission_request. Without a
       // harness the gate keeps denying them (fail-closed).
+      reviewerAvailable: Boolean(__harness),
       deferProtectedAsk: Boolean(__harness),
       onAudit: (info) => { try { onEvent({ type: 'tool_authorized', tool: info.tool }); } catch (_) { /* noop */ } },
     });
@@ -3159,6 +3249,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     try {
       result = await reactAgent.run(openai, {
         query: userQuery,
+        searchSources,
         tools: coreTools,
         deferredTools: deferredAgentTools,
         model,
@@ -3172,6 +3263,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         thinkingLevelExplicit,
         ctx: {
           ...toolContext,
+          projectFileTurn: require('./codex/project-file-turn').createProjectFileTurn(reactAgent.DEFAULT_OBS_MAX_CHARS),
           documentEditLlm: { client: openai, model, provider, toolCallMode },
           signal,
           provider,
@@ -3186,6 +3278,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           checkToolBudget: (name, usage) => checkWebToolBudget(name, usage, { searches: webLookupLimit, reads: webReadLimit }),
         },
         finalizeGuard: composedFinalizeGuard,
+        resolveToolInterruption: codingWorkspace ? require('./codex/project-file-turn').interruption : null,
         resolveToolCompletion: !codingWorkspace && !artifactDeliveryContract.active
           ? require('./agents/media-delivery-handoff').createMediaDeliveryCompletionPolicy({
             prompt: userQuery, history, files: preloopFileIds,
@@ -3194,7 +3287,10 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           : null,
         onBeforeStep: async (step) => {
           if (githubHandoff.pending) return { stop: true, reason: 'github_connection_required' };
-          return __coworkRun ? beforeCoworkStep(step) : null;
+          const control = __coworkRun ? await beforeCoworkStep(step) : null;
+          if (control?.stop || !hasPersonalContext || !toolContext.mayReusePrompt) return control;
+          if (!await reviewPrompt()) return { stop: true, reason: 'memory_context_changed' };
+          return { ...control, mayReusePrompt: reviewPrompt };
         },
         onCheckpoint: __coworkRun
           ? (checkpoint) => require('./cowork/control-plane').saveCheckpoint(toolContext.prisma, {
@@ -3222,12 +3318,8 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           if (!last.endedAt) last.endedAt = Date.now();
         }
 
-        // The model's natural-language reasoning for this step. Surfacing it
-        // (instead of only a terse "Pensando" / tool label) is what makes the
-        // chat show its thinking like Claude. Sanitised + capped so JSON /
-        // tool-state never leaks into the visible narration.
-        const reasoning = redactGeneratedArtifactText(sanitizeReasoning(stepRec?.thought));
-
+        // Report actions and outcomes. Assistant content attached to a tool
+        // call is a draft for the next model turn, never presentation text.
         // Project each tool call as its own visible step so the timeline
         // reads "buscando X → leyendo fuente N → componiendo respuesta".
         const actions = Array.isArray(stepRec?.actions) ? stepRec.actions : [];
@@ -3236,7 +3328,6 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
             id: `step-${stepCounter}-think`,
             label: 'Razonando',
             icon: 'thought',
-            ...(reasoning ? { reasoning } : {}),
             status: 'running',
             toolCalls: [],
           });
@@ -3244,14 +3335,11 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           actions.forEach((a, idx) => {
             const args = safeArgs(a?.args);
             const label = stageLabelFor(a?.tool, args);
-            const detail = __liveProgressOn ? liveArgsDetail(args, label) : '';
+            const detail = __liveProgressOn && !privateLabel(a?.tool) ? liveArgsDetail(args, label) : '';
             state.steps.push({
               id: `step-${stepCounter}-${idx}`,
               label,
               icon: 'thought',
-              // Attach the reasoning to the first projected step of this turn
-              // so the "why" sits next to the "what".
-              ...(idx === 0 && reasoning ? { reasoning } : {}),
               status: 'running',
               startedAt: Date.now(),
               ...(detail ? { detail } : {}),
@@ -3266,7 +3354,6 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
               tool: a?.tool || 'unknown',
               ...(__liveProgressOn ? { phase: 'agent_step' } : {}),
               ...(detail ? { detail } : {}),
-              ...(idx === 0 && reasoning ? { reasoning } : {}),
             });
           });
         }
@@ -3296,27 +3383,21 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
             if (s.status !== 'running') continue;
             if ((s.toolCalls[0] && s.toolCalls[0].tool) !== a?.tool) continue;
             const obs = a?.observation || {};
-            const ok = !obs?.error;
+            const ok = !obs?.error && obs?.ok !== false && !obs?.isError;
             s.status = ok ? 'done' : 'error';
             s.endedAt = Date.now();
-            const resultDetail = !__liveProgressOn ? ''
+            const resultDetail = !__liveProgressOn || privateLabel(a?.tool) ? ''
               : (ok ? liveResultDetail(obs) : `Error: ${liveErrorCategory(extractObservationError(obs))}`);
             if (resultDetail) s.detail = truncate(resultDetail, LIVE_DETAIL_MAX);
             if (ok) {
               s.toolCalls[0].output = { ok };
             } else {
-              // Surface WHY the tool failed: attach the real message to the
-              // tool output (structured, persisted) AND to the step's
-              // reasoning line, which the chat timeline already renders as the
-              // step detail — so a failed step shows the cause, not just a
-              // red badge.
-              const errText = redactGeneratedArtifactText(extractObservationError(obs));
-              const toolName = (s.toolCalls[0] && s.toolCalls[0].tool) || a?.tool || 'la herramienta';
-              s.toolCalls[0].output = { ok, error: errText || 'falló la ejecución' };
-              const prefix = `Error en ${toolName}: ${errText || 'falló la ejecución'}`;
-              s.reasoning = s.reasoning
-                ? truncate(`${prefix} — ${s.reasoning}`, REASONING_MAX_CHARS)
-                : truncate(prefix, REASONING_MAX_CHARS);
+              const reason = privateLabel(a?.tool)
+                ? privateToolError(obs)
+                : liveErrorCategory(extractObservationError(obs));
+              s.toolCalls[0].output = { ok, error: reason };
+              const label = privateLabel(a?.tool) || a?.tool || 'la herramienta';
+              s.detail = __liveProgressOn ? 'Error: ' + reason : `Error en ${label}: ${reason}`;
             }
             break;
           }
@@ -3380,7 +3461,8 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       ? 'verification_failed:artifact_delivery'
       : (result?.stoppedReason || 'finalized');
 
-    if (pluginLifecycle && !signal?.aborted) {
+    const memoryChanged = deliveryStoppedReason === 'memory_context_changed';
+    if (pluginLifecycle && !signal?.aborted && !memoryChanged) {
       try {
         await pluginLifecycle.afterRun({ ...result, stoppedReason: deliveryStoppedReason });
         state.meta.plugins = pluginLifecycle.summary();
@@ -3452,9 +3534,23 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         } catch (_) { /* advisory */ }
       }
     }
+    // Retain artifact filtering above. A missing delivery cannot prove a
+    // dispatched operation failed, so never replace this notice with retry
+    // advice, a handoff or a second plain-text model response.
+    const notice = unconfirmedMessage(result?.stoppedReason);
+    if (notice) {
+      finalAnswer = notice;
+      stoppedReason = result.stoppedReason;
+    }
     try {
       finalAnswer = require('./computer/login-handoff').filterModelPasswordPaste(finalAnswer);
     } catch (_) { /* never block the answer on a filter miss */ }
+    // Let the owning route close once with its localized, non-retryable
+    // notice. Do not stream, attribute or store a speculative completion.
+    if (memoryChanged) {
+      stoppedReason = deliveryStoppedReason;
+      finalAnswer = '';
+    }
     state.finalText = finalAnswer;
 
     // Non-blocking honesty check: flag completion claims in the answer that
@@ -3484,21 +3580,23 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     // progressively (the agentic path otherwise dumps the whole answer in one
     // frame). Default ON → progressive streaming; set =0 to restore the
     // single-frame behavior. Hard fallback so streaming can never break the response.
-    try {
-      // eslint-disable-next-line global-require
-      const finalStreamer = require('./agentic-final-streamer');
-      await finalStreamer.streamFinalAnswer({
-        res,
-        writeSse,
-        prefix: serializeSentinel(state),
-        finalAnswer,
-        signal,
-      });
-    } catch (_finalStreamErr) {
-      await writeSse(res, {
-        replace: true,
-        content: serializeSentinel(state) + '\n\n' + finalAnswer,
-      });
+    if (!memoryChanged) {
+      try {
+        // eslint-disable-next-line global-require
+        const finalStreamer = require('./agentic-final-streamer');
+        await finalStreamer.streamFinalAnswer({
+          res,
+          writeSse,
+          prefix: serializeSentinel(state),
+          finalAnswer,
+          signal,
+        });
+      } catch (_finalStreamErr) {
+        await writeSse(res, {
+          replace: true,
+          content: serializeSentinel(state) + '\n\n' + finalAnswer,
+        });
+      }
     }
 
     // Close the harness run: settles dangling calls, emits agent_done
@@ -3510,7 +3608,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       try {
         agentRun = __harness.finish({
           stoppedReason,
-          interrupted: Boolean(signal && signal.aborted),
+          interrupted: memoryChanged || Boolean(signal && signal.aborted),
           finalAnswer,
         });
       } catch (finishErr) {
@@ -3518,7 +3616,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       }
     }
     if (__coworkRun) {
-      const status = signal?.aborted || /cancelled_by_user|aborted|cost_budget_exhausted/.test(stoppedReason)
+      const status = memoryChanged || signal?.aborted || /cancelled_by_user|aborted|cost_budget_exhausted/.test(stoppedReason)
         ? 'cancelled'
         : statusForAgentStopReason(stoppedReason);
       const completedRun = await require('./cowork/control-plane').finishRun(toolContext.prisma, {
@@ -3556,6 +3654,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       finalAnswer,
       persistedContent: buildPersistedContent(state, finalAnswer),
       stoppedReason,
+      ...(searchSources && !memoryChanged ? { searchSelection: searchSources.snapshot() } : {}),
       ...(state.meta.mediaDeliveryHandoff ? {
         mediaDeliveryHandoff: state.meta.mediaDeliveryHandoff,
         transcriptionFileIds: state.meta.transcriptionFileIds,
@@ -3595,20 +3694,36 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     };
   }
 
-  function baseWebTools() {
+  function baseWebTools(userQuery = '', searchSources = null) {
     // Audited first-party reads only. Browser actions, writes, sub-agent
     // creation and generic app executors remain single-attempt by default.
     const adaptReadOnlyTool = (tool, schema) => adaptAgentTool(tool, schema, { retrySafe: true, readOnly: true });
+    // The model often rewrites the user's request as keywords. Keep any
+    // explicit site restrictions for this turn, even on a subsequent lookup.
+    const webSearchTool = !searchSources && !/site:/i.test(userQuery) ? agentTools.web_search : {
+      ...agentTools.web_search,
+      async handler(args, ctx) {
+        const scope = require('./web/search-scope').resolveSearchScope(userQuery, args);
+        if (!scope) return { error: 'invalid_search_scope', results: [],
+          note: 'Keep the public site filters from the user request. Do not broaden the search.' };
+        const result = await agentTools.web_search.handler({ ...args, domains: scope.domains, excludeDomains: scope.excludeDomains }, ctx);
+        searchSources?.register(result, args, ctx);
+        return result;
+      },
+    };
+    const siteList = { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 253 } };
     return [
       // react-agent expects {name,description,parameters,execute(args,ctx)};
       // agent-tools entries use {schema,handler}. Adapt them inline.
-      adaptReadOnlyTool(agentTools.web_search, {
+      adaptReadOnlyTool(webSearchTool, {
         type: 'object',
         properties: {
           query:      { type: 'string', description: 'Search query, 2-12 keywords.' },
           maxResults: { type: 'integer', minimum: 1, maximum: 15, description: 'How many hits to return. Default 5.' },
           locale:     { type: 'string', description: 'BCP-47 hint, e.g. "es-es".' },
           freshness:  { type: 'string', description: 'Recency window for fresh/news queries: pd|pw|pm|py (day/week/month/year). Honoured by Brave.' },
+          domains: { ...siteList, description: 'Only these public domains and their subdomains. No paths.' },
+          excludeDomains: { ...siteList, description: 'Exclude these public domains and their subdomains. No paths.' },
         },
         required: ['query'],
         additionalProperties: false,
@@ -4013,11 +4128,16 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
    *   request, the visual + audio/music creation tools are appended so the
    *   agent can actually produce the image/video/audio/music/chart the user
    *   asked for. For non-create turns (repo work, research) the toolset stays
-   *   lean. Calling with no args keeps the legacy base toolset.
+   *   lean. A selector-based browser is only valid with a bound driver.
    */
   function buildDefaultTools(opts = {}) {
-    const base = [...baseWebTools(), ...loadTaskTools(), ...loadMemoryTools(), cloneProjectTool, hostBashTool, hostFileTool, listDirTool, globFilesTool, codeGrepTool, checkCiStatusTool, monitorCiTool, projectReadTool, projectWriteTool, projectExecTool, projectCloneRepoTool, projectPreviewStartTool, projectPreviewStatusTool, projectPreviewStopTool, projectChangesTool, projectOpenPullRequestTool, projectPullRequestChecksTool, decideWithJevTool];
+    // The old selector tools execute only with an injected driver. The chat
+    // desktop instead uses coordinates from its own authenticated session.
+    const web = baseWebTools(opts.userQuery, opts.searchSources).filter(tool => !browserPolicy.DRIVER_TOOLS.includes(tool.name)
+      || browserPolicy.hasDriver(opts.toolContext));
+    const base = [...web, ...loadTaskTools(), ...loadMemoryTools(), cloneProjectTool, hostBashTool, hostFileTool, listDirTool, globFilesTool, codeGrepTool, checkCiStatusTool, monitorCiTool, projectReadTool, projectWriteTool, projectExecTool, projectCloneRepoTool, projectPreviewStartTool, projectPreviewStatusTool, projectPreviewStopTool, projectChangesTool, projectOpenPullRequestTool, projectPullRequestChecksTool, decideWithJevTool];
     const userQuery = opts && typeof opts.userQuery === 'string' ? opts.userQuery : '';
+    const pageFind = opts.pageFind ?? (currentPageFind(userQuery) !== null);
 
     // Phase C: expose the real, policy-gated filesystem skills (openalex,
     // crossref, apa7, sessions, scheduling…) via ONE `run_skill` tool, so the
@@ -4030,6 +4150,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         const skillToolOptions = {
           ctx: {
             clearance: (opts && opts.clearance) || null,
+            disableWebSearch: pageFind || opts.toolContext?.disableWebSearch === true || browserPolicy.webBlocked(opts.capabilities),
             ...(Array.isArray(skillPolicy?.allowedSkillIds)
               ? { allowedSkillIds: skillPolicy.allowedSkillIds }
               : {}),
@@ -4072,6 +4193,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     const seen = new Set();
     const deduped = tools.filter((tool) => {
       if (!tool || !tool.name || seen.has(tool.name)) return false;
+      if (pageFind && browserPolicy.PUBLIC_WEB_TOOLS.includes(tool.name)) return false;
       seen.add(tool.name);
       return true;
     });

@@ -25,15 +25,17 @@ function upsertMonotonicStep(steps, incoming) {
   const incomingId = String(incoming && incoming.id || '').trim();
   if (!incomingId) return next;
 
-  const existingIdx = next.findIndex((step) => String(step.id) === incomingId);
+  const existingIdx = next.findIndex((step) => step.id === incomingId || step.activeStepId === incomingId);
   if (existingIdx >= 0) {
     const prev = next[existingIdx];
+    if (prev.activeStepId && prev.activeStepId !== incomingId) return next;
+    if (incoming.status === 'running' && ['done', 'error', 'failed', 'cancelled'].includes(prev.status)) return next;
     next[existingIdx] = {
       ...prev,
       ...incoming,
-      id: incomingId,
+      id: prev.id,
       retryCount: Math.max(Number(prev.retryCount) || 1, Number(incoming.retryCount) || 1),
-      toolCalls: incoming.toolCalls || prev.toolCalls || [],
+      toolCalls: prev.toolCalls?.length ? prev.toolCalls : incoming.toolCalls || [],
     };
     return next;
   }
@@ -52,8 +54,18 @@ function upsertMonotonicStep(steps, incoming) {
   const incomingRank = PHASE_RANK[incomingPhase] ?? 0;
   if (maxIdx >= 0 && incomingRank < maxRank) {
     const current = next[maxIdx];
+    // A completed row or one with its own calls is no longer a disposable
+    // progress label. Keep its receipt and correlate the new step separately.
+    if (current.status !== 'running' || current.activeStepId || current.toolCalls?.length) {
+      next.push({
+        ...incoming, id: incomingId, phase: current.phase || inferPhase(current),
+        retryCount: Number(incoming.retryCount) || 1, toolCalls: incoming.toolCalls || [],
+      });
+      return next;
+    }
     next[maxIdx] = {
       ...current,
+      activeStepId: incomingId,
       retryCount: (Number(current.retryCount) || 1) + 1,
       status: incoming.status || current.status,
       reasoning: incoming.reasoning || current.reasoning,
@@ -62,10 +74,11 @@ function upsertMonotonicStep(steps, incoming) {
   }
 
   const last = next[next.length - 1];
-  if (last && (last.phase || inferPhase(last)) === incomingPhase && last.status === 'running') {
+  if (last && (last.phase || inferPhase(last)) === incomingPhase && last.status === 'running'
+      && !last.activeStepId && !last.toolCalls?.length) {
     next[next.length - 1] = {
       ...last,
-      id: incomingId,
+      activeStepId: incomingId,
       label: incoming.label || last.label,
       reasoning: incoming.reasoning || last.reasoning,
       retryCount: (Number(last.retryCount) || 1) + 1,

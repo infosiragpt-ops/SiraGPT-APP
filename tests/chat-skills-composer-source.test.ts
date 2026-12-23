@@ -16,12 +16,24 @@ describe("/agentes composer · «+ → Skills» (claude.ai style)", () => {
     assert.doesNotMatch(chat, /<div className="liquid-label font-medium text-sm">Modo de voz<\/div>/)
   })
 
-  it("sends the picked skills with the turn and clears the chips", () => {
-    assert.match(chat, /const skillSettings = composerSkills\.selectedNames\.length \? \{ skills: composerSkills\.selectedNames \} : \{\}/)
+  it("sends the captured skills and consumes only that turn's chips", () => {
+    assert.match(chat, /skills: composerSkills\.selectedNames,/)
+    assert.match(chat, /const skillSettings = pickedSkills\.length \? \{ skills: pickedSkills \} : \{\}/)
+    assert.match(chat, /if \(!queuedSend && pickedSkills\.length\) composerSkills\.consume\(\)/)
+    assert.match(chat, /if \(pickedSkills\.length\) composerSkills\.consume\(\)\s+pendingMsgQueueRef\.current\.push\(queuedItem\)/)
+    assert.match(chat, /const turnSkills = options\.queuedSkills \?\? composerSkills\.selectedNames/)
+    assert.match(chat, /skills: bgNext\.choices\?\.skills/)
     assert.match(chat, /\.\.\.\(turnSkills\.length \? \{ skills: turnSkills \} : \{\}\)/)
     const ctx = source("lib/chat-context-integrated.tsx")
     assert.match(ctx, /\{ skills: options\.skills\.slice\(0, 3\) \}/)
-    assert.match(ctx, /\{ \.\.\.docRequest, skills: options\.skills\.slice\(0, 3\) \}/)
+    // A research export is deliberately limited to its approved sources.
+    // Ordinary document turns keep the same selection and three-skill cap.
+    const start = ctx.indexOf("const docRequest = {")
+    const end = ctx.indexOf("(ev: any)", start)
+    assert.ok(start > 0 && end > start)
+    const doc = ctx.slice(start, end)
+    assert.match(doc, /!options\?\.researchArtifact && options\?\.skills\?\.length \? \{ skills: options\.skills\.slice\(0, 3\) \} : \{\}/)
+    assert.match(doc, /await apiClient\.generateDocStream\(\s*docRequest,/)
   })
 
   it("shows picked skills as removable chips", () => {

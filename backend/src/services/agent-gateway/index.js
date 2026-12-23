@@ -10,14 +10,14 @@
 
 const crypto = require('crypto');
 const {
-  METHODS, EVENTS, encodeRes, encodeEvent, decode,
-  validateFirstFrame, isKnownMethod, nextSeq,
+  METHODS, EVENTS, encodeRes, decode,
+  validateFirstFrame, isKnownMethod,
 } = require('./protocol');
 const { createSessionQueue } = require('./queue');
-const { createEventLog } = require('./event-log');
+const { createEventLog, DEFAULT_TTL_MS } = require('./event-log');
 const { createSessionDlq } = require('./session-dlq');
 const { SIDE_EFFECT_METHODS } = require('./protocol');
-const { createIdempotencyStore, isSideEffectMethod } = require('../agent-runner/engine-advance');
+const { createIdempotencyStore, payloadHash } = require('../agent-runner/engine-advance');
 const {
   authorizeSessionAbort,
   recordDenialAudit,
@@ -36,6 +36,7 @@ function newId(prefix) {
 function fail(message, code) {
   const err = new Error(message);
   err.code = code;
+  err.gatewayError = true;
   return err;
 }
 
@@ -58,7 +59,7 @@ function asRunner(obj) {
 }
 
 function pickAdapter(surface, runner, codex) {
-  if (surface === 'code') return asRunner(codex) || asRunner(runner);
+  if (surface === 'code') return asRunner(codex);
   return asRunner(runner);
 }
 
@@ -69,21 +70,72 @@ function createGateway({
   const eventLog = createEventLog();
   const sessionDlq = createSessionDlq();
   const idempotency = createIdempotencyStore();
+  const pendingRequests = new Map();
+  const restoring = new Map();
+  function restore(key, uid) {
+    checkLane(key, uid);
+    touched.set(key, Date.now());
+    if (restoring.has(key)) return restoring.get(key);
+    if (eventLog.watermark(key)) return Promise.resolve();
+    const ready = eventLog.hydrate(key, 0, { actorUserId: uid, requireOwner: true })
+      .finally(() => restoring.delete(key));
+    restoring.set(key, ready);
+    return ready;
+  }
+  function requestScope(kind, uid, lane, token) {
+    if (token.length > 256) throw fail('idempotency_conflict', 'idempotency_conflict');
+    return crypto.createHash('sha256').update(JSON.stringify([kind, uid, lane, token])).digest('hex');
+  }
   const subscribers = new Map();
   const runs = new Map();
   const sessions = new Map();
+  const touched = new Map();
+  let nextSweep = 0;
+  function sweep() {
+    const now = Date.now();
+    if (now < nextSweep) return;
+    nextSweep = now + 60_000;
+    const cutoff = now - DEFAULT_TTL_MS;
+    idempotency.sweep(now);
+    const busy = new Set();
+    for (const [id, run] of runs) {
+      if (run.settledAt && run.settledAt <= cutoff) runs.delete(id);
+      else busy.add(run.sessionKey);
+    }
+    for (const [key, seen] of touched) {
+      if (seen > cutoff || busy.has(key) || subscribers.has(key) || restoring.has(key)) continue;
+      if (!queue.forgetIdle(key)) continue;
+      touched.delete(key);
+      sessions.delete(key);
+      eventLog.clear(key);
+    }
+  }
   const mem = memory || { search: async () => [], persistEpisode: async (ep) => ep };
   const sk = skills || { list: async () => [], load: async (n) => ({ name: n, loaded: false }) };
   const jobs = [];
 
-  function emitTo(sessionKey, frame) {
+  function checkLane(key, userId) {
+    if (!key || key.length > 256 || /[\r\n\0]/.test(key)) throw fail('bad_request', 'bad_request');
+    if (!userId) throw fail('user_required', 'user_required');
+    const owner = sessions.get(key)?.userId || eventLog.ownerOf(key);
+    if (owner && owner !== userId) throw fail('forbidden', 'forbidden');
+  }
+
+  function emitTo(sessionKey, event, payload) {
     const owner = sessions.get(String(sessionKey || ''));
+    const ownerUserId = owner?.userId || eventLog.ownerOf(sessionKey);
+    if (!ownerUserId) return;
+    let stored;
     try {
-      eventLog.remember(sessionKey, frame, { ownerUserId: owner && owner.userId });
-    } catch (_) { /* ring is best-effort */ }
+      eventLog.remember(sessionKey, { type: 'event', event, payload }, {
+        ownerUserId, onStored: saved => { stored = saved; },
+      });
+    } catch { return; }
+    if (!stored) return;
+    touched.set(sessionKey, Date.now());
     const set = subscribers.get(String(sessionKey || ''));
     if (!set) return;
-    for (const fn of set) { try { fn(frame); } catch (_) { /* isolate */ } }
+    for (const fn of set) { try { fn(stored); } catch (_) { /* isolate */ } }
   }
 
   const cronSvc = cron || {
@@ -103,13 +155,15 @@ function createGateway({
         userId: uid,
       };
       jobs.push(job);
-      emitTo(job.sessionKey, encodeEvent(EVENTS.CRON, { phase: 'created', job }, nextSeq()));
+      emitTo(job.sessionKey, EVENTS.CRON, { phase: 'created', job });
       return job;
     },
   };
 
-  function subscribe(sessionKey, emitFn) {
-    const key = String(sessionKey || '');
+  function subscribe(sessionKey, emitFn, actorUserId) {
+    const key = String(sessionKey || '').trim();
+    checkLane(key, readerIdentity(actorUserId));
+    if (!sessions.has(key) && !eventLog.ownerOf(key)) throw fail('forbidden', 'forbidden');
     if (!key || typeof emitFn !== 'function') throw new Error('subscribe requiere sessionKey y emitFn');
     if (!subscribers.has(key)) subscribers.set(key, new Set());
     subscribers.get(key).add(emitFn);
@@ -121,34 +175,40 @@ function createGateway({
     };
   }
 
-  function startAgent({ sessionKey, sessionId, surface, userId, message, model, idempotencyKey } = {}) {
+  function startAgent({ sessionKey, sessionId, surface, userId, message, model, idempotencyKey, disableMemory } = {}, { replay = false } = {}) {
     const key = String(sessionKey || '').trim();
     if (!key) throw fail('sessionKey es obligatorio', 'bad_request');
+    sweep();
     if (surface !== 'chat' && surface !== 'code') throw fail('surface debe ser "chat" o "code"', 'bad_request');
     // 3H14 leftover: HTTP generate already requires user; startAgent also fail-closed on empty/oversized prompt.
     // 3H15 leftover: never unscoped generate — startAgent requires userId.
-    if (!String(userId || '').trim()) throw fail('user_required', 'user_required');
+    userId = String(userId || '').trim();
+    checkLane(key, userId);
+    if (sessionId != null && (typeof sessionId !== 'string' || sessionId.length > 256)) {
+      throw fail('bad_request', 'bad_request');
+    }
     const prompt = String(message || '').trim();
     if (!prompt) throw fail('empty_prompt', 'empty_prompt');
     if (prompt.length > 8000) throw fail('prompt_too_long', 'prompt_too_long');
     const idem = String(idempotencyKey || '').trim();
-    if (idem) {
-      if (idem.length > 256) throw fail('idempotency_conflict', 'idempotency_conflict');
-      try {
-        const { claimTurnIdentityUnique } = require('../chat-turn-idempotency');
-        const claimed = claimTurnIdentityUnique(`gw:${String(userId || '')}:${key}:${idem}`);
-        if (!claimed.ok) throw fail('duplicate_turn', 'duplicate_turn');
-      } catch (err) {
-        if (err && err.code) throw err;
-        throw fail('duplicate_turn', 'duplicate_turn');
-      }
-    }
     const resolvedModel = resolveModel(model, env);
+    const requestId = idem ? requestScope('agent', userId, key, idem) : null;
+    let reservation;
+    if (requestId) {
+      const claim = idempotency.claim({
+        key: requestId, method: METHODS.AGENT, params: {
+          userId, sessionKey: key, sessionId: sessionId || null, surface, prompt, model: resolvedModel,
+          ...(disableMemory === true ? { disableMemory: true } : {}),
+        },
+      });
+      if (!claim.ok) throw fail('idempotency_conflict', 'idempotency_conflict');
+      if (claim.status === 'replay' && replay) return claim.response;
+      if (claim.status !== 'first') throw fail('duplicate_turn', 'duplicate_turn');
+      reservation = claim.hash;
+    }
     const runId = newId('run');
     const acceptedAt = new Date().toISOString();
     const sid = sessionId || (sessions.get(key) && sessions.get(key).sessionId) || newId('sess');
-    sessions.set(key, { sessionId: sid, surface, lastRunId: runId, userId: userId || null });
-    queue.claimWriter(key, runId);
     const ac = new AbortController();
     const record = {
       runId, sessionKey: key, sessionId: sid, surface,
@@ -156,9 +216,44 @@ function createGateway({
       model: resolvedModel, acceptedAt, status: 'queued', result: null, superseded: false,
       abortController: ac,
     };
+    // Capture the memory lifecycle when the turn is accepted, not after
+    // another queued turn finishes. A rejected job must release it too.
+    const lease = require('../memory/erasure').begin(userId);
+    // Capture a veto at admission so a queued turn cannot gain access by
+    // waiting for another turn to finish. Manual /memory operations stay
+    // independent of the automatic policy.
+    const admission = disableMemory !== true && lease.current() && mayRemember(userId);
+    let admitted;
+    try {
+      admitted = queue.enqueueWriter(key, () => executeTurn(record, lease, admission), { userId, runId, prompt });
+    } catch (error) {
+      lease.close();
+      if (requestId) idempotency.abandon(requestId, reservation);
+      const code = ['identical_prompt_inflight', 'duplicate_turn'].includes(error.code) ? 'duplicate_turn' : 'queue_rejected';
+      throw fail(code, code);
+    }
+    sessions.set(key, Object.freeze({ sessionId: sid, surface, lastRunId: runId, userId }));
+    eventLog.stampOwner(key, userId);
     runs.set(runId, record);
-    record.done = queue.enqueue(key, () => executeTurn(record));
-    return { runId, acceptedAt, sessionKey: key, sessionId: sid, surface };
+    record.ready = restore(key, userId).then(() => { record.hydrated = true; });
+    record.ready.catch(() => {});
+    record.done = admitted
+      .catch(error => {
+        if (record.aborted || error?.code === 'session_aborted') return finishFailed(record, 'aborted');
+        return finishFailed(record, 'queue_rejected');
+      })
+      .finally(() => {
+        lease.close();
+        record.message = null;
+        record.settledAt = Date.now();
+        queue.releaseWriter(key, runId);
+      });
+    // A request can be delivered without a subsequent /wait. Observe the
+    // rejection now and leave the original promise available to waiters.
+    record.done.catch(() => { record.status = 'error'; });
+    const accepted = Object.freeze({ runId, acceptedAt, sessionKey: key, sessionId: sid, surface });
+    if (requestId) idempotency.remember(requestId, accepted);
+    return accepted;
   }
 
   function abortSession(sessionKey, reason, actorUserId) {
@@ -188,139 +283,128 @@ function createGateway({
       throw fail(isolation.message, isolation.code);
     }
     const out = queue.abortSession(key, reason || 'user_abort');
-    const rec = runs.get(out.runId);
-    if (rec) {
-      rec.status = 'aborted';
+    for (const rec of runs.values()) {
+      if (rec.sessionKey !== key || rec.userId !== owner || !['queued', 'running'].includes(rec.status)) continue;
       rec.aborted = true;
-      // 3H9 leftover: abort must propagate to the in-flight adapter turn.
-      try { rec.abortController && rec.abortController.abort(); } catch (_) {}
-      try { sessionDlq.push({ sessionKey: key, runId: rec.runId, surface: rec.surface, userId: rec.userId, error: 'user_abort' }); } catch (_) {} // 3H10 leftover abort DLQ
+      rec.abortController && rec.abortController.abort();
+      finishFailed(rec, 'aborted');
     }
-    emitTo(key, encodeEvent(EVENTS.LIFECYCLE, {
-      phase: 'abort', sessionKey: key, runId: out.runId, reason: out.reason, surface: rec && rec.surface,
-    }));
     return out;
   }
 
-  async function executeTurn(record) {
-    const { runId, sessionKey: key, surface } = record;
-    record.status = 'running';
-    emitTo(key, encodeEvent(EVENTS.LIFECYCLE, {
-      phase: 'start', runId, sessionKey: key, sessionId: record.sessionId, surface,
-    }));
-    const onEvent = (ev) => {
-      if (!ev) return;
-      if (ev.type === 'tool' || ev.type === 'tool_call' || ev.type === 'tool_result') {
-        emitTo(key, encodeEvent(EVENTS.TOOL, { runId, surface, ...ev }));
-      }
+  function finishFailed(record, code) {
+    if (record.result) return record.result;
+    const { runId, sessionKey: key, userId, surface } = record;
+    const aborted = code === 'aborted';
+    const timeout = code === 'turn_timeout';
+    const superseded = code === 'turn_superseded';
+    record.status = aborted ? 'aborted' : superseded ? 'superseded' : 'error';
+    record.error = code;
+    record.result = { ok: false, code, surface, aborted, timeout, superseded };
+    if (!superseded) {
+      // Preserve the original cancellation classification (3H10 leftover abort DLQ).
+      const outcome = aborted ? { error: 'user_abort' } : { error: code };
+      sessionDlq.push({ sessionKey: key, runId, surface, userId, ...outcome });
+    }
+    const publish = () => {
+      if (!superseded) emitTo(key, EVENTS.LIFECYCLE, {
+        phase: aborted ? 'abort' : 'error', sessionKey: key, runId, surface, message: code, code,
+      });
+      emitTo(key, EVENTS.LIFECYCLE, { phase: 'end', runId, ...record.result });
     };
-    const timeoutMs = Number.parseInt(String(env.SIRAGPT_GATEWAY_TURN_TIMEOUT_MS || '180000'), 10) || 180000;
-    const ac = record.abortController || new AbortController();
-    record.abortController = ac;
+    // A cancelled turn can arrive before the replay cursor is known. Do
+    // not allocate a new event number over a previously saved event.
+    if (record.hydrated) publish();
+    else record.ready.then(publish, () => {});
+    return record.result;
+  }
+
+  async function mayRemember(userId) {
+    if (typeof mem.canUseAutomatically !== 'function') return true;
+    try { return await mem.canUseAutomatically(userId) === true; }
+    catch { return false; }
+  }
+
+  async function executeTurn(record, memoryLease, admission) {
+    const { runId, sessionKey: key, sessionId, surface, userId, abortController: ac } = record;
+    const timeoutMs = Math.max(1, Number.parseInt(String(env.SIRAGPT_GATEWAY_TURN_TIMEOUT_MS || '180000'), 10) || 180000);
     let timeoutFired = false;
+    let onAbort;
+    const abortPromise = new Promise(resolve => {
+      onAbort = () => resolve(null);
+      if (ac.signal.aborted) onAbort();
+      else ac.signal.addEventListener('abort', onAbort, { once: true });
+    });
     const timer = setTimeout(() => {
       timeoutFired = true;
-      try { ac.abort(); } catch (_) {}
+      ac.abort();
     }, timeoutMs);
+    const stopped = () => timeoutFired ? 'turn_timeout' :
+      ac.signal.aborted ? 'aborted' : !queue.canCommit(key, runId) ? 'turn_superseded' : '';
+    const onEvent = ev => {
+      if (record.status !== 'running' || stopped() || !['tool', 'tool_call', 'tool_result'].includes(ev?.type)) return;
+      emitTo(key, EVENTS.TOOL, { ...ev, runId, surface });
+    };
     try {
+      const ready = await Promise.race([Promise.all([record.ready, admission]), abortPromise]);
+      if (stopped()) return finishFailed(record, stopped());
+      const remember = ready?.[1] === true && memoryLease.current();
       const adapter = pickAdapter(surface, runner, codex);
-      const runPromise = adapter
-        ? Promise.resolve(adapter.run({
-          runId, sessionKey: key, sessionId: record.sessionId, surface,
-          userId: record.userId, message: record.message, model: record.model, onEvent,
-          signal: ac.signal, timeoutMs,
-        }))
-        : Promise.resolve({ ok: true, text: 'Turno registrado (stub).', stub: true, surface });
-      const abortPromise = new Promise((resolve) => {
-        const finish = () => resolve({ __gatewayAborted: true, timeout: timeoutFired });
-        if (ac.signal.aborted) { finish(); return; }
-        ac.signal.addEventListener('abort', finish, { once: true });
+      if (!adapter) return finishFailed(record, 'adapter_unavailable');
+      record.status = 'running';
+      emitTo(key, EVENTS.LIFECYCLE, {
+        phase: 'start', runId, sessionKey: key, sessionId, surface,
       });
-      const raced = await Promise.race([runPromise, abortPromise]);
-      if (raced && raced.__gatewayAborted) {
-        const isTimeout = timeoutFired;
-        record.status = isTimeout ? 'error' : 'aborted';
-        record.aborted = !isTimeout;
-        record.error = isTimeout ? 'turn_timeout' : 'aborted';
-        try { sessionDlq.push({ sessionKey: key, runId, surface, userId: record.userId, error: record.error }); } catch (_) {}
-        emitTo(key, encodeEvent(EVENTS.LIFECYCLE, { phase: isTimeout ? 'error' : 'abort', runId, surface, message: record.error }));
-        emitTo(key, encodeEvent(EVENTS.LIFECYCLE, { phase: 'end', runId, surface, ok: false }));
-        return { ok: false, aborted: !isTimeout, timeout: isTimeout, surface };
+      if (stopped()) return finishFailed(record, stopped());
+      const runPromise = adapter.run({
+        runId, sessionKey: key, sessionId, surface, userId, message: record.message,
+        model: record.model, onEvent, signal: ac.signal, timeoutMs,
+        ...(!remember ? { disableMemory: true } : {}),
+      });
+      const result = await Promise.race([runPromise, abortPromise]);
+      if (stopped()) return finishFailed(record, stopped());
+      const text = result?.text || result?.finalText || result?.summary;
+      if (result?.ok === false || result?.stub || typeof text !== 'string' || !text.trim()) {
+        const code = ['adapter_unavailable', 'coding_project_required'].includes(result?.code)
+          ? result.code : 'turn_failed';
+        return finishFailed(record, code);
       }
-      const result = raced;
-      if (timeoutFired) {
-        record.status = 'error';
-        record.error = 'turn_timeout';
-        try { sessionDlq.push({ sessionKey: key, runId, surface, userId: record.userId, error: 'turn_timeout' }); } catch (_) {}
-        emitTo(key, encodeEvent(EVENTS.LIFECYCLE, { phase: 'error', runId, surface, message: 'turn_timeout', code: 'timeout' }));
-        emitTo(key, encodeEvent(EVENTS.LIFECYCLE, { phase: 'end', runId, surface, ok: false, timeout: true }));
-        return { ok: false, timeout: true, surface };
+      if (remember && typeof mem.persistEpisode === 'function') {
+        await Promise.race([abortPromise, memoryLease.commit(async () => {
+          if (!await mayRemember(userId) || !memoryLease.current() || stopped()) return;
+          return mem.persistEpisode({
+            userId, sessionKey: key, sessionId, chatId: sessionId || key,
+            runId, surface, text, at: new Date().toISOString(),
+          });
+        })]);
       }
-      if (ac.signal.aborted || queue.isAborted(key, runId)) {
-        record.status = 'aborted';
-        record.aborted = true;
-        emitTo(key, encodeEvent(EVENTS.LIFECYCLE, { phase: 'abort', runId, surface, reason: 'session_aborted' }));
-        return { ok: false, aborted: true, surface };
-      }
-      const text = String((result && (result.text || result.finalText || result.summary)) || 'Listo.');
-      emitTo(key, encodeEvent(EVENTS.ASSISTANT, { runId, text, surface }));
-      if (!queue.canCommit(key, runId)) {
-        record.superseded = true;
-        record.status = 'superseded';
-        record.code = 'turn_superseded';
-        emitTo(key, encodeEvent(EVENTS.LIFECYCLE, { phase: 'end', runId, surface, superseded: true, code: 'turn_superseded' }));
-        return { ...result, superseded: true, code: 'turn_superseded' };
-      }
-      if (typeof mem.persistEpisode === 'function' && record.userId) {
-        await mem.persistEpisode({
-          userId: record.userId,
-          sessionKey: key,
-          sessionId: record.sessionId,
-          chatId: record.sessionId || key,
-          runId, surface, text, at: new Date().toISOString(),
-        });
-      }
-      record.result = result || { text, surface };
+      if (stopped()) return finishFailed(record, stopped());
+      record.result = result;
       record.status = 'done';
-      emitTo(key, encodeEvent(EVENTS.LIFECYCLE, { phase: 'end', runId, ok: true, surface }));
-      queue.releaseWriter(key, runId);
+      emitTo(key, EVENTS.ASSISTANT, { runId, text, surface });
+      emitTo(key, EVENTS.LIFECYCLE, { phase: 'end', runId, ok: true, surface });
       return record.result;
-    } catch (err) {
-      if (ac.signal.aborted || timeoutFired) {
-        record.status = timeoutFired ? 'error' : 'aborted';
-        record.aborted = !timeoutFired;
-        record.error = timeoutFired ? 'turn_timeout' : 'aborted';
-        try { sessionDlq.push({ sessionKey: key, runId, surface, userId: record.userId, error: record.error }); } catch (_) {}
-        emitTo(key, encodeEvent(EVENTS.LIFECYCLE, { phase: timeoutFired ? 'error' : 'abort', runId, surface, message: record.error }));
-        emitTo(key, encodeEvent(EVENTS.LIFECYCLE, { phase: 'end', runId, surface, ok: false }));
-        return { ok: false, aborted: !timeoutFired, timeout: timeoutFired, surface };
-      }
-      record.status = 'error';
-      record.error = err && err.message ? err.message : String(err);
-      try { sessionDlq.push({ sessionKey: key, runId, surface, userId: record.userId, error: record.error }); } catch (_) {}
-      emitTo(key, encodeEvent(EVENTS.LIFECYCLE, { phase: 'error', runId, surface, message: record.error }));
-      emitTo(key, encodeEvent(EVENTS.LIFECYCLE, { phase: 'end', runId, surface, ok: false }));
-      throw err;
+    } catch {
+      return finishFailed(record, stopped() || 'turn_failed');
     } finally {
       clearTimeout(timer);
+      ac.signal.removeEventListener('abort', onAbort);
     }
   }
 
   function getSession(sessionKey) {
-    return sessions.get(String(sessionKey || '')) || null;
+    sweep();
+    return sessions.get(String(sessionKey || '').trim()) || null;
   }
 
   async function waitForRun(runId, timeoutMs = 30_000, actorUserId) {
+    const actor = readerIdentity(actorUserId);
+    if (!actor) throw fail('user_required', 'user_required');
+    sweep();
     const rec = runs.get(String(runId));
     if (!rec) throw fail('runId desconocido', 'not_found');
     // 3H10 leftover: wait must not leak another user's in-flight generate.
-    const owner = rec.userId ? String(rec.userId) : '';
-    const actorProvided = actorUserId !== undefined && actorUserId !== null;
-    const actor = actorProvided ? String(actorUserId).trim() : '';
-    if (actorProvided) {
-      if (owner && actor && owner !== actor) throw fail('forbidden', 'forbidden');
-      if (owner && !actor) throw fail('forbidden', 'forbidden');
-    }
+    if (!rec.userId || rec.userId !== actor) throw fail('forbidden', 'forbidden');
     if (!rec.done) return rec.result;
     let timer;
     const timeout = new Promise((_, reject) => {
@@ -331,6 +415,7 @@ function createGateway({
   }
 
   function status() {
+    sweep();
     const bySurface = { chat: 0, code: 0 };
     for (const rec of runs.values()) {
       if (bySurface[rec.surface] != null) bySurface[rec.surface] += 1;
@@ -362,15 +447,16 @@ function createGateway({
   }
 
   async function handleFrame(conn, frame) {
+    sweep();
     const c = conn || {};
     let decoded;
     try {
-      decoded = (typeof frame === 'string' || (frame && !frame.type)) ? decode(frame) : frame;
+      decoded = decode(frame);
     } catch (err) {
       return encodeRes((frame && frame.id) || '?', false, { code: 'bad_frame', message: err.message });
     }
     try {
-      if (!c.handshakeDone) validateFirstFrame(c, decoded);
+      if (!c.handshakeDone) validateFirstFrame({ ...c }, decoded);
     } catch (err) {
       return encodeRes(decoded.id || '?', false, { code: err.code || 'handshake_required', message: err.message });
     }
@@ -379,88 +465,122 @@ function createGateway({
       return encodeRes(decoded.id, false, { code: 'unknown_method', message: `Método desconocido: ${decoded.method}` });
     }
     try {
-      const params = decoded.params || {};
       const method = decoded.method;
-      const key = params && params.idempotencyKey != null ? String(params.idempotencyKey).trim() : '';
-      if (key && isSideEffectMethod(method)) {
-        const claim = idempotency.claim({ key, method, params });
-        if (claim.status === 'replay') return encodeRes(decoded.id, true, claim.response);
-        if (!claim.ok && claim.code === 'idempotency_conflict') {
-          return encodeRes(decoded.id, false, { code: 'idempotency_conflict', message: claim.error || 'idempotency_conflict' });
+      const actor = String(c.userId || '').trim();
+      if (decoded.params != null && (Array.isArray(decoded.params) || typeof decoded.params !== 'object')) {
+        throw fail('bad_frame', 'bad_frame');
+      }
+      const params = { ...decoded.params };
+      // Identity comes from the authenticated transport, including on
+      // reconnect. Never copy identity or a successful handshake from a
+      // request until account and lane checks have succeeded.
+      if (params.userId != null && params.userId !== actor) {
+        const code = actor ? 'forbidden' : 'user_required';
+        throw fail(code, code);
+      }
+      if (!actor && (method === METHODS.CONNECT || method === METHODS.AGENT_WAIT || SIDE_EFFECT_METHODS.includes(method))) {
+        throw fail('user_required', 'user_required');
+      }
+      params.userId = actor;
+      const lane = String(params.sessionKey || c.sessionKey || '').trim();
+      if (lane && actor) checkLane(lane, actor);
+      const token = params.idempotencyKey == null ? '' : String(params.idempotencyKey).trim();
+      if (token && method !== METHODS.AGENT && SIDE_EFFECT_METHODS.includes(method)) {
+        const key = requestScope('rpc', actor, lane, token);
+        const hash = payloadHash(method, params);
+        const pending = pendingRequests.get(key);
+        if (pending) {
+          if (pending.hash !== hash) throw fail('idempotency_conflict', 'idempotency_conflict');
+          return encodeRes(decoded.id, true, await pending.operation);
         }
-        const payload = await dispatch(c, method, params);
-        try { idempotency.remember(key, payload); } catch (_) {}
-        return encodeRes(decoded.id, true, payload);
+        const claim = idempotency.claim({ key, method, params, hash });
+        if (!claim.ok) throw fail('idempotency_conflict', 'idempotency_conflict');
+        if (claim.status === 'replay') return encodeRes(decoded.id, true, claim.response);
+        const operation = Promise.resolve().then(() => dispatch(c, method, params));
+        pendingRequests.set(key, { hash, operation });
+        try {
+          const payload = await operation;
+          idempotency.remember(key, payload);
+          return encodeRes(decoded.id, true, payload);
+        } finally { pendingRequests.delete(key); }
       }
       return encodeRes(decoded.id, true, await dispatch(c, method, params));
     } catch (err) {
-      return encodeRes(decoded.id, false, { code: err.code || 'error', message: err.message || String(err) });
+      const code = err?.gatewayError ? err.code : 'operation_failed';
+      return encodeRes(decoded.id, false, { code, message: code });
     }
   }
 
   async function dispatch(conn, method, params) {
     if (method === METHODS.CONNECT) {
-      const sessionKey = String(params.sessionKey || conn.sessionKey || newId('lane'));
+      const sessionKey = String(params.sessionKey || conn.sessionKey || newId('lane')).trim();
+      const userId = String(conn.userId || '').trim();
+      checkLane(sessionKey, userId);
+      if (params.sessionId != null && (typeof params.sessionId !== 'string' || params.sessionId.length > 256)) {
+        throw fail('bad_request', 'bad_request');
+      }
+      eventLog.stampOwner(sessionKey, userId);
+      await restore(sessionKey, userId);
+      if (conn.sessionKey !== sessionKey) conn.sessionId = null;
       conn.sessionKey = sessionKey;
+      conn.userId = userId;
       conn.handshakeDone = true;
       if (params.sessionId) conn.sessionId = params.sessionId;
-      // 3H5 leftover: stamp userId from connection (HTTP actor), never from a spoofable later frame.
-      if (params.userId) conn.userId = String(params.userId);
-      else if (conn.userId) conn.userId = String(conn.userId);
-      emitTo(sessionKey, encodeEvent(EVENTS.PRESENCE, { phase: 'online', sessionKey }));
+      emitTo(sessionKey, EVENTS.PRESENCE, { phase: 'online', sessionKey });
       return { sessionKey, sessionId: conn.sessionId || null, protocol: 1, surfaces: SURFACES.slice() };
     }
     if (method === METHODS.AGENT) {
       return startAgent({
         sessionKey: params.sessionKey || conn.sessionKey,
-        sessionId: params.sessionId || conn.sessionId,
-        surface: params.surface, userId: conn.userId || params.userId,
+        sessionId: params.sessionId || (!params.sessionKey || params.sessionKey === conn.sessionKey ? conn.sessionId : null),
+        surface: params.surface, userId: conn.userId,
         message: params.message, model: params.model,
+        disableMemory: params.disableMemory === true,
         idempotencyKey: params.idempotencyKey,
-      });
+      }, { replay: true });
     }
-    if (method === METHODS.AGENT_WAIT) return waitForRun(params.runId, params.timeoutMs, conn.userId || params.userId);
+    if (method === METHODS.AGENT_WAIT) return waitForRun(params.runId, params.timeoutMs, conn.userId);
     if (method === METHODS.STATUS) return status();
     if (method === METHODS.SKILLS_LIST) {
-      const userId = params.userId || conn.userId || null;
+      const userId = conn.userId || null;
       if (!userId) return { skills: [], error: 'user_required' };
       return { skills: await (sk.list ? sk.list(userId) : []) };
     }
     if (method === METHODS.SKILLS_LOAD) {
       const loader = sk.load_skill || sk.load;
-      const userId = params.userId || conn.userId || null;
+      const userId = conn.userId || null;
       if (!userId) return { name: params.name, loaded: false, error: 'user_required' };
       return loader ? loader(params.name, userId) : { name: params.name, loaded: false };
     }
     if (method === METHODS.SKILLS_DELETE) {
-      const userId = params.userId || conn.userId || null;
+      const userId = conn.userId || null;
       if (!userId) return { deleted: false, error: 'user_required' };
       if (typeof sk.delete === 'function') return sk.delete(params.name, userId);
       return { deleted: false, error: 'delete_unavailable' };
     }
     if (method === METHODS.AGENT_ABORT) {
-      return abortSession(params.sessionKey || conn.sessionKey, params.reason, params.userId || conn.userId);
+      return abortSession(params.sessionKey || conn.sessionKey, params.reason, conn.userId);
     }
     if (method === METHODS.MEMORY_SEARCH) {
       const q = String(params.q || params.query || '').slice(0, 200);
-      const userId = params.userId || conn.userId || null;
+      const userId = conn.userId || null;
       if (!userId) return { hits: [], error: 'user_required' };
       try {
-        if (mem.search) return { hits: await mem.search(q, userId) };
-        if (mem.recallForTurn) return mem.recallForTurn({ query: q, userId });
-        return { hits: [] };
+        const hits = mem.search ? await mem.search(q, userId) : await mem.recallForTurn?.({ query: q, userId });
+        const rows = Array.isArray(hits) ? hits : hits?.hits || [];
+        return { hits: rows.filter(row => !row?.userId || row.userId === userId) };
       } catch (err) {
         return { hits: [], omitted: true, error: 'memory_search_failed' };
       }
     }
     if (method === METHODS.CRON_LIST) {
-      const userId = params.userId || conn.userId || null;
+      const userId = conn.userId || null;
       if (!userId) return { jobs: [], error: 'user_required' };
       const listed = typeof cronSvc.list === 'function' ? await cronSvc.list(userId) : [];
       return { jobs: listed };
     }
     if (method === METHODS.CRON_CREATE) {
-      const userId = params.userId || conn.userId || null;
+      const userId = conn.userId || null;
       if (!userId) return { ok: false, error: 'user_required', code: 'user_required' };
       const prompt = String(params.prompt || params.message || '').trim();
       if (!prompt) return { ok: false, error: 'empty_prompt', code: 'empty_prompt' };
@@ -470,13 +590,13 @@ function createGateway({
       return cronSvc.create({ ...params, userId, prompt });
     }
     if (method === METHODS.CRON_DELETE) {
-      const userId = params.userId || conn.userId || null;
+      const userId = conn.userId || null;
       if (!userId) return { deleted: false, error: 'user_required' };
       if (typeof cronSvc.delete === 'function') return cronSvc.delete(params.id, userId);
       return { deleted: false, error: 'delete_unavailable' };
     }
     if (method === METHODS.SKILLS_PERSIST) {
-      const userId = params.userId || conn.userId || null;
+      const userId = conn.userId || null;
       if (!userId) return { persisted: false, error: 'user_required' };
       const skillName = String(params.name || '').trim();
       if (!skillName) return { persisted: false, error: 'invalid_skill_name', code: 'invalid_skill_name' };
@@ -485,16 +605,20 @@ function createGateway({
       return { persisted: false, error: 'persist_unavailable' };
     }
     if (method === METHODS.MEMORY_PERSIST) {
-      const userId = params.userId || conn.userId || null;
+      const userId = conn.userId || null;
       if (!userId) return { indexed: 0, error: 'user_required' };
       const text = String(params.text || params.q || '').trim();
       if (!text) return { indexed: 0, error: 'empty_text', code: 'empty_text' };
       if (text.length > 4000) return { indexed: 0, error: 'payload_too_long', code: 'payload_too_long' };
-      if (typeof mem.persistEpisode === 'function') return mem.persistEpisode({ userId, chatId: params.chatId, text });
+      if (typeof mem.persistEpisode === 'function') {
+        return require('../memory/erasure').write(userId, () => (
+          mem.persistEpisode({ userId, chatId: params.chatId, text })
+        ), { indexed: 0, error: 'memory_clear_in_progress' });
+      }
       return { indexed: 0, error: 'persist_unavailable' };
     }
     if (method === METHODS.MEMORY_DELETE) {
-      const userId = params.userId || conn.userId || null;
+      const userId = conn.userId || null;
       if (!userId) return { deleted: 0, error: 'user_required' };
       if (typeof mem.delete === 'function') return mem.delete(userId, params.chatId);
       return { deleted: 0, error: 'delete_unavailable' };
@@ -502,7 +626,7 @@ function createGateway({
     throw fail(`Método desconocido: ${method}`, 'unknown_method');
   }
 
-  return { handleFrame, startAgent, abortSession, subscribe, status, waitForRun, getSession, queue, eventLog, sessionDlq, SURFACES };
+  return { handleFrame, startAgent, abortSession, subscribe, ready: restore, status, waitForRun, getSession, queue, eventLog, sessionDlq, SURFACES };
 }
 
 module.exports = { createGateway, resolveModel, pickAdapter, SURFACES, ALLOWED_MODELS };
@@ -519,15 +643,20 @@ function assertNativeGatewayGenerate(model, env = process.env) {
 module.exports.assertNativeGatewayGenerate = assertNativeGatewayGenerate;
 
 
+function readerIdentity(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 /** 3H-BE-009 — replay gateway events after Last-Event-ID. */
 function gatewayReplayFrom(gateway, sessionKey, lastId, actorUserId) {
-  if (!gateway || !gateway.eventLog || typeof gateway.eventLog.replayFrom !== 'function') return [];
+  const actor = readerIdentity(actorUserId);
+  if (!actor || !gateway || !gateway.eventLog || typeof gateway.eventLog.replayFrom !== 'function') return [];
   const sess = gateway.getSession && gateway.getSession(sessionKey);
   const stamped = gateway.eventLog.ownerOf && gateway.eventLog.ownerOf(sessionKey);
   return gateway.eventLog.replayFrom(sessionKey, lastId, {
-    actorUserId,
+    actorUserId: actor,
     ownerUserId: (sess && sess.userId) || stamped,
-    requireOwner: actorUserId != null,
+    requireOwner: true,
   });
 }
 module.exports.gatewayReplayFrom = gatewayReplayFrom;

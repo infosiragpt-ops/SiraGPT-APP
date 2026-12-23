@@ -26,6 +26,7 @@ const ADVISORY_URL_RE = /^https:\/\/github\.com\/advisories\/GHSA(?:-[23456789cf
 const PACKAGE_RE = /^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]{1,214}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const { PATCHES } = require('../backend/scripts/image-size-security-patch.cjs');
+const { reportBlockedDependencies } = require('./lib/ci-dependency-annotations.cjs');
 const { auditTimeoutMs, runWithAuditRetries } = require('./lib/npm-audit-retry.cjs');
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const natural = (value) => Number.isSafeInteger(value) && value >= 0;
@@ -224,6 +225,7 @@ function runBackendAuditGate({
   root = ROOT,
   run = spawnSync,
   print = (text) => process.stdout.write(text),
+  annotate = reportBlockedDependencies,
   now = Date.now(),
   exceptions = loadExceptions(EXCEPTIONS_FILE, { now }),
 } = {}) {
@@ -252,6 +254,7 @@ function runBackendAuditGate({
   if (classification.excepted.length) {
     print(`[backend-audit] time-boxed exceptions (NOT fixed; owner-approved, they block again when they expire): ${JSON.stringify(classification.excepted)}\n`);
   }
+  annotate('backend', classification.blocked.map((item) => item.advisoryPackage));
   expect(classification.blocked.length === 0, `Unpatched high/critical backend advisories: ${JSON.stringify(classification.blocked)}`);
   let evidence = null;
   if (classification.patchedCandidates.length) {

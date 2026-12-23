@@ -26,6 +26,7 @@ const ESUMMARY = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi';
 
 async function search(query, { maxResults = 5, signal } = {}) {
   const ids = await esearch(query, { maxResults, signal });
+  signal?.throwIfAborted();
   if (ids.length === 0) return [];
   const summaries = await esummary(ids, { signal });
   const out = [];

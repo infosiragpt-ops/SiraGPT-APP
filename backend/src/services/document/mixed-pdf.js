@@ -116,6 +116,22 @@ function censusChunkEnd(source, start) {
 // Reasons only the word/symbol checks (the budgeted, `deep` ones) can give.
 const DEEP_REASONS = new Set(['implausible_words', 'symbol_noise', 'letter_storm']);
 
+// Count UTF-16 code units just as replace(/\s+/g, '').length would, without
+// building another copy for each census chunk. For a header candidate we
+// only need to know whether even the fully unpadded text is too long.
+const UNICODE_SPACE = /\s/;
+function countNonSpace(text, stopAfter = Infinity) {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 32 || (code >= 9 && code <= 13) ||
+      (code >= 160 && UNICODE_SPACE.test(text[i]))) continue;
+    count += 1;
+    if (count > stopAfter) break;
+  }
+  return count;
+}
+
 function* scoreSteps(text, { deep = true } = {}) {
   const source = String(text || '');
   // The glyph census reads the whole page, one STEP_CHARS chunk per step.
@@ -127,7 +143,7 @@ function* scoreSteps(text, { deep = true } = {}) {
   for (let start = 0; start < source.length;) {
     const end = censusChunkEnd(source, start);
     const chunk = start === 0 && end === source.length ? source : source.slice(start, end);
-    nonSpace += chunk.replace(/\s+/g, '').length;
+    nonSpace += countNonSpace(chunk);
     matchLength(chunk, CID_RE, cid);
     matchLength(chunk, REPLACEMENT_RE, fffd);
     matchLength(chunk, PRIVATE_USE_RE, pua);
@@ -199,9 +215,13 @@ function isPageNumberLine(line) {
 // Headers, footers and stamps are short lines; a full sentence repeated
 // across pages is content (a form, a repeated clause), never boilerplate.
 const MAX_BOILERPLATE_LINE = 80;
-// A raw line longer than this can never collapse to a ≤ 80-char line, even
-// with `-layout` padding: it is skipped before it is normalised.
+// Bound pathological layout padding even when it could collapse to a short header.
 const MAX_RAW_LAYER_LINE = 4096;
+
+function tooLongForHeader(line) {
+  return line.length > MAX_RAW_LAYER_LINE ||
+    (line.length > MAX_BOILERPLATE_LINE && countNonSpace(line, MAX_BOILERPLATE_LINE) > MAX_BOILERPLATE_LINE);
+}
 
 /** Each line of `text` to `visit`, with a step (yield) every STEP_CHARS characters. */
 function* eachLine(text, visit) {
@@ -227,7 +247,7 @@ function* countLayerLines(list, counts) {
   for (const p of list) {
     const seen = new Set();
     yield* eachLine(p.text, (line) => {
-      if (line.length > MAX_RAW_LAYER_LINE) return;
+      if (tooLongForHeader(line)) return;
       const n = normalizeLayerLine(line);
       if (n.length < 2 || n.length > MAX_BOILERPLATE_LINE || seen.has(n)) return;
       seen.add(n);
@@ -563,7 +583,7 @@ function isStampOnlyText(text, numPages = 1, { minChars = minPageChars(), pages 
   if (source.trim().length >= 300 * pagesCount) return false;
   const perPage = Array.isArray(pages) && pages.length === pagesCount ? pages.map((page) => String(page || '')) : null;
   const countLine = (map, line, seen) => {
-    if (line.length > MAX_RAW_LAYER_LINE) return;
+    if (tooLongForHeader(line)) return;
     const n = normalizeLayerLine(line);
     if (!n || n.length > MAX_BOILERPLATE_LINE || (seen && seen.has(n))) return;
     if (seen) seen.add(n);

@@ -200,3 +200,20 @@ test('production binding creation uses the PostgreSQL advisory transaction and i
   assert.match(calls[1].sql, /WITH _lock.*pg_advisory_xact_lock/);
   assert.equal(calls[1].args.length, 2);
 });
+
+test('a project moved between lookup and detail must not be reused or re-provisioned', async () => {
+  const base = { userId: 'u1', id: 'p1', brief: { chatId: 'chat-1' }, name: 'A', status: 'ready' };
+  const db = makeDb([base]);
+  for (const changes of [{ brief: { chatId: 'other' } }, { userId: 'other' }, { id: 'p2' }, { brief: null },
+    { deletedAt: new Date() }, { chatId: 'other' }, null]) {
+    let creates = 0;
+    const projects = {
+      getProject: async () => changes === null ? null : { ...base, ...changes },
+      createProject: async () => { creates++; },
+    };
+    const args = { userId: 'u1', chatId: 'chat-1', db, projects };
+    await assert.rejects(binding.findProjectForChat(args), { code: 'coding_project_changed', status: 409 });
+    await assert.rejects(binding.findOrCreateProjectForChat(args), { code: 'coding_project_changed', status: 409 });
+    assert.equal(creates, 0);
+  }
+});

@@ -240,9 +240,15 @@ async function saveInferredProfile({ userId, inferred, prismaClient }) {
   if (!userId || !prismaClient) return false;
   try {
     const user = await prismaClient.user.findUnique({ where: { id: userId }, select: { settings: true } });
+    if (!require('./memory/automatic').automaticMemoryAllowed(user)) return false;
     const prevSettings = (user && typeof user.settings === 'object') ? user.settings : {};
     const nextSettings = { ...prevSettings, inferred };
-    await prismaClient.user.update({ where: { id: userId }, data: { settings: nextSettings } });
+    // The settings object also contains the opt-out. If any setting changed
+    // since this read, skip inference instead of restoring the old copy.
+    await prismaClient.user.update({
+      where: require('./memory/settings-write').settingsSnapshot(userId, user.settings),
+      data: { settings: nextSettings },
+    });
     return true;
   } catch (_err) {
     return false;
@@ -260,6 +266,7 @@ async function inferAndPersistProfile({
   anthropicClient,
   prismaClient,
   previousInferred = null,
+  lease,
   model,
   timeoutMs,
   maxTokens,
@@ -289,7 +296,8 @@ async function inferAndPersistProfile({
   const merged = mergeInferredProfile(previousInferred, sanitized);
   let persisted = false;
   if (userId && prismaClient) {
-    persisted = await saveInferredProfile({ userId, inferred: merged, prismaClient });
+    const save = () => saveInferredProfile({ userId, inferred: merged, prismaClient });
+    persisted = await (lease ? lease.commit(save, false) : save());
   }
   return { ok: true, inferred: merged, persisted, reason: 'inferred' };
 }

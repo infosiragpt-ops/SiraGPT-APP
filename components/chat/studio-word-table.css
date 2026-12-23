@@ -1,0 +1,166 @@
+.layout-bar .word-table-toggle[data-added=true] { background: #3476ff12; color: var(--studio-blue); }
+.layout-bar .word-table-toggle:last-child { margin-left: 0; }
+.table-dimmer { background: #0c152f42; }
+.studio-shell.studio-table-editor {
+  --table-gap: 1.35rem;
+  width: min(51rem, 94vw);
+  height: auto;
+  max-height: min(91dvh, 45rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.studio-table-editor > :not(.table-scroll, .table-import) { flex: none; }
+.studio-table-editor :is(header, footer, h2, .table-axis, .table-style, .table-info, [role=group]) {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.studio-table-editor header { padding: .95rem var(--table-gap) .15rem; gap: .22rem; }
+.studio-table-editor h2 {
+  gap: .65rem;
+  font-weight: 600;
+  font-size: 1.12rem;
+  letter-spacing: -.025em;
+  margin-right: auto;
+}
+.studio-table-editor h2 svg { width: 1.28rem; height: 1.28rem; color: var(--studio-blue); }
+.studio-table-editor :is(header, [role=group]) button { flex: none; width: 2.25rem; min-height: 2.25rem; padding: 0; }
+.studio-table-editor .table-context {
+  padding: 0 var(--table-gap) 1rem;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  font-size: .86rem;
+  color: var(--studio-weak);
+}
+.studio-table-editor .table-controls {
+  border-top: 1px solid var(--studio-edge);
+  padding: 1rem var(--table-gap);
+  display: flex;
+  gap: .75rem;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.table-controls :is(.table-style, .table-axis) { gap: .6rem; }
+.studio-shell.studio-table-editor .table-controls select {
+  min-height: 2.25rem;
+  background-color: var(--studio-tint);
+  width: 7.8rem;
+  padding: .35rem;
+  font-size: .84rem;
+  font-weight: 500;
+}
+.studio-shell.studio-table-editor .table-axis select { width: 5rem; }
+.table-style label {
+  display: flex;
+  align-items: center;
+  line-height: 1.2;
+  font-size: .84rem;
+  gap: .42rem;
+}
+.table-style input { width: 1rem; height: 1rem; accent-color: #1358fa; flex: none; }
+.studio-table-editor .table-style button { color: var(--studio-blue); font-weight: 500; font-size: .84rem; padding-inline: .35rem; }
+.table-axis [role=group] { flex: none; border-radius: .6rem; background: var(--studio-tint); }
+.table-axis button[aria-pressed=true], .table-axis button[aria-pressed=true]:enabled:hover {
+  color: var(--studio-blue);
+  background: #276aff17;
+}
+.studio-table-editor .table-import {
+  padding: 1rem var(--table-gap);
+  border-top: 1px solid var(--studio-edge);
+  font-size: .9rem;
+}
+.studio-table-editor .table-import textarea {
+  display: block;
+  height: min(32dvh, 15rem);
+  margin-top: 1rem;
+  resize: vertical;
+  font-family: ui-monospace, monospace;
+  white-space: pre;
+}
+.studio-table-editor .table-scroll {
+  margin: 0 var(--table-gap);
+  overflow: auto;
+  min-height: min(9rem, 35dvh);
+  border: 1px solid var(--studio-edge);
+  border-radius: .8rem;
+  scroll-padding: 2.45rem 0 0 2.4rem;
+  overscroll-behavior: contain;
+}
+.table-scroll table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
+.table-scroll :is(th, td) { border-right: 1px solid var(--studio-edge); border-bottom: 1px solid var(--studio-edge); padding: 0; }
+.table-scroll tr > :last-child { border-right: 0; }
+.table-scroll tbody tr:last-child > * { border-bottom: 0; }
+.table-scroll th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  height: 2.15rem;
+  background: var(--studio-tint);
+  color: var(--studio-weak);
+  font-size: .77rem;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+.table-scroll th:first-child { width: 2.4rem; left: 0; top: auto; }
+.table-scroll thead th:first-child { top: 0; z-index: 3; color: var(--studio-blue); }
+.table-scroll thead th { z-index: 2; }
+.table-scroll :is(th[data-active=true], tr:focus-within th) { color: var(--studio-blue); }
+.studio-table-editor .table-scroll td input {
+  color: #202a38;
+  background: white;
+  border-radius: 0;
+  border: 0;
+  min-height: 2.9rem;
+  padding: .6rem .7rem;
+}
+.table-scroll table[data-theme=navy] { --cap: #1f3a60; --stripe: #eef4fc; --ink: white; }
+.table-scroll table[data-theme=forest] { --cap: #15564d; --stripe: #ebf6f2; --ink: white; }
+.table-scroll table[data-theme=paper] { --cap: #e8e9ec; --stripe: white; --ink: #15171b; }
+.table-scroll table[data-header=true] tr:nth-child(odd) td input,
+.table-scroll table[data-header=false] tr:nth-child(even) td input { background: var(--stripe); }
+.table-scroll table[data-header=true] tr:first-child td input {
+  background: var(--cap);
+  color: var(--ink);
+  font-weight: 600;
+}
+.studio-table-editor .table-scroll td input:focus { outline: 2px solid #387cff; outline-offset: -2px; }
+.table-info { color: var(--studio-weak); font-size: .8rem; gap: .6rem; padding: .8rem var(--table-gap) 1.1rem; }
+.table-info span:first-child { white-space: nowrap; font-weight: 500; margin-right: auto; }
+.studio-table-editor footer {
+  justify-content: flex-end;
+  border-top: 1px solid var(--studio-edge);
+  padding: .9rem var(--table-gap);
+  gap: .65rem;
+}
+.studio-table-editor button.table-remove { color: #da4248; margin-right: auto; }
+@media (max-width: 810px) {
+  .studio-table-editor .table-controls { padding-block: .75rem; gap: .55rem; }
+  .studio-table-editor :is(.table-axis, .table-style) { width: 100%; gap: .4rem; }
+  .studio-table-editor :is(.table-style button, .table-axis [role=group]) { margin-left: auto; }
+}
+@media (max-width: 540px) {
+  .studio-shell.studio-table-editor {
+    --table-gap: .85rem;
+    width: 100vw;
+    max-height: 100dvh;
+    border-radius: 1.1rem;
+  }
+  .studio-table-editor :is(header, footer) { padding-block: .65rem; gap: .3rem; }
+  .studio-table-editor .table-context { padding-bottom: .7rem; }
+  .studio-table-editor h2 { font-size: 1rem; gap: .38rem; }
+  .studio-table-editor .table-style button span { display: none; }
+  .studio-shell.studio-table-editor .table-controls select { font-size: .88rem; }
+  .studio-table-editor .table-scroll td input, .studio-table-editor .table-import textarea { font-size: 1rem; }
+  .studio-table-editor .table-scroll td input { padding-inline: .36rem; }
+  .table-info { align-items: flex-start; padding-block: .6rem; }
+}
+@media (max-width: 359px) {
+  .studio-shell.studio-table-editor { --table-gap: .5rem; }
+  .studio-shell.studio-table-editor .table-style select { width: 6.15rem; }
+  .studio-shell.studio-table-editor .table-axis select { width: 4.66rem; }
+  .studio-table-editor h2 { font-size: .94rem; }
+  .studio-table-editor h2 svg { display: none; }
+  .studio-table-editor .studio-primary { padding-inline: .5rem; }
+}

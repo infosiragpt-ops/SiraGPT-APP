@@ -40,7 +40,7 @@ describe("generate stream persist-then-poll recovery", () => {
     assert.match(chatSource, /delayMs: 0/)
     assert.doesNotMatch(
       chatSource,
-      /if \(!prev \|\| prev\.id !== activeChat\.id \|\| activeStreamingChatIdsRef\.current\.has\(activeChat\.id\)\) return prev;/,
+      /if \(!prev \|\| prev\.id !== activeChat\.id \|\| streamControllersRef\.current\.has\(activeChat\.id\)\) return prev;/,
     )
     assert.doesNotMatch(
       block.slice(0, 250),
@@ -89,12 +89,25 @@ describe("generate stream persist-then-poll recovery", () => {
   })
 
   it("emits [DONE] from generate finally when persist finished", () => {
-    const idx = generateSource.indexOf("Safari/Cloudflare can drop the socket after persist")
-    assert.ok(idx > 0, "generate finally must mention Safari persist-then-poll")
-    const block = generateSource.slice(idx, idx + 700)
-    assert.match(block, /data: \[DONE\]/)
-    assert.match(block, /streamCompleted/)
-    assert.match(block, /clientGone/)
+    // A reattached client can still be listening after the owner disconnects.
+    // Close after post-filter corrections, while the broadcast wrapper is live.
+    const end = generateSource.indexOf("activeResume.subscribers.clear()")
+    const start = generateSource.lastIndexOf("streamCompleted = true;", end)
+    assert.ok(start > 0 && end > start)
+    const block = generateSource.slice(start, end)
+    // The broadcast writes once. A subscriber that attached before the
+    // writer existed still needs a guarded terminal on a stopped turn.
+    // ai-generate-workspace-http tests count actual frames on both sockets.
+    const terminals = block.split("\n").filter(line => line.includes("data: [DONE]")).map(line => line.trim())
+    assert.equal(terminals.length, 2)
+    assert.match(terminals[0], /turnStop\.writeTerminal\(res, 'data: \[DONE\]\\n\\n'\)/)
+    assert.match(terminals[1], /if \(!subscriber\.writableEnded && stoppedTurn && !activeResume\.doneSent\) subscriber\.write\('data: \[DONE\]\\n\\n'\)/)
+    assert.match(generateSource, /broadcast\(payload\);[\s\S]{0,170}if \(payload === 'data: \[DONE\]\\n\\n'\) activeResume\.doneSent = true;/)
+    assert.ok(block.indexOf("await agentFilters.runPost") > 0)
+    assert.ok(block.indexOf("await agentFilters.runPost") < block.indexOf("data: [DONE]"))
+    assert.ok(block.indexOf("await streamResume.complete") > 0)
+    assert.ok(block.indexOf("await streamResume.complete") < block.indexOf("data: [DONE]"))
+    assert.match(generateSource, /if \(clientGone \|\| res\.destroyed \|\| res\.writableEnded\) return true/)
     assert.match(generateSource, /typeof res\.flush === 'function'/)
   })
 })

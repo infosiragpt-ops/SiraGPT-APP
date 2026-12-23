@@ -24,6 +24,7 @@ const model = {
 }
 
 const chat = {
+  userId: user.id,
   id: "hola-bubble-chat",
   title: "hola",
   model: model.name,

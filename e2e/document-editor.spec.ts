@@ -1,212 +1,150 @@
 import { readFile } from "node:fs/promises"
-import { expect, test, type Page, type Route } from "@playwright/test"
+import JSZip from "jszip"
+import { expect, test } from "@playwright/test"
+import { editorCase, postgresMode, initial, changed, submitted } from "./helpers/text-versions"
 
-/**
- * Document editor E2E — upload → edit → export round trip for the /chat
- * rich-text editor (DocumentEditorPanel).
- *
- * Strategy: mock the backend API (like e2e/document-background-edit.spec.ts)
- * so the flow is deterministic: dropping a file through the composer picker
- * returns a mocked upload response (stable file id), the generated chip's
- * "Editar" action opens the panel, typing produces changes, Exportar produces
- * a client-side .md download with the edited text, and Guardar records
- * POST /files/:id/edit.
- *
- * Defensive early-return (same as e2e/chat-upload.spec.ts): when CI boots
- * unauthenticated, /chat may render a login wall and the composer never
- * mounts — the spec then only asserts the shell rendered something.
- */
+// The regular UI group stubs the HTTP API. The text-ui group bridges the
+// exact same Chromium flows to Express and isolated PostgreSQL for versions.
+// Account authentication, the upload envelope and original read are fixtures.
+test.use({ locale: "es-PE", serviceWorkers: "block" })
+test.describe.configure({ timeout: 120_000 })
+const mode = postgresMode ? "local PostgreSQL" : "mock API"
 
-const DOC_ID = "doc-editor-e2e-doc"
-const DOC_NAME = "informe-e2e.txt"
-
-const ORIGINAL_TEXT = "El documento original de prueba.\n\nSegunda línea con contenido."
-const EDITED_MARKER = "EDICION_E2E_VISIBLE"
-
-const user = {
-  id: "doc-editor-e2e-user",
-  name: "Luis QA",
-  email: "luis.qa@example.com",
-  plan: "PRO",
-  isAdmin: false,
-  isSuperAdmin: false,
-  apiUsage: 0,
-  monthlyLimit: 100_000,
-  createdAt: "2026-08-05T14:00:00.000Z",
-  updatedAt: "2026-08-05T14:00:00.000Z",
-}
-
-const model = {
-  id: "doc-editor-e2e-model",
-  name: "gpt-5",
-  displayName: "GPT-5",
-  provider: "OpenAI",
-  type: "TEXT",
-}
-
-async function fulfillJson(route: Route, payload: unknown, status = 200) {
-  await route.fulfill({
-    status,
-    contentType: "application/json",
-    body: JSON.stringify(payload),
+for (const width of [1440, 390]) test(mode + " · save, export Word and reopen the selected text without touching the upload at " + width, async ({ page }, info) => {
+  await editorCase(page, info, width, async ({ studio, input, dialog, history, open, calls, posts, rows, denied }) => {
+    expect(calls.map(c => c.url)).toEqual(["/api/files/file-fixture/original"])
+    await input.fill(changed)
+    const download = page.waitForEvent("download")
+    await studio.getByTestId("studio-text-word").click()
+    const docx = await download
+    expect(docx.suggestedFilename()).toBe("Informe.docx")
+    const zip = await JSZip.loadAsync(await readFile(await docx.path()))
+    const xml = await zip.file("word/document.xml")!.async("string")
+    expect(xml).toMatch(/>Informe<[\s\S]*>Norte y sur\.<[\s\S]*>Añadido<[\s\S]*en agosto\./)
+    expect(xml).toContain("Heading1")
+    expect(xml).toMatch(/<w:b(?: |\/)/)
+    expect(posts()).toHaveLength(0)
+    await history()
+    const save = dialog.getByTestId("text-version-save")
+    await expect(save).toBeEnabled()
+    await expect(dialog.getByText(/Se creará la versión 1/)).toBeVisible()
+    await page.screenshot({ path: info.outputPath("save-text-" + width + ".png") })
+    await save.click()
+    await expect(dialog.getByTestId("text-version-confirmed")).toHaveText("Versión 1 guardada y comprobada.")
+    expect(posts()).toHaveLength(1)
+    expect(posts()[0]).toMatchObject({ status: 201, body: { expectedVersion: 0, content: submitted } })
+    expect(posts()[0].body?.requestId).toMatch(/^[a-f0-9-]{36}$/)
+    expect(calls.at(-1)?.url).toMatch(/\/versions\/text-[a-f0-9]{64}\/content$/)
+    expect(await rows()).toEqual({ versions: [{ version: 1, content: submitted }] })
+    await denied()
+    await dialog.getByRole("button", { name: "Volver al editor" }).click()
+    await expect(studio).toContainText("Versión 1 guardada y comprobada.")
+    await studio.getByRole("button", { name: "Cerrar editor" }).click()
+    await expect(studio).toHaveCount(0)
+    await open()
+    await expect(input).toHaveValue(initial)
+    await history()
+    await expect(dialog.getByTestId("text-version-save")).toBeDisabled()
+    await dialog.locator('[data-version="1"]').click()
+    await expect(dialog.getByTestId("text-version-preview")).toHaveText(changed, { useInnerText: true })
+    await page.screenshot({ path: info.outputPath("text-history-" + width + ".png") })
+    await dialog.getByTestId("text-version-open").click()
+    await expect(input).toHaveValue(changed)
+    await expect(studio.getByTestId("studio-download")).toBeEnabled()
+    const copy = page.waitForEvent("download")
+    await studio.getByTestId("studio-download").click()
+    const md = await copy
+    expect(md.suggestedFilename()).toBe("Informe-v1.md")
+    expect(await readFile(await md.path(), "utf-8")).toEqual(submitted)
+    expect(posts()).toHaveLength(1)
+    expect(calls.filter(c => c.url.endsWith("/original"))).toHaveLength(2)
   })
-}
+})
 
-function isAuthSurface(url: string) {
-  return /\/(?:login|auth|register|sign[-_]?in)(?:\/|$|\?)/i.test(new URL(url).pathname)
-}
+for (const incident of ["lost", "mismatch"]) test(mode + " · " + incident + " confirmation is resolved by GET after leaving the history dialog", async ({ page }, info) => {
+  await editorCase(page, info, 390, async ({ studio, input, dialog, history, posts, rows, calls }) => {
+    await input.fill(changed)
+    await history()
+    await dialog.getByTestId("text-version-save").click()
+    await expect(dialog.getByTestId("text-version-problem")).toContainText("No se pudo confirmar")
+    await expect(dialog.getByTestId("text-version-confirmed")).toHaveCount(0)
+    await expect(dialog.getByTestId("text-version-save")).toHaveCount(0)
+    expect(posts()).toHaveLength(1)
+    await dialog.getByRole("button", { name: "Cerrar versiones" }).click()
+    await expect(studio).toContainText("Guardado por confirmar")
+    const further = changed + "Borrador posterior"
+    if (incident === "mismatch") await input.fill(further)
+    await history()
+    await expect(dialog.getByTestId("text-version-save")).toHaveCount(0)
+    await dialog.getByTestId("text-version-check").click()
+    await expect(dialog.getByTestId("text-version-confirmed")).toContainText(incident === "lost" ?
+      "Versión 1 guardada y comprobada." : "La copia tiene cambios posteriores.")
+    await dialog.getByRole("button", { name: "Cerrar versiones" }).click()
+    await expect(input).toHaveValue(incident === "lost" ? changed : further)
+    if (incident === "mismatch") await expect(studio).not.toContainText("guardada y comprobada")
+    expect(posts()).toHaveLength(1)
+    expect(calls.at(-2)?.url).toBe("/api/files/file-fixture/text-versions?requestId=" + posts()[0].body?.requestId)
+    expect(calls.at(-1)?.url).toMatch(/\/versions\/text-[a-f0-9]{64}\/content$/)
+    expect(await rows()).toEqual({ versions: [{ version: 1, content: submitted }] })
+  }, { loseAck: incident === "lost", spoofRead: incident === "mismatch" })
+})
 
-/**
- * Installs API mocks so the chat shell can render, the composer upload round
- * trip resolves to a stable file id, the editor load returns extracted text,
- * and every edit POST is recorded for assertion.
- */
-async function installDocumentEditorApi(page: Page) {
-  const editedBodies: Array<Record<string, unknown>> = []
-
-  await page.addInitScript(() => {
-    localStorage.setItem("auth-token", "doc-editor-e2e-token")
-    localStorage.setItem("currentChatId", "doc-editor-e2e-chat")
+test(mode + " · another writer wins, review before resubmitting and explicitly preserve the draft", async ({ page }, info) => {
+  await editorCase(page, info, 1440, async ({ dialog, input, history, rows, posts, competing }) => {
+    await input.fill(changed)
+    await history()
+    await competing()
+    await dialog.getByTestId("text-version-save").click()
+    await expect(dialog.getByTestId("text-version-problem")).toContainText("Hay una versión nueva.")
+    await expect(dialog.getByTestId("text-version-confirmed")).toHaveCount(0)
+    expect(posts().map(p => p.status)).toEqual([409])
+    expect(await rows()).toEqual({ versions: [{ version: 1, content: "Edición paralela" }] })
+    await dialog.getByRole("button", { name: "Actualizar" }).click()
+    await dialog.locator('[data-version="1"]').click()
+    await expect(dialog.getByTestId("text-version-preview")).toHaveText("Edición paralela")
+    const confirmation = new Promise<string>(resolve => page.once("dialog", async d => {
+      await d.dismiss()
+      resolve(d.message())
+    }))
+    await dialog.getByTestId("text-version-open").click()
+    expect(await confirmation).toContain("Se descartarán los cambios")
+    await dialog.getByRole("button", { name: "Volver a versiones" }).click()
+    await expect(dialog.getByText(/Se creará la versión 2/)).toBeVisible()
+    await dialog.getByTestId("text-version-save").click()
+    await expect(dialog.getByTestId("text-version-confirmed")).toHaveText("Versión 2 guardada y comprobada.")
+    await dialog.getByRole("button", { name: "Volver al editor" }).click()
+    await expect(input).toHaveValue(changed)
+    expect(posts().map(p => [p.status, p.body?.expectedVersion])).toEqual([[409, 0], [201, 1]])
+    expect(await rows()).toEqual({ versions: [
+      { version: 1, content: "Edición paralela" }, { version: 2, content: submitted },
+    ] })
   })
+})
 
-  const chatPayload = () => ({
-    id: "doc-editor-e2e-chat",
-    title: "Editor de documentos E2E",
-    model: model.name,
-    createdAt: "2026-08-05T14:00:00.000Z",
-    updatedAt: "2026-08-05T14:00:03.000Z",
-    messages: [],
-  })
-
-  const handleApiRoute = async (route: Route) => {
-    const request = route.request()
-    const url = new URL(request.url())
-    const path = url.pathname.replace(/^\/api(?=\/|$)/, "")
-
-    if (path === "/auth/me") return fulfillJson(route, { user })
-    if (path === "/health" && request.method() === "HEAD") return route.fulfill({ status: 204 })
-    if (path === "/health") return fulfillJson(route, { status: "healthy" })
-    if (path === "/ai/models") return fulfillJson(route, { models: [model] })
-    if (path === "/payments/subscription") {
-      return fulfillJson(route, { plan: "PRO", status: "active", subscription: null, apiUsage: 0, monthlyLimit: 100_000 })
-    }
-    if (path === "/chats" && request.method() === "GET") {
-      return fulfillJson(route, { chats: [chatPayload()], pagination: { page: 1, limit: 20, total: 1, pages: 1 } })
-    }
-    if (path === "/chats/doc-editor-e2e-chat" && request.method() === "GET") {
-      return fulfillJson(route, { chat: chatPayload() })
-    }
-    if (path === "/chats/doc-editor-e2e-chat/pending-stream" && request.method() === "GET") {
-      return fulfillJson(route, { ok: true, pending: null, activeTasks: [], latestTask: null })
-    }
-    // Composer upload round trip → stable mocked file id.
-    if (path === "/files/upload" && request.method() === "POST") {
-      return fulfillJson(route, {
-        files: [{ id: DOC_ID, name: DOC_NAME, originalName: DOC_NAME, mimeType: "text/plain", size: 64, status: "ready", url: null }],
-        failed: [],
-        batchId: "batch-e2e",
-      }, 200)
-    }
-    // Editor content load — extracted text of the uploaded file.
-    if (path === `/files/${DOC_ID}/content` && request.method() === "GET") {
-      return route.fulfill({ status: 200, contentType: "text/plain; charset=utf-8", body: ORIGINAL_TEXT })
-    }
-    // Persist the edit → record the new version.
-    if (path === `/files/${DOC_ID}/edit` && request.method() === "POST") {
-      editedBodies.push(request.postDataJSON?.() || {})
-      return fulfillJson(route, {
-        fileId: DOC_ID,
-        version: {
-          id: "v-e2e-1",
-          version: 1,
-          filename: DOC_NAME,
-          summary: "Edición manual desde el editor de documentos",
-          validationPassed: true,
-          createdAt: "2026-08-05T14:05:00.000Z",
-          downloadUrl: null,
-        },
-      }, 201)
-    }
-    // Message persistence and unrelated chat bootstrap calls: acknowledge.
-    return fulfillJson(route, { ok: true })
-  }
-
-  await page.route("**/api/**", handleApiRoute)
-  await page.route("http://localhost:5000/**", handleApiRoute)
-
-  return { editedBodies }
-}
-
-test("upload → Editar → exportar .md → Guardar (nueva versión)", async ({ page }) => {
-  test.setTimeout(120_000)
-  await page.setViewportSize({ width: 1440, height: 900 })
-  const api = await installDocumentEditorApi(page)
-
-  await page.goto("/agentes", { waitUntil: "domcontentloaded", timeout: 120_000 })
-
-  if (isAuthSurface(page.url())) {
-    const bodyText = await page.locator("body").innerText()
-    expect(bodyText.trim().length, "auth surface should render visible text").toBeGreaterThan(20)
-    return
-  }
-
-  // Without a session the composer (and file input) may never mount — treat
-  // "shell rendered" as the defensive pass, mirroring chat-upload.spec.ts.
-  await page.locator('[data-testid="chat-composer-surface"], input[type="file"]').first().waitFor({ state: "visible", timeout: 60_000 }).catch(() => null)
-  const fileInput = page.locator('input[type="file"]').first()
-  if ((await fileInput.count()) === 0) {
-    const title = await page.title()
-    expect(title.trim().length, "chat shell should still set a document title").toBeGreaterThan(0)
-    return
-  }
-
-  await fileInput.setInputFiles({
-    name: DOC_NAME,
-    mimeType: "text/plain",
-    buffer: Buffer.from(ORIGINAL_TEXT, "utf-8"),
-  })
-
-  // Chip appears with the mocked id → "Editar documento" action is available.
-  const editButton = page.getByRole("button", { name: "Editar documento" }).first()
-  await expect(editButton).toBeVisible({ timeout: 120_000 }).catch(() => null)
-  if (!(await editButton.isVisible().catch(() => false))) {
-    const title = await page.title()
-    expect(title.trim().length, "chat shell should still set a document title").toBeGreaterThan(0)
-    return
-  }
-
-  await editButton.click()
-  const dialog = page.getByRole("dialog")
-  await expect(dialog).toBeVisible({ timeout: 30_000 })
-
-  // The editor body is contenteditable and carries the original extracted text.
-  const editor = dialog.locator('[contenteditable="true"]').first()
-  await expect(editor).toBeVisible({ timeout: 30_000 })
-  await expect(editor).toContainText(/El documento original de prueba/, { timeout: 30_000 })
-
-  // Make a visible edit at the end of the document.
-  await editor.click()
-  await page.keyboard.press("Control+End")
-  await page.keyboard.type(`\n\n${EDITED_MARKER}`)
-
-  // Exportar → Word (.docx) produces a client-side download (contents proven
-  // in unit tests; here we assert the download fires).
-  const downloadPromise = page.waitForEvent("download", { timeout: 30_000 }).catch(() => null)
-  await dialog.getByRole("button", { name: "Exportar" }).click()
-  await dialog.getByRole("menuitem", { name: /Word/ }).click()
-  const download = await downloadPromise
-  if (download) {
-    expect(download.suggestedFilename()).toMatch(/\.docx$/i)
-    const downloadPath = await download.path()
-    expect(downloadPath).not.toBeNull()
-  }
-
-  // Guardar persists the edit and closes the panel.
-  await dialog.getByRole("button", { name: "Guardar" }).click()
-  await expect(dialog).not.toBeVisible({ timeout: 30_000 }).catch(() => null)
-
-  expect(api.editedBodies.length, "POST /files/:id/edit must have been called").toBeGreaterThan(0)
-  if (api.editedBodies.length > 0) {
-    expect(String(api.editedBodies[0].content || "")).toContain(EDITED_MARKER)
-  }
+if (!postgresMode) test("literal text stays literal in Word and a local file with the same name loses access to history", async ({ page }, info) => {
+  await editorCase(page, info, 320, async ({ studio, input, history, dialog, calls, posts }) => {
+    const text = "# Esto no es un título\n**ni una negrita**\n \tFin"
+    await input.fill(text)
+    await history()
+    await expect(dialog.getByTestId("text-version-save")).toBeEnabled()
+    await dialog.getByRole("button", { name: "Cerrar versiones" }).click()
+    const download = page.waitForEvent("download")
+    await studio.getByTestId("studio-text-word").click()
+    const word = await download
+    const zip = await JSZip.loadAsync(await readFile(await word.path()))
+    const xml = await zip.file("word/document.xml")!.async("string")
+    expect(xml).toContain("# Esto no es un título")
+    expect(xml).toContain("**ni una negrita**")
+    expect(xml).toContain("<w:tab")
+    expect(xml).not.toContain("Heading1")
+    page.once("dialog", d => d.accept())
+    await studio.getByTestId("studio-picker").setInputFiles({
+      name: "Informe.txt", mimeType: "text/plain", buffer: Buffer.from("Un archivo nuevo"),
+    })
+    await expect(input).toHaveValue("Un archivo nuevo")
+    await expect(studio.getByTestId("studio-versions")).toHaveCount(0)
+    await expect(studio.getByTestId("studio-text-word")).toBeVisible()
+    expect(posts()).toHaveLength(0)
+    expect(calls.map(c => c.url)).toEqual(["/api/files/file-fixture/original", "/api/files/file-fixture/text-versions"])
+  }, { name: "Informe.txt" })
 })

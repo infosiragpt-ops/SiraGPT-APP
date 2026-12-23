@@ -1,3 +1,5 @@
+import { declinesWebSearch } from "../backend/src/services/computer/web-search-directive"
+
 const SOURCE_PATTERN = /\b(?:openalex|crossref|pubmed|europe\s*pmc|scielo|redalyc|semantic\s+scholar|web\s+of\s+science|scopus|doaj|arxiv|bioarxiv|biorxiv|medrxiv|dblp|datacite|core)\b/i
 const IDENTIFIER_PATTERN = /\bdoi\b|10\.\d{4,9}\/[\w.()/:;-]+/i
 const RESEARCH_PATTERN = /\b(?:cientific[oa]s?|acad[eé]mic[oa]s?|bibliogr[aá]fic[oa]s?|literatura\s+cient[ií]fica|evidencia\s+cient[ií]fica|peer[- ]reviewed)\b/i
@@ -47,7 +49,7 @@ export function shouldUseDedicatedAcademicSearch(
     customGpt?: CustomGptRoutingContext
   } = {},
 ): boolean {
-  if (Math.max(0, Number(options.attachmentCount) || 0) > 0) return false
+  if (Math.max(0, Number(options.attachmentCount) || 0) > 0 || declinesWebSearch(value)) return false
 
   const customGpt = options.customGpt
   const customGptId = String(options.customGptId || customGpt?.id || "").trim()

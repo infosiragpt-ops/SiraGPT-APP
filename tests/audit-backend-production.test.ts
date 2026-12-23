@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 const gate = require(path.join(process.cwd(), 'scripts/audit-backend-production.cjs'))
+const { reportBlockedDependencies } = require(path.join(process.cwd(), 'scripts/lib/ci-dependency-annotations.cjs'))
 const { PATCHES } = require(path.join(process.cwd(), 'backend/scripts/image-size-security-patch.cjs'))
 const { isTransientAuditError } = require(path.join(process.cwd(), 'scripts/lib/npm-audit-retry.cjs'))
 const clone = (value: any) => structuredClone(value)
@@ -30,9 +31,18 @@ function patchEvidence() {
     advisories: gate.ALLOWED_URLS.map((url: string) => url.split('/').pop()),
     copies: [{ path: 'image-size', version: '1.2.1', files: PATCHES.map((patch: any) => ({ file: patch.file, sha256: patch.afterSha256 })) }] }
 }
+// Exercise the real Actions formatter without publishing fixture findings to the runner.
+function captureOutput(output: string[]) {
+  const print = (text: string) => output.push(text)
+  return {
+    print,
+    annotate: (workspace: string, names: string[]) =>
+      reportBlockedDependencies(workspace, names, { GITHUB_ACTIONS: 'true' }, print),
+  }
+}
 function invoke(report: any, { status = 1, patch = patchEvidence(), patchStatus = 0, patchError = undefined, exceptions = [], now = Date.now() }: any = {}) {
   const commands: any[] = []; const output: string[] = []
-  const result = gate.runBackendAuditGate({ exceptions, now, print: (text: string) => output.push(text), run: (command: string, args: string[]) => {
+  const result = gate.runBackendAuditGate({ exceptions, now, ...captureOutput(output), run: (command: string, args: string[]) => {
     commands.push({ command, args })
     if (command === 'npm') return { status, stdout: JSON.stringify(report) }
     return { status: patchStatus, error: patchError, stdout: typeof patch === 'string' ? patch : JSON.stringify(patch) }
@@ -60,13 +70,24 @@ function zodReport({ level = 'high', url = ZOD_URL, nodes = ['node_modules/zod']
 function runWithExceptions(report: any, exceptions: any[], now = NOW) {
   const output: string[] = []
   try {
-    const result = gate.runBackendAuditGate({ exceptions, now, print: (text: string) => output.push(text),
+    const result = gate.runBackendAuditGate({ exceptions, now, ...captureOutput(output),
       run: (command: string) => command === 'npm'
         ? { status: 1, stdout: JSON.stringify(report) }
         : { status: 0, stdout: JSON.stringify(patchEvidence()) } })
     return { result, output, error: null as any }
   } catch (error) { return { result: null as any, output, error: error as any } }
 }
+
+test('the mock gate captures one Actions annotation for a blocked dependency reached through three packages', () => {
+  const { error, output } = runWithExceptions(zodReport(), [])
+  assert.equal(error?.code, 'BACKEND_AUDIT_BLOCKED')
+  assert.deepEqual(output.filter(line => line.startsWith('::error')), [
+    '::error file=backend/package-lock.json,title=Production dependency check::Review locked dependency zod',
+  ])
+  const approved = runWithExceptions(zodReport(), [zodException()])
+  assert.equal(approved.error, null)
+  assert.equal(approved.output.some(line => line.startsWith('::error')), false)
+})
 
 test('exact image advisories resolve through transitive strings only with verified installed hashes', () => {
   const report = imageReport(); const original = clone(report)
@@ -140,7 +161,7 @@ test('npm non-JSON, missing output, network failure, signal or unsupported exit 
     { status: 0, stdout: '{}' }, { status: 1, stdout: 'not JSON' }, { status: 1, stdout: '' },
     { status: 1, stdout: JSON.stringify(imageReport()), error: new Error('network') },
     { status: 1, stdout: JSON.stringify(imageReport()), signal: 'SIGTERM' },
-  ]) assert.throws(() => gate.runBackendAuditGate({ run: () => result, print: () => {} }))
+  ]) assert.throws(() => gate.runBackendAuditGate({ run: () => result, ...captureOutput([]) }))
 })
 
 test('missing, failed or malformed patch verification never grants the exception', () => {

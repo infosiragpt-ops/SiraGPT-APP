@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import path from "node:path"
+import { pinScope } from "../lib/agentes-coding/editor-pins"
 import { describe, it } from "node:test"
 
 const chat = readFileSync(path.join(process.cwd(), "components/chat-interface-enhanced.tsx"), "utf8")
@@ -27,6 +28,27 @@ describe("composer tools menu", () => {
     assert.match(header, /void openCodePanel\(\)/)
     assert.match(header, /disabled=\{codeOpening\}/)
     assert.match(chat, /chatId=\{currentChat.id\} userId=\{user\?\.id\}/)
-    assert.ok(chat.includes("key={`${user?.id || 'anon'}:${currentChat.id}`}"), "account changes must remount the access-gated editor")
+    assert.match(chat, /const codeDraftBuffer = useEditorDraftBuffer\(user\?\.id, currentChat\?\.id, codeWorkspace\?\.projectId\)/)
+    assert.match(chat, /<ChatCodingPanel key=\{codeDraftBuffer\?\.scope\}[^>]*draftBuffer=\{codeDraftBuffer\}/,
+      "the access-gated editor must remount using the active draft scope")
+  })
+
+  it("resets the editor on any owner, chat or project change, even when IDs contain delimiters", () => {
+    const active = pinScope("team:a", "chat", "repo:1")
+    assert.ok(active)
+    assert.equal(active, pinScope("team:a", "chat", "repo:1"))
+    for (const other of [
+      pinScope("team:b", "chat", "repo:1"),
+      pinScope("team:a", "other", "repo:1"),
+      pinScope("team:a", "chat", "repo:2"),
+      pinScope("team", "a:chat", "repo:1"),
+      pinScope("team:a", "chat:repo", "1"),
+    ]) {
+      assert.ok(other)
+      assert.notEqual(active, other)
+    }
+    assert.equal(pinScope(undefined, "chat", "repo:1"), null)
+    assert.equal(pinScope("team:a", undefined, "repo:1"), null)
+    assert.equal(pinScope("team:a", "chat", null), null)
   })
 })

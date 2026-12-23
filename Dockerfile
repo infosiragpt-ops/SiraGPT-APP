@@ -25,7 +25,7 @@ ENV PUPPETEER_SKIP_DOWNLOAD=1 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 # Install deps separately for layer caching
 COPY package.json package-lock.json ./
 COPY backend/package.json backend/package-lock.json ./backend/
-COPY backend/scripts/image-size-security-patch.cjs ./backend/scripts/
+COPY backend/scripts/image-size-security-patch.cjs backend/scripts/selector-dom-adapter.cjs ./backend/scripts/
 RUN for attempt in 1 2 3; do \
       npm ci --legacy-peer-deps --prefer-offline --no-audit --no-fund && break; \
       status=$?; \
@@ -99,6 +99,9 @@ ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV HOSTNAME=0.0.0.0
 ENV PORT=3000
+# Next owns /api/health/ready before rewrites. A relative public API URL
+# cannot identify the sibling backend from inside this frontend container.
+ENV SIRA_DOCKER_HEALTH_ORIGIN=http://backend:5000
 
 # ─── Copy standalone output ─────────────────────────────────
 # Next.js `output: 'standalone'` copies minimal runtime files:

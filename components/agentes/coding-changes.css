@@ -1,0 +1,102 @@
+/* The editor can occupy half a laptop screen or share a phone with the
+   explorer. Use the available editor width and keep the whole review scrollable. */
+.code-changes {
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  scroll-padding-block: 9px;
+}
+.code-changes-head,
+.code-publish { flex: none; padding-block: 10px; }
+.code-changes-base { min-width: 0; }
+.code-changes-head button,
+.code-publish :is(input, button, a) {
+  min-height: 36px;
+  line-height: 1.3;
+  font-size: 13px;
+}
+.code-changes-head svg,
+.code-publish > svg { flex: none; color: var(--code-muted); }
+.code-changes :is(button, a, input, pre, .code-publish-plan):focus-visible {
+  outline: 2px solid var(--code-accent);
+  outline-offset: -2px;
+}
+.code-changes button:disabled { cursor: not-allowed; }
+.code-changes-head button:not(:disabled):hover,
+.code-changes-list button:hover { background-color: var(--code-hover); }
+
+.code-changes-main {
+  display: grid;
+  grid-template-columns: clamp(168px, 31%, 265px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  flex: 1 0 178px;
+  min-height: 0;
+}
+.code-changes-list,
+.code-changes-diff {
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  margin: 0;
+  scrollbar-width: thin;
+}
+.code-changes-list {
+  padding: 5px;
+  border-inline-end-width: 1px;
+  background: var(--code-panel);
+}
+.code-changes-list button {
+  min-height: 36px;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+.code-changes-list button[aria-pressed="true"] {
+  color: var(--code-accent);
+  background: var(--code-active);
+  box-shadow: inset 2px 0 var(--code-accent);
+}
+.code-changes-diff {
+  padding: 5px 12px 16px;
+  font-size: 12px;
+  tab-size: 2;
+}
+.code-changes-diff > div { min-width: 100%; width: max-content; }
+.code-publish input { flex: 1 1 13em; }
+.code-publish button { height: auto; padding-block: 6px; }
+.code-publish[data-review=true] input { flex-basis: calc(100% - 44px); }
+.code-publish-plan {
+  flex-basis: 100%;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--code-panel);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.code-publish-plan strong { margin-bottom: 2px; }
+.code-publish [role=alert] { flex-basis: 100%; }
+
+@container codearea (max-width: 515px) {
+  .code-changes-head, .code-publish { padding: 8px; gap: 6px; }
+  .code-changes-head button,
+  .code-changes-list button,
+  .code-publish :is(input, button, a) { min-height: 44px; min-width: 44px; }
+  .code-changes-main {
+    flex-basis: 226px;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(120px, 1fr);
+  }
+  .code-changes-list {
+    max-height: 100px;
+    border-inline-end-width: 0;
+    border-bottom-width: 1px;
+  }
+  .code-changes-diff { padding-inline: 8px; }
+  .code-publish input { font-size: 16px; flex-basis: 140px; }
+  .code-publish button { flex: 1 0 auto; }
+}
+@container codearea (max-width: 290px) {
+  .code-changes-base { flex: 1 1 calc(100% - 22px); }
+  .code-publish input { flex-basis: calc(100% - 22px); }
+  .code-publish button { flex: 1 1 100%; }
+}

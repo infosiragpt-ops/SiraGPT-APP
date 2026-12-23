@@ -622,6 +622,138 @@ def expected_ooxml(original: Path, operations: list, destination: Path, fmt: str
     return destination
 
 
+HIGHLIGHT_INK = {'amber': 'ffd100', 'mint': '2bd982', 'blue': '2ea3ff'}
+
+
+def highlight_locations(item: dict, text: str):
+    """Find whole-word matches in the original crop, in upright reading order."""
+    from pypdf import PdfReader, PdfWriter
+    from unicodedata import normalize
+    from math import isfinite
+    reader = PdfReader(item['path'], strict=True)
+    require(1 <= len(reader.pages) <= 150 and not reader.is_encrypted, 'PDF_PLAN', 'Unsupported PDF.')
+    require(not any(key in reader.trailer['/Root'] for key in ('/AcroForm', '/Perms')),
+            'PDF_PLAN', 'Interactive forms and signatures cannot be highlighted.')
+    wanted = text.split()
+    require(bool(wanted) and len(text) <= 300 and ' '.join(wanted) == text, 'PDF_PLAN', 'Invalid highlight phrase.')
+    with tempfile.TemporaryDirectory() as temp:
+        upright = Path(temp) / 'upright.pdf'
+        writer = PdfWriter()
+        writer.clone_document_from_reader(reader)
+        for page in writer.pages:
+            require(page.rotation % 90 == 0 and page.user_unit == 1, 'PDF_PLAN', 'Unrecognized PDF coordinate space.')
+            page.rotation = 0
+        writer.write(str(upright))
+        writer.close()
+        data = command(['pdftotext', '-bbox-layout', '-cropbox', '-enc', 'UTF-8', str(upright), '-'], timeout=30)
+    body = xml(re.sub(rb'<!DOCTYPE[^>]*>', b'', data))
+    ns = {'h': 'http://www.w3.org/1999/xhtml'}
+    pages = body.findall('.//h:page', ns)
+    require(len(pages) == len(reader.pages), 'PDF_PLAN', 'Page count differs between PDF readers.')
+    found = []
+    total = 0
+    for page_index, node in enumerate(pages):
+        page = reader.pages[page_index]
+        left, bottom, right, top = map(float, page.cropbox)
+        require(1 <= right - left <= 14400 and 1 <= top - bottom <= 14400 and
+                abs(right - left - float(node.get('width', '0'))) <= .05 and
+                abs(top - bottom - float(node.get('height', '0'))) <= .05 and
+                page.mediabox.left <= left < right <= page.mediabox.right and
+                page.mediabox.bottom <= bottom < top <= page.mediabox.top,
+                'PDF_PLAN', 'The visible page box is not reliable.')
+        regions = []
+        for line in node.findall('.//h:line', ns):
+            words = line.findall('h:word', ns)
+            tokens = [normalize('NFC', ''.join(word.itertext())) for word in words]
+            for start in range(len(tokens) - len(wanted) + 1):
+                if tokens[start:start + len(wanted)] != wanted:
+                    continue
+                boxes = [tuple(float(word.get(key, 'nan')) for key in ('xMin', 'yMin', 'xMax', 'yMax'))
+                         for word in words[start:start + len(wanted)]]
+                require(all(all(isfinite(n) for n in box) and box[0] < box[2] and box[1] < box[3]
+                            for box in boxes), 'PDF_PLAN', 'Invalid word coordinates.')
+                total += 1
+                require(total <= 4096, 'PDF_PLAN', 'Too many possible occurrences.')
+                rect = [left + min(b[0] for b in boxes), top - max(b[3] for b in boxes),
+                        left + max(b[2] for b in boxes), top - min(b[1] for b in boxes)]
+                valid = (left <= rect[0] <= rect[2] - 1 and rect[2] <= right and
+                         bottom <= rect[1] <= rect[3] - 1 and rect[3] <= top and
+                         all(a[2] <= b[0] + .2 for a, b in zip(boxes, boxes[1:])) and
+                         max(b[1] for b in boxes) < min(b[3] for b in boxes))
+                regions.append(([round(n, 3) for n in rect], valid))
+        regions.sort(key=lambda pair: (-pair[0][3], pair[0][0]))
+        found.append(regions)
+    return found
+
+
+def highlight_operations(item: dict, request: dict):
+    if request.get('kind') == 'highlight_clarify':
+        return []
+    scope = request['scope']
+    text = request['needle']
+    places = highlight_locations(item, text)
+    page = scope.get('page')
+    if page == 'last':
+        page = len(places)
+    selected = [(p, rank, rect, valid) for p, group in enumerate(places, 1) if page is None or page == p
+                for rank, (rect, valid) in enumerate(group, 1)]
+    occurrence = scope.get('occurrence')
+    if occurrence == 'last':
+        occurrence = len(selected)
+    if occurrence is not None:
+        if type(occurrence) is not int or occurrence < 1 or occurrence > len(selected) or scope.get('every'):
+            return []
+        selected = [selected[occurrence - 1]]
+    elif len(selected) != 1 and not scope.get('every'):
+        return []
+    if len(selected) > 100 or not all(valid for _, _, _, valid in selected):
+        return []
+    return [{'kind': 'pdf_highlight', 'inputId': item['id'], 'id': 'hl-' + str(index), 'page': p,
+             'occurrence': rank, 'text': text, 'rect': rect, 'color': request['color'], 'comment': request['comment']}
+            for index, (p, rank, rect, _) in enumerate(selected, 1)]
+
+
+def expected_highlights(inputs: list, operations: list, destination: Path) -> Path:
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.annotations import Highlight
+    from pypdf.generic import ArrayObject, FloatObject, TextStringObject, NameObject
+    require(len(inputs) == 1 and 1 <= len(operations) <= 100 and
+            all(e['kind'] == 'pdf_highlight' for e in operations), 'PDF_PLAN', 'Do not mix highlights with page edits.')
+    original = inputs[0]
+    reader = PdfReader(original['path'], strict=True)
+    first = operations[0]
+    places = highlight_locations(original, first['text'])
+    occupied = {}
+    writer = PdfWriter()
+    writer.clone_document_from_reader(reader)
+    for edit in operations:
+        page, rank = edit['page'], edit['occurrence']
+        require(edit['inputId'] == original['id'] and edit['text'] == first['text'] and
+                edit['color'] == first['color'] and edit['color'] in HIGHLIGHT_INK and
+                edit['comment'] == first['comment'] and len(edit['comment']) <= 1000 and
+                type(page) is int and 1 <= page <= len(places) and type(rank) is int and
+                1 <= rank <= len(places[page - 1]), 'PDF_PLAN', 'Inconsistent highlight request.')
+        rect, valid = places[page - 1][rank - 1]
+        require(valid and edit['rect'] == rect, 'PDF_PLAN', 'Annotation does not match the original phrase.')
+        left, bottom, right, top = rect
+        if page not in occupied:
+            existing = reader.pages[page - 1].get('/Annots')
+            occupied[page] = [list(map(float, raw.get_object()['/Rect']))
+                              for raw in (existing.get_object() if existing else [])
+                              if raw.get_object().get('/Subtype') == '/Highlight']
+        require(not any(a < right and left < c and b < top and bottom < d for a, b, c, d in occupied[page]),
+                'PDF_PLAN', 'Highlights cannot overlap.')
+        occupied[page].append(rect)
+        quad = [left, top, right, top, left, bottom, right, bottom]
+        annotation = Highlight(rect=tuple(rect), quad_points=ArrayObject(FloatObject(n) for n in quad),
+                               highlight_color=HIGHLIGHT_INK[edit['color']], printing=True)
+        annotation[NameObject('/Contents')] = TextStringObject(edit['comment'])
+        writer.add_annotation(page_number=page - 1, annotation=annotation)
+    writer.write(str(destination))
+    writer.close()
+    return destination
+
+
 def expected_pdf(inputs: list, operations: list, destination: Path) -> Path:
     """Build a validator-owned baseline from pristine inputs, not model outputs.
 
@@ -631,6 +763,8 @@ def expected_pdf(inputs: list, operations: list, destination: Path) -> Path:
     from pypdf import PdfReader, PdfWriter
     from reportlab.pdfgen import canvas
     from reportlab.pdfbase.pdfmetrics import stringWidth
+    if any(e['kind'] == 'pdf_highlight' for e in operations):
+        return expected_highlights(inputs, operations, destination)
     by_id = {item['id']: item for item in inputs}
     merges = [e for e in operations if e['kind'] == 'pdf_merge']
     require(len(merges) <= 1, 'PDF_PLAN', 'Only one explicit merge is allowed.')
@@ -683,7 +817,7 @@ def expected_pdf(inputs: list, operations: list, destination: Path) -> Path:
     return destination
 
 
-def pdf_structure(expected: Path, output: Path):
+def pdf_structure(expected: Path, output: Path, *, preserve_streams: bool = False):
     from pypdf import PdfReader
     first, second = PdfReader(str(expected), strict=True), PdfReader(str(output), strict=True)
     require(len(first.pages) == len(second.pages), 'PDF_PAGE_COUNT', 'PDF page count differs from the approved operations.')
@@ -693,6 +827,21 @@ def pdf_structure(expected: Path, output: Path):
     for a, b in zip(first.pages, second.pages):
         for key in (set(a) | set(b)) - {'/Parent', '/Contents', '/Resources'}:
             require(pdf_object(a.get(key)) == pdf_object(b.get(key)), 'PDF_OBJECT_CHANGED', 'Unplanned PDF page object or annotation changed.')
+        if preserve_streams:
+            # A highlight may only append annotations. Identical pixels and text
+            # cannot by themselves rule out changed drawing instructions.
+            require(pdf_object(a.get('/Contents')) == pdf_object(b.get('/Contents')),
+                    'PDF_CONTENT_CHANGED', 'A highlight cannot change page content.')
+            # /P is a back-reference and excluded from recursive comparisons.
+            # Compare its presence and binding separately, including old notes.
+            references = a['/Annots'] if '/Annots' in a else []
+            candidates = b['/Annots'] if '/Annots' in b else []
+            require(len(references) == len(candidates), 'PDF_OBJECT_CHANGED', 'Annotation count changed.')
+            for reference, candidate in zip(references, candidates):
+                previous, current = reference.get_object(), candidate.get_object()
+                require(('/P' in previous) == ('/P' in current) and
+                        ('/P' not in current or current.get('/P') == b.indirect_reference),
+                        'PDF_ANNOTATION_PAGE', 'Annotation points to a different page.')
         # Resource names can be rewritten by a PDF writer; compare resolved
         # content instead of trusting resource object IDs or font names alone.
         require(pdf_object(a.get('/Resources')) == pdf_object(b.get('/Resources')),
@@ -790,6 +939,9 @@ def run(request: dict) -> dict:
             'parts': {part: digest(data) for part, data in parts.items()}}}
     if request['command'] == 'inspect':
         inventories = [{'id': item['id'], **inspect(Path(item['path']), item['name'])} for item in inputs]
+        if 'highlight' in request:
+            require(len(inputs) == 1 and inventories[0]['format'] == 'pdf', 'PDF_PLAN', 'Select one PDF to highlight.')
+            inventories[0]['pdfHighlights'] = highlight_operations(inputs[0], request['highlight'])
         return {'ok': True, 'inventories': inventories}
     require(request['command'] == 'validate', 'COMMAND_INVALID', 'Unknown validator command.')
     output = Path(request['outputPath']).resolve()
@@ -812,7 +964,7 @@ def run(request: dict) -> dict:
             if pdf_mode:
                 require(all(i['format'] == 'pdf' for i in inventories.values()), 'PDF_INPUT_FORMAT', 'Merge inputs must all be PDFs.')
                 expected = expected_pdf(inputs, plan['edits'], work / 'expected.pdf')
-                checks = pdf_structure(expected, output)
+                checks = pdf_structure(expected, output, preserve_streams=plan['edits'][0]['kind'] == 'pdf_highlight')
                 operations = []
             else:
                 require(len(inputs) == 1, 'MULTIPLE_OUTPUT_UNSUPPORTED', 'Phase one supports multiple inputs only for an explicit PDF merge.')

@@ -296,6 +296,23 @@ test('search does NOT retry a 401 auth error (fails fast, single fetch)', async 
   assert.equal(n, 1, 'auth errors must not be retried');
 });
 
+test('Stop during Brave backoff clears the delay and suppresses the second fetch', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  process.env[KEY_ENV] = 'fixture';
+  delete process.env.BRAVE_SEARCH_RETRY_DISABLED;
+  fetchImpl = async () => jsonResponse({}, { status: 503 });
+  const parent = new AbortController();
+  const answer = brave.search('example', { signal: parent.signal });
+  await require('node:timers/promises').setImmediate();
+  assert.equal(fetchCalls.length, 1);
+  parent.abort();
+  await assert.rejects(answer, { name: 'AbortError' });
+  assert.equal(require('node:events').getEventListeners(parent.signal, 'abort').length, 0);
+  t.mock.timers.tick(10000);
+  await require('node:timers/promises').setImmediate();
+  assert.equal(fetchCalls.length, 1);
+});
+
 // ── adapter forwards freshness + separates cache buckets ─────────────
 
 test('adapter forwards freshness to providers and caches fresh/non-fresh separately', async () => {

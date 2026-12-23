@@ -59,15 +59,22 @@ describe("chat composer input robustness", () => {
     assert.match(source, /if \(e\.key !== "\?" && !\(e\.key === "\/" && e\.shiftKey\)\) return;/)
   })
 
-  it("gives the slash-command text back on failure with Spanish copy", () => {
-    assert.match(source, /Escribe una consulta después de \/\$\{slash\.command\}/)
-    assert.match(source, /No se pudo completar \/\$\{slash\.command\}\. Vuelve a intentarlo en unos segundos\./)
-    assert.match(source, /if \(!ok\) setInput\(prev => prev \|\| rawMsg\);/)
-    assert.doesNotMatch(source, /failed: \$\{err\?\.message/)
+  it("keeps invalid slash commands intact and submits accepted turns only through the queue and chat", () => {
+    const plan = source.indexOf("const command = slash ? planCommand(")
+    const validation = source.indexOf("if (command?.problem)", plan)
+    const queue = source.indexOf("if (isBusy) {", validation)
+    assert.ok(plan > 0 && validation > plan && queue > validation)
+    assert.match(source.slice(validation, queue), /toast\.info\(command\.problem\)\s*return/)
+    assert.doesNotMatch(source.slice(plan, queue), /setInput\(""\)|chatDraft\.clear\(\)/)
+    assert.match(source, /msg: slash \? rawMsg : msg,/)
+    assert.match(source, /if \(parseSlashPrefix\(item\.msg\) \|\| shouldUseDedicatedAcademicSearch/)
+    assert.doesNotMatch(source, /runSlashCommand|research-agent\/stream|copyTextSafe\(lastReport/)
+    assert.match(source, /setInput\(previous => previous \|\| rawMsg\)/)
   })
 
   it("opens every right-pane tenant full screen on phones", () => {
-    assert.match(source, /const coworkMobileFullscreen = Boolean\(rightPanelActive && isSidebarMobile\);/)
+    assert.match(source, /const coworkMobileFullscreen = Boolean\(rightPanelActive && \(isSidebarMobile \|\| narrowSplit\)\);/)
+    assert.match(source, /area\.clientWidth < SPLIT_LEFT_MIN_PX \+ SPLIT_RIGHT_MIN_PX \+ 6/)
   })
 
   it("throttles the login-handoff poll and posts / opens each takeover once", () => {

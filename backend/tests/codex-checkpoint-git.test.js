@@ -48,9 +48,17 @@ function memCheckpointDb() {
   const rows = [];
   return {
     rows,
+    codexProject: {
+      async findFirst({ where }) {
+        return where.id === 'p1' && where.userId === 'owner' && where.deletedAt === null ? { id: 'p1' } : null;
+      },
+    },
     codexCheckpoint: {
       async create({ data }) { const r = { id: `cp-${++id}`, createdAt: new Date(), ...data }; rows.push(r); return r; },
-      async findFirst({ where }) { return rows.find((r) => r.id === where.id) || null; },
+      async findFirst({ where }) {
+        if (where.project && (where.project.userId !== 'owner' || where.project.deletedAt !== null)) return null;
+        return rows.find((r) => r.id === where.id) || null;
+      },
     },
   };
 }
@@ -111,8 +119,12 @@ test('git-real: commit → modify → rollback restores files byte-for-byte', { 
   assert.equal(fs.readFileSync(path.join(root, 'projects', 'p1', 'app.js'), 'utf8'), 'const v = 999;\n');
 
   // Rollback to A → app.js restored byte-for-byte, feature.js still present.
-  const rb = await cp.rollbackCheckpoint({ checkpointId: a.id, userId: undefined, deps: { runner, prisma: db } });
-  // ownership: findFirst ignores the project filter in this minimal fake, so it resolves.
+  for (const userId of [undefined, 'other']) {
+    const denied = await cp.rollbackCheckpoint({ checkpointId: a.id, userId, deps: { runner, prisma: db } });
+    assert.equal(denied.status, 404);
+    assert.equal(fs.readFileSync(path.join(root, 'projects', 'p1', 'app.js'), 'utf8'), 'const v = 999;\n');
+  }
+  const rb = await cp.rollbackCheckpoint({ checkpointId: a.id, userId: 'owner', deps: { runner, prisma: db } });
   assert.equal(rb.ok, true);
   assert.equal(fs.readFileSync(path.join(root, 'projects', 'p1', 'app.js'), 'utf8'), stateAtA);
   assert.ok(fs.existsSync(path.join(root, 'projects', 'p1', 'feature.js')));
@@ -123,7 +135,7 @@ test('git-real: diff of a checkpoint shows the change + shortstat', { skip: !git
   const db = memCheckpointDb();
   await runner.writeFiles('p1', [{ path: 'app.js', content: 'const v = 7;\n// nuevo\n' }]);
   const c = await cp.createCheckpoint({ run: { id: 'run-c' }, project: { id: 'p1' }, deps: { runner, prisma: db, eventStore: { appendEvent: async () => {} }, llmTurn: null } });
-  const diff = await cp.getCheckpointDiff({ checkpointId: c.id, userId: undefined, deps: { runner, prisma: db } });
+  const diff = await cp.getCheckpointDiff({ checkpointId: c.id, userId: 'owner', deps: { runner, prisma: db } });
   assert.equal(diff.ok, true);
   assert.match(diff.diff, /app\.js/);
   assert.ok(diff.additions >= 1);
@@ -166,7 +178,7 @@ test('git-real: rollback preserves a dirty tree and explicit recovery restores i
 
   const rolledBack = await cp.rollbackCheckpoint({
     checkpointId: 'cp-a',
-    userId: undefined,
+    userId: 'owner',
     deps: { runner, prisma: db },
   });
   assert.equal(rolledBack.ok, true);

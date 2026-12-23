@@ -48,14 +48,18 @@ describe("/agentes premium finish", () => {
   })
 
   it("«Memoria» shows a light-blue check when the user's memory is active (composer menu + Ajustes → Memoria)", () => {
-    assert.match(chatInterface, /const memoryStatus = useMemoryStatus\(isOpen\);/)
+    assert.match(chatInterface, /const memoryStatus = useMemoryStatus\(isOpen, memoryOwner\?\.id \?\? null\);/)
     assert.match(chatInterface, /data-testid="composer-memory-active"[\s\S]{0,200}Activa/)
     assert.match(chatInterface, /sira-status-pill--celeste/)
     const card = source("components/settings/MemorySettingsCard.tsx")
-    assert.match(card, /data-testid="memory-active-pill"[\s\S]{0,200}Memoria activa/)
-    assert.match(card, /setMemoryStatusCount\(list\.length\)/)
+    assert.match(card, /useTranslations\("memorySettings"\)/)
+    assert.match(card, /data-testid="memory-active-pill"[\s\S]{0,200}t\("active"\)/)
+    assert.equal(JSON.parse(source("messages/es.json")).memorySettings.active, "Memoria activa")
+    assert.equal(JSON.parse(source("messages/en.json")).memorySettings.active, "Memory active")
+    assert.match(card, /setMemoryStatusCount\(data\.stats\?\.total \?\? list\.length, owner\)/)
     const hook = source("lib/chat/use-memory-status.ts")
-    assert.match(hook, /apiClient\.getMemory\(\)/)
+    assert.match(hook, /apiClient\.getMemoryStatus\(owner\)/)
+    assert.doesNotMatch(hook, /apiClient\.getMemoryStatus\(\)/)
     assert.match(css, /\.sira-status-pill--celeste \{[\s\S]{0,400}color: hsl\(var\(--celeste\)\);/)
   })
 

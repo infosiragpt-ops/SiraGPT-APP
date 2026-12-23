@@ -7,10 +7,11 @@
 // layouts/themes/backgrounds/positions byte-identical, never rebuild.
 
 const PizZip = require('pizzip');
-const { recolorImageBytes, INTERNAL: docxInternals } = require('./docx-image-adapter');
-
-const IMAGE_REL_TYPE = /relationships\/image"?\s*/i;
-const MAX_MEDIA_PART_BYTES = Number(process.env.SIRAGPT_EDIT_MAX_MEDIA_BYTES || 50 * 1024 * 1024);
+const { XMLParser } = require('fast-xml-parser');
+const { imageFormat, recolorImageBytes } = require('./docx-image-adapter');
+const { pictureIndex } = require('./pptx-picture-parts');
+const { mime } = require('./office-picture-parts');
+const { readPictures, listPictures, writePicture } = require('./office-picture-archive');
 
 function xmlEscape(value) {
   return String(value)
@@ -24,17 +25,26 @@ function unescapeXmlText(value) {
     .replace(/&apos;/g, "'").replace(/&amp;/g, '&');
 }
 
+function invalidSlides() {
+  const error = new Error('No pude identificar la diapositiva con seguridad. Revisa las referencias de la presentación. No se guardó ninguna copia.');
+  error.code = 'PPTX_SLIDE_RELATION_UNSAFE';
+  return error;
+}
+
+function readIndex(xml) {
+  if (!xml) return {};
+  if (xml.length > 6_000_000 || /<!DOCTYPE|<!ENTITY/i.test(xml)) throw invalidSlides();
+  try {
+    return new XMLParser({ ignoreAttributes: false, processEntities: false }).parse(xml, true);
+  } catch { throw invalidSlides(); }
+}
+
 function parseRels(relsXml = '') {
-  const rels = [];
-  for (const m of String(relsXml).matchAll(/<Relationship\b[^>]*\/?>/g)) {
-    const tag = m[0];
-    rels.push({
-      id: (/Id="([^"]+)"/.exec(tag) || [])[1] || '',
-      type: (/Type="([^"]+)"/.exec(tag) || [])[1] || '',
-      target: (/Target="([^"]+)"/.exec(tag) || [])[1] || '',
-    });
-  }
-  return rels;
+  const entries = readIndex(relsXml).Relationships?.Relationship;
+  return [].concat(entries || []).map(link => ({
+    id: link['@_Id'], type: link['@_Type'], target: link['@_Target'],
+    mode: link['@_TargetMode'] ?? 'Internal',
+  }));
 }
 
 // Resolve a slide-rels Target ("../media/image1.png") to a zip part name.
@@ -48,15 +58,30 @@ function listPptxSlides(buffer) {
   const zip = new PizZip(buffer);
   const presXml = zip.file('ppt/presentation.xml')?.asText() || '';
   const presRels = parseRels(zip.file('ppt/_rels/presentation.xml.rels')?.asText() || '');
-  const relById = new Map(presRels.map((r) => [r.id, r]));
+  const relById = new Map();
+  for (const rel of presRels) {
+    if (!rel.id || relById.has(rel.id)) throw invalidSlides();
+    relById.set(rel.id, rel);
+  }
   const slides = [];
-  let number = 0;
-  for (const m of presXml.matchAll(/<p:sldId\b[^>]*r:id="([^"]+)"[^>]*\/?>/g)) {
-    const rel = relById.get(m[1]);
-    if (!rel || !/slide"?$/i.test(rel.type)) continue;
-    const partName = rel.target.startsWith('ppt/') ? rel.target : `ppt/${rel.target.replace(/^\//, '')}`;
-    const xml = zip.file(partName)?.asText() || '';
-    number += 1;
+  const seen = new Set();
+  const list = readIndex(presXml)['p:presentation']?.['p:sldIdLst'];
+  if (Array.isArray(list)) throw invalidSlides();
+  for (const entry of [].concat(list?.['p:sldId'] || [])) {
+    // Never skip an unresolved entry: doing so silently renumbers later slides.
+    const rel = relById.get(entry['@_r:id']);
+    if (rel?.mode !== 'Internal' || !/\/slide$/.test(rel.type)) throw invalidSlides();
+    // Relationship targets are relative to ppt/presentation.xml or absolute
+    // from the package root. Also accept the existing ppt/slides/... form.
+    const match = /^(?:\/?ppt\/|\.\/)?(slides\/[^/\\:?#]+\.xml)$/.exec(rel.target);
+    if (!match) throw invalidSlides();
+    const partName = 'ppt/' + match[1];
+    const canonical = partName.normalize('NFC').toLowerCase();
+    const part = zip.file(partName);
+    if (!part || seen.has(canonical)) throw invalidSlides();
+    seen.add(canonical);
+    const xml = part.asText();
+    const number = slides.length + 1;
     slides.push({
       number,
       partName,
@@ -250,99 +275,33 @@ function replaceSlideText({ buffer, slideNumber, needle, replacement = '' }) {
 
 // Images across the deck in slide order → blip order within each slide.
 function listPptxImages(buffer) {
-  const zip = new PizZip(buffer);
-  const slides = listPptxSlides(buffer);
-  const images = [];
-  for (const slide of slides) {
-    const xml = zip.file(slide.partName)?.asText() || '';
-    const relsName = slide.partName.replace(/^(ppt\/slides\/)(slide\d+\.xml)$/, '$1_rels/$2.rels');
-    const rels = parseRels(zip.file(relsName)?.asText() || '');
-    const imageRels = new Map(rels.filter((r) => IMAGE_REL_TYPE.test(r.type)).map((r) => [r.id, r]));
-    for (const m of xml.matchAll(/<a:blip\b[^>]*r:embed="([^"]+)"/g)) {
-      const rel = imageRels.get(m[1]);
-      if (!rel) continue;
-      const partName = resolveSlideRelTarget(rel.target);
-      // Same guards as the DOCX adapter (adversarial review): stay inside
-      // ppt/media/ and never materialise oversized (zip-bomb) parts.
-      if (!/^ppt\/media\//.test(partName)) continue;
-      const part = zip.file(partName);
-      if (!part) continue;
-      const declaredSize = Number(part._data && part._data.uncompressedSize);
-      if (Number.isFinite(declaredSize) && declaredSize > MAX_MEDIA_PART_BYTES) continue;
-      const extension = (partName.split('.').pop() || '').toLowerCase();
-      images.push({
-        index: images.length,
-        slideNumber: slide.number,
-        relId: rel.id,
-        relsName,
-        partName,
-        extension,
-        bytes: part.asNodeBuffer(),
-      });
-    }
-  }
-  return images;
+  return listPictures(readPictures(buffer, pictureIndex));
 }
 
-function pickPptxImage(images, imageIndex) {
-  const target = images[Number(imageIndex)];
-  if (!target) {
-    throw new Error(`no existe la imagen ${Number(imageIndex) + 1} (la presentación tiene ${images.length})`);
+async function editPicture({ buffer, imageIndex, color, replacementBytes, replacementMime }, recolor) {
+  const archive = readPictures(buffer, pictureIndex);
+  const { zip, state } = archive;
+  const pic = Number.isInteger(imageIndex) && state.images[imageIndex];
+  if (!pic) throw new Error('No existe esa imagen en la presentación.');
+  if (!pic.editable) throw new Error('La imagen seleccionada está protegida o pertenece a un objeto no compatible.');
+  const original = zip.file(pic.partName).asNodeBuffer();
+  if (recolor) {
+    await imageFormat(original, mime(pic.extension));
+    replacementBytes = await recolorImageBytes({ bytes: original, extension: pic.extension, color });
+    replacementMime = mime(pic.extension);
   }
-  return target;
+  const ext = await imageFormat(replacementBytes, replacementMime);
+  if (original.equals(replacementBytes)) throw new Error('La imagen no ha cambiado.');
+  const { buffer: output, partName, retargeted } = writePicture(archive, pic, replacementBytes, ext);
+  return { buffer: output, partName, checkPartName: partName, slideNumber: pic.slideNumber, retargeted };
 }
 
-async function recolorPptxImage({ buffer, imageIndex, color } = {}) {
-  const images = listPptxImages(buffer);
-  const target = pickPptxImage(images, imageIndex);
-  const recolored = await recolorImageBytes({ bytes: target.bytes, extension: target.extension, color });
-  const zip = new PizZip(buffer);
-  zip.file(target.partName, recolored);
-  return {
-    buffer: zip.generate({ type: 'nodebuffer', compression: 'DEFLATE' }),
-    partName: target.partName,
-    slideNumber: target.slideNumber,
-  };
+function recolorPptxImage(options = {}) {
+  return editPicture(options, true);
 }
 
-async function replacePptxImage({ buffer, imageIndex, replacementBytes, replacementMime } = {}) {
-  const images = listPptxImages(buffer);
-  const target = pickPptxImage(images, imageIndex);
-  const zip = new PizZip(buffer);
-  const newExt = /png/i.test(replacementMime) ? 'png'
-    : /jpe?g/i.test(replacementMime) ? 'jpeg'
-      : /gif/i.test(replacementMime) ? 'gif'
-        : /webp/i.test(replacementMime) ? 'webp'
-          : target.extension;
-  const sameFamily = newExt === target.extension
-    || (['jpg', 'jpeg'].includes(newExt) && ['jpg', 'jpeg'].includes(target.extension));
-  if (sameFamily) {
-    // Same format: overwrite the part in place — zero XML changes, position
-    // and size intact by construction.
-    zip.file(target.partName, replacementBytes);
-  } else {
-    // Cross-format: new media part + retarget ONLY this slide's relationship
-    // + make sure [Content_Types] knows the new extension.
-    let max = 0;
-    for (const name of Object.keys(zip.files)) {
-      const m = name.match(/^ppt\/media\/image(\d+)\./);
-      if (m) max = Math.max(max, Number(m[1]));
-    }
-    const newPart = `ppt/media/image${max + 1}.${newExt}`;
-    zip.file(newPart, replacementBytes);
-    const relsXml = zip.file(target.relsName)?.asText() || '';
-    const relRe = new RegExp(`(<Relationship\\b[^>]*Id="${target.relId}"[^>]*Target=")[^"]+(")`);
-    if (!relRe.test(relsXml)) throw new Error('no pude actualizar la referencia de la imagen en la diapositiva');
-    zip.file(target.relsName, relsXml.replace(relRe, `$1../media/image${max + 1}.${newExt}$2`));
-    docxInternals.ensureDefaultContentType(zip, newExt, newExt === 'jpeg' ? 'image/jpeg' : `image/${newExt}`);
-  }
-  return {
-    buffer: zip.generate({ type: 'nodebuffer', compression: 'DEFLATE' }),
-    partName: sameFamily ? target.partName : `checked-by-caller`,
-    checkPartName: sameFamily ? target.partName : undefined,
-    slideNumber: target.slideNumber,
-    retargeted: !sameFamily,
-  };
+function replacePptxImage(options = {}) {
+  return editPicture(options, false);
 }
 
 function solidBackgroundXml(hex) {

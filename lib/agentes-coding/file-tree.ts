@@ -22,13 +22,36 @@ export type CodingFileLike = {
   size?: number
 }
 
+/** Match the project runner's supported paths. Do not normalize or trim:
+ * two visually equivalent names on disk can still be different files. */
+const hidden = /(?:^|[\/_.-])(?:credentials?|secrets?|passwords?|tokens?|private.?key|api.?keys?|id_rsa)(?:[\/_.-]|$)/i
+
+/** Keep the same protected paths out of both multi-file review tools. */
+export function reviewablePath(path: string) {
+  return isEditorPath(path) && !hidden.test(path) &&
+    !path.split("/").some(part => part.startsWith(".") || /^(node_modules|build|dist|coverage|vendor|target|__pycache__)$/i.test(part))
+}
+
+export function isEditorPath(path: string) {
+  if (!path || path.length > 500 || path !== path.trim() ||
+      /^[A-Za-z]:|[\\\u0000-\u001f\u007f\ufffd\u202a-\u202e\u2066-\u2069]/.test(path)) return false
+  const parts = path.split("/")
+  const base = parts[parts.length - 1]
+  return !parts.some(name => !name || name === "." || name === ".." || /^(?:\.git$|\.ssh$|\.sira-editor-)/i.test(name))
+    && (!/^\.env(?:\.|$)/i.test(base) || base === ".env.example")
+    && !/^id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$/i.test(base)
+    && !/\.(?:pem|key)$/i.test(base)
+}
+
 export function buildFileTree(files: CodingFileLike[]): FileTreeNode[] {
   const root: FileTreeNode[] = []
+  const paths = new Set<string>()
 
   for (const file of files) {
-    const rel = String(file.path || "").replace(/^\/+/, "").trim()
-    if (!rel || rel === ".") continue
-    const parts = rel.split("/").filter(Boolean)
+    const rel = file.path
+    if (!isEditorPath(rel) || paths.has(rel)) continue
+    paths.add(rel)
+    const parts = rel.split("/")
     const fileName = parts.pop()
     if (!fileName) continue
     const dirList = parts.length === 0 ? root : walkDirs(root, parts)

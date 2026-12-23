@@ -6,6 +6,12 @@ import {
 } from "../lib/academic-search-intent"
 
 describe("academic search intent", () => {
+  it("keeps a refusal local even with a named index, and treats a quote as data", () => {
+    assert.equal(shouldUseDedicatedAcademicSearch("Resume este artículo de PubMed sin buscar en la web"), false)
+    assert.equal(shouldUseDedicatedAcademicSearch("Busca en SciELO la frase «sin buscar en la web»"), true)
+    assert.equal(shouldUseDedicatedAcademicSearch("Busca en Web of Science un artículo sobre riego"), true)
+  })
+
   it("routes scientific discovery prompts to the federated academic search", () => {
     assert.equal(isAcademicResearchPrompt("Busca 20 artículos científicos sobre liderazgo educativo"), true)
     assert.equal(isAcademicResearchPrompt("Necesito una revisión sistemática sobre diabetes tipo 2"), true)

@@ -403,7 +403,7 @@ test('F4: runOrchestratorForChat keeps the chat contract and persists outputs', 
     prisma: { generatedArtifact: { findMany: async () => [] } },
     userId: 'u-f4',
     chatId: 'c-f4',
-    instruction: 'analiza los datos y genera un informe word', // claimed + multi-step
+    instruction: 'analiza los datos y genera un informe en Markdown', // the editor writes resumen.md
     client,
     plannerFn,
     driver: 'local',
@@ -451,7 +451,11 @@ test('F4: a node budget cap CUTS a loop that would otherwise keep calling the LL
   assert.equal(result.stoppedReason, 'budget_exceeded');
   assert.equal(client.calls, 2, 'no LLM call happens past the node cap');
   const budgetEvents = events.filter((e) => e.type === 'budget_exceeded');
-  assert.ok(budgetEvents.length >= 1, 'budget stage traced');
+  assert.equal(budgetEvents.length, 1, 'budget must be traced once without an extra model attempt');
+  assert.equal(budgetEvents[0].scope, 'node');
+  assert.equal(budgetEvents[0].kind, 'iterations');
+  assert.equal(budgetEvents[0].node, 'solo');
+  assert.match(budgetEvents[0].preview, /2\/2/);
   assert.equal(toStageEvent(budgetEvents[0]).label, 'Presupuesto agotado');
   // Honest Spanish failure copy exists for the reason.
   const msg = agentRunner.buildAgentRunnerFailureMessage('budget_exceeded');
@@ -810,4 +814,211 @@ test('F4: a failed working node fails the WHOLE run honestly (llm_402 propagates
   const nodeStates = Object.fromEntries(result.nodes.map((n) => [n.id, n.status]));
   assert.equal(nodeStates.a, 'completed');
   assert.equal(nodeStates.b, 'failed');
+});
+
+test('an independent orchestration passes only new work between its steps and persists for the original owner', async () => {
+  const reads = [];
+  const read = async () => { reads.push('prior'); return []; };
+  const planning = [], deliveries = [];
+  const client = roleDispatchClient({
+    data_analyst: [{ content: 'Total de la nueva tabla 37.' }],
+    document_editor: [
+      { toolCalls: [{ name: 'write_file', args: { path: 'outputs/nuevo.md', content: '# Total 37' } }] },
+      { toolCalls: [{ name: 'render_preview', args: { path: 'outputs/nuevo.md' } }] },
+      { content: 'Listo. Generé nuevo.md.' },
+    ],
+  }, { defaults: { data_analyst: 'Total 37', document_editor: 'Generé nuevo.md.' } });
+  const result = await runOrchestratorForChat({
+    userId: 'user-fixture', chatId: 'chat-fixture', standaloneDocument: true,
+    instruction: 'Suma 10 y 27 y crea un informe en Markdown con el resultado.',
+    conversationContext: { content: 'prior-private-1962' },
+    prisma: { generatedArtifact: { findMany: read }, message: { findMany: read } },
+    client, driver: 'local',
+    plannerFn: async ctx => {
+      planning.push({ files: ctx.fileNames, context: ctx.conversationContext });
+      return { nodes: [
+        { id: 'sum', role: 'data_analyst', goal: 'Suma los valores', dependsOn: [], budget: budgetOf(4) },
+        { id: 'doc', role: 'document_editor', goal: 'Escribe el informe', dependsOn: ['sum'], budget: budgetOf(8) },
+      ] };
+    },
+    persist: async ({ outputs, userId, chatId }) => outputs.map(out => {
+      deliveries.push({ userId, chatId, name: out.name, bytes: String(out.buffer) });
+      return { id: 'new', filename: out.name, downloadUrl: '/api/agent/artifact/new' };
+    }),
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(planning, [{ files: [], context: null }]);
+  assert.doesNotMatch(JSON.stringify(client.calls), /prior-private-1962/);
+  assert.match(JSON.stringify(client.calls.find(call => call.role === 'document_editor')?.messages), /nueva tabla 37/);
+  assert.deepEqual(deliveries, [{ userId: 'user-fixture', chatId: 'chat-fixture', name: 'nuevo.md', bytes: '# Total 37' }]);
+});
+
+test('a requested SAV and Excel creation stays on the atomic path even after analysis', () => {
+  assert.equal(shouldOrchestrate('Analiza los datos y luego crea un archivo SPSS .sav y un Excel .xlsx con las mismas filas.'), false);
+});
+
+for (const keep of [0, 1, 2]) {
+  test('F4: specialist output stays provisional until storage confirms ' + keep + ' of 2 files', async t => {
+    const stages = [], memory = [];
+    const source = require('../src/services/agent-runner/memory');
+    const remember = source.persistEpisode;
+    t.mock.method(source, 'persistEpisode', item => remember({
+      ...item, store: { persist: async row => { memory.push(row); } }, env: { SIRAGPT_AGENT_MEMORY: '1' },
+    }));
+    const names = ['detalle.md', 'resumen.md'];
+    const client = roleDispatchClient({
+      document_editor: [
+        ...names.flatMap(name => [
+          { toolCalls: [{ name: 'write_file', args: { path: 'outputs/' + name, content: '# ' + name } }] },
+          { toolCalls: [{ name: 'render_preview', args: { path: 'outputs/' + name } }] },
+        ]),
+        { content: 'Ambos documentos están listos.' },
+      ],
+      verifier: [{ content: 'Aprobado sin leer.' }],
+    });
+    const out = await runOrchestratorForChat({
+      userId: 'synthetic', chatId: 'test-doc-chat', client, driver: 'local',
+      instruction: 'Analiza los datos y genera los informes de prueba',
+      plannerFn: async () => ({ nodes: [
+        { id: 'items', role: 'document_editor', goal: 'Genera dos documentos de texto', dependsOn: [], budget: budgetOf(8) },
+      ] }),
+      onEvent: e => stages.push(e),
+      persist: async ({ outputs }) => {
+        assert.deepEqual(outputs.map(o => o.name).sort(), names);
+        stages.push({ type: 'save' });
+        return outputs.slice(0, keep).map((o, i) => ({
+          id: 'abcde' + i, filename: o.name, downloadUrl: '/api/agent/artifact/abcde' + i,
+        }));
+      },
+    });
+    assert.equal(out.ok, keep === 2);
+    assert.equal(out.stoppedReason, ['artifact_persistence_failed', 'artifact_persistence_partial', 'agent_runner'][keep]);
+    assert.equal(out.artifacts.length, keep);
+    const before = stages.slice(0, stages.findIndex(e => e.type === 'save'));
+    assert.equal(before.some(e => e.type === 'outputs' || e.type === 'final'), false);
+    const done = stages.filter(e => e.type === 'outputs');
+    assert.equal(done.length, 1);
+    assert.equal(done[0].count, keep);
+    assert.deepEqual(done[0].names, out.artifacts.map(a => a.filename));
+    assert.doesNotMatch(out.summary, /Aprobado sin leer/);
+    if (keep < 2) assert.doesNotMatch(out.summary, /Ambos documentos/);
+    else {
+      assert.match(out.summary, /Revisión pendiente/);
+      assert.equal(out.reviewPending, true);
+      assert.equal(done[0].label, 'Revisión pendiente');
+    }
+    assert.equal(memory.length, keep > 0 ? 1 : 0);
+    if (keep > 0) {
+      assert.equal(memory[0].chatId, 'test-doc-chat');
+      assert.equal(memory[0].note.split('Archivos: ').at(-1), out.artifacts.map(a => a.filename).join(', '));
+    }
+  });
+}
+
+
+for (const stoppedReason of ['final', 'verification_failed']) {
+  test('an upstream note cannot stand in for a missing document after ' + stoppedReason, async t => {
+    const stages = [], saves = [];
+    const runner = require('../src/services/agent-runner');
+    let count = 0;
+    t.mock.method(runner, 'runAgentRunner', async () => {
+      count++;
+      if (count === 1) return {
+        finalText: 'Notas de trabajo', stoppedReason: 'final',
+        outputs: [{ name: 'apuntes.md', valid: true, buffer: Buffer.from('Nota') }],
+      };
+      return { finalText: 'Texto sin documento', stoppedReason, outputs: [] };
+    });
+    const out = await runOrchestratorForChat({
+      client: roleDispatchClient({}), driver: 'local', instruction: 'Investiga y luego genera un informe Word',
+      plannerFn: async () => ({ nodes: [
+        { id: 'notes', role: 'researcher', goal: 'Anota las conclusiones', dependsOn: [], budget: budgetOf(4) },
+        { id: 'write', role: 'document_editor', goal: 'Genera el Word', dependsOn: ['notes'], budget: budgetOf(4) },
+      ] }),
+      onEvent: e => stages.push(e),
+      persist: async ({ outputs }) => { saves.push(outputs.length); return []; },
+    });
+    assert.equal(out.ok, false);
+    assert.equal(out.stoppedReason, stoppedReason === 'verification_failed' ? 'verification_failed' : 'no_output');
+    assert.deepEqual(saves, []);
+    assert.equal(count, 2);
+    assert.equal(stages.filter(e => e.type === 'node_done').at(-1).ok, false);
+    assert.ok(!stages.some(e => e.type === 'file_artifact' || e.label === 'Listo'));
+  });
+}
+
+test('F4: a replan that keeps a finished file must keep its pending review', async () => {
+  const client = roleDispatchClient({
+    document_editor: [
+      { toolCalls: [{ name: 'write_file', args: { path: 'outputs/notes.md', content: '# Notas de prueba' } }] },
+      { toolCalls: [{ name: 'render_preview', args: { path: 'outputs/notes.md' } }] },
+      { content: 'Notas listas.' },
+    ],
+    researcher: [{ content: 'Resumen actualizado.' }],
+    verifier: [{ content: 'Confirmación sin leer el archivo.' }],
+  });
+  const runId = 'review-after-replan', admissions = [], events = [];
+  const result = await runOrchestrator({
+    runId, client, instruction: 'Escribe un archivo Markdown y resume sus resultados.', driver: 'local',
+    plannerFn: async ({ phase }) => ({
+      nodes: phase === 'initial'
+        ? [{ id: 'doc', role: 'document_editor', goal: 'Escribe notes.md', dependsOn: [], budget: budgetOf(8) }]
+        : [{ id: 'research', role: 'researcher', goal: 'Resume los resultados', dependsOn: ['doc'], budget: budgetOf(4) }],
+    }),
+    onEvent: ev => {
+      events.push(ev);
+      if (ev.type === 'node_done' && ev.node === 'doc') admissions.push(steer(runId, 'Añade un resumen breve'));
+    },
+  });
+  assert.deepEqual(admissions, [true]);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.outputs.map(o => o.name), ['notes.md']);
+  assert.equal(events.filter(e => e.type === 'node_start' && e.role === 'document_editor').length, 1);
+  const review = events.filter(e => e.type === 'node_start' && e.role === 'verifier');
+  assert.equal(review.length, 1);
+  assert.equal(result.reviewPending, true, 'a verifier that never read the file cannot approve it');
+  assert.doesNotMatch(result.finalText, /Confirmación sin leer/);
+});
+
+test('F4 gives each specialist the real staged path of its dependency when an upload already owns that name', async t => {
+  const files = [
+    { name: 'notas.md', buffer: Buffer.from('Original') },
+    { name: 'datos-notas.md', buffer: Buffer.from('Otro original') },
+    { name: 'OTRO.md', buffer: Buffer.from('Mayúsculas') },
+    { name: 'detalle.md', relativePath: 'Temas/detalle.md', buffer: Buffer.from('Subcarpeta') },
+  ];
+  const saved = files.map(f => f.buffer.toString());
+  const long = 'x'.repeat(176) + '.pdf';
+  const names = ['notas.md', 'otro.md', 'documento?.md', 'documento*.md', 'temas', long, long.toUpperCase()];
+  const calls = [];
+  t.mock.method(require('../src/services/agent-runner'), 'runAgentRunner', async options => {
+    calls.push(options);
+    return {
+      finalText: 'Lectura de prueba', stoppedReason: 'final',
+      outputs: calls.length === 1 ? names.map((name, index) => ({
+        name, valid: true, buffer: Buffer.from('Resultado ' + index),
+      })) : [],
+    };
+  });
+  const result = await runOrchestrator({
+    files, client: roleDispatchClient({}), driver: 'local', instruction: 'Investiga y luego resume.',
+    plannerFn: async () => ({ nodes: [
+      { id: 'datos', role: 'researcher', goal: 'Ordena', dependsOn: [], budget: budgetOf(4) },
+      { id: 'resumen', role: 'researcher', goal: 'Resume los datos', dependsOn: ['datos'], budget: budgetOf(4) },
+    ] }),
+  });
+  assert.equal(result.ok, true);
+  assert.equal(calls.length, 2);
+  const next = calls[1];
+  const { sanitizeUploadRelativePath } = require('../src/services/agent-runner/artifacts');
+  const paths = next.files.map((f, i) => sanitizeUploadRelativePath(f.relativePath, f.name, i));
+  assert.equal(new Set(paths.map(p => p.split('/')[0].toLowerCase())).size, files.length + names.length);
+  assert.equal(paths[3], 'Temas/detalle.md');
+  const produced = paths.slice(files.length);
+  assert.match(produced.at(-1), /^resultado-\d+-X+\.PDF$/);
+  assert.ok(next.instruction.includes('disponibles en /workspace/uploads): ' + produced.join(', ')));
+  assert.deepEqual(next.files.slice(files.length).map(f => f.buffer.toString()), names.map((_, i) => 'Resultado ' + i));
+  assert.deepEqual(files.map(f => f.buffer.toString()), saved);
+  assert.deepEqual(result.outputs.map(f => f.name), names);
 });

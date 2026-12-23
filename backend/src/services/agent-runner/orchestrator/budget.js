@@ -1,19 +1,20 @@
 'use strict';
 
 /**
- * F4 — Hard budgets for the orchestrator.
+ * F4 — Per-call output reservations and cumulative stop conditions.
  *
  * Two scopes:
  *   - node: each DAG node carries { maxIterations, maxTokens };
  *   - run:  the whole orchestration has global caps (env-tunable).
  *
- * Enforcement happens at the LLM-client boundary: every sub-agent (and the
- * planner) talks to OpenRouter through a wrapped client that asserts the
- * budget BEFORE each call, so a loop that would otherwise keep retrying is
- * cut at the cap with a BudgetExceededError (`code: 'BUDGET_EXCEEDED'`).
- * No retry-forever: exceeding a node cap stops that node; exceeding the run
- * cap stops the whole orchestration with an honest Spanish error.
+ * The planner and specialists share a wrapped client. Check limits before
+ * requesting tokens and again before dispatching any proposed action. Input
+ * tokens can overrun a reservation. If usage is absent, plan tracking uses
+ * an estimate and explicit caller limits stop the turn.
  */
+
+const { reportedTokens } = require('../token-usage');
+const { throwIfAborted } = require('../../../utils/abort-signals');
 
 const NODE_BUDGET_DEFAULTS = Object.freeze({ maxIterations: 8, maxTokens: 24_000 });
 const NODE_BUDGET_LIMITS = Object.freeze({
@@ -80,6 +81,7 @@ function resolveRunBudget({ env = process.env, overrides = {} } = {}) {
 }
 
 function createBudgetTracker({ scope, maxIterations, maxTokens, nodeId = null }) {
+  let pending = 0;
   const state = {
     scope,
     nodeId,
@@ -87,23 +89,34 @@ function createBudgetTracker({ scope, maxIterations, maxTokens, nodeId = null })
     maxTokens,
     iterationsUsed: 0,
     tokensUsed: 0,
+    estimatedResponses: 0,
   };
   return {
     get state() { return { ...state }; },
+    get pending() { return pending; },
+    get remaining() { return Math.max(0, maxTokens - state.tokensUsed - pending); },
+    reserve(tokens) {
+      pending += tokens;
+      return () => { pending -= tokens; };
+    },
+    assertWithinTokens(reserved = 0) {
+      if (state.tokensUsed + reserved >= state.maxTokens) {
+        throw new BudgetExceededError(scope, 'tokens', {
+          used: state.tokensUsed + reserved, max: state.maxTokens, nodeId,
+        });
+      }
+    },
     assertCanCall() {
       if (state.iterationsUsed >= state.maxIterations) {
         throw new BudgetExceededError(scope, 'iterations', {
           used: state.iterationsUsed, max: state.maxIterations, nodeId,
         });
       }
-      if (state.tokensUsed >= state.maxTokens) {
-        throw new BudgetExceededError(scope, 'tokens', {
-          used: state.tokensUsed, max: state.maxTokens, nodeId,
-        });
-      }
+      this.assertWithinTokens(pending);
     },
     recordCall() { state.iterationsUsed += 1; },
-    recordTokens(n) {
+    recordTokens(n, estimated = false) {
+      if (estimated) state.estimatedResponses++;
       const tokens = Number(n);
       if (Number.isFinite(tokens) && tokens > 0) state.tokensUsed += Math.floor(tokens);
     },
@@ -112,8 +125,8 @@ function createBudgetTracker({ scope, maxIterations, maxTokens, nodeId = null })
 
 /** Prefer the provider-reported usage; fall back to a chars/4 estimate. */
 function estimateResponseTokens(response) {
-  const total = Number(response?.usage?.total_tokens);
-  if (Number.isFinite(total) && total > 0) return Math.floor(total);
+  const total = reportedTokens(response?.usage);
+  if (total > 0) return total;
   try {
     const msg = response?.choices?.[0]?.message;
     const chars = JSON.stringify(msg || '').length;
@@ -129,34 +142,54 @@ function estimateResponseTokens(response) {
  * once any of them is exhausted. `onExceeded` fires once per unique
  * scope/kind so the run can trace "Presupuesto agotado".
  */
-function wrapClientWithBudgets(client, trackers = [], { onExceeded = () => {} } = {}) {
+function wrapClientWithBudgets(client, trackers = [], { onExceeded = () => {}, turnMeter = null } = {}) {
   const notified = new Set();
+  const run = trackers.find(t => t.state.scope === 'run') || trackers[0];
+  const report = err => {
+    if (err?.code !== 'BUDGET_EXCEEDED') return;
+    const key = [err.scope, err.kind, err.nodeId || ''].join(':');
+    if (notified.has(key)) return;
+    notified.add(key);
+    try { onExceeded(err); } catch (_) { /* trace only */ }
+  };
+  async function create(request, options) {
+    const releases = [];
+    try {
+      throwIfAborted(options?.signal);
+      for (const tracker of trackers) tracker.assertCanCall();
+      // Reserve only output tokens. Input usage is unknown until the
+      // provider returns, so check again before a proposed tool can run.
+      const key = Object.hasOwn(request, 'max_completion_tokens') ? 'max_completion_tokens' : 'max_tokens';
+      let cap = Infinity;
+      for (const value of [request.max_tokens, request.max_completion_tokens]) {
+        const n = Number(value);
+        if (Number.isSafeInteger(n) && n > 0) cap = Math.min(cap, n);
+      }
+      for (const tracker of trackers) cap = Math.min(cap, tracker.remaining);
+      if (turnMeter) cap = turnMeter.limit(cap, run?.pending);
+      const payload = Number.isFinite(cap) ? { ...request, [key]: cap } : request;
+      if (payload !== request && key === 'max_completion_tokens') delete payload.max_tokens;
+      for (const tracker of trackers) {
+        releases.push(tracker.reserve(cap));
+        tracker.recordCall();
+      }
+      const response = await client.chat.completions.create(payload, options);
+      const actual = reportedTokens(response?.usage);
+      const tokens = actual || estimateResponseTokens(response);
+      for (const tracker of trackers) tracker.recordTokens(tokens, !actual);
+      turnMeter?.charge(response?.usage);
+      for (const tracker of trackers) tracker.assertWithinTokens();
+      return response;
+    } catch (err) {
+      report(err);
+      throw err;
+    } finally {
+      for (const release of releases) release();
+    }
+  }
   return {
-    chat: {
-      completions: {
-        create: async (request, options) => {
-          for (const tracker of trackers) {
-            try {
-              tracker.assertCanCall();
-            } catch (err) {
-              if (err && err.code === 'BUDGET_EXCEEDED') {
-                const key = `${err.scope}:${err.kind}:${err.nodeId || ''}`;
-                if (!notified.has(key)) {
-                  notified.add(key);
-                  try { onExceeded(err); } catch (_) { /* trace only */ }
-                }
-              }
-              throw err;
-            }
-          }
-          for (const tracker of trackers) tracker.recordCall();
-          const response = await client.chat.completions.create(request, options);
-          const tokens = estimateResponseTokens(response);
-          for (const tracker of trackers) tracker.recordTokens(tokens);
-          return response;
-        },
-      },
-    },
+    ...(typeof client?.describe === 'function' ? { describe: () => client.describe() } : {}),
+    chat: { completions: { create } },
   };
 }
 

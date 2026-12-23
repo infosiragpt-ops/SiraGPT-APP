@@ -6,7 +6,7 @@ const MAX_TOTAL_SLIDES = 40;
 
 const GENERIC_META_RE = /\b(?:pipeline|multiagente|generado por|contenido editable|validaci[oó]n t[eé]cnica|estructura premium|presentaci[oó]n profesional)\b/i;
 const CLOSING_RE = /\b(?:cierre|conclus|recomend|pr[oó]ximos pasos|plan de acci[oó]n|decisi[oó]n)\b/i;
-const STRONG_NUMERIC_CLAIM_RE = /(?:[$€£]|S\/)\s*\d[\d.,]*|\b\d+(?:[.,]\d+)?\s*(?:%|por\s+ciento|millones?|billones?|mil\s+millones|usd|eur|d[oó]lares?|euros?)(?=\s|[.,;:!?)]|$)|(?<![\d-])\b(?!30\s+d[ií]as\b|60\s+d[ií]as\b|90\s+d[ií]as\b)\d+(?:[.,]\d+)?\s+[a-záéíóúüñ]{3,}(?=\s|[.,;:!?)]|$)/gi;
+const STRONG_NUMERIC_CLAIM_RE = /(?:(?:US)?[$€£]|S\/)\s*[+−-]?\d[\d.,]*|(?<![\d-])[+−-]?\b\d+(?:[.,]\d+)?\s*(?:%|por\s+ciento|millones?|billones?|mil\s+millones|usd|eur|d[oó]lares?|euros?)(?=\s|[.,;:!?)]|$)|(?<![\d-])\b(?!30\s+d[ií]as\b|60\s+d[ií]as\b|90\s+d[ií]as\b)\d+(?:[.,]\d+)?\s+[a-záéíóúüñ]{3,}(?=\s|[.,;:!?)]|$)/gi;
 
 function clean(value, max = 240) {
   const text = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
@@ -52,7 +52,7 @@ function buildPptxDeckManifest({ slideTarget, references = [] } = {}) {
   };
 }
 
-function slideText(slide = {}) {
+function slideFields(slide = {}) {
   const parts = [slide.title, slide.kicker, slide.summary, slide.takeaway, slide.insight, slide.notes];
   for (const bullet of slide.bullets || []) parts.push(bullet?.label, bullet?.text || bullet);
   for (const item of slide.support || []) parts.push(item);
@@ -60,7 +60,11 @@ function slideText(slide = {}) {
   if (slide.stat) parts.push(slide.stat.value, slide.stat.caption, slide.stat.source);
   if (slide.chart) parts.push(slide.chart.title, ...(slide.chart.labels || []), ...(slide.chart.values || []), slide.chart.unit, slide.chart.source);
   if (slide.quote) parts.push(slide.quote, slide.attribution);
-  return parts.filter(Boolean).join(' ');
+  return parts.filter(value => value != null && value !== '');
+}
+
+function slideText(slide = {}) {
+  return slideFields(slide).join(' ');
 }
 
 function visibleSlideText(slide = {}) {
@@ -241,17 +245,17 @@ function ensureRequiredItems(slides, sourceSlides, requiredItems = []) {
   const selectedKeys = new Set(next.map((slide) => normalize(slide.title || slideText(slide))));
 
   for (const requirement of requirements) {
-    if (next.some((slide) => requirementIsPresent(requirement, visibleSlideText(slide)))) continue;
+    if (next.some((slide) => requirementIsPresent(requirement, visibleSlideText(slide), [slide]))) continue;
     const candidate = sourceSlides.find((slide) => {
       const key = normalize(slide.title || slideText(slide));
-      return !selectedKeys.has(key) && requirementIsPresent(requirement, visibleSlideText(slide));
+      return !selectedKeys.has(key) && requirementIsPresent(requirement, visibleSlideText(slide), [slide]);
     });
     if (!candidate) continue;
 
     const protectedIndexes = new Set();
     for (const otherRequirement of requirements) {
       const matches = next
-        .map((slide, index) => requirementIsPresent(otherRequirement, visibleSlideText(slide)) ? index : -1)
+        .map((slide, index) => requirementIsPresent(otherRequirement, visibleSlideText(slide), [slide]) ? index : -1)
         .filter((index) => index >= 0);
       if (matches.length === 1) protectedIndexes.add(matches[0]);
     }
@@ -269,16 +273,48 @@ function ensureRequiredItems(slides, sourceSlides, requiredItems = []) {
   return next;
 }
 
-function reconcilePptxPlan(plan = {}, { slideTarget, fallbackSlides = [], requiredItems = [] } = {}) {
+// The cover, agenda and references are rendered outside the list of body
+// slides. Keep the requested title on the cover and the wording of every
+// requested section in the body. The same plan feeds the preview and file.
+function reserveShellTitles(slides, manifest, cover) {
+  const occupied = new Set([normalize(cover)]);
+  const reserve = (label, alternate) => {
+    const title = occupied.has(normalize(label)) ? alternate : label;
+    occupied.add(normalize(title));
+    return title;
+  };
+  const agendaTitle = manifest.includeAgenda ? reserve('Agenda', 'Recorrido') : null;
+  const referencesTitle = manifest.includeReferences ? reserve('Material de referencia', 'Fuentes consultadas') : null;
+  const requested = new Set(slides.map(slide => normalize(slide.title)));
+  const body = slides.map(slide => {
+    const key = normalize(slide.title);
+    if (!key || !occupied.has(key)) {
+      occupied.add(key);
+      return slide;
+    }
+    let title = clean('En detalle · ' + slide.title, 80);
+    for (let index = 2; occupied.has(normalize(title)) || requested.has(normalize(title)); index++) {
+      title = clean(slide.title, 66) + ' · Parte ' + index;
+    }
+    occupied.add(normalize(title));
+    return { ...slide, title };
+  });
+  return { body, agendaTitle, referencesTitle };
+}
+
+function reconcilePptxPlan(plan = {}, { slideTarget, fallbackSlides = [], requiredItems = [], coverTitle } = {}) {
   const manifest = buildPptxDeckManifest({
     slideTarget,
     references: plan.references,
   });
   const primary = uniqueSlides(plan.slides);
   const candidates = uniqueSlides([...primary, ...fallbackSlides]);
+  // Keep real charts when condensing a longer deck. Never fabricate one from
+  // unrelated text or import a fallback chart into a fully planned deck.
+  const chart = primary.find(s => s.layout === 'chart' && s.chart);
   let slides;
   if (manifest.contentSlides === 1) {
-    slides = [overviewSlide(plan, candidates)];
+    slides = [chart || overviewSlide(plan, candidates)];
   } else {
     // Once a planner already produced the exact content budget, rebuilding
     // the PPTX or HTML preview must preserve that same ordered set. Mixing
@@ -293,6 +329,11 @@ function reconcilePptxPlan(plan = {}, { slideTarget, fallbackSlides = [], requir
     slides = ensureLayoutVariety(slides, candidatePool);
     slides = ensureClosingSlide(slides, candidates);
     slides = ensureRequiredItems(slides, candidates, requiredItems);
+    if (chart && !slides.some(s => s.layout === 'chart' && s.chart)) {
+      const last = slides.length - 1;
+      const index = last > 0 && CLOSING_RE.test(slides[last]?.title || '') ? last - 1 : last;
+      slides[index] = chart;
+    }
   }
   if (slides.length < manifest.contentSlides) {
     for (let index = slides.length; index < manifest.contentSlides; index += 1) {
@@ -307,9 +348,14 @@ function reconcilePptxPlan(plan = {}, { slideTarget, fallbackSlides = [], requir
       });
     }
   }
-  slides = slides.slice(0, manifest.contentSlides);
+  const { body, agendaTitle, referencesTitle } = reserveShellTitles(
+    slides.slice(0, manifest.contentSlides), manifest, coverTitle || plan.topic,
+  );
+  slides = body;
   return {
     ...plan,
+    agendaTitle,
+    referencesTitle,
     agenda: slides.filter((slide) => slide.layout !== 'section').map((slide) => slide.title).filter(Boolean).slice(0, 10),
     slides,
     manifest,
@@ -328,19 +374,41 @@ function extractStrongNumericClaims(value = '') {
   return String(value || '').match(STRONG_NUMERIC_CLAIM_RE) || [];
 }
 
+// Compare complete quantities. Treating a number as a substring allowed
+// "5%" against "15%", a headcount against a year or even "[S4]" as 4.
+function quantities(value) {
+  const text = normalize(value).replace(/−/g, '-');
+  const pattern = /(?<![\p{L}\p{N}_.,+-])(?:(us\$|s\/|\$|€|£|usd|eur|pen|gbp)\s*)?([+-]?\d+(?:[.,]\d+)*)(?:\s*(%|por ciento\b|mil millones\b|millon(?:es)?\b|billon(?:es)?\b))?(?:\s*(usd|eur|pen|gbp|dolar(?:es)?|euros?|sol(?:es)?|libras?)\b)?/gu;
+  const units = { 'us$': 'usd', '$': 'usd', 's/': 'pen', '€': 'eur', '£': 'gbp',
+    dolar: 'usd', dolares: 'usd', euro: 'eur', euros: 'eur', sol: 'pen', soles: 'pen',
+    libra: 'gbp', libras: 'gbp', 'por ciento': '%', millones: 'millon', billones: 'billon' };
+  return Array.from(text.matchAll(pattern), ([, prefix, number, scale, suffix]) => {
+    const currency = prefix || suffix || '';
+    const unit = units[scale] || scale || '';
+    // Ambiguous thousands groups stay exact. Use the two decimal marks
+    // interchangeably only when there is one, with 1 or 2 fractional digits.
+    const token = number.replace(/^\+/, '').replace(/^(-?\d+),(\d{1,2})$/, '$1.$2');
+    return [units[currency] || currency, token, unit].join('|');
+  });
+}
+
 function claimIsGrounded(claim, evidenceText) {
-  const normalizedClaim = normalizeEvidence(claim);
-  if (!normalizedClaim) return true;
-  const normalizedEvidenceText = normalizeEvidence(evidenceText);
-  if (normalizedEvidenceText.includes(normalizedClaim)) return true;
-  const numericTokens = normalizedClaim.match(/\d+(?:[.,]\d+)?%?/g) || [];
-  return numericTokens.length > 0 && numericTokens.every((token) => normalizedEvidenceText.includes(token));
+  if (!normalizeEvidence(claim)) return true;
+  const expected = quantities(claim);
+  if (!expected.length) return normalizeEvidence(evidenceText).includes(normalizeEvidence(claim));
+  const evidence = new Set(quantities(evidenceText));
+  return expected.every(item => evidence.has(item));
 }
 
 function valueIsGrounded(value, evidenceText) {
   const compactValue = normalizeEvidence(value);
   if (!/\d/.test(compactValue)) return false;
-  return normalizeEvidence(evidenceText).includes(compactValue);
+  const expected = quantities(value);
+  if (!expected.length) return false;
+  const evidence = new Set(quantities(evidenceText));
+  if (!expected.every(item => evidence.has(item) || (/^[+-]?\d+(?:[.,]\d+)*$/.test(compactValue)
+    && [...evidence].some(fact => fact.split('|')[1] === item.split('|')[1])))) return false;
+  return /^[+-]?\d+(?:[.,]\d+)*$/.test(compactValue) || normalizeEvidence(evidenceText).includes(compactValue);
 }
 
 function quoteIsGrounded(quote, evidenceText) {
@@ -360,7 +428,11 @@ function requirementTokens(value) {
     .filter((token) => token.length >= 3 && !REQUIREMENT_STOPWORDS.has(token));
 }
 
-function requirementIsPresent(value, content) {
+function requirementIsPresent(value, content, slides) {
+  if (slides) {
+    const type = require('./pptx-user-table').chartRequirement(normalize(value));
+    if (type) return slides.some(s => s.layout === 'chart' && s.chart && (type === '*' || s.chart.type === type));
+  }
   const tokens = requirementTokens(value);
   if (!tokens.length) return true;
   const normalizedContent = normalize(content);
@@ -394,7 +466,9 @@ function auditPptxPlan(plan = {}, {
   const titles = slides.map((slide) => normalize(slide.title)).filter(Boolean);
   const unsupportedNumericClaims = [];
   for (const slide of slides) {
-    for (const claim of extractStrongNumericClaims(slideText(slide))) {
+    // A title, an independent kicker, a column and its notes are separate
+    // fields. Joining them turns "Sección 6" + "Síntesis" into "6 Síntesis".
+    for (const claim of slideFields(slide).flatMap(extractStrongNumericClaims)) {
       if (!claimIsGrounded(claim, evidenceText)) {
         unsupportedNumericClaims.push({ title: slide.title || '', claim });
       }
@@ -404,9 +478,9 @@ function auditPptxPlan(plan = {}, {
   const expectedContent = plan.manifest?.contentSlides || slides.length;
   const visibleContent = slides.map(visibleSlideText).join(' ');
   const missingRequiredItems = contentRequirements(requiredItems)
-    .filter((item) => !requirementIsPresent(item, visibleContent));
+    .filter((item) => !requirementIsPresent(item, visibleContent, slides));
   const presentForbiddenItems = (Array.isArray(forbiddenItems) ? forbiddenItems : [])
-    .filter((item) => requirementIsPresent(item, visibleContent));
+    .filter((item) => requirementIsPresent(item, visibleContent, slides));
   const scientificLabels = new Set((Array.isArray(referenceBriefs) ? referenceBriefs : []).map(sourceLabel).filter(Boolean));
   const missingSourceCitations = scientificLabels.size === 0 ? [] : slides
     .filter((slide) => (slide.layout || 'bullets') !== 'section')
@@ -417,10 +491,16 @@ function auditPptxPlan(plan = {}, {
     .filter((slide) => slide.chart || slide.stat)
     .filter((slide) => !clean(slide.chart?.source || slide.stat?.source))
     .map((slide) => slide.title || 'Lámina sin título');
+  // “Multiagente” is also a valid technical subject. Do not mistake it
+  // for self-description when both the request and the topic name it.
+  // The remaining boilerplate checks still apply, including to notes.
+  const slideCopy = slides.map(slideText).join(' ');
+  const checkCopy = /\bmultiagente\b/i.test(prompt) && /\bmultiagente\b/i.test(plan.topic)
+    ? slideCopy.replace(/\bmultiagente\b/gi, ' ') : slideCopy;
   const checks = {
     exactContentCount: slides.length === expectedContent,
     uniqueTitles: new Set(titles).size === titles.length,
-    noMetaText: !GENERIC_META_RE.test(slides.map(slideText).join(' ')),
+    noMetaText: !GENERIC_META_RE.test(checkCopy),
     groundedNumbers: unsupportedNumericClaims.length === 0,
     layoutVariety: slides.length < 4 || layoutCount >= 2,
     notesPresent: slides.every((slide) => clean(slide.notes).length > 0),

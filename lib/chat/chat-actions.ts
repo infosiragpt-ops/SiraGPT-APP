@@ -21,7 +21,8 @@ import {
 export const CHAT_ACTION_EVENT = "sira:chat-action"
 export const NAVIGATE_EVENT = "sira:navigate"
 export const COMPOSER_PREFILL_EVENT = "sira:composer-prefill"
-const COMPOSER_PREFILL_KEY = "sira:composer-prefill"
+const COMPOSER_PREFILL_KEY = "sira:composer-prefill:v2"
+const COMPOSER_PREFILL_OWNER = "sira:composer-prefill:owner"
 const PREFILL_TTL_MS = 5 * 60 * 1000
 
 export type ChatActionKind = "schedule" | "archive" | "folder"
@@ -68,33 +69,64 @@ export function readChatFolders(chatId?: string | null): { folders: string[]; cu
   return { folders, current: (chatId && assignments[chatId]) || null }
 }
 
-/**
- * Text the composer should start with on the next new chat («Convertir en
- * habilidad» opens a fresh chat with skill-creator and this brief).
- */
-export function setComposerPrefill(text: string): void {
+type NewChatTarget = { ownerId: string; sourceChatId: string; skill?: "skill-creator" }
+type NewChatBrief = { text: string; skill?: "skill-creator" }
+export type ComposerPrefill =
+  | { kind: "current"; text: string }
+  | ({ kind: "new"; text: string; at: number } & NewChatTarget)
+
+export function clearComposerPrefill() {
+  if (typeof window === "undefined") return
+  // Never restore the old, unowned handoff.
+  for (const key of [COMPOSER_PREFILL_OWNER, COMPOSER_PREFILL_KEY, "sira:composer-prefill"]) {
+    try { window.sessionStorage.removeItem(key) } catch { /* storage unavailable */ }
+  }
+}
+
+export function newChatPrefill(value: unknown, ownerId: string | null | undefined): NewChatBrief | null {
+  const brief = value as Partial<Extract<ComposerPrefill, { kind: "new" }>> | null
+  if (!brief || brief.kind !== "new" || typeof ownerId !== "string" || !ownerId.trim() || ownerId !== brief.ownerId ||
+      typeof brief.sourceChatId !== "string" || !brief.sourceChatId.trim() ||
+      typeof brief.text !== "string" || !brief.text.trim() ||
+      typeof brief.at !== "number" || !Number.isSafeInteger(brief.at) ||
+      brief.at > Date.now() || Date.now() - brief.at > PREFILL_TTL_MS) return null
+  if (brief.skill !== undefined && brief.skill !== "skill-creator") return null
+  return { text: brief.text, skill: brief.skill }
+}
+
+/** The fixed «Corregir» prompt is a synchronous action on the current
+ * composer. Only an explicitly targeted new chat may cross a navigation. */
+export function setComposerPrefill(text: string, target?: NewChatTarget): void {
   if (typeof window === "undefined") return
   const value = String(text || "").trim()
   if (!value) return
-  try {
-    window.sessionStorage.setItem(COMPOSER_PREFILL_KEY, JSON.stringify({ text: value, at: Date.now() }))
-  } catch {
-    /* private mode: the live event below still delivers it */
+  let detail: ComposerPrefill = { kind: "current", text: value }
+  if (target) {
+    detail = { kind: "new", ownerId: target.ownerId, sourceChatId: target.sourceChatId, skill: target.skill, text: value, at: Date.now() }
+    if (!newChatPrefill(detail, target.ownerId)) return
+    clearComposerPrefill()
+    try {
+      window.sessionStorage.setItem(COMPOSER_PREFILL_KEY, JSON.stringify(detail))
+      window.sessionStorage.setItem(COMPOSER_PREFILL_OWNER, target.ownerId)
+    } catch { /* the mounted composer can still follow the transition */ }
   }
-  window.dispatchEvent(new CustomEvent<{ text: string }>(COMPOSER_PREFILL_EVENT, { detail: { text: value } }))
+  window.dispatchEvent(new CustomEvent<ComposerPrefill>(COMPOSER_PREFILL_EVENT, { detail }))
 }
 
-export function consumeComposerPrefill(): string | null {
+export function consumeComposerPrefill(ownerId: string | null | undefined): NewChatBrief | null {
   if (typeof window === "undefined") return null
   try {
+    // Check the owner before reading any text, then validate the payload
+    // again in case a previous write only partially succeeded.
+    if (!ownerId || window.sessionStorage.getItem(COMPOSER_PREFILL_OWNER) !== ownerId) return null
     const raw = window.sessionStorage.getItem(COMPOSER_PREFILL_KEY)
     if (!raw) return null
-    window.sessionStorage.removeItem(COMPOSER_PREFILL_KEY)
-    const parsed = JSON.parse(raw) as { text?: string; at?: number }
-    if (!parsed?.text || typeof parsed.at !== "number" || Date.now() - parsed.at > PREFILL_TTL_MS) return null
-    return parsed.text
+    window.sessionStorage.removeItem(COMPOSER_PREFILL_OWNER)
+    return newChatPrefill(JSON.parse(raw), ownerId)
   } catch {
     return null
+  } finally {
+    clearComposerPrefill()
   }
 }
 

@@ -111,13 +111,17 @@ async function insertWithSeq(prisma, runId, type, data) {
  * publishes. Returns the wire envelope `{ runId, seq, ts, type, data }`.
  * Throws on unknown/invalid event or a wire-only type (heartbeat is not stored).
  */
-async function appendEvent(runId, type, data, { prisma = defaultPrisma, publish, env } = {}) {
+function validateEvent(type, data) {
   if (!isPersistedEventType(type)) {
     throw new Error(`codex event-store: type "${type}" is not persistable`);
   }
   if (!isValidEvent(type, data)) {
     throw new Error(`codex event-store: invalid payload for event "${type}"`);
   }
+}
+
+async function appendEvent(runId, type, data, { prisma = defaultPrisma, publish, env } = {}) {
+  validateEvent(type, data);
   const db = requireDb(prisma);
 
   // Serialize appends per run so seq stays gapless under concurrency.
@@ -131,10 +135,38 @@ async function appendEvent(runId, type, data, { prisma = defaultPrisma, publish,
     if (appendChains.get(runId) === task) appendChains.delete(runId);
   }
 
+  return publishCommitted(runId, row, publish, env);
+}
+
+// The caller holds the run row lock while validating a transition. Assign
+// sequential receipts from the database inside the same transaction. A
+// rollback must never advance a cache, notify a stream or enter a transcript.
+async function commitRunTransition(runId, transition, { prisma = defaultPrisma, publish, env } = {}) {
+  const db = requireDb(prisma);
+  const { value, rows } = await db.$transaction(async tx => {
+    const { value, events = [] } = await transition(tx);
+    const rows = [];
+    if (events.length) {
+      let seq = await maxSeq(tx, runId);
+      for (const { type, data } of events) {
+        validateEvent(type, data);
+        rows.push(await tx.codexEvent.create({ data: { runId, seq: ++seq, type, payload: data } }));
+      }
+    }
+    return { value, rows };
+  });
+  if (rows.length && seqCache.has(runId)) {
+    seqCache.set(runId, Math.max(seqCache.get(runId), rows[rows.length - 1].seq + 1));
+  }
+  for (const row of rows) await publishCommitted(runId, row, publish, env);
+  return value;
+}
+
+async function publishCommitted(runId, row, publish, env) {
   const envelope = buildEnvelope({
     runId,
     seq: row.seq,
-    type,
+    type: row.type,
     data: row.payload,
     ts: row.createdAt ? new Date(row.createdAt).toISOString() : undefined,
   });
@@ -173,6 +205,16 @@ async function appendEvent(runId, type, data, { prisma = defaultPrisma, publish,
   return envelope;
 }
 
+// A replay page may end before the matching consumption. Read all permission
+// receipts for this run without loading unrelated model output or file data.
+async function listPermissionEvents(runId, { prisma = defaultPrisma } = {}) {
+  const rows = await requireDb(prisma).codexEvent.findMany({
+    where: { runId, type: { in: ['tool_permission_required', 'tool_permission_resolved', 'tool_permission_consumed'] } },
+    orderBy: { seq: 'asc' }, select: { seq: true, type: true, payload: true },
+  });
+  return rows.map(({ seq, type, payload }) => ({ seq, type, data: payload }));
+}
+
 /**
  * Replay: events with seq > afterSeq, ordered ascending. Returns wire
  * envelopes ready to write to an SSE stream.
@@ -181,8 +223,10 @@ async function listEvents(runId, options = {}) {
   const {
     afterSeq = 0,
     limit,
+    ownerId,
     prisma = defaultPrisma,
   } = options;
+  if (ownerId !== undefined && (typeof ownerId !== 'string' || !ownerId.trim())) return [];
   const db = requireDb(prisma);
   // `limit: undefined` is equivalent to omitting the option. In particular it
   // must not disable the paginated default replay path.
@@ -206,7 +250,7 @@ async function listEvents(runId, options = {}) {
   // than 5000 events is fully replayable before the SSE route closes it.
   do {
     const page = await db.codexEvent.findMany({
-      where: { runId, seq: { gt: cursor } },
+      where: { runId, seq: { gt: cursor }, ...(ownerId === undefined ? {} : { run: { userId: ownerId } }) },
       orderBy: { seq: 'asc' },
       take: pageSize,
     });
@@ -287,6 +331,8 @@ function registerTranscriptSink(runId, sink) {
 
 module.exports = {
   appendEvent,
+  commitRunTransition,
+  listPermissionEvents,
   listEvents,
   createSeqGate,
   registerTranscriptSink,

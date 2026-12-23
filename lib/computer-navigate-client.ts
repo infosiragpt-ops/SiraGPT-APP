@@ -1,6 +1,7 @@
 import { authenticatedFetch } from "@/lib/authenticated-fetch"
 import { getSameOriginApiBaseUrl } from "@/lib/api-base-url"
 import { sanitizeNavigateUrl } from "@/lib/computer-navigate"
+import { browserSourceAddress } from "@/lib/chat/browser-reader"
 
 export { browserUrlFromPrompt, DEFAULT_BROWSER_HOME } from "@/lib/computer-navigate"
 
@@ -75,6 +76,7 @@ export type ComputerBrowserTab = { id: string; title: string; url: string }
 export type ComputerBrowserState = {
   tabs: ComputerBrowserTab[]
   activeTabId: string | null
+  canCreateTab?: boolean
   canGoBack: boolean
   canGoForward: boolean
   presentation: "embedded" | "desktop"
@@ -96,12 +98,16 @@ function confirmedBrowser(body: unknown, chatId: string, sessionId: string): Com
     || new Set(state.tabs.map((tab: ComputerBrowserTab) => tab.id)).size !== state.tabs.length
     || !(state.activeTabId === null || typeof state.activeTabId === "string")
     || (state.activeTabId !== null && !state.tabs.some((tab: ComputerBrowserTab) => tab.id === state.activeTabId))
+    || (state.canCreateTab !== undefined && typeof state.canCreateTab !== "boolean")
     || typeof state.canGoBack !== "boolean" || typeof state.canGoForward !== "boolean"
     || !["embedded", "desktop"].includes(state.presentation)
     || !(state.viewport === null || (Number.isInteger(state.viewport?.width) && Number.isInteger(state.viewport?.height)
       && state.viewport.width > 0 && state.viewport.height > 0))) {
     throw new Error("No se pudo confirmar el estado del navegador. Inténtalo de nuevo.")
   }
+  // Older servers had a 128-target viewport but did not announce capacity.
+  // Newer deployments own their limit and may report it before 128 visible tabs.
+  if (state.canCreateTab === undefined && state.tabs.length >= 128) return { ...state, canCreateTab: false }
   return state as ComputerBrowserState
 }
 
@@ -124,4 +130,69 @@ export async function actComputerBrowser(conversationId: string, sessionId: stri
   })
   if (!response.ok) throw new Error("No se pudo completar la acción del navegador. Inténtalo de nuevo.")
   return confirmedBrowser(await response.json().catch(() => null), conversationId, sessionId)
+}
+
+export type BrowserSource = {
+  userId: string
+  conversationId: string | null
+  sessionId: string
+  tabId: string
+  url: string
+}
+
+/** The server reads a single active link. The URL and owner never ride in the request. */
+export async function confirmBrowserSource(expected: BrowserSource, signal: AbortSignal): Promise<boolean> {
+  const { userId, conversationId, sessionId, tabId, url } = expected
+  if (signal.aborted || !userId || !sessionId || !tabId || !url || browserSourceAddress(url) !== url) return false
+  const qs = new URLSearchParams({ ...(conversationId ? { conversationId } : {}), sessionId, tabId })
+  const response = await authenticatedFetch(apiRoot() + "/agent-computer/browser-source?" + qs, {
+    credentials: "include", headers: authHeaders(), cache: "no-store",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+  })
+  if (!response.ok) return false
+  const actual = await response.json().catch(() => null)
+  return !signal.aborted && actual?.ok === true && actual.userId === userId &&
+    actual.conversationId === conversationId && actual.sessionId === sessionId &&
+    actual.tabId === tabId && actual.url === url
+}
+
+export type BrowserTextMatch = {
+  index: number
+  count: number
+  truncated: boolean
+  viewport: { width: number; height: number }
+  boxes: Array<{ x: number; y: number; width: number; height: number }>
+}
+
+function validTextMatch(result: any): result is BrowserTextMatch {
+  const { count, index, truncated, viewport, boxes } = result ?? {}
+  return Number.isInteger(count) && count >= 0 && count <= 500 && typeof truncated === "boolean" &&
+    Number.isInteger(index) && (count ? index >= 0 && index < count : index === -1) &&
+    Number.isInteger(viewport?.width) && viewport.width > 0 && viewport.width <= 1920 &&
+    Number.isInteger(viewport.height) && viewport.height > 0 && viewport.height <= 1080 &&
+    Array.isArray(boxes) && boxes.length <= (count ? 24 : 0) && boxes.every((r: BrowserTextMatch["boxes"][number]) =>
+      r && [r.x, r.y, r.width, r.height].every(Number.isFinite) && r.x >= 0 && r.y >= 0 && r.width > 0 && r.height > 0 &&
+      r.x + r.width <= viewport.width && r.y + r.height <= viewport.height)
+}
+
+export async function findComputerText(expected: BrowserSource, query: string, index: number, signal: AbortSignal) {
+  const { userId, conversationId, sessionId, tabId, url } = expected
+  const unavailable = () => new Error("browser_find_unavailable")
+  if (!userId || !sessionId || !tabId || !url || browserSourceAddress(url) !== url || !query.trim() || query.length > 160 ||
+      /[\x00-\x1f\x7f]/.test(query) || !Number.isInteger(index) || index < -1 || index > 500) throw unavailable()
+  signal.throwIfAborted()
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(url))
+  const addressHash = Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, "0")).join("")
+  signal.throwIfAborted()
+  const response = await authenticatedFetch(apiRoot() + "/agent-computer/browser-find", {
+    method: "POST", credentials: "include", headers: authHeaders(), cache: "no-store",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    body: JSON.stringify({ conversationId, sessionId, tabId, query, index, addressHash }),
+  })
+  if (!response.ok) throw unavailable()
+  const actual = await response.json().catch(() => null)
+  signal.throwIfAborted()
+  if (actual?.ok !== true || actual.userId !== userId || actual.conversationId !== conversationId ||
+      actual.sessionId !== sessionId || actual.tabId !== tabId || !validTextMatch(actual.result)) throw unavailable()
+  return actual.result as BrowserTextMatch
 }

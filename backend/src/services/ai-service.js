@@ -20,6 +20,7 @@ const {
 } = require('./ai-product-os/litellm-gateway');
 const { applyAnthropicCacheToMessages } = require('./anthropic-cache-formatter');
 const openaiSampling = require('./ai/openai-sampling-params');
+const { guardedRetryOptions, confirmRetry, isPermissionDenial } = require('./ai/request-retry-check');
 // Billing failover walks at most this many funded replacements per turn
 // (prod 2026-09-28: the first replacement, xAI, had no credit either).
 const MAX_BILLING_FAILOVER_HOPS = 2;
@@ -799,7 +800,7 @@ class AIService {
         return out.text;
     }
 
-    async generateStream({ provider, model, messages, systemBlocks, chatId, res, signal, streamId, files, language = 'es', userPrompt = '', qualityGuard = true, temperature = 0.55, skipDoneSentinel = false, reasoningSink = null, maxOutputTokens = null, client = null, customConnection = null, thinkingLevel = null, thinkingLevelExplicit = false, trivialTurn = null, toolChoice = undefined, tools = undefined, onProviderFailure = null, onModelFailover = null, modelLabel = null, onProgress = null }) {
+    async generateStream({ provider, model, messages, systemBlocks, chatId, res, signal, streamId, files, language = 'es', userPrompt = '', qualityGuard = true, temperature = 0.55, skipDoneSentinel = false, reasoningSink = null, maxOutputTokens = null, client = null, customConnection = null, thinkingLevel = null, thinkingLevelExplicit = false, trivialTurn = null, toolChoice = undefined, tools = undefined, onProviderFailure = null, onModelFailover = null, modelLabel = null, onProgress = null, mayReusePrompt = null }) {
         // Live progress (services/turn-progress modelSink): structured events
         // only — the Spanish labels are built by the sink. Synchronous, never
         // awaited, and a throwing sink never touches the stream.
@@ -809,6 +810,13 @@ class AIService {
         // that client must then NOT be reused (live 2026-09-02: Meta's client
         // was asked for an OpenAI model → 404). Remember what it was built for.
         const requestedProvider = provider;
+        // The route just verified the prompt. After image preparation,
+        // summarization, backoff, failover or repair, it needs a new grant.
+        // Reuse the document runner's per-call retry protocol so an SDK or
+        // first-party adapter cannot silently repeat this sensitive request.
+        const verifyReuse = typeof mayReusePrompt === 'function' ? mayReusePrompt : null;
+        const reviewOptions = verifyReuse ? guardedRetryOptions({ signal }, verifyReuse) : null;
+        let preparedAsync = Boolean(files?.length);
         let visionFallbackModels = [];
         // A text-only pick routed to a vision runtime: the model that runs
         // (and fails) is not the one the user picked.
@@ -885,6 +893,7 @@ class AIService {
         // in the gap. Best-effort: silent fallback on any failure keeps
         // us on the original breadcrumb.
         if (fit.droppedCount > 0 && Array.isArray(fit.droppedMessages) && fit.droppedMessages.length > 0) {
+            preparedAsync = true;
             progress({ type: 'summarize_history', messages: fit.droppedMessages.length });
             let summaryApplied = false;
             let summaryReason = null;
@@ -1219,6 +1228,8 @@ class AIService {
 
                 for (let attempt = 1; !skipUnfunded && attempt <= MAX_ATTEMPTS_PER_MODEL; attempt++) {
                     if (signal && signal.aborted) throw clientAbortError(signal);
+                    if (reviewOptions && preparedAsync) await confirmRetry(reviewOptions);
+                    preparedAsync = true;
                     lastAttemptModel = currentModel;
                     progress({
                         type: 'attempt_start',
@@ -1298,6 +1309,7 @@ class AIService {
                         // 408s, 5xx and network faults still count.
                         const breakerOpts = {
                             isFailure: (e) => {
+                                if (isPermissionDenial(e)) return 'ignore';
                                 if (!e) return true;
                                 const status = Number(e.status || e.statusCode || (e.response && e.response.status)) || 0;
                                 // A response already received is evidence even
@@ -1309,9 +1321,12 @@ class AIService {
                                 return billingFailoverMod.failoverReasonFor(e) !== 'billing';
                             },
                         };
+                        const requestOptions = verifyReuse
+                            ? guardedRetryOptions({ signal: attemptCtrl.signal }, verifyReuse)
+                            : { signal: attemptCtrl.signal };
                         const stream = await breaker.execute(async () => {
                             try {
-                                return await attemptClient.chat.completions.create(payload, { signal: attemptCtrl.signal });
+                                return await attemptClient.chat.completions.create(payload, requestOptions);
                             } catch (error) {
                                 if (signal?.aborted || currentProvider !== 'OpenAI' || Number(error?.status) !== 400) throw error;
                                 // Reasoning-class OpenAI model that rejects a
@@ -1324,7 +1339,8 @@ class AIService {
                                     console.warn(`[generateStream] ${currentRuntimeModel}: '${unsupported}' rejected (${error.message}); retrying without it`);
                                     openaiSampling.stripUnsupportedSampling(currentRuntimeModel, payload);
                                     delete payload[unsupported];
-                                    return attemptClient.chat.completions.create(payload, { signal: attemptCtrl.signal });
+                                    if (verifyReuse) await confirmRetry(requestOptions);
+                                    return attemptClient.chat.completions.create(payload, requestOptions);
                                 }
                                 // Composer "Esfuerzo" on an OpenAI model we
                                 // misclassified: drop reasoning_effort once
@@ -1334,7 +1350,8 @@ class AIService {
                                 }
                                 console.warn(`[generateStream] ${currentRuntimeModel}: reasoning_effort rejected (${error.message}); retrying without it`);
                                 delete payload.reasoning_effort;
-                                return attemptClient.chat.completions.create(payload, { signal: attemptCtrl.signal });
+                                if (verifyReuse) await confirmRetry(requestOptions);
+                                return attemptClient.chat.completions.create(payload, requestOptions);
                             }
                         }, breakerOpts);
 
@@ -1475,7 +1492,9 @@ class AIService {
                             if (verdict.weak) {
                                 console.warn(`🧪 quality-guard flagged: ${verdict.reason} — running corrective pass`);
                                 progress({ type: 'quality_pass', reason: qualityReasonCategory(verdict.reason) });
+                                if (reviewOptions) await confirmRetry(reviewOptions);
                                 const corrected = await this._runCorrectivePass({
+                                    verifyReuse,
                                     provider: currentProvider,
                                     model: currentRuntimeModel,
                                     baseMessages: workingMessages,
@@ -1516,7 +1535,9 @@ class AIService {
                                 console.warn(`🧪 format-compliance flagged: ${formatCheck.reasons.join(',')} — running repair pass`);
                                 progress({ type: 'quality_pass', reason: null });
                                 let repaired = '';
+                                if (reviewOptions) await confirmRetry(reviewOptions);
                                 const corrected = await this._runCorrectivePass({
+                                    verifyReuse,
                                     provider: currentProvider,
                                     model: currentRuntimeModel,
                                     baseMessages: workingMessages,
@@ -1548,6 +1569,7 @@ class AIService {
 
                         return fullResponseContent;
                     } catch (err) {
+                        if (isPermissionDenial(err)) throw err;
                         lastError = err;
 
                         // Distinguish OUR first-byte timeout (retriable) from
@@ -1725,6 +1747,7 @@ class AIService {
             // All models exhausted with no content streamed.
             throw lastError || new Error('AI generation failed after exhausting fallback chain');
         } catch (apiError) {
+            if (isPermissionDenial(apiError)) return fullResponseContent;
             const providerHttpError = isProviderClientError(apiError);
             if (
                 signal?.aborted && !isTimeoutAbortReason(signal.reason)
@@ -1864,7 +1887,7 @@ class AIService {
      * committing it back to the user's chat stream. This is NOT streamed
      * to the UI — the caller streams the returned string itself.
      */
-    async _runCorrectivePass({ provider, model, baseMessages, userPrompt, language, signal, temperature = 0.55, messagesOverride = null }) {
+    async _runCorrectivePass({ provider, model, baseMessages, userPrompt, language, signal, temperature = 0.55, messagesOverride = null, verifyReuse = null }) {
         // The corrective pass runs AFTER the user-visible stream finished, on
         // the same SSE connection — the client only gets [DONE] (and
         // un-pins the stop button) when this returns. Without a hard ceiling,
@@ -1904,10 +1927,11 @@ class AIService {
             });
             const resp = await client.chat.completions.create(
                 providerPayload.payload,
-                { signal: timeoutCtrl.signal }
+                verifyReuse ? guardedRetryOptions({ signal: timeoutCtrl.signal }, verifyReuse) : { signal: timeoutCtrl.signal }
             );
             return resp.choices?.[0]?.message?.content || '';
         } catch (err) {
+            if (isPermissionDenial(err)) throw err;
             // Classify by the signals, not by err.name: the OpenAI SDK
             // surfaces our own abort as APIUserAbortError("Request was
             // aborted."), which used to be logged as a real failure (prod

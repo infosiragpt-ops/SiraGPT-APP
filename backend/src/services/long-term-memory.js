@@ -28,6 +28,7 @@
  */
 
 const rag = require('./rag-service');
+const erasure = require('./memory/erasure');
 const { mmrRerank } = require('./mmr');
 const userMemoryStore = require('./user-memory-store');
 const { repairJson } = require('./ai-product-os/json-repair');
@@ -408,7 +409,7 @@ function warnUnparseableExtraction(finishReason) {
  * array of `{ fact, category, confidence }` — empty when the model
  * returned nothing usable.
  */
-async function extractFacts(openai, userMessage, assistantMessage) {
+async function extractFacts(openai, userMessage, assistantMessage, beforeFailover) {
   if (!openai) return [];
   const transcript = buildTurnTranscript(userMessage, assistantMessage);
   if (transcript.length < 20) return [];
@@ -423,7 +424,7 @@ async function extractFacts(openai, userMessage, assistantMessage) {
         { role: 'system', content: EXTRACTION_SYSTEM_PROMPT },
         { role: 'user',   content: transcript },
       ],
-    });
+    }, beforeFailover ? { beforeFailover } : undefined);
     const choice = resp?.choices?.[0] || {};
     const raw = choice.message?.content || '{}';
     const parsed = parseExtractionPayload(raw);
@@ -460,7 +461,7 @@ async function extractFacts(openai, userMessage, assistantMessage) {
  * memory is best-effort, it must NEVER block or fail the main reply
  * path.
  */
-function extractFactsAsync({ openai, userId, userMessage, assistantMessage }) {
+function extractFactsAsync({ openai, userId, userMessage, assistantMessage, mayPersistMemory }) {
   if (!userId) return;
   // Privacy/ops guard: SIRAGPT_MEMORY_DISABLED=1 short-circuits the
   // extraction pipeline. We DON'T touch the RAG store here, so any
@@ -469,52 +470,59 @@ function extractFactsAsync({ openai, userId, userMessage, assistantMessage }) {
   if (MEMORY_DISABLED) return;
   // setImmediate defers to the next tick so the caller returns to the
   // user as fast as possible; the extraction runs afterwards.
+  const lease = erasure.begin(userId);
   setImmediate(async () => {
     try {
-      const facts = await extractFacts(openai, userMessage, assistantMessage);
-      if (facts.length === 0) return;
-      // Mirror the same facts into the per-user memory DOCUMENT (the
-      // enumerable/editable/queryable surface). Best-effort, lazy
-      // require to avoid a circular dependency; failures here must not
-      // affect vector-store ingestion below.
-      // Canonical sink: the memory vault (Postgres, indexed, reviewable).
-      try {
-        await require('./memory/vault').recordFacts(userId, facts, { source: 'auto' });
-      } catch (vaultErr) {
-        console.warn(`[long-term-memory] vault sink failed: ${vaultErr.message}`);
-      }
-      try {
-        require('./memory-document').recordFacts(userId, facts);
-      } catch (docErr) {
-        console.warn(`[long-term-memory] memory-document sink failed: ${docErr.message}`);
-      }
-      const pgStore = userMemoryStore.getStore();
-      if (pgStore) {
-        await pgStore.upsertFacts(userId, facts.map(f => ({
-          ...f,
-          importanceScore: importanceScore(1),
-          source: `mem:${f.confidence.toFixed(2)}`,
-        })));
-        console.log(`🧠 long-term-memory: stored ${facts.length} pgvector fact(s) for user ${userId}`);
-        return;
-      }
-      const docs = facts.map(f => {
-        // Upsert importance tracking BEFORE ingesting so the source
-        // field carries the current mention count — useful later when
-        // we migrate to pgvector and need to seed the table.
-        const { mentions } = upsertFactMeta(userId, f.fact);
-        return {
-          text: f.fact,
-          title: f.category,
-          source: `mem:${f.confidence.toFixed(2)}:m${mentions}`,
-        };
-      });
-      await rag.ingest(userId, collectionFor(userId), docs, { size: 2000, overlap: 0 });
-      console.log(`🧠 long-term-memory: stored ${facts.length} fact(s) for user ${userId}`);
-    } catch (err) {
-      console.warn('[long-term-memory] store failed:', err.message);
+      if (!lease.current() || (mayPersistMemory && !await mayPersistMemory(userId)) || !lease.current()) return;
+      const facts = await extractFacts(openai, userMessage, assistantMessage,
+        mayPersistMemory && (async () => await mayPersistMemory(userId) && lease.current()));
+      if (!lease.current() || !facts.length || (mayPersistMemory && !await mayPersistMemory())) return;
+      await lease.commit(() => persistExtractedFacts(userId, facts, mayPersistMemory));
+    } catch {
+      console.warn('[long-term-memory] store failed');
+    } finally {
+      lease.close();
     }
   });
+}
+
+async function persistExtractedFacts(userId, candidates, mayPersistMemory) {
+  // Mirror the same facts into the per-user memory DOCUMENT (the
+  // enumerable/editable/queryable surface). Best-effort, lazy
+  // require to avoid a circular dependency; failures here must not
+  // affect vector-store ingestion below.
+  // Only index accepted, canonical entries. A fact rejected by the vault
+  // (e.g. sensitive content or a conflicting write) has no secondary copy.
+  const { accepted: facts } = await require('./memory/vault').recordFacts(userId, candidates, {
+    source: 'auto', includeAccepted: true, automatic: typeof mayPersistMemory === 'function',
+  });
+  if (!facts?.length) return;
+  try {
+    require('./memory-document').recordFacts(userId, facts);
+  } catch (docErr) {
+    console.warn('[long-term-memory] memory-document sink failed');
+  }
+  const pgStore = userMemoryStore.getStore();
+  if (pgStore) {
+    await pgStore.upsertFacts(userId, facts.map(f => ({
+      ...f,
+      importanceScore: importanceScore(1),
+      source: `mem:${f.confidence.toFixed(2)}`,
+    })), { existingOnly: true, ...(mayPersistMemory ? { mayPersistMemory } : {}) });
+    return;
+  }
+  const docs = facts.map(f => {
+    // Upsert importance tracking BEFORE ingesting so the source
+    // field carries the current mention count — useful later when
+    // we migrate to pgvector and need to seed the table.
+    const { mentions } = upsertFactMeta(userId, f.fact);
+    return {
+      text: f.fact,
+      title: f.category,
+      source: `mem:${f.confidence.toFixed(2)}:m${mentions}`,
+    };
+  });
+  await rag.ingest(userId, collectionFor(userId), docs, { size: 2000, overlap: 0, canAppend: mayPersistMemory });
 }
 
 /**
@@ -525,14 +533,20 @@ function extractFactsAsync({ openai, userId, userMessage, assistantMessage }) {
 async function recallFacts(userId, userMessage, k = DEFAULT_RECALL_K, opts = {}) {
   if (!userId || !userMessage) return [];
   const { useDiversity = true, overfetch = k * 3 } = opts;
+  const lease = erasure.begin(userId);
   try {
+    if (!lease.current()) return [];
     const pgStore = userMemoryStore.getStore();
     if (pgStore) {
-      return pgStore.recall(userId, userMessage, k);
+      const facts = await pgStore.recall(userId, userMessage, k);
+      return lease.current() ? facts : [];
     }
     // Overfetch, then re-weight with importance + decay, then optionally
     // MMR for diversity so we don't return 5 near-duplicate facts.
-    const raw = await rag.retrieve(userId, collectionFor(userId), userMessage, overfetch);
+    const candidates = await rag.retrieve(userId, collectionFor(userId), userMessage, overfetch);
+    if (!lease.current()) return [];
+    const raw = await require('./memory/vault').currentFacts(userId, candidates);
+    if (!lease.current()) return [];
     const weighted = raw.map(h => {
       const { mentions, ageDays } = getFactMeta(userId, h.text);
       const imp = importanceScore(mentions);
@@ -558,9 +572,9 @@ async function recallFacts(userId, userMessage, k = DEFAULT_RECALL_K, opts = {})
 
     return finalList;
   } catch (err) {
-    console.warn('[long-term-memory] recall failed:', err.message);
+    console.warn('[long-term-memory] recall failed');
     return [];
-  }
+  } finally { lease.close(); }
 }
 
 /**
@@ -574,16 +588,42 @@ function buildMemoryBlock(facts) {
   return `\n\n## REMEMBERED ABOUT THE USER\nThese are durable facts carried over from previous conversations. Prefer answers that are consistent with them unless the user contradicts a fact in the current turn (in which case the new information wins and the memory block will be refreshed).\n${lines.join('\n')}`;
 }
 
-async function clearUserMemory(userId) {
-  // The canonical vault (Postgres user_memories) is part of the privacy
-  // wipe: a failure here must surface to the caller, never be swallowed.
-  // eslint-disable-next-line global-require
-  const vaultClear = await require('./memory/vault').clear(userId);
-  if (!vaultClear || vaultClear.ok !== true) throw new Error('memory vault clear failed');
-  const pgStore = userMemoryStore.getStore();
-  if (pgStore) return pgStore.clear(userId);
-  await rag.clear(userId, collectionFor(userId));
-  factMeta.delete(userId);
+async function forgetExact(userId, text, transaction) {
+  if (!userId || !text) return;
+  await require('./rag-store').removeExact(userId, collectionFor(userId), text, transaction);
+  factMeta.get(userId)?.delete(normalizeFact(text));
+  require('../orchestration/memory-adapter').forgetExact(userId, text);
+  require('./memory-document').forgetExact(userId, text);
+  require('./active-memory').forgetExact(userId, text);
+  require('./agents/hermes-curated-memory').forgetExact(userId, text);
+}
+
+async function clearUserMemory(userId, ticket = null) {
+  return erasure.erase(userId, async () => {
+    factMeta.delete(userId);
+    require('../orchestration/memory-adapter').clearShortTerm(userId);
+    // The memory document and active context are handled by the HTTP route.
+    // Also retire secondary collections even when pgvector is primary.
+    const results = await Promise.allSettled([
+      Promise.resolve().then(async () => {
+        const cleared = await require('./memory/vault').clear(userId);
+        if (!cleared?.ok) throw new Error('memory_vault_clear_failed');
+      }),
+      Promise.resolve().then(() => rag.clear(userId, collectionFor(userId))),
+      Promise.resolve().then(() => require('./personal-lexicon').clearUserLexicon(userId, { strict: true })),
+      Promise.resolve().then(() => rag.clear(userId, require('./agent-runner/memory').episodeCollectionFor(userId))),
+      Promise.resolve().then(() => {
+        const removed = require('./memory-search-persist').deleteUserEpisodes({ userId });
+        if (!removed?.ok) throw new Error('memory_episode_clear_failed');
+      }),
+    ]);
+    // The pgvector adapter and vault use the same table. Serialise their
+    // deletes and still attempt both if one implementation is unavailable.
+    const pgStore = userMemoryStore.getStore();
+    const cleared = pgStore ? await pgStore.clear(userId) : undefined;
+    if (results.some(result => result.status === 'rejected')) throw new Error('memory_clear_incomplete');
+    return cleared;
+  }, ticket);
 }
 
 async function memoryStats(userId) {
@@ -600,6 +640,7 @@ module.exports = {
   recallFacts,
   buildMemoryBlock,
   clearUserMemory,
+  forgetExact,
   memoryStats,
   collectionFor,         // exported for tests
   // scoring internals — exported for tests and for potential reuse

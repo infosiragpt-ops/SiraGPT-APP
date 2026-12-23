@@ -3,14 +3,15 @@
  * for high-fidelity preview in the unified viewer.
  *
  * Why we need a server-side step:
- *   PPTX, PPT, DOC, RTF, ODP, ODS and ODT cannot be rendered 1:1 in the
+ *   PPTX, PPT, DOC, XLS, RTF, ODP, ODS and ODT cannot be rendered 1:1 in the
  *   browser. Hand-rolled XML extraction (JSZip) gets text + images but
  *   loses layouts, fonts, slide masters, animations, page geometry.
  *   LibreOffice (or Gotenberg, which wraps LibreOffice) produces a PDF
  *   that matches the source visually, and the browser then renders that
  *   PDF with pdf.js — same path as native PDF previews.
  *
- * Engine resolution:
+ * DOC, XLS and PPT require an isolated document worker. Other formats
+ * use the following engines in order.
  *   1. If env `GOTENBERG_URL` is set → POST the file to Gotenberg's
  *      `/forms/libreoffice/convert` endpoint. Best for serverless /
  *      containerised deployments where LibreOffice isn't on the host.
@@ -32,6 +33,7 @@ const path = require('path');
 const os = require('os');
 const { spawn } = require('child_process');
 const { buildSofficeConvertArgs, sofficeSpawnEnv } = require('./document-pipeline/soffice-pdf-export');
+const legacy = require('./legacy-format-converter');
 
 const UPLOAD_DIR = process.env.UPLOAD_DIR || 'uploads';
 const RENDER_CACHE_DIR = path.join(UPLOAD_DIR, '_rendered');
@@ -50,7 +52,8 @@ const CONVERTIBLE_MIMES = new Set([
   // PowerPoint
   'application/vnd.ms-powerpoint',
   'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-  // Excel OOXML (legacy .xls is rejected at upload policy level).
+  // Spreadsheets, including binary XLS via the isolated worker.
+  'application/vnd.ms-excel',
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   // OpenDocument
   'application/vnd.oasis.opendocument.text',
@@ -61,7 +64,7 @@ const CONVERTIBLE_MIMES = new Set([
 const CONVERTIBLE_EXTS = new Set([
   'doc', 'docx', 'rtf',
   'ppt', 'pptx',
-  'xlsx',
+  'xls', 'xlsx',
   'odt', 'ods', 'odp',
 ]);
 
@@ -238,7 +241,19 @@ async function renderToPdf(file) {
     const loBin = process.env.LIBREOFFICE_BIN || LIBREOFFICE_BIN;
     let engine;
     let pdfBuffer;
-    if (gotenbergUrl) {
+    const ext = path.extname(file.originalName || '').slice(1).toLowerCase();
+    const binary = legacy.isLegacyFormat(ext) ? ext : ['xls', 'doc', 'ppt'].find(
+      type => legacy.legacyMimeForExtension(type) === String(file.mimeType || '').toLowerCase());
+    if (binary) {
+      // Preview must use the same isolation policy as text and editing.
+      // A missing worker is never permission to open OLE on the API host.
+      engine = 'libreoffice';
+      try {
+        pdfBuffer = await legacy.renderLegacyPreview(file.path, binary);
+      } catch {
+        throw new RendererUnavailableError('Binary Office preview unavailable');
+      }
+    } else if (gotenbergUrl) {
       engine = 'gotenberg';
       pdfBuffer = await convertViaGotenberg(file.path, file.originalName);
     } else if (await commandExists(loBin)) {

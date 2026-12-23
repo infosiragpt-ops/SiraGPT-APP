@@ -1,6 +1,15 @@
 import { expect, test, type Page } from '@playwright/test'
 
-test.use({ launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] }, locale: 'es-PE', viewport: { width: 1200, height: 698 } })
+test.use({
+  launchOptions: {
+    ...(process.env.SIRA_TEST_CHROMIUM ? { executablePath: process.env.SIRA_TEST_CHROMIUM } : {}),
+    args: [
+      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost',
+      '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
+    ],
+  },
+  locale: 'es-PE', viewport: { width: 1200, height: 698 },
+})
 test.describe.configure({ timeout: 120_000 })
 
 function wav(seconds: number) {
@@ -176,18 +185,132 @@ test('mobile flow scrolls, has no horizontal overflow, and returns to voice choi
   await expect(page.getByTestId('voice-create-panel')).toBeVisible()
 })
 
- test('records through real MediaRecorder, then releases the microphone on close', async ({ page }) => {
-  await page.addInitScript(() => {
-    const getMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices); (window as any).__voiceStreams = []
-    navigator.mediaDevices.getUserMedia = async constraints => { const stream = await getMedia(constraints); (window as any).__voiceStreams.push(stream); return stream }
-  })
-  await setup(page); await instant(page)
-  await page.getByRole('button', { name: 'Grabar audio', exact: true }).click()
-  await expect(page.getByRole('button', { name: /Grabando… 10s/ })).toBeVisible({ timeout: 15000 })
-  await page.getByRole('button', { name: /Grabando…/ }).click()
-  await expect(page.getByRole('button', { name: 'Siguiente', exact: true })).toBeEnabled()
-  await expect.poll(() => page.evaluate(() => (window as any).__voiceStreams.every((stream: MediaStream) => stream.getTracks().every(t => t.readyState === 'ended')))).toBe(true)
-  await page.getByRole('button', { name: 'Cerrar creación de voz' }).click()
+type VoiceFixture = Window & {
+  observedTracks: MediaStreamTrack[]
+  recorderStops: number
+  recordedChunks: number
+  rejectFirst?: () => void
+}
+
+// Chromium supplies the synthetic audio device. Observe actual recorder and
+// track events, including when the dialog closes in the middle of a recording.
+async function observeRecorder(page: Page, holdFirst = false) {
+  await page.addInitScript(hold => {
+    const state = window as unknown as VoiceFixture
+    state.observedTracks = []
+    state.recorderStops = 0
+    state.recordedChunks = 0
+    const getMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)
+    let pending = hold
+    navigator.mediaDevices.getUserMedia = async constraints => {
+      if (pending) {
+        pending = false
+        return new Promise<MediaStream>((_, reject) => {
+          state.rejectFirst = () => reject(new DOMException('Previous request denied', 'NotAllowedError'))
+        })
+      }
+      const stream = await getMedia(constraints)
+      state.observedTracks.push(...stream.getAudioTracks())
+      return stream
+    }
+    const start = MediaRecorder.prototype.start
+    MediaRecorder.prototype.start = function (interval?: number) {
+      this.addEventListener('dataavailable', e => { if (e.data.size) state.recordedChunks++ })
+      this.addEventListener('stop', () => state.recorderStops++, { once: true })
+      start.call(this, interval)
+    }
+  }, holdFirst)
+}
+
+const trackStates = (page: Page) => page.evaluate(() => {
+  const state = window as unknown as VoiceFixture
+  return { tracks: state.observedTracks.map(t => t.readyState), stopped: state.recorderStops }
+})
+
+test('records through real MediaRecorder, then releases the microphone on close', async ({ page }) => {
+  await observeRecorder(page)
+  const { clones, errors } = await setup(page)
   await instant(page)
-  await expect(page.getByRole('button', { name: 'Grabar audio', exact: true })).toBeVisible()
- })
+  const start = page.getByRole('button', { name: 'Grabar audio', exact: true })
+  const stop = page.getByRole('button', { name: /Grabando…/ })
+  const close = page.getByRole('button', { name: 'Cerrar creación de voz' })
+  const next = page.getByRole('button', { name: 'Siguiente', exact: true })
+  await start.click()
+  await expect(stop).toBeVisible()
+  expect(await trackStates(page)).toEqual({ tracks: ['live'], stopped: 0 })
+  await expect(next).toBeDisabled()
+  // The second counter is driven by requestAnimationFrame. Under load a
+  // frame or Playwright poll may skip "10s"; insist on a valid 10–19 s.
+  await expect(stop).toHaveAccessibleName(/^Grabando… 1\ds \/ 20s · Detener$/, { timeout: 20_000 })
+  await expect(page.getByText('Duración válida', { exact: true })).toBeVisible()
+  await stop.click()
+  await expect(next).toBeEnabled()
+  await expect.poll(() => trackStates(page)).toEqual({ tracks: ['ended'], stopped: 1 })
+  await close.click()
+  await instant(page)
+  await expect(start).toBeVisible()
+  const chunks = () => page.evaluate(() => (window as unknown as VoiceFixture).recordedChunks)
+  const before = await chunks()
+  expect(before).toBeGreaterThan(0)
+  await start.click()
+  await expect.poll(chunks).toBeGreaterThan(before)
+  expect(await trackStates(page)).toEqual({ tracks: ['ended', 'live'], stopped: 1 })
+  await close.click()
+  await expect.poll(() => trackStates(page)).toEqual({ tracks: ['ended', 'ended'], stopped: 2 })
+  await instant(page)
+  await expect(start).toBeEnabled()
+  await expect(page.getByText(/grabacion\./)).toHaveCount(0)
+  await expect(page.getByTestId('voice-clone-workspace').getByRole('alert')).toHaveCount(0)
+  await expect(next).toBeDisabled()
+  expect(clones).toEqual([])
+  expect(errors).toEqual([])
+})
+
+test('the recorder stops even while the display counter is suspended', async ({ page }) => {
+  await observeRecorder(page)
+  const { clones, errors } = await setup(page)
+  await instant(page)
+  await page.evaluate(() => {
+    const start = MediaRecorder.prototype.start
+    MediaRecorder.prototype.start = function (interval?: number) {
+      start.call(this, interval)
+      // Simulate a background tab without virtualizing timers, the audio
+      // device or the recorder. Restore frame delivery on the native event.
+      const frame = window.requestAnimationFrame
+      window.requestAnimationFrame = () => 0
+      this.addEventListener('stop', () => { window.requestAnimationFrame = frame }, { once: true })
+    }
+  })
+  await page.getByRole('button', { name: 'Grabar audio', exact: true }).click()
+  await expect.poll(() => trackStates(page)).toEqual({ tracks: ['live'], stopped: 0 })
+  await expect.poll(() => trackStates(page), { timeout: 28_000 }).toEqual({ tracks: ['ended'], stopped: 1 })
+  await expect(page.getByRole('button', { name: 'Grabar audio', exact: true })).toBeEnabled()
+  expect(await page.evaluate(() => (window as unknown as VoiceFixture).recordedChunks)).toBeGreaterThan(0)
+  expect(clones).toEqual([])
+  expect(errors).toEqual([])
+})
+
+test('a denied microphone request from a closed dialog cannot stop the new recording', async ({ page }) => {
+  await observeRecorder(page, true)
+  const { clones, errors } = await setup(page)
+  const start = page.getByRole('button', { name: 'Grabar audio', exact: true })
+  const close = page.getByRole('button', { name: 'Cerrar creación de voz' })
+  await instant(page)
+  await start.click()
+  await page.waitForFunction(() => !!(window as unknown as VoiceFixture).rejectFirst)
+  await close.click()
+  await instant(page)
+  await start.click()
+  const chunks = () => page.evaluate(() => (window as unknown as VoiceFixture).recordedChunks)
+  await expect.poll(chunks).toBeGreaterThan(0)
+  expect(await trackStates(page)).toEqual({ tracks: ['live'], stopped: 0 })
+  const before = await chunks()
+  await page.evaluate(() => (window as unknown as VoiceFixture).rejectFirst!())
+  await expect.poll(chunks).toBeGreaterThan(before)
+  expect(await trackStates(page)).toEqual({ tracks: ['live'], stopped: 0 })
+  await expect(page.getByRole('button', { name: /Grabando…/ })).toBeVisible()
+  await close.click()
+  await expect.poll(() => trackStates(page)).toEqual({ tracks: ['ended'], stopped: 1 })
+  expect(clones).toEqual([])
+  expect(errors).toEqual([])
+})

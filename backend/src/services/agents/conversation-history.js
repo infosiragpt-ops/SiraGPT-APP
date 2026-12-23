@@ -56,7 +56,7 @@ function separateRollingSummary(history) {
   };
 }
 
-function buildAgentHistoryBlock(history) {
+function buildAgentHistoryBlock(history, currentWeb = '') {
   if (!Array.isArray(history) || history.length === 0) return '';
   // Reserve omission markers only when omission is actually necessary. Stop
   // measuring at the bound instead of joining an arbitrarily large history.
@@ -76,13 +76,29 @@ function buildAgentHistoryBlock(history) {
   if (completeChars <= AGENT_HISTORY_MAX_CHARS) {
     return complete.length ? HISTORY_HEADER + complete.join('\n') + HISTORY_FOOTER : '';
   }
+  // The leading system message can exceed the entire budget. Once a chat
+  // contains a previous user turn it would be evicted as a whole, taking
+  // the current lookup with it. Keep its exact guarded evidence separately
+  // under the SAME cap, leaving room for the summary and recent exchange.
+  // Never promote a matching heading in an old message or a partial block.
+  let evidence = '';
+  if (typeof currentWeb === 'string' && currentWeb && currentWeb.length <= AGENT_HISTORY_MAX_CHARS / 2 &&
+      history[0]?.role === 'system') {
+    const content = textFromMessageContent(history[0].content);
+    const start = content.indexOf(currentWeb);
+    if (start >= 0) {
+      evidence = currentWeb;
+      const rest = content.slice(0, start) + content.slice(start + currentWeb.length);
+      history = [{ ...history[0], content: rest }, ...history.slice(1)];
+    }
+  }
   // Summarized older decisions are the only surviving source for those
   // turns. Reserve part of the SAME total budget before evicting exchanges.
   const packedSummary = separateRollingSummary(history);
   history = packedSummary.history;
   const summary = packedSummary.summary;
   const contentBudget = AGENT_HISTORY_MAX_CHARS - HISTORY_HEADER.length
-    - HISTORY_FOOTER.length - HISTORY_OLDER_OMITTED.length - summary.length;
+    - HISTORY_FOOTER.length - HISTORY_OLDER_OMITTED.length - summary.length - evidence.length;
   const selected = [];
   let selectedChars = 0;
   let pending = [];
@@ -128,9 +144,9 @@ function buildAgentHistoryBlock(history) {
     }
     break;
   }
-  if (selected.length === 0 && !summary) return '';
+  if (selected.length === 0 && !summary) return evidence;
   return HISTORY_HEADER + summary + (omittedOlder ? HISTORY_OLDER_OMITTED : '')
-    + selected.reverse().join('\n') + HISTORY_FOOTER;
+    + selected.reverse().join('\n') + HISTORY_FOOTER + evidence;
 }
 
 

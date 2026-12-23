@@ -57,12 +57,18 @@ describe("Agents SDK tools surface", () => {
   it("codex apps panel auto-bootstraps workspace and offers enterprise starters", () => {
     const panel = readFileSync(join(ROOT, "components/codex/codex-agent-panel.tsx"), "utf8")
     assert.match(panel, /createProject\(hint/)
-    assert.match(panel, /manageBusy: false/)
+    // The first send keeps the same in-flight reservation across project
+    // creation. The mounted panel test also races Enter and a click here.
+    assert.match(panel, /if \(!current\(view\) \|\| busy \|\| active \|\| interruption \|\| view\.sending \|\| view\.stopping\) return "not-started"/)
+    assert.match(panel, /createProject\(hint \|\| undefined, true\)/)
+    assert.match(panel, /view: chooseProject\(p, sending\)/)
+    assert.match(panel, /busy=\{busy\}/)
     assert.match(panel, /CRM de ventas/)
     assert.match(panel, /enterprise_analyst/)
     assert.match(panel, /buildAutonomousPrompt/)
-    // Composer stays enabled for first-send bootstrap (props may be multi-line).
-    assert.match(panel, /<Composer[\s\S]*?disabled=\{false\}/)
+    // A first send can create its project, but an unresolved stream receipt
+    // blocks resubmission. The mounted tests exercise both transitions.
+    assert.match(panel, /<Composer[\s\S]*?disabled=\{Boolean\(interruption\)\}/)
     assert.match(panel, /surface=\{surface === "apps" \? "apps" : "code"\}/)
     assert.match(panel, /tier: surface === "apps" \? "power" : DEFAULT_TIER/)
   })

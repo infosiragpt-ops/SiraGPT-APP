@@ -6,7 +6,16 @@
  * message is always rendered from the untouched source.
  */
 
-const FENCE_LINE = /^\s*(`{3,}|~{3,})/
+// Only the same marker of at least the opening length on a line of its
+// own closes a fence. A shorter code example inside one is still code.
+export function nextFenceMarker(marker: string, line: string): string {
+  const match = /^ {0,3}(`{3,}|~{3,})(.*)\r?$/.exec(line)
+  if (!match) return marker
+  const [, run, rest] = match
+  if (marker) return run.startsWith(marker) && !rest.trim() ? "" : marker
+  return run.startsWith("`") && rest.includes("`") ? "" : run
+}
+
 const TABLE_DELIMITER_ROW = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/
 
 export function repairStreamingTail(tail: string): string {
@@ -14,7 +23,9 @@ export function repairStreamingTail(tail: string): string {
   const lines = tail.split("\n")
 
   // Inside an open fenced block: the code renderer already copes; leave it.
-  if (lines.filter((line) => FENCE_LINE.test(line)).length % 2 === 1) return tail
+  let marker = ""
+  for (const line of lines) marker = nextFenceMarker(marker, line)
+  if (marker) return tail
 
   // A trailing pipe-table block without its delimiter row is not a table yet.
   let end = lines.length

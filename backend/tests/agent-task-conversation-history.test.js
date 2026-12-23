@@ -21,16 +21,19 @@ const rows = () => [
 async function captureInlinePrompt() {
   const filename = path.join(__dirname, '../src/routes/agent-task.js');
   const source = fs.readFileSync(filename, 'utf8');
-  const start = source.indexOf('    const uploadedFileContext = await buildUploadedFileContext(prisma, {');
+  const start = source.indexOf('      // Resolve any uncertain INSERT before the agent starts.');
   const end = source.indexOf('      let finalMarkdown = result.finalAnswer', start);
   assert.ok(start >= 0 && end > start);
   let captured;
   const boundary = new Error('synthetic provider boundary');
   const { prisma } = database({ id: 'qa-chat', messages: rows() });
-  prisma.message.create = async () => ({ id: 'current-assistant' });
+  prisma.message.create = async ({ data }) => ({ id: data.role === 'USER' ? 'current-user' : 'current-assistant' });
+  const conversation = { userId: 'qa-owner', chatId: 'qa-chat', taskId: 'current-task', displayGoal: GOAL, fileIds: [] };
   const context = {
     require: createRequire(filename), prisma, chatId: 'qa-chat', req: { user: { id: 'qa-owner' }, body: {} },
-    taskId: 'current-task', task: { createdAt: '2026-10-03T10:02:00Z' }, streamState: {}, displayGoal: GOAL, agentGoal: GOAL,
+    taskId: 'current-task', task: { ...conversation, createdAt: '2026-10-03T10:02:00Z' }, streamState: {}, displayGoal: GOAL, agentGoal: GOAL,
+    conversation, progressMetadata: () => ({}), taskStore: { updateTaskSnapshot() {} },
+    ...require('../src/services/agents/task-message-store'),
     fileIds: [], clientFileMetadata: [], artifacts: [], openai: {}, model: 'synthetic-model',
     maxSteps: 2, maxRuntimeMs: 1000, toolCtx: {}, tools: [], systemContract: '',
     buildUploadedFileContext: async () => '', serializeMessageAttachments: async () => [],
@@ -42,7 +45,7 @@ async function captureInlinePrompt() {
     'universalTaskContract', 'enterpriseExecutionGraph', 'enterpriseRuntimeProfile', 'enterpriseToolRuntimePlan',
     'enterpriseQaBoardReview', 'agenticOperatingCore', 'documentPolicy', 'frameworkStatus', 'taskContract', 'finalizeProfile']) context[key] = {};
   const body = source.slice(start, end);
-  await assert.rejects(vm.runInNewContext(`(async () => { let assistantMessageId = null; ${body}\n} catch (error) { throw error; } })()`, context, { filename }), error => error === boundary);
+  await assert.rejects(vm.runInNewContext(`(async () => { let messagePair; ${body}\n})()`, context, { filename }), error => error === boundary);
   return captured;
 }
 
@@ -58,6 +61,7 @@ function database(chat, { anchor = { id: 'current-user', timestamp: new Date('20
     if (where.AND && !where.AND.every(part => matches(row, part))) return false;
     if (where.OR && !where.OR.some(part => matches(row, part))) return false;
     if (where.deletedAt === null && row.deletedAt) return false;
+    if (where.metadata && row.metadata?.[where.metadata.path[0]] !== where.metadata.equals) return false;
     if (where.role?.in && !where.role.in.includes(row.role)) return false;
     if (where.id?.lt && !(row.id < where.id.lt)) return false;
     if (where.timestamp instanceof Date) return +row.timestamp === +where.timestamp;
@@ -219,7 +223,9 @@ test('task acceptance time survives delayed creation, retry and boot recovery', 
 test('queue unavailability preserves original acceptance time on the local handoff', async () => {
   const filename = path.join(__dirname, '../src/routes/agent-task.js');
   const source = fs.readFileSync(filename, 'utf8');
-  const start = source.indexOf('async function handleQueuedTaskRequest(');
+  // Include the real admission function used by the queue producer. Requests
+  // without a launch key still have to pass the per-account concurrency cap.
+  const start = source.indexOf('function admitLaunch(');
   const end = source.indexOf('\nasync function handleLocalTaskRequest(', start);
   assert.ok(start >= 0 && end > start);
   let now = Date.parse('2026-10-03T10:02:00Z');
@@ -235,10 +241,15 @@ test('queue unavailability preserves original acceptance time on the local hando
     handleLocalTaskRequest: async (_req, _res, options) => options,
   };
   vm.runInNewContext(`${source.slice(start, end)}; globalThis.handle = handleQueuedTaskRequest;`, context, { filename });
+  let admissions = 0;
+  context.checkUserInflightCap = () => { admissions++; return false; };
+  assert.equal(await context.handle({ body: { goal: GOAL } }, {}), undefined);
+  context.checkUserInflightCap = () => { admissions++; return true; };
   const pending = context.handle({ body: { goal: GOAL, createdAt: '2099-01-01' } }, {});
   await entered;
   now += 60_000;
   release(false);
   const handoff = await pending;
+  assert.equal(admissions, 2, 'each admission checks the cap once');
   assert.equal(handoff.createdAt, accepted, 'neither queue delay nor request body may move the boundary');
 });

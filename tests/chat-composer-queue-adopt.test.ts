@@ -12,6 +12,7 @@ import {
 
 const componentPath = path.join(process.cwd(), "components", "chat-interface-enhanced.tsx")
 const source = fs.readFileSync(componentPath, "utf8")
+const sessionSource = fs.readFileSync(path.join(process.cwd(), "lib", "chat", "composer-queue-session.ts"), "utf8")
 
 describe("composer queue new-chat adoption", () => {
   it("treats missing and temp chat ids as unbound", () => {
@@ -98,27 +99,37 @@ describe("composer queue new-chat adoption", () => {
   })
 
   it("parks a second send instead of silently returning while the chat latch is held and never hijacks unresolved rows on navigation/reload", () => {
-    const latchIndex = source.indexOf("const sendLatchKey = currentChat?.id ?? '__new__';")
+    const latchIndex = source.indexOf("const sendLatchKey = currentChat?.id ?? unboundComposerChatId;")
     assert.notEqual(latchIndex, -1)
-    const afterLatch = source.slice(latchIndex, latchIndex + 260)
+    const parked = source.indexOf("pendingMsgQueueRef.current.push(queuedItem)", latchIndex)
+    assert.ok(parked > latchIndex)
+    const afterLatch = source.slice(latchIndex, parked)
     assert.doesNotMatch(
       afterLatch,
       /if \(sendInFlightChatsRef\.current\.has\(sendLatchKey\)\) return;/,
       "a second prompt must reach the busy-queue park, not no-op",
     )
-    assert.match(source, /adoptUnboundComposerQueueItems\(/)
-    assert.match(
-      source,
-      /sendInFlightChatsRef\.current\.has\(sendLatchKey\)/,
-      "the per-chat latch must still park later messages",
-    )
+    assert.match(afterLatch, /const isBusy = [^;]*sendInFlightChatsRef\.current\.has\(sendLatchKey\)/)
+    assert.match(afterLatch, /if \(isBusy\) \{[\s\S]*createPersistedComposerQueueItem\(\{[\s\S]*chatId: activeQueueChatId,/)
+    assert.match(source, /adoptUnboundComposerQueueItems\(\s*pendingMsgQueueRef\.current, nextChatId, previousChatId, queueOwnerId, false,?\s*\)/)
     // Background drain must skip unbound rows rather than head-of-line blocking resolved chats.
     const bgStart = source.indexOf("const bgIndex = pendingMsgQueueRef.current.findIndex")
     const bgEnd = source.indexOf("if (bgIndex < 0) return", bgStart)
     assert.ok(bgStart > 0 && bgEnd > bgStart)
-    assert.match(source.slice(bgStart, bgEnd), /if \(isUnboundComposerQueueChatId\(item\.chatId\)\) return false;/)
+    const background = source.slice(bgStart, bgEnd)
+    assert.match(background, /if \(item\.ownerId !== queueOwnerId \|\| !item\.chatId \|\| isUnboundComposerQueueChatId\(item\.chatId\)\) return false;/)
+    assert.match(background, /if \(isComposerQueueChatPaused\(pendingMsgQueueRef\.current, item\.chatId\)\) return false;/)
+    assert.match(background, /if \(item\.documentEditTarget\) return false;/)
     // Navigating/reloading to an existing chat must not trigger blind null->real adoption.
-    assert.match(source, /if \(previousChatId != null && nextChatId == null\) \{\s*rotateUnboundComposerChatId\(\)/)
-    assert.match(source, /window\.addEventListener\("storage", onStorage\)/)
+    const navigation = source.slice(source.indexOf("const previousQueueScope ="), source.indexOf("function bindCreatedChat("))
+    assert.match(navigation, /if \(previous\.owner !== queueOwnerId \|\| \(previous\.chat !== null && currentChatId === null\)\) \{\s*rotateUnboundComposerChatId\(\)/)
+    assert.doesNotMatch(navigation, /adoptUnbound|bindCreatedChat/)
+    // The storage listener belongs to the owner-scoped session. Hydration
+    // must use that listener and detach it on logout or unmount.
+    assert.match(source, /const session = openComposerQueueSession\(\{\s*ownerId: queueOwnerId,/)
+    assert.match(source, /queueSessionRef\.current = session\s*return \(\) => \{\s*session\.close\(\)/)
+    assert.match(sessionSource, /function onStorage\([^)]*\) \{[^}]*event\.key !== storage[^}]*void recover\(\)/)
+    assert.match(sessionSource, /window\.addEventListener\("storage", onStorage\)/)
+    assert.match(sessionSource, /window\.removeEventListener\("storage", onStorage\)/)
   })
 })

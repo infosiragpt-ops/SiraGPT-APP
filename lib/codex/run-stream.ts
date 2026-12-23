@@ -4,13 +4,16 @@
 // pure, testable unit; the open loop wires it to fetch + the timeline reducer.
 
 import type { CodexEventEnvelope } from './timeline-reducer'
-import { createAuthenticatedFetch } from '../authenticated-fetch'
+import { createAuthenticatedFetch, parseRetryAfterMs } from '../authenticated-fetch'
 
 const API_BASE = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000/api').replace(/\/+$/, '')
 const TERMINAL = new Set(['done', 'error', 'cancelled'])
+const HEARTBEAT_MS = 25_000
+const IDLE_MS = 3 * HEARTBEAT_MS
 
 class FatalRunStreamError extends Error {
   override name = 'FatalRunStreamError'
+  constructor(message: string, readonly status?: number) { super(message) }
 }
 
 /**
@@ -30,6 +33,7 @@ export function createSSEParser() {
     push(chunk: string): CodexEventEnvelope[] {
       // Normalise CRLF → LF up front so the blank-line frame separator is always
       // "\n\n" regardless of how the server/proxy framed it.
+      if (buffer.endsWith('\r') && chunk.startsWith('\n')) buffer = buffer.slice(0, -1)
       buffer += chunk.replace(/\r\n/g, '\n')
       const out: CodexEventEnvelope[] = []
       let idx: number
@@ -90,14 +94,14 @@ function getToken(explicit?: string | null): string | null {
 }
 
 /**
- * Open a resumable run stream. Reconnects with backoff from the last seq until
- * a terminal run_status arrives or close() is called.
+ * Resume from the last contiguous seq. Repeated empty replays or unavailable
+ * transports yield control to the caller to verify the durable run status.
  */
 export function openRunStream(opts: RunStreamOptions): RunStreamHandle {
   const { runId, onEvent, onStatus, onOpen, onReconnect, onError } = opts
   const fetchImpl = opts.fetchImpl || (typeof fetch !== 'undefined' ? fetch : undefined)
   const baseUrl = (opts.baseUrl || API_BASE).replace(/\/+$/, '')
-  const token = getToken(opts.token)
+  let token = getToken(opts.token)
   const transport = fetchImpl
     ? createAuthenticatedFetch({ apiBaseUrl: baseUrl, fetchImpl, getBearerToken: () => token })
     : null
@@ -110,10 +114,13 @@ export function openRunStream(opts: RunStreamOptions): RunStreamHandle {
   let closed = false
   let lastSeq = opts.afterSeq ?? 0
   let attempt = 0
+  let emptyReplays = 0
   let connectionCount = 0
   let gapRecoveryCount = 0
   let reconnectReason: unknown
   let controller: AbortController | null = null
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
+  let endDelay: (() => void) | null = null
   const terminalSet = opts.terminalStatuses ? new Set(opts.terminalStatuses) : TERMINAL
   // Events arriving from different Redis publishers can be out of order even
   // though each publisher is FIFO. Keep the tail until the missing sequence
@@ -128,8 +135,14 @@ export function openRunStream(opts: RunStreamOptions): RunStreamHandle {
     }
     while (!closed) {
       controller = new AbortController()
-      let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
       let recoverGap = false
+      let retryAfter = 0
+      const timeout = new FatalRunStreamError('stream idle beyond three heartbeats')
+      const expire = () => {
+        controller?.abort(timeout)
+        void reader?.cancel().catch(() => {})
+      }
+      let timer = setTimeout(expire, IDLE_MS)
       try {
         if (connectionCount > 0) {
           onReconnect?.({
@@ -138,6 +151,7 @@ export function openRunStream(opts: RunStreamOptions): RunStreamHandle {
             reason: reconnectReason,
           })
         }
+        if (closed) return
         // Auth travels ONLY in the Authorization header — we always stream via
         // fetch (never native EventSource), so the JWT must not leak into the
         // query string (proxy/server logs). The backend keeps a `?token=`
@@ -148,25 +162,43 @@ export function openRunStream(opts: RunStreamOptions): RunStreamHandle {
           headers: lastSeq > 0 ? { 'Last-Event-ID': String(lastSeq) } : undefined,
         }, {
           bearerToken: token,
+          csrfSignal: controller.signal,
+          retryTransient: false, // This loop owns the bounded reconnect policy.
+          onTokenRefreshed: fresh => { if (opts.token === undefined) token = fresh },
         })
+        if (closed || controller.signal.aborted) {
+          void res.body?.cancel().catch(() => {})
+          if (closed) return
+          throw timeout
+        }
         if (!res.ok || !res.body) {
+          void res.body?.cancel().catch(() => {})
           // Permanent client error (404 not-found, 401/403 auth) — surface once
           // and stop, instead of an unbounded reconnect storm against a dead URL.
           if (!isRetryableStatus(res.status)) {
-            throw new FatalRunStreamError(`stream http ${res.status}`)
+            throw new FatalRunStreamError(`stream http ${res.status}`, res.status)
           }
+          retryAfter = Math.min(60_000, parseRetryAfterMs(res.headers?.get('Retry-After')) ?? 0)
           throw new Error(`stream http ${res.status}`)
         }
-        attempt = 0
         onOpen?.({ afterSeq: lastSeq, reconnecting: connectionCount > 0 })
         connectionCount += 1
         reconnectReason = undefined
         reader = (res.body as ReadableStream<Uint8Array>).getReader()
         const decoder = new TextDecoder()
         const parser = createSSEParser()
+        const openedAt = Date.now()
         let terminal = false
+        let progressed = false
 
         const apply = (e: CodexEventEnvelope, seq?: number) => {
+          // An idle server may periodically renew an authenticated stream.
+          // An immediate heartbeat followed by EOF should still back off.
+          if (e.type !== 'heartbeat' || Date.now() - openedAt >= HEARTBEAT_MS) {
+            progressed = true
+            attempt = 0
+            emptyReplays = 0
+          }
           if (typeof seq === 'number') lastSeq = seq
           if (e.type === 'run_status' && onStatus) onStatus(e.data?.status)
           if (e.type !== 'heartbeat') onEvent(e)
@@ -174,12 +206,15 @@ export function openRunStream(opts: RunStreamOptions): RunStreamHandle {
         }
 
         const accept = (e: CodexEventEnvelope): boolean => {
+          // Ignore a mismatched run before it can affect the cursor, terminal
+          // status or gap buffer. Older envelopes may omit the runId.
+          if (!e || typeof e.type !== 'string' || (e.runId !== undefined && e.runId !== runId)) return false
           const seq = e.seq
-          if (typeof seq !== 'number' || !Number.isFinite(seq)) {
+          if (seq === undefined) {
             apply(e)
             return false
           }
-          if (seq <= lastSeq) return false
+          if (!Number.isSafeInteger(seq) || seq <= lastSeq) return false
           if (seq !== lastSeq + 1) {
             if (!pending.has(seq) && pending.size >= maxPendingEvents) {
               throw new FatalRunStreamError(
@@ -191,7 +226,7 @@ export function openRunStream(opts: RunStreamOptions): RunStreamHandle {
           }
           gapRecoveryCount = 0
           apply(e, seq)
-          while (!terminal) {
+          while (!closed && !terminal) {
             const next = pending.get(lastSeq + 1)
             if (!next) break
             pending.delete(lastSeq + 1)
@@ -203,8 +238,12 @@ export function openRunStream(opts: RunStreamOptions): RunStreamHandle {
         // eslint-disable-next-line no-constant-condition
         while (true) {
           const { done: rdone, value } = await reader.read()
-          if (rdone) break
+          if (!closed && controller.signal.aborted) throw timeout
+          if (closed || rdone) break
+          clearTimeout(timer)
+          timer = setTimeout(expire, IDLE_MS)
           for (const e of parser.push(decoder.decode(value, { stream: true }))) {
+            if (closed || terminal) break
             if (accept(e)) {
               // A future event is not safe to expose yet. Reconnect with the
               // last contiguous cursor so durable replay supplies the gap.
@@ -217,7 +256,7 @@ export function openRunStream(opts: RunStreamOptions): RunStreamHandle {
           // the socket on its own hard-terminal set, so a custom status like
           // waiting_approval would otherwise park this read() on heartbeats
           // forever (the connection stays open server-side).
-          if (terminal) break
+          if (terminal || closed) break
         }
         if (recoverGap) {
           gapRecoveryCount += 1
@@ -233,26 +272,46 @@ export function openRunStream(opts: RunStreamOptions): RunStreamHandle {
           try { controller?.abort() } catch { /* already closed */ }
           return
         }
+        // The status update can commit while its final event is missing.
+        // A fresh heartbeat is progress, as is a newly delivered sequence.
+        if (!recoverGap && !progressed && ++emptyReplays >= 2) {
+          throw new FatalRunStreamError('stream closed twice without progress')
+        }
       } catch (err) {
         if (closed) return
+        if (controller.signal.reason === timeout) throw timeout
         reconnectReason = err
         onError?.(err)
         if (err instanceof FatalRunStreamError) throw err
+        if (attempt >= 5) throw new FatalRunStreamError('stream unavailable after repeated reconnects')
       } finally {
         // Release the lock so a reconnect can re-read; abort cancels the body.
+        clearTimeout(timer)
+        controller.abort()
         try { reader?.releaseLock() } catch { /* already released */ }
+        reader = null
       }
       // Backoff before reconnecting.
+      if (closed) return
       attempt += 1
       const delay = recoverGap
         ? Math.min(maxGapBackoffMs, gapBackoffMs * 2 ** Math.min(gapRecoveryCount - 1, 6))
-        : Math.min(maxBackoff, 250 * 2 ** Math.min(attempt, 6))
-      await new Promise((r) => setTimeout(r, delay))
+        : Math.max(retryAfter, Math.min(maxBackoff, 250 * 2 ** Math.min(attempt, 6)))
+      await new Promise<void>(resolve => {
+        const finish = () => { clearTimeout(timer); endDelay = null; resolve() }
+        const timer = setTimeout(finish, delay)
+        endDelay = finish
+      })
     }
   })()
 
   return {
-    close() { closed = true; controller?.abort() },
+    close() {
+      closed = true
+      controller?.abort()
+      void reader?.cancel().catch(() => {})
+      endDelay?.()
+    },
     done,
   }
 }

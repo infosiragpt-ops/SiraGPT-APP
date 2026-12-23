@@ -1,3 +1,4 @@
+import { cancellable } from "./cancellation"
 import { lookup } from "node:dns/promises"
 import { request as httpRequest } from "node:http"
 import { request as httpsRequest } from "node:https"
@@ -233,29 +234,32 @@ export async function safeFetch(
   const maxRedirects = Math.max(0, Math.min(options.maxRedirects ?? DEFAULT_MAX_REDIRECTS, 8))
   const resolveHost = options.resolveHost || defaultResolveHost
   const requestImpl = options.requestImpl || pinnedRequest
-  let validated = await validateSafeUrlWithAddresses(rawUrl, resolveHost)
+  const budget = AbortSignal.timeout(options.timeoutMs ?? 12_000)
+  const signal = init.signal ? AbortSignal.any([init.signal, budget]) : budget
+  const validate = (url: string) => cancellable(signal, () => validateSafeUrlWithAddresses(url, resolveHost))
+  let validated = await validate(rawUrl)
   let current = validated.url
   let approvedAddresses = validated.addresses
   let redirects = 0
   let requestInit: RequestInit = { ...init, redirect: "manual" }
 
   while (true) {
-    const timeout = AbortSignal.timeout(options.timeoutMs ?? 12_000)
-    const response = await requestImpl(current, { ...requestInit, signal: timeout }, approvedAddresses, options.timeoutMs ?? 12_000)
+    const response = await cancellable(signal, () =>
+      requestImpl(current, { ...requestInit, signal }, approvedAddresses, options.timeoutMs ?? 12_000))
+    signal.throwIfAborted()
     if (!redirectStatus(response.status)) return { response, finalUrl: current.toString(), redirects }
 
     const location = response.headers.get("location")
     if (!location) return { response, finalUrl: current.toString(), redirects }
-    if (redirects >= maxRedirects) throw new Error("Demasiados redirects")
-
-    const next = new URL(location, current)
     try { await response.body?.cancel() } catch { /* best effort */ }
+    if (redirects >= maxRedirects) throw new Error("Demasiados redirects")
+    const next = new URL(location, current)
     const method = String(requestInit.method || "GET").toUpperCase()
     const becomesGet = (response.status === 301 || response.status === 302 || response.status === 303) && method !== "GET" && method !== "HEAD"
     requestInit = becomesGet
       ? { ...requestInit, method: "GET", body: undefined, headers: (() => { const headers = new Headers(requestInit.headers); headers.delete("content-length"); return headers })() }
       : requestInit
-    validated = await validateSafeUrlWithAddresses(next.toString(), resolveHost)
+    validated = await validate(next.toString())
     if (validated.url.origin !== current.origin) {
       const headers = new Headers(requestInit.headers)
       headers.delete("authorization")
@@ -269,7 +273,8 @@ export async function safeFetch(
   }
 }
 
-export async function readResponseCapped(response: Response, maxBytes: number): Promise<CappedBody> {
+export async function readResponseCapped(response: Response, maxBytes: number, signal?: AbortSignal): Promise<CappedBody> {
+  signal?.throwIfAborted()
   const cap = Math.max(1, Math.floor(maxBytes))
   const contentLength = Number(response.headers.get("content-length") || 0)
   if (contentLength > cap) {
@@ -282,9 +287,12 @@ export async function readResponseCapped(response: Response, maxBytes: number): 
   const chunks: Buffer[] = []
   let total = 0
   let truncated = false
+  const cancel = () => { void reader.cancel().catch(() => {}) }
+  signal?.addEventListener("abort", cancel, { once: true })
   try {
     while (true) {
       const { done, value } = await reader.read()
+      signal?.throwIfAborted()
       if (done) break
       if (!value?.byteLength) continue
       const remaining = cap - total
@@ -298,6 +306,7 @@ export async function readResponseCapped(response: Response, maxBytes: number): 
       total += value.byteLength
     }
   } finally {
+    signal?.removeEventListener("abort", cancel)
     try { reader.releaseLock() } catch { /* best effort */ }
   }
   return { text: Buffer.concat(chunks).toString("utf8"), truncated }

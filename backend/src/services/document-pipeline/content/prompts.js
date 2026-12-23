@@ -101,4 +101,31 @@ function buildUserPrompt({ userRequest, documentTitle, sectionName, language = '
   ].filter(Boolean).join('\n');
 }
 
-module.exports = { SECTION_CONTENT_SCHEMA, buildSystemPrompt, buildUserPrompt };
+// Request a table only in the designated section. Other formats and
+// providers keep their existing shape. Null explicitly means no source data.
+const TABLE_SECTION_SCHEMA = {
+  name: 'section_with_table',
+  strict: true,
+  schema: {
+    ...SECTION_CONTENT_SCHEMA.schema,
+    required: [...SECTION_CONTENT_SCHEMA.schema.required, 'table'],
+    properties: {
+      ...SECTION_CONTENT_SCHEMA.schema.properties,
+      table: {
+        type: ['object', 'null'],
+        description: 'Use sourced values or a qualitative comparison. Never invent measurements, citations or scores. Return null if data is unavailable. Each row must match the header count.',
+        additionalProperties: false,
+        required: ['headers', 'rows'],
+        properties: {
+          headers: { type: 'array', minItems: 2, maxItems: 8, items: { type: 'string' } },
+          rows: {
+            type: 'array', minItems: 1, maxItems: 100,
+            items: { type: 'array', minItems: 2, maxItems: 8, items: { type: 'string' } },
+          },
+        },
+      },
+    },
+  },
+};
+
+module.exports = { SECTION_CONTENT_SCHEMA, TABLE_SECTION_SCHEMA, buildSystemPrompt, buildUserPrompt };

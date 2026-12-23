@@ -11,10 +11,8 @@ import { useEffect, useState } from "react";
  * (its consumers — CodeBlock in message-component, ArtifactPanel,
  * ArtifactCard — keep working).
  *
- * Lazy-loaded via `import('shiki')` so the ~1 MB grammar bundle
- * code-splits into its own chunk; the chat shell stays light. Languages
- * load on demand the first time they're requested, then cache in the
- * Shiki singleton.
+ * Keep the full lazy language registry and Oniguruma engine. Register
+ * only the two themes used by chat, artifacts, and document previews.
  *
  * Returns `null` while the highlighter loads / when highlighting fails.
  * The caller renders a plain `<pre>` fallback in that case so the user
@@ -25,9 +23,26 @@ type CodeToHtml = (code: string, opts: { lang: string; theme: string }) => Promi
 
 let _codeToHtml: Promise<CodeToHtml> | null = null;
 
+async function loadCodeToHtml(): Promise<CodeToHtml> {
+  const [{ createdBundledHighlighter, createSingletonShorthands }, { bundledLanguages }, { createOnigurumaEngine }] =
+    await Promise.all([import("shiki/core"), import("shiki/langs"), import("shiki/engine/oniguruma")]);
+  const createHighlighter = createdBundledHighlighter({
+    langs: bundledLanguages,
+    themes: {
+      "one-dark-pro": () => import("@shikijs/themes/one-dark-pro"),
+      "github-light": () => import("@shikijs/themes/github-light"),
+    },
+    engine: () => createOnigurumaEngine(import("shiki/wasm")),
+  });
+  return createSingletonShorthands(createHighlighter).codeToHtml;
+}
+
 function getCodeToHtml(): Promise<CodeToHtml> {
   if (!_codeToHtml) {
-    _codeToHtml = import("shiki").then((m) => m.codeToHtml as unknown as CodeToHtml);
+    _codeToHtml = loadCodeToHtml().catch(error => {
+      _codeToHtml = null;
+      throw error;
+    });
   }
   return _codeToHtml;
 }

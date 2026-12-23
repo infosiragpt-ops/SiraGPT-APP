@@ -15,10 +15,12 @@ export function decideEmptyGenerateStreamAction(options: {
   persistedAssistant?: boolean | null
   hasResumeCursor?: boolean
 }): EmptyGenerateStreamAction {
+  // A proxy can finish a partial HTTP body cleanly while the producer is
+  // still generating. A cursor lets that response continue in place.
+  if (!options.seenDone && options.hasResumeCursor && !options.persistedAssistant) return "retry"
   if (options.hasDeliveredAnyContent) return "close"
   if (options.persistedAssistant === true) return "recover"
   if (options.seenDone) return "close"
-  if (options.hasResumeCursor) return "retry"
   return "retry"
 }
 

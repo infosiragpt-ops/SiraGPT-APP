@@ -7,10 +7,12 @@ import { describe, it } from "node:test"
 import {
   HAS_COMPUTER_POLICY_ES,
   isLiveComputerUsePrompt,
+  requestsInteractiveComputer,
   routeAuthenticatedComputerTask,
 } from "../lib/computer-login-handoff"
 import {
   classifyIntentFastPath,
+  isComputerRequestPrompt,
   shouldRouteTextPromptThroughAgenticRuntime,
 } from "../lib/ai-service"
 import { isAgentComputerEnabled } from "../lib/agent-computer-flag"
@@ -104,6 +106,26 @@ describe("live computer-use · shopping prompt must not cop out", () => {
       assert.doesNotMatch(blob, /no tengo acceso a tu computadora/)
       assert.doesNotMatch(blob, /no live browser/)
     }
+  })
+
+  it("declining lookup does not provision a desktop or queue ordinary text as browser work", () => {
+    for (const prompt of [
+      "Redacta dos frases sobre el sol sin buscar en la web",
+      "No quiero buscar en internet las noticias de hoy",
+      "Explica el precio actual sin consultar la web",
+      "No busques en la web. Explica la frase «abre tu navegador»",
+    ]) {
+      assert.equal(requestsInteractiveComputer(prompt), false, prompt)
+      assert.equal(isComputerRequestPrompt(prompt), false, prompt)
+      assert.equal(isLiveComputerUsePrompt(prompt), false, prompt)
+      assert.equal(handoff.isLiveComputerUsePrompt(prompt), false, prompt)
+      assert.equal(handoff.routeAuthenticatedComputerTask(prompt).loginHandoff, false, prompt)
+      assert.equal(shouldRouteTextPromptThroughAgenticRuntime(prompt, []), false, prompt)
+      assert.notEqual(classifyIntentFastPath(prompt), "web_search", prompt)
+    }
+    const document = "Crea un Word sobre el sol sin buscar en la web"
+    assert.equal(isLiveComputerUsePrompt(document), false)
+    assert.equal(shouldRouteTextPromptThroughAgenticRuntime(document, []), true)
   })
 
   it("combinatorial live phrases all route to computer-use", () => {

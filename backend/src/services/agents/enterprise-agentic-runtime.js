@@ -1258,6 +1258,8 @@ module.exports = {
   buildEnterpriseExecutionPrompt,
   inferEnterpriseCapabilities,
   listEnterpriseToolManifests,
+  warmEnterpriseToolValidator() { getToolValidator(); },
+  warmEnterpriseGraphValidator() { getGraphValidator(); },
   validateEnterpriseToolManifest,
   validateEnterpriseExecutionGraph,
 };

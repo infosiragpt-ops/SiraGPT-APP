@@ -1,6 +1,8 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { canSearch } = require('../../web/public-target');
+const { publicSite } = require('../../web/search-scope');
 
 /**
  * F6 — `web_search` + `web_fetch` AgentRunner tools.
@@ -28,7 +30,6 @@ const { createHash } = require('node:crypto');
 const {
   wrapUntrustedWebData,
   raceWithAbort,
-  composeSignals,
   makeAbortError,
 } = require('./untrusted');
 
@@ -50,6 +51,8 @@ const WEB_TOOL_DEFINITIONS = [
         type: 'object',
         properties: {
           query: { type: 'string', description: 'Search query (natural language or keywords).' },
+          site: { type: 'string', maxLength: 253, description: 'Limit links to this public domain and its subdomains (no path).' },
+          freshness: { type: 'string', enum: ['day', 'week', 'month', 'year'], description: 'Prefer recent documents where supported. Verify the date in the source.' },
           max_results: { type: 'integer', description: 'How many results to return (1-10, default 5).' },
         },
         required: ['query'],
@@ -136,12 +139,9 @@ async function runnerWebFetch(args, opts = {}) {
 
   const lowLevelFetch = opts.fetch || undiciFetch;
   const usingRealFetch = !opts.fetch;
-  const fetchImpl = (url, init = {}) => lowLevelFetch(url, {
-    ...init,
-    signal: composeSignals(init.signal, opts.signal),
-  });
   return executeAgentWebFetch(args, {
-    fetch: fetchImpl,
+    // Propagate Stop to the resolver, redirects and body reader as well.
+    fetch: lowLevelFetch, signal: opts.signal,
     // Keep DNS pinning when we run on the real undici fetch; test stubs
     // don't dial anything, so they don't need a dispatcher.
     ...(usingRealFetch ? { createDispatcher: createPinnedDispatcher } : {}),
@@ -158,6 +158,7 @@ async function runnerWebFetch(args, opts = {}) {
  * throw ONLY when the per-call ctx.signal aborted (the loop bails then).
  */
 function makeWebToolExecutors({
+  userId,
   search,
   fetch: lowLevelFetch,
   lookup,
@@ -167,7 +168,7 @@ function makeWebToolExecutors({
   sandbox,
 } = {}) {
   const doSearch = search
-    || ((q, o) => require('../../agents/web-search').search(q, o));
+    || ((q, o) => require('../../agents/web-search/fast-search').fastSearch(q, { ...o, aggregateOnly: true }));
   let browserExec = browserAct || null;
 
   return {
@@ -175,33 +176,46 @@ function makeWebToolExecutors({
       const query = String(args?.query || '').trim();
       if (!query) return 'ERROR: query is required';
       if (ctx.signal?.aborted) throw makeAbortError('web_search aborted');
+      if (query.length < 2 || query.length > 400 || !canSearch(query)) return 'ERROR: use public search terms only';
+      const site = args.site === undefined ? null : publicSite(args.site);
+      if (args.site !== undefined && !site) return 'ERROR: use a public site without a path';
+      if (args.freshness !== undefined && !['day', 'week', 'month', 'year'].includes(args.freshness)) {
+        return 'ERROR: select day, week, month or year';
+      }
+      const domains = site ? [site] : [];
       const maxResults = clampInt(args?.max_results, 1, 10, DEFAULT_MAX_RESULTS);
       let res;
       try {
         res = await raceWithAbort(
           Promise.resolve(doSearch(query, {
-            maxResults,
+            maxResults, domains, userId, signal: ctx.signal,
+            freshness: args.freshness,
             timeoutMs: DEFAULT_SEARCH_TIMEOUT_MS,
           })),
           ctx.signal,
         );
       } catch (err) {
         if (ctx.signal?.aborted) throw err;
-        return `ERROR: web_search failed: ${err?.message || String(err)}`;
+        return 'ERROR: web_search failed';
       }
-      const results = (Array.isArray(res?.results) ? res.results : [])
-        .slice(0, maxResults)
-        .map((r) => ({
-          title: String(r?.title || '').slice(0, 240),
-          url: String(r?.url || ''),
-          snippet: String(r?.snippet || '').slice(0, 600),
-          source: String(r?.source || res?.provider || 'web'),
-          // Every single result is explicitly marked untrusted, on top of
-          // the whole-payload envelope below.
-          untrusted: true,
-        }));
+      if (ctx.signal?.aborted) throw makeAbortError('web_search aborted');
+      if (res?.rateLimited) return 'ERROR: search rate limit reached';
+      if (!Array.isArray(res?.results) ||
+          (!res.results.length && res.attempts?.length && !res.attempts.some(a => a.ok))) {
+        return 'ERROR: web_search unavailable';
+      }
+      const { shapeResults } = require('../../agents/web-search/fast-search');
+      const results = shapeResults(res.results, {
+        maxResults, domains, excludeDomains: [], provider: res.provider || 'web',
+      }).map(({ title, url, date, snippet, source }) => ({
+        title, url, snippet, source, ...(date ? { date } : {}),
+        // Keep the per-result marker as well as the whole-payload envelope.
+        untrusted: true,
+      }));
       const payload = {
         provider: res?.provider || null,
+        ...(site ? { site } : {}),
+        ...(args.freshness ? { freshness_preference: args.freshness } : {}),
         query,
         count: results.length,
         results,

@@ -88,6 +88,28 @@ describe('chat turn idempotency', () => {
     assert.equal(resolveTurnIdentity({}), null);
   });
 
+  it('never aliases malformed input to a prefix, a legacy stream or a coerced object', async () => {
+    const streamId = 'valid-legacy';
+    const shared = { userId: 'user', chatId: 'chat' };
+    for (const key of ['x'.repeat(201), '🔵'.repeat(101), '\udc00', 'left\0right', ['valid-legacy'], {}, 23]) {
+      assert.equal(resolveTurnIdentity({ idempotencyKey: key, streamId }), null);
+      assert.equal(resolveTurnIdentity({ streamId: key }), null);
+      assert.equal(buildMessageIdempotencyScopeKey({ ...shared, idempotencyKey: key }), null);
+      assert.equal(buildActiveGenerateTurnKey({ ...shared, streamId, idempotencyKey: key }), null);
+      const row = { metadata: { idempotencyKey: key } };
+      assert.equal(findDuplicateMessageByIdempotency([row], key), null);
+      assert.equal(metadataMatchesTurnIdentity(row.metadata, { idempotencyKey: String(key) }), false);
+      assert.equal(metadataMatchesTurnIdentity({ idempotencyKey: streamId, streamId: key }, { streamId }), false);
+      const found = await findMessagesByTurnIdentity({
+        ...shared, identityInput: { idempotencyKey: key, streamId }, findMany: () => assert.fail('invalid identity reached storage'),
+      });
+      assert.deepEqual(found, []);
+    }
+    const key = '🔵'.repeat(100);
+    assert.deepEqual(resolveTurnIdentity({ idempotencyKey: ' ' + key + ' ' }), { kind: 'idempotencyKey', value: key });
+    assert.deepEqual(resolveTurnIdentity({ idempotencyKey: null, streamId }), { kind: 'streamId', value: streamId });
+  });
+
   it('does not match equal prompt fingerprints when idempotency keys differ', () => {
     const stored = {
       idempotencyKey: 'turn-1',
@@ -663,9 +685,10 @@ describe('chat turn idempotency', () => {
       activeSource,
       /duplicateTurn\?\.idempotencyConflict[\s\S]*?generateLog\.warn\(\s*'idempotency\.payload_conflict'/,
     );
-    assert.doesNotMatch(
+    assert.match(
       activeSource,
-      /duplicateTurn\?\.idempotencyConflict[\s\S]*?respondGenerateTurnError/,
+      /duplicateTurn\?\.idempotencyConflict[\s\S]*?return respondGenerateTurnError\(res, \{\s*code: 'idempotency_conflict'/,
+      'a recorded payload mismatch must exit before tools run',
     );
     assert.doesNotMatch(activeSource, /IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD/);
     assert.match(

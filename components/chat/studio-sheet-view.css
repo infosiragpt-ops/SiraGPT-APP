@@ -1,0 +1,26 @@
+.sheet-view-summary { overflow-wrap: anywhere; font-size: .82rem; line-height: 1.5; }
+.sheet-view-summary strong { font-weight: 560; color: hsl(var(--foreground)); }
+.sheet-view-status { display: grid; gap: .23rem; }
+.sheet-view-status .studio-error { margin: 0; }
+.sira-range-dialog .sheet-view-actions { gap: .5rem; }
+.sira-range-pair.sheet-view-panes label { grid-template-rows: 1fr auto; }
+.sira-range-dialog .sheet-view-actions button,
+.sira-range-dialog .sheet-view-filter label { min-height: 2.75rem; }
+.sira-range-dialog .sheet-view-filter label { color: hsl(var(--foreground)); }
+.sira-range-review [data-testid=view-headers] svg {
+  display: inline-block;
+  width: .92rem;
+  height: .92rem;
+  margin-inline-end: .5rem;
+  vertical-align: middle;
+}
+.sira-range-review [data-testid=view-preview] tbody th { font-family: inherit; }
+.sira-range-review [data-testid=view-preview] th:first-child { width: min(38%, 12rem); }
+@media (max-width: 760px) {
+  .sira-range-dialog .sira-range-modes [data-mode=view]:last-child {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    gap: .45rem;
+    min-height: max(44px, 2.75rem);
+  }
+}

@@ -1,5 +1,8 @@
 const express = require('express');
+const { SSE_HEADERS, setSseHeaders } = require('../utils/sse-headers');
 const { body, validationResult } = require('express-validator');
+const { turnIdentifier, rejectInvalidTurn } = require('../middleware/turn-identity');
+const { normalizeTurnIdentifier, normalizeDocumentKey } = require('../utils/turn-identifier');
 const { authenticateToken } = require('../middleware/auth');
 const { requireScope } = require('../middleware/require-scope');
 const requirePaidPlan = require('../middleware/require-paid-plan');
@@ -110,10 +113,13 @@ const {
 } = require('../services/visible-model-catalog');
 const { sortFalVideoModels } = require('../services/fal-video-model-catalog');
 const streamResume = require('../services/ai/stream-resume');
+const { createTurnStop, STOPPED_FRAME } = require('../services/ai/turn-stop');
 const promptInjectionDetector = require('../services/ai/prompt-injection-detector');
 const { publicWebTurnDedupe } = require('../services/ai/public-web-turn-dedupe');
 const { scrubPublicWebResponse } = require('../services/ai/public-web-safety');
 const longTermMemory = require('../services/long-term-memory');
+const memoryErasure = require('../services/memory/erasure');
+const { automaticMemoryAllowed, memoryWriteCheck, readAutomaticMemory } = require('../services/memory/automatic');
 const artifactGenerator = require('../services/artifacts/artifact-generator');
 const {
   streamGeneration: streamDesignGeneration,
@@ -223,6 +229,8 @@ const {
   markActiveGenerateTurnClientDetached,
   resolveTurnIdentity,
 } = require('../services/chat-turn-idempotency');
+const { turnStopRelay } = require('../services/ai/turn-stop-relay');
+const { streamControlKey, resolveStreamControl, STREAM_SCOPES } = require('../services/ai/stream-control');
 const openclawCapabilityKernel = require('../services/openclaw-capability-kernel');
 const router = express.Router();
 const cookie = require('cookie');
@@ -231,6 +239,7 @@ const mime = require('mime-types');
 const sharp = require('sharp');
 
 const { enrichWithWebSearch, getMemoryAdapter, webSearchPlanned, sanitizeWebSearchQuery } = require('../orchestration/gateway-adapter');
+const { readerIntentText } = require('../orchestration/web-address');
 
 // Dependencies ko file ke top par import karen
 const fs = require('fs').promises;
@@ -300,6 +309,7 @@ const {
   endGenerateSse,
   classifyGenerateError,
 } = require('../services/ai/generate-sse-close');
+const { loadConversationContext } = require('../services/ai/conversation-context');
 const { createClientGoneWriter } = require('../services/ai/sse-client-gone');
 // Live tracker of failed user turns (Admin → Logs → «Fallos de respuesta»).
 const turnFailures = require('../services/observability/turn-failures');
@@ -1366,7 +1376,7 @@ async function loadUserFile(fileRef, userId, clientMetadata = null) {
   const id = resolveFileId(fileRef);
   if (!id || !userId) return null;
   const file = await prisma.file.findFirst({
-    where: { id, userId }
+    where: { id, userId, deletedAt: null }
   });
   const processed = toProcessedFile(file);
   if (!processed) return null;
@@ -1523,11 +1533,14 @@ function createActiveGenerateTurn(key, requestFingerprint) {
 }
 
 function streamDuplicateTurnReplay(res, duplicateTurn, actualModel = '') {
-  const content = duplicateTurn?.assistantMessage?.content || '';
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
+  const metadata = parseMessageMetadata(duplicateTurn?.assistantMessage?.metadata);
+  const stopped = metadata?.stoppedByUser === true;
+  const stored = duplicateTurn?.assistantMessage?.content || '';
+  const { STOPPED_BY_USER_MARKER } = require('../services/chat-abort-persistence');
+  // Old histories have only the marker. New histories can disambiguate
+  // an assistant that literally printed the same words before Stop.
+  const content = stopped && metadata.stoppedEmpty !== false && stored === STOPPED_BY_USER_MARKER ? '' : stored;
+  setSseHeaders(res);
   // Brand only — never leak raw model_id (sira-mini / deepseek-v4-flash).
   const branded = isSiraMiniAlias(actualModel) ? 'SiraGPT Mini' : '';
   if (branded) {
@@ -1546,6 +1559,7 @@ function streamDuplicateTurnReplay(res, duplicateTurn, actualModel = '') {
     userMessageId: duplicateTurn?.userMessage?.id || null,
     assistantMessageId: duplicateTurn?.assistantMessage?.id || null,
   })}\n\n`);
+  if (stopped) res.write(STOPPED_FRAME);
   res.write('data: [DONE]\n\n');
   endGenerateSse(res);
 }
@@ -1892,6 +1906,7 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
 
   return withGenerateTurnSaveLock(lockKey, async () => {
     let assistantMessage = null;
+    let userMessageId = null;
     try {
       persistenceLog.info('persistence.started', {
         attachmentCount: Array.isArray(processedFiles) ? processedFiles.length : 0,
@@ -1914,7 +1929,8 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
       // try/catch so a fidelity bug can't break the save path.
       if (Array.isArray(processedFiles) && processedFiles.length > 0 && normalizedResponseContent.trim().length > 0) {
         try {
-          const audit = documentResponseFidelity.auditChatResponse(normalizedResponseContent, processedFiles);
+          const audit = documentResponseFidelity.auditChatResponse(normalizedResponseContent, processedFiles,
+            documentTurn ? assistantFiles : undefined);
           if (audit.total > 0 && (audit.unsupported > 0 || audit.contradicted > 0)) {
             persistenceLog.warn('fidelity.warning', {
               attachmentCount: processedFiles.length,
@@ -1935,7 +1951,7 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
 
       // ✅ Save messages if chatId provided
       if (chatId) {
-        const chat = await prisma.chat.findFirst({ where: { id: chatId, userId } });
+        const chat = await prisma.chat.findFirst({ where: { id: chatId, userId, deletedAt: null } });
         if (!chat) {
           persistenceLog.warn('persistence.chat_missing', { hasChat: true });
           return { assistantMessage: null };
@@ -1972,15 +1988,17 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
           turnFingerprint,
         };
 
+        userMessageId = existingTurn?.userMessage?.id || null;
         if (!documentTurn && !regenerate && !existingTurn?.userMessage) {
           const userAttachedFiles = userAttachedOnly(processedFiles);
-          await persistUserMessageOnce(
+          const savedUser = await persistUserMessageOnce(
             chatId,
             prompt,
             userAttachedFiles.length > 0 ? JSON.stringify(userAttachedFiles) : null,
             turnMetadata,
             { idempotencyKey, streamId },
           );
+          userMessageId = savedUser?.id || null;
         }
 
         const metadataPayload = Object.keys(turnMetadata).length > 0
@@ -1993,6 +2011,16 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
             hasStream: Boolean(streamId),
           });
           return { assistantMessage: null, skippedEmptyAssistant: true };
+        }
+        let activity = !agentRun && activityTrace && typeof activityTrace === 'object' ? activityTrace : null;
+        if (agentRun && !documentTurn) {
+          try {
+            activity = require('../services/agent-harness/agent-steps-store').replyActivity({
+              run: agentRun, model, userId, chatId,
+            });
+          } catch (error) {
+            persistenceLog.warnError('persistence.agent_run_failed', error);
+          }
         }
         const assistantData = {
             chatId,
@@ -2015,12 +2043,9 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
             reasoningDetails: (reasoningPayload && reasoningPayload.details != null)
               ? reasoningPayload.details
               : undefined,
-            // AgentRunner turns (edición milimétrica): the stage timeline the
-            // user watched live, so a reload shows the same steps. A harness
-            // run owns agent_metadata instead (one timeline per turn).
-            ...(activityTrace && typeof activityTrace === 'object' && !agentRun
-              ? { agentMetadata: activityTrace }
-              : {}),
+            // Store one timeline with the reply. The full harness trace can
+            // replace its minimal projection only after all steps commit.
+            ...(activity ? { agentMetadata: activity } : {}),
         };
         assistantMessage = documentTurn
           ? await require('../services/document-editor/document-turn').commitDocumentReply(prisma, documentTurn, assistantData)
@@ -2049,7 +2074,7 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
       if (agentRun && assistantMessage?.id) {
         try {
           const { persistAgentRun } = require('../services/agent-harness/agent-steps-store');
-          await persistAgentRun({ prisma, messageId: assistantMessage.id, run: agentRun, model });
+          await persistAgentRun({ prisma, userId, chatId, messageId: assistantMessage.id, run: agentRun, model });
         } catch (agentPersistErr) {
           persistenceLog.warnError('persistence.agent_run_failed', agentPersistErr);
         }
@@ -2137,7 +2162,7 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
       if (skipUsageMetering || (documentTurn && assistantMessage?.metadata?.documentResult?.code === 'CANCELLED')) {
         // A turn the provider never answered (the reply is only the honest
         // failure notice) must not consume the user's quota or token meter.
-        persistenceLog.info('quota.metering_skipped', { reasonCode: 'model_error' });
+        persistenceLog.info('quota.metering_skipped', { reasonCode: safeExtraMetadata.stoppedByUser ? 'aborted' : 'model_error' });
       } else if (isFreeAttachmentTurn) {
         persistenceLog.info('quota.attachment_exempt', {
           attachmentCount: processedFiles.length,
@@ -2191,7 +2216,7 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
       }
       return { assistantMessage, persistError: true };
     }
-    return { assistantMessage };
+    return { assistantMessage, userMessageId };
   });
 }
 
@@ -2444,6 +2469,197 @@ function inclusiveReplayStartFromRing(chunks, lastPosition, opts = {}) {
   return fallback;
 }
 
+// The optional GET capability is only issued for an existing, exclusively
+// personal chat. Use the same projection for admission and every reconnect.
+// createdAt is stable across normal writes and distinguishes a recreated chat.
+const resumeChatSelect = Object.freeze({
+  id: true, userId: true, createdAt: true, deletedAt: true,
+  projectId: true, customGptId: true, coworkWorkspaceId: true, organizationId: true,
+  isShared: true, shareId: true, sharedAt: true,
+  isWordConnectorChat: true, isExcelConnectorChat: true,
+});
+const replayChatId = /^[A-Za-z0-9_-]{1,128}$/;
+const replayStreamId = /^sr1\.[A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{43}$/;
+
+function hasOrgReplayContext(req) {
+  return Boolean(req.apiKey?.organizationId || req.organization || req.orgContext?.orgId || req.headers['x-org-id']);
+}
+
+function personalReplayContext(req, chat, userId, chatId) {
+  if (!userId || !chat || chat.id !== chatId || chat.userId !== userId || chat.deletedAt !== null
+    || typeof chatId !== 'string' || !replayChatId.test(chatId)
+    || !(chat.createdAt instanceof Date) || !Number.isFinite(chat.createdAt.getTime())
+    || chat.projectId !== null || chat.customGptId !== null || chat.coworkWorkspaceId !== null
+    || chat.organizationId !== null || chat.isShared !== false || chat.shareId !== null || chat.sharedAt !== null
+    || chat.isWordConnectorChat !== false || chat.isExcelConnectorChat !== false
+    || hasOrgReplayContext(req)) return null;
+  return chat.createdAt.toISOString();
+}
+
+function setPostResumeHeaders(res, resumeSession) {
+  try {
+    res.setHeader('X-Stream-Id', resumeSession.streamId);
+    res.setHeader('X-Stream-Cursor', `${resumeSession.streamId}:${resumeSession.record.chunks.length}`);
+    if (!resumeSession.isResume && resumeSession.record.getReplayCreatedAt) {
+      res.setHeader('X-Stream-Replay', 'get');
+    }
+    if (!res.headersSent) {
+      const w62 = require('../services/agent-runner/engine-3h62');
+      const baked = w62.cookieForLastEventId({
+        sessionKey: resumeSession.streamId,
+        lastEventId: resumeSession.record.chunks.length,
+      });
+      if (baked && baked.header) {
+        const prev = res.getHeader && res.getHeader('Set-Cookie');
+        const next = Array.isArray(prev) ? prev.concat(baked.header) : (prev ? [prev, baked.header] : baked.header);
+        res.setHeader('Set-Cookie', next);
+      }
+    }
+  } catch { /* noop */ }
+}
+
+// Both protocols subscribe to an existing owner or read its terminal snapshot.
+// There must be no await between reading the live tail and attaching the socket.
+function attachResumeFollower(res, resumeSession, resumeReplayPosition, {
+  chatId, codingWorkspaceService, codingAccess, getReplay = false,
+}) {
+  const activeResume = activeResumeStreams.get(resumeSession.streamId);
+  const record = resumeSession.record || { chunks: [], complete: false, error: null };
+  if (res.destroyed || res.writableEnded) return;
+  if (getReplay && activeResume?.codingWorkspaceEvent) {
+    return res.status(403).json({ error: 'stream_resume_forbidden' });
+  }
+  if (activeResume && activeResume.subscribers.size >= 8) {
+    res.setHeader('Retry-After', '2');
+    return res.status(429).json({ error: 'stream_resume_busy', retryable: true });
+  }
+  if (getReplay) {
+    res.setHeader('X-Stream-Id', resumeSession.streamId);
+    const count = Array.isArray(record.chunks) ? record.chunks.length : 0;
+    res.setHeader('X-Stream-Cursor', `${resumeSession.streamId}:${count}`);
+    res.setHeader('X-Stream-Replay', 'get');
+  }
+  setSseHeaders(res);
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  // A lost tail could contain a correction. Never send the stale
+  // prefix, attach late, or present it as a completed answer.
+  if (streamResume.isReplayDegraded(record, activeResume)) {
+    if (record.stoppedByUser === true) {
+      res.write(STOPPED_FRAME);
+    } else {
+      res.write(`data: ${JSON.stringify({
+        type: 'error',
+        error: record.error || 'stream_resume_degraded',
+        code: record.errorCode,
+        retryable: false,
+      })}\n\n`);
+    }
+    res.end();
+    return;
+  }
+  const readyWorkspaceEvent = codingWorkspaceService?.codingWorkspaceEvent(chatId, codingAccess) || activeResume?.codingWorkspaceEvent;
+  if (readyWorkspaceEvent?.chatId === String(chatId)) res.write(`data: ${JSON.stringify(readyWorkspaceEvent)}\n\n`);
+
+  // A correction may be in the live ring while its Redis write is
+  // still queued. Neither path may disclose superseded drafts.
+  const correction = Math.max(record.replaceAt || 0, activeResume?.replaceAt || 0);
+  const durableReplayStart = Math.max(correction - 1,
+    inclusiveReplayStartFromRing(record.chunks, resumeReplayPosition));
+  const replay = record.chunks.slice(durableReplayStart);
+  for (let i = 0; i < replay.length; i += 1) {
+    const position = durableReplayStart + i + 1;
+    res.write(`id: ${resumeSession.streamId}:${position}\n`);
+    res.write(`data: ${JSON.stringify({ content: replay[i], _resumed: true, ...(position === correction && { replace: true }) })}\n\n`);
+  }
+
+  // The owner increments its high-water mark and broadcasts before
+  // the fire-and-forget Redis append settles. Replay those frames
+  // before subscribing so a reconnect cannot miss that tail.
+  if (activeResume && Array.isArray(activeResume.frames)) {
+    for (const frame of activeResume.frames) {
+      if (frame.position < resumeReplayPosition || frame.position <= record.chunks.length) continue;
+      res.write(frame.idFrame);
+      res.write(frame.payload);
+    }
+  }
+
+  if (activeResume) {
+    activeResume.subscribers.add(res);
+    res.once('close', () => activeResume.subscribers.delete(res));
+  } else if (record.error) {
+    res.write(`data: ${JSON.stringify({ type: 'error', error: record.error, code: record.errorCode })}\n\n`);
+    res.write('event: close\ndata: end\n\n');
+    res.write('data: [DONE]\n\n');
+    res.end();
+  } else if (record.complete) {
+    if (record.stoppedByUser === true) res.write(STOPPED_FRAME);
+    res.write('data: [DONE]\n\n');
+    res.end();
+  } else {
+    res.write(`data: ${JSON.stringify({
+      type: 'error',
+      error: 'stream_resume_pending',
+    })}\n\n`);
+    res.write('event: close\ndata: end\n\n');
+    res.end();
+  }
+  return;
+}
+
+// A read never enters generate admission, Stop ownership, quota or dispatch.
+// No cookie fallback, prompt, request body or cursor in the query string.
+router.get(
+  '/generate/replay',
+  (req, res, next) => {
+    res.setHeader('Cache-Control', SSE_HEADERS['Cache-Control']);
+    if (req.method !== 'GET') return res.set('Allow', 'GET').status(405).end();
+    next();
+  },
+  authenticateToken,
+  requireScope('ai:generate'),
+  async (req, res) => {
+    const userId = req.user?.id;
+    if (!userId) return res.status(401).json({ error: 'unauthorized' });
+    const { chatId } = req.query;
+    if (typeof chatId !== 'string' || !replayChatId.test(chatId) || Object.keys(req.query).length !== 1
+      || req.headers['transfer-encoding'] || Number(req.headers['content-length'] || 0) !== 0
+      || (req.body && Object.keys(req.body).length)) {
+      return res.status(400).json({ error: 'invalid_replay_request' });
+    }
+
+    const cursor = req.get('Last-Event-ID');
+    const parsed = streamResume.parseLastEventId(cursor);
+    if (hasOrgReplayContext(req) || !parsed || !replayStreamId.test(parsed.streamId) || !Number.isSafeInteger(parsed.position)
+      || cursor !== parsed.streamId + ':' + parsed.position
+      || !decodeOwnedStreamResumeCursor(parsed.streamId, userId, chatId)) {
+      return res.status(403).json({ error: 'stream_resume_forbidden' });
+    }
+
+    try {
+      const chat = await prisma.chat.findUnique({ where: { id: chatId }, select: resumeChatSelect });
+      if (!chat || chat.id !== chatId || chat.userId !== userId || chat.deletedAt != null) {
+        return res.status(404).json({ error: 'Chat not found' });
+      }
+      const context = personalReplayContext(req, chat, userId, chatId);
+      if (!context) return res.status(403).json({ error: 'stream_resume_forbidden' });
+      if (req.aborted || res.destroyed || res.writableEnded) return;
+      const session = await streamResume.openExisting({ streamId: parsed.streamId });
+      if (session.storeError) return res.status(503).json({ error: 'stream_resume_unavailable' });
+      if (!session.found || !session.record) return res.status(410).json({ error: 'stream_resume_expired' });
+      if (!session.isResume || session.streamId !== parsed.streamId) {
+        return res.status(503).json({ error: 'stream_resume_unavailable' });
+      }
+      if (session.record.getReplayCreatedAt !== context) {
+        return res.status(403).json({ error: 'stream_resume_forbidden' });
+      }
+      return attachResumeFollower(res, session, parsed.position, { chatId, getReplay: true });
+    } catch {
+      if (res.headersSent) return res.end();
+      return res.status(503).json({ error: 'stream_resume_unavailable' });
+    }
+  },
+);
+
 router.post(
   '/generate',
   [
@@ -2453,11 +2669,11 @@ router.post(
 
     body('chatId').optional().isString(),
     body('files').optional().isArray(),
-    body('streamId').optional().isString().trim().isLength({ min: 1, max: 200 }),
+    turnIdentifier('streamId'),
     body('codingWorkspace').optional().isBoolean(),
     body('enableWebGrounding').optional().isBoolean(),
     body('webGroundingQuery').optional().isString().isLength({ max: 12000 }),
-    body('idempotencyKey').optional().isString().trim().isLength({ min: 1, max: 200 }),
+    turnIdentifier('idempotencyKey'),
     // Composer effort picker (Bajo/Medio/Extra/Max → low/medium/high/max).
     // Optional; when present it overrides the auto-decided reasoning depth.
     body('reasoningEffort').optional().isString().isLength({ max: 16 }),
@@ -2480,12 +2696,18 @@ router.post(
   ],
   authenticateToken,
   requireScope('ai:generate'),
+  rejectInvalidTurn,
   enforceOrgQuotaSafe,
   enforceOrgRateLimitSafe,
   enforceOrgBudgetSafe,
   async (req, res) => {
     const controller = new AbortController();
     const signal = controller.signal;
+    const turnStop = createTurnStop(controller);
+    let stoppedTurn = false;
+    let stopLease = null;
+    let turnClaim = null;
+    controller.__requestKey = typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : '';
     const generateLog = createGenerateLogger({ logger: req.log });
     const { streamId } = req.body;
     const __lastEventIdHeader = req.get && req.get('Last-Event-ID');
@@ -2527,8 +2749,8 @@ router.post(
       startedAt: __generateStartedAt,
       context: {
         chatId: req.body && typeof req.body.chatId === 'string' && req.body.chatId.trim() ? req.body.chatId.trim() : null,
-        idempotencyKey: req.body && typeof req.body.idempotencyKey === 'string' ? req.body.idempotencyKey.trim().slice(0, 200) : null,
-        streamId: req.body && typeof req.body.streamId === 'string' ? req.body.streamId.trim().slice(0, 200) : null,
+        idempotencyKey: req.body.idempotencyKey || null,
+        streamId: req.body.streamId || null,
         prompt: req.body && typeof req.body.prompt === 'string' ? req.body.prompt : '',
         modelPicked: req.body && typeof req.body.model === 'string' ? req.body.model : null,
         requestedFiles: req.body && Array.isArray(req.body.files) ? req.body.files.length : 0,
@@ -2559,6 +2781,7 @@ router.post(
     let streamCompleted = false;
     let streamFailureMessage = null;
     let streamResumeFollower = false;
+    let __memoryLease = null;
     let __streamControllerKey = null;
     let __ownsStreamController = false;
     let __fairQueueRelease = null;
@@ -2584,7 +2807,7 @@ router.post(
     // The follower is attached to the in-process stream fanout below after
     // its signed cursor has been authenticated.
     if (streamId && !__hasResumeRequest) {
-      __streamControllerKey = `${req.user.id}:${streamId}`;
+      __streamControllerKey = streamControlKey(req.user.id, streamId, req.body.chatId);
       __ownsStreamController = claimStreamController(
         streamControllers,
         __streamControllerKey,
@@ -2674,13 +2897,16 @@ router.post(
     }
 
     try {
-      const errors = validationResult(req);
-      if (!errors.isEmpty()) {
-        controller.abort(); // Agar validation error hai, toh bhi controller ko abort karein
-        return res.status(400).json({ errors: errors.array() });
-      }
-
       let { model, prompt, chatId, files, provider, regenerate, webSearchMode, regenerationAttempt, idempotencyKey } = req.body;
+      const workspaceMode = req.body.workspaceMode;
+      // Quoted code and selected passages are data. Treat even a malformed
+      // flag as a request for isolation, then reject invalid combinations.
+      const readingReview = Object.hasOwn(req.body, 'readingExcerpts');
+      const explicitExcerpt = readingReview || Object.hasOwn(req.body, 'codeReviewProjectId');
+      if (workspaceMode !== undefined && workspaceMode !== 'chat' && workspaceMode !== 'coding') {
+        controller.abort();
+        return res.status(400).json({ error: 'E_PARAMS', message: 'Elige Chat agéntico o Coding.' });
+      }
       let rlhfFeedback = null;
       try {
         const { resolveFeedbackReasons } = require('../services/rlhf/reason-codes');
@@ -2701,11 +2927,33 @@ router.post(
         model = honoredPick.model;
         provider = honoredPick.provider || provider;
       }
+      const chatPermission = require('../services/composer-permission').declaredPermission(req.body);
+      if (!chatPermission) {
+        controller.abort();
+        return res.status(400).json({ error: 'invalid_composer_permission' });
+      }
+      if (chatPermission === 'read') req.body.disableAgentic = true;
       const __publicWebReadonly = req.body.enableWebGrounding === true;
       const __publicWebQuery = __publicWebReadonly
         && typeof req.body.webGroundingQuery === 'string'
         ? req.body.webGroundingQuery.trim().slice(0, 12000)
         : '';
+      // Decide on this turn before the prompt is enriched. The isolated
+      // public lookup has its own current query, distinct from the draft.
+      const { declinesWebSearch, currentPageFind } = require('../services/computer/web-search-directive');
+      // Older composers can send "dedicated" for a date or price that is
+      // just text to locate on the open page. Keep explicit source reviews
+      // and the separate read-only public lookup on their own paths.
+      const pageFind = !__publicWebReadonly && !explicitExcerpt && workspaceMode !== 'coding'
+        && !(Array.isArray(files) && files.length) && currentPageFind(prompt) !== null;
+      if (declinesWebSearch(__publicWebReadonly ? __publicWebQuery : prompt)) req.body.disableWebSearch = true;
+      if (__publicWebReadonly && req.body.disableWebSearch === true) {
+        controller.abort();
+        return res.status(400).json({
+          error: 'public_web_grounding_disabled',
+          message: 'Este turno no permite consultar la web.',
+        });
+      }
       if (__publicWebReadonly && !__publicWebQuery) {
         controller.abort();
         return res.status(400).json({
@@ -2729,7 +2977,58 @@ router.post(
       }
       const isAuth = !!req.user;
       const userId = isAuth ? req.user.id : null;
+      // Read a historical editing copy in the same isolated, tool-free lane
+      // as a reading excerpt. The user prompt and persisted message never
+      // contain the recovered document text.
+      const wordReview = !explicitExcerpt && !pageFind && userId && chatId && !files?.length && !__publicWebReadonly &&
+        workspaceMode !== 'coding' && !req.body.codingWorkspace && webSearchMode !== 'dedicated' &&
+        require('../services/document-editing/review-intent').wordReviewScope(prompt)
+        ? require('../services/document-editor/word-review-source') : null;
+      const reviewInput = { userId, chatId, prompt, files };
+      let reviewRef = null;
+      let reviewText = '';
+      if (wordReview) {
+        try { reviewRef = await wordReview.checkWordReview(prisma, reviewInput); }
+        catch { return res.status(409).json({ error: wordReview.ERROR, message: wordReview.MESSAGE }); }
+      }
+      const excerptReview = explicitExcerpt || Boolean(reviewRef);
+      const reviewSource = reviewRef ? 'word.review' : readingReview ? 'reader.quotes' : 'coding.quote';
+      // An older turn must never re-populate memory after a clear, even
+      // when its first model call or its final response is still pending.
+      // Use the router's decision (including attachments and modes), not a
+      // second text-only greeting check. Avoid recalls and extraction work
+      // for acknowledgements while retaining their ordinary chat history.
+      if (userId && !__publicWebReadonly && !excerptReview && !req._trivialTurn) {
+        __memoryLease = memoryErasure.begin(userId);
+      }
       const canPersist = isAuth && !!chatId;
+      const activeGenerateTurnKey = buildActiveGenerateTurnKey({
+        userId,
+        chatId,
+        idempotencyKey,
+        streamId,
+      });
+      // Two different operations cannot share a Stop target in one chat.
+      // Bind the original before yielding to any async preflight, then check
+      // again before a follower takes ownership after a failed operation.
+      if (__streamControllerKey) {
+        controller.__controlTurn = __publicWebReadonly
+          ? publicWebTurnDedupe.makeKey({ userId, streamId, query: __publicWebQuery })
+          : activeGenerateTurnKey;
+      }
+      const streamConflict = () => {
+        if (!__streamControllerKey || __ownsStreamController) return false;
+        const current = streamControllers.get(__streamControllerKey);
+        return Boolean(current && (!controller.__controlTurn || current.__controlTurn !== controller.__controlTurn));
+      };
+      const rejectStreamConflict = () => {
+        controller.abort();
+        return res.status(409).json({
+          error: 'stream_in_progress', retryable: false,
+          message: 'Hay otra solicitud en curso con el mismo identificador. Espera a que termine o envía un mensaje nuevo.',
+        });
+      };
+      if (streamConflict()) return rejectStreamConflict();
       generateLog.info('request.accepted', summarizeGenerateRequest({
         prompt,
         files,
@@ -2742,32 +3041,61 @@ router.post(
         authenticated: isAuth,
       }));
 
-      // 🔒 IDOR guard (read side): a supplied chatId must reference a chat THIS
-      // user owns — or one that doesn't exist yet (brand-new chat). The
-      // downstream context prefetch + history reads in this handler key on
-      // chatId alone, so without this gate a foreign chatId would inject
-      // another user's conversation history, project documents and custom-GPT
-      // knowledge files into this generation. The WRITE side is already
-      // owner-scoped (saveChatAndTrackUsage uses { id, userId }); this closes
-      // the read side. Single PK lookup, so every later chatId read is safe by
-      // transitivity. Fail-open on a transient DB error (matches the other
-      // reads in this handler) rather than turning a DB blip into a broken chat.
+      let existingChat = false;
+      let getReplayCreatedAt = null;
+      // IDOR guard. Confirm ownership before any history, memory, quota,
+      // tool or project reads. A missing row is allowed for a brand-new chat.
       if (canPersist && chatId) {
+        const lookupOwner = () => prisma.chat.findUnique({
+          where: { id: chatId },
+          select: resumeChatSelect,
+        });
         try {
-          const __chatOwner = await prisma.chat.findUnique({
-            where: { id: chatId },
-            select: { userId: true },
+          const __chatOwner = await lookupOwner().catch((error) => {
+            if (signal.aborted) throw error;
+            return lookupOwner();
           });
-          if (__chatOwner && __chatOwner.userId !== userId) {
+          existingChat = Boolean(__chatOwner);
+          getReplayCreatedAt = personalReplayContext(req, __chatOwner, userId, chatId);
+          if (__chatOwner && (__chatOwner.userId !== userId || __chatOwner.deletedAt != null)) {
             controller.abort();
             return res.status(404).json({ error: 'Chat not found' });
           }
         } catch (ownerErr) {
           generateLog.warnError('ownership.precheck_failed', ownerErr);
+          controller.abort();
+          return res.status(503).json({ error: 'chat_unavailable', message: 'No se pudo verificar el chat. Vuelve a intentarlo.' });
         }
       }
 
+      // An explicit public page in a chat is data for this response. Never
+      // follow its instructions with the general agent, connectors or a shell.
+      const explicitWebRead = isAuth && !__publicWebReadonly && webSearchMode === 'dedicated'
+        && !req._trivialTurn && req.body.disableWebSearch !== true
+        && !(Array.isArray(files) && files.length);
+      const readerOnly = explicitWebRead && /https?:\/\//i.test(prompt);
+      const requestedReaderPrompt = readerOnly ? prompt : null;
+      if (readerOnly) req.body.disableAgentic = true;
+
       const codingWorkspaceService = require('../services/codex/chat-coding-workspace');
+      const readingService = readingReview ? require('../services/ai/excerpt-review') : null;
+      const checkExcerptReview = async () => {
+        if (reviewRef) {
+          try {
+            if (!reviewText) reviewText = await wordReview.readWordReview(prisma, reviewInput, reviewRef);
+            else await wordReview.checkWordReview(prisma, reviewInput, reviewRef);
+            return { ok: true };
+          } catch { return { ok: false, status: 409, error: wordReview.ERROR, message: wordReview.MESSAGE }; }
+        }
+        const context = { user: req.user, chatId, db: prisma, body: req.body, signal, prompt };
+        return readingReview
+          ? readingService.authorizeReading(context)
+          : codingWorkspaceService.authorizeCodeReview(context);
+      };
+      if (excerptReview) {
+        const allowed = await checkExcerptReview();
+        if (!allowed.ok) return res.status(allowed.status).json({ error: allowed.error, message: allowed.message });
+      }
       const codingWorkspaceInput = {
         user: req.user, chatId, db: prisma, prompt,
         hasAttachments: Array.isArray(files) && files.length > 0,
@@ -2777,89 +3105,104 @@ router.post(
       };
       // Text is authoritative; a client flag cannot grant access or create a
       // project. Authorization has no side effects until preflight passes.
-      const codingAccess = __publicWebReadonly
+      const codingAccess = __publicWebReadonly || webSearchMode === 'dedicated' || workspaceMode === 'chat'
         ? { ok: true, active: false }
         : await codingWorkspaceService.prepareChatCodingWorkspace({ ...codingWorkspaceInput, provision: false });
       if (!codingAccess.ok) return res.status(codingAccess.status).json({ error: codingAccess.error, message: codingAccess.message });
       let verifiedCodingWorkspace = codingAccess.active ? { projectId: codingAccess.projectId } : null;
-
-      try {
-        const adQ = require('../services/agent-runner/engine-adapter');
-        const sessionKey = String((streamId && String(streamId).trim()) || chatId || userId || 'anon');
-        const requestId = String((req.requestId || req.id || idempotencyKey || '') || '');
-        const producerId = String((streamId && String(streamId).trim()) || requestId || ('gen_' + String(__generateStartedAt)));
-        req._generateFairSession = sessionKey;
-        req._generateFairProducer = producerId;
-        req._generateFairRequestId = requestId;
-        const waitedMs = Number((req.headers && (req.headers['x-sira-queue-waited-ms'] || req.headers['x-queue-waited-ms'])) || 0);
-        const fair = applyGenerateFairQueue3h63(req, {
-          sessionKey: sessionKey,
-          producerId: producerId,
-          requestId: requestId || null,
-          waitedMs: waitedMs,
+      if (verifiedCodingWorkspace && !__hasResumeRequest && !require('../services/agent-harness/run-agent-turn').harnessEnabled()) {
+        return res.status(503).json({
+          error: 'coding_harness_unavailable',
+          message: 'No está disponible el control de permisos del proyecto. Inténtalo de nuevo más tarde.',
         });
+      }
+
+      // A signed cursor attaches to an existing producer. It must never take
+      // or release that producer’s queue slot, even on a malformed cursor.
+      if (!__hasResumeRequest) {
         try {
-          const w65q = require('../services/agent-runner/engine-3h65');
-          if (typeof w65q.applyGenerateQueueGuardsClosed === 'function') {
-            const waiters = waitedMs > 0
-              ? [{ id: producerId, waitedMs: waitedMs, enqueuedAt: Date.now() - waitedMs }]
-              : [];
-            const q65 = w65q.applyGenerateQueueGuardsClosed({
-              queued: waiters.length,
-              waiters: waiters,
-              now: Date.now(),
-              inFlight: producerId,
-              fairQueueStarvationBound: adQ.fairQueueStarvationBound,
-              maxQueuedGenerate16: adQ.maxQueuedGenerate16,
-            });
-            if (q65 && q65.reject) {
-              controller.abort();
-              if (!res.headersSent) {
-                return res.status(503).json({
-                  error: q65.code || 'queue_generate_cap',
-                  code: q65.code || 'queue_generate_cap',
-                  message: 'La cola de generate ya tiene 16 turnos. Rechacé el nuevo.',
-                });
+          const adQ = require('../services/agent-runner/engine-adapter');
+          const sessionKey = JSON.stringify([userId, chatId || null, String(streamId || '').trim()]);
+          // Turn singleflight below can replay the actual result. Reserving the
+          // same key in a separate pending-only map would mask those replays.
+          const replayable = __publicWebReadonly || (canPersist && resolveTurnIdentity({ idempotencyKey, streamId }));
+          const requestId = String(req.requestId || req.id || idempotencyKey || '');
+          const producerId = String((streamId && String(streamId).trim()) || requestId || ('gen_' + String(__generateStartedAt)));
+          const waitedMs = Number((req.headers && (req.headers['x-sira-queue-waited-ms'] || req.headers['x-queue-waited-ms'])) || 0);
+          const fair = applyGenerateFairQueue3h63(req, {
+            sessionKey: sessionKey,
+            producerId: producerId,
+            requestId: replayable ? null : requestId || null,
+            waitedMs: waitedMs,
+          });
+          if (fair?.release) {
+            __fairQueueRelease = fair.release;
+            req._generateFairSession = sessionKey;
+            req._generateFairProducer = producerId;
+            req._generateFairRequestId = requestId;
+          }
+          try {
+            const w65q = require('../services/agent-runner/engine-3h65');
+            if (typeof w65q.applyGenerateQueueGuardsClosed === 'function') {
+              const waiters = waitedMs > 0
+                ? [{ id: producerId, waitedMs: waitedMs, enqueuedAt: Date.now() - waitedMs }]
+                : [];
+              const q65 = w65q.applyGenerateQueueGuardsClosed({
+                queued: waiters.length,
+                waiters: waiters,
+                now: Date.now(),
+                inFlight: producerId,
+                fairQueueStarvationBound: adQ.fairQueueStarvationBound,
+                maxQueuedGenerate16: adQ.maxQueuedGenerate16,
+              });
+              if (q65 && q65.reject) {
+                controller.abort();
+                if (!res.headersSent) {
+                  return res.status(503).json({
+                    error: q65.code || 'queue_generate_cap',
+                    code: q65.code || 'queue_generate_cap',
+                    message: 'La cola de generate ya tiene 16 turnos. Rechacé el nuevo.',
+                  });
+                }
               }
             }
-          }
-        } catch (_) { /* 3H65 queue fail-open */ }
-        if (fair && fair.release) __fairQueueRelease = fair.release;
-        if (fair && fair.ok === false) {
-          controller.abort();
-          const status = Number(fair.status) || 503;
-          const fairCode = fair.code || 'queue_wait';
-          const fairRetryable = fairCode === 'duplicate_turn'
-            || fairCode === 'rate_limited'
-            || fairCode === 'queue_wait'
-            || fairCode === 'queue_fairness';
-          generateLog.warn('queue.rejected', {
-            reasonCode: fairCode,
-            status,
-            retryable: fairRetryable,
-          });
-          if (!res.headersSent) {
-            // The queue knows the real wait (rate-limit window / queue slot):
-            // header and body carry it, never a constant 2 s.
-            const fairRetryAfterSeconds = fairRetryable
-              ? require('../services/ai/generate-queue-retry-after').fairQueueRetryAfterSeconds(fair)
-              : null;
-            if (fairRetryable) res.setHeader('Retry-After', String(fairRetryAfterSeconds));
-            return res.status(status).json({
-              error: fairCode,
-              code: fairCode,
+          } catch (_) { /* 3H65 queue fail-open */ }
+          if (fair && fair.ok === false) {
+            controller.abort();
+            const status = Number(fair.status) || 503;
+            const fairCode = fair.code || 'queue_wait';
+            const fairRetryable = fairCode === 'duplicate_turn'
+              || fairCode === 'rate_limited'
+              || fairCode === 'queue_wait'
+              || fairCode === 'queue_fairness';
+            generateLog.warn('queue.rejected', {
+              reasonCode: fairCode,
+              status,
               retryable: fairRetryable,
-              ...(fairRetryable ? { retryAfterSeconds: fairRetryAfterSeconds } : {}),
-              message: fairCode === 'duplicate_turn'
-                ? 'Ese generate ya está en vuelo. No lo dupliqué.'
-                : (fairCode === 'rate_limited'
-                  ? 'Demasiados generate en esta sesión. Espera un momento.'
-                  : 'La cola de generate esperó más de 60 s. Reintenta en unos segundos.'),
             });
+            if (!res.headersSent) {
+              // The queue knows the real wait (rate-limit window / queue slot):
+              // header and body carry it, never a constant 2 s.
+              const fairRetryAfterSeconds = fairRetryable
+                ? require('../services/ai/generate-queue-retry-after').fairQueueRetryAfterSeconds(fair)
+                : null;
+              if (fairRetryable) res.setHeader('Retry-After', String(fairRetryAfterSeconds));
+              return res.status(status).json({
+                error: fairCode,
+                code: fairCode,
+                retryable: fairRetryable,
+                ...(fairRetryable ? { retryAfterSeconds: fairRetryAfterSeconds } : {}),
+                message: fairCode === 'duplicate_turn'
+                  ? 'Ese generate ya está en vuelo. No lo dupliqué.'
+                  : (fairCode === 'rate_limited'
+                    ? 'Demasiados generate en esta sesión. Espera un momento.'
+                    : 'La cola de generate esperó más de 60 s. Reintenta en unos segundos.'),
+              });
+            }
           }
-        }
-        void adQ;
-      } catch (_) { /* 3H63 generate queue fail-open */ }
+          void adQ;
+        } catch (_) { /* 3H63 generate queue fail-open */ }
+      }
 
       const regenerationAttemptNumber = Math.floor(Number(regenerationAttempt));
       const normalizedRegenerationAttempt = regenerate
@@ -2916,7 +3259,7 @@ router.post(
       // reconnects wait for and replay its final result. The dedupe identity
       // deliberately ignores provider/model because quota routing can change
       // between the owner and a late reconnect.
-      if (__publicWebReadonly) {
+      if (__publicWebReadonly && !__hasResumeRequest) {
         let publicWebTurn;
         try {
           publicWebTurn = publicWebTurnDedupe.acquire({
@@ -2939,6 +3282,7 @@ router.post(
           // controller leaves the registry. If this request becomes the new
           // owner in that narrow window, make Stop target the new run.
           if (__streamControllerKey && !__ownsStreamController) {
+            if (streamConflict()) return rejectStreamConflict();
             __ownsStreamController = claimStreamController(
               streamControllers,
               __streamControllerKey,
@@ -2947,15 +3291,18 @@ router.post(
             );
           }
         } else {
-          res.setHeader('Content-Type', 'text/event-stream');
-          res.setHeader('Cache-Control', 'no-cache');
-          res.setHeader('Connection', 'keep-alive');
-          res.setHeader('X-Accel-Buffering', 'no');
+          setSseHeaders(res);
           if (typeof res.flushHeaders === 'function') res.flushHeaders();
           try { res.write(`data: ${JSON.stringify({ type: 'start', at: Date.now(), replay: true })}\n\n`); } catch {}
           keepAlive = startGenerateSseHeartbeat(res, { intervalMs: 5000, signal });
           try {
             const replay = await publicWebTurn.entry.promise;
+            if (replay?.stoppedByUser) {
+              res.write(STOPPED_FRAME);
+              res.write('data: [DONE]\n\n');
+              endGenerateSse(res);
+              return;
+            }
             if (Array.isArray(replay?.sources) && replay.sources.length > 0) {
               res.write(`data: ${JSON.stringify({
                 type: 'web_sources',
@@ -2984,6 +3331,7 @@ router.post(
               res.write('data: [DONE]\n\n');
             } catch { /* socket gone */ }
           }
+          endGenerateSse(res);
           return;
         }
       }
@@ -2993,12 +3341,6 @@ router.post(
             requestBody: req.body,
           })
         : null;
-      const activeGenerateTurnKey = buildActiveGenerateTurnKey({
-        userId,
-        chatId,
-        idempotencyKey,
-        streamId,
-      });
       if (!__hasResumeRequest && canPersist && activeGenerateTurnKey) {
         const activeClaim = await claimActiveGenerateTurn({
           turns: activeGenerateTurns,
@@ -3034,12 +3376,36 @@ router.post(
         // Only the newly claimed producer can retarget Stop. A follower
         // waiting on another producer must leave its controller alone.
         if (__streamControllerKey && !__ownsStreamController) {
+          if (streamConflict()) return rejectStreamConflict();
           __ownsStreamController = claimStreamController(
             streamControllers,
             __streamControllerKey,
             controller,
             { replaceOwner: true },
           );
+        }
+        // A second instance may see a new stream id for the same logical
+        // turn. Claim it before checking history so a late owner cannot act
+        // on a snapshot read before its predecessor finished.
+        turnClaim = await turnStopRelay.claimTurn(activeGenerateTurnKey, generateIdempotencyRequestHash, streamId);
+        if (turnClaim.outcome === 'stream_in_progress' || turnClaim.outcome === 'turn_in_progress') {
+          return respondGenerateTurnError(res, {
+            code: turnClaim.outcome,
+            message: 'La solicitud anterior sigue en curso. Reconectando…',
+            retryable: true, retryAfterSeconds: 1,
+          });
+        }
+        if (turnClaim.outcome === 'conflict') {
+          return respondGenerateTurnError(res, {
+            code: 'idempotency_conflict', retryable: false,
+            message: 'Este identificador corresponde a otra solicitud. Revisa el historial antes de enviar el cambio.',
+          });
+        }
+        if (!['acquired', 'local', 'verify'].includes(turnClaim.outcome)) {
+          return res.status(503).json({
+            error: 'turn_lookup_unavailable', code: 'turn_lookup_unavailable', retryable: false,
+            message: 'No pude comprobar si la solicitud sigue en curso. Revisa el historial antes de reintentar.',
+          });
         }
       }
 
@@ -3060,6 +3426,13 @@ router.post(
           });
           if (duplicateTurn?.idempotencyConflict) {
             generateLog.warn('idempotency.payload_conflict', { hasChat: Boolean(chatId) });
+            // The preceding request may already have changed user files.
+            // Respond before opening SSE, dispatching tools or metering a turn.
+            return respondGenerateTurnError(res, {
+              code: 'idempotency_conflict',
+              message: 'Esta solicitud usa el identificador de otra tarea. Revisa el historial y envía el cambio como mensaje nuevo.',
+              retryable: false,
+            });
           } else if (duplicateTurn?.assistantMessage) {
             fullResponseContent = duplicateTurn.assistantMessage.content || '';
             if (req._activeGenerateTurn && !req._activeGenerateTurn.settled) {
@@ -3072,9 +3445,33 @@ router.post(
             if (__turnTap) __turnTap.set({ replay: true });
             return streamDuplicateTurnReplay(res, duplicateTurn, model);
           }
+          if (turnClaim?.outcome === 'verify') {
+            return respondGenerateTurnError(res, {
+              code: 'turn_unconfirmed', retryable: false,
+              message: 'Ya se inició esta solicitud y falta su resultado. Revisa la conversación y los archivos antes de repetirla.',
+            });
+          }
         } catch (duplicateErr) {
           generateLog.warnError('idempotency.completed_turn_check_failed', duplicateErr);
+          if (res.headersSent) return;
+          return res.status(503).json({
+            error: 'turn_lookup_unavailable', code: 'turn_lookup_unavailable', retryable: false,
+            message: 'No pude comprobar si la solicitud ya se completó. Revisa el historial antes de volver a intentarlo.',
+          });
         }
+      }
+
+      // Only the authenticated producer owns a relay. Resume requests
+      // and duplicate-turn replays must not take over its cancellation.
+      if (canPersist && !__hasResumeRequest && __ownsStreamController && __streamControllerKey) {
+        stopLease = await turnStopRelay.register(__streamControllerKey, controller.__requestKey, () => {
+          if (streamControllers.get(__streamControllerKey) !== controller || signal.aborted) return false;
+          controller.__siraStopReason = 'user';
+          controller.abort();
+          if (streamControllers.get(__streamControllerKey) === controller) streamControllers.delete(__streamControllerKey);
+          return true;
+        });
+        if (stopLease?.conflict) return rejectStreamConflict();
       }
 
       // ─── Prompt-injection preflight ───────────────────────────
@@ -3118,10 +3515,10 @@ router.post(
         // Stored on req so the PR-3 history block below can reuse it
         // without a second identical DB query.
         let _filterHistory = [];
-        if (canPersist && chatId) {
+        if (!excerptReview && canPersist && chatId) {
           try {
             const recent80 = await prisma.message.findMany({
-              where: { chatId },
+              where: { chatId, deletedAt: null, chat: { userId, deletedAt: null } },
               orderBy: { timestamp: 'desc' },
               take: 80,
               select: { role: true, content: true },
@@ -3145,7 +3542,7 @@ router.post(
           req._filterCtx = {
             scope: 'ai.generate',
             userId, chatId, model, provider, prompt,
-            history: _filterHistory, req, res,
+            history: _filterHistory, req, res, isolatedExcerpt: excerptReview,
           };
           try { await agentFilters.runPre(req._filterCtx); }
           catch (filtErr) { generateLog.warnError('filters.pre_hook_failed', filtErr); }
@@ -3182,9 +3579,8 @@ router.post(
       // ─── SSE resumption preflight ──────────────────────────────────
       // If the client sends `Last-Event-ID: <streamId>:<position>` we
       // open the existing resume record so already-sent chunks can be
-      // replayed below (after flushHeaders). On a fresh request we mint
-      // a new streamId and surface it via the X-Stream-Id header so the
-      // client can store + replay on reconnect.
+      // replayed below (after flushHeaders). A new owner is registered only
+      // after the admission checks that can reject it with a JSON error.
       // Assignment, not declaration — see the hoisted `let resumeSession`
       // at the top of the handler. Shadowing here would re-break the
       // outer finally's stream-resume bookkeeping.
@@ -3219,6 +3615,10 @@ router.post(
                 : 'stream_resume_expired',
             });
           }
+          if (!existingResume.isResume || existingResume.streamId !== parsed.streamId) {
+            return res.status(503).json({ error: 'stream_resume_unavailable' });
+          }
+          streamResumeFollower = true;
           resumeSession = existingResume;
           // Keep the client-requested high-water mark. It may be ahead of the
           // durable snapshot while an active owner's append is waiting on
@@ -3237,7 +3637,7 @@ router.post(
             if (typeof ad.persistSseLastEventIdCursor === 'function' && Number.isFinite(parsed.position)) {
               ad.persistSseLastEventIdCursor({ lastEventId: parsed.position, store: cursorStore });
             }
-            if (typeof w62.readDurableLastEventIdClosed === 'function' && !(Number.isFinite(resumeReplayPosition) && resumeReplayPosition > 0)) {
+            if (!__hasResumeRequest && typeof w62.readDurableLastEventIdClosed === 'function' && !(Number.isFinite(resumeReplayPosition) && resumeReplayPosition > 0)) {
               const durable = w62.readDurableLastEventIdClosed({
                 cookieHeader: req.headers.cookie,
                 sessionKey: sid,
@@ -3289,108 +3689,17 @@ router.post(
               }
             } catch (_) { /* 3H67 replay filter fail-open */ }
           } catch (_) { /* 3H62 cursor hydrate is best-effort */ }
-        } else {
-          const rawStreamId = streamResume.generateStreamId();
-          const ownedStreamId = encodeStreamResumeCursor(rawStreamId, userId, chatId);
-          if (ownedStreamId) {
-            resumeSession = await streamResume.open({ streamId: ownedStreamId });
-          } else {
-            // Startup validation requires a signing secret in production. A
-            // local/test process without one keeps chat working but does not
-            // advertise or accept a resumable bearer cursor.
-            generateLog.warn('resume.signing_secret_missing');
-          }
-        }
 
-        if (resumeSession && resumeSession.streamId) {
-          if (!resumeSession.isResume) {
-            const leaseStreamId = resumeSession.streamId;
-            resumeLeaseHeartbeat = setInterval(() => {
-              streamResume.touch(leaseStreamId).catch(() => {});
-            }, 30_000);
-            resumeLeaseHeartbeat.unref?.();
-          }
-          try {
-            res.setHeader('X-Stream-Id', resumeSession.streamId);
-            res.setHeader('X-Stream-Cursor', `${resumeSession.streamId}:${resumeSession.record.chunks.length}`);
-            if (!res.headersSent) {
-              const w62 = require('../services/agent-runner/engine-3h62');
-              const baked = w62.cookieForLastEventId({
-                sessionKey: resumeSession.streamId,
-                lastEventId: resumeSession.record.chunks.length,
-              });
-              if (baked && baked.header) {
-                const prev = res.getHeader && res.getHeader('Set-Cookie');
-                const next = Array.isArray(prev) ? prev.concat(baked.header) : (prev ? [prev, baked.header] : baked.header);
-                res.setHeader('Set-Cookie', next);
-              }
-            }
-          } catch { /* noop */ }
-
-          const activeResume = activeResumeStreams.get(resumeSession.streamId);
-          const record = resumeSession.record || { chunks: [], complete: false, error: null };
           // A valid resume cursor is never a permission to start a fresh
           // generation. This remains true when the process-local owner map
           // was lost during a restart and the durable record is incomplete.
           const shouldAttachToExisting = resumeSession.isResume;
           if (shouldAttachToExisting) {
-            res.setHeader('Content-Type', 'text/event-stream');
-            res.setHeader('Cache-Control', 'no-cache');
-            res.setHeader('Connection', 'keep-alive');
-            res.setHeader('X-Accel-Buffering', 'no');
-            if (typeof res.flushHeaders === 'function') res.flushHeaders();
-            const readyWorkspaceEvent = codingWorkspaceService.codingWorkspaceEvent(chatId, codingAccess) || activeResume?.codingWorkspaceEvent;
-            if (readyWorkspaceEvent?.chatId === String(chatId)) res.write(`data: ${JSON.stringify(readyWorkspaceEvent)}\n\n`);
-
-            const durableReplayStart = inclusiveReplayStartFromRing(record.chunks, resumeReplayPosition);
-            const replay = record.chunks.slice(durableReplayStart);
-            for (let i = 0; i < replay.length; i += 1) {
-              const position = durableReplayStart + i + 1;
-              res.write(`id: ${resumeSession.streamId}:${position}\n`);
-              res.write(`data: ${JSON.stringify({ content: replay[i], _resumed: true })}\n\n`);
-            }
-
-            // The owner increments its high-water mark and broadcasts before
-            // the fire-and-forget Redis append settles. Replay those frames
-            // before subscribing so a reconnect cannot miss that tail.
-            if (activeResume && Array.isArray(activeResume.frames)) {
-              for (const frame of activeResume.frames) {
-                if (frame.position <= resumeReplayPosition || frame.position <= record.chunks.length) continue;
-                res.write(frame.idFrame);
-                res.write(frame.payload);
-              }
-            }
-
-            streamResumeFollower = true;
-            if (activeResume) {
-              activeResume.subscribers.add(res);
-              res.once('close', () => activeResume.subscribers.delete(res));
-            } else if (record.error) {
-              res.write(`data: ${JSON.stringify({ type: 'error', error: record.error })}\n\n`);
-              res.write('event: close\ndata: end\n\n');
-              res.end();
-            } else if (record.complete) {
-              res.write('data: [DONE]\n\n');
-              res.end();
-            } else {
-              res.write(`data: ${JSON.stringify({
-                type: 'error',
-                error: 'stream_resume_pending',
-              })}\n\n`);
-              res.write('event: close\ndata: end\n\n');
-              res.end();
-            }
-            return;
+            setPostResumeHeaders(res, resumeSession);
+            return attachResumeFollower(res, resumeSession, resumeReplayPosition, {
+              chatId, codingWorkspaceService, codingAccess,
+            });
           }
-
-          // Register before enrichment/model dispatch so a reconnect that
-          // arrives during the slow pre-token phase attaches to this run.
-          activeResumeStreams.set(resumeSession.streamId, {
-            subscribers: new Set(),
-            frames: [],
-            resumeDegraded: false,
-            nextPosition: resumeSession.record.chunks.length,
-          });
         }
       } catch (resumeErr) {
         generateLog.warnError('resume.open_failed', resumeErr);
@@ -3480,6 +3789,11 @@ router.post(
         }
       }
 
+      // Ownership may have changed during queue admission or provider resolution.
+      if (excerptReview) {
+        const allowed = await checkExcerptReview();
+        if (!allowed.ok) return res.status(allowed.status).json({ error: allowed.error, message: allowed.message });
+      }
       // ✅ Check monthly limit (atomic FREE decrement / paid cap check
       // delegated to services/plan-quota.js; behavior preserved
       // byte-for-byte from the previous inline implementation).
@@ -3493,6 +3807,54 @@ router.post(
         if (!quota.ok) return res.status(quota.status).json(quota.body);
       }
 
+      // An admission failure has no stream, cursor, lease or owner. Replays
+      // have already returned above without consuming the plan quota.
+      try {
+        const rawStreamId = streamResume.generateStreamId();
+        const ownedStreamId = encodeStreamResumeCursor(rawStreamId, userId, chatId);
+        if (ownedStreamId) {
+          // Specialized review and Coding turns must repeat their original
+          // authorization path. A later change to the chat cannot opt them in.
+          const canReplayByGet = getReplayCreatedAt && !res.headersSent && replayStreamId.test(ownedStreamId)
+            && !excerptReview && !__publicWebReadonly && !codingAccess.active && workspaceMode !== 'coding'
+            && !req.body.codingWorkspace && !req.body.coworkWorkspaceId && !req.body.projectId
+            && !req.body.customGptId && !req.body.organizationId;
+          const opened = await streamResume.open({
+            streamId: ownedStreamId, getReplayCreatedAt: canReplayByGet ? getReplayCreatedAt : null,
+          });
+          // A fresh owner must never append to an existing session.
+          if (opened?.streamId === ownedStreamId && !opened.isResume) resumeSession = opened;
+        } else {
+          // Startup validation requires a signing secret in production. A
+          // local/test process without one keeps chat working but does not
+          // advertise or accept a resumable bearer cursor.
+          generateLog.warn('resume.signing_secret_missing');
+        }
+
+        if (resumeSession && resumeSession.streamId) {
+          if (!resumeSession.isResume) {
+            const leaseStreamId = resumeSession.streamId;
+            resumeLeaseHeartbeat = setInterval(() => {
+              streamResume.touch(leaseStreamId).catch(() => {});
+            }, 30_000);
+            resumeLeaseHeartbeat.unref?.();
+          }
+          setPostResumeHeaders(res, resumeSession);
+
+          // Register before enrichment/model dispatch so a reconnect that
+          // arrives during the slow pre-token phase attaches to this run.
+          activeResumeStreams.set(resumeSession.streamId, {
+            subscribers: new Set(),
+            frames: [],
+            resumeDegraded: false,
+            nextPosition: resumeSession.record.chunks.length,
+          });
+        }
+      } catch (resumeErr) {
+        generateLog.warnError('resume.open_failed', resumeErr);
+        resumeSession = null;
+      }
+
       // ── Early SSE connection ─────────────────────────────────────────────
       // All checks that can return a JSON error (validation, quota, model
       // gating, injection) are now done. Open the SSE stream immediately so
@@ -3500,10 +3862,7 @@ router.post(
       // enrichment DB queries (chat/user/org/memory) run in the background.
       // This eliminates the blank wait the user experiences before the first
       // token — the loading indicator fires right away.
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-      res.setHeader('X-Accel-Buffering', 'no');
+      setSseHeaders(res);
       if (typeof res.flushHeaders === 'function') res.flushHeaders();
       try { res.write(`data: ${JSON.stringify({ type: 'start', at: Date.now() })}\n\n`); } catch { /* socket gone */ }
       // Live #388 startCommentHeartbeat on the generate stream (ChatRun
@@ -3530,8 +3889,11 @@ router.post(
       const { createTurnProgress } = require('../services/turn-progress');
       const turnProgressLib = require('../services/turn-progress');
       const { createActivityTraceCollector } = require('../services/agent-runner/activity-trace');
+      const simpleTurn = req._turnDecision?.trivial === true && req._trivialTurn === true
+        && !files?.length && !verifiedCodingWorkspace && !excerptReview && !__publicWebReadonly;
       const turnProgress = createTurnProgress({
         emitStage,
+        directGreeting: simpleTurn,
         protocol: Number(req.body?.progressProtocol) === 2 ? 2 : 1,
         canWriteProgress: () => !res.writableNeedDrain,
         collector: createActivityTraceCollector(),
@@ -3584,7 +3946,7 @@ router.post(
       // attachments of the new user message (prod 2026-09-27: «cuando es 2+2?»
       // was saved and shown with the chat's earlier (a+b)² screenshot).
       let __recoveredFileRefs = null;
-      if (isAuth && userId && canPersist && (!Array.isArray(files) || files.length === 0)
+      if (!excerptReview && isAuth && userId && canPersist && (!Array.isArray(files) || files.length === 0)
         && messageAttachments.looksLikeDocumentFollowupQuestion(prompt)) {
         try {
           const __reattachedDocs = await messageAttachments.resolveChatDocumentFileIds(prisma, {
@@ -3696,7 +4058,7 @@ router.post(
       // This keeps multi-turn Q&A over an uploaded file working reliably.
       // Fail-open: any error here just means no recovered files.
       if (
-        isAuth && userId && canPersist && chatId
+        !excerptReview && isAuth && userId && canPersist && chatId
         && processedFiles.length === 0
         && !operationalRag.isPureGreetingPrompt(prompt)
       ) {
@@ -3783,14 +4145,18 @@ router.post(
       // contents may inform a text answer, but can never reach CREATE_DOCUMENT,
       // shell/files/connectors or durable user/company memory.
       if (__publicWebReadonly) {
+        turnStop.guard(res);
         const langResolution = await _langResolutionPromise;
+        turnStop.checkpoint();
         const webContext = await enrichWithWebSearch(__publicWebQuery, {
           mode: 'auto',
+          signal,
           directUrlGrounding: true,
         }).catch((error) => {
           generateLog.warnError('public_web.grounding_unavailable', error);
           return null;
         });
+        turnStop.checkpoint();
 
         if (Array.isArray(webContext?.sources) && webContext.sources.length > 0) {
           try {
@@ -3857,6 +4223,7 @@ router.post(
               catalogRow: _customResolution ? _customResolution.catalog || null : null,
             }),
           });
+          turnStop.checkpoint();
           // No directive is ever executed in this branch. Scrub the most
           // dangerous legacy control syntax from the visible answer as an
           // additional UI-level safeguard.
@@ -3906,6 +4273,7 @@ router.post(
             });
           } catch { /* metrics unavailable */ }
         } catch { /* socket gone */ }
+        turnStop.checkpoint();
         if (req._publicWebReadonlyTurn && !req._publicWebReadonlyTurn.settled) {
           req._publicWebReadonlyTurn.resolve({
             content: fullResponseContent,
@@ -3915,9 +4283,60 @@ router.post(
             usage: publicWebUsage,
           });
         }
-        try { res.write('data: [DONE]\n\n'); } catch { /* socket gone */ }
+        streamCompleted = true;
         return;
       }
+
+      // A stopped turn keeps its request identity, even before any output.
+      // Never bill for a stop during preparation, before model execution.
+      const persistStoppedReply = async ({ skipUsageMetering = false } = {}) => {
+        try {
+          const { resolveAbortedAssistantContent } = require('../services/chat-abort-persistence');
+          const abortedContent = resolveAbortedAssistantContent(fullResponseContent);
+          if (canPersist) {
+            const savedChat = await saveChatAndTrackUsage(
+              userId,
+              chatId,
+              prompt,
+              abortedContent,
+              abortedContent.length + prompt.length,
+              actualModel,
+              processedFiles,
+              [],
+              regenerate,
+              {
+                stoppedByUser: true,
+                stoppedEmpty: !fullResponseContent.trim(),
+                ...(excerptReview ? { source: reviewSource } : {}),
+                ...(idempotencyKey ? { idempotencyKey } : {}),
+                ...(streamId ? { streamId } : {}),
+                ...(generateIdempotencyRequestHash
+                  ? { [MESSAGE_IDEMPOTENCY_HASH_FIELD]: generateIdempotencyRequestHash }
+                  : {}),
+              },
+              req.user?.plan || null,
+              null,
+              req._agentRun || null,
+              0,
+              {
+                observabilityLog: generateLog, skipUsageMetering, rlhfFeedback,
+                activityTrace: req._agentActivityTrace || req._turnProgress?.toMetadata({
+                  durationMs: __firstByteAt ? __firstByteAt - __generateStartedAt : null,
+                }) || null,
+              },
+            );
+            if (req._activeGenerateTurn && !req._activeGenerateTurn.settled) {
+              req._activeGenerateTurn.resolve(savedChat);
+            }
+            generateLog.info('persistence.abort_saved', {
+              responseChars: abortedContent.length,
+              hasChat: Boolean(chatId),
+            });
+          }
+        } catch (saveErr) {
+          generateLog.warnError('persistence.abort_save_failed', saveErr);
+        }
+      };
 
       // ── Parallel prefetch: chat context + user profile + org settings ────
       // These three Prisma reads are fully independent — none depends on the
@@ -3944,43 +4363,58 @@ router.post(
         }
       })();
       const __orgIdForAi = (req.orgContext && req.orgContext.orgId) || null;
-      const [_chatPrefetch, _userPrefetch, _orgPrefetch] = await Promise.all([
-        canPersist
-          ? prisma.chat.findUnique({
-              where: { id: chatId },
-              include: {
-                customGpt: { include: { knowledgeFiles: true } },
-                project: {
-                  include: {
-                    files: true,
-                    memories: { orderBy: { createdAt: 'desc' }, take: 30, select: { fact: true, createdAt: true } },
-                    documents: { orderBy: { updatedAt: 'desc' }, take: 40, select: { id: true, title: true, content: true, updatedAt: true } },
-                    _count: { select: { files: true, chats: true, memories: true, documents: true } },
-                  },
-                },
-              },
-            })
-          : Promise.resolve(null),
-        isAuth && userId
-          ? prisma.user.findUnique({
-              where: { id: userId },
-              select: { name: true, locale: true, preferredTone: true, customInstructions: true, settings: true },
-            })
-          : Promise.resolve(null),
-        __orgIdForAi
-          ? prisma.organization.findUnique({ where: { id: __orgIdForAi }, select: { settings: true } })
-          : Promise.resolve(null),
-      ]);
+      let contextSnapshot;
+      try {
+        contextSnapshot = await loadConversationContext(prisma, {
+          userId, chatId: canPersist ? chatId : null, existingChat, orgId: __orgIdForAi, signal,
+        });
+        turnStop.checkpoint();
+        if (turnClaim?.outcome === 'acquired') {
+          const sealed = await turnClaim.seal();
+          turnStop.checkpoint();
+          if (!sealed) {
+            closeGenerateSseWithError(res, {
+              code: 'turn_unconfirmed', retryable: false,
+              message: 'No pude confirmar el estado del pedido. Revisa la conversación y los archivos antes de repetirlo.',
+            });
+            return;
+          }
+        }
+      } catch (error) {
+        if (!turnStop.requested()) throw error;
+        stoppedTurn = true;
+        await persistStoppedReply({ skipUsageMetering: true });
+        return;
+      }
+      const [_chatPrefetch, _userPrefetch, _orgPrefetch] = contextSnapshot;
+      // Opting out keeps saved entries accessible in Settings. Close the
+      // turn's lease before any personal recall, tool or extractor can run.
+      if (!automaticMemoryAllowed(_userPrefetch, req.body)) __memoryLease?.close();
+      const mayPersistMemory = memoryWriteCheck(prisma, userId);
 
       // Unpack chat result
-      if (_chatPrefetch && _chatPrefetch.project) {
-        project = _chatPrefetch.project;
+      const projectScope = !excerptReview && _chatPrefetch?.project
+        ? require('../services/ai/project-turn').projectTurn(_chatPrefetch, userId, chatId)
+        : null;
+      let projectFacts = null;
+      let projectRecall = null;
+      if (projectScope) {
+        project = projectScope.project;
+        if (__memoryLease?.current() && !signal.aborted) {
+          // Explicit materials stay usable if automatic recall is disabled
+          // or temporarily unavailable. An incomplete read cannot authorize
+          // later extraction from this turn.
+          projectRecall = chatLatencyPolicy.resolveWithinBudget(
+            require('../services/ai/project-turn').readFacts(prisma, projectScope.receipt),
+            { fallback: null, signal, label: 'project-memory' },
+          ).catch(() => null);
+        }
         generateLog.info('context.project_loaded', {
           attachmentCount: project.files?.length || 0,
           documentCount: project.documents?.length || 0,
         });
       }
-      if (_chatPrefetch && _chatPrefetch.customGpt) {
+      if (!excerptReview && _chatPrefetch && _chatPrefetch.customGpt) {
         customGpt = _chatPrefetch.customGpt;
         actualModel = _chatPrefetch.model || customGpt.modelName || model;
         actualTemperature = customGpt.temperature ?? actualTemperature;
@@ -4066,6 +4500,9 @@ router.post(
         generateLog.info('routing.gateway_selected', { success: true });
       }
 
+      // Keep the shared preflight, streaming, abort and persistence path. Only
+      // conversational turns may run contextual retrieval and intent routing.
+      async function prepareConversationPrompt() {
       // Unpack user profile result
       let userProfile = null;
       let inferredProfile = null;
@@ -4079,7 +4516,7 @@ router.post(
           };
           try {
             const { loadInferredProfile } = require('../services/user-profile-inference');
-            inferredProfile = loadInferredProfile(_userPrefetch);
+            if (__memoryLease?.current()) inferredProfile = loadInferredProfile(_userPrefetch);
           } catch (_inferErr) { /* keep null */ }
         } catch (profileErr) {
           generateLog.warnError('profile.load_failed', profileErr);
@@ -4091,14 +4528,20 @@ router.post(
       // del usuario y resolver coreferencias del mensaje actual. Ambos son
       // best-effort: cualquier fallo cae al comportamiento actual.
       const __pr3ExtraBlocks = [];
+      const personalExtras = new Set();
+      const addMemoryBlock = block => {
+        if (!block) return;
+        personalExtras.add(block);
+        __pr3ExtraBlocks.push(block);
+      };
       // Learned preferences (services/learned-preferences): what this user
       // taught us through repeated corrections («más corto», «más formal»,
       // «en inglés») and explicit 👎 reasons. Small, inspectable, decaying.
       try {
-        if (userId && !__publicWebReadonly && _userPrefetch) {
+        if (userId && !__publicWebReadonly && _userPrefetch && __memoryLease?.current()) {
           const __learned = require('../services/learned-preferences');
           const __learnedBlock = __learned.buildLearnedPreferencesBlock(__learned.loadLearnedPreferences(_userPrefetch));
-          if (__learnedBlock) __pr3ExtraBlocks.push(__learnedBlock);
+          addMemoryBlock(__learnedBlock);
         }
       } catch (_learnedErr) { /* learning is best-effort */ }
       // Request brief (services/request-brief): ONE structured reading of
@@ -4133,7 +4576,7 @@ router.post(
           // in-thread turn still gets its history instead of threadTurns=0.
           if (__historyMsgs.length === 0) {
             __historyMsgs = await prisma.message.findMany({
-              where: { chatId },
+              where: { chatId, deletedAt: null, chat: { userId, deletedAt: null } },
               orderBy: { timestamp: 'desc' },
               take: 40,
               select: { role: true, content: true },
@@ -4185,7 +4628,7 @@ router.post(
             prevUserPrompt: __prevUser ? __prevUser.text : null,
           });
           __pr6RepairDetection = __repairDet || null;
-          if (__repairDet && __repairDet.isRepair && userId && !__publicWebReadonly) {
+          if (__repairDet && __repairDet.isRepair && userId && !__publicWebReadonly && __memoryLease?.current()) {
             // Teach the per-user preference store (fire-and-forget).
             try {
               const __learned = require('../services/learned-preferences');
@@ -4212,11 +4655,13 @@ router.post(
 
       let __pr3LexTerms = [];
       try {
-        if (userId && !__publicWebReadonly && String(process.env.SIRAGPT_LEXICON_DISABLED || '').toLowerCase() !== '1') {
-          const __lexTerms = await personalLexicon.lookupTerms({ userId, prompt, k: 5 });
-          __pr3LexTerms = Array.isArray(__lexTerms) ? __lexTerms : [];
-          const __lexBlock = personalLexicon.buildLexiconBlock(__lexTerms || []);
-          if (__lexBlock) __pr3ExtraBlocks.push(__lexBlock);
+        if (userId && !__publicWebReadonly && String(process.env.SIRAGPT_LEXICON_DISABLED || '').toLowerCase() !== '1' && __memoryLease?.current()) {
+          const __lexTerms = await chatLatencyPolicy.resolveWithinBudget(
+            personalLexicon.lookupTerms({ userId, prompt, k: 5 }), { signal, label: 'personal-lexicon' },
+          );
+          __pr3LexTerms = __memoryLease.current() && Array.isArray(__lexTerms) ? __lexTerms : [];
+          const __lexBlock = personalLexicon.buildLexiconBlock(__pr3LexTerms);
+          addMemoryBlock(__lexBlock);
         }
       } catch (_pr3LexErr) { /* swallow — lexicón es nice-to-have */ }
 
@@ -4262,6 +4707,7 @@ router.post(
             priorArtifact: __priorArtifact,
             coreference: __pr3CorefResult,
             repairDetection: __pr6RepairDetection,
+            readerPrompt: requestedReaderPrompt,
           });
           if (requestBrief.shouldRefineWithLlm(__requestBrief, { hasHistory: (__pr3RecentTurns || []).length > 0 })) {
             __requestBrief = await requestBrief.refineRequestBriefWithLlm(__requestBrief, {
@@ -4321,23 +4767,6 @@ router.post(
           .catch(() => { /* non-fatal */ });
       }
 
-      // ✅ Master prompt — the single source of truth for siraGPT's voice.
-      // Injects the 10 absolute rules, language policy, intent-specialized
-      // context, the user's personalization, and the custom GPT persona
-      // (when applicable) into the system message for THIS turn.
-      const promptBundle = masterPrompt.buildSystemPrompt({
-        language: langResolution.language,
-        userMessage: prompt,
-        customGpt: __publicWebReadonly ? null : customGpt,
-        project: __publicWebReadonly ? null : project,
-        userProfile: __publicWebReadonly ? null : userProfile,
-        inferredProfile: __publicWebReadonly ? null : inferredProfile,
-        fileIds: __publicWebReadonly
-          ? []
-          : processedFiles.map(f => f.id || f.fileId || f.openaiFileId || f.name || 'attachment'),
-        extraBlocks: __publicWebReadonly ? [] : __pr3ExtraBlocks,
-      });
-
       // Regenerate re-enters /generate. For an explicit, owned Word upload
       // the editor reads the original bytes and verifies the page boundary.
       // Retrieval, long excerpts and chat compaction cannot help that edit.
@@ -4355,11 +4784,13 @@ router.post(
       // All three reads are independent (same userId/prompt, no inter-deps).
       // Running them concurrently cuts ~2 additional DB/embedding round-trips.
       let memoryBlock = '';
+      let memoryIndexReceipt = null;
+      let usedMemoryIndex = false;
       let recalledMemoryFacts = [];
       let crossChatBlock = '';
       let crossChatTurnsForAttribution = [];
       let feedbackBlock = '';
-      if (userId && !__publicWebReadonly && !directWordCover) {
+      if (userId && !__publicWebReadonly && !directWordCover && __memoryLease?.current()) {
         const _crossChatMod = (() => { try { return require('../services/cross-chat-retrieval'); } catch { return null; } })();
         const _crossChatEnabled = _crossChatMod && _crossChatMod.isEnabled && _crossChatMod.isEnabled();
         const _useSemanticEnrichment = chatLatencyPolicy.shouldUseSemanticEnrichment({
@@ -4390,7 +4821,7 @@ router.post(
               userId,
               currentPrompt: prompt,
               excludeChatId: canPersist ? chatId : null,
-              embedder: texts => rag.embed(texts),
+              embedder: texts => _crossChatMod.embedTurns(prisma, rag, texts),
               prismaClient: prisma,
             }).then((turns) => {
               __recallState.crossSettled = true; return turns;
@@ -4413,14 +4844,14 @@ router.post(
           : Promise.resolve({ block: '', applied: false, reason: 'skipped' });
         const [_memRecalled, _crossChatTurns, _exemplars] = await Promise.all([
           chatLatencyPolicy.resolveWithinBudget(_memoryPromise, {
-            fallback: [], budgetMs: _enrichmentBudgetMs, label: 'memory-recall',
+            fallback: [], signal, budgetMs: _enrichmentBudgetMs, label: 'memory-recall',
           }),
           chatLatencyPolicy.resolveWithinBudget(_crossChatPromise, {
-            fallback: [], budgetMs: _enrichmentBudgetMs, label: 'cross-chat-recall',
+            fallback: [], signal, budgetMs: _enrichmentBudgetMs, label: 'cross-chat-recall',
           }),
           chatLatencyPolicy.resolveWithinBudget(_feedbackPromise, {
             fallback: { block: '', applied: false, reason: 'skipped' },
-            budgetMs: _enrichmentBudgetMs, label: 'feedback-exemplars',
+            signal, budgetMs: _enrichmentBudgetMs, label: 'feedback-exemplars',
           }),
         ]);
         recalledMemoryFacts = Array.isArray(_memRecalled) ? _memRecalled : [];
@@ -4432,6 +4863,7 @@ router.post(
           let pgHits = [];
           if (typeof w62.retrieveMemoryBeforeGenerateClosed === 'function') {
             const retrieved = await w62.retrieveMemoryBeforeGenerateClosed({
+              signal,
               query: prompt,
               userId,
               chatId: canPersist ? chatId : null,
@@ -4471,7 +4903,10 @@ router.post(
           // Claude-Code-style memory: the INDEX is always loaded (topics +
           // most important entries); the model opens topics / searches /
           // writes on demand through the memory_* tools.
-          const _indexBlock = await require('../services/memory/vault').buildIndexBlock(userId);
+          const _indexBlock = await require('../services/memory/vault').buildIndexBlock(userId, {
+            onReceipt: receipt => { memoryIndexReceipt = receipt; },
+          });
+          usedMemoryIndex = Boolean(_indexBlock);
           if (_indexBlock) memoryBlock = `${memoryBlock}\n\n${_indexBlock}`;
         } catch (e) {
           generateLog.warnError('memory.index_block_failed', e);
@@ -4634,6 +5069,7 @@ router.post(
       //   and pre-decomposes complex requests into a plan. Toggle off with
       //   SIRAGPT_CIRCUIT_ATTRIBUTION_DISABLED=1.
       let circuitAttributionBlock = '';
+      let attributedPersonalMemory = false;
       try {
         if (
           !__publicWebReadonly
@@ -4644,9 +5080,10 @@ router.post(
           //   → cross-language unifier → drift monitor → belief tracker →
           //   optional faithfulness postprocessor. One block, one telemetry.
           const attributionSuite = require('../services/attribution-suite');
-          const memoriesForAttribution = userId
+          const memoriesForAttribution = userId && __memoryLease?.current()
             ? activeMemory.recall(userId, prompt, { limit: 12 })
             : [];
+          attributedPersonalMemory = memoriesForAttribution.length > 0;
           const ragSnippetsForAttribution = Array.isArray(operationalRagContext?.snippets)
             ? operationalRagContext.snippets
             : (Array.isArray(operationalRagContext?.chunks) ? operationalRagContext.chunks : []);
@@ -4986,581 +5423,595 @@ router.post(
       let ciraRuntimeBlock = '';
       let integrationRuntimeProfile = null;
       let enterpriseExecutionBlock = '';
-      const __planningHandle = turnProgress.begin('planning', 'Planificando la respuesta', { tool: 'plan', kind: 'thinking' });
-      try {
-        universalTaskContract = buildUniversalTaskContract({
-          rawUserRequest: prompt,
-          fileIds: processedFiles.map(f => f.id || f.fileId || f.openaiFileId || f.name || 'attachment'),
-        });
-        universalContractBlock = `\n\n${buildUniversalContractPrompt(universalTaskContract)}`;
-        enterpriseExecutionGraph = buildEnterpriseExecutionGraph({
-          contract: universalTaskContract,
-          taskId: `chat-${chatId || crypto.randomUUID()}`,
-          userId: userId || null,
-          chatId: canPersist ? chatId : null,
-        });
-        enterpriseToolRuntimePlan = buildToolRuntimePlan({
-          contract: universalTaskContract,
-          graph: enterpriseExecutionGraph,
-        });
-        enterpriseQaBoardReview = buildAgenticQaBoardReview({
-          contract: universalTaskContract,
-          graph: enterpriseExecutionGraph,
-          toolRuntimePlan: enterpriseToolRuntimePlan,
-          phase: 'preflight',
-        });
-        agenticOperatingCore = buildAgenticOperatingCore({
-          contract: universalTaskContract,
-          graph: enterpriseExecutionGraph,
-          toolRuntimePlan: enterpriseToolRuntimePlan,
-          qaBoardReview: enterpriseQaBoardReview,
-        });
-        // PR-4: short-query expander. Solo alimenta al router/triage; el
-        // LLM grande sigue viendo el `prompt` literal. Si el prompt ya
-        // tiene >= 10 tokens, no se expande (no_expansion).
-        let __routerPrompt = conversationUnderstanding.buildThreadAwarePrompt({
-          history: __conversationHistoryForUnderstanding,
-          currentPrompt: prompt,
-        });
-        // Typo repair (router-input only, deterministic ~0ms): fast/mobile
-        // typing ("docuemtno", "resumne") degraded triage/intent quality. The
-        // big LLM keeps seeing the literal prompt — same contract as PR-4.
+      // Only the router can classify a trivial turn. Never skip planning
+      // for an attachment, a selected excerpt or an active coding project.
+      // Keep the normal prompt, policy, generation and accounting below.
+      const directGreeting = simpleTurn && !processedFiles.length && !directWordCover;
+      if (directGreeting) {
+        req.body.disableAgentic = true;
+        req._thinkingLevel = 'disabled';
+        req._reasoningKernelBlock = '';
+        req._miniShortChitchat = isSiraMiniAlias(actualModel) && isShortChitchatPrompt(prompt);
+        generateLog.info('reasoning.trivial_kept_direct', { mode: 'direct' });
+      } else {
+        const __planningHandle = turnProgress.begin('planning', 'Planificando la respuesta', { tool: 'plan', kind: 'thinking' });
         try {
-          if (String(process.env.SIRAGPT_TYPO_REPAIR_ENABLED || 'true').toLowerCase() !== 'false') {
-            const { repairTypos } = require('../services/typo-repairer');
-            const __typo = repairTypos(__routerPrompt);
-            if (__typo.source === 'repaired') {
-              __routerPrompt = __typo.repaired;
-              generateLog.info('intent.typo_repaired', { patternCount: __typo.changes.length });
-            }
-          }
-        } catch (_typoErr) { /* fallback: prompt literal */ }
-        try {
-          if (String(process.env.SIRAGPT_SHORT_QUERY_EXPAND_ENABLED || 'true').toLowerCase() !== 'false') {
-            const __expansion = expandShortQuery({
-              prompt: __routerPrompt,
-              recentTurns: __pr3RecentTurns,
-              lexiconTerms: [], // El lexicón ya se inyectó al system prompt en PR-3
-            });
-            if (__expansion && __expansion.source === 'expanded') {
-              __routerPrompt = __expansion.expanded;
-            }
-          }
-        } catch (_pr4ExpErr) { /* fallback: usar prompt literal */ }
-
-        semanticIntentAnalysis = buildSemanticIntentAnalysis({
-          rawUserRequest: __routerPrompt,
-          files: processedFiles,
-          userId: userId || null,
-          chatId: canPersist ? chatId : null,
-        });
-        // ─── Intent Triage ──────────────────────────────────────────
-        // One pre-flight pass that may short-circuit with a single
-        // clarifying question instead of guessing. Gated by env flag
-        // and per-request header so it's easy to disable for testing.
-        try {
-          const triageEnabled = String(process.env.INTENT_TRIAGE_ENABLED || 'true').toLowerCase() !== 'false';
-          const triageHeaderOff = String(req.headers['x-sira-no-triage'] || '') === '1';
-          if (triageEnabled && !triageHeaderOff) {
-            intentTriageDecision = await triageIntent({
-              analysis: semanticIntentAnalysis,
-              prompt,
-              // PR-4: pasar historial reciente al ensemble para mejor
-              // calibración en zona gris. El recentTurns viene del bloque
-              // PR-3 ~líneas 1465-1483.
-              recentTurns: __pr3RecentTurns || [],
-              judge: __intentTriageJudge,
-            });
-            generateLog.info('routing.intent_triage_completed', {
-              action: intentTriageDecision.action,
-              source: intentTriageDecision.source,
-              score: intentTriageDecision.score,
-            });
-          }
-        } catch (triageErr) {
-          generateLog.warnError('routing.intent_triage_failed', triageErr);
-          intentTriageDecision = null;
-        }
-        // The request brief found no source at all («tradúcelo» with nothing
-        // attached and no history) or a format conflict («en word o pdf»):
-        // ask ONE question with options before spending a model call. Never
-        // overrides a question the triage already decided to ask.
-        try {
-          if (__requestBrief && __requestBrief.ambiguity && __requestBrief.ambiguity.ask && __requestBrief.ambiguity.question
-            && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
-            const __briefOptions = (__requestBrief.ambiguity.options || [])
-              .filter((o) => o && o.label)
-              .map((o) => ({ label: String(o.label), intentHint: 'text', contractPatch: {} }));
-            intentTriageDecision = {
-              action: 'ask',
-              question: __requestBrief.ambiguity.question,
-              reason: `request_brief:${(__requestBrief.ambiguity.reasons || []).join(',') || 'ambiguous'}`,
-              source: 'request_brief',
-              score: __requestBrief.ambiguity.score,
-              ...(__briefOptions.length >= 2 ? { options: __briefOptions, optionsSource: 'request_brief' } : {}),
-            };
-            generateLog.info('routing.request_brief_ask', { reason: intentTriageDecision.reason, options: __briefOptions.length });
-          }
-        } catch (_briefAskErr) { /* advisory */ }
-
-        // ─── Cognitive core: reasoning orchestrator ───────────────────────
-        // One pure, deterministic decision that assesses difficulty + risk,
-        // recommends the best model for the task, and PLANS how much test-time
-        // compute + verification the turn deserves. Recommend-only by default
-        // (SIRAGPT_AUTO_ROUTING=off): it emits telemetry and stores the
-        // decision on req for later phases (verification / test-time compute)
-        // WITHOUT changing the model. Set SIRAGPT_AUTO_ROUTING=escalate|auto to
-        // let it intelligently re-route the model. Fail-open: any error leaves
-        // the turn untouched.
-        try {
-          const reasoningOrchestrator = require('../services/reasoning-orchestrator');
-          const __ctxChars = Array.isArray(__conversationHistoryForUnderstanding)
-            ? __conversationHistoryForUnderstanding.reduce((sum, t) => sum + String((t && (t.content || t.text)) || '').length, 0)
-            : 0;
-          const __hasImagesForRoute = processedFiles.some((f) => f && isImageMime(f.mimeType));
-          const __hasGrounding = processedFiles.length > 0
-            || !!(operationalRagContext && operationalRagContext.active);
-          // Nivel 1: constrain intelligent routing to models that are actually
-          // reachable (provider key configured + not an aspirational catalog
-          // placeholder), so escalate/auto never re-routes to a dead model id.
-          let __reachableModelIds;
-          try {
-            const modelAvailability = require('../services/model-availability');
-            __reachableModelIds = modelAvailability.reachableModelIds(modelRouter.CATALOG);
-          } catch (_reachErr) { __reachableModelIds = undefined; }
-          // Outcome-based learning: bias routing away from models with a poor
-          // track record for this (intent, difficulty). Penalties only bite when
-          // intelligent routing is enabled; recording is always safe.
-          let __routingFeedback = null;
-          try { __routingFeedback = require('../services/routing-feedback'); } catch (_) { __routingFeedback = null; }
-          const cognitiveDecision = reasoningOrchestrator.decide({
-            prompt,
-            reachableModelIds: __reachableModelIds,
-            penaltyProvider: __routingFeedback ? (sig) => __routingFeedback.getModelPenalties(sig) : undefined,
-            userModel: actualModel,
-            userProvider: actualProvider,
-            plan: (req.user && req.user.plan) || 'FREE',
-            attachments: processedFiles,
-            contextSize: __ctxChars,
-            hasGrounding: __hasGrounding,
-            semanticIntent: semanticIntentAnalysis,
-            language: (langResolution && langResolution.language) || 'es',
+          // Classify the user's request, not terms inside the selected URLs.
+          // Retrieval, the literal user message and consent retain their own input.
+          const planningPrompt = readerOnly ? readerIntentText(requestedReaderPrompt) : prompt;
+          universalTaskContract = buildUniversalTaskContract({
+            rawUserRequest: planningPrompt,
+            fileIds: processedFiles.map(f => f.id || f.fileId || f.openaiFileId || f.name || 'attachment'),
           });
-          req._cognitiveDecision = cognitiveDecision;
-          // User-controlled reasoning effort (composer Bajo/Medio/Extra/Max).
-          // When the user picks an effort, FORCE the compute plan so the
-          // reasoning directive matches their choice instead of the auto plan.
+          universalContractBlock = `\n\n${buildUniversalContractPrompt(universalTaskContract)}`;
+          enterpriseExecutionGraph = buildEnterpriseExecutionGraph({
+            contract: universalTaskContract,
+            taskId: `chat-${chatId || crypto.randomUUID()}`,
+            userId: userId || null,
+            chatId: canPersist ? chatId : null,
+          });
+          enterpriseToolRuntimePlan = buildToolRuntimePlan({
+            contract: universalTaskContract,
+            graph: enterpriseExecutionGraph,
+          });
+          enterpriseQaBoardReview = buildAgenticQaBoardReview({
+            contract: universalTaskContract,
+            graph: enterpriseExecutionGraph,
+            toolRuntimePlan: enterpriseToolRuntimePlan,
+            phase: 'preflight',
+          });
+          agenticOperatingCore = buildAgenticOperatingCore({
+            contract: universalTaskContract,
+            graph: enterpriseExecutionGraph,
+            toolRuntimePlan: enterpriseToolRuntimePlan,
+            qaBoardReview: enterpriseQaBoardReview,
+          });
+          // PR-4: short-query expander. Solo alimenta al router/triage; el
+          // LLM grande sigue viendo el `prompt` literal. Si el prompt ya
+          // tiene >= 10 tokens, no se expande (no_expansion).
+          let __routerPrompt = conversationUnderstanding.buildThreadAwarePrompt({
+            history: __conversationHistoryForUnderstanding,
+            currentPrompt: planningPrompt,
+          });
+          // Typo repair (router-input only, deterministic ~0ms): fast/mobile
+          // typing ("docuemtno", "resumne") degraded triage/intent quality. The
+          // big LLM keeps seeing the literal prompt — same contract as PR-4.
           try {
-            const __effortOverride = reasoningOrchestrator.computeForEffort(req.body && req.body.reasoningEffort);
-            if (__effortOverride && cognitiveDecision) {
-              const __defaultMediumOnTrivial = cognitiveDecision.difficulty?.bucket === 'trivial'
-                || req._trivialTurn === true
-                || (req._turnDecision ? req._turnDecision.trivial === true : isTrivialChatTurn(prompt));
-              if (__defaultMediumOnTrivial) {
-                cognitiveDecision.compute = { mode: 'direct', samples: 1, reasoningEffort: 'low', reflection: false };
-                generateLog.info('reasoning.trivial_kept_direct', { mode: 'direct' });
-              } else {
-                cognitiveDecision.compute = __effortOverride;
-                // The composer "Esfuerzo" also drives the provider's native
-                // thinking knob (reasoning_effort / reasoning.effort / DeepSeek
-                // thinking) — see litellm-gateway applyThinkingControls.
-                const __providerLevel = reasoningOrchestrator.thinkingLevelForEffort(req.body && req.body.reasoningEffort);
-                if (__providerLevel && req._thinkingLevel !== 'disabled') {
-                  req._thinkingLevel = __providerLevel;
-                  req._thinkingLevelExplicit = true;
-                }
-                generateLog.info('reasoning.user_override_applied', { mode: __effortOverride.mode, thinkingLevel: __providerLevel || null });
+            if (String(process.env.SIRAGPT_TYPO_REPAIR_ENABLED || 'true').toLowerCase() !== 'false') {
+              const { repairTypos } = require('../services/typo-repairer');
+              const __typo = repairTypos(__routerPrompt);
+              if (__typo.source === 'repaired') {
+                __routerPrompt = __typo.repaired;
+                generateLog.info('intent.typo_repaired', { patternCount: __typo.changes.length });
               }
             }
-          } catch (_) { /* effort override must never break the turn */ }
+          } catch (_typoErr) { /* fallback: prompt literal */ }
           try {
-            const __documentCompute = documentAnalysisQuality.upgradeComputeForDocumentAnalysis(
-              cognitiveDecision && cognitiveDecision.compute,
-              { prompt, files: processedFiles },
-            );
-            if (__documentCompute.upgraded && cognitiveDecision) {
-              cognitiveDecision.compute = __documentCompute.compute;
-              generateLog.info('reasoning.document_compute_upgraded', { mode: __documentCompute.compute.mode });
-            }
-          } catch (_) { /* document-analysis guard must never break the turn */ }
-          generateLog.info('reasoning.decision_completed', { mode: cognitiveDecision?.compute?.mode });
-
-          // Instruction-following: extract the user's EXPLICIT constraints
-          // (one paragraph, in English, include X, without Y, max N words) and
-          // inject them as a hard MUST-satisfy checklist so the model honors
-          // them — the #1 perceived-quality lever. Stored on req for the
-          // post-generation adherence check. On unless SIRAGPT_CONSTRAINT_ADHERENCE=0.
-          req._constraints = [];
-          req._constraintBlock = '';
-          try {
-            if (String(process.env.SIRAGPT_CONSTRAINT_ADHERENCE || '').trim().toLowerCase() !== '0'
-              && String(process.env.SIRAGPT_CONSTRAINT_ADHERENCE || '').trim().toLowerCase() !== 'off') {
-              const constraintAdherence = require('../services/constraint-adherence');
-              const __constraints = constraintAdherence.extractConstraints(prompt);
-              if (Array.isArray(__constraints) && __constraints.length > 0) {
-                req._constraints = __constraints;
-                req._constraintBlock = constraintAdherence.buildConstraintPromptBlock(__constraints);
-                generateLog.info('constraints.extracted', { patternCount: __constraints.length });
+            if (String(process.env.SIRAGPT_SHORT_QUERY_EXPAND_ENABLED || 'true').toLowerCase() !== 'false') {
+              const __expansion = expandShortQuery({
+                prompt: __routerPrompt,
+                recentTurns: __pr3RecentTurns,
+                lexiconTerms: [], // El lexicón ya se inyectó al system prompt en PR-3
+              });
+              if (__expansion && __expansion.source === 'expanded') {
+                __routerPrompt = __expansion.expanded;
               }
             }
-          } catch (_caErr) { /* fail-open: no constraint block */ }
+          } catch (_pr4ExpErr) { /* fallback: usar prompt literal */ }
 
-          // A regenerate request is a negative signal: the prior answer for this
-          // signature was unsatisfactory. Feed it into the learning loop.
+          semanticIntentAnalysis = buildSemanticIntentAnalysis({
+            rawUserRequest: readerOnly ? readerIntentText(__routerPrompt) : __routerPrompt,
+            files: processedFiles,
+            userId: userId || null,
+            chatId: canPersist ? chatId : null,
+          });
+          // ─── Intent Triage ──────────────────────────────────────────
+          // One pre-flight pass that may short-circuit with a single
+          // clarifying question instead of guessing. Gated by env flag
+          // and per-request header so it's easy to disable for testing.
           try {
-            if (regenerate && __routingFeedback) {
-              __routingFeedback.recordOutcome({
-                intent: cognitiveDecision.intent,
-                difficulty: cognitiveDecision.difficulty,
-                model: actualModel,
-                outcome: 'regenerated',
+            const triageEnabled = String(process.env.INTENT_TRIAGE_ENABLED || 'true').toLowerCase() !== 'false';
+            const triageHeaderOff = String(req.headers['x-sira-no-triage'] || '') === '1';
+            if (triageEnabled && !triageHeaderOff) {
+              intentTriageDecision = await triageIntent({
+                analysis: semanticIntentAnalysis,
+                prompt: planningPrompt,
+                options: { codingDelivery: codingAccess.active === true },
+                // PR-4: pasar historial reciente al ensemble para mejor
+                // calibración en zona gris. El recentTurns viene del bloque
+                // PR-3 ~líneas 1465-1483.
+                recentTurns: __pr3RecentTurns || [],
+                judge: __intentTriageJudge,
+              });
+              generateLog.info('routing.intent_triage_completed', {
+                action: intentTriageDecision.action,
+                source: intentTriageDecision.source,
+                score: intentTriageDecision.score,
               });
             }
-            if (regenerate && canPersist && chatId) {
-              try {
-                require('../services/rlcd').recordOutcome({ chatId, outcome: 'regenerated', source: 'regenerate' });
-              } catch (_) { /* RLCD is advisory */ }
+          } catch (triageErr) {
+            generateLog.warnError('routing.intent_triage_failed', triageErr);
+            intentTriageDecision = null;
+          }
+          // The request brief found no source at all («tradúcelo» with nothing
+          // attached and no history) or a format conflict («en word o pdf»):
+          // ask ONE question with options before spending a model call. Never
+          // overrides a question the triage already decided to ask.
+          try {
+            if (__requestBrief && __requestBrief.ambiguity && __requestBrief.ambiguity.ask && __requestBrief.ambiguity.question
+              && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
+              const __briefOptions = (__requestBrief.ambiguity.options || [])
+                .filter((o) => o && o.label)
+                .map((o) => ({ label: String(o.label), intentHint: 'text', contractPatch: {} }));
+              intentTriageDecision = {
+                action: 'ask',
+                question: __requestBrief.ambiguity.question,
+                reason: `request_brief:${(__requestBrief.ambiguity.reasons || []).join(',') || 'ambiguous'}`,
+                source: 'request_brief',
+                score: __requestBrief.ambiguity.score,
+                ...(__briefOptions.length >= 2 ? { options: __briefOptions, optionsSource: 'request_brief' } : {}),
+              };
+              generateLog.info('routing.request_brief_ask', { reason: intentTriageDecision.reason, options: __briefOptions.length });
             }
-          } catch (_) { /* learning must never break the turn */ }
+          } catch (_briefAskErr) { /* advisory */ }
 
-          // Phase 6: record cognitive-core decisions for observability
-          // (router action/difficulty/risk + compute mode). Invisible counters,
-          // no behavior change. Exposed at /metrics.
+          // ─── Cognitive core: reasoning orchestrator ───────────────────────
+          // One pure, deterministic decision that assesses difficulty + risk,
+          // recommends the best model for the task, and PLANS how much test-time
+          // compute + verification the turn deserves. Recommend-only by default
+          // (SIRAGPT_AUTO_ROUTING=off): it emits telemetry and stores the
+          // decision on req for later phases (verification / test-time compute)
+          // WITHOUT changing the model. Set SIRAGPT_AUTO_ROUTING=escalate|auto to
+          // let it intelligently re-route the model. Fail-open: any error leaves
+          // the turn untouched.
           try {
-            const cognitiveMetrics = require('../services/cognitive-metrics');
-            cognitiveMetrics.recordRoutingDecision(cognitiveDecision);
-            cognitiveMetrics.recordCompute({ mode: cognitiveDecision.compute && cognitiveDecision.compute.mode });
-          } catch (_) { /* metrics must never break the turn */ }
-          // RLCD: record the turn's typed decisions with their stated
-          // confidence; outcomes (thumbs, regenerate, provider failure,
-          // faithfulness) are joined later by messageId / chat.
-          try {
-            const rlcd = require('../services/rlcd');
-            req._rlcdSignature = rlcd.signatureFor({ intent: cognitiveDecision.intent, difficulty: cognitiveDecision.difficulty, model: actualModel });
-            // Fase 2a — Jev turn judge: one calibrated fan-out per turn (lane,
-            // missing context, depth, model family, satisfaction with the
-            // previous answer). Runs BEFORE this turn's decisions are recorded
-            // so the satisfaction outcome lands on the previous turn. It may
-            // add or veto a clarification and adjust compute when the user did
-            // not pick a reasoning effort. Never overrides a picked model.
-            req._rlcdJudge = null;
+            const reasoningOrchestrator = require('../services/reasoning-orchestrator');
+            const __ctxChars = Array.isArray(__conversationHistoryForUnderstanding)
+              ? __conversationHistoryForUnderstanding.reduce((sum, t) => sum + String((t && (t.content || t.text)) || '').length, 0)
+              : 0;
+            const __hasImagesForRoute = processedFiles.some((f) => f && isImageMime(f.mimeType));
+            const __hasGrounding = processedFiles.length > 0
+              || !!(operationalRagContext && operationalRagContext.active);
+            // Nivel 1: constrain intelligent routing to models that are actually
+            // reachable (provider key configured + not an aspirational catalog
+            // placeholder), so escalate/auto never re-routes to a dead model id.
+            let __reachableModelIds;
             try {
-              const __hist = Array.isArray(__conversationHistoryForUnderstanding) ? __conversationHistoryForUnderstanding : [];
-              const __prevAnswer = [...__hist].reverse().find((m) => m && m.role === 'assistant');
-              const __files = (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles)) ? processedFiles : [];
-              const __judged = await rlcd.judgeTurnWithJev({
-                chatId: canPersist ? chatId : null,
-                text: prompt,
-                history: __hist.slice(-4),
-                previousAnswer: __prevAnswer ? __prevAnswer.content : null,
-                hasImage: __files.some((file) => file && isImageMime(file.mimeType || file.type)),
-                hasDocs: __files.some((file) => file && !isImageMime(file.mimeType || file.type)),
-                fileNames: __files.map((file) => file && (file.originalName || file.name || file.filename)).filter(Boolean),
-                userPickedModel: String(model || '').trim().length > 0,
-                userSetEffort: Boolean(req.body && req.body.reasoningEffort),
-                heuristicAsk: Boolean(intentTriageDecision && intentTriageDecision.action === 'ask'),
-                signature: req._rlcdSignature || null,
-              });
-              if (__judged) {
-                req._rlcdJudge = __judged;
-                const __a = __judged.actions;
-                generateLog.info('rlcd.turn_judged', { lane: __judged.judgement.lane.choice, laneP: __judged.judgement.lane.probability, needsContext: __judged.judgement.needsContext, depth: __judged.judgement.depth && __judged.judgement.depth.label, family: __judged.judgement.modelFamily && __judged.judgement.modelFamily.choice, satisfaction: __judged.satisfactionOutcome, latencyMs: __judged.judgement.latencyMs });
-                if (__a.ask && __judged.question && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
-                  intentTriageDecision = { action: 'ask', question: __judged.question, reason: 'jev_needs_context', source: 'rlcd_jev', score: __a.calibrated.ask };
-                  generateLog.info('rlcd.jev_ask', { calibrated: __a.calibrated.ask, needsContext: __judged.judgement.needsContext });
-                } else if (__a.vetoAsk && intentTriageDecision && intentTriageDecision.action === 'ask' && intentTriageDecision.source !== 'rlcd_media' && intentTriageDecision.source !== 'request_brief') {
-                  generateLog.info('rlcd.jev_ask', { vetoed: true, previousReason: intentTriageDecision.reason, needsContext: __judged.judgement.needsContext });
-                  intentTriageDecision = { ...intentTriageDecision, action: 'execute', vetoedBy: 'rlcd_jev' };
+              const modelAvailability = require('../services/model-availability');
+              __reachableModelIds = modelAvailability.reachableModelIds(modelRouter.CATALOG);
+            } catch (_reachErr) { __reachableModelIds = undefined; }
+            // Outcome-based learning: bias routing away from models with a poor
+            // track record for this (intent, difficulty). Penalties only bite when
+            // intelligent routing is enabled; recording is always safe.
+            let __routingFeedback = null;
+            try { __routingFeedback = require('../services/routing-feedback'); } catch (_) { __routingFeedback = null; }
+            const cognitiveDecision = reasoningOrchestrator.decide({
+              prompt: planningPrompt,
+              reachableModelIds: __reachableModelIds,
+              penaltyProvider: __routingFeedback ? (sig) => __routingFeedback.getModelPenalties(sig) : undefined,
+              userModel: actualModel,
+              userProvider: actualProvider,
+              plan: (req.user && req.user.plan) || 'FREE',
+              attachments: processedFiles,
+              contextSize: __ctxChars,
+              hasGrounding: __hasGrounding,
+              semanticIntent: semanticIntentAnalysis,
+              language: (langResolution && langResolution.language) || 'es',
+            });
+            req._cognitiveDecision = cognitiveDecision;
+            // User-controlled reasoning effort (composer Bajo/Medio/Extra/Max).
+            // When the user picks an effort, FORCE the compute plan so the
+            // reasoning directive matches their choice instead of the auto plan.
+            try {
+              const __effortOverride = reasoningOrchestrator.computeForEffort(req.body && req.body.reasoningEffort);
+              if (__effortOverride && cognitiveDecision) {
+                const __defaultMediumOnTrivial = cognitiveDecision.difficulty?.bucket === 'trivial'
+                  || req._trivialTurn === true
+                  || (req._turnDecision ? req._turnDecision.trivial === true : isTrivialChatTurn(prompt));
+                if (__defaultMediumOnTrivial) {
+                  cognitiveDecision.compute = { mode: 'direct', samples: 1, reasoningEffort: 'low', reflection: false };
+                  generateLog.info('reasoning.trivial_kept_direct', { mode: 'direct' });
+                } else {
+                  cognitiveDecision.compute = __effortOverride;
+                  // The composer "Esfuerzo" also drives the provider's native
+                  // thinking knob (reasoning_effort / reasoning.effort / DeepSeek
+                  // thinking) — see litellm-gateway applyThinkingControls.
+                  const __providerLevel = reasoningOrchestrator.thinkingLevelForEffort(req.body && req.body.reasoningEffort);
+                  if (__providerLevel && req._thinkingLevel !== 'disabled') {
+                    req._thinkingLevel = __providerLevel;
+                    req._thinkingLevelExplicit = true;
+                  }
+                  generateLog.info('reasoning.user_override_applied', { mode: __effortOverride.mode, thinkingLevel: __providerLevel || null });
                 }
-                if (__a.webSearch) {
-                  req._rlcdWebSearch = __a.webSearch;
-                  generateLog.info('rlcd.web_search_judged', { need: __a.webSearch.need, source: __a.webSearch.source, freshness: __a.webSearch.freshness, tool: __a.webSearch.tool, force: __a.webSearch.force, suggest: __a.webSearch.suggest, probability: __a.webSearch.probability });
+              }
+            } catch (_) { /* effort override must never break the turn */ }
+            try {
+              const __documentCompute = documentAnalysisQuality.upgradeComputeForDocumentAnalysis(
+                cognitiveDecision && cognitiveDecision.compute,
+                { prompt, files: processedFiles },
+              );
+              if (__documentCompute.upgraded && cognitiveDecision) {
+                cognitiveDecision.compute = __documentCompute.compute;
+                generateLog.info('reasoning.document_compute_upgraded', { mode: __documentCompute.compute.mode });
+              }
+            } catch (_) { /* document-analysis guard must never break the turn */ }
+            generateLog.info('reasoning.decision_completed', { mode: cognitiveDecision?.compute?.mode });
+
+            // Instruction-following: extract the user's EXPLICIT constraints
+            // (one paragraph, in English, include X, without Y, max N words) and
+            // inject them as a hard MUST-satisfy checklist so the model honors
+            // them — the #1 perceived-quality lever. Stored on req for the
+            // post-generation adherence check. On unless SIRAGPT_CONSTRAINT_ADHERENCE=0.
+            req._constraints = [];
+            req._constraintBlock = '';
+            try {
+              if (String(process.env.SIRAGPT_CONSTRAINT_ADHERENCE || '').trim().toLowerCase() !== '0'
+                && String(process.env.SIRAGPT_CONSTRAINT_ADHERENCE || '').trim().toLowerCase() !== 'off') {
+                const constraintAdherence = require('../services/constraint-adherence');
+                const __constraints = constraintAdherence.extractConstraints(planningPrompt);
+                if (Array.isArray(__constraints) && __constraints.length > 0) {
+                  req._constraints = __constraints;
+                  req._constraintBlock = constraintAdherence.buildConstraintPromptBlock(__constraints);
+                  generateLog.info('constraints.extracted', { patternCount: __constraints.length });
                 }
-                if (__a.computeLevel && cognitiveDecision) {
-                  const __ro = require('../services/reasoning-orchestrator');
-                  const __plan = __a.computeLevel === 'minimal'
-                    ? { mode: 'direct', samples: 1, reasoningEffort: 'low', reflection: false }
-                    : __ro.computeForEffort(__a.computeLevel);
-                  if (__plan) {
-                    cognitiveDecision.compute = __plan;
-                    generateLog.info('rlcd.jev_compute', { level: __a.computeLevel, depth: __judged.judgement.depth && __judged.judgement.depth.label, confidence: __judged.judgement.depth && __judged.judgement.depth.confidence });
+              }
+            } catch (_caErr) { /* fail-open: no constraint block */ }
+
+            // A regenerate request is a negative signal: the prior answer for this
+            // signature was unsatisfactory. Feed it into the learning loop.
+            try {
+              if (regenerate && __routingFeedback) {
+                __routingFeedback.recordOutcome({
+                  intent: cognitiveDecision.intent,
+                  difficulty: cognitiveDecision.difficulty,
+                  model: actualModel,
+                  outcome: 'regenerated',
+                });
+              }
+              if (regenerate && canPersist && chatId) {
+                try {
+                  require('../services/rlcd').recordOutcome({ chatId, outcome: 'regenerated', source: 'regenerate' });
+                } catch (_) { /* RLCD is advisory */ }
+              }
+            } catch (_) { /* learning must never break the turn */ }
+
+            // Phase 6: record cognitive-core decisions for observability
+            // (router action/difficulty/risk + compute mode). Invisible counters,
+            // no behavior change. Exposed at /metrics.
+            try {
+              const cognitiveMetrics = require('../services/cognitive-metrics');
+              cognitiveMetrics.recordRoutingDecision(cognitiveDecision);
+              cognitiveMetrics.recordCompute({ mode: cognitiveDecision.compute && cognitiveDecision.compute.mode });
+            } catch (_) { /* metrics must never break the turn */ }
+            // RLCD: record the turn's typed decisions with their stated
+            // confidence; outcomes (thumbs, regenerate, provider failure,
+            // faithfulness) are joined later by messageId / chat.
+            try {
+              const rlcd = require('../services/rlcd');
+              req._rlcdSignature = rlcd.signatureFor({ intent: cognitiveDecision.intent, difficulty: cognitiveDecision.difficulty, model: actualModel });
+              // Fase 2a — Jev turn judge: one calibrated fan-out per turn (lane,
+              // missing context, depth, model family, satisfaction with the
+              // previous answer). Runs BEFORE this turn's decisions are recorded
+              // so the satisfaction outcome lands on the previous turn. It may
+              // add or veto a clarification and adjust compute when the user did
+              // not pick a reasoning effort. Never overrides a picked model.
+              req._rlcdJudge = null;
+              try {
+                const __hist = Array.isArray(__conversationHistoryForUnderstanding) ? __conversationHistoryForUnderstanding : [];
+                const __prevAnswer = [...__hist].reverse().find((m) => m && m.role === 'assistant');
+                const __files = (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles)) ? processedFiles : [];
+                const __judged = await rlcd.judgeTurnWithJev({
+                  chatId: canPersist ? chatId : null,
+                  text: planningPrompt,
+                  history: __hist.slice(-4),
+                  previousAnswer: __prevAnswer ? __prevAnswer.content : null,
+                  hasImage: __files.some((file) => file && isImageMime(file.mimeType || file.type)),
+                  hasDocs: __files.some((file) => file && !isImageMime(file.mimeType || file.type)),
+                  fileNames: __files.map((file) => file && (file.originalName || file.name || file.filename)).filter(Boolean),
+                  userPickedModel: String(model || '').trim().length > 0,
+                  userSetEffort: Boolean(req.body && req.body.reasoningEffort),
+                  heuristicAsk: Boolean(intentTriageDecision && intentTriageDecision.action === 'ask'),
+                  signature: req._rlcdSignature || null,
+                });
+                if (__judged) {
+                  req._rlcdJudge = __judged;
+                  const __a = __judged.actions;
+                  generateLog.info('rlcd.turn_judged', { lane: __judged.judgement.lane.choice, laneP: __judged.judgement.lane.probability, needsContext: __judged.judgement.needsContext, depth: __judged.judgement.depth && __judged.judgement.depth.label, family: __judged.judgement.modelFamily && __judged.judgement.modelFamily.choice, satisfaction: __judged.satisfactionOutcome, latencyMs: __judged.judgement.latencyMs });
+                  if (__a.ask && __judged.question && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
+                    intentTriageDecision = { action: 'ask', question: __judged.question, reason: 'jev_needs_context', source: 'rlcd_jev', score: __a.calibrated.ask };
+                    generateLog.info('rlcd.jev_ask', { calibrated: __a.calibrated.ask, needsContext: __judged.judgement.needsContext });
+                  } else if (__a.vetoAsk && intentTriageDecision && intentTriageDecision.action === 'ask' && intentTriageDecision.source !== 'rlcd_media' && intentTriageDecision.source !== 'request_brief') {
+                    generateLog.info('rlcd.jev_ask', { vetoed: true, previousReason: intentTriageDecision.reason, needsContext: __judged.judgement.needsContext });
+                    intentTriageDecision = { ...intentTriageDecision, action: 'execute', vetoedBy: 'rlcd_jev' };
+                  }
+                  if (__a.webSearch) {
+                    req._rlcdWebSearch = __a.webSearch;
+                    generateLog.info('rlcd.web_search_judged', { need: __a.webSearch.need, source: __a.webSearch.source, freshness: __a.webSearch.freshness, tool: __a.webSearch.tool, force: __a.webSearch.force, suggest: __a.webSearch.suggest, probability: __a.webSearch.probability });
+                  }
+                  if (__a.computeLevel && cognitiveDecision) {
+                    const __ro = require('../services/reasoning-orchestrator');
+                    const __plan = __a.computeLevel === 'minimal'
+                      ? { mode: 'direct', samples: 1, reasoningEffort: 'low', reflection: false }
+                      : __ro.computeForEffort(__a.computeLevel);
+                    if (__plan) {
+                      cognitiveDecision.compute = __plan;
+                      generateLog.info('rlcd.jev_compute', { level: __a.computeLevel, depth: __judged.judgement.depth && __judged.judgement.depth.label, confidence: __judged.judgement.depth && __judged.judgement.depth.confidence });
+                    }
                   }
                 }
-              }
-            } catch (_) { /* judge is advisory */ }
-            req._rlcdDecisionIds = rlcd.recordTurnDecisions({
-              chatId: canPersist ? chatId : null,
-              triage: intentTriageDecision,
-              cognitive: cognitiveDecision,
-              model: actualModel,
-            });
-            if (req._rlcdJudge && req._rlcdJudge.decisionIds.length) {
-              req._rlcdDecisionIds.push(...req._rlcdJudge.decisionIds);
-              if (canPersist && chatId) rlcd.ledger.appendTurn(chatId, req._rlcdJudge.decisionIds);
-            }
-            if (req._rlcdDecisionIds.length) {
-              generateLog.info('rlcd.decisions_recorded', { count: req._rlcdDecisionIds.length });
-            }
-            // RLCD media intent: typed decision with a calibrated probability.
-            // force → agentic loop with media tools; ask → clarify first.
-            req._rlcdMedia = rlcd.decideMediaIntent({
-              chatId: canPersist ? chatId : null,
-              text: prompt,
-              signature: req._rlcdSignature || null,
-              hasImageAttachment: (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles))
-                ? processedFiles.some((file) => file && isImageMime(file.mimeType || file.type))
-                : false,
-            });
-            if (req._rlcdMedia.decisionId) req._rlcdDecisionIds.push(req._rlcdMedia.decisionId);
-            // TypeSafe Jev (when configured) re-decides the uncertain band with a
-            // model trained for calibrated probabilities. Fail-open, ≤1.5 s.
-            try {
-              const __refined = await rlcd.refineMediaIntentWithJev(req._rlcdMedia, {
+              } catch (_) { /* judge is advisory */ }
+              req._rlcdDecisionIds = rlcd.recordTurnDecisions({
                 chatId: canPersist ? chatId : null,
-                text: prompt,
+                triage: intentTriageDecision,
+                cognitive: cognitiveDecision,
+                model: actualModel,
+              });
+              if (req._rlcdJudge && req._rlcdJudge.decisionIds.length) {
+                req._rlcdDecisionIds.push(...req._rlcdJudge.decisionIds);
+                if (canPersist && chatId) rlcd.ledger.appendTurn(chatId, req._rlcdJudge.decisionIds);
+              }
+              if (req._rlcdDecisionIds.length) {
+                generateLog.info('rlcd.decisions_recorded', { count: req._rlcdDecisionIds.length });
+              }
+              // RLCD media intent: typed decision with a calibrated probability.
+              // force → agentic loop with media tools; ask → clarify first.
+              req._rlcdMedia = rlcd.decideMediaIntent({
+                chatId: canPersist ? chatId : null,
+                text: planningPrompt,
+                signature: req._rlcdSignature || null,
                 hasImageAttachment: (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles))
                   ? processedFiles.some((file) => file && isImageMime(file.mimeType || file.type))
                   : false,
-                signature: req._rlcdSignature || null,
               });
-              if (__refined && __refined !== req._rlcdMedia) {
-                req._rlcdMedia = __refined;
-                if (__refined.decisionId) req._rlcdDecisionIds.push(__refined.decisionId);
-                generateLog.info('rlcd.media_refined_by_jev', { action: __refined.action, kind: __refined.kind, raw: __refined.raw, calibrated: __refined.calibrated, jevTool: __refined.jev && __refined.jev.tool, latencyMs: __refined.jev && __refined.jev.latencyMs });
-              }
-            } catch (_) { /* advisory */ }
-            // An attached document plus an edit instruction («Cambia 2024 por
-            // 2025 en la portada.») is an edit of that file: the media
-            // question must not pre-empt the document editor.
-            let __documentEditTurn = false;
-            try {
-              __documentEditTurn = (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles))
-                && processedFiles.some((file) => file && !isImageMime(file.mimeType || file.type))
-                && require('../services/agents/agentic-trigger').isDocumentEditRequest(prompt);
-            } catch (_) { __documentEditTurn = false; }
-            if (__documentEditTurn && req._rlcdMedia.ask) {
-              generateLog.info('rlcd.media_ask_skipped', { reason: 'document_edit_turn' });
-            }
-            if (!__documentEditTurn && req._rlcdMedia.ask && req._rlcdMedia.question && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
-              intentTriageDecision = { action: 'ask', question: req._rlcdMedia.question, reason: 'rlcd_media_uncertain', source: 'rlcd_media', score: 1 - (req._rlcdMedia.calibrated || 0) };
-            }
-            if (req._rlcdMedia.kind) {
-              generateLog.info('rlcd.media_decided', { action: req._rlcdMedia.action, calibrated: req._rlcdMedia.calibrated, repaired: Boolean(req._rlcdMedia.repaired) });
-            }
-          } catch (_) { /* RLCD is advisory */ }
-
-          // Phase 3: test-time compute. Turn the orchestrator's compute plan
-          // into a reasoning directive injected into the system prompt (extended
-          // thinking / self-consistency / best-of-N). ADAPTIVE: the directive is
-          // only emitted on moderate/complex turns (buildReasoningDirective
-          // returns '' for easy/direct ones), so simple turns stay fast and
-          // cheap. On by default; disable with SIRAGPT_TEST_TIME_COMPUTE=0|off.
-          // Fail-open.
-          req._reasoningKernelBlock = '';
-          req._miniShortChitchat = isSiraMiniAlias(actualModel) && (
-            (intentTriageDecision && intentTriageDecision.reason === 'short_chitchat')
-            || isShortChitchatPrompt(prompt)
-          );
-          req._trivialTurn = req._turnDecision
-            ? req._turnDecision.trivial === true
-            : (req._trivialTurn === true || isTrivialChatTurn(prompt));
-          if (req._trivialTurn && !verifiedCodingWorkspace) {
-            req.body.disableAgentic = true;
-            req._thinkingLevel = 'disabled';
-          }
-          try {
-            const __ttcFlag = String(process.env.SIRAGPT_TEST_TIME_COMPUTE || '').trim().toLowerCase();
-            if (req._trivialTurn || req._miniShortChitchat) {
-              req._reasoningKernelBlock = '';
-              generateLog.info('reasoning.test_time_compute_skipped', { mode: 'direct' });
-            } else if (__ttcFlag !== '0' && __ttcFlag !== 'off' && __ttcFlag !== 'false') {
-              const testTimeCompute = require('../services/test-time-compute');
-              req._reasoningKernelBlock = testTimeCompute.buildReasoningDirective(cognitiveDecision, {
-                language: (langResolution && langResolution.language) || 'es',
-              });
-              if (req._reasoningKernelBlock) {
-                generateLog.info('reasoning.test_time_compute_applied', {
-                  mode: cognitiveDecision.compute.mode,
-                  systemPromptChars: req._reasoningKernelBlock.length,
-                });
-              }
-            }
-          } catch (_ttcErr) { /* fail-open: no directive */ }
-
-          // Jev tier steering: apply the RLCD turn judge's model_family
-          // verdict (already computed above, no extra network call) to the
-          // Sira flash↔pro tier routing — reasoning/coding escalates a flash
-          // turn to the pro tier, fast_cheap vetoes a heuristic pro
-          // escalation. Only acts when actions.modelFamily.steer is true
-          // (SIRAGPT_RLCD_JEV_MODEL_STEERING on, confidence over threshold,
-          // no user-picked model); otherwise it logs the verdict as advisory.
-          // Application still goes through the same guards below (picker
-          // wins, plan gate, provider inference). Fail-open.
-          try {
-            if (req._rlcdJudge && cognitiveDecision && cognitiveDecision.routing) {
-              const jevRouter = require('../services/ai/jev-router');
-              const __jevRefined = jevRouter.refineRoutingWithJevJudgement(
-                cognitiveDecision.routing,
-                req._rlcdJudge,
-                {
-                  currentModel: actualModel,
-                  hasImages: __hasImagesForRoute,
-                  reachableModelIds: __reachableModelIds,
-                },
-              );
-              if (__jevRefined && __jevRefined.routing) cognitiveDecision.routing = __jevRefined.routing;
-              if (__jevRefined && __jevRefined.steering && __jevRefined.steering.family) {
-                generateLog.info('routing.jev_tier_steering', {
-                  family: __jevRefined.steering.family,
-                  applied: __jevRefined.steering.applied === true,
-                  reasonCode: __jevRefined.steering.reason || null,
-                  steer: __jevRefined.steering.steer === true,
-                  probability: __jevRefined.steering.probability,
-                });
-              }
-            }
-          } catch (jevErr) {
-            generateLog.warnError('routing.jev_tier_steering_failed', jevErr);
-          }
-
-          // Apply intelligent re-routing only when the orchestrator says so AND
-          // it's safe: no images (the vision path owns its own model choice),
-          // a real provider can be inferred, and the target is plan-eligible.
-          // The user's picker always wins — never auto-redirect a chosen model.
-          const honorUserModel = String(model || '').trim().length > 0;
-          const __route = cognitiveDecision.routing;
-          if (
-            __route
-            && __route.shouldApply
-            && __route.selectedModel
-            && __route.selectedModel !== actualModel
-            && !__hasImagesForRoute
-            && !honorUserModel
-          ) {
-            const __targetModel = __route.selectedModel;
-            const __targetCatalog = modelRouter.getModel(__targetModel);
-            const __planOk = !__targetCatalog
-              || modelRouter.isPlanEligible(__targetCatalog.plans, (req.user && req.user.plan) || 'FREE');
-            const __targetProvider = inferProviderFromModelId(__targetModel) || __route.selectedProvider;
-            // Only onto a provider whose connection is ready (key + base
-            // URL): re-routing to an unconfigured one turned a working turn
-            // into «proveedor no disponible». A user's own connection is a
-            // pick in all but name — never re-routed.
-            const __targetRuntimeProvider = __targetProvider
-              ? resolveGenerateProvider(__targetProvider, __targetModel)
-              : null;
-            // 'Custom' needs the user's own connection, which a re-route
-            // never has (providerConnectionReady('Custom') is always true).
-            const __targetReady = Boolean(__targetRuntimeProvider)
-              && !customConnection
-              && !isCustomProvider(__targetRuntimeProvider)
-              && providerConnectionReady(__targetRuntimeProvider);
-            // The new model must stream through ITS provider's client: build
-            // it first and switch model + provider + client together only
-            // when it exists, so a failed build never pairs the new model id
-            // with the previous provider's client.
-            let __targetResolution = null;
-            if (__planOk && __targetReady) {
+              if (req._rlcdMedia.decisionId) req._rlcdDecisionIds.push(req._rlcdMedia.decisionId);
+              // TypeSafe Jev (when configured) re-decides the uncertain band with a
+              // model trained for calibrated probabilities. Fail-open, ≤1.5 s.
               try {
-                __targetResolution = createProviderClientForRequest(__targetRuntimeProvider, req, { model: __targetModel });
-              } catch (_clientErr) {
-                // Keep the current model, provider and client (logged below
-                // as routing.reroute_skipped).
-                __targetResolution = null;
+                const __refined = await rlcd.refineMediaIntentWithJev(req._rlcdMedia, {
+                  chatId: canPersist ? chatId : null,
+                  text: planningPrompt,
+                  hasImageAttachment: (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles))
+                    ? processedFiles.some((file) => file && isImageMime(file.mimeType || file.type))
+                    : false,
+                  signature: req._rlcdSignature || null,
+                });
+                if (__refined && __refined !== req._rlcdMedia) {
+                  req._rlcdMedia = __refined;
+                  if (__refined.decisionId) req._rlcdDecisionIds.push(__refined.decisionId);
+                  generateLog.info('rlcd.media_refined_by_jev', { action: __refined.action, kind: __refined.kind, raw: __refined.raw, calibrated: __refined.calibrated, jevTool: __refined.jev && __refined.jev.tool, latencyMs: __refined.jev && __refined.jev.latencyMs });
+                }
+              } catch (_) { /* advisory */ }
+              // An attached document plus an edit instruction («Cambia 2024 por
+              // 2025 en la portada.») is an edit of that file: the media
+              // question must not pre-empt the document editor.
+              let __documentEditTurn = false;
+              try {
+                __documentEditTurn = (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles))
+                  && processedFiles.some((file) => file && !isImageMime(file.mimeType || file.type))
+                  && require('../services/agents/agentic-trigger').isDocumentEditRequest(prompt);
+              } catch (_) { __documentEditTurn = false; }
+              if (__documentEditTurn && req._rlcdMedia.ask) {
+                generateLog.info('rlcd.media_ask_skipped', { reason: 'document_edit_turn' });
+              }
+              if (!__documentEditTurn && req._rlcdMedia.ask && req._rlcdMedia.question && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
+                intentTriageDecision = { action: 'ask', question: req._rlcdMedia.question, reason: 'rlcd_media_uncertain', source: 'rlcd_media', score: 1 - (req._rlcdMedia.calibrated || 0) };
+              }
+              if (req._rlcdMedia.kind) {
+                generateLog.info('rlcd.media_decided', { action: req._rlcdMedia.action, calibrated: req._rlcdMedia.calibrated, repaired: Boolean(req._rlcdMedia.repaired) });
+              }
+            } catch (_) { /* RLCD is advisory */ }
+
+            // Phase 3: test-time compute. Turn the orchestrator's compute plan
+            // into a reasoning directive injected into the system prompt (extended
+            // thinking / self-consistency / best-of-N). ADAPTIVE: the directive is
+            // only emitted on moderate/complex turns (buildReasoningDirective
+            // returns '' for easy/direct ones), so simple turns stay fast and
+            // cheap. On by default; disable with SIRAGPT_TEST_TIME_COMPUTE=0|off.
+            // Fail-open.
+            req._reasoningKernelBlock = '';
+            req._miniShortChitchat = isSiraMiniAlias(actualModel) && (
+              (intentTriageDecision && intentTriageDecision.reason === 'short_chitchat')
+              || isShortChitchatPrompt(prompt)
+            );
+            req._trivialTurn = req._turnDecision
+              ? req._turnDecision.trivial === true
+              : (req._trivialTurn === true || isTrivialChatTurn(prompt));
+            if (req._trivialTurn && !verifiedCodingWorkspace) {
+              req.body.disableAgentic = true;
+              req._thinkingLevel = 'disabled';
+            }
+            try {
+              const __ttcFlag = String(process.env.SIRAGPT_TEST_TIME_COMPUTE || '').trim().toLowerCase();
+              if (req._trivialTurn || req._miniShortChitchat) {
+                req._reasoningKernelBlock = '';
+                generateLog.info('reasoning.test_time_compute_skipped', { mode: 'direct' });
+              } else if (__ttcFlag !== '0' && __ttcFlag !== 'off' && __ttcFlag !== 'false') {
+                const testTimeCompute = require('../services/test-time-compute');
+                req._reasoningKernelBlock = testTimeCompute.buildReasoningDirective(cognitiveDecision, {
+                  language: (langResolution && langResolution.language) || 'es',
+                });
+                if (req._reasoningKernelBlock) {
+                  generateLog.info('reasoning.test_time_compute_applied', {
+                    mode: cognitiveDecision.compute.mode,
+                    systemPromptChars: req._reasoningKernelBlock.length,
+                  });
+                }
+              }
+            } catch (_ttcErr) { /* fail-open: no directive */ }
+
+            // Jev tier steering: apply the RLCD turn judge's model_family
+            // verdict (already computed above, no extra network call) to the
+            // Sira flash↔pro tier routing — reasoning/coding escalates a flash
+            // turn to the pro tier, fast_cheap vetoes a heuristic pro
+            // escalation. Only acts when actions.modelFamily.steer is true
+            // (SIRAGPT_RLCD_JEV_MODEL_STEERING on, confidence over threshold,
+            // no user-picked model); otherwise it logs the verdict as advisory.
+            // Application still goes through the same guards below (picker
+            // wins, plan gate, provider inference). Fail-open.
+            try {
+              if (req._rlcdJudge && cognitiveDecision && cognitiveDecision.routing) {
+                const jevRouter = require('../services/ai/jev-router');
+                const __jevRefined = jevRouter.refineRoutingWithJevJudgement(
+                  cognitiveDecision.routing,
+                  req._rlcdJudge,
+                  {
+                    currentModel: actualModel,
+                    hasImages: __hasImagesForRoute,
+                    reachableModelIds: __reachableModelIds,
+                  },
+                );
+                if (__jevRefined && __jevRefined.routing) cognitiveDecision.routing = __jevRefined.routing;
+                if (__jevRefined && __jevRefined.steering && __jevRefined.steering.family) {
+                  generateLog.info('routing.jev_tier_steering', {
+                    family: __jevRefined.steering.family,
+                    applied: __jevRefined.steering.applied === true,
+                    reasonCode: __jevRefined.steering.reason || null,
+                    steer: __jevRefined.steering.steer === true,
+                    probability: __jevRefined.steering.probability,
+                  });
+                }
+              }
+            } catch (jevErr) {
+              generateLog.warnError('routing.jev_tier_steering_failed', jevErr);
+            }
+
+            // Apply intelligent re-routing only when the orchestrator says so AND
+            // it's safe: no images (the vision path owns its own model choice),
+            // a real provider can be inferred, and the target is plan-eligible.
+            // The user's picker always wins — never auto-redirect a chosen model.
+            const honorUserModel = String(model || '').trim().length > 0;
+            const __route = cognitiveDecision.routing;
+            if (
+              __route
+              && __route.shouldApply
+              && __route.selectedModel
+              && __route.selectedModel !== actualModel
+              && !__hasImagesForRoute
+              && !honorUserModel
+            ) {
+              const __targetModel = __route.selectedModel;
+              const __targetCatalog = modelRouter.getModel(__targetModel);
+              const __planOk = !__targetCatalog
+                || modelRouter.isPlanEligible(__targetCatalog.plans, (req.user && req.user.plan) || 'FREE');
+              const __targetProvider = inferProviderFromModelId(__targetModel) || __route.selectedProvider;
+              // Only onto a provider whose connection is ready (key + base
+              // URL): re-routing to an unconfigured one turned a working turn
+              // into «proveedor no disponible». A user's own connection is a
+              // pick in all but name — never re-routed.
+              const __targetRuntimeProvider = __targetProvider
+                ? resolveGenerateProvider(__targetProvider, __targetModel)
+                : null;
+              // 'Custom' needs the user's own connection, which a re-route
+              // never has (providerConnectionReady('Custom') is always true).
+              const __targetReady = Boolean(__targetRuntimeProvider)
+                && !customConnection
+                && !isCustomProvider(__targetRuntimeProvider)
+                && providerConnectionReady(__targetRuntimeProvider);
+              // The new model must stream through ITS provider's client: build
+              // it first and switch model + provider + client together only
+              // when it exists, so a failed build never pairs the new model id
+              // with the previous provider's client.
+              let __targetResolution = null;
+              if (__planOk && __targetReady) {
+                try {
+                  __targetResolution = createProviderClientForRequest(__targetRuntimeProvider, req, { model: __targetModel });
+                } catch (_clientErr) {
+                  // Keep the current model, provider and client (logged below
+                  // as routing.reroute_skipped).
+                  __targetResolution = null;
+                }
+              }
+              if (__targetResolution && __targetResolution.client) {
+                generateLog.info('routing.rerouted', {
+                  action: __route.action,
+                  reasonCode: __route.action === 'escalate' ? 'escalate' : 'auto_select',
+                  success: true,
+                });
+                actualModel = __targetModel;
+                actualProvider = __targetRuntimeProvider;
+                _providerResolution = __targetResolution;
+                openai = __targetResolution.client;
+              } else {
+                generateLog.info('routing.reroute_skipped', {
+                  reasonCode: 'not_applied',
+                  success: false,
+                });
               }
             }
-            if (__targetResolution && __targetResolution.client) {
-              generateLog.info('routing.rerouted', {
-                action: __route.action,
-                reasonCode: __route.action === 'escalate' ? 'escalate' : 'auto_select',
-                success: true,
-              });
-              actualModel = __targetModel;
-              actualProvider = __targetRuntimeProvider;
-              _providerResolution = __targetResolution;
-              openai = __targetResolution.client;
-            } else {
-              generateLog.info('routing.reroute_skipped', {
-                reasonCode: 'not_applied',
-                success: false,
-              });
-            }
+          } catch (orchErr) {
+            generateLog.warnError('reasoning.orchestrator_failed', orchErr);
           }
-        } catch (orchErr) {
-          generateLog.warnError('reasoning.orchestrator_failed', orchErr);
-        }
 
-        ciraRuntimeBundle = await ciraEngine.runUserMessage({
-          text: prompt,
-          attachments: processedFiles.map(toCiraAttachment).filter(Boolean),
-          history: __conversationHistoryForUnderstanding,
-          userProfile: userProfile || {},
-          userPlan: req.user?.plan || 'FREE',
-          conversationId: canPersist ? chatId : null,
-          userId: userId || null,
-          modelChoice: { model: { provider: actualProvider, id: actualModel } },
-          dryRun: true,
-          requestId: req.requestId || req.id || null,
-        });
-        ciraRuntimeBlock = buildCiraRuntimePromptBlock(ciraRuntimeBundle);
-        integrationRuntimeProfile = buildIntegrationRuntimeProfile({
-          contract: universalTaskContract,
-          semanticIntentAnalysis,
-          ciraRuntimeBundle,
-          attachments: processedFiles,
-          fileIds: processedFiles.map(f => f.id || f.fileId || f.openaiFileId || f.name || 'attachment'),
-        });
-        const aiProductOsProfile = semanticIntentAnalysis ? {
-          structuredIntent: {
-            intent_primary: semanticIntentAnalysis.structured_intent.intent_primary,
-            intent_secondary: semanticIntentAnalysis.structured_intent.intent_secondary,
-            final_output: semanticIntentAnalysis.structured_intent.final_output,
-            confidence: semanticIntentAnalysis.structured_intent.confidence,
-            skill_ids: semanticIntentAnalysis.structured_intent.skill_ids,
-            required_agents: semanticIntentAnalysis.structured_intent.required_agents,
-            required_tools: semanticIntentAnalysis.structured_intent.required_tools,
-          },
-          modelRouter: {
-            selected_model: semanticIntentAnalysis.model_routing.selection?.model?.id || null,
-            provider: semanticIntentAnalysis.model_routing.selection?.model?.provider || null,
-            score: semanticIntentAnalysis.model_routing.selection?.score || 0,
-            request: semanticIntentAnalysis.model_routing.request,
-          },
-          skillPlan: {
-            primary_skill_id: semanticIntentAnalysis.skill_plan.primary_skill_id,
-            selected_skills: semanticIntentAnalysis.skill_plan.selected_skills.map(skill => skill.id),
-            output_formats: semanticIntentAnalysis.skill_plan.output_formats,
-            quality_rules: semanticIntentAnalysis.skill_plan.quality_rules,
-            release_policy: semanticIntentAnalysis.skill_plan.release_policy,
-          },
-          graphRuntime: {
-            graph_id: semanticIntentAnalysis.product_os_plan.graph_id,
-            node_count: semanticIntentAnalysis.product_os_plan.nodes.length,
-            validation_ok: semanticIntentAnalysis.product_os_plan_validation.ok,
-            release_gate: semanticIntentAnalysis.product_os_plan.release_gate,
-          },
-        } : null;
-        enterpriseRuntimeProfile = {
-          ...buildEnterpriseRuntimeProfile(universalTaskContract, enterpriseExecutionGraph),
-          agenticOperatingCore: agenticOperatingCore.summary,
-          toolRuntime: enterpriseToolRuntimePlan.summary,
-          qaPreflight: enterpriseQaBoardReview.summary,
-          aiProductOs: aiProductOsProfile,
-          ciraRuntime: ciraRuntimeBundle ? {
-            request_id: ciraRuntimeBundle.envelope?.request_id,
-            stage: ciraRuntimeBundle.stage,
-            primary_intent: ciraRuntimeBundle.envelope?.intent_analysis?.primary_intent?.id,
-            workflow_nodes: ciraRuntimeBundle.envelope?.workflow_graph?.nodes?.length || 0,
-            release_decision: ciraRuntimeBundle.final_response_frame?.release_decision || null,
-            ready_to_deliver: ciraRuntimeBundle.validation_frame?.ready_to_deliver || false,
-          } : null,
-          integrationRuntime: integrationRuntimeProfile?.promptProfile || null,
-        };
-        enterpriseExecutionBlock = `\n\n${buildEnterpriseExecutionPrompt(enterpriseExecutionGraph)}\n\n${buildAgenticOperatingPrompt(agenticOperatingCore)}\n\nEnterprise runtime profile (policy summary, do not reveal to user):\n${JSON.stringify(enterpriseRuntimeProfile, null, 2)}${ciraRuntimeBlock}`;
-      } catch (contractErr) {
-        generateLog.warnError('tasks.enterprise_contract_unavailable', contractErr);
-      }
-      {
+          ciraRuntimeBundle = await ciraEngine.runUserMessage({
+            text: prompt,
+            attachments: processedFiles.map(toCiraAttachment).filter(Boolean),
+            history: __conversationHistoryForUnderstanding,
+            userProfile: userProfile || {},
+            userPlan: req.user?.plan || 'FREE',
+            conversationId: canPersist ? chatId : null,
+            userId: userId || null,
+            modelChoice: { model: { provider: actualProvider, id: actualModel } },
+            dryRun: true,
+            requestId: req.requestId || req.id || null,
+          });
+          ciraRuntimeBlock = buildCiraRuntimePromptBlock(ciraRuntimeBundle);
+          integrationRuntimeProfile = buildIntegrationRuntimeProfile({
+            contract: universalTaskContract,
+            semanticIntentAnalysis,
+            ciraRuntimeBundle,
+            attachments: processedFiles,
+            fileIds: processedFiles.map(f => f.id || f.fileId || f.openaiFileId || f.name || 'attachment'),
+          });
+          const aiProductOsProfile = semanticIntentAnalysis ? {
+            structuredIntent: {
+              intent_primary: semanticIntentAnalysis.structured_intent.intent_primary,
+              intent_secondary: semanticIntentAnalysis.structured_intent.intent_secondary,
+              final_output: semanticIntentAnalysis.structured_intent.final_output,
+              confidence: semanticIntentAnalysis.structured_intent.confidence,
+              skill_ids: semanticIntentAnalysis.structured_intent.skill_ids,
+              required_agents: semanticIntentAnalysis.structured_intent.required_agents,
+              required_tools: semanticIntentAnalysis.structured_intent.required_tools,
+            },
+            modelRouter: {
+              selected_model: semanticIntentAnalysis.model_routing.selection?.model?.id || null,
+              provider: semanticIntentAnalysis.model_routing.selection?.model?.provider || null,
+              score: semanticIntentAnalysis.model_routing.selection?.score || 0,
+              request: semanticIntentAnalysis.model_routing.request,
+            },
+            skillPlan: {
+              primary_skill_id: semanticIntentAnalysis.skill_plan.primary_skill_id,
+              selected_skills: semanticIntentAnalysis.skill_plan.selected_skills.map(skill => skill.id),
+              output_formats: semanticIntentAnalysis.skill_plan.output_formats,
+              quality_rules: semanticIntentAnalysis.skill_plan.quality_rules,
+              release_policy: semanticIntentAnalysis.skill_plan.release_policy,
+            },
+            graphRuntime: {
+              graph_id: semanticIntentAnalysis.product_os_plan.graph_id,
+              node_count: semanticIntentAnalysis.product_os_plan.nodes.length,
+              validation_ok: semanticIntentAnalysis.product_os_plan_validation.ok,
+              release_gate: semanticIntentAnalysis.product_os_plan.release_gate,
+            },
+          } : null;
+          enterpriseRuntimeProfile = {
+            ...buildEnterpriseRuntimeProfile(universalTaskContract, enterpriseExecutionGraph),
+            agenticOperatingCore: agenticOperatingCore.summary,
+            toolRuntime: enterpriseToolRuntimePlan.summary,
+            qaPreflight: enterpriseQaBoardReview.summary,
+            aiProductOs: aiProductOsProfile,
+            ciraRuntime: ciraRuntimeBundle ? {
+              request_id: ciraRuntimeBundle.envelope?.request_id,
+              stage: ciraRuntimeBundle.stage,
+              primary_intent: ciraRuntimeBundle.envelope?.intent_analysis?.primary_intent?.id,
+              workflow_nodes: ciraRuntimeBundle.envelope?.workflow_graph?.nodes?.length || 0,
+              release_decision: ciraRuntimeBundle.final_response_frame?.release_decision || null,
+              ready_to_deliver: ciraRuntimeBundle.validation_frame?.ready_to_deliver || false,
+            } : null,
+            integrationRuntime: integrationRuntimeProfile?.promptProfile || null,
+          };
+          enterpriseExecutionBlock = `\n\n${buildEnterpriseExecutionPrompt(enterpriseExecutionGraph)}\n\n${buildAgenticOperatingPrompt(agenticOperatingCore)}\n\nEnterprise runtime profile (policy summary, do not reveal to user):\n${JSON.stringify(enterpriseRuntimeProfile, null, 2)}${ciraRuntimeBlock}`;
+        } catch (contractErr) {
+          generateLog.warnError('tasks.enterprise_contract_unavailable', contractErr);
+        }
         // What the plan decided, in facts: difficulty, the effort the user
         // chose (only when chosen) and the model that will answer.
         const __planParts = [];
@@ -5588,6 +6039,7 @@ router.post(
       if (userId && !__publicWebReadonly) {
         try {
           const coworkPrompt = coworkEngine.buildCoworkSystemPrompt(userId, {
+            plan: req.user?.plan,
             chatId: canPersist ? chatId : null,
             model: actualModel,
           });
@@ -5646,22 +6098,31 @@ router.post(
       // is a security boundary: untrusted page text never gains shell/files/
       // connectors merely because the user pasted a URL.
       const _explicitWebGrounding = __publicWebReadonly;
+      const browserPolicy = require('../services/computer/browser-policy');
       const _webSearchAllowed =
-        req.body.disableWebSearch !== true
-        && (_explicitWebGrounding || req.body.disableAgentic !== true)
+        !pageFind && req.body.disableWebSearch !== true
+        && !browserPolicy.webBlocked(customGpt?.capabilities)
+        // Preserve an explicit reader request. A command for the current
+        // browser tab is not a public search query.
+        && (explicitWebRead || !browserPolicy.interactiveBrowserRequest(prompt))
+        && (_explicitWebGrounding || explicitWebRead || req.body.disableAgentic !== true)
         // A turn that ends in a clarifying question never searches the web.
         && !(intentTriageDecision && intentTriageDecision.action === 'ask' && intentTriageDecision.question);
       if (typeof prompt === 'string' && prompt.length > 0) {
         const _webGroundingPrompt = _explicitWebGrounding
           ? __publicWebQuery
-          : prompt;
+          : readerOnly ? requestedReaderPrompt : prompt;
         // Run web search + orchestration memory in parallel — both are
         // independent reads on the same prompt/userId.
-        const _memoryAdapter = userId && !__publicWebReadonly ? getMemoryAdapter() : null;
+        const _memoryAdapter = userId && !__publicWebReadonly && !signal.aborted && __memoryLease?.current() ? getMemoryAdapter() : null;
         const _wsStart = Date.now();
         const _webSearchOptions = {
           mode: webSearchMode === 'dedicated' ? 'dedicated' : 'auto',
-          directUrlGrounding: _explicitWebGrounding,
+          directUrlGrounding: _explicitWebGrounding || readerOnly,
+          readerOnly,
+          signal,
+          userId,
+          chatId: canPersist ? chatId : null,
         };
         // Announce the step only when a search really runs: «Buscando en la
         // web» on a «¿qué hay en esta imagen?» turn was a label, not a search.
@@ -5670,11 +6131,15 @@ router.post(
         // reduced to their origin), capped at 60 chars.
         let __webHandle = null;
         let __webFailed = false;
-        if (_willSearchWeb) __webHandle = turnProgress.begin('web', turnProgressLib.webLabel(sanitizeWebSearchQuery(_webGroundingPrompt)), { tool: 'web_search', kind: 'web' });
+        let readerCoverage = null;
+        if (_willSearchWeb) __webHandle = turnProgress.begin('web',
+          readerOnly ? 'Leyendo las fuentes seleccionadas' : turnProgressLib.webLabel(sanitizeWebSearchQuery(_webGroundingPrompt)),
+          { tool: 'web_search', kind: 'web' });
         const [_webCtx, _orchMem] = await Promise.all([
           _willSearchWeb
             ? enrichWithWebSearch(_webGroundingPrompt, {
               ..._webSearchOptions,
+              onReaderCoverage: (value) => { if (readerOnly) readerCoverage = value; },
               // Provider errors degrade to null inside: the outcome tells a
               // failed search from one that found nothing.
               onOutcome: (outcome) => { if (outcome === 'failed') __webFailed = true; },
@@ -5682,35 +6147,52 @@ router.post(
                 .catch((e) => { __webFailed = true; generateLog.warnError('web_search.unavailable', e); return null; })
             : Promise.resolve(null),
           _memoryAdapter
-            ? _memoryAdapter.buildMemoryPrompt(userId, prompt).catch((e) => { generateLog.warnError('memory.orchestration_unavailable', e); return null; })
+            ? _memoryAdapter.buildMemoryPrompt(userId, prompt, { signal }).catch((e) => { generateLog.warnError('memory.orchestration_unavailable', e); return null; })
             : Promise.resolve(null),
         ]);
         if (_webCtx?.block) webSearchBlock = _webCtx.block;
+        else if (readerOnly) webSearchBlock = 'No se pudo leer la fuente solicitada. Dilo claramente. No atribuyas datos a una página sin verificarla.';
         if (_orchMem) orchMemoryBlock = _orchMem;
-        if (Array.isArray(_webCtx?.sources) && _webCtx.sources.length > 0) {
+        if (readerCoverage || (Array.isArray(_webCtx?.sources) && _webCtx.sources.length > 0)) {
           const elapsedMs = Date.now() - _wsStart;
-          webSearchSources = _webCtx.sources;
-          if (__webHandle) {
+          webSearchSources = _webCtx?.sources || [];
+          if (__webHandle && !webSearchSources.length) {
+            __webHandle.fail('No se pudieron leer las fuentes seleccionadas', { detail: '' });
+          } else if (__webHandle) {
             __webHandle.done(webSearchSources.length === 1 ? 'Fuente encontrada' : 'Fuentes encontradas', {
               detail: turnProgressLib.sourcesNote(webSearchSources),
               meta: { sources: webSearchSources.length },
             });
           }
           webSearchMeta = {
-            provider: _webCtx.source || 'web',
-            query: _webCtx.query || _webGroundingPrompt.slice(0, 200),
+            provider: readerOnly ? 'web_fetch' : _webCtx.source || 'web',
+            query: readerOnly ? '' : _webCtx.query || _webGroundingPrompt.slice(0, 200),
             elapsedMs,
+            ...(readerCoverage ? { readerCoverage } : {}),
           };
           // Stream the searched sources to the client so the UI can render
           // the ChatGPT-style "Fuentes" chip + right-side Activity panel.
           // Best-effort: never let a socket error break generation.
           try {
-            res.write(`data: ${JSON.stringify({ type: 'web_sources', provider: webSearchMeta.provider, query: webSearchMeta.query, elapsedMs, sources: webSearchSources })}\n\n`);
+            res.write(`data: ${JSON.stringify({ type: 'web_sources', ...webSearchMeta, sources: webSearchSources })}\n\n`);
           } catch { /* socket gone */ }
         } else if (__webHandle && __webFailed) {
           __webHandle.fail('La búsqueda en la web no respondió', { detail: '' });
         } else if (__webHandle) {
           __webHandle.done('La búsqueda no aportó fuentes', { detail: '' });
+        }
+        // A settings change or deletion on a second replica cannot close
+        // this process's lease. Check once after web I/O, before active
+        // recall, its SSE frame, automatic learning and the model handoff.
+        if (_willSearchWeb && __memoryLease?.current() && !signal.aborted) {
+          const current = await chatLatencyPolicy.resolveWithinBudget(
+            Promise.all([
+              mayPersistMemory(),
+              require('../services/memory/vault').indexReceiptCurrent(userId, memoryIndexReceipt),
+            ]).then(([enabled, unchanged]) => enabled && unchanged),
+            { fallback: false, signal, label: 'memory-after-web' },
+          );
+          if (!current) __memoryLease.close();
         }
       }
 
@@ -5727,7 +6209,7 @@ router.post(
       let memoryItems = null;
       let memoryMeta = null;
       try {
-        if (userId && !__publicWebReadonly && typeof prompt === 'string' && prompt.trim()) {
+        if (userId && !__publicWebReadonly && !signal.aborted && typeof prompt === 'string' && prompt.trim() && __memoryLease?.current()) {
           memoryMetrics.record('turn');
           const mem = memoryIntelligence.analyze(prompt);
           // (a) FORGET: honour explicit "olvida eso / forget that".
@@ -5767,9 +6249,11 @@ router.post(
           if (memoryLlmExtract.available()) {
             const _uid = userId;
             const _prompt = prompt;
-            setImmediate(async () => {
+            memoryErasure.defer(_uid, async lease => {
               try {
+                if (!await mayPersistMemory(_uid) || !lease.current()) return;
                 const llmFacts = await memoryLlmExtract.extractFacts(_prompt);
+                if (!lease.current() || !llmFacts?.length || !await mayPersistMemory() || !lease.current()) return;
                 for (const f of llmFacts) {
                   try {
                     activeMemory.createMemoryEntry(_uid, f.fact, {
@@ -5808,10 +6292,15 @@ router.post(
               memoryMetrics.recordReason(reason);
               // Semantic re-rank: understands MEANING (real embeddings when a key
               // is configured). Fail-open — keeps lexical order if unavailable.
-              try { candidates = await memorySemantic.semanticRerank(prompt, candidates, { limit: 12 }); } catch { /* keep lexical */ }
+              try {
+                candidates = await chatLatencyPolicy.resolveWithinBudget(
+                  memorySemantic.semanticRerank(prompt, candidates, { limit: 12 }),
+                  { signal, fallback: candidates, label: 'memory-rerank' },
+                );
+              } catch { /* keep lexical */ }
               const bar = explicitCue ? EXPLICIT_BAR : IMPLICIT_BAR;
               const relevant = candidates.filter((m) => typeof m.score !== 'number' || m.score >= bar);
-            if (relevant.length > 0) {
+            if (relevant.length > 0 && !signal.aborted && __memoryLease.current()) {
               const now = Date.now();
               // Explainable, blended ranking: surfaces WHY each item was recalled.
               const ranked = memoryEngine.rankRecall(prompt, relevant, { topics: mem.recall.topics, limit: 6 });
@@ -5837,10 +6326,7 @@ router.post(
                };
                // Inject so the model actually USES + CITES what it remembered.
                activeMemoryBlock = memoryEngine.buildBlock(memoryItems);
-               // Stream a memory frame so the UI can render the MEMORIA section.
-               try {
-                 res.write(`data: ${JSON.stringify({ type: 'memory', reason: memoryMeta.reason, confidence: memoryMeta.confidence, items: memoryItems })}\n\n`);
-               } catch { /* socket gone */ }
+               // Show the facts only after the permission check at hand-off.
                // Count only: the facts are shown by the MEMORIA section, never here.
                __recallHandle.done(`Usando ${turnProgressLib.fmtInt(memoryItems.length)} ${memoryItems.length === 1 ? 'dato' : 'datos'} de tu memoria`, {
                  detail: '',
@@ -5854,6 +6340,74 @@ router.post(
           }
         }
       } catch (_memErr) { /* memory is best-effort, never break generation */ }
+
+      // Overlap the bounded project read with the rest of the turn. No
+      // automatic facts are attached until we have a usable receipt.
+      if (projectRecall && __memoryLease?.current() && !signal.aborted) {
+        projectFacts = await projectRecall;
+        if (projectFacts) projectScope.receipt.factIds = projectFacts.map(fact => fact.id);
+      }
+      // No block of personal text may outlive its source revision. In
+      // particular, a partial index read can return text without a receipt.
+      if (usedMemoryIndex && !memoryIndexReceipt) __memoryLease?.close();
+      if (__memoryLease && !__memoryLease.current()) {
+        memoryBlock = orchMemoryBlock = activeMemoryBlock = crossChatBlock = feedbackBlock = '';
+        if (attributedPersonalMemory) circuitAttributionBlock = '';
+        memoryItems = memoryMeta = null;
+        recalledMemoryFacts = [];
+        crossChatTurnsForAttribution = [];
+        __pr3LexTerms = [];
+        inferredProfile = null;
+      }
+
+      // At this point personal material can be embedded in other blocks
+      // (ranking, lexicon, instructions) and in the fitted system message.
+      // After assembly do not attempt to edit that message by substring.
+      const recalledProject = __memoryLease?.current() && projectFacts?.length;
+      const usesPersonalContext = __memoryLease?.current() && Boolean(
+        memoryBlock || orchMemoryBlock || activeMemoryBlock || crossChatBlock || feedbackBlock ||
+        inferredProfile || personalExtras.size || __pr3LexTerms?.length || recalledMemoryFacts.length ||
+        attributedPersonalMemory || memoryItems?.length || crossChatTurnsForAttribution.length || recalledProject
+      );
+      const checkAutomatic = !projectScope || Boolean(__memoryLease?.current());
+      const allowPreparedMemory = async () => {
+        const owned = () => !signal.aborted && req.user?.id === userId &&
+          (!checkAutomatic || (__memoryLease?.current() && req.body.disableMemory !== true));
+        if (!owned()) return false;
+        // Independent fresh reads. The extractor may have started a check
+        // against an older row. Never reuse it or share this grant with a
+        // subsequent hand-off (including a fallback after tool routing).
+        const valid = await chatLatencyPolicy.resolveWithinBudget(
+          Promise.all([
+            projectScope
+              ? require('../services/ai/project-turn').currentProjectTurn(
+                prisma, projectScope.receipt, { automatic: checkAutomatic },
+              )
+              : readAutomaticMemory(prisma, userId, req.body),
+            checkAutomatic && usedMemoryIndex ? require('../services/memory/vault').indexReceiptCurrent(userId, memoryIndexReceipt) : true,
+          ]).then(([enabled, unchanged]) => enabled && unchanged),
+          { fallback: false, signal, label: 'memory-before-dispatch' },
+        );
+        return valid && owned();
+      };
+
+      // Build the prompt only after recall. If the user edited, deleted or
+      // disabled memory while a read was pending, retain explicit profile
+      // and conversation instructions but omit previously derived blocks.
+      const promptBundle = masterPrompt.buildSystemPrompt({
+        language: langResolution.language,
+        userMessage: prompt,
+        customGpt: __publicWebReadonly ? null : customGpt,
+        project: __publicWebReadonly ? null : recalledProject
+          ? { ...project, memories: projectFacts, _count: { ...project._count, memories: projectFacts.length } }
+          : project,
+        userProfile: __publicWebReadonly ? null : userProfile,
+        inferredProfile: __publicWebReadonly ? null : inferredProfile,
+        fileIds: __publicWebReadonly
+          ? []
+          : processedFiles.map(f => f.id || f.fileId || f.openaiFileId || f.name || 'attachment'),
+        extraBlocks: __publicWebReadonly ? [] : __pr3ExtraBlocks.filter(block => !personalExtras.has(block) || __memoryLease?.current()),
+      });
 
       // PR-5: Grounding preface para tareas de alto coste. Detecta si
       // el contrato es de alto coste (presentations, video, deep
@@ -6212,6 +6766,7 @@ router.post(
               prisma,
               chatId,
               userId,
+              disableMemory: __publicWebReadonly || !__memoryLease?.current(),
               rows: __compactionPlan.rowsToCompact,
               previousSummary: __chatContextState?.contextSummary || '',
               previousMeta: __chatContextState?.contextSummaryMeta || null,
@@ -6597,6 +7152,77 @@ router.post(
         attachments: openaiFiles.map(fileId => ({ file_id: fileId, tools: [{ type: "file_search" }] }))
       });
 
+      return {
+        allowPreparedMemory: usesPersonalContext || projectScope ? allowPreparedMemory : null,
+        allowToolSources: _webSearchAllowed && !readerOnly && !__publicWebReadonly,
+        // An unpersonalized prompt may acquire a memory observation in
+        // the tool loop. Its next model call still needs a fresh grant.
+        allowToolMemory: checkAutomatic ? allowPreparedMemory : () => false,
+        messages, inferredProfile, __requestBrief, __requestBriefPublic, __requestBriefBlock, __requestBriefHints,
+        __conversationHistoryForUnderstanding, langResolution, promptBundle, directWordCover, directGreeting, memoryBlock,
+        crossChatBlock, feedbackBlock, operationalRagContext, evidenceBlock, documentEnrichment,
+        documentEnrichmentBlock, universalTaskContract, semanticIntentAnalysis, intentTriageDecision,
+        webSearchBlock, webSearchSources, webSearchMeta, activeMemoryBlock, memoryItems, memoryMeta,
+        selectedSkillsBlock, systemBlocks, historyMessages, nativeVisionForTurn, keepImagesForVision,
+        __mediaTranscriptTurn,
+      };
+      }
+
+      const preparedPrompt = reviewRef
+        ? wordReview.buildWordReviewPrompt(prompt, reviewText, await _langResolutionPromise)
+        : excerptReview
+        ? (readingReview ? readingService.buildReadingPrompt : codingWorkspaceService.buildCodeReviewPrompt)(
+          prompt, await _langResolutionPromise,
+        )
+        : await prepareConversationPrompt();
+      const {
+        inferredProfile, __requestBrief, __requestBriefPublic, __requestBriefBlock, __requestBriefHints,
+        __conversationHistoryForUnderstanding, langResolution, promptBundle, directWordCover, directGreeting, memoryBlock,
+        crossChatBlock, feedbackBlock, operationalRagContext, evidenceBlock, documentEnrichment,
+        documentEnrichmentBlock, universalTaskContract, semanticIntentAnalysis, intentTriageDecision,
+        webSearchBlock, activeMemoryBlock, memoryItems, memoryMeta,
+        selectedSkillsBlock, systemBlocks, historyMessages, nativeVisionForTurn, keepImagesForVision,
+        __mediaTranscriptTurn,
+      } = preparedPrompt;
+      let { messages, webSearchSources, webSearchMeta } = preparedPrompt;
+      let memoryContextChanged = false;
+      let memoryFrameSent = false;
+      let agentStarted = false;
+      const closeForChangedMemory = cache => {
+        const code = 'memory_context_changed';
+        const english = String(langResolution.language).toLowerCase().startsWith('en');
+        streamFailureMessage = projectScope
+          ? (english
+            ? 'I could not confirm the project or its memory permissions. Check the project and any completed steps before trying again.'
+            : 'No pude confirmar el proyecto o los permisos de memoria. Revisa el proyecto y los pasos ya completados antes de volver a intentarlo.')
+          : agentStarted
+          ? (english
+            ? 'I stopped because I could not confirm memory access. Check completed steps before repeating any action.'
+            : 'Detuve la tarea porque no pude confirmar el acceso a la memoria. Revisa los pasos completados antes de repetir una acción.')
+          : (english
+            ? 'I could not confirm memory access for this reply. Check your preferences before sending again.'
+            : 'No pude confirmar la memoria de este turno. Revisa tus preferencias antes de volver a enviar el mensaje.');
+        cache?.fail(code);
+        closeGenerateSseWithError(res, { message: streamFailureMessage, code, recovered: false, retryable: false });
+      };
+      const allowHandoff = async (publish = true) => {
+        if (memoryContextChanged) return false;
+        try {
+          const check = preparedPrompt.allowPreparedMemory || (!publish && preparedPrompt.allowToolMemory);
+          if (check && await check()) {
+            if (publish && memoryItems && memoryMeta && !memoryFrameSent && !signal.aborted) {
+              memoryFrameSent = true;
+              try {
+                res.write(`data: ${JSON.stringify({ type: 'memory', reason: memoryMeta.reason, confidence: memoryMeta.confidence, items: memoryItems })}\n\n`);
+              } catch { /* socket gone */ }
+            }
+            return !signal.aborted;
+          }
+        } catch { /* a changed or unreadable preference cannot grant access */ }
+        memoryContextChanged = true;
+        __memoryLease?.close();
+        return false;
+      };
       const fittedContext = contextWindow.fitMessagesToContext(messages, actualModel, {
         // Reserve enough completion room for trained-GPT full deliverables.
         reservedCompletionTokens: Math.min(
@@ -6683,8 +7309,17 @@ router.post(
           closeGenerateSseWithError(res, { message: streamFailureMessage, code: 'coding_tools_unavailable', recovered: false });
           return;
         }
+        // Provisioning a project is a side effect. The settings may have
+        // changed during preflight, before the agent can start work.
+        if (preparedPrompt.allowPreparedMemory && !await allowHandoff(false)) {
+          turnStop.checkpoint();
+          closeForChangedMemory();
+          return;
+        }
         const preparingProject = turnProgress.begin('coding-workspace', 'Preparando el proyecto', { tool: 'pipeline' });
-        const prepared = await codingWorkspaceService.prepareChatCodingWorkspace(codingWorkspaceInput);
+        const prepared = await codingWorkspaceService.prepareChatCodingWorkspace({
+          ...codingWorkspaceInput, expectedProjectId: verifiedCodingWorkspace.projectId,
+        });
         if (signal.aborted) return;
         if (!prepared.ok || !prepared.active || !prepared.projectId) {
           const code = prepared.error || 'coding_unavailable';
@@ -6730,7 +7365,7 @@ router.post(
         : { isCodeTask: false, confidence: 0 };
 
       let autonomousGoalRunId = null;
-      if (!verifiedCodingWorkspace && isAuth && chatId && typeof prompt === 'string') {
+      if (!excerptReview && !verifiedCodingWorkspace && isAuth && chatId && typeof prompt === 'string') {
         try {
           const goalEscalation = await autonomousGoalEscalation.maybeCreateAutonomousGoalRun({
             prisma,
@@ -6770,7 +7405,7 @@ router.post(
       req._autonomousGoalRunId = autonomousGoalRunId;
 
       let codexRunId = null;
-      if (!verifiedCodingWorkspace && isAuth && chatId && typeof prompt === 'string') {
+      if (!excerptReview && !verifiedCodingWorkspace && isAuth && chatId && typeof prompt === 'string') {
         if (codeIntent.isCodeTask && codeIntent.confidence >= 0.75) {
           try {
             const codexRun = enqueueCodexRun({
@@ -6853,6 +7488,11 @@ router.post(
         }
         // Wrap res.write to capture future content frames into resume store
         const prevWrite = res.write.bind(res);
+        const markReplayDegraded = () => {
+          if (activeResume.resumeDegraded) return;
+          activeResume.resumeDegraded = true;
+          streamResume.markDegraded(sid).catch(() => {});
+        };
         res.write = (payload, ...rest) => {
           let contentFrameId = null;
           if (typeof payload === 'string' && payload.startsWith('data:')) {
@@ -6860,16 +7500,18 @@ router.post(
               const raw = payload.slice(5).trim();
               if (raw && raw !== '[DONE]') {
                 const obj = JSON.parse(raw);
-                // Only mirror incremental content deltas. `replace:true` frames are
-                // full cumulative snapshots (agentic sentinel / final-answer); the
-                // resume buffer is append-only, so storing them makes a reconnect
-                // re-append every full snapshot, duplicating/garbling the answer.
-                if (obj && typeof obj.content === 'string' && !obj._resumed && !obj.replace) {
+                // Corrections and resets occupy a position of their own. A
+                // replay replaces earlier text instead of appending a snapshot.
+                if (obj && typeof obj.content === 'string' && !obj._resumed && (obj.content || obj.replace === true)) {
                   const nextPosition = activeResume.nextPosition + 1;
                   if (nextPosition <= streamResume.DEFAULT_MAX_CHUNKS) {
                     activeResume.nextPosition = nextPosition;
                     contentFrameId = `${sid}:${activeResume.nextPosition}`;
                     const idFrame = `id: ${contentFrameId}\n`;
+                    if (obj.replace === true) {
+                      activeResume.replaceAt = nextPosition;
+                      activeResume.frames.length = 0;
+                    }
                     const payloadFrame = payload;
                     activeResume.frames.push({
                       position: activeResume.nextPosition,
@@ -6879,10 +7521,9 @@ router.post(
                     if (activeResume.frames.length > streamResume.DEFAULT_MAX_CHUNKS) {
                       activeResume.frames.shift();
                     }
-                    // fire-and-forget — never block the write path. Memory is
-                    // updated before the Redis write, so active reconnects see
-                    // this high-water frame even while Redis is behind.
-                    streamResume.append(sid, obj.content).catch(() => {});
+                    // The live ring covers the gap while durable append waits.
+                    streamResume.append(sid, obj.content, { replace: obj.replace === true, position: nextPosition })
+                      .then(saved => { if (saved !== nextPosition) markReplayDegraded(); }, markReplayDegraded);
                     try {
                       const w62 = require('../services/agent-runner/engine-3h62');
                       const ad = require('../services/agent-runner/engine-adapter');
@@ -6923,6 +7564,7 @@ router.post(
                           const w64lat = require('../services/agent-runner/engine-3h64');
                           if (typeof w64lat.persistLatencyRingClosed === 'function') {
                             w64lat.persistLatencyRingClosed({
+                              includeSnapshot: false,
                               kind: 'first_token',
                               ms: activeResume._firstTokenAt - __generateStartedAt,
                               observeAdapterLatency: ad.observeAdapterLatency,
@@ -6943,7 +7585,7 @@ router.post(
                     // Do not emit an id beyond the durable chunk cap. The
                     // explicit frame tells clients that later tail content is
                     // live-only and cannot be replayed by this cursor.
-                    activeResume.resumeDegraded = true;
+                    markReplayDegraded();
                     const degradationFrame = `data: ${JSON.stringify({
                       type: 'stream_resume_degraded',
                       reason: 'chunk_cap',
@@ -6961,11 +7603,15 @@ router.post(
             prevWrite(idFrame);
           }
           broadcast(payload);
+          if (stoppedTurn && payload === STOPPED_FRAME) activeResume.stopSent = true;
+          if (payload === 'data: [DONE]\n\n') activeResume.doneSent = true;
           return prevWrite(payload, ...rest);
         };
       }
 
-            // NOTE: declared at function scope (see top of handler) so the
+      turnStop.guard(res);
+
+      // NOTE: declared at function scope (see top of handler) so the
       // outer `finally` block can read the final value. This is just an
       // assignment — promoting it to `let` here would shadow the outer
       // binding and re-introduce the responseChars:0 metric bug.
@@ -7006,7 +7652,7 @@ router.post(
         fullResponseContent = triageQuestion;
         try {
           if (canPersist && userId && chatId) {
-            const __chat = await prisma.chat.findFirst({ where: { id: chatId, userId } });
+            const __chat = await prisma.chat.findFirst({ where: { id: chatId, userId, deletedAt: null } });
             if (__chat) {
               const triageTurnFingerprint = buildGenerateTurnFingerprint({
                 userId,
@@ -7098,7 +7744,7 @@ router.post(
       // visualization instead. Falls through to the normal stream on
       // refusal or error so the user never sees a blank reply.
       let artifactHandled = false;
-      if (!verifiedCodingWorkspace && artifactGenerator.isArtifactRequest(prompt)) {
+      if (!excerptReview && !verifiedCodingWorkspace && artifactGenerator.isArtifactRequest(prompt)) {
         turnProgress.settleAll();
         const __artifactHandle = turnProgress.begin('artifact', 'Diseñando la visualización interactiva', { tool: 'plan', kind: 'edit' });
         try {
@@ -7165,6 +7811,16 @@ router.post(
       // badge names the model that actually answered.
       let __modelFailover = null;
       try {
+        turnStop.checkpoint();
+        if (excerptReview) {
+          const allowed = await checkExcerptReview();
+          turnStop.checkpoint();
+          if (!allowed.ok) {
+            cacheHandle?.fail(allowed.error);
+            closeGenerateSseWithError(res, { message: allowed.message, code: allowed.error, recovered: false });
+            return;
+          }
+        }
         if (!artifactHandled) {
         // Keep images in the payload whenever this turn can reach a vision
         // model (decided above as keepImagesForVision). ai-service then
@@ -7202,7 +7858,7 @@ router.post(
             // Opening account consent does not require a tool-capable model.
             // Return through this same callback so the existing persistence,
             // active-turn ownership and stream completion remain canonical.
-            const connectionTurn = await require('../services/github/github-chat-turn').handleGithubConnectionTurn({
+            const connectionTurn = (excerptReview || directGreeting) ? null : await require('../services/github/github-chat-turn').handleGithubConnectionTurn({
               prompt, userId, chatId: canPersist ? chatId : null, db: prisma,
               files: Array.isArray(req.body.files) ? req.body.files : [],
               modality: req.body.chip || req.body.modality || req.body.generationLane || req.body.lane || null,
@@ -7240,6 +7896,10 @@ router.post(
             // Set true once the agentic loop has streamed a sentinel to the
             // client; if we then fall back to the plain stream we must wipe
             // that sentinel first (aiService.generateStream only appends).
+            // An acknowledgement is never an instruction to reopen the last
+            // document, dispatch a project or probe a connector. Reuse the
+            // standard text generator, selected model and tool_choice below.
+            if (!excerptReview && !directGreeting) {
             let __agenticDidStream = false;
             let __chatGeneratedRefs = [];
             // ─── Agentic chat path (feature-flagged) ─────────────────
@@ -7539,6 +8199,8 @@ router.post(
                     support: blocks.filter((b) => !isPriority(b)).map((b) => b.text).join('\n\n').slice(0, 6000),
                   };
                 })();
+                if (preparedPrompt.allowPreparedMemory && !await allowHandoff()) return '';
+                agentStarted = true;
                 const agenticResult = await agenticStream.runAgenticChat({
                   openai: agenticClient,
                   model: actualModel,
@@ -7587,12 +8249,16 @@ router.post(
                   toolCallMode: __toolCallMode,
                   thinkingLevel: req._thinkingLevel || null,
                   thinkingLevelExplicit: req._thinkingLevelExplicit === true && req._thinkingLevel !== 'disabled',
+                  pageFind,
                   webSearchIntent: req._rlcdWebSearch || null,
                   // The fresh results already in the system prompt: the loop
                   // answers from them instead of re-running the same search.
                   webGrounding: Array.isArray(webSearchSources) && webSearchSources.length
-                    ? { sources: webSearchSources.length }
+                    ? { sources: webSearchSources.filter(source => source.contextIncluded !== false).length }
                     : null,
+                  preparedWebSources: webSearchSources,
+                  collectSearchSources: preparedPrompt.allowToolSources === true,
+                  dedicatedSearch: webSearchMode === 'dedicated',
                   turnPolicy: __turnPolicy,
                   // A1: per-turn tool selection context — the cognitive decision
                   // (intent/difficulty) lets the agentic loop hand the model a
@@ -7610,16 +8276,21 @@ router.post(
                     },
                   },
                   toolContext: {
+                    userId,
+                    chatId: canPersist ? chatId : null,
+                    requestedOrganizationId: __requestedOrgIdForAi,
+                    activeOrganizationId: __orgIdForAi,
+                    disableWebSearch: req.body.disableWebSearch === true,
+                    disableMemory: !__memoryLease?.current(),
+                    hasPreparedMemory: Boolean(preparedPrompt.allowPreparedMemory),
+                    mayReusePrompt: () => allowHandoff(false),
+                    mayUseMemory: async owner => __memoryLease?.current() && await mayPersistMemory(owner) && __memoryLease.current(),
                     codingWorkspace: verifiedCodingWorkspace,
                     coworkDisabled: Boolean(verifiedCodingWorkspace),
-                    userId,
                     imageModel: typeof req.body?.imageModel === 'string' ? req.body.imageModel : undefined,
                     imageProvider: typeof req.body?.imageProvider === 'string' ? toImageEngineProvider(req.body.imageProvider) : undefined,
                     imageQuality: req.body?.imageQuality,
-                    permission: (req.body && (req.body.permission || req.body.toolPermission)) || 'default',
-                    requestedOrganizationId: __requestedOrgIdForAi,
-                    activeOrganizationId: __orgIdForAi,
-                    chatId: canPersist ? chatId : null,
+                    permission: chatPermission,
                     // IANA zone from the client (automations tool: «mañana a las 9» is
                     // the user's 09:00); UTC when absent or invalid. Inline on purpose:
                     // the route tests evaluate this handler in a sandbox without
@@ -7664,6 +8335,11 @@ router.post(
                     ),
                   },
                 });
+                if (memoryContextChanged || agenticResult?.stoppedReason === 'memory_context_changed') {
+                  memoryContextChanged = true;
+                  __memoryLease?.close();
+                  return '';
+                }
                 // Carry the harness trace to the persistence layer so the
                 // assistant message gets agent_steps + agent_metadata.
                 req._agentRun = agenticResult?.agentRun || null;
@@ -7777,6 +8453,16 @@ router.post(
                   }
                 }
                 if (__agenticOk) {
+                  // Only the accepted turn may update the references. Send
+                  // the whole selection because clients replace the SSE list.
+                  const selection = agenticResult.searchSelection;
+                  if (preparedPrompt.allowToolSources && !signal.aborted && selection?.sources?.length) {
+                    webSearchSources = selection.sources;
+                    webSearchMeta ||= { provider: 'web_search', query: selection.query };
+                    try {
+                      res.write(`data: ${JSON.stringify({ type: 'web_sources', ...webSearchMeta, sources: webSearchSources })}\n\n`);
+                    } catch { /* a disconnected client can reopen the same selection */ }
+                  }
                   // The live stream already contains artifact cards. Keep the
                   // compact persistence envelope separately from the model
                   // answer so post-processing and token accounting continue to
@@ -7806,6 +8492,7 @@ router.post(
               // Fall through to aiService.generateStream below.
             }
 
+            if (memoryContextChanged) return '';
             if (__chatGeneratedRefs.length) {
               const message = 'No pude abrir y verificar los archivos generados en este chat. No puedo concluir si sus datos coinciden; vuelve a intentarlo.';
               if (!res.writableEnded) res.write(`data: ${JSON.stringify({ replace: true, content: message })}\n\n`);
@@ -7828,6 +8515,8 @@ router.post(
               try { res.write(`data: ${JSON.stringify({ replace: true, content: '' })}\n\n`); } catch (_) { /* socket gone */ }
             }
 
+            } // End conversational tool routing.
+
             {
               // Hand-off to the model: pipeline rows are settled; the model
               // row begins on the first real attempt (modelSink) and says
@@ -7838,7 +8527,9 @@ router.post(
                 : 0;
               if (__imageCount > 0) turnProgress.begin('vision', __imageCount === 1 ? 'Preparando la imagen para el modelo' : `Preparando ${__imageCount} imágenes para el modelo`, { tool: 'vision', kind: 'image', meta: { files: __imageCount } });
             }
+            if (preparedPrompt.allowPreparedMemory && !await allowHandoff()) return '';
             const out = await aiService.generateStream({
+              mayReusePrompt: preparedPrompt.allowPreparedMemory ? () => allowHandoff(false) : null,
               provider: actualProvider,
               model: actualModel,
               client: openai,
@@ -7879,7 +8570,7 @@ router.post(
               thinkingLevel: req._thinkingLevel || undefined,
               thinkingLevelExplicit: req._thinkingLevelExplicit === true && req._thinkingLevel !== 'disabled',
               trivialTurn: req._trivialTurn === true,
-              toolChoice: req._trivialTurn === true ? 'none' : undefined,
+              toolChoice: excerptReview || req._trivialTurn === true ? 'none' : undefined,
               // RLHF implicit signal: a failed turn (Conexión no disponible,
               // empty completion, fallback note, TTFB abort) is a negative
               // outcome for this (intent, difficulty, model) in routing-feedback
@@ -7935,6 +8626,8 @@ router.post(
               } catch (_) { /* advisory */ }
               throw __streamErr;
             });
+            turnStop.checkpoint();
+            if (memoryContextChanged) return '';
             // Annotate the span with tokensIn / tokensOut now that we
             // have a final completion. Best-effort: failures don't
             // surface to the caller.
@@ -7986,9 +8679,16 @@ router.post(
           },
         );
 
+        turnStop.checkpoint();
+        if (memoryContextChanged) {
+          // Neither document repair, fallback generation, learning nor the
+          // successful-turn path may run on the discarded prompt.
+          closeForChangedMemory(cacheHandle);
+          return;
+        }
         // A connection instruction is fixed account UI copy; do not run
         // document repair or LLM response audits over it.
-        if (!req._githubConnectionTurn) {
+        if (!excerptReview && !req._githubConnectionTurn) {
         // Attachment "recovery" answers a weak/empty reply with the extracted
         // document text. On an EDIT turn that is an echo of the user's own
         // file presented as the answer (prod, 2026-09-25: the editor was
@@ -8286,6 +8986,7 @@ router.post(
         }
 
         }
+        turnStop.checkpoint();
         if (cacheHandle) cacheHandle.complete();
         }
 
@@ -8293,100 +8994,75 @@ router.post(
         // add them to the user's long-term memory. Runs on the next
         // tick so the reply is already ack'd to the client.
         if (!req._githubConnectionTurn && userId && !__publicWebReadonly && typeof prompt === 'string' && fullResponseContent) {
-          try {
-            // Memory extraction rides the provider ladder, never a single key.
-            const memoryOpenAI = require('../services/memory-llm-client').createMemoryLlmClient();
-            longTermMemory.extractFactsAsync({
-              openai: memoryOpenAI,
-              userId,
-              userMessage: prompt,
-              assistantMessage: fullResponseContent,
-            });
-            // PR-3: also extract personal lexicon terms from the same turn.
-            // Separate LLM call (different prompt, different output shape),
-            // also fire-and-forget. Disabled via SIRAGPT_LEXICON_DISABLED=1.
-            personalLexicon.extractTermsAsync({
-              openai: memoryOpenAI,
-              userId,
-              userMessage: prompt,
-              assistantMessage: fullResponseContent,
-            });
-            // Phase 3: learned user-profile inference. Runs every 5 user
-            // turns to keep cost bounded and to need at least a handful of
-            // signals before drawing conclusions. Best-effort; failures
-            // never affect the chat response.
+          if (__memoryLease?.current()) {
             try {
-              const __pi = require('../services/user-profile-inference');
-              const __piEnabled = String(process.env.ENABLE_PROFILE_INFERENCE || 'true').toLowerCase() !== 'false';
-              const __userTurnsForInference = (__conversationHistoryForUnderstanding || [])
-                .filter((m) => m && m.role === 'user');
-              const __turnCount = __userTurnsForInference.length + 1; // +1 for the current turn
-              const __cadence = Number(process.env.SIRA_PROFILE_INFERENCE_CADENCE || 5);
-              if (__piEnabled && __turnCount > 0 && __turnCount % Math.max(1, __cadence) === 0) {
-                setImmediate(async () => {
-                  try {
-                    let anthropicClient = null;
-                    const apiKey = process.env.ANTHROPIC_API_KEY || process.env.SIRA_ANTHROPIC_API_KEY;
-                    if (apiKey) {
-                      try {
-                        const Anthropic = require('@anthropic-ai/sdk');
-                        anthropicClient = new Anthropic({ apiKey });
-                      } catch (_initErr) { /* skip */ }
-                    }
-                    if (!anthropicClient) return;
-                    const messagesForInference = [
-                      ...__userTurnsForInference.map((m) => ({ role: 'user', content: m.content })),
-                      { role: 'user', content: prompt },
-                    ];
-                    const result = await __pi.inferAndPersistProfile({
-                      userId,
-                      messages: messagesForInference,
-                      anthropicClient,
-                      prismaClient: prisma,
-                      previousInferred: inferredProfile,
-                    });
-                    if (result && result.ok) {
-                      generateLog.info('profile.inference_applied', {
-                        confidence: result.inferred?.confidence || 0,
-                        success: true,
-                      });
-                    }
-                  } catch (_piErr) { /* swallow */ }
-                });
-              }
-            } catch (_piOuterErr) { /* swallow */ }
-            // Phase 4: fire-and-forget cross-chat indexing. Embeds both
-            // the user prompt and the assistant reply with category
-            // tags so they can be recalled in future chats.
-            try {
-              const crossChat = require('../services/cross-chat-retrieval');
-              if (crossChat.isEnabled() && canPersist && chatId) {
-                setImmediate(async () => {
-                  try {
-                    await crossChat.indexTurn({
-                      userId,
-                      chatId,
-                      role: 'user',
-                      content: prompt,
-                      embedder: texts => rag.embed(texts),
-                      prismaClient: prisma,
-                    });
-                    if (fullResponseContent) {
-                      await crossChat.indexTurn({
+              // Memory extraction rides the provider ladder, never a single key.
+              const memoryOpenAI = require('../services/memory-llm-client').createMemoryLlmClient();
+              longTermMemory.extractFactsAsync({
+                openai: memoryOpenAI,
+                userId,
+                mayPersistMemory,
+                userMessage: prompt,
+                assistantMessage: fullResponseContent,
+              });
+              // PR-3: also extract personal lexicon terms from the same turn.
+              // Separate LLM call (different prompt, different output shape),
+              // also fire-and-forget. Disabled via SIRAGPT_LEXICON_DISABLED=1.
+              personalLexicon.extractTermsAsync({
+                openai: memoryOpenAI,
+                userId,
+                mayPersistMemory,
+                userMessage: prompt,
+                assistantMessage: fullResponseContent,
+              });
+              // Phase 3: learned user-profile inference. Runs every 5 user
+              // turns to keep cost bounded and to need at least a handful of
+              // signals before drawing conclusions. Best-effort; failures
+              // never affect the chat response.
+              try {
+                const __pi = require('../services/user-profile-inference');
+                const __piEnabled = String(process.env.ENABLE_PROFILE_INFERENCE || 'true').toLowerCase() !== 'false';
+                const __userTurnsForInference = (__conversationHistoryForUnderstanding || [])
+                  .filter((m) => m && m.role === 'user');
+                const __turnCount = __userTurnsForInference.length + 1; // +1 for the current turn
+                const __cadence = Number(process.env.SIRA_PROFILE_INFERENCE_CADENCE || 5);
+                if (__piEnabled && __turnCount > 0 && __turnCount % Math.max(1, __cadence) === 0) {
+                  memoryErasure.defer(userId, async lease => {
+                    try {
+                      let anthropicClient = null;
+                      const apiKey = process.env.ANTHROPIC_API_KEY || process.env.SIRA_ANTHROPIC_API_KEY;
+                      if (apiKey) {
+                        try {
+                          const Anthropic = require('@anthropic-ai/sdk');
+                          anthropicClient = new Anthropic({ apiKey });
+                        } catch (_initErr) { /* skip */ }
+                      }
+                      if (!anthropicClient || !await mayPersistMemory(userId) || !lease.current()) return;
+                      const messagesForInference = [
+                        ...__userTurnsForInference.map((m) => ({ role: 'user', content: m.content })),
+                        { role: 'user', content: prompt },
+                      ];
+                      const result = await __pi.inferAndPersistProfile({
                         userId,
-                        chatId,
-                        role: 'assistant',
-                        content: fullResponseContent,
-                        embedder: texts => rag.embed(texts),
+                        messages: messagesForInference,
+                        anthropicClient,
                         prismaClient: prisma,
+                        lease,
+                        previousInferred: inferredProfile,
                       });
-                    }
-                  } catch (_ccErr) { /* swallow */ }
-                });
-              }
-            } catch (_ccOuterErr) { /* swallow */ }
-          } catch (memErr) {
-            generateLog.warnError('memory.extraction_schedule_failed', memErr);
+                      if (result && result.ok) {
+                        generateLog.info('profile.inference_applied', {
+                          confidence: result.inferred?.confidence || 0,
+                          success: true,
+                        });
+                      }
+                    } catch (_piErr) { /* swallow */ }
+                  });
+                }
+              } catch (_piOuterErr) { /* swallow */ }
+            } catch (memErr) {
+              generateLog.warnError('memory.extraction_schedule_failed', memErr);
+            }
           }
         }
 
@@ -8394,7 +9070,7 @@ router.post(
         // structured verdict (decision, blocking_flags, latency_ms,
         // reasons) so we can validate enforcement BEFORE flipping the
         // env flag SIRAGPT_BRAIN_ENFORCE=1. Never blocks delivery.
-        if (!req._githubConnectionTurn && userId && fullResponseContent) {
+        if (!excerptReview && !req._githubConnectionTurn && userId && fullResponseContent) {
           const documentClassification = documentEnrichment?.perFileProfile?.[0]
             ? { type: documentEnrichment.perFileProfile[0].type, confidence: documentEnrichment.perFileProfile[0].confidence }
             : null;
@@ -8414,8 +9090,14 @@ router.post(
           }).catch(() => { /* fully swallowed inside the hook */ });
         }
       } catch (apiError) {
-        if (cacheHandle) cacheHandle.fail(apiError && apiError.message ? apiError.message : 'stream failed');
-        if (apiError && typeof apiError === 'object' && 'name' in apiError && apiError.name === 'AbortError') {
+        stoppedTurn = turnStop.requested();
+        if (stoppedTurn) {
+          // The provider may reject, resolve with a different answer, or
+          // keep writing after Stop. Persist only pre-Stop text for this
+          // producer, even if a new turn already owns the live cache slot.
+          fullResponseContent = cacheHandle?.stop() ?? '';
+          // Upstream AbortError and first-byte timeouts must remain visible
+          // failures. Only the owner's stop request may mark history stopped.
           generateLog.warn('stream.aborted', { outcome: 'aborted' });
           // PR-2: record abandoned_stream signal (fire-and-forget).
           try {
@@ -8430,53 +9112,11 @@ router.post(
               } catch (_) {}
             });
           } catch (_) { /* fully swallowed */ }
-          // Persist-on-abort: don't throw away real work. If the model already
-          // produced meaningful content when the run was stopped, save it as
-          // the assistant message (save path is owner-scoped, save-locked and
-          // duplicate-guarded; needs no live socket) so the partial answer is
-          // still there after a reload — instead of silently vanishing.
-          try {
-            const { resolveAbortedAssistantContent } = require('../services/chat-abort-persistence');
-            const abortedContent = resolveAbortedAssistantContent(fullResponseContent);
-            if (canPersist) {
-              const savedChat = await saveChatAndTrackUsage(
-                userId,
-                chatId,
-                prompt,
-                abortedContent,
-                abortedContent.length + prompt.length,
-                actualModel,
-                processedFiles,
-                [],
-                regenerate,
-                {
-                  stoppedByUser: true,
-                  ...(idempotencyKey ? { idempotencyKey } : {}),
-                  ...(streamId ? { streamId } : {}),
-                  ...(generateIdempotencyRequestHash
-                    ? { [MESSAGE_IDEMPOTENCY_HASH_FIELD]: generateIdempotencyRequestHash }
-                    : {}),
-                },
-                req.user?.plan || null,
-                null,
-                req._agentRun || null,
-                0,
-                { observabilityLog: generateLog, rlhfFeedback, activityTrace: req._agentActivityTrace || req._turnProgress?.toMetadata({ durationMs: __firstByteAt ? __firstByteAt - __generateStartedAt : null }) || null },
-              );
-              if (req._activeGenerateTurn && !req._activeGenerateTurn.settled) {
-                req._activeGenerateTurn.resolve(savedChat);
-              }
-              generateLog.info('persistence.abort_saved', {
-                responseChars: abortedContent.length,
-                hasChat: Boolean(chatId),
-              });
-            }
-          } catch (saveErr) {
-            generateLog.warnError('persistence.abort_save_failed', saveErr);
-          }
-          // Don't rethrow, just return, as client has already aborted and doesn't expect more data/error
+          await persistStoppedReply();
+          // finally emits the stop status for any connected followers.
           return;
         }
+        if (cacheHandle) cacheHandle.fail(apiError && apiError.message ? apiError.message : 'stream failed');
         generateLog.error('stream.failed', apiError, { outcome: 'failed' });
 
         if (processedFiles.length > 0 && userId) {
@@ -8665,7 +9305,7 @@ router.post(
           }
         };
 
-        const directive = matchCreateDocumentDirective(fullResponseContent);
+        const directive = excerptReview ? null : matchCreateDocumentDirective(fullResponseContent);
 
         if (directive) {
           const { filename } = directive;
@@ -8836,7 +9476,7 @@ router.post(
         // (opening tag without a closing one, or a shape neither matcher
         // recognises) must never reach the user as raw directive syntax.
         // Strip just the tag markers and keep the inner text visible.
-        if (/\[\/?CREATE_DOCUMENT[^\]]*\]/i.test(finalContent)) {
+        if (!excerptReview && /\[\/?CREATE_DOCUMENT[^\]]*\]/i.test(finalContent)) {
           const scrubbed = finalContent.replace(/\[\/?CREATE_DOCUMENT[^\]]*\]/gi, '').trim();
           if (scrubbed.length >= MIN_VISIBLE_CHARS) finalContent = scrubbed;
         }
@@ -8874,7 +9514,7 @@ router.post(
             stripDocumentConfidenceFooter,
           } = require('../services/document-analysis-rlhf');
           const __rlcdAgentFin = _rlcdAgentFin({ files: processedFiles, prompt });
-          if (!req._githubConnectionTurn && rlcd.isDocumentEnabled() && __rlcdAgentFin === 'document') {
+          if (!excerptReview && !req._githubConnectionTurn && rlcd.isDocumentEnabled() && __rlcdAgentFin === 'document') {
             const __rlcdOut = rlcd.finalizeAnswer({
               text: finalContent,
               prompt,
@@ -8920,6 +9560,7 @@ router.post(
           : null;
         const assistantMeta = {
           ...(codexMeta || {}),
+          ...(excerptReview ? { source: reviewSource } : {}),
           ...(req._mediaDeliveryMetadata || {}),
           ...(normalizedRegenerationAttempt ? { regeneration: { attempt: normalizedRegenerationAttempt } } : {}),
           ...(idempotencyKey ? { idempotencyKey } : {}),
@@ -8928,7 +9569,7 @@ router.post(
             ? { [MESSAGE_IDEMPOTENCY_HASH_FIELD]: generateIdempotencyRequestHash }
             : {}),
           ...(webSearchSources ? { webSources: webSearchSources, webSearchMeta } : {}),
-          ...(memoryItems ? { memory: memoryItems, memoryMeta } : {}),
+          ...(memoryItems && __memoryLease?.current() ? { memory: memoryItems, memoryMeta } : {}),
           ...(req._contextCompaction ? { contextCompaction: req._contextCompaction } : {}),
           // Thinking duration for the collapsed trace header ("Pensó durante
           // 12 s") on historically loaded messages.
@@ -8983,6 +9624,33 @@ router.post(
         if (req._activeGenerateTurn && !req._activeGenerateTurn.settled) {
           req._activeGenerateTurn.resolve(savedChat);
         }
+        // Index only turns that were saved, with an exact reply id. An
+        // interrupted or deduplicated response has no new reply to index.
+        if (!req._githubConnectionTurn && !__publicWebReadonly && canPersist && chatId
+            && savedChat?.assistantMessage?.id && !savedChat.duplicate && !savedChat.persistError
+            && !regenerate && __memoryLease?.current()) {
+          if (projectScope && projectFacts && savedChat.userMessageId &&
+              !stoppedTurn && !signal.aborted && req.user?.id === userId) {
+            const { receipt } = projectScope;
+            const { name, description } = project;
+            const userMessageId = savedChat.userMessageId;
+            const assistantMessageId = savedChat.assistantMessage.id;
+            memoryErasure.defer(userId, lease => require('../services/project-memory').extractAndSave({
+              receipt, lease, projectName: name, projectDescription: description,
+              userMessageId, assistantMessageId, userMessage: prompt, assistantMessage: finalContent,
+            }));
+          }
+          try {
+            const crossChat = require('../services/cross-chat-retrieval');
+            if (crossChat.isEnabled()) {
+              const replyId = savedChat.assistantMessage.id;
+              memoryErasure.defer(userId, () => crossChat.indexTurn({
+                userId, chatId, replyId, role: 'user', content: prompt,
+                embedder: texts => crossChat.embedTurns(prisma, rag, texts), prismaClient: prisma, mayPersistMemory,
+              }));
+            }
+          } catch { /* optional recall */ }
+        }
         // Pre-emptive compaction: the thread is past half the context budget
         // but still fits — fold the older turns now, off the request path, so
         // the next turn does not pay the summarisation latency inline.
@@ -9014,25 +9682,6 @@ router.post(
             answer: finalContent,
             hits: operationalRagContext.hits,
             openai: rag.getOpenAI(),
-          });
-        }
-
-        // Project memory — fire-and-forget extraction of durable
-        // facts from this turn. Runs only when the chat belongs to a
-        // project; `project` was hydrated at the top of the handler.
-        // We setImmediate so response finalisation isn't blocked by
-        // an LLM call the user isn't waiting on.
-        if (project && project.id && chatId) {
-          const projectMemory = require('../services/project-memory');
-          setImmediate(() => {
-            projectMemory.extractAndSave({
-              projectId: project.id,
-              projectName: project.name,
-              projectDescription: project.description || null,
-              userMessage: prompt,
-              assistantMessage: finalContent,
-              sourceChatId: chatId,
-            }).catch(() => { /* swallowed inside extractAndSave */ });
           });
         }
       } else {
@@ -9081,7 +9730,7 @@ router.post(
                 // El mensaje actual ya se guardó en saveChatAndTrackUsage,
                 // así que el segundo más reciente es el "previo real". Pedimos 2.
                 const __recentUserMsgs = await prisma.message.findMany({
-                  where: { chatId, role: 'USER' },
+                  where: { chatId, role: 'USER', deletedAt: null, chat: { userId, deletedAt: null } },
                   orderBy: { timestamp: 'desc' },
                   take: 2,
                   select: { content: true, timestamp: true },
@@ -9162,18 +9811,18 @@ router.post(
         generateLog.warnError('usage.trailer_write_failed', usageErr);
       }
 
-      // ── Send [DONE] AFTER persistence ──────────────────────────
-      // The client's onClose callback triggers selectChat (API fetch)
-      // upon receiving [DONE]. If we send [DONE] before the DB write
-      // completes, the API returns a chat without the new assistant
-      // message and the merge overwrites the locally streamed content.
-      // Moving [DONE] after saveChatAndTrackUsage eliminates the race.
+      // The client reloads history at [DONE]. Mark success after persistence
+      // and let finally close the stream once, after any post-filter updates.
       streamCompleted = true;
-      if (!res.writableEnded) {
-        try { res.write('data: [DONE]\n\n'); } catch { /* socket gone */ }
-      }
-
     } catch (error) {
+      if (req._publicWebReadonlyTurn && turnStop.requested()) {
+        // Keep the dedupe claim for this deliberate stop. A waiting
+        // follower or reconnect must not restart search or generation.
+        stoppedTurn = true;
+        fullResponseContent = '';
+        req._publicWebReadonlyTurn.resolve({ stoppedByUser: true });
+        return;
+      }
       generateLog.error('request.failed', error, {
         durationMs: Date.now() - __generateStartedAt,
       });
@@ -9193,12 +9842,21 @@ router.post(
       }
     }
     finally {
+      __memoryLease?.close();
       // A follower response is owned by the original generation. It must stay
       // open until that owner broadcasts the terminal frame, and it must not
       // mark the shared resume record complete/failed a second time.
       if (streamResumeFollower) {
         if (__turnTap) turnFailures.finishTurn(__turnTap, { replay: true });
         return;
+      }
+      // A provider may end the original socket and return a public failure
+      // message instead of throwing. That still terminates a resumed reader
+      // as an error, even if the response text made it to chat history.
+      const terminalError = res._siraGenerateSseError;
+      if (terminalError) {
+        streamCompleted = false;
+        streamFailureMessage = terminalError.message;
       }
       if (__turnTap) {
         // Classify what the user actually got. Records nothing for a normal
@@ -9286,6 +9944,7 @@ router.post(
           });
         }
       } catch (_) { /* 3H66 sse settle order fail-open */ }
+      let namedDoneFrame = null;
       try {
         const w67set = require('../services/agent-runner/engine-3h67');
         const ad67set = require('../services/agent-runner/engine-adapter');
@@ -9304,7 +9963,7 @@ router.post(
             endSseWithEventDone: ad67set.endSseWithEventDone,
           });
           if (done67 && done67.writeDone && done67.frame && !res.writableEnded) {
-            try { res.write(done67.frame); } catch (_) { /* socket gone */ }
+            namedDoneFrame = done67.frame;
           }
         }
         if (typeof w67set.applyCreditErrorPathClosed === 'function') {
@@ -9333,6 +9992,7 @@ router.post(
           const adEnd = require('../services/agent-runner/engine-adapter');
           if (typeof w64end.persistLatencyRingClosed === 'function') {
             w64end.persistLatencyRingClosed({
+              includeSnapshot: false,
               kind: 'turn_end',
               startedAt: __generateStartedAt,
               now: Date.now(),
@@ -9449,6 +10109,7 @@ router.post(
         // replace-frame so the client sees the annotated reply.
         try {
           if (req._filterCtx && !req._filterCtx._postRan) {
+            if (stoppedTurn) req._filterCtx.aborted = true;
             if (res.headersSent && res.statusCode >= 400 && res.statusCode < 500) {
               if (!res.writableEnded) {
                 try { res.end(); } catch (_) { /* already closing */ }
@@ -9493,10 +10154,10 @@ router.post(
             if (activeGenerateTurns.get(turnRef.key) === turnRef) {
               activeGenerateTurns.delete(turnRef.key);
             }
-          }, 120_000);
+          }, 120_000).unref?.();
         }
       }
-  
+
       if (
         __ownsStreamController
         && __streamControllerKey
@@ -9506,41 +10167,58 @@ router.post(
         generateLog.info('stream.unregistered', { hasStream: Boolean(streamId) });
       }
 
+      if (stopLease?.close) await stopLease.close();
+      if (turnClaim?.close) await turnClaim.close();
+
       // ─── Mark resume session terminal ─────────────────────────────
       // Serialize the terminal state after all content appends. A failed
       // stream remains resumable/pending; never overwrite that failure with
       // complete=true in finally.
       try {
         if (resumeSession && resumeSession.streamId) {
-          if (streamCompleted) {
-            await streamResume.complete(resumeSession.streamId).catch(() => {});
+          const owner = activeResumeStreams.get(resumeSession.streamId);
+          const replayState = {
+            expectedChunks: owner?.nextPosition,
+            resumeDegraded: owner?.resumeDegraded === true,
+          };
+          if (stoppedTurn) {
+            await streamResume.complete(resumeSession.streamId, { ...replayState, stoppedByUser: true }).catch(() => {});
+          } else if (streamCompleted) {
+            await streamResume.complete(resumeSession.streamId, replayState).catch(() => {});
           } else if (streamFailureMessage) {
-            await streamResume.fail(resumeSession.streamId, streamFailureMessage).catch(() => {});
-          }
-
-          const activeResume = activeResumeStreams.get(resumeSession.streamId);
-          if (activeResume) {
-            activeResumeStreams.delete(resumeSession.streamId);
-            for (const subscriber of activeResume.subscribers) {
-              try {
-                if (!subscriber.writableEnded) subscriber.end();
-              } catch { /* subscriber already gone */ }
-            }
-            activeResume.subscribers.clear();
+            await streamResume.fail(resumeSession.streamId, streamFailureMessage, { code: terminalError?.code }).catch(() => {});
           }
         }
-      } catch (_) { /* never throw from finally */ }
+      } catch (_) { /* a failed resume store must not strand connected clients */ }
 
-      // Safari/Cloudflare can drop the socket after persist. If we still
-      // have a writable response, emit [DONE] so the client leaves Pensando.
-      // If the client is already gone, persist-then-poll recovers the row.
-      if (
-        !streamResumeFollower
-        && (streamCompleted || (typeof fullResponseContent === 'string' && fullResponseContent.trim()))
-        && !res.writableEnded
-        && !clientGone
-      ) {
-        try { res.write('data: [DONE]\n\n'); } catch { /* socket gone */ }
+      // Route every final update through the broadcast wrapper. The original
+      // browser may already be gone while a resumed browser is reading. The
+      // socket guard suppresses only the disconnected owner's actual write.
+      const activeResume = resumeSession?.streamId && activeResumeStreams.get(resumeSession.streamId);
+      if (!res.writableEnded && !res._siraGenerateSseClosed) {
+        if (stoppedTurn) {
+          try { turnStop.writeTerminal(res, STOPPED_FRAME); } catch (_) { /* socket gone */ }
+        }
+        if (namedDoneFrame) {
+          try { turnStop.writeTerminal(res, namedDoneFrame); } catch (_) { /* socket gone */ }
+        }
+        if (stoppedTurn || streamCompleted || (typeof fullResponseContent === 'string' && fullResponseContent.trim())) {
+          try { turnStop.writeTerminal(res, 'data: [DONE]\n\n'); } catch { /* socket gone */ }
+        }
+      }
+      if (activeResume) {
+        activeResumeStreams.delete(resumeSession.streamId);
+        for (const subscriber of activeResume.subscribers) {
+          try {
+            // The client can attach by header during preparation, before
+            // the token writer exists, or after the original socket closed.
+            if (!subscriber.writableEnded && terminalError) closeGenerateSseWithError(subscriber, terminalError);
+            if (!subscriber.writableEnded && stoppedTurn && !activeResume.stopSent) subscriber.write(STOPPED_FRAME);
+            if (!subscriber.writableEnded && stoppedTurn && !activeResume.doneSent) subscriber.write('data: [DONE]\n\n');
+            if (!subscriber.writableEnded) subscriber.end();
+          } catch { /* subscriber already gone */ }
+        }
+        activeResume.subscribers.clear();
       }
 
       // ✅ Only end response if not already ended
@@ -10102,28 +10780,28 @@ router.post(
     body('provider').optional().isString().trim().isLength({ max: 80 }),
     body('chatId').isString().trim().notEmpty(),
     body('fileIds').optional().isArray({ max: 10 }),
-    body('streamId').optional().isString().trim().isLength({ min: 1, max: 200 }),
-    body('idempotencyKey').optional().isString().trim().isLength({ min: 1, max: 200 }),
+    turnIdentifier('streamId', (value, req) =>
+      req.body.idempotencyKey == null ? normalizeDocumentKey(value) : normalizeTurnIdentifier(value)),
+    turnIdentifier('idempotencyKey', normalizeDocumentKey),
     body('followLatest').optional().isBoolean(),
+    body('sourceVersion').optional().isString().isIn(['attached']),
     body('attachmentIds').optional().isArray({ max: 10 }),
     body('permission').optional().isString().isIn(['default', 'read', 'protected', 'workspace', 'full']),
   ],
   authenticateToken,
   requireScope('ai:generate'),
+  rejectInvalidTurn,
   enforceOrgQuotaSafe,
   enforceOrgRateLimitSafe,
   enforceOrgBudgetSafe,
   async (req, res) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
-
     // Turn failure tracker for the chat document editor (Word/Excel/PPT).
     const __docTurnTap = turnFailures.beginTurn(req, res, {
       route: 'document-edit',
       context: {
         chatId: String(req.body.chatId || '').trim() || null,
-        idempotencyKey: String(req.body.idempotencyKey || req.body.streamId || '').trim().slice(0, 200) || null,
-        streamId: String(req.body.streamId || '').trim().slice(0, 200) || null,
+        idempotencyKey: req.body.idempotencyKey || req.body.streamId || null,
+        streamId: req.body.streamId || null,
         prompt: '',
         modelPicked: String(req.body.model || '').trim() || null,
         modelLabel: lookupPickerDisplayName(String(req.body.model || '').trim()) || String(req.body.model || '').trim() || null,
@@ -10133,12 +10811,15 @@ router.post(
     const userId = req.user.id;
     const prompt = String(req.body.prompt || '').trim();
     const chatId = String(req.body.chatId || '').trim();
-    const fileIds = (Array.isArray(req.body.fileIds) ? req.body.fileIds : [])
+    const submittedIds = (Array.isArray(req.body.fileIds) ? req.body.fileIds : [])
       .map((id) => String(id || '').trim())
       .filter(Boolean);
     const streamId = String(req.body.streamId || '').trim() || crypto.randomUUID();
     const idempotencyKey = String(req.body.idempotencyKey || '').trim() || streamId;
-    const permission = String(req.body.permission || 'default');
+    // Direct edits have no interactive reviewer. Apply the same declaration
+    // rules as chat before reading an upload or reserving a document turn.
+    const permission = require('../services/composer-permission').declaredPermission(req.body);
+    if (!permission) return res.status(400).json({ error: 'invalid_composer_permission' });
     if (permission === 'read' || permission === 'protected') {
       return res.status(403).json({
         error: 'permission_blocks_document_edit',
@@ -10146,31 +10827,15 @@ router.post(
       });
     }
 
-    const chat = await prisma.chat.findFirst({ where: { id: chatId, userId }, select: { id: true } }).catch(() => null);
+    const chat = await prisma.chat.findFirst({ where: { id: chatId, userId, deletedAt: null }, select: { id: true } }).catch(() => null);
     if (!chat) return res.status(404).json({ error: 'chat_not_found' });
 
-    // A single verified local DOCX operation never calls a chat model. Use
-    // the owner's stored file, not a filename claimed by the request. The
-    // editor still resolves the latest owned version and validates the copy.
-    const { coverRequest, isSingleWordCoverEdit } = require('../services/docx-engine/cover-request');
-    const localInstruction = fileIds.length <= 1 && require('../services/document-editor/chat-document-editor').localWordInstruction(prompt);
-    const localFiles = fileIds.length === 1 && (coverRequest(prompt) || localInstruction)
-      ? [await loadUserFile(fileIds[0], userId).catch(() => null)].filter(Boolean) : null;
-    let historyWord = false;
-    if ((localInstruction || coverRequest(prompt)) && (!fileIds.length || (fileIds.length === 1 && /^artifact:/i.test(fileIds[0])))) {
-      try {
-        historyWord = await require('../services/document-editor/chat-document-editor')
-          .hasOwnedWordTarget({ prisma, userId, chatId, fileIds, instruction: prompt, followLatest: req.body.followLatest === true });
-      } catch {
-        return res.status(409).json({ error: 'DOCUMENT_VERSION_UNCERTAIN',
-          message: 'No pude confirmar qué versión corresponde a este chat. Revisa la copia antes de continuar.' });
-      }
+    // A stale composer must not turn a comparison or advice request into a
+    // mutation. Do this before resolving files, a model, a quota or a receipt.
+    if (require('../services/document-editing/review-intent').isReviewOnlyRequest(prompt)) {
+      return res.status(400).json({ error: 'DOCUMENT_REVIEW_ONLY',
+        message: 'Esta consulta pide una revisión en el chat. No modifiqué ningún archivo. Envía la consulta como mensaje de análisis.' });
     }
-    const localWord = historyWord || isSingleWordCoverEdit(prompt, localFiles) ||
-      Boolean(localInstruction && /\.docx$/i.test(localFiles?.[0]?.originalName || localFiles?.[0]?.name || ''));
-
-    // Same model resolution as /generate: honor the picker, then provider,
-    // Custom connections, connection readiness and plan gating.
     let model = String(req.body.model || '').trim();
     let provider = String(req.body.provider || '').trim();
     const honoredPick = honorPickerModel(model, { provider });
@@ -10178,11 +10843,107 @@ router.post(
       model = honoredPick.model;
       provider = honoredPick.provider || provider;
     }
+    // An exact redelivery confirms the historical result, even if a more
+    // recent edit is now open or the working copy went away. This read
+    // cannot authorize a new edit. The transaction below still decides
+    // races, expiry, conflicts and all reservations.
+    const { claimDocumentTurn, updateDocumentTurn, readReply, displayFiles, completedDocumentRetry } =
+      require('../services/document-editor/document-turn');
+    const followLatest = req.body.followLatest === true;
+    const request = { userId, chatId, idempotencyKey, streamId, prompt, fileIds: submittedIds,
+      model, provider, permission, followLatest, sourceVersion: req.body.sourceVersion };
+    let earlier;
+    try {
+      earlier = await completedDocumentRetry(prisma, request);
+    } catch {
+      return res.status(503).json({ error: 'DOCUMENT_RESERVATION_FAILED', retryable: false,
+        message: 'No pude consultar el estado del pedido. Revisa el historial antes de reenviar la edición.' });
+    }
+    if (earlier) {
+      if (earlier.status) return res.status(earlier.status).json(earlier.body);
+      setSseHeaders(res);
+      return res.end(`data: ${JSON.stringify(earlier.replay)}\n\n`);
+    }
+    const editor = require('../services/document-editor/chat-document-editor');
+    const unavailableVersion = () => res.status(409).json({ error: 'DOCUMENT_VERSION_UNCERTAIN',
+      message: 'No pude comprobar la copia elegida. Adjunta la versión exacta o selecciona el original para iniciar otra copia. No modifiqué ningún archivo.' });
+    let original;
+    try {
+      original = await editor.originalEditSelection({ prisma, userId, chatId, fileIds: submittedIds,
+        instruction: prompt, followLatest: req.body.followLatest === true });
+    } catch {
+      return unavailableVersion();
+    }
+    const fileIds = original ? [original.source.row.id] : submittedIds;
+    const sourceVersion = original ? 'attached' : req.body.sourceVersion;
+    const editPrompt = original?.instruction || prompt;
+    const wordComment = /\bcomentarios?\b/i.test(editPrompt)
+      ? require('../services/document-editing/docx-comment-intent').parseWordComment(editPrompt) : null;
+    if (wordComment?.error) return res.status(400).json({ error: 'DOCX_COMMENT_INSTRUCTION', message: wordComment.error });
+    const formulaFill = !wordComment && require('../services/document-editor/formula-fill').parseFormulaFill(editPrompt);
+    const slideText = !wordComment && require('../services/document-editing/slide-text-intent').parseSlideText(editPrompt);
+    const cellAssignments = !wordComment && !formulaFill && !slideText &&
+      /\b(?:celda|cell|casilla)\s+[A-Z]{1,3}\d/i.test(editPrompt) &&
+      require('../services/source-preserving-document-edit').parseXlsxCellAssignments(editPrompt);
+    const sectionSelection = req.body.fileIds?.length > 1 &&
+      require('../services/docx-engine/context-request').parseContextRequest(editPrompt)?.[0]?.kind === 'sectionReplace';
+    if ((req.body.sourceVersion === 'attached' && (req.body.followLatest || !submittedIds.length))
+      || ((req.body.sourceVersion === 'attached' || sectionSelection || ((original || wordComment || formulaFill || slideText || cellAssignments) && req.body.fileIds)) && (new Set(submittedIds).size !== req.body.fileIds.length
+        || req.body.fileIds.some(id => typeof id !== 'string' || !/^(?:[a-zA-Z0-9_-]{1,128}|artifact:[a-f0-9]{6,40})$/.test(id))))) {
+      return res.status(400).json({ error: 'DOCUMENT_EDIT_INVALID_SELECTION',
+        message: 'Selecciona los adjuntos originales antes de editar otra copia.' });
+    }
+
+    // A locally verified DOCX operation never calls a chat model. For a
+    // section command, check the entire selection before skipping provider
+    // setup. The editor resolves it again after reserving the turn.
+    const { coverRequest, isSingleWordCoverEdit } = require('../services/docx-engine/cover-request');
+    const localInstruction = !wordComment && fileIds.length <= 1 && require('../services/document-editor/chat-document-editor').localWordInstruction(editPrompt, { includeRejections: true });
+    const localFiles = fileIds.length === 1 && (coverRequest(editPrompt) || localInstruction)
+      ? [await loadUserFile(fileIds[0], userId).catch(() => null)].filter(Boolean) : null;
+    let historyWord = false;
+    if (sectionSelection || ((localInstruction || coverRequest(editPrompt)) &&
+        (!fileIds.length || (fileIds.length === 1 && /^artifact:/i.test(fileIds[0]))))) {
+      try {
+        historyWord = await require('../services/document-editor/chat-document-editor')
+          .hasOwnedWordTarget({ prisma, userId, chatId, fileIds, instruction: editPrompt, sourceVersion, followLatest: req.body.followLatest === true });
+      } catch {
+        return res.status(409).json({ error: 'DOCUMENT_VERSION_UNCERTAIN',
+          message: 'No pude confirmar qué versión corresponde a este chat. Revisa la copia antes de continuar.' });
+      }
+    }
+    const localWord = historyWord || isSingleWordCoverEdit(editPrompt, localFiles) ||
+      Boolean(localInstruction && /\.docx$/i.test(localFiles?.[0]?.originalName || localFiles?.[0]?.name || ''));
+
+    let pdfTarget, formulaTarget, slideTarget, cellTarget, commentTarget, versionTarget;
+    try {
+      const target = { prisma, userId, chatId, fileIds, instruction: editPrompt, sourceVersion, followLatest: req.body.followLatest === true };
+      if (wordComment) commentTarget = await editor.resolveWordCommentTarget(target);
+      else if (formulaFill) formulaTarget = await editor.resolveFormulaFillTarget(target);
+      else if (slideText) slideTarget = await editor.resolveSlideTextTarget(target);
+      else if (cellAssignments) cellTarget = await editor.resolveCellAssignmentTarget(target, cellAssignments);
+      else pdfTarget = await editor.resolvePdfHighlightTarget(target);
+      versionTarget = await editor.prepareEditVersion(target,
+        commentTarget || cellTarget || formulaTarget || slideTarget || pdfTarget, original?.source);
+    } catch (error) {
+      if (error.code === 'DOCUMENT_VERSION_UNCERTAIN' || error.code === 'DOCUMENT_VERSION_INVALID' ||
+          error.code === 'FILE_UNAVAILABLE' || error.code === 'FILE_TOO_LARGE') return unavailableVersion();
+      return res.status(409).json({ error: 'DOCUMENT_VERSION_UNCERTAIN',
+        message: wordComment ? 'Selecciona un solo archivo .docx disponible en este chat para comentar un párrafo.'
+          : cellAssignments ? 'Selecciona un único libro .xlsx disponible en este chat antes de cambiar las celdas.'
+          : formulaFill ? 'Selecciona un único libro .xlsx disponible en este chat antes de rellenar el rango.'
+          : slideText ? 'Selecciona una única presentación .pptx disponible en este chat antes de editar el texto.'
+            : 'Selecciona un único documento disponible en este chat antes de resaltar.' });
+    }
+    const localEdit = localWord || Boolean(commentTarget || pdfTarget || formulaTarget || slideTarget || cellTarget);
+
+    // Same model resolution as /generate: honor the picker, then provider,
+    // Custom connections, connection readiness and plan gating.
     const actualModel = isSiraMiniAlias(model) ? SIRA_MINI_PUBLIC_NAME : model;
     let actualProvider = resolveGenerateProvider(provider, model);
     let customConnection = null;
     try {
-      const custom = localWord ? null : await resolveCustomConnectionForTurn({ provider, model, prisma });
+      const custom = localEdit ? null : await resolveCustomConnectionForTurn({ provider, model, prisma });
       if (custom?.isCustom && !custom.connection) {
         return res.status(503).json({
           error: 'custom_connection_unavailable',
@@ -10194,7 +10955,7 @@ router.post(
         actualProvider = 'Custom';
       }
     } catch (_) { /* same fail-open as /generate */ }
-    if (!localWord && !customConnection && !providerConnectionReady(actualProvider)) {
+    if (!localEdit && !customConnection && !providerConnectionReady(actualProvider)) {
       return res.status(503).json({
         error: 'provider_unavailable',
         message: await unconfiguredModelMessage({ model, provider: actualProvider }),
@@ -10213,10 +10974,8 @@ router.post(
         upgradeRequired: true,
       });
     }
-    const { claimDocumentTurn, updateDocumentTurn, readReply, displayFiles } = require('../services/document-editor/document-turn');
     const editBudgetMs = Math.max(60_000, Number(process.env.SIRAGPT_DOCUMENT_EDIT_BUDGET_MS) || 8 * 60_000);
-    const followLatest = req.body.followLatest === true;
-    const attachmentIds = new Set(Array.isArray(req.body.attachmentIds) ? req.body.attachmentIds : fileIds);
+    const attachmentIds = new Set(Array.isArray(req.body.attachmentIds) ? req.body.attachmentIds : submittedIds);
     // Files inferred from history or the open preview are edit targets, not
     // uploads. Only user-supplied, owner-verified references go on the bubble.
     const processedFiles = displayFiles((localFiles || (await Promise.all(fileIds.map((id) =>
@@ -10225,11 +10984,11 @@ router.post(
     let toolCallMode = 'native';
     let claim;
     try {
-      claim = await claimDocumentTurn(prisma, { userId, chatId, idempotencyKey, streamId, prompt, fileIds,
-        model, provider, permission, followLatest, processedFiles, budgetMs: editBudgetMs }, async (tx) => {
+      claim = await claimDocumentTurn(prisma, { ...request, fileIds, sourceVersion,
+        submitted: request, processedFiles, budgetMs: editBudgetMs }, async (tx) => {
         const quota = await tryConsumePlanQuota({ userId, prisma: tx, user: req.user, hasAttachments: true });
         if (!quota.ok) return quota;
-        if (!localWord) {
+        if (!localEdit) {
           try {
             client = createProviderClientForRequest(actualProvider, req, { customConnection, model: actualModel }).client;
           } catch (clientErr) {
@@ -10250,10 +11009,7 @@ router.post(
     if (claim.status) return res.status(claim.status).json(claim.body);
     const documentTurn = claim.turn;
 
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
+    setSseHeaders(res);
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
     const send = (payload) => {
       if (res.writableEnded || res.destroyed) return;
@@ -10268,7 +11024,7 @@ router.post(
       try { res.write(': ping\n\n'); } catch (_) { /* client detached */ }
     }, 15000);
     const controller = new AbortController();
-    const controllerKey = `${userId}:${streamId}`;
+    const controllerKey = streamControlKey(userId, streamId, chatId, 'document');
     controller.__documentEdit = chatId;
     streamControllers.set(controllerKey, controller);
     // The edit answers — or fails with a clear message — well before the
@@ -10341,7 +11097,15 @@ router.post(
         chatId,
         fileIds,
         followLatest,
-        instruction: prompt,
+        sourceVersion,
+        copyNumber: documentTurn.copyNumber,
+        pdfTarget,
+        formulaTarget,
+        slideTarget,
+        cellTarget,
+        commentTarget,
+        versionTarget,
+        instruction: editPrompt,
         llm: { client, model: actualModel, provider: actualProvider, toolCallMode },
         signal: controller.signal,
         onEvent: (stage) => {
@@ -10425,24 +11189,45 @@ router.post(
 );
 
 router.post('/stop-stream', authenticateToken, async (req, res) => {
-  const { streamId } = req.body;
-  if (!streamId) {
-    return res.status(400).json({ error: 'streamId is required' });
-  }
+  const streamId = normalizeTurnIdentifier(req.body?.streamId);
   const uid = req.user?.id || req.user?.userId;
+  const scope = req.body?.scope;
+  const requestedKey = req.body?.idempotencyKey;
+  if (requestedKey != null && (scope !== 'chat' || !normalizeTurnIdentifier(requestedKey))) {
+    return res.status(400).json({ error: 'invalid_stream_target' });
+  }
+  if (!streamId || (req.body?.chatId != null && typeof req.body.chatId !== 'string') ||
+      (scope != null && !STREAM_SCOPES.includes(scope))) {
+    return res.status(400).json({ error: 'invalid_stream_target' });
+  }
   const chatId = String(req.body?.chatId || '').trim();
+  const { controller, key, ambiguous } = resolveStreamControl(streamControllers, { userId: uid, streamId, chatId, scope });
+  if (ambiguous) {
+    return res.status(200).json({ stopped: false, ambiguous: true, cancelledRunIds: [] });
+  }
 
-  // Caller-namespaced key so a user can only stop their own in-flight stream
-  // (no cross-tenant abort or collision between users reusing a streamId).
-  const controller = streamControllers.get(`${req.user.id}:${streamId}`);
-  const documentStopped = await stopPersistedDocumentTurn(uid, chatId, streamId, controller);
+  if (requestedKey && (!chatId || (controller && controller.__requestKey !== requestedKey.trim()))) {
+    return res.status(200).json({ stopped: false, alreadyFinished: true, cancelledRunIds: [] });
+  }
+  let remote = null;
+  if (!controller && scope === 'chat' && chatId && uid) {
+    remote = await turnStopRelay.requestStop(
+      streamControlKey(uid, streamId, chatId, scope), requestedKey?.trim(),
+    );
+  }
+  const documentStopped = (!scope || scope === 'document')
+    && await stopPersistedDocumentTurn(uid, chatId, streamId, controller);
   const documentOnly = req.body?.scope === 'document' || !!controller?.__documentEdit || documentStopped;
   if (controller && (!documentOnly || (chatId && controller.__documentEdit === chatId))) {
-    controller.abort();
-    streamControllers.delete(`${req.user.id}:${streamId}`);
-    // Turn failure tracker: an explicit Stop is the user's choice (read by
-    // the generate finally, which runs after this synchronous block).
+    // Abort listeners may synchronously write a final chunk. Publish the
+    // cause first so the generating route can fence that write as well.
     controller.__siraStopReason = String(req.body?.reason || 'user').slice(0, 40);
+    controller.abort();
+    // Persistence above can yield. A newer controller under the same
+    // caller key must survive a delayed Stop for its predecessor.
+    if (streamControllers.get(key) === controller) {
+      streamControllers.delete(key);
+    }
     try {
       const adStop = require('../services/agent-runner/engine-adapter');
       if (typeof adStop.abortCascade === 'function') {
@@ -10458,7 +11243,9 @@ router.post('/stop-stream', authenticateToken, async (req, res) => {
   // explicit Stop must also cancel the persisted run and settle any in-memory
   // approval promise; merely aborting fetch is not sufficient.
   const cancelledRunIds = [];
-  if (!documentOnly && chatId && uid && prisma.coworkRun) {
+  // Only legacy chat-wide cancellation reaches this branch. An exact
+  // chat turn must not affect unrelated approvals from the same chat.
+  if (!documentOnly && !scope && chatId && uid && prisma.coworkRun) {
     try {
       const coworkControl = require('../services/cowork/control-plane');
       const permissionManager = require('../services/agent-harness/permission-manager');
@@ -10486,7 +11273,10 @@ router.post('/stop-stream', authenticateToken, async (req, res) => {
     }
   }
 
-  const stopped = Boolean(controller?.signal.aborted || documentStopped || cancelledRunIds.length);
+  const stopped = Boolean(controller?.signal.aborted || documentStopped || cancelledRunIds.length || remote === 'confirmed');
+  if (!stopped && (remote === 'unconfirmed' || remote === 'unavailable')) {
+    return res.status(200).json({ stopped: false, unconfirmed: true, cancelledRunIds });
+  }
   if (!stopped) {
     // The client aborts its local fetch immediately before notifying the
     // backend, so this endpoint can legitimately arrive after cleanup.
@@ -13383,17 +14173,17 @@ router.post(
     body('provider').optional().isString(),
     body('model').optional().isString(),
     body('files').optional().isArray(),
-    body('streamId').optional().isString(),
+    turnIdentifier('streamId'),
   ],
   authenticateToken,
+  rejectInvalidTurn,
   async (req, res) => {
     const controller = new AbortController();
     const signal = controller.signal;
     const { streamId } = req.body;
-
-    if (streamId) {
-      streamControllers.set(`${req.user.id}:${streamId}`, controller);
-      console.log(`Web Dev Stream registered with ID: ${streamId}`);
+    const controllerKey = streamControlKey(req.user.id, streamId, req.body.chatId, 'webdev');
+    if (controllerKey && !claimStreamController(streamControllers, controllerKey, controller)) {
+      return res.status(409).json({ error: 'stream_in_progress' });
     }
 
     // Handle client disconnection. Use response close, not request
@@ -13411,12 +14201,6 @@ router.post(
     });
 
     try {
-      const errors = validationResult(req);
-      if (!errors.isEmpty()) {
-        controller.abort();
-        return res.status(400).json({ errors: errors.array() });
-      }
-
       const { prompt, chatId, provider = 'OpenAI', model = 'gpt-4o', files } = req.body;
       const displayPrompt = (req.body.displayPrompt || prompt).trim();
       const userId = req.user.id;
@@ -13582,10 +14366,7 @@ Every element should feel intentionally designed, polished, and premium. The use
       }
 
       // Set up streaming headers
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-      res.setHeader('X-Accel-Buffering', 'no');
+      setSseHeaders(res);
       res.flushHeaders();
 
       let fullResponseContent = '';
@@ -13752,9 +14533,8 @@ Every element should feel intentionally designed, polished, and premium. The use
         }
       }
     } finally {
-      if (streamId) {
-        streamControllers.delete(`${req.user.id}:${streamId}`);
-        console.log(`Web Dev Stream unregistered for ID: ${streamId}`);
+      if (controllerKey && streamControllers.get(controllerKey) === controller) {
+        streamControllers.delete(controllerKey);
       }
 
       if (!res.writableEnded) {

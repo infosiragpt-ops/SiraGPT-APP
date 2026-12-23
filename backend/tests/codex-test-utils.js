@@ -28,12 +28,12 @@ function matches(row, where) {
   });
 }
 
-function makeTable() {
+function makeTable(defaults = {}) {
   const rows = [];
   let n = 0;
   const api = {
     rows,
-    async create({ data }) { const row = { id: data.id || `id_${++n}`, createdAt: new Date(), updatedAt: new Date(), ...data }; rows.push(row); return { ...row }; },
+    async create({ data }) { const row = { ...defaults, id: data.id || `id_${++n}`, createdAt: new Date(), updatedAt: new Date(), ...data }; rows.push(row); return { ...row }; },
     async findUnique({ where }) { return rows.find((r) => matches(r, where)) ? { ...rows.find((r) => matches(r, where)) } : null; },
     async findFirst({ where = {}, orderBy }) {
       let out = rows.filter((r) => matches(r, where));
@@ -76,7 +76,7 @@ function sortBy(rows, orderBy) {
 /** In-memory Prisma fake covering the models the codex pipeline touches. */
 function makeFakePrisma({ user } = {}) {
   const db = {
-    codexProject: makeTable(),
+    codexProject: makeTable({ deletedAt: null, deleteAfter: null }),
     codexRun: makeTable(),
     codexEvent: makeTable(),
     codexAction: makeTable(),
@@ -94,7 +94,7 @@ function makeFakePrisma({ user } = {}) {
     if (!cp) return null;
     if (project && project.userId) {
       const proj = db.codexProject.rows.find((p) => p.id === cp.projectId);
-      if (!proj || proj.userId !== project.userId) return null;
+      if (!proj || !matches(proj, project)) return null;
     }
     return cp;
   };

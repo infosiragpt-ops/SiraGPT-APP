@@ -186,3 +186,18 @@ describe("ThinkingTrace · answer streaming and done", () => {
     expect(loader?.className).toContain("tabular-nums")
   })
 })
+
+it("keeps the saved trace of quick document exports and exposes the real steps on expansion", () => {
+  const { container } = renderEs(
+    <ThinkingTrace reasoning="" streaming={false} durationMs={118}
+      activity={[
+        { id: "d1", label: "Archivo creado", phase: "doc_render", tool: "pipeline", status: "done", durationMs: 93, stageId: "pipe:doc_render:1" },
+        { id: "d2", label: "Comprobaciones realizadas", phase: "doc_check", tool: "verify", status: "done", durationMs: 25, stageId: "pipe:doc_check:2" },
+      ]}
+      answer={{ streaming: false, text: "Documento listo" }} />,
+  )
+  const toggle = container.querySelector("[data-thinking-collapsed='done'] button") as HTMLButtonElement
+  expect(toggle).toBeTruthy()
+  fireEvent.click(toggle)
+  expect(container.textContent).toContain("Comprobaciones realizadas")
+})

@@ -3,6 +3,7 @@
   "version": "0.4.4",
   "private": true,
   "scripts": {
+    "postinstall": "node backend/scripts/selector-dom-adapter.cjs",
     "predev": "node scripts/prepare-code-editor.cjs",
     "prebuild": "node scripts/prepare-code-editor.cjs",
     "dev": "next dev",
@@ -21,6 +22,7 @@
     "pretest": "cd backend && npx prisma generate",
     "test": "rm -rf .test-dist && node ./node_modules/typescript/bin/tsc -p tests/tsconfig.json && node --require ./tests/register-ts-paths.cjs --test \".test-dist/tests/**/*.test.js\"",
     "test:unit": "NODE_ENV=test vitest run",
+    "test:workspace": "node scripts/workspace-qa/check.cjs",
     "test:unit:watch": "vitest",
     "test:e2e": "playwright test",
     "test:e2e:docs": "playwright test --config=playwright.docs.config.ts",
@@ -199,7 +201,7 @@
     "@types/nodemailer": "^6.4.17",
     "ai": "6.0.168",
     "autoprefixer": "^10.4.20",
-    "axios": "^1.20.0",
+    "axios": "^1.23.0",
     "bcryptjs": "^3.0.2",
     "chart.js": "^4.5.0",
     "cheerio": "^1.0.0-rc.12",
@@ -223,7 +225,7 @@
     "katex": "^0.16.27",
     "lowlight": "^1.20.0",
     "lucide-react": "^0.454.0",
-    "mammoth": "^1.6.0",
+    "mammoth": "^1.13.1",
     "marked": "^16.4.2",
     "mediabunny": "1.65.2",
     "mercadopago": "^2.8.0",
@@ -241,6 +243,7 @@
     "pdfjs-dist": "4.8.69",
     "plotly.js-basic-dist-min": "^3.5.0",
     "posthog-js": "^1.386.8",
+    "pptxgenjs": "4.0.1",
     "react": "^18",
     "react-dom": "^18",
     "react-is": "^19.2.3",
@@ -338,6 +341,11 @@
     "npm-normalize-package-bin": "3.0.0",
     "follow-redirects": "^1.16.2",
     "cross-spawn": "^7.1.1",
-    "unzipper": "0.12.5"
+    "unzipper": "0.12.5",
+    "pptxgenjs": {
+      "image-size": "2.4.0"
+    },
+    "domutils": "4.1.2",
+    "parse5": "8.1.1"
   }
 }

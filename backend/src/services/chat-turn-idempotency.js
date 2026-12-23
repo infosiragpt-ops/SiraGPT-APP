@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { normalizeTurnIdentifier } = require('../utils/turn-identifier');
 
 const MESSAGE_IDEMPOTENCY_HASH_FIELD = 'idempotencyRequestHash';
 
@@ -20,12 +21,14 @@ function normalizeTurnKey(value) {
 }
 
 function resolveTurnIdentity({ idempotencyKey, streamId } = {}) {
-  const explicitKey = normalizeTurnKey(idempotencyKey);
+  const explicitKey = normalizeTurnIdentifier(idempotencyKey);
   if (explicitKey) {
     return { kind: 'idempotencyKey', value: explicitKey };
   }
 
-  const explicitStreamId = normalizeTurnKey(streamId);
+  // A malformed primary key must not silently change the identity basis.
+  if (idempotencyKey != null) return null;
+  const explicitStreamId = normalizeTurnIdentifier(streamId);
   if (explicitStreamId) {
     return { kind: 'streamId', value: explicitStreamId };
   }
@@ -52,15 +55,16 @@ function metadataMatchesTurnIdentity(metadata, identityInput) {
   if (!identity || !metadata || typeof metadata !== 'object') return false;
 
   if (identity.kind === 'idempotencyKey') {
-    return normalizeTurnKey(metadata.idempotencyKey) === identity.value;
+    return normalizeTurnIdentifier(metadata.idempotencyKey) === identity.value;
   }
 
-  const storedStreamId = normalizeTurnKey(metadata.streamId);
-  if (storedStreamId) return storedStreamId === identity.value;
+  if (metadata.streamId != null && metadata.streamId !== '') {
+    return normalizeTurnIdentifier(metadata.streamId) === identity.value;
+  }
 
   // Older rows used the stream id as their idempotencyKey. Keep retries for
   // those rows safe without treating a content fingerprint as an identity.
-  return normalizeTurnKey(metadata.idempotencyKey) === identity.value;
+  return normalizeTurnIdentifier(metadata.idempotencyKey) === identity.value;
 }
 
 function findDuplicateMessageByIdempotency(
@@ -68,12 +72,12 @@ function findDuplicateMessageByIdempotency(
   idempotencyKey,
   parseMetadata = (value) => value,
 ) {
-  const explicitKey = normalizeTurnKey(idempotencyKey);
+  const explicitKey = normalizeTurnIdentifier(idempotencyKey);
   if (!explicitKey || !Array.isArray(messages)) return null;
 
   return messages.find((message) => {
     const metadata = parseMetadata(message?.metadata);
-    return normalizeTurnKey(metadata?.idempotencyKey) === explicitKey;
+    return normalizeTurnIdentifier(metadata?.idempotencyKey) === explicitKey;
   }) || null;
 }
 
@@ -253,7 +257,7 @@ function buildMessageIdempotencyScopeKey({
   chatId,
   idempotencyKey,
 } = {}) {
-  const explicitKey = normalizeTurnKey(idempotencyKey);
+  const explicitKey = normalizeTurnIdentifier(idempotencyKey);
   if (!explicitKey || !userId || !chatId) return null;
 
   return `chat-message:${JSON.stringify([

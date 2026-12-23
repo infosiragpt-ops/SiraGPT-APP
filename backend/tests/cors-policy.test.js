@@ -12,6 +12,7 @@ const express = require("express");
 const request = require("supertest");
 
 const {
+  createCredentialedCorsDelegate,
   createCredentialedCorsOptions,
   resolveAllowedOrigins,
   makeOriginCallback,
@@ -166,6 +167,53 @@ describe("validateAllowedOrigins", () => {
 });
 
 describe("credentialed browser contract", () => {
+  test("only an approved browser can read the three stream recovery headers on the two generation routes", async () => {
+    const trusted = "https://workspace.example.test";
+    const foreign = "https://other.example.test";
+    const app = express();
+    app.use(cors(createCredentialedCorsDelegate([trusted])));
+    let calls = 0;
+    app.use((_req, res) => {
+      calls += 1;
+      res.set({
+        "X-Stream-Id": "synthetic",
+        "X-Stream-Cursor": "synthetic:3",
+        "X-Stream-Replay": "get",
+        "X-Other-Metadata": "hidden",
+      }).send("data: [DONE]\n\n");
+    });
+    app.use((err, _req, res, _next) => res.sendStatus(err.status || 500));
+
+    for (const [method, path] of [["post", "/api/ai/generate"], ["get", "/api/ai/generate/replay?chatId=demo"]]) {
+      const accepted = await request(app)[method](path).set("Origin", trusted).expect(200);
+      assert.equal(accepted.headers["access-control-allow-origin"], trusted);
+      assert.equal(accepted.headers["access-control-allow-credentials"], "true");
+      const exposed = (accepted.headers["access-control-expose-headers"] || "").split(",").map(h => h.trim()).sort();
+      assert.deepEqual(exposed, ["X-Stream-Cursor", "X-Stream-Id", "X-Stream-Replay"]);
+      const rejected = await request(app)[method](path).set("Origin", foreign).expect(403);
+      assert.equal(rejected.headers["access-control-allow-origin"], undefined);
+      assert.equal(rejected.headers["access-control-allow-credentials"], undefined);
+      assert.equal(rejected.headers["access-control-expose-headers"], undefined);
+    }
+    assert.equal(calls, 2);
+    const direct = await request(app).get("/api/ai/generate/replay").expect(200);
+    assert.equal(direct.headers["access-control-expose-headers"], undefined);
+    const preflight = await request(app).options("/api/ai/generate/replay")
+      .set("Origin", trusted)
+      .set("Access-Control-Request-Method", "GET")
+      .set("Access-Control-Request-Headers", "last-event-id")
+      .expect(200);
+    assert.equal(preflight.headers["access-control-expose-headers"], undefined);
+    assert.equal(preflight.headers["access-control-allow-headers"], "last-event-id");
+    assert.equal(preflight.headers["access-control-allow-methods"], "GET,HEAD,PUT,PATCH,POST,DELETE");
+    assert.equal(calls, 3);
+    for (const [method, path] of [["get", "/api/ai/generate"], ["post", "/api/ai/generate/replay"],
+      ["get", "/api/ai/generate/replay/extra"], ["get", "/api/chats/demo"]]) {
+      const other = await request(app)[method](path).set("Origin", trusted).expect(200);
+      assert.equal(other.headers["access-control-expose-headers"], undefined);
+    }
+  });
+
   test("reflects only an exact trusted origin and emits credential headers", async () => {
     const app = express();
     app.use(cors(createCredentialedCorsOptions(["https://siragpt.com"])));

@@ -27,6 +27,8 @@
  * use into planning defeats the purpose of separating them.
  */
 
+const { throwIfAborted } = require('../../utils/abort-signal');
+
 const DEFAULT_MODEL = 'gpt-4o-mini';
 const MAX_STEPS = 8;
 const MIN_STEPS = 1;
@@ -127,7 +129,7 @@ function validatePlan(parsed) {
  * Throws on LLM errors (caller decides how to fallback — usually by
  * downgrading thinking level to 'low' and running bare ReAct instead).
  */
-async function plan(openai, { goal, tools = [], model = DEFAULT_MODEL, context = null }) {
+async function plan(openai, { goal, tools = [], model = DEFAULT_MODEL, context = null, signal }) {
   if (!openai) throw new Error('planner.plan: openai client required');
   if (!goal) throw new Error('planner.plan: goal required');
 
@@ -146,13 +148,15 @@ async function plan(openai, { goal, tools = [], model = DEFAULT_MODEL, context =
     messages.push({ role: 'user', content: goal });
   }
 
+  throwIfAborted(signal);
   const resp = await openai.chat.completions.create({
     model,
     messages,
     response_format: { type: 'json_object' },
     temperature: 0.2,
     max_tokens: 900,
-  });
+  }, signal ? { signal } : undefined);
+  throwIfAborted(signal);
 
   const raw = resp.choices?.[0]?.message?.content || '';
   const parsed = extractJSON(raw);

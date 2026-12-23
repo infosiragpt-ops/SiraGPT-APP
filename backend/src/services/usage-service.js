@@ -1,5 +1,37 @@
-const { encoding_for_model } = require("tiktoken"); // import tiktoken
+const { encoding_for_model, get_encoding_name_for_model } = require("tiktoken");
 const prisma = require("../config/database");
+
+// Compiling a vocabulary for every count blocks the event loop. Keep only
+// two WASM encoders per worker, keyed by tiktoken's canonical vocabulary.
+// No prompt, model input, token array or count survives a call here.
+const encoders = new Map();
+const MAX_ENCODERS = 2;
+const DEFAULT_TEXT_MODEL = "gpt-3.5-turbo";
+
+function releaseEncoder(name) {
+    const encoder = encoders.get(name);
+    encoders.delete(name);
+    // A cleanup error must not mask the encoding error or poison the cache.
+    try { encoder.free(); } catch { /* already unusable */ }
+}
+
+function countText(text, model) {
+    const name = get_encoding_name_for_model(model);
+    let encoder = encoders.get(name);
+    if (encoder) {
+        encoders.delete(name); // Move this vocabulary to the most recent position.
+    } else {
+        if (encoders.size >= MAX_ENCODERS) releaseEncoder(encoders.keys().next().value);
+        encoder = encoding_for_model(model);
+    }
+    encoders.set(name, encoder);
+    try {
+        return encoder.encode(text).length;
+    } catch (error) {
+        releaseEncoder(name);
+        throw error;
+    }
+}
 
 const usageService = {
     /**
@@ -33,23 +65,6 @@ const usageService = {
     },
 
     /**
-     * Calculates tokens for text-based AI models (Gemini, OpenAI).
-     * Uses tiktoken for accurate calculation.
-     */
-    // calculateTextTokens(text, model = "gpt-3.5-turbo") {
-    //     try {
-    //         const enc = encoding_for_model(model);
-    //         const tokens = enc.encode(text);
-    //         enc.free(); // cleanup
-    //         return tokens.length;
-    //     } catch (err) {
-    //         console.error("Error calculating tokens:", err);
-    //         // fallback to rough estimate
-    //         return Math.ceil(text.length / 4);
-    //     }
-    // },
-
-    /**
      * Mapeo de nombres de modelo "lógicos" (los que viajan por nuestro chat
      * — claude-opus-4-7, deepseek-v4-flash, gemini-2.5-pro, gpt-5, …) al
      * encoder de tiktoken más cercano. tiktoken solo trae tokenizers de
@@ -79,16 +94,16 @@ const usageService = {
         return modelName;
     },
 
-    calculateTextTokens(text, modelName = "gpt-3.5-turbo") {
+    warmDefaultTextEncoder() {
+        countText("", this._resolveTiktokenModel(DEFAULT_TEXT_MODEL));
+    },
+
+    calculateTextTokens(text, modelName = DEFAULT_TEXT_MODEL) {
         const modelForTiktoken = this._resolveTiktokenModel(modelName);
         try {
-            const enc = encoding_for_model(modelForTiktoken);
-            const tokens = enc.encode(text);
-            enc.free();
-            return tokens.length;
+            return countText(text, modelForTiktoken);
         } catch (err) {
-            // Solo llegamos aquí si tiktoken no conoce ni siquiera 'gpt-4',
-            // lo que no debería pasar nunca. Usamos el fallback gross.
+            // Preserve the existing estimate for unsupported models or input.
             if (process.env.LOG_TIKTOKEN_FALLBACK === '1') {
                 console.warn(`Tiktoken fallback for '${modelForTiktoken}' (from '${modelName}'): ${err?.message || err}`);
             }

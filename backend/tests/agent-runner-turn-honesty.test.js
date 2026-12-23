@@ -138,9 +138,9 @@ test('a failed selected provider stops the document loop with E_PROVIDER', async
 test('/api/doc/generate streams the runner rows as stage v2 and stores the timeline with the reply', () => {
   const doc = fs.readFileSync(path.join(__dirname, '..', 'src/routes/doc.js'), 'utf8');
   assert.match(doc, /const frame = \{ \.\.\.ev, type: 'stage', label: ev\.label \|\| 'Agente trabajando' \};\s*docTrace\.push\(frame\);\s*send\(frame\);/);
-  assert.match(doc, /persistSuccess\(chatId, req\.user\.id, displayPrompt, content, file, \{\s*agentMetadata: docTrace\.toMetadata\(\),/);
-  assert.match(doc, /persistFailure\(chatId, req\.user\.id, displayPrompt, reason, \{\s*agentMetadata: docTrace\.toMetadata\(\),/);
-  assert.match(doc, /\.\.\.\(agentMetadata \? \{ agentMetadata \} : \{\}\),/);
+  const transcript = fs.readFileSync(path.join(__dirname, '..', 'src/services/document-chat-turn.js'), 'utf8');
+  assert.match(doc, /req\.documentTurn\.persist\(\{\s*content: body, file: success \? file : null, format,\s*signal: controller\.signal, agentMetadata: docTrace\.toMetadata\(\),/);
+  assert.match(transcript, /role: 'ASSISTANT', content,[\s\S]{0,300}\.\.\.\(agentMetadata \? \{ agentMetadata \} : \{\}\),/);
   assert.match(doc, /code: agentRunnerResult\.reason === 'E_PROVIDER' \? 'E_PROVIDER' : 'agent_runner_failed'/);
 });
 
@@ -294,4 +294,41 @@ test('the picked model reaches a direct provider with its native id, never the a
   const { resolveDocAgentCandidates } = require('../src/services/doc-agent/llm-runtime');
   const first = resolveDocAgentCandidates({ model: runner.runnerModelSpec('DeepSeek', 'deepseek/deepseek-v4-pro'), env: { DEEPSEEK_API_KEY: 'k' } })[0];
   assert.deepEqual([first.provider, first.model], ['DeepSeek', 'deepseek-v4-pro']);
+});
+
+test('a standalone workbook gets a fresh sandbox and never loads prior files while the original workspace survives', async (t) => {
+  const { createSandbox } = require('../src/services/doc-agent/sandbox');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'sira-fresh-document-'));
+  const prev = process.env.SIRAGPT_AGENT_WORKSPACE_DIR;
+  process.env.SIRAGPT_AGENT_WORKSPACE_DIR = base;
+  t.after(() => {
+    if (prev === undefined) delete process.env.SIRAGPT_AGENT_WORKSPACE_DIR; else process.env.SIRAGPT_AGENT_WORKSPACE_DIR = prev;
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+  const chatId = 'independent-workbook';
+  const seed = await createSandbox({ driver: 'local', persistKey: chatId });
+  await seed.writeFile('outputs/old.xlsx', Buffer.from('older private document'));
+  await seed.destroy();
+  const queries = [];
+  const reads = async () => { queries.push('old'); return []; };
+  const prompts = [];
+  const client = { chat: { completions: { create: async (payload) => {
+    prompts.push(JSON.stringify(payload.messages));
+    return { choices: [{ message: { role: 'assistant', content: 'Sin archivo.' } }] };
+  } } } };
+  const out = await runner.runAgentRunnerForDocRoute({
+    chatId, userId: 'fake-owner', driver: 'local', maxIterations: 1, client,
+    prisma: { generatedArtifact: { findMany: reads }, message: { findMany: reads } },
+    standaloneDocument: true, conversationContext: { content: 'stale-question-content' },
+    prompt: 'Crea un Excel de ventas con fórmulas de margen y dos gráficos',
+  });
+  assert.ok(out?.agentRunnerClaimed, 'the document engine handled the turn');
+  assert.equal(out.file, undefined);
+  assert.ok(prompts.length);
+  assert.doesNotMatch(prompts.join(' '), /stale-question-content|old\.xlsx|older private document/);
+  assert.deepEqual(queries, []);
+  const after = await createSandbox({ driver: 'local', persistKey: chatId });
+  try {
+    assert.equal(String(await after.readFile('outputs/old.xlsx')), 'older private document');
+  } finally { await after.destroy(); }
 });

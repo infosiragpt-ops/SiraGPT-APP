@@ -534,3 +534,163 @@ test('plan-handoff helpers count steps and classify transient LLM errors', () =>
   assert.equal(siraCode.isTransientLlmError({ code: 'ECONNRESET', message: 'fetch failed' }), true);
   assert.equal(siraCode.isTransientLlmError({ status: 503, message: 'unavailable' }), true);
 });
+
+test('cancellation is per prompt, reaches a combined signal and discards a late provider reply', async () => {
+  const userId = 'u-combined';
+  const { id } = await siraCode.create({ userId });
+  const transport = new AbortController();
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const first = siraCode.prompt(id, 'revisa el archivo', {
+    userId,
+    signal: transport.signal,
+    llmTurn: ({ signal }) => {
+      started.resolve(signal);
+      return gate.promise;
+    },
+  });
+  const signal = await started.promise;
+  siraCode.abort(id, userId);
+  gate.resolve({ text: 'late reply', toolCalls: [] });
+  assert.equal((await first).status, 'cancelled');
+  assert.equal(signal.aborted, true);
+  assert.equal(transport.signal.aborted, false);
+  const session = siraCode.getSession(id);
+  assert.equal(session.abort, null);
+  assert.equal(session.messages.some(m => m.content === 'late reply'), false);
+  for (let i = 0; i < 2; i++) {
+    const controller = new AbortController();
+    const result = await siraCode.prompt(id, 'revisa el archivo', {
+      userId, signal: controller.signal,
+      llmTurn: async () => {
+        controller.abort();
+        return { text: 'late again', toolCalls: [] };
+      },
+    });
+    assert.equal(result.status, 'cancelled');
+  }
+  assert.equal(session.events.filter(ev => ev.label === 'Cancelado').length, 3);
+  const next = await siraCode.prompt(id, 'escribe hola.txt', { userId, llmTurn: scriptedWriteLlm() });
+  assert.equal(next.status, 'idle');
+  assert.equal((await siraCode.readFile(id, 'hola.txt', userId)).content, 'hola');
+});
+
+test('a cancelled provider cannot schedule tools and a new turn starts with a fresh controller', async () => {
+  const userId = 'u-fresh';
+  const { id } = await siraCode.create({ userId });
+  const first = await siraCode.prompt(id, 'escribe tarde.txt', {
+    userId,
+    llmTurn: async () => {
+      siraCode.abort(id, userId);
+      return scriptedWriteLlm('tarde.txt')();
+    },
+  });
+  assert.equal(first.status, 'cancelled');
+  const second = await siraCode.prompt(id, 'escribe ahora.txt', {
+    userId, llmTurn: scriptedWriteLlm('ahora.txt'),
+  });
+  assert.equal(second.status, 'idle');
+  assert.equal((await siraCode.readFile(id, 'ahora.txt', userId)).content, 'hola');
+  assert.equal(fs.existsSync(path.join(siraCode.getSession(id).workspace.root, 'tarde.txt')), false);
+});
+
+test('a busy session rejects interleaved prompts and agent switches before mutation, other sessions can work', async () => {
+  const userId = 'u-inflight';
+  const { id } = await siraCode.create({ userId });
+  const original = siraCode.get(id, userId).agent;
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const running = siraCode.prompt(id, 'revisa hola.txt', {
+    userId, permission: 'read',
+    llmTurn: () => { started.resolve(); return gate.promise; },
+  });
+  await started.promise;
+  try {
+    const denied = { code: 'session_busy', status: 409 };
+    const opts = { agent: 'planificar', userId, permission: 'full', llmTurn: scriptedWriteLlm() };
+    await assert.rejects(siraCode.prompt(id, 'escribe hola.txt', { ...opts, userId: 'another' }), { status: 404 });
+    await assert.rejects(siraCode.prompt(id, 'escribe hola.txt', opts), denied);
+    assert.throws(() => siraCode.switchAgent(id, 'planificar', userId), denied);
+    assert.equal(siraCode.get(id, userId).agent, original);
+    assert.equal(siraCode.getSession(id).permission, 'read');
+    const other = await siraCode.create({ userId });
+    assert.equal((await siraCode.prompt(other.id, 'escribe hola.txt', opts)).toolResults[0].ok, true);
+  } finally {
+    gate.resolve({ text: 'leído', toolCalls: [] });
+    await running;
+  }
+  assert.equal(fs.existsSync(path.join(siraCode.getSession(id).workspace.root, 'hola.txt')), false);
+});
+
+test('unresolved approvals expire on cancellation, next prompt or agent change', async () => {
+  const userId = 'u-stale';
+  for (const action of ['abort', 'switch', 'prompt']) {
+    const { id } = await siraCode.create({ userId, agent: 'construir' });
+    await siraCode.prompt(id, 'escribe hola.txt', { userId, permission: 'protected', llmTurn: scriptedWriteLlm() });
+    const [pending] = siraCode.get(id, userId).pendingPermissions;
+    assert.ok(pending);
+    if (action === 'abort') siraCode.abort(id, userId);
+    else if (action === 'switch') siraCode.switchAgent(id, 'planificar', userId);
+    else await siraCode.prompt(id, 'revisa el directorio', { userId });
+    assert.deepEqual(siraCode.get(id, userId).pendingPermissions, []);
+    await assert.rejects(siraCode.resolvePermission(id, pending.permissionId, 'allow', userId), { code: 'permission_not_found' });
+    assert.equal(fs.existsSync(path.join(siraCode.getSession(id).workspace.root, 'hola.txt')), false);
+  }
+});
+
+test('omission preserves restrictive modes and never inherits full after a turn', async () => {
+  const userId = 'u-default';
+  for (const permission of ['read', 'protected', 'workspace', 'full']) {
+    const { id } = await siraCode.create({ userId, agent: 'planificar' });
+    await siraCode.prompt(id, 'revisa el proyecto', { userId, permission });
+    const next = await siraCode.prompt(id, 'escribe hola.txt', { userId, llmTurn: scriptedWriteLlm() });
+    assert.equal(siraCode.getSession(id).permission, permission === 'full' ? 'default' : permission);
+    assert.equal(next.toolResults[0].ok, false);
+    assert.equal(fs.existsSync(path.join(siraCode.getSession(id).workspace.root, 'hola.txt')), false);
+  }
+});
+
+test('hung model does not keep the workspace busy after cancellation or write when it eventually replies', { timeout: 3000 }, async () => {
+  const userId = 'u-hang';
+  const { id } = await siraCode.create({ userId });
+  const started = Promise.withResolvers();
+  const late = Promise.withResolvers();
+  const first = siraCode.prompt(id, 'escribe archivo.txt', {
+    userId,
+    llmTurn: () => { started.resolve(); return late.promise; },
+  });
+  await started.promise;
+  siraCode.abort(id, userId);
+  siraCode.abort(id, userId);
+  assert.equal((await first).status, 'cancelled');
+  await siraCode.prompt(id, 'escribe archivo.txt', { userId, llmTurn: scriptedWriteLlm('archivo.txt', 'actual') });
+  late.resolve(await scriptedWriteLlm('archivo.txt', 'tarde')());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(siraCode.getSession(id).events.filter(ev => ev.label === 'Cancelado').length, 1);
+  assert.equal((await siraCode.readFile(id, 'archivo.txt', userId)).content, 'actual');
+});
+
+test('only the owner can consume the captured version of a permission once, without interleaved changes', async () => {
+  const userId = 'u-consume';
+  const { id } = await siraCode.create({ userId, agent: 'construir' });
+  const args = { path: 'inicial.txt', content: 'original' };
+  await siraCode.prompt(id, 'crea inicial.txt', { userId, permission: 'protected',
+    llmTurn: async ({ step }) => step === 0 ? { toolCalls: [{ name: 'write', arguments: args }] } : { text: 'fin' },
+  });
+  const [pending] = siraCode.get(id, userId).pendingPermissions;
+  const { permissionId } = pending;
+  args.path = 'tarde.txt';
+  args.content = 'otro';
+  for (const principal of [null, '', undefined, 'other']) {
+    await assert.rejects(siraCode.resolvePermission(id, permissionId, 'always', principal), { status: 404 });
+  }
+  const running = siraCode.resolvePermission(id, permissionId, 'allow', userId);
+  const busy = { status: 409, code: 'session_busy' };
+  assert.throws(() => siraCode.switchAgent(id, 'planificar', userId), busy);
+  await assert.rejects(siraCode.prompt(id, 'otro turno', { userId, permission: 'full' }), busy);
+  await assert.rejects(siraCode.resolvePermission(id, permissionId, 'always', userId), busy);
+  assert.ok((await running).result.ok);
+  await assert.rejects(siraCode.resolvePermission(id, permissionId, 'allow', userId), { status: 404 });
+  assert.equal((await siraCode.readFile(id, 'inicial.txt', userId)).content, 'original');
+  assert.equal(fs.existsSync(path.join(siraCode.getSession(id).workspace.root, 'tarde.txt')), false);
+});

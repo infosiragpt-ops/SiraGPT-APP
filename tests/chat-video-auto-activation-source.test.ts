@@ -166,7 +166,7 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       composerSurface,
-      /onClick=\{onSend\}/,
+      /onClick=\{primaryClick\(onSend\)\}/,
       "the primary button must always send — never open Voice Studio"
     )
     assert.doesNotMatch(
@@ -174,9 +174,10 @@ describe("chat video auto-activation source contract", () => {
       /const action = canSend[\s\S]{0,80}openGrokVoicePanel/,
       "no composer variant should route its primary action to Voice Studio"
     )
+    assert.match(composerSurface, /const blocked = busy \|\| Boolean\(holdLabel\)/)
     assert.match(
       composerSurface,
-      /disabled=\{!canSend \|\| busy\}/,
+      /disabled=\{!canSend \|\| blocked\}/,
       "empty prompt-driven video sends should be disabled in the shared primary action"
     )
   })
@@ -337,7 +338,7 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       composerSurface,
-      /if \(canSend\)/,
+      /onClick=\{primaryClick\(onStop\)\}[\s\S]{0,1100}\{canSend && \([\s\S]{0,170}onClick=\{primaryClick\(onSend\)\}/,
       "A new instruction must be accepted while voice work continues"
     )
     assert.match(

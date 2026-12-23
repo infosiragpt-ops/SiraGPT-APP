@@ -21,7 +21,7 @@ describe("chat cancellation before intent classification completes", () => {
 
     assert.ok(controllerIndex >= 0 && controllerIndex < classifyIndex)
     assert.ok(firstFenceIndex > classifyIndex)
-    assert.match(addMessage, /markChatStreaming\(activeChat\.id, streamId, controller\)/)
+    assert.match(addMessage, /markChatStreaming\(activeChat\.id, streamId, controller, turnIdempotencyKey\)/)
     assert.match(addMessage, /controller\.signal\.aborted[\s\S]*?cancelled\.name = 'AbortError'/)
 
     const endpoints = [

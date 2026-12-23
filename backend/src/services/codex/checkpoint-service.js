@@ -22,6 +22,7 @@ const {
   startRunBranch,
 } = require('./git-workflow');
 
+const { lockOwnedProject } = require('./project-mutation');
 const defaultPrisma = (() => {
   try { return require('../../config/database'); } catch { return null; }
 })();
@@ -635,7 +636,7 @@ async function rollbackCheckpoint({
   const cp = await db.codexCheckpoint.findFirst({
     where: {
       id: checkpointId,
-      project: { userId },
+      project: { userId, deletedAt: null },
       ...(expectedProjectId ? { projectId: expectedProjectId } : {}),
       ...(expectedRunId ? { runId: expectedRunId } : {}),
     },
@@ -644,6 +645,7 @@ async function rollbackCheckpoint({
   if (!isValidSha(cp.commitSha)) return { error: 'invalid_sha', status: 400 };
   const projectId = cp.projectId;
   return withProjectMutationLock(db, projectId, async (lockedDb) => {
+    if (!await lockOwnedProject(lockedDb, projectId, userId)) return { error: 'not_found', status: 404 };
     // Recheck after taking the same project lock used by createRun. The count
     // and the reset are now one serialized mutation, not a TOCTOU pair.
     const active = await activeRunGuard(lockedDb, projectId);
@@ -695,7 +697,7 @@ async function restoreWorkspaceSha({ projectId, commitSha, deps = {} }) {
 async function getCheckpointDiff({ checkpointId, userId, deps = {} }) {
   const { runner, prisma = defaultPrisma } = deps;
   const db = requireDb(prisma);
-  const cp = await db.codexCheckpoint.findFirst({ where: { id: checkpointId, project: { userId } } });
+  const cp = await db.codexCheckpoint.findFirst({ where: { id: checkpointId, project: { userId, deletedAt: null } } });
   if (!cp) return { error: 'not_found', status: 404 };
   if (!isValidSha(cp.commitSha)) return { error: 'invalid_sha', status: 400 };
   const projectId = cp.projectId;
@@ -716,7 +718,7 @@ async function getCheckpointDiff({ checkpointId, userId, deps = {} }) {
 async function listCheckpoints({ projectId, userId, prisma = defaultPrisma }) {
   const db = requireDb(prisma);
   if (!db.codexProject) throw new Error('database unavailable');
-  const project = await db.codexProject.findFirst({ where: { id: projectId, userId } });
+  const project = await db.codexProject.findFirst({ where: { id: projectId, userId, deletedAt: null } });
   if (!project) return null; // not owned → route 404
   const rows = await db.codexCheckpoint.findMany({
     where: { projectId },

@@ -35,18 +35,35 @@ function truncate(str, max = MAX_OUTPUT_CHARS) {
  * Build the 4 sandbox document tools bound to a specific sessionId.
  *
  * @param {string} sessionId
+ * @param {string} userId authenticated owner, supplied by the turn
  * @returns {Array<ToolDef>} — array of tool definition objects ready for
  *   registry.register() in run-agent-turn.js
  */
-function buildSandboxDocTools(sessionId) {
+function buildSandboxDocTools(sessionId, userId) {
   const sess = sandbox.getSession(sessionId);
-  if (!sess) throw new Error(`sandbox_doc_tools: session ${sessionId} not found`);
+  if (!sess || !userId || sess.userId !== userId) throw new Error('sandbox_session_unavailable');
   const { workdir } = sess;
+  // Per-turn, server-owned receipts. An explicit occurrence is meaningful
+  // only on the same revision the caller inspected.
+  const known = new Map();
+  const unavailable = () => ({ ok: false, error: 'session_not_found' });
+  const active = () => sandbox.getSession(sessionId) === sess && sess.userId === userId;
+  function remember(file, result) {
+    if (!result.ok) {
+      if (result.error === 'changed_since_read') known.delete(file);
+      return result;
+    }
+    const { sha256, ...visible } = result;
+    if (sha256) known.set(file, { sha256, truncated: Boolean(visible.truncated) });
+    return visible;
+  }
 
   return [
     // ── sandbox_bash ────────────────────────────────────────────────────────
     {
       name: 'sandbox_bash',
+      cacheable: false,
+      readOnly: false,
       description: [
         'Run a bash or Python command inside the document editing sandbox.',
         'The working directory is already set to the session workdir containing the uploaded file.',
@@ -71,7 +88,9 @@ function buildSandboxDocTools(sessionId) {
       humanDescription: (args) => `Ejecutando ${args.language || 'python'} en sandbox`,
       timeoutMs: EXEC_TIMEOUT_MS + 5_000,
       execute: async ({ language, code, timeoutMs }) => {
+        if (!active()) return unavailable();
         sandbox.touchSession(sessionId);
+        known.clear();
 
         // No chdir preamble: the local backend already runs with cwd=workdir,
         // and the remote backend syncs workdir files into the container's
@@ -85,6 +104,7 @@ function buildSandboxDocTools(sessionId) {
           workdir,
         }, { ...process.env, SANDBOX_PREFERENCE: process.env.SANDBOX_DOC_TOOLS_PREFERENCE || 'remote,local' });
 
+        if (!active()) return unavailable();
         sandbox.touchSession(sessionId);
 
         return {
@@ -101,6 +121,8 @@ function buildSandboxDocTools(sessionId) {
     // ── sandbox_read ────────────────────────────────────────────────────────
     {
       name: 'sandbox_read',
+      cacheable: false,
+      readOnly: true,
       description: [
         'Read a text file from the sandbox workdir.',
         'Returns the file contents (UTF-8). Binary files (docx, xlsx, pdf) should be',
@@ -117,16 +139,19 @@ function buildSandboxDocTools(sessionId) {
       }),
       humanDescription: (args) => `Leyendo ${args.path} del sandbox`,
       execute: async ({ path: filePath, maxBytes }) => {
-        sandbox.touchSession(sessionId);
-        return sandbox.readFile(sessionId, filePath, { maxBytes: maxBytes || 512_000 });
+        if (!active()) return unavailable();
+        known.delete(filePath);
+        return remember(filePath, sandbox.readFile(sessionId, filePath, { maxBytes: maxBytes || 512_000 }));
       },
     },
 
     // ── sandbox_write ───────────────────────────────────────────────────────
     {
       name: 'sandbox_write',
+      cacheable: false,
+      readOnly: false,
       description: [
-        'Write (or overwrite) a text file in the sandbox workdir.',
+        'Create a text file in the sandbox workdir. To overwrite, first read the full file with sandbox_read in this turn.',
         'Use this to create helper scripts (.py), config files, or plain-text output.',
         'For binary documents, write via sandbox_bash instead.',
         'WHEN TO USE: creating Python scripts to run with sandbox_bash, writing text output.',
@@ -140,19 +165,26 @@ function buildSandboxDocTools(sessionId) {
       }),
       humanDescription: (args) => `Escribiendo ${args.path} en sandbox`,
       execute: async ({ path: filePath, content }) => {
-        sandbox.touchSession(sessionId);
-        return sandbox.writeFile(sessionId, filePath, content);
+        if (!active()) return unavailable();
+        const receipt = known.get(filePath);
+        if (receipt?.truncated) return { ok: false, error: 'read_full_file_first' };
+        return remember(filePath, sandbox.writeFile(sessionId, filePath, content, {
+          expectedSha256: receipt?.sha256, createOnly: !receipt,
+        }));
       },
     },
 
     // ── sandbox_patch ───────────────────────────────────────────────────────
     {
       name: 'sandbox_patch',
+      cacheable: false,
+      readOnly: false,
       description: [
         'Surgical exact-string replacement inside a TEXT file in the sandbox workdir.',
-        'All occurrences of old_text are replaced with new_text.',
-        'Fails with "old_text_not_found" if the string is absent — use sandbox_read first',
-        'to confirm the exact text, including whitespace and newlines.',
+        'Use sandbox_read first in this turn. The default requires a unique literal match.',
+        'When a phrase repeats, provide occurrence (1-based) or more context.',
+        'Set replace_all=true only to intentionally replace every non-overlapping occurrence.',
+        'Read again after changed_since_read. Retain exact whitespace and line endings.',
         'WHEN TO USE: small targeted edits to .py scripts, .csv, .txt, .md files.',
         'WHEN NOT TO USE: binary formats (docx/xlsx/pdf) — use sandbox_bash for those.',
       ].join('\n'),
@@ -164,11 +196,20 @@ function buildSandboxDocTools(sessionId) {
           .describe('Exact string to find (including whitespace/newlines)'),
         new_text: z.string().max(10_000)
           .describe('Replacement string'),
+        occurrence: z.number().int().min(1).max(100_000).optional()
+          .describe('Literal occurrence, starting at 1, counting overlaps. Omit when replacing all.'),
+        replace_all: z.boolean().optional()
+          .describe('Replace all non-overlapping matches. Do not combine with occurrence.'),
       }),
       humanDescription: (args) => `Parcheando ${args.path} en sandbox`,
-      execute: async ({ path: filePath, old_text, new_text }) => {
-        sandbox.touchSession(sessionId);
-        return sandbox.patchFile(sessionId, filePath, old_text, new_text);
+      execute: async ({ path: filePath, old_text, new_text, occurrence, replace_all }) => {
+        if (!active()) return unavailable();
+        const receipt = known.get(filePath);
+        if (!receipt) return { ok: false, error: 'read_before_edit' };
+        if (receipt.truncated) return { ok: false, error: 'read_full_file_first' };
+        return remember(filePath, sandbox.patchFile(sessionId, filePath, old_text, new_text, {
+          occurrence, replaceAll: replace_all, expectedSha256: receipt.sha256,
+        }));
       },
     },
   ];

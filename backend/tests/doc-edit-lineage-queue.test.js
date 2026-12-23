@@ -24,9 +24,9 @@ function history(t) {
     }));
     messages.unshift({ role: 'ASSISTANT', files: [{ artifactId: id }] });
   };
-  const choose = async (fileIds, followLatest = false) => {
+  const choose = async (fileIds, followLatest = false, sourceVersion) => {
     const [s] = await resolveEditSources({ prisma, userId: 'u', chatId: 'c', instruction: 'Cambia el título',
-      deps: { artifactDir, extractFileIds: files => files.map(f => f.id) }, fileIds, followLatest });
+      deps: { artifactDir, extractFileIds: files => files.map(f => f.id) }, fileIds, followLatest, sourceVersion });
     return s?.artifactId || s?.row?.id;
   };
   return { choose, save, messages, prisma };
@@ -119,6 +119,38 @@ test('two API handlers, concurrent admissions and definitive reply - simulated d
   assert.equal((await flow.claimDocumentTurn(db, { ...sample, prompt: 'Otro mensaje' }, admission)).status, 409);
 });
 
+test('recovering an exact submission is read-only, scoped and independent of a later active edit', async () => {
+  const db = turnStore();
+  const submitted = { ...sample, permission: 'workspace', prompt: 'Parte del original, corrige la fecha', fileIds: [] };
+  const resolved = { ...submitted, fileIds: ['up1'], sourceVersion: 'attached', submitted };
+  assert.equal(await flow.completedDocumentRetry(db, submitted), null);
+  const { turn } = await flow.claimDocumentTurn(db, resolved, admission);
+  assert.equal(await flow.completedDocumentRetry(db, submitted), null);
+  const saved = await flow.commitDocumentReply(db, turn, { ...reply, metadata: {
+    ...reply.metadata, source: 'document-editor', idempotencyKey: turn.idempotencyKey, streamId: turn.streamId,
+  } });
+  assert.equal((await flow.claimDocumentTurn(db, { ...resolved, fileIds: ['up2'] },
+    () => assert.fail('already delivered'))).replay.assistantMessageId, saved.id);
+  await flow.claimDocumentTurn(db, { ...sample, streamId: 'other', idempotencyKey: 'two' }, admission);
+  const before = structuredClone(db.rows);
+  const { replay } = await flow.completedDocumentRetry(db, { ...submitted, streamId: 'reconnection' });
+  assert.equal(replay.assistantMessageId, saved.id);
+  assert.equal(replay.streamId, 's');
+  for (const bad of [{ userId: 'other' }, { chatId: 'chat-2' }, { idempotencyKey: 'other' }]) {
+    assert.equal(await flow.completedDocumentRetry(db, { ...submitted, ...bad }), null);
+  }
+  for (const change of [{ prompt: 'Cambia otra cosa' }, { fileIds: ['up1'] }, { provider: 'other' },
+    { model: 'new' }, { followLatest: true }, { sourceVersion: 'attached' }, { permission: 'default' }]) {
+    const result = await flow.completedDocumentRetry(db, { ...submitted, ...change });
+    assert.equal(result.status, 409);
+    assert.equal(result.body.code, 'DOCUMENT_EDIT_CONFLICT');
+    assert.equal(result.replay, undefined);
+  }
+  assert.deepEqual(db.rows, before);
+  db.rows[1].metadata.streamId = 'different';
+  assert.equal(await flow.completedDocumentRetry(db, submitted), null);
+});
+
 test('reconnect sees actual owner-only progress, cross-worker Stop fences late success', async () => {
   const db = turnStore();
   const { turn } = await flow.claimDocumentTurn(db, sample, admission);
@@ -131,10 +163,23 @@ test('reconnect sees actual owner-only progress, cross-worker Stop fences late s
   assert.equal(seen.startedAt, turn.startedAt);
   assert.doesNotMatch(JSON.stringify(seen), /SECRET/);
   assert.equal(await flow.pendingDocumentEdit(db, { ...turn, userId: 'not-owner' }), null);
+  assert.equal(seen.chatId, 'chat-1');
+  assert.equal(seen.type, 'active');
+  db.chats.add('another');
+  for (const scope of [{ userId: 'not-owner' }, { chatId: 'another' }, { idempotencyKey: 'other-edit' }]) {
+    assert.deepEqual(await flow.documentEditReceipt(db, { ...turn, ...scope }),
+      { status: 404, body: { code: 'DOCUMENT_EDIT_UNCONFIRMED' } });
+  }
+  const progress = await flow.documentEditReceipt(db, turn);
+  assert.equal(progress.status, 202);
+  assert.equal(progress.body.streamId, turn.streamId);
+  assert.deepEqual(progress.body.trace, trace);
+  assert.doesNotMatch(JSON.stringify(progress.body), /SECRET|idempotencyKey|fingerprint|Corrige/);
   assert.equal(await flow.updateDocumentTurn(db, { ...turn, userId: 'not-owner' }, { stop: true }), null);
   assert.equal(await flow.updateDocumentTurn(db, { ...turn, streamId: 'other' }, { stop: true }), null);
   assert.equal(await flow.updateDocumentTurn(db, turn, { stop: true }), 'stop');
   assert.equal(await flow.updateDocumentTurn(db, turn, { trace }), 'stop');
+  assert.equal((await flow.documentEditReceipt(db, turn)).body.stopping, true);
   const saved = await flow.commitDocumentReply(db, turn, reply);
   assert.equal(saved.metadata.documentResult.code, 'CANCELLED');
   assert.equal(saved.files, null);
@@ -145,7 +190,15 @@ test('a crash leaves an explicit interruption, never re-executes, and cannot com
   const db = turnStore();
   const { turn } = await flow.claimDocumentTurn(db, sample, admission);
   db.rows[0].metadata.documentEdit.expiresAt = Date.now() - 1;
+  const stale = await flow.documentEditReceipt(db, turn);
+  assert.equal(stale.status, 409);
+  assert.equal(db.rows.length, 1, 'the receipt must not write history or take over an expired turn');
+  assert.equal(db.rows[0].metadata.documentEdit.state, 'active');
   await Promise.all([flow.pendingDocumentEdit(db, sample), flow.pendingDocumentEdit(db, sample)]);
+  const closed = await flow.documentEditReceipt(db, turn);
+  assert.equal(closed.status, 200);
+  assert.equal(closed.body.code, 'INTERRUPTED');
+  assert.deepEqual(closed.body.files, []);
   assert.equal(db.rows.length, 2);
   const again = await flow.claimDocumentTurn(db, sample, () => assert.fail('repeated admission'));
   assert.equal(again.replay.code, 'INTERRUPTED');
@@ -154,4 +207,52 @@ test('a crash leaves an explicit interruption, never re-executes, and cannot com
   assert.ok(next.turn);
   await assert.rejects(flow.commitDocumentReply(db, turn, reply), /CLOSED/);
   assert.equal(db.rows.length, 3);
+});
+
+test('resending from a selected upload never substitutes a newer copy or chat history', async t => {
+  const { save, choose } = history(t);
+  save('aaaaaa', null);
+  save('bbbbbb', 'aaaaaa');
+  assert.equal(await choose(['up1']), 'bbbbbb');
+  assert.equal(await choose(['up1'], false, 'attached'), 'up1');
+  assert.equal(await choose(['artifact:aaaaaa'], false, 'attached'), 'aaaaaa');
+  assert.equal(await choose([], false, 'attached'), undefined);
+  assert.equal(await choose(['missing'], false, 'attached'), undefined);
+  assert.equal(await choose(['up1', 'missing'], false, 'attached'), undefined);
+  assert.equal(await choose(['up1', {}], false, 'attached'), undefined);
+  assert.equal(await choose(['up1'], true, 'attached'), undefined);
+});
+
+test('reusing a key with a different source version is a conflict before admission', async () => {
+  for (const [first, second] of [[{}, { sourceVersion: 'attached' }], [{ sourceVersion: 'attached' }, {}]]) {
+    const db = turnStore();
+    await flow.claimDocumentTurn(db, { ...sample, ...first }, admission);
+    const conflict = await flow.claimDocumentTurn(db, { ...sample, ...second }, () => assert.fail('readmitted'));
+    assert.equal(conflict.body.code, 'DOCUMENT_EDIT_CONFLICT');
+  }
+});
+
+test('copy ordinals are reserved once per pinned selection and chat, even across a handler retry', async () => {
+  const db = turnStore();
+  db.chats.add('another');
+  const claim = (key, input = {}) => flow.claimDocumentTurn(db,
+    { ...sample, ...input, idempotencyKey: key, streamId: 'str-' + key, sourceVersion: 'attached' }, admission);
+  const admitted = await Promise.all([claim('a'), claim('b')]);
+  assert.equal(admitted.filter(r => r.status === 409).length, 1);
+  const first = admitted.find(r => r.turn).turn;
+  assert.equal(first.copyNumber, 2);
+  assert.equal(db.rows[0].metadata.documentEdit.copyNumber, 2);
+  assert.equal(JSON.stringify(db.rows[0].metadata).includes(sample.fileIds[0]), false);
+  await flow.commitDocumentReply(db, first, reply);
+  assert.ok((await claim(first.idempotencyKey)).replay);
+  for (const [key, number, options] of [
+    ['c', 3], ['d', 2, { chatId: 'another' }], ['e', 2, { fileIds: ['different'] }],
+    ['f', 2, { fileIds: ['up1', 'up2'] }], ['g', 3, { fileIds: ['up2', 'up1'] }], ['h', 4],
+  ]) {
+    const { turn } = await claim(key, options);
+    assert.equal(turn.copyNumber, number, key);
+    await flow.commitDocumentReply(db, turn, { ...reply, chatId: turn.chatId });
+  }
+  assert.equal(db.rows.length, 14);
+  assert.equal((await claim('foreign', { userId: 'other' })).status, 404);
 });

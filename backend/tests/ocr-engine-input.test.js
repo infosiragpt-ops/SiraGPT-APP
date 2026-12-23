@@ -461,13 +461,38 @@ function singlePage(page) {
   return async () => ({ ok: true, format: 'png', totalPages: 1, truncatedPages: 0, warnings: page.warnings || [], unreadablePages: [], pages: [page] });
 }
 
-test('low-confidence OSD hint + a first pass that runs out of time: the hint is still tried, vision gets the UPRIGHT original', async (t) => {
+// These 600 × 300 fixtures compare orientations. Run the real variant
+// factories at the fixture resolution instead of upscaling every blank
+// page to 2400 or 4000 px. Upscaling is exercised separately above.
+function useOrientationFixtureSize(t) {
+  const create = engine.createImageVariantsForInput;
+  override(t, engine, {
+    createImageVariantsForInput(input, options) {
+      return create.call(this, input, { ...options, maxSide: 600 });
+    },
+  });
+}
+
+// The first sweep gets 700 ms and the alternate the last 300 ms. Keep
+// Sharp and the deadline logic real, but do not charge runner contention to
+// that small reserve. Advance the clock only when the worker starts reading.
+function stallFirstSweep(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  return () => {
+    t.mock.timers.tick(700);
+    return new Promise(() => {});
+  };
+}
+
+test('low-confidence OSD hint + a first pass that runs out of time: the hint is still tried, vision gets the UPRIGHT original', { timeout: 5000 }, async (t) => {
   quietWarnings(t);
+  useOrientationFixtureSize(t);
+  const stall = stallFirstSweep(t);
   const original = await png(600, 300);
   const seen = [];
   const recognizedPortrait = [];
   const workers = countingWorkers(async (img) => {
-    if (await isLandscape(img)) return new Promise(() => {}); // upright sweep hangs
+    if (await isLandscape(img)) return stall(); // upright sweep hangs
     recognizedPortrait.push(img);
     return { text: '', confidence: 0 };
   });
@@ -486,7 +511,7 @@ test('low-confidence OSD hint + a first pass that runs out of time: the hint is 
   });
   const t0 = Date.now();
   const res = await engine.extractFromImage(original, { mimeType: 'image/png', analyze: false, localBudgetMs: 1000 });
-  assert.ok(Date.now() - t0 < 5000);
+  assert.equal(Date.now() - t0, 700);
   assert.equal(workers.created.length, 2, 'the timed-out worker is replaced for the alternate');
   assert.ok(workers.created[0].terminated >= 1);
   assert.ok(recognizedPortrait.length >= 1, 'the hinted orientation was tried within the reserved budget');
@@ -499,6 +524,7 @@ test('low-confidence OSD hint + a first pass that runs out of time: the hint is 
 
 test('low-confidence OSD hint that reads better: Tesseract keeps it and ocr.input reports the rotation used', async (t) => {
   quietWarnings(t);
+  useOrientationFixtureSize(t);
   const original = await png(600, 300);
   let visionCalls = 0;
   override(t, engine, {
@@ -521,8 +547,10 @@ test('low-confidence OSD hint that reads better: Tesseract keeps it and ocr.inpu
   assert.ok(res.ocr.input.warnings.includes('osd_hint_applied'));
 });
 
-test('confident OSD rotation that reads worse: the pre-rotation page wins even after a timed-out first pass, and vision gets it', async (t) => {
+test('confident OSD rotation that reads worse: the pre-rotation page wins even after a timed-out first pass, and vision gets it', { timeout: 10000 }, async (t) => {
   quietWarnings(t);
+  useOrientationFixtureSize(t);
+  const stall = stallFirstSweep(t);
   const original = await png(600, 300);
   const rotated = await png(300, 600);
   const page = {
@@ -533,7 +561,7 @@ test('confident OSD rotation that reads worse: the pre-rotation page wins even a
   override(t, engine, {
     ocrInput: fakeInput({ normalizeImageInput: singlePage(page) }),
     createWorkerImpl: async () => worker(async (img) => (
-      (await isLandscape(img)) ? { text: CLEAN, confidence: 92 } : new Promise(() => {})
+      (await isLandscape(img)) ? { text: CLEAN, confidence: 92 } : stall()
     )),
   });
   const accepted = await engine.extractFromImage(original, { analyze: false, localBudgetMs: 1000 });
@@ -542,6 +570,7 @@ test('confident OSD rotation that reads worse: the pre-rotation page wins even a
   assert.equal(accepted.ocr.input.rotation, 0, 'reports the orientation that was used');
   assert.ok(accepted.ocr.input.warnings.includes('osd_rotation_reverted'));
 
+  t.mock.timers.reset();
   // Both reads weak, the original a little better: the vision rung gets it.
   const seen = [];
   override(t, engine, {

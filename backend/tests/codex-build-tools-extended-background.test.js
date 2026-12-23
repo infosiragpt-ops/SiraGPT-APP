@@ -202,6 +202,103 @@ test('default launcher delegates to a fixed node supervisor without a shell', as
   assert.equal(command.includes('sh'), false);
 });
 
+// Exercise the actual runner scripts with a synchronous, synthetic process
+// schedule. Publishing a receipt immediately is legal even if the parent
+// command has not returned yet. No process signals leave this fixture.
+async function scheduledRunner(t) {
+  const { runInNewContext } = require('node:vm');
+  const sync = require('node:fs');
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'sira-background-order-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const pid = 211;
+  let file;
+  const state = { early: false, onProbe: null, signals: [] };
+  const current = () => JSON.parse(sync.readFileSync(file, 'utf8'));
+  function finish(status) {
+    sync.writeFileSync(file, JSON.stringify({ ...current(), status, exitCode: 0, finishedAt: new Date().toISOString() }));
+  }
+  const service = createBackgroundTaskService();
+  const runner = {
+    async exec(_, [, , source, payload]) {
+      let stdout = '';
+      const processStub = {
+        pid: 210, cwd: () => cwd, argv: ['node', payload], execPath: 'node',
+        stdout: { write(value) { stdout += value; } },
+        kill(target, signal) {
+          if (signal === 0) {
+            if (!state.onProbe) return true;
+            state.onProbe();
+            throw Object.assign(new Error('exited'), { code: 'ESRCH' });
+          }
+          state.signals.push([target, signal]);
+          finish('stopped');
+          return true;
+        },
+      };
+      const files = {
+        ...sync,
+        readFileSync(name, ...args) {
+          if (name.startsWith('/proc/')) throw new Error('no simulated procfs');
+          return sync.readFileSync(name, ...args);
+        },
+      };
+      const children = {
+        spawn(_binary, argv) {
+          const task = JSON.parse(Buffer.from(argv[2], 'base64'));
+          file = path.join(cwd, '.sira/tasks', task.taskId + '.json');
+          if (state.early) sync.writeFileSync(file, JSON.stringify({
+            taskId: task.taskId, pid, status: 'completed', startedAt: task.startedAt, exitCode: 0,
+          }));
+          return { pid, unref() {} };
+        },
+      };
+      const modules = { fs: files, path, crypto: require('node:crypto'), child_process: children };
+      runInNewContext(source, { Buffer, process: processStub, require: name => modules[name.replace(/^node:/, '')] });
+      return { exitCode: 0, stdout, stderr: '' };
+    },
+  };
+  const project = 'synthetic-order';
+  return { state, current, finish, service, runner, project,
+    async start() {
+      const task = await service.start({ project, runner, cmd: ['node', 'job.js'] });
+      return { project, runner, taskId: task.taskId };
+    } };
+}
+
+test('a quick completion cannot regress to starting at the end of launch', async t => {
+  const work = await scheduledRunner(t);
+  work.state.early = true;
+  const ref = await work.start();
+  assert.equal((await work.service.logs(ref)).task.status, 'completed');
+  assert.equal(work.current().exitCode, 0);
+});
+
+test('a terminal stop receipt wins even if written before the stop command returns', async t => {
+  const work = await scheduledRunner(t);
+  const ref = await work.start();
+  assert.equal((await work.service.stop(ref)).task.status, 'stopped');
+  assert.equal((await work.service.logs(ref)).task.status, 'stopped');
+  assert.equal(work.current().exitCode, 0);
+  await work.service.stop(ref);
+  assert.deepEqual(work.state.signals, [[-211, 'SIGTERM']]);
+});
+
+test('an exit between reading metadata and checking liveness preserves the final verdict', async t => {
+  const work = await scheduledRunner(t);
+  const ref = await work.start();
+  work.state.onProbe = () => work.finish('completed');
+  assert.equal((await work.service.logs(ref)).task.status, 'completed');
+  assert.equal(work.current().exitCode, 0);
+});
+
+test('a missing supervisor without a final receipt is still recorded as lost', async t => {
+  const work = await scheduledRunner(t);
+  const ref = await work.start();
+  work.state.onProbe = () => {};
+  assert.equal((await work.service.logs(ref)).task.status, 'lost');
+  assert.equal(work.current().status, 'lost');
+});
+
 test('real offline supervisor writes logs and task_stop terminates the process group', async () => {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'siragpt-background-test-'));
   const runner = {
@@ -216,7 +313,7 @@ test('real offline supervisor writes logs and task_stop terminates the process g
         let stderr = '';
         proc.stdout.on('data', (chunk) => { stdout += chunk; });
         proc.stderr.on('data', (chunk) => { stderr += chunk; });
-        proc.on('exit', (exitCode) => resolve({ exitCode, stdout, stderr }));
+        proc.on('close', (exitCode) => resolve({ exitCode, stdout, stderr }));
       });
     },
   };
@@ -226,12 +323,19 @@ test('real offline supervisor writes logs and task_stop terminates the process g
     task = await service.start({
       runner,
       project: 'offline',
-      cmd: ['node', '-e', "console.log('background-ready'); setInterval(() => console.log('tick'), 50)"],
+      cmd: ['node', '-e', "setTimeout(() => console.log('background-ready'), 650); setInterval(() => console.log('tick'), 50)"],
       timeoutMs: 10_000,
       env: { CODEX_BACKGROUND_TASKS_PER_WORKSPACE: '1' },
     });
-    await new Promise((resolve) => { setTimeout(resolve, 180); });
-    const running = await service.logs({ runner, project: 'offline', taskId: task.taskId });
+    // The process can be running before stdout has its first ready marker.
+    // Wait for that event, even when other suites are competing for CPU.
+    let running;
+    const deadline = Date.now() + 5_000;
+    do {
+      running = await service.logs({ runner, project: 'offline', taskId: task.taskId });
+      if (running.log.includes('background-ready') || !['starting', 'running'].includes(running.task.status)) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    } while (Date.now() < deadline);
     assert.match(running.log, /background-ready/);
     assert.equal(['starting', 'running'].includes(running.task.status), true);
 

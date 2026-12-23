@@ -119,21 +119,26 @@ test('tool permission resolution is ownership scoped and requeues the same run',
       data: { permissionId: 'r1:a1', toolName: 'run_command', bindingHash: PERMISSION_BINDING, humanDescription: 'git status' },
     },
   ];
-  let status = 'waiting_approval';
+  const row = { id: 'r1', userId: 'u1', projectId: 'p1', mode: 'build', status: 'waiting_approval' };
   const db = {
+    $transaction: async work => work(db),
+    $queryRawUnsafe: async (_sql, id, uid) => row.id === id && row.userId === uid ? [{ id }] : [],
     codexProject: {},
     codexRun: {
-      findFirst: async () => ({ id: 'r1', userId: 'u1', projectId: 'p1', mode: 'build', status }),
-      updateMany: async ({ data }) => { status = data.status; return { count: 1 }; },
-      update: async () => ({}),
-      findUnique: async () => ({ id: 'r1', projectId: 'p1', mode: 'build', status }),
+      findFirst: async () => ({ ...row }),
+      updateMany: async ({ data }) => { Object.assign(row, data); return { count: 1 }; },
+      findUnique: async () => ({ ...row }),
+    },
+    codexEvent: {
+      aggregate: async () => ({ _max: { seq: events.at(-1).seq } }),
+      findFirst: async () => ({ seq: 4, payload: events[0].data }),
+      findMany: async () => events.slice(1),
+      create: async ({ data }) => { events.push(data); return data; },
     },
   };
   const eventStore = {
-    listEvents: async () => events,
-    appendEvent: async (_runId, type, data) => {
-      events.push({ seq: events.length + 5, type, data });
-    },
+    commitRunTransition: (id, operation, options) => require('../src/services/codex/event-store')
+      .commitRunTransition(id, operation, { ...options, publish: async () => {} }),
   };
   let enqueued = null;
   const run = await runService.resolveToolPermission({
@@ -144,12 +149,15 @@ test('tool permission resolution is ownership scoped and requeues the same run',
     db,
     eventStore,
     queue: { enqueueCodexRun: async (args) => { enqueued = args; return { id: args.jobId }; } },
-    clock: () => new Date(1000),
   });
   assert.equal(run.status, 'queued');
   assert.equal(enqueued.runId, 'r1');
   assert.match(enqueued.jobId, /permission/);
   assert.equal(events.some((event) => event.type === 'tool_permission_resolved'), true);
+  assert.equal(enqueued.jobId, row.jobId);
+  await assert.rejects(runService.resolveToolPermission({
+    db, eventStore, runId: row.id, userId: 'other', permissionId: 'r1:a1', decision: 'allow',
+  }), { code: 'run_not_found' });
 });
 
 test('tool permissions are restored only until their durable one-shot consumption', async () => {
@@ -212,4 +220,36 @@ test('tool permissions bind to effective args and MCP requires approval by defau
     ),
     true,
   );
+});
+
+test('ambiguous permission histories never authorize a tool and a fresh unique vote can recover', async () => {
+  const base = { permissionId: 'old', bindingHash: PERMISSION_BINDING, toolName: 'run_command' };
+  const required = { type: 'tool_permission_required', seq: 1, data: base };
+  const vote = (seq, decision) => ({ type: 'tool_permission_resolved', seq, data: { ...base, decision } });
+  const read = rows => agentLoop.loadResolvedToolPermissions({
+    runId: 'fixture', eventStore: { listEvents: async () => rows }, prisma: {},
+  });
+  for (const values of [['deny', 'allow'], ['allow', 'deny'], ['allow', 'allow']]) {
+    const rows = [required, vote(2, values[0]), vote(3, values[1])];
+    const rejected = await read(rows);
+    assert.equal(rejected.has(PERMISSION_BINDING), false);
+    assert.equal(rejected.decisions.at(-1).decision, 'review');
+    const fresh = { ...base, permissionId: 'fresh' };
+    rows.push({ ...required, seq: 4, data: fresh },
+      { type: 'tool_permission_resolved', seq: 5, data: { ...fresh, decision: 'allow' } });
+    const ready = await read(rows);
+    assert.equal(ready.permissionIds.get(PERMISSION_BINDING), 'fresh');
+    rows.push({ type: 'tool_permission_consumed', seq: 6, data: fresh });
+    assert.equal((await read(rows)).has(PERMISSION_BINDING), false);
+  }
+});
+
+test('tool receipts retain the operation without copying document bodies or private arguments', () => {
+  const hidden = 'fixture-private-value';
+  assert.deepEqual(hooks.permissionPreview('mcp_call', {
+    tool: 'mcp__library__list_books', payload: { text: hidden, password: hidden },
+  }).argsPreview, { tool: 'mcp__library__list_books' });
+  assert.deepEqual(hooks.permissionPreview('run_command', { cmd: ['git', 'status'] }).argsPreview, { command: 'git status' });
+  assert.deepEqual(hooks.permissionPreview('run_command', { cmd: ['task', '--flag', hidden] }).argsPreview, {});
+  assert.deepEqual(hooks.permissionPreview('write_file', { path: 'docs/nota.md', content: hidden }).argsPreview, { path: 'docs/nota.md' });
 });

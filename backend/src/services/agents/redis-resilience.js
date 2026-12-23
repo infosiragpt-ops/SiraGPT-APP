@@ -73,6 +73,20 @@ function clearRedisFailureMarker() {
   lastRedisFailureMessage = '';
 }
 
+// A per-request producer closes normally after its receipt. Its ioredis
+// "end" must not trip the process-wide breaker for unrelated task routes.
+// Keep failures reported by other sockets or earlier errors intact.
+const retiringProducers = new WeakSet();
+function disconnectRedisProducer(connection) {
+  if (!connection || connection.status === 'end') return;
+  retiringProducers.add(connection);
+  try { connection.disconnect(); }
+  catch (error) {
+    retiringProducers.delete(connection);
+    throw error;
+  }
+}
+
 // Attaches resilience listeners to an ioredis connection. Idempotent:
 // calling twice on the same connection is a no-op.
 function attachRedisListeners(connection, { label = 'redis', logger = console } = {}) {
@@ -91,6 +105,7 @@ function attachRedisListeners(connection, { label = 'redis', logger = console } 
     throttled(() => logger.warn(`[${label}] reconnecting in ${delay}ms`));
   });
   connection.on('end', () => {
+    if (retiringProducers.delete(connection)) return;
     // `end` fires when ioredis has stopped retrying (typically after
     // Upstash returns a fatal "max requests limit exceeded" or the
     // connection idles out). The circuit breaker in `markRedisFailure`
@@ -140,6 +155,7 @@ module.exports = {
   attachRedisListeners,
   clearRedisFailureMarker,
   createThrottledLogger,
+  disconnectRedisProducer,
   getLastRedisFailureMessage,
   installProcessGuards,
   isRedisRecentlyUnhealthy,

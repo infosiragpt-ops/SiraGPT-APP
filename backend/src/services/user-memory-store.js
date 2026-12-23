@@ -8,7 +8,8 @@
  * out after applying the migration and configuring Voyage/Jina keys.
  */
 
-const crypto = require('crypto');
+const { contentHash } = require('./memory/fact-identity');
+const { vectorWidth } = require('./memory/vector-layout');
 
 const EMBED_DIM = 1024;
 const DEFAULT_MODEL = process.env.SIRAGPT_MEMORY_EMBED_MODEL || 'voyage-3-large';
@@ -41,21 +42,21 @@ function isConfigured(env = process.env) {
   return true;
 }
 
-function contentHash(text) {
-  return crypto
-    .createHash('sha256')
-    .update(String(text || '').trim().toLowerCase().replace(/\s+/g, ' '))
-    .digest('hex');
-}
-
-function vecToLiteral(vector) {
+function vecToLiteral(vector, width = EMBED_DIM) {
   if (!Array.isArray(vector) && !(vector instanceof Float32Array)) {
     throw new TypeError('user-memory-store: embedding vector must be an array');
   }
   if (vector.length !== EMBED_DIM) {
     throw new Error(`user-memory-store: expected ${EMBED_DIM}-dimension embedding, got ${vector.length}`);
   }
-  return `[${Array.from(vector).map(n => Number(n).toFixed(6)).join(',')}]`;
+  if (!vector.every(Number.isFinite)) throw new Error('invalid_memory_embedding');
+  if (width !== EMBED_DIM && width !== 1536) throw new Error('unsupported_memory_vector_layout');
+  // Facts always use the configured 1024-space model. On wider storage,
+  // embedding the same vector in a zero-extended space on both write and
+  // query preserves dot products, norms and cosine distance exactly.
+  const parts = Array.from(vector, n => n.toFixed(6));
+  while (parts.length < width) parts.push('0');
+  return '[' + parts.join(',') + ']';
 }
 
 async function postJson(url, headers, body, fetchImpl = globalThis.fetch) {
@@ -127,7 +128,7 @@ async function embedTexts(texts, opts = {}) {
   throw new Error(`unsupported memory embedding provider: ${provider}`);
 }
 
-function createPgUserMemoryStore({ prisma, embedder = embedTexts } = {}) {
+function createPgUserMemoryStore({ prisma, embedder = embedTexts, storageWidth = vectorWidth } = {}) {
   if (!prisma) {
     // Lazy to preserve the feature-off import path while still sharing the
     // process-wide configured and instrumented Prisma client.
@@ -135,7 +136,7 @@ function createPgUserMemoryStore({ prisma, embedder = embedTexts } = {}) {
   }
 
   return {
-    async upsertFacts(userId, facts) {
+    async upsertFacts(userId, facts, { existingOnly = false, mayPersistMemory } = {}) {
       if (!userId || !Array.isArray(facts) || facts.length === 0) return { upserted: 0 };
       const clean = facts
         .filter(f => f && typeof f.fact === 'string' && f.fact.trim())
@@ -148,66 +149,118 @@ function createPgUserMemoryStore({ prisma, embedder = embedTexts } = {}) {
         }));
       if (clean.length === 0) return { upserted: 0 };
 
+      const width = await storageWidth(prisma);
+      if (mayPersistMemory && !await mayPersistMemory(userId)) return { upserted: 0 };
       const embeddings = await embedder(clean.map(f => f.content));
-      for (let i = 0; i < clean.length; i++) {
-        const f = clean[i];
-        const hash = contentHash(f.content);
-        const embedding = vecToLiteral(embeddings[i]);
-        // eslint-disable-next-line no-await-in-loop
-        await prisma.$executeRawUnsafe(
-          `INSERT INTO user_memories
-             (user_id, content, content_hash, embedding, category, importance_score, confidence, source, access_count)
-           VALUES ($1, $2, $3, $4::vector, $5, $6, $7, $8, 1)
-           ON CONFLICT (user_id, content_hash)
-           DO UPDATE SET
-             category = EXCLUDED.category,
-             importance_score = LEAST(1.0, user_memories.importance_score + 0.05),
-             confidence = GREATEST(user_memories.confidence, EXCLUDED.confidence),
-             source = COALESCE(EXCLUDED.source, user_memories.source),
-             access_count = user_memories.access_count + 1,
-             last_accessed_at = NOW()`,
-          userId,
-          f.content,
-          hash,
-          embedding,
-          f.category,
-          f.importanceScore,
-          f.confidence,
-          f.source,
-        );
-      }
-      return { upserted: clean.length };
+      if (!Array.isArray(embeddings) || embeddings.length !== clean.length) throw new Error('invalid_memory_batch');
+      const literals = embeddings.map(value => vecToLiteral(value, width));
+      const persist = async db => {
+        let upserted = 0;
+        for (let i = 0; i < clean.length; i++) {
+          const f = clean[i];
+          const hash = contentHash(f.content);
+          const embedding = literals[i];
+          if (existingOnly) {
+            // An extractor already wrote this through the vault. A deleted,
+            // edited or reclassified fact must not be recreated while embedding.
+            upserted += Number(await db.$executeRawUnsafe(
+              `UPDATE user_memories SET embedding = $4::vector
+               WHERE user_id = $1 AND content = $2 AND content_hash = $3
+                 AND (source IS NULL OR source NOT LIKE 'chat:%')
+                 AND (category IS NULL OR category NOT IN ('conversation-turn-user', 'conversation-turn-assistant', 'chat_turn_user', 'chat_turn_assistant'))`,
+              userId, f.content, hash, embedding,
+            ));
+            continue;
+          }
+          // eslint-disable-next-line no-await-in-loop
+          upserted += Number(await db.$executeRawUnsafe(
+            `INSERT INTO user_memories
+               (user_id, content, content_hash, embedding, category, importance_score, confidence, source, access_count, id, updated_at)
+             VALUES ($1, $2, $3, $4::vector, $5, $6, $7, $8, 1, gen_random_uuid(), NOW())
+             ON CONFLICT (user_id, content_hash)
+             DO UPDATE SET
+               embedding = EXCLUDED.embedding,
+               category = COALESCE(user_memories.category, EXCLUDED.category),
+               importance_score = LEAST(1.0, user_memories.importance_score + 0.05),
+               confidence = GREATEST(user_memories.confidence, EXCLUDED.confidence),
+               source = COALESCE(user_memories.source, EXCLUDED.source),
+               access_count = user_memories.access_count + 1,
+               last_accessed_at = NOW()
+             WHERE user_memories.content = EXCLUDED.content
+               AND (user_memories.source IS NULL OR user_memories.source NOT LIKE 'chat:%')
+               AND (user_memories.category IS NULL OR user_memories.category NOT IN ('conversation-turn-user', 'conversation-turn-assistant', 'chat_turn_user', 'chat_turn_assistant'))`,
+            userId,
+            f.content,
+            hash,
+            embedding,
+            f.category,
+            f.importanceScore,
+            f.confidence,
+            f.source,
+          ));
+        }
+        return { upserted };
+      };
+      if (!mayPersistMemory) return persist(prisma);
+      return require('./memory/commit').commitAutomaticMemory(prisma, userId, persist, { upserted: 0 });
     },
 
-    async recall(userId, query, k = 5) {
+    async recall(userId, query, k = 5, { deferAccess, reinforce = false } = {}) {
       if (!userId || !query) return [];
+      const width = await storageWidth(prisma);
+      const deferred = typeof deferAccess === 'function';
+      if (deferred && !await require('./memory/automatic').readAutomaticMemory(prisma, userId)) return [];
       const [queryEmbedding] = await embedder([query]);
-      const q = vecToLiteral(queryEmbedding);
+      const q = vecToLiteral(queryEmbedding, width);
       const limit = Math.max(1, Math.min(Number(k) || 5, 20));
-      const rows = await prisma.$queryRawUnsafe(
-        `WITH ranked AS (
-           SELECT id, content, category, importance_score, confidence, access_count,
-                  1 - (embedding <=> $2::vector) AS cosine
-           FROM user_memories
-           WHERE user_id = $1
-           ORDER BY embedding <=> $2::vector
-           LIMIT $3
-         ),
+      // The adapter schedules both the access count and any promotion after
+      // a live read. Direct callers keep the synchronous access count.
+      const touch = deferred ? '' : `,
          touched AS (
            UPDATE user_memories
            SET access_count = user_memories.access_count + 1,
                last_accessed_at = NOW()
-           WHERE id IN (SELECT id FROM ranked)
+           WHERE user_id = $1 AND id IN (SELECT id FROM ranked)
            RETURNING id
-         )
-         SELECT content, category, importance_score, confidence, access_count, cosine
+         )`;
+      const rows = await prisma.$queryRawUnsafe(
+        `WITH ranked AS (
+           SELECT id, xmin::text AS revision, content, category, importance_score, confidence, access_count,
+                  1 - (embedding <=> $2::vector) AS cosine
+           FROM user_memories
+           WHERE user_id = $1
+             AND embedding IS NOT NULL
+             AND (source IS NULL OR source NOT LIKE 'chat:%')
+             AND (category IS NULL OR category NOT IN ('conversation-turn-user', 'conversation-turn-assistant', 'chat_turn_user', 'chat_turn_assistant'))
+           ORDER BY embedding <=> $2::vector
+           LIMIT $3
+         )${touch}
+         SELECT id::text AS id, revision, content, category, importance_score, confidence, access_count, cosine
          FROM ranked
          ORDER BY (cosine * 0.75 + importance_score * 0.20 + LEAST(access_count, 10) / 10.0 * 0.05) DESC`,
         userId,
         q,
         limit,
       );
-      return rows.map(r => ({
+      const hits = rows.filter(r => r.cosine != null && Number.isFinite(Number(r.cosine)));
+      if (deferred && hits.length) {
+        if (!await require('./memory/automatic').readAutomaticMemory(prisma, userId)) return [];
+        // xmin is the version of this exact PostgreSQL tuple. A deleted,
+        // replaced or edited fact never qualifies for a late reinforcement.
+        // Keep both the identity and the operation out of the public hits.
+        const seen = JSON.stringify(hits.map(({ id, revision }) => ({ id, revision })));
+        deferAccess(() => require('./memory/commit').commitAutomaticMemory(prisma, userId,
+          tx => tx.$executeRawUnsafe(
+            `UPDATE user_memories AS m
+             SET access_count = m.access_count + 1, last_accessed_at = NOW(),
+                 importance_score = CASE WHEN $3::boolean AND m.importance_score >= 0.8
+                   THEN LEAST(1.0, m.importance_score + 0.05) ELSE m.importance_score END
+             FROM jsonb_to_recordset($2::jsonb) AS seen(id text, revision text)
+             WHERE m.user_id = $1 AND m.id::text = seen.id AND m.xmin::text = seen.revision`,
+            userId, seen, reinforce === true,
+          ), 0));
+      }
+      return hits.map(r => ({
         text: r.content,
         category: r.category || 'knowledge',
         // Mirror the SQL ORDER BY exactly — the returned score dropped the
@@ -236,7 +289,9 @@ function createPgUserMemoryStore({ prisma, embedder = embedTexts } = {}) {
         `SELECT COUNT(*)::int AS memories,
                 COUNT(DISTINCT category)::int AS categories,
                 COALESCE(AVG(importance_score), 0)::float AS avg_importance
-         FROM user_memories WHERE user_id = $1`,
+         FROM user_memories WHERE user_id = $1
+           AND (source IS NULL OR source NOT LIKE 'chat:%')
+           AND (category IS NULL OR category NOT IN ('conversation-turn-user', 'conversation-turn-assistant', 'chat_turn_user', 'chat_turn_assistant'))`,
         userId,
       );
       const row = rows[0] || {};

@@ -127,7 +127,14 @@ if [ "${CI:-}" = "true" ]; then
   # Some legacy suites leave background timers/sockets open after all tests
   # have reported. In CI that burns the whole shard timeout and cancels an
   # otherwise green run, so force Node to exit once the test runner is done.
-  NODE_TEST_ARGS+=(--test-force-exit)
+  # Bound a stalled test separately from the 25-minute job. The runner can
+  # then report its source path and fail the shard instead of timing out
+  # without identifying the blocked case. Explicit test deadlines still win.
+  NODE_TEST_ARGS+=(--test-force-exit --test-timeout=240000)
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    NODE_TEST_ARGS+=(--test-reporter=spec --test-reporter-destination=stdout
+      --test-reporter=./scripts/ci-test-annotations.cjs --test-reporter-destination=stderr)
+  fi
 fi
 
 exec node "${NODE_TEST_ARGS[@]}" "${SHARD_FILES[@]}"

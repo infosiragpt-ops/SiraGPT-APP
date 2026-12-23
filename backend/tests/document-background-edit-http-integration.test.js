@@ -140,6 +140,39 @@ test('real HTTP upload -> background edit -> authenticated download preserves tw
   operationalRag.normaliseDocs = () => [];
   persistenceRestores.push(() => { operationalRag.normaliseDocs = originalNormaliseDocs; });
   const auth = installAuthSessionMock({ id: 'document-http-user', email: 'document-http@example.com', plan: 'ENTERPRISE' });
+  // The worker checks the owner's memory settings, then the version writer
+  // locks each live upload inside the in-memory transaction. Never fall back
+  // to a real DB connection for either read.
+  const findUser = prisma.user.findUnique;
+  const queryRaw = prisma.$queryRaw;
+  const locked = [];
+  prisma.user.findUnique = async ({ where }) => where.id === auth.user.id
+    ? { settings: { capabilities: { memories: false } } } : null;
+  prisma.$queryRaw = async (parts, ...values) => {
+    const sql = parts.join('?');
+    if (sql.includes('LEFT JOIN file_versions')) {
+      const [lookup, fileId, userId] = values;
+      assert.equal(lookup, null);
+      assert.match(sql, /v\."fileId"=f\.id AND v\."userId"=f\."userId"/);
+      assert.match(sql, /f\."userId"=\? AND f\."deletedAt" IS NULL/);
+      const file = database.files.get(fileId);
+      if (!file || file.userId !== userId || file.deletedAt != null) return [];
+      // The join includes rejected versions. Filtering them is the job of
+      // the actual history route, not the test fixture.
+      const rows = database.versions.filter(row => row.fileId === fileId && row.userId === userId)
+        .sort((a, b) => b.version - a.version)
+        .map(({ id, version, filename, summary, validationPassed, createdAt, artifactId }) =>
+          ({ id, version, filename, summary, validationPassed, createdAt, artifactId, sourceVersionId: null }));
+      return rows.length ? rows : [{ id: null, version: null }];
+    }
+    const [id, owner] = values;
+    assert.match(sql, /FROM files\s+WHERE id = \? AND "userId" = \? AND "deletedAt" IS NULL FOR UPDATE/);
+    const file = database.files.get(id);
+    if (!file || file.userId !== owner || file.deletedAt != null) return [];
+    locked.push(id);
+    return [{ id, filename: file.filename, originalName: file.originalName, projectId: file.projectId ?? null }];
+  };
+  persistenceRestores.push(() => { prisma.$queryRaw = queryRaw; prisma.user.findUnique = findUser; });
 
   t.after(() => {
     auth.restore();
@@ -226,6 +259,13 @@ test('real HTTP upload -> background edit -> authenticated download preserves tw
       .parse(parseBinary);
     assert.equal(downloaded.status, 200);
     assert.match(downloaded.headers['content-disposition'] || '', /^attachment;/);
+    const version = database.versions.find(row => row.fileId === fileIds[index]);
+    assert.equal(version?.userId, auth.user.id);
+    assert.equal(version.version, 1);
+    assert.equal(version.artifactId, artifacts[index].id);
+    assert.equal(version.editPlan.type, 'document_edit');
+    assert.equal(version.editPlan.inputSha256, sourceHashes[index]);
+    assert.equal(version.editPlan.outputSha256, sha256(downloaded.body));
     const xml = new PizZip(downloaded.body).file('word/document.xml')?.asText() || '';
     assert.equal(xml.includes(sourceProofs[index].title.replace('2026', '2027')), true);
     assert.doesNotMatch(xml, /en mi mismo word|solo modifica ello/i);
@@ -240,6 +280,7 @@ test('real HTTP upload -> background edit -> authenticated download preserves tw
     assert.equal(sha256(fs.readFileSync(row.path)), sourceHashes[index], 'the uploaded original must remain byte-identical');
   });
   assert.equal(database.versions.length, 2);
+  assert.deepEqual(locked.slice().sort(), fileIds.slice().sort());
   assert.ok(database.versions.every((version) => version.validationPassed === true));
 
   database.versions.push({
@@ -257,6 +298,8 @@ test('real HTTP upload -> background edit -> authenticated download preserves tw
     .set('Authorization', auth.authHeader);
   assert.equal(versionHistory.status, 200);
   assert.equal(versionHistory.body.versions.length, 1);
+  assert.equal(versionHistory.body.versions[0].artifactId, artifacts[0].id);
+  assert.equal(versionHistory.body.versions[0].downloadUrl, '/api/agent/artifact/' + artifacts[0].id);
   assert.ok(versionHistory.body.versions.every((version) => version.validationPassed === true));
   assert.equal(versionHistory.text.includes('legacy-invalid-artifact'), false, 'invalid history must expose no download URL');
   const invalidRestore = await request(app)

@@ -1116,6 +1116,58 @@ def _is_academic_docx(doc):
     return False
 
 
+def _save_docx_design(doc, src, dst, numbered):
+    """Keep the original package. python-docx.save drops unreferenced parts,
+    rewrites manifests and can reserialize every story, including untouched
+    footers. Only write the parts that actually received a design change."""
+    import tempfile
+    from zipfile import ZipFile, ZIP_DEFLATED
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
+
+    def insert(data, closing, node):
+        if data.count(closing) != 1:
+            raise ValueError('unrecognized DOCX manifest')
+        return data.replace(closing, node + closing, 1)
+
+    if os.path.exists(dst) and os.path.samefile(src, dst):
+        raise ValueError('the original cannot be replaced')
+    with ZipFile(src) as original:
+        names = set(original.namelist())
+        if len(names) != len(original.infolist()) or len(names) > 5000 or sum(
+                item.file_size for item in original.infolist()) > 200 * 1024 * 1024:
+            raise ValueError('invalid DOCX package')
+        rels = 'word/_rels/document.xml.rels'
+        types = '[Content_Types].xml'
+        parts = {
+            'word/document.xml': doc.part.blob,
+            'word/styles.xml': doc.part.part_related_by(RT.STYLES).blob,
+        }
+        if not names.issuperset(parts):
+            raise ValueError('standard document and styles required')
+        for rel in doc.part.rels.values():
+            if rel.is_external or rel.reltype != RT.FOOTER or rel.target_part not in numbered:
+                continue
+            filename = str(rel.target_part.partname).lstrip('/')
+            if not re.fullmatch(r'word/footer[1-9]\d*\.xml', filename) or not re.fullmatch(r'rId\d+', rel.rId):
+                raise ValueError('unrecognized footer relationship')
+            parts[filename] = rel.target_part.blob
+            if filename not in names:
+                content_type = ('<Override PartName="/%s" ContentType="application/vnd.openxmlformats-'
+                                'officedocument.wordprocessingml.footer+xml"/>' % filename).encode()
+                relationship = ('<Relationship Id="%s" Type="%s" Target="%s"/>' %
+                                (rel.rId, RT.FOOTER, filename[5:])).encode()
+                parts[types] = insert(original.read(types), b'</Types>', content_type)
+                parts[rels] = insert(original.read(rels), b'</Relationships>', relationship)
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(dst))) as tmp:
+            temp_path = os.path.join(tmp, 'design.docx')
+            with ZipFile(temp_path, 'w', compression=ZIP_DEFLATED) as result:
+                for name in original.namelist():
+                    result.writestr(name, parts.pop(name) if name in parts else original.read(name))
+                for name, data in parts.items():
+                    result.writestr(name, data)
+            os.replace(temp_path, dst)
+
+
 def restyle_docx(src, dst, theme):
     from docx import Document
     from docx.shared import Pt
@@ -1152,12 +1204,14 @@ def restyle_docx(src, dst, theme):
             if _docx_style(doc, name, font, size, color, bold):
                 changes.append('style:%s' % name)
         try:
-            normal = doc.styles['Normal'].paragraph_format
+            # The JS writer can inherit its base from docDefaults without
+            # emitting a named Normal style. Still style the headings.
+            normal = doc.styles['Normal'].paragraph_format if 'Normal' in doc.styles else None
             # An explicit line spacing is the author's choice (and the page
             # count depends on it): only an unset one gets 1.15.
-            if normal.line_spacing is None:
+            if normal is not None and normal.line_spacing is None:
                 normal.line_spacing = 1.15
-            if normal.space_after is None:
+            if normal is not None and normal.space_after is None:
                 normal.space_after = Pt(6)
             for name, before, after in (('Heading 1', 18, 6), ('Heading 2', 12, 4), ('Heading 3', 10, 4)):
                 try:
@@ -1167,7 +1221,8 @@ def restyle_docx(src, dst, theme):
                     pf.keep_with_next = True
                 except KeyError:
                     continue
-            _docx_bottom_rule(doc.styles['Title'].element, colors['accent'])
+            if 'Title' in doc.styles:
+                _docx_bottom_rule(doc.styles['Title'].element, colors['accent'])
         except Exception as exc:
             warnings.append('paragraph styles: %s' % exc)
     headings = []
@@ -1199,20 +1254,20 @@ def restyle_docx(src, dst, theme):
             tables += 1
         except Exception as exc:
             warnings.append('table: %s' % exc)
-    footers = 0
+    numbered = set()
     for s_index, section in enumerate(doc.sections):
         try:
             if _docx_page_numbers(section, s_index, fonts['body'] if not academic else None, colors['muted']):
-                footers += 1
+                numbered.add(section.footer.part)
         except Exception as exc:
             warnings.append('footer: %s' % exc)
-    doc.save(dst)
+    _save_docx_design(doc, src, dst, numbered)
     check = Document(dst)
     ok = len(check.paragraphs) >= before_paragraphs and len(check.tables) == before_tables
     return {
         'ok': ok, 'profile': 'academic' if academic else 'professional',
         'paragraphs': before_paragraphs, 'paragraphs_after': len(check.paragraphs),
-        'tables': before_tables, 'tables_styled': tables, 'footers_numbered': footers,
+        'tables': before_tables, 'tables_styled': tables, 'footers_numbered': len(numbered),
         'titles': headings[:60], 'changes': changes, 'warnings': warnings,
         # New fonts / spacing legitimately move page breaks: verify with
         # expect.same_page_count=false for documents.

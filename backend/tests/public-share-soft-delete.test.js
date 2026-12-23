@@ -19,15 +19,21 @@ describe('public share routes honour soft delete', () => {
 
   beforeEach(() => {
     originals = {
+      transaction: prisma.$transaction,
       chatFindUnique: prisma.chat.findUnique,
       messageShareFindUnique: prisma.messageShare && prisma.messageShare.findUnique,
       messageFindFirst: prisma.message.findFirst,
       messageFindUnique: prisma.message.findUnique,
     };
+    prisma.$transaction = async (run, options) => {
+      assert.equal(options.isolationLevel, 'RepeatableRead');
+      return run(prisma);
+    };
     delete require.cache[require.resolve('../src/routes/public')];
   });
 
   afterEach(() => {
+    prisma.$transaction = originals.transaction;
     prisma.chat.findUnique = originals.chatFindUnique;
     if (prisma.messageShare) prisma.messageShare.findUnique = originals.messageShareFindUnique;
     prisma.message.findFirst = originals.messageFindFirst;
@@ -51,7 +57,7 @@ describe('public share routes honour soft delete', () => {
     const res = await request(app()).get('/api/public/share/abc123');
     assert.equal(res.status, 200);
     assert.deepEqual(args.where, { shareId: 'abc123', isShared: true, deletedAt: null });
-    assert.deepEqual(args.include.messages.where, { deletedAt: null });
+    assert.deepEqual(args.select.messages.where, { deletedAt: null });
     assert.equal(res.body.chat.messages.length, 1);
   });
 
@@ -68,7 +74,7 @@ describe('public share routes honour soft delete', () => {
     prisma.messageShare.findUnique = async (query) => {
       assert.equal(query.include.chat.select.deletedAt, true, 'the parent chat tombstone is read');
       return {
-        id: 'share-1', userMessageId: 'u1', assistantMessageId: 'a1',
+        id: 'share-1', chatId: 'chat-1', userMessageId: 'u1', assistantMessageId: 'a1',
         chat: { title: 'T', model: 'm', deletedAt: new Date('2026-10-01T00:00:00Z') },
       };
     };
@@ -84,7 +90,7 @@ describe('public share routes honour soft delete', () => {
     const whereSeen = [];
     prisma.messageShare = prisma.messageShare || {};
     prisma.messageShare.findUnique = async () => ({
-      id: 'share-2', userMessageId: 'u1', assistantMessageId: 'a1',
+      id: 'share-2', chatId: 'chat-1', userMessageId: 'u1', assistantMessageId: 'a1',
       chat: { title: 'T', model: 'm', deletedAt: null },
     });
     prisma.message.findUnique = async () => { throw new Error('findUnique cannot filter by deletedAt'); };
@@ -97,19 +103,19 @@ describe('public share routes honour soft delete', () => {
     const res = await request(app()).get('/api/public/share/message/share-2');
     assert.equal(res.status, 404);
     assert.deepEqual(whereSeen, [
-      { id: 'u1', deletedAt: null },
-      { id: 'a1', deletedAt: null },
+      { id: 'u1', role: 'USER', chatId: 'chat-1', deletedAt: null, chat: { deletedAt: null } },
+      { id: 'a1', role: 'ASSISTANT', chatId: 'chat-1', deletedAt: null, chat: { deletedAt: null } },
     ]);
   });
 
   test('GET /share/message/:shareId still serves a live pair', async () => {
     prisma.messageShare = prisma.messageShare || {};
     prisma.messageShare.findUnique = async () => ({
-      id: 'share-3', userMessageId: 'u1', assistantMessageId: 'a1',
+      id: 'share-3', chatId: 'chat-1', userMessageId: 'u1', assistantMessageId: 'a1',
       chat: { title: 'T', model: 'm', deletedAt: null },
     });
     prisma.message.findFirst = async ({ where }) => ({
-      id: where.id, role: where.id === 'u1' ? 'user' : 'assistant', content: `c-${where.id}`,
+      id: where.id, role: where.id === 'u1' ? 'USER' : 'ASSISTANT', content: `c-${where.id}`,
       files: null, metadata: null, timestamp: new Date(),
     });
     const res = await request(app()).get('/api/public/share/message/share-3');

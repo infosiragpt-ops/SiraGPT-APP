@@ -16,6 +16,153 @@ const path = require('node:path');
 const fs = require('node:fs');
 
 const reactAgent = require('../src/services/react-agent');
+const { interrupt, interruptedRead, fakeHistory } = require('./helpers/boot-checkpoint.cjs');
+
+function recoveredFixture(t, name) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'boot-read-'));
+  const original = process.env.AGENT_TASK_STORE_DIR;
+  process.env.AGENT_TASK_STORE_DIR = dir;
+  t.after(() => {
+    if (original == null) delete process.env.AGENT_TASK_STORE_DIR;
+    else process.env.AGENT_TASK_STORE_DIR = original;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const taskStore = require('../src/services/agents/task-store');
+  const fixture = interrupt(taskStore, interruptedRead(name));
+  assert.equal(fixture.recoveredRows.length, 1);
+  const task = taskStore.readTaskSnapshot(name);
+  const { resumeCheckpointedTasks } = require('../src/services/agents/agent-task-boot-recovery');
+  const resume = opts => resumeCheckpointedTasks({ ...fixture, taskStore, ...opts });
+  return { ...fixture, taskStore, task, resume };
+}
+
+test('boot resume refuses incomplete reads, side effects, stale receipts and changed participants', async t => {
+  const { resume, task, taskStore, recoveredRows } = recoveredFixture(t, 'guarded');
+  const row = recoveredRows[0];
+  const attempts = [];
+  const enqueue = async (payload, opts) => { attempts.push(payload); return { id: opts.jobId }; };
+  for (const mutate of [
+    s => { s.events.shift(); }, // a write may no longer be in the event ring
+    s => { s.events[2].tool = 'write_file'; },
+    s => { s.events[4].partial = true; },
+    s => { s.events[5].ok = false; },
+    s => { s.events[5].ts = new Date(Date.parse(s.runnerCheckpoint.savedAt) + 1).toISOString(); },
+    s => { s.events[6].type = 'human_approval_resolved'; },
+    s => { s.events.at(-1).code = 'E_CANCELLED'; },
+    s => { s.events.at(-1).message = 'Other failure'; },
+    s => { s.streamState.steps[0].status = 'running'; },
+    s => { s.streamState.steps[0].toolCalls[0].output.ok = false; },
+    s => { s.streamState.error = 'aborted'; },
+    s => { s.runnerCheckpoint.truncated = true; },
+    s => { s.runnerCheckpoint.stepsCompleted++; },
+    s => { s.runnerCheckpoint.steps[0].actions[0].tool = 'write_file'; },
+    s => { s.runnerCheckpoint.steps[0].actions[0].observation.ok = false; },
+    s => { s.runnerCheckpoint.toolUsageMap.web_search++; },
+    s => { s.runnerCheckpoint.messages.pop(); },
+    s => { s.runnerCheckpoint.messages[0].content = 'different prompt'; },
+    s => { s.runnerCheckpoint.messages[1].tool_calls[0].function.name = 'write_file'; },
+    s => { s.runnerCheckpoint.messages[2].content = '{"ok":true'; },
+    s => { s.runnerCheckpoint.messages[2].tool_call_id = 'unpaired'; },
+    s => { s.assistantMessageId = 'unrelated'; },
+    s => { s.userMessageId = 'unrelated'; },
+    s => { s.chatId = 'different-chat'; },
+    s => { s.status = 'cancelled'; },
+    s => { s.cancelRequestedAt = s.failedAt; },
+    s => { s.retryPending = true; },
+    s => { s.jobId = 'newer'; },
+    s => { s.createdAt = new Date(Date.now() - 8 * 86400000).toISOString(); },
+  ]) {
+    const copy = structuredClone(task);
+    mutate(copy);
+    taskStore.writeTaskSnapshot(copy);
+    assert.equal((await resume({ enqueue })).resumed, 0, String(mutate));
+    assert.equal(attempts.length, 0, String(mutate));
+  }
+  taskStore.writeTaskSnapshot(task);
+  for (const change of [{ previousStatus: 'queued' }, { userId: 'other' }, { jobId: 'other' }]) {
+    assert.equal((await resume({ enqueue, recoveredRows: [{ ...row, ...change }] })).resumed, 0);
+  }
+  const prisma = fakeHistory(task);
+  const messages = prisma.message.findMany;
+  for (const status of ['completed', 'cancelled', 'failed', undefined]) {
+    prisma.message.findMany = async query => {
+      const rows = await messages(query);
+      rows[1].metadata.status = status;
+      return rows;
+    };
+    assert.equal((await resume({ enqueue, prisma })).resumed, 0);
+  }
+  prisma.message.findMany = async () => { throw Error('offline'); };
+  assert.equal((await resume({ enqueue, prisma })).resumed, 0);
+  assert.equal(attempts.length, 0);
+  assert.equal((await resume({ enqueue })).resumed, 1, 'positive control after all refused admissions');
+  assert.equal(attempts.length, 1);
+});
+
+test('boot rechecks state after the history await and never overwrites the worker on a late ack', async t => {
+  const { taskStore, task, resume, prisma } = recoveredFixture(t, 'advancing');
+  const calls = [];
+  const find = prisma.message.findMany;
+  prisma.message.findMany = async query => {
+    taskStore.updateTaskSnapshot(task.taskId, task.userId, { cancelRequestedAt: task.failedAt });
+    return find(query);
+  };
+  assert.equal((await resume({ enqueue: async () => { calls.push('stale'); } })).resumed, 0);
+  assert.deepEqual(calls, []);
+  prisma.message.findMany = find;
+  taskStore.writeTaskSnapshot(task);
+  const enqueue = async (_data, { jobId }) => {
+    calls.push(jobId);
+    taskStore.updateTaskSnapshot(task.taskId, task.userId, {
+      status: 'completed', retryPending: false, jobId, streamState: { done: true, finalText: 'Resultado' },
+    });
+    return { id: jobId };
+  };
+  const raced = await Promise.all([resume({ enqueue }), resume({ enqueue })]);
+  assert.equal(raced.reduce((n, result) => n + result.resumed, 0), 1);
+  assert.equal(calls.length, 1);
+  const latest = taskStore.readTaskSnapshot(task.taskId);
+  assert.equal(latest.status, 'completed');
+  assert.equal(latest.streamState.finalText, 'Resultado');
+});
+
+test('unconfirmed enqueue retains the boot reservation and cannot dispatch a second job', async t => {
+  const { resume, taskStore, task } = recoveredFixture(t, 'uncertain');
+  for (const lost of [true, false]) {
+    taskStore.writeTaskSnapshot(task);
+    let calls = 0;
+    const enqueue = async () => {
+      calls++;
+      if (lost) throw Error('lost response');
+      return { id: 'another-job' };
+    };
+    assert.equal((await resume({ enqueue })).resumed, 0);
+    assert.equal((await resume({ enqueue })).resumed, 0);
+    assert.equal(calls, 1);
+    const latest = taskStore.readTaskSnapshot(task.taskId);
+    assert.equal(latest.status, 'error');
+    assert.equal(latest.retryPending, true);
+    assert.equal(latest.jobId, task.jobId);
+  }
+});
+
+test('manual retries refuse a trimmed event ring and report expiry only for dated old attempts', () => {
+  const { taskRetry } = require('../src/services/agents/agent-task-retry');
+  const snapshot = {
+    taskId: 'manual', userId: 'u1', chatId: 'chat', jobId: 'original', status: 'failed',
+    events: [{ type: 'done', stoppedReason: 'model_error', seq: 1 }], lastEventSeq: 1,
+    streamState: { done: true, stoppedReason: 'model_error' },
+  };
+  for (const createdAt of [undefined, null, 'invalid', Date.now(), new Date().toISOString()]) {
+    assert.equal(taskRetry({ ...snapshot, createdAt }).allowed, true);
+  }
+  const old = Date.now() - 8 * 86400000;
+  for (const createdAt of [old, new Date(old).toISOString()]) {
+    assert.equal(taskRetry({ ...snapshot, createdAt }).reason, 'retry_attempt_expired');
+  }
+  snapshot.lastEventSeq = snapshot.events[0].seq = 401;
+  assert.equal(taskRetry(snapshot).allowed, false);
+});
 
 function nativeToolCall(name, args) {
   return {
@@ -186,32 +333,36 @@ test('boot recovery re-enqueues checkpointed tasks with resume payload', async (
   delete require.cache[require.resolve('../src/services/agents/agent-task-boot-recovery')];
   const bootRecovery = require('../src/services/agents/agent-task-boot-recovery');
   try {
-    // one task WITH checkpoint, one WITHOUT
-    taskStore.writeTaskSnapshot({
-      taskId: 'boot-a', userId: 'u1', status: 'error', agentGoal: 'do the thing', displayGoal: 'do the thing',
-      model: 'gpt-4o', maxSteps: 40, userClearance: 'paid',
-      runnerCheckpoint: { v: 1, stepsCompleted: 5, messages: [{ role: 'user', content: 'q' }] },
+    const task = interruptedRead('boot-a', {
+      userClearance: 'paid', disableMemory: true,
+      userMessageId: 'question-id', assistantMessageId: 'answer-id',
     });
-    taskStore.writeTaskSnapshot({ taskId: 'boot-b', userId: 'u1', status: 'error', agentGoal: 'other', displayGoal: 'other' });
+    const fixture = interrupt(taskStore, task, interruptedRead('boot-b', { runnerCheckpoint: null }));
+    assert.equal(fixture.recoveredRows.length, 2);
 
     const enqueued = [];
     const result = await bootRecovery.resumeCheckpointedTasks({
       env: { REDIS_URL: 'redis://x' },
       taskStore,
-      recoveredRows: [
-        { taskId: 'boot-a', userId: 'u1' },
-        { taskId: 'boot-b', userId: 'u1' },
-      ],
+      ...fixture,
       enqueue: async (payload, opts) => { enqueued.push({ payload, opts }); return { id: opts.jobId }; },
     });
     assert.equal(result.resumed, 1, 'only the checkpointed task is re-enqueued');
     assert.equal(enqueued.length, 1);
     assert.equal(enqueued[0].payload.taskId, 'boot-a');
     assert.equal(enqueued[0].payload.user.clearance, 'paid');
-    assert.equal(enqueued[0].payload.resumeCheckpoint.stepsCompleted, 5);
-    assert.ok(/boot-resume-/.test(enqueued[0].opts.jobId), 'fresh jobId avoids BullMQ collision');
+    assert.equal(enqueued[0].payload.disableMemory, true);
+    assert.equal(enqueued[0].payload.userMessageId, 'question-id');
+    assert.equal(enqueued[0].payload.assistantMessageId, 'answer-id');
+    assert.deepEqual(enqueued[0].payload.resumeCheckpoint, task.runnerCheckpoint);
+    assert.equal(enqueued[0].payload.manualRetry, undefined);
+    assert.equal(enqueued[0].payload.bootResume, true);
+    assert.equal(enqueued[0].opts.requireConfirmation, true);
+    assert.equal(enqueued[0].opts.jobId, 'retry-' + require('../src/services/agents/agent-task-retry').attemptId(task));
     const after = taskStore.readTaskSnapshot('boot-a');
     assert.equal(after.status, 'queued');
+    assert.equal(after.retryPending, false);
+    assert.equal(after.events.at(-1).bootResume, true);
     assert.equal(after.streamState.done, false);
   } finally {
     delete process.env.AGENT_TASK_STORE_DIR;
@@ -229,19 +380,12 @@ test('boot resume respects the per-boot limit', async () => {
   delete require.cache[require.resolve('../src/services/agents/agent-task-boot-recovery')];
   const bootRecovery = require('../src/services/agents/agent-task-boot-recovery');
   try {
-    const rows = [];
-    for (let i = 0; i < 4; i += 1) {
-      taskStore.writeTaskSnapshot({
-        taskId: `lim-${i}`, userId: 'u1', status: 'error', agentGoal: 'g', displayGoal: 'g',
-        runnerCheckpoint: { v: 1, stepsCompleted: 2, messages: [{ role: 'user', content: 'q' }] },
-      });
-      rows.push({ taskId: `lim-${i}`, userId: 'u1' });
-    }
+    const tasks = Array.from({ length: 4 }, (_, i) => interruptedRead('lim-' + i));
     const enqueued = [];
     const result = await bootRecovery.resumeCheckpointedTasks({
       env: { REDIS_URL: 'redis://x', AGENT_TASK_BOOT_RESUME_LIMIT: '2' },
       taskStore,
-      recoveredRows: rows,
+      ...interrupt(taskStore, ...tasks),
       enqueue: async (payload, opts) => { enqueued.push(payload.taskId); return { id: opts.jobId }; },
     });
     assert.equal(result.resumed, 2);

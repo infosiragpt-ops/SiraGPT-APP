@@ -58,9 +58,10 @@ describe("chat composer single-submit source contract", () => {
       "handleSend needs a synchronous keyed ref lock; React state updates are too late for double tap/key events"
     )
 
+    assert.match(source, /const sendLatchKey = currentChat\?\.id \?\? unboundComposerChatId;/)
     assert.match(
       source,
-      /const sendKey = `\$\{currentChat\?\.id \|\| "new"\}[\s\S]{0,160}\$\{fileKey\}\$\{isBusy[\s\S]{0,70}`;/,
+      /const sendKey = `\$\{sendLatchKey\}[\s\S]{0,160}\$\{fileKey\}\$\{isBusy[\s\S]{0,70}`;/,
       "the send key must identify the send (chat + model + message + files) so duplicates dedupe but other chats stay unblocked"
     )
 

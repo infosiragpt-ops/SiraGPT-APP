@@ -10,6 +10,27 @@ const { rewriteCdpWs } = require('./cdp-client');
 const chromeRecoveryBySession = new Map();
 const CHROME_RECOVERY_COOLDOWN_MS = 20_000;
 const CHROME_RECOVERY_WAIT_MS = 8000;
+const MAX_RECOVERY_SESSIONS = 1000;
+let recoveryTimer;
+
+function expireRecoveries(now) {
+  for (const [id, until] of chromeRecoveryBySession) {
+    if (until <= now) chromeRecoveryBySession.delete(id);
+  }
+}
+
+// One unref'ed timer for all cooldowns, including desktops that never poll
+// again. Never evict an active cooldown to make room for another relaunch.
+function scheduleRecoveryExpiry() {
+  if (recoveryTimer || !chromeRecoveryBySession.size) return;
+  const next = Math.min(...chromeRecoveryBySession.values());
+  recoveryTimer = setTimeout(() => {
+    recoveryTimer = null;
+    expireRecoveries(Date.now());
+    scheduleRecoveryExpiry();
+  }, Math.max(1, next - Date.now()));
+  recoveryTimer.unref?.();
+}
 
 // Target.getTargets is an unordered inventory. Keep only opaque IDs so a poll
 // or a newly opened tab cannot shuffle the strip. Bound retained state even
@@ -64,11 +85,13 @@ async function cdpVersion(base, headers, signal) {
 // to answer. A desktop whose container is gone cannot be repaired from here:
 // that is `desktop_unavailable`, and the panel asks the user to reopen it.
 async function recoverLiveChrome(session, env, base, headers, signal, cause) {
-  const last = chromeRecoveryBySession.get(session.sessionId) || 0;
-  if (Date.now() - last < CHROME_RECOVERY_COOLDOWN_MS) {
+  const now = Date.now();
+  expireRecoveries(now);
+  if (chromeRecoveryBySession.has(session.sessionId) || chromeRecoveryBySession.size >= MAX_RECOVERY_SESSIONS) {
     throw unavailableError('browser_observation_unavailable', 'El navegador de la computadora no responde. Inténtalo de nuevo en unos segundos.', cause);
   }
-  chromeRecoveryBySession.set(session.sessionId, Date.now());
+  chromeRecoveryBySession.set(session.sessionId, now + CHROME_RECOVERY_COOLDOWN_MS);
+  scheduleRecoveryExpiry();
   try {
     const { dockerExec } = require('./persistent');
     const { chromeMaximizeOrLaunch } = require('./chrome-desktop-flags');
@@ -92,7 +115,7 @@ async function recoverLiveChrome(session, env, base, headers, signal, cause) {
   throw unavailableError('browser_observation_unavailable', 'El navegador de la computadora no responde. Vuelve a abrir la computadora e inténtalo de nuevo.', lastError);
 }
 
-async function connectLiveBrowser(session, env, signal) {
+async function connectLiveBrowser(session, env, signal, { recover = true } = {}) {
   const cfg = resolveOrchConfig(env);
   const base = `${cfg.url}/sessions/${encodeURIComponent(session.sessionId)}/cdp`;
   const headers = cfg.secret ? { Authorization: `Bearer ${cfg.secret}` } : {};
@@ -100,7 +123,7 @@ async function connectLiveBrowser(session, env, signal) {
   try {
     version = await cdpVersion(base, headers, signal);
   } catch (cause) {
-    if (signal?.aborted) throw cause;
+    if (signal?.aborted || !recover) throw cause;
     version = await recoverLiveChrome(session, env, base, headers, signal, cause);
   }
   const { chromium } = require('playwright');
@@ -109,11 +132,11 @@ async function connectLiveBrowser(session, env, signal) {
   return browser;
 }
 
-async function withLiveBrowser(session, env, signal, run) {
+async function withLiveBrowser(session, env, signal, run, options) {
   signal = signal ? AbortSignal.any([signal, AbortSignal.timeout(25000)]) : AbortSignal.timeout(25000);
   signal.throwIfAborted();
   touchViewportLease(session);
-  const browser = await connectLiveBrowser(session, env, signal);
+  const browser = await connectLiveBrowser(session, env, signal, options);
   const disconnect = () => { void browser.close().catch(() => {}); };
   signal?.addEventListener('abort', disconnect, { once: true });
   try {
@@ -181,12 +204,58 @@ async function selectPage(browser, tabId, createPage = false) {
   return null;
 }
 
-async function withLivePage(session, env, signal, run, { createPage = false, tabId } = {}) {
+async function withLivePage(session, env, signal, run, { createPage = false, tabId, recover = true } = {}) {
   validateTabId(tabId);
   return withLiveBrowser(session, env, signal, async browser => {
     const page = await selectPage(browser, tabId, createPage);
     if (!page) throw new Error('browser_page_missing');
     return run(page);
+  }, { recover });
+}
+
+// Native Chromium input can change tabs outside our command queue. Bind both
+// ends of a read to the same foreground document, including same-URL reloads.
+// Neither focus nor navigate. Only the URL or search result leaves the guard.
+async function readFocusedDocument(page, signal, read) {
+  const cdp = await page.context().newCDPSession(page);
+  const snapshot = async () => {
+    signal.throwIfAborted();
+    const data = await cdp.send('Runtime.evaluate', {
+      expression: 'document.visibilityState === "visible" && document.hasFocus() && document.readyState !== "loading" ? [location.href, performance.timeOrigin] : null',
+      returnByValue: true,
+    });
+    signal.throwIfAborted();
+    const value = data?.result?.value;
+    if (data?.exceptionDetails || !Array.isArray(value) || typeof value[0] !== 'string' || !Number.isFinite(value[1])) return null;
+    return value;
+  };
+  try {
+    const before = await snapshot();
+    if (!before) return null;
+    const result = read ? await read() : before[0];
+    if (!result) return null;
+    const after = await snapshot();
+    return after && before[0] === after[0] && before[1] === after[1] ? result : null;
+  } finally { await cdp.detach().catch(() => {}); }
+}
+
+async function activePageAddress(session, tabId, env = process.env, signal) {
+  validateTabId(tabId, true);
+  signal = signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000);
+  return readInBrowserOrder(session, signal, () => withLivePage(session, env, signal,
+    page => readFocusedDocument(page, signal), { tabId, recover: false }));
+}
+
+async function findActiveText(session, input, signal, paused, env = process.env) {
+  const { validSearch, findOnPage } = require('./find-in-page');
+  if (!validSearch(input)) throw browserError('browser_action_invalid');
+  signal = signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000);
+  return readInBrowserOrder(session, signal, async () => {
+    if (paused()) return null;
+    requireConfirmedViewport(session);
+    const result = await withLivePage(session, env, signal, page => readFocusedDocument(page, signal,
+      () => paused() ? null : findOnPage(page, input, signal, paused)), { tabId: input.tabId, recover: false });
+    return paused() ? null : result;
   });
 }
 
@@ -202,6 +271,23 @@ const pendingBySession = new Map();
 const viewportLeases = new Map();
 const VIEWPORT_IDLE_MS = 5 * 60_000;
 const MAX_VIEWPORT_TARGETS = 128;
+
+// Chromium can open its own tabs. Keep every one visible and closable, but
+// do not create a tab that the embedded viewport cannot subsequently own.
+function canCreateTab(session, count) {
+  return count < MAX_VIEWPORT_TARGETS && (viewportLeases.get(session.sessionId)?.targets.size || 0) < MAX_VIEWPORT_TARGETS;
+}
+
+function tabCapacityError() {
+  const error = browserError('browser_presentation_capacity', 503);
+  error.publicMessage = 'Se alcanzó el límite de pestañas. Cierra una para abrir otra.';
+  return error;
+}
+
+async function requireTargetCapacity(session, page) {
+  const targets = viewportLeases.get(session.sessionId)?.targets;
+  if (targets && targets.size >= MAX_VIEWPORT_TARGETS && !targets.has(await targetId(page))) throw tabCapacityError();
+}
 
 function invalidateViewport(session) {
   const viewport = viewportBySession.get(session.sessionId);
@@ -309,6 +395,19 @@ async function inBrowserOrder(session, signal, run) {
   finally { if (pendingBySession.get(key) === next) pendingBySession.delete(key); }
 }
 
+// Cancel only the reader's wait. Keep the queue barrier until the real work
+// settles so later commands cannot overtake a preceding CDP operation.
+function readInBrowserOrder(session, signal, run) {
+  signal.throwIfAborted();
+  const observation = inBrowserOrder(session, signal, run);
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    observation.then(value => signal.aborted ? reject(signal.reason) : resolve(value), reject)
+      .finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
 async function presentPage(session, page) {
   const cdp = await page.context().newCDPSession(page);
   try {
@@ -336,7 +435,7 @@ async function setPageViewport(session, page, viewport, env, signal) {
       const id = await targetId(page);
       let entry = lease.targets.get(id);
       const attachTarget = async () => {
-        if (!lease.targets.has(id) && lease.targets.size >= MAX_VIEWPORT_TARGETS) throw browserError('browser_presentation_capacity', 503);
+        if (!lease.targets.has(id) && lease.targets.size >= MAX_VIEWPORT_TARGETS) throw tabCapacityError();
         const ownedPage = await selectPage(lease.browser, id);
         if (!ownedPage) throw browserError('browser_tab_missing', 404);
         const cdp = await ownedPage.context().newCDPSession(ownedPage);
@@ -362,6 +461,7 @@ async function setPageViewport(session, page, viewport, env, signal) {
       }
       signal?.throwIfAborted();
       if (lease.closed) throw browserError('browser_viewport_failed', 502);
+      lease.lastTargetId = id;
     });
   } catch (cause) {
     invalidateViewport(session);
@@ -386,9 +486,9 @@ async function clipViewport(session, viewport, env, signal) {
   }
 }
 
-function requireConfirmedViewport(session) {
+function requireConfirmedViewport(session, allowTabRecovery = false) {
   const viewport = viewportBySession.get(session.sessionId);
-  if (viewport && !viewport.confirmed) throw browserError('browser_viewport_failed', 502);
+  if (viewport && (!viewport.confirmed || (viewport.unmanaged && !allowTabRecovery))) throw browserError('browser_viewport_failed', 502);
 }
 
 async function restorePresentation(session, browser, env, signal) {
@@ -442,6 +542,25 @@ async function readPageDocument(cdp) {
   return value;
 }
 
+// Chromium can temporarily detach the previous renderer while committing
+// back/forward navigation. Only read-only confirmation may tolerate the gap.
+// Never retry the history command itself, a closed target or an unknown error.
+async function confirmedHistoryEntry(cdp, entryId) {
+  try {
+    const current = await cdp.send('Page.getNavigationHistory');
+    const active = current.entries[current.currentIndex];
+    if (active?.id !== entryId) return false;
+    const document = await readPageDocument(cdp);
+    if (document.readyState === 'loading' || document.url !== active.url) return false;
+    const confirmed = await cdp.send('Page.getNavigationHistory');
+    const final = confirmed.entries[confirmed.currentIndex];
+    return final?.id === entryId && final.url === document.url;
+  } catch (error) {
+    if (/not attached to an active page|execution context was destroyed|cannot find context with specified id/i.test(error?.message || '')) return false;
+    throw error;
+  }
+}
+
 async function navigateHistory(page, delta, signal) {
   const { setTimeout: delay } = require('node:timers/promises');
   const cdp = await page.context().newCDPSession(page);
@@ -458,15 +577,9 @@ async function navigateHistory(page, delta, signal) {
     await cdp.send('Page.navigateToHistoryEntry', { entryId: entry.id });
     for (;;) {
       deadline.throwIfAborted();
-      const current = await cdp.send('Page.getNavigationHistory');
-      const active = current.entries[current.currentIndex];
-      if (active?.id === entry.id) {
-        const document = await readPageDocument(cdp);
-        if (document.readyState !== 'loading' && document.url === active.url) {
-          const confirmed = await cdp.send('Page.getNavigationHistory');
-          const final = confirmed.entries[confirmed.currentIndex];
-          if (final?.id === entry.id && final.url === document.url) { deadline.throwIfAborted(); return; }
-        }
+      if (await confirmedHistoryEntry(cdp, entry.id)) {
+        deadline.throwIfAborted();
+        return;
       }
       // Confirmation polling only; navigateToHistoryEntry is sent exactly once.
       await delay(25, undefined, { signal: deadline });
@@ -481,8 +594,38 @@ async function navigateHistory(page, delta, signal) {
   }
 }
 
+// A native navigation can commit between Runtime.evaluate and the history
+// sample. Re-read that pair once on conflict. Never retry an action, compare
+// a redirect with userTypedURL or treat stale background metadata as current.
+async function readInventoryPage(cdp) {
+  const newTab = url => /^chrome:\/\/(?:newtab|new-tab-page)\/?$/i.test(url);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const document = await readPageDocument(cdp);
+    const history = await cdp.send('Page.getNavigationHistory');
+    const index = history?.currentIndex;
+    const entries = history?.entries;
+    if (!Array.isArray(entries) || !Number.isInteger(index) || index < -1 || index >= entries.length) {
+      throw browserError('browser_document_unavailable', 502);
+    }
+    const current = entries[index];
+    if (index >= 0 && (!current || typeof current !== 'object' || Array.isArray(current))) {
+      throw browserError('browser_document_unavailable', 502);
+    }
+    if (current?.url == null || current.url === '') {
+      // A new page can have no committed native entry. Its live address is
+      // still readable, but there is no verified history to traverse yet.
+      return { document, canGoBack: false, canGoForward: false };
+    }
+    if (typeof current.url !== 'string') throw browserError('browser_document_unavailable', 502);
+    if (document.url === current.url || (newTab(document.url) && newTab(current.url))) {
+      return { document, canGoBack: index > 0, canGoForward: index < entries.length - 1 };
+    }
+  }
+  throw browserError('browser_document_unavailable', 502);
+}
+
 async function readBrowserState(session, browser, selected, confirmingViewport = false) {
-  if (!confirmingViewport) requireConfirmedViewport(session);
+  if (!confirmingViewport) requireConfirmedViewport(session, true);
   const page = selected || await selectPage(browser);
   const tabs = [];
   let activeTabId = null;
@@ -497,7 +640,8 @@ async function readBrowserState(session, browser, selected, confirmingViewport =
       // chat's Chrome, and only top-level page targets are included.
       const { targetInfos } = await cdp.send('Target.getTargets');
       if (!Array.isArray(targetInfos)) throw browserError('browser_document_unavailable', 502);
-      const document = await readPageDocument(cdp);
+      const inventory = await readInventoryPage(cdp);
+      const { document } = inventory;
       let activeFound = false;
       for (const target of targetInfos) {
         if (target.type !== 'page' || target.subtype) continue;
@@ -515,39 +659,35 @@ async function readBrowserState(session, browser, selected, confirmingViewport =
         tabs.push({ id: target.targetId, title, url });
       }
       if (!activeFound) throw browserError('browser_tab_missing', 404);
-      const history = await cdp.send('Page.getNavigationHistory');
       if (presentationBySession.has(session.sessionId)) {
         const { bounds } = await cdp.send('Browser.getWindowForTarget');
         if (bounds.windowState === 'fullscreen') presentation = 'embedded';
       }
-      canGoBack = history.currentIndex > 0;
-      canGoForward = history.currentIndex >= 0 && history.currentIndex < history.entries.length - 1;
+      canGoBack = inventory.canGoBack;
+      canGoForward = inventory.canGoForward;
       viewport = document.viewport;
     } finally { await cdp.detach().catch(() => {}); }
   }
   const expected = viewportBySession.get(session.sessionId);
-  if (expected && (!viewport || viewport.width !== expected.size.width || viewport.height !== expected.size.height
-    || !viewportLeases.has(session.sessionId))) {
+  const lease = viewportLeases.get(session.sessionId);
+  if (!confirmingViewport && expected?.confirmed && lease && activeTabId && !lease.targets.has(activeTabId)) {
+    // A native popup took focus. Expose its inventory, never its unverified
+    // coordinates. Retain the confirmed desktop clip for switching back.
+    expected.unmanaged = true;
+    viewport = null;
+  } else if (expected && (!viewport || viewport.width !== expected.size.width || viewport.height !== expected.size.height || !lease)) {
     expected.confirmed = false;
     throw browserError('browser_viewport_failed', 502);
-  }
-  return { tabs: stableTabOrder(session, tabs), activeTabId, canGoBack, canGoForward, viewport, presentation };
+  } else if (expected) expected.unmanaged = false;
+  return { tabs: stableTabOrder(session, tabs), activeTabId, canCreateTab: canCreateTab(session, tabs.length),
+    canGoBack, canGoForward, viewport, presentation };
 }
 
 async function browserState(session, env = process.env, signal) {
   signal = signal ? AbortSignal.any([signal, AbortSignal.timeout(25000)]) : AbortSignal.timeout(25000);
-  signal.throwIfAborted();
   // Capture and validate dimensions in the same session order as resize. A
   // delayed inventory must never compare an old document with a newer viewport.
-  const observation = inBrowserOrder(session, signal, () => withLiveBrowser(session, env, signal, browser => readBrowserState(session, browser)));
-  return new Promise((resolve, reject) => {
-    const abort = () => { signal.removeEventListener('abort', abort); reject(signal.reason); };
-    signal.addEventListener('abort', abort, { once: true });
-    // Cancellation returns immediately, but leaves the queue barrier intact.
-    // A cancelled queued read cannot open CDP when its predecessor finishes.
-    observation.then(value => signal.aborted ? reject(signal.reason) : resolve(value), reject)
-      .finally(() => signal.removeEventListener('abort', abort));
-  });
+  return readInBrowserOrder(session, signal, () => withLiveBrowser(session, env, signal, browser => readBrowserState(session, browser)));
 }
 
 async function browserAction(session, action, env = process.env, signal) {
@@ -561,10 +701,12 @@ async function browserAction(session, action, env = process.env, signal) {
     }
     // Only an explicit resize or restore may repair an unconfirmed framebuffer.
     // Tab changes must not acknowledge DOM dimensions that RFB never applied.
-    if (action.type !== 'browser_resize') requireConfirmedViewport(session);
+    if (action.type !== 'browser_resize') requireConfirmedViewport(session, action.type.startsWith('browser_tab_'));
     if (action.type === 'browser_tab_create') {
       const context = browser.contexts()[0];
       if (!context) throw browserError('browser_page_missing', 503);
+      const count = browser.contexts().reduce((n, ctx) => n + ctx.pages().length, 0);
+      if (!canCreateTab(session, count)) throw tabCapacityError();
       page = await context.newPage();
     } else {
       page = await selectPage(browser, action.tabId, action.type === 'browser_present' || action.type === 'browser_resize');
@@ -572,9 +714,14 @@ async function browserAction(session, action, env = process.env, signal) {
     if (!page) throw browserError('browser_tab_missing', 404);
     if (action.type === 'browser_tab_close') {
       const active = await selectPage(browser);
+      const lease = viewportLeases.get(session.sessionId);
       if (!active || active === page) {
         const pages = browser.contexts().flatMap(context => context.pages());
-        const next = pages.find(candidate => candidate !== page) || await page.context().newPage();
+        // Closing a popup should return to the previously embedded target,
+        // even if that was not the first tab in Chromium's inventory.
+        const last = lease?.lastTargetId;
+        const previous = last && last !== action.tabId && lease.targets.has(last) ? await selectPage(browser, last) : null;
+        const next = previous || pages.find(candidate => candidate !== page) || await page.context().newPage();
         // Opening the replacement first keeps the last Chrome window/profile alive.
         await next.bringToFront();
       }
@@ -582,7 +729,12 @@ async function browserAction(session, action, env = process.env, signal) {
       // Closing a background tab must preserve the browser's native selection.
       page = await selectPage(browser);
       if (!page) throw browserError('browser_tab_missing', 404);
+      if (active !== null && active === page && lease && !lease.targets.has(await targetId(page))) {
+        // A background close must not focus, fullscreen or resize a popup.
+        return readBrowserState(session, browser, page);
+      }
     } else {
+      await requireTargetCapacity(session, page);
       await page.bringToFront();
       const options = { waitUntil: 'domcontentloaded', timeout: 15000 };
       if (action.type === 'browser_back' || action.type === 'browser_forward') {
@@ -607,29 +759,287 @@ async function browserAction(session, action, env = process.env, signal) {
   }));
 }
 
-async function observePage(session, env = process.env, signal) {
-  return withLivePage(session, env, signal, (page) => page.evaluate(() => {
-    const metadata = (el) => el ? {
-      type: el.getAttribute('type') || el.tagName.toLowerCase(),
-      name: el.getAttribute('name') || '',
-      autocomplete: el.getAttribute('autocomplete') || '',
-      label: el.getAttribute('aria-label') || el.labels?.[0]?.innerText || '',
-    } : null;
-    const controls = Array.from(document.querySelectorAll('input,textarea,select,button,a,[role="button"],[contenteditable="true"]'))
-      .flatMap((el) => {
-        const r = el.getBoundingClientRect();
-        if (!r.width || !r.height || r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) return [];
-        const m = metadata(el);
-        const label = String(m.label || el.innerText || el.getAttribute('placeholder') || m.name || m.type).slice(0, 100);
-        return [{ label, type: m.type, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }];
-      }).slice(0, 60);
+// A short-lived opaque capability joins the login check to the original
+// tab, frame and DOM nodes over ONE CDP attachment. Never return page handles,
+// form values or the input text to a caller or put them into stored state.
+const inputTargets = new WeakMap();
+
+function staleInput() {
+  const error = browserError('browser_context_changed', 409);
+  error.publicMessage = 'La pestaña o el campo cambió. Observa de nuevo la página antes de continuar.';
+  return error;
+}
+
+function markInputTarget(page, point, reviewing = false) {
+  return page.evaluateHandle(({ point, reviewing }) => {
+    const focus = document.activeElement;
+    const hit = point && document.elementFromPoint(point.x, point.y);
+    const url = location.href;
+    const width = innerWidth, height = innerHeight;
+    const signature = el => el && JSON.stringify([
+      el.tagName, el.id, el.getAttribute('name'), el.getAttribute('type'),
+      el.getAttribute('autocomplete'), el.getAttribute('aria-label'), el.getAttribute('aria-labelledby'),
+      el.getAttribute('role'), el.getAttribute('placeholder'), el.getAttribute('title'),
+      el.getAttribute('href'), el.getAttribute('target'), el.getAttribute('contenteditable'), el.disabled, el.readOnly,
+      el.getAttribute('formaction'), el.getAttribute('formmethod'), el.getAttribute('formtarget'),
+      el.form?.getAttribute('action'), el.form?.getAttribute('method'), el.form?.getAttribute('target'),
+    ]);
+    const control = hit?.closest('button,a,[role="button"],[role="link"],input,select,label') || hit;
+    // Enter may activate a separate submitter with its own URL, method
+    // or target. Include associated buttons outside the form as well.
+    const submitter = () => {
+      if (!focus?.form || point) return null;
+      for (const el of document.querySelectorAll('button:default,input[type=submit]:default,input[type=image]:default')) {
+        if (el.form === focus.form) return el;
+      }
+      return null;
+    };
+    const submit = submitter();
+    const before = [control, focus, hit, submit].map(signature);
+    let changed = false;
+    const watch = new AbortController();
+    if (reviewing) {
+      // A person may type or change focus and then return to the same field.
+      // Invalidate without inspecting the input's contents.
+      const invalidate = () => { changed = true; };
+      for (const event of ['input', 'blur', 'pagehide', 'visibilitychange']) {
+        window.addEventListener(event, invalidate, { capture: true, signal: watch.signal });
+      }
+      // A new label or "default" action changes what the person reviewed.
+      // Observe changes without collecting values, label text or HTML.
+      const observer = new MutationObserver(invalidate);
+      const captions = new Set();
+      for (const el of [focus, control, submit]) {
+        if (!el) continue;
+        if (el.matches('button,a,[role="button"],[role="link"],label,input[type=submit],input[type=image]')) {
+          captions.add(el);
+        }
+        for (const label of el.labels || []) captions.add(label);
+        for (const id of (el.getAttribute('aria-labelledby') || '').split(/\s+/)) {
+          if (id) captions.add(document.getElementById(id));
+        }
+      }
+      for (const node of captions) {
+        if (!node) continue;
+        observer.observe(node, { subtree: true, childList: true, characterData: true,
+          attributeFilter: ['aria-label', 'formaction', 'formmethod', 'formtarget', 'for', 'href', 'title', 'value'] });
+      }
+      watch.signal.addEventListener('abort', () => observer.disconnect(), { once: true });
+      // Fallback when the CDP socket is lost before explicit disposal.
+      const timer = window.setTimeout(() => watch.abort(), 125000);
+      watch.signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
+    }
+    let inserted = 0;
+    const onInput = event => {
+      // A cancelled beforeinput or a field length cap must not be
+      // reported as a full write. Never read or export an input value.
+      if (event.isTrusted && event.target === focus && event.inputType === 'insertText') {
+        inserted += event.data?.length || 0;
+      }
+    };
+    const editable = () => {
+      if (focus.matches(':disabled,[readonly]') ||
+          focus.closest('[aria-disabled="true"],[aria-readonly="true"],[aria-hidden="true"],[inert]') ||
+          !focus.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+      if (focus instanceof HTMLInputElement) return ['text', 'search', 'tel', 'email', 'url', 'number'].includes(focus.type);
+      return focus instanceof HTMLTextAreaElement || focus.isContentEditable;
+    };
     return {
-      url: location.href, title: document.title,
-      text: String(document.body?.innerText || '').slice(0, 5000),
+      hit,
+      width, height,
+      endReview: () => watch.abort(),
+      canInput: kind => {
+        if (kind !== 'type' && kind !== 'keypress') return true;
+        // The focused element inside nested/closed contexts wasn't
+        // observed. Leave its keyboard to the person using the panel.
+        if (!focus || focus.shadowRoot || focus.localName.includes('-') ||
+            focus.matches('iframe,frame,embed,object')) return false;
+        return kind === 'keypress' || editable();
+      },
+      watch: () => window.addEventListener('input', onInput, true),
+      finish: () => {
+        window.removeEventListener('input', onInput, true);
+        return inserted;
+      },
+      valid: () => !changed && document.visibilityState === 'visible' && document.hasFocus() &&
+        location.href === url && innerWidth === width && innerHeight === height &&
+        focus?.isConnected && document.activeElement === focus && submitter() === submit &&
+        [control, focus, hit, submit].every((el, i) => signature(el) === before[i]) &&
+        (!point || (hit?.isConnected && document.elementFromPoint(point.x, point.y) === hit &&
+          control?.isConnected && control.contains(hit))),
+    };
+  }, { point, reviewing });
+}
+
+// Keep a single opaque, short-lived reference to the observed renderer per
+// desktop. Never hold the browser queue while the person decides, never
+// relaunch a closed browser to approve input, and never store typed values.
+const reviews = new Map();
+const REVIEW_TTL_MS = 90_000;
+
+async function prepareInputTarget(session, action, env, signal) {
+  const setup = signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000);
+  return inBrowserOrder(session, setup, async () => {
+    requireConfirmedViewport(session);
+    const key = session.sessionId;
+    if (!key || reviews.has(key) || reviews.size >= 64) throw staleInput();
+    const token = {};
+    let browser, mark, timer, closed;
+    const dispose = () => {
+      if (closed) return closed;
+      if (reviews.get(key)?.token === token) reviews.delete(key);
+      signal?.removeEventListener('abort', onAbort);
+      setup.removeEventListener('abort', onAbort);
+      clearTimeout(timer);
+      closed = (async () => {
+        if (mark) void mark.evaluate(state => state.endReview()).catch(() => {});
+        if (browser) await browser.close().catch(() => {});
+      })();
+      return closed;
+    };
+    const onAbort = () => { void dispose(); };
+    reviews.set(key, { token });
+    try {
+      browser = await connectLiveBrowser(session, env, setup, { recover: false });
+      setup.addEventListener('abort', onAbort, { once: true });
+      setup.throwIfAborted();
+      const page = await selectPage(browser);
+      if (!page) throw staleInput();
+      const point = action.type === 'click' ? { x: action.x, y: action.y } : null;
+      mark = await markInputTarget(page, point, true);
+      const observation = await visiblePageContent(page);
+      const bounds = point ? { tabId: await targetId(page),
+        ...await mark.evaluate(state => ({ width: state.width, height: state.height })) } : null;
+      if (!await mark.evaluate(state => state.valid())) throw staleInput();
+      setup.throwIfAborted();
+      setup.removeEventListener('abort', onAbort);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      timer = setTimeout(onAbort, REVIEW_TTL_MS + 30000);
+      timer.unref?.();
+      reviews.set(key, { token, page, mark, point, type: action.type, expires: Date.now() + REVIEW_TTL_MS });
+      return { token, observation, bounds, dispose, ttlMs: REVIEW_TTL_MS };
+    } catch (err) {
+      await dispose();
+      throw err;
+    }
+  });
+}
+
+async function withBrowserInput(session, action, env, signal, run, reviewToken) {
+  signal = signal ? AbortSignal.any([signal, AbortSignal.timeout(25000)]) : AbortSignal.timeout(25000);
+  return inBrowserOrder(session, signal, async () => {
+    requireConfirmedViewport(session);
+    const apply = async ({ page, mark, point }) => {
+      const token = {};
+      inputTargets.set(token, { page, mark, point, signal, session, type: action.type, observed: false });
+      try {
+        signal.throwIfAborted();
+        return await run(token);
+      } finally {
+        inputTargets.delete(token);
+        await mark.dispose().catch(() => {});
+      }
+    };
+    if (reviewToken) {
+      const state = reviews.get(session.sessionId);
+      if (!state || state.token !== reviewToken || state.type !== action.type || state.used ||
+          state.expires <= Date.now()) throw staleInput();
+      state.used = true;
+      const valid = await state.mark.evaluate(target => {
+        target.endReview();
+        return target.valid();
+      }).catch(() => false);
+      if (!valid) throw staleInput();
+      return apply(state);
+    }
+    return withLivePage(session, env, signal, async page => {
+      const point = action.type === 'click' ? { x: action.x, y: action.y } : null;
+      return apply({ page, mark: await markInputTarget(page, point), point });
+    });
+  });
+}
+
+async function observePage(session, env = process.env, signal, token) {
+  if (token) {
+    const target = inputTargets.get(token);
+    if (!target || target.session !== session || target.observed) throw staleInput();
+    target.signal.throwIfAborted();
+    const data = await visiblePageContent(target.page);
+    target.observed = true;
+    return data;
+  }
+  signal = signal ? AbortSignal.any([signal, AbortSignal.timeout(25000)]) : AbortSignal.timeout(25000);
+  return inBrowserOrder(session, signal, () => withLivePage(session, env, signal, visiblePageContent));
+}
+
+function visiblePageContent(page) {
+  return page.evaluate(() => {
+    // A rendered document can include a person's draft in contenteditable,
+    // textarea, select and custom textbox subtrees. Never copy innerText from
+    // the page, a wrapping label or any of these controls. Walk the DOM once
+    // for the main text, with smaller independent budgets for visible labels.
+    const editors = 'input,textarea,select,option,[role="textbox"],[role="searchbox"],[role="combobox"],[contenteditable]:not([contenteditable="false" i])';
+    const skip = 'script,style,template,noscript,iframe,frame,object,embed,[hidden],[aria-hidden="true"]';
+    const interactive = editors + ',button,a,[role="button"],[role="link"]';
+    const controls = [];
+    const read = (root, limit, budget, includeControls = false) => {
+      if (!root || root.parentElement?.closest(skip + ',' + editors)) return '';
+      const fragments = [];
+      let node = root, length = 0;
+      while (node && budget-- > 0) {
+        let descend = true;
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          const style = getComputedStyle(node);
+          if (node.matches(skip) || style.display === 'none' || style.visibility !== 'visible' ||
+              style.opacity === '0' || style.contentVisibility === 'hidden') {
+            descend = false;
+          } else {
+            if (includeControls && controls.length < 60 && node.matches(interactive)) addControl(node);
+            descend = !node.isContentEditable && !node.matches(editors);
+          }
+        } else if (node.nodeType === Node.TEXT_NODE && length < limit) {
+          const fragment = node.data.slice(0, limit - length + 128).replace(/\s+/g, ' ').trim();
+          if (fragment) {
+            fragments.push(fragment);
+            length += fragment.length + 1;
+            if (length >= limit && !includeControls) break;
+          }
+        }
+        if (includeControls && controls.length >= 60 && length >= limit) break;
+        if (descend && node.firstChild) {
+          node = node.firstChild;
+        } else {
+          while (node !== root && !node.nextSibling) node = node.parentNode;
+          if (node === root) break;
+          node = node.nextSibling;
+        }
+      }
+      return fragments.join(' ').slice(0, limit);
+    };
+    const metadata = el => el ? {
+      type: (el.getAttribute('type') || el.localName).slice(0, 60),
+      name: (el.getAttribute('name') || el.id || '').slice(0, 160),
+      autocomplete: (el.getAttribute('autocomplete') || '').slice(0, 80),
+      label: (el.getAttribute('aria-label') || read(el.labels?.[0], 120, 100) || el.getAttribute('placeholder') || '').slice(0, 120),
+    } : null;
+    const addControl = el => {
+      const r = el.getBoundingClientRect();
+      const left = Math.max(r.left, 0), right = Math.min(r.right, innerWidth);
+      const top = Math.max(r.top, 0), bottom = Math.min(r.bottom, innerHeight);
+      if (left >= right || top >= bottom) return;
+      const x = Math.floor((left + right) / 2), y = Math.floor((top + bottom) / 2);
+      if (!el.contains(document.elementFromPoint(x, y))) return;
+      const m = metadata(el);
+      const label = (m.label || read(el, 100, 100) || m.name || m.type).slice(0, 100);
+      controls.push({ label, type: m.type, x, y });
+    };
+    return {
+      url: location.href, title: document.title.slice(0, 240),
+      text: read(document.body, 5000, 8000, true),
       focused: metadata(document.activeElement), controls,
       center: { x: Math.round(innerWidth / 2), y: Math.round(innerHeight / 2) },
     };
-  }));
+  });
 }
 
 async function navigatePage(session, url, env = process.env, signal, { tabId } = {}) {
@@ -638,6 +1048,7 @@ async function navigatePage(session, url, env = process.env, signal, { tabId } =
   return inBrowserOrder(session, signal, () => {
     requireConfirmedViewport(session);
     return withLivePage(session, env, signal, async (page) => {
+      await requireTargetCapacity(session, page);
       await page.bringToFront();
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
       if (presentationBySession.has(session.sessionId)) await presentPage(session, page);
@@ -648,36 +1059,70 @@ async function navigatePage(session, url, env = process.env, signal, { tabId } =
   });
 }
 
-async function actPage(session, action, env = process.env, signal) {
-  return withLivePage(session, env, signal, async (page) => {
-    await page.bringToFront();
-    if (action.type === 'click') {
-      // A newly created Linux window may have DOM geometry before Chromium's
-      // compositor can accept a raw mouse event. Use Playwright's actionability
-      // checks on the observed hit target; never force a click through overlays.
-      const hit = await page.evaluateHandle(({ x, y }) => document.elementFromPoint(x, y), action);
-      try {
-        const element = hit.asElement();
-        if (!element) throw new Error('browser_target_not_visible');
-        const offset = await element.evaluate((el, point) => {
-          const rect = el.getBoundingClientRect();
-          return { x: point.x - rect.left - el.clientLeft, y: point.y - rect.top - el.clientTop };
-        }, action);
-        await element.click({ position: offset, button: action.button || 'left', timeout: 8000 });
-      } finally { await hit.dispose(); }
-    } else if (action.type === 'type') {
-      await page.keyboard.insertText(action.text);
-    } else if (action.type === 'keypress') {
-      await page.keyboard.press(action.keys.join('+'));
-    } else if (action.type === 'scroll') {
-      const center = await page.evaluate(() => ({ x: innerWidth / 2, y: innerHeight / 2 }));
-      await page.mouse.move(center.x, center.y);
-      await page.mouse.wheel(action.scrollX || 0, action.scrollY || 0);
-    } else {
-      throw new Error('browser_action_unsupported');
+async function actPage(session, action, _env, signal, token, allowed) {
+  const target = inputTargets.get(token);
+  if (!target || !target.observed || target.session !== session || target.type !== action.type) throw staleInput();
+  // Consume before the first await, also on errors or cancellation.
+  inputTargets.delete(token);
+  const { page, mark, point } = target;
+  const check = async () => {
+    const status = await mark.evaluate((state, kind) => {
+      if (!state.valid()) return 'stale';
+      if (!state.canInput(kind)) return 'blocked';
+      if (kind === 'type') state.watch();
+      return 'ready';
+    }, action.type).catch(() => 'stale');
+    signal?.throwIfAborted();
+    target.signal.throwIfAborted();
+    if (status === 'stale' || !allowed?.()) throw staleInput();
+    if (status !== 'ready') {
+      const error = browserError('browser_input_unavailable', 409);
+      error.publicMessage = 'Selecciona un campo de texto visible y editable en la página antes de escribir.';
+      throw error;
     }
-    return { ok: true, type: action.type };
-  });
+  };
+  if (action.type === 'click') {
+    if (point.x !== action.x || point.y !== action.y) throw staleInput();
+    await check();
+    const handle = await mark.getProperty('hit').catch(() => null);
+    const element = handle?.asElement();
+    if (!element) throw staleInput();
+    try {
+      const offset = await element.evaluate((el, pos) => {
+        const rect = el.getBoundingClientRect();
+        return { x: pos.x - rect.left - el.clientLeft, y: pos.y - rect.top - el.clientTop };
+      }, point);
+      await check();
+      // Keep Playwright's hit testing. Never force a click through an overlay
+      // and never fall back to a new node occupying the old coordinates.
+      await element.click({ position: offset, button: action.button || 'left', timeout: 8000 });
+    } finally { await handle.dispose().catch(() => {}); }
+  } else if (action.type === 'type') {
+    let count;
+    try {
+      await check();
+      await page.keyboard.insertText(action.text);
+    } finally {
+      count = await mark.evaluate(state => state.finish()).catch(() => null);
+    }
+    if (count !== action.text.length) {
+      const error = browserError('browser_input_unconfirmed', 409);
+      error.publicMessage = 'No se confirmó la escritura completa. Revisa el campo antes de continuar y evita repetir la entrada.';
+      throw error;
+    }
+  } else if (action.type === 'keypress') {
+    await check();
+    await page.keyboard.press(action.keys.join('+'));
+  } else if (action.type === 'scroll') {
+    await check();
+    const center = await page.evaluate(() => ({ x: innerWidth / 2, y: innerHeight / 2 }));
+    await page.mouse.move(center.x, center.y);
+    await check();
+    await page.mouse.wheel(action.scrollX || 0, action.scrollY || 0);
+  } else {
+    throw new Error('browser_action_unsupported');
+  }
+  return { ok: true, type: action.type };
 }
 
 async function restoreBrowserPresentation(session, env = process.env, signal) {
@@ -690,4 +1135,4 @@ async function restoreBrowserPresentation(session, env = process.env, signal) {
   });
 }
 
-module.exports = { observePage, navigatePage, actPage, browserState, browserAction, validateBrowserAction, restoreBrowserPresentation, connectLiveBrowser };
+module.exports = { prepareInputTarget, withBrowserInput, observePage, navigatePage, actPage, activePageAddress, findActiveText, browserState, browserAction, validateBrowserAction, restoreBrowserPresentation, connectLiveBrowser };

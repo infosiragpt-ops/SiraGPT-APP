@@ -46,3 +46,9 @@ test('literal parsing cannot discard unsupported conversion or multiple copy obl
     assert.equal(result.error.code, 'DOCX_EDIT_INSTRUCTION_REQUIRED');
   }
 });
+
+test('a backtick delimits a quoted output name and cannot split a bare name', () => {
+  assert.deepEqual(documentOutputIntent('Entrega A`B.docx.').outputNames, []);
+  assert.deepEqual(documentOutputIntent('Guarda como `Versión final.docx`.').outputNames, ['Versión final.docx']);
+  assert.deepEqual(documentOutputIntent('Entrega A.docx y `Segundo.xlsx`.').outputNames, ['A.docx', 'Segundo.xlsx']);
+});

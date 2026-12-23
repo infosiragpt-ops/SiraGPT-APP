@@ -1,5 +1,7 @@
 'use strict';
 
+const { stripTrailingCommas } = require('./tool-contract');
+
 /**
  * native-llm — DeepSeek direct-API client + reliability primitives for the
  * agent runner. The drift on the VPS ran tool-call turns against the native
@@ -101,10 +103,6 @@ function stripJsonFences(s) {
   return m ? m[1] : s;
 }
 
-function stripTrailingCommas(s) {
-  return s.replace(/,\s*([}\]])/g, '$1');
-}
-
 function quoteSingleQuotedStrings(s) {
   // Only safe when no double quotes exist anywhere in the payload.
   if (s.includes('"')) return s;
@@ -128,13 +126,14 @@ function trimAfterLastBrace(s) {
  * when every attempt fails (caller surfaces __parse_error).
  */
 function repairToolArgs(raw) {
+  const normalizeArgs = value => value && typeof value === 'object' ? value : { value };
   if (raw == null) return { ok: true, value: {} };
   if (typeof raw === 'object') return { ok: true, value: raw };
   let s = String(raw).trim();
   if (!s) return { ok: true, value: {} };
 
+  try { return { ok: true, value: normalizeArgs(JSON.parse(s)) }; } catch { /* try narrow repairs */ }
   const attempts = [
-    s,
     stripJsonFences(s),
     trimAfterLastBrace(stripJsonFences(s)),
     stripTrailingCommas(trimAfterLastBrace(stripJsonFences(s))),
@@ -142,9 +141,7 @@ function repairToolArgs(raw) {
   ];
   for (const candidate of attempts) {
     try {
-      const value = JSON.parse(candidate);
-      if (value && typeof value === 'object') return { ok: true, value };
-      return { ok: true, value: { value } }; // scalar args wrap into an object
+      return { ok: true, value: normalizeArgs(JSON.parse(candidate)) };
     } catch { /* next attempt */ }
   }
   return { ok: false };

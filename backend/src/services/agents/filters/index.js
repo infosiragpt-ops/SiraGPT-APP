@@ -99,6 +99,9 @@ function _scopeMatches(filter, ctx) {
     const filters = _getFilters();
     for (const filter of filters) {
       if (!_isEnabled(filter)) continue;
+      // Quoted source is literal. Preserve accounting, rate limits and log
+      // redaction without allowing memory or translation hooks to see it.
+      if (ctx.isolatedExcerpt && !['rate-limit', 'redact-logs', 'metrics'].includes(filter.id)) continue;
       if (!_scopeMatches(filter, ctx)) continue;
       const hook = filter[hookName];
     if (typeof hook !== 'function') continue;

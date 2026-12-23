@@ -915,3 +915,24 @@ test('the real SDK does not retry a failed billable request implicitly', async (
     assert.equal(calls, 1);
   } finally { global.fetch = originalFetch; }
 });
+
+test('mock transport receives only the approved highlight recipe during edit, never planning', async () => {
+  const file = { ...input('Resumen.pdf', 'synthetic PDF transport', 'input-1', 'pdf'), mime: 'application/pdf' };
+  const mark = { kind: 'pdf_highlight', id: 'hl-1', inputId: file.id, page: 2, occurrence: 2,
+    text: 'Meta de ventas', rect: [159, 350, 279, 365], color: 'mint', comment: 'Revisar' };
+  const overrides = { formats: ['pdf'], skills: ['pdf'], instructions: 'Resalta la segunda aparición',
+    inventory: { inputs: [{ id: file.id, pdfHighlights: [mark] }] } };
+  for (const stage of ['plan', 'edit']) {
+    const { engine, session, sdk } = await fixture({ file });
+    const approved = stage === 'edit' ? planFor(file, [mark]) : undefined;
+    try {
+      await engine.run(session, request(stage, approved, overrides), () => {});
+      const payload = JSON.parse(sdk.messages[0].params.messages[0].content.find(block => block.type === 'text').text);
+      assert.deepEqual(payload.trustedInventory, overrides.inventory);
+      assert.deepEqual(payload.approvedPlan, approved || null);
+      assert.ok(payload.contracts.operations.some(op => op.kind === 'pdf_highlight'));
+      if (approved) assert.match(payload.contracts.highlightWriter, /def write_highlights\(source, destination, edits\)/);
+      else assert.equal(payload.contracts.highlightWriter, undefined);
+    } finally { await engine.destroy(session); }
+  }
+});

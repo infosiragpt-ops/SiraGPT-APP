@@ -113,13 +113,18 @@ function assertRewritable(xml, node) {
 }
 
 function textRangeSplices(xml, para, start, end, replacement) {
+  return textRangesSplices(xml, para, [{ start, end, value: replacement }]);
+}
+
+// Build one patch per w:t, including disjoint changes to the same run.
+function textRangesSplices(xml, para, ranges) {
   if (para.protectedReason) throw new DocxOpError(`Ese texto pertenece a ${para.protectedReason}.`, 'DOCX_ENGINE_PROTECTED');
   assertEditable(xml, para.node);
-  if (para.map.some(({ seg }) => seg.kind === 'object' && start <= seg.start && seg.start < end))
+  if (para.map.some(({ seg }) => seg.kind === 'object' && ranges.some(r => r.start <= seg.start && seg.start < r.end)))
     throw new DocxOpError('El texto cruza una imagen u objeto; elige un fragmento sin la imagen.', 'DOCX_ENGINE_CROSSES_OBJECT');
   const edits = new Map();
   const loose = [];
-  for (const change of P.characterChanges(para.text.slice(start, end), replacement)) {
+  for (const { start, end, value } of ranges) for (const change of P.characterChanges(para.text.slice(start, end), value)) {
     const from = start + change.start; const to = start + change.end;
     const anchor = change.left
       ? para.map.find(({ seg }) => seg.start < from && from <= seg.end)
@@ -820,5 +825,5 @@ const OPS = {
   fill_content_control: opFillContentControl,
 };
 
-module.exports = { OPS, DocxOpError, findAll, looseKey, textRangeSplices, newRun, textToRunContent,
+module.exports = { OPS, DocxOpError, findAll, looseKey, textRangeSplices, textRangesSplices, newRun, textToRunContent,
   formatTextSplices, paragraphXmlClone, inheritedRPr };

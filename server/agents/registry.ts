@@ -1,6 +1,8 @@
 import { readFileSync, readdirSync, existsSync } from "fs"
 import { join } from "path"
 
+import { getEffectiveToolAllowSet } from "./tools"
+
 export interface AgentToolConfig {
   read: boolean
   write: boolean
@@ -180,15 +182,13 @@ export function getAgent(id: string): AgentDefinition | undefined {
 }
 
 export function agentToInfo(def: AgentDefinition) {
-  const toolNames = Object.entries(def.tools)
-    .filter(([, enabled]) => enabled)
-    .map(([name]) => name)
+  const toolNames = Array.from(getEffectiveToolAllowSet(def.tools as unknown as Record<string, boolean>))
   return {
     id: def.id,
     name: def.name,
     description: def.description,
     version: def.version,
-    model: def.model.name,
+    model: "Sira",
     tools: toolNames,
   }
 }

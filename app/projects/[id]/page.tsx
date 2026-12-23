@@ -14,11 +14,9 @@
  *   2. We POST /api/projects/:id/chat to create a new Chat row bound
  *      to this project (the AI route then auto-injects project
  *      instructions + file content into the system prompt).
- *   3. We stash the typed prompt in sessionStorage under
- *      "project-prefill:<chatId>" so the chat page can pre-fill its
- *      composer on mount. Prefill, not auto-send — we let the user
- *      review/edit before sending to keep the UX unsurprising.
- *   4. Router.push to /agentes/:id. The chat context picks up
+ *   3. Seed the account's normal chat draft after confirming the owner
+ *      and project in the response. Keep the text here if storage fails.
+ *   4. Navigate to /agentes with the chat ID. The chat context picks up
  *      the new chat id, loads messages (none yet), and the user hits
  *      Send from the full-featured chat UI.
  *
@@ -37,6 +35,9 @@ import {
   CalendarDays, Upload, Mic,
 } from "lucide-react"
 import { toast } from "sonner"
+import { useAuth } from "@/lib/auth-context-integrated"
+import { authSessionSignal, captureAuthSession, isAuthSessionCurrent } from "@/lib/authenticated-fetch"
+import { MAX_DRAFT_CHARS, saveProjectDraft } from "@/hooks/use-chat-draft"
 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -51,11 +52,11 @@ import {
 import { cn } from "@/lib/utils"
 import {
   projectsService,
+  ProjectUploadError,
   type ProjectChatSummary,
   type ProjectDetail,
   type ProjectMemoryItem,
 } from "@/lib/projects-service"
-import { MAX_SIMULTANEOUS_DOCUMENTS } from "@/lib/document-batch-limits"
 import {
   readProjectScheduledTasks,
   writeProjectScheduledTasks,
@@ -68,6 +69,14 @@ import { ThinkingIndicator } from "@/components/ui/thinking-indicator"
 
 export default function ProjectDetailPage() {
   const { id } = useParams<{ id: string }>()
+  const { user, isLoading } = useAuth()
+  const t = useTranslations("projects")
+  if (isLoading) return <LoadingState />
+  if (!id || !user?.id) return <NotFoundState t={t} />
+  return <ProjectDetailView key={JSON.stringify([user.id, id])} id={id} owner={user.id} />
+}
+
+function ProjectDetailView({ id, owner }: { id: string; owner: string }) {
   const router = useRouter()
   const t = useTranslations("projects")
 
@@ -80,6 +89,22 @@ export default function ProjectDetailPage() {
   const [chatSearch, setChatSearch] = React.useState("")
   const [debouncedChatSearch, setDebouncedChatSearch] = React.useState("")
   const [launching, setLaunching] = React.useState(false)
+  const [launchNotice, setLaunchNotice] = React.useState("")
+  const [session] = React.useState(authSessionSignal)
+  const [expired, setExpired] = React.useState(false)
+  const launchingRef = React.useRef<AbortController | null>(null)
+  const uploadRef = React.useRef<AbortController | null>(null)
+  const prepared = React.useRef<Awaited<ReturnType<typeof projectsService.startChat>> | null>(null)
+  React.useLayoutEffect(() => {
+    const retire = () => setExpired(true)
+    session.addEventListener("abort", retire, { once: true })
+    return () => {
+      session.removeEventListener("abort", retire)
+      launchingRef.current?.abort()
+      uploadRef.current?.abort()
+      prepared.current = null
+    }
+  }, [session])
   const [composerUploading, setComposerUploading] = React.useState(false)
   const [instructionsOpen, setInstructionsOpen] = React.useState(false)
   const [shareOpen, setShareOpen] = React.useState(false)
@@ -103,14 +128,20 @@ export default function ProjectDetailPage() {
         projectsService.get(id),
         projectsService.listMemory(id).catch(() => [] as ProjectMemoryItem[]),
       ])
+      if (session.aborted) return
+      if (p.id !== id || (p.userId != null && p.userId !== owner)) {
+        setProject(null)
+        setMemories([])
+        return
+      }
       setProject(p)
       setMemories(mem)
     } catch (err: any) {
-      toast.error(err?.message || t("detailLoadFailed"))
+      if (!session.aborted) toast.error(err?.message || t("detailLoadFailed"))
     } finally {
       setLoading(false)
     }
-  }, [id, t])
+  }, [id, owner, session, t])
 
   React.useEffect(() => { reload() }, [reload])
 
@@ -168,30 +199,38 @@ export default function ProjectDetailPage() {
 
   async function handleLaunch(e?: React.FormEvent) {
     e?.preventDefault()
-    if (!project || !draft.trim() || launching) return
+    if (session.aborted || !project || project.id !== id || !draft.trim() || launchingRef.current) return
+    if (draft.length > MAX_DRAFT_CHARS) { setLaunchNotice(t("draftTooLong", { count: MAX_DRAFT_CHARS })); return }
+    const request = new AbortController()
+    const signal = AbortSignal.any([session, request.signal])
+    const identity = captureAuthSession()
+    launchingRef.current = request
     setLaunching(true)
+    setLaunchNotice("")
+    let navigating = false
     try {
       const titleFromDraft = draft.trim().split("\n")[0].slice(0, 80)
-      const chat = await projectsService.startChat(project.id, { title: titleFromDraft })
-      // Prefill the chat composer with what the user just typed, so
-      // one click in /chat doesn't cost them their draft. We don't
-      // auto-send — that would surprise the user if they wanted to
-      // tweak the prompt on the way in.
-      try {
-        sessionStorage.setItem(`project-prefill:${chat.id}`, draft)
-        sessionStorage.setItem(`project-prefill-context:${chat.id}`, JSON.stringify({
-          projectId: project.id,
-          files: project.files.map(f => ({ id: f.id, name: f.originalName })),
-          hasInstructions: Boolean(project.instructions),
-          memoryCount: memories.length,
-        }))
-      } catch {
-        /* private-mode / quota-exceeded — non-fatal, worst case is a lost draft */
+      const chat = prepared.current ?? await projectsService.startChat(project.id, { title: titleFromDraft }, signal)
+      if (signal.aborted) return
+      if (!isAuthSessionCurrent(identity)) { setLaunchNotice(t("launchUnconfirmed")); return }
+      const result = saveProjectDraft(owner, project.id, chat, draft)
+      if (result === "identity") { setLaunchNotice(t("launchUnconfirmed")); return }
+      // A retry after local storage failure reuses this confirmed chat. It
+      // must neither request another one nor overwrite a newer draft.
+      prepared.current = chat
+      if (result !== "saved") {
+        setLaunchNotice(t(result === "conflict" ? "draftConflict" : "draftUnavailable"))
+        return
       }
-      router.push(`/agentes?id=${chat.id}`)
-    } catch (err: any) {
-      toast.error(err?.message || t("launchFailed"))
-      setLaunching(false)
+      router.push(`/agentes?id=${encodeURIComponent(chat.id)}`)
+      navigating = true
+    } catch {
+      if (!signal.aborted) setLaunchNotice(t("launchUnconfirmed"))
+    } finally {
+      if (!navigating && !signal.aborted) {
+        launchingRef.current = null
+        setLaunching(false)
+      }
     }
   }
 
@@ -200,23 +239,35 @@ export default function ProjectDetailPage() {
   }
 
   async function handleComposerFiles(files: FileList | null) {
-    if (!project || !files || files.length === 0) return
+    if (!project || project.id !== id || session.aborted || uploadRef.current || !files?.length) return false
+    const request = new AbortController()
+    const signal = AbortSignal.any([session, request.signal])
+    const identity = captureAuthSession()
+    const current = () => !signal.aborted && isAuthSessionCurrent(identity)
+    uploadRef.current = request
     setComposerUploading(true)
     try {
-      const uploaded = await projectsService.uploadFiles(
-        Array.from(files).slice(0, MAX_SIMULTANEOUS_DOCUMENTS),
-      )
-      for (const file of uploaded) await projectsService.attachFile(project.id, file.id)
+      const uploaded = await projectsService.uploadFiles(Array.from(files), { owner, attachTo: id, signal })
+      if (!current()) return false
       await reload()
+      if (!current()) return false
       toast.success(t("filesAttached", { count: uploaded.length }))
-    } catch (err: any) {
-      toast.error(err?.message || t("uploadFailed"))
+      return true
+    } catch (err) {
+      if (!current()) return false
+      if (err instanceof ProjectUploadError && err.values.count > 0) await reload()
+      if (current()) toast.error(err instanceof ProjectUploadError ? t(err.key, err.values) : t("uploadFailed"))
+      return false
     } finally {
-      setComposerUploading(false)
-      if (composerFileRef.current) composerFileRef.current.value = ""
+      uploadRef.current = null
+      if (!signal.aborted) {
+        setComposerUploading(false)
+        if (composerFileRef.current) composerFileRef.current.value = ""
+      }
     }
   }
 
+  if (expired || session.aborted) return <NotFoundState t={t} />
   if (loading) return <LoadingState />
   if (!project) return <NotFoundState t={t} />
 
@@ -282,10 +333,14 @@ export default function ProjectDetailPage() {
             <form onSubmit={handleLaunch} className="mb-10">
               <div className="rounded-2xl border border-border/70 bg-background px-4 py-3 shadow-sm">
                 <Textarea
+                  data-testid="project-chat-draft"
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void handleLaunch() }
+                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault()
+                      if (!e.repeat) void handleLaunch()
+                    }
                   }}
                   placeholder={t("composerPlaceholder")}
                   rows={2}
@@ -334,14 +389,15 @@ export default function ProjectDetailPage() {
                   <div className="ml-auto flex items-center gap-1 text-muted-foreground">
                     <Mic className="h-4 w-4" />
                     {draft.trim() ? (
-                      <Button type="submit" disabled={launching} size="sm" className="h-8 gap-1.5">
+                      <Button type="submit" data-testid="project-open-chat" disabled={launching} size="sm" className="h-8 gap-1.5">
                         {launching ? <ThinkingIndicator size="sm" /> : <Send className="h-3.5 w-3.5" />}
-                        {t("send")}
+                        {t("openDraft")}
                       </Button>
                     ) : null}
                   </div>
                 </div>
               </div>
+              {launchNotice && <p role="alert" className="mt-2 text-sm text-destructive">{launchNotice}</p>}
             </form>
 
             {projectChats.length === 0 && !chatSearch.trim() ? (
@@ -368,6 +424,7 @@ export default function ProjectDetailPage() {
               memories={memories}
               scheduledTasks={scheduledTasks}
               onEditInstructions={() => setInstructionsOpen(true)}
+              uploading={composerUploading}
               onAddFiles={(files) => void handleComposerFiles(files)}
               onAddText={() => setTextContentOpen(true)}
               onSchedule={() => setScheduledOpen(true)}
@@ -414,7 +471,7 @@ export default function ProjectDetailPage() {
         onSubmit={async (text) => {
           const file = new File([text], "contexto.txt", { type: "text/plain" })
           const list = { 0: file, length: 1, item: () => file } as unknown as FileList
-          await handleComposerFiles(list)
+          return handleComposerFiles(list)
         }}
       />
     </div>
@@ -428,6 +485,7 @@ function ProjectKnowledgeRail({
   project,
   memories,
   scheduledTasks,
+  uploading,
   onEditInstructions,
   onAddFiles,
   onAddText,
@@ -438,6 +496,7 @@ function ProjectKnowledgeRail({
   project: ProjectDetail
   memories: ProjectMemoryItem[]
   scheduledTasks: ProjectScheduledTask[]
+  uploading: boolean
   onEditInstructions: () => void
   onAddFiles: (files: FileList | null) => void
   onAddText: () => void
@@ -495,7 +554,7 @@ function ProjectKnowledgeRail({
           <h3 className="text-sm font-semibold">{t("context")}</h3>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button size="icon" variant="ghost" className="h-7 w-7" aria-label={t("attachFile")}>
+              <Button size="icon" variant="ghost" className="h-7 w-7" aria-label={t("attachFile")} disabled={uploading}>
                 <Plus className="h-4 w-4" />
               </Button>
             </DropdownMenuTrigger>
@@ -522,7 +581,10 @@ function ProjectKnowledgeRail({
             type="file"
             multiple
             className="hidden"
-            onChange={(event) => onAddFiles(event.target.files)}
+            onChange={(event) => {
+              onAddFiles(event.target.files)
+              event.target.value = ""
+            }}
           />
         </div>
         {project.files.length === 0 ? (
@@ -948,7 +1010,7 @@ function TextContentDialog({
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  onSubmit: (text: string) => Promise<void>
+  onSubmit: (text: string) => Promise<boolean>
 }) {
   const t = useTranslations("projects")
   const [text, setText] = React.useState("")
@@ -966,11 +1028,13 @@ function TextContentDialog({
       <DialogContent className="sm:max-w-[520px] rounded-2xl">
         <DialogHeader>
           <DialogTitle>{t("addTextTitle")}</DialogTitle>
+          <DialogDescription className="sr-only">{t("knowledgeHint")}</DialogDescription>
         </DialogHeader>
         <Textarea
           value={text}
           onChange={(event) => setText(event.target.value)}
           placeholder={t("addTextPlaceholder")}
+          disabled={busy}
           rows={8}
           className="resize-none"
         />
@@ -984,8 +1048,7 @@ function TextContentDialog({
             onClick={async () => {
               setBusy(true)
               try {
-                await onSubmit(text.trim())
-                onOpenChange(false)
+                if (await onSubmit(text.trim())) onOpenChange(false)
               } catch (err: any) {
                 toast.error(err?.message || t("uploadFailed"))
               } finally {

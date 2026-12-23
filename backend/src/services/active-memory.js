@@ -29,7 +29,7 @@ function hydrateUserMemory(userId) {
   hydratedUsers.add(userId);
   const saved = diskPersistence.loadMemoryEntries(userId);
   for (const entry of saved) {
-    if (entry?.id && !store.has(entry.id)) {
+    if (entry?.id && entry.userId === userId && !store.has(entry.id)) {
       store.set(entry.id, entry);
     }
   }
@@ -42,13 +42,15 @@ function schedulePersistUserMemory(userId) {
   const timer = setTimeout(() => {
     persistTimers.delete(userId);
     const entries = [...store.values()].filter((e) => e.userId === userId);
-    diskPersistence.saveMemoryEntries(userId, entries);
+    try { diskPersistence.saveMemoryEntries(userId, entries); }
+    catch { console.warn('[active-memory] deferred save unavailable'); }
   }, 400);
   if (timer.unref) timer.unref();
   persistTimers.set(userId, timer);
 }
 
 function createMemoryEntry(userId, fact, opts = {}) {
+  if (require('./memory/erasure').erasing(userId)) throw new Error('memory_clear_in_progress');
   hydrateUserMemory(userId);
   // Size only here — rate-limit lives on the Hermes write paths (remember /
   // curated add) so chat-side fact extractors are not starved mid-turn.
@@ -354,44 +356,46 @@ function buildMemoryPrompt(userId, opts = {}) {
   return parts.join('\n');
 }
 
-function forget(userId, query) {
-  if (!query) return { removed: 0 };
-
-  const queryLower = query.toLowerCase();
-  let removed = 0;
-
+// Privacy changes are synchronous. Persist only the remaining entries of
+// this account before mutating the live state, and retire any pending flush.
+function removeEntries(userId, match, clearAll = false) {
+  if (!userId) return 0;
+  hydrateUserMemory(userId);
+  const ids = new Set();
+  const remaining = [];
   for (const [id, entry] of store) {
     if (entry.userId !== userId) continue;
-    if (entry.fact.toLowerCase().includes(queryLower)) {
-      store.delete(id);
-      removed++;
-    }
+    if (clearAll || match(entry)) ids.add(id);
+    else remaining.push(entry);
   }
-
-  if (removed) {
-    try {
-      require('./agents/hermes-curated-memory').forgetMatching(userId, query);
-    } catch {
-      // Best-effort: fact-store forget still succeeded.
-    }
+  if (!ids.size && !clearAll) return 0;
+  diskPersistence.saveMemoryEntries(userId, remaining);
+  clearTimeout(persistTimers.get(userId));
+  persistTimers.delete(userId);
+  for (const id of ids) store.delete(id);
+  for (let i = promotionLog.length - 1; i >= 0; i--) {
+    if (ids.has(promotionLog[i].entryId)) promotionLog.splice(i, 1);
   }
+  return ids.size;
+}
 
+function forgetExact(userId, text) {
+  const { sameText } = require('./memory/fact-identity');
+  return removeEntries(userId, entry => sameText(entry.fact, text));
+}
+
+function forget(userId, query) {
+  if (!query || !userId) return { removed: 0 };
+  const needle = query.toLowerCase();
+  const removed = removeEntries(userId, entry => entry.fact.toLowerCase().includes(needle));
+  if (removed) require('./agents/hermes-curated-memory').forgetMatching(userId, query);
   return { removed };
 }
 
 function clearUserMemory(userId) {
-  let cleared = 0;
-  for (const [id, entry] of store) {
-    if (entry.userId === userId) {
-      store.delete(id);
-      cleared++;
-    }
-  }
-  try {
-    require('./agents/hermes-curated-memory').clearUser(userId);
-  } catch {
-    // Best-effort companion clear.
-  }
+  if (!userId) return { cleared: 0 };
+  const cleared = removeEntries(userId, null, true);
+  require('./agents/hermes-curated-memory').clearUser(userId);
   return { cleared };
 }
 
@@ -400,10 +404,10 @@ function clearUserMemory(userId) {
  * never delete another's memory). Returns the removed fact for confirmation.
  */
 function deleteById(userId, id) {
+  hydrateUserMemory(userId);
   const entry = store.get(id);
   if (!entry || entry.userId !== userId) return { removed: 0, fact: null };
-  store.delete(id);
-  schedulePersistUserMemory(userId);
+  removeEntries(userId, row => row.id === id);
   return { removed: 1, fact: entry.fact };
 }
 
@@ -415,6 +419,7 @@ function deleteById(userId, id) {
  */
 function supersede(userId, { category, attribute, exceptId } = {}) {
   if (!attribute) return { removed: 0 };
+  hydrateUserMemory(userId);
   let removed = 0;
   for (const [id, entry] of store) {
     if (entry.userId !== userId) continue;
@@ -615,6 +620,7 @@ module.exports = {
   autoPromote,
   autoDemote,
   forget,
+  forgetExact,
   deleteById,
   supersede,
   clearUserMemory,

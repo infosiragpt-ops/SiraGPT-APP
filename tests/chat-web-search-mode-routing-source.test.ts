@@ -10,14 +10,23 @@ const chatContext = readFileSync("lib/chat-context-integrated.tsx", "utf8")
 
 describe("«Búsqueda web» chip routing", () => {
   it("sends only scholarly asks to the academic batch search", () => {
-    assert.match(chatInterface, /if \(shouldUseAcademicSearch \|\| \(isWebSearchActive && isAcademicResearchPrompt\(msg\)\)\) \{\s*await handleWebSearch\(msg\);/)
+    assert.match(chatInterface, /const shouldUseAcademicSearch = researchCommand \|\| \(!slash && !selectedReaderTurn && !codingWorkspace &&\s+!wantsDesktop && !foreground && !mediaUnderstandingTurn && !sandboxDecision\.route &&\s+shouldUseDedicatedAcademicSearch\(msg, \{\s*attachmentCount: composerFiles\.length,\s*customGptId: currentChat\?\.customGptId,/)
+    assert.match(chatInterface, /if \(shouldUseAcademicSearch\) \{\s*const issue = publicSearchAllowed \? researchQueryIssue\(msg\)/)
+    const academic = chatInterface.lastIndexOf("if (shouldUseAcademicSearch) {")
+    const placeholder = chatInterface.indexOf("const assistantPlaceholder =", academic)
+    assert.ok(academic > 0 && placeholder > academic)
+    assert.match(chatInterface.slice(academic, placeholder), /await runAcademicSearch\(\{ chatId: target, query: msg, turn: idempotencyKey, controller, catalog: researchCommand \}\)/)
+    assert.match(chatInterface, /const turnWebSearch = choices\.webSearchMode === "dedicated"/)
+    assert.match(chatInterface, /webSearchMode: isWebSearchActive \? "dedicated" : undefined/)
     assert.doesNotMatch(chatInterface, /if \(isWebSearchActive \|\| shouldUseAcademicSearch\)/)
   })
 
   it("answers every other ask in the chat with a forced web search", () => {
-    assert.match(chatInterface, /const webSearchSettings = isWebSearchActive \? \{ webSearchMode: 'dedicated' as const \} : \{\}/)
+    assert.match(chatInterface, /const webSearchSettings = turnWebSearch \? \{ webSearchMode: 'dedicated' as const \} : \{\}/)
     assert.equal((chatInterface.match(/\.\.\.webSearchSettings,/g) || []).length, 2, "a new chat and a follow-up both carry it")
     assert.match(chatContext, /\.\.\.\(options\?\.webSearchMode === 'dedicated' \? \{ webSearchMode: 'dedicated' \} : \{\}\),/)
-    assert.match(chatContext, /imageQuality: options\?\.imageQuality, webSearchMode: options\?\.webSearchMode(?:, skills: options\?\.skills)? \}\);/)
+    const firstTurn = chatContext.slice(chatContext.indexOf("const delivered = await addMessage(initialContent"))
+    assert.match(firstTurn, /fromComposerQueue: options\?\.fromComposerQueue,[^}]*imageQuality: options\?\.imageQuality, webSearchMode: options\?\.webSearchMode, skills: options\?\.skills,?\s*\}\);/)
+    assert.match(firstTurn, /if \(options\?\.fromComposerQueue && !delivered\) return/)
   })
 })

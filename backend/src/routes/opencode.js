@@ -24,6 +24,7 @@ const express = require('express');
 const { body, validationResult } = require('express-validator');
 const { authenticateToken } = require('../middleware/auth');
 const siraCode = require('../services/sira-code');
+const { declaredPermission } = require('../services/composer-permission');
 
 const router = express.Router();
 
@@ -86,6 +87,9 @@ router.post(
     if (!errors.isEmpty()) {
       return res.status(400).json({ error: 'validation_failed', details: errors.array() });
     }
+    const permission = declaredPermission(req.body);
+    if (!permission) return res.status(400).json({ error: 'invalid_composer_permission' });
+    const specified = ['permission', 'toolPermission', 'composerPermission'].some(key => Object.hasOwn(req.body, key));
     try {
       const result = await siraCode.prompt(req.params.id, req.body.text, {
         userId: userIdOf(req),
@@ -94,7 +98,7 @@ router.post(
         llmTurn: req.app.get('siraCodeLlmTurn'),
         chip: req.body.chip || req.body.modality || req.body.generationLane || req.body.lane,
         attachments: req.body.attachments || req.body.files,
-        permission: req.body.permission || req.body.toolPermission || req.body.composerPermission,
+        permission: specified ? permission : undefined,
       });
       return res.json({ result });
     } catch (err) {

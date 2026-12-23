@@ -94,3 +94,54 @@ test('cache size never exceeds the configured maxSize under bulk load', async ()
   const size = await streamCache._size();
   assert.ok(size <= 1000, `size ${size} should be capped at 1000`);
 });
+
+test('a delayed previous turn cannot replace a younger stream in the same chat', async () => {
+  const old = await streamCache.start('owner', 'same');
+  old.append('A');
+  const current = await streamCache.start('owner', 'same');
+  current.append('B');
+  old.append('x');
+  old.replace('old');
+  old.setAgentProgress({ taskId: 'previous', percent: 99 });
+  old.complete();
+  old.fail('irrelevant');
+  old.forget();
+  const live = await streamCache.resume('owner', 'same');
+  assert.equal(live.content, 'B');
+  assert.equal(live.taskId, null);
+  assert.equal(live.status, 'streaming');
+  current.forget();
+  old.append('z');
+  assert.equal(await streamCache.resume('owner', 'same'), null);
+});
+
+test('stopping freezes only visible data, including edits, and ignores later mutations', async () => {
+  const turn = await streamCache.start('owner', 'room');
+  turn.append('Initial');
+  turn.replace('Corrected');
+  turn.append(' part');
+  assert.equal(turn.stop(), 'Corrected part');
+  turn.append(' late');
+  turn.replace('replacement');
+  turn.complete();
+  turn.fail('error');
+  turn.setAgentProgress({ taskId: 'old' });
+  assert.equal(await streamCache.updateAgentProgress('owner', 'room', { phase: 'live' }), null);
+  assert.equal(turn.stop(), 'Corrected part');
+  const snap = await streamCache.resume('owner', 'room');
+  assert.equal(snap.status, 'cancelled');
+  assert.equal(snap.content, 'Corrected part');
+  assert.equal(snap.error, null);
+  assert.equal(snap.taskId, null);
+});
+
+test('chat identifiers cannot collide across owner boundaries or the anonymous namespace', async () => {
+  const keys = [['demo:1', '2'], ['demo', '1:2'], ['anon', 'test'], [null, 'test']];
+  await Promise.all(keys.map(async ([user, chat], i) => {
+    const handle = await streamCache.start(user, chat);
+    handle.append('synthetic-' + i);
+  }));
+  for (const [i, [user, chat]] of keys.entries()) {
+    assert.equal((await streamCache.resume(user, chat)).content, 'synthetic-' + i);
+  }
+});

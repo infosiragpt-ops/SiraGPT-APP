@@ -230,3 +230,35 @@ describe('timelineReducer', () => {
     expect(s.lastSeq).toBe(2)
   })
 })
+
+describe('timeline batch snapshots', () => {
+  it('matches single-step delivery from a sparse base and never mutates an older snapshot', () => {
+    const prefix = apply([
+      { seq: 2, type: 'narrative_delta', data: { text: 'a' } },
+      { seq: 8, type: 'run_status', data: { status: 'running' } },
+    ])
+    const tail = [
+      { type: 'narrative_delta', data: { text: 'b' } },
+      { seq: 8, type: 'narrative_delta', data: { text: 'duplicate' } },
+      { seq: 4, type: 'narrative_delta', data: { text: 'c' } },
+      { seq: 5, type: 'heartbeat' },
+      { seq: 5, type: 'unknown' },
+      { seq: 5, type: 'narrative_delta', data: { text: 'd' } },
+      { seq: 4, type: 'narrative_delta', data: { text: 'duplicate' } },
+      { seq: 12, type: 'run_status', data: { status: 'done' } },
+    ]
+    const expected = apply(tail, prefix)
+    const actual = reduceEvents(tail, prefix)
+    expect(actual).toEqual(expected)
+    expect([...actual.seen]).toEqual([2, 8, 4, 5, 12])
+    expect(actual.items[0]).toMatchObject({ text: 'abcd' })
+    expect(actual.lastSeq).toBe(12)
+    expect([...prefix.seen]).toEqual([2, 8])
+    expect(prefix.items[0]).toMatchObject({ text: 'a' })
+    expect(reduceEvents(tail.slice(1), actual)).toBe(actual)
+    expect(reduceEvents([], prefix)).toBe(prefix)
+    const branch = reduceEvents([{ seq: 6, type: 'run_status', data: { status: 'error' } }], prefix)
+    expect([...branch.seen]).toEqual([2, 8, 6])
+    expect(actual.seen.has(6)).toBe(false)
+  })
+})

@@ -1,0 +1,42 @@
+.condition-choices { min-width: 0; border: 0; padding: 0; margin: 0; }
+.condition-choices legend { color: var(--studio-weak); font-weight: 540; font-size: .86rem; margin-bottom: .45rem; }
+.condition-choices > div { display: grid; gap: .52rem; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.studio-shell .condition-choices button {
+  min-height: 2.8rem;
+  border-radius: .8rem;
+  border: 1px solid var(--studio-edge);
+  justify-content: flex-start;
+  gap: .6rem;
+}
+.studio-shell .condition-choices button[aria-pressed=true] { border-color: var(--studio-blue); }
+.condition-choices button span {
+  color: #172238;
+  display: grid;
+  place-items: center;
+  width: 1.8rem;
+  height: 1.5rem;
+  flex-shrink: 0;
+  border-radius: .43rem;
+}
+.sira-range-review .condition-preview td[data-condition] { font-weight: 570; font-variant-numeric: tabular-nums; }
+.sira-range-review .condition-preview td:last-child:not([data-condition]) {
+  background: transparent;
+  color: var(--studio-weak);
+  font-weight: 400;
+}
+.sheet-scroll td[aria-selected=true] button[data-condition] { box-shadow: inset 0 0 0 2px #1358fa; }
+.sheet-scroll td button[data-condition]:focus-visible { outline-color: #172238; }
+@media (max-width: 760px) {
+  .sira-range-dialog .sira-range-modes:has([data-mode=condition]) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .sira-range-dialog .sira-range-modes:has([data-mode=condition]) [data-mode=sort] {
+    grid-column: auto;
+    flex-direction: column;
+    min-height: 3.36rem;
+    gap: .22rem;
+  }
+  .sira-range-dialog .sira-range-modes:has([data-mode=condition]) button {
+    overflow-wrap: anywhere;
+    font-size: clamp(.72rem, 3.1vw, .85rem);
+  }
+  .studio-shell .condition-choices button { font-size: .85rem; gap: .45rem; padding: .4rem .55rem; }
+}

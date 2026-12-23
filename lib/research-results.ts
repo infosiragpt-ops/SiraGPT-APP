@@ -151,7 +151,7 @@ export function sortResearchResults(sources: ResearchResultSource[], mode: Resea
 }
 
 export function buildResearchFollowUpPrompt(query: string, sources: ResearchResultSource[]) {
-  const selected = sources.slice(0, 8)
+  const selected = sources.slice(0, 12)
   const lines = selected.map((source, index) => {
     const doi = String(source.doi || "").replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "")
     const meta = [source.year || null, source.studyType || null, doi ? `DOI ${doi}` : null].filter(Boolean).join(" · ")

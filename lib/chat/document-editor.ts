@@ -1,5 +1,8 @@
+import { wordHeadingStyles } from "../documents/word-defaults"
+import { markdownBlocks } from "../documents/markdown-table"
+import { checkText, MAX_BLOCKS, requireValue } from "../documents/model"
 import DOMPurify from "dompurify"
-import { Document, Packer, Paragraph, TextRun, HeadingLevel, Table, TableRow, TableCell, WidthType, AlignmentType } from "docx"
+import { Document, Packer, Paragraph, Tab, TextRun, HeadingLevel, Table, TableRow, TableCell, WidthType, AlignmentType } from "docx"
 
 /**
  * document-editor — orchestrator for the /chat rich-text document editor.
@@ -89,33 +92,22 @@ export function contentToMarkdown(raw: string, _format?: string): string {
   return text.replace(/\n{3,}/g, "\n\n").trim()
 }
 
-function parseMarkdownTableBlock(lines: string[]): Table | null {
-  const header = lines[0]
-  const separator = lines[1]
-  const separatorRe = /^\s*\|?\s*(?::?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/
-  if (!separator || !separatorRe.test(separator)) return null
-  const split = (line: string) =>
-    line.split("|").map((cell) => cell.trim()).filter((cell, index, all) => {
-      // Drop the leading/trailing empty cells produced by the outer pipes.
-      if (cell) return true
-      return index > 0 && index < all.length - 1
-    })
-  const headerCells = split(header)
-  if (headerCells.length === 0) return null
-  const rows = lines.slice(2)
-    .filter((line) => line.trim().startsWith("|") || line.trim().includes("|"))
-    .map(split)
-  const toCell = (value: string) =>
-    new TableCell({
-      children: [new Paragraph({ children: [new TextRun({ text: value })] })],
-      width: { size: Math.max(10, Math.floor(500 / Math.max(headerCells.length, 1))), type: WidthType.DXA },
-    })
+function wordTable(rows: string[][]): Table {
+  const width = Math.floor(9026 / rows[0].length)
   return new Table({
     width: { size: 100, type: WidthType.PERCENTAGE },
-    rows: [
-      new TableRow({ children: headerCells.map(toCell), tableHeader: true }),
-      ...rows.map((row) => new TableRow({ children: row.map(toCell) })),
-    ],
+    columnWidths: rows[0].map(() => width),
+    rows: rows.map((row, i) => new TableRow({
+      tableHeader: i === 0,
+      children: row.map(text => new TableCell({
+        width: { size: width, type: WidthType.DXA },
+        ...(i === 0 ? { shading: { fill: "ECF2FF" } } : {}),
+        children: [new Paragraph({
+          children: [new TextRun({ text, bold: i === 0 })],
+          spacing: { before: 70, after: 70 },
+        })],
+      })),
+    })),
   })
 }
 
@@ -127,7 +119,8 @@ function parseMarkdownTableBlock(lines: string[]): Table | null {
  * parsed into rich TextRuns; anything else stays literal text.
  */
 export async function markdownToDocxBlob(markdown: string): Promise<Blob> {
-  const lines = (markdown || "").replace(/\r\n?/g, "\n").split("\n")
+  checkText(markdown || "")
+  let blocks = 0
 
   const inlineRunRegex = /(\*\*[^*]+\*\*|_[^_]+_|`[^`]+`|\[[^\]]+\]\([^)]+\)|^- \[[ xX]\] |^- )/g
   const parseInline = (text: string): TextRun[] => {
@@ -153,40 +146,20 @@ export async function markdownToDocxBlob(markdown: string): Promise<Blob> {
   }
 
   const children: Array<Paragraph | Table> = []
-  let pendingTable: Table | null = null
 
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]
-    const trimmed = line.trim()
-
-    // GFM table: consume the block (header | separator | rows).
-    const tableLines = [line, lines[index + 1]].filter((l) => l !== undefined)
-    if (trimmed.includes("|") && tableLines.length === 2) {
-      const table = parseMarkdownTableBlock(tableLines)
-      if (table) {
-        pendingTable = table
-        index += 1 // separator consumed
-        while (index + 1 < lines.length && lines[index + 1].trim().startsWith("|")) {
-          index += 1
-          const rowLine = lines[index]
-          const rowCells = rowLine.split("|").map((cell) => cell.trim())
-            .filter((cell, cellIndex, all) => {
-              if (cell) return true
-              return cellIndex > 0 && cellIndex < all.length - 1
-            })
-          pendingTable.addChildElement(
-            new TableRow({ children: rowCells.map((cell) => new TableCell({
-              children: [new Paragraph({ text: cell })],
-              width: { size: Math.max(10, Math.floor(500 / Math.max(rowCells.length, 1))), type: WidthType.DXA },
-            })) }),
-          )
-        }
-        children.push(pendingTable)
-        pendingTable = null
-        continue
-      }
+  for (const block of markdownBlocks(markdown || "")) {
+    blocks += block.kind === "table" ? block.rows.length * block.rows[0].length : 1
+    requireValue(blocks <= MAX_BLOCKS, "limit")
+    if (block.kind === "table") {
+      children.push(wordTable(block.rows))
+      continue
     }
-
+    const line = block.text
+    if (block.kind === "code") {
+      children.push(new Paragraph({ children: [new TextRun({ text: line, font: "Consolas" })] }))
+      continue
+    }
+    const trimmed = line.trim()
     if (!trimmed) {
       children.push(new Paragraph({ children: [new TextRun({ text: "" })] }))
       continue
@@ -268,7 +241,30 @@ export async function markdownToDocxBlob(markdown: string): Promise<Blob> {
     }))
   }
 
+  return wordBlob(children)
+}
+
+/** Plain text must never be interpreted as Markdown, even if it starts with
+ * a heading marker, table delimiters, a task or an apparent code fence. */
+export async function plainTextToDocxBlob(text: string): Promise<Blob> {
+  checkText(text)
+  requireValue(text.trim(), "noContent")
+  const lines = text.split(/\r\n?|\n/, MAX_BLOCKS + 1)
+  let count = lines.length
+  requireValue(count <= MAX_BLOCKS, "limit")
+  return wordBlob(lines.map(line => {
+    const parts = line.split("\t", MAX_BLOCKS + 1)
+    count += parts.length - 1
+    requireValue(count <= MAX_BLOCKS, "limit")
+    return new Paragraph({ children: [new TextRun({
+      children: parts.flatMap((part, i) => i === 0 ? [part] : [new Tab(), part]),
+    })] })
+  }))
+}
+
+function wordBlob(children: Array<Paragraph | Table>) {
   const doc = new Document({
+    styles: { default: wordHeadingStyles() },
     sections: [{ children }],
   })
   return Packer.toBlob(doc)
@@ -301,11 +297,9 @@ export async function buildExportBlob(
 }
 
 /**
- * Persist a manual edit as a new FileVersion via the backend edit route.
- *
- * Graceful degradation: if the route/endpoint isn't available (older backend,
- * mock server without the edit route), falls back to returning a locally-built
- * version record so the UI can still show "saved" for the current session.
+ * Legacy adapter for clients without receipt support. Only return a server
+ * acknowledgement. A missing or ambiguous response is never a saved copy.
+ * Interactive editors should use textHistory for read-back verification.
  */
 export async function saveEditedDocument(options: EditorSaveOptions): Promise<EditorSaveResult> {
   const { fileId, markdown, chatId, summary } = options
@@ -325,34 +319,20 @@ export async function saveEditedDocument(options: EditorSaveOptions): Promise<Ed
           }).catch(() => null)
         : null)))
 
-  if (remote && typeof remote === "object") {
-    const record = (remote as Record<string, unknown>)
-    const version = (record.version || remote) as Record<string, unknown>
-    if (version && typeof version === "object" && version.version !== undefined && version.id !== undefined) {
-      return {
-        fileId,
-        version: {
-          id: String(version.id),
-          version: Number(version.version),
-          filename: String(version.filename ?? "documento"),
-          summary: version.summary ? String(version.summary) : null,
-          createdAt: String(version.createdAt ?? new Date().toISOString()),
-          downloadUrl: typeof version.downloadUrl === "string" ? version.downloadUrl : null,
-        },
-      }
-    }
+  const row = remote as Partial<EditorSaveResult> | null
+  const version = row?.version
+  if (row?.fileId !== fileId || !version || typeof version.id !== "string" ||
+      !/^[\w-]{1,128}$/.test(version.id) || !Number.isSafeInteger(version.version) ||
+      version.version <= 0 || typeof version.filename !== "string" ||
+      typeof version.createdAt !== "string" || !Number.isFinite(Date.parse(version.createdAt))) {
+    throw new Error("document_save_unconfirmed")
   }
-
-  // Fallback: no backend route → k-1 local record keyed off nothing persisted.
   return {
     fileId,
     version: {
-      id: `local-${Date.now()}`,
-      version: 0,
-      filename: "documento",
-      summary: summary ? String(summary) : null,
-      createdAt: new Date().toISOString(),
-      downloadUrl: null,
+      id: version.id, version: version.version, filename: version.filename,
+      summary: typeof version.summary === "string" ? version.summary : null,
+      createdAt: version.createdAt, downloadUrl: null,
     },
   }
 }

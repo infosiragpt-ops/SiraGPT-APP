@@ -17,6 +17,8 @@
  * This module must never require engine-adapter (cycle).
  */
 
+const { TERMINAL_TOOL_FAILURES } = require('./terminal-outcome');
+
 const WAVE = '3H65';
 const STACK_RE = /(?:at\s+\S+\s+\([^)]+:\d+:\d+\)|^\s*at\s+\S+:\d+:\d+)/m;
 const SECRET_RE = /sk-[A-Za-z0-9_\-]{8,}/g;
@@ -28,7 +30,7 @@ const LIVE_HELPERS_WIRED = 33;
 const ERROR_TABLE = Object.freeze({
   dag_cycle: { retryable: false, message: 'Detecté un ciclo en el plan de herramientas. Corté el turno.' },
   tool_cycle: { retryable: false, message: 'La secuencia A→B→A se repitió. No ejecuté ese ciclo.' },
-  tool_dead_letter: { retryable: false, message: 'La misma herramienta falló demasiadas veces. La pasé a dead-letter.' },
+  tool_dead_letter: { retryable: false, message: TERMINAL_TOOL_FAILURES.tool_dead_letter },
   identical_observation_loop: { retryable: false, message: 'Las observaciones idénticas se repetían. Corté el bucle.' },
   plan_budget: { retryable: false, message: 'Quedan pocos pasos. Pedí que resuma y termine.' },
   subagent_concurrency: { retryable: false, message: 'Hay demasiados subagentes a la vez. Aplacé el excedente.' },

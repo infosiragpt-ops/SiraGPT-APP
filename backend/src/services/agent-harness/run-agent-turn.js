@@ -73,7 +73,7 @@ function buildHarnessTools(existingNames, opts = {}) {
   if (opts.sandboxSessionId) {
     try {
       const { buildSandboxDocTools } = require('./tools/sandbox-doc-tools');
-      const sandboxDefs = buildSandboxDocTools(opts.sandboxSessionId);
+      const sandboxDefs = buildSandboxDocTools(opts.sandboxSessionId, opts.userId);
       for (const def of sandboxDefs) {
         if (!existingNames.has(def.name)) defs.push(def);
       }
@@ -144,6 +144,7 @@ async function attachHarness(opts = {}) {
     signal = null,
     describeTool = null,
     mcpEnabled = true,
+    restrictToSuppliedTools = false,
     provider = null,
     sandboxSessionId = null,
     fileIds = [],
@@ -170,12 +171,13 @@ async function attachHarness(opts = {}) {
   // Harness-native tools (registry-defined: Zod validation + tiers).
   // When sandboxSessionId is present the 4 sandbox_* document tools are added;
   // when the turn carries attachments, document_edit (Cowork editing) is too.
-  const harnessDefs = buildHarnessTools(existingNames, {
+  const harnessDefs = restrictToSuppliedTools ? [] : buildHarnessTools(existingNames, {
+    userId,
     sandboxSessionId,
     hasAttachments: Array.isArray(fileIds) && fileIds.filter(Boolean).length > 0,
     workspaceId,
   });
-  if (workspaceId) {
+  if (!restrictToSuppliedTools && workspaceId) {
     const mountedNames = new Set([
       ...existingNames,
       ...harnessDefs.map((definition) => definition?.name).filter(Boolean),
@@ -201,7 +203,7 @@ async function attachHarness(opts = {}) {
   // External MCP servers — never allowed to break the turn.
   let mcpTools = [];
   let mcpErrors = [];
-  if (mcpEnabled && userId && prisma) {
+  if (!restrictToSuppliedTools && mcpEnabled && userId && prisma) {
     try {
       const { loadUserMcpTools } = require('./mcp-client');
       const splitOrganizationContext = (

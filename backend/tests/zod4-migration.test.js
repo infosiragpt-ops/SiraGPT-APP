@@ -59,10 +59,10 @@ function walk(node, visit, at = '$') {
 
 test('every harness tool registers, with the zod 3 document shape', () => {
   const realGetSession = sessionManager.getSession;
-  sessionManager.getSession = (id) => (id === 'sess-zod4' ? { id, workdir: '/tmp/zod4-migration' } : realGetSession(id));
+  sessionManager.getSession = (id) => (id === 'sess-zod4' ? { id, userId: 'fixture-owner', workdir: '/tmp/zod4-migration' } : realGetSession(id));
   let defs;
   try {
-    defs = buildHarnessTools(new Set(), { sandboxSessionId: 'sess-zod4', hasAttachments: true, workspaceId: 'ws-zod4' });
+    defs = buildHarnessTools(new Set(), { userId: 'fixture-owner', sandboxSessionId: 'sess-zod4', hasAttachments: true, workspaceId: 'ws-zod4' });
   } finally {
     sessionManager.getSession = realGetSession;
   }

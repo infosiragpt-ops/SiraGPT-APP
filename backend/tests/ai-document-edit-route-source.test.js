@@ -55,8 +55,8 @@ test('generate skips passage search and professional analysis only for one expli
 
 test('document-edit shares the /generate auth, scope and org guards', () => {
   assert.ok(start > 0 && end > start);
-  assert.match(route, /authenticateToken,\s*requireScope\('ai:generate'\),\s*enforceOrgQuotaSafe,\s*enforceOrgRateLimitSafe,\s*enforceOrgBudgetSafe,/);
-  assert.match(route, /prisma\.chat\.findFirst\(\{ where: \{ id: chatId, userId \}/);
+  assert.match(route, /authenticateToken,\s*requireScope\('ai:generate'\),\s*rejectInvalidTurn,\s*enforceOrgQuotaSafe,\s*enforceOrgRateLimitSafe,\s*enforceOrgBudgetSafe,/);
+  assert.match(route, /prisma\.chat\.findFirst\(\{ where: \{ id: chatId, userId, deletedAt: null \}/);
   assert.match(route, /permission === 'read' \|\| permission === 'protected'/);
 });
 
@@ -88,12 +88,16 @@ async function editorHttpFixture(t, mode = 'success', user = {}, request = {}) {
   const saves = [];
   let editorCalls = 0;
   let clientCalls = 0;
+  let quotaChecks = 0;
   let expireBudget;
   const controllers = new Map();
   const router = express.Router();
   const pass = (_req, _res, next) => next();
   const context = {
+    setSseHeaders: require('../src/utils/sse-headers').setSseHeaders,
     router, body, validationResult, AbortController, Buffer,
+    ...require('../src/middleware/turn-identity'),
+    ...require('../src/utils/turn-identifier'),
     crypto: require('node:crypto'),
     process: { env: {} },
     console: { warn() {}, error() {} },
@@ -105,7 +109,7 @@ async function editorHttpFixture(t, mode = 'success', user = {}, request = {}) {
       next();
     },
     requireScope: () => pass,
-    enforceOrgQuotaSafe: pass, enforceOrgRateLimitSafe: pass, enforceOrgBudgetSafe: pass,
+    enforceOrgQuotaSafe: (_req, _res, next) => { quotaChecks++; next(); }, enforceOrgRateLimitSafe: pass, enforceOrgBudgetSafe: pass,
     turnFailures: { beginTurn: () => null, noteTurn() {} },
     lookupPickerDisplayName: () => 'Modelo elegido',
     prisma: require('./helpers/document-turn-store').turnStore(),
@@ -119,12 +123,17 @@ async function editorHttpFixture(t, mode = 'success', user = {}, request = {}) {
     tryConsumePlanQuota,
     createProviderClientForRequest: () => { clientCalls++; return { client: {} }; },
     streamControllers: controllers,
+    streamControlKey: require('../src/services/ai/stream-control').streamControlKey,
     loadUserFile: async (id, userId) => id === 'foreign' ? null : { id, userId, name: id === 'pdf' ? 'otro.pdf' : 'original.docx' },
     saveChatAndTrackUsage: async (...args) => { saves.push(args); return { assistantMessage: { id: 'saved-assistant' } }; },
     pickedModelLabelForTurn: async () => 'Modelo elegido',
     isAbortError: (error) => error?.name === 'AbortError',
     require: (name) => {
-      if (name === '../services/document-editor/document-turn' || name === '../services/document-editor/operation-history'
+      if (name === '../services/composer-permission' || name === '../services/document-editor/document-turn'
+        || name === '../services/document-editor/operation-history'
+        || name === '../services/document-editor/formula-fill'
+        || name === '../services/document-editing/review-intent'
+        || name === '../services/document-editing/slide-text-intent'
         || name === '../services/docx-engine/context-request') return require('../src/' + name.slice(3));
       if (name === '../services/docx-engine/cover-request') return require('../src/services/docx-engine/cover-request');
       if (name === '../services/agentic-chat-stream') return { resolveToolCallMode: () => 'native' };
@@ -134,6 +143,9 @@ async function editorHttpFixture(t, mode = 'success', user = {}, request = {}) {
         failureCauseFor: () => 'billing', buildFailureMessage: () => 'El servicio no tiene saldo disponible.',
       };
       if (name === '../services/document-editor/chat-document-editor') return {
+        resolvePdfHighlightTarget: require('../src/services/document-editor/chat-document-editor').resolvePdfHighlightTarget,
+        originalEditSelection: require('../src/services/document-editor/chat-document-editor').originalEditSelection,
+        prepareEditVersion: require('../src/services/document-editor/chat-document-editor').prepareEditVersion,
         localWordInstruction: require('../src/services/document-editor/chat-document-editor').localWordInstruction,
         toAssistantFiles: (files) => files,
         runChatDocumentEdit: async () => {
@@ -169,8 +181,17 @@ async function editorHttpFixture(t, mode = 'success', user = {}, request = {}) {
   });
   const text = await response.text();
   const frames = text.split('\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6)));
-  return { response, text, frames, saves, editorCalls, clientCalls, controllers };
+  return { response, text, frames, saves, editorCalls, clientCalls, controllers, quotaChecks };
 }
+
+test('unrecoverable document keys are rejected before admission, without reflecting them', async t => {
+  for (const request of [{ idempotencyKey: 'key with spaces' }, { streamId: '🔵'.repeat(101) }]) {
+    const { response, text, saves, editorCalls, clientCalls, controllers, quotaChecks } = await editorHttpFixture(t, 'success', {}, request);
+    assert.equal(response.status, 400);
+    assert.ok(!text.includes(Object.values(request)[0]));
+    assert.deepEqual([saves.length, editorCalls, clientCalls, controllers.size, quotaChecks], [0, 0, 0, 0, 0]);
+  }
+});
 
 test('one owned DOCX cover edit needs no chat provider and still enforces permissions, ownership and quota', async (t) => {
   const prompt = 'quitale la portada la primera pagina y dame el docuemto';

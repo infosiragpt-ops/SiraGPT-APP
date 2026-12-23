@@ -167,3 +167,46 @@ test('htmlToReadableText keeps jsdom CSS-parse errors off console.error', () => 
   assert.match(JSON.stringify(text), /texto legible/);
   assert.deepEqual(printed.filter((line) => /Could not parse CSS/.test(line)), []);
 });
+
+test('agent public reads reject private parameters and HTTPS downgrade before the next lookup', async () => {
+  const seen = [];
+  const opts = {
+    lookup: async host => {
+      seen.push(host);
+      return [{ address: '93.184.216.34', family: 4 }];
+    },
+    fetch: async url => textResponse('', { status: 302,
+      location: url.includes('secure') ? 'http://page.example/plain' : 'https://page.example/?token=dummy' }),
+  };
+  await assert.rejects(executeAgentWebFetch({ url: 'https://page.example/?signature=dummy' }, opts),
+    { code: 'web_fetch_not_public' });
+  assert.deepEqual(seen, []);
+  await assert.rejects(executeAgentWebFetch({ url: 'https://redirect.example/' }, opts),
+    { code: 'web_fetch_not_public' });
+  await assert.rejects(executeAgentWebFetch({ url: 'https://secure.example/' }, opts),
+    { code: 'web_fetch_bad_redirect' });
+  assert.deepEqual(seen, ['redirect.example', 'secure.example']);
+});
+
+test('both search tools block private links and take identity and cancellation only from trusted context', async t => {
+  const chat = require('../src/services/agents/agent-tools').web_search;
+  const harness = require('../src/services/agent-harness/tools/web-search-tool').buildWebSearchTool();
+  const calls = [];
+  const ctrl = new AbortController();
+  const context = { userId: 'local', callSignal: ctrl.signal };
+  t.mock.method(require('../src/services/agents/web-search/fast-search'), 'fastSearch', async (query, options) => {
+    calls.push([query, options.userId, options.signal === ctrl.signal]);
+    return { results: [], attempts: [] };
+  });
+  for (const query of ['token=dummy', 'https://example.org/?code=dummy', 'dummy@example.org', 'test.company.internal',
+    '¿localhost?', 'ａｐｉ＿ｋｅｙ＝dummy', 'dummy＠example．org', 'ｈｔｔｐ：／／example．org', '¿１２７．０．０．１?']) {
+    assert.equal((await chat.handler({ query }, context)).error, 'private_or_url_query');
+    assert.equal((await harness.execute({ query }, context)).error, 'private_or_url_query');
+    assert.doesNotMatch(harness.humanDescription({ query }), /dummy|internal/);
+  }
+  assert.equal(calls.length, 0);
+  const query = 'insolación en el sur site:example.org';
+  await chat.handler({ query, userId: 'other' }, context);
+  await harness.execute({ query }, context);
+  assert.deepEqual(calls, [[query, 'local', true], [query, 'local', true]]);
+});

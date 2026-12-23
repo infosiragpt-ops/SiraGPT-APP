@@ -59,7 +59,8 @@ function resolveToolNames(abstractTools) {
 }
 
 function getSkillManifests() {
-  const skills = skillsRegistry.listSkills({ limit: 100 });
+  // Internal schema inventory. Dispatch still checks each manifest's scope.
+  const skills = skillsRegistry.listSkills({ limit: 100, clearance: 'enterprise' });
   const manifests = {};
 
   for (const skill of skills) {

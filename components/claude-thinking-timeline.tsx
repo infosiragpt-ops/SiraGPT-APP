@@ -12,6 +12,7 @@ import {
   mapEventToLoaderState,
   type LoaderState,
 } from "@/lib/thinking-loaders"
+import { publicLink } from "@/lib/chat/browser-reader"
 import { formatStepDuration, isGenericThinkingLabel, mentionsDuration } from "@/lib/chat/live-progress"
 
 export const CLAUDE_THINK_ACTIVE = "var(--step-running)"
@@ -86,7 +87,10 @@ const MAX_SOURCE_CHIPS = 5
 
 function StepSources({ sources }: { sources: Array<{ title?: string; url: string }> }) {
   const chips = sources
-    .map((source) => ({ ...source, domain: sourceDomain(source.url) }))
+    .flatMap(source => {
+      const url = typeof source?.url === "string" && publicLink(source.url)
+      return url ? [{ title: typeof source.title === "string" ? source.title : "", url, domain: sourceDomain(url) }] : []
+    })
     .filter((source) => source.domain)
   if (!chips.length) return null
   const visible = chips.slice(0, MAX_SOURCE_CHIPS)
@@ -102,14 +106,9 @@ function StepSources({ sources }: { sources: Array<{ title?: string; url: string
           title={source.title || source.domain}
           className="inline-flex h-6 max-w-[11rem] items-center gap-1.5 rounded-full border border-border/60 bg-background/70 pl-1 pr-2 text-[11.5px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
         >
-          {/* eslint-disable-next-line @next/next/no-img-element -- remote favicon, decorative */}
-          <img
-            src={`https://www.google.com/s2/favicons?sz=64&domain=${encodeURIComponent(source.domain)}`}
-            alt=""
-            className="h-4 w-4 shrink-0 rounded-full"
-            referrerPolicy="no-referrer"
-            loading="lazy"
-          />
+          <span aria-hidden="true" className="inline-grid h-4 w-4 shrink-0 place-items-center rounded-full bg-muted font-sans text-[10px] font-semibold uppercase">
+            {source.domain[0]}
+          </span>
           <span className="truncate">{source.domain}</span>
         </a>
       ))}

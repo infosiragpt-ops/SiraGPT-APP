@@ -20,7 +20,7 @@ describe("media follow-up vs dedicated connectors (source contract)", () => {
     }
     assert.match(
       send,
-      /const mediaFollowupFiles = !codingWorkspace && composerFiles\.length === 0\s*\? resolveMediaFollowupFiles\(msg, currentChat\?\.messages \|\| \[\]\)\.filter\(\(\) => !connectorOwnsTurn\)\s*: \[\];/,
+      /const mediaFollowupFiles = !researchCommand && !summarizing && !codingWorkspace && composerFiles\.length === 0\s*\? resolveMediaFollowupFiles\(msg, currentChat\?\.messages \|\| \[\]\)\.filter\(\(\) => !connectorOwnsTurn\)\s*: \[\];/,
     )
     assert.ok(send.indexOf("const connectorOwnsTurn") < send.indexOf("const mediaFollowupFiles"))
   })

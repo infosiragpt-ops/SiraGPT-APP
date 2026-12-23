@@ -49,7 +49,7 @@ describe("composer session policy", () => {
     const generateRoute = fs.readFileSync(path.join(process.cwd(), "backend", "src", "routes", "ai.js"), "utf8")
     assert.match(session, /permission: ComposerPermissionId/)
     assert.ok(
-      (context.match(/\.\.\.composerGenerateFlags\(\)/g) || []).length >= 3,
+      (context.match(/\.\.\.composerGenerateFlags\((?:owner|user\?\.id)\)/g) || []).length >= 3,
       "every generate envelope must include composerGenerateFlags (permission)",
     )
     assert.match(api, /permission\?: string/)
@@ -57,6 +57,9 @@ describe("composer session policy", () => {
       generateRoute,
       /body\('permission'\)\.optional\(\)\.isString\(\)\.isIn\(\['default', 'read', 'protected', 'workspace', 'full'\]\)/,
     )
-    assert.match(generateRoute, /permission: \(req\.body && \(req\.body\.permission \|\| req\.body\.toolPermission\)\) \|\| 'default'/)
+    assert.match(generateRoute, /const chatPermission = require\('\.\.\/services\/composer-permission'\)\.declaredPermission\(req.body\)/)
+    assert.match(generateRoute, /if \(!chatPermission\)[\s\S]{0,160}invalid_composer_permission/)
+    assert.match(generateRoute, /if \(chatPermission === 'read'\) req.body.disableAgentic = true/)
+    assert.match(generateRoute, /permission: chatPermission,/)
   })
 })

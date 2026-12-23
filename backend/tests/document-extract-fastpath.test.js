@@ -185,8 +185,11 @@ test('tryPdftotext: a 2000-page text layer is planned in bounded slices that yie
   const pages = Array.from({ length: 2000 }, (_, i) => (i === 1989
     ? '(cid:12)(cid:13)(cid:14)(cid:15)(cid:16)(cid:17) (cid:18)(cid:19)(cid:20)'
     : `Capítulo ${i + 1}\n${BOOK_PROSE.repeat(8)}`));
+  // In production execFile already supplies one string. Construct that
+  // fixture before timing the parser, split and per-page scoring.
+  const stdout = pages.join('\f');
   const { value: out, maxGap, ticks } = await withEnv({ SIRAGPT_PDF_TEXT_LAYER_SCORE_MAX_CHARS: '100000' }, () => maxEventLoopGap(
-    () => fastpath.tryPdftotext('/tmp/book.pdf', { execFile: async () => ({ stdout: pages.join('\f') }) }),
+    () => fastpath.tryPdftotext('/tmp/book.pdf', { execFile: async () => ({ stdout }) }),
   ));
   assert.equal(out.used, true);
   assert.equal(out.pageCount, 2000);
@@ -436,4 +439,58 @@ test('async composer upload queues media and advances documents to extracting wi
     /shouldSkipRagUntilSend\(\)[\s\S]{0,600}setStage\(prisma, fileRecord\.id, 'ready'/,
     'skip-until-send must mark the File row ready after extract so polling can terminate',
   );
+});
+
+test('large Poppler output yields during assembly even with quality planning off, preserving physical page boundaries', async () => {
+  const pad = ' \t\u2002\u00a0';
+  const giant = pad.repeat(34000) + 'Capítulo 📚'.repeat(290000) + pad.repeat(34000);
+  const pieces = [giant, '', pad, 'Otro capítulo.' + pad, '', pad];
+  const input = pieces.join('\f');
+  const split = fastpath.splitPdftotextPages(input);
+  const { value: out, ticks } = await withEnv({ SIRAGPT_PDF_TEXT_LAYER_CHECK: '0' }, () =>
+    maxEventLoopGap(() => fastpath.tryPdftotext('/tmp/large.pdf', {
+      execFile: async () => ({ stdout: input }),
+    })));
+  assert.equal(out.used, true);
+  assert.equal(out.textLayer, null);
+  assert.deepEqual(out.pages, pieces.slice(0, -1).map((p, i) => ({ text: p.trimEnd(), page: i + 1 })));
+  assert.equal(out.totalChars, giant.trim().length + 'Otro capítulo.'.length);
+  assert.equal(out.pageCount, 5);
+  assert.equal(out.text, '\n[page 1]\n' + giant.trimEnd() + '\n[page 4]\nOtro capítulo.');
+  assert.deepEqual(split, { totalChars: out.totalChars, pageCount: 5, pages: out.pages });
+  assert.ok(ticks >= 2, 'a very large layer must yield even without its quality scan');
+});
+
+test('Poppler splitting agrees with physical page numbering for padded, blank and multilingual pages', () => {
+  let seed = 7154;
+  const next = n => ((seed = (Math.imul(1664525, seed) + 1013904223) >>> 0) % n);
+  const samples = ['', '\f', ' \f\t\f  ', '\f\f', '\t\f\uFEFF\f\u2029', '\n', '文', '🌱', '  Hola', '\u0085', '\f\f\t\n'];
+  const fixture = samples.slice();
+  for (let i = 0; i < 80; i++) {
+    fixture.push(Array.from({ length: next(100) }, () => samples[next(samples.length)]).join(''));
+  }
+  for (const n of [-1, 0, 1]) fixture.push(' '.repeat(262144 + n) + 'A\f\f' + 'B'.repeat(262141) + '\f \f');
+  for (const text of fixture) {
+    const pages = text.split('\f').map((p, i) => ({ text: p.trimEnd(), page: i + 1 }));
+    if (pages.length > 1 && !pages.at(-1).text.trim()) pages.pop();
+    const totalChars = pages.reduce((sum, p) => sum + p.text.trim().length, 0);
+    assert.deepEqual(fastpath.splitPdftotextPages(text), { pages, pageCount: pages.length, totalChars });
+  }
+});
+
+test('abnormal page separators fall back without partially publishing a text layer', async () => {
+  const result = await fastpath.tryPdftotext('/tmp/pathological.pdf', {
+    execFile: async () => ({ stdout: BOOK_PROSE + '\f'.repeat(100_001) }),
+  });
+  assert.deepEqual(result, { used: false, reason: 'pdftotext_page_budget', pages: [], text: '', totalChars: 0 });
+});
+
+test('the page census keeps Unicode whitespace semantics and the line filter accepts long layout padding', () => {
+  const { boilerplateLines, scoreTextLayerPage } = require('../src/services/document/mixed-pdf');
+  const sample = String.fromCharCode(...Array.from({ length: 65536 }, (_, i) => i)).repeat(3);
+  assert.equal(scoreTextLayerPage(sample, { deep: false }).chars, sample.replace(/\s+/g, '').length);
+  const label = 'Estado\u3000financiero';
+  const header = ' '.repeat(2345) + label + '\u2028'.repeat(91);
+  const pages = [1, 2, 3].map(page => ({ page, text: header + '\n' + 'a'.repeat(81) + '\n' + '界'.repeat(80) }));
+  assert.deepEqual(Array.from(boilerplateLines(pages)), ['estado financiero', '界'.repeat(80)]);
 });

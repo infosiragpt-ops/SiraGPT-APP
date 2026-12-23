@@ -244,6 +244,8 @@ describe('looksLikeDocumentFollowupQuestion — a question word alone is not a f
       'qué opinas de la inteligencia artificial',
       '¿dónde queda Lima?',
       'entiendo',
+      'revisa el clima de Lima',
+      'quiero el itinerario completo de mi viaje',
       'y puedes resolver ejercicios mas avanzado?',
     ]) {
       assert.equal(looksLikeDocumentFollowupQuestion(q), false, `expected false for: ${q}`);
@@ -261,6 +263,9 @@ describe('looksLikeDocumentFollowupQuestion — a question word alone is not a f
       'cuál es la conclusión',
       'y el título del de arriba?',
       'agrega una tabla al final',
+      'Revisa este Word y enumera riesgos',
+      'Revisar el documento de arriba',
+      'Completa el informe con una tabla',
     ]) {
       assert.equal(looksLikeDocumentFollowupQuestion(q), true, `expected true for: ${q}`);
     }

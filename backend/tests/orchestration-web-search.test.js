@@ -55,6 +55,82 @@ test('looksLikeCalculation: arithmetic or a math verb with numbers, never a date
   }
 });
 
+test('a direct search strips URL queries and private results before returning its first provider page', async () => {
+  const calls = [];
+  const data = await searchFreshContext('Contrasta https://atlas.example.org/reports_(lac)?region=fixtureValue', {
+    env: { SEARXNG_URL: 'https://search.example.org' },
+    fetchImpl: async url => {
+      calls.push(String(url));
+      return { ok: true, json: async () => ({ results: [
+        { url: 'https://docs.example.org/reports?token=fixtureValue', title: 'Private' },
+        { url: 'http://localhost/reports', title: 'Local' },
+        { url: 'https://docs.example.org/reports?ref=annual', title: 'Report ?access_token=fixtureValue',
+          content: 'Chart ?password=fixtureValue', raw: 'fixtureValue' },
+      ] }) };
+    },
+    freeSearch: { search: async () => assert.fail('must not repeat the request') },
+  });
+  assert.equal(calls.length, 1);
+  assert.doesNotMatch(calls[0], /region|fixtureValue|reports_/);
+  assert.equal(data.provider, 'searxng');
+  assert.deepEqual(data.results.map(r => r.url), ['https://docs.example.org/reports?ref=annual']);
+  assert.match(data.results[0].title, /Report/);
+  assert.match(data.results[0].content, /Chart/);
+  assert.doesNotMatch(JSON.stringify(data), /localhost|fixtureValue|Private/);
+});
+
+test('filtering a provider response never resubmits a turn, returns an empty result for private rows', async () => {
+  let requests = 0;
+  let fallbacks = 0;
+  const page = await searchFreshContext('Solar', {
+    env: { SEARXNG_URL: 'https://search.example.org' },
+    fetchImpl: async () => {
+      requests++;
+      return { ok: true, json: async () => ({ results: [{ url: 'http://localhost/', title: 'Invalid' }] }) };
+    },
+    freeSearch: { search: async () => { fallbacks++; return { results: [] }; } },
+  });
+  assert.equal(requests, 1);
+  assert.equal(fallbacks, 0);
+  assert.deepEqual(page.results, []);
+});
+
+test('direct engine exports apply the same query and result policy', async () => {
+  const { searxngSearch } = require('../src/orchestration/web-search-tools');
+  let sent = '';
+  const page = await searxngSearch('Contrasta https://atlas.example.org/reports?region=fixtureValue', {
+    env: { SEARXNG_URL: 'https://search.example.org' },
+    fetchImpl: async url => {
+      sent = String(url);
+      return { ok: true, json: async () => ({ results: [
+        { url: 'http://localhost/', title: 'Private' },
+        { url: 'https://atlas.example.org/report', title: 'Report ?password=fixtureValue', content: 'Data' },
+      ] }) };
+    },
+  });
+  assert.equal(page.results.length, 1);
+  assert.equal(page.results[0].content, 'Data');
+  assert.doesNotMatch(sent + JSON.stringify(page), /fixtureValue|localhost|Private/);
+});
+
+test('provider diagnostics keep HTTP status but never carry a failed URL or raw server text', async () => {
+  const { searxngSearch } = require('../src/orchestration/web-search-tools');
+  const opts = {
+    env: { SEARXNG_URL: 'https://search.example.org' },
+    disableFreeTier: true,
+    fetchImpl: async () => {
+      throw Object.assign(new Error('fixtureValue at /search?q=fixtureValue'), { status: 503 });
+    },
+  };
+  const response = await searchFreshContext('test', opts);
+  assert.equal(response.errors.length, 1);
+  assert.equal(response.errors[0].provider, 'searxng');
+  assert.match(response.errors[0].message, /503/);
+  assert.doesNotMatch(JSON.stringify(response), /fixtureValue/);
+  await assert.rejects(searxngSearch('test', opts), error =>
+    error.status === 503 && !error.message.includes('fixtureValue'));
+});
+
 test('tavilySearch returns empty when not configured', async () => {
   const result = await tavilySearch('test query', { env: {} });
   assert.deepEqual(result, { provider: 'tavily', configured: false, results: [] });
@@ -159,4 +235,67 @@ test('searchFreshContext skips free tier when disableFreeTier is set', async () 
   const result = await searchFreshContext('qué día es hoy', { env: {}, freeSearch, disableFreeTier: true });
   assert.equal(result.provider, 'none');
   assert.equal(called, false);
+});
+
+test('Stop prevents the fallback chain from issuing more requests', async () => {
+  const controller = new AbortController();
+  const calls = [];
+  let child;
+  await assert.rejects(searchFreshContext('solar', {
+    env: { TAVILY_API_KEY: 'fixture', EXA_API_KEY: 'fixture' },
+    signal: controller.signal,
+    fetchImpl: async (url, init) => {
+      calls.push(url);
+      child = init.signal;
+      controller.abort();
+      throw controller.signal.reason;
+    },
+    freeSearch: { search: async () => { calls.push('free'); return { results: [] }; } },
+  }), { name: 'AbortError' });
+  assert.equal(calls.length, 1);
+  assert.notEqual(child, controller.signal);
+  assert.equal(child.aborted, true);
+  assert.equal(child.reason, controller.signal.reason);
+});
+
+test('the free discovery tier keeps the account cache scope and abort signal', async () => {
+  const controller = new AbortController();
+  const captured = [];
+  await searchFreshContext('viento', { env: {}, signal: controller.signal, userId: 'owner-1',
+    freeSearch: { searchMany: async (_, options) => { captured.push(options); return { results: [] }; } } });
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].userId, 'owner-1');
+  const child = captured[0].signal;
+  assert.notEqual(child, controller.signal);
+  assert.equal(child.aborted, false);
+  controller.abort();
+  assert.equal(child.aborted, false, 'finished providers detach from the caller');
+});
+
+test('SearXNG receives one properly encoded GET without a request body', async () => {
+  const calls = [];
+  const { searxngSearch } = require('../src/orchestration/web-search-tools');
+  const result = await searxngSearch('Perú & 2026', {
+    env: { SEARXNG_URL: 'https://example.test/' },
+    fetchImpl: async (url, init) => {
+      calls.push([new URL(url), init]);
+      return { ok: true, json: async () => ({ results: [{ url: 'https://example.test/page' }] }) };
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0].searchParams.get('q'), 'Perú & 2026');
+  assert.equal(calls[0][1].body, undefined);
+  assert.equal(result.results.length, 1);
+});
+
+test('an unavailable aggregate is not counted as a successful empty lookup', async () => {
+  for (const attempts of [[{ ok: false, error: 'network_error' }], [{ ok: false }, { ok: true }], [{ ok: true }]]) {
+    const result = await searchFreshContext('Panel solar', { env: {},
+      freeSearch: { searchMany: async () => ({ results: [], attempts }) },
+    });
+    const responded = attempts.some(entry => entry.ok);
+    assert.equal(result.responded, Number(responded));
+    assert.equal(result.errors.length, Number(!responded));
+    assert.deepEqual(result.results, []);
+  }
 });

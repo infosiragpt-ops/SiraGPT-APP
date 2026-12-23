@@ -109,7 +109,8 @@ describe("chat UX / a11y / OCR source contracts", () => {
     assert.match(css, /color-scheme: light dark/)
     assert.match(css, /var\(--brand/)
     assert.match(css, /composer-send-button:focus-visible[\s\S]{0,80}outline: 2px solid #0d0d0d/)
-    assert.match(composer, /disabled=\{!canSend \|\| busy\}/)
+    assert.match(composer, /const blocked = busy \|\| Boolean\(holdLabel\)/)
+    assert.match(composer, /disabled=\{!canSend \|\| blocked\}/)
   })
 
   it("keeps body line-height 1.6 and clamp type, and restores sidebar credits + history", () => {

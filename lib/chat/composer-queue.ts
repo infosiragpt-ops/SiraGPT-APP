@@ -1,9 +1,11 @@
+import { MAX_CHAT_INPUT_CHARS } from "../chat-input-normalize"
+import { parseQueuedLaunch, type QueuedLaunch } from "./queued-launch"
+import { isComposerRevision } from "./composer-session"
 import { resolveUploadFileId } from "./composer-files"
 import { getAttachmentRelativePath } from "../attachments/folder-selection"
 
 const STORAGE_PREFIX = "sira:chat-composer-queue:v1:"
 const MAX_QUEUE_ITEMS = 50
-const MAX_MESSAGE_CHARS = 64 * 1024
 const MAX_STORAGE_BYTES = 512 * 1024
 const MAX_FILE_BYTES = 24 * 1024
 const MAX_FILES_PER_ITEM = 50
@@ -127,6 +129,35 @@ export interface PersistedDocumentEditTarget {
   attachmentIds: string[]
 }
 
+// Replay intent only, never permission grants. Access is re-checked at send.
+// IDs are bounded, not app tokens, file contents or arbitrary tool arguments.
+export interface QueuedTurnChoices {
+  /** Equality check only. No persisted value can choose or elevate access. */
+  accessRevision?: string
+  workspaceMode?: "chat" | "coding"
+  webSearchMode?: "dedicated"
+  workMode?: true
+  skills?: string[]
+  pinnedAppIds?: string[]
+  foreground?: string
+}
+
+function cleanChoices(input: QueuedTurnChoices): QueuedTurnChoices {
+  const choices: QueuedTurnChoices = {}
+  if (isComposerRevision(input.accessRevision)) choices.accessRevision = input.accessRevision
+  if (input.workspaceMode === "chat" || input.workspaceMode === "coding") choices.workspaceMode = input.workspaceMode
+  if (input.webSearchMode === "dedicated") choices.webSearchMode = input.webSearchMode
+  if (input.workMode === true) choices.workMode = true
+  if (typeof input.foreground === "string" && /^[a-z,-]{1,120}$/.test(input.foreground)) choices.foreground = input.foreground
+  for (const name of ["skills", "pinnedAppIds"] as const) {
+    const list = input[name]
+    if (!Array.isArray(list)) continue
+    const safe = list.filter(id => typeof id === "string" && /^[a-z0-9_][a-z0-9_.:-]{0,127}$/i.test(id))
+    if (safe.length) choices[name] = [...new Set(safe)].slice(0, name === "skills" ? 3 : 4)
+  }
+  return choices
+}
+
 export interface PersistedComposerQueueItem {
   id: string
   ownerId: string
@@ -136,6 +167,12 @@ export interface PersistedComposerQueueItem {
   idempotencyKey: string
   createdAt: string
   paused?: true
+  choices?: QueuedTurnChoices
+  // Browser-only coordination. Never attach these fields to a model request.
+  tabLease?: string
+  dispatching?: true
+  // null is an invalid marker. Never fall back to a plain message receipt.
+  launch?: QueuedLaunch | null
   documentEditTarget?: PersistedDocumentEditTarget
 }
 
@@ -217,10 +254,6 @@ export function composerQueueStorageKey(ownerId: string): string | null {
   return normalized ? `${STORAGE_PREFIX}${encodeURIComponent(normalized)}` : null
 }
 
-function storageKey(ownerId: string): string | null {
-  return composerQueueStorageKey(ownerId)
-}
-
 function cloneJsonValue(value: unknown, depth = 0): unknown {
   if (value === null || ["string", "number", "boolean"].includes(typeof value)) return value
   if (!value || typeof value !== "object" || depth >= MAX_NESTED_DEPTH) return undefined
@@ -262,7 +295,7 @@ export function serializeComposerQueueFiles(files: unknown[]): PersistedComposer
     // A local tempId/file/blob cannot be reconstructed after reload. Persist
     // only attachments that already have the durable backend upload identity
     // accepted by the normal composer send path.
-    if (!uploadFileId) return []
+    if (!uploadFileId || uploadFileId.length > MAX_FIELD_STRING_CHARS) return []
     const persisted: PersistedComposerFile = {}
     for (const field of PERSISTED_FILE_FIELDS) {
       const value = truncateStrings(cloneJsonValue(source[field]))
@@ -288,6 +321,19 @@ export function createUnboundComposerQueueChatId(nonce?: string): string {
   return `temp-chat-${suffix}`
 }
 
+/** Edit the blocking message first. While all messages are healthy, edit
+ * the most recent one. Never offer a message already being sent. */
+export function editableQueueIndex(items: readonly PersistedComposerQueueItem[], ownerId: string, chatId: string | null, claimed: ReadonlySet<string>) {
+  let last = -1
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    if (item.ownerId !== ownerId || item.chatId !== chatId || claimed.has(item.id)) continue
+    if (item.paused) return i
+    last = i
+  }
+  return last
+}
+
 export function isUnboundComposerQueueChatId(chatId: string | null | undefined): boolean {
   if (chatId == null) return true
   const value = String(chatId).trim()
@@ -298,23 +344,25 @@ export function adoptUnboundComposerQueueItems(
   items: PersistedComposerQueueItem[],
   realChatId: string,
   previousChatId: string | null = null,
+  ownerId?: string,
+  // The three-argument legacy form names a single draft. The owner-scoped
+  // form can also transfer a same-visit home follow-up on a foreground send.
+  includeHome = previousChatId === null || ownerId !== undefined,
 ): { items: PersistedComposerQueueItem[]; changed: boolean } {
   const nextId = String(realChatId || "").trim()
   if (!nextId || isUnboundComposerQueueChatId(nextId)) {
     return { items, changed: false }
   }
   const prevKey = typeof previousChatId === "string" ? previousChatId.trim() || null : null
-  // Only an unbound new-chat identity (null or a specific temp-chat-* draft)
-  // may be adopted onto a newly assigned real chat ID, and ONLY items bound to
-  // that exact previousChatId are reassigned. Independent new chats, other
-  // unresolved rows, and already-bound conversations stay strictly isolated.
-  if (!isUnboundComposerQueueChatId(prevKey)) {
+  const owner = ownerId === undefined ? items[0]?.ownerId : ownerId.trim()
+  if (!owner || !isUnboundComposerQueueChatId(prevKey) ||
+      (ownerId === undefined && items.some(item => item.ownerId !== owner))) {
     return { items, changed: false }
   }
   let changed = false
   const adopted = items.map((item) => {
-    const itemKey = typeof item.chatId === "string" ? item.chatId.trim() || null : null
-    if (itemKey === prevKey) {
+    if (item.paused || item.tabLease || item.dispatching || item.launch !== undefined || item.ownerId !== owner) return item
+    if ((includeHome && item.chatId === null) || (prevKey && item.chatId === prevKey)) {
       changed = true
       return { ...item, chatId: nextId }
     }
@@ -323,25 +371,33 @@ export function adoptUnboundComposerQueueItems(
   return { items: adopted, changed }
 }
 
-function readStoredQueueAvailability(ownerId: string): { available: boolean; items: PersistedComposerQueueItem[] } {
-  if (typeof window === "undefined") return { available: false, items: [] }
-  const key = storageKey(ownerId)
-  if (!key) return { available: false, items: [] }
-  try {
-    const raw = window.localStorage.getItem(key)
-    if (raw === null) return { available: true, items: [] }
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return { available: true, items: [] }
-    return {
-      available: true,
-      items: parsed
-        .map((item) => sanitizePersistedQueueItem(item, ownerId.trim()))
-        .filter((item): item is PersistedComposerQueueItem => Boolean(item))
-        .slice(-MAX_QUEUE_ITEMS),
-    }
-  } catch {
-    return { available: false, items: [] }
+// Legacy synchronous callers may hand back their own in-memory append when
+// storage recovers. A stale snapshot alone cannot prove a row is unsent.
+let memoryOnly = new WeakSet<PersistedComposerQueueItem>()
+
+function legacyQueue(ownerId: string, fallback: readonly PersistedComposerQueueItem[]) {
+  const owner = ownerId.trim() || "__session__"
+  const stored = readComposerQueueSnapshot(ownerId)
+  const rows = stored ? [...stored] : []
+  const ids = new Set(rows.map(row => row.id))
+  for (const row of fallback) {
+    if (row.ownerId !== owner || ids.has(row.id) || (stored && !memoryOnly.has(row))) continue
+    rows.push(row)
+    ids.add(row.id)
   }
+  function save(next: PersistedComposerQueueItem[]) {
+    // A sync caller does not own a tab lease. Only a coordinated session
+    // can replace a leased list or resolve an uncertain delivery.
+    const saved = stored !== null && !stored.some(row => row.tabLease || row.dispatching) &&
+      writePersistedComposerQueue(ownerId, next)
+    for (const row of rows) {
+      if (!memoryOnly.delete(row) || saved) continue
+      const replacement = next.find(entry => entry.id === row.id)
+      if (replacement) memoryOnly.add(replacement)
+    }
+    return saved
+  }
+  return { owner, rows, save, readable: stored !== null }
 }
 
 export function appendPersistedComposerQueueItem(
@@ -349,22 +405,13 @@ export function appendPersistedComposerQueueItem(
   item: PersistedComposerQueueItem,
   fallbackItems: readonly PersistedComposerQueueItem[] = [],
 ): { items: PersistedComposerQueueItem[]; persisted: boolean } {
-  const normalizedOwner = ownerId.trim()
-  if (!normalizedOwner) {
-    const exists = fallbackItems.some((entry) => entry.id === item.id)
-    return { items: exists ? [...fallbackItems] : [...fallbackItems, item], persisted: false }
-  }
-  const { available, items: stored } = readStoredQueueAvailability(normalizedOwner)
-  const base = available ? stored : [...fallbackItems]
-  const next = base.some((entry) => entry.id === item.id) ? base : [...base, item]
-  const persisted = writePersistedComposerQueue(normalizedOwner, next)
-  if (persisted) {
-    return { items: next, persisted: true }
-  }
-  const fallbackNext = fallbackItems.some((entry) => entry.id === item.id)
-    ? [...fallbackItems]
-    : [...fallbackItems, item]
-  return { items: fallbackNext, persisted: false }
+  const { owner, rows, save } = legacyQueue(ownerId, fallbackItems)
+  if (item.ownerId !== owner) return { items: rows, persisted: false }
+  const exists = rows.some(row => row.id === item.id)
+  if (!exists) rows.push(item)
+  const persisted = save(rows)
+  if (!persisted && !exists) memoryOnly.add(item)
+  return { items: rows, persisted }
 }
 
 export function adoptPersistedComposerQueueItems(
@@ -373,32 +420,11 @@ export function adoptPersistedComposerQueueItems(
   previousChatId: string | null,
   fallbackItems: readonly PersistedComposerQueueItem[] = [],
 ): { items: PersistedComposerQueueItem[]; changed: boolean; persisted: boolean } {
-  const normalizedOwner = ownerId.trim()
   const prevKey = typeof previousChatId === "string" ? previousChatId.trim() || null : null
-  if (!normalizedOwner) {
-    const adopted = adoptUnboundComposerQueueItems([...fallbackItems], realChatId, prevKey)
-    return { ...adopted, persisted: false }
-  }
-  const { available, items: stored } = readStoredQueueAvailability(normalizedOwner)
-  const combined = available ? [...stored] : [...fallbackItems]
-  if (available) {
-    const seenIds = new Set(stored.map((entry) => entry.id))
-    // Include any in-memory items for this exact unbound chat that could not be
-    // persisted earlier, without resurrecting items removed by another tab.
-    for (const entry of fallbackItems) {
-      const entryKey = typeof entry.chatId === "string" ? entry.chatId.trim() || null : null
-      if (entryKey === prevKey && !seenIds.has(entry.id)) {
-        combined.push(entry)
-        seenIds.add(entry.id)
-      }
-    }
-  }
-  const adopted = adoptUnboundComposerQueueItems(combined, realChatId, prevKey)
-  if (!adopted.changed) {
-    return { items: combined, changed: false, persisted: available }
-  }
-  const persisted = writePersistedComposerQueue(normalizedOwner, adopted.items)
-  return { items: adopted.items, changed: true, persisted }
+  const { owner, rows, save, readable } = legacyQueue(ownerId, fallbackItems)
+  const adopted = adoptUnboundComposerQueueItems(rows, realChatId, prevKey, owner, prevKey === null)
+  if (!adopted.changed) return { ...adopted, persisted: readable && !rows.some(row => memoryOnly.has(row)) }
+  return { ...adopted, persisted: save(adopted.items) }
 }
 
 export function removePersistedComposerQueueItem(
@@ -406,18 +432,11 @@ export function removePersistedComposerQueueItem(
   itemId: string,
   fallbackItems: readonly PersistedComposerQueueItem[] = [],
 ): { items: PersistedComposerQueueItem[]; persisted: boolean } {
-  const normalizedOwner = ownerId.trim()
-  if (!normalizedOwner) {
-    return { items: fallbackItems.filter((entry) => entry.id !== itemId), persisted: false }
-  }
-  const { available, items: stored } = readStoredQueueAvailability(normalizedOwner)
-  const base = available ? stored : fallbackItems
-  const next = base.filter((entry) => entry.id !== itemId)
-  const persisted = writePersistedComposerQueue(normalizedOwner, next)
-  return {
-    items: persisted ? next : fallbackItems.filter((entry) => entry.id !== itemId),
-    persisted,
-  }
+  const { rows, save } = legacyQueue(ownerId, fallbackItems)
+  const matches = rows.filter(row => row.id === itemId)
+  if (matches.length !== 1 || matches[0].tabLease || matches[0].dispatching) return { items: rows, persisted: false }
+  const next = rows.filter(row => row.id !== itemId)
+  return { items: next, persisted: save(next) }
 }
 
 export function pausePersistedComposerQueueItem(
@@ -425,17 +444,9 @@ export function pausePersistedComposerQueueItem(
   itemId: string,
   fallbackItems: readonly PersistedComposerQueueItem[] = [],
 ): { items: PersistedComposerQueueItem[]; persisted: boolean } {
-  const normalizedOwner = ownerId.trim()
-  const markPaused = (list: readonly PersistedComposerQueueItem[]) =>
-    list.map((entry) => (entry.id === itemId ? { ...entry, paused: true as const } : entry))
-  if (!normalizedOwner) {
-    return { items: markPaused(fallbackItems), persisted: false }
-  }
-  const { available, items: stored } = readStoredQueueAvailability(normalizedOwner)
-  const hasInStored = available && stored.some((entry) => entry.id === itemId)
-  const next = markPaused(hasInStored ? stored : fallbackItems)
-  const persisted = writePersistedComposerQueue(normalizedOwner, next)
-  return { items: persisted ? next : markPaused(fallbackItems), persisted }
+  const { rows, save } = legacyQueue(ownerId, fallbackItems)
+  const next = rows.map(row => row.id === itemId ? { ...row, paused: true as const } : row)
+  return { items: next, persisted: save(next) }
 }
 
 export function createPersistedComposerQueueItem(input: {
@@ -448,18 +459,30 @@ export function createPersistedComposerQueueItem(input: {
   createdAt?: string
   paused?: true
   documentEditTarget?: PersistedDocumentEditTarget
+  choices?: QueuedTurnChoices
 }): PersistedComposerQueueItem {
+  const files = serializeComposerQueueFiles(input.files)
   const documentEditTarget = sanitizeDocumentEditTarget(input.documentEditTarget)
+  // Keep the safe subset for review. Never start an edit with fewer selected
+  // references or silently turn a broken target into "edit the latest".
+  const partialTarget = input.documentEditTarget !== undefined && (
+    !documentEditTarget || input.documentEditTarget?.followLatest !== documentEditTarget.followLatest ||
+    !Array.isArray(input.documentEditTarget.fileIds) || input.documentEditTarget.fileIds.length !== documentEditTarget.fileIds.length ||
+    !Array.isArray(input.documentEditTarget.attachmentIds) || input.documentEditTarget.attachmentIds.length !== documentEditTarget.attachmentIds.length
+  )
+  const incomplete = partialTarget || input.msg.length > MAX_CHAT_INPUT_CHARS || files.length !== input.files.length
   return {
     id: input.id,
     ownerId: input.ownerId.trim(),
     chatId: typeof input.chatId === "string" && input.chatId.trim() ? input.chatId : null,
-    msg: input.msg.slice(0, MAX_MESSAGE_CHARS),
-    files: serializeComposerQueueFiles(input.files),
+    msg: input.msg.slice(0, MAX_CHAT_INPUT_CHARS),
+    files,
     idempotencyKey: input.idempotencyKey,
     createdAt: input.createdAt || new Date().toISOString(),
-    ...(input.paused === true ? { paused: true as const } : {}),
     ...(documentEditTarget ? { documentEditTarget } : {}),
+    ...(input.choices ? { choices: cleanChoices(input.choices) } : {}),
+    ...(input.paused === true || incomplete || (input.choices?.accessRevision !== undefined && !isComposerRevision(input.choices.accessRevision))
+      ? { paused: true as const } : {}),
   }
 }
 
@@ -480,10 +503,11 @@ function sanitizePersistedQueueItem(
   ownerId: string,
 ): PersistedComposerQueueItem | null {
   if (!isPersistedQueueItem(value, ownerId)) return null
-  const id = value.id.trim().slice(0, 160)
-  const idempotencyKey = value.idempotencyKey.trim().slice(0, 200)
-  if (!id || !idempotencyKey) return null
-  return createPersistedComposerQueueItem({
+  const id = value.id.trim()
+  const idempotencyKey = value.idempotencyKey.trim()
+  if (!id || !idempotencyKey || id.length > 160 || idempotencyKey.length > 200 ||
+      /[\p{Cc}\p{Cs}]/u.test(idempotencyKey)) return null
+  const item = createPersistedComposerQueueItem({
     id,
     ownerId,
     chatId: value.chatId,
@@ -491,24 +515,53 @@ function sanitizePersistedQueueItem(
     files: value.files,
     idempotencyKey,
     createdAt: value.createdAt.slice(0, 64),
+    choices: value.choices,
     ...(value.paused === true ? { paused: true as const } : {}),
-    ...(value.documentEditTarget ? { documentEditTarget: value.documentEditTarget } : {}),
+    documentEditTarget: value.documentEditTarget,
   })
+  if (value.tabLease != null) {
+    if (typeof value.tabLease === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value.tabLease)) item.tabLease = value.tabLease
+    else item.paused = true
+  }
+  if (value.dispatching === true) item.dispatching = true
+  if (value.launch !== undefined) {
+    item.launch = parseQueuedLaunch(value.launch, item.chatId) ?? null
+    item.dispatching = true
+    if (!item.launch || !value.dispatching) item.paused = true
+  }
+  return item
 }
 
 export function readPersistedComposerQueue(ownerId: string): PersistedComposerQueueItem[] {
-  if (typeof window === "undefined") return []
-  const key = storageKey(ownerId)
-  if (!key) return []
+  return readComposerQueueSnapshot(ownerId) ?? []
+}
+
+// A read failure is not proof of an empty queue. Writers must preserve
+// what is already on disk until the previous snapshot can be checked.
+export function readComposerQueueSnapshot(ownerId: string): PersistedComposerQueueItem[] | null {
+  if (typeof window === "undefined") return null
+  const key = composerQueueStorageKey(ownerId)
+  if (!key) return null
   try {
-    const parsed: unknown = JSON.parse(window.localStorage.getItem(key) || "[]")
-    if (!Array.isArray(parsed)) return []
-    return parsed
+    const parsed: unknown = JSON.parse(window.localStorage.getItem(key) ?? "[]")
+    if (!Array.isArray(parsed)) return null
+    const rows = parsed
       .map((item) => sanitizePersistedQueueItem(item, ownerId.trim()))
       .filter((item): item is PersistedComposerQueueItem => Boolean(item))
       .slice(-MAX_QUEUE_ITEMS)
+    const unique = new Map<string, PersistedComposerQueueItem>()
+    // A corrupted or partially migrated list cannot authorize two sends
+    // of one turn. Keep the text for review instead of deduplicating by it.
+    for (const item of rows) {
+      for (const identity of ["id:" + item.id, JSON.stringify([item.chatId, item.idempotencyKey])]) {
+        const other = unique.get(identity)
+        if (other) item.paused = other.paused = true
+        else unique.set(identity, item)
+      }
+    }
+    return rows
   } catch {
-    return []
+    return null
   }
 }
 
@@ -518,7 +571,7 @@ export function writePersistedComposerQueue(
 ): boolean {
   if (typeof window === "undefined") return false
   const normalizedOwner = ownerId.trim()
-  const key = storageKey(normalizedOwner)
+  const key = composerQueueStorageKey(normalizedOwner)
   if (!key) return false
   const safeItems = items
     .map((item) => sanitizePersistedQueueItem(item, normalizedOwner))
@@ -540,6 +593,7 @@ export function writePersistedComposerQueue(
 }
 
 export function clearPersistedComposerQueues(): void {
+  memoryOnly = new WeakSet()
   if (typeof window === "undefined") return
   try {
     const keys: string[] = []

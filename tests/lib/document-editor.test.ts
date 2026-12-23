@@ -141,21 +141,28 @@ describe('saveEditedDocument', () => {
     expect(result.version.version).toBe(3)
   })
 
-  it('falls back to a local record when the backend call fails', async () => {
+  it('never fabricates a successful save on a lost response', async () => {
     const saveDocumentEdit = vi.fn().mockRejectedValue(new Error('network'))
-    const result = await saveEditedDocument({
-      apiClient: { saveDocumentEdit },
-      fileId: 'f1',
-      markdown: '# x',
-    })
-    expect(result.version.id).toMatch(/^local-/)
-    expect(result.version.downloadUrl).toBeNull()
+    const request = vi.fn()
+    await expect(saveEditedDocument({ apiClient: { saveDocumentEdit, request }, fileId: 'f1', markdown: '# x' }))
+      .rejects.toThrow('document_save_unconfirmed')
+    expect(saveDocumentEdit).toHaveBeenCalledTimes(1)
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    null, {}, { fileId: 'another' }, { fileId: 'f1', version: { id: 'bad', version: 0 } },
+    { fileId: 'other', version: { id: 'v9', version: 3, filename: 'doc.md', createdAt: '2026-08-11T00:00:00Z' } },
+  ])('rejects the wrong file or malformed acknowledgement %j', async result => {
+    const saveDocumentEdit = vi.fn().mockResolvedValue(result)
+    await expect(saveEditedDocument({ apiClient: { saveDocumentEdit }, fileId: 'f1', markdown: 'a' }))
+      .rejects.toThrow('document_save_unconfirmed')
   })
 
   it('falls back to request() when saveDocumentEdit is missing', async () => {
     const request = vi.fn().mockResolvedValue({
       fileId: 'f1',
-      version: { id: 'v1', version: 1, filename: 'd.md', summary: null, createdAt: 'now', downloadUrl: null },
+      version: { id: 'v1', version: 1, filename: 'd.md', summary: null, createdAt: '2026-08-11T00:00:00.000Z', downloadUrl: null },
     })
     const result = await saveEditedDocument({
       apiClient: { request },

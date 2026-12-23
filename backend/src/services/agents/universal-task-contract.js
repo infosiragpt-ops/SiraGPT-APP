@@ -11,7 +11,8 @@
 
 const Ajv = require('ajv');
 const addFormats = require('ajv-formats');
-const { analyzeRequestTokens } = require('./request-token-intelligence');
+const { analyzeRequestTokens, hasTextOnlyRequest: hasTextOnlyDirective } = require('./request-token-intelligence');
+const { hasNoSearchDirective } = require('../computer/web-search-directive');
 
 const CONTRACT_VERSION = 'universal-task-contract-2026-04';
 
@@ -528,21 +529,6 @@ function matchAny(raw, patterns) {
   return patterns.some((pattern) => pattern.test(raw) || pattern.test(normalize(raw)));
 }
 
-function hasNoSearchDirective(raw) {
-  return matchAny(raw, [
-    /\b(?:sin\s+(?:internet|b[uú]squeda(?:\s+web)?|buscar\s+(?:en\s+)?(?:internet|la\s+web|web)|consultar\s+(?:internet|la\s+web|web)|fuentes|citas|referencias)|no\s+(?:busques?|buscar|uses?\s+internet|consultes?\s+(?:internet|la\s+web|web)))\b/i,
-  ]);
-}
-
-function hasTextOnlyDirective(raw) {
-  return matchAny(raw, [
-    /\b(?:solo|solamente|unicamente|únicamente)\s+(?:texto|respuesta|contenido|explicaci[oó]n|responde(?:r)?\s+(?:aqu[ií]|en\s+el\s+chat))\b/i,
-    /\b(?:solo\s+)?responde(?:me)?\s+(?:aqu[ií]|en\s+el\s+chat)\b|\b(?:solo\s+)?(?:aqu[ií]|ac[aá])\s+en\s+el\s+chat\b/i,
-    /\brespuesta\s+textual\b|\btexto\s+plano\b/i,
-    /\b(?:sin|no\s+(?:me\s+)?(?:crees?|crear|generes?|generar|hagas?|hacer|entregues?|entregar|produzcas?|producir|adjuntes?|adjuntar))\s+(?:un\s+|una\s+|el\s+|la\s+)?(?:archivo|documento|docx|word|ppt|pptx|power\s*point|powerpoint|presentaci[oó]n|pdf|excel|xlsx)\b/i,
-  ]);
-}
-
 const TRANSCRIPTION_REQUEST_RE =
   /\b(tran?s?cr[ií]b\w*|tran?s?cr[ií]p(?:ci[oó]n|cion|t\w*)?|trnadscr\w*|trnasc\w*|transcirb\w*|trasncri\w*|transcip\w*|trancip\w*|transcrb\w*|trascr[ií](?:b|p)\w*|transcript(?:ion)?)\b/i;
 
@@ -592,8 +578,8 @@ function hasOutputFormatMention(n, keywords) {
   return false;
 }
 
-function detectRequestedOutputFormats(raw) {
-  if (hasTextOnlyDirective(raw)) return [];
+function detectRequestedOutputFormats(raw, tokenAnalysis = null) {
+  if (hasTextOnlyDirective(raw, tokenAnalysis)) return [];
   const n = normalize(raw);
   const seen = new Set();
   const formats = [];
@@ -620,13 +606,13 @@ function inferImplicitDeliverableExtension(n) {
 }
 
 function inferExplicitExtension(raw, tokenAnalysis = null) {
-  if (hasTextOnlyDirective(raw) || tokenAnalysis?.context?.has_text_only_directive) return null;
+  if (hasTextOnlyDirective(raw, tokenAnalysis)) return null;
   if (Array.isArray(tokenAnalysis?.requested_formats) && tokenAnalysis.requested_formats.length > 0) {
     return tokenAnalysis.requested_formats[0].extension;
   }
   const excludedExtensions = new Set((tokenAnalysis?.excluded_formats || []).map((item) => item.extension));
   const n = normalize(raw);
-  const requestedFormats = detectRequestedOutputFormats(raw);
+  const requestedFormats = detectRequestedOutputFormats(raw, tokenAnalysis);
   // A fact mentioned inside an attached document is source content, not an
   // implicit output format. An explicit "en Word" request still takes priority.
   if (tokenAnalysis?.context?.asks_existing_document_question
@@ -730,7 +716,7 @@ function extractSourceRequirements(raw, tokenAnalysis = null, { hasFiles = false
 function inferIntentAndPipeline({ raw, fileIds = [], tokenAnalysis = null }) {
   const n = normalize(raw);
   const hasFiles = Array.isArray(fileIds) && fileIds.length > 0;
-  const textOnly = hasTextOnlyDirective(raw) || Boolean(tokenAnalysis?.context?.has_text_only_directive);
+  const textOnly = hasTextOnlyDirective(raw, tokenAnalysis);
   const explicitExt = inferExplicitExtension(raw, tokenAnalysis);
   const research = extractSourceRequirements(raw, tokenAnalysis, { hasFiles }).required;
   const action = matchAny(raw, [/\b(envia|enviar|correo|email|gmail|calendario|calendar|reserva|reservar|whatsapp|telegram|navegador|browser|agenda|programa una reunion)\b/i]);
@@ -804,12 +790,12 @@ function inferSecondaryIntents(raw, primary) {
 }
 
 function inferRequestedArtifacts(raw, tokenAnalysis = null) {
-  if (hasTextOnlyDirective(raw) || tokenAnalysis?.context?.has_text_only_directive) return [];
+  if (hasTextOnlyDirective(raw, tokenAnalysis)) return [];
   if (Array.isArray(tokenAnalysis?.requested_formats) && tokenAnalysis.requested_formats.length > 0) {
     return tokenAnalysis.requested_formats.map(({ extension, pipeline, intent }) => ({ ext: extension, pipeline, intent }));
   }
   const excluded = new Set((tokenAnalysis?.excluded_formats || []).map((item) => item.extension));
-  return detectRequestedOutputFormats(raw)
+  return detectRequestedOutputFormats(raw, tokenAnalysis)
     .filter(({ ext }) => !excluded.has(ext))
     .map(({ ext, pipeline, intent }) => ({ ext, pipeline, intent }));
 }
@@ -982,7 +968,7 @@ function buildExecutionPlan({ pipeline, primaryIntent, requiredTools, validation
 function inferAmbiguityScore({ raw, requiredExtension, pipeline, sourceRequirements, requestTokenAnalysis = null, hasFiles = false }) {
   const n = normalize(raw);
   if (!n) return 1;
-  if (hasTextOnlyDirective(raw) || requestTokenAnalysis?.context?.has_text_only_directive) return 0.12;
+  if (hasTextOnlyDirective(raw, requestTokenAnalysis)) return 0.12;
   if (requestTokenAnalysis?.context?.has_contextual_followup) return 0.15;
   if (isPlainTranscriptionRequest(raw, requiredExtension)) return 0.15;
   // "documento/archivo" with NO attachment and no target format is vague
@@ -1009,7 +995,7 @@ function buildUserConstraints(raw, requiredExtension, sourceRequirements, reques
   if (requiredExtension) constraints.push(`required_extension:${requiredExtension}`);
   if (isPlainTranscriptionRequest(raw, requiredExtension)) constraints.push('transcription_mode:verbatim_inline_no_summary_no_document');
   if (hasNoSearchDirective(raw)) constraints.push('no_external_search:user_requested');
-  if (hasTextOnlyDirective(raw)) constraints.push('text_only:user_requested');
+  if (hasTextOnlyDirective(raw, requestTokenAnalysis)) constraints.push('text_only:user_requested');
   if (requestTokenAnalysis?.context?.has_contextual_followup) constraints.push('conversation_context:previous_turn');
   for (const c of extractCountConstraints(raw)) constraints.push(`requested_count:${c}`);
   if (sourceRequirements.required) constraints.push(`source_verification:${sourceRequirements.verification_policy}`);
@@ -1027,7 +1013,7 @@ function buildUniversalTaskContract({ rawUserRequest, fileIds = [], now = new Da
   const requestTokenAnalysis = tokenAnalysis || analyzeRequestTokens({ rawUserRequest: raw, fileIds });
   const hasFiles = Array.isArray(fileIds) && fileIds.length > 0;
   const sourceRequirements = extractSourceRequirements(raw, requestTokenAnalysis, { hasFiles });
-  const textOnly = hasTextOnlyDirective(raw) || Boolean(requestTokenAnalysis?.context?.has_text_only_directive);
+  const textOnly = hasTextOnlyDirective(raw, requestTokenAnalysis);
   const explicitExt = inferExplicitExtension(raw, requestTokenAnalysis);
   const route = inferIntentAndPipeline({ raw, fileIds, tokenAnalysis: requestTokenAnalysis });
 
@@ -1126,7 +1112,7 @@ function buildUniversalTaskContract({ rawUserRequest, fileIds = [], now = new Da
     mime_type: mimeType,
     delivery_mode: deliveryMode,
     required_tools: requiredTools,
-    forbidden_tools: buildForbiddenTools(primaryPipeline, raw),
+    forbidden_tools: buildForbiddenTools(primaryPipeline, raw, requestTokenAnalysis),
     source_requirements: sourceRequirements,
     grounding_required: Boolean(sourceRequirements.required || hasFiles || primaryPipeline === 'RAGDocumentUnderstandingPipeline'),
     citations_required: Boolean(sourceRequirements.required || matchAny(raw, [/\b(cita|citas|referencias|apa|doi)\b/i])),
@@ -1175,10 +1161,10 @@ function buildUniversalTaskContract({ rawUserRequest, fileIds = [], now = new Da
   return contract;
 }
 
-function buildForbiddenTools(pipeline, raw = '') {
+function buildForbiddenTools(pipeline, raw = '', requestTokenAnalysis = null) {
   const forbidden = [];
   if (hasNoSearchDirective(raw)) forbidden.push('web_search');
-  if (hasTextOnlyDirective(raw)) {
+  if (hasTextOnlyDirective(raw, requestTokenAnalysis)) {
     forbidden.push('create_document');
     forbidden.push('verify_artifact');
   }
@@ -1447,6 +1433,7 @@ module.exports = {
   TOOL_MANIFESTS,
   universalTaskContractSchema,
   buildUniversalTaskContract,
+  warmTaskContractValidator() { getValidator(); },
   validateUniversalTaskContract,
   deriveLegacyTaskContract,
   enforceLegacyTaskContract,

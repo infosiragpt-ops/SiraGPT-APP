@@ -27,6 +27,10 @@ export type AuthenticatedRequestOptions = {
    * attempt.
    */
   retryTransient?: boolean
+  /** An action with its own receipt must reconcile via GET, even after a 401. */
+  singleDispatch?: boolean
+  /** Keep the CSRF read private to this session-bound request. */
+  csrfSignal?: AbortSignal
   /** Keep token-only clients in sync when browser storage is unavailable. */
   onTokenRefreshed?: (token: string) => void
 }
@@ -68,11 +72,48 @@ export type SessionGuard = {
   clear(): void
 }
 
+// A cookie-only SSO login/logout has no bearer update to notify other
+// tabs. This notice contains no identifier or credential. Only /auth/me
+// can supply a new identity.
+export const COOKIE_SESSION_NOTICE = "siragpt:cookie-session-change"
+
+export function announceCookieSession(state: "recheck" | "logout"): void {
+  try { window.localStorage.setItem(COOKIE_SESSION_NOTICE, state + ":" + Date.now()) } catch { /* storage blocked */ }
+}
+
+export function isSessionStorageEvent(event: StorageEvent): boolean {
+  if (event.key !== null && !["auth-token", "siragpt:refresh-family", "siragpt:refresh-version", COOKIE_SESSION_NOTICE].includes(event.key)) return false
+  try {
+    if (event.storageArea && event.storageArea !== window.localStorage) return false
+    // A newer event may already be queued. Never react to a stale logout
+    // by closing or overwriting the newer session.
+    return event.key === null || event.newValue === window.localStorage.getItem(event.key)
+  } catch { return true }
+}
+
 export type AuthSessionSnapshot = { epoch: number; storage: string | null }
 let authSessionEpoch = 0
 
+/** In-memory view identity. Ordinary bearer rotation keeps the same generation. */
+export function authSessionGeneration(): number {
+  return authSessionEpoch
+}
+
+let sessionController: AbortController | undefined
+
+/** Allows private views and caches to cancel reads as soon as the account changes. */
+export function authSessionSignal(): AbortSignal {
+  sessionController ??= new AbortController()
+  return sessionController.signal
+}
+
 /** Identity changes invalidate pending work, including logout followed by login. */
-export function invalidateAuthSession(): void { authSessionEpoch += 1 }
+export function invalidateAuthSession(): void {
+  authSessionEpoch += 1
+  const previous = sessionController
+  sessionController = undefined
+  previous?.abort()
+}
 
 export function captureAuthSession(): AuthSessionSnapshot {
   let storage: string | null = null
@@ -81,6 +122,7 @@ export function captureAuthSession(): AuthSessionSnapshot {
       window.localStorage.getItem("auth-token"),
       window.localStorage.getItem("siragpt:refresh-family"),
       window.localStorage.getItem("siragpt:refresh-version"),
+      window.localStorage.getItem(COOKIE_SESSION_NOTICE),
     ])
   } catch { /* unavailable storage: epoch still protects this tab */ }
   return { epoch: authSessionEpoch, storage }
@@ -96,9 +138,7 @@ export function isAuthSessionCurrent(snapshot: AuthSessionSnapshot): boolean {
 
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("storage", event => {
-    if (event.key === null || ["auth-token", "siragpt:refresh-family", "siragpt:refresh-version"].includes(event.key)) {
-      invalidateAuthSession()
-    }
+    if (isSessionStorageEvent(event)) invalidateAuthSession()
   })
 }
 
@@ -224,6 +264,7 @@ export async function isCsrfInvalid(response: Response): Promise<boolean> {
 
 export class CsrfTokenManager {
   private cachedToken: string | null = null
+  private sessionEpoch = authSessionEpoch
   private inFlight: Promise<string | null> | null = null
   private epoch = 0
   private observedCookie: string | null = null
@@ -240,31 +281,33 @@ export class CsrfTokenManager {
 
   clear(): void {
     this.epoch += 1
+    this.sessionEpoch = authSessionEpoch
     this.cachedToken = null
     this.inFlight = null
   }
 
-  /** Changes only with CSRF credentials or an explicit cache reset, not time. */
+  /** Follows CSRF credentials, account changes and explicit cache resets. */
   get revision(): number {
     const cookie = normalizeToken(this.readCsrfCookie())
-    if (cookie !== this.observedCookie) {
+    if (cookie !== this.observedCookie || this.sessionEpoch !== authSessionEpoch) {
       this.observedCookie = cookie
       this.clear()
     }
     return this.epoch
   }
 
-  async getToken(forceRefresh = false): Promise<string | null> {
-    if (typeof window === "undefined") return null
+  async getToken(forceRefresh = false, signal?: AbortSignal): Promise<string | null> {
+    if (typeof window === "undefined" || signal?.aborted) return null
+    const session = signal ? captureAuthSession() : null
     void this.revision
-    if (forceRefresh) this.clear()
+    if (forceRefresh && (!signal || !this.inFlight)) this.clear()
 
-    if (this.cachedToken) return this.cachedToken
+    if (!forceRefresh && this.cachedToken) return this.cachedToken
     if (!forceRefresh) {
       const cookieToken = normalizeToken(this.readCsrfCookie())
       if (cookieToken) return cookieToken
     }
-    if (this.inFlight) return this.inFlight
+    if (!signal && this.inFlight) return this.inFlight
 
     const requestEpoch = this.epoch
     const requestCookie = this.observedCookie
@@ -274,9 +317,11 @@ export class CsrfTokenManager {
           method: "GET",
           credentials: "include",
           headers: { Accept: "application/json" },
+          ...(signal ? { signal } : {}),
         })
         if (!response.ok) return null
         const body = await response.json().catch(() => null) as { csrfToken?: unknown } | null
+        if (signal?.aborted || this.sessionEpoch !== authSessionEpoch || (session && !isAuthSessionCurrent(session))) return null
         const cookie = normalizeToken(this.readCsrfCookie())
         // The cookie may have rotated in this response or in another tab.
         // A late response cannot assign its old body to newer credentials.
@@ -295,6 +340,8 @@ export class CsrfTokenManager {
       }
     })()
 
+    // Another consumer must not inherit an individual request's cancellation.
+    if (signal) return request
     this.inFlight = request
     try {
       return await request
@@ -557,7 +604,7 @@ export function createAuthenticatedFetch(
       && !headers.has("Authorization")
       && !headers.has("X-CSRF-Token")
     ) {
-      const csrf = await csrfManager.getToken()
+      const csrf = await csrfManager.getToken(false, requestOptions.csrfSignal)
       if (csrf) headers.set("X-CSRF-Token", csrf)
     }
 
@@ -582,8 +629,14 @@ export function createAuthenticatedFetch(
       typeof Request !== "undefined" && template instanceof Request ? template.clone() : template, prepared,
     )
     const prepared = await prepare(input, init, requestOptions)
+    if (requestOptions.csrfSignal && (requestOptions.csrfSignal.aborted || !isAuthSessionCurrent(marker.session))) {
+      throw new DOMException("Session changed", "AbortError")
+    }
     let csrfRevision = csrfManager.revision
     let response = await dispatch(prepared)
+    // A cancelled caller has no use for an automatic refresh or retry.
+    // The shared refresh flight, if any, belongs to its remaining callers.
+    if (requestOptions.singleDispatch || prepared.signal?.aborted) return response
     const method = resolveMethod(input, prepared)
     const transientRetryAllowed = requestOptions.retryTransient !== false
       && method === "GET"
@@ -617,9 +670,12 @@ export function createAuthenticatedFetch(
       && await isCsrfInvalid(response)
     ) {
       csrfRecoveryAttempted = true
-      const fresh = await csrfManager.getToken(true)
+      if (prepared.signal?.aborted || !isAuthSessionCurrent(marker.session)) return response
+      const fresh = requestOptions.csrfSignal
+        ? await csrfManager.getToken(true, requestOptions.csrfSignal)
+        : await csrfManager.getToken(true)
       csrfRevision = csrfManager.revision
-      if (fresh) {
+      if (fresh && !prepared.signal?.aborted && !requestOptions.csrfSignal?.aborted && isAuthSessionCurrent(marker.session)) {
         const retryHeaders = new Headers(prepared.headers)
         retryHeaders.set("X-CSRF-Token", fresh)
         response = await dispatch({ ...prepared, headers: retryHeaders })
@@ -637,6 +693,7 @@ export function createAuthenticatedFetch(
 
     if (
       response.status === 401
+      && !prepared.signal?.aborted && isAuthSessionCurrent(marker.session)
       && isTrustedSiraApiUrl(input, apiBaseUrl)
       && !isAuthRefreshPath(input, apiBaseUrl)
     ) {

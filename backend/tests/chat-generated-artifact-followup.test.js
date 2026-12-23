@@ -225,6 +225,39 @@ test('deterministic SAV/XLSX comparison reports a read error instead of inventin
   assert.doesNotMatch(result.finalAnswer, /0 diferencias|400 valores idénticos|[a-f0-9]{16}/i);
 });
 
+test('generated-document checks never replace a dispatched tool warning with advice to retry', async () => {
+  const response = new PassThrough();
+  response.resume();
+  response.flushHeaders = () => {};
+  response.setHeader = () => {};
+  let writes = 0;
+  const openai = { chat: { completions: { create: async () => ({
+    choices: [{ message: { role: 'assistant', content: null, tool_calls: [{
+      id: 'check', type: 'function', function: {
+        name: 'python_exec', arguments: JSON.stringify({ code: 'print(1)' }),
+      },
+    }] } }],
+  }) } } };
+  const result = await runAgenticChat({
+    openai, model: 'grok-4.7', provider: 'xAI', userQuery: MODEL_DRIVEN_READ_GOAL,
+    res: response, maxSteps: 3,
+    toolsOverride: [{
+      name: 'python_exec', description: 'synthetic', readOnly: false,
+      parameters: { type: 'object', properties: { code: { type: 'string' } } },
+      async execute() {
+        writes++;
+        throw Object.assign(new Error('synthetic'), { code: 'E_TIMEOUT' });
+      },
+    }],
+    toolContext: { userId: 'owner', chatId: 'chat-a', fileIds: [], prisma: chatPrisma('owner', 'chat-a', [deliveredMessage('delivery', artifactPair())]) },
+  });
+  assert.equal(writes, 1);
+  assert.equal(result.stoppedReason, 'tool_outcome_unknown');
+  assert.match(result.finalAnswer, /Se perdió la confirmación/);
+  assert.doesNotMatch(result.finalAnswer, /vuelve a intentarlo/);
+  assert.deepEqual(result.artifacts, []);
+});
+
 test('normal chat never claims equality when the byte-reading tool is unavailable', async () => {
   const [sav, xlsx] = artifactPair();
   const response = new PassThrough();

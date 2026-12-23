@@ -19,15 +19,26 @@
  *                route handler and passed through skill invocation).
  */
 
+const { declinesWebSearch } = require('../../services/computer/web-search-directive');
+const { composeSignals, raceWithAbort, makeAbortError } = require('../../services/agent-runner/browser/untrusted');
+const { canonicalUrl, resultFields } = require('../../services/agents/web-search/result-identity');
+
 const DEFAULT_K = 5;
 const DEFAULT_MODEL = 'gpt-4o-mini-search-preview-2025-03-11';
 const DEFAULT_MAX_TOKENS = 1800;
 
 async function execute({ query, k = DEFAULT_K }, ctx) {
+  const signal = composeSignals(ctx?.signal, ctx?.callSignal);
+  if (signal?.aborted) throw makeAbortError();
+  if (ctx?.disableWebSearch === true || declinesWebSearch(query)) {
+    return { sources: [], error: 'web_search_disabled' };
+  }
+  const { canSearch, publicAddress } = require('../../services/web/public-target');
+  if (!canSearch(query)) return { sources: [], error: 'private_or_url_query' };
   if (!ctx?.openai) {
     throw new Error('web_search: ctx.openai is required');
   }
-  const take = Math.max(1, Math.min(Number(k) || DEFAULT_K, 8));
+  const take = Math.max(1, Math.min(Math.trunc(Number(k) || DEFAULT_K), 8));
 
   const system =
     `You are a web search backend. Return the ${take} most credible, relevant ` +
@@ -35,14 +46,28 @@ async function execute({ query, k = DEFAULT_K }, ctx) {
     `{"sources":[{"title":"","url":"","snippet":"","source":"","date":""}]}. ` +
     `Only real, accessible URLs — never fabricate.`;
 
-  const resp = await ctx.openai.chat.completions.create({
+  const request = {
     model: DEFAULT_MODEL,
     messages: [
       { role: 'system', content: system },
       { role: 'user', content: query },
     ],
     max_tokens: DEFAULT_MAX_TOKENS,
-  });
+  };
+  let resp;
+  try {
+    // Install the Stop listener before starting the request. An SDK that
+    // ignores the signal must not hold up the skill or publish late output.
+    resp = await raceWithAbort(Promise.resolve().then(() => {
+      if (signal?.aborted) throw makeAbortError();
+      return ctx.openai.chat.completions.create(request, { signal });
+    }), signal);
+  } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError') throw makeAbortError();
+    // The runner records error messages. Provider text can contain inputs.
+    throw new Error('web_search: provider unavailable');
+  }
+  if (signal?.aborted) throw makeAbortError();
 
   const raw = (resp.choices?.[0]?.message?.content || '')
     .replace(/^```json\s*/i, '')
@@ -51,7 +76,17 @@ async function execute({ query, k = DEFAULT_K }, ctx) {
 
   try {
     const parsed = JSON.parse(raw);
-    const sources = Array.isArray(parsed.sources) ? parsed.sources.slice(0, take) : [];
+    const sources = [];
+    const seen = new Set();
+    for (const row of Array.isArray(parsed?.sources) ? parsed.sources : []) {
+      const address = publicAddress(row?.url);
+      if (!address) continue;
+      const key = canonicalUrl(address.href);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      sources.push(resultFields(row, address, 'web_search'));
+      if (sources.length >= take) break;
+    }
     return { sources };
   } catch {
     // Non-JSON is rare for this model but has happened on rate-limited

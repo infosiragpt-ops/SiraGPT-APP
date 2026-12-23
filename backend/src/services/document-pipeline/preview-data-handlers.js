@@ -42,7 +42,9 @@ function createArtifactDataPreviewHandler({ artifactDir,
     let source;
     try {
       source = await materializeArtifactSource({ id: id.toLowerCase(), artifactDir, ownerUserId: req.user?.id });
-      if (!source.ok) return res.status(source.status || 404).json({ error: source.error || 'artifact not found' });
+      if (!source.ok) return res.status(source.status || 404).json({
+        error: source.error || 'artifact not found', ...(source.code ? { code: source.code } : {}),
+      });
       if (!dataPreviewFormat(source.filename)) return sendPreviewError(res, { code: 'PREVIEW_FORMAT_UNSUPPORTED', status: 415 });
       if (tooLarge(source.metadata?.sizeBytes)) return sendPreviewError(res, { code: 'PREVIEW_SOURCE_TOO_LARGE', status: 413 });
       const data = await preview({ sourcePath: source.sourcePath, filename: source.filename,

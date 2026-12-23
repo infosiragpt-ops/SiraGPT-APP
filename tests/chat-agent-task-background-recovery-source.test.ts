@@ -35,9 +35,9 @@ const recoveryNavigationCleanup = sliceBetween(
 
 describe("chat agent task background recovery contract", () => {
   it("discovers durable chat tasks through the authenticated API client", () => {
-    assert.match(apiSource, /async getChatPendingStream\(chatId: string\)/)
+    assert.match(apiSource, /async getChatPendingStream\(chatId: string, signal\?: AbortSignal\)/)
     assert.match(apiSource, /`\/chats\/\$\{encodeURIComponent\(chatId\)\}\/pending-stream`/)
-    assert.match(recoveryEffect, /apiClient\.getChatPendingStream\(chatId\)/)
+    assert.match(recoveryEffect, /apiClient\.getChatPendingStream\(chatId, signal\)/)
     assert.match(recoveryEffect, /resolveChatAgentTaskForRecovery\(/)
   })
 
@@ -148,7 +148,7 @@ describe("chat agent task background recovery contract", () => {
 
   it("hands busy ownership from task A to task B before draining the same-chat queue", () => {
     assert.match(recoveryEffect, /if \(reachedTerminal && !terminalRecoveryLookupFailure\) \{\s+try \{\s+const nextEnvelope/)
-    assert.match(recoveryEffect, /const nextEnvelope = await apiClient\.getChatPendingStream\(chatId\)/)
+    assert.match(recoveryEffect, /const nextEnvelope = await apiClient\.getChatPendingStream\(chatId, signal\)/)
     assert.match(recoveryEffect, /resolveChatAgentTaskForRecovery\([\s\S]*nextEnvelope[\s\S]*terminalIds/)
     assert.match(recoveryEffect, /if \(nextTaskPointer\?\.taskId\)[\s\S]*agentTaskIdsByChatRef\.current\.set\(chatId, nextTaskPointer\.taskId\)/)
     assert.match(recoveryEffect, /else if \(!nextTaskDiscoveryFailed\)[\s\S]*markLocalJobIdle\(chatId\)/)

@@ -17,6 +17,9 @@
 
 const reactAgent = require('../react-agent');
 const planner = require('./planner');
+const { unconfirmedMessage } = require('./unconfirmed-action');
+const { isConfirmedAgentStopReason } = require('./react-run-outcome');
+const { throwIfAborted } = require('../../utils/abort-signal');
 
 const DEFAULT_STEP_MAX_STEPS = 3;   // tool calls per plan step
 const MAX_REPLANS = 2;              // total re-plans allowed on thinking=high
@@ -52,6 +55,7 @@ async function runStep(openai, step, allTools, ctx, opts) {
     (step.tool_hint ? `Hint: the most likely useful tool is "${step.tool_hint}".\n` : '') +
     `Finish this sub-goal with at most ${maxSteps} tool calls and then call finalize with the answer for this sub-goal (NOT the user's overall goal).`;
 
+  throwIfAborted(ctx?.signal);
   const result = await reactAgent.run(openai, {
     query: stepQuery,
     tools,
@@ -63,6 +67,7 @@ async function runStep(openai, step, allTools, ctx, opts) {
     },
   });
 
+  throwIfAborted(ctx?.signal);
   return {
     step: step.step,
     goal: step.goal,
@@ -74,7 +79,8 @@ async function runStep(openai, step, allTools, ctx, opts) {
 
 // ─── Final aggregation ────────────────────────────────────────────────────
 
-async function finalise(openai, { goal, stepResults, model }) {
+async function finalise(openai, { goal, stepResults, model, signal }) {
+  throwIfAborted(signal);
   // Ask the model to stitch step answers into a cohesive final. This
   // is a single non-tool call — the synthesiser should not decide to
   // call more tools at this point; if it wanted more data it should
@@ -98,7 +104,8 @@ async function finalise(openai, { goal, stepResults, model }) {
     messages,
     temperature: 0.3,
     max_tokens: 1400,
-  });
+  }, signal ? { signal } : undefined);
+  throwIfAborted(signal);
 
   return (resp.choices?.[0]?.message?.content || '').trim();
 }
@@ -160,15 +167,19 @@ async function run(openai, opts) {
   if (!openai) throw new Error('executor.run: openai required');
   if (!goal) throw new Error('executor.run: goal required');
 
+  const signal = ctx?.signal;
+  throwIfAborted(signal);
   const safeOnStep = (evt) => {
+    if (signal?.aborted) return;
     if (typeof onStep !== 'function') return;
     try { onStep(evt); } catch { /* swallow: streaming must not break the run */ }
   };
 
   let { plan, rationale } = await planner.plan(openai, {
     goal, tools: tools.map(t => ({ name: t.name, description: t.description })),
-    model: plannerModel,
+    model: plannerModel, signal,
   });
+  throwIfAborted(signal);
   safeOnStep({ phase: 'plan', plan, rationale });
 
   const stepResults = [];
@@ -176,6 +187,7 @@ async function run(openai, opts) {
   let stoppedReason = 'finalized';
 
   for (let i = 0; i < plan.length; i++) {
+    throwIfAborted(signal);
     const stepSpec = plan[i];
 
     let stepResult;
@@ -184,12 +196,18 @@ async function run(openai, opts) {
         model: executorModel, maxSteps: stepMaxSteps, onStep: safeOnStep,
       });
     } catch (err) {
+      throwIfAborted(signal);
       stepResult = {
         step: stepSpec.step, goal: stepSpec.goal,
         answer: '', stoppedReason: `error: ${err.message}`, subSteps: 0,
       };
     }
+    throwIfAborted(signal);
     stepResults.push(stepResult);
+    const unconfirmed = unconfirmedMessage(stepResult.stoppedReason);
+    if (unconfirmed) {
+      return { finalAnswer: unconfirmed, plan, stepResults, replans, stoppedReason: stepResult.stoppedReason };
+    }
 
     if (thinking === 'high' && replans < MAX_REPLANS && shouldReplan(stepResult) && i < plan.length - 1) {
       // Re-plan the REMAINING work using prior results as context.
@@ -197,12 +215,13 @@ async function run(openai, opts) {
         const replanned = await planner.plan(openai, {
           goal,
           tools: tools.map(t => ({ name: t.name, description: t.description })),
-          model: plannerModel,
+          model: plannerModel, signal,
           context: {
             completed: stepResults,
             remainingOriginal: plan.slice(i + 1),
           },
         });
+        throwIfAborted(signal);
         replans++;
         plan = [...stepResults.map(r => ({ step: r.step, goal: r.goal, tool_hint: null })), ...replanned.plan];
         // Re-number the new steps so they continue after the ones we
@@ -214,6 +233,7 @@ async function run(openai, opts) {
         safeOnStep({ phase: 'replan', plan: replanned.plan, rationale: replanned.rationale });
         i = base - 1; // the for-loop will ++ to base; next iter runs the first new step
       } catch {
+        throwIfAborted(signal);
         // If re-planning itself fails, stop trying and continue with
         // the original plan — better a partial answer than none.
         replans = MAX_REPLANS;
@@ -221,11 +241,14 @@ async function run(openai, opts) {
     }
   }
 
+  throwIfAborted(signal);
   safeOnStep({ phase: 'synthesis' });
   let finalAnswer;
   try {
-    finalAnswer = await finalise(openai, { goal, stepResults, model: executorModel });
+    finalAnswer = await finalise(openai, { goal, stepResults, model: executorModel, signal });
+    if (!finalAnswer) throw new Error('no_message');
   } catch (err) {
+    throwIfAborted(signal);
     // Synthesis failure: return the last step's answer as a best-effort
     // so the user isn't left with nothing. Flag the stoppedReason so
     // the UI can surface that something went wrong at the tail.
@@ -233,6 +256,11 @@ async function run(openai, opts) {
     stoppedReason = `synthesis_error: ${err.message}`;
   }
 
+  // A fluent synthesis can still be a partial answer. Re-planning
+  // covers future steps and does not certify earlier failed actions.
+  if (stoppedReason === 'finalized' && (!stepResults.length || stepResults.some(
+    step => !isConfirmedAgentStopReason(step.stoppedReason) || !step.answer?.trim(),
+  ))) stoppedReason = 'step_failed';
   return { finalAnswer, plan, stepResults, replans, stoppedReason };
 }
 

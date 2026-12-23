@@ -1,4 +1,4 @@
-import { authenticatedFetch } from "../../authenticated-fetch"
+import { authenticatedFetch, captureAuthSession, isAuthSessionCurrent } from "../../authenticated-fetch"
 import type { CodexAccess, CodexHealth } from "./types"
 
 const BASE = `${(process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000/api").replace(/\/+$/, "")}/codex`
@@ -8,7 +8,7 @@ function authHeaders(): Record<string, string> {
   return { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }
 }
 
-export type CodexRequestInit = RequestInit & { timeoutMs?: number }
+export type CodexRequestInit = RequestInit & { timeoutMs?: number; singleDispatch?: boolean; preserveReadFailure?: boolean }
 
 export function arrayOrEmpty<T>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : []
@@ -31,12 +31,18 @@ function boundedRequestSignal(
   // Compatibility fallback for browsers that have AbortSignal.timeout() but
   // not AbortSignal.any(): either user cancellation or the hard deadline wins.
   const controller = new AbortController()
-  const abort = () => controller.abort()
-  if (externalSignal.aborted || timeoutSignal.aborted) {
-    abort()
-  } else {
-    externalSignal.addEventListener("abort", abort, { once: true })
-    timeoutSignal.addEventListener("abort", abort, { once: true })
+  const finish = (source: AbortSignal) => {
+    externalSignal.removeEventListener("abort", onCancel)
+    timeoutSignal.removeEventListener("abort", onTimeout)
+    controller.abort(source.reason)
+  }
+  const onCancel = () => finish(externalSignal)
+  const onTimeout = () => finish(timeoutSignal)
+  if (externalSignal.aborted) onCancel()
+  else if (timeoutSignal.aborted) onTimeout()
+  else {
+    externalSignal.addEventListener("abort", onCancel, { once: true })
+    timeoutSignal.addEventListener("abort", onTimeout, { once: true })
   }
   return controller.signal
 }
@@ -47,16 +53,49 @@ export async function requestCodex<T>(path: string, init?: CodexRequestInit): Pr
   // req(), so this is safe globally). Preview startup is the exception: the
   // backend may legitimately wait up to 90s for a cold install, so that caller
   // opts into a larger bounded timeout.
-  const { timeoutMs = 20_000, ...requestInit } = init || {}
-  const res = await authenticatedFetch(`${BASE}${path}`, {
-    credentials: "include",
-    headers: authHeaders(),
+  const { timeoutMs = 20_000, singleDispatch, preserveReadFailure, ...requestInit } = init || {}
+  const headers = authHeaders()
+  const request = {
+    credentials: "include" as const,
+    headers,
     ...requestInit,
     signal: boundedRequestSignal(requestInit.signal, timeoutMs),
+  }
+  const { signal } = request
+  if (signal.aborted) throw signal.reason
+  // The refresh flight may be shared with another tab or call. A cancelled
+  // editor must release its own wait even if that operation is still running.
+  let cancel!: () => void
+  const cancelled = new Promise<never>((_, reject) => {
+    cancel = () => reject(signal.reason ?? new DOMException("Cancelled", "AbortError"))
+    signal.addEventListener("abort", cancel, { once: true })
   })
-  const body = await res.json().catch(() => ({}))
-  if (!res.ok) throw Object.assign(new Error((body as any)?.message || (body as any)?.error || `codex http ${res.status}`), { status: res.status, body })
-  return body as T
+  try {
+    const session = captureAuthSession()
+    const res = await Promise.race([
+      authenticatedFetch(`${BASE}${path}`, request, { singleDispatch, csrfSignal: signal }), cancelled,
+    ])
+    if (signal.aborted) throw signal.reason
+    const body = await Promise.race([res.json().catch((error: unknown) => {
+      // A dropped body is still a transport failure even after 200 headers.
+      // Never turn a rejected grant or a malformed JSON document into one.
+      if (preserveReadFailure && res.status === 200 && error instanceof TypeError &&
+        !signal.aborted && captureAuthSession().epoch === session.epoch) throw error
+      return {}
+    }), cancelled])
+    if (signal.aborted) throw signal.reason
+    if (captureAuthSession().epoch !== session.epoch) throw new DOMException("Session changed", "AbortError")
+    if (singleDispatch && res.status === 403 && !headers.Authorization && isAuthSessionCurrent(session) &&
+      (body?.error === "csrf_invalid" || body?.code === "csrf_invalid")) {
+      // The write has already been rejected. A best-effort token warm-up
+      // for the next explicit save must not replace that response on abort.
+      await Promise.race([authenticatedFetch.csrfManager.getToken(true, signal), cancelled]).catch(() => null)
+    }
+    if (!res.ok) throw Object.assign(new Error(body?.message || body?.error || `codex http ${res.status}`), { status: res.status, body })
+    return body as T
+  } finally {
+    signal.removeEventListener("abort", cancel)
+  }
 }
 
 export function codexErrorCode(error: unknown): string | null {

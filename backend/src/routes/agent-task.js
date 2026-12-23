@@ -31,6 +31,7 @@
  */
 
 const express = require('express');
+const { setSseHeaders } = require('../utils/sse-headers');
 const path = require('path');
 const fs = require('fs');
 const { pipeStreamToResponse } = require('../utils/pipe-stream-to-response');
@@ -41,11 +42,14 @@ const OpenAI = require('openai');
 const objectStorage = require('../services/object-storage');
 const { authenticateToken } = require('../middleware/auth');
 const { enforcePlanQuota } = require('../middleware/enforce-plan-quota');
+const { requireBackgroundPermission } = require('../services/composer-permission');
 const { resolveRateLimitConfig, makeJwtAwareKeyGenerator, extractBearerToken } = require('../middleware/rate-limit-policy');
 const reactAgent = require('../services/react-agent');
 const { statusForAgentStopReason, canRecoverAgentStopReason } = require('../services/agents/react-run-outcome');
 const { buildTaskTools, ARTIFACT_DIR } = require('../services/agents/task-tools');
 const taskStore = require('../services/agents/task-store');
+const taskLaunch = require('../services/agents/task-launch');
+const taskCapacity = require('../services/agents/task-capacity');
 const auditLog = require('../services/agents/audit-log');
 const metrics = require('../services/agents/metrics');
 const openclawCapabilityKernel = require('../services/openclaw-capability-kernel');
@@ -96,6 +100,8 @@ const {
   getQueueName,
   requireRedisUrl,
 } = require('../services/agents/agent-task-queue');
+const { publicTaskEvent, publicTaskView, publicTaskState, publicToolOutput, publicStepLabel } = require('../services/agents/task-presentation');
+const { taskRetry, claimRetry, resolveRetryMessages } = require('../services/agents/agent-task-retry');
 const { cancelRunningTask } = require('../services/agents/agent-task-worker');
 const {
   resolveEventCursor,
@@ -369,6 +375,36 @@ function compactEventForSse(obj, maxLen) {
   }, maxLen, obj);
 }
 
+// Runtime profiles are already durable on the task and can be several
+// hundred KB. Keep a bounded progress record per attempt. The workflow
+// still receives the full profiles, model selection and tool contracts.
+function taskProgressMetadata(event) {
+  if (event?.type !== 'meta') return event;
+  let model;
+  try { model = require('../services/turn-progress').displayNameFor(event.model) || undefined; }
+  catch { /* omit unresolved labels */ }
+  const basic = {
+    type: 'meta',
+    id: event.id, seq: event.seq, ts: event.ts, taskId: event.taskId,
+    assistantMessageId: event.assistantMessageId,
+    goal: String(event.goal || '').slice(0, 4000),
+    model,
+    _truncated: true,
+    _compaction: 'meta_control_plane_summary',
+  };
+  try {
+    const summary = JSON.parse(compactEventForSse({ ...event, model }, 16_384));
+    const record = {
+      ...summary, ...basic,
+      tools: Array.isArray(event.tools) ? event.tools.filter(t => typeof t === 'string') : [],
+      openclawRuntimeSummary: openclawCapabilityKernel.buildOpenClawRuntimeSummary(
+        event.openclawRuntimeSummary || event.openclawRuntimeProfile),
+    };
+    if (Buffer.byteLength(JSON.stringify(record)) <= 30_000) return record;
+  } catch { /* unusable optional metadata must not suppress progress */ }
+  return basic;
+}
+
 function safeJsonStringify(obj, maxLen = 32_768) {
   const seen = new WeakSet();
   try {
@@ -529,9 +565,8 @@ router.get('/artifacts', authenticateToken, async (req, res) => {
 // ownership contract as the download route.
 //
 // Existing artifacts MUST hydrate from R2 when the local binary was
-// offloaded — a missing VM file is not a 409. 409 is reserved for
-// conversion failures (soffice down / format) so the viewer can fall
-// back to the legacy client renderer. Download stays untouched.
+// offloaded. A conversion 409 allows a local viewer fallback. An integrity
+// error has a distinct code and must not expose the unverified source.
 router.get('/artifact/:id/preview.data', authenticateToken,
   require('../services/document-pipeline/preview-data-handlers').createArtifactDataPreviewHandler({ artifactDir: ARTIFACT_DIR }));
 
@@ -549,6 +584,7 @@ router.get('/artifact/:id/preview.pdf', authenticateToken, async (req, res) => {
     return res.status(source.status || 404).json({
       error: source.error || 'artifact not found',
       ...(source.reason ? { reason: source.reason } : {}),
+      ...(source.code ? { code: source.code } : {}),
     });
   }
 
@@ -557,12 +593,12 @@ router.get('/artifact/:id/preview.pdf', authenticateToken, async (req, res) => {
     const { getOrCreatePdfPreview } = require('../services/document-pipeline/preview-pdf-service');
     pdfPath = await getOrCreatePdfPreview({
       sourcePath: source.sourcePath,
-      cacheKey: id,
+      cacheKey: source.contentHash ? id + '-' + source.contentHash : id,
     });
     try { await source.cleanup(); } catch { /* temp from R2 — cache holds the PDF */ }
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', 'inline; filename="preview.pdf"');
-    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader('Cache-Control', source.contentHash ? 'private, no-store' : 'private, max-age=300');
     res.setHeader('X-Preview-Source', source.fromR2 ? 'r2' : 'local');
     res.setHeader('X-Preview-Native-Pdf', source.isPdf ? '1' : '0');
     const stream = fs.createReadStream(pdfPath);
@@ -575,6 +611,53 @@ router.get('/artifact/:id/preview.pdf', authenticateToken, async (req, res) => {
     return res.status(409).json({ error: 'preview unavailable', reason: String(err?.message || '').slice(0, 120) });
   }
 });
+
+// No attachment headers or response bytes until the complete copy matches
+// the editor's receipt. Serve ranges from the verified descriptor too.
+async function downloadEditedDocument(req, res, id, metadata, filename) {
+  const { materializeArtifactSource } = require('../services/agents/artifact-local-source');
+  const { pipeline } = require('node:stream/promises');
+  const controller = new AbortController();
+  const cancel = () => { if (!res.writableEnded) controller.abort(); };
+  res.once('close', cancel);
+  let source;
+  try {
+    source = await materializeArtifactSource({ id, artifactDir: ARTIFACT_DIR, ownerUserId: req.user?.id,
+      expectedEditHash: metadata.validation.outputSha256 ?? null, signal: controller.signal });
+    if (res.destroyed) return;
+    if (!source.ok) return res.status(source.status || 409).json({ error: source.error, code: source.code });
+    const size = source.metadata.sizeBytes;
+    let start = 0, end = size - 1;
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Accept-Ranges', 'bytes');
+    const range = req.headers.range && !req.headers['if-range'] ? req.range(size, { combine: true }) : null;
+    if (range === -1) {
+      res.setHeader('Content-Range', 'bytes */' + size);
+      return res.status(416).end();
+    }
+    if (range?.type === 'bytes' && range.length === 1) {
+      ({ start, end } = range[0]);
+      res.status(206);
+      res.setHeader('Content-Range', 'bytes ' + start + '-' + end + '/' + size);
+    }
+    res.setHeader('Content-Type', source.metadata.mime || 'application/octet-stream');
+    res.setHeader('Content-Disposition', 'attachment; filename="' + filename + '"');
+    res.setHeader('Content-Length', end - start + 1);
+    if (req.method === 'HEAD') return res.end();
+    await pipeline(source.openStream(start, end), res);
+  } catch {
+    if (res.destroyed) return;
+    if (res.headersSent) return res.destroy();
+    res.removeHeader('Content-Length');
+    res.removeHeader('Content-Disposition');
+    res.removeHeader('Content-Range');
+    return res.status(503).type('json').json({ code: 'DOCUMENT_VERSION_UNAVAILABLE',
+      error: 'No pude entregar esta copia. Vuelve a intentarlo.' });
+  } finally {
+    res.off('close', cancel);
+    await source?.cleanup?.();
+  }
+}
 
 router.get('/artifact/:id', authenticateToken, async (req, res) => {
   const id = String(req.params.id || '').replace(/[^a-f0-9]/gi, '');
@@ -614,7 +697,8 @@ router.get('/artifact/:id', authenticateToken, async (req, res) => {
   // is no usable local file, fall back to streaming from R2 using the
   // metadata's storageRef. Ownership is still enforced from metadata.
   const hasLocal = Boolean(full && entry && fs.existsSync(full));
-  if (!hasLocal && !(metadata && metadata.storageRef)) {
+  const edited = require('../services/agents/artifact-local-source').hasDocumentEdit(metadata);
+  if (!hasLocal && !metadata?.storageRef && !edited) {
     return res.status(404).json({ error: 'artifact not found' });
   }
 
@@ -628,6 +712,9 @@ router.get('/artifact/:id', authenticateToken, async (req, res) => {
   const fallbackName = entry ? entry.slice(id.length + 1) : (metadata.filename || 'artifact');
   const userSuppliedName = typeof req.query.name === 'string' ? req.query.name : fallbackName;
   const safeName = userSuppliedName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'artifact';
+  if (edited) {
+    return downloadEditedDocument(req, res, id, metadata, safeName);
+  }
   res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
 
   if (hasLocal) {
@@ -700,6 +787,7 @@ router.post(
     body('maxSteps').optional().isInt({ min: 2, max: 120 }),
   ],
   authenticateToken,
+  requireBackgroundPermission,
   enforcePlanQuota({ surface: 'agent.task.create' }),
   async (req, res) => {
     const errors = validationResult(req);
@@ -720,6 +808,7 @@ router.post(
     if (!scope.ok) return res.status(scope.status).json(scope.body);
     req.body.chatId = scope.chatId;
 
+    if (!prepareLaunch(req, res, 'document-cycle')) return;
     let built;
     try {
       built = cycleService.buildProfessionalCycleRequest({
@@ -755,20 +844,83 @@ router.post(
   },
 );
 
-router.get('/task/:taskId', authenticateToken, (req, res) => {
-  const task = getTaskForUser(req.params.taskId, req.user?.id)
-    || taskStore.getTaskSnapshotForUser(req.params.taskId, req.user?.id);
-  if (!task) return res.status(404).json({ error: 'task not found' });
+// A fetch may fail after the worker was started but before the first
+// SSE frame. This route only looks up the original launch. It never starts,
+// retries or resumes work and returns neither a prompt nor event contents.
+router.get('/task-launch', authenticateToken, async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  const { chatId, kind, keyHash, requestHash } = req.query;
+  if (typeof chatId !== 'string' || !chatId.trim() || !req.user?.id) {
+    return res.status(400).json({ error: 'invalid_task_lookup' });
+  }
+  const scope = await chatTaskScope.assertChatScopeForAgentTask({
+    prisma, userId: req.user.id, body: { chatId },
+  });
+  if (!scope.ok) return res.status(scope.status).json(scope.body);
+  const id = taskLaunch.identity({ userId: req.user.id, chatId: scope.chatId, kind, keyHash, requestHash });
+  if (!id) return res.status(400).json({ error: 'invalid_task_lookup' });
+  let launch;
+  try { launch = taskLaunch.lookup(taskStore.getTaskStoreDir(), id); } catch {
+    return res.status(503).json({ error: 'task_lookup_unavailable' });
+  }
+  if (!launch) return res.status(404).json({ error: 'launch_not_found' });
+  if (launch.outcome === 'conflict') return res.status(409).json({ error: 'task_request_changed' });
+  const task = findLaunchTask(launch.taskId, req.user.id, scope.chatId);
+  if (!task) return res.status(launchPending(launch) ? 202 : 410).json({ ok: false });
+  return res.json({ ok: true, taskId: launch.taskId });
+});
 
-  res.json({ ok: true, ...formatTaskPayload(task) });
+// A live task object does not receive checkpoint writes. For a terminal
+// attempt, use the durable record that the retry handler will actually see.
+function reviewTask(taskId, userId) {
+  const active = getTaskForUser(taskId, userId);
+  if (active && ['queued', 'running'].includes(active.status)) return active;
+  return taskStore.getTaskSnapshotForUser(taskId, userId) || active;
+}
+
+function retryOffer(task) {
+  const retry = taskRetry(task);
+  if (retry.allowed) {
+    try { requireRedisUrl(); } catch { return { allowed: false, mode: null, reason: 'retry_unavailable' }; }
+  }
+  return retry;
+}
+
+// A live worker or a retained terminal snapshot is scoped to a user, but
+// the matching chat can have been deleted or moved since the original POST.
+async function readCurrentTask(req, res) {
+  res.set('Cache-Control', 'private, no-store');
+  const userId = req.user?.id;
+  const taskId = req.params.taskId;
+  const task = userId && reviewTask(taskId, userId);
+  if (!task || task.taskId !== taskId || String(task.userId) !== String(userId)) {
+    res.status(404).json({ error: 'task not found' });
+    return null;
+  }
+  if (task.chatId != null) {
+    const scope = await chatTaskScope.assertChatScopeForAgentTask({
+      prisma, userId, body: { chatId: task.chatId },
+    });
+    if (!scope.ok) {
+      res.status(scope.status).json(scope.body);
+      return null;
+    }
+  }
+  return task;
+}
+
+router.get('/task/:taskId', authenticateToken, async (req, res) => {
+  const task = await readCurrentTask(req, res);
+  if (!task) return;
+
+  res.json({ ok: true, ...publicTaskView(formatTaskPayload(task)), retry: retryOffer(task) });
 });
 
 // ─── GET /api/agent/task/:taskId/events?after=<seq> ────────────────────
 
-router.get('/task/:taskId/events', authenticateToken, (req, res) => {
-  const task = getTaskForUser(req.params.taskId, req.user?.id)
-    || taskStore.getTaskSnapshotForUser(req.params.taskId, req.user?.id);
-  if (!task) return res.status(404).json({ error: 'task not found' });
+router.get('/task/:taskId/events', authenticateToken, async (req, res) => {
+  const task = await readCurrentTask(req, res);
+  if (!task) return;
 
   const allEvents = task.events || [];
   const lastEventId = (req.get && (req.get('Last-Event-ID') || req.get('last-event-id'))) || '';
@@ -779,9 +931,11 @@ router.get('/task/:taskId/events', authenticateToken, (req, res) => {
     lastEventId,
     actorUserId: req.user?.id,
   });
-  res.json({
+  const receipt = publicTaskView({
     ok: true,
     taskId: task.taskId,
+    chatId: task.chatId || null,
+    jobId: task.jobId || null,
     status: task.status,
     queue: task.queueName || getQueueName(),
     traceId: task.traceId || null,
@@ -804,6 +958,7 @@ router.get('/task/:taskId/events', authenticateToken, (req, res) => {
     alive: resume.alive,
     lastError: resume.lastError,
   });
+  res.json({ ...receipt, retry: retryOffer(task) });
 });
 
 // ─── POST /api/agent/task/:taskId/approval ────────────────────────────
@@ -891,7 +1046,10 @@ router.post('/task/:taskId/cancel', authenticateToken, async (req, res) => {
       jobId: snapshot.jobId || snapshot.taskId,
     }, cancelTracker);
     streamState = reduceAgentState(streamState, cancelQueueEvent);
-    const cancelEvent = enrichAgentTaskEvent({ type: 'error', code: 'E_CANCELLED', reason: 'aborted', message: 'Tarea cancelada por el usuario.' }, cancelTracker);
+    const cancelEvent = enrichAgentTaskEvent({
+      type: 'error', code: 'E_CANCELLED', reason: 'aborted', message: 'Tarea cancelada por el usuario.',
+      removedBeforeDispatch: queueCancel?.cancelled === true && snapshot.status === 'queued',
+    }, cancelTracker);
     const writtenCancel = taskStore.appendTaskEvent(snapshot, cancelEvent, streamState, { eventLimit: TASK_EVENT_LIMIT });
     await agentTaskPersistence.appendAgentTaskEvent(writtenCancel || snapshot, writtenCancel?.events?.[writtenCancel.events.length - 1] || cancelEvent);
     taskStore.markTaskStatus(snapshot, 'cancelled', {
@@ -939,17 +1097,25 @@ router.post('/task/:taskId/cancel', authenticateToken, async (req, res) => {
 
 // ─── POST /api/agent/task/:taskId/retry ────────────────────────────────
 
-router.post('/task/:taskId/retry', authenticateToken, async (req, res) => {
-  const snapshot = getTaskForUser(req.params.taskId, req.user?.id)
-    || taskStore.getTaskSnapshotForUser(req.params.taskId, req.user?.id);
-  if (!snapshot) return res.status(404).json({ error: 'task not found' });
-  if (!['error', 'failed', 'cancelled'].includes(snapshot.status)) {
-    return res.status(409).json({ error: 'task is not retryable', status: snapshot.status });
+router.post('/task/:taskId/retry', agentRateLimiter, authenticateToken, requireBackgroundPermission,
+  enforcePlanQuota({ surface: 'agent.task.retry' }), async (req, res) => {
+  const active = getTaskForUser(req.params.taskId, req.user?.id);
+  const snapshot = taskStore.getTaskSnapshotForUser(req.params.taskId, req.user?.id);
+  if (!snapshot) return res.status(404).json({ ok: false, error: 'task not found' });
+  const refuse = (status, error) => res.status(status).json({ ok: false, error, taskId: snapshot.taskId, status: snapshot.status });
+  if (active && (active.jobId !== snapshot.jobId || ['queued', 'running'].includes(active.status))) {
+    return refuse(409, 'retry_in_progress');
   }
-
+  const retry = claimRetry(snapshot, req.body?.attemptId);
+  if (!retry.allowed) return refuse(409, retry.reason);
+  let dispatched = false;
   try {
     requireRedisUrl();
-    const job = await enqueueAgentTask({
+    if (req.body?.chatId !== undefined && req.body.chatId !== snapshot.chatId) return refuse(409, 'retry_scope_changed');
+    const pair = await resolveRetryMessages(prisma, snapshot);
+    if (!pair) return refuse(409, 'retry_scope_changed');
+    const payload = {
+      disableMemory: snapshot.disableMemory === true || req.body?.disableMemory === true,
       taskId: snapshot.taskId,
       createdAt: snapshot.createdAt,
       traceId: snapshot.traceId || crypto.randomUUID(),
@@ -972,35 +1138,63 @@ router.post('/task/:taskId/retry', authenticateToken, async (req, res) => {
       maxSteps: snapshot.maxSteps || 60,
       maxRuntimeMs: snapshot.maxRuntimeMs || 2 * 60 * 60 * 1000,
       retryOf: snapshot.taskId,
+      manualRetry: true,
+      userMessageId: pair.user?.id || null,
+      assistantMessageId: pair.assistant?.id || null,
       documentPolicy: snapshot.documentPolicy || null,
       openclawRuntimeProfile: snapshot.openclawRuntimeProfile || null,
       // Real mid-run resume: the loop re-enters from the last completed
       // step's saved trace instead of restarting the task from step 0.
       resumeCheckpoint: snapshot.runnerCheckpoint || null,
-    }, { priority: 1, jobId: `${snapshot.taskId}-retry-${Date.now()}` });
+    };
+    if (!checkUserInflightCap(req, res, { taskId: snapshot.taskId, jobId: retry.jobId })) return;
+    if (!activateCapacity(req, res)) return;
+    const reserved = taskStore.updateTaskSnapshot(snapshot.taskId, snapshot.userId, {
+      retryPending: true, userClearance: payload.user.clearance, disableMemory: payload.disableMemory,
+      userMessageId: payload.userMessageId, assistantMessageId: payload.assistantMessageId,
+    }, { ifCurrent: snapshot });
+    if (!reserved) return refuse(409, 'retry_attempt_changed');
+    dispatched = true;
+    const job = await enqueueAgentTask(payload, { priority: 1, jobId: retry.jobId, requireConfirmation: true });
+    if (job?.id !== retry.jobId) return refuse(503, 'retry_outcome_unknown');
+    const ack = {
+      ok: true, taskId: snapshot.taskId, jobId: String(job.id), status: 'queued',
+      queue: getQueueName(), after: snapshot.lastEventSeq,
+    };
+    // Another producer or a worker may have advanced this exact attempt
+    // before add() returned. Do not roll it back to queued.
+    const latest = taskStore.getTaskSnapshotForUser(snapshot.taskId, snapshot.userId);
+    if (!latest) return refuse(503, 'retry_outcome_unknown');
+    if (String(latest.jobId) === ack.jobId) {
+      if (ACTIVE_AGENT_TASKS.get(snapshot.taskId) === active) ACTIVE_AGENT_TASKS.delete(snapshot.taskId);
+      return res.json({ ...ack, status: latest.status });
+    }
+    if (latest.jobId !== snapshot.jobId || !latest.retryPending) return refuse(409, 'retry_attempt_changed');
 
-    let streamState = snapshot.streamState || initialAgentState();
+    let streamState = {
+      ...initialAgentState(), done: false,
+      meta: snapshot.streamState?.meta || { taskId: snapshot.taskId },
+      repairs: snapshot.streamState?.repairs || [],
+    };
     const retryEvent = {
       type: 'repair_attempt',
       attempt: (snapshot.repairs?.length || streamState.repairs?.length || 0) + 1,
       status: 'queued',
-      message: 'Reintentando desde el último checkpoint durable.',
+      message: retry.mode === 'resume' ? 'Reanudando desde el último paso guardado.' : 'Nuevo intento en cola.',
     };
     streamState = reduceAgentState(streamState, retryEvent);
     const retryWritten = taskStore.appendTaskEvent({ ...snapshot, status: 'queued', jobId: job.id, queueName: getQueueName() }, retryEvent, streamState, { eventLimit: TASK_EVENT_LIMIT });
     // The durable retry is now queued. Retire only the previous terminal
     // record before awaiting mirrors, so Stop reaches the new queued job even
     // if a persistence mirror fails. Preserve a worker that already started.
-    if (ACTIVE_AGENT_TASKS.get(snapshot.taskId) === snapshot) {
+    if (ACTIVE_AGENT_TASKS.get(snapshot.taskId) === active) {
       ACTIVE_AGENT_TASKS.delete(snapshot.taskId);
     }
-    await agentTaskPersistence.appendAgentTaskEvent(retryWritten || snapshot, retryWritten?.events?.[retryWritten.events.length - 1] || retryEvent);
     const retryProgress = createHonestProgressTracker({
       startedAt: Date.now(),
       maxSteps: snapshot.maxSteps,
       maxRuntimeMs: snapshot.maxRuntimeMs,
     });
-    if (snapshot.streamState?.progress) retryProgress.seed(snapshot.streamState.progress);
     const queueEvent = enrichAgentTaskEvent({
       type: 'queue_status',
       taskId: snapshot.taskId,
@@ -1011,22 +1205,24 @@ router.post('/task/:taskId/retry', authenticateToken, async (req, res) => {
     }, retryProgress);
     streamState = reduceAgentState(streamState, queueEvent);
     const queued = taskStore.appendTaskEvent({ ...snapshot, status: 'queued', jobId: job.id, queueName: getQueueName() }, queueEvent, streamState, { eventLimit: TASK_EVENT_LIMIT });
-    taskStore.markTaskStatus({ ...queued, userId: req.user?.id }, 'queued', {
-      jobId: String(job.id),
-      queueName: getQueueName(),
-      streamState,
-    });
-    await agentTaskPersistence.upsertAgentTask({
-      ...queued,
-      userId: req.user?.id,
-      status: 'queued',
-      jobId: String(job.id),
-      queueName: getQueueName(),
-      state: streamState,
-    });
-    res.json({ ok: true, taskId: snapshot.taskId, jobId: String(job.id), status: 'queued', queue: getQueueName() });
-  } catch (err) {
-    res.status(503).json({ error: err.message || 'agent retry unavailable' });
+    if (!retryWritten || !queued) return refuse(503, 'retry_outcome_unknown');
+    try {
+      await agentTaskPersistence.appendAgentTaskEvent(retryWritten, retryWritten.events.at(-1));
+      const current = taskStore.getTaskSnapshotForUser(snapshot.taskId, snapshot.userId);
+      if (current?.status === 'queued' && current.jobId === ack.jobId) {
+        await agentTaskPersistence.upsertAgentTask({ ...current, state: current.streamState });
+      }
+    } catch {
+      // Queue receipt and local Stop target are already durable. A mirror
+      // write failure is not a failed enqueue and must not induce a replay.
+      return res.json({ ...ack, mirrorPending: true });
+    }
+    return res.json(ack);
+  } catch {
+    return refuse(503, dispatched ? 'retry_outcome_unknown' : 'retry_unavailable');
+  } finally {
+    if (!dispatched) releaseCapacity(req);
+    retry.release();
   }
 });
 
@@ -1075,6 +1271,7 @@ router.post(
     body('files').optional().isArray({ max: MAX_SIMULTANEOUS_DOCUMENTS }),
   ],
   authenticateToken,
+  requireBackgroundPermission,
   enforcePlanQuota({ surface: 'agent.task.create' }),
   async (req, res) => {
     const errors = validationResult(req);
@@ -1087,8 +1284,6 @@ router.post(
     });
     if (!scope.ok) return res.status(scope.status).json(scope.body);
     req.body.chatId = scope.chatId;
-
-    if (!checkUserInflightCap(req, res)) return undefined;
 
     const built = workspaceWorkflowOrchestrator.buildWorkspaceWorkflowJob({
       goal: req.body.goal,
@@ -1109,6 +1304,9 @@ router.post(
       req.body.chatId
     );
     if (existing?.taskId) {
+      if (existing.status === 'dispatching' && !findLaunchTask(existing.taskId, req.user.id, req.body.chatId)) {
+        return res.status(409).json({ ok: false, taskId: existing.taskId, error: 'workflow_in_progress' });
+      }
       return res.status(200).json({
         ok: true,
         deduplicated: true,
@@ -1119,6 +1317,7 @@ router.post(
     }
 
     const { payload, taskId, traceId, plan, subTasks, maxRuntimeMs, model, displayGoal, documentPolicy } = built;
+    payload.disableMemory = req.body.disableMemory === true;
 
     if (process.env.AGENT_TASK_INLINE === '1') {
       return res.status(501).json({
@@ -1134,25 +1333,32 @@ router.post(
       });
     }
 
+    const scopeKey = workspaceIdempotency.hashGoal(req.user.id, req.body.goal, req.body.chatId);
+    if (!checkUserInflightCap(req, res, { taskId, scope: scopeKey, workflowWindow: workspaceIdempotency.WINDOW_MS })) return;
+    if (!activateCapacity(req, res)) return;
+    // The worker may finish even before the enqueue promise resolves. Its
+    // terminal snapshot frees capacity but must not erase replay protection.
+    try {
+      workspaceIdempotency.registerWorkflow(req.user.id, req.body.goal, req.body.chatId,
+        { taskId, status: 'dispatching' });
+    } catch {
+      releaseCapacity(req);
+      return res.status(503).json({ ok: false, error: 'workflow_admission_unavailable' });
+    }
     let job;
     try {
-      job = await enqueueAgentTask(payload);
-    } catch (err) {
-      const message = err?.message ? String(err.message) : String(err);
-      return res.status(503).json({ error: message || 'enqueue failed' });
+      job = await enqueueAgentTask(payload, { requireConfirmation: true });
+      if (!job?.id) throw new Error('workflow_outcome_unknown');
+    } catch {
+      return res.status(503).json({ ok: false, taskId, error: 'workflow_outcome_unknown' });
     }
 
-    workspaceIdempotency.registerWorkflow(req.user?.id, req.body.goal, req.body.chatId, {
-      taskId,
-      jobId: String(job.id),
-      status: 'queued',
-    });
-
     const streamState = initialAgentState();
-    taskStore.writeTaskSnapshot({
+    const snapshot = {
       taskId,
       userId: req.user?.id,
       userClearance: payload.user?.clearance || resolveUserSkillClearance(req.user),
+      disableMemory: payload.disableMemory,
       chatId: payload.chatId,
       displayGoal,
       agentGoal: payload.goal,
@@ -1173,7 +1379,16 @@ router.post(
       openclawRuntimeProfile: payload.openclawRuntimeProfile || null,
       events: [],
       artifacts: [],
-    });
+    };
+    try {
+      const written = taskStore.createQueuedSnapshot(snapshot);
+      if (!written && !findLaunchTask(taskId, req.user.id, payload.chatId)) throw Error('snapshot_unavailable');
+      workspaceIdempotency.registerWorkflow(req.user.id, req.body.goal, req.body.chatId, {
+        taskId, jobId: String(job.id), status: 'queued',
+      });
+    } catch {
+      return res.status(503).json({ ok: false, taskId, error: 'workflow_outcome_unknown' });
+    }
 
     return res.status(202).json({
       ok: true,
@@ -1208,6 +1423,7 @@ router.post(
   // Plan-quota enforcement on the durable task creation path.
   // Agent tasks consume LLM tokens and queue worker time, so they
   // belong with the FREE/PAID quota check. See docs/plan-quotas.md.
+  requireBackgroundPermission,
   enforcePlanQuota({ surface: 'agent.task.create' }),
   async (req, res) => {
     const errors = validationResult(req);
@@ -1221,6 +1437,8 @@ router.post(
     if (!scope.ok) return res.status(scope.status).json(scope.body);
     req.body.chatId = scope.chatId;
 
+    if (!prepareLaunch(req, res, 'task')) return;
+
     // Document-followup recovery: when a user asks about an already-uploaded
     // document WITHOUT re-attaching it, the composer sends `files: []` and the
     // no-file agentic path fails with a 5xx (the reported bug). Reattach the most
@@ -1229,6 +1447,23 @@ router.post(
     // Never trust artifact references supplied by the client. Only the server
     // may recover validated artifacts belonging to this owner and chat.
     delete req.body.generatedArtifactRefs;
+    if (!req.body.files?.length && req.body.chatId) {
+      const prompt = normalizeDisplayGoal(req.body.goal);
+      if (require('../services/document-editing/review-intent').wordReviewScope(prompt)) {
+        const review = require('../services/document-editor/word-review-source');
+        try {
+          req.wordReview = await review.checkWordReview(prisma, {
+            userId: req.user.id, chatId: req.body.chatId, prompt, files: [],
+          });
+        } catch { return res.status(409).json({ error: review.ERROR, message: review.MESSAGE }); }
+        if (req.wordReview) {
+          req.body.disableMemory = true;
+          req.body.preferRecentArtifact = false;
+          if (!admitLaunch(req, res)) return;
+          return handleLocalTaskRequest(req, res, { fallbackReason: 'word_revision_review' });
+        }
+      }
+    }
     try {
       const providedNow = Array.isArray(req.body.files) ? req.body.files.map(String).filter(Boolean) : [];
       if (providedNow.length === 0 && req.body.chatId) {
@@ -1289,6 +1524,7 @@ router.post(
     if (process.env.AGENT_TASK_INLINE !== '1') {
       return handleQueuedTaskRequest(req, res);
     }
+    if (!admitLaunch(req, res)) return;
     if (req.body.preferRecentArtifact) {
       return handleLocalTaskRequest(req, res, {
         fallbackReason: 'generated_artifact_continuation',
@@ -1363,7 +1599,8 @@ router.post(
         ? Number.parseInt(req.body.maxRuntimeMs, 10)
         : 2 * 60 * 60 * 1000,
     });
-    const taskId = crypto.randomUUID();
+    if (!activateCapacity(req, res)) return;
+    const taskId = req.launchTaskId || req.taskCapacity?.taskId || crypto.randomUUID();
     const chatId = typeof req.body.chatId === 'string' ? req.body.chatId : null;
     const enterpriseExecutionGraph = buildEnterpriseExecutionGraph({
       contract: universalTaskContract,
@@ -1482,8 +1719,10 @@ router.post(
       taskId,
       userId: req.user?.id,
       userClearance: resolveUserSkillClearance(req.user),
+      disableMemory: req.body.disableMemory === true,
       chatId,
       displayGoal,
+      fileIds,
       model,
       controller,
       maxSteps,
@@ -1517,10 +1756,7 @@ router.post(
       contractRequiredExtension: universalTaskContract.required_extension,
     });
 
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
+    setSseHeaders(res);
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
 
     // ── SSE hardening: never drop a client without sending done ──
@@ -1536,7 +1772,7 @@ router.post(
     const send = (obj) => {
       if (!clientConnected || res.writableEnded) return false;
       try {
-        const serialized = safeJsonStringify(obj);
+        const serialized = safeJsonStringify(publicTaskEvent(obj));
         res.write(`data: ${serialized}\n\n`);
         return true;
       } catch {
@@ -1609,65 +1845,59 @@ router.post(
       universalTaskContract,
     });
     const userClearance = resolveUserSkillClearance(req.user);
-    const tools = buildTaskTools({
+    const permittedTools = buildTaskTools({
       skillContext: {
         clearance: userClearance,
+        disableWebSearch: forbiddenToolNames.has('web_search'),
         userId: req.user?.id,
         chatId,
       },
     }).filter((tool) => !forbiddenToolNames.has(tool.name));
+    const { tools } = await require('../services/agents/task-memory').taskMemoryPolicy(prisma, task, permittedTools);
     const langGraphLayer = await buildLangGraphLayer({ taskId, documentPolicy });
     const frameworkStatus = await buildAgenticFrameworkStatus({ tools, langGraphLayer });
     const runtimeTimer = setTimeout(() => controller.abort(), maxRuntimeMs + 5000);
 
-    let assistantMessageId = null;
+    const { ensureTaskMessages, saveTaskAnswer, contextChanged } = require('../services/agents/task-message-store');
+    const conversation = {
+      taskId, userId: req.user?.id, chatId, displayGoal, fileIds: [...fileIds],
+      userMessageId: task.userMessageId, assistantMessageId: task.assistantMessageId,
+    };
+    let messagePair = null;
     let persistTimer = null;
     let lastPersistAt = 0;
     let terminalStatus = null;
     const pendingProgressWrites = new Set();
+    const progressMetadata = (status, updatedAt) => ({
+      source: 'agent-task', taskId, status, displayGoal, artifacts,
+      executionProfile, intentAlignmentProfile, taskPlan, openclawRuntimeProfile,
+      universalTaskContract, enterpriseExecutionGraph, enterpriseRuntimeProfile,
+      enterpriseToolRuntimePlan, enterpriseQaBoardReview, agenticOperatingCore,
+      documentPolicy, frameworks: frameworkStatus, durableExecution: enterpriseRuntimeProfile.durableExecution,
+      maxSteps, maxRuntimeMs, updatedAt,
+    });
     const persistTaskState = async (status = 'running') => {
       if (terminalStatus && status === 'running') return;
-      if (!assistantMessageId || !prisma) return;
+      if (!messagePair || !prisma) return;
+      // Keep any older, non-running status as the original condition for
+      // the final update. A progress write must not reopen such a turn.
+      if (status === 'running' && messagePair.assistant.status !== 'running') return;
       task.status = status;
       task.updatedAt = new Date().toISOString();
       lastPersistAt = Date.now();
       taskStore.markTaskStatus(task, status, { streamState });
       try {
-        await prisma.message.update({
-          where: { id: assistantMessageId },
-          data: {
-            content: serializeAgentState(streamState),
-            tokens: Math.ceil(serializeAgentState(streamState).length / 4),
-            metadata: {
-              source: 'agent-task',
-              taskId,
-              status,
-              displayGoal,
-              artifacts,
-              executionProfile,
-              intentAlignmentProfile,
-              taskPlan,
-              openclawRuntimeProfile,
-              universalTaskContract,
-              enterpriseExecutionGraph,
-              enterpriseRuntimeProfile,
-              enterpriseToolRuntimePlan,
-              enterpriseQaBoardReview,
-              agenticOperatingCore,
-              documentPolicy,
-              frameworks: frameworkStatus,
-              durableExecution: enterpriseRuntimeProfile.durableExecution,
-              maxSteps,
-              maxRuntimeMs,
-              updatedAt: task.updatedAt,
-            },
-          },
+        const content = serializeAgentState(streamState);
+        await saveTaskAnswer(prisma, conversation, messagePair, {
+          content,
+          tokens: Math.ceil(content.length / 4),
+          metadata: progressMetadata(status, task.updatedAt),
         });
       } catch (e) { /* non-fatal */ }
     };
     const schedulePersistTaskState = (status = 'running') => {
       if (terminalStatus) return;
-      if (!assistantMessageId || !prisma) return;
+      if (!messagePair || !prisma) return;
       const persistProgress = () => {
         const pending = persistTaskState(status);
         pendingProgressWrites.add(pending);
@@ -1704,7 +1934,7 @@ router.post(
     // marker never evaluate createHonestProgressTracker in a sandbox that
     // only has persistence closures.
     const applyEvent = (obj) => {
-      const enriched = enrichAgentTaskEvent(obj, progressTracker);
+      const enriched = enrichAgentTaskEvent(taskProgressMetadata(obj), progressTracker);
       streamState = reduceAgentState(streamState, enriched);
       appendTaskEvent(task, enriched, streamState);
       return enriched;
@@ -1803,76 +2033,39 @@ router.post(
         emit(payload);
       },
     };
-    const uploadedFileContext = await buildUploadedFileContext(prisma, {
-      userId: req.user?.id,
-      fileIds,
-      fileMetadata: clientFileMetadata,
-      query: displayGoal || agentGoal,
-      maxChars: Array.isArray(fileIds) && fileIds.length > 1
-        ? Math.max(36000, Math.min(120000, fileIds.length * 6000))
-        : 36000,
-    });
-
-    // Persist the user turn and a live assistant placeholder up front so a chat
-    // reload shows progress instead of losing the trace while the agent keeps
-    // working in the background.
-    if (chatId && prisma) {
-      try {
-        const chat = await prisma.chat.findFirst({ where: { id: chatId, userId: req.user.id } });
-        if (chat) {
-          const messageFiles = await serializeMessageAttachments(prisma, {
-            userId: req.user.id,
-            fileIds,
-            clientMetadata: clientFileMetadata,
-          });
-          await prisma.message.create({
-            data: {
-              chatId,
-              role: 'USER',
-              content: displayGoal,
-              files: messageFiles.length ? messageFiles : null,
-              timestamp: new Date(),
-              metadata: { source: 'agent-task-user', taskId, fileIds },
-            },
-          });
-          const assistant = await prisma.message.create({
-            data: {
-              chatId,
-              role: 'ASSISTANT',
-              content: serializeAgentState(streamState),
-              timestamp: new Date(),
-              metadata: {
-                source: 'agent-task',
-                taskId,
-                status: 'running',
-                displayGoal,
-                artifacts,
-                executionProfile,
-                intentAlignmentProfile,
-                taskPlan,
-                openclawRuntimeProfile,
-                universalTaskContract,
-                enterpriseExecutionGraph,
-                enterpriseRuntimeProfile,
-                enterpriseToolRuntimePlan,
-                enterpriseQaBoardReview,
-                agenticOperatingCore,
-                documentPolicy,
-                frameworks: frameworkStatus,
-                durableExecution: enterpriseRuntimeProfile.durableExecution,
-                maxSteps,
-                maxRuntimeMs,
-                updatedAt: new Date().toISOString(),
-              },
-            },
-          });
-          assistantMessageId = assistant.id;
-          task.assistantMessageId = assistant.id;
-        }
-      } catch (e) { /* non-fatal */ }
-    }
-
     try {
+      // Resolve any uncertain INSERT before the agent starts. Reusing the
+      // pair also keeps edits, deletions and ownership changes authoritative.
+      if (chatId) {
+        try {
+          const files = conversation.userMessageId ? [] : await serializeMessageAttachments(prisma, {
+            userId: req.user.id, fileIds, clientMetadata: clientFileMetadata,
+          });
+          messagePair = await ensureTaskMessages(prisma, conversation, {
+            files, content: serializeAgentState(streamState), documentPolicy,
+            assistantMetadata: progressMetadata('running', new Date().toISOString()),
+          });
+          task.userMessageId = conversation.userMessageId = messagePair.user.id;
+          task.assistantMessageId = conversation.assistantMessageId = messagePair.assistant.id;
+          taskStore.updateTaskSnapshot(taskId, task.userId, {
+            userMessageId: task.userMessageId, assistantMessageId: task.assistantMessageId,
+          });
+        } catch (error) {
+          if (error?.code === 'E_TASK_CONTEXT_CHANGED') throw contextChanged();
+          throw Object.assign(new Error('No pude recuperar el contexto de esta conversación. Reintenta antes de continuar.'),
+            { code: 'E_HISTORY_UNAVAILABLE' });
+        }
+      }
+
+      const uploadedFileContext = await buildUploadedFileContext(prisma, {
+        userId: req.user?.id,
+        fileIds,
+        fileMetadata: clientFileMetadata,
+        query: displayGoal || agentGoal,
+        maxChars: Array.isArray(fileIds) && fileIds.length > 1
+          ? Math.max(36000, Math.min(120000, fileIds.length * 6000))
+          : 36000,
+      });
       const conversationHistory = await require('../services/agents/task-conversation-history')
         .loadTaskConversationHistory(prisma, { userId: req.user?.id, chatId, taskId, before: task.createdAt });
       const result = await reactAgent.run(openai, {
@@ -1912,22 +2105,11 @@ router.post(
           try { console.log(`[agent-task] trace compacted at step ${step}: -${removedMessages} msgs, ${chars} chars`); } catch (_) {}
         },
         onStepStart: (step) => {
-          // react-agent gives us THE assistant turn (thought + tool
-          // invocations). We turn the `thought` line into a
-          // step_start card so the UI has an immediate tile to show,
-          // and the ctx.onEvent hook inside each tool emits the
-          // tool_call / tool_output frames that nest under it.
+          // A visible step describes an action, never the model's private notes.
           stepIdCounter += 1;
           currentStepId = `s${stepIdCounter}`;
-          const thought = (step.thought || '').trim();
-          const firstAction = step.actions?.[0];
-          const label = thought || firstAction?.tool || 'Pensando…';
-          const icon = inferIconFor(firstAction?.tool);
-          // Surface the FULL reasoning narration (not just the truncated
-          // label) so the chat shows its thinking like Claude. The frontend
-          // renders it as the step's detail line; `label` stays a short header.
-          const reasoning = thought ? thought.replace(/\s+/g, ' ').trim().slice(0, 280) : undefined;
-          emit({ type: 'step_start', id: currentStepId, label: shortLabel(label), icon, ...(reasoning ? { reasoning } : {}) });
+          const tool = step.actions?.[0]?.tool;
+          emit({ type: 'step_start', id: currentStepId, label: publicStepLabel(tool), icon: inferIconFor(tool) });
         },
         onStepDone: (step) => {
           const firstAction = step.actions?.[0];
@@ -1973,6 +2155,12 @@ router.post(
         }
       }
 
+      // A long-running turn may have lost its source before a workspace
+      // import. Recheck it before that side effect, in addition to the
+      // independent guarded UPDATE after the import.
+      if (chatId && artifacts.length && !controller.signal.aborted && statusForAgentStopReason(stoppedReason) === 'completed') {
+        await require('../services/agents/task-message-store').readTaskMessages(prisma, conversation, { requireUser: true });
+      }
       const delivery = await require('../services/agents/agent-task-workspace-delivery').finalizeWorkspaceDelivery({
         prisma, userId: req.user?.id, chatId, artifacts, finalMarkdown, stoppedReason,
         signal: controller.signal, emit,
@@ -1980,9 +2168,7 @@ router.post(
       finalMarkdown = delivery.finalMarkdown;
       stoppedReason = delivery.stoppedReason;
       await finishProgressPersistence(statusForAgentStopReason(stoppedReason));
-      if (finalMarkdown) {
-        emit({ type: 'final_text', markdown: finalMarkdown });
-      }
+      const finalEvent = finalMarkdown ? { type: 'final_text', markdown: finalMarkdown } : null;
 
       const doneEvent = {
         type: 'done',
@@ -1990,54 +2176,28 @@ router.post(
         stats: { steps: result.steps.length, artifacts: artifacts.length },
       };
       const terminalEvent = enrichAgentTaskEvent(doneEvent, createHonestProgressTracker());
-      const terminalState = reduceAgentState(streamState, terminalEvent);
-
-      // Persist the final assistant message with artifacts metadata.
+      const withText = finalEvent ? reduceAgentState(streamState, finalEvent) : streamState;
+      const terminalState = reduceAgentState(withText, terminalEvent);
       let dbMessage = null;
-      if (chatId && prisma) {
-        try {
-          const data = {
-              content: serializeAgentState(terminalState),
-              tokens: Math.ceil((finalMarkdown || serializeAgentState(terminalState)).length / 4),
-              metadata: {
-                source: 'agent-task',
-                taskId,
-                status: terminalStatus,
-                displayGoal,
-                artifacts,
-                executionProfile,
-                intentAlignmentProfile,
-                taskPlan,
-                universalTaskContract,
-                enterpriseExecutionGraph,
-                enterpriseRuntimeProfile,
-                enterpriseToolRuntimePlan,
-                enterpriseQaBoardReview,
-                agenticOperatingCore,
-                durableExecution: enterpriseRuntimeProfile.durableExecution,
-                stoppedReason,
-                workspaceDelivery: delivery.workspaceDelivery,
-                maxSteps,
-                maxRuntimeMs,
-                updatedAt: new Date().toISOString(),
-              },
-            };
-          if (assistantMessageId) {
-            dbMessage = await prisma.message.update({ where: { id: assistantMessageId }, data });
-          } else {
-            dbMessage = await prisma.message.create({
-              data: { chatId, role: 'ASSISTANT', timestamp: new Date(), ...data },
-            });
-          }
-        } catch { /* Report a safe persistence error below. */ }
+      if (chatId) {
+        const content = serializeAgentState(terminalState);
+        dbMessage = await saveTaskAnswer(prisma, conversation, messagePair, {
+          content,
+          tokens: Math.ceil((finalMarkdown || content).length / 4),
+          metadata: {
+            source: 'agent-task', taskId, status: terminalStatus, displayGoal, artifacts,
+            executionProfile, intentAlignmentProfile, taskPlan,
+            universalTaskContract, enterpriseExecutionGraph, enterpriseRuntimeProfile,
+            enterpriseToolRuntimePlan, enterpriseQaBoardReview, agenticOperatingCore,
+            durableExecution: enterpriseRuntimeProfile.durableExecution,
+            stoppedReason, workspaceDelivery: delivery.workspaceDelivery,
+            maxSteps, maxRuntimeMs, updatedAt: new Date().toISOString(),
+          },
+        });
       }
 
-      if (chatId && !dbMessage?.id) {
-        const error = new Error('No pude guardar la respuesta en esta conversación. Reintenta antes de continuar.');
-        error.code = 'E_MESSAGE_PERSISTENCE';
-        throw error;
-      }
-      // Publish completion only after the next turn can read this answer.
+      // Publish the answer and completion only once the guarded save is confirmed.
+      if (finalEvent) emit(finalEvent);
       const outboundDoneEvent = applyEvent({
         ...doneEvent,
         dbMessageId: dbMessage?.id || null,
@@ -2091,7 +2251,7 @@ router.post(
       const message = controller.signal.aborted ? 'Tarea detenida por el usuario.' : (err.message || 'agent task failed');
       await finishProgressPersistence(controller.signal.aborted ? 'cancelled' : 'error');
       task.status = terminalStatus;
-      emit({ type: 'error', message, ...(['E_HISTORY_UNAVAILABLE', 'E_MESSAGE_PERSISTENCE'].includes(err.code) ? { code: err.code } : {}) });
+      emit({ type: 'error', message, ...(['E_HISTORY_UNAVAILABLE', 'E_TASK_CONTEXT_CHANGED', 'E_MESSAGE_PERSISTENCE'].includes(err.code) ? { code: err.code } : {}) });
       taskStore.markTaskStatus(task, task.status, {
         streamState,
         stats: { durationMs: Date.now() - taskStartedAt, error: message },
@@ -2116,7 +2276,9 @@ router.post(
         error: message,
         durationMs: Date.now() - taskStartedAt,
       });
-      await persistTaskState(task.status);
+      // An uncertain final write can already be durable. Never replace it
+      // with an error or restart the model to find out.
+      if (!['E_MESSAGE_PERSISTENCE', 'E_TASK_CONTEXT_CHANGED'].includes(err?.code)) await persistTaskState(task.status);
       clearTimeout(runtimeTimer);
       safeCloseConnection();
       if (persistTimer) clearTimeout(persistTimer);
@@ -2126,25 +2288,29 @@ router.post(
 
 // ─── helpers ────────────────────────────────────────────────────────────
 
-/**
- * runAgentJobInProcess — fire-and-forget execution of an agent task in the
- * current process (no BullMQ worker). Writes events to the same taskId
- * snapshot that `streamTaskEvents` is polling, so the SSE keeps flowing.
- * On a throw it writes a terminal `error` event via failTaskTerminal so the
- * client never hangs. Used by the queue→local handoff watchdog.
- */
-function runAgentJobInProcess(payload, userId) {
-  Promise.resolve().then(async () => {
-    try {
-      const { runAgentTaskJob } = require('../services/agents/agent-task-runner');
-      await runAgentTaskJob(payload, {
-        id: `local-${payload.taskId}`,
-        updateProgress: async () => {},
-      });
-    } catch (err) {
-      failTaskTerminal(payload.taskId, userId, err || 'agent task failed');
+// Queue → local handoff is authorized only by a successful removal of
+// this exact job. Leave the receipt queued until the runner has rechecked
+// the current owner, attempt and Stop after the asynchronous removal.
+async function reclaimQueuedTask(payload, job, handoffMs) {
+  const { taskId, user } = payload;
+  const userId = user?.id;
+  const jobId = String(job.id);
+  const latest = taskStore.getTaskSnapshotForUser(taskId, userId);
+  if (!latest || latest.chatId !== (payload.chatId || null) || latest.status !== 'queued'
+      || latest.jobId !== jobId || latest.cancelRequestedAt || latest.retryPending) return;
+  try { await job.remove(); } catch { return; } // Already locked by a worker.
+  console.warn(`[agent-task] queue handoff → local for task ${taskId} (worker idle ${handoffMs}ms)`);
+  try { metrics.counter('agent_task_invocations_total', { status: 'queue_handoff_local' }); } catch (_) {}
+  try { auditLog.audit({ event: 'agent_task_queue_handoff_local', taskId, userId, jobId }); } catch (_) {}
+  try {
+    const { runAgentTaskJob } = require('../services/agents/agent-task-runner');
+    return await runAgentTaskJob(payload, { id: jobId, handoff: true, updateProgress: async () => {} });
+  } catch (err) {
+    const current = taskStore.getTaskSnapshotForUser(taskId, userId);
+    if (current?.jobId === jobId && current.chatId === latest.chatId && !current.cancelRequestedAt && !current.retryPending) {
+      failTaskTerminal(taskId, userId, err || 'agent task failed');
     }
-  });
+  }
 }
 
 function shouldRunAttachmentTaskLocally({ fileIds = [], goal = '', documentPolicy = null, env = process.env } = {}) {
@@ -2193,17 +2359,35 @@ function resolveAgentTaskBudget({ maxStepsRaw, maxRuntimeMsRaw, documentPolicy =
 // (each queued task holds an LLM loop + tools for minutes). Above the cap
 // the request is rejected with 429 + the active task list so the client
 // can offer "espera o cancela una tarea". Env SIRAGPT_MAX_INFLIGHT_TASKS
-// (default 3, ≤0 disables). Best-effort: a store hiccup never blocks.
+// (default 3, ≤0 disables). Admission, unlike an advisory read, must be
+// confirmed on the shared task volume before dispatch.
 /** True when the request names a model (the composer's pick), not the default. */
 function isUserPickedModel(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function checkUserInflightCap(req, res) {
+function checkUserInflightCap(req, res, attempt) {
   const cap = Number.parseInt(process.env.SIRAGPT_MAX_INFLIGHT_TASKS || '3', 10);
   if (!Number.isFinite(cap) || cap <= 0) return true;
   try {
-    const active = taskStore.getRunningTasksForUser(req.user?.id, { limit: cap + 1 });
+    let active;
+    if (attempt) {
+      const admission = taskCapacity.reserve(taskStore, req.user?.id, cap, attempt);
+      if (admission.outcome === 'reserved') {
+        req.taskCapacity = admission;
+        return true;
+      }
+      if (admission.outcome !== 'full') {
+        if (req.launchIdentity) return replayLaunch(req, res, admission);
+        const retryError = admission.outcome === 'changed' ? 'retry_attempt_changed' : 'retry_in_progress';
+        res.status(409).json({ ok: false, taskId: admission.taskId,
+          error: attempt.jobId ? retryError : 'workflow_in_progress' });
+        return false;
+      }
+      active = admission.active;
+    } else {
+      active = taskStore.getRunningTasksForUser(req.user?.id, { limit: cap + 1 });
+    }
     if (Array.isArray(active) && active.length >= cap) {
       metrics.counter('agent_task_inflight_cap_hits_total');
       res.status(429).json({
@@ -2219,15 +2403,105 @@ function checkUserInflightCap(req, res) {
       return false;
     }
   } catch (capErr) {
+    if (attempt) {
+      if (!res.headersSent) res.status(503).json({ ok: false, error: 'task_capacity_unavailable' });
+      return false;
+    }
     console.warn('[agent-task] inflight cap check failed (allowing):', capErr?.message || capErr);
   }
   return true;
 }
 
+function activateCapacity(req, res) {
+  if (!req.taskCapacity) return true;
+  try {
+    if (req.taskCapacity.activate()) return true;
+  } catch { /* ambiguous admission cannot start a worker */ }
+  res.status(503).json({ ok: false, error: 'task_capacity_unavailable' });
+  return false;
+}
+
+function releaseCapacity(req) {
+  try { req.taskCapacity?.release(); } catch { /* bounded by reservation expiry */ }
+}
+
+function launchPending(receipt) {
+  return receipt && Date.now() - receipt.createdAt < 30000;
+}
+
+function findLaunchTask(taskId, userId, chatId) {
+  const task = getTaskForUser(taskId, userId) || taskStore.getTaskSnapshotForUser(taskId, userId);
+  if (!task || task.taskId !== taskId || String(task.userId) !== String(userId)) return null;
+  if (chatId !== undefined && (task.chatId || null) !== chatId) return null;
+  return task;
+}
+
+function replayLaunch(req, res, receipt) {
+  if (receipt.outcome === 'conflict') {
+    res.status(409).json({ error: 'task_request_changed', message: 'La clave corresponde a otra instrucción.' });
+    return false;
+  }
+  const { taskId } = receipt;
+  const userId = req.user.id;
+  const chatId = req.body.chatId || null;
+  if (!findLaunchTask(taskId, userId, chatId) && !launchPending(receipt)) {
+    res.status(410).json({ error: 'task_snapshot_unavailable', message: 'La tarea fue registrada pero su estado ya no está disponible.' });
+    return false;
+  }
+  res.set('X-Task-Replayed', '1');
+  streamTaskEvents(req, res, taskId, userId, { ...receipt, chatId });
+  return false;
+}
+
+// Validate and fingerprint the caller's input before adding inferred
+// attachments or rewriting a professional document request.
+function prepareLaunch(req, res, kind) {
+  const id = taskLaunch.requestIdentity({
+    userId: req.user?.id, body: req.body, header: req.get?.('Idempotency-Key'), kind,
+  });
+  if (!id) {
+    res.status(400).json({ error: 'invalid_task_key' });
+    return false;
+  }
+  if (id.disabled) return true;
+  req.launchIdentity = id;
+  try {
+    const prior = taskLaunch.lookup(taskStore.getTaskStoreDir(), id);
+    return !prior || replayLaunch(req, res, prior);
+  } catch {
+    if (!res.headersSent) res.status(503).json({ error: 'task_lookup_unavailable' });
+    return false;
+  }
+}
+
+function admitLaunch(req, res) {
+  const id = req.launchIdentity;
+  if (!id) return checkUserInflightCap(req, res, {});
+  try {
+    const dir = taskStore.getTaskStoreDir();
+    // The document resolver may have awaited storage between prepare and
+    // admission. Replay before counting the same task against capacity.
+    const prior = taskLaunch.lookup(dir, id);
+    if (prior) return replayLaunch(req, res, prior);
+    if (!checkUserInflightCap(req, res, id)) return false;
+    const receipt = taskLaunch.claim(dir, id, req.taskCapacity?.taskId);
+    if (receipt.outcome !== 'claimed') {
+      releaseCapacity(req);
+      return replayLaunch(req, res, receipt);
+    }
+    req.launchTaskId = receipt.taskId;
+    return true;
+  } catch {
+    releaseCapacity(req);
+    if (!res.headersSent) res.status(503).json({ error: 'task_launch_unavailable' });
+    return false;
+  }
+}
+
 async function handleQueuedTaskRequest(req, res) {
   const createdAt = new Date().toISOString();
   const rawGoal = String(req.body.goal || '');
-  if (!checkUserInflightCap(req, res)) return undefined;
+  if (!admitLaunch(req, res)) return undefined;
   try {
     requireRedisUrl();
   } catch (err) {
@@ -2287,7 +2561,7 @@ async function handleQueuedTaskRequest(req, res) {
     });
   }
   const clientFileMetadata = normalizeClientMetadata(req.body.fileMetadata, fileIds);
-  const taskId = crypto.randomUUID();
+  const taskId = req.launchTaskId || req.taskCapacity?.taskId || crypto.randomUUID();
   const traceId = crypto.randomUUID();
   const chatId = typeof req.body.chatId === 'string' ? req.body.chatId : null;
   const model = typeof req.body.model === 'string' && req.body.model.length > 0 ? req.body.model : 'gpt-4o';
@@ -2330,6 +2604,7 @@ async function handleQueuedTaskRequest(req, res) {
     goal: agentGoal,
     displayGoal,
     systemContract,
+    disableMemory: req.body.disableMemory === true,
     files: fileIds,
     fileMetadata: clientFileMetadata,
     preferRecentArtifact: Boolean(req.body.preferRecentArtifact),
@@ -2349,31 +2624,29 @@ async function handleQueuedTaskRequest(req, res) {
     skills: require('../services/chat-skills').normalizeSelectedSkillNames(req.body.skills),
   };
 
+  if (!activateCapacity(req, res)) return;
   let job;
   try {
-    job = await enqueueAgentTask(payload);
+    job = await enqueueAgentTask(payload, { requireConfirmation: true });
+    if (!job?.id) throw new Error('task_outcome_unknown');
   } catch (err) {
-    // Redis enqueue can fail at runtime even when REDIS_URL is
-    // configured: Upstash daily request limits, connection drops,
-    // BullMQ "MaxRetriesPerRequest" errors, etc. We must not surface
-    // this as a hard failure to the user — fall back to the in-process
-    // local task runner (same path used when Redis is not configured
-    // at all) so chat keeps working in degraded mode.
+    // The queue may have accepted the job even for a legacy request with
+    // no launch key. Follow only this task. Local fallback is safe before
+    // dispatch (above), not after an unconfirmed receipt.
     const message = err && err.message ? String(err.message) : String(err);
     const isRedisFailure = /redis|connection|ECONN|max requests limit|enqueue|bullmq|maxretriesperrequest/i.test(message);
     if (isRedisFailure) {
       const { markRedisFailure } = require('../services/agents/redis-resilience');
       markRedisFailure(err);
     }
-    // Never surface a bare 5xx for an enqueue failure: a degraded in-process
-    // local run is always better UX than "El servidor tuvo un problema". This
-    // also covers non-redis enqueue errors that previously bubbled to Express.
-    console.warn('[agent-task] enqueue failed, falling back to local runtime:', message);
-    return handleLocalTaskRequest(req, res, {
-      createdAt,
-      fallbackReason: isRedisFailure ? 'redis_unavailable' : 'enqueue_failed',
-      fallbackDetail: message,
+    return streamTaskEvents(req, res, taskId, req.user.id, {
+      createdAt: Date.now(), chatId,
     });
+  }
+  // A fast worker can finish before the producer receives the queue ack.
+  // Never reinitialize such a snapshot or arm a local handoff for it.
+  if (findLaunchTask(taskId, req.user?.id, chatId)) {
+    return streamTaskEvents(req, res, taskId, req.user?.id);
   }
   let streamState = initialAgentState();
   const snapshot = {
@@ -2381,6 +2654,7 @@ async function handleQueuedTaskRequest(req, res) {
     createdAt,
     userId: req.user?.id,
     userClearance: payload.user?.clearance || resolveUserSkillClearance(req.user),
+    disableMemory: payload.disableMemory,
     chatId,
     displayGoal,
     agentGoal,
@@ -2402,8 +2676,6 @@ async function handleQueuedTaskRequest(req, res) {
     events: [],
     artifacts: [],
   };
-  taskStore.writeTaskSnapshot(snapshot);
-
   const queueProgress = createHonestProgressTracker({
     startedAt: Date.now(),
     maxSteps,
@@ -2418,30 +2690,33 @@ async function handleQueuedTaskRequest(req, res) {
     position: null,
     estimatedWaitMs: null,
   }, queueProgress);
-  streamState = reduceAgentState(streamState, queueEvent);
-  let written = taskStore.appendTaskEvent(snapshot, queueEvent, streamState, { eventLimit: TASK_EVENT_LIMIT }) || snapshot;
-  await agentTaskPersistence.appendAgentTaskEvent(written, written.events?.[written.events.length - 1] || queueEvent);
-
-  const policyEvent = { type: 'document_policy', policy: documentPolicy };
-  streamState = reduceAgentState(streamState, policyEvent);
-  written = taskStore.appendTaskEvent({ ...written, streamState }, policyEvent, streamState, { eventLimit: TASK_EVENT_LIMIT }) || written;
-  await agentTaskPersistence.appendAgentTaskEvent(written, written.events?.[written.events.length - 1] || policyEvent);
-
-  for (const openclawEvent of openclawCapabilityKernel.buildOpenClawRuntimeEvents(openclawRuntimeProfile)) {
-    streamState = reduceAgentState(streamState, openclawEvent);
-    written = taskStore.appendTaskEvent({ ...written, streamState }, openclawEvent, streamState, { eventLimit: TASK_EVENT_LIMIT }) || written;
-    await agentTaskPersistence.appendAgentTaskEvent(written, written.events?.[written.events.length - 1] || openclawEvent);
-  }
-
-  await agentTaskPersistence.upsertAgentTask({
-    ...written,
-    status: 'queued',
-    jobId: String(job.id),
-    queueName: getQueueName(),
-    traceId,
-    documentPolicy,
-    state: streamState,
+  const initialEvents = [
+    queueEvent,
+    { type: 'document_policy', policy: documentPolicy },
+    ...openclawCapabilityKernel.buildOpenClawRuntimeEvents(openclawRuntimeProfile),
+  ].map(event => {
+    streamState = reduceAgentState(streamState, event);
+    return { event, streamState };
   });
+  let written;
+  try {
+    written = taskStore.createQueuedSnapshot(snapshot, initialEvents, { eventLimit: TASK_EVENT_LIMIT });
+  } catch { /* receipt exists, but the store could not publish it */ }
+  if (!written) {
+    return streamTaskEvents(req, res, taskId, req.user.id, { createdAt: Date.now(), chatId });
+  }
+  const stillQueued = () => {
+    const current = taskStore.getTaskSnapshotForUser(taskId, req.user.id);
+    return current?.status === 'queued' && current.jobId === written.jobId;
+  };
+  try {
+    for (const event of written.events) {
+      if (!stillQueued()) break;
+      await agentTaskPersistence.appendAgentTaskEvent(written, event);
+    }
+    if (stillQueued()) await agentTaskPersistence.upsertAgentTask({ ...written, state: streamState });
+  } catch { /* the confirmed task survives a mirror failure */ }
+  if (!stillQueued()) return streamTaskEvents(req, res, taskId, req.user.id, { createdAt: Date.now(), chatId });
 
   auditLog.audit({
     event: 'agent_task_queued',
@@ -2470,30 +2745,7 @@ async function handleQueuedTaskRequest(req, res) {
     const handoffMs = Math.max(3000, Number.parseInt(process.env.AGENT_TASK_QUEUE_HANDOFF_MS || '12000', 10));
     const handoffTimer = setTimeout(async () => {
       try {
-        const latest = taskStore.getTaskSnapshotForUser(taskId, req.user?.id);
-        // Only reclaim while the worker still hasn't touched the job.
-        if (!latest || latest.status !== 'queued') return;
-        // Race-safe reclaim: job.remove() throws if the worker already
-        // locked/started it — in which case we leave the queue stream alone.
-        let reclaimed = false;
-        try { await job.remove(); reclaimed = true; } catch { reclaimed = false; }
-        if (!reclaimed) return;
-        console.warn(`[agent-task] queue handoff → local for task ${taskId} (worker idle ${handoffMs}ms)`);
-        try { metrics.counter('agent_task_invocations_total', { status: 'queue_handoff_local' }); } catch (_) {}
-        try {
-          auditLog.audit({
-            event: 'agent_task_queue_handoff_local',
-            taskId,
-            userId: req.user?.id || null,
-            jobId: String(job.id),
-          });
-        } catch (_) {}
-        // Flip status so the SSE poller stops reporting "queued"; the
-        // in-process runner then drives it to completion/error.
-        try {
-          taskStore.markTaskStatus({ ...latest, userId: req.user?.id }, 'running', { streamState: latest.streamState });
-        } catch (_) { /* best-effort */ }
-        runAgentJobInProcess(payload, req.user?.id);
+        await reclaimQueuedTask(payload, job, handoffMs);
       } catch (watchErr) {
         console.warn('[agent-task] queue handoff watchdog error:', watchErr?.message || watchErr);
       }
@@ -2530,14 +2782,14 @@ async function handleLocalTaskRequest(req, res, {
     });
   }
   const clientFileMetadata = normalizeClientMetadata(req.body.fileMetadata, fileIds);
-  const taskId = crypto.randomUUID();
+  const taskId = req.launchTaskId || req.taskCapacity?.taskId || crypto.randomUUID();
   const traceId = crypto.randomUUID();
   const chatId = typeof req.body.chatId === 'string' ? req.body.chatId : null;
   const model = typeof req.body.model === 'string' && req.body.model.length > 0 ? req.body.model : 'gpt-4o';
   const documentPolicy = buildDocumentDeliveryPolicy({
     goal: agentGoal,
     displayGoal,
-    files: fileIds,
+    files: req.wordReview ? [req.wordReview.sourceId] : fileIds,
   });
   const { maxSteps, maxRuntimeMs } = resolveAgentTaskBudget({
     maxStepsRaw: req.body.maxSteps,
@@ -2557,6 +2809,7 @@ async function handleLocalTaskRequest(req, res, {
     createdAt,
     userId: req.user?.id,
     userClearance: resolveUserSkillClearance(req.user),
+    disableMemory: req.body.disableMemory === true,
     chatId,
     displayGoal,
     agentGoal,
@@ -2569,6 +2822,7 @@ async function handleLocalTaskRequest(req, res, {
     maxSteps,
     maxRuntimeMs,
     status: 'running',
+    ...(req.wordReview && { wordReview: req.wordReview }),
     jobId: `local-${taskId}`,
     queueName: 'local-agent-task',
     traceId,
@@ -2578,6 +2832,7 @@ async function handleLocalTaskRequest(req, res, {
     events: [],
     artifacts: [],
   };
+  if (!activateCapacity(req, res)) return;
   taskStore.writeTaskSnapshot(snapshot);
 
   const localProgress = createHonestProgressTracker({
@@ -2639,9 +2894,11 @@ async function handleLocalTaskRequest(req, res, {
       email: req.user?.email,
       clearance: snapshot.userClearance || resolveUserSkillClearance(req.user),
     },
+    ...(req.wordReview && { wordReview: req.wordReview }),
     goal: agentGoal,
     displayGoal,
     systemContract,
+    disableMemory: req.body.disableMemory === true,
     files: fileIds,
     fileMetadata: clientFileMetadata,
     preferRecentArtifact: Boolean(req.body.preferRecentArtifact),
@@ -2747,11 +3004,8 @@ function notifyAgentTaskFailure(task, errorMessage) {
   } catch { /* never throw from alerting */ }
 }
 
-function streamTaskEvents(req, res, taskId, userId) {
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
+function streamTaskEvents(req, res, taskId, userId, launch) {
+  setSseHeaders(res);
   if (typeof res.flushHeaders === 'function') res.flushHeaders();
 
   // ── SSE hardening (mirrors inline path) ────────────────────────────
@@ -2777,7 +3031,7 @@ function streamTaskEvents(req, res, taskId, userId) {
       if (t === 'done' || t === 'error' || t === 'run.succeeded' || t === 'run.failed') {
         terminalEmitted = true;
       }
-      return res.write(formatSseEventFrame(obj, safeJsonStringify)) !== false;
+      return res.write(formatSseEventFrame(publicTaskEvent(obj), safeJsonStringify)) !== false;
     } catch {
       safeCloseQueuedConnection();
       return false;
@@ -2826,9 +3080,12 @@ function streamTaskEvents(req, res, taskId, userId) {
 
   const flush = () => {
     if (!clientConnected) return;
-    const snapshot = getTaskForUser(taskId, userId) || taskStore.getTaskSnapshotForUser(taskId, userId);
+    const snapshot = findLaunchTask(taskId, userId, launch?.chatId);
     if (!snapshot) {
-      send({ type: 'error', message: 'Tarea no encontrada.' });
+      if (launchPending(launch)) return;
+      send(launch
+        ? { type: 'error', code: 'queue_outcome_unknown', retryable: false }
+        : { type: 'error', message: 'Tarea no encontrada.' });
       safeCloseQueuedConnection();
       return;
     }
@@ -2875,7 +3132,7 @@ function streamTaskEvents(req, res, taskId, userId) {
   const writeHeartbeat = () => {
     if (!clientConnected || res.writableEnded || res.destroyed) return;
     try {
-      const live = getTaskForUser(taskId, userId) || taskStore.getTaskSnapshotForUser(taskId, userId);
+      const live = findLaunchTask(taskId, userId, launch?.chatId);
       res.write(': keep-alive\n\n');
       res.write(`data: ${safeJsonStringify(buildHeartbeatProgressEvent(live?.streamState || live, Date.now()))}\n\n`);
     } catch { safeCloseQueuedConnection(); }
@@ -3164,10 +3421,31 @@ function buildAgentSystemPrompt(
   return parts.join('\n\n');
 }
 
-function createTaskRecord({
+function createTaskRecord({ workerStart = null, ...args }) {
+  pruneOldTasks();
+  const { taskId, userId } = args;
+  if (workerStart) {
+    const result = taskStore.startWorkerTask(args, workerStart,
+      snapshot => buildTaskRecord(args, snapshot), { eventLimit: TASK_EVENT_LIMIT });
+    if (result.skip) return result;
+    ACTIVE_AGENT_TASKS.set(taskId, result.record);
+    return result.record;
+  }
+  const record = buildTaskRecord(args, taskStore.getTaskSnapshotForUser(taskId, userId));
+  ACTIVE_AGENT_TASKS.set(taskId, record);
+  try {
+    taskStore.writeTaskSnapshot(record);
+  } catch (err) {
+    console.warn('[agent-task] durable task write failed:', err.message);
+  }
+  return record;
+}
+
+function buildTaskRecord({
   taskId,
   userId,
   userClearance = 'authenticated',
+  disableMemory = false,
   chatId,
   displayGoal,
   model,
@@ -3193,19 +3471,21 @@ function createTaskRecord({
   status = 'running',
   modelPinned = false,
   createdAt = null,
-}) {
-  pruneOldTasks();
+  fileIds = [],
+  userMessageId = null,
+  assistantMessageId = null,
+}, existingSnapshot) {
   const now = new Date().toISOString();
-  const existingSnapshot = taskStore.getTaskSnapshotForUser(taskId, userId);
   // Preserve the acceptance boundary across queued execution and retries.
   // A worker may have written progress before the producer's snapshot lands.
   const acceptedAt = [existingSnapshot?.createdAt, createdAt]
     .filter(value => value && Number.isFinite(Date.parse(value)))
     .sort((a, b) => Date.parse(a) - Date.parse(b))[0] || now;
-  const record = {
+  return {
     taskId,
     userId: String(userId || ''),
     userClearance: existingSnapshot?.userClearance || userClearance,
+    disableMemory: existingSnapshot?.disableMemory === true || disableMemory === true,
     chatId,
     displayGoal,
     model,
@@ -3221,7 +3501,7 @@ function createTaskRecord({
     documentPolicy,
     agentGoal: existingSnapshot?.agentGoal || displayGoal,
     systemContract: existingSnapshot?.systemContract || '',
-    fileIds: existingSnapshot?.fileIds || [],
+    fileIds: existingSnapshot?.fileIds || fileIds,
     createdAt: acceptedAt,
     updatedAt: now,
     lastEventAt: now,
@@ -3246,15 +3526,9 @@ function createTaskRecord({
     events: existingSnapshot?.events || [],
     checkpoints: existingSnapshot?.checkpoints || [],
     lastEventSeq: existingSnapshot?.lastEventSeq || 0,
-    assistantMessageId: existingSnapshot?.assistantMessageId || null,
+    userMessageId: existingSnapshot?.userMessageId || userMessageId,
+    assistantMessageId: existingSnapshot?.assistantMessageId || assistantMessageId,
   };
-  ACTIVE_AGENT_TASKS.set(taskId, record);
-  try {
-    taskStore.writeTaskSnapshot(record);
-  } catch (err) {
-    console.warn('[agent-task] durable task write failed:', err.message);
-  }
-  return record;
 }
 
 function getTaskForUser(taskId, userId) {
@@ -3467,6 +3741,7 @@ function reduceAgentStateBody(state, evt) {
           id: evt.id || `checkpoint-${(state.checkpoints || []).length + 1}`,
           label: evt.label || evt.message || 'Checkpoint',
           status: evt.status || 'saved',
+          ...(evt.status === 'resumed' && evt.resumedWebSearch === true ? { resumedWebSearch: true } : {}),
           ts: evt.ts || new Date().toISOString(),
         }].slice(-20),
       };
@@ -3523,7 +3798,8 @@ function reduceAgentStateBody(state, evt) {
     }
     case 'tool_call': {
       const stepId = evt.stepId || `tool-${state.steps.length + 1}`;
-      const steps = state.steps.some(step => step.id === stepId)
+      const belongs = step => step.id === stepId || step.activeStepId === stepId;
+      const steps = state.steps.some(belongs)
         ? state.steps
         : [...state.steps, {
           id: stepId,
@@ -3535,15 +3811,17 @@ function reduceAgentStateBody(state, evt) {
       return {
         ...state,
         steps: steps.map(step =>
-          step.id === stepId
-            ? { ...step, toolCalls: [...step.toolCalls, { tool: evt.tool }] }
+          belongs(step)
+            ? { ...step, toolCalls: [...step.toolCalls, { tool: evt.tool, ...(step.activeStepId ? { stepId } : {}) }] }
             : step
         ),
       };
     }
     case 'tool_output': {
+      if (evt.partial) return state;
       const stepId = evt.stepId || `tool-${state.steps.length + 1}`;
-      const steps = state.steps.some(step => step.id === stepId)
+      const belongs = step => step.id === stepId || step.activeStepId === stepId;
+      const steps = state.steps.some(belongs)
         ? state.steps
         : [...state.steps, {
           id: stepId,
@@ -3555,18 +3833,19 @@ function reduceAgentStateBody(state, evt) {
       return {
         ...state,
         steps: steps.map(step => {
-          if (step.id !== stepId) return step;
+          if (!belongs(step)) return step;
           const toolCalls = [...step.toolCalls];
+          const output = publicToolOutput(evt.tool, evt);
           let attached = false;
           for (let i = toolCalls.length - 1; i >= 0; i--) {
-            if (toolCalls[i].tool === evt.tool && !toolCalls[i].output) {
-              toolCalls[i] = { ...toolCalls[i], output: { ok: evt.ok } };
+            if (toolCalls[i].tool === evt.tool && !toolCalls[i].output && (toolCalls[i].stepId || step.id) === stepId) {
+              toolCalls[i] = { ...toolCalls[i], output };
               attached = true;
               break;
             }
           }
           if (!attached) {
-            toolCalls.push({ tool: evt.tool, output: { ok: evt.ok } });
+            toolCalls.push({ tool: evt.tool, output, ...(step.activeStepId ? { stepId } : {}) });
           }
           return { ...step, toolCalls };
         }),
@@ -3578,7 +3857,7 @@ function reduceAgentStateBody(state, evt) {
       return {
         ...state,
         steps: state.steps.map((step) =>
-          step.id === updateId
+          (step.activeStepId || step.id) === updateId && step.status === 'running'
             ? {
               ...step,
               label: evt.label || step.label,
@@ -3594,7 +3873,8 @@ function reduceAgentStateBody(state, evt) {
       return {
         ...state,
         steps: state.steps.map(step =>
-          step.id === evt.id ? { ...step, status: evt.ok === false ? 'error' : 'done' } : step
+          (step.activeStepId || step.id) === (evt.id || evt.stepId) && step.status === 'running'
+            ? { ...step, status: evt.ok === false ? 'error' : 'done' } : step
         ),
       };
     case 'file_artifact': {
@@ -3651,71 +3931,17 @@ function reduceAgentStateBody(state, evt) {
 }
 
 function serializeAgentState(state) {
-  const publicState = toSerializableAgentState(state);
+  const publicState = publicTaskState(state);
   const fenced = '```agent-task-state\n' + JSON.stringify(publicState) + '\n```';
   return publicState.finalText ? `${fenced}\n\n${publicState.finalText}` : fenced;
 }
 
+// Internal compatibility for diagnostics that inspect the runtime summary.
+// Public messages and task routes always use the presentation projection.
 function toSerializableAgentState(state = {}) {
-  return {
-    steps: (state.steps || []).map((step) => ({
-      id: step.id,
-      label: step.label,
-      icon: step.icon,
-      ...(step.reasoning ? { reasoning: step.reasoning } : {}),
-      status: step.status,
-      toolCalls: (step.toolCalls || []).map((call) => ({
-        tool: call.tool,
-        output: call.output ? { ok: call.output.ok } : undefined,
-      })),
-    })),
-    artifacts: state.artifacts || [],
-    finalText: state.finalText || '',
-    done: Boolean(state.done),
-    error: state.error || undefined,
-    ...(state.errorCode ? { errorCode: state.errorCode } : {}),
-    stoppedReason: state.stoppedReason || undefined,
-    checkpoints: (state.checkpoints || []).map((checkpoint) => ({
-      id: checkpoint.id,
-      label: checkpoint.label,
-      status: checkpoint.status,
-      ts: checkpoint.ts,
-    })),
-    qualityGates: (state.qualityGates || []).map((gate) => ({
-      id: gate.id,
-      label: gate.label,
-      passed: gate.passed,
-      score: gate.score,
-      summary: gate.summary,
-      ts: gate.ts,
-    })),
-    repairs: state.repairs || [],
-    approvals: (state.approvals || []).map((approval) => ({
-      id: approval.id,
-      status: approval.status,
-      tool: approval.tool,
-      action: approval.action,
-      reason: approval.reason,
-      decision: approval.decision,
-      ts: approval.ts,
-    })),
-    queue: state.queue || undefined,
-    progress: state.progress || undefined,
-    documentPolicy: state.documentPolicy || undefined,
-    documentAnalysisIds: state.documentAnalysisIds || undefined,
-    evidenceRefs: state.evidenceRefs || undefined,
-    meta: state.meta
-      ? {
-        taskId: state.meta.taskId,
-        goal: state.meta.goal,
-        model: state.meta.model,
-        runtimeModel: state.meta.runtimeModel,
-        runtimeProvider: state.meta.runtimeProvider,
-        tools: state.meta.tools,
-        openclawRuntime: state.meta.openclawRuntime || undefined,
-      }
-      : undefined,
-  };
+  const summary = publicTaskState(state);
+  if (state.meta?.openclawRuntime) summary.meta.openclawRuntime = state.meta.openclawRuntime;
+  return summary;
 }
 
 router.INTERNAL = {
@@ -3729,6 +3955,7 @@ router.INTERNAL = {
   failTaskTerminal,
   formatTaskPayload,
   getTaskForUser,
+  reclaimQueuedTask,
   inferIconFor,
   initialAgentState,
   looksLikeAttachmentRecoveryNeeded,
@@ -3744,6 +3971,7 @@ router.INTERNAL = {
   beginSseResume,
   formatSseEventFrame,
   safeJsonStringify,
+  taskProgressMetadata,
   resolveQueuedStreamTimeoutMs,
   shouldResumeGeneratedArtifactForDocumentFollowup,
   shouldRunAttachmentTaskLocally,

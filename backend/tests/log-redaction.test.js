@@ -171,3 +171,29 @@ test('redactPayloadDeep produces stable JSON for safe logging', () => {
   assert.ok(!serialised.includes('leak'), 'x-api-key value must not leak');
   assert.match(serialised, /\[REDACTED\]/);
 });
+
+test('normalizes credential fields including flattened telemetry paths without swallowing counters', () => {
+  for (const key of [
+    'Aadhaar', 'passport_number', 'NINO', 'bot_token', 'PKCE.Verifier', 'codeVerifier',
+    'jwt-secret', 'cookie.secret', 'smtpPass', 'vault_token', 'request.headers.X-Api-Key',
+    'session.refreshToken', 'db.database_url', 'Set.Cookie', 'request.headers.authorization',
+  ]) {
+    assert.equal(isSensitiveKey(key), true, key);
+    assert.equal(redactPayloadDeep({ [key]: 'fixture-only' })[key], REDACTION_CENSOR, key);
+  }
+  for (const key of ['tokenBudget', 'tokenCount', 'max_tokens', 'prompt', 'emptyCookies', 'authorizationLatencyMs', 'status.code']) {
+    assert.equal(isSensitiveKey(key), false, key);
+  }
+});
+
+test('does not invoke getters of censored fields or return callable serializers', () => {
+  let reads = 0;
+  const record = { get password() { reads++; return 'fixture-only'; }, safe: 7, toJSON: () => 'fixture-only' };
+  const err = new Error('local');
+  Object.defineProperty(err, 'access_token', { get() { reads++; return 'fixture-only'; } });
+  const value = redactPayloadDeep({ record, err });
+  assert.equal(reads, 0);
+  assert.equal(value.record.safe, 7);
+  assert.equal(value.err.access_token, REDACTION_CENSOR);
+  assert.doesNotMatch(JSON.stringify(value), /fixture-only/);
+});

@@ -34,6 +34,10 @@ const documentIntelligence = require('../src/services/document-intelligence');
 const documentIntentAnalyzer = require('../src/services/document-intent-analyzer');
 const fileProcessor = require('../src/services/fileProcessor');
 
+// Test the lifetime of the async work, independent of Writer startup time.
+// The in-flight case below controls exactly when this promise can settle.
+const fixturePreview = async () => ({ engine: 'fixture' });
+
 async function runWithSafeTeardown(bodyFn, teardownFn) {
   let primaryErr = null;
   try {
@@ -57,7 +61,7 @@ async function runWithSafeTeardown(bodyFn, teardownFn) {
 }
 
 test('wordHttpApp.close() drains post-upload enrichment before restoring mocks and removing temp dir', async () => {
-  const h = await wordHttpApp();
+  const h = await wordHttpApp({ renderUploadPreview: fixturePreview });
   let closed = false;
   const origAnalyze = documentIntelligence.analyzeFile;
 
@@ -115,7 +119,7 @@ test('wordHttpApp.close() drains post-upload enrichment before restoring mocks a
 });
 
 test('wordHttpApp.close() distinguishes settled vs error-free when post-upload enrichment throws', async () => {
-  const h = await wordHttpApp();
+  const h = await wordHttpApp({ renderUploadPreview: fixturePreview });
   let closed = false;
   const origAnalyze = documentIntelligence.analyzeFile;
 
@@ -150,7 +154,7 @@ test('wordHttpApp.close() distinguishes settled vs error-free when post-upload e
 });
 
 test('wordHttpApp.close() on drain timeout preserves stubs and root while active, then allows explicit post-idle finalization', async () => {
-  const h = await wordHttpApp();
+  const h = await wordHttpApp({ renderUploadPreview: fixturePreview });
   let finalized = false;
   const origAnalyze = documentIntelligence.analyzeFile;
   const mockedUpsertRef = prisma.documentAnalysis.upsert;
@@ -248,7 +252,17 @@ test('wordHttpApp.close() on drain timeout preserves stubs and root while active
 test('wordHttpApp.close() waits for in-flight upload handler and post-response cross-document analysis before declaring idle', async () => {
   // Part A: in-flight upload severed by close() cannot slip a late enrichment past close().
   {
-    const h = await wordHttpApp();
+    // Hold the optional preview explicitly. A real Writer cold start can
+    // itself exceed the drain deadline and cannot prove the ordering.
+    let releasePreview, enterPreview, previews = 0;
+    const previewGate = new Promise(resolve => { releasePreview = resolve; });
+    const previewStarted = new Promise(resolve => { enterPreview = resolve; });
+    const h = await wordHttpApp({ renderUploadPreview: async file => {
+      previews++;
+      enterPreview(file.path);
+      await previewGate;
+      return { engine: 'fixture' };
+    } });
     let closed = false;
     const origProcessFile = fileProcessor.processFile;
     const origAnalyze = documentIntelligence.analyzeFile;
@@ -294,10 +308,17 @@ test('wordHttpApp.close() waits for in-flight upload handler and post-response c
         assert.equal(closeCompleted, false, 'close() must NOT declare idle while upload handler is still mid-extract');
         releaseExtract();
 
+        const previewPath = await Promise.race([previewStarted, closePromise.then(() => null)]);
+        assert.ok(previewPath && fs.existsSync(previewPath), 'preview must see the uploaded source before cleanup');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(closeCompleted, false, 'close() must wait for the late upload preview');
+        releasePreview();
+
         const closeRes = await closePromise;
         closed = true;
         await uploadPromise;
         assert.equal(closeRes.drain.drained, true);
+        assert.equal(previews, 1, 'the upload schedules its preview exactly once');
         assert.equal(processFileCalls, 1, 'bound fileProcessor.processFile must extract cleanly once without triggering reprocessIfNeeded');
         assert.equal(lastExtractResult?.success, true, 'bound extraction must succeed (no EXTRACTION_FAILED)');
         assert.match(String(lastExtractResult?.extractedText || ''), /Carrera de subida en curso/);
@@ -310,6 +331,7 @@ test('wordHttpApp.close() waits for in-flight upload handler and post-response c
         // until close/drain confirms idle so the resumed handler never runs against
         // prematurely restored hooks or deleted resources.
         releaseExtract();
+        releasePreview();
         if (!closed) {
           if (closePromise) {
             await closePromise;
@@ -328,7 +350,11 @@ test('wordHttpApp.close() waits for in-flight upload handler and post-response c
   // Part B: 2-file batch upload triggers post-response scheduleCrossDocumentAnalysis (setImmediate);
   // close() must wait for it before restoring mocks and removing temp dir.
   {
-    const h = await wordHttpApp();
+    const previews = [];
+    const h = await wordHttpApp({ renderUploadPreview: async file => {
+      previews.push(file.originalName);
+      return { engine: 'fixture' };
+    } });
     let closed = false;
     const origAnalyzeBatch = documentIntentAnalyzer.analyzeBatch;
 
@@ -365,6 +391,7 @@ test('wordHttpApp.close() waits for in-flight upload handler and post-response c
         assert.equal(batchStarted, true, '2-file batch upload must schedule cross-document analysis');
         assert.equal(batchFinishedBeforeClose, true, 'close() must wait for post-response cross-document analysis');
         assert.equal(rootPresentAtBatchEnd, true, 'temp root must remain intact until cross-document analysis ends');
+        assert.deepEqual(previews.sort(), ['Lote1.docx', 'Lote2.docx']);
         assert.equal(fs.existsSync(h.root), false);
       },
       async () => {
@@ -425,7 +452,7 @@ test('scheduleOpenAiFilesUpload registers real background work before idle on bo
   try {
     // 1) Sync upload caller (`processFilesInParallel`)
     {
-      const h = await wordHttpApp();
+      const h = await wordHttpApp({ renderUploadPreview: fixturePreview });
       let finalized = false;
       let releaseSyncGate;
       currentGate = new Promise((r) => { releaseSyncGate = r; });
@@ -502,7 +529,7 @@ test('scheduleOpenAiFilesUpload registers real background work before idle on bo
 
     // 2) Async upload caller (`processFileAfterFastUpload` via `asyncProcessing=true`)
     {
-      const h = await wordHttpApp();
+      const h = await wordHttpApp({ renderUploadPreview: fixturePreview });
       let closed = false;
       let releaseAsyncGate;
       currentGate = new Promise((r) => { releaseAsyncGate = r; });

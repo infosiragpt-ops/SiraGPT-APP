@@ -26,6 +26,25 @@ const OFFICE_WORKFLOW = `OFFICE FILES (docx/xlsx/pptx) — MANDATORY WORKFLOW
 4. Verify: call verify_visual with before=<source>, after=<output>, checklist=<your checklist> and \`expect\`
    (contains/not_contains with page, only_pages, cells for Excel). It renders ALL pages, diffs pixels and
    shows the before/after image to a vision model when one is available.
+   In Word, read_only:true marks a protected field or content control. A generated index can repeat a heading.
+   Choose the editable body paragraph by its index and nearby text. Use occurrence from 1 only within that selection.
+   For a Word table, table/row/col are zero-based. When structural_editable is true, insert_row and insert_column
+   require all values as strings. For delete_row and delete_column provide the entire current row/column as expected.
+   Read exact values with inspect_document(path, table, row) or (path, table, col). Check the final locations
+   with verify_visual expect.tables:[{table:0,rows:3,cols:2,cells:[{row:2,col:1,text:"Final"}]}].
+   Re-inspect after edits before reusing any index. Use structural changes only when requested, without track_changes.
+   For a requested new Excel tab inspect the existing names first. Use add_sheet{sheet,values} for a rectangular
+   matrix of literal values starting at A1. Leave null placeholders for requested formulas and follow with fill_formula.
+   Reopen the saved range with inspect_document(path, sheet, range) and verify with expect.cells and expect.formulas.
+   For an editable PowerPoint annotation use insert_textbox or insert_shape with a unique name and coordinates
+   in mm inside slide_size_mm. Check which objects are already there. Reopen the deck and check text and layout.
+   For an exact PowerPoint phrase, use set_text_format with slide, shape, find and occurrence (1-based).
+   Use all:true only for an explicit request for every match. Reopen with inspect_document(detail:true, slide, query).
+   Check explicit run styles with expect.slide_styles:[{slide:1,shape:"Plan",find:"Review",occurrence:2,bold:true}].
+   For a style-only change in that shape, include preserve_others:true and before to compare the remaining text and styles.
+   For PowerPoint speaker notes, use office_edit op set_slide_notes. To add to existing notes, use append:true.
+   For replacement, read the current full notes and pass expected_text. Never replace a truncated excerpt.
+   Notes are invisible in the render. Reopen and check them with expect.notes:[{slide:2,text:"complete final notes"}].
    For exact edits or "nothing else changes", strongly prefer expect.preserve with the immutable original:
    {version:1,namespaces:{w:"http://schemas.openxmlformats.org/wordprocessingml/2006/main"},
     allow:[{part:"word/document.xml",xpath:"/w:document/w:body/w:p[9]/w:r[2]/w:t",text:true}]}.
@@ -76,6 +95,7 @@ ${pptx ? 'and any other attached source' : 'and any other attached source'}; the
 ${build}
 4. Verify: inspect_document on the output and verify_visual with after=<output>, no before, checklist including
    «usa los layouts/estilos de la plantilla», «sin texto de muestra de la plantilla», «contenido real en cada lámina/sección».
+   For PPTX speaker notes include expect.notes with the actual output slide numbers and full text.
    The runner also checks that the output descends from the template (theme, masters, layouts); a deck that ignored
    the template is NOT delivered.
 5. Final reply in Spanish: say the file follows the attached template (which layouts/styles were used).

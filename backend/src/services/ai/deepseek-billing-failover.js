@@ -22,6 +22,8 @@
  * ante errores del proveedor».
  */
 
+const { confirmRetry } = require('./request-retry-check');
+
 const DEFAULT_MEMO_MS = 5 * 60 * 1000;
 const state = { failedAt: 0, memoMs: DEFAULT_MEMO_MS, lastReason: null, lastWarnAt: 0 };
 
@@ -165,7 +167,9 @@ function wrapDeepSeekClient(client, { fallbackClientFactory, env = process.env, 
       try {
         return await viaOpenRouter(body, options, `memoised (${state.lastReason})`, true);
       } catch (fallbackErr) {
+        if (fallbackErr?.code === 'LLM_FAILOVER_DENIED') throw fallbackErr;
         // OpenRouter itself unavailable: give DeepSeek direct a real try.
+        await confirmRetry(options);
         const now = Date.now();
         if (now - state.lastWarnAt > memoMs(env)) {
           state.lastWarnAt = now;
@@ -183,6 +187,7 @@ function wrapDeepSeekClient(client, { fallbackClientFactory, env = process.env, 
       if (!isBillingOrAuthError(err)) throw err;
       const wasAlreadyMemoised = Boolean(state.failedAt && Date.now() - state.failedAt <= memoMs(env));
       markDirectFailure(err, env);
+      await confirmRetry(options);
       try {
         return await viaOpenRouter(
           body,
@@ -191,6 +196,7 @@ function wrapDeepSeekClient(client, { fallbackClientFactory, env = process.env, 
           wasAlreadyMemoised
         );
       } catch (fallbackErr) {
+        if (fallbackErr?.code === 'LLM_FAILOVER_DENIED') throw fallbackErr;
         if (!wasAlreadyMemoised) {
           log.warn?.(`[deepseek-failover] fallback unavailable: ${fallbackErr && fallbackErr.message}`);
         }

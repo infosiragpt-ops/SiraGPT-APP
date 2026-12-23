@@ -39,17 +39,29 @@ const MEMORY_SIGNAL_TIMEOUT_MS = 1500;
 
 async function defaultMemorySignal(userId) {
   if (!userId) return '';
+  const lease = require('../services/memory/erasure').begin(userId);
+  let timer;
   try {
-    // eslint-disable-next-line global-require
-    const vault = require('../services/memory/vault');
+    const allowed = require('../services/memory/automatic').memoryWriteCheck(require('../config/database'), userId);
+    const read = async () => {
+      if (!lease.current() || !await allowed() || !lease.current()) return [];
+      const list = await require('../services/memory/vault').list(userId, { limit: MEMORY_SIGNAL_LIMIT });
+      return lease.current() && await allowed() && lease.current() ? list : [];
+    };
     const entries = await Promise.race([
-      vault.list(userId, { limit: MEMORY_SIGNAL_LIMIT }),
-      new Promise((resolve) => setTimeout(() => resolve([]), MEMORY_SIGNAL_TIMEOUT_MS).unref?.()),
+      read(),
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve([]), MEMORY_SIGNAL_TIMEOUT_MS);
+        timer.unref?.();
+      }),
     ]);
     const list = Array.isArray(entries) ? entries : (entries && Array.isArray(entries.entries) ? entries.entries : []);
     return list.map((e) => (e && (e.text || e.content)) || '').join('\n').slice(0, 8000);
   } catch {
     return '';
+  } finally {
+    clearTimeout(timer);
+    lease.close();
   }
 }
 
@@ -97,14 +109,14 @@ function createChatSkillsRouter({ auth = authenticateToken, skills = chatSkills,
   router.get('/discover', auth, async (req, res) => {
     try {
       const userId = userIdOf(req);
-      const memoryText = await memorySignal(userId);
+      const memoryText = req.query.disableMemory === '1' ? '' : await memorySignal(userId);
       const result = skills.discoverSkills({
         userId,
         memoryText,
         query: typeof req.query.q === 'string' ? req.query.q : '',
         category: typeof req.query.category === 'string' ? req.query.category.slice(0, 80) : '',
       });
-      res.set('Cache-Control', 'private, no-cache');
+      res.set('Cache-Control', 'private, no-store');
       return res.json({ ok: true, ...result, memoryUsed: Boolean(memoryText) });
     } catch (err) {
       return sendError(res, err, 'No se pudo cargar el catálogo de skills.');

@@ -431,6 +431,8 @@ export const WordConnector = React.forwardRef<{ updateContent: (content: string)
             immediatelyRender: false,
             extensions: [
                 StarterKit.configure({
+                    link: false,
+                    underline: false,
                     heading: {
                         levels: [1, 2, 3, 4, 5, 6],
                     },

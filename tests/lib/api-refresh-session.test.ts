@@ -1,13 +1,29 @@
 import {afterEach,beforeEach,describe,expect,it,vi} from "vitest"
 vi.mock("@/lib/client-logs",()=>({reportClientLog:vi.fn()}))
 import {apiClient as api} from "@/lib/api"
-import {clearAuthRefreshBlock,authenticatedFetch} from "@/lib/authenticated-fetch"
+import {authSessionGeneration,clearAuthRefreshBlock,authenticatedFetch} from "@/lib/authenticated-fetch"
 const json=(status:number,body:object={})=>new Response(JSON.stringify(body),{status,headers:{"Content-Type":"application/json"}})
 function deferred<T>(){let resolve!:(v:T)=>void;const promise=new Promise<T>(r=>{resolve=r});return{promise,resolve}}
 const fetchMock=vi.fn()
 describe("ApiClient refresh identity",()=>{
  beforeEach(()=>{vi.restoreAllMocks();localStorage.clear();api.setToken("expired");(api as any)._refreshing=null;(api as any)._refreshBlockedUntil=0;clearAuthRefreshBlock();globalThis.fetch=fetchMock;fetchMock.mockReset();vi.spyOn(authenticatedFetch.csrfManager,"getToken").mockResolvedValue(null)})
  afterEach(()=>{vi.restoreAllMocks();api.setToken(null);localStorage.clear()})
+ it.each([401, 403])("sends just one project decision on HTTP %s", async status => {
+  if (status === 403) api.setToken(null)
+  vi.mocked(authenticatedFetch.csrfManager.getToken).mockResolvedValue("synthetic-csrf")
+  const writes: unknown[] = []
+  fetchMock.mockImplementation(async (url: RequestInfo | URL, init: RequestInit) => {
+   if (String(url).endsWith("/auth/refresh")) return json(200,{token:"synthetic-renewal"})
+   if (!String(url).endsWith("/agent/permission") || init.method !== "POST") throw Error("unexpected call")
+   writes.push(JSON.parse(String(init.body)))
+   return writes.length === 1 ? json(status,{error:status === 401 ? "expired" : "csrf_invalid"}) : json(200,{ok:true,decision:"allow"})
+  })
+  const permissionId="6a854c38-d1b9-4656-9eaf-b0fe6289c360"
+  const result = await api.resolveAgentPermission(permissionId, "allow", { singleDispatch: true }).catch(error => error)
+  expect(writes).toEqual([{permissionId,decision:"allow"}])
+  expect(result).toMatchObject({status})
+  expect(fetchMock.mock.calls.some(([path]) => String(path).endsWith("/auth/refresh"))).toBe(false)
+ })
  it("keeps subsequent requests on the token minted by the shared transport",async()=>{
   fetchMock.mockImplementation(async(url:RequestInfo|URL,init?:RequestInit)=>String(url).endsWith("/auth/refresh")?json(200,{token:"refreshed"}):json(new Headers(init?.headers).get("Authorization")==="Bearer refreshed"?200:401,{user:{id:"synthetic"}}))
   await api.getCurrentUser();await api.getCurrentUser()
@@ -32,6 +48,7 @@ describe("ApiClient refresh identity",()=>{
   expect(fetchMock).toHaveBeenCalledTimes(3)
  })
  it("retries a temporary server error after rotation within the same session",async()=>{
+  const generation=authSessionGeneration()
   let resources=0
   fetchMock.mockImplementation(async(url:RequestInfo|URL,init?:RequestInit)=>{
    if(String(url).endsWith("/auth/refresh")) return json(200,{token:"refreshed"})
@@ -42,6 +59,7 @@ describe("ApiClient refresh identity",()=>{
   })
   await expect(api.getCurrentUser()).resolves.toEqual({user:{id:"synthetic"}})
   expect(resources).toBe(3);expect(fetchMock).toHaveBeenCalledTimes(4)
+  expect(authSessionGeneration()).toBe(generation)
  })
  it("lets a concurrent same-account rotation finish a delayed retry",async()=>{
   vi.useFakeTimers()

@@ -128,3 +128,24 @@ test('loadJson swallows JSON parse errors and returns the fallback', () => {
   // loadMemoryEntries should return [] (the fallback for entries)
   assert.deepEqual(loadMemoryEntries(id), []);
 });
+
+test('the exact owner survives colliding legacy slugs, prefixes longer than 80 and a legacy file', () => {
+  const prefix = 't'.repeat(83);
+  for (const [a, b] of [['user+alpha', 'useralpha'], [prefix + 'a', prefix + 'b']]) {
+    saveMemoryEntries(a, [{ id: 'one' }]);
+    saveMemoryEntries(b, [{ id: 'two' }]);
+    persistence.saveCuratedMemory(a, { user: ['first'] });
+    persistence.saveCuratedMemory(b, { user: ['second'] });
+    assert.deepEqual(loadMemoryEntries(a), [{ id: 'one' }]);
+    assert.deepEqual(loadMemoryEntries(b), [{ id: 'two' }]);
+    assert.deepEqual(persistence.loadCuratedMemory(a).user, ['first']);
+    assert.deepEqual(persistence.loadCuratedMemory(b).user, ['second']);
+  }
+  fs.mkdirSync(path.join(STORE_ROOT, 'memory-doc'), { recursive: true });
+  fs.writeFileSync(path.join(STORE_ROOT, 'memory-doc', 'legacyowner.json'),
+    JSON.stringify({ userId: 'legacy:owner', entries: [{ id: 'legacy' }] }));
+  assert.equal(persistence.loadMemoryDocument('legacyowner'), null);
+  persistence.saveMemoryDocument('legacyowner', { entries: [{ id: 'separate' }] });
+  assert.equal(persistence.loadMemoryDocument('legacy:owner').entries[0].id, 'legacy');
+  assert.equal(persistence.loadMemoryDocument('legacyowner').entries[0].id, 'separate');
+});

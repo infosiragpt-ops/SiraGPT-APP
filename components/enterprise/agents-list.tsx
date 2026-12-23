@@ -1,589 +1,342 @@
 "use client"
 
-/**
- * Enterprise Agents console — Claude Code-style run surface for the Agents SDK.
- * Streams SSE from /api/agents/run and renders a live tool timeline (not just tokens).
- */
-
 import * as React from "react"
+import { useLocale, useTranslations } from "next-intl"
 import {
-  Bot,
-  Shield,
-  Search,
-  Wrench,
-  Building2,
-  Loader2,
-  Square,
-  CheckCircle2,
-  XCircle,
-  Terminal,
-  FileCode2,
-  Globe,
-  Users,
-  Package,
-  Briefcase,
-  Sparkles,
+  ArrowDown, ArrowUp, ArrowUpRight, Boxes, BriefcaseBusiness, Building2, Check, ChevronDown,
+  Clipboard, Code2, FileCode2, FolderArchive, Globe2, Plus, RefreshCw, ShieldCheck, Square, Users,
 } from "lucide-react"
-import { authenticatedFetch } from "@/lib/authenticated-fetch"
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
+} from "@/components/ui/alert-dialog"
+import { PensandoBars } from "@/components/pensando-bars"
+import { useAuth } from "@/lib/auth-context-integrated"
+import type { AgentMode, AgentTurn } from "@/lib/enterprise-agent-stream"
+import { useAgentProject } from "./use-agent-project"
 
-interface AgentCard {
-  id: string
-  name: string
-  description: string
-  model: string
-  tools: string[]
-  icon: React.ElementType
-  badge?: string
-  domain?: "enterprise" | "engineering" | "research"
-}
+const profiles = [
+  { id: "enterprise-builder", label: "business", icon: Building2, writes: true },
+  { id: "crm-builder", label: "sales", icon: BriefcaseBusiness, writes: true },
+  { id: "erp-builder", label: "supply", icon: Boxes, writes: true },
+  { id: "hr-builder", label: "team", icon: Users, writes: true },
+  { id: "builder", label: "apps", icon: Code2, writes: true },
+  { id: "code-reviewer", label: "reviewer", icon: ShieldCheck, writes: false },
+  { id: "researcher", label: "explore", icon: Globe2, writes: false },
+] as const
 
-type TimelineEvent =
-  | { kind: "token"; text: string }
-  | { kind: "tool_call"; id: string; name: string; args: string }
-  | { kind: "tool_result"; id: string; name: string; ok: boolean; summary: string; result: string }
-  | { kind: "plan"; text: string }
-  | { kind: "subagent"; name: string; result: string }
-  | { kind: "status"; text: string }
-  | { kind: "error"; text: string }
-
-const AGENTS: AgentCard[] = [
-  {
-    id: "enterprise-builder",
-    name: "Enterprise Software",
-    description:
-      "CRM, ERP, inventario, facturación, RRHH, POS. Módulos, roles, KPIs y datos realistas del dominio.",
-    model: "DeepSeek V4 Pro",
-    tools: ["read", "write", "edit", "bash", "glob", "grep", "web_search", "spawn_subagent"],
-    icon: Building2,
-    badge: "Empresa",
-    domain: "enterprise",
-  },
-  {
-    id: "crm-builder",
-    name: "CRM Builder",
-    description: "Pipeline de ventas, cuentas, contactos, cotizaciones y dashboard de revenue.",
-    model: "DeepSeek V4 Pro",
-    tools: ["read", "write", "edit", "bash", "glob", "grep", "web_search", "spawn_subagent"],
-    icon: Briefcase,
-    badge: "CRM",
-    domain: "enterprise",
-  },
-  {
-    id: "erp-builder",
-    name: "ERP Builder",
-    description: "Inventario multi-almacén, compras, ventas, proveedores y finanzas ligeras.",
-    model: "DeepSeek V4 Pro",
-    tools: ["read", "write", "edit", "bash", "glob", "grep", "web_search", "spawn_subagent"],
-    icon: Package,
-    badge: "ERP",
-    domain: "enterprise",
-  },
-  {
-    id: "hr-builder",
-    name: "RRHH / HRIS",
-    description: "Empleados, organigrama, ausencias, reclutamiento y documentos de personal.",
-    model: "DeepSeek V4 Pro",
-    tools: ["read", "write", "edit", "bash", "glob", "grep", "web_search", "spawn_subagent"],
-    icon: Users,
-    badge: "RRHH",
-    domain: "enterprise",
-  },
-  {
-    id: "builder",
-    name: "Builder Full-Stack",
-    description: "Apps web con React/Vite/Next + Tailwind. Planifica, escribe y verifica en sandbox.",
-    model: "DeepSeek V4 Pro",
-    tools: ["read", "write", "edit", "bash", "glob", "grep", "web_search", "web_fetch", "spawn_subagent"],
-    icon: Wrench,
-    domain: "engineering",
-  },
-  {
-    id: "code-reviewer",
-    name: "Code Reviewer",
-    description: "Bugs, seguridad OWASP, rendimiento y estilo. Solo lectura + búsqueda.",
-    model: "DeepSeek V4 Flash",
-    tools: ["read", "glob", "grep", "web_search"],
-    icon: Shield,
-    domain: "engineering",
-  },
-  {
-    id: "researcher",
-    name: "Researcher",
-    description: "Investigación profunda con web_search + web_fetch e informe con fuentes.",
-    model: "DeepSeek V4 Flash",
-    tools: ["web_search", "web_fetch"],
-    icon: Search,
-    domain: "research",
-  },
-]
-
-const TOOL_LABELS: Record<string, string> = {
-  read: "Read",
-  write: "Write",
-  edit: "Edit",
-  bash: "Bash",
-  glob: "Glob",
-  grep: "Grep",
-  web_search: "WebSearch",
-  web_fetch: "WebFetch",
-  spawn_subagent: "Subagent",
-}
-
-const TOOL_ICON: Record<string, React.ElementType> = {
-  bash: Terminal,
-  read: FileCode2,
-  write: FileCode2,
-  edit: FileCode2,
-  glob: FileCode2,
-  grep: FileCode2,
-  web_search: Globe,
-  web_fetch: Globe,
-  spawn_subagent: Bot,
-}
-
-const PROMPTS: Record<string, string[]> = {
-  "enterprise-builder": [
-    "Crea un CRM de ventas con pipeline, clientes, cotizaciones y dashboard de KPIs",
-    "Construye un sistema de inventario multi-almacén con movimientos y stock mínimo",
-    "App de facturación electrónica con clientes, productos, impuestos y estados de factura",
-    "Software de gestión empresarial tipo ERP light: compras, ventas, stock y reportes",
-  ],
-  "crm-builder": [
-    "CRM B2B con pipeline Kanban, cuentas, contactos, actividades y forecast de revenue",
-    "CRM para agencia: leads, propuestas, deals y dashboard de conversión",
-  ],
-  "erp-builder": [
-    "ERP ligero con productos, almacenes, movimientos de stock y órdenes de compra",
-    "Back-office de distribución: proveedores, inventario y facturas de venta",
-  ],
-  "hr-builder": [
-    "HRIS con empleados, departamentos, vacaciones y tablero de headcount",
-    "Módulo de reclutamiento: vacantes, candidatos y pipeline de hiring",
-  ],
-  builder: [
-    "Landing page premium para una fintech de remesas con hero, pricing y CTA",
-    "Dashboard SaaS de analytics con gráficos y tabla de usuarios",
-    "App tipo Claude Code: chat agentico + panel de archivos + preview",
-  ],
-  "code-reviewer": [
-    "Revisa el README del workspace y propone un checklist de seguridad OWASP",
-    "Audita package.json y dependencias de riesgo; lista remediaciones",
-  ],
-  researcher: [
-    "Compara Claude Code, Cursor 2.0 y OpenAI Codex para un producto SaaS de coding agents",
-    "Investiga patrones de Agent SDK (tools, plan mode, subagents, sandbox)",
-  ],
-}
+type Profile = typeof profiles[number]
+type Project = ReturnType<typeof useAgentProject>
+const subtle = "inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-xl px-3 text-sm font-medium text-zinc-300 transition hover:bg-white/[0.07] hover:text-white focus-visible:outline-sky-300 disabled:pointer-events-none disabled:opacity-45"
 
 export function AgentsList() {
-  const [selected, setSelected] = React.useState<string>("enterprise-builder")
+  const { user } = useAuth()
+  return user ? <ProjectPane key={user.id} userId={user.id} /> : null
+}
+
+function ProjectPane({ userId }: { userId: string }) {
+  const t = useTranslations("enterpriseAgents")
+  const project = useAgentProject(userId)
+  const [profile, setProfile] = React.useState<Profile>(profiles[0])
+  const [mode, setMode] = React.useState<AgentMode>("auto")
   const [prompt, setPrompt] = React.useState("")
-  const [mode, setMode] = React.useState<"auto" | "plan" | "build">("auto")
-  const [running, setRunning] = React.useState(false)
-  const [events, setEvents] = React.useState<TimelineEvent[]>([])
-  const [sessionId, setSessionId] = React.useState<string | null>(null)
-  const [files, setFiles] = React.useState<string[]>([])
-  const abortRef = React.useRef<AbortController | null>(null)
-  const scrollerRef = React.useRef<HTMLDivElement | null>(null)
+  const [away, setAway] = React.useState(false)
+  const editor = React.useRef<HTMLTextAreaElement>(null)
+  const scroller = React.useRef<HTMLDivElement>(null)
+  const following = React.useRef(true)
+  const running = project.activity === "run"
+  const busy = Boolean(project.activity)
+  const started = Boolean(project.task)
+  const available = !busy && !project.needsRefresh && Boolean(prompt.trim())
+  const modes = profile.writes ? ["auto", "plan", "build"] as const : ["auto", "plan"] as const
+
+  const toEnd = React.useCallback(() => {
+    following.current = true
+    setAway(false)
+    const pane = scroller.current
+    if (pane) pane.scrollTop = pane.scrollHeight
+  }, [])
 
   React.useEffect(() => {
-    scrollerRef.current?.scrollTo({ top: scrollerRef.current.scrollHeight })
-  }, [events])
+    if (following.current && started) toEnd()
+  }, [started, project.progress, project.index, project.state, project.error, toEnd])
 
-  const stop = () => {
-    abortRef.current?.abort()
-    abortRef.current = null
-    setRunning(false)
+  function select(next: Profile) {
+    if (busy) return
+    setProfile(next)
+    if (!next.writes && mode === "build") setMode("auto")
   }
 
-  const runAgent = async () => {
-    if (!selected || !prompt.trim() || running) return
-    setRunning(true)
-    setEvents([{ kind: "status", text: `Iniciando ${selected}…` }])
-    setFiles([])
-
-    const ac = new AbortController()
-    abortRef.current = ac
-
-    try {
-      const res = await authenticatedFetch("/api/agents/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          agent: selected,
-          prompt: prompt.trim(),
-          mode,
-          session_id: sessionId || undefined,
-        }),
-        signal: ac.signal,
-      })
-
-      if (!res.ok) {
-        const errText = await res.text().catch(() => "")
-        setEvents((prev) => [
-          ...prev,
-          { kind: "error", text: `HTTP ${res.status}: ${errText.slice(0, 400)}` },
-        ])
-        return
-      }
-
-      const reader = res.body?.getReader()
-      if (!reader) throw new Error("No stream")
-
-      const decoder = new TextDecoder()
-      let buffer = ""
-      let eventName = "message"
-
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const chunks = buffer.split("\n\n")
-        buffer = chunks.pop() || ""
-
-        for (const chunk of chunks) {
-          const lines = chunk.split("\n")
-          let dataLine = ""
-          for (const line of lines) {
-            if (line.startsWith("event: ")) eventName = line.slice(7).trim()
-            if (line.startsWith("data: ")) dataLine = line.slice(6)
-          }
-          if (!dataLine) continue
-          let data: any
-          try {
-            data = JSON.parse(dataLine)
-          } catch {
-            continue
-          }
-
-          if (eventName === "agent_start" && data.session_id) {
-            setSessionId(data.session_id)
-            setEvents((prev) => [
-              ...prev,
-              { kind: "status", text: `Sesión ${data.session_id} · modelo ${data.model}` },
-            ])
-          } else if (eventName === "token" && data.t) {
-            setEvents((prev) => {
-              const last = prev[prev.length - 1]
-              if (last?.kind === "token") {
-                return [...prev.slice(0, -1), { kind: "token", text: last.text + data.t }]
-              }
-              return [...prev, { kind: "token", text: data.t }]
-            })
-          } else if (eventName === "tool_call") {
-            setEvents((prev) => [
-              ...prev,
-              {
-                kind: "tool_call",
-                id: data.id,
-                name: data.name,
-                args: String(data.args || "").slice(0, 500),
-              },
-            ])
-          } else if (eventName === "tool_result") {
-            setEvents((prev) => [
-              ...prev,
-              {
-                kind: "tool_result",
-                id: data.id,
-                name: data.name,
-                ok: Boolean(data.ok),
-                summary: String(data.summary || ""),
-                result: String(data.result || "").slice(0, 2000),
-              },
-            ])
-          } else if (eventName === "plan") {
-            setEvents((prev) => [...prev, { kind: "plan", text: String(data.text || "") }])
-          } else if (eventName === "subagent_result") {
-            setEvents((prev) => [
-              ...prev,
-              { kind: "subagent", name: String(data.name || "sub"), result: String(data.result || "") },
-            ])
-          } else if (eventName === "done") {
-            if (Array.isArray(data.files)) setFiles(data.files)
-            if (data.session_id) setSessionId(data.session_id)
-            setEvents((prev) => [
-              ...prev,
-              {
-                kind: "status",
-                text: `Listo · ${data.turns ?? 0} turns · cost $${Number(data.cost || 0).toFixed(4)}`,
-              },
-            ])
-          } else if (eventName === "error") {
-            setEvents((prev) => [...prev, { kind: "error", text: String(data.message || data) }])
-          }
-        }
-      }
-    } catch (e) {
-      if ((e as Error)?.name !== "AbortError") {
-        setEvents((prev) => [...prev, { kind: "error", text: String(e) }])
-      } else {
-        setEvents((prev) => [...prev, { kind: "status", text: "Cancelado por el usuario" }])
-      }
-    } finally {
-      setRunning(false)
-      abortRef.current = null
-    }
+  function reset() {
+    project.reset()
+    setPrompt("")
+    setAway(false)
+    following.current = true
+    editor.current?.focus()
   }
 
-  const suggestions = PROMPTS[selected] || []
-
-  const enterpriseAgents = AGENTS.filter((a) => a.domain === "enterprise")
-  const otherAgents = AGENTS.filter((a) => a.domain !== "enterprise")
+  async function submit() {
+    if (!available) return
+    following.current = true
+    setAway(false)
+    const complete = await project.run({ agent: profile.id, prompt: prompt.trim(), mode })
+    if (complete) setPrompt("")
+  }
 
   return (
-    <div className="flex h-full w-full min-h-0">
-      <div className="w-80 shrink-0 space-y-3 overflow-auto border-r border-white/10 p-4">
-        <div>
-          <div className="flex items-center gap-1.5">
-            <Sparkles className="h-3.5 w-3.5 text-violet-300" />
-            <h2 className="text-sm font-semibold text-zinc-200">Agents SDK</h2>
-          </div>
-          <p className="mt-1 text-[11px] leading-relaxed text-zinc-500">
-            Harness tipo Claude Code / Cursor / Codex: tools reales en sandbox (Read, Write, Edit, Bash,
-            Glob, Grep, Web, Subagents). Ideal para software de empresas.
-          </p>
-        </div>
-        <div className="text-[10px] font-semibold uppercase tracking-wide text-zinc-600">
-          Software de empresas
-        </div>
-        {enterpriseAgents.map((agent) => (
-          <AgentPickCard
-            key={agent.id}
-            agent={agent}
-            selected={selected === agent.id}
-            onSelect={() => setSelected(agent.id)}
-          />
-        ))}
-        <div className="pt-1 text-[10px] font-semibold uppercase tracking-wide text-zinc-600">
-          Ingeniería e investigación
-        </div>
-        {otherAgents.map((agent) => (
-          <AgentPickCard
-            key={agent.id}
-            agent={agent}
-            selected={selected === agent.id}
-            onSelect={() => setSelected(agent.id)}
-          />
-        ))}
-        {sessionId && (
-          <div className="rounded-md border border-white/10 bg-white/[0.03] p-2 text-[10px] text-zinc-500">
-            Session: <span className="font-mono text-zinc-300">{sessionId}</span>
-            {files.length > 0 && (
-              <div className="mt-1 max-h-24 overflow-auto">
-                {files.map((f) => (
-                  <div key={f} className="truncate font-mono text-zinc-400">
-                    {f}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      <div className="flex min-w-0 flex-1 flex-col">
-        <div className="flex flex-wrap items-center gap-2 border-b border-white/10 px-4 py-2">
-          {(["auto", "plan", "build"] as const).map((m) => (
+    <div className="flex min-h-0 w-full min-w-0 bg-[#111214] text-zinc-100">
+      <aside aria-label={t("profiles")} className="hidden w-64 shrink-0 overflow-y-auto border-r border-white/[0.08] bg-zinc-950/50 p-3 pt-6 md:block xl:w-[290px]">
+        <h2 className="mb-3 px-3 text-xs font-medium text-zinc-400">{t("profiles")}</h2>
+        <div className="grid gap-1">
+          {profiles.map(item => (
             <button
-              key={m}
-              type="button"
-              onClick={() => setMode(m)}
-              className={
-                "rounded-md px-2.5 py-1 text-[11px] font-medium uppercase tracking-wide " +
-                (mode === m ? "bg-white/15 text-white" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300")
-              }
+              type="button" key={item.id} aria-pressed={profile.id === item.id} disabled={busy}
+              onClick={() => select(item)}
+              className={"flex items-start gap-3 rounded-xl px-3 py-3 text-left transition focus-visible:outline-sky-300 disabled:opacity-60 " +
+                (profile.id === item.id ? "bg-white/[0.08] text-white ring-1 ring-white/10" : "text-zinc-200 hover:bg-white/[0.04]")}
             >
-              {m}
+              <item.icon aria-hidden className={"mt-px h-[18px] w-[18px] shrink-0 " + (profile.id === item.id ? "text-sky-300" : "text-zinc-400")} />
+              <span><span className="block text-sm font-medium">{t(item.label)}</span>
+                <span className="mt-1 block text-xs leading-5 text-zinc-400">{t(item.label + "About")}</span>
+              </span>
             </button>
           ))}
-          <span className="ml-auto text-[11px] text-zinc-600">
-            Plan = solo plan · Auto/Build = loop con tools
-          </span>
         </div>
-
-        <div ref={scrollerRef} className="min-h-0 flex-1 space-y-2 overflow-auto p-4">
-          {events.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
-              <Bot className="h-8 w-8 text-zinc-600" />
-              <p className="max-w-md text-sm text-zinc-500">
-                Elige un agente y describe el software o la tarea. Verás tools en vivo como en Claude Code.
+      </aside>
+      <section className="relative flex min-w-0 flex-1 flex-col">
+        <header className="flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] px-3 sm:px-6">
+          <div className="hidden items-center gap-2.5 md:flex">
+            <profile.icon aria-hidden className="h-[18px] w-[18px] text-sky-300" />
+            <span className="text-sm font-medium">{t(profile.label)}</span>
+          </div>
+          <label className="relative flex min-w-0 flex-1 items-center md:hidden">
+            <profile.icon aria-hidden className="pointer-events-none absolute left-2 h-4 w-4 text-sky-300" />
+            <select data-apps-profile
+              aria-label={t("choose")} value={profile.id} disabled={busy}
+              onChange={e => select(profiles.find(item => item.id === e.target.value) ?? profiles[0])}
+              className="min-h-11 w-full min-w-0 appearance-none truncate rounded-xl bg-[#111214] pl-8 pr-6 text-sm font-medium text-zinc-100"
+            >
+              {profiles.map(item => <option key={item.id} value={item.id}>{t(item.label)}</option>)}
+            </select>
+            <ChevronDown aria-hidden className="pointer-events-none absolute right-1 h-4 w-4 text-zinc-400" />
+          </label>
+          <NewProject disabled={busy || !(started || project.session || prompt.trim())} reset={reset} />
+        </header>
+        <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
+          onScroll={e => {
+            const pane = e.currentTarget
+            following.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 72
+            setAway(!following.current)
+          }}
+        >
+          <div className="mx-auto flex min-h-full max-w-3xl flex-col justify-center px-3 py-6 sm:px-7 sm:py-8">
+            {started ? <Activity project={project} /> : (
+              <div className="mb-6 flex flex-col items-center gap-3 text-center sm:mb-8">
+                <div className="mb-1 grid h-14 w-14 place-items-center rounded-2xl border border-sky-200/15 bg-sky-300/[0.07] text-sky-300">
+                  <profile.icon aria-hidden className="h-7 w-7" strokeWidth={1.55} />
+                </div>
+                <h1 className="text-balance text-3xl font-medium tracking-tight sm:text-[40px] sm:leading-tight">
+                  {t(project.index?.files.length ? "nextTitle" : "title")}
+                </h1>
+                <p className="text-sm text-zinc-400">{t(profile.label + "About")}</p>
+              </div>
+            )}
+            <ProjectFiles project={project} />
+            {project.error && <p className="mb-4 rounded-xl border border-amber-200/10 bg-amber-200/[0.06] px-4 py-3 text-sm leading-6 text-amber-100" role="alert">{t(project.error)}</p>}
+            <form onSubmit={e => { e.preventDefault(); void submit() }}>
+              <div className="rounded-[22px] border border-white/[0.14] bg-[#1c1d20] p-2.5 shadow-lg transition focus-within:border-sky-300/45">
+                <textarea
+                  ref={editor} aria-label={t("goal")} placeholder={t("placeholder")} maxLength={24000}
+                  value={prompt} onChange={e => setPrompt(e.target.value)} rows={started ? 2 : 3} disabled={busy}
+                  onKeyDown={e => {
+                    if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
+                      e.preventDefault()
+                      void submit()
+                    }
+                  }}
+                  className="block max-h-60 min-h-16 w-full resize-y bg-transparent px-2.5 py-2 text-base leading-6 text-zinc-100 outline-none placeholder:text-zinc-500 disabled:opacity-55"
+                />
+                <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+                  <div role="group" aria-label={t("mode")} className="flex max-w-full rounded-xl bg-black/25 p-1">
+                    {modes.map(value => (
+                      <button key={value} type="button" disabled={busy} aria-pressed={mode === value}
+                        onClick={() => setMode(value)}
+                        className={"min-h-9 rounded-[9px] px-2 text-xs font-medium transition focus-visible:outline-sky-300 disabled:pointer-events-none sm:px-3 sm:text-sm " +
+                          (mode === value ? "bg-white/[0.12] text-white shadow-sm" : "text-zinc-400 hover:text-white")}
+                      >{t(value)}</button>
+                    ))}
+                  </div>
+                  {running ? (
+                    <button type="button" onClick={project.stop} aria-label={t("stop")}
+                      className="ml-auto inline-flex min-h-11 min-w-11 items-center justify-center gap-2 rounded-full bg-zinc-100 px-3 text-sm font-medium text-zinc-900 hover:bg-white sm:px-4">
+                      <Square aria-hidden className="h-3 w-3 fill-current" /><span className="hidden sm:inline">{t("stop")}</span>
+                    </button>
+                  ) : (
+                    <button data-apps-submit type="submit" aria-label={t("run")} disabled={!available}
+                      className="ml-auto inline-flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-full bg-sky-300 px-3 text-sm font-semibold text-zinc-950 transition hover:bg-sky-200 disabled:bg-white/10 disabled:text-zinc-500 sm:px-4">
+                      <span className="hidden sm:inline">{t("run")}</span><ArrowUp aria-hidden strokeWidth={2.25} className="h-5 w-5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+              <p className="mt-3 text-center text-xs leading-5 text-zinc-400">
+                {t(mode === "plan" ? "planHint" : !profile.writes ? "readHint" : mode === "build" ? "buildHint" : "autoHint")}
+                {" "}{t("usage")}
               </p>
-              <div className="flex max-w-lg flex-wrap justify-center gap-2">
-                {suggestions.map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    onClick={() => setPrompt(s)}
-                    className="rounded-full border border-white/10 bg-white/5 px-3 py-1 text-left text-[11px] text-zinc-400 hover:border-violet-500/40 hover:text-zinc-200"
+            </form>
+            {!started && (
+              <div className="mt-6 grid grid-cols-1 gap-2 sm:grid-cols-2 sm:gap-3" role="group" aria-label={t("startHere")}>
+                {(["A", "B"] as const).map(name => (
+                  <button key={name} type="button" disabled={busy} onClick={() => {
+                    setPrompt(t(profile.label + "Task" + name))
+                    editor.current?.focus()
+                  }}
+                    className="group flex min-w-0 items-center justify-between gap-2 rounded-2xl border border-white/10 bg-white/[0.015] p-4 text-left text-sm font-medium text-zinc-300 transition hover:border-white/20 hover:bg-white/[0.05] focus-visible:outline-sky-300 sm:px-5"
                   >
-                    {s}
+                    {t(profile.label + name)}
+                    <ArrowUpRight aria-hidden className="h-4 w-4 shrink-0 text-zinc-500 group-hover:text-sky-300" />
                   </button>
                 ))}
               </div>
-            </div>
-          ) : (
-            events.map((ev, i) => <TimelineRow key={i} event={ev} />)
-          )}
-        </div>
-
-        <div className="border-t border-white/10 p-3">
-          <div className="flex gap-2">
-            <textarea
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                  e.preventDefault()
-                  void runAgent()
-                }
-              }}
-              placeholder="Describe el software empresarial o la tarea del agente… (⌘/Ctrl+Enter)"
-              rows={2}
-              disabled={running}
-              className="min-h-[44px] flex-1 resize-none rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-zinc-200 placeholder:text-zinc-600 focus:border-violet-500/50 focus:outline-none"
-            />
-            {running ? (
-              <button
-                type="button"
-                onClick={stop}
-                className="flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2 text-sm font-medium text-red-200 hover:bg-red-500/20"
-              >
-                <Square className="h-3.5 w-3.5" /> Stop
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => void runAgent()}
-                disabled={!prompt.trim()}
-                className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                Run
-              </button>
             )}
           </div>
         </div>
-      </div>
+        {away && started && <button type="button" aria-label={t("latest")} onClick={toEnd}
+          className="absolute bottom-3 right-4 grid h-10 w-10 place-items-center rounded-full border border-white/15 bg-zinc-800 shadow-lg hover:bg-zinc-700">
+          <ArrowDown aria-hidden size={17} />
+        </button>}
+      </section>
     </div>
   )
 }
 
-function AgentPickCard({
-  agent,
-  selected,
-  onSelect,
-}: {
-  agent: AgentCard
-  selected: boolean
-  onSelect: () => void
-}) {
+function NewProject({ disabled, reset }: { disabled: boolean; reset: () => void }) {
+  const t = useTranslations("enterpriseAgents")
   return (
-    <button
-      type="button"
-      onClick={onSelect}
-      className={
-        "w-full rounded-lg border p-3 text-left transition-colors " +
-        (selected
-          ? "border-violet-500/50 bg-violet-500/10"
-          : "border-white/10 bg-white/5 hover:border-white/20")
-      }
-    >
-      <div className="flex items-center gap-2">
-        <agent.icon className="h-4 w-4 text-violet-300" />
-        <span className="text-sm font-medium text-zinc-200">{agent.name}</span>
-        {agent.badge && (
-          <span className="ml-auto rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] text-violet-200">
-            {agent.badge}
-          </span>
-        )}
-      </div>
-      <p className="mt-1 text-xs leading-relaxed text-zinc-500">{agent.description}</p>
-      <div className="mt-2 flex flex-wrap gap-1">
-        {agent.tools.slice(0, 6).map((t) => (
-          <span key={t} className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-zinc-400">
-            {TOOL_LABELS[t] || t}
-          </span>
-        ))}
-        {agent.tools.length > 6 && (
-          <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-zinc-500">
-            +{agent.tools.length - 6}
-          </span>
-        )}
-      </div>
-    </button>
+    <AlertDialog>
+      <AlertDialogTrigger asChild>
+        <button type="button" disabled={disabled} className={subtle} aria-label={t("newProject")}>
+          <Plus aria-hidden size={17} /><span className="hidden sm:inline">{t("newProject")}</span>
+        </button>
+      </AlertDialogTrigger>
+      <AlertDialogContent className="max-w-[min(92vw,28rem)] rounded-2xl border-white/15 bg-zinc-900 text-zinc-100">
+        <AlertDialogHeader>
+          <AlertDialogTitle>{t("leave")}</AlertDialogTitle>
+          <AlertDialogDescription className="text-zinc-300">{t("leaveHint")}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel className="border-white/15 bg-transparent">{t("cancel")}</AlertDialogCancel>
+          <AlertDialogAction className="bg-sky-300 text-zinc-950 hover:bg-sky-200" onClick={reset}>{t("startFresh")}</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   )
 }
 
-function TimelineRow({ event }: { event: TimelineEvent }) {
-  if (event.kind === "token") {
-    return (
-      <div className="rounded-lg border border-white/10 bg-white/[0.03] p-3">
-        <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-zinc-200">{event.text}</pre>
-      </div>
-    )
-  }
-  if (event.kind === "plan") {
-    return (
-      <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3">
-        <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-amber-200">Plan</div>
-        <pre className="whitespace-pre-wrap font-sans text-sm text-amber-50/90">{event.text}</pre>
-      </div>
-    )
-  }
-  if (event.kind === "tool_call") {
-    const Icon = TOOL_ICON[event.name] || Terminal
-    return (
-      <div className="rounded-lg border border-sky-500/20 bg-sky-500/5 px-3 py-2">
-        <div className="flex items-center gap-2 text-xs text-sky-200">
-          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          <Icon className="h-3.5 w-3.5" />
-          <span className="font-mono font-medium">{TOOL_LABELS[event.name] || event.name}</span>
+function ProjectFiles({ project }: { project: Project }) {
+  const t = useTranslations("enterpriseAgents")
+  const locale = useLocale()
+  const { session, index, activity, needsRefresh } = project
+  if (!session || (activity === "run" && !index)) return null
+  const bytes = index?.size ?? 0
+  const size = bytes < 1024 ? String(bytes) + " B"
+    : new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(bytes / 1024) + " KiB"
+  return (
+    <div className="mb-5 rounded-2xl border border-white/10 bg-white/[0.025] p-3 sm:px-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-h-10 items-center gap-2">
+          <FolderArchive aria-hidden className="h-5 w-5 text-sky-300" />
+          <span className="text-sm font-medium" role="status">
+            {activity === "list" ? t("loading") : activity === "zip" ? t("verifying") : t("idle")}
+          </span>
         </div>
-        {event.args && (
-          <pre className="mt-1 max-h-24 overflow-auto font-mono text-[10px] text-sky-100/60">
-            {event.args}
-          </pre>
-        )}
-      </div>
-    )
-  }
-  if (event.kind === "tool_result") {
-    return (
-      <div
-        className={
-          "rounded-lg border px-3 py-2 " +
-          (event.ok ? "border-emerald-500/20 bg-emerald-500/5" : "border-red-500/20 bg-red-500/5")
-        }
-      >
-        <div className="flex items-center gap-2 text-xs">
-          {event.ok ? (
-            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-          ) : (
-            <XCircle className="h-3.5 w-3.5 text-red-400" />
+        <div className="flex max-w-full flex-wrap items-center gap-1">
+          <button type="button" disabled={Boolean(activity)} aria-label={t("refresh")} title={t("refresh")}
+            className={subtle} onClick={() => void project.refresh()}>
+            <RefreshCw aria-hidden size={16} />{needsRefresh && t("refresh")}
+          </button>
+          {Boolean(index?.files.length) && !needsRefresh && (
+            <button type="button" className={subtle + " bg-sky-300/10 text-sky-200 hover:bg-sky-300/15"}
+              disabled={Boolean(activity)} onClick={() => void project.download()}>
+              <ArrowDown aria-hidden size={16} />{t("download")}
+            </button>
           )}
-          <span className="font-mono text-zinc-300">{TOOL_LABELS[event.name] || event.name}</span>
-          <span className="text-zinc-500">{event.summary}</span>
         </div>
-        {event.result && (
-          <pre className="mt-1 max-h-40 overflow-auto font-mono text-[10px] text-zinc-400">{event.result}</pre>
-        )}
       </div>
-    )
-  }
-  if (event.kind === "subagent") {
-    return (
-      <div className="rounded-lg border border-violet-500/25 bg-violet-500/10 p-3">
-        <div className="mb-1 text-[10px] font-semibold uppercase text-violet-200">Subagent · {event.name}</div>
-        <pre className="whitespace-pre-wrap text-xs text-violet-50/80">{event.result}</pre>
+      {index && !needsRefresh && (
+        index.files.length ? (
+          <details className="mt-1">
+            <summary className="cursor-pointer py-1.5 text-sm text-zinc-200 hover:text-white">
+              {t("files", { n: index.files.length })} <span className="text-xs text-zinc-400">· {size}</span>
+            </summary>
+            <ul className="my-1 max-h-44 space-y-1.5 overflow-auto py-1">
+              {index.files.map(file => (
+                <li key={file} className="flex items-center gap-2 font-mono text-xs leading-5 text-zinc-300">
+                  <FileCode2 aria-hidden size={14} className="shrink-0 text-zinc-500" />
+                  <bdi className="break-all">{file}</bdi>
+                </li>
+              ))}
+            </ul>
+          </details>
+        ) : <p className="text-xs text-zinc-400">{t("files", { n: 0 })}</p>
+      )}
+      {Boolean(index?.files.length) && <p className="mt-1 text-xs leading-5 text-zinc-400">{t("temporary")}</p>}
+    </div>
+  )
+}
+
+function Activity({ project }: { project: Project }) {
+  const t = useTranslations("enterpriseAgents")
+  const turns = project.progress?.turns ?? []
+  const running = project.state === "running"
+  const profile = profiles.find(item => item.id === project.task?.agent)
+  const tone = project.state === "complete" ? "text-emerald-300" : running ? "text-sky-200" : "text-amber-200"
+  return (
+    <section aria-label={t("results")} className="mb-5 space-y-4">
+      <div className="ml-auto w-fit max-w-[94%] rounded-[18px] rounded-br-md bg-white/[0.07] px-4 py-3 text-[15px] leading-6 text-zinc-100">
+        <div className="max-h-36 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{project.task?.prompt}</div>
       </div>
-    )
-  }
-  if (event.kind === "error") {
-    return (
-      <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">
-        {event.text}
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        {profile && <span className="font-medium">{t(profile.label)}</span>}
+        <span aria-hidden className="text-zinc-500">·</span>
+        <span role="status" className={"inline-flex items-center gap-2 " + tone}>
+          {running && <PensandoBars size={17} />}{t(project.state)}
+        </span>
       </div>
-    )
+      {turns.map(item => <Turn key={item.turn} value={item} running={running} />)}
+    </section>
+  )
+}
+
+function Turn({ value, running }: { value: AgentTurn; running: boolean }) {
+  const t = useTranslations("enterpriseAgents")
+  const [copy, setCopy] = React.useState<"copy" | "copied" | "copyError">("copy")
+  React.useEffect(() => {
+    if (copy === "copy") return
+    const timer = window.setTimeout(() => setCopy("copy"), 2200)
+    return () => window.clearTimeout(timer)
+  }, [copy])
+  async function copyAnswer() {
+    try { await navigator.clipboard.writeText(value.text); setCopy("copied") }
+    catch { setCopy("copyError") }
   }
-  return <div className="text-[11px] text-zinc-500">{event.text}</div>
+  return (
+    <div className="border-l border-white/15 pl-3 sm:pl-5">
+      <h3 className="text-xs font-medium text-zinc-400">{t("turn", { n: value.turn })}</h3>
+      {value.text && <div dir="auto" className="mt-2 whitespace-pre-wrap text-[15px] leading-7 text-zinc-100 [overflow-wrap:anywhere]">{value.text}</div>}
+      {value.tools.map(tool => (
+        <div key={tool.id} className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/[0.045] px-3 py-2.5 text-sm">
+          <span>{t(tool.name)}</span>
+          <span className={tool.ok === false ? "text-amber-200" : "text-zinc-400"}>
+            {t(tool.ok === undefined ? running ? "pending" : "incomplete" : tool.ok ? "ok" : "failed")}
+          </span>
+        </div>
+      ))}
+      {!running && value.text && !value.tools.length && (
+        <button type="button" className={subtle + " mt-2 -ml-2 text-xs"} onClick={() => void copyAnswer()}>
+          {copy === "copied" ? <Check aria-hidden size={14} /> : <Clipboard aria-hidden size={14} />}{t(copy)}
+        </button>
+      )}
+    </div>
+  )
 }

@@ -29,10 +29,13 @@ describe("chat Trabajo mode source contract", () => {
   })
 
   it("routes substantive work through the durable agent without hijacking dedicated tools", () => {
-    assert.match(source, /shouldUseWorkModeAgent = isWorkModeActive/)
+    assert.match(source, /const choices: QueuedTurnChoices = queuedSend \? \(queuedSend\.choices \|\| \{\}\) : \{[\s\S]*?workMode: isWorkModeActive \|\| undefined,/)
+    assert.match(source, /if \(queuedSend && \(\(choices\.foreground \|\| ""\) !== foreground \|\|\s*!sameComposerRevision\(queueOwnerId, choices\.accessRevision\)\)\) return/)
+    assert.match(source, /shouldUseWorkModeAgent = !summarizing && choices\.workMode === true && !turnWebSearch/)
+    assert.match(source, /shouldStartAgenticLoopForCurrentMessage = !\(turnWebSearch && !filesToSend\.length\)/)
     assert.match(source, /!hasDedicatedConnector/)
     assert.match(source, /!hasMediaGenerator/)
     assert.match(source, /shouldRouteWorkModePromptThroughAgentTask\(msg, filesToSend\)/)
-    assert.match(source, /shouldStartAgenticLoopImmediately = shouldUseWorkModeAgent/)
+    assert.match(source, /shouldStartAgenticLoopImmediately = goalCommand \|\| shouldUseWorkModeAgent/)
   })
 })

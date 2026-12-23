@@ -15,6 +15,9 @@
 
 const { EventEmitter } = require('events');
 const { resolveSessionIdentity } = require('./member-key');
+const { observedAddress } = require('./navigate-url');
+const { permittedWebInstruction } = require('./web-search-directive');
+const { redactString } = require('../../utils/secret-redactor');
 
 const REDACTED = '[redacted]';
 const LOGIN_HANDOFF_CODE = 'login_handoff_required';
@@ -97,8 +100,7 @@ const HAS_COMPUTER_POLICY_ES = [
   '- El usuario escribe contraseñas, OTP y tarjetas EN el overlay. NUNCA pidas que las pegue en el chat. SiraGPT no ve la contraseña.',
 ].join('\n');
 
-const POLICY_ES = [
-  HAS_COMPUTER_POLICY_ES,
+const LOGIN_POLICY_ES = [
   'POLÍTICA DE LOGIN EN LA COMPUTADORA (obligatoria):',
   '- NUNCA pidas al usuario que pegue una contraseña, usuario, código OTP/2FA o número de tarjeta en el chat.',
   '- NUNCA uses computer_type / type / keypress para escribir secretos. Si hay un campo password, OTP, 2FA, CVV o captcha, PAUSA y pide toma de control.',
@@ -106,6 +108,8 @@ const POLICY_ES = [
   '- Cuando el usuario pulse Listo, continúa autenticado con las cookies de ESA conversación. No mezcles sesiones entre chats.',
   '- No inventes integraciones por sitio (no hay "plugin DMV"). Usa el navegador real de la computadora.',
 ].join('\n');
+
+const POLICY_ES = [HAS_COMPUTER_POLICY_ES, LOGIN_POLICY_ES].join('\n');
 
 /** In-memory takeover per conversation session key. Never stores secrets. */
 const takeoverByKey = new Map();
@@ -436,11 +440,22 @@ function redactObservePayload(payload = {}) {
   const title = payload.title || '';
   const text = redactSecretsFromText(payload.text || '', { url, title, inLoginForm: looksLikeLoginForm(payload.text, url, title) });
   const gate = detectLoginGate({ ...payload, text, url, title, focused: payload.focused });
+  // Detect the real wall first. A login redirect or a signed URL must not
+  // escape via observation text, labels, the SSE preview or the cache.
+  const address = observedAddress(url);
+  const clean = value => {
+    const raw = String(value || '');
+    const withoutLink = url && url !== address ? raw.split(url).join(address || REDACTED) : raw;
+    return redactString(redactSecretsFromText(withoutLink, { inLoginForm: gate.inLoginForm }));
+  };
   const out = {
     ...payload,
-    text,
-    title: String(title || ''),
-    url: url || null,
+    text: clean(text),
+    title: clean(title),
+    url: address,
+    ...(Array.isArray(payload.controls) && {
+      controls: payload.controls.map(control => ({ ...control, label: clean(control.label) })),
+    }),
     loginHandoff: gate.gated,
     loginGate: gate.gated ? { kind: gate.kind, reason: gate.reason, site: gate.site } : null,
   };
@@ -452,13 +467,13 @@ function redactObservePayload(payload = {}) {
       out.mediaType = undefined;
       out.screenshotBlocked = true;
       out.text = redactSecretsFromText(
-        `${text}\n[login-handoff] ${COPY.paused}`,
+        `${out.text}\n[login-handoff] ${COPY.paused}`,
         { url, title, inLoginForm: true },
       );
     }
   }
   if (payload.ocrText) {
-    out.ocrText = redactSecretsFromText(payload.ocrText, { url, title, inLoginForm: gate.inLoginForm });
+    out.ocrText = clean(payload.ocrText);
   }
   if (payload.metadata && typeof payload.metadata === 'object') {
     out.metadata = redactMessageMetadata(payload.metadata);
@@ -804,7 +819,7 @@ const APPOINTMENT_RE = /\b(agend(?:a|ar)(?: una| la)? cita|pedir cita|saca(?:r)?
 const PORTAL_ALWAYS_RE = /\b(dmv|pasaporte|passport)\b/i;
 
 function isAuthenticatedComputerTask(prompt) {
-  const t = String(prompt || '').toLowerCase();
+  const t = permittedWebInstruction(prompt);
   if (!t.trim()) return false;
   if (EXAMPLE_AUTHENTICATED_TASKS.some((ex) => t.includes(ex.slice(0, 24).toLowerCase()) || fuzzyIncludes(t, ex))) {
     return true;
@@ -815,7 +830,7 @@ function isAuthenticatedComputerTask(prompt) {
 }
 
 function isLiveComputerUsePrompt(prompt) {
-  const t = String(prompt || '');
+  const t = permittedWebInstruction(prompt);
   if (!t.trim()) return false;
   if (OPEN_COMPUTER_RE.test(t)) return true;
   if (LIVE_BROWSE_RE.test(t)) return true;
@@ -1023,6 +1038,7 @@ module.exports = {
   LOGIN_HANDOFF_EVENT,
   COPY,
   POLICY_ES,
+  LOGIN_POLICY_ES,
   HAS_COMPUTER_POLICY_ES,
   CAPTCHA_RE,
   GOOGLE_SORRY_RE,

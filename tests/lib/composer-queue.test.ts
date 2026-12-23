@@ -6,6 +6,7 @@ import {
   appendPersistedComposerQueueItem,
   clearPersistedComposerQueues,
   composerQueueStorageKey,
+  editableQueueIndex,
   createPersistedComposerQueueItem,
   createUnboundComposerQueueChatId,
   isUnboundComposerQueueChatId,
@@ -73,6 +74,29 @@ describe("durable composer queue", () => {
     const restored = readPersistedComposerQueue("user-a")[0]
     expect(restored.files.map((f) => f.id)).toEqual(files.map((f) => f.id))
     expect(restored.files[23].processingStage).toBe("failed")
+  })
+
+  it("preserves every character up to the chat input limit including the final instruction", () => {
+    const msg = "Finaliza con una tabla de resultados.".padStart(100_000, "字")
+    const row = queueItem({ msg })
+    expect(row.msg.length).toBe(msg.length)
+    expect(writePersistedComposerQueue("user-a", [row])).toBe(true)
+    const [saved] = readPersistedComposerQueue("user-a")
+    expect(saved.msg).toBe(msg)
+    expect(saved.paused).toBeUndefined()
+  })
+
+  it("keeps oversize or incomplete legacy work paused if any input cannot be restored", () => {
+    const item = queueItem()
+    const key = "sira:chat-composer-queue:v1:user-a"
+    for (const mismatched of [
+      { ...item, msg: "R".repeat(100_001) },
+      { ...item, files: [{ tempId: "missing-attachment" }] },
+      { ...item, files: [{ id: "accepted" }, { blob: "expired" }] },
+    ]) {
+      localStorage.setItem(key, JSON.stringify([mismatched]))
+      expect(readPersistedComposerQueue("user-a")[0].paused).toBe(true)
+    }
   })
 
   it("preserves FIFO order and idempotency keys per account", () => {
@@ -156,6 +180,14 @@ describe("queued message display projection", () => {
       { role: "USER", content: third.msg, metadata: "not-json" },
     ]
     expect(projectQueuedComposerMessages({ items: [first, second, third], ownerId: "user-a", chatId: "chat-a", messages: accepted }).map(message => message.id)).toEqual([third.id])
+  })
+
+  it("never binds a paused message recovered from an earlier session", () => {
+    const pending = queueItem({ chatId: null, paused: true })
+    const fresh = queueItem({ chatId: "temp-chat-1", id: "new-message" })
+    expect(adoptUnboundComposerQueueItems([pending, fresh], "new", "temp-chat-1", "user-a")).toEqual({
+      changed: true, items: [pending, { ...fresh, chatId: "new" }],
+    })
   })
 
   it("shows an unbound prompt only in its matching new conversation", () => {
@@ -577,5 +609,144 @@ describe("two independent new chats queue isolation across id assignment, reload
     const appended = appendPersistedComposerQueueItem(ownerId, fresh, [itemA, itemB])
     expect(appended.persisted).toBe(true)
     expect(readPersistedComposerQueue(ownerId).map((i) => i.id)).toEqual(["neg-q-fresh"])
+  })
+})
+
+describe("queued workspace choices", () => {
+  beforeEach(() => window.localStorage.clear())
+
+  it("retains the selected version, sender choices and original key together on reload", () => {
+    const documentEditTarget = { fileIds: ["artifact:abcd1234"], attachmentIds: [], followLatest: false }
+    const choices = { workspaceMode: "chat" as const, skills: ["docx"] }
+    const task = queueItem({ chatId: "temp-chat-1", documentEditTarget, choices })
+    const home = queueItem({ chatId: null, id: "home", idempotencyKey: "home-key" })
+    expect(writePersistedComposerQueue("user-a", [task, home])).toBe(true)
+    const { items } = adoptPersistedComposerQueueItems("user-a", "new", task.chatId)
+    expect(items).toEqual([{ ...task, chatId: "new" }, home])
+    expect(readPersistedComposerQueue("user-a")).toEqual(items)
+  })
+
+  it("pauses a partial or missing document target instead of silently using the current file", () => {
+    const good = { fileIds: ["first"], attachmentIds: [], followLatest: true }
+    for (const documentEditTarget of [null, {}, { ...good, fileIds: ["first", "bad id"] },
+      { ...good, attachmentIds: ["discard me"] }, { ...good, fileIds: ["bad id"] }]) {
+      localStorage.setItem(composerQueueStorageKey("user-a")!, JSON.stringify([{ ...queueItem(), documentEditTarget }]))
+      const [row] = readPersistedComposerQueue("user-a")
+      expect(row.paused).toBe(true)
+      expect(row.idempotencyKey).toBe("send-1")
+    }
+  })
+
+  it("does not replace unreadable history or revive an already removed draft during legacy adoption", () => {
+    const key = composerQueueStorageKey("user-a")!
+    const old = queueItem({ chatId: "temp-chat-alpha" })
+    const fresh = queueItem({ id: "new", idempotencyKey: "different" })
+    localStorage.setItem(key, "{")
+    expect(appendPersistedComposerQueueItem("user-a", fresh).persisted).toBe(false)
+    expect(localStorage.getItem(key)).toBe("{")
+    localStorage.removeItem(key)
+    expect(adoptPersistedComposerQueueItems("user-a", "chat-a", old.chatId, [old]).changed).toBe(false)
+    expect(pausePersistedComposerQueueItem("user-a", old.id, [old]).items).toEqual([])
+    expect(localStorage.getItem(key)).toBeNull()
+  })
+
+  it("retains only known unsaved follow-ups when the legacy writer regains storage", () => {
+    const key = composerQueueStorageKey("user-a")!
+    const alpha = queueItem({ chatId: "temp-chat-alpha" })
+    const beta = queueItem({ id: "beta", chatId: "temp-chat-beta", idempotencyKey: "beta-key" })
+    const stale = queueItem({ id: "gone", chatId: alpha.chatId, idempotencyKey: "gone-key" })
+    localStorage.setItem(key, "{")
+    const first = appendPersistedComposerQueueItem("user-a", alpha)
+    expect(first.persisted).toBe(false)
+    localStorage.removeItem(key)
+    const next = appendPersistedComposerQueueItem("user-a", beta, [...first.items, stale])
+    expect(next.items).toEqual([alpha, beta])
+    expect(next.persisted).toBe(true)
+    const confirmed = adoptPersistedComposerQueueItems("user-a", "confirmed", alpha.chatId, next.items)
+    expect(confirmed.items).toEqual([{ ...alpha, chatId: "confirmed" }, beta])
+    expect(removePersistedComposerQueueItem("user-a", alpha.id, confirmed.items).persisted).toBe(true)
+    expect(adoptPersistedComposerQueueItems("user-a", "other", alpha.chatId, first.items).changed).toBe(false)
+    expect(readPersistedComposerQueue("user-a")).toEqual([beta])
+  })
+
+  it("does not let a legacy writer adopt a peer's lease or remove a turn awaiting delivery", () => {
+    const leased = { ...queueItem({ chatId: "temp-chat-alpha" }), tabLease: "11111111-1111-4111-8111-111111111111" }
+    const waiting = { ...queueItem({ id: "waiting", idempotencyKey: "wait" }), dispatching: true as const }
+    expect(writePersistedComposerQueue("user-a", [leased, waiting])).toBe(true)
+    expect(adoptPersistedComposerQueueItems("user-a", "other", leased.chatId).changed).toBe(false)
+    expect(removePersistedComposerQueueItem("user-a", leased.id).persisted).toBe(false)
+    expect(removePersistedComposerQueueItem("user-a", waiting.id).persisted).toBe(false)
+    expect(pausePersistedComposerQueueItem("user-a", leased.id).persisted).toBe(false)
+    expect(readPersistedComposerQueue("user-a")).toEqual([leased, waiting])
+  })
+
+  it("keeps turn choices across reload without persisting permissions or arbitrary state", () => {
+    const options = {
+      workspaceMode: "chat" as const, webSearchMode: "dedicated" as const,
+      skills: ["docx", "docx", "report-2026", "pptx", "xlsx"], pinnedAppIds: ["pin1", "pin2"],
+      permission: "full", fabricated: "not-for-storage", connections: ["never"],
+    }
+    const task = queueItem({ choices: options })
+    options.skills[0] = "never"
+    expect(writePersistedComposerQueue("user-a", [task])).toBe(true)
+    const [again] = readPersistedComposerQueue("user-a")
+    expect(again.choices).toEqual({
+      workspaceMode: "chat", webSearchMode: "dedicated", skills: ["docx", "report-2026", "pptx"], pinnedAppIds: ["pin1", "pin2"],
+    })
+    expect(readPersistedComposerQueue("user-b")).toEqual([])
+    expect(again.idempotencyKey).toBe("send-1")
+  })
+
+  it("saves only an equality token and pauses a corrupted setting instead of replaying it", () => {
+    const version = "361b93e6-d62b-40fc-aad9-7b984c557ec5"
+    const first = queueItem({ choices: { accessRevision: version } })
+    const invalid = queueItem({ id: "queue-2", choices: { accessRevision: "full" } })
+    expect(writePersistedComposerQueue("user-a", [first, invalid])).toBe(true)
+    const [stored, blocked] = readPersistedComposerQueue("user-a")
+    expect(stored.choices).toEqual({ accessRevision: version })
+    expect(blocked.choices).toEqual({})
+    expect(blocked.paused).toBe(true)
+    expect(JSON.stringify(blocked)).not.toContain("full")
+  })
+
+  it("offers the first blocked item before any later entry and never offers other owners or claims", () => {
+    const items = [
+      queueItem({ id: "b", ownerId: "user-b", paused: true }),
+      queueItem({ id: "b2", chatId: "chat-b", paused: true }),
+      queueItem({ id: "block", paused: true }),
+      queueItem({ id: "third" }), queueItem({ id: "last" }),
+    ]
+    expect(editableQueueIndex(items, "user-a", "chat-a", new Set())).toBe(2)
+    expect(editableQueueIndex(items, "user-a", "chat-a", new Set(["block"]))).toBe(4)
+    expect(editableQueueIndex(items, "user-a", "chat-a", new Set(["block", "last"]))).toBe(3)
+    expect(editableQueueIndex(items, "user-a", "other", new Set())).toBe(-1)
+    expect(editableQueueIndex(items, "other", "chat-a", new Set())).toBe(-1)
+  })
+
+  it("drops malformed turn settings and rejects inline data as a skill or app id", () => {
+    const item = queueItem({ choices: {
+      workspaceMode: "other", webSearchMode: "anything", skills: ["../hidden", "https://example.test", 1, "a".repeat(129)],
+      workMode: "true", pinnedAppIds: [null, ""] } as any })
+    expect(item.choices).toEqual({})
+  })
+
+  it("does not attach a different account's pending work or another temporary conversation", () => {
+    const items = [queueItem({ chatId: "temp-chat-1" }), queueItem({ chatId: "temp-chat-2", id: "2" }),
+      queueItem({ chatId: null, id: "3", ownerId: "user-b" }), queueItem({ chatId: "real", id: "4" })]
+    const { items: bound } = adoptUnboundComposerQueueItems(items, "new", "temp-chat-1", "user-a")
+    expect(bound.map(item => item.chatId)).toEqual(["new", "temp-chat-2", null, "real"])
+  })
+
+  it("binds just the exact temporary follow-ups after navigation, keeping order and queued skills", () => {
+    const temporary = "temp-chat-123"
+    const items = [temporary, null, temporary, "temp-chat-2", temporary, temporary].map((chatId, index) =>
+      queueItem({
+        id: "q" + index, chatId, idempotencyKey: "key-" + index, ownerId: index === 4 ? "user-b" : "user-a",
+        paused: index === 5 ? true : undefined, choices: { skills: [index === 1 ? "agua" : "solar"] },
+      }))
+    const { items: bound } = adoptUnboundComposerQueueItems(items, "real", temporary, "user-a", false)
+    expect(bound).toEqual(items.map((item, index) => [0, 2].includes(index) ? { ...item, chatId: "real" } : item))
+    const normal = adoptUnboundComposerQueueItems(items, "real", temporary, "user-a")
+    expect(normal.items[1]).toEqual({ ...items[1], chatId: "real" })
   })
 })

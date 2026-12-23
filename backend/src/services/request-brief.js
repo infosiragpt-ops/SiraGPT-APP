@@ -31,6 +31,7 @@
  */
 
 const { resolveMediaLinkContext, mediaLinkContextBlock } = require('./media-link-context');
+const { readerIntentText, readerSelection } = require('../orchestration/web-address');
 
 const ACTIONS = Object.freeze([
   'create', 'edit', 'answer', 'analyze', 'transform', 'search', 'visualize', 'code', 'continue', 'converse',
@@ -353,6 +354,11 @@ function formatToKind(fmt) {
 
 function resolveTarget(text, ctx) {
   const { attachments, priorArtifact, hasPrevAssistant, action, coreference, deliverables } = ctx;
+  if (ctx.reader) {
+    const { requested, targets } = ctx.reader;
+    const name = requested === 1 && targets[0] ? new URL(targets[0].url).hostname.replace(/^www\./, '') : null;
+    return { kind: 'url', source: 'reader', count: requested, name, format: null };
+  }
   // A pasted link is the object of the request («transcribe este enlace del
   // minuto 1 al 10», «resume este video», «qué dice esta página»).
   const urlMatch = URL_RE.exec(ctx.raw || '');
@@ -1141,6 +1147,9 @@ function targetLabel(target) {
   }
   if (target.kind === 'generated_artifact') return target.name ? `el archivo generado «${clip(target.name, 32)}»` : 'el archivo generado';
   if (target.kind === 'previous_answer') return 'mi respuesta anterior';
+  if (target.source === 'reader' && !target.name) {
+    return target.count > 1 ? `las ${target.count} fuentes seleccionadas` : 'la fuente seleccionada';
+  }
   if (target.kind === 'url') return `el enlace de ${clip(target.name || 'la web', 32)}`;
   return '';
 }
@@ -1181,7 +1190,7 @@ function buildSummary(brief) {
       head = `Programar${tl ? ` sobre ${tl}` : ''}`;
       break;
     case 'search':
-      head = 'Buscar información actual';
+      head = target.source === 'reader' ? `Buscar en ${tl}` : 'Buscar información actual';
       break;
     case 'continue':
       head = 'Continuar con lo anterior';
@@ -1227,6 +1236,7 @@ function needsPriorArtifactLookup(prompt) {
 /**
  * @param {object} input
  * @param {string} input.prompt
+ * @param {string|null} [input.readerPrompt] original turn only when the route selected the dedicated reader
  * @param {Array<{role:string,text?:string,content?:string}>} [input.recentTurns]
  * @param {Array<object>} [input.attachments]  this request's files
  * @param {{id?:string,filename?:string,mime?:string,format?:string}|null} [input.priorArtifact]  latest generated file of the chat
@@ -1234,11 +1244,15 @@ function needsPriorArtifactLookup(prompt) {
  * @param {{isRepair?:boolean,repairType?:string}} [input.repairDetection]
  */
 function buildRequestBrief(input = {}) {
-  const raw = String(input.prompt == null ? '' : input.prompt);
+  const attachments = Array.isArray(input.attachments) ? input.attachments.filter(Boolean) : [];
+  // Match the reader's selection before enrichment. Its count is the request,
+  // not a claim that each page passed validation, the read cap or retrieval.
+  const reader = !attachments.length && typeof input.readerPrompt === 'string' && input.readerPrompt
+    ? readerSelection(input.readerPrompt) : null;
+  const raw = reader ? readerIntentText(input.readerPrompt) : String(input.prompt == null ? '' : input.prompt);
   // The verbs, objects and constraints live in the first lines; a pasted
   // 20k-char text is material, not instructions — cap the classified span.
   const text = fold(raw.slice(0, 4000));
-  const attachments = Array.isArray(input.attachments) ? input.attachments.filter(Boolean) : [];
   const recentTurns = Array.isArray(input.recentTurns) ? input.recentTurns : [];
   const hasPrevAssistant = recentTurns.some((t) => t && /^(?:assistant|ai)$/i.test(String(t.role || '')) && String(t.text || t.content || '').trim());
   const priorArtifact = input.priorArtifact && typeof input.priorArtifact === 'object' ? input.priorArtifact : null;
@@ -1260,11 +1274,11 @@ function buildRequestBrief(input = {}) {
   const prevAnswerHasData = Boolean(lastAssistant) && /\d|\|\s*-{3}/.test(String(lastAssistant.text || lastAssistant.content || '').slice(0, 20000));
   let action = text ? pickAction(text, { deliverables, hasAttachments: attachments.length > 0, hasPrevAssistant, isQuestion, words, constraints, priorArtifact, dataAttachment, deicticDrawIsData: prevAnswerHasData || docAttachment }) : 'converse';
   if (templateIntent && ['edit', 'transform', 'answer', 'analyze'].includes(action)) action = 'create';
-  const mediaLink = resolveMediaLinkContext({ prompt: raw, history: recentTurns, files: attachments });
+  const mediaLink = reader ? null : resolveMediaLinkContext({ prompt: raw, history: recentTurns, files: attachments });
   if (mediaLink) action = 'transform';
   const target = mediaLink
     ? { kind: 'url', name: new URL(mediaLink.url).hostname.replace(/^www\./, ''), format: null, source: mediaLink.source }
-    : resolveTarget(text, { attachments, priorArtifact, hasPrevAssistant, action, coreference: input.coreference || null, deliverables, raw });
+    : resolveTarget(text, { attachments, priorArtifact, hasPrevAssistant, action, coreference: input.coreference || null, deliverables, raw, reader });
   const deliverable = pickDeliverable(text, action, deliverables, formats, target);
   if (templateIntent) {
     const kindByFormat = { pptx: 'presentation', docx: 'document', xlsx: 'spreadsheet' };
@@ -1278,6 +1292,7 @@ function buildRequestBrief(input = {}) {
   const references = Array.isArray(input.coreference && input.coreference.references)
     ? input.coreference.references
       .filter((r) => r && r.span && r.resolvesTo)
+      .filter((r) => !reader || (!URL_RE.test(r.span) && !URL_RE.test(r.resolvesTo)))
       .slice(0, 4)
       .map((r) => ({ span: clip(r.span, 40), resolvesTo: clip(r.resolvesTo, 80) }))
     : [];
@@ -1307,7 +1322,7 @@ function buildRequestBrief(input = {}) {
     // Internal (not in the public payload): no earlier answer to act on, and
     // a pasted link (the material may be behind it).
     firstTurn: !hasPrevAssistant,
-    hasLink: Boolean(mediaLink) || URL_RE.test(raw) || /\bwww\.\S/i.test(raw),
+    hasLink: Boolean(reader || mediaLink) || URL_RE.test(raw) || /\bwww\.\S/i.test(raw),
     mediaLink,
   };
   brief.confidence = confidenceFor(brief, signals);
@@ -1375,6 +1390,10 @@ function buildRequestBriefPromptBlock(brief) {
         : `- Objeto: el archivo que YA generaste en este chat${brief.target.name ? ` («${brief.target.name}»)` : ''}. Modifícalo; no crees uno nuevo ni respondas solo con texto.`);
       break;
     case 'url':
+      if (brief.target.source === 'reader') {
+        lines.push(`- Objeto: ${targetLabel(brief.target)}. Usa solo el contenido recuperado por el lector. Conserva la numeración original de las citas e indica qué fuentes no se pudieron leer o se leyeron parcialmente.`);
+        break;
+      }
       lines.push(`- Objeto: el enlace que pegó el usuario (${brief.target.name || 'web'}). ${brief.deliverable.kind === 'transcription' ? 'Transcríbelo con la herramienta `transcribe_url` (start/end según el rango pedido); no digas que no puedes sin haberla llamado.' : 'Léelo con la herramienta adecuada antes de responder.'}`);
       if (brief.mediaLink) lines.push(`- ${mediaLinkContextBlock(brief.mediaLink)}`);
       break;
@@ -1425,7 +1444,7 @@ function llmEnabled(env = process.env) {
 }
 
 function shouldRefineWithLlm(brief, { hasHistory = false, env = process.env } = {}) {
-  if (!brief || brief.trivial || !llmEnabled(env)) return false;
+  if (!brief || brief.trivial || brief.target?.source === 'reader' || !llmEnabled(env)) return false;
   if (brief.ambiguity && brief.ambiguity.ask) return false;
   return brief.confidence < 0.65 && hasHistory;
 }

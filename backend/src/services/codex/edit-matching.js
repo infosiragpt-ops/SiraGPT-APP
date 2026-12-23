@@ -20,6 +20,7 @@
  * detection or closest numbered file lines) so the agent recovers in 1 step.
  */
 
+const { literalEdit } = require('../literal-edit');
 const {
   normalizeForMatch,
   detectDominantEnding,
@@ -249,62 +250,40 @@ function reindentReplacement(replacement, indentDelta) {
 }
 
 function applySpanReplacements(text, matches, replacer) {
-  let out = text;
-  for (let i = matches.length - 1; i >= 0; i -= 1) {
-    const span = matches[i];
-    out = out.slice(0, span.start) + replacer(span) + out.slice(span.end);
+  const pieces = [];
+  let cursor = 0;
+  for (const span of matches) {
+    pieces.push(text.slice(cursor, span.start), replacer(span));
+    cursor = span.end;
   }
-  return out;
+  pieces.push(text.slice(cursor));
+  return pieces.join('');
 }
 
 /**
  * Apply the graduated ladder. Returns:
  *   { ok: true, next, strategy, occurrences }
- *   or { ok: false, reason: 'ambiguous' | 'not_found', strategy, occurrences, hint? }.
+ *   or { ok: false, reason, strategy, occurrences, hint? }.
+ * A numbered occurrence opts into exact matching only.
  *
  * `replaceAll` is honoured on exact / crlf-normalized / unicode-normalized /
  * trailing-ws matches, never on indentation-shifted line-trimmed windows.
  * Literal `$` sequences in `replace` are always preserved verbatim.
  */
-function applyEdit(content, find, replace, { replaceAll = false } = {}) {
+function applyEdit(content, find, replace, { replaceAll = false, occurrence } = {}) {
   const text = String(content ?? '');
   const needle = String(find ?? '');
   const replacement = String(replace ?? '');
 
-  // Explicit line-ending-only edits (\r changes) apply strictly to exact bytes.
-  const endingsOnly = needle !== replacement && needle.replaceAll('\r', '') === replacement.replaceAll('\r', '');
-  if (endingsOnly) {
-    const exactMatches = findNonOverlapping(text, needle);
-    if (exactMatches.length === 0) {
-      return {
-        ok: false,
-        reason: 'not_found',
-        strategy: 'none',
-        occurrences: 0,
-        hint: buildEditMissHint(text, needle, replacement),
-      };
-    }
-    const overlapping = exactMatches.length === 1 && hasOverlappingSecond(text, needle, exactMatches[0].start);
-    const occurrences = overlapping ? 2 : exactMatches.length;
-    if (occurrences > 1 && !replaceAll) {
-      return { ok: false, reason: 'ambiguous', strategy: 'exact', occurrences };
-    }
-    const targets = replaceAll ? exactMatches : exactMatches.slice(0, 1);
-    const next = applySpanReplacements(text, targets, () => replacement);
-    return { ok: true, next, strategy: 'exact', occurrences: targets.length };
+  const exact = literalEdit(text, needle, replacement, { replaceAll, occurrence });
+  if (exact.ok || exact.reason !== 'not_found') return exact;
+  // Never apply an ordinal (or an explicit line-ending-only edit) to a
+  // typographic/whitespace approximation of a different snippet.
+  if (occurrence !== undefined || (needle !== replacement && needle.replaceAll('\r', '') === replacement.replaceAll('\r', ''))) {
+    return { ...exact, hint: buildEditMissHint(text, needle, replacement) };
   }
-
   const match = findMatch(text, needle);
   const fileEnding = detectDominantEnding(text, '\n');
-
-  if (match.strategy === 'exact') {
-    if (match.occurrences > 1 && !replaceAll) {
-      return { ok: false, reason: 'ambiguous', strategy: 'exact', occurrences: match.occurrences };
-    }
-    const targets = replaceAll ? match.matches : match.matches.slice(0, 1);
-    const next = applySpanReplacements(text, targets, () => replacement);
-    return { ok: true, next, strategy: 'exact', occurrences: targets.length };
-  }
 
   if (
     match.strategy === 'crlf-normalized'

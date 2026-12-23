@@ -272,6 +272,55 @@ describe("live step feed · consumers", () => {
     }
   })
 
+  it("keeps public sources visible without sending their domains to a third-party favicon host", () => {
+    const { container } = renderEs(<AgentTrace
+      steps={[{ id: "search", type: "tool_call", blockIndex: 1, seq: 3, name: "web_search", status: "completed", search: {
+        count: 3, latencyMs: 115, sources: [{ url: "https://docs.example.org/notes" }, { url: "http://127.0.0.1/" },
+          { url: "https://example.org/?token=fake" }],
+      } }]}
+      run={{ status: "completed" }}
+    />)
+    fireEvent.click(container.querySelector("button[aria-expanded]")!)
+    const links = container.querySelectorAll("[data-step-sources] a")
+    expect(links).toHaveLength(1)
+    expect(links[0].getAttribute("href")).toBe("https://docs.example.org/notes")
+    expect(container.querySelector("[data-step-sources] img")).toBeNull()
+    expect(container.textContent).toContain("3 fuentes")
+  })
+
+  it("shows a static approval even when the preceding reasoning flag and planned row are still pending", () => {
+    const { container } = renderEs(
+      <AgentTrace
+        reasoningStreaming
+        steps={[{ id: "call", type: "tool_call", blockIndex: 1, seq: 1, name: "write_file", status: "planned" }]}
+        run={{ status: "waiting_approval" }}
+      />,
+    )
+    expect(container.querySelector("[data-agent-blocked]")?.textContent).toBe("Esperando tu aprobación")
+    expect(container.querySelector("[data-thinking-live], [data-thinking-elapsed], [data-step-status='active']")).toBeNull()
+  })
+
+  it.each([
+    ["failed", "max_steps", "No se pudo completar la tarea"],
+    ["interrupted", "transport_closed", "Se interrumpió la conexión"],
+    ["interrupted", "cancelled", "Detenido por el usuario"],
+  ] as const)("keeps %s / %s distinct from a successful result and hides raw tool data", (status, stoppedReason, expected) => {
+    const { container } = renderEs(
+      <AgentTrace
+        reasoningStreaming
+        steps={[{ id: "call", type: "tool_call", blockIndex: 1, seq: 2, name: "write_file",
+          status: "interrupted", args: "private test argument", preview: "private test preview" }]}
+        run={{ status, stoppedReason }}
+      />,
+    )
+    expect(container.textContent).toContain(expected)
+    fireEvent.click(container.querySelector("button[aria-expanded]")!)
+    expect(container.querySelector("[data-step-current] [data-thinking-loader='error']")).toBeTruthy()
+    expect(container.querySelector("[data-step-note]")?.textContent).toBe("Interrumpido")
+    expect(container.querySelector("[data-thinking-live], [data-thinking-elapsed]")).toBeNull()
+    expect(container.textContent).not.toContain("private test")
+  })
+
   it("AgentTrace's finished header uses the done tone (AA contrast), with the step count as quiet meta", () => {
     const { container } = renderEs(
       <AgentTrace
@@ -331,4 +380,20 @@ describe("live step feed · consumers", () => {
     expect(getAllByText("Decidiendo el siguiente paso")).toHaveLength(1)
     expect(container.textContent).toContain("DeepSeek V4 Pro · 6 herramientas disponibles · 3,4 s")
   })
+})
+
+it("announces the latest stage of a fast burst without speaking every animation frame", () => {
+  vi.useFakeTimers()
+  const view = (label: string) => (
+    <NextIntlClientProvider locale="es" messages={esMessages as any} timeZone="America/Lima">
+      <ThinkingPlaceholder stage={label} live />
+    </NextIntlClientProvider>
+  )
+  const { getByRole, rerender, unmount } = render(view("Preparando generador"))
+  rerender(view("Organizando la evidencia"))
+  rerender(view("Creando el archivo"))
+  rerender(view("Verificando el esquema y las citas"))
+  act(() => { vi.advanceTimersByTime(1600) })
+  expect(getByRole("status").textContent).toContain("Verificando el esquema y las citas")
+  unmount()
 })

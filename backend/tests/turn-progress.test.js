@@ -889,3 +889,27 @@ test('failover labels: «no disponible» only for provider causes', () => {
   assert.equal(label('unknown'), 'Gemini 2.5 Flash no pudo responder');
   for (const r of ['billing', 'bad_request', 'empty', 'unknown', 'timeout']) assert.doesNotMatch(label(r), /\(falló\)/);
 });
+
+test('direct greetings skip routine preparation while actual provider waits and errors remain observable', () => {
+  for (const protocol of [1, 2]) {
+    const frames = [];
+    const progress = tp.createTurnProgress({
+      directGreeting: true, protocol, env: {},
+      emitStage: (label, extra) => frames.push({ label, ...extra }),
+    });
+    for (const phase of ['understanding', 'planning', 'context']) {
+      const handle = progress.begin(phase, 'Preparando', { tool: 'plan' });
+      assert.equal(handle.open, false);
+      handle.update({ detail: 'Elaborando el plan' });
+      handle.done();
+      progress.note(phase, 'Contexto listo', { tool: 'plan' });
+    }
+    assert.deepEqual(frames, []);
+    const model = progress.begin('model', 'Esperando respuesta', { tool: 'model' });
+    model.fail('Respuesta interrumpida', { category: 'timeout' });
+    assert.ok(frames.length > 0);
+    assert.equal(frames[0].tool, 'model');
+    if (protocol === 2) assert.equal(frames.at(-1).step, 'tool_result');
+    progress.dispose();
+  }
+});

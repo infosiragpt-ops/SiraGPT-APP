@@ -2,7 +2,7 @@
  * search-brain — Express router exposing the SearchBrain pipeline.
  *
  *   POST /api/search-brain/academic
- *     Body: { query, sources?, maxResults?, rerank?, mailto?, language? }
+ *     Body: { query, sources?, maxResults?, rerank?, language? }
  *     Response: full SearchBrainResponse shape (decomposed, results,
  *               providers, timings, reranked, weights).
  *
@@ -68,11 +68,7 @@ function validateLanguage(raw) {
   return raw === "es" || raw === "en" || raw === "auto" ? raw : undefined;
 }
 
-function extractMailto(req) {
-  const body = req.body || {};
-  if (typeof body.mailto === "string" && /@/.test(body.mailto)) return body.mailto.slice(0, 120);
-  return process.env.SEARCH_BRAIN_MAILTO || undefined;
-}
+const { serviceContact } = require("../services/searchBrain/chat-turn");
 
 function userId(req) {
   if (req.user && req.user.id) return String(req.user.id);
@@ -290,7 +286,7 @@ router.post("/academic", async (req, res) => {
       maxResults: validateMaxResults(body.maxResults),
       rerank: body.rerank === false ? false : true,
       language: validateLanguage(body.language),
-      mailto: extractMailto(req),
+      mailto: serviceContact(),
       timeoutMs: typeof body.timeoutMs === "number" ? Math.min(30000, Math.max(1000, body.timeoutMs)) : undefined,
       weights: body.weights && typeof body.weights === "object" ? body.weights : undefined,
     });
@@ -312,7 +308,7 @@ router.post("/academic/chat", async (req, res) => {
       rerank: body.rerank === false ? false : true,
       decompose: body.decompose === false ? false : undefined,
       language: validateLanguage(body.language),
-      mailto: extractMailto(req),
+      mailto: serviceContact(),
       timeoutMs: typeof body.timeoutMs === "number" ? Math.min(30000, Math.max(1000, body.timeoutMs)) : undefined,
     });
     res.json(out);

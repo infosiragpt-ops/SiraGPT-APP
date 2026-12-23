@@ -38,6 +38,7 @@ const bm25 = require('../bm25');
 const codeChunker = require('../code-chunker');
 const gearAgent = require('../gear-agent');
 const fastSearch = require('./web-search/fast-search');
+const { canSearch } = require('../web/public-target');
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
@@ -1195,6 +1196,9 @@ const web_search = {
   async handler(args, ctx) {
     const query = typeof args?.query === 'string' ? args.query.trim() : '';
     if (!query) return { error: 'missing "query"' };
+    if (!canSearch(query)) return { error: 'private_or_url_query', note: 'Use public search terms only. To read a public URL, use read_url.' };
+    const signal = ctx?.callSignal || ctx?.signal;
+    signal?.throwIfAborted();
     const maxResults = Math.max(1, Math.min(Number(args?.maxResults) || 5, 15));
     const locale = typeof args?.locale === 'string' ? args.locale : null;
     const freshness = typeof args?.freshness === 'string' ? args.freshness : undefined;
@@ -1204,11 +1208,14 @@ const web_search = {
       maxResults,
       locale,
       freshness,
-      domains: Array.isArray(args?.domains) ? args.domains : undefined,
-      excludeDomains: Array.isArray(args?.excludeDomains) ? args.excludeDomains : undefined,
-      userId: ctx?.userId || args?.userId || null,
-      signal: ctx?.signal,
+      domains: args?.domains,
+      excludeDomains: args?.excludeDomains,
+      userId: ctx?.userId || null,
+      signal,
     });
+    signal?.throwIfAborted();
+    if (searched.invalidScope) return { error: 'invalid_search_scope', results: [],
+      note: 'Use an array of public domains without paths for each site filter.' };
     const { provider, providers, cached, attempts, latencyMs } = searched;
     let results = searched.results;
     // RLCD × Jev: score every hit against the question, drop the irrelevant
@@ -1220,18 +1227,22 @@ const web_search = {
       const webFilter = require('../rlcd/jev-web-filter');
       // eslint-disable-next-line global-require
       const rlcd = require('../rlcd');
-      const filtered = await webFilter.filterResults({ query, results, chatId: args?.chatId || null, ledger: rlcd.ledger });
+      const filtered = await webFilter.filterResults({ query, results, chatId: ctx?.chatId || null, ledger: rlcd.ledger });
       if (filtered) {
         results = filtered.results;
         jev = { dropped: filtered.dropped, scores: filtered.scores, latencyMs: filtered.latencyMs };
       }
     } catch (_) { /* filter is best-effort */ }
+    signal?.throwIfAborted();
     // Zero results is NOT an error, but weaker models (the free default
     // llama-3.1-8b) tend to hallucinate sources, stall, or re-run the same
     // query when they get an empty list with no guidance. A directive note
     // steers them to pivot or answer honestly instead of looping.
-    const note = searched.rateLimited ? searched.note : results.length === 0
-      ? 'No results from any provider. Do NOT repeat the same query — rephrase it (fewer or different keywords, drop quotes, try synonyms or a broader angle), or answer from prior knowledge while clearly stating you could not find live web sources.'
+    const unavailable = !results.length && attempts?.length && !attempts.some(attempt => attempt.ok);
+    const note = searched.rateLimited ? searched.note : unavailable
+      ? 'The search providers did not respond. Report this limitation. Do NOT repeat the same query or cite this lookup as evidence.'
+      : results.length === 0
+      ? 'No results from any provider. Do NOT cite this lookup as evidence. Do NOT repeat the same query — rephrase it (fewer or different keywords, drop quotes, try synonyms or a broader angle), or answer from prior knowledge while clearly stating you could not find live web sources.'
       : undefined;
     // Return structured JSON (not a concatenated string) so the model can
     // cite individual URLs rather than treat the whole response as prose.
@@ -1274,8 +1285,8 @@ const read_url = {
     url: 'string (required — absolute http(s) URL)',
     maxChars: 'number (optional, default 12000, max 50000)',
   },
-  async handler(args) {
-    return readUrlSkill.execute(args || {});
+  async handler(args, ctx = {}) {
+    return readUrlSkill.execute(args || {}, { signal: ctx.callSignal || ctx.signal });
   },
 };
 

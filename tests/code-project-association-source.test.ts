@@ -24,8 +24,10 @@ test("direct CodexProject routes are hydrated before launching an agent", () => 
   const directSwitch = workspaceContext.indexOf('if (target.id.startsWith("codex:"))')
   const regularSwitch = workspaceContext.indexOf('if (target.kind === "project")')
   assert.ok(directSwitch >= 0 && regularSwitch > directSwitch)
-  assert.match(workspaceContext, /persistWorkspaceCodexProject\(workspaceId, project\.id\)/)
-  assert.match(workspaceContext, /setActiveCodexProject\(project\.id\)/)
+  const direct = workspaceContext.slice(directSwitch, regularSwitch)
+  assert.match(direct, /await codexApi\.getProject\(target\.id\.slice\(6\)\)/)
+  assert.match(direct, /persistWorkspaceCodexProject\(workspaceStorageKey\(workspaceId, ownerId\), project\.id\)/)
+  assert.match(direct, /setActiveCodexProject\(project\.id, ownerId\)/)
 })
 
 test("404s stay actionable and do not silently become a deterministic build", () => {

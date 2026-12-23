@@ -1,4 +1,5 @@
 import { isExplicitDocumentRequest, isSoftwareBuildRequest } from './software-build-intent'
+import documentEditingPolicy from '../backend/src/services/document-editing/client-policy.json'
 
 export type DocumentChatFormat = 'docx' | 'xlsx' | 'pptx' | 'pdf' | 'svg' | 'csv' | 'html' | 'md'
 export type DocumentChatComplexity = 'simple' | 'standard' | 'high' | 'stress'
@@ -31,21 +32,11 @@ const normalize = (value: string) =>
     .replace(/\s+/g, ' ')
     .trim()
 
-const DOCUMENT_EDITING_POLICY = [
-  'SiraGPT document editing policy:',
-  '- If uploaded files are present and the user says "mi Word", "mi Excel", "en su Excel", "este documento", or asks to modify/improve/rewrite/fix content, treat the uploaded file as the source document to preserve.',
-  '- Never overwrite or mutate the original upload. Always generate a new downloadable file in the same format unless the user explicitly asks for a different format.',
-  '- Preserve the original structure as much as the available renderer allows: logos/images, tables, sheet names, formulas, styles, section order, headers, footers, and slide layout.',
-  '- Make only the requested edits; do not redesign unrelated parts of the file.',
-  '- If the user asks to apply corrections, improve, add, remove, replace, complete, format, or convert, perform the edit and return the downloadable file; do not stop at prose suggestions.',
-  '- If the user asks for several edits in one message, consolidate them into one edited output file unless they explicitly ask for multiple files.',
-  '- If no source file is present and the user asks to create a Word/Excel/PowerPoint/PDF/SVG/CSV/Markdown file, create a new downloadable file in the requested format.',
-  '- When exact binary/layout preservation is not technically possible, state the limitation briefly and still return the best reconstructed editable document.',
-].join('\n')
+const DOCUMENT_EDITING_POLICY = documentEditingPolicy.join('\n')
 
 function withDocumentEditingPolicy(prompt: string, fileIds: string[]) {
   if (fileIds.length === 0) return prompt
-  return `${prompt}\n\n---\n${DOCUMENT_EDITING_POLICY}`
+  return prompt + DOCUMENT_EDITING_POLICY
 }
 
 export function detectDocumentChatFormat(prompt: string): DocumentChatFormat {

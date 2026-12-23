@@ -76,6 +76,68 @@ test('agent task artifacts: ids are scoped per owner and chat', () => {
   assert.notEqual(first.id, second.id);
 });
 
+test('agent task artifacts: equal edited copies retain their upload, parent and input across replays', async () => {
+  const { word, p, run, digest } = require('./helpers/synthetic-word');
+  const { materializeArtifactSource } = require('../src/services/agents/artifact-local-source');
+  const draft = text => word(p(run(text)));
+  const output = draft('Texto común');
+  const base = { ownerUserId: 'owner', chatId: 'thread', filename: 'Notas.docx',
+    base64: output.toString('base64'), category: 'agent_artifact' };
+  const inputA = digest(draft('Borrador A')), inputB = digest(draft('Borrador B'));
+  const proof = (sourceFileId, inputSha256, parentArtifactId = null) => ({
+    ok: true, passed: true, inputSha256, outputSha256: digest(output),
+    documentEdit: { sourceFileId, sourceFilename: 'Notas.docx', parentArtifactId },
+  });
+  const proofs = [
+    proof('upload-a', inputA), proof('upload-b', inputA), proof('upload-b', inputB),
+    proof('upload-a', inputA, '1111111111111111'), proof('upload-a', inputA, '2222222222222222'),
+  ];
+  const saved = proofs.map(validation => saveArtifact({ ...base, validation }));
+  assert.equal(new Set(saved.map(a => a.id)).size, proofs.length);
+  assert.equal(saveArtifact({ ...base, validation: { ...proofs[0], elapsedMs: 35 } }).id, saved[0].id);
+  for (const scope of [{ ownerUserId: 'peer' }, { chatId: 'other' }]) {
+    assert.notEqual(saveArtifact({ ...base, ...scope, validation: proofs[0] }).id, saved[0].id);
+  }
+  for (const [i, artifact] of saved.entries()) {
+    const copy = await materializeArtifactSource({ id: artifact.id, artifactDir: process.env.AGENT_ARTIFACT_DIR,
+      ownerUserId: base.ownerUserId, expectedEditHash: proofs[i].outputSha256 });
+    assert.ok(copy.ok);
+    try {
+      assert.equal(copy.metadata.filename, base.filename);
+      assert.deepEqual(copy.metadata.validation.documentEdit, proofs[i].documentEdit);
+      assert.equal(copy.metadata.validation.inputSha256, proofs[i].inputSha256);
+      assert.deepEqual(fs.readFileSync(copy.sourcePath), output);
+    } finally { await copy.cleanup(); }
+  }
+});
+
+test('agent task artifacts: a new edit cannot displace an existing historical download', async () => {
+  const { materializeArtifactSource } = require('../src/services/agents/artifact-local-source');
+  const { digest } = require('./helpers/synthetic-word');
+  const bytes = Buffer.from('Texto final');
+  const base = { filename: 'Informe.txt', base64: bytes.toString('base64'), category: 'agent_artifact',
+    ownerUserId: 'owner', chatId: 'legacy' };
+  const validation = { ok: true, passed: true,
+    documentEdit: { sourceFileId: 'previous', sourceFilename: base.filename, parentArtifactId: null } };
+  const original = saveArtifact({ ...base, validation });
+  const expected = INTERNAL.artifactIdFor(Buffer.concat([Buffer.from(base.filename), bytes]), 'owner:legacy:');
+  assert.equal(original.id, expected);
+  const modern = { ...validation, inputSha256: digest(Buffer.from('Texto inicial')), outputSha256: digest(bytes) };
+  for (const oldProof of [validation, modern]) {
+    // Both historical receipt formats used the same filename + bytes key.
+    const index = INTERNAL.metadataPathFor(original.id);
+    const prior = { ...JSON.parse(fs.readFileSync(index)), validation: oldProof };
+    fs.writeFileSync(index, JSON.stringify(prior));
+    const fresh = saveArtifact({ ...base, validation: modern });
+    assert.notEqual(fresh.id, expected);
+    assert.deepEqual(JSON.parse(fs.readFileSync(index)), prior);
+    const old = await materializeArtifactSource({ id: expected, ownerUserId: base.ownerUserId,
+      artifactDir: process.env.AGENT_ARTIFACT_DIR });
+    assert.ok(old.ok);
+    try { assert.deepEqual(fs.readFileSync(old.sourcePath), bytes); } finally { await old.cleanup(); }
+  }
+});
+
 test('agent task artifacts: normalizes dangerous executable extensions before saving', () => {
   const artifact = saveArtifact({
     filename: 'quarterly-report.pdf.exe',

@@ -22,6 +22,14 @@ const FRONTEND_PACKAGES = Object.freeze({
 });
 
 let cachedImports = null;
+// Persist only the five presence flags for the two shipped lockfiles.
+// A different working directory can still be inspected without retaining it.
+const projectLocks = new Set([
+  path.resolve(__dirname, '../../../package-lock.json'),
+  path.resolve(__dirname, '../../../../package-lock.json'),
+]);
+const tracked = [BACKEND_PACKAGES.langsmith, ...Object.values(FRONTEND_PACKAGES)];
+const lockPresence = new Map();
 
 async function buildAgenticFrameworkStatus({
   tools = [],
@@ -32,8 +40,11 @@ async function buildAgenticFrameworkStatus({
   const imports = await inspectFrameworkImports();
   const langChainTools = await buildLangChainToolRegistry(tools);
   const semanticKernel = buildSemanticKernelSummary(tools);
-  const langSmith = buildLangSmithSummary();
-  const vercelAi = inspectFrontendPackages();
+  const cwd = process.cwd();
+  const current = packagesInLock(path.join(cwd, 'package-lock.json'));
+  const langSmith = buildLangSmithSummary(current.has(BACKEND_PACKAGES.langsmith)
+    || packagesInLock(path.join(cwd, 'backend', 'package-lock.json')).has(BACKEND_PACKAGES.langsmith));
+  const vercelAi = inspectFrontendPackages(current, packagesInLock(path.join(cwd, '..', 'package-lock.json')));
 
   return {
     version: 'siragpt-agentic-framework-stack-2026-04',
@@ -169,23 +180,23 @@ function buildSemanticKernelSummary(tools = []) {
   };
 }
 
-function buildLangSmithSummary() {
+function buildLangSmithSummary(installed) {
   const tracing = /^(1|true|yes)$/i.test(String(process.env.LANGSMITH_TRACING || process.env.LANGCHAIN_TRACING_V2 || ''));
   const hasKey = Boolean(process.env.LANGSMITH_API_KEY);
   return {
     package: BACKEND_PACKAGES.langsmith,
-    installed: hasPackageInBackendLock(BACKEND_PACKAGES.langsmith),
+    installed,
     enabled: tracing && hasKey,
     configured: { tracing, apiKey: hasKey, project: process.env.LANGSMITH_PROJECT || null },
     fallback: tracing && !hasKey ? 'local-events-no-langsmith-api-key' : null,
   };
 }
 
-function inspectFrontendPackages() {
+function inspectFrontendPackages(current, parent) {
   const packages = {};
   let ready = true;
   for (const [id, pkg] of Object.entries(FRONTEND_PACKAGES)) {
-    const installed = hasPackageInRootLock(pkg);
+    const installed = parent.has(pkg) || current.has(pkg);
     packages[id] = { package: pkg, installed };
     ready = ready && installed;
   }
@@ -198,22 +209,28 @@ function inspectFrontendPackages() {
   };
 }
 
-function hasPackageInBackendLock(pkg) {
-  return hasPackageInLock(path.join(process.cwd(), 'package-lock.json'), pkg)
-    || hasPackageInLock(path.join(process.cwd(), 'backend', 'package-lock.json'), pkg);
-}
-
-function hasPackageInRootLock(pkg) {
-  return hasPackageInLock(path.join(process.cwd(), '..', 'package-lock.json'), pkg)
-    || hasPackageInLock(path.join(process.cwd(), 'package-lock.json'), pkg);
-}
-
-function hasPackageInLock(lockPath, pkg) {
+function lockStamp(file) {
+  if (!projectLocks.has(file)) return null;
   try {
-    const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-    return Boolean(lock.packages?.[`node_modules/${pkg}`] || lock.dependencies?.[pkg]);
+    const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    return info?.isFile() ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':') : null;
   } catch {
-    return false;
+    return null;
+  }
+}
+
+function packagesInLock(file) {
+  const stamp = lockStamp(file);
+  const cached = lockPresence.get(file);
+  if (stamp && cached?.stamp === stamp) return cached.installed;
+  lockPresence.delete(file);
+  try {
+    const lock = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const installed = new Set(tracked.filter(pkg => lock.packages?.[`node_modules/${pkg}`] || lock.dependencies?.[pkg]));
+    if (stamp && stamp === lockStamp(file)) lockPresence.set(file, { stamp, installed });
+    return installed;
+  } catch {
+    return new Set();
   }
 }
 

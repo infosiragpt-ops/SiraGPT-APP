@@ -160,7 +160,15 @@ const meta = {
 const metaPath = path.join(root, payload.task.taskId + '.json');
 const temp = metaPath + '.' + process.pid + '.tmp';
 fs.writeFileSync(temp, JSON.stringify(meta), { mode: 0o600 });
-fs.renameSync(temp, metaPath);
+// The detached supervisor may have already published running or finished.
+// Link the complete starting record only when no status exists yet.
+try {
+  fs.linkSync(temp, metaPath);
+} catch (error) {
+  if (error.code !== 'EEXIST') throw error;
+} finally {
+  fs.unlinkSync(temp);
+}
 process.stdout.write(JSON.stringify(meta));
 `;
 
@@ -211,8 +219,12 @@ function verifyControl(meta) {
 }
 function load(id) {
   const files = pathsFor(id);
-  const meta = JSON.parse(fs.readFileSync(files.meta, 'utf8'));
+  let meta = JSON.parse(fs.readFileSync(files.meta, 'utf8'));
   if (!terminal.has(meta.status) && !isAlive(meta.pid)) {
+    // An exit may have published the final record between read and probe.
+    const latest = JSON.parse(fs.readFileSync(files.meta, 'utf8'));
+    if (terminal.has(latest.status) || latest.pid !== meta.pid) return { files, meta: latest };
+    meta = latest;
     meta.status = 'lost';
     meta.finishedAt = new Date().toISOString();
     meta.updatedAt = meta.finishedAt;
@@ -263,12 +275,17 @@ if (payload.op === 'list' || payload.op === 'cleanup') {
   const loaded = load(id);
   if (!terminal.has(loaded.meta.status)) {
     verifyControl(loaded.meta);
-    try { process.kill(-Number(loaded.meta.pid), 'SIGTERM'); } catch {
-      try { process.kill(Number(loaded.meta.pid), 'SIGTERM'); } catch {}
+    let sent = false;
+    try { sent = process.kill(-Number(loaded.meta.pid), 'SIGTERM'); } catch {
+      try { sent = process.kill(Number(loaded.meta.pid), 'SIGTERM'); } catch {}
     }
-    loaded.meta.status = 'stopping';
-    loaded.meta.updatedAt = new Date().toISOString();
-    atomicWrite(loaded.files.meta, loaded.meta);
+    // Only the supervisor publishes the stop transition. A stale control
+    // process must never replace an exit verdict with a pending state.
+    loaded.meta = load(id).meta;
+    if (!terminal.has(loaded.meta.status)) {
+      if (!sent) throw new Error('task_stop_failed');
+      if (loaded.meta.status !== 'timing_out') loaded.meta.status = 'stopping';
+    }
   }
   result = { task: loaded.meta };
 } else {

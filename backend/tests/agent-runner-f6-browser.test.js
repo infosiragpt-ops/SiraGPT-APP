@@ -525,14 +525,21 @@ test('F6(e): real Playwright chromium reads and clicks through the a11y tree (of
   try {
     // eslint-disable-next-line global-require, import/no-unresolved
     pw = require('playwright');
-  } catch (_) {
+  } catch (err) {
+    if (process.env.SIRA_TEST_CHROMIUM) throw err;
     t.skip('playwright is not installed');
     return;
   }
+  const launchOptions = {
+    headless: true,
+    args: ['--disable-dev-shm-usage', '--host-resolver-rules=MAP * ~NOTFOUND'],
+    ...(process.env.SIRA_TEST_CHROMIUM ? { executablePath: process.env.SIRA_TEST_CHROMIUM } : {}),
+  };
   let probe = null;
   try {
-    probe = await pw.chromium.launch({ headless: true, args: ['--disable-dev-shm-usage'] });
+    probe = await pw.chromium.launch(launchOptions);
   } catch (err) {
+    if (process.env.SIRA_TEST_CHROMIUM) throw err;
     t.skip(`chromium binary not installed (${String(err && err.message).split('\n')[0]})`);
     return;
   }
@@ -549,7 +556,7 @@ test('F6(e): real Playwright chromium reads and clicks through the a11y tree (of
     // Wrap newContext so a fulfilling route sits UNDER the SSRF gate
     // (the gate uses route.fallback for safe URLs) — fully offline.
     launch: async (playwright) => {
-      const browser = await playwright.chromium.launch({ headless: true, args: ['--disable-dev-shm-usage'] });
+      const browser = await playwright.chromium.launch(launchOptions);
       const origNewContext = browser.newContext.bind(browser);
       browser.newContext = async (opts) => {
         const context = await origNewContext(opts);
@@ -602,4 +609,88 @@ test('F6: web tool definitions are well-formed and document the untrusted-data c
   const browser = WEB_TOOL_DEFINITIONS.find((d) => d.function.name === 'browser_act');
   assert.deepEqual(browser.function.parameters.required, ['action']);
   assert.ok(browser.function.parameters.properties.action.enum.includes('click'));
+});
+
+test('Coding search scopes the request to the bound user, filters results before counting and trusts no snippet', async () => {
+  const seen = [];
+  const stop = new AbortController();
+  const web = makeWebToolExecutors({ userId: 'Owner', search: async (query, opts) => {
+    seen.push({ query, ...opts });
+    return { provider: 'fixture', results: [
+      { title: 'Blocked', url: 'https://docs.example.org/?token=fixture' },
+      { title: 'Other', url: 'https://fake-docs.example.org/' },
+      { title: 'Local', url: 'http://127.0.0.1' },
+      { title: 'Guide', url: 'https://docs.example.org/guide#summary', date: '2026-01-03', snippet: 'Public fact' },
+    ] };
+  } });
+  const out = await web.web_search({ query: 'Guide', max_results: 1, site: 'Docs.example.org', freshness: 'month', userId: 'Other' },
+    { signal: stop.signal, userId: 'Other' });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].signal, stop.signal);
+  assert.equal(seen[0].userId, 'Owner');
+  assert.deepEqual(seen[0].domains, ['docs.example.org']);
+  assert.equal(seen[0].freshness, 'month');
+  const payload = JSON.parse(out.slice(out.indexOf(UNTRUSTED_BEGIN) + UNTRUSTED_BEGIN.length, out.indexOf(UNTRUSTED_END)).trim());
+  assert.equal(payload.count, 1);
+  assert.deepEqual(payload.results, [
+    { title: 'Guide', url: 'https://docs.example.org/guide', date: '2026-01-03', snippet: 'Public fact', source: 'fixture', untrusted: true },
+  ]);
+});
+
+test('Coding search rejects private or invalid requests before calling a provider and returns bounded diagnostics', async () => {
+  let calls = 0;
+  const web = makeWebToolExecutors({ search: async () => {
+    calls++;
+    throw new Error('provider/upstream?query=fixture');
+  } });
+  for (const args of [{ query: 'https://localhost/' }, { query: 'demo@example.org' }, { query: 'xyz'.repeat(200) },
+    { query: 'Guide', site: 'example.com?token=fixture' }, { query: 'Guide', site: '127.0.0.1' },
+    { query: 'Guide', freshness: 'next year' }]) {
+    assert.match(await web.web_search(args), /^ERROR:/);
+  }
+  assert.equal(calls, 0);
+  const failure = await web.web_search({ query: 'Guide' });
+  assert.equal(calls, 1);
+  assert.match(failure, /^ERROR:/);
+  assert.doesNotMatch(failure, /fixture|upstream/);
+  const outage = makeWebToolExecutors({ search: async () => ({ results: [], attempts: [{ ok: false }] }) });
+  assert.match(await outage.web_search({ query: 'Guide' }), /^ERROR:/);
+});
+
+test('Stop reaches the Coding search provider and releases a pending DNS lookup without a fetch', async () => {
+  const blocked = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  const lookup = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const ctrl = new AbortController();
+  const called = [];
+  const web = makeWebToolExecutors({
+    search: async (_query, { signal }) => {
+      ready.resolve(signal);
+      return blocked.promise;
+    },
+    fetch: async () => { called.push('fetch'); return new Response('should not start'); },
+    lookup: async () => { started.resolve(); return lookup.promise; },
+  });
+  const search = web.web_search({ query: 'Guide' }, { signal: ctrl.signal });
+  const page = web.web_fetch({ url: 'https://docs.example.org/' }, { signal: ctrl.signal });
+  const [signal] = await Promise.all([ready.promise, started.promise]);
+  ctrl.abort();
+  let expire;
+  try {
+    const done = await Promise.race([
+      Promise.allSettled([search, page]),
+      new Promise(resolve => { expire = setTimeout(() => resolve(null), 400); }),
+    ]);
+    assert.ok(done, 'both operations must release before DNS or search responds');
+    assert.equal(signal?.aborted, true);
+    assert.deepEqual(done.map(row => row.status), ['rejected', 'rejected']);
+  } finally {
+    clearTimeout(expire);
+    blocked.resolve({ results: [] });
+    lookup.resolve([{ address: '93.184.216.34', family: 4 }]);
+    await Promise.allSettled([search, page]);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.deepEqual(called, []);
 });

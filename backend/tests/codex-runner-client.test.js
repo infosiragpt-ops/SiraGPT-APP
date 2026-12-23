@@ -207,7 +207,41 @@ test('editor client preserves scope and revision on read/save without changing l
   assert.equal(calls[0].url, 'http://runner:4097/workspace/file?project=p1&path=src%2Fa%20b.ts&editor=true');
   const file = { path: 'src/app.ts', content: 'new', expectedRevision: 'a'.repeat(64) };
   await client.saveEditorFile('p1', file);
+  assert.equal(calls[1].url, 'http://runner:4097/workspace/editor/save');
   assert.deepEqual(calls[1].body, { project: 'p1', editor: true, files: [file] });
   await client.writeFiles('p1', [{ path: 'legacy.ts', content: 'imported' }]);
   assert.deepEqual(calls[2].body, { project: 'p1', files: [{ path: 'legacy.ts', content: 'imported' }] });
+});
+
+test('editor writes cannot fall back to an unconditional batch save on an older runner', async () => {
+  const { impl, calls } = fakeFetch(() => jsonResponse({ ok: false, error: 'not_found' }, 404));
+  const client = createRunnerClient({ fetchImpl: impl, baseUrl: 'http://runner:4097' });
+  await assert.rejects(client.saveEditorFile('p1', { path: 'app.js', expectedRevision: null, content: 'new' }));
+  assert.deepEqual(calls.map(c => c.url), ['http://runner:4097/workspace/editor/save']);
+});
+
+test('search sends only whitelisted options in the POST body and keeps the selected project', async () => {
+  const { impl, calls } = fakeFetch(() => jsonResponse({ ok: true, hits: [] }));
+  const client = createRunnerClient({ fetchImpl: impl, baseUrl: 'http://runner:4097' });
+  const options = { query: 'nota.final', paths: ['src/nota.ts'], matchCase: true, wholeWord: false };
+  await client.searchEditorFiles('p1', { ...options, project: 'other', run: 'other' });
+  assert.equal(calls[0].url, 'http://runner:4097/workspace/editor/search');
+  assert.equal(calls[0].method, 'POST');
+  assert.deepEqual(calls[0].body, { ...options, project: 'p1' });
+});
+
+test('search plan fixes the helper action, supplies paths on stdin and validates the precise workspace', () => {
+  const { editorSearchPlan } = require('../../scripts/code-runner-utils');
+  const query = { paths: ['src/índice.js'], query: 'cargo', matchCase: false, wholeWord: true };
+  const input = { ...query, project: 'p1', run: 'turn-1', args: ['unknown'] };
+  const plan = editorSearchPlan(input);
+  assert.equal(plan.id, 'p1');
+  assert.equal(plan.runId, 'turn-1');
+  assert.deepEqual(plan.args, ['search-editor']);
+  assert.deepEqual(JSON.parse(plan.input), query);
+  for (const bad of [{ project: ['p1'] }, { run: '' }, { project: ' p1' }, { run: '../../' }, { paths: [{}] },
+    { paths: ['/etc/file'] }, { paths: ['a/../b'] }, { paths: ['same', 'same'] }, { paths: ['a'.repeat(501)] },
+    { query: {} }, { query: 'a'.repeat(129) }, { matchCase: 'no' }]) {
+    assert.equal(editorSearchPlan({ ...input, ...bad }), null);
+  }
 });

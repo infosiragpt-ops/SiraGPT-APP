@@ -29,7 +29,11 @@ function depsFromCtx(ctx) {
   const deps = {};
   if (override.db) deps.db = override.db;
   if (override.runner) deps.runner = override.runner;
-  if (override.binding) deps.binding = override.binding;
+  if (ctx?.codingWorkspace?.projectId) {
+    deps.binding = require('../codex/project-tool-scope').toolBinding(ctx,
+      override.binding || require('../codex/project-chat-binding'));
+    if (!deps.db && ctx.prisma) deps.db = ctx.prisma;
+  } else if (override.binding) deps.binding = override.binding;
   if (override.projectService) deps.projectService = override.projectService;
   if (override.githubApi !== undefined) deps.githubApi = override.githubApi;
   if (override.env) deps.env = override.env;

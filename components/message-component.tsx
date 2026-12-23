@@ -1,14 +1,18 @@
 "use client"
 
 import * as React from "react"
+import NextImage from "next/image"
 import { RequestBriefLine, extractRequestBrief } from "@/components/chat/request-brief-line";
+import { answerSource, type AnswerSource } from "@/lib/chat/answer-source"
+import { extractMemory, extractWebSources } from "@/lib/chat/message-sources"
 import { RichUserText } from "@/components/chat/rich-user-text";
 import { ImageActionMenu } from "@/components/chat/image-action-menu";
 import { useState, useEffect, useMemo, useCallback, useRef } from "react"
 import { useTranslations } from "next-intl"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import { cn, downloadHref, downloadUrlAsFile } from "@/lib/utils"
+import { cn, downloadUrlAsFile } from "@/lib/utils"
+import { notifyDownloadFailure } from "@/components/doc/version-notice"
 import { collapseStackedLetters } from "@/lib/chat-input-normalize"
 import dynamic from "next/dynamic"
 import type { AttachmentLike } from "@/components/viewers/UnifiedDocumentViewer"
@@ -29,6 +33,9 @@ function prewarmUnifiedDocumentPreview(attachment: AttachmentLike): void {
 import { FileProcessingBadge } from "@/components/file-processing-badge"
 import { InteractiveArtifact, extractArtifact } from "@/components/artifact/InteractiveArtifact"
 import { AgenticStepsRenderer } from "@/components/agentic-steps"
+import { taskFailure } from "@/lib/agent-task-outcome"
+import { recordedTaskActivity } from "@/lib/agent-task-activity"
+import type { AgentTaskState } from "@/lib/agent-task-service"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 
 import { Badge } from "@/components/ui/badge"
@@ -40,8 +47,9 @@ import {
     ThumbsUp, ThumbsDown, Share2, Play, Pause, Download,
     Video, AlertCircle, CheckCircle, RefreshCw, Wand2, Video as VideoIcon,
     Sparkles, Eye, Presentation as PresentationIcon,
-    ExternalLink, Mail, X, Brush, Maximize2
+    ExternalLink, Mail, X, Brush, Maximize2, CircleStop
 } from "lucide-react"
+import { isStopPlaceholder, stoppedReply } from "@/lib/chat/stopped-reply"
 import {
     Dialog,
     DialogContent,
@@ -57,12 +65,11 @@ import { authenticatedFetch } from "@/lib/authenticated-fetch"
 import { useVoiceControls } from './voice-controls';
 import { getNaturalSpeechEngine, isSpeechSupported } from '@/lib/speech/natural-speech-engine';
 import { buildSpokenResponseSummary } from '@/lib/voice/spoken-response-summary';
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { markdownRehypePlugins, markdownRemarkPlugins } from '@/components/markdown/chat-markdown'
 import { PerformanceOptimizer } from "@/lib/performance-optimizer"
-import { markdownRehypePlugins, markdownRemarkPlugins } from '@/lib/markdown-sanitize'
 import { normalizeMathDelimiters } from '@/lib/markdown/normalize-math'
 import MemoMarkdownBlock from '@/components/markdown/memo-markdown-block'
-import { splitStableHead } from '@/lib/markdown-block-split'
+import { streamingMarkdownBlocks } from '@/lib/markdown-block-split'
 import { repairStreamingTail } from '@/lib/markdown/repair-streaming-tail'
 import { DownloadButtons } from './download-buttons';
 import TableControls from './TableControls';
@@ -97,6 +104,7 @@ import { OWNED_ELSEWHERE_PHASES } from "@/lib/chat/live-progress";
 import ActivityRail from "./activity-rail"
 import ThinkingTrace from "./thinking-trace"
 import AgentTrace from "./agent-trace"
+import { extractAgentTrace } from "@/lib/chat/agent-trace-events"
 import MessageActionRail, { formatRelativeTimeEs } from "./MessageActionRail"
 import SourcesChip from "./SourcesChip"
 import ComputerUseReasoning from "./ComputerUseReasoning"
@@ -105,6 +113,10 @@ import { appendUploadAuthToken, resolveImageAttachmentCandidates, resolveImageAt
 import { getAttachmentLocalFile, toDocumentViewerAttachment } from "@/lib/document-viewer-attachment"
 import { OfficeFileIcon, officeKindForMime, officeKindForName, officeKindLabel } from "@/components/office-file-icon"
 import { isImageOnlyMessageForRender } from "@/lib/message-render-policy"
+import { ExcerptAnswer } from "@/components/chat/excerpt-answer"
+import { ReaderQuestionMessage } from "@/components/chat/reader-question-message"
+import { quoteSource, splitQuoteMessage } from "@/lib/agentes-coding/quote-message"
+import { documentRevision, isDocumentReply, type RevisionDispatch } from "@/lib/document-revisions"
 import { contentWithoutHiddenImages, parseMessageFilesForRender } from "@/lib/chat/message-rendering"
 import { imageAssetForRenderedFile, imageAssetsFromMessages, type WorkspaceImage } from "@/lib/image-workspace"
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
@@ -136,84 +148,11 @@ const truncateUrl = (url: unknown, maxLength: number = 30) => {
     return path ? `${domain}/${truncatedPath}` : domain;
 };
 
-// Extract web-search sources for the ChatGPT-style "Fuentes" chip. Live
-// turns attach `sources`/`searchActivity` to the message during streaming;
-// reloaded turns carry them inside the persisted `metadata` JSON
-// (webSources / webSearchMeta). This reads whichever is available.
-const extractWebSources = (message: any): { sources: any[]; activity: any } => {
-    let sources = Array.isArray(message?.sources) ? message.sources : [];
-    let activity = message?.searchActivity || null;
-    if (!sources.length || !activity) {
-        try {
-            const meta = typeof message?.metadata === 'string'
-                ? JSON.parse(message.metadata)
-                : (message?.metadata && typeof message.metadata === 'object' ? message.metadata : {});
-            if (!sources.length && Array.isArray(meta?.webSources)) sources = meta.webSources;
-            if (!activity && meta?.webSearchMeta) activity = meta.webSearchMeta;
-        } catch { /* malformed metadata — ignore */ }
-    }
-    return { sources, activity };
-};
-
 // Claude-style extended thinking. Live turns accumulate `message.reasoning`
 // (+ `reasoningStreaming` / `reasoningToolCalls`) from the typed SSE frames;
 // reloaded turns carry `reasoning` as a first-class column on the Message row
 // and the thinking duration inside the persisted metadata JSON
 // (`reasoningDurationMs`).
-// Agent harness (AgentTrace): live turns carry `agentSteps`/`agentRun`
-// straight on the message (typed SSE frames); historically loaded messages
-// hydrate from the persisted `agentMetadata` column (compact projection
-// written by the backend next to the agent_steps rows).
-const extractAgentTrace = (message: any): {
-    steps: any[];
-    run: any | null;
-    permission: any | null;
-} => {
-    if (Array.isArray(message?.agentSteps) && message.agentSteps.length > 0) {
-        return {
-            steps: message.agentSteps,
-            run: message?.agentRun || null,
-            permission: message?.agentPermission || null,
-        };
-    }
-    const meta = message?.agentMetadata;
-    const parsed = meta && typeof meta === 'string'
-        ? (() => { try { return JSON.parse(meta); } catch { return null; } })()
-        : (meta && typeof meta === 'object' ? meta : null);
-    if (parsed && Array.isArray(parsed.steps)) {
-        const steps = parsed.steps
-            .filter((s: any) => s && s.type === 'tool_call')
-            .map((s: any, i: number) => ({
-                id: `hist_${s.stepIndex ?? i}`,
-                blockIndex: s.stepIndex ?? i,
-                seq: i,
-                type: 'tool_call',
-                name: s.toolName || 'tool',
-                humanDescription: s.humanDescription,
-                args: s.argsPreview,
-                preview: s.resultPreview,
-                status: s.status === 'running' ? 'interrupted' : (s.status || 'completed'),
-                isError: Boolean(s.isError),
-                durationMs: s.durationMs,
-                ...(s.search && typeof s.search === 'object' ? { search: s.search } : {}),
-            }));
-        return {
-            steps,
-            run: {
-                status: parsed.status === 'interrupted' ? 'interrupted' : 'completed',
-                toolCalls: parsed.toolCalls,
-                errors: parsed.errors,
-                durationMs: parsed.durationMs,
-                tokensEstimate: parsed.tokensEstimate,
-                costUsdEstimate: parsed.costUsdEstimate ?? null,
-                stoppedReason: parsed.stoppedReason ?? null,
-            },
-            permission: null,
-        };
-    }
-    return { steps: [], run: null, permission: null };
-};
-
 const extractReasoning = (message: any): {
     reasoning: string;
     reasoningStreaming: boolean;
@@ -236,24 +175,6 @@ const extractReasoning = (message: any): {
         reasoningDurationMs,
         reasoningToolCalls: Array.isArray(message?.reasoningToolCalls) ? message.reasoningToolCalls : [],
     };
-};
-
-// Mirror of extractWebSources for autonomously-recalled memory: live turns
-// attach `message.memory`; reloaded turns carry it inside the persisted
-// metadata JSON as `memory` (+ `memoryMeta`).
-const extractMemory = (message: any): { memory: any[]; memoryMeta: any } => {
-    let memory = Array.isArray(message?.memory) ? message.memory : [];
-    let memoryMeta = message?.memoryMeta || null;
-    if (!memory.length || !memoryMeta) {
-        try {
-            const meta = typeof message?.metadata === 'string'
-                ? JSON.parse(message.metadata)
-                : (message?.metadata && typeof message.metadata === 'object' ? message.metadata : {});
-            if (!memory.length && Array.isArray(meta?.memory)) memory = meta.memory;
-            if (!memoryMeta && meta?.memoryMeta) memoryMeta = meta.memoryMeta;
-        } catch { /* malformed metadata — ignore */ }
-    }
-    return { memory, memoryMeta };
 };
 
 const NON_IMAGE_EXTENSIONS = new Set([
@@ -361,7 +282,7 @@ const extractRenderableAgentTaskContent = (content: string) => {
     // what mounts AgenticStepsRenderer -> the artifact cards (Word/PDF
     // download). Collapsing to plain text alone made every finished
     // document edit lose its file card.
-    let state: { done?: boolean; error?: unknown; finalText?: string; artifacts?: unknown[] } | null = null;
+    let state: Partial<AgentTaskState> | null = null;
     try {
         state = JSON.parse(match[1]);
     } catch {
@@ -370,11 +291,15 @@ const extractRenderableAgentTaskContent = (content: string) => {
     const hasArtifacts = Array.isArray(state?.artifacts) && state.artifacts.length > 0;
 
     const trailing = raw.slice(match[0].length).trim();
-    if (trailing) return hasArtifacts ? `${trailing}\n\n${match[0].trim()}` : trailing;
+    const failed = Boolean(state?.error || taskFailure(state));
+    // Keep the controls of interrupted tasks and the public activity
+    // summary of a finished task, including a text-only research result.
+    const keepCard = hasArtifacts || failed || recordedTaskActivity(state).length > 0;
+    if (trailing) return keepCard ? `${trailing}\n\n${match[0].trim()}` : trailing;
 
     const finalText = typeof state?.finalText === "string" ? state.finalText.trim() : "";
-    if (state?.done && !state?.error && finalText) {
-        return hasArtifacts ? `${finalText}\n\n${match[0].trim()}` : finalText;
+    if (state?.done && !failed && finalText) {
+        return keepCard ? `${finalText}\n\n${match[0].trim()}` : finalText;
     }
 
     return raw;
@@ -471,7 +396,7 @@ function VideoCardStill({ url, variant }: { url: string; variant: "poster" | "th
         return <VideoCardFilmPlaceholder variant={variant} />;
     }
     return (
-        <img
+        <NextImage unoptimized width={variant === "poster" ? 640 : 32} height={variant === "poster" ? 360 : 32}
             src={src}
             alt=""
             className={variant === "poster" ? "video-liquid-poster" : "video-liquid-thumb"}
@@ -520,7 +445,7 @@ function UserChatImage({ file, chatId, messageId, onOpen }: { file: any; chatId?
                 aria-label={`Ampliar imagen ${file.name || file.originalName || ""}`.trim()}
                 className="block max-w-full p-0 rounded-lg cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
             >
-                <img
+                <NextImage unoptimized width={960} height={720}
                     src={imageUrl}
                     alt={file.name || file.originalName || "Image"}
                     className="chat-user-image max-h-[350px] rounded-lg hover:opacity-90 transition-opacity"
@@ -690,10 +615,10 @@ const ChartDisplay = ({ files, fullResponse, onImageClick }: { files: any[], ful
     if (imageUrl) {
         return (
             <div className="mt-3 relative inline-block w-full group/chart">
-                <img
+                <NextImage unoptimized width={960} height={720}
                     src={imageUrl}
                     alt="Generated chart"
-                    className="max-w-full h-auto rounded-lg cursor-pointer hover:opacity-90 transition-opacity"
+                    className="w-auto max-w-full h-auto rounded-lg cursor-pointer hover:opacity-90 transition-opacity"
                     onClick={() => onImageClick?.(imageUrl)}
                 />
 
@@ -1035,11 +960,11 @@ const GeneratedImageCard = ({
             onPointerCancel={() => setDragStart(null)}
         >
             <div className="relative overflow-hidden rounded-xl">
-                <img
+                <NextImage unoptimized width={1024} height={1024}
                     src={src}
                     alt={`Generated image ${index + 1}`}
                     className={cn(
-                        "block max-w-full h-auto max-h-[250px] sm:max-h-[400px] object-contain transition duration-200",
+                        "block w-auto max-w-full h-auto max-h-[250px] sm:max-h-[400px] object-contain transition duration-200",
                         editMode ? "select-none opacity-90" : "cursor-pointer hover:opacity-95"
                     )}
                     loading="lazy"
@@ -1109,6 +1034,7 @@ const getNodeText = (node: any): string => {
 type ExpandedTablePayload = { headers: string[]; rows: string[][]; title: string };
 
 type MessageMarkdownProps = {
+    chatId?: string | null;
     content: string;
     /** Full message content (TableControls export) — not the displayed slice. */
     fullContent: string;
@@ -1130,6 +1056,7 @@ type MessageMarkdownProps = {
 // Shiki highlighting back to plain <pre>, and clearing text selections.
 const MessageMarkdown = React.memo(function MessageMarkdown({
     content: rawContent,
+    chatId,
     fullContent,
     messageId,
     role,
@@ -1182,7 +1109,7 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
                     // message, the sentinel contributes only its artifacts —
                     // one timeline, not two. Never mount on the user bubble.
                     if (role !== "ASSISTANT") return null;
-                    return <AgenticStepsRenderer state={state} hideSteps={hasAgentTrace} onDocumentPreview={onDocumentPreview} role={role} messageId={messageId} />;
+                    return <AgenticStepsRenderer chatId={chatId} state={state} hideSteps={hasAgentTrace} onDocumentPreview={onDocumentPreview} role={role} messageId={messageId} />;
                 } catch {
                     return null;
                 }
@@ -1208,7 +1135,7 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
                 {children}
             </code>
         );
-    }, [role, messageId, hasAgentTrace, onDocumentPreview, canPreview, onPreview]);
+    }, [role, chatId, messageId, hasAgentTrace, onDocumentPreview, canPreview, onPreview]);
 
     // Tag-renderers that don't depend on streaming/final mode. Kept
     // as a single useMemo so both maps reuse the same references and
@@ -1299,7 +1226,7 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
                     try {
                         const state = JSON.parse(codeString);
                         if (role !== "ASSISTANT") return null;
-                        return <AgenticStepsRenderer state={state} hideSteps={hasAgentTrace} onDocumentPreview={onDocumentPreview} role={role} messageId={messageId} />;
+                        return <AgenticStepsRenderer chatId={chatId} state={state} hideSteps={hasAgentTrace} onDocumentPreview={onDocumentPreview} role={role} messageId={messageId} />;
                     } catch {
                         return null;
                     }
@@ -1347,7 +1274,7 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
     // baseComponents is stable. hasAgentTrace flips once when the first
     // typed tool frame lands — the map must recompute then so the live
     // sentinel hands the timeline over to AgentTrace.
-    }), [baseComponents, onDocumentPreview, hasAgentTrace, role, messageId]);
+    }), [baseComponents, onDocumentPreview, hasAgentTrace, role, messageId, chatId]);
 
     // Final (post-streaming) map: enriches the table with controls
     // tied to the now-stable full message content. Recomputed only when
@@ -1441,16 +1368,7 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
                 onCopyCapture={handleRenderedCopy}
             >
             {(() => {
-                // While streaming, split the assistant content into a
-                // stable "head" (closed blocks) and a "live tail" so
-                // closed paragraphs/code/lists don't get re-parsed and
-                // re-rendered on every incoming token. The head is
-                // wrapped in a React.memo'd block that compares the
-                // content string and the components reference; both
-                // are stable across token deltas thanks to the
-                // streamingComponents useMemo above.
-                const isStreamingAssistant = isStreaming && role === 'ASSISTANT';
-                if (!isStreamingAssistant) {
+                if (!isStreaming || role !== 'ASSISTANT') {
                     return (
                         <ReactMarkdown
                             remarkPlugins={markdownRemarkPlugins}
@@ -1461,32 +1379,17 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
                         </ReactMarkdown>
                     );
                 }
-                const { head, tail } = splitStableHead(content);
-                if (!head) {
+                const blocks = streamingMarkdownBlocks(content);
+                return blocks.map((block, index) => {
+                    const text = index === blocks.length - 1 ? repairStreamingTail(block) : block;
+                    if (!text) return null;
                     return (
-                        <ReactMarkdown
-                            remarkPlugins={markdownRemarkPlugins}
-                            rehypePlugins={markdownRehypePlugins}
-                            components={components}
-                        >
-                            {repairStreamingTail(content)}
-                        </ReactMarkdown>
+                        <React.Fragment key={index}>
+                            {index > 0 ? "\n" : null}
+                            <MemoMarkdownBlock content={text} components={components} />
+                        </React.Fragment>
                     );
-                }
-                return (
-                    <>
-                        <MemoMarkdownBlock content={head} components={components} />
-                        {tail ? (
-                            <ReactMarkdown
-                                remarkPlugins={markdownRemarkPlugins}
-                                rehypePlugins={markdownRehypePlugins}
-                                components={components}
-                            >
-                                {repairStreamingTail(tail)}
-                            </ReactMarkdown>
-                        ) : null}
-                    </>
-                );
+                });
             })()}
             {isStreaming && role === 'ASSISTANT' ? (
                 <span
@@ -1512,14 +1415,18 @@ let speechEngineOwner: symbol | null = null;
 // their whole Markdown body behind the thesis card.
 const THESIS_MARKER_RE = /Initializing Thesis Generation|\*\*Searching Academic Sources\*\*|\*\*Generating Thesis Document\*\*|Thesis Generation Completed|\*\*Thesis Generation Error\*\*|Your comprehensive thesis has been generated/i;
 
-const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessageInChat, isStreaming, readonlyQueued = false, cloudProgress, onToggleSplitView, isGeneratingImage, onDocumentPreview, onAttachmentPreview, onImagePreview, onOpenSources, children }: {
+const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptId, readingPrompt, onReviewPrompt, onRevisionFocused, updateMessageInChat, isStreaming, readonlyQueued = false, cloudProgress, onToggleSplitView, isGeneratingImage, onDocumentPreview, onAttachmentPreview, onImagePreview, onOpenSources, onCreateDocument, children }: {
     message: any;
     user: any;
     onRegenerate: (messageId: string) => void;
+    reviewPromptId?: string;
+    readingPrompt?: string;
+    onReviewPrompt?: (id: string) => void;
+    onRevisionFocused?: () => void;
     /** Fork the conversation from this message into a new branch. Optional —
      *  the Branch action only renders when this is supplied. */
     onBranch?: (messageId: string) => void | Promise<void>;
-    updateMessageInChat: (messageId: string, newContent: string, files?: any[]) => void;
+    updateMessageInChat: (messageId: string, newContent: string, files?: any[]) => RevisionDispatch;
     isStreaming?: boolean;
     /** Unaccepted turns use the existing queue edit controls, not server message edits. */
     readonlyQueued?: boolean;
@@ -1529,6 +1436,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
     onDocumentPreview?: (target: DocumentPreviewTarget) => void;
     onAttachmentPreview?: (attachment: AttachmentLike, siblings: AttachmentLike[], index: number) => void;
     onImagePreview?: (asset: WorkspaceImage) => void;
+    onCreateDocument?: (answer: AnswerSource) => void;
     onOpenSources?: (payload: { sources: any[]; activity: any; memory?: any[]; memoryMeta?: any; messageId?: string }) => void;
     children?: React.ReactNode;
 }) => {
@@ -1547,6 +1455,37 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
     const [feedbackSent, setFeedbackSent] = useState(message.feedback || null);
     const [isEditing, setIsEditing] = useState(false);
     const [editedContent, setEditedContent] = useState(message.content);
+    const documentReply = isDocumentReply(message)
+    const tQuote = useTranslations("codingQuote")
+    const quoteTurn = quoteSource(message)
+    const quote = quoteTurn === "coding.quote" && message.role === "USER" ? splitQuoteMessage(message.content) : null
+    const revisionInput = useRef<HTMLTextAreaElement>(null)
+    const editTrigger = useRef<HTMLButtonElement>(null)
+    useEffect(() => {
+        if (readonlyQueued || quoteTurn || message.role !== "USER") return
+        if (onRevisionFocused && !isEditing) {
+            setEditedContent(message.content)
+            setIsEditing(true)
+            return
+        }
+        if (!isEditing || !revisionInput.current) return
+        revisionInput.current.scrollIntoView?.({ block: "center", behavior: "auto" })
+        revisionInput.current.focus({ preventScroll: true })
+        onRevisionFocused?.()
+    }, [isEditing, message.role, message.content, onRevisionFocused, readonlyQueued, quoteTurn])
+    const closeRevision = () => {
+        setIsEditing(false)
+        requestAnimationFrame(() => editTrigger.current?.focus({ preventScroll: true }))
+    }
+    const revision = isEditing ? documentRevision(message, editedContent) : null;
+    const editNotice = !isEditing ? "" : revision?.kind === "attached"
+      ? revision.names.length === 1 ? tMessageActions("revisionAttached", { name: revision.names[0] })
+        : tMessageActions("revisionMany", { count: revision.names.length })
+      : revision?.kind === "create" ? tMessageActions("revisionCreate")
+        : revision?.kind === "draft"
+          ? tMessageActions(revision.reason === "sources" ? "revisionSources" : revision.reason === "selection"
+            ? "revisionSelect" : revision.reason === "context" ? "revisionContext" : "revisionClarify")
+          : tMessageActions("reviseWarning");
     const [imageLoading, setImageLoading] = useState<{ [key: string]: boolean }>({});
     const [imageError, setImageError] = useState<{ [key: string]: boolean }>({});
     const [selectedImage, setSelectedImage] = useState<string | null>(null);
@@ -1669,6 +1608,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
     };
 
     const ErrorMessage = ({ onRegenerate }: { onRegenerate: (messageId: string) => void }) => {
+        const lookup = message.turnReview?.mode === "history"
         // The persisted error string (set by chat-context after a failed
         // generation) is now produced by normalizeAgentTaskErrorMessage,
         // so it's already user-friendly and Spanish. Display it inline
@@ -1684,16 +1624,16 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
             >
                 <AlertCircle className="h-4 w-4 shrink-0" />
                 <p className="text-sm font-medium">{friendly}</p>
-                <Button
+                {!documentReply && (!quoteTurn || lookup) && (!message.turnReview || lookup) && <Button
                     onClick={() => onRegenerate(message.id)}
                     variant="ghost"
                     size="sm"
                     className="ml-auto hover:bg-red-500/15"
-                    aria-label="Reintentar generación"
+                    aria-label={lookup ? "Comprobar historial" : "Reintentar generación"}
                 >
                     <RefreshCw className="h-4 w-4 mr-1" />
-                    Reintentar
-                </Button>
+                    {lookup ? "Comprobar historial" : "Reintentar"}
+                </Button>}
             </div>
         )
     };
@@ -1701,6 +1641,9 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
 
     const isAssistant = message.role === "ASSISTANT";
     const isUser = message.role === "USER";
+    const stopped = useMemo(() => stoppedReply({ role: message.role, metadata: message.metadata }), [message.role, message.metadata])
+    const unconfirmedStop = (message.metadata as { stopUnconfirmed?: boolean } | undefined)?.stopUnconfirmed === true
+    const emptyStop = stopped === "empty" || (stopped === "legacy" && isStopPlaceholder(message.content))
 
     // Ahem Condition: Kya yeh ek khali AI message hai?
     // Also treat messages that carry explicit SSE-driven progress
@@ -1712,7 +1655,8 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
     // showing both would duplicate the affordance.
     const reasoningView = extractReasoning(message);
     const agentTraceView = extractAgentTrace(message);
-    const hasAgentTrace = isAssistant && agentTraceView.steps.length > 0;
+    const hasAgentTrace = isAssistant && (agentTraceView.steps.length > 0 || Boolean(agentTraceView.permission) || Boolean(agentTraceView.run?.history)
+        || ["failed", "interrupted", "cancelled"].includes(agentTraceView.run?.status || ""));
     const hasLiveReasoning = isAssistant && (reasoningView.reasoningStreaming || (isStreaming && !!reasoningView.reasoning));
     // Claude-style activity timeline (backend `stage` frames). Live turns
     // carry it on the message; a reloaded AgentRunner turn replays the
@@ -1760,7 +1704,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
         }
         return null;
     })();
-    const isThinking = isAssistant && !message.error && !hasLiveReasoning && !message.content && (
+    const isThinking = isAssistant && !stopped && !message.error && !hasLiveReasoning && !message.content && (
       isStreaming || !!(message as any).progressStage
     );
     // const isThinking = isAssistant && message.content === null;
@@ -1800,37 +1744,6 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
         }
     };
 
-    // ── Recordar (memoria persistente del agente) ────────────────────────
-    // Pins this answer into the user's long-term memory document so future
-    // chats start already knowing it. Self-contained: hits the existing
-    // /memory endpoint via apiClient.addMemoryEntry — no parent plumbing,
-    // which also keeps it safe from the concurrent edits churning the big
-    // chat-interface file. We strip non-copyable artifact fences and cap the
-    // length so we store a clean, useful fact rather than a giant blob.
-    const handleRemember = async () => {
-        const raw = stripNonCopyableArtifactBlocks(extractRenderableAgentTaskContent(message.content || "")).trim();
-        if (!raw) {
-            toast.error("No hay contenido para recordar");
-            throw new Error("empty-remember");
-        }
-        // Memory entries are short facts; keep the most salient opening slice.
-        const MAX_MEMORY_CHARS = 1200;
-        const text = raw.length > MAX_MEMORY_CHARS ? `${raw.slice(0, MAX_MEMORY_CHARS - 1).trimEnd()}…` : raw;
-        try {
-            await apiClient.addMemoryEntry(text, "chat");
-            toast.success("Guardado en la memoria de tu agente", {
-                description: "Tus próximas conversaciones partirán recordando esto.",
-            });
-        } catch (err: any) {
-            const status = err?.status || err?.statusCode;
-            const detail = err?.errorData?.error || err?.message || "error desconocido";
-            console.error("[remember] failed:", { status, detail, messageId: message.id });
-            if (status === 401) toast.error("Tu sesión expiró. Inicia sesión de nuevo.");
-            else toast.error(`No se pudo guardar en memoria: ${detail}`);
-            throw err;
-        }
-    };
-
     const handleEditSave = async () => {
         if (readonlyQueued) return;
         if (editedContent.trim() === message.content || editedContent.trim() === "") {
@@ -1838,10 +1751,9 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
             return;
         }
         try {
-            // We only need to call editAndRegenerate, which now handles the API call.
-            // The files are passed from the original message to be preserved.
-            updateMessageInChat(message.id, editedContent, message.files);
-            toast.success("Mensaje actualizado, regenerando respuesta…");
+            const action = updateMessageInChat(message.id, editedContent, message.files);
+            if (action === "keep") return;
+            if (!action) toast.info("Regenerando respuesta…");
             setIsEditing(false);
         } catch (error) {
             toast.error("No se pudo actualizar el mensaje.");
@@ -2094,6 +2006,8 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
     const isPPTMessage = !!pptEntry
 
     const displayedContent = useMemo(() => {
+        if (emptyStop) return ""
+        if (quoteTurn) return typeof message.content === "string" ? message.content : ""
         let content = extractRenderableAgentTaskContent(message.content);
 
         // Check if there's a figma file (diagram)
@@ -2145,7 +2059,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
         }
 
         return contentWithoutHiddenImages(content, message.files);
-    }, [message.content, message.files, isPPTMessage, pptEntry, parsedFiles]);
+    }, [message.content, message.files, isPPTMessage, pptEntry, parsedFiles, emptyStop, quoteTurn]);
 
     const hasFigmaDiagram = useMemo(() => {
         return Array.isArray(parsedFiles) && parsedFiles.some((f: any) => f.type === 'figma');
@@ -3132,19 +3046,10 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                                         onClick={async () => {
                                                             try {
                                                                 if (!resolvedDownloadUrl) throw new Error('Missing download URL');
-                                                                const token = typeof window !== 'undefined' ? localStorage.getItem('auth-token') : null;
-                                                                await downloadUrlAsFile(resolvedDownloadUrl, fileName, {
-                                                                    credentials: 'include',
-                                                                    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-                                                                });
+                                                                await downloadUrlAsFile(resolvedDownloadUrl, fileName);
                                                                 toast.success('Descarga iniciada');
                                                             } catch (error) {
-                                                                console.error('Download error:', error);
-                                                                if (resolvedDownloadUrl) {
-                                                                    downloadHref(resolvedDownloadUrl, fileName);
-                                                                } else {
-                                                                    toast.error('No se pudo descargar');
-                                                                }
+                                                                notifyDownloadFailure(error, "No se pudo descargar");
                                                             }
                                                         }}
                                                         className="h-9 px-4 font-medium hover:bg-primary/10"
@@ -3272,10 +3177,10 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                                 <p className="text-sm text-gray-500">Failed to load image</p>
                                             </div>
                                         ) : (
-                                            <img
+                                            <NextImage unoptimized width={1024} height={1024}
                                                 src={visibleMessageContent}
                                                 alt="Generated image"
-                                                className="max-w-full h-auto rounded-lg max-h-[250px] sm:max-h-[400px] object-contain cursor-pointer hover:opacity-90 transition-opacity"
+                                                className="w-auto max-w-full h-auto rounded-lg max-h-[250px] sm:max-h-[400px] object-contain cursor-pointer hover:opacity-90 transition-opacity"
                                                 loading="lazy"
                                                 onClick={() => setSelectedImage(visibleMessageContent)}
                                                 onError={() => {
@@ -3378,24 +3283,50 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                 {isEditing ? (
                                     <div className="space-y-2 w-full min-w-0 sm:min-w-[300px] md:min-w-[500px]">
                                         <Textarea
+                                            ref={revisionInput}
+                                            aria-label={tMessageActions("reviseMessage")}
+                                            onKeyDown={event => {
+                                                if (event.key !== "Escape" || event.nativeEvent.isComposing) return
+                                                event.preventDefault()
+                                                event.stopPropagation()
+                                                closeRevision()
+                                            }}
+                                            aria-describedby={"revision-" + message.id}
                                             value={editedContent}
                                             onChange={(e) => setEditedContent(e.target.value)}
                                             className="min-h-[80px]"
                                         />
+                                        <p className="break-words text-xs leading-relaxed text-muted-foreground" id={"revision-" + message.id} aria-live="polite">
+                                            {editNotice}
+                                        </p>
                                         <div className="flex gap-2 justify-end">
-                                            <Button size="sm" variant="ghost" onClick={() => setIsEditing(false)}>Cancelar</Button>
+                                            <Button size="sm" variant="ghost" onClick={closeRevision}>{tCommon("cancel")}</Button>
                                             <Button
                                                 size="sm"
                                                 onClick={handleEditSave}
+                                                disabled={!editedContent.trim() || editedContent.trim() === message.content}
                                                 className="liquid-send-btn"
                                             >
                                                 <Sparkles size={13} strokeWidth={2} className="opacity-90" />
-                                                Enviar
+                                                {revision?.kind === "attached" ? tMessageActions("reviseFile")
+                                                    : revision?.kind === "draft" ? tMessageActions("revisionDraft")
+                                                    : revision?.kind === "create" ? tMessageActions("reviseRequest") : "Enviar"}
                                             </Button>
                                         </div>
                                     </div>
                                 ) : (
-                                    <p className="chat-user-bubble-inner"><RichUserText text={formatAgentTaskUserContent(message.content)} /></p>
+                                    quoteTurn === "reader.quotes" ? <ReaderQuestionMessage content={message.content} /> :
+                                    quoteTurn ? <div className="chat-user-bubble-inner" data-testid="quote-message">
+                                        <p>{quote?.question ?? message.content}</p>
+                                        {quote && <details className="mt-2 max-w-full text-[13px] leading-relaxed">
+                                            <summary className="cursor-pointer select-none break-all text-muted-foreground" title={tQuote("reselect")}>
+                                                <bdi dir="ltr" className="font-mono">{quote.location}</bdi> · {tQuote("readOnly")}
+                                            </summary>
+                                            <p className="mt-2 text-muted-foreground">{quote.instruction}</p>
+                                            <p className="mt-1">{quote.origin} <bdi dir="ltr" className="font-mono">{quote.location}</bdi></p>
+                                            <pre dir="ltr" tabIndex={0} className="mt-1 max-h-72 max-w-full overflow-auto whitespace-pre-wrap rounded-lg bg-black/5 p-3 text-left font-mono [overflow-wrap:anywhere] dark:bg-white/5"><code>{quote.text}</code></pre>
+                                        </details>}
+                                    </div> : <p className="chat-user-bubble-inner"><RichUserText text={formatAgentTaskUserContent(message.content)} /></p>
                                 )}
                             </Card>
                         )}
@@ -3432,11 +3363,12 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                         ? <Check size={14} strokeWidth={2.5} className="text-emerald-500 animate-in zoom-in-50 duration-200" />
                                         : <Copy size={14} />}
                                 </Button>
-                                {!readonlyQueued && (
+                                {!readonlyQueued && !quoteTurn && (
                                 <Button
                                     variant="ghost"
                                     size="icon"
                                     className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                                    ref={editTrigger}
                                     aria-label={tCommon("edit")}
                                     onClick={() => {
                                         // Seed the draft on entry instead of syncing it on
@@ -3456,11 +3388,13 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
 
                 {message.role === 'ASSISTANT' && (
                     <div className="chat-assistant-message w-full max-w-full md:max-w-3xl">
-                        {!message.error && hasAgentTrace ? (
+                        {hasAgentTrace ? (
                             // AgentTrace = ThinkingTrace evolved: same shimmer
                             // header + reasoning markdown, plus the typed
                             // tool-call timeline and inline permission card.
                             <AgentTrace
+                                messageId={message.id}
+                                chatId={message.chatId}
                                 reasoning={reasoningView.reasoning}
                                 reasoningStreaming={reasoningView.reasoningStreaming}
                                 reasoningDurationMs={reasoningView.reasoningDurationMs}
@@ -3469,7 +3403,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                 permission={agentTraceView.permission}
                                 liveStage={agentLiveStage}
                             />
-                        ) : !message.error && hasRunnerTrace && !isThinking ? (
+                        ) : (!message.error || message.turnReview) && hasRunnerTrace && !isThinking ? (
                             // AgentRunner turn: every tool call is one row on the
                             // rail (phrase, icon, thumbnail, what ran / came back).
                             <ActivityRail
@@ -3503,7 +3437,12 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                             <RequestBriefLine brief={requestBriefView} live={Boolean(isStreaming)} />
                         ) : null}
                         {message.error ? (
-                            <ErrorMessage onRegenerate={onRegenerate} />
+                            <>
+                                {message.turnReview && displayedContent.trim() && (
+                                    <div className="mb-3 whitespace-pre-wrap text-pretty [overflow-wrap:anywhere]">{displayedContent}</div>
+                                )}
+                                <ErrorMessage onRegenerate={onRegenerate} />
+                            </>
                         ) : isThinking && !hasAgentTrace && hasRunnerTrace ? (
                             <ActivityRail
                                 steps={railActivity}
@@ -3529,7 +3468,10 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                             />
                         ) : (
                             <>
-                                {hasGmailEntry ? (
+                                {quoteTurn ? (
+                                    <ExcerptAnswer content={displayedContent} reading={quoteTurn === "reader.quotes"}
+                                        prompt={readingPrompt} complete={!isStreaming && !stopped} />
+                                ) : hasGmailEntry ? (
                                     <>
                                         <GmailSummary message={message} />
                                         <GmailEmailsDisplay />
@@ -3543,10 +3485,12 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                         // "after" prose. Otherwise fall back to plain text.
                                         // Image-only / video messages don't render markdown.
                                         if (isImageOnlyMessage() || isVideoMessage) return null;
-                                        const renderMarkdown = (content: string) => (
+                                        const renderMarkdown = (content: string, slot = 0) => (
                                             <MessageMarkdown
+                                                key={JSON.stringify([user?.id, message.chatId, message.id, slot])}
                                                 content={content}
                                                 fullContent={message.content}
+                                                chatId={message.chatId}
                                                 messageId={message.id}
                                                 role={message.role}
                                                 isStreaming={Boolean(isStreaming)}
@@ -3567,36 +3511,44 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                                     title={parsed.artifact.title}
                                                     description={parsed.artifact.description}
                                                 />
-                                                {parsed.after && renderMarkdown(parsed.after)}
+                                                {parsed.after && renderMarkdown(parsed.after, 1)}
                                             </>
                                         );
                                     })()
                                 )}
-                                {PPTDisplay()}
-                                {VideoDisplay()}
-                                {ThesisDisplay()}
-                                {FileDisplay()}
-                                <ChartDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} fullResponse={message.fullResponse} onImageClick={(url) => setSelectedImage(url)} />
-                                <FigmaDiagramDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
-                                <PlanArtifactDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
-                                <VizArtifactDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
-                                <DocArtifactDisplay
-                                    files={Array.isArray(parsedFiles) ? parsedFiles : []}
-                                    onDocumentPreview={onDocumentPreview}
-                                />
-                                <InteractiveArtifactDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
-                                {GmailConnectionDisplay()}
-                                {GoogleServicesConnectionDisplay()}
-                                {SpotifyConnectionDisplay()}
-                                {/* Computer Use Extracted Data Display */}
-                                {getComputerUseData() && (
-                                    <ExtractedDataDownload
-                                        extractedData={getComputerUseData()}
-                                        finalUrl={getComputerUseData()?.url}
+                                {stopped && <div data-testid="turn-stopped" role="status"
+                                    className="my-2 flex items-center gap-2 text-[13px] font-medium text-muted-foreground">
+                                    <CircleStop aria-hidden className="size-4 shrink-0" />
+                                    {tMessageActions(unconfirmedStop ? "stopUnconfirmed" : "turnStopped")}
+                                </div>}
+                                {!quoteTurn && <>
+                                    {PPTDisplay()}
+                                    {VideoDisplay()}
+                                    {ThesisDisplay()}
+                                    {FileDisplay()}
+                                    <ChartDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} fullResponse={message.fullResponse} onImageClick={(url) => setSelectedImage(url)} />
+                                    <FigmaDiagramDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
+                                    <PlanArtifactDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
+                                    <VizArtifactDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
+                                    <DocArtifactDisplay
+                                        chatId={message.chatId}
+                                        files={Array.isArray(parsedFiles) ? parsedFiles : []}
+                                        onDocumentPreview={onDocumentPreview}
                                     />
-                                )}
-                                {SpotifyResultsDisplay()}
-                                {ComputerUseReasoningDisplay()}
+                                    <InteractiveArtifactDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
+                                    {GmailConnectionDisplay()}
+                                    {GoogleServicesConnectionDisplay()}
+                                    {SpotifyConnectionDisplay()}
+                                    {/* Computer Use Extracted Data Display */}
+                                    {getComputerUseData() && (
+                                        <ExtractedDataDownload
+                                            extractedData={getComputerUseData()}
+                                            finalUrl={getComputerUseData()?.url}
+                                        />
+                                    )}
+                                    {SpotifyResultsDisplay()}
+                                    {ComputerUseReasoningDisplay()}
+                                </>}
                                 {children}
                             </>
                         )}
@@ -3614,7 +3566,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                     messageId={message.id}
                                     chatId={message.chatId}
                                     model={resolveReplyBadgeLabel(message) || undefined}
-                                    content={stripNonCopyableArtifactBlocks(extractRenderableAgentTaskContent(message.content || ""))}
+                                    content={emptyStop ? "" : stripNonCopyableArtifactBlocks(extractRenderableAgentTaskContent(message.content || ""))}
                                     hasError={!!message.error}
                                     regenerationAttempt={regenerationAttempt}
                                     isStreaming={isStreaming}
@@ -3625,15 +3577,31 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                     onCopy={handleGlobalCopy}
                                     onSpeak={handleSpeak}
                                     onFeedback={async (kind) => { await handleFeedback(kind) }}
+                                    canRegenerate={!documentReply && !quoteTurn && !message.error}
+                                    reviewDocument={documentReply && reviewPromptId && onReviewPrompt ? {
+                                        label: tMessageActions("reviewDocument"),
+                                        open: () => onReviewPrompt(reviewPromptId),
+                                    } : undefined}
                                     onRegenerate={() => onRegenerate(message.id)}
                                     onShare={handleShare}
+                                    createDocument={!emptyStop && onCreateDocument && message.role === "ASSISTANT" && !isStreaming ? {
+                                        label: tMessageActions("createDocument"),
+                                        open: text => {
+                                            const answer = answerSource(text, extractWebSources(message).sources)
+                                            if (answer) onCreateDocument(answer)
+                                            else toast.error(tMessageActions("noDocumentText"))
+                                        },
+                                    } : undefined}
                                     onBranch={onBranch ? () => onBranch(message.id) : undefined}
-                                    onRemember={message.role === 'ASSISTANT' ? handleRemember : undefined}
+                                    remember={message.role === 'ASSISTANT' && user?.id ? {
+                                        owner: user.id,
+                                        label: tMessageActions("remember"),
+                                    } : undefined}
                                 />
                                 {message.role === 'ASSISTANT' && !isStreaming ? (() => {
                                     const { sources, activity } = extractWebSources(message)
                                     const { memory, memoryMeta } = extractMemory(message)
-                                    return (sources.length > 0 || memory.length > 0) ? (
+                                    return (sources.length > 0 || memory.length > 0 || activity?.readerCoverage) ? (
                                         <SourcesChip
                                             sources={sources}
                                             activity={activity}
@@ -3759,17 +3727,26 @@ const agentMetadataKey = (value: unknown): string => {
 }
 
 export const areMessagePropsEqual = (prev: any, next: any) => {
+    if (prev.readingPrompt !== next.readingPrompt) return false
+    if (prev.reviewPromptId !== next.reviewPromptId || prev.onReviewPrompt !== next.onReviewPrompt ||
+        prev.onRevisionFocused !== next.onRevisionFocused) return false
     if (Boolean(prev.readonlyQueued) !== Boolean(next.readonlyQueued)) return false
     if (prev.cloudProgress?.label !== next.cloudProgress?.label) return false
     if (prev.cloudProgress?.stage !== next.cloudProgress?.stage) return false
     if (prev.cloudProgress?.percent !== next.cloudProgress?.percent) return false
     const a = prev.message
     const b = next.message
+    if (prev.user?.id !== next.user?.id || a.chatId !== b.chatId || a.role !== b.role) return false
+    if (prev.onCreateDocument !== next.onCreateDocument || prev.onOpenSources !== next.onOpenSources) return false
     // Same row object and same live flag: nothing below can differ. This is
     // the common case for every settled bubble on every stream flush.
     if (a === b && Boolean(prev.isStreaming) === Boolean(next.isStreaming)) return true
     if (a.id !== b.id) return false
-    if (a.content !== b.content) return false
+    if (a.content !== b.content || a.error !== b.error || a.contextRetry !== b.contextRetry) return false
+    // References can arrive after the last text delta. Keep the actions in
+    // sync with what the person sees, also after reloading persisted links.
+    if (a.sources !== b.sources || a.metadata !== b.metadata || a.searchActivity !== b.searchActivity ||
+        a.memory !== b.memory || a.memoryMeta !== b.memoryMeta) return false
     // The live timeline changes while content is still empty: new stages,
     // a tool result settling its row, a thumbnail, the stream closing.
     if (Boolean(prev.isStreaming) !== Boolean(next.isStreaming)) return false
@@ -3780,9 +3757,14 @@ export const areMessagePropsEqual = (prev: any, next: any) => {
     const docMetaKey = (m: any) => m ? `${m.startedAt ?? ""}|${m.budgetMs ?? ""}|${m.stopping ? 1 : 0}|${m.recovered ? 1 : 0}|${m.omitted ?? 0}|${m.code ?? ""}|${Array.isArray(m.samplesMs) ? m.samplesMs.length : 0}` : ""
     if (docMetaKey(a.documentEditMeta) !== docMetaKey(b.documentEditMeta)) return false
     // Live reasoning and the agent harness also stream while content is empty.
-    if ((a.reasoning || "").length !== (b.reasoning || "").length) return false
+    if (a.reasoning !== b.reasoning || a.reasoningDurationMs !== b.reasoningDurationMs) return false
     if (Boolean(a.reasoningStreaming) !== Boolean(b.reasoningStreaming)) return false
-    if ((a.reasoningToolCalls || []).length !== (b.reasoningToolCalls || []).length) return false
+    if (a.reasoningToolCalls !== b.reasoningToolCalls) {
+        const left = Array.isArray(a.reasoningToolCalls) ? a.reasoningToolCalls : []
+        const right = Array.isArray(b.reasoningToolCalls) ? b.reasoningToolCalls : []
+        if (left.length !== right.length || left.some((call: any, i: number) =>
+            call?.index !== right[i]?.index || call?.name !== right[i]?.name || call?.args !== right[i]?.args)) return false
+    }
     const agentStepsKey = (steps: unknown) => Array.isArray(steps)
         ? steps.map((step: any) => `${step?.id}:${step?.status}:${step?.seq}`).join(",")
         : ""
@@ -3804,7 +3786,7 @@ export const areMessagePropsEqual = (prev: any, next: any) => {
     }
     if (fileKey(a.files) !== fileKey(b.files)) return false
 
-    // Ignore parent re-renders from user, callbacks (they’re stable from context)
+    // Ignore unrelated changes to the same user profile and stable callbacks
     return true
 }
 

@@ -8,6 +8,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
 const tools = require('../src/services/agents/project-workspace-tools');
+const { createHash } = require('node:crypto');
+const identity = (path, content) => ({ path, revision: createHash('sha256').update(content).digest('hex'), sizeBytes: Buffer.byteLength(content) });
 const { RunnerError, createRunnerClient } = require('../src/services/codex/runner-client');
 
 const { sanitizeRelPath, isBlockedSecretPath, normalizeExecCmd, resolveBoundProject } = tools._internal;
@@ -25,15 +27,16 @@ function makeRunner(impl = {}) {
   const calls = [];
   return {
     calls,
-    readFile: async (projectId, path) => {
-      calls.push(['readFile', projectId, path]);
-      if (impl.readFile) return impl.readFile(projectId, path);
-      return { ok: true, path, content: 'line1\nline2\nline3\n' };
+    readEditorFile: async (projectId, path) => {
+      calls.push(['readEditorFile', projectId, path]);
+      const value = impl.readEditorFile ? await impl.readEditorFile(projectId, path)
+        : { ok: true, content: 'line1\nline2\nline3\n' };
+      return { ...identity(path, value.content), ...value };
     },
-    writeFiles: async (projectId, files) => {
-      calls.push(['writeFiles', projectId, files]);
-      if (impl.writeFiles) return impl.writeFiles(projectId, files);
-      return { ok: true, written: files.length };
+    saveEditorFile: async (projectId, file) => {
+      calls.push(['saveEditorFile', projectId, file]);
+      if (impl.saveEditorFile) return impl.saveEditorFile(projectId, file);
+      return { ok: true, written: 1, ...identity(file.path, file.content) };
     },
     exec: async (projectId, cmd, opts) => {
       calls.push(['exec', projectId, cmd, opts]);
@@ -109,7 +112,7 @@ test('resolveBoundProject: ownership por userId', async () => {
 });
 
 test('project_read: pagina líneas y marca truncated', async () => {
-  const ctx = ctxWith(BOUND, { readFile: async () => ({ ok: true, content: 'a\nb\nc\nd\ne\n' }) });
+  const ctx = ctxWith(BOUND, { readEditorFile: async () => ({ ok: true, content: 'a\nb\nc\nd\ne\n' }) });
   const r = await tools.projectReadTool.execute({ path: 'f.txt', offset: 1, limit: 2 }, ctx);
   assert.equal(r.ok, true);
   assert.equal(r.content, 'b\nc');
@@ -128,7 +131,7 @@ test('project_read: bloquea secretos y bad_path sin tocar runner', async () => {
 });
 
 test('project_read: runner caído → runner_unreachable', async () => {
-  const ctx = ctxWith(BOUND, { readFile: async () => { throw new Error('boom'); } });
+  const ctx = ctxWith(BOUND, { readEditorFile: async () => { throw new Error('boom'); } });
   const r = await tools.projectReadTool.execute({ path: 'f.txt' }, ctx);
   assert.equal(r.ok, false);
   assert.equal(r.code, 'runner_unreachable');
@@ -140,8 +143,8 @@ test('project_write: escribe un archivo con bytes', async () => {
   const r = await tools.projectWriteTool.execute({ path: 'src/A.tsx', content: 'export {};\n' }, ctx);
   assert.equal(r.ok, true);
   assert.equal(r.path, 'src/A.tsx');
-  assert.deepEqual(runner.calls[0][0], 'writeFiles');
-  assert.deepEqual(runner.calls[0][2], [{ path: 'src/A.tsx', content: 'export {};\n' }]);
+  assert.deepEqual(runner.calls[0][0], 'saveEditorFile');
+  assert.deepEqual(runner.calls[0][2], { path: 'src/A.tsx', content: 'export {};\n', expectedRevision: null });
 });
 
 test('project_write: contenido gigante y secretos bloqueados', async () => {
@@ -196,7 +199,7 @@ test('execute nunca lanza: binding roto → internal/no_project', async () => {
 
 test('project_write never confirms a skipped or unconfirmed runner write', async () => {
   for (const output of [{ ok: true, written: 0 }, { ok: true }, { ok: false, written: 1 }]) {
-    const ctx = ctxWith(BOUND, { writeFiles: async () => output });
+    const ctx = ctxWith(BOUND, { saveEditorFile: async () => output });
     const result = await tools.projectWriteTool.execute({ path: 'app.ts', content: 'changed' }, ctx);
     assert.equal(result.ok, false); assert.equal(result.code, 'incomplete_write');
   }

@@ -1,0 +1,107 @@
+.studio-shell.studio-word-merge {
+  width: min(42rem, 95vw);
+  height: auto;
+  max-height: min(47rem, 93dvh);
+  border-radius: 1.2rem;
+}
+.studio-word-merge .studio-head { flex-wrap: nowrap; padding: .85rem 1.2rem; }
+.studio-word-merge .studio-head h2 { min-width: 0; overflow-wrap: anywhere; }
+.studio-word-merge .studio-head button { flex: none; min-height: 2.75rem; min-width: 2.75rem; }
+.studio-word-merge .studio-bottom { justify-content: flex-end; padding: .85rem 1.2rem; }
+.word-merge-scroll {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 1rem 1.25rem;
+  scroll-padding-block: 1rem;
+  overflow-wrap: anywhere;
+}
+.word-merge-scroll > p {
+  font-size: .86rem;
+  line-height: 1.5;
+  color: var(--studio-weak);
+}
+.word-merge-fields {
+  margin-block: 1rem;
+  padding: .85rem;
+  border-radius: .85rem;
+  background: var(--studio-tint);
+  font-size: .85rem;
+}
+.word-merge-fields ul { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .55rem; }
+.word-merge-fields li {
+  min-width: 0;
+  border: 1px solid var(--studio-edge);
+  padding: .15rem .45rem;
+  border-radius: .45rem;
+  background: hsl(var(--background));
+}
+.word-merge-label {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 2.6rem;
+}
+.word-merge-label label { font-weight: 550; }
+.word-merge-label button { color: var(--studio-blue); font-size: .83rem; }
+.studio-word-merge .word-merge-scroll textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: clamp(8rem, 22dvh, 16rem);
+  margin-top: .8rem;
+  padding: .75rem;
+  resize: vertical;
+  border: 1px solid var(--studio-edge);
+  border-radius: .8rem;
+  font: .87rem/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  tab-size: 14;
+  overflow: auto;
+  white-space: pre;
+}
+.word-merge-row {
+  display: grid;
+  grid-template-columns: 2.75rem minmax(0, 1fr) 2.75rem;
+  gap: .5rem;
+  margin-block: 1rem;
+}
+.word-merge-row button { min-height: 2.75rem; border: 1px solid var(--studio-edge); }
+.word-merge-row select { width: 100%; min-width: 0; }
+.word-merge-sheet {
+  display: grid;
+  gap: .85rem;
+  border: 1px solid var(--studio-edge);
+  border-radius: 1rem;
+  margin-block: .75rem;
+  padding: 1.2rem;
+  box-shadow: 0 3px 8px #00000005;
+}
+.word-merge-sheet span { font-size: .76rem; color: var(--studio-weak); }
+.word-merge-sheet p {
+  font: 1.07rem/1.5 "Source Serif 4", Georgia, serif;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.word-merge-scroll .word-merge-problem {
+  padding: .75rem;
+  border-radius: .7rem;
+  margin-top: .8rem;
+  color: #a52c11;
+  background: #ef562910;
+}
+.dark .word-merge-scroll .word-merge-problem { color: #ffad94; }
+@media (max-width: 620px) {
+  .studio-file:has(.word-merge-open) { flex-wrap: wrap; gap: .3rem; }
+  .studio-file:has(.word-merge-open) span { flex-basis: calc(100% - 2rem); }
+  .studio-word-merge .studio-head, .word-merge-scroll, .studio-word-merge .studio-bottom { padding: .8rem; }
+  .studio-word-merge .studio-bottom { flex-wrap: wrap; gap: .45rem; }
+  .studio-word-merge .studio-bottom button { min-height: 2.7rem; flex: 1; font-size: .86rem; padding: .45rem; }
+  .studio-word-merge .studio-bottom svg { display: none; }
+  .studio-word-merge .word-merge-scroll textarea { font-size: 1rem; }
+  .studio-word-merge .studio-status { flex-basis: 100%; }
+  .word-merge-sheet { padding: .8rem; }
+}
+@media (max-width: 360px) {
+  .studio-word-merge .studio-head h2 svg { display: none; }
+}

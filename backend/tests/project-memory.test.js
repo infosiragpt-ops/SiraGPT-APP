@@ -310,20 +310,33 @@ describe('extractAndSave', () => {
     }
   });
 
-  it('swallows errors silently (memory is quality-of-life, not required)', async () => {
+  it('handles one failed extraction without writing facts or disrupting the chat', async t => {
     const prev = process.env.OPENAI_API_KEY;
     process.env.OPENAI_API_KEY = 'bogus';
-    // The real OpenAI client will fail with a bogus key. The function
-    // must NOT propagate that error.
-    const _origWarn = console.warn;
-    console.warn = () => {};
+    // Exercise the SDK's error path with a deterministic, non-retryable
+    // response. Sending an invalid key to a real service is unnecessary.
+    const requests = t.mock.method(globalThis, 'fetch', async () => new Response(
+      JSON.stringify({ error: { message: 'synthetic rejection', type: 'invalid_request_error' } }),
+      { status: 400, headers: { 'content-type': 'application/json' } },
+    ));
+    const writes = t.mock.method(dbMock.projectMemory, 'createMany', async () => ({ count: 0 }));
+    const warnings = t.mock.method(console, 'warn', () => {});
+    const updatedAt = new Date();
+    dbMock.$queryRawUnsafe = async () => [{
+      userId: 'owner', chatId: 'c1', projectId: 'p1', updatedAt, settings: null,
+      files: [], documents: [], memories: [],
+    }];
     try {
       await assert.doesNotReject(() => mem.extractAndSave({
-        projectId: 'p1',
-        userMessage: 'hi',
+        receipt: { userId: 'owner', chatId: 'c1', projectId: 'p1', updatedAt, fileIds: [], documents: {}, factIds: [] },
+        lease: { current: () => true },
+        userMessageId: 'u', assistantMessageId: 'a', userMessage: 'hi', assistantMessage: 'hello',
       }));
+      assert.equal(requests.mock.callCount(), 1);
+      assert.equal(warnings.mock.callCount(), 1);
+      assert.equal(writes.mock.callCount(), 0);
     } finally {
-      console.warn = _origWarn;
+      delete dbMock.$queryRawUnsafe;
       if (prev === undefined) delete process.env.OPENAI_API_KEY;
       else process.env.OPENAI_API_KEY = prev;
     }

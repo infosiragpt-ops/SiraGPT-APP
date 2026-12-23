@@ -55,6 +55,20 @@ function sanitizeRunId(raw) {
   return RUN_ID_RE.test(id) ? id : null;
 }
 
+// Reuse the transport plan in the offline editor fixture. Text and paths
+// never become command arguments and the run may not fall back to main.
+function editorSearchPlan(body) {
+  const id = sanitizeProjectId(body?.project);
+  const runId = body?.run == null ? null : sanitizeRunId(body.run);
+  if (!id || id !== body.project || (body.run != null && (!runId || runId !== body.run)) ||
+      !Array.isArray(body.paths) || body.paths.length > 500 || new Set(body.paths).size !== body.paths.length ||
+      body.paths.some(p => typeof p !== 'string' || p.length > 500 || !p || resolveProjectRelPath(p) !== p) ||
+      typeof body.query !== 'string' || !body.query.trim() || body.query.length > 128 ||
+      typeof body.matchCase !== 'boolean' || typeof body.wholeWord !== 'boolean') return null;
+  const { paths, query, matchCase, wholeWord } = body;
+  return { id, runId, args: ['search-editor'], input: JSON.stringify({ paths, query, matchCase, wholeWord }) };
+}
+
 function resolveProjectRelPath(relPath) {
   const p = String(relPath || '').replaceAll('\\', '/').trim();
   if (!p || p.startsWith('/') || /^[A-Za-z]:/.test(p)) return null;
@@ -629,6 +643,7 @@ module.exports = {
   parseAllowedOriginsEnv,
   buildNextPreviewWrapper,
   sanitizeProjectId,
+  editorSearchPlan,
   sanitizeRunId,
   resolveProjectRelPath,
   migrateLegacyViteProxyConfig,

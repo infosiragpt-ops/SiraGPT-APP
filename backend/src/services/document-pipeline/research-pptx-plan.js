@@ -1,6 +1,7 @@
 'use strict';
 
 const { buildPptxDeckManifest } = require('./pptx-prompt-contract');
+const { clip, designOf, findingOrReason, reviewStep, sourceLink, warningFor, yearSpan } = require('./research-evidence');
 
 function clean(value, max = 260) {
   const text = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
@@ -23,18 +24,25 @@ function sourceLabel(source = {}, index = 0) {
 }
 
 function sourceIdentity(source = {}, label = '') {
-  const details = [];
-  if (source.year) details.push(`Año: ${source.year}.`);
-  if (source.journal) details.push(`Revista: ${clean(source.journal, 90)}.`);
-  if (source.studyType) details.push(`Diseño reportado: ${clean(source.studyType, 70)}.`);
-  if (source.sampleSize) details.push(`Muestra reportada: ${clean(source.sampleSize, 80)}.`);
-  return `${label} ${clean(source.title, 120)}. ${details.join(' ')}`.trim();
+  return label + ' ' + [clip(source.title, 100), source.year, warningFor(source)].filter(Boolean).join(' · ');
 }
 
 function reportedFinding(source = {}, label = '') {
-  const finding = clean(source.keyFinding, 210);
-  if (finding) return `${label} Hallazgo reportado: ${finding}`;
-  return `${label} El hallazgo principal no está disponible en los metadatos recuperados; se requiere consultar el texto completo.`;
+  return label + ' ' + clip(findingOrReason(source), 152);
+}
+
+function bibliography(source, count) {
+  const compact = count > 6;
+  const id = sourceLabel(source);
+  const name = id + ' ' + clip(source.title, compact ? 38 : 98);
+  const authors = (source.authors || []).join(', ');
+  const href = sourceLink(source);
+  const locator = source.doi ? 'DOI ' + source.doi : href ? 'Consultar publicación' : 'Sin enlace registrado';
+  const detail = [!compact && clip(authors, 55), source.year, warningFor(source) || locator].filter(Boolean).join(' · ');
+  return {
+    name, excerpt: clip(detail, compact ? 42 : 106), href,
+    note: [id + ' ' + source.title, authors, source.journal, source.year, warningFor(source), href].filter(Boolean).join(' · '),
+  };
 }
 
 function sectionKind(title = '') {
@@ -48,39 +56,38 @@ function sectionKind(title = '') {
 }
 
 function sectionSummary(kind) {
-  if (kind === 'method') return 'La trazabilidad se limita a las fuentes seleccionadas y a sus metadatos recuperados. Este archivo no se presenta como una revisión sistemática.';
-  if (kind === 'finding') return 'Los puntos siguientes reproducen hallazgos reportados por las fuentes. Los datos ausentes se declaran sin completarlos por inferencia.';
-  if (kind === 'limitations') return 'La interpretación distingue lo reportado de lo no disponible y exige revisar el texto completo antes de tomar decisiones.';
-  if (kind === 'implications') return 'La aplicabilidad depende de población, diseño y contexto. No se atribuyen efectos que las fuentes seleccionadas no reportan.';
-  if (kind === 'conclusion') return 'La conclusión se restringe a los hallazgos explícitos y mantiene visibles las limitaciones de la evidencia disponible.';
-  return 'El contexto se construye únicamente con las fuentes seleccionadas y sus metadatos verificables.';
+  if (kind === 'method') return 'Se revisaron las fichas seleccionadas y se extrajeron los datos de diseño y muestra.';
+  if (kind === 'finding') return 'Cada resultado se atribuye al estudio que lo comunicó. Las omisiones quedan señaladas en su ficha.';
+  if (kind === 'limitations') return 'Antes de comparar los estudios conviene revisar estos datos en la publicación original.';
+  if (kind === 'implications') return 'La aplicación de cada resultado exige revisar población, método y contexto.';
+  if (kind === 'conclusion') return 'Estas comprobaciones permitirán valorar si los resultados se pueden trasladar a otros contextos.';
+  return 'Las etiquetas enlazan cada estudio con su ficha bibliográfica en las notas de la presentación.';
 }
 
 function evidenceForSection(sources, sectionIndex) {
   if (!sources.length) return [];
-  const limit = Math.min(4, sources.length);
+  const limit = Math.min(3, sources.length);
   const start = (sectionIndex * limit) % sources.length;
   return Array.from({ length: limit }, (_, offset) => sources[(start + offset) % sources.length]);
 }
 
 function bulletFor(source, kind, index) {
   const label = sourceLabel(source, index);
-  if (kind === 'finding' || kind === 'implications' || kind === 'conclusion') {
-    return { label: `${label} ${clean(source.title, 55)}`, text: reportedFinding(source, label) };
-  }
-  if (kind === 'limitations') {
+  if (kind === 'finding') return { text: reportedFinding(source, label) };
+  if (kind === 'implications' || kind === 'conclusion') return { text: label + ' ' + reviewStep(source) };
+  if (kind === 'method' || kind === 'limitations') {
     const availability = [
-      source.studyType ? `diseño ${clean(source.studyType, 55)}` : 'diseño no reportado',
-      source.sampleSize ? `muestra ${clean(source.sampleSize, 55)}` : 'muestra no reportada',
-      source.keyFinding ? 'hallazgo disponible' : 'hallazgo no disponible',
-    ].join('; ');
-    return { label: `${label} Campos disponibles`, text: `${label} ${availability}.` };
+      warningFor(source) || clip(designOf(source), 46) || 'Diseño sin especificar',
+      source.sampleSize ? 'Muestra de ' + clip(source.sampleSize, 36) : 'Sin datos de muestra',
+    ].join(' · ');
+    return { text: label + ' ' + availability };
   }
-  return { label: `${label} ${clean(source.title, 55)}`, text: sourceIdentity(source, label) };
+  return { text: sourceIdentity(source, label) };
 }
 
 function buildGroundedResearchPptxPlan({
   title,
+  query = '',
   sections = [],
   slideTarget,
   researchSources = [],
@@ -88,12 +95,14 @@ function buildGroundedResearchPptxPlan({
 } = {}) {
   const sources = (Array.isArray(researchSources) ? researchSources : [])
     .filter((source) => source && source.title)
-    .slice(0, 12);
-  const references = (Array.isArray(referenceBriefs) ? referenceBriefs : [])
-    .map((reference) => ({ name: clean(reference?.name, 100), excerpt: clean(reference?.excerpt, 300) }))
-    .filter((reference) => reference.name);
+    .slice(0, 12)
+    .map((source, i) => ({ ...source, label: 'S' + (i + 1) }));
+  const references = sources.length
+    ? sources.map(source => bibliography(source, sources.length))
+    : (Array.isArray(referenceBriefs) ? referenceBriefs : []).filter(reference => reference?.name);
+
   const manifest = buildPptxDeckManifest({ slideTarget, references });
-  const requestedSections = (Array.isArray(sections) ? sections : []).map((section) => clean(section, 70)).filter(Boolean);
+  const requestedSections = (Array.isArray(sections) ? sections : []).map((section) => clean(section, 120)).filter(Boolean);
   const slideTitles = requestedSections.slice(0, manifest.contentSlides);
   while (slideTitles.length < manifest.contentSlides) {
     slideTitles.push(`Evidencia complementaria ${slideTitles.length + 1}`);
@@ -106,32 +115,35 @@ function buildGroundedResearchPptxPlan({
     const citations = selected.map((source, sourceIndex) => sourceLabel(source, sourceIndex));
     const summary = sectionSummary(kind);
     const useColumns = sectionIndex % 2 === 1 && bullets.length >= 1;
-    const midpoint = Math.max(1, Math.ceil(bullets.length / 2));
+    const pair = selected.slice(0, 2);
+    const keys = pair.map(sourceLabel);
+    const columns = kind === 'method'
+      ? [{ heading: 'Diseño y muestra', items: pair.map((s, i) => bulletFor(s, 'method', i).text) },
+        { heading: 'Procedencia', items: pair.map((s, i) => sourceIdentity(s, keys[i])) }]
+      : [{ heading: 'Resultados por estudio', items: pair.map((s, i) => reportedFinding(s, keys[i])) },
+        { heading: 'Qué conviene comprobar', items: pair.map((s, i) => keys[i] + ' ' + reviewStep(s)) }];
+    const shown = useColumns ? pair : selected;
+
     return {
       layout: useColumns ? 'two_column' : 'bullets',
       title: slideTitle,
       kicker: kind === 'finding' ? 'Evidencia reportada' : kind === 'method' ? 'Trazabilidad' : 'Síntesis verificable',
       summary,
-      bullets,
-      columns: useColumns ? [
-        { heading: 'Fuentes', items: bullets.slice(0, midpoint).map((bullet) => bullet.text) },
-        {
-          heading: 'Evidencia y límites',
-          items: bullets.slice(midpoint).map((bullet) => bullet.text).length
-            ? bullets.slice(midpoint).map((bullet) => bullet.text)
-            : ['Revisar el texto completo antes de ampliar la interpretación o tomar decisiones.'],
-        },
-      ] : undefined,
+      bullets: useColumns ? [] : bullets,
+      columns: useColumns ? columns : undefined,
       takeaway: summary,
-      notes: `Presentar solo la información atribuida a ${citations.join(', ')} y distinguir cualquier campo no disponible.`,
-      sourceCitations: citations,
+      notes: [summary, ...shown.map(s => sourceIdentity(s, sourceLabel(s)) + '\n' + findingOrReason(s))].join('\n\n'),
+      sourceCitations: useColumns ? keys : citations,
+
     };
   });
 
   return {
     topic: clean(title, 160) || 'Síntesis científica',
     source: 'research:evidence-grounded',
-    thesis: 'Síntesis limitada a la evidencia seleccionada, con trazabilidad y ausencia explícita de datos no reportados.',
+    thesis: query ? 'Consulta original «' + clip(query, 134) + '»' :
+      [sources.length === 1 ? 'Una publicación seleccionada' : sources.length + ' publicaciones seleccionadas', yearSpan(sources)].filter(Boolean).join(' · '),
+    coverNotes: [query, ...references.map(ref => ref.note)].filter(Boolean).join('\n\n'),
     agenda: slides.map((slide) => slide.title).slice(0, 10),
     slides,
     references,

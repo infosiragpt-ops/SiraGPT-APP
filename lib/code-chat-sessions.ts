@@ -4,7 +4,7 @@
 
 import type { AgentState } from "./code-agent/types"
 import { defaultAgentState } from "./code-agent/types"
-import { canonicalCodexWorkspaceId } from "./codex-workspace-identity"
+import { canonicalCodexWorkspaceId, workspaceStorageKey } from "./codex-workspace-identity"
 import type { CodexTurnCancellationState } from "./codex/turn-cancellation"
 
 export type CodeChatTurn = {
@@ -56,6 +56,8 @@ export type CodeChatSession = {
 type SessionStore = {
   sessions: CodeChatSession[]
   activeByWorkspace: Record<string, string>
+  /** Set only by the authenticated provider. Never taken from stored JSON. */
+  storageOwner?: string
 }
 
 const STORAGE_KEY = "code-workspace:agent-sessions:v1"
@@ -201,11 +203,11 @@ function sanitizeSession(raw: unknown): CodeChatSession | null {
   return { ...(s as unknown as CodeChatSession), turns }
 }
 
-function loadStore(): SessionStore {
+function loadStore(ownerId?: string): SessionStore {
   const store = storage()
   if (!store) return { sessions: [], activeByWorkspace: {} }
   try {
-    const raw = store.getItem(STORAGE_KEY)
+    const raw = store.getItem(workspaceStorageKey(STORAGE_KEY, ownerId))
     if (!raw) return { sessions: [], activeByWorkspace: {} }
     const parsed = JSON.parse(raw) as SessionStore
     if (!Array.isArray(parsed.sessions)) return { sessions: [], activeByWorkspace: {} }
@@ -228,7 +230,8 @@ function saveStore(store: SessionStore) {
   const s = storage()
   if (!s) return
   try {
-    s.setItem(STORAGE_KEY, JSON.stringify(store))
+    const { storageOwner, ...data } = store
+    s.setItem(workspaceStorageKey(STORAGE_KEY, storageOwner), JSON.stringify(data))
     if (typeof window !== "undefined") {
       // Defer the cross-component notification so it never fires during a
       // React render. saveStore is invoked from inside setState updaters
@@ -258,8 +261,9 @@ function saveStore(store: SessionStore) {
   }
 }
 
-export function readCodeChatStore(): SessionStore {
-  return loadStore()
+export function readCodeChatStore(ownerId?: string): SessionStore {
+  const store = loadStore(ownerId)
+  return ownerId === undefined ? store : { ...store, storageOwner: ownerId }
 }
 
 export function listSessionsForWorkspace(workspaceId: string, store = loadStore()): CodeChatSession[] {
@@ -304,6 +308,7 @@ export function ensureDefaultSession(workspaceId: string, store = loadStore()): 
     agent: defaultAgentState(),
   }
   const next: SessionStore = {
+    ...store,
     sessions: [...store.sessions, session],
     activeByWorkspace: { ...store.activeByWorkspace, [key]: session.id },
   }
@@ -336,6 +341,7 @@ export function createCodeChatSession(
     sessions = sessions.filter((s) => s.id !== drop.id)
   }
   const next: SessionStore = {
+    ...ensured,
     sessions,
     activeByWorkspace: { ...ensured.activeByWorkspace, [key]: session.id },
   }
@@ -431,7 +437,7 @@ export function deleteCodeChatSession(sessionId: string, store = loadStore()): S
     if (fallback) activeByWorkspace[target.workspaceId] = fallback.id
     else delete activeByWorkspace[target.workspaceId]
   }
-  const next: SessionStore = { sessions, activeByWorkspace }
+  const next: SessionStore = { ...store, sessions, activeByWorkspace }
   saveStore(next)
   return next
 }

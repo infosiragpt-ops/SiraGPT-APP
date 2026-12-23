@@ -12,6 +12,7 @@
  *   GET  /api/codex/projects/:id/preview/status  → estado del runner  (auth)
  *   POST /api/codex/projects/:id/export          → mirror src a disco  (auth)
  *   POST /api/codex/projects/:id/preview/stop    → dev server off     (auth)
+ *   POST /api/codex/projects/:id/editor/search   → búsqueda de texto en fuentes (auth)
  *   GET  /api/codex/projects/:id/files           → lista de archivos  (auth)
  *   POST /api/codex/projects/:id/exec            → comando en el workspace del proyecto (auth + acceso agente)
  *   GET  /api/codex/projects/:id/file?path=      → contenido archivo  (auth)
@@ -37,7 +38,7 @@ const { createSandboxClient } = require('../services/codex/sandbox-provider');
 const { runnerDevUrl, codexExportHostPath } = require('../services/codex/runner-client');
 const eventStore = require('../services/codex/event-store');
 const runAccess = require('../services/codex/run-access');
-const pubsub = require('../services/codex/redis-pubsub');
+const { streamRunEvents } = require('../services/codex/run-event-stream');
 const runService = require('../services/codex/run-service');
 const observabilityMetrics = require('../services/codex/observability-metrics');
 const checkpointService = require('../services/codex/checkpoint-service');
@@ -46,11 +47,14 @@ const {
   createSessionService,
 } = require('../services/codex/session-service');
 const codexDb = require('../config/database');
+const { lockOwnedProject } = require('../services/codex/project-mutation');
 const publicationService = require('../services/codex/publication-service');
 const opencodeHarness = require('../services/codex/opencode-harness');
 const selfHosting = require('../services/codex/self-hosting');
 const workspaceChanges = require('../services/codex/workspace-changes');
-const { EDITOR_MAX_BYTES, editorPath, protectedEditorPath, editorErrorStatus } = require('../services/codex/editor-file-contract');
+const workspaceReview = require('../services/codex/workspace-review');
+const { searchRequest, searchProject } = require('../services/codex/editor-search');
+const { EDITOR_MAX_BYTES, listEditorFiles, editorPath, protectedEditorPath, editorErrorStatus } = require('../services/codex/editor-file-contract');
 const companyAssociationService = require('../services/codex/company-association-service');
 const {
   STRIP_REQUEST_HEADERS,
@@ -282,7 +286,7 @@ router.get('/health', (_req, res) => {
 
 router.get('/access', authenticateToken, (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  res.json({ ok: true, enabled: isCodexV2Enabled(), ...publicAccess(req.user, process.env) });
+  res.json({ ok: true, enabled: isCodexV2Enabled(), toolPermissionReview: true, planReceipts: true, ...publicAccess(req.user, process.env) });
 });
 
 router.use((req, res, next) => {
@@ -549,9 +553,10 @@ function githubApiService() {
  */
 async function resolveStoredGithubToken(userId) {
   try {
-    const { accessToken } = await githubApiService().resolveUserToken(userId);
+    const { accessToken, account } = await githubApiService().resolveUserToken(userId);
     const token = String(accessToken || '').trim();
-    return token ? { accessToken: token } : null;
+    const accountKey = account?.id ? JSON.stringify([account.id, String(account.githubUserId || '')]) : null;
+    return token ? { accessToken: token, accountKey } : null;
   } catch (err) {
     const code = String(err?.code || '');
     if (code !== 'github_not_connected' && code !== 'github_token_invalid' && process.env.NODE_ENV !== 'test') {
@@ -2191,6 +2196,9 @@ function repoSourceControlFromBrief(row) {
 }
 
 function sendWorkspaceChangesError(res, err) {
+  if (err?.code === 'workspace_revision_changed' || err?.code === 'unsupported_git_entry') {
+    return res.status(409).json({ error: err.code, message: 'No se pudo verificar la revisión. Actualiza los cambios y revisa el plan.' });
+  }
   if (err instanceof workspaceChanges.WorkspaceChangesError) {
     return res.status(err.status || 400).json({
       error: err.code,
@@ -2211,18 +2219,14 @@ router.get('/projects/:id/changes', authenticateToken, async (req, res) => {
     if (!project) return undefined;
     const sc = repoSourceControlFromBrief(project);
     if (!sc) return res.status(409).json({ error: 'project_not_repo', message: 'Este proyecto no está vinculado a un repositorio.' });
-    const out = await workspaceChanges.getWorkspaceChanges({
-      runner: createSandboxClient(),
-      projectId: project.id,
-      baseBranch: sc.sourceBranch,
-    });
-    return res.json({ ...out, repository: { url: sc.repoUrl, fullName: sc.fullName } });
+    const { view, revision } = await workspaceReview.inspect(createSandboxClient(), project, sc, { readOnly: true });
+    return res.json({ ...view, revision, repository: { url: sc.repoUrl, fullName: sc.fullName } });
   } catch (err) {
     return sendWorkspaceChangesError(res, err);
   }
 });
 
-// POST /projects/:id/github/publish-workspace { title?, body?, confirm? }
+// POST /projects/:id/github/publish-workspace { title?, body?, confirm?, revision?, approval? }
 // Sin confirm → 428 con el plan (archivos, rama destino, si hay token) y
 // CERO mutación. Con confirm:true y OAuth guardado → deja los cambios en
 // run/agentes-<proyecto>-<fecha>, valida rutas/tamaños y abre el PR contra la
@@ -2248,18 +2252,23 @@ router.post(
       const stored = await resolveStoredGithubToken(req.user.id);
       const title = req.body.title ? String(req.body.title) : null;
       const prBody = req.body.body ? String(req.body.body) : null;
-      const runId = workspaceChanges.workspaceRunId(project.id);
+      const input = { projectId: project.id, account: stored?.accountKey, title, body: prBody };
 
       if (req.body.confirm !== true) {
-        const changes = await workspaceChanges.getWorkspaceChanges({ runner, projectId: project.id, baseBranch: sc.sourceBranch });
+        const review = await workspaceReview.inspect(runner, project, sc);
+        const changes = review.view;
+        if (req.body.revision !== undefined && req.body.revision !== review.revision) workspaceReview.changed();
         if (!changes.files.length) {
           return res.json({ plan: { status: 'no_changes', base: sc.sourceBranch, files: 0 }, pullRequest: null });
         }
+        const { runId, approval } = workspaceReview.planFor(review, input);
         return res.status(428).json({
           error: 'confirmation_required',
           message: 'Crear el PR exige confirmación explícita (confirm:true).',
           plan: {
-            status: stored ? 'ready_to_publish' : 'github_auth_required',
+            status: input.account ? 'ready_to_publish' : 'github_auth_required',
+            revision: review.revision,
+            approval: input.account ? approval : undefined,
             base: sc.sourceBranch,
             branch: `run/${runId}`,
             repository: sc.repoUrl,
@@ -2271,20 +2280,34 @@ router.post(
           },
         });
       }
-      if (!stored) {
+      if (!input.account) {
         return res.status(428).json({
           error: 'github_auth_required',
           message: 'Conecta tu cuenta de GitHub para crear el PR desde el chat.',
         });
       }
-      const prepared = await workspaceChanges.prepareWorkspaceBranch({
-        runner, projectId: project.id, baseBranch: sc.sourceBranch, runId, title, body: prBody || '',
+      workspaceReview.requireReceipt(req.body);
+      const review = await workspaceReview.inspect(runner, project, sc);
+      const { runId } = workspaceReview.checkApproval(review, input, req.body);
+      // Serialize only the local checkout/commit and last full-index view.
+      // Remote calls and full binary reads must not hold a DB transaction.
+      const prepared = await withOwnedProjectMutation(req, res, project, async (db) => {
+        const current = await loadOwnedProjectRecord(req, res, db);
+        if (!current) return null;
+        if (await runService.hasActiveRun({ projectId: project.id, db })) {
+          throw new workspaceChanges.WorkspaceChangesError('workspace_busy', 'Espera a que termine el trabajo activo y vuelve a revisar los cambios.', 409);
+        }
+        await workspaceReview.checkLockedView(runner, current, repoSourceControlFromBrief(current), review);
+        workspaceReview.checkApproval(review, input, req.body);
+        return workspaceChanges.prepareWorkspaceBranch({
+          runner, projectId: project.id, baseBranch: sc.sourceBranch, runId, title, body: prBody || '', exclusive: true,
+        });
       });
-      if (prepared.status === 'no_changes') {
-        return res.json({ plan: { status: 'no_changes', base: sc.sourceBranch, files: 0 }, pullRequest: null });
-      }
+      if (!prepared || res.headersSent) return undefined;
+      if (prepared.status !== 'prepared' || !workspaceReview.OBJECT_ID.test(prepared.commitSha)) workspaceReview.changed();
       const plan = await opencodeHarness.buildPublishPlan({
-        runner,
+        // Use the exact byte count, not the runner's clipped text preview.
+        runner: { exec: runner.exec.bind(runner) },
         projectId: project.id,
         repoUrl: sc.repoUrl,
         sourceBranch: sc.sourceBranch,
@@ -2293,17 +2316,40 @@ router.post(
         body: prBody,
         hasGithubToken: true,
       });
-      if (plan.status === 'no_changes') return res.json({ plan, pullRequest: null, branch: prepared.branch });
-      const published = await selfHosting.publishSelfHostedPullRequest({
-        runner,
-        projectId: project.id,
-        runId,
-        repositoryUrl: sc.repoUrl,
-        sourceBranch: sc.sourceBranch,
-        title: plan.title,
-        body: plan.body,
-        env: { ...process.env, CODEX_SELF_HOST_GITHUB_TOKEN: stored.accessToken },
-      });
+      if (plan.status !== 'ready_to_publish' || plan.branch !== prepared.branch) workspaceReview.changed();
+      plan.bytes = review.bytes;
+      let published;
+      try {
+        published = await selfHosting.publishSelfHostedPullRequest({
+          runner,
+          projectId: project.id,
+          runId,
+          repositoryUrl: sc.repoUrl,
+          sourceBranch: sc.sourceBranch,
+          title: plan.title,
+          body: plan.body,
+          reviewed: {
+            tree: review.tree, baseSha: review.view.base.sha, commitSha: prepared.commitSha,
+            async revalidate() {
+              const row = await codexDb.codexProject.findFirst({
+                where: { id: project.id, userId: req.user.id, deletedAt: null },
+              });
+              if (!row || workspaceReview.context(row, repoSourceControlFromBrief(row)) !== review.scope) workspaceReview.changed();
+              const live = await resolveStoredGithubToken(req.user.id);
+              if (live?.accountKey !== input.account) workspaceReview.changed();
+              workspaceReview.checkApproval(review, input, req.body);
+            },
+          },
+          env: { ...process.env, CODEX_SELF_HOST_GITHUB_TOKEN: stored.accessToken },
+        });
+      } catch (err) {
+        if (err?.name === 'SelfHostingError' || err instanceof workspaceChanges.WorkspaceChangesError ||
+            err?.code === 'base_branch_diverged') throw err;
+        return res.status(502).json({
+          error: 'publication_unconfirmed',
+          message: 'No se pudo confirmar la publicación. Comprueba si el PR ya existe antes de solicitar otro plan.',
+        });
+      }
       if (published.status === 'no_changes') return res.json({ plan, pullRequest: null, branch: prepared.branch });
       return res.status(201).json({
         plan,
@@ -2327,8 +2373,18 @@ async function loadOwnedProject(req, res) {
   return project;
 }
 
-async function loadOwnedProjectRecord(req, res) {
-  const project = await codexDb.codexProject.findFirst({
+function withOwnedProjectMutation(req, res, project, work) {
+  const userId = req.user.id;
+  return checkpointService.withProjectMutationLock(codexDb, project.id, async (lockedDb) => {
+    const owned = await lockOwnedProject(lockedDb, project.id, userId,
+      () => projectService.getProject({ id: project.id, userId, db: lockedDb || codexDb }));
+    if (!owned) return res.status(404).json({ error: 'project_not_found' });
+    return work(lockedDb);
+  });
+}
+
+async function loadOwnedProjectRecord(req, res, db = codexDb) {
+  const project = await db.codexProject.findFirst({
     where: { id: req.params.id, userId: req.user.id, deletedAt: null },
   }).catch(() => null);
   if (!project) {
@@ -2546,13 +2602,10 @@ router.get('/projects/:id/files', authenticateToken, async (req, res) => {
   try {
     const project = await loadOwnedProject(req, res);
     if (!project) return undefined;
-    const out = await createSandboxClient().exec(project.id, ['git', 'ls-files', '-co', '--exclude-standard']);
-    const files = String(out?.stdout || '')
-      .split('\n')
-      .map((s) => s.trim())
-      .filter((path) => editorPath(path) && !protectedEditorPath(path))
-      .sort();
-    return res.json({ files });
+    res.setHeader('Cache-Control', 'no-store');
+    const listing = await listEditorFiles(createSandboxClient(), project.id);
+    if (!listing) return res.status(502).json({ error: 'list_failed', message: 'No se pudo leer la lista de archivos del proyecto.' });
+    return res.json(listing);
   } catch (err) {
     if (err?.body?.error === 'file_busy' || err?.code === 'file_busy') return sendEditorFileError(res, err);
     return res.status(502).json({ error: 'runner_unreachable', message: err.message });
@@ -2618,7 +2671,7 @@ router.post(
     try { project = await loadOwnedProject(req, res); if (!project) return undefined; }
     catch (err) { return res.status(500).json({ error: 'codex_import_failed', message: err.message }); }
     try {
-      return await checkpointService.withProjectMutationLock(codexDb, project.id, async (lockedDb) => {
+      return await withOwnedProjectMutation(req, res, project, async (lockedDb) => {
         if (await runService.hasActiveRun({ projectId: project.id, db: lockedDb })) {
           return res.status(409).json({ error: 'run_in_progress', message: 'Hay un run activo en este proyecto; espera antes de importar archivos.' });
         }
@@ -2650,6 +2703,22 @@ function sendEditorFileError(res, error) {
   };
   return res.status(editorErrorStatus(error)).json({ ok: false, error: code, message: messages[code] || 'No se pudo acceder al archivo del proyecto.' });
 }
+
+// Keep queries and excerpts out of URLs, caches and error details.
+router.post('/projects/:id/editor/search', authenticateToken, requireCodexAgentAccess, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const input = searchRequest(req.body);
+  if (!input) return res.status(400).json({ error: 'invalid_search' });
+  try {
+    const project = await loadOwnedProject(req, res);
+    if (!project) return undefined;
+    return res.json(await searchProject(createSandboxClient(), project.id, input));
+  } catch (error) {
+    const code = error?.body?.error || error?.code;
+    if (code === 'search_busy' || code === 'file_busy') return res.status(409).json({ error: 'search_busy' });
+    return res.status(502).json({ error: 'search_unavailable' });
+  }
+});
 
 router.get('/projects/:id/file', authenticateToken, async (req, res) => {
   const editor = req.query.editor === 'true';
@@ -2685,7 +2754,7 @@ router.put('/projects/:id/file', authenticateToken, requireCodexAgentAccess, asy
     if (!project) return undefined;
     // This is the SAME advisory lock used by createRun/checkpoint restore.
     // Starting an agent cannot race the no-active-run check and this save.
-    return await checkpointService.withProjectMutationLock(codexDb, project.id, async (lockedDb) => {
+    return await withOwnedProjectMutation(req, res, project, async (lockedDb) => {
       if (await runService.hasActiveRun({ projectId: project.id, db: lockedDb })) {
         return res.status(409).json({ error: 'run_in_progress', message: 'El agente está trabajando en este proyecto. Espera antes de guardar.' });
       }
@@ -2750,7 +2819,7 @@ router.post(
       const timeoutMs = Number(req.body.timeoutMs) || undefined;
       const runner = createSandboxClient();
       const scoped = run && typeof runner.forRun === 'function' ? runner.forRun(run, project.id) : runner;
-      return await checkpointService.withProjectMutationLock(codexDb, project.id, async (lockedDb) => {
+      return await withOwnedProjectMutation(req, res, project, async (lockedDb) => {
         if (await runService.hasActiveRun({ projectId: project.id, db: lockedDb })) {
           return res.status(409).json({ error: 'run_in_progress', message: 'El agente está trabajando en este proyecto. Espera antes de ejecutar otro comando.' });
         }
@@ -2797,7 +2866,10 @@ router.post(
     body('tier').optional({ nullable: true }).isString().isLength({ max: 40 }),
     body('reasoningEffort').optional({ nullable: true }).isString().isIn(['low', 'medium', 'high', 'max']),
     body('planRunId').optional({ nullable: true }).isString().isLength({ max: 64 }),
+    body('clientRequestId').optional().isString().bail().isUUID(4)
+      .custom((_value, { req }) => req.body.mode === 'plan' && !req.body.planRunId),
     body('autoExecute').optional().isBoolean(),
+    body('disableMemory').optional().isBoolean({ strict: true }),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -2812,7 +2884,9 @@ router.post(
         tier: req.body.tier ?? null,
         reasoningEffort: req.body.reasoningEffort ?? null,
         planRunId: req.body.planRunId ?? null,
+        ...(req.body.clientRequestId ? { clientRequestId: req.body.clientRequestId } : {}),
         autoExecute: req.body.autoExecute === true,
+        disableMemory: req.body.disableMemory === true,
       });
       return res.status(201).json({ run });
     } catch (err) {
@@ -3023,6 +3097,24 @@ router.post(
   },
 );
 
+function handleToolPermission(review = false) {
+  return async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ error: 'validation_failed', details: errors.array() });
+    try {
+      const run = await runService.resolveToolPermission({
+        userId: req.user.id,
+        runId: req.params.id,
+        permissionId: req.body.permissionId,
+        decision: review ? 'review' : req.body.decision,
+      });
+      return res.json({ run });
+    } catch (err) {
+      return mapRunError(err, res);
+    }
+  };
+}
+
 router.post(
   '/runs/:id/tool-permission',
   authenticateToken,
@@ -3031,21 +3123,16 @@ router.post(
     body('permissionId').isString().isLength({ min: 3, max: 240 }),
     body('decision').isString().isIn(['allow', 'deny']),
   ],
-  async (req, res) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) return res.status(400).json({ error: 'validation_failed', details: errors.array() });
-    try {
-      const run = await runService.resolveToolPermission({
-        userId: req.user.id,
-        runId: req.params.id,
-        permissionId: req.body.permissionId,
-        decision: req.body.decision,
-      });
-      return res.json({ run });
-    } catch (err) {
-      return mapRunError(err, res);
-    }
-  },
+  handleToolPermission(),
+);
+
+// A separate route cannot be mistaken for a vote on an older replica.
+router.post(
+  '/runs/:id/tool-permission/review',
+  authenticateToken,
+  requireCodexAgentAccess,
+  [body('permissionId').isString().isLength({ min: 3, max: 240 }), body('decision').not().exists()],
+  handleToolPermission(true),
 );
 
 // ── Checkpoints (feature 07) ────────────────────────────────────────────────
@@ -3123,9 +3210,7 @@ router.get('/projects/:projectId/checkpoints', authenticateToken, async (req, re
 });
 
 // ── GET /api/codex/runs/:id/stream — SSE replay + live (feature 04) ─────────
-// Replays codex_events with seq > afterSeq from the DB (the durable source of
-// truth) and then attaches the live Redis channel. Subscribe-before-replay +
-// a per-stream seq gate guarantee no loss and no duplicates across reconnects.
+// Subscribe before replay. The durable cursor also covers runs without Redis.
 router.get('/runs/:id/stream', bearerFromQueryFallback, authenticateToken, async (req, res) => {
   const runId = String(req.params.id);
   const userId = String(req.user?.id || '');
@@ -3139,8 +3224,10 @@ router.get('/runs/:id/stream', bearerFromQueryFallback, authenticateToken, async
   }
   if (!run) return res.status(404).json({ error: 'run_not_found' });
 
-  const afterSeq = Number.parseInt(req.query.afterSeq, 10);
-  const startSeq = Number.isFinite(afterSeq) ? afterSeq : 0;
+  if (req.aborted || res.destroyed || res.writableEnded) return undefined;
+  const rawCursor = req.query.afterSeq ?? req.headers?.['last-event-id'];
+  const requested = typeof rawCursor === 'string' && /^\d+$/.test(rawCursor) ? Number(rawCursor) : 0;
+  const afterSeq = Number.isSafeInteger(requested) && requested > 0 && requested <= 2147483647 ? requested : 0;
 
   // Platform telemetry (batch 2): TTFB = wall time from stream open to the
   // first emitted event; chunk counter is per SSE event written.
@@ -3153,103 +3240,18 @@ router.get('/runs/:id/stream', bearerFromQueryFallback, authenticateToken, async
   res.setHeader('X-Accel-Buffering', 'no');
   if (typeof res.flushHeaders === 'function') res.flushHeaders();
 
-  const gate = eventStore.createSeqGate();
-  let closed = false;
-  let subscriber = null;
-  let heartbeat = null;
-
-  function cleanup() {
-    if (closed) return;
-    closed = true;
-    if (heartbeat) clearInterval(heartbeat);
-    if (subscriber) Promise.resolve(subscriber.close()).catch(() => {});
-  }
-  req.on('close', cleanup);
-  res.on('close', cleanup);
-  // Some proxies/networks destroy the socket with an 'error' event and never
-  // emit 'close'; without these the heartbeat keeps writing to a dead socket
-  // until the next 25s tick (and even res.write can silently succeed on a
-  // half-open socket). Treat either event as the client going away.
-  req.on('error', cleanup);
-  res.on('error', cleanup);
-
-  function write(envelope) {
-    if (closed || res.writableEnded) return false;
-    try {
-      res.write(`data: ${JSON.stringify(envelope)}\n\n`);
+  return streamRunEvents({
+    req, res, run, runId, userId, afterSeq,
+    write(envelope) {
+      const ready = res.write(`data: ${JSON.stringify(envelope)}\n\n`);
       if (!firstEventEmitted) {
         firstEventEmitted = true;
         observabilityMetrics.recordStreamTtfb({ mode: run?.mode || 'unknown', ttfbMs: Date.now() - streamOpenedAt });
       }
       observabilityMetrics.recordStreamChunk({ surface: 'codex' });
-      return true;
-    } catch {
-      cleanup();
-      return false;
-    }
-  }
-
-  // Emit through the gate; close the stream once a terminal run_status passes.
-  function emit(envelope) {
-    if (closed) return;
-    if (!gate.shouldEmit(envelope.seq)) return;
-    write(envelope);
-    if (envelope.type === 'run_status' && runAccess.isTerminalStatus(envelope.data?.status)) {
-      cleanup();
-      if (!res.writableEnded) res.end();
-    }
-  }
-
-  // Buffer live events that arrive while we replay, then flush them (the gate
-  // dedups against the replay) and continue streaming live.
-  const liveBuffer = [];
-  let replaying = true;
-  try {
-    subscriber = await pubsub.createRunSubscriber(runId, (envelope) => {
-      if (replaying) liveBuffer.push(envelope);
-      else emit(envelope);
-    });
-  } catch {
-    subscriber = null; // Redis down → replay-only; client reconnects for more.
-  }
-
-  try {
-    const history = await eventStore.listEvents(runId, { afterSeq: startSeq });
-    for (const ev of history) {
-      emit(ev);
-      if (closed) break;
-    }
-  } catch (err) {
-    write({ type: 'error', message: err.message || 'replay_failed' });
-    cleanup();
-    if (!res.writableEnded) res.end();
-    return undefined;
-  }
-
-  replaying = false;
-  for (const ev of liveBuffer.splice(0)) {
-    emit(ev);
-    if (closed) break;
-  }
-
-  // Already-terminal run: the worker has finished and will publish nothing more,
-  // so replay (+ any buffered live tail) was the whole story. Close the stream
-  // now instead of holding it open — even with a live subscriber attached, since
-  // no further events will ever arrive (e.g. a client reconnecting with an
-  // afterSeq past the terminal run_status would otherwise hang forever).
-  if (!closed && runAccess.isTerminalStatus(run.status)) {
-    cleanup();
-    if (!res.writableEnded) res.end();
-    return undefined;
-  }
-
-  if (!closed) {
-    heartbeat = setInterval(() => {
-      write({ type: 'heartbeat', ts: new Date().toISOString() });
-    }, 25_000);
-    if (typeof heartbeat.unref === 'function') heartbeat.unref();
-  }
-  return undefined;
+      return ready;
+    },
+  });
 });
 
 router.attachPreviewWebSocketProxy = attachPreviewWebSocketProxy;

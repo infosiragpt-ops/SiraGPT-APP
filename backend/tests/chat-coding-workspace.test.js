@@ -3,6 +3,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { PassThrough } = require('node:stream');
 const fs = require('node:fs/promises');
+const { safeReadEditorFile, safeSaveEditorFile } = require('../../scripts/code-runner-fs-helper');
 const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
@@ -37,7 +38,12 @@ test('project write/exec/preview/PR obey read, protected and workspace permissio
 
 test('coding tool surface contains only project-scoped tools, never host or alternate scaffold engines', () => {
   const tools = codingTools();
-  assert.equal(tools.length, 10);
+  assert.deepEqual(tools.map(tool => tool.name), [
+    'project_list', 'project_read', 'project_write', 'project_edit', 'project_exec',
+    'project_preview_start', 'project_preview_status', 'project_preview_stop',
+    'project_changes', 'project_open_pull_request', 'project_pull_request_checks',
+  ]);
+  assert.deepEqual(tools.find(tool => tool.name === 'project_edit').parameters.required, ['path', 'edits']);
   for (const tool of tools) { assert.match(tool.name, /^project_/); assert.equal(typeof tool.execute, 'function'); }
 });
 
@@ -53,7 +59,7 @@ test('coding research reuses only audited read-only public web tools', async () 
 });
 
 test('project_list filters secrets and reports runner failure honestly', async () => {
-  const context = { userId: 'u1', chatId: 'chat1', projectTools: { binding: deps.binding, runner: { exec: async () => ({ ok: true, stdout: 'src/app.js\n.env\nx/.env.local\n../escape\nid_ed25519\n' }) } } };
+  const context = { userId: 'u1', chatId: 'chat1', projectTools: { binding: deps.binding, runner: { exec: async () => ({ ok: true, stdout: 'src/app.js\0.env\0x/.env.local\0../escape\0id_ed25519\0' }) } } };
   assert.deepEqual((await projectListTool.execute({}, context)).files, ['src/app.js']);
   context.projectTools.runner.exec = async () => ({ ok: false });
   assert.equal((await projectListTool.execute({}, context)).ok, false);
@@ -87,11 +93,11 @@ test('chat ReAct recovers a preflight rejection and tests the SAME project after
   const originalHistory = structuredClone(history);
   const runnerCalls = [], requests = [];
   const runner = {
-    async readFile(id, rel) { runnerCalls.push(id); return { content: await fs.readFile(path.join(root, rel), 'utf8') }; },
-    async writeFiles(id, files) { runnerCalls.push(id); for (const f of files) await fs.writeFile(path.join(root, f.path), f.content); return { ok: true, written: files.length }; },
+    async readEditorFile(id, rel) { runnerCalls.push(id); return { ok: true, ...safeReadEditorFile(root, rel) }; },
+    async saveEditorFile(id, file) { runnerCalls.push(id); return { ok: true, ...safeSaveEditorFile(root, file) }; },
     async exec(id, cmd) {
       runnerCalls.push(id);
-      if (cmd[0] === 'git') return { ok: true, stdout: 'app.js\n', exitCode: 0 };
+      if (cmd[0] === 'git') return { ok: true, stdout: 'app.js\0', exitCode: 0 };
       if (cmd[0] === 'npx') throw new RunnerError('invalid_command', { status: 400, body: { ok: false, error: 'invalid_command' } });
       const childEnv = { ...process.env };
       delete childEnv.NODE_TEST_CONTEXT; // The project suite is an independent runner process.

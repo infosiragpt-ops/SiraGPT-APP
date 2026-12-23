@@ -76,7 +76,7 @@ describe("composer effort (foot of the model menu) source contract", () => {
   it("leaves the lightning as a plain fast-mode switch", () => {
     assert.match(chatInterface, /\{!isMediaToolActive && <ComposerFastModeToggle \/>\}/)
     assert.match(fastToggle, /aria-pressed=\{fast\}/)
-    assert.match(fastToggle, /writeComposerFastMode\(next\)/)
+    assert.match(fastToggle, /writeComposerFastMode\(!fast, user\?\.id\)/)
     assert.doesNotMatch(fastToggle, /Popover/, "one click toggles; no popover")
   })
 

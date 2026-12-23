@@ -1,6 +1,6 @@
 "use client"
 
-import { authenticatedFetch } from "./authenticated-fetch"
+import { authenticatedFetch, authSessionSignal } from "./authenticated-fetch"
 import { streamSseJson } from "./sse-client"
 import { getNormalizedApiBaseUrl } from "./api-base-url"
 
@@ -135,7 +135,7 @@ export type AgenticEvent =
   | { type: "selected"; topK: number; rerankerWasUsed: boolean; sources: AgenticSource[] }
   | { type: "summary"; markdown: string }
   | { type: "done"; stats: { totalCollected: number; totalMatches?: number; dedupedCount: number; selectedCount: number; validatedCount?: number; validDoiCount?: number; resolvedDoiCount?: number; unresolvedDoiCount?: number; preprintCount?: number; integrityFilteredCount?: number; systematicReview?: boolean; screeningExcludedCount?: number; screeningUncertainCount?: number; elapsedMs?: number; rerankerWasUsed?: boolean; searchAudit?: { stopReason: string; target: number; targetReached: boolean; roundsExecuted: number; requestedCalls: number; returnedMatches: number; uniqueCandidates: number; filtered: number; integrityFiltered: number; limits: AgenticSearchLimits; discipline: AgenticDiscipline; providers: Record<string, AgenticProviderStats> } } }
-  | { type: "saved"; dbMessage: any }
+  | { type: "saved"; dbMessage: SavedResearch | null }
   | { type: "persist_error"; error: string }
   | { type: "aborted"; reason: string; provider?: string; round?: number }
   | { type: "error"; message: string }
@@ -143,6 +143,7 @@ export type AgenticEvent =
 export interface AgenticRunArgs {
   query: string
   chatId?: string
+  idempotencyKey?: string
   target?: number          // 10..1000, default 500
   batchSize?: number       // 5..50, default 10
   topK?: number            // 1..100, default 25
@@ -153,52 +154,80 @@ export interface AgenticRunArgs {
   signal?: AbortSignal
 }
 
-function authHeader(): Record<string, string> {
-  const token = typeof window !== "undefined" ? localStorage.getItem("auth-token") : null
-  return token ? { Authorization: `Bearer ${token}` } : {}
+export interface SavedResearch {
+  id: string
+  chatId: string
+  role: "ASSISTANT"
+  content: string
+  timestamp?: string
+  metadata?: { source?: string; idempotencyKey?: string; questionId?: string; selectedSources?: AgenticSource[] }
 }
 
-/**
- * Async iterator over SSE events. Throws on network / HTTP errors.
- * `signal` lets the caller cancel mid-run; the server handler tears
- * down the orchestrator on `req.on("close")`.
- */
+export class AcademicSearchError extends Error {
+  constructor(readonly code: "interrupted" | "unconfirmed" | "save" | "cancelled" | "conflict" | "rejected" | "quota" | "invalid" | "timeout") {
+    super(code)
+    this.name = "AcademicSearchError"
+  }
+}
+
+function matches(args: AgenticRunArgs, receipt: SavedResearch | null, report: string) {
+  if (!args.chatId) return !receipt
+  if (!receipt?.id || receipt.chatId !== args.chatId || receipt.role !== "ASSISTANT" || receipt.content !== report) return false
+  const metadata = receipt.metadata
+  return !args.idempotencyKey || (metadata?.idempotencyKey === args.idempotencyKey && !!metadata.questionId)
+}
+
+/** Search is not a resumable stream. A transport cut can leave a visible
+ * result whose save status is unknown. Never repeat the POST implicitly. */
 export async function* runIterator(args: AgenticRunArgs): AsyncGenerator<AgenticEvent> {
   const { signal, ...body } = args
-  const wrapped = agenticSearchFetchInit(signal)
-  let resp: Response
+  const request = agenticSearchFetchInit(signal)
+  let done = false
+  let report = ""
   try {
-    resp = await authenticatedFetch(`${API_ROOT}/search/agentic`, {
+    request.signal.throwIfAborted()
+    const response = await authenticatedFetch(`${API_ROOT}/search/agentic`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeader(), ...(wrapped.headers || {}) },
+      headers: { "Content-Type": "application/json", ...request.headers },
       body: JSON.stringify(body),
-      signal: wrapped.signal,
-      cache: wrapped.cache,
+      signal: request.signal,
+      cache: request.cache,
     })
-  } finally {
-    wrapped.cancel()
-  }
-
-  if (!resp.ok) {
-    let msg = `HTTP ${resp.status}`
-    try {
-      const j = await resp.json()
-      if (j?.error) msg = j.error
-      else if (j?.errors?.[0]?.msg) msg = j.errors[0].msg
-    } catch {
-      /* non-JSON */
+    if (!response.ok) {
+      const status = response.status
+      await response.body?.cancel().catch(() => {})
+      throw new AcademicSearchError(status === 409 ? "conflict" : status === 402 ? "quota" :
+        status === 400 ? "invalid" : "rejected")
     }
-    throw new Error(msg)
-  }
-  if (!resp.body) throw new Error("Stream body missing")
-
-  for await (const event of streamSseJson<AgenticEvent>(resp.body, {
-    signal,
-    onEventId(id) {
-      try { sessionStorage.setItem("siragpt:lastEventId:search-agentic", String(id)) } catch { /* quota */ }
-    },
-  })) {
-    yield event
+    if (!response.body) throw new AcademicSearchError("interrupted")
+    for await (const event of streamSseJson<AgenticEvent>(response.body, {
+      signal: request.signal, onChunk: request.refresh,
+    })) {
+      request.signal.throwIfAborted()
+      if (event.type === "error") throw new AcademicSearchError("rejected")
+      if (event.type === "aborted") throw new AcademicSearchError("cancelled")
+      if (event.type === "persist_error") throw new AcademicSearchError("save")
+      if (event.type === "saved") {
+        if (!done || !matches(args, event.dbMessage, report)) throw new AcademicSearchError("unconfirmed")
+        yield event
+        return
+      }
+      if (done) throw new AcademicSearchError("unconfirmed")
+      if (event.type === "summary" && typeof event.markdown === "string") report = event.markdown
+      if (event.type === "done") {
+        if (!report.trim() || !event.stats) throw new AcademicSearchError("interrupted")
+        done = true
+      }
+      yield event
+      if (done && !args.chatId) return
+    }
+    throw new AcademicSearchError(done ? "unconfirmed" : "interrupted")
+  } catch (error) {
+    if (request.signal.aborted) throw new AcademicSearchError(request.timedOut() ? "timeout" : "cancelled")
+    if (error instanceof AcademicSearchError) throw error
+    throw new AcademicSearchError(done ? "unconfirmed" : "interrupted")
+  } finally {
+    request.cancel()
   }
 }
 
@@ -219,6 +248,7 @@ export async function runStream(
   } = {},
 ): Promise<void> {
   try {
+    let finished: Extract<AgenticEvent, { type: "done" }>["stats"] | undefined
     for await (const evt of runIterator(args)) {
       callbacks.onEvent?.(evt)
       switch (evt.type) {
@@ -278,18 +308,13 @@ export async function runStream(
           callbacks.onSummary?.(evt.markdown)
           break
         case "done":
-          callbacks.onDone?.(evt.stats)
-          break
-        case "aborted":
-          callbacks.onProgressText?.(`\n🛑 Búsqueda cancelada (${evt.reason}).\n`)
-          break
-        case "error":
-          callbacks.onError?.(new Error(evt.message))
+          finished = evt.stats
           break
         default:
           break
       }
     }
+    if (finished) callbacks.onDone?.(finished)
   } catch (err: any) {
     callbacks.onError?.(err instanceof Error ? err : new Error(String(err?.message || err)))
   }
@@ -298,19 +323,38 @@ export async function runStream(
 export const agenticSearchService = { runStream, runIterator }
 
 
-/** OLA200_WAVE_G FE-060 — abort + timeout; never let SW cache generate search. */
+// Keep the deadline and both cancellation sources attached through body
+// consumption. Heartbeats reset inactivity, never the overall time budget.
 export const AGENTIC_SEARCH_TIMEOUT_MS = 90_000
 export function agenticSearchFetchInit(signal?: AbortSignal, timeoutMs = AGENTIC_SEARCH_TIMEOUT_MS) {
   const ctrl = new AbortController()
-  const onAbort = () => ctrl.abort()
-  if (signal) { if (signal.aborted) ctrl.abort(); else signal.addEventListener("abort", onAbort, { once: true }) }
-  const timer = setTimeout(() => ctrl.abort(), Math.max(1000, timeoutMs))
-  const lastId = (typeof sessionStorage !== "undefined" && sessionStorage.getItem("siragpt:lastEventId:search-agentic")) || ""
-  const headers: Record<string, string> = { "Cache-Control": "no-store" }
-  if (lastId) headers["Last-Event-ID"] = lastId
-  return { signal: ctrl.signal, cache: "no-store" as RequestCache, headers, cancel: () => { clearTimeout(timer); if (signal) signal.removeEventListener("abort", onAbort) } }
+  const owner = authSessionSignal()
+  const stop = () => ctrl.abort()
+  const expire = () => { if (!ctrl.signal.aborted) { timeout = true; stop() } }
+  let timeout = false
+  let idle: ReturnType<typeof setTimeout>
+  const limit = setTimeout(expire, 6 * 60_000)
+  const refresh = () => {
+    clearTimeout(idle)
+    if (!ctrl.signal.aborted) idle = setTimeout(expire, Math.max(1_000, timeoutMs))
+  }
+  if (signal?.aborted || owner.aborted) stop()
+  else {
+    signal?.addEventListener("abort", stop, { once: true })
+    owner.addEventListener("abort", stop, { once: true })
+    refresh()
+  }
+  return {
+    signal: ctrl.signal, cache: "no-store" as const, headers: { "Cache-Control": "no-store" },
+    refresh, timedOut: () => timeout,
+    cancel() {
+      clearTimeout(limit)
+      clearTimeout(idle)
+      signal?.removeEventListener("abort", stop)
+      owner.removeEventListener("abort", stop)
+      stop()
+    },
+  }
 }
-export async function* runIteratorWithTimeout(args: AgenticRunArgs): AsyncGenerator<AgenticEvent> {
-  const wrapped = agenticSearchFetchInit(args.signal)
-  try { yield* runIterator({ ...args, signal: wrapped.signal }) } finally { wrapped.cancel() }
-}
+
+export const runIteratorWithTimeout = runIterator

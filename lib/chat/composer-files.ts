@@ -783,7 +783,9 @@ export function getFileProcessingStage(file: unknown): FileProcessingStage | nul
 }
 
 export function isComposerFileProcessingPending(file: unknown): boolean {
-  return shouldWaitForDocumentProcessing(file) && isActiveProcessingStage(getFileProcessingStage(file))
+  if (!shouldWaitForDocumentProcessing(file)) return false
+  const stage = getFileProcessingStage(file)
+  return isActiveProcessingStage(stage) || (!stage && asComposerFile(file)?.status === "processing")
 }
 
 /**
@@ -819,6 +821,16 @@ export function isComposerFileUploadFailed(file: unknown): boolean {
 export function isComposerFileSendBlockedByFailure(file: unknown): boolean {
   if (!isComposerFileUploadFailed(file)) return false
   return !(resolveUploadFileId(file) && (isAudioComposerFile(file) || isVideoComposerFile(file)))
+}
+
+/** One decision for pointer, keyboard and queued sends. Recordings with a
+ * durable id can be transcribed after submission. Never auto-send on ready. */
+export function composerFileHold(files: readonly unknown[], uploading = false) {
+  if (uploading || files.some(isComposerFileUploadPending)) return "uploadingAttachments"
+  if (files.some(isComposerFileSendBlockedByFailure)) return "failedAttachments"
+  if (files.some(file => !resolveUploadFileId(file))) return "missingAttachments"
+  if (files.some(isComposerFileProcessingPending)) return "readingAttachments"
+  return null
 }
 
 export function sanitizeLongPasteMetaForMessage(meta: LongPasteMetadata | null): SafeLongPasteMetadata | null {

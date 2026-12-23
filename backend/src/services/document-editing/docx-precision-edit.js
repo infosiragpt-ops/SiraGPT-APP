@@ -49,7 +49,6 @@ function validateEdit(edit) {
     || (edit.all && edit.occurrence !== undefined) || edit.context === ''
     || (edit.contextPosition !== undefined && (edit.contextPosition !== 'start' || edit.context === undefined)))
     fail('La ubicación solicitada para el cambio no es válida.', 'DOCX_EDIT_INVALID_REQUEST');
-  if (edit.needle === edit.replacement) fail('El texto actual y el nuevo son iguales; no hay un cambio que aplicar.', 'DOCX_EDIT_NO_CHANGE');
   return { ...edit, scope };
 }
 
@@ -242,6 +241,7 @@ function planEdit(zip, edit) {
   }
   if (!matches.length || (edit.occurrence !== undefined && edit.occurrence > matches.length))
     fail('No encontré ese texto exacto en la ubicación indicada. Revisa mayúsculas, tildes y espacios.', 'DOCX_EDIT_NOT_FOUND');
+  if (edit.needle === edit.replacement) fail('El texto actual y el nuevo son iguales; no hay un cambio que aplicar.', 'DOCX_EDIT_NO_CHANGE');
   if (matches.length > 1 && !edit.all && edit.occurrence === undefined)
     fail(`Encontré ${matches.length} coincidencias. Indica el párrafo, una frase de contexto o cuál aparición deseas cambiar.`, 'DOCX_EDIT_AMBIGUOUS', { matchCount: matches.length });
   const selected = edit.all ? matches : [matches[(edit.occurrence || 1) - 1]];

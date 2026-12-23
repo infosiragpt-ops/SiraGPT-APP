@@ -357,9 +357,43 @@ test('isHandledAgenticChatResult keeps a successful Office edit off the plain st
   }), true);
 });
 
+test('chat keeps the unconfirmed action visible and suppresses another model answer', async () => {
+  for (const [code, reason] of [['ECONNRESET', 'tool_outcome_unknown'], ['queue_outcome_unknown', 'queue_outcome_unknown']]) {
+    const { res, frames } = makeFakeRes();
+    let effects = 0;
+    let calls = 0;
+    const openai = { chat: { completions: { create: async () => (
+      ++calls === 1 ? toolCallMessage('save_note', {}) : toolCallMessage('finalize', { answer: 'Listo' })
+    ) } } };
+    const result = await agenticStream.runAgenticChat({
+      openai, model: 'gpt-4o-mini', res,
+      userQuery: 'Guarda una nota de prueba',
+      toolsOverride: [{
+        name: 'save_note', description: 'synthetic write', readOnly: false,
+        parameters: { type: 'object', properties: {} },
+        async execute() {
+          effects++;
+          throw Object.assign(new Error('synthetic detail'), { code });
+        },
+      }],
+    });
+    assert.equal(effects, 1);
+    assert.equal(calls, 1);
+    assert.equal(result.stoppedReason, reason);
+    assert.match(result.finalAnswer, /Se perdió la confirmación/);
+    assert.ok(result.persistedContent.includes(result.finalAnswer));
+    assert.doesNotMatch(result.persistedContent, /synthetic detail|Listo/);
+    // toolsOverride skips the outer harness. Check the actual answer frames here.
+    const visible = frames().map(frame => frame.content || '').join('');
+    assert.ok(visible.includes(result.finalAnswer));
+    assert.doesNotMatch(visible, /synthetic detail|Listo/);
+    assert.equal(agenticStream.isHandledAgenticChatResult(result), true);
+  }
+});
+
 test('honest verification and resume failures cannot fall through to a second plain model answer', () => {
   for (const stoppedReason of ['verification_failed:3/3', 'verification_failed:step_budget',
-    'invalid_resume_checkpoint', 'resume_budget_exhausted']) {
+    'invalid_resume_checkpoint', 'resume_budget_exhausted', 'tool_outcome_unknown', 'queue_outcome_unknown']) {
     assert.equal(agenticStream.isHandledAgenticChatResult({ stoppedReason, finalAnswer: 'No pude verificar la tarea.' }), true);
     assert.equal(agenticStream.isHandledAgenticChatResult({ stoppedReason, finalAnswer: '' }), false);
   }
@@ -423,10 +457,11 @@ test('default toolset includes chat, document and verification tools', () => {
   assert.ok(names.includes('read_url'));
   assert.ok(names.includes('web_extract'));
   assert.ok(names.includes('session_search'));
-  assert.ok(names.includes('browser_navigate'));
-  assert.ok(names.includes('browser_click'));
-  assert.ok(names.includes('browser_type'));
-  assert.ok(names.includes('browser_scroll'));
+  const attached = buildDefaultTools({ toolContext: { browserDriver: { run() {} } } }).map(tool => tool.name);
+  for (const name of ['browser_navigate', 'browser_click', 'browser_type', 'browser_scroll']) {
+    assert.equal(names.includes(name), false, 'no selector actions without a driver');
+    assert.ok(attached.includes(name));
+  }
   assert.ok(names.includes('memory_recall'));
   assert.ok(names.includes('rag_retrieve'));
   assert.ok(names.includes('python_exec'));
@@ -876,6 +911,53 @@ test('runAgenticChat surfaces tool file_artifact events into state.artifacts', a
   assert.deepEqual(persistedState.steps, []);
   assert.equal(persistedState.artifacts.length, 1);
   assert.equal(persistedState.artifacts[0].id, 'art1');
+});
+
+test('document edit cards keep only the matching upload and public version in live and reloaded chat', async () => {
+  const { serializeBigIntFields, serializeChat } = require('../src/utils/bigint-serializer');
+  const { res, frames } = makeFakeRes();
+  const version = { id: 'version-4', version: 4, sourceFileId: 'upload-1' };
+  const artifacts = [
+    { documentVersion: { ...version, editPlan: 'private-plan', userId: 'private-owner' } },
+    { sourceFileId: 'upload-2', documentVersion: null },
+    { documentVersion: { ...version, sourceFileId: 'upload-2' } },
+    { sourceFileId: 'other', documentVersion: { ...version, sourceFileId: 'other' } },
+    { documentVersion: { ...version, version: 0 } },
+    { documentVersion: version, validation: { passed: false } },
+    { documentVersion: version, validation: { passed: true, documentEdit: { sourceFileId: 'upload-2' } } },
+  ];
+  const result = await agenticStream.runAgenticChat({
+    openai: makeFakeOpenAI([toolCallMessage('document_edit', {}), finalizeMessage('Revisión lista.')]),
+    model: 'gpt-4o-mini', userQuery: 'Revisa las copias adjuntas.', res,
+    toolContext: { fileIds: ['upload-1', 'upload-2'] },
+    toolsOverride: [{
+      name: 'document_edit', description: 'edit', parameters: { type: 'object', properties: {} },
+      execute: async (_args, ctx) => {
+        artifacts.forEach((fields, i) => ctx.onEvent({ type: 'file_artifact', artifact: {
+          id: 'doc-' + i, filename: 'Copia.docx', format: 'docx', downloadUrl: '/api/agent/artifact/doc-' + i,
+          sourceFileId: 'upload-1', validation: { passed: true }, privateField: 'private-extra', ...fields,
+        } }));
+        return { ok: true };
+      },
+    }],
+  });
+  assert.equal(result.stoppedReason, 'finalized');
+  const final = frames().filter(frame => frame.replace && visibleArtifactIds([frame]).length).at(-1);
+  assert.ok(final, 'expected a live document card');
+  const reloaded = serializeBigIntFields(serializeChat({ messages: [null, { source: 'agent-task' }]
+    .map(metadata => ({ role: 'ASSISTANT', metadata, content: result.persistedContent })) }));
+  for (const content of [final.content, result.persistedContent, ...reloaded.messages.map(row => row.content)]) {
+    const envelope = content.match(/^```agent-task-state\n([^\n]+)\n```/);
+    assert.ok(envelope);
+    const [linked, sourceOnly, ...invalid] = JSON.parse(envelope[1]).artifacts;
+    assert.equal(linked.sourceFileId, 'upload-1');
+    assert.deepEqual(linked.documentVersion, version);
+    assert.equal(sourceOnly.sourceFileId, 'upload-2');
+    assert.equal(sourceOnly.documentVersion, undefined);
+    assert.equal(invalid.length, artifacts.length - 2);
+    assert.ok(invalid.every(card => card.downloadUrl && !card.sourceFileId && !card.documentVersion));
+    assert.doesNotMatch(content, /private-plan|private-owner|private-extra/);
+  }
 });
 
 test('buildPersistedContent leaves non-artifact answers as plain text', () => {
@@ -1498,7 +1580,8 @@ test('runAgenticChat does not hang when a tool errors', async () => {
   const errFrame = fs.filter(f => f.replace && /"status":"error"/.test(f.content || '')).pop();
   assert.ok(errFrame, 'expected a sentinel frame with an errored step');
   assert.match(errFrame.content, /Error en broken/);
-  assert.match(errFrame.content, /boom/);
+  assert.match(errFrame.content, /falló la ejecución/);
+  assert.doesNotMatch(errFrame.content, /boom|gpt-4o-mini|executionProfile|openclaw-level/);
 });
 
 test('extractObservationError normalises tool error shapes', () => {
@@ -1561,6 +1644,11 @@ test('runAgenticChat source-preserving pre-loop short-circuits edit turns before
   const Module = require('module');
   const originalLoad = Module._load;
   Module._load = function patched(request, parent, isMain) {
+    // This test targets the quick editor when the runner declines the
+    // turn. A selected upload that cannot be opened must stop upstream.
+    if (request === './agent-runner') {
+      return { ...originalLoad.apply(this, arguments), shouldRunAgentRunner: () => false };
+    }
     if (request === './source-preserving-document-edit' || request.endsWith('/source-preserving-document-edit')) {
       return {
         isSourcePreservingEditRequest: () => true,
@@ -2736,8 +2824,10 @@ test('live progress: planning step, timed decide steps, agent_step stage frames 
 });
 
 test('live progress: a failed tool step says why by category; a short answer gets no verification row', async () => {
+  const step = toolCallMessage('read_url', { url: 'https://example.com/lento' }, 'call_r1');
+  step.choices[0].message.content = 'Plan privado de prueba para la operación';
   const openai = makeFakeOpenAI([
-    toolCallMessage('read_url', { url: 'https://example.com/lento' }, 'call_r1'),
+    step,
     finalizeMessage('No pude leer la página; esto es lo que sé.'),
   ]);
   const { res, frames } = makeFakeRes();
@@ -2771,6 +2861,9 @@ test('live progress: a failed tool step says why by category; a short answer get
   // verification step is shown.
   assert.equal(final.steps.some((s) => /-verify-\d+$/.test(s.id)), false);
   assert.doesNotMatch(JSON.stringify(final.steps.map((s) => s.detail || '')), /sk-hidden/);
+  const trace = JSON.stringify(frames());
+  assert.ok(!trace.includes('Plan privado de prueba'), 'the model draft is not a public status');
+  assert.ok(!trace.includes('sk-hidden'), 'the public status must not copy raw exception text');
 });
 
 test('live progress: a reviewed answer shows the verification step, which the review really ran', async () => {

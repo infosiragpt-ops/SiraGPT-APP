@@ -17,18 +17,15 @@ function clean(value, max = 500) {
 }
 
 function normalizeDoi(value) {
-  return clean(value, 220).replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '');
+  const text = String(value || '').trim().replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '');
+  return text.length <= 220 && /^10\.\d{4,9}\/[-a-z0-9._;()/:]+$/i.test(text) ? text : '';
 }
 
 function normalizeUrl(value) {
-  const candidate = clean(value, 900);
-  if (!candidate) return '';
-  try {
-    const parsed = new URL(candidate);
-    return ['http:', 'https:'].includes(parsed.protocol) ? parsed.toString() : '';
-  } catch {
-    return '';
-  }
+  const candidate = String(value || '').trim();
+  if (!candidate || candidate.length > 900) return '';
+  const { publicAddress } = require('../web/public-target');
+  return publicAddress(candidate)?.href || '';
 }
 
 function normalizeAuthors(value) {
@@ -87,7 +84,7 @@ function normalizeResearchSources(value) {
       year: Number.isInteger(year) && year >= 1800 && year <= 2100 ? year : null,
       journal: clean(raw.journal || raw.venue, 220),
       doi: normalizeDoi(raw.doi),
-      url: normalizeUrl(raw.url || raw.htmlUrl || raw.pdfUrl),
+      url: normalizeUrl(raw.url) || normalizeUrl(raw.htmlUrl) || normalizeUrl(raw.pdfUrl),
       citations: Number.isFinite(citations) ? Math.max(0, Math.min(10_000_000, Math.round(citations))) : 0,
       studyType: clean(raw.studyType, 100),
       peerReviewStatus: clean(raw.peerReviewStatus, 80),
@@ -195,6 +192,23 @@ function normalizeResearchArtifactInput({ researchSources, outline } = {}) {
   };
 }
 
+// The workbench already gathered the user's decisions. A structured export
+// must not re-interpret a title, query or section as a command (e.g. a
+// research question mentioning "2 diapositivas" or an earlier attachment).
+function normalizeResearchExport({ researchExport, format, files, fileIds }, { sources, outline }) {
+  if (!researchExport || !sources.length || !outline.length || files?.length || fileIds?.length) return null;
+  const { title, query, slideCount } = researchExport;
+  if (typeof title !== 'string' || title.length > 160 || !clean(title) ||
+      typeof query !== 'string' || query.length > 1200) return null;
+  if (format === 'pptx') {
+    if (!Number.isInteger(slideCount) || slideCount < 2 || slideCount > 40) return null;
+    const { buildPptxDeckManifest } = require('./pptx-prompt-contract');
+    const { contentSlides } = buildPptxDeckManifest({ slideTarget: slideCount, references: sources });
+    if (outline.length !== contentSlides) return null;
+  } else if (format !== 'docx' || slideCount != null) return null;
+  return { title: clean(title), query: clean(query, 1200), slideCount };
+}
+
 module.exports = {
   MAX_OUTLINE_ITEMS,
   MAX_RESEARCH_SOURCES,
@@ -202,6 +216,7 @@ module.exports = {
   buildResearchEvidenceTable,
   normalizeArtifactOutline,
   normalizeResearchArtifactInput,
+  normalizeResearchExport,
   normalizeResearchSources,
   researchSourcesToReferenceBriefs,
   researchSourcesToReferenceFiles,

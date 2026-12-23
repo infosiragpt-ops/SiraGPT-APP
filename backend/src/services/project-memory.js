@@ -17,8 +17,10 @@
  *     never a required part of a chat turn.
  */
 
+const { createHash } = require('node:crypto');
 const OpenAI = require('openai');
 const prisma = require('../config/database');
+const { currentProjectTurn } = require('./ai/project-turn');
 
 const MODEL = 'gpt-4o-mini';
 const MAX_FACTS_PER_TURN = 3;
@@ -83,10 +85,10 @@ async function extractFacts({ openai, projectName, projectDescription, userMessa
  * existing facts (case-insensitive exact match) and trims the project's
  * memory tail if it would exceed MAX_FACTS_TOTAL.
  */
-async function saveFacts({ projectId, sourceChatId, facts }) {
+async function saveFacts({ projectId, sourceChatId, facts }, db = prisma) {
   if (!projectId || !Array.isArray(facts) || facts.length === 0) return { inserted: 0 };
 
-  const existing = await prisma.projectMemory.findMany({
+  const existing = await db.projectMemory.findMany({
     where: { projectId },
     select: { fact: true },
   });
@@ -101,7 +103,7 @@ async function saveFacts({ projectId, sourceChatId, facts }) {
   }
   if (fresh.length === 0) return { inserted: 0 };
 
-  await prisma.projectMemory.createMany({
+  await db.projectMemory.createMany({
     data: fresh.map(fact => ({ projectId, sourceChatId: sourceChatId || null, fact })),
   });
 
@@ -111,14 +113,14 @@ async function saveFacts({ projectId, sourceChatId, facts }) {
   const total = existing.length + fresh.length;
   if (total > MAX_FACTS_TOTAL) {
     const excess = total - MAX_FACTS_TOTAL;
-    const oldest = await prisma.projectMemory.findMany({
+    const oldest = await db.projectMemory.findMany({
       where: { projectId },
       orderBy: { createdAt: 'asc' },
       take: excess,
       select: { id: true },
     });
     if (oldest.length > 0) {
-      await prisma.projectMemory.deleteMany({
+      await db.projectMemory.deleteMany({
         where: { id: { in: oldest.map(r => r.id) } },
       });
     }
@@ -136,17 +138,35 @@ async function saveFacts({ projectId, sourceChatId, facts }) {
  * don't inadvertently pick up a router-specific provider (OpenRouter,
  * Gemini) that may not support the same JSON schema contract.
  */
-async function extractAndSave({ projectId, projectName, projectDescription, userMessage, assistantMessage, sourceChatId }) {
-  if (!process.env.OPENAI_API_KEY) return;
+async function extractAndSave({
+  receipt, lease, projectName, projectDescription, userMessageId, assistantMessageId, userMessage, assistantMessage,
+}, client) {
+  if ((!client && !process.env.OPENAI_API_KEY) || !lease?.current() || !userMessageId || !assistantMessageId ||
+      typeof userMessage !== 'string' || typeof assistantMessage !== 'string') return;
   try {
-    const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+    // The source may be edited or deleted independently of the chat.
+    // Only IDs and digests go back to SQL, never the message contents.
+    const source = {
+      userMessageId, assistantMessageId,
+      question: createHash('sha256').update(userMessage).digest('hex'),
+      answer: createHash('sha256').update(assistantMessage).digest('hex'),
+    };
+    // The chat may have moved or the account may have opted out during
+    // the reply. Check before handing either message to the extractor.
+    if (!await currentProjectTurn(prisma, receipt, { source }) || !lease.current()) return;
+    const openai = client || new OpenAI({ apiKey: process.env.OPENAI_API_KEY, maxRetries: 0 });
     const facts = await extractFacts({
       openai, projectName, projectDescription, userMessage, assistantMessage,
     });
-    if (facts.length === 0) return;
-    await saveFacts({ projectId, sourceChatId, facts });
-  } catch (err) {
-    console.warn('[project-memory] extract-and-save failed:', err.message);
+    if (!facts.length || !lease.current()) return;
+    // No provider calls inside the transaction. A late answer can be
+    // committed only while the same account, chat and inputs are current.
+    await lease.commit(() => prisma.$transaction(async tx => {
+      if (!await currentProjectTurn(tx, receipt, { source, writing: true }) || !lease.current()) return;
+      await saveFacts({ projectId: receipt.projectId, sourceChatId: receipt.chatId, facts }, tx);
+    }, { isolationLevel: 'ReadCommitted', maxWait: 2000, timeout: 5000 }));
+  } catch {
+    console.warn('[project-memory] extract-and-save failed');
   }
 }
 

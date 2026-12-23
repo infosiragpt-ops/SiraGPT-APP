@@ -244,3 +244,60 @@ test('scientific slides receive deterministic source citations and figure proven
   assert.equal(report.checks.sourceCitations, true);
   assert.equal(report.checks.figureProvenance, true);
 });
+
+test('a heading ending in a number never borrows the next field to invent a statistic', () => {
+  const slide = { title: 'Sección 6', kicker: 'Síntesis verificable', notes: 'Estudio de campo.',
+    bullets: [{ label: 'Grupo 8', text: 'Datos abiertos' }] };
+  const result = auditPptxPlan({ slides: [slide] });
+  assert.deepEqual(result.unsupportedNumericClaims, []);
+  assert.equal(result.passed, true);
+  for (const claim of [
+    { notes: 'Se incluyeron 12 participantes.' }, { bullets: [{ text: 'Mejora del 8%' }] },
+    { columns: [{ heading: 'Grupo', items: ['El coste fue S/ 400'] }] },
+  ]) {
+    const changed = auditPptxPlan({ slides: [{ ...slide, ...claim }] });
+    assert.equal(changed.checks.groundedNumbers, false);
+  }
+});
+
+test('partial matches, a citation, a different currency or a flipped sign cannot ground a numerical claim', () => {
+  for (const [claim, evidence] of [
+    ['5%', '15%'], ['5%', '0.5%'], ['150 usuarios', '1150 usuarios'], ['4 participantes', '[S4]'],
+    ['10%', '10 artículos'], ['10 participantes', '10%'], ['-10%', '10%'], ['10%', '−10%'],
+    ['S/ 10', 'US$10'], ['S/ 10', 'S/ 100'], ['100 euros', '100 dólares'], ['3 millones', '3 personas'],
+  ]) {
+    assert.equal(claimIsGrounded(claim, evidence), false, claim + ' vs ' + evidence);
+    assert.equal(valueIsGrounded(claim, evidence), false);
+  }
+  for (const [claim, evidence] of [
+    ['420 personas', 'n = 420'], ['12,5%', 'Variación 12.5 por ciento.'],
+    ['10 USD', 'El presupuesto es US$ 10.'], ['−4%', 'Ajuste de -4 %.'], ['S/ 15', 'S/15, sin transporte.'],
+  ]) assert.equal(claimIsGrounded(claim, evidence), true, claim + ' vs ' + evidence);
+});
+
+test('titles also avoid visible collisions with cover, agenda and reference slides', () => {
+  const original = sampleSlides().map((slide, i) => ({
+    ...slide, title: ['Resumen ejecutivo', 'Agenda', 'Material de referencia', 'Puntos clave'][i] || slide.title,
+  }));
+  const plan = reconcilePptxPlan({
+    topic: 'Resumen Ejecutivo', slides: original, references: [{ name: 'A', excerpt: 'Resumen' }],
+  }, { slideTarget: 9 });
+  const names = [plan.topic, 'Agenda', 'Material de referencia', ...plan.slides.map(s => s.title)];
+  assert.equal(new Set(names.map(v => v.toLowerCase())).size, names.length);
+  assert.deepEqual(plan.agenda, plan.slides.map(s => s.title));
+  assert.deepEqual(plan.slides.map(s => s.notes), original.map(s => s.notes));
+  assert.deepEqual(reconcilePptxPlan(plan, { slideTarget: 9 }), plan);
+  assert.equal(original[0].title, 'Resumen ejecutivo');
+});
+
+test('a requested subject may name multi-agent systems without permitting generation boilerplate', () => {
+  const slides = [{ title: 'Sistemas multiagente', layout: 'bullets', notes: 'Comparar roles.' }];
+  const prompt = 'Crea un PowerPoint sobre sistemas multiagente';
+  const plan = { topic: 'Sistemas multiagente', slides };
+  assert.equal(auditPptxPlan(plan, { prompt }).checks.noMetaText, true);
+  assert.equal(auditPptxPlan(plan, { prompt: 'Crea una presentación de ventas' }).checks.noMetaText, false);
+  for (const summary of ['Validación técnica', 'Generado por el motor multiagente', 'Pipeline documental multiagente']) {
+    const bad = { ...plan, slides: [{ ...slides[0], summary }] };
+    assert.equal(auditPptxPlan(bad, { prompt }).checks.noMetaText, false);
+  }
+});

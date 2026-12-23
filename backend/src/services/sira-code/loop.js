@@ -14,13 +14,13 @@ const { authorizeTool, WRITE_TOOLS } = require('./permissions');
 const { executeTool, TOOL_DEFINITIONS } = require('./tools');
 const { appendEvent, stageEvent } = require('./events');
 const { withProgress } = require('./progress');
-const { snapshot } = require('./project-store');
+const { saveToolResult } = require('./project-store');
 
 function emitStage(session, step, extra = {}) {
   const progress = withProgress(session, step, extra);
   return stageEvent(session, step, { ...extra, progress });
 }
-const { appendMessage } = require('./session-store');
+const { appendMessage, withSessionOperation } = require('./session-store');
 const { ensureSessionTitle } = require('./session-title');
 const {
   truncateToolResult,
@@ -94,22 +94,45 @@ function buildTranscript(session, agent) {
   return applyCompactedTranscript(transcript, compactTranscript(transcript));
 }
 
-async function runPrompt(session, text, {
+function runPrompt(session, text, opts = {}) {
+  return withSessionOperation(session, opts.signal, combined => {
+    session.pendingPermissions.clear();
+    opts.prepare?.();
+    const previous = session.permission;
+    // Carry restrictions forward for older clients. Full access always
+    // needs an explicit request in the new turn.
+    session.permission = opts.permission ?? (previous === 'full' ? 'default' : previous);
+    if (previous !== session.permission) session.permissionGrants.clear();
+    return runTurn(session, text, combined, opts);
+  });
+}
+
+// Some model transports only notice cancellation on their next token.
+// They have no direct access to tools. Ignore any late completion, while
+// keeping actual tool execution serialized until it has stopped.
+async function awaitModel(complete, args, session) {
+  const { signal } = args;
+  signal.throwIfAborted();
+  const stopped = Promise.withResolvers();
+  const abort = () => stopped.reject(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    return await Promise.race([callLlmTurn(complete, args, session), stopped.promise]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
+async function runTurn(session, text, combined, {
   llmTurn,
   model = '',
   maxSteps = MAX_STEPS_DEFAULT,
   maxToolRounds = MAX_TOOL_ROUNDS_DEFAULT,
-  signal,
   chip,
   attachments,
-  permission,
 } = {}) {
   const agent = getAgent(session.agentId);
   session.model = model || session.model;
-  if (permission != null) session.permission = permission;
-  const controller = session.abort || new AbortController();
-  session.abort = controller;
-  const combined = signal || controller.signal;
 
   appendMessage(session, {
     role: 'user',
@@ -135,7 +158,6 @@ async function runPrompt(session, text, {
 
   if (!shouldStartSiraCodeRun(text, routerSignals)) {
     session.status = 'idle';
-    session.abort = null;
     emitStage(session, 'done', { label: 'Listo' });
     return {
       status: 'idle',
@@ -172,17 +194,13 @@ async function runPrompt(session, text, {
 
   try {
     for (let step = 0; step < maxSteps; step += 1) {
-      if (combined.aborted) {
-        emitStage(session, 'cancelled', { label: 'Cancelado' });
-        session.status = 'cancelled';
-        return { status: 'cancelled', text: assistantText, toolResults, parts: [] };
-      }
+      combined.throwIfAborted();
 
       const packedBefore = compactTranscript(transcript);
       applyCompactedTranscript(transcript, packedBefore);
       maybeCompactStage(packedBefore.compacted);
 
-      const turn = await callLlmTurn(complete, {
+      const turn = await awaitModel(complete, {
         messages: transcript,
         tools: TOOL_DEFINITIONS,
         agent: agent.id,
@@ -190,6 +208,7 @@ async function runPrompt(session, text, {
         signal: combined,
         step,
       }, session);
+      combined.throwIfAborted();
 
       const calls = Array.isArray(turn && turn.toolCalls) ? turn.toolCalls : [];
       const textPart = turn && typeof turn.text === 'string' ? turn.text : '';
@@ -202,11 +221,7 @@ async function runPrompt(session, text, {
       }
 
       for (const call of calls) {
-        if (combined.aborted) {
-          emitStage(session, 'cancelled', { label: 'Cancelado' });
-          session.status = 'cancelled';
-          return { status: 'cancelled', text: assistantText, toolResults, parts: [] };
-        }
+        combined.throwIfAborted();
         if (isToolRoundsExceeded(toolRounds, toolRoundCap)) {
           hitToolRounds = true;
           const stop = buildToolRoundsStop({ count: toolRounds, max: toolRoundCap });
@@ -258,7 +273,7 @@ async function runPrompt(session, text, {
           const pid = permissionId();
           session.pendingPermissions.set(pid, {
             tool: auth.tool,
-            args: pendingArgs,
+            args: structuredClone(pendingArgs),
             name,
             kind: questionAsk ? 'question' : 'permission',
             questions,
@@ -298,7 +313,12 @@ async function runPrompt(session, text, {
             : 'Ejecutando código',
           tool: auth.tool,
         });
+        combined.throwIfAborted();
         const result = await executeTool(session, name, args, { signal: combined });
+        if (result.ok && WRITE_TOOLS.has(auth.tool)) {
+          emitStage(session, 'verifying', { label: 'Verificando resultado', tool: auth.tool });
+          await saveToolResult(session, result);
+        }
         toolResults.push({ tool: auth.tool, ...result });
         appendEvent(session, 'tool_result', {
           tool: auth.tool,
@@ -313,13 +333,8 @@ async function runPrompt(session, text, {
         const packedAfter = compactTranscript(transcript);
         applyCompactedTranscript(transcript, packedAfter);
         maybeCompactStage(packedResult.truncated || packedAfter.compacted);
-        if (result.ok && WRITE_TOOLS.has(auth.tool)) {
-          emitStage(session, 'verifying', { label: 'Verificando resultado', tool: auth.tool });
-          if (session.chatId && session.userId) {
-            await snapshot(session.workspace, session.userId, session.chatId, session.persistEnv).catch(() => {});
-          }
-        }
       }
+      combined.throwIfAborted();
       if (pausedForQuestion) break;
       if (hitToolRounds || isToolRoundsExceeded(toolRounds, toolRoundCap)) {
         hitToolRounds = true;
@@ -328,11 +343,12 @@ async function runPrompt(session, text, {
       if (step === maxSteps - 1) hitBudget = true;
     }
   } catch (err) {
+    session.pendingPermissions.clear();
     const aborted = combined.aborted
       || (err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
     if (aborted) {
-      session.status = 'cancelled';
-      if (!session.events.some((ev) => ev.step === 'cancelled' || ev.label === 'Cancelado')) {
+      if (session.status !== 'cancelled') {
+        session.status = 'cancelled';
         emitStage(session, 'cancelled', { label: 'Cancelado' });
       }
       return { status: 'cancelled', text: assistantText, toolResults, parts: [] };
@@ -381,8 +397,6 @@ async function runPrompt(session, text, {
     session.status = 'idle';
     emitStage(session, 'done', { label: 'Listo' });
   }
-  session.abort = null;
-
   return {
     status: session.status,
     text: assistantText,

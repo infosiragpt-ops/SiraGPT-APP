@@ -23,6 +23,7 @@
 
 import * as React from "react"
 import { toast } from "sonner"
+import { authSessionSignal } from "./authenticated-fetch"
 
 import {
   CodeFile,
@@ -83,6 +84,7 @@ import {
   codexProjectIdFromWorkspaceId,
   codexWorkspaceIdForProject,
   isSameCodexWorkspace,
+  workspaceStorageKey,
 } from "./codex-workspace-identity"
 
 export const SWITCH_CODEX_WORKSPACE_EVENT = "siragpt:switch-codex-workspace"
@@ -139,8 +141,17 @@ export function getActiveHostRunId(): string | null {
 // stores the resolved codex project here; PreviewPane checks it before the
 // host-runner path. Same late-consumer singleton pattern as the host run id.
 let _activeCodexProjectId: string | null = null
+let activeProjectSession: AbortSignal | null = null
+let activeProjectOwner: string | undefined
+function releaseActiveProject() {
+  setActiveCodexProject(null)
+}
 export const CODE_ACTIVE_CODEX_PROJECT_EVENT = "siragpt:active-codex-project"
-export function setActiveCodexProject(projectId: string | null) {
+export function setActiveCodexProject(projectId: string | null, ownerId?: string) {
+  activeProjectSession?.removeEventListener("abort", releaseActiveProject)
+  activeProjectSession = projectId ? authSessionSignal() : null
+  activeProjectSession?.addEventListener("abort", releaseActiveProject, { once: true })
+  activeProjectOwner = projectId ? ownerId : undefined
   _activeCodexProjectId = projectId
   if (typeof window !== "undefined") {
     window.dispatchEvent(
@@ -276,7 +287,7 @@ export type CodeWorkspaceContextValue = {
 
   /** Bulk-replace the workspace files (used to load a bound GitHub repo's
    *  files into the editor). Does NOT mirror back to the clone. */
-  hydrateFiles: (files: { path: string; content: string }[]) => void
+  hydrateFiles: (files: { path: string; content: string }[], expectedFolderId?: string) => void
 
   /** Imperative bus shared with the chat / command palette. The chat
    *  panel registers a focus handler so ⌘L can move focus into the
@@ -316,6 +327,7 @@ export type CodeWorkspaceContextValue = {
     name: string
     kind: "local-folder" | "project"
     projectId?: string
+    signal?: AbortSignal
   }) => Promise<void>
 }
 
@@ -327,14 +339,14 @@ const CodeWorkspaceContext = React.createContext<CodeWorkspaceContextValue | nul
  * `STORAGE_KEY` (without a folder suffix) is treated as the "default"
  * bucket for sessions where the user has not selected a folder yet.
  */
-function storageKeyFor(folderId: string | null): string {
-  return folderId ? `${STORAGE_KEY}:${folderId}` : STORAGE_KEY
+function storageKeyFor(folderId: string | null, ownerId?: string): string {
+  return workspaceStorageKey(folderId ? `${STORAGE_KEY}:${folderId}` : STORAGE_KEY, ownerId)
 }
 
-function readPersisted(folderId: string | null): PersistedState | null {
+function readPersisted(folderId: string | null, ownerId?: string): PersistedState | null {
   if (typeof window === "undefined") return null
   try {
-    const raw = window.localStorage.getItem(storageKeyFor(folderId))
+    const raw = window.localStorage.getItem(storageKeyFor(folderId, ownerId))
     if (!raw) return null
     const parsed = JSON.parse(raw) as PersistedState
     if (!parsed || typeof parsed !== "object") return null
@@ -346,17 +358,17 @@ function readPersisted(folderId: string | null): PersistedState | null {
   }
 }
 
-function writePersisted(folderId: string | null, state: PersistedState) {
+function writePersisted(folderId: string | null, state: PersistedState, ownerId?: string) {
   if (typeof window === "undefined") return
   try {
-    window.localStorage.setItem(storageKeyFor(folderId), JSON.stringify(state))
+    window.localStorage.setItem(storageKeyFor(folderId, ownerId), JSON.stringify(state))
   } catch {
     /* quota exceeded or storage disabled — fail soft */
   }
 }
 
-function buildInitialStateFor(folderId: string | null): PersistedState {
-  const persisted = readPersisted(folderId)
+function buildInitialStateFor(folderId: string | null, ownerId?: string): PersistedState {
+  const persisted = readPersisted(folderId, ownerId)
   if (persisted && Object.keys(persisted.files).length > 0) return persisted
 
   // A brand-new workspace opens CLEAN — no example code, no sample
@@ -367,10 +379,10 @@ function buildInitialStateFor(folderId: string | null): PersistedState {
   return { files: {}, openTabs: [], activePath: null }
 }
 
-function readStoredActiveFolder(): ActiveFolder | null {
+function readStoredActiveFolder(ownerId?: string): ActiveFolder | null {
   if (typeof window === "undefined") return null
   try {
-    const raw = window.localStorage.getItem(STORAGE_ACTIVE_FOLDER)
+    const raw = window.localStorage.getItem(workspaceStorageKey(STORAGE_ACTIVE_FOLDER, ownerId))
     if (!raw) return null
     const parsed = JSON.parse(raw) as ActiveFolder
     if (parsed && parsed.id && parsed.name) return parsed
@@ -401,18 +413,44 @@ export function beginWorkspaceWrite(): AbortController {
   return ac
 }
 
-export function CodeWorkspaceProvider({ children }: { children: React.ReactNode }) {
+type WorkspaceProps = { children: React.ReactNode; ownerId?: string }
+
+export function CodeWorkspaceProvider({ children, ownerId }: WorkspaceProps) {
+  const session = React.useMemo(() => ownerId === undefined ? null : authSessionSignal(), [ownerId])
+  const subscribe = React.useCallback((notify: () => void) => {
+    session?.addEventListener("abort", notify)
+    return () => session?.removeEventListener("abort", notify)
+  }, [session])
+  const revoked = React.useSyncExternalStore(subscribe, () => Boolean(session?.aborted), () => false)
+  if (revoked || session?.aborted || (ownerId !== undefined && !ownerId.trim())) return null
+  return (
+    <WorkspaceState key={ownerId ?? ""} ownerId={ownerId} session={session}>
+      {children}
+    </WorkspaceState>
+  )
+}
+
+function WorkspaceState({ children, ownerId, session }: WorkspaceProps & { session: AbortSignal | null }) {
   // Boot the active folder synchronously from localStorage so we can
   // pick the right per-folder bucket on the very first render. Doing
   // it inside an effect would cause a flash of starter files, then a
   // visible swap to the persisted ones.
-  const initialFolder = React.useMemo(readStoredActiveFolder, [])
+  const initialFolder = React.useMemo(() => readStoredActiveFolder(ownerId), [ownerId])
+  const activeFolderKey = workspaceStorageKey(STORAGE_ACTIVE_FOLDER, ownerId)
+  const linkedLocalFolder = React.useRef<string | null>(null)
+  const mounted = React.useRef(true)
+  const live = React.useCallback(() => mounted.current && !session?.aborted, [session])
+  React.useEffect(() => {
+    mounted.current = true
+    if (ownerId && _activeCodexProjectId && activeProjectOwner !== ownerId) releaseActiveProject()
+    return () => { mounted.current = false }
+  }, [ownerId])
   const [activeFolder, setActiveFolderState] = React.useState<ActiveFolder | null>(initialFolder)
   // Latest active project id, readable from stable callbacks without
   // re-creating them on every folder switch (used by the git mirror).
   const activeFolderIdRef = React.useRef<string | null>(initialFolder?.id ?? null)
   const [state, setRenderedState] = React.useState<PersistedState>(() =>
-    buildInitialStateFor(initialFolder?.id ?? null),
+    buildInitialStateFor(initialFolder?.id ?? null, ownerId),
   )
   // React may defer or replay functional state updaters. Keep the latest
   // accepted workspace state in a ref so event handlers can derive a state
@@ -449,24 +487,26 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
   const chatFocusListeners = React.useRef<Set<Listener>>(new Set())
   const paletteListeners = React.useRef<Set<Listener>>(new Set())
   const lastFolderIdRef = React.useRef<string | null>(initialFolder?.id ?? null)
-  const [chatSessionStore, setChatSessionStore] = React.useState(readCodeChatStore)
+  const [chatSessionStore, setChatSessionStore] = React.useState(() => readCodeChatStore(ownerId))
 
   const workspaceSessionKey = codexWorkspaceSessionKey(activeFolder?.id)
 
   React.useEffect(() => {
     // ensureDefaultSession persists its result. Compute it outside React's
     // updater so that storage/event side effects cannot re-enter a render.
-    setChatSessionStore(ensureDefaultSession(workspaceSessionKey, readCodeChatStore()))
-  }, [workspaceSessionKey])
+    if (session?.aborted) return
+    setChatSessionStore(ensureDefaultSession(workspaceSessionKey, readCodeChatStore(ownerId)))
+  }, [workspaceSessionKey, ownerId, session])
 
   React.useEffect(() => {
     if (typeof window === "undefined") return
-    const sync = () => setChatSessionStore(readCodeChatStore())
+    const sync = () => { if (!session?.aborted) setChatSessionStore(readCodeChatStore(ownerId)) }
     window.addEventListener(CODE_CHAT_SESSIONS_UPDATED_EVENT, sync)
     return () => window.removeEventListener(CODE_CHAT_SESSIONS_UPDATED_EVENT, sync)
-  }, [])
+  }, [ownerId, session])
 
   const setActiveFolder = React.useCallback((folder: ActiveFolder | null) => {
+    if (session?.aborted) return
     const previousFolderId = lastFolderIdRef.current
     const nextFolderId = folder?.id ?? null
     // Mirror commands issued in the same tick as a workspace switch must use
@@ -481,7 +521,7 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
       setActiveFolderState(folder)
       if (typeof window !== "undefined") {
         try {
-          if (folder) window.localStorage.setItem(STORAGE_ACTIVE_FOLDER, JSON.stringify(folder))
+          if (folder) window.localStorage.setItem(activeFolderKey, JSON.stringify(folder))
         } catch {
           /* fail soft */
         }
@@ -490,25 +530,25 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
     }
 
     setActiveFolderState(folder)
-    setState(buildInitialStateFor(nextFolderId))
+    setState(buildInitialStateFor(nextFolderId, ownerId))
     lastFolderIdRef.current = nextFolderId
     if (typeof window === "undefined") return
     try {
       if (folder) {
-        window.localStorage.setItem(STORAGE_ACTIVE_FOLDER, JSON.stringify(folder))
+        window.localStorage.setItem(activeFolderKey, JSON.stringify(folder))
       } else {
-        window.localStorage.removeItem(STORAGE_ACTIVE_FOLDER)
+        window.localStorage.removeItem(activeFolderKey)
       }
     } catch {
       /* fail soft */
     }
-  }, [setState])
+  }, [activeFolderKey, ownerId, session, setState])
 
   // Persist on every change. Cheap because the tree is small and
   // localStorage writes are sync but very fast for sub-MB payloads.
   React.useEffect(() => {
-    writePersisted(activeFolder?.id ?? null, state)
-  }, [activeFolder?.id, state])
+    if (!session?.aborted) writePersisted(activeFolder?.id ?? null, state, ownerId)
+  }, [activeFolder?.id, state, ownerId, session])
 
   const openFile = React.useCallback((path: string, content?: string) => {
     const cleaned = normalizePath(path)
@@ -596,7 +636,7 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
 
   const forgetWorkspace = React.useCallback(
     (id: string) => {
-      if (!id) return
+      if (!id || !live()) return
       const activeWorkspaceId = activeFolder?.id || null
       const projectId = codexProjectIdFromWorkspaceId(id, { assumeProject: true })
       const canonicalProjectWorkspaceId = projectId
@@ -610,7 +650,7 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
       if (typeof window !== "undefined") {
         try {
           for (const workspaceId of workspaceIds) {
-            window.localStorage.removeItem(storageKeyFor(workspaceId))
+            window.localStorage.removeItem(storageKeyFor(workspaceId, ownerId))
           }
         } catch {
           /* fail soft */
@@ -623,10 +663,11 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
         resetWorkspace()
       }
     },
-    [activeFolder?.id, setActiveFolder, resetWorkspace],
+    [activeFolder?.id, live, ownerId, setActiveFolder, resetWorkspace],
   )
 
   const openLocalFolderWorkspace = React.useCallback(async () => {
+    if (!live()) return
     try {
       // showDirectoryPicker (File System Access API) is blocked inside
       // cross-origin iframes (the Replit preview throws "Cross origin sub frames
@@ -663,15 +704,17 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
         }
       }
 
+      if (!live()) return
       const paths = pickInitialOpenTabs(Object.keys(imported.files))
       const codexId = codexIdForLocalFolder(imported.rootName)
+      linkedLocalFolder.current = linked ? codexId : null
       const nextState = {
         files: imported.files,
         openTabs: paths,
         activePath: paths[0] ?? Object.keys(imported.files)[0] ?? null,
       }
       setState(nextState)
-      writePersisted(codexId, nextState)
+      writePersisted(codexId, nextState, ownerId)
       setActiveFolder({ id: codexId, name: imported.rootName })
       setWorkspaceSource({
         kind: "local-folder",
@@ -686,7 +729,7 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
         kind: "local-folder",
         displayPath: `~/Desktop/${imported.rootName}`,
         fileCount: imported.fileCount,
-      })
+      }, ownerId)
       if (typeof window !== "undefined") {
         window.dispatchEvent(new CustomEvent(CODEX_UPDATED_EVENT))
       }
@@ -702,19 +745,27 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
       if (err?.name === "AbortError") return
       toast.error(err?.message || "No se pudo abrir la carpeta local.")
     }
-  }, [setActiveFolder, setState])
+  }, [live, ownerId, setActiveFolder, setState])
 
   const switchCodexWorkspace = React.useCallback(
-    async (target: { id: string; name: string; kind: "local-folder" | "project"; projectId?: string }) => {
+    async (target: { id: string; name: string; kind: "local-folder" | "project"; projectId?: string; signal?: AbortSignal }) => {
+      const current = () => live() && !target.signal?.aborted
+      if (!current()) return
       if (target.id.startsWith("codex:")) {
         try {
           const project = await codexApi.getProject(target.id.slice(6))
+          if (!current()) return
+          if (!project?.id || target.id !== `codex:${project.id}` ||
+            (target.projectId && target.projectId !== project.id)) throw new Error("Proyecto no disponible.")
           const workspaceId = `codex:${project.id}`
           setActiveFolder({ id: workspaceId, name: project.name })
-          persistWorkspaceCodexProject(workspaceId, project.id)
-          setActiveCodexProject(project.id)
+          if (ownerId) upsertCodexProject({ id: workspaceId, name: project.name, kind: "project" }, ownerId)
+          persistWorkspaceCodexProject(workspaceStorageKey(workspaceId, ownerId), project.id)
+          setActiveCodexProject(project.id, ownerId)
           setWorkspaceSource({ kind: "browser", name: project.name, linked: false })
         } catch (error) {
+          if (!current()) return
+          if (target.signal) throw error
           toast.error(error instanceof Error ? error.message : "Proyecto no disponible.")
         }
         return
@@ -727,6 +778,8 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
         const workspaceId = codexWorkspaceIdForProject(projectId) || `project:${projectId}`
         try {
           const project = await projectsService.get(projectId)
+          if (!current()) return
+          if (ownerId && project?.id !== projectId) throw new Error("Proyecto no disponible.")
           setActiveFolder({
             id: codexWorkspaceIdForProject(project.id) || workspaceId,
             name: project.name,
@@ -737,8 +790,14 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
             id: codexIdForProject(project.id),
             name: project.name,
             kind: "project",
-          })
-        } catch {
+          }, ownerId)
+        } catch (error) {
+          if (!current()) return
+          if (ownerId) {
+            if (target.signal) throw error
+            toast.error("Proyecto no disponible.")
+            return
+          }
           // Keep the same canonical identity even when hydration is a 404 so
           // the route/error surface can explain the stale Project without
           // silently changing the chat/sidebar key.
@@ -755,9 +814,10 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
         return
       }
 
-      const persisted = buildInitialStateFor(target.id)
+      const persisted = buildInitialStateFor(target.id, ownerId)
       setActiveFolder({ id: target.id, name: target.name })
-      const linked = hasLinkedLocalFolder() && getLinkedLocalFolderName() === target.name
+      const linked = (!ownerId || linkedLocalFolder.current === target.id) &&
+        hasLinkedLocalFolder() && getLinkedLocalFolderName() === target.name
       setWorkspaceSource({
         kind: linked ? "local-folder" : "browser",
         name: target.name,
@@ -769,8 +829,8 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
         name: target.name,
         kind: "local-folder",
         fileCount: Object.keys(persisted.files).length,
-      })
-      setActiveCodexProject(readWorkspaceCodexProject(target.id))
+      }, ownerId)
+      setActiveCodexProject(readWorkspaceCodexProject(workspaceStorageKey(target.id, ownerId)), ownerId)
       if (!linked && Object.keys(persisted.files).length === 0) {
         toast.info("Vuelve a enlazar la carpeta con + si quieres sincronizar con el disco.")
       }
@@ -778,7 +838,7 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
         window.dispatchEvent(new CustomEvent(CODEX_UPDATED_EVENT))
       }
     },
-    [setActiveFolder],
+    [live, ownerId, setActiveFolder],
   )
 
   React.useEffect(() => {
@@ -811,12 +871,15 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
   }, [openLocalFolderWorkspace, switchCodexWorkspace, forgetWorkspace])
 
   const saveFileToWorkspace = React.useCallback(async (path?: string) => {
+    if (!live()) return false
     const targetPath = path || state.activePath
     if (!targetPath) return false
     const file = state.files[targetPath]
     if (!file) return false
 
-    if (workspaceSource.kind !== "local-folder" || !hasLinkedLocalFolder()) {
+    if (workspaceSource.kind !== "local-folder" || !hasLinkedLocalFolder() ||
+      (ownerId && (linkedLocalFolder.current !== activeFolderIdRef.current ||
+        getLinkedLocalFolderName() !== workspaceSource.name))) {
       toast.success("Guardado en el workspace del navegador.")
       return true
     }
@@ -830,7 +893,7 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
       toast.error((error as Error)?.message || "No se pudo guardar en la carpeta local.")
       return false
     }
-  }, [state.activePath, state.files, workspaceSource.kind, workspaceSource.name])
+  }, [live, ownerId, state.activePath, state.files, workspaceSource.kind, workspaceSource.name])
 
   const applyBlock = React.useCallback((path: string, content: string) => {
     const cleaned = normalizePath(path)
@@ -862,8 +925,9 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
 
   // Bulk-load files into the workspace (e.g. from a bound GitHub repo) WITHOUT
   // mirroring back to the clone — the clone is the source here.
-  const hydrateFiles = React.useCallback((incoming: { path: string; content: string }[]) => {
+  const hydrateFiles = React.useCallback((incoming: { path: string; content: string }[], expectedFolderId?: string) => {
     const folderId = activeFolderIdRef.current
+    if (!live() || (expectedFolderId && folderId !== expectedFolderId)) return
     setMirrorSuppressed(folderId, true)
     setState((prev) => {
       const files: CodeFiles = {}
@@ -888,7 +952,7 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
     } else {
       setMirrorSuppressed(folderId, false)
     }
-  }, [setState])
+  }, [live, setState])
 
   const registerChatFocusHandler = React.useCallback((handler: ChatFocusListener) => {
     chatFocusListeners.current.add(handler)
@@ -1008,7 +1072,7 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
       const targetKey = codexWorkspaceSessionKey(detail.workspaceId)
       void (async () => {
         if (targetKey !== workspaceSessionKey) {
-          const entry = listCodexProjects().find((row) => row.id === detail.workspaceId)
+          const entry = listCodexProjects(ownerId).find((row) => row.id === detail.workspaceId)
           if (entry) {
             await switchCodexWorkspace({
               id: entry.id,
@@ -1032,7 +1096,7 @@ export function CodeWorkspaceProvider({ children }: { children: React.ReactNode 
       window.removeEventListener(CODE_NEW_CODE_CHAT_EVENT, onNewChat)
       window.removeEventListener(CODE_SELECT_CHAT_SESSION_EVENT, onSelectSession)
     }
-  }, [activeFolder?.id, chatSessionStore, focusChat, openWorkspaceNewCodeChat, switchCodexWorkspace, workspaceSessionKey])
+  }, [activeFolder?.id, chatSessionStore, focusChat, openWorkspaceNewCodeChat, ownerId, switchCodexWorkspace, workspaceSessionKey])
 
   const value = React.useMemo<CodeWorkspaceContextValue>(
     () => ({

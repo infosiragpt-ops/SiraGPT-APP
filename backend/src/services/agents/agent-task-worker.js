@@ -1,5 +1,7 @@
 const { Worker } = require('bullmq');
 const {
+  claimAgentTaskDelivery,
+  closeUnconfirmedDelivery,
   createRedisConnection,
   getBullMQRuntimeOptions,
   getQueueName,
@@ -72,7 +74,22 @@ function startAgentTaskWorker() {
   workerConnection = createRedisConnection({ label: 'agent-task-worker' });
   worker = new Worker(
     getQueueName(),
-    async (job) => runAgentTaskJob(job.data, job),
+    async (job) => {
+      // A stalled delivery can be picked up again despite attempts: 1.
+      const guarded = job.data?.manualRetry || job.data?.bootResume;
+      const redelivered = job.attemptsStarted > 1 || job.stalledCounter > 0 || job.attemptsMade > 0;
+      if (job.data?.chatId && job.data.user?.id) {
+        try {
+          if (!await claimAgentTaskDelivery('bullmq', job.data, job.id, redelivered)) return { skipped: true };
+        } catch {
+          closeUnconfirmedDelivery(job.data, job.id);
+          throw Object.assign(new Error('Unconfirmed attempt'), { code: 'queue_outcome_unknown' });
+        }
+      } else if (job.data?.bootResume || (guarded && redelivered)) {
+        throw Object.assign(new Error('Unconfirmed attempt'), { code: 'queue_outcome_unknown' });
+      }
+      return runAgentTaskJob(job.data, job);
+    },
     {
       ...getBullMQRuntimeOptions(),
       connection: workerConnection,
@@ -87,6 +104,8 @@ function startAgentTaskWorker() {
     console.log(`[agent-task-worker] ready queue=${getQueueName()} concurrency=${concurrency} lockDuration=${lockDuration}ms stalledInterval=${stalledInterval}ms`);
   });
   worker.on('failed', (job, err) => {
+    // A rejected or unconfirmed delivery must not close a newer run.
+    if (err?.code === 'queue_outcome_unknown') return;
     // "Missing lock" / "could not renew lock" surface here when BullMQ
     // tries to moveToFinished on a job whose lock expired mid-run. By
     // the time we see them the runner's own audit trail
@@ -101,7 +120,10 @@ function startAgentTaskWorker() {
     console.error(`[agent-task-worker] job failed ${job?.id || 'unknown'}:`, err?.message || err);
     if (job && err) {
       const classification = classifyTaskError(err);
-      if (classification.retryable) {
+      // A manual retry authorizes one dispatch. Another network failure
+      // does not establish that the previous operation had no effect.
+      const chatDelivery = job.data?.chatId && job.data.user?.id;
+      if (classification.retryable && !chatDelivery && !job.data?.manualRetry && !job.data?.bootResume) {
         const maxRetries = Math.max(1, Number.parseInt(process.env.AGENT_TASK_MAX_RETRIES || '3', 10) || 3);
         const attemptsMade = (job.attemptsMade || 0);
         const remaining = maxRetries - attemptsMade;
@@ -125,9 +147,13 @@ function startAgentTaskWorker() {
       // safety net for throws that never reached that path. Idempotent —
       // it no-ops if a terminal was already written.
       try {
-        const { INTERNAL } = require('../../routes/agent-task');
         const taskId = job.data && job.data.taskId;
         const userId = job.data && job.data.user && job.data.user.id;
+        if (chatDelivery) {
+          const current = require('./task-store').getTaskSnapshotForUser(taskId, userId);
+          if (current?.jobId !== job.id || current.chatId !== job.data.chatId || current.retryPending) return;
+        }
+        const { INTERNAL } = require('../../routes/agent-task');
         INTERNAL.failTaskTerminal(taskId, userId, err);
       } catch (terminalErr) {
         console.warn('[agent-task-worker] failed to write terminal error event:', terminalErr?.message || terminalErr);

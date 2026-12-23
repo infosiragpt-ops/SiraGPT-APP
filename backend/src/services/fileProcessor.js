@@ -318,6 +318,25 @@ class FileProcessor {
         // Don't block — still attempt processing, but flag it
       }
 
+      // Binary Office input goes to a disposable document worker only.
+      // Short documents are valid. Never feed a binary fallback to a ZIP
+      // parser, send it through the external chain or claim it was read.
+      const bareExt = path.extname(String(originalname || '')).toLowerCase().slice(1);
+      if (isLegacyFormat(bareExt)) {
+        try {
+          extractedText = await extractLegacyText(filePath, bareExt, { signal: options.signal });
+        } catch {
+          // A failed conversion must not expose file paths or worker errors.
+          console.warn('[fileProcessor] legacy conversion unavailable');
+        }
+        return {
+          success: true,
+          extractedText: extractedText || opaqueBinaryPlaceholder(originalname, effectiveMimeType),
+          ocr, timings: timer.snapshot(),
+          fileInfo: { name: originalname, type: effectiveMimeType || mimetype, size: fileSize },
+        };
+      }
+
       // ── Try external parser chain (Marker → Docling → MarkItDown) ──
       const EXTERNAL_PARSER_TYPES = ['application/pdf', 'application/msword',
         'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -357,25 +376,6 @@ class FileProcessor {
       }
       timer.mark('external_parser');
 
-      // ── Legacy format detection & conversion (.doc, .xls, .ppt via LibreOffice) ──
-      const fileExt = path.extname(String(originalname || '')).toLowerCase();
-      // LEGACY_EXTENSIONS holds bare names ('doc'), so strip the dot — with it
-      // this branch never ran and .doc/.xls/.ppt reached parsers that cannot
-      // read OLE2 binaries.
-      const bareExt = fileExt.replace(/^\./, '');
-      if (effectiveMimeType !== '__external_done' && isLegacyFormat(bareExt)) {
-        try {
-          const legacyText = await extractLegacyText(filePath, bareExt);
-          if (legacyText && legacyText.trim().length > 20) {
-            extractedText = legacyText;
-            console.log(`[fileProcessor] legacy format (${fileExt}) converted via LibreOffice: ${legacyText.length} chars`);
-            effectiveMimeType = '__external_done';
-          }
-        } catch (err) {
-          console.warn(`[fileProcessor] legacy format conversion failed (${fileExt}): ${err && err.message}`);
-        }
-      }
-
       // ── Long-tail formats (iWork, WordPerfect, Visio, 7z/tar/gz, .msg,
       // .eml/.mbox, MOBI…) — see universal-document-extractor. Runs only when
       // no dedicated parser already produced text.
@@ -399,8 +399,7 @@ class FileProcessor {
           break;
 
         case 'application/msword':
-          // Reached only when LibreOffice could not convert the .doc above;
-          // keep the upload usable (stored + downloadable) instead of failing.
+          // Binary MIME without a supported filename stays downloadable.
           extractedText = opaqueBinaryPlaceholder(originalname, effectiveMimeType);
           break;
         case 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':

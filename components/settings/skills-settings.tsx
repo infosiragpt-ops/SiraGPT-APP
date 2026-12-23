@@ -445,7 +445,7 @@ function CatalogCard({
 // Section
 // ─────────────────────────────────────────────────────────────
 
-export function SkillsSettings() {
+export function SkillsSettings({ ownerId }: { ownerId: string }) {
   const [tab, setTab] = React.useState<SkillsSettingsTab>("mine")
   // Read the tab requested by «Explorar habilidades» once, in an effect: a
   // state initializer runs twice under StrictMode and would lose it.
@@ -494,8 +494,8 @@ export function SkillsSettings() {
   }, [discover, loadDiscover, loadLibrary])
 
   const tryInChat = React.useCallback((skill: ChatSkillSummary) => {
-    startChatWithSkill({ name: skill.name, title: skill.title, description: skill.description, source: skill.source, category: skill.category })
-  }, [])
+    startChatWithSkill({ name: skill.name, title: skill.title, description: skill.description, source: skill.source, category: skill.category }, ownerId)
+  }, [ownerId])
 
   const install = async (skill: SkillCatalogItem) => {
     setBusy(skill.name)

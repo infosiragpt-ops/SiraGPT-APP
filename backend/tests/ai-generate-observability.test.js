@@ -277,3 +277,12 @@ test('document.persistence_failed retains attempt and committed booleans only', 
   assert.deepEqual(records[0].payload, payload);
   assert.doesNotMatch(JSON.stringify(records[0]), /PRIVATE_|chat-private-id/);
 });
+
+test('document persistence failures retain an attempt and boolean only, never a filename or message', () => {
+  const fields = sanitizeGenerateFields({ attempt: 2, committed: true, filename: 'example.docx', message: 'example' });
+  assert.equal(fields.committed, true);
+  assert.equal(fields.attempt, 2);
+  assert.equal(fields.filename, undefined);
+  assert.equal(fields.message, undefined);
+  assert.equal(sanitizeGenerateFields({ committed: 'example.docx' }).committed, undefined);
+});

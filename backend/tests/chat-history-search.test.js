@@ -42,7 +42,18 @@ test('route contract: /api/memory serves the vault, index, topics, search and co
     assert.ok(src.includes(route), route);
   }
   const api = fs.readFileSync(path.join(__dirname, '..', '..', 'lib', 'api.ts'), 'utf8');
-  assert.match(api, /getMemoryConsolidation\(\)/); assert.match(api, /revertMemoryConsolidation\(id: string\)/);
+  assert.match(api, /getMemoryConsolidation\(owner\?: string\)/);
+  assert.match(api, /runMemoryConsolidation\(owner\?: string\)/);
+  assert.match(api, /revertMemoryConsolidation\(id: string, owner\?: string\)/);
   const card = fs.readFileSync(path.join(__dirname, '..', '..', 'components', 'settings', 'MemorySettingsCard.tsx'), 'utf8');
-  assert.match(card, /data-memory-consolidation="1"/); assert.match(card, /Consolidar ahora/); assert.match(card, /Deshacer/);
+  assert.match(card, /data-memory-consolidation="1"/);
+  for (const invocation of ['getMemoryConsolidation(owner)', 'runMemoryConsolidation(owner)', 'revertMemoryConsolidation(id, owner)']) {
+    assert.ok(card.includes('apiClient.' + invocation), invocation);
+  }
+  const messages = require('../../messages/es.json').memorySettings;
+  assert.ok(card.includes('useTranslations("memorySettings")'));
+  assert.ok(card.includes('t("run")'));
+  assert.ok(card.includes('t("undo")'));
+  assert.equal(messages.run, 'Consolidar ahora');
+  assert.equal(messages.undo, 'Deshacer');
 });

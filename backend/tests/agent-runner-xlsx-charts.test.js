@@ -82,3 +82,80 @@ print('binary verified')
     await sandbox.destroy();
   }
 });
+
+const previewReady = spawnSync('python3', ['-B', '-c', [
+  'import shutil, PIL, lxml, openpyxl',
+  'assert shutil.which("soffice") or shutil.which("libreoffice")',
+  'assert all(shutil.which(tool) for tool in ("pdftoppm","pdfinfo","pdftotext"))',
+].join('\n')], { stdio: 'ignore' }).status === 0;
+
+test('a new workbook goes through the document loop, native chart creation and preview before saving', {
+  skip: !previewReady && 'Se necesitan LibreOffice, Poppler, Pillow, lxml y openpyxl',
+  timeout: 120_000,
+}, async () => {
+  assert.ok(pythonReady);
+  const { runAgentRunnerForChat } = require('../src/services/agent-runner');
+  const code = [
+    'from openpyxl import Workbook',
+    'from sira_charts import add_xlsx_chart',
+    'wb=Workbook(); ws=wb.active; ws.title="Inventario"',
+    'for row in [("Área","Existencias","Mínimo","Reposición"),("Sala",12,15),("Depósito",45,20)]: ws.append(row)',
+    'for r in (2,3): ws.cell(r,4,f"=MAX(C{r}-B{r},0)")',
+    'add_xlsx_chart(ws, chart_type="column", data_range="B1:C3", category_range="A2:A3", anchor="F2")',
+    'ws.sheet_properties.pageSetUpPr.fitToPage=True; ws.page_setup.fitToWidth=1; ws.page_setup.fitToHeight=1',
+    'wb.save("/workspace/outputs/inventario.xlsx")',
+    'print("inventory-ready")',
+  ].join('\n');
+  const actions = [
+    ['execute_python', { code }],
+    ['inspect_document', { path: 'outputs/inventario.xlsx' }],
+    ['verify_visual', {
+      after: 'outputs/inventario.xlsx',
+      checklist: ['Fórmulas de reposición', 'Gráfico de inventario'],
+      expect: { cells: { 'Inventario!D2': 3, 'Inventario!D3': 0 } },
+    }],
+  ];
+  const messages = [], events = [], saved = [], lookups = [];
+  const client = { chat: { completions: { create: async (payload) => {
+    messages.push(JSON.stringify(payload.messages));
+    const action = actions.shift();
+    const message = action ? { role: 'assistant', content: null, tool_calls: [
+      { id: 'turn-' + messages.length, type: 'function', function: { name: action[0], arguments: JSON.stringify(action[1]) } },
+    ] } : { role: 'assistant', content: 'Generé inventario.xlsx con el gráfico de existencias.' };
+    return { choices: [{ message }] };
+  } } } };
+  const result = await runAgentRunnerForChat({
+    userId: 'test-owner', chatId: 'test-workbook', standaloneDocument: true, driver: 'local', client,
+    instruction: 'Crea un Excel de inventario con fórmulas de reposición y un gráfico.',
+    conversationContext: { content: 'private-prior-request' },
+    prisma: { generatedArtifact: { findMany: async () => { lookups.push(1); return []; } } },
+    maxIterations: 6, onEvent: ev => events.push(ev),
+    saveArtifact: artifact => {
+      saved.push(artifact);
+      return { id: 'fake-artifact', filename: artifact.filename, downloadUrl: '/api/agent/artifact/fake' };
+    },
+  });
+  assert.deepEqual(lookups, []);
+  assert.doesNotMatch(messages.join(''), /private-prior-request/);
+  assert.equal(result.ok, true, [result.summary, result.stoppedReason, ...events.filter(e => e.type === 'tool_result')
+    .map(e => e.preview || e.error)].join('\n'));
+  const observed = messages.join('');
+  assert.match(observed, /inventory-ready/);
+  assert.match(observed, /✓ Inventario!D2 = 3 \(recalculado\)/);
+  assert.match(observed, /✓ Inventario!D3 = 0 \(recalculado\)/);
+  assert.equal(saved.length, 1);
+  const [workbook] = saved;
+  assert.equal(workbook.ownerUserId, 'test-owner');
+  assert.equal(workbook.chatId, 'test-workbook');
+  assert.equal(workbook.filename, 'inventario.xlsx');
+  const read = spawnSync('python3', ['-B', '-c', [
+    'from openpyxl import load_workbook',
+    'import io,sys',
+    'wb=load_workbook(io.BytesIO(sys.stdin.buffer.read()))',
+    'assert wb.sheetnames==["Inventario"]',
+    'ws=wb.active',
+    'assert ws["B2"].value==12 and ws["D3"].value=="=MAX(C3-B3,0)"',
+    'assert len(ws._charts)==1 and len(ws._charts[0].series)==2',
+  ].join('\n')], { input: Buffer.from(workbook.base64, 'base64'), timeout: 30_000 });
+  assert.equal(read.status, 0, String(read.stderr));
+});

@@ -58,6 +58,7 @@ describe("agentic search batch", () => {
       batchSize: 5,
       topK: 5,
       providers: ["crossref"],
+      resolveDois: false,
       deps: {
         retrieve: async () => repeated,
         rerank: async ({ results }: any) => ({ results, reranked: false }),
@@ -227,6 +228,7 @@ describe("agentic search batch", () => {
       batchSize: 5,
       topK: 5,
       providers: ["openalex", "crossref"],
+      resolveDois: false,
       deps: {
         retrieve: async ({ source }: any) => [{
           source,
@@ -260,6 +262,7 @@ describe("agentic search batch", () => {
       batchSize: 5,
       topK: 5,
       providers: ["arxiv", "crossref"],
+      resolveDois: false,
       deps: {
         retrieve: async ({ source }: any) => source === "arxiv"
           ? [{ source, title: "Climate adaptation", doi: "10.1000/adaptation" }]
@@ -285,6 +288,7 @@ describe("agentic search batch", () => {
       batchSize: 5,
       topK: 3,
       providers: ["openalex"],
+      resolveDois: false,
       deps: {
         retrieve: async ({ query }: any) => {
           requestedQueries.push(query)
@@ -317,6 +321,7 @@ describe("agentic search batch", () => {
       batchSize: 5,
       topK: 5,
       providers: ["openalex"],
+      resolveDois: false,
       deps: {
         retrieve: async () => [
           { source: "openalex", title: "Old energy study", doi: "10.1/old", url: "https://doi.org/10.1/old", year: currentYear - 10, openAccess: true },
@@ -342,6 +347,7 @@ describe("agentic search batch", () => {
       batchSize: 5,
       topK: 5,
       providers: ["openalex"],
+      resolveDois: false,
       deps: {
         retrieve: async () => [
           { source: "openalex", title: "Retracted administrative management evidence", doi: "10.1000/retracted", raw: { is_retracted: true } },
@@ -370,6 +376,7 @@ describe("agentic search batch", () => {
       batchSize: 5,
       topK: 5,
       providers: ["arxiv"],
+      resolveDois: false,
       deps: {
         retrieve: async () => [{
           source: "arxiv",
@@ -395,6 +402,7 @@ describe("agentic search batch", () => {
       batchSize: 5,
       topK: 2,
       providers: ["crossref"],
+      resolveDois: false,
       deps: {
         retrieve: async () => [
           { source: "crossref", title: "A general theory of galaxies", doi: "10.1/off", url: "https://doi.org/10.1/off", citationCount: 99999, providerRank: 0 },
@@ -419,6 +427,7 @@ describe("agentic search batch", () => {
       batchSize: 5,
       topK: 2,
       providers: ["crossref"],
+      resolveDois: false,
       deps: {
         retrieve: async () => [
           {

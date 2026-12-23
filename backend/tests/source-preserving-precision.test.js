@@ -23,6 +23,7 @@ test('legacy document tools reuse the canonical exact editor and its ownership/v
   assert.equal(result.artifact, artifact);
   assert.equal(result.validation, artifact.validation);
   assert.equal(result.file.url, artifact.downloadUrl);
+  assert.equal(result.file.artifactId, artifact.id);
 });
 
 test('precision errors and invalid proof cannot fall through to legacy selection or regeneration', async (t) => {

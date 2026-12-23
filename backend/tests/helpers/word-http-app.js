@@ -10,15 +10,16 @@ const path = require('node:path');
 const { turnStore } = require('./document-turn-store');
 const { installInMemoryPrisma } = require('./word-upload-store');
 
-async function wordHttpApp() {
+async function wordHttpApp({ admission, sharedArtifacts, renderUploadPreview } = {}) {
   if (process.env.NODE_ENV === 'production') throw new Error('Offline test only');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sira-word-flow-'));
-  const allowed = new Set(['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'NODE_PATH', 'SystemRoot', 'SOFFICE_PATH']);
+  const allowed = new Set(['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'NODE_PATH', 'SystemRoot', 'SOFFICE_PATH', 'NODE_TEST_CONTEXT']);
   const previous = { ...process.env };
   for (const key of Object.keys(process.env)) if (!allowed.has(key)) delete process.env[key];
   Object.assign(process.env, {
     NODE_ENV: 'test', WRITE_BEHIND_DISABLED: 'true',
-    UPLOAD_DIR: path.join(root, 'uploads'), AGENT_ARTIFACT_DIR: path.join(root, 'artifacts'),
+    SIRAGPT_LATENCY_DIR: path.join(root, 'latency'),
+    UPLOAD_DIR: path.join(root, 'uploads'), AGENT_ARTIFACT_DIR: sharedArtifacts || path.join(root, 'artifacts'),
     AGENT_TASK_STORE_DIR: path.join(root, 'tasks'), ENTERPRISE_EXECUTION_STORE_DIR: path.join(root, 'enterprise'),
   });
   const express = require('express');
@@ -60,6 +61,10 @@ async function wordHttpApp() {
     if (control.beforeEdit) await control.beforeEdit(options);
     return run(options);
   });
+  // Timing-sensitive tests can control the optional upload preview while
+  // exercising the actual queue and drain. This does not replace the Word
+  // editor's rendering or its DOCX verification (docx-rendered-preservation).
+  if (renderUploadPreview) patch(require('../../src/services/documentRenderer'), 'renderToPdf', renderUploadPreview);
   const filesRouter = require('../../src/routes/files');
   const app = express();
   let closing = false;
@@ -67,6 +72,8 @@ async function wordHttpApp() {
     if (closing) return res.status(503).json({ error: 'test_app_closing' });
     return next();
   });
+  if (admission) require('./limiter-app').mountLimits(app, admission);
+  app.use(require('../../src/middleware/response-compression').responseCompression());
   app.use(express.json({ limit: '2mb' }));
   app.use('/api/files', filesRouter);
   app.use('/api/ai', require('../../src/routes/ai'));
@@ -82,9 +89,9 @@ async function wordHttpApp() {
     return fetch(origin + url, { ...init, redirect: 'error', headers: { authorization: auth.authHeader, ...init.headers } });
   };
   const post = (url, data) => api(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
-  const upload = async (buffer, filename) => {
+  const upload = async (buffer, filename, mime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') => {
     const form = new FormData();
-    form.append('files', new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }), filename);
+    form.append('files', new Blob([buffer], { type: mime }), filename);
     const res = await api('/api/files/upload', { method: 'POST', body: form });
     const data = await res.json();
     if (res.status !== 200 || !data.files[0].success) throw new Error('Upload ' + res.status + ' ' + JSON.stringify(data).slice(0, 200));

@@ -21,6 +21,7 @@
  */
 
 const { classifySource } = require('../../search/source-confidence');
+const { canonicalUrl } = require('./result-identity');
 const qi = require('./query-intelligence');
 
 // Words that carry no discriminating signal: removing them prevents a single
@@ -186,21 +187,9 @@ function scoreResult(queryTokensArg, result) {
   return score > 1 ? 1 : score;
 }
 
-/**
- * Stable key for de-duplication: prefer a normalised URL (host+path without
- * query/hash/trailing slash); fall back to host+title.
- */
+// Prefer document identity, retaining query IDs and case-sensitive paths.
 function dedupeKey(result) {
-  const url = String(result?.url || '');
-  try {
-    const u = new URL(url);
-    const host = u.hostname.replace(/^www\./, '').toLowerCase();
-    const path = u.pathname.replace(/\/+$/, '').toLowerCase();
-    return `${host}${path}`;
-  } catch {
-    const title = String(result?.title || '').toLowerCase().trim();
-    return `title:${title}`;
-  }
+  return canonicalUrl(result?.url) || 'title:' + String(result?.title || '').toLowerCase().trim();
 }
 
 /** Registrable-ish domain (last two labels) for diversity bucketing. */

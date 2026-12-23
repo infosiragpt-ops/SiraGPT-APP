@@ -7,14 +7,14 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "postinstall": "node scripts/image-size-security-patch.cjs",
+    "postinstall": "node scripts/image-size-security-patch.cjs && node scripts/selector-dom-adapter.cjs",
     "security:verify-image-size": "node scripts/image-size-security-patch.cjs --verify",
     "dev": "nodemon index.js",
     "start": "node  index.js",
     "build": "npm run build:doc-sandbox",
     "build:doc-sandbox": "node scripts/build-doc-sandbox.cjs",
     "type-check:doc-sandbox": "node scripts/build-doc-sandbox.cjs --check",
-    "test:doc-sandbox:unit": "npm run build:doc-sandbox && node --import tsx --test tests/doc-sandbox-engine.test.js tests/doc-sandbox-validation-contracts.test.ts tests/doc-sandbox-validation-filesystem.test.ts tests/doc-sandbox-storage.test.ts tests/doc-sandbox-config.test.ts tests/doc-sandbox-api-helpers.test.ts tests/doc-sandbox-metrics.test.ts tests/doc-sandbox-real.fixture.test.cjs tests/doc-sandbox-engine-lifecycle.test.js tests/doc-sandbox-release-api-lifecycle.test.ts tests/doc-sandbox-release-api-projection.test.ts tests/doc-sandbox-release-queue-repository.test.ts tests/doc-sandbox-release-queue-storage.test.ts tests/doc-sandbox-release-queue-processor.test.ts tests/doc-sandbox-release-queue-conservative.test.ts tests/doc-sandbox-lease-policy.test.ts tests/doc-sandbox-attempt-budget.test.ts tests/doc-sandbox-failure-evidence-policy.test.ts tests/doc-sandbox-background-lifecycle.test.ts tests/doc-sandbox-request-policy.test.ts tests/doc-sandbox-publication-policy.test.ts tests/doc-sandbox-persistence-policy.test.ts tests/doc-sandbox-processor-policy.test.ts tests/doc-sandbox-attempt-lifetime.test.ts tests/doc-sandbox-probe-lifetime.test.ts tests/doc-sandbox-validator-response-codec.test.ts tests/doc-sandbox-module-preflight.test.ts tests/doc-sandbox-acknowledged-deletion.test.ts tests/doc-sandbox-cleanup-backoff.test.ts",
+    "test:doc-sandbox:unit": "npm run build:doc-sandbox && node --import tsx --test tests/doc-sandbox-engine.test.js tests/doc-sandbox-pdf-highlight.test.ts tests/doc-sandbox-validation-contracts.test.ts tests/doc-sandbox-validation-filesystem.test.ts tests/doc-sandbox-storage.test.ts tests/doc-sandbox-config.test.ts tests/doc-sandbox-api-helpers.test.ts tests/doc-sandbox-metrics.test.ts tests/doc-sandbox-real.fixture.test.cjs tests/doc-sandbox-engine-lifecycle.test.js tests/doc-sandbox-release-api-lifecycle.test.ts tests/doc-sandbox-release-api-projection.test.ts tests/doc-sandbox-release-queue-repository.test.ts tests/doc-sandbox-release-queue-storage.test.ts tests/doc-sandbox-release-queue-processor.test.ts tests/doc-sandbox-release-queue-conservative.test.ts tests/doc-sandbox-lease-policy.test.ts tests/doc-sandbox-attempt-budget.test.ts tests/doc-sandbox-failure-evidence-policy.test.ts tests/doc-sandbox-background-lifecycle.test.ts tests/doc-sandbox-request-policy.test.ts tests/doc-sandbox-publication-policy.test.ts tests/doc-sandbox-persistence-policy.test.ts tests/doc-sandbox-processor-policy.test.ts tests/doc-sandbox-attempt-lifetime.test.ts tests/doc-sandbox-probe-lifetime.test.ts tests/doc-sandbox-validator-response-codec.test.ts tests/doc-sandbox-module-preflight.test.ts tests/doc-sandbox-acknowledged-deletion.test.ts tests/doc-sandbox-cleanup-backoff.test.ts",
     "test:doc-sandbox:auxiliary": "node --import tsx --test tests/doc-sandbox-validation-lifecycle.test.ts tests/doc-sandbox-model-policy.test.ts tests/doc-sandbox-admission-policy.auxiliary.test.ts",
     "test:doc-sandbox:coverage": "c8 --all --src src/modules/doc-sandbox --include 'src/modules/doc-sandbox/**/*.ts' --exclude-after-remap --reporter=text-summary --reporter=json-summary --reports-dir=coverage/doc-sandbox-unit --check-coverage --lines 81 npm run test:doc-sandbox:unit",
     "test:doc-sandbox:documents": "npm run build:doc-sandbox && node --test tests/doc-sandbox-complex.fixture.test.cjs tests/doc-sandbox-complex.oracle.test.cjs tests/doc-sandbox-conservative-result.test.cjs && node --import tsx --test tests/doc-sandbox-failure-evidence-validator.test.ts && python3 tests/doc-sandbox-readiness.test.py",
@@ -116,7 +116,7 @@
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
     "archiver": "^5.3.2",
-    "axios": "^1.20.0",
+    "axios": "^1.23.0",
     "basic-ftp": "6.2.1",
     "bcryptjs": "^3.0.2",
     "bottleneck": "^2.19.5",
@@ -154,7 +154,7 @@
     "langfuse": "^3.38.20",
     "langsmith": "^0.7.3",
     "llamaindex": "0.12.1",
-    "mammoth": "^1.12.0",
+    "mammoth": "^1.13.1",
     "marked": "^16.4.1",
     "mime-types": "^3.0.1",
     "morgan": "^1.10.0",
@@ -244,6 +244,8 @@
     "follow-redirects": "^1.16.2",
     "ws": "$ws",
     "cross-spawn": "^7.1.1",
-    "unzipper": "0.12.5"
+    "unzipper": "0.12.5",
+    "domutils": "4.1.2",
+    "parse5": "8.1.1"
   }
 }

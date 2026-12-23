@@ -12,6 +12,7 @@
  */
 
 const { repairToolArgs } = require('./engine-reliability');
+const { safeStep } = require('../agent-harness/trace-values');
 const { validateToolArgs } = require('./engine-hardening');
 
 const TOOL_REPAIR_MAX_ATTEMPTS = 3;
@@ -308,8 +309,48 @@ function assertTurnTokenBudget(used, budget) {
   return { ok: true, stop: false, used: n, budget: cap, remaining: cap - n, code: null };
 }
 
+// Per-turn cap supplied by a caller. This is a stop condition and output
+// reservation, not a billing estimate. Prompt costs only become known after
+// a provider response. Charge each returned attempt, even a truncated one.
+function createTurnMeter(tokenBudget, creditCeiling) {
+  // Legacy creditCeiling counts model tokens. It has no currency, balance
+  // or billing side effects. Honor the stricter of the two reservations.
+  const limit = value => {
+    const n = Math.floor(Number(value));
+    return Number.isSafeInteger(n) && n > 0 ? n : Infinity;
+  };
+  const budget = limit(tokenBudget);
+  const ceiling = limit(creditCeiling);
+  const cap = Math.min(budget, ceiling);
+  if (!Number.isFinite(cap)) return null;
+  const stopCode = ceiling < budget ? 'credit_ceiling' : 'token_budget';
+  let used = 0;
+  const { reportedTokens } = require('./token-usage');
+  function halt(code) {
+    const message = code === 'credit_ceiling'
+      ? 'El turno alcanzó el límite de consumo solicitado.'
+      : code === 'token_budget'
+        ? 'Este turno alcanzó el presupuesto de tokens.'
+        : 'No pude verificar el consumo de tokens. Detuve el turno antes de continuar.';
+    throw Object.assign(new Error(message), { code, used, budget: cap });
+  }
+  return {
+    limit(requested, inFlight = 0) {
+      const remaining = cap - used - (Number.isSafeInteger(inFlight) && inFlight > 0 ? inFlight : 0);
+      if (remaining <= 0) halt(stopCode);
+      return Math.min(remaining, requested);
+    },
+    charge(usage) {
+      const total = reportedTokens(usage);
+      if (!total) halt('token_usage_unavailable');
+      used += total;
+      if (assertTurnTokenBudget(used, cap).stop) halt(stopCode);
+    },
+  };
+}
+
 function recordStepTelemetry(store, rec) {
-  const step = {
+  const step = safeStep({
     stepIndex: rec && rec.stepIndex != null ? Number(rec.stepIndex) : 0,
     type: rec && rec.type ? String(rec.type) : 'tool_call',
     toolName: rec && rec.toolName ? String(rec.toolName) : null,
@@ -318,7 +359,7 @@ function recordStepTelemetry(store, rec) {
     status: rec && rec.status ? String(rec.status) : 'completed',
     durationMs: rec && rec.durationMs != null ? Math.round(Number(rec.durationMs)) : null,
     isError: Boolean(rec && rec.isError),
-  };
+  });
   if (!store) return { ok: false, skipped: true, step };
   try {
     if (Array.isArray(store)) {
@@ -345,7 +386,10 @@ function createStepTelemetry({ persist = null, prisma = null, messageId = null }
     record(rec) {
       const out = recordStepTelemetry(steps, rec);
       if (typeof persist === 'function') {
-        try { persist(out.step); } catch (_) { /* fail-open */ }
+        try {
+          const task = persist(out.step);
+          if (typeof task?.catch === 'function') task.catch(() => {});
+        } catch (_) { /* Observability must not retry an action. */ }
       }
       return out;
     },
@@ -404,6 +448,7 @@ module.exports = {
   createOrphanStreamRegistry,
   evaluateStopConditions,
   assertTurnTokenBudget,
+  createTurnMeter,
   recordStepTelemetry,
   createStepTelemetry,
   controlSnapshot,

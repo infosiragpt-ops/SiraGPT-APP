@@ -150,3 +150,20 @@ describe('createProviderAuditLog — snapshot + clear', () => {
     assert.equal(log.snapshot().totalAppended, 1);
   });
 });
+
+describe('audit metadata stays redacted before storage', () => {
+  test('masks labelled identifiers before the generic digit rule and preserves ordinary version numbers', () => {
+    assert.equal(defaultRedactor('DNI: 87654321, passport: N1234567'), 'DNI: <DNI_PE>, passport: <PASSPORT>');
+    assert.equal(defaultRedactor('revision 87654321'), 'revision 87654321');
+  });
+  test('a repeated reference or cycle never falls back to the original object', () => {
+    const log = createProviderAuditLog();
+    const link = { token: 'fixture-only', id: 'reference-1' };
+    link.self = link;
+    const row = log.append({ model: 'local', meta: { a: link, b: link } });
+    assert.notEqual(row.meta.a, link);
+    assert.equal(row.meta.a.id, 'reference-1');
+    assert.doesNotMatch(JSON.stringify(row), /fixture-only/);
+    assert.equal(link.token, 'fixture-only');
+  });
+});

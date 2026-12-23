@@ -5,6 +5,8 @@
  * SiraGPT / the model never receives those keystrokes.
  */
 
+import { permittedWebInstruction } from "../backend/src/services/computer/web-search-directive"
+
 export const LOGIN_HANDOFF_EVENT = "computer_login_handoff"
 export const LOGIN_HANDOFF_WINDOW_EVENT = "siragpt:computer-login-handoff"
 
@@ -256,7 +258,7 @@ const APPOINTMENT_RE = /\b(agend(?:a|ar)(?: una| la)? cita|pedir cita|saca(?:r)?
 const PORTAL_ALWAYS_RE = /\b(dmv|pasaporte|passport)\b/i
 
 export function isAuthenticatedComputerTask(prompt: string): boolean {
-  const t = String(prompt || "").toLowerCase()
+  const t = permittedWebInstruction(prompt)
   if (!t.trim()) return false
   const matched = EXAMPLE_AUTHENTICATED_TASKS.some((ex) => t.includes(ex.slice(0, 18).toLowerCase()))
   const portal =
@@ -270,8 +272,19 @@ export function isAuthenticatedComputerTask(prompt: string): boolean {
   return matched || (portal && action)
 }
 
+// A request for public information can mention "la web" without asking
+// for a remote desktop. Keep the stronger live/browser/login signals for
+// the composer when the generic classifier also suggests a web search.
+export function requestsInteractiveComputer(prompt: string): boolean {
+  const t = permittedWebInstruction(prompt)
+  return OPEN_COMPUTER_RE.test(t) || OPEN_URL_RE.test(t) || SHOPPING_RE.test(t) ||
+    BOOKING_RE.test(t) || APPOINTMENT_RE.test(t) || PORTAL_ALWAYS_RE.test(t) ||
+    /\b(?:en vivo|en (?:el|mi|tu) navegador|live (?:search|browse)|navega(?:r)? (?:a|en|por)|en tu computadora)\b/i.test(t) ||
+    isAuthenticatedComputerTask(t)
+}
+
 export function isLiveComputerUsePrompt(prompt: string): boolean {
-  const t = String(prompt || "")
+  const t = permittedWebInstruction(prompt)
   if (!t.trim()) return false
   if (OPEN_COMPUTER_RE.test(t)) return true
   if (LIVE_BROWSE_RE.test(t)) return true

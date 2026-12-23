@@ -63,7 +63,9 @@ export type ThinkingTraceProps = {
 }
 
 /** Phases that make a turn worth a trace line even when it was quick. */
-const SUBSTANTIAL_PHASES: ReadonlySet<string> = new Set(["attachments", "rag", "web", "doc_analysis", "history", "artifact", "vision"])
+const SUBSTANTIAL_PHASES: ReadonlySet<string> = new Set(["attachments", "rag", "web", "doc_analysis", "history", "artifact", "vision",
+  "doc_plan", "doc_content", "doc_render", "doc_check", "doc_store", "doc_preview",
+])
 /** Legacy stage frames carry no phase: their tool says the same. */
 const SUBSTANTIAL_TOOLS: ReadonlySet<string> = new Set(["read_file", "web_search", "web_fetch", "rag_retrieve", "compact", "vision"])
 /**

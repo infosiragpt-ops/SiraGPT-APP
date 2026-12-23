@@ -342,32 +342,48 @@ test('3H62-M-001 runAgentLoop persists session checkpoint and recovers pins', as
   });
   assert.equal(hydrated.hydrated, true);
   assert.equal(hydrated.state.stoppedReason, 'final');
+  assert.deepEqual(hydrated.state, { stoppedReason: 'final', canResume: false });
   assert.ok(result.finalText);
   try { fs.rmSync(root, { recursive: true, force: true }); } catch (_) { /* tmp */ }
 });
 
-test('3H62-S-001 runAgentLoop hydrates empty messages from disk checkpoint', async () => {
+test('3H62-S-001 a thread alone cannot resume disk messages or alter the live turn', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sira-3h62-hydrate-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   w62.persistSessionCheckpointClosed({
     sessionKey: 'thread-hydrate-empty',
     state: { messages: [{ role: 'user', content: 'reanuda desde disco 3H62' }] },
     root,
   });
-  const messages = [];
-  const result = await runAgentLoop({
-    client: scriptedClient([{ content: 'ok-from-disk-ckpt' }]),
+  const requests = [];
+  const client = scriptedClient([{ content: 'ok-from-current-turn' }]);
+  const reply = client.chat.completions.create;
+  client.chat.completions.create = async args => {
+    requests.push(structuredClone(args.messages));
+    return reply(args);
+  };
+  const options = {
+    client,
     model: 'deepseek-v4-flash',
-    messages,
     tools: [],
     executors: {},
     threadId: 'thread-hydrate-empty',
     persistRoot: root,
     maxIterations: 2,
-  });
-  assert.equal(result.stoppedReason, 'final');
-  assert.ok(messages.some((m) => String(m && m.content).includes('reanuda desde disco 3H62')));
-  assert.equal(result.finalText, 'ok-from-disk-ckpt');
-  try { fs.rmSync(root, { recursive: true, force: true }); } catch (_) { /* tmp */ }
+  };
+  const empty = [];
+  const blocked = await runAgentLoop({ ...options, messages: empty });
+  assert.equal(blocked.stoppedReason, 'checkpoint_unavailable');
+  assert.equal(blocked.canResume, false);
+  assert.deepEqual(empty, []);
+  assert.deepEqual(requests, []);
+  const messages = [{ role: 'user', content: 'Solo el turno actual' }];
+  const expected = structuredClone(messages);
+  const current = await runAgentLoop({ ...options, messages });
+  assert.equal(current.stoppedReason, 'final');
+  assert.equal(current.finalText, 'ok-from-current-turn');
+  assert.deepEqual(requests, [expected]);
+  assert.doesNotMatch(JSON.stringify([messages, blocked, current]), /reanuda desde disco 3H62/);
 });
 
 test('3H62-N-001 compact under budget still restores injected pins', () => {
@@ -407,7 +423,7 @@ test('3H62-P-001 live loop/generate/sse import 3H62 helper names', () => {
   assert.ok(loop.includes('requireExactDiffMarkersClosed'));
   assert.ok(loop.includes('recoverPgvectorPinsClosed'));
   assert.ok(loop.includes('persistSessionCheckpointClosed'));
-  assert.ok(loop.includes('hydrateSessionCheckpointClosed'));
+  assert.ok(!loop.includes('hydrateSessionCheckpointClosed'));
   assert.ok(loop.includes('settleLedgerOnErrorClosed'));
   assert.ok(loop.includes('observeTurnLatencyClosed'));
   assert.ok(loop.includes('checkpointHookBeforeMutatingTool'));

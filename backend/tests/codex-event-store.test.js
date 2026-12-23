@@ -273,3 +273,85 @@ test('createSeqGate emits each seq exactly once; heartbeats always pass', () => 
   assert.equal(gate.shouldEmit(undefined), true); // heartbeat-like
   assert.equal(gate.seenCount(), 3);
 });
+
+test('transition receipts wait for commit and never publish or reserve a sequence on rollback', async () => {
+  const prisma = makeFakePrisma();
+  const sent = [];
+  const publish = async (_, event) => sent.push(event);
+  const abort = Error('fixture rollback');
+  let fail = true;
+  prisma.$transaction = async operation => {
+    const before = prisma._rows.length;
+    const result = await operation(prisma);
+    assert.equal(sent.length, 0);
+    if (fail) { prisma._rows.splice(before); throw abort; }
+    return result;
+  };
+  const commit = () => eventStore.commitRunTransition('transition', async () => ({
+    value: 'receipt',
+    events: [{ type: 'run_status', data: { status: 'queued' } }],
+  }), { prisma, publish });
+  await assert.rejects(commit(), abort);
+  assert.deepEqual(sent, []);
+  fail = false;
+  assert.equal(await commit(), 'receipt');
+  const resumed = await appendEvent('transition', 'run_status', { status: 'running' }, { prisma, publish });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(resumed.seq, 2);
+  assert.deepEqual(sent.map(event => event.seq), [1, 2]);
+});
+
+test('an owner-scoped replay filters the run in the event query and refuses a missing owner', async () => {
+  const prisma = makeFakePrisma();
+  const reads = [];
+  prisma.codexEvent.findMany = async ({ where }) => { reads.push(where); return []; };
+  await eventStore.listEvents('r1', { prisma, afterSeq: 4, ownerId: 'example-owner', limit: 10 });
+  await eventStore.listEvents('r1', { prisma, afterSeq: 4, ownerId: '', limit: 10 });
+  assert.deepEqual(reads, [{ runId: 'r1', seq: { gt: 4 }, run: { userId: 'example-owner' } }]);
+});
+
+test('a stalled subscriber is disconnected on timeout or early cancellation and ignores a late ACK', async t => {
+  const { EventEmitter, getEventListeners } = require('node:events');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const cancel of [false, true]) {
+    const controller = new AbortController();
+    const connection = new EventEmitter();
+    const ready = Promise.withResolvers();
+    let releases = 0, received = 0;
+    connection.subscribe = () => ready.promise;
+    connection.disconnect = () => { releases++; };
+    const pending = pubsub.createRunSubscriber('r1', () => received++, { connection, signal: controller.signal });
+    if (cancel) controller.abort();
+    else t.mock.timers.tick(2_000);
+    assert.equal(await pending, null);
+    ready.resolve();
+    connection.emit('message', pubsub.channelFor('r1'), '{}');
+    assert.equal(releases, 1);
+    assert.equal(received, 0);
+    assert.equal(connection.listenerCount('message'), 0);
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  }
+});
+
+test('closing a live subscriber once cannot mark an unrelated Redis queue unavailable', async t => {
+  const { EventEmitter } = require('node:events');
+  const resilience = require('../src/services/agents/redis-resilience');
+  resilience.clearRedisFailureMarker();
+  t.after(() => resilience.clearRedisFailureMarker());
+  const connection = new EventEmitter();
+  resilience.attachRedisListeners(connection, { logger: { warn() {} } });
+  const messages = [];
+  let releases = 0;
+  connection.subscribe = async () => 1;
+  connection.disconnect = () => { releases++; connection.emit('end'); };
+  const subscription = await pubsub.createRunSubscriber('r1', msg => messages.push(msg), { connection });
+  const publish = id => connection.emit('message', pubsub.channelFor(id), JSON.stringify({ runId: id }));
+  publish('r2');
+  publish('r1');
+  subscription.close();
+  subscription.close();
+  publish('r1');
+  assert.deepEqual(messages, [{ runId: 'r1' }]);
+  assert.equal(releases, 1);
+  assert.equal(resilience.getLastRedisFailureMessage(), '');
+});

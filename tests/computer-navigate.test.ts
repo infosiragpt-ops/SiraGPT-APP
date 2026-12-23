@@ -150,3 +150,27 @@ describe("integrated browser chrome source contract", () => {
     assert.doesNotMatch(tools, /ok: true,\s*tool: 'computer_navigate',\s*url,\s*fallback/)
   })
 })
+
+describe("private tasks and multilingual searches", () => {
+  it("keeps private input out of the browser's search provider", () => {
+    for (const value of [
+      "https://user:fixture@example.org/", "recuerda prueba@ejemplo.org", "busca token=FICTICIO",
+      "busca contraseña: FICTICIO", "mi red.interna.local", "abrir http://admin.lan/hoy", "informe\nprivado",
+      "hola \uD800",
+    ]) assert.equal(sanitizeNavigateUrl(value).ok, false, value)
+  })
+  it("recognizes single words and avoids splitting supplementary characters", () => {
+    for (const q of ["Perú", "日本語", "árboles", "¿Cuándo?", "site:ejemplo.org mapa", "filetype:pdf energía", "A".repeat(179) + "🍋"]) {
+      const result = sanitizeNavigateUrl(q)
+      assert.equal(result.ok && new URL(result.url).searchParams.get("q"), q)
+    }
+    assert.deepEqual(sanitizeNavigateUrl("perú.org"), { ok: true, url: "https://xn--per-boa.org/" })
+  })
+  it("opening the panel for a task never searches the whole goal", () => {
+    for (const value of ["Abre el navegador y resume mi borrador", "https://example.org/?token=FICTICIO", "abre http://localhost/"]) {
+      assert.equal(browserUrlFromPrompt(value, { automatic: true }), "")
+    }
+    assert.equal(browserUrlFromPrompt("busca mis notas en https://example.org/docs", { automatic: true }), "https://example.org/docs")
+    assert.equal(browserUrlFromPrompt("busca contraseña: FICTICIO"), "")
+  })
+})

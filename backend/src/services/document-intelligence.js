@@ -477,9 +477,7 @@ function cellToText(value) {
 }
 
 async function readXlsxToText(filePath) {
-  const ExcelJS = require('exceljs');
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.readFile(filePath);
+  const workbook = await require('./xlsx-safe-workbook').readXlsxFile(filePath);
   const parts = [];
   workbook.eachSheet((sheet) => {
     const sheetName = sheet.name;

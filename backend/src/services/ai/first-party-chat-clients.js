@@ -6,6 +6,7 @@
  */
 
 const OpenAI = require('openai');
+const { confirmRetry } = require('./request-retry-check');
 const { PROVIDER_UNAVAILABLE_MESSAGE } = require('./provider-inference');
 const {
   anthropicAcceptsDisabledThinking,
@@ -264,6 +265,7 @@ function createAnthropicStreamingClient({
         resp = await client.messages.create(body, createOptions);
       } catch (error) {
         if (!hasEffortControls || !isAnthropicEffortParamError(error)) throw error;
+        await confirmRetry(requestOptions);
         console.warn(`[anthropic] ${resolvedModel}: effort controls rejected (${error.message}); retrying without them`);
         resp = await client.messages.create(withoutEffortControls(body), createOptions);
       }
@@ -293,6 +295,7 @@ function createAnthropicStreamingClient({
       opened = await openStream(body);
     } catch (error) {
       if (!hasEffortControls || !isAnthropicEffortParamError(error)) throw error;
+      await confirmRetry(requestOptions);
       console.warn(`[anthropic] ${resolvedModel}: effort controls rejected (${error.message}); retrying without them`);
       opened = await openStream(withoutEffortControls(body));
     }
@@ -362,6 +365,7 @@ function createAnthropicStreamingClient({
               // A model we don't classify yet may reject the effort fields:
               // retry once without them instead of failing the turn.
               if (!hasEffortControls || !isAnthropicEffortParamError(error)) throw error;
+              await confirmRetry(requestOptions);
               console.warn(`[anthropic] ${model}: effort controls rejected (${error.message}); retrying without them`);
               resp = await client.messages.create(withoutEffortControls(body), createOptions);
             }
@@ -396,6 +400,7 @@ function createAnthropicStreamingClient({
             opened = await openStream(body);
           } catch (error) {
             if (!hasEffortControls || !isAnthropicEffortParamError(error)) throw error;
+            await confirmRetry(requestOptions);
             console.warn(`[anthropic] ${model}: effort controls rejected (${error.message}); retrying without them`);
             opened = await openStream(withoutEffortControls(body));
           }

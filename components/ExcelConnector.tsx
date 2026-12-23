@@ -1,5 +1,18 @@
 "use client";
 
+// Load the spreadsheet skin with this lazy connector instead of every chat.
+import '@syncfusion/ej2-base/styles/tailwind.css';
+import '@syncfusion/ej2-buttons/styles/tailwind.css';
+import '@syncfusion/ej2-calendars/styles/tailwind.css';
+import '@syncfusion/ej2-dropdowns/styles/tailwind.css';
+import '@syncfusion/ej2-inputs/styles/tailwind.css';
+import '@syncfusion/ej2-navigations/styles/tailwind.css';
+import '@syncfusion/ej2-popups/styles/tailwind.css';
+import '@syncfusion/ej2-splitbuttons/styles/tailwind.css';
+import '@syncfusion/ej2-grids/styles/tailwind.css';
+import '@syncfusion/ej2-spreadsheet/styles/tailwind.css';
+import '@syncfusion/ej2-react-spreadsheet/styles/tailwind.css';
+
 import { OfficeFileIcon } from "@/components/office-file-icon"
 import React from "react";
 import { Button } from "@/components/ui/button";

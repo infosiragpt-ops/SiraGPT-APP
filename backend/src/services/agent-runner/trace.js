@@ -103,8 +103,9 @@ const BINARY_BLOB_RE = /[A-Za-z0-9+/]{200,}={0,2}/g;
 
 const NON_STAGE_TYPES = new Set(['file_artifact', 'job_done', 'job_error', 'output_invalid']);
 
-function labelForToolCall(tool) {
+function labelForToolCall(tool, args) {
   const name = String(tool || '');
+  if (name === 'verify_visual' && !(typeof args?.before === 'string' && args.before.trim())) return STAGE_LABELS.verifying;
   if (TOOL_CALL_LABELS[name]) return TOOL_CALL_LABELS[name];
   return VERIFY_TOOLS.has(name)
     ? STAGE_LABELS.verifying
@@ -266,7 +267,7 @@ function toStageEvent(ev) {
     case 'sandbox_ready':
       return { ...base, label: label || STAGE_LABELS.preparing };
     case 'tool_call':
-      return { ...base, label: base.description || label || labelForToolCall(ev.tool) };
+      return { ...base, label: base.description || label || labelForToolCall(ev.tool, ev.args) };
     case 'tool_result':
       return {
         ...base,

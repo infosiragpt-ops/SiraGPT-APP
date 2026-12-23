@@ -1,6 +1,13 @@
 "use client"
 
-import { authenticatedFetch } from "./authenticated-fetch"
+import { authenticatedFetch, authSessionSignal, captureAuthSession, isAuthSessionCurrent } from "./authenticated-fetch"
+import { safeUUID } from "./safe-uuid"
+import type { FileUploadResponse } from "./api-types"
+import { buildComposerUploadChunks, COMPOSER_UPLOAD_BATCH_LIMITS } from "./composer/upload-batching"
+import { shouldUseChunkedUpload } from "./composer/chunked-upload"
+import {
+  DEFAULT_MAX_DOCUMENTS_PER_FAMILY, DEFAULT_MAX_SIMULTANEOUS_DOCUMENTS, validateDocumentBatch,
+} from "../backend/src/config/document-batch-policy"
 
 /**
  * Frontend client for the /api/projects backend.
@@ -18,6 +25,7 @@ export type ProjectHostingProvider = "sira-cloud" | "github"
 
 export interface Project {
   id: string
+  userId?: string
   organizationId?: string | null
   name: string
   description: string | null
@@ -168,17 +176,134 @@ async function handle<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>
 }
 
-export const projectsService = {
-  async uploadFiles(files: Iterable<File>): Promise<Array<{ id: string }>> {
-    const body = new FormData()
-    for (const file of files) body.append("files", file)
-    const res = await authenticatedFetch(`${apiRoot}/files/upload`, {
-      method: "POST",
-      body,
+type ProjectUploadTarget = { owner: string; attachTo: string; signal: AbortSignal }
+
+export class ProjectUploadError extends Error {
+  constructor(readonly key: "partialUpload" | "uploadLimit", readonly values: Record<string, number>) {
+    super(key)
+  }
+}
+
+async function projectMultipart(body: FormData, signal: AbortSignal, checkVisit: () => void): Promise<FileUploadResponse> {
+  // One visit-local key per sub-batch, even for identical names and bytes.
+  // A transport-level replay retains the key. No chat is involved here.
+  const headers = { "Idempotency-Key": "project-upload-" + safeUUID() }
+  body.append("asyncProcessing", "1")
+  body.append("uploadReceipt", "1")
+  body.append("sourceChannel", "project")
+  const options = { singleDispatch: true, csrfSignal: signal }
+  const inspect = async () => {
+    checkVisit()
+    const res = await authenticatedFetch(`${apiRoot}/files/upload/receipt`, {
+      method: "GET", headers, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+      cache: "no-store", redirect: "error",
+    }, options)
+    const result = await handle<FileUploadResponse>(res)
+    if (result?.receiptStatus !== "ready") throw new Error("upload_unconfirmed")
+    return result
+  }
+  let response: Response
+  try {
+    response = await authenticatedFetch(`${apiRoot}/files/upload`, {
+      method: "POST", body, headers, signal, redirect: "error",
+    }, options)
+  } catch {
+    return inspect()
+  }
+  if (response.status >= 500 || response.status === 408) return inspect()
+  if (!response.ok) return handle<FileUploadResponse>(response)
+  let result: FileUploadResponse
+  try {
+    result = await response.json()
+  } catch {
+    return inspect()
+  }
+  // Only a direct response can come from an older server without receipts.
+  return result?.receiptStatus === "pending" ? inspect() : result
+}
+
+/** Keep the original selection limits before packing transport requests.
+ * A target opts into immediate attachment of each confirmed batch. */
+async function uploadFiles(files: Iterable<File>, target?: ProjectUploadTarget): Promise<Array<{ id: string }>> {
+  const session = authSessionSignal()
+  const identity = captureAuthSession()
+  const signal = target ? AbortSignal.any([session, target.signal]) : session
+  const checkVisit = () => {
+    if (signal.aborted || !isAuthSessionCurrent(identity) || (target && (!target.owner || !target.attachTo))) {
+      throw new DOMException("Project changed", "AbortError")
+    }
+  }
+  checkVisit()
+  const selection = Array.from(files)
+  if (!validateDocumentBatch(selection).ok) {
+    throw new ProjectUploadError("uploadLimit", {
+      total: DEFAULT_MAX_SIMULTANEOUS_DOCUMENTS, family: DEFAULT_MAX_DOCUMENTS_PER_FAMILY,
     })
-    const json = await handle<{ files?: Array<{ id: string }> }>(res)
-    return json.files || []
-  },
+  }
+
+  const chunks = buildComposerUploadChunks(selection, selection, {
+    ...COMPOSER_UPLOAD_BATCH_LIMITS, isolate: shouldUseChunkedUpload,
+  })
+  const confirmed: Array<{ id: string }> = []
+  const seen = new Set<string>()
+  const incomplete = () => new ProjectUploadError("partialUpload", { count: confirmed.length, total: selection.length })
+  try {
+    for (const chunk of chunks) {
+      checkVisit()
+      let receipt: FileUploadResponse
+      if (chunk.isolated) {
+        const { apiClient } = await import("./api")
+        checkVisit()
+        // A local resume record may refer to another account or project.
+        receipt = await apiClient.uploadFileChunked(chunk.files[0], { signal, resume: false })
+      } else {
+        const body = new FormData()
+        for (const file of chunk.files) body.append("files", file, file.name)
+        if (target) receipt = await projectMultipart(body, signal, checkVisit)
+        else {
+          const res = await authenticatedFetch(`${apiRoot}/files/upload`, {
+            method: "POST", body, signal,
+          }, { singleDispatch: true, csrfSignal: signal })
+          receipt = await handle<FileUploadResponse>(res)
+        }
+      }
+      checkVisit()
+      if (!Array.isArray(receipt?.files) || receipt.files.length !== chunk.files.length || receipt.failed?.length) throw incomplete()
+      // HTTP 200 can include failed records, even with IDs. Check the
+      // entire acknowledgment before starting any attachment in this batch.
+      const accepted: string[] = []
+      if (receipt.receiptStatus !== undefined && receipt.receiptStatus !== "ready") throw incomplete()
+      for (const [index, row] of receipt.files.entries()) {
+        if (!row || (target && row.userId != null && String(row.userId) !== target.owner)) throw incomplete()
+        if (receipt.receiptStatus === "ready" && (row.index !== index || row.chatId != null ||
+            (row.success === false ? row.id != null : row.success !== true || row.size !== chunk.files[index].size))) {
+          throw incomplete()
+        }
+        if ((row.success != null && row.success !== true) || row.error ||
+            row.status === "failed" || row.status === "error" || row.processingStage === "failed") continue
+        const id = typeof row.id === "string" ? row.id : Number.isSafeInteger(row.id) && row.id > 0 ? String(row.id) : ""
+        if (!id.trim() || id.trim() !== id || seen.has(id)) throw incomplete()
+        seen.add(id)
+        accepted.push(id)
+      }
+      for (const id of accepted) {
+        checkVisit()
+        if (target) await projectsService.attachFile(target.attachTo, id, signal)
+        checkVisit()
+        confirmed.push({ id })
+      }
+      if (accepted.length !== chunk.files.length) throw incomplete()
+    }
+  } catch (error) {
+    checkVisit()
+    if (error instanceof ProjectUploadError || (!target && !confirmed.length)) throw error
+    throw incomplete()
+  }
+  return confirmed
+}
+
+export const projectsService = {
+  uploadFiles,
 
   async list(filters: ProjectFilters = {}): Promise<Project[]> {
     const params = new URLSearchParams()
@@ -226,14 +351,20 @@ export const projectsService = {
     return json.chats
   },
 
-  async create(input: CreateProjectInput): Promise<Project> {
+  async create(input: CreateProjectInput, signal?: AbortSignal): Promise<Project> {
+    const identity = captureAuthSession()
+    const lifetime = signal ? AbortSignal.any([authSessionSignal(), signal]) : authSessionSignal()
+    const headers = new Headers(authHeaders())
+    headers.set("Idempotency-Key", safeUUID())
     const res = await authenticatedFetch(baseUrl, {
       method: "POST",
       credentials: "include",
-      headers: authHeaders(),
+      headers,
       body: JSON.stringify(input),
-    })
+      signal: lifetime,
+    }, { singleDispatch: true, csrfSignal: lifetime })
     const json = await handle<{ project: Project }>(res)
+    if (lifetime.aborted || !isAuthSessionCurrent(identity)) throw new DOMException("Session changed", "AbortError")
     return json.project
   },
 
@@ -268,24 +399,26 @@ export const projectsService = {
   },
 
   /** Start a new chat inside this project. Returns the created chat. */
-  async startChat(id: string, opts: { title?: string; model?: string } = {}): Promise<{ id: string; title: string; projectId: string | null; model: string }> {
+  async startChat(id: string, opts: { title?: string; model?: string } = {}, signal?: AbortSignal) {
     const res = await authenticatedFetch(`${baseUrl}/${id}/chat`, {
       method: "POST",
       credentials: "include",
       headers: authHeaders(),
       body: JSON.stringify(opts),
-    })
-    const json = await handle<{ chat: { id: string; title: string; projectId: string | null; model: string } }>(res)
+      signal,
+    }, { singleDispatch: true, csrfSignal: signal })
+    const json = await handle<{ chat: { id: string; userId: string; title: string; projectId: string | null; model: string } }>(res)
     return json.chat
   },
 
-  async attachFile(projectId: string, fileId: string): Promise<void> {
-    const res = await authenticatedFetch(`${baseUrl}/${projectId}/files/${fileId}`, {
+  async attachFile(projectId: string, fileId: string, signal?: AbortSignal): Promise<void> {
+    const res = await authenticatedFetch(`${baseUrl}/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}`, {
       method: "POST",
       credentials: "include",
       headers: authHeaders(),
-    })
-    await handle<{ attached: boolean }>(res)
+      signal,
+    }, { singleDispatch: true, csrfSignal: signal })
+    if ((await handle<{ attached: boolean }>(res)).attached !== true) throw new Error("attachment_unconfirmed")
   },
 
   async detachFile(projectId: string, fileId: string): Promise<void> {

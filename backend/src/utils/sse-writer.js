@@ -37,15 +37,7 @@
 
 const { startSSEHeartbeat } = require('./sse-heartbeat');
 
-const SSE_HEADERS = Object.freeze({
-  'Content-Type': 'text/event-stream; charset=utf-8',
-  'Cache-Control': 'no-cache, no-transform',
-  Connection: 'keep-alive',
-  // Disable nginx and Vercel/Cloudflare buffering so chunks reach the
-  // client as soon as we write them. Without this, proxies coalesce
-  // small SSE frames and inflate TTFT.
-  'X-Accel-Buffering': 'no',
-});
+const { SSE_HEADERS } = require('./sse-headers');
 
 function formatEvent(payload) {
   if (typeof payload === 'string') return `data: ${payload}\n\n`;

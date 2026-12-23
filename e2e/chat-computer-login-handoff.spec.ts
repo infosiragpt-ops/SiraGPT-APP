@@ -21,6 +21,7 @@ const user = {
 }
 
 const chat = {
+  userId: user.id,
   id: "login-handoff-chat",
   title: "Login handoff QA",
   model: "deepseek-v4-flash",
@@ -37,7 +38,7 @@ async function fulfillJson(route: Route, payload: unknown, status = 200) {
   })
 }
 
-async function mockApi(page: Page, opts: { handoffActive?: boolean } = {}) {
+async function mockApi(page: Page, opts: { handoffActive?: boolean; captcha?: boolean } = {}) {
   let handoffActive = opts.handoffActive !== false
   const chatBodies: string[] = []
 
@@ -66,7 +67,9 @@ async function mockApi(page: Page, opts: { handoffActive?: boolean } = {}) {
       return fulfillJson(route, { chats: [{ ...chat, messages: [] }], pagination: { page: 1, limit: 20, total: 1, pages: 1 } })
     }
     if (path === `/chats/${chat.id}`) return fulfillJson(route, { chat })
-    if (path === "/agent-computer/sessions" && request.method() === "POST") {
+    if ((path === "/agent-computer/sessions" && request.method() === "POST") ||
+        (path === "/agent-computer/sessions/sess-handoff" && request.method() === "GET" &&
+          new URL(request.url()).searchParams.get("conversationId") === chat.id)) {
       return fulfillJson(route, {
         sessionId: "sess-handoff",
         userId: "user_c_loginhandoffchat",
@@ -74,16 +77,29 @@ async function mockApi(page: Page, opts: { handoffActive?: boolean } = {}) {
         conversationBound: true,
         sessionKey: "user_c_loginhandoffchat",
         embedUrl: "/agent-computer/sessions/sess-handoff/novnc/vnc.html?autoconnect=1",
-      }, 201)
+      }, request.method() === "POST" ? 201 : 200)
     }
     if (path === "/agent-computer/login-handoff" && request.method() === "GET") {
       return fulfillJson(route, {
         active: handoffActive,
         conversationId: chat.id,
-        site: "portal.example",
-        title: "Inicia sesión en el equipo",
-        neverSees: "SiraGPT no ve tu contraseña",
-        ready: "Listo",
+        ...(opts.captcha ? {
+          site: "google.com",
+          kind: "captcha",
+          reason: "google_sorry",
+          title: "Completa el captcha en el equipo",
+          instruction: "Hay un captcha. Tómalo tú.",
+          neverSees: "SiraGPT no ve tu contraseña",
+          ready: "Listo",
+          chatMessage: "Apareció un captcha (tráfico inusual / no soy un robot). Toma el control de la computadora, resuélvelo ahí y pulsa Listo. SiraGPT no ve tu contraseña.",
+          expand: true,
+          openPanel: true,
+        } : {
+          site: "portal.example",
+          title: "Inicia sesión en el equipo",
+          neverSees: "SiraGPT no ve tu contraseña",
+          ready: "Listo",
+        }),
       })
     }
     if (path === "/agent-computer/login-handoff" && request.method() === "POST") {
@@ -156,64 +172,7 @@ test("overlay auto-opens when login-handoff takeover becomes active (no login qu
 
 test("captcha handoff expands overlay with Spanish captcha banner", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.addInitScript(() => {
-    localStorage.setItem("auth-token", "login-handoff-token")
-    localStorage.setItem("currentChatId", "login-handoff-chat")
-  })
-  await page.route("**/api/**", async (route) => {
-    const request = route.request()
-    const url = new URL(request.url())
-    const path = url.pathname.replace(/^\/api(?=\/|$)/, "")
-    if (path === "/auth/me") return fulfillJson(route, { user })
-    if (path === "/health") return fulfillJson(route, { status: "healthy" })
-    if (path === "/ai/models") {
-      return fulfillJson(route, {
-        models: [{ id: "m1", name: "deepseek-v4-flash", displayName: "DeepSeek V4 Flash", provider: "DeepSeek", type: "TEXT", isActive: true }],
-      })
-    }
-    if (path === "/payments/subscription") {
-      return fulfillJson(route, { plan: "PRO", status: "active", subscription: null, apiUsage: 0, monthlyLimit: 100000 })
-    }
-    if (path === "/chats" && request.method() === "GET") {
-      return fulfillJson(route, { chats: [{ ...chat, messages: [] }], pagination: { page: 1, limit: 20, total: 1, pages: 1 } })
-    }
-    if (path === `/chats/${chat.id}`) return fulfillJson(route, { chat })
-    if (path === "/agent-computer/login-handoff" && request.method() === "GET") {
-      return fulfillJson(route, {
-        active: true,
-        conversationId: chat.id,
-        site: "google.com",
-        kind: "captcha",
-        reason: "google_sorry",
-        title: "Completa el captcha en el equipo",
-        instruction: "Hay un captcha. Tómalo tú.",
-        neverSees: "SiraGPT no ve tu contraseña",
-        ready: "Listo",
-        chatMessage: "Apareció un captcha (tráfico inusual / no soy un robot). Toma el control de la computadora, resuélvelo ahí y pulsa Listo. SiraGPT no ve tu contraseña.",
-        expand: true,
-        openPanel: true,
-      })
-    }
-    if (path === "/agent-computer/sessions" && request.method() === "POST") {
-      return fulfillJson(route, { sessionId: "sess-captcha", conversationId: chat.id, embedUrl: "/novnc" }, 201)
-    }
-    return fulfillJson(route, {})
-  })
-  await page.route("http://localhost:5000/**", async (route) => {
-    const url = new URL(route.request().url())
-    if (url.pathname.includes("/login-handoff")) {
-      return fulfillJson(route, {
-        active: true,
-        conversationId: chat.id,
-        site: "google.com",
-        kind: "captcha",
-        title: "Completa el captcha en el equipo",
-        chatMessage: "Apareció un captcha (tráfico inusual / no soy un robot). Toma el control de la computadora, resuélvelo ahí y pulsa Listo. SiraGPT no ve tu contraseña.",
-        expand: true,
-      })
-    }
-    return fulfillJson(route, {})
-  })
+  await mockApi(page, { captcha: true })
   await page.goto("/agentes?id=login-handoff-chat", { waitUntil: "domcontentloaded", timeout: 120_000 })
   const banner = page.getByTestId("computer-login-handoff-banner")
   await expect(banner).toBeVisible({ timeout: 20_000 })

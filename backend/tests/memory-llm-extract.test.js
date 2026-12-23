@@ -57,3 +57,23 @@ test('normalizeFact: rejects junk', () => {
 test('available: false without CEREBRAS key', () => {
   assert.equal(ex.available({}), false);
 });
+
+test('an automatic extraction cannot trigger hidden SDK retries', async () => {
+  const { completeJson } = require('../src/services/builder/llm');
+  const OpenAI = require('openai');
+  let requests = 0;
+  const client = new OpenAI({
+    apiKey: 'fixture', maxRetries: 1,
+    fetch: async () => {
+      requests++;
+      return new Response(JSON.stringify({ error: { message: 'synthetic failure' } }), {
+        status: 503, headers: { 'Content-Type': 'application/json', 'retry-after-ms': '1' },
+      });
+    },
+  });
+  const completeJsonFn = options => completeJson({ ...options,
+    createClient: () => client, env: { CEREBRAS_API_KEY: 'fixture' },
+  });
+  assert.deepEqual(await ex.extractFacts('Comentario sintético', { completeJsonFn }), []);
+  assert.equal(requests, 1);
+});

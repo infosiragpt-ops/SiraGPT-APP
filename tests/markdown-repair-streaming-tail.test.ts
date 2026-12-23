@@ -8,6 +8,14 @@ test("leaves an open fenced code block untouched", () => {
   assert.equal(repairStreamingTail(tail), tail)
 })
 
+test("leaves fence examples intact until a real closing delimiter", () => {
+  for (const inner of ["~~~", "```", "````js", "    ````"]) {
+    const tail = "````text\n" + inner + "\n\n[not a link"
+    assert.equal(repairStreamingTail(tail), tail)
+    assert.equal(repairStreamingTail(tail + "\n`````\n\n**fin"), tail + "\n`````\n\n**fin**")
+  }
+})
+
 test("closes an unfinished bold run", () => {
   assert.equal(repairStreamingTail("Esto es **Paso importante"), "Esto es **Paso importante**")
 })

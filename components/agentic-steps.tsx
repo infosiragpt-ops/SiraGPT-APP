@@ -14,7 +14,6 @@ import {
   Eye,
   Pause,
   Play,
-  RefreshCcw,
   Repeat,
   RotateCcw,
   RotateCw,
@@ -22,13 +21,19 @@ import {
   ShieldCheck,
   SkipBack,
 } from "lucide-react"
-import { cn, copyToClipboard, downloadBlob, downloadHref } from "@/lib/utils"
+import { cn, copyToClipboard, downloadBlob, downloadHref, downloadUrlAsFile } from "@/lib/utils"
+import { toast } from "sonner"
+import { TaskRetryControls } from "@/components/task-retry-controls"
+import { withTaskOutcome } from "@/lib/agent-task-outcome"
+import { recordedTaskActivity } from "@/lib/agent-task-activity"
+import { TaskActivityHistory } from "@/components/task-activity-history"
+import { getSameOriginApiBaseUrl } from "@/lib/api-base-url"
 import {
   createAuthenticatedFetch,
   isTrustedSiraApiUrl,
 } from "@/lib/authenticated-fetch"
 import { AgentStatusIcon, type AgentStatusIconKind } from "@/components/icons/agent-status-icons"
-import { agentTaskService, type AgentArtifact, type AgentTaskState } from "@/lib/agent-task-service"
+import { agentTaskService, normalizeAgentTaskErrorMessage, type AgentArtifact, type AgentTaskState } from "@/lib/agent-task-service"
 import {
   formatQualityScore,
   sanitizeAgentText,
@@ -48,6 +53,7 @@ import {
 } from "@/lib/run-trace"
 import type { DocumentPreviewTarget } from "@/components/document-preview"
 import { FileVersionHistoryDialog } from "@/components/doc/file-version-history-dialog"
+import { notifyDownloadFailure } from "@/components/doc/version-notice"
 import { DOCUMENT_ACTION_CLASS, DOCUMENT_ACTION_ICON_CLASS, DOCUMENT_CARD_CLASS, DocumentArtifactIcon } from "@/components/doc/document-artifact-chrome"
 
 import { ThinkingIndicator } from "@/components/ui/thinking-indicator"
@@ -59,6 +65,7 @@ import { CLAUDE_TIMELINE_VISIBLE_TRAIL } from "@/components/claude-thinking-time
 interface Props {
   state: AgentTaskState
   className?: string
+  chatId?: string | null
   onDocumentPreview?: (target: DocumentPreviewTarget) => void
   /**
    * Agent harness: when the typed AgentTrace timeline is rendering this
@@ -254,7 +261,7 @@ function formatMediaTime(seconds: number): string {
   return `${m}:${String(s).padStart(2, "0")}`
 }
 
-const API_ROOT = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000/api"
+const API_ROOT = process.env.NEXT_PUBLIC_API_URL || getSameOriginApiBaseUrl()
 const BACKEND_ROOT = API_ROOT.replace(/\/api$/, "")
 const authenticatedArtifactFetch = createAuthenticatedFetch({ apiBaseUrl: BACKEND_ROOT })
 
@@ -349,19 +356,9 @@ function DownloadButton({ artifact, href }: { artifact: AgentArtifact; href: str
     if (downloading) return
     setDownloading(true)
     try {
-      const response = await fetchArtifact(href)
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const blob = await response.blob()
-      const url = window.URL.createObjectURL(blob)
-      const link = document.createElement("a")
-      link.href = url
-      link.download = artifact.filename
-      document.body.appendChild(link)
-      link.click()
-      link.remove()
-      window.setTimeout(() => window.URL.revokeObjectURL(url), 1000)
-    } catch {
-      window.open(href, "_blank", "noopener,noreferrer")
+      await downloadUrlAsFile(href, artifact.filename)
+    } catch (error) {
+      notifyDownloadFailure(error)
     } finally {
       setDownloading(false)
     }
@@ -774,8 +771,10 @@ function AudioArtifactPlayer({ artifact, generationIndex }: { artifact: AgentArt
 function ArtifactDeliveryList({
   artifacts,
   onDocumentPreview,
+  chatId,
 }: {
   artifacts: AgentArtifact[]
+  chatId?: string | null
   onDocumentPreview?: (target: DocumentPreviewTarget) => void
 }) {
   let audioGenerationIndex = 0
@@ -787,7 +786,7 @@ function ArtifactDeliveryList({
           audioGenerationIndex += 1
           return <AudioArtifactPlayer key={artifact.id} artifact={artifact} generationIndex={generationIndex} />
         }
-        return <ArtifactCard key={artifact.id} artifact={artifact} onDocumentPreview={onDocumentPreview} />
+        return <ArtifactCard key={JSON.stringify([chatId, artifact.id, artifact.sourceFileId])} chatId={chatId} artifact={artifact} onDocumentPreview={onDocumentPreview} />
       })}
     </>
   )
@@ -796,8 +795,10 @@ function ArtifactDeliveryList({
 function ArtifactCard({
   artifact,
   onDocumentPreview,
+  chatId,
 }: {
   artifact: AgentArtifact
+  chatId?: string | null
   onDocumentPreview?: (target: DocumentPreviewTarget) => void
 }) {
   const href = artifactHref(artifact)
@@ -806,7 +807,7 @@ function ArtifactCard({
   const format = artifactFormat(artifact)
   const formatLabel = format === "bin" ? "archivo" : format.toUpperCase()
   const validationPassed = artifactValidationPassed(artifact)
-  const [historyOpen, setHistoryOpen] = React.useState(false)
+  const [historyOpener, setHistoryOpener] = React.useState<HTMLButtonElement | null>(null)
 
   const preview = React.useCallback(() => {
     if (!onDocumentPreview) {
@@ -875,7 +876,10 @@ function ArtifactCard({
           {artifact.sourceFileId && (
             <button
               type="button"
-              onClick={() => setHistoryOpen(true)}
+              aria-haspopup="dialog"
+              aria-expanded={!!historyOpener}
+              data-history-file={artifact.sourceFileId}
+              onClick={event => setHistoryOpener(event.currentTarget)}
               className={DOCUMENT_ACTION_CLASS}
               title={`Historial de versiones de ${displayName}`}
               aria-label={`Historial de versiones: ${displayName}`}
@@ -899,8 +903,12 @@ function ArtifactCard({
     {artifact.sourceFileId && (
       <FileVersionHistoryDialog
         fileId={artifact.sourceFileId}
-        open={historyOpen}
-        onOpenChange={setHistoryOpen}
+        chatId={chatId}
+        artifactId={artifact.id}
+        onPreview={onDocumentPreview}
+        opener={historyOpener}
+        open={!!historyOpener}
+        onOpenChange={open => { if (!open) setHistoryOpener(null) }}
       />
     )}
     </>
@@ -970,8 +978,8 @@ function ValidationSummary({ state }: { state: AgentTaskState }) {
   )
 }
 
-export function AgenticStepsRenderer({ state, className, onDocumentPreview, hideSteps = false, role, messageId }: Props) {
-  const [retrying, setRetrying] = React.useState(false)
+export function AgenticStepsRenderer({ state: rawState, className, chatId, onDocumentPreview, hideSteps = false, role, messageId }: Props) {
+  const state = React.useMemo(() => withTaskOutcome(rawState), [rawState])
   const [cancelling, setCancelling] = React.useState(false)
   // Claude-style live trace: expanded by default while the agent runs;
   // the user's toggle wins for the rest of the run.
@@ -1016,7 +1024,7 @@ export function AgenticStepsRenderer({ state, className, onDocumentPreview, hide
   }, [runningTimelineStep?.phase, summary.status])
   const taskId = state.meta?.taskId
   const canCancel = Boolean(taskId && !state.done && !state.error)
-  const canRetry = Boolean(taskId && (state.error || summary.status === "cancelled"))
+  const canCheck = Boolean(taskId && messageId && (state.error || summary.status === "cancelled"))
   const hasDeliverable = (state.artifacts?.length || 0) > 0
   const latestCheckpoint = state.checkpoints?.[state.checkpoints.length - 1]
 
@@ -1063,27 +1071,20 @@ export function AgenticStepsRenderer({ state, className, onDocumentPreview, hide
     if (!taskId || cancelling) return
     setCancelling(true)
     try {
-      await agentTaskService.cancelTask(taskId)
+      const result = await agentTaskService.cancelTask(taskId)
+      if (!result.ok || (result.taskId && result.taskId !== taskId)) {
+        toast.error("No se confirmó la cancelación. Comprueba el estado de la tarea.")
+        return
+      }
       if (typeof window !== "undefined") {
         window.dispatchEvent(new CustomEvent("agent-task-cancel", { detail: { taskId } }))
       }
+    } catch {
+      toast.error("No se confirmó la cancelación. Comprueba el estado de la tarea.")
     } finally {
       setCancelling(false)
     }
   }, [cancelling, taskId])
-
-  const retryTask = React.useCallback(async () => {
-    if (!taskId || retrying) return
-    setRetrying(true)
-    try {
-      await agentTaskService.retryTask(taskId)
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("agent-task-retry", { detail: { taskId } }))
-      }
-    } finally {
-      setRetrying(false)
-    }
-  }, [retrying, taskId])
 
   const runStatus = resolveRunStatus({
     done: state.done,
@@ -1107,7 +1108,7 @@ export function AgenticStepsRenderer({ state, className, onDocumentPreview, hide
         />
         {hasDeliverable ? (
           <div className="mt-2">
-            <ArtifactDeliveryList artifacts={state.artifacts} onDocumentPreview={onDocumentPreview} />
+            <ArtifactDeliveryList chatId={chatId} artifacts={state.artifacts} onDocumentPreview={onDocumentPreview} />
           </div>
         ) : null}
       </div>
@@ -1119,14 +1120,21 @@ export function AgenticStepsRenderer({ state, className, onDocumentPreview, hide
     // visible so the user can keep the file/preview. `hideSteps` reuses
     // the artifacts-only surface while AgentTrace owns the live timeline.
     if (hideSteps) {
-      if (!hasDeliverable) return null
+      if (!hasDeliverable && !canCheck) return null
       return (
         <div className={cn("my-2 max-w-2xl space-y-1", className)}>
-          <ArtifactDeliveryList artifacts={state.artifacts} onDocumentPreview={onDocumentPreview} />
+          {hasDeliverable && <ArtifactDeliveryList chatId={chatId} artifacts={state.artifacts} onDocumentPreview={onDocumentPreview} />}
+          {canCheck && <TaskRetryControls taskId={taskId} messageId={messageId} />}
         </div>
       )
     }
     if (runStatus === "succeeded") {
+      // Do not invent a duration on reload. Keep the compact activity
+      // summary after the text of a background research task.
+      if (!hasDeliverable) {
+        const rows = recordedTaskActivity(state)
+        if (rows.length) return <TaskActivityHistory rows={rows} />
+      }
       const elapsed = liveStartRef.current
         ? Math.max(1, Math.round((Date.now() - liveStartRef.current) / 1000))
         : Math.max(1, elapsedSec || 1)
@@ -1155,14 +1163,14 @@ export function AgenticStepsRenderer({ state, className, onDocumentPreview, hide
               ))}
             </TraceRail>
           )}
-          {hasDeliverable ? <ArtifactDeliveryList artifacts={state.artifacts} onDocumentPreview={onDocumentPreview} /> : null}
+          {hasDeliverable ? <ArtifactDeliveryList chatId={chatId} artifacts={state.artifacts} onDocumentPreview={onDocumentPreview} /> : null}
         </div>
       )
     }
     if (!hasDeliverable) return null
     return (
       <div className={cn("my-2 max-w-2xl space-y-1", className)}>
-        <ArtifactDeliveryList artifacts={state.artifacts} onDocumentPreview={onDocumentPreview} />
+        <ArtifactDeliveryList chatId={chatId} artifacts={state.artifacts} onDocumentPreview={onDocumentPreview} />
       </div>
     )
   }
@@ -1175,7 +1183,8 @@ export function AgenticStepsRenderer({ state, className, onDocumentPreview, hide
     return (
       <div className={cn("my-2 flex flex-wrap items-center gap-2 rounded-full border border-amber-500/20 bg-amber-500/[0.06] px-3 py-2 text-[12.5px] text-muted-foreground", className)}>
         <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
-        <span>Sin actualizaciones recientes. Puedes cancelar y volver a intentar.</span>
+        <span>Sin actualizaciones recientes. La tarea puede seguir en curso.</span>
+        <TaskRetryControls taskId={taskId} messageId={messageId} />
         {canCancel && (
           <button
             type="button"
@@ -1336,17 +1345,6 @@ export function AgenticStepsRenderer({ state, className, onDocumentPreview, hide
               Cancelar
             </button>
           )}
-          {canRetry && (
-            <button
-              type="button"
-              onClick={retryTask}
-              disabled={retrying}
-              className="inline-flex h-6 items-center gap-1 rounded-full border border-border/55 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-60"
-            >
-              {retrying ? <ThinkingIndicator size="xs" /> : <RefreshCcw className="h-3 w-3" />}
-              Reintentar
-            </button>
-          )}
         </div>
       </div>
 
@@ -1398,15 +1396,16 @@ export function AgenticStepsRenderer({ state, className, onDocumentPreview, hide
 
       {state.artifacts?.length > 0 && (
         <div className="mt-3 space-y-2">
-          <ArtifactDeliveryList artifacts={state.artifacts} onDocumentPreview={onDocumentPreview} />
+          <ArtifactDeliveryList chatId={chatId} artifacts={state.artifacts} onDocumentPreview={onDocumentPreview} />
         </div>
       )}
 
       {state.error && (
         <div className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[13px] text-red-700 dark:border-red-900/70 dark:bg-red-950/30 dark:text-red-200">
-          {state.error === "aborted" ? "Tarea detenida por el usuario." : state.error}
+          {state.error === "aborted" ? "Tarea detenida por el usuario." : normalizeAgentTaskErrorMessage(state.error)}
         </div>
       )}
+      {canCheck && <TaskRetryControls taskId={taskId} messageId={messageId} />}
     </div>
   )
 }

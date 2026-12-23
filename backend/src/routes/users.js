@@ -715,6 +715,7 @@ router.delete('/account', authenticateToken, async (req, res) => {
 // a shared browser's localStorage would otherwise write old or another
 // user's values back on the next settings save.
 const SERVER_OWNED_SETTINGS_KEYS = Object.freeze(['learnedPreferences', 'inferred']);
+const { updateSettings } = require('../services/memory/settings-write');
 function withoutServerOwnedSettings(settings) {
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return settings;
   const out = { ...settings };
@@ -722,8 +723,15 @@ function withoutServerOwnedSettings(settings) {
   return out;
 }
 
+function settingsAccountChanged(req, res) {
+  res.setHeader('Cache-Control', 'private, no-store');
+  const account = req.headers?.['x-memory-account'];
+  return account !== undefined && account !== encodeURIComponent(req.user.id);
+}
+
 router.get('/settings', authenticateToken, async (req, res) => {
   try {
+    if (settingsAccountChanged(req, res)) return res.status(409).json({ error: 'memory_account_changed' });
     const u = await prisma.user.findUnique({
       where: { id: req.user.id },
       select: { settings: true, locale: true, preferredTone: true, customInstructions: true, name: true, avatar: true, plan: true },
@@ -749,20 +757,17 @@ router.get('/settings', authenticateToken, async (req, res) => {
 
 router.put('/settings', authenticateToken, async (req, res) => {
   try {
+    if (settingsAccountChanged(req, res)) return res.status(409).json({ error: 'memory_account_changed' });
     const patch = withoutServerOwnedSettings(req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {});
+    const capabilities = patch.capabilities;
+    if (capabilities !== undefined && (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)
+      || (capabilities.memories !== undefined && typeof capabilities.memories !== 'boolean'))) {
+      return res.status(400).json({ error: 'invalid_capabilities' });
+    }
     // Same cap as PUT /profile: the instructions ride every system prompt.
     if (typeof patch.customInstructions === 'string') {
       patch.customInstructions = stripHtml(patch.customInstructions).slice(0, 4000);
     }
-    const current = await prisma.user.findUnique({
-      where: { id: req.user.id },
-      select: { settings: true },
-    });
-    const merged = deepMerge(
-      (current?.settings && typeof current.settings === 'object') ? current.settings : {},
-      patch,
-    );
-
     // Promote three well-known keys to their typed columns so the chat
     // pipeline can pick them up without parsing JSON.
     const scalarUpdates = {};
@@ -770,9 +775,10 @@ router.put('/settings', authenticateToken, async (req, res) => {
     if (typeof patch.preferredTone === 'string' || patch.preferredTone === null) scalarUpdates.preferredTone = patch.preferredTone;
     if (typeof patch.customInstructions === 'string' || patch.customInstructions === null) scalarUpdates.customInstructions = patch.customInstructions;
 
-    const updated = await prisma.user.update({
-      where: { id: req.user.id },
-      data: { settings: merged, ...scalarUpdates },
+    const updated = await updateSettings(prisma, req.user.id, {
+      patch,
+      merge: deepMerge,
+      scalarUpdates,
       select: { settings: true, locale: true, preferredTone: true, customInstructions: true },
     });
 
@@ -785,6 +791,7 @@ router.put('/settings', authenticateToken, async (req, res) => {
       },
     });
   } catch (error) {
+    if (error?.code === 'settings_changed') return res.status(409).json({ error: error.code });
     console.error('Update settings error:', error);
     res.status(500).json({ error: 'Failed to update settings' });
   }
@@ -814,6 +821,7 @@ const {
 
 router.patch('/me/settings', authenticateToken, async (req, res) => {
   try {
+    if (settingsAccountChanged(req, res)) return res.status(409).json({ error: 'memory_account_changed' });
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const patch = body.notifications;
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
@@ -831,23 +839,12 @@ router.patch('/me/settings', authenticateToken, async (req, res) => {
         categories: NOTIF_CATEGORIES,
       });
     }
-    const current = await prisma.user.findUnique({
-      where: { id: req.user.id },
-      select: { settings: true },
-    });
-    const settingsObj = (current?.settings && typeof current.settings === 'object')
-      ? current.settings
-      : {};
-    const mergedNotifications = mergeNotificationsPatch(
-      extractNotifications(settingsObj),
-      patch,
-    );
-    const mergedSettings = { ...settingsObj, notifications: mergedNotifications };
-
-    const updated = await prisma.user.update({
-      where: { id: req.user.id },
-      data: { settings: mergedSettings },
-      select: { settings: true },
+    const updated = await updateSettings(prisma, req.user.id, {
+      patch: { notifications: patch },
+      merge: settings => ({
+        ...settings,
+        notifications: mergeNotificationsPatch(extractNotifications(settings), patch),
+      }),
     });
 
     res.json({
@@ -855,6 +852,7 @@ router.patch('/me/settings', authenticateToken, async (req, res) => {
       categories: NOTIF_CATEGORIES,
     });
   } catch (error) {
+    if (error?.code === 'settings_changed') return res.status(409).json({ error: error.code });
     console.error('Update notification settings error:', error);
     res.status(500).json({ error: 'Failed to update notification settings' });
   }

@@ -16,7 +16,8 @@
 // network. Callers own persistence and user messaging.
 
 const path = require('node:path');
-const PizZip = require('pizzip');
+const { readPictures, listPictures, writePicture } = require('./office-picture-archive');
+const { wordPictureIndex } = require('./docx-picture-parts');
 
 // sharp is optional at runtime (mirrors document-visual-embed.js): recolor
 // needs it, listing and byte-for-byte replacement do NOT. Lazy-require so a
@@ -55,6 +56,42 @@ const MIME_TO_EXTENSION = {
   'image/bmp': 'bmp',
 };
 
+async function imageFormat(bytes, declaredMime) {
+  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_MEDIA_PART_BYTES) {
+    throw new Error('Imagen vacía o demasiado grande.');
+  }
+  const sharp = require('sharp');
+  const decoder = sharp(bytes, { limitInputPixels: 16_000_000, failOn: 'error' });
+  const { format, pages } = await decoder.metadata();
+  const expected = String(declaredMime || '').toLowerCase().replace(/^image\/jpg$/, 'image/jpeg');
+  if (!['png', 'jpeg', 'gif', 'webp'].includes(format) || pages > 1 ||
+      (expected && expected !== 'application/octet-stream' && expected !== 'image/' + format)) {
+    throw new Error('Se necesita una imagen estática cuyo formato corresponda a su contenido.');
+  }
+  // Parsing only the header would also accept truncated replacement images.
+  await decoder.resize(1, 1).raw().toBuffer();
+  return format;
+}
+
+function checkBitmapSignature(bytes, ext) {
+  if (ext === 'png' && (bytes.length < 45 || bytes.readUInt32BE(0) !== 0x89504e47 ||
+      bytes.readUInt32BE(4) !== 0x0d0a1a0a || bytes.readUInt32BE(12) !== 0x49484452 ||
+      bytes.readUInt32BE(bytes.length - 8) !== 0x49454e44) ||
+      ext === 'jpeg' && (bytes.length < 12 || bytes.readUInt16BE(0) !== 0xffd8 || bytes.readUInt16BE(bytes.length - 2) !== 0xffd9)) {
+    throw new Error('El formato de la imagen no coincide con sus bytes o está incompleta.');
+  }
+}
+
+// Keep the synchronous Word adapter available without sharp. The async
+// chat path additionally decodes the full replacement when available.
+async function validateDocxReplacement(bytes, declaredMime) {
+  const mime = String(declaredMime || '').toLowerCase().split(';')[0].trim();
+  const ext = MIME_TO_EXTENSION[mime];
+  if (Buffer.isBuffer(bytes) && ['png', 'jpeg', 'gif', 'webp'].includes(ext) && getSharp()) {
+    await imageFormat(bytes, mime);
+  }
+}
+
 function xmlUnescape(value = '') {
   return String(value || '')
     .replace(/&lt;/g, '<')
@@ -80,10 +117,6 @@ function hexToRgb(color = '') {
     g: parseInt(hex.slice(2, 4), 16),
     b: parseInt(hex.slice(4, 6), 16),
   };
-}
-
-function extensionOfPart(partName = '') {
-  return path.posix.extname(String(partName || '')).replace(/^\./, '').toLowerCase();
 }
 
 // Resolve a relationship Target ("media/image1.png", "../media/x.png",
@@ -118,13 +151,10 @@ function parseRelationships(relsXml = '') {
 // text — the best label we have for clarification questions.
 function collectBlipOrder(partXml = '') {
   const order = [];
-  const seen = new Set();
   const blipRe = /<a:blip\b[^>]*r:embed="([^"]+)"/g;
   let match;
   while ((match = blipRe.exec(partXml))) {
     const relId = match[1];
-    if (seen.has(relId)) continue;
-    seen.add(relId);
     let altText = '';
     const docPrStart = partXml.lastIndexOf('<wp:docPr', match.index);
     if (docPrStart >= 0) {
@@ -137,104 +167,55 @@ function collectBlipOrder(partXml = '') {
   const vmlRe = /<v:imagedata\b[^>]*r:id="([^"]+)"/g;
   while ((match = vmlRe.exec(partXml))) {
     const relId = match[1];
-    if (seen.has(relId)) continue;
-    seen.add(relId);
     order.push({ relId, altText: '' });
   }
   return order;
 }
 
-function scopeForRelsPath(relsPath = '') {
-  if (/header\d*\.xml\.rels$/i.test(relsPath)) return 'header';
-  if (/footer\d*\.xml\.rels$/i.test(relsPath)) return 'footer';
-  return 'body';
-}
-
-function collectScopeImages(zip, relsPath) {
-  const relsFile = zip.file(relsPath);
-  if (!relsFile) return [];
-  const rels = parseRelationships(relsFile.asText());
-  if (!rels.length) return [];
-  const ownerPart = relsPath.replace(/_rels\//, '').replace(/\.rels$/, '');
-  const ownerXml = zip.file(ownerPart)?.asText() || '';
-  const order = collectBlipOrder(ownerXml);
-  const byRelId = new Map(rels.map((rel) => [rel.id, rel]));
-  const entries = [];
-  const consumed = new Set();
-  // First the relationships in visual document order…
-  for (const item of order) {
-    const rel = byRelId.get(item.relId);
-    if (!rel) continue;
-    consumed.add(rel.id);
-    entries.push({ rel, altText: item.altText });
-  }
-  // …then any image relationship the XML scan missed (unusual markup), so
-  // every image the file contains is at least listable/addressable.
-  for (const rel of rels) {
-    if (!consumed.has(rel.id)) entries.push({ rel, altText: '' });
-  }
-  const scope = scopeForRelsPath(relsPath);
-  const images = [];
-  for (const entry of entries) {
-    const partName = resolveRelTargetPartName(relsPath, entry.rel.target);
-    // Media-scope guard (adversarial review, reproduced): a crafted
-    // Relationship Target like "../docProps/core.xml" resolves outside
-    // word/media/ and would enumerate arbitrary zip parts as "images".
-    if (!partName || !/^word\/media\//.test(partName)) continue;
-    const partFile = zip.file(partName);
-    if (!partFile) continue;
-    // Zip-bomb guard (adversarial review, reproduced live): a 300KB DOCX
-    // declaring a 300MB DEFLATE part inflated RSS ~1GB on asNodeBuffer().
-    // Check the declared uncompressed size BEFORE materialising the bytes.
-    const declaredSize = Number(partFile._data && partFile._data.uncompressedSize);
-    if (Number.isFinite(declaredSize) && declaredSize > MAX_MEDIA_PART_BYTES) {
-      // Skip the oversized part instead of loading it; the edit flow will
-      // report "no encontré imágenes" or offer the remaining candidates.
-      continue;
+// Body in document order, then active headers and footers in numeric order.
+// Never collapse matching rIds: Word often reuses one for several drawings.
+function readDocxPictures(buffer) {
+  const archive = readPictures(buffer, wordPictureIndex);
+  // Some incomplete legacy packages have no officeDocument root. Keep the
+  // existing WMF/EMF diagnostic available, without enabling writes through
+  // the legacy tag scanner or exposing unreferenced media.
+  const { zip, state } = archive;
+  if (!state.files.has('_rels/.rels') && state.files.has('word/document.xml') && !state.files.has('word/settings.xml')) {
+    const relsPath = 'word/_rels/document.xml.rels';
+    const refs = state.links.get(relsPath);
+    for (const { relId, altText } of collectBlipOrder(zip.file('word/document.xml').asText())) {
+      const link = refs?.get(relId);
+      if (!link?.type.endsWith('/image') || !/^word\/media\/[^/]+\.(?:emf|wmf)$/i.test(link.path) || !state.files.has(link.path)) continue;
+      state.images.push({ index: state.images.length, relId, relsPath, altText, scope: 'body', editable: false,
+        partName: link.path, extension: link.path.split('.').pop().toLowerCase() });
     }
-    images.push({
-      relId: entry.rel.id,
-      partName,
-      extension: extensionOfPart(partName),
-      altText: entry.altText || '',
-      scope,
-      relsPath,
-      bytes: partFile.asNodeBuffer(),
-    });
   }
-  return images;
+  if (archive.state.images.some(p => archive.zip.file(p.partName).asNodeBuffer().length > MAX_MEDIA_PART_BYTES)) {
+    const error = new Error('La imagen excede el límite de edición.');
+    error.code = 'OFFICE_PACKAGE_LIMIT_EXCEEDED';
+    throw error;
+  }
+  return archive;
 }
 
-// Enumerate every embedded image: body first (document order), then headers,
-// then footers. `index` is the stable 0-based handle the edit operations use;
-// clarification messages show it to the user as index + 1.
 function listDocxImages(buffer) {
-  const zip = new PizZip(buffer);
-  const relsPaths = ['word/_rels/document.xml.rels'];
-  const auxRels = Object.keys(zip.files)
-    .filter((name) => /^word\/_rels\/(?:header|footer)\d*\.xml\.rels$/i.test(name))
-    .sort((a, b) => {
-      // headers before footers, then numeric order — stable, predictable
-      // numbering for "la imagen del encabezado".
-      const aFooter = /footer/i.test(a) ? 1 : 0;
-      const bFooter = /footer/i.test(b) ? 1 : 0;
-      if (aFooter !== bFooter) return aFooter - bFooter;
-      return a.localeCompare(b, 'en', { numeric: true });
-    });
-  relsPaths.push(...auxRels);
-  const images = [];
-  for (const relsPath of relsPaths) {
-    images.push(...collectScopeImages(zip, relsPath));
+  try { return listPictures(readDocxPictures(buffer)); }
+  catch (error) {
+    // Preserve the empty-list contract for oversized packages. The archive
+    // reader enforces the central-directory and cumulative limits first.
+    if (error.code === 'OFFICE_PACKAGE_LIMIT_EXCEEDED') return [];
+    throw error;
   }
-  return images.map((image, index) => ({ index, ...image }));
 }
 
 function pickImage(images, imageIndex) {
-  const index = Number(imageIndex);
+  const index = typeof imageIndex === 'number' || /^\d+$/.test(imageIndex) ? Number(imageIndex) : -1;
   if (!Number.isInteger(index) || index < 0 || index >= images.length) {
     throw new Error(`No existe la imagen ${Number.isFinite(index) ? index + 1 : String(imageIndex)} en el documento (contiene ${images.length} imagen(es)).`);
   }
-  return images[index];
+  const selected = images[index];
+  if (!selected.editable) throw new Error('La imagen ' + selected.extension.toUpperCase() + ' no se puede editar en este documento.');
+  return selected;
 }
 
 // Re-encode preserving the original container so the part name (and therefore
@@ -283,18 +264,12 @@ async function recolorImageBytes({ bytes, extension, color }) {
 }
 
 async function recolorDocxImage({ buffer, imageIndex, color } = {}) {
-  const images = listDocxImages(buffer);
-  const target = pickImage(images, imageIndex);
-  const recolored = await recolorImageBytes({ bytes: target.bytes, extension: target.extension, color });
-  const zip = new PizZip(buffer);
-  zip.file(target.partName, recolored);
-  return {
-    buffer: zip.generate({ type: 'nodebuffer', compression: 'DEFLATE' }),
-    partName: target.partName,
-    newPartName: target.partName,
-    relId: target.relId,
-    scope: target.scope,
-  };
+  const archive = readDocxPictures(buffer);
+  const target = pickImage(archive.state.images, imageIndex);
+  const bytes = archive.zip.file(target.partName).asNodeBuffer();
+  const recolored = await recolorImageBytes({ bytes, extension: target.extension, color });
+  const result = writePicture(archive, target, recolored, target.extension);
+  return { ...result, newPartName: result.partName, scope: target.scope };
 }
 
 function nextMediaPartName(zip, extension) {
@@ -326,56 +301,26 @@ function retargetRelationship(zip, relsPath, relId, newTarget) {
   zip.file(relsPath, xml.replace(element, patched));
 }
 
-// Swap an embedded image for the caller-provided bytes. Same format →
-// overwrite the SAME part (rels and content types untouched). Different
-// format → new media part + retarget the ONE relationship + ensure the
-// content-type default; the <w:drawing> (position, size, wrapping) never
-// changes because it references the relationship id, not the file name.
+// Keep the synchronous API and preserve the original part for a unique
+// same-format replacement. Repeated drawings fork their own relationship.
 function replaceDocxImage({ buffer, imageIndex, replacementBytes, replacementMime } = {}) {
-  if (!Buffer.isBuffer(replacementBytes) || replacementBytes.length === 0) {
-    throw new Error('Necesito la imagen nueva (bytes válidos) para hacer el reemplazo.');
+  if (!Buffer.isBuffer(replacementBytes) || !replacementBytes.length || replacementBytes.length > MAX_MEDIA_PART_BYTES) {
+    throw new Error('Necesito una imagen nueva válida dentro del límite de edición.');
   }
   const replacementExt = MIME_TO_EXTENSION[String(replacementMime || '').toLowerCase().split(';')[0].trim()];
   if (!replacementExt) {
-    throw new Error(`El formato de la imagen nueva (${replacementMime || 'desconocido'}) no es compatible. Adjunta un PNG, JPG, WebP o GIF.`);
+    throw new Error('El formato de la imagen nueva no es compatible. Adjunta un PNG, JPG, WebP o GIF.');
   }
-  const images = listDocxImages(buffer);
-  const target = pickImage(images, imageIndex);
-  const zip = new PizZip(buffer);
-  const targetExt = target.extension === 'jpg' ? 'jpeg' : target.extension;
-  if (targetExt === replacementExt) {
-    zip.file(target.partName, replacementBytes);
-    return {
-      buffer: zip.generate({ type: 'nodebuffer', compression: 'DEFLATE' }),
-      partName: target.partName,
-      newPartName: target.partName,
-      retargeted: false,
-      relId: target.relId,
-      scope: target.scope,
-    };
-  }
-  const newPartName = nextMediaPartName(zip, replacementExt);
-  zip.file(newPartName, replacementBytes);
-  // The old part is left in place on purpose: another relationship (header,
-  // reused picture) may still point at it, and an orphan media entry is
-  // harmless while a dangling relationship corrupts the document.
-  const relativeTarget = path.posix.relative(
-    path.posix.dirname(path.posix.dirname(target.relsPath)),
-    newPartName,
-  );
-  retargetRelationship(zip, target.relsPath, target.relId, relativeTarget);
-  ensureDefaultContentType(zip, replacementExt, `image/${replacementExt === 'jpeg' ? 'jpeg' : replacementExt}`);
-  return {
-    buffer: zip.generate({ type: 'nodebuffer', compression: 'DEFLATE' }),
-    partName: target.partName,
-    newPartName,
-    retargeted: true,
-    relId: target.relId,
-    scope: target.scope,
-  };
+  checkBitmapSignature(replacementBytes, replacementExt);
+  const archive = readDocxPictures(buffer);
+  const target = pickImage(archive.state.images, imageIndex);
+  const result = writePicture(archive, target, replacementBytes, replacementExt);
+  return { ...result, partName: target.partName, newPartName: result.partName, scope: target.scope };
 }
 
 module.exports = {
+  imageFormat,
+  validateDocxReplacement,
   listDocxImages,
   recolorDocxImage,
   recolorImageBytes,

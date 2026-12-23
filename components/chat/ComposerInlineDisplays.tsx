@@ -27,6 +27,9 @@ type ComposerDocumentRowProps = {
   onOpen: () => void
   onRemove: () => void
   onRetry?: () => void
+  reviewLabel?: string
+  checkOnly?: boolean
+  checking?: boolean
   onKeyDown?: React.KeyboardEventHandler<HTMLButtonElement>
 }
 
@@ -77,11 +80,16 @@ export function ComposerDocumentRow({
   onOpen,
   onRemove,
   onRetry,
+  reviewLabel,
+  checkOnly,
+  checking,
   onKeyDown,
 }: ComposerDocumentRowProps) {
   const kind = officeKindFor({ name, mimeType })
   const title = [name, details, progress.label].filter(Boolean).join(" · ")
-  const metaLine = formatCompactDocumentMeta(name, kind, details)
+  const metaLine = uploading && progress.busy && progress.label
+    ? progress.label
+    : formatCompactDocumentMeta(name, kind, details)
   const statusId = React.useId()
   // Split by code point, keeping the suffix intact without changing the real name.
   // Flex ellipsis only affects the prefix when the available width is exhausted.
@@ -139,8 +147,9 @@ export function ComposerDocumentRow({
             type="button"
             data-no-tap-target="true"
             className="no-tap-expand inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-red-600 hover:bg-red-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 dark:text-red-400 sm:h-6 sm:w-6"
-            aria-label={`Reintentar ${name}`}
-            title="Reintentar subida"
+            aria-label={`${reviewLabel || (checkOnly ? "Comprobar subida de" : "Reintentar")} ${name}`}
+            disabled={checking}
+            title={reviewLabel || (checkOnly ? "Comprobar subida" : "Reintentar subida")}
             onClick={onRetry}
           >
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />

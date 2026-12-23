@@ -109,6 +109,21 @@ function createAgentHarnessRouter({
     }
   }
 
+  // The live Coding review is scoped to the owner, chat and one pending
+  // decision. No filenames, project paths or file URLs in the request.
+  router.get('/permission/:id/project-review', authenticateToken, async (req, res) => {
+    res.set({ 'Cache-Control': 'private, no-store', 'Pragma': 'no-cache', 'X-Content-Type-Options': 'nosniff' });
+    const permissionId = req.params.id;
+    const chatId = req.query.chatId;
+    const userId = req.user?.id || req.user?.userId;
+    if (!/^[a-f0-9-]{36}$/i.test(permissionId) || typeof chatId !== 'string' || !/^[\w-]{1,64}$/.test(chatId)) {
+      return res.status(400).json({ error: 'invalid_project_review' });
+    }
+    const edit = await permissionManager.readProjectReview?.({ permissionId, userId, chatId });
+    if (!edit) return res.status(404).json({ error: 'project_review_unavailable' });
+    return res.json({ permissionId, chatId, ...edit });
+  });
+
   router.post(
     '/permission',
     authenticateToken,

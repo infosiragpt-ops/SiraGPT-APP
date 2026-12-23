@@ -316,3 +316,24 @@ test('buildUserBlock: composes prompt with recent turns and hint', () => {
   assert.match(block, /tradúcelo/);
   assert.match(block, /SUGERENCIA_HEURÍSTICA/);
 });
+
+test('a verified coding delivery answers only the generic format question', async () => {
+  const analysis = makeAnalysis({ score: 0.9, needs: true, questions: ['¿Qué formato necesitas?'] });
+  const policy = analysis.cira_task_envelope.clarification_policy;
+  policy.question_kind = 'delivery_format';
+  const input = { analysis, prompt: 'Modifica la función en app.js y comprueba el resultado.' };
+  const request = { ...input, options: { codingDelivery: true } };
+  assert.equal((await triageIntent(input)).action, 'ask');
+  assert.equal((await triageIntent({ ...input, codingDelivery: true })).action, 'ask');
+  assert.equal((await triageIntent(request)).reason, 'coding_delivery_resolved');
+  analysis.request_intelligence.requested_formats = ['docx', 'pdf'];
+  const conflict = await triageIntent(request);
+  assert.equal(conflict.action, 'ask');
+  assert.equal(conflict.optionsSource, 'format_conflict');
+  delete analysis.request_intelligence.requested_formats;
+  policy.question_kind = 'missing_attachment';
+  assert.equal((await triageIntent(request)).action, 'ask');
+  policy.question_kind = 'delivery_format';
+  policy.questions.push('¿Qué archivo debo usar?');
+  assert.equal((await triageIntent(request)).action, 'ask');
+});

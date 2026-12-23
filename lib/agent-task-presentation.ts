@@ -55,7 +55,10 @@ function lookupToolLabel(value: string): string | null {
   const mapped = humanToolLabel(value, "")
   if (mapped) return mapped
   const normalized = value.trim()
-  return TOOL_LABELS[normalized] || TOOL_LABELS[normalized.toLowerCase()] || TOOL_LABELS[normalizeToolKey(normalized)] || null
+  for (const key of [normalized, normalized.toLowerCase(), normalizeToolKey(normalized)]) {
+    if (Object.prototype.hasOwnProperty.call(TOOL_LABELS, key)) return TOOL_LABELS[key]
+  }
+  return null
 }
 
 export function toolToProfessionalLabel(tool?: string | null): string {

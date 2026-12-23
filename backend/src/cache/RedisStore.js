@@ -15,6 +15,31 @@
 const DEFAULT_PREFIX = 'sira:cache:';
 const DEFAULT_TTL_SECONDS = 5 * 60;
 
+// For callers which opt into ordered publication. Use the server clock plus
+// a per-key tie breaker so independent application clocks cannot reorder
+// starts. Each script accesses one Redis key, including on clustered Redis.
+const RESERVE = `
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000000 + tonumber(t[2])
+local last = tonumber(redis.call('GET', KEYS[1])) or 0
+local ticket = string.format('%.0f', math.max(now, last + 1))
+redis.call('SET', KEYS[1], ticket, 'PX', ARGV[1])
+return ticket`;
+
+// Compare against successful publications only. A reservation followed by
+// an error or Stop must not invalidate an earlier successful answer.
+const PUBLISH = `
+local raw = redis.call('GET', KEYS[1])
+if raw then
+  local ok, old = pcall(cjson.decode, raw)
+  if ok and type(old) == 'table' then
+    local prev = tonumber(old._cacheOrder)
+    if prev and prev >= tonumber(ARGV[1]) then return 0 end
+  end
+end
+redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+return 1`;
+
 class RedisStore {
   constructor({
     redis,
@@ -74,6 +99,31 @@ class RedisStore {
     } catch (err) {
       this._emitErr('del', err);
       return false;
+    }
+  }
+
+  async reserveOrder(key, ttlMs) {
+    if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) return null;
+    try {
+      const ticket = await this._redis.eval(RESERVE, 1, this._k(key) + ':order', ttlMs);
+      return typeof ticket === 'string' && /^\d{1,16}$/.test(ticket) ? ticket : null;
+    } catch (err) {
+      this._emitErr('reserveOrder', err);
+      return null;
+    }
+  }
+
+  // true = published, false = superseded, null = unavailable. Legacy JSON
+  // records are readable. A null value leaves only an expiring order marker.
+  async setIfNewer(key, value, ttlMs, ticket) {
+    if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || typeof ticket !== 'string' || !/^\d{1,16}$/.test(ticket)) return null;
+    try {
+      const encoded = JSON.stringify({ ...value, _cacheOrder: ticket });
+      const result = await this._redis.eval(PUBLISH, 1, this._k(key), ticket, encoded, ttlMs);
+      return result === 1 ? true : result === 0 ? false : null;
+    } catch (err) {
+      this._emitErr('setIfNewer', err);
+      return null;
     }
   }
 }

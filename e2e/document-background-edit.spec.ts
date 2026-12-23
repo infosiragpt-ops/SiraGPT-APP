@@ -161,6 +161,7 @@ async function installDocumentTaskApi(page: Page) {
 
   const chatPayload = () => ({
     id: CHAT_ID,
+    userId: user.id,
     title: "Edición documental en segundo plano",
     model: model.name,
     createdAt: "2026-08-05T14:00:00.000Z",

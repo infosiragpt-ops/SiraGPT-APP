@@ -21,7 +21,6 @@ const SCAFFOLDING_PREFIXES = [
   'Para analisis profesionales:',
   'Para análisis profesionales:',
   // New hierarchical context prefixes
-  '[', // chunk labels like "[1] Introduction"
   'Esquema del documento:',
   'Resumen progresivo:',
   'Estrategia:',
@@ -76,6 +75,14 @@ function stripScaffolding(rawText) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (trimmed === '---') continue;
+    if (trimmed.startsWith('[')) {
+      // Exclude injected retrieval notes (including clipped ones), document
+      // headers and "[1] Heading [p.2]:" labels. A citation, timestamp or
+      // checkbox introducing real prose on the same line is evidence.
+      if (!/^\[[^\]\n]{1,160}\]\s+\S/u.test(trimmed)
+        || /^\[[^\]]+\]\s+\([^)]+\)$/.test(trimmed)
+        || /^\[\d+\].*:$/.test(trimmed)) continue;
+    }
     const lower = trimmed.toLowerCase();
     if (SCAFFOLDING_PREFIXES.some((prefix) => lower.startsWith(prefix.toLowerCase()))) continue;
     if (SCAFFOLDING_NEEDLES.some((needle) => lower.includes(needle.toLowerCase()))) continue;
@@ -96,7 +103,7 @@ function countUsefulWords(rawText) {
   return matches.length;
 }
 
-const ATTACHMENT_REFERENCE_RE = /\b(est[aeo]s?|aqu[ií]|el documento|el archivo|la imagen|la foto|la captura|el pdf|el word|el excel|el texto|esto|esta|este|que dice|qu[eé] dice|qu[eé] es|qu[eé] son|qu[eé] trata|qu[eé] significa|qu[eé] aparece|de qu[eé]|cu[aá]l|cu[aá]ntos|d[oó]nde|cu[aá]ndo|por qu[eé]|c[oó]mo|qui[eé]n|analiza(?:r|me)?|an[aá]lisis|resume(?:n|me)?|resumir|conclusi[oó]n|conclusiones|concluye|p[aá]rrafos?|extrae(?:r|me)?|transcrib(?:e|ir|eme|irme)?|seg[uú]n|qu[eé] contiene|qu[eé] dice|qu[eé] menciona|qu[eé] informacion|qu[eé] datos|qu[eé] secciones|qu[eé] paginas|estructura|tabla|seccion|secci[oó]n|cap[ií]tulo|resume|res[úu]men|s[ií]ntesis)\b/i;
+const ATTACHMENT_REFERENCE_RE = /\b(revis(?:a|ar|ame|alo|ala)|est[aeo]s?|aqu[ií]|el documento|el archivo|la imagen|la foto|la captura|el pdf|el word|el excel|el texto|esto|esta|este|que dice|qu[eé] dice|qu[eé] es|qu[eé] son|qu[eé] trata|qu[eé] significa|qu[eé] aparece|de qu[eé]|cu[aá]l|cu[aá]ntos|d[oó]nde|cu[aá]ndo|por qu[eé]|c[oó]mo|qui[eé]n|analiza(?:r|me)?|an[aá]lisis|resume(?:n|me)?|resumir|conclusi[oó]n|conclusiones|concluye|p[aá]rrafos?|extrae(?:r|me)?|transcrib(?:e|ir|eme|irme)?|seg[uú]n|qu[eé] contiene|qu[eé] dice|qu[eé] menciona|qu[eé] informacion|qu[eé] datos|qu[eé] secciones|qu[eé] paginas|estructura|tabla|seccion|secci[oó]n|cap[ií]tulo|resume|res[úu]men|s[ií]ntesis)\b/i;
 
 function referencesAttachment(text) {
   return ATTACHMENT_REFERENCE_RE.test(String(text || ''));

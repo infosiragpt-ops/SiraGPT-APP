@@ -27,7 +27,9 @@ test('an image-only edit turn vetoes the Office document runner through the runn
   // Stream level: the veto on the runner claim follows the same predicate,
   // with the chat's latest artifact format (a prior deck keeps the runner).
   assert.match(stream, /imageEditTurn = isImageMediaTurn\(userQuery, \{\s*files: uploadedFileRefs,\s*priorArtifactFormat: priorArtifactFormat \|\| \(recentImage \? 'png' : null\),\s*\}\);/);
-  assert.match(stream, /if \(runnerClaim && !imageEditTurn\) \{/);
+  // The same fast path also requires permission for direct changes.
+  assert.match(stream, /const directChanges = !\['read', 'protected'\]\.includes\(composerPermission\);/);
+  assert.match(stream, /if \(directChanges && runnerClaim && !imageEditTurn\) \{/);
   // The recent-image scan is short and a later document ends the image context.
   assert.match(stream, /historyHasRecentImage\(history, \{ limit: 6 \}\)/);
 });

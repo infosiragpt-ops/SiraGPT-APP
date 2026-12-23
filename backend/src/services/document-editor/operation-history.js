@@ -37,10 +37,13 @@ const labels = {
   doc_outline: 'Leyendo la estructura del documento', doc_read: 'Revisando el documento',
   doc_find: 'Buscando en el documento', web_search: 'Buscando fuentes', web_fetch: 'Consultando una fuente',
   fill_field: 'Completando un campo', set_cell: 'Editando una celda', set_cells: 'Editando las celdas',
+  set_slide_notes: 'Actualizando las notas del presentador',
+  add_word_comment: 'Anclando el comentario al párrafo',
   replace_text: 'Reemplazando texto', insert_paragraph: 'Agregando un párrafo',
   insert_table_row: 'Agregando una fila', delete: 'Eliminando contenido', set_format: 'Aplicando formato',
   set_checkbox: 'Marcando una casilla', fill_content_control: 'Completando un control',
   undo: 'Deshaciendo un cambio', finish: 'Comparando la copia y el original',
+  pdf_highlight: 'Resaltando la frase en una copia', pdf_verify: 'Verificando texto, página y resaltado',
   open: 'Abriendo el documento', exact: 'Aplicando el cambio exacto', publish: 'Guardando la copia',
 };
 const staticStages = new Set(['Abriendo el documento', 'Aplicando el cambio exacto', 'Verificando el archivo editado',

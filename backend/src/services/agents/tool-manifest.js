@@ -2117,6 +2117,7 @@ module.exports = {
   incrementToolUsage,
   summarizeUsage,
   validateAllBuiltinManifests,
+  warmManifestValidator() { getValidator(); },
   validateManifest,
   getManifest,
   listManifests,

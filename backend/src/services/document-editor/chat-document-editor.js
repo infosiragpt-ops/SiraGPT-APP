@@ -139,7 +139,7 @@ function isImageUpload(row) {
 async function loadOwnedImageRows(prisma, userId, ids) {
   if (!userId || !ids.length || !prisma?.file?.findMany) return [];
   const rows = await prisma.file.findMany({
-    where: { id: { in: ids }, userId },
+    where: { id: { in: ids }, userId, deletedAt: null },
     select: { id: true, filename: true, originalName: true, mimeType: true, size: true, path: true },
   });
   return rows.filter(isImageUpload);
@@ -149,8 +149,8 @@ async function loadOwnedUploads(prisma, userId, ids) {
   const unique = [...new Set(ids.filter(Boolean))];
   if (!unique.length || !prisma?.file?.findMany) return [];
   const rows = await prisma.file.findMany({
-    where: { id: { in: unique }, userId },
-    select: { id: true, filename: true, originalName: true, mimeType: true, size: true, path: true },
+    where: { id: { in: unique }, userId, deletedAt: null },
+    select: { id: true, projectId: true, filename: true, originalName: true, mimeType: true, size: true, path: true },
   });
   const byId = new Map(rows.map((row) => [row.id, row]));
   return unique
@@ -187,6 +187,143 @@ function documentStem(name) {
 function unresolvedVersion() {
   throw new DocumentEditError('DOCUMENT_VERSION_UNCERTAIN',
     'No pude confirmar la última copia de este chat. Indica la versión o adjúntala para continuar. No se modificó ningún archivo.');
+}
+
+// Only structured assistant delivery cards can bind the edit to an upload.
+// Text and user-supplied references never establish provenance. Consult the
+// card even if an artifact sidecar is missing: filtering unavailable files out
+// of a recency search would quietly select an older copy.
+async function deliveredVersions({ prisma, userId, chatId }) {
+  const rows = await prisma.message.findMany({
+    where: { chatId, chat: { userId, deletedAt: null } },
+    select: { role: true, files: true, deletedAt: true },
+    orderBy: { timestamp: 'desc' }, take: HISTORY_SCAN_MESSAGES,
+  });
+  const versions = [];
+  let first = true;
+  for (const row of rows) {
+    const refs = parseMessageFiles(row.files);
+    if (!refs.length) continue;
+    if (row.role === 'ASSISTANT') {
+      for (const ref of refs) {
+        if (!ref?.validation?.documentEdit) continue;
+        versions.push({ id: artifactIdFromRef(ref), name: ref.filename, proof: ref.validation,
+          edit: ref.validation.documentEdit, deleted: Boolean(row.deletedAt), first });
+      }
+    }
+    first = false;
+  }
+  return versions;
+}
+
+const HASH = /^[a-f0-9]{64}$/;
+
+// Deliberately narrow, anchored command. A mention inside the document text,
+// «conserva el original», or a formatting request cannot switch the source.
+async function originalEditSelection(options) {
+  const { prisma, userId, fileIds, instruction, followLatest } = options;
+  const prefix = /^(?:(?:parte|partiendo|empieza|a partir) (?:del (?:archivo |documento )?|de la (?:versi[oó]n |copia ))|(?:sobre|en|usa) (?:el (?:archivo |documento )?|la (?:versi[oó]n |copia )))original\s*[,.:;]\s*/iu.exec(instruction);
+  if (!prefix) return null;
+  const action = instruction.slice(prefix[0].length).trim();
+  const rest = unquotedInstruction(action);
+  if (followLatest || fileIds.length > 1 || /^artifact:/i.test(fileIds[0] || '') || !action ||
+      /\b(?:ultima (?:copia|version)|recien editad[oa]|archivo editado|copia editada|version (?:anterior|editada))\b/.test(rest) ||
+      isExplicitBatch(action)) return unresolvedVersion();
+  const cards = await deliveredVersions(options);
+  const current = cards.filter(card => fileIds.length ? card.edit.sourceFileId === fileIds[0] : card.first);
+  if (!fileIds.length && current.length !== 1) return unresolvedVersion();
+  const id = fileIds[0] || current[0].edit.sourceFileId;
+  if (!id) return unresolvedVersion();
+  const [source] = await loadOwnedUploads(prisma, userId, [id]);
+  if (!source || !source.row.size || source.row.size > MAX_FILE_BYTES) return unresolvedVersion();
+  let card = current[0];
+  const seen = new Set();
+  while (card) {
+    if (card.deleted || !card.id || seen.has(card.id) || card.proof.passed !== true ||
+        card.edit.sourceFileId !== id || !HASH.test(card.proof.inputSha256)) return unresolvedVersion();
+    seen.add(card.id);
+    if (!card.edit.parentArtifactId) break;
+    const parent = cards.find(v => v.id === card.edit.parentArtifactId);
+    if (!parent || parent.proof.outputSha256 !== card.proof.inputSha256) return unresolvedVersion();
+    card = parent;
+  }
+  if (card) source.metadata = { validation: { outputSha256: card.proof.inputSha256 } };
+  return { instruction: action, source };
+}
+
+// Validate the exact selected delivery before reserving a turn. In particular,
+// an unavailable uploaded ancestor, a missing sidecar and lost bytes are all
+// version errors, not a reason to charge for an edit of another document.
+async function prepareEditVersion(options, target, original) {
+  const { prisma, userId, fileIds, sourceVersion, followLatest, instruction } = options;
+  const pinned = fileIds.filter(id => /^artifact:/i.test(id)).map(id => id.slice(9).toLowerCase());
+  if (!original && sourceVersion === 'attached' && !pinned.length) return null;
+  const versions = original ? [] : await deliveredVersions(options);
+  if (!original && !versions.length && !pinned.length) return null;
+  const deps = resolveDeps({});
+  const sources = original ? [original] : target?.sources || await resolveEditSources({ ...options, deps,
+    includeRelatedSources: isExplicitBatch(instruction), allowImageOnlyFollowup: Boolean(deps.parseDocxImageRequest(instruction)) });
+  const named = !target && sources.some(source => sourceNames(source).some(name => namesExactVisibleArtifact(instruction, name)));
+  if (!original && !fileIds.length && !named && versions.some(card => card.first &&
+      !sources.some(source => source.artifactId && source.artifactId === card.id))) return unresolvedVersion();
+  if (!sources.length && (pinned.length || versions.some(card => fileIds.includes(card.edit.sourceFileId)))) return unresolvedVersion();
+  const selected = [];
+  for (const source of sources) {
+    const { artifactId, metadata } = source;
+    const { sourceFileId } = sourceLineage(source);
+    const exact = pinned.includes(artifactId) && !followLatest || (named && requestsEditedVersion(instruction));
+    const card = versions.find(v => v.id && v.id === artifactId ||
+      (!exact && sourceFileId && v.edit.sourceFileId === sourceFileId));
+    if (card && (card.deleted || !card.id || card.id !== artifactId || card.proof.passed !== true ||
+        !HASH.test(card.proof.outputSha256) || card.proof.outputSha256 !== metadata?.validation?.outputSha256 ||
+        card.edit.sourceFileId !== sourceFileId || card.name !== source.name)) return unresolvedVersion();
+    if (metadata?.validation?.documentEdit && !card) return unresolvedVersion();
+    if (original || card || artifactId && pinned.length) selected.push(source);
+  }
+  if (!selected.length) return null;
+  if (sources.length > MAX_SOURCES) return unresolvedVersion();
+
+  const recheck = async (initial = false) => {
+    if (!initial && !original) {
+      const latest = await deliveredVersions(options);
+      for (const source of selected) {
+        const { sourceFileId } = sourceLineage(source);
+        const current = latest.find(card => card.id === source.artifactId || (sourceFileId &&
+          (!pinned.length || followLatest) && !named && card.edit.sourceFileId === sourceFileId));
+        if (source.metadata?.validation?.documentEdit && (!current || current.deleted ||
+            current.id !== source.artifactId || current.proof.outputSha256 !== source.metadata.validation.outputSha256))
+          return unresolvedVersion();
+      }
+    }
+    await target?.recheck?.();
+    const chat = await prisma.chat.findFirst({
+      where: { id: options.chatId, userId, deletedAt: null }, select: { id: true, projectId: true },
+    });
+    if (!chat || (chat.projectId && !await prisma.project.findFirst({
+      where: { id: chat.projectId, userId, deletedAt: null }, select: { id: true },
+    }))) return unresolvedVersion();
+    for (const source of selected) {
+      const { artifactId, metadata } = source;
+      const { sourceFileId } = sourceLineage(source);
+      if (sourceFileId) {
+        const [upload] = await loadOwnedUploads(prisma, userId, [sourceFileId]);
+        if (!upload || (upload.row.projectId || null) !== (chat.projectId || null) ||
+            (source.kind === 'upload' && (upload.row.path !== source.row.path || upload.row.size !== source.row.size)))
+          return unresolvedVersion();
+      }
+      if (source.kind !== 'artifact') continue;
+      const meta = readOwnedArtifactMetadata(artifactId, userId, deps, chat.id);
+      if (!meta || meta.deletedAt || meta.filename !== source.name || meta.storedRelPath !== metadata.storedRelPath ||
+          meta.validation?.outputSha256 !== metadata.validation?.outputSha256 || meta.sizeBytes > MAX_FILE_BYTES)
+        return unresolvedVersion();
+      if (metadata.validation?.documentEdit && (meta.id !== artifactId || meta.chatId !== chat.id ||
+          meta.validation?.passed !== true || meta.validation.documentEdit?.sourceFileId !== sourceFileId ||
+          !Number.isSafeInteger(meta.sizeBytes) || meta.sizeBytes < 1)) return unresolvedVersion();
+    }
+  };
+  await recheck(true);
+  await loadSourceFiles(selected, deps);
+  return { ...target, sources, recheck };
 }
 
 // The file visible when a task was queued can have descendants by the
@@ -294,10 +431,22 @@ async function exactNamedEditedArtifact({ prisma, userId, chatId, instruction, d
     for (const ref of assistantFileRefs(message)) {
       const artifactId = artifactIdFromRef(ref);
       const metadata = artifactId && readOwnedArtifactMetadata(artifactId, userId, deps, chatId);
-      if (!metadata || !namesExactVisibleArtifact(instruction, metadata.filename)) continue;
-      const key = metadata.filename.normalize('NFC').toLowerCase();
-      // Messages are newest-first. Repeated filenames keep the latest bytes.
-      if (!named.has(key)) named.set(key, { kind: 'artifact', name: metadata.filename, artifactId, metadata });
+      if (!metadata) continue;
+      const source = { kind: 'artifact', name: metadata.filename, artifactId, metadata };
+      const visible = [metadata.filename, legacyCopyAlias(source)].find(name => namesExactVisibleArtifact(instruction, name));
+      if (!visible) continue;
+      const key = visible.normalize('NFC').toLowerCase();
+      const previous = named.get(key);
+      if (previous && previous.artifactId !== artifactId) {
+        const priorRoot = sourceLineage(previous).sourceFileId;
+        const currentRoot = sourceLineage(source).sourceFileId;
+        if (priorRoot !== currentRoot || (!currentRoot && previous.name !== source.name)) {
+          throw new DocumentEditError('DOCUMENT_EDIT_SOURCE_AMBIGUOUS',
+            'Hay documentos distintos con ese nombre. Adjunta la copia exacta que deseas editar.');
+        }
+      }
+      // Messages are newest-first. Repeated versions of one document keep the latest bytes.
+      if (!previous) named.set(key, source);
     }
   }
   return named.size === 1 ? named.values().next().value : null;
@@ -362,19 +511,23 @@ async function namedHistorySources({ messages, prisma, userId, chatId, instructi
  * follow-up scans the conversation newest-first and takes the latest document set,
  * whether it was delivered by the assistant or uploaded by the user.
  */
-async function resolveEditSources({ prisma, userId, chatId, fileIds = [], instruction = '', allowImageOnlyFollowup = false, includeRelatedSources = false, followLatest = false, deps }) {
+async function resolveEditSources({ prisma, userId, chatId, fileIds = [], instruction = '', allowImageOnlyFollowup = false, includeRelatedSources = false, followLatest = false, sourceVersion, deps }) {
   // An explicit, visible filename plus "recién editado" identifies a specific
   // delivered version. A newer output with a different name may share its
   // lineage, but must not silently replace the file the user named.
   const explicit = [...new Set((Array.isArray(fileIds) ? fileIds : []).map(uploadIdFromRef).filter(Boolean))];
-  const namedEdited = includeRelatedSources || isExplicitBatch(instruction) ? null
+  // Revising a prior request is different from continuing the latest edit.
+  // Validate the entire explicit selection and never fall back to history.
+  const attached = sourceVersion === 'attached';
+  if (attached && (followLatest || !explicit.length || explicit.length !== fileIds.length)) return [];
+  const namedEdited = attached || includeRelatedSources || isExplicitBatch(instruction) ? null
     : await exactNamedEditedArtifact({ prisma, userId, chatId, instruction, deps });
   let uploads = null;
   if (namedEdited) {
     uploads = await loadOwnedUploads(prisma, userId, explicit.filter((id) => !/^artifact:/i.test(id)));
     const sourceFileId = String(namedEdited.metadata?.validation?.documentEdit?.sourceFileId || '');
-    const sameName = (name) => String(name || '').normalize('NFC').toLowerCase()
-      === namedEdited.name.normalize('NFC').toLowerCase();
+    const sameName = (name) => [namedEdited.name, legacyCopyAlias(namedEdited)].some(candidate =>
+      candidate && String(name || '').normalize('NFC').toLowerCase() === candidate.normalize('NFC').toLowerCase());
     if (uploads.some((upload) => sameName(upload.name)
       && (!sourceFileId || String(upload.row.id) !== sourceFileId))) {
       throw new DocumentEditError('DOCUMENT_EDIT_SOURCE_AMBIGUOUS',
@@ -384,7 +537,7 @@ async function resolveEditSources({ prisma, userId, chatId, fileIds = [], instru
   }
   if (explicit.length) {
     uploads = await loadOwnedUploads(prisma, userId, explicit.filter((id) => !/^artifact:/i.test(id)));
-    const latest = await latestDerivedArtifacts({ prisma, userId, chatId, uploads, deps });
+    const latest = attached ? uploads : await latestDerivedArtifacts({ prisma, userId, chatId, uploads, deps });
     const byId = new Map(uploads.map((upload, index) => [upload.row.id, latest[index]]));
     const images = allowImageOnlyFollowup ? await loadOwnedImageRows(prisma, userId, explicit) : [];
     const imageIds = new Set(images.map((row) => row.id));
@@ -400,7 +553,7 @@ async function resolveEditSources({ prisma, userId, chatId, fileIds = [], instru
       } else if (byId.has(id)) selected.push(byId.get(id));
       else if (!imageIds.has(id)) return [];
     }
-    if (selected.length || !allowImageOnlyFollowup) return selected;
+    if (attached || selected.length || !allowImageOnlyFollowup) return selected;
     // A newly attached replacement image is an asset, not a new Word base.
     // Only an entirely owned image-only attachment set may use chat history.
     if (new Set(images.map((row) => row.id)).size !== new Set(explicit).size) return [];
@@ -521,7 +674,7 @@ async function readArtifactBuffer(source, deps) {
   throw new DocumentEditError('FILE_UNAVAILABLE', MESSAGES.FILE_UNAVAILABLE);
 }
 
-async function loadSourceFiles(sources, deps) {
+async function loadSourceFiles(sources, deps = resolveDeps({})) {
   const files = [];
   let total = 0;
   for (const source of sources) {
@@ -789,8 +942,37 @@ function sourceSelectionText(instruction) {
   }).normalize('NFC').toLowerCase();
 }
 
+// Mirrors copyDisplayName on the card. Only expose aliases for already
+// owned edits. The stored name and artifact identity never change.
+function legacyCopyAlias(source) {
+  if (source.kind !== 'artifact' || !source.metadata?.validation?.documentEdit) return;
+  const match = /^([A-Za-z0-9_.-]+?)_-?_editado(?:_v(\d+))?_\.(docx|pptx|xlsx|pdf|rtf|txt|csv)$/i.exec(source.name);
+  if (match) return match[1] + '-editado' + (match[2] ? '_v' + match[2] : '') + '.' + match[3];
+}
+
 function sourceNames(source) {
-  return [...new Set([source.name, source.originalName, source.metadata?.validation?.documentEdit?.sourceFilename].filter(Boolean))];
+  return [...new Set([source.name, source.originalName, legacyCopyAlias(source),
+    source.metadata?.validation?.documentEdit?.sourceFilename].filter(Boolean))];
+}
+
+// Keep the visible download name usable as a future exact selector. The
+// storage layer still validates the entire name and the output extension.
+function revisionFilename(name, copyNumber) {
+  const filename = path.basename(String(name || ''));
+  const ext = path.extname(filename);
+  if (!ext) return filename;
+  const stem = filename.slice(0, -ext.length);
+  const auto = /^(.+?) \(editado(?: v(\d+))?\)$/i.exec(stem);
+  const pinned = Number.isSafeInteger(copyNumber) && copyNumber >= 2;
+  if (!auto && !pinned) return filename;
+  // Only the Word editor owns the compact automatic suffix. Other editors
+  // pass their existing "(editado vN)" name to storage. Preserve that suffix
+  // even when the base must be shortened, and keep explicit copies distinct.
+  const suffix = pinned ? '-copia-' + copyNumber
+    : /^\.docx?$/i.test(ext) ? '-editado' + (auto[2] ? '_v' + auto[2] : '')
+      : stem.slice(auto[1].length);
+  const base = (auto ? auto[1] : stem).slice(0, Math.max(1, 120 - ext.length - suffix.length));
+  return base + suffix + ext;
 }
 
 function sourceLineage(source) {
@@ -893,6 +1075,8 @@ async function runResolvedDocumentEdit({
   signal,
   precisionOnly = false,
   followLatest = false,
+  sourceVersion,
+  copyNumber,
   onEvent = () => {},
   deps: injected = {},
 } = {}, resolved = null) {
@@ -902,19 +1086,47 @@ async function runResolvedDocumentEdit({
     // Keep the latest message's whole owned candidate set as metadata. Trimming
     // it before parsing would turn an ambiguous precise follow-up into an edit
     // of the first attachment. Only the selected source is read below.
-    const imageEdit = deps.parseDocxImageRequest(instruction);
-    let sources = resolved?.sources || await resolveEditSources({ prisma, userId, chatId, fileIds, instruction, followLatest,
+    const wordComment = require('../document-editing/docx-comment-intent').parseWordComment(instruction);
+    if (wordComment?.error) return { ok: false, code: 'DOCX_COMMENT_INSTRUCTION', message: wordComment.error };
+    const imageEdit = !wordComment && deps.parseDocxImageRequest(instruction);
+    let sources = resolved?.sources || await resolveEditSources({ prisma, userId, chatId, fileIds, instruction, followLatest, sourceVersion,
       includeRelatedSources: isExplicitBatch(instruction), allowImageOnlyFollowup: Boolean(imageEdit), deps });
     if (!sources.length) {
       if (precisionOnly && !deps.parseDocxPrecisionRequest(instruction)) return null;
       return { ok: false, code: 'NO_DOCUMENT', message: MESSAGES.NO_DOCUMENT };
     }
-    // Parse literal Word edits before the generic/model editors. Use THESE
+    // Parse deterministic edits before the generic/model editors. Use THESE
     // resolved sources, not a second history lookup: a follow-up must patch
     // the latest delivered version, never silently return to its upload.
-    const wordSources = sources.some((source) => /\.docx?$/i.test(source.name));
-    const contextual = wordSources && sources.length === 1 && /\.docx$/i.test(sources[0].name)
-      && require('../docx-engine/context-request').parseContextRequest(instruction);
+    const fill = !wordComment && require('./formula-fill').parseFormulaFill(instruction);
+    const slideText = !wordComment && require('../document-editing/slide-text-intent').parseSlideText(instruction);
+    const assignments = resolved?.cellAssignments;
+    const nativeType = wordComment ? 'docx' : fill || assignments ? 'xlsx' : slideText ? 'pptx' : null;
+    if (nativeType && (sources.length !== 1 || fileIds.length > 1 || !sources[0].name.toLowerCase().endsWith('.' + nativeType))) {
+      return { ok: false, code: 'DOCUMENT_EDIT_SOURCE_AMBIGUOUS',
+        message: wordComment ? 'Selecciona un único archivo .docx para el comentario. No modifiqué ningún documento.'
+          : fill ? 'Selecciona un único archivo .xlsx para rellenar las fórmulas. No modifiqué ningún documento.'
+          : assignments ? 'Selecciona un único archivo .xlsx para cambiar las celdas. No modifiqué ningún documento.'
+            : 'Selecciona un único archivo .pptx para cambiar el texto. No modifiqué ningún documento.' };
+    }
+    const wordSources = !wordComment && sources.some((source) => /\.docx?$/i.test(source.name));
+    const contextTasks = wordSources && require('../docx-engine/context-request').parseContextRequest(instruction);
+    if (wordSources && !contextTasks && require('../docx-engine/section-request').prepareContextRequest(instruction)?.invalidSelector) {
+      return { ok: false, code: 'NEEDS_INPUT',
+        message: 'Indica una sola aparición por cambio en la sección, por ejemplo «la segunda ocurrencia» o «la última aparición». No modifiqué el documento.' };
+    }
+    if (contextTasks?.[0]?.kind === 'sectionReplace') {
+      // A filename inside the heading, needle or value is not an instruction
+      // to select that file. Match only the complete parser's explicit name.
+      const requested = contextTasks[0].sourceFilename?.normalize('NFC').toLowerCase();
+      if (requested) sources = sources.filter(source =>
+        sourceNames(source).some(name => name.normalize('NFC').toLowerCase() === requested));
+      if (sources.length !== 1 || (requested && !/\.docx$/i.test(sources[0].name))) return precisionFailure({
+        code: 'DOCX_EDIT_SOURCE_AMBIGUOUS',
+        message: 'Para cambiar una sección, indica el nombre exacto de un solo archivo .docx o adjúntalo por separado. No modifiqué ninguno.',
+      });
+    }
+    const contextual = sources.length === 1 && /\.docx$/i.test(sources[0].name) && contextTasks;
     let precision = wordSources ? deps.parseDocxPrecisionRequest(precisionInstruction(instruction)) : null;
     // The exact parser deliberately supports one operation. Compound edits
     // belong to the selected-model engine as a whole, never to its first pair.
@@ -981,7 +1193,9 @@ async function runResolvedDocumentEdit({
       message: `La cantidad de documentos indicada no coincide con los ${batchSize} disponibles. Indica los nombres o adjunta exactamente los archivos que deseas editar; no modifiqué ninguno.`,
     };
     if (sources.length > MAX_SOURCES) return { ok: false, code: 'TOO_MANY_DOCUMENTS', message: MESSAGES.TOO_MANY_DOCUMENTS };
-    const { outputNames } = documentOutputIntent(instruction);
+    const highlight = sources.length === 1 && /\.pdf$/i.test(sources[0].name) &&
+      require('../../modules/doc-sandbox/shared/pdf-highlight-intent').parseHighlightRequest(instruction);
+    const { outputNames } = highlight || nativeType ? { outputNames: [] } : documentOutputIntent(instruction);
     if (outputNames.length && (batchSize !== 1 || outputNames.length !== 1)) return {
       ok: false, code: 'E_PARAMS',
       message: 'Para asignar nombres a varias copias, pide cada edición por separado. No modifiqué ningún documento.',
@@ -994,8 +1208,11 @@ async function runResolvedDocumentEdit({
       message: 'Esta edición conserva el formato original. Pide la conversión a otro formato en una petición separada; no modifiqué el documento.',
     };
     const operation = require('./operation-history').operationHistory(emit, signal);
-    const files = resolved?.files || await operation('open', 'Abriendo el documento', 'document', () => loadSourceFiles(sources, deps));
-    if (sources.length > 1) return runDocumentEditBatch({ prisma, userId, chatId, fileIds, instruction, llm, signal, precisionOnly, onEvent }, sources, files, deps);
+    const files = resolved?.files || await operation('open', 'Abriendo el documento', 'document', async () => {
+      await resolved?.recheck?.();
+      return loadSourceFiles(sources, deps);
+    });
+    if (sources.length > 1) return runDocumentEditBatch({ prisma, userId, chatId, fileIds, instruction, llm, signal, precisionOnly, sourceVersion, copyNumber, onEvent }, sources, files, deps);
     const originalSaveArtifact = deps.saveArtifact;
     deps.saveArtifact = (input) => {
       const validation = { ...input.validation, documentEdit: sourceLineage(sources[0]),
@@ -1006,13 +1223,41 @@ async function runResolvedDocumentEdit({
         throw new DocumentEditError('NO_VALID_OUTPUT',
           'El archivo editado no conserva el formato solicitado. No entregué una copia incompatible; el original se conserva.');
       }
-      const filename = requestedOutputName || input.filename;
+      const filename = requestedOutputName || revisionFilename(input.filename, sourceVersion === 'attached' ? copyNumber : null);
       return { ...originalSaveArtifact({ ...input, filename, validation }), validation };
     };
     const batchContext = resolved?.batchNames
       ? `Este paso edita únicamente ${JSON.stringify(sources[0].name)} del conjunto ${JSON.stringify(resolved.batchNames)}. Los demás archivos se procesan en pasos separados y se entregan juntos; no afirmes que faltan ni pidas volver a adjuntarlos. Aplica solo los cambios autorizados para este archivo. Si un cambio concreto exige datos de otro documento que no están en este paso, identifica esa dependencia específica sin inventar contenido.`
       : '';
 
+    if (nativeType) {
+      const notes = slideText?.kind === 'notes';
+      let result;
+      if (wordComment) result = await require('../document-editing/docx-comment').addWordComment(files[0].buffer, wordComment, operation);
+      else if (assignments) result = await require('./cell-assignments').assignCells(files[0], assignments, operation);
+      else if (fill) result = await require('./formula-fill').fillFormula(files[0].buffer, fill, signal, operation);
+      else if (notes) result = await require('../document-editing/slide-notes').editSlideNotes(files[0].buffer, slideText, signal, operation);
+      else result = await require('../document-editing/slide-text').replaceSlideText(files[0].buffer, slideText, operation);
+      if (!result.ok) return result;
+      signal?.throwIfAborted();
+      await resolved?.recheck?.();
+      signal?.throwIfAborted();
+      const saved = deps.saveArtifact({
+        filename: require('../docx-engine').editedFilename(files[0].name),
+        base64: result.buffer.toString('base64'), mime: MIME_BY_EXT[nativeType],
+        ownerUserId: userId, chatId, category: 'agent_artifact', validation: result.validation,
+      });
+      return { ok: true, artifacts: [savedArtifact(saved, saved.validation)],
+        summary: result.summary || (fill
+          ? 'Rellené ' + fill.range + ' en una copia de Excel. Las fórmulas se recalcularán al abrirla en Excel o Calc. Conservé el original.'
+          : notes
+            ? 'Actualicé las notas del presentador en la diapositiva indicada. Conservé el contenido visible y el original.'
+            : 'Cambié una aparición en la diapositiva indicada. Conservé los estilos, las notas y el archivo original.') };
+    }
+    if (highlight) {
+      return await editPdfHighlight({ file: files[0], userId, chatId, request: highlight, signal, operation,
+        saveArtifact: deps.saveArtifact, recheck: resolved?.recheck });
+    }
     if (precision) {
       try {
         signal?.throwIfAborted();
@@ -1074,7 +1319,10 @@ async function runResolvedDocumentEdit({
       && deps.wordNeedsOfficeEngine(instruction, deps.env);
     if (wordFile && deps.docxEngine.docxEngineEnabled(deps.env) && !wordOnOfficeEngine) {
       const client = directCover || contextual ? null : buildEditorClient({ ...llm, deps: { ...deps, onFailover: (info) => deps.log('failover', info) } });
-      const extraContext = directCover || contextual ? '' : [await loadRecentUserText({ prisma, userId, chatId, instruction }), batchContext].filter(Boolean).join('\n');
+      const extraContext = directCover || contextual ? '' : [
+        sourceVersion === 'attached' ? '' : await loadRecentUserText({ prisma, userId, chatId, instruction }),
+        batchContext,
+      ].filter(Boolean).join('\n');
       let edited;
       try {
         let visualVerify = null;
@@ -1136,6 +1384,7 @@ async function runResolvedDocumentEdit({
         validation,
       });
       const artifact = savedArtifact(saved, saved.validation);
+      if (/\.docx$/i.test(wordFile.name)) require('../docx-engine/page-summary').recordRenderedCopy(artifact, edited.verification);
       return { ok: true, artifacts: [artifact], summary: edited.summary };
     }
 
@@ -1154,9 +1403,12 @@ async function runResolvedDocumentEdit({
     // presentation" in 1 s. Content the user expects the assistant to write
     // goes to the picked model with the resolved (latest) files.
     const followUpOnDelivered = sources.some((source) => source.kind === 'artifact');
-    if (!wordFile && !outputNames.length && !deps.isReformateoRequest(instruction) && !followUpOnDelivered && !isContentGeneratingOfficeRequest(instruction)) {
+    // The legacy selector consults the last generated artifact again. A
+    // pinned revision must use the bytes resolved above, also for PPT/XLSX.
+    if (sourceVersion !== 'attached' && !wordFile && !outputNames.length && !deps.isReformateoRequest(instruction) && !followUpOnDelivered && !isContentGeneratingOfficeRequest(instruction)) {
       try {
         const deterministic = await deps.tryDeterministicEdit({
+          deferVersion: true,
           prisma, userId, chatId, fileIds: sources.map((source) => source.row.id), prompt: instruction, displayPrompt: instruction, signal,
         });
         const candidates = Array.isArray(deterministic?.results) && deterministic.results.length
@@ -1187,6 +1439,9 @@ async function runResolvedDocumentEdit({
         }
         try { deps.log('deterministic_edit_decline', { clarification: Boolean(deterministic?.clarification) }); } catch { /* noop */ }
       } catch (err) {
+        if (['XLSX_CELL_PRECISION_REQUIRED', 'XLSX_RECALC_UNSAFE', 'XLSX_DRAWING_UNSAFE', 'PPTX_SLIDE_RELATION_UNSAFE'].includes(err?.code)) {
+          return { ok: false, code: 'NEEDS_INPUT', message: err.message };
+        }
         if (/^DOCX_EDIT_/.test(String(err?.code || ''))) return precisionFailure(err);
         try { deps.log('deterministic_edit_error', { code: 'EDITOR_FAILED' }); } catch { /* noop */ }
       }
@@ -1263,22 +1518,133 @@ async function runResolvedDocumentEdit({
 
 /** The route must not require a paid connection for an edit the same
  * resolver will handle locally. Never infer this from a file name alone. */
-function localWordInstruction(instruction) {
+function localWordInstruction(instruction, { includeRejections = false } = {}) {
   if (require('../docx-engine/context-request').parseContextRequest(instruction)) return true;
+  if (includeRejections && require('../docx-engine/section-request').prepareContextRequest(instruction)?.invalidSelector) return true;
   if (isMultiOperationRequest(instruction)) return false;
   const parsed = require('../document-editing/docx-precision-intent').parseDocxPrecisionRequest(precisionInstruction(instruction));
-  return Boolean(parsed?.edit && !parsed.error);
+  // A rejected literal position has an unambiguous local answer. Don't ask
+  // a provider to guess a different target or require one to say so.
+  return Boolean((parsed?.edit && !parsed.error) || (includeRejections && parsed?.error?.code === 'DOCX_EDIT_OCCURRENCE_REQUIRED'));
+}
+
+/** Resolve once before model selection. A quoted phrase or comment may itself
+ * look like a filename or instruction. It cannot change the active source.
+ * These are internal records from the owner-scoped resolver, never req.body. */
+async function resolvePdfHighlightTarget(options) {
+  const { parseHighlightRequest } = require('../../modules/doc-sandbox/shared/pdf-highlight-intent');
+  if (!parseHighlightRequest(options.instruction)) return null;
+  return resolveLocalTarget(options, 'pdf');
+}
+
+async function resolveFormulaFillTarget(options) {
+  if (!require('./formula-fill').parseFormulaFill(options.instruction)) return null;
+  return resolveLocalTarget(options, 'xlsx');
+}
+
+async function resolveCellAssignmentTarget(options, cellAssignments) {
+  if (!cellAssignments || options.fileIds?.length > 1) return null;
+  const target = await resolveLocalTarget(options, 'xlsx', { optional: true });
+  return target && { ...target, cellAssignments };
+}
+
+async function resolveWordCommentTarget(options) {
+  const target = await resolveLocalTarget(options, 'docx');
+  if (options.fileIds?.length) return target;
+  // The generic history resolver also understands legacy files. In a chain
+  // of editor copies, a vanished latest card must never select an older one.
+  const { currentWordCopy } = require('./word-review-source');
+  const pin = await currentWordCopy(options.prisma, options);
+  if (pin && pin.artifactId !== target.sources[0].artifactId) return unresolvedVersion();
+  return { ...target, recheck: async () => {
+    await target.recheck();
+    const active = await currentWordCopy(options.prisma, options, pin);
+    if (active?.artifactId !== pin?.artifactId) return unresolvedVersion();
+  } };
+}
+
+async function resolveSlideTextTarget(options) {
+  if (!require('../document-editing/slide-text-intent').parseSlideText(options.instruction)) return null;
+  return resolveLocalTarget(options, 'pptx');
+}
+
+async function resolveLocalTarget({ prisma, userId, chatId, fileIds, sourceVersion, followLatest }, kind, { optional = false } = {}) {
+  const deps = { artifactDir: require('../agents/task-tools').ARTIFACT_DIR,
+    extractFileIds: require('../message-attachments').extractFileIdsFromMessageFiles };
+  const sources = await resolveEditSources({ prisma, userId, chatId, fileIds, instruction: '', sourceVersion, followLatest, deps });
+  if (kind === 'xlsx' || kind === 'pptx' || kind === 'docx') {
+    // A 'celda' may refer to Word or a multi-file edit. Keep that route.
+    if (optional && sources.length && (sources.length !== 1 || !/\.xlsx$/i.test(sources[0].name))) return null;
+    if (fileIds?.length > 1 || sources.length !== 1 || !sources[0].name.toLowerCase().endsWith('.' + kind))
+      throw new DocumentEditError('DOCUMENT_VERSION_UNCERTAIN', 'Selecciona un único archivo .' + kind + '.');
+  } else {
+    if (!sources.length || (sources.length > 1 && sources.some(source => /\.pdf$/i.test(source.name)))) {
+      throw new DocumentEditError('DOCUMENT_VERSION_UNCERTAIN', 'Selecciona un único archivo antes de resaltar.');
+    }
+    if (sources.length !== 1 || !/\.pdf$/i.test(sources[0].name)) return null;
+  }
+  const source = sources[0];
+  // The reservation can wait on a competing turn. Revalidate this exact
+  // reference (including soft deletion), never choose a newer file here.
+  const recheck = async () => {
+    const unavailable = () => new DocumentEditError('FILE_UNAVAILABLE', MESSAGES.FILE_UNAVAILABLE);
+    const chat = await prisma.chat.findFirst({ where: { id: chatId, userId, deletedAt: null }, select: { id: true } });
+    if (!chat) throw unavailable();
+    if (source.kind === 'artifact') {
+      const current = readOwnedArtifactMetadata(source.artifactId, userId, deps, chatId);
+      if (!current || current.filename !== source.name || current.storedRelPath !== source.metadata.storedRelPath ||
+          current.validation?.outputSha256 !== source.metadata.validation?.outputSha256) throw unavailable();
+    } else {
+      const [current] = await loadOwnedUploads(prisma, userId, [source.row.id]);
+      if (!current || current.name !== source.name || current.row.path !== source.row.path ||
+          current.row.size !== source.row.size) throw unavailable();
+    }
+  };
+  return { sources, recheck };
 }
 
 async function hasOwnedWordTarget(options) {
   const deps = { artifactDir: require('../agents/task-tools').ARTIFACT_DIR,
     extractFileIds: require('../message-attachments').extractFileIdsFromMessageFiles };
+  const count = options.fileIds?.length || 0;
+  if (count > 1 && !require('../docx-engine/section-request').isSectionReplacement(options.instruction)) return false;
   const sources = await resolveEditSources({ ...options, deps });
-  return sources.length === 1 && /\.docx$/i.test(sources[0].name);
+  // A partial selection must not silently turn into an edit of the only
+  // surviving file. Multiple owned DOCX files can be disambiguated locally
+  // by the section editor, which will not read a file until the name matches.
+  if (count > 1 && sources.length !== count)
+    throw new DocumentEditError('FILE_UNAVAILABLE', MESSAGES.FILE_UNAVAILABLE);
+  return sources.length === (count || 1) && sources.every(source => /\.docx$/i.test(source.name));
+}
+
+async function editPdfHighlight({ file, userId, chatId, request, signal, operation, saveArtifact, recheck }) {
+  const { highlightFlow, verifyHighlight } = require('../document-editing/pdf-highlights');
+  const decline = message => ({ ok: false, code: 'PDF_HIGHLIGHT_UNRESOLVED', message });
+  if (request.kind !== 'pdf_highlight') {
+    return decline('Indica el texto exacto entre comillas y, si se repite, la página y la aparición que quieres resaltar.');
+  }
+  const candidate = await operation('pdf_highlight', 'Resaltando la frase en una copia', 'edit',
+    () => highlightFlow(file.buffer, request), result => !result.clarification);
+  if (candidate.clarification) return decline(candidate.message);
+  const report = await operation('pdf_verify', 'Verificando texto, página y resaltado', 'check',
+    () => verifyHighlight(file.buffer, candidate.buffer, request), result => result.ok);
+  if (!report.ok || report.count !== candidate.operation.count) {
+    return decline('No pude verificar el resaltado sobre esta versión. Conservé el PDF original.');
+  }
+  signal?.throwIfAborted();
+  await recheck?.();
+  signal?.throwIfAborted();
+  const saved = saveArtifact({
+    filename: file.name, base64: candidate.buffer.toString('base64'), mime: 'application/pdf',
+    ownerUserId: userId, chatId, category: 'agent_artifact',
+    validation: { passed: true, highlights: report.count, pages: candidate.operation.pages },
+  });
+  return { ok: true, artifacts: [savedArtifact(saved, saved.validation)],
+    summary: 'En una copia del PDF ' + candidate.summary + '. Conservé el original.' };
 }
 
 function runChatDocumentEdit(options) {
-  return runResolvedDocumentEdit(options);
+  return runResolvedDocumentEdit(options, options?.versionTarget || options?.commentTarget || options?.cellTarget || options?.formulaTarget || options?.slideTarget || options?.pdfTarget || null);
 }
 
 /** Chat message `files` entries for the delivered documents (render as document cards). */
@@ -1342,13 +1708,21 @@ module.exports = {
   isExplicitBatchRequest: isExplicitBatch,
   isContentGeneratingOfficeRequest,
   assistantFileRefs,
+  loadSourceFiles,
   runChatDocumentEdit,
   hasOwnedWordTarget,
+  originalEditSelection,
+  prepareEditVersion,
+  resolvePdfHighlightTarget,
+  resolveFormulaFillTarget,
+  resolveCellAssignmentTarget,
+  resolveSlideTextTarget,
+  resolveWordCommentTarget,
   localWordInstruction,
   resolveEditSources,
   loadRecentUserText,
   toAssistantFiles,
   cleanSummary,
   MESSAGES,
-  INTERNAL: { buildEditorClient, stageFor, relayStage, artifactIdFromRef, withTransientRetry, withDeepSeekToolTranscript },
+  INTERNAL: { revisionFilename, buildEditorClient, stageFor, relayStage, artifactIdFromRef, withTransientRetry, withDeepSeekToolTranscript },
 };

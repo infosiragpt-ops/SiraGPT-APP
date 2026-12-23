@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
+import { shouldUseChunkedUpload } from "../lib/composer/chunked-upload"
 
 import {
   buildComposerUploadChunks,
@@ -60,9 +61,12 @@ describe("buildComposerUploadChunks", () => {
 
   it("uploads 50 medium recordings below the edge limit without losing order", () => {
     const files = Array.from({ length: 50 }, (_, index) => ({ name: `${index}.mp3`, size: 30 * 1024 * 1024 }))
-    const chunks = buildComposerUploadChunks(files, files.map((f) => f.name))
-    assert.equal(chunks.length, 25)
-    assert.ok(chunks.every((c) => c.files.reduce((n, f) => n + f.size, 0) < 100 * 1024 * 1024))
+    const chunks = buildComposerUploadChunks(files, files.map((f) => f.name), {
+      ...COMPOSER_UPLOAD_BATCH_LIMITS, isolate: shouldUseChunkedUpload,
+    })
+    assert.equal(chunks.length, 50)
+    assert.ok(chunks.every((c) => c.isolated && c.files.length === 1))
+    assert.deepEqual(chunks.flatMap(c => c.temps), files.map(f => f.name))
     assert.deepEqual(chunks.flatMap((c) => c.files), files)
   })
 
@@ -80,7 +84,7 @@ describe("buildComposerUploadChunks", () => {
   it("publishes the backend-compatible request limits once", () => {
     assert.deepEqual(COMPOSER_UPLOAD_BATCH_LIMITS, {
       maxFiles: 50,
-      maxBytes: 64 * 1024 * 1024,
+      maxBytes: 8 * 1024 * 1024,
     })
   })
 })

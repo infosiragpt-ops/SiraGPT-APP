@@ -362,8 +362,23 @@ function htmlToPlainText(fragmentHtml: string, fallback = "") {
     .trim()
 }
 
+// Task and research cards are controls, not part of a reply. A card can
+// precede or follow the prose, or still be streaming without a closing fence.
+// Use the same boundary for clipboard, speech, memory and document exports.
 export function stripNonCopyableArtifactBlocks(value: string) {
-  return String(value || "")
+  const body = String(value || "")
+  const lines: string[] = []
+  let fence = ""
+  for (const line of body.replace(/\r\n?/g, "\n").split("\n")) {
+    if (fence) {
+      if (line.trim() === fence) fence = ""
+      continue
+    }
+    const open = line.match(/^\s*([\x60]{3,}|~{3,})\s*(?:agent-task-state|scientific-papers)\b/i)
+    if (open) fence = open[1]
+    else lines.push(line)
+  }
+  return lines.join("\n")
     .replace(/<artifact\b[^>]*>[\s\S]*?<\/artifact>/gi, "")
     .replace(/```html\s*\n[\s\S]*?<!DOCTYPE html>[\s\S]*?\n```/gi, "")
     .trim()

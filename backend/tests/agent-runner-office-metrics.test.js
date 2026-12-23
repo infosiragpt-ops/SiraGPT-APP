@@ -136,6 +136,7 @@ test('verify_visual hands checks-vs-vision and pagination facts to onVerify', as
 test('verify_visual exposes a vision veto before the 400-character stage preview is cut', async () => {
   const report = {
     ok: true,
+    cells: { ok: true, checked: 1 },
     summary: 'Verificación: datos.xlsx (documento nuevo)\n• Checks: ✓ 20 filas y 20 preguntas\n• Resultado: OK\n'
       + `• Imagen antes/después: ${'previews/verify-datos/contact.png, '.repeat(30)}`,
     composites: ['previews/verify-datos/contact.png'],

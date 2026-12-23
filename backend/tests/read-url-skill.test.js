@@ -285,3 +285,150 @@ test('read_url applies the maxChars cap', async () => {
     await closeServer(server);
   }
 });
+
+function reply(statusCode, payload = '', location) {
+  const body = require('node:stream').Readable.from([Buffer.from(payload)]);
+  body.dump = async () => body.resume();
+  return { statusCode, body, headers: { 'content-type': 'text/html', location } };
+}
+
+function transport(handler) {
+  const pins = [];
+  const requests = [];
+  const lookups = [];
+  return {
+    pins, requests, lookups,
+    async lookup(host) {
+      lookups.push(host);
+      return [{ address: '93.184.216.34', family: 4 }];
+    },
+    dispatcher(host, records) {
+      const pin = { host, records, destroyed: false, async destroy() { this.destroyed = true; } };
+      pins.push(pin);
+      return pin;
+    },
+    async request(address, options) {
+      const { pathname } = new URL(address);
+      requests.push(pathname);
+      assert.equal(options.maxRedirections, 0);
+      assert.equal(options.dispatcher, pins.at(-1));
+      assert.ok(options.signal instanceof AbortSignal);
+      return handler(pathname);
+    },
+  };
+}
+
+test('read_url checks robots through the same pin and rechecks the path on each redirect', async () => {
+  const adapter = transport(path => {
+    if (path === '/robots.txt') return reply(302, '', '/rules');
+    if (path === '/rules') return reply(200, 'User-agent: *\nDisallow: /deny');
+    return reply(301, '', '/deny');
+  });
+  const result = await skill._internal.readPage({ url: 'https://policy.example/start' }, undefined, adapter);
+  assert.equal(result.error, 'robots_disallowed');
+  assert.deepEqual(adapter.requests, ['/robots.txt', '/rules', '/start']);
+  assert.deepEqual(adapter.lookups, ['policy.example', 'policy.example']);
+  assert.equal(adapter.pins.length, 2);
+  assert.ok(adapter.pins.every(pin => pin.destroyed));
+});
+
+test('read_url retries unavailable robots without caching failures or moving off origin', async () => {
+  const adapter = transport(() => [
+    reply(429), reply(302, '', 'https://other.example/rules'), reply(200, 'User-agent: *\nDisallow: /'),
+  ][adapter.requests.length - 1]);
+  for (const error of ['robots_unavailable', 'robots_unavailable', 'robots_disallowed']) {
+    const result = await skill._internal.readPage({ url: 'https://retry.example/test' }, undefined, adapter);
+    assert.equal(result.error, error);
+  }
+  assert.deepEqual(adapter.requests, ['/robots.txt', '/robots.txt', '/robots.txt']);
+  assert.ok(adapter.pins.every(pin => pin.destroyed));
+});
+
+test('read_url validates the complete address set before connecting after a redirect', async () => {
+  const adapter = transport(path => path === '/robots.txt' ? reply(404) : reply(302, '', '/next'));
+  let lookups = 0;
+  adapter.lookup = async () => [
+    { address: '93.184.216.34', family: 4 },
+    ...(lookups++ ? [{ address: '127.0.0.1', family: 4 }] : []),
+  ];
+  const out = await skill._internal.readPage({ url: 'https://moving.example/start' }, undefined, adapter);
+  assert.equal(out.error, 'host_blocked');
+  assert.equal(lookups, 2);
+  assert.deepEqual(adapter.requests, ['/robots.txt', '/start']);
+  assert.equal(adapter.pins.length, 1);
+  assert.ok(adapter.pins[0].destroyed);
+});
+
+test('read_url does not send or echo private links, even on a same-site move', async () => {
+  for (const url of [
+    'https://private.example/?token=dummy', 'https://private.example:8443/test',
+    'http://dummy@private.example/', 'http://127.0.0.2/', 'http://intranet/', 'http://company.lan/',
+  ]) {
+    const adapter = transport(() => reply(404));
+    assert.deepEqual(await skill._internal.readPage({ url }, undefined, adapter), { error: 'host_blocked' });
+    assert.deepEqual(adapter.lookups, []);
+    assert.deepEqual(adapter.requests, []);
+  }
+  for (const [kind, url, error] of [
+    ['same', '/page?code=dummy', 'host_blocked'],
+    ['other', 'https://elsewhere.example/page?code=dummy', 'cross_domain_redirect_blocked'],
+    ['downgrade', 'http://downgrade.example/dummy', 'unsafe_redirect_scheme'],
+  ]) {
+    const adapter = transport(path => path === '/robots.txt' ? reply(404) : reply(302, '', url));
+    const out = await skill._internal.readPage({ url: 'https://' + kind + '.example/start' }, undefined, adapter);
+    assert.equal(out.error, error);
+    assert.doesNotMatch(JSON.stringify(out), /dummy/);
+    assert.deepEqual(adapter.requests, ['/robots.txt', '/start']);
+  }
+});
+
+test('read_url never connects when cancelled before or during DNS', { timeout: 1500 }, async () => {
+  const adapter = transport(() => reply(404));
+  const args = { url: 'https://cancel.example/page' };
+  const stopped = new AbortController();
+  stopped.abort();
+  assert.equal((await skill._internal.readPage(args, stopped.signal, adapter)).error, 'aborted');
+  assert.deepEqual(adapter.lookups, []);
+  const during = new AbortController();
+  const pending = Promise.withResolvers();
+  adapter.lookup = async () => {
+    queueMicrotask(() => during.abort());
+    return pending.promise;
+  };
+  assert.equal((await skill._internal.readPage(args, during.signal, adapter)).error, 'aborted');
+  pending.resolve([{ address: '93.184.216.34', family: 4 }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(adapter.pins, []);
+  assert.deepEqual(adapter.requests, []);
+});
+
+const tools = require('../src/services/agents/agent-tools');
+for (const phase of ['robots', 'headers', 'body']) {
+  test('agent cancels a live loopback read during ' + phase, { timeout: 3500 }, async () => {
+    const controller = new AbortController();
+    const closed = Promise.withResolvers();
+    const requests = [];
+    const { server, baseUrl } = await listen((req, res) => {
+      requests.push(req.url);
+      if (phase !== 'robots' && req.url === '/robots.txt') {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      req.once('close', () => closed.resolve());
+      if (phase !== 'headers') res.write('Partial content, still streaming');
+      setTimeout(() => controller.abort(), 20);
+    });
+    try {
+      const tool = phase === 'body' ? tools.web_extract : tools.read_url;
+      const context = phase === 'headers' ? { callSignal: controller.signal } : { signal: controller.signal };
+      const result = await tool.handler({ url: baseUrl + '/article' }, context);
+      assert.equal(result.error, 'aborted');
+      await closed.promise;
+      assert.deepEqual(requests, phase === 'robots' ? ['/robots.txt'] : ['/robots.txt', '/article']);
+    } finally {
+      server.closeAllConnections();
+      await closeServer(server);
+    }
+  });
+}

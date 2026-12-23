@@ -15,6 +15,7 @@
  *   - iban           2-letter country + 2-digit check + 11–30 alnum
  *   - ssn            US format ###-##-#### (with bad-prefix filter)
  *   - zip_us         5-digit or 5+4 ZIP+4
+ *   - dni_pe / passport / nino / aadhaar   labelled identifiers
  *   - ipv4           dotted-quad 0–255
  *   - ipv6           hex groups (incl. ::, ::ffff: forms)
  *
@@ -42,6 +43,7 @@ const ALL_TYPES = Object.freeze([
   'iban',
   'ssn',
   'zip_us',
+  'dni_pe', 'passport', 'nino', 'aadhaar',
   'ipv4',
   'ipv6',
 ]);
@@ -53,6 +55,7 @@ const MASK_TOKENS = Object.freeze({
   iban: '<IBAN>',
   ssn: '<SSN>',
   zip_us: '<ZIP>',
+  dni_pe: '<DNI_PE>', passport: '<PASSPORT>', nino: '<NINO>', aadhaar: '<AADHAAR>',
   ipv4: '<IP>',
   ipv6: '<IPV6>',
 });
@@ -180,6 +183,28 @@ function collect(text, rx, type, validate) {
   return out;
 }
 
+// Only a nearby, explicit label makes these values identifiable. An
+// arbitrary eight-digit number may be a date, release or document ID.
+// Patterns are bounded and keep the label outside the returned span.
+const NATIONAL_IDS = {
+  dni_pe: /\bdni\b(?:[ \t]+(?:peruano|pe)\b)?[ \t]*(?:n(?:[.°º]|[uú]mero|ro\.?)[ \t]*)?[:.#=-]?[ \t]*(\d{8})(?![\p{L}\p{N}_])/giu,
+  passport: /\b(?:pasaporte|passport)\b[ \t]*(?:(?:n[.°º]|n(?:[uú]mero|ro|o|umber)\b\.?)[ \t]*)?[:.#=-]?[ \t]*([a-z\d]{6,12})(?![\p{L}\p{N}_])/giu,
+  nino: /\b(?:national[ \t]+insurance(?:[ \t]+number)?|nino|ni|id)\b[ \t]*[:#=-]?[ \t]*((?!BG|GB|KN|NK|NT|TN|ZZ)[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z](?:[ -]?\d\d){3}[ -]?[A-D])(?![\p{L}\p{N}_])/giu,
+  aadhaar: /\baadhaar\b(?:[ \t]+(?:number|no\.?))?[ \t]*[:#=-]?[ \t]*(\d{4}(?:[ -]?\d{4}){2})(?![\p{L}\p{N}_])/giu,
+};
+
+function findLabelledIds(text, policy, all) {
+  for (const [type, pattern] of Object.entries(NATIONAL_IDS)) {
+    if (!policy.has(type)) continue;
+    for (const match of text.matchAll(pattern)) {
+      const original = match[1];
+      if (type === 'passport' && !/\d/.test(original)) continue;
+      const end = match.index + match[0].length;
+      all.push({ start: end - original.length, end, type, original });
+    }
+  }
+}
+
 function findEmails(text) {
   return collect(text, RX_EMAIL, 'email');
 }
@@ -231,7 +256,8 @@ function dedupeByRange(items) {
 function resolveOverlaps(items) {
   if (items.length < 2) return items.slice();
   const PRIORITY = {
-    email: 8,
+    email: 10,
+    dni_pe: 9, passport: 9, nino: 9, aadhaar: 9,
     iban: 7,
     credit_card: 6,
     ssn: 5,
@@ -249,20 +275,9 @@ function resolveOverlaps(items) {
   });
   const accepted = [];
   for (const it of sorted) {
-    // Drop if it overlaps any previously-accepted higher-priority span.
-    let blocked = false;
-    for (const acc of accepted) {
-      const overlap = it.start < acc.end && acc.start < it.end;
-      if (!overlap) continue;
-      const accPri = PRIORITY[acc.type] || 0;
-      const itPri = PRIORITY[it.type] || 0;
-      if (accPri >= itPri) { blocked = true; break; }
-      // Otherwise the new one is higher priority — but we already added
-      // the older one. Mark for replacement.
-      blocked = true;
-      break;
-    }
-    if (!blocked) accepted.push(it);
+    // Sorted by start. Only the last accepted disjoint span can still
+    // overlap, even in exports with thousands of identifiers.
+    if (!accepted.length || it.start >= accepted[accepted.length - 1].end) accepted.push(it);
   }
   return accepted;
 }
@@ -286,6 +301,7 @@ function findPII(text, opts = {}) {
   if (typeof text !== 'string' || text.length === 0) return [];
   const policy = normalizePolicy(opts.policy);
   const all = [];
+  findLabelledIds(text, policy, all);
   if (policy.has('email')) all.push(...findEmails(text));
   if (policy.has('iban')) all.push(...findIBANs(text));
   if (policy.has('credit_card')) all.push(...findCreditCards(text));
@@ -323,19 +339,23 @@ function mask(text, opts = {}) {
  * maskObject(value, opts?) — recursively mask string fields in a
  * JSON-serialisable value. Safe on cycles (tracked via WeakSet).
  */
-function maskObject(value, opts = {}, _seen) {
+function maskObject(value, opts = {}, _seen, copies = new WeakMap()) {
   if (value == null) return value;
   if (typeof value === 'string') return mask(value, opts);
   if (typeof value !== 'object') return value;
   const seen = _seen || new WeakSet();
-  if (seen.has(value)) return value;
+  if (seen.has(value)) return '[circular]';
+  if (copies.has(value)) return copies.get(value);
   seen.add(value);
-  if (Array.isArray(value)) return value.map((v) => maskObject(v, opts, seen));
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    out[k] = maskObject(v, opts, seen);
+  try {
+    const result = Array.isArray(value)
+      ? value.map(item => maskObject(item, opts, seen, copies))
+      : Object.fromEntries(Object.entries(value).map(([key, item]) => [key, maskObject(item, opts, seen, copies)]));
+    copies.set(value, result);
+    return result;
+  } finally {
+    seen.delete(value);
   }
-  return out;
 }
 
 module.exports = {

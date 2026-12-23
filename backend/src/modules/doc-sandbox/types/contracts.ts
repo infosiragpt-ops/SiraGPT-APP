@@ -16,7 +16,17 @@ const leaf = {
   before: z.string().max(100_000),
   after: z.string().max(100_000),
 };
+const coordinate = z.number().finite().min(-1_000_000).max(1_000_000);
+export const pdfHighlightSchema = z.object({
+  kind: z.literal('pdf_highlight'), id: identifierSchema, inputId: identifierSchema,
+  page: z.number().int().min(1).max(150), occurrence: z.number().int().min(1).max(4096),
+  text: z.string().min(1).max(300), comment: z.string().max(1000),
+  color: z.enum(['amber', 'mint', 'blue']),
+  rect: z.tuple([coordinate, coordinate, coordinate, coordinate]).refine(([left, bottom, right, top]) =>
+    right - left >= 1 && top - bottom >= 1 && right - left <= 14400 && top - bottom <= 14400),
+}).strict();
 export const editOperationSchema = z.discriminatedUnion('kind', [
+  pdfHighlightSchema,
   z.object({ kind: z.literal('text'), ...leaf }).strict(),
   z.object({ kind: z.literal('cell'), ...leaf }).strict(),
   z.object({ kind: z.literal('pdf_merge'), id: identifierSchema, inputIds: z.array(identifierSchema).min(2).max(10) }).strict(),

@@ -270,16 +270,18 @@ async function createProject({
 async function listProjects({ userId, db = defaultPrisma }) {
   const prisma = requireDb(db);
   const rows = await prisma.codexProject.findMany({
-    where: { userId },
+    where: { userId, deletedAt: null },
     orderBy: { updatedAt: 'desc' },
     take: 50,
   });
   return rows.map(publicProject);
 }
 
-async function getProject({ userId, id, db = defaultPrisma }) {
+async function getProject({ userId, id, chatId, db = defaultPrisma }) {
   const prisma = requireDb(db);
-  const row = await prisma.codexProject.findFirst({ where: { id, userId } });
+  const where = { id, userId, deletedAt: null };
+  if (chatId) where.brief = { path: ['chatId'], equals: chatId };
+  const row = await prisma.codexProject.findFirst({ where });
   return row ? publicProject(row) : null;
 }
 

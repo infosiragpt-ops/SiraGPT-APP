@@ -1,0 +1,154 @@
+.sheet-scroll td[data-range=true][aria-selected=true] {
+  background: color-mix(in srgb, var(--studio-blue) 11%, hsl(var(--background)));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--studio-blue) 22%, transparent);
+}
+.sheet-scroll td[data-range=true][data-current=true] { box-shadow: inset 0 0 0 2px var(--studio-blue); }
+.sheet-scroll [aria-multiselectable=true] [data-cell] { user-select: none; }
+.sheet-go .sira-range-open[data-multiple=true] {
+  background: #367bff18;
+  box-shadow: inset 0 0 0 1px #377dff55;
+}
+.sheet-stats [data-testid=range-selected] { color: var(--studio-blue); }
+.studio-shell.sira-range-dialog { width: min(50rem, 96vw); max-height: 90dvh; height: auto; }
+.sira-range-dialog .studio-head h2 { margin-right: auto; }
+.sira-range-body { min-height: 0; overflow: auto; padding: 1.2rem 1.5rem 1.45rem; overscroll-behavior: contain; }
+.sira-range-caption { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem .75rem; margin-bottom: 1.25rem; }
+.sira-range-caption bdi { overflow-wrap: anywhere; font-size: .94rem; color: hsl(var(--foreground)); font-weight: 550; }
+.sira-range-caption [dir=ltr] {
+  font: 500 .85rem/1.5 ui-monospace, monospace;
+  background: #2563eb11;
+  color: var(--studio-blue);
+  border-radius: .45rem;
+  padding: .16rem .46rem;
+}
+.sira-range-controls {
+  display: grid;
+  grid-template-columns: 13rem minmax(0, 1fr);
+  align-items: start;
+  gap: 1.55rem;
+}
+.sira-range-modes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  background: var(--studio-tint);
+  gap: .17rem;
+  border-radius: 1rem;
+  padding: .47rem;
+}
+.sira-range-dialog .sira-range-modes button {
+  justify-content: flex-start;
+  text-align: start;
+  gap: .72rem;
+  color: var(--studio-weak);
+  padding-inline: .9rem;
+  font-size: .9rem;
+  min-height: 2.8rem;
+}
+.sira-range-dialog .sira-range-modes [aria-pressed=true] {
+  color: var(--studio-blue);
+  background: hsl(var(--background));
+  box-shadow: 0 1px 4px #10182818;
+  font-weight: 550;
+}
+.sira-range-fields { display: grid; grid-template-columns: minmax(0,1fr); gap: .9rem; }
+.sira-range-fields label {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: .32rem;
+  color: var(--studio-weak);
+  font-size: .84rem;
+  font-weight: 540;
+}
+.sira-range-fields :is(input,textarea,select) { color: hsl(var(--foreground)); font-size: .95rem; font-weight: 450; line-height: 1.45; min-width: 0; }
+.sira-range-dialog .sira-range-fields textarea { min-height: 6rem; height: auto; resize: vertical; max-height: 24dvh; }
+.sira-range-fields :is([dir=ltr],textarea) { font-family: ui-monospace, monospace; }
+.sira-range-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem; }
+.sira-range-dialog .studio-bottom { justify-content: flex-end; user-select: none; }
+.sira-range-dialog > .studio-error { margin: 0 1.5rem .95rem; max-height: 18dvh; overflow-wrap: anywhere; }
+.sira-range-review { display: grid; grid-template-columns: minmax(0, 1fr); gap: .85rem; }
+.sira-range-review > p:first-child { font-weight: 540; font-size: .95rem; }
+.sira-range-review table {
+  width: 100%;
+  font-size: .88rem;
+  font-variant-numeric: tabular-nums;
+  table-layout: fixed;
+  text-align: start;
+  border-collapse: separate;
+  border-spacing: 0;
+  border-radius: .8rem;
+  border: 1px solid var(--studio-edge);
+  overflow: hidden;
+}
+.sira-range-review :is(td, th) { padding: .63rem .85rem; vertical-align: top; overflow-wrap: anywhere; }
+.sira-range-review th { font-weight: 540; text-align: start; }
+.sira-range-review th:first-child { width: 6.4rem; }
+.sira-range-review thead th { background: var(--studio-tint); color: var(--studio-weak); }
+.sira-range-review tbody :is(th,td) { border-top: 1px solid var(--studio-edge); }
+.sira-range-review tbody th { font-family: ui-monospace, monospace; }
+.sira-range-review td div { white-space: pre-wrap; max-height: 9rem; overflow: auto; }
+.sira-range-review td:nth-child(2) { color: var(--studio-weak); }
+.sira-range-review td:last-child { background: #1478590b; color: #066449; font-weight: 500; }
+.dark .sira-range-review td:last-child { background: #58efb70d; color: #6fe7bc; }
+.sira-range-review td[data-kind=formula] { font: .84rem/1.5 ui-monospace, monospace; }
+.sira-range-nav { display: flex; align-items: center; align-self: center; justify-content: center; gap: 1rem; }
+.sira-range-dialog .sira-range-nav button { min-width: 44px; min-height: 44px; background: var(--studio-tint); }
+
+@media (max-width: 760px) {
+  .studio-shell.sira-range-dialog { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; }
+  .sira-range-dialog :is(.studio-head,.studio-bottom) { flex-wrap: nowrap; gap: .4rem; padding: .5rem .85rem; }
+  .sira-range-dialog .studio-head h2 { font-size: 1rem; }
+  .sira-range-body { flex: 1; padding: .9rem; }
+  .sira-range-caption { gap: .25rem .6rem; margin-bottom: .75rem; }
+  .sira-range-controls { grid-template-columns: minmax(0, 1fr); gap: .92rem; }
+  .sira-range-modes { grid-template-columns: repeat(3, minmax(0, 1fr)); padding: .35rem; gap: .23rem; }
+  .sira-range-dialog .sira-range-modes button {
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    font-size: clamp(.74rem, 3.22vw, .85rem);
+    line-height: 1.2;
+    min-height: 3.36rem;
+    gap: .22rem;
+    padding: .36rem .06rem;
+  }
+  .sira-range-fields { gap: .62rem; }
+  .studio-shell.sira-range-dialog button, .studio-shell .sheet-go .sira-range-open { min-height: 44px; min-width: 44px; }
+  .sira-range-dialog .sira-range-fields :is(select,input:not([type=checkbox]),textarea) { min-height: 44px; font-size: 1rem; }
+  .sira-range-dialog > .studio-error { margin: 0 .85rem .64rem; }
+  .sira-range-review :is(th,td) { padding: .52rem .42rem; font-size: .82rem; }
+  .sira-range-review th:first-child { width: 4.2rem; }
+  .sira-range-review table[data-converting=true] th:first-child { width: 3.7rem; }
+  .sira-range-review table[data-converting=true] th:nth-child(2) { width: 23%; }
+}
+
+.sira-range-review th small { display: block; font-size: .72rem; line-height: 1.45; font-weight: 500; color: var(--studio-weak); }
+.sira-range-sort-head { display: flex; flex-wrap: wrap; align-items: center; gap: .58rem 1.25rem; }
+.sira-range-dialog .sira-range-sort-head button {
+  background: #367bff10;
+  color: var(--studio-blue);
+  font-size: .85rem;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.sira-range-sort-head bdi { font: 500 .81rem ui-monospace, monospace; overflow-wrap: anywhere; }
+.sira-range-sort-head label { display: flex; gap: .55rem; align-items: center; min-height: 2.25rem; cursor: pointer; }
+.sira-range-dialog .sira-range-sort-head input {
+  width: 1.05rem;
+  height: 1.05rem;
+  margin: 0;
+  flex: none;
+  accent-color: var(--studio-blue);
+  cursor: pointer;
+}
+.sira-range-sort-key { grid-template-columns: minmax(0, 1.4fr) minmax(8.3rem, 1fr); }
+.sira-range-sort-key select { text-overflow: ellipsis; }
+@media (max-width: 760px) {
+  .sira-range-dialog .sira-range-modes [data-mode=sort] {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    gap: .42rem;
+    min-height: max(44px, 2.75rem);
+  }
+  .sira-range-sort-key { grid-template-columns: minmax(0, 1fr) minmax(9rem, .98fr); gap: .55rem; }
+  .sira-range-dialog .sira-range-sort-key select { padding-inline: .5rem; min-height: 44px; }
+}

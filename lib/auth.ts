@@ -45,11 +45,12 @@ export async function validateSession(token: string): Promise<AuthUser | null> {
   }
 }
 
-function authMeUrl(rawBaseUrl: string): string | null {
+function authorityUrl(rawBaseUrl: string, endpoint: "auth/me" | "agent/workspace-step"): string | null {
   try {
     const base = new URL(rawBaseUrl)
+    if (!["http:", "https:"].includes(base.protocol) || base.username || base.password) return null
     const pathname = base.pathname.replace(/\/+$/, "")
-    base.pathname = pathname.endsWith("/api") ? `${pathname}/auth/me` : `${pathname}/api/auth/me`
+    base.pathname = pathname.endsWith("/api") ? pathname + "/" + endpoint : pathname + "/api/" + endpoint
     base.search = ""
     base.hash = ""
     return base.toString()
@@ -68,30 +69,15 @@ export async function validateActiveSession(
   request?: ActiveAuthRequest,
   options: ActiveSessionOptions = {},
 ): Promise<AuthUser | null> {
-  if (!token || /[\s\r\n\0]/.test(token)) return null
-  const configuredBase = options.backendBaseUrl
-    || process.env.BACKEND_INTERNAL_URL
-    || process.env.SIRAGPT_INTERNAL_API_URL
-    || process.env.NEXT_PUBLIC_API_URL
-  if (!configuredBase) return null
-  const url = authMeUrl(configuredBase)
-  if (!url) return null
-
-  const headers = new Headers({
-    Accept: "application/json",
-    Authorization: `Bearer ${token}`,
-  })
-  // Preserve the original client fingerprint while forwarding only the
-  // headers the backend's active-session authority consumes.
-  for (const name of ["user-agent", "cf-connecting-ip", "true-client-ip", "x-forwarded-for", "x-real-ip"]) {
-    const value = request?.headers?.get(name)
-    if (value) headers.set(name, value)
-  }
-
+  const target = sessionAuthorityRequest(token, request, "auth/me", options)
+  if (!target) return null
+  const { url, headers } = target
   try {
     const fetchImpl = options.fetchImpl || ((input: string | URL, init?: RequestInit) => globalThis.fetch(input, init))
     const response = await fetchImpl(url, {
       method: "GET",
+      cache: "no-store",
+      redirect: "error",
       headers,
       signal: AbortSignal.timeout(2_500),
     })
@@ -109,4 +95,34 @@ export async function validateActiveSession(
     // The route is protected and must fail closed when the authority is down.
     return null
   }
+}
+
+// Build only fixed paths on the same configured backend that verifies active
+// sessions. Neither a request header nor a tool argument can name a host.
+export function sessionAuthorityRequest(
+  token: string,
+  request: ActiveAuthRequest | undefined,
+  endpoint: "auth/me" | "agent/workspace-step",
+  options: ActiveSessionOptions = {},
+): { url: string; headers: Headers } | null {
+  if (!token || /[\s\r\n\0]/.test(token)) return null
+  const configuredBase = options.backendBaseUrl
+    || process.env.BACKEND_INTERNAL_URL
+    || process.env.SIRAGPT_INTERNAL_API_URL
+    || process.env.NEXT_PUBLIC_API_URL
+  if (!configuredBase) return null
+  const url = authorityUrl(configuredBase, endpoint)
+  if (!url) return null
+
+  const headers = new Headers({
+    Accept: "application/json",
+    Authorization: `Bearer ${token}`,
+  })
+  // Preserve the original client fingerprint while forwarding only the
+  // headers the backend's active-session authority consumes.
+  for (const name of ["user-agent", "cf-connecting-ip", "true-client-ip", "x-forwarded-for", "x-real-ip"]) {
+    const value = request?.headers?.get(name)
+    if (value) headers.set(name, value)
+  }
+  return { url, headers }
 }

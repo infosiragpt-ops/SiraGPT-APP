@@ -1,132 +1,235 @@
 "use client"
 
 import * as React from "react"
-import { CheckCircle2, Download, History, Loader2, RotateCcw } from "lucide-react"
+import { useLocale, useTranslations } from "next-intl"
+import { CheckCircle2, Download, Eye, History, Loader2, RotateCcw } from "lucide-react"
 import { toast } from "sonner"
 
-import apiClient, { type FileVersionRecord } from "@/lib/api"
+import apiClient, { type FileRestoreRequest, type FileVersionHistory, type FileVersionRecord } from "@/lib/api"
+import type { DocumentPreviewTarget } from "@/components/document-preview"
+import { authSessionSignal } from "@/lib/authenticated-fetch"
+import { canRestoreVersion, confirmedReceipt, confirmedVersion, fileHistoryMatches, historyPreview, isBinaryVersion } from "@/lib/documents/binary-history"
+import { versionProblem } from "@/lib/documents/version-error"
+import { safeUUID } from "@/lib/safe-uuid"
 import { downloadUrlAsFile } from "@/lib/utils"
+import { notifyDownloadFailure, VersionNotice } from "./version-notice"
 import { Button } from "@/components/ui/button"
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 
-export function FileVersionHistoryDialog({
-  fileId,
-  open,
-  onOpenChange,
-}: {
+const actionClass = "size-11 max-sm:h-12 max-sm:flex-1 max-sm:flex-col max-sm:gap-1 max-sm:px-0 max-sm:text-xs"
+
+type Props = {
+  onPreview?: (target: DocumentPreviewTarget) => void
   fileId: string
+  chatId?: string | null
+  artifactId?: string
+  opener?: HTMLButtonElement | null
   open: boolean
   onOpenChange: (open: boolean) => void
-}) {
-  const [versions, setVersions] = React.useState<FileVersionRecord[]>([])
-  const [loading, setLoading] = React.useState(false)
-  const [restoringId, setRestoringId] = React.useState<string | null>(null)
+}
 
-  const load = React.useCallback(async () => {
+export function FileVersionHistoryDialog(props: Props) {
+  if (!props.open) return null
+  return <HistoryView key={JSON.stringify([props.chatId, props.fileId, props.artifactId])} {...props} />
+}
+
+function HistoryView({ fileId, artifactId, opener, onOpenChange, onPreview }: Props) {
+  const t = useTranslations("studio")
+  const locale = useLocale()
+  const [history, setHistory] = React.useState<FileVersionHistory>()
+  const [loading, setLoading] = React.useState(true)
+  const [restoringId, setRestoringId] = React.useState<string>()
+  const [uncertain, setUncertain] = React.useState<{ source: FileVersionRecord; request: FileRestoreRequest }>()
+  const visit = React.useRef<object | null>(null)
+  const busy = React.useRef(false)
+
+  const load = React.useCallback(async (token: object, requestId?: string) => {
+    if (token !== visit.current) return
     setLoading(true)
     try {
-      const result = await apiClient.getFileVersions(fileId)
-      setVersions(result.versions || [])
-    } catch (error: any) {
-      toast.error(error?.message || "No se pudo cargar el historial")
+      const list = await apiClient.getFileVersions(fileId, requestId)
+      if (token !== visit.current) return
+      if (!fileHistoryMatches(list, fileId)) {
+        setHistory(undefined)
+        return
+      }
+      setHistory(list)
+      return list
+    } catch {
+      // Keep a failed refresh distinct from an empty history.
+      if (token === visit.current) setHistory(undefined)
     } finally {
-      setLoading(false)
+      if (token === visit.current) setLoading(false)
     }
   }, [fileId])
 
-  React.useEffect(() => {
-    if (open) void load()
-  }, [load, open])
+  React.useLayoutEffect(() => {
+    const token = {}
+    const session = authSessionSignal()
+    const retire = () => {
+      visit.current = null
+      setHistory(undefined)
+      setRestoringId(undefined)
+      setUncertain(undefined)
+      setLoading(false)
+    }
+    visit.current = token
+    session.addEventListener("abort", retire, { once: true })
+    if (session.aborted) retire()
+    else void load(token)
+    return () => {
+      visit.current = null
+      session.removeEventListener("abort", retire)
+    }
+  }, [load])
 
-  const restore = async (version: FileVersionRecord) => {
-    setRestoringId(version.id)
+  const restore = async (source: FileVersionRecord) => {
+    const token = visit.current
+    const expectedVersion = history?.latestVersion
+    if (!token || !expectedVersion || busy.current || loading || uncertain || !canRestoreVersion(source)) return
+    busy.current = true
+    setRestoringId(source.id)
+    const request = { requestId: safeUUID(), expectedVersion }
     try {
-      const result = await apiClient.restoreFileVersion(fileId, version.id)
-      toast.success(`Versión ${version.version} restaurada como versión ${result.version.version}`)
-      await load()
-    } catch (error: any) {
-      toast.error(error?.message || "No se pudo restaurar la versión")
+      let confirmed: FileVersionRecord | undefined
+      try {
+        const result = await apiClient.restoreFileVersion(fileId, source.id, request)
+        if (visit.current !== token) return
+        confirmed = confirmedVersion(source, request, result)
+      } catch (error) {
+        if (visit.current !== token) return
+        const { status, errorData } = (error ?? {}) as { status?: number; errorData?: unknown }
+        const problem = versionProblem(status ?? 0, errorData || error)
+        if (problem || (status && status >= 400 && status < 500 && status !== 408)) {
+          toast.error(problem ? <VersionNotice problem={problem} /> : t(status === 409 ? "versionsChanged" : "versionsFailed"))
+          if (status === 409 || status === 404) await load(token)
+          return
+        }
+      }
+
+      // One POST. A lost or malformed acknowledgement requires the exact
+      // server receipt. A matching filename or a new ordinal alone is insufficient.
+      if (!confirmed) {
+        const list = await load(token, request.requestId)
+        if (visit.current !== token) return
+        if (list) confirmed = confirmedReceipt(source, request, list)
+        if (!confirmed) {
+          setUncertain({ source, request })
+          toast.error(t("versionsUnknown"))
+          return
+        }
+      } else {
+        await load(token)
+      }
+      if (visit.current === token) toast.success(t("versionsRestored", { from: source.version, to: confirmed.version }))
     } finally {
-      setRestoringId(null)
+      busy.current = false
+      if (visit.current === token) setRestoringId(undefined)
     }
   }
 
-  const download = async (version: FileVersionRecord) => {
-    if (!version.downloadUrl) return
+  const refresh = async () => {
+    const token = visit.current
+    if (!token || busy.current || loading) return
+    busy.current = true
     try {
-      const token = typeof window !== "undefined" ? localStorage.getItem("auth-token") : null
-      await downloadUrlAsFile(version.downloadUrl, version.filename, {
-        credentials: "include",
-        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-      })
-    } catch {
-      toast.error("No se pudo descargar esta versión")
+      const list = await load(token, uncertain?.request.requestId)
+      if (token !== visit.current || !list || !uncertain) return
+      const confirmed = confirmedReceipt(uncertain.source, uncertain.request, list)
+      if (confirmed) {
+        setUncertain(undefined)
+        toast.success(t("versionsRestored", { from: uncertain.source.version, to: confirmed.version }))
+      }
+    } finally {
+      busy.current = false
+    }
+  }
+  const download = async (version: FileVersionRecord) => {
+    const token = visit.current
+    if (!token || !isBinaryVersion(version) || !version.downloadUrl) return
+    try {
+      await downloadUrlAsFile(version.downloadUrl, version.filename)
+    } catch (error) {
+      if (token === visit.current) notifyDownloadFailure(error, t("versionsDownloadFailed"))
     }
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl">
-        <DialogHeader>
+    <Dialog open onOpenChange={onOpenChange}>
+      <DialogContent onCloseAutoFocus={event => {
+        if (opener?.isConnected && opener.dataset.historyFile === fileId && !document.querySelector('[role="dialog"][data-state="open"]')) {
+          event.preventDefault()
+          opener.focus({ preventScroll: true })
+        }
+      }} className="flex max-h-[88dvh] w-[calc(100vw-1.5rem)] max-w-xl flex-col gap-4 p-4 sm:p-6">
+        <DialogHeader className="pr-5 text-left">
           <DialogTitle className="flex items-center gap-2">
-            <History className="h-4 w-4" /> Historial del documento
+            <History className="h-5 w-5 shrink-0" aria-hidden />{t("versionsTitle")}
           </DialogTitle>
-          <DialogDescription>
-            Restaurar crea una versión nueva. El archivo original y las ediciones anteriores se conservan.
-          </DialogDescription>
+          <DialogDescription>{t("versionsNote")}{onPreview && history?.versions.some(historyPreview)
+            ? " " + t("versionsPreviewNote") : ""}</DialogDescription>
         </DialogHeader>
-        {loading ? (
-          <div className="flex h-40 items-center justify-center">
-            <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
-          </div>
-        ) : versions.length === 0 ? (
-          <div className="border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
-            Aún no hay ediciones versionadas para este archivo.
-          </div>
-        ) : (
-          <div className="max-h-[55vh] divide-y divide-border overflow-auto border border-border">
-            {versions.map((version, index) => (
-              <div key={version.id} className="flex items-start gap-3 p-3">
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-muted text-xs font-semibold">
-                  v{version.version}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
-                    <span className="truncate">{version.filename}</span>
-                    {index === 0 && <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-200">Actual</span>}
-                    {version.validationPassed && <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" aria-label="Validada" />}
+        <div role="status" aria-live="polite" className="empty:hidden text-sm text-muted-foreground">
+          {(loading || restoringId) && <span className="flex items-center gap-2">
+            <Loader2 className="size-4 animate-spin" aria-hidden />{t(restoringId ? "versionsChecking" : "versionsLoading")}
+          </span>}
+          {!loading && !restoringId && (uncertain || !history) && <div className="space-y-2">
+            <p>{t(uncertain ? "versionsUnknown" : "versionsReadError")}</p>
+            <Button variant="outline" size="sm" onClick={refresh}>{t("versionsRetry")}</Button>
+          </div>}
+        </div>
+        {history && (history.versions.length === 0
+          ? <p className="py-6 text-center text-sm text-muted-foreground">{t("versionsEmpty")}</p>
+          : <ol className="min-h-0 divide-y divide-border/70 overflow-y-auto overscroll-contain rounded-xl border border-border/70">
+            {history.versions.map(version => {
+              const n = version.version
+              const binary = isBinaryVersion(version)
+              const downloadLabel = t("versionsDownload", { n })
+              const restoreLabel = t("versionsRestore", { n })
+              const target = onPreview && historyPreview(version)
+              const previewLabel = t("versionsOpen", { n })
+              const here = binary && artifactId && version.downloadUrl === "/api/agent/artifact/" + artifactId
+              return (
+                <li key={version.id} className="gap-2 p-3 sm:flex sm:items-start sm:gap-3">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                      <span className="font-mono font-semibold text-foreground">v{n}</span>
+                      {n === history.latestVersion && <span className="rounded-md bg-muted px-1.5 py-1 text-foreground">{t("versionsLatest")}</span>}
+                      {here && <span>{t("versionsThis")}</span>}
+                      {binary && <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" aria-label={t("versionsVerified")} />}
+                    </div>
+                    <p className="truncate text-sm font-medium" title={version.filename}>{version.filename}</p>
+                    {version.summary && <p className="line-clamp-2 break-words text-xs text-muted-foreground">{version.summary}</p>}
+                    <p className="text-xs text-muted-foreground">
+                      {!binary && <span title={t("versionsNoBinary")}>{t(version.downloadUrl ? "versionsInvalid" : "versionsManual")} · </span>}
+                      <time dateTime={version.createdAt}>{new Date(version.createdAt).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" })}</time>
+                    </p>
                   </div>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    {version.summary || "Edición guardada"} · {new Date(version.createdAt).toLocaleString()}
-                  </p>
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  {version.downloadUrl && (
-                    <Button size="icon" variant="ghost" onClick={() => void download(version)} aria-label={`Descargar versión ${version.version}`} title="Descargar">
-                      <Download className="h-4 w-4" />
+                  {binary && <div className="flex shrink-0 justify-end gap-0.5 max-sm:mt-2 max-sm:border-t max-sm:border-border/60 max-sm:pt-1">
+                    {target && onPreview && <Button size="icon" variant="ghost" className={actionClass}
+                      onClick={() => {
+                        if (!visit.current || busy.current) return
+                        onOpenChange(false)
+                        onPreview(target)
+                      }}
+                      disabled={!!restoringId || loading} aria-label={previewLabel} title={previewLabel}>
+                      <Eye aria-hidden /><span className="sm:sr-only">{t("versionsOpenShort")}</span>
+                    </Button>}
+                    <Button size="icon" variant="ghost" className={actionClass} onClick={() => void download(version)}
+                      aria-label={downloadLabel} title={downloadLabel}>
+                      <Download aria-hidden /><span className="sm:sr-only">{t("versionsSaveShort")}</span>
                     </Button>
-                  )}
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    onClick={() => void restore(version)}
-                    disabled={restoringId !== null}
-                    aria-label={`Restaurar versión ${version.version}`}
-                    title="Restaurar como nueva versión"
-                  >
-                    {restoringId === version.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />}
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
+                    <Button size="icon" variant="ghost" className={actionClass} onClick={() => void restore(version)}
+                      disabled={!!restoringId || loading || !history.latestVersion || !!uncertain || !canRestoreVersion(version)}
+                      aria-label={restoreLabel} title={restoreLabel}>
+                      {restoringId === version.id ? <Loader2 className="animate-spin" aria-hidden /> : <RotateCcw aria-hidden />}
+                      <span className="sm:sr-only">{t("versionsRestoreShort")}</span>
+                    </Button>
+                  </div>}
+                </li>
+              )
+            })}
+          </ol>)}
       </DialogContent>
     </Dialog>
   )

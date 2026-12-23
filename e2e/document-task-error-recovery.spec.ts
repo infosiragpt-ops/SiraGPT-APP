@@ -54,7 +54,7 @@ async function installRecoveryFixture(context: BrowserContext, page: Page, baseU
   // The DB assistant can lag the durable terminal snapshot; recovery must only
   // update the ASSISTANT and preserve its terminal state over that stale row.
   const chat = {
-    id: chatId, title: "QA recuperación de edición fallida", model: model.name, createdAt: timestamp, updatedAt: timestamp,
+    id: chatId, userId: user.id, title: "QA recuperación de edición fallida", model: model.name, createdAt: timestamp, updatedAt: timestamp,
     messages: [
       { id: userMessageId, chatId, role: "USER", content: prompt, timestamp,
         metadata: JSON.stringify({ source: "agent-task-user", taskId }),

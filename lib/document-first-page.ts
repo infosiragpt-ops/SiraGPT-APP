@@ -2,9 +2,9 @@
 
 import DOMPurify from "dompurify"
 
-import { createAuthenticatedFetch, isTrustedSiraApiUrl } from "@/lib/authenticated-fetch"
+import { authSessionSignal, captureAuthSession, createAuthenticatedFetch, isAuthSessionCurrent, isTrustedSiraApiUrl } from "@/lib/authenticated-fetch"
 import { normalizeBackendAssetUrl } from "@/lib/attachment-url"
-import { readXlsxWorkbook, xlsxCellToText } from "@/lib/xlsx-client"
+import { readXlsxWorkbook, xlsxRowToValues } from "@/lib/xlsx-client"
 
 export type PageThumbKind = "pdf" | "docx" | "xlsx" | "pptx" | "image" | "other"
 
@@ -24,7 +24,6 @@ const ASSET_BASE_URL = (
 
 const authenticatedAssetFetch = createAuthenticatedFetch({ apiBaseUrl: ASSET_BASE_URL })
 
-const cache = new Map<string, DocumentFirstPage>()
 let pdfWorkerReady = false
 
 export function isPagePreviewDocument(name?: string | null, mime?: string | null): boolean {
@@ -49,14 +48,7 @@ export function detectPageThumbKind(name?: string | null, mime?: string | null):
   return "other"
 }
 
-function cacheKey(input: { id?: string | null; name?: string; size?: number | null; file?: File | null; url?: string | null }): string {
-  if (input.file) {
-    return `file:${input.file.name}:${input.file.size}:${input.file.lastModified}`
-  }
-  return `id:${input.id || ""}:${input.url || ""}:${input.name || ""}:${input.size || 0}`
-}
-
-async function readBytes(input: { file?: File | null; url?: string | null }): Promise<ArrayBuffer | null> {
+async function readBytes(input: { file?: File | null; url?: string | null }, signal: AbortSignal): Promise<ArrayBuffer | null> {
   if (input.file) {
     try {
       return await input.file.arrayBuffer()
@@ -64,13 +56,14 @@ async function readBytes(input: { file?: File | null; url?: string | null }): Pr
       /* fall through to url */
     }
   }
+  signal.throwIfAborted()
   const raw = String(input.url || "").trim()
   if (!raw) return null
   const normalized = normalizeBackendAssetUrl(raw, process.env.NEXT_PUBLIC_IMAGE_URL)
   const res = /^(data:|blob:)/i.test(normalized)
     ? await fetch(normalized)
     : isTrustedSiraApiUrl(normalized, ASSET_BASE_URL)
-      ? await authenticatedAssetFetch(normalized)
+      ? await authenticatedAssetFetch(normalized, { cache: "no-store", signal })
       : await fetch(normalized)
   if (!res.ok) return null
   return res.arrayBuffer()
@@ -114,15 +107,13 @@ async function renderDocxHtml(buffer: ArrayBuffer): Promise<string> {
 
 async function renderXlsxRows(buffer: ArrayBuffer): Promise<string[][]> {
   const workbook = await readXlsxWorkbook(buffer)
-  const sheet = workbook.worksheets[0]
+  const sheet = workbook.worksheets.find(sheet => !sheet.state || sheet.state === "visible")
   if (!sheet) return []
   const rows: string[][] = []
   const maxRows = Math.min(8, Number(sheet.rowCount) || 8)
   const maxCols = Math.min(6, Number(sheet.columnCount) || 6)
   for (let r = 1; r <= maxRows; r += 1) {
-    const row = sheet.getRow(r) as { values?: unknown[] }
-    const values = Array.isArray(row.values) ? row.values.slice(1, maxCols + 1) : []
-    rows.push(values.map(xlsxCellToText))
+    rows.push(xlsxRowToValues(sheet.getRow(r), maxCols))
   }
   return rows
 }
@@ -148,15 +139,12 @@ export async function renderDocumentFirstPage(input: {
   file?: File | null
   url?: string | null
 }): Promise<DocumentFirstPage | null> {
-  const key = cacheKey(input)
-  const hit = cache.get(key)
-  if (hit) return hit
-
+  const session = captureAuthSession()
   const kind = detectPageThumbKind(input.name, input.mimeType)
-  const buffer = await readBytes(input)
-  if (!buffer || buffer.byteLength < 8) return { kind }
-
   try {
+    const buffer = await readBytes(input, authSessionSignal())
+    if (!isAuthSessionCurrent(session)) return null
+    if (!buffer || buffer.byteLength < 8) return { kind }
     let page: DocumentFirstPage = { kind }
     if (kind === "pdf") {
       page = { kind, dataUrl: await renderPdfFirstPage(buffer) }
@@ -167,13 +155,11 @@ export async function renderDocumentFirstPage(input: {
     } else if (kind === "pptx") {
       page = { kind, html: await renderPptxHtml(buffer), title: input.name }
     } else if (kind === "image" && input.file) {
+      if (!isAuthSessionCurrent(session)) return null
       page = { kind, dataUrl: URL.createObjectURL(input.file) }
     }
-    cache.set(key, page)
-    return page
+    return isAuthSessionCurrent(session) ? page : null
   } catch {
-    const fallback: DocumentFirstPage = { kind }
-    cache.set(key, fallback)
-    return fallback
+    return isAuthSessionCurrent(session) ? { kind } : null
   }
 }

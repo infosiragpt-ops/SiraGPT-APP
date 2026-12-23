@@ -352,3 +352,31 @@ test('POST /session/:id/permission records question answers without a new UI', a
   assert.match(String(res.body.result && res.body.result.preview), /Express/);
   assert.ok(!JSON.stringify(res.body).includes('model_id'));
 });
+
+test('prompt rejects invalid and conflicting composer permission aliases before starting a turn', async () => {
+  let calls = 0;
+  const app = buildApp(async () => {
+    calls++;
+    return calls % 2 ? { toolCalls: [{ name: 'write', arguments: { path: 'hola.txt', content: 'hola' } }] }
+      : { text: 'fin', toolCalls: [] };
+  });
+  const { body: { session } } = await request(app).post('/api/opencode/session').send({ agent: 'construir' });
+  const post = options => request(app).post('/api/opencode/session/' + session.id + '/prompt')
+    .send({ text: 'escribe hola.txt', ...options });
+  for (const options of [
+    { permission: 'full', toolPermission: 'read' }, { toolPermission: 'free' },
+    { composerPermission: ['full'] }, { composerPermission: 'full', toolPermission: 'protected' },
+    { composerPermission: null },
+  ]) {
+    const denied = await post(options);
+    assert.equal(denied.status, 400);
+    assert.equal(denied.body.error, 'invalid_composer_permission');
+  }
+  assert.equal(calls, 0);
+  for (const options of [{ composerPermission: 'read' }, {}, { toolPermission: 'read', permission: 'read' }]) {
+    const denied = await post(options);
+    assert.equal(denied.status, 200);
+    assert.equal(denied.body.result.toolResults[0].ok, false);
+  }
+  assert.equal(calls, 6);
+});

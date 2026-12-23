@@ -1,6 +1,7 @@
 export type StreamBuffer = {
   append: (chunk: string) => void;
   flush: () => void;
+  reset: () => void;
   dispose: () => void;
 };
 
@@ -73,6 +74,11 @@ export function createStreamBuffer({ onFlush }: CreateOpts): StreamBuffer {
     },
     flush() {
       flushNow();
+    },
+    reset() {
+      // Discard superseded text but keep accepting subsequent deltas.
+      cancelScheduled();
+      queue = [];
     },
     dispose() {
       disposed = true;

@@ -14,6 +14,16 @@ const ready = {
 }
 
 describe("compact composer documents", () => {
+  it("shows verification in place and restores the ordinary metadata once ready", () => {
+    const progress = { busy: true, failed: false, label: "Verificando la copia anterior…" }
+    const props = { ...ready, details: "XLSX · 15 MB" }
+    const { rerender } = render(<ComposerDocumentRow {...props} uploading progress={progress} />)
+    expect(screen.getByTestId("composer-document-meta")).toHaveTextContent(progress.label)
+    expect(screen.getByRole("button", { name: "Abrir COMUNICACIONES.xlsx" })).toHaveAccessibleDescription(progress.label)
+    rerender(<ComposerDocumentRow {...props} />)
+    expect(screen.getByTestId("composer-document-meta")).toHaveTextContent("XLSX · 15 MB")
+    expect(screen.queryByText(progress.label)).not.toBeInTheDocument()
+  })
   it("opens the named document and removes it through a separate accessible control", () => {
     const onOpen = vi.fn()
     const onRemove = vi.fn()
@@ -44,6 +54,7 @@ describe("compact composer documents", () => {
     expect(onOpen).not.toHaveBeenCalled()
     expect(screen.getByRole("status", { name: "Subiendo · 42%" })).toBeVisible()
     expect(open).toHaveAccessibleDescription("Subiendo · 42%")
+    expect(screen.getByTestId("composer-document-meta")).toHaveTextContent("Subiendo · 42%")
     fireEvent.click(screen.getByRole("button", { name: "Cancelar subida de COMUNICACIONES.xlsx" }))
     expect(onRemove).toHaveBeenCalledOnce()
   })

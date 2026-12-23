@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import { parseHighlightRequest } from '../shared/pdf-highlight-intent';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { lstat, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
@@ -134,6 +136,12 @@ export function freezePlan(inputs: InputFile[], inventories: DocumentInventory[]
       throw new DocumentValidationError('PLAN_INPUT_MISMATCH', 'El plan no coincide con el inventario independiente.');
     }
   }
+  const marks = inventories[0]?.pdfHighlights;
+  if ((marks !== undefined && (inputs.length !== 1 || inventories[0]?.format !== 'pdf' ||
+          (!plan.notPossible.length && (!marks.length || !isDeepStrictEqual(plan.edits, marks))))) ||
+      (marks === undefined && plan.edits.some(edit => edit.kind === 'pdf_highlight'))) {
+    throw new DocumentValidationError('PDF_HIGHLIGHT_PLAN', 'El resaltado debe coincidir con la selección del original.');
+  }
   const locators = new Set<string>();
   for (const edit of plan.edits) {
     if (edit.kind === 'text' || edit.kind === 'cell') {
@@ -215,9 +223,18 @@ export class IndependentDocumentValidator {
     }
   }
 
-  async inspect(inputs: InputFile[], signal?: AbortSignal): Promise<DocumentInventory[]> {
-    const { response } = await this.execute(inputs, { command: 'inspect' }, undefined, signal);
+  async inspect(inputs: InputFile[], signal?: AbortSignal, instructions = ''): Promise<DocumentInventory[]> {
+    const selection = inputs.length === 1 && inputs[0]!.format === 'pdf' && parseHighlightRequest(instructions);
+    const { response } = await this.execute(inputs, {
+      command: 'inspect', ...(selection ? { highlight: selection } : {}),
+    }, undefined, signal);
     if (!response.ok || !('inventories' in response)) throw new DocumentValidationError('VALIDATOR_INVALID_RESPONSE', 'Falta el inventario independiente.');
+    // An older validator may not understand the request. It must not turn
+    // a precise highlight into unrestricted permission to edit the PDF.
+    if (Boolean(selection) !== (response.inventories[0]?.pdfHighlights !== undefined) ||
+        response.inventories.slice(1).some(item => item.pdfHighlights !== undefined)) {
+      throw new DocumentValidationError('PDF_HIGHLIGHT_INSPECTION', 'Falta la selección comprobada del PDF.');
+    }
     return response.inventories;
   }
 

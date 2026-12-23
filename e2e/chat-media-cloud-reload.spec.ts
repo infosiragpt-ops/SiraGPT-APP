@@ -47,7 +47,7 @@ async function installSimulatedMediaApi(page: Page) {
   const downloads: string[] = []
 
   const chat = () => ({
-    id: CHAT_ID, title: "Transcripción en curso · prueba simulada", model: "deepseek-v4-flash",
+    id: CHAT_ID, userId: user.id, title: "Transcripción en curso · prueba simulada", model: "deepseek-v4-flash",
     createdAt: "2026-10-29T12:00:00.000Z", updatedAt: "2026-10-29T12:00:02.000Z",
     messages: [
       { id: "cloud-transcript-request", chatId: CHAT_ID, role: "USER", content: "Transcribe la grabación de prueba.", timestamp: "2026-10-29T12:00:00.000Z" },

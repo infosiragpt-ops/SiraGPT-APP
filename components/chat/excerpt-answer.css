@@ -1,0 +1,78 @@
+.excerpt-answer {
+  --citation-ink: #174cbd;
+  --citation-surface: #edf4ff;
+  --citation-warning: #924708;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+.dark .excerpt-answer {
+  --citation-ink: #a6c6ff;
+  --citation-surface: #20304a;
+  --citation-warning: #fed18b;
+}
+.excerpt-answer :where(h1,h2,h3,h4,h5,h6,strong) { font-weight: 600; }
+.excerpt-answer :where(h1,h2,h3) { font-size: 1.15em; }
+.excerpt-answer > :where(p,ul,ol,pre,table,blockquote) + * { margin-top: .8em; }
+.excerpt-answer ul { list-style: disc; }
+.excerpt-answer ol { list-style: decimal; }
+.excerpt-answer :where(ol,ul) { padding-inline-start: 1.5rem; }
+.excerpt-answer blockquote { padding-inline-start: 1em; border-inline-start: 2px solid hsl(var(--border)); }
+.excerpt-answer :where(table,pre) { display: block; overflow: auto; max-width: 100%; }
+.excerpt-answer :where(td,th) { border: 1px solid hsl(var(--border)); padding: .3em .65em; }
+.excerpt-answer pre { padding: .85em; border-radius: .7rem; background: hsl(var(--muted)); }
+.excerpt-answer code { font-size: .89em; }
+.excerpt-answer :where(.citation-jump, .answer-evidence, .citation-note, .citation-mismatch) {
+  font-family: var(--font-sans, system-ui), sans-serif;
+  font-size: .82rem;
+  line-height: 1.45;
+}
+.excerpt-answer .citation-jump {
+  display: inline;
+  background: var(--citation-surface);
+  color: var(--citation-ink);
+  border-radius: .45rem;
+  padding: .25rem .42rem;
+  cursor: pointer;
+  font-weight: 600;
+  vertical-align: .08rem;
+}
+.excerpt-answer :where(summary,.citation-jump):hover { text-decoration: underline; }
+.excerpt-answer :where(summary,.citation-jump):focus-visible {
+  outline: 2px solid var(--citation-ink);
+  outline-offset: 2px;
+}
+.excerpt-answer .answer-evidence {
+  color: hsl(var(--muted-foreground));
+  border-top: 1px solid hsl(var(--border));
+  padding-block: .25rem;
+  margin-top: 1rem;
+}
+.excerpt-answer .citation-mismatch { color: var(--citation-warning); font-weight: 500; }
+.excerpt-answer :where(p.citation-mismatch,.citation-note) { padding-block: .48rem; }
+.excerpt-answer .citation-note { color: hsl(var(--muted-foreground)); }
+.answer-evidence summary {
+  display: flex;
+  align-items: center;
+  gap: .28rem .5rem;
+  flex-wrap: wrap;
+  padding-block: .55rem;
+  cursor: pointer;
+  min-height: 40px;
+  list-style: none;
+  border-radius: .5rem;
+}
+.answer-evidence summary::-webkit-details-marker { display: none; }
+.answer-evidence summary b { color: var(--citation-ink); font-weight: 600; }
+.answer-evidence summary bdi { color: hsl(var(--foreground)); font-weight: 500; }
+.answer-evidence details[open] svg { transform: rotate(90deg); }
+.answer-evidence .excerpt-literal {
+  font-family: var(--font-serif, Georgia), serif;
+  font-size: 1rem;
+  line-height: 1.6;
+  color: hsl(var(--foreground));
+  border-left: 2px solid var(--citation-ink);
+  background: var(--citation-surface);
+  padding: .7em 1em;
+  white-space: pre-wrap;
+}

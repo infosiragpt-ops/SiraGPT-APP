@@ -1132,11 +1132,21 @@ function makeToolExecutors(sandbox, { setSlideBackgrounds, web, office, deck, ca
         const filename = String(args?.filename || `${topic.replace(/[^\w\-]+/g, '-').slice(0, 40) || 'presentacion'}.pptx`).replace(/\.(pptx|potx|pptm)$/i, '') + '.pptx';
         const outRel = `outputs/${filename}`;
         const rawOutline = Array.isArray(args?.outline) ? args.outline : [];
+        if (outline.length !== rawOutline.length) {
+          return 'ERROR: E_PARAMS: Cada elemento de la plantilla necesita título. Divide el contenido en lotes de hasta 20 láminas.';
+        }
+        if (rawOutline.some(item => item?.notes !== undefined &&
+          (typeof item.notes !== 'string' || item.notes.length > 16000))) {
+          return 'ERROR: E_PARAMS: Las notas de cada lámina deben ser texto de hasta 16000 caracteres.';
+        }
         const items = outline.map((item, i) => ({
           title: item.title,
           bullets: item.bullets,
           ...(item.chart ? { chart: item.chart } : {}),
           ...(rawOutline[i] && rawOutline[i].layout ? { layout: rawOutline[i].layout } : {}),
+          // Template notes are written directly to the notes part. Preserve
+          // line breaks and avoid the shorter limit for the generated deck.
+          ...(rawOutline[i]?.notes !== undefined ? { notes: rawOutline[i].notes } : {}),
           ...(rawOutline[i] && rawOutline[i].role ? { role: rawOutline[i].role } : {}),
           ...(rawOutline[i] && rawOutline[i].subtitle ? { subtitle: rawOutline[i].subtitle } : {}),
         }));
@@ -1158,6 +1168,7 @@ function makeToolExecutors(sandbox, { setSlideBackgrounds, web, office, deck, ca
             theme: 'template',
             slides: res.slides,
             layoutsUsed: (res.created || []).map((c) => c.layout),
+            notesSlides: res.notes_count,
             removedSampleSlides: res.removed_sample_slides,
             leftoverPlaceholderTextOn: res.leftover_placeholder_text_on || [],
             warnings: res.warnings || [],

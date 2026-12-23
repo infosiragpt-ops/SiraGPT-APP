@@ -1,132 +1,11 @@
-import { expect, test, type Page } from '@playwright/test'
-import { createHash } from 'node:crypto'
+import { expect, test } from '@playwright/test'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { diskTest, openFile, replaceEditor, setup } from './helpers/coding-ide'
 
 test.describe.configure({ timeout: 120_000 })
-test.use({ viewport: { width: 1440, height: 900 } })
-
-// UI flows use a stateful API double. The backend suite separately runs the
-// real ReAct loop, project tools and a real Node test against on-disk files.
-async function setup(page: Page, opts: { bound?: boolean; access?: boolean; fresh?: boolean; menu?: boolean; twoProjects?: boolean; open?: boolean; otherUnbound?: boolean; autoPreview?: boolean; previewReady?: boolean } = {}) {
-  const chat = { id: 'code-chat', title: 'Mi aplicación', model: 'grok-4.6', messages: [], createdAt: '2026-09-21T00:00:00Z', updatedAt: '2026-09-21T00:00:00Z' }
-  const otherChat = { ...chat, id: 'other-chat', title: 'Otra aplicación' }
-  const user = { id: 'code-user', name: 'Valeria', email: 'qa@example.com', plan: 'PRO', isAdmin: true }
-  const project = { id: 'code-project', name: 'Mi aplicación', status: 'ready', chatId: chat.id, workspacePath: null, previewUrl: null, error: null }
-  const otherProject = { ...project, id: 'other-project', chatId: otherChat.id, name: otherChat.title }
-  const revisionOf = (content: string) => createHash('sha256').update(content, 'utf8').digest('hex')
-  const files: Record<string, string> = { 'app.js': 'module.exports = 1;\n' }
-  const otherFiles: Record<string, string> = { 'app.js': 'module.exports = 9;\n' }
-  const generated: any[] = [], requests: string[] = [], errors: string[] = [], loginHandoffRequests: string[] = []
-  let bound = opts.bound !== false, createdChat = !opts.fresh
-  let previewReady = Boolean(opts.previewReady)
-  const previewDocument = { title: "Mi aplicación" }
-  const previewPath = "/api/codex/projects/code-project/preview/qa-token/app/"
-  const previewState = () => ({ project: project.id, ready: previewReady, running: previewReady, basePath: previewPath })
-  page.on('pageerror', e => errors.push(e.stack || e.message))
-  await page.addInitScript(() => {
-    if (window.self !== window.top) return
-    localStorage.setItem('auth-token', 'coding-test')
-    localStorage.setItem('selectedModel', 'grok-4.6')
-  })
-  await page.route('**/api/**', async route => {
-    const req = route.request(), url = new URL(req.url()), p = url.pathname.replace(/^\/api/, '')
-    requests.push(`${req.method()} ${p}`)
-    if (p === '/agent-computer/login-handoff') loginHandoffRequests.push(`${req.method()} ${p}${url.search}`)
-    const workspaceFiles = p.includes('/other-project/') ? otherFiles : files
-    let body: unknown = {}, status = 200
-    if (p === '/auth/me') body = { user }
-    else if (p === '/health') body = { status: 'healthy' }
-    else if (p === '/users/me/notifications') body = { items: [], unreadCount: 0 }
-    else if (p === '/cowork/approvals') body = { approvals: [] }
-    else if (p === '/ai/models') body = { models: [{ id: 'grok-test', name: 'grok-4.6', displayName: 'Grok 4.6', provider: 'xAI', type: 'TEXT', isActive: true }] }
-    else if (p === '/payments/subscription') body = { plan: 'PRO', status: 'active', apiUsage: 0, monthlyLimit: 100000 }
-    else if (p === '/chats') { if (req.method() === 'POST') { createdChat = true; body = { chat } } else { const chats = createdChat ? (opts.twoProjects ? [chat, otherChat] : [chat]) : []; body = { chats, pagination: { page: 1, total: chats.length, pages: 1 } } } }
-    else if (p === `/chats/${chat.id}`) body = { chat }
-    else if (opts.twoProjects && p === `/chats/${otherChat.id}`) body = { chat: otherChat }
-    else if (p.endsWith('/messages') && req.method() === 'POST') body = { message: { ...req.postDataJSON(), id: `msg-${requests.length}`, chatId: chat.id, timestamp: new Date().toISOString() } }
-    else if (p === '/codex/health') body = { ok: true, enabled: true }
-    else if (p === '/codex/access') body = { ok: true, enabled: true, canRun: opts.access !== false }
-    else if (p === '/codex/projects') body = { projects: bound ? (opts.twoProjects && !opts.otherUnbound ? [project, otherProject] : [project]) : [] }
-    else if (p === `/codex/projects/by-chat/${chat.id}`) {
-      if (req.method() === 'POST') bound = true
-      body = { project: bound ? project : null, chatId: chat.id }
-    }
-    else if (opts.twoProjects && p === `/codex/projects/by-chat/${otherChat.id}`) body = { project: opts.otherUnbound ? null : otherProject, chatId: otherChat.id }
-    else if (p === '/codex/projects/code-project/files' || (opts.twoProjects && p === '/codex/projects/other-project/files')) {
-      if (req.method() === 'POST') { for (const f of req.postDataJSON().files) workspaceFiles[f.path] = f.content; body = { ok: true, written: req.postDataJSON().files.length } }
-      else body = { files: Object.keys(workspaceFiles) }
-    }
-    else if (p === '/codex/projects/code-project/file' || (opts.twoProjects && p === '/codex/projects/other-project/file')) {
-      if (req.method() === 'PUT') {
-        const input = req.postDataJSON(), prior = workspaceFiles[input.path]
-        const actualRevision = prior === undefined ? null : revisionOf(prior)
-        if (input.expectedRevision !== actualRevision) {
-          status = 409; body = { error: 'file_conflict' }
-        } else {
-          workspaceFiles[input.path] = input.content
-          body = { ok: true, path: input.path, revision: revisionOf(input.content), sizeBytes: Buffer.byteLength(input.content), written: 1, truncated: false, readOnly: false }
-        }
-      } else {
-        const path = url.searchParams.get('path')!, content = workspaceFiles[path]
-        body = { ok: true, path, content, revision: revisionOf(content), sizeBytes: Buffer.byteLength(content), truncated: false, readOnly: false }
-      }
-    }
-    else if (p === '/codex/projects/code-project/exec') body = { ok: false, exitCode: 1, stdout: '', stderr: 'Prueba fallida: esperado 2' }
-    else if (p === '/codex/projects/code-project/preview/start') { previewReady = true; body = { basePath: previewPath, devUrl: previewPath, previewUrl: previewPath, previewStatus: previewState() } }
-    else if (p === '/codex/projects/code-project/preview/status') body = previewState()
-    else if (p === '/codex/projects/code-project/preview/stop') { previewReady = false; body = { ok: true } }
-    else if (p === '/codex/projects/code-project/preview/qa-token/app/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<h1>${previewDocument.title}</h1>` })
-    else if (p === '/ai/generate') {
-      const input = req.postDataJSON()
-      generated.push(input)
-      let workspaceFrame = ''
-      if (input.codingWorkspace) {
-        bound = true
-        if (opts.fresh) project.name = 'Café Aurora'
-        files['app.js'] = 'module.exports = 2;\n'
-        workspaceFrame = `data: ${JSON.stringify({ type: 'coding_workspace', chatId: input.chatId, projectId: project.id, projectName: project.name })}\n\n`
-        if (opts.autoPreview) {
-          previewReady = true
-          workspaceFrame += `data: ${JSON.stringify({ type: 'coding_preview_ready', chatId: input.chatId, projectId: project.id })}\n\n`
-        }
-      }
-      return route.fulfill({ contentType: 'text/event-stream', body: `${workspaceFrame}data: {"content":"Actualicé app.js y comprobé el resultado."}\n\ndata: [DONE]\n\n` })
-    }
-    return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) })
-  })
-  await page.route('**/qa-code-preview', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<h1>Mi aplicación</h1>' }))
-  const legacyLink = opts.menu === false
-  await page.goto(opts.fresh ? '/agentes' : `/agentes?id=code-chat${legacyLink ? '&code=1' : ''}`, { waitUntil: 'domcontentloaded' })
-  await expect(page.locator('[data-testid=chat-composer-surface]:visible').last()).toBeVisible({ timeout: 90_000 })
-  if (opts.open === false || opts.fresh) return { files, otherFiles, generated, requests, errors, previewDocument, loginHandoffRequests }
-  if (!legacyLink) {
-    await expect(page.getByTestId('chat-code-button')).toBeVisible({ timeout: 90_000 })
-    await page.getByTestId('chat-code-button').click()
-  }
-  if (opts.access === false) {
-    await expect(page.getByTestId('chat-coding-panel-status')).toContainText('Solicita acceso al administrador', { timeout: 90_000 })
-  } else {
-    // Wait for the requested surface, not the composer briefly painted before
-    // the query-string effect opens the full-screen workspace on mobile.
-    await expect(page.getByTestId('agentes-coding-ide')).toBeVisible({ timeout: 90_000 })
-  }
-  if ((page.viewportSize()?.width ?? 1440) < 768) {
-    await expect(page.getByTestId('chat-composer-surface')).toBeHidden()
-  } else {
-    await expect(page.locator('[data-testid=chat-composer-surface]:visible').last()).toBeVisible({ timeout: 90_000 })
-  }
-  return { files, otherFiles, generated, requests, errors, previewDocument, loginHandoffRequests }
-}
-
-async function openFile(page: Page) {
-  await page.getByRole('button', { name: 'app.js', exact: true }).click()
-  await expect(page.locator('.monaco-editor').first()).toBeVisible({ timeout: 30_000 })
-}
-
-async function replaceEditor(page: Page, text: string) {
-  await page.locator('.monaco-editor .view-lines').first().click()
-  await page.keyboard.press('Control+a')
-  await page.keyboard.insertText(text)
-}
+// The project, diff and picker checks below assert Spanish labels.
+test.use({ locale: 'es-PE', viewport: { width: 1440, height: 900 } })
 
 test('opens beside the chat, edits real Monaco, saves and reopens the same persisted project', async ({ page }, info) => {
   const state = await setup(page)
@@ -145,9 +24,67 @@ test('opens beside the chat, edits real Monaco, saves and reopens the same persi
   await page.getByTestId('agentes-coding-ide-collapse').click()
   await expect(panel).toBeHidden()
   await page.goto('/agentes?id=code-chat&code=1', { waitUntil: 'domcontentloaded' })
+  // A full navigation must hydrate the chat and reopen the project first.
+  await expect(panel.getByTestId('agentes-coding-file-tree')).toBeVisible({ timeout: 90_000 })
   await openFile(page)
   await expect(page.locator('.monaco-editor').first()).toContainText('7')
   expect(state.requests.some(r => r.includes('/agentes-coding/sessions'))).toBe(false)
+  expect(state.errors).toEqual([])
+})
+
+test('Coding keeps a Monaco draft local through an interrupted project check and saves once after confirmation', async ({ page }, info) => {
+  const state = await setup(page, { open: false })
+  const trigger = page.getByTestId('chat-code-button')
+  await expect(trigger).toBeVisible({ timeout: 90_000 })
+  const release = Promise.withResolvers<void>()
+  let shellLookup = false
+  let interrupted = 0
+  let confirmed = 0
+  let retry = false
+  // The chat knows the project. The IDE loads its own file list, then
+  // asks the chat to validate the binding again. Hold only that last GET.
+  await page.route('**/api/codex/projects/by-chat/code-chat', async route => {
+    if (route.request().method() !== 'GET') return route.fallback()
+    if (!shellLookup) { shellLookup = true; return route.fallback() }
+    if (retry) { confirmed++; return route.fallback() }
+    interrupted++
+    await release.promise
+    return route.fulfill({ status: 503, json: { error: 'temporary_unavailable' } })
+  })
+  const ide = page.getByTestId('agentes-coding-ide')
+  const save = ide.getByTestId('agentes-coding-save')
+  const recheck = ide.getByRole('button', { name: 'Volver a comprobar el proyecto', exact: true })
+  const writes = () => state.requests.filter(r => /^(PUT|POST|PATCH|DELETE) \/codex\//.test(r))
+  try {
+    await trigger.click()
+    await expect(ide).toBeVisible({ timeout: 30_000 })
+    await openFile(page)
+    await expect.poll(() => interrupted).toBeGreaterThan(0)
+    await replaceEditor(page, 'module.exports = 37;\n')
+    await expect(ide.locator('.monaco-editor').first()).toContainText('37')
+  } finally {
+    release.resolve()
+  }
+  await expect(recheck).toBeEnabled({ timeout: 30_000 })
+  await expect(save).toBeDisabled()
+  await expect(ide.getByRole('button', { name: 'app.js', exact: true }).first()).toBeDisabled()
+  await replaceEditor(page, 'module.exports = 41;\n')
+  await expect(ide.locator('.monaco-editor').first()).toContainText('41')
+  await page.keyboard.press('Control+s')
+  expect(state.files['app.js']).toBe('module.exports = 1;\n')
+  expect(writes()).toEqual([])
+  await page.screenshot({ path: info.outputPath('coding-interrupted-project.png'), animations: 'disabled' })
+  retry = true
+  await recheck.click()
+  await expect(recheck).toHaveCount(0)
+  await expect(save).toBeEnabled()
+  await expect(ide.locator('.monaco-editor').first()).toContainText('41')
+  expect(confirmed).toBe(1)
+  expect(writes()).toEqual([])
+  await save.click()
+  await expect.poll(() => state.files['app.js']).toBe('module.exports = 41;\n')
+  await expect(save).toBeDisabled()
+  expect(writes()).toEqual(['PUT /codex/projects/code-project/file'])
   expect(state.errors).toEqual([])
 })
 
@@ -243,18 +180,26 @@ test('preview opens inside the coding panel without leaving the chat', async ({ 
 })
 
 
-test('save conflict preserves the unsaved editor and the remote file', async ({ page }) => {
-  const state = await setup(page)
-  await openFile(page)
-  await replaceEditor(page, 'module.exports = 7;\n')
-  state.files['app.js'] = 'module.exports = 9;\n'
-  await page.getByTestId('agentes-coding-save').click()
-  await expect(page.getByTestId('agentes-coding-ide').getByRole('alert').filter({ hasText: 'El archivo cambió en el proyecto' })).toContainText('El archivo cambió en el proyecto')
-  await expect(page.locator('.monaco-editor').first()).toContainText('7')
-  expect(state.files['app.js']).toBe('module.exports = 9;\n')
-  expect(state.requests).toContain('PUT /codex/projects/code-project/file')
-  expect(state.errors).toEqual([])
-})
+for (const [locale, conflict] of [
+  ['es-PE', 'El archivo cambió en el proyecto. Tu borrador sigue intacto.'],
+  ['en-US', 'The project file changed. Your draft is intact.'],
+] as const) {
+  test.describe(locale, () => {
+    test.use({ locale })
+    test('save conflict preserves the unsaved editor and the remote file', async ({ page }) => {
+      const state = await setup(page)
+      await openFile(page)
+      await replaceEditor(page, 'module.exports = 7;\n')
+      state.files['app.js'] = 'module.exports = 9;\n'
+      await page.getByTestId('agentes-coding-save').click()
+      await expect(page.getByTestId('agentes-coding-ide').getByRole('alert').filter({ hasText: conflict })).toContainText(conflict)
+      await expect(page.locator('.monaco-editor').first()).toContainText('7')
+      expect(state.files['app.js']).toBe('module.exports = 9;\n')
+      expect(state.requests.filter(r => r.startsWith('PUT '))).toEqual(['PUT /codex/projects/code-project/file'])
+      expect(state.errors).toEqual([])
+    })
+  })
+}
 
 test('reload restores the draft with its original revision and rejects remote changes', async ({ page }) => {
   const state = await setup(page)
@@ -265,11 +210,24 @@ test('reload restores the draft with its original revision and rejects remote ch
   await page.goto('/agentes?id=code-chat&code=1', { waitUntil: 'domcontentloaded' })
   await expect(page.getByTestId('agentes-coding-ide')).toBeVisible({ timeout: 90_000 })
   await openFile(page)
-  await expect(page.getByTestId('agentes-coding-ide').getByRole('alert').filter({ hasText: 'Recuperé tu borrador' })).toContainText('Recuperé tu borrador')
+  const warning = page.getByTestId('agentes-coding-ide').getByRole('alert').filter({ hasText: 'Recuperé tu borrador' })
+  await expect(warning).toContainText('El archivo cambió en el proyecto')
   await expect(page.locator('.monaco-editor').first()).toContainText('7')
   await page.getByTestId('agentes-coding-save').click()
-  await expect(page.getByTestId('agentes-coding-ide').getByRole('alert').filter({ hasText: 'El archivo cambió en el proyecto' })).toContainText('El archivo cambió en el proyecto')
+  // Recovery already knows the revision is stale. Save must open a
+  // comparison using another read, without attempting a conflicting PUT.
+  const review = page.getByTestId('coding-file-review')
+  await expect(review).toBeVisible()
+  await expect(review.locator('.monaco-diff-editor').first()).toBeVisible({ timeout: 30_000 })
+  await expect(review).toContainText('revisión manual')
+  await expect(review).toContainText('9')
+  await expect(review).toContainText('7')
+  await expect(page.getByTestId('agentes-coding-save')).toBeDisabled()
+  expect(state.requests.filter(s => s.startsWith('PUT '))).toEqual([])
+  await review.getByRole('button', { name: 'Volver sin cambios' }).click()
+  await expect(page.locator('.monaco-editor').first()).toContainText('7')
   expect(state.files['app.js']).toBe('module.exports = 9;\n')
+  expect(state.requests.filter(s => s.startsWith('PUT '))).toEqual([])
   expect(state.errors).toEqual([])
 })
 
@@ -278,6 +236,25 @@ test('the existing code link stays compatible', async ({ page }) => {
   await openFile(page)
   await expect(page.locator('.monaco-editor').first()).toContainText('1')
   expect(new URL(page.url()).pathname).toBe('/agentes')
+})
+
+test('explicit Coding waits for a real project and a single first turn before opening the editor', async ({ page }) => {
+  const state = await setup(page, { fresh: true, bound: false })
+  await page.getByTestId('workspace-coding').click()
+  await expect(page.getByTestId('workspace-coding')).toHaveAttribute('aria-pressed', 'true')
+  expect(state.requests.filter(request => request.startsWith("POST ") && /chats|projects/.test(request))).toHaveLength(0)
+  const input = page.locator('[data-testid=chat-composer-surface]:visible textarea').last()
+  await input.fill('Créame una web llamada "Café Aurora"')
+  await input.press('Enter')
+  await expect.poll(() => state.generated.length).toBe(1)
+  expect(state.generated[0]).toMatchObject({ chatId: 'code-chat', workspaceMode: 'coding', codingWorkspace: true })
+  await expect(page.getByTestId('agentes-coding-ide')).toBeVisible()
+  await input.fill('Conservar mi borrador')
+  await page.getByTestId('workspace-chat').click()
+  await expect(page.getByTestId('agentes-coding-ide')).toHaveCount(0)
+  await expect(input).toHaveValue('Conservar mi borrador')
+  expect(state.requests.filter(request => request === 'POST /chats')).toHaveLength(1)
+  expect(state.generated).toHaveLength(1)
 })
 
 test('a natural first desktop request creates one named cloud project; reload restores the button and folder with the panel closed', async ({ page }, info) => {
@@ -502,5 +479,317 @@ test('stopping the integrated app does not restart it until the user asks', asyn
   expect(state.requests.filter(r => r === 'POST /codex/projects/code-project/preview/start')).toHaveLength(1)
   expect(state.requests.some(r => /^POST \/agent-computer(?:\/|$)/.test(r))).toBe(false)
   expect(state.loginHandoffRequests.some(r => /[?&]probe=1(?:&|$)/.test(r))).toBe(false)
+  expect(state.errors).toEqual([])
+})
+
+// These checks cross a private Express server with the production routes and
+// runner filesystem helper. See workspace-editor.cjs for the fake boundaries.
+
+diskTest('disk editor reads and verifies the bytes, reports real syntax results and rejects a stale write', async ({ page, request, disk }) => {
+  await writeFile(disk.file, 'module.exports = 1;\n')
+  const url = disk.api + '/codex/projects/code-project/file?path=app.js&editor=true'
+  expect((await request.get(url)).status()).toBe(401)
+  expect((await request.get(url, { headers: { 'x-editor-fixture': 'elsewhere' } })).status()).toBe(404)
+  const state = await setup(page, { editorApi: disk.api })
+  const save = page.getByTestId('agentes-coding-save')
+  const inspect = async (exit: number) => {
+    await page.getByTestId('agentes-coding-pane-terminal').click()
+    await page.getByTestId('agentes-coding-terminal-input').fill('node --check app.js')
+    await page.getByRole('button', { name: 'Ejecutar', exact: true }).click()
+    await expect(page.getByTestId('agentes-coding-terminal-output')).toContainText('Código de salida: ' + exit)
+    await page.getByTestId('agentes-coding-pane-editor').click()
+    await expect(page.locator('.monaco-editor').first()).toBeVisible()
+  }
+  await openFile(page)
+  for (const [content, result] of [['module.exports = ;\n', 1], ['module.exports = "Perú";\n', 0]] as const) {
+    await replaceEditor(page, content)
+    await save.click()
+    await expect.poll(() => readFile(disk.file, 'utf8')).toBe(content)
+    await expect(save).toBeDisabled()
+    await inspect(result)
+  }
+  await replaceEditor(page, 'module.exports = 42;\n')
+  await writeFile(disk.file, 'module.exports = 9;\n')
+  await save.click()
+  await expect(page.getByTestId('agentes-coding-ide').getByRole('alert')).toContainText('El archivo cambió en el proyecto')
+  expect(await readFile(disk.file, 'utf8')).toBe('module.exports = 9;\n')
+  await expect(page.locator('.monaco-editor').first()).toContainText('42')
+  expect(state.requests.filter(req => req.startsWith('PUT '))).toHaveLength(3)
+  expect(state.errors).toEqual([])
+})
+
+diskTest('disk editor stages a three-way suggestion without writing and rechecks a second conflicting revision', async ({ page, disk }, info) => {
+  const base = '\uFEFFconst luz = 1;\r\nconst río = 2;\r\nmodule.exports = luz + río;\r\n'
+  const project = base.replace('río = 2', 'río = 23')
+  const later = project.replace('luz + río', 'luz * río')
+  const local = (v: string) => v.replace('luz = 1', 'luz = 12')
+  await writeFile(disk.file, base)
+  const state = await setup(page, { editorApi: disk.api })
+  const panel = page.getByTestId('agentes-coding-ide')
+  const review = page.getByTestId('coding-file-review')
+  const save = panel.getByTestId('agentes-coding-save')
+  const compare = panel.getByRole('button', { name: 'Comparar versiones' })
+  const writes = () => state.requests.filter(req => req.startsWith('PUT ')).length
+  await openFile(page)
+  await replaceEditor(page, local(base).slice(1))
+  await writeFile(disk.file, project)
+  await page.keyboard.press('Control+s')
+  await expect(compare).toBeVisible()
+  expect(writes()).toBe(1)
+  await compare.click()
+  await expect(review).toBeVisible()
+  await expect(review.locator('.monaco-diff-editor').first()).toBeVisible({ timeout: 30_000 })
+  await expect(review).toContainText('12')
+  await expect(review).toContainText('23')
+  await expect(save).toBeDisabled()
+  await page.screenshot({ path: info.outputPath('editor-compare.png') })
+  await review.getByRole('button', { name: 'Combinar en borrador' }).click()
+  expect(await readFile(disk.file, 'utf8')).toBe(project)
+  expect(writes()).toBe(1)
+  await expect(panel).toContainText('Borrador preparado')
+  await writeFile(disk.file, later)
+  await save.click()
+  await expect(compare).toBeVisible()
+  expect(writes()).toBe(2)
+  expect(await readFile(disk.file, 'utf8')).toBe(later)
+  await compare.click()
+  await review.getByRole('button', { name: 'Combinar en borrador' }).click()
+  await save.click()
+  await expect(panel).toContainText('Guardado y comprobado')
+  expect(await readFile(disk.file, 'utf8')).toBe(local(later))
+  expect(writes()).toBe(3)
+  expect(state.errors).toEqual([])
+})
+
+diskTest('disk editor on mobile keeps overlapping edits separate and asks before dropping the draft', async ({ page, disk }, info) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const remote = 'module.exports = 99;\n'
+  await writeFile(disk.file, 'module.exports = 1;\n')
+  const state = await setup(page, { editorApi: disk.api })
+  const review = page.getByTestId('coding-file-review')
+  const save = page.getByTestId('agentes-coding-save')
+  const compare = page.getByRole('button', { name: 'Comparar versiones' })
+  await openFile(page)
+  await replaceEditor(page, 'module.exports = 77;\n')
+  await writeFile(disk.file, remote)
+  await save.click()
+  await compare.click()
+  await expect(review).toBeVisible()
+  await expect(review.locator('.monaco-diff-editor').first()).toBeVisible({ timeout: 30_000 })
+  await expect(review).toContainText('revisión manual')
+  await expect(review.getByRole('button', { name: 'Combinar en borrador' })).toHaveCount(0)
+  await page.screenshot({ path: info.outputPath('editor-manual-mobile.png') })
+  await review.getByRole('button', { name: 'Volver sin cambios' }).click()
+  await expect(page.locator('.monaco-editor').first()).toContainText('77')
+  await compare.click()
+  const useProject = review.getByRole('button', { name: 'Usar proyecto' })
+  page.once('dialog', dialog => dialog.dismiss())
+  await useProject.click()
+  await expect(review).toBeVisible()
+  page.once('dialog', dialog => dialog.accept())
+  await useProject.click()
+  await expect(page.locator('.monaco-editor').first()).toContainText('99')
+  await expect(save).toBeDisabled()
+  expect(state.requests.filter(req => req.startsWith('PUT '))).toHaveLength(1)
+  expect(await readFile(disk.file, 'utf8')).toBe(remote)
+  expect(state.errors).toEqual([])
+})
+
+for (const [width, dark] of [[1518, false], [1280, true], [320, false]] as const) {
+  test('path picker protects live drafts and distinguishes repeated file names at ' + width, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: width === 320 ? 720 : 960 })
+    await page.addInitScript(theme => localStorage.setItem('theme', theme), dark ? 'dark' : 'light')
+    const state = await setup(page)
+    const ide = page.getByTestId('agentes-coding-ide')
+    const tree = page.getByTestId('agentes-coding-file-tree')
+    const toggle = ide.getByRole('button', { name: /(?:Mostrar|Ocultar) explorador de archivos/ })
+    const launch = ide.getByRole('button', { name: 'Abrir archivo por nombre' })
+    const quick = page.getByTestId('coding-quick-open')
+    const query = quick.getByRole('combobox')
+    const fileRequests = () => state.requests.filter(r => r.endsWith('/code-project/file'))
+    Object.assign(state.files, {
+      'src/api/index.ts': 'export const api = 71',
+      'src/ui/index.ts': [
+        'type Proyecto = { titulo: string, visitas: number }',
+        '',
+        'const proyectos: Proyecto[] = [',
+        '  { titulo: "Notas", visitas: 185 },',
+        '  { titulo: "Galería", visitas: 204 },',
+        '  { titulo: "Clima", visitas: 122 },',
+        ']',
+        '',
+        'export function resumen() {',
+        '  return proyectos',
+        '    .filter(item => item.visitas > 100)',
+        '    .map(item => item.titulo)',
+        '}',
+        '',
+      ].join('\n'),
+      'src/ui/styles.css': 'body { color: #000 }',
+      'index.html': '<main>Galería</main>',
+      'tsconfig.json': '{}',
+      'README.md': '# Prueba',
+    })
+    await expect(tree.getByText('app.js')).toBeVisible()
+    await page.getByTestId('agentes-coding-refresh-files').click()
+    await expect(tree.getByText('index.ts', { exact: true })).toHaveCount(2)
+    await openFile(page)
+    await replaceEditor(page, 'module.exports = 42;')
+    await expect(page.getByTestId('agentes-coding-save')).toBeEnabled()
+    const dialogs: string[] = []
+    let switchApproved = false
+    page.on('dialog', async dialog => {
+      dialogs.push(dialog.message())
+      if (switchApproved) await dialog.accept()
+      else await dialog.dismiss()
+    })
+    // Start with a dirty editor to distinguish local filtering from file I/O.
+    await page.keyboard.press(dark ? 'Meta+p' : 'Control+p')
+    await expect(query).toBeFocused({ timeout: 5000 })
+    await query.fill('app.js')
+    await query.press('Enter')
+    await expect(quick).toHaveCount(0)
+    expect(dialogs).toEqual([])
+    const before = fileRequests()
+    expect(before).toHaveLength(1)
+    await launch.click()
+    await query.fill('archivo[.js')
+    await expect(quick.getByText('Ningún archivo coincide con la búsqueda.')).toBeVisible()
+    await query.press('Enter')
+    await query.fill('index.ts')
+    await expect(quick.getByRole('option')).toHaveText(['src/api/index.ts', 'src/ui/index.ts'])
+    await query.press('ArrowDown')
+    await expect(quick.getByRole('option', { selected: true })).toHaveText('src/ui/index.ts')
+    await quick.evaluate(async node => Promise.allSettled(node.getAnimations().map(animation => animation.finished)))
+    await page.screenshot({ path: info.outputPath('code-paths-' + width + '.png') })
+    await query.press('Escape')
+    await expect(quick).toHaveCount(0)
+    await expect(launch).toBeFocused()
+    await launch.click()
+    await query.fill('api index')
+    await query.press('Enter')
+    await expect(quick).toHaveCount(0)
+    expect(dialogs).toEqual([expect.stringContaining('cambios sin guardar')])
+    await expect(ide.locator('.view-lines').first()).toContainText('42')
+    expect(fileRequests()).toEqual(before)
+    switchApproved = true
+    await launch.click()
+    await query.fill('index.ts')
+    await query.press('ArrowUp')
+    await query.press('Enter')
+    await expect(ide.locator('.view-lines').first()).toContainText('Galería')
+    expect(dialogs).toHaveLength(2)
+    await expect(tree.locator('[aria-current=page]')).toHaveAttribute('title', 'src/ui/index.ts')
+    await expect(ide.getByTestId('coding-path')).toHaveAttribute('title', 'src/ui/index.ts')
+    await expect(ide.locator('.monaco-editor').first()).toHaveClass(dark ? /vs-dark/ : /\bvs\b(?!-dark)/)
+    expect(state.files['app.js']).toBe('module.exports = 1;\n')
+    expect(fileRequests()).toEqual([...before, 'GET /codex/projects/code-project/file'])
+    const editorWidth = async () => (await ide.locator('.monaco-editor').first().boundingBox())!.width
+    const narrow = await editorWidth()
+    await toggle.click()
+    await expect(tree).toBeHidden()
+    await expect.poll(editorWidth).toBeGreaterThan(narrow + 50)
+    await expect(ide.locator('.view-lines').first()).toContainText('Galería')
+    await expect(ide.evaluate(el => el.scrollWidth - el.clientWidth)).resolves.toBeLessThanOrEqual(1)
+    await expect(page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).resolves.toBeLessThanOrEqual(1)
+    if (width > 500) await toggle.click()
+    await page.screenshot({ path: info.outputPath('coding-editor-' + width + '.png') })
+    if (width <= 500) await toggle.click()
+    await expect(tree).toBeVisible()
+    await tree.locator('summary').filter({ hasText: 'ui' }).click()
+    await expect(tree.locator('[aria-current=page]')).toBeHidden()
+    await tree.locator('summary').filter({ hasText: 'ui' }).click()
+    await expect(tree.locator('[aria-current=page]')).toBeVisible()
+    expect(state.errors).toEqual([])
+  })
+}
+
+test('mobile pane controls fit with or without the tree and creating a file is explicit', async ({ page }, info) => {
+  await page.setViewportSize({ width: 320, height: 740 })
+  const state = await setup(page)
+  const ide = page.getByTestId('agentes-coding-ide')
+  await openFile(page)
+  const tree = page.getByTestId('agentes-coding-file-tree')
+  const check = async () => {
+    const first = ide.getByTestId('agentes-coding-pane-editor')
+    await expect.poll(() => first.evaluate(el => el.parentElement!.scrollWidth - el.parentElement!.clientWidth),
+      { timeout: 1500 }).toBeLessThanOrEqual(1)
+    const { x, width } = (await ide.boundingBox())!
+    for (const label of ['Editor', 'Diferencias', 'Cambios', 'Terminal', 'Vista previa']) {
+      const button = ide.getByRole('button', { name: label, exact: true })
+      const area = (await button.boundingBox())!
+      expect(area.x).toBeGreaterThanOrEqual(x)
+      expect(area.x + area.width).toBeLessThanOrEqual(x + width)
+      expect(area.width).toBeGreaterThan(30)
+      expect(area.height).toBeGreaterThan(32)
+    }
+  }
+  await check()
+  const add = tree.getByRole('button', { name: 'Nuevo archivo' })
+  const path = tree.getByRole('textbox', { name: 'Ruta del archivo' })
+  await add.click()
+  await expect(path).toBeFocused()
+  await path.fill('app.js')
+  await path.press('Enter')
+  await expect(ide.getByRole('alert')).toContainText('Ese archivo ya existe')
+  expect(state.files['app.js']).toBe('module.exports = 1;\n')
+  await path.press('Escape')
+  await expect(add).toBeFocused()
+  expect(state.requests.filter(r => r.startsWith('PUT'))).toEqual([])
+  await add.click()
+  await expect(path).toHaveValue('')
+  await path.fill('src/entrada.ts')
+  await path.press('Enter')
+  await expect(page.getByTestId('coding-path')).toHaveAttribute('title', 'src/entrada.ts')
+  expect(state.files['src/entrada.ts']).toBe('')
+  expect(state.requests.filter(r => r === 'PUT /codex/projects/code-project/file')).toHaveLength(1)
+  await expect(path).toBeHidden()
+  await page.screenshot({ path: info.outputPath('coding-new-320.png') })
+  await ide.getByRole('button', { name: 'Ocultar explorador de archivos' }).click()
+  await check()
+  await ide.getByRole('button', { name: 'Diferencias', exact: true }).click()
+  await check()
+  await expect(ide.locator('.monaco-diff-editor').first()).toBeVisible({ timeout: 30_000 })
+  await ide.getByRole('button', { name: 'Editor', exact: true }).click()
+  await expect(ide.locator('.monaco-editor').first()).toBeVisible()
+  expect(state.errors).toEqual([])
+})
+
+diskTest('Git listing preserves Unicode file identity from picker through save on disk', async ({ page, request, disk }) => {
+  const folder = join(disk.file, '..', 'análisis')
+  await mkdir(folder)
+  const target = join(folder, 'Ñandú 2026.ts')
+  const other = join(folder, 'Nandu 2026.ts')
+  const original = 'export const resumen = 277;\n'
+  const control = 'export const resumen = 811;\n'
+  await writeFile(target, original)
+  await writeFile(other, control)
+  // Git can also contain line breaks or invisible margins. Neither must turn
+  // into a second fake path or resolve to its trimmed sibling.
+  await writeFile(join(folder, 'salto\nfantasma.ts'), control)
+  await writeFile(join(folder, 'invisible.ts '), control)
+  const url = disk.api + '/codex/projects/code-project/files'
+  const headers = { 'x-editor-fixture': 'code-user' }
+  const listing = await request.get(url, { headers })
+  expect(listing.status()).toBe(200)
+  expect((await listing.json()).files).toEqual(['análisis/Nandu 2026.ts', 'análisis/Ñandú 2026.ts'])
+  expect(listing.headers()['cache-control']).toBe('no-store')
+  const state = await setup(page, { editorApi: disk.api })
+  const ide = page.getByTestId('agentes-coding-ide')
+  await ide.getByRole('button', { name: 'Abrir archivo por nombre' }).click()
+  const filter = page.getByTestId('coding-quick-open').getByRole('combobox')
+  await filter.fill('n\u0303andu\u0301')
+  await expect(page.getByTestId('coding-quick-open').getByRole('option')).toHaveText('análisis/Ñandú 2026.ts')
+  await filter.press('Enter')
+  await expect(ide.getByTestId('coding-path')).toHaveAttribute('title', 'análisis/Ñandú 2026.ts')
+  // The first file selected via the picker loads Monaco just like openFile().
+  await expect(ide.locator('.monaco-editor').first()).toBeVisible({ timeout: 30_000 })
+  await expect(ide.locator('.view-lines').first()).toContainText('277')
+  const next = 'export const resumen = 408;\n'
+  await replaceEditor(page, next)
+  await page.getByTestId('agentes-coding-save').click()
+  await expect.poll(() => readFile(target, 'utf8')).toBe(next)
+  expect(await readFile(other, 'utf8')).toBe(control)
+  expect(state.requests.filter(req => req.startsWith('PUT '))).toHaveLength(1)
   expect(state.errors).toEqual([])
 })

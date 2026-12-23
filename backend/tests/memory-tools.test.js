@@ -91,3 +91,23 @@ test('wiring: chat toolset loads the memory tools, core-visible names, stage lab
   for (const name of tools.MEMORY_TOOL_NAMES) assert.match(src, new RegExp(`^\\s+${name}: \\(`, 'm'), `stage label for ${name}`);
   assert.match(src, /Abre un tema con `memory_read_topic`, busca con `memory_search`/);
 });
+
+test('agent search shares typed bounds, exact link paths and short-term matching across topics', async () => {
+  const events = [];
+  const ctx = { userId: U, chatId: 'chat-42', onEvent: event => events.push(event) };
+  const search = (query, topic) => tools.memorySearch.execute({ query, topic }, ctx);
+  assert.equal((await search('  ')).ok, false);
+  assert.equal((await search('x'.repeat(201))).error, 'invalid_memory_query');
+  assert.equal((await search(['x'])).ok, false);
+  assert.equal((await search('x\u0000y', 'work')).error, 'invalid_memory_query');
+  assert.equal(events.length, 0);
+  const address = 'https://example.org/' + 'Segmento'.repeat(42);
+  await vault.write(U, { text: 'Diseño de código para el aula', topic: 'project' });
+  await vault.write(U, { text: 'Texto sobre IA', topic: 'tool' });
+  await vault.write(U, { text: address, topic: 'work' });
+  assert.deepEqual((await search('  codigo ', 'project')).results.map(r => r.text), ['Diseño de código para el aula']);
+  assert.deepEqual((await search('IA')).results.map(r => r.text), ['Texto sobre IA']);
+  assert.deepEqual((await search('IA', 'project')).results, []);
+  assert.deepEqual((await search(address, 'work')).results.map(r => r.text), [address]);
+  assert.deepEqual((await search(address.toLowerCase())).results, []);
+});

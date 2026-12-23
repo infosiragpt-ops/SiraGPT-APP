@@ -28,14 +28,16 @@
  * (`pendingTurnReplayState`).
  */
 
-const STORAGE_KEY = 'sira_pending_messages'
+import { isUnboundComposerQueueChatId, readComposerQueueSnapshot } from './chat/composer-queue'
+import { normalizeIdempotencyKey, pendingStorage } from './chat/pending-storage'
+
 const LEADER_KEY_PREFIX = 'sira_pending_retry_leader:'
 
 /**
  * In-flight lease of the tab streaming a turn. Refreshed by a timer AND by
  * stream activity; long enough to survive Chrome's intensive throttling of
  * hidden tabs (chained timers fire about once a minute), short enough that
- * a crashed tab's turn is picked up again within a few minutes.
+ * an unacknowledged turn can be checked again within a few minutes.
  */
 export const TURN_LEASE_TTL_MS = 150_000
 /** Retry-pass leader lease (localStorage fallback when Web Locks are missing or fail). */
@@ -82,7 +84,11 @@ export interface PendingAIRequestEnvelope {
   regenerate?: boolean
   regenerationAttempt?: number
   codingWorkspace?: boolean
+  workspaceMode?: 'chat' | 'coding'
   disableAgentic?: boolean
+  disableWebSearch?: boolean
+  codeReviewProjectId?: string
+  readingExcerpts?: true
   enableWebGrounding?: boolean
   webGroundingQuery?: string
   webSearchMode?: string
@@ -151,48 +157,6 @@ export interface PendingMessage {
 const retryInFlightByOwner = new Map<string, Promise<{ retried: number; stillPending: number }>>()
 
 /* ------------------------------------------------------------------ */
-/*  Storage helpers                                                    */
-/* ------------------------------------------------------------------ */
-
-function getAllRaw(): PendingMessage[] {
-  if (typeof window === 'undefined') return []
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    const parsed = raw ? JSON.parse(raw) : []
-    if (!Array.isArray(parsed)) return []
-    return parsed.map((item) => ({
-      ...item,
-      // Drafts written before stable turn keys shipped use their immutable
-      // pending id. This makes a reload retry the original backend turn.
-      idempotencyKey: normalizeIdempotencyKey(item?.idempotencyKey || item?.turnKey)
-        || String(item?.id || ''),
-    }))
-  } catch {
-    return []
-  }
-}
-
-function normalizeIdempotencyKey(value: unknown): string | null {
-  if (typeof value !== 'string') return null
-  const normalized = value.trim()
-  if (!normalized || normalized.length > 200) return null
-  return normalized
-}
-
-function persistAll(items: PendingMessage[]): void {
-  if (typeof window === 'undefined') return
-  try {
-    if (items.length === 0) {
-      localStorage.removeItem(STORAGE_KEY)
-    } else {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(items))
-    }
-  } catch {
-    // localStorage full — drop quietly
-  }
-}
-
-/* ------------------------------------------------------------------ */
 /*  Public API                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -222,51 +186,57 @@ export function save(
     attempts: 0,
     maxAttempts: 5,
   }
-  const all = getAllRaw()
+  const store = pendingStorage(item.ownerId)
   const now = Date.now()
   // Replace only the same logical turn. Two tabs can legitimately own
   // different keys in one chat; clearing/replacing K1 must never delete K2.
   // Terminal drafts older than a day are never replayed: drop them here so
   // storage does not grow without bound.
-  const filtered = all.filter((message) => !(
+  const filtered = store.rows.filter((message) => !(
     message.chatId === chatId
       && message.idempotencyKey === item.idempotencyKey
       && message.ownerId === item.ownerId
   ) && !isExpiredTerminalDraft(message, now))
-  persistAll([...filtered, item])
+  store.write([...filtered, item])
   return item
 }
 
 /**
- * Mark a pending draft as safe for automatic replay immediately before its
- * first idempotent /ai/generate request. The identity guard prevents a late
- * update from mutating a newer draft for the same chat.
+ * Register a draft known to be safe for automatic replay. Do not promote
+ * an operation that another tab has already dispatched or settled.
  */
 export function enableAutomaticRetry(
   chatId: string,
   idempotencyKey: string,
   intentOverride: string,
   requestEnvelope: PendingAIRequestEnvelope,
-  ownerId?: string,
+  target?: TurnTarget,
 ): PendingMessage | undefined {
-  const normalizedOwner = ownerId?.trim() || null
-  let updatedItem: PendingMessage | undefined
-  const updated = getAllRaw().map((item) => {
-    if (
-      item.chatId !== chatId
-      || item.idempotencyKey !== idempotencyKey
-      || (normalizedOwner && item.ownerId !== normalizedOwner)
-    ) return item
-    updatedItem = {
-      ...item,
-      intentOverride,
-      retryPolicy: 'automatic',
-      requestEnvelope: { ...requestEnvelope },
+  return updateTurn(chatId, idempotencyKey, target, item => item.terminalKind ? null : ({
+    ...item, intentOverride, retryPolicy: 'automatic', requestEnvelope: { ...requestEnvelope },
+  }))
+}
+
+/**
+ * Write a pause BEFORE opening the connection. A tab may disappear after
+ * dispatch, or lose storage access as the acknowledgement arrives. Neither
+ * an expired lease nor a temporarily empty chat proves the question was lost.
+ */
+export function prepareTurnDispatch(
+  chatId: string,
+  idempotencyKey: string,
+  intentOverride: string,
+  requestEnvelope: PendingAIRequestEnvelope,
+  target: { ownerId: string; expected?: PendingMessage },
+): PendingMessage | undefined {
+  return updateTurn(chatId, idempotencyKey, target, item => {
+    if (item.terminalKind && item.terminalKind !== 'context') return null
+    if (isTurnLeaseLive(item) && item.inFlightTabId !== TAB_ID) return null
+    return {
+      ...item, intentOverride, requestEnvelope: { ...requestEnvelope },
+      retryPolicy: 'manual', terminalKind: 'turn_dispatching', nextRetryAt: undefined,
     }
-    return updatedItem
   })
-  if (updatedItem) persistAll(updated)
-  return updatedItem
 }
 
 /** Build the exact replayable /ai/generate body from durable turn state. */
@@ -323,6 +293,10 @@ export function findPendingTurnMatch(
   }
 }
 
+function isTaskMessage(metadata: Record<string, unknown>): boolean {
+  return metadata.source === 'agent-task' || metadata.source === 'agent-task-user'
+}
+
 function turnIdentityMatcher(
   pending: Pick<PendingMessage, 'idempotencyKey' | 'turnKey' | 'streamId'>,
 ): (message: { metadata?: unknown }) => boolean {
@@ -330,8 +304,10 @@ function turnIdentityMatcher(
   const legacyStreamId = normalizeIdempotencyKey(pending.streamId || pending.turnKey)
   return (message) => {
     const metadata = parseMetadata(message?.metadata)
+    if (isTaskMessage(metadata)) return false
     const storedIdempotencyKey = normalizeIdempotencyKey(metadata.idempotencyKey)
-    if (idempotencyKey && storedIdempotencyKey === idempotencyKey) return true
+    // Only legacy rows without a key can fall back to the transport id.
+    if (idempotencyKey && metadata.idempotencyKey != null) return storedIdempotencyKey === idempotencyKey
     if (!legacyStreamId) return false
     return normalizeIdempotencyKey(metadata.streamId) === legacyStreamId
       || storedIdempotencyKey === legacyStreamId
@@ -361,7 +337,12 @@ export function pendingTurnReplayState(
     const message = messages[index]
     const role = String(message?.role || '').toUpperCase()
     if (role === 'USER') return 'superseded'
-    if (role === 'ASSISTANT' && !matchesIdentity(message)) return 'answered'
+    if (role === 'ASSISTANT' && !matchesIdentity(message)) {
+      // A regeneration without its own key can answer this question. An
+      // independent task or another keyed answer only stops the old replay.
+      const metadata = parseMetadata(message?.metadata)
+      return isTaskMessage(metadata) || metadata.idempotencyKey != null ? 'superseded' : 'answered'
+    }
   }
   return 'replay'
 }
@@ -394,22 +375,70 @@ function parseMetadata(value: unknown): Record<string, unknown> {
   }
 }
 
-export function clear(chatId: string): void {
-  const all = getAllRaw()
-  const filtered = all.filter((m) => m.chatId !== chatId)
-  persistAll(filtered)
+// A blocked write must not turn a user's Delete into a new generation.
+// Retain only identities, never prompts, for at most the auto-replay window.
+const failedDiscards = new Map<string, { at: number; ids?: Set<string> }>()
+const discardKey = (owner: string, chat: string) => JSON.stringify([owner, chat])
+const discardedTurn = (row: PendingMessage) => JSON.stringify([row.id, row.idempotencyKey, row.streamId, row.createdAt])
+const MAX_DISCARDS = 512 // Maximum number of persisted turns on this device.
+
+export function clear(chatId: string, ownerId?: string): void {
+  const store = pendingStorage(ownerId)
+  const cleared = store.write(store.rows.filter(message => message.chatId !== chatId))
+  if (!ownerId) return
+  const key = discardKey(ownerId, chatId)
+  failedDiscards.delete(key)
+  if (cleared) return
+  const at = Date.now()
+  for (const [id, entry] of failedDiscards) {
+    if (at - entry.at > AUTO_REPLAY_MAX_AGE_MS) failedDiscards.delete(id)
+  }
+  // Bound even repeated deletes during a prolonged storage outage.
+  if (failedDiscards.size >= MAX_DISCARDS) failedDiscards.delete(failedDiscards.keys().next().value!)
+  const ids = new Set(store.rows.filter(row => row.chatId === chatId).map(discardedTurn))
+  failedDiscards.set(key, { at, ids: ids.size ? ids : undefined })
 }
 
-export function clearTurn(chatId: string, idempotencyKey: string, ownerId?: string): void {
-  const normalizedKey = normalizeIdempotencyKey(idempotencyKey)
-  if (!normalizedKey) return
-  const normalizedOwner = ownerId?.trim() || null
-  const filtered = getAllRaw().filter((message) => !(
-    message.chatId === chatId
-      && message.idempotencyKey === normalizedKey
-      && (!normalizedOwner || message.ownerId === normalizedOwner)
-  ))
-  persistAll(filtered)
+/** Retry only the original removal, not a new draft under a reused turn key. */
+export function retryPendingDiscard(chatId: string, ownerId: string, candidate?: PendingMessage): boolean {
+  const key = discardKey(ownerId, chatId)
+  const stop = failedDiscards.get(key)
+  if (!stop) return false
+  if (Date.now() - stop.at > AUTO_REPLAY_MAX_AGE_MS) {
+    failedDiscards.delete(key)
+    return false
+  }
+  const inChat = (row: PendingMessage) => row.ownerId === ownerId && row.chatId === chatId
+  const matches = (row: PendingMessage) => inChat(row) &&
+    (stop.ids ? stop.ids.has(discardedTurn(row)) : Date.parse(row.createdAt) < stop.at)
+  // No initial read and no reliable creation order: do not remove or send
+  // an ambiguous draft, including one created in the very same millisecond.
+  const uncertain = (row: PendingMessage) => !stop.ids && inChat(row) &&
+    (!Number.isFinite(Date.parse(row.createdAt)) || Date.parse(row.createdAt) === stop.at)
+  if (candidate && !matches(candidate)) return uncertain(candidate)
+  const store = pendingStorage(ownerId)
+  const kept = store.rows.filter(row => !matches(row))
+  if (store.write(kept) && !kept.some(uncertain)) failedDiscards.delete(key)
+  return true
+}
+
+// Older callers refer to the current turn by owner. Stream callbacks bind
+// to a particular draft and must never acquire a later version of its key.
+type TurnTarget = string | { ownerId: string; expected?: PendingMessage }
+
+function boundTurn(chatId: string, key: string, target?: TurnTarget) {
+  const scope = typeof target === 'string' ? target : target?.ownerId
+  const store = pendingStorage(scope, chatId, key)
+  const matches = (row: PendingMessage) => row.chatId === chatId && row.idempotencyKey === key &&
+    (typeof target !== 'object' || (!!target.expected && samePendingSubmission(row, target.expected)))
+  return { store, matches }
+}
+
+export function clearTurn(chatId: string, idempotencyKey: string, target?: TurnTarget): void {
+  const key = normalizeIdempotencyKey(idempotencyKey)
+  if (!key) return
+  const { store, matches } = boundTurn(chatId, key, target)
+  store.write(store.rows.filter(row => !matches(row)))
 }
 
 /**
@@ -424,13 +453,14 @@ export function clearTurnsForMessages(
   const keys = new Set(turnKeysOfMessages(messages))
   if (keys.size === 0) return 0
   const normalizedOwner = ownerId?.trim() || null
-  const all = getAllRaw()
+  const store = pendingStorage(ownerId)
+  const all = store.rows
   const kept = all.filter((message) => !(
     message.chatId === chatId
       && keys.has(message.idempotencyKey)
       && (!normalizedOwner || message.ownerId === normalizedOwner)
   ))
-  if (kept.length !== all.length) persistAll(kept)
+  if (kept.length !== all.length && !store.write(kept)) return 0
   return all.length - kept.length
 }
 
@@ -446,8 +476,9 @@ export function supersedeOtherTurns(
 ): number {
   const keep = normalizeIdempotencyKey(keepIdempotencyKey)
   const normalizedOwner = ownerId?.trim() || null
+  const store = pendingStorage(ownerId)
   let changed = 0
-  const next = getAllRaw().map((item) => {
+  const next = store.rows.map((item) => {
     if (
       item.chatId !== chatId
       || item.idempotencyKey === keep
@@ -463,7 +494,7 @@ export function supersedeOtherTurns(
       nextRetryAt: undefined,
     }
   })
-  if (changed > 0) persistAll(next)
+  if (changed > 0 && !store.write(next)) return 0
   return changed
 }
 
@@ -472,24 +503,24 @@ export function getTurn(chatId: string, idempotencyKey: string, ownerId?: string
   const normalizedKey = normalizeIdempotencyKey(idempotencyKey)
   if (!normalizedKey) return undefined
   const normalizedOwner = ownerId?.trim() || null
-  return getAllRaw().find((message) => (
+  return pendingStorage(ownerId, chatId, normalizedKey).rows.find((message) => (
     message.chatId === chatId
       && message.idempotencyKey === normalizedKey
       && (!normalizedOwner || message.ownerId === normalizedOwner)
   ))
 }
 
-export function getForChat(chatId: string): PendingMessage | undefined {
-  const matches = getAllRaw().filter((message) => message.chatId === chatId)
+export function getForChat(chatId: string, ownerId?: string): PendingMessage | undefined {
+  const matches = pendingStorage(ownerId).rows.filter((message) => message.chatId === chatId)
   return matches[matches.length - 1]
 }
 
-export function getAll(): PendingMessage[] {
-  return getAllRaw()
+export function getAll(ownerId?: string): PendingMessage[] {
+  return pendingStorage(ownerId).rows
 }
 
-export function count(): number {
-  return getAllRaw().length
+export function count(ownerId?: string): number {
+  return pendingStorage(ownerId).rows.length
 }
 
 /* ------------------------------------------------------------------ */
@@ -499,28 +530,21 @@ export function count(): number {
 function updateTurn(
   chatId: string,
   idempotencyKey: string,
-  ownerId: string | undefined,
+  target: TurnTarget | undefined,
   update: (item: PendingMessage) => PendingMessage | null,
 ): PendingMessage | undefined {
   const normalizedKey = normalizeIdempotencyKey(idempotencyKey)
   if (!normalizedKey) return undefined
-  const normalizedOwner = ownerId?.trim() || null
+  const { store, matches } = boundTurn(chatId, normalizedKey, target)
   let updatedItem: PendingMessage | undefined
-  let changed = false
-  const next = getAllRaw().map((item) => {
-    if (
-      item.chatId !== chatId
-      || item.idempotencyKey !== normalizedKey
-      || (normalizedOwner && item.ownerId !== normalizedOwner)
-    ) return item
+  const next = store.rows.map((item) => {
+    if (!matches(item)) return item
     const updated = update(item)
     if (!updated) return item
-    changed = true
     updatedItem = updated
     return updated
   })
-  if (changed) persistAll(next)
-  return updatedItem
+  return updatedItem && store.write(next) ? updatedItem : undefined
 }
 
 /**
@@ -530,12 +554,12 @@ function updateTurn(
 export function markTurnInFlight(
   chatId: string,
   idempotencyKey: string,
-  ownerId?: string,
+  target?: TurnTarget,
   tabId: string = TAB_ID,
   ttlMs: number = TURN_LEASE_TTL_MS,
 ): PendingMessage | undefined {
   const until = Date.now() + Math.max(1_000, ttlMs)
-  return updateTurn(chatId, idempotencyKey, ownerId, (item) => ({
+  return updateTurn(chatId, idempotencyKey, target, (item) => ({
     ...item,
     inFlightUntil: until,
     inFlightTabId: tabId,
@@ -546,12 +570,12 @@ export function markTurnInFlight(
 export function refreshTurnLease(
   chatId: string,
   idempotencyKey: string,
-  ownerId?: string,
+  target?: TurnTarget,
   tabId: string = TAB_ID,
   ttlMs: number = TURN_LEASE_TTL_MS,
 ): PendingMessage | undefined {
   const now = Date.now()
-  return updateTurn(chatId, idempotencyKey, ownerId, (item) => {
+  return updateTurn(chatId, idempotencyKey, target, (item) => {
     if (isTurnLeaseLive(item, now) && item.inFlightTabId !== tabId) return null
     return { ...item, inFlightUntil: now + Math.max(1_000, ttlMs), inFlightTabId: tabId }
   })
@@ -561,10 +585,10 @@ export function refreshTurnLease(
 export function releaseTurnLease(
   chatId: string,
   idempotencyKey: string,
-  ownerId?: string,
+  target?: TurnTarget,
   tabId: string = TAB_ID,
 ): PendingMessage | undefined {
-  return updateTurn(chatId, idempotencyKey, ownerId, (item) => {
+  return updateTurn(chatId, idempotencyKey, target, (item) => {
     if (item.inFlightTabId && item.inFlightTabId !== tabId) return null
     if (item.inFlightUntil === undefined && item.inFlightTabId === undefined) return null
     const { inFlightUntil: _until, inFlightTabId: _tab, ...rest } = item
@@ -591,7 +615,7 @@ export function isTurnLeasedByAnotherTab(
   const normalizedKey = normalizeIdempotencyKey(idempotencyKey)
   if (!normalizedKey) return false
   const normalizedOwner = ownerId?.trim() || null
-  return getAllRaw().some((item) => (
+  return pendingStorage(ownerId, chatId, normalizedKey).rows.some((item) => (
     item.chatId === chatId
       && item.idempotencyKey === normalizedKey
       && (!normalizedOwner || item.ownerId === normalizedOwner)
@@ -608,11 +632,11 @@ export function isTurnLeasedByAnotherTab(
 export function markTurnTerminal(
   chatId: string,
   idempotencyKey: string,
-  ownerId: string | undefined,
+  target: TurnTarget | undefined,
   kind: string,
 ): PendingMessage | undefined {
   const reason = String(kind || 'terminal').slice(0, 80)
-  return updateTurn(chatId, idempotencyKey, ownerId, (item) => ({
+  return updateTurn(chatId, idempotencyKey, target, (item) => ({
     ...item,
     retryPolicy: 'manual',
     terminalKind: reason,
@@ -628,16 +652,21 @@ export function markTurnTerminal(
 export function scheduleTurnRetry(
   chatId: string,
   idempotencyKey: string,
-  ownerId: string | undefined,
+  target: TurnTarget | undefined,
   options: { retryAfterMs?: number | null; minDelayMs?: number; lastError?: string } = {},
 ): PendingMessage | undefined {
   const hint = Number(options.retryAfterMs)
   const hintMs = Number.isFinite(hint) && hint > 0 ? Math.min(PENDING_RETRY_MAX_DELAY_MS, hint) : 0
   const delayMs = Math.min(PENDING_RETRY_MAX_DELAY_MS, Math.max(hintMs, options.minDelayMs ?? 0))
-  return updateTurn(chatId, idempotencyKey, ownerId, (item) => {
-    if (item.terminalKind) return null
+  return updateTurn(chatId, idempotencyKey, target, (item) => {
+    // Only the caller still owning this version of a dispatch may release
+    // its pause. Never undo an acknowledgement, a stop or a tool marker.
+    const dispatch = item.terminalKind === 'turn_dispatching' && typeof target === 'object' &&
+      target.expected?.terminalKind === 'turn_dispatching' && (!item.inFlightTabId || item.inFlightTabId === TAB_ID)
+    if (item.terminalKind && !dispatch) return null
     return {
       ...item,
+      ...(dispatch && { retryPolicy: 'automatic' as const, terminalKind: undefined }),
       nextRetryAt: new Date(Date.now() + delayMs).toISOString(),
       ...(hintMs > 0 ? { retryAfterMs: hintMs } : {}),
       ...(options.lastError ? { lastError: String(options.lastError).slice(0, 80) } : {}),
@@ -649,6 +678,16 @@ function isExpiredTerminalDraft(item: PendingMessage, now: number): boolean {
   if (!item.terminalKind) return false
   const created = Date.parse(item.createdAt)
   return Number.isFinite(created) && now - created > TERMINAL_DRAFT_TTL_MS
+}
+
+/** A scoped, current draft whose delivery can be checked, never reissued. */
+export function canCheckPendingTurn(item: PendingMessage, owner: string, chatId: string): boolean {
+  return !!owner && item.ownerId === owner && item.chatId === chatId &&
+    !!item.idempotencyKey && typeof item.content === 'string' && !!item.content.trim() &&
+    item.retryPolicy === 'manual' && Number.isFinite(Date.parse(item.createdAt)) &&
+    !isExpiredTerminalDraft(item, Date.now()) &&
+    (item.terminalKind === 'turn_dispatching' || item.terminalKind === 'turn_accepted' ||
+      item.terminalKind === 'unconfirmed' || item.terminalKind === 'turn_in_progress')
 }
 
 function isTooOldForAutoReplay(item: PendingMessage, now: number): boolean {
@@ -778,24 +817,45 @@ export async function retryAll(
   return retryPromise
 }
 
+// Older tabs wrote both a composer queue item and a separate automatic
+// pending message. Retire that second replay route even if the composer
+// later removes the original queue item. Never mutate the queue here.
+export function deferComposerQueueReplay(item: PendingMessage): boolean {
+  if (!item.ownerId || !item.idempotencyKey) return false
+  const queue = readComposerQueueSnapshot(item.ownerId)
+  // Re-check once the queue is readable. Do not spend a retry or permanently
+  // reclassify a direct message just because its composer state is uncertain.
+  if (!queue) return true
+  if (!queue.some(row => row.idempotencyKey === item.idempotencyKey &&
+    (row.chatId === item.chatId || isUnboundComposerQueueChatId(row.chatId)))) return false
+  if (!item.terminalKind) markTurnTerminal(item.chatId, item.idempotencyKey, item.ownerId, 'composer_queue')
+  return true
+}
+
 async function retryAllInternal(
   sendFn: (msg: PendingMessage) => Promise<PendingRetryResult | boolean>,
   options: PendingRetryOptions,
 ): Promise<{ retried: number; stillPending: number }> {
-  const items = getAllRaw()
+  const items = pendingStorage(options.ownerId).rows
   if (items.length === 0) return { retried: 0, stillPending: 0 }
 
   let retried = 0
   let stillPending = 0
   const now = Date.now()
-  const ownerId = options.ownerId?.trim() || null
 
   for (const item of items) {
-    if (ownerId && item.ownerId !== ownerId) {
-      stillPending++
+    // A preceding attempt may have awaited network I/O. Recheck the
+    // exact row before spending an attempt or retiring a queue entry.
+    const fresh = getTurn(item.chatId, item.idempotencyKey, item.ownerId)
+    if (!fresh || JSON.stringify(fresh) !== JSON.stringify(item)) {
+      if (fresh) stillPending++
       continue
     }
-    if (item.attempts >= item.maxAttempts) {
+    if (item.ownerId && retryPendingDiscard(item.chatId, item.ownerId, item)) {
+      if (getTurn(item.chatId, item.idempotencyKey, item.ownerId)) stillPending++
+      continue
+    }
+    if (item.attempts >= item.maxAttempts || deferComposerQueueReplay(item)) {
       stillPending++
       continue
     }
@@ -818,8 +878,8 @@ async function retryAllInternal(
           : result
       if (disposition === 'success') {
         // Remove from storage on success
-        const all = getAllRaw()
-        persistAll(all.filter((m) => m.id !== item.id))
+        const store = pendingStorage(item.ownerId, item.chatId, item.idempotencyKey)
+        store.write(store.rows.filter(candidate => !samePendingSubmission(candidate, item)))
         retried++
       } else if (disposition === 'defer') {
         // The original stream may still own this turn, or this draft belongs
@@ -842,8 +902,17 @@ async function retryAllInternal(
 }
 
 function countPendingFor(ownerId?: string): number {
-  const owner = ownerId?.trim() || null
-  return getAllRaw().filter((item) => !owner || item.ownerId === owner).length
+  return count(ownerId)
+}
+
+/** An old callback never owns the replacement of an earlier draft. */
+export function samePendingSubmission(current: PendingMessage, sent: PendingMessage): boolean {
+  return current.id === sent.id && current.ownerId === sent.ownerId &&
+    current.chatId === sent.chatId && current.idempotencyKey === sent.idempotencyKey &&
+    current.streamId === sent.streamId && current.content === sent.content &&
+    current.createdAt === sent.createdAt && current.intentOverride === sent.intentOverride &&
+    JSON.stringify(current.fileIds) === JSON.stringify(sent.fileIds) &&
+    JSON.stringify(current.requestEnvelope) === JSON.stringify(sent.requestEnvelope)
 }
 
 /**
@@ -852,8 +921,8 @@ function countPendingFor(ownerId?: string): number {
  * that (nor resurrect a draft that was cleared).
  */
 function persistRetryFailure(item: PendingMessage, lastError?: string): void {
-  const all = getAllRaw()
-  const current = all.find((m) => m.id === item.id)
+  const store = pendingStorage(item.ownerId, item.chatId, item.idempotencyKey)
+  const current = store.rows.find(candidate => samePendingSubmission(candidate, item))
   if (!current) return
   const failedItem = markRetryFailure(current, lastError ?? current.lastError)
   const delayed = withRetryDelay(failedItem)
@@ -861,7 +930,7 @@ function persistRetryFailure(item: PendingMessage, lastError?: string): void {
   const next = Number.isFinite(scheduledAt) && scheduledAt > Date.parse(delayed.nextRetryAt || '')
     ? { ...delayed, nextRetryAt: current.nextRetryAt }
     : delayed
-  persistAll(all.map((m) => (m.id === item.id ? next : m)))
+  store.write(store.rows.map(row => row === current ? next : row))
 }
 
 /**
@@ -888,7 +957,7 @@ export function subscribeOnlineRetry(
     const now = Date.now()
     const boundedRecheckMs = 5_000
     const ownerId = options.ownerId?.trim() || null
-    const nextAt = getAllRaw()
+    const nextAt = pendingStorage(options.ownerId).rows
       .filter((item) => (
         item.retryPolicy === 'automatic'
           && (!ownerId || item.ownerId === ownerId)

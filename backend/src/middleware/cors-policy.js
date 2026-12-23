@@ -197,7 +197,26 @@ function createCredentialedCorsOptions(allowed) {
   };
 }
 
+// Only generation responses carry a cursor bound to an authenticated user
+// and chat. Reuse the same origin check for those responses and leave
+// preflights and the exposed headers of all other routes untouched.
+function createCredentialedCorsDelegate(allowed) {
+  const defaults = createCredentialedCorsOptions(allowed);
+  const stream = {
+    ...defaults,
+    exposedHeaders: ['X-Stream-Id', 'X-Stream-Cursor', 'X-Stream-Replay'],
+  };
+  return (req, callback) => {
+    const recovery = req.headers.origin && (
+      (req.method === 'POST' && req.path === '/api/ai/generate') ||
+      (req.method === 'GET' && req.path === '/api/ai/generate/replay')
+    );
+    callback(null, recovery ? stream : defaults);
+  };
+}
+
 module.exports = {
+  createCredentialedCorsDelegate,
   createCredentialedCorsOptions,
   resolveAllowedOrigins,
   makeOriginCallback,

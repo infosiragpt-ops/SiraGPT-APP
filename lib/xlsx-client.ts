@@ -4,9 +4,18 @@
 // extensive typings but we only need this surface — keeping the boundary tight.
 type ExcelJSWorksheet = {
   name: string
+  state?: string
   addRows(rows: unknown[][]): void
+  getColumn(n: number): { numFmt: string; width: number }
   columns: Array<{ width: number }>
-  getRow(n: number): { font: { bold: boolean } }
+  views?: Array<{ state: "frozen"; ySplit: number }>
+  autoFilter?: { from: { row: number; column: number }; to: { row: number; column: number } }
+  getRow(n: number): {
+    font: { bold: boolean; color?: { argb: string } }
+    height?: number
+    alignment?: { vertical: "top"; wrapText: true }
+    fill?: { type: "pattern"; pattern: "solid"; fgColor: { argb: string } }
+  }
   getCell(address: string): { value: unknown }
   // exceljs uses Iterable-like API; consumers may iterate rows/columns dynamically
   eachRow?(callback: (row: unknown, rowNumber: number) => void): void
@@ -17,6 +26,7 @@ type ExcelJSWorksheet = {
 type ExcelJSWorkbook = {
   creator: string
   created: Date
+  calcProperties: { fullCalcOnLoad: boolean }
   worksheets: ExcelJSWorksheet[]
   xlsx: {
     load(buffer: ArrayBuffer): Promise<void>
@@ -61,10 +71,23 @@ export function xlsxCellToText(cell: unknown): string {
   return String(cell)
 }
 
+type PreviewCell = { readonly value: unknown; readonly result?: unknown }
+
+// ExcelJS may omit zero and false when copying a formula into cell.value
+// or row.values. The actual cell still has its cached result. Both views
+// read from the same workbook, after pending results have been removed.
+export function xlsxDisplayValue(cell: PreviewCell) {
+  const raw = cell.value
+  if (!raw || typeof raw !== "object" || !("formula" in raw || "sharedFormula" in raw)) return raw
+  return (raw as XlsxCellLike).result ?? cell.result ?? raw
+}
+
 export function xlsxRowToValues(row: unknown, maxColumns = 80): string[] {
-  const r = row as { values?: unknown[] } | null | undefined
-  const values = Array.isArray(r?.values) ? r!.values!.slice(1, maxColumns + 1) : []
-  return values.map(xlsxCellToText)
+  const r = row as { values?: unknown[]; getCell?: (column: number) => PreviewCell } | null | undefined
+  const values = r?.values
+  if (!Array.isArray(values)) return []
+  return values.slice(1, maxColumns + 1).map((value, i) =>
+    xlsxCellToText(xlsxDisplayValue(r?.getCell?.(i + 1) ?? { value })))
 }
 
 // Browser budgets; read the directory before a ZIP reader allocates entries.
@@ -181,7 +204,13 @@ export function assertXlsxPreviewBounds(buffer: ArrayBuffer): Map<string, number
   return parts
 }
 
-async function boundedWorkbookZip(buffer: ArrayBuffer) {
+// Shared by the offline Office copy editor. Preserve all package parts here.
+// Drawing removal is a separate last-resort path for read-only previews.
+export async function boundedWorkbookZip(buffer: ArrayBuffer, mode: "preview" | "copy" = "preview") {
+  return boundedArchive(buffer, mode)
+}
+
+async function boundedArchive(buffer: ArrayBuffer, mode: "preview" | "copy" | "calculation") {
   const declared = assertXlsxPreviewBounds(buffer)
   const mod = await import("jszip"), zip = await (mod.default || mod).loadAsync(buffer)
   if (Object.keys(zip.files).length !== declared.size) throw xlsxPreviewError()
@@ -190,6 +219,8 @@ async function boundedWorkbookZip(buffer: ArrayBuffer) {
     const file = zip.files[name]
     if (!file) throw xlsxPreviewError()
     if (file.dir) { if (size) throw xlsxPreviewError(); continue }
+    // A validated Studio copy needs only the workbook flag at delivery.
+    if (mode === "calculation" && name !== "xl/workbook.xml") continue
     // JSZip's streaming API lets us stop before accumulating a forged size.
     const content = await new Promise<Uint8Array>((resolve, reject) => {
       const chunks: Uint8Array[] = []
@@ -225,7 +256,9 @@ async function boundedWorkbookZip(buffer: ArrayBuffer) {
       if ([cells, strings, rows, rowSpan, columnSpan].some(value => value > XLSX_MAX_CELLS)) throw xlsxPreviewError(true)
     }
     // All retry paths receive bounded STORE bytes, never original compression.
-    zip.file(name, content, { binary: true, createFolders: false, compression: "STORE" })
+    // Compress validated data for downloads, except the ODF mimetype marker.
+    const compression = mode === "copy" && name !== "mimetype" ? "DEFLATE" : "STORE"
+    zip.file(name, content, { binary: true, createFolders: false, compression })
   }
   return zip
 }
@@ -236,12 +269,17 @@ async function boundedWorkbookZip(buffer: ArrayBuffer) {
 // only renders tabular data, so we strip xl/drawings + xl/charts (and the
 // <drawing/> references in each sheet) from the zip before handing the bytes
 // to ExcelJS. Recovery only uses the archive already checked and bounded above.
-async function stripWorkbookDrawings(zip: Awaited<ReturnType<typeof boundedWorkbookZip>>, safeBytes: ArrayBuffer): Promise<ArrayBuffer> {
+async function stripWorkbookDrawings(source: Awaited<ReturnType<typeof boundedWorkbookZip>>) {
   // Charts, drawings AND table parts all crash ExcelJS's reader when written
   // by other engines (openpyxl): drawings → "r.anchors", tables → undefined
   // entry in value.tables. The preview only needs cell data.
-  const doomed = zip.file(/^xl\/(drawings|charts|tables)\//)
-  if (doomed.length === 0) return safeBytes
+  const doomed = source.file(/^xl\/(drawings|charts|tables)\//)
+  if (doomed.length === 0) return null
+  // Keep the validated archive for a possible retry. JSZip replaces entries
+  // on file(name, data) and remove, so only its path table needs a copy.
+  const mod = await import("jszip")
+  const zip = new (mod.default || mod)()
+  zip.files = Object.assign(Object.create(null), source.files)
   for (const entry of doomed) zip.remove(entry.name)
   const sheetNames = Object.keys(zip.files).filter((n) => /^xl\/worksheets\/sheet\d+\.xml$/.test(n))
   for (const name of sheetNames) {
@@ -264,48 +302,103 @@ async function stripWorkbookDrawings(zip: Awaited<ReturnType<typeof boundedWorkb
   return zip.generateAsync({ type: "arraybuffer", compression: "STORE" })
 }
 
+async function pendingCalculation(zip: import("jszip")) {
+  const part = zip.file("xl/workbook.xml")
+  if (!part) throw xlsxPreviewError()
+  const xml = await part.async("string")
+  if (!xml.includes("calcCompleted")) return false
+  if (/<!DOCTYPE|<!ENTITY|<\?xml-stylesheet/i.test(xml)) throw xlsxPreviewError()
+  const book = new DOMParser().parseFromString(xml, "application/xml")
+  const fields = book.getElementsByTagNameNS("*", "calcPr")
+  if (book.getElementsByTagName("parsererror").length || fields.length > 1) throw xlsxPreviewError()
+  const state = fields[0]?.getAttribute("calcCompleted")
+  if (state == null || /^(?:1|true)$/i.test(state.trim())) return false
+  if (!/^(?:0|false)$/i.test(state.trim())) throw xlsxPreviewError()
+  return true
+}
+
+/** Check the exact XLSX bytes selected for delivery, including adopted copies. */
+export async function xlsxCalculationPending(buffer: ArrayBuffer) {
+  return pendingCalculation(await boundedArchive(buffer, "calculation"))
+}
+
 export async function readXlsxPreview(buffer: ArrayBuffer) {
   const bounded = await boundedWorkbookZip(buffer)
+  const pending = await pendingCalculation(bounded)
+  if (pending) await (await import("./documents/workbook-calculation")).maskPendingResults(bounded, xlsxPreviewError)
   // Inspect the validated original package before the cell-reader copy drops drawings.
   const hasVisualObjects = Object.keys(bounded.files).some(name => /^xl\/(?:charts|drawings)\/[^/]+\.xml$/i.test(name))
-  const safeBytes = await bounded.generateAsync({ type: "arraybuffer", compression: "STORE" })
-  const ExcelJS = await loadExcelJS()
-  const workbook = new ExcelJS.Workbook()
-  let bytes = safeBytes
-  try {
-    bytes = await stripWorkbookDrawings(bounded, safeBytes)
-  } catch {
-    // Cosmetic sanitization can fail. Safety validation above cannot fall back.
-  }
-  try {
+  const safeBytes = () => bounded.generateAsync({ type: "arraybuffer", compression: "STORE" })
+  const [ExcelJS, preview] = await Promise.all([
+    loadExcelJS(),
+    stripWorkbookDrawings(bounded).catch(() => null).then(async stripped => ({
+      bytes: stripped ?? await safeBytes(), stripped: stripped !== null,
+    })),
+  ])
+  const load = async (bytes: ArrayBuffer) => {
+    const workbook = new ExcelJS.Workbook()
     await workbook.xlsx.load(bytes)
-  } catch (err) {
-    if (bytes === safeBytes) throw err
-    // Sanitised bytes failed for another reason — try the original once.
-    await workbook.xlsx.load(safeBytes)
+    return { workbook, hasVisualObjects, pending }
   }
-  return { workbook, hasVisualObjects }
+  try {
+    return await load(preview.bytes)
+  } catch (error) {
+    if (!preview.stripped) throw error
+    // Materialise the full validated copy only after the drawing-free one
+    // fails. Use a fresh workbook so partial cells cannot leak into this load.
+    return load(await safeBytes())
+  }
 }
 
 export async function readXlsxWorkbook(buffer: ArrayBuffer) {
   return (await readXlsxPreview(buffer)).workbook
 }
 
-export async function createXlsxBlob(rows: unknown[][], sheetName = "Data") {
+export async function createXlsxBlob(rows: unknown[][], sheetName = "Data", options?: { filterHeader?: boolean }) {
+  return createXlsxSheets([{ name: sheetName, rows }], options)
+}
+
+export async function createXlsxSheets(
+  sheets: readonly { name: string; rows: unknown[][] }[],
+  options?: { filterHeader?: boolean; wrapText?: boolean; textEntryColumn?: number },
+) {
   const ExcelJS = await loadExcelJS()
   const workbook = new ExcelJS.Workbook()
   workbook.creator = "SiraGPT"
   workbook.created = new Date()
-  const worksheet = workbook.addWorksheet(sheetName)
-  worksheet.addRows(rows)
-  const widths: number[] = []
-  rows.forEach((row) => {
-    row.forEach((cell, index) => {
-      widths[index] = Math.max(widths[index] || 0, String(cell ?? "").length)
+  for (const { name: sheetName, rows } of sheets) {
+    const worksheet = workbook.addWorksheet(sheetName)
+    worksheet.addRows(rows)
+    const widths: number[] = []
+    rows.forEach((row) => {
+      row.forEach((cell, index) => {
+        widths[index] = Math.max(widths[index] || 0, String(cell ?? "").length)
+      })
     })
-  })
-  worksheet.columns = widths.map((width) => ({ width: Math.min(Math.max(width + 2, 10), 50) }))
-  worksheet.getRow(1).font = { bold: true }
+    worksheet.columns = widths.map((width) => ({ width: Math.min(Math.max(width + 2, 10), 50) }))
+    // Suggestions are literal strings. Keep leading zeroes, dates and "="
+    // in the input column even when a spreadsheet would infer another type.
+    if (options?.textEntryColumn && options.textEntryColumn <= widths.length) {
+      const column = worksheet.getColumn(options.textEntryColumn)
+      column.numFmt = "@"
+      column.width = 46
+    }
+    worksheet.getRow(1).font = { bold: true }
+    if (options?.wrapText) {
+      rows.forEach((_, index) => {
+        worksheet.getRow(index + 1).alignment = { wrapText: true, vertical: "top" }
+      })
+    }
+    if (options?.filterHeader && widths.length) {
+      workbook.calcProperties.fullCalcOnLoad = true
+      worksheet.views = [{ state: "frozen", ySplit: 1 }]
+      worksheet.autoFilter = { from: { row: 1, column: 1 }, to: { row: rows.length, column: widths.length } }
+      const header = worksheet.getRow(1)
+      header.height = 22
+      header.font = { bold: true, color: { argb: "FFFFFFFF" } }
+      header.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF174AB8" } }
+    }
+  }
   const output = await workbook.xlsx.writeBuffer()
   return new Blob([output], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" })
 }
