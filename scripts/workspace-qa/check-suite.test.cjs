@@ -8,17 +8,23 @@ const os = require('node:os');
 const { core, compiled, full, schedule, runBackend, conclusion } = require('./suite.cjs');
 const { sources, frontend, record, verify } = require('./provenance.cjs');
 
-test('wall-clock PDF tests run alone, with all requested files executed once', () => {
+test('wall-clock limits run serially, with all requested files executed once', () => {
   const a = 'tests/document-extract-fastpath.test.js', b = 'tests/ocr-scanned-pdf.test.js';
   const other = 'tests/agent-task-worker-start.test.js';
-  for (const tests of [[a], [b], [other], [a, other, b], [other, b, a]]) {
+  const short = 'tests/pdf-short-text.test.js', budget = 'tests/agent-runner-time-budget.test.js';
+  const manifest = fs.readFileSync(path.join(__dirname, 'backend.txt'), 'utf8').trim().split(/\r?\n/);
+  for (const name of [a, b, short, budget, other]) assert.ok(manifest.includes(name), name);
+  for (const tests of [[a], [b], [other], [a, other, b], [other, b, a], [short], [budget], [other, short, a, budget, b], manifest]) {
     const invoked = [];
     runBackend(tests, (label, concurrency, files) => {
       invoked.push(...files);
-      const pdf = label === 'backend-pdf-latency';
-      assert.equal(concurrency, pdf ? 1 : 2);
       assert.ok(files.length);
-      assert.ok(files.every(name => [a, b].includes(name) === pdf));
+      for (const name of files) {
+        const group = [a, b].includes(name) ? 'backend-pdf-latency'
+          : [short, budget].includes(name) ? 'backend-deadlines' : 'backend';
+        assert.equal(label, group, name);
+        assert.equal(concurrency, group === 'backend' ? 2 : 1, name);
+      }
     }, () => false);
     assert.deepEqual(invoked.sort(), [...tests].sort());
   }
@@ -33,6 +39,15 @@ test('a failed timing assertion still fails backend, and loopback blocks halt it
       if (concurrency === 1) throw Error('latency exceeded');
     }, () => stop), /latency exceeded/);
     assert.deepEqual(invoked, stop ? tests.slice(0, 1) : tests);
+  }
+  const mixed = [tests[0], 'tests/agent-runner-time-budget.test.js', tests[1]];
+  for (const stop of [false, true]) {
+    const invoked = [];
+    assert.throws(() => runBackend(mixed, (label, _, files) => {
+      invoked.push(...files);
+      if (label === 'backend-deadlines') throw Error('deadline failed');
+    }, () => stop), /deadline failed/);
+    assert.deepEqual(invoked, stop ? mixed.slice(0, 2) : mixed);
   }
   assert.throws(() => runBackend(tests, (_, concurrency) => {
     if (concurrency === 2) throw Error('ordinary test failed');

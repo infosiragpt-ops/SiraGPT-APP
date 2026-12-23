@@ -58,13 +58,16 @@ function conclusion({ status, groups, sourceChanges = [] }) {
   return summary + ignored + ` Passed ${passed.length}.` + drift;
 }
 
-// Keep the 250 ms wall-clock checks separate from the concurrent suite.
-// Serial execution does not change isolation, time limits or the accepted list.
+// Keep real deadlines out of the concurrent batch. The second reader gets
+// 3200 ms, and a delay of 500 ms can move a turn past the 5 s cutoff.
+// Nothing here changes the time limits or removes files from the manifest.
 function runBackend(tests, execute, blocked) {
   const measured = new Set(['tests/document-extract-fastpath.test.js', 'tests/ocr-scanned-pdf.test.js']);
+  const deadlines = new Set(['tests/agent-runner-time-budget.test.js', 'tests/pdf-short-text.test.js']);
   const phases = [
     ['backend-pdf-latency', 1, tests.filter(name => measured.has(name))],
-    ['backend', 2, tests.filter(name => !measured.has(name))],
+    ['backend-deadlines', 1, tests.filter(name => deadlines.has(name))],
+    ['backend', 2, tests.filter(name => !measured.has(name) && !deadlines.has(name))],
   ];
   let failure;
   for (const [label, concurrency, files] of phases) {

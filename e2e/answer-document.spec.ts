@@ -1,7 +1,7 @@
 import { test, expect, type Page } from "@playwright/test"
 import { readFile } from "node:fs/promises"
 import JSZip from "jszip"
-import { fixture } from "./helpers/workspace-app"
+import { prepareWorkspace } from "./helpers/workspace-app"
 
 const answer = [
   "# Radiación solar", "",
@@ -13,10 +13,11 @@ const answer = [
 const url = "https://atlas.example.org/informe"
 
 async function openAnswer(page: Page) {
-  const state = await fixture(page)
+  const userId = "workspace-owner"
+  const start = await prepareWorkspace(page, "PRO", userId)
   const now = new Date().toISOString()
   const chatId = "workspace-chat"
-  const chat = { id: chatId, title: "Informe", model: "deepseek-v4-flash", createdAt: now, updatedAt: now, messages: [
+  const chat = { id: chatId, userId, title: "Informe", model: "deepseek-v4-flash", createdAt: now, updatedAt: now, messages: [
     { id: "q1", chatId, role: "USER", content: "Compara las dos regiones", createdAt: now },
     { id: "r1", chatId, role: "ASSISTANT", content: answer, createdAt: now, metadata: JSON.stringify({
       webSources: [
@@ -28,7 +29,8 @@ async function openAnswer(page: Page) {
   ] }
   await page.route(/\/api\/chats(?:\/workspace-chat)?(?:\?.*)?$/, route =>
     route.fulfill({ json: new URL(route.request().url()).pathname.endsWith(chatId) ? { chat } : { chats: [chat] } }))
-  await page.goto("/agentes?id=" + chatId, { waitUntil: "domcontentloaded" })
+  // Start once with the conversation fixture installed. Wait for hydration before timing its menu.
+  const state = await start("/agentes?id=" + chatId)
   const menu = page.getByRole("toolbar", { name: "Acciones del mensaje" }).getByRole("button", { name: "Más acciones" })
   await expect(menu).toHaveCount(1)
   await state.editor.fill("Otra consulta pendiente")
