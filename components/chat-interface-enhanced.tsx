@@ -12583,7 +12583,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       setSelectedImageModel(imageModelForRequest);
     }
     const imageProviderForRequest = activeImageModel.provider || providerForSelectedImageModel(imageModelForRequest);
-    const promptImageDecision = detectComposerAutoMode(prompt);
+    const promptImageDecision = typeof detectComposerAutoMode === 'function' ? detectComposerAutoMode(prompt) : null;
     const effectiveAspectRatio = (
       promptImageDecision?.settings.imageAspectRatio && IMAGE_ASPECT_RATIO_OPTIONS.some((o) => o.value === promptImageDecision.settings.imageAspectRatio)
         ? promptImageDecision.settings.imageAspectRatio
