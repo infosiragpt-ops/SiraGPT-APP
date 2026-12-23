@@ -309,6 +309,7 @@ async function runDocxEngineEdit({
       changedParts: session.changedParts(),
       coverPlan: cover,
       allowAddedMarkers: session.changes.some(c => ['insert_table_row', 'insert_paragraph'].includes(c.op)),
+      allowedDeletions: cover ? null : session.deletionBudget?.() || null,
       preserveTables: !cover && !session.changes.some(c => ['delete_row', 'delete_table', 'insert_table_row', 'delete_paragraph'].includes(c.op)),
       expectedValues: Array.isArray(expectedValues) ? expectedValues : [],
       render: cover && render ? async (bytes) => {

@@ -180,11 +180,17 @@ function isTransientError(err) {
 
 function defaultCreateClient(candidate) {
   const OpenAI = require('openai');
-  return new OpenAI({
+  const client = new OpenAI({
     apiKey: candidate.apiKey,
     baseURL: candidate.baseURL,
     ...(candidate.headers ? { defaultHeaders: candidate.headers } : {}),
   });
+  if (candidate.provider !== 'OpenAI') return client;
+  try {
+    return require('../../ai/openai-sampling-params').wrapOpenAIChatClient(client, { provider: 'OpenAI' });
+  } catch (_) {
+    return client;
+  }
 }
 
 /**
@@ -213,10 +219,12 @@ function createVisionClient(candidates, {
       const until = demoted.get(key);
       if (until && until > now()) continue;
       try {
-        const response = await clientFor(c).chat.completions.create(
-          { ...payload, model: c.model, ...(c.extra || {}) },
-          opts,
-        );
+        const request = { ...payload, model: c.model, ...(c.extra || {}) };
+        if (String(c.provider || '').toLowerCase() === 'openai' && Object.prototype.hasOwnProperty.call(request, 'max_tokens')) {
+          if (!Object.prototype.hasOwnProperty.call(request, 'max_completion_tokens')) request.max_completion_tokens = request.max_tokens;
+          delete request.max_tokens;
+        }
+        const response = await clientFor(c).chat.completions.create(request, opts);
         if (typeof accept === 'function' && !accept(response)) {
           unusable = unusable || response;
           try {

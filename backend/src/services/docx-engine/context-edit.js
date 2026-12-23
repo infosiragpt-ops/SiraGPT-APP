@@ -26,11 +26,54 @@ const isBreak = (m, p) => /<w:(?:sectPr|pageBreakBefore)\b|<w:br\b[^>]*w:type=["
 const normal = (m, p) => plain(m, p) && !p.protectedReason && !p.hasObject && !p.props.list &&
   !isBreak(m, p) && !/^(?:heading|titulo|title|título)/i.test(p.props.style || '') && !X.descendants(p.node, 'w:hyperlink').length;
 
+function tablePersonPlan(m, task) {
+  const hits = [];
+  for (const table of m.tables) {
+    for (const row of table.rows) {
+      for (let ci = 0; ci + 1 < row.cells.length; ci += 1) {
+        const labelCell = row.cells[ci];
+        const valueCell = row.cells[ci + 1];
+        if (labelCell.tables.length || valueCell.tables.length || valueCell.vMerge === 'continue') continue;
+        const labelText = labelCell.paragraphs.map(id => m.byId.get(id).paragraph.text).join(' ').trim();
+        if (roleOf(labelText) !== task.role) continue;
+        const valueParas = valueCell.paragraphs.map(id => m.byId.get(id).paragraph).filter(p => !p.textbox);
+        if (!valueParas.length) continue;
+        hits.push({ cell: valueCell, paras: valueParas });
+      }
+    }
+  }
+  if (hits.length !== 1) return null;
+  const { cell, paras } = hits[0];
+  if (paras.some(p => p.protectedReason || p.hasObject || p.props.sectionBreak || isBreak(m, p))) return null;
+  const populated = paras.filter(p => p.text.trim());
+  if (!populated.length) return null;
+  if (populated.some(p => matches(p.text, task.value))) return noChange;
+  if (task.ordinal && populated.length + 1 !== task.ordinal) {
+    return missing('El orden solicitado no coincide con el bloque actual. ¿Después de qué nombre lo inserto?');
+  }
+  const anchor = populated.at(-1);
+  if (anchor.node.parent !== cell.node) return null;
+  const slot = cell.node.children.indexOf(anchor.node) + 1;
+  return {
+    op: 'insert_paragraph',
+    args: { after: anchor.id, text: task.value, style_from: anchor.id },
+    cellId: cell.id,
+    anchorStart: anchor.node.end,
+    slot,
+    value: task.value,
+    template: anchor,
+  };
+}
+
 function personPlan(m, task) {
   if (!task.value) return missing('¿Qué nombre completo debo añadir al grupo indicado?');
   const paras = m.paragraphs.filter(p => plain(m, p));
   const heads = paras.filter(p => roleOf(p.text.split(/[:：]/, 1)[0]) === task.role);
   if (heads.some(p => p.text.includes(':') && matches(p.text.split(':').slice(1).join(':'), task.value))) return noChange;
+  if (heads.length === 0) {
+    const tableHit = tablePersonPlan(m, task);
+    if (tableHit) return tableHit;
+  }
   if (heads.length !== 1) return missing(heads.length
     ? 'Hay varios bloques con esa función. ¿En cuál debo añadir el nombre?'
     : 'No identifiqué el bloque de personas. ¿Después de qué nombre o encabezado lo coloco?');
@@ -235,7 +278,7 @@ function planContextEdit(session, tasks) {
     const change = resolve(session, before, task, sections);
     if (change.question) return change;
     if (change.unchanged && !change.p) continue;
-    const same = constraints.filter(e => e.p ? e.p === change.p : e.slot === change.slot);
+    const same = constraints.filter(e => e.p ? e.p === change.p : (e.cellId || '') === (change.cellId || '') && e.slot === change.slot);
     if (same.some(e => e.op !== 'replace_text' || change.op !== 'replace_text' ||
         (e.start < change.end && change.start < e.end)))
       return missing('Hay indicaciones distintas para la misma ubicación. ¿Qué cambio debe quedar allí?');
@@ -262,14 +305,31 @@ function checkContextEdit(plan, bytes) {
   }
   const { before, edits } = plan;
   const after = main(createDocxSession(bytes));
-  const additions = edits.filter(e => !e.p).sort((a, b) => a.slot - b.slot);
+  const bodyAdditions = edits.filter(e => !e.p && !e.cellId).sort((a, b) => a.slot - b.slot);
+  const cellAdditions = edits.filter(e => !e.p && e.cellId).sort((a, b) => a.slot - b.slot);
   const undo = [];
   const added = new Set();
   const fail = () => ({ passed: false, issues: ['La copia no coincide con el texto, la posición o el formato solicitados.'] });
-  for (const [i, e] of additions.entries()) {
+  for (const [i, e] of bodyAdditions.entries()) {
     const node = after.body.children[e.slot + i];
     const p = after.paragraphs.find(candidate => candidate.node === node);
     if (!p || p.text !== e.value || p.protectedReason || p.hasObject || p.cell || p.props.sectionBreak ||
+        p.runs.length !== 1 || p.map.some(({ seg }) => seg.kind !== 't') ||
+        node.children.some(n => !['w:r', 'w:pPr'].includes(n.name)) || isBreak(after, p)) return fail();
+    const run = newRun(e.template ? inheritedRPr(before, e.template) : '', e.value);
+    const expected = e.template ? paragraphXmlClone(before.xml, e.template, run) : '<w:p>' + run + '</w:p>';
+    if (raw(after, p) !== expected) return fail();
+    added.add(p);
+    undo.push({ start: node.start, end: node.end, text: '' });
+  }
+  const seenByCell = new Map();
+  for (const e of cellAdditions) {
+    const offset = seenByCell.get(e.cellId) || 0;
+    seenByCell.set(e.cellId, offset + 1);
+    const cell = after.byId.get(e.cellId)?.cell;
+    const node = cell?.node.children[e.slot + offset];
+    const p = after.paragraphs.find(candidate => candidate.node === node);
+    if (!p || p.text !== e.value || p.protectedReason || p.hasObject || p.cell !== e.cellId || p.props.sectionBreak ||
         p.runs.length !== 1 || p.map.some(({ seg }) => seg.kind !== 't') ||
         node.children.some(n => !['w:r', 'w:pPr'].includes(n.name)) || isBreak(after, p)) return fail();
     const run = newRun(e.template ? inheritedRPr(before, e.template) : '', e.value);

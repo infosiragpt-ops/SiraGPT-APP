@@ -36,7 +36,7 @@ const SAMPLING_PARAMS = Object.freeze(['temperature', 'top_p', 'presence_penalty
 const DEFAULT_ONLY_RE = /^(?:gpt-6|gpt-5|o1|o3|o4)(?:$|[-_.\d])/i;
 const UNSUPPORTED_VALUE_RE = /Unsupported (?:value|parameter):?\s*'?(temperature|top_p|presence_penalty|frequency_penalty)'?/i;
 
-const TOOL_EFFORT_RE = /^gpt-6(?:\.\d+)?-(?:sol|luna)(?:$|[-_.])/i;
+const TOOL_EFFORT_RE = /^gpt-6(?:\.\d+)?-(?:sol|luna|astra)(?:$|[-_.])/i;
 const TOOL_EFFORT_REJECTED_RE = /function tools? with reasoning_effort|set reasoning_effort to ['"]?none/i;
 
 // model (lowercase, provider prefix stripped) → Set<param>

@@ -51,6 +51,7 @@ async function verifyEditedDocx({
   structuralPlan = null,
   contextPlan = null,
   allowAddedMarkers = false,
+  allowedDeletions = null,
   render = null,
   originalRender = null,
   // The user asked for margins / orientation / page size: the section may change.
@@ -129,7 +130,8 @@ async function verifyEditedDocx({
       const coverProof = name === 'word/document.xml' && ['cover', 'add'].includes(coverPlan?.kind) &&
         coverPlan.check(require('./session').createDocxSession(editedBuffer).model(name));
       const { diff, reason } = compareStories(before, after, { name, allowSectionChange,
-        exactProof: coverProof || authorizedStructure, allowAddedMarkers });
+        exactProof: coverProof || authorizedStructure, allowAddedMarkers,
+        allowedDeletions: allowedDeletions && typeof allowedDeletions === 'object' ? allowedDeletions[name] || null : null });
       report.diff[name] = diff;
       if (reason) {
         report.preservationError = reason;
