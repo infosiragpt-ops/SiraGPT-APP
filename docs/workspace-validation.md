@@ -2,6 +2,19 @@
 
 La pantalla compartida se abre en `/agentes`. El selector cambia de modo dentro de la conversación. Esta guía cubre la revisión de una copia de trabajo con datos ficticios. No se necesitan cuentas de usuarios, claves de proveedor, servicios de cobro ni un servidor compartido.
 
+## Comprobar la lectura de HTML y documentos
+
+Cheerio 1.2 usa dos selectores que todavía buscan `isTag` en `domutils`. Desde la versión 4, el predicado se obtiene de `domhandler`. El [adaptador](../backend/scripts/selector-dom-adapter.cjs) comprueba la versión y las huellas de los dos selectores antes de modificar sus importaciones instaladas, tanto en CommonJS como en ESM. Una actualización incompatible detiene la preparación. La instalación estándar del proyecto lo ejecuta en la raíz y en `backend`. Una instalación con `--ignore-scripts` puede carecer del adaptador.
+
+En un árbol preparado, estos dos comandos solo verifican las huellas. Ambos deben terminar con código cero.
+
+```sh
+node backend/scripts/selector-dom-adapter.cjs --verify
+(cd backend && node scripts/selector-dom-adapter.cjs --verify)
+```
+
+[La prueba aislada](../tests/selector-dom-adapter.test.ts) reproduce la ausencia del predicado en copias temporales y rechaza una entrada alterada. [Las pruebas de bibliotecas](../tests/workspace-runtime-libraries.test.ts) usan los paquetes que cada espacio resuelve realmente para leer HTML, XML y Word. Una copia con dependencias anteriores puede pasar estas últimas sin acreditar el árbol de la nueva instalación.
+
 ## Batería ampliada e identificación de la compilación
 
 El comando `node scripts/workspace-qa/check.cjs full` ejecuta 26 grupos en serie, incluido el control del propio ejecutor, y separa sus archivos en directorios privados. Requiere las dependencias de todos los recorridos incluidos, con PostgreSQL y pgvector compatibles con el esquema heredado, Redis, Chromium, Prisma, las herramientas de Office y los lectores independientes de documentos. [El manifiesto](../scripts/workspace-qa/suite.cjs) enumera todos los grupos. La preparación de las herramientas queda fuera del ejecutor.
@@ -734,6 +747,12 @@ La prueba de progreso de [Cowork](../backend/tests/cowork-improvements.test.js) 
 El [control con PostgreSQL](../scripts/workspace-qa/memory-browser.spec.cjs) usa dos servidores y datos ficticios. Cuenta las filas al intentar guardar desde una sesión distinta, al confirmar con la cuenta correcta y al borrar. La prueba de [compatibilidad HTTP](../backend/tests/workspace-memory.test.js) conserva la respuesta previa de `GET /api/memory/links`. Con `?confirmAccount=1` también devuelve el identificador del usuario autenticado para que el navegador coteje la respuesta.
 
 Las llamadas del panel, del lector y del indicador de memoria incluyen `X-Memory-Account` cuando conocen la cuenta esperada. El servidor coteja la cabecera con la sesión autenticada antes de consultar o cambiar recuerdos. Una discrepancia devuelve `409`. Los clientes anteriores sin cabecera siguen autenticados por la sesión y carecen de esta protección frente al cambio de cuenta en otra pestaña. Un intermediario que quite la cabecera también perdería esa comprobación. El control local cubre el acceso directo a Express.
+
+### Pérdida del recibo al modificar Memoria
+
+En `memory-ui`, el caso de pérdida de recibo espera la confirmación de la ruta de Express antes de interrumpir la respuesta del alta al navegador. Después entrega una respuesta JSON incompleta al borrar. El control exige un solo POST y un solo DELETE, conserva el borrador y coteja las nuevas consultas de la lista con las filas de PostgreSQL. La sesión y los datos son ficticios.
+
+[Las pruebas de transporte](../tests/lib/reader-memory-timeout.test.ts) usan reloj virtual. Limitan la espera hasta recibir el cuerpo de la respuesta a 30 segundos para el alta, edición, borrado, borrado completo y restauración de un informe, y a 180 segundos para consolidar. Al vencer el plazo, el cliente comunica que falta la confirmación y evita repetir la operación automáticamente.
 
 ### Memoria de búsqueda e historial del agente desde el navegador
 

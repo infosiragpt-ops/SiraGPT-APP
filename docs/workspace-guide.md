@@ -767,6 +767,8 @@ Si desactivas la memoria automática y falla la confirmación, revisa el estado 
 3. Elige la categoría y confirma con **Guardar en memoria**. **Cancelar** o **Esc** descarta el borrador antes del envío. El mensaje original y el texto del compositor se conservan.
 4. Abre **Memoria** para consultar, corregir o eliminar el recuerdo. Si aparece un error de cuenta, vuelve a entrar con la cuenta adecuada antes de guardar. Evita incluir información confidencial.
 
+Si el aviso indica que no se pudo confirmar el cambio, revisa la lista de **Memoria** antes de volver a guardarlo o borrarlo. La operación pudo completarse aunque se interrumpiera la respuesta. El borrador del recuerdo se conserva mientras tengas abierto el cuadro. Copia el texto antes de cerrarlo si lo quieres conservar.
+
 ### Volver a un enlace guardado desde el navegador
 
 Una dirección escrita en la barra queda pendiente mientras cierras otra pestaña. Pulsa **Intro** para visitarla o **Esc** para recuperar la dirección de la página actual. Si pasas a otra pestaña, el navegador muestra la dirección de esa pestaña.
