@@ -1186,6 +1186,9 @@ test("chat workbook creates one Excel template, opens its source and edits only 
     expect(updated).not.toMatch(/<f>B2-C2<\/f>\s*<v>5000<\/v>/)
     expect(result.file(/^xl\/charts\/chart\d+\.xml$/).length).toBeGreaterThan(0)
     await page.reload({ waitUntil: "domcontentloaded" })
+    // DOMContentLoaded precedes hydration and the history request. Wait for
+    // this turn, then check cardinality and compare the original bytes.
+    await expect(bubble(page, prompt)).toHaveCount(1, { timeout: 30_000 })
     await expect(card).toHaveCount(1)
     expect((await download()).equals(original)).toBe(true)
     expect(s.documents.filter(doc => doc.method === "POST")).toHaveLength(1)
@@ -1211,6 +1214,7 @@ test("chat workbook revision makes an independent inventory file from the edited
     await s.input.press("Enter")
     await expect(cards).toHaveCount(1, { timeout: 30000 })
     await page.reload({ waitUntil: "domcontentloaded" })
+    await expect(bubble(page, prompt)).toHaveCount(1, { timeout: 30_000 })
     const row = page.getByRole("article", { name: "Mensaje del usuario" }).last()
     await expect(row).toContainText(prompt)
     await s.input.fill(draft)
@@ -1227,7 +1231,7 @@ test("chat workbook revision makes an independent inventory file from the edited
     await expect(cards.last()).toContainText("Inventario de farmacia")
     await expect(s.input).toHaveValue(draft)
     await page.reload({ waitUntil: "domcontentloaded" })
-    await expect(bubble(page, prompt)).toHaveCount(1)
+    await expect(bubble(page, prompt)).toHaveCount(1, { timeout: 30_000 })
     await expect(bubble(page, next)).toHaveCount(1)
     await expect(cards).toHaveCount(2)
     await page.screenshot({ path: info.outputPath("workbook-revision.png"), animations: "disabled" })

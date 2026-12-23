@@ -1,7 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { fork } from 'node:child_process'
-import { mkdir } from 'node:fs/promises'
+import { mkdtemp, realpath, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 // Chat and account are simulated. Supplying editorApi routes only editor
@@ -142,9 +143,10 @@ export async function replaceEditor(page: Page, text: string) {
 
 type EditorDisk = { api: string; file: string }
 export const diskTest = test.extend<{ disk: EditorDisk }>({
-  disk: async ({}, run, info) => {
-    const dir = info.outputPath('editor')
-    await mkdir(dir, { recursive: true })
+  disk: async ({}, run) => {
+    // The Git fixture deliberately contains filenames that are invalid artifact
+    // paths. Keep the disposable repository out of the Playwright report.
+    const dir = await mkdtemp(join(await realpath(tmpdir()), 'sira-editor-e2e-'))
     const child = fork(resolve('backend/tests/helpers/workspace-editor.cjs'), [], {
       cwd: dir, env: { NODE_ENV: 'test', CODEX_AGENT_V2: '1' }, execArgv: ['--require', resolve('scripts/workspace-qa/loopback.cjs')],
     })
@@ -159,6 +161,7 @@ export const diskTest = test.extend<{ disk: EditorDisk }>({
     } finally {
       if (child.connected) child.disconnect()
       if (child.exitCode == null) child.kill()
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 })
     }
   },
 })

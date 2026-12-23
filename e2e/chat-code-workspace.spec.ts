@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import { diskTest, openFile, replaceEditor, setup } from './helpers/coding-ide'
 
 test.describe.configure({ timeout: 120_000 })
-test.use({ viewport: { width: 1440, height: 900 } })
+// The project, diff and picker checks below assert Spanish labels.
+test.use({ locale: 'es-PE', viewport: { width: 1440, height: 900 } })
 
 test('opens beside the chat, edits real Monaco, saves and reopens the same persisted project', async ({ page }, info) => {
   const state = await setup(page)
@@ -179,18 +180,26 @@ test('preview opens inside the coding panel without leaving the chat', async ({ 
 })
 
 
-test('save conflict preserves the unsaved editor and the remote file', async ({ page }) => {
-  const state = await setup(page)
-  await openFile(page)
-  await replaceEditor(page, 'module.exports = 7;\n')
-  state.files['app.js'] = 'module.exports = 9;\n'
-  await page.getByTestId('agentes-coding-save').click()
-  await expect(page.getByTestId('agentes-coding-ide').getByRole('alert').filter({ hasText: 'El archivo cambió en el proyecto' })).toContainText('El archivo cambió en el proyecto')
-  await expect(page.locator('.monaco-editor').first()).toContainText('7')
-  expect(state.files['app.js']).toBe('module.exports = 9;\n')
-  expect(state.requests).toContain('PUT /codex/projects/code-project/file')
-  expect(state.errors).toEqual([])
-})
+for (const [locale, conflict] of [
+  ['es-PE', 'El archivo cambió en el proyecto. Tu borrador sigue intacto.'],
+  ['en-US', 'The project file changed. Your draft is intact.'],
+] as const) {
+  test.describe(locale, () => {
+    test.use({ locale })
+    test('save conflict preserves the unsaved editor and the remote file', async ({ page }) => {
+      const state = await setup(page)
+      await openFile(page)
+      await replaceEditor(page, 'module.exports = 7;\n')
+      state.files['app.js'] = 'module.exports = 9;\n'
+      await page.getByTestId('agentes-coding-save').click()
+      await expect(page.getByTestId('agentes-coding-ide').getByRole('alert').filter({ hasText: conflict })).toContainText(conflict)
+      await expect(page.locator('.monaco-editor').first()).toContainText('7')
+      expect(state.files['app.js']).toBe('module.exports = 9;\n')
+      expect(state.requests.filter(r => r.startsWith('PUT '))).toEqual(['PUT /codex/projects/code-project/file'])
+      expect(state.errors).toEqual([])
+    })
+  })
+}
 
 test('reload restores the draft with its original revision and rejects remote changes', async ({ page }) => {
   const state = await setup(page)
