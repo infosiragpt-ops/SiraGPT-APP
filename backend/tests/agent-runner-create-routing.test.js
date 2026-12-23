@@ -38,6 +38,34 @@ const CREATE_PHRASES = [
   'crea una ppt del embarazo de color rosado',
   'hazme una presentación en powerpoint sobre ventas',
   'build a deck about our 2027 roadmap',
+  // Prod 2026-12-23, literally: «crear» was not «crea», so the deck went to the
+  // general task loop.
+  'crear una ppt de la gestión administrativa con gráficos que explique bien y una pirámide tmabein donde estan los 4 niveles',
+  'Crear una presentación sobre ventas',
+  'hacer una ppt de marketing',
+  'elaborar un ppt de la célula',
+  'preparar una presentación ejecutiva para el directorio',
+  'quiero crear una ppt de la célula',
+  '¿Puedes crear una ppt sobre la célula?',
+  'ayúdame a hacer unas diapositivas sobre nutrición',
+  'me haces una ppt de la segunda guerra mundial',
+  'hola, crear una ppt de ventas',
+  'ppt de la gestión administrativa',
+  'una ppt sobre la célula',
+  'presentación sobre el cambio climático',
+  'crear una precentación sobre el agua',
+  'can you create a presentation about sales?',
+];
+
+const CREATE_FILES = [
+  ['crear un word con el informe de ventas', 'docx'],
+  ['me haces un word con las conclusiones', 'docx'],
+  ['crear un informe en word', 'docx'],
+  ['un word sobre la célula', 'docx'],
+  ['crear un excel de gastos', 'xlsx'],
+  ['me creas un excel con mis gastos', 'xlsx'],
+  ['generar un pdf con el resumen', null],
+  ['crear una ppt de ventas', 'pptx'],
 ];
 
 // Word / Excel / PDF keep the original claim («crea / genera / hazme + noun»);
@@ -58,6 +86,24 @@ const NOT_CREATE = [
   '¿cuál es la capital de Francia?',
   'realiza un análisis del tema',
   'desarrolla el tema de la fotosíntesis',
+  // Questions about how to do it, edits of the file that exists, and talk
+  // about a document are not requests for a new one.
+  '¿cómo crear una ppt?',
+  'cómo hacer una presentación efectiva',
+  '¿puedes hacer presentaciones?',
+  'no sé crear un word',
+  'no quiero crear una ppt',
+  'hacer la ppt más corta',
+  'hacer el word en azul',
+  'hacer una consulta sobre mi excel',
+  'hacer un cambio en la ppt',
+  'preparar un word con el plan',
+  'ppt de la clase: corrige la ortografía',
+  'la presentación de ventas tiene errores',
+  '¿crees que el word está bien?',
+  'voy a hacer una presentación sobre ventas, dame ideas',
+  'dame un resumen com si fuera un antecedente de tesis',
+  'de la imagen qie te di cual es la respuesta correcta?',
 ];
 
 test('create-deck phrasings claim the runner and are runner-only; chat and definite-article wishes are not creations', () => {
@@ -75,6 +121,25 @@ test('create-deck phrasings claim the runner and are runner-only; chat and defin
   assert.equal(agentRunner.shouldRunAgentRunner({ text: 'dame un resumen del documento de SPSS y el Excel' }), false);
   assert.equal(agentRunner.shouldRunAgentRunner({ text: 'investiga y prepara un paquete con un SAV y un Excel de una muestra de 20 con 20 preguntas' }), false);
   assert.equal(agentRunner.shouldRunAgentRunner({ text: 'Prepara un documento SPSS y un Excel con datos sintéticos' }), false);
+});
+
+test('everyday wordings of Word / Excel / PDF requests claim the runner with their format', () => {
+  const { requestedOfficeFormat } = require('../src/services/agent-runner/format-intent');
+  for (const [phrase, format] of CREATE_FILES) {
+    assert.equal(agentRunner.isCreateDocumentRequest(phrase), true, phrase);
+    assert.equal(agentRunner.shouldRunAgentRunner({ text: phrase }), true, phrase);
+    assert.equal(requestedOfficeFormat(phrase), format, phrase);
+  }
+});
+
+test('the wording rules stay linear on very long messages', () => {
+  const { isNaturalCreateRequest } = require('../src/services/agent-runner/create-intent');
+  const started = process.hrtime.bigint();
+  for (const text of ['hola '.repeat(30000), 'quiero '.repeat(30000), `crear un informe ${'en '.repeat(30000)}`, `ppt de ${'la mejora '.repeat(20000)}`, `crear una ${'nuevo '.repeat(20000)}`]) {
+    isNaturalCreateRequest(text);
+  }
+  const ms = Number(process.hrtime.bigint() - started) / 1e6;
+  assert.ok(ms < 2000, `${ms} ms`);
 });
 
 test('isDeckColorRestyleRequest: whole-deck colors yes; elements, single slides and questions no', () => {
