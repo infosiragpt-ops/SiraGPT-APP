@@ -100,6 +100,59 @@ async function checkRetrieval({ db, sql }, width) {
 
 const review = name => fs.readFileSync(path.join(__dirname, 'fixtures', name + '.sql'), 'utf8');
 const allowPlain = review('memory-allow-plain-facts');
+async function checkRequiredVector({ db, sql }) {
+  const uid = 'required-vector';
+  const add = () => vault.write(uid, { text, topic: 'project', source: 'manual', reinforce: false });
+  const read = async () => (await sql.query(`SELECT m.id, m.user_id, m.xmin::text AS version,
+      m.content, m.content_hash, m.category, m.embedding::text AS original,
+      e.id AS child, e.xmin::text AS child_version, e.embedding_vector::text AS linked,
+      encode(e.embedding,'hex') AS bytes
+    FROM user_memories m LEFT JOIN user_memory_embeddings e ON e.memory_id=m.id
+    WHERE m.user_id IN ($1,$2,$3) ORDER BY m.user_id,m.id,e.id`, [uid, userId, other])).rows;
+  const prior = await read();
+  assert.equal(await vault.countEntries(uid), 0);
+  assert.deepEqual(await add(), { ok: false, error: 'memory_write_failed' });
+  assert.deepEqual(await read(), prior, 'a rejected note must not leave a row or a placeholder vector');
+
+  // The same note succeeds with a real pgvector column and a synthetic embedder.
+  const { createPgUserMemoryStore } = load('./src/services/user-memory-store');
+  const store = createPgUserMemoryStore({ prisma: db,
+    embedder: async texts => texts.map(() => [1, ...Array(1023).fill(0)]) });
+  assert.equal((await store.upsertFacts(uid, [{ fact: text, category: 'project', source: 'manual' }])).upserted, 1);
+  const [entry] = await vault.list(uid, { strict: true });
+  assert.equal(entry.text, text);
+  assert.deepEqual(await load('./src/services/memory/revisions').inputs(db, uid), [],
+    'an embedded fact alone must be ineligible for destructive consolidation');
+  await sql.query(`INSERT INTO user_memory_embeddings (id,memory_id,embedding,embedding_vector)
+    SELECT 'required-linked',id,decode('0123','hex'),embedding FROM user_memories WHERE user_id=$1`, [uid]);
+  const before = await read();
+  const initial = before.find(row => row.id === entry.id);
+  assert.equal(before.length, prior.length + 1);
+  assert.equal(initial.original, '[' + [1, ...Array(1023).fill(0)].join(',') + ']');
+  assert.equal(initial.linked, initial.original);
+  assert.equal(initial.bytes, '0123');
+  assert.deepEqual(await add(), { ok: true, created: false, entry });
+  assert.deepEqual(await read(), before, 'an identical retry must not bump a revision');
+
+  const expectedRevision = vault.entryRevision(uid, entry);
+  const edit = { text: 'Prefiero las tablas en otro idioma.', topic: 'work', expectedRevision };
+  assert.deepEqual(await vault.update(uid, entry.id, edit), { ok: false, error: 'memory_update_failed' });
+  assert.deepEqual(await read(), before, 'text, hash, category and both vector records must roll back together');
+
+  const moved = await vault.update(uid, entry.id, { topic: 'work', expectedRevision });
+  assert.equal(moved.ok, true, moved.error);
+  const after = await read();
+  const current = after.find(row => row.id === entry.id);
+  assert.notEqual(current.version, initial.version);
+  assert.deepEqual(after, before.map(row => row.id === entry.id
+    ? { ...row, category: 'work', version: current.version } : row));
+  assert.deepEqual(await vault.update(uid, entry.id, edit), { ok: false, error: 'memory_changed' });
+  assert.deepEqual(await read(), after);
+  assert.ok((await vault.forget(uid, entry.id, { expectedRevision: vault.entryRevision(uid, moved.entry) })).ok);
+  assert.equal((await sql.query("SELECT 1 FROM user_memory_embeddings WHERE id='required-linked'")).rowCount, 0);
+  assert.deepEqual(await read(), prior, 'the two existing conversation turns must be unchanged');
+}
+
 async function checkCompatibility({ db, sql }, width) {
   const preflight = async () => {
     const { rows } = await sql.query(review('memory-preflight'));
@@ -115,6 +168,7 @@ async function checkCompatibility({ db, sql }, width) {
     await assert.rejects(db.userMemory.create({ data: {
       id: randomUUID(), userId, content: text, category: 'project', contentHash: vault.contentHash(text),
     } }), { code: 'P2011' });
+    await checkRequiredVector({ db, sql });
   }
   await sql.query(`INSERT INTO user_memory_embeddings (id,memory_id,embedding)
     SELECT 'prior',id,decode('0123','hex') FROM user_memories WHERE user_id=$1`, [userId]);

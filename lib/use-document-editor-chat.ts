@@ -137,7 +137,7 @@ async function pollLegacyEdit(edit: PendingDocumentEdit, emit: (event: DocumentE
     await waitWithAbort(Math.min(5000, pollMs * Math.max(1, failures)), signal)
     let reply
     try {
-      reply = await apiClient.getChatPendingStream(edit.chatId)
+      reply = await apiClient.getChatPendingStream(edit.chatId, signal)
       if (!reply?.ok) throw new Error("DOCUMENT_STATUS_UNAVAILABLE")
       failures = 0
     } catch {
@@ -357,7 +357,7 @@ export function useDocumentEditorChat(options: Options) {
       latest.current.currentChat?.id === chatId && recoveryControllers.current.get(chatId) === controller
     void (async () => {
       try {
-        const reply = await apiClient.getChatPendingStream(chatId)
+        const reply = await apiClient.getChatPendingStream(chatId, controller.signal)
         if (current() && reply?.ok) await follow(chatId, reply.documentEdit)
       } catch {
         // No write or Stop on a failed discovery.

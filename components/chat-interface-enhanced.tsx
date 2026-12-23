@@ -5979,6 +5979,55 @@ function ChatInterfaceContent() {
     },
   });
 
+  // Soft rate-limit queue — instead of dropping a message when the
+  // composer is busy streaming a prior turn, we park it in this ref and
+  // flush it automatically when the pipeline goes idle. This keeps the
+  // "user types 3 things quickly" flow working without losing text.
+  const pendingMsgQueueRef = React.useRef<PersistedComposerQueueItem[]>([]);
+  const queueBurstTimestampsRef = React.useRef<number[]>([]);
+  const handleSendRef = React.useRef<() => Promise<void>>(async () => {});
+  const queuedComposerSendRef = React.useRef<PersistedComposerQueueItem | null>(null);
+  const queuedSendSucceededRef = React.useRef<Map<string, boolean>>(new Map());
+  const queueDrainClaimsRef = React.useRef<Set<string>>(new Set());
+  const hydratedQueueOwnerRef = React.useRef("");
+  const queueSessionRef = React.useRef<ComposerQueueSession | null>(null)
+  const [peerQueues, setPeerQueues] = React.useState<{ owner: string; chats: Set<string | null>; coordinated: boolean } | null>(null)
+  const queueOwnerId = user?.id ? String(user.id) : "";
+  // Drain claims live in refs. Publish a snapshot on queue mutations so
+  // a background completion cannot overwrite the active chat's count.
+  const [queueSnapshot, setQueueSnapshot] = React.useState<readonly PersistedComposerQueueItem[]>([])
+  const [queueHydrationVersion, setQueueHydrationVersion] = React.useState(0);
+  const syncQueuedCount = React.useCallback(() => {
+    setQueueSnapshot(pendingMsgQueueRef.current.map(item => ({ ...item })))
+  }, [])
+  const persistComposerQueue = React.useCallback(() => {
+    const session = queueSessionRef.current
+    if (!session || session.ownerId !== queueOwnerId) return Promise.resolve(false)
+    return session.save(pendingMsgQueueRef.current)
+  }, [queueOwnerId]);
+
+  // Bind follow-ups on confirmed creation only. A sidebar click while a
+  // new chat is loading is not evidence that it owns the waiting messages.
+  const queueOwnerRef = React.useRef(queueOwnerId)
+  queueOwnerRef.current = queueOwnerId
+
+  const queueLocalWarning = tComposer("queueLocal")
+  const pauseUnverifiedDocumentEdits = React.useCallback((chatId: string) => {
+    if (!queueOwnerId || queueOwnerRef.current !== queueOwnerId) return
+    const affected = pendingMsgQueueRef.current.filter(item => item.ownerId === queueOwnerId
+      && item.chatId === chatId && item.documentEditTarget && !item.paused)
+    if (!affected.length) return
+    // Keep the lease, selection and any launch receipt. Unknown status
+    // is a request for review, never permission to repeat a write.
+    for (const item of affected) item.paused = true
+    syncQueuedCount()
+    const session = queueSessionRef.current
+    void persistComposerQueue().then(saved => {
+      if (!saved && session === queueSessionRef.current && queueOwnerRef.current === queueOwnerId &&
+          affected.some(item => pendingMsgQueueRef.current.includes(item))) toast.warning(queueLocalWarning)
+    })
+  }, [persistComposerQueue, queueLocalWarning, queueOwnerId, syncQueuedCount])
+
   // ─── Durable agent-task recovery ───────────────────────────────────
   // Agent/document tasks execute on the backend and can outlive this page.
   // Reconnect the visible message bubble after reload or chat navigation by
@@ -6076,7 +6125,7 @@ function ChatInterfaceContent() {
         const maxDiscoveryAttempts = recoveredTaskId ? Number.POSITIVE_INFINITY : 3;
         for (let attempt = 0; !manual && attempt < maxDiscoveryAttempts && !signal.aborted; attempt += 1) {
           try {
-            pendingEnvelope = await apiClient.getChatPendingStream(chatId);
+            pendingEnvelope = await apiClient.getChatPendingStream(chatId, signal);
             if (pendingEnvelope?.ok) break;
             pendingEnvelope = null;
           } catch (error: any) {
@@ -6087,9 +6136,7 @@ function ChatInterfaceContent() {
         if (signal.aborted) return;
         if (!pendingEnvelope?.ok) {
           // A failed discovery must not make a restored edit look unsent.
-          for (const item of pendingMsgQueueRef.current) {
-            if (item.ownerId === user?.id && item.chatId === chatId && item.documentEditTarget) item.paused = true
-          }
+          pauseUnverifiedDocumentEdits(chatId)
           await followDocumentSandbox(chatId, null)
           return
         }
@@ -6252,7 +6299,7 @@ function ChatInterfaceContent() {
           let nextTaskDiscoveryFailed = false;
           if (reachedTerminal && !terminalRecoveryLookupFailure) {
             try {
-              const nextEnvelope = await apiClient.getChatPendingStream(chatId);
+              const nextEnvelope = await apiClient.getChatPendingStream(chatId, signal);
               nextTaskPointer = resolveChatAgentTaskForRecovery(
                 nextEnvelope,
                 null,
@@ -6324,7 +6371,7 @@ function ChatInterfaceContent() {
         recoveryControllers.delete(chatId);
       }
     };
-  }, [agentTaskRecoveryHydrationNonce, currentChatId, user?.id, followDocumentSandbox, markLocalJobBusy, markLocalJobIdle, setCurrentChat]);
+  }, [agentTaskRecoveryHydrationNonce, currentChatId, user?.id, followDocumentSandbox, pauseUnverifiedDocumentEdits, markLocalJobBusy, markLocalJobIdle, setCurrentChat]);
 
   // Recovery polls are browser-only. Teardown may stop the poll, but it
   // must NEVER cancel the server job (Word/doc outlives the SSE socket).
@@ -10204,20 +10251,6 @@ But first, you need to connect your Spotify account securely using the button be
     return () => document.removeEventListener('paste', onDocPaste);
   }, [handleClipboardPaste, studio]);
 
-  // Soft rate-limit queue — instead of dropping a message when the
-  // composer is busy streaming a prior turn, we park it in this ref and
-  // flush it automatically when the pipeline goes idle. This keeps the
-  // "user types 3 things quickly" flow working without losing text.
-  const pendingMsgQueueRef = React.useRef<PersistedComposerQueueItem[]>([]);
-  const queueBurstTimestampsRef = React.useRef<number[]>([]);
-  const handleSendRef = React.useRef<() => Promise<void>>(async () => {});
-  const queuedComposerSendRef = React.useRef<PersistedComposerQueueItem | null>(null);
-  const queuedSendSucceededRef = React.useRef<Map<string, boolean>>(new Map());
-  const queueDrainClaimsRef = React.useRef<Set<string>>(new Set());
-  const hydratedQueueOwnerRef = React.useRef("");
-  const queueSessionRef = React.useRef<ComposerQueueSession | null>(null)
-  const [peerQueues, setPeerQueues] = React.useState<{ owner: string; chats: Set<string | null>; coordinated: boolean } | null>(null)
-  const queueOwnerId = user?.id ? String(user.id) : "";
   const returningReader = useReviewedReadings(queueOwnerId, currentChatId, {
     projectId: currentChat?.projectId,
     relatedProjectId: currentChat?.project?.id,
@@ -10225,14 +10258,7 @@ But first, you need to connect your Spotify account securely using the button be
   })
   const readerFindRef = React.useRef<FindInReader | null>(null)
   const readerSession = useReaderBrowserSession(queueOwnerId, currentChatId, readerOpen || (computerPanelOpen && readerVisit))
-  // Drain claims live in refs. Publish a snapshot on queue mutations so
-  // a background completion cannot overwrite the active chat's count.
-  const [queueSnapshot, setQueueSnapshot] = React.useState<readonly PersistedComposerQueueItem[]>([])
-  const [queueHydrationVersion, setQueueHydrationVersion] = React.useState(0);
   const activeQueueChatId = currentChat?.id ?? unboundComposerChatId;
-  const syncQueuedCount = React.useCallback(() => {
-    setQueueSnapshot(pendingMsgQueueRef.current.map(item => ({ ...item })))
-  }, [])
   const activeQueue = React.useMemo(() => queueSnapshot.filter(item =>
     item.ownerId === queueOwnerId && (item.chatId === activeQueueChatId || (!currentChatId && item.chatId === null && item.paused))),
     [queueSnapshot, queueOwnerId, activeQueueChatId, currentChatId])
@@ -10256,12 +10282,6 @@ But first, you need to connect your Spotify account securely using the button be
     return currentChatId ? project(currentChatId) : [...project(null), ...project(activeQueueChatId)]
   }, [activeQueue, currentChat?.messages, currentChatId, activeQueueChatId, queueOwnerId])
 
-  const persistComposerQueue = React.useCallback(() => {
-    const session = queueSessionRef.current
-    if (!session || session.ownerId !== queueOwnerId) return Promise.resolve(false)
-    return session.save(pendingMsgQueueRef.current)
-  }, [queueOwnerId]);
-
   const pauseQueuedMessage = React.useCallback((id: string) => {
     const entry = pendingMsgQueueRef.current.find(item => item.id === id);
     if (!entry) return;
@@ -10271,10 +10291,6 @@ But first, you need to connect your Spotify account securely using the button be
     setQueueHydrationVersion(version => version + 1);
   }, [persistComposerQueue, syncQueuedCount]);
 
-  // Bind follow-ups on confirmed creation only. A sidebar click while a
-  // new chat is loading is not evidence that it owns the waiting messages.
-  const queueOwnerRef = React.useRef(queueOwnerId)
-  queueOwnerRef.current = queueOwnerId
   // A retry is admitted by the server for one completed attempt. Reserve
   // its own chat synchronously while asking, then pass the receipt to the
   // existing background poll. A hidden chat can pick up that receipt later.

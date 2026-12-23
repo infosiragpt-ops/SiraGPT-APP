@@ -44,8 +44,14 @@ describe("chat agent-task concurrency contract", () => {
   it("does not drain a queued message into a chat with an active local job", () => {
     assert.match(
       queueDrain,
-      /if \(activeStreamingChatIds\.includes\(item\.chatId\)\) return false;\s+if \(activeLocalJobChatIdsRef\.current\.has\(item\.chatId\)\) return false;/,
+      /if \(activeStreamingChatIds\.includes\(item\.chatId\) \|\| sendInFlightChatsRef\.current\.has\(item\.chatId\)\) return false;\s+if \(activeLocalJobChatIdsRef\.current\.has\(item\.chatId\)\) return false;/,
     )
     assert.match(queueDrain, /activeStreamingChatIds,\s+activeLocalJobChatIds,/)
+    // Admission can change while the tab acquires the delivery lease.
+    const afterLease = sliceBetween(queueDrain, "await session?.begin(bgNext)", "bgNext.dispatching = true")
+    assert.match(afterLease, /activeStreamIdsRef\.current\.includes\(bgNext\.chatId\)/)
+    assert.match(afterLease, /activeLocalJobChatIdsRef\.current\.has\(bgNext\.chatId\)/)
+    assert.match(afterLease, /agentTaskRecoveryControllersRef\.current\.has\(bgNext\.chatId\)/)
+    assert.match(afterLease, /sendInFlightChatsRef\.current\.has\(bgNext\.chatId\)\) \{\s*await session\.defer\(bgNext\.id\)\s*return/)
   })
 })

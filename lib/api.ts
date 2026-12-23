@@ -2128,8 +2128,13 @@ class ApiClient {
    * completions, the endpoint exposes queued/running agent tasks so /chat can
    * reconnect its UI after a reload without restarting or cancelling work.
    */
-  async getChatPendingStream(chatId: string): Promise<ChatPendingStreamEnvelope> {
-    return this.request(`/chats/${encodeURIComponent(chatId)}/pending-stream`);
+  async getChatPendingStream(chatId: string, signal?: AbortSignal): Promise<ChatPendingStreamEnvelope> {
+    // Recovery already controls its own backoff. A response that stops
+    // after headers must release the queue just like a connection timeout.
+    return this.request(`/chats/${encodeURIComponent(chatId)}/pending-stream`, {
+      method: "GET", cache: "no-store", redirect: "error", signal,
+      timeoutMs: 12_000, timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true,
+    });
   }
 
   /**

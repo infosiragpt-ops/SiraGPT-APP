@@ -723,3 +723,74 @@ test("rejects oversize text intact and queues a long accepted instruction all th
     a.releaseFirst()
   }
 })
+
+test("three failed discovery reads visibly pause a live Word queue and preserve its lease", async ({ page }) => {
+  const state = await setup(page, "text")
+  state.messages[0].files = [{
+    id: "word-history", name: "Presupuesto.docx", url: "/api/files/word-history/content",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  }]
+  const edit = "Cambia el título del documento Word por «Presupuesto de julio»."
+  const later = "Explica la diferencia entre ahorro e inversión."
+  const discovery = Promise.withResolvers<void>()
+  const writes: string[] = []
+  let reads = 0
+  await page.route("**/*", async route => {
+    const req = route.request()
+    const url = new URL(req.url())
+    if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return route.abort()
+    const path = url.pathname.replace(/^\/api(?=\/|$)/, "")
+    if (path === "/chats/" + chatId + "/pending-stream" && req.method() === "GET") {
+      reads++
+      await discovery.promise
+      // Exercise the panel's three discovery attempts, not HTTP retries.
+      return route.fulfill({ status: 200, json: { ok: false } })
+    }
+    if (req.method() === "POST" && /^\/(?:docs|files|agent\/task|ai\/document-edit|chats)(?:\/|$)/.test(path)) {
+      writes.push(path)
+      return route.fulfill({ status: 409, json: { error: "unexpected_write" } })
+    }
+    return route.fallback()
+  })
+  try {
+    // Use a real, newly parked edit. Importing an old lease or a legacy
+    // Word row would pause it on hydration, hiding the live failure.
+    await queueBehind(page, state.calls, edit)
+    await expect.poll(() => reads).toBe(1)
+    const input = page.locator('[data-testid="chat-composer-surface"]:visible textarea').last()
+    await input.fill(later)
+    await input.press("Enter")
+    await expect(page.getByText("2 tareas en cola", { exact: true })).toBeVisible()
+    await expect.poll(() => entries(page)).toMatchObject([
+      { ownerId, chatId, msg: edit, tabLease: expect.any(String),
+        documentEditTarget: { fileIds: [], attachmentIds: [], followLatest: true } },
+      { ownerId, chatId, msg: later, tabLease: expect.any(String) },
+    ])
+    const [word, following] = await entries(page)
+    expect(word.paused).toBeUndefined()
+    expect(word.idempotencyKey).toBeTruthy()
+    expect(word.idempotencyKey).not.toBe(following.idempotencyKey)
+    expect(word).not.toHaveProperty("dispatching")
+    expect(word).not.toHaveProperty("launch")
+
+    discovery.resolve()
+    await expect.poll(() => reads, { timeout: 15_000 }).toBe(3)
+    await expect(page.getByText("2 tareas en pausa", { exact: true })).toBeVisible()
+    await expect.poll(() => entries(page)).toEqual([{ ...word, paused: true }, following])
+    await expect(checkButton(page)).toHaveCount(0)
+    await expect(page.getByRole("button", { name: "Editar última", exact: true })).toHaveCount(0)
+    state.releaseFirst()
+    await expect(page.getByText("Primer resultado: la reunión trata sobre el presupuesto.", { exact: true }).first()).toBeVisible()
+    await input.fill("Mi borrador")
+    await page.getByRole("button", { name: "Revisar pendiente", exact: true }).click()
+    await expect(input).toHaveValue(edit + "\n\nMi borrador")
+    await expect(page.getByText("1 tarea en pausa", { exact: true })).toBeVisible()
+    await expect.poll(() => entries(page)).toEqual([{ ...following, paused: true }])
+    expect(reads).toBe(3)
+    expect(writes).toEqual([])
+    expect(state.calls.map(call => call.path)).toEqual(["/ai/generate"])
+  } finally {
+    discovery.resolve()
+    state.releaseFirst()
+  }
+})

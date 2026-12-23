@@ -230,6 +230,24 @@ const nextConfig = {
           workspaceUI: shared('ui-primitives', /[\\/]node_modules[\\/](?:@radix-ui|@floating-ui|class-variance-authority|next-themes|react-remove-scroll|react-style-singleton|react-remove-scroll-bar|use-sidecar|aria-hidden)[\\/]/),
           workspaceIcons: shared('ui-icons', /[\\/]node_modules[\\/]lucide-react[\\/]/),
           sharedControls: shared('ui-controls', /[\\/]components[\\/]ui[\\/][^\\/]+\.[jt]sx?$/),
+          // Login and public shells use a small subset. Keep the editor
+          // menus, floating controls and icon catalogue off their entry path.
+          baseControls: {
+            ...shared('ui-base', mod => {
+              const file = mod.nameForCondition?.()?.replace(/\\/g, '/') || ''
+              return /\/components\/(?:ui\/(?:button|card|input|label|separator|thinking-indicator)|pensando-bars|claude-asterisk|brand\/sira-mark)\.tsx$/.test(file)
+                || /\/node_modules\/(?:class-variance-authority|@radix-ui\/react-(?:slot|label|separator|primitive|compose-refs))\//.test(file)
+                || /\/lucide-react\/dist\/esm\/(?:createLucideIcon|Icon|defaultAttributes|shared\/src\/utils|icons\/(?:check|arrow-left|eye|eye-off))\.js$/.test(file)
+            }),
+            priority: 16,
+          },
+          // The stream parser otherwise ships in dozens of app chunks.
+          sharedRuntime: shared('runtime-common', /[\\/](?:node_modules[\\/]eventsource-parser[\\/]|lib[\\/](?:agents-home-path|sse-client|client-logs|plans-catalog)\.ts$|components[\\/]auth-guard\.tsx$|hooks[\\/]use-mobile\.tsx$)/),
+          sharedWorkspace: shared('workspace-common', /[\\/](?:lib[\\/](?:projects-service|github-service|attachment-url|rich-clipboard)\.ts|components[\\/]office-file-icon\.tsx|backend[\\/]src[\\/]config[\\/]document-batch-policy\.js)$/, 2),
+          sharedDocumentTools: {
+            ...shared('document-tools', /[\\/]lib[\\/]documents[\\/](?:xml-package|epub-package|slide-(?:duplicate|item|insert|frame|picture|order)|word-(?:image-xml|picture|defaults)|workbook-(?:calculation|append)|json-fields|pdf-(?:layout|marks)|model|studio|presenter)\.ts$/, 2),
+            chunks: 'async',
+          },
           sharedGrammars: {
             ...shared('syntax-shared', /[\\/]node_modules[\\/]@shikijs[\\/]langs[\\/]/, 2),
             chunks: 'async',

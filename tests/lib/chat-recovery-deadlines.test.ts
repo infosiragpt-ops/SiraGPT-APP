@@ -76,6 +76,12 @@ describe("paginated chat history", () => {
 
 const reads = [
   {
+    name: "pending work discovery",
+    path: "/chats/chat-a/pending-stream",
+    deadline: 12_000,
+    read: (signal: AbortSignal) => apiClient.getChatPendingStream("chat-a", signal),
+  },
+  {
     name: "read-only history",
     path: "/chats/chat-a",
     deadline: 30_000,
