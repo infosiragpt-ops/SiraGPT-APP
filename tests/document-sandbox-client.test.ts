@@ -651,4 +651,14 @@ test("every way of asking for a cover edits the Word the user has, and only thos
   for (const text of ["¿cómo agrego una portada?", "crea una portada de facebook para mi negocio", "¿qué debe llevar la portada?", "dame un resumen en un solo párrafo"]) {
     assert.equal(resolveDocumentSandboxAdmission(text, { attachments: word }).route, null, text)
   }
+  // Only a Word can receive one, and with the Word further up in the chat the
+  // sentence must point at that file: «crea una portada para mi tesis» may be a new one.
+  for (const name of ["notas.xlsx", "informe.pdf", "avance.pptx"]) {
+    for (const text of ["crea una portada para este trabajo", "necesito una carátula"]) {
+      assert.notEqual(resolveDocumentSandboxAdmission(text, { attachments: [{ id: "cmfile000000000000000002", name }] }).route, "edit", `${text} · ${name}`)
+      assert.equal(resolveDocumentSandboxAdmission(text, { historyAttachments: [{ id: "cmfile000000000000000002", name }] }).route, null, `${text} · ${name}`)
+    }
+  }
+  assert.equal(resolveDocumentSandboxAdmission("crea una portada para una monografía sobre el agua", { historyAttachments: word }).route, null)
+  assert.equal(resolveDocumentSandboxAdmission("crea una portada para una monografía sobre el agua", { attachments: word }).route, "edit")
 })

@@ -197,6 +197,14 @@ test('function tools: an unknown model that rejects them is repaired once, remem
   assert.equal(sampling.isToolEffortRejection(Object.assign(new Error('Invalid schema for function'), { status: 400 })), false);
 });
 
+test('the output cap travels under the name each family accepts', async () => {
+  const { client, calls } = recordingClient(() => ({ choices: [{ message: { content: 'ok' } }] }));
+  await client.chat.completions.create({ model: 'gpt-6-luna', messages: [], max_tokens: 1000 });
+  await client.chat.completions.create({ model: 'gpt-6-luna', messages: [], max_tokens: 1000, max_completion_tokens: 700 });
+  await client.chat.completions.create({ model: 'gpt-4o', messages: [], max_tokens: 1000 });
+  assert.deepEqual(calls.map(({ params }) => [params.max_tokens, params.max_completion_tokens]), [[undefined, 1000], [undefined, 700], [1000, undefined]]);
+});
+
 test('source contract: every first-party OpenAI client and the chat retry go through the shared helper', () => {
   const ai = read('routes/ai.js');
   assert.match(ai, /require\('\.\.\/services\/ai\/openai-sampling-params'\)/);
@@ -214,6 +222,7 @@ test('source contract: every first-party OpenAI client and the chat retry go thr
   const service = read('services/ai-service.js');
   assert.match(service, /openaiSampling\.unsupportedSamplingParamFromError\(error\)/);
   assert.match(service, /openaiSampling\.rememberUnsupported\(currentRuntimeModel, unsupported\)/);
+  assert.match(service, /return openaiSampling\.wrapOpenAIChatClient\(new OpenAI\(\{\s*\.\.\.baseOpts,/, 'the photo of a task is described through it');
   // The generic guard runs BEFORE the reasoning_effort guard so a knob 400 is
   // retried exactly once with the knob stripped.
   assert.ok(service.indexOf('unsupportedSamplingParamFromError(error)') < service.indexOf("reasoning_effort rejected ("));

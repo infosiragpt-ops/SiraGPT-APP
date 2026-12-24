@@ -23,7 +23,7 @@ const { parseModelSpec, keyFor, resolveDocAgentCandidates, createFailoverClient,
 const { composeAbortSignals, throwIfAborted } = require('../../utils/abort-signals');
 const { isReadOnlyDocumentReview } = require('../document-editing/review-intent');
 const { fileConversionTarget } = require('./conversion-intent');
-const { isNaturalCreateRequest } = require('./create-intent');
+const { isNaturalCreateRequest, asksForDocumentPart, requestedCreateFormat } = require('./create-intent');
 const { buildAgentRunnerPrompt } = require('./prompt');
 const { conversationContextMessage } = require('./conversation-context');
 const { prepareTurnSources, readTurnContext, inputFailure } = require('./turn-sources');
@@ -1362,7 +1362,11 @@ async function runAgentRunner({
   const noWeb = disableWebSearch === true || (webDeclinedByOrchestrator ?? declinesWebSearch(task));
   const turnTools = noWeb ? TOOL_DEFINITIONS.filter(tool => !WEB_TOOL_DEFINITIONS.includes(tool)) : TOOL_DEFINITIONS;
   let llm = client || null;
-  const resolvedModel = model || defaultModel();
+  const picked = parseModelSpec(pickedModel);
+  const resolvedModel = model || picked?.model || defaultModel();
+  // Most models are named only in the picker's admin row (GPT 6 Luna).
+  const modelLabel = runnerModelLabel(pickedModel || resolvedModel) || (picked
+    ? await require('../ai/picked-model-label').resolvePickedModelLabel({ model: picked.model, provider: picked.provider, prisma }).catch(() => '') : '');
 
   const abortScope = composeAbortSignals([signal], {
     timeoutMs: resolveMaxRuntimeMs(process.env.SIRAGPT_AGENT_RUNNER_MAX_RUNTIME_MS),
@@ -1406,10 +1410,14 @@ async function runAgentRunner({
       fileNames: files.filter((f) => f && Buffer.isBuffer(f.buffer) && !f.isPriorArtifact).map((f) => f.name),
       priorArtifactNames: files.filter((f) => f && f.isPriorArtifact).map((f) => f.name),
     });
+    // «crear una tabla en word» with that Word attached is a change to it: it
+    // keeps the edit rules and the proof that nothing else was lost.
+    const changesAttached = asksForDocumentPart(task) && files.some((file) => !file?.isPriorArtifact && Buffer.isBuffer(file?.buffer)
+      && String(file.name || '').toLowerCase().endsWith(`.${requestedCreateFormat(task)}`));
     const editContext = { files, instruction: task,
       isEdit: !earlyTemplate.isTemplateFill
         && files.some((file) => Buffer.isBuffer(file?.buffer))
-        && (!asksForNewDocument(task) || SOURCE_COPY_RE.test(task)) };
+        && (!asksForNewDocument(task) || SOURCE_COPY_RE.test(task) || changesAttached) };
     // Capacity queue progress (remote driver): one visible checkpoint when
     // the wait starts and another every ~10 s, so the user sees the turn is
     // alive instead of an instant «sandbox service 429» failure.
@@ -1543,7 +1551,7 @@ async function runAgentRunner({
       userId, chatId, instruction: task, prisma, memoryStore, mcpToolLoader, signal: abortScope.signal,
     });
     const pairEdit = require('../agents/generated-artifact-followup').isSavXlsxPairEditRequest(task);
-    const isCreateRequest = !pairEdit && (isCreateDocumentRequest(task) || requestsSavExcelDelivery(task));
+    const isCreateRequest = !pairEdit && !changesAttached && (isCreateDocumentRequest(task) || requestsSavExcelDelivery(task));
     let creatingNewFile = isCreateRequest && !SOURCE_COPY_RE.test(task);
     // ── Template fill: the attached .pptx/.potx/.docx/.dotx is the FORMAT ──
     // The deliverable is built ON it (prompt TEMPLATE WORKFLOW +
@@ -1693,7 +1701,7 @@ async function runAgentRunner({
       const uploads = names.map(name => 'uploads/' + name);
       const verification = require('./orchestrator/verification').createVerification({ uploads, targets: reviewTargets });
       const result = await runAgentLoop({
-        client: llm, model: resolvedModel, modelLabel: runnerModelLabel(pickedModel || resolvedModel),
+        client: llm, model: resolvedModel, modelLabel,
         subagentType: 'review', verification, tools: turnTools, executors,
         messages: [
           { role: 'system', content: [systemAppend, 'Staged files: ' + JSON.stringify(uploads),
@@ -1927,7 +1935,7 @@ async function runAgentRunner({
       turnMeter, executionLimits, repairMaxAttempts, getTurnNotes,
       client: llm,
       model: resolvedModel,
-      modelLabel: runnerModelLabel(pickedModel || resolvedModel),
+      modelLabel,
       messages,
       tools: loopTools,
       executors: loopExecutors,
@@ -1981,7 +1989,7 @@ async function runAgentRunner({
         turnMeter, executionLimits, repairMaxAttempts, getTurnNotes,
         client: llm,
         model: resolvedModel,
-        modelLabel: runnerModelLabel(pickedModel || resolvedModel),
+        modelLabel,
         messages,
         tools: loopTools,
         executors: loopExecutors,

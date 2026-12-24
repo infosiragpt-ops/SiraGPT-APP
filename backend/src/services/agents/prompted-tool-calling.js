@@ -28,7 +28,7 @@
  * Pure, deterministic, no I/O. Everything exported for unit tests.
  */
 
-const FENCED_CALL_RE = /```(?:tool_call|json)\s*\n?([\s\S]*?)```/gi;
+const FENCED_CALL_RE = /```(tool_call|json)\s*\n?([\s\S]*?)```/gi;
 
 const MAX_TOOL_DESC_CHARS = 220;
 const MAX_SCHEMA_CHARS = 400;
@@ -63,7 +63,8 @@ function describeSchema(parameters, { detailed = false, maxChars = MAX_SCHEMA_CH
   const required = new Set(Array.isArray(parameters.required) ? parameters.required : []);
   const parts = Object.entries(parameters.properties).map(([key, prop]) => {
     const req = required.has(key) ? '' : '?';
-    return `"${key}"${req}: ${describeType(prop, detailed)}`;
+    const about = detailed && prop?.description ? ` (${truncate(prop.description, 90)})` : '';
+    return `"${key}"${req}: ${describeType(prop, detailed)}${about}`;
   });
   const line = `{ ${parts.join(', ')} }`;
   return maxChars > 0 ? truncate(line, maxChars) : line;
@@ -180,7 +181,9 @@ function toToolCall(obj, index) {
   if (!obj || typeof obj !== 'object') return null;
   const name = obj.tool || obj.name || (obj.function && (obj.function.name || obj.function)) || null;
   if (!name || typeof name !== 'string') return null;
-  const rawArgs = obj.args != null ? obj.args : (obj.arguments != null ? obj.arguments : (obj.parameters != null ? obj.parameters : {}));
+  // {"tool":"replace_text","find":"a","replace":"b"}: the arguments written next to the name.
+  const { tool: written, name: _name, args: _args, arguments: _arguments, parameters: _parameters, function: _function, id: _id, type: _type, ...beside } = obj;
+  const rawArgs = obj.args ?? obj.arguments ?? obj.parameters ?? (typeof written === 'string' ? beside : {});
   const args = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs || {});
   return {
     id: `call_prompted_${index}_${name}`.slice(0, 60),
@@ -218,9 +221,11 @@ function parsePromptedToolCalls(content, knownNames = null) {
   // a stray prose object with a "tool" key should be left alone unless it names
   // a real tool. Fixes raw tool_call markup leaking into the user's answer when
   // the model named an unknown/misspelled tool.
-  const accept = (obj, requireKnown) => {
-    // One fence may carry a list, or the OpenAI envelope written by hand.
-    const list = Array.isArray(obj) ? obj : (Array.isArray(obj?.tool_calls) ? obj.tool_calls : null);
+  const accept = (obj, requireKnown, protocol = false) => {
+    // One fence may carry a list, or (only in a tool_call fence: elsewhere it is an example) the OpenAI envelope written by hand.
+    const list = Array.isArray(obj) && (protocol || obj.every((item) => item && typeof item.tool === 'string')) ? obj
+      : (protocol && Array.isArray(obj?.tool_calls) ? obj.tool_calls : null);
+    if (!list && (Array.isArray(obj) || Array.isArray(obj?.tool_calls))) return false;
     if (list) return list.length > 0 && list.map((item) => accept(item, requireKnown)).some(Boolean);
     const call = toToolCall(obj?.type === 'function' && obj.function ? { ...obj.function } : obj, toolCalls.length);
     if (!call) return false;
@@ -229,16 +234,17 @@ function parsePromptedToolCalls(content, knownNames = null) {
     if (isKnown) toolCalls.push(call);
     return true;
   };
-  const handle = (rawJson, requireKnown) => {
+  const handle = (rawJson, requireKnown, protocol = false) => {
     const obj = parseCallJson(rawJson);
-    return obj ? accept(obj, requireKnown) : false;
+    return obj ? accept(obj, requireKnown, protocol) : false;
   };
 
   FENCED_CALL_RE.lastIndex = 0;
   let m;
   const consumedFences = [];
   while ((m = FENCED_CALL_RE.exec(text)) !== null) {
-    if (handle((m[1] || '').trim(), false)) consumedFences.push(m[0]);
+    const protocol = m[1].toLowerCase() === 'tool_call';
+    if (handle((m[2] || '').trim(), false, protocol)) consumedFences.push(m[0]);
   }
   for (const fence of consumedFences) cleaned = cleaned.replace(fence, ' ');
 

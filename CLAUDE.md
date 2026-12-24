@@ -2986,27 +2986,36 @@ Capturas de Luis: con GPT 6 Luna y un Word adjunto, «dame un resumen…» daba 
 responder…» y «agrega la portada en este docuemto word porfavor», «No pude completar la edición del
 documento con el modelo seleccionado…».
 - **Herramientas con GPT-6**: OpenAI las acepta en Chat Completions solo con `reasoning_effort: 'none'`
-  (`ai/openai-sampling-params.js`); el fallo nombra el modelo (`namePinnedModel`), el guard de cierre pide
-  leer el adjunto una vez y respeta la respuesta si el prompt ya trae su texto, y «crear una ppt…» en
-  infinitivo o a secas llega al creador (`agent-runner/create-intent.js`).
+  (`ai/openai-sampling-params.js`, que también pasa `max_tokens` a `max_completion_tokens`); el fallo nombra
+  el modelo (`namePinnedModel`, `resolvePickedModelLabel`), el guard de cierre pide leer el adjunto una vez y
+  respeta la respuesta solo si el prompt trae TODOS los adjuntos enteros (`onCoverage`) o si ya leyó uno.
+- **Documento nuevo o cambio** (`agent-runner/create-intent.js`): «crear una ppt…» en infinitivo o a secas
+  llega al creador. No son creaciones «hacer la ppt con fondo azul», «dame ideas para…», un programa que lee
+  un Excel ni «la ppt no abre». El formato es el del documento que se pide hacer (`requestedCreateFormat`):
+  «crea una carta de presentación en word» entrega el Word.
 - **Portada** (`docx-engine/cover-request.js` `coverAddRequest`, `cover-add.js`): «agrega / ponle / hazle /
-  crea una portada…» (también con erratas; la misma regla en el navegador, `lib/document-sandbox-client.ts`,
-  y en `isDocumentEditRequest`). El modelo elegido solo dice los DATOS (`set_cover`), y cada uno debe constar
+  crea una portada…» (también con erratas; la misma regla en el navegador, `lib/document-sandbox-routing.ts`,
+  solo con un Word). El modelo elegido solo dice los DATOS (`set_cover`), y cada uno debe constar
   en el documento o en el mensaje: lo inventado se descarta, las etiquetas del propio archivo («Tesista: …»)
   completan y mandan sobre un nombre de la bibliografía, y lo que falta queda entre corchetes y en el resumen.
   Aquí se compone (fuente del documento, sección propia, sin encabezados, página 0) y se prueba en la copia
   reabierta: cada byte posterior es el original, una página más y las demás iguales. Si ya hay portada no se
   duplica: «reemplaza la portada» la rehace. «… y corrige la ortografía» sigue en el editor sobre la copia con
   portada; si esa parte falla se entrega la portada y se dice. Otras formas de pedirla: herramienta `insert_cover`.
+  Un autor citado no pasa por autor del documento, un informe de empresa no recibe campos de tesis y los
+  números de página siguen iguales. Con dos Word adjuntos se dice en cuál se puso.
 - **Modelos sin herramientas nativas** (`document-editor/prompted-tool-client.js`): el editor de Word cierra
   con `finish` y nunca se le ofrece `finalize`; cambios y cierre en un mismo mensaje ya no pierden los cambios;
-  JSON con saltos de línea o coma final se lee, y un bloque ilegible se pide otra vez.
+  JSON con saltos de línea o coma final se lee, y un bloque ilegible se pide otra vez. Un cambio que no se
+  aplicó devuelve el cierre una vez en lugar de anunciarse como hecho.
 - **Motor de Word** (`docx-engine/agent.js`): lo que el modelo pregunta o explica llega al usuario
   (`explainsItself`; un «listo» sin cambios, no); el número de páginas puede variar si lo explica el texto
-  añadido o quitado (`pagesFollowText`); un documento largo se revisa por las zonas que cambiaron
-  (`intent-review.changedRegions`) en vez de rechazarse por tamaño.
-- Tests: `backend/tests/{agent-task-gpt6-tools,docx-engine-cover-add,docx-engine-chat-models}.test.js`, casos en
-  `openai-sampling-params`, `agent-runner-create-routing` y `tests/document-sandbox-client.test.ts`.
+  añadido o quitado (`pagesFollowText`) o una letra más grande, nunca hojas vacías; borrar un párrafo, una
+  fila o una tabla que el usuario pidió quitar se entrega; un documento largo se revisa por las zonas que
+  cambiaron (`intent-review.changedRegions`, con su capítulo y su tabla) en vez de rechazarse por tamaño.
+- Tests: `backend/tests/{agent-task-gpt6-tools,docx-engine-cover-add,docx-engine-cover-review,docx-engine-text-tools-review,docx-engine-chat-models}.test.js`,
+  casos en `openai-sampling-params`, `agent-runner-create-routing`, `agent-runner-office-delivery` y
+  `tests/document-sandbox-client.test.ts`.
 
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP

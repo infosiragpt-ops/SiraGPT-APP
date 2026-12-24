@@ -121,18 +121,40 @@ test('an answer about an attached file is sent back once for the lookup tools, t
   const { createFinalizeGuard } = require('../src/services/agents/agent-task-runner');
   const steps = [{ actions: [{ tool: 'finalize', observation: { answer: 'x' } }] }];
   const reading = { requiredTools: ['docintel_analyze', 'rag_retrieve', 'self_rag_answer'] };
-  const attachedText = 'La investigación fue aplicada, de enfoque cuantitativo y nivel correlacional. '.repeat(8);
-  const guard = createFinalizeGuard({ finalizeProfile: reading, attachedText });
+  const guard = createFinalizeGuard({ finalizeProfile: reading, attachmentsInPrompt: true });
   assert.deepEqual(guard({ steps }).missingTools, reading.requiredTools, 'the model gets its chance to read more');
   assert.equal(guard({ steps }).ok, true, 'the prompt carries the text: the answer is not thrown away');
 
-  const unread = createFinalizeGuard({ finalizeProfile: reading, attachedText: '' });
+  const unread = createFinalizeGuard({ finalizeProfile: reading });
   assert.equal(unread({ steps }).ok, false);
   assert.equal(unread({ steps }).ok, false, 'without the text the lookup stays mandatory');
+  const read = [{ actions: [{ tool: 'rag_retrieve', observation: { ok: true, passages: ['…'] } }] }, ...steps];
+  assert.equal(unread({ steps: [{ actions: [{ tool: 'rag_retrieve', observation: { error: 'no index' } }] }, ...steps] }).ok, false, 'a failed lookup reads nothing');
+  assert.equal(unread({ steps: read }).ok, true, 'one of the four is enough');
 
-  const research = createFinalizeGuard({ finalizeProfile: { requiredTools: ['web_search', 'rag_retrieve'] }, attachedText });
+  const research = createFinalizeGuard({ finalizeProfile: { requiredTools: ['web_search', 'rag_retrieve'] }, attachmentsInPrompt: true });
   assert.equal(research({ steps }).ok, false);
   assert.deepEqual(research({ steps }).missingTools, ['web_search', 'rag_retrieve'], 'any other evidence stays mandatory');
+});
+
+test('the prompt holds the attachments only when every file is there whole', async () => {
+  const { buildUploadedFileContext } = require('../src/services/message-attachments');
+  const documentIntelligence = require('../src/services/document-intelligence');
+  const analyze = documentIntelligence.analyzeFile;
+  documentIntelligence.analyzeFile = async () => null;
+  const short = 'La investigación fue aplicada, de enfoque cuantitativo y nivel correlacional, con 120 usuarios. ';
+  const row = (id, name, text) => ({ id, userId: 'u', filename: name, originalName: name, mimeType: 'application/pdf', size: 10, path: `/tmp/none/${name}`, extractedText: text, openaiFileId: null, documentAnalysis: null });
+  const complete = async (...rows) => {
+    let coverage = null;
+    await buildUploadedFileContext({ file: { findMany: async () => rows, findFirst: async ({ where }) => rows.find((item) => item.id === where.id) } }, { userId: 'u', fileIds: rows.map((item) => item.id), query: 'dame un resumen', onCoverage: (value) => { coverage = value; } });
+    return coverage?.complete === true;
+  };
+  try {
+    assert.equal(await complete(row('a', 'tesis.pdf', short.repeat(3))), true);
+    assert.equal(await complete(row('a', 'tesis.pdf', short.repeat(3)), row('b', 'informe del asesor.pdf', '')), false, 'one of the two is unreadable');
+    assert.equal(await complete(row('a', 'acta 1.pdf', ''), row('b', 'acta 2.pdf', '')), false, 'an inventory of scans is not their text');
+    assert.equal(await complete(row('a', 'tesis.pdf', short.repeat(4000))), false, 'an excerpt is not the whole thesis');
+  } finally { documentIntelligence.analyzeFile = analyze; }
 });
 
 test('a model that starts rejecting tools is repaired once and remembered', async () => {

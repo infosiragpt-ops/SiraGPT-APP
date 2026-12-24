@@ -28,6 +28,10 @@ function dateValue(day, month, year) {
   return index >= 0 && Number(day) > 0 && Number(day) <= new Date(Date.UTC(Number(year), index + 1, 0)).getUTCDate();
 }
 
+// «…en todo el documento», «…en la tesis»: not a place inside the file, so there is no single
+// paragraph to look for. The model does it with replace_text (all=true).
+const WHOLE_FILE = /^(?:(?:el|la|este|esta|mi|los|las) )*(?:tod[oa]s?(?: .*)?|(?:documento|word|docx|archivo|tesis|trabajo|informe)(?: (?:complet[oa]|enter[oa]|de word))?)$/;
+
 function parseClause(raw, values) {
   const text = fold(raw);
   if (text.length !== raw.length || raw.length > 900) return null;
@@ -117,8 +121,10 @@ function parseClause(raw, values) {
   const first = /^(?:(?:la )?primera (?:aparicion|mencion|coincidencia|vez) de )?(§\d+§) (?:por|a) (§\d+§)(?: (?:solo )?(?:en )?(?:la )?primera (?:aparicion|mencion|coincidencia|vez))?$/d.exec(body);
   if (first && !prefix && body.includes('primera ')) return { kind: 'first', from: get(first, 1), value: get(first, 2) };
   const scoped = /^(.{1,120}?) (?:por|a) (.{1,160}?) (?:(?:solo|unicamente|solamente) )?en (?:el |la )?(?:(?:parrafo|linea) que (?:contiene|dice) )?(.{1,120})$/d.exec(body);
+  if (scoped && !prefix && WHOLE_FILE.test(fold(get(scoped, 3)).trim())) return null;
   if (scoped && !prefix) return { kind: 'replace', quotedContext: scoped[3].startsWith('§'), context: get(scoped, 3), from: get(scoped, 1), value: get(scoped, 2) };
   const pair = /^(.{1,120}?) (?:por|a) (.{1,160})$/d.exec(body);
+  if (pair && prefix && WHOLE_FILE.test(fold(context).trim())) return null;
   if (pair && prefix) return { kind: 'replace', quotedContext: prefix.startsWith('§'), context: context.replace(/^(?:el |la )/iu, ''), from: get(pair, 1), value: get(pair, 2) };
   return null;
 }

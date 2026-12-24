@@ -511,10 +511,10 @@ class AIService {
         }
 
         // Proveedor por defecto: OpenAI
-        return new OpenAI({
+        return openaiSampling.wrapOpenAIChatClient(new OpenAI({
             ...baseOpts,
             apiKey: process.env.OPENAI_API_KEY,
-        });
+        }));
     }
 
     /**

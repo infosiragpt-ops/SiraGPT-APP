@@ -1,6 +1,6 @@
 'use strict';
 const { fileConversionTarget } = require('./conversion-intent');
-const { isNaturalCreateRequest } = require('./create-intent');
+const { isNaturalCreateRequest, requestedCreateFormat } = require('./create-intent');
 
 /**
  * Explicit Word / PPT / Excel format claims.
@@ -17,6 +17,10 @@ function requestedOfficeFormat(text = '') {
   if (!t.trim()) return null;
   const conversion = fileConversionTarget(t);
   if (conversion) return conversion === 'docx' ? 'docx' : null;
+
+  // The document the message asks to make wins over any other it mentions.
+  const named = requestedCreateFormat(t);
+  if (named) return named === 'pdf' ? null : named;
 
   // «crear una ppt de…» wants the file exactly like «crea una ppt de…».
   const wanted = CREATE_OR_WANT_RE.test(t) || isNaturalCreateRequest(t);

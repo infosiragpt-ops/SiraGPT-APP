@@ -12,11 +12,12 @@
  */
 
 const { createDocxSession } = require('./session');
+const X = require('./xml-scan');
 const { TOOL_SPECS, toOpenAiTools, makeDocxToolExecutors } = require('./tools');
 const { verifyEditedDocx } = require('./verify');
 const { reviewDocumentIntent } = require('./intent-review');
 const { coverRequest, prepareCoverEdit, reviewCoverEdit } = require('./cover-edit');
-const { coverAddRequest } = require('./cover-request');
+const { coverAddRequest, wantsCover } = require('./cover-request');
 const { throwIfAborted } = require('../../utils/abort-signals');
 const { makeDocumentResearch, requestNeedsResearch } = require('./research');
 
@@ -175,11 +176,18 @@ function verificationFailure(v) {
  * and in order (verify.js); what stays forbidden is a page that appears or
  * disappears with no text to explain it.
  */
-function pagesFollowText({ pagesBefore, pagesAfter, visibleBefore, visibleAfter } = {}) {
+function pagesFollowText({ pagesBefore, pagesAfter, visibleBefore, visibleAfter, bodyChange } = {}) {
   const pages = pagesAfter - pagesBefore;
-  const text = visibleAfter - visibleBefore;
+  let text = visibleAfter - visibleBefore;
+  // A running header or a page number is on every page: only text of the body explains a new one.
+  if (bodyChange !== undefined) text = Math.sign(bodyChange) === Math.sign(text) ? Math.sign(text) * Math.min(Math.abs(text), Math.abs(bodyChange)) : 0;
   return Boolean(pages && text) && (pages > 0) === (text > 0) && Math.abs(pages) <= 1 + Math.ceil(Math.abs(text) / 400);
 }
+
+// «He actualizado la tabla», «se corrigió la ortografía»: with accents, so that «¿dónde quieres que agregue…?» is not one.
+const EDIT_VERB = '(?:agregu?|añad|cambi|actualiz|actualic|modific|modifiqu|complet|correg|corrig|insert|elimin|reemplaz|reemplac|mejor|aplic|apliqu|ajust|realiz|realic|redact|reescrib|coloc|coloqu|quit|borr|orden|unific|traduc)';
+const CLAIMS_WORK = new RegExp(`(?<!\\p{L})(?:listo|hecho|aquí (?:está|tienes)|ya (?:lo|la|los|las) (?:he |hemos )?\\p{L}+|ya (?:está|están|quedó|quedaron) (?:list|hech|${EDIT_VERB}(?:ad|id))[oa]s?|(?<!no (?:(?:se|lo|la|los|las|te|le) )?)(?:he|hemos|ha|han|fue|fueron|quedó|quedaron) (?:sido )?(?:${EDIT_VERB}(?:ad|id)[oa]s?|puesto|hecho|escrito|reescrito)|(?<!no )se (?:${EDIT_VERB}(?:ó|ió|aron|ieron)|hizo|hicieron|puso|pusieron)|${EDIT_VERB}(?:é|í|amos|imos)|puse|hice|traduje|done|i(?:'ve| have)|updated|added)(?!\\p{L})`, 'iu');
+const ASKS_OR_EXPLAINS = /\b(?:necesito|necesitaria|falta(?:n|ria)?|indicame|indica|dime|enviame|envia|comparte|proporciona\w*|confirma\w*|no (?:puedo|es posible|se puede|encuentro|encontre|hay|tengo|veo|aparece|consta|contiene|existe)|i need|please provide|could you|cannot|can't|there is no)\b/;
 
 /**
  * What the model said instead of editing, when it is something the user must
@@ -187,10 +195,39 @@ function pagesFollowText({ pagesBefore, pagesAfter, visibleBefore, visibleAfter 
  * («Listo, ya lo hice») is never relayed: no change was made.
  */
 function explainsItself(text) {
-  const said = String(text || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
-  if (said.length < 12 || said.length > 2000) return false;
-  if (/\b(?:listo|hecho|ya (?:lo|la|los|las|esta|quedo)|aqui (?:esta|tienes)|(?:agregu|anadi|cambi|actualic|modifiqu|complet|corregi|inser?t|elimin|reemplac)(?:e|o)\b(?! que)|done|i(?:'ve| have) |updated|added)\b/.test(said)) return false;
-  return /[¿?]|\b(?:necesito|necesitaria|falta(?:n|ria)?|indicame|indica|dime|enviame|envia|comparte|proporciona\w*|confirma\w*|no (?:puedo|es posible|se puede|encuentro|encontre|hay|tengo|veo|aparece|consta|contiene|existe)|i need|please provide|could you|cannot|can't|there is no)\b/.test(said);
+  const value = String(text || '').normalize('NFC').trim();
+  if (value.length < 12 || value.length > 2000) return false;
+  // What it says outside its questions: «¿en cuál quieres que agregue…?» claims nothing.
+  const said = value.replace(/¿[^?]*\?|[^.!?\n¿]*\?/g, ' ');
+  if (CLAIMS_WORK.test(said)) return false;
+  return said !== value || ASKS_OR_EXPLAINS.test(said.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase());
+}
+
+/**
+ * The original with only what this session removed or emptied applied, by part
+ * (ids survive every edit). Whatever else is missing is still a loss.
+ */
+function originalWithRemovals(buffer, session) {
+  const source = createDocxSession(buffer);
+  const parts = new Map();
+  for (const { op, target, after } of session.changes) {
+    const cut = /^delete_(?:paragraph|row|table)$/.test(op);
+    if (!cut && !/^(?:clear_paragraph|set_cell|set_checkbox)$/.test(op) && !(after === '' && /^(?:replace|delete)_text$/.test(op))) continue;
+    let was = source.resolve(target);
+    if (was?.entry.type === 'checkbox') was = source.resolve(was.entry.checkbox.paragraph);
+    if (!was) continue;
+    const { type, [type]: item } = was.entry;
+    const now = cut ? null : session.resolve(item.id);
+    if (!cut && now?.entry.type !== type) continue;
+    if (!parts.has(was.partName)) parts.set(was.partName, []);
+    parts.get(was.partName).push({ start: item.node.start, end: item.node.end,
+      text: cut ? (type === 'table' && item.parentCell ? '<w:p/>' : '') : X.outerXml(now.model.xml, now.entry[type].node) });
+  }
+  return new Map([...parts].map(([name, splices]) => {
+    let reached = -1; // a cell of a deleted row is already gone with it
+    const own = splices.sort((a, b) => a.start - b.start || b.end - a.end).filter((p) => p.start >= reached && ((reached = p.end), true));
+    return [name, X.applySplices(source.model(name).xml, own)];
+  }));
 }
 
 /**
@@ -243,6 +280,12 @@ async function runDocxEngineEdit({
   const coverThenRest = async ({ request, answer = null, more }) => {
     const made = await require('./cover-add').addCover({ session, buffer, filename, instruction, extraContext, answer,
       request: { ...request, otherEdits: more }, client, model, signal, render, originalRender, operation });
+    // «quiero la portada con mi nombre Ana Torres» in a Word that has one: that cover is edited.
+    if (made.exists && !more && request.details) {
+      const kept = await runDocxEngineEdit({ buffer, filename, instruction, client, model, signal, onEvent, render, maxIterations, extraContext, visualVerify, web,
+        completed: 'El documento ya tiene portada: haz en ESA portada lo que pide el usuario, sin agregar otra. Si no hay nada que cambiar en ella, llama a finish con status="done" sin cambios.' });
+      if (kept.status !== 'nothing_else') return kept;
+    }
     if (!more || !(made.ok || made.exists)) {
       return made.ok
         ? { ok: true, status: 'done', buffer: made.buffer, summary: made.summary, changes: made.changes, verification: made.verification, iterations: 1 }
@@ -268,12 +311,15 @@ async function runDocxEngineEdit({
     }
     const why = rest.verification?.ok === false ? verificationFailure(rest.verification).replace(/ No entregué una copia\. El original se conserva\.$/, '')
       : rest.failure?.replace(/ El original se conserva\./, '') || rest.summary || 'El modelo elegido no completó esa parte.';
-    return { ok: true, status: 'done', buffer: made.buffer, changes: made.changes, verification: made.verification, iterations: 1,
-      summary: rest.status === 'nothing_else' ? made.summary : `${made.summary}\n\n**Falta lo demás que pediste.** ${why}` };
+    // Only what is known: something else was asked for, or the second step tried an edit.
+    const pending = rest.status !== 'nothing_else' && (request.otherEdits || (rest.changes || []).some((c) => c.op !== 'warning'));
+    const note = pending ? `**Falta lo demás que pediste.** ${why}`
+      : ['Aparte de la portada no hice ningún otro cambio en el documento.', ['cannot', 'needs_input'].includes(rest.status) ? rest.summary : ''].filter(Boolean).join(' ');
+    return { ok: true, status: 'done', buffer: made.buffer, changes: made.changes, verification: made.verification, iterations: 1, summary: `${made.summary}\n\n${note}` };
   };
   if (newCover) return coverThenRest({ request: newCover, more: newCover.otherEdits });
 
-  const state = { finished: false, status: null, summary: '', verification: null, editedBuffer: null, verifyRounds: 0, authorNudged: false, lastThumbs: null, cover: null };
+  const state = { finished: false, status: null, summary: '', verification: null, editedBuffer: null, verifyRounds: 0, emptyCloses: 0, authorNudged: false, lastThumbs: null, cover: null };
   const authorsContent = requestAuthorsContent(instruction);
   const research = makeDocumentResearch(web);
 
@@ -299,6 +345,13 @@ async function runDocxEngineEdit({
       return 'Entendido: no había nada más que hacer.';
     }
     if (!session.changes.some((c) => c.op !== 'warning')) {
+      state.emptyCloses += 1;
+      if (state.emptyCloses > 1) {
+        state.finished = true;
+        state.status = explainsItself(summary) ? 'cannot' : 'failed';
+        state.summary = String(summary || '').trim();
+        return 'La edición terminó sin cambios.';
+      }
       return 'ERROR: Todavía no hiciste ningún cambio en el documento. Aplica las ediciones que pidió el usuario y luego llama finish; si no se puede, usa status="cannot".';
     }
     const edited = session.save();
@@ -309,6 +362,7 @@ async function runDocxEngineEdit({
       changedParts: session.changedParts(),
       coverPlan: cover,
       allowAddedMarkers: session.changes.some(c => ['insert_table_row', 'insert_paragraph'].includes(c.op)),
+      removals: cover ? null : originalWithRemovals(buffer, session),
       preserveTables: !cover && !session.changes.some(c => ['delete_row', 'delete_table', 'insert_table_row', 'delete_paragraph'].includes(c.op)),
       expectedValues: Array.isArray(expectedValues) ? expectedValues : [],
       render: cover && render ? async (bytes) => {
@@ -320,7 +374,11 @@ async function runDocxEngineEdit({
       // A dedicated page operation must supply an exact scope proof.
     });
     throwIfAborted(signal);
-    const reflow = !cover && verification.report.pageCountChanged === true && pagesFollowText(verification.report);
+    const reflow = !cover && verification.report.pageCountChanged === true && (pagesFollowText(verification.report)
+      // «pon todo en letra 14»: the same text in another size takes other pages.
+      || session.changes.filter((c) => c.op !== 'warning').every((c) => c.op === 'set_format')
+      // «quita la hoja en blanco»: what was deleted explains the page that is gone.
+      || (verification.report.pagesAfter < verification.report.pagesBefore && session.changes.some((c) => /^delete_(?:paragraph|row|table)$/.test(c.op))));
     if (verification.ok && !cover && verification.report.pageCountChanged && !reflow) {
       // The open-ended model path has no exact inverse edit proof. Never
       // accept a change to pagination solely from an intent/vision verdict.
@@ -435,6 +493,7 @@ async function runDocxEngineEdit({
   const outline = session.outline({ maxChars: 30_000 });
   const coverTool = !completed;
   const executors = { ...research.executors, ...(coverTool ? { insert_cover: async (args) => {
+    if (!wantsCover(instruction, extraContext)) return 'ERROR: El usuario no pidió una portada. No la agregues: haz solo lo que pide.';
     if (session.changes.some((c) => c.op !== 'warning')) return 'ERROR: La portada va antes que cualquier otro cambio. Deshaz lo hecho con undo, llama a insert_cover y después repite los demás cambios.';
     state.cover = args || {};
     state.finished = true;
@@ -508,7 +567,10 @@ async function runDocxEngineEdit({
         iterations: iteration,
       };
     }
+    nudges = 0;
     messages.push({ role: 'assistant', content: msg.content || null, tool_calls: calls, ...(msg.reasoning_content !== undefined ? { reasoning_content: msg.reasoning_content } : {}) });
+    let broken = false; // an edit of this message failed
+    let closed = false; // this message already closed and was sent back
     for (let index = 0; index < calls.length && !state.finished; index += 1) {
       const call = calls[index];
       throwIfAborted(signal);
@@ -521,11 +583,17 @@ async function runDocxEngineEdit({
       emit({ step: 'tool_call', tool: name, callId, kind, status: 'running',
         label: phrase, description: phrase, ...(detail ? { detail } : {}) });
       let result;
-      if (args.__parse_error) result = `ERROR: los argumentos no son JSON válido: ${args.__parse_error}`;
+      if (closed) result = 'No ejecutada: primero resuelve lo que indicó finish.';
+      else if (name === 'finish' && broken && !state.sentBack && String(args.status || 'done').toLowerCase() !== 'cannot') {
+        state.sentBack = true; // once: a model that insists gets the ordinary verification
+        result = 'ERROR: Una llamada de este mismo mensaje no se aplicó (mira su ERROR). Corrígela y vuelve a llamar finish.';
+      } else if (args.__parse_error) result = `ERROR: los argumentos no son JSON válido: ${args.__parse_error}`;
       else if (!executors[name]) result = `ERROR: herramienta desconocida "${name}". Disponibles: ${Object.keys(executors).join(', ')}`;
       else if (state.finished) result = 'La edición ya terminó.';
       else result = await executors[name](args, { signal });
       throwIfAborted(signal);
+      if (name === 'finish') closed = !state.finished;
+      else if (/^ERROR/.test(String(result))) broken = true;
       const failed = /^ERROR/.test(String(result)) || (name === 'finish' && !['done', 'nothing_else'].includes(state.status));
       const thumbs = name === 'finish' && state.lastThumbs ? state.lastThumbs : null;
       emit({ step: 'tool_result', tool: name, callId, kind, status: failed ? 'error' : 'done', ok: !failed,
@@ -550,6 +618,7 @@ async function runDocxEngineEdit({
     return { ok: false, status: 'cannot', summary: state.summary, changes: session.changes, iterations: iteration };
   }
   return { ok: false, status: 'failed', failure: state.verification ? verificationFailure(state.verification)
+    : state.emptyCloses > 1 ? 'El modelo elegido respondió sin aplicar ningún cambio en el Word. El original se conserva. Inténtalo de nuevo o precisa el cambio.'
     : 'La edición superó el número de pasos previsto y quedó a medias, así que no la entregué. El original se conserva. Divide el cambio en partes.',
     summary: '', changes: session.changes, verification: state.verification, iterations: iteration };
 }

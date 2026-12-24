@@ -20,7 +20,7 @@ const { throwIfAborted } = require('../../utils/abort-signals');
 
 const PART = 'word/document.xml';
 const MAX_VALUE = 400;
-const LIST_LIMITS = { units: 4, authors: 8, advisors: 4 };
+const LIST_LIMITS = { units: 4, authors: 15, advisors: 4 };
 
 const COVER_TOOL = {
   type: 'function',
@@ -66,12 +66,13 @@ const clean = (value, max = MAX_VALUE) => String(value ?? '').normalize('NFC')
   // eslint-disable-next-line no-control-regex
   .replace(/[\u0000-\u001f\u007f-\u009f\ufffe\uffff]+/g, ' ').replace(/\s+/g, ' ').trim()
   .replace(/^["“«'‘]\s*(.+?)\s*["”»'’]\.?$/u, '$1').slice(0, max).trim();
-const EMPTY_VALUE = /^(?:\W*|n\/?a|no (?:consta|aplica|indicado|disponible|especificado)\w*|sin (?:datos?|autor|especificar)|desconocid[oa]|unknown|none|null|undefined|x+|\[.*\]|<.*>)$/i;
+const EMPTY_VALUE = /^(?:[^\p{L}\p{N}]*|n\/?a|no (?:consta|aplica|indicado|disponible|especificado)\w*|sin (?:datos?|autor|especificar)|desconocid[oa]|unknown|none|null|undefined|x+|\[.*\]|<.*>)$/iu;
 const STOP = new Set(['de', 'del', 'la', 'las', 'el', 'los', 'lo', 'un', 'una', 'y', 'e', 'o', 'u', 'en', 'a', 'al', 'para', 'por', 'con', 'the', 'of', 'and', 'in', 'to', 'for']);
+const COMMON = new Set(['una', 'uno', 'con', 'por', 'las', 'los', 'del', 'sin', 'mas', 'que', 'sus', 'son', 'muy', 'fue', 'ser', 'han', 'hay', 'era', 'asi', 'mis', 'soy', 'dos', 'tres', 'mes', 'dia', 'hoy', 'para', 'este', 'esta', 'como', 'the', 'and', 'for']);
 const words = (value) => plain(value).match(/[\p{L}\p{N}]+/gu) || [];
 const terms = (value) => words(value).filter((word) => !STOP.has(word));
-const LETTER_SLIP = (a, b) => {
-  if (a.length < 5 || Math.abs(a.length - b.length) > 1) return false;
+const LETTER_SLIP = (a, b, least = 5) => {
+  if (a.length < least || Math.abs(a.length - b.length) > 1) return false;
   let i = 0;
   while (i < a.length && a[i] === b[i]) i += 1;
   let j = 0;
@@ -117,33 +118,62 @@ function coverSource(session, filename, instruction, extraContext) {
     used += line.length + 1;
   }
   const user = [String(instruction || ''), String(extraContext || '')].join('\n');
-  return { lines: [...lines, ...user.split(/\n+/)], user, start, mentions, name: String(filename || '').replace(/\.[^.]+$/, '') };
+  // What stands before the first paragraph of running text.
+  const text = start.findIndex((line) => words(line).length > 45);
+  return { opening: start.slice(0, Math.min(text < 0 ? start.length : text, 25)), lines: [...lines, ...user.split(/\n+/)], user, start, mentions, name: String(filename || '').replace(/\.[^.]+$/, '') };
 }
 
-function labelledData(session) {
-  const found = { units: [], authors: [], advisors: [], details: [] };
+// Labels only the document's own data carry. «Autor», «Elaborado por», «Año» or
+// «Empresa» also head a column, or say who wrote a cited study or a table.
+const OWN_LABEL = /^(?:tesistas?|bachiller(?:es)?|alumn[oa]s?|estudiantes?|integrantes?|presentado por|asesor(?:a|es)?|docente(?: asesor)?|tutor(?:a)?|universidad|institucion|instituto|fecha de presentacion|titulo de.*)$/;
+const DATA_HEADING = /\b(?:datos|generalidades|informacion general|aspectos generales)\b/;
+const PERSON = (text) => !/\d/.test(text) && (text.match(/(?<!\p{L})\p{Lu}/gu) || []).length > 1;
+const labelName = (label) => plain(label).replace(/\((?:e?s|as?)\)/g, '').replace(/[^a-z ]/g, '').replace(/\s+/g, ' ').trim();
+const labelField = (label) => Object.keys(LABELS).find((key) => LABELS[key].test(labelName(label)));
+
+function labelledData(session, title = '') {
+  const found = { units: [], authors: [], advisors: [], details: [], own: new Set() };
   const model = session.model(PART);
   const add = (label, value) => {
-    const name = plain(label).replace(/\((?:e?s|as?)\)/g, '').replace(/[^a-z ]/g, '').replace(/\s+/g, ' ').trim();
-    const field = Object.keys(LABELS).find((key) => LABELS[key].test(name));
+    const name = labelName(label);
+    const field = labelField(label);
     const text = clean(value, field === 'title' ? MAX_VALUE : 160);
-    if (!field || !text || EMPTY_VALUE.test(plain(text)) || /^[_.…\-\s]+$/.test(text)) return;
+    if (!field || !text || EMPTY_VALUE.test(plain(text)) || /^[_.…\-\s]+$/.test(text)
+      || labelField(text) || (field === 'date' && !/\d/.test(text)) || ((field === 'authors' || field === 'advisors') && !PERSON(text))) return;
+    const own = OWN_LABEL.test(name) || field === 'units' || field === 'details';
+    if (!own && (book || found.own.has(field))) return;
+    if (own && !found.own.has(field)) { found[field] = Array.isArray(found[field]) ? [] : undefined; found.own.add(field); }
     if (field === 'details') { if (!found.details.some((item) => item.label === label)) found.details.push({ label: clean(label, 48).replace(/[:：\s]+$/, ''), value: text }); return; }
     if (field === 'authors') { if (!found.authors.length) found.authors.push(...text.split(/\s*[;\n]\s*/).filter(Boolean)); return; }
     if (Array.isArray(found[field])) { if (found[field].length < 2) found[field].push(text); return; }
     found[field] ||= text;
     if (field === 'title') found.documentType ||= /\btesis\b/.test(name) ? 'Tesis' : /\binforme\b/.test(name) ? 'Informe' : undefined;
   };
-  const opening = model.paragraphs.slice(0, 80);
+  // Once the text begins (a heading, or a paragraph of running text), «Autor:» is
+  // somebody the work cites. «I. Datos generales» and «1.2. Autor: …» come before it.
+  const body = model.paragraphs.find((p) => {
+    const line = p.text.trim();
+    return line && !p.cell && clean(line) !== title && !DATA_HEADING.test(plain(line)) && !labelField(line.split(/[:：]/)[0])
+      && ((words(line).length > 45 && p.props.align !== 'center') || (words(line).length < 9 && SECTION_START.test(plain(line))) || /^(?:heading|titulo|ttulo)\d/i.test(plain(p.props.style || '')));
+  });
+  const front = (node) => !body || node.start < body.node.start;
+  const opening = model.paragraphs.filter((p) => front(p.node)).slice(0, 80);
+  // A reading sheet: title, author and year are those of the book.
+  const book = opening.some((p) => /^\s*(?:editorial|g[eé]nero(?: literario)?|isbn|edici[oó]n)\s*[:：]/iu.test(p.text));
   for (const p of opening) {
     if (p.cell || p.textbox) continue;
     const pair = /^\s*([^:：\n]{3,60})[:：]\s*(\S[^\n]*)$/u.exec(p.text);
     if (pair) add(pair[1], pair[2]);
   }
-  for (const table of model.tables.slice(0, 3)) for (const row of table.rows.slice(0, 14)) for (let i = 0; i + 1 < row.cells.length; i += 1) {
-    const text = (cell) => cell.paragraphs.map((id) => model.byId.get(id).paragraph.text.trim()).filter(Boolean).join('\n');
-    const label = text(row.cells[i]);
-    if (label && label.length <= 60) add(label.replace(/[:：]\s*$/, ''), text(row.cells[i + 1]));
+  const text = (cell) => cell.paragraphs.map((id) => model.byId.get(id).paragraph.text.trim()).filter(Boolean).join('\n');
+  for (const table of model.tables.slice(0, 3)) {
+    // A data sheet has a label in front of every datum; one label is the heading of a column.
+    const rows = table.rows.slice(0, 14).filter((row) => row.cells.length === 2 || row.cells.length === 4);
+    if (!front(table.node) || rows.filter((row) => labelField(text(row.cells[0]))).length < 2) continue;
+    for (const row of rows) for (let i = 0; i < row.cells.length; i += 2) {
+      const label = text(row.cells[i]);
+      if (label && label.length <= 60) add(label.replace(/[:：]\s*$/, ''), text(row.cells[i + 1]));
+    }
   }
   return found;
 }
@@ -158,19 +188,22 @@ function makeGrounding(source) {
   const all = new Set(bags.flatMap((bag) => [...bag]));
   for (const word of words(source.name)) all.add(word);
   const typed = [...new Set(words(source.user))];
+  const short = [...source.user.matchAll(/(?<!\p{L})(\p{L}{3,})\./gu)].map((m) => plain(m[1]));
   const near = (term, bag) => bag.has(term);
   const known = (term) => all.has(term) || typed.some((word) => LETTER_SLIP(term, word));
-  const spelledOut = (value) => {
-    const initials = value.match(/\p{Lu}/gu)?.join('').toLowerCase() || '';
-    return initials.length >= 2 && all.has(plain(initials));
-  };
+  // «la UPN»: in capitals among words that are not, or typed by the user when it is not a word itself.
+  const acronyms = new Set(source.lines.filter((line) => /\p{Ll}/u.test(line)).flatMap((line) => line.match(/(?<![\p{L}\p{N}])\p{Lu}{2,8}(?![\p{L}\p{N}])/gu) || []).map(plain));
+  for (const word of typed) if (word.length > 2 && !COMMON.has(word)) acronyms.add(word);
+  const spelledOut = (value) => acronyms.has(plain(value.match(/\p{Lu}/gu)?.join('') || ''));
   return {
     has: known,
     /** All the terms, close together. */
-    together(value) {
+    together(value, acronym = false) {
       const wanted = [...new Set(terms(value))];
       if (!wanted.length) return false;
-      if (spelledOut(value)) return true;
+      if (acronym && spelledOut(value)) return true;
+      // «ana ruis»: a short word with one wrong letter, next to one typed right.
+      if (wanted.some((term) => typed.includes(term)) && wanted.every((term) => typed.some((word) => word === term || (!STOP.has(word) && LETTER_SLIP(term, word, 3))) || short.some((word) => term.startsWith(word)))) return true;
       if (!wanted.every(known)) return false;
       const exact = wanted.filter((term) => all.has(term));
       for (let i = 0; i < bags.length; i += 1) {
@@ -187,7 +220,9 @@ function makeGrounding(source) {
 }
 
 const COUNTRIES = new Set(['peru', 'mexico', 'colombia', 'chile', 'argentina', 'ecuador', 'bolivia', 'venezuela', 'uruguay', 'paraguay', 'espana', 'panama', 'guatemala', 'honduras', 'nicaragua', 'cuba', 'costa', 'rica', 'salvador', 'republica', 'dominicana', 'puerto', 'rico', 'brasil']);
-const SECTION_NAME = /^(?:(?:[ivxlcdm]+|\d+)[.)-]?\s+)?(?:introduccion|resumen|abstract|indice|contenido|antecedentes|marco teorico|metodologia|resultados|discusion|conclusion(?:es)?|recomendaciones|referencias|bibliografia|anexos?|objetivos?|justificacion|capitulo\b.*|dedicatoria|agradecimientos?|portada|caratula)[.:]?$/;
+const SECTION_NAME = /^(?:(?:[ivxlcdm]+|\d+(?:\.\d+)*)[.)-]?\s+)?(?:introduccion|resumen|abstract|indice|contenido|antecedentes|marco teorico|metodologia|resultados|discusion|conclusion(?:es)?|recomendaciones|referencias|bibliografia|anexos?|objetivos?|justificacion|capitulo\b.*|dedicatoria|agradecimientos?|portada|caratula|(?:realidad|situacion) problematica|(?:planteamiento|formulacion|descripcion|enunciado) del problema\b.*|bases teoricas|hipotesis|variables|cronograma|presupuesto)[.:]?$/;
+// «Antecedentes internacionales», «2.1 Marco teórico y conceptual».
+const SECTION_START = /^(?:(?:[ivxlcdm]+|\d+(?:\.\d+)*)[.)-]?\s+)?(?:introduccion|resumen|abstract|indice|contenido|antecedentes|marco|realidad problematica|planteamiento|formulacion|problema|objetivos?|justificacion|metodologia|resultados|discusion|conclusion(?:es)?|capitulo)\b/;
 
 const NOT_A_TITLE = /^(?:["“«(]?\s*)(?:universidad|facultad|escuela|carrera|programa|departamento|instituto|colegio|empresa|para (?:optar|obtener)|autor|asesor|presentad|elaborad|docente|curso|bach|mg|dr|ing|lic|lima|cusco|p[aá]gina|tabla|figura|cuadro|n[°º])/;
 
@@ -205,9 +240,9 @@ function groundCover(raw, source) {
     const text = typeof candidate === 'string' || typeof candidate === 'number' ? clean(candidate, max) : '';
     return text && !EMPTY_VALUE.test(plain(text)) ? text : '';
   };
-  const exact = (candidate, max) => {
+  const exact = (candidate, max, acronym = false) => {
     const text = value(candidate, max);
-    return text && ground.together(text) ? text : '';
+    return text && ground.together(text, acronym) ? text : '';
   };
   const list = (candidate, limit) => {
     const items = Array.isArray(candidate) ? candidate : typeof candidate === 'string' ? candidate.split(/\s*[;\n]\s*/) : [];
@@ -219,6 +254,8 @@ function groundCover(raw, source) {
     return kept;
   };
   const title = value(input.title, MAX_VALUE);
+  // «…en una clínica de Lima, 2024»: every figure and proper name, not a share of them.
+  const specifics = (text) => (text.match(/\p{Ll}/u) ? text.match(/(?<=[\p{L}\p{N},;:)»”"]\s+)\p{Lu}[\p{L}\p{M}]*|\d+/gu) : text.match(/\d+/g) || [])?.flatMap(words).filter((word) => !STOP.has(word)) || [];
   const place = value(input.place, 120);
   const placeTerms = terms(place);
   const rawDate = value(input.date, 60);
@@ -228,11 +265,11 @@ function groundCover(raw, source) {
   const year = rawDate.match(/\b(?:19|20)\d{2}\b/)?.[0] || '';
   const dated = dateTerms.length && dateTerms.every((term) => ground.has(term) || (askedToday && now.includes(term)));
   return {
-    title: title && ground.share(title) >= 0.7 && !SECTION_NAME.test(plain(title)) ? title : '',
+    title: title && ground.share(title) >= 0.7 && specifics(title).every(ground.has) && !SECTION_NAME.test(plain(title)) ? title : '',
     subtitle: exact(input.subtitle, 240),
     documentType: exact(input.document_type, 120),
     purpose: exact(input.purpose, 240),
-    institution: exact(input.institution, 160),
+    institution: exact(input.institution, 160, true),
     units: list(input.units, LIST_LIMITS.units),
     authors: list(input.authors, LIST_LIMITS.authors),
     advisors: list(input.advisors, LIST_LIMITS.advisors),
@@ -250,7 +287,9 @@ function titleFromDocument(session, source) {
   const asked = /\bt[ií]tulo\b[^"“«\n]{0,30}["“«]([^"”»\n]{4,300})["”»]/iu.exec(source.user)?.[1];
   if (asked) return clean(asked);
   const usable = (text, least = 2) => text && terms(text).length >= least && text.length <= 300 && !SECTION_NAME.test(plain(text))
-    && !NOT_A_TITLE.test(plain(text)) && !/[:：]/.test(text.slice(0, 32));
+    && !NOT_A_TITLE.test(plain(text)) && !/[:：]/.test(text.slice(0, 32)) && !/^\d+\.\d/.test(text)
+    // A sentence set in the middle: an epigraph, «La tesis presentada por … fue aprobada.»
+    && !(words(text).length > 12 && /\p{Ll}/u.test(text) && /\.["”»]?$/u.test(text));
   const model = session.model(PART);
   const candidates = model.paragraphs.slice(0, 60).filter((p) => !p.cell && !p.textbox && usable(p.text.replace(/\s+/g, ' ').trim()));
   const styled = candidates.find((p) => /^(?:title|titulo|ttulo|puesto)$/i.test(plain(p.props.style || '').replace(/[^a-z]/g, '')));
@@ -265,51 +304,78 @@ function titleFromDocument(session, source) {
   const [heading] = apart.sort((a, b) => b.text.trim().length - a.text.trim().length);
   if (heading) return clean(heading.text);
   const name = clean(source.name.replace(/[_]+/g, ' ').replace(/\s*\((?:editado[^)]*|\d+)\)\s*$/i, ''));
-  return name ? name[0].toUpperCase() + name.slice(1) : 'Documento';
+  return terms(name).length > 2 && !/\b(?:final|corregid[oa]|version|v\d+|copia|avance|borrador|ultim[oa]|revisad[oa]|documento|word)\b/.test(plain(name)) ? name[0].toUpperCase() + name.slice(1) : '';
 }
 
 /**
  * The file's own labels complete the answer, and settle who the people are: a
- * name taken from the bibliography never displaces «Tesista: Rosa Quispe».
+ * name taken from the bibliography never displaces «Tesista: Rosa Quispe». A
+ * label that also names the author of a book («Autor») only fills a blank.
  * What the user just wrote is above both.
  */
-function mergeLabelled(data, labelled, source) {
-  const typed = new Set(words(source.user));
+function mergeLabelled(data, { own, ...labelled }, source) {
+  const typed = words(source.user);
   const same = (a, b) => terms(a).filter((term) => terms(b).includes(term)).length >= 2;
   for (const [field, value] of Object.entries(labelled)) {
     if (!value?.length) continue;
     const people = field === 'authors' || field === 'advisors';
-    const contradicted = people && data[field].length && !data[field].some((name) => value.some((other) => same(name, other)))
-      && !data[field].some((name) => terms(name).every((term) => typed.has(term)));
+    const contradicted = people && own.has(field) && data[field].length && !data[field].some((name) => value.some((other) => same(name, other)))
+      && !data[field].some((name) => terms(name).every((term) => typed.some((word) => word === term || LETTER_SLIP(term, word))));
     if (!data[field]?.length || contradicted) data[field] = LIST_LIMITS[field] ? value.slice(0, LIST_LIMITS[field]) : value;
   }
   return data;
 }
 
-const ACADEMIC = /\b(?:tesis|tesina|universidad|facultad|bachiller|asesor(?:a|es)?|monografia|alumn[oa]s?|docente|asignatura|escuela profesional|instituto|colegio|metodologia de la investigacion)\b/;
+const ACADEMIC = /\b(?:tesis(?:tas?)?|tesina|bachiller|monografia|asignatura|escuela profesional|metodologia de la investigacion|para (?:optar|obtener) el (?:titulo|grado)|marco teorico|hipotesis (?:general|especificas?|nula|alterna|de (?:la )?investigacion)|planteamiento del problema|la presente (?:tesis|investigacion)|antecedentes (?:nacionales|internacionales|de la investigacion)|operacionalizacion de (?:las )?variables)\b/;
+// «Doce asesores de ventas», «el Instituto Nacional de Estadística»: only at the opening do these speak of the document.
+const ACADEMIC_OPENING = /\b(?:universidad|facultad|asesor(?:a|es)?|alumn[oa]s?|estudiantes?|docente|profesor(?:a)?|instituto|colegio|curso)\b/;
+
+const ENGLISH = { 'Presentado por': 'Presented by', Asesor: 'Advisor', Asesora: 'Advisor', Asesores: 'Advisors', Docente: 'Instructor', Profesor: 'Instructor', Profesora: 'Instructor', Tutora: 'Tutor',
+  'Nombre de la universidad o institución': 'Name of the institution', 'Nombre y apellidos': 'Full name', 'Nombre del asesor': 'Name of the advisor', Ciudad: 'City', Año: 'Year', Fecha: 'Date', 'Título del trabajo': 'Title', 'Logo de la institución': 'Logo' };
+function inEnglish(lines) {
+  const text = plain(lines.join(' '));
+  const count = (re) => (text.match(re) || []).length;
+  return count(/\b(?:the|and|of|is|are|with|that|this|by)\b/g) > 3 * count(/\b(?:el|la|los|las|que|de|del|en|una|con|por)\b/g);
+}
+
+/** What the file, or the user, calls this person: in the line of the name, or in the one above it. */
+function advisorLabel(name, source) {
+  const wanted = terms(name);
+  for (const [i, line] of wanted.length ? source.lines.entries() : []) {
+    if (!wanted.every((term) => words(line).includes(term))) continue;
+    const found = [line, source.lines[i - 1] || ''].map((text) => /\b(asesora?|docente|profesora?|tutora?)\b/.exec(plain(text))?.[1]).find(Boolean);
+    if (found) return found[0].toUpperCase() + found.slice(1);
+  }
+  return 'Asesor';
+}
 
 /** Lines of the cover, in groups; the basics nobody gave become labelled gaps. */
 function coverGroups(data, source, { logo = false } = {}) {
-  const everything = plain(source.lines.join('\n'));
-  const academic = ACADEMIC.test(everything);
-  const thesis = academic && /\b(?:tesis|asesor(?:a|es)?)\b/.test(everything);
+  // «tesis_final.docx» says it too.
+  const everything = plain([source.name.replace(/[_-]+/g, ' '), ...source.lines].join('\n'));
+  // Lines set apart, not a sentence that mentions «los asesores de ventas».
+  const opening = plain([...source.opening.filter((line) => words(line).length < 7 || (words(line).length < 15 && !/[.;]$/.test(line))), source.user].join('\n'));
+  const academic = ACADEMIC.test(everything) || ACADEMIC_OPENING.test(opening);
+  const thesis = academic && (/\btesis(?:tas?)?\b/.test(everything) || /\basesor(?:a|es)?\b/.test(opening));
   const missing = [];
-  const gap = (label, name) => { missing.push(name); return { text: `[${label}]`, gap: true }; };
+  const say = inEnglish(source.start) ? (text) => ENGLISH[text] || text : (text) => text;
+  const gap = (label, name) => { missing.push(name); return { text: `[${say(label)}]`, gap: true }; };
   const institution = data.institution ? { text: data.institution } : academic ? gap('Nombre de la universidad o institución', 'universidad o institución') : null;
   const authors = data.authors.length ? data.authors.map((text) => ({ text })) : [gap('Nombre y apellidos', 'nombre del autor')];
   const advisors = data.advisors.length ? data.advisors.map((text) => ({ text })) : thesis ? [gap('Nombre del asesor', 'nombre del asesor')] : [];
   const place = data.place ? { text: data.place } : academic ? gap('Ciudad', 'ciudad') : null;
   const date = data.date ? { text: data.date } : academic ? gap('Año', 'año') : gap('Fecha', 'fecha');
-  const titleSize = data.title.length > 220 ? 14 : data.title.length > 120 ? 16 : 18;
-  const label = (text) => ({ text, size: 12, bold: true, before: 0 });
+  const title = data.title ? { text: data.title } : gap('Título del trabajo', 'título del trabajo');
+  const titleSize = title.text.length > 220 ? 14 : title.text.length > 120 ? 16 : 18;
+  const label = (text) => ({ text: say(text), size: 12, bold: true, before: 0 });
   const line = (entry, size = 12) => ({ size, before: 3, ...entry });
-  const advisor = advisors.length > 1 ? 'Asesores' : /\basesora\b/.test(everything) ? 'Asesora' : !/\basesor/.test(everything) && /\bdocente\b/.test(everything) ? 'Docente' : 'Asesor';
+  const advisor = advisors.length > 1 ? 'Asesores' : advisorLabel(data.advisors[0], source);
   const groups = [
     [institution && { ...institution, size: 16, bold: true, caps: !institution.gap },
       ...data.units.map((text, i) => ({ text, size: 13, bold: i === 0, before: 6 }))].filter(Boolean),
-    [logo && { ...gap('Logo de la institución', 'logo (adjunta la imagen o insértala en ese espacio)'), size: 12 }].filter(Boolean),
+    [logo && { ...gap('Logo de la institución', 'logo (insértalo en ese espacio desde Word)'), size: 12 }].filter(Boolean),
     [data.documentType && { text: data.documentType, size: 14, bold: true, caps: true },
-      { text: data.title, size: titleSize, bold: true, before: data.documentType ? 14 : 0 },
+      { ...title, size: titleSize, bold: true, before: data.documentType ? 14 : 0 },
       data.subtitle && { text: data.subtitle, size: 13, before: 8 }].filter(Boolean),
     [data.purpose && line({ text: data.purpose }, 12)].filter(Boolean),
     [label('Presentado por'), ...authors.map((entry) => line(entry, 13))],
@@ -378,15 +444,15 @@ function layoutCover(groups, geometry, scale = 1, { lowTitle = false } = {}) {
 function paragraphXml(entry, font, section = '') {
   const flag = (name, on) => `<w:${name}${on ? '' : ' w:val="0"'}/>`;
   const family = font ? `<w:rFonts w:ascii="${X.escapeAttr(font)}" w:hAnsi="${X.escapeAttr(font)}" w:cs="${X.escapeAttr(font)}"/>` : '';
-  const run = `<w:rPr>${family}${flag('b', entry.bold)}${flag('i', false)}${flag('caps', entry.caps)}<w:color w:val="${entry.gap ? '7F7F7F' : '000000'}"/>`
+  const run = `<w:rPr>${family}${flag('b', entry.bold)}${flag('i', false)}${flag('caps', entry.caps)}<w:color w:val="000000"/>`
     + `<w:sz w:val="${entry.size * 2}"/><w:szCs w:val="${entry.size * 2}"/><w:u w:val="none"/></w:rPr>`;
   return `<w:p><w:pPr><w:spacing w:before="${Math.round((entry.before || 0) * 20)}" w:beforeAutospacing="0" w:after="0" w:afterAutospacing="0" w:line="276" w:lineRule="auto"/>`
-    + `<w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="center"/><w:outlineLvl w:val="9"/>${section}</w:pPr>`
+    + `<w:ind w:left="0" w:right="0" w:firstLine="0"/><w:contextualSpacing w:val="0"/><w:jc w:val="center"/><w:outlineLvl w:val="9"/>${section}</w:pPr>`
     + `<w:r>${run}<w:t xml:space="preserve">${X.escapeText(entry.text)}</w:t></w:r></w:p>`;
 }
 
 /** The exact edit: one insertion, and at most the start type of the section that used to be first. */
-function coverSplices(model, layout, font, { replaced = false } = {}) {
+function coverSplices(model, layout, font, { replaced = null } = {}) {
   const { xml, body } = model;
   const section = firstSection(model);
   const copied = (name) => { const node = section && X.child(section, name); return node ? X.outerXml(xml, node) : ''; };
@@ -395,10 +461,12 @@ function coverSplices(model, layout, font, { replaced = false } = {}) {
   const own = `<w:sectPr>${copied('w:pgSz')}${copied('w:pgMar')}${copied('w:pgBorders')}`
     // Page 0: what follows keeps the numbers it had, also in its index. A cover
     // that takes the place of another one takes its number too.
-    + `<w:pgNumType w:start="${replaced ? 1 : Number.isSafeInteger(start) && start > 1 ? start - 1 : 0}"/><w:cols w:space="708"/>${copied('w:docGrid')}</w:sectPr>`;
+    + `<w:pgNumType w:start="${replaced ? replaced.number : Number.isSafeInteger(start) && start > 1 ? start - 1 : 0}"/><w:cols w:space="708"/>${copied('w:docGrid')}</w:sectPr>`;
   const entries = layout.flat();
   const text = entries.map((entry, i) => paragraphXml(entry, font, i === entries.length - 1 ? own : '')).join('');
   const splices = [{ start: body.openEnd, end: body.openEnd, text }];
+  // The old cover was the first page of this very section: the text starts one later.
+  if (replaced?.shared && numbering && X.attr(xml, numbering, 'w:start') != null) splices.push({ start: numbering.start, end: numbering.end, text: X.outerXml(xml, numbering).replace(/(\bw:start=["'])\d+/, `$1${start + 1}`) });
   const type = section && X.child(section, 'w:type');
   // «Continuous» meant nothing on the first page of the file; after a cover it
   // would pull the text up onto it.
@@ -419,22 +487,36 @@ function pagesMatch(before, after, entries) {
     && original.every((text, i) => pages[i + 1] === text);
 }
 
-function existingCover(model, before) {
+// Pages that also open a thesis and name the same people.
+const OTHER_FRONT_PAGE = /^(?:(?:hoja|pagina) de(?:l)? (?:aprobacion|jurado|firmas|respeto)|acta de (?:sustentacion|aprobacion)|constancia de|declaracion (?:jurada|de (?:autenticidad|autoria|originalidad))|declaratoria de|dedicatoria|agradecimientos?)\b/;
+const pictures = (model, end = Infinity) => X.descendants(model.body, 'w:drawing').concat(X.descendants(model.body, 'w:pict')).filter((node) => node.start < end);
+
+/** `asked`: the user calls page one the cover («reemplaza la portada»): centred lines, or a picture and a few words, are enough. */
+function existingCover(model, before, asked = false) {
   const opening = model.body.children[0];
   const gallery = opening?.name === 'w:sdt' && X.descendants(opening, 'w:docPartGallery')[0];
   if (gallery && /^(?:cover pages?|portadas?)$/i.test(X.attr(model.xml, gallery, 'w:val') || '')) return true;
-  if (!hasPageMap(before) || before.pages < 2) return false;
+  if (!(before?.pages > 1)) return false;
+  if (!hasPageMap(before)) return asked && pictures(model, explicitBoundary(model)?.end || 0).length > 0;
   const count = before.pageTexts[0].trim().split(/\s+/).length;
-  if (count < 6 || count > 170) return false;
+  if ((!asked && count < 6) || count > 170) return false;
   const rendered = renderedBoundary(model, before.pageTexts);
   const explicit = explicitBoundary(model);
   const boundary = rendered && (!explicit || rendered.end < explicit.end) ? rendered : explicit;
   if (!boundary) return false;
   // A form or a data sheet on page one is content, not a cover.
-  if (model.tables.some((table) => table.node.start < boundary.end && table.rows.length > 1 && table.rows.some((row) => row.cells.length > 1))) return false;
-  const lines = model.paragraphs.filter((p) => p.node.end <= boundary.end && p.text.trim()).map((p) => p.text.trim());
-  if (!lines.length || lines.some((text) => BODY_HEADING.test(text) || words(text).length > 45)) return false;
+  const sheet = model.tables.some((table) => table.node.start < boundary.end && table.rows.length > 1 && table.rows.some((row) => row.cells.length > 1));
+  if (sheet && !asked) return false;
+  const shown = model.paragraphs.filter((p) => p.node.end <= boundary.end && p.text.trim());
+  const lines = shown.map((p) => p.text.trim());
+  if (lines.some((text) => BODY_HEADING.test(text) || words(text).length > 45 || OTHER_FRONT_PAGE.test(plain(text)))) return false;
+  // Ours: a first section of its own, numbered 0.
+  const section = firstSection(model);
+  const numbering = section && section.parent.name === 'w:pPr' && section.end <= boundary.end && X.child(section, 'w:pgNumType');
+  if (numbering && X.attr(model.xml, numbering, 'w:start') === '0') return true;
+  if (asked && !sheet && (shown.filter((p) => p.props.align === 'center').length * 2 > shown.length || (count < 60 && pictures(model, boundary.end).length))) return true;
   const page = plain(lines.join('\n'));
+  if (explicit && /(?:^|\n)(?:presentad|elaborad)[oa] por:?(?:\n|$)/.test(page)) return true;
   return [
     /\b(?:universidad|facultad|escuela|instituto|colegio|institucion educativa)\b/,
     /\bpara (?:optar|obtener)\b|\bpresentad[oa] (?:por|para|a)\b/,
@@ -488,13 +570,24 @@ async function addCover({ session, buffer, filename, instruction, extraContext =
     }
   }
   // Read before anything moves: a cover being replaced holds the data of the new one.
-  const facts = known || { source: coverSource(session, filename, instruction, extraContext), labelled: labelledData(session) };
-  const { source, labelled } = facts;
+  const facts = known || { source: coverSource(session, filename, instruction, extraContext), labelled: null };
+  const { source } = facts;
   if (!known) facts.title = titleFromDocument(session, source);
-  if (!known && existingCover(session.model(PART), before)) {
-    if (!request.replace) return { exists: true, ...refuse('needs_input', 'Este Word ya empieza con una portada, así que no agregué otra. Si quieres una nueva, escribe «reemplaza la portada» y la rehago con los datos del documento.') };
+  const labelled = facts.labelled ||= labelledData(session, facts.title);
+  if (!known && existingCover(session.model(PART), before, request.replace)) {
+    if (!request.replace) return { exists: true, ...refuse('needs_input', `Este Word ya empieza con una portada, así que no agregué otra. ${
+      prepareCoverEdit(createDocxSession(buffer, { filename }), 'cover', before).question ? 'Esa portada está ligada a otras partes del documento (cuadros de texto o un encabezado propio) y no puedo rehacerla desde aquí: bórrala en Word y pídeme una nueva.'
+        : 'Si quieres una nueva, escribe «reemplaza la portada» y la rehago con los datos del documento.'}`) };
+    const old = session.model(PART);
+    const sections = X.descendants(old.body, 'w:sectPr');
+    const numbering = sections[0] && X.child(sections[0], 'w:pgNumType');
+    const number = Number(numbering && X.attr(old.xml, numbering, 'w:start') || NaN);
+    facts.number = Number.isSafeInteger(number) ? number : 1;
+    const drawn = pictures(old).length;
     const removal = prepareCoverEdit(session, 'cover', before);
     if (removal.question) return refuse('needs_input', removal.question);
+    facts.shared = X.descendants(session.model(PART).body, 'w:sectPr').length === sections.length;
+    facts.picture = pictures(session.model(PART)).length < drawn;
     const stripped = session.save();
     const kept = await render(stripped);
     if (!removal.check(createDocxSession(stripped).model(PART)) || filled(kept).length !== filled(before).length - 1) {
@@ -513,7 +606,7 @@ async function addCover({ session, buffer, filename, instruction, extraContext =
     () => askForData({ client, model, source, instruction, filename, signal }));
   const data = mergeLabelled(groundCover(given, source), labelled, source);
   if (!data.title) data.title = facts.title;
-  const { groups, missing, advisor, lowTitle } = coverGroups(data, source, { logo: request.wantsLogo });
+  const { groups, missing, advisor, lowTitle } = coverGroups(data, source, { logo: request.wantsLogo || known?.picture });
 
   const current = session.model(PART);
   const geometry = pageGeometry(current.xml, firstSection(current));
@@ -523,7 +616,7 @@ async function addCover({ session, buffer, filename, instruction, extraContext =
     for (const scale of [1, 0.6, 0.25, 0]) {
       throwIfAborted(signal);
       const layout = layoutCover(groups, geometry, scale, { lowTitle });
-      const splices = coverSplices(current, layout, font, { replaced: Boolean(known) });
+      const splices = coverSplices(current, layout, font, { replaced: known });
       const copy = createDocxSession(buffer, { filename });
       const expected = X.applySplices(copy.model(PART).xml, splices);
       copy.commit(PART, splices);
@@ -555,10 +648,11 @@ async function addCover({ session, buffer, filename, instruction, extraContext =
     return refuse('cannot', 'No pude colocar la portada sin mover el resto del documento. El original se conserva.', verification);
   }
   return { ok: true, buffer: built.edited, changes: [{ op: 'add_cover', target: 'document' }], verification,
-    summary: coverSummary({ data, missing, advisor, filename, alone: !request.otherEdits, replaced: Boolean(known), blankFirst: Boolean(before) && !compact(before.pageTexts[0]) }) };
+    summary: coverSummary({ data, missing, advisor, filename, alone: !request.otherEdits, replaced: Boolean(known), blankFirst: Boolean(before) && !compact(before.pageTexts[0]) && !pictures(current, explicitBoundary(current)?.end || 0).length,
+      counted: session.partNames.some((name) => /<w:(?:instrText[^>]*>|fldSimple[^>]*w:instr=")[^<"]*\b(?:NUMPAGES|SECTIONPAGES)\b/.test(session.model(name).xml)) }) };
 }
 
-function coverSummary({ data, missing, advisor, filename, alone, replaced, blankFirst }) {
+function coverSummary({ data, missing, advisor, filename, alone, replaced, blankFirst, counted }) {
   const rows = [
     ['Título', data.title], ['Tipo', data.documentType], ['Institución', data.institution], ['Facultad o área', data.units.join(' · ')],
     ['Presentación', data.purpose], ['Presentado por', data.authors.join(', ')], [advisor, data.advisors.join(', ')],
@@ -567,8 +661,8 @@ function coverSummary({ data, missing, advisor, filename, alone, replaced, blank
   return [
     `${replaced ? 'Reemplacé la portada' : 'Agregué la portada al inicio'} de «${filename}», con los datos que constan en el documento y en tu mensaje.`,
     '', ...rows.map(([label, value]) => `- **${label}:** ${value}`),
-    ...(missing.length ? ['', 'Lo que no consta quedó entre corchetes en la portada: escríbemelo y lo completo.'] : []),
-    ...(alone ? ['', `El resto del documento quedó idéntico${replaced ? '' : ' y conserva su numeración de páginas'}.${
+    ...(missing.length ? ['', 'Lo que no consta quedó entre corchetes en la portada. Para completarlo escribe, por ejemplo: «completa la portada con mi nombre Ana Torres y el año 2026».'] : []),
+    ...(alone ? ['', `El resto del documento quedó idéntico${replaced ? '' : ' y conserva su numeración de páginas'}${!replaced && counted ? '; el total «de N» ahora cuenta también la portada' : ''}.${
       blankFirst ? ' El Word ya tenía una primera página en blanco y no la toqué.' : ''}`] : []),
   ].join('\n');
 }

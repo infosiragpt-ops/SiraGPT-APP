@@ -1,6 +1,5 @@
 import { parseHighlightRequest } from "../backend/src/modules/doc-sandbox/shared/pdf-highlight-intent"
 import { isReviewOnlyRequest } from "../backend/src/services/document-editing/review-intent"
-import { coverAddRequest } from "../backend/src/services/docx-engine/cover-request"
 import { isSectionReplacement } from "../backend/src/services/docx-engine/section-request"
 import { authenticatedFetch } from "./authenticated-fetch"
 import { getNormalizedApiBaseUrl } from "./api-base-url"
@@ -150,9 +149,6 @@ export function looksLikeExplicitDocumentEdit(prompt: string): boolean {
   const text = prompt.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim()
   if (isGeneratedArtifactReadRequest(prompt) || isReviewOnlyRequest(prompt)) return false
   if (isNewDocumentCreationRequest(prompt)) return false
-  // «crea una portada para este documento», «hazle una carátula a mi tesis»:
-  // the same rule the Word engine uses to add it to the user's file.
-  if (coverAddRequest(prompt)) return true
   if (/^no (?:cambies|cambiar|modifiques) nada\b/.test(text)) return true
   // The same parser supplies the server's exact occurrence. A question or
   // negation around a quoted phrase must never be permission to highlight it.

@@ -1,5 +1,6 @@
 import { parseHighlightRequest } from "../backend/src/modules/doc-sandbox/shared/pdf-highlight-intent"
 import { mention } from "../backend/src/services/document-editing/occurrence-notation"
+import { coverAddRequest } from "../backend/src/services/docx-engine/cover-request"
 import { shouldEditExistingDocument } from "./ai-service"
 import { parseMessageFiles } from "./chat/composer-files"
 import { documentAttachment, documentEditReference, looksLikeExplicitDocumentEdit, isExplicitDocumentEdit, isNewDocumentCreationRequest } from "./document-sandbox-client"
@@ -88,15 +89,21 @@ export function resolveDocumentSandboxAdmission(
   const history = [...(options.historyAttachments || [])].filter((item) => documentAttachment(item))
   const preview = (options.previewAttachments || []).find((item) => documentAttachment(item) && documentEditReference(item))
   const explicit = looksLikeExplicitDocumentEdit(prompt)
+  // «crea una portada para este documento», «hazle una carátula a mi tesis»: the
+  // rule the Word engine uses. It needs a Word to add the cover to; with none in
+  // the composer the sentence must point at that file («este documento», «hazle», «la portada»).
+  const isWord = (item: unknown) => /\.docx?$/i.test(documentAttachment(item)?.name || "")
+  const cover = coverAddRequest(prompt)
 
   if (composer.length > 0) {
-    if (explicit) return { route: "edit", attachments: composer }
+    if (explicit || (cover && composer.some(isWord))) return { route: "edit", attachments: composer }
     if (shouldEditExistingDocument(prompt, composer)) return { route: "clarify", attachments: composer }
     return { route: null, attachments: [] }
   }
   const mark = explicit ? parseHighlightRequest(prompt) : null
-  if (explicit && (mentionsDocumentTarget(prompt) || hasLiteralDocumentReplacement(prompt) ||
-      (mark?.kind === "pdf_highlight" && mark.scope.page !== undefined))) {
+  const coverHere = Boolean(cover && (cover.named || cover.replace || cover.thisFile)) && (preview ? isWord(preview) : history.some(isWord))
+  if (coverHere || (explicit && (mentionsDocumentTarget(prompt) || hasLiteralDocumentReplacement(prompt) ||
+      (mark?.kind === "pdf_highlight" && mark.scope.page !== undefined)))) {
     // The visible document is the explicit target, even when a newer one lives
     // in the chat. Only an unpinned follow-up delegates latest-version lookup.
     if (preview) return { route: "edit", attachments: [preview] }
