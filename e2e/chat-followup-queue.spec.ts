@@ -484,9 +484,12 @@ async function academicSession(page: Page, args: string[], fresh = false) {
   child.on("message", (event: Record<string, any>) => {
     if (!("port" in event)) events.push(event)
     for (const row of event.committed || []) {
-      if (row.chatId === chatId && !state.messages.some(m => m.id === row.id)) {
-        state.messages.push({ ...row, metadata: JSON.stringify(row.metadata) })
-      }
+      if (row.chatId !== chatId) continue
+      // A new document saves its question first and closes it with the reply.
+      const saved = { ...row, metadata: JSON.stringify(row.metadata) }
+      const at = state.messages.findIndex(m => m.id === row.id)
+      if (at < 0) state.messages.push(saved)
+      else state.messages[at] = saved
     }
   })
   function close() {
@@ -979,7 +982,7 @@ for (const format of ["docx", "pptx"] as const) {
       s.child.send("release-doc")
       await expect.poll(() => s.events.find(item => item.terminalDoc), { timeout: 25_000 }).toBeTruthy()
       expect(s.events.find(item => item.terminalDoc)).toMatchObject({ terminalDoc: "final", passed: true })
-      const receipt = s.events.flatMap(item => item.committed || []).find(m => m.id.startsWith("doc-a-"))
+      const receipt = s.events.flatMap(item => item.committed || []).find(m => m.id.startsWith("dea"))
       expect(receipt?.agentMetadata?.activityTrace?.length).toBeGreaterThan(4)
       await expect(page.getByTestId("generated-document-card")).toBeVisible({ timeout: 25_000 })
       await expect(s.stop).toHaveCount(0)
@@ -987,7 +990,7 @@ for (const format of ["docx", "pptx"] as const) {
       const original = await inspectDownload(page, format)
       await expect(bubble(page, exportHeading)).toHaveCount(1)
       expect(s.events.filter(e => e.cutAfterCommit)).toHaveLength(slides ? 1 : 0)
-      expect(s.messages.filter(m => m.id.startsWith("doc-")).map(m => m.role)).toEqual(["USER", "ASSISTANT"])
+      expect(s.messages.filter(m => /^de[ua]/.test(m.id)).map(m => m.role)).toEqual(["USER", "ASSISTANT"])
       await page.reload({ waitUntil: "domcontentloaded" })
       await expect(bubble(page, exportHeading)).toHaveCount(1)
       await expect(page.getByTestId("generated-document-card")).toBeVisible()
@@ -1029,12 +1032,12 @@ test("research export leaves a usable temporary download after a rolled-back mes
     expect(await sheet.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
     await page.screenshot({ path: info.outputPath("research-320-builder.png"), animations: "disabled" })
     await submit.click()
-    await expect(page.getByText(/no se confirmó el guardado en el historial/)).toBeVisible()
+    await expect(page.getByText(/no se confirmó el guardado en el historial/)).toBeVisible({ timeout: 30_000 })
     await expect(s.input).toHaveValue(exportDraft)
     await inspectDownload(page, "docx")
     await page.screenshot({ path: info.outputPath("research-320-unsaved.png"), animations: "disabled" })
     expect(s.events.find(e => e.terminalDoc)?.persistenceError).toBeTruthy()
-    expect(s.messages.filter(m => m.id.startsWith("doc-"))).toEqual([])
+    expect(s.messages.filter(m => /^de[ua]/.test(m.id)).map(m => m.role)).toEqual(["USER"])
     await page.reload({ waitUntil: "domcontentloaded" })
     await expect(page.getByText("Resultado solar de prueba.", { exact: true })).toBeVisible()
     await expect(page.getByTestId("generated-document-card")).toHaveCount(0)
@@ -1042,11 +1045,13 @@ test("research export leaves a usable temporary download after a rolled-back mes
   } finally { s.close() }
 })
 
-test("research export stop cancels the render before storage without a receipt or retry", async ({ page }) => {
+test("research export stop asks the server to end the document, once, without a receipt or retry", async ({ page }) => {
   const s = await academicSession(page, ["--documents", "--hold-doc"])
-  let otherStops = 0
-  page.on("request", request => {
-    if (new URL(request.url()).pathname.endsWith("/ai/stop-stream")) otherStops++
+  const stops: unknown[] = []
+  await page.route("**/ai/stop-stream", route => {
+    stops.push(route.request().postDataJSON())
+    s.child.send("stop-doc")
+    return json(route, { stopped: true })
   })
   try {
     await (await prepareExport(page, s)).submit.click()
@@ -1057,10 +1062,10 @@ test("research export stop cancels the render before storage without a receipt o
     await expect(s.input).toHaveValue(exportDraft)
     await expect(page.getByText("Generación detenida.", { exact: true })).toBeVisible()
     await expect(page.getByTestId("generated-document-card")).toHaveCount(0)
-    expect(s.messages.filter(m => m.id.startsWith("doc-"))).toEqual([])
+    await expect.poll(() => s.messages.filter(m => /^de[ua]/.test(m.id)).map(m => m.content))
+      .toEqual(["Crear Word científico · " + exportHeading, "Creación detenida. No se entregó ningún archivo."])
     expect(s.documents.map(item => item.method)).toEqual(["POST"])
-    expect(s.events.filter(e => e.terminalDoc)).toEqual([])
-    expect(otherStops).toBe(0)
+    expect(stops).toEqual([{ scope: "document", chatId, streamId: s.documents[0].body?.streamId }])
     expect(s.errors).toEqual([])
   } finally { s.close() }
 })
@@ -1075,7 +1080,7 @@ test("research export recovers in the background and never navigates away from a
     await s.input.fill("Segundo borrador independiente")
     s.child.send("release-doc")
     await expect.poll(() => s.documents.some(r => r.path.includes("receipt"))).toBe(true)
-    await expect.poll(() => s.messages.some(m => m.id.startsWith("doc-a-"))).toBe(true)
+    await expect.poll(() => s.messages.some(m => m.id.startsWith("dea"))).toBe(true)
     await expect(page.getByText("Chat de energía listo.", { exact: true })).toBeVisible()
     await expect(page.getByTestId("generated-document-card")).toHaveCount(0)
     await expect(s.input).toHaveValue("Segundo borrador independiente")

@@ -130,6 +130,38 @@ describe("read-only document followers", () => {
     expect(sink).toHaveBeenCalledExactlyOnceWith(saved)
   })
 
+  it.each([true, undefined])("follows known work through a restart of the server (creates: %s)", async creates => {
+    vi.useFakeTimers()
+    const known = { ...pointer, ...(creates ? { creates } : {}) }
+    transport.mockResolvedValueOnce(payload(active, 202))
+    for (let i = 0; i < 15; i++) transport.mockImplementationOnce(() => i % 2 ? Promise.reject(new TypeError("offline")) : Promise.resolve(payload(null, 503)))
+    transport.mockResolvedValueOnce(payload(saved))
+    let run = apiClient.followDocumentEdit(known, sink)
+    await vi.advanceTimersByTimeAsync(90_000)
+    await run
+    expect(sink.mock.calls.map(([event]) => event.type)).toEqual(["active", "done"])
+
+    transport.mockReset()
+    transport.mockImplementation(() => Promise.resolve(payload(null, 503)))
+    run = apiClient.followDocumentEdit(known, sink)
+    const lost = expect(run).rejects.toMatchObject({ code: "DOCUMENT_EDIT_UNCONFIRMED",
+      message: expect.stringContaining(creates ? "No pude confirmar el documento" : "No pude confirmar la edición") })
+    await vi.advanceTimersByTimeAsync(15 * 60_000)
+    await lost
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it("reads the result once more when the device wakes up after the time limit", async () => {
+    vi.useFakeTimers()
+    transport.mockResolvedValueOnce(payload(active, 202)).mockResolvedValueOnce(payload(saved))
+    const run = apiClient.followDocumentEdit(pointer, sink)
+    await vi.advanceTimersByTimeAsync(100)
+    vi.setSystemTime(Date.now() + 3 * 60 * 60_000)
+    await vi.advanceTimersByTimeAsync(2000)
+    await run
+    expect(sink.mock.calls.map(([event]) => event.type)).toEqual(["active", "done"])
+  })
+
   it("requires a valid pair before subscribing", async () => {
     await expect(apiClient.followDocumentEdit({ ...pointer, userMessageId: ids.assistantMessageId }, sink)).rejects.toThrow()
     expect(reads()).toEqual([])

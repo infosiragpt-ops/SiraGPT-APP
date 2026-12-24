@@ -5883,8 +5883,9 @@ function ChatInterfaceContent() {
 
         // One in-flight edit already owns this chat. Follow its exact server
         // receipt before the restored queue or a generic agent can run here.
-        const pendingEdit = !recoveredTaskId && !localJobControllersRef.current.has(chatId)
-          ? pendingEnvelope.documentEdit : null
+        // A new document this tab is still receiving already has its reader.
+        const pendingEdit = !recoveredTaskId && !localJobControllersRef.current.has(chatId) &&
+          !activeStreamIdsRef.current.includes(chatId) ? pendingEnvelope.documentEdit : null
         if (await followDocumentSandbox(chatId, pendingEdit)) return;
         if (signal.aborted) return;
         const messages = currentChatRef.current?.id === chatId

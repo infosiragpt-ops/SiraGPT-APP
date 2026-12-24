@@ -1932,6 +1932,11 @@ async function startServer() {
         onCut: (count) => logger.info({ step: 'http_server_close', cut: count }, 'http_server_close_cut_open_sockets'),
     }), 5000);
 
+    // A new document does not survive the process. With no new requests
+    // coming in, tell each chat instead of leaving it «en preparación».
+    shutdownRegistry.register('document_creations_close',
+        () => require('./src/services/document-creation-turn').closeCreations(), 5000);
+
     // Drain in-flight requests (best-effort, 5s budget per step;
     //    requests still in flight after the global 30s deadline are
     //    abandoned by the parent timeout).

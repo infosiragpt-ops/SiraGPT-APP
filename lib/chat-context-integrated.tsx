@@ -20,6 +20,7 @@ import { resolvePickerBadgeSource } from "./chat/reply-badge-model"
 import { aiService, isLightweightConversationalPrompt, shouldUseExistingDocumentFileContext, type ChatIntent } from "./ai-service"
 import { buildDocumentChatRequest } from "./document-chat-request"
 import { deliverDocumentTurn, documentDelivery } from "./document-delivery"
+import { editProgress } from "./document-edit-messages"
 import { buildResearchExport, type ResearchArtifactRequest } from "./research-artifacts"
 import { looksLikeExplicitDocumentEdit } from "./document-sandbox-client"
 import { isQuoteTurn } from "./agentes-coding/quote-message"
@@ -955,9 +956,11 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const [hasMoreChats, setHasMoreChats] = useState(true)
   // One controller per conversation, including classification, attachments,
   // regenerations and edits. Derive both indicators from the same snapshot.
-  // Only /ai/generate has a server-side chat controller. Documents,
-  // plans and other dedicated endpoints cancel with their own signal.
+  // Only /ai/generate has a server-side chat controller. Plans and other
+  // dedicated endpoints cancel with their own signal.
   const chatRequests = useRef(new WeakSet<AbortController>())
+  // A new document goes on in the cloud after its page: Stop must tell the server.
+  const documentRequests = useRef(new WeakSet<AbortController>())
   const detachedStreams = useRef(new WeakSet<AbortController>())
   const streamControllersRef = useRef(new Map<string, {
     streamId: string; controller: AbortController; idempotencyKey?: string; projectPermission?: LiveProjectPermission
@@ -1210,8 +1213,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
       syncActiveStreamingState()
 
-      if (options.notifyBackend && streamIdToStop && tracked && chatRequests.current.has(tracked.controller)) {
-        apiClient.stopAIStream(streamIdToStop, chatId, "chat", tracked?.idempotencyKey)
+      const inCloud = tracked && documentRequests.current.has(tracked.controller)
+      if (options.notifyBackend && streamIdToStop && tracked && (inCloud || chatRequests.current.has(tracked.controller))) {
+        (inCloud ? apiClient.stopDocument(streamIdToStop, chatId)
+          : apiClient.stopAIStream(streamIdToStop, chatId, "chat", tracked?.idempotencyKey))
           .catch((error) => {
             console.error("Failed to stop deleted chat stream:", error)
           })
@@ -1542,7 +1547,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     setCurrentChat(prevChat => prevChat && settleStop(prevChat))
     setChats(prev => prev.map(chat => chat ? settleStop(chat) : chat))
 
-    if (!chatRequests.current.has(controller)) {
+    const inCloud = documentRequests.current.has(controller)
+    if (!inCloud && !chatRequests.current.has(controller)) {
       releasePendingStop(targetChatId, controller)
       return
     }
@@ -1561,7 +1567,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       setCurrentChat(prev => prev && mark(prev))
       setChats(prev => prev.map(chat => chat ? mark(chat) : chat))
     }
-    void apiClient.stopAIStream(streamIdToStop, targetChatId, "chat", target.idempotencyKey)
+    void (inCloud ? apiClient.stopDocument(streamIdToStop, targetChatId)
+      : apiClient.stopAIStream(streamIdToStop, targetChatId, "chat", target.idempotencyKey))
       .then(result => { if ((result as { stopped?: boolean })?.stopped !== true) unconfirmed() })
       .catch(unconfirmed)
       .finally(() => releasePendingStop(targetChatId, controller))
@@ -1898,13 +1905,22 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               ...payload, chatId: activeChat.id, model: catalogModel.name, idempotencyKey: turnIdempotencyKey,
               ...(options?.documentRevision ? { inputScope: "standalone" as const } : {}),
               ...(!options?.researchArtifact && options?.skills?.length ? { skills: options.skills.slice(0, 3) } : {}),
+              ...(!options?.researchArtifact && normalizedFileIds.length ? { attachmentIds: normalizedFileIds } : {}),
+              streamId,
             };
             throwIfTurnCancelled();
+            documentRequests.current.add(controller)
             await apiClient.generateDocStream(
               docRequest,
               (ev: any) => {
                 if (controller.signal.aborted) return;
-                if (ev.type === 'stage') {
+                // The question is saved: a reload must follow this document, not offer to send it again.
+                if (ev.type === 'start' || ev.type === 'active') rememberAcceptance();
+                if (ev.type === 'active') {
+                  docActivity = editProgress(ev, docActivity);
+                  lastStage = docActivity.at(-1)?.label || lastStage;
+                  renderProgress();
+                } else if (ev.type === 'stage') {
                   lastStage = ev.label || lastStage;
                   lastPct = typeof ev.pct === 'number' ? ev.pct : lastPct;
                   if (ev.tool || ev.callId) docActivity = appendActivity(docActivity, ev);
@@ -2984,9 +3000,14 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           const pending = getPendingTurn(chatId, row.idempotencyKey, owner)
           return !!pending && canCheckPendingTurn(pending, owner, chatId) && samePendingSubmission(pending, row)
         }
+        // The server took this document with its question: it always answers here.
+        const inCloud = (row: PendingMessage) => {
+          const question = (chat.messages || [])[findPendingTurnMatch(chat.messages, row).userIndex]
+          return Boolean(parseMessageMetadata(question?.metadata).documentEdit)
+        }
         const unresolved = checks.filter(row => {
           if (!stillPending(row)) return false
-          if (!confirmedTurnPair(chat, receiptFor(row))) return true
+          if (!inCloud(row) && !confirmedTurnPair(chat, receiptFor(row))) return true
           clearAccepted(row)
           return false
         })

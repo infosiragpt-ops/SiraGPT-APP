@@ -235,6 +235,94 @@ describe("document recovery boundaries", () => {
     expect(frames).toEqual([])
   })
 
+  describe("a document that goes on in the cloud", () => {
+    const named = { ...request, streamId: "stream-1" }
+    const start = { type: "start", streamId: named.streamId, userMessageId: "doc-q-1", budgetMs: 600_000 }
+    const active = {
+      code: "DOCUMENT_RECEIPT_UNCONFIRMED", type: "active", creates: true, chatId: "one", streamId: named.streamId,
+      idempotencyKey: named.idempotencyKey, userMessageId: "doc-q-1", assistantMessageId: "doc-a-1", startedAt: 1, elapsedMs: 9000, budgetMs: 600_000,
+    }
+    const working = () => Promise.resolve(Response.json(active, { status: 202 }))
+
+    it("keeps following it after a cut, long past the wait for a lost answer, and never asks for it again", async () => {
+      vi.useFakeTimers()
+      transport.mockResolvedValueOnce(stream(data(start) + "\n\n"))
+      for (let i = 0; i < 40; i++) transport.mockImplementationOnce(working)
+      transport.mockResolvedValueOnce(Response.json(replay))
+      const pending = post(named)
+      await vi.advanceTimersByTimeAsync(61_000)
+      await pending
+      expect(verbs()).toEqual(["POST", ...Array(41).fill("GET")])
+      expect(frames[0]).toEqual(start)
+      expect(frames.slice(1, -1)).toEqual(Array(40).fill(active))
+      expect(frames.at(-1)).toEqual(replay)
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it("waits for a server that restarts, then says where the document will appear if it never comes back", async () => {
+      vi.useFakeTimers()
+      const down = () => Promise.resolve(new Response(null, { status: 503 }))
+      transport.mockResolvedValueOnce(stream(data(start) + "\n\n"))
+      for (let i = 0; i < 12; i++) transport.mockImplementationOnce(i % 2 ? down : () => Promise.reject(new TypeError("offline")))
+      transport.mockResolvedValueOnce(Response.json(replay))
+      let pending = post(named)
+      await vi.advanceTimersByTimeAsync(60_000)
+      await pending
+      expect(frames.at(-1)).toEqual(replay)
+
+      transport.mockReset()
+      transport.mockResolvedValueOnce(stream(data(start) + "\n\n")).mockImplementation(down)
+      pending = post(named)
+      const lost = expect(pending).rejects.toMatchObject({ code: "unconfirmed", message: expect.stringContaining("queda guardado en este chat") })
+      await vi.advanceTimersByTimeAsync(15 * 60_000)
+      await lost
+      expect(verbs().filter(verb => verb === "POST")).toHaveLength(1)
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it("attaches to the same request sent from another tab", async () => {
+      vi.useFakeTimers()
+      transport.mockResolvedValueOnce(Response.json({ code: "DOCUMENT_OPERATION_IN_PROGRESS" }, { status: 409 }))
+        .mockImplementationOnce(working).mockResolvedValueOnce(Response.json(replay))
+      const pending = post(named)
+      await vi.advanceTimersByTimeAsync(2000)
+      await pending
+      expect(verbs()).toEqual(["POST", "GET", "GET"])
+      expect(frames).toEqual([active, replay])
+    })
+
+    it("does not take the progress of another chat or of an edit for its own", async () => {
+      for (const other of [{ chatId: "two" }, { creates: undefined }]) {
+        vi.useFakeTimers()
+        transport.mockRejectedValueOnce(new TypeError("lost"))
+          .mockImplementation(() => Promise.resolve(Response.json({ ...active, ...other }, { status: 202 })))
+        const lost = expect(post(named)).rejects.toMatchObject({ code: "unconfirmed" })
+        await vi.advanceTimersByTimeAsync(12_000)
+        await lost
+        expect(frames).toEqual([])
+        vi.useRealTimers()
+        transport.mockReset()
+      }
+    })
+
+    it("says that the chat is already making a document, without another attempt", async () => {
+      const message = "Hay un documento en preparación en este chat. Espera a que termine para continuar."
+      transport.mockResolvedValueOnce(Response.json({ code: "DOCUMENT_EDIT_BUSY", message }, { status: 409 }))
+      await expect(post(named)).rejects.toThrow(message)
+      expect(verbs()).toEqual(["POST"])
+    })
+
+    it("repeats a Stop that arrived before the request it ends", async () => {
+      vi.useFakeTimers()
+      const answer = (stopped: boolean) => () => Promise.resolve(Response.json({ stopped }))
+      transport.mockImplementationOnce(answer(false)).mockImplementationOnce(answer(true))
+      const stop = apiClient.stopDocument(named.streamId, "one")
+      await vi.advanceTimersByTimeAsync(900)
+      expect(await stop).toEqual({ stopped: true })
+      expect(transport.mock.calls.map(([, opts]) => JSON.parse(String(opts?.body))))
+        .toEqual(Array(2).fill({ scope: "document", streamId: named.streamId, chatId: "one" }))
+    })
+  })
 })
 
 const set = ["docx", "xlsx"].map((format, i) => ({

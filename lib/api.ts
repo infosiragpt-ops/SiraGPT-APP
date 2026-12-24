@@ -2553,6 +2553,17 @@ class ApiClient {
     });
   }
 
+  /** Stop can overtake the request it ends: ask again while the server has not seen it. */
+  async stopDocument(streamId: string, chatId: string) {
+    let reply: { stopped?: boolean } | undefined
+    for (const wait of [0, 800, 1600]) {
+      if (wait) await new Promise(resolve => setTimeout(resolve, wait))
+      reply = await this.stopAIStream(streamId, chatId, 'document')
+      if (reply?.stopped) break
+    }
+    return reply
+  }
+
   /**
    * Answer a pending agent tool-permission request (permission_request SSE
    * frame). `allow` resumes the paused tool call, `always_allow_in_chat`
@@ -5467,6 +5478,10 @@ class ApiClient {
       chatId?: string;
       model?: string;
       idempotencyKey?: string;
+      /** Names the turn, so its document is made to the end and can be followed or stopped after a reload. */
+      streamId?: string;
+      /** The files of this message, among those the document may use. */
+      attachmentIds?: string[];
       inputScope?: "standalone";
       researchExport?: { title: string; query: string; slideCount?: number };
       format?: 'docx' | 'xlsx' | 'pptx' | 'pdf' | 'svg' | 'csv' | 'html' | 'md' | 'markdown';

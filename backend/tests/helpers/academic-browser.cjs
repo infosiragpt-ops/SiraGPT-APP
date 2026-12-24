@@ -70,6 +70,14 @@ if (process.argv.includes('--hold-commit')) {
   };
 }
 
+// What POST /api/ai/stop-stream does for a document.
+async function stopDocument() {
+  const { metadata, chatId } = fixture.rows.find(row => row.metadata?.documentEdit?.state === 'active');
+  const who = { userId: 'owner', chatId, streamId: metadata.streamId };
+  await require('../../src/services/document-editor/document-turn').updateDocumentTurn(fixture.db, who, { stop: true });
+  require('../../src/services/document-creation-turn').abortCreation(who);
+}
+
 const server = http.createServer((req, res) => {
   const origin = req.headers.origin;
   if (origin && /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/.test(origin)) {
@@ -116,6 +124,7 @@ const server = http.createServer((req, res) => {
 server.listen(0, '127.0.0.1', () => report({ port: server.address().port }));
 process.on('message', msg => {
   if (msg === 'disconnect-stream') interrupted?.destroy();
+  else if (msg === 'stop-doc') void stopDocument();
   else if (msg === 'release-doc') unblock.resolve();
   else if (msg === 'persist') commit.resolve();
   else releases.get(msg)?.();

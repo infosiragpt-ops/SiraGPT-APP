@@ -137,7 +137,7 @@ test('a failed selected provider stops the document loop with E_PROVIDER', async
 
 test('/api/doc/generate streams the runner rows as stage v2 and stores the timeline with the reply', () => {
   const doc = fs.readFileSync(path.join(__dirname, '..', 'src/routes/doc.js'), 'utf8');
-  assert.match(doc, /const frame = \{ \.\.\.ev, type: 'stage', label: ev\.label \|\| 'Agente trabajando' \};\s*docTrace\.push\(frame\);\s*send\(frame\);/);
+  assert.match(doc, /const frame = \{ \.\.\.ev, type: 'stage', label: ev\.label \|\| 'Agente trabajando' \};\s*docTrace\.push\(frame\);\s*creation\?\.advanced\(\);\s*send\(frame\);/);
   const transcript = fs.readFileSync(path.join(__dirname, '..', 'src/services/document-chat-turn.js'), 'utf8');
   assert.match(doc, /req\.documentTurn\.persist\(\{\s*content: body, file: success \? file : null, format,\s*signal: controller\.signal, agentMetadata: docTrace\.toMetadata\(\),/);
   assert.match(transcript, /role: 'ASSISTANT', content,[\s\S]{0,300}\.\.\.\(agentMetadata \? \{ agentMetadata \} : \{\}\),/);

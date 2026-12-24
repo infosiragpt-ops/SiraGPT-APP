@@ -305,6 +305,7 @@ tests/document-background-edit-http-integration.test.js
 tests/document-batch-limits.test.js
 tests/document-batch-policy.test.js
 tests/document-chat-http.test.js
+tests/document-creation-cloud.test.js
 tests/document-chat-render-http.test.js
 tests/document-delivery-policy.test.js
 tests/document-draft.test.js

@@ -21,6 +21,26 @@ async function salesWorkbook() {
   return Buffer.from(await book.xlsx.writeBuffer());
 }
 
+/** The real /api/doc handlers. Only the agent that writes the workbook is local. */
+function mountNewDocuments(app, finish) {
+  const { saveArtifact } = require('../../src/services/agents/task-tools');
+  const mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  require('../../src/services/agent-runner').runAgentRunnerForDocRoute = async ({ chatId, userId, onStage, signal }) => {
+    app.counts.engine++;
+    onStage({ label: 'Escribiendo las hojas de gastos', tool: 'execute_python', callId: 'sheet-1', status: 'running' });
+    report({ creating: true, chatId });
+    signal.addEventListener('abort', () => report({ aborted: true }), { once: true });
+    await finish;
+    if (signal.aborted) throw signal.reason;
+    const saved = saveArtifact({ filename: 'Gastos.xlsx', mime, ownerUserId: userId, chatId,
+      base64: (await salesWorkbook()).toString('base64') });
+    const file = { type: 'doc', format: 'xlsx', title: 'Gastos.xlsx', filename: 'Gastos.xlsx', artifactId: saved.id,
+      url: saved.downloadUrl, dataUrl: null, mime, size: saved.sizeBytes };
+    return { content: 'Tu Excel de gastos está listo.', format: 'xlsx', file, artifacts: [saved] };
+  };
+  app.app.use('/api/doc', require('../../src/routes/doc'));
+}
+
 async function citiesPresentation() {
   const PptxGenJS = require('pptxgenjs');
   const deck = new PptxGenJS();
@@ -60,6 +80,7 @@ async function main() {
   app.app.use(['/uploads', '/api/uploads'], guard, require('express').static(uploadsDir));
   const gate = Promise.withResolvers();
   let output;
+  if (process.argv[2] === 'create') mountNewDocuments(app, gate.promise);
   app.control.beforeEdit = options => {
     report({ editing: true, fileIds: options.fileIds, chatId: options.chatId,
       ...(xlsx || pptx ? { localFormula: Boolean(options.formulaTarget), localSlideText: Boolean(options.slideTarget),
@@ -84,13 +105,13 @@ async function main() {
     }
     if (req.method === 'OPTIONS') return res.writeHead(204).end();
     const path = req.url.split('?')[0];
-    const allowed = req.method === 'POST' && ['/api/ai/document-edit', '/api/ai/stop-stream', '/api/files/upload'].includes(path)
-      || req.method === 'GET' && /^\/api\/(?:agent\/artifact\/[a-f0-9]{16}|files\/processing-status|files\/[\w-]+\/(?:original|processing-status|render)|chats\/workspace-chat(?:\/(?:pending-stream|document-edit\/receipt))?)$/.test(path)
+    const allowed = req.method === 'POST' && ['/api/ai/document-edit', '/api/ai/stop-stream', '/api/files/upload', '/api/doc/generate'].includes(path)
+      || req.method === 'GET' && /^\/api\/(?:doc\/receipt|agent\/artifact\/[a-f0-9]{16}|files\/processing-status|files\/[\w-]+\/(?:original|processing-status|render)|chats\/workspace-chat(?:\/(?:pending-stream|document-edit\/receipt))?)$/.test(path)
       || req.method === 'GET' && /^\/(?:api\/)?uploads\/owner\/[\w-]+\.(?:docx|pdf|xlsx|pptx)$/.test(path);
     if (!allowed || req.headers['x-sira-fixture'] !== 'loopback') return res.writeHead(404).end();
     req.headers.authorization = app.auth.authHeader;
     delete req.headers.cookie;
-    if (path === '/api/ai/document-edit') output = res;
+    if (path === '/api/ai/document-edit' || path === '/api/doc/generate') output = res;
     res.once('finish', () => report({ path, status: res.statusCode, ...snapshot() }));
     app.app(req, res);
   });

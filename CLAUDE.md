@@ -3154,6 +3154,29 @@ la portada de Coding como referencia. Sustituye al lockup «SiraGPT» del sideba
 - `components/chat/workspace.css` es monocromo y mucho más corto. Nada de `:has()` sobre un contenedor de la
   conversación (ver «Escribir sin demora en un chat largo»).
 
+## Documentos nuevos en la nube (added 2026-12-24)
+
+Pedido de Luis: «absolutamente todas las tareas se deben trabajar en la nube». Antes, cerrar o recargar la página mientras
+se creaba un Word, Excel o PowerPoint cortaba el trabajo y el pedido se perdía.
+- **El pedido se guarda primero** (`backend/src/services/document-creation-turn.js`): `POST /api/doc/generate` con
+  `streamId` reserva el chat con la misma reserva que una edición (`document-editor/document-turn.js`, origen
+  `doc.generate`; fila de la pregunta `deu…`, respuesta `dea…`). Cerrar el socket ya no corta nada: solo lo cortan
+  «Detener», el límite de 10 min o un reinicio, y siempre queda UNA respuesta en el chat. Un pedido sin `streamId` (una
+  pestaña vieja) sigue atado a su página.
+- **Un documento a la vez por chat**: otro pedido recibe 409 `DOCUMENT_EDIT_BUSY` con el motivo en palabras y puede
+  repetirse después con la misma clave.
+- **Detener** va por `/api/ai/stop-stream` con `scope: 'document'`, contesta y libera el chat al instante. La página lo
+  repite si llegó antes que el pedido (`apiClient.stopDocument`).
+- **Reinicio del servidor**: `document_creations_close` escribe «Se interrumpió la creación…» en cada chat. El trabajo no se
+  retoma solo.
+- **La página** (`lib/document-stream.ts`): tras un corte lee `/api/doc/receipt` (202 con los pasos) sin volver a pedir;
+  aguanta unos 12 min sin red contando lecturas, no el reloj. Tras recargar lo sigue `use-document-editor-chat` (`creates`).
+- `lib/message-preservation.ts`: una respuesta guardada con `documentResult` gana siempre al aviso local de conexión
+  perdida, aunque el aviso sea más largo.
+- Tests: `backend/tests/document-creation-cloud.test.js`, `e2e/document-creation-cloud.spec.ts` (recarga, corte y Detener en
+  un navegador real, en la puerta de CI) y casos nuevos en `tests/lib/document-stream.test.ts`,
+  `document-edit-stream.test.ts` y `turn-review.test.ts`.
+
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP
 - Remoto: `origin`
