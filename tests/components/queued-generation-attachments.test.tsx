@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import { imageSettingsFromText } from '@/lib/chat/composer-auto-mode'
+import { imageAssetsFromMessages } from '@/lib/image-workspace'
 
 // Exercise the actual async handlers while keeping unrelated UI/services out.
 const source = readFileSync('components/chat-interface-enhanced.tsx', 'utf8')
@@ -22,7 +23,7 @@ function fixture() {
   let files = [{ id: 'new-draft-file', name: 'pending.png' }]
   const host: Record<string, any> = {
     currentChat: { id: 'chat-a', messages: [] }, currentChatIdRef: { current: 'chat-a' },
-    selectedModel: 'text-a', selectProvider: 'provider-a', imageSettingsFromText,
+    selectedModel: 'text-a', selectProvider: 'provider-a', imageSettingsFromText, imageAssetsFromMessages,
     imageJobsRef: { current: new Map() }, withRows: handler('withRows', {}), isGeneratingImageRef: { current: false },
     setIsGeneratingImage: vi.fn(), setChatType: vi.fn(),
     setCurrentChat: vi.fn(), selectChat: vi.fn(), markLocalJobBusy: vi.fn(), markLocalJobIdle: vi.fn(),
