@@ -1511,6 +1511,9 @@ async function directImageEditPrompt({
   maskBounds = null,
   hasSelection = false,
   isReplyToImage = false,
+  // The instruction already says what changes and what stays, written by a
+  // model that saw the picture: only the facts of the documents are added.
+  complete = false,
 } = {}) {
   const baseEditPrompt = stripPreviousImageDirection(String(editPrompt || rawInstruction || '').trim());
   const intentSource = stripPreviousImageDirection(String(rawInstruction || baseEditPrompt).trim()) || baseEditPrompt;
@@ -1598,19 +1601,11 @@ async function directImageEditPrompt({
   } catch (_) { /* optional planner */ }
 
   const extras = [];
-  if (strictEditContract) {
-    extras.push(strictEditContract);
-  }
-  if (editFidelityClause) {
-    extras.push(editFidelityClause);
-  }
-  if (visualState.editEnhancementClause) {
-    extras.push(visualState.editEnhancementClause);
-  }
+  if (!complete) extras.push(...[strictEditContract, editFidelityClause, visualState.editEnhancementClause].filter(Boolean));
   if (grounding.grounded && grounding.summary) {
     extras.push(`Reference visual attributes: ${grounding.summary}`);
   }
-  if (quotedTypography.length > 0) {
+  if (quotedTypography.length > 0 && !complete) {
     const quotedList = quotedTypography.map((t) => `"${t}"`).join(', ');
     extras.push(`Visual direction: Render exact legible text ${quotedList} with accurate spelling and clean contrast.`);
   }

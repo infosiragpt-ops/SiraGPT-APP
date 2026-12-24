@@ -3886,7 +3886,9 @@ class ApiClient {
 
   async generateImage(
     // Without a model, the server picks an active one that can do the job.
-    data: { prompt: string; chatId?: string; streamId?: string; provider?: string; model?: string; fileId?: string; referenceFileIds?: string[]; operation?: 'generate' | 'edit' | 'reframe'; background?: 'transparent'; aspectRatio?: string; quality?: string; imageCount?: number; selection?: { kind?: string; x: number; y: number; width: number; height: number }; maskDataUrl?: string; replyToImage?: boolean },
+    // `userText` is what the conversation keeps when the prompt carries more (a marked zone).
+    // The model of the conversation looks at the picture and words the change.
+    data: { prompt: string; userText?: string; chatId?: string; streamId?: string; provider?: string; model?: string; chatProvider?: string; chatModel?: string; fileId?: string; referenceFileIds?: string[]; operation?: 'generate' | 'edit' | 'reframe'; background?: 'transparent'; aspectRatio?: string; quality?: string; imageCount?: number; selection?: { kind?: string; x: number; y: number; width: number; height: number }; maskDataUrl?: string; replyToImage?: boolean },
     options: { signal?: AbortSignal } = {},
   ) {
     const timeoutMs = 210000;
@@ -4413,10 +4415,6 @@ class ApiClient {
     })
   }
 
-  async getMemoryStatus(owner: string): Promise<{ stats: { total: number } }> {
-    if (owner == null) throw new Error("invalid_memory_owner")
-    return this.request('/memory/status', { headers: memoryCondition(undefined, owner), cache: 'no-store', timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true })
-  }
   async getMemory(owner?: string): Promise<{ entries: any[]; markdown: string; stats: { total: number; byCategory: Record<string, number> } }> {
     return this.request('/memory', { headers: memoryCondition(undefined, owner), cache: 'no-store', timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true });
   }

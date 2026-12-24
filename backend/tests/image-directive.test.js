@@ -341,3 +341,24 @@ test('«en la misma posición / esquina» is a place inside the picture, never t
   assert.equal(directive.detectPreviousImageCue('ponle el sello a la misma'), true);
   assert.equal(directive.detectPreviousImageCue('ponlo sobre la que generaste'), true);
 });
+
+// The name of a look alone gives back nearly the same photo.
+test('a look for the whole picture says what it is made of', () => {
+  const edit = (text, options) => directive.resolveEditDirective(text, options).prompt;
+  const looks = {
+    '3D render': ['quiero que estas zapatillas estén en 3d', 'hazlo en tres dimensiones', 'este dibujo en 3D', 'make it 3d'],
+    'anime illustration': ['pásalo a anime'],
+    cartoon: ['hazme una caricatura', 'conviérteme en caricatura'],
+    'watercolour painting': ['en acuarela'],
+    photograph: ['convierte este boceto en una imagen realista', 'pasa esta caricatura a foto real', 'turn this sketch into a realistic photo'],
+  };
+  for (const [look, texts] of Object.entries(looks)) {
+    for (const text of texts) assert.match(edit(text), new RegExp(`Redraw the whole picture as an? (?:polished )?${look}`), text);
+  }
+  // A part of it, what it already is, or what is not wanted.
+  for (const text of ['ponle un título en 3d', 'cambia el fondo a acuarela', 'solo la cara en caricatura', 'agrega un perro de caricatura',
+    'que no parezca 3d', 'quítale el efecto 3d', 'la caricatura con sombrero', 'cambia el color de la caricatura a rojo', 'las zapatillas de color morado']) {
+    assert.doesNotMatch(edit(text), /Redraw the whole picture/, text);
+  }
+  assert.doesNotMatch(edit('en 3d', { selection: { kind: 'box', x: 1, y: 1, width: 20, height: 20 } }), /Redraw the whole picture/);
+});

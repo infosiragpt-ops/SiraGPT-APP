@@ -60,7 +60,7 @@ describe("image workspace", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Describir ediciones" }), { target: { value: "Mantén el mar y cambia solo el cielo" } })
     fireEvent.change(screen.getByRole("combobox", { name: "Calidad de imagen" }), { target: { value: "4K" } })
     fireEvent.click(screen.getByRole("button", { name: "Enviar edición" }))
-    await waitFor(() => expect(onEdit).toHaveBeenCalledWith(portrait, { operation: "edit", prompt: "Mantén el mar y cambia solo el cielo", quality: "4K" }))
+    await waitFor(() => expect(onEdit).toHaveBeenCalledWith(portrait, { operation: "edit", prompt: "Mantén el mar y cambia solo el cielo", words: "Mantén el mar y cambia solo el cielo", quality: "4K" }))
     expect(screen.getByTestId("image-viewer-image")).toHaveAttribute("src", portrait.url)
   })
 
@@ -160,7 +160,7 @@ describe("image workspace", () => {
     fireEvent.change(screen.getByRole("spinbutton", { name: "Ancho en píxeles" }), { target: { value: "900" } })
     fireEvent.change(screen.getByRole("spinbutton", { name: "Alto en píxeles" }), { target: { value: "1600" } })
     fireEvent.click(screen.getByRole("button", { name: "Aplicar tamaño" }))
-    await waitFor(() => expect(onEdit).toHaveBeenCalledWith(beach, expect.objectContaining({ operation: "resize", width: 900, height: 1600, aspectRatio: "900:1600" })))
+    await waitFor(() => expect(onEdit).toHaveBeenCalledWith(beach, expect.objectContaining({ operation: "resize", width: 900, height: 1600, aspectRatio: "900:1600", words: "Cambia el formato a 900:1600" })))
   })
 
   it("turns a drawing plus words into an edit of the marked zone", async () => {
@@ -173,6 +173,8 @@ describe("image workspace", () => {
     await waitFor(() => expect(onEdit).toHaveBeenCalledOnce())
     expect(onEdit.mock.calls[0][1].operation).toBe("edit")
     expect(onEdit.mock.calls[0][1].prompt).toMatch(/Pon aquí un faro[\s\S]*Zona marcada por el usuario/)
+    // The conversation shows what was asked, never the coordinates.
+    expect(onEdit.mock.calls[0][1].words).toBe("Pon aquí un faro")
   })
 
   it("applies the saved comments to the picture", async () => {
@@ -182,7 +184,18 @@ describe("image workspace", () => {
     fireEvent.click(screen.getByRole("button", { name: "Comentar", exact: true }))
     fireEvent.click(screen.getByRole("button", { name: "Aplicar comentario" }))
     await waitFor(() => expect(onEdit).toHaveBeenCalledOnce())
-    expect(onEdit.mock.calls[0][1]).toMatchObject({ operation: "edit", prompt: expect.stringContaining("Cielo más azul (en el punto 25 % desde la izquierda, 10 % desde arriba)") })
+    expect(onEdit.mock.calls[0][1]).toMatchObject({ operation: "edit", prompt: expect.stringContaining("Cielo más azul (en el punto 25 % desde la izquierda, 10 % desde arriba)"), words: "Aplica mi comentario: «Cielo más azul»." })
+  })
+
+  it("says in plain words what a tool without text does", async () => {
+    const onEdit = vi.fn().mockResolvedValue(undefined)
+    render(<ImageModal isOpen onClose={vi.fn()} images={[beach]} onEdit={onEdit} />)
+    fireEvent.click(screen.getByRole("button", { name: "Quitar fondo", exact: true }))
+    await waitFor(() => expect(onEdit).toHaveBeenLastCalledWith(beach, expect.objectContaining({ operation: "remove-background", words: "Quita el fondo" })))
+    fireEvent.click(screen.getByRole("button", { name: "Borrar", exact: true }))
+    draw()
+    fireEvent.click(screen.getByRole("button", { name: "Borrar selección" }))
+    await waitFor(() => expect(onEdit).toHaveBeenLastCalledWith(beach, expect.objectContaining({ operation: "erase", words: "Borra la zona marcada" })))
   })
 
   it("offers the Facebook cover in one click and the edit tools from the lightbox", async () => {

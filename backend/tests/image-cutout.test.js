@@ -60,6 +60,17 @@ test('backgroundIntent distinguishes pure cutouts from replacements, compound ed
   assert.equal(requiresAlpha(backgroundIntent('quítale el fondo y ponlo más brillante')), true);
   assert.equal(backgroundIntent('quítale el fondo y ponlo más brillante'), 'transparent-edit');
   assert.equal(backgroundIntent('quita el fondo y pon un paisaje azul'), 'replace');
+  for (const text of ['quita el fondo y ponlas en una playa', 'quítale el fondo y ponles un fondo azul', 'quita el fondo y agrega una playa',
+    'quita el fondo y déjalas en una mesa', 'quita el fondo y que se vean en la ciudad', 'elimina el fondo y colócalo sobre una mesa',
+    'quita el fondo y déjalo en blanco', 'remove the background and place them on a beach']) {
+    assert.equal(backgroundIntent(text), 'replace', text);
+  }
+  for (const text of ['quita el fondo y ponle un sombrero en la cabeza', 'quita el fondo y hazlas moradas', 'quita el fondo y pon la marca en la esquina']) {
+    assert.equal(backgroundIntent(text), 'transparent-edit', text);
+  }
+  assert.equal(backgroundIntent('quítale el fondo y déjalo en png'), 'cutout');
+  assert.equal(backgroundIntent('que el fondo sea transparente y estén en 3d'), 'alpha');
+  assert.equal(backgroundIntent('¿qué fondo le queda mejor?'), 'discuss');
   assert.equal(backgroundIntent('¿cómo quito el fondo de una imagen?'), 'discuss');
   assert.equal(backgroundIntent('no le quites el fondo'), 'discuss');
   assert.equal(backgroundIntent('cambia el cielo a rojo'), null);

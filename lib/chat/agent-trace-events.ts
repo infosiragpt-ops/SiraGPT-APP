@@ -101,7 +101,6 @@ export function createAgentTraceHandlers(opts: {
   conversationId: string
   messageId: string
   onNavigate: (detail: ComputerNavigateDetail) => void
-  onMemoryChange?: () => void
   onLivePermission?: (request: AgentPermissionClient | undefined) => void
   onTerminal?: (status: TerminalStatus) => void
 }) {
@@ -247,8 +246,6 @@ export function createAgentTraceHandlers(opts: {
     calls.set(id, call)
     highestSeq = Math.max(seq, highestSeq)
     publish()
-    if (event.type === "tool_result" && call.step?.status === "completed" &&
-        (call.step.name === "memory_write" || call.step.name === "memory_forget")) opts.onMemoryChange?.()
     if (url) onNavigate({ url, conversationId, tool: call.step?.name })
   }
 

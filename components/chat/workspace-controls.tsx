@@ -1,73 +1,23 @@
 "use client"
 
-import { useRef } from "react"
-import dynamic from "next/dynamic"
+import { useRef, type ReactNode } from "react"
 import { useTranslations } from "next-intl"
 import {
-  AppWindow, Brain, ClipboardList, Code2, FilePlus2, FileText,
-  GitBranch, Globe, ListChecks, MessageCircle, Paperclip, FileCode2, Sheet, Presentation,
+  AppWindow, ClipboardList, FilePlus2, FileText,
+  GitBranch, Globe, ListChecks, Paperclip, FileCode2, Sheet, Presentation,
 } from "lucide-react"
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuTrigger, DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu"
 import { BUILTIN_COMPOSER_SKILLS } from "@/lib/chat/use-composer-skills"
 import type { ChatSkillSummary } from "@/lib/api"
-import type { WorkspaceMode } from "@/lib/chat/use-workspace-mode"
-import { SiraMark } from "@/components/brand"
-import { SiraWave } from "./sira-wave"
 import "./workspace.css"
-
-const MemorySettings = dynamic(() => import("@/components/settings/MemorySettingsCard"), { ssr: false })
-
-export function WorkspaceModes({ mode, onSelect }: {
-  mode: WorkspaceMode
-  onSelect: (value: WorkspaceMode) => void
-}) {
-  const t = useTranslations("composer")
-  return (
-    <>
-      <span className="workspace-mobile-brand" aria-hidden>
-        <SiraMark size={22} />SiraGPT
-      </span>
-      <div className="workspace-switch" role="group" aria-label={t("workspace")}>
-        <button type="button" data-testid="workspace-chat" aria-pressed={mode === "chat"} onClick={() => onSelect("chat")}>
-          <MessageCircle aria-hidden />{t("agentChat")}
-        </button>
-        <button type="button" data-testid="workspace-coding" aria-pressed={mode === "coding"} onClick={() => onSelect("coding")}>
-          <Code2 aria-hidden />Coding
-        </button>
-      </div>
-    </>
-  )
-}
-
-export function WorkspaceMemory({ open, onOpenChange }: { open: boolean; onOpenChange: (value: boolean) => void }) {
-  const t = useTranslations("composer")
-  return (
-    <>
-      <button type="button" aria-label={t("memoryLabel")} title={t("memoryLabel")} data-testid="workspace-memory"
-        aria-haspopup="dialog" className="workspace-icon" onClick={() => onOpenChange(true)}>
-        <Brain aria-hidden />
-      </button>
-      {open && (
-        <Dialog open onOpenChange={onOpenChange}>
-          <DialogContent className="workspace-memory max-h-[86dvh] max-w-2xl overflow-y-auto p-0" aria-describedby={undefined}>
-            <DialogTitle className="sr-only">{t("memoryLabel")}</DialogTitle>
-            <MemorySettings />
-          </DialogContent>
-        </Dialog>
-      )}
-    </>
-  )
-}
 
 export function WorkspaceWelcome({ coding }: { coding: boolean }) {
   const t = useTranslations("composer")
   return (
-    <div className="workspace-welcome" data-coding={coding ? "true" : undefined}>
-      {!coding && <SiraWave coding={false} />}
-      <h1>{coding ? t("codingTitle") : t("homeTitle")}</h1>
+    <div className="workspace-welcome">
+      <h1>{t(coding ? "codingTitle" : "homeTitle")}</h1>
     </div>
   )
 }
@@ -76,6 +26,10 @@ const formatIcons = { docx: FileText, pptx: Presentation, xlsx: Sheet, pdf: File
 
 type ActionProps = {
   coding: boolean
+  /** Coding: the project of the session, first in the row. */
+  project?: ReactNode
+  /** The suggestions step aside once the message has files or tools. */
+  suggestions: boolean
   onSearch: () => void
   onFormat: (skill: ChatSkillSummary) => void
   onFiles: (files: FileList) => void
@@ -84,13 +38,15 @@ type ActionProps = {
   onPlan: (text: string) => void
 }
 
-export function WorkspaceActions({ coding, onSearch, onFormat, onFiles, onStudio, onPrompt, onPlan }: ActionProps) {
+export function WorkspaceActions({ coding, project, suggestions, onSearch, onFormat, onFiles, onStudio, onPrompt, onPlan }: ActionProps) {
   const docs = useTranslations("studio")
   const t = useTranslations("composer")
   const filePicker = useRef<HTMLInputElement>(null)
   const focusMoved = useRef(false)
+  if (!suggestions) return project ? <div className="workspace-actions">{project}</div> : null
   return (
-    <div className="workspace-actions" data-testid="workspace-actions" data-coding={coding ? "true" : undefined}>
+    <div className="workspace-actions" data-testid="workspace-actions">
+      {project}
       {coding ? (
         <>
           <button type="button" onClick={() => onPrompt(t("buildPrompt"))}><AppWindow />{t("buildApp")}</button>

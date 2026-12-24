@@ -93,7 +93,7 @@ async function mockMediaChatApi(page: Page) {
       })
     }
     if (path === "/chats" && request.method() === "POST") {
-      return fulfillJson(route, { ...chat, messages: [] })
+      return fulfillJson(route, { chat: { ...chat, messages: [] } })
     }
     if (path === `/chats/${chat.id}`) {
       return fulfillJson(route, {

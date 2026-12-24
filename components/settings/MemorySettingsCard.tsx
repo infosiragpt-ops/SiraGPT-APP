@@ -10,7 +10,6 @@ import { Brain, Plus, Trash2, Search as SearchIcon, Check, X, Pencil, Moon, Undo
 import { TopicSelect, isTopic } from "./memory-topic-select"
 import { useAuth } from "@/lib/auth-context-integrated"
 import { useSettings } from "@/lib/settings-context"
-import { markMemoryStatusUnavailable, setMemoryStatusCount } from "@/lib/chat/use-memory-status"
 import { reviewedSaveOutcome } from "@/lib/chat/review-memory"
 import { toast } from "sonner"
 import { apiClient, type MemoryConsolidationReport } from "@/lib/api"
@@ -121,13 +120,9 @@ function AccountMemory({ owner }: { owner: string }) {
       const list = data.entries.filter(entry => typeof entry?.id === "string" && typeof entry?.text === "string")
       if (list.length !== data.entries.length) throw new Error("invalid_entries")
       setEntries(list)
-      setMemoryStatusCount(data.stats?.total ?? list.length, owner)
       setUnavailable(false)
     } catch {
-      if (mounted.current && version === readVersion.current) {
-        markMemoryStatusUnavailable(owner)
-        setUnavailable(true)
-      }
+      if (mounted.current && version === readVersion.current) setUnavailable(true)
     } finally {
       if (mounted.current && version === readVersion.current) setLoading(false)
     }

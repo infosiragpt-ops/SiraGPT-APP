@@ -13,6 +13,7 @@ import { sanitizeNavigateUrl } from "@/lib/computer-navigate"
 import { postComputerNavigate } from "@/lib/computer-navigate-client"
 import type { useBrowserSource } from "@/lib/chat/use-browser-source"
 import { BrowserBookmarks, type BookmarkHandle } from "./browser-bookmarks"
+import { BrowserViews, type BrowserViewsProps } from "./browser-views"
 
 export type IntegratedBrowserBarProps = {
   conversationId?: string | null
@@ -147,7 +148,7 @@ export type IntegratedBrowserControls = {
   onNavigate: (url: string) => Promise<string | null>
   onClose?: () => void
   returnToSources?: boolean
-  onReturnToReader?: () => void
+  views?: BrowserViewsProps
   onToggleMaximize?: () => void
   maximized?: boolean
   annotationMode?: "interact" | "draw"
@@ -180,7 +181,7 @@ function siteIcon(url: string): string | null {
   return null
 }
 
-function BrowserControls({ state, source, find, bookmarks, busy, error, onAction, onNavigate, onClose, returnToSources, onReturnToReader, onToggleMaximize, maximized, onRetry, onCheck, checking,
+function BrowserControls({ state, source, find, bookmarks, busy, error, onAction, onNavigate, onClose, returnToSources, views, onToggleMaximize, maximized, onRetry, onCheck, checking,
   annotationMode = "interact", annotationAvailable = false, onAnnotationModeChange, hasAnnotations, onClearAnnotations, onOpenDesktopApp,
 }: IntegratedBrowserControls) {
   const reader = useTranslations("reader")
@@ -201,7 +202,7 @@ function BrowserControls({ state, source, find, bookmarks, busy, error, onAction
   const confirmed = React.useRef(visibleAddress(active?.url))
   React.useLayoutEffect(() => { confirmed.current = visibleAddress(active?.url) }, [active?.url])
   React.useLayoutEffect(() => () => { submitted.current = null }, [state?.activeTabId])
-  const opening = React.useRef<"find" | "bookmarks" | "reader" | null>(null)
+  const opening = React.useRef<"find" | "bookmarks" | null>(null)
   const menu = React.useRef<HTMLButtonElement>(null)
   const picker = React.useRef<BookmarkHandle>(null)
   const scope = React.useRef(bookmarks?.scope)
@@ -342,22 +343,16 @@ function BrowserControls({ state, source, find, bookmarks, busy, error, onAction
         {full && <span className="sr-only" role="status" id={limitDescription}>{reader("interactiveTabLimit")}</span>}
       </div>
       <div className="sira-browser-window-controls">
+        {views && <BrowserViews {...views} />}
         <DropdownMenu>
           <DropdownMenuTrigger asChild><button ref={menu} type="button" className={button} data-browser-menu aria-label="Más opciones del navegador" title="Más opciones">{source?.pending ? <PensandoBars size={16} /> : <MoreVertical aria-hidden />}</button></DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="z-[80] min-w-48" onCloseAutoFocus={event => {
             const target = opening.current
             opening.current = null
-            if (target === "reader") { event.preventDefault(); return }
             if (!target || dirty.current || busy) return
             const control = target === "find" ? find : picker.current
             if (control) { event.preventDefault(); control.open() }
           }}>
-            {onReturnToReader && <DropdownMenuItem onSelect={() => {
-              opening.current = "reader"
-              onReturnToReader()
-            }}>
-              <ArrowLeft className="mr-2 h-4 w-4" />{reader("returnToReader")}
-            </DropdownMenuItem>}
             {find && <DropdownMenuItem disabled={dirty.current || busy} onSelect={() => { opening.current = "find" }}>
               <Search className="mr-2 h-4 w-4" />{find.label}
             </DropdownMenuItem>}

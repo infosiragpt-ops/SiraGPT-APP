@@ -8,9 +8,11 @@ import { GITHUB_CONNECTION_CANCEL_EVENT, GITHUB_RESUME_TEXT, isExplicitGithubCon
 import type { OriginalSource, CopyAction } from "@/lib/documents/original"
 import type { ReadingDraft } from "@/lib/documents/reader-report"
 import type { AnswerSource } from "@/lib/chat/answer-source"
-import { WorkspaceActions, WorkspaceMemory, WorkspaceModes, WorkspaceWelcome } from "@/components/chat/workspace-controls"
-import { CodingControlBar } from "@/components/chat/coding-control-bar"
-import { publishWorkspaceMode, WORKSPACE_MODE_REQUEST_EVENT } from "@/lib/chat/workspace-mode-sync"
+import { WorkspaceActions, WorkspaceWelcome } from "@/components/chat/workspace-controls"
+import { WorkspaceModes } from "@/components/chat/workspace-modes"
+import type { BrowserView } from "@/components/chat/browser-views"
+import { CodingProjectPicker } from "@/components/chat/coding-project-picker"
+import { onWorkspaceModeRequest, publishWorkspaceMode, requestWorkspaceMode } from "@/lib/chat/workspace-mode-sync"
 import { useWorkspaceMode } from "@/lib/chat/use-workspace-mode"
 import { useSourcesPanel } from "@/components/chat/use-sources-panel"
 import { QuoteChip } from "@/components/agentes/coding-quote"
@@ -44,7 +46,6 @@ import {
   Upload,
   Plus,
   Music,
-  Brain,
   File as FileIcon,
   FolderOpen,
   FolderPlus,
@@ -98,7 +99,6 @@ import {
   resolveDictationLanguage,
   shouldRestartNativeDictation,
 } from "@/lib/chat/composer-dictation"
-import { openSettingsSection } from "@/lib/chat/open-settings"
 import { motion, AnimatePresence } from "framer-motion"
 import { dedupeMessages, mergeChatPreservingUserMessages } from "@/lib/message-preservation"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -107,7 +107,6 @@ import { ComposerCharCounter } from "@/components/composer-char-counter"
 import { Input } from "@/components/ui/input"
 import { useChat, useModelsAndFiles } from "@/lib/chat-context-integrated"
 import { ChatTitleMenu, SKILL_CREATOR } from "@/components/chat/chat-title-menu"
-import { ChatComputerBadge } from "@/components/chat/chat-computer-badge"
 import { SkillsMenu } from "@/components/chat/skills-menu"
 import { SkillChips } from "@/components/chat/skill-chips"
 import { useComposerSkills, type ComposerSkills } from "@/lib/chat/use-composer-skills"
@@ -267,7 +266,8 @@ import { useMediaDeliveryProgress } from "@/hooks/use-media-delivery-progress"
 import { pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf } from "@/lib/media-delivery-refresh"
 import { asksAboutPicture } from '@/lib/chat/image-followup'
 import { codeWordsMeanPicture, readPictureTurn } from '@/lib/chat/picture-intent'
-import { imageAssetsFromMessages, type WorkspaceImage } from '@/lib/image-workspace'
+import { imageAssetsFromMessages, type PictureEdit, type PictureTarget, type WorkspaceImage } from '@/lib/image-workspace'
+import { takePictureEdit } from '@/lib/chat/pending-picture-edit'
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
 import { ErrorBoundary } from "./error-boundary"
 import { Virtuoso } from "react-virtuoso"
@@ -422,8 +422,6 @@ import { recoverLegacyProjectDraft, useChatDraft } from "@/hooks/use-chat-draft"
 import { requestNavigation } from "@/lib/chat/chat-actions"
 import { useComposerPrefill } from "@/hooks/use-composer-prefill"
 import { hasUserTurnForGoal } from "@/lib/chat/agent-task-turn"
-import { useMemoryStatus } from "@/lib/chat/use-memory-status"
-import { useSettings } from "@/lib/settings-context"
 import { buildReaderDraft, readSourceLines, READER_SELECTION_MAX } from "@/lib/chat/reader-sources"
 import { publicLink } from "@/lib/chat/browser-reader"
 import { useVisualViewportCssVars } from "@/hooks/use-visual-viewport-css-vars"
@@ -1063,12 +1061,6 @@ const ActionsDropdown = ({
     };
   }, []);
 
-  // «Memoria activa» (light-blue check) once the user has something in
-  // Ajustes → Memoria; fetched lazily the first time the menu opens.
-  const { user: memoryOwner } = useAuth();
-  const { automaticMemory, settings: memorySettings } = useSettings();
-  const memoryStatus = useMemoryStatus(isOpen, memoryOwner?.id ?? null);
-
   const connectorItems = [
     {
       key: "gmail",
@@ -1474,32 +1466,6 @@ const ActionsDropdown = ({
               )}
               {isFreePlan && (
                 <Badge variant="secondary" className="text-xs">Pro</Badge>
-              )}
-            </div>
-          </DropdownMenuItem>
-
-          <DropdownMenuItem
-            className="liquid-menu-item"
-            onClick={() => {
-              setIsOpen(false)
-              window.setTimeout(() => openSettingsSection("capabilities"), 0)
-            }}
-          >
-            <div className="flex items-center gap-3 w-full">
-              <div className={MEDIA_MENU_ICON_WRAP_CLASS}>
-                <Brain className={MEDIA_MENU_ICON_GLYPH_CLASS} />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="liquid-label font-medium text-sm">Memoria</div>
-                <div className="truncate text-xs text-muted-foreground">
-                  {memorySettings.capabilities?.memories === false ? "Desactivada" : !automaticMemory || memoryStatus.unavailable ? "Estado no disponible" : memoryStatus.active ? `Activa · ${memoryStatus.count} ${memoryStatus.count === 1 ? "recuerdo" : "recuerdos"}` : "Lo que Sira recuerda de ti"}
-                </div>
-              </div>
-              {automaticMemory && memoryStatus.active && (
-                <span className="sira-status-pill--celeste shrink-0" data-testid="composer-memory-active" aria-label="Memoria activa">
-                  <Check className="h-3 w-3" strokeWidth={2.75} aria-hidden="true" />
-                  Activa
-                </span>
               )}
             </div>
           </DropdownMenuItem>
@@ -4754,27 +4720,6 @@ const ChatTranscript = React.memo(function ChatTranscript({
   )
 })
 
-let mountedWorkspaces = 0
-
-/**
- * Marks <body> while the workspace is on the page, for the sidebar rules of
- * workspace.css. The rules used `body:has(.sira-workspace)`, and with that
- * selector the browser restyled every element of the page on each key.
- */
-function WorkspaceBodyMark({ mode }: { mode: "chat" | "coding" }) {
-  React.useLayoutEffect(() => {
-    mountedWorkspaces += 1
-    return () => {
-      mountedWorkspaces -= 1
-      if (mountedWorkspaces === 0) delete document.body.dataset.siraWorkspace
-    }
-  }, [])
-  React.useLayoutEffect(() => {
-    document.body.dataset.siraWorkspace = mode
-  }, [mode])
-  return null
-}
-
 export default function ChatInterface() {
   return <ChatInterfaceContent />
 }
@@ -4822,7 +4767,6 @@ function ChatInterfaceContent() {
   const { choice: workspaceChoice, selectMode, bindChat } = useWorkspaceMode(user?.id || "", currentChatId)
   const { data: sourcesPanelData, open: showSources, close: closeSources, dismiss: dismissSources,
     bindChat: bindSourcesChat, visit: visitSource, returnToSources, citationSession, readSearch } = useSourcesPanel(user?.id || "", currentChat)
-  const [memoryOpen, setMemoryOpen] = React.useState(false)
   const [studio, setStudio] = React.useState<"new" | "edit" | { scope: string; answer?: AnswerSource; source?: OriginalSource; prepared?: ReadingDraft } | null>(null)
   const workspaceScope = JSON.stringify([user?.id, currentChatId])
   React.useEffect(() => { setStudio(null) }, [workspaceScope])
@@ -6247,18 +6191,6 @@ function ChatInterfaceContent() {
   React.useEffect(() => {
     publishWorkspaceMode(codingView ? "coding" : "chat")
   }, [codingView])
-  React.useEffect(() => {
-    const onRequestMode = (event: Event) => {
-      const requested = (event as CustomEvent<"chat" | "coding">).detail
-      if (requested !== "chat" && requested !== "coding") return
-      selectMode(requested)
-      if (requested === "chat") {
-        setCodePanelOpen(false)
-      }
-    }
-    window.addEventListener(WORKSPACE_MODE_REQUEST_EVENT, onRequestMode)
-    return () => window.removeEventListener(WORKSPACE_MODE_REQUEST_EVENT, onRequestMode)
-  }, [selectMode])
   const [computerBrowserMode, setComputerBrowserMode] = React.useState(false);
   const [computerProjectPreview, setComputerProjectPreview] = React.useState(false);
   const [computerNavigateUrl, setComputerNavigateUrl] = React.useState("");
@@ -6335,6 +6267,13 @@ function ChatInterfaceContent() {
   const [isExcelConnectorActive, setIsExcelConnectorActive] = React.useState(false);
   const [isGeneratingExcel, setIsGeneratingExcel] = React.useState(false);
   const isCurrentChatLocalJobBusy = Boolean(currentChatId && activeLocalJobChatIds.includes(currentChatId));
+  // The card of a picture on its way stays in view while the conversation
+  // around it loads, and so does the file that replaces it.
+  React.useEffect(() => {
+    if (!isCurrentChatLocalJobBusy) return undefined;
+    followUntilRef.current = Number.POSITIVE_INFINITY;
+    return () => { followUntilRef.current = Date.now() + 1500; };
+  }, [isCurrentChatLocalJobBusy, currentChatId]);
   const githubChatConnect = useChatGithubConnect({
     userId: user?.id,
     chatId: currentChatId,
@@ -7017,21 +6956,23 @@ But first, you need to connect your Spotify account securely using the button be
     setImageWorkspaceLaunchOptions(null);
     setImageWorkspaceTarget(asset);
   }, []);
-  const focusImageMessage = React.useCallback((asset: WorkspaceImage) => {
+  const closeImageWorkspace = React.useCallback(() => {
     setImageWorkspaceTarget(null);
     setImageWorkspaceLaunchOptions(null);
-    if (asset.messageId) setImageMessageFocus({ id: asset.messageId, request: Date.now() });
   }, []);
+  const focusImageMessage = React.useCallback((asset: WorkspaceImage) => {
+    closeImageWorkspace();
+    if (asset.messageId) setImageMessageFocus({ id: asset.messageId, request: Date.now() });
+  }, [closeImageWorkspace]);
   React.useEffect(() => {
-    setImageWorkspaceTarget(null);
-    setImageWorkspaceLaunchOptions(null);
+    closeImageWorkspace();
     setReplyImageTarget(null);
     setTargetVideoDurationSeconds(null);
     setPinnedChatImages(getPinnedImages(currentChat?.id));
     const params = new URLSearchParams(window.location.search);
     const messageId = params.get('message');
     if (params.get('id') === currentChat?.id && messageId) setImageMessageFocus({ id: messageId, request: Date.now() });
-  }, [currentChat?.id, user?.id]);
+  }, [currentChat?.id, user?.id, closeImageWorkspace]);
   React.useEffect(() => {
     const syncPins = () => setPinnedChatImages(getPinnedImages(currentChatIdRef.current));
     window.addEventListener(PINNED_IMAGES_EVENT, syncPins);
@@ -10322,7 +10263,7 @@ But first, you need to connect your Spotify account securely using the button be
   // Sidebar auto-collapse — when the user turns on any composer tool
   // (connectors, web search, image/video/thesis, Voice Studio, etc.)
   // we collapse the left rail for a cleaner workspace. Never auto-
-  // reopen; the user restores it via the floating PanelLeftOpen chip.
+  // reopen; the user restores it with the header's sidebar button.
   // ────────────────────────────────────────────────────────────
   const { open: sidebarOpen, setOpen: setSidebarOpen, isMobile: isSidebarMobile, openMobile: sidebarOpenMobile, setOpenMobile: setSidebarOpenMobile } = useSidebar();
 
@@ -12399,12 +12340,13 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   const handleImageGeneration = async (
     prompt: string,
     files?: string[],
-    target?: { fileId?: string; operation: 'generate' | 'edit'; selection?: { kind: string; x: number; y: number; width: number; height: number }; replyToImage?: boolean; aspectRatio?: string },
+    target?: PictureTarget,
     /** The message that asks for it, and how to give it back if its chat cannot be created. */
-    turn?: { question: any; temporaryChatId?: string; signal?: AbortSignal; takeBack?: () => void },
+    turn?: { question: any; words?: string; source?: WorkspaceImage; temporaryChatId?: string; signal?: AbortSignal; takeBack?: () => void },
   ): Promise<boolean> => {
-    const { aspectRatio: sourceAspectRatio, ...edit } = target ?? { aspectRatio: undefined };
-    const asked = imageSettingsFromText(prompt);
+    const { aspectRatio: targetAspectRatio, ...edit } = target ?? { aspectRatio: undefined };
+    const words = turn?.words || prompt;
+    const asked = imageSettingsFromText(words);
 
     const controller = new AbortController();
     isGeneratingImageRef.current = true;
@@ -12430,6 +12372,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       if (turn?.signal?.aborted) controller.abort();
       markLocalJobBusy(activeChatId, controller);
 
+      const edited = turn?.source || (target?.fileId
+        ? imageAssetsFromMessages(activeChat?.messages || []).find(image => image.fileId === target.fileId)
+        : undefined);
       const assistantPlaceholder = {
         id: `msg-assistant-generating-${Date.now()}`,
         chatId: activeChatId,
@@ -12437,9 +12382,11 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         content: '[GENERATING_IMAGE]',
         timestamp: new Date().toISOString(),
         metadata: JSON.stringify({
-          aspectRatio: asked.imageAspectRatio || sourceAspectRatio || '1:1',
+          aspectRatio: asked.imageAspectRatio || targetAspectRatio || edited?.aspectRatio
+            || (edited?.width && edited.height ? `${edited.width}:${edited.height}` : '1:1'),
           imageCount: asked.imageCount || 1,
-          imageRequest: { prompt, files, target },
+          sourceUrl: edited?.url,
+          imageRequest: { prompt, files, target, words: turn?.words },
         }),
       };
 
@@ -12448,11 +12395,16 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       imageJobsRef.current.set(activeChatId, { controller, streamId, rows });
       setCurrentChat(prevChat => prevChat && prevChat.id === activeChatId ? withRows(prevChat, rows) : prevChat);
 
+      const chosen = resolveCatalogModel(selectedModel, availableModels, selectProvider);
       const payload: Parameters<typeof apiClient.generateImage>[0] = {
         prompt,
         chatId: activeChatId,
         streamId,
+        ...(words !== prompt ? { userText: words } : {}),
+        chatProvider: chosen.provider,
+        chatModel: chosen.name,
         ...(asked.imageQuality ? { quality: asked.imageQuality } : {}),
+        ...(target?.operation === 'reframe' ? { aspectRatio: targetAspectRatio } : {}),
       };
 
       if (files && files[0]) {
@@ -12596,11 +12548,42 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     }
     setCurrentChat(prevChat => prevChat && { ...prevChat, messages: prevChat.messages.filter(message => message.id !== messageId) });
     const question = messages.slice(0, at).reverse().find(message => String(message.role).toUpperCase() === 'USER');
-    void handleImageGeneration(request.prompt, request.files, request.target, question && { question });
+    void handleImageGeneration(request.prompt, request.files, request.target, question && { question, words: request.words });
     return true;
   };
   const drawAgainRef = React.useRef(drawAgain);
   drawAgainRef.current = drawAgain;
+
+  // An edit made with the image tools: the request and the new picture loading
+  // are in the conversation at once. Returns why it cannot start.
+  const drawEdit = ({ words, prompt, target, source }: PictureEdit): string | void => {
+    if (!currentChat) return 'Abre el chat de esta imagen para editarla.';
+    if (isCurrentChatStreaming || isCurrentChatLocalJobBusy || sendInFlightChatsRef.current.has(currentChat.id)) {
+      return 'Espera a que termine la respuesta en curso.';
+    }
+    closeImageWorkspace();
+    void handleImageGeneration(prompt, undefined, target, {
+      words, source,
+      question: { id: `msg-user-${Date.now()}`, role: 'USER', content: words, timestamp: new Date().toISOString() },
+    });
+    scrollToBottom();
+  };
+  const drawEditRef = React.useRef(drawEdit);
+  drawEditRef.current = drawEdit;
+  // One sent from the library starts here, once its chat shows its messages and is free.
+  const libraryEditRef = React.useRef<PictureEdit | null>(null);
+  React.useEffect(() => {
+    if (libraryEditRef.current?.chatId !== currentChat?.id) libraryEditRef.current = null;
+    libraryEditRef.current ||= takePictureEdit(currentChat?.id);
+    const edit = libraryEditRef.current;
+    const messages = currentChat?.messages || [];
+    // A row of the chat list brings its last message at most, without files.
+    const loaded = messages.length > 1 || imageAssetsFromMessages(messages).length > 0;
+    if (!edit || !loaded || isCurrentChatStreaming || isCurrentChatLocalJobBusy) return;
+    libraryEditRef.current = null;
+    drawEditRef.current(edit);
+  }, [currentChat?.id, currentChat?.messages, isCurrentChatStreaming, isCurrentChatLocalJobBusy]);
+
   const retryAnswer = React.useCallback(
     (messageId: string) => drawAgainRef.current(messageId) ? undefined : regenerateMessage(messageId),
     [regenerateMessage],
@@ -13702,18 +13685,38 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     if (!codePanelOpen && !readerOpen && workspaceChoice !== "coding") openComputerPanel({ browser: true, projectPreview: true });
   }, [readyCodePreview, codePanelOpen, loginHandoffActive, openComputerPanel, readerOpen, workspaceChoice]);
 
-  // Header laptop (next to the chat title): toggles this chat's computer.
-  const toggleComputerPanel = React.useCallback(() => {
-    if (computerPanelOpen && !computerBrowserMode) setComputerTarget(null);
-    else openComputerPanel();
-  }, [computerBrowserMode, computerPanelOpen, openComputerPanel]);
-
-  function toggleBrowserPanel() {
-    if (computerPanelOpen && computerBrowserMode && !readerMode) return setComputerTarget(null)
-    if (readerOpen) returningReader.pause()
-    // The globe reveals the live browser without sending the reader address.
-    openComputerPanel(codeWorkspace ? { browser: true, projectPreview: true } : { browser: true, fromReader: readerOpen })
+  // One browser per conversation: the app of its project, reading, or the
+  // live page. The globe closes it and comes back to the view last used here.
+  const lastBrowserView = React.useRef<{ scope: string; view: BrowserView } | null>(null)
+  function showBrowser(view: BrowserView, url = "") {
+    if (readerOpen && view !== "reader") returningReader.pause()
+    lastBrowserView.current = { scope: workspaceScope, view }
+    openComputerPanel(view === "reader" ? { reader: true }
+      : view === "project" ? { browser: true, projectPreview: true }
+      : { browser: true, url, fromReader: readerOpen })
   }
+  function toggleBrowserPanel() {
+    if (computerPanelOpen) {
+      if (readerOpen) returningReader.pause()
+      return setComputerTarget(null)
+    }
+    const last = lastBrowserView.current?.scope === workspaceScope ? lastBrowserView.current.view : null
+    showBrowser(last && (last !== "project" || codeWorkspace) ? last : codeWorkspace ? "project" : "interactive")
+  }
+
+  // The mode buttons live in the sidebar, or in this header while it is closed.
+  const chooseMode = React.useRef<(mode: "chat" | "coding") => void>(() => undefined)
+  chooseMode.current = mode => {
+    selectMode(mode)
+    pendingEditor.current = mode === "coding" && !codeWorkspace
+    if (mode === "chat") setCodePanelOpen(false)
+    else if (codeWorkspace && !codePanelOpen) void openCodePanel()
+    else if (readerOpen) {
+      returningReader.pause()
+      setComputerTarget(null)
+    }
+  }
+  React.useEffect(() => onWorkspaceModeRequest(mode => chooseMode.current(mode)), [])
 
   const panelParamHandled = React.useRef(false)
   React.useEffect(() => {
@@ -14799,7 +14802,6 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       onDragLeave={handleDragOut}
       onDrop={handleDrop}
     >
-      <WorkspaceBodyMark mode={codingView ? "coding" : "chat"} />
       {useWorkspaceHeading && <h1 className="sr-only">{tComposer("workspace")}</h1>}
       {studio && (typeof studio === "string" || studio.scope === workspaceScope) && (
         <DocumentStudio key={workspaceScope} start={typeof studio === "string" ? studio : studio.source ? "edit" : "new"}
@@ -14824,24 +14826,6 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
             </p>
           </div>
         </div>
-      )}
-
-      {/* Floating "reopen sidebar" button — appears when the sidebar
-          is collapsed (we auto-collapse on Word/Excel/image/video to
-          reclaim horizontal real estate). Pinned to the viewport edge
-          so the user can always pop the sidebar back with one click. */}
-      {/* Desktop only: mobile reopens the sheet from the header button,
-          so the mid-screen tab never floats over message text on phones. */}
-      {!sidebarOpen && !isSidebarMobile && (
-        <button
-          type="button"
-          onClick={() => setSidebarOpen(true)}
-          title="Mostrar sidebar"
-          aria-label="Mostrar sidebar"
-          className="fixed left-0 top-1/2 -translate-y-1/2 z-50 flex h-10 w-6 items-center justify-center rounded-r-md border border-l-0 border-border/60 bg-background/90 text-muted-foreground shadow-sm backdrop-blur-sm transition-all duration-200 hover:w-8 hover:bg-background hover:text-foreground"
-        >
-          <SidebarOvalIcon className="h-4 w-4" />
-        </button>
       )}
 
       <div ref={splitContainerRef} className="flex flex-1 overflow-hidden w-full relative">
@@ -14879,7 +14863,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
             onInsertText={(text) => setInput((prev) => (prev ? `${prev}\n\n${text}` : text))}
           />
           {/* Header */}
-          <div ref={chatHeaderRef} className="chat-mobile-header absolute top-0 left-0 right-0 z-10">
+          <div ref={chatHeaderRef} className="chat-mobile-header absolute top-0 left-0 right-0 z-40">
             <div className="chat-header-row flex items-center justify-between">
               <div className="chat-header-left flex min-w-0 items-center gap-2">
                 {/* Desktop toggles the sidebar from its own header; on mobile
@@ -14897,38 +14881,17 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                     <SidebarOvalIcon className="h-[18px] w-[18px]" />
                   </button>
                 ) : null}
-                {isInitial && codingView && (
-                  <span className="coding-session-label truncate" data-testid="coding-new-session-title">
-                    Nueva sesión
-                  </span>
+                {!(isSidebarMobile ? sidebarOpenMobile : sidebarOpen) && (
+                  <WorkspaceModes mode={codingView ? "coding" : "chat"} onSelect={requestWorkspaceMode} />
                 )}
-                {!isInitial && <>
-                <ChatComputerBadge working={isForegroundWorkRunning} active={computerPanelOpen && !computerBrowserMode} onOpen={toggleComputerPanel} />
-                <ChatTitleMenu
-                  ownerId={prefillOwner}
-                  chat={currentChat?.id ? { id: currentChat.id, title: currentChat.title, isPinned: (currentChat as any).isPinned } : null}
-                />
-                </>}
+                {!isInitial && (
+                  <ChatTitleMenu
+                    ownerId={prefillOwner}
+                    chat={currentChat?.id ? { id: currentChat.id, title: currentChat.title, isPinned: (currentChat as any).isPinned } : null}
+                  />
+                )}
               </div>
-              <WorkspaceModes mode={codingView ? "coding" : "chat"} onSelect={mode => {
-                selectMode(mode)
-                pendingEditor.current = mode === "coding" && !codeWorkspace
-                if (mode === "chat") setCodePanelOpen(false)
-                else if (codeWorkspace && !codePanelOpen) void openCodePanel()
-                else if (readerOpen) {
-                  returningReader.pause()
-                  setComputerTarget(null)
-                }
-              }} />
               <div className="chat-header-actions flex shrink-0 items-center gap-0.5">
-                <WorkspaceMemory key={user?.id} open={memoryOpen} onOpenChange={setMemoryOpen} />
-                {(!isInitial || codingView || hasActiveTools || uploadedFiles.length > 0 || readerOpen || (isSidebarMobile && input.length > 0)) && (
-                  <button type="button" className="workspace-icon workspace-reader-toggle" title={tComposer("searchAction")}
-                    aria-label={tComposer("searchAction")} data-testid="workspace-open-reader" aria-pressed={readerOpen}
-                    onClick={() => readerOpen ? setComputerTarget(null) : openComputerPanel({ reader: true })}>
-                    <Search />
-                  </button>
-                )}
                 {codeWorkspace && (
                   <Button
                     variant={codePanelOpen ? "secondary" : "ghost"}
@@ -14946,32 +14909,15 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                     <Code2 className="h-[18px] w-[18px]" />
                   </Button>
                 )}
-                {isInitial ? (
-                  <ChatComputerBadge working={isForegroundWorkRunning} active={computerPanelOpen && !computerBrowserMode} onOpen={toggleComputerPanel}
-                    className="chat-header-icon-btn chat-computer-action h-9 w-9" />
-                ) : (
                 <Button
-                  variant={computerPanelOpen && !computerBrowserMode ? "secondary" : "ghost"}
-                  size="icon"
-                  onClick={() => computerPanelOpen && !computerBrowserMode ? setComputerTarget(null) : openComputerPanel()}
-                  title="Computadora"
-                  aria-label="Computadora"
-                  aria-pressed={computerPanelOpen && !computerBrowserMode}
-                  data-testid="chat-computer-button"
-                  className="chat-header-icon-btn chat-computer-action h-9 w-9 rounded-md text-muted-foreground hover:text-foreground"
-                >
-                  <Monitor className="h-[18px] w-[18px]" />
-                </Button>
-                )}
-                <Button
-                  variant={computerPanelOpen && computerBrowserMode && !readerMode ? "secondary" : "ghost"}
+                  variant={computerPanelOpen ? "secondary" : "ghost"}
                   size="icon"
                   onClick={toggleBrowserPanel}
                   title="Navegador"
                   aria-label="Navegador"
-                  aria-pressed={computerPanelOpen && computerBrowserMode && !readerMode}
+                  aria-pressed={computerPanelOpen}
                   data-testid="chat-browser-button"
-                  className="chat-header-icon-btn chat-browser-action h-9 w-9 rounded-md text-muted-foreground hover:text-foreground"
+                  className="chat-header-icon-btn h-9 w-9 rounded-md text-muted-foreground hover:text-foreground"
                 >
                   <Globe className="h-[18px] w-[18px]" />
                 </Button>
@@ -15132,37 +15078,26 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                 <div className="space-y-3">
                   <CredentialWarning text={input} />
                   {renderChatComposer()}
-                  {codingView && (
-                    <CodingControlBar
+                </div>
+                <WorkspaceActions coding={codingView} onStudio={setStudio} onSearch={() => showBrowser("reader")}
+                  suggestions={!composerExpanded && !hasActiveTools && !uploadedFiles.length && !readerOpen}
+                  project={codingView ? (
+                    <CodingProjectPicker
                       activeProjectName={codeWorkspace?.projectName ?? null}
-                      modelLabel={(() => {
-                        const activeName = currentChat?.model || selectedModel
-                        const found = availableModels.find((m: any) => m?.name === activeName || m?.id === activeName)
-                        return found?.displayName || found?.label || found?.name || activeName || null
-                      })()}
-                      effortLabel={selectedEffort === "max" ? "Máximo" : selectedEffort === "high" ? "Alto" : selectedEffort === "medium" ? "Medio" : selectedEffort === "low" ? "Bajo" : null}
                       onSelectProjectChat={(projectChatId) => { void selectChat(projectChatId) }}
                       onOpenRepoPrompt={() => prepareDraft(tComposer("repoPrompt") + input)}
-                      onFocusModelPicker={() => {
-                        const trigger = document.querySelector<HTMLButtonElement>(".chat-model-trigger")
-                        trigger?.click()
-                      }}
                     />
-                  )}
-                </div>
-                {!composerExpanded && !hasActiveTools && !uploadedFiles.length && !readerOpen && (
-                  <WorkspaceActions coding={codingView} onStudio={setStudio} onSearch={() => openComputerPanel({ reader: true })}
-                    onFiles={files => { void handleAndUploadFiles(files) }}
-                    onFormat={skill => {
-                      composerSkills.select(skill)
-                      prepareDraft(tComposer("newDocument", { format: skill.title }) + input)
-                    }}
-                    onPrompt={text => prepareDraft(text + input)}
-                    onPlan={text => {
-                      setIsWorkModeActive(true)
-                      prepareDraft(text + input)
-                    }} />
-                )}
+                  ) : null}
+                  onFiles={files => { void handleAndUploadFiles(files) }}
+                  onFormat={skill => {
+                    composerSkills.select(skill)
+                    prepareDraft(tComposer("newDocument", { format: skill.title }) + input)
+                  }}
+                  onPrompt={text => prepareDraft(text + input)}
+                  onPlan={text => {
+                    setIsWorkModeActive(true)
+                    prepareDraft(text + input)
+                  }} />
               </div>
             </div>
           ) : (
@@ -15444,10 +15379,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                     if (currentChatId !== currentChatIdRef.current || queueOwnerRef.current !== queueOwnerId) return
                     setStudio({ scope: workspaceScope, prepared })
                   }}
-                  onInteractive={url => {
-                    returningReader.pause()
-                    openComputerPanel({ browser: true, url, fromReader: true })
-                  }} />
+                  onInteractive={url => showBrowser("interactive", url)}
+                  onProject={codeWorkspace ? () => showBrowser("project") : undefined} />
               )}
               {computerPanelOpen && (!computerSource || visitingSource) && !readerMode && (!computerProjectPreview || codeWorkspace) && (
                 <ChatAgentComputerPanel
@@ -15460,7 +15393,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                   initialDock={computerBrowserMode ? "browser" : "desktop"}
                   citationSession={visitingSource ? citationSession : undefined}
                   readerSession={readerVisit ? readerSession : undefined}
-                  onReturnToReader={readerVisit ? () => openComputerPanel({ reader: true }) : undefined}
+                  readerVisit={readerVisit}
+                  onSelectView={showBrowser}
+                  hasProject={Boolean(codeWorkspace)}
                   navigateUrl={computerSource ? sourcesPanelData?.visit?.url || "" : computerNavigateUrl}
                   agentNavigating={computerAgentNavigating}
                   browserReview={browserReview}
@@ -15623,11 +15558,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
             // A picture clicked in the conversation opens as a plain
             // lightbox; its Editar button brings the edit toolbar.
             viewOnly={!imageWorkspaceLaunchOptions?.editing}
+            onDraw={drawEdit}
             onStartEditing={() => { setIsVideoGenerationActive(false); setChatType(withoutVideo); setImageWorkspaceLaunchOptions(previous => ({ ...previous, editing: true })); }}
-            onClose={() => {
-              setImageWorkspaceTarget(null);
-              setImageWorkspaceLaunchOptions(null);
-            }}
+            onClose={closeImageWorkspace}
             onChanged={async () => { if (currentChatIdRef.current === imageWorkspaceTarget.chatId) await selectChat(imageWorkspaceTarget.chatId || ''); }}
             onViewChat={focusImageMessage}
           />

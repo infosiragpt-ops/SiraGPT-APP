@@ -2961,6 +2961,17 @@ Reporte de Luis: «quiero que sea rectángulo par aportada de Facebook» tras un
 - **Chat sin herramienta** (`lib/chat/image-followup.ts`): un pedido claro de edición justo después de una respuesta con imagen va a esa imagen; lo demás sigue en el chat.
 - Tests: `backend/tests/image-turn-intent.test.js`, `image-generation-workflow.test.js` (la frase literal por las tres vías), `tests/lib/image-followup.test.ts`, `tests/components/image-{viewer,workspace}.test.tsx`.
 
+### Una edición del visor se ve en el chat al instante (added 2026-12-24)
+Reporte de Luis: envió «las zapatillas de color morado» desde el visor y nada mostró su pedido ni la imagen en camino.
+- El visor no genera: `ImageWorkspace` entrega un `PictureEdit` a `onDraw`, y el chat (`drawEdit`) cierra el visor y
+  muestra al instante el pedido y la tarjeta «Editando» sobre la imagen de origen, con Detener y reintento. Solo
+  comentar, anotar sin texto y cambiar píxeles exactos se guardan dentro del visor.
+- `words` es lo que la persona pidió («Quita el fondo», «Aplica mi comentario: «…».»); el prompt lleva además la zona
+  marcada. Viaja como `userText`, y es lo que queda guardado en el chat.
+- Desde la Biblioteca se abre el chat de la imagen y la edición empieza cuando ya se ven sus mensajes
+  (`lib/chat/pending-picture-edit.ts`); antes quedaría en medio de la conversación.
+- Test de navegador en el gate, con todas las herramientas: `e2e/chat-picture-editor.spec.ts`.
+
 ## Imágenes solo por texto (added 2026-12-24)
 
 Pedido de Luis tras «de la imagen qie te di cual es la respuesta correcta?» y «crea un excelente que pueda medir mis
@@ -3013,11 +3024,30 @@ primera orden del mensaje:
   responden en el chat aunque salgan del documento. Un verbo contado («qué cambió», «quién crea») no es una orden.
 - Tests: `backend/tests/agent-runner-file-work.test.js`.
 
+### Un pedido sobre una imagen se cumple entero (added 2026-12-24)
+
+Captura de Luis: «quiero que estas zapatillas estén en 3d» devolvió casi la misma foto. El modelo de imagen recibía esas
+palabras solas.
+- **Quién redacta el cambio** (`media/picture-instruction.js`): el modelo del chat mira la imagen, el pedido, la zona
+  marcada, el formato nuevo y los pedidos anteriores, y escribe qué se tiene que ver. Una petición al modelo elegido (15 s,
+  sin razonar); si solo lee texto, mira otro que vea (`pictureReader` en `routes/ai.js`). El navegador manda ese modelo en
+  `chatProvider`/`chatModel`; el que dibuja sigue sin elegirse. Las palabras de la persona van siempre al final.
+- **Comprobación**: ese modelo compara el original con el resultado. Si el cambio no está, se dibuja una vez más desde el
+  original diciendo qué falta, solo si queda tiempo; si el segundo intento falla, se entrega el primero. No se comprueba
+  una zona marcada, varias imágenes a la vez ni un fondo transparente.
+- **Sin respuesta** deciden las reglas: `wholeLook` (`agents/image-directive.js`) describe un estilo pedido para toda la
+  imagen (3D, anime, acuarela, realista…), nunca una parte, lo que la imagen ya es ni lo que no se quiere.
+- **Formato y algo más** («hazla vertical y en 3d»): solo el formato solo (`detectFrameOnly`) protege cada píxel; con otro
+  cambio se dibuja de nuevo en el lienzo pedido. «Quita el fondo y ponlas en una playa» es otro fondo, no uno
+  transparente (`media/image-cutout.js`).
+- Tests: `backend/tests/picture-instruction.test.js`, casos en `image-generation-workflow`, `image-reframe`,
+  `image-cutout`, `image-directive`.
+
 ## Escribir sin demora en un chat largo (added 2026-12-24)
 
 Cada tecla volvía a calcular el estilo de toda la conversación: 9,3 s en el motor de Safari y 0,7 s en Chrome lento con
 159 fórmulas; ahora 29 y 94 ms. Las causas, para no repetirlas al tocar `/agentes`:
-- `body:has(…)` o `:has()` en un contenedor de la conversación: `WorkspaceBodyMark` marca el `<body>` en su lugar.
+- `body:has(…)` o `:has()` en un contenedor de la conversación: la barra lateral lleva sus propias clases.
 - `:not(:where(.not-prose *))` busca hacia arriba desde cada elemento de una respuesta. La app no usa `not-prose`;
   `tailwind.config.js` genera la tipografía sin esa búsqueda.
 - Una variable heredada que cambia al escribir. `--chat-composer-height` se escribe en su único lector y se declara con
@@ -3078,6 +3108,30 @@ escribe una persona o un modelo corre en el sandbox aislado o no corre:
 - **Gráficas con Python** (`viz-generator.js`): la figura se lee del archivo que guardó el script. Si falla, el mismo
   modelo lo corrige una vez con el error; si vuelve a fallar, el turno lo dice (`E_RENDER`), nunca una tarjeta vacía.
 - Tests: `backend/tests/{server-runs-no-foreign-code,viz-figure}.test.js`.
+
+## Pantalla de /agentes minimalista y uniforme (added 2026-12-24)
+
+Pedidos de Luis: «Chat agéntico | Coding» arriba a la izquierda, en la fila de «Contraer barra lateral»; nada en el centro
+de la página; sin memoria en la interfaz; un solo navegador; «deja todo uniforme» entre los dos modos, con el aspecto de
+la portada de Coding como referencia. Sustituye al lockup «SiraGPT» del sidebar (2026-10-01), a la memoria del «+»
+(2026-09-30), al botón de la computadora y al menú propio de Coding.
+- **Modo** (`components/chat/workspace-modes.tsx`, `lib/chat/workspace-mode-sync.ts`): dos íconos a la derecha de
+  «Contraer». La cabecera del chat los muestra a la izquierda solo con el sidebar cerrado: un único par en la página. En
+  otra página ninguno está marcado y un clic pide el modo y vuelve a la conversación abierta o a un chat nuevo. «Nuevo
+  agente» conserva el modo abierto.
+- **Un menú** para los dos modos (`app-sidebar.tsx`): filas de 32 px a 13 px, encabezados de 11,5 px, chats sin ícono ni
+  hora (la fecha va en el `title`), estado al final de la fila, herramientas de sección al pasar el mouse (siempre visibles
+  al tocar). Los proyectos de Coding salen en «Carpetas».
+- **Una portada**: mismo título, cuadro y fila de botones, en la misma posición. En Coding el primer botón es el proyecto
+  (`components/chat/coding-project-picker.tsx`). La fila reserva su alto en paneles angostos para que nada se mueva al
+  cambiar de modo; lo mide `e2e/chat-composer-stable-size.spec.ts`.
+- **Un navegador** (`components/chat/browser-views.tsx`): el globo (`chat-browser-button`) lo abre y lo cierra. Un solo
+  selector con las vistas del proyecto, de lectura e interactiva (`BrowserView = "project" | "reader" | "interactive"`).
+  El escritorio, los archivos y la terminal de la nube siguen en su menú ⋮.
+- **Memoria**: fuera del chat (cerebro de la cabecera, «+ → Memoria», «Recordar»). Sigue en Ajustes → Memoria, en las
+  aprobaciones y en el panel de fuentes; para guardar algo se escribe en el chat.
+- `components/chat/workspace.css` es monocromo y mucho más corto. Nada de `:has()` sobre un contenedor de la
+  conversación (ver «Escribir sin demora en un chat largo»).
 
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP
