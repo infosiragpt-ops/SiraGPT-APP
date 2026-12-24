@@ -38,7 +38,7 @@ test("overlaps local chat code with verification without showing private data", 
       // These two controls occur together only in chat-interface-enhanced.
       // Identify the actual served JS even when build hashes, the bundler or
       // next/dynamic's manifest entries differ between the two builds.
-      script.chat = body.includes("workspace-open-reader") && body.includes("chat-scroll-to-bottom")
+      script.chat = body.includes("chat-browser-button") && body.includes("chat-scroll-to-bottom")
       script.bytes = body.length
     } catch {
       script.bytes = 0

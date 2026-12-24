@@ -7,14 +7,11 @@ import { describe, it } from "node:test"
 const chat = readFileSync(path.join(process.cwd(), "components/chat-interface-enhanced.tsx"), "utf8")
 
 describe("composer tools menu", () => {
-  it("names the upload action Subir documento and keeps Música before Memoria", () => {
+  it("names the upload action Subir documento and has no memory entry: it lives in Ajustes", () => {
     assert.match(chat, /Subir documento/)
     assert.doesNotMatch(chat, /Subir archivos/)
-    const music = chat.indexOf("isMusicGenerationActive ? 'Música activa' : 'Música'")
-    const memory = chat.indexOf(">Memoria</div>", music)
-    assert.ok(music > 0, "music label missing")
-    assert.ok(memory > music, "Memoria must follow Música")
-    assert.match(chat, /openSettingsSection\("capabilities"\)/)
+    assert.match(chat, /isMusicGenerationActive \? 'Música activa' : 'Música'/)
+    assert.doesNotMatch(chat, />Memoria<\/div>|openSettingsSection\("capabilities"\)/)
   })
 
   it("keeps code out of the tools menu and opens the bound workspace from the right header", () => {

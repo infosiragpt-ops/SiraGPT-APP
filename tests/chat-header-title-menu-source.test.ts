@@ -16,19 +16,6 @@ describe("/agentes header · chat title menu (claude.ai style)", () => {
     assert.match(menu, /NEW_CHAT_TITLE = "Nuevo chat"/)
   })
 
-  it("puts a claude.ai-style laptop before the title that opens this chat's computer", () => {
-    const badge = source("components/chat/chat-computer-badge.tsx")
-    assert.match(chatInterface, /import \{ ChatComputerBadge \} from "@\/components\/chat\/chat-computer-badge"/)
-    // Foreground work only: a transcription running in the background is not the computer working.
-    assert.match(chatInterface, /<ChatComputerBadge working=\{isForegroundWorkRunning\}[^>]*onOpen=\{toggleComputerPanel\} \/>\s*<ChatTitleMenu/)
-    assert.match(chatInterface, /const toggleComputerPanel = React\.useCallback\(\(\) => \{[\s\S]{0,160}openComputerPanel\(\)/)
-    assert.match(badge, /<Laptop /)
-    assert.match(badge, /data-testid="chat-computer-badge"/)
-    assert.match(badge, /aria-pressed=\{active\}/)
-    assert.match(badge, /animate-ping[^"]*motion-reduce:animate-none/)
-    assert.match(badge, /Computadora de este chat/)
-  })
-
   it("offers the claude.ai menu in order: Programar · Convertir en habilidad · Copiar ID · Fijar · Cambiar nombre · Añadir al proyecto · Archivar · Eliminar", () => {
     const order = ["Programar", "Convertir en habilidad", "Copiar ID de sesión", '{isPinned ? "Desfijar" : "Fijar"}', "Cambiar nombre", "Añadir al proyecto", "Archivar", "Eliminar"]
     let cursor = menu.indexOf("<DropdownMenuContent")
@@ -119,7 +106,7 @@ describe("/agentes header · chat title menu (claude.ai style)", () => {
 
   it("keeps the header actions compact with a «Compartir» pill", () => {
     assert.match(chatInterface, /title="Compartir conversación completa"[\s\S]{0,400}<span>Compartir<\/span>/)
-    assert.match(chatInterface, /data-testid="chat-computer-button"[\s\S]{0,200}h-9 w-9/)
+    assert.match(chatInterface, /data-testid="chat-browser-button"[\s\S]{0,200}h-9 w-9/)
     assert.match(chatInterface, /tChat\("disclaimer"\)/)
     const es = JSON.parse(source("messages/es.json"))
     assert.equal(es.chat.disclaimer, "SiraGPT puede cometer errores. Comprueba la información importante.")

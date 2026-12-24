@@ -3593,10 +3593,6 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                         },
                                     } : undefined}
                                     onBranch={onBranch ? () => onBranch(message.id) : undefined}
-                                    remember={message.role === 'ASSISTANT' && user?.id ? {
-                                        owner: user.id,
-                                        label: tMessageActions("remember"),
-                                    } : undefined}
                                 />
                                 {message.role === 'ASSISTANT' && !isStreaming ? (() => {
                                     const { sources, activity } = extractWebSources(message)

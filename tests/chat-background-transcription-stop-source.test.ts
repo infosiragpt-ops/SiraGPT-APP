@@ -27,8 +27,6 @@ describe("Stop during a background transcription (source contract)", () => {
     const foreground = between(visible, "const isForegroundWorkRunning = !isIdlePlaceholderComposer && (", ");")
     assert.doesNotMatch(foreground, /hasPendingMediaDelivery/)
     assert.match(visible, /backgroundDeliveryStopRef\.current = hasPendingMediaDelivery && !isForegroundWorkRunning;/)
-    // The computer badge still means foreground work only.
-    assert.match(source, /<ChatComputerBadge working=\{isForegroundWorkRunning\}/)
   })
 
   it("Stop cancels the background transcription when nothing else runs", () => {

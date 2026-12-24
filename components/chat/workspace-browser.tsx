@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore, type MouseEvent, type Ref } from "react"
 import { useLocale, useTranslations } from "next-intl"
+import { BrowserViews } from "./browser-views"
 import { ReaderBody } from "./reader-body"
 import { ReaderChanges } from "./reader-changes"
 import { ReaderLocalSearch } from "./reader-local-search"
@@ -55,6 +56,7 @@ type Props = {
   onAsk?: AskAboutReading
   onUse: (links: readonly string[]) => string | undefined
   onInteractive: (url: string) => void
+  onProject?: () => void
   onEdit?: (draft: ReadingDraft) => void
 }
 
@@ -173,7 +175,7 @@ function SourceActions({ source, owner, saves, onAdd, onToggle, selected, select
 
 // This component is keyed by user and conversation. Only an explicit
 // local copy can survive leaving the current chat or reloading the page.
-export default function WorkspaceBrowser({ owner, chatId = null, onClose, onUse, onInteractive, onEdit, reviewed, pauseRef, findRef, onReviewedOpen, onAsk }: Props) {
+export default function WorkspaceBrowser({ owner, chatId = null, onClose, onUse, onInteractive, onProject, onEdit, reviewed, pauseRef, findRef, onReviewedOpen, onAsk }: Props) {
   const t = useTranslations("reader")
   const locale = useLocale()
   const [started] = useState(captureAuthSession)
@@ -508,12 +510,15 @@ export default function WorkspaceBrowser({ owner, chatId = null, onClose, onUse,
       }}>
       <header>
         <h2><Globe />{t("title")}</h2>
-        <div className="workspace-switch">
-          <button type="button" aria-pressed onClick={() => {
-            if (savedOpen) toggleSaved()
-            input.current?.focus()
-          }}>{t("reader")}</button>
-          <button type="button" title={scopedQuery ? t("filteredInteractive") : undefined} aria-describedby={scopeNotice} onClick={() => {
+        <BrowserViews view="reader" project={Boolean(onProject)}
+          notice={{ title: scopedQuery ? t("filteredInteractive") : undefined, id: scopeNotice }}
+          onSelect={view => {
+            if (view === "project") { onProject?.(); return }
+            if (view === "reader") {
+              if (savedOpen) toggleSaved()
+              input.current?.focus()
+              return
+            }
             const request = parseReaderAddress(savedOpen ? "" : address)
             if (!savedOpen && address.trim() && !request) {
               open(null)
@@ -525,8 +530,7 @@ export default function WorkspaceBrowser({ owner, chatId = null, onClose, onUse,
             // URL from free text here would truncate paths such as O'Brien.
             if (request?.kind === "page") onInteractive(request.value)
             else onInteractive(request && !scopedQuery ? browserUrlFromPrompt(request.value) : "")
-          }}>{t("interactive")}</button>
-        </div>
+          }} />
         <button type="button" className="workspace-icon" aria-label={t("newTab")} data-testid="reader-new-tab"
           title={t(tabLimit ? "tabLimit" : "newTab")} disabled={tabLimit} onClick={() => newTab()}><Plus /></button>
         {owner && <button type="button" className="workspace-icon" aria-label={t("savedLinks")}

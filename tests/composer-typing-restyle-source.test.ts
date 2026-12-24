@@ -36,17 +36,9 @@ async function proseRules(plugins: unknown[]): Promise<string[]> {
  * is measured in e2e/chat-composer-stable-size.spec.ts.
  */
 describe("typing in the composer does not restyle the conversation", () => {
-  it("marks <body> for the sidebar rules instead of searching the page with :has()", () => {
+  it("has no rule that searches the whole page with :has()", () => {
     assert.doesNotMatch(workspace.replace(/\/\*[\s\S]*?\*\//g, ""), /(?:body|html|:root)[^{},]*:has\(/)
     assert.doesNotMatch(read("components/ui/sidebar.tsx"), /className=\{cn\("group\/sidebar-wrapper[^"]*has-\[/)
-
-    // The chat sets the mark exactly while workspace.css has rules that read it.
-    const rulesReadMark = /^(?:\.dark )?body\[data-sira-workspace\] /m.test(workspace)
-    assert.equal(chat.includes("<WorkspaceBodyMark mode="), rulesReadMark, "remove WorkspaceBodyMark when no rule reads it")
-    if (!rulesReadMark) return
-    const mark = chat.slice(chat.indexOf("function WorkspaceBodyMark("), chat.indexOf("export default function ChatInterface()"))
-    assert.match(mark, /React\.useLayoutEffect\(\(\) => \{\s*document\.body\.dataset\.siraWorkspace = mode\s*\}, \[mode\]\)/)
-    assert.match(mark, /mountedWorkspaces -= 1\s*if \(mountedWorkspaces === 0\) delete document\.body\.dataset\.siraWorkspace/)
   })
 
   it("compiles the same answer styles as the typography plugin, without the not-prose search", async () => {
@@ -68,7 +60,7 @@ describe("typing in the composer does not restyle the conversation", () => {
   })
 
   it("keeps the scroll area around the messages out of the composer's renders", () => {
-    const transcript = chat.slice(chat.indexOf("const ChatTranscript = React.memo("), chat.indexOf("let mountedWorkspaces = 0"))
+    const transcript = chat.slice(chat.indexOf("const ChatTranscript = React.memo("), chat.indexOf("export default function ChatInterface()"))
     assert.match(transcript, /<ScrollArea className="chat-message-scroll [^"]*" ref=\{scrollAreaRef\} viewportRef=\{viewportRef\}>/)
     assert.match(transcript, /<ChatMessageList \{\.\.\.list\} \/>/)
     assert.equal(chat.match(/<ScrollArea className="chat-message-scroll /g)?.length, 1)

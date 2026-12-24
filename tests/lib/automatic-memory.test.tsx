@@ -5,7 +5,6 @@ import { apiClient } from "@/lib/api"
 import { authenticatedFetch, invalidateAuthSession } from "@/lib/authenticated-fetch"
 import { SettingsProvider, useSettings } from "@/lib/settings-context"
 import { MemorySettingsCard } from "@/components/settings/MemorySettingsCard"
-import { _resetMemoryStatusForTests } from "@/lib/chat/use-memory-status"
 
 const auth = vi.hoisted(() => ({ owner: "Prueba Ñ" }))
 vi.mock("@/lib/auth-context-integrated", () => ({
@@ -78,7 +77,6 @@ afterEach(() => {
   cleanup()
   vi.useRealTimers()
   invalidateAuthSession()
-  _resetMemoryStatusForTests()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })

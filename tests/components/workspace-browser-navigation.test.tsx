@@ -16,7 +16,7 @@ import * as readerStore from "@/lib/chat/reader-store"
 import { newReaderSession, resumeReading } from "@/lib/chat/reader-tabs"
 import es from "@/messages/es.json"
 
-vi.mock("@/lib/api", () => ({ apiClient: { readWeb: vi.fn(), getMemoryLinks: vi.fn(), addMemoryEntry: vi.fn(), getMemoryStatus: vi.fn() } }))
+vi.mock("@/lib/api", () => ({ apiClient: { readWeb: vi.fn(), getMemoryLinks: vi.fn(), addMemoryEntry: vi.fn() } }))
 
 const read = vi.mocked(apiClient.readWeb)
 const site = "atlas.example.org"
@@ -1444,7 +1444,6 @@ async function pauseSavingLink() {
   const receipt = { entry: { text: article.url, category: "work" } }
   const pending = Promise.withResolvers<typeof receipt>()
   const save = vi.mocked(apiClient.addMemoryEntry).mockReset().mockReturnValueOnce(pending.promise)
-  const status = vi.mocked(apiClient.getMemoryStatus).mockReset().mockResolvedValue({ stats: { total: 1 } })
   const consent = vi.spyOn(window, "confirm").mockReturnValue(true)
   try { fireEvent.click(button(es.reader.remember)) } finally { consent.mockRestore() }
   expect(save).toHaveBeenCalledExactlyOnceWith(article.url, "work", "demo")
@@ -1452,11 +1451,11 @@ async function pauseSavingLink() {
   fireEvent.click(button(es.reader.interactive))
   expect(panel.navigate).toHaveBeenCalledExactlyOnceWith(article.url)
   expect(screen.queryByTestId("workspace-reader")).toBeNull()
-  return { panel, save, status, receipt, pending }
+  return { panel, save, receipt, pending }
 }
 
 it.each(["before", "after"])("keeps a single save when its receipt arrives %s returning from Interactive", async when => {
-  const { panel, save, status, receipt, pending } = await pauseSavingLink()
+  const { panel, save, receipt, pending } = await pauseSavingLink()
   const consent = vi.spyOn(window, "confirm").mockReturnValue(true)
   try {
     if (when === "before") await act(async () => { pending.resolve(receipt) })
@@ -1466,7 +1465,6 @@ it.each(["before", "after"])("keeps a single save when its receipt arrives %s re
       const saving = button(es.reader.remember)
       expect(saving).toHaveAttribute("aria-disabled", "true")
       fireEvent.click(saving)
-      expect(status).not.toHaveBeenCalled()
       await act(async () => { pending.resolve(receipt) })
     }
     const saved = button(es.reader.saved)
@@ -1474,19 +1472,17 @@ it.each(["before", "after"])("keeps a single save when its receipt arrives %s re
     fireEvent.click(saved)
     expect(consent).not.toHaveBeenCalled()
     expect(save).toHaveBeenCalledOnce()
-    expect(status).toHaveBeenCalledExactlyOnceWith("demo")
     expect(read).toHaveBeenCalledOnce()
     expect(panel.insert).not.toHaveBeenCalled()
   } finally { consent.mockRestore() }
 })
 
 it("reports a failed save on return and retries only after a new confirmation", async () => {
-  const { panel, save, status, receipt, pending } = await pauseSavingLink()
+  const { panel, save, receipt, pending } = await pauseSavingLink()
   await act(async () => { pending.reject(new Error("offline")) })
   panel.reopen()
   expect(screen.getByRole("alert")).toHaveTextContent(es.reader.saveFailed)
   expect(save).toHaveBeenCalledOnce()
-  expect(status).not.toHaveBeenCalled()
   save.mockResolvedValueOnce(receipt)
   const consent = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true)
   try {
@@ -1496,7 +1492,6 @@ it("reports a failed save on return and retries only after a new confirmation", 
     await screen.findByRole("button", { name: es.reader.saved })
     expect(save.mock.calls).toEqual(Array(2).fill([article.url, "work", "demo"]))
     expect(consent).toHaveBeenCalledTimes(2)
-    expect(status).toHaveBeenCalledOnce()
     expect(read).toHaveBeenCalledOnce()
   } finally { consent.mockRestore() }
 })
@@ -1523,7 +1518,7 @@ it("supersedes the GET started on return only after a successful save from befor
 })
 
 it.each(["owner", "chat", "session", "close"])("drops a late save after %s change on the same page", async kind => {
-  const { panel, save, pending, receipt, status } = await pauseSavingLink()
+  const { panel, save, pending, receipt } = await pauseSavingLink()
   if (kind === "session") act(() => invalidateAuthSession())
   else if (kind === "close") {
     panel.reopen()
@@ -1541,7 +1536,6 @@ it.each(["owner", "chat", "session", "close"])("drops a late save after %s chang
   expect(button(es.reader.remember)).toHaveAttribute("aria-disabled", "false")
   expect(screen.queryByRole("button", { name: es.reader.saved })).toBeNull()
   expect(save).toHaveBeenCalledOnce()
-  if (kind === "session") expect(status).not.toHaveBeenCalled()
   expect(read).toHaveBeenCalledTimes(2)
 })
 
@@ -1555,7 +1549,6 @@ it("keeps one save across navigation, verifies the effective URL and retries onl
   const pending = Promise.withResolvers<{ entry: { text: string; category: string } }>()
   const save = vi.mocked(apiClient.addMemoryEntry).mockReset().mockReturnValueOnce(pending.promise)
     .mockResolvedValueOnce({ entry: { text: final.url, category: "work" } })
-  const status = vi.mocked(apiClient.getMemoryStatus).mockReset().mockResolvedValue({ stats: { total: 1 } })
   const consent = vi.spyOn(window, "confirm").mockReturnValue(true)
   try {
     fireEvent.click(button(es.reader.remember))
@@ -1570,12 +1563,10 @@ it("keeps one save across navigation, verifies the effective URL and retries onl
     expect(save).toHaveBeenCalledExactlyOnceWith(final.url, "work", "owner")
     await act(async () => { pending.resolve({ entry: { text: hit.url, category: "work" } }) })
     expect(screen.getByRole("alert")).toHaveTextContent(es.reader.saveFailed)
-    expect(status).not.toHaveBeenCalled()
     expect(save).toHaveBeenCalledOnce()
     fireEvent.click(button(es.reader.remember))
     expect(await screen.findByRole("button", { name: es.reader.saved })).toHaveAttribute("aria-disabled", "true")
     expect(save.mock.calls).toEqual(Array(2).fill([final.url, "work", "owner"]))
-    expect(status).toHaveBeenCalledExactlyOnceWith("owner")
   } finally { consent.mockRestore() }
 })
 
@@ -1587,7 +1578,6 @@ it("supersedes a stale saved-links request after a confirmed write without disca
     .mockResolvedValueOnce({ links: [hit.url], account: "owner", truncated: false })
   const pending = Promise.withResolvers<{ entry: { text: string; category: string } }>()
   const save = vi.mocked(apiClient.addMemoryEntry).mockReset().mockReturnValueOnce(pending.promise)
-  vi.mocked(apiClient.getMemoryStatus).mockResolvedValue({ stats: { total: 1 } })
   const consent = vi.spyOn(window, "confirm").mockReturnValue(true)
   try { fireEvent.click(button(es.reader.remember)) } finally { consent.mockRestore() }
   fireEvent.click(screen.getByTestId("reader-new-tab"))
@@ -1610,7 +1600,6 @@ it("leaves a new account and chat untouched when searches, pages, links and an o
   await pinHit()
   const pending = Promise.withResolvers<{ entry: { text: string; category: string } }>()
   const save = vi.mocked(apiClient.addMemoryEntry).mockReset().mockReturnValueOnce(pending.promise)
-  const status = vi.mocked(apiClient.getMemoryStatus).mockReset()
   const consent = vi.spyOn(window, "confirm").mockReturnValue(true)
   try { fireEvent.click(button(es.reader.remember)) } finally { consent.mockRestore() }
   const page = Promise.withResolvers<ReaderResponse>()
@@ -1645,7 +1634,6 @@ it("leaves a new account and chat untouched when searches, pages, links and an o
   expect(screen.queryByTestId("reader-selection")).toBeNull()
   expect(read).toHaveBeenCalledTimes(3)
   expect(save).toHaveBeenCalledExactlyOnceWith(hit.url, "work", "owner")
-  expect(status).not.toHaveBeenCalled()
   expect(onUse).not.toHaveBeenCalled()
   expect(onAsk).not.toHaveBeenCalled()
 })
@@ -1682,7 +1670,6 @@ it("allows re-saving a forgotten link only after a full same-account view confir
   mount()
   await pinHit()
   const save = vi.mocked(apiClient.addMemoryEntry).mockReset().mockResolvedValue({ entry: { text: hit.url, category: "work" } })
-  vi.mocked(apiClient.getMemoryStatus).mockResolvedValue({ stats: { total: 1 } })
   const links = vi.mocked(apiClient.getMemoryLinks).mockReset()
   const consent = vi.spyOn(window, "confirm").mockReturnValue(true)
   try {

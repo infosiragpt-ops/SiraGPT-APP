@@ -79,8 +79,9 @@ describe("sidebar keyboard + touch affordances", () => {
     assert.match(sidebar, /\[@media\(hover:hover\)\]:opacity-0 \[@media\(hover:hover\)\]:group-hover\/chat-row:opacity-100 group-has-\[:focus-visible\]\/chat-row:opacity-100 data-\[state=open\]:opacity-100/)
     assert.doesNotMatch(sidebar, /md:opacity-0 transition-opacity md:group-hover:opacity-100/)
     // The desktop sidebar root is a `.group` too: unscoped group-hover would
-    // reveal every row's trigger (and hide every timestamp) at once.
-    assert.match(sidebar, /duration-150 group-hover\/chat-row:opacity-0/)
+    // reveal every row's trigger (and hide every status) at once. On touch the
+    // status and «…» sit side by side, so nothing hides it.
+    assert.match(sidebar, /duration-150 \[@media\(hover:hover\)\]:group-hover\/chat-row:opacity-0/)
   })
 })
 

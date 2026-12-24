@@ -14,7 +14,7 @@ const result = (id: string, seq: number, blockIndex: number) =>
   ({ type: "tool_result" as const, id, seq, blockIndex })
 const done = (seq: number) => ({ type: "agent_done" as const, seq, toolCalls: 2, durationMs: 540 })
 
-function setup(onMemoryChange?: () => void) {
+function setup() {
   const original: Message = { id: "msg", chatId: "chat", content: "Respuesta", role: "ASSISTANT", timestamp: "" }
   let chat: Chat | null = { id: "chat", messages: [{ ...original, id: "other" }, original] } as Chat
   let cancelled = false
@@ -26,7 +26,7 @@ function setup(onMemoryChange?: () => void) {
     expect(chat?.messages[0]?.agentSteps).toBeUndefined()
   })
   const handlers = createAgentTraceHandlers({
-    setChat, onMemoryChange, conversationId: "chat", messageId: "msg", onNavigate, isCancelled: () => cancelled,
+    setChat, conversationId: "chat", messageId: "msg", onNavigate, isCancelled: () => cancelled,
   })
   return { event: handlers.onAgentEvent, finish: handlers.onAgentEnd, cancel: () => { cancelled = true },
     message: () => chat!.messages[1], writes: setChat, onNavigate,
@@ -34,9 +34,8 @@ function setup(onMemoryChange?: () => void) {
 }
 
 describe("per-turn agent events", () => {
-  it("keeps the approval text out of steps and refreshes only once after a successful memory tool", () => {
-    const onChange = vi.fn()
-    const { event, message } = setup(onChange)
+  it("keeps the approval text of a memory tool out of its steps", () => {
+    const { event, message } = setup()
     const args = JSON.stringify({ text: "Dato privado simulado" })
     event({ ...start("a", 1, 1, "memory_write"), args })
     event({ ...ask("a", 2, 1, "memory_write"), args })
@@ -44,14 +43,7 @@ describe("per-turn agent events", () => {
     expect(JSON.stringify(message().agentSteps)).not.toContain("privado")
     event(allow("a", 3, 1))
     event(execute("a", 4, 1))
-    expect(onChange).not.toHaveBeenCalled()
     event(result("a", 5, 1))
-    event(result("a", 6, 1))
-    event(start("b", 7, 2, "memory_forget"))
-    event({ ...result("b", 8, 2), isError: true })
-    event(start("c", 9, 3, "memory_read_topic"))
-    event(result("c", 10, 3))
-    expect(onChange).toHaveBeenCalledTimes(1)
     expect(JSON.stringify(message())).not.toContain("privado")
   })
 

@@ -4413,10 +4413,6 @@ class ApiClient {
     })
   }
 
-  async getMemoryStatus(owner: string): Promise<{ stats: { total: number } }> {
-    if (owner == null) throw new Error("invalid_memory_owner")
-    return this.request('/memory/status', { headers: memoryCondition(undefined, owner), cache: 'no-store', timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true })
-  }
   async getMemory(owner?: string): Promise<{ entries: any[]; markdown: string; stats: { total: number; byCategory: Record<string, number> } }> {
     return this.request('/memory', { headers: memoryCondition(undefined, owner), cache: 'no-store', timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true });
   }

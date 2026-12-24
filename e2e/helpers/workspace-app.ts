@@ -5,6 +5,27 @@ export const source = { url: "https://docs.example.org/atlas", title: "Atlas sol
 type Entry = { id: string; text: string; category: string }
 type WorkspaceCall = { path: string; method: string; body: Record<string, unknown> }
 
+/** The browser has one button. Reading and the live page are two of its views. */
+export function browserView(page: Page, name: "Proyecto" | "Lectura" | "Interactivo") {
+  return page.getByRole("group", { name: "Vistas del navegador" }).getByRole("button", { name, exact: true })
+}
+
+/** Reading, from the home action or from the browser of the conversation. */
+export async function openReader(page: Page) {
+  const action = page.getByTestId("workspace-search")
+  if (await action.isVisible()) return action.click()
+  await page.getByTestId("chat-browser-button").click()
+  await browserView(page, "Lectura").click()
+}
+
+/** Memory is kept in Ajustes → Capacidades. */
+export async function openMemory(page: Page) {
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("sira:open-settings", { detail: { section: "capabilities" } })))
+  const dialog = page.getByRole("dialog")
+  await expect(dialog).toBeVisible({ timeout: 30_000 })
+  return dialog
+}
+
 export async function fixture(page: Page, plan = "PRO", owner = "workspace-owner",
   visible?: readonly { id: string; title: string }[]) {
   const start = await prepareWorkspace(page, plan, owner, visible)
