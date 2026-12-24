@@ -700,7 +700,11 @@ const editImage = {
       let ragEditMeta = null;
       let canvas = null;
       const { prepareEditCanvas, finishEditCanvas } = require('../media/image-edit-canvas');
-      const background = editDirective.operation === 'remove-background' ? 'transparent' : undefined;
+      const { backgroundIntent, requiresAlpha, cutoutEligible, cutoutBackground } = require('../media/image-cutout');
+      const bgRequest = backgroundIntent(cleanInstruction);
+      const background = (!selection && (editDirective.operation === 'remove-background' || requiresAlpha(bgRequest)))
+        ? 'transparent'
+        : undefined;
 
       // Generation-only model selected in chat continuation (e.g. FLUX 1.1 Pro,
       // Flux Schnell, Imagen 4, Grok 2 Image): preserve the user's chosen model
@@ -788,8 +792,15 @@ const editImage = {
           signal: ctx.callSignal || ctx.signal,
         });
       };
-      const result = await drawWithActiveModel(ctx, { model, editing: true, background }, (imageModel) => (
-        isImplicitHistoryContinuation && drawnHere(source) && !canPixelEdit(imageModel) ? redraw(imageModel) : edit(imageModel)));
+      const cutout = cutoutEligible({
+        intent: bgRequest, target, sourceCount: sources.length, count, selection, operation: reframe ? 'reframe' : 'edit',
+      })
+        ? await cutoutBackground(source.buffer, { signal: ctx.callSignal || ctx.signal })
+        : null;
+      const result = cutout
+        ? { ok: true, images: [{ b64: cutout.toString('base64') }] }
+        : await drawWithActiveModel(ctx, { model, editing: true, background }, (imageModel) => (
+          isImplicitHistoryContinuation && drawnHere(source) && !canPixelEdit(imageModel) ? redraw(imageModel) : edit(imageModel)));
 
       if (!result.ok || !result.images?.length) {
         // NO_PROVIDER (missing credentials for a model that CAN edit) keeps
@@ -812,7 +823,8 @@ const editImage = {
           referenceFileIds: sources.map((image) => image.fileId).filter(Boolean),
           rootFileId: source.metadata?.rootFileId || source.fileId,
           version: (Number(source.metadata?.version) || 1) + 1,
-          model: result.model, provider: result.provider, aspectRatio: lineageRatio, quality: ctx.imageQuality || quality,
+          ...(cutout ? { processing: 'local-cutout', background: 'transparent' } : { model: result.model, provider: result.provider }),
+          aspectRatio: lineageRatio, quality: ctx.imageQuality || quality,
           ...((ragEditMeta?.visualAnchor || source.metadata?.visualAnchor)
             ? { visualAnchor: ragEditMeta?.visualAnchor || source.metadata?.visualAnchor }
             : {}),
@@ -841,7 +853,7 @@ const editImage = {
           },
         });
       }
-      await chargePictures(ctx, result.model, artifacts.length);
+      if (!cutout) await chargePictures(ctx, result.model, artifacts.length);
       const artifact = artifacts[0];
 
       emitEvent(ctx, 'tool_output', {

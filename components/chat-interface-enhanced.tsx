@@ -9376,7 +9376,7 @@ But first, you need to connect your Spotify account securely using the button be
             chunkTemps.forEach(tf => {
               const mergedFile = merged.find((file: any) => file.tempId === tf.tempId);
               if (!mergedFile || !(tf.file instanceof File) || !String(tf.type || "").startsWith("image/")) return;
-              void recognizeImageWithRetry(tf.file).then((ocr) => {
+              void recognizeImageWithRetry(tf.file, { timeoutMs: 4500 }).then((ocr) => {
                 if (!ocr.text || !visit.current()) return;
                 setUploadedFiles((cur: any[]) => {
                   if (!visit.current()) return cur
@@ -11032,23 +11032,6 @@ But first, you need to connect your Spotify account securely using the button be
       return; // Stop further execution
     }
     let filesToSend = composerFiles.length ? [...composerFiles] : mediaFollowupFiles;
-    const imageAttachments = filesToSend.filter((file: any) =>
-      String(file?.type || file?.mimeType || "").startsWith("image/"),
-    );
-    if (imageAttachments.length > 0) {
-      const wantsTranscription = looksLikeTranscriptionRequest(msg);
-      const weakOcr = imageAttachments.some((file: any) =>
-        isWeakOcrText(file?.extractedText, file?.ocr?.confidence),
-      );
-      if (wantsTranscription || weakOcr) {
-        try {
-          filesToSend = await enrichImageFilesWithClientOcr(filesToSend, {
-            prompt: msg,
-            force: wantsTranscription,
-          });
-        } catch { /* client OCR is best-effort before the model answers */ }
-      }
-    }
     const targetVideoDurationSnapshot = queuedSend ? null : targetVideoDurationSeconds;
     const markedImage = filesToSend.find((file: any) => file?.editRegion);
     const imageEditTarget = markedImage ? {
@@ -11889,6 +11872,24 @@ But first, you need to connect your Spotify account securely using the button be
       let deliverySucceeded = true;
       const runContextPipeline = async (pipelineIntent: ChatIntent) => {
         if (tracked) tracked.dispatching = true
+        const imageAttachments = filesToSend.filter((file: any) =>
+          String(file?.type || file?.mimeType || "").startsWith("image/"),
+        );
+        if (imageAttachments.length > 0) {
+          const wantsTranscription = looksLikeTranscriptionRequest(msg);
+          const weakOcr = imageAttachments.some((file: any) =>
+            isWeakOcrText(file?.extractedText, file?.ocr?.confidence),
+          );
+          if (wantsTranscription || weakOcr) {
+            try {
+              filesToSend = await enrichImageFilesWithClientOcr(filesToSend, {
+                prompt: msg,
+                force: wantsTranscription,
+                timeoutMs: 4500,
+              });
+            } catch { /* client OCR is best-effort before the model answers */ }
+          }
+        }
         const pins = choices.pinnedAppIds || []
         const webSearchSettings = turnWebSearch ? { webSearchMode: 'dedicated' as const } : {}
         const skillSettings = pickedSkills.length ? { skills: pickedSkills } : {}
