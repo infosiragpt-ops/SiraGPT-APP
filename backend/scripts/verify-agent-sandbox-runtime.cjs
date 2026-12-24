@@ -5,6 +5,8 @@
 // inferred from the live backend's release or its runtime-verification module.
 const path = require('node:path');
 const CATALOG_MARKER = 'SIRA_RELEASE_CATALOG ';
+// verify_env.py imports ~260 libraries, in batches, on the session's single CPU.
+const ENV_TIMEOUT_MS = 300000;
 
 class ReleaseVerificationError extends Error {
   constructor(code) { super(code); this.code = code; }
@@ -101,7 +103,7 @@ async function verifySandboxRelease(expectedDigest, { createSandbox } = {}) {
     const catalog = parseCatalog(await sandbox.exec(`/usr/bin/python3 -I -s -c ${shellQuote(probe)}`, { timeoutMs: 10000 }), expectedDigest);
     // Hash agreement binds the image's own version/import checker and required
     // proof IDs to TARGET even when the calling backend is the previous release.
-    const env = await sandbox.exec('SIRA_CAPABILITIES=/opt/sira/capabilities.json /usr/bin/python3 -E -s /opt/sira/verify_env.py', { timeoutMs: 60000 });
+    const env = await sandbox.exec('SIRA_CAPABILITIES=/opt/sira/capabilities.json /usr/bin/python3 -E -s /opt/sira/verify_env.py', { timeoutMs: ENV_TIMEOUT_MS });
     if (checkedOutput(env, 8192, 'environment_check_failed')
       !== `SIRA_ENV_OK python=${catalog.python} cli=${catalog.cli} node=${catalog.node}`) fail('environment_check_failed');
     const spss = await sandbox.exec(`/usr/bin/python3 -I -s -c ${shellQuote(spssSource)}`, { timeoutMs: 30000 });
@@ -124,7 +126,8 @@ async function main(args = process.argv.slice(2)) {
     const result = await verifySandboxRelease(args[0]);
     const codeRunner = await verifyIsolatedCodeRunner();
     const documentRuntime = await verifyDocumentRuntime();
-    process.stdout.write(`SIRA_SANDBOX_RELEASE_OK ${JSON.stringify({ ...result, codeRunner, ...(documentRuntime ? { documentRuntime } : {}) })}\n`);
+    const fields = await verifyProfessionalFields();
+    process.stdout.write(`SIRA_SANDBOX_RELEASE_OK ${JSON.stringify({ ...result, codeRunner, ...(documentRuntime ? { documentRuntime } : {}), fields })}\n`);
   } catch (error) {
     // Never replay raw process output, endpoint, keys or session details.
     const code = error instanceof ReleaseVerificationError ? error.code : 'verification_failed';
@@ -245,7 +248,73 @@ async function verifyDocumentRuntime({ loadVerifier, createSandbox } = {}) {
   }
 }
 
+// Real deliverables from the professional fields, produced and reopened in a
+// live session of this release (its own limits, no network). Each field reports
+// "ok" or the error type; reported, never fatal: the imports, versions and
+// precision proofs above already gate the release, and the image build ran the
+// whole suite.
+const fieldsSource = [
+  'import json, os, subprocess, tempfile',
+  'report = {}',
+  'work = tempfile.mkdtemp(dir="/workspace")',
+  'os.chdir(work)',
+  'def run(*cmd): subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=100)',
+  'def latex():',
+  '    from pypdf import PdfReader',
+  '    open("t.tex", "w").write(r"\\documentclass{article}\\usepackage[spanish]{babel}\\begin{document}Resumen de la investigaci\\\'on\\end{document}")',
+  '    run("pdflatex", "-interaction=nonstopmode", "t.tex")',
+  '    assert "Resumen" in PdfReader("t.pdf").pages[0].extract_text()',
+  'def gis():',
+  '    import geopandas as gpd',
+  '    from shapely.geometry import Point',
+  '    gpd.GeoDataFrame({"n": ["Lima"]}, geometry=[Point(-77.03, -12.05)], crs=4326).to_file("m.gpkg")',
+  '    assert gpd.read_file("m.gpkg").loc[0, "n"] == "Lima"',
+  'def statistics():',
+  '    import pandas as pd, pingouin as pg',
+  '    frame = pd.DataFrame({"x": [1, 2, 3, 4, 5, 6], "y": [2, 1, 4, 3, 6, 5]})',
+  '    pg.corr(frame.x, frame.y).to_excel("c.xlsx")',
+  '    assert len(pd.read_excel("c.xlsx")) == 1',
+  'def ml():',
+  '    import lightgbm as lgb, numpy as np',
+  '    x = np.arange(200, dtype=float).reshape(-1, 1)',
+  '    model = lgb.LGBMRegressor(n_estimators=5, n_jobs=1, verbose=-1).fit(x, x[:, 0])',
+  '    model.booster_.save_model("m.txt")',
+  '    assert lgb.Booster(model_file="m.txt").num_trees() == 5',
+  'def nlp():',
+  '    import spacy',
+  '    assert len(spacy.load("es_core_news_sm")("La tesis analiza datos.")) == 5',
+  'def speech():',
+  '    import soundfile',
+  '    run("espeak-ng", "-v", "es", "-w", "v.wav", "hola")',
+  '    assert soundfile.info("v.wav").frames > 0',
+  'for name, check in (("latex", latex), ("gis", gis), ("statistics", statistics), ("ml", ml), ("nlp", nlp), ("speech", speech)):',
+  '    try:',
+  '        check()',
+  '        report[name] = "ok"',
+  '    except BaseException as error:',
+  '        report[name] = type(error).__name__[:40]',
+  'print("SIRA_FIELDS " + json.dumps(report))',
+].join('\n');
+
+async function verifyProfessionalFields({ createSandbox } = {}) {
+  let sandbox;
+  try {
+    const create = createSandbox || require(path.join(process.cwd(), 'src/services/doc-agent/sandbox')).createSandbox;
+    sandbox = await create();
+    const result = await sandbox.exec(`/usr/bin/python3 -E -s -c ${shellQuote(fieldsSource)}`, { timeoutMs: 240000 });
+    const line = String(result?.stdout || '').split('\n').find((entry) => entry.startsWith('SIRA_FIELDS '));
+    if (!line) return result?.timedOut ? 'failed:timeout' : 'failed:no_report';
+    const report = JSON.parse(line.slice('SIRA_FIELDS '.length));
+    return Object.fromEntries(Object.entries(report).slice(0, 12)
+      .map(([name, status]) => [name.replace(/[^a-z]/g, ''), String(status).replace(/[^A-Za-z]/g, '').slice(0, 40)]));
+  } catch {
+    return 'failed:error';
+  } finally {
+    try { await sandbox?.destroy(); } catch { /* the session TTL cleans up */ }
+  }
+}
+
 if (require.main === module || module.id === '[stdin]') main();
 module.exports = {
-  verifySandboxRelease, verifyIsolatedCodeRunner, verifyWorkspaceComputer, verifyDocumentRuntime, buildCatalogProbe, parseCatalog, parseProofs, CATALOG_MARKER,
+  verifySandboxRelease, verifyIsolatedCodeRunner, verifyWorkspaceComputer, verifyDocumentRuntime, verifyProfessionalFields, fieldsSource, buildCatalogProbe, parseCatalog, parseProofs, CATALOG_MARKER,
 };

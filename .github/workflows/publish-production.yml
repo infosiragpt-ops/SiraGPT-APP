@@ -278,6 +278,14 @@ jobs:
             prior_image=$(docker image inspect --format '{{.Id}}' siragpt-doc-sandbox:latest)
             [[ "$prior_image" =~ ^sha256:[0-9a-f]{64}$ ]] \
               || { echo '::error::The previous document sandbox image is unavailable'; exit 1; }
+            # The image is large (LibreOffice, TeX Live, ~260 libraries). Refuse
+            # before building, with nothing changed yet, when Docker's own disk
+            # cannot hold the candidate next to the image it replaces.
+            free_kb=$(docker run --rm --network none --entrypoint df "$prior_image" -Pk / | awk 'NR==2 {print $4}')
+            [[ "$free_kb" =~ ^[0-9]+$ ]] || { echo '::error::Could not read the free disk space of the Docker host'; exit 1; }
+            echo "Docker host free space: $((free_kb / 1048576)) GiB"
+            (( free_kb >= 15 * 1048576 )) \
+              || { echo '::error::The document sandbox image needs at least 15 GiB free on the Docker host'; exit 1; }
             candidate="siragpt-doc-sandbox:candidate-${TARGET:0:12}"
             docker build --quiet -t "$candidate" -f "$REPO/services/sandbox/runner/Dockerfile" "$REPO/services/sandbox/runner" >/dev/null
             docker run --rm --network none --entrypoint python3 "$candidate" -c 'import pandas, pyreadstat, openpyxl; print("SPSS_IMAGE_OK")'
