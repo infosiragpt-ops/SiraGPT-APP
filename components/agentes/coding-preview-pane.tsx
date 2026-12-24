@@ -17,6 +17,7 @@ import * as React from "react"
 import { RefreshCw, Square, X } from "lucide-react"
 
 import { IntegratedBrowserBar } from "@/components/chat/integrated-browser-bar"
+import { BrowserViews, type BrowserView } from "@/components/chat/browser-views"
 import { ThinkingIndicator } from "@/components/ui/thinking-indicator"
 import { projectsCodexApi } from "@/lib/codex/api/projects"
 import { ensureCodexPreviewOrigin } from "@/lib/codex/use-codex-health"
@@ -40,7 +41,7 @@ export function CodingPreviewPane({ projectId, fileVersion = 0, previewRevision 
   projectId: string | null
   fileVersion?: number
   previewRevision?: number
-  browser?: { projectName: string; onClose: () => void }
+  browser?: { projectName: string; onClose: () => void; onSelectView?: (view: BrowserView) => void }
 }) {
   const [phase, setPhase] = React.useState<Phase>("idle")
   const [url, setUrl] = React.useState<string | null>(null)
@@ -182,8 +183,9 @@ export function CodingPreviewPane({ projectId, fileVersion = 0, previewRevision 
   const renderPane = (content: React.ReactNode) => browser ? (
     <section className="flex h-full min-h-0 flex-col overflow-hidden border-l border-border/40 bg-background"
       aria-label="Navegador del proyecto" data-testid="chat-project-browser" data-project-id={projectId || undefined}>
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-black/10 bg-gradient-to-b from-white to-zinc-100 px-3 dark:border-white/10 dark:from-[#2a2a2c] dark:to-[#1b1b1d]">
+      <div className="sira-browser-toolbar flex h-11 shrink-0 items-center gap-1.5 border-b border-border/60 px-2">
         <IntegratedBrowserBar readOnlyLabel={`${browser.projectName || "Proyecto"} · Vista local`} autoNavigate={false} />
+        {browser.onSelectView && <BrowserViews view="project" project onSelect={browser.onSelectView} />}
         <button type="button" aria-label="Recargar aplicación" title="Recargar aplicación"
           disabled={phase !== "ready" || !url} onClick={() => setFrameKey((key) => key + 1)}
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">

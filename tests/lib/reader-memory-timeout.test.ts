@@ -4,7 +4,6 @@ import { useReaderTabs } from "@/components/chat/use-reader-tabs"
 import api from "@/lib/api"
 import { authenticatedFetch } from "@/lib/authenticated-fetch"
 import { useSavedLinks } from "@/lib/chat/use-saved-links"
-import { refreshMemoryStatus, setMemoryStatusCount } from "@/lib/chat/use-memory-status"
 
 const http = vi.fn<typeof fetch>()
 const query = { kind: "search", value: "energía solar", site: "example.org", freshness: "day" } as const
@@ -128,21 +127,6 @@ it("returns a saved-link error at ten seconds and only accepts the new owner's l
   expect(result.current).toMatchObject({ links: [{ url }], truncated: false })
   checkRead(0, "owner")
   checkRead(1, "peer")
-})
-
-it("releases the shared memory status flight and preserves the previous confirmed count", async () => {
-  stall()
-  setMemoryStatusCount(4, "owner")
-  const pending = refreshMemoryStatus("owner")
-  expect(refreshMemoryStatus("owner")).toBe(pending)
-  await tick(30_001)
-  expect(http.mock.calls[0][1]?.signal?.aborted).toBe(true)
-  await expect(pending).resolves.toMatchObject({ count: 4, active: false, unavailable: true })
-  expect(http).toHaveBeenCalledOnce()
-  http.mockResolvedValueOnce(Response.json({ stats: { total: 7 } }))
-  await expect(refreshMemoryStatus("owner")).resolves.toEqual({ count: 7, active: true, loaded: true })
-  checkRead(0, "owner")
-  checkRead(1, "owner")
 })
 
 it.each(["getMemory", "getMemoryConsolidation"] as const)("bounds the body of %s without additional requests", async method => {

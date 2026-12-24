@@ -122,8 +122,10 @@ import { SKILL_NEW_CHAT_EVENT } from "@/lib/chat/skills-events"
 import { CHAT_ACTION_EVENT, NAVIGATE_EVENT, type ChatActionDetail } from "@/lib/chat/chat-actions"
 import { useCloudCodingProjects } from "@/hooks/use-chat-coding-workspace"
 import { SidebarMoreMedia } from "./sidebar/sidebar-more-media"
-import { CodingSidebar, CodingSidebarHeaderToggle } from "./sidebar/coding-sidebar"
+import { CodingSidebar } from "./sidebar/coding-sidebar"
+import { WorkspaceModes } from "./chat/workspace-modes"
 import { requestWorkspaceMode, useSyncedWorkspaceMode } from "@/lib/chat/workspace-mode-sync"
+import type { WorkspaceMode } from "@/lib/chat/use-workspace-mode"
 import { announceMediaModeLaunch, storeMediaModeLaunch } from "@/lib/chat/media-mode-launch"
 import type { MediaMode } from "@/lib/chat/media-mode-chips"
 import { registerAgentCompanySlot } from "@/lib/agent-company-slot"
@@ -277,14 +279,13 @@ const getSidebarChatTitleParts = (value: unknown) => {
 
 /** Neutral nav chrome with fast visual feedback and no decorative color. */
 const NAV_ROW =
-  "group/nav sidebar-nav-row flex h-9 w-full items-center justify-start gap-3 rounded-lg px-2.5 text-left text-[13px] font-normal leading-none text-muted-foreground transition-[background-color,color,transform] duration-150 hover:bg-foreground/[0.045] hover:text-foreground active:scale-[0.992] dark:hover:bg-white/[0.07]"
+  "group/nav sidebar-nav-row flex h-8 w-full items-center justify-start gap-2.5 rounded-lg px-2.5 text-left text-[13px] font-normal leading-none text-muted-foreground transition-[background-color,color,transform] duration-150 hover:bg-foreground/[0.045] hover:text-foreground active:scale-[0.992] dark:hover:bg-white/[0.07]"
 const NAV_ROW_ACTIVE =
   "bg-foreground/[0.055] text-foreground ring-1 ring-border/45 dark:bg-white/[0.08] dark:ring-white/10"
-const NAV_ICON = "sidebar-nav-icon h-5 w-5 shrink-0 stroke-[1.85]"
-// The header's collapse toggle: a real 32px hit target (Notion/Linear size)
-// with a 20px glyph, flush with the rail's right edge.
+const NAV_ICON = "sidebar-nav-icon h-4 w-4 shrink-0 stroke-[1.75]"
+// The header's collapse toggle: a real 32px hit target, first in the row.
 const HEADER_TOGGLE_BTN =
-  "-mr-0.5 h-8 w-8 shrink-0 rounded-lg text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground active:bg-muted focus-visible:ring-1 focus-visible:ring-ring"
+  "h-8 w-8 shrink-0 rounded-lg text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground active:bg-muted focus-visible:ring-1 focus-visible:ring-ring"
 const SIDEBAR_TIP =
   "rounded-lg border-0 bg-zinc-950 px-2.5 py-1.5 text-[12px] font-medium text-white shadow-[0_8px_20px_rgba(0,0,0,0.28)] dark:bg-zinc-100 dark:text-zinc-950"
 const RECENT_TOOLBAR_ICON =
@@ -503,7 +504,9 @@ export function AppSidebar() {
   }, [router])
 
   const [selectedType, setSelectedType] = React.useState("Text Chat")
-  const { state, toggleSidebar, isMobile, setOpenMobile } = useSidebar()
+  const { state: railState, toggleSidebar, isMobile, setOpenMobile } = useSidebar()
+  // The phone sheet is always the full sidebar, even if the desktop rail was closed.
+  const state = isMobile ? "open" : railState
   const [, startNavTransition] = React.useTransition()
   const {
     pendingHref,
@@ -1447,6 +1450,13 @@ export function AppSidebar() {
   const isOnChatPage = isAgentsHomePath(activePathname)
   const syncedWorkspaceMode = useSyncedWorkspaceMode()
   const isCodingSidebarActive = isOnChatPage && syncedWorkspaceMode === "coding"
+  const selectWorkspaceMode = (mode: WorkspaceMode) => {
+    requestWorkspaceMode(mode)
+    if (isOnChatPage) return
+    // Back to the open conversation, or to a new one, in the chosen mode.
+    if (currentChatId) navigate(agentsHomeHref(null, null, currentChatId))
+    else startNewChat()
+  }
   const isOnLibraryPage = activePathname.startsWith('/library')
   const isOnConnectAppsPage = activePathname === '/conexiones' || activePathname.startsWith('/conexiones/')
   const isOnGPTsPage = activePathname.startsWith('/gpts')
@@ -1459,56 +1469,19 @@ export function AppSidebar() {
           state === "open" ? "px-2.5 py-2" : "p-2"
         )}
       >
-        <div
-          className={cn(
-            "flex items-center justify-between gap-2",
-            state === "closed" && "hidden",
-          )}
-        >
-          {isCodingSidebarActive ? (
-            <>
-              <SidebarChromeTooltip label="Contraer barra lateral ⌘B">
-                <SidebarTrigger
-                  aria-label="Contraer barra lateral ⌘B"
-                  className="h-8 w-8 shrink-0 rounded-lg text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground active:bg-muted focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  <SidebarOvalIcon className="h-[18px] w-[18px]" />
-                </SidebarTrigger>
-              </SidebarChromeTooltip>
-              <CodingSidebarHeaderToggle />
-            </>
-          ) : (
-            <>
-              {/* Brand lockup (Sira mark + «SiraGPT») on the left; the only
-                  control on the right is the collapse toggle (Luis, 2026-10-01:
-                  the bell and the new-chat disc left this strip — «Nuevo agente»
-                  lives in the nav row below and ⌘N still works). */}
-              <div
-                className="sidebar-brand flex min-w-0 items-center gap-2 pl-0.5"
-                data-testid="sidebar-brand"
-              >
-                <SiraMark
-                  size={22}
-                  title="SiraGPT"
-                  className="h-[22px] w-[22px] shrink-0 text-[color:var(--brand)]"
-                />
-                <span className="sidebar-brand__wordmark truncate text-[15px] leading-none">
-                  SiraGPT
-                </span>
-              </div>
-              <SidebarChromeTooltip label="Contraer barra lateral ⌘B">
-                <SidebarTrigger
-                  aria-label="Contraer barra lateral ⌘B"
-                  className={HEADER_TOGGLE_BTN}
-                >
-                  <SidebarOvalIcon className="h-5 w-5" />
-                </SidebarTrigger>
-              </SidebarChromeTooltip>
-            </>
-          )}
+        {/* «Contraer» first, the two modes beside it (Luis, 2026-12-24). */}
+        {state === "open" ? (
+        <div className="flex items-center gap-1.5">
+          <SidebarChromeTooltip label="Contraer barra lateral ⌘B">
+            <SidebarTrigger aria-label="Contraer barra lateral ⌘B" className={HEADER_TOGGLE_BTN}>
+              <SidebarOvalIcon className="h-[18px] w-[18px]" />
+            </SidebarTrigger>
+          </SidebarChromeTooltip>
+          <WorkspaceModes mode={isOnChatPage ? syncedWorkspaceMode : null} onSelect={selectWorkspaceMode} />
         </div>
-        {/* Collapsed state keeps a single, predictable affordance. */}
-        <div className={cn("relative", state === "open" && "hidden")}>
+        ) : (
+        /* Collapsed state keeps a single, predictable affordance. */
+        <div className="relative">
           <SidebarChromeTooltip label="Expandir barra lateral ⌘B" side="right">
           <button
             type="button"
@@ -1525,6 +1498,7 @@ export function AppSidebar() {
           </button>
           </SidebarChromeTooltip>
         </div>
+        )}
       </SidebarHeader>
 
       {/* Dedicated Coding Mode sidebar (sessions by workspace + pinned repos).
@@ -1920,7 +1894,7 @@ export function AppSidebar() {
               id="sidebar-recent-chats-toolbar"
               data-sidebar-recent-toolbar="1"
               className={cn(
-                "flex items-center gap-1 px-0.5 pt-2 pb-1",
+                "flex items-center gap-0.5",
                 state === "closed" && "hidden",
               )}
             >
@@ -1930,8 +1904,8 @@ export function AppSidebar() {
                 aria-expanded={!recentChatsCollapsed}
                 aria-controls="sidebar-recent-chats-content"
                 className={cn(
-                  "flex min-w-0 flex-1 items-center gap-1 rounded-full border border-transparent bg-muted/50 px-2.5 py-1 text-left text-[13px] font-medium text-foreground transition-colors",
-                  "hover:bg-muted/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                  "flex h-8 min-w-0 flex-1 items-center gap-1 rounded-lg px-2 text-left text-[13px] font-medium leading-none text-muted-foreground transition-colors",
+                  "hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
                 )}
               >
                 <ChevronDown

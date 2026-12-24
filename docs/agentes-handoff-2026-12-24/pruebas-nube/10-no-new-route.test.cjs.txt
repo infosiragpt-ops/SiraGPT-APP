@@ -1,0 +1,213 @@
+'use strict';
+// The same queue with no new route: the page sends the body of /generate plus
+// `queue: true`, over real HTTP; it is listed by /pending-stream and removed by
+// the existing /run/:runId/cancel.
+// Can queued messages be sent by the server with what exists today? A miniature
+// queue on a chat_runs-like table (the columns of backend/prisma/schema.prisma,
+// no new one) launches the REAL /api/ai/generate handler in process, for the
+// person of the row, with nobody connected. Nothing of the repository changes:
+// the end-of-turn hook is wrapped around the live route from here.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const { IncomingMessage, ServerResponse } = require('node:http');
+const { Duplex } = require('node:stream');
+const REPO = '/home/user/SiraGPT-APP/backend';
+const { generateHttpApp, turn } = require(REPO + '/tests/helpers/generate-http-app');
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const until = async (check, ms = 12000) => {
+  const end = Date.now() + ms;
+  for (;;) { const v = await check(); if (v) return v; if (Date.now() > end) throw new Error('timeout ' + check); await wait(20); }
+};
+const gate = () => { let open; const promise = new Promise((r) => { open = r; }); return { promise, open }; };
+const say = (key, prompt, extra) => turn(key, { prompt, webSearchMode: 'auto', ...extra });
+
+// chat_runs in memory: the four calls that the queue needs.
+function chatRuns() {
+  const rows = new Map();
+  const hit = (row, where) => Object.entries(where).every(([k, v]) => (v && v.in ? v.in.includes(row[k]) : row[k] === v));
+  return {
+    rows,
+    async create({ data }) { if (rows.has(data.id)) throw Object.assign(new Error('unique'), { code: 'P2002' }); rows.set(data.id, { createdAt: new Date(), startedAt: null, completedAt: null, error: null, ...data }); return { ...rows.get(data.id) }; },
+    async findMany({ where }) { await null; return [...rows.values()].filter((r) => hit(r, where)).map((r) => ({ ...r })); },
+    async updateMany({ where, data }) { await null; let count = 0; for (const r of rows.values()) if (hit(r, where)) { Object.assign(r, data); count += 1; } return { count }; },
+  };
+}
+
+function serverQueue({ runs, launch, busy, order }) {
+  const rowId = (userId, chatId, key) => 'cq' + crypto.createHash('sha256').update(JSON.stringify([userId, chatId, key])).digest('hex').slice(0, 40);
+  const pending = async (userId, chatId) => (await runs.findMany({ where: { userId, chatId, status: 'pending' } })).sort((a, b) => a.inputPayload.order - b.inputPayload.order);
+  const queue = {
+    launched: [],
+    async enqueue(userId, body) {
+      const id = rowId(userId, body.chatId, body.idempotencyKey);
+      const rest = await runs.findMany({ where: { userId, chatId: body.chatId } });
+      try {
+        await runs.create({ data: { id, userId, chatId: body.chatId, status: 'pending', model: body.model, provider: body.provider, inputPayload: { kind: 'composer-queue', v: 1, order: rest.length + 1, body } } });
+      } catch (error) { if (error.code !== 'P2002') throw error; }
+      return id;
+    },
+    remove: (userId, id) => runs.updateMany({ where: { id, userId, status: 'pending' }, data: { status: 'cancelled' } }),
+    async edit(userId, id, change) {
+      const [row] = await runs.findMany({ where: { id, userId, status: 'pending' } });
+      if (!row) return { count: 0 };
+      const body = { ...row.inputPayload.body, ...change };
+      return runs.updateMany({ where: { id, userId, status: 'pending' }, data: { model: body.model, inputPayload: { ...row.inputPayload, body } } });
+    },
+    // One turn per chat. (In the repository this runs under the chat row lock
+    // of document-turn.js, so two API processes cannot pass it together.)
+    async advance(userId, chatId) {
+      if ((await runs.findMany({ where: { userId, chatId, status: 'running' } })).length || await busy(userId, chatId)) return null;
+      const [head] = await pending(userId, chatId);
+      if (!head) return null;
+      const { count } = await runs.updateMany({ where: { id: head.id, userId, status: 'pending' }, data: { status: 'running', startedAt: new Date() } });
+      if (count !== 1) return null;
+      queue.launched.push(head.inputPayload.body.prompt);
+      void launch(userId, head.inputPayload.body).then(async (outcome) => {
+        await runs.updateMany({ where: { id: head.id, status: 'running' }, data: outcome.ok ? { status: 'completed', completedAt: new Date() } : { status: 'failed', error: outcome.code || String(outcome.status) } });
+        order.push(`${outcome.ok ? 'done' : 'failed ' + (outcome.code || outcome.status)}: ${head.inputPayload.body.prompt}`);
+        if (outcome.ok) await queue.advance(userId, chatId); // a failure keeps the rest for the person
+      });
+      return head.id;
+    },
+    pending,
+    // After a restart: a row that says «running» has nobody running it. The
+    // history decides; without a reply it waits for the person, never repeated.
+    async recover(userId, chatId, answered) {
+      for (const row of await runs.findMany({ where: { userId, chatId, status: 'running' } })) {
+        const done = await answered(row.inputPayload.body.idempotencyKey);
+        await runs.updateMany({ where: { id: row.id, status: 'running' }, data: done ? { status: 'completed' } : { status: 'failed', error: 'interrupted' } });
+      }
+      const failed = await runs.findMany({ where: { userId, chatId, status: 'failed' } });
+      return failed.length ? null : queue.advance(userId, chatId);
+    },
+  };
+  return queue;
+}
+
+// The real handlers of POST /generate, without the session check: the person is
+// the owner of the row, read from the database.
+function inProcess(h, { user }) {
+  const router = require(REPO + '/src/routes/ai');
+  const { authenticateToken, applyAdminEntitlements } = require(REPO + '/src/middleware/auth');
+  const express = require(REPO + '/node_modules/express');
+  const route = router.stack.find((l) => l.route?.path === '/generate' && l.route.methods.post).route;
+  const handlers = route.stack.map((l) => l.handle).filter((fn) => fn !== authenticateToken);
+  assert.equal(handlers.length, route.stack.length - 1);
+  const run = handlers.pop();
+  const app = express();
+  app.post('/generate', (req, _res, next) => { req.body = req.queued.body; req.user = req.queued.user; next(); }, ...handlers, async (req, res, next) => {
+    setImmediate(() => { if (!res.writableEnded) res.emit('close'); }); // nobody is there: the same signal as a closed page
+    try { await run(req, res, next); } finally { req.queued.ended(); }
+  });
+  return async (userId, body) => {
+    const socket = new Duplex({ read() {}, write(_chunk, _enc, done) { done(); } });
+    const req = Object.assign(new IncomingMessage(socket), { method: 'POST', url: '/generate', headers: { 'content-type': 'application/json' } });
+    const res = new ServerResponse(req);
+    let refused = null;
+    const ended = new Promise((resolve) => {
+      req.queued = { body, user: applyAdminEntitlements(await0(user)), ended: resolve };
+      res.on('finish', resolve);
+    });
+    res.assignSocket(socket);
+    const end = res.end;
+    res.end = function capture(chunk, ...rest) { if (res.statusCode >= 400) { try { refused = JSON.parse(String(chunk)); } catch { refused = {}; } } return end.call(this, chunk, ...rest); };
+    app(req, res);
+    await ended;
+    const saved = h.db.rows.some((m) => m.role === 'ASSISTANT' && JSON.stringify(m.metadata || {}).includes(body.idempotencyKey));
+    return { ok: saved, status: res.statusCode, code: refused?.code || refused?.error || (saved ? null : 'not_saved') };
+  };
+}
+const await0 = (value) => value;
+
+async function bench(t) {
+  const h = await generateHttpApp();
+  t.after(() => h.close());
+  // The fake store does not know `role: { in: [...] }`; PostgreSQL does.
+  const findMany = h.prisma.message.findMany;
+  h.prisma.message.findMany = async (args) => {
+    const roles = args?.where?.role?.in;
+    if (!roles) return findMany(args);
+    const { role, ...where } = args.where;
+    return (await findMany({ ...args, where })).filter((m) => roles.includes(m.role));
+  };
+  const service = require(REPO + '/src/services/ai-service');
+  const inner = service.generateStream;
+  const models = [];
+  service.generateStream = async (args) => { models.push(args.model); return inner(args); };
+  const cache = require(REPO + '/src/services/stream-cache');
+  const user = await h.prisma.user.findUnique({ where: { id: 'owner' } });
+  const order = [];
+  const runs = chatRuns();
+  const queue = serverQueue({ runs, order, launch: inProcess(h, { user }), busy: async (userId, chatId) => (await cache.activeStreamTimes(userId, [chatId])).size > 0 });
+  // The hook: when a turn sent by the page ends, the chat goes on.
+  const route = require(REPO + '/src/routes/ai').stack.find((l) => l.route?.path === '/generate' && l.route.methods.post).route;
+  const last = route.stack.at(-1); const original = last.handle;
+  last.handle = async (req, res, next) => { try { return await original(req, res, next); } finally { void queue.advance(req.user.id, req.body.chatId); } };
+  t.after(() => { last.handle = original; });
+  const history = () => h.db.rows.map((m) => `${m.role === 'USER' ? 'U' : 'A'}:${m.content}`);
+  return { h, queue, runs, models, order, history };
+}
+
+
+// `queue: true` on the real route, after its validators and the session check
+// and before the organization counters: stored, answered 202, nothing runs yet.
+function openDoor(t, h, queue, runs) {
+  const route = require(REPO + '/src/routes/ai').stack.find((l) => l.route?.path === '/generate' && l.route.methods.post).route;
+  const org = route.stack.findIndex((l) => /enforceOrgQuota/i.test(l.handle.name));
+  route.post(async function acceptQueuedTurn(req, res, next) {
+    if (req.body?.queue !== true) return next();
+    const { queue: _flag, ...stored } = req.body;
+    const chat = await h.prisma.chat.findUnique({ where: { id: stored.chatId } });
+    if (chat?.userId !== req.user.id) return res.status(404).json({ error: 'Chat not found' });
+    let id = await queue.enqueue(req.user.id, stored);
+    const { count } = await queue.edit(req.user.id, id, stored); // the same key again: its text or model changed
+    void queue.advance(req.user.id, stored.chatId);
+    return res.status(202).json({ queued: true, id, waiting: count === 1 });
+  });
+  const layer = route.stack.pop();
+  route.stack.splice(org < 0 ? route.stack.length - 1 : org, 0, layer);
+  t.after(() => { route.stack.splice(route.stack.indexOf(layer), 1); });
+  // The four reads and writes that the existing chat routes do on chat_runs.
+  h.prisma.chatRun = {
+    findFirst: async ({ where }) => (await runs.findMany({ where: { ...where, status: where.status || { in: ['pending', 'running', 'completed', 'failed', 'cancelled'] } } }))[0] || null,
+    findMany: (args) => runs.findMany(args),
+    update: async ({ where, data }) => { await runs.updateMany({ where, data }); return [...runs.rows.values()].find((r) => r.id === where.id); },
+  };
+  return org;
+}
+const post = (h, path, body) => h.api(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+test('6. no new route: queued, changed and removed over HTTP, then the page closes', async (t) => {
+  const { h, queue, runs, models, history } = await bench(t);
+  const org = openDoor(t, h, queue, runs);
+  const hold = gate(); let n = 0;
+  h.control.reply = async ({ send }) => { n += 1; if (n === 1) await hold.promise; send('r' + n); return 'r' + n; };
+  const page = new AbortController();
+  void h.generate(say('d0', 'explica qué es la fotosíntesis'), undefined, page.signal).then((r) => r.text()).catch(() => {});
+  await until(() => n === 1);
+  const queued = [];
+  for (const body of [say('d1', 'explica qué es la mitosis'), say('d2', 'explica qué es la meiosis'), say('d3', 'explica qué es el ADN', { model: 'deepseek-v4-pro' })]) {
+    const r = await post(h, '/api/ai/generate', { ...body, queue: true });
+    queued.push(await r.json());
+    if (queued.length === 1) console.log('T6 accepted      :', r.status, JSON.stringify(queued[0]), '· position in the chain', org, '· quota', h.counts.quota, '· generations', n);
+  }
+  const bad = await post(h, '/api/ai/generate', { chatId: 'chat-1', queue: true, model: 'deepseek-v4-flash', provider: 'DeepSeek', prompt: '' });
+  const other = await post(h, '/api/ai/generate', { ...say('d9', 'explica qué es el ARN'), chatId: 'somebody-elses-chat', queue: true });
+  console.log('T6 refused       :', 'empty text', bad.status, '· a chat of another person', other.status);
+  const edit = await post(h, '/api/ai/generate', { ...say('d1', 'explica qué es la mitosis en una frase', { model: 'deepseek-v4-pro' }), queue: true });
+  console.log('T6 changed       :', edit.status, JSON.stringify(await edit.json()));
+  const removed = await post(h, `/api/chats/chat-1/run/${queued[1].id}/cancel`, { reason: 'removed_from_queue' });
+  console.log('T6 removed       :', removed.status, JSON.stringify((await removed.json()).run?.status));
+  page.abort(); await wait(80); hold.open();
+  await until(() => h.db.rows.length === 6);
+  await wait(200);
+  console.log('T6 history       :', JSON.stringify(history()), JSON.stringify(models), '· quota', h.counts.quota);
+  assert.deepEqual(history(), ['U:explica qué es la fotosíntesis', 'A:r1', 'U:explica qué es la mitosis en una frase', 'A:r2', 'U:explica qué es el ADN', 'A:r3']);
+  assert.deepEqual(models, ['deepseek-v4-flash', 'deepseek-v4-pro', 'deepseek-v4-pro']);
+  // The phone sends its copy too, with the same key and the same body.
+  const late = await h.generate(say('d3', 'explica qué es el ADN', { model: 'deepseek-v4-pro' })); await late.text();
+  console.log('T6 the tab too   :', late.status, '· generations', n, '· rows', h.db.rows.length, '· quota', h.counts.quota);
+  assert.equal(n, 3);
+});

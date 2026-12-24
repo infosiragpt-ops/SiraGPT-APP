@@ -1,0 +1,65 @@
+'use strict';
+
+const prisma = require('../../config/database');
+const turns = require('./document-turn');
+const { normalizeDocumentKey, normalizeTurnIdentifier } = require('../../utils/turn-identifier');
+
+// A turn that belongs to the conversation, not to the page. The question is
+// saved before the work starts. Only Stop, the time budget or a deleted chat end it.
+// A request without chat, key or stream keeps ending with its page (older tabs).
+async function openChatTurn(req, res, { source, prompt, stopped, late, budgetMs = 5 * 60_000, trace = () => null }) {
+  const who = { userId: req.user.id, chatId: req.body.chatId, streamId: normalizeTurnIdentifier(req.body.streamId),
+    idempotencyKey: normalizeDocumentKey(req.body.idempotencyKey) };
+  let turn = null;
+  if (who.chatId && who.streamId && who.idempotencyKey) {
+    const claim = await turns.claimDocumentTurn(prisma, { ...who, source, prompt, fileIds: [], processedFiles: [], budgetMs,
+      submitted: turns.turnRequest(req.body) }, async () => ({ ok: true }))
+      .catch(() => ({ status: 503, body: { code: 'DOCUMENT_RESERVATION_FAILED', retryable: false } }));
+    if (!claim.turn) {
+      // An answer that already exists is read with the receipt, never sent twice.
+      res.status(claim.status || 409).json(claim.body || { code: 'DOCUMENT_OPERATION_UNCONFIRMED', retryable: false });
+      return null;
+    }
+    turn = claim.turn;
+  }
+  const controller = new AbortController();
+  let timedOut = false, reading = false;
+  const tick = turn && setInterval(async () => {
+    if (reading) return;
+    reading = true;
+    try {
+      const status = await turns.updateDocumentTurn(prisma, turn, { trace: trace() });
+      if (status !== 'active') { controller.__siraStopReason = status === 'stop' ? 'user' : 'closed'; controller.abort(); }
+    } catch { /* The next tick reads it again. */ } finally { reading = false; }
+  }, Number(process.env.PROTO_TICK_MS) || 2000);
+  const wall = setTimeout(() => { timedOut = true; controller.abort(); }, budgetMs);
+  const settle = () => { clearInterval(tick); clearTimeout(wall); };
+  res.on('close', () => {
+    if (turn) return;
+    settle();
+    if (!res.writableEnded) controller.abort();
+  });
+  return {
+    id: turn?.id, reserved: Boolean(turn), controller, signal: controller.signal,
+    get gone() { return !turn && (controller.signal.aborted || res.destroyed); },
+    // undefined: not reserved, the caller saves as before. null: could not be confirmed.
+    async save(content, files, { ok = files !== null, metadata, agentMetadata, question } = {}) {
+      settle();
+      if (!turn) return undefined;
+      const cut = controller.signal.aborted;
+      const code = cut ? (timedOut ? 'TIMEOUT' : 'CANCELLED') : ok || files?.length ? null : 'FAILED';
+      const data = { chatId: who.chatId, role: 'ASSISTANT', content: cut ? (timedOut ? late : stopped) : content,
+        files: !cut && files?.length ? JSON.stringify(files) : null, ...(agentMetadata ? { agentMetadata } : {}),
+        metadata: { ...metadata, source, idempotencyKey: who.idempotencyKey, streamId: who.streamId,
+          documentResult: { ok: ok && !cut, ...(code ? { code } : {}) } } };
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try { await turns.commitDocumentReply(prisma, turn, data, question); } catch { /* Read it back: it may have committed. */ }
+        const row = await prisma.message.findFirst({ where: { id: 'dea' + turn.id.slice(3), chatId: who.chatId, deletedAt: null } }).catch(() => null);
+        if (row) return { ...row, files: JSON.parse(row.files || '[]') };
+      }
+      return null;
+    },
+  };
+}
+
+module.exports = { openChatTurn };

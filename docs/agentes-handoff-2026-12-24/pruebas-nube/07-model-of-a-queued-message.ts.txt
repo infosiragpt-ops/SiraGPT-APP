@@ -1,0 +1,32 @@
+// Which model a message queued in chat A goes out with. The same three calls,
+// in the same order, as the page: queue it (createPersistedComposerQueueItem),
+// open chat B (applyChatModelSelection, lib/chat-context-integrated.tsx:3182),
+// and the background drain (addMessage, :1610 and :1637-1643).
+import { createPersistedComposerQueueItem } from "/home/user/SiraGPT-APP/lib/chat/composer-queue"
+import { pickPreferredCatalogModel, resolveCatalogModel } from "/home/user/SiraGPT-APP/lib/chat/catalog-model"
+import { buildPendingGeneratePayload } from "/home/user/SiraGPT-APP/lib/pending-messages"
+
+const catalog = [
+  { name: "deepseek-v4-flash", provider: "DeepSeek" },
+  { name: "deepseek-v4-pro", provider: "DeepSeek" },
+  { name: "claude-opus-5", provider: "Anthropic" },
+]
+let picker = { model: "claude-opus-5", provider: "Anthropic" } // what chat A shows
+const queued = createPersistedComposerQueueItem({
+  id: "q", ownerId: "person", chatId: "chat-a", msg: "compáralo con el plan anterior", files: [], idempotencyKey: "turn-q",
+  choices: { accessRevision: "initial", workspaceMode: "chat" },
+})
+console.log("queued in chat A with the picker on :", picker.model)
+console.log("what was kept with the message      :", JSON.stringify(queued.choices))
+
+const chatB = { model: "deepseek-v4-flash" }
+const shown = pickPreferredCatalogModel(catalog, { current: chatB.model })!
+picker = { model: shown.name, provider: shown.provider }
+console.log("the person opens chat B, picker on  :", picker.model)
+
+const sent = resolveCatalogModel(picker.model, catalog, picker.provider)
+const body = buildPendingGeneratePayload({
+  fallbackEnvelope: { provider: sent.provider, model: sent.name, workspaceMode: queued.choices?.workspaceMode, pictureIntent: "ask" },
+  prompt: queued.msg, chatId: queued.chatId!, streamId: "s", idempotencyKey: queued.idempotencyKey,
+})
+console.log("the message of chat A is sent with  :", body.model, "· chat", body.chatId)

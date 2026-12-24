@@ -2,6 +2,7 @@ import { expect, type Page, type Locator } from "@playwright/test"
 import { readFile } from "node:fs/promises"
 import JSZip from "jszip"
 import { test, workspace } from "./helpers/workspace-http"
+import { openReader } from "./helpers/workspace-app"
 
 test.use({ locale: "es-PE" })
 test.describe.configure({ timeout: 90_000 })
@@ -228,10 +229,10 @@ for (const width of [1366, 390]) {
     expect(consent).not.toContain(later)
     await expect(reader.getByTestId("reader-copy")).toContainText("Copia guardada en este dispositivo.")
     await action("Cerrar navegador").click()
-    // Closing restores the draft focus. While typing on mobile, the
-    // search action is in the header instead of the quick action tray.
+    // Closing restores the draft focus. While typing on mobile, the quick
+    // actions are hidden and the header's browser comes back to the reading.
     if (width < 768) await expect(editor).toBeFocused()
-    await page.getByTestId(width < 768 ? "workspace-open-reader" : "workspace-search").click()
+    await openReader(page)
     await saved.click()
     await action("Retomar lectura").click()
     await expect(content.locator(".reader-page")).toContainText(later)
@@ -594,7 +595,7 @@ for (const width of [1366, 390]) {
     } finally { hold.resolve() }
 
     await expect(page.getByTestId("reader-coverage")).toHaveText("Fuentes leídas · 1 de 1 · 1 parcial", { timeout: 15_000 })
-    await page.getByTestId("workspace-open-reader").click()
+    await openReader(page)
     await expect(tabs).toHaveCount(0)
     await expect(reader.getByRole("listitem")).toHaveCount(1)
     await reader.getByTestId("reader-compare").click()

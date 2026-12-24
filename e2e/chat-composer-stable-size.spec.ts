@@ -247,13 +247,13 @@ test("desktop composer keeps the approved width across text, attachment, tool, a
   await page.locator('[data-permission-level="full"]').click()
   await expect(access).toHaveAttribute("data-level", "full")
   const approved = await composerMetrics(page)
-  // Wide workspaces share 69.5vw (up to 65rem) between the transcript and the composer.
-  expect(approved.width).toBeGreaterThan(999)
-  expect(approved.width).toBeLessThan(1002)
-  expect(approved.height).toBeGreaterThan(184)
-  expect(approved.height).toBeLessThan(188)
+  // The transcript and the composer share one readable column (--content-max, 48rem).
+  expect(approved.width).toBeGreaterThan(767)
+  expect(approved.width).toBeLessThan(769)
+  expect(approved.height).toBeGreaterThan(98)
+  expect(approved.height).toBeLessThan(104)
   expect(approved.borderTopWidth).toBe("1px")
-  expect(approved.borderRadius).toBe("32px")
+  expect(approved.borderRadius).toBe("20px")
   expect(approved.backgroundColor).toBe("rgb(255, 255, 255)")
   expect(approved.backdropFilter).toBe("none")
   expect(approved.beforeContent).toBe("none")
@@ -314,9 +314,9 @@ test("desktop composer keeps the approved width across text, attachment, tool, a
   expect(multiline.height).toBeGreaterThan(approved.height)
   expect(multiline.stacked).toBe(true)
   expect(multiline.modelBelowText).toBe(true)
-  // The larger send target centers the model label 21 px above the border.
-  expect(multiline.modelBottomGap).toBeGreaterThanOrEqual(19)
-  expect(multiline.modelBottomGap).toBeLessThanOrEqual(23)
+  // The send button centers the model label 11 px above the border.
+  expect(multiline.modelBottomGap).toBeGreaterThanOrEqual(9)
+  expect(multiline.modelBottomGap).toBeLessThanOrEqual(13)
 
   await page.evaluate(() => {
     window.dispatchEvent(new CustomEvent("sira:reuse-attachment", {
@@ -347,7 +347,7 @@ test("desktop composer keeps the approved width across text, attachment, tool, a
   })
   await page.goto("/agentes?id=composer-size-chat", { waitUntil: "domcontentloaded", timeout: 120_000 })
   await expect(page.getByTestId("chat-composer-surface")).toBeVisible({ timeout: 120_000 })
-  await expect.poll(async () => (await composerMetrics(page)).width).toBeGreaterThan(999)
+  await expect.poll(async () => (await composerMetrics(page)).width).toBeGreaterThan(767)
   const inConversation = await composerMetrics(page)
   expectSameComposerWidth(inConversation, approved)
 })
@@ -505,8 +505,8 @@ test("conversation content rail aligns with the composer on desktop, narrow pane
   await expect(page.getByTestId("chat-composer-surface")).toBeVisible({ timeout: 120_000 })
 
   const desktop = await conversationAlignmentMetrics(page)
-  expect(desktop.composerWidth).toBeGreaterThan(999)
-  expect(desktop.composerWidth).toBeLessThan(1002)
+  expect(desktop.composerWidth).toBeGreaterThan(767)
+  expect(desktop.composerWidth).toBeLessThan(769)
   await expectConversationAlignedWithComposer(page)
 
   // Sidebar/panel width changes must recenter the shared rail in its pane.
@@ -619,11 +619,12 @@ for (const viewport of [
     await page.getByRole("button", { name: "Adjuntar archivos y herramientas" }).press("Enter")
 
     const toolsMenu = page.getByRole("menu", { name: "Adjuntar archivos y herramientas" })
-    for (const label of ["Subir documento", "Voz", "Video", "Música", "Memoria"]) {
+    for (const label of ["Subir documento", "Voz", "Video", "Música"]) {
       await expect(toolsMenu.getByText(label, { exact: true })).toBeVisible()
     }
     for (const retiredLabel of [
       "Imágenes",
+      "Memoria",
       "Trabajo",
       "Trabajo activo",
       "Planifica, ejecuta y entrega archivos",

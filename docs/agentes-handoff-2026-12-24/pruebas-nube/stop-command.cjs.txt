@@ -1,0 +1,34 @@
+'use strict';
+// Proof: «Detener» while a project command runs. Real /generate, real
+// /stop-stream, real project_exec; the runner double takes 6 s, like a test suite.
+const REPO = '/home/user/SiraGPT-APP/backend';
+process.env.NODE_ENV = 'test'; delete process.env.REDIS_URL;
+const { codingHttpApp, codingBody } = require(REPO + '/tests/helpers/coding-http-app');
+for (const k of ['log', 'info', 'warn', 'error', 'debug']) console[k] = () => {};
+const wait = ms => new Promise(r => setTimeout(r, ms));
+(async () => {
+  const out = []; const h = await codingHttpApp();
+  try {
+    let received = null, finished = 0, begun; const started = new Promise(r => { begun = r; });
+    const original = h.runner.exec.bind(h.runner);
+    h.runner.exec = async (id, argv, opts = {}) => {
+      if (argv[0] === 'git') return original(id, argv);
+      received = { keys: Object.keys(opts), signal: Boolean(opts.signal) }; begun(Date.now());
+      await new Promise(resolve => { const t = setTimeout(resolve, 6000); opts.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true }); });
+      finished = Date.now(); return original(id, argv);
+    };
+    const body = codingBody('stop-exec');
+    const response = await h.generate(body);
+    const ended = response.text().then(() => Date.now());
+    await started; await wait(300);
+    const t0 = Date.now();
+    const stop = await h.post('/api/ai/stop-stream', { streamId: body.streamId, chatId: 'chat-1', scope: 'chat', idempotencyKey: body.idempotencyKey });
+    out.push('Stop answered: ' + stop.status + ' ' + JSON.stringify(await stop.json()));
+    const at = await ended;
+    for (let i = 0; i < 80 && (!finished || h.db.rows.length < 2); i++) await wait(100);
+    out.push('options the runner got for the command: ' + JSON.stringify(received));
+    out.push('turn closed ' + ((at - t0) / 1000).toFixed(1) + ' s after Stop · the command went on for ' + ((finished - t0) / 1000).toFixed(1) + ' s more');
+    out.push('saved: ' + JSON.stringify(h.db.rows.map(r => [r.role, String(r.content).slice(0, 70)])));
+  } catch (e) { out.push(e.stack); }
+  finally { await h.close().catch(() => {}); process.stdout.write('\n#### RESULT\n' + out.join('\n') + '\n'); process.exit(0); }
+})();

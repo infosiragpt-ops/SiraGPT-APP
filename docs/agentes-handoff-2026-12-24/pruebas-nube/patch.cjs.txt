@@ -1,0 +1,269 @@
+'use strict';
+// The proposed change as in-memory replacements over the repository's own
+// files. Nothing is written to the repository: the patched source is compiled
+// under the original file name inside the calling process only.
+const fs = require('fs');
+const path = require('path');
+const Module = require('module');
+const BACKEND = '/home/user/SiraGPT-APP/backend';
+
+const edits = {
+  // 1) The durable reservation accepts a second producer.
+  'src/services/document-editor/document-turn.js': [
+    [`function displayFiles(files) {`,
+`// Work whose question row is the reservation: it belongs to the chat, not to a
+// socket. [stopped, interrupted] is what the chat says when there is no result.
+const again = 'Vuelve a pedirlo.';
+const WORK = new Map(Object.entries({
+  'document-editor': ['Edición detenida. No se entregó una copia.',
+    'Se interrumpió la edición antes de confirmar la copia. El documento original se conserva.'],
+  'doc.generate': ['Creación detenida. No se entregó ningún archivo.', 'Se interrumpió la creación del documento antes de terminarlo. ' + again],
+  'viz.generate': ['Gráfico detenido.', 'Se interrumpió el gráfico antes de terminarlo. ' + again],
+  'math.solve': ['Resolución detenida.', 'Se interrumpió la resolución antes de terminarla. ' + again],
+  'artifact.generate': ['Creación detenida.', 'Se interrumpió la creación antes de terminarla. ' + again],
+  'plan.generate': ['Plano detenido.', 'Se interrumpió el plano antes de terminarlo. ' + again],
+}));
+
+function displayFiles(files) {`],
+    [`content: stopped ? 'Edición detenida. No se confirmó ninguna copia.'
+      : 'Se interrumpió la edición antes de confirmar la copia. El documento original se conserva.',
+    metadata: { idempotencyKey: row.metadata.idempotencyKey, source: 'document-editor',
+      streamId: row.metadata.streamId, documentResult: { code, ok: false } },`,
+`content: stopped && row.metadata.source === 'document-editor' ? 'Edición detenida. No se confirmó ninguna copia.'
+      : WORK.get(row.metadata.source)[stopped ? 0 : 1],
+    metadata: { idempotencyKey: row.metadata.idempotencyKey, source: row.metadata.source,
+      ...(row.metadata.source === 'doc.generate' ? { questionId: row.id, outcome: 'error' } : {}),
+      streamId: row.metadata.streamId, documentResult: { code, ok: false } },`],
+    [`const busy = () => reject(409, 'DOCUMENT_EDIT_BUSY', 'Hay una edición en curso en este chat. Espera a que termine para continuar.');`,
+     `const busy = source => reject(409, 'DOCUMENT_EDIT_BUSY', source === 'document-editor'
+  ? 'Hay una edición en curso en este chat. Espera a que termine para continuar.'
+  : 'Todavía estoy trabajando en tu pedido anterior de este chat. Espera a que termine o detenlo.');`],
+    [`      return busy();
+    }`, `      return busy(active.metadata.source);
+    }`],
+    [`saved.metadata.source !== 'document-editor'`, `!WORK.has(saved.metadata.source)`],
+    [`!edit || meta.source !== 'document-editor' || !meta.streamId`, `!edit || !WORK.has(meta.source) || !meta.streamId`],
+    [`metadata: { source: 'document-editor', idempotencyKey, streamId, documentEdit } } });`,
+     `metadata: { source: request.source || 'document-editor', idempotencyKey, streamId, documentEdit } } });`],
+    [`async function commitDocumentReply(prisma, turn, data) {`, `async function commitDocumentReply(prisma, turn, data, question) {`],
+    [`data = { ...data, files: null, content: 'Edición detenida. No se entregó una copia.',`,
+     `data = { ...data, files: null, content: WORK.get(active.metadata.source)[0],`],
+    [`data: { metadata: closed(active, 'closed') } });
+    return reply;`, `data: { metadata: { ...closed(active, 'closed'), ...question } } });
+    return reply;`],
+    [`if (row?.metadata?.source !== 'document-editor' || edit?.state !== 'active' ||`,
+     `if (!WORK.has(row?.metadata?.source) || edit?.state !== 'active' ||`],
+  ],
+  // 2) The route opens a chat turn, stops depending on the socket and saves the answer with it.
+  'src/routes/doc.js': [
+    [`const { documentChatTurn } = require('../services/document-chat-turn');`,
+`const { documentChatTurn } = require('../services/document-chat-turn');
+const { openChatTurn } = require('../services/document-editor/chat-turn');
+const reservation = require('../services/document-editor/document-turn');
+
+// A creation reserved as a chat turn: its own pair answers replays and receipts.
+// null: no such reservation, look for a pair saved before this existed.
+async function reservedTurn(who, body) {
+  if (!who.chatId || !who.idempotencyKey) return null;
+  const { status, body: saved } = await reservation.documentEditReceipt(prisma, who, body && reservation.turnFingerprint(body));
+  if (status === 202) return { outcome: 'in_progress' };
+  if (status === 409) return { outcome: saved.code === 'DOCUMENT_EDIT_CONFLICT' ? 'conflict' : 'unconfirmed' };
+  if (status !== 200) return null;
+  const row = await prisma.message.findFirst({ where: { id: saved.assistantMessageId, chatId: who.chatId } });
+  if (row?.metadata?.source !== 'doc.generate') return { outcome: 'conflict' };
+  const assistantMessage = { id: row.id, chatId: row.chatId, role: row.role, timestamp: row.timestamp, content: row.content,
+    files: saved.files, metadata: row.metadata, ...(row.agentMetadata ? { agentMetadata: row.agentMetadata } : {}) };
+  return { outcome: saved.files.length ? 'replay' : 'replay_error', key: who.idempotencyKey,
+    result: { chatId: who.chatId, content: saved.content, file: saved.files[0] || null, format: row.metadata.format,
+      ...(saved.files.length > 1 ? { files: saved.files } : {}), assistantMessage } };
+}`],
+    [`    const saved = await turn.inspect();
+    if (res.destroyed) return;`,
+`    const who = { userId: req.user.id, chatId: req.body.chatId, idempotencyKey: key };
+    const saved = await reservedTurn(who, req.body) || await turn.inspect();
+    if (res.destroyed) return;`],
+    [`      const concurrent = await turn.inspect();`, `      const concurrent = await reservedTurn(who, req.body) || await turn.inspect();`],
+    [`    const receipt = await reader.inspect();
+    if (res.destroyed) return;`,
+`    const receipt = await reservedTurn({ userId: req.user.id, chatId, idempotencyKey: key }) || await reader.inspect();
+    if (res.destroyed) return;
+    if (receipt?.outcome === 'in_progress') return res.status(202).json({ code: 'DOCUMENT_RECEIPT_UNCONFIRMED' });`],
+    [`    const { chatId } = req.body;
+    // Turn failure tracker`,
+`    const { chatId } = req.body;
+    let changed = false;
+    const turn = await openChatTurn(req, res, { source: 'doc.generate', prompt: displayPrompt, budgetMs: 10 * 60_000,
+      stopped: 'Creación detenida. No se entregó ningún archivo.',
+      late: 'La creación tardó demasiado y la detuve. Vuelve a pedirla o divide el pedido.',
+      trace: () => changed ? (changed = false, docTrace.toMetadata()) : null });
+    if (!turn) return req.releaseDocumentAdmission();
+    const { controller } = turn;
+    // Turn failure tracker`],
+    [`    const controller = new AbortController();
+    const send = (obj) => {
+      if (res.destroyed || res.writableEnded) return;
+      try { res.write(\`data: \${JSON.stringify(obj)}\\n\\n\`); } catch { controller.abort(); }
+    };`,
+`    const send = (obj) => {
+      if (res.destroyed || res.writableEnded) return;
+      try { res.write(\`data: \${JSON.stringify(obj)}\\n\\n\`); } catch { /* The close handler decides. */ }
+    };`],
+    [`    let clientGone = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientGone = true;
+        clearInterval(heartbeat);
+        controller.abort();
+      }
+    });
+`, `    res.on('close', () => clearInterval(heartbeat));
+`],
+    [`              docTrace.push(frame);
+              send(frame);`, `              docTrace.push(frame);
+              send(frame);
+              changed = true;`],
+    [`            if (clientGone) break;`, `            if (turn.gone) break;`],
+    [`            if (ev.type === 'stage' && ev.stageId) docTrace.push(ev);`,
+     `            if (ev.type === 'stage' && ev.stageId) { docTrace.push(ev); changed = true; }`],
+    [`      if (controller.signal.aborted || res.destroyed) return;
+      const success = Boolean(content`, `      if (turn.gone) return;
+      const success = !controller.signal.aborted && Boolean(content`],
+    [`          assistantMessage = await req.documentTurn.persist({`,
+`          if (turn.reserved) {
+            assistantMessage = await turn.save(body, success ? (delivery.files || [file]) : null, {
+              ok: success && !delivery.partial, agentMetadata: docTrace.toMetadata(), question: { documentInput },
+              metadata: { questionId: turn.id, outcome: success ? 'final' : 'error', format, documentInput,
+                ...(delivery.partial ? { partial: true } : {}) },
+            });
+            if (!assistantMessage) throw new Error('document reply not confirmed');
+          } else assistantMessage = await req.documentTurn.persist({`],
+    [`          if (controller.signal.aborted || res.destroyed) return;
+          if (error?.documentOutcome) {`, `          if (turn.gone) return;
+          if (error?.documentOutcome) {`],
+  ],
+};
+// Two one-line helpers next to requestFingerprint (whole body, as the idempotency lease already does).
+edits['src/services/document-editor/document-turn.js'].push(
+  [`module.exports = { documentWorkSignal,`,
+`const turnRequest = body => ({ prompt: require('../document-operation-idempotency').fingerprintBody(body) });
+const turnFingerprint = body => requestFingerprint(turnRequest(body));
+
+module.exports = { turnRequest, turnFingerprint, documentWorkSignal,`]);
+
+const HELPER = 'src/services/document-editor/chat-turn.js';
+const open = (source, prompt, stopped, late) => `    const turn = await openChatTurn(req, res, { source: '${source}', prompt: ${prompt},
+      stopped: '${stopped}', late: '${late}' });
+    if (!turn) return;
+
+`;
+const sibling = (rel, { source, prompt = 'displayPrompt', stopped, late, headers, controller, signal = 1, earlyReturn, ok, ko }) => {
+  edits[rel] = [
+    [`const prisma = require('../config/database');`, `const prisma = require('../config/database');
+const { openChatTurn } = require('../services/document-editor/chat-turn');`],
+    [headers, open(source, prompt, stopped, late) + headers],
+    [controller, ''],
+    [`signal: controller.signal })) {`, `signal: turn.signal })) {`],
+    [`        if (clientGone) break;`, `        if (turn.gone) break;`],
+    ...(signal > 1 ? [[`publicGenerationError(err, controller.signal)`, `publicGenerationError(err, turn.signal)`]] : []),
+    [`    clearInterval(heartbeat);
+`, `    clearInterval(heartbeat);
+${earlyReturn ? '' : `    if (turn.gone) return;
+`}`],
+    ...(earlyReturn ? [[`    if (clientGone) return;`, `    if (turn.gone) return;`]] : []),
+    ...ok, ...ko,
+  ];
+};
+const CLOSE = `    const controller = new AbortController();
+    let clientGone = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientGone = true;
+        controller.abort();
+      }
+    });
+`;
+const saves = (kind, args, file, name = 'displayPrompt') => [
+  // The question of a reserved turn is already in the chat: write only its answer.
+  [`async function persist${kind}(chatId,`, `async function persist${kind}(turn, chatId,`],
+  [`await persist${kind}(chatId,`, `await persist${kind}(turn, chatId,`],
+];
+const SSE = `    res.setHeader('Content-Type', 'text/event-stream');`;
+const answer = (from, value, files) => [from, `${from}
+  const reply = await turn.save(${value}, ${files});
+  if (reply !== undefined) return reply;`];
+edits['src/routes/viz.js'] = null; edits['src/routes/math.js'] = null; edits['src/routes/artifact.js'] = null; edits['src/routes/plan.js'] = null;
+sibling('src/routes/viz.js', { source: 'viz.generate', stopped: 'Gráfico detenido.', late: 'El gráfico tardó demasiado y lo detuve. Vuelve a pedirlo.',
+  headers: SSE, controller: CLOSE, signal: 2, earlyReturn: true,
+  ok: [...saves('Success'), answer(`displayPrompt, content, file) {`, 'content', '[file]')],
+  ko: [...saves('Failure')] });
+sibling('src/routes/math.js', { source: 'math.solve', stopped: 'Resolución detenida.', late: 'La resolución tardó demasiado y la detuve. Vuelve a pedirla.',
+  headers: SSE, controller: CLOSE, signal: 2, earlyReturn: true,
+  ok: [...saves('Success'), answer(`displayPrompt, content) {`, 'content', '[]')],
+  ko: [...saves('Failure')] });
+sibling('src/routes/artifact.js', { source: 'artifact.generate', stopped: 'Creación detenida.', late: 'La creación tardó demasiado y la detuve. Vuelve a pedirla.',
+  headers: SSE, controller: CLOSE,
+  ok: [...saves('Success'), answer(`displayPrompt, content, file) {`, 'content', '[file]')],
+  ko: [...saves('Failure')] });
+sibling('src/routes/plan.js', { source: 'plan.generate', prompt: 'displayBrief', stopped: 'Plano detenido.', late: 'El plano tardó demasiado y lo detuve. Vuelve a pedirlo.',
+  headers: `    // SSE headers.
+` + SSE, controller: CLOSE, ok: [...saves('Success')], ko: [...saves('Failure')] });
+// plan builds its sentence after the lookup, and every failure sentence is built in persistFailure.
+for (const [rel, line] of [['src/routes/viz.js', 'No pude generar la visualización'], ['src/routes/math.js', 'No pude resolver el problema'],
+  ['src/routes/artifact.js', 'No pude generar el artefacto'], ['src/routes/plan.js', 'No pude generar el plano']]) {
+  const text = fs.readFileSync(path.join(BACKEND, rel), 'utf8');
+  const sentence = text.split('\n').find(l => l.includes('const content = `' + line));
+  const who = rel.endsWith('plan.js') ? 'displayBrief' : 'displayPrompt';
+  const create = `  await prisma.message.create({ data: { chatId, role: 'USER', content: ${who} } });\n` + sentence;
+  edits[rel].push([create, sentence + `
+  const reply = await turn.save(content, null);
+  if (reply !== undefined) return reply;
+  await prisma.message.create({ data: { chatId, role: 'USER', content: ${who} } });`]);
+}
+edits['src/routes/plan.js'].push([`  await prisma.message.create({ data: { chatId, role: 'USER', content: displayBrief } });
+  const rooms = plan?.rooms?.length || 0;`, `  const rooms = plan?.rooms?.length || 0;`],
+[`title: plan?.title || plan?.project?.name || 'Plano' };`, `title: plan?.title || plan?.project?.name || 'Plano' };
+  const reply = await turn.save(summary, [fileData]);
+  if (reply !== undefined) return reply;
+  await prisma.message.create({ data: { chatId, role: 'USER', content: displayBrief } });`]);
+
+function installHelper() {
+  const file = path.join(BACKEND, HELPER);
+  const mod = new Module(file, null);
+  mod.filename = file; mod.paths = Module._nodeModulePaths(path.dirname(file));
+  require.cache[file] = mod;
+  // The file does not exist in the repository: resolve its name to this module.
+  const resolve = Module._resolveFilename;
+  if (!installHelper.done) Module._resolveFilename = function (request, ...rest) {
+    return request.endsWith('document-editor/chat-turn') ? file : resolve.call(this, request, ...rest);
+  };
+  installHelper.done = true;
+  mod._compile(fs.readFileSync(path.join(__dirname, 'chat-turn.js'), 'utf8'), file);
+  mod.loaded = true;
+  return mod.exports;
+}
+
+function patched(rel) {
+  const file = path.join(BACKEND, rel);
+  let source = fs.readFileSync(file, 'utf8');
+  for (const [from, to] of edits[rel]) {
+    const parts = source.split(from);
+    if (parts.length !== 2) throw new Error(rel + ': expected exactly one match, got ' + (parts.length - 1) + ' for: ' + from.slice(0, 90));
+    source = parts.join(to);
+  }
+  return { file, source };
+}
+function install(rel) {
+  const { file, source } = patched(rel);
+  const mod = new Module(file, null);
+  mod.filename = file; mod.paths = Module._nodeModulePaths(path.dirname(file));
+  require.cache[file] = mod;
+  mod._compile(source, file);
+  mod.loaded = true;
+  return mod.exports;
+}
+module.exports = { install, installHelper, patched, edits, BACKEND, HELPER };
+if (require.main === module) for (const rel of Object.keys(edits)) {
+  const { file, source } = patched(rel);
+  const lines = source.split('\n').length - fs.readFileSync(file, 'utf8').split('\n').length;
+  console.log(rel, 'patched in memory, net lines +' + lines);
+}

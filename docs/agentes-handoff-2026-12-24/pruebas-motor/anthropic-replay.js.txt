@@ -1,0 +1,29 @@
+'use strict';
+// Are Claude's signed thinking blocks replayed when the assistant message is a JSON copy, or came from a stream?
+const path = require('node:path');
+const { createAnthropicStreamingClient } = require(path.join(__dirname, 'repo/backend/src/services/ai/first-party-chat-clients.js'));
+const sent = [];
+const content = [{ type: 'thinking', thinking: 'plan', signature: 'sig-1' }, { type: 'tool_use', id: 'tu_1', name: 'project_list', input: {} }];
+const events = [
+  { type: 'content_block_start', index: 0, content_block: { type: 'thinking' } }, { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'plan' } },
+  { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig-1' } },
+  { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'tu_1', name: 'project_list' } }, { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{}' } },
+  { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 9 } }];
+const sdkClient = { messages: {
+  create: async b => { sent.push(structuredClone(b)); return { id: 'm', model: b.model, role: 'assistant', stop_reason: 'tool_use', content, usage: { input_tokens: 5, output_tokens: 9 } }; },
+  stream: b => { sent.push(structuredClone(b)); return { abort() {}, async *[Symbol.asyncIterator]() { yield* events; } }; } } };
+const client = createAnthropicStreamingClient({ apiKey: 'x', sdkClient });
+const tools = [{ type: 'function', function: { name: 'project_list', parameters: { type: 'object', properties: {} } } }];
+const base = { model: 'claude-sonnet-4-6', tools, thinking: { type: 'enabled', budget_tokens: 1024 } };
+(async () => {
+  const first = (await client.chat.completions.create({ ...base, messages: [{ role: 'user', content: 'x' }] })).choices[0].message;
+  const st = await client.chat.completions.create({ ...base, stream: true, stream_options: { include_usage: true }, messages: [{ role: 'user', content: 'x' }] });
+  const chunks = []; for await (const c of st) chunks.push(c);
+  const streamed = { role: 'assistant', content: null, reasoning_content: 'plan', tool_calls: [{ id: 'tu_1', type: 'function', function: { name: 'project_list', arguments: '{}' } }] };
+  console.log('stream delta keys:', [...new Set(chunks.flatMap(c => Object.keys(c.choices?.[0]?.delta || {})))].join(','), '| any usage chunk:', chunks.some(c => c.usage), '| any signature:', JSON.stringify(chunks).includes('sig-1'));
+  for (const [name, msg] of [['same object', first], ['JSON copy', JSON.parse(JSON.stringify(first))], ['from stream', streamed]]) {
+    await client.chat.completions.create({ ...base, messages: [{ role: 'user', content: 'x' }, msg, { role: 'tool', tool_call_id: 'tu_1', content: '{"ok":true}' }] });
+    const a = sent.at(-1).messages.find(x => x.role === 'assistant');
+    console.log(name.padEnd(12), 'assistant blocks sent to Claude:', Array.isArray(a.content) ? a.content.map(b => b.type + (b.signature ? '+signature' : '')).join(',') : a.content, '| thinking param:', JSON.stringify(sent.at(-1).thinking));
+  }
+})().catch(e => console.log('ERR', e.stack));
