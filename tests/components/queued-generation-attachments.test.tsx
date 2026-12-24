@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import { imageSettingsFromText } from '@/lib/chat/composer-auto-mode'
+import { resolveCatalogModel } from '@/lib/chat/catalog-model'
 
 // Exercise the actual async handlers while keeping unrelated UI/services out.
 const source = readFileSync('components/chat-interface-enhanced.tsx', 'utf8')
@@ -22,7 +23,7 @@ function fixture() {
   let files = [{ id: 'new-draft-file', name: 'pending.png' }]
   const host: Record<string, any> = {
     currentChat: { id: 'chat-a', messages: [] }, currentChatIdRef: { current: 'chat-a' },
-    selectedModel: 'text-a', selectProvider: 'provider-a', imageSettingsFromText,
+    selectedModel: 'text-a', selectProvider: 'provider-a', availableModels: [], resolveCatalogModel, imageSettingsFromText,
     imageJobsRef: { current: new Map() }, withRows: handler('withRows', {}), isGeneratingImageRef: { current: false },
     setIsGeneratingImage: vi.fn(), setChatType: vi.fn(),
     setCurrentChat: vi.fn(), selectChat: vi.fn(), markLocalJobBusy: vi.fn(), markLocalJobIdle: vi.fn(),
@@ -40,6 +41,9 @@ function fixture() {
   return { host, files: () => files }
 }
 
+// It looks at the picture and words the change for the one that draws.
+const chatModel = { chatProvider: 'provider-a', chatModel: 'text-a' }
+
 describe('queued generation keeps the independent composer draft', () => {
   it('keeps new attachments when the picture request completes after the send', async () => {
     const f = fixture()
@@ -54,11 +58,11 @@ describe('queued generation keeps the independent composer draft', () => {
     expect(f.host.setUploadedFiles).not.toHaveBeenCalled()
   })
 
-  it('sends the words alone: no model, format or amount picked on screen', async () => {
+  it('sends the words and the model of the conversation: no image model, format or amount picked on screen', async () => {
     const f = fixture()
     await handler('handleImageGeneration', f.host)('genera 3 fotos de un bosque en 4k, formato vertical', undefined)
     // Only the quality is read here; the server reads the rest from the words.
-    expect(f.host.apiClient.generateImage.mock.lastCall[0]).toEqual({ prompt: 'genera 3 fotos de un bosque en 4k, formato vertical', chatId: 'chat-a', streamId: 'stream-id', quality: '4K' })
+    expect(f.host.apiClient.generateImage.mock.lastCall[0]).toEqual({ prompt: 'genera 3 fotos de un bosque en 4k, formato vertical', chatId: 'chat-a', streamId: 'stream-id', ...chatModel, quality: '4K' })
     const placeholder = f.host.setCurrentChat.mock.calls[0][0](f.host.currentChat).messages.at(-1)
     expect(JSON.parse(placeholder.metadata)).toMatchObject({ aspectRatio: '9:16', imageCount: 3 })
   })
@@ -66,7 +70,7 @@ describe('queued generation keeps the independent composer draft', () => {
   it('edits the picture the user points at, in its own format', async () => {
     const f = fixture()
     await handler('handleImageGeneration', f.host)('ponle un sombrero', [], { fileId: 'cat', operation: 'edit', replyToImage: true, aspectRatio: '16:9' })
-    expect(f.host.apiClient.generateImage.mock.lastCall[0]).toEqual({ prompt: 'ponle un sombrero', chatId: 'chat-a', streamId: 'stream-id', fileId: 'cat', operation: 'edit', replyToImage: true })
+    expect(f.host.apiClient.generateImage.mock.lastCall[0]).toEqual({ prompt: 'ponle un sombrero', chatId: 'chat-a', streamId: 'stream-id', ...chatModel, fileId: 'cat', operation: 'edit', replyToImage: true })
     const placeholder = f.host.setCurrentChat.mock.calls[0][0](f.host.currentChat).messages.at(-1)
     expect(JSON.parse(placeholder.metadata)).toMatchObject({ aspectRatio: '16:9', imageCount: 1 })
   })

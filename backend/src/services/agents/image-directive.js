@@ -337,7 +337,30 @@ function detectImageReframe(text) {
   return null;
 }
 
-const REFRAME_FILLER_RE = /\b(?:ahora|now|pero|but|en|in|a|to|formato|format|la|el|lo|los|las|misma|mismo|mismas|mismos|imagen|imagenes|foto|fotos|fotografia|ilustracion|image|photo|picture|por|favor|porfavor|please|pasala|hazla|hazlo|ponla|vuelvela|make|it|this|that|the|same|esa|ese|esta|este|y|and|con|with|de|del|version|quiero|dame|hazme|haz|me|un|una|otra|otro|pon|ponme|igual|solo|solamente)\b/g;
+// What only goes along with the frame, once the words that name it are gone:
+// the picture itself, courtesy, where it will be seen, and filling the new
+// space without losing anything.
+const REFRAME_FILLER_RE = /\b(?:ahora|now|pero|but|en|in|a|to|al|formato|format|tamano|orientacion|proporcion|la|el|lo|los|las|misma|mismo|mismas|mismos|imagen|imagenes|foto|fotos|fotografia|ilustracion|image|photo|picture|por|favor|porfavor|porfa|please|gracias|thanks|puedes|podrias|can|could|you|(?:pas|haz|pon|vuelv|dej|cambi|conviert)[aeo]?(?:l[ao])?|(?:pas|cambi|dej)arl[ao]|(?:hac|pon)erl[ao]|convertirl[ao]|make|turn|into|it|this|that|the|same|esa|ese|esta|este|y|and|con|with|de|del|version|quiero|necesito|mejor|tambien|que|sea|quede|se|vea|dame|hazme|me|un|una|otra|otro|ponme|igual|solo|solamente|para|for|mi|my|celular|movil|telefono|phone|pantalla|instagram|whatsapp|facebook|youtube|publicacion|post|estados?|(?:sin|que no se) (?:cort|recort|estir|deform|pierd|perd)\w*|(?:manten|conserv|extend|extiend|ampli|complet|rellen)\w*|todo|nada|resto|demas|fondo)\b/g;
+
+/** What a message asks besides the new frame: «hazla vertical y en 3d» → «3d». */
+function besidesTheFrame(text) {
+  return canonicalText(text)
+    .replace(SAME_IMAGE_REF, ' ')
+    .replace(HAZLA_ORIENTATION, ' ')
+    .replace(ORIENTATION_TOKEN_RE, ' ')
+    .replace(REFRAME_FILLER_RE, ' ')
+    .replace(/[^a-z0-9 ]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * The new frame when nothing else is asked, so every pixel of the picture can
+ * stay. «Hazla vertical y en 3d» draws the picture again.
+ */
+function detectFrameOnly(text) {
+  return besidesTheFrame(text) ? null : detectImageReframe(text);
+}
 
 function resolveReframeDirective(text, aspectRatio) {
   const detected = (aspectRatio && detectImageFrame(aspectRatio)) || detectImageReframe(text) || detectImageFrame(text);
@@ -352,17 +375,8 @@ function resolveReframeDirective(text, aspectRatio) {
     'Complete the surrounding scene naturally without borders, blank margins or duplicate subjects. The protected original area stays unchanged.',
     'Photorealistic continuity with the source image.',
   ];
-  // "hazla vertical y más luminosa": the framing words are consumed above;
-  // anything else the user asked for travels with the reframe.
-  const residue = canonicalText(text)
-    .replace(SAME_IMAGE_REF, ' ')
-    .replace(HAZLA_ORIENTATION, ' ')
-    .replace(ORIENTATION_TOKEN_RE, ' ')
-    .replace(REFRAME_FILLER_RE, ' ')
-    .replace(/[^a-z0-9 ]/g, ' ')
-    .trim();
   const instruction = String(text || '').trim();
-  if (residue && instruction) parts.push(`Besides the new frame, apply this request inside the same scene: "${instruction.slice(0, 500)}".`);
+  if (instruction && besidesTheFrame(text)) parts.push(`Besides the new frame, apply this request inside the same scene: "${instruction.slice(0, 500)}".`);
   const prompt = parts.join(' ');
   return {
     prompt,
@@ -493,6 +507,33 @@ function detectImageStyle(text) {
     if (re.test(norm)) return key;
   }
   return null;
+}
+
+/** A look for the whole picture, by what makes it recognisable: the name alone barely changes a photo. */
+const LOOKS = [
+  [/\b(?:realistas?|fotorrealistas?|hiperrealistas?|foto real|photorealistic|realistic)\b/, 'a photograph: real materials and textures, natural light and depth of field, plainly not a drawing'],
+  [/\b(?:3d|tres dimensiones|tridimensional(?:es)?)\b/, 'a polished 3D render: a solid digital model in three-quarter view with sculpted volume, smooth materials, studio light, a soft shadow and a clean background, plainly not a photograph'],
+  [/\b(?:anime|manga)\b/, 'an anime illustration: clean ink outlines, cel shading, expressive features and vivid colours'],
+  [/\b(?:caricaturas?|cartoons?|dibujos? animados?)\b/, 'a cartoon: bold outlines, simplified exaggerated shapes and flat bright colours'],
+  [/\b(?:acuarelas?|watercolou?rs?)\b/, 'a watercolour painting: translucent washes, soft edges that bleed and visible paper grain'],
+  [/\b(?:oleo|oil painting)\b/, 'an oil painting: thick visible brushstrokes, rich layered colour and canvas texture'],
+  [/\b(?:bocetos?|a lapiz|sketch|pencil)\b/, 'a pencil sketch: graphite lines and hatching on white paper, without colour'],
+  [/\b(?:comics?|historietas?)\b/, 'a comic book panel: heavy ink lines, halftone dots and flat saturated colours'],
+  [/\b(?:pixel art|pixelad[oa]s?)\b/, 'pixel art: a coarse visible grid of square pixels and a small palette'],
+  [/\b(?:plastilina|arcilla|clay)\b/, 'a clay model: rounded shapes made by hand, matte colours and studio light'],
+];
+// «ponle un título en 3d», «el fondo en acuarela», «solo la cara»: a part.
+// «que no parezca 3d», «quítale el efecto 3d»: not wanted.
+const NOT_THE_WHOLE_PICTURE_RE = /\b(?:textos?|titulos?|letras?|letreros?|logos?|nombres?|frases?|numeros?|fondos?|solo|solamente|text|titles?|letter(?:s|ing)?|background|only|just)\b|\b(?:agreg|anad|insert|coloc|quit|elimin|remov)\w*|\b(?:ponles?|add|put|no|sin|menos|nunca|not|without|less)\b/;
+// «esta caricatura en una foto realista»: what the picture is now.
+const WHAT_IT_IS_NOW_RE = /\b(?:est[aeo]s?|es[aeo]s?|mis?|el|la|los|las|this|these|the|my)\s+(?:\w+\s+)?(?:3d|anime|manga|caricaturas?|cartoons?|dibujos? animados?|acuarelas?|bocetos?|sketch|comics?|historietas?)\b/g;
+
+/** The look a message asks for the whole picture («en 3d», «como anime»), or null. */
+function wholeLook(text) {
+  const norm = canonicalText(text);
+  if (NOT_THE_WHOLE_PICTURE_RE.test(norm)) return null;
+  const wanted = norm.replace(WHAT_IT_IS_NOW_RE, ' ');
+  return LOOKS.find(([re]) => re.test(wanted))?.[1] || null;
 }
 
 const IMAGE_TYPES = [
@@ -779,6 +820,18 @@ function normalizeImageSelection(selection) {
   return { ok: false, error: 'unsupported selection' };
 }
 
+/** The zone the person marked: a box, a named part or a painted mask. */
+function zoneClause({ selection = null, hasMask = false, maskBounds = null, language = 'es' }) {
+  if (selection) return selectionClause(selection, language);
+  if (!hasMask) return '';
+  const where = maskBounds && Number.isFinite(maskBounds.x) && Number.isFinite(maskBounds.width)
+    ? ` (x=${maskBounds.x}%, y=${maskBounds.y}%, width=${maskBounds.width}%, height=${maskBounds.height}%)`
+    : '';
+  return language === 'en'
+    ? ` Apply the edit ONLY inside the provided precision mask${where}; keep everything outside the mask pixel-identical.`
+    : ` Aplica la edición SOLO dentro de la máscara de precisión proporcionada${where}; conserva todo lo que quede fuera píxel por píxel.`;
+}
+
 function selectionClause(selection, language) {
   if (!selection) return '';
   const en = language === 'en';
@@ -905,11 +958,14 @@ function resolveEditDirective(instruction, opts = {}) {
     });
   } catch (_) { /* optional planner */ }
 
+  const look = selection || hasMask || explicitTarget ? null : wholeLook(original);
   let prompt = original;
   if (deliverable) {
     prompt += language === 'en'
       ? ` Use the attached image as material: keep its identity and colors and build a new ${deliverable.deliverable} composition (${deliverable.frame}) around it.`
       : ` Usa la imagen adjunta como material: conserva su identidad y colores y construye alrededor de ella una nueva composición de ${deliverable.deliverable} (${deliverable.frame}).`;
+  } else if (look) {
+    prompt += ` Redraw the whole picture as ${look}. The change has to be plain at first glance; keep who or what appears recognisable.`;
   } else if (intentPlan && intentPlan.isCompoundEdit && !explicitTarget) {
     // Compound multi-clause edit ("cambia el cielo a naranja y agrega un pájaro"):
     // never narrow the focus clause to only the first clause; preserve every delta.
@@ -934,16 +990,7 @@ function resolveEditDirective(instruction, opts = {}) {
       ? ' Use the attached image as the reference: keep its subject, identity, composition and style, and apply only the requested variation; do not reinvent the subject.'
       : ' Usa la imagen adjunta como referencia: conserva su sujeto, identidad, composición y estilo, y aplica solo la variación pedida; no reinventes el sujeto.';
   }
-  if (selection) {
-    prompt += selectionClause(selection, language);
-  } else if (hasMask) {
-    const where = maskBounds && Number.isFinite(maskBounds.x) && Number.isFinite(maskBounds.width)
-      ? ` (x=${maskBounds.x}%, y=${maskBounds.y}%, width=${maskBounds.width}%, height=${maskBounds.height}%)`
-      : '';
-    prompt += language === 'en'
-      ? ` Apply the edit ONLY inside the provided precision mask${where}; keep everything outside the mask pixel-identical.`
-      : ` Aplica la edición SOLO dentro de la máscara de precisión proporcionada${where}; conserva todo lo que quede fuera píxel por píxel.`;
-  }
+  prompt += zoneClause({ selection, hasMask, maskBounds, language });
   prompt = prompt.replace(/\s+/g, ' ').trim().slice(0, 4000) || original;
 
   return {
@@ -978,9 +1025,12 @@ module.exports = {
   stripEditPrefix,
   parseImageEdit,
   normalizeImageSelection,
+  zoneClause,
+  wholeLook,
   resolveGenerationDirective,
   resolveEditDirective,
   detectImageReframe,
+  detectFrameOnly,
   resolveReframeDirective,
   detectReferenceCue,
   detectPreviousImageCue,

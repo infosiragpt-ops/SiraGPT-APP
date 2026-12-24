@@ -27,7 +27,7 @@ const fixtureDir = fs.mkdtemp(path.join(os.tmpdir(), 'image-handler-'));
 after(async () => fs.rm(await fixtureDir, { recursive: true, force: true }));
 const image = (color, width = 8, height = 4) => sharp({ create: { width, height, channels: 4, background: color } }).png().toBuffer();
 
-async function harness({ source = true, catalog = [], chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null, refuse = {} } = {}) {
+async function harness({ source = true, catalog = [], chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null, refuse = {}, reader = null } = {}) {
   const sourceBytes = await image('#de2070'); const outputBytes = await image('#1040fa');
   const dir = await fixtureDir;
   const sourcePath = path.join(dir, 'source.png'); await fs.writeFile(sourcePath, sourceBytes);
@@ -87,6 +87,7 @@ async function harness({ source = true, catalog = [], chatOwned = true, editable
     VERIFIED_CHAT_IMAGE_MODEL_NAMES: new Set(['gpt-image-2', 'fal-ai/flux-pro/v1.1']), publicUploadUrl: (url) => url,
     toImageEngineProvider: (provider) => provider.toLowerCase(), fromImageEngineProvider: (_actual, requested) => requested,
     imageProviderAttemptTimeoutMs: () => 1000,
+    pictureReader: async () => reader,
     imageEngine: {
       canEditImage: (spec) => editable && (!spec.background || spec.provider === 'openai'),
       generateImage: async (spec) => {
@@ -835,4 +836,103 @@ test('a wording-only change keeps the source frame whatever the format picker sa
   const res = await request({ prompt: 'cambia el texto a HOLA', aspectRatio: '1:1' });
   assert.ok(!res.body.error, res.body.error);
   assert.equal(calls.generate.length, 0); assert.equal(calls.edit[0].aspectRatio, '16:9');
+});
+
+// «quiero que estas zapatillas estén en 3d» came back as the same photo: the
+// image model got those words alone.
+const chatModel = { chatProvider: 'OpenAI', chatModel: 'gpt-6-luna' };
+const RENDER = 'Rebuild the same black sneakers as a polished 3D render, a solid digital model in three-quarter view with studio light.';
+/** The model that looks at the pictures: it words the change, then says whether it is there. */
+function sees(verdict = 'YES', instruction = RENDER) {
+  const asked = { writes: [], checks: [] };
+  const reader = async (question) => {
+    const checking = question.user.filter(({ type }) => type === 'image_url').length === 2 && /was fulfilled/.test(question.system);
+    asked[checking ? 'checks' : 'writes'].push(question);
+    return checking ? (typeof verdict === 'function' ? verdict() : verdict) : instruction;
+  };
+  return { reader, asked };
+}
+
+test('a model that sees the picture words the change for the one that draws, and checks it', async () => {
+  const { reader, asked } = sees();
+  const { request, calls } = await harness({ reader });
+  const res = await request({ operation: 'edit', prompt: 'quiero que estas zapatillas estén en 3d', ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(calls.edit.length, 1);
+  assert.ok(calls.edit[0].prompt.startsWith(RENDER), calls.edit[0].prompt);
+  assert.match(calls.edit[0].prompt, /«quiero que estas zapatillas estén en 3d»/);
+  assert.doesNotMatch(calls.edit[0].prompt, /identical|exactamente igual|Surgical/i);
+  assert.deepEqual([asked.writes.length, asked.checks.length], [1, 1]);
+  assert.equal(calls.messages[0].content, 'quiero que estas zapatillas estén en 3d');
+});
+
+test('a change that is not in the picture is drawn once more, saying what is missing', async () => {
+  const { reader, asked } = sees('NO: the sneakers still look like the same photograph.');
+  const { request, calls } = await harness({ reader });
+  const res = await request({ operation: 'edit', prompt: 'quiero que estas zapatillas estén en 3d', ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(calls.edit.length, 2);
+  assert.match(calls.edit[1].prompt, /the sneakers still look like the same photograph\./);
+  assert.equal(calls.edit[1].imageBuffer, calls.edit[0].imageBuffer, 'it starts again from the original');
+  assert.equal(asked.checks.length, 1);
+  assert.equal(calls.saves.length, 1);
+
+  // When the second one fails, the first is still delivered.
+  const refuse = {};
+  const failing = sees(() => { refuse['gpt-image-2'] = 'busy'; return 'NO: the sneakers still look like the same photograph.'; });
+  const other = await harness({ reader: failing.reader, refuse });
+  const kept = await other.request({ operation: 'edit', prompt: 'en 3d', ...chatModel });
+  assert.ok(!kept.body.error, kept.body.error);
+  assert.deepEqual([other.calls.edit.length, other.calls.saves.length], [2, 1]);
+});
+
+test('the marked zone reaches the model that writes and closes the instruction', async () => {
+  const { reader, asked } = sees();
+  const { request, calls } = await harness({ reader });
+  await request({ operation: 'edit', prompt: 'ponle cordones blancos', selection: { kind: 'box', x: 10, y: 20, width: 30, height: 40 }, ...chatModel });
+  assert.match(asked.writes[0].user[0].text, /starts at 10 % from the left and 20 % from the top/);
+  assert.match(calls.edit[0].prompt, /ONLY inside the selected region at x=10, y=20, width=30, height=40/);
+});
+
+test('without an answer the rules say what a look is made of', async () => {
+  for (const reader of [null, async () => null, async () => { throw new Error('down'); }]) {
+    const { request, calls } = await harness({ reader });
+    const res = await request({ operation: 'edit', prompt: 'quiero que estas zapatillas estén en 3d', ...chatModel });
+    assert.ok(!res.body.error, res.body.error);
+    assert.equal(calls.edit.length, 1);
+    assert.match(calls.edit[0].prompt, /Redraw the whole picture as a polished 3D render/);
+  }
+});
+
+test('a request with several parts is drawn whole: a new format, a look and another background', async () => {
+  const ask = async (prompt, instruction = RENDER) => {
+    const { reader, asked } = sees('YES', instruction);
+    const { request, calls } = await harness({ reader });
+    const res = await request({ operation: 'edit', prompt, ...chatModel });
+    assert.ok(!res.body.error, res.body.error);
+    assert.equal(calls.edit.length, 1, prompt);
+    return { spec: calls.edit[0], wrote: asked.writes.map(({ user }) => user[0].text), checks: asked.checks.length };
+  };
+
+  // Every pixel used to be protected, so only the frame could change.
+  const both = await ask('hazla vertical y en 3d');
+  assert.equal(both.spec.maskBuffer, null);
+  assert.equal(both.spec.aspectRatio, '3:4');
+  assert.match(both.wrote[0], /drawn on a new canvas: vertical 3:4\./);
+  assert.ok(both.spec.prompt.startsWith(RENDER));
+  assert.match(both.spec.prompt, /Draw it on a vertical 3:4 canvas\./);
+
+  // The new format alone keeps its own instruction, and every pixel when it can.
+  const cover = await ask('adáptala para portada de Facebook', 'FORMAT');
+  assert.match(cover.spec.prompt, /Adapta ESTE MISMO diseño a un lienzo horizontal 820:312/);
+  assert.equal(cover.checks, 0);
+  const upright = await ask('hazla vertical');
+  assert.deepEqual([Boolean(upright.spec.maskBuffer), upright.wrote.length], [true, 0]);
+
+  // «ponlas en una playa» is another background, not none.
+  assert.equal((await ask('quita el fondo y ponlas en una playa')).spec.background, undefined);
+  const cut = await ask('hazlas en 3d con fondo transparente');
+  assert.equal(cut.spec.background, 'transparent');
+  assert.match(cut.wrote[0], /delivered without a background/);
+  assert.match(cut.spec.prompt, /background fully transparent/);
 });

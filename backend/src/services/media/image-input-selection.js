@@ -30,7 +30,7 @@ function resolveImageOperation({ operation, prompt, fileId, referenceFileIds, se
   // The viewer's generic edit action also covers spoken reframing. An
   // explicitly new generation remains binding; region+reframe is rejected by
   // the canvas validator instead of silently ignoring either instruction.
-  if (operation === 'edit' && directive.detectImageReframe(prompt)) return 'reframe';
+  if (operation === 'edit' && directive.detectFrameOnly(prompt)) return 'reframe';
   if (operation) return operation;
   const hasInputs = Boolean(fileId || referenceFileIds?.length || selection || maskDataUrl);
   const classified = intent.classifyImageRequest(prompt, {

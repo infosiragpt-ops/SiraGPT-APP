@@ -673,7 +673,8 @@ function classifyImageRequest(text, opts = {}) {
   if (!raw.trim()) return { operation: null, referenceGuided: false, reason: 'empty' };
   const norm = canonicalNorm(raw);
   try {
-    if (getImageDirective().detectImageReframe(raw)) return { operation: 'reframe', referenceGuided: false, reason: 'reframe' };
+    const directive = getImageDirective();
+    if (directive.detectImageReframe(raw)) return { operation: directive.detectFrameOnly(raw) ? 'reframe' : 'edit', referenceGuided: false, reason: 'reframe' };
   } catch { /* parser optional */ }
   if (documentDeliverableVeto(norm)) return { operation: null, referenceGuided: false, reason: 'document-deliverable' };
   const referenceGuided = Boolean(opts.hasImageAttachment) && detectReferenceCue(raw);
