@@ -3064,6 +3064,18 @@ documento con el modelo seleccionado…».
   casos en `openai-sampling-params`, `agent-runner-create-routing`, `agent-runner-office-delivery` y
   `tests/document-sandbox-client.test.ts`.
 
+## Punto rojo solo cuando la tarea falló (added 2026-12-24)
+
+Los chats «Hola» y «Crea una interfaz…» tenían el punto rojo de «Tarea con error» con su respuesta ya escrita: el bucle
+agéntico se había detenido sin respuesta, la escribió el stream normal, y el mensaje conservaba el fallo del primer intento.
+- `agentic-chat-stream` no anuncia el final de un turno cuya respuesta se descarta: devuelve `closeRun(answered)` y la ruta
+  (`closeAgentRun` en `routes/ai.js`) lo cierra una vez, como completado si otra respuesta lo reemplazó y como fallo si no.
+- Una transcripción en segundo plano o la conexión de GitHub no son un fallo (`isHandedOffAgentStopReason`,
+  `lib/chat/agent-outcome.ts`, también para mensajes ya guardados). Un motivo desconocido sigue siendo un fallo.
+- Abrir el chat quita su punto rojo y no vuelve al recargar (`sira:read-failures`).
+- Tests: `backend/tests/agent-run-outcome-http.test.js` (ruta real), `tests/chat-work-status.test.ts`,
+  `e2e/chat-failure-dot.spec.ts` (en la puerta de CI).
+
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP
 - Remoto: `origin`

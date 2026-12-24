@@ -1,6 +1,6 @@
 'use strict';
 
-const { isConfirmedAgentStopReason } = require('../agents/react-run-outcome');
+const { isConfirmedAgentStopReason, isHandedOffAgentStopReason } = require('../agents/react-run-outcome');
 const { privateLabel } = require('./interactive-controls');
 const { redactPayloadDeep } = require('../../utils/log-redaction');
 const { redactString } = require('../../utils/secret-redactor');
@@ -12,7 +12,7 @@ const TRACE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 // run, not the count of errors, for both the SSE receipt and chat hydration.
 function terminalStatus(run) {
   if (run.interrupted || /^(?:aborted|cancelled|cancelled_by_user|canceled|interrupted)$/.test(run.stoppedReason)) return 'interrupted';
-  if (run.stoppedReason && !isConfirmedAgentStopReason(run.stoppedReason)) return 'failed';
+  if (run.stoppedReason && !isConfirmedAgentStopReason(run.stoppedReason) && !isHandedOffAgentStopReason(run.stoppedReason)) return 'failed';
   return 'completed';
 }
 

@@ -107,7 +107,10 @@ async function generateHttpApp(report = () => {}, { completion, admission, trace
     report({ generation: args.chatId, atlas: context.includes('ficticio de 71'), memory: context.includes('Nimbo') });
     const send = content => args.res.write('data: ' + JSON.stringify({ content }) + '\n\n');
     const replace = content => args.res.write('data: ' + JSON.stringify({ replace: true, content }) + '\n\n');
-    const fail = options => require('../../src/services/ai/generate-sse-close').closeGenerateSseWithError(args.res, options);
+    const fail = options => {
+      args.onProviderFailure?.({ code: 'provider_failure' });
+      return require('../../src/services/ai/generate-sse-close').closeGenerateSseWithError(args.res, options);
+    };
     return control.reply({ ...details, send, replace, fail, signal: args.signal, progress: args.onProgress });
   };
   const generate = (body, cursor, signal) => h.api('/api/ai/generate', {

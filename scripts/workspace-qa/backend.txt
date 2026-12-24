@@ -636,3 +636,4 @@ tests/xlsx-safe-workbook.test.js
 tests/xlsx-surgical-edit.test.js
 tests/xlsx-workbook-validator.test.js
 tests/zod4-migration.test.js
+agent-run-outcome-http.test.js

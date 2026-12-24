@@ -637,6 +637,7 @@ export function AppSidebar() {
   const [pinnedChatOverrides, setPinnedChatOverrides] = React.useState<Record<string, boolean>>({})
   const [archivedChatIds, setArchivedChatIds] = React.useState<string[]>([])
   const [hiddenChatIds, setHiddenChatIds] = React.useState<string[]>([])
+  const [readFailures, setReadFailures] = React.useState<string[]>([])
   const [chatFolders, setChatFolders] = React.useState<Record<string, string>>({})
   const [namedChatFolders, setNamedChatFolders] = React.useState<string[]>([])
   const [folderDialogOpen, setFolderDialogOpen] = React.useState(false)
@@ -754,6 +755,7 @@ export function AppSidebar() {
       setPinnedChatIds(readPinnedChatIds())
       setArchivedChatIds(readArray("sira:archived-chat-ids"))
       setHiddenChatIds(readArray("sira:hidden-chat-ids"))
+      setReadFailures(readArray("sira:read-failures"))
       setChatFolders(parseChatFolderAssignments(readRecord(CHAT_FOLDERS_STORAGE_KEY)))
       setNamedChatFolders(parseChatFolderNameList(JSON.parse(localStorage.getItem(CHAT_FOLDER_NAMES_STORAGE_KEY) || "[]")))
       setScheduledChats(readRecord("sira:scheduled-chats"))
@@ -761,6 +763,7 @@ export function AppSidebar() {
       setPinnedChatIds([])
       setArchivedChatIds([])
       setHiddenChatIds([])
+      setReadFailures([])
       setChatFolders({})
       setNamedChatFolders([])
       setScheduledChats({})
@@ -790,6 +793,32 @@ export function AppSidebar() {
       return next
     })
   }, [])
+
+  const chatWork = (chat: any) => {
+    const stream = bgStreams.get(chat.id)
+    const thread = (chat.id === currentChatId && getCurrentChatSnapshot()?.messages) || chat.messages
+    const reply = lastAssistantMessage(thread)
+    return {
+      replyId: String(reply?.id || ""),
+      status: resolveChatWorkStatus({
+        streamStatus: stream?.status,
+        streamContent: stream?.partialContent,
+        activeTaskStatus: (chat as { activeTask?: { status?: string } | null }).activeTask?.status,
+        lastAssistant: reply,
+        lastMessageRole: lastMessageRole(thread),
+      }),
+    }
+  }
+
+  // Opening the chat answers the call of its red dot: the failure is in there.
+  const openChat = isAgentsHomePath(pathname) ? chats.find((chat) => chat.id === currentChatId) : undefined
+  const openWork = openChat && chatWork(openChat)
+  const failureOnScreen = openWork?.status === "error" ? openWork.replyId : ""
+  React.useEffect(() => {
+    if (!failureOnScreen) return
+    persistArrayState("sira:read-failures", setReadFailures, (current) =>
+      current.includes(failureOnScreen) ? current : [...current, failureOnScreen].slice(-200))
+  }, [failureOnScreen, persistArrayState])
 
   const deferChatMenuAction = React.useCallback((action: () => void) => {
     window.setTimeout(action, 0)
@@ -2163,16 +2192,8 @@ export function AppSidebar() {
                         const isEditing = editingChatId === chat.id
                         const { title: displayTitle } = getSidebarChatTitleParts(optimisticUpdates[chat.id] || chat.title)
                         const isTruncated = displayTitle.length > 25
-                        const stream = bgStreams.get(chat.id)
-                        const snapshot = chat.id === currentChatId ? getCurrentChatSnapshot() : null
-                        const thread = snapshot?.messages || chat.messages
-                        const workStatus = resolveChatWorkStatus({
-                          streamStatus: stream?.status,
-                          streamContent: stream?.partialContent,
-                          activeTaskStatus: (chat as { activeTask?: { status?: string } | null }).activeTask?.status,
-                          lastAssistant: lastAssistantMessage(thread),
-                          lastMessageRole: lastMessageRole(thread),
-                        })
+                        const work = chatWork(chat)
+                        const workStatus = work.status === "error" && readFailures.includes(work.replyId) ? "idle" : work.status
                         const workTitle =
                           workStatus === "working"
                             ? "Trabajo en progreso"

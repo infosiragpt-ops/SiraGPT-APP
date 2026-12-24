@@ -11,6 +11,7 @@
  * clarifying questions). A greeting like "¿en qué te ayudo hoy?" is not HITL.
  */
 
+import { agentOutcome } from "./chat/agent-outcome"
 import { publicLink } from "./chat/browser-reader"
 import { projectReviewDescriptor, type ProjectReview } from "./codex/project-review"
 
@@ -50,6 +51,7 @@ export type ChatDecisionRequest = {
 }
 
 export type ChatAssistantRef = {
+  id?: unknown
   chatId?: unknown
   content?: unknown
   metadata?: unknown
@@ -512,7 +514,7 @@ export function resolveChatWorkStatus(input: {
   // The network closing successfully does not imply that the task succeeded.
   if (!userAlreadyReplied) {
     const meta = asRecord(last?.agentMetadata)
-    const outcome = runStatus || (meta?.version === 1 && Array.isArray(meta.steps) ? asText(meta.status) : "")
+    const outcome = runStatus || (meta?.version === 1 && Array.isArray(meta.steps) ? agentOutcome(meta) : "")
     if (outcome === "failed" || task === "failed") return "error"
     if (outcome === "cancelled" || outcome === "interrupted" || task === "cancelled") return "idle"
   }

@@ -124,3 +124,4 @@ workspace-session-boundary.spec.ts
 workspace-startup.spec.ts
 workspace-upload-progress.spec.ts
 workspace-upload-receipt.spec.ts
+chat-failure-dot.spec.ts
