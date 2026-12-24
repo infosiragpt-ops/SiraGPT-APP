@@ -11,6 +11,9 @@
 
 export const OCR_LOW_CONFIDENCE = 72
 export const OCR_MIN_USEFUL_CHARS = 8
+export const MAX_OCR_CANVAS_SIDE = 2048
+export const MAX_OCR_CANVAS_PIXELS = 2_400_000
+export const DEFAULT_CLIENT_OCR_TIMEOUT_MS = 4500
 export const OCR_PLACEHOLDER_RE =
   /^(no text found in image|no text detected(?: in image pdf)?|no content available|binary file|file content could not be extracted)/i
 
@@ -73,6 +76,27 @@ export function pickUpscaleFactor(width: number, height: number): number {
   const area = width * height
   if (minSide > 0 && (minSide < 160 || maxSide < 720 || area < 90_000)) return 4
   return 3
+}
+
+/**
+ * Cap the upscaled OCR canvas so high-resolution photos/posters never expand
+ * into 10–18 MP main-thread Sauvola/deskew passes, while tiny text banners
+ * still retain their full upscale clarity.
+ */
+export function resolveCappedOcrDimensions(
+  srcW: number,
+  srcH: number,
+  requestedScale: number,
+): { width: number; height: number; scale: number } {
+  const safeW = Math.max(1, Math.round(srcW || 1))
+  const safeH = Math.max(1, Math.round(srcH || 1))
+  const baseScale = Math.max(0.1, requestedScale || 1)
+  const sideCapScale = MAX_OCR_CANVAS_SIDE / Math.max(safeW, safeH)
+  const pixelCapScale = Math.sqrt(MAX_OCR_CANVAS_PIXELS / (safeW * safeH))
+  const scale = Math.min(baseScale, sideCapScale, pixelCapScale)
+  const width = Math.max(1, Math.round(safeW * scale))
+  const height = Math.max(1, Math.round(safeH * scale))
+  return { width, height, scale }
 }
 
 export function shouldRetryOcr(confidence: number, usefulChars: number): boolean {
@@ -188,28 +212,55 @@ export function estimateDeskewAngle(gray: GrayBuffer): number {
   return bestAngle
 }
 
-function canvasToBlob(canvas: HTMLCanvasElement, type = "image/png"): Promise<Blob> {
+function canvasToBlob(canvas: HTMLCanvasElement, type = "image/png", signal?: AbortSignal): Promise<Blob> {
+  if (signal?.aborted) return Promise.reject(new Error("ocr_aborted"))
   return new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (blob) resolve(blob)
-      else reject(new Error("canvas_toblob_failed"))
-    }, type)
+    let settled = false
+    const finish = (cb: () => void) => {
+      if (settled) return
+      settled = true
+      signal?.removeEventListener("abort", onAbort)
+      cb()
+    }
+    const onAbort = () => finish(() => reject(new Error("ocr_aborted")))
+    try {
+      signal?.addEventListener("abort", onAbort, { once: true })
+      canvas.toBlob((blob) => {
+        finish(() => {
+          if (blob) resolve(blob)
+          else reject(new Error("canvas_toblob_failed"))
+        })
+      }, type)
+    } catch (error) {
+      finish(() => reject(error))
+    }
   })
 }
 
-function loadImageElement(source: Blob | File): Promise<HTMLImageElement> {
+function loadImageElement(source: Blob | File, signal?: AbortSignal): Promise<HTMLImageElement> {
+  if (signal?.aborted) return Promise.reject(new Error("ocr_aborted"))
   return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(source)
     const img = new Image()
-    img.onload = () => {
+    const url = URL.createObjectURL(source)
+    let settled = false
+    const finish = (cb: () => void) => {
+      if (settled) return
+      settled = true
+      signal?.removeEventListener("abort", onAbort)
+      img.onload = null
+      img.onerror = null
       URL.revokeObjectURL(url)
-      resolve(img)
+      cb()
     }
-    img.onerror = () => {
-      URL.revokeObjectURL(url)
-      reject(new Error("image_load_failed"))
+    const onAbort = () => finish(() => reject(new Error("ocr_aborted")))
+    try {
+      signal?.addEventListener("abort", onAbort, { once: true })
+      img.onload = () => finish(() => resolve(img))
+      img.onerror = () => finish(() => reject(new Error("image_load_failed")))
+      img.src = url
+    } catch (error) {
+      finish(() => reject(error))
     }
-    img.src = url
   })
 }
 
@@ -235,14 +286,15 @@ function writeGrayToImageData(gray: GrayBuffer, imageData: ImageData) {
 
 export async function preprocessImageForOcr(
   source: Blob | File,
-  opts: { scale?: number; binarize?: boolean; deskew?: boolean } = {},
+  opts: { scale?: number; binarize?: boolean; deskew?: boolean; signal?: AbortSignal } = {},
 ): Promise<OcrPreprocessResult> {
-  const img = await loadImageElement(source)
-  const scale = opts.scale ?? pickUpscaleFactor(img.naturalWidth || img.width, img.naturalHeight || img.height)
+  if (opts.signal?.aborted) throw new Error("ocr_aborted")
+  const img = await loadImageElement(source, opts.signal)
+  if (opts.signal?.aborted) throw new Error("ocr_aborted")
   const srcW = img.naturalWidth || img.width
   const srcH = img.naturalHeight || img.height
-  const width = Math.max(1, Math.round(srcW * scale))
-  const height = Math.max(1, Math.round(srcH * scale))
+  const requestedScale = opts.scale ?? pickUpscaleFactor(srcW, srcH)
+  const { width, height, scale } = resolveCappedOcrDimensions(srcW, srcH, requestedScale)
 
   const canvas = document.createElement("canvas")
   canvas.width = width
@@ -256,6 +308,7 @@ export async function preprocessImageForOcr(
   const gray = grayscaleFromImageData(imageData)
   const angle = opts.deskew === false ? 0 : estimateDeskewAngle(gray)
   if (opts.binarize !== false) applyAdaptiveThreshold(gray)
+  if (opts.signal?.aborted) throw new Error("ocr_aborted")
 
   if (angle !== 0) {
     const rotated = document.createElement("canvas")
@@ -270,14 +323,14 @@ export async function preprocessImageForOcr(
       rctx.translate(width / 2, height / 2)
       rctx.rotate((-angle * Math.PI) / 180)
       rctx.drawImage(canvas, -width / 2, -height / 2)
-      const blob = await canvasToBlob(rotated)
+      const blob = await canvasToBlob(rotated, "image/png", opts.signal)
       return { blob, width, height, scale, angle }
     }
   }
 
   writeGrayToImageData(gray, imageData)
   ctx.putImageData(imageData, 0, 0)
-  const blob = await canvasToBlob(canvas)
+  const blob = await canvasToBlob(canvas, "image/png", opts.signal)
   return { blob, width, height, scale, angle }
 }
 
@@ -316,57 +369,118 @@ async function createTesseractWorker(): Promise<TesseractWorkerLike | null> {
 
 export async function recognizeImageWithRetry(
   file: File,
-  opts: { minConfidence?: number } = {},
+  opts: {
+    minConfidence?: number
+    timeoutMs?: number
+    workerFactory?: () => Promise<TesseractWorkerLike | null>
+    preprocess?: (source: Blob | File, options?: { scale?: number; signal?: AbortSignal }) => Promise<{ blob: Blob; scale: number }>
+  } = {},
 ): Promise<ClientOcrResult> {
   const minConfidence = opts.minConfidence ?? OCR_LOW_CONFIDENCE
-  const worker = await createTesseractWorker()
-  if (!worker) {
-    return { text: "", confidence: 0, retries: 0, scale: 1, usefulChars: 0, accepted: false }
+  const timeoutMs = typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs)
+    ? Math.max(50, opts.timeoutMs)
+    : DEFAULT_CLIENT_OCR_TIMEOUT_MS
+  const deadline = Date.now() + timeoutMs
+  const emptyResult: ClientOcrResult = { text: "", confidence: 0, retries: 0, scale: 1, usefulChars: 0, accepted: false }
+  const makeWorker = opts.workerFactory ?? createTesseractWorker
+  const prepareImage = opts.preprocess ?? preprocessImageForOcr
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null
+
+  let worker: TesseractWorkerLike | null = null
+  let timedOut = false
+  let timer: ReturnType<typeof setTimeout> | null = null
+
+  const terminateTarget = (target: TesseractWorkerLike | null) => {
+    if (!target) return
+    try { void Promise.resolve(target.terminate()).catch(() => {}) } catch { /* ignore */ }
   }
 
-  const runPass = async (source: Blob | File, scale: number) => {
-    const { data } = await worker.recognize(source)
-    const text = normalizeOcrText(data?.text || "")
-    const confidence = Number(data?.confidence || 0)
-    const usefulChars = usefulOcrCharCount(text)
-    return {
-      text,
-      confidence,
-      retries: 0,
-      scale,
-      usefulChars,
-      accepted: !isWeakOcrText(text, confidence) && confidence >= minConfidence,
-    }
+  const terminateWorker = () => {
+    const active = worker
+    worker = null
+    terminateTarget(active)
   }
+
+  const work = (async (): Promise<ClientOcrResult> => {
+    try {
+      const created = await makeWorker()
+      if (timedOut) {
+        terminateTarget(created)
+        return emptyResult
+      }
+      worker = created
+      if (!worker) return emptyResult
+
+      const runPass = async (source: Blob | File, scale: number) => {
+        if (!worker || timedOut) return emptyResult
+        const { data } = await worker.recognize(source)
+        const text = normalizeOcrText(data?.text || "")
+        const confidence = Number(data?.confidence || 0)
+        const usefulChars = usefulOcrCharCount(text)
+        return {
+          text,
+          confidence,
+          retries: 0,
+          scale,
+          usefulChars,
+          accepted: !isWeakOcrText(text, confidence) && confidence >= minConfidence,
+        }
+      }
+
+      const prepared = await prepareImage(file, { signal: controller?.signal })
+      if (timedOut) return emptyResult
+      let best = await runPass(prepared.blob, prepared.scale)
+      let retries = 0
+      const remainingMs = deadline - Date.now()
+      if (!timedOut && remainingMs >= 1500 && (shouldRetryOcr(best.confidence, best.usefulChars) || !best.accepted)) {
+        retries += 1
+        const enlarged = await prepareImage(file, { scale: Math.max(4, prepared.scale + 1), signal: controller?.signal })
+        if (timedOut) return best
+        const second = await runPass(enlarged.blob, enlarged.scale)
+        if (second.usefulChars > best.usefulChars || second.confidence > best.confidence) {
+          best = second
+        }
+      }
+      return { ...best, retries }
+    } catch {
+      return emptyResult
+    } finally {
+      terminateWorker()
+    }
+  })()
+
+  const timeoutPromise = new Promise<ClientOcrResult>((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      controller?.abort()
+      terminateWorker()
+      resolve(emptyResult)
+    }, timeoutMs)
+  })
 
   try {
-    const prepared = await preprocessImageForOcr(file)
-    let best = await runPass(prepared.blob, prepared.scale)
-    let retries = 0
-    if (shouldRetryOcr(best.confidence, best.usefulChars) || !best.accepted) {
-      retries += 1
-      const enlarged = await preprocessImageForOcr(file, { scale: Math.max(4, prepared.scale + 1) })
-      const second = await runPass(enlarged.blob, enlarged.scale)
-      if (second.usefulChars > best.usefulChars || second.confidence > best.confidence) {
-        best = second
-      }
-    }
-    return { ...best, retries }
-  } catch {
-    return { text: "", confidence: 0, retries: 0, scale: 1, usefulChars: 0, accepted: false }
+    return await Promise.race([work, timeoutPromise])
   } finally {
-    try { await worker.terminate() } catch { /* ignore */ }
+    if (timer !== null) clearTimeout(timer)
   }
 }
 
-export async function enrichImageFilesWithClientOcr<T extends { file?: File; type?: string; mimeType?: string; extractedText?: unknown; ocr?: { confidence?: number } }>(
+export async function enrichImageFilesWithClientOcr<T extends { file?: File; type?: string; mimeType?: string; extractedText?: unknown; ocr?: { confidence?: number; provider?: string } }>(
   files: T[],
-  opts: { force?: boolean; prompt?: string } = {},
+  opts: {
+    force?: boolean
+    prompt?: string
+    timeoutMs?: number
+    recognize?: (file: File, options?: { timeoutMs?: number }) => Promise<ClientOcrResult>
+  } = {},
 ): Promise<T[]> {
   const wantsOcr = opts.force || looksLikeTranscriptionRequest(opts.prompt || "")
+  const recognize = opts.recognize ?? recognizeImageWithRetry
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_CLIENT_OCR_TIMEOUT_MS
   if (!wantsOcr && !opts.force) {
     return Promise.all(files.map(async (entry) => {
       if (!isImageEntry(entry)) return entry
+      if (entry.ocr?.provider === "tesseract.js") return entry
       if (!isWeakOcrText(entry.extractedText, entry.ocr?.confidence)) return entry
       return runOne(entry)
     }))
@@ -377,7 +491,7 @@ export async function enrichImageFilesWithClientOcr<T extends { file?: File; typ
     const source = entry.file
     if (!(source instanceof File)) return entry
     try {
-      const result = await recognizeImageWithRetry(source)
+      const result = await recognize(source, { timeoutMs })
       if (!result.text) return entry
       return {
         ...entry,

@@ -324,7 +324,8 @@ function withTimeout(promise, ms) {
  *   - pipeline still working → wait for ITS text, at most `imageTextWaitMs`
  *     (0 = don't wait: the pixels go to the vision model anyway);
  *   - pipeline done → use its text; never re-OCR what it already tried;
- *   - no pipeline record (legacy rows) → one bounded OCR pass, shared by
+ *   - no pipeline record (a picture drawn by the chat, legacy rows) → none in
+ *     a turn that does not wait; elsewhere one bounded OCR pass, shared by
  *     concurrent requests.
  */
 async function ensureImageOcr(prisma, row, userId, { imageTextWaitMs } = {}) {
@@ -339,6 +340,7 @@ async function ensureImageOcr(prisma, row, userId, { imageTextWaitMs } = {}) {
   }
   if (hasUsefulExtractedText(pipeline.text)) return { ...row, extractedText: pipeline.text };
   if (pipeline.stage) return row; // the pipeline already ran and found no useful text
+  if (imageTextWaitMs === 0) return row;
   const filePath = resolveStoredFilePath(row, userId);
   if (!filePath) return row;
 
@@ -1169,7 +1171,11 @@ async function buildUploadedFileContext(prisma, {
   const metaById = new Map(normalizedMeta.map((m) => [String(m.id), m]));
   const rows = await loadFileRows(prisma, userId, ids);
   const ocrRows = await mapWithLimit(rows, (row) => ensureImageOcr(prisma, row, userId, { imageTextWaitMs }));
-  const enrichedRows = (await mapWithLimit(ocrRows, (row) => ensureDocumentAnalysis(prisma, row, userId)))
+  // ensureImageOcr settled the pictures: analyzing one without text read it
+  // again, up to 20 s, while the person waited for the answer.
+  const enrichedRows = (await mapWithLimit(ocrRows, (row) => (isImageFile(row) && !hasUsefulExtractedText(row.extractedText)
+    ? row
+    : ensureDocumentAnalysis(prisma, row, userId))))
     .map((row) => {
       const clientRel = metaById.get(String(row.id))?.relativePath || row.relativePath || null;
       return clientRel ? { ...row, relativePath: clientRel } : row;

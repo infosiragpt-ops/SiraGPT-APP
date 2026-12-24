@@ -9,11 +9,14 @@ Lee primero `CLAUDE.md` y `AGENTS.md`: sus reglas mandan sobre esta guía. **Bor
 
 La primera parte ya está publicada: Luis fusionó el
 [PR 1166](https://github.com/infosiragpt-ops/SiraGPT-APP/pull/1166) el 24 de diciembre (imágenes solo por texto,
-escritura sin demora en chats largos, Word más fiable, mensajes normales que ya no van al agente de documentos).
+escritura sin demora en chats largos, Word más fiable, mensajes normales que ya no van al agente de documentos) y pidió
+publicar aparte el [PR 1169](https://github.com/infosiragpt-ops/SiraGPT-APP/pull/1169) («agrega la web abajo» junto a una
+imagen ya no se rechaza como programación, y preguntar por una imagen no espera a que se lea su texto). La rama ya
+contiene los dos y el [PR 1167](https://github.com/infosiragpt-ops/SiraGPT-APP/pull/1167).
 
 | Commit | Qué trae | Estado |
 |---|---|---|
-| `fix(agentes): responder a una imagen…` | Una respuesta a una imagen siempre trabaja sobre ella. **Corrige un fallo que ya está en producción** | Terminado |
+| `fix(agentes): responder a una imagen…` | Primera versión del arreglo del PR 1169, ya reemplazada por la publicada | Nada que hacer |
 | `feat(agentes): el modo junto a la barra lateral…` | Pantalla nueva: modo junto a «Contraer barra lateral», un navegador, sin memoria en el chat | Terminado. Faltan las comprobaciones de la sección 4 |
 | `test(e2e): …` | Arreglo del simulador de una prueba de navegador | Terminado |
 | `feat(coding): motor de opencode…` | Proceso del motor, su enlace con el proyecto y el agente del ejecutor | **A medias y sin conectar**: ningún archivo de producción lo usa |
@@ -25,9 +28,8 @@ el sí explícito de Luis (cada squash-merge a `production-main` se publica solo
 
 ## 2. Pedidos de Luis y lo que falta de cada uno
 
-1. **Imágenes por texto, «crea un excelente…», demora al escribir, Word**: publicado con el PR 1166. En esta rama
-   queda el arreglo de las respuestas a una imagen («agrega la web abajo» contestaba «La programación no está habilitada
-   para esta cuenta»).
+1. **Imágenes por texto, «crea un excelente…», demora al escribir, Word, respuestas a una imagen**: publicado con los
+   PR 1166 y 1169.
 2. **«pantalla mas minimalista … solo debe haber un navegador»**: hecho, sin publicar.
 3. **«absolutamente todas las tareas se deben trabajar en la nube, tanto de chat agéntico como de coding»**: estudiado,
    casi sin empezar. Sección 3.
@@ -137,4 +139,4 @@ decisión de Luis, igual que cualquier variable de entorno nueva.
 - Un archivo de interfaz tocado exige `npm run -s ui-lock:update` y subir `docs/UI_LOCK_HASHES.txt`.
 - `next dev` sirve una hoja de estilos vieja hasta `rm -rf .next/cache/webpack`; valida la pantalla con `next build`.
 - El PR se fusiona con squash y la rama se borra. Para seguir, se reinicia desde `production-main`.
-- Hay PR abiertos de otras sesiones que tocan lo mismo: 1159, 1154 y 1155.
+- Antes de tocar el compositor, mira los PR abiertos de otras sesiones: a veces cambian lo mismo.

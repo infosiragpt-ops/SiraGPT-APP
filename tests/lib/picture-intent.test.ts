@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import type { PictureVerdict } from "@/lib/api"
-import { readPictureTurn } from "@/lib/chat/picture-intent"
+import { codeWordsMeanPicture, readPictureTurn } from "@/lib/chat/picture-intent"
 
 const drawn = { id: "a1", role: "ASSISTANT", content: "", files: [{ type: "image", fileId: "gato-1", url: "/uploads/gato.png" }] }
 const said = (content: string, role = "USER") => ({ id: content, role, content })
@@ -57,5 +57,40 @@ describe("what a message wants with a picture", () => {
     const later = (n: number) => Array.from({ length: n }, (_, i) => said(`mensaje ${i}`, i % 2 ? "ASSISTANT" : "USER"))
     expect((await read("mas grande", { messages: [drawn, ...later(5)] })).asked).toBe(true)
     expect((await read("mas grande", { messages: [drawn, ...later(6)] })).asked).toBe(false)
+  })
+})
+
+describe("words of programming beside a picture", () => {
+  const beside = (text: string, turn: Partial<Parameters<typeof codeWordsMeanPicture>[1]> = {}) =>
+    codeWordsMeanPicture(text, { replied: false, files: [], messages: [drawn], hasProject: false, ...turn })
+  const photo = { id: "foto-1", fileId: "foto-1", name: "foto.png", type: "image/png" }
+  const changes = [
+    "agrega la web www.mitienda.com abajo", "agrega el correo y la pagina web", "cambia el nombre de la app", "cambia la web por www.mitienda.com",
+    'agrega "descarga la app" abajo', "agrega el logo de github", "corrige la web, es www.mitienda.com", "revisa si la web se lee bien",
+    "haz otro igual pero con la web www.mitienda.com", "haz la web más grande", "genera otra versión con el nombre de la app",
+  ]
+
+  it("is about the picture: replied to, attached or still in view, with no software to change", () => {
+    for (const text of changes) {
+      expect(beside(text), text).toBe(true)
+      expect(beside(text, { files: [photo], messages: [] }), text).toBe(true)
+      expect(beside(text, { replied: true, messages: [], hasProject: true }), text).toBe(true)
+    }
+    expect(beside("cambia el nombre de la app", { messages: [drawn, said("gracias"), said("De nada.", "ASSISTANT")] })).toBe(true)
+  })
+
+  it("is still software with a project, a repository, code or something to build", () => {
+    for (const text of changes) {
+      expect(beside(text, { hasProject: true }), text).toBe(false)
+      expect(beside(text, { messages: [said("hola"), said("Hola.", "ASSISTANT")] }), text).toBe(false)
+      expect(beside(text, { files: [photo, { id: "z1", name: "tienda.zip", type: "application/zip" }] }), text).toBe(false)
+    }
+    for (const text of [
+      "crea una pagina web para mi tienda", "hazme una app de tareas", "crea una landing page con esta foto", "desarrolla un sistema de ventas en python",
+      "revisa el repositorio https://github.com/acme/tienda", "corrige este codigo:\n```js\nconst a = 1\n```",
+    ]) {
+      expect(beside(text), text).toBe(false)
+      expect(beside(text, { files: [photo], messages: [] }), text).toBe(false)
+    }
   })
 })

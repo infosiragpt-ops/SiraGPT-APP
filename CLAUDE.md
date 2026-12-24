@@ -2980,6 +2980,9 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
 - **¿Cambia la foto o el Word?** (`lib/document-sandbox-routing.ts`): con una foto adjunta o más nueva que el documento
   del chat, el cambio va a la foto, salvo que el mensaje nombre el documento («el título del word», «el párrafo 3») o
   la ponga dentro («pon mi logo en el encabezado»).
+- **Palabras de programación junto a una imagen** («agrega la web abajo», «cambia el nombre de la app»): si el chat no
+  tiene proyecto, las lee el modelo elegido (`codeWordsMeanPicture`) y el servidor no las rechaza
+  (`chat-coding-workspace.isAboutPicture`). Con proyecto, repositorio o código pegado siguen en programación.
 - **En el chat**: «crea un cuento y dibújalo» lo hace la herramienta de imagen del bucle (`agents/image-directive.js`),
   una vez por turno y solo con plan de pago. Dibuja una NUEVA salvo que el mensaje parta de la que hay a la vista
   (`startsFromPicture`). Si no sale, el texto se entrega con el motivo en palabras (`pictureFailure`; el error del

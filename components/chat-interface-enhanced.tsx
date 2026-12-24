@@ -265,7 +265,7 @@ import MessageComponent from "./message-component"
 import { useMediaDeliveryProgress } from "@/hooks/use-media-delivery-progress"
 import { pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf } from "@/lib/media-delivery-refresh"
 import { asksAboutPicture } from '@/lib/chat/image-followup'
-import { readPictureTurn } from '@/lib/chat/picture-intent'
+import { codeWordsMeanPicture, readPictureTurn } from '@/lib/chat/picture-intent'
 import { imageAssetsFromMessages, type WorkspaceImage } from '@/lib/image-workspace'
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
 import { ErrorBoundary } from "./error-boundary"
@@ -9307,7 +9307,7 @@ But first, you need to connect your Spotify account securely using the button be
             chunkTemps.forEach(tf => {
               const mergedFile = merged.find((file: any) => file.tempId === tf.tempId);
               if (!mergedFile || !(tf.file instanceof File) || !String(tf.type || "").startsWith("image/")) return;
-              void recognizeImageWithRetry(tf.file).then((ocr) => {
+              void recognizeImageWithRetry(tf.file, { timeoutMs: 4500 }).then((ocr) => {
                 if (!ocr.text || !visit.current()) return;
                 setUploadedFiles((cur: any[]) => {
                   if (!visit.current()) return cur
@@ -10631,9 +10631,8 @@ But first, you need to connect your Spotify account securely using the button be
     const codingIntent = detectCodingIntent(msg, {
       hasWorkspace: Boolean(codeWorkspace),
       hasAttachments: composerFiles.length > 0,
-      // «crea un logo para mi app» asks for a picture, not for a software project, and a reply to one
-      // («agrega la web abajo», «cambia el nombre de la app») is about what it shows.
-      modality: replyTarget || (choices.workspaceMode !== 'coding' && isPictureRequest(msg)) ? 'image'
+      // «crea un logo para mi app» asks for a picture, not for a software project.
+      modality: choices.workspaceMode !== 'coding' && isPictureRequest(msg) ? 'image'
         : isVideoGenerationActive || chatType === 'video' ? 'video'
           : isVoiceGenerationActive ? 'voice' : isMusicGenerationActive ? 'music' : null,
     });
@@ -10645,8 +10644,13 @@ But first, you need to connect your Spotify account securely using the button be
       && !isWordConnectorActive && !isExcelConnectorActive && !isGmailActive
       && !isGoogleCalendarActive && !isGoogleDriveActive && !isSpotifyActive && !isComputerUseActive
       && !slash && !selectedReaderTurn && isExplicitGithubConnectRequest(msg);
-    const codingWorkspace = !researchCommand && !summarizing && (!goalCommand || choices.workspaceMode === "coding") && choices.workspaceMode !== "chat" && !turnWebSearch && !githubConnectionRequest && codingIntent.active && !isWordConnectorActive && !isExcelConnectorActive
+    const wantsCode = !researchCommand && !summarizing && (!goalCommand || choices.workspaceMode === "coding") && choices.workspaceMode !== "chat" && !turnWebSearch && !githubConnectionRequest && codingIntent.active && !isWordConnectorActive && !isExcelConnectorActive
       && !isGmailActive && !isGoogleCalendarActive && !isGoogleDriveActive && !isSpotifyActive && !isComputerUseActive;
+    // Beside a picture, «agrega la web abajo» is read first by the picked model.
+    const codingWorkspace = wantsCode && !codeWordsMeanPicture(msg, {
+      replied: Boolean(replyTarget), files: composerFiles, messages: currentChat?.messages || [],
+      hasProject: Boolean(codeWorkspace) || choices.workspaceMode === 'coding',
+    });
     // A turn about a recording — the attached audio/video, or this chat's
     // latest media batch («quiero la transcripción de este video», «resume la
     // clase», «ponlo en word») — is decided here, before any tool mode or
@@ -10964,23 +10968,6 @@ But first, you need to connect your Spotify account securely using the button be
       return; // Stop further execution
     }
     let filesToSend = composerFiles.length ? [...composerFiles] : mediaFollowupFiles;
-    const imageAttachments = filesToSend.filter((file: any) =>
-      String(file?.type || file?.mimeType || "").startsWith("image/"),
-    );
-    if (imageAttachments.length > 0) {
-      const wantsTranscription = looksLikeTranscriptionRequest(msg);
-      const weakOcr = imageAttachments.some((file: any) =>
-        isWeakOcrText(file?.extractedText, file?.ocr?.confidence),
-      );
-      if (wantsTranscription || weakOcr) {
-        try {
-          filesToSend = await enrichImageFilesWithClientOcr(filesToSend, {
-            prompt: msg,
-            force: wantsTranscription,
-          });
-        } catch { /* client OCR is best-effort before the model answers */ }
-      }
-    }
     const targetVideoDurationSnapshot = queuedSend ? null : targetVideoDurationSeconds;
     const markedImage = filesToSend.find((file: any) => file?.editRegion);
     const imageEditTarget = markedImage ? {
@@ -11781,8 +11768,10 @@ But first, you need to connect your Spotify account securely using the button be
       // Words about a picture, with or without another picture: the chat sees
       // it, and it has the tool to draw.
       const chatWithPicture = picture?.kind === 'about' || picture?.kind === 'both';
+      // Words that turned out not to be about a picture keep their own way.
+      const programs = wantsCode && (!picture || picture.kind === 'words');
       reading = true;
-      const classified = codingWorkspace || githubConnectionRequest || summarizing || (turnWebSearch && !filesToSend.length) || chatWithPicture ? 'text' : drawsHere ? 'image' : await aiService.classifyIntent(
+      const classified = programs || githubConnectionRequest || summarizing || (turnWebSearch && !filesToSend.length) || chatWithPicture ? 'text' : drawsHere ? 'image' : await aiService.classifyIntent(
         msg,
         routingMessages,
         intentController.signal
@@ -11821,6 +11810,24 @@ But first, you need to connect your Spotify account securely using the button be
       let deliverySucceeded = true;
       const runContextPipeline = async (pipelineIntent: ChatIntent) => {
         if (tracked) tracked.dispatching = true
+        const imageAttachments = filesToSend.filter((file: any) =>
+          String(file?.type || file?.mimeType || "").startsWith("image/"),
+        );
+        if (imageAttachments.length > 0) {
+          const wantsTranscription = looksLikeTranscriptionRequest(msg);
+          const weakOcr = imageAttachments.some((file: any) =>
+            isWeakOcrText(file?.extractedText, file?.ocr?.confidence),
+          );
+          if (wantsTranscription || weakOcr) {
+            try {
+              filesToSend = await enrichImageFilesWithClientOcr(filesToSend, {
+                prompt: msg,
+                force: wantsTranscription,
+                timeoutMs: 4500,
+              });
+            } catch { /* client OCR is best-effort before the model answers */ }
+          }
+        }
         const pins = choices.pinnedAppIds || []
         const webSearchSettings = turnWebSearch ? { webSearchMode: 'dedicated' as const } : {}
         const skillSettings = pickedSkills.length ? { skills: pickedSkills } : {}
@@ -11833,7 +11840,7 @@ But first, you need to connect your Spotify account securely using the button be
             onCreated: (id, background) => bindCreatedChat(id, provisionalChatId, background),
             accessRevision: turnRevision,
             workspaceMode: choices.workspaceMode,
-            codingWorkspace,
+            codingWorkspace: programs,
             answerOnly: summarizing,
             ...webSearchSettings,
             ...skillSettings,
@@ -11859,7 +11866,7 @@ But first, you need to connect your Spotify account securely using the button be
             mentionedApps: mentionPayload.mentionedApps,
             accessRevision: turnRevision,
             workspaceMode: choices.workspaceMode,
-            codingWorkspace,
+            codingWorkspace: programs,
             answerOnly: summarizing,
             pinnedAppIds: pins,
           });
