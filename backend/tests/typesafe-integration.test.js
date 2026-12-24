@@ -102,7 +102,7 @@ test('source pins: admin connections, bridge, health, gateway manifest, route au
   const aiService = read('src/services/ai-service.js');
   assert.match(aiService, /if \(\/\^typesafe\$\/i\.test\(String\(provider \|\| ''\)\)\) \{[\s\S]{0,600}streamTypeSafeDecision\(/);
   const stream = read('src/services/agentic-chat-stream.js');
-  assert.match(stream, /decideWithJevTool\];/);
+  assert.match(stream, /decideWithJevTool\]/);
   const selector = read('src/services/agents/tool-selector.js');
   assert.match(selector, /'decide_with_jev'\]\);/);
   const ctx = read('src/services/context-window.js');

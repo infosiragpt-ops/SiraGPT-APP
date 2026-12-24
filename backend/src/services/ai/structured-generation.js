@@ -19,6 +19,7 @@ function publicGenerationError(error, signal) {
     return { code: 'E_CANCELLED', error: 'Solicitud cancelada.' };
   }
   if (error?.code === 'E_CONTENT') return { code: 'E_CONTENT', error: outputError().message };
+  if (error?.code === 'E_RENDER') return { code: 'E_RENDER', error: error.message };
   const reason = error?.code === 'PROVIDER_CONNECTION_UNAVAILABLE' ? 'unconfigured' : failureCauseFor(error);
   return {
     code: reason === 'billing' || reason === 'rate_limit' ? 'E_QUOTA' : 'E_PROVIDER',

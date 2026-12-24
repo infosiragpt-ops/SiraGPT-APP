@@ -157,73 +157,46 @@ async function callLlm({ prompt, model, signal, clientOptions }) {
     temperature: 0.25, maxTokens: 4000, validate: validateViz });
 }
 
-// Minimal Python prelude — imports are the snippet's responsibility.
+const FIGURE = 'viz-out.png';
+
+// The script saves its figure where it likes and usually closes it, so every
+// save is redirected to the one file that is read back.
 const MATPLOTLIB_PREFIX = `
 import matplotlib
 matplotlib.use("Agg")
+import matplotlib.figure as _figure
+_save = _figure.Figure.savefig
+def _save_here(self, *_args, **options):
+    options.update(format="png", dpi=150, transparent=False)
+    return _save(self, "${FIGURE}", **options)
+_figure.Figure.savefig = _save_here
 `.trimStart();
+const MATPLOTLIB_SUFFIX = `
+import os as _os, matplotlib.pyplot as _plt
+if not _os.path.exists("${FIGURE}") and _plt.get_fignums():
+    _plt.gcf().savefig("${FIGURE}", bbox_inches="tight")
+`;
 
-async function renderMatplotlib(python) {
-  const source = MATPLOTLIB_PREFIX + python;
+const drawError = (message) => Object.assign(new Error(message), { code: 'E_RENDER' });
+
+/** The PNG as a data URL, or why the script did not draw it. */
+async function drawFigure(python, signal) {
   const result = await run({
     language: 'python',
-    source,
-    timeoutMs: 20_000,
+    source: MATPLOTLIB_PREFIX + python + MATPLOTLIB_SUFFIX,
+    timeoutMs: 30_000,
+    collect: [FIGURE],
+    signal,
   });
-  if (result.timedOut) {
-    return { ok: false, error: 'timeout rendering matplotlib' };
-  }
-  // The snippet writes /tmp/viz-out.png. We read it back — but the
-  // sandbox forces HOME=/tmp and runs in its own temp dir, so the
-  // snippet needs to save relative. Standardise on "viz-out.png"
-  // next to main.py; the sandbox cleans up after itself so we must
-  // inline the read and base64-encode it from Python before the
-  // subprocess exits.
-  //
-  // Easiest fix: rewrite the snippet to print the base64 PNG at the
-  // end instead of writing to disk. We do this transparently here
-  // so the LLM can keep its natural "savefig; plt.close()" idiom.
-  const instrumented = MATPLOTLIB_PREFIX + python + `
-import io, base64, sys
-buf = io.BytesIO()
-# matplotlib may have called savefig already; in that case the
-# current figure is closed and we re-render to buf from the last
-# active axes via plt.gcf(). If no figure exists, emit a 1x1 png.
-try:
-    import matplotlib.pyplot as _plt
-    _fig = _plt.gcf()
-    _fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
-except Exception as _e:
-    from PIL import Image
-    Image.new("RGB",(1,1),"white").save(buf, format="PNG")
-sys.stdout.write("__PNG_B64__" + base64.b64encode(buf.getvalue()).decode("ascii"))
-`;
-  const result2 = await run({
-    language: 'python',
-    source: instrumented,
-    timeoutMs: 20_000,
-  });
-  if (result2.timedOut) return { ok: false, error: 'timeout' };
-  const out = result2.stdout || '';
-  const marker = out.lastIndexOf('__PNG_B64__');
-  if (marker === -1) {
-    return {
-      ok: false,
-      error: result2.stderr || 'matplotlib produced no output',
-      stderr: result2.stderr,
-    };
-  }
-  const b64 = out.slice(marker + '__PNG_B64__'.length).trim();
-  return {
-    ok: true,
-    imageDataUrl: `data:image/png;base64,${b64}`,
-    stdout: out.slice(0, marker).trim(),
-    stderr: result2.stderr,
-  };
+  signal?.throwIfAborted();
+  if (result.unavailable) throw drawError('Ahora mismo no puedo dibujar gráficos. Inténtalo de nuevo en unos minutos.');
+  const png = result.collected?.[FIGURE];
+  if (png?.length) return { imageUrl: `data:image/png;base64,${png.toString('base64')}` };
+  return { failure: result.timedOut ? 'The script did not finish within 30 seconds.' : result.stderr.slice(-2000) || 'The script saved no figure.' };
 }
 
 // Build the persisted message body. Returns { content, files }.
-function buildArtefact({ parsed, renderedPng, renderStderr }) {
+function buildArtefact({ parsed, imageUrl }) {
   const { format, title, explanation, payload } = parsed;
   const base = {
     type: 'viz',
@@ -234,7 +207,7 @@ function buildArtefact({ parsed, renderedPng, renderStderr }) {
   let file;
   switch (format) {
     case 'matplotlib':
-      file = { ...base, imageUrl: renderedPng, pythonCode: payload?.python };
+      file = { ...base, imageUrl, pythonCode: payload?.python };
       break;
     case 'plotly':
       file = { ...base, data: payload?.data, layout: payload?.layout };
@@ -259,55 +232,49 @@ function buildArtefact({ parsed, renderedPng, renderStderr }) {
     '',
     explanation || '',
   ];
-  if (renderStderr && format === 'matplotlib' && !renderedPng) {
-    contentLines.push('', '_⚠ No fue posible renderizar la figura — ver detalles._');
-  }
   return { content: contentLines.filter(Boolean).join('\n'), file };
 }
 
-async function generateViz({ prompt, model, signal, clientOptions }) {
-  const parsed = await callLlm({ prompt, model, signal, clientOptions });
-  let renderedPng = null;
-  let renderStderr = null;
+async function* makeViz({ prompt, model, signal, clientOptions }) {
+  yield { type: 'stage', label: 'Diseñando el gráfico', pct: 15 };
+  let parsed = await callLlm({ prompt, model, signal, clientOptions });
+  let figure = {};
   if (parsed.format === 'matplotlib') {
-    const python = parsed.payload?.python;
-    if (python && python.trim()) {
-      const r = await renderMatplotlib(python);
-      if (r.ok) renderedPng = r.imageDataUrl;
-      else renderStderr = r.error || r.stderr;
+    yield { type: 'stage', label: 'Dibujando el gráfico', pct: 60 };
+    figure = await drawFigure(parsed.payload.python, signal);
+    if (figure.failure) {
+      yield { type: 'stage', label: 'Corrigiendo el gráfico', pct: 75 };
+      parsed = await callLlm({ model, signal, clientOptions, prompt: [
+        prompt,
+        'Your previous answer failed when its script ran. Return the complete corrected JSON.',
+        `SCRIPT:\n${parsed.payload.python}`,
+        `ERROR:\n${figure.failure}`,
+      ].join('\n\n') });
+      figure = parsed.format === 'matplotlib' ? await drawFigure(parsed.payload.python, signal) : {};
+      if (figure.failure) {
+        console.error('[viz] the figure could not be drawn:', figure.failure.slice(-300));
+        throw drawError('No pude dibujar el gráfico. Inténtalo de nuevo o pídelo con otro tipo de gráfico.');
+      }
     }
   }
-  const { content, file } = buildArtefact({ parsed, renderedPng, renderStderr });
-  return { parsed, content, file, renderStderr };
+  return { parsed, ...buildArtefact({ parsed, imageUrl: figure.imageUrl }) };
+}
+
+async function generateViz(options) {
+  const steps = makeViz(options);
+  let step = await steps.next();
+  while (!step.done) step = await steps.next();
+  return step.value;
 }
 
 // Streaming variant for the SSE route.
-async function* streamViz({ prompt, model, signal, clientOptions }) {
-  yield { type: 'stage', label: 'Analizando la solicitud', pct: 5 };
-  let parsed;
+async function* streamViz(options) {
   try {
-    yield { type: 'stage', label: 'Eligiendo renderizador', pct: 15 };
-    parsed = await callLlm({ prompt, model, signal, clientOptions });
+    const { parsed, content, file } = yield* makeViz(options);
+    yield { type: 'final', content, file, format: parsed.format };
   } catch (err) {
-    yield { type: 'error', ...publicGenerationError(err, signal) };
-    return;
+    yield { type: 'error', ...publicGenerationError(err, options.signal) };
   }
-  yield { type: 'stage', label: `Formato: ${parsed.format}`, pct: 40 };
-
-  let renderedPng = null;
-  let renderStderr = null;
-  if (parsed.format === 'matplotlib') {
-    yield { type: 'stage', label: 'Renderizando con matplotlib', pct: 60 };
-    const python = parsed.payload?.python;
-    if (python && python.trim()) {
-      const r = await renderMatplotlib(python);
-      if (r.ok) renderedPng = r.imageDataUrl;
-      else renderStderr = r.error || r.stderr;
-    }
-  }
-  yield { type: 'stage', label: 'Compilando artefacto', pct: 92 };
-  const { content, file } = buildArtefact({ parsed, renderedPng, renderStderr });
-  yield { type: 'final', content, file, format: parsed.format };
 }
 
 module.exports = { generateViz, streamViz, clientForModel };

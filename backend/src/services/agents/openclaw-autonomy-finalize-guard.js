@@ -63,7 +63,7 @@ function validateOpenClawAutonomyFinalize(openclawRuntimeProfile, {
         type: 'record_runtime_evidence',
         priority: 'critical',
         phaseId: null,
-        tools: requiresTests ? ['run_tests'] : ['host_file'],
+        tools: requiresTests ? ['run_tests'] : ['bash_exec'],
         reason: 'openclaw_runtime_evidence_required',
         checkpoint: null,
       }],

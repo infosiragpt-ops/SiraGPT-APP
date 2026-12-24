@@ -3064,6 +3064,21 @@ documento con el modelo seleccionado…».
   casos en `openai-sampling-params`, `agent-runner-create-routing`, `agent-runner-office-delivery` y
   `tests/document-sandbox-client.test.ts`.
 
+## Ningún código ajeno corre en el servidor (added 2026-12-24)
+
+El contenedor de la API guarda las claves de los proveedores, la base de datos y los archivos de todos. El código que
+escribe una persona o un modelo corre en el sandbox aislado o no corre:
+- `agents/code-sandbox.js` `run()` es la única puerta (gráficas, cálculos, tests, agentes de código): en producción va a
+  `runIsolated`; el runner del host queda para desarrollo. Mismo interruptor de siempre (`SIRAGPT_CODE_SANDBOX`). No
+  lanzar `python`/`node`/`bash` con código ajeno por otra vía.
+- `host_bash`, `host_file`, `clone_project`, `list_dir`, `glob_files` y `code_grep` no se ofrecen en producción a nadie
+  (chat, subagentes, tareas programadas): `chat-tool-policy.offeredTools`. Un repositorio se trabaja con `project_*`.
+- La compilación de un proyecto (`hosting/build.service.js`), el shell de `sira-code` y el backend `local` del router de
+  sandbox responden con un error claro en producción. `/api/compute`, que nadie usaba, se retiró.
+- **Gráficas con Python** (`viz-generator.js`): la figura se lee del archivo que guardó el script. Si falla, el mismo
+  modelo lo corrige una vez con el error; si vuelve a fallar, el turno lo dice (`E_RENDER`), nunca una tarjeta vacía.
+- Tests: `backend/tests/{server-runs-no-foreign-code,viz-figure}.test.js`.
+
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP
 - Remoto: `origin`

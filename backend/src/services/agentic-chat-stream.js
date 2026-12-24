@@ -46,6 +46,7 @@
   const { hostBashTool } = require('./agents/host-bash-tool');
   const { hostFileTool } = require('./agents/host-file-tool');
   const { listDirTool, globFilesTool, codeGrepTool } = require('./agents/host-code-search-tool');
+  const { createChatToolGate, offeredTools } = require('./agents/chat-tool-policy');
   const { checkCiStatusTool, monitorCiTool } = require('./agents/github-actions-tool');
   const { projectReadTool, projectWriteTool, projectExecTool } = require('./agents/project-workspace-tools');
   const { projectCloneRepoTool, projectPreviewStartTool, projectPreviewStatusTool, projectPreviewStopTool } = require('./agents/project-preview-tools');
@@ -2787,11 +2788,19 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       'Cuando el usuario pide abrir un repo suyo y hacer un PR («abre un PR en owner/repo que…»): usa `github_open_repo` (OAuth del usuario; si falta conexión, el chat abrirá la autorización de GitHub y esperará; nunca inventes enlaces OAuth ni tokens), luego `github_repo_list` / `github_repo_read` / `github_repo_write` / `github_repo_exec` en el workspace aislado, y `github_open_pull_request` con approved=true. Devuelve la URL del PR. No uses clone_project ni host_bash para este flujo (evita el .env del host). No empujes a main. No muestres model_id ni nombres de vendor.',
       'Cuando el usuario pide «dame la web en local» o clonar un github.com para verlo: usa `project_clone_repo` + `project_preview_start` (servidor). Nunca le pidas clonar en su teléfono ni digas que no puedes abrir un puerto.',
       'Cuando detectes otras operaciones de repositorio público (clonar, editar, commit, push, deploy, CI) y NO sea el flujo OAuth de arriba ni el preview local, actúa como un coding agent completo:',
-      '  1. Clona o localiza el repositorio usando `project_clone_repo` (preview) o `clone_project` / `host_bash` con git.',
-      '  2. Comprende la estructura del proyecto: usa `list_dir` para explorar el árbol, `glob_files` para localizar archivos por patrón (ej. "**/*.ts") y `code_grep` para buscar dónde se define o se usa un símbolo/cadena antes de editar.',
-      '  3. Realiza los cambios necesarios editando archivos con `host_file` para cambios de texto y `host_bash` solo para comandos.',
-      '  4. Ejecuta `npm test` o la suite de pruebas respectiva para verificar.',
-      '  5. Si las pruebas pasan, haz `git add`, `git commit`, `git push` al repositorio.',
+      ...(tools.some((tool) => tool?.name === 'host_file') ? [
+        '  1. Clona o localiza el repositorio usando `project_clone_repo` (preview) o `clone_project` / `host_bash` con git.',
+        '  2. Comprende la estructura del proyecto: usa `list_dir` para explorar el árbol, `glob_files` para localizar archivos por patrón (ej. "**/*.ts") y `code_grep` para buscar dónde se define o se usa un símbolo/cadena antes de editar.',
+        '  3. Realiza los cambios necesarios editando archivos con `host_file` para cambios de texto y `host_bash` solo para comandos.',
+        '  4. Ejecuta `npm test` o la suite de pruebas respectiva para verificar.',
+        '  5. Si las pruebas pasan, haz `git add`, `git commit`, `git push` al repositorio.',
+      ] : [
+        '  1. Clona el repositorio con `project_clone_repo`.',
+        '  2. Comprende la estructura del proyecto antes de editar: `project_exec` (`git ls-files`, `grep -rn`) y `project_read`.',
+        '  3. Realiza los cambios con `project_write`; `project_exec` es solo para comandos.',
+        '  4. Ejecuta `npm test` o la suite de pruebas respectiva con `project_exec` para verificar.',
+        '  5. Si las pruebas pasan, revisa los cambios con `project_changes` y abre el pull request con `project_open_pull_request`.',
+      ]),
       '  6. Usa `check_ci_status` o `monitor_ci` para verificar GitHub Actions hasta verde; si CI falla, informa el fallo exacto y no afirmes que quedó en verde.',
       canTranscribeUrl
         ? 'Cuando el usuario pega el enlace de un video, audio, clase o grabación y pide transcribirlo, subtitularlo, resumir lo que se dice o saber qué dicen en cierto minuto: usa `transcribe_url` con `start`/`end` exactamente como lo pidió («del minuto 1.5 al 10» → start "1:30", end "10:00"; sin rango = todo). La herramienta entra sola a páginas de reproductor (navegador headless) y usa las cookies guardadas del usuario. Si devuelve `media_login_required`, transmite su `userMessage` tal cual (dos caminos: adjuntar el video/audio, o adjuntar UNA vez el archivo cookies.txt de ese sitio, que queda guardado para los próximos enlaces); si devuelve `cookies.saved: true`, dile que su sesión quedó guardada. Nunca digas que no puedes transcribir enlaces sin haber llamado a la herramienta.'
@@ -2965,7 +2974,6 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     // high-risk host tools (host_bash/host_file/clone_project) ran fail-open
     // for any ai:generate user. Low-risk tools are allow-by-default so the
     // ~80 web/RAG/visual tools keep working untouched.
-    const { createChatToolGate } = require('./agents/chat-tool-policy');
     const toolGate = createChatToolGate({
       permission: composerPermission,
       // Protegido writes are allowed through ONLY when the harness reviewer
@@ -4184,7 +4192,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     // desktop instead uses coordinates from its own authenticated session.
     const web = baseWebTools(opts.userQuery, opts.searchSources).filter(tool => !browserPolicy.DRIVER_TOOLS.includes(tool.name)
       || browserPolicy.hasDriver(opts.toolContext));
-    const base = [...web, ...loadTaskTools(), ...loadMemoryTools(), cloneProjectTool, hostBashTool, hostFileTool, listDirTool, globFilesTool, codeGrepTool, checkCiStatusTool, monitorCiTool, projectReadTool, projectWriteTool, projectExecTool, projectCloneRepoTool, projectPreviewStartTool, projectPreviewStatusTool, projectPreviewStopTool, projectChangesTool, projectOpenPullRequestTool, projectPullRequestChecksTool, decideWithJevTool];
+    const base = offeredTools([...web, ...loadTaskTools(), ...loadMemoryTools(), cloneProjectTool, hostBashTool, hostFileTool, listDirTool, globFilesTool, codeGrepTool, checkCiStatusTool, monitorCiTool, projectReadTool, projectWriteTool, projectExecTool, projectCloneRepoTool, projectPreviewStartTool, projectPreviewStatusTool, projectPreviewStopTool, projectChangesTool, projectOpenPullRequestTool, projectPullRequestChecksTool, decideWithJevTool], { clearance: opts.clearance });
     const userQuery = opts && typeof opts.userQuery === 'string' ? opts.userQuery : '';
     const pageFind = opts.pageFind ?? (currentPageFind(userQuery) !== null);
 

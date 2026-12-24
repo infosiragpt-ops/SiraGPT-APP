@@ -16,7 +16,7 @@
  *                         'linear_algebra' | 'probability' |
  *                         'physics' | 'chemistry' | 'other'
  *   2. If `python` is non-empty, run it in the sandbox (SymPy / NumPy
- *      / SciPy / Pandas available on the host). Prepend `import sympy
+ *      / SciPy / Pandas available there). Prepend `import sympy
  *      as sp; import numpy as np; import scipy; import pandas as pd`
  *      so the LLM can stop worrying about imports.
  *   3. Stitch the pieces into a single markdown message the front-end
@@ -94,14 +94,16 @@ async function solveMath({ prompt, model, signal, clientOptions }) {
   let pythonTimedOut = false;
 
   if (parsed.python && typeof parsed.python === 'string' && parsed.python.trim().length > 0) {
-    usedPython = true;
     const source = PY_HEADER + parsed.python;
     const t0 = Date.now();
     const result = await run({
       language: 'python',
       source,
-      timeoutMs: 15_000,
+      timeoutMs: 30_000,
+      signal,
     });
+    signal?.throwIfAborted();
+    usedPython = !result.unavailable; // a check that did not run is not shown as one
     runtimeMs = Date.now() - t0;
     pythonStdout = (result.stdout || '').trim();
     pythonStderr = (result.stderr || '').trim();
@@ -152,7 +154,7 @@ async function solveMath({ prompt, model, signal, clientOptions }) {
     }
     if (pythonTimedOut) {
       parts.push('');
-      parts.push('_⚠ Ejecución interrumpida por timeout (10 s)._');
+      parts.push('_⚠ El cálculo no terminó en 30 segundos._');
     }
     parts.push('</details>');
   }

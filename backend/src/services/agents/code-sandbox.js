@@ -17,9 +17,10 @@
  *      marker so the feedback back to the LLM stays bounded.
  *
  * This is NOT a substitute for a real seccomp/gVisor/firecracker
- * sandbox. Network is NOT blocked at the kernel layer. We ship this
- * for *our own, trusted code paths* — HumanEval problems, AgentCoder
- * loops we initiate — not as a public code-execution endpoint.
+ * sandbox: a child of the API process can read its environment (the
+ * provider keys, the database) through /proc and reach its network. So
+ * in production run() sends the code to the isolated container instead
+ * (isolated-code-runner.js) and this host runner is only for development.
  */
 
 const { spawn } = require('child_process');
@@ -28,6 +29,7 @@ const fsSync = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { resolveCodeExecutionMode, runIsolated } = require('./isolated-code-runner');
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024;
@@ -139,6 +141,7 @@ function sanitizePositiveInt(value, fallback) {
  * @param {string} [opts.stdin]         — optional stdin content
  * @param {object<string,string>} [opts.files] — extra files to drop in the
  *                                               run dir (filename → content)
+ * @param {string[]} [opts.collect]     — run-dir files read back after the run
  * @param {AbortSignal} [opts.signal]   — cancels the child process immediately
  *
  * @returns {Promise<{
@@ -151,9 +154,19 @@ function sanitizePositiveInt(value, fallback) {
  *   timedOut: boolean,
  *   truncated: boolean,
  *   language: string,
+ *   collected: object<string, Buffer|null>,
  * }>}
  */
 async function run(opts) {
+  if (resolveCodeExecutionMode() !== 'isolated') return runOnHost(opts);
+  const { files, ...rest } = (opts && typeof opts === 'object') ? opts : {};
+  return runIsolated({
+    ...rest,
+    inputs: Object.entries(files || {}).map(([rel, body]) => ({ rel, buffer: Buffer.from(String(body)) })),
+  });
+}
+
+async function runOnHost(opts) {
   // Null/non-object opts must resolve to a structured error, never reject
   // with a destructuring TypeError that escapes to the caller.
   const {
@@ -164,6 +177,7 @@ async function run(opts) {
     memoryMb = DEFAULT_MEMORY_MB,
     stdin = '',
     files = {},
+    collect = [],
     signal,
   } = (opts && typeof opts === 'object') ? opts : {};
   const cfg = LANGUAGE_CONFIG[String(language || '').toLowerCase()];
@@ -345,6 +359,8 @@ async function run(opts) {
     timer = null;
     if (abortSignal) abortSignal.removeEventListener('abort', abortHandler);
 
+    const collected = {};
+    for (const rel of collect) collected[rel] = await fs.readFile(path.join(dir, rel)).catch(() => null);
     await releaseDir();
 
     const out = truncate(stdoutBuf, effMaxOutputBytes);
@@ -367,6 +383,7 @@ async function run(opts) {
       aborted,
       truncated: out.truncated || err.truncated || sizeLimitHit,
       language,
+      collected,
     };
   } catch (e) {
     // Defensive boundary: any unexpected failure between temp-dir creation

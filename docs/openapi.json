@@ -12173,26 +12173,6 @@
         ]
       }
     },
-    "/api/compute/run": {
-      "post": {
-        "operationId": "post_api_compute_run",
-        "summary": "POST /api/compute/run",
-        "tags": [
-          "compute"
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful response"
-          },
-          "400": {
-            "description": "Bad request"
-          },
-          "500": {
-            "description": "Server error"
-          }
-        }
-      }
-    },
     "/api/computer-use/acknowledge-safety": {
       "post": {
         "operationId": "post_api_computer_use_acknowledge_safety",

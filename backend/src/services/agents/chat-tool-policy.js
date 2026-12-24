@@ -13,12 +13,11 @@
  *   - Allow-by-default for the ~80 low-risk tools (web_search, RAG, visuals,
  *     sessions…) so we don't need a full manifest for every one.
  *   - High-risk tools are governed by deployment policy:
- *       * SIRAGPT_HOST_TOOLS_DISABLED=1             → always denied (kill switch
- *                                                     for untrusted / multi-tenant
- *                                                     deployments)
+ *       * SIRAGPT_HOST_TOOLS_DISABLED=1             → always denied (0 = allowed)
  *       * SIRAGPT_HOST_TOOLS_REQUIRE_CLEARANCE=a,b  → only those clearances
- *     Default (no env set): allowed — preserves the local single-user / Builder
- *     workflow that relies on host tools.
+ *     Default (no env set): allowed on a developer's machine, denied in
+ *     production. There «the host» is the API container, with the provider
+ *     keys, the database and everybody's files, and anyone can sign up.
  *
  * Shape is compatible with react-agent's `ctx.toolGate`:
  *   gate.authorize(toolName, authCtx) -> { ok: true } | { ok: false, reason }
@@ -30,12 +29,16 @@ const {
 } = require('../composer-permission');
 
 const { requiresReview } = require('../agent-harness/interactive-controls');
+const { resolveCodeExecutionMode } = require('./isolated-code-runner');
 
 const HIGH_RISK_TOOLS = new Set([
   'host_bash',
   'host_file',
   'clone_project',
 ]);
+
+// These only read, but from the same disk.
+const HOST_TOOLS = new Set([...HIGH_RISK_TOOLS, 'list_dir', 'glob_files', 'code_grep']);
 
 function isHighRiskTool(name) {
   return HIGH_RISK_TOOLS.has(name);
@@ -54,10 +57,22 @@ function isTruthyFlag(value) {
 }
 
 function resolvePolicy(env = process.env) {
+  const requiredClearances = parseList(env.SIRAGPT_HOST_TOOLS_REQUIRE_CLEARANCE);
+  const chosen = String(env.SIRAGPT_HOST_TOOLS_DISABLED || '').trim();
   return {
-    disabled: isTruthyFlag(env.SIRAGPT_HOST_TOOLS_DISABLED),
-    requiredClearances: parseList(env.SIRAGPT_HOST_TOOLS_REQUIRE_CLEARANCE),
+    disabled: chosen
+      ? isTruthyFlag(chosen)
+      : !requiredClearances.length && resolveCodeExecutionMode(env) === 'isolated',
+    requiredClearances,
   };
+}
+
+/** The tools this person may be offered: without the server's own machine unless the policy lets them in. */
+function offeredTools(tools, { clearance = '', env = process.env } = {}) {
+  const { disabled, requiredClearances } = resolvePolicy(env);
+  const allowed = !disabled
+    && (!requiredClearances.length || requiredClearances.includes(String(clearance || '').toLowerCase()));
+  return allowed ? tools : tools.filter((tool) => !HOST_TOOLS.has(tool?.name));
 }
 
 /**
@@ -126,6 +141,7 @@ function createChatToolGate(opts = {}) {
 
 module.exports = {
   createChatToolGate,
+  offeredTools,
   isHighRiskTool,
   resolvePolicy,
   HIGH_RISK_TOOLS,
