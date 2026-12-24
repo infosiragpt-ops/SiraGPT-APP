@@ -567,6 +567,17 @@ test('pinned image turn: an image-specific rejection keeps the picked model — 
   assert.ok(errorFrame(r.frames), 'the turn ends with the picked model\'s own error');
 });
 
+test('GPT-6 Luna may write as long an answer as the other models', async () => {
+  let sent;
+  await runGenerate({
+    provider: 'OpenAI',
+    model: 'gpt-6-luna',
+    primaryCreate: async (payload) => { sent = payload; return streamOf('Aquí está el informe completo.'); },
+  });
+  assert.equal(sent.max_completion_tokens, 16384);
+  assert.equal('max_tokens' in sent, false);
+});
+
 test('pinned image turn on GPT-6 Sol: the picked model reads the image itself (no vision switch, no other runtime)', async () => {
   process.env.OPENAI_API_KEY = 'sk-test-openai';
   process.env.GEMINI_API_KEY = 'g-test-key';

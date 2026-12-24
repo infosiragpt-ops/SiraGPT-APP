@@ -57,6 +57,19 @@ describe('context limit lookup', () => {
   });
 });
 
+// An answer of GPT-6 stopped at 4,096 tokens, its reasoning included, and the
+// chat kept only the end of a long conversation: the family was unknown here.
+test('GPT-6 works with its published limits, in the chat and in the document agent', () => {
+  const { resolveModelCapabilities } = require('../src/services/agent-harness/model-capabilities');
+  for (const model of ['gpt-6-luna', 'gpt-6-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'openai/gpt-6-luna']) {
+    assert.deepEqual([getContextLimit(model), getCompletionLimit(model)], [1050000, 128000], model);
+    const { contextWindow, maxOutputTokens } = resolveModelCapabilities(model, { provider: 'OpenAI' });
+    assert.deepEqual([contextWindow, maxOutputTokens], [1050000, 128000], model);
+  }
+  const talk = [{ role: 'system', content: 'Sira' }, ...Array.from({ length: 60 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `turno ${i} ${'texto '.repeat(400)}` }))];
+  assert.equal(fitMessagesToContext(talk, 'gpt-6-luna', { reservedCompletionTokens: 16384 }).messages.length, talk.length);
+});
+
 describe('fitMessagesToContext', () => {
   test('returns original messages when already within budget', () => {
     const messages = [{ role: 'system', content: 'brief' }, { role: 'user', content: 'hello' }];

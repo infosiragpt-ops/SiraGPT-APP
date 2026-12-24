@@ -100,7 +100,8 @@ const FAMILY_RULES = Object.freeze([
     family: 'openai-gpt6',
     match: /(?:^|\/)(?:openai\/)?gpt-6(?:$|[-_.])/,
     caps: {
-      contextWindow: 200_000,
+      contextWindow: 1_050_000,
+      maxOutputTokens: 128_000,
       supportsImages: true,
     },
   },
