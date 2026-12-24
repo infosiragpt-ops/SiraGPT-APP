@@ -62,7 +62,8 @@ function waitForExit(child, timeoutMs = 10000) {
       try { child.kill('SIGKILL'); } catch {}
       reject(new Error(`Process timed out after ${timeoutMs}ms\nstdout=${stdout}\nstderr=${stderr}`));
     }, timeoutMs);
-    child.on('exit', (code, signal) => {
+    // «close», not «exit»: its last words may still be on their way.
+    child.on('close', (code, signal) => {
       clearTimeout(timer);
       resolve({ code, signal, stdout, stderr });
     });
@@ -442,8 +443,17 @@ function setupRollbackFixture(t, overrides = {}) {
 // ---------------------------------------------------------------------------
 // 1. Concurrent N-way race & cross-container shared barrier
 // ---------------------------------------------------------------------------
-test('N parallel contenders racing on publish-lock.sh produce exactly 1 winner and intact owner receipt', async (t) => {
+// The mkdir of Ubuntu 26.04 (uutils): looks first, and when the folder appears
+// meanwhile it says yes to the second one too.
+const UUTILS_MKDIR = `#!/bin/bash
+[[ ! -e $1 ]] || exit 1
+sleep 0.05
+/bin/mkdir "$1" 2>/dev/null || [[ -d $1 ]]
+`;
+
+for (const [system, mkdir] of [['', null], [' (mkdir of Ubuntu 26.04)', UUTILS_MKDIR]]) test(`N parallel contenders racing on publish-lock.sh produce exactly 1 winner and intact owner receipt${system}`, async (t) => {
   const dir = makeSandboxDir(t, 'siragpt-lock-race-');
+  if (mkdir) fs.writeFileSync(path.join(dir, 'mkdir'), mkdir, { mode: 0o700 });
   const deploy = path.join(dir, 'deploy');
   fs.mkdirSync(deploy, { mode: 0o700 });
   const sharedLock = path.join(deploy, '.siragpt-publish.lock');
@@ -458,7 +468,7 @@ test('N parallel contenders racing on publish-lock.sh produce exactly 1 winner a
       '--check-legacy-absent',
     ], {
       env: {
-        PATH: process.env.PATH,
+        PATH: `${dir}:${process.env.PATH}`,
         SIRAGPT_DEPLOY_DIR: deploy,
         // Distinct legacy paths emulate separate containers with private /tmp
         SIRAGPT_LEGACY_LOCK: path.join(dir, `container-tmp-${i}.lock`),

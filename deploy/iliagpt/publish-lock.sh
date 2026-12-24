@@ -124,7 +124,15 @@ cmd_acquire() {
     "$token" "$(sanitize_field "$holder")" "$legacy_flag" "$(sanitize_field "$caller_pid")" \
     "$(sanitize_field "$host_name")" "$now" "$(sanitize_field "$target")" "$(sanitize_field "$previous")")
 
+  # Whoever creates the receipt owns the lock. The mkdir above does not prove it:
+  # the one in Ubuntu 26.04 (uutils) also says yes to the second of two that
+  # arrive at once. noclobber creates the file in bash itself, for one only.
+  if ! (set -o noclobber; : > "$SHARED_LOCK/owner") 2>/dev/null; then
+    rmdir "$SHARED_LOCK" 2>/dev/null || true
+    die 'Another publication, rollback, or runtime operation owns the shared lock; do not remove it automatically.' 1
+  fi
   if ! write_receipt "$SHARED_LOCK/owner" "$content"; then
+    rm -f "$SHARED_LOCK/owner"
     rmdir "$SHARED_LOCK" 2>/dev/null || true
     die 'Failed to persist lock owner receipt.' 1
   fi
