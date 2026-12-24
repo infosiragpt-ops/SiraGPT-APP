@@ -267,7 +267,8 @@ import { useMediaDeliveryProgress } from "@/hooks/use-media-delivery-progress"
 import { pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf } from "@/lib/media-delivery-refresh"
 import { asksAboutPicture } from '@/lib/chat/image-followup'
 import { codeWordsMeanPicture, readPictureTurn } from '@/lib/chat/picture-intent'
-import { imageAssetsFromMessages, type WorkspaceImage } from '@/lib/image-workspace'
+import { imageAssetsFromMessages, type PictureEdit, type PictureTarget, type WorkspaceImage } from '@/lib/image-workspace'
+import { takePictureEdit } from '@/lib/chat/pending-picture-edit'
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
 import { ErrorBoundary } from "./error-boundary"
 import { Virtuoso } from "react-virtuoso"
@@ -6335,6 +6336,13 @@ function ChatInterfaceContent() {
   const [isExcelConnectorActive, setIsExcelConnectorActive] = React.useState(false);
   const [isGeneratingExcel, setIsGeneratingExcel] = React.useState(false);
   const isCurrentChatLocalJobBusy = Boolean(currentChatId && activeLocalJobChatIds.includes(currentChatId));
+  // The card of a picture on its way stays in view while the conversation
+  // around it loads, and so does the file that replaces it.
+  React.useEffect(() => {
+    if (!isCurrentChatLocalJobBusy) return undefined;
+    followUntilRef.current = Number.POSITIVE_INFINITY;
+    return () => { followUntilRef.current = Date.now() + 1500; };
+  }, [isCurrentChatLocalJobBusy, currentChatId]);
   const githubChatConnect = useChatGithubConnect({
     userId: user?.id,
     chatId: currentChatId,
@@ -7017,21 +7025,23 @@ But first, you need to connect your Spotify account securely using the button be
     setImageWorkspaceLaunchOptions(null);
     setImageWorkspaceTarget(asset);
   }, []);
-  const focusImageMessage = React.useCallback((asset: WorkspaceImage) => {
+  const closeImageWorkspace = React.useCallback(() => {
     setImageWorkspaceTarget(null);
     setImageWorkspaceLaunchOptions(null);
-    if (asset.messageId) setImageMessageFocus({ id: asset.messageId, request: Date.now() });
   }, []);
+  const focusImageMessage = React.useCallback((asset: WorkspaceImage) => {
+    closeImageWorkspace();
+    if (asset.messageId) setImageMessageFocus({ id: asset.messageId, request: Date.now() });
+  }, [closeImageWorkspace]);
   React.useEffect(() => {
-    setImageWorkspaceTarget(null);
-    setImageWorkspaceLaunchOptions(null);
+    closeImageWorkspace();
     setReplyImageTarget(null);
     setTargetVideoDurationSeconds(null);
     setPinnedChatImages(getPinnedImages(currentChat?.id));
     const params = new URLSearchParams(window.location.search);
     const messageId = params.get('message');
     if (params.get('id') === currentChat?.id && messageId) setImageMessageFocus({ id: messageId, request: Date.now() });
-  }, [currentChat?.id, user?.id]);
+  }, [currentChat?.id, user?.id, closeImageWorkspace]);
   React.useEffect(() => {
     const syncPins = () => setPinnedChatImages(getPinnedImages(currentChatIdRef.current));
     window.addEventListener(PINNED_IMAGES_EVENT, syncPins);
@@ -12399,12 +12409,13 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   const handleImageGeneration = async (
     prompt: string,
     files?: string[],
-    target?: { fileId?: string; operation: 'generate' | 'edit'; selection?: { kind: string; x: number; y: number; width: number; height: number }; replyToImage?: boolean; aspectRatio?: string },
+    target?: PictureTarget,
     /** The message that asks for it, and how to give it back if its chat cannot be created. */
-    turn?: { question: any; temporaryChatId?: string; signal?: AbortSignal; takeBack?: () => void },
+    turn?: { question: any; words?: string; source?: WorkspaceImage; temporaryChatId?: string; signal?: AbortSignal; takeBack?: () => void },
   ): Promise<boolean> => {
-    const { aspectRatio: sourceAspectRatio, ...edit } = target ?? { aspectRatio: undefined };
-    const asked = imageSettingsFromText(prompt);
+    const { aspectRatio: targetAspectRatio, ...edit } = target ?? { aspectRatio: undefined };
+    const words = turn?.words || prompt;
+    const asked = imageSettingsFromText(words);
 
     const controller = new AbortController();
     isGeneratingImageRef.current = true;
@@ -12430,6 +12441,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       if (turn?.signal?.aborted) controller.abort();
       markLocalJobBusy(activeChatId, controller);
 
+      const edited = turn?.source || (target?.fileId
+        ? imageAssetsFromMessages(activeChat?.messages || []).find(image => image.fileId === target.fileId)
+        : undefined);
       const assistantPlaceholder = {
         id: `msg-assistant-generating-${Date.now()}`,
         chatId: activeChatId,
@@ -12437,9 +12451,11 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         content: '[GENERATING_IMAGE]',
         timestamp: new Date().toISOString(),
         metadata: JSON.stringify({
-          aspectRatio: asked.imageAspectRatio || sourceAspectRatio || '1:1',
+          aspectRatio: asked.imageAspectRatio || targetAspectRatio || edited?.aspectRatio
+            || (edited?.width && edited.height ? `${edited.width}:${edited.height}` : '1:1'),
           imageCount: asked.imageCount || 1,
-          imageRequest: { prompt, files, target },
+          sourceUrl: edited?.url,
+          imageRequest: { prompt, files, target, words: turn?.words },
         }),
       };
 
@@ -12452,7 +12468,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         prompt,
         chatId: activeChatId,
         streamId,
+        ...(words !== prompt ? { userText: words } : {}),
         ...(asked.imageQuality ? { quality: asked.imageQuality } : {}),
+        ...(target?.operation === 'reframe' ? { aspectRatio: targetAspectRatio } : {}),
       };
 
       if (files && files[0]) {
@@ -12596,11 +12614,42 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     }
     setCurrentChat(prevChat => prevChat && { ...prevChat, messages: prevChat.messages.filter(message => message.id !== messageId) });
     const question = messages.slice(0, at).reverse().find(message => String(message.role).toUpperCase() === 'USER');
-    void handleImageGeneration(request.prompt, request.files, request.target, question && { question });
+    void handleImageGeneration(request.prompt, request.files, request.target, question && { question, words: request.words });
     return true;
   };
   const drawAgainRef = React.useRef(drawAgain);
   drawAgainRef.current = drawAgain;
+
+  // An edit made with the image tools: the request and the new picture loading
+  // are in the conversation at once. Returns why it cannot start.
+  const drawEdit = ({ words, prompt, target, source }: PictureEdit): string | void => {
+    if (!currentChat) return 'Abre el chat de esta imagen para editarla.';
+    if (isCurrentChatStreaming || isCurrentChatLocalJobBusy || sendInFlightChatsRef.current.has(currentChat.id)) {
+      return 'Espera a que termine la respuesta en curso.';
+    }
+    closeImageWorkspace();
+    void handleImageGeneration(prompt, undefined, target, {
+      words, source,
+      question: { id: `msg-user-${Date.now()}`, role: 'USER', content: words, timestamp: new Date().toISOString() },
+    });
+    scrollToBottom();
+  };
+  const drawEditRef = React.useRef(drawEdit);
+  drawEditRef.current = drawEdit;
+  // One sent from the library starts here, once its chat shows its messages and is free.
+  const libraryEditRef = React.useRef<PictureEdit | null>(null);
+  React.useEffect(() => {
+    if (libraryEditRef.current?.chatId !== currentChat?.id) libraryEditRef.current = null;
+    libraryEditRef.current ||= takePictureEdit(currentChat?.id);
+    const edit = libraryEditRef.current;
+    const messages = currentChat?.messages || [];
+    // A row of the chat list brings its last message at most, without files.
+    const loaded = messages.length > 1 || imageAssetsFromMessages(messages).length > 0;
+    if (!edit || !loaded || isCurrentChatStreaming || isCurrentChatLocalJobBusy) return;
+    libraryEditRef.current = null;
+    drawEditRef.current(edit);
+  }, [currentChat?.id, currentChat?.messages, isCurrentChatStreaming, isCurrentChatLocalJobBusy]);
+
   const retryAnswer = React.useCallback(
     (messageId: string) => drawAgainRef.current(messageId) ? undefined : regenerateMessage(messageId),
     [regenerateMessage],
@@ -14879,7 +14928,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
             onInsertText={(text) => setInput((prev) => (prev ? `${prev}\n\n${text}` : text))}
           />
           {/* Header */}
-          <div ref={chatHeaderRef} className="chat-mobile-header absolute top-0 left-0 right-0 z-10">
+          <div ref={chatHeaderRef} className="chat-mobile-header absolute top-0 left-0 right-0 z-40">
             <div className="chat-header-row flex items-center justify-between">
               <div className="chat-header-left flex min-w-0 items-center gap-2">
                 {/* Desktop toggles the sidebar from its own header; on mobile
@@ -15623,11 +15672,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
             // A picture clicked in the conversation opens as a plain
             // lightbox; its Editar button brings the edit toolbar.
             viewOnly={!imageWorkspaceLaunchOptions?.editing}
+            onDraw={drawEdit}
             onStartEditing={() => { setIsVideoGenerationActive(false); setChatType(withoutVideo); setImageWorkspaceLaunchOptions(previous => ({ ...previous, editing: true })); }}
-            onClose={() => {
-              setImageWorkspaceTarget(null);
-              setImageWorkspaceLaunchOptions(null);
-            }}
+            onClose={closeImageWorkspace}
             onChanged={async () => { if (currentChatIdRef.current === imageWorkspaceTarget.chatId) await selectChat(imageWorkspaceTarget.chatId || ''); }}
             onViewChat={focusImageMessage}
           />

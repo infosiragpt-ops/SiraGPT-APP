@@ -147,6 +147,14 @@ test('canonical route uses the same beach for vertical follow-up and stores link
   assert.equal(JSON.parse(calls.messages[1].files)[0].parentFileId, 'beach');
 });
 
+test('the chat keeps what the person asked for; the model also reads the marked zone', async () => {
+  const { request, calls } = await harness();
+  const res = await request({ operation: 'edit', fileId: 'beach', prompt: 'pon aquí un faro\n\nZona marcada por el usuario: 10 % desde la izquierda', userText: 'pon aquí un faro' });
+  assert.ok(!res.body.error, res.body.error);
+  assert.match(calls.edit[0].prompt, /Zona marcada por el usuario/);
+  assert.equal(calls.messages[0].content, 'pon aquí un faro');
+});
+
 // Nobody picks an image model on screen: the browser sends the words alone.
 test('a request without a model is drawn by the active one, and an edit by one that edits', async () => {
   const catalog = [

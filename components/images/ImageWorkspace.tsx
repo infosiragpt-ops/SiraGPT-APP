@@ -5,8 +5,9 @@ import { useRouter } from 'next/navigation'
 import { ImageModal, type ImageViewerEditRequest, type ImageViewerOperation } from '@/components/ui/image-modal'
 import { apiClient } from '@/lib/api'
 import { authenticatedFetch } from '@/lib/authenticated-fetch'
+import { leavePictureEdit } from '@/lib/chat/pending-picture-edit'
 import { downloadBlob } from '@/lib/utils'
-import { imageAssetsFromMessages, imageOriginalChatHref, type WorkspaceImage } from '@/lib/image-workspace'
+import { imageAssetsFromMessages, imageOriginalChatHref, isImageFormat, pictureEdit, type PictureEdit, type WorkspaceImage } from '@/lib/image-workspace'
 
 interface ImageWorkspaceProps {
   assets: WorkspaceImage[]
@@ -14,6 +15,13 @@ interface ImageWorkspaceProps {
   onClose: () => void
   onChanged?: () => void | Promise<void>
   onViewChat?: (asset: WorkspaceImage) => void
+  /**
+   * An edit for the image model: the conversation shows the request and the
+   * new picture loading at once. Returns why it cannot start, and the viewer
+   * keeps the draft. Without a host for it (the library) the picture's own
+   * chat opens and draws it.
+   */
+  onDraw?: (edit: PictureEdit) => string | void
   /**
    * Plain lightbox (claude.ai style): the image on a dark backdrop with
    * close/zoom/download only. The edit toolbar (Anotar, Comentar, Quitar
@@ -27,8 +35,6 @@ interface ImageWorkspaceProps {
   initialEraseTool?: 'box' | 'brush'
 }
 
-const isImageFormat = (ratio?: string) => /^(1:1|2:3|3:2|3:4|4:3|9:16|16:9)$/.test(ratio || '')
-
 function sameProportions(ratio: string | undefined, asset: WorkspaceImage, edit: ImageViewerEditRequest) {
   const [w, h] = String(ratio || '').split(':').map(Number)
   const source = asset.width && asset.height ? asset.width / asset.height : edit.sourceRatio
@@ -36,7 +42,7 @@ function sameProportions(ratio: string | undefined, asset: WorkspaceImage, edit:
 }
 
 /** Both entry points use the same source-bound requests and persisted versions. */
-export default function ImageWorkspace({ assets, initialAssetId, onClose, onChanged, onViewChat, viewOnly = false, onStartEditing, initialMode, initialEraseTool }: ImageWorkspaceProps) {
+export default function ImageWorkspace({ assets, initialAssetId, onClose, onChanged, onViewChat, onDraw, viewOnly = false, onStartEditing, initialMode, initialEraseTool }: ImageWorkspaceProps) {
   const router = useRouter()
   const [images, setImages] = useState(assets)
   const [activeId, setActiveId] = useState(initialAssetId)
@@ -54,42 +60,35 @@ export default function ImageWorkspace({ assets, initialAssetId, onClose, onChan
   }, [assets])
 
   const changed = async () => { try { await onChanged?.() } catch { /* persisted result stays visible */ } }
+  const draw = (asset: WorkspaceImage, edit: ImageViewerEditRequest) => {
+    const request = pictureEdit(asset, edit)
+    if (onDraw) {
+      const problem = onDraw(request)
+      if (problem) throw new Error(problem)
+      return
+    }
+    leavePictureEdit(request)
+    onClose()
+    router.push(imageOriginalChatHref({ chatId: request.chatId })!)
+  }
   const persist = async (asset: WorkspaceImage, edit: ImageViewerEditRequest) => {
     if (inFlight.current) throw new Error('Espera a que termine la edición actual.')
-    if (!asset.fileId || !asset.chatId) throw new Error('Abre el chat original para recuperar la referencia de esta imagen.')
-    inFlight.current = true
     // A named format («16:9») extends the picture with the image model; exact
     // pixels, or the proportions it already has, only rescale the file.
     const extendsCanvas = edit.operation === 'resize' && isImageFormat(edit.aspectRatio)
       && !sameProportions(edit.aspectRatio, asset, edit)
+    const keepsPixels = edit.operation === 'annotate' || edit.operation === 'comment'
+      || (edit.operation === 'resize' && Boolean(edit.width && edit.height) && !extendsCanvas)
+    if (!keepsPixels) { draw(asset, edit); return }
+    if (!asset.fileId || !asset.chatId) throw new Error('Abre el chat original para recuperar la referencia de esta imagen.')
+    inFlight.current = true
     try {
-      let response: any
-      if (edit.operation === 'annotate' || edit.operation === 'comment' || (edit.operation === 'resize' && edit.width && edit.height && !extendsCanvas)) {
-        response = await apiClient.saveImageAsset(asset.fileId, {
-          chatId: asset.chatId, messageId: asset.messageId,
-          operation: edit.operation as 'annotate' | 'comment' | 'resize',
-          sourceImageDataUrl: edit.sourceImageDataUrl, comments: edit.comments,
-          width: edit.width, height: edit.height,
-        })
-      } else {
-        response = await apiClient.generateImage({
-          chatId: asset.chatId, fileId: asset.fileId,
-          operation: edit.operation === 'resize' ? 'reframe' : 'edit',
-          prompt: edit.prompt,
-          aspectRatio: edit.aspectRatio || (isImageFormat(asset.aspectRatio) ? asset.aspectRatio : undefined),
-          background: edit.operation === 'remove-background' ? 'transparent' : undefined,
-          quality: edit.quality || asset.quality,
-          imageCount: 1, selection: edit.selection, maskDataUrl: edit.maskDataUrl,
-        })
-        if (!response?.files?.length && response?.recoveredFromChat) {
-          // Recovery currently supplies only a boolean. A previous edit of
-          // this parent would also match a library lookup, so it cannot prove
-          // that THIS request completed. Refresh the host, never invent success
-          // or automatically issue another paid generation.
-          await changed()
-          throw new Error('La conexión se interrumpió y no se pudo identificar el resultado de esta edición. Revisa el chat original antes de volver a generar para evitar duplicados.')
-        }
-      }
+      const response: any = await apiClient.saveImageAsset(asset.fileId, {
+        chatId: asset.chatId, messageId: asset.messageId,
+        operation: edit.operation as 'annotate' | 'comment' | 'resize',
+        sourceImageDataUrl: edit.sourceImageDataUrl, comments: edit.comments,
+        width: edit.width, height: edit.height,
+      })
       if (!response?.files?.length) throw new Error('La edición no devolvió un archivo verificable. Revisa el chat antes de reintentar.')
       const results = imageAssetsFromMessages([{
         chatId: response.chatId || asset.chatId,
@@ -98,7 +97,7 @@ export default function ImageWorkspace({ assets, initialAssetId, onClose, onChan
           const previous = images.find(item => item.fileId === (file.fileId || file.id))
           // Comment responses may return only changed metadata. Retain the
           // same asset's source/model identity without inheriting it for a new
-          // version, whose identity must come from the generation result.
+          // version, whose identity must come from the saved file.
           return previous ? { ...previous, ...file } : file
         }),
       }]).filter(item => item.fileId && !hiddenIds.current.has(item.id))

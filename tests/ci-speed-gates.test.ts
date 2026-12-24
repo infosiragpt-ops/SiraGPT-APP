@@ -31,6 +31,7 @@ const CRITICAL_SPECS = [
   "e2e/chat-media-preview-players.spec.ts",
   "e2e/chat-followup-queue.spec.ts",
   "e2e/chat-media-cloud-reload.spec.ts",
+  "e2e/chat-picture-editor.spec.ts",
 ]
 
 describe("fast CI layout", () => {

@@ -36,6 +36,16 @@ describe('ImageGenerationEffect', () => {
     expect(frame).toHaveTextContent(`Generando·${aspectRatio}`)
   })
 
+  it('takes the shape of the picture being edited and grows over it', () => {
+    const { container } = render(<ImageGenerationEffect aspectRatio="820:410" sourceUrl="/zapatillas.png" />)
+    const frame = screen.getByTestId('image-generation-frame')
+    expect(frame).toHaveStyle({ aspectRatio: '820 / 410' })
+    expect(frame.style.getPropertyValue('--image-loader-width')).toBe('800px')
+    expect(frame).toHaveTextContent('Editando')
+    expect(frame).not.toHaveTextContent('820')
+    expect(container.querySelector('img')).toHaveAttribute('src', '/zapatillas.png')
+  })
+
   it('renders one minimal frame per requested image', () => {
     render(<ImageGenerationEffect aspectRatio="1:1" count={3} />)
 
