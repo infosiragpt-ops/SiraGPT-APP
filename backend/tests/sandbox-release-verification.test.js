@@ -8,7 +8,7 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const {
-  verifySandboxRelease, verifyIsolatedCodeRunner, buildCatalogProbe, parseCatalog, parseProofs, CATALOG_MARKER,
+  verifySandboxRelease, verifyIsolatedCodeRunner, verifyProfessionalFields, fieldsSource, buildCatalogProbe, parseCatalog, parseProofs, CATALOG_MARKER,
 } = require('../scripts/verify-agent-sandbox-runtime.cjs');
 
 const SCRIPT = path.resolve(__dirname, '../scripts/verify-agent-sandbox-runtime.cjs');
@@ -78,7 +78,7 @@ test('release verifies the actual isolated driver with target digest before impo
     assert.match(state.calls[1].command, /^SIRA_CAPABILITIES=\/opt\/sira\/capabilities.json \/usr\/bin\/python3 -E -s \/opt\/sira\/verify_env.py$/);
     assert.match(state.calls[2].command, /pyreadstat\.write_sav/);
     assert.match(state.calls[3].command, /smoke_precision\.py \/workspace\/tmp\/release-proof --catalog \/opt\/sira\/capabilities\.json$/);
-    assert.deepEqual(state.calls.map((entry) => entry.options.timeoutMs), [10000, 60000, 30000, 180000]);
+    assert.deepEqual(state.calls.map((entry) => entry.options.timeoutMs), [10000, 300000, 30000, 180000]);
   }
 });
 
@@ -231,6 +231,7 @@ exports.createSandbox = async () => {
       ok: true, driver: 'remote', catalog: HASH, python: 3, libraries: 2, proofs: 2, checks: 5,
       // An old backend has no isolated code runner yet: reported, never fatal.
       codeRunner: { status: 'not_in_release' },
+      fields: 'failed:no_report',
     });
     assert.equal(fs.readFileSync(path.join(directory, 'destroyed'), 'utf8'), 'yes');
     assert.equal(fs.existsSync(path.join(directory, 'src/services/agent-runner')), false);
@@ -393,4 +394,16 @@ test('isolated code runner: local driver, wrong output, missing file or a crash 
   await assert.rejects(verifyIsolatedCodeRunner({ loadRunner: fakeRunner({ throws: true }).loadRunner, env: {} }), isCode('code_runner_failed'));
   const broken = () => { throw new SyntaxError(PRIVATE); };
   await assert.rejects(verifyIsolatedCodeRunner({ loadRunner: broken, env: {} }), isCode('code_runner_failed'));
+});
+
+test('the live release reports one real file per professional field and never blocks on it', async () => {
+  const good = fakeSandbox({ results: [output('noise\nSIRA_FIELDS {"latex":"ok","gis":"CPLE_OpenFailedError"}\n')] });
+  assert.deepEqual(await verifyProfessionalFields(good), { latex: 'ok', gis: 'CPLEOpenFailedError' });
+  assert.equal(good.destroyed, 1);
+  assert.match(good.calls[0].command, /^\/usr\/bin\/python3 -E -s -c /);
+  assert.equal(await verifyProfessionalFields(fakeSandbox({ results: [output('', { exitCode: null, timedOut: true })] })), 'failed:timeout');
+  assert.equal(await verifyProfessionalFields(fakeSandbox({ results: [output('')] })), 'failed:no_report');
+  assert.equal(await verifyProfessionalFields(fakeSandbox({ failAt: 0 })), 'failed:error');
+  const syntax = spawnSync('python3', ['-I', '-c', 'import ast, sys; ast.parse(sys.stdin.read())'], { input: fieldsSource, encoding: 'utf8' });
+  assert.equal(syntax.status, 0, syntax.stderr);
 });
