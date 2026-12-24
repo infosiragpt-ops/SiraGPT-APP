@@ -620,6 +620,15 @@ const videoPromptDirector = require('../services/video-prompt-director');
 const { resolveVideoReferenceImages } = require('../services/media/video-reference-source');
 const { checkPaidTokenCap } = require('../services/plan-quota');
 const objectStorage = require('../services/object-storage');
+const turnFailures = require('../services/observability/turn-failures');
+const {
+  operations: activeOperations,
+  saveVideoLine,
+  restoreVideoOperation,
+  isFinal,
+  STOPPED,
+  LOST,
+} = require('../services/media/video-operations');
 const router = express.Router();
 const prisma = require('../config/database');
 
@@ -629,8 +638,6 @@ fal.config({
   credentials: getFalApiKey(),
 });
 
-// Store active operations
-const activeOperations = new Map();
 const uploadRoot = process.env.UPLOAD_DIR
   ? path.resolve(process.env.UPLOAD_DIR)
   : path.resolve(__dirname, '../../uploads');
@@ -887,6 +894,7 @@ router.post('/generate', [
         resolution: effectiveResolution,
         audio: effectiveAudio,
         userId: req.user.id,
+        chatId: req.body.chatId || null,
         status: 'processing',
         createdAt: new Date().toISOString(),
         lastChecked: new Date().toISOString(),
@@ -913,17 +921,10 @@ router.post('/generate', [
         settingsLocked,
         preparedReferences,
         targetDurationSeconds,
-      })
-        .catch((error) => {
-          console.error(`❌ Unhandled video generation failure for ${operationId}:`, error);
-          const failedData = activeOperations.get(operationId) || operationData;
-          if (failedData.status !== 'cancelled') {
-            failedData.status = 'failed';
-            failedData.error = error?.message || 'Video generation failed';
-            failedData.updatedAt = new Date().toISOString();
-            activeOperations.set(operationId, failedData);
-          }
-        });
+      }).catch((error) => {
+        console.error(`❌ Unhandled video generation failure for ${operationId}:`, error);
+        return endVideo(operationData, { status: 'failed', error: error?.message || 'Video generation failed' });
+      });
 
       // Track initial usage
       await prisma.apiUsage.create({
@@ -1010,10 +1011,150 @@ function normalizeVideoImageUrls(value) {
     .filter((item, index, items) => items.indexOf(item) === index);
 }
 
+const now = () => new Date().toISOString();
+
+/** Writes in the chat what the render says now. A line that cannot be written is not the render's failure: the next read tries again. */
+async function keepLine(operation) {
+  try {
+    await saveVideoLine({ prisma, operation });
+  } catch (error) {
+    console.error(`[video] line_not_saved operation=${operation.operationId}: ${error?.message || error}`);
+  }
+}
+
+/** Ends a render, once: the first end is the one that stays, and its chat shows it with or without a page open. */
+async function endVideo(operation, end) {
+  if (isFinal(operation)) return;
+  Object.assign(operation, end, { updatedAt: now() });
+  if (end.status === 'failed') {
+    turnFailures.recordGenerationFailure({ user: { id: operation.userId } }, {
+      kind: 'video',
+      route: '/api/ai/generate-video',
+      chatId: operation.chatId,
+      code: end.errorDetails?.code || 'video_failed',
+      message: end.error,
+      provider: 'fal',
+      model: end.errorDetails?.endpoint || operation.model || null,
+      prompt: operation.originalPrompt || '',
+      resourceKey: `video:${operation.operationId}`,
+      userSaw: `No se pudo crear el video. ${end.error}`,
+    }).catch(() => {});
+  }
+  await keepLine(operation);
+}
+
+/** Asks the provider to drop a render nobody wants. One that already started may still finish there. */
+function dropRender(request) {
+  if (request) fal.queue.cancel(request.endpoint, { requestId: request.id }).catch(() => {});
+}
+
+/** The provider took the render: from here a restart can go on with it. */
+function noteRequest(operation, request) {
+  if (isFinal(operation)) {
+    dropRender(request);
+    return;
+  }
+  operation.renderRequest = { ...request, chatId: operation.chatId };
+  void keepLine(operation);
+}
+
+function noteProgress(operation, update) {
+  if (isFinal(operation)) return;
+  operation.queuePosition = update.queue_position;
+  operation.updatedAt = now();
+}
+
+/**
+ * The provider's client does not honour its own time limit: without this one, a
+ * stalled render would stay «processing» forever. The limit (10 minutes) is well
+ * above the 2-5 minutes a healthy one takes.
+ */
+async function withinRenderTime(run) {
+  const limitMs = Number(process.env.SIRAGPT_VIDEO_SUBSCRIBE_TIMEOUT_MS) || 600000;
+  const abort = new AbortController();
+  let timer;
+  try {
+    return await Promise.race([
+      run(abort.signal),
+      new Promise((_resolve, reject) => {
+        timer = setTimeout(() => {
+          abort.abort();
+          reject(new Error(`fal.subscribe timed out after ${limitMs}ms`));
+        }, limitMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The clip of a provider's answer. */
+async function downloadClip(answer) {
+  const url = extractFalVideoUrl(answer);
+  if (!url) throw new Error('Invalid API response: Missing video URL');
+  const resp = await fetch(url, { signal: AbortSignal.timeout(Number(process.env.VIDEO_FETCH_TIMEOUT_MS) || 120000) });
+  if (!resp.ok) {
+    // Drain the undici response body so the socket returns to the pool
+    // instead of leaking until GC across retries on a flaky CDN.
+    try { await resp.body?.cancel?.(); } catch { /* noop */ }
+    throw new Error(`Failed to download video: ${resp.status} ${resp.statusText}`);
+  }
+  const data = answer.data || answer;
+  return {
+    url,
+    video: data.video || {},
+    requestId: answer.requestId || data.request_id || null,
+    bytes: Buffer.from(await resp.arrayBuffer()),
+  };
+}
+
+/**
+ * Off the VM in R2 (the key mirrors the filename, so /video/watch and
+ * /video/download serve it directly), or on local disk when R2 is disabled.
+ */
+async function storeVideo(filename, bytes) {
+  if (objectStorage.enabled()) {
+    await objectStorage.putBuffer({ key: objectStorage.videoKey(filename), buffer: bytes, contentType: 'video/mp4' });
+  } else {
+    ensureDir(videosDir);
+    // A half-written file must never pass for the video.
+    const target = path.join(videosDir, filename);
+    fs.writeFileSync(`${target}.part`, bytes);
+    fs.renameSync(`${target}.part`, target);
+  }
+  console.log(`📁 Video saved: ${filename} (${Math.round(bytes.byteLength / 1024 / 1024 * 100) / 100} MB)`);
+}
+
+async function videoExists(rawFilename) {
+  const resolved = resolveVideoFile(rawFilename);
+  if (!resolved) return false;
+  if (fs.existsSync(resolved.filePath)) return true;
+  if (!objectStorage.enabled()) return false;
+  const meta = await objectStorage.stat(objectStorage.refFromKey(objectStorage.videoKey(resolved.filename)));
+  return meta?.size != null;
+}
+
+function finishedVideo(filename, clip, bytes, facts = {}) {
+  return {
+    video_url: `/video/watch/${filename}`,
+    download_url: `/video/download/${filename}`,
+    filename,
+    ...facts,
+    file_size: bytes.byteLength,
+    resolution: clip.video.width && clip.video.height ? `${clip.video.width}x${clip.video.height}` : facts.resolution,
+    fal_video_url: clip.url,
+    request_id: clip.requestId,
+    completedAt: now(),
+  };
+}
+
 // generateVideoAsync function with proper variable scoping and syntax fix
 async function generateVideoAsync(operationId, prompt, aspectRatio, duration, negativePrompt, filename, userId, imageUrls = [], model = 'veo-fast', resolution = '720p', audio = true, opts = {}) {
   const maxRetries = 3;
   let retryCount = 0;
+  const operation = activeOperations.get(operationId);
+  const isCancelled = () => operation.status === 'cancelled';
   const sourceImageUrls = normalizeVideoImageUrls(imageUrls);
   let processedImageUrls = null;
   const directionMeta = {
@@ -1025,22 +1166,14 @@ async function generateVideoAsync(operationId, prompt, aspectRatio, duration, ne
   while (retryCount < maxRetries) {
     let activeEndpoint = null;
     try {
-      if (activeOperations.get(operationId)?.status === 'cancelled') {
+      if (isCancelled()) {
         console.log(`🛑 Video generation already cancelled before provider call: ${operationId}`);
         return;
       }
       console.log(`🎬 Starting video generation attempt ${retryCount + 1}/${maxRetries} for operation: ${operationId}`);
       console.log(`🖼️ Generation Mode: ${sourceImageUrls.length > 1 ? 'Reference-to-Video' : (sourceImageUrls.length === 1 ? 'Image-to-Video' : 'Text-to-Video')}`);
 
-      // Update status
-      let operationData = activeOperations.get(operationId) || {};
-      if (operationData.status === 'cancelled') {
-        console.log(`🛑 Video generation cancelled before status update: ${operationId}`);
-        return;
-      }
-      operationData.status = 'processing';
-      operationData.updatedAt = new Date().toISOString();
-      activeOperations.set(operationId, operationData);
+      operation.updatedAt = now();
 
       if (!processedImageUrls) {
         const references = opts.preparedReferences || await resolveVideoReferenceImages(sourceImageUrls, { prisma, userId });
@@ -1091,16 +1224,6 @@ async function generateVideoAsync(operationId, prompt, aspectRatio, duration, ne
         payload: sanitizedPayload,
       });
 
-      //  Make API call with better error handling.
-      //  Bound the fal.subscribe poll: the SDK's own `timeout` is documented as
-      //  NOT enforced, so a provider stall / dropped queue entry would make this
-      //  await never settle (the op would stay 'processing' forever — neither the
-      //  cancel route nor the cleanup interval can unblock it). Race it against a
-      //  generous deadline (default 10 min, well above the 2-5 min healthy time)
-      //  and abort the in-flight poll on timeout. On a healthy generation the
-      //  deadline never fires; on a stall it throws into the existing
-      //  catch → classifyFalVideoError → op marked 'failed', identical to any
-      //  other provider error.
       const clipSeconds = Number.parseInt(String(duration || '8'), 10) || 8;
       const targetDurationSeconds = Number(opts.targetDurationSeconds);
       const videoDurationPlanner = require('../services/video-duration-planner');
@@ -1113,11 +1236,8 @@ async function generateVideoAsync(operationId, prompt, aspectRatio, duration, ne
         })
         : null;
 
-      let finalVideoBytes = null;
-      let lastVideoUrl = null;
-      let lastResultData = {};
-      let lastResultVideo = {};
-      let lastRequestId = null;
+      let clip;
+      let videoBytes;
       let achievedDurationLabel = duration;
       let achievedSegments = 1;
 
@@ -1125,19 +1245,17 @@ async function generateVideoAsync(operationId, prompt, aspectRatio, duration, ne
         const segmentBuffers = [];
         let rollingImageUrls = [...processedImageUrls];
         for (const seg of segmentPlan.segments) {
-          if (activeOperations.get(operationId)?.status === 'cancelled') {
+          if (isCancelled()) {
             console.log(`🛑 Multi-segment video cancelled at scene ${seg.index + 1}/${seg.total}: ${operationId}`);
             return;
           }
-          const progressData = activeOperations.get(operationId) || {};
-          progressData.segmentProgress = {
+          operation.segmentProgress = {
             current: seg.index + 1,
             total: seg.total,
             plannedDurationSeconds: segmentPlan.plannedDurationSeconds,
             phase: `Generando escena ${seg.index + 1} de ${seg.total}`,
           };
-          progressData.updatedAt = new Date().toISOString();
-          activeOperations.set(operationId, progressData);
+          operation.updatedAt = now();
 
           const segRouting = resolveFalVideoModelRequest(model, {
             hasImage: rollingImageUrls.length > 0,
@@ -1157,63 +1275,25 @@ async function generateVideoAsync(operationId, prompt, aspectRatio, duration, ne
             audio,
           });
 
-          const segTimeoutMs = Number(process.env.SIRAGPT_VIDEO_SUBSCRIBE_TIMEOUT_MS) || 600000;
-          const segAbort = new AbortController();
-          let segTimer = null;
-          let segResult;
           try {
-            segResult = await Promise.race([
-              fal.subscribe(segEndpoint, {
-                input: segPayload,
-                logs: true,
-                abortSignal: segAbort.signal,
-                onQueueUpdate: (update) => {
-                  const updateData = activeOperations.get(operationId) || {};
-                  if (updateData.status === 'cancelled') return;
-                  updateData.queuePosition = update.queue_position;
-                  updateData.status = update.status === 'IN_PROGRESS' ? 'processing' : updateData.status;
-                  updateData.updatedAt = new Date().toISOString();
-                  activeOperations.set(operationId, updateData);
-                },
-              }),
-              new Promise((_resolve, reject) => {
-                segTimer = setTimeout(() => {
-                  try { segAbort.abort(); } catch { /* noop */ }
-                  reject(new Error(`fal.subscribe timed out after ${segTimeoutMs}ms`));
-                }, segTimeoutMs);
-                segTimer.unref?.();
-              }),
-            ]).finally(() => { if (segTimer) clearTimeout(segTimer); });
+            clip = await downloadClip(await withinRenderTime((abortSignal) => fal.subscribe(segEndpoint, {
+              input: segPayload,
+              abortSignal,
+              onQueueUpdate: (update) => noteProgress(operation, update),
+            })));
           } catch (segErr) {
             if (segmentBuffers.length > 0) {
-              console.warn(`⚠️ Scene ${seg.index + 1}/${seg.total} failed (${segErr?.message}); delivering ${segmentBuffers.length} completed scenes.`);
+              console.warn(`⚠️ Scene ${seg.index + 1}/${seg.total} failed (${segErr?.message}); delivering ${segmentBuffers.length} completed scene(s).`);
               break;
             }
             throw segErr;
           }
-
-          if (activeOperations.get(operationId)?.status === 'cancelled') return;
-          const segVideoUrl = extractFalVideoUrl(segResult);
-          if (!segVideoUrl) {
-            if (segmentBuffers.length > 0) break;
-            throw new Error('Invalid API response: Missing video URL');
-          }
-          const segResp = await fetch(segVideoUrl, { signal: AbortSignal.timeout(Number(process.env.VIDEO_FETCH_TIMEOUT_MS) || 120000) });
-          if (!segResp.ok) {
-            try { await segResp.body?.cancel?.(); } catch { /* noop */ }
-            if (segmentBuffers.length > 0) break;
-            throw new Error(`Failed to download video: ${segResp.status} ${segResp.statusText}`);
-          }
-          const segBytes = Buffer.from(await segResp.arrayBuffer());
-          segmentBuffers.push(segBytes);
-          lastVideoUrl = segVideoUrl;
-          lastResultData = segResult?.data || segResult || {};
-          lastResultVideo = lastResultData.video || {};
-          lastRequestId = segResult?.requestId || lastResultData.request_id || null;
+          if (isCancelled()) return;
+          segmentBuffers.push(clip.bytes);
 
           // Chain next segment seamlessly from the exact last frame of this clip
           if (seg.index + 1 < segmentPlan.segments.length) {
-            const lastFramePng = await videoDurationPlanner.extractLastFramePng(segBytes);
+            const lastFramePng = await videoDurationPlanner.extractLastFramePng(clip.bytes);
             if (lastFramePng) {
               try {
                 const uploadedFrameUrl = await fal.storage.upload(new Blob([lastFramePng], { type: 'image/png' }));
@@ -1229,127 +1309,55 @@ async function generateVideoAsync(operationId, prompt, aspectRatio, duration, ne
           throw new Error('No se pudo generar ninguna escena del video.');
         }
         achievedSegments = segmentBuffers.length;
-        finalVideoBytes = segmentBuffers.length > 1
+        videoBytes = segmentBuffers.length > 1
           ? await videoDurationPlanner.concatVideoBuffers(segmentBuffers)
           : segmentBuffers[0];
         achievedDurationLabel = `${achievedSegments * clipSeconds}s`;
       } else {
-        const subscribeTimeoutMs = Number(process.env.SIRAGPT_VIDEO_SUBSCRIBE_TIMEOUT_MS) || 600000;
-        const subscribeAbort = new AbortController();
-        let subscribeTimer = null;
-        const result = await Promise.race([
-          fal.subscribe(endpoint, {
-            input: requestPayload,
-            logs: true,
-            abortSignal: subscribeAbort.signal,
-            onQueueUpdate: (update) => {
-              let updateData = activeOperations.get(operationId) || {};
-              if (updateData.status === 'cancelled') return;
-              updateData.queuePosition = update.queue_position;
-              updateData.status = update.status === "IN_PROGRESS" ? 'processing' : updateData.status;
-              updateData.updatedAt = new Date().toISOString();
-              activeOperations.set(operationId, updateData);
-
-              // Log progress updates
-              if (update.logs) {
-                update.logs.forEach(log => {
-                  console.log(`📊 ${operationId}: ${log.message}`);
-                });
-              }
-            },
-          }),
-          new Promise((_resolve, reject) => {
-            subscribeTimer = setTimeout(() => {
-              try { subscribeAbort.abort(); } catch { /* noop */ }
-              reject(new Error(`fal.subscribe timed out after ${subscribeTimeoutMs}ms`));
-            }, subscribeTimeoutMs);
-            subscribeTimer.unref?.();
-          }),
-        ]).finally(() => { if (subscribeTimer) clearTimeout(subscribeTimer); });
-
-        console.log(`✅ Fal.ai API response for ${operationId}:`, JSON.stringify(result, null, 2));
-        if (activeOperations.get(operationId)?.status === 'cancelled') {
-          console.log(`🛑 Video generation result ignored because operation was cancelled: ${operationId}`);
-          return;
-        }
-
-        const videoUrl = extractFalVideoUrl(result);
-        if (!videoUrl) {
-          throw new Error('Invalid API response: Missing video URL');
-        }
-
-        lastVideoUrl = videoUrl;
-        lastResultData = result?.data || result || {};
-        lastResultVideo = lastResultData.video || {};
-        lastRequestId = result.requestId || lastResultData.request_id || null;
-
-        // Download and save the video
-        console.log(`📥 Downloading video from: ${videoUrl}`);
-        const resp = await fetch(videoUrl, { signal: AbortSignal.timeout(Number(process.env.VIDEO_FETCH_TIMEOUT_MS) || 120000) });
-        if (!resp.ok) {
-          // Drain the undici response body so the socket returns to the pool
-          // instead of leaking until GC across retries on a flaky CDN.
-          try { await resp.body?.cancel?.(); } catch { /* noop */ }
-          throw new Error(`Failed to download video: ${resp.status} ${resp.statusText}`);
-        }
-
-        finalVideoBytes = Buffer.from(await resp.arrayBuffer());
+        clip = await downloadClip(await withinRenderTime((abortSignal) => fal.subscribe(endpoint, {
+          input: requestPayload,
+          abortSignal,
+          onEnqueue: (requestId) => noteRequest(operation, { id: requestId, endpoint }),
+          onQueueUpdate: (update) => noteProgress(operation, update),
+        })));
+        videoBytes = clip.bytes;
       }
 
-      const videoBytes = finalVideoBytes;
-
-      // Store the generated video off the VM in R2 (key mirrors the filename so
-      // /video/watch + /video/download serve it directly from R2). Falls back to
-      // local disk only when R2 is disabled (dev without R2 secrets).
-      if (objectStorage.enabled()) {
-        await objectStorage.putBuffer({ key: objectStorage.videoKey(filename), buffer: videoBytes, contentType: 'video/mp4' });
-        console.log(`☁️ Video stored in R2: ${filename} (${Math.round(videoBytes.byteLength / 1024 / 1024 * 100) / 100} MB)`);
-      } else {
-        ensureDir(videosDir);
-        fs.writeFileSync(path.join(videosDir, filename), videoBytes);
-        console.log(`📁 Video saved successfully: ${filename} (${Math.round(videoBytes.byteLength / 1024 / 1024 * 100) / 100} MB)`);
+      if (isCancelled()) {
+        console.log(`🛑 Video generation result ignored because operation was cancelled: ${operationId}`);
+        return;
       }
-
-      //  Update operation status to completed with enhanced metadata
-      let completedData = activeOperations.get(operationId) || {};
-      completedData.status = 'completed';
-      completedData.result = {
-        video_url: `/video/watch/${filename}`,
-        download_url: `/video/download/${filename}`,
-        filename,
-        duration: achievedDurationLabel,
-        ...(achievedSegments > 1 ? { segments: achievedSegments, targetDurationSeconds } : {}),
-        file_size: videoBytes.byteLength,
-        resolution: lastResultVideo.width && lastResultVideo.height ?
-          `${lastResultVideo.width}x${lastResultVideo.height}` : resolution,
-        aspect_ratio: aspectRatio,
-        audio: Boolean(audio),
-        fal_video_url: lastVideoUrl,
-        request_id: lastRequestId,
-        sourceImageUrl: sourceImageUrls[0] || null,
-        sourceImageUrls,
-        processedImageUrl,
-        processedImageUrls,
-        imageCount: sourceImageUrls.length,
-        generationType: sourceImageUrls.length > 1 ? 'reference-to-video' : (sourceImageUrls.length === 1 ? 'image-to-video' : 'text-to-video'),
-        requestedModel: model,
-        model: endpoint,
-        prompt: prompt,
-        originalPrompt: directionMeta.originalPrompt,
-        enhanced_prompt: prompt,
-        continuityMode: directionMeta.continuityMode || operationData.continuityMode || 'none',
-        settingsLocked: directionMeta.settingsLocked.length ? directionMeta.settingsLocked : (operationData.settingsLocked || []),
-        completedAt: new Date().toISOString()
-      };
-      completedData.updatedAt = new Date().toISOString();
-      activeOperations.set(operationId, completedData);
+      await storeVideo(filename, videoBytes);
+      await endVideo(operation, {
+        status: 'completed',
+        result: finishedVideo(filename, clip, videoBytes, {
+          duration: achievedDurationLabel,
+          ...(achievedSegments > 1 ? { segments: achievedSegments, targetDurationSeconds } : {}),
+          resolution,
+          aspect_ratio: aspectRatio,
+          audio: Boolean(audio),
+          sourceImageUrl: sourceImageUrls[0] || null,
+          sourceImageUrls,
+          processedImageUrl,
+          processedImageUrls,
+          imageCount: sourceImageUrls.length,
+          generationType: sourceImageUrls.length > 1 ? 'reference-to-video' : (sourceImageUrls.length === 1 ? 'image-to-video' : 'text-to-video'),
+          requestedModel: model,
+          model: endpoint,
+          prompt,
+          originalPrompt: directionMeta.originalPrompt,
+          enhanced_prompt: prompt,
+          continuityMode: directionMeta.continuityMode || operation.continuityMode || 'none',
+          settingsLocked: directionMeta.settingsLocked.length ? directionMeta.settingsLocked : (operation.settingsLocked || []),
+        }),
+      });
 
       console.log(`🎉 Video generation completed successfully for ${operationId}`);
       break; // Success, exit retry loop
 
     } catch (error) {
       console.error(`❌ Video generation failed for ${operationId} (attempt ${retryCount + 1}/${maxRetries}):`, error);
-      if (activeOperations.get(operationId)?.status === 'cancelled') {
+      if (isCancelled()) {
         console.log(`🛑 Video generation retry stopped because operation was cancelled: ${operationId}`);
         return;
       }
@@ -1362,24 +1370,23 @@ async function generateVideoAsync(operationId, prompt, aspectRatio, duration, ne
 
       retryCount++;
       if (!classified.retryable || retryCount >= maxRetries) {
-        let failedData = activeOperations.get(operationId) || {};
-        failedData.status = 'failed';
-        failedData.error = classified.message;
-        failedData.errorDetails = {
-          totalAttempts: retryCount,
-          timestamp: new Date().toISOString(),
-          error_type: error?.constructor?.name || 'Error',
-          code: classified.code,
-          retryable: classified.retryable,
-          provider_message: classified.providerMessage,
-          original_error: error?.message,
-          status_code: classified.statusCode,
-          response_body: classified.body,
-          generationType: sourceImageUrls.length > 1 ? 'reference-to-video' : (sourceImageUrls.length === 1 ? 'image-to-video' : 'text-to-video'),
-          endpoint: activeEndpoint || model
-        };
-        failedData.updatedAt = new Date().toISOString();
-        activeOperations.set(operationId, failedData);
+        await endVideo(operation, {
+          status: 'failed',
+          error: classified.message,
+          errorDetails: {
+            totalAttempts: retryCount,
+            timestamp: now(),
+            error_type: error?.constructor?.name || 'Error',
+            code: classified.code,
+            retryable: classified.retryable,
+            provider_message: classified.providerMessage,
+            original_error: error?.message,
+            status_code: classified.statusCode,
+            response_body: classified.body,
+            generationType: sourceImageUrls.length > 1 ? 'reference-to-video' : (sourceImageUrls.length === 1 ? 'image-to-video' : 'text-to-video'),
+            endpoint: activeEndpoint || model,
+          },
+        });
 
         console.error(` Final failure for ${operationId} after ${retryCount} attempts: ${classified.code}`);
         break;
@@ -1393,74 +1400,109 @@ async function generateVideoAsync(operationId, prompt, aspectRatio, duration, ne
   }
 }
 
+/** Goes on, after a restart, with a render the provider already has. Nothing is paid twice. */
+async function resumeVideo(operation, attempt = 1) {
+  const { operationId, filename, renderRequest: { id: requestId, endpoint } } = operation;
+  try {
+    const { apiKey } = await resolveFalApiKey({ prisma });
+    if (apiKey) fal.config({ credentials: apiKey });
+    const clip = await downloadClip(await withinRenderTime(async (abortSignal) => {
+      await fal.queue.subscribeToStatus(endpoint, {
+        requestId, abortSignal, onQueueUpdate: (update) => noteProgress(operation, update),
+      });
+      return fal.queue.result(endpoint, { requestId, abortSignal });
+    }));
+    if (isFinal(operation)) return;
+    await storeVideo(filename, clip.bytes);
+    await endVideo(operation, { status: 'completed', result: finishedVideo(filename, clip, clip.bytes) });
+  } catch (error) {
+    if (isFinal(operation)) return;
+    const failure = classifyFalVideoError(error, { endpoint });
+    console.error(`[video] resume_failed operation=${operationId} attempt=${attempt}: ${failure.code}`);
+    if (failure.retryable && attempt < 3) {
+      await new Promise((resolve) => setTimeout(resolve, 2 ** attempt * 1000));
+      await resumeVideo(operation, attempt + 1);
+      return;
+    }
+    await endVideo(operation, {
+      status: 'failed',
+      error: failure.statusCode === 404 ? LOST : failure.message,
+      errorDetails: { code: failure.code, provider_message: failure.providerMessage, endpoint },
+    });
+  }
+}
+
+/** A person's render: the one in memory or, after a restart, the one their chat remembers. */
+async function findOperation({ operationId, userId, chatId }) {
+  const known = activeOperations.get(operationId);
+  if (known?.userId === userId) return known;
+  const saved = await restoreVideoOperation({ prisma, userId, chatId, operationId });
+  if (!saved || isFinal(saved)) return saved || known;
+  if (await videoExists(saved.filename)) {
+    await endVideo(saved, { status: 'completed' });
+    return saved;
+  }
+  // Another page may have asked meanwhile, and a copied chat shows the render of another one.
+  const again = activeOperations.get(operationId);
+  if (again || saved.copied) return again;
+  if (!saved.renderRequest) {
+    await endVideo(saved, { status: 'failed', error: LOST });
+    return saved;
+  }
+  activeOperations.set(operationId, saved);
+  void resumeVideo(saved);
+  return saved;
+}
+
+/** Answers for a render that is not this person's, or that nobody remembers. */
+async function requireOperation(req, res) {
+  const operation = await findOperation({
+    operationId: req.params.operationId,
+    userId: req.user.id,
+    chatId: req.query?.chatId ? String(req.query.chatId) : null,
+  });
+  if (!operation) {
+    res.status(404).json({
+      error: 'Operation not found',
+      message: 'The video generation operation was not found or has expired.',
+    });
+    return null;
+  }
+  if (operation.userId !== req.user.id) {
+    res.status(403).json({
+      error: 'Access denied',
+      message: 'You do not have permission to access this operation.',
+    });
+    return null;
+  }
+  return operation;
+}
+
 router.post('/cancel/:operationId', authenticateToken, async (req, res) => {
   try {
-    const { operationId } = req.params;
-    const operationData = activeOperations.get(operationId);
-
-    if (!operationData) {
-      return res.status(404).json({
-        error: 'Operation not found',
-        message: 'The video generation operation was not found or has expired.',
-      });
+    const operation = await requireOperation(req, res);
+    if (!operation) return undefined;
+    if (!isFinal(operation)) {
+      console.log(`🛑 Video generation cancelled by user: ${operation.operationId}`);
+      dropRender(operation.renderRequest);
+      await endVideo(operation, { status: 'cancelled', error: STOPPED, cancelledAt: now() });
     }
-
-    if (operationData.userId !== req.user.id) {
-      return res.status(403).json({
-        error: 'Access denied',
-        message: 'You do not have permission to cancel this operation.',
-      });
-    }
-
-    if (operationData.status === 'completed' || operationData.status === 'failed') {
-      return res.json(operationData);
-    }
-
-    const cancelledData = {
-      ...operationData,
-      status: 'cancelled',
-      error: 'Video generation cancelled by user',
-      cancelledAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    activeOperations.set(operationId, cancelledData);
-    console.log(`🛑 Video generation cancelled by user: ${operationId}`);
-    res.json(cancelledData);
+    return res.json(operation);
   } catch (error) {
     console.error('❌ Error cancelling video operation:', error);
-    res.status(500).json({ error: error.message || 'Failed to cancel video operation' });
+    return res.status(500).json({ error: error.message || 'Failed to cancel video operation' });
   }
 });
 
-// Check video generation status - THIS WAS MISSING!
 router.get('/status/:operationId', authenticateToken, async (req, res) => {
   try {
-    const { operationId } = req.params;
-    console.log('📊 Checking status for operation:', operationId);
-
-    const operationData = activeOperations.get(operationId);
-
-    if (!operationData) {
-      return res.status(404).json({
-        error: 'Operation not found',
-        message: 'The video generation operation was not found or has expired.'
-      });
-    }
-
-    // Check if this operation belongs to the current user
-    if (operationData.userId !== req.user.id) {
-      return res.status(403).json({
-        error: 'Access denied',
-        message: 'You do not have permission to access this operation.'
-      });
-    }
-
-    console.log(`📋 Operation ${operationId} status:`, operationData.status);
-    res.json(operationData);
-
+    const operation = await requireOperation(req, res);
+    if (!operation) return undefined;
+    await keepLine(operation);
+    return res.json(operation);
   } catch (error) {
     console.error('❌ Error checking video status:', error);
-    res.status(500).json({ error: error.message });
+    return res.status(500).json({ error: error.message });
   }
 });
 

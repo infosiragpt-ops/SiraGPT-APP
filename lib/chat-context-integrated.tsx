@@ -85,7 +85,8 @@ import { createStreamBuffer, type StreamBuffer } from "./stream-buffer"
 import { safeUUID } from "./safe-uuid"
 import { hydrateTrailingAssistant } from "./hydrate-streaming-chat"
 import { createPollingRegistry, type PollingRegistry } from "./polling-registry"
-import { startSerializedPreviewPoll, type SerializedPreviewPollController } from "./code-preview-poll"
+import { isFatalPreviewPollStatus, previewPollStatusOf, startSerializedPreviewPoll, type SerializedPreviewPollController } from "./code-preview-poll"
+import { runningVideos, withVideoEnd } from "./chat/running-videos"
 import { pendingMediaDeliveries, pendingMediaDeliveryRefreshKey } from "./media-delivery-refresh"
 import { awaitCancellableChatStep } from "./chat/turn-cancellation"
 import { mentionPayloadForGenerate } from "./apps-mentions"
@@ -651,7 +652,7 @@ function getRegenerationAttempt(message?: Message | null): number {
   return Number.isFinite(value) && value > 0 ? Math.min(999, Math.floor(value)) : 0
 }
 
-type VideoGenerationTerminalStatus = 'completed' | 'failed' | 'cancelled' | 'timeout' | 'error'
+type VideoGenerationTerminalStatus = 'completed' | 'failed' | 'cancelled' | 'error'
 
 type VideoGenerationOptions = {
   resolution?: '480p' | '720p'
@@ -851,7 +852,7 @@ interface ChatContextType {
   regenerateMessage: (messageId?: string) => void
   editAndRegenerate: (messageId: string, newContent: string, files?: any[]) => void
   updateMessageInChat: (messageId: string, newContent: string) => void
-  pollVideoStatus: (operationId: string, messageId: string) => void,
+  pollVideoStatus: (operationId: string, chatId: string) => void,
 
   isStreaming: boolean;
   activeStreamingChatIds: string[];
@@ -4251,158 +4252,95 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentChat, user, isLoading, selectProvider, selectedModel, availableModels, selectChat, setCurrentChat, markChatStreaming, markChatIdle, markStreamStopped, replaceStreamContent, syncCompletedTurn, traceTarget]);
 
+  // Videos this page is following now: each has one poll.
+  const followedVideosRef = useRef(new Set<string>())
+
+  // The render goes on in the server, which writes in the chat how it ends:
+  // the page only shows it, and a lost connection is never the video's failure.
   const pollVideoStatus = useCallback((
     operationId: string,
-    messageId: string,
-    chatId?: string,
+    chatId: string,
     options?: {
       signal?: AbortSignal
       onSettled?: (status: VideoGenerationTerminalStatus, payload?: any) => void
     }
   ) => {
-    devLog('🔄 Starting polling for:', operationId);
+    followedVideosRef.current.add(operationId)
+    let settled = false
+    let pollController: SerializedPreviewPollController | null = null
+    let onAbort = () => {}
 
-    const targetChatId = chatId || currentChat?.id;
-    const startedAt = Date.now();
-    const pollTimeoutMs = 8 * 60 * 1000;
-    let consecutivePollErrors = 0;
-    let settled = false;
-    let pollController: SerializedPreviewPollController | null = null;
-    let onAbort = () => {};
-
-    const updateVideoMessageStatus = (status: 'failed' | 'cancelled', payload: any = {}) => {
-      setCurrentChat(prev => {
-        if (!prev || (targetChatId && prev.id !== targetChatId)) return prev;
-        let changed = false;
-        const messages = prev.messages.map((message: any) => {
-          let parsedFiles: any[] | null = null;
-          try {
-            parsedFiles = typeof message.files === 'string' ? JSON.parse(message.files) : message.files;
-          } catch {
-            parsedFiles = null;
-          }
-          if (!Array.isArray(parsedFiles)) return message;
-          const hasOperation = parsedFiles.some((file: any) => file?.type === 'video' && file?.operationId === operationId);
-          if (message.id !== messageId && !hasOperation) return message;
-
-          changed = true;
-          const nextFiles = parsedFiles.map((file: any) => {
-            if (file?.type !== 'video' || file?.operationId !== operationId) return file;
-            return {
-              ...file,
-              status,
-              error: payload?.error || payload?.message || file.error,
-              errorDetails: payload?.errorDetails || payload?.details || file.errorDetails,
-              cancelledAt: status === 'cancelled' ? new Date().toISOString() : file.cancelledAt,
-              failedAt: status === 'failed' ? new Date().toISOString() : file.failedAt,
-            };
-          });
-
-          return {
-            ...message,
-            content: status === 'cancelled'
-              ? 'Generación de video detenida por el usuario.'
-              : 'No se pudo crear el video.',
-            files: typeof message.files === 'string' ? JSON.stringify(nextFiles) : nextFiles,
-          };
-        });
-        return changed ? { ...prev, messages } : prev;
-      });
-    };
+    const show = (end: any) => setCurrentChat(prev => prev?.id === chatId
+      ? { ...prev, messages: prev.messages.map((message: any) => withVideoEnd(message, operationId, end)) }
+      : prev)
 
     const settle = (status: VideoGenerationTerminalStatus, payload?: any) => {
-      if (settled) return;
-      settled = true;
-      pollController?.stop();
-      pollingRegistry.clear(operationId);
-      options?.signal?.removeEventListener('abort', onAbort);
-      setMediaLoading(false);
-      options?.onSettled?.(status, payload);
-    };
+      if (settled) return
+      settled = true
+      pollController?.stop()
+      pollingRegistry.clear(operationId)
+      followedVideosRef.current.delete(operationId)
+      options?.signal?.removeEventListener('abort', onAbort)
+      options?.onSettled?.(status, payload)
+    }
 
     onAbort = () => {
-      updateVideoMessageStatus('cancelled', { error: 'Generación de video detenida por el usuario.' });
-      settle('cancelled');
-    };
+      show({ status: 'cancelled', error: 'Generación de video detenida por el usuario.' })
+      settle('cancelled')
+    }
 
     if (options?.signal?.aborted) {
-      onAbort();
-      return;
+      onAbort()
+      return
     }
-    options?.signal?.addEventListener('abort', onAbort, { once: true });
+    options?.signal?.addEventListener('abort', onAbort, { once: true })
 
     pollController = startSerializedPreviewPoll<any, ReturnType<typeof setTimeout>>({
-      read: async () => {
-        if (options?.signal?.aborted) {
-          const aborted = new Error('Request aborted');
-          aborted.name = 'AbortError';
-          throw aborted;
-        }
-        if (Date.now() - startedAt > pollTimeoutMs) {
-          return { __pollTimeout: true };
-        }
-        return apiClient.getVideoStatus(operationId);
-      },
+      read: () => apiClient.getVideoStatus(operationId, chatId),
       intervalMs: 5000,
       isCurrent: () => providerMountedRef.current && !settled && !options?.signal?.aborted,
-      onValue: async (statusResponse) => {
-        if (statusResponse?.__pollTimeout) {
-          const timeoutPayload = {
-            error: 'El video tardó demasiado en responder. Intenta de nuevo o cambia de modelo.',
-          };
-          updateVideoMessageStatus('failed', timeoutPayload);
-          void apiClient.cancelVideoGeneration(operationId).catch(() => null);
-          settle('timeout', timeoutPayload);
-          return false;
+      onValue: async (operation) => {
+        const status = String(operation.status || '').toLowerCase()
+        if (status !== 'completed' && status !== 'failed' && status !== 'cancelled') return true
+        const end = { ...operation, status }
+        show(end)
+        // Another chat may be on screen by now: the person stays in it.
+        if (currentChatRef.current?.id === chatId) {
+          await selectChat(chatId)
+          show(end) // the copy it read may be older than this end
         }
-
-        devLog('📊 Video status response:', statusResponse);
-        consecutivePollErrors = 0;
-
-        const status = String(statusResponse.status || '').toLowerCase();
-        if (status === 'completed' || status === 'failed' || status === 'cancelled') {
-          devLog(' Video processing finished:', status);
-          if (targetChatId) {
-            devLog('🔄 Refreshing chat to show final video state');
-            await selectChat(targetChatId);
-          }
-          if (settled || options?.signal?.aborted) return false;
-          if (status === 'failed' || status === 'cancelled') {
-            updateVideoMessageStatus(status, statusResponse);
-          }
-          settle(status as VideoGenerationTerminalStatus, statusResponse);
-          return false;
-        }
-
-        devLog(' Video still processing:', status);
-        return true;
+        settle(status, operation)
+        return false
       },
-      onError: (error: any) => {
-        if (options?.signal?.aborted || error?.name === 'AbortError') {
-          onAbort();
-          return false;
-        }
-
-        consecutivePollErrors += 1;
-        console.error(' Error polling video status:', error);
-        if (consecutivePollErrors < 3) return true;
-
-        const failurePayload = {
-          error: error?.message || 'No se pudo consultar el estado del video.',
-        };
-        updateVideoMessageStatus('failed', failurePayload);
-        settle('error', failurePayload);
-        return false;
+      onError: (error) => {
+        const code = previewPollStatusOf(error)
+        // A copied chat keeps the line of a render that belongs to the first one.
+        const gone = code === 403 || code === 404
+        if (!gone && !isFatalPreviewPollStatus(code)) return true
+        if (gone) show({ status: 'failed', error: 'Este video ya no está disponible en este chat.' })
+        settle('error', error)
+        return false
       },
       schedule: (callback, delayMs) => {
-        const timer = setTimeout(callback, delayMs);
-        pollingRegistry.register(operationId, timer);
-        return timer;
+        const timer = setTimeout(callback, delayMs)
+        pollingRegistry.register(operationId, timer)
+        return timer
       },
       clear: (timer) => clearTimeout(timer),
-    });
-    if (settled) pollController.stop();
-  }, [currentChat?.id, pollingRegistry, selectChat, setCurrentChat]);
+    })
+  }, [pollingRegistry, selectChat, setCurrentChat])
+
+  // Coming back to a chat whose video is still being made: it goes on from here.
+  const openChatId = currentChat?.id
+  const openChatMessages = currentChat?.messages
+  useEffect(() => {
+    if (!openChatId) return
+    for (const { operationId } of runningVideos(openChatMessages)) {
+      if (!followedVideosRef.current.has(operationId)) pollVideoStatus(operationId, openChatId)
+    }
+    // A streamed answer changes the array on every frame, but not the videos in it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openChatId, openChatMessages?.length, pollVideoStatus])
 
   const addVideoMessage = useCallback(async (prompt: string, fileIds?: string[], chat?: any, options?: VideoGenerationOptions) => {
     const activeChat = chat || currentChat; // Use provided chat or fallback to currentChat
@@ -4468,42 +4406,14 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
       devLog(' Video generation response:', videoResponse);
 
-      //  Refresh chat to get the updated messages from backend
-      await selectChat(activeChat.id);
-
-      const findAssistantByOperation = (chat: any, opId: string) => {
-        if (!chat?.messages) return null;
-        for (const m of chat.messages) {
-          if (m.role !== 'ASSISTANT' || !m.files) continue;
-          try {
-            const files = typeof m.files === 'string' ? JSON.parse(m.files) : m.files;
-            if (Array.isArray(files) && files.some((f: any) => f?.type === 'video' && f?.operationId === opId)) {
-              return m;
-            }
-          } catch {
-            // ignore bad JSON
-          }
-        }
-        return null;
-      };
-
-      //  Get the updated chat after refresh
-      const freshChat = await apiClient.getChat(activeChat.id);
-      let targetMessage = findAssistantByOperation(freshChat.chat, videoResponse.operationId);
-
-      if (!targetMessage) {
-        console.warn('Could not find assistant message for operation:', videoResponse.operationId);
-        // Use operationId as fallback
-        targetMessage = { id: videoResponse.operationId };
-      }
-
-      const messageId = targetMessage?.id || videoResponse.operationId;
-      devLog('🎯 Starting polling for operation:', videoResponse.operationId, 'message:', messageId);
       options?.onOperationStarted?.(videoResponse.operationId);
-      pollVideoStatus(videoResponse.operationId, messageId, activeChat.id, {
+      pollVideoStatus(videoResponse.operationId, activeChat.id, {
         signal: options?.signal,
         onSettled: options?.onGenerationSettled,
       });
+
+      //  Refresh chat to get the updated messages from backend
+      await selectChat(activeChat.id);
 
     } catch (error) {
       console.error("❌ Failed to generate video:", error);
@@ -4944,7 +4854,7 @@ interface CurrentChatContextType {
   clearCurrentChat: () => void
   addVideoMessage: (prompt: string, fileIds?: string[], chat?: any, options?: VideoGenerationOptions) => Promise<void>
   addThesisMessage: (topics: string[]) => Promise<void>
-  pollVideoStatus: (operationId: string, messageId: string) => void
+  pollVideoStatus: (operationId: string, chatId: string) => void
   chatType: ChatContextType["chatType"]
   setChatType: ChatContextType["setChatType"]
 }

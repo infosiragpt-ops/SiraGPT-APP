@@ -5289,12 +5289,14 @@ class ApiClient {
   // }
 
   // ...existing code...
-  async getVideoStatus(operationId: string) {
-    // Was: return this.request(`/video/status/${operationId}`);
-    return this.request(`/ai/video-status/${operationId}`);
+  // The chat finds the video again when the server restarted meanwhile.
+  async getVideoStatus(operationId: string, chatId?: string) {
+    return this.request(`/ai/video-status/${encodeURIComponent(operationId)}${chatId ? `?chatId=${encodeURIComponent(chatId)}` : ''}`, {
+      suppressFailureLog: true, // it is asked again: a lost answer is not a failure to report
+    });
   }
-  async cancelVideoGeneration(operationId: string) {
-    return this.request(`/ai/video-cancel/${encodeURIComponent(operationId)}`, {
+  async cancelVideoGeneration(operationId: string, chatId?: string) {
+    return this.request(`/ai/video-cancel/${encodeURIComponent(operationId)}${chatId ? `?chatId=${encodeURIComponent(chatId)}` : ''}`, {
       method: 'POST',
       body: JSON.stringify({}),
       timeoutMs: 15000,

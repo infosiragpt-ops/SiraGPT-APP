@@ -265,6 +265,7 @@ import {
 import MessageComponent from "./message-component"
 import { useMediaDeliveryProgress } from "@/hooks/use-media-delivery-progress"
 import { pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf } from "@/lib/media-delivery-refresh"
+import { runningVideos } from "@/lib/chat/running-videos"
 import { asksAboutPicture } from '@/lib/chat/image-followup'
 import { codeWordsMeanPicture, readPictureTurn } from '@/lib/chat/picture-intent'
 import { imageAssetsFromMessages, type WorkspaceImage } from '@/lib/image-workspace'
@@ -4884,8 +4885,13 @@ function ChatInterfaceContent() {
       && pendingMediaDeliveries(currentChat?.messages || []).some((delivery) => !settledHandoffKeys.has(`${currentChatId}:${handoffKeyOf(delivery)}`)),
     [currentChatId, isCurrentChatStreaming, currentChat?.messages, settledHandoffKeys],
   )
-  // True when Stop has nothing to stop but that background transcription.
-  const backgroundDeliveryStopRef = React.useRef(false)
+  // The same for a video the server is still making when its person comes back.
+  const hasRunningVideo = React.useMemo(
+    () => Boolean(currentChatId) && !isCurrentChatStreaming && runningVideos(currentChat?.messages).length > 0,
+    [currentChatId, isCurrentChatStreaming, currentChat?.messages],
+  )
+  // True when Stop has nothing to stop but that background work.
+  const backgroundWorkStopRef = React.useRef(false)
   const cancellingDeliveriesRef = React.useRef<Set<string>>(new Set())
   // The Stop disc shows its existing spinner while the cancel request runs.
   const [cancellingDeliveryChatId, setCancellingDeliveryChatId] = React.useState<string | null>(null)
@@ -6499,6 +6505,18 @@ function ChatInterfaceContent() {
     }
   }, [selectChat]);
 
+  const stopRunningVideos = React.useCallback(async (chatId: string) => {
+    const videos = runningVideos(currentChatRef.current?.messages);
+    if (!videos.length) return;
+    try {
+      await Promise.all(videos.map(({ operationId }) => apiClient.cancelVideoGeneration(operationId, chatId)));
+      if (currentChatIdRef.current === chatId) await selectChat(chatId);
+    } catch (err) {
+      console.warn('Failed to stop the video:', err);
+      toast.error('No se pudo detener el video. Vuelve a intentarlo.');
+    }
+  }, [selectChat]);
+
   const cancellingTasksRef = React.useRef(new Set<string>())
   const stopActiveGeneration = React.useCallback(() => {
     window.dispatchEvent(new CustomEvent(GITHUB_CONNECTION_CANCEL_EVENT, { detail: { userId: user?.id, chatId: currentChatId } }));
@@ -6514,10 +6532,12 @@ function ChatInterfaceContent() {
       setIsSending(false)
       return
     }
-    // Nothing runs here but a transcription handed off to the background:
-    // Stop cancels it (a running turn is stopped first, by the code below).
-    if (targetChatId && backgroundDeliveryStopRef.current) {
+    // Nothing runs here but a transcription handed off to the background, or
+    // a video the server is making: Stop cancels it (a running turn is stopped
+    // first, by the code below).
+    if (targetChatId && backgroundWorkStopRef.current) {
       void cancelPendingMediaDeliveries(targetChatId);
+      void stopRunningVideos(targetChatId);
       return;
     }
     const scopedController = targetChatId ? localJobControllersRef.current.get(targetChatId) : null;
@@ -6626,7 +6646,7 @@ function ChatInterfaceContent() {
     const videoOperationId = currentVideoOperationIdRef.current;
     if (videoOperationId && ownsVideoGeneration) {
       currentVideoOperationIdRef.current = null;
-      void apiClient.cancelVideoGeneration(videoOperationId).catch((err) => {
+      void apiClient.cancelVideoGeneration(videoOperationId, targetChatId || undefined).catch((err) => {
         console.warn('Failed to cancel video generation:', err);
       });
     }
@@ -6645,7 +6665,7 @@ function ChatInterfaceContent() {
       setIsSending(false);
       setSendingChatId(null);
     }
-  }, [activeStreamingChatIds, currentChatId, user?.id, stopDocumentSandbox, cancelPendingMediaDeliveries, markImageGenerationStopped, markLocalJobIdle, selectChat, sendingChatId, setChatType, stopStreaming]);
+  }, [activeStreamingChatIds, currentChatId, user?.id, stopDocumentSandbox, cancelPendingMediaDeliveries, stopRunningVideos, markImageGenerationStopped, markLocalJobIdle, selectChat, sendingChatId, setChatType, stopStreaming]);
 
   // Add reasoning steps to chat messages as they come in
   React.useEffect(() => {
@@ -12692,7 +12712,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       } else {
         await addVideoMessage(prompt, files, undefined, videoOptions as any)
       }
-      toast.success('Video generation started! This may take 2-5 minutes.')
+      toast.success('Estoy creando el video: suele tardar de 2 a 5 minutos. Puedes cerrar la página, aparecerá en este chat.')
     } catch (error: any) {
       console.error('Video generation failed:', error)
       const errorMessage = friendlyGenerateError(error) || 'No se pudo generar el video. Inténtalo de nuevo.';
@@ -13254,14 +13274,16 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     isNewChatAdmissionPending ||
     isCurrentChatLocalJobBusy ||
     isCurrentChatMediaBusy ||
-    // A transcription handed off to the background is still this chat's work.
-    // Sending stays live meanwhile (handleSend only queues behind foreground
-    // work), so a follow-up joins it at once.
-    hasPendingMediaDelivery
+    // A transcription handed off to the background is still this chat's work,
+    // and so is a video the server is making. Sending stays live meanwhile
+    // (handleSend only queues behind foreground work), so a follow-up joins it
+    // at once.
+    hasPendingMediaDelivery ||
+    hasRunningVideo
   );
-  // The same without that background transcription: a running turn, a send,
-  // an upload or a media job. The computer badge and the Stop that cancels
-  // the transcription read it.
+  // The same without that background work: a running turn, a send, an upload
+  // or a media job. The computer badge and the Stop that cancels the
+  // background work read it.
   const isForegroundWorkRunning = !isIdlePlaceholderComposer && (
     isCurrentChatStreaming ||
     isSendingForCurrentChat ||
@@ -13269,7 +13291,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     isCurrentChatLocalJobBusy ||
     isCurrentChatMediaBusy
   );
-  backgroundDeliveryStopRef.current = hasPendingMediaDelivery && !isForegroundWorkRunning;
+  backgroundWorkStopRef.current = (hasPendingMediaDelivery || hasRunningVideo) && !isForegroundWorkRunning;
   // Shared props bundle for <ActiveToolsDisplay /> — the component is
   // now rendered in a different spot (below the input instead of above)
   // but the prop contract is identical, so centralising it avoids

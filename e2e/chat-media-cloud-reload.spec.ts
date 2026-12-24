@@ -153,3 +153,40 @@ test("simulated API: reload retains cloud progress and reads the final delivery 
   expect(state.errors).toEqual([])
   await page.screenshot({ path: info.outputPath("simulated-cloud-delivery.png"), animations: "disabled" })
 })
+
+test("simulated API: a video goes on without its page, Stop ends it and nothing is asked for twice", async ({ page }, info) => {
+  const state = await installSimulatedMediaApi(page)
+  const asked: string[] = []
+  let status = "processing"
+  const reply = (route: Route, payload: unknown) => route.fulfill({ contentType: "application/json", body: JSON.stringify(payload) })
+  await page.route(`**/api/chats/${CHAT_ID}`, route => reply(route, { chat: {
+    id: CHAT_ID, userId: user.id, title: "Video · prueba simulada", model: "deepseek-v4-flash",
+    createdAt: "2026-12-24T12:00:00.000Z", updatedAt: "2026-12-24T12:00:02.000Z",
+    messages: [
+      { id: "cloud-video-request", chatId: CHAT_ID, role: "USER", content: "Un gato en la playa", timestamp: "2026-12-24T12:00:00.000Z" },
+      {
+        id: "cloud-video-line", chatId: CHAT_ID, role: "ASSISTANT", timestamp: "2026-12-24T12:00:01.000Z",
+        content: `${status === "processing" ? "Creando video" : "Video detenido"}: «Un gato en la playa»`,
+        files: JSON.stringify([{ type: "video", operationId: "cloud-video", status, filename: "gato.mp4", originalPrompt: "Un gato en la playa" }]),
+      },
+    ],
+  } }))
+  await page.route("**/api/ai/video-*/cloud-video?chatId=*", route => {
+    const { pathname, searchParams } = new URL(route.request().url())
+    asked.push(`${pathname.split("/").at(-2)} ${searchParams.get("chatId")}`)
+    if (pathname.includes("video-cancel")) status = "cancelled"
+    return reply(route, { operationId: "cloud-video", status })
+  })
+
+  await page.goto(`/agentes?id=${CHAT_ID}`, { waitUntil: "domcontentloaded", timeout: 120_000 })
+  await expect(page.getByText("Creando video", { exact: true })).toBeVisible({ timeout: 90_000 })
+  await expect.poll(() => asked, { timeout: 15_000 }).toContain(`video-status ${CHAT_ID}`)
+  await page.screenshot({ path: info.outputPath("simulated-cloud-video.png"), animations: "disabled" })
+
+  await page.getByRole("button", { name: "Detener generación" }).click()
+  await expect(page.getByText("Video detenido", { exact: true })).toBeVisible()
+  await expect(page.getByRole("button", { name: "Detener generación" })).toHaveCount(0)
+  expect(asked.filter(call => call.startsWith("video-cancel"))).toEqual([`video-cancel ${CHAT_ID}`])
+  expect(state.writes).toEqual([])
+  expect(state.errors).toEqual([])
+})
