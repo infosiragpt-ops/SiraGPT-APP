@@ -10,6 +10,7 @@ import {
   isPictureRequest,
 } from "../lib/ai-service"
 import { detectComposerAutoMode } from "../lib/chat/composer-auto-mode"
+import { detectCodingIntent } from "../lib/software-build-intent"
 
 describe("automatic direct image creation and editing from chat", () => {
   it("routes direct visual subject prompts like 'crea un burro' to image without any tool selected", () => {
@@ -122,6 +123,12 @@ describe("Coding view redesign and removal of manual Imágenes menu item (source
 
   it("has no image tool left to select: pictures, their format and their number are asked for in words", () => {
     assert.doesNotMatch(chatInterface, /isImageGenerationActive|imagenes-mode-chip|selectedImageModel|setSelectedImage(?:AspectRatio|Count|Quality)/)
+  })
+
+  it("keeps a reply to a picture on the picture: «agrega la web abajo» is not a software project", () => {
+    assert.match(chatInterface, /detectCodingIntent\(msg, \{[\s\S]{0,400}?modality: replyTarget \|\| /)
+    assert.equal(detectCodingIntent("agrega la web www.mitienda.com abajo", { modality: "image" }).active, false)
+    assert.equal(detectCodingIntent("agrega la web www.mitienda.com abajo", {}).active, true)
   })
 
   it("routes ambiguous intents explicitly to the clarifying pipeline", () => {

@@ -10631,8 +10631,9 @@ But first, you need to connect your Spotify account securely using the button be
     const codingIntent = detectCodingIntent(msg, {
       hasWorkspace: Boolean(codeWorkspace),
       hasAttachments: composerFiles.length > 0,
-      // «crea un logo para mi app» asks for a picture, not for a software project.
-      modality: choices.workspaceMode !== 'coding' && isPictureRequest(msg) ? 'image'
+      // «crea un logo para mi app» asks for a picture, not for a software project, and a reply to one
+      // («agrega la web abajo», «cambia el nombre de la app») is about what it shows.
+      modality: replyTarget || (choices.workspaceMode !== 'coding' && isPictureRequest(msg)) ? 'image'
         : isVideoGenerationActive || chatType === 'video' ? 'video'
           : isVoiceGenerationActive ? 'voice' : isMusicGenerationActive ? 'music' : null,
     });
