@@ -88,7 +88,8 @@ describe("message render stability · source contracts", () => {
     const rail = source("components/MessageActionRail.tsx")
     assert.doesNotMatch(rail, /destructive/)
     const items = rail.match(/<DropdownMenuItem\b[\s\S]*?<\/DropdownMenuItem>/g) || []
-    assert.equal(items.length, 4)
+    assert.equal(items.length, 3)
+    assert.doesNotMatch(rail, /Recordar/)
     assert.match(rail, /data-testid="answer-create-document"/)
     for (const item of items) assert.match(item, /className="gap-2\.5"/)
   })
