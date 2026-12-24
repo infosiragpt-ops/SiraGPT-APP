@@ -131,6 +131,13 @@ describe("Coding view redesign and removal of manual Imágenes menu item (source
     assert.doesNotMatch(chatInterface, /isImageGenerationActive|imagenes-mode-chip|selectedImageModel|setSelectedImage(?:AspectRatio|Count|Quality)/)
   })
 
+  it("lets a picture keep the words of programming that are about it", () => {
+    assert.match(chatInterface, /const codingWorkspace = wantsCode && !codeWordsMeanPicture\(msg, \{/)
+    // Read as something else, the message goes on as before.
+    assert.match(chatInterface, /const programs = wantsCode && \(!picture \|\| picture\.kind === 'words'\)/)
+    assert.equal(chatInterface.match(/codingWorkspace: programs,/g)?.length, 2)
+  })
+
   it("routes ambiguous intents explicitly to the clarifying pipeline", () => {
     assert.match(chatInterface, /case 'ambiguous':\s*await runContextPipeline\('ambiguous'\);\s*break;/)
   })

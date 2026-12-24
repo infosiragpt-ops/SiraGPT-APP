@@ -288,6 +288,23 @@ describe('request paths never re-extract what the pipeline is processing', () =>
     assert.equal(out.extractedText, 'texto OCR');
   });
 
+  // Asking about a picture the chat had just drawn waited up to 20 s for a text it does not have.
+  test('a chat turn never reads the text of a picture itself: the model sees it', async (t) => {
+    const calls = stubOcr(t);
+    const fileProcessor = require('../src/services/fileProcessor');
+    const original = fileProcessor.processFile;
+    fileProcessor.processFile = async () => { calls.push('whole pipeline'); return { extractedText: '' }; };
+    t.after(() => { fileProcessor.processFile = original; });
+    for (const stage of [null, 'ready']) { // drawn here, or uploaded and without text
+      const row = { id: 'img-12', userId: 'u1', mimeType: 'image/png', originalName: 'gato.png', filename: 'gato.png', path: __filename, size: 10, extractedText: null, createdAt: new Date() };
+      const prisma = prismaWithStage(stage);
+      prisma.file.findMany = async () => [row];
+      prisma.documentAnalysis = { findUnique: async () => null };
+      await messageAttachments.buildUploadedFileContext(prisma, { userId: 'u1', fileIds: ['img-12'], query: '¿qué ves?', imageTextWaitMs: 0 });
+      assert.deepEqual(calls, [], String(stage));
+    }
+  });
+
   test('the chat builds attachment context without waiting for image OCR', () => {
     const src = fs.readFileSync(path.join(__dirname, '../src/services/chat-attachment-recovery.js'), 'utf8');
     assert.match(src, /buildUploadedFileContext\(prisma, \{[\s\S]{0,260}imageTextWaitMs: 0,/);

@@ -169,3 +169,19 @@ test('real coding loop forwards ready preview metadata without its URL or token'
     assert.ok(!JSON.stringify(events.filter(event => event.type === 'coding_preview_ready')).includes('TOKEN'));
   } finally { res.destroy(); }
 });
+
+test('a refusal to program is only for software, not for a picture in view', async () => {
+  const { isAboutPicture } = require('../src/services/codex/chat-coding-workspace');
+  const files = JSON.stringify([{ type: 'image', url: '/uploads/images/a.png', fileId: 'a' }]);
+  const chat = (rows) => ({ chat: { findFirst: async () => ({ id: 'chat-1' }) }, message: { findMany: async () => rows } });
+  const about = (error, prompt, options = {}) => isAboutPicture({ ok: false, error }, {
+    prompt, user: { id: 'user-1' }, chatId: 'chat-1', sent: [], db: chat([{ role: 'ASSISTANT', content: '', files }]), ...options,
+  });
+  // An account that may program is asked for a repository instead.
+  for (const error of ['coding_forbidden', 'coding_source_required', 'coding_repository_url_required']) assert.equal(await about(error, 'agrega el logo de github'), true, error);
+  for (const error of ['coding_unavailable', 'coding_project_not_ready', 'coding_tools_disabled']) assert.equal(await about(error, 'cambia el nombre de la app'), false, error);
+  for (const prompt of ['crea una app de tareas', 'revisa el repositorio https://github.com/acme/tienda', 'corrige este codigo:\n```js\nconst a = 1\n```']) assert.equal(await about('coding_forbidden', prompt), false, prompt);
+  assert.equal(await about('coding_forbidden', 'cambia el nombre de la app', { pictureIntent: 'words' }), false);
+  assert.equal(await about('coding_forbidden', 'cambia el nombre de la app', { db: chat([{ role: 'ASSISTANT', content: 'Hola.', files: null }]) }), false);
+  assert.equal(await isAboutPicture({ ok: true, active: true }, {}), false);
+});

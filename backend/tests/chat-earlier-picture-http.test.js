@@ -180,3 +180,39 @@ test('a question that needs the photo and a long document of the chat gets both'
   assert.deepEqual([...answered.files].sort(), ['informe.txt', 'muro.png']);
   assert.match(answered.context, /debe ser VERDE/);
 });
+
+// Luis, 2026-12-24: beside a poster, «agrega la web www.mitienda.com abajo» was
+// refused with «La programación no está habilitada para esta cuenta».
+test('words of programming about a picture are answered, never refused', async (t) => {
+  const h = await generateHttpApp();
+  t.after(() => h.close());
+  process.env.OPENAI_API_KEY = 'sk-test';
+  process.env.CODEX_AGENT_V2 = '1';
+  h.control.reply = async ({ send }) => { send('Se lee bien.'); return 'Se lee bien.'; };
+  let count = 0;
+  const say = async (prompt, fields = {}) => {
+    const res = await h.generate(turn(`code-${count += 1}`, { prompt, webSearchMode: 'auto', workspaceMode: undefined, ...fields }));
+    const text = await res.text();
+    return res.status === 200 ? 'answered' : JSON.parse(text).error;
+  };
+  const file = path.join(h.root, 'afiche.png');
+  fs.writeFileSync(file, await sharp({ create: { width: 48, height: 32, channels: 3, background: 'red' } }).png().toBuffer());
+  const poster = (await h.prisma.file.create({ data: { userId: 'owner', originalName: 'afiche.png', filename: 'afiche.png', mimeType: 'image/png', size: 150, path: file, extractedText: 'TIENDA ROSITA', processingStage: 'ready', deletedAt: null } })).id;
+  const chat = (...rows) => { h.db.rows.splice(0, h.db.rows.length, ...rows.map(([role, content, files], index) => ({ id: `r${count}-${index}`, chatId: 'chat-1', role, content, files: files || null, metadata: {}, timestamp: new Date(Date.now() - 1000 * (rows.length - index)) }))); };
+  const drawn = () => chat(['USER', 'dibuja un afiche'], ['ASSISTANT', '/uploads/images/afiche.png', JSON.stringify([{ type: 'image', url: '/uploads/images/afiche.png', fileId: poster, prompt: 'dibuja un afiche' }])]);
+
+  for (const prompt of ['revisa si la web de abajo se lee bien', 'cambia el nombre de la app', 'agrega el logo de github']) {
+    drawn();
+    assert.equal(await say(prompt, { pictureIntent: 'about' }), 'answered', prompt);
+    drawn(); // no verdict: an older tab, or a model that did not answer
+    assert.equal(await say(prompt, { codingWorkspace: true }), 'answered', prompt);
+    chat(['USER', 'hola'], ['ASSISTANT', 'Hola.']);
+    assert.equal(await say(prompt, { files: [poster] }), 'answered', `${prompt}, with the picture attached`);
+  }
+  // Software is still software: by itself, when the model says so, or with something to build.
+  chat(['USER', 'hola'], ['ASSISTANT', 'Hola.']);
+  assert.equal(await say('cambia el nombre de la app'), 'coding_forbidden');
+  drawn();
+  assert.equal(await say('cambia el nombre de la app', { pictureIntent: 'words' }), 'coding_forbidden');
+  assert.equal(await say('crea una pagina web para mi tienda', { pictureIntent: 'about' }), 'coding_forbidden');
+});
