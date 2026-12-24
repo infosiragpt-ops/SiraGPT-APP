@@ -8,7 +8,7 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const {
-  verifySandboxRelease, verifyIsolatedCodeRunner, verifyProfessionalFields, fieldsSource, buildCatalogProbe, parseCatalog, parseProofs, CATALOG_MARKER,
+  verifySandboxRelease, verifyIsolatedCodeRunner, verifyProfessionalFields, fieldsSource, buildCatalogProbe, parseCatalog, parseProofs, proofFailureDetail, CATALOG_MARKER,
 } = require('../scripts/verify-agent-sandbox-runtime.cjs');
 
 const SCRIPT = path.resolve(__dirname, '../scripts/verify-agent-sandbox-runtime.cjs');
@@ -406,4 +406,19 @@ test('the live release reports one real file per professional field and never bl
   assert.equal(await verifyProfessionalFields(fakeSandbox({ failAt: 0 })), 'failed:error');
   const syntax = spawnSync('python3', ['-I', '-c', 'import ast, sys; ast.parse(sys.stdin.read())'], { input: fieldsSource, encoding: 'utf8' });
   assert.equal(syntax.status, 0, syntax.stderr);
+});
+
+test('a failed proof names the proof and the error class in the release log, never its message', async () => {
+  const broken = report();
+  broken.ok = false;
+  broken.proofs[1] = { id: 'structured-data', ok: false, error: `RuntimeError: ${PRIVATE}` };
+  const results = responses();
+  results[3] = output(JSON.stringify(broken), { exitCode: 1 });
+  await assert.rejects(verifySandboxRelease(HASH, fakeSandbox({ results })), (error) => {
+    assert.equal(error.detail, 'exit=1 structured-data:RuntimeError');
+    return isCode('functional_proof_failed')(error);
+  });
+  assert.equal(proofFailureDetail(output('', { exitCode: 137 })), 'exit=137 no_report');
+  assert.equal(proofFailureDetail(output('', { exitCode: null, timedOut: true })), 'timeout');
+  assert.equal(proofFailureDetail(output(JSON.stringify({ proofs: [{ id: 'Bad Id!', ok: false, error: PRIVATE }] }), { exitCode: 1 })), 'exit=1 unknown:failed');
 });

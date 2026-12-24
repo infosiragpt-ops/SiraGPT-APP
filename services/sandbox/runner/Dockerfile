@@ -38,6 +38,23 @@ ENV DEBIAN_FRONTEND=noninteractive \
     JUPYTER_PLATFORM_DIRS=1 \
     SIRA_CAPABILITIES=/opt/sira/capabilities.json
 
+# A live session gets one CPU and at most 100 processes, a limit that also
+# counts threads, while these libraries size their pools to the HOST's cores: on
+# a many-core server one script that loads several of them dies with "can't
+# start new thread" and gains nothing from the extra threads anyway.
+ENV OMP_NUM_THREADS=2 \
+    OPENBLAS_NUM_THREADS=2 \
+    MKL_NUM_THREADS=2 \
+    NUMEXPR_NUM_THREADS=2 \
+    NUMEXPR_MAX_THREADS=2 \
+    NUMBA_NUM_THREADS=2 \
+    RAYON_NUM_THREADS=2 \
+    POLARS_MAX_THREADS=2 \
+    BLOSC_NTHREADS=2 \
+    ARROW_IO_THREADS=2 \
+    TOKIO_WORKER_THREADS=2 \
+    LOKY_MAX_CPU_COUNT=2
+
 # LibreOffice renders and converts the documents; poppler-utils (pdftoppm/
 # pdftotext/pdfinfo) rasterizes every page for the visual verification of
 # agent-runner/sira_office.py. Metric-compatible fonts keep renders aligned
