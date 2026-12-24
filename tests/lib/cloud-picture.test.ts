@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { normalizeBackendAssetUrl } from "@/lib/attachment-url"
 import { pictureCard, pictureFor, pictureInProgress, savedPicture } from "@/lib/chat/cloud-picture"
 import { localTaskCard } from "@/lib/chat/cloud-task"
 
@@ -51,7 +52,7 @@ describe("the card of a picture", () => {
     const working = pictureInProgress(card(localTaskCard("Creando la imagen")))
     expect(working?.request.prompt).toBe("un gato")
     // Where the browser sees it, whatever address the server knows.
-    expect(working?.sourceUrl).toBe(`${window.location.origin}/uploads/images/drawn.png`)
+    expect(working?.sourceUrl).toBe(normalizeBackendAssetUrl("/uploads/images/drawn.png"))
     expect(pictureInProgress(card(localTaskCard("Creando la imagen", "aborted")))).toBeNull()
     expect(pictureInProgress(card("/uploads/images/drawn.png"))).toBeNull()
   })
