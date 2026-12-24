@@ -18,8 +18,8 @@ const route = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'ai.js
 test('only the newest image rows keep their pixels; older rows become a named stub', () => {
   assert.match(route, /const HISTORY_INLINE_IMAGE_ROWS = Number\(process\.env\.SIRAGPT_HISTORY_INLINE_IMAGE_ROWS\) >= 0/);
   assert.match(route, /const inlineImageRows = historyRowsWithInlineImages\(historyMessages, isHistoryImageAttachment\);/);
-  assert.match(route, /const imageFiles = currentTurnHasNonImageFiles \|\| !imagesInlineForRow \? \[\] : historicalImageFiles;/);
-  assert.match(route, /imagen\(es\) adjunta\(s\) anteriormente/);
+  assert.match(route, /const imageFiles = canVision && !currentTurnHasNonImageFiles && inlineImageRows\.has\(historyIndex\)/);
+  assert.match(route, /nameSentImages\(historicalImageFiles\.filter\(\(f\) => !imageFiles\.includes\(f\)\), keepImagesForVision \? __recoveredFileRefs : null, nativeVisionForTurn\)/);
   // The loop iterates with the row index so the keep-set can be consulted.
   assert.match(route, /for \(const \[historyIndex, m\] of historyMessages\.entries\(\)\)/);
 });

@@ -9,7 +9,7 @@ const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { run } = require('../src/services/react-agent');
 const { prepareDeepSeekDirectToolRequest, withDeepSeekDirectModelIds } = require('../src/services/ai/deepseek-billing-failover');
-const { safeReadFile, safeWriteFiles } = require('../../scripts/code-runner-fs-helper');
+const { safeReadEditorFile, safeSaveEditorFile } = require('../../scripts/code-runner-fs-helper');
 
 const call = (id, name, args = {}) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
 const forced = (name) => ({ type: 'function', function: { name } });
@@ -159,11 +159,21 @@ test('DeepSeek default/high thinking edits, rereads and executes the same real p
     const runnerCalls = [], requests = [], emitted = [], observed = [];
     const binding = { findProjectForChat: async () => ({ id: 'persistent-project' }) };
     const runner = {
-      async readFile(id, rel) { runnerCalls.push(id); const result = safeReadFile(root, rel); observed.push(result.content); return result; },
-      async writeFiles(id, files) { runnerCalls.push(id); return { ok: true, ...safeWriteFiles(root, files) }; },
+      async readEditorFile(id, rel) {
+        runnerCalls.push(id);
+        const result = safeReadEditorFile(root, rel);
+        observed.push(result.content);
+        return { ok: true, ...result };
+      },
+      async saveEditorFile(id, edit) {
+        runnerCalls.push(id);
+        assert.equal(edit.path, 'app.js');
+        assert.equal(edit.expectedRevision, require('node:crypto').createHash('sha256').update(before).digest('hex'));
+        return { ok: true, ...safeSaveEditorFile(root, edit) };
+      },
       async exec(id, cmd) {
         runnerCalls.push(id);
-        if (cmd[0] === 'git') return { ok: true, stdout: 'app.js\n', exitCode: 0 };
+        if (cmd[0] === 'git') return { ok: true, stdout: 'app.js\0', exitCode: 0 };
         const childEnv = { ...process.env };
         delete childEnv.NODE_TEST_CONTEXT; // The project suite runs independently of this test worker.
         const result = await promisify(execFile)(cmd[0], cmd.slice(1), { cwd: root, env: childEnv });

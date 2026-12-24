@@ -30,6 +30,11 @@
  * free tier is configured); SIRAGPT_REQUEST_BRIEF_LLM_TIMEOUT_MS (900).
  */
 
+const { pictureRequest, asksForWords } = require('./media/media-request');
+const { meantWords } = require('./meant-words');
+const { resolveMediaLinkContext, mediaLinkContextBlock } = require('./media-link-context');
+const { readerIntentText, readerSelection } = require('../orchestration/web-address');
+
 const ACTIONS = Object.freeze([
   'create', 'edit', 'answer', 'analyze', 'transform', 'search', 'visualize', 'code', 'continue', 'converse',
 ]);
@@ -78,8 +83,8 @@ const DELIVERABLE_RES = [
   ['media', /\b(?:videos?|audios?|cancion(?:es)?|musica|voz|locucion|podcast|animacion)\b/],
   ['code', /\b(?:codigo|script|funcion|programa|api|endpoint|componente|aplicacion|app|pagina web|landing|sitio web|web app|html|css|javascript|typescript|python|sql|regex|consulta sql|algoritmo|clase|modulo|test unitario|tests?)\b/],
   ['translation', /\b(?:traduc\w*|translat\w*)\b/],
-  // Typo-tolerant: «transcirbir», «trascribir», «trasncribir», «transcipcion».
-  ['transcription', /\b(?:transcri\w*|transcirb\w*|trascri\w*|trasncri\w*|transcip\w*|transcrip\w*|subtitul\w*|subtitle\w*|pasa(?:lo|la)? a texto|audio a texto|voz a texto)\b/],
+  // Typo-tolerant: «transcirbir», «trascribir», «trasncribir», «transcipcion», «trnadscririrbi».
+  ['transcription', /\b(?:transcri\w*|trancr\w*|trnadscr\w*|trnasc\w*|transcirb\w*|trascri\w*|trasncri\w*|transcip\w*|trancip\w*|transcrb\w*|transcrip\w*|subtitul\w*|subtitle\w*|pasa(?:lo|la)? a texto|audio a texto|voz a texto)\b/],
   ['summary', /\b(?:resum\w*|sintesis|sintetiza\w*|summar\w*|tl;?dr|abstract|resumen ejecutivo)\b/],
 ];
 
@@ -128,7 +133,11 @@ const PREVIOUS_ANSWER_RE = /\b(?:tu (?:respuesta|explicacion|texto|resumen|propu
 // References to a file the assistant produced earlier in the chat.
 const GENERATED_ARTIFACT_RE = /\b(?:(?:el|la|ese|esa|este|esta|al|del|dicho|dicha|mi|tu|su)\s+(?:word|docx|documento|archivo|ppt|pptx|presentacion|deck|excel|xlsx|hoja|planilla|pdf|informe|reporte|tabla de excel|libro)|(?:documento|archivo|presentacion|ppt|excel|word|pdf|informe|reporte)\s+(?:que|anterior|previo|previa|generad\w*|cread\w*|entregad\w*)|que (?:me )?(?:generaste|creaste|hiciste|entregaste|diste|armaste|preparaste|exportaste)|(?:generad|cread|entregad)[oa]s?\b|la misma (?:ppt|presentacion|hoja|tabla)|el mismo (?:documento|archivo|word|excel|informe))\b/;
 // Edits of appearance: belong to the file, never to a text answer.
-const STYLE_RE = /\b(?:color(?:es)?|azul(?:es)?|roj[oa]s?|verdes?|amarill[oa]s?|naranjas?|morad[oa]s?|violetas?|rosa(?:d[oa]s?)?|negr[oa]s?|blanc[oa]s?|gris(?:es)?|celestes?|turquesas?|dorad[oa]s?|platead[oa]s?|fondo|tipografia|fuente|letra|tamano|mas grande|mas pequeno|negrita|cursiva|diseno|estilo|plantilla|tema|portada|logo|margenes?|interlineado|alineacion|centrado|encabezado|pie de pagina|slide|diapositiva|lamina|celda|columna|fila|hoja|pestana|grafico|imagen de fondo|iconos?|bonit[oa]|elegante|profesional|moderno|minimalista|corporativo)\b/;
+const STYLE_RE = /\b(?:color(?:es)?|azul(?:es)?|roj[oa]s?|verdes?|amarill[oa]s?|naranjas?|morad[oa]s?|violetas?|rosa(?:d[oa]s?)?|negr[oa]s?|blanc[oa]s?|gris(?:es)?|celestes?|turquesas?|dorad[oa]s?|platead[oa]s?|fondo|tipografia|fuente|letra|tamano|mas grande|mas pequeno|negrita|cursiva|diseno|estilo|plantilla|(?<!\bde )tema|portada|logo|margenes?|interlineado|alineacion|centrado|encabezado|pie de pagina|slide|diapositiva|lamina|celda|columna|fila|hoja|pestana|grafico|imagen de fondo|iconos?|bonit[oa]|elegante|profesional|moderno|minimalista|corporativo)\b/;
+// «el fondo del mar es azul», «mi casa tiene las paredes blancas», «en css cómo
+// pongo el fondo negro»: about something else, never the look of a file.
+const FILE_PARTS = '(?:colou?r(?:es)?|fondos?(?!\\s+(?:del?|de\\s+la)\\s+(?:mar|pantalla|web|pagina\\s+web|sitio|escritorio|celular|cuarto|oceano|lago|foto|video)\\b)|letras?|fuentes?|tipografia|textos?|titulos?|subtitulos?|parrafos?|tablas?|cuadros?|graficos?|graficas?|imagen(?:es)?|logos?|iconos?|portadas?|caratula|encabezados?|pies?|margen(?:es)?|celdas?|columnas?|filas?|hojas?|paginas?|diapositivas?|laminas?|slides?|diseno|estilo|formato|plantilla|documento|archivo|word|excel|ppt|pptx|presentacion|informe|resultado|introduccion|conclusion(?:es)?|indice|bibliografia|version|tamano|interlineado)';
+const TELLS_OF_OTHER_RE = new RegExp(`^(?:[¿¡]\\s*)?(?:(?:pero|y|oye|hola|sabias\\s+que|creo\\s+que|resulta\\s+que)[\\s,]+)*(?:(?:el|la|los|las|mis?|tus?|un[oa]?|est[ea])\\s+(?!${FILE_PARTS}\\b)\\S+(?:\\s+\\S+){0,6}?\\s+(?:es|son|era|fue|tienen?|va|van|lleva[ns]?|estan?|usa[ns]?)\\s|en\\s+(?:css|html|react|javascript|python|canva|photoshop|figma|wordpress|android|ios|windows)\\b)`);
 // Pronominal / anchored follow-ups («ponlo», «ahora», «también», «lo mismo»).
 const CLITIC_RE = /\b(?:ponlo|ponla|ponlos|ponlas|ponle|ponles|hazlo|hazla|hazlos|hazlas|cambialo|cambiala|cambialos|cambialas|cambiale|agregalo|agregala|agregale|anadelo|anadela|anadele|quitalo|quitala|quitale|traducelo|traducela|traducemelo|resumelo|resumela|resumemelo|explicalo|explicala|explicamelo|mejoralo|mejorala|corrigelo|corrigela|amplialo|ampliala|acortalo|acortala|reescribelo|reescribela|conviertelo|conviertela|exportalo|exportala|pasalo|pasala|pasamelo|dejalo|dejala|insertalo|insertala|incluyelo|incluyela|muevelo|muevela|arreglalo|arreglala|ajustalo|ajustala|actualizalo|actualizala|guardalo|guardala|enviamelo|mandamelo|descargalo|repitelo|detallalo|desarrollalo|simplificalo|formatealo|numeralo|ordenalo|revisalo|revisala|completalo|completala|redactalo|redactala)\b/;
 const FOLLOWUP_ANSWER_RE = /\b(?:el punto \d+|la parte \d+|la seccion \d+|el paso \d+|la opcion \d+|el (?:primero|segundo|tercero|ultimo) punto|con mas detalle|mas detalle|mas a fondo|profundiza\w*|amplia\w*|desarrolla (?:mas|eso|esto)|(?:de|sobre|en) (?:eso|esto|lo anterior|lo que dijiste)|que opinas|y (?:eso|esto)\b)/;
@@ -206,7 +215,9 @@ function escapeRe(s) {
 function detectDeliverables(text) {
   const kinds = [];
   for (const [kind, re] of DELIVERABLE_RES) if (re.test(text)) kinds.push(kind);
-  return kinds;
+  // «dame la respuesta de la imagen» names the picture the answer is about:
+  // only a request for one, or an edit of one, delivers a picture.
+  return pictureRequest(text).asks || (EDIT_RE.test(text) && !asksForWords(text)) ? kinds : kinds.filter((kind) => kind !== 'image');
 }
 
 function detectFormats(text) {
@@ -242,7 +253,7 @@ function pickAction(text, { deliverables, hasAttachments, hasPrevAssistant, isQu
   // of an attribute of what exists (the previous answer or the generated
   // file) — an edit, never a fresh deliverable.
   const verbless = !hasEdit && !hasCreate && !TRANSFORM_RE.test(text) && !ANALYZE_RE.test(text)
-    && !VISUALIZE_RE.test(text) && !SEARCH_RE.test(text) && !CODE_RE.test(text) && !isQuestion;
+    && !VISUALIZE_RE.test(text) && !SEARCH_RE.test(text) && !CODE_RE.test(text) && !isQuestion && !TELLS_OF_OTHER_RE.test(text);
   if (verbless && (hasPrevAssistant || priorArtifact) && words <= 12
     && (constraints.length > 0 || STYLE_RE.test(text) || ANCHOR_RE.test(text))) {
     return 'edit';
@@ -351,6 +362,11 @@ function formatToKind(fmt) {
 
 function resolveTarget(text, ctx) {
   const { attachments, priorArtifact, hasPrevAssistant, action, coreference, deliverables } = ctx;
+  if (ctx.reader) {
+    const { requested, targets } = ctx.reader;
+    const name = requested === 1 && targets[0] ? new URL(targets[0].url).hostname.replace(/^www\./, '') : null;
+    return { kind: 'url', source: 'reader', count: requested, name, format: null };
+  }
   // A pasted link is the object of the request («transcribe este enlace del
   // minuto 1 al 10», «resume este video», «qué dice esta página»).
   const urlMatch = URL_RE.exec(ctx.raw || '');
@@ -367,6 +383,7 @@ function resolveTarget(text, ctx) {
       format: extOf(attachmentName(named[0])) || formatFromMime(named[0].mimeType || named[0].type),
       count: named.length,
       source: 'named',
+      ...(named.every(({ fromChat }) => fromChat) ? { fromChat: true } : {}),
     };
   }
   const docAttachments = attachments.filter((f) => !isImageAttachment(f));
@@ -393,6 +410,7 @@ function resolveTarget(text, ctx) {
       format: attachments.length === 1 ? (extOf(attachmentName(first)) || formatFromMime(first.mimeType || first.type)) : null,
       count: attachments.length,
       source: 'attached',
+      ...(attachments.every(({ fromChat }) => fromChat) ? { fromChat: true } : {}),
     };
   }
   const artifactFormat = priorArtifact ? (priorArtifact.format || extOf(priorArtifact.filename) || formatFromMime(priorArtifact.mime)) : null;
@@ -1051,6 +1069,27 @@ function hasInlineSource(raw, words) {
   return words >= 45;
 }
 
+function looksLikeUnintelligible(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return false;
+  if (/\d\s*[-+*/^%=]\s*\d/.test(s)) return false;
+  const folded = fold(s);
+  if (!/[a-z0-9]/i.test(folded)) return true;
+  const words = folded.split(/\s+/).filter(Boolean);
+  if (words.length > 3) return false;
+  return words.every((w) => {
+    const letters = w.replace(/[^a-z]/g, '');
+    if (letters.length < 4) return false;
+    if (/^(.)\1{3,}$/.test(letters)) return true;
+    if (!/[aeiou]/.test(letters) && letters.length >= 5 && !/^(?:rhythm|myths?|crypts?|glyphs?|nymphs?|lynch|synths?|psych|trysts?)$/.test(letters)) return true;
+    if (/^(?:asdf|sdfg|dfgh|fghj|ghjk|hjkl|qwer|wert|erty|zxcv|xcvb|cvbn)/.test(letters)) return true;
+    return false;
+  });
+}
+
+const VAGUE_CREATE_RE = /^(?:por favor\s+)?(?:crea(?:me)?|genera(?:me)?|haz(?:me)?|prepara(?:me)?|arma(?:me)?|necesito|quiero)\s+(?:algo|una?\s+(?:cosa|material|contenido))\b/i;
+const CONCRETE_DELIVERABLE_RE = /\b(?:word|docx?|excel|xlsx?|ppt|pptx?|powerpoint|presentacion|pdf|csv|imagen|foto|logo|dibujo|video|audio|voz|cancion|musica|codigo|html|app|aplicacion|pagina web|sitio web|grafico|diagrama)\b/i;
+
 function detectAmbiguity(text, raw, ctx) {
   const { action, target, attachments, hasPrevAssistant, deliverables, words, priorArtifact } = ctx;
   const reasons = [];
@@ -1058,6 +1097,17 @@ function detectAmbiguity(text, raw, ctx) {
   let question = null;
   let options = [];
   let note = '';
+
+  if (looksLikeUnintelligible(raw) && !attachments.length) {
+    reasons.push('unintelligible');
+    score = Math.max(score, 0.9);
+    question = 'No entendí bien tu petición. ¿Me puedes explicar con un poco más de detalle qué necesitas?';
+    options = [
+      { label: 'Responder una pregunta', value: 'text' },
+      { label: 'Crear un documento o archivo', value: 'docx' },
+      { label: 'Crear una imagen o diseño', value: 'image' },
+    ];
+  }
 
   const conflict = FORMAT_CONFLICT_RE.exec(text);
   if (conflict && conflict[1] !== conflict[2]) {
@@ -1080,6 +1130,23 @@ function detectAmbiguity(text, raw, ctx) {
     options = [
       { label: 'Voy a adjuntar el archivo', value: 'attach' },
       { label: 'Te pego el texto aquí', value: 'paste' },
+    ];
+  }
+  if (
+    !reasons.length
+    && !attachments.length
+    && !hasPrevAssistant
+    && words <= 8
+    && VAGUE_CREATE_RE.test(text)
+    && !CONCRETE_DELIVERABLE_RE.test(text)
+  ) {
+    reasons.push('vague_deliverable');
+    score = Math.max(score, 0.85);
+    question = '¿Qué tipo de resultado quieres que prepare exactamente?';
+    options = [
+      { label: 'Responder aquí en el chat', value: 'text' },
+      { label: 'Crear un documento (Word / PDF)', value: 'docx' },
+      { label: 'Crear una presentación o Excel', value: 'pptx' },
     ];
   }
   if (target.kind === 'previous_answer' && target.assumed && priorArtifact) {
@@ -1139,6 +1206,9 @@ function targetLabel(target) {
   }
   if (target.kind === 'generated_artifact') return target.name ? `el archivo generado «${clip(target.name, 32)}»` : 'el archivo generado';
   if (target.kind === 'previous_answer') return 'mi respuesta anterior';
+  if (target.source === 'reader' && !target.name) {
+    return target.count > 1 ? `las ${target.count} fuentes seleccionadas` : 'la fuente seleccionada';
+  }
   if (target.kind === 'url') return `el enlace de ${clip(target.name || 'la web', 32)}`;
   return '';
 }
@@ -1179,7 +1249,7 @@ function buildSummary(brief) {
       head = `Programar${tl ? ` sobre ${tl}` : ''}`;
       break;
     case 'search':
-      head = 'Buscar información actual';
+      head = target.source === 'reader' ? `Buscar en ${tl}` : 'Buscar información actual';
       break;
     case 'continue':
       head = 'Continuar con lo anterior';
@@ -1225,6 +1295,7 @@ function needsPriorArtifactLookup(prompt) {
 /**
  * @param {object} input
  * @param {string} input.prompt
+ * @param {string|null} [input.readerPrompt] original turn only when the route selected the dedicated reader
  * @param {Array<{role:string,text?:string,content?:string}>} [input.recentTurns]
  * @param {Array<object>} [input.attachments]  this request's files
  * @param {{id?:string,filename?:string,mime?:string,format?:string}|null} [input.priorArtifact]  latest generated file of the chat
@@ -1232,11 +1303,15 @@ function needsPriorArtifactLookup(prompt) {
  * @param {{isRepair?:boolean,repairType?:string}} [input.repairDetection]
  */
 function buildRequestBrief(input = {}) {
-  const raw = String(input.prompt == null ? '' : input.prompt);
+  const attachments = Array.isArray(input.attachments) ? input.attachments.filter(Boolean) : [];
+  // Match the reader's selection before enrichment. Its count is the request,
+  // not a claim that each page passed validation, the read cap or retrieval.
+  const reader = !attachments.length && typeof input.readerPrompt === 'string' && input.readerPrompt
+    ? readerSelection(input.readerPrompt) : null;
+  const raw = reader ? readerIntentText(input.readerPrompt) : meantWords(input.prompt);
   // The verbs, objects and constraints live in the first lines; a pasted
   // 20k-char text is material, not instructions — cap the classified span.
   const text = fold(raw.slice(0, 4000));
-  const attachments = Array.isArray(input.attachments) ? input.attachments.filter(Boolean) : [];
   const recentTurns = Array.isArray(input.recentTurns) ? input.recentTurns : [];
   const hasPrevAssistant = recentTurns.some((t) => t && /^(?:assistant|ai)$/i.test(String(t.role || '')) && String(t.text || t.content || '').trim());
   const priorArtifact = input.priorArtifact && typeof input.priorArtifact === 'object' ? input.priorArtifact : null;
@@ -1258,7 +1333,11 @@ function buildRequestBrief(input = {}) {
   const prevAnswerHasData = Boolean(lastAssistant) && /\d|\|\s*-{3}/.test(String(lastAssistant.text || lastAssistant.content || '').slice(0, 20000));
   let action = text ? pickAction(text, { deliverables, hasAttachments: attachments.length > 0, hasPrevAssistant, isQuestion, words, constraints, priorArtifact, dataAttachment, deicticDrawIsData: prevAnswerHasData || docAttachment }) : 'converse';
   if (templateIntent && ['edit', 'transform', 'answer', 'analyze'].includes(action)) action = 'create';
-  const target = resolveTarget(text, { attachments, priorArtifact, hasPrevAssistant, action, coreference: input.coreference || null, deliverables, raw });
+  const mediaLink = reader ? null : resolveMediaLinkContext({ prompt: raw, history: recentTurns, files: attachments });
+  if (mediaLink) action = 'transform';
+  const target = mediaLink
+    ? { kind: 'url', name: new URL(mediaLink.url).hostname.replace(/^www\./, ''), format: null, source: mediaLink.source }
+    : resolveTarget(text, { attachments, priorArtifact, hasPrevAssistant, action, coreference: input.coreference || null, deliverables, raw, reader });
   const deliverable = pickDeliverable(text, action, deliverables, formats, target);
   if (templateIntent) {
     const kindByFormat = { pptx: 'presentation', docx: 'document', xlsx: 'spreadsheet' };
@@ -1272,6 +1351,7 @@ function buildRequestBrief(input = {}) {
   const references = Array.isArray(input.coreference && input.coreference.references)
     ? input.coreference.references
       .filter((r) => r && r.span && r.resolvesTo)
+      .filter((r) => !reader || (!URL_RE.test(r.span) && !URL_RE.test(r.resolvesTo)))
       .slice(0, 4)
       .map((r) => ({ span: clip(r.span, 40), resolvesTo: clip(r.resolvesTo, 80) }))
     : [];
@@ -1290,6 +1370,7 @@ function buildRequestBrief(input = {}) {
       format: target.format || null,
       ...(target.id ? { id: String(target.id) } : {}),
       ...(target.count ? { count: target.count } : {}),
+      ...(target.fromChat ? { fromChat: true } : {}),
       source: target.source || 'none',
       ...(target.assumed ? { assumed: true } : {}),
     },
@@ -1301,7 +1382,8 @@ function buildRequestBrief(input = {}) {
     // Internal (not in the public payload): no earlier answer to act on, and
     // a pasted link (the material may be behind it).
     firstTurn: !hasPrevAssistant,
-    hasLink: URL_RE.test(raw) || /\bwww\.\S/i.test(raw),
+    hasLink: Boolean(reader || mediaLink) || URL_RE.test(raw) || /\bwww\.\S/i.test(raw),
+    mediaLink,
   };
   brief.confidence = confidenceFor(brief, signals);
   brief.summary = buildSummary(brief);
@@ -1360,6 +1442,12 @@ function buildRequestBriefPromptBlock(brief) {
   switch (brief.target.kind) {
     case 'attachment':
       if (templateConstraint && (!brief.target.name || brief.target.name === templateConstraint.file)) break; // the PLANTILLA line below says it
+      if (brief.target.fromChat) {
+        // A picture of an earlier message, brought back to answer this one.
+        const [them, those] = brief.target.count > 1 ? ['las imágenes que ya están', 'esas'] : ['la imagen que ya está', 'esa'];
+        lines.push(`- Objeto: ${them} en este chat${brief.target.name ? ` («${brief.target.name}»)` : ''}. Si el mensaje pide además una imagen NUEVA, no la hagas a partir de ${those} salvo que lo diga.`);
+        break;
+      }
       lines.push(`- Objeto: ${brief.target.name ? `el archivo adjunto «${brief.target.name}»` : `los ${brief.target.count || ''} archivos adjuntos`.replace(/\s+/g, ' ')}. Trabaja sobre SU contenido real.`);
       break;
     case 'generated_artifact':
@@ -1368,7 +1456,12 @@ function buildRequestBriefPromptBlock(brief) {
         : `- Objeto: el archivo que YA generaste en este chat${brief.target.name ? ` («${brief.target.name}»)` : ''}. Modifícalo; no crees uno nuevo ni respondas solo con texto.`);
       break;
     case 'url':
+      if (brief.target.source === 'reader') {
+        lines.push(`- Objeto: ${targetLabel(brief.target)}. Usa solo el contenido recuperado por el lector. Conserva la numeración original de las citas e indica qué fuentes no se pudieron leer o se leyeron parcialmente.`);
+        break;
+      }
       lines.push(`- Objeto: el enlace que pegó el usuario (${brief.target.name || 'web'}). ${brief.deliverable.kind === 'transcription' ? 'Transcríbelo con la herramienta `transcribe_url` (start/end según el rango pedido); no digas que no puedes sin haberla llamado.' : 'Léelo con la herramienta adecuada antes de responder.'}`);
+      if (brief.mediaLink) lines.push(`- ${mediaLinkContextBlock(brief.mediaLink)}`);
       break;
     case 'previous_answer':
       if (['create', 'visualize', 'code'].includes(brief.action) || (brief.action === 'transform' && brief.deliverable.kind !== 'translation')) {
@@ -1417,7 +1510,7 @@ function llmEnabled(env = process.env) {
 }
 
 function shouldRefineWithLlm(brief, { hasHistory = false, env = process.env } = {}) {
-  if (!brief || brief.trivial || !llmEnabled(env)) return false;
+  if (!brief || brief.trivial || brief.target?.source === 'reader' || !llmEnabled(env)) return false;
   if (brief.ambiguity && brief.ambiguity.ask) return false;
   return brief.confidence < 0.65 && hasHistory;
 }

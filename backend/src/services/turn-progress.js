@@ -746,6 +746,7 @@ const NOOP_HANDLE = Object.freeze({
 
 function createTurnProgress({
   emitStage,
+  directGreeting = false,
   protocol = 1,
   canWriteProgress = () => true,
   collector = null,
@@ -756,6 +757,9 @@ function createTurnProgress({
   log = null,
 } = {}) {
   const killed = killSwitchOn(env);
+  // A greeting still reports real waits and errors. Routine context
+  // preparation must not look like a planning tool running on the turn.
+  const skipRoutinePhase = phase => directGreeting && phase !== 'model' && TRIVIAL_TRACE_PHASES.has(phase);
   const proto = !killed && Number(protocol) === 2 ? 2 : 1;
   const emit = typeof emitStage === 'function' ? emitStage : () => {};
   const clock = typeof now === 'function' ? now : Date.now;
@@ -898,7 +902,7 @@ function createTurnProgress({
     try {
       if (disposed) return NOOP_HANDLE;
       const cleanPhaseId = cleanPhase(phase);
-      if (killed && !LEGACY_PHASES.has(cleanPhaseId)) return NOOP_HANDLE;
+      if (skipRoutinePhase(cleanPhaseId) || (killed && !LEGACY_PHASES.has(cleanPhaseId))) return NOOP_HANDLE;
       const text = cleanText(label, MAX_LABEL);
       if (!text) return NOOP_HANDLE;
       if (begins >= MAX_BEGINS_PER_TURN) {
@@ -939,7 +943,7 @@ function createTurnProgress({
     try {
       if (disposed) return;
       const cleanPhaseId = cleanPhase(phase);
-      if (killed && !LEGACY_PHASES.has(cleanPhaseId)) return;
+      if (skipRoutinePhase(cleanPhaseId) || (killed && !LEGACY_PHASES.has(cleanPhaseId))) return;
       const text = cleanText(label, MAX_LABEL);
       if (!text) return;
       if (begins >= MAX_BEGINS_PER_TURN) return;

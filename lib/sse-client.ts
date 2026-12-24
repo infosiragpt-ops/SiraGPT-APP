@@ -12,6 +12,7 @@ export interface ParsedSseJsonEvent<T> {
 
 export interface SseJsonParserOptions<T> {
   ignoreDoneMessage?: boolean
+  stopOnDoneMessage?: boolean
   onDoneMessage?: () => void
   onMalformedMessage?: (rawData: string, error: unknown, message: EventSourceMessage) => void
   onParserError?: (error: ParseError) => void
@@ -19,9 +20,12 @@ export interface SseJsonParserOptions<T> {
 
 export interface StreamSseJsonOptions<T> extends SseJsonParserOptions<T> {
   signal?: AbortSignal
-  stopOnDoneMessage?: boolean
+  /** Accept an otherwise complete final data field when a gateway strips its last newline. */
+  flushAtEof?: boolean
+  cancelOnReturn?: boolean
   onChunk?: () => void
   onEventId?: (id: string) => void
+  onEventName?: (name: string | undefined) => void
 }
 
 export function fetchResumeHeaders(lastEventId?: string | null): Record<string, string> {
@@ -124,12 +128,15 @@ export function createSseJsonParser<T = unknown>(
 ) {
   const ignoreDoneMessage = options.ignoreDoneMessage !== false
   let queue: Array<ParsedSseJsonEvent<T>> = []
+  let stopped = false
 
   const parser = createParser({
     onEvent(message) {
+      if (stopped) return
       const rawData = message.data
       if (!rawData) return
       if (ignoreDoneMessage && rawData.trim() === "[DONE]") {
+        stopped = !!options.stopOnDoneMessage
         options.onDoneMessage?.()
         return
       }
@@ -158,6 +165,7 @@ export function createSseJsonParser<T = unknown>(
     },
     reset(opts?: { consume?: boolean }) {
       parser.reset(opts)
+      stopped = false
       queue = []
     },
   }
@@ -199,6 +207,7 @@ export async function* streamSseJson<T = unknown>(
       const chunk = decoder.decode(value, { stream: true })
       for (const event of parser.feed(chunk)) {
         if (event.id) options.onEventId?.(event.id)
+        options.onEventName?.(event.event)
         yield event.data
       }
       if (doneMessageSeen && options.stopOnDoneMessage) {
@@ -211,15 +220,17 @@ export async function* streamSseJson<T = unknown>(
       }
     }
 
-    const trailing = decoder.decode()
+    const trailing = decoder.decode() + (options.flushAtEof && !options.signal?.aborted ? "\n\n" : "")
     if (trailing) {
       for (const event of parser.feed(trailing)) {
         if (event.id) options.onEventId?.(event.id)
+        options.onEventName?.(event.event)
         yield event.data
       }
     }
   } finally {
     if (options.signal) options.signal.removeEventListener("abort", abortReader)
+    if (options.cancelOnReturn) abortReader()
     try {
       reader.releaseLock()
     } catch {

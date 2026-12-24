@@ -32,6 +32,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { LIMIT_MESSAGES } = require('./terminal-outcome');
 
 const ENGINE_REL = 'tmp/sira_office.py';
 const ENGINE_LOCAL_PATH = path.join(__dirname, 'sira_office.py');
@@ -90,6 +91,15 @@ function loadEnginePy({ dir } = {}) {
 async function installOfficeEngine(sandbox, { dir } = {}) {
   const py = loadEnginePy({ dir });
   if (!py || !sandbox || typeof sandbox.writeFile !== 'function') return false;
+  // Stage the guard first: callers must not see a new engine without its
+  // requested preservation checks. Legacy edits still work if the optional
+  // source is missing; expect.preserve then fails closed in Python.
+  let preservePy = null;
+  try { preservePy = fs.readFileSync(path.join(dir || __dirname, 'sira_preserve.py'), 'utf8'); } catch (_) { /* reported by the engine when requested */ }
+  if (preservePy) await sandbox.writeFile('tmp/sira_preserve.py', preservePy);
+  let sheetPy = null;
+  try { sheetPy = fs.readFileSync(path.join(dir || __dirname, 'sira_sheet.py'), 'utf8'); } catch (_) { /* XLSX value edits fail closed */ }
+  if (sheetPy) await sandbox.writeFile('tmp/sira_sheet.py', sheetPy);
   await sandbox.writeFile(ENGINE_REL, py);
   return true;
 }
@@ -116,10 +126,16 @@ async function runEngine(sandbox, cmd, args, { signal, timeoutMs = engineTimeout
     Promise.resolve(sandbox.exec(`rm -f /workspace/${argsRel}`, { timeoutMs: 10_000 })).catch(() => {});
   }
   if (r.aborted) return { ok: false, code: 'aborted', error: 'cancelado por el usuario' };
+  const rendering = cmd === 'render' || cmd === 'verify';
+  const renderLimit = { ok: false, infra: true, code: 'renderer_resource_limit',
+    error: 'renderer_resource_limit. ' + LIMIT_MESSAGES.renderer_resource_limit };
+  if (rendering && (r.timedOut || r.exitCode === 137 || r.exitCode === -9)) return renderLimit;
   if (r.timedOut) return { ok: false, infra: true, code: 'timeout', error: `el motor tardó más de ${Math.round(timeoutMs / 1000)} s` };
   const lines = String(r.stdout || '').trim().split('\n').filter(Boolean);
   try {
-    return JSON.parse(lines[lines.length - 1] || '');
+    const parsed = JSON.parse(lines[lines.length - 1] || '');
+    if (rendering && parsed?.ok === false && parsed.code === renderLimit.code) return renderLimit;
+    return parsed;
   } catch (_) {
     const blob = `${r.stdout || ''}\n${r.stderr || ''}`.trim();
     if (/No such file|can't open file/.test(blob)) {
@@ -143,11 +159,12 @@ const DESCRIPTION_PARAM = {
 const OFFICE_OPS = [
   // docx
   'replace_text', 'set_paragraph_text', 'insert_paragraph_after', 'delete_paragraph', 'set_format',
-  'set_paragraph_format', 'set_cell_text',
+  'set_paragraph_format', 'set_cell_text', 'insert_row', 'delete_row', 'insert_column', 'delete_column',
   // xlsx
-  'set_cell', 'set_cell_style',
+  'set_cell', 'set_cell_style', 'set_range', 'fill_formula', 'add_sheet',
   // pptx
-  'set_shape_text', 'set_geometry', 'set_fill', 'set_text_format',
+  'set_shape_text', 'set_geometry', 'set_fill', 'set_text_format', 'set_slide_notes',
+  'insert_textbox', 'insert_shape',
   // pptx — operaciones de lámina (nacen del layout del PROPIO deck; masters/tema intactos)
   'add_slide', 'duplicate_slide', 'delete_slide', 'move_slide', 'set_slide_background', 'list_layouts',
 ];
@@ -159,7 +176,8 @@ const OFFICE_TOOL_DEFINITIONS = [
       name: 'inspect_document',
       description:
         'Lee la ESTRUCTURA de un docx/xlsx/pptx con direcciones exactas: párrafos numerados (i) con estilo y formato de sus runs; '
-        + 'celdas con valor, fórmula y formato; láminas con formas, placeholder, posición y tamaño en mm. '
+        + 'DOCX read_only:true marca campos y controles protegidos. Elige el índice del párrafo editable del cuerpo, incluso si hay un índice con la misma etiqueta. '
+        + 'celdas con valor, fórmula y formato; láminas con formas, notas del orador (notes, notes_truncated), placeholder, posición y tamaño en mm. '
         + 'XLSX/PPTX incluyen charts nativos: id estable, index por hoja/lámina (1-based), type, categories, series (values/refs/color/point_colors), title, legend, position y editable. '
         + 'Colores automáticos/de tema no resueltos son null; complete:false/truncated nunca certifica datos. Úsalo SIEMPRE antes de editar. '
         + 'Con `query` devuelve solo lo que contiene ese texto (así ubicas "2024" o "Tabla 3").',
@@ -170,9 +188,13 @@ const OFFICE_TOOL_DEFINITIONS = [
           query: { type: 'string', description: 'Texto a ubicar (sin distinguir mayúsculas).' },
           start: { type: 'integer', description: 'docx: primer párrafo a listar (paginación).' },
           limit: { type: 'integer', description: 'Máximo de elementos (por defecto 200).' },
-          detail: { type: 'boolean', description: 'docx: incluir el formato de cada run.' },
-          sheet: { type: 'string', description: 'xlsx: nombre de la hoja.' },
+          detail: { type: 'boolean', description: 'DOCX y PPTX. Incluir fragmentos de texto con formato explícito. PPTX devuelve style_runs y style_runs_truncated. Usa query y slide para acotar.' },
+          sheet: { type: 'string', description: 'XLSX. Nombre exacto de la hoja, incluso si es numérico.' },
+          range: { type: 'string', maxLength: 32, description: 'XLSX. Rango A1 con sheet, sin query. Incluye celdas vacías por filas. Si hay truncamiento pide bloques menores.' },
           slide: { type: 'integer', description: 'pptx: número de lámina (1 = la primera).' },
+          table: { type: 'integer', minimum: 0, description: 'DOCX. Índice de tabla. Añade row o col para leer values completos de esa fila o columna. Ambos seleccionan una sola celda.' },
+          row: { type: 'integer', minimum: 0, description: 'DOCX. Índice de fila desde 0. Requiere table.' },
+          col: { type: 'integer', minimum: 0, description: 'DOCX. Índice de columna desde 0. Requiere table.' },
           scope: { type: 'string', enum: ['body', 'all'], description: 'docx: "all" incluye encabezados, pies y notas.' },
           description: DESCRIPTION_PARAM,
         },
@@ -188,14 +210,27 @@ const OFFICE_TOOL_DEFINITIONS = [
       description:
         'Edita un docx/xlsx/pptx de forma QUIRÚRGICA: cambia solo lo pedido y copia todo lo demás igual (formato, estilos, citas, numeración). '
         + 'Es atómico: si una operación falla, no se escribe nada. Nunca sobrescribe el original: escribe en outputs/. '
-        + 'DOCX: replace_text{find,replace,paragraph?,occurrence?,all?,scope?} · set_paragraph_text{paragraph,text} (parafraseo mínimo, conserva citas) · '
+        + 'En Word y PowerPoint, elige occurrence desde 1 o all:true al repetir el texto. Nunca los combines. '
+        + 'DOCX: replace_text{find,replace,paragraph?,occurrence?,all?,scope?,part?} (paragraph desde 0 en una sola parte, sin scope:all) · set_paragraph_text{paragraph,text} (parafraseo mínimo, conserva citas) · '
         + 'insert_paragraph_after{paragraph,text,style?} · delete_paragraph{paragraph} · set_format{paragraph,find?,occurrence?,bold?,italic?,underline?,size_pt?,color?,font?,highlight?} · '
-        + 'set_paragraph_format{paragraph,align?,space_before_pt?,space_after_pt?,line_spacing?,indent_left_mm?,first_line_mm?,hanging_mm?} · set_cell_text{table,row,col,text}. '
-        + 'XLSX: set_cell{sheet,ref,value|formula} · set_cell_style{sheet,ref|range,bold?,italic?,color?,fill?,number_format?,h_align?,font_size?}. '
+        + 'set_paragraph_format{paragraph,align?,space_before_pt?,space_after_pt?,line_spacing?,indent_left_mm?,first_line_mm?,hanging_mm?} · set_cell_text{table,row,col,text,expected_text?}. '
+        + 'En DOCX, índices de tabla, fila y columna desde 0. Solo tablas structural_editable sin track_changes: '
+        + 'insert_row{table,row,values} o insert_column{table,col,values} antes del índice (el recuento añade al final). '
+        + 'delete_row{table,row,expected} o delete_column{table,col,expected}. values y expected son todos los textos en orden. '
+        + 'Al borrar se comprueba el texto completo existente. Tras cada cambio estructural se renumeran los índices de las operaciones siguientes. '
+        + 'XLSX: set_cell{sheet,ref,value|formula,expected?} · set_cell_style{sheet,ref|range,bold?,italic?,color?,fill?,number_format?,h_align?,font_size?}. '
+        + 'add_sheet{sheet,values} añade al final una hoja de nombre nuevo y único (máx. 31 caracteres, 32 hojas), con una matriz literal rectangular desde A1 de hasta 5000 celdas. Para fórmulas deja null y usa fill_formula después. '
+        + 'set_range{sheet,range,values,expected?} escribe una matriz literal por filas (null vacía). fill_formula{sheet,range,formula,expected?} ajusta desde la esquina superior izquierda (A1, $A1, B$2, $C$3, funciones comunes en inglés, solo este libro). '
+        + 'Bloques de hasta 5000 celdas vacías. Si ya hay datos entrega expected con toda la matriz anterior leída con inspect_document(sheet,range). Cada valor previo es un escalar, null o {"formula":"=B2*C2"}. '
+        + 'Reabre el rango editado y verifica el resultado con expect.cells y las fórmulas con expect.formulas. '
         + 'PPTX: replace_text{find,replace,slide?,shape?,occurrence?,all?} · set_shape_text{slide,shape,text} · '
-        + 'set_geometry{slide,shape,x_mm?,y_mm?,w_mm?,h_mm?,dx_mm?,dy_mm?} · set_fill{slide,shape,color} · set_text_format{slide,shape,find?,size_pt?,bold?,italic?,underline?,color?,font?} · '
-        + 'LÁMINAS: add_slide{layout?(nombre o índice de list_layouts),role?(cover|content|section|closing),title?,subtitle?,bullets?,body?,position?} (nace del layout del propio deck: mismo diseño) · '
-        + 'duplicate_slide{slide,position?,title?,bullets?} («una lámina igual a la 4») · delete_slide{slide} · move_slide{slide,position} · '
+        + 'set_geometry{slide,shape,x_mm?,y_mm?,w_mm?,h_mm?,dx_mm?,dy_mm?} · set_fill{slide,shape,color} · set_text_format{slide,shape,find?,occurrence?,all?,ignore_case?,whole_paragraph?,size_pt?,bold?,italic?,underline?,color?,font?} · '
+        + 'insert_textbox{slide,text,x_mm,y_mm,w_mm,h_mm} · insert_shape{slide,preset,x_mm,y_mm,w_mm,h_mm,text?}. '
+        + 'preset: rect, roundRect, ellipse, triangle, rtTriangle, diamond, hexagon, pentagon, parallelogram, chevron, rightArrow, leftArrow, downArrow, upArrow, star5, cloud. '
+        + 'Ambos admiten name único, alt, fill o line_color (hex o none), line_width_pt, size_pt, color, bold, italic, underline, font, align (left|center|right|justify), valign (top|middle|bottom) y before_shape (id o nombre de otra forma que quedará delante). '
+        + 'LÁMINAS: add_slide{layout?(nombre o índice de list_layouts),role?(cover|content|section|closing),title?,subtitle?,bullets?,body?,notes?,position?} (nace del layout del propio deck: mismo diseño) · '
+        + 'duplicate_slide{slide,position?,title?,bullets?,notes?,include_scoped_background?} (true incluye también el cambio de fondo limitado al original en este lote) · delete_slide{slide} · move_slide{slide,position} · '
+        + 'set_slide_notes{slide,text,append?,expected_text?} modifica solo notas del orador. append:true añade un párrafo. No sustituyas notas truncadas. · '
         + 'set_slide_background{slide|slides:[n…]|slides:"all",color} (SOLO esas láminas; nunca pintes todas si pidió una) · list_layouts{}. '
         + 'Colores en hex RRGGBB. Índices y nombres salen de inspect_document. '
         + 'Máx. ~25 KB de argumentos por llamada: para lotes grandes (p. ej. parafrasear un capítulo) haz varias llamadas '
@@ -250,6 +285,7 @@ const OFFICE_TOOL_DEFINITIONS = [
       description:
         'OBLIGATORIO después de editar. Compara ANTES vs DESPUÉS: partes XML cambiadas, cambios por párrafo/celda/forma, render de páginas, '
         + 'zonas cambiadas en mm, imagen antes/después con recuadros y zoom, checks de texto/celdas y revisión con modelo de visión contra tu checklist. '
+        + 'Para ediciones exactas o «sin cambiar el resto», usa expect.preserve: verifica todos los valores XML protegidos y partes del original; no basta allowed_parts. '
         + 'Para gráficas XLSX/PPTX usa expect.charts: comprueba tipo, datos, colores explícitos y editabilidad en OOXML incluso sin visión. '
         + 'Sin `before` revisa un documento NUEVO. Devuelve "VEREDICTO: VERIFICADO" o un ERROR con lo que falló.',
       parameters: {
@@ -271,7 +307,54 @@ const OFFICE_TOOL_DEFINITIONS = [
               not_contains: { type: 'array', items: {}, description: 'Textos que ya no deben aparecer.' },
               only_pages: { type: 'array', items: { type: 'integer' }, description: 'Únicas páginas que pueden cambiar.' },
               same_page_count: { type: 'boolean' },
-              cells: { type: 'object', description: 'xlsx: {"Hoja!C5": 155} verificado recalculando una copia.' },
+              cells: { type: 'object', minProperties: 1, maxProperties: 200, description: 'XLSX. {"Hoja!C5": 155} con el tipo exacto. Recalcula en una copia.' },
+              formulas: { type: 'object', minProperties: 1, maxProperties: 200,
+                additionalProperties: { type: 'string', minLength: 2, maxLength: 8193 },
+                description: 'XLSX. {"Hoja!C5":"=A5*B5"} comprueba literalmente la fórmula nativa de cada celda.' },
+              tables: {
+                type: 'array', minItems: 1, maxItems: 25,
+                description: 'DOCX. Dimensiones y contenido exacto de tablas simples. Índices desde 0. Una entrada por tabla.',
+                items: {
+                  type: 'object', required: ['table'], minProperties: 2, additionalProperties: false,
+                  properties: {
+                    table: { type: 'integer', minimum: 0 },
+                    rows: { type: 'integer', minimum: 1, maximum: 2000 },
+                    cols: { type: 'integer', minimum: 1, maximum: 63 },
+                    cells: { type: 'array', minItems: 1, maxItems: 100, items: {
+                      type: 'object', required: ['row', 'col', 'text'], additionalProperties: false,
+                      properties: {
+                        row: { type: 'integer', minimum: 0 }, col: { type: 'integer', minimum: 0 },
+                        text: { type: 'string', maxLength: 24000 },
+                      },
+                    } },
+                  },
+                },
+              },
+              slide_styles: {
+                type: 'array', minItems: 1, maxItems: 50,
+                description: 'PPTX. Verifica el formato explícito de cada carácter en una forma. Incluye al menos un estilo. Si el texto se repite, indica occurrence desde 1 o all:true. Con before, preserve_others:true exige que se conserven el texto y los estilos del resto de la forma.',
+                items: {
+                  type: 'object', required: ['slide', 'shape', 'find'], additionalProperties: false,
+                  properties: {
+                    slide: { type: 'integer', minimum: 1 }, shape: { anyOf: [{ type: 'integer' }, { type: 'string', minLength: 1 }] },
+                    find: { type: 'string', minLength: 1, maxLength: 4000 },
+                    occurrence: { type: 'integer', minimum: 1 }, all: { type: 'boolean' },
+                    ignore_case: { type: 'boolean' }, preserve_others: { type: 'boolean' },
+                    color: { type: 'string', pattern: '^#?[a-fA-F0-9]{6}$' },
+                    size_pt: { type: 'number', minimum: 1, maximum: 4000 },
+                    bold: { type: 'boolean' }, italic: { type: 'boolean' }, underline: { type: 'boolean' },
+                    font: { type: 'string', minLength: 1, maxLength: 80 },
+                  },
+                },
+              },
+              notes: {
+                type: 'array', minItems: 1, maxItems: 100,
+                description: 'PPTX. Comprueba las notas del orador aunque sean invisibles en el PDF. Da una vez cada lámina y el texto completo de sus notas.',
+                items: {
+                  type: 'object', required: ['slide', 'text'], additionalProperties: false,
+                  properties: { slide: { type: 'integer', minimum: 1 }, text: { type: 'string', maxLength: 16000 } },
+                },
+              },
               charts: {
                 type: 'array', minItems: 1, maxItems: 20,
                 description: 'Gráficas nativas. Indica sheet (XLSX) o slide (PPTX), chart = id de inspect_document o index 1-based. Cada propiedad presente debe coincidir; series exige la cantidad y orden exactos. Ejemplo: [{sheet:"Datos",chart:1,type:"column",editable:true,categories:["T1","T2"],series:[{name:"Norte",values:[120,135],color:"1F4E78"}]}]. No admite fuentes externas ni datos truncados.',
@@ -307,6 +390,29 @@ const OFFICE_TOOL_DEFINITIONS = [
                       },
                     },
                   },
+                },
+              },
+              preserve: {
+                type: 'object', additionalProperties: false, required: ['version', 'namespaces'],
+                description: 'Original requerido. Declara valores XML que pueden cambiar; todo lo demás se conserva. Un selector debe identificar exactamente un elemento en ambos archivos en la misma posición. Solo hijos absolutos con prefijos, [N] o [@atributo=\'valor\']; nunca //, comodines ni subárboles. No sustituye las comprobaciones de contenido/diseño.',
+                properties: {
+                  version: { type: 'integer', enum: [1] },
+                  namespaces: { type: 'object', maxProperties: 32, additionalProperties: { type: 'string', minLength: 1, maxLength: 1024 } },
+                  allow: {
+                    type: 'array', maxItems: 256,
+                    items: {
+                      type: 'object', additionalProperties: false, required: ['part', 'xpath'],
+                      properties: {
+                        part: { type: 'string', minLength: 1, maxLength: 1024 },
+                        xpath: { type: 'string', minLength: 1, maxLength: 2048 },
+                        insert_paragraph_after: { type: 'string', minLength: 1, maxLength: 8000, description: 'Permiso exclusivo para un solo párrafo de texto plano tras el párrafo ancla de word/document.xml, sin cambios de estilo ni otras operaciones. Indica el texto exacto.' },
+                        text: { type: 'boolean', enum: [true], description: 'Solo texto directo del elemento, nunca hijos ni texto posterior.' },
+                        attributes: { type: 'array', minItems: 1, maxItems: 32, uniqueItems: true, items: { type: 'string' }, description: 'Valores de atributos ya presentes, con prefijos declarados si tienen namespace.' },
+                      },
+                    },
+                  },
+                  added_parts: { type: 'array', maxItems: 256, uniqueItems: true, items: { type: 'string' }, description: 'Nombres exactos de partes nuevas explícitamente permitidas.' },
+                  removed_parts: { type: 'array', maxItems: 256, uniqueItems: true, items: { type: 'string' }, description: 'Nombres exactos de partes eliminadas explícitamente permitidas.' },
                 },
               },
               allowed_parts: { type: 'array', items: { type: 'string' } },
@@ -384,7 +490,7 @@ function makeOfficeToolExecutors(sandbox, {
       const rel = toRel(args.path);
       if (!rel) return 'ERROR: `path` inválido: usa una ruta relativa a /workspace, p. ej. uploads/tesis.docx';
       const payload = { path: rel };
-      for (const k of ['query', 'start', 'limit', 'detail', 'sheet', 'slide', 'scope']) {
+      for (const k of ['query', 'start', 'limit', 'detail', 'sheet', 'range', 'slide', 'scope', 'table', 'row', 'col']) {
         if (args[k] !== undefined && args[k] !== null) payload[k] = args[k];
       }
       const res = await runEngine(sandbox, 'inspect', payload, ctx);
@@ -480,6 +586,13 @@ function makeOfficeToolExecutors(sandbox, {
         return `ERROR: ${res?.error || 'verify falló'}`;
       }
       let text = res.summary;
+      if (res.preserve) {
+        const guard = res.preserve;
+        text += `\n• Preservación: ${guard.code}; completa: ${guard.complete === true ? 'sí' : 'no'}; incidencias: ${guard.violation_count || 0}.`;
+        for (const item of (guard.violations || []).slice(0, 8)) {
+          text += `\n  ${item.code}${item.part ? `: ${item.part}` : ''}${item.message ? ` — ${item.message}` : ''}`;
+        }
+      }
       let visionOk = null;
       let visionVeto = '';
       if (typeof visionVerifier === 'function' && Array.isArray(res.composites) && res.composites.length) {
@@ -505,14 +618,34 @@ function makeOfficeToolExecutors(sandbox, {
         text += '\n• Revisión visual: no configurada; solo verificación automática.';
       }
       text += `\n• Checklist del usuario: ${checklist.map((c, i) => `${i + 1}) ${c}`).join(' ')}`;
-      const passed = res.ok === true && visionOk !== false;
+      const preserveOk = !Object.prototype.hasOwnProperty.call(args.expect || {}, 'preserve')
+        || (res.preserve?.ok === true && res.preserve?.complete === true);
+      const stylesOk = !Object.prototype.hasOwnProperty.call(args.expect || {}, 'slide_styles')
+        || (Array.isArray(args.expect.slide_styles) && args.expect.slide_styles.length > 0
+          && args.expect.slide_styles.length <= 50 && res.slide_styles?.ok === true
+          && res.slide_styles.checked === args.expect.slide_styles.length);
+      const notesOk = !Object.prototype.hasOwnProperty.call(args.expect || {}, 'notes')
+        || (Array.isArray(args.expect.notes) && args.expect.notes.length > 0 && res.notes?.ok === true
+          && res.notes.checked === args.expect.notes.length);
+      const tablesOk = !Object.prototype.hasOwnProperty.call(args.expect || {}, 'tables')
+        || (Array.isArray(args.expect.tables) && args.expect.tables.length > 0 && res.tables?.ok === true
+          && res.tables.checked === args.expect.tables.length);
+      const sheetOk = ['cells', 'formulas'].every(key => {
+        if (!Object.prototype.hasOwnProperty.call(args.expect || {}, key)) return true;
+        const wanted = args.expect[key];
+        if (!wanted || typeof wanted !== 'object' || Array.isArray(wanted)) return false;
+        const count = Object.keys(wanted).length;
+        return count > 0 && count <= 200 && res[key]?.ok === true && res[key].checked === count;
+      });
+      const checksOk = res.ok === true && preserveOk && stylesOk && notesOk && tablesOk && sheetOk;
+      const passed = checksOk && visionOk !== false;
       if (typeof onVerify === 'function') {
         try {
           onVerify({
             after,
             passed,
             visionOk,
-            checksOk: res.ok === true,
+            checksOk,
             paginationChanged: Boolean(res.visual && res.visual.pagination_changed),
           });
         } catch (_) { /* observer only */ }
@@ -520,6 +653,11 @@ function makeOfficeToolExecutors(sandbox, {
       text += `\nVEREDICTO: ${passed ? 'VERIFICADO' : 'NO VERIFICADO — corrige lo marcado con ✗ y vuelve a verificar'}`;
       const failureReasons = [
         ...(res.ok !== true ? ['controles automáticos fallidos'] : []),
+        ...(!stylesOk ? ['formato de diapositiva sin confirmar'] : []),
+        ...(!notesOk ? ['notas del orador sin confirmar'] : []),
+        ...(!tablesOk ? ['tabla de Word sin confirmar'] : []),
+        ...(!sheetOk ? ['valores o fórmulas de Excel sin confirmar'] : []),
+        ...(!preserveOk ? ['preservación no confirmada'] : []),
         ...(visionOk === false ? [`revisión visual: ${visionVeto || 'rechazada sin detalle'}`] : []),
       ];
       const body = passed ? text : `ERROR: verificación fallida\n• Motivo: ${failureReasons.join('; ') || 'verificación no concluyente'}\n${text}`;
@@ -532,29 +670,40 @@ function makeOfficeToolExecutors(sandbox, {
  * Huella de /workspace/outputs: permite que el gate de verify.js distinga un
  * execute_python que SOLO leyó (no exige verificar) de uno que escribió.
  */
-// python3 (no GNU find -printf / sha1sum): the sandbox image and macOS dev
-// hosts both have it; the digest covers path + size + mtime of every file.
-const FINGERPRINT_PY = 'import hashlib,os;h=hashlib.sha1();'
-  + "fs=sorted(os.path.join(r,f) for r,_,n in os.walk('outputs') for f in n);"
-  + "[h.update(('%s %d %d\\n'%(p,os.stat(p).st_size,os.stat(p).st_mtime_ns)).encode()) for p in fs];"
-  + 'print(h.hexdigest())';
+// Use the same revision identifiers for whole-directory and per-path checks.
+// The digest catches same-size rewrites even if the editor restores the mtime.
+// Limit total reads per snapshot and use identity + ctime for larger files.
+// Avoid following symbolic links or opening non-regular files.
+const SNAPSHOT_PY = [
+  'import hashlib,json,os,stat',
+  'o={}',
+  'budget=96*1024*1024',
+  "for root,dirs,names in os.walk('outputs'):",
+  '    dirs.sort()',
+  '    for name in sorted(names):',
+  '        p=os.path.join(root,name)',
+  '        s=os.stat(p,follow_symlinks=False)',
+  "        o[p]='stat:%d %d %d %d'%(s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)",
+  '        if not stat.S_ISREG(s.st_mode) or s.st_size>budget: continue',
+  '        budget-=s.st_size',
+  '        h=hashlib.sha256()',
+  "        with open(p,'rb') as src:",
+  '            remaining=s.st_size',
+  '            while remaining:',
+  '                chunk=src.read(min(remaining,1024*1024))',
+  '                if not chunk: break',
+  '                remaining-=len(chunk)',
+  '                h.update(chunk)',
+  "            if not remaining and not src.read(1): o[p]='sha256:'+h.hexdigest()",
+  'print(json.dumps(o))',
+].join('\n');
 
 async function outputsFingerprint(sandbox, { signal } = {}) {
-  try {
-    const r = await sandbox.exec(`cd /workspace && python3 -c "${FINGERPRINT_PY}"`, { timeoutMs: 15_000, signal });
-    if (Number(r.exitCode) !== 0) return null;
-    return String(r.stdout || '').trim().split(/\s+/)[0] || null;
-  } catch (_) {
-    return null;
-  }
+  const state = await outputsSnapshot(sandbox, { signal });
+  if (!state) return null;
+  const entries = Object.keys(state).sort().map(path => [path, state[path]]);
+  return crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }
-
-// Per-file snapshot of /workspace/outputs ({ path: "size mtime_ns" }). The
-// loop diffs two of them around execute_python/bash so the verification gate
-// knows WHICH deliverables changed (a docx → visual verification required).
-const SNAPSHOT_PY = 'import json,os;o={};'
-  + "[o.__setitem__(os.path.join(r,f),'%d %d'%(os.stat(os.path.join(r,f)).st_size,os.stat(os.path.join(r,f)).st_mtime_ns)) for r,_,n in os.walk('outputs') for f in n];"
-  + 'print(json.dumps(o))';
 
 /** Symbol key: executors[OUTPUTS_SNAPSHOT]() — never reachable as a tool name. */
 const OUTPUTS_SNAPSHOT = Symbol.for('siragpt.agentRunner.outputsSnapshot');

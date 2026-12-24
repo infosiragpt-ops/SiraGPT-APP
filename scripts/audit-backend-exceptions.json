@@ -1,0 +1,4 @@
+{
+  "policy": "Time-boxed backend npm-audit exceptions, read only by scripts/audit-backend-production.cjs (never by the root/frontend gate). Each entry names one exact advisory, its package and the exact installed copies; severity high only, never critical; at most 14 days; it blocks again by itself when it expires. Adding or renewing an entry needs the owner's explicit approval.",
+  "exceptions": []
+}

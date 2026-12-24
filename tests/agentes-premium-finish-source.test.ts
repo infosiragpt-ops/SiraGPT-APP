@@ -25,7 +25,7 @@ describe("/agentes premium finish", () => {
 
   it("the action rail breathes below the answer instead of sitting glued to it", () => {
     const rail = source("components/MessageActionRail.tsx")
-    assert.match(rail, /"mt-3 -ml-1 inline-flex items-center gap-1"/)
+    assert.match(rail, /"mt-3 -ml-1 inline-flex max-w-full flex-wrap items-center gap-x-2 gap-y-1"/)
     const message = source("components/message-component.tsx")
     assert.match(message, /className="msg-actions-row flex flex-wrap items-center gap-2"/)
     // 2026-10-02 (claude.ai density): the user row sits 6px under the bubble
@@ -34,8 +34,9 @@ describe("/agentes premium finish", () => {
     assert.match(message, /className="msg-user-actions mt-1\.5 flex items-center gap-0\.5 opacity-100 \[@media\(hover:hover\)\]:opacity-0/)
   })
 
-  it("a picture clicked in the chat opens a plain lightbox; the edit toolbar belongs to the image tool", () => {
-    assert.match(chatInterface, /<ImageWorkspace[\s\S]{0,900}viewOnly=\{!isImageGenerationActive\}/)
+  it("a picture clicked in the chat opens a plain lightbox; its Editar button brings the edit toolbar", () => {
+    assert.match(chatInterface, /<ImageWorkspace[\s\S]{0,900}viewOnly=\{!imageWorkspaceLaunchOptions\?\.editing\}/)
+    assert.match(chatInterface, /onStartEditing=\{[^\n]*setImageWorkspaceLaunchOptions\(previous => \(\{ \.\.\.previous, editing: true \}\)\)/)
     const workspace = source("components/images/ImageWorkspace.tsx")
     assert.match(workspace, /viewOnly\?: boolean/)
     assert.match(workspace, /viewOnly=\{viewOnly\}/)
@@ -48,14 +49,18 @@ describe("/agentes premium finish", () => {
   })
 
   it("«Memoria» shows a light-blue check when the user's memory is active (composer menu + Ajustes → Memoria)", () => {
-    assert.match(chatInterface, /const memoryStatus = useMemoryStatus\(isOpen\);/)
+    assert.match(chatInterface, /const memoryStatus = useMemoryStatus\(isOpen, memoryOwner\?\.id \?\? null\);/)
     assert.match(chatInterface, /data-testid="composer-memory-active"[\s\S]{0,200}Activa/)
     assert.match(chatInterface, /sira-status-pill--celeste/)
     const card = source("components/settings/MemorySettingsCard.tsx")
-    assert.match(card, /data-testid="memory-active-pill"[\s\S]{0,200}Memoria activa/)
-    assert.match(card, /setMemoryStatusCount\(list\.length\)/)
+    assert.match(card, /useTranslations\("memorySettings"\)/)
+    assert.match(card, /data-testid="memory-active-pill"[\s\S]{0,200}t\("active"\)/)
+    assert.equal(JSON.parse(source("messages/es.json")).memorySettings.active, "Memoria activa")
+    assert.equal(JSON.parse(source("messages/en.json")).memorySettings.active, "Memory active")
+    assert.match(card, /setMemoryStatusCount\(data\.stats\?\.total \?\? list\.length, owner\)/)
     const hook = source("lib/chat/use-memory-status.ts")
-    assert.match(hook, /apiClient\.getMemory\(\)/)
+    assert.match(hook, /apiClient\.getMemoryStatus\(owner\)/)
+    assert.doesNotMatch(hook, /apiClient\.getMemoryStatus\(\)/)
     assert.match(css, /\.sira-status-pill--celeste \{[\s\S]{0,400}color: hsl\(var\(--celeste\)\);/)
   })
 
@@ -64,6 +69,9 @@ describe("/agentes premium finish", () => {
     assert.match(chatInterface, /requestNavigation\("\/conexiones"\)/)
     assert.match(chatInterface, /<MoreHorizontal className="h-4 w-4 text-foreground\/70" \/>/)
     assert.match(chatInterface, /Conecta las aplicaciones que SiraGPT puede usar/)
+    assert.doesNotMatch(chatInterface, /renderControlAppItems/)
+    assert.doesNotMatch(chatInterface, /Automatiza Chrome/)
+    assert.doesNotMatch(chatInterface, /Control local seguro/)
     const sidebar = source("components/app-sidebar.tsx")
     assert.match(sidebar, /window\.addEventListener\(NAVIGATE_EVENT, onNavigate\)/)
     const actions = source("lib/chat/chat-actions.ts")

@@ -109,3 +109,19 @@ test('sandbox file tool instructs topic-only filenames', () => {
   const src = require('node:fs').readFileSync(require.resolve('../src/services/agents/task-tools'), 'utf8');
   assert.ok(src.includes('FILENAMES & TITLES: derive them from the CORE TOPIC only'));
 });
+
+for (const [prompt, title] of [
+  ['Crea una pptx de logística en Perú. Incluir imágenes y estructura premium.', 'Logística en Perú'],
+  ['Crear PPTX profesional: gestión de IA. Incluir validación técnica y entrega descargable.', 'Gestión de IA'],
+  ['Crea una PPTX sobre ventas LATAM 2026 para un directorio.', 'Ventas LATAM 2026'],
+  ['Crear pptx profesional: powerpoint ejecutivo. Incluir estructura premium.', 'Resumen ejecutivo'],
+  ['PowerPoint sobre gestión de TI en la UE. Incluye una hoja de ruta.', 'Gestión de TI en la UE'],
+  ['Crea una presentación sobre Node.js y Python. Incluye notas.', 'Node.js y Python'],
+  ['Crea una presentación sobre Industria 4.0 en Lima. Incluye notas.', 'Industria 4.0 en Lima'],
+  ['Crea una presentación sobre formación profesional.', 'Formación profesional'],
+]) {
+  test('deterministic: cover and filename keep the subject in ' + prompt, () => {
+    const plan = buildPlan({ prompt, format: 'pptx', template: 'business' });
+    assert.equal(plan.title, title);
+  });
+}

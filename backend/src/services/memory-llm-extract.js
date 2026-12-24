@@ -57,6 +57,8 @@ async function extractFacts(message, opts = {}) {
       user: text.slice(0, 4000),
       temperature: 0.1,
       maxTokens: 400,
+      // This automatic operation is authorized for a single dispatch.
+      maxRetries: 0,
       timeoutMs: typeof opts.timeoutMs === 'number' ? opts.timeoutMs : 8000,
     });
   } catch {

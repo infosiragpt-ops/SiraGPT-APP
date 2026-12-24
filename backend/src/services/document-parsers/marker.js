@@ -3,6 +3,7 @@
 const { spawn } = require("child_process");
 const path = require("path");
 const fs = require("fs").promises;
+const { toPdfJsData } = require("../../utils/pdf-js-input");
 const { getLogger } = require("../agents/structured-logger");
 
 const log = getLogger("document-parsers.marker");
@@ -170,7 +171,7 @@ async function parsePdfWithMarkerFallback(filePath, options = {}) {
     try {
       const pdf = require("pdf-parse");
       const dataBuffer = await fs.readFile(filePath);
-      const data = await pdf(dataBuffer);
+      const data = await pdf(toPdfJsData(dataBuffer));
       return {
         text: data.text,
         parser: "pdf-parse",

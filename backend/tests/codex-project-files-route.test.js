@@ -53,7 +53,8 @@ const restoreRunService = mockResolvedModule(require.resolve('../src/services/co
 });
 
 const runnerCalls = [];
-let execImpl = async () => ({ ok: true, exitCode: 0, stdout: 'src/app.ts\n', stderr: '' });
+let execImpl = async () => ({ ok: true, exitCode: 0, stdout: 'src/app.ts\0', stderr: '' });
+let searchImpl;
 let readEditorImpl = async (_project, path) => ({ ok: true, path, content: 'full', revision: 'a'.repeat(64), sizeBytes: 4, truncated: false, readOnly: false });
 let saveEditorImpl = async (_project, file) => ({ ok: true, path: file.path, revision: require('node:crypto').createHash('sha256').update(file.content).digest('hex'), sizeBytes: Buffer.byteLength(file.content), truncated: false, readOnly: false, written: 1 });
 const restoreCheckpoint = mockResolvedModule(require.resolve('../src/services/codex/checkpoint-service'), {
@@ -67,6 +68,7 @@ const restoreRunner = mockResolvedModule(require.resolve('../src/services/codex/
   createRunnerClient: () => ({
     exec: (project, command) => { runnerCalls.push(['exec', project, command]); return execImpl(project, command); },
     writeFiles: (project, files) => writeFilesImpl(project, files),
+    searchEditorFiles: (project, input) => { runnerCalls.push(['search', project, input]); return searchImpl(project, input); },
     readEditorFile: (project, path) => { runnerCalls.push(['readEditorFile', project, path]); return readEditorImpl(project, path); },
     readFile: async (project, path) => { runnerCalls.push(['readFile', project, path]); return { ok: true, path, content: 'legacy' }; },
     saveEditorFile: (project, file) => { runnerCalls.push(['saveEditorFile', project, file]); return saveEditorImpl(project, file); },
@@ -95,7 +97,8 @@ beforeEach(() => {
   process.env.CODEX_AGENT_V2 = '1';
   serviceCalls.length = 0;
   runnerCalls.length = 0;
-  execImpl = async () => ({ ok: true, exitCode: 0, stdout: 'src/app.ts\n', stderr: '' });
+  execImpl = async () => ({ ok: true, exitCode: 0, stdout: 'src/app.ts\0', stderr: '' });
+  searchImpl = async () => ({ ok: true, scanned: 1, skipped: 0, truncated: false, hits: [] });
   readEditorImpl = async (_project, path) => ({ ok: true, path, content: 'full', revision: 'a'.repeat(64), sizeBytes: 4, truncated: false, readOnly: false });
   saveEditorImpl = async (_project, file) => ({ ok: true, path: file.path, revision: require('node:crypto').createHash('sha256').update(file.content).digest('hex'), sizeBytes: Buffer.byteLength(file.content), truncated: false, readOnly: false, written: 1 });
   writeFilesImpl = async (project, files) => {
@@ -305,4 +308,114 @@ test('a runner revision for different bytes cannot be confirmed as saved', async
   saveEditorImpl = async () => ({ ok: true, written: 1, revision: 'c'.repeat(64), sizeBytes: 3 });
   const result = await request(app()).put('/api/codex/projects/p1/file').set(AUTH).send({ path: 'app.ts', content: 'new', expectedRevision: null });
   assert.equal(result.status, 502); assert.equal(result.body.error, 'incomplete_write');
+});
+
+test('GET file listing keeps independent paths, rejects substitutions and flags the unfinished last record', async () => {
+  const entries = [
+    'src/niño.ts', 'src/nin\u0303o.ts', 'mis notas.md', 'mis notas.md', 'src/cafe.ts ',
+    'src/\nfantasma.ts', ' src/cafe.ts', 'a\\b', 'ñ\uFFFD.ts', './src/cafe.ts', '.env',
+    'id_rsa', '.git/config', 'local/.sira-editor-lock', '../escape', 'docs/.ssh/config',
+    'src/.env.example', 'config/server.pem',
+  ];
+  execImpl = async () => ({ ok: true, exitCode: 0, stdout: entries.join('\0') + '\0cortado' });
+  const res = await request(app()).get('/api/codex/projects/p1/files').set(AUTH);
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body.files, ['mis notas.md', 'src/.env.example', 'src/nin\u0303o.ts', 'src/niño.ts']);
+  assert.equal(res.body.truncated, true);
+  assert.equal(res.headers['cache-control'], 'no-store');
+  assert.deepEqual(runnerCalls.at(-1), ['exec', 'p1', ['git', 'ls-files', '-co', '--exclude-standard', '-z']]);
+});
+
+test('GET file listing never presents a failed, timed out or malformed runner as an empty project', async () => {
+  for (const out of [
+    null, { ok: false, exitCode: 1, stdout: '' }, { ok: true, timedOut: true, stdout: '' },
+    { ok: true, exitCode: 1, stdout: 'bad\0' }, { ok: true, stdout: 12 },
+  ]) {
+    execImpl = async () => out;
+    const res = await request(app()).get('/api/codex/projects/p1/files').set(AUTH);
+    assert.equal(res.status, 502);
+    assert.equal(res.body.error, 'list_failed');
+    assert.equal(res.body.files, undefined);
+  }
+  execImpl = async () => ({ ok: true, exitCode: 0, stdout: '' });
+  const res = await request(app()).get('/api/codex/projects/p1/files').set(AUTH);
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body.files, []);
+})
+
+const searchUrl = '/api/codex/projects/p1/editor/search';
+const search = body => request(app()).post(searchUrl).set(AUTH).send(body);
+const sample = { path: 'src/app.ts', row: 3, column: 5, revision: 'c'.repeat(64), match: 'Suma', before: 'let ', after: ' = 0' };
+const output = hit => ({ ok: true, scanned: 1, skipped: 0, truncated: false, hits: [hit] });
+
+test('search checks identity, project and entitlement before touching the runner', async () => {
+  const q = { query: 'suma' };
+  await request(app()).post(searchUrl).send(q).expect(401);
+  await request(app()).post(searchUrl).set(AUTH).set('x-test-user', 'u-2').send(q).expect(404);
+  await request(app()).post(searchUrl).set(AUTH).set('x-test-user', 'u-3').send(q).expect(403);
+  assert.deepEqual(runnerCalls, []);
+});
+
+test('search accepts filters but rejects injected paths, controls and non-boolean options', async () => {
+  for (const bad of [{}, { query: ' ' }, { query: 'abcdef\nz' }, { query: 'a'.repeat(129) }, { query: 'a', filter: false },
+    { query: 'a', paths: ['README.md'] }, { query: 'a', wholeWord: 1 }, { query: 'a', matchCase: 'false' }]) {
+    await search(bad).expect(400);
+  }
+  assert.deepEqual(runnerCalls, []);
+});
+
+test('search enumerates server-side, suppresses private/generated paths and projects only permitted fields', async () => {
+  execImpl = async () => ({ ok: true, stdout: ['src/app.ts', '.env', 'src/credentials.json', 'src/.env.ts',
+    'src/id_ed25519', 'src/node_modules/a.ts', 'src/vendor/api.js', 'README.md', 'src/icon.png', 'src/a.min.js',
+    'src/app.ts', 'src/../private.ts', 'src/data.sqlite', 'unfinished'].join('\0') });
+  searchImpl = async () => ({
+    ...output({ ...sample, after: '\t= 0', untrusted: 'hidden' }), debug: 'hidden',
+  });
+  const res = await search({ query: 'suma', filter: 'SRC/', wholeWord: true }).expect(200);
+  assert.match(res.headers['cache-control'], /no-store/);
+  assert.deepEqual(res.body, { hits: [sample], scanned: 1, skipped: 0, truncated: true });
+  assert.deepEqual(runnerCalls, [
+    ['exec', 'p1', ['git', 'ls-files', '-co', '--exclude-standard', '-z']],
+    ['search', 'p1', { query: 'suma', wholeWord: true, matchCase: false, paths: ['src/app.ts'] }],
+  ]);
+});
+
+test('search bounds candidates before reading and marks partial reports', async () => {
+  execImpl = async () => ({ ok: true, stdout: Array.from({ length: 504 }, (_, i) => 'src/a' + i + '.py\0').join('') });
+  searchImpl = async (_p, input) => {
+    assert.equal(input.paths.length, 500);
+    return { ok: true, scanned: 491, skipped: 9, truncated: false, hits: [] };
+  };
+  const res = await search({ query: 'suma' }).expect(200);
+  assert.deepEqual(res.body, { scanned: 491, skipped: 9, hits: [], truncated: true });
+});
+
+test('search fails closed on a missing runner, bad revision, path outside enumeration or inconsistent counts', async () => {
+  const results = [
+    null, { ok: false }, output({ ...sample, path: 'another.ts' }), output({ ...sample, revision: null }),
+    output({ ...sample, row: 0 }), output({ ...sample, column: NaN }), output({ ...sample, match: 'otra' }),
+    output({ ...sample, before: 'a'.repeat(57) }), { ...output(sample), scanned: 0 }, { ...output(sample), skipped: 2 },
+    { ...output(sample), hits: [sample, sample] },
+  ];
+  for (const output of results) {
+    searchImpl = async () => output;
+    const res = await search({ query: 'suma' }).expect(502);
+    assert.deepEqual(res.body, { error: 'search_unavailable' });
+  }
+  searchImpl = async () => { throw Error('detail that should stay local'); };
+  assert.deepEqual((await search({ query: 'suma' }).expect(502)).body, { error: 'search_unavailable' });
+});
+
+test('a second search for a busy project is refused and completion unlocks it', async () => {
+  const reached = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  searchImpl = async () => { reached.resolve(); return pending.promise; };
+  const first = search({ query: 'suma' }).then(reply => reply.status);
+  await reached.promise;
+  try {
+    await search({ query: 'otra' }).expect(409);
+    assert.equal(runnerCalls.filter(([action]) => action === 'search').length, 1);
+  } finally { pending.resolve(output(sample)); }
+  assert.equal(await first, 200);
+  await search({ query: 'suma' }).expect(200);
 });

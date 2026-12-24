@@ -9,8 +9,10 @@
  * weakening read-after-write ordering.
  */
 
+const { normalizeWorkspacePath } = require('./file-state');
+
 const FILE_READ_TOOLS = new Set(['read_file', 'read_media']);
-const FILE_WRITE_TOOLS = new Set(['write_file', 'edit_file']);
+const FILE_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'apply_patch']);
 const GLOBAL_READ_TOOLS = new Set([
   'list_files',
   'glob',
@@ -24,6 +26,7 @@ const GLOBAL_READ_TOOLS = new Set([
   'subagent_status',
 ]);
 const EXCLUSIVE_TOOLS = new Set([
+  'apply_patch',
   'run_command',
   'install_dependencies',
   'type_check',
@@ -36,7 +39,33 @@ const EXCLUSIVE_TOOLS = new Set([
 ]);
 
 function cleanPath(value) {
-  return String(value || '').trim().replaceAll('\\', '/').replace(/^\.\/+/, '');
+  // Compare conservative aliases without changing the path sent to the
+  // runner. A workspace might be backed by a case-insensitive filesystem.
+  return typeof value === 'string' ? normalizeWorkspacePath(value)?.normalize('NFC').toLowerCase() : null;
+}
+
+function patchAccess(args) {
+  // Keep patches exclusive: preflight and any rollback must see a stable
+  // workspace. args.path is never authoritative for a multi-file operation.
+  const reads = new Set(), writes = new Set();
+  const unknown = { kind: 'file-write', parallel: false, reads: new Set(['*']), writes: new Set(['*']) };
+  const text = args?.patch || args?.patchText || args?.diff;
+  if (typeof text !== 'string' || text.length > 2_000_000) return unknown;
+  try {
+    const { parsePatch } = require('../sira-code/apply-patch');
+    for (const op of parsePatch(text)) {
+      const source = cleanPath(op.path);
+      if (!source) return unknown;
+      if (op.type !== 'add') reads.add(source);
+      writes.add(source);
+      if (op.moveTo) {
+        const destination = cleanPath(op.moveTo);
+        if (!destination) return unknown;
+        writes.add(destination);
+      }
+    }
+  } catch { return unknown; }
+  return writes.size ? { kind: 'file-write', parallel: false, reads, writes } : unknown;
 }
 
 function accessFor(call, { parallelSubagents = false } = {}) {
@@ -48,6 +77,7 @@ function accessFor(call, { parallelSubagents = false } = {}) {
       ? { kind: 'isolated', reads: new Set(), writes: new Set(), parallel: true }
       : { kind: 'exclusive', reads: new Set(), writes: new Set(), parallel: false };
   }
+  if (name === 'apply_patch') return patchAccess(call.args);
   if (name.startsWith('mcp__') || EXCLUSIVE_TOOLS.has(name)) {
     return { kind: 'exclusive', reads: new Set(), writes: new Set(), parallel: false };
   }
@@ -66,7 +96,9 @@ function accessFor(call, { parallelSubagents = false } = {}) {
 function intersects(left, right) {
   if (left.has('*') && right.size) return true;
   if (right.has('*') && left.size) return true;
-  for (const value of left) if (right.has(value)) return true;
+  for (const a of left) for (const b of right) {
+    if (a === b || a.startsWith(b + '/') || b.startsWith(a + '/')) return true;
+  }
   return false;
 }
 
@@ -78,8 +110,6 @@ function compatible(left, right) {
   if (intersects(left.writes, right.writes)) return false;
   if (intersects(left.writes, right.reads)) return false;
   if (intersects(left.reads, right.writes)) return false;
-  // Repository-wide reads must not race a write whose path they may discover.
-  if ((left.reads.has('*') && right.writes.size) || (right.reads.has('*') && left.writes.size)) return false;
   return true;
 }
 

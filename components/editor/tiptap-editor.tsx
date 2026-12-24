@@ -71,7 +71,7 @@ export function TiptapEditor({
     editable,
     immediatelyRender: false, // SSR safety — Next 14 hydration friendly
     extensions: [
-      StarterKit,
+      StarterKit.configure({ link: false }),
       Placeholder.configure({ placeholder }),
       Link.configure({
         openOnClick: false,     // editor: cmd+click follows link

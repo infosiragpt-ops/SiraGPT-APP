@@ -46,6 +46,7 @@ const NUMERIC_FIELDS = new Set(Object.keys(NUMERIC_LIMITS));
 const BOOLEAN_FIELDS = new Set([
   'authenticated',
   'canPersist',
+  'committed',
   'hasChat',
   'hasFiles',
   'hasIdempotencyKey',
@@ -185,6 +186,7 @@ const ALLOWED_EVENTS = new Set([
   'document.image_history_found',
   'document.image_history_parse_failed',
   'document.image_history_scan_started',
+  'document.persistence_failed',
   'documents.enrichment_budget_applied',
   'documents.enrichment_budget_failed',
   'documents.enrichment_completed',
@@ -205,7 +207,6 @@ const ALLOWED_EVENTS = new Set([
   'filters.pre_hook_failed',
   'history.files_parse_failed',
   'history.image_added',
-  'history.image_missing',
   'history.image_processing_failed',
   'history.load_failed',
   'idempotency.active_turn_replayed',

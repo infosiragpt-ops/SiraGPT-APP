@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import type { Artifact } from '../types/contracts';
+import { pdfHighlightSchema, type Artifact } from '../types/contracts';
 import { DocumentValidationError } from './errors';
 
 const unitSchema = z.object({ part: z.string(), locator: z.string(), text: z.string(), kind: z.string() });
@@ -9,6 +9,7 @@ const inventorySchema = z.object({
   name: z.string(), mime: z.string(), parts: z.record(z.string(), z.string()), units: z.array(unitSchema),
   warnings: z.array(z.string()), partOrder: z.array(z.string()).optional(), pages: z.number().int().optional(),
   encoding: z.string().optional(),
+  pdfHighlights: z.array(pdfHighlightSchema).max(100).optional(),
 });
 const reportSchema = z.object({
   schemaVersion: z.literal(1), passed: z.boolean(), originalSha256: z.string(), outputSha256: z.string(),

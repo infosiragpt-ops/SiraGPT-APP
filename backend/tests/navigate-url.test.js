@@ -153,3 +153,24 @@ describe('navigation failures are classified by cause', () => {
 
   function pick(out) { return { code: out.code, status: out.status }; }
 });
+
+describe('queries from the integrated browser', () => {
+  it('understands Spanish words, international writing, questions and search operators', () => {
+    for (const q of ['Perú', '日本語', 'árboles', '¿Cuándo?', 'site:ejemplo.org mapa', 'filetype:pdf energía']) {
+      assert.equal(looksLikeSearchQuery(q), true, q);
+      assert.equal(new URL(sanitizeNavigateUrl(q)).searchParams.get('q'), q);
+    }
+    assert.equal(sanitizeNavigateUrl('perú.org'), 'https://xn--per-boa.org/');
+  });
+  it('does not turn pasted credentials, personal addresses and private URLs into searches', () => {
+    for (const text of [
+      'https://user:fixture@example.org/', 'recuerda prueba@ejemplo.org', 'busca token=FICTICIO',
+      'busca contraseña: FICTICIO', 'mi red.interna.local', 'abrir http://admin.lan/hoy', 'informe\nprivado',
+    ]) throwsInvalid(text);
+  });
+  it('handles unicode at the length cap and refuses malformed strings predictably', () => {
+    const q = 'A'.repeat(179) + '🍋';
+    assert.equal(new URL(sanitizeNavigateUrl(q)).searchParams.get('q'), q);
+    throwsInvalid('hola \uD800');
+  });
+});

@@ -22,6 +22,8 @@ export type GenerateFailureKind =
   | "restarting"
   | "quota"
   | "provider"
+  | "context"
+  | "unconfirmed"
   | "conflict"
   | "invalid"
   | "empty"
@@ -90,11 +92,13 @@ export const RESTARTING_ACTIVITY = "SiraGPT se está actualizando. Reintentando 
 export const GENERATE_ERROR_COPY: Record<GenerateFailureKind, string> = {
   turn_in_progress: "La respuesta sigue generándose en segundo plano; aparecerá aquí al terminar.",
   rate_limited: "Hay muchas solicitudes en curso. Espera unos segundos y vuelve a intentarlo.",
+  unconfirmed: "Falta confirmar el resultado. Comprueba el historial y los archivos antes de repetir la acción.",
+  context: "No pude cargar los datos de esta conversación. Vuelve a intentarlo.",
   transport: "No se pudo conectar con el modelo. Revisa tu conexión y vuelve a intentarlo.",
   restarting: "SiraGPT se está actualizando. Vuelve a intentarlo en un momento.",
   quota: "Te quedaste sin créditos o alcanzaste el límite de tu plan. Revisa tu plan para continuar.",
   provider: "El modelo no pudo completar la respuesta. No cambié de modelo; reintenta o elige otro en el selector.",
-  conflict: "Este mensaje cambió desde el primer intento y no se pudo reenviar. Envíalo de nuevo como un mensaje nuevo.",
+  conflict: "Este envío corresponde a otra instrucción. Revisa el historial y los archivos antes de enviar de nuevo.",
   invalid: "No se pudo procesar la solicitud. Revisa el mensaje y vuelve a intentarlo.",
   empty: "No recibí respuesta del modelo. Vuelve a intentarlo.",
   aborted: "Detuviste la respuesta.",
@@ -287,11 +291,17 @@ function firstHumanCopy(...values: unknown[]): string {
 }
 
 function kindFor(input: GenerateFailureInput, status: number | null, codes: string[], text: string): GenerateFailureKind {
+  if (codeToken(input.code) === "e_context_unavailable") return "context"
   const name = str(input.name)
   if (name === "AbortError" && !status && codes.length === 0) return "aborted"
 
   const has = (set: ReadonlySet<string>) => codes.some((c) => set.has(c))
   const hasPrefix = (prefix: string) => codes.some((c) => c.startsWith(prefix))
+
+  // The receipt has priority over incidental words in a human message.
+  if (codes.includes("turn_unconfirmed") || codes.includes("turn_lookup_unavailable")) return "unconfirmed"
+  if (codes.includes("turn_in_progress") || codes.includes("stream_in_progress")) return "turn_in_progress"
+  if (codes.includes("idempotency_conflict") || hasPrefix("idempotency_key_")) return "conflict"
 
   // The user's own plan / credits — never a provider's (or a model's) own
   // billing or quota. A 402 is the user's only when it carries a user-credit
@@ -305,8 +315,6 @@ function kindFor(input: GenerateFailureInput, status: number | null, codes: stri
     return "provider"
   }
 
-  if (codes.includes("turn_in_progress")) return "turn_in_progress"
-  if (codes.includes("idempotency_conflict") || hasPrefix("idempotency_key_")) return "conflict"
   if (codes.includes("server_restarting")) return "restarting"
   // A resume found the turn still running: reconnecting is the fix.
   if (codes.includes("stream_resume_pending")) return "transport"
@@ -339,6 +347,7 @@ function messageFor(kind: GenerateFailureKind, codes: string[], input: GenerateF
   // A live-wait kind delivered as terminal: its fixed copy (a server line
   // such as «Reconectando…» / «Reintentando…» is no longer true).
   if (kind === "turn_in_progress" || kind === "aborted" || kind === "restarting") return GENERATE_ERROR_COPY[kind]
+  if (kind === "context" || kind === "unconfirmed" || kind === "conflict") return GENERATE_ERROR_COPY[kind]
   if (kind === "invalid") {
     const text = [str(input.code), str(input.error), str(input.message)].join(" ")
     if (status === 401 || (status === 403 && AUTH_TEXT_RE.test(text))) return SESSION_EXPIRED_MESSAGE
@@ -407,7 +416,9 @@ export function generateFailureInputFrom(error: unknown): GenerateFailureInput {
     // A plain `{ status, error }` object (no errorData) carries it inline.
     error: data.error ?? (typeof e.error === "string" ? e.error : undefined),
     message: e.message ?? data.message,
-    retryable: e.retryable ?? data.retryable,
+    // An agent can already have changed a file before its first text token.
+    // A transport hint must never turn that ambiguous action into a new turn.
+    retryable: e.agentActivity === true ? false : e.retryable ?? data.retryable,
     retryAfterMs: typeof e.retryAfterMs === "number" ? e.retryAfterMs : null,
     name: e.name,
     upgradeRequired: data.upgradeRequired ?? e.upgradeRequired,
@@ -419,7 +430,8 @@ export function generateFailureInputFrom(error: unknown): GenerateFailureInput {
  * carries its `kind` (and a friendly message); that classification wins.
  */
 export function describeGenerateFailure(error: unknown): GenerateFailureDecision {
-  const decision = classifyGenerateFailure(generateFailureInputFrom(error))
+  const input = generateFailureInputFrom(error)
+  const decision = classifyGenerateFailure(input)
   const attachedKind = error && typeof error === "object" ? (error as { kind?: unknown }).kind : undefined
   if (typeof attachedKind === "string" && attachedKind in GENERATE_ERROR_COPY) {
     const kind = attachedKind as GenerateFailureKind
@@ -427,9 +439,9 @@ export function describeGenerateFailure(error: unknown): GenerateFailureDecision
     return {
       ...decision,
       kind,
-      retryable: RETRYABLE_KINDS.has(kind) && (error as { retryable?: unknown }).retryable !== false,
+      retryable: RETRYABLE_KINDS.has(kind) && input.retryable !== false,
       showUpgrade: kind === "quota",
-      userMessage: messageFor(kind, decision.code ? [decision.code] : [], generateFailureInputFrom(error), decision.status),
+      userMessage: messageFor(kind, decision.code ? [decision.code] : [], input, decision.status),
     }
   }
   return decision

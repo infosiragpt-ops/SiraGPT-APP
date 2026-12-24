@@ -1,6 +1,16 @@
 'use strict';
 
 const { looksLikeCalculation } = require('../services/prompt-shape');
+const { runWithTimeout } = require('../services/agents/web-search/provider-deadline');
+const { resultFields } = require('../services/agents/web-search/result-identity');
+const { resolveSearchScope, siteAllowed } = require('../services/web/search-scope');
+const { sanitizeWebSearchQuery } = require('./web-address');
+
+// Keep this path sequential: never hedge paid queries. Leave the free tier
+// enough time to rank hits after its own 2.5 s parallel provider budget.
+const PROVIDER_TIMEOUT_MS = 2500;
+const FREE_TIMEOUT_MS = 3000;
+const SEARCH_DEADLINE_MS = 6000;
 
 // JS regex `\b` (word boundary) is ASCII-only — `\bú`, `\bñ`,
 // `\belección` silently fail to match because the boundary check
@@ -27,35 +37,39 @@ function needsFreshWebContext(prompt = '') {
   return !looksLikeCalculation(text) || LIVE_DATA_RE.test(text);
 }
 
-async function tavilySearch(query, { env = process.env, fetchImpl = globalThis.fetch, maxResults = 5 } = {}) {
+async function tavilySearch(query, { env = process.env, fetchImpl = globalThis.fetch, maxResults = 5, signal, domains, excludeDomains } = {}) {
   if (!env.TAVILY_API_KEY) return { provider: 'tavily', configured: false, results: [] };
   const res = await fetchImpl('https://api.tavily.com/search', {
-    method: 'POST',
+    method: 'POST', signal,
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ api_key: env.TAVILY_API_KEY, query, max_results: maxResults, search_depth: 'advanced' }),
+    body: JSON.stringify({ api_key: env.TAVILY_API_KEY, query, max_results: maxResults, search_depth: 'advanced',
+      ...(domains.length ? { include_domains: domains } : {}),
+      ...(excludeDomains.length ? { exclude_domains: excludeDomains } : {}) }),
   });
   if (!res.ok) throw Object.assign(new Error(`Tavily search failed: ${res.status}`), { status: res.status });
   const body = await res.json();
   return { provider: 'tavily', configured: true, results: body.results || [] };
 }
 
-async function exaSearch(query, { env = process.env, fetchImpl = globalThis.fetch, maxResults = 5 } = {}) {
+async function exaSearch(query, { env = process.env, fetchImpl = globalThis.fetch, maxResults = 5, signal, domains, excludeDomains } = {}) {
   if (!env.EXA_API_KEY) return { provider: 'exa', configured: false, results: [] };
   const res = await fetchImpl('https://api.exa.ai/search', {
-    method: 'POST',
+    method: 'POST', signal,
     headers: { 'content-type': 'application/json', 'x-api-key': env.EXA_API_KEY },
-    body: JSON.stringify({ query, numResults: maxResults, type: 'neural' }),
+    body: JSON.stringify({ query, numResults: maxResults, type: 'neural',
+      ...(domains.length ? { includeDomains: domains } : {}),
+      ...(excludeDomains.length ? { excludeDomains } : {}) }),
   });
   if (!res.ok) throw Object.assign(new Error(`Exa search failed: ${res.status}`), { status: res.status });
   const body = await res.json();
   return { provider: 'exa', configured: true, results: body.results || [] };
 }
 
-async function firecrawlSearch(query, { env = process.env, fetchImpl = globalThis.fetch, maxResults = 5 } = {}) {
+async function firecrawlSearch(query, { env = process.env, fetchImpl = globalThis.fetch, maxResults = 5, signal } = {}) {
   if (!env.FIRECRAWL_API_KEY) return { provider: 'firecrawl', configured: false, results: [] };
   const baseUrl = env.FIRECRAWL_HOST || 'https://api.firecrawl.dev';
   const res = await fetchImpl(`${baseUrl}/v1/search`, {
-    method: 'POST',
+    method: 'POST', signal,
     headers: { 'content-type': 'application/json', Authorization: `Bearer ${env.FIRECRAWL_API_KEY}` },
     body: JSON.stringify({ query, limit: maxResults }),
   });
@@ -69,22 +83,13 @@ async function firecrawlSearch(query, { env = process.env, fetchImpl = globalThi
   return { provider: 'firecrawl', configured: true, results };
 }
 
-async function searxngSearch(query, { env = process.env, fetchImpl = globalThis.fetch, maxResults = 5 } = {}) {
+async function searxngSearch(query, { env = process.env, fetchImpl = globalThis.fetch, maxResults = 5, signal } = {}) {
   const url = env.SEARXNG_URL;
   if (!url) return { provider: 'searxng', configured: false, results: [] };
-  const res = await fetchImpl(`${url.replace(/\/$/, '')}/search`, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-    body: new URLSearchParams({ q: query, format: 'json', categories: 'general,science', pageno: '1' }).toString(),
-    redirect: 'manual',
-  }).then(r => {
-    const params = new URLSearchParams({ q: query, format: 'json', categories: 'general,science' });
-    return fetchImpl(`${url.replace(/\/$/, '')}/search?${params.toString()}`, {
-      headers: { Accept: 'application/json' },
-    });
-  }).catch(() => fetchImpl(`${url.replace(/\/$/, '')}/search?q=${encodeURIComponent(query)}&format=json`, {
-    headers: { Accept: 'application/json' },
-  }));
+  const params = new URLSearchParams({ q: query, format: 'json', categories: 'general,science', pageno: '1' });
+  const res = await fetchImpl(`${url.replace(/\/$/, '')}/search?${params.toString()}`, {
+    method: 'GET', signal, headers: { Accept: 'application/json' }, redirect: 'manual',
+  });
   if (!res.ok) throw Object.assign(new Error(`SearXNG search failed: ${res.status}`), { status: res.status });
   const body = await res.json();
   return {
@@ -104,7 +109,7 @@ async function searxngSearch(query, { env = process.env, fetchImpl = globalThis.
 // keys would silently never inject web results and the model would answer
 // time-sensitive questions ("¿qué día es hoy?", "precio actual…") from stale
 // training data.
-async function freeTierSearch(query, { maxResults = 30, locale, freeSearch, includeScientific } = {}) {
+async function freeTierSearch(query, { maxResults = 30, locale, freeSearch, includeScientific, signal, userId, deadlineAt, domains, excludeDomains } = {}) {
   // `freeSearch` is injectable so unit tests stay hermetic (no real network);
   // production lazy-requires the agent web-search adapter so this module stays
   // loadable in contexts where that adapter isn't present.
@@ -116,8 +121,13 @@ async function freeTierSearch(query, { maxResults = 30, locale, freeSearch, incl
   // instead of the first provider's possibly-irrelevant list. Injected test
   // stubs that only implement `.search` transparently fall back to it.
   const out = typeof freeAdapter.searchMany === 'function'
-    ? await freeAdapter.searchMany(query, { maxResults, locale, includeScientific })
-    : await freeAdapter.search(query, { maxResults, locale });
+    ? await freeAdapter.searchMany(query, { maxResults, locale, includeScientific, signal, userId, deadlineAt, domains, excludeDomains })
+    : await freeAdapter.search(query, { maxResults, locale, signal, userId, domains, excludeDomains });
+  // The aggregate returns attempts, not a thrown transport error. Preserve
+  // the distinction between no matches and no provider answering at all.
+  if (!out?.results?.length && out?.attempts?.length && !out.attempts.some(attempt => attempt.ok)) {
+    throw new Error('aggregate unavailable');
+  }
   const results = (out?.results || []).map((r) => ({
     title: r.title || '',
     url: r.url || '',
@@ -126,11 +136,11 @@ async function freeTierSearch(query, { maxResults = 30, locale, freeSearch, incl
   return { provider: out?.provider ? `free:${out.provider}` : 'free', configured: true, results };
 }
 
-async function perplexitySearch(query, { maxResults = 5, locale, freshness, fetchImpl } = {}) {
+async function perplexitySearch(query, { maxResults = 5, locale, freshness, fetchImpl, signal, env = process.env, domains, excludeDomains } = {}) {
   // eslint-disable-next-line global-require
   const perplexity = require('../services/agents/web-search/providers/perplexity');
-  if (!perplexity.enabled) return { provider: 'perplexity', configured: false, results: [] };
-  const hits = await perplexity.search(query, { maxResults, locale, freshness, ...(fetchImpl ? { fetchImpl } : {}) });
+  if (!(env.PERPLEXITY_API_KEY || env.PPLX_API_KEY) || !perplexity.enabled) return { provider: 'perplexity', configured: false, results: [] };
+  const hits = await perplexity.search(query, { maxResults, locale, freshness, signal, domains, excludeDomains, ...(fetchImpl ? { fetchImpl } : {}) });
   return {
     provider: 'perplexity',
     configured: true,
@@ -138,53 +148,86 @@ async function perplexitySearch(query, { maxResults = 5, locale, freshness, fetc
   };
 }
 
-async function searchFreshContext(query, opts = {}) {
+// Paid providers, self-hosted search and the free aggregate must expose
+// the same public subset. Never forward raw provider metadata to the model.
+function publicPage(page, { domains, excludeDomains }) {
+  if (!Array.isArray(page.results) || !page.results.length) return { ...page, results: [] };
+  const { publicAddress } = require('../services/web/public-target');
+  const results = [];
+  for (const row of page.results) {
+    const address = publicAddress(row?.url);
+    if (!address || !siteAllowed(address.hostname, domains, excludeDomains)) continue;
+    const { title, url, snippet } = resultFields({
+      url: row.url, title: row.title, snippet: row.content || row.snippet || row.text,
+    }, address, page.provider);
+    results.push({ title, url, content: snippet });
+  }
+  return { provider: page.provider, configured: page.configured, results };
+}
+
+// A transport error may contain the failed URL, request or server text.
+// Retain the adapter's deadline and HTTP diagnostics only.
+function publicSearchError(error) {
+  if (typeof error?.message === 'string' && /^timeout after \d{1,5}ms$/.test(error.message)) {
+    return Object.assign(new Error(error.message), { name: 'TimeoutError', code: 'OPERATION_TIMEOUT' });
+  }
+  if (Number.isInteger(error?.status) && error.status >= 100 && error.status <= 599) {
+    return Object.assign(new Error(`HTTP ${error.status}`), { status: error.status });
+  }
+  return new Error('network error');
+}
+
+// Keep operators in the text sent to engines without native site options.
+// Provider hints never replace checking the host on the returned URL.
+function searchRequest(search, query, scope, opts) {
+  const textOnly = search === firecrawlSearch || search === searxngSearch;
+  return search(textOnly ? query : scope.query, {
+    ...opts, domains: scope.domains, excludeDomains: scope.excludeDomains,
+  });
+}
+
+async function searchFreshContext(input, opts = {}) {
+  opts.signal?.throwIfAborted();
+  const query = sanitizeWebSearchQuery(input);
+  const scope = resolveSearchScope(query, opts);
+  if (!scope) return { provider: 'none', configured: false, results: [], errors: [], responded: 0, invalidScope: true };
   const errors = [];
+  const deadline = Date.now() + SEARCH_DEADLINE_MS;
   // Configured providers that answered (even with no results): with none and
   // errors recorded, the search FAILED rather than found nothing.
   let responded = 0;
-  const answered = (out) => { if (out && out.configured !== false) responded += 1; return out; };
-
-  // Perplexity Search leads when configured: single-call, agent-grade latency.
-  try {
-    const pplx = answered(await perplexitySearch(query, opts));
-    if (pplx.results?.length) return pplx;
-  } catch (err) { errors.push({ provider: 'perplexity', message: err.message }); }
-
-  try {
-    const primary = answered(await tavilySearch(query, opts));
-    if (primary.results?.length) return primary;
-  } catch (err) { errors.push({ provider: 'tavily', message: err.message }); }
-
-  try {
-    const exa = answered(await exaSearch(query, opts));
-    if (exa.results?.length) return { ...exa, errors: exa.errors || errors };
-  } catch (err) { errors.push({ provider: 'exa', message: err.message }); }
-
-  try {
-    const firecrawl = answered(await firecrawlSearch(query, opts));
-    if (firecrawl.results?.length) return { ...firecrawl, errors };
-  } catch (err) { errors.push({ provider: 'firecrawl', message: err.message }); }
-
-  try {
-    const searxng = answered(await searxngSearch(query, opts));
-    if (searxng.results?.length) return { ...searxng, errors };
-  } catch (err) { errors.push({ provider: 'searxng', message: err.message }); }
-
-  // No paid provider returned anything (or none configured) — always try the
-  // free, key-less tier before giving up so web search works out of the box.
-  // `disableFreeTier` lets hermetic tests opt out entirely.
-  if (opts.disableFreeTier !== true) {
+  const providers = [
+    ['perplexity', perplexitySearch],
+    ['tavily', tavilySearch],
+    ['exa', exaSearch],
+    ['firecrawl', firecrawlSearch],
+    ['searxng', searxngSearch],
+  ];
+  if (opts.disableFreeTier !== true) providers.push(['free', freeTierSearch]);
+  for (const [provider, search] of providers) {
+    opts.signal?.throwIfAborted();
+    const start = Date.now();
+    const remaining = deadline - start;
+    if (remaining <= 0) break;
     try {
-      const free = await freeTierSearch(query, {
-        maxResults: opts.limit || 24,
-        locale: opts.locale,
-        freeSearch: opts.freeSearch,
-        includeScientific: opts.includeScientific,
-      });
-      answered(free);
-      if (free.results?.length) return { ...free, errors };
-    } catch (err) { errors.push({ provider: 'free', message: err.message }); }
+      const free = provider === 'free';
+      const budget = Math.min(remaining, free ? FREE_TIMEOUT_MS : PROVIDER_TIMEOUT_MS);
+      const result = await runWithTimeout(signal => searchRequest(search, query, scope, {
+        ...opts, signal, ...(free ? { maxResults: opts.limit || 24, deadlineAt: start + budget } : {}),
+      }), budget, opts.signal).promise;
+      opts.signal?.throwIfAborted();
+      if (result && result.configured !== false) responded++;
+      if (result?.results?.length) {
+        // A privacy filter must not trigger another (possibly paid) search.
+        const page = publicPage(result, scope);
+        if (!page.results.length) page.responded = responded;
+        return errors.length ? { ...page, errors } : page;
+      }
+    } catch (error) {
+      // Cancellation must not send the query again to the next provider.
+      opts.signal?.throwIfAborted();
+      errors.push({ provider, message: publicSearchError(error).message });
+    }
   }
 
   return { provider: 'none', configured: false, results: [], errors, responded };
@@ -201,4 +244,25 @@ function listWebSearchProviders(env = process.env) {
   };
 }
 
-module.exports = { exaSearch, perplexitySearch, firecrawlSearch, listWebSearchProviders, needsFreshWebContext, searchFreshContext, searxngSearch, tavilySearch };
+// Keep direct exports under the same policy as the sequential adapter.
+function publicProvider(search) {
+  return async (input, opts) => {
+    try {
+      opts?.signal?.throwIfAborted();
+      const query = sanitizeWebSearchQuery(input);
+      const scope = resolveSearchScope(query, opts);
+      if (!scope) return { provider: 'none', configured: false, results: [], invalidScope: true };
+      return publicPage(await searchRequest(search, query, scope, opts), scope);
+    } catch (error) {
+      opts?.signal?.throwIfAborted();
+      throw publicSearchError(error);
+    }
+  };
+}
+
+module.exports = {
+  listWebSearchProviders, needsFreshWebContext, searchFreshContext,
+  exaSearch: publicProvider(exaSearch), perplexitySearch: publicProvider(perplexitySearch),
+  firecrawlSearch: publicProvider(firecrawlSearch), searxngSearch: publicProvider(searxngSearch),
+  tavilySearch: publicProvider(tavilySearch),
+};

@@ -97,7 +97,8 @@ describe("DocumentPreview mobile overlay", () => {
     expect(screen.getByTestId("document-preview-header")).toContainElement(toolbar)
     expect(within(toolbar).getByRole("button", { name: "Página siguiente" })).toBeInTheDocument()
 
-    fireEvent.keyDown(window, { key: "Escape" })
+    expect(dialog).toContainElement(document.activeElement as HTMLElement)
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" })
     expect(onClose).toHaveBeenCalledOnce()
   })
 })

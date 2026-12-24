@@ -5,6 +5,7 @@
  * Marker, Docling, MarkItDown, Unstructured, and Surya OCR.
  * Falls back to Node.js-native parsers when Python is unavailable.
  */
+const { toPdfJsData } = require('../utils/pdf-js-input');
 const { execFile } = require('node:child_process');
 const { readFile, mkdir, unlink } = require('node:fs/promises');
 const path = require('node:path');
@@ -71,7 +72,13 @@ function createDocumentParserDispatch({ env = process.env, timeoutMs = DEFAULT_T
       try { return await readFile(filePath, 'utf-8'); } catch { return ''; }
     }
     if (name.endsWith('.docx')) { try { const mammoth = require('mammoth'); const r = await mammoth.extractRawText({ path: filePath }); return r.value || ''; } catch { return ''; } }
-    if (name.endsWith('.pdf')) { try { const pdfParse = require('pdf-parse'); const buf = await readFile(filePath); const data = await pdfParse(buf); return data.text || ''; } catch { return ''; } }
+    if (name.endsWith('.pdf')) {
+      try {
+        const pdfParse = require('pdf-parse');
+        const data = await pdfParse(toPdfJsData(await readFile(filePath)));
+        return data.text || '';
+      } catch { return ''; }
+    }
     return '';
   }
 

@@ -36,6 +36,7 @@ const MOCK_POSTER =
 const MOCK_VIDEO = "data:video/mp4;base64,AAAA"
 
 const chat = {
+  userId: user.id,
   id: "media-preview-chat",
   title: "Media preview QA",
   model: textModel.name,

@@ -1,13 +1,18 @@
 "use client"
 
 import * as React from "react"
+import NextImage from "next/image"
 import { RequestBriefLine, extractRequestBrief } from "@/components/chat/request-brief-line";
+import { answerSource, type AnswerSource } from "@/lib/chat/answer-source"
+import { extractMemory, extractWebSources } from "@/lib/chat/message-sources"
 import { RichUserText } from "@/components/chat/rich-user-text";
+import { ImageActionMenu } from "@/components/chat/image-action-menu";
 import { useState, useEffect, useMemo, useCallback, useRef } from "react"
 import { useTranslations } from "next-intl"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import { cn, downloadHref, downloadUrlAsFile } from "@/lib/utils"
+import { cn, downloadUrlAsFile } from "@/lib/utils"
+import { notifyDownloadFailure } from "@/components/doc/version-notice"
 import { collapseStackedLetters } from "@/lib/chat-input-normalize"
 import dynamic from "next/dynamic"
 import type { AttachmentLike } from "@/components/viewers/UnifiedDocumentViewer"
@@ -26,10 +31,11 @@ function prewarmUnifiedDocumentPreview(attachment: AttachmentLike): void {
     }).catch(() => { /* noop */ })
 }
 import { FileProcessingBadge } from "@/components/file-processing-badge"
-import { DocumentPageThumb } from "@/components/document-page-thumb"
-import { isPagePreviewDocument } from "@/lib/document-first-page"
 import { InteractiveArtifact, extractArtifact } from "@/components/artifact/InteractiveArtifact"
 import { AgenticStepsRenderer } from "@/components/agentic-steps"
+import { taskFailure } from "@/lib/agent-task-outcome"
+import { recordedTaskActivity } from "@/lib/agent-task-activity"
+import type { AgentTaskState } from "@/lib/agent-task-service"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 
 import { Badge } from "@/components/ui/badge"
@@ -41,8 +47,9 @@ import {
     ThumbsUp, ThumbsDown, Share2, Play, Pause, Download,
     Video, AlertCircle, CheckCircle, RefreshCw, Wand2, Video as VideoIcon,
     Sparkles, Eye, Presentation as PresentationIcon,
-    ExternalLink, Mail, X, Brush, Maximize2
+    ExternalLink, Mail, X, Brush, Maximize2, CircleStop
 } from "lucide-react"
+import { isStopPlaceholder, stoppedReply } from "@/lib/chat/stopped-reply"
 import {
     Dialog,
     DialogContent,
@@ -58,12 +65,11 @@ import { authenticatedFetch } from "@/lib/authenticated-fetch"
 import { useVoiceControls } from './voice-controls';
 import { getNaturalSpeechEngine, isSpeechSupported } from '@/lib/speech/natural-speech-engine';
 import { buildSpokenResponseSummary } from '@/lib/voice/spoken-response-summary';
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { markdownRehypePlugins, markdownRemarkPlugins } from '@/components/markdown/chat-markdown'
 import { PerformanceOptimizer } from "@/lib/performance-optimizer"
-import { markdownRehypePlugins, markdownRemarkPlugins } from '@/lib/markdown-sanitize'
 import { normalizeMathDelimiters } from '@/lib/markdown/normalize-math'
 import MemoMarkdownBlock from '@/components/markdown/memo-markdown-block'
-import { splitStableHead } from '@/lib/markdown-block-split'
+import { streamingMarkdownBlocks } from '@/lib/markdown-block-split'
 import { repairStreamingTail } from '@/lib/markdown/repair-streaming-tail'
 import { DownloadButtons } from './download-buttons';
 import TableControls from './TableControls';
@@ -92,11 +98,13 @@ import ProcessingGoogleServicesCard from "./ProcessingGoogleServicesCard"
 import SpotifyConnectionCard from "./SpotifyConnectionCard"
 import SpotifyResults from "./spotify-results"
 import { ThinkingPlaceholder } from "./thinking-placeholder"
-import { activityDurationMs, activitySignature, activityToPlaceholderSteps, hasPairedActivity, hydrateActivityTrace } from "@/lib/chat/activity-log";
+import type { MediaDeliveryProgress } from "@/hooks/use-media-delivery-progress"
+import { activityDurationMs, activitySignature, activityToPlaceholderSteps, extractActivityTraceMeta, hasPairedActivity } from "@/lib/chat/activity-log";
 import { OWNED_ELSEWHERE_PHASES } from "@/lib/chat/live-progress";
 import ActivityRail from "./activity-rail"
 import ThinkingTrace from "./thinking-trace"
 import AgentTrace from "./agent-trace"
+import { extractAgentTrace } from "@/lib/chat/agent-trace-events"
 import MessageActionRail, { formatRelativeTimeEs } from "./MessageActionRail"
 import SourcesChip from "./SourcesChip"
 import ComputerUseReasoning from "./ComputerUseReasoning"
@@ -105,6 +113,10 @@ import { appendUploadAuthToken, resolveImageAttachmentCandidates, resolveImageAt
 import { getAttachmentLocalFile, toDocumentViewerAttachment } from "@/lib/document-viewer-attachment"
 import { OfficeFileIcon, officeKindForMime, officeKindForName, officeKindLabel } from "@/components/office-file-icon"
 import { isImageOnlyMessageForRender } from "@/lib/message-render-policy"
+import { ExcerptAnswer } from "@/components/chat/excerpt-answer"
+import { ReaderQuestionMessage } from "@/components/chat/reader-question-message"
+import { quoteSource, splitQuoteMessage } from "@/lib/agentes-coding/quote-message"
+import { documentRevision, isDocumentReply, type RevisionDispatch } from "@/lib/document-revisions"
 import { contentWithoutHiddenImages, parseMessageFilesForRender } from "@/lib/chat/message-rendering"
 import { imageAssetForRenderedFile, imageAssetsFromMessages, type WorkspaceImage } from "@/lib/image-workspace"
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
@@ -136,84 +148,11 @@ const truncateUrl = (url: unknown, maxLength: number = 30) => {
     return path ? `${domain}/${truncatedPath}` : domain;
 };
 
-// Extract web-search sources for the ChatGPT-style "Fuentes" chip. Live
-// turns attach `sources`/`searchActivity` to the message during streaming;
-// reloaded turns carry them inside the persisted `metadata` JSON
-// (webSources / webSearchMeta). This reads whichever is available.
-const extractWebSources = (message: any): { sources: any[]; activity: any } => {
-    let sources = Array.isArray(message?.sources) ? message.sources : [];
-    let activity = message?.searchActivity || null;
-    if (!sources.length || !activity) {
-        try {
-            const meta = typeof message?.metadata === 'string'
-                ? JSON.parse(message.metadata)
-                : (message?.metadata && typeof message.metadata === 'object' ? message.metadata : {});
-            if (!sources.length && Array.isArray(meta?.webSources)) sources = meta.webSources;
-            if (!activity && meta?.webSearchMeta) activity = meta.webSearchMeta;
-        } catch { /* malformed metadata — ignore */ }
-    }
-    return { sources, activity };
-};
-
 // Claude-style extended thinking. Live turns accumulate `message.reasoning`
 // (+ `reasoningStreaming` / `reasoningToolCalls`) from the typed SSE frames;
 // reloaded turns carry `reasoning` as a first-class column on the Message row
 // and the thinking duration inside the persisted metadata JSON
 // (`reasoningDurationMs`).
-// Agent harness (AgentTrace): live turns carry `agentSteps`/`agentRun`
-// straight on the message (typed SSE frames); historically loaded messages
-// hydrate from the persisted `agentMetadata` column (compact projection
-// written by the backend next to the agent_steps rows).
-const extractAgentTrace = (message: any): {
-    steps: any[];
-    run: any | null;
-    permission: any | null;
-} => {
-    if (Array.isArray(message?.agentSteps) && message.agentSteps.length > 0) {
-        return {
-            steps: message.agentSteps,
-            run: message?.agentRun || null,
-            permission: message?.agentPermission || null,
-        };
-    }
-    const meta = message?.agentMetadata;
-    const parsed = meta && typeof meta === 'string'
-        ? (() => { try { return JSON.parse(meta); } catch { return null; } })()
-        : (meta && typeof meta === 'object' ? meta : null);
-    if (parsed && Array.isArray(parsed.steps)) {
-        const steps = parsed.steps
-            .filter((s: any) => s && s.type === 'tool_call')
-            .map((s: any, i: number) => ({
-                id: `hist_${s.stepIndex ?? i}`,
-                blockIndex: s.stepIndex ?? i,
-                seq: i,
-                type: 'tool_call',
-                name: s.toolName || 'tool',
-                humanDescription: s.humanDescription,
-                args: s.argsPreview,
-                preview: s.resultPreview,
-                status: s.status === 'running' ? 'interrupted' : (s.status || 'completed'),
-                isError: Boolean(s.isError),
-                durationMs: s.durationMs,
-                ...(s.search && typeof s.search === 'object' ? { search: s.search } : {}),
-            }));
-        return {
-            steps,
-            run: {
-                status: parsed.status === 'interrupted' ? 'interrupted' : 'completed',
-                toolCalls: parsed.toolCalls,
-                errors: parsed.errors,
-                durationMs: parsed.durationMs,
-                tokensEstimate: parsed.tokensEstimate,
-                costUsdEstimate: parsed.costUsdEstimate ?? null,
-                stoppedReason: parsed.stoppedReason ?? null,
-            },
-            permission: null,
-        };
-    }
-    return { steps: [], run: null, permission: null };
-};
-
 const extractReasoning = (message: any): {
     reasoning: string;
     reasoningStreaming: boolean;
@@ -236,24 +175,6 @@ const extractReasoning = (message: any): {
         reasoningDurationMs,
         reasoningToolCalls: Array.isArray(message?.reasoningToolCalls) ? message.reasoningToolCalls : [],
     };
-};
-
-// Mirror of extractWebSources for autonomously-recalled memory: live turns
-// attach `message.memory`; reloaded turns carry it inside the persisted
-// metadata JSON as `memory` (+ `memoryMeta`).
-const extractMemory = (message: any): { memory: any[]; memoryMeta: any } => {
-    let memory = Array.isArray(message?.memory) ? message.memory : [];
-    let memoryMeta = message?.memoryMeta || null;
-    if (!memory.length || !memoryMeta) {
-        try {
-            const meta = typeof message?.metadata === 'string'
-                ? JSON.parse(message.metadata)
-                : (message?.metadata && typeof message.metadata === 'object' ? message.metadata : {});
-            if (!memory.length && Array.isArray(meta?.memory)) memory = meta.memory;
-            if (!memoryMeta && meta?.memoryMeta) memoryMeta = meta.memoryMeta;
-        } catch { /* malformed metadata — ignore */ }
-    }
-    return { memory, memoryMeta };
 };
 
 const NON_IMAGE_EXTENSIONS = new Set([
@@ -361,7 +282,7 @@ const extractRenderableAgentTaskContent = (content: string) => {
     // what mounts AgenticStepsRenderer -> the artifact cards (Word/PDF
     // download). Collapsing to plain text alone made every finished
     // document edit lose its file card.
-    let state: { done?: boolean; error?: unknown; finalText?: string; artifacts?: unknown[] } | null = null;
+    let state: Partial<AgentTaskState> | null = null;
     try {
         state = JSON.parse(match[1]);
     } catch {
@@ -370,26 +291,49 @@ const extractRenderableAgentTaskContent = (content: string) => {
     const hasArtifacts = Array.isArray(state?.artifacts) && state.artifacts.length > 0;
 
     const trailing = raw.slice(match[0].length).trim();
-    if (trailing) return hasArtifacts ? `${trailing}\n\n${match[0].trim()}` : trailing;
+    const failed = Boolean(state?.error || taskFailure(state));
+    // Keep the controls of interrupted tasks and the public activity
+    // summary of a finished task, including a text-only research result.
+    const keepCard = hasArtifacts || failed || recordedTaskActivity(state).length > 0;
+    if (trailing) return keepCard ? `${trailing}\n\n${match[0].trim()}` : trailing;
 
     const finalText = typeof state?.finalText === "string" ? state.finalText.trim() : "";
-    if (state?.done && !state?.error && finalText) {
-        return hasArtifacts ? `${finalText}\n\n${match[0].trim()}` : finalText;
+    if (state?.done && !failed && finalText) {
+        return keepCard ? `${finalText}\n\n${match[0].trim()}` : finalText;
     }
 
     return raw;
 };
 
-const getDocumentChipIcon = (name: string, mime?: string) => {
+const getDocumentChipIcon = (name: string, mime?: string, size: 32 | 40 = 32) => {
     const kind = officeKindForName(name) || officeKindForMime(mime);
+    const box = size === 40 ? "h-10 w-10" : "h-8 w-8";
     if (kind) {
-        return <OfficeFileIcon kind={kind} size={32} className="h-8 w-8 shrink-0" />;
+        return <OfficeFileIcon kind={kind} size={size} className={`${box} shrink-0`} />;
     }
     return (
-        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
+        <span className={`flex ${box} shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground`}>
             <FileText className="h-4 w-4" />
         </span>
     );
+};
+
+// Sent-document chip subtitle: "PDF 515.26KB" (type + size), like a mail attachment.
+const sentDocumentKindLabel = (name: string, mime?: string) => {
+    const kind = officeKindForName(name) || officeKindForMime(mime);
+    if (kind === "pdf") return "PDF";
+    const ext = String(name || "").split(".").pop() || "";
+    if (ext && ext !== name && ext.length <= 5) return ext.toUpperCase();
+    return kind ? officeKindLabel(kind) : "Archivo";
+};
+
+const formatSentDocumentSize = (bytes: unknown) => {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n < 1024) return `${Math.round(n)}B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(2)}KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)}MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)}GB`;
 };
 
 function escapePreviewHtml(value: unknown) {
@@ -452,7 +396,7 @@ function VideoCardStill({ url, variant }: { url: string; variant: "poster" | "th
         return <VideoCardFilmPlaceholder variant={variant} />;
     }
     return (
-        <img
+        <NextImage unoptimized width={variant === "poster" ? 640 : 32} height={variant === "poster" ? 360 : 32}
             src={src}
             alt=""
             className={variant === "poster" ? "video-liquid-poster" : "video-liquid-thumb"}
@@ -465,7 +409,7 @@ function VideoCardStill({ url, variant }: { url: string; variant: "poster" | "th
     );
 }
 
-function UserChatImage({ file, onOpen }: { file: any; onOpen: (url: string) => void }) {
+function UserChatImage({ file, chatId, messageId, onOpen }: { file: any; chatId?: string; messageId?: string; onOpen: (url: string) => void }) {
     const [failed, setFailed] = React.useState(false);
     // A revoked composer blob or a stale path falls through to the server copy
     // before the grey placeholder is shown.
@@ -489,34 +433,57 @@ function UserChatImage({ file, onOpen }: { file: any; onOpen: (url: string) => v
             </span>
         );
     }
+    const artifact = imageUrl.match(/\/api\/agent\/artifact\/([a-f0-9]{6,64})(?:[/?#]|$)/i)?.[1];
+    const resolvedFileId = file.fileId || (artifact ? `artifact:${artifact}` : file.id);
     // A real button so keyboard / screen-reader users can open the image
     // workspace too (an <img onClick> is neither focusable nor activatable).
     return (
-        <button
-            type="button"
-            onClick={() => onOpen(imageUrl)}
-            aria-label={`Ampliar imagen ${file.name || file.originalName || ""}`.trim()}
-            className="block max-w-full p-0 rounded-lg cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
-        >
-            <img
-                src={imageUrl}
-                alt={file.name || file.originalName || "Image"}
-                className="chat-user-image max-h-[350px] rounded-lg hover:opacity-90 transition-opacity"
-                style={naturalWidth ? { ["--img-natural-width" as string]: `${naturalWidth}px` } : undefined}
-                onLoad={(event) => {
-                    const width = event.currentTarget.naturalWidth;
-                    if (width > 0) setNaturalWidth(width);
+        <div className="group/image relative inline-block max-w-full">
+            <button
+                type="button"
+                onClick={() => onOpen(imageUrl)}
+                aria-label={`Ampliar imagen ${file.name || file.originalName || ""}`.trim()}
+                className="block max-w-full p-0 rounded-lg cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+            >
+                <NextImage unoptimized width={960} height={720}
+                    src={imageUrl}
+                    alt={file.name || file.originalName || "Image"}
+                    className="chat-user-image max-h-[350px] rounded-lg hover:opacity-90 transition-opacity"
+                    style={naturalWidth ? { ["--img-natural-width" as string]: `${naturalWidth}px` } : undefined}
+                    onLoad={(event) => {
+                        const width = event.currentTarget.naturalWidth;
+                        if (width > 0) setNaturalWidth(width);
+                    }}
+                    onError={(event) => {
+                        if (attempt + 1 < candidates.length) {
+                            setAttempt(attempt + 1);
+                            return;
+                        }
+                        event.currentTarget.removeAttribute("src");
+                        setFailed(true);
+                    }}
+                />
+            </button>
+            <ImageActionMenu
+                className="[@media(hover:hover)]:group-hover/image:opacity-100 focus-within:opacity-100"
+                image={{
+                    id: String(resolvedFileId || `${messageId || "user-image"}:${imageUrl}`),
+                    fileId: resolvedFileId ? String(resolvedFileId) : undefined,
+                    url: imageUrl,
+                    name: file.originalName || file.name || file.filename || "Imagen.png",
+                    prompt: file.prompt,
+                    aspectRatio: file.aspectRatio || file.aspect_ratio,
+                    chatId: chatId || file.chatId,
+                    messageId: messageId || file.messageId,
+                    width: file.width,
+                    height: file.height,
+                    model: file.model,
+                    provider: file.provider,
+                    quality: file.quality,
                 }}
-                onError={(event) => {
-                    if (attempt + 1 < candidates.length) {
-                        setAttempt(attempt + 1);
-                        return;
-                    }
-                    event.currentTarget.removeAttribute("src");
-                    setFailed(true);
-                }}
+                onOpen={() => onOpen(imageUrl)}
             />
-        </button>
+        </div>
     );
 }
 
@@ -648,10 +615,10 @@ const ChartDisplay = ({ files, fullResponse, onImageClick }: { files: any[], ful
     if (imageUrl) {
         return (
             <div className="mt-3 relative inline-block w-full group/chart">
-                <img
+                <NextImage unoptimized width={960} height={720}
                     src={imageUrl}
                     alt="Generated chart"
-                    className="max-w-full h-auto rounded-lg cursor-pointer hover:opacity-90 transition-opacity"
+                    className="w-auto max-w-full h-auto rounded-lg cursor-pointer hover:opacity-90 transition-opacity"
                     onClick={() => onImageClick?.(imageUrl)}
                 />
 
@@ -795,8 +762,36 @@ const MessageDocChipsInner = ({
                     />
                 );
             })}
+            {(() => {
+                const folderPaths = attachments
+                    .map((a) => (typeof a.relativePath === "string" && a.relativePath.includes("/") ? a.relativePath : null))
+                    .filter((p): p is string => Boolean(p));
+                if (folderPaths.length < 2) return null;
+                const roots = Array.from(new Set(folderPaths.map((p) => p.split("/")[0])));
+                const subdirs = new Set(
+                    folderPaths
+                        .map((p) => p.split("/").slice(0, -1).join("/"))
+                        .filter((d) => d.includes("/")),
+                );
+                const rootLabel = roots.length === 1 ? roots[0] : `${roots.length} carpetas`;
+                return (
+                    <div
+                        data-testid="sent-folder-summary"
+                        className="flex w-full items-center justify-end gap-1.5 text-[12px] font-medium text-muted-foreground"
+                    >
+                        <span>Carpeta {rootLabel}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{folderPaths.length} archivos{subdirs.size > 0 ? ` · ${subdirs.size} subcarpetas` : ""}</span>
+                    </div>
+                );
+            })()}
             {attachments.map((att, i) => {
-                const showPage = isPagePreviewDocument(att.name, att.mimeType);
+                const mime = (att as any)?.mimeType || (att as any)?.type;
+                const kindLabel = sentDocumentKindLabel(att.name, mime);
+                const sizeLabel = formatSentDocumentSize((att as any)?.size);
+                const relDir = typeof att.relativePath === "string" && att.relativePath.includes("/")
+                    ? att.relativePath.split("/").slice(0, -1).join("/")
+                    : "";
                 return (
                 <button
                     key={att.id || i}
@@ -808,35 +803,26 @@ const MessageDocChipsInner = ({
                             setIdx(i);
                         }
                     }}
+                    data-testid="sent-document-chip"
                     className={cn(
-                        "group/chip text-left shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all hover:shadow-sm",
-                        showPage
-                            ? "w-[5.7rem] overflow-hidden rounded-[0.9rem] border border-gray-200 bg-background dark:border-border/60"
-                            : "inline-flex max-w-full items-center gap-2 rounded-xl border border-gray-200 bg-background px-2 py-1 text-sm dark:border-border/60 sm:max-w-[360px]",
+                        "group/chip inline-flex w-full max-w-full items-center gap-3 rounded-2xl border border-gray-200 bg-background px-3.5 py-3 text-left",
+                        "shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all hover:border-gray-300 hover:shadow-sm",
+                        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                        "dark:border-border/60 sm:w-auto sm:min-w-[15rem] sm:max-w-[22rem]",
                     )}
                     aria-label={`Abrir ${att.name}`}
+                    title={att.relativePath || att.name}
                 >
-                    {showPage ? (
-                        <>
-                            <span className="block h-[7.4rem] w-full">
-                                <DocumentPageThumb source={att} />
-                            </span>
-                            <span className="block truncate px-1.5 py-1 text-[10.5px] font-medium leading-tight text-foreground">
-                                {att.name}
-                            </span>
-                        </>
-                    ) : (
-                        <>
-                            {getDocumentChipIcon(att.name, (att as any)?.mimeType || (att as any)?.type)}
-                            <span className="flex min-w-0 flex-col">
-                                <span className="truncate text-[13px] font-medium leading-tight">{att.name}</span>
-                                <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground/70">
-                                    <span>{(att.name.split('.').pop() || 'file').slice(0, 4)}</span>
-                                    <FileProcessingBadge fileId={att.id ? String(att.id) : null} compact />
-                                </span>
-                            </span>
-                        </>
-                    )}
+                    <span className="shrink-0">
+                        {getDocumentChipIcon(att.name, mime, 40)}
+                    </span>
+                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <span className="truncate text-[15px] font-medium leading-snug text-foreground">{att.name}</span>
+                        <span className="flex items-center gap-1.5 truncate text-[13px] leading-tight text-muted-foreground">
+                            <span className="truncate">{relDir ? `${relDir} · ` : ""}{kindLabel}{sizeLabel ? ` ${sizeLabel}` : ""}</span>
+                            <FileProcessingBadge fileId={att.id ? String(att.id) : null} compact />
+                        </span>
+                    </span>
                 </button>
                 );
             })}
@@ -866,14 +852,20 @@ const GeneratedImageCard = ({
     file,
     src,
     index,
+    chatId,
+    messageId,
     onOpen,
+    onDownload,
     onLoad,
     onError,
 }: {
     file: any;
     src: string;
     index: number;
+    chatId?: string;
+    messageId?: string;
     onOpen: (src: string) => void;
+    onDownload?: () => void | Promise<void>;
     onLoad?: () => void;
     onError?: () => void;
 }) => {
@@ -881,6 +873,8 @@ const GeneratedImageCard = ({
     const [editMode, setEditMode] = React.useState(false);
     const [dragStart, setDragStart] = React.useState<{ x: number; y: number } | null>(null);
     const [selection, setSelection] = React.useState<{ x: number; y: number; width: number; height: number } | null>(null);
+    const artifact = src.match(/\/api\/agent\/artifact\/([a-f0-9]{6,64})(?:[/?#]|$)/i)?.[1];
+    const resolvedFileId = file.fileId || (artifact ? `artifact:${artifact}` : file.id);
 
     const pointFromEvent = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
         const rect = frameRef.current?.getBoundingClientRect();
@@ -957,78 +951,70 @@ const GeneratedImageCard = ({
         <div
             ref={frameRef}
             className={cn(
-                "group/image relative inline-block overflow-hidden rounded-xl bg-muted/30 shadow-sm",
-                editMode && "cursor-crosshair touch-none ring-2 ring-pink-500/60"
+                "group/image relative inline-block rounded-xl bg-muted/30 shadow-sm",
+                editMode && "cursor-crosshair touch-none ring-2 ring-sky-500/70"
             )}
             onPointerDown={beginSelection}
             onPointerMove={moveSelection}
             onPointerUp={finishSelection}
             onPointerCancel={() => setDragStart(null)}
         >
-            <img
-                src={src}
-                alt={`Generated image ${index + 1}`}
-                className={cn(
-                    "max-w-full h-auto max-h-[250px] sm:max-h-[400px] object-contain transition duration-200",
-                    editMode ? "select-none opacity-90" : "cursor-pointer hover:opacity-90"
-                )}
-                loading="lazy"
-                draggable={false}
-                onLoad={onLoad}
-                onError={onError}
-                onClick={() => {
-                    if (!editMode) onOpen(src);
-                }}
-            />
-
-            {selection && (
-                <div
-                    className="pointer-events-none absolute border-2 border-pink-500 bg-pink-500/20 shadow-[0_0_0_9999px_rgba(15,23,42,0.18)]"
-                    style={{
-                        left: `${selection.x}%`,
-                        top: `${selection.y}%`,
-                        width: `${selection.width}%`,
-                        height: `${selection.height}%`,
+            <div className="relative overflow-hidden rounded-xl">
+                <NextImage unoptimized width={1024} height={1024}
+                    src={src}
+                    alt={`Generated image ${index + 1}`}
+                    className={cn(
+                        "block w-auto max-w-full h-auto max-h-[250px] sm:max-h-[400px] object-contain transition duration-200",
+                        editMode ? "select-none opacity-90" : "cursor-pointer hover:opacity-95"
+                    )}
+                    loading="lazy"
+                    draggable={false}
+                    onLoad={onLoad}
+                    onError={onError}
+                    onClick={() => {
+                        if (!editMode) onOpen(src);
                     }}
                 />
-            )}
 
-            {editMode && (
-                <div className="pointer-events-none absolute left-3 top-3 rounded-full bg-black/70 px-3 py-1 text-[11px] font-semibold text-white backdrop-blur">
-                    Arrastra para marcar la zona
-                </div>
-            )}
+                {selection && (
+                    <div
+                        className="pointer-events-none absolute border-2 border-sky-400 bg-sky-400/20 shadow-[0_0_0_9999px_rgba(15,23,42,0.18)]"
+                        style={{
+                            left: `${selection.x}%`,
+                            top: `${selection.y}%`,
+                            width: `${selection.width}%`,
+                            height: `${selection.height}%`,
+                        }}
+                    />
+                )}
 
-            <div className="absolute right-3 top-3 z-20 flex gap-2 opacity-100 transition-all duration-200 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/image:opacity-100 focus-within:opacity-100">
-                <button
-                    type="button"
-                    onClick={(event) => {
-                        event.stopPropagation();
-                        onOpen(src);
-                    }}
-                    className="flex h-9 w-9 items-center justify-center rounded-full bg-white/90 dark:bg-zinc-800/90 text-gray-800 dark:text-zinc-200 shadow-lg transition hover:scale-105 hover:bg-white dark:hover:bg-zinc-700"
-                    title="Ampliar imagen"
-                    aria-label="Ampliar imagen"
-                >
-                    <Maximize2 className="h-4 w-4" />
-                </button>
-                <button
-                    type="button"
-                    onClick={(event) => {
-                        event.stopPropagation();
-                        setEditMode((value) => !value);
-                        setSelection(null);
-                    }}
-                    className={cn(
-                        "flex h-9 w-9 items-center justify-center rounded-full shadow-lg transition hover:scale-105",
-                        editMode ? "bg-pink-600 text-white" : "bg-white/90 dark:bg-zinc-800/90 text-gray-800 dark:text-zinc-200 hover:bg-white dark:hover:bg-zinc-700"
-                    )}
-                    title="Seleccionar zona con pincel"
-                    aria-label="Seleccionar zona con pincel"
-                >
-                    <Brush className="h-4 w-4" />
-                </button>
+                {editMode && (
+                    <div className="pointer-events-none absolute left-3 top-3 rounded-full bg-black/70 px-3 py-1 text-[11px] font-semibold text-white backdrop-blur">
+                        Arrastra para marcar la zona
+                    </div>
+                )}
             </div>
+
+            <ImageActionMenu
+                className="[@media(hover:hover)]:group-hover/image:opacity-100 focus-within:opacity-100"
+                image={{
+                    id: String(resolvedFileId || `${messageId || "image"}:${src}`),
+                    fileId: resolvedFileId ? String(resolvedFileId) : undefined,
+                    url: src,
+                    name: file.originalName || file.name || file.filename || `Imagen-${index + 1}.png`,
+                    prompt: file.prompt,
+                    aspectRatio: file.aspectRatio || file.aspect_ratio,
+                    chatId: chatId || file.chatId,
+                    messageId: messageId || file.messageId,
+                    width: file.width,
+                    height: file.height,
+                    model: file.model,
+                    provider: file.provider,
+                    quality: file.quality,
+                }}
+                onOpen={() => onOpen(src)}
+                onDownload={onDownload}
+            />
         </div>
     );
 };
@@ -1048,6 +1034,7 @@ const getNodeText = (node: any): string => {
 type ExpandedTablePayload = { headers: string[]; rows: string[][]; title: string };
 
 type MessageMarkdownProps = {
+    chatId?: string | null;
     content: string;
     /** Full message content (TableControls export) — not the displayed slice. */
     fullContent: string;
@@ -1069,6 +1056,7 @@ type MessageMarkdownProps = {
 // Shiki highlighting back to plain <pre>, and clearing text selections.
 const MessageMarkdown = React.memo(function MessageMarkdown({
     content: rawContent,
+    chatId,
     fullContent,
     messageId,
     role,
@@ -1121,7 +1109,7 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
                     // message, the sentinel contributes only its artifacts —
                     // one timeline, not two. Never mount on the user bubble.
                     if (role !== "ASSISTANT") return null;
-                    return <AgenticStepsRenderer state={state} hideSteps={hasAgentTrace} onDocumentPreview={onDocumentPreview} role={role} messageId={messageId} />;
+                    return <AgenticStepsRenderer chatId={chatId} state={state} hideSteps={hasAgentTrace} onDocumentPreview={onDocumentPreview} role={role} messageId={messageId} />;
                 } catch {
                     return null;
                 }
@@ -1147,7 +1135,7 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
                 {children}
             </code>
         );
-    }, [role, messageId, hasAgentTrace, onDocumentPreview, canPreview, onPreview]);
+    }, [role, chatId, messageId, hasAgentTrace, onDocumentPreview, canPreview, onPreview]);
 
     // Tag-renderers that don't depend on streaming/final mode. Kept
     // as a single useMemo so both maps reuse the same references and
@@ -1238,7 +1226,7 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
                     try {
                         const state = JSON.parse(codeString);
                         if (role !== "ASSISTANT") return null;
-                        return <AgenticStepsRenderer state={state} hideSteps={hasAgentTrace} onDocumentPreview={onDocumentPreview} role={role} messageId={messageId} />;
+                        return <AgenticStepsRenderer chatId={chatId} state={state} hideSteps={hasAgentTrace} onDocumentPreview={onDocumentPreview} role={role} messageId={messageId} />;
                     } catch {
                         return null;
                     }
@@ -1286,7 +1274,7 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
     // baseComponents is stable. hasAgentTrace flips once when the first
     // typed tool frame lands — the map must recompute then so the live
     // sentinel hands the timeline over to AgentTrace.
-    }), [baseComponents, onDocumentPreview, hasAgentTrace, role, messageId]);
+    }), [baseComponents, onDocumentPreview, hasAgentTrace, role, messageId, chatId]);
 
     // Final (post-streaming) map: enriches the table with controls
     // tied to the now-stable full message content. Recomputed only when
@@ -1380,16 +1368,7 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
                 onCopyCapture={handleRenderedCopy}
             >
             {(() => {
-                // While streaming, split the assistant content into a
-                // stable "head" (closed blocks) and a "live tail" so
-                // closed paragraphs/code/lists don't get re-parsed and
-                // re-rendered on every incoming token. The head is
-                // wrapped in a React.memo'd block that compares the
-                // content string and the components reference; both
-                // are stable across token deltas thanks to the
-                // streamingComponents useMemo above.
-                const isStreamingAssistant = isStreaming && role === 'ASSISTANT';
-                if (!isStreamingAssistant) {
+                if (!isStreaming || role !== 'ASSISTANT') {
                     return (
                         <ReactMarkdown
                             remarkPlugins={markdownRemarkPlugins}
@@ -1400,32 +1379,17 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
                         </ReactMarkdown>
                     );
                 }
-                const { head, tail } = splitStableHead(content);
-                if (!head) {
+                const blocks = streamingMarkdownBlocks(content);
+                return blocks.map((block, index) => {
+                    const text = index === blocks.length - 1 ? repairStreamingTail(block) : block;
+                    if (!text) return null;
                     return (
-                        <ReactMarkdown
-                            remarkPlugins={markdownRemarkPlugins}
-                            rehypePlugins={markdownRehypePlugins}
-                            components={components}
-                        >
-                            {repairStreamingTail(content)}
-                        </ReactMarkdown>
+                        <React.Fragment key={index}>
+                            {index > 0 ? "\n" : null}
+                            <MemoMarkdownBlock content={text} components={components} />
+                        </React.Fragment>
                     );
-                }
-                return (
-                    <>
-                        <MemoMarkdownBlock content={head} components={components} />
-                        {tail ? (
-                            <ReactMarkdown
-                                remarkPlugins={markdownRemarkPlugins}
-                                rehypePlugins={markdownRehypePlugins}
-                                components={components}
-                            >
-                                {repairStreamingTail(tail)}
-                            </ReactMarkdown>
-                        ) : null}
-                    </>
-                );
+                });
             })()}
             {isStreaming && role === 'ASSISTANT' ? (
                 <span
@@ -1451,20 +1415,28 @@ let speechEngineOwner: symbol | null = null;
 // their whole Markdown body behind the thesis card.
 const THESIS_MARKER_RE = /Initializing Thesis Generation|\*\*Searching Academic Sources\*\*|\*\*Generating Thesis Document\*\*|Thesis Generation Completed|\*\*Thesis Generation Error\*\*|Your comprehensive thesis has been generated/i;
 
-const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessageInChat, isStreaming, onToggleSplitView, isGeneratingImage, onDocumentPreview, onAttachmentPreview, onImagePreview, onOpenSources, children }: {
+const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptId, readingPrompt, onReviewPrompt, onRevisionFocused, updateMessageInChat, isStreaming, readonlyQueued = false, cloudProgress, onToggleSplitView, isGeneratingImage, onDocumentPreview, onAttachmentPreview, onImagePreview, onOpenSources, onCreateDocument, children }: {
     message: any;
     user: any;
     onRegenerate: (messageId: string) => void;
+    reviewPromptId?: string;
+    readingPrompt?: string;
+    onReviewPrompt?: (id: string) => void;
+    onRevisionFocused?: () => void;
     /** Fork the conversation from this message into a new branch. Optional —
      *  the Branch action only renders when this is supplied. */
     onBranch?: (messageId: string) => void | Promise<void>;
-    updateMessageInChat: (messageId: string, newContent: string, files?: any[]) => void;
+    updateMessageInChat: (messageId: string, newContent: string, files?: any[]) => RevisionDispatch;
     isStreaming?: boolean;
+    /** Unaccepted turns use the existing queue edit controls, not server message edits. */
+    readonlyQueued?: boolean;
+    cloudProgress?: MediaDeliveryProgress;
     onToggleSplitView?: (content: any) => void;
     isGeneratingImage?: boolean;
     onDocumentPreview?: (target: DocumentPreviewTarget) => void;
     onAttachmentPreview?: (attachment: AttachmentLike, siblings: AttachmentLike[], index: number) => void;
     onImagePreview?: (asset: WorkspaceImage) => void;
+    onCreateDocument?: (answer: AnswerSource) => void;
     onOpenSources?: (payload: { sources: any[]; activity: any; memory?: any[]; memoryMeta?: any; messageId?: string }) => void;
     children?: React.ReactNode;
 }) => {
@@ -1483,6 +1455,37 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
     const [feedbackSent, setFeedbackSent] = useState(message.feedback || null);
     const [isEditing, setIsEditing] = useState(false);
     const [editedContent, setEditedContent] = useState(message.content);
+    const documentReply = isDocumentReply(message)
+    const tQuote = useTranslations("codingQuote")
+    const quoteTurn = quoteSource(message)
+    const quote = quoteTurn === "coding.quote" && message.role === "USER" ? splitQuoteMessage(message.content) : null
+    const revisionInput = useRef<HTMLTextAreaElement>(null)
+    const editTrigger = useRef<HTMLButtonElement>(null)
+    useEffect(() => {
+        if (readonlyQueued || quoteTurn || message.role !== "USER") return
+        if (onRevisionFocused && !isEditing) {
+            setEditedContent(message.content)
+            setIsEditing(true)
+            return
+        }
+        if (!isEditing || !revisionInput.current) return
+        revisionInput.current.scrollIntoView?.({ block: "center", behavior: "auto" })
+        revisionInput.current.focus({ preventScroll: true })
+        onRevisionFocused?.()
+    }, [isEditing, message.role, message.content, onRevisionFocused, readonlyQueued, quoteTurn])
+    const closeRevision = () => {
+        setIsEditing(false)
+        requestAnimationFrame(() => editTrigger.current?.focus({ preventScroll: true }))
+    }
+    const revision = isEditing ? documentRevision(message, editedContent) : null;
+    const editNotice = !isEditing ? "" : revision?.kind === "attached"
+      ? revision.names.length === 1 ? tMessageActions("revisionAttached", { name: revision.names[0] })
+        : tMessageActions("revisionMany", { count: revision.names.length })
+      : revision?.kind === "create" ? tMessageActions("revisionCreate")
+        : revision?.kind === "draft"
+          ? tMessageActions(revision.reason === "sources" ? "revisionSources" : revision.reason === "selection"
+            ? "revisionSelect" : revision.reason === "context" ? "revisionContext" : "revisionClarify")
+          : tMessageActions("reviseWarning");
     const [imageLoading, setImageLoading] = useState<{ [key: string]: boolean }>({});
     const [imageError, setImageError] = useState<{ [key: string]: boolean }>({});
     const [selectedImage, setSelectedImage] = useState<string | null>(null);
@@ -1605,6 +1608,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
     };
 
     const ErrorMessage = ({ onRegenerate }: { onRegenerate: (messageId: string) => void }) => {
+        const lookup = message.turnReview?.mode === "history"
         // The persisted error string (set by chat-context after a failed
         // generation) is now produced by normalizeAgentTaskErrorMessage,
         // so it's already user-friendly and Spanish. Display it inline
@@ -1620,16 +1624,16 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
             >
                 <AlertCircle className="h-4 w-4 shrink-0" />
                 <p className="text-sm font-medium">{friendly}</p>
-                <Button
+                {!documentReply && (!quoteTurn || lookup) && (!message.turnReview || lookup) && <Button
                     onClick={() => onRegenerate(message.id)}
                     variant="ghost"
                     size="sm"
                     className="ml-auto hover:bg-red-500/15"
-                    aria-label="Reintentar generación"
+                    aria-label={lookup ? "Comprobar historial" : "Reintentar generación"}
                 >
                     <RefreshCw className="h-4 w-4 mr-1" />
-                    Reintentar
-                </Button>
+                    {lookup ? "Comprobar historial" : "Reintentar"}
+                </Button>}
             </div>
         )
     };
@@ -1637,6 +1641,9 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
 
     const isAssistant = message.role === "ASSISTANT";
     const isUser = message.role === "USER";
+    const stopped = useMemo(() => stoppedReply({ role: message.role, metadata: message.metadata }), [message.role, message.metadata])
+    const unconfirmedStop = (message.metadata as { stopUnconfirmed?: boolean } | undefined)?.stopUnconfirmed === true
+    const emptyStop = stopped === "empty" || (stopped === "legacy" && isStopPlaceholder(message.content))
 
     // Ahem Condition: Kya yeh ek khali AI message hai?
     // Also treat messages that carry explicit SSE-driven progress
@@ -1648,7 +1655,8 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
     // showing both would duplicate the affordance.
     const reasoningView = extractReasoning(message);
     const agentTraceView = extractAgentTrace(message);
-    const hasAgentTrace = isAssistant && agentTraceView.steps.length > 0;
+    const hasAgentTrace = isAssistant && (agentTraceView.steps.length > 0 || Boolean(agentTraceView.permission) || Boolean(agentTraceView.run?.history)
+        || ["failed", "interrupted", "cancelled"].includes(agentTraceView.run?.status || ""));
     const hasLiveReasoning = isAssistant && (reasoningView.reasoningStreaming || (isStreaming && !!reasoningView.reasoning));
     // Claude-style activity timeline (backend `stage` frames). Live turns
     // carry it on the message; a reloaded AgentRunner turn replays the
@@ -1657,8 +1665,13 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
     // «Entendí: …» (request-brief): live on the message, persisted in metadata.
     const requestBriefView = isAssistant ? extractRequestBrief(message) : null;
     const persistedTrace = isAssistant && !liveActivity.length ? (message as any).agentMetadata : null;
-    const hydratedActivity = useMemo(() => hydrateActivityTrace(persistedTrace), [persistedTrace]);
+    const hydratedTraceMeta = useMemo(() => extractActivityTraceMeta(persistedTrace), [persistedTrace]);
+    const hydratedActivity = hydratedTraceMeta.steps;
     const activityLog: any[] = liveActivity.length ? liveActivity : hydratedActivity;
+    const documentEditMeta = isAssistant ? ((message as any).documentEditMeta || null) : null;
+    const activityOmittedCount: number = (typeof documentEditMeta?.omitted === 'number' && documentEditMeta.omitted > 0)
+        ? documentEditMeta.omitted
+        : hydratedTraceMeta.omitted;
     // The rail (AgentRunner / document editor) never draws the agent-loop
     // phases: AgenticSteps / AgentTrace own them.
     const railActivity: any[] = useMemo(
@@ -1671,13 +1684,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
     const hasRunnerTrace = isAssistant && (hasPairedActivity(activityLog)
         || ((message as any).activityRail === true && activityLog.length > 0));
     const activityLive = Boolean(isStreaming) || activityLog.some((step: any) => step && step.status === 'active');
-    const persistedTraceDuration = (() => {
-        if (liveActivity.length || !persistedTrace) return null;
-        try {
-            const meta = typeof persistedTrace === 'string' ? JSON.parse(persistedTrace) : persistedTrace;
-            return typeof meta?.durationMs === 'number' ? meta.durationMs : null;
-        } catch { return null; }
-    })();
+    const persistedTraceDuration = liveActivity.length ? null : hydratedTraceMeta.durationMs;
     const activityDuration = reasoningView.reasoningDurationMs
         ?? persistedTraceDuration
         ?? activityDurationMs(activityLog, (message as any).thinkingEndedAt);
@@ -1697,7 +1704,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
         }
         return null;
     })();
-    const isThinking = isAssistant && !message.error && !hasLiveReasoning && !message.content && (
+    const isThinking = isAssistant && !stopped && !message.error && !hasLiveReasoning && !message.content && (
       isStreaming || !!(message as any).progressStage
     );
     // const isThinking = isAssistant && message.content === null;
@@ -1737,47 +1744,16 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
         }
     };
 
-    // ── Recordar (memoria persistente del agente) ────────────────────────
-    // Pins this answer into the user's long-term memory document so future
-    // chats start already knowing it. Self-contained: hits the existing
-    // /memory endpoint via apiClient.addMemoryEntry — no parent plumbing,
-    // which also keeps it safe from the concurrent edits churning the big
-    // chat-interface file. We strip non-copyable artifact fences and cap the
-    // length so we store a clean, useful fact rather than a giant blob.
-    const handleRemember = async () => {
-        const raw = stripNonCopyableArtifactBlocks(extractRenderableAgentTaskContent(message.content || "")).trim();
-        if (!raw) {
-            toast.error("No hay contenido para recordar");
-            throw new Error("empty-remember");
-        }
-        // Memory entries are short facts; keep the most salient opening slice.
-        const MAX_MEMORY_CHARS = 1200;
-        const text = raw.length > MAX_MEMORY_CHARS ? `${raw.slice(0, MAX_MEMORY_CHARS - 1).trimEnd()}…` : raw;
-        try {
-            await apiClient.addMemoryEntry(text, "chat");
-            toast.success("Guardado en la memoria de tu agente", {
-                description: "Tus próximas conversaciones partirán recordando esto.",
-            });
-        } catch (err: any) {
-            const status = err?.status || err?.statusCode;
-            const detail = err?.errorData?.error || err?.message || "error desconocido";
-            console.error("[remember] failed:", { status, detail, messageId: message.id });
-            if (status === 401) toast.error("Tu sesión expiró. Inicia sesión de nuevo.");
-            else toast.error(`No se pudo guardar en memoria: ${detail}`);
-            throw err;
-        }
-    };
-
     const handleEditSave = async () => {
+        if (readonlyQueued) return;
         if (editedContent.trim() === message.content || editedContent.trim() === "") {
             setIsEditing(false);
             return;
         }
         try {
-            // We only need to call editAndRegenerate, which now handles the API call.
-            // The files are passed from the original message to be preserved.
-            updateMessageInChat(message.id, editedContent, message.files);
-            toast.success("Mensaje actualizado, regenerando respuesta…");
+            const action = updateMessageInChat(message.id, editedContent, message.files);
+            if (action === "keep") return;
+            if (!action) toast.info("Regenerando respuesta…");
             setIsEditing(false);
         } catch (error) {
             toast.error("No se pudo actualizar el mensaje.");
@@ -2030,6 +2006,8 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
     const isPPTMessage = !!pptEntry
 
     const displayedContent = useMemo(() => {
+        if (emptyStop) return ""
+        if (quoteTurn) return typeof message.content === "string" ? message.content : ""
         let content = extractRenderableAgentTaskContent(message.content);
 
         // Check if there's a figma file (diagram)
@@ -2081,7 +2059,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
         }
 
         return contentWithoutHiddenImages(content, message.files);
-    }, [message.content, message.files, isPPTMessage, pptEntry, parsedFiles]);
+    }, [message.content, message.files, isPPTMessage, pptEntry, parsedFiles, emptyStop, quoteTurn]);
 
     const hasFigmaDiagram = useMemo(() => {
         return Array.isArray(parsedFiles) && parsedFiles.some((f: any) => f.type === 'figma');
@@ -3068,19 +3046,10 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                                         onClick={async () => {
                                                             try {
                                                                 if (!resolvedDownloadUrl) throw new Error('Missing download URL');
-                                                                const token = typeof window !== 'undefined' ? localStorage.getItem('auth-token') : null;
-                                                                await downloadUrlAsFile(resolvedDownloadUrl, fileName, {
-                                                                    credentials: 'include',
-                                                                    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-                                                                });
+                                                                await downloadUrlAsFile(resolvedDownloadUrl, fileName);
                                                                 toast.success('Descarga iniciada');
                                                             } catch (error) {
-                                                                console.error('Download error:', error);
-                                                                if (resolvedDownloadUrl) {
-                                                                    downloadHref(resolvedDownloadUrl, fileName);
-                                                                } else {
-                                                                    toast.error('No se pudo descargar');
-                                                                }
+                                                                notifyDownloadFailure(error, "No se pudo descargar");
                                                             }
                                                         }}
                                                         className="h-9 px-4 font-medium hover:bg-primary/10"
@@ -3165,7 +3134,10 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                                     file={file}
                                                     src={src}
                                                     index={index}
+                                                    chatId={message.chatId}
+                                                    messageId={message.id}
                                                     onOpen={(url) => openImage(url, file)}
+                                                    onDownload={handleDownloadImage}
                                                     onError={() => {
                                                         const imgKey = `file-${index}`;
                                                         setImageLoading(prev => ({ ...prev, [imgKey]: false }));
@@ -3205,10 +3177,10 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                                 <p className="text-sm text-gray-500">Failed to load image</p>
                                             </div>
                                         ) : (
-                                            <img
+                                            <NextImage unoptimized width={1024} height={1024}
                                                 src={visibleMessageContent}
                                                 alt="Generated image"
-                                                className="max-w-full h-auto rounded-lg max-h-[250px] sm:max-h-[400px] object-contain cursor-pointer hover:opacity-90 transition-opacity"
+                                                className="w-auto max-w-full h-auto rounded-lg max-h-[250px] sm:max-h-[400px] object-contain cursor-pointer hover:opacity-90 transition-opacity"
                                                 loading="lazy"
                                                 onClick={() => setSelectedImage(visibleMessageContent)}
                                                 onError={() => {
@@ -3242,6 +3214,8 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                 <UserChatImage
                                     key={`img-${index}`}
                                     file={file}
+                                    chatId={message.chatId}
+                                    messageId={message.id}
                                     // Same path as generated images: the chat host opens
                                     // a plain lightbox (or the editor when the image tool
                                     // is active) instead of this component's fallback.
@@ -3300,7 +3274,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                 className={cn(
                                 "chat-user-bubble relative rounded-[18px] rounded-br-[8px]",
                                 "px-[14px] py-2.5",
-                                "bg-muted/85 text-foreground dark:bg-[hsl(var(--surface-elevated))] dark:text-foreground",
+                                "bg-[#EDF2FD] text-foreground dark:bg-[hsl(var(--surface-elevated))] dark:text-foreground",
                                 "border border-transparent shadow-none",
                                 "text-[15px] leading-[1.45] tracking-[-0.005em]",
                                 "transition-colors duration-base ease-smooth",
@@ -3309,24 +3283,50 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                 {isEditing ? (
                                     <div className="space-y-2 w-full min-w-0 sm:min-w-[300px] md:min-w-[500px]">
                                         <Textarea
+                                            ref={revisionInput}
+                                            aria-label={tMessageActions("reviseMessage")}
+                                            onKeyDown={event => {
+                                                if (event.key !== "Escape" || event.nativeEvent.isComposing) return
+                                                event.preventDefault()
+                                                event.stopPropagation()
+                                                closeRevision()
+                                            }}
+                                            aria-describedby={"revision-" + message.id}
                                             value={editedContent}
                                             onChange={(e) => setEditedContent(e.target.value)}
                                             className="min-h-[80px]"
                                         />
+                                        <p className="break-words text-xs leading-relaxed text-muted-foreground" id={"revision-" + message.id} aria-live="polite">
+                                            {editNotice}
+                                        </p>
                                         <div className="flex gap-2 justify-end">
-                                            <Button size="sm" variant="ghost" onClick={() => setIsEditing(false)}>Cancelar</Button>
+                                            <Button size="sm" variant="ghost" onClick={closeRevision}>{tCommon("cancel")}</Button>
                                             <Button
                                                 size="sm"
                                                 onClick={handleEditSave}
+                                                disabled={!editedContent.trim() || editedContent.trim() === message.content}
                                                 className="liquid-send-btn"
                                             >
                                                 <Sparkles size={13} strokeWidth={2} className="opacity-90" />
-                                                Enviar
+                                                {revision?.kind === "attached" ? tMessageActions("reviseFile")
+                                                    : revision?.kind === "draft" ? tMessageActions("revisionDraft")
+                                                    : revision?.kind === "create" ? tMessageActions("reviseRequest") : "Enviar"}
                                             </Button>
                                         </div>
                                     </div>
                                 ) : (
-                                    <p className="chat-user-bubble-inner"><RichUserText text={formatAgentTaskUserContent(message.content)} /></p>
+                                    quoteTurn === "reader.quotes" ? <ReaderQuestionMessage content={message.content} /> :
+                                    quoteTurn ? <div className="chat-user-bubble-inner" data-testid="quote-message">
+                                        <p>{quote?.question ?? message.content}</p>
+                                        {quote && <details className="mt-2 max-w-full text-[13px] leading-relaxed">
+                                            <summary className="cursor-pointer select-none break-all text-muted-foreground" title={tQuote("reselect")}>
+                                                <bdi dir="ltr" className="font-mono">{quote.location}</bdi> · {tQuote("readOnly")}
+                                            </summary>
+                                            <p className="mt-2 text-muted-foreground">{quote.instruction}</p>
+                                            <p className="mt-1">{quote.origin} <bdi dir="ltr" className="font-mono">{quote.location}</bdi></p>
+                                            <pre dir="ltr" tabIndex={0} className="mt-1 max-h-72 max-w-full overflow-auto whitespace-pre-wrap rounded-lg bg-black/5 p-3 text-left font-mono [overflow-wrap:anywhere] dark:bg-white/5"><code>{quote.text}</code></pre>
+                                        </details>}
+                                    </div> : <p className="chat-user-bubble-inner"><RichUserText text={formatAgentTaskUserContent(message.content)} /></p>
                                 )}
                             </Card>
                         )}
@@ -3363,10 +3363,12 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                         ? <Check size={14} strokeWidth={2.5} className="text-emerald-500 animate-in zoom-in-50 duration-200" />
                                         : <Copy size={14} />}
                                 </Button>
+                                {!readonlyQueued && !quoteTurn && (
                                 <Button
                                     variant="ghost"
                                     size="icon"
                                     className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                                    ref={editTrigger}
                                     aria-label={tCommon("edit")}
                                     onClick={() => {
                                         // Seed the draft on entry instead of syncing it on
@@ -3378,6 +3380,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                 >
                                     <Pencil size={14} />
                                 </Button>
+                                )}
                             </div>
                         )}
                     </div>
@@ -3385,11 +3388,13 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
 
                 {message.role === 'ASSISTANT' && (
                     <div className="chat-assistant-message w-full max-w-full md:max-w-3xl">
-                        {!message.error && hasAgentTrace ? (
+                        {hasAgentTrace ? (
                             // AgentTrace = ThinkingTrace evolved: same shimmer
                             // header + reasoning markdown, plus the typed
                             // tool-call timeline and inline permission card.
                             <AgentTrace
+                                messageId={message.id}
+                                chatId={message.chatId}
                                 reasoning={reasoningView.reasoning}
                                 reasoningStreaming={reasoningView.reasoningStreaming}
                                 reasoningDurationMs={reasoningView.reasoningDurationMs}
@@ -3398,10 +3403,20 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                 permission={agentTraceView.permission}
                                 liveStage={agentLiveStage}
                             />
-                        ) : !message.error && hasRunnerTrace && !isThinking ? (
+                        ) : (!message.error || message.turnReview) && hasRunnerTrace && !isThinking ? (
                             // AgentRunner turn: every tool call is one row on the
                             // rail (phrase, icon, thumbnail, what ran / came back).
-                            <ActivityRail steps={railActivity} live={activityLive} durationMs={activityLive ? null : activityDuration} />
+                            <ActivityRail
+                                steps={railActivity}
+                                live={activityLive}
+                                durationMs={activityLive ? null : activityDuration}
+                                startedAt={documentEditMeta?.startedAt ?? null}
+                                budgetMs={documentEditMeta?.budgetMs ?? null}
+                                stopping={Boolean(documentEditMeta?.stopping)}
+                                recovered={Boolean(documentEditMeta?.recovered)}
+                                omittedCount={activityOmittedCount}
+                                samplesMs={documentEditMeta?.samplesMs}
+                            />
                         ) : !message.error && (reasoningView.reasoning || reasoningView.reasoningStreaming || (hasActivityTrace && !isThinking)) ? (
                             <ThinkingTrace
                                 reasoning={reasoningView.reasoning}
@@ -3412,13 +3427,34 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                 answer={{ streaming: Boolean(isStreaming), text: message.content || "" }}
                             />
                         ) : null}
+                        {cloudProgress && !isStreaming && !message.error ? (
+                            <div role="status" aria-live="polite" className="flex items-center gap-2 py-2 text-sm text-muted-foreground" data-cloud-task-status>
+                                <ThinkingStatusLoader state="cargando-general" hideLabel density="glyph" announce={false} silent as="span" />
+                                <span>{cloudProgress.label}</span>
+                            </div>
+                        ) : null}
                         {requestBriefView && !isThinking && !message.error ? (
                             <RequestBriefLine brief={requestBriefView} live={Boolean(isStreaming)} />
                         ) : null}
                         {message.error ? (
-                            <ErrorMessage onRegenerate={onRegenerate} />
+                            <>
+                                {message.turnReview && displayedContent.trim() && (
+                                    <div className="mb-3 whitespace-pre-wrap text-pretty [overflow-wrap:anywhere]">{displayedContent}</div>
+                                )}
+                                <ErrorMessage onRegenerate={onRegenerate} />
+                            </>
                         ) : isThinking && !hasAgentTrace && hasRunnerTrace ? (
-                            <ActivityRail steps={railActivity} live durationMs={null} />
+                            <ActivityRail
+                                steps={railActivity}
+                                live
+                                durationMs={null}
+                                startedAt={documentEditMeta?.startedAt ?? null}
+                                budgetMs={documentEditMeta?.budgetMs ?? null}
+                                stopping={Boolean(documentEditMeta?.stopping)}
+                                recovered={Boolean(documentEditMeta?.recovered)}
+                                omittedCount={activityOmittedCount}
+                                samplesMs={documentEditMeta?.samplesMs}
+                            />
                         ) : isThinking && !hasAgentTrace ? (
                             <ThinkingPlaceholder
                                 stage={(message as any).progressStage || null}
@@ -3432,7 +3468,10 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                             />
                         ) : (
                             <>
-                                {hasGmailEntry ? (
+                                {quoteTurn ? (
+                                    <ExcerptAnswer content={displayedContent} reading={quoteTurn === "reader.quotes"}
+                                        prompt={readingPrompt} complete={!isStreaming && !stopped} />
+                                ) : hasGmailEntry ? (
                                     <>
                                         <GmailSummary message={message} />
                                         <GmailEmailsDisplay />
@@ -3446,10 +3485,12 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                         // "after" prose. Otherwise fall back to plain text.
                                         // Image-only / video messages don't render markdown.
                                         if (isImageOnlyMessage() || isVideoMessage) return null;
-                                        const renderMarkdown = (content: string) => (
+                                        const renderMarkdown = (content: string, slot = 0) => (
                                             <MessageMarkdown
+                                                key={JSON.stringify([user?.id, message.chatId, message.id, slot])}
                                                 content={content}
                                                 fullContent={message.content}
+                                                chatId={message.chatId}
                                                 messageId={message.id}
                                                 role={message.role}
                                                 isStreaming={Boolean(isStreaming)}
@@ -3470,36 +3511,44 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                                     title={parsed.artifact.title}
                                                     description={parsed.artifact.description}
                                                 />
-                                                {parsed.after && renderMarkdown(parsed.after)}
+                                                {parsed.after && renderMarkdown(parsed.after, 1)}
                                             </>
                                         );
                                     })()
                                 )}
-                                {PPTDisplay()}
-                                {VideoDisplay()}
-                                {ThesisDisplay()}
-                                {FileDisplay()}
-                                <ChartDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} fullResponse={message.fullResponse} onImageClick={(url) => setSelectedImage(url)} />
-                                <FigmaDiagramDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
-                                <PlanArtifactDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
-                                <VizArtifactDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
-                                <DocArtifactDisplay
-                                    files={Array.isArray(parsedFiles) ? parsedFiles : []}
-                                    onDocumentPreview={onDocumentPreview}
-                                />
-                                <InteractiveArtifactDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
-                                {GmailConnectionDisplay()}
-                                {GoogleServicesConnectionDisplay()}
-                                {SpotifyConnectionDisplay()}
-                                {/* Computer Use Extracted Data Display */}
-                                {getComputerUseData() && (
-                                    <ExtractedDataDownload
-                                        extractedData={getComputerUseData()}
-                                        finalUrl={getComputerUseData()?.url}
+                                {stopped && <div data-testid="turn-stopped" role="status"
+                                    className="my-2 flex items-center gap-2 text-[13px] font-medium text-muted-foreground">
+                                    <CircleStop aria-hidden className="size-4 shrink-0" />
+                                    {tMessageActions(unconfirmedStop ? "stopUnconfirmed" : "turnStopped")}
+                                </div>}
+                                {!quoteTurn && <>
+                                    {PPTDisplay()}
+                                    {VideoDisplay()}
+                                    {ThesisDisplay()}
+                                    {FileDisplay()}
+                                    <ChartDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} fullResponse={message.fullResponse} onImageClick={(url) => setSelectedImage(url)} />
+                                    <FigmaDiagramDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
+                                    <PlanArtifactDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
+                                    <VizArtifactDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
+                                    <DocArtifactDisplay
+                                        chatId={message.chatId}
+                                        files={Array.isArray(parsedFiles) ? parsedFiles : []}
+                                        onDocumentPreview={onDocumentPreview}
                                     />
-                                )}
-                                {SpotifyResultsDisplay()}
-                                {ComputerUseReasoningDisplay()}
+                                    <InteractiveArtifactDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
+                                    {GmailConnectionDisplay()}
+                                    {GoogleServicesConnectionDisplay()}
+                                    {SpotifyConnectionDisplay()}
+                                    {/* Computer Use Extracted Data Display */}
+                                    {getComputerUseData() && (
+                                        <ExtractedDataDownload
+                                            extractedData={getComputerUseData()}
+                                            finalUrl={getComputerUseData()?.url}
+                                        />
+                                    )}
+                                    {SpotifyResultsDisplay()}
+                                    {ComputerUseReasoningDisplay()}
+                                </>}
                                 {children}
                             </>
                         )}
@@ -3517,7 +3566,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                     messageId={message.id}
                                     chatId={message.chatId}
                                     model={resolveReplyBadgeLabel(message) || undefined}
-                                    content={stripNonCopyableArtifactBlocks(extractRenderableAgentTaskContent(message.content || ""))}
+                                    content={emptyStop ? "" : stripNonCopyableArtifactBlocks(extractRenderableAgentTaskContent(message.content || ""))}
                                     hasError={!!message.error}
                                     regenerationAttempt={regenerationAttempt}
                                     isStreaming={isStreaming}
@@ -3528,15 +3577,31 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, updateMessage
                                     onCopy={handleGlobalCopy}
                                     onSpeak={handleSpeak}
                                     onFeedback={async (kind) => { await handleFeedback(kind) }}
+                                    canRegenerate={!documentReply && !quoteTurn && !message.error}
+                                    reviewDocument={documentReply && reviewPromptId && onReviewPrompt ? {
+                                        label: tMessageActions("reviewDocument"),
+                                        open: () => onReviewPrompt(reviewPromptId),
+                                    } : undefined}
                                     onRegenerate={() => onRegenerate(message.id)}
                                     onShare={handleShare}
+                                    createDocument={!emptyStop && onCreateDocument && message.role === "ASSISTANT" && !isStreaming ? {
+                                        label: tMessageActions("createDocument"),
+                                        open: text => {
+                                            const answer = answerSource(text, extractWebSources(message).sources)
+                                            if (answer) onCreateDocument(answer)
+                                            else toast.error(tMessageActions("noDocumentText"))
+                                        },
+                                    } : undefined}
                                     onBranch={onBranch ? () => onBranch(message.id) : undefined}
-                                    onRemember={message.role === 'ASSISTANT' ? handleRemember : undefined}
+                                    remember={message.role === 'ASSISTANT' && user?.id ? {
+                                        owner: user.id,
+                                        label: tMessageActions("remember"),
+                                    } : undefined}
                                 />
                                 {message.role === 'ASSISTANT' && !isStreaming ? (() => {
                                     const { sources, activity } = extractWebSources(message)
                                     const { memory, memoryMeta } = extractMemory(message)
-                                    return (sources.length > 0 || memory.length > 0) ? (
+                                    return (sources.length > 0 || memory.length > 0 || activity?.readerCoverage) ? (
                                         <SourcesChip
                                             sources={sources}
                                             activity={activity}
@@ -3662,13 +3727,26 @@ const agentMetadataKey = (value: unknown): string => {
 }
 
 export const areMessagePropsEqual = (prev: any, next: any) => {
+    if (prev.readingPrompt !== next.readingPrompt) return false
+    if (prev.reviewPromptId !== next.reviewPromptId || prev.onReviewPrompt !== next.onReviewPrompt ||
+        prev.onRevisionFocused !== next.onRevisionFocused) return false
+    if (Boolean(prev.readonlyQueued) !== Boolean(next.readonlyQueued)) return false
+    if (prev.cloudProgress?.label !== next.cloudProgress?.label) return false
+    if (prev.cloudProgress?.stage !== next.cloudProgress?.stage) return false
+    if (prev.cloudProgress?.percent !== next.cloudProgress?.percent) return false
     const a = prev.message
     const b = next.message
+    if (prev.user?.id !== next.user?.id || a.chatId !== b.chatId || a.role !== b.role) return false
+    if (prev.onCreateDocument !== next.onCreateDocument || prev.onOpenSources !== next.onOpenSources) return false
     // Same row object and same live flag: nothing below can differ. This is
     // the common case for every settled bubble on every stream flush.
     if (a === b && Boolean(prev.isStreaming) === Boolean(next.isStreaming)) return true
     if (a.id !== b.id) return false
-    if (a.content !== b.content) return false
+    if (a.content !== b.content || a.error !== b.error || a.contextRetry !== b.contextRetry) return false
+    // References can arrive after the last text delta. Keep the actions in
+    // sync with what the person sees, also after reloading persisted links.
+    if (a.sources !== b.sources || a.metadata !== b.metadata || a.searchActivity !== b.searchActivity ||
+        a.memory !== b.memory || a.memoryMeta !== b.memoryMeta) return false
     // The live timeline changes while content is still empty: new stages,
     // a tool result settling its row, a thumbnail, the stream closing.
     if (Boolean(prev.isStreaming) !== Boolean(next.isStreaming)) return false
@@ -3676,10 +3754,17 @@ export const areMessagePropsEqual = (prev: any, next: any) => {
     if (a.requestBrief !== b.requestBrief) return false
     if (activitySignature(a.activityLog) !== activitySignature(b.activityLog)) return false
     if (a.agentMetadata !== b.agentMetadata && agentMetadataKey(a.agentMetadata) !== agentMetadataKey(b.agentMetadata)) return false
+    const docMetaKey = (m: any) => m ? `${m.startedAt ?? ""}|${m.budgetMs ?? ""}|${m.stopping ? 1 : 0}|${m.recovered ? 1 : 0}|${m.omitted ?? 0}|${m.code ?? ""}|${Array.isArray(m.samplesMs) ? m.samplesMs.length : 0}` : ""
+    if (docMetaKey(a.documentEditMeta) !== docMetaKey(b.documentEditMeta)) return false
     // Live reasoning and the agent harness also stream while content is empty.
-    if ((a.reasoning || "").length !== (b.reasoning || "").length) return false
+    if (a.reasoning !== b.reasoning || a.reasoningDurationMs !== b.reasoningDurationMs) return false
     if (Boolean(a.reasoningStreaming) !== Boolean(b.reasoningStreaming)) return false
-    if ((a.reasoningToolCalls || []).length !== (b.reasoningToolCalls || []).length) return false
+    if (a.reasoningToolCalls !== b.reasoningToolCalls) {
+        const left = Array.isArray(a.reasoningToolCalls) ? a.reasoningToolCalls : []
+        const right = Array.isArray(b.reasoningToolCalls) ? b.reasoningToolCalls : []
+        if (left.length !== right.length || left.some((call: any, i: number) =>
+            call?.index !== right[i]?.index || call?.name !== right[i]?.name || call?.args !== right[i]?.args)) return false
+    }
     const agentStepsKey = (steps: unknown) => Array.isArray(steps)
         ? steps.map((step: any) => `${step?.id}:${step?.status}:${step?.seq}`).join(",")
         : ""
@@ -3701,7 +3786,7 @@ export const areMessagePropsEqual = (prev: any, next: any) => {
     }
     if (fileKey(a.files) !== fileKey(b.files)) return false
 
-    // Ignore parent re-renders from user, callbacks (they’re stable from context)
+    // Ignore unrelated changes to the same user profile and stable callbacks
     return true
 }
 

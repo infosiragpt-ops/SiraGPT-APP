@@ -7,39 +7,28 @@ const ROOT = path.resolve(__dirname, "../..")
 const FETCH_SCAN_ROOTS = ["app", "components", "hooks", "lib"] as const
 
 const AUTHENTICATED_SIRA_TRANSPORTS = [
-  "lib/admin-credits-service.ts",
   "lib/admin/live-logs-service.ts",
   "lib/agent-task-service.ts",
   "lib/agentic-search-service.ts",
   "lib/ai-service.ts",
-  "lib/api-client-react/src/custom-fetch.ts",
   "lib/api.ts",
-  "lib/auth-context-new.tsx",
   "lib/auth/mfa-totp.ts",
   "lib/builder/intake-service.ts",
   "lib/client-logs.ts",
-  "lib/code-agent/subagent.ts",
-  "lib/code-runner/host-runner-service.ts",
   "lib/codex/api/core.ts",
   "lib/codex/run-stream.ts",
   "lib/credits-service.ts",
-  "lib/database-new.ts",
   "lib/deployments/deployments-api.ts",
   "lib/design-service.ts",
   "lib/github-codex-service.ts",
   "lib/github-service.ts",
   "lib/gmail-service.ts",
   "lib/gpts-service.ts",
-  "lib/hosting-service.ts",
-  "lib/images-service.ts",
   "lib/marco-teorico-service.ts",
-  "lib/notifications/push.ts",
-  "lib/opencode/opencode-service.ts",
   "lib/plan-service.ts",
   "lib/project-documents-service.ts",
   "lib/projects-service.ts",
   "lib/settings-context.tsx",
-  "lib/workspace-workflow-service.ts",
 ] as const
 
 type RawFetchAllowance = {
@@ -116,15 +105,6 @@ const RAW_FETCH_ALLOWLIST: RawFetchAllowance[] = [
     accepts: (text) => text === "fetch(href)",
   },
   {
-    file: "components/connection-status.tsx",
-    reason: "Public health HEAD probe with an optional external check URL.",
-    accepts: (text) =>
-      text.startsWith("fetch(checkUrl,")
-      && isNonMutatingFetchCall(text)
-      && isCredentialFreePublicFetch(text),
-    required: true,
-  },
-  {
     file: "components/desktop/desktop-download-card.tsx",
     reason: "Public same-origin desktop release catalog GET used before login.",
     accepts: (text) =>
@@ -143,8 +123,8 @@ const RAW_FETCH_ALLOWLIST: RawFetchAllowance[] = [
   },
   {
     file: "components/document-preview.tsx",
-    reason: "Data/blob or external preview branch after trusted Sira assets use authenticatedFetch.",
-    accepts: (text) => text === "fetch(normalized)",
+    reason: "Data/blob or external preview with cancellation after trusted Sira assets use authenticatedFetch.",
+    accepts: (text) => text === "fetch(normalized, { signal })",
   },
   {
     file: "lib/document-first-page.ts",
@@ -155,17 +135,6 @@ const RAW_FETCH_ALLOWLIST: RawFetchAllowance[] = [
     file: "components/download-buttons.tsx",
     reason: "Public or external generated-image download.",
     accepts: (text) => text === "fetch(content)",
-  },
-  {
-    file: "components/fal/fal-model-gallery.tsx",
-    reason: "Public cached FAL model manifest GET plus the optional-auth VIDEO admin catalog GET used to filter hidden video models.",
-    accepts: (text) =>
-      (
-        text === 'fetch("/api/ai/fal-models", { headers: { "Cache-Control": "no-cache" } })'
-        || text === 'fetch("/api/ai/models?type=VIDEO", { headers: { "Cache-Control": "no-cache" } })'
-      )
-      && isCredentialFreePublicFetch(text),
-    required: true,
   },
   {
     file: "components/figma-diagram-component.tsx",
@@ -224,20 +193,7 @@ const RAW_FETCH_ALLOWLIST: RawFetchAllowance[] = [
   {
     file: "lib/attachment-url.ts",
     reason: "Presigned external/blob asset download with a 403 re-presign retry; the presign refresh itself uses authenticatedFetch.",
-    accepts: (text) => text === "fetch(url, init)" || text === "fetch(next, init)",
-  },
-  {
-    file: "lib/code-agent/observability.ts",
-    reason: "Same-origin, credential-free best-effort telemetry POST to the observability store; never attaches user auth and any failure is swallowed.",
-    accepts: (text) =>
-      text.startsWith('fetch("/api/code-agent/observability"')
-      && /\bmethod\s*:\s*["']POST["']/.test(text)
-      && isCredentialFreePublicFetch(text),
-  },
-  {
-    file: "lib/api.ts",
-    reason: "Anonymous quota GET is intentionally unauthenticated.",
-    accepts: (text) => text.includes("/ai/anon-quota") && isNonMutatingFetchCall(text),
+    accepts: (text) => text === 'fetch(url.href, { signal, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store", redirect: signedObject(url) ? "error" : "follow" })',
   },
   {
     file: "lib/authenticated-fetch.ts",
@@ -248,15 +204,6 @@ const RAW_FETCH_ALLOWLIST: RawFetchAllowance[] = [
     file: "lib/auth.ts",
     reason: "Server-side active-session check against the configured SiraGPT backend authority.",
     accepts: (text) => text === "globalThis.fetch(input, init)",
-    required: true,
-  },
-  {
-    file: "lib/code-runner/host-runner-service.ts",
-    reason: "Public host-runner feature-flag health GET.",
-    accepts: (text) =>
-      text.includes("${baseUrl}/health")
-      && isNonMutatingFetchCall(text)
-      && isCredentialFreePublicFetch(text),
     required: true,
   },
   {
@@ -319,15 +266,6 @@ const RAW_FETCH_ALLOWLIST: RawFetchAllowance[] = [
     accepts: (text) => text.startsWith("fetch(url,") && isNonMutatingFetchCall(text),
   },
   {
-    file: "lib/opencode/opencode-service.ts",
-    reason: "Public OpenCode feature-flag health GET.",
-    accepts: (text) =>
-      text.includes("${baseUrl}/health")
-      && isNonMutatingFetchCall(text)
-      && isCredentialFreePublicFetch(text),
-    required: true,
-  },
-  {
     file: "lib/plans-service.ts",
     reason: "Public plan catalog GET.",
     accepts: (text) =>
@@ -364,19 +302,9 @@ const RAW_FETCH_ALLOWLIST: RawFetchAllowance[] = [
       && isCredentialFreePublicFetch(text),
   },
   {
-    file: "lib/publishing-console.ts",
-    reason: "External GitHub Actions dispatch with its own server credential.",
-    accepts: (text) => text.startsWith("fetch(url,"),
-  },
-  {
     file: "lib/use-backend-ready.ts",
     reason: "Public HEAD readiness probe.",
     accepts: (text) => text.includes("/health/ready") && isNonMutatingFetchCall(text),
-  },
-  {
-    file: "lib/utils.ts",
-    reason: "Public/external blob download helper.",
-    accepts: (text) => text === "fetch(href)" || text === "fetch(href, init)",
   },
 ]
 
@@ -392,6 +320,9 @@ function sourceFiles(root: string): string[] {
 
 function rawFetchCalls(file: string): string[] {
   const source = fs.readFileSync(file, "utf8")
+  // Parse only possible matches. TypeScript also normalizes Unicode escapes
+  // inside identifiers, so escaped spellings still go through the AST.
+  if (!source.includes("fetch") && !source.includes("\\u")) return []
   const parsed = ts.createSourceFile(
     file,
     source,
@@ -435,10 +366,12 @@ describe("authenticated Sira fetch contract", () => {
     expect(violations, "services bypassing the shared authenticated transport").toEqual([])
   })
 
-  it("rejects raw fetch calls across frontend trees outside the explicit public/external allowlist", () => {
-    const violations: string[] = []
-
-    for (const rootName of FETCH_SCAN_ROOTS) {
+  // Keep every source tree under the same rule. Independent cases identify
+  // the affected tree and keep a cold parse of the others out of its budget.
+  it.each(FETCH_SCAN_ROOTS)(
+    "rejects raw fetch calls in %s outside the explicit public/external allowlist",
+    (rootName) => {
+      const violations: string[] = []
       for (const file of sourceFiles(path.join(ROOT, rootName))) {
         const relative = path.relative(ROOT, file).replaceAll(path.sep, "/")
         for (const call of rawFetchCalls(file)) {
@@ -448,10 +381,9 @@ describe("authenticated Sira fetch contract", () => {
           if (!allowed) violations.push(`${relative}: ${call.slice(0, 140)}`)
         }
       }
-    }
-
-    expect(violations, "raw fetch calls require a narrow public/external exception").toEqual([])
-  })
+      expect(violations, "raw fetch calls require a narrow public/external exception").toEqual([])
+    },
+  )
 
   it("keeps required public transports on raw fetch", () => {
     const missing = RAW_FETCH_ALLOWLIST

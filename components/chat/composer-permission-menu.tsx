@@ -2,10 +2,12 @@
 
 import * as React from "react"
 import { Check, Eye, Folder, Lock, Shield, ShieldAlert, type LucideIcon } from "lucide-react"
+import { useAuth } from "@/lib/auth-context-integrated"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import {
   type ComposerPermissionId,
   readComposerPermission,
+  subscribeComposerSession,
   writeComposerPermission,
 } from "@/lib/chat/composer-session"
 import { cn } from "@/lib/utils"
@@ -25,42 +27,41 @@ const LEVELS: Array<{
   {
     id: "read",
     label: "Solo lectura",
-    description: "Lectura dentro de la raíz de la sesión; se bloquean las escrituras y los comandos.",
+    description: "Responde en el chat sin ejecutar herramientas ni editar archivos.",
     icon: Eye,
   },
   {
     id: "protected",
     label: "Protegido",
-    description: "Sin tools de escritura hasta que exista un revisor de aprobación.",
+    description: "Pide tu aprobación para escribir. Bloquea las ediciones directas sin revisión.",
     icon: Lock,
   },
   {
     id: "workspace",
     label: "Workspace",
-    description: "La computadora sigue acotada a /workspace de esta conversación.",
+    description: "Limita el trabajo del agente a los recursos de este espacio.",
     icon: Folder,
   },
   {
     id: "full",
     label: "Acceso completo",
-    description: "Sin revisor; los archivos y comandos no tienen restricciones extra.",
+    description: "Autoriza más acciones en esta pestaña. Se mantienen los controles del servidor.",
     icon: ShieldAlert,
   },
 ]
 
 export function ComposerPermissionMenu() {
   const [open, setOpen] = React.useState(false)
-  const [level, setLevel] = React.useState<ComposerPermissionId>("default")
-
-  React.useEffect(() => {
-    setLevel(readComposerPermission())
-  }, [])
+  const { user } = useAuth()
+  const owner = user?.id
+  const level = React.useSyncExternalStore(subscribeComposerSession,
+    () => readComposerPermission(owner), () => "default" as const)
+  React.useEffect(() => { setOpen(false) }, [owner])
 
   const select = React.useCallback((id: ComposerPermissionId) => {
-    setLevel(id)
-    writeComposerPermission(id)
+    writeComposerPermission(id, owner)
     setOpen(false)
-  }, [])
+  }, [owner])
 
   // Atajos 1-5: el número visible a la derecha de cada fila la selecciona.
   React.useEffect(() => {

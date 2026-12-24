@@ -109,3 +109,108 @@ test('AgentRunner routes the full chat turn through the queue', () => {
   assert.match(source, /async function runAgentRunnerForChat\(/);
   assert.match(source, /const persisted = await persistOutputs\(/);
 });
+
+const { getEventListeners } = require('node:events');
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const scope = { userId: 'qa-user', chatId: 'qa-chat' };
+const observe = promise => promise.then(value => value, error => error);
+
+test('cancelled followers settle and release admission before a blocked writer finishes', async () => {
+  const queue = createDocumentTurnQueue();
+  const gate = Promise.withResolvers();
+  const active = new AbortController();
+  const calls = [];
+  const first = queue.run({ ...scope, signal: active.signal }, async () => {
+    calls.push('first');
+    await gate.promise;
+    calls.push('finished');
+  });
+  await flush();
+  active.abort();
+  const second = queue.run(scope, () => calls.push('second'));
+  const cancelled = [];
+  try {
+    for (let i = 0; i < 50; i++) {
+      const stop = new AbortController();
+      observe(queue.run({ ...scope, signal: stop.signal }, () => calls.push('cancelled')))
+        .then(outcome => cancelled.push(outcome.name));
+      stop.abort();
+      assert.equal(getEventListeners(stop.signal, 'abort').length, 0);
+    }
+    await flush();
+    assert.deepEqual(cancelled, Array(50).fill('AbortError'));
+    assert.deepEqual(calls, ['first'], 'an active writer still owns its slot until it actually settles');
+  } finally {
+    gate.resolve();
+    await Promise.all([first, second]);
+  }
+  assert.deepEqual(calls, ['first', 'finished', 'second']);
+});
+
+test('a timed out follower does not wait for the active producer and leaves no abort handler', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 2_000_000 });
+  const queue = createDocumentTurnQueue(), gate = Promise.withResolvers();
+  const calls = [];
+  const first = queue.run(scope, () => gate.promise);
+  const stop = new AbortController();
+  let error;
+  const timeout = observe(queue.run({ ...scope, signal: stop.signal,
+    startedAtMs: Date.now() - 100, turnDeadlineMs: 250,
+  }, () => calls.push('late'))).then(out => { error = out; });
+  const next = queue.run(scope, () => calls.push('next'));
+  try {
+    await flush();
+    t.mock.timers.tick(149);
+    await flush();
+    assert.equal(error, undefined);
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(error?.code, 'turn_deadline');
+    assert.equal(getEventListeners(stop.signal, 'abort').length, 0);
+    assert.deepEqual(calls, []);
+  } finally {
+    gate.resolve();
+    await Promise.all([first, timeout, next]);
+  }
+  assert.deepEqual(calls, ['next']);
+});
+
+test('a cancelled head, thrown callback and colliding labels preserve FIFO and tenant isolation', async () => {
+  const queue = createDocumentTurnQueue(), gate = Promise.withResolvers();
+  const calls = [];
+  const stop = new AbortController();
+  const tuple = { userId: 'a:b', chatId: 'c' };
+  const head = observe(queue.run({ ...tuple, signal: stop.signal }, () => calls.push('head')));
+  const first = queue.run(tuple, () => { calls.push('active'); return gate.promise; });
+  const failure = observe(queue.run(tuple, () => { throw new Error('synthetic'); }));
+  const tail = queue.run(tuple, () => calls.push('tail'));
+  stop.abort();
+  await flush();
+  assert.equal((await head).name, 'AbortError');
+  await Promise.all([{ userId: 'a', chatId: 'b:c' }, { userId: 'z', chatId: 'c' }]
+    .map(ids => queue.run(ids, () => calls.push(ids.userId))));
+  assert.deepEqual(calls, ['active', 'a', 'z']);
+  gate.resolve();
+  await Promise.all([first, tail]);
+  assert.equal((await failure).message, 'synthetic');
+  assert.deepEqual(calls, ['active', 'a', 'z', 'tail']);
+});
+
+test('the public turn entry reports an expired deadline before lookup, with one non-retryable trace', async () => {
+  const { executeAgentRunnerTurn } = require('../src/services/agent-runner');
+  let reads = 0;
+  const events = [];
+  const params = Object.freeze({ ...scope, instruction: 'Edita el archivo de ejemplo',
+    onEvent: event => events.push(event), startedAtMs: Date.now() - 1_000, turnDeadlineMs: 20,
+    prisma: new Proxy({}, { get() { reads++; return undefined; } }),
+    client: { chat: { completions: { create: () => assert.fail('model invoked') } } },
+  });
+  const result = await executeAgentRunnerTurn(params);
+  assert.equal(result.ok, false);
+  assert.equal(result.skipped, false);
+  assert.equal(result.stoppedReason, 'turn_deadline');
+  assert.deepEqual(result.artifacts, []);
+  assert.equal(reads, 0);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].retryable, false);
+});

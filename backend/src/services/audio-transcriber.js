@@ -155,6 +155,7 @@ const execFileAsync = promisify(execFile);
 const localWhisper = require('./local-whisper-engine');
 const quality = require('./audio-quality');
 const keyHealth = require('../utils/provider-key-health');
+const transcriptionGovernor = require('./transcription-governor');
 const voiceStudioClient = (options = {}) => options.voiceStudio || require('./ai/voicestudio-client');
 
 const DEFAULT_AUDIO_MAX_FILE_BYTES = 25 * 1024 * 1024;
@@ -264,8 +265,30 @@ const SUCCESS_METHODS = new Set(['whisper', 'local-whisper']);
 // xAI Grok STT (`/v1/stt`, see xai-audio.js), then Meta's transcription model
 // (OpenAI-compatible `audio/transcriptions`), then the local whisper.cpp
 // engine which has no size limit. An invalid key on one rung never blocks
-// the next: every rung is tried in order.
-const DEFAULT_PROVIDER_ORDER = ['openai', 'groq', 'xai', 'meta', 'local'];
+// the next: every rung is tried in order. The order is by published Spanish
+// accuracy: ElevenLabs Scribe v2 and AssemblyAI Universal (≈ 3.2–3.9 % WER,
+// diarization included) lead; whisper-1 / Groq turbo follow; Deepgram Nova-3
+// (the fastest, weaker in Spanish) before xAI. Only rungs WITH a key run, so
+// an installation with one key behaves exactly as before. Mistral Voxtral is
+// opt-in (list `mistral` in TRANSCRIBE_PROVIDERS).
+const DEFAULT_PROVIDER_ORDER = ['elevenlabs', 'assemblyai', 'openai', 'groq', 'deepgram', 'xai', 'meta', 'local'];
+const DEFAULT_MISTRAL_TRANSCRIBE_MODEL = 'voxtral-mini-latest';
+// How a piece picks its rung when several providers are configured: `spread`
+// skips a provider with no free capacity NOW for the next healthy one;
+// `ladder` always waits for the first.
+const DEFAULT_SCHEDULING = 'spread';
+// Admission: jobs with a usable cloud rung may use this pool on top of the
+// shared CPU slots (their work is off-host); whisper.cpp processes of every
+// shared/cloud job together are bounded by TRANSCRIBE_LOCAL_PARALLEL_TOTAL.
+const DEFAULT_CLOUD_POOL_CONCURRENCY = 6;
+const DEFAULT_LOCAL_PARALLEL_TOTAL = 2;
+// AssemblyAI's automatic language detection needs a minimum of speech.
+const ASSEMBLYAI_DETECT_MIN_SECONDS = 50;
+// Bounded waits for a provider slot before a piece moves to the next rung:
+// a person waiting in a chat turn (interactive) or a voice note (short lane)
+// gets a short bound; batch pieces use the ladder's rate-limit wait.
+const INTERACTIVE_SLOT_WAIT_MS = 10_000;
+const SHORT_LANE_SLOT_WAIT_MS = 60_000;
 const DEFAULT_XAI_STT_MODEL = 'grok-stt';
 const DEFAULT_GROQ_TRANSCRIBE_MODEL = 'whisper-large-v3-turbo';
 const DEFAULT_GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
@@ -274,7 +297,7 @@ const DEFAULT_META_BASE_URL = 'https://api.meta.ai/v1';
 // A rejected key / empty balance is remembered this long (provider-key-health).
 const DEFAULT_PROVIDER_COOLDOWN_MS = 30 * 60 * 1000;
 const COOLDOWN_NAMESPACE = 'transcribe:';
-const COOLDOWN_PROVIDERS = ['openai', 'groq', 'xai', 'meta', 'elevenlabs'];
+const COOLDOWN_PROVIDERS = ['openai', 'groq', 'xai', 'meta', 'elevenlabs', 'assemblyai', 'deepgram', 'mistral'];
 // Cloud providers cap request bodies (25 MB on Whisper). Longer recordings
 // are cut into ≤ 10-minute FLAC 16 kHz mono segments (≈ 10 MB each).
 const DEFAULT_SEGMENT_SECONDS = 600;
@@ -383,7 +406,7 @@ const VARIANT_FILTERS = Object.freeze({
   loudnorm: Object.freeze({ filter: 'highpass=f=70,loudnorm=I=-20:TP=-2:LRA=11', needs: Object.freeze(['highpass', 'loudnorm']) }),
 });
 const ESCALATION_PROVIDER_NAMES = new Set(['voicestudio', 'elevenlabs']);
-const DEFAULT_ELEVENLABS_STT_MODEL = 'scribe_v1';
+const DEFAULT_ELEVENLABS_STT_MODEL = 'scribe_v2';
 // Language detection runs on the first segments, one at a time, until the
 // detections decide a language (decideLanguage); the rest of the job uses it.
 const LANGUAGE_DETECT_MAX_SEGMENTS = 3;
@@ -393,6 +416,7 @@ const MAX_PROMPT_CHARS = 1000;
 const MAX_KEYTERMS = 50;
 const MAX_KEYTERM_CHARS = 80;
 const MANIFEST_VERSION = 1;
+const AUDIO_CLOCK = 'pts-v1';
 const KEYISH_RE = /\bsk-[A-Za-z0-9._-]{3,}\b|\bBearer\s+\S+|OPENAI_API_KEY/i;
 const RATE_LIMIT_TEXT_RE = /rate.?limit|too many requests|try again in|per (?:second|minute|hour|day)|requests per|tokens per|\((?:RPM|RPD|TPM|TPD|ASH|ASD)\)/i;
 
@@ -727,6 +751,17 @@ function hintTermsOf(options = {}) {
   return normalizeKeyterms(list.flatMap((item) => String(item ?? '').split(/[,;\n]/)));
 }
 
+function hintSpeakersOf(options = {}) {
+  const raw = options.hints && typeof options.hints === 'object' ? options.hints.speakers : options.speakers;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.min(32, Math.round(n)) : null;
+}
+
+function hintVerbatimOf(options = {}) {
+  const raw = options.hints && typeof options.hints === 'object' ? options.hints.verbatim : options.verbatim;
+  return typeof raw === 'boolean' ? raw : null;
+}
+
 /**
  * The vocabulary the prompt carries: file-name key terms and the user's hint
  * terms (C4 `hints.terms`), device identifiers dropped, deduplicated case-
@@ -783,6 +818,9 @@ function transcriptionModelCaps(model) {
 }
 
 const PLAIN_JSON_CAPS = Object.freeze({ responseFormat: 'json', timestamps: false, prompt: true, maxSegmentSeconds: DEFAULT_SEGMENT_SECONDS });
+// Rungs with their own adapter (AssemblyAI, Deepgram): timed segments with
+// speakers, key terms instead of a free-text prompt.
+const ADAPTER_CAPS = Object.freeze({ responseFormat: 'json', timestamps: true, prompt: false, maxSegmentSeconds: DEFAULT_SEGMENT_SECONDS });
 
 function hasOpenAiKey(options = {}) {
   if (options.openai) return true;
@@ -810,10 +848,16 @@ function isAbortError(err, signal) {
     || /abort(ed)? by user|aborted|The operation was aborted/i.test(message);
 }
 
+// ElevenLabs answers an exhausted quota with HTTP 401 and `quota_exceeded`
+// in the body: no credits, not a rejected key (the dictation route already
+// reads it that way).
+const ELEVENLABS_QUOTA_RE = /quota_exceeded|exceeds your quota/i;
+
 function isInvalidKeyError(err) {
   const status = statusOf(err);
   const code = String(err?.code || err?.error?.code || '');
   const message = messageOf(err);
+  if (status === 401 && ELEVENLABS_QUOTA_RE.test(`${message} ${detailOf(err)}`)) return false;
   return status === 401
     || status === 403
     || code === 'invalid_api_key'
@@ -827,11 +871,20 @@ function isInvalidKeyError(err) {
  * Upgrade … /settings/billing»): that used to park Groq for 30 min for every
  * user mid-file.
  */
+function detailOf(err) {
+  try {
+    const body = err?.body ?? err?.response?.data ?? err?.error;
+    if (!body) return '';
+    return typeof body === 'string' ? body.slice(0, 500) : JSON.stringify(body).slice(0, 500);
+  } catch { return ''; }
+}
+
 function isBillingError(err) {
   const status = statusOf(err);
   const code = String(err?.code || err?.error?.code || '').toLowerCase();
   const message = messageOf(err);
   if (status === 402 || code === 'insufficient_quota' || code === 'billing_hard_limit_reached') return true;
+  if (status === 401 && ELEVENLABS_QUOTA_RE.test(`${message} ${detailOf(err)}`)) return true;
   if (status !== 429) return false;
   if (RATE_LIMIT_TEXT_RE.test(message)) return false;
   return /credit|billing|quota|insufficient|balance|payment|no funds|plan/i.test(message);
@@ -900,20 +953,47 @@ function providerCooldownMs(options = {}) {
   return Number.isFinite(raw) && raw >= 1000 ? raw : DEFAULT_PROVIDER_COOLDOWN_MS;
 }
 
-/** Remember a dead key / empty balance so the next audio job skips the rung. */
+/** Remember a dead key / empty balance so the next audio job and LLM ladders skip the rung. */
 function rememberProviderRejection(provider, err, options = {}) {
   if (!provider || !provider.key) return;
+  const ttlMs = providerCooldownMs(options);
+  const env = envOf(options);
   keyHealth.markRejected(`${COOLDOWN_NAMESPACE}${provider.name}`, provider.key, err, {
-    SIRAGPT_KEY_REJECT_MEMO_MS: String(providerCooldownMs(options)),
+    ...env,
+    SIRAGPT_KEY_REJECT_MEMO_MS: String(ttlMs),
   });
+  try {
+    if (isBillingError(err)) {
+      // eslint-disable-next-line global-require
+      const billing = require('./ai/billing-failover');
+      billing.markOutOfCredit(provider.name, err, { ...env, [provider.envName || 'OPENAI_API_KEY']: provider.key }, { ttlMs });
+      keyHealth.markRejected(provider.name, provider.key, err, env, { reason: 'billing', ttlMs });
+    } else if (isInvalidKeyError(err)) {
+      keyHealth.markRejected(provider.name, provider.key, err, env, { reason: 'auth', ttlMs });
+    }
+  } catch (_) { /* advisory */ }
 }
 
 function providerInCooldown(provider) {
-  return Boolean(provider && provider.key && keyHealth.isRejected(`${COOLDOWN_NAMESPACE}${provider.name}`, provider.key));
+  if (!provider || !provider.key) return false;
+  if (keyHealth.isRejected(`${COOLDOWN_NAMESPACE}${provider.name}`, provider.key)) return true;
+  if (provider.key !== 'injected') {
+    try {
+      if (keyHealth.isRejected(provider.name, provider.key)) return true;
+    } catch (_) { /* advisory */ }
+  }
+  return false;
 }
 
 function clearTranscriptionCooldowns() {
-  for (const name of COOLDOWN_PROVIDERS) keyHealth.clear(`${COOLDOWN_NAMESPACE}${name}`);
+  for (const name of COOLDOWN_PROVIDERS) {
+    keyHealth.clear(`${COOLDOWN_NAMESPACE}${name}`);
+    keyHealth.clear(name);
+    try {
+      // eslint-disable-next-line global-require
+      require('./ai/billing-failover').clear(name);
+    } catch (_) { /* optional */ }
+  }
 }
 
 /** Short ladder token for the summary log line: «openai(429 billing)». */
@@ -932,7 +1012,10 @@ function sanitizeProviderError(err) {
   const raw = String(err?.message || err || '');
   const redacted = redactString(raw);
   if (KEYISH_RE.test(raw) || KEYISH_RE.test(redacted) || isInvalidKeyError(err)) {
-    return 'error de proveedor';
+    // The text may echo the key: never logged. The status is safe and tells
+    // a dead key (401) from a key without access to this model (403).
+    const status = statusOf(err);
+    return status ? `error de proveedor, HTTP ${status}` : 'error de proveedor';
   }
   return redacted.slice(0, 180);
 }
@@ -1042,6 +1125,23 @@ function groqApiKey(options = {}) {
   return String(envOf(options).GROQ_API_KEY || '').trim();
 }
 
+function mistralApiKey(options = {}) {
+  return String(envOf(options).MISTRAL_API_KEY || '').trim();
+}
+
+function assemblyAiKey(options = {}) {
+  return String(envOf(options).ASSEMBLYAI_API_KEY || '').trim();
+}
+
+function deepgramKey(options = {}) {
+  return String(envOf(options).DEEPGRAM_API_KEY || '').trim();
+}
+
+/** TRANSCRIBE_<PROVIDER>_KEYTERMS=1: send the job's key terms (names, jargon) to a rung whose vocabulary biasing is paid or language-gated. */
+function keytermsEnabled(options, provider) {
+  return String(envOf(options)[`TRANSCRIBE_${String(provider).toUpperCase()}_KEYTERMS`] || '') === '1';
+}
+
 /**
  * Meta's API has no speech-to-text endpoint (prod: 404 on every audio), so
  * the rung is opt-in: SIRAGPT_META_TRANSCRIPTION=1, or an operator listing
@@ -1141,6 +1241,77 @@ function cloudProviders(options = {}) {
           return new OpenAI({ apiKey: metaApiKey(options), baseURL: env.META_BASE_URL || DEFAULT_META_BASE_URL });
         })(),
       });
+    } else if (name === 'elevenlabs' && String(env.TRANSCRIBE_ELEVENLABS_DISABLED || '') !== '1') {
+      // Scribe as a FIRST-PASS rung (speakers included): listed in the order,
+      // it reads every piece; escalationRungs() then never repeats it.
+      const rung = elevenLabsRung(options, { escalation: false });
+      if (rung) out.push(rung);
+    } else if (name === 'assemblyai' && (assemblyAiKey(options) || options.assemblyaiTranscribe) && String(env.TRANSCRIBE_ASSEMBLYAI_DISABLED || '') !== '1') {
+      const assembly = require('./stt-providers/assemblyai');
+      out.push({
+        name: 'assemblyai',
+        kind: 'cloud',
+        method: 'whisper',
+        model: assembly.assemblyAiSpeechModel(env) || 'universal',
+        caps: ADAPTER_CAPS,
+        verbose: false,
+        key: assemblyAiKey(options) || 'injected',
+        envName: 'ASSEMBLYAI_API_KEY',
+        // An async job (upload → queue → poll): more time per piece than a
+        // synchronous request, whatever the piece's length.
+        requestTimeoutMs: (seconds) => Math.max(300_000, Math.ceil(90_000 + 1000 * seconds)),
+        transcribeFile: options.assemblyaiTranscribe || ((filePath, mimeType, _fileName, language, _prompt, extra = {}) => {
+          const speakersExpected = hintSpeakersOf(options);
+          const verbatim = hintVerbatimOf(options);
+          return assembly.transcribeAssemblyAiFile({
+            filePath, mimeType,
+            // Automatic language detection wants a minimum of audio; a clip
+            // shorter than that goes with the configured hint (es by default).
+            language: language || (Number(extra.durationSeconds) > 0 && Number(extra.durationSeconds) < ASSEMBLYAI_DETECT_MIN_SECONDS ? languageHint(options) || null : null),
+            signal: extra.signal || options.signal, timeoutMs: extra.timeoutMs,
+            keyterms: keytermsEnabled(options, 'assemblyai') ? promptTerms(options) : [], env,
+            ...(speakersExpected ? { speakersExpected } : {}),
+            ...(verbatim === true ? { disfluencies: true } : {}),
+            ...(typeof options.sttFetch === 'function' ? { fetchImpl: options.sttFetch } : {}),
+          });
+        }),
+      });
+    } else if (name === 'deepgram' && (deepgramKey(options) || options.deepgramTranscribe) && String(env.TRANSCRIBE_DEEPGRAM_DISABLED || '') !== '1') {
+      const deepgram = require('./stt-providers/deepgram');
+      out.push({
+        name: 'deepgram',
+        kind: 'cloud',
+        method: 'whisper',
+        model: deepgram.deepgramModel(env),
+        caps: ADAPTER_CAPS,
+        verbose: false,
+        key: deepgramKey(options) || 'injected',
+        envName: 'DEEPGRAM_API_KEY',
+        transcribeFile: options.deepgramTranscribe || ((filePath, mimeType, _fileName, language, _prompt, extra = {}) => deepgram.transcribeDeepgramFile({
+          filePath, mimeType, language, signal: extra.signal || options.signal, timeoutMs: extra.timeoutMs,
+          keyterms: keytermsEnabled(options, 'deepgram') ? promptTerms(options) : [], env,
+          ...(typeof options.sttFetch === 'function' ? { fetchImpl: options.sttFetch } : {}),
+        })),
+      });
+    } else if (name === 'mistral' && (mistralApiKey(options) || options.mistralTranscribe) && String(env.TRANSCRIBE_MISTRAL_DISABLED || '') !== '1') {
+      // Voxtral through its own multipart adapter (Mistral's documented
+      // field shape), never the OpenAI SDK's array encoding.
+      const mistral = require('./stt-providers/mistral');
+      out.push({
+        name: 'mistral',
+        kind: 'cloud',
+        method: 'whisper',
+        model: mistral.mistralTranscribeModel(env),
+        caps: ADAPTER_CAPS,
+        verbose: false,
+        key: mistralApiKey(options) || 'injected',
+        envName: 'MISTRAL_API_KEY',
+        transcribeFile: options.mistralTranscribe || ((filePath, mimeType, fileName, language, _prompt, extra = {}) => mistral.transcribeMistralFile({
+          filePath, mimeType, fileName, language, signal: extra.signal || options.signal, timeoutMs: extra.timeoutMs,
+          diarize: String(env.TRANSCRIBE_MISTRAL_DIARIZE || '') === '1', env,
+          ...(typeof options.sttFetch === 'function' ? { fetchImpl: options.sttFetch } : {}),
+        })),
+      });
     }
   }
   return out;
@@ -1197,13 +1368,20 @@ async function transcribeWithElevenLabs({ filePath, mimeType, language, signal, 
   })();
   const buffer = await fsPromises.readFile(filePath);
   const file = new Blob([buffer], { type: mimeType || CLIP_MASTER_MIME });
+  // Speakers come with Scribe at no extra cost (TRANSCRIBE_ELEVENLABS_DIARIZE=0
+  // turns them off); key terms are a paid surcharge, so they are opt-in.
+  const keyterms = keytermsEnabled(options, 'elevenlabs') ? sanitizeElevenLabsKeyterms(promptTerms(options)) : [];
+  const diarize = String(envOf(options).TRANSCRIBE_ELEVENLABS_DIARIZE || '') !== '0';
+  const numSpeakers = diarize ? hintSpeakersOf(options) : null;
   const request = {
     file,
     modelId: model,
     tagAudioEvents: true,
     timestampsGranularity: 'word',
-    diarize: false,
+    diarize,
+    ...(numSpeakers ? { numSpeakers } : {}),
     ...(language ? { languageCode: language } : {}),
+    ...(keyterms.length ? { keyterms } : {}),
   };
   const body = await client.speechToText.convert(request, {
     ...(signal ? { abortSignal: signal } : {}),
@@ -1222,8 +1400,31 @@ async function transcribeWithElevenLabs({ filePath, mimeType, language, signal, 
   };
 }
 
-/** Opt-in ElevenLabs Scribe rung (paid): never in the first-pass ladder. */
-function elevenLabsRung(options = {}) {
+/**
+ * Key terms as the Scribe API accepts them: shorter than 50 characters, at
+ * most 5 words, none of < > { } [ ] \, at most 100 of them (the SDK's
+ * contract); anything else makes the whole request fail.
+ */
+function sanitizeElevenLabsKeyterms(terms) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(terms) ? terms : []) {
+    const term = String(raw || '').replace(/[<>{}[\]\\]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!term || term.length >= 50 || term.split(' ').length > 5) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(term);
+    if (out.length >= 100) break;
+  }
+  return out;
+}
+
+/**
+ * ElevenLabs Scribe rung (paid). In the provider order it is a first-pass
+ * rung; otherwise it is the opt-in escalation rung (flagged pieces only).
+ */
+function elevenLabsRung(options = {}, { escalation = true } = {}) {
   const env = envOf(options);
   if (String(env.TRANSCRIBE_ELEVENLABS_DISABLED || '') === '1') return null;
   const key = elevenLabsApiKey(options);
@@ -1234,10 +1435,11 @@ function elevenLabsRung(options = {}) {
     kind: 'cloud',
     method: 'whisper',
     model,
-    caps: PLAIN_JSON_CAPS,
+    caps: ADAPTER_CAPS,
     verbose: false,
     key: key || 'injected',
-    escalation: true,
+    envName: 'ELEVENLABS_API_KEY',
+    ...(escalation ? { escalation: true } : {}),
     transcribeFile: (filePath, mimeType, _fileName, language, _prompt, extra = {}) => transcribeWithElevenLabs({
       filePath, mimeType, language, signal: extra.signal || options.signal, timeoutMs: extra.timeoutMs, model, options,
     }),
@@ -1309,12 +1511,86 @@ function effectiveSegmentSeconds(options = {}, providers = []) {
 
 function cloudParallel(options = {}) {
   const explicit = Number.parseInt(options.parallel, 10);
-  if (Number.isFinite(explicit) && explicit >= 1) return Math.min(8, explicit);
-  return envNumber(options, 'TRANSCRIBE_CLOUD_PARALLEL', DEFAULT_CLOUD_PARALLEL, { min: 1, max: 8 });
+  if (Number.isFinite(explicit) && explicit >= 1) return Math.min(16, explicit);
+  return envNumber(options, 'TRANSCRIBE_CLOUD_PARALLEL', DEFAULT_CLOUD_PARALLEL, { min: 1, max: 16 });
 }
 
 function localParallel(options = {}) {
   return envNumber(options, 'TRANSCRIBE_LOCAL_PARALLEL', DEFAULT_LOCAL_PARALLEL, { min: 1, max: 4 });
+}
+
+/** TRANSCRIBE_SCHEDULING: `spread` (default) or `ladder`. */
+function schedulingMode(options = {}) {
+  const raw = String(options.scheduling || envOf(options).TRANSCRIBE_SCHEDULING || '').trim().toLowerCase();
+  return raw === 'ladder' ? 'ladder' : DEFAULT_SCHEDULING;
+}
+
+// One governor per process (process.env). A job with an injected env (tests,
+// embedders) gets a governor of its own on its clock, keyed by that env
+// object, so jobs that share an env share the ledger.
+const governorByEnv = new WeakMap();
+function governorFor(options = {}) {
+  if (options.governor) return options.governor;
+  const env = options.env;
+  if (!env || typeof env !== 'object' || env === process.env) return transcriptionGovernor.getTranscriptionGovernor();
+  let governor = governorByEnv.get(env);
+  if (!governor) {
+    governor = transcriptionGovernor.createTranscriptionGovernor({
+      env,
+      ...(typeof options.now === 'function' ? { now: options.now } : {}),
+      ...(typeof options.sleep === 'function' ? { sleep: options.sleep } : {}),
+    });
+    governorByEnv.set(env, governor);
+  }
+  return governor;
+}
+
+// whisper.cpp processes of every shared/cloud-pool job together: a batch of
+// recordings whose cloud rungs all died must not start one per job.
+let sharedLocalSemaphore = null;
+const sharedLocalByEnv = new WeakMap();
+function sharedLocalPermits(options = {}) {
+  const limit = Math.max(localParallel(options), envNumber(options, 'TRANSCRIBE_LOCAL_PARALLEL_TOTAL', DEFAULT_LOCAL_PARALLEL_TOTAL, { min: 1, max: 16 }));
+  const env = options.env;
+  if (env && typeof env === 'object' && env !== process.env) {
+    let semaphore = sharedLocalByEnv.get(env);
+    if (!semaphore) { semaphore = createSemaphore(limit); sharedLocalByEnv.set(env, semaphore); }
+    return semaphore;
+  }
+  if (!sharedLocalSemaphore) sharedLocalSemaphore = createSemaphore(limit);
+  return sharedLocalSemaphore;
+}
+
+/** Whether at least one configured cloud rung is usable (a key not in cooldown). */
+function cloudCapable(options = {}) {
+  try {
+    return cloudProviders(options).some((rung) => !providerInCooldown(rung));
+  } catch { return false; }
+}
+
+/** Whether a configured cloud rung could take a piece NOW (usable and with free capacity). */
+function cloudCapacityAvailable(options = {}) {
+  try {
+    const governor = governorFor(options);
+    return cloudProviders(options).some((rung) => !providerInCooldown(rung) && governor.capacity(rung.name).free > 0);
+  } catch { return false; }
+}
+
+/**
+ * Whether at least one configured cloud rung is USABLE: a key not in
+ * cooldown and not paused by a rate limit. A pool merely full with our own
+ * traffic is still usable (the queue's autoscaler asks this, not «free now»).
+ */
+function cloudUsable(options = {}) {
+  try {
+    const governor = governorFor(options);
+    return cloudProviders(options).some((rung) => !providerInCooldown(rung) && !governor.capacity(rung.name).paused);
+  } catch { return false; }
+}
+
+/** The governor's public numbers per provider (the capabilities report). */
+function governorSnapshot(options = {}) {
+  try { return governorFor(options).snapshot(); } catch { return {}; }
 }
 
 function minCoverage(options = {}) {
@@ -1335,13 +1611,28 @@ function ladderLimits(options = {}) {
 /** Request timeout for one cloud segment (a 10-min FLAC upload + inference). */
 function cloudSegmentTimeoutMs(rung, seconds, options = {}) {
   const env = envOf(options);
+  const explicit = Number(env.TRANSCRIBE_CLOUD_TIMEOUT_MS);
+  if (Number.isFinite(explicit) && explicit >= 1000) return explicit;
+  if (typeof rung.requestTimeoutMs === 'function') return rung.requestTimeoutMs(seconds, env);
   if (typeof rung.transcribeFile === 'function') {
     const floor = Number(env.XAI_AUDIO_TIMEOUT_MS || env.GROK_VOICE_TIMEOUT_MS) || 45_000;
     return Math.max(floor, Math.ceil(60_000 + 200 * seconds));
   }
-  const explicit = Number(env.TRANSCRIBE_CLOUD_TIMEOUT_MS);
-  if (Number.isFinite(explicit) && explicit >= 1000) return explicit;
   return Math.max(120_000, Math.ceil(400 * seconds));
+}
+
+/** Governor priority of a request: interactive callers first, then the short lane, then batch pieces. */
+function slotPriority(lane) {
+  return lane === 'interactive' ? 2 : lane === 'short' ? 1 : 0;
+}
+
+/** How long a piece may wait for a provider slot before it moves to the next rung. */
+function slotWaitMs(options = {}) {
+  const limits = ladderLimits(options);
+  const lane = normalizeLane(options.lane);
+  if (lane === 'interactive') return Math.min(limits.rateLimitMaxWaitMs, INTERACTIVE_SLOT_WAIT_MS);
+  if (lane === 'short') return Math.min(limits.rateLimitMaxWaitMs, SHORT_LANE_SLOT_WAIT_MS);
+  return limits.rateLimitMaxWaitMs;
 }
 
 // ── ffmpeg / ffprobe ────────────────────────────────────────────────────────
@@ -1989,6 +2280,9 @@ async function cutAndMeasure(filePath, dir, ctx = {}, options = {}) {
     '-i', filePath,
     ...mapArgs(mode.map),
     '-vn', '-sn', '-dn',
+    // Preserve pauses/discontinuities in the recording's timestamps. Without
+    // this, FLAC packs the samples together and silently shifts later speech.
+    '-af', 'aresample=async=1:first_pts=0',
     '-ac', '1', '-ar', SEGMENT_SAMPLE_RATE, '-c:a', 'flac',
     '-f', 'segment',
     ...(cutTimes && cutTimes.length ? ['-segment_times', cutTimes.join(',')] : ['-segment_time', String(S)]),
@@ -2056,17 +2350,20 @@ function planStreamOf(audioStream) {
 /**
  * Identity of a cut: offsets + segment length (+ the audio track of a
  * multi-stream file). Parts are reused only within one plan. The formula for
- * a plan without a track is unchanged: `{ v, s, o }`.
+ * a legacy plan without a track is unchanged: `{ v, s, o }`. New cuts also
+ * name the preserved timestamp clock, since identical boundaries can contain
+ * different audio when pauses were previously removed.
  */
-function planOf(segments, segmentSeconds, audioStream = null) {
+function planOf(segments, segmentSeconds, audioStream = null, clock = null) {
   const offsets = segments.map((s) => Math.round((Number(s.offsetSeconds) || 0) * 1000));
   const fixed = segments.every((s, i) => Math.abs((Number(s.offsetSeconds) || 0) - i * segmentSeconds) <= 0.5);
   const track = planStreamOf(audioStream);
   const identity = track == null
     ? { v: MANIFEST_VERSION, s: segmentSeconds, o: offsets }
     : { v: MANIFEST_VERSION, s: segmentSeconds, o: offsets, a: track };
+  if (clock === AUDIO_CLOCK) identity.clock = clock;
   const hash = crypto.createHash('sha1').update(JSON.stringify(identity)).digest('hex').slice(0, 16);
-  return { kind: fixed ? 'fixed' : 'snapped', hash };
+  return { kind: fixed ? 'fixed' : 'snapped', hash, ...(clock === AUDIO_CLOCK ? { clock } : {}) };
 }
 
 /**
@@ -2140,7 +2437,8 @@ async function loadManifest(manifestPath, { segmentSeconds, sourceSize, audioStr
     const durationSeconds = Number(manifest.durations?.[i]);
     segments.push({ path: full, index: i, offsetSeconds: Number(offsets[i]) || 0, durationSeconds: Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : null });
   }
-  const plan = planOf(segments, segmentSeconds, recorded);
+  if (manifest.clock != null && manifest.clock !== AUDIO_CLOCK) return null;
+  const plan = planOf(segments, segmentSeconds, recorded, manifest.clock);
   if (manifest.plan?.hash && manifest.plan.hash !== plan.hash) return null;
   return { manifest, segments, plan };
 }
@@ -2149,6 +2447,48 @@ async function writeManifest(manifestPath, manifest) {
   const tmp = `${manifestPath}.${process.pid}.tmp`;
   await fsPromises.writeFile(tmp, JSON.stringify(manifest));
   await fsPromises.rename(tmp, manifestPath);
+}
+
+/**
+ * A decoder may exit successfully after reading only part of a damaged
+ * recording. Successful STT for every emitted piece does not prove that the
+ * whole audio was read. Compare measured pieces with the selected track's
+ * duration before spending any STT calls. Unknown lengths are not evidence
+ * of truncation; in particular, a video's length need not be its audio's.
+ */
+function assertDecodedAudioComplete(segments, expectedSeconds) {
+  const expected = Number(expectedSeconds);
+  if (!(expected > 0) || !Number.isFinite(expected) || !segments.length) return;
+  if (!segments.every(segment => Number.isFinite(segment.durationSeconds) && segment.durationSeconds > 0)) return;
+  const decoded = round3(segments.reduce((sum, segment) => sum + segment.durationSeconds, 0));
+  // Packet boundaries, codec padding and accumulated millisecond rounding.
+  // At ten hours the tolerance is 3.6 s, never an entire missing piece.
+  const tolerance = Math.max(2, expected * 0.0001);
+  if (decoded + tolerance >= expected) return;
+  throw Object.assign(new Error('No se pudo leer todo el audio de la grabación.'), {
+    code: 'audio_decode_incomplete', retryable: true,
+    expectedDurationSeconds: round3(expected), decodedDurationSeconds: decoded,
+  });
+}
+
+/** The duration whose audio was actually selected, not a longer video track. */
+function expectedAudioDuration(intake, sourceDuration, { normalizedMime, fileName }) {
+  const ordinal = intake.audioStream?.streamOrdinal;
+  const stream = intake.probe?.audio?.find(item => item.streamOrdinal === ordinal);
+  const duration = Number(stream?.durationSec);
+  if (Number.isFinite(duration) && duration > 0) {
+    // ffmpeg rebases input timestamps against the container's start. Keep
+    // a late audio track's initial silence when video begins before it.
+    const start = stream?.startTimeSec;
+    const containerStart = intake.probe?.formatStartTimeSec;
+    const lead = Number.isFinite(start) && Number.isFinite(containerStart)
+      ? Math.max(0, start - containerStart) : 0;
+    return duration + lead;
+  }
+  if (intake.probeOk && !intake.probe.hasVideo) return sourceDuration;
+  const ext = path.extname(String(fileName || '')).toLowerCase();
+  if (!intake.probeOk && /^audio\//.test(normalizedMime) && SINGLE_TRACK_AUDIO_EXTENSIONS.has(ext)) return sourceDuration;
+  return null;
 }
 
 /**
@@ -2176,6 +2516,7 @@ async function prepareSegments(filePath, options = {}, ctx = {}) {
       durationSeconds: Number.isFinite(Number(s.durationSeconds)) && Number(s.durationSeconds) > 0 ? Number(s.durationSeconds) : null,
     }));
     if (!segments.length) throw Object.assign(new Error('no segments'), { code: 'SEGMENT_EMPTY' });
+    assertDecodedAudioComplete(segments, ctx.expectedAudioDurationSeconds);
     const dir = out?.dir || null;
     return {
       dir, persistent: Boolean(dir && checkpointDir && isInside(dir, checkpointDir)), segments, plan: planOf(segments, S),
@@ -2191,9 +2532,19 @@ async function prepareSegments(filePath, options = {}, ctx = {}) {
     const manifestPath = path.join(dir, 'manifest.json');
     const reused = await loadManifest(manifestPath, { segmentSeconds: S, sourceSize: ctx.fileSize, audioStream });
     if (reused) {
-      return {
+      const info = cutInfoOfManifest(reused.manifest);
+      let complete = true;
+      try {
+        // An old multi-track manifest cannot prove which audio it contains.
+        const trackKnown = !ctx.audioStream || ctx.audioStream.streams === 1 || info.audioStream;
+        if (!info.streamDropped && trackKnown) assertDecodedAudioComplete(reused.segments, ctx.expectedAudioDurationSeconds);
+      } catch (err) {
+        if (err?.code !== 'audio_decode_incomplete') throw err;
+        complete = false; // Rebuild a shortened cached cut before retrying STT.
+      }
+      if (complete) return {
         dir, persistent: true, segments: reused.segments, plan: reused.plan, manifest: reused.manifest, manifestPath,
-        reused: true, cutInfo: { ...cutInfoOfManifest(reused.manifest), reused: true },
+        reused: true, cutInfo: { ...info, reused: true },
       };
     }
     await fsPromises.rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -2201,11 +2552,13 @@ async function prepareSegments(filePath, options = {}, ctx = {}) {
     try {
       const report = {};
       const segments = await cutAndMeasure(filePath, dir, cutCtx(report), options);
-      const plan = planOf(segments, S, audioStream);
+      if (!report.streamDropped) assertDecodedAudioComplete(segments, ctx.expectedAudioDurationSeconds);
+      const plan = planOf(segments, S, audioStream, AUDIO_CLOCK);
       const stat = await fsPromises.stat(filePath).catch(() => null);
       const manifest = {
         version: MANIFEST_VERSION,
         format: 'flac',
+        clock: AUDIO_CLOCK,
         segmentSeconds: S,
         // The source is often re-downloaded to a fresh temp path on every
         // attempt, so its mtime changes; the size (and the checkpoint dir,
@@ -2238,8 +2591,9 @@ async function prepareSegments(filePath, options = {}, ctx = {}) {
   try {
     const report = {};
     const segments = await cutAndMeasure(filePath, dir, cutCtx(report), options);
+    if (!report.streamDropped) assertDecodedAudioComplete(segments, ctx.expectedAudioDurationSeconds);
     return {
-      dir, persistent: false, segments, plan: planOf(segments, S, audioStream), manifest: null, manifestPath: null,
+      dir, persistent: false, segments, plan: planOf(segments, S, audioStream, AUDIO_CLOCK), manifest: null, manifestPath: null,
       cutInfo: {
         audioStream,
         decode: report.decode || 'strict',
@@ -2280,10 +2634,54 @@ async function rememberManifestLanguage(prepared, language) {
  * signal, a per-request timeout, SDK retries (0: the ladder retries) and the
  * ordered-dispatch lock that keeps request start order = segment order.
  */
+/**
+ * One request to one cloud provider — whole clip or one piece. The
+ * process-wide permit for that provider is taken HERE, so every caller
+ * (segmented pieces, second opinions, short clips, dictation, link clips,
+ * the single-provider path) counts toward the same in-flight cap, honours
+ * the same pause and reports its 429s to the same ledger. `call.maxWaitMs`
+ * bounds the wait for a slot (default: the caller's lane); a refusal
+ * surfaces as a GovernorError (isGovernorError), which callers treat as
+ * «busy: try the next rung», never as a failure of the provider.
+ */
 async function transcribeCloudFile(provider, filePath, mimeType, fileName, options, language, prompt, call = {}) {
   const signal = call.signal || options.signal;
+  throwIfAborted(signal);
+  const governor = call.governor || governorFor(options);
+  const now = typeof call.now === 'function' ? call.now : (typeof options.now === 'function' ? options.now : Date.now);
+  const permit = await governor.acquire(provider.name, {
+    signal,
+    audioSeconds: Number(call.durationSeconds) || Number(options.durationSeconds) || 0,
+    maxWaitMs: call.maxWaitMs == null ? slotWaitMs(options) : call.maxWaitMs,
+    priority: slotPriority(normalizeLane(options.lane)),
+  });
+  let outcome = 'error';
+  try {
+    const out = await transcribeCloudFileUnguarded(provider, filePath, mimeType, fileName, options, language, prompt, call, signal);
+    outcome = 'ok';
+    return out;
+  } catch (err) {
+    // xAI answers 200 with no text for a silent piece: an answer, not a failure.
+    if (err?.code === 'xai_stt_empty_transcript') outcome = 'ok';
+    else if (isAbortError(err, signal)) outcome = 'aborted';
+    else if (isRateLimitError(err)) {
+      outcome = 'rate_limit';
+      // Every job's traffic to this provider slows down, not only this caller's.
+      governor.noteRateLimited(provider.name, parseRetryAfterMs(err, now()));
+    }
+    throw err;
+  } finally {
+    permit.release(outcome);
+  }
+}
+
+async function transcribeCloudFileUnguarded(provider, filePath, mimeType, fileName, options, language, prompt, call, signal) {
   if (typeof provider.transcribeFile === 'function') {
-    const start = () => ({ p: provider.transcribeFile(filePath, mimeType, fileName, language, prompt, { signal, timeoutMs: call.timeoutMs, durationSeconds: call.durationSeconds }) });
+    const start = () => {
+      // Cancellation can arrive while this request waits for its dispatch turn.
+      throwIfAborted(signal);
+      return { p: provider.transcribeFile(filePath, mimeType, fileName, language, prompt, { signal, timeoutMs: call.timeoutMs, durationSeconds: call.durationSeconds }) };
+    };
     const handle = call.dispatch ? await call.dispatch(start) : start();
     const out = await handle.p;
     return {
@@ -2296,7 +2694,11 @@ async function transcribeCloudFile(provider, filePath, mimeType, fileName, optio
   const client = provider.client();
   const caps = provider.caps || (provider.verbose ? transcriptionModelCaps('whisper-1') : PLAIN_JSON_CAPS);
   const startRequest = async () => {
+    throwIfAborted(signal);
     const fileBuffer = await fsPromises.readFile(filePath);
+    // Stop during upload preparation must not dispatch an already-cancelled
+    // request: a provider listening only for future abort events would hang.
+    throwIfAborted(signal);
     const blob = typeof options.createFile === 'function'
       ? options.createFile(fileBuffer, fileName, mimeType || 'audio/mpeg')
       : new File([fileBuffer], fileName, { type: mimeType || 'audio/mpeg' });
@@ -2310,6 +2712,7 @@ async function transcribeCloudFile(provider, filePath, mimeType, fileName, optio
       maxRetries: Number.isInteger(call.maxRetries) ? call.maxRetries : 2,
       ...(signal ? { signal } : {}),
     };
+    throwIfAborted(signal);
     return { p: client.audio.transcriptions.create(request, requestOptions) };
   };
   const handle = call.dispatch ? await call.dispatch(startRequest) : await startRequest();
@@ -2506,13 +2909,18 @@ function partFromOutput(out, rung, language) {
  * (local) }. `segment.streamOrdinal` maps a track of an ORIGINAL file (short
  * clips without a master); FLAC pieces hold one stream and carry none.
  */
-async function callRung(rung, segment, jc, language, strategy = null) {
+async function callRung(rung, segment, jc, language, strategy = null, wait = {}) {
   const { options, signal } = jc;
   const seconds = Number(segment.durationSeconds) || jc.segmentSeconds;
   const prompt = strategy?.noPrompt ? undefined : jc.prompt;
   if (rung.kind === 'local') {
     await jc.localPermits.acquire(signal);
+    let sharedHeld = false;
     try {
+      if (jc.localPermitsShared) {
+        await jc.localPermitsShared.acquire(signal);
+        sharedHeld = true;
+      }
       throwIfAborted(signal);
       if (rung.name === 'local') {
         const impl = options.localTranscribe || localWhisper.transcribeLocal;
@@ -2535,17 +2943,23 @@ async function callRung(rung, segment, jc, language, strategy = null) {
       const out = await rung.transcribeFile(segment.path, segment.mime, segment.name, language, prompt, { signal, durationSeconds: seconds });
       return partFromOutput(out, rung, language);
     } finally {
+      if (sharedHeld) jc.localPermitsShared.release();
       jc.localPermits.release();
     }
   }
   let out;
   try {
+    // transcribeCloudFile takes the provider's process-wide permit (bounded
+    // by `wait.maxWaitMs`: the ladder's budget, or 0 for a second opinion).
     out = await transcribeCloudFile(rung, segment.path, segment.mime, segment.name, options, language, prompt, {
       signal,
       timeoutMs: cloudSegmentTimeoutMs(rung, seconds, options),
       maxRetries: 0,
       dispatch: jc.dispatch,
       durationSeconds: seconds,
+      governor: jc.governor,
+      now: jc.now,
+      ...(wait.maxWaitMs != null ? { maxWaitMs: wait.maxWaitMs } : {}),
     });
   } catch (err) {
     // xAI answers 200 with no text for a silent piece (waiting room, break)
@@ -2605,12 +3019,43 @@ function revivalDelayMs(state) {
   return delay;
 }
 
-/** No rung after `index` can take this piece: `index` is the last one left. */
-function isLastLiveRung(jc, index) {
-  for (let i = index + 1; i < jc.rungs.length; i++) {
-    if (rungAvailable(jc.rungs[i], jc, { peek: true })) return false;
+/** No rung after `index` (in this piece's order) can take it: `index` is the last one left. */
+function isLastLiveRung(jc, index, order = null) {
+  const sequence = order || jc.rungs.map((_, i) => i);
+  const position = sequence.indexOf(index);
+  for (let p = position + 1; p < sequence.length; p++) {
+    if (rungAvailable(jc.rungs[sequence[p]], jc, { peek: true })) return false;
   }
   return true;
+}
+
+/**
+ * The rungs a piece tries, in order. `ladder`: the configured order. `spread`
+ * (default): the same order, except that a usable cloud rung with no free
+ * capacity NOW (its in-flight cap, a rate-limit pause, an exhausted quota)
+ * is tried right after the next cloud rung that has capacity, so a batch of
+ * long recordings flows across every configured provider instead of queueing
+ * behind the first. With free capacity on the first rung the two modes are
+ * identical; with every cloud rung saturated the piece waits for the first,
+ * as in `ladder`. On-host rungs keep their place: a paid provider that is
+ * merely busy is still tried before whisper.cpp.
+ */
+function rungOrderFor(jc) {
+  const indices = jc.rungs.map((_, i) => i);
+  if (jc.scheduling !== 'spread' || !jc.governor) return indices;
+  const saturated = [];
+  const rest = [];
+  for (const i of indices) {
+    const rung = jc.rungs[i];
+    if (rung.kind === 'cloud' && rungAvailable(rung, jc, { peek: true }) && jc.governor.capacity(rung.name).free <= 0) saturated.push(i);
+    else rest.push(i);
+  }
+  if (!saturated.length) return indices;
+  const firstReadyCloud = rest.findIndex((i) => jc.rungs[i].kind === 'cloud' && rungAvailable(jc.rungs[i], jc, { peek: true }));
+  // No cloud rung can take it now: the configured order stands (the first
+  // one waits, bounded by the ladder's slot budget, then the piece moves on).
+  if (firstReadyCloud < 0) return indices;
+  return [...rest.slice(0, firstReadyCloud + 1), ...saturated, ...rest.slice(firstReadyCloud + 1)];
 }
 
 /**
@@ -2619,7 +3064,9 @@ function isLastLiveRung(jc, index) {
  */
 async function transcribeSegmentWithLadder(segment, jc, language) {
   let lastError = null;
-  for (let index = 0; index < jc.rungs.length; index++) {
+  const order = rungOrderFor(jc);
+  for (let position = 0; position < order.length; position++) {
+    const index = order[position];
     const rung = jc.rungs[index];
     if (!rungAvailable(rung, jc)) continue;
     const state = rungState(jc, rung);
@@ -2634,7 +3081,11 @@ async function transcribeSegmentWithLadder(segment, jc, language) {
       const pause = state.pausedUntil - jc.now();
       if (pause > 0) await jc.sleep(pause, jc.signal);
       try {
-        const part = await callRung(rung, segment, jc, lang);
+        // The last rung left waits for its slot however long it takes (a gap
+        // is worse); any other rung waits the lane's budget, then the piece
+        // moves on and comes back to this rung only through the ladder.
+        const wait = { maxWaitMs: isLastLiveRung(jc, index, order) ? Infinity : slotWaitMs(jc.options) };
+        const part = await callRung(rung, segment, jc, lang, null, wait);
         state.consecutiveFailures = 0;
         state.revivals = 0;
         return { part: { ...part, provider: rung.name, method: rung.method, kind: rung.kind }, rungIndex: index };
@@ -2642,6 +3093,12 @@ async function transcribeSegmentWithLadder(segment, jc, language) {
         // Only the job's own signal cancels the job: a dropped socket reports
         // «Error: aborted» (ECONNRESET) and must stay a transient failure.
         if (jc.signal.aborted) throw err;
+        if (transcriptionGovernor.isGovernorError(err)) {
+          // No slot within the budget (a pause, a full cap): not the rung's
+          // failure, not a streak; the next rung takes this piece.
+          noteOutcome(jc, rung, err.code === 'governor_paused' ? 'paused' : 'busy');
+          break;
+        }
         lastError = err;
         const verdict = classifyRungError(rung, err);
         const token = describeRungError(rung, err);
@@ -2667,6 +3124,8 @@ async function transcribeSegmentWithLadder(segment, jc, language) {
           continue;
         }
         if (verdict === 'rate_limit') {
+          // (transcribeCloudFile already told the governor: every job's
+          // traffic to this provider slows down, not only this piece's.)
           const hinted = parseRetryAfterMs(err, jc.now());
           if (hinted != null && hinted > jc.limits.rateLimitMaxWaitMs) {
             // «try again in 5h»: a quota for the day, not a throttle. Pause the
@@ -2697,7 +3156,7 @@ async function transcribeSegmentWithLadder(segment, jc, language) {
           // repeated OOM kill on the same piece is deterministic: no more.
           const wait = LAST_RUNG_BACKOFF_MS[backoffs];
           if (wait != null && (verdict !== 'oom' || oomKills < OOM_REPEAT_LIMIT)
-            && isLastLiveRung(jc, index) && jc.waitBudget.remainingMs >= wait) {
+            && isLastLiveRung(jc, index, order) && jc.waitBudget.remainingMs >= wait) {
             backoffs++;
             jc.waitBudget.remainingMs -= wait;
             noteOutcome(jc, rung, `${token} backoff`);
@@ -2711,7 +3170,7 @@ async function transcribeSegmentWithLadder(segment, jc, language) {
         state.consecutiveFailures++;
         // The streak pauses a rung — never the last one left (it would turn
         // every remaining piece of a 5-hour job into a gap).
-        if (state.consecutiveFailures >= RUNG_MAX_CONSECUTIVE_FAILURES && !isLastLiveRung(jc, index)) {
+        if (state.consecutiveFailures >= RUNG_MAX_CONSECUTIVE_FAILURES && !isLastLiveRung(jc, index, order)) {
           const delay = revivalDelayMs(state);
           pauseRung(jc, rung, `${token}×${state.consecutiveFailures}`, jc.now() + delay);
           logOncePerJob(jc, `streak:${rung.name}:${state.revivals}`, `${rung.name} transcription failed on ${state.consecutiveFailures} segments in a row (${sanitizeProviderError(err)}); pausing it for ${Math.round(delay / 60000)} min`);
@@ -2920,7 +3379,12 @@ function qualityState(options, { mediaSeconds = 0, pieces = 1 } = {}) {
  */
 async function reviewPlan(jc, producerIndex, mode) {
   const producer = producerIndex >= 0 ? jc.rungs[producerIndex] : null;
-  const others = jc.rungs.slice(Math.max(0, producerIndex + 1)).filter((rung) => !producer || rung.name !== producer.name);
+  // The rungs after the producer (ladder order) first, then the ones before it:
+  // under spread scheduling a healthy rung may sit before the producer only
+  // because it was busy when the piece was picked, and it is still a second opinion.
+  const after = jc.rungs.slice(Math.max(0, producerIndex + 1));
+  const before = producerIndex > 0 ? jc.rungs.slice(0, producerIndex) : [];
+  const others = [...after, ...before].filter((rung) => !producer || rung.name !== producer.name);
   const escalation = (jc.escalationRungs || []).filter((rung) => !producer || rung.name !== producer.name);
   const variants = producer ? await availableVariants(jc) : [];
   const enhanced = producer ? variants.map((variant) => ({ rung: producer, variant, noPrompt: mode === 'echo' })) : [];
@@ -2979,11 +3443,16 @@ async function obtainHypothesis(step, segment, jc, language) {
   try {
     for (;;) {
       try {
-        const part = await callRung(rung, target, jc, language, strategy);
+        // A second opinion never queues for a provider slot: busy → skipped.
+        const part = await callRung(rung, target, jc, language, strategy, { maxWaitMs: 0 });
         rungState(jc, rung).consecutiveFailures = 0;
         return { part: { ...part, provider: rung.name, method: rung.method, kind: rung.kind, ...(step.variant ? { variant: step.variant } : {}) } };
       } catch (err) {
         if (jc.signal.aborted) throw err;
+        if (transcriptionGovernor.isGovernorError(err)) {
+          noteOutcome(jc, rung, 'review busy');
+          return { skipped: true };
+        }
         const verdict = classifyRungError(rung, err);
         const token = describeRungError(rung, err);
         if (verdict === 'transient' && retried < transientRetries) {
@@ -3318,7 +3787,7 @@ function kindOfProvider(name) {
 /** A checkpointed part cut by another plan (or a legacy fixed-cut part on a snapped plan). */
 function cutByOtherPlan(part, plan) {
   if (!part || typeof part !== 'object') return false;
-  return part.cutPlan ? part.cutPlan !== plan.hash : plan.kind !== 'fixed';
+  return part.cutPlan ? part.cutPlan !== plan.hash : plan.kind !== 'fixed' || Boolean(plan.clock);
 }
 
 /** A checkpointed part is reused only within the same cut plan and language. */
@@ -3326,8 +3795,8 @@ function partUsable(part, plan, language) {
   if (!part || typeof part !== 'object') return false;
   if (part.cutPlan) {
     if (part.cutPlan !== plan.hash) return false;
-  } else if (plan.kind !== 'fixed') {
-    return false; // a legacy part cut on fixed 10-min boundaries cannot fill a snapped plan
+  } else if (plan.kind !== 'fixed' || plan.clock) {
+    return false; // legacy parts cannot prove matching snapped boundaries or the preserved audio clock
   }
   const partLanguage = normalizeLanguage(part.language);
   if (language && partLanguage && partLanguage !== language) return false;
@@ -3398,6 +3867,11 @@ function createJobContext({ options, signal, rungs, prompt, mediaDurationSeconds
     now: now || Date.now,
     limits: ladderLimits(options),
     localPermits: createSemaphore(localParallel(options)),
+    // Short-lane and interactive jobs keep their own on-host permits (their
+    // slot was reserved for them); shared/cloud-pool jobs share one cap.
+    localPermitsShared: normalizeLane(options.lane) ? null : sharedLocalPermits(options),
+    governor: governorFor(options),
+    scheduling: schedulingMode(options),
     dispatch: createDispatchLock(),
     outcomes: new Map(),
     logged: new Set(),
@@ -3426,7 +3900,8 @@ async function runSegmentedJob(filePath, job) {
   progressEvent(options, 'preparing');
   let prepared;
   try {
-    const cut = { durationSeconds: job.durationSeconds, segmentSeconds: job.segmentSeconds, fileSize: job.fileSize, fileName: job.fileName };
+    const cut = { durationSeconds: job.durationSeconds, segmentSeconds: job.segmentSeconds, fileSize: job.fileSize,
+      fileName: job.fileName, expectedAudioDurationSeconds: job.expectedAudioDurationSeconds };
     if (job.audioStreamInfo) cut.audioStream = job.audioStreamInfo;
     if (Object.prototype.hasOwnProperty.call(job, 'mapOrdinal')) cut.mapOrdinal = job.mapOrdinal;
     prepared = await prepareSegments(filePath, options, cut);
@@ -3853,6 +4328,18 @@ function singleRequestFields(durationSeconds, provider, engine) {
 async function localWholeFileAnswer(filePath, job, tried) {
   const { options, fileName, label, normalizedMime, language, prompt } = job;
   const impl = options.localTranscribe || localWhisper.transcribeLocal;
+  // Same cap as the pieces' whisper.cpp (never for the reserved lanes).
+  const shared = normalizeLane(options.lane) ? null : sharedLocalPermits(options);
+  if (shared) await shared.acquire(options.signal);
+  try {
+    return await localWholeFileAttempt(impl, filePath, job, tried);
+  } finally {
+    if (shared) shared.release();
+  }
+}
+
+async function localWholeFileAttempt(impl, filePath, job, tried) {
+  const { options, fileName, label, normalizedMime, language, prompt } = job;
   try {
     const local = await impl(filePath, {
       ...options,
@@ -4409,6 +4896,7 @@ async function transcribeWithIntake(filePath, meta, initialOptions, intake, clip
   const trackOrdinal = intake.audioStream ? intake.audioStream.streamOrdinal : null;
   const job = {
     options, fileName, normalizedMime, label, language, languageSource, prompt, durationSeconds: duration, fileSize, segmentSeconds,
+    expectedAudioDurationSeconds: expectedAudioDuration(intake, duration, { normalizedMime, fileName }),
     // Track identity (manifest + multi-stream plan hash), what to map on the
     // cut source, and what the local whole-file decode maps.
     audioStreamInfo: intake.audioStreamInfo, mapOrdinal: trackOrdinal, localStreamOrdinal: trackOrdinal,
@@ -4436,7 +4924,7 @@ async function transcribeWithIntake(filePath, meta, initialOptions, intake, clip
       applyCutInfo(intake, assembled.cutInfo);
       return finalizeSegmentedResult(assembled, job);
     } catch (err) {
-      if (isAbortError(err, job.options.signal) || !err?.segmentationFailed) throw err;
+      if (isAbortError(err, job.options.signal) || err?.code === 'audio_decode_incomplete' || !err?.segmentationFailed) throw err;
       if (INTAKE_FATAL_CODES.has(err.intakeCode)) return intakePlaceholder(err.intakeCode);
       logSafe(`could not cut ${fileName} into segments (${sanitizeProviderError(err)})`);
       // Unknown length and ffmpeg cannot cut it: let the local decoder decide
@@ -4564,6 +5052,12 @@ async function transcribeWithIntake(filePath, meta, initialOptions, intake, clip
         // A 200 with no text: an answer («nothing heard»), reviewed like one.
         first = { text: '', segments: [], model: provider.model, language: normalizeLanguage(language) || null, provider: provider.name, method: 'whisper', kind: 'cloud' };
         break;
+      }
+      if (transcriptionGovernor.isGovernorError(err)) {
+        // No slot within the lane's budget (a pause, a full cap): the next
+        // provider takes the clip; nothing is held against this one.
+        tried.push(`${provider.name}(${err.code === 'governor_paused' ? 'paused' : 'busy'})`);
+        continue;
       }
       const safe = sanitizeProviderError(err);
       tried.push(`${provider.name}(${describeProviderError(err)})`);
@@ -4726,7 +5220,19 @@ async function reviewShortClip(firstPart, ctx) {
 
 // Shared admission control also covers uploads and agent-task recovery calls.
 // Do not fan out fifty whisper processes (or fifty paid requests) at once.
+// TRANSCRIBE_CONCURRENCY raises the shared slots (CPU-bound work); jobs with a
+// usable cloud rung may also use the cloud pool below (their work is
+// off-host and bounded per provider by the governor).
 const TRANSCRIPTION_CONCURRENCY = 2;
+function sharedConcurrency() {
+  const n = Number.parseInt(process.env.TRANSCRIBE_CONCURRENCY || '', 10);
+  return Number.isFinite(n) && n >= 1 ? Math.min(32, n) : TRANSCRIPTION_CONCURRENCY;
+}
+let activeCloudPool = 0;
+function cloudPoolConcurrency() {
+  const n = Number.parseInt(process.env.TRANSCRIBE_CLOUD_CONCURRENCY || '', 10);
+  return Number.isFinite(n) && n >= 0 ? Math.min(32, n) : DEFAULT_CLOUD_POOL_CONCURRENCY;
+}
 let activeTranscriptions = 0;
 const transcriptionQueue = [];
 const inFlight = new Map();
@@ -4764,10 +5270,12 @@ function normalizeLane(lane) {
 function startTranscription(job, pool) {
   if (pool === 'short') activeShortLane++;
   else if (pool === 'interactive') activeInteractiveLane++;
+  else if (pool === 'cloud') activeCloudPool++;
   else activeTranscriptions++;
   Promise.resolve().then(job.run).then(job.resolve, job.reject).finally(() => {
     if (pool === 'short') activeShortLane--;
     else if (pool === 'interactive') activeInteractiveLane--;
+    else if (pool === 'cloud') activeCloudPool--;
     else activeTranscriptions--;
     drainTranscriptions();
   });
@@ -4783,9 +5291,12 @@ function drainTranscriptions() {
       continue;
     }
     let pool = null;
-    if (activeTranscriptions < TRANSCRIPTION_CONCURRENCY) pool = 'shared';
+    if (activeTranscriptions < sharedConcurrency()) pool = 'shared';
+    // A lane's reserved slot before the cloud pool: the slot is what keeps a
+    // voice note or a dictation off the batch's resources.
     else if (job.lane === 'short' && activeShortLane < shortLaneConcurrency()) pool = 'short';
     else if (job.lane === 'interactive' && activeInteractiveLane < interactiveLaneConcurrency()) pool = 'interactive';
+    else if (job.cloud && activeCloudPool < cloudPoolConcurrency()) pool = 'cloud';
     if (!pool) {
       // FIFO among long work; a short-lane job further back may still have its slot.
       i++;
@@ -4797,9 +5308,9 @@ function drainTranscriptions() {
   }
 }
 
-function enqueueTranscription(run, signal, lane = null) {
+function enqueueTranscription(run, signal, lane = null, { cloud = false } = {}) {
   return new Promise((resolve, reject) => {
-    const job = { run, signal, resolve, reject, lane: normalizeLane(lane) };
+    const job = { run, signal, resolve, reject, lane: normalizeLane(lane), cloud: Boolean(cloud) };
     job.onAbort = () => {
       const index = transcriptionQueue.indexOf(job);
       if (index >= 0) transcriptionQueue.splice(index, 1);
@@ -4817,7 +5328,8 @@ async function transcribe(filePath, mimeType, originalName, options = {}) {
   // Explicitly cancellable jobs own their signal and durable claim. Do not
   // couple independently cancelled jobs through single-flight; unsignalled
   // legacy upload calls still share work below.
-  if (options.signal) return enqueueTranscription(() => transcribeUnqueued(filePath, mimeType, originalName, options), options.signal, options.lane);
+  const admission = { cloud: cloudCapable(options) };
+  if (options.signal) return enqueueTranscription(() => transcribeUnqueued(filePath, mimeType, originalName, options), options.signal, options.lane, admission);
   const stat = await fsPromises.stat(filePath).catch(() => null);
   throwIfAborted(options.signal);
   // Include configuration identity as well as file revision. Never share a
@@ -4845,7 +5357,7 @@ async function transcribe(filePath, mimeType, originalName, options = {}) {
     entry.promise = enqueueTranscription(() => transcribeUnqueued(filePath, mimeType, originalName, {
       ...options, signal: current.controller.signal,
       onProgress: (event) => { for (const subscriber of current.subscribers) emitProgress(subscriber.options, event); },
-    }), entry.controller.signal, options.lane);
+    }), entry.controller.signal, options.lane, admission);
     const cleanup = () => { if (inFlight.get(key) === current) inFlight.delete(key); };
     entry.promise.then(cleanup, cleanup);
   }
@@ -4865,6 +5377,19 @@ module.exports = {
   probeAudioDuration,
   parseProgressDuration,
   TRANSCRIPTION_CONCURRENCY,
+  sharedConcurrency,
+  cloudPoolConcurrency,
+  cloudCapable,
+  cloudCapacityAvailable,
+  cloudUsable,
+  slotWaitMs,
+  governorFor,
+  governorSnapshot,
+  schedulingMode,
+  rungOrderFor,
+  DEFAULT_ELEVENLABS_STT_MODEL,
+  DEFAULT_MISTRAL_TRANSCRIBE_MODEL,
+  DEFAULT_PROVIDER_ORDER,
   cloudProviders,
   providerOrder,
   segmentForCloud,

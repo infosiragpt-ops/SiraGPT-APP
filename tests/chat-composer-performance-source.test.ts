@@ -60,7 +60,7 @@ describe("chat composer typing performance source contract", () => {
     )
     assert.match(
       chatInterface.slice(chatContentStart),
-      /<ChatMessageList[\s\S]*messages=\{currentChat\?\.messages\s*\?\?\s*EMPTY_CHAT_MESSAGES\}/,
+      /<ChatTranscript[\s\S]*messages=\{currentChat\?\.messages\s*\?\?\s*EMPTY_CHAT_MESSAGES\}/,
       "the chat shell must pass a stable empty-list fallback"
     )
     assert.doesNotMatch(

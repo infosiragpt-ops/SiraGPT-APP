@@ -20,6 +20,7 @@
  * and the Prisma lookup re-scopes by ctx.userId as defense in depth.
  */
 
+const { createHash } = require('node:crypto');
 const { z } = require('zod');
 const { createTokenBulkhead } = require('../../ai-product-os/token-bulkhead');
 
@@ -189,6 +190,43 @@ function isSourcePreservingValidationError(err) {
     || err?.code === 'DOCUMENT_BATCH_EDIT_FAILED'
     || err?.code === 'SOURCE_PRESERVING_VALIDATION_FAILED'
   );
+}
+
+// Only the one-input / one-verified-output sandbox path has an upload root.
+// Index the actual saved copy, never a merge, conversion or unchanged result.
+async function sandboxVersion(prisma, ctx, row, saved, validation, outputSize) {
+  try {
+    const { userId, chatId, signal } = ctx;
+    const { id: fileId, projectId = null, path, size, originalName } = row;
+    const { inputSha256, outputSha256 } = validation;
+    if (!prisma.fileVersion || !prisma.$transaction || !userId || !chatId || signal?.aborted ||
+        row.userId !== userId || row.deletedAt || !ctx.fileIds.includes(fileId) || !path || !size ||
+        (ctx.projectId !== undefined && ctx.projectId !== projectId) ||
+        validation.passed !== true || inputSha256 === outputSha256 || !/^[a-f0-9]{16}$/.test(saved.id) ||
+        outputSize !== saved.sizeBytes || !Object.hasOwn(MIME_BY_EXT, saved.format) ||
+        require('node:path').extname(originalName).toLowerCase() !== '.' + saved.format) return null;
+
+    // Reuse bounded, streaming verification outside the database transaction.
+    const copy = await require('../../agents/artifact-local-source').materializeArtifactSource({
+      id: saved.id, artifactDir: require('../../agents/task-tools').ARTIFACT_DIR,
+      ownerUserId: userId, expectedEditHash: outputSha256, signal,
+    });
+    if (!copy.ok) return null;
+    await copy.cleanup();
+    const { metadata } = copy;
+    if (copy.contentHash !== outputSha256 || metadata.chatId !== chatId || metadata.filename !== saved.filename ||
+        metadata.sizeBytes !== outputSize || metadata.validation.inputSha256 !== inputSha256 ||
+        metadata.validation.documentEdit.sourceFileId !== fileId || metadata.validation.documentEdit.parentArtifactId !== null) return null;
+
+    const version = await require('../../document-editing/versioning').recordFileVersion(prisma, {
+      fileId, userId, artifactId: saved.id, filename: saved.filename, createdByChatId: chatId,
+      validationPassed: true, editPlan: { type: 'document_edit', inputSha256, outputSha256 },
+      upload: { projectId, path, size, originalName }, signal,
+    });
+    return version?.id && version.fileId === fileId && version.artifactId === saved.id &&
+      Number.isSafeInteger(version.version) && version.version > 0
+      ? { id: version.id, version: version.version, sourceFileId: fileId } : null;
+  } catch { return null; } // Indexing is best effort and must not block delivery.
 }
 
 const inputSchema = z.object({
@@ -553,6 +591,7 @@ function buildDocumentEditTool(deps = {}) {
         }
       }
 
+      const inputHashes = files.map(file => createHash('sha256').update(file.buffer).digest('hex'));
       // Run the verified pipeline (remote sandbox in prod, auto-fallback).
       let result;
       let pinnedClient;
@@ -650,6 +689,8 @@ function buildDocumentEditTool(deps = {}) {
       for (const [index, out] of validatedOutputs.entries()) {
         const ext = String(out.name).split('.').pop().toLowerCase();
         const validation = { ok: true, passed: true,
+          inputSha256: inputHashes[index],
+          outputSha256: createHash('sha256').update(out.buffer).digest('hex'),
           documentEdit: { sourceFileId: rows[index].id, sourceFilename: files[index].name, parentArtifactId: null } };
         let saved;
         try {
@@ -666,6 +707,8 @@ function buildDocumentEditTool(deps = {}) {
           edited.push({ filename: out.name, error: 'persist_failed', message: String(err && err.message || err).slice(0, 160) });
           continue;
         }
+        const documentVersion = rows[index].size === files[index].buffer.length
+          ? await sandboxVersion(prisma, ctx, rows[index], saved, validation, out.buffer.length) : null;
         if (ctx && typeof ctx.onEvent === 'function') {
           try {
             ctx.onEvent({
@@ -679,6 +722,7 @@ function buildDocumentEditTool(deps = {}) {
                 downloadUrl: saved.downloadUrl,
                 previewHtml: null,
                 validation,
+                ...(documentVersion ? { sourceFileId: documentVersion.sourceFileId, documentVersion } : {}),
               },
             });
           } catch (_) { /* UI plumbing must never fail the tool */ }

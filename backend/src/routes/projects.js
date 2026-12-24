@@ -32,6 +32,7 @@ const { hasOrganizationAccess } = require('../services/codex/company-association
 const { buildProjectContextManifest } = require('../services/project-context');
 const { buildChatListWhere, parsePositiveInt } = require('../services/chat-scope');
 const { softDeleteWhere } = require('../utils/prisma-soft-delete');
+const { computeBodyHash } = require('../middleware/idempotency');
 const crypto = require('crypto');
 
 const router = express.Router();
@@ -178,6 +179,44 @@ router.get(
 
 // ─── POST / — create ──────────────────────────────────────────────────────
 
+// A browser may repeat a POST on a fresh connection before the caller sees
+// any response. A unique row is authoritative across replicas and restarts.
+// Preserve the public c + 24 lower-case base36 characters of existing ids.
+function creationId(userId, key) {
+  const digest = computeBodyHash(['project-create-v1', userId, key.toLowerCase()]);
+  return 'c' + BigInt('0x' + digest.slice(0, 30)).toString(36).padStart(24, '0');
+}
+
+class ProjectOrganizationChanged extends Error {}
+
+function unavailableOrganization(res) {
+  return res.status(404).json({
+    code: 'PROJECT_ORGANIZATION_UNAVAILABLE',
+    error: 'El espacio no está disponible o esta cuenta ya no tiene acceso.',
+  });
+}
+
+function insertProject(data) {
+  const { userId, organizationId } = data;
+  if (!organizationId) return prisma.project.create({ data });
+  return prisma.$transaction(async tx => {
+    const project = await tx.project.create({ data });
+    // Recheck the same two roles as hasOrganizationAccess after the insert
+    // has finished waiting. Only the matching grant needs a shared lock
+    // through commit. A revocation that won the race cancels the insert.
+    const [grant] = await tx.$queryRaw`
+      SELECT EXISTS (
+        SELECT 1 FROM organizations
+        WHERE id = ${organizationId} AND "ownerId" = ${userId} FOR SHARE
+      ) OR EXISTS (
+        SELECT 1 FROM org_memberships
+        WHERE "orgId" = ${organizationId} AND "userId" = ${userId} FOR SHARE
+      ) AS allowed`;
+    if (grant?.allowed !== true) throw new ProjectOrganizationChanged();
+    return project;
+  }, { isolationLevel: 'ReadCommitted' });
+}
+
 router.post(
   '/',
   [
@@ -192,12 +231,16 @@ router.post(
     try {
       if (validationFail(req, res)) return;
       const { name, description, instructions, type, hostingProvider } = req.body;
+      const key = req.get('Idempotency-Key');
+      if (key !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(key)) {
+        return res.status(400).json({ error: 'Invalid creation key', code: 'PROJECT_KEY_INVALID' });
+      }
       const organizationId = req.body.organizationId || null;
       if (organizationId && !(await hasOrganizationAccess(prisma, {
         userId: req.user.id,
         organizationId,
       }))) {
-        return res.status(404).json({ error: 'Organization not found' });
+        return unavailableOrganization(res);
       }
 
       // GitHub-backed hosting isn't wired yet (no OAuth / repo push). Reject
@@ -210,19 +253,48 @@ router.post(
         });
       }
 
-      const project = await prisma.project.create({
-        data: {
-          userId: req.user.id,
-          organizationId,
-          name: name.trim(),
-          description: description?.trim() || null,
-          instructions: instructions?.trim() || null,
-          type: type === 'webapp' ? 'webapp' : 'general',
-          hostingProvider: 'sira-cloud',
-        },
-      });
-      res.status(201).json({ project });
+      const data = {
+        userId: req.user.id,
+        organizationId,
+        name: name.trim(),
+        description: description?.trim() || null,
+        instructions: instructions?.trim() || null,
+        type: type === 'webapp' ? 'webapp' : 'general',
+        hostingProvider: 'sira-cloud',
+      };
+      if (!key) return res.status(201).json({ project: await insertProject(data) });
+
+      const id = creationId(data.userId, key);
+      const now = new Date();
+      let project;
+      try {
+        project = await insertProject({ ...data, id, createdAt: now, updatedAt: now });
+      } catch (error) {
+        if (error instanceof ProjectOrganizationChanged) throw error;
+        // A duplicate insert or lost database acknowledgement can only be
+        // reconciled by reading this exact, active, unedited project. Never
+        // replay an old response body or authorize a new insert here.
+        const existing = await prisma.project.findFirst({
+          where: softDeleteWhere({
+            id, ...data,
+            ...(organizationId ? { organization: { is: { OR: [
+              { ownerId: data.userId }, { memberships: { some: { userId: data.userId } } },
+            ] } } } : {}),
+          }),
+        });
+        if (existing && existing.createdAt.getTime() === existing.updatedAt.getTime()) {
+          return res.status(200).json({ project: existing, reused: true });
+        }
+        if (existing || error?.code === 'P2002') {
+          return res.status(409).json({ error: 'Project creation conflict', code: 'PROJECT_CREATE_CONFLICT' });
+        }
+        throw error;
+      }
+      return res.status(201).json({ project });
     } catch (err) {
+      if (err instanceof ProjectOrganizationChanged || (req.body?.organizationId && err?.code === 'P2003')) {
+        return unavailableOrganization(res);
+      }
       console.error('[projects] create error:', err);
       res.status(500).json({ error: 'Failed to create project' });
     }

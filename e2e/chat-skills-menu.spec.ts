@@ -2,7 +2,7 @@ import { expect, test, type Page, type Route } from "@playwright/test"
 
 /**
  * «+ → Skills» (claude.ai style) on /agentes: the item sits right under
- * «Subir documento», «Modo de voz» is gone, a picked skill shows as a
+ * «Agregar carpeta», after «Subir documento», «Modo de voz» is gone, a picked skill shows as a
  * composer chip and travels as `skills: [name]` on /api/ai/generate.
  * APIs are stubbed so CI never bills.
  */
@@ -130,7 +130,7 @@ async function openComposer(page: Page) {
   return composer
 }
 
-test("the + menu offers Skills under «Subir documento» and no «Modo de voz»", async ({ page }) => {
+test("the + menu offers document and folder uploads before Skills and no «Modo de voz»", async ({ page }) => {
   await mockApi(page, [])
   await openComposer(page)
   await expect(page.getByTestId("chat-computer-badge")).toBeVisible()
@@ -140,7 +140,8 @@ test("the + menu offers Skills under «Subir documento» and no «Modo de voz»"
   const labels = (await items.allInnerTexts()).map((text) => text.split("\n")[0].trim())
   const upload = labels.indexOf("Subir documento")
   expect(upload, labels.join(" | ")).toBeGreaterThanOrEqual(0)
-  expect(labels[upload + 1], labels.join(" | ")).toBe("Skills")
+  expect(labels[upload + 1], labels.join(" | ")).toBe("Agregar carpeta")
+  expect(labels[upload + 2], labels.join(" | ")).toBe("Skills")
   expect(labels.join(" | ")).not.toMatch(/Modo de voz/)
 
   await page.getByTestId("chat-skills-trigger").hover()
@@ -178,6 +179,25 @@ for (const scenario of [
   })
 }
 
+test("a saved skill trial from a different account is discarded before composing", async ({ page }) => {
+  const sent: unknown[] = []
+  await mockApi(page, sent)
+  await page.addInitScript(() => {
+    const previous = {
+      skill: { name: "solar", title: "Privada", description: "Plantilla personal", source: "biblioteca" },
+      ownerId: "another-owner", at: Date.now(),
+    }
+    sessionStorage.setItem("sira:try-skill", JSON.stringify(previous))
+    sessionStorage.setItem("sira:try-skill:owner", previous.ownerId)
+    sessionStorage.setItem("sira:try-skill:v2", JSON.stringify(previous))
+  })
+  const composer = await openComposer(page)
+  await expect.poll(() => page.evaluate(() => Object.keys(sessionStorage).filter(k => k.startsWith("sira:try-skill")))).toEqual([])
+  await expect(page.getByTestId("chat-skill-chip-solar")).toHaveCount(0)
+  await expect(composer.locator("textarea").first()).toHaveValue("")
+  expect(sent).toHaveLength(0)
+})
+
 test("«Explorar habilidades» opens Ajustes → Skills · Descubrir and «Probar» puts the skill in a new chat", async ({ page }) => {
   await mockApi(page, [])
   await openComposer(page)
@@ -198,6 +218,7 @@ test("«Explorar habilidades» opens Ajustes → Skills · Descubrir and «Proba
   await page.getByTestId("skill-card-citas-apa").getByRole("button", { name: /Probar/ }).click()
   await expect(page.getByTestId("skills-settings")).toHaveCount(0)
   await expect(page.getByTestId("chat-skill-chip-citas-apa")).toBeVisible()
+  await expect.poll(() => page.evaluate(() => Object.keys(sessionStorage).filter(k => k.startsWith("sira:try-skill")))).toEqual([])
 })
 
 test("«/» lists skills and «/xlsx » turns into a chip", async ({ page }) => {

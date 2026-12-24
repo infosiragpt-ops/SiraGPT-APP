@@ -116,7 +116,7 @@ function sameParts(before, after, names) {
 
 // A transport/ZIP success is not an edit. Ignore packaging timestamps and
 // core metadata so a repacked unchanged document cannot become a deliverable.
-function verifyContentChanged(before, after, format) {
+function verifyContentChanged(before, after, format, instruction = '', { redesign = false } = {}) {
   if (!Buffer.isBuffer(before) || !Buffer.isBuffer(after) || !after.length) return { passed: false, reason: 'missing_buffer' };
   if (before.equals(after)) return { passed: false, reason: 'unchanged_document' };
   if (!['docx', 'pptx', 'xlsx'].includes(format)) return { passed: true, scope: 'bytes_changed_only' };
@@ -126,6 +126,21 @@ function verifyContentChanged(before, after, format) {
     const namesB = parts(b).filter((name) => !name.startsWith('docProps/'));
     if (JSON.stringify(namesA) === JSON.stringify(namesB) && sameParts(a, b, namesA))
       return { passed: false, reason: 'unchanged_document_content' };
+    if (format === 'docx') {
+      const tasks = instruction && require('../docx-engine/context-request').parseContextRequest(instruction);
+      if (tasks) {
+        const session = require('../docx-engine/session').createDocxSession(before);
+        const { planContextEdit, checkContextEdit } = require('../docx-engine/context-edit');
+        const plan = planContextEdit(session, tasks);
+        const untouched = plan.structural || (JSON.stringify(parts(a)) === JSON.stringify(parts(b))
+          && sameParts(a, b, parts(a).filter(name => name !== 'word/document.xml')));
+        if (!untouched || plan.question || !plan.edits?.length || !checkContextEdit(plan, after).passed)
+          return { passed: false, reason: 'unauthorized_word_delta' };
+        return { passed: true, scope: 'requested_word_delta_and_unchanged_other_parts' };
+      }
+      if (redesign) return require('../docx-engine/redesign-proof').checkWordRedesign(a, b);
+      return require('../docx-engine/preservation').checkRunnerDocx(a, b);
+    }
     return { passed: true, scope: 'package_content_changed_only' };
   } catch { return { passed: false, reason: 'invalid_office_package' }; }
 }

@@ -782,8 +782,20 @@ router.post('/audit', authenticateToken, async (req, res) => {
 
 router.post('/citation-graph', authenticateToken, async (req, res) => {
   try {
-    const references = await referencesFor(req.user.id, req.body, req.user);
-    if (references === null) return res.status(404).json({ error: 'collection_not_found' });
+    let references;
+    if (Array.isArray(req.body?.sources) && req.body.sources.length > 0 && !req.body?.collectionId && !req.body?.referenceIds) {
+      references = req.body.sources.slice(0, 6).map((item, idx) => ({
+        id: `inline-${idx}`,
+        title: boundedString(item?.title, 400) || `Estudio ${idx + 1}`,
+        year: Number.isFinite(Number(item?.year)) ? Number(item.year) : null,
+        doi: boundedString(item?.doi, 200) || null,
+        url: boundedString(item?.url, 500) || null,
+        citationCount: Number.isFinite(Number(item?.citationCount)) ? Number(item.citationCount) : 0,
+      })).filter((ref) => ref.doi || ref.title);
+    } else {
+      references = await referencesFor(req.user.id, req.body, req.user);
+      if (references === null) return res.status(404).json({ error: 'collection_not_found' });
+    }
     return res.json(await buildCitationGraph(references, { limit: Math.min(10, Math.max(1, Number(req.body?.limit) || 5)) }));
   } catch (error) {
     if (sendAccessError(res, error)) return;

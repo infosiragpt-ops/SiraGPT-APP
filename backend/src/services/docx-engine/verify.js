@@ -11,9 +11,9 @@
  * the agent receives to self-correct.
  */
 
-const PizZip = require('pizzip');
 const { XMLValidator } = require('fast-xml-parser');
 const X = require('./xml-scan');
+const { resolveCellClaims, tableShape } = require('./table-proof');
 const { assertBoundedOfficePackage } = require('../document-editing/edit-output-proof');
 
 function bytesEqual(a, b) {
@@ -22,56 +22,57 @@ function bytesEqual(a, b) {
   return true;
 }
 
-function paragraphSignatures(xml) {
-  const root = X.scan(xml);
-  const out = [];
-  X.walk(root, (node) => {
-    if (node.name === 'w:p') {
-      out.push(X.outerXml(xml, node));
-      return false;
-    }
-    return true;
-  });
-  return out;
-}
-
-/** Longest-common-subsequence diff size between two signature lists (bounded). */
-function diffCount(a, b) {
-  const n = a.length;
-  const m = b.length;
-  if (n * m > 4_000_000) return { changed: Math.abs(n - m), approximate: true };
-  let prev = new Array(m + 1).fill(0);
-  for (let i = 1; i <= n; i += 1) {
-    const cur = new Array(m + 1).fill(0);
-    for (let j = 1; j <= m; j += 1) cur[j] = a[i - 1] === b[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], cur[j - 1]);
-    prev = cur;
-  }
-  const common = prev[m];
-  return { removed: n - common, added: m - common, changed: Math.max(n, m) - common };
-}
+const { diffCount, paragraphSignatures, compareStories } = require('./preservation');
 
 function normalizeText(text) {
   return String(text || '')
     .toLocaleLowerCase('es')
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-    .replace(/[\s\u00ad]+/g, '');
+    .replace(/[\s\u00ad]+/g, '')
+    // The lam-alef ligature is read back from a PDF in the other order.
+    .replace(/\u0627\u0644/g, '\u0644\u0627');
 }
 
-/**
- * The body-level section properties (page size, margins, orientation,
- * columns): the last w:sectPr of the document (paragraph-level ones — section
- * breaks — come earlier). Harvested from feat/visual-verify-loop.
- */
+// Tracked page-layout changes may contain a nested w:sectPr. Only a
+// direct child of w:body is the final section, including its full history.
 function bodySectPr(xml) {
-  const matches = [...String(xml || '').matchAll(/<w:sectPr(?:\s[^>]*)?(?:\/>|>[\s\S]*?<\/w:sectPr>)/g)];
-  return matches.length ? matches[matches.length - 1][0] : '';
+  const root = X.scan(xml);
+  const body = X.child(root.children[0], 'w:body');
+  const section = body && X.child(body, 'w:sectPr');
+  return section ? X.outerXml(xml, section) : '';
 }
+
+/** The text of every paragraph of a story, in order, without what a tracked change removed. */
+function storyLines(xml) {
+  const lines = [];
+  for (const p of X.descendants(X.scan(xml), 'w:p')) {
+    const text = [];
+    X.walk(p, node => {
+      if (['w:p', 'w:del', 'w:moveFrom'].includes(node.name)) return false;
+      if (node.name === 'w:t') text.push(X.decodeEntities(X.innerXml(xml, node)));
+      return true;
+    });
+    if (text.length) lines.push(text.join(''));
+  }
+  return lines;
+}
+
+// Letters of the body: a running header or a page number is on every page and explains none.
+const bodyLength = zip => normalizeText(storyLines(zip.file('word/document.xml').asText()).join('\n')).length;
 
 async function verifyEditedDocx({
   originalBuffer,
   editedBuffer,
   changedParts = [],
   expectedValues = [],
+  structured = false,
+  preserveTables = true,
+  coverPlan = null,
+  structuralPlan = null,
+  contextPlan = null,
+  allowAddedMarkers = false,
+  // Part → the original with only the session's own removals applied.
+  removals = null,
   render = null,
   originalRender = null,
   // The user asked for margins / orientation / page size: the section may change.
@@ -83,13 +84,18 @@ async function verifyEditedDocx({
   let original;
   let edited;
   try {
-    assertBoundedOfficePackage(originalBuffer);
-    assertBoundedOfficePackage(editedBuffer);
-    original = new PizZip(originalBuffer);
-    edited = new PizZip(editedBuffer);
+    original = assertBoundedOfficePackage(originalBuffer);
+    edited = assertBoundedOfficePackage(editedBuffer);
   } catch {
+    report.invalidPackage = true;
     return { ok: false, issues: ['El archivo editado no es un ZIP de Word válido.'], report };
   }
+  const authorizedStructure = Boolean(structuralPlan?.matches(edited));
+  if (structuralPlan && !authorizedStructure) {
+    report.scopeChanged = true;
+    issues.push('La edición no coincide con la ubicación autorizada.');
+  }
+  const priorIssues = issues.length;
   const changed = new Set(changedParts);
   let actualChanges = 0;
   for (const name of Object.keys(original.files)) {
@@ -111,6 +117,8 @@ async function verifyEditedDocx({
   for (const name of Object.keys(edited.files)) {
     if (!edited.files[name].dir && !original.file(name)) issues.push(`Se agregó una parte no autorizada: ${name}.`);
   }
+  if (issues.length > priorIssues) report.partChanged = true;
+  if (!actualChanges) report.noChange = true;
   if (!actualChanges) issues.push('El documento no contiene ningún cambio efectivo respecto del original.');
   report.diff = {};
   for (const name of changed) {
@@ -121,45 +129,110 @@ async function verifyEditedDocx({
     const after = edited.file(name)?.asText() || '';
     const valid = XMLValidator.validate(after);
     if (valid !== true) {
+      report.invalidPackage = true;
       issues.push(`La parte ${name} quedó con XML inválido (${valid.err?.msg || 'error'}).`);
       continue;
     }
     const before = original.file(name)?.asText() || '';
-    if (name === 'word/document.xml' && !allowSectionChange && bodySectPr(before) !== bodySectPr(after)) {
-      report.sectionChanged = true;
-      issues.push('La configuración de página del documento (tamaño, márgenes u orientación) cambió. Restáurala: la edición debe limitarse al contenido pedido.');
+    if (name === 'word/numbering.xml' && authorizedStructure) continue;
+    if (!/^word\/(?:document|header\d*|footer\d*|footnotes|endnotes)\.xml$/.test(name)) {
+      report.partChanged = true;
+      issues.push('La operación no autoriza cambios en esta parte de Word.');
+      continue;
+    }
+    if (preserveTables && (before.includes('<w:tbl') || after.includes('<w:tbl'))) {
+      if (tableShape(before) !== tableShape(after)) {
+        report.tableChanged = true;
+        issues.push('Cambió una propiedad de tabla, fila o celda sin autorización.');
+      } else report.tablesVerified = true;
     }
     try {
-      report.diff[name] = diffCount(paragraphSignatures(before), paragraphSignatures(after));
+      // Removing or adding the whole cover: the plan attests every other byte.
+      const coverProof = name === 'word/document.xml' && ['cover', 'add'].includes(coverPlan?.kind) &&
+        coverPlan.check(require('./session').createDocxSession(editedBuffer).model(name));
+      const rules = { name, allowSectionChange, exactProof: coverProof || authorizedStructure, allowAddedMarkers };
+      const { diff, reason: strict } = compareStories(before, after, rules);
+      const reason = strict && removals?.has(name) ? compareStories(removals.get(name), after, rules).reason : strict;
+      report.diff[name] = diff;
+      if (reason) {
+        report.preservationError = reason;
+        if (reason === 'section_changed') {
+          report.sectionChanged = true;
+          issues.push('La configuración de página de una sección cambió sin autorización.');
+        } else if (reason === 'incomplete_diff') issues.push('La comparación es demasiado extensa para verificarla por completo.');
+        else if (reason === 'paragraph_loss') issues.push('Faltan párrafos o contenido del original.');
+        else issues.push('Se alteró la numeración, un salto u otro elemento protegido del documento.');
+      }
     } catch {
-      report.diff[name] = null;
+      report.preservationError = 'incomplete_diff';
+      report.diff[name] = { complete: false, changed: null };
+      issues.push('No se pudo completar la comparación de la estructura del documento.');
     }
   }
 
   // Check claimed values in reopened story text even when no renderer exists.
-  const storyText = Object.keys(edited.files).filter((name) => /^word\/(?:document|header\d+|footer\d+|footnotes|endnotes)\.xml$/.test(name))
-    .map((name) => {
-      const xml = edited.file(name).asText();
-      return [...xml.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)].map((m) => X.decodeEntities(m[1])).join('');
-    }).join('\n');
-  const values = (expectedValues || []).map((v) => String(v || '').trim()).filter(Boolean);
+  const lines = [];
+  try {
+    for (const name of Object.keys(edited.files)) {
+      if (!/^word\/(?:document|header\d*|footer\d*|footnotes|endnotes)\.xml$/.test(name)) continue;
+      lines.push(...storyLines(edited.file(name).asText()));
+    }
+  } catch {
+    report.preservationError = 'incomplete_diff';
+    issues.push('No pude comprobar todos los textos del documento.');
+  }
+  const story = lines.map(normalizeText).join('\n');
+  const claims = (expectedValues || []).map((v) => String(v || '').trim()).filter(Boolean);
+  let values = [];
+  try {
+    // A structurally resolved request can itself insert literal text such
+    // as "A – B: C". Only model claims need descriptor interpretation.
+    const { proofs, literals } = structured ? { proofs: [], literals: claims } : resolveCellClaims(claims, original, edited, issues);
+    if (issues.some(i => i.includes('intersección'))) report.missingCell = true;
+    if (proofs.length) report.cells = proofs;
+    values = literals;
+  } catch {
+    report.missingCell = true;
+    issues.push('No pude leer la estructura de la tabla para comprobar los cambios.');
+  }
+  let listSession;
   for (const value of values) {
-    if (!normalizeText(storyText).includes(normalizeText(value))) issues.push(`El valor «${value.slice(0, 60)}» no aparece en el archivo editado.`);
+    if (story.includes(normalizeText(value))) continue;
+    const label = /^([1-9]\d{0,4})([.)])\s+(.+)$/u.exec(value);
+    if (label) {
+      try {
+        listSession ||= require('./session').createDocxSession(editedBuffer);
+        const [p] = require('./context-edit').listPoint(listSession.model('word/document.xml'), listSession, Number(label[1]), label[2]);
+        if (p && p.text.trim().normalize('NFC') === label[3].trim().normalize('NFC')) continue;
+      } catch { /* Lack of a resolved numbering definition cannot prove a claim. */ }
+    }
+    report.missingValue = true;
+    issues.push('El valor «' + value.slice(0, 60) + '» no aparece en la ubicación comprobable de la copia.');
   }
   report.rendered = false;
   if (typeof render === 'function') {
     try {
       const after = await render(editedBuffer);
       if (!Number.isSafeInteger(after?.pages) || after.pages < 1 || typeof after.text !== 'string') throw new Error('Render sin páginas o texto válido');
-      const before = originalRender ? await originalRender() : null;
+      const before = originalRender ? await Promise.resolve().then(originalRender).catch(() => null) : null;
+      if (originalRender && (!Number.isSafeInteger(before?.pages) || before.pages < 1 || typeof before.text !== 'string')) {
+        report.renderError = 'ORIGINAL_RENDER_FAILED';
+        throw new Error('Invalid original render');
+      }
       report.pagesAfter = after.pages;
       if (before) report.pagesBefore = before.pages;
-      // Page growth can be explicitly requested or legitimate reflow. The
-      // intent reviewer checks unauthorized additions; page count is a fact,
-      // not a blanket rejection of valid long edits.
       report.pageCountChanged = Boolean(before && after.pages !== before.pages);
+      if (contextPlan) {
+        const proof = require('./rendered-preservation').verifyRenderedContent(before, after, contextPlan, original);
+        if (proof === false) {
+          report.renderedContentChanged = true;
+          issues.push('No se pudo verificar el orden y la conservación del contenido visible en las páginas.');
+        } else if (proof === true) report.renderedContentVerified = true;
+      }
       const rendered = normalizeText(after.text);
-      const story = normalizeText(storyText);
+      report.visibleAfter = rendered.length;
+      if (before) report.visibleBefore = normalizeText(before.text).length;
+      report.bodyChange = bodyLength(edited) - bodyLength(original);
       // pdftotext interleaves table columns line by line, so a value written
       // into a narrow cell ("Coherente con las variables de estudio.") rarely
       // survives as one contiguous string. When the value IS in the story XML,
@@ -169,22 +242,25 @@ async function verifyEditedDocx({
         const value = normalizeText(v);
         if (rendered.includes(value)) return true;
         if (!story.includes(value)) return false;
-        const words = String(v).split(/\s+/).map(normalizeText).filter((w) => w.length >= 3);
-        if (!words.length) return true;
-        const hits = words.filter((w) => rendered.includes(w)).length;
-        return hits >= Math.ceil(words.length * 0.8);
+        const words = String(v).split(/\s+/).map(normalizeText).filter(Boolean);
+        if (!words.length) return false;
+        let cursor = 0;
+        return words.every(word => {
+          const offset = rendered.indexOf(word, cursor);
+          if (offset < 0) return false;
+          cursor = offset + word.length;
+          return true;
+        });
       };
-      const missing = (expectedValues || [])
-        .map((v) => String(v || '').trim())
-        .filter(Boolean)
-        .filter((v) => !visibleInRender(v));
+      const missing = values.filter((v) => !visibleInRender(v));
       if (missing.length) {
+        report.missingVisible = true;
         issues.push(`Estos valores no aparecen en el documento renderizado: ${missing.map((v) => `«${v.slice(0, 60)}»`).join(', ')}. Verifica que la edición quedó en el lugar correcto.`);
       }
       report.rendered = true;
     } catch (err) {
       report.rendered = false;
-      report.renderError = String(err?.message || err).slice(0, 200);
+      report.renderError ||= 'RENDER_FAILED';
       issues.push('No pude renderizar el archivo editado para comprobar que se abre y muestra los cambios.');
     }
   }

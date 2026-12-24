@@ -55,6 +55,7 @@ test('pg store upsert and recall use parameterized vector SQL', async () => {
     },
   };
   const store = createPgUserMemoryStore({
+    storageWidth: () => EMBED_DIM,
     prisma,
     embedder: async texts => texts.map((_, i) => vector(i)),
   });

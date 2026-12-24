@@ -18,6 +18,8 @@
  * default; it never invents visual content.
  */
 
+const { pictureCount } = require('../media/media-request');
+
 // ── Normalisation (accent + case insensitive, typo-tolerant) ─────────────
 
 function normalizeImageText(text) {
@@ -60,6 +62,11 @@ const TYPO_REPLACEMENTS = [
   [/\bmimso\b/g, 'mismo'],
   [/\bseleciona\b/g, 'selecciona'],
   [/\bgeenracion\b/g, 'generacion'],
+  // «par aportada» / «para aportada»: the space slipped one letter.
+  [/\bpar\s+aportada\b/g, 'para portada'],
+  [/\bpar(?:a)?\s+a?portada\b/g, 'para portada'],
+  [/\b(?:facebok|facebbok|facbook|facebock|feisbuk|feisbook|face\s+book)\b/g, 'facebook'],
+  [/\b(?:rectagulo|retangulo|rectangulo)\b/g, 'rectangulo'],
 ];
 
 // ── Fuzzy layer: mangled media nouns / create verbs ──────────────────────
@@ -193,12 +200,13 @@ const REFERENCE_IMAGE_NOUN = '(?:logo|logotipo|foto|fotos|fotografia|imagen|imag
 // into a variation («como esta pero…»); «cómo está vestida» is a question.
 const REFERENCE_CUE_RE = new RegExp([
   `\\bcomo est[ae]s?(?:\\s+${REFERENCE_IMAGE_NOUN})?(?=\\s*(?:$|[,.;:!?]|\\b(?:pero|con|sin|en|y|para|solo|solamente)\\b))`,
-  '\\bigual (?:a|que) est[ae]s?\\b', '\\bparecid[ao]s? a est[ae]s?\\b',
+  `\\bcomo es[ae]s?\\s+${REFERENCE_IMAGE_NOUN}\\b`, `\\bcon (?:es[ae]s?|esos|el mismo|la misma|los mismos|las mismas) ${REFERENCE_IMAGE_NOUN}\\b`,
+  '\\bigual (?:a|que) est?[ae]s?\\b', '\\bparecid[ao]s? a est?[ae]s?\\b',
   `\\b(?:est[ae]s?|es[ae]s?|la|el|mi|mis)\\s+(?:${REFERENCE_IMAGE_NOUN}\\s+)?(?:de|como) referencia\\b`, '\\badjunt[ao]s? (?:de|como) referencia\\b',
   '\\bbasad[ao]s? en (?:est[ae]s?|es[ae]s?|mi|mis)\\b', '\\ba partir de (?:est[ae]s?|es[ae]s?|mi|mis)\\b',
   `\\bcon (?:este|esta|estos|estas|mi|mis) ${REFERENCE_IMAGE_NOUN}\\b`,
-  `\\busando (?:esta|este|la|el|mi)\\b.{0,24}\\b${REFERENCE_IMAGE_NOUN}\\b`,
-  `\\b(?:crea(?:me)?|genera(?:me)?|haz(?:me)?|hag(?:a|ame)|dibuja(?:me)?|disena(?:me)?|elabora(?:me)?|make|create|generate|draw|design)\\b[^.]{0,60}\\b(?:de|con|sobre|desde) (?:este|esta|mi) ${REFERENCE_IMAGE_NOUN}\\b`,
+  `\\busando (?:est?[ae]|la|el|mi)\\b.{0,24}\\b${REFERENCE_IMAGE_NOUN}\\b`,
+  `\\b(?:crea(?:me)?|genera(?:me)?|haz(?:me)?|hag(?:a|ame)|dibuja(?:me)?|disena(?:me)?|elabora(?:me)?|make|create|generate|draw|design)\\b[^.]{0,60}\\b(?:de|con|sobre|desde) (?:est?[ae]|mi) ${REFERENCE_IMAGE_NOUN}\\b`,
   '\\blike this(?:\\s+(?:one|photo|image|picture|logo))?(?=\\s*(?:$|[,.;:!?]|\\b(?:but|with|without|in|and)\\b))', '\\bbased on (?:this|that|the|my)\\b', '\\bas (?:a )?reference\\b',
   '\\bfrom (?:this|my) (?:photo|image|picture|logo)\\b', '\\bwith (?:this|my) (?:logo|photo|image|picture|drawing)\\b',
   '\\b(?:make|create|generate|draw|design)\\b[^.]{0,60}\\b(?:this|my) (?:logo|photo|image|picture|drawing)\\b',
@@ -221,16 +229,36 @@ function detectReferenceCue(text) {
 // has its own shape («crea un banner con este logo»): the output frame comes
 // from the deliverable, never from the reference's pixels.
 const FRAMED_DELIVERABLE_RE = /\b(banners?|portadas?|covers?|cabeceras?|encabezados?|posters?|carteles|cartel|flyers?|afiches?|miniaturas?|thumbnails?|wallpapers?|fondos? de pantalla|histori(?:a|as)|story|stories|reels?|avatar(?:es)?|iconos?|icons?|stickers?|fotos? de perfil|profile pictures?)\b/;
+const FOLLOWUP_DELIVERABLE_PREP_RE = /\b(?:como|para|en formato|convertirl[oa] en|pasarl[oa] a|adaptarl[oa] (?:a|para)|as a|into a)\s+(?:una?\s+|la\s+|el\s+|mi\s+)?(banners?|portadas?|covers?|cabeceras?|encabezados?|posters?|carteles|cartel|flyers?|afiches?|miniaturas?|thumbnails?|wallpapers?|fondos? de pantalla|histori(?:a|as)|story|stories|reels?|avatar(?:es)?|iconos?|icons?|stickers?|fotos? de perfil|profile pictures?)\b/;
+
+function deliverableNounToFrame(noun) {
+  if (/^(?:histori|story|stories|reel)/.test(noun)) return { frame: '9:16', orientation: 'portrait', deliverable: noun };
+  if (/^(?:avatar|icon|sticker|foto|profile)/.test(noun)) return { frame: '1:1', orientation: 'square', deliverable: noun };
+  return { frame: '16:9', orientation: 'landscape', deliverable: noun };
+}
+
 function detectReferenceDeliverableFrame(text) {
   const norm = canonicalText(text);
   if (!norm || !detectReferenceCue(text) || !REFERENCE_CREATE_VERB_RE.test(norm)) return null;
   const withoutMaterial = norm.replace(new RegExp(`\\b(?:con|de|usando|from|with|sobre|desde|a partir de|basad[ao]s? en)\\s+(?:este|esta|estos|estas|mi|mis|this|my|la|el)\\s+${REFERENCE_IMAGE_NOUN}\\b`, 'g'), ' ');
   const match = withoutMaterial.match(FRAMED_DELIVERABLE_RE);
   if (!match) return null;
-  const noun = match[1];
-  if (/^(?:histori|story|stories|reel)/.test(noun)) return { frame: '9:16', orientation: 'portrait', deliverable: noun };
-  if (/^(?:avatar|icon|sticker|foto|profile)/.test(noun)) return { frame: '1:1', orientation: 'square', deliverable: noun };
-  return { frame: '16:9', orientation: 'landscape', deliverable: noun };
+  return deliverableNounToFrame(match[1]);
+}
+
+/**
+ * Conversational deliverable adaptation of an existing chat image
+ * («quiero el gato como portada de Facebook», «ahora para historia de Instagram»):
+ * requires an explicit conversion preposition (`como`, `para`, `en formato`,
+ * `as a`, `into a`) so object mentions inside a scene («con el logo más grande»)
+ * never accidentally reframe the image.
+ */
+function detectFollowupDeliverableFrame(text) {
+  const norm = canonicalText(text);
+  if (!norm || /\b(?:inserta(?:r)?|pega(?:r)?|incrusta(?:r)?|adjunta(?:r)?)\b/.test(norm)) return null;
+  const match = norm.match(FOLLOWUP_DELIVERABLE_PREP_RE);
+  if (!match) return null;
+  return deliverableNounToFrame(match[1]);
 }
 
 // The user names the PREVIOUS image as the thing to edit while attaching a
@@ -256,6 +284,11 @@ const PREVIOUS_IMAGE_CLITIC_RE = new RegExp([
 ].join('|'));
 const PREVIOUS_IMAGE_CUE_RE = new RegExp(`${PREVIOUS_IMAGE_EXPLICIT_RE.source}|${PREVIOUS_IMAGE_CLITIC_RE.source}`);
 
+// «el fondo de la imagen anterior», «como la imagen anterior», «con los colores
+// de la que generaste»: it lends something; the picture just sent is the canvas.
+const BORROWS_FROM_PREVIOUS_RE = /\b(?:(?:el |la |los |las )?(?:mism[oa]s? )?(?:fondo|estilo|color(?:es)?|paleta|tipografia|letras?|marco|diseno|formato|luz|iluminacion|pose|ropa|logo|texto|tamano) (?:de|que(?: hay| esta)? en)|como|igual (?:que|a)|parecid[oa]s? a|similar(?:es)? a|al estilo de|(?:in the )?style of|like) (?:la|el|the) (?:(?:ultima|previous|last|earlier) )?(?:(?:imagen|foto|fotografia|ilustracion|dibujo|resultado|image|picture|photo)\b|(?:anterior|de antes|de arriba|que (?:generaste|hiciste|creaste|editaste))\b)/;
+const CHANGES_ITS_PART_RE = /\b(?:cambi|reempla[zc]|quit|sustitu|borr|elimin|corrig|edit|modific|mejor|arregl|change|replace|remove)\w* (?:el |la |los |las |the )?\w+ (?:de|of|in|en) (?:la|el|the) /;
+
 // «la primera imagen», «the second photo»: a specific OTHER image the user
 // selects, never the previous one.
 const ORDINAL_IMAGE_SELECTOR_RE = new RegExp(`\\b(?:la|el|a la|al|en la|de la) (?:primer[ao]|segund[ao]|tercer[ao]|cuart[ao]|quint[ao]|penultim[ao]|otr[ao]) (?:${REFERENCE_IMAGE_NOUN})\\b|\\bthe (?:first|second|third|other) (?:image|picture|photo)\\b`);
@@ -268,7 +301,14 @@ const ORDINAL_IMAGE_SELECTOR_RE = new RegExp(`\\b(?:la|el|a la|al|en la|de la) (
 function detectPreviousImageCue(text, { strict = false } = {}) {
   const norm = canonicalText(text);
   if (!norm || ORDINAL_IMAGE_SELECTOR_RE.test(norm)) return false;
-  return strict ? PREVIOUS_IMAGE_EXPLICIT_RE.test(norm) : PREVIOUS_IMAGE_CUE_RE.test(norm);
+  // With an upload beside it («strict»), «ponle a esta foto el fondo de la
+  // imagen anterior» works on the upload.
+  if (strict) {
+    // «cambia el fondo de la imagen anterior por esta foto» does work on it.
+    const borrowed = CHANGES_ITS_PART_RE.test(norm) ? norm : norm.replace(BORROWS_FROM_PREVIOUS_RE, ' ');
+    return PREVIOUS_IMAGE_EXPLICIT_RE.test(borrowed);
+  }
+  return PREVIOUS_IMAGE_CUE_RE.test(norm);
 }
 
 /**
@@ -387,8 +427,11 @@ function detectImageFrame(text) {
   }
 
   // Full-screen vertical surfaces → tall 9:16.
-  if (/\b(histori(?:a|as)|story|stories|reels?|tiktok|status|shorts?|para movil|formato movil)\b/.test(norm)) {
+  if (/\b(histori(?:a|as)|story|stories|reels?|tiktok|status|shorts?|(?:para|de) (?:el |mi )?(?:movil|celular|telefono)|formato movil)\b/.test(norm)) {
     return { frame: '9:16', orientation: 'portrait' };
+  }
+  if (/\b(?:fondos? de (?:pantalla|escritorio)|wallpapers?)\b/.test(norm) && /\b(?:escritorio|pc|computadora|laptop|monitor|desktop)\b/.test(norm)) {
+    return { frame: '16:9', orientation: 'landscape' };
   }
   // Generic vertical / portrait → 3:4.
   if (/\b(vertical|retrato|portrait|mas alto que ancho)\b/.test(norm)) {
@@ -424,40 +467,10 @@ function toolQualityFor(appQuality) {
 
 // ── Count ─────────────────────────────────────────────────────────────────
 
-const COUNT_WORDS = {
-  un: 1, uno: 1, una: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5,
-  one: 1, two: 2, three: 3, four: 4, five: 5,
-};
-
-function wordToCount(token) {
-  if (token == null) return null;
-  const t = String(token).trim();
-  if (/^\d+$/.test(t)) return parseInt(t, 10);
-  return Object.prototype.hasOwnProperty.call(COUNT_WORDS, t) ? COUNT_WORDS[t] : null;
-}
-
-/**
- * How many images the user asked for (2..5), or null when unspecified or
- * singular ("una imagen" states no plurality).
- * Understands "3 imágenes", "tres fotos", "un par de imágenes" (=2) and
- * "varias imágenes" (=3).
- */
+/** How many images the user asked for (2..5), or null when unspecified or singular. */
 function detectImageCount(text) {
-  const norm = canonicalText(text);
-  if (!norm) return null;
-  const hasImageNoun = /\b(imagen(?:es)?|fotos?|fotografias?|ilustraciones?|images?|pictures?|versiones?|variaciones?|opciones?)\b/.test(norm);
-  if (!hasImageNoun) return null;
-
-  const explicit = norm.match(/\b(\d+|un|uno|una|dos|tres|cuatro|cinco|one|two|three|four|five)\s*(?:imagen(?:es)?|fotos?|fotografias?|ilustraciones?|images?|pictures?|versiones?|variaciones?|opciones?)\b/);
-  if (explicit) {
-    const n = wordToCount(explicit[1]);
-    // A singular ("una imagen") states no plurality — only counts above 1
-    // drive multi-image behaviour.
-    if (n != null && n > 1) return Math.min(5, Math.max(2, Math.round(n)));
-  }
-  if (/\b(un par|una pareja)(?: de)?\b/.test(norm)) return 2;
-  if (/\b(varias|varios|algunas|algunos|diferentes|distintas|distintos|multiples)\b/.test(norm)) return 3;
-  return null;
+  const count = pictureCount(fixKnownTypos(text));
+  return count && Math.min(5, count);
 }
 
 // ── Style + image type ────────────────────────────────────────────────────
@@ -494,6 +507,10 @@ const IMAGE_TYPES = [
   ['sticker', /\b(stickers?|pegatinas?)\b/, 'die-cut sticker with a thick white outline'],
   ['wallpaper', /\b(wallpapers?|fondo de pantalla)\b/, 'wallpaper composition, no text'],
   ['cover', /\b(portada(?:s)?|cover|banner|banners|cabecera|miniatura|thumbnail)\b/, 'wide cover composition with space for a title'],
+  ['infographic', /\b(infografi(?:a|as)|infographics?)\b/, 'structured infographic layout with clear visual modules'],
+  ['diagram', /\b(diagrama(?:s)?|esquema(?:s)?|mapa(?:s)? mental(?:es)?|schematics?)\b/, 'clean schematic diagram with clear visual hierarchy'],
+  ['packaging', /\b(empaque(?:s)?|packaging|envase(?:s)?)\b/, 'commercial packaging design presentation'],
+  ['ui', /\b(interfaz|dashboard|wireframe|ui mockup|app screen)\b/, 'clean digital interface presentation'],
 ];
 
 /** Detect the kind of visual requested (logo, poster, photo, …). */
@@ -876,11 +893,30 @@ function resolveEditDirective(instruction, opts = {}) {
   // clause asks for a new composition instead of preserving the old one.
   const deliverable = explicitTarget ? null : detectReferenceDeliverableFrame(original);
   const target = deliverable ? (explicitTarget || null) : resolvedTarget;
+  const hasMask = Boolean(opts.hasMask || opts.maskDataUrl);
+  const maskBounds = opts.maskBounds && typeof opts.maskBounds === 'object' ? opts.maskBounds : null;
+  let intentPlan = null;
+  try {
+    intentPlan = require('../media/image-intent-planner').classifyImageIntent(original, {
+      hasSourceImage: true,
+      hasMask,
+      hasSelection: Boolean(selection),
+      isReplyToImage: Boolean(opts.isReplyToImage),
+    });
+  } catch (_) { /* optional planner */ }
+
   let prompt = original;
   if (deliverable) {
     prompt += language === 'en'
       ? ` Use the attached image as material: keep its identity and colors and build a new ${deliverable.deliverable} composition (${deliverable.frame}) around it.`
       : ` Usa la imagen adjunta como material: conserva su identidad y colores y construye alrededor de ella una nueva composición de ${deliverable.deliverable} (${deliverable.frame}).`;
+  } else if (intentPlan && intentPlan.isCompoundEdit && !explicitTarget) {
+    // Compound multi-clause edit ("cambia el cielo a naranja y agrega un pájaro"):
+    // never narrow the focus clause to only the first clause; preserve every delta.
+    const numbered = intentPlan.deltas.map((delta, i) => `(${i + 1}) ${delta}`).join('; ');
+    prompt += language === 'en'
+      ? ` Apply ALL requested edits faithfully: ${numbered}. Keep every unmentioned part of the image identical (subject identity, composition, lighting and background).`
+      : ` Aplica TODOS los cambios solicitados fielmente: ${numbered}. Conserva todo lo demás exactamente igual (identidad del sujeto, composición, iluminación y fondo).`;
   } else if (target && parsed.operation !== 'remove-background') {
     prompt += language === 'en'
       ? ` Focus the change on ${target}; keep the rest of the image exactly the same (composition, colors, background, lighting and all other elements).`
@@ -898,7 +934,16 @@ function resolveEditDirective(instruction, opts = {}) {
       ? ' Use the attached image as the reference: keep its subject, identity, composition and style, and apply only the requested variation; do not reinvent the subject.'
       : ' Usa la imagen adjunta como referencia: conserva su sujeto, identidad, composición y estilo, y aplica solo la variación pedida; no reinventes el sujeto.';
   }
-  prompt += selectionClause(selection, language);
+  if (selection) {
+    prompt += selectionClause(selection, language);
+  } else if (hasMask) {
+    const where = maskBounds && Number.isFinite(maskBounds.x) && Number.isFinite(maskBounds.width)
+      ? ` (x=${maskBounds.x}%, y=${maskBounds.y}%, width=${maskBounds.width}%, height=${maskBounds.height}%)`
+      : '';
+    prompt += language === 'en'
+      ? ` Apply the edit ONLY inside the provided precision mask${where}; keep everything outside the mask pixel-identical.`
+      : ` Aplica la edición SOLO dentro de la máscara de precisión proporcionada${where}; conserva todo lo que quede fuera píxel por píxel.`;
+  }
   prompt = prompt.replace(/\s+/g, ' ').trim().slice(0, 4000) || original;
 
   return {
@@ -907,8 +952,11 @@ function resolveEditDirective(instruction, opts = {}) {
     operation: parsed.operation,
     target,
     replacement: parsed.replacement,
-    scope: selection ? 'selection' : parsed.scope,
+    scope: selection || hasMask ? 'selection' : parsed.scope,
     selection,
+    hasMask,
+    intent: intentPlan ? intentPlan.intent : null,
+    deltas: intentPlan ? intentPlan.deltas : [original],
     confidence: parsed.confidence,
   };
 }
@@ -938,5 +986,6 @@ module.exports = {
   detectPreviousImageCue,
   detectSpokenImageFrame,
   detectReferenceDeliverableFrame,
+  detectFollowupDeliverableFrame,
   pickEditLanguage,
 };

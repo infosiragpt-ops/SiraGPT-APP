@@ -184,6 +184,15 @@ function persist({ ctx, classification, tap = null, source = 'server', extra = {
   let metadata;
   try {
     metadata = buildTurnMetadata({ ctx, classification, tap, source, extra });
+    if (/(^|\/)document-edit(?:[/?]|$)/.test(String(metadata.route || ''))) {
+      // A tool error or the answer can quote arbitrary parts of the Word file.
+      // The operational log needs the classification, codes and timings only.
+      const reason = String(metadata.cause || '').match(/\b[45]\d\d (?:provider_unavailable|custom_connection_unavailable|permission_blocks_document_edit|plan_does_not_include_model|chat_not_found|DOCUMENT_EDIT_BUSY|DOCUMENT_EDIT_CONFLICT|DOCUMENT_RESERVATION_FAILED)\b/)?.[0];
+      metadata = Object.fromEntries(['category', 'categoryLabel', 'severity', 'subtype', 'fingerprint',
+        'route', 'chatId', 'startedAt', 'ttfbMs', 'firstVisibleMs', 'totalMs', 'endReason',
+        'status', 'artifactsCount', 'commit', 'reqIds'].map(key => [key, metadata[key]]));
+      metadata.cause = reason || 'document_edit_' + (Number(metadata.status) || 'failed');
+    }
   } catch (_) {
     return Promise.resolve({});
   }
@@ -802,7 +811,7 @@ function recordBlankImagesIfAny(req, images = [], data = {}) {
 
 // ── Non-2xx on user-facing endpoints ──────────────────────────────────
 
-const HTTP_SKIP_PREFIX_RE = /^\/api\/(admin|health|healthz|telemetry|metrics|version|internal|auth|csrf|webhooks?|stripe|payments\/stripe\/webhook|free-ia\/metrics|codex\/health|status)(\/|$)/;
+const HTTP_SKIP_PREFIX_RE = /^\/api\/(admin|health|healthz|telemetry|metrics|version|internal|auth|csrf|webhooks?|stripe|payments\/stripe\/webhook|free-ia\/metrics|codex\/health|status|agent-computer|desktop)(\/|$)/;
 
 function maskPath(p) {
   return String(p || '')

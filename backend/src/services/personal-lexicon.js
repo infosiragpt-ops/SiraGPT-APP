@@ -28,6 +28,7 @@
  */
 
 const rag = require('./rag-service');
+const erasure = require('./memory/erasure');
 
 const COLLECTION_PREFIX = 'lexicon:';
 const DEFAULT_RECALL_K = 5;
@@ -118,7 +119,11 @@ function findNearDuplicate(userId, term) {
   return null;
 }
 
-async function recordTerm({ userId, term, definition }) {
+async function recordTerm(entry) {
+  return erasure.write(entry?.userId, () => storeTerm(entry), false);
+}
+
+async function storeTerm({ userId, term, definition, mayPersistMemory }) {
   if (LEXICON_DISABLED || !userId) return false;
   const t = clamp(term, MAX_TERM_LEN);
   const d = clamp(definition, MAX_DEFINITION_LEN);
@@ -136,7 +141,10 @@ async function recordTerm({ userId, term, definition }) {
       return true;
     }
     const docs = [buildDoc(t, d)];
-    await rag.ingest(userId, collectionFor(userId), docs, { size: 1000, overlap: 0 });
+    const receipt = await rag.ingest(userId, collectionFor(userId), docs, {
+      size: 1000, overlap: 0, canAppend: mayPersistMemory,
+    });
+    if (receipt?.skipped) return false;
     bumpMeta(userId, t);
     return true;
   } catch (_) {
@@ -147,13 +155,15 @@ async function recordTerm({ userId, term, definition }) {
 /**
  * recordTermsBatch — batch version. Skips empty entries.
  */
-async function recordTermsBatch({ userId, entries }) {
+async function recordTermsBatch({ userId, entries, mayPersistMemory }) {
   if (LEXICON_DISABLED || !userId || !Array.isArray(entries) || entries.length === 0) return 0;
-  let ok = 0;
-  for (const e of entries) {
-    if (await recordTerm({ userId, term: e?.term, definition: e?.definition })) ok++;
-  }
-  return ok;
+  return erasure.write(userId, async () => {
+    let ok = 0;
+    for (const e of entries) {
+      if (await storeTerm({ userId, term: e?.term, definition: e?.definition, mayPersistMemory })) ok++;
+    }
+    return ok;
+  }, 0);
 }
 
 /**
@@ -162,9 +172,11 @@ async function recordTermsBatch({ userId, entries }) {
  */
 async function lookupTerms({ userId, prompt, k = DEFAULT_RECALL_K } = {}) {
   if (LEXICON_DISABLED || !userId || !prompt) return [];
+  const lease = erasure.begin(userId);
   try {
+    if (!lease.current()) return [];
     const hits = await rag.retrieve(userId, collectionFor(userId), prompt, DEFAULT_RECALL_FETCH);
-    if (!Array.isArray(hits) || hits.length === 0) return [];
+    if (!lease.current() || !Array.isArray(hits) || hits.length === 0) return [];
     const parsed = [];
     for (const h of hits) {
       const text = String(h?.text || '').trim();
@@ -189,7 +201,7 @@ async function lookupTerms({ userId, prompt, k = DEFAULT_RECALL_K } = {}) {
     return top;
   } catch (_) {
     return [];
-  }
+  } finally { lease.close(); }
 }
 
 /**
@@ -213,12 +225,12 @@ function decayUnused({ userId, olderThanDays = DEFAULT_DECAY_DAYS } = {}) {
   return removed;
 }
 
-async function clearUserLexicon(userId) {
+async function clearUserLexicon(userId, { strict = false } = {}) {
   if (!userId) return;
   try {
     await rag.clear(userId, collectionFor(userId));
-  } catch (_) { /* swallow */ }
-  termMeta.delete(userId);
+  } catch (error) { if (strict) throw error; }
+  finally { termMeta.delete(userId); }
 }
 
 async function lexiconStats(userId) {
@@ -271,7 +283,7 @@ const EXTRACT_SYSTEM = [
 
 const MAX_TERMS_PER_TURN = 4;
 
-async function extractTermsLLM(openai, userMessage, assistantMessage) {
+async function extractTermsLLM(openai, userMessage, assistantMessage, beforeFailover) {
   if (!openai) return [];
   const transcript = `user: ${String(userMessage || '').slice(0, 3000)}\n\nassistant: ${String(assistantMessage || '').slice(0, 3000)}`;
   if (transcript.length < 20) return [];
@@ -285,7 +297,7 @@ async function extractTermsLLM(openai, userMessage, assistantMessage) {
         { role: 'system', content: EXTRACT_SYSTEM },
         { role: 'user', content: transcript },
       ],
-    });
+    }, beforeFailover ? { beforeFailover } : undefined);
     const raw = resp?.choices?.[0]?.message?.content || '{}';
     // Same tolerant parser as long-term memory (<think> prefix, fences,
     // prose around the JSON, trailing commas) — a bare JSON.parse lost them.
@@ -306,17 +318,20 @@ async function extractTermsLLM(openai, userMessage, assistantMessage) {
  * extractTermsAsync — fire-and-forget. Llamado desde el final de turn,
  * mismo patrón que long-term-memory.extractFactsAsync.
  */
-function extractTermsAsync({ openai, userId, userMessage, assistantMessage }) {
+function extractTermsAsync({ openai, userId, userMessage, assistantMessage, mayPersistMemory }) {
   if (LEXICON_DISABLED || !userId) return;
+  const lease = erasure.begin(userId);
   setImmediate(async () => {
     try {
-      const terms = await extractTermsLLM(openai, userMessage, assistantMessage);
-      if (terms.length === 0) return;
-      await recordTermsBatch({ userId, entries: terms });
-      console.log(`📚 personal-lexicon: stored ${terms.length} term(s) for user ${userId}`);
-    } catch (err) {
-      console.warn('[personal-lexicon] extraction failed:', err.message);
-    }
+      if (!lease.current() || (mayPersistMemory && !await mayPersistMemory(userId)) || !lease.current()) return;
+      const terms = await extractTermsLLM(openai, userMessage, assistantMessage,
+        mayPersistMemory && (async () => await mayPersistMemory(userId) && lease.current()));
+      if (!lease.current() || terms.length === 0) return;
+      if (mayPersistMemory && (!await mayPersistMemory() || !lease.current())) return;
+      await recordTermsBatch({ userId, entries: terms, mayPersistMemory });
+    } catch {
+      console.warn('[personal-lexicon] extraction failed');
+    } finally { lease.close(); }
   });
 }
 

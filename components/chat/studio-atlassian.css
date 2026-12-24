@@ -1,0 +1,65 @@
+.studio-atlas {
+  flex: none;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .64rem;
+  padding: .85rem 1rem;
+  border-radius: .95rem;
+  border: 1px solid var(--studio-edge);
+  font-size: .84rem;
+}
+.atlas-label, .atlas-inline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5rem;
+  color: var(--studio-weak);
+}
+.atlas-label > svg { color: var(--studio-blue); }
+.atlas-label strong { color: hsl(var(--foreground)); font-weight: 600; }
+.atlas-mark { font-size: .76rem; background: var(--studio-tint); color: var(--studio-blue); border-radius: .5rem; padding: .16rem .48rem; }
+.atlas-line {
+  max-height: 8rem;
+  overflow-y: auto;
+  padding: .28rem;
+  margin: -.28rem;
+  font-size: 1rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.studio-atlas .atlas-line button {
+  display: inline;
+  min-height: 0;
+  padding: .14rem .18rem;
+  margin-block: .12rem;
+  border-radius: .38rem;
+  white-space: pre-wrap;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.studio-atlas .atlas-line button[aria-current=true] { background: var(--studio-tint); outline: 1px solid var(--studio-blue); }
+.studio-atlas .atlas-line button[aria-current=true]:focus-visible { outline-width: 2px; }
+.atlas-line [data-marks~=strong] { font-weight: bold; }
+.atlas-line [data-marks~=em] { font-style: italic; }
+.atlas-line [data-marks~=code] { font-family: monospace; }
+.atlas-line [data-marks~=strike] { text-decoration: line-through; }
+.atlas-line [data-marks~=underline] { text-decoration: underline; }
+.atlas-line [data-marks~=link] { color: var(--studio-blue); }
+.atlas-inline {
+  display: inline-flex;
+  vertical-align: middle;
+  background: hsl(var(--foreground) / .055);
+  padding: .12rem .4rem;
+  border-radius: .44rem;
+  font-size: .76rem;
+  gap: .2rem;
+  margin-inline: .22rem;
+}
+.studio-atlas .atlas-inline svg { width: .78rem; height: .78rem; }
+.studio-shell .studio-page .atlas-toggle { display: flex; align-items: center; gap: .5rem; font-size: .88rem; min-height: 2rem; }
+@media (max-width: 680px) {
+  .studio-atlas { padding: .7rem; }
+  .atlas-label { gap: .32rem; }
+  .studio-atlas .atlas-line button { min-height: 2rem; }
+}

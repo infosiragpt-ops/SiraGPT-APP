@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { apiClient as api } from '@/lib/api'
-import { cancelTask, resolveApproval } from '@/lib/agent-task-service'
+import { cancelTask, resolveApproval, retryTask, runStream as runTaskStream } from '@/lib/agent-task-service'
+import { restrictAutomaticMemory } from '@/lib/chat/automatic-memory'
 import { serializeBranchedMessageMetadata } from '@/lib/chat/branch-metadata'
 import {
+  authSessionSignal,
   authenticatedFetch,
   clearAuthenticatedFetchCsrfCache,
 } from '@/lib/authenticated-fetch'
@@ -193,6 +195,67 @@ describe('generateAIStream cookie session CSRF transport', () => {
     expect(delivered.contentDelivered).toBe(true)
     expect(delivered.retryable).toBe(false)
     expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('renders the server replay pair once even if onReplace does not paint', async () => {
+    vi.spyOn(authenticatedFetch.csrfManager, 'getToken').mockResolvedValue('csrf-replay')
+    const content = 'La tabla está lista.'
+    mockFetch.mockResolvedValueOnce(sseEvents([
+      { type: 'text_delta', content },
+      { type: 'duplicate_turn_replay', duplicate: true, replace: true, content },
+    ]))
+    const chunks: string[] = []
+    const replace = vi.fn()
+    await api.generateAIStream(streamData, chunk => chunks.push(chunk), vi.fn(), vi.fn(), undefined, { onReplace: replace })
+    expect(chunks.join('')).toBe(content)
+    expect(replace).toHaveBeenCalledExactlyOnceWith(content)
+  })
+
+  it('handles an inclusive resume after partial EOF, preserving equal words at different positions', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(authenticatedFetch.csrfManager, 'getToken').mockResolvedValue('csrf-reconnect')
+    mockFetch
+      .mockResolvedValueOnce(rawSseResponse('id: local:1\ndata: {"content":"Sur "}\n\nid: local:2\ndata: {"con'))
+      .mockResolvedValueOnce(rawSseResponse(
+        'id: local:1\ndata: {"_resumed":true,"content":"Sur "}\n\n' +
+        'id: local:2\ndata: {"_resumed":true,"content":"Sur "}\n\n' +
+        'id: local:3\ndata: {"content":"Norte"}\n\ndata: [DONE]\n\n',
+        new Headers({ 'X-Stream-Cursor': 'local:3' }),
+      ))
+    const promise = runStream()
+    await vi.runAllTimersAsync()
+    const { chunks, onClose, onError } = await promise
+    expect(chunks.join('')).toBe('Sur Sur Norte')
+    expect(onClose).toHaveBeenCalledOnce()
+    expect(onError).not.toHaveBeenCalled()
+    expect(mockFetch).toHaveBeenCalledTimes(2)
+    expect(new Headers(mockFetch.mock.calls[1][1].headers).get('Last-Event-ID')).toBe('local:1')
+  })
+
+  it('does not acknowledge an unread server high-water mark on a second transport cut', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(authenticatedFetch.csrfManager, 'getToken').mockResolvedValue('csrf-reconnect')
+    const interrupted = (payload: string, head: string) => ({
+      ok: true, status: 200, headers: new Headers({ 'X-Stream-Cursor': head }),
+      body: { getReader: () => ({
+        read: vi.fn().mockResolvedValueOnce({ done: false, value: new TextEncoder().encode(payload) })
+          .mockRejectedValue(new TypeError('socket dropped')),
+        cancel: vi.fn(),
+      }) },
+    })
+    mockFetch
+      .mockResolvedValueOnce(interrupted('id: local:1\ndata: {"content":"Lima"}\n\nid: local:2\ndata: {"content":" y "}\n\n', 'local:0'))
+      .mockResolvedValueOnce(interrupted('id: local:2\ndata: {"_resumed":tru', 'local:6'))
+      .mockResolvedValueOnce(rawSseResponse(
+        'id: local:2\ndata: {"content":" y ","_resumed":true}\n\nid: local:3\ndata: {"content":"Tacna","_resumed":true}\n\ndata: [DONE]\n\n',
+      ))
+    const promise = runStream()
+    await vi.runAllTimersAsync()
+    const { chunks, onClose, onError } = await promise
+    expect(chunks.join('')).toBe('Lima y Tacna')
+    expect(onClose).toHaveBeenCalledOnce()
+    expect(onError).not.toHaveBeenCalled()
+    expect(mockFetch.mock.calls.map(([, init]) => new Headers(init.headers).get('Last-Event-ID'))).toEqual([null, 'local:2', 'local:2'])
   })
 
   it('captures the stream cursor and resumes after a mid-stream drop without duplicating content', async () => {
@@ -579,6 +642,62 @@ describe('generateAIStream cookie session CSRF transport', () => {
     expect(JSON.parse(bodies[0].metadata)).toMatchObject({ origin: 'user-copy' })
     expect(JSON.parse(bodies[1].metadata)).toMatchObject({ origin: 'assistant-copy' })
   })
+
+  it('keeps a pending memory opt-out on task launches and retries, without mutating the original request', async () => {
+    vi.spyOn(authenticatedFetch.csrfManager, 'getToken').mockResolvedValue('csrf-agent-control')
+    const release = restrictAutomaticMemory(authSessionSignal())
+    const input = { goal: 'Resume la guía de ejemplo', chatId: 'chat-1', idempotencyKey: 'turn-key' }
+    const ack = { ok: true, taskId: 'task-1', jobId: 'job-2', status: 'queued', after: 4 }
+    try {
+      mockFetch.mockResolvedValueOnce(sseEvents([
+        { type: 'meta', taskId: 'task-1', goal: input.goal, tools: [] },
+        { type: 'final_text', markdown: 'Entrega' }, { type: 'done', stoppedReason: 'finalized' },
+      ])).mockResolvedValueOnce(Response.json(ack))
+      const state = await runTaskStream(input)
+      expect(state.finalText).toBe('Entrega')
+      expect((await retryTask('task-1', 'attempt-1', 'chat-1', 'default')).ok).toBe(true)
+    } finally { release() }
+    mockFetch.mockResolvedValueOnce(Response.json(ack))
+    await retryTask('task-1', 'attempt-2', 'chat-1', 'default')
+    expect(mockFetch).toHaveBeenCalledTimes(3)
+    const bodies = mockFetch.mock.calls.map(([, options]) => JSON.parse(String(options.body)))
+    expect(bodies[0]).toMatchObject({ ...input, disableMemory: true })
+    expect(bodies[1]).toEqual({ chatId: 'chat-1', attemptId: 'attempt-1', permission: 'default', disableMemory: true })
+    expect(bodies[2]).not.toHaveProperty('disableMemory')
+    expect(input).not.toHaveProperty('disableMemory')
+  })
+
+  it.each([401, 403, 409, 429, 503])('dispatches a manual retry POST once on %d', async (status) => {
+    vi.spyOn(authenticatedFetch.csrfManager, 'getToken').mockResolvedValue('csrf-agent-control')
+    mockFetch.mockResolvedValueOnce(Response.json({ ok: false, error: 'csrf_invalid' }, { status }))
+    expect(await retryTask('task-1', 'attempt-1', 'chat-1', 'default')).toEqual({ ok: false, statusCode: status })
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+    const [url, init] = mockFetch.mock.calls[0]
+    expect(url).toMatch(/\/agent\/task\/task-1\/retry$/)
+    expect(init.method).toBe('POST')
+    expect(init.credentials).toBe('include')
+    expect(new Headers(init.headers).get('X-CSRF-Token')).toBe('csrf-agent-control')
+    expect(JSON.parse(init.body)).toEqual({ attemptId: 'attempt-1', chatId: 'chat-1', permission: 'default' })
+  })
+
+  it('accepts only a coherent, matching retry receipt', async () => {
+    vi.spyOn(authenticatedFetch.csrfManager, 'getToken').mockResolvedValue('csrf-agent-control')
+    const ack = { ok: true, taskId: 'task-1', status: 'queued', jobId: 'job-2', after: 4 }
+    for (const patch of [{ ok: false }, { taskId: 'other' }, { jobId: '' }, { status: 'failed' }, { after: -1 }, { after: '4' }]) {
+      mockFetch.mockResolvedValueOnce(Response.json({ ...ack, ...patch }))
+      expect((await retryTask('task-1', 'attempt-1', 'chat-1', 'default')).ok).toBe(false)
+    }
+    mockFetch.mockResolvedValueOnce(Response.json(ack))
+    expect(await retryTask('task-1', 'attempt-1', 'chat-1', 'default')).toEqual({ ok: true, taskId: 'task-1', jobId: 'job-2', after: 4 })
+  })
+
+  it.each([{ ok: false }, { taskId: 'other' }, { status: 'running' }, { status: 'completed' }])(
+    'does not close the local task for an unconfirmed cancellation %j', async patch => {
+      vi.spyOn(authenticatedFetch.csrfManager, 'getToken').mockResolvedValue('csrf-agent-control')
+      mockFetch.mockResolvedValueOnce(Response.json({ ok: true, taskId: 'task-1', status: 'cancelled', ...patch }))
+      expect((await cancelTask('task-1')).ok).toBe(false)
+    },
+  )
 
   it('protects standalone agent cancel and approval transports for cookie sessions', async () => {
     const ensureCsrf = vi.fn().mockResolvedValue('csrf-agent-control')

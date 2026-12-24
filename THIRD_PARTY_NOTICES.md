@@ -205,6 +205,28 @@ do not add entries there by hand; the licenses CI gate regenerates it.)
   the entire historical vendor tree. Evidence and limitations are recorded
   in `docs/operations/OPENCODE_FILE_MUTATIONS.md`.
 
+  Coding-engine recovery, multi-file patching, fuzzy path diagnosis,
+  hierarchical instruction discovery and staged compaction draw on
+  `anomalyco/opencode@4cf9db957485dd51a5b195fb6e2c1e03d8da1107` (MIT,
+  Copyright (c) 2025 opencode), specifically:
+  `packages/core/src/tool/plugin/edit.ts` (typographic normalization,
+  LCS region-aware LF/CRLF ending preservation, actionable `missHint`),
+  `packages/util/src/patch.ts` + `packages/core/src/tool/plugin/patch.ts`
+  (heredoc stripping, `@@ [context]` seeking, `*** End of File`, 4-tier
+  fuzzy `seek`, BOM preservation, two-phase pre-verification, case-only
+  rename handling), `packages/core/src/tool/plugin/read.ts` +
+  `packages/core/src/instruction-discovery.ts` (canonical look-alike
+  recovery, 4-tier Levenshtein path suggestions, missing-parent diagnosis,
+  hierarchical `AGENTS.md`/`CLAUDE.md` discovery with `preferAgents`), and
+  `packages/core/src/session/compaction.ts` (staged exchange-level
+  compaction preserving system prefix and newest exchange). Adapted
+  natively in CommonJS inside
+  `backend/src/services/codex/{opencode-coding-intel,edit-matching,build-tools,tool-scheduler,opencode-harness,agent-loop}.js`,
+  `backend/src/services/codex/agent-sdk/index.js`, and
+  `backend/src/services/sira-code/{apply-patch,file-tools,tool-result}.js`.
+  Zero Effect-TS/Bun runtime, credentials, telemetry or UI files were
+  copied or altered.
+
 - **Simple Icons** (https://simpleicons.org/, CC0 1.0) — brand-colored SVGs
   under `public/conexiones-logos/` used as official marks on `/conexiones`
   and `/gpts` app cards.
@@ -270,3 +292,31 @@ do not add entries there by hand; the licenses CI gate regenerates it.)
   corrections to the existing native bridge, not newly copied Hermes code.
   They use SiraGPT's canonical authentication and job ownership contracts;
   no upstream credentials, authentication server or scheduler is activated.
+
+
+- **Document toolkit Python dependencies** — the document runner installs
+  pinned releases of docxcompose, docx2python, striprtf, jsonschema, jsonpatch,
+  jmespath, ijson, packaging, RapidFuzz, Pint, uncertainties, svgpathtools,
+  Altair, vl-convert-python, DuckDB, PyArrow and ImageHash, followed by
+  docx-mailmerge2 1.0.3, bibtexparser 2.1.0, rispy 0.10.0, odfdo 3.27.2,
+  segno 1.6.6, zxing-cpp 3.1.1 and deepdiff 9.1.0. Original projects,
+  exact release links, licenses, artifact license-file fingerprints and
+  bundled-notice requirements are recorded in
+  [`services/sandbox/runner/DOCUMENT_TOOLKIT_LIBRARIES.md`](services/sandbox/runner/DOCUMENT_TOOLKIT_LIBRARIES.md).
+  These are installed dependencies, not copied upstream source. Their original
+  copyright, LICENSE/COPYING and NOTICE files remain in the distributions;
+  PyArrow's bundled notices and packaging's two offered licenses are retained.
+  SiraGPT's `smoke_document_toolkit.py` contains native integration fixtures,
+  registered by the existing precision smoke runner. The catalog has 84
+  explicit entries: the previous 60, twenty-three advertised additions and the
+  formerly transitive packaging pin. This does not assert universal
+  document-format support.
+  The seven subsequent libraries are installed under MIT (docx-mailmerge2,
+  bibtexparser, rispy, deepdiff), Apache-2.0 (odfdo, zxing-cpp), or BSD-3-Clause
+  (segno). Odfdo's original NOTICE identifies educational recipes under
+  CC-BY-3.0; that attribution remains intact, and SiraGPT does not copy those
+  recipes. Observed transitive packages pylatexenc 2.11, cachebox 5.2.3 and
+  orderly-set 5.5.0 retain their MIT licenses and are not counted as new catalog
+  entries. Exact artifact license-file hashes and the original API/release
+  links for these dependencies are in the document toolkit inventory above.
+  No CSL style collection or upstream document parser source is vendored.

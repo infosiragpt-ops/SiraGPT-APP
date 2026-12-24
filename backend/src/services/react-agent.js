@@ -30,6 +30,11 @@
  *     prompt, and the failure semantics.
  */
 
+const { guardedRetryOptions, isPermissionDenial } = require('./ai/request-retry-check');
+const { unconfirmedAction, unconfirmedMessage } = require('./agents/unconfirmed-action');
+const { requiresReview } = require('./agent-harness/interactive-controls');
+const { createReadWindow } = require('./agent-harness/read-window');
+const { stableSchemaKey, toolCallSignature } = require('./agent-harness/call-identity');
 const { calculateCost } = require('./observability/llm-cost');
 const { createHash } = require('node:crypto');
 const { normalizeToolCalls, collectToolCallIds } = require('./agents/tool-call-normalizer');
@@ -124,7 +129,10 @@ const MAX_CONSEC_FINALIZE_REJECTIONS = (() => {
 const TOOL_PARALLEL_DISABLED = ['0', 'off', 'false', 'no'].includes(
   String(process.env.SIRAGPT_TOOL_PARALLEL || '').trim().toLowerCase()
 );
-const TOOL_PARALLEL_MAX = Math.max(2, Number(process.env.SIRAGPT_TOOL_PARALLEL_MAX) || 4);
+const TOOL_PARALLEL_MAX = (() => {
+  const limit = Number(process.env.SIRAGPT_TOOL_PARALLEL_MAX);
+  return Number.isFinite(limit) && limit > 0 ? Math.max(1, Math.floor(limit)) : 4;
+})();
 const PARALLEL_SAFE_NAMES = new Set([
   'web_search', 'read_url', 'web_extract', 'deep_search', 'github_search',
   'scientific_search', 'x_search', 'rag_retrieve', 'search_docs', 'search_code',
@@ -135,11 +143,11 @@ const PARALLEL_SAFE_NAMES = new Set([
 
 function isParallelSafeTool(name, registry) {
   const n = String(name || '');
-  if (n === 'finalize') return false;
+  if (n === 'finalize' || requiresReview(n)) return false;
   const policy = registry?.find((tool) => tool && tool.name === n);
   // Only trusted local policy is authoritative. Remote MCP hints and a
   // read-looking prefix are not permission to reorder a stateful operation.
-  if (policy?.readOnly === false) return false;
+  if (policy?.readOnly === false || policy?.permissionTier === 'confirm') return false;
   return policy?.readOnly === true || PARALLEL_SAFE_NAMES.has(n);
 }
 
@@ -148,20 +156,12 @@ function isCacheableTool(name, registry) {
     && registry?.find((tool) => tool && tool.name === name)?.cacheable !== false;
 }
 
-// Per-call cap on how long the prefetch BATCH waits for any single tool. A
-// hung read-only tool used to stall the whole Promise.all until the step
-// budget burned; past the cap the batch returns and hands back the still-
-// pending promise (`{__pending}`) so the main loop awaits it only when that
-// call's result is actually consumed — no re-dispatch, no double budget.
-// Known trade-off: if the run ends before consuming a straggler (finalize,
-// abort, runtime budget), the dispatch keeps running in the background until
-// it settles on its own; acceptable because only read-only/idempotent tools
-// are prefetched and the inner catch guarantees no unhandled rejection.
+// Return already available results after a single wait for the step. Slower
+// calls retain their slots. The consumer awaits their original promises.
 function prefetchCallTimeoutMs() {
   const v = Number(process.env.SIRAGPT_TOOL_PREFETCH_TIMEOUT_MS);
   return Number.isFinite(v) && v > 0 ? v : 8000;
 }
-const PREFETCH_PENDING = Symbol('prefetch_pending');
 
 /**
  * Concurrently dispatch the leading read-only/idempotent calls of one step,
@@ -172,7 +172,8 @@ const PREFETCH_PENDING = Symbol('prefetch_pending');
  * prefetchCallTimeoutMs() (env SIRAGPT_TOOL_PREFETCH_TIMEOUT_MS, default 8000)
  * for stragglers (partial results, never a stall).
  */
-async function prefetchParallelDispatch(registry, toolCalls, ctx, exhaustedTools, dupCallCache) {
+async function prefetchParallelDispatch(registry, toolCalls, ctx, exhaustedTools, dupCallCache,
+  reads = createReadWindow({ limit: TOOL_PARALLEL_MAX, signal: ctx?.signal })) {
   const out = new Map();
   if (TOOL_PARALLEL_DISABLED || !Array.isArray(toolCalls)) return out;
   // Skip calls whose (name+args) signature is already duplicate-cached — the
@@ -196,29 +197,19 @@ async function prefetchParallelDispatch(registry, toolCalls, ctx, exhaustedTools
     safe.push(c);
   }
   if (safe.length < 2) return out; // nothing to gain from parallelism
-  for (let i = 0; i < safe.length; i += TOOL_PARALLEL_MAX) {
-    const chunk = safe.slice(i, i + TOOL_PARALLEL_MAX);
-    // eslint-disable-next-line no-await-in-loop
-    const results = await Promise.all(chunk.map((call) => {
-      const dispatched = (async () => {
-        try {
-          return await dispatchTool(registry, call.function?.name, call.function?.arguments, ctx);
-        } catch (e) {
-          return { error: `tool_execution_failed: ${e && e.message ? e.message : String(e)}` };
-        }
-      })();
-      let capTimer;
-      const cap = new Promise((resolve) => {
-        capTimer = setTimeout(() => resolve(PREFETCH_PENDING), prefetchCallTimeoutMs());
-      });
-      return Promise.race([dispatched, cap]).then((d) => {
-        clearTimeout(capTimer);
-        return d === PREFETCH_PENDING
-          ? { id: call.id, d: { __pending: dispatched } }
-          : { id: call.id, d };
-      });
-    }));
-    for (const r of results) if (r && r.id != null) out.set(r.id, r.d);
+  const batch = safe.map(call => {
+    const promise = reads.submit(signal => dispatchTool(registry, call.function.name, call.function.arguments, ctx, signal));
+    out.set(call.id, { __pending: promise });
+    return promise.then(result => { out.set(call.id, result); });
+  });
+  let timer;
+  try {
+    await Promise.race([
+      Promise.all(batch),
+      new Promise(resolve => { timer = setTimeout(resolve, Math.min(2147483647, prefetchCallTimeoutMs())); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
   return out;
 }
@@ -247,6 +238,21 @@ const TOOL_FALLBACK_MAP = Object.freeze({
 
 function fallbackToolFor(name) {
   return TOOL_FALLBACK_MAP[String(name || '')] || null;
+}
+
+// A plan can already include the fallback. Keep both observations and
+// respect their original tool_call_id instead of starting a second copy or
+// attributing the peer's result to a failed call. Writes separate read groups.
+function hasReadPeer(calls, current, registry, name, signature) {
+  const position = calls.indexOf(current);
+  for (const direction of [-1, 1]) {
+    for (let i = position + direction; i >= 0 && i < calls.length; i += direction) {
+      const peer = calls[i]?.function;
+      if (!isParallelSafeTool(peer?.name, registry)) break;
+      if (peer.name === name && toolCallSignature(name, peer.arguments) === signature) return true;
+    }
+  }
+  return false;
 }
 
 const Ajv = require('ajv');
@@ -356,16 +362,6 @@ function toOpenAITool(tool) {
   };
 }
 
-function stableSchemaKey(value) {
-  if (Array.isArray(value)) {
-    return `[${value.map(stableSchemaKey).join(',')}]`;
-  }
-  if (value && typeof value === 'object') {
-    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableSchemaKey(value[key])}`).join(',')}}`;
-  }
-  return JSON.stringify(value);
-}
-
 function validatorForTool(tool) {
   const schema = tool?.parameters;
   if (!schema || typeof schema !== 'object') return null;
@@ -417,15 +413,9 @@ function validateToolArgs(tool, args) {
  * structured observation so the model can read them in the next turn
  * and course-correct, rather than throwing out of the loop.
  */
-async function dispatchTool(registry, name, argsRaw, ctx) {
+async function dispatchTool(registry, name, argsRaw, ctx, readSignal) {
   if (ctx?.signal?.aborted) {
     return { error: 'aborted' };
-  }
-  if (ctx?.toolGate && name !== 'finalize') {
-    const auth = ctx.toolGate.authorize(name, ctx.toolAuthCtx || {});
-    if (!auth?.ok) {
-      return { error: auth?.reason || 'tool_denied' };
-    }
   }
   const tool = registry.find(t => t.name === name);
   if (!tool) {
@@ -436,6 +426,14 @@ async function dispatchTool(registry, name, argsRaw, ctx) {
     args = typeof argsRaw === 'string' ? JSON.parse(argsRaw || '{}') : (argsRaw || {});
   } catch (e) {
     return { error: `invalid_json_args: ${e.message}` };
+  }
+  if (ctx?.toolGate && name !== 'finalize') {
+    // The optional third argument is untrusted model input, strictly
+    // separate from the server's identity, clearance and approval context.
+    const auth = ctx.toolGate.authorize(name, ctx.toolAuthCtx || {}, args);
+    if (!auth?.ok) {
+      return { error: auth?.reason || 'tool_denied' };
+    }
   }
   const validation = validateToolArgs(tool, args);
   if (!validation.ok) {
@@ -460,13 +458,33 @@ async function dispatchTool(registry, name, argsRaw, ctx) {
     usage[name] = (Number(usage[name]) || 0) + 1;
     ctx.toolUsageMap = usage;
   }
+  // No speculative work follows a write. If its transport fails after
+  // dispatch, neither another tool call nor a model can verify the effect.
+  const mayWrite = name !== 'finalize' && !isParallelSafeTool(name, registry);
   try {
-    const result = await tool.execute(args, ctx);
+    const result = readSignal
+      ? await tool.execute(args, ctx, readSignal)
+      : await tool.execute(args, ctx);
     recordMediaToolOutcome(name, result, ctx);
+    if (mayWrite && isReportedToolFailure(result)) {
+      const uncertain = unconfirmedAction(result);
+      if (uncertain) return { error: uncertain, uncertain };
+    }
     return { result };
   } catch (e) {
     recordMediaToolOutcome(name, { error: e && e.message }, ctx);
-    return { error: `tool_execution_failed: ${e.message}` };
+    if (mayWrite && !ctx?.signal?.aborted) {
+      const uncertain = unconfirmedAction(e);
+      if (uncertain) return { error: uncertain, uncertain };
+    }
+    // Only an attempted, failed read can opt into recovery. Gate, schema,
+    // quota and circuit denials all return above, before any invocation.
+    const message = typeof e?.message === 'string' ? e.message : 'tool_failed';
+    const transport = !e?.code || ['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'E_PROVIDER'].includes(e.code);
+    const blocked = /abort|cancel|permission|denied|forbidden|disallow|unauthori[sz]ed|tool_timeout|quota|budget|policy|rate[_ ]limit|do not retry|no reintentes|\b(?:401|403|429)\b/i;
+    const recoverable = e instanceof Error && transport && e.allowFallback !== false &&
+      !readSignal?.aborted && !ctx?.signal?.aborted && !blocked.test(e.name + ' ' + message);
+    return { error: `tool_execution_failed: ${message}`, recoverable };
   }
 }
 
@@ -507,9 +525,11 @@ function isReportedToolFailure(result) {
 function estimateMessagesChars(messages) {
   if (!Array.isArray(messages)) return 0;
   let total = 0;
+  // A picture costs the model a fixed amount, not the length of its base64.
+  const withoutPixels = (key, value) => (key === 'image_url' ? undefined : value);
   for (const m of messages) {
     try {
-      total += JSON.stringify(m).length;
+      total += JSON.stringify(m, withoutPixels).length;
     } catch {
       total += String(m && m.content ? m.content : '').length;
     }
@@ -643,14 +663,6 @@ function elideStaleObservations(messages, keepRounds = OBS_KEEP_ROUNDS) {
 // re-requests data whose observation was elided, it gets the full result
 // back instantly instead of being blocked.
 const DUP_CALL_CACHE_MAX = 50;
-
-function toolCallSignature(name, argsRaw) {
-  let args = argsRaw;
-  if (typeof args === 'string') {
-    try { args = JSON.parse(args || '{}'); } catch { return `${name}::${argsRaw}`; }
-  }
-  return `${name}::${stableSchemaKey(args || {})}`;
-}
 
 /**
  * Summarize one "round" — an assistant message plus the tool messages that
@@ -967,6 +979,8 @@ function sanitizeFinalAnswerDiagnostics(answer) {
 async function run(openai, opts) {
   const {
     query,
+    // image_url parts of the pictures the question is about, for a model that sees them.
+    images = [],
     tools,
     maxSteps = DEFAULT_MAX_STEPS,
     maxRuntimeMs = DEFAULT_MAX_RUNTIME_MS,
@@ -979,11 +993,17 @@ async function run(openai, opts) {
     // throws never changes the run.
     onModelCall = null,
     onModelResponse = null,
+    searchSources = null,
     onGuard = null,
     ctx = {},
     model = 'gpt-4o',
     extraSystem = '',
     finalizeGuard = null,
+    // Trusted caller policy may finish a turn from an executed tool result
+    // (e.g. a durable job acknowledgement), without asking the model to invent
+    // a final answer for work that will complete asynchronously.
+    resolveToolCompletion = null,
+    resolveToolInterruption = null,
     initialToolChoice = null,
     toolCallMode = 'native',
     // Capability-gated: when true the native payload carries
@@ -1158,11 +1178,13 @@ async function run(openai, opts) {
         + (extraSystem ? `\n\n${extraSystem}` : '')
         + (promptedBlock ? `\n\n${promptedBlock}` : ''),
     },
-    { role: 'user',   content: query },
+    // The pictures of the turn, when the model sees them.
+    { role: 'user', content: images.length ? [{ type: 'text', text: query }, ...images] : query },
   ];
 
   const steps = [];
   let finalAnswer = null;
+  let completionMetadata = null;
   let stoppedReason = 'max_steps';
   let startedAt = Date.now();
 
@@ -1314,7 +1336,8 @@ async function run(openai, opts) {
     v: 2,
     stepsCompleted,
     savedAt: new Date().toISOString(),
-    messages: messages.filter((m) => m && m.role !== 'system'),
+    messages: messages.filter((m) => m && m.role !== 'system')
+      .map((m) => (images.length && m.role === 'user' && Array.isArray(m.content) ? { ...m, content: query } : m)),
     steps: steps.map((s) => ({
       step: s.step,
       thought: typeof s.thought === 'string' ? s.thought.slice(0, 500) : '',
@@ -1343,6 +1366,7 @@ async function run(openai, opts) {
 
   for (let step = resumeStepOffset; !resumeBlocked && step < maxSteps; step++) {
     const stepStartedAt = Date.now();
+    let mayReusePrompt = null;
     if (typeof onBeforeStep === 'function') {
       let control = null;
       try {
@@ -1359,6 +1383,7 @@ async function run(openai, opts) {
         stoppedReason = control.reason || 'stopped_by_control_plane';
         break;
       }
+      if (typeof control?.mayReusePrompt === 'function') mayReusePrompt = control.mayReusePrompt;
       if (control?.clientOverride && control?.modelOverride) {
         activeOpenai = control.clientOverride;
         activeModel = String(control.modelOverride);
@@ -1514,6 +1539,9 @@ async function run(openai, opts) {
       stepTimeoutMs,
     });
     try {
+      const requestOptions = mayReusePrompt
+        ? guardedRetryOptions({ signal: stepCtl.signal }, mayReusePrompt)
+        : { signal: stepCtl.signal };
       if (prompted) {
         // Provider-safe payload: no tools/tool_choice params, no role:'tool'
         // messages. Forced narrowing (finalize / initial tool) is emulated
@@ -1526,7 +1554,7 @@ async function run(openai, opts) {
           messages: promptedTC.toPromptedTranscript(messages, { forceToolName }),
           temperature: 0.3,
           ...effortFields,
-        }, { signal: stepCtl.signal });
+        }, requestOptions);
       } else {
         const nativePayload = {
           model: activeModel,
@@ -1544,7 +1572,7 @@ async function run(openai, opts) {
         const payload = String(activeProvider || '').toLowerCase() === 'deepseek'
           ? require('./ai/deepseek-billing-failover').prepareDeepSeekDirectToolRequest(nativePayload)
           : nativePayload;
-        resp = await activeOpenai.chat.completions.create(payload, { signal: stepCtl.signal });
+        resp = await activeOpenai.chat.completions.create(payload, requestOptions);
         if (streamCodingTurn) {
           resp = await require('./codex/coding-model-response').collectCodingResponse(resp, {
             signal: stepCtl.signal,
@@ -1553,6 +1581,10 @@ async function run(openai, opts) {
         }
       }
     } catch (err) {
+      if (isPermissionDenial(err)) {
+        stoppedReason = 'memory_context_changed';
+        break;
+      }
       const timedOut = stepCtl.signal.aborted && !(ctx?.signal && ctx.signal.aborted);
       const userAborted = Boolean(ctx?.signal && ctx.signal.aborted);
       if (typeof onModelResponse === 'function') {
@@ -1644,6 +1676,7 @@ async function run(openai, opts) {
       stoppedReason = 'no_message';
       break;
     }
+    searchSources?.delivered(messages);
     const usage = responseUsage(resp, {
       model: activeModel,
       provider: activeProvider,
@@ -1823,10 +1856,15 @@ async function run(openai, opts) {
     // A2: pre-dispatch the independent read-only tool calls of this step
     // concurrently. Their results are consumed in original order below, so
     // nothing about ordering, budgets, or the finalize guard changes.
+    const reads = createReadWindow({
+      limit: TOOL_PARALLEL_MAX, signal: ctx?.signal, deadline: startedAt + Number(maxRuntimeMs),
+    });
+    const alternativeReads = new Set();
+    const dispatchRead = (name, args) => reads.submit(signal => dispatchTool(registry, name, args, ctx, signal));
     let prefetched = new Map();
     if (!ctx?.signal?.aborted) {
       try {
-        prefetched = await prefetchParallelDispatch(registry, toolCalls, ctx, exhaustedTools, dupCallCache);
+        prefetched = await prefetchParallelDispatch(registry, toolCalls, ctx, exhaustedTools, dupCallCache, reads);
         if (prefetched.size > 1) {
           console.log(`[react-agent] parallel-dispatched ${prefetched.size} read-only tools (step ${step})`);
         }
@@ -1836,73 +1874,39 @@ async function run(openai, opts) {
       }
     }
 
-    for (const call of toolCalls) {
-      if (ctx?.signal?.aborted) {
-        stoppedReason = 'aborted';
-        finalized = true;
-        break;
-      }
-      if (Date.now() - startedAt > maxRuntimeMs) {
-        stoppedReason = 'runtime_budget_exhausted';
-        finalized = true;
-        break;
-      }
-
-      const toolName = call.function?.name;
-
-      // A tool that already exhausted its error budget is unavailable: do not
-      // re-invoke it (it would just fail again, wasting latency/credits).
-      // Feed back a clear instruction so the model pivots to another tool or
-      // finalizes with what it has.
-      if (toolName !== 'finalize' && exhaustedTools.has(toolName)) {
-        exhaustedRepolls += 1;
-        if (exhaustedRepolls >= EXHAUSTED_REPOLL_LIMIT && !forceFinalize) {
-          // The model is stuck re-polling unavailable tools. Stop feeding it
-          // the same observation: next turn the tool choice is narrowed to
-          // finalize (see toolChoice above) so the run terminates with a real
-          // answer instead of looping to the step budget.
-          forceFinalize = true;
-          try { console.warn(`[react-agent] ${exhaustedRepolls} consecutive exhausted-tool calls — forcing finalize next step`); } catch { /* noop */ }
+    try {
+      for (const call of toolCalls) {
+        if (ctx?.signal?.aborted) {
+          stoppedReason = 'aborted';
+          finalized = true;
+          break;
         }
-        const observation = {
-          error: 'tool_unavailable',
-          tool: toolName,
-          message: `The tool "${toolName}" is unavailable for this task after repeated failures. Do not call it again. Answer the user directly with the information you already have (use other tools or your own reasoning), then call finalize.`,
-        };
-        stepRecord.actions.push({ tool: toolName, args: call.function?.arguments || '', observation });
-        messages.push({
-          role: 'tool',
-          tool_call_id: call.id,
-          content: formatObservation(observation),
-        });
-        continue;
-      }
-      // Any call that is NOT an exhausted re-poll means the model pivoted.
-      exhaustedRepolls = 0;
+        if (Date.now() - startedAt > maxRuntimeMs) {
+          stoppedReason = 'runtime_budget_exhausted';
+          finalized = true;
+          break;
+        }
 
-      // Duplicate read-only call with identical args: short-circuit to the
-      // cached result instead of re-executing. The model gets the data it
-      // asked for (so re-reading after observation aging still works) plus an
-      // explicit do-not-repeat warning; persistent repeats trip the same
-      // forced-finalize escape as exhausted-tool re-polling.
-      // Compute the duplicate-cache signature once per iteration (pure fn of
-      // name+args, which are never mutated below) and reuse it at the store site
-      // instead of recomputing the stableSchemaKey walk.
-      const dupSig = (toolName !== 'finalize' && isCacheableTool(toolName, registry))
-        ? toolCallSignature(toolName, call.function?.arguments)
-        : null;
-      if (dupSig !== null) {
-        const cached = dupCallCache.get(dupSig);
-        if (cached) {
-          duplicateRepolls += 1;
-          if (duplicateRepolls >= EXHAUSTED_REPOLL_LIMIT && !forceFinalize) {
+        const toolName = call.function?.name;
+
+        // A tool that already exhausted its error budget is unavailable: do not
+        // re-invoke it (it would just fail again, wasting latency/credits).
+        // Feed back a clear instruction so the model pivots to another tool or
+        // finalizes with what it has.
+        if (toolName !== 'finalize' && exhaustedTools.has(toolName)) {
+          exhaustedRepolls += 1;
+          if (exhaustedRepolls >= EXHAUSTED_REPOLL_LIMIT && !forceFinalize) {
+            // The model is stuck re-polling unavailable tools. Stop feeding it
+            // the same observation: next turn the tool choice is narrowed to
+            // finalize (see toolChoice above) so the run terminates with a real
+            // answer instead of looping to the step budget.
             forceFinalize = true;
-            try { console.warn(`[react-agent] ${duplicateRepolls} consecutive duplicate tool calls — forcing finalize next step`); } catch { /* noop */ }
+            try { console.warn(`[react-agent] ${exhaustedRepolls} consecutive exhausted-tool calls — forcing finalize next step`); } catch { /* noop */ }
           }
           const observation = {
-            warning: 'duplicate_tool_call',
-            message: `You already called "${toolName}" with these exact arguments in step ${cached.step}. The cached result is returned below. Do NOT repeat identical calls — change the arguments or use a different tool.`,
-            cached_result: cached.content,
+            error: 'tool_unavailable',
+            tool: toolName,
+            message: `The tool "${toolName}" is unavailable for this task after repeated failures. Do not call it again. Answer the user directly with the information you already have (use other tools or your own reasoning), then call finalize.`,
           };
           stepRecord.actions.push({ tool: toolName, args: call.function?.arguments || '', observation });
           messages.push({
@@ -1912,218 +1916,310 @@ async function run(openai, opts) {
           });
           continue;
         }
-      }
-      duplicateRepolls = 0;
+        // Any call that is NOT an exhausted re-poll means the model pivoted.
+        exhaustedRepolls = 0;
 
-      // Even a failed write may have committed before its response was lost.
-      // Invalidate before dispatch, never replay it here, and let subsequent
-      // reads verify the current state instead of returning pre-write data.
-      if (toolName !== 'finalize' && !isParallelSafeTool(toolName, registry)) dupCallCache.clear();
-
-      let dispatch = prefetched.has(call.id)
-        ? prefetched.get(call.id)
-        : await dispatchTool(registry, toolName, call.function?.arguments, ctx);
-      // A prefetched call that outlived the batch cap hands back its pending
-      // promise — await it here, where the result is actually needed.
-      if (dispatch && dispatch.__pending) dispatch = await dispatch.__pending;
-
-      if (dispatch && dispatch.circuitDenied) {
-        if (dispatch.circuit && dispatch.circuit.scope === 'session' && !forceFinalize) {
-          forceFinalize = true;
-          stoppedReason = 'tool_circuit_open';
+        // Duplicate read-only call with identical args: short-circuit to the
+        // cached result instead of re-executing. The model gets the data it
+        // asked for (so re-reading after observation aging still works) plus an
+        // explicit do-not-repeat warning; persistent repeats trip the same
+        // forced-finalize escape as exhausted-tool re-polling.
+        // Compute the duplicate-cache signature once per iteration (pure fn of
+        // name+args, which are never mutated below) and reuse it at the store site
+        // instead of recomputing the stableSchemaKey walk.
+        const dupSig = (toolName !== 'finalize' && isCacheableTool(toolName, registry))
+          ? toolCallSignature(toolName, call.function?.arguments)
+          : null;
+        if (dupSig !== null) {
+          const cached = dupCallCache.get(dupSig);
+          if (cached) {
+            duplicateRepolls += 1;
+            if (duplicateRepolls >= EXHAUSTED_REPOLL_LIMIT && !forceFinalize) {
+              forceFinalize = true;
+              try { console.warn(`[react-agent] ${duplicateRepolls} consecutive duplicate tool calls — forcing finalize next step`); } catch { /* noop */ }
+            }
+            const observation = {
+              warning: 'duplicate_tool_call',
+              message: `You already called "${toolName}" with these exact arguments in step ${cached.step}. The cached result is returned below. Do NOT repeat identical calls — change the arguments or use a different tool.`,
+              cached_result: cached.content,
+            };
+            stepRecord.actions.push({ tool: toolName, args: call.function?.arguments || '', observation });
+            messages.push({
+              role: 'tool',
+              tool_call_id: call.id,
+              content: formatObservation(observation),
+            });
+            continue;
+          }
         }
-        const observation = {
-          error: 'tool_circuit_open',
-          code: dispatch.code,
-          tool: toolName,
-          message: dispatch.error,
-        };
+        duplicateRepolls = 0;
+
+        // Even a failed write may have committed before its response was lost.
+        // Invalidate before dispatch, never replay it here, and let subsequent
+        // reads verify the current state instead of returning pre-write data.
+        if (toolName !== 'finalize' && !isParallelSafeTool(toolName, registry)) {
+          dupCallCache.clear();
+          alternativeReads.clear();
+        }
+
+        let dispatch = prefetched.has(call.id)
+          ? prefetched.get(call.id)
+          : isParallelSafeTool(toolName, registry)
+            ? await dispatchRead(toolName, call.function?.arguments)
+            : await dispatchTool(registry, toolName, call.function?.arguments, ctx);
+        // A prefetched call that outlived the batch cap hands back its pending
+        // promise — await it here, where the result is actually needed.
+        if (dispatch && dispatch.__pending) dispatch = await dispatch.__pending;
+
+        if (dispatch?.uncertain) {
+          const reason = dispatch.uncertain;
+          const message = unconfirmedMessage(reason);
+          const observation = { error: reason, code: reason, message, retryable: false };
+          stepRecord.actions.push({ tool: toolName, args: call.function?.arguments || '', observation });
+          stoppedReason = reason;
+          finalAnswer = message;
+          finalized = true;
+          break;
+        }
+        if (dispatch?.readStopped) {
+          stoppedReason = dispatch.error;
+          finalized = true;
+          break;
+        }
+        if (dispatch && dispatch.circuitDenied) {
+          if (dispatch.circuit && dispatch.circuit.scope === 'session' && !forceFinalize) {
+            forceFinalize = true;
+            stoppedReason = 'tool_circuit_open';
+          }
+          const observation = {
+            error: 'tool_circuit_open',
+            code: dispatch.code,
+            tool: toolName,
+            message: dispatch.error,
+          };
+          stepRecord.actions.push({ tool: toolName, args: call.function?.arguments || '', observation });
+          messages.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content: formatObservation(observation),
+          });
+          continue;
+        }
+
+        // A3: one-shot fallback to a compatible alternative tool on a hard error
+        // (not abort/finalize). If the alternative succeeds, we use its result and
+        // the failure is never counted. Same args; the alternative's own arg
+        // validation protects against schema mismatches. SIRAGPT_TOOL_FALLBACK=0
+        // disables.
+        if (
+          dispatch.error && dispatch.recoverable === true
+          && toolName !== 'finalize'
+          && isParallelSafeTool(toolName, registry)
+          && !TOOL_FALLBACK_DISABLED
+        ) {
+          const altName = fallbackToolFor(toolName);
+          const altSig = altName && toolCallSignature(altName, call.function?.arguments);
+          if (altName && altName !== toolName && isParallelSafeTool(altName, registry)
+              && !exhaustedTools.has(altName) && registry.some((t) => t && t.name === altName)
+              && !alternativeReads.has(altSig) && !dupCallCache.has(altSig)
+              && !hasReadPeer(toolCalls, call, registry, altName, altSig)) {
+            try {
+              alternativeReads.add(altSig);
+              const altDispatch = await dispatchRead(altName, call.function?.arguments);
+              if (altDispatch?.readStopped) {
+                stoppedReason = altDispatch.error;
+                finalized = true;
+                break;
+              }
+              if (altDispatch && !altDispatch.error && !isReportedToolFailure(altDispatch.result)) {
+                console.log(`[react-agent] tool fallback ${toolName} → ${altName} recovered (step ${step})`);
+                const altResult = (altDispatch.result && typeof altDispatch.result === 'object' && !Array.isArray(altDispatch.result))
+                  ? { ...altDispatch.result, _recovered_from: toolName, _recovered_via: altName }
+                  : altDispatch.result;
+                dispatch = { result: altResult };
+              }
+            } catch (_fallbackErr) { /* keep the original error */ }
+          }
+        }
+
+        let observation = dispatch.error
+          ? { error: dispatch.error }
+          : dispatch.result;
+        const toolFailed = Boolean(dispatch.error) || isReportedToolFailure(dispatch.result);
+        if (toolFailed && observation && typeof observation === 'object' && !observation.error) {
+          // Keep code, remediation, MCP content and any partial evidence intact,
+          // while exposing the failure to existing trace/finalization consumers.
+          observation = { ...observation, error: 'tool_reported_failure' };
+        }
+
+        // Track consecutive tool errors per tool to prevent infinite loops.
+        // Transient blips weigh a fraction so a flaky upstream isn't retired as
+        // fast as a deterministically broken tool (see classifyToolError).
+        if (toolName !== 'finalize' && ctx?.toolFailureCircuit) {
+          const rec = ctx.toolFailureCircuit.record(circuitSessionKeyOf(ctx), toolName, {
+            ok: !toolFailed,
+            transient: toolFailed && classifyToolError(dispatch.error || dispatch.result) === 'transient',
+            argsKey: dupSig || call.function?.arguments,
+            unknownTool: Boolean(dispatch.error && String(dispatch.error).startsWith('unknown_tool')),
+          });
+          if (rec.opened && rec.scope === 'session') {
+            forceFinalize = true;
+            stoppedReason = 'tool_circuit_open';
+            observation = {
+              error: 'tool_circuit_open',
+              code: rec.code,
+              tool: toolName,
+              message: rec.label,
+              detector: rec.detector || undefined,
+            };
+          }
+        }
+
+        if (toolFailed) {
+          const errWeight = classifyToolError(dispatch.error || dispatch.result) === 'transient' ? TRANSIENT_TOOL_ERROR_WEIGHT : 1;
+          const errCount = (toolErrorBudget.get(toolName) || 0) + errWeight;
+          toolErrorBudget.set(toolName, errCount);
+          if (errCount >= MAX_TOOL_ERRORS && toolName !== 'finalize') {
+            // Degrade gracefully instead of dead-ending the task: declare the
+            // tool unavailable and let the model finalize from what it has. The
+            // finalize guard waives this tool (see unavailableTools below) so a
+            // required-but-broken tool no longer blocks termination.
+            exhaustedTools.add(toolName);
+            stoppedReason = `tool_unavailable:${toolName}`;
+            const failures = Math.round(errCount);
+            observation = {
+              error: 'tool_unavailable',
+              tool: toolName,
+              failures,
+              lastError: observation.error,
+              message: `The tool "${toolName}" failed ${failures} times in a row and is now unavailable. Stop calling it. Provide the best possible answer to the user directly (use other tools or your own reasoning), then call finalize.`,
+            };
+          }
+        } else {
+          toolErrorBudget.delete(toolName);
+          // A successful non-finalize tool call is genuine progress: reset the
+          // consecutive finalize-rejection counter so a run that keeps moving
+          // forward is only ever stopped by the absolute cap, never the soft one.
+          if (toolName !== 'finalize') {
+            let newEvidence = true;
+            // A first explicit no-op can answer a question. Repeating exactly
+            // that result (even with churned arguments) is not new progress.
+            // Do not infer no-progress from generic success or nested fields.
+            if (dispatch.result?.ok === true && dispatch.result?.changed === false) {
+              try {
+                const fingerprint = createHash('sha256')
+                  .update(toolName + ':' + stableSchemaKey(dispatch.result)).digest('hex');
+                newEvidence = !noProgressEvidence.has(fingerprint);
+                if (newEvidence && noProgressEvidence.size >= 100) {
+                  noProgressEvidence.delete(noProgressEvidence.values().next().value);
+                }
+                noProgressEvidence.add(fingerprint);
+              } catch { /* Unserializable evidence is not proof of repetition. */ }
+            } else if (dispatch.result?.ok === true && dispatch.result?.changed === true) {
+              noProgressEvidence.clear();
+            }
+            if (newEvidence) finalizeRejectionsConsecutive = 0;
+          }
+        }
+
+        if (toolName === 'finalize' && !toolFailed && typeof finalizeGuard === 'function') {
+          const proposedAction = { tool: toolName, args: call.function?.arguments || '', observation };
+          const proposedSteps = steps.concat([{ ...stepRecord, actions: stepRecord.actions.concat([proposedAction]) }]);
+          const guard = await runFinalizeGuard(step, {
+            answer: dispatch.result?.answer || '',
+            confidence: dispatch.result?.confidence || null,
+            steps: proposedSteps,
+            currentStep: stepRecord,
+            unavailableTools: Array.from(exhaustedTools),
+            ctx,
+          });
+          if (ctx?.signal?.aborted) {
+            stoppedReason = 'aborted';
+            observation = { error: 'verification_cancelled' };
+            verificationStopped = true;
+          } else if (guard?.ok !== true) {
+            finalizeRejectionsTotal += 1;
+            finalizeRejectionsConsecutive += 1;
+            lastRejectedDraft = { answer: dispatch.result?.answer || '', guard };
+            observation = {
+              error: 'finalize_guard_failed',
+              message: guard?.message || 'Finalization blocked by execution policy.',
+              missingTools: guard?.missingTools || [],
+              requiredTools: guard?.requiredTools || [],
+              repairInstructions: guard?.repairInstructions || 'Run the missing tool calls, then call finalize again.',
+            };
+            if (
+              finalizeRejectionsConsecutive >= MAX_CONSEC_FINALIZE_REJECTIONS ||
+              finalizeRejectionsTotal >= MAX_FINALIZE_REJECTIONS
+            ) {
+              stoppedReason = `verification_failed:${finalizeRejectionsConsecutive}/${finalizeRejectionsTotal}`;
+              verificationStopped = true;
+            }
+          } else {
+            finalizeRejectionsConsecutive = 0;
+          }
+        }
+
         stepRecord.actions.push({ tool: toolName, args: call.function?.arguments || '', observation });
-        messages.push({
+
+        // Feed the observation back as a tool message so the next model
+        // call sees what happened. OpenAI requires tool messages to
+        // reference the originating tool_call_id. formatObservation never
+        // truncates silently: over-cap output becomes an explicit envelope
+        // with a refine instruction, empty output an explicit success note.
+        const toolMessage = {
           role: 'tool',
           tool_call_id: call.id,
           content: formatObservation(observation),
-        });
-        continue;
-      }
+        };
+        if (toolName === 'web_search' && !toolFailed) {
+          searchSources?.prepare(observation, toolMessage, DEFAULT_OBS_MAX_CHARS);
+        }
+        messages.push(toolMessage);
+        const obsContent = toolMessage.content;
+        if (verificationStopped) break;
 
-      // A3: one-shot fallback to a compatible alternative tool on a hard error
-      // (not abort/finalize). If the alternative succeeds, we use its result and
-      // the failure is never counted. Same args; the alternative's own arg
-      // validation protects against schema mismatches. SIRAGPT_TOOL_FALLBACK=0
-      // disables.
-      if (
-        dispatch.error
-        && toolName !== 'finalize'
-        && isParallelSafeTool(toolName, registry)
-        && !TOOL_FALLBACK_DISABLED
-        && !/abort/i.test(String(dispatch.error))
-      ) {
-        const altName = fallbackToolFor(toolName);
-        if (altName && altName !== toolName && isParallelSafeTool(altName, registry)
-            && !exhaustedTools.has(altName) && registry.some((t) => t && t.name === altName)) {
+        // A project conflict can terminate the turn with an explicit failure
+        // before subsequent calls in this same model response can run.
+        const resolveOutcome = toolFailed ? resolveToolInterruption : resolveToolCompletion;
+        if (toolName !== 'finalize' && typeof resolveOutcome === 'function' && !ctx?.signal?.aborted) {
+          let completion = null;
           try {
-            const altDispatch = await dispatchTool(registry, altName, call.function?.arguments, ctx);
-            if (altDispatch && !altDispatch.error && !isReportedToolFailure(altDispatch.result)) {
-              console.log(`[react-agent] tool fallback ${toolName} → ${altName} recovered (step ${step})`);
-              const altResult = (altDispatch.result && typeof altDispatch.result === 'object' && !Array.isArray(altDispatch.result))
-                ? { ...altDispatch.result, _recovered_from: toolName, _recovered_via: altName }
-                : altDispatch.result;
-              dispatch = { result: altResult };
-            }
-          } catch (_fallbackErr) { /* keep the original error */ }
-        }
-      }
-
-      let observation = dispatch.error
-        ? { error: dispatch.error }
-        : dispatch.result;
-      const toolFailed = Boolean(dispatch.error) || isReportedToolFailure(dispatch.result);
-      if (toolFailed && observation && typeof observation === 'object' && !observation.error) {
-        // Keep code, remediation, MCP content and any partial evidence intact,
-        // while exposing the failure to existing trace/finalization consumers.
-        observation = { ...observation, error: 'tool_reported_failure' };
-      }
-
-      // Track consecutive tool errors per tool to prevent infinite loops.
-      // Transient blips weigh a fraction so a flaky upstream isn't retired as
-      // fast as a deterministically broken tool (see classifyToolError).
-      if (toolName !== 'finalize' && ctx?.toolFailureCircuit) {
-        const rec = ctx.toolFailureCircuit.record(circuitSessionKeyOf(ctx), toolName, {
-          ok: !toolFailed,
-          transient: toolFailed && classifyToolError(dispatch.error || dispatch.result) === 'transient',
-          argsKey: dupSig || call.function?.arguments,
-          unknownTool: Boolean(dispatch.error && String(dispatch.error).startsWith('unknown_tool')),
-        });
-        if (rec.opened && rec.scope === 'session') {
-          forceFinalize = true;
-          stoppedReason = 'tool_circuit_open';
-          observation = {
-            error: 'tool_circuit_open',
-            code: rec.code,
-            tool: toolName,
-            message: rec.label,
-            detector: rec.detector || undefined,
-          };
-        }
-      }
-
-      if (toolFailed) {
-        const errWeight = classifyToolError(dispatch.error || dispatch.result) === 'transient' ? TRANSIENT_TOOL_ERROR_WEIGHT : 1;
-        const errCount = (toolErrorBudget.get(toolName) || 0) + errWeight;
-        toolErrorBudget.set(toolName, errCount);
-        if (errCount >= MAX_TOOL_ERRORS && toolName !== 'finalize') {
-          // Degrade gracefully instead of dead-ending the task: declare the
-          // tool unavailable and let the model finalize from what it has. The
-          // finalize guard waives this tool (see unavailableTools below) so a
-          // required-but-broken tool no longer blocks termination.
-          exhaustedTools.add(toolName);
-          stoppedReason = `tool_unavailable:${toolName}`;
-          const failures = Math.round(errCount);
-          observation = {
-            error: 'tool_unavailable',
-            tool: toolName,
-            failures,
-            lastError: observation.error,
-            message: `The tool "${toolName}" failed ${failures} times in a row and is now unavailable. Stop calling it. Provide the best possible answer to the user directly (use other tools or your own reasoning), then call finalize.`,
-          };
-        }
-      } else {
-        toolErrorBudget.delete(toolName);
-        // A successful non-finalize tool call is genuine progress: reset the
-        // consecutive finalize-rejection counter so a run that keeps moving
-        // forward is only ever stopped by the absolute cap, never the soft one.
-        if (toolName !== 'finalize') {
-          let newEvidence = true;
-          // A first explicit no-op can answer a question. Repeating exactly
-          // that result (even with churned arguments) is not new progress.
-          // Do not infer no-progress from generic success or nested fields.
-          if (dispatch.result?.ok === true && dispatch.result?.changed === false) {
-            try {
-              const fingerprint = createHash('sha256')
-                .update(toolName + ':' + stableSchemaKey(dispatch.result)).digest('hex');
-              newEvidence = !noProgressEvidence.has(fingerprint);
-              if (newEvidence && noProgressEvidence.size >= 100) {
-                noProgressEvidence.delete(noProgressEvidence.values().next().value);
-              }
-              noProgressEvidence.add(fingerprint);
-            } catch { /* Unserializable evidence is not proof of repetition. */ }
-          } else if (dispatch.result?.ok === true && dispatch.result?.changed === true) {
-            noProgressEvidence.clear();
+            completion = await resolveOutcome({
+              toolName, result: observation, ctx,
+              steps: steps.concat([stepRecord]),
+              remainingToolNames: toolCalls.slice(toolCalls.indexOf(call) + 1).map(item => item.function?.name),
+            });
+          } catch { /* No trusted completion: retain the normal verification path. */ }
+          if (!ctx?.signal?.aborted && typeof completion?.finalAnswer === 'string' && completion.finalAnswer.trim()
+              && typeof completion.stoppedReason === 'string' && completion.stoppedReason) {
+            finalAnswer = completion.finalAnswer;
+            stoppedReason = completion.stoppedReason;
+            completionMetadata = completion.metadata || null;
+            finalized = true;
+            break;
           }
-          if (newEvidence) finalizeRejectionsConsecutive = 0;
         }
-      }
 
-      if (toolName === 'finalize' && !toolFailed && typeof finalizeGuard === 'function') {
-        const proposedAction = { tool: toolName, args: call.function?.arguments || '', observation };
-        const proposedSteps = steps.concat([{ ...stepRecord, actions: stepRecord.actions.concat([proposedAction]) }]);
-        const guard = await runFinalizeGuard(step, {
-          answer: dispatch.result?.answer || '',
-          confidence: dispatch.result?.confidence || null,
-          steps: proposedSteps,
-          currentStep: stepRecord,
-          unavailableTools: Array.from(exhaustedTools),
-          ctx,
-        });
-        if (ctx?.signal?.aborted) {
-          stoppedReason = 'aborted';
-          observation = { error: 'verification_cancelled' };
-          verificationStopped = true;
-        } else if (guard?.ok !== true) {
-          finalizeRejectionsTotal += 1;
-          finalizeRejectionsConsecutive += 1;
-          lastRejectedDraft = { answer: dispatch.result?.answer || '', guard };
-          observation = {
-            error: 'finalize_guard_failed',
-            message: guard?.message || 'Finalization blocked by execution policy.',
-            missingTools: guard?.missingTools || [],
-            requiredTools: guard?.requiredTools || [],
-            repairInstructions: guard?.repairInstructions || 'Run the missing tool calls, then call finalize again.',
-          };
-          if (
-            finalizeRejectionsConsecutive >= MAX_CONSEC_FINALIZE_REJECTIONS ||
-            finalizeRejectionsTotal >= MAX_FINALIZE_REJECTIONS
-          ) {
-            stoppedReason = `verification_failed:${finalizeRejectionsConsecutive}/${finalizeRejectionsTotal}`;
-            verificationStopped = true;
+        // Remember successful read-only results so an identical repeat can be
+        // served from cache (see the duplicate short-circuit above).
+        if (!toolFailed && toolName !== 'finalize' && isCacheableTool(toolName, registry)
+            && !(observation && typeof observation === 'object' && observation.error)) {
+          if (dupCallCache.size >= DUP_CALL_CACHE_MAX) {
+            dupCallCache.delete(dupCallCache.keys().next().value);
           }
-        } else {
-          finalizeRejectionsConsecutive = 0;
+          dupCallCache.set(dupSig, { step, content: obsContent });
+        }
+
+        if (toolName === 'finalize' && !toolFailed && !observation.error) {
+          finalAnswer = dispatch.result?.answer || '';
+          if (stoppedReason !== 'tool_circuit_open') stoppedReason = 'finalized';
+          finalized = true;
+          break;
         }
       }
-
-      stepRecord.actions.push({ tool: toolName, args: call.function?.arguments || '', observation });
-
-      // Feed the observation back as a tool message so the next model
-      // call sees what happened. OpenAI requires tool messages to
-      // reference the originating tool_call_id. formatObservation never
-      // truncates silently: over-cap output becomes an explicit envelope
-      // with a refine instruction, empty output an explicit success note.
-      const obsContent = formatObservation(observation);
-      messages.push({
-        role: 'tool',
-        tool_call_id: call.id,
-        content: obsContent,
-      });
-      if (verificationStopped) break;
-
-      // Remember successful read-only results so an identical repeat can be
-      // served from cache (see the duplicate short-circuit above).
-      if (!toolFailed && toolName !== 'finalize' && isCacheableTool(toolName, registry)
-          && !(observation && typeof observation === 'object' && observation.error)) {
-        if (dupCallCache.size >= DUP_CALL_CACHE_MAX) {
-          dupCallCache.delete(dupCallCache.keys().next().value);
-        }
-        dupCallCache.set(dupSig, { step, content: obsContent });
-      }
-
-      if (toolName === 'finalize' && !toolFailed && !observation.error) {
-        finalAnswer = dispatch.result?.answer || '';
-        if (stoppedReason !== 'tool_circuit_open') stoppedReason = 'finalized';
-        finalized = true;
-        break;
-      }
+    } finally {
+      reads.close();
     }
 
     steps.push(stepRecord);
@@ -2200,7 +2296,8 @@ async function run(openai, opts) {
     };
   }
 
-  return { finalAnswer, steps, stoppedReason, exhaustedTools: Array.from(exhaustedTools), unverifiedDraft, modelError };
+  return { finalAnswer, steps, stoppedReason, exhaustedTools: Array.from(exhaustedTools), unverifiedDraft, modelError,
+    ...(completionMetadata ? { completionMetadata } : {}) };
 }
 
 module.exports = {

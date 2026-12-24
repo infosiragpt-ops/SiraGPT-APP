@@ -3,9 +3,16 @@
 import * as React from "react"
 import { createPortal } from "react-dom"
 import { Globe, X, Search, Check, ExternalLink, Brain } from "lucide-react"
+import { useTranslations } from "next-intl"
+import { publicLink } from "@/lib/chat/browser-reader"
+import { readerCoverage, withheldSourceLinks, type ReaderCoverage } from "@/lib/chat/reader-sources"
 import { cn } from "@/lib/utils"
 
 export type ChipSource = {
+  readerIndex?: number
+  urlWithheld?: boolean
+  contextIncluded?: boolean
+  truncated?: boolean
   title: string
   url: string
   snippet?: string
@@ -14,6 +21,7 @@ export type ChipSource = {
 }
 
 export type ChipActivity = {
+  readerCoverage?: ReaderCoverage
   provider?: string
   query?: string
   elapsedMs?: number
@@ -57,32 +65,21 @@ interface SourcesChipProps {
 }
 
 export function domainOf(s: ChipSource): string {
-  if (s.domain) return s.domain
-  try {
-    return new URL(s.url).hostname.replace(/^www\./, "")
-  } catch {
-    return ""
-  }
+  const href = safeHref(s.url)
+  return href ? new URL(href).hostname.replace(/^www\./, "") : ""
 }
 
-function faviconUrl(domain: string): string {
-  if (!domain) return ""
-  return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=64`
-}
-
-/**
- * Sources come from untrusted web-search results. Only allow http(s) URLs so a
- * malicious result can't smuggle a `javascript:`/`data:` scheme into an anchor
- * href and run script on click. Returns null for anything unsafe/unparseable.
- */
 export function safeHref(url: unknown): string | null {
-  if (typeof url !== "string" || url.length === 0) return null
-  try {
-    const parsed = new URL(url)
-    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null
-  } catch {
-    return null
-  }
+  return typeof url === "string" ? publicLink(url) : null
+}
+
+export function visibleSources(sources: ChipSource[]) {
+  const items = Array.isArray(sources) ? sources.filter(Boolean) : []
+  const withheld = withheldSourceLinks(items)
+  const plain = (value?: string) => typeof value === "string" && !/https?:\/\/|[?&]\S+=/i.test(value) ? value : ""
+  return items.map((item, i) => withheld.has(i)
+    ? { ...item, url: "", urlWithheld: true, title: plain(item.title), snippet: plain(item.snippet) }
+    : item)
 }
 
 export function formatElapsed(ms?: number): string {
@@ -91,32 +88,80 @@ export function formatElapsed(ms?: number): string {
   return `${secs}s`
 }
 
-/** Small favicon with a graceful fallback to a globe glyph. */
+// Rendering a transcript or opening the drawer must never disclose the
+// selected domains to a third-party icon service.
 export function Favicon({ domain, size = 16 }: { domain: string; size?: number }) {
-  const [failed, setFailed] = React.useState(false)
-  const src = faviconUrl(domain)
-  if (failed || !src) {
-    return (
-      <span
-        className="flex items-center justify-center rounded-full bg-muted text-muted-foreground"
-        style={{ width: size, height: size }}
-      >
-        <Globe style={{ width: size * 0.7, height: size * 0.7 }} />
-      </span>
-    )
-  }
+  const initial = /^[a-z0-9]/i.exec(domain)?.[0].toUpperCase()
   return (
-    <img
-      src={src}
-      alt=""
-      width={size}
-      height={size}
-      loading="lazy"
-      onError={() => setFailed(true)}
-      className="rounded-full bg-white object-contain"
-      style={{ width: size, height: size }}
-    />
+    <span aria-hidden="true" className="inline-flex shrink-0 items-center justify-center rounded-full bg-muted font-semibold leading-none text-foreground"
+      style={{ width: size, height: size, fontSize: Math.round(size * .62) }}>
+      {initial || <Globe style={{ width: size * .7, height: size * .7 }} />}
+    </span>
   )
+}
+
+function Coverage({ value }: { value: ReaderCoverage }) {
+  const t = useTranslations("reader")
+  const { requested, fetched, partial, skipped } = value
+  const failed = requested - fetched - skipped
+  const details = [
+    t("coverage", { requested, fetched }),
+    partial > 0 && t("partial", { count: partial }),
+    failed > 0 && t("failedPages", { count: failed }),
+    skipped > 0 && t("skipped", { count: skipped }),
+  ]
+  return <span role="status" data-testid="reader-coverage" className="basis-full text-sm text-muted-foreground">
+    {details.filter(Boolean).join(" · ")}
+  </span>
+}
+
+export function ReaderReport({ coverage, sources }: { coverage: ReaderCoverage; sources: ChipSource[] }) {
+  const t = useTranslations("reader")
+  // The gateway reads at most five pages. Never allocate rows from an
+  // unbounded count in restored metadata or label unknown ordinals.
+  const numbered = coverage.requested <= 5 && sources.every(source =>
+    Number.isSafeInteger(source.readerIndex) && source.readerIndex! > 0 &&
+    source.readerIndex! <= coverage.requested - coverage.skipped)
+  return <section className="px-5 py-4">
+    <h3 className="mb-2 text-sm font-semibold">{t("readReport")}</h3>
+    {numbered ? (
+      <ol className="flex flex-col gap-2">
+        {Array.from({ length: coverage.requested }, (_, i) => {
+          const index = i + 1
+          const match = sources.find(source => source.readerIndex === index)
+          const status = match ? match.truncated ? "partLabel" : "readOK"
+            : index > coverage.requested - coverage.skipped ? "readLimit" : "readMissing"
+          return <li className="flex flex-wrap items-center justify-between gap-x-2 text-sm" key={index}>
+            <span>{t("numberLabel", { index })}</span>
+            <span className={cn("rounded-md bg-muted px-2 py-1 text-xs text-muted-foreground",
+              status === "readOK" && "bg-blue-500/10 text-blue-700 dark:text-blue-300")}>{t(status)}</span>
+          </li>
+        })}
+      </ol>
+    ) : <Coverage value={coverage} />}
+  </section>
+}
+
+export function SourceCount({ sources }: { sources: ChipSource[] }) {
+  const t = useTranslations("reader")
+  const total = sources.length
+  if (!total || !sources.every(s => typeof s.contextIncluded === "boolean")) {
+    return <>{t("resultsFound", { total })}</>
+  }
+  return <>{t("contextSummary", { included: sources.filter(s => s.contextIncluded).length, total })}</>
+}
+
+export function ReaderLabel({ source, order }: { source: ChipSource; order: number }) {
+  const t = useTranslations("reader")
+  const prepared = typeof source.contextIncluded === "boolean"
+  const index = source.readerIndex && Number.isSafeInteger(source.readerIndex) && source.readerIndex > 0
+    ? source.readerIndex : source.urlWithheld || prepared ? order : null
+  if (!index) return null
+  return <span className="min-w-0">
+    {t("numberLabel", { index })}{source.truncated ? " · " + t("partLabel") : ""} ·{" "}
+    {prepared && <>{t(source.contextIncluded ? "preparedResult" : "otherResult")} · </>}
+    {source.urlWithheld && <span>{t("linkUnavailable")}</span>}
+  </span>
 }
 
 export function SourcesChip({ sources, activity, memory, memoryMeta, onOpenSources }: SourcesChipProps) {
@@ -137,10 +182,11 @@ export function SourcesChip({ sources, activity, memory, memoryMeta, onOpenSourc
     return () => window.removeEventListener("keydown", onKey)
   }, [open])
 
-  const safeSources = Array.isArray(sources) ? sources : []
+  const safeSources = React.useMemo(() => visibleSources(sources), [sources])
   const safeMemory = Array.isArray(memory) ? memory : []
   // Show the chip when the turn produced web sources OR recalled memory.
-  if (safeSources.length === 0 && safeMemory.length === 0) return null
+  const coverage = readerCoverage(activity?.readerCoverage, safeSources.length)
+  if (safeSources.length === 0 && safeMemory.length === 0) return coverage ? <Coverage value={coverage} /> : null
 
   const domains = safeSources.map(domainOf)
   const uniqueDomains = Array.from(new Set(domains.filter(Boolean)))
@@ -149,6 +195,10 @@ export function SourcesChip({ sources, activity, memory, memoryMeta, onOpenSourc
   const query = activity?.query || ""
   const hasSources = safeSources.length > 0
   const hasMemory = safeMemory.length > 0
+  const actionLabel = "Ver " + [
+    hasSources && (safeSources.length === 1 ? "1 fuente" : `${safeSources.length} fuentes`),
+    hasMemory && (safeMemory.length === 1 ? "1 recuerdo" : `${safeMemory.length} recuerdos`),
+  ].filter(Boolean).join(" y ")
 
   const drawer =
     mounted && open
@@ -184,7 +234,7 @@ export function SourcesChip({ sources, activity, memory, memoryMeta, onOpenSourc
                 </button>
               </div>
 
-              {/* Thinking / steps */}
+              {coverage ? <ReaderReport coverage={coverage} sources={safeSources} /> : (
               <div className="px-5 py-4">
                 <h3 className="mb-3 text-sm font-medium text-muted-foreground">Pensando</h3>
                 <ol className="relative space-y-4 border-l border-border pl-5">
@@ -219,8 +269,7 @@ export function SourcesChip({ sources, activity, memory, memoryMeta, onOpenSourc
                       <Globe className="h-2.5 w-2.5" />
                     </span>
                     <p className="text-sm text-foreground">
-                      Analizando {sources.length}{" "}
-                      {sources.length === 1 ? "fuente encontrada" : "fuentes encontradas"}
+                      <SourceCount sources={safeSources} />
                     </p>
                   </li>
                   <li className="relative">
@@ -231,14 +280,15 @@ export function SourcesChip({ sources, activity, memory, memoryMeta, onOpenSourc
                   </li>
                 </ol>
               </div>
+              )}
 
               {/* Sources list */}
               <div className="border-t border-border px-5 py-4">
                 <h3 className="mb-3 text-sm font-semibold text-foreground">
-                  Fuentes · {sources.length}
+                  Fuentes · {safeSources.length}
                 </h3>
                 <ul className="space-y-1">
-                  {sources.map((s, i) => {
+                  {safeSources.map((s, i) => {
                     const d = domainOf(s)
                     const href = safeHref(s.url)
                     const inner = (
@@ -248,7 +298,9 @@ export function SourcesChip({ sources, activity, memory, memoryMeta, onOpenSourc
                         </span>
                         <span className="min-w-0 flex-1">
                           <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                            <span className="truncate">{d || "fuente"}</span>
+                            {(s.readerIndex != null || s.urlWithheld || typeof s.contextIncluded === "boolean") &&
+                              <ReaderLabel source={s} order={i + 1} />}
+                            {!s.urlWithheld && <span className="truncate">{d || "fuente"}</span>}
                             {href ? (
                               <ExternalLink className="h-3 w-3 flex-shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
                             ) : null}
@@ -291,14 +343,15 @@ export function SourcesChip({ sources, activity, memory, memoryMeta, onOpenSourc
 
   return (
     <>
+      {coverage && <Coverage value={coverage} />}
       <button
         type="button"
         onClick={() => {
           if (onOpenSources) onOpenSources({ sources: safeSources, activity: activity ?? null, memory: safeMemory, memoryMeta: memoryMeta ?? null })
           else setOpen(true)
         }}
-        title={hasSources ? `Ver ${safeSources.length} fuentes${hasMemory ? ` y ${safeMemory.length} de memoria` : ""}` : `Ver ${safeMemory.length} de memoria`}
-        aria-label={hasSources ? `Ver ${safeSources.length} fuentes${hasMemory ? ` y ${safeMemory.length} memorias` : ""}` : `Ver ${safeMemory.length} memorias`}
+        title={actionLabel}
+        aria-label={actionLabel}
         className={cn(
           "inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2 py-1 text-xs font-medium text-muted-foreground transition-colors",
           "hover:bg-muted hover:text-foreground",

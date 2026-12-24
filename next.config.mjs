@@ -210,14 +210,77 @@ const nextConfig = {
     }
   },
 
-  webpack: (config, { dev }) => {
+  webpack: (config, { dev, isServer, webpack }) => {
+    // Preserve the connector's complete skin and bundled icons, but
+    // serve the app with its own fonts even without external network access.
+    config.module.rules.push({
+      test: /[\\/]@syncfusion[\\/]ej2-base[\\/]styles[\\/]tailwind\.css$/,
+      enforce: 'pre',
+      use: [{ loader: projectRoot + '/scripts/local-spreadsheet-fonts.cjs' }],
+    })
+    if (!isServer) {
+      if (!dev && config.optimization?.splitChunks?.cacheGroups) {
+        // Next's framework and large-library groups retain priority. Only
+        // share small modules used by several routes, keeping the language
+        // grammars out of the initial chat, sign-in and account pages.
+        const shared = (name, test, minChunks = 3) => ({
+          name, test, minChunks, priority: 15, enforce: true, minSize: 0, reuseExistingChunk: true,
+        })
+        Object.assign(config.optimization.splitChunks.cacheGroups, {
+          workspaceUI: shared('ui-primitives', /[\\/]node_modules[\\/](?:@radix-ui|@floating-ui|class-variance-authority|next-themes|react-remove-scroll|react-style-singleton|react-remove-scroll-bar|use-sidecar|aria-hidden)[\\/]/),
+          workspaceIcons: shared('ui-icons', /[\\/]node_modules[\\/]lucide-react[\\/]/),
+          sharedControls: shared('ui-controls', /[\\/]components[\\/]ui[\\/][^\\/]+\.[jt]sx?$/),
+          // Login and public shells use a small subset. Keep the editor
+          // menus, floating controls and icon catalogue off their entry path.
+          baseControls: {
+            ...shared('ui-base', mod => {
+              const file = mod.nameForCondition?.()?.replace(/\\/g, '/') || ''
+              return /\/components\/(?:ui\/(?:button|card|input|label|separator|thinking-indicator)|pensando-bars|claude-asterisk|brand\/sira-mark)\.tsx$/.test(file)
+                || /\/node_modules\/(?:class-variance-authority|@radix-ui\/react-(?:slot|label|separator|primitive|compose-refs))\//.test(file)
+                || /\/lucide-react\/dist\/esm\/(?:createLucideIcon|Icon|defaultAttributes|shared\/src\/utils|icons\/(?:check|arrow-left|eye|eye-off))\.js$/.test(file)
+            }),
+            priority: 16,
+          },
+          // The stream parser otherwise ships in dozens of app chunks.
+          // Download, clipboard and error handling are dependencies of the
+          // common controls, including both static and lazy route entries.
+          sharedUtilities: shared('ui-utilities', /[\\/]lib[\\/](?:utils|native[\\/]clipboard|documents[\\/](?:model|version-error))\.ts$/),
+          sharedRuntime: shared('runtime-common', /[\\/](?:node_modules[\\/]eventsource-parser[\\/]|lib[\\/](?:agents-home-path|sse-client|client-logs|plans-catalog)\.ts$|components[\\/]auth-guard\.tsx$|hooks[\\/]use-mobile\.tsx$)/),
+          sharedWorkspace: shared('workspace-common', /[\\/](?:lib[\\/](?:projects-service|github-service|attachment-url|rich-clipboard)\.ts|components[\\/]office-file-icon\.tsx|backend[\\/]src[\\/]config[\\/]document-batch-policy\.js)$/, 2),
+          sharedDocumentTools: {
+            ...shared('document-tools', /[\\/]lib[\\/]documents[\\/](?:xml-package|epub-package|slide-(?:duplicate|item|insert|frame|picture|order)|word-(?:image-xml|picture|defaults)|workbook-(?:calculation|append)|json-fields|pdf-(?:layout|marks)|studio|presenter)\.ts$/, 2),
+            chunks: 'async',
+          },
+          sharedGrammars: {
+            ...shared('syntax-shared', /[\\/]node_modules[\\/]@shikijs[\\/]langs[\\/]/, 2),
+            chunks: 'async',
+          },
+        })
+      }
+      // The client bundle targets Next's modern browsers (all support ES2017
+      // async functions). Webpack uses an async wrapper for noVNC's top-level
+      // codec probe even when static module top-level await isn't available.
+      config.output.environment = { ...config.output.environment, asyncFunction: true }
+      // PptxGenJS declares node:fs and node:https as browser:false. Webpack
+      // handles the URI scheme before reading that map. Resolve just those
+      // optional Node imports inside this package to their browser:false names.
+      config.plugins.push(new webpack.NormalModuleReplacementPlugin(/^node:(fs|https)$/, resource => {
+        if (/[\\/]pptxgenjs[\\/]dist$/.test(resource.context)) {
+          resource.request = resource.request.slice("node:".length)
+        }
+      }))
+    }
     // pdfjs-dist (used by react-pdf) optionally requires the Node-only
     // `canvas` package on the server. We use react-pdf only in client
     // components, so aliasing it to `false` prevents a "Module not found:
     // Can't resolve 'canvas'" build warning without affecting runtime.
+    // Similarly, unzipper >=0.12 (pulled via exceljs during SSR bundling of
+    // lib/xlsx-client.ts) lazily requires the optional `@aws-sdk/client-s3`
+    // inside Open.s3_v3(), which neither exceljs nor SiraGPT uses.
     config.resolve.alias = {
       ...config.resolve.alias,
       canvas: false,
+      '@aws-sdk/client-s3': false,
     }
     // Inline eval-source-maps in dev push individual chunks past 7 MB,
     // which the Replit preview proxy truncates at ~1 MB. That truncation

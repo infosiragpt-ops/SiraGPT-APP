@@ -161,9 +161,17 @@ function classifyResumeCursor({ cursor = 0, events = [], lastEventSeq = 0 } = {}
   };
 }
 
+// Keep the full log on disk, but a terminal (or cancellation) from an
+// earlier attempt must not close a new stream or show as its last error.
+function currentAttemptEvents(events) {
+  const ordered = sortEventsBySeq(events);
+  const boundary = ordered.findLastIndex(event => event?.type === 'repair_attempt' && event.status === 'queued');
+  return boundary < 0 ? ordered : ordered.slice(boundary);
+}
+
 function selectResumeEvents(events, cursor) {
   const sinceSeq = Math.max(0, Number(cursor) || 0);
-  const pending = sortEventsBySeq(events).filter((event) => eventSeq(event) > sinceSeq);
+  const pending = currentAttemptEvents(events).filter((event) => eventSeq(event) > sinceSeq);
   const nonTerminal = pending.filter((event) => !isTerminalResumeEvent(event));
   const terminals = pending.filter(isTerminalResumeEvent);
   const lastTerminal = terminals.length ? terminals[terminals.length - 1] : null;
@@ -172,7 +180,7 @@ function selectResumeEvents(events, cursor) {
 
 function hasAckedTerminal(events, cursor) {
   const sinceSeq = Math.max(0, Number(cursor) || 0);
-  return sortEventsBySeq(events).some((event) => (
+  return currentAttemptEvents(events).some((event) => (
     isTerminalResumeEvent(event) && eventSeq(event) > 0 && eventSeq(event) <= sinceSeq
   ));
 }
@@ -188,7 +196,7 @@ function skippedAckedEvents(events, cursor) {
 function resolveTaskLastError(task) {
   if (!task || typeof task !== 'object') return null;
 
-  const events = Array.isArray(task.events) ? task.events : [];
+  const events = currentAttemptEvents(task.events);
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const evt = events[i];
     if (!evt || (evt.type !== 'error' && evt.type !== 'run.failed')) continue;

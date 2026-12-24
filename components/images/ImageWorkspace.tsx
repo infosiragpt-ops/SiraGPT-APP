@@ -2,30 +2,41 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { ImageModal, type ImageViewerEditRequest } from '@/components/ui/image-modal'
+import { ImageModal, type ImageViewerEditRequest, type ImageViewerOperation } from '@/components/ui/image-modal'
 import { apiClient } from '@/lib/api'
 import { authenticatedFetch } from '@/lib/authenticated-fetch'
 import { downloadBlob } from '@/lib/utils'
-import { imageAssetsFromMessages, imageOriginalChatHref, resolveImageWorkspaceModel, type WorkspaceImage } from '@/lib/image-workspace'
+import { imageAssetsFromMessages, imageOriginalChatHref, type WorkspaceImage } from '@/lib/image-workspace'
 
 interface ImageWorkspaceProps {
   assets: WorkspaceImage[]
   initialAssetId: string
-  selectedModel?: { name: string; provider: string }
   onClose: () => void
   onChanged?: () => void | Promise<void>
   onViewChat?: (asset: WorkspaceImage) => void
   /**
    * Plain lightbox (claude.ai style): the image on a dark backdrop with
    * close/zoom/download only. The edit toolbar (Anotar, Comentar, Quitar
-   * fondo, Borrar, Tamaño) belongs to the image tool, not to a click on a
-   * picture in the conversation.
+   * fondo, Borrar, Tamaño) comes with its Editar button, not with a click on
+   * a picture in the conversation.
    */
   viewOnly?: boolean
+  /** From the lightbox to the edit tools (the host lifts `viewOnly`). */
+  onStartEditing?: () => void
+  initialMode?: ImageViewerOperation
+  initialEraseTool?: 'box' | 'brush'
+}
+
+const isImageFormat = (ratio?: string) => /^(1:1|2:3|3:2|3:4|4:3|9:16|16:9)$/.test(ratio || '')
+
+function sameProportions(ratio: string | undefined, asset: WorkspaceImage, edit: ImageViewerEditRequest) {
+  const [w, h] = String(ratio || '').split(':').map(Number)
+  const source = asset.width && asset.height ? asset.width / asset.height : edit.sourceRatio
+  return Boolean(source && w && h && Math.abs(Math.log(source / (w / h))) < 0.02)
 }
 
 /** Both entry points use the same source-bound requests and persisted versions. */
-export default function ImageWorkspace({ assets, initialAssetId, selectedModel, onClose, onChanged, onViewChat, viewOnly = false }: ImageWorkspaceProps) {
+export default function ImageWorkspace({ assets, initialAssetId, onClose, onChanged, onViewChat, viewOnly = false, onStartEditing, initialMode, initialEraseTool }: ImageWorkspaceProps) {
   const router = useRouter()
   const [images, setImages] = useState(assets)
   const [activeId, setActiveId] = useState(initialAssetId)
@@ -47,9 +58,13 @@ export default function ImageWorkspace({ assets, initialAssetId, selectedModel, 
     if (inFlight.current) throw new Error('Espera a que termine la edición actual.')
     if (!asset.fileId || !asset.chatId) throw new Error('Abre el chat original para recuperar la referencia de esta imagen.')
     inFlight.current = true
+    // A named format («16:9») extends the picture with the image model; exact
+    // pixels, or the proportions it already has, only rescale the file.
+    const extendsCanvas = edit.operation === 'resize' && isImageFormat(edit.aspectRatio)
+      && !sameProportions(edit.aspectRatio, asset, edit)
     try {
       let response: any
-      if (edit.operation === 'annotate' || edit.operation === 'comment' || (edit.operation === 'resize' && edit.width && edit.height)) {
+      if (edit.operation === 'annotate' || edit.operation === 'comment' || (edit.operation === 'resize' && edit.width && edit.height && !extendsCanvas)) {
         response = await apiClient.saveImageAsset(asset.fileId, {
           chatId: asset.chatId, messageId: asset.messageId,
           operation: edit.operation as 'annotate' | 'comment' | 'resize',
@@ -57,12 +72,11 @@ export default function ImageWorkspace({ assets, initialAssetId, selectedModel, 
           width: edit.width, height: edit.height,
         })
       } else {
-        const choice = resolveImageWorkspaceModel(asset, selectedModel)
         response = await apiClient.generateImage({
-          ...choice, chatId: asset.chatId, fileId: asset.fileId,
+          chatId: asset.chatId, fileId: asset.fileId,
           operation: edit.operation === 'resize' ? 'reframe' : 'edit',
           prompt: edit.prompt,
-          aspectRatio: edit.aspectRatio || (/^(1:1|3:4|4:3|9:16|16:9)$/.test(asset.aspectRatio || '') ? asset.aspectRatio : undefined),
+          aspectRatio: edit.aspectRatio || (isImageFormat(asset.aspectRatio) ? asset.aspectRatio : undefined),
           background: edit.operation === 'remove-background' ? 'transparent' : undefined,
           quality: edit.quality || asset.quality,
           imageCount: 1, selection: edit.selection, maskDataUrl: edit.maskDataUrl,
@@ -114,6 +128,9 @@ export default function ImageWorkspace({ assets, initialAssetId, selectedModel, 
   return <ImageModal
     isOpen onClose={onClose}
     viewOnly={viewOnly}
+    onStartEditing={onStartEditing}
+    initialMode={initialMode}
+    initialEraseTool={initialEraseTool}
     images={images}
     selectedIndex={Math.max(0, images.findIndex(asset => asset.id === activeId))}
     onSelect={index => setActiveId(images[index].id)}

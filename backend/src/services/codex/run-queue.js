@@ -99,13 +99,15 @@ function normaliseResumeSnapshot(value) {
   return { sessionId, cursorSeq, checkpointSha };
 }
 
-async function enqueueCodexRun({ runId, jobId, resumeSnapshot } = {}, opts = {}) {
+async function enqueueCodexRun({ runId, jobId, resumeSnapshot, disableMemory } = {}, opts = {}) {
   if (!runId) throw new Error('runId is required');
   const q = getCodexQueue();
   const resume = normaliseResumeSnapshot(resumeSnapshot);
   return q.add(
     'codex-run',
-    { runId, ...(resume ? { resumeSnapshot: resume } : {}) },
+    // Recovery can re-enqueue just a run id after the original job was
+    // lost. Missing or malformed policy must not drop a previous veto.
+    { runId, disableMemory: disableMemory !== false, ...(resume ? { resumeSnapshot: resume } : {}) },
     { jobId: jobId || opts.jobId || String(runId), priority: opts.priority },
   );
 }
@@ -229,11 +231,25 @@ function createDefaultCodexJobHandler({ env = process.env, processRun } = {}) {
   const adapter = assertImplementerAdapterConfigured(env);
   const capturedEnv = env === process.env ? null : Object.freeze({ ...env });
   const runJob = processRun || ((args) => require('./run-processor').processCodexRunJob(args));
-  return (job) => {
+  return async (job) => {
     const sourceEnv = capturedEnv || process.env;
     const jobEnv = Object.freeze({ ...sourceEnv, [IMPLEMENTER_ADAPTER_ENV]: adapter.id });
+    const runId = job.data?.runId;
+    // A live lock on another replica prevents boot recovery. If its worker
+    // actually disappears, BullMQ redelivers this job after detecting a stall.
+    // Recover only its matching database claim before considering execution.
+    if (job.stalledCounter > 0 && job.id && runId) {
+      const { recoverCodexRunsAfterBoot } = require('./boot-recovery');
+      await recoverCodexRunsAfterBoot({ env: jobEnv, stalledJob: { runId, jobId: String(job.id) } });
+    }
     return runJob({
-      runId: job.data?.runId,
+      runId,
+      ...(job.id ? { jobId: String(job.id) } : {}),
+      disableMemory: job.data?.disableMemory !== false,
+      recordPlanCheck: async planCheckedAt => {
+        await job.updateData({ ...job.data, planCheckedAt });
+        return true;
+      },
       resumeSnapshot: normaliseResumeSnapshot(job.data?.resumeSnapshot),
       env: jobEnv,
     });
@@ -277,7 +293,7 @@ function startCodexWorker({ env = process.env, processor } = {}) {
   return worker;
 }
 
-/** Look up a job by runId (jobId === runId). Returns the job or null. */
+/** Use the persisted delivery id. Only the first attempt uses the run id. */
 async function peekCodexJob(runId) {
   if (!runId) return null;
   return getCodexQueue().getJob(String(runId)).catch(() => null);
@@ -291,8 +307,10 @@ const LIVE_JOB_STATES = new Set(['waiting', 'active', 'delayed', 'prioritized', 
  * it as such made boot-recovery skip re-enqueues and resumed runs sat 'queued'
  * forever (BullMQ also silently ignores q.add with an existing jobId).
  */
-async function peekLiveCodexJob(runId) {
-  const job = await peekCodexJob(runId);
+async function peekLiveCodexJob(jobId) {
+  // A failed lookup is not evidence of a missing worker. Propagate to the
+  // sweep so it leaves this run alone instead of issuing a second claim.
+  const job = await getCodexQueue().getJob(String(jobId));
   if (!job) return null;
   try {
     const state = typeof job.getState === 'function' ? await job.getState() : null;

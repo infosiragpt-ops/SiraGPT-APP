@@ -1,0 +1,117 @@
+import { imageAssetsFromMessages } from "@/lib/image-workspace"
+import { isImageAnalysisPrompt } from "@/lib/ai-service"
+import { asksForWords, linkedPictures, pictureOrdinal, pictureRequest, saysHowItShouldBe, turnsIntoText } from "../../backend/src/services/media/media-request"
+
+/**
+ * What the words alone say, for when the picked model did not answer
+ * (picture-intent.ts). «quiero que sea rectángulo para portada de Facebook»,
+ * «cambia el título», «más grande el logo»: right after an image answer, the
+ * message edits that image. Only clear edits count here; the normal chat
+ * answers everything else, and it sees the picture.
+ */
+const OTHER_DELIVERABLE_RE =
+  /\b(?:word|docx|excel|xlsx|pdf|ppt|pptx|powerpoint|presentacion(?:es)?|diapositivas?|documento|informe|reporte|tabla|codigo|html|pagina web|sitio web|videos?|audio|cancion|musica|voz|correo|email|busca(?:r|me)?|investiga|transcri\w+|articulo|caption|copy|descripcion|post para)\b/
+const QUESTION_RE = /[?¿]|^(?!donde .*\bpon(?:le|lo|la)?\b)(?:que|cual|como|cuando|cuanto|donde|quien|por que|what|how|why|who|when)\b(?!\s+(?:sea|quede|tenga|diga|este|se vea|el|la|los|las)\b)/
+const NEW_THING_RE =
+  /\b(?:crea|creame|genera|generame|dibuja|dibujame|disena|disename|haz|hazme|create|generate|draw|make)\s+(?:un|una|unos|unas|otro|otra|a|an|another|\d+)\s/
+const FORMAT_RE =
+  /\b(?:rectang\w+|horizontal|vertical|cuadrad[oa]|panoramic[oa]|a?portada|banner|cabecera|historia|story|miniatura|\d{1,2}:\d{1,2}|mas (?:anch[oa]|alt[oa]|larg[oa]|grande|pequen[oa]))\b/
+const FORMAT_LEAD_RE =
+  /^(?:(?:ahora|pero|y|mejor|ok|vale|si|listo|bien)[\s,]+)*(?:(?:quiero|necesito|quisiera|prefiero|me gustaria)\s+que\s+(?:sea|este|quede|tenga|fuera|estuviera|quedara|tuviera)|que (?:sea|quede|este|tenga)|(?:lo|la) (?:quiero|necesito)|hazl[oa]|ponl[oa]|pasal[oa]|adaptal[oa]|conviertel[oa]|dejal[oa]|en|para|como)\b/
+const EDIT_LEAD_RE =
+  /^(?:(?:ahora|pero|y|mejor|ok|vale|si|listo|bien|por favor|porfavor|me gusta)[\s,]+)*(?:pero\s+)?(?:cambia(?:le|lo|la)?|modifica(?:le|lo|la|me)?|edita(?:le|lo|la|me)?|retoca(?:le|lo|la|me)?|transforma(?:lo|la)?|vuelve(?:lo|la)?|quita(?:le|lo|la)?|elimina(?:le|lo|la)?|borra(?:le|lo|la)?|agrega(?:le|lo|la)?|anade(?:le|lo|la)?|pon(?:le|lo|la)|coloca(?:le|lo|la)?|mete(?:le|lo|la)?|hazl[oa]|mejora(?:lo|la)?|arregla(?:lo|la)?|saca(?:le|lo|la)|corrige(?:lo|la)?|ajusta(?:lo|la)?|aumenta|reduce|centra(?:lo|la)?|mueve(?:lo|la)?|reemplaza|sustituye|recorta(?:lo|la)?|adapta(?:lo|la)?|conviertel[oa]|aclara(?:lo|la)?|oscurece(?:lo|la)?|pinta(?:le|lo|la)?|usa|mas|menos|sin|con|lo mismo|no me gustan? (?:el|la|los|las)|en estilo|estilo|change|edit|modify|retouch|transform|turn it|remove|add|put|replace|make it|fix|move|crop|resize)\b/
+const DIRECT_CLITIC_EDIT_RE =
+  /^(?:(?:ahora|pero|y|mejor|ok|vale|si|listo|bien|por favor|porfavor)[\s,]+)*(?:mejoral[oa]|modifica(?:le|lo|la)|edita(?:le|lo|la)|retoca(?:le|lo|la)|transforma(?:lo|la)|vuelve(?:lo|la)|ponle|quitale|cambiale|agregale|anadele|borrale|eliminale|hazl[oa]|conviertel[oa]|adaptal[oa]|recortal[oa]|pinta(?:le|lo|la))\b/
+const PICTURE_PART_RE =
+  /\b(?:imagen|foto|diseno|fondo|color(?:es)?|logo|titulo|texto|letras?|tipografia|fuente|borde|marco|sombra|luz|brillo|contraste|estilo|tamano|rojo|roja|azul|celeste|verde|amarill[oa]|naranja|morad[oa]|rosad[oa]|negr[oa]|blanc[oa]|gris|dorad[oa]|oscur[oa]|clar[oa]|grande|pequen[oa]|acuarela|anime|cartoon|caricatura|pixel|3d|realista|fotorrealista|ilustracion|oleo|blanco y negro|sepia|vintage|neon|cyberpunk|minimalista|playa|bosque|noche|dia|atardecer|cielo|sol|luna|sombrero|lentes|gafas|ropa|vestido|traje|pose|cara|rostro|sonrisa|ojos|pelo|cabello|persona|animal|escena|paisaje|background|colou?r|title|text|font|darker|lighter|bigger|smaller|style|hat|glasses|beach|night|sunset|blue|red|green|yellow|black|white|pink|purple|orange|brown|gold(?:en)?)\b/
+// «mejora el texto de mi ensayo», «más texto a la explicación»: a text of the person or of the chat.
+const NON_IMAGE_EDIT_RE =
+  /\b(?:cambia de tema|de tema|el tema|mi letra|(?:textos?|titulos?|letras?|fuente|estilo) (?:del?|en|al?) (?:(?:mi|la|el|tu|su|est[ea]) )?(?:ensayo|carta|tesis|tesina|monografia|redaccion|explicacion|respuesta|resumen|curriculum|cv|cuento|poema|parrafos?|discurso|guion))\b/
+// Homework is solved, never redrawn: «hazlo por mí», «ponle nota».
+const HOMEWORK_RE = /\b(?:por mi|paso a paso|notas?|respuestas?|ejercicios?|preguntas?|problemas?|tareas?|examen)\b/
+// «completa el dibujo», «que el perro sea negro», «escribe Feliz Día arriba»
+const WORKS_ON_IT_RE =
+  /\b(?:completa|termina|colorea|regenera|restaura|arregla|une|junta)\w* (?:el|la|los|las|esta|este|estas|estos) (?:\w+ )?(?:dibujos?|imagen(?:es)?|fotos?|logos?|ilustracion(?:es)?|afiches?|carteles?)\b|^(?:haz|deja|pon|pasa|vuelve|convierte)(?:me)? (?:el|la|mi|esta|este) (?:dibujo|imagen|foto|logo|ilustracion|afiche|cartel) (?:en|a|como|estilo|mas|menos|con|sin)\b|^(?:ahora |pero |y )*que (?:(?:diga|lleve)n?|(?:el|la|los|las|su|sus) .{2,40} (?:sean?|tengan?|digan?|lleven?|esten?))\b|\b(?:quiero|necesito) (?:esta?|el|la) (?:misma? )?(?:dibujo|imagen|foto|logo|afiche) (?:con|sin|en|mas|pero)\b|\b(?:primer|segundo|medio) plano\b/
+const WRITES_ON_IT_RE =
+  /^(?:escrib\w+|pon\w*|coloca\w*|traduce\w*|define|write|put|donde)\b.*\b(?:arriba|abajo|encima|debajo|centro|medio|esquina|fondo|titulo|letras?|bordes?|afiche|cartel|logo|top|bottom|pon(?:le|lo|la)?)\b/
+
+function normalize(text: string): string {
+  return String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\s+/g, " ").trim()
+}
+
+// «¿podrías quitarle el fondo?», «quiero que le pongas un sombrero», «¿lo
+// puedes hacer en azul?»: the order that the courtesy carries.
+const COURTESY_RE =
+  /^[¿¡\s]*(?:(?:hola|oye|por favor|porfa\w*|y|ahora|ok|pero|entonces|bueno|ya)[\s,]+)*(?:(l[oae]s?|se)\s+)?(?:(?:me |nos )?(?:puedes?|podrias?|podras|podriamos|podemos)|(?:quiero|quisiera|necesito|me gustaria|prefiero)(?: que)?|can (?:you|we)|could you|would you|i (?:want|need)(?: you)? to)\s+(?:(?:por favor|me|nos|please)\s+)*(?:(l[oae]s?|se)\s+)?/
+const SPOKEN_VERBS: Array<[RegExp, string]> = ([
+  ["cambi", "cambia"], ["modifi(?:c|qu)", "modifica"], ["edit", "edita"], ["reto(?:c|qu)", "retoca"], ["transform", "transforma"], ["v(?:o|ue)lv", "vuelve"], ["quit", "quita"], ["elimin", "elimina"], ["borr", "borra"],
+  ["agregu?", "agrega"], ["anad", "anade"], ["pon(?:er|g)", "pon"], ["colo(?:c|qu)", "coloca"], ["met", "mete"], ["ha(?:cer|g)", "haz"], ["mejor", "mejora"], ["arregl", "arregla"], ["sa(?:c|qu)", "saca"], ["corr(?:eg|ij)", "corrige"],
+  ["ajust", "ajusta"], ["aument", "aumenta"], ["redu(?:c|zc)", "reduce"], ["centr", "centra"], ["m(?:o|ue)v", "mueve"], ["reempla[zc]", "reemplaza"], ["sustitu", "sustituye"], ["recort", "recorta"], ["adapt", "adapta"],
+  ["conv(?:e|ie)rt", "convierte"], ["aclar", "aclara"], ["oscure(?:c|zc)", "oscurece"], ["pint", "pinta"], ["us", "usa"], ["escrib", "escribe"],
+] as const).map(([stem, order]) => [new RegExp(`^${stem}(?:ar|er|ir|y?[ae]s?|)(l[oae]s?)?(?=\\s|$)`), order])
+
+const asks = (value: string, text: string): boolean => QUESTION_RE.test(value) && !saysHowItShouldBe(text)
+
+function plainOrder(value: string): string {
+  const polite = COURTESY_RE.exec(value)
+  if (!polite) return value
+  const asked = value.slice(polite[0].length).replace(/[¿?!¡.\s]{1,20}$/, "")
+  if (/^(?:change|edit|modify|retouch|transform|turn|remove|add|put|replace|make|fix|move|crop|resize)\b/.test(asked)) return asked
+  for (const [verb, order] of SPOKEN_VERBS) {
+    const found = verb.exec(asked)
+    const it = found?.[1] || [polite[2], polite[1]].find((word) => word && word !== "se") || ""
+    if (found) return `${order}${it}${asked.slice(found[0].length)}`
+  }
+  return value
+}
+
+/** «¿cuál es la respuesta correcta?», «resuelve el ejercicio», «pásala a texto»: words about the picture, never another one. */
+export function asksAboutPicture(text: string): boolean {
+  const value = normalize(text)
+  if (HOMEWORK_RE.test(value)) return true
+  return !WRITES_ON_IT_RE.test(value) && (isImageAnalysisPrompt(text) || asksForWords(text) || turnsIntoText(text))
+}
+
+export function isImageEditFollowup(text: string): boolean {
+  const value = plainOrder(normalize(text))
+  if (!value || value.split(" ").length > 40) return false
+  if (asks(value, text) || OTHER_DELIVERABLE_RE.test(value) || NEW_THING_RE.test(value) || pictureRequest(text).asks || NON_IMAGE_EDIT_RE.test(value) || asksAboutPicture(text)) return false
+  if (DIRECT_CLITIC_EDIT_RE.test(value) || WORKS_ON_IT_RE.test(value) || WRITES_ON_IT_RE.test(value) || saysHowItShouldBe(text)) return true
+  return (FORMAT_LEAD_RE.test(value) && (FORMAT_RE.test(value) || PICTURE_PART_RE.test(value)))
+    || (EDIT_LEAD_RE.test(value) && (PICTURE_PART_RE.test(value) || FORMAT_RE.test(value)))
+}
+
+/**
+ * True when the user attaches an image directly in normal chat (with zero
+ * manual tool selected) and asks to modify/edit/transform it — e.g.
+ * "quítale el fondo", "ponle un sombrero", "modifícala en estilo acuarela",
+ * "cambia el color del vestido a rojo". Questions/analysis stay on vision chat.
+ */
+export function isAttachedImageEditPrompt(text: string): boolean {
+  const value = plainOrder(normalize(text))
+  if (!value || value.split(" ").length > 50) return false
+  if (asks(value, text) || OTHER_DELIVERABLE_RE.test(value) || NON_IMAGE_EDIT_RE.test(value) || asksAboutPicture(text)) return false
+  if (DIRECT_CLITIC_EDIT_RE.test(value) || WORKS_ON_IT_RE.test(value) || WRITES_ON_IT_RE.test(value) || saysHowItShouldBe(text)) return true
+  if (/^(?:por favor\s+)?(?:edita|modifica|retoca|transforma|convierte|cambia|quita|elimina|borra|agrega|anade|pon(?:me)?|mejora|arregla|restaura|colorea|recorta|une|junta|quiero que mejores|edit|modify|retouch|remove|replace|change|add|make|turn)\b/.test(value)) {
+    return PICTURE_PART_RE.test(value) || FORMAT_RE.test(value) || /\b(?:estas?|las?)\s+(?:\w+ )?(?:imagen(?:es)?|fotos?|fotografias?|ilustracion(?:es)?|calidad)\b/.test(value)
+  }
+  return FORMAT_LEAD_RE.test(value) && (FORMAT_RE.test(value) || PICTURE_PART_RE.test(value))
+}
+
+/**
+ * The picture of the LAST answer, or the one of several that the text names
+ * («la segunda en azul»): a text answer in between ends the edit.
+ */
+export function latestAnswerPicture(messages: any[], text = ""): string | null {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    // The optimistic placeholder of the turn being sent has no content yet.
+    if (String(message?.role || "").toUpperCase() !== "ASSISTANT" || (!message.files?.length && !String(message.content || "").trim())) continue
+    const pictures = [
+      ...imageAssetsFromMessages([message]).map(({ fileId }) => fileId),
+      ...linkedPictures(message.content).filter(({ figure }) => !figure).map(({ id }) => id),
+    ].filter(Boolean)
+    return pictures[pictureOrdinal(text, pictures.length) ?? 0] || null
+  }
+  return null
+}

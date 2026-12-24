@@ -31,6 +31,7 @@
  * starting a second connection pool just for health checks.
  */
 
+const { checkEngineLoop, engineLoopSummary } = require('./engine-loop-health');
 const PROCESS_BOOT_AT = Date.now();
 const {
   MIGRATIONS_OPERATION,
@@ -982,6 +983,7 @@ async function runFullHealthCheck({
   ]);
   checks.push(checkProcess());
   checks.push(checkModelProvidersConfigured(env));
+  checks.push(engineLoopSummary());
   checks.push(checkEmbeddings(env));
   checks.push(checkMcpPolicyConfiguration(env));
   checks.push(checkOpenTelemetry(telemetry));
@@ -1060,6 +1062,7 @@ function reportToHttpStatus(report) {
 }
 
 module.exports = {
+  checkEngineLoop,
   PROCESS_BOOT_AT,
   DEFAULT_HEALTH_DB_TIMEOUT_MS,
   MIN_HEALTH_DB_TIMEOUT_MS,

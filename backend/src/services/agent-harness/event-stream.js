@@ -26,6 +26,36 @@
  * agent_metadata` after the assistant message row exists.
  */
 
+const { createHash, randomUUID } = require('node:crypto');
+const { BEFORE_DISPATCH } = require('../agents/unconfirmed-action');
+const { terminalStatus, stopCode } = require('./trace-values');
+const { redactString } = require('../../utils/secret-redactor');
+const { redactPayloadDeep } = require('../../utils/log-redaction');
+const { needsProjectReview } = require('../codex/project-action-review');
+const { toolCallSignature } = require('./call-identity');
+const { authorizeComposerTool } = require('../composer-permission');
+const { privateLabel, requiresReview, prepareMemoryReview } = require('./interactive-controls');
+const { publicBrowserAddress, sanitizeNavigateUrl } = require('../computer/navigate-url');
+
+// The client mirrors an authorized navigation by opening the current desktop.
+// An origin is sufficient for that hint. Never retain the query/path in a
+// receipt or make the UI load the target a second time.
+function displayNavigation(name, args, fallback) {
+  if (name !== 'computer_navigate' && name !== 'browser_navigate') return fallback;
+  const value = args?.url || args?.href;
+  if (typeof value !== 'string') return fallback;
+  try {
+    const address = publicBrowserAddress(sanitizeNavigateUrl(value));
+    return address ? { url: new URL(address).origin } : fallback;
+  } catch { return fallback; }
+}
+const { checkActive, executionSignal, runBoundedTool } = require('./tool-lifetime');
+
+function failedResult(result) {
+  return Boolean(result && typeof result === 'object'
+    && (result.error || result.isError === true || result.ok === false));
+}
+
 const RESULT_PERSIST_MAX_CHARS = Math.max(1_000, Number(process.env.SIRAGPT_AGENT_RESULT_MAX_CHARS) || 30_000);
 const RESULT_PREVIEW_MAX_CHARS = 2_000;
 const ARGS_PERSIST_MAX_CHARS = 8_000;
@@ -89,12 +119,9 @@ function previewOf(value, max = RESULT_PREVIEW_MAX_CHARS) {
   return json;
 }
 
-// A failed tool result is an observation like { error: "<reason>" } (or a
-// thrown Error). Surface the reason as a clean, human, single-line preview in
-// the trace instead of the raw JSON blob ({"error":"connect ETIMEDOUT …"})
-// previewOf would emit — so the AgentTrace error row reads like a message, not
-// a debug dump. Falls back to the JSON preview when no message can be derived.
-function errorPreviewOf(result, max = RESULT_PREVIEW_MAX_CHARS) {
+const { liveErrorCategory } = require('./tool-error-label');
+
+function errorPreviewOf(result) {
   let raw = result;
   if (raw instanceof Error) raw = raw.message || String(raw);
   if (raw && typeof raw === 'object') {
@@ -104,9 +131,10 @@ function errorPreviewOf(result, max = RESULT_PREVIEW_MAX_CHARS) {
       raw = raw.message || raw.error || raw.detail || raw.reason || null;
     }
   }
-  const s = raw == null ? '' : String(raw).replace(/\s+/g, ' ').trim();
-  if (!s || s === '[object Object]') return previewOf(result, max);
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+  const code = typeof raw === 'string' ? raw.split(/[:\s]/, 1)[0] : '';
+  if (['permission_denied', 'duplicate_tool_call', 'approval_unavailable', 'composer_read_only',
+    'private_operation_failed', 'interrupted', 'not_executed'].includes(code)) return code;
+  return liveErrorCategory(typeof raw === 'string' ? raw : '');
 }
 
 // Web search results travel as a compact, structured summary on tool_result
@@ -193,10 +221,19 @@ function createAgentEventStream(opts = {}) {
 
   /** call id → live state for correlation across start/executing/result. */
   const calls = new Map();
-  /** `${tool}\u0000${argsRaw}` → FIFO of planned call ids (start already emitted). */
-  const plannedQueue = new Map();
+  // A step may mix real executions and locally denied/cache-hit actions.
+  // Retain slots until onStepDone so an earlier finished action cannot steal
+  // a later action's observation just because they use the same tool name.
+  const planned = new Map();
+  const lifetime = new AbortController();
+  const turnSignal = executionSignal(signal, lifetime.signal);
+  // The derived per-tool signal also covers timeouts and stream closure.
+  // Keep the original explicit Stop channel for persisted approvals.
+  const stopSignal = require('../ai/turn-stop').explicitStopSignal(signal);
+  let closed = false;
 
   const run = {
+    traceId: randomUUID(),
     steps: [], // ordered persistence records
     toolCallCount: 0,
     errorCount: 0,
@@ -206,6 +243,7 @@ function createAgentEventStream(opts = {}) {
   };
 
   function emit(type, payload) {
+    if (closed) return null;
     seq += 1;
     const frame = { type, seq, ...payload };
     try {
@@ -215,25 +253,28 @@ function createAgentEventStream(opts = {}) {
     return frame;
   }
 
-  function plannedKey(name, argsRaw) {
-    return `${name}\u0000${typeof argsRaw === 'string' ? argsRaw : safeStringify(argsRaw || {})}`;
-  }
-
-  function startCall(name, argsRaw, { thought = null } = {}) {
+  function startCall(name, argsRaw) {
     callCounter += 1;
     blockIndex += 1;
     const id = `tc_${callCounter}`;
-    const args = parseArgs(argsRaw);
+    // Capture a copy before the first asynchronous decision. Keeping a
+    // reference would allow a later change to the submitted draft to change
+    // the operation the user already saw and approved.
+    const args = structuredClone(parseArgs(argsRaw));
     const meta = registry ? registry.metaFor(name, args) : { permissionTier: 'auto', humanDescription: `Usando ${name}` };
-    const argsRecord = truncateForRecord(args, ARGS_PERSIST_MAX_CHARS);
+    // Only the executor and the approval identity need the complete inputs.
+    const privateAction = privateLabel(name);
+    const displayArgs = privateAction ? { private: true } : redactPayloadDeep(args);
+    const argsRecord = truncateForRecord(displayArgs, ARGS_PERSIST_MAX_CHARS);
     const call = {
       id,
       name,
       blockIndex,
       args,
       argsJson: argsRecord.json,
-      humanDescription: meta.permissionTier ? meta.humanDescription : `Usando ${name}`,
-      permissionTier: meta.permissionTier,
+      humanDescription: privateAction || redactString(meta.humanDescription || `Usando ${name}`),
+      permissionTier: requiresReview(name, args) || authorizeComposerTool(ctxInfo.composerPermission, name, { toolArgs: args }).needsPermission
+        ? 'confirm' : meta.permissionTier,
       source: meta.source,
       startedAt: Date.now(),
       state: 'planned',
@@ -251,7 +292,6 @@ function createAgentEventStream(opts = {}) {
       status: 'running',
       durationMs: null,
       isError: false,
-      ...(thought ? { thought: previewOf(thought, 1_000) } : {}),
     });
     run.charCount += call.argsJson.length;
     emit('tool_call_start', {
@@ -259,15 +299,15 @@ function createAgentEventStream(opts = {}) {
       id,
       name,
       humanDescription: call.humanDescription,
-      args: previewOf(args, 1_500),
+      args: previewOf(displayNavigation(name, args, displayArgs), 1_500),
       permissionTier: call.permissionTier,
     });
     return call;
   }
 
-  function recordReasoning(thought) {
-    const text = String(thought || '').trim();
-    if (!text) return;
+  function recordReasoning() {
+    // The marker preserves order and duration accounting without copying a
+    // model draft into the durable trace.
     blockIndex += 1;
     run.steps.push({
       stepIndex: run.steps.length,
@@ -276,7 +316,7 @@ function createAgentEventStream(opts = {}) {
       blockIndex,
       humanDescription: null,
       args: null,
-      result: previewOf(text, 4_000),
+      result: null,
       status: 'completed',
       durationMs: null,
       isError: false,
@@ -291,10 +331,10 @@ function createAgentEventStream(opts = {}) {
         userId: ctxInfo.userId,
         workspaceId: ctxInfo.workspaceId || null,
         runId: ctxInfo.coworkRunId || null,
-        action: isError ? 'agent.tool.failed' : 'agent.tool.completed',
+        action: status === 'interrupted' ? 'agent.tool.interrupted' : isError ? 'agent.tool.failed' : 'agent.tool.completed',
         targetType: 'agent_tool',
         targetId: call.name,
-        resultSummary: isError ? 'Tool execution failed' : 'Tool execution completed',
+        resultSummary: status === 'interrupted' ? 'Tool interrupted' : isError ? 'Tool execution failed' : 'Tool execution completed',
         metadata: {
           status: status || (isError ? 'error' : 'completed'),
           durationMs,
@@ -310,9 +350,14 @@ function createAgentEventStream(opts = {}) {
   function finishCall(call, { result, isError, status }) {
     if (!call || call.state === 'done') return;
     call.state = 'done';
+    call.args = null; // Only the bounded, serialized record survives execution.
     const durationMs = Date.now() - call.startedAt;
     const record = run.steps[call.stepIndex];
-    const persisted = truncateForRecord(result, RESULT_PERSIST_MAX_CHARS);
+    const displayResult = privateLabel(call.name)
+      ? (isError ? { error: status === 'denied' ? 'permission_denied' : 'private_operation_failed' }
+        : { ok: status !== 'interrupted', private: true })
+      : redactPayloadDeep(result);
+    const persisted = truncateForRecord(displayResult, RESULT_PERSIST_MAX_CHARS);
     if (record) {
       record.result = persisted.json;
       record.resultTruncated = persisted.truncated;
@@ -320,7 +365,7 @@ function createAgentEventStream(opts = {}) {
       record.durationMs = durationMs;
       record.isError = Boolean(isError);
     }
-    const search = isError ? null : searchSummaryOf(call.name, result);
+    const search = isError || status === 'interrupted' ? null : searchSummaryOf(call.name, displayResult);
     if (record && search) record.search = search;
     run.toolCallCount += 1;
     if (isError) run.errorCount += 1;
@@ -329,7 +374,7 @@ function createAgentEventStream(opts = {}) {
       blockIndex: call.blockIndex,
       id: call.id,
       name: call.name,
-      preview: isError ? errorPreviewOf(result) : previewOf(result),
+      preview: isError ? errorPreviewOf(displayResult) : previewOf(displayResult),
       isError: Boolean(isError),
       durationMs,
       ...(status && status !== 'completed' && status !== 'error' ? { status } : {}),
@@ -341,19 +386,20 @@ function createAgentEventStream(opts = {}) {
   /**
    * Adapter for react-agent's onStepStart: registers every planned tool call
    * of the step (emitting tool_call_start with the full args + human text)
-   * and records the step's natural-language thought.
+   * and records a reasoning marker without the private text.
    */
   function onStepStart(stepRec) {
+    if (closed || turnSignal.aborted) return;
     try {
-      if (stepRec && stepRec.thought) recordReasoning(stepRec.thought);
       const actions = Array.isArray(stepRec && stepRec.actions) ? stepRec.actions : [];
+      if (stepRec?.thought?.trim?.() && !actions.some(a => privateLabel(a?.tool))) recordReasoning();
       for (const action of actions) {
         const name = action && action.tool;
         if (!name || name === 'finalize') continue;
         const call = startCall(name, action.args);
-        const key = plannedKey(name, action.args);
-        if (!plannedQueue.has(key)) plannedQueue.set(key, []);
-        plannedQueue.get(key).push(call.id);
+        const key = toolCallSignature(name, action.args);
+        if (!planned.has(key)) planned.set(key, []);
+        planned.get(key).push(call);
       }
     } catch (err) {
       try { console.warn('[agent-harness] onStepStart record failed:', err && err.message); } catch (_) {}
@@ -362,20 +408,11 @@ function createAgentEventStream(opts = {}) {
   }
 
   function claimPlanned(name, args) {
-    const key = plannedKey(name, safeStringify(args ?? {}));
-    const queue = plannedQueue.get(key);
-    if (queue && queue.length) {
-      const id = queue.shift();
-      if (!queue.length) plannedQueue.delete(key);
-      const call = calls.get(id);
-      if (call && call.state === 'planned') return call;
-    }
-    // Args object may serialize differently than the raw model string —
-    // fall back to the oldest planned call with the same tool name.
-    for (const call of calls.values()) {
-      if (call.state === 'planned' && call.name === name) return call;
-    }
-    return startCall(name, args);
+    const queue = planned.get(toolCallSignature(name, args));
+    const call = queue?.find(entry => entry.state === 'planned') || startCall(name, args);
+    // Reserve before the first async risk or permission check.
+    call.state = 'authorizing';
+    return call;
   }
 
   /**
@@ -385,31 +422,21 @@ function createAgentEventStream(opts = {}) {
    * the observation react-agent fed back to the model.
    */
   function onStepDone(stepRec) {
+    if (closed) return;
     try {
       const actions = Array.isArray(stepRec && stepRec.actions) ? stepRec.actions : [];
       for (const action of actions) {
         const name = action && action.tool;
         if (!name || name === 'finalize') continue;
-        const key = plannedKey(name, action.args);
-        const queue = plannedQueue.get(key);
-        const id = queue && queue.length ? queue.shift() : null;
-        if (queue && !queue.length) plannedQueue.delete(key);
-        let call = id ? calls.get(id) : null;
-        // The exact-key lookup can miss when args serialize with different key
-        // ordering than at onStepStart. claimPlanned() handles this with a
-        // name-based fallback; onStepDone did not, so a key miss left the call
-        // 'planned' → later finish() marked it 'interrupted' instead of done.
-        // Fall back to the oldest still-'planned' call with the same tool name.
-        if (!call || call.state !== 'planned') {
-          call = null;
-          for (const c of calls.values()) {
-            if (c.state === 'planned' && c.name === name) { call = c; break; }
-          }
-        }
-        if (!call || call.state === 'done') continue;
-        const observation = action.observation;
-        const isError = Boolean(observation && observation.error);
-        finishCall(call, { result: observation, isError });
+        const key = toolCallSignature(name, action.args);
+        const queue = planned.get(key);
+        const call = queue?.shift();
+        if (!queue?.length) planned.delete(key);
+        if (call?.state !== 'planned') continue;
+        const denied = ['composer_read_only', 'composer_approval_required', 'composer_workspace_scope',
+          'host_tools_disabled', 'insufficient_clearance', 'approval_unavailable'].includes(action.observation?.error);
+        finishCall(call, { result: action.observation, isError: failedResult(action.observation),
+          ...(denied ? { status: 'denied' } : {}) });
       }
     } catch (err) {
       try { console.warn('[agent-harness] onStepDone record failed:', err && err.message); } catch (_) {}
@@ -417,138 +444,191 @@ function createAgentEventStream(opts = {}) {
     }
   }
 
-  /**
-   * Wrap a toolset so every execute emits tool_executing / tool_result and
-   * 'confirm'-tier tools pause on the interactive permission gate first.
-   * The wrapped execute rethrows tool errors unchanged — dispatchTool's
-   * try/catch keeps turning them into is_error observations for the model.
-   *
-   * Protegido (composer permission `protected`) routes every write-side tool
-   * through the same gate even when its registry tier is `auto`: reads run
-   * freely, writes pause on permission_request until the user allows/denies
-   * in the AgentTrace card. An allow propagates `approved` into the inner
-   * call so composer-aware tools (computer_write_file, …) don't re-deny it.
-   */
+  async function authorizeCall(tool, call, meta, ctx, signal) {
+    const args = call.args;
+    const verdict = authorizeComposerTool(ctxInfo.composerPermission, tool.name, { toolArgs: args });
+    if (verdict.denied) throw new Error('permission_denied: ' + verdict.reason);
+    const protectedWrite = verdict.needsPermission || requiresReview(tool.name, args);
+    let runCtx = ctx;
+    // RLCD × Jev tool guard (fase 2b): a call that is not already gated
+    // is assessed for irreversible / external effects; above threshold
+    // it goes through the same permission gate with a stated reason.
+    let jevGuard = null;
+    if (meta.permissionTier !== 'confirm' && !protectedWrite && permission) {
+      try {
+        const guard = require('../rlcd/jev-tool-guard');
+        if (guard.shouldAssess(tool.name) && guard.isGuardEnabled()) {
+          jevGuard = await guard.assessToolCall({
+            toolName: tool.name,
+            args,
+            userMessage: ctxInfo.userQuery || '',
+            toolDescription: tool.description || '',
+            chatId: ctxInfo.chatId || null,
+            ledger: require('../rlcd').ledger,
+          });
+          if (jevGuard) emit('tool_risk_assessed', { blockIndex: call.blockIndex, id: call.id, name: tool.name, risk: jevGuard.risk, calibrated: jevGuard.calibrated, confirm: jevGuard.confirm });
+        }
+      } catch (_) { jevGuard = null; /* fail-open */ }
+    }
+    const jevConfirm = Boolean(jevGuard && jevGuard.confirm);
+    if (meta.permissionTier === 'confirm' || protectedWrite || jevConfirm) {
+      checkActive(signal);
+      if (typeof permission?.requestPermission !== 'function') {
+        throw new Error('permission_denied: la aprobación no está disponible.');
+      }
+      let permissionId;
+      const memory = ['memory_write', 'memory_forget'].includes(tool.name)
+        || (tool.name === 'workspace_memory' && args?.action === 'remember');
+      if (memory && (!ctxInfo.userId || (ctx?.userId && ctx.userId !== ctxInfo.userId))) {
+        throw new Error('permission_denied: cuenta de memoria incorrecta.');
+      }
+      const review = memory ? await prepareMemoryReview(tool.name, args, ctxInfo.userId) : null;
+      if (typeof tool.prepareBrowserReview === 'function' &&
+          ['computer_click', 'computer_keypress', 'computer_type'].includes(tool.name)) {
+        if (!ctxInfo.userId || !ctxInfo.chatId || (ctx?.userId && ctx.userId !== ctxInfo.userId)
+            || (ctx?.chatId && ctx.chatId !== ctxInfo.chatId)) {
+          throw new Error('permission_denied: sesión del navegador incorrecta.');
+        }
+        call.browserReview = await tool.prepareBrowserReview(args, {
+          userId: ctxInfo.userId, chatId: ctxInfo.chatId, signal,
+        });
+      }
+      let project = null;
+      if (needsProjectReview(tool.name)) {
+        if (!ctxInfo.userId || !ctxInfo.chatId || ctx?.userId !== ctxInfo.userId || ctx?.chatId !== ctxInfo.chatId) {
+          throw new Error('permission_denied: el proyecto no corresponde a este chat.');
+        }
+        project = await require('../agents/project-workspace-tools').prepareProjectReview(args, ctx, signal, tool.name);
+        if (!project.ok) {
+          call.preflightFailure = project;
+          return null;
+        }
+      }
+      const browser = call.browserReview;
+      const preview = project?.display || redactPayloadDeep(browser?.display || review?.display || args);
+      if (browser && JSON.stringify(preview) !== JSON.stringify(browser.display)) {
+        throw new Error('permission_denied: los datos privados deben completarse en el navegador.');
+      }
+      checkActive(signal);
+      const outcome = await permission.requestPermission({
+        chatId: ctxInfo.chatId || null,
+        userId: ctxInfo.userId || null,
+        toolName: tool.name,
+        requireFreshApproval: Boolean(project) || protectedWrite || jevConfirm,
+        humanDescription: jevConfirm && !(meta.permissionTier === 'confirm' || protectedWrite)
+          ? `${call.humanDescription} — Jev: ${jevGuard.reasonLabel} (riesgo ${Math.round(jevGuard.calibrated * 100)} %)`
+          : call.humanDescription,
+        args: previewOf(preview, browser ? 12_500 : project ? 3_200 : 1_500),
+        ...(project ? { projectReview: project.load, ttlMs: Math.min(permission.PERMISSION_TTL_MS || 300_000, 300_000) } : {}),
+        ...(browser ? { ttlMs: Math.min(permission.PERMISSION_TTL_MS || browser.ttlMs, browser.ttlMs) } : {}),
+        argsDigest: createHash('sha256').update(toolCallSignature(tool.name, args)).digest('hex'),
+        signal, stopSignal,
+        // Private proposals are live-only. A disconnect requires a new
+        // review and cannot leave the proposed text in the approvals table.
+        prisma: privateLabel(tool.name) ? null : ctxInfo.prisma || null,
+        runId: ctxInfo.coworkRunId || null,
+        workspaceId: ctxInfo.workspaceId || null,
+        onRequest: (req) => {
+          permissionId = req.permissionId;
+          emit('permission_request', {
+            blockIndex: call.blockIndex,
+            id: call.id,
+            permissionId,
+            allowChatScope: req.allowChatScope === true,
+            name: tool.name,
+            humanDescription: req.humanDescription,
+            args: req.args,
+            expiresInMs: req.expiresInMs,
+          });
+        },
+      });
+      checkActive(signal);
+      emit('permission_resolved', {
+        blockIndex: call.blockIndex,
+        id: call.id,
+        ...(permissionId ? { permissionId } : {}),
+        decision: outcome.decision,
+        ...(outcome.scope ? { scope: outcome.scope } : {}),
+        ...(outcome.cached ? { cached: true } : {}),
+      });
+      if (jevGuard && !outcome.cached) {
+        try { require('../rlcd/jev-tool-guard').recordGuardOutcome(jevGuard, outcome.decision, require('../rlcd').ledger); } catch (_) { /* advisory */ }
+      }
+      if (outcome.decision !== 'allow') {
+        const reason = outcome.reason === 'timeout'
+          ? 'permission_denied: the user did not answer the permission request in time'
+          : 'permission_denied: the user denied permission for this tool call';
+        throw new Error(`${reason}. Do not retry this exact call; adapt the plan or ask the user in your final answer.`);
+      }
+      // The user approved this call: propagate into the inner execute
+      // so composer-aware tools (computer_write_file, …) don't re-deny
+      // it on their own gate. Scoped to this call only — never mutate
+      // the shared turn ctx.
+      if (project?.arguments) call.args = project.arguments();
+      runCtx = { ...ctx, approved: true, approvalGranted: true,
+        ...(browser ? { browserReviewToken: browser.token } : {}),
+        ...(project ? { codingWorkspace: { ...ctx.codingWorkspace, projectId: project.display.projectId } } : {}),
+        ...(project && !project.arguments ? { reviewedProjectEdit: project.display } : {}),
+        ...(review?.reviewedRemoval ? { reviewedRemoval: review.reviewedRemoval } : {}) };
+    }
+    return runCtx;
+  }
+
   function wrapTools(tools) {
     return (tools || []).map((tool) => {
       if (!tool || typeof tool.execute !== 'function' || tool.name === 'finalize') return tool;
-      const inner = tool.execute;
       return {
         ...tool,
-        execute: async (args, ctx) => {
+        ...(registry?.tierFor?.(tool.name) === 'confirm' ? { permissionTier: 'confirm' } : {}),
+        execute: async (args, ctx, readSignal) => {
+          const active = executionSignal(turnSignal, ctx?.signal, readSignal);
+          checkActive(active);
           const call = claimPlanned(tool.name, args);
-          const meta = registry ? registry.metaFor(tool.name, args) : { permissionTier: 'auto' };
-          let protectedWrite = false;
-          if (meta.permissionTier !== 'confirm' && ctxInfo.composerPermission === 'protected') {
-            try {
-              const composerPermission = require('../composer-permission');
-              protectedWrite = typeof composerPermission.isProtectedWriteTool === 'function'
-                && composerPermission.isProtectedWriteTool(tool.name) === true;
-            } catch (_) { /* fail-closed: no helper → no ask (the tool gate already denied) */ }
-          }
-          let runCtx = ctx;
-          // RLCD × Jev tool guard (fase 2b): a call that is not already gated
-          // is assessed for irreversible / external effects; above threshold
-          // it goes through the same permission gate with a stated reason.
-          let jevGuard = null;
-          if (meta.permissionTier !== 'confirm' && !protectedWrite && permission) {
-            try {
-              const guard = require('../rlcd/jev-tool-guard');
-              if (guard.shouldAssess(tool.name) && guard.isGuardEnabled()) {
-                jevGuard = await guard.assessToolCall({
-                  toolName: tool.name,
-                  args,
-                  userMessage: ctxInfo.userQuery || '',
-                  toolDescription: tool.description || '',
-                  chatId: ctxInfo.chatId || null,
-                  ledger: require('../rlcd').ledger,
-                });
-                if (jevGuard) emit('tool_risk_assessed', { blockIndex: call.blockIndex, id: call.id, name: tool.name, risk: jevGuard.risk, calibrated: jevGuard.calibrated, confirm: jevGuard.confirm });
-              }
-            } catch (_) { jevGuard = null; /* fail-open */ }
-          }
-          const jevConfirm = Boolean(jevGuard && jevGuard.confirm);
-          if ((meta.permissionTier === 'confirm' || protectedWrite || jevConfirm) && permission) {
-            const outcome = await permission.requestPermission({
-              chatId: ctxInfo.chatId || null,
-              userId: ctxInfo.userId || null,
-              toolName: tool.name,
-              humanDescription: jevConfirm && !(meta.permissionTier === 'confirm' || protectedWrite)
-                ? `${call.humanDescription} — Jev: ${jevGuard.reasonLabel} (riesgo ${Math.round(jevGuard.calibrated * 100)} %)`
-                : call.humanDescription,
-              args: previewOf(call.args, 1_500),
-              signal,
-              prisma: ctxInfo.prisma || null,
-              runId: ctxInfo.coworkRunId || null,
-              workspaceId: ctxInfo.workspaceId || null,
-              onRequest: (req) => emit('permission_request', {
-                blockIndex: call.blockIndex,
-                id: call.id,
-                permissionId: req.permissionId,
-                name: tool.name,
-                humanDescription: req.humanDescription,
-                args: req.args,
-                expiresInMs: req.expiresInMs,
-              }),
-            });
-            emit('permission_resolved', {
-              blockIndex: call.blockIndex,
-              id: call.id,
-              decision: outcome.decision,
-              ...(outcome.scope ? { scope: outcome.scope } : {}),
-              ...(outcome.cached ? { cached: true } : {}),
-            });
-            if (jevGuard && !outcome.cached) {
-              try { require('../rlcd/jev-tool-guard').recordGuardOutcome(jevGuard, outcome.decision, require('../rlcd').ledger); } catch (_) { /* advisory */ }
-            }
-            if (outcome.decision !== 'allow') {
-              const reason = outcome.reason === 'timeout'
-                ? 'permission_denied: the user did not answer the permission request in time'
-                : 'permission_denied: the user denied permission for this tool call';
-              finishCall(call, { result: { error: reason }, isError: true, status: 'denied' });
-              throw new Error(`${reason}. Do not retry this exact call; adapt the plan or ask the user in your final answer.`);
-            }
-            // The user approved this call: propagate into the inner execute
-            // so composer-aware tools (computer_write_file, …) don't re-deny
-            // it on their own gate. Scoped to this call only — never mutate
-            // the shared turn ctx.
-            runCtx = ctx && typeof ctx === 'object'
-              ? { ...ctx, approved: true, approvalGranted: true }
-              : ctx;
-          }
-          emit('tool_executing', { blockIndex: call.blockIndex, id: call.id, name: tool.name });
-          call.state = 'executing';
           try {
-            // Per-tool timeout: a hung tool must not consume the whole run
-            // budget. The bound comes from the tool's declared timeoutMs (or a
-            // global default), so a stuck web_fetch / sandbox call fails cleanly
-            // with a model-readable observation instead of stalling the loop.
-            const toolTimeoutMs = Number(tool.timeoutMs) > 0
-              ? Number(tool.timeoutMs)
-              : DEFAULT_TOOL_TIMEOUT_MS;
-            let result;
-            if (toolTimeoutMs > 0 && toolTimeoutMs < Infinity) {
-              let timer;
-              const timeout = new Promise((_, reject) => {
-                timer = setTimeout(() => reject(new Error(
-                  `tool_timeout: "${tool.name}" no respondió en ${Math.round(toolTimeoutMs / 1000)}s. No reintentes la misma llamada; adapta el plan o informa al usuario.`,
-                )), toolTimeoutMs);
-                if (timer && typeof timer.unref === 'function') timer.unref();
-              });
-              try {
-                result = await Promise.race([Promise.resolve(inner(args, runCtx)), timeout]);
-              } finally {
-                clearTimeout(timer);
-              }
-            } else {
-              result = await inner(args, runCtx);
+            const meta = registry ? registry.metaFor(tool.name, args) : { permissionTier: 'auto' };
+            // A normal read starts synchronously. A gated write checks
+            // cancellation again after the asynchronous permission decision.
+            const guarded = call.permissionTier === 'confirm' || ctxInfo.composerPermission || permission;
+            const runCtx = guarded ? await authorizeCall(tool, call, meta, ctx, active) : ctx;
+            checkActive(active);
+            if (call.preflightFailure) {
+              finishCall(call, { result: call.preflightFailure, isError: true, status: 'error' });
+              return { ...call.preflightFailure, [BEFORE_DISPATCH]: true };
             }
+            call.state = 'executing';
+            emit('tool_executing', { blockIndex: call.blockIndex, id: call.id, name: tool.name });
+            const result = await runBoundedTool({
+              tool, args: call.args, ctx: runCtx, signal: active,
+              timeoutMs: Number(tool.timeoutMs) > 0 ? Number(tool.timeoutMs) : DEFAULT_TOOL_TIMEOUT_MS,
+            });
             const capped = capToolResult(result);
-            finishCall(call, { result: capped, isError: false });
+            finishCall(call, active.aborted
+              ? { result: { error: 'interrupted' }, isError: false, status: 'interrupted' }
+              : { result: capped, isError: failedResult(capped) });
             return capped;
           } catch (err) {
-            finishCall(call, { result: { error: err && err.message ? err.message : String(err) }, isError: true });
+            const interrupted = active.aborted;
+            const status = interrupted ? 'interrupted' : call.state === 'authorizing' ? 'denied' : 'error';
+            finishCall(call, {
+              result: { error: interrupted ? 'interrupted' : err?.message || String(err) },
+              isError: !interrupted, status,
+            });
+            if (status === 'denied') {
+              // A refused call cannot trigger a substitute
+              // tool, regardless of the localized reason returned by policy.
+              const refusal = new Error(err?.message || 'permission_denied', { cause: err });
+              if (err?.name) refusal.name = err.name;
+              refusal.allowFallback = false;
+              refusal[BEFORE_DISPATCH] = true;
+              if (err?.code) refusal.code = err.code;
+              throw refusal;
+            }
             throw err;
+          } finally {
+            if (call.browserReview) {
+              await call.browserReview.dispose();
+              delete call.browserReview;
+            }
           }
         },
       };
@@ -560,6 +640,9 @@ function createAgentEventStream(opts = {}) {
    * persistence-ready record.
    */
   function finish({ stoppedReason = null, interrupted = false, finalAnswer = '' } = {}) {
+    if (closed || lifetime.signal.aborted) return run;
+    lifetime.abort();
+    planned.clear();
     for (const call of calls.values()) {
       if (call.state !== 'done') {
         finishCall(call, {
@@ -584,9 +667,12 @@ function createAgentEventStream(opts = {}) {
       durationMs: run.durationMs,
       tokensEstimate: run.tokensEstimate,
       costUsdEstimate: run.costUsdEstimate,
-      stoppedReason: run.stoppedReason,
+      stoppedReason: stopCode(run.stoppedReason),
+      status: terminalStatus(run),
       interrupted: run.interrupted,
     });
+    closed = true;
+    calls.clear();
     return run;
   }
 

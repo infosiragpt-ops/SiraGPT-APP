@@ -17,11 +17,11 @@ describe("chat background multi-chat reliability", () => {
 
   it("does not force global streaming flags off when one chat finishes", () => {
     const ctx = readFileSync(join(ROOT, "lib/chat-context-integrated.tsx"), "utf8")
-    // The durable onClose path must not blanket setIsStreaming(false).
-    assert.match(ctx, /Do NOT force setIsStreaming\(false\)/)
-    assert.match(ctx, /markChatIdle in `finally` re-syncs aggregates/)
+    assert.doesNotMatch(ctx, /setIsStreaming\(false\)/)
+    assert.match(ctx, /const isStreaming = activeStreamingChatIds\.length > 0/)
+    assert.match(ctx, /setActiveStreamingChatIds\(Array\.from\(streamControllersRef\.current\.keys\(\)\)\)/)
     // Still uses per-chat markChatIdle for aggregate sync.
-    assert.match(ctx, /markChatIdle\(activeChat\.id, streamId\)/)
+    assert.match(ctx, /markChatIdle\(activeChat\.id, streamId, controller\)/)
   })
 
   it("folds finished background partials into the chats cache and polls catch-up", () => {

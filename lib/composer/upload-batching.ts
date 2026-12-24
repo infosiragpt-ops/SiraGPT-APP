@@ -19,9 +19,13 @@ export type UploadChunk<TFile, TTemp> = {
   isolated?: boolean
 }
 
+// Leave room for multipart headers, filenames and extraction metadata under
+// Next's 10 MiB body clone limit. Applies to new transfers, not file size.
+export const MAX_PROXIED_UPLOAD_BYTES = 8 * 1024 * 1024
+
 export const COMPOSER_UPLOAD_BATCH_LIMITS: UploadBatchLimits = Object.freeze({
   maxFiles: 50,
-  maxBytes: 64 * 1024 * 1024,
+  maxBytes: MAX_PROXIED_UPLOAD_BYTES,
 })
 
 function normalizedFileBytes(file: UploadFileLike): number {

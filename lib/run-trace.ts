@@ -50,6 +50,17 @@ export const RUN_TRACE_MAX_STEPS = 12
 export const RUN_TRACE_MAX_TOOL_CALLS = 16
 
 export const HUMAN_TOOL_LABELS: Record<string, string> = {
+  project_list: "Explorando archivos del proyecto",
+  project_read: "Leyendo un archivo del proyecto",
+  project_edit: "Aplicando cambios puntuales",
+  project_write: "Guardando cambios en el proyecto",
+  project_exec: "Ejecutando un comando del proyecto",
+  project_preview_start: "Iniciando la vista previa",
+  project_preview_status: "Comprobando la vista previa",
+  project_preview_stop: "Deteniendo la vista previa",
+  project_changes: "Revisando los cambios del proyecto",
+  project_open_pull_request: "Preparando una solicitud de cambios",
+  project_pull_request_checks: "Consultando las comprobaciones del repositorio",
   web_search: "Buscando fuentes",
   rag_retrieve: "Consultando documentación",
   self_rag_answer: "Sintetizando evidencia",
@@ -99,9 +110,9 @@ export function normalizeToolKey(value: unknown): string {
 export function humanToolLabel(tool?: string | null, fallback = "Procesando tarea"): string {
   const key = normalizeToolKey(tool)
   if (!key) return fallback
-  if (HUMAN_TOOL_LABELS[key]) return HUMAN_TOOL_LABELS[key]
+  if (Object.prototype.hasOwnProperty.call(HUMAN_TOOL_LABELS, key)) return HUMAN_TOOL_LABELS[key]
   const compact = key.replace(/_/g, "")
-  if (HUMAN_TOOL_LABELS[compact]) return HUMAN_TOOL_LABELS[compact]
+  if (Object.prototype.hasOwnProperty.call(HUMAN_TOOL_LABELS, compact)) return HUMAN_TOOL_LABELS[compact]
   return fallback
 }
 
@@ -133,9 +144,9 @@ export function humanizeToolDetail(raw?: string | null): string | null {
   const mapped = parts
     .map((part) => {
       const key = normalizeToolKey(part)
-      if (HUMAN_TOOL_LABELS[key]) return HUMAN_TOOL_LABELS[key]
+      if (Object.prototype.hasOwnProperty.call(HUMAN_TOOL_LABELS, key)) return HUMAN_TOOL_LABELS[key]
       const compact = key.replace(/_/g, "")
-      if (HUMAN_TOOL_LABELS[compact]) return HUMAN_TOOL_LABELS[compact]
+      if (Object.prototype.hasOwnProperty.call(HUMAN_TOOL_LABELS, compact)) return HUMAN_TOOL_LABELS[compact]
       if (ENGLISH_TOOL_TOKEN_RE.test(part) && !/[áéíóúñü¿¡]/i.test(part)) return null
       return part
     })
@@ -224,6 +235,8 @@ export function projectStepRow(step: {
 
 type UpsertableStep = {
   id: string
+  /** Correlates later events when the row retains the id of its first phase. */
+  activeStepId?: string
   label: string
   status?: string
   icon?: string
@@ -238,15 +251,18 @@ export function upsertMonotonicStep<T extends UpsertableStep>(steps: T[], incomi
   const incomingId = String(incoming.id || "").trim()
   if (!incomingId) return next
 
-  const existingIdx = next.findIndex((step) => String(step.id) === incomingId)
+  const existingIdx = next.findIndex((step) => step.id === incomingId || step.activeStepId === incomingId)
   if (existingIdx >= 0) {
     const prev = next[existingIdx]
+    // Replayed start frames must not reopen or erase the original result.
+    if ((prev.activeStepId && prev.activeStepId !== incomingId) ||
+        (prev.status && prev.status !== "running" && incoming.status === "running")) return next
     next[existingIdx] = {
       ...prev,
       ...incoming,
-      id: incomingId,
+      id: prev.id,
       retryCount: Math.max(Number(prev.retryCount) || 1, Number(incoming.retryCount) || 1),
-      toolCalls: incoming.toolCalls || prev.toolCalls || [],
+      toolCalls: incoming.toolCalls?.length ? incoming.toolCalls : prev.toolCalls || [],
     }
     return next
   }
@@ -265,9 +281,18 @@ export function upsertMonotonicStep<T extends UpsertableStep>(steps: T[], incomi
   const incomingRank = PHASE_RANK[incomingPhase]
   if (maxIdx >= 0 && incomingRank < maxRank) {
     const current = next[maxIdx]
+    // A completed step, its tools and any separate in-flight calls need
+    // their own identities. Keep the display phase monotonic without
+    // replacing an old receipt with the new step's status.
+    if (current.status !== "running" || current.toolCalls?.length || current.activeStepId) {
+      next.push({ ...incoming, id: incomingId, phase: current.phase || inferPhase(current),
+        retryCount: Number(incoming.retryCount) || 1, toolCalls: incoming.toolCalls || [] })
+      return next
+    }
     const retryCount = (Number(current.retryCount) || 1) + 1
     next[maxIdx] = {
       ...current,
+      activeStepId: incomingId,
       retryCount,
       status: incoming.status || current.status,
       reasoning: incoming.reasoning || current.reasoning,
@@ -276,11 +301,12 @@ export function upsertMonotonicStep<T extends UpsertableStep>(steps: T[], incomi
   }
 
   const last = next[next.length - 1]
-  if (last && (last.phase || inferPhase(last)) === incomingPhase && last.status === "running") {
+  if (last && (last.phase || inferPhase(last)) === incomingPhase && last.status === "running" &&
+      !last.toolCalls?.length && !last.activeStepId) {
     const retryCount = (Number(last.retryCount) || 1) + 1
     next[next.length - 1] = {
       ...last,
-      id: incomingId,
+      activeStepId: incomingId,
       label: incoming.label || last.label,
       reasoning: incoming.reasoning || last.reasoning,
       retryCount,

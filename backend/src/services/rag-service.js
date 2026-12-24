@@ -285,6 +285,8 @@ function cosine(a, b) {
  */
 async function ingest(userId, collection, docs, opts = {}) {
   if (!Array.isArray(docs) || docs.length === 0) return { chunksAdded: 0, totalChunks: 0 };
+  const automatic = typeof opts.canAppend === 'function';
+  if (automatic && !await opts.canAppend(userId)) return { chunksAdded: 0, skipped: true };
 
   // Contextual Retrieval (Anthropic, Sept 2024). When opts.useContextualChunking
   // is true AND opts.anthropic is provided, each chunk is enriched with a
@@ -344,11 +346,18 @@ async function ingest(userId, collection, docs, opts = {}) {
   const key = storeKey(userId, collection);
 
   return runWithLock(`rag:${key}`, async () => {
-    await ragStore.appendChunks(
+    // Automatic episodes may lose permission while embedding or waiting
+    // for this lock. Manual ingestion has no such callback.
+    if (automatic && !await opts.canAppend(userId)) {
+      return { chunksAdded: 0, skipped: true };
+    }
+    const receipt = await ragStore.appendChunks(
       userId,
       collection,
       allChunks.map((c, i) => ({ ...c, embedding: vectors[i] })),
+      { automatic },
     );
+    if (receipt?.skipped) return { chunksAdded: 0, skipped: true };
     const { totalChunks } = await evictAndCleanOrphans(userId, collection);
     const result = { chunksAdded: allChunks.length, totalChunks };
     if (useContextual) {

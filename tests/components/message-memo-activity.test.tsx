@@ -36,6 +36,14 @@ describe("MessageComponent memo · live timeline", () => {
     expect(areMessagePropsEqual(frame({ reasoning: "x", reasoningStreaming: true }), frame({ reasoning: "x", reasoningStreaming: false }))).toBe(false)
     // A reasoning tool call appears.
     expect(areMessagePropsEqual(frame({ reasoningToolCalls: [] }), frame({ reasoningToolCalls: [{ index: 0, name: "web_search" }] }))).toBe(false)
+    // Subsequent tool deltas and late corrections can leave every length unchanged.
+    const call = { index: 0, name: "search", args: "query 1" }
+    const toolFrame = (entry: typeof call) => frame({ reasoningToolCalls: [entry] })
+    expect(areMessagePropsEqual(toolFrame(call), toolFrame({ ...call }))).toBe(true)
+    expect(areMessagePropsEqual(toolFrame(call), toolFrame({ ...call, args: "query 2" }))).toBe(false)
+    expect(areMessagePropsEqual(toolFrame(call), toolFrame({ ...call, name: "lookup" }))).toBe(false)
+    expect(areMessagePropsEqual(frame({ reasoning: "uno" }), frame({ reasoning: "dos" }))).toBe(false)
+    expect(areMessagePropsEqual(frame({ reasoning: "uno" }), frame({ reasoning: "uno", reasoningDurationMs: 42 }))).toBe(false)
     // An agent step changes status.
     const step = { id: "call_1", seq: 1, status: "executing", name: "web_search" }
     expect(areMessagePropsEqual(frame({ agentSteps: [step] }), frame({ agentSteps: [{ ...step, status: "completed", seq: 2 }] }))).toBe(false)

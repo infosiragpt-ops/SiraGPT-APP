@@ -380,6 +380,41 @@ function officeRepairChangedOutput(recent, steps) {
     && lastRepair.changedOutputs.some((path) => outputPath(path) === target);
 }
 
+// A batch may repeat "write then preview" or "inspect then verify" for
+// distinct files. Only the last call is prospective. Check executed paths
+// and outcomes too, including the half-open window between two such pairs.
+function distinctFilePass(recent, steps) {
+  if (recent.length !== 4 || !Array.isArray(steps) || steps.length < 3) return false;
+  const reads = ['inspect_document', 'read_file', 'render_preview', 'verify_visual'];
+  const pair = (a, b) => (a === 'write_file' || reads.includes(a)) && reads.includes(b);
+  function pathOf(call) {
+    const name = fingerprintName(call);
+    const parsed = parseLooseObject(callArgsOf(call));
+    const raw = parsed.parsed && parsed.value?.[name === 'verify_visual' ? 'after' : 'path'];
+    if (typeof raw !== 'string') return '';
+    const path = outputPath(raw);
+    // Simple staged file names only. Unknown, nested and ambiguous paths
+    // use the usual loop guard. A spelling change is not progress.
+    if (!/^(?:outputs|uploads)\/[^./\s][^/\\\x00-\x1f]{0,254}$/.test(path)) return '';
+    return path.normalize('NFC').toLowerCase();
+  }
+  const names = recent.map(fingerprintName);
+  const paths = recent.map(pathOf);
+  if (paths.some(p => !p) || (names.includes('write_file') && paths.some(p => !p.startsWith('outputs/')))) return false;
+  const completed = steps.slice(-3);
+  if (completed.some((step, i) => step.ok !== true || step.tool !== names[i] || pathOf(step) !== paths[i])) return false;
+  const [a, b, c, d] = paths;
+  if (a === b && c === d && a !== c && pair(names[0], names[1])) {
+    return !steps.slice(0, -3).some(step => pathOf(step) === c);
+  }
+  if (b === c && a !== b && d !== b && d !== a && pair(names[1], names[0])) {
+    const previous = steps.at(-4);
+    return previous?.ok === true && previous.tool === names[1] && pathOf(previous) === a &&
+      !steps.slice(0, -3).some(step => [b, d].includes(pathOf(step)));
+  }
+  return false;
+}
+
 /**
  * Cut A-B-A-B oscillation (two distinct tools alternating ≥ 4 steps).
  */
@@ -397,8 +432,9 @@ function cutOscillatingToolPair(history, opts = {}) {
     if (names[i] !== (i % 2 === 0 ? a : b)) return { cut: false, pair: [a, b], code: null };
   }
   // Tool arguments or descriptions changing is not evidence of progress.
-  // Only a measured Office-output mutation lets a failed visual check receive
-  // another repair/verification; ordinary A-B-A-B cycles still cut.
+  // A completed pass over a different file is progress. For a failed
+  // visual check on the same file, require a measured Office mutation.
+  if (distinctFilePass(recent, opts.steps)) return { cut: false, pair: [a, b], code: null };
   if (officeRepairChangedOutput(recent, opts.steps)) return { cut: false, pair: [a, b], code: null };
   return { cut: true, pair: [a, b], count: names.length, code: 'loop_oscillation_cut' };
 }

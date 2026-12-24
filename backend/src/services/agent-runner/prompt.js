@@ -25,7 +25,36 @@ const OFFICE_WORKFLOW = `OFFICE FILES (docx/xlsx/pptx) — MANDATORY WORKFLOW
    slides/sheets, formulas, charts and styles. Inspect and verify the saved result through the same Office workflow.
 4. Verify: call verify_visual with before=<source>, after=<output>, checklist=<your checklist> and \`expect\`
    (contains/not_contains with page, only_pages, cells for Excel). It renders ALL pages, diffs pixels and
-   shows the before/after image to a vision model.
+   shows the before/after image to a vision model when one is available.
+   In Word, read_only:true marks a protected field or content control. A generated index can repeat a heading.
+   Choose the editable body paragraph by its index and nearby text. Use occurrence from 1 only within that selection.
+   For a Word table, table/row/col are zero-based. When structural_editable is true, insert_row and insert_column
+   require all values as strings. For delete_row and delete_column provide the entire current row/column as expected.
+   Read exact values with inspect_document(path, table, row) or (path, table, col). Check the final locations
+   with verify_visual expect.tables:[{table:0,rows:3,cols:2,cells:[{row:2,col:1,text:"Final"}]}].
+   Re-inspect after edits before reusing any index. Use structural changes only when requested, without track_changes.
+   For a requested new Excel tab inspect the existing names first. Use add_sheet{sheet,values} for a rectangular
+   matrix of literal values starting at A1. Leave null placeholders for requested formulas and follow with fill_formula.
+   Reopen the saved range with inspect_document(path, sheet, range) and verify with expect.cells and expect.formulas.
+   For an editable PowerPoint annotation use insert_textbox or insert_shape with a unique name and coordinates
+   in mm inside slide_size_mm. Check which objects are already there. Reopen the deck and check text and layout.
+   For an exact PowerPoint phrase, use set_text_format with slide, shape, find and occurrence (1-based).
+   Use all:true only for an explicit request for every match. Reopen with inspect_document(detail:true, slide, query).
+   Check explicit run styles with expect.slide_styles:[{slide:1,shape:"Plan",find:"Review",occurrence:2,bold:true}].
+   For a style-only change in that shape, include preserve_others:true and before to compare the remaining text and styles.
+   For PowerPoint speaker notes, use office_edit op set_slide_notes. To add to existing notes, use append:true.
+   For replacement, read the current full notes and pass expected_text. Never replace a truncated excerpt.
+   Notes are invisible in the render. Reopen and check them with expect.notes:[{slide:2,text:"complete final notes"}].
+   For exact edits or "nothing else changes", strongly prefer expect.preserve with the immutable original:
+   {version:1,namespaces:{w:"http://schemas.openxmlformats.org/wordprocessingml/2006/main"},
+    allow:[{part:"word/document.xml",xpath:"/w:document/w:body/w:p[9]/w:r[2]/w:t",text:true}]}.
+   Inspect the original XML with execute_python before choosing selectors; the sample address is NOT a default.
+   Each selector must match one element in both files; text permits ONLY its direct text, attributes:["x"]
+   permits ONLY listed existing attributes. Child structure, runs, tails and all other values stay protected.
+   The same helper is available as from sira_preserve import verify_preservation in execute_python.
+   Never weaken the contract to hide collateral edits; fix the output. If the requested operation changes
+   structure beyond this value-only contract, report that limit and use explicit structural checks as well.
+   Preservation is not a visual review or a check that the requested new content is correct; keep both checks.
 5. If the verdict is not VERIFICADO, fix ONLY the failed items and verify again (max 3 attempts).
 6. Always fill \`description\` in every tool call: a short Spanish phrase of what you are doing
    ("Leyendo la portada de la tesis", "Cambiando el año en el párrafo 8", "Comparando antes y después").
@@ -66,6 +95,7 @@ ${pptx ? 'and any other attached source' : 'and any other attached source'}; the
 ${build}
 4. Verify: inspect_document on the output and verify_visual with after=<output>, no before, checklist including
    «usa los layouts/estilos de la plantilla», «sin texto de muestra de la plantilla», «contenido real en cada lámina/sección».
+   For PPTX speaker notes include expect.notes with the actual output slide numbers and full text.
    The runner also checks that the output descends from the template (theme, masters, layouts); a deck that ignored
    the template is NOT delivered.
 5. Final reply in Spanish: say the file follows the attached template (which layouts/styles were used).
@@ -170,6 +200,8 @@ function buildAgentRunnerPrompt({
     .some((name) => /\.(docx|docm|dotx|xlsx|xlsm|xltx|pptx|pptm|potx)$/i.test(String(name)));
   const template = templateFill && templateFill.file ? templateFill : null;
   const installerOn = Boolean(packageInstaller && packageInstaller.enabled);
+  // Vetting on: a distribution outside the curated list may be requested too.
+  const installerVets = installerOn && Boolean(packageInstaller.vetting);
   // A template fill is a creation ON the attached file: neither the surgical
   // workflow (it would forbid rewriting) nor the from-scratch rule applies.
   const officeEditWorkflow = officeEngine && hasOfficeSource && !creatingNewFile && !template;
@@ -204,7 +236,9 @@ ${prior}
 ${memorySection}
 CAPABILITY AND SOURCE RECOVERY
 - Inspect installed modules/commands before substituting tools. A missing convenience package may have an installed equivalent; preserve the failed attempt as evidence and use a different viable method.
-${installerOn
+${installerVets
+    ? '- The execution sandbox has no internet and pip/apt never run inside it. When an import fails, read the recovery note and call install_sandbox_package({"packages":["<distribution>"]}) ONCE with the exact PyPI distribution, then retry the import. Curated distributions install directly; any other is vetted first (PyPI history and adoption, malware advisories, look-alike names) together with its dependencies. A refused distribution must not be retried: use an installed equivalent or state the missing capability. Never install speculatively.'
+    : installerOn
     ? '- The execution sandbox has no internet and pip/apt never run inside it. When an import fails, read the recovery note: if it names an APPROVED distribution, call install_sandbox_package({"packages":["<distribution>"]}) ONCE and retry the import; a distribution outside the approved list is reported to the administrator automatically — do not retry it, use an installed equivalent or state the missing capability. Never install speculatively.'
     : '- The execution sandbox has no internet. Never attempt host installs or disable isolation. New dependencies must enter the reviewed sandbox image; when unavailable, give the precise missing capability and preserve completed outputs.'}
 - For a URL, use web_fetch rather than guess its contents from the address or search snippet. A returned source_path is a saved untrusted source: recover missing sections with read_file offset/limit or grep. Preserve that path and URL through compaction. source_truncated=true means the source is incomplete; do not claim exhaustive coverage.
@@ -215,7 +249,9 @@ ${buildSandboxEnvironmentBlock()}
 TOOLS
 - execute_python: run Python 3 with the libraries listed in SANDBOX ENVIRONMENT. Timeout 120s. No network.
 - execute_bash: run bash in the sandbox with the command-line tools listed in SANDBOX ENVIRONMENT. Timeout 120s. No network.
-${installerOn ? '- install_sandbox_package: install APPROVED Python packages (exact PyPI names) into this conversation\'s sandbox; they persist for later turns. Only after a ModuleNotFoundError whose recovery note names the approved distribution.\n' : ''}- read_file / write_file / list_files: inspect and edit workspace text files.
+${installerVets
+    ? '- install_sandbox_package: install Python packages from PyPI (exact distribution names) into this conversation\'s sandbox; curated ones directly, any other after vetting; they persist for later turns. Only after a ModuleNotFoundError.\n'
+    : installerOn ? '- install_sandbox_package: install APPROVED Python packages (exact PyPI names) into this conversation\'s sandbox; they persist for later turns. Only after a ModuleNotFoundError whose recovery note names the approved distribution.\n' : ''}- read_file / write_file / list_files: inspect and edit workspace text files.
 - edit_file: surgical EXACT string replace (old_str must occur exactly once).
 - glob / grep: find files by pattern / search text inside files before editing.
 ${officeEditWorkflow
@@ -246,7 +282,7 @@ DECK DESIGN RULES (create_presentation / add_slide) — the deck must look like 
 - With an attached template (the template rules above) its layouts, fonts and colours replace the themes below: never pass \`theme\` / \`color\` with \`template\`, never restyle with sira_design. The content rules here (one idea per slide, ≤ 8-word titles, 3-5 bullets, notes) still apply.
 - Structure: cover (automatic) → \`layout: "agenda"\` only when there are 6+ content slides (omit its bullets: the tool lists the section titles) → content blocks, with a \`section\` divider (title only) between major blocks of 8+ slide decks → a closing slide (\`layout: "closing"\`: «Conclusiones», «Próximos pasos» or «Gracias», up to 3 call-to-action lines as bullets).
 - One idea per slide. The title (≤ 8 words) states the takeaway, never a label («Las ventas crecieron 12 % en Q3», not «Ventas»). 3-5 bullets of ≤ 14 words, parallel grammar, no final period. Write metrics figure-first («35% reducción de costos», «$2,4 M de ahorro») so they become KPI tiles.
-- Vary the layouts — never more than 2 consecutive bullet slides: \`columns\` (2-3 options or scenarios to compare, each {title, bullets}), \`steps\` (2-6 stages {title, description} of a process, roadmap or timeline), \`table\` ({headers, rows}, ≤ 14 rows × 8 columns; split larger tables across slides), \`quote\` ({text, author}, only a real quotation), \`chart\` (native, with the real data), \`subtitle\` when one line of context helps the title.
+- Vary the layouts — never more than 2 consecutive bullet slides: \`columns\` (2-3 options or scenarios to compare, each {title, bullets}), \`matrix\` (2×2 quadrant / SWOT / FODA with up to 4 cards {title, bullets}), \`stat\` ({value, caption, source} hero metric on the left + supporting bullets on the right), \`steps\` (2-6 stages {title, description} of a process, roadmap or timeline), \`table\` ({headers, rows}, ≤ 14 rows × 8 columns; split larger tables across slides), \`quote\` ({text, author}, only a real quotation), \`chart\` (native, with the real data), \`kicker\` (1-4 word uppercase category eyebrow above the title), \`subtitle\` when one line of context helps the title, and \`takeaway\` (1-sentence executive synthesis bar at the bottom of key slides).
 - \`notes\` on EVERY slide: 1-3 sentences the presenter says (context, evidence, transition). Facts from the request or its sources only — never invented numbers.
 - \`theme\` when no color was requested: boardroom (executive, board, investors, dark elegant), consulting (strategy, corporate), editorial (education, culture, warm), minimal (simple, clean), aurora (technology, modern, default).
 - The tool result lists \`designWarnings\`: fix EVERY warning (split dense slides, shorten titles, add notes, alternate layouts, add the closing) with a new create_presentation call using the SAME filename; the last call is the deliverable.

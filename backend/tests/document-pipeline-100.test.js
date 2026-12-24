@@ -2,6 +2,18 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs/promises');
 const path = require('path');
+const crypto = require('node:crypto');
+const os = require('node:os');
+const RUN_DIR = require('node:fs').mkdtempSync(path.join(process.env.SIRA_QA_OUTPUT || os.tmpdir(), 'sira-document-bank-'));
+const FILES_DIR = path.join(RUN_DIR, 'files');
+const RENDER_DIR = path.join(RUN_DIR, 'renders');
+const TELEMETRY_DIR = path.join(RUN_DIR, 'telemetry');
+const JSON_REPORT = path.join(RUN_DIR, 'results.json');
+const MARKDOWN_REPORT = path.join(RUN_DIR, 'report.md');
+// Set before loading the store. Never replace checked-in reports or another
+// test process's files. Use unique synthetic ownership even inside the fixture.
+process.env.AGENT_ARTIFACT_DIR = FILES_DIR;
+
 const {
   MIN_QUALITY_SCORE,
   MIN_TECHNICAL_SCORE,
@@ -9,13 +21,6 @@ const {
   ROLES,
   runAdvancedDocumentPipeline,
 } = require('../src/services/document-pipeline/advanced-document-pipeline');
-
-const REPO_ROOT = path.join(__dirname, '../..');
-const RUN_DIR = path.join(REPO_ROOT, 'backend/uploads/document-pipeline/test-runs/latest');
-const FILES_DIR = path.join(RUN_DIR, 'files');
-const TELEMETRY_DIR = path.join(RUN_DIR, 'telemetry');
-const JSON_REPORT = path.join(RUN_DIR, 'document-pipeline-100-results.json');
-const MARKDOWN_REPORT = path.join(REPO_ROOT, 'docs/document-generation-validation-report.md');
 
 const CASES = [
   ...[
@@ -180,6 +185,11 @@ function assertFormatSpecific(result) {
   const { format, checks } = result.validation;
   if (format === 'docx') {
     assert.equal(checks.documentXml, true);
+    // This corpus asks for tables. A conditional check can be true even
+    // with no native table, so inspect the stored bytes as well.
+    const main = new (require('pizzip'))(result.buffer).file('word/document.xml').asText();
+    assert.match(main, /<w:tbl\b/);
+    assert.doesNotMatch(main, /Se desarrolla [^<]*estructura profesional|aprobadas|Score mínimo/);
     assert.equal(checks.table, true);
     assert.equal(checks.headerFooter, true);
   } else if (format === 'xlsx') {
@@ -228,51 +238,24 @@ function renderReport({ startedAt, finishedAt, durationMs, rows, jsonReport }) {
     return acc;
   }, {});
   const table = rows.map((row) => (
-    `| ${mdCell(row.id)} | ${mdCell(row.format)} | ${mdCell(row.complexity)} | ${mdCell(row.objective)} | ${mdCell(path.relative(REPO_ROOT, row.filePath))} | ${mdCell(row.validations)} | ${row.result} | ${row.technicalScore}/${row.qualityScore}/${row.overallScore} | ${mdCell(row.observations)} |`
+    `| ${mdCell(row.id)} | ${mdCell(row.format)} | ${mdCell(row.complexity)} | ${mdCell(row.objective)} | ${mdCell(path.relative(RUN_DIR, row.filePath))} | ${mdCell(row.validations)} | ${row.result} | ${row.technicalScore}/${row.qualityScore}/${row.overallScore} | ${mdCell(row.observations)} |`
   )).join('\n');
 
-  return `# Advanced Document Generation Validation Report
+  return `# Local document generation report
 
-Generated: ${finishedAt}
+This run exercises the renderer and the private file store directly with synthetic data. It checks the returned file, owner, conversation, byte count and digest after removal of the temporary render directory.
 
-## Executive Summary
-
-The advanced document pipeline was implemented as a deterministic, offline-capable multi-agent document generation guardrail for siraGPT. It is connected to the real backend document endpoint and validates every generated artifact before delivery.
-
-- Pipeline version: ${PIPELINE_VERSION}
-- Started: ${startedAt}
-- Finished: ${finishedAt}
-- Duration: ${durationMs} ms
-- Tests executed: ${rows.length}
-- Tests passed: ${passed}/${rows.length}
-- Minimum technical score: ${MIN_TECHNICAL_SCORE}
-- Minimum quality score: ${MIN_QUALITY_SCORE}
-- Average technical score: ${avgTechnical}
-- Average quality score: ${avgQuality}
-- Average overall score: ${avgOverall}
-- Results JSON: ${path.relative(REPO_ROOT, jsonReport)}
-- Generated files folder: ${path.relative(REPO_ROOT, FILES_DIR)}
-
-## Architecture Implemented
-
-- Orchestrator role receives the prompt, detects format and coordinates the task.
-- Research role flags prompts that require real external evidence before final content is trusted.
-- Document design role selects template, palette, structure and quality targets.
-- Content generation and code roles build real DOCX, XLSX, PPTX, PDF, CSV, HTML or Markdown files.
-- File validation role inspects format internals using ZIP/XML parsers, PDF markers and text parsers.
-- QA, supervision, security, performance and telemetry roles record checkpoints before delivery.
-- Repair loop regenerates with a stronger plan when technical or quality thresholds are not met.
-- Final delivery returns the same frontend artifact contract: type doc, dataUrl, filename, mime, size and metrics.
-
-## Backend Integration
-
-- Endpoint: POST /api/doc/generate
-- Streaming contract: SSE stages plus final doc artifact
-- Storage: backend/uploads/document-pipeline/files
-- Telemetry: backend/uploads/document-pipeline/telemetry
-- Report evidence: docs/document-generation-validation-report.md
-
-## Test Matrix
+| Run | Value |
+| --- | --- |
+| Version | ${PIPELINE_VERSION} |
+| Started | ${startedAt} |
+| Finished | ${finishedAt} |
+| Duration | ${durationMs} ms |
+| Passed | ${passed} / ${rows.length} |
+| Technical threshold / mean | ${MIN_TECHNICAL_SCORE} / ${avgTechnical} |
+| Quality threshold / mean | ${MIN_QUALITY_SCORE} / ${avgQuality} |
+| Overall mean | ${avgOverall} |
+| Results | ${path.relative(RUN_DIR, jsonReport)} |
 
 | Format | Cases |
 |---|---:|
@@ -292,10 +275,9 @@ node --test backend/tests/document-pipeline-100.test.js
 |---|---|---|---|---|---|---|---|---|
 ${table}
 
-## Remaining Risks
+## Scope
 
-- This validation suite proves deterministic multi-format generation and delivery integrity. External academic research quality still depends on upstream research connectors when the user requests verified real sources or DOI-heavy content.
-- Browser preview support for PPTX remains download-first because direct PPTX rendering in browsers is not stable enough for production without a conversion service.
+The scores describe the pipeline's internal checks. The run does not measure editorial quality, compatibility in a desktop office suite, external research, browser behavior or authenticated delivery through the deployment.
 `;
 }
 
@@ -303,24 +285,45 @@ test('advanced document pipeline generates and validates 100 real files', async 
   assert.equal(CASES.length, 100);
   const startedAt = new Date().toISOString();
   const started = Date.now();
-  await fs.rm(RUN_DIR, { recursive: true, force: true });
+  console.log('Document bank', RUN_DIR);
   await fs.mkdir(FILES_DIR, { recursive: true });
   await fs.mkdir(TELEMETRY_DIR, { recursive: true });
 
   const rows = [];
   for (const testCase of CASES) {
-    const prompt = `Crear ${testCase.format} profesional: ${testCase.objective}. Incluir estructura premium, tablas cuando aplique, elementos visuales, validacion tecnica y entrega descargable. Caso ${testCase.id}.`;
+    // A chart needs actual observations. The no-input rejection is exercised
+    // separately in pptx-user-table.test.js.
+    const prompt = testCase.id === 'PPTX-004'
+      ? 'Crea un PowerPoint sobre actividad regional. Incluye un gráfico de columnas.\nFuente: Ejemplo ficticio\n| Zona | Pedidos |\n| --- | ---: |\n| Sur | 0 |\n| Norte | 17 |\n| Centro | 12 |'
+      : `Crear ${testCase.format} profesional: ${testCase.objective}. Incluir estructura premium, tablas cuando aplique, elementos visuales, validacion tecnica y entrega descargable. Caso ${testCase.id}.`;
     const result = await runAdvancedDocumentPipeline({
       prompt,
       format: testCase.format,
       template: testCase.template,
       complexity: testCase.complexity,
-      outputDir: FILES_DIR,
+      outputDir: RENDER_DIR,
+      userId: 'document-fixture',
+      chatId: testCase.id,
       telemetryDir: TELEMETRY_DIR,
       maxRepairAttempts: 1,
     });
 
-    await fs.access(result.artifact.path);
+    assert.equal(result.plan.format, testCase.format, testCase.id);
+    if (testCase.id === 'PPTX-004') {
+      assert.deepEqual(result.plan.slidePlan.slides.find(slide => slide.chart)?.chart?.values, [0, 17, 12]);
+      const zip = new (require('pizzip'))(result.buffer);
+      assert.ok(zip.file('ppt/charts/chart1.xml'));
+      assert.equal(zip.file(/^ppt\/embeddings\/.*\.xlsx$/).length, 1);
+    }
+    assert.ok(result.artifact.path?.startsWith(FILES_DIR + path.sep), 'must return the stored copy');
+    const stored = await fs.readFile(result.artifact.path);
+    assert.deepEqual(stored, result.buffer);
+    assert.equal(crypto.createHash('sha256').update(stored).digest('hex'), result.artifact.sha256);
+    assert.equal(result.artifact.size, stored.length);
+    const receipt = JSON.parse(await fs.readFile(path.join(FILES_DIR, result.artifact.id + '.json'), 'utf8'));
+    assert.equal(receipt.ownerUserId, 'document-fixture');
+    assert.equal(receipt.chatId, testCase.id);
+    assert.deepEqual(await fs.readdir(RENDER_DIR), []);
     assert.equal(result.validation.passed, true, `${testCase.id} should pass validation`);
     assert.ok(result.artifact.size > 250, `${testCase.id} should generate non-empty file`);
     assert.ok(/^[a-f0-9]{64}$/.test(result.artifact.sha256), `${testCase.id} should have sha256`);
@@ -329,7 +332,16 @@ test('advanced document pipeline generates and validates 100 real files', async 
     assert.deepEqual(result.roles, ROLES, `${testCase.id} should expose all pipeline roles`);
     assert.ok(result.events.some((event) => event.role === 'supervision' && event.status === 'complete'), `${testCase.id} supervised`);
     assert.ok(result.telemetryPath, `${testCase.id} telemetry path`);
-    await fs.access(result.telemetryPath);
+    const diagnostic = JSON.parse(await fs.readFile(result.telemetryPath, 'utf8'));
+    assert.equal(diagnostic.plan.format, testCase.format);
+    assert.equal(diagnostic.validation.passed, true);
+    assert.equal(diagnostic.artifact.size, result.buffer.length);
+    for (const field of ['title', 'userRequest', 'researchQuery', 'blocks', 'slidePlan', 'draft', 'sourceContent']) {
+      assert.equal(field in diagnostic.plan, false, testCase.id + ': private ' + field);
+    }
+    assert.equal('filename' in diagnostic.artifact, false);
+    assert.equal('path' in diagnostic.artifact, false);
+    assert.ok(diagnostic.events.every(event => !('message' in event)));
     assertFormatSpecific(result);
 
     rows.push({
@@ -369,4 +381,14 @@ test('advanced document pipeline generates and validates 100 real files', async 
   await fs.writeFile(MARKDOWN_REPORT, renderReport({ startedAt, finishedAt, durationMs, rows, jsonReport: JSON_REPORT }), 'utf8');
 
   assert.equal(report.totals.passed, 100);
+  if (process.env.SIRA_QA_OUTPUT) {
+    const reader = path.resolve(__dirname, '../../scripts/workspace-qa/check-documents.py');
+    const readback = require('node:child_process').execFileSync('python3', ['-B', reader, RUN_DIR], {
+      encoding: 'utf8', timeout: 120_000,
+    });
+    const summary = JSON.parse(readback);
+    assert.deepEqual(summary.failures, []);
+    assert.equal(Object.values(summary.opened).reduce((count, n) => count + n, 0), 100);
+    console.log('Independent readers', readback.trim());
+  }
 });

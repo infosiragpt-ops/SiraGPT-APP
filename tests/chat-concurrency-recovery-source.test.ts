@@ -57,7 +57,7 @@ describe("chat concurrency recovery source contract", () => {
     assert.match(addMessage, /savePending\([\s\S]*?String\(user\.id\),[\s\S]*?requestedStreamId/)
     assert.match(addMessage, /const streamId = pendingMessage\?\.streamId \|\| requestedStreamId/)
     assert.match(retry, /streamId: msg\.streamId/)
-    assert.match(context, /stopAIStream\(streamIdToStop, targetChatId\)/)
+    assert.match(context, /stopAIStream\(streamIdToStop, targetChatId, "chat", target\.idempotencyKey\)/)
   })
 
   it("owns Stop before slow regenerate deletes/edits and fences the generation start", () => {

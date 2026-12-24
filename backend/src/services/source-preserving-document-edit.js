@@ -1,4 +1,5 @@
 const fs = require('fs');
+const { documentArtifactId } = require('./document-artifact-reference');
 // Lazy: message-attachments requires this module's siblings; avoid a cycle at load.
 function isTranscriptionToFileRequest(prompt) {
   try { return require('./message-attachments').isTranscriptionToFileRequest(prompt); } catch { return false; }
@@ -12,7 +13,10 @@ const { execFile } = require('child_process');
 const { promisify } = require('util');
 const PizZip = require('pizzip');
 const { parsePresentationTitleEdit, isScopedSlideMutation, resolveSlideScope } = require('./document-editing/presentation-title-intent');
+const { invalidateXlsxResults, pendingNotice } = require('./document-editing/xlsx-recalculation');
 const { verifySlideTitleEdit, assertBoundedOfficePackage } = require('./document-editing/edit-output-proof');
+const { parseHighlightRequest } = require('../modules/doc-sandbox/shared/pdf-highlight-intent');
+const { isReadOnlyDocumentReview } = require('./document-editing/review-intent');
 const { parseDocxPrecisionRequest } = require('./document-editing/docx-precision-intent');
 const ExcelJS = require('exceljs');
 const { PDFDocument, StandardFonts, rgb } = require('pdf-lib');
@@ -95,7 +99,7 @@ function requestWantsMinimalOnlyProofreading(prompt = '') {
 function requestWantsProfessionalEditing(prompt = '') {
   const text = normalizeText(prompt);
   if (!text || requestWantsMinimalOnlyProofreading(text)) return false;
-  const action = /\b(edit\w*|mejora\w*|mejorar\w*|corrig\w*|correg\w*|revis\w*|reescrib\w*|reformul\w*|parafrase\w*|pul\w*|optim\w*|perfeccion\w*|profesionaliz\w*|hazlo|vuelv\w*)\b/.test(text);
+  const action = /\b(edit\w*|mejora\w*|mejorar\w*|corrig\w*|correg\w*|reescrib\w*|reformul\w*|parafrase\w*|pul\w*|optim\w*|perfeccion\w*|profesionaliz\w*|hazlo|vuelv\w*)\b/.test(text);
   const quality = /\b(profesional\w*|interesante\w*|atractiv\w*|claro|clara|claridad|coheren\w*|fluid\w*|natural\w*|elegante\w*|solido|solida|sustantiv\w*|profund\w*|calidad|estilo|redaccion|contenido)\b/.test(text);
   const documentScope = /\b(documento|archivo|word|docx|tesis|informe|reporte|texto|contenido|redaccion|todo|completo|completa)\b/.test(text);
   const transformPhrase = /\b(?:hazlo|vuelv\w*)\s+(?:mas\s+)?(?:profesional|interesante|claro|coherente|atractivo)\b/.test(text);
@@ -126,7 +130,7 @@ function wantsNewPresentationDeliverable(prompt = '') {
 
 function isSourcePreservingEditRequest(prompt, files = []) {
   const text = normalizeText(prompt);
-  if (!text) return false;
+  if (!text || isReadOnlyDocumentReview(text)) return false;
   // «transcribir en un documento word»: the attachment is the SOURCE of a new
   // file, not a document to edit. Prod 2026-09-27: the transform verb below
   // (transcrib…) sent it here and the editor answered «No pude editar el
@@ -143,7 +147,11 @@ function isSourcePreservingEditRequest(prompt, files = []) {
   const verbHay = withCollapsedRepeats(text);
   const editVerbHay = verbHay.replace(/\beditables?\b/g, '');
   const hasFiles = Array.isArray(files) ? files.length > 0 : Boolean(files);
+  if (Array.isArray(files) && files.some(file => typeof file === 'string' || file && isPdfFile(file)) &&
+      parseHighlightRequest(prompt)) return true;
   if (hasFiles && parseDocxPrecisionRequest(prompt)) return true;
+  if (Array.isArray(files) && files.some(file => file && isPptxFile(file)) &&
+      /^(?:please\s+)?(?:replace|swap|recolor|change)\b/.test(text) && parseImageEditRequest(prompt)) return true;
 
   const editorialCorrectionIntent = requestWantsMinimalProofreading(text);
   const professionalEditingIntent = requestWantsProfessionalEditing(text);
@@ -220,10 +228,16 @@ function isSourcePreservingEditRequest(prompt, files = []) {
   const instrument = requestWantsInstrument(text) || /\banexos?\b/.test(text);
   const documentRegion = /\b(portada|caratula|t[ií]tulo|encabezado|pie de pagina|indice|tabla|hoja|celda|fila|columna|diapositiv\w*|slides?|pagina|seccion|capitulo)\b/.test(text);
   const strongImplicitFollowUp = appendLocation && (instrument || preservation || /\btesis\b/.test(text));
-  const continuationDocRef = /\b(mi|mism[oa]s?|mim[oa]s|documento|archivo|word|docx|tesis|general|principal|pptx?|presentaci[oó]n|diapositiv\w*)\b/.test(text);
-  const followUpDocumentEdit = continuationDocRef
-    && primaryEditVerb
-    && /\b(documento|archivo|word|docx|tesis|general|principal|contenido)\b/.test(text);
+  // A qualifier alone ("el dato principal", "la tendencia general") is
+  // not a reference to the chat's most recent file. Without an attachment,
+  // require a document for whole-file transforms. Keep structural shorthand
+  // like "agrégalo al principal" when the destination itself is explicit.
+  const namedDocument = /\b(documento|archivo|word|docx|tesis)\b/.test(text)
+    || (/\b(pptx?|presentacion|diapositiv\w*)\b/.test(text) && /\b(general|principal|contenido)\b/.test(text));
+  const implicitDestination = /\b(?:al|en el|en mi|a mi)\s+(?:general|principal)\b/.test(text)
+    || /\b(?:mi|mismo)\s+contenido\b/.test(text);
+  const followUpDocumentEdit = (namedDocument && primaryEditVerb)
+    || (implicitDestination && structuralEditVerb);
 
   if (!editVerb) return false;
   // "completa el anexo 3 … y dame un nuevo word" = edita el adjunto y
@@ -494,7 +508,7 @@ async function loadEditableSourceFiles(prisma, { userId, fileIds = [], chatId = 
   }
   if (!prisma?.file?.findMany || !userId || ids.length === 0) return [];
   const rows = await prisma.file.findMany({
-    where: { id: { in: ids }, userId },
+    where: { id: { in: ids }, userId, deletedAt: null },
     select: {
       id: true,
       filename: true,
@@ -3737,8 +3751,7 @@ function extractTextFromDocxBuffer(buffer) {
 }
 
 async function extractTextFromXlsxBuffer(buffer) {
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(buffer);
+  const workbook = await require('./xlsx-safe-workbook').readXlsxBuffer(buffer);
   const lines = [];
   workbook.worksheets.forEach((sheet) => {
     lines.push(`Hoja: ${sheet.name}`);
@@ -4133,7 +4146,9 @@ async function persistEditedArtifact({
   // DOCX/PPTX preview is soffice→PDF at /api/agent/artifact/:id/preview.pdf.
   // Attaching Mammoth HTML made the chat open a data:text/html dump (wrong
   // page size/margins) and skip the paginated PDF viewer.
-  if (['xlsx', 'csv'].includes(format)) {
+  // ExcelJS ignores calcCompleted. Never publish stale retained caches in
+  // the HTML fallback. The native viewer handles pending formulas itself.
+  if (['xlsx', 'csv'].includes(format) && !validation?.recalculation?.pending) {
     try {
       const preview = await renderPreview(format, buffer.toString('base64'));
       previewHtml = preview?.html || null;
@@ -4583,24 +4598,17 @@ function validateDocxOperationCriteria(buffer, operations = [], { beforeBuffer =
       continue;
     }
     if (op.kind === 'recolor_image' || op.kind === 'replace_image') {
-      // Structural + byte-level assertion on the FINAL buffer: the zip must
-      // still parse with word/document.xml present, and the target media part
-      // must REALLY hold different bytes (recolor) / exactly the replacement
-      // bytes (replace). Guards against shipping a no-op "edit".
+      // Follow the same drawing through the final package. Merely finding
+      // replacement bytes under word/media does not prove it was displayed.
       let passed = false;
       const details = { partName: op.checkPartName || op.partName || null };
       try {
-        const zip = new PizZip(buffer);
-        const hasDocumentXml = Boolean(zip.file('word/document.xml'));
-        const part = details.partName ? zip.file(details.partName) : null;
-        const partBytes = part ? part.asNodeBuffer() : null;
-        const partSha1 = partBytes ? sha1Hex(partBytes) : null;
+        const image = docxImageAdapterModule().listDocxImages(buffer)[op.imageIndex];
+        const partSha1 = image && sha1Hex(image.bytes);
         details.mediaChanged = Boolean(partSha1 && op.originalMediaSha1 && partSha1 !== op.originalMediaSha1);
-        passed = hasDocumentXml
-          && Boolean(partBytes)
-          && (op.kind === 'replace_image' && op.replacementSha1
-            ? partSha1 === op.replacementSha1
-            : details.mediaChanged);
+        passed = details.mediaChanged && image.editable && !image.shared && !image.repeated
+          && image.partName === details.partName && image.part === op.picturePart && image.id === op.pictureId
+          && (op.kind !== 'replace_image' || partSha1 === op.replacementSha1);
       } catch {
         passed = false;
       }
@@ -4778,7 +4786,7 @@ async function extractVisibleTextForFormat(buffer, format) {
   return '';
 }
 
-function readXlsxCellVisibleValue(buffer, { sheetName = '', address = '' } = {}, snapshot = null) {
+function readXlsxCellVisibleValue(buffer, { sheetName = '', address = '', valueKind } = {}, snapshot = null) {
   // Reopen the saved OOXML, including workbooks whose charts/tables ExcelJS
   // cannot round-trip. A formula is verified as a formula, not its stale cache.
   const zip = snapshot?.zip || new PizZip(buffer);
@@ -4794,6 +4802,14 @@ function readXlsxCellVisibleValue(buffer, { sheetName = '', address = '' } = {},
     cell = xml.match(new RegExp(`<c\\b[^>]*\\br="${escapeRegExp(String(address).toUpperCase())}"[^>]*(?:/>|>[\\s\\S]*?</c>)`))?.[0] || '';
   }
   const formula = cell.match(/<f\b[^>]*>([\s\S]*?)<\/f>/)?.[1];
+  if (valueKind) {
+    // Equal XML digits can describe a number or a literal identifier.
+    // Reopen and check the native type before accepting the value.
+    const type = cell.match(/^<c\b[^>]*\bt="([^"]+)"/)?.[1] ?? 'n';
+    const actual = formula != null ? 'formula' : type === 's' || type === 'inlineStr'
+      ? 'string' : type === 'n' ? 'number' : null;
+    if (!cell || actual !== valueKind) return null;
+  }
   if (formula != null) return `=${xmlUnescape(formula)}`;
   const value = cell.match(/<v\b[^>]*>([\s\S]*?)<\/v>/)?.[1];
   if (/\bt="s"/.test(cell)) {
@@ -4805,8 +4821,9 @@ function readXlsxCellVisibleValue(buffer, { sheetName = '', address = '' } = {},
   return value == null ? '' : xmlUnescape(value);
 }
 
-async function validateOfficeOperationCriteria(buffer, format, operations = [], blocks = []) {
-  const text = await extractVisibleTextForFormat(buffer, format);
+async function validateOfficeOperationCriteria(buffer, format, operations = [], blocks = [], context = {}) {
+  const onlyHighlights = format === 'pdf' && operations.length === 1 && operations[0].kind === 'pdf_highlight';
+  const text = onlyHighlights ? '' : await extractVisibleTextForFormat(buffer, format);
   const checks = [];
   for (const op of operations || []) {
     const scopedText = op.literalProof && format === 'pptx' && op.slideNumber
@@ -4836,7 +4853,7 @@ async function validateOfficeOperationCriteria(buffer, format, operations = [], 
       checks.push({
         id: 'xlsx_cell_written',
         label: 'Celda Excel actualizada',
-        passed: op.literalProof ? cellValue === String(op.value) : normalizedTextIncludes(cellValue, op.value),
+        passed: op.literalProof || op.valueKind ? cellValue === String(op.value) : normalizedTextIncludes(cellValue, op.value),
         details: { address: op.address, sheetName: op.sheetName || null, value: compact(cellValue, 120) },
       });
     } else if (op.kind === 'rotate_pages' || op.kind === 'remove_pages' || op.kind === 'extract_pages' || op.kind === 'merge_pdfs') {
@@ -4854,6 +4871,12 @@ async function validateOfficeOperationCriteria(buffer, format, operations = [], 
         passed: Number.isInteger(pageCount) && (!op.expectedPageCount || pageCount === op.expectedPageCount),
         details: { pageCount, expected: op.expectedPageCount || null },
       });
+    } else if (op.kind === 'pdf_highlight') {
+      const proof = onlyHighlights ? await require('./document-editing/pdf-highlights').verifyHighlight(
+        context.beforeBuffer, buffer, parseHighlightRequest(context.requestText),
+      ) : null;
+      checks.push({ id: 'pdf_highlight', label: 'Resaltado sobre el texto solicitado',
+        passed: Boolean(proof?.ok && proof.count === op.count), details: { count: proof?.count || 0 } });
     } else if (op.kind === 'pdf_text_overlay') {
       checks.push({
         id: 'pdf_text_overlay',
@@ -4889,20 +4912,17 @@ async function validateOfficeOperationCriteria(buffer, format, operations = [], 
         details: { color: op.color || null, colorName: op.colorName || null, slidesWithColor: hit },
       });
     } else if ((op.kind === 'recolor_image' || op.kind === 'replace_image') && format === 'pptx') {
-      // Byte-level proof on the final buffer: the target media part must hold
-      // different bytes (recolor) / exactly the replacement bytes (replace).
+      // Resolve the selected occurrence again. An orphan part with the right
+      // bytes or another picture that shares the old rId is not proof.
       let passed = false;
-      const details = { partName: op.checkPartName || null };
+      const details = { partName: op.checkPartName || null, slideNumber: op.slideNumber };
       try {
-        const zip = new PizZip(buffer);
-        const part = op.checkPartName ? zip.file(op.checkPartName) : null;
-        const partSha1 = part ? sha1Hex(part.asNodeBuffer()) : null;
+        const image = pptxAdapterModule().listPptxImages(buffer)[op.imageIndex];
+        const partSha1 = image && sha1Hex(image.bytes);
         details.mediaChanged = Boolean(partSha1 && op.originalMediaSha1 && partSha1 !== op.originalMediaSha1);
-        passed = Boolean(zip.file('ppt/presentation.xml'))
-          && Boolean(partSha1)
-          && (op.kind === 'replace_image' && op.replacementSha1
-            ? partSha1 === op.replacementSha1
-            : details.mediaChanged);
+        passed = details.mediaChanged && image.editable && !image.shared && !image.repeated
+          && image.partName === op.checkPartName && image.slideNumber === op.slideNumber && image.id === op.pictureId
+          && (op.kind !== 'replace_image' || partSha1 === op.replacementSha1);
       } catch { passed = false; }
       checks.push({
         id: op.kind === 'recolor_image' ? 'pptx_image_recolored' : 'pptx_image_replaced',
@@ -5135,7 +5155,7 @@ async function validateEditedBuffer(buffer, format, blocks, context = {}) {
   })();
   const semanticCriteria = format === 'docx'
     ? validateDocxOperationCriteria(buffer, context.operations || [], { beforeBuffer: context.beforeBuffer })
-    : await validateOfficeOperationCriteria(buffer, format, context.operations || [], blocks);
+    : await validateOfficeOperationCriteria(buffer, format, context.operations || [], blocks, context);
   const hasSemanticCriteria = semanticCriteria.checks.length > 0;
   const operationEffectApplied = semanticCriteria.checks.length > 0 ? semanticCriteria.passed : appendedTextPresent;
   const hasAppendOperation = (context.operations || []).some((op) => (
@@ -6887,22 +6907,27 @@ function parseImageEditRequest(requestText = '') {
 function resolveImageEditTargetIndex(images = [], positionalCue = null) {
   if (!Array.isArray(images) || images.length === 0) return -1;
   if (!positionalCue) return images.length === 1 ? 0 : -1;
-  const cue = normalizeText(positionalCue);
-  if (/encabezado|header/.test(cue)) {
-    return images.findIndex((image) => image.scope === 'header');
+  const { ORDINALS, maskDocumentFilenames } = require('./document-editing/presentation-title-intent');
+  const cue = normalizeText(maskDocumentFilenames(positionalCue));
+  const scopes = [
+    /\b(?:encabezado|header)\b/.test(cue) && 'header',
+    /\b(?:pie(?: de pagina)?|footer)\b/.test(cue) && 'footer',
+    /\b(?:cuerpo|body)\b/.test(cue) && 'body',
+  ].filter(Boolean);
+  if (scopes.length > 1 || /\b(?:imagenes|fotos|figuras|logos|images|pictures|photos|ambas|ambos|both|todas|todos|excepto|except|no|not|penultim[oa]|siguiente|anterior|next|previous)\b/.test(cue) ||
+      /\b(?:pagina|page|seccion|section|encabezado|header|footer)\s*#?\s*\d|\d+\s*(?:,|y|e|and|o|or|a|al|hasta|to|through|-)\s*\d+\b/.test(cue)) return -1;
+  const pool = scopes.length ? images.filter(image => image.scope === scopes[0]) : images;
+  const numbers = Array.from(cue.matchAll(/\b(?:imagen|foto|fotografia|figura|logo|image|picture|photo)\s*(?:n(?:ro|umero|o)?\.?\s*|#\s*)?(\d+)\b/g),
+    ([, value]) => Number(value));
+  const ordinal = new RegExp('\\b(' + [...Object.keys(ORDINALS), 'ultima', 'ultimo', 'last'].join('|') + ')\\b', 'g');
+  for (const match of cue.matchAll(ordinal)) {
+    // "Primera página" must never silently choose the first photo.
+    if (match[0] !== cue && !/^\s+(?:imagen|foto|fotografia|figura|logo|image|picture|photo)\b/.test(cue.slice(match.index + match[0].length))) return -1;
+    numbers.push(ORDINALS[match[0]] ?? pool.length);
   }
-  if (/pie|footer/.test(cue)) {
-    return images.findIndex((image) => image.scope === 'footer');
-  }
-  if (/ultim|last/.test(cue)) return images.length - 1;
-  const ordinal = /primer/.test(cue) || /first/.test(cue) ? 1
-    : /segund/.test(cue) || /second/.test(cue) ? 2
-      : /tercer/.test(cue) || /third/.test(cue) ? 3
-        : /cuart/.test(cue) || /fourth/.test(cue) ? 4
-          : /quint/.test(cue) || /fifth/.test(cue) ? 5
-            : Number(cue.match(/(\d{1,2})/)?.[1] || 0);
-  if (ordinal >= 1 && ordinal <= images.length) return ordinal - 1;
-  return -1;
+  if (numbers.length > 1 || (!numbers.length && pool.length !== 1)) return -1;
+  const selected = pool[(numbers[0] ?? 1) - 1];
+  return selected ? images.indexOf(selected) : -1;
 }
 
 function imageScopeLabel(scope) {
@@ -6936,6 +6961,8 @@ async function runRecolorImageOperation({ buffer, op }) {
     throw new Error('La imagen quedó idéntica tras el recolor; no entrego un archivo sin cambios reales.');
   }
   // Annotations consumed by validateDocxOperationCriteria on the FINAL buffer.
+  op.picturePart = before.part;
+  op.pictureId = before.id;
   op.partName = result.partName;
   op.checkPartName = result.newPartName || result.partName;
   op.originalMediaSha1 = sha1Hex(before.bytes);
@@ -6957,12 +6984,18 @@ async function runReplaceImageOperation({ buffer, op }) {
   if (!adapter) throw new Error('La edición de imágenes no está disponible en este despliegue.');
   const before = adapter.listDocxImages(buffer)[op.imageIndex];
   if (!before) throw new Error(`No existe la imagen ${Number(op.imageIndex) + 1} en el documento.`);
+  if (Buffer.isBuffer(op.replacementBytes) && before.bytes.equals(op.replacementBytes)) {
+    throw new Error('La imagen de reemplazo es idéntica a la original.');
+  }
+  await adapter.validateDocxReplacement(op.replacementBytes, op.replacementMime);
   const result = adapter.replaceDocxImage({
     buffer,
     imageIndex: op.imageIndex,
     replacementBytes: op.replacementBytes,
     replacementMime: op.replacementMime,
   });
+  op.picturePart = before.part;
+  op.pictureId = before.id;
   op.partName = result.partName;
   op.checkPartName = result.newPartName || result.partName;
   op.originalMediaSha1 = sha1Hex(before.bytes);
@@ -7000,7 +7033,7 @@ async function runDocxImageEditFlow({ input, imageEdit, requestText, sourceFile,
   if (!images.length) {
     return { clarification: true, message: `No encontré imágenes dentro de «${docName}», así que no hay ninguna imagen que ${actionLabel}. Verifica que el archivo adjunto sea el correcto.` };
   }
-  const targetIndex = resolveImageEditTargetIndex(images, imageEdit.positionalCue || null);
+  const targetIndex = resolveImageEditTargetIndex(images, requestText || imageEdit.positionalCue || null);
   if (targetIndex < 0) {
     return { clarification: true, message: buildImageChoiceQuestion(images, docName) };
   }
@@ -7009,7 +7042,9 @@ async function runDocxImageEditFlow({ input, imageEdit, requestText, sourceFile,
     op.color = imageEdit.color;
     op.colorName = imageEdit.colorName || '';
   } else {
-    const asset = (assetFiles || []).find((file) => normalizeText(file.mimeType).startsWith('image/') || /\.(png|jpe?g|gif|webp)$/i.test(String(file.name || '')));
+    const assets = (assetFiles || []).filter((file) => normalizeText(file.mimeType).startsWith('image/') || /\.(png|jpe?g|gif|webp)$/i.test(String(file.name || '')));
+    if (assets.length > 1) return { clarification: true, message: 'Adjunta una sola imagen nueva para saber cuál usar en el reemplazo.' };
+    const [asset] = assets;
     if (!asset || (!Buffer.isBuffer(asset.buffer) && !asset.absolutePath)) {
       return { clarification: true, message: 'Para reemplazar la imagen necesito la imagen nueva: adjúntala (PNG o JPG) junto con la instrucción y hago el cambio de inmediato.' };
     }
@@ -7102,9 +7137,11 @@ function parseSpreadsheetEditRequest(requestText = '') {
     // casing), stopping at the first clause boundary so trailing chatter like
     // "…a 999 y devuélveme el Excel completo." doesn't leak into the value.
     const valMatch = /\b(?:celda|cell|casilla)\s+[a-z]{1,2}\d{1,7}\s*(?:en|a|=|:|con(?:\s+el\s+valor)?)\s+(.+?)(?:\s+y\s+|\s+and\s+|[,;]|\.\s|\.$|$)/i.exec(requestText);
-    const value = valMatch ? valMatch[1].trim().replace(/^["“']|["”']$/g, '') : null;
+    const token = valMatch?.[1].trim();
+    const quoted = !!token && /^(?:"[^"]*"|“[^”]*”|'[^']*'|‘[^’]*’|«[^»]*»)$/u.test(token);
+    const value = quoted ? token.slice(1, -1) : token;
     if (value) {
-      return { kind: 'set_cell', cellRef: cellMatch[1].toUpperCase(), value, sheetCue };
+      return { kind: 'set_cell', cellRef: cellMatch[1].toUpperCase(), value, sheetCue, quoted };
     }
   }
 
@@ -7197,17 +7234,19 @@ async function runXlsxSurgicalEditFlow({ input, sheetEdit, sourceFile }) {
         sheet: targetSheet.name,
         cellRef: sheetEdit.cellRef,
         value: sheetEdit.value,
+        quoted: sheetEdit.quoted,
       });
       return {
         buffer: result.buffer,
         steps: [{ kind: 'set_cell', label: `${result.sheetName}!${result.address}` }],
-        operation: { kind: 'set_cell', address: result.address, sheetName: result.sheetName, value: sheetEdit.value },
+        operation: { kind: 'set_cell', address: result.address, sheetName: result.sheetName, value: sheetEdit.value, valueKind: result.valueKind },
         suffix: 'celda_actualizada',
         titleSuffix: 'celda actualizada',
         summary: `actualicé la celda ${result.sheetName}!${result.address} con «${sheetEdit.value}»`,
       };
     }
   } catch (err) {
+    if (err?.code === 'XLSX_CELL_PRECISION_REQUIRED') throw err;
     return { clarification: true, message: `No pude aplicar el cambio en «${docName}»: ${err?.message || 'error desconocido'}.` };
   }
   return { clarification: true, message: 'No entendí qué cambio aplicar a la hoja de cálculo.' };
@@ -7364,8 +7403,7 @@ async function runPptxSurgicalEditFlow({ input, slideEdit, sourceFile }) {
 }
 
 // Image edits inside a PPTX ("cambia la imagen de la diapositiva 2 a azul")
-// — reuses parseImageEditRequest and mirrors the DOCX image flow with the
-// pptx adapter (list → resolve target → recolor/replace → same part name).
+// The adapter forks a shared media part or slide relationship when necessary.
 async function runPptxImageEditFlow({ input, imageEdit, requestText = '', sourceFile, assetFiles = [] }) {
   const adapter = pptxAdapterModule();
   const docName = sourceFile?.originalName || sourceFile?.filename || 'la presentación';
@@ -7382,24 +7420,29 @@ async function runPptxImageEditFlow({ input, imageEdit, requestText = '', source
   if (!images.length) {
     return { clarification: true, message: `No encontré imágenes dentro de «${docName}», así que no hay ninguna imagen que ${actionLabel}.` };
   }
-  // Slide cue narrows the candidates; then single-image fast accept or ask.
-  const slideCue = SLIDE_NOUN_RE.exec(normalizeText(requestText || ''));
-  const pool = slideCue ? images.filter((img) => img.slideNumber === Number(slideCue[1])) : images;
-  if (slideCue && !pool.length) {
-    return { clarification: true, message: `La diapositiva ${slideCue[1]} de «${docName}» no tiene imágenes.` };
+  const { selectPicture } = require('./document-editing/pptx-picture-selection');
+  const { target, position, pool, slideNumber } = selectPicture(images, requestText);
+  if (!target) {
+    if (slideNumber != null && !pool.length) {
+      return { clarification: true, message: `La diapositiva ${slideNumber} de «${docName}» no tiene imágenes disponibles.` };
+    }
+    const listing = pool.slice(0, 10).map((img, i) =>
+      `${i + 1}. diapositiva ${img.slideNumber} (${img.extension.toUpperCase()})`).join('\n');
+    return { clarification: true, message: `Encontré ${pool.length} imágenes en «${docName}»\n${listing}\nIndica una sola imagen para ${actionLabel}, por ejemplo «la imagen 1 de la diapositiva ${pool[0].slideNumber}».` };
   }
-  if (pool.length > 1) {
-    const listing = pool.slice(0, 10).map((img, i) => `${i + 1}. diapositiva ${img.slideNumber} (${img.extension.toUpperCase()})`).join('\n');
-    return { clarification: true, message: `Encontré ${pool.length} imágenes en «${docName}»:\n${listing}\n¿Cuál deseas ${actionLabel}?` };
-  }
-  const target = pool[0];
+  const where = `imagen ${position} de la diapositiva ${target.slideNumber}`;
   try {
     let result;
-    const op = { kind: imageEdit.kind, originalMediaSha1: sha1Hex(target.bytes) };
+    const op = {
+      kind: imageEdit.kind, originalMediaSha1: sha1Hex(target.bytes),
+      imageIndex: target.index, slideNumber: target.slideNumber, pictureId: target.id,
+    };
     if (imageEdit.kind === 'recolor_image') {
       result = await adapter.recolorPptxImage({ buffer: input, imageIndex: target.index, color: imageEdit.color });
     } else {
-      const asset = (assetFiles || []).find((file) => normalizeText(file.mimeType).startsWith('image/') || /\.(png|jpe?g|gif|webp)$/i.test(String(file.name || '')));
+      const assets = (assetFiles || []).filter((file) => normalizeText(file.mimeType).startsWith('image/') || /\.(png|jpe?g|gif|webp)$/i.test(String(file.name || '')));
+      if (assets.length > 1) return { clarification: true, message: 'Adjunta una sola imagen nueva para saber cuál usar en el reemplazo.' };
+      const [asset] = assets;
       if (!asset || !asset.absolutePath) {
         return { clarification: true, message: 'Para reemplazar la imagen necesito la imagen nueva: adjúntala (PNG o JPG) junto con la instrucción.' };
       }
@@ -7411,12 +7454,12 @@ async function runPptxImageEditFlow({ input, imageEdit, requestText = '', source
     return {
       buffer: result.buffer,
       operation: op,
-      steps: [{ kind: imageEdit.kind, label: `diapositiva ${result.slideNumber}` }],
+      steps: [{ kind: imageEdit.kind, label: where }],
       suffix: imageEdit.kind === 'recolor_image' ? 'imagen_recoloreada' : 'imagen_reemplazada',
       titleSuffix: imageEdit.kind === 'recolor_image' ? 'imagen recoloreada' : 'imagen reemplazada',
       summary: imageEdit.kind === 'recolor_image'
-        ? `recoloreé la imagen de la diapositiva ${result.slideNumber} a ${imageEdit.colorName || imageEdit.color} conservando su posición y tamaño`
-        : `reemplacé la imagen de la diapositiva ${result.slideNumber} conservando su posición y tamaño`,
+        ? `recoloreé la ${where} a ${imageEdit.colorName || imageEdit.color} conservando su posición y tamaño`
+        : `reemplacé la ${where} conservando su posición y tamaño`,
     };
   } catch (err) {
     return { clarification: true, message: `No pude ${actionLabel} la imagen: ${err?.message || 'error desconocido'}` };
@@ -7443,7 +7486,16 @@ function parsePdfPageList(text) {
   return chunk.split(/\s*(?:,|y)\s*/).map(Number).filter((n) => Number.isInteger(n) && n > 0);
 }
 
+function pdfClarification(content) {
+  return {
+    content, clarification: true, format: 'pdf', artifact: null, file: null, previewHtml: null, orchestration: null,
+    validation: { format: 'pdf', checks: {}, passed: false, clarification: true, details: { editMode: 'pdf_clarification' } },
+  };
+}
+
 function parsePdfEditRequest(requestText = '') {
+  const highlight = parseHighlightRequest(requestText);
+  if (highlight) return highlight;
   const text = normalizeText(requestText);
   if (!text) return null;
   const pages = parsePdfPageList(text);
@@ -7474,6 +7526,10 @@ function parsePdfEditRequest(requestText = '') {
 async function runPdfSurgicalEditFlow({ input, pdfEdit, sourceFile, assetFiles = [], allSourceFiles = [] }) {
   const adapter = pdfAdapterModule();
   const docName = sourceFile?.originalName || sourceFile?.filename || 'el PDF';
+  if (pdfEdit.kind === 'highlight_clarify') {
+    return { clarification: true, message: 'Indica una frase exacta entre comillas y, si se repite, la página y la aparición. Puedes elegir amarillo, verde o azul. Pide otros cambios por separado.' };
+  }
+  if (pdfEdit.kind === 'pdf_highlight') return require('./document-editing/pdf-highlights').highlightFlow(input, pdfEdit);
   if (!adapter) {
     return { clarification: true, message: 'La edición de PDF no está disponible en este despliegue.' };
   }
@@ -7828,6 +7884,52 @@ function isCompleteOfficeReplacement(command) {
   return new RegExp(`^(?:reemplaz\\w*|sustitu\\w*|cambi\\w*|modific\\w*|corrig\\w*)\\s+${literal}\\s+(?:por|con|al|a\\s+(?:la|el)|a)\\s+${literal}[.!]?$`, 'iu').test(command);
 }
 
+// Share the literal grammar with the legacy planner. Undefined means a
+// different operation, null an assignment whose entire value was not proved.
+function literalXlsxCell(command, sheetCue) {
+  const assignment = /\b(?:celda|cell|casilla)\s+([A-Z]{1,3}[1-9]\d{0,6})\s*(?:en|a|=|:|escrib\w*|pon|coloca\w*|con(?:\s+el\s+valor)?)\s*([\s\S]+)$/iu.exec(command)
+    || /\b([A-Z]{1,3}[1-9]\d{0,6})\s*=\s*([\s\S]+)$/u.exec(command);
+  if (!assignment) return undefined;
+  const ref = assignment[1].toUpperCase();
+  const quoted = /^(?:"([^"]*)"|“([^”]*)”|'([^']*)'|‘([^’]*)’|«([^»]*)»)[.!]?$/u.exec(assignment[2].trim());
+  const value = quoted ? quoted.slice(1).find((item) => item !== undefined) : assignment[2].trim().replace(/[.!]$/, '');
+  const prefix = command.slice(0, assignment.index).trim();
+  const completePrefix = /^(?:(?:cambi\w*|actualiz\w*|escrib\w*|coloca\w*|pon|set|write)\s*)?(?:(?:en|in)\s*)?(?:la|the)?$/iu.test(prefix);
+  // Unquoted decimal/grouping notation belongs to the selected model;
+  // so do unquoted prose/formulas and unexplained prefixes or suffixes.
+  // Never turn a condition such as "20 si B2 > 30" into a cell string.
+  if (completePrefix && (quoted || /^-?\d+(?:\.\d+)?$/.test(value))
+    && xlsxAdapterModule().colLetterToIndex(ref.replace(/\d+$/, '')) <= 16384
+    && Number(ref.match(/\d+$/)[0]) <= 1048576) {
+    return { kind: 'set_cell', cellRef: ref, value, sheetCue, quoted: Boolean(quoted) };
+  }
+  return null;
+}
+
+// This is the ONLY assignment subset eligible before the model is chosen.
+// An explicit imperative, a single optional sheet and one or more full cell
+// literals. Never extract one change from a question, condition or mixed task.
+function parseXlsxCellAssignments(requestText) {
+  if (typeof requestText !== 'string' || requestText.length > 8000) return null;
+  let line = requestText.trim().replace(/^por favor[,\s]+/iu, '');
+  const prefix = /^(?:en|in)\s+(?:(?:la|the)\s+)?(?:hoja|sheet|pesta[nñ]a)\s+(?:"([^"]{1,31})"|«([^»]{1,31})»|“([^”]{1,31})”|'([^']{1,31})'|([\p{L}\p{N}_.-]{1,31}))(?:\s*[:,]\s*|\s+)/iu.exec(line);
+  const sheet = prefix?.slice(1).find(Boolean) || null;
+  if (prefix) line = line.slice(prefix[0].length);
+  const imperative = /^(?:cambia|actualiza|escribe|coloca|pon|set|write)\s+/iu;
+  if (!imperative.test(line)) return null;
+  const clauses = splitOfficeEditClauses(line);
+  if (!clauses?.length) return null;
+  const operations = [];
+  for (const clause of clauses) {
+    const command = clause.replace(imperative, '');
+    if (!/^(?:(?:en|in)\s+)?(?:(?:la|the)\s+)?(?:celda|casilla|cell)\s+[A-Z]{1,3}[1-9]\d{0,6}(?:\s+(?:a|en|con)\s+|\s*[:=]\s*)/iu.test(command)) return null;
+    const op = literalXlsxCell(command, sheet);
+    if (!op || op.value.startsWith('=')) return null;
+    operations.push(op);
+  }
+  return { status: 'complete', operations };
+}
+
 function planOfficeLiteralEdits({ requestText = '', format, input } = {}) {
   if (String(requestText).length > 12000) return { status: 'declined', operations: [] };
   const clauses = splitOfficeEditClauses(requestText);
@@ -7856,24 +7958,10 @@ function planOfficeLiteralEdits({ requestText = '', format, input } = {}) {
     if (format === 'xlsx') {
       const nextSheet = officeSheetCue(clause, sheets);
       if (nextSheet) sheetCue = nextSheet;
-      const assignment = /\b(?:celda|cell|casilla)\s+([A-Z]{1,3}[1-9]\d{0,6})\s*(?:en|a|=|:|escrib\w*|pon|coloca\w*|con(?:\s+el\s+valor)?)\s*([\s\S]+)$/iu.exec(command)
-        || /\b([A-Z]{1,3}[1-9]\d{0,6})\s*=\s*([\s\S]+)$/u.exec(command);
-      if (assignment) {
+      const assignment = literalXlsxCell(command, sheetCue);
+      if (assignment !== undefined) {
         sawLiteral = true;
-        const ref = assignment[1].toUpperCase();
-        const quoted = /^(?:"([^"]*)"|“([^”]*)”|'([^']*)'|‘([^’]*)’|«([^»]*)»)[.!]?$/u.exec(assignment[2].trim());
-        const value = quoted ? quoted.slice(1).find((item) => item !== undefined) : assignment[2].trim().replace(/[.!]$/, '');
-        const prefix = command.slice(0, assignment.index).trim();
-        const completePrefix = /^(?:(?:cambi\w*|actualiz\w*|escrib\w*|coloca\w*|pon|set|write)\s*)?(?:(?:en|in)\s*)?(?:la|the)?$/iu.test(prefix);
-        // Ambiguous decimal/grouping notation belongs to the selected model;
-        // so do unquoted prose/formulas and unexplained prefixes or suffixes.
-        // Never turn a condition such as "20 si B2 > 30" into a cell string.
-        if (completePrefix && (quoted || /^-?\d+(?:\.\d+)?$/.test(value))
-          && xlsxAdapterModule().colLetterToIndex(ref.replace(/\d+$/, '')) <= 16384
-          && Number(ref.match(/\d+$/)[0]) <= 1048576
-          && !(/^-?\d[\d.,]*$/.test(value) && value.includes(','))) {
-          op = { kind: 'set_cell', cellRef: ref, value, sheetCue };
-        }
+        op = assignment;
       } else {
         const parsed = parseSpreadsheetEditRequest(clause);
         if (parsed?.kind === 'format_range') op = { ...parsed, sheetCue };
@@ -8061,9 +8149,19 @@ async function executeOfficeLiteralEdits({ input, plan, format, sourceFile }) {
     operations.push({ ...result.operation, literalProof: true, allowedPartNames: allowed });
     steps.push(...result.steps); summaries.push(result.summary); single = result;
   }
+  let recalculation;
+  if (format === 'xlsx') {
+    const update = invalidateXlsxResults(buffer, operations);
+    if (update.changed.length) {
+      assertOfficePartsPreserved(buffer, update.buffer, update.changed);
+      operations[0].allowedPartNames = [...new Set([...operations[0].allowedPartNames, ...update.changed])];
+      buffer = update.buffer;
+    }
+    recalculation = update.report;
+  }
   const literalOutputSha256 = createHash('sha256').update(buffer).digest('hex');
   for (const operation of operations) operation.literalOutputSha256 = literalOutputSha256;
-  return { buffer, operations, steps, summary: joinSpanishList(summaries),
+  return { buffer, operations, steps, recalculation, summary: joinSpanishList(summaries),
     suffix: operations.length === 1 ? single.suffix || 'editado' : 'editado',
     titleSuffix: operations.length === 1 ? single.titleSuffix || 'editado' : 'editado' };
 }
@@ -8400,16 +8498,27 @@ async function generateSourcePreservingDocumentEdit({
   let content = 'Listo. Conservé el archivo original y agregué el contenido solicitado al final, en anexos, sin regenerar la portada ni reemplazar el documento.';
   let validationBlocks;
   let orchestration = null;
+  let recalculation;
   let operations = [];
 
   const officeFormat = isXlsxFile(sourceFile) ? 'xlsx' : isPptxFile(sourceFile) ? 'pptx' : null;
   const literalPlan = officeFormat ? planOfficeLiteralEdits({ requestText, format: officeFormat, input }) : null;
-  if (literalPlan?.status === 'declined') throw officeIntentUnresolved();
+  if (literalPlan?.status === 'declined') {
+    // A list such as "la primera y segunda imagen" can be split into
+    // multiple clauses before a slide reaches the picture selector. Never
+    // route a partial picture request to a different editing path.
+    if (officeFormat === 'pptx' && parseImageEditRequest(requestText)) {
+      return buildImageEditClarificationResult({ format: officeFormat,
+        message: 'Indica una sola imagen y su diapositiva. Pide los demás cambios en otro turno.' });
+    }
+    throw officeIntentUnresolved();
+  }
   if (literalPlan?.status === 'complete') {
     const result = await executeOfficeLiteralEdits({ input, plan: literalPlan, format: officeFormat, sourceFile });
     if (result.clarification) return buildImageEditClarificationResult({ message: result.message, format: officeFormat });
     format = officeFormat;
     output = result.buffer;
+    recalculation = result.recalculation;
     operations = result.operations;
     validationBlocks = [];
     suffix = result.suffix;
@@ -8532,15 +8641,16 @@ async function generateSourcePreservingDocumentEdit({
       // pizzip adapter, never ExcelJS, so chart/table workbooks don't crash.
       const sheetEdit = parseSpreadsheetEditRequest(requestText);
       if (sheetEdit) {
-        const xlsxResult = await runXlsxSurgicalEditFlow({ input, sheetEdit, sourceFile });
+        const xlsxResult = await executeOfficeLiteralEdits({
+          input, plan: { status: 'complete', operations: [sheetEdit] }, format, sourceFile,
+        });
         if (xlsxResult.clarification) {
           await sourceRead.cleanup().catch(() => {});
           return buildImageEditClarificationResult({ message: xlsxResult.message, format });
         }
         output = xlsxResult.buffer;
-        // Use the detailed operation (formatCode/address/value) so the
-        // post-edit validator can assert the surgical effect landed.
-        operations = xlsxResult.operation ? [xlsxResult.operation] : xlsxResult.steps.map((s) => ({ kind: s.kind }));
+        operations = xlsxResult.operations;
+        recalculation = xlsxResult.recalculation;
         validationBlocks = [];
         orchestration = buildDocumentOrchestrationPlan({
           requestText, sourceFile, referenceFiles, operations, selectionReason,
@@ -8548,7 +8658,7 @@ async function generateSourcePreservingDocumentEdit({
         suffix = xlsxResult.suffix;
         titleSuffix = xlsxResult.titleSuffix;
         explanation = `Se conservó el XLSX original; ${xlsxResult.summary}.`;
-        content = `Listo. Conservé el XLSX original: ${xlsxResult.summary}, sin tocar el resto de las hojas, gráficos ni fórmulas.`;
+        content = `Listo. Conservé el XLSX original y ${xlsxResult.summary}.`;
         // fall through to persistence below (skip the ExcelJS text flow)
       } else {
       operations = planGenericOfficeOperations({
@@ -8689,7 +8799,7 @@ async function generateSourcePreservingDocumentEdit({
         const pdfResult = await runPdfSurgicalEditFlow({ input, pdfEdit, sourceFile, assetFiles, allSourceFiles });
         if (pdfResult.clarification) {
           await sourceRead.cleanup().catch(() => {});
-          return buildImageEditClarificationResult({ message: pdfResult.message, format });
+          return pdfClarification(pdfResult.message);
         }
         output = pdfResult.buffer;
         operations = [pdfResult.operation];
@@ -8780,6 +8890,16 @@ async function generateSourcePreservingDocumentEdit({
     error.validation = validation;
     throw error;
   }
+  if (recalculation?.pending) {
+    validation.recalculation = recalculation;
+    const notice = pendingNotice(recalculation);
+    explanation += ' ' + notice;
+    content += ' ' + notice;
+  }
+  // Preserve both byte identities outside the direct chat editor as well.
+  // This is the final verified buffer, including recalculation metadata.
+  validation.inputSha256 = createHash('sha256').update(input).digest('hex');
+  validation.outputSha256 = createHash('sha256').update(output).digest('hex');
   const priorDocumentEdit = sourceFile.validation?.documentEdit || {};
   validation.documentEdit = {
     sourceFileId: priorDocumentEdit.sourceFileId || (sourceFile.artifactId ? null : sourceFile.id || null),
@@ -8809,6 +8929,7 @@ async function generateSourcePreservingDocumentEdit({
     title,
     explanation,
     filename: artifact.filename,
+    artifactId: documentArtifactId(artifact.id),
     url: artifact.downloadUrl,
     dataUrl: null,
     mime,
@@ -8839,22 +8960,41 @@ async function recordSourcePreservingVersion(prisma, {
   // The source identity is part of artifact delivery semantics, not merely
   // version-history metadata. Keep it even when Prisma version persistence is
   // unavailable so same-name files in a batch remain distinct download cards.
-  if (result && sourceFile?.id) result.sourceFileId = sourceFile.id;
-  if (!result || result.clarification || result.validation?.passed !== true || !result.artifact || !sourceFile?.id) return result;
+  const sourceId = sourceFile?.id;
+  const derived = Boolean(sourceFile?.artifactId || /^(?:assistant-)?artifact:/.test(sourceId || ''));
+  const lineage = result?.validation?.documentEdit?.sourceFileId;
+  const fileId = derived ? lineage : sourceId;
+  if (result && sourceId) result.sourceFileId = fileId || sourceId;
+  if (!result || result.clarification || result.validation?.passed !== true || !result.artifact ||
+      !fileId || /^(?:assistant-)?artifact:/.test(fileId) || (lineage && fileId !== lineage) ||
+      (result.validation.inputSha256 && result.validation.inputSha256 === result.validation.outputSha256)) return result;
   try {
+    if (derived) {
+      // A generated alias is never the primary key of a File. Relate it
+      // to the upload only when its parent, bytes and scope all agree.
+      const previous = sourceFile.validation;
+      if (!previous?.passed || !previous.outputSha256 ||
+          previous.outputSha256 !== result.validation.inputSha256 ||
+          previous.documentEdit?.sourceFileId !== fileId ||
+          result.validation.documentEdit.parentArtifactId !== sourceFile.artifactId) return result;
+      if (!chatId) return result; // File/chat/project are rechecked under the version lock.
+    }
     const { recordFileVersion } = require('./document-editing/versioning');
     const recorded = await recordFileVersion(prisma, {
-      fileId: sourceFile.id,
+      fileId,
       userId,
       artifactId: result.artifact.id || null,
       filename: result.file?.filename || result.artifact.filename || 'documento',
       summary: result.content ? String(result.content).slice(0, 300) : '',
-      editPlan: result.orchestration?.operations || null,
+      editPlan: { type: 'document_edit', inputSha256: result.validation.inputSha256,
+        outputSha256: result.validation.outputSha256,
+        parentArtifactId: result.validation.documentEdit?.parentArtifactId || null,
+        operations: result.orchestration?.operations || [] },
       validationPassed: Boolean(result.validation?.passed),
       createdByChatId: chatId || null,
     });
     if (recorded) {
-      result.version = { id: recorded.id, version: recorded.version, sourceFileId: sourceFile.id };
+      result.version = { id: recorded.id, version: recorded.version, sourceFileId: fileId };
     }
   } catch { /* versioning never blocks the edit */ }
   return result;
@@ -9079,6 +9219,9 @@ async function tryGenerateSourcePreservingDocumentEdit({
   userId,
   chatId,
   fileIds = [],
+  requireWordCover = false,
+  // The direct chat route indexes only the files in its committed reply.
+  deferVersion = false,
   prompt,
   displayPrompt,
   signal,
@@ -9086,6 +9229,25 @@ async function tryGenerateSourcePreservingDocumentEdit({
   onEvent = null,
 } = {}) {
   const requestText = displayPrompt || prompt || '';
+  // Resolve an explicitly uploaded PDF before any planner or historical
+  // fallback. An inaccessible ID must never silently select another upload.
+  const markRequest = !requireWordCover && parseHighlightRequest(requestText);
+  if (markRequest) {
+    const ids = normalizeFileIdList(fileIds);
+    const files = ids.length ? await loadEditableSourceFiles(prisma, { userId, fileIds: ids }) : [];
+    if (files.some(isPdfFile) || /\bpdf\b/i.test(requestText) || (ids.length && !files.length)) {
+      if (files.length !== 1 || ids.length !== 1 || !isPdfFile(files[0]) || files[0].id !== ids[0]) {
+        return pdfClarification('Adjunta un solo PDF disponible en tu cuenta e indica la frase entre comillas.');
+      }
+      const sourceFile = files[0];
+      const result = await generateSourcePreservingDocumentEdit({
+        sourceFile, sourceFiles: files, referenceFiles: [], selectionReason: 'explicit_pdf',
+        prompt, displayPrompt, userId, chatId, signal,
+      });
+      if (!deferVersion) await recordSourcePreservingVersion(prisma, { result, sourceFile, userId, chatId });
+      return result;
+    }
+  }
   // Word files with a live model: the docx engine edits the document in
   // place (the model reads its structure and fills/edits the right fields).
   // No annex/append fallback for Word — failure is reported honestly.
@@ -9095,6 +9257,9 @@ async function tryGenerateSourcePreservingDocumentEdit({
     namedNonWordDocument = engineHit === NAMED_NON_WORD_DOCUMENT;
     if (engineHit && !namedNonWordDocument) return engineHit;
   }
+  // Never let a missing or stale Word upload fall back to a different
+  // historical file or another format's generic page editor.
+  if (requireWordCover) return null;
   if (!namedNonWordDocument && parseDocxPrecisionRequest(requestText)) {
     // Reuse the canonical ownership/version resolver. The legacy heuristic
     // selector can prefer a historical upload based on extracted-text guesses;
@@ -9116,11 +9281,17 @@ async function tryGenerateSourcePreservingDocumentEdit({
         error.code = 'DOCX_EDIT_VALIDATION_FAILED';
         throw error;
       }
-      return {
+      const result = {
         content: exact.summary, artifact, validation: artifact.validation, format: 'docx', previewHtml: null,
         file: { type: 'doc', format: 'docx', title: artifact.filename, filename: artifact.filename,
+          artifactId: documentArtifactId(artifact.id),
           url: artifact.downloadUrl, mime: artifact.mime, size: artifact.sizeBytes, metrics: artifact.validation },
       };
+      const root = artifact.validation.documentEdit?.sourceFileId;
+      if (root && !deferVersion) await recordSourcePreservingVersion(prisma, {
+        result, sourceFile: { id: root }, userId, chatId,
+      });
+      return result;
     }
   }
   const sourceFiles = await loadEditableSourceFiles(prisma, { userId, fileIds, chatId, prompt: requestText });
@@ -9180,7 +9351,7 @@ async function tryGenerateSourcePreservingDocumentEdit({
             chatId,
             signal,
           });
-          await recordSourcePreservingVersion(prisma, { result, sourceFile, userId, chatId });
+          if (!deferVersion) await recordSourcePreservingVersion(prisma, { result, sourceFile, userId, chatId });
           return { ok: result?.validation?.passed === true, sourceFile, result };
         } catch (err) {
           return {
@@ -9251,7 +9422,7 @@ async function tryGenerateSourcePreservingDocumentEdit({
 
   // Non-destructive version history (best-effort): the original upload is
   // never mutated; the new immutable artifact becomes the next version.
-  await recordSourcePreservingVersion(prisma, { result, sourceFile: supported, userId, chatId });
+  if (!deferVersion) await recordSourcePreservingVersion(prisma, { result, sourceFile: supported, userId, chatId });
   return result;
 }
 
@@ -9277,6 +9448,7 @@ module.exports = {
   readSourceBuffer,
   resolveStoredFilePath,
   tryGenerateSourcePreservingDocumentEdit,
+  parseXlsxCellAssignments,
   INTERNAL: {
     tryApplyLiteralDocxTitleEdit,
     splitOfficeEditClauses,

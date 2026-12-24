@@ -16,7 +16,7 @@
  *
  * Provider quirks honored here (mined from the battle-tested
  * /api/ai/generate-image route):
- *   - gpt-image-* only accepts sizes 1024x1024|1536x1024|1024x1536 and
+ *   - gpt-image-1* only accepts sizes 1024x1024|1536x1024|1024x1536 and
  *     quality auto|high|medium|low; it REJECTS response_format.
  *   - dall-e-* needs response_format:'b64_json' and the legacy sizes.
  *   - Google's OpenAI-compatible images endpoint REJECTS response_format.
@@ -146,6 +146,37 @@ function gptImageSizeFor(ratio) {
   if (o === 'wide') return '1536x1024';
   if (o === 'portrait') return '1024x1536';
   return '1024x1024';
+}
+
+// gpt-image-2 and later take any size with edges in multiples of 16, up to
+// 3840 px and 3:1, between 655,360 and 8,294,400 px. Older gpt-image models
+// only know three sizes, so a 16:9 design came back 3:2 and was cropped
+// through its own text.
+const FLEXIBLE_GPT_IMAGE_RE = /^gpt-image-[2-9]/i;
+const FLEXIBLE_AREA = 1536 * 1024;
+
+function flexibleGptImageSize(width, height) {
+  const ratio = Math.min(3, Math.max(1 / 3, width / height));
+  if (Math.abs(Math.log(ratio)) < 0.03) return '1024x1024';
+  const ideal = Math.sqrt(FLEXIBLE_AREA * ratio);
+  let best = null;
+  // Within ±8% of the target area, the size whose ratio is most exact.
+  for (let w = Math.ceil((ideal * 0.92) / 16) * 16; w <= ideal * 1.08; w += 16) {
+    const h = Math.round(w / ratio / 16) * 16;
+    if (Math.max(w, h) > 3 * Math.min(w, h)) continue;
+    const error = Math.abs(Math.log(w / h / ratio));
+    if (!best || error < best.error - 1e-9) best = { w, h, error };
+  }
+  return `${best.w}x${best.h}`;
+}
+
+/** Output size for this model: the exact canvas when it can paint it. */
+function openAIImageSizeFor(model, ratio, canvas) {
+  if (!FLEXIBLE_GPT_IMAGE_RE.test(String(model || ''))) return ratio ? gptImageSizeFor(ratio) : 'auto';
+  if (canvas && canvas.width > 0 && canvas.height > 0) return flexibleGptImageSize(canvas.width, canvas.height);
+  if (!ratio) return 'auto';
+  const [w, h] = ratio.split(':').map(Number);
+  return flexibleGptImageSize(w, h);
 }
 
 function gptImageQualityFor(quality) {
@@ -295,12 +326,12 @@ function createAttemptSignal(parentSignal, timeoutMs, label) {
 // ── Generation adapters (one per provider) ────────────────────────────────
 // Each returns an array of base64 PNG strings (no data: prefix) or throws.
 
-async function generateWithOpenAI({ model, prompt, ratio, quality, n, signal, timeoutMs }) {
+async function generateWithOpenAI({ model, prompt, ratio, quality, n, signal, timeoutMs, canvas }) {
   const client = createOpenAIClient({ apiKey: providerApiKey('openai') });
   const useModel = model || DEFAULT_MODEL_BY_PROVIDER.openai;
   const isGptImage = /^(gpt-image|chatgpt-image)/.test(useModel.toLowerCase());
   const payload = isGptImage
-    ? { model: useModel, prompt, n, size: gptImageSizeFor(ratio), quality: gptImageQualityFor(quality) }
+    ? { model: useModel, prompt, n, size: openAIImageSizeFor(useModel, ratio, canvas), quality: gptImageQualityFor(quality) }
     : { model: useModel, prompt, n, size: dallESizeFor(ratio), quality: dallEQualityFor(quality), response_format: 'b64_json' };
   const call = (body, label = `openai:${useModel}`) => withTimeout(
     client.images.generate(body, { signal, timeout: timeoutMs }),
@@ -473,10 +504,10 @@ function isBatchSizeError(err) {
  * models that only allow n=1) are retried as n sequential singles.
  * Throws the original error when nothing usable comes back.
  */
-async function attemptProviderImages(provider, { model, prompt, ratio, quality, n, signal, timeoutMs }) {
+async function attemptProviderImages(provider, { model, prompt, ratio, quality, n, signal, timeoutMs, canvas }) {
   const callOnce = (count) => GENERATORS[provider]({
     model, prompt, ratio, quality, n: count,
-    signal, timeoutMs,
+    signal, timeoutMs, canvas,
   });
   try {
     const first = await callOnce(n);
@@ -518,6 +549,7 @@ async function attemptProviderImages(provider, { model, prompt, ratio, quality, 
  * @param {string} [spec.model]       image model id (any provider) — routed automatically
  * @param {string} [spec.provider]    explicit provider override ('openai'|'gemini'|'fal'|'openrouter'|'xai')
  * @param {string} [spec.aspectRatio] '1:1'|'16:9'|'3:4'|… or 'square'|'wide'|'portrait'
+ * @param {{width:number,height:number}} [spec.canvas] exact target proportions, for models with free sizes
  * @param {string} [spec.quality]     '512px'|'1K'|'2K'|'4K' or 'standard'|'hd'
  * @param {number} [spec.n]           1..5 (default 1)
  * @param {AbortSignal} [spec.signal]
@@ -568,7 +600,7 @@ async function generateImage(spec = {}) {
       // Single call when possible; sequential singles on the same provider
       // when it rejects the batch size or returns fewer images.
       const b64s = await attemptProviderImages(step.provider, {
-        model, prompt, ratio, quality, n,
+        model, prompt, ratio, quality, n, canvas: spec.canvas,
         signal: attemptSignal.signal, timeoutMs,
       });
       if (!b64s || !b64s.length) throw new Error('provider returned no image data');
@@ -591,7 +623,7 @@ async function generateImage(spec = {}) {
     }
   }
 
-  return { ok: false, code: 'E_PROVIDER', error: 'No se pudo generar con el modelo seleccionado. Reintenta o elige otro modelo.', attempts };
+  return { ok: false, code: 'E_PROVIDER', error: 'No se pudo crear la imagen. Reintenta o descríbela de otra manera.', attempts };
 }
 
 // ── Edit adapters ─────────────────────────────────────────────────────────
@@ -625,7 +657,7 @@ async function editWithGemini({ model, prompt, imageBuffer, mimeType, referenceI
   throw new Error('Gemini no devolvió una imagen editada.');
 }
 
-async function editWithOpenAI({ model, prompt, imageBuffer, mimeType, referenceImages = [], signal, timeoutMs, aspectRatio, quality, n = 1, maskBuffer, background }) {
+async function editWithOpenAI({ model, prompt, imageBuffer, mimeType, referenceImages = [], signal, timeoutMs, aspectRatio, quality, n = 1, maskBuffer, background, canvas }) {
   const client = createOpenAIClient({ apiKey: providerApiKey('openai') });
   let imageFile = imageBuffer;
   let maskFile = maskBuffer;
@@ -641,8 +673,8 @@ async function editWithOpenAI({ model, prompt, imageBuffer, mimeType, referenceI
   } catch { /* unit tests and runtimes without File still pass a Buffer */ }
   const useModel = model || EDIT_MODEL_BY_PROVIDER.openai;
   // 'auto' keeps the source frame; a fixed 1024x1024 squared every 16:9 / 3:4 edit.
-  const size = aspectRatio ? gptImageSizeFor(normalizeAspectRatio(aspectRatio)) : 'auto';
-  const response = await withTimeout(
+  const size = openAIImageSizeFor(useModel, aspectRatio ? normalizeAspectRatio(aspectRatio) : null, canvas);
+  const request = (extra = {}) => withTimeout(
     client.images.edit({
       image: referenceFiles.length ? [imageFile, ...referenceFiles] : imageFile,
       prompt,
@@ -650,12 +682,37 @@ async function editWithOpenAI({ model, prompt, imageBuffer, mimeType, referenceI
       n,
       size,
       quality: quality ? gptImageQualityFor(normalizeQuality(quality)) : 'auto',
-      ...(background === 'transparent' ? { background: 'transparent', output_format: 'png' } : {}),
       ...(maskFile ? { mask: maskFile } : {}),
+      ...extra,
     }, { signal }),
     timeoutMs,
     `openai-edit:${useModel}`
   );
+  if (background === 'transparent') {
+    try {
+      return editedImages(await request({ background: 'transparent', output_format: 'png' }));
+    } catch (err) {
+      if (!isTransparencyUnsupported(err)) throw err;
+    }
+    // This model's API refuses transparency: same model, flat key color
+    // behind the subject, and the key becomes alpha here.
+    const { pickKeyColor, keyedPrompt, removeKeyBackground } = require('./image-background-key');
+    const key = await pickKeyColor(imageBuffer);
+    const painted = editedImages(await request({ prompt: keyedPrompt(prompt, key) }));
+    return Promise.all(painted.map(async (b64) => (await removeKeyBackground(Buffer.from(b64, 'base64'), key)).toString('base64')));
+  }
+  return editedImages(await request());
+}
+
+// OpenAI answers 400 `param: background` («Transparent background is not
+// supported for this model.») before any image is billed.
+function isTransparencyUnsupported(err) {
+  const message = String((err && err.message) || '');
+  return Number(err && err.status) === 400
+    && (String((err && (err.param || err.error?.param)) || '') === 'background' || /transparent background|background[^.]*not supported/i.test(message));
+}
+
+function editedImages(response) {
   const images = (response?.data || []).map((item) => item.b64_json || stripImageDataUrl(item.url)).filter(Boolean);
   if (!images.length) throw new Error('No se recibió una imagen editada.');
   return images;
@@ -698,6 +755,15 @@ function canEditImage(spec = {}) {
   // Image generation-only endpoints cannot be repurposed as editors.
   if (route.provider === 'openai' && !/^(?:gpt-image|chatgpt-image)/i.test(route.model || '')) return false;
   if (route.provider === 'gemini' && !/^gemini.*image/i.test(route.model || '')) return false;
+  if (route.provider === 'openrouter' && route.model) {
+    // Parity with image-model-capabilities.js: text-to-image-only OpenRouter
+    // slugs (e.g. black-forest-labs/flux-1.1-pro) cannot accept image_url edit
+    // inputs and must pivot to Visual DNA generation on conversational replies.
+    try {
+      const { OPENROUTER_IMAGE_INPUT_RE } = require('./image-model-capabilities');
+      if (OPENROUTER_IMAGE_INPUT_RE && !OPENROUTER_IMAGE_INPUT_RE.test(route.model)) return false;
+    } catch (_) { /* keep default if capabilities module is unavailable */ }
+  }
   return true;
 }
 
@@ -735,8 +801,8 @@ async function editImage(spec = {}) {
 
   const route = resolveEditRoute(spec);
   if (!route) return { ok: false, code: 'NO_PROVIDER', error: 'No hay un modelo de edición disponible.', attempts: [] };
-  if (spec.background === 'transparent' && !canEditImage(spec)) return { ok: false, code: 'E_PARAMS', error: 'El modelo seleccionado no admite transparencia real. Elige un modelo de edición compatible.', attempts: [] };
-  if (!canEditImage(spec)) return { ok: false, code: 'image_edit_unsupported', error: 'El modelo seleccionado no permite esta edición. Elige un modelo compatible.', attempts: [] };
+  if (spec.background === 'transparent' && !canEditImage(spec)) return { ok: false, code: 'E_PARAMS', error: 'El modelo de imagen disponible ahora no admite transparencia real.', attempts: [] };
+  if (!canEditImage(spec)) return { ok: false, code: 'image_edit_unsupported', error: 'El modelo de imagen disponible ahora no permite esta edición.', attempts: [] };
   const plan = [route];
   const n = Math.min(Math.max(Number.parseInt(spec.n, 10) || 1, 1), MAX_IMAGES_PER_REQUEST);
 
@@ -756,7 +822,7 @@ async function editImage(spec = {}) {
         const batch = await EDITORS[step.provider]({
           model, prompt: referencePrompt, imageBuffer: spec.imageBuffer, mimeType: spec.mimeType, referenceImages,
           signal: attemptSignal.signal, timeoutMs, aspectRatio: spec.aspectRatio,
-          quality: spec.quality, maskBuffer: spec.maskBuffer, background: spec.background,
+          quality: spec.quality, maskBuffer: spec.maskBuffer, background: spec.background, canvas: spec.canvas,
           n: step.provider === 'openai' ? n - b64s.length : 1,
         });
         if (!batch?.length) throw new Error('No se recibió una imagen editada.');
@@ -793,11 +859,11 @@ async function editImage(spec = {}) {
     return {
       ok: false,
       code: 'NO_PROVIDER',
-      error: 'El modelo seleccionado no está disponible. Reintenta o elige otro modelo.',
+      error: 'El modelo de edición de imágenes no está disponible ahora. Inténtalo más tarde.',
       attempts,
     };
   }
-  return { ok: false, code: 'E_PROVIDER', error: 'No se pudo editar con el modelo seleccionado. Reintenta o elige otro modelo.', attempts };
+  return { ok: false, code: 'E_PROVIDER', error: 'No se pudo editar la imagen. Reintenta o describe el cambio de otra manera.', attempts };
 }
 
 // Every generation/edit leaves one structured line in Admin → Logs →
@@ -817,6 +883,8 @@ module.exports = {
     normalizeAspectRatio,
     normalizeQuality,
     gptImageSizeFor,
+    flexibleGptImageSize,
+    openAIImageSizeFor,
     gptImageQualityFor,
     dallESizeFor,
     dallEQualityFor,

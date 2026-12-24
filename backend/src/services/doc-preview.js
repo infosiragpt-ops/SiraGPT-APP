@@ -141,14 +141,34 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
-async function previewXlsx(base64, { maxRows = 60, maxSheets = 3 } = {}) {
+function workbookPreviewRows(sheet, limit) {
+  const rows = [];
+  const money = new Intl.NumberFormat('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const percent = new Intl.NumberFormat('es-PE', { style: 'percent', minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  for (let i = 1; i <= Math.min(limit, sheet.rowCount); i++) {
+    const row = sheet.getRow(i);
+    const values = [];
+    for (let j = 1; j <= Math.min(82, row.cellCount); j++) {
+      const cell = row.getCell(j);
+      if (cell.isMerged && cell.master !== cell) continue;
+      const value = cell.formula ? cell.result : cell.value;
+      if (typeof value === 'number' && cell.numFmt?.includes('%')) values.push(percent.format(value));
+      else if (typeof value === 'number' && cell.numFmt?.includes('0.00')) values.push(money.format(value));
+      else values.push(value == null ? '' : String(value));
+    }
+    if (values.some(value => value.trim())) rows.push(values);
+  }
+  return rows;
+}
+
+async function previewXlsx(base64, { maxRows = 60, maxSheets = 3, calculated = false } = {}) {
   try {
     const buffer = Buffer.from(base64, 'base64');
     const wb = await readXlsxBuffer(buffer);
     const sheets = wb.worksheets.slice(0, maxSheets);
     const parts = [XLSX_STYLES, '<div class="sgpt-xls-preview">'];
     for (const worksheet of sheets) {
-      const rows = worksheetRows(worksheet, { maxRows });
+      const rows = calculated ? workbookPreviewRows(worksheet, maxRows) : worksheetRows(worksheet, { maxRows });
       parts.push(`<div class="sheet-tab">${escapeHtml(worksheet.name)}</div>`);
       if (rows.length === 0) {
         parts.push('<div class="truncated">Hoja vacía</div>');
@@ -259,10 +279,10 @@ async function previewCsv(base64, { maxRows = 80 } = {}) {
  * Main entry point — takes the file format + its base64 body and
  * returns { mime, html } when a preview is available, or null.
  */
-async function renderPreview(format, base64) {
+async function renderPreview(format, base64, options) {
   if (!base64 || typeof base64 !== 'string') return null;
   if (format === 'docx') return previewDocx(base64);
-  if (format === 'xlsx') return previewXlsx(base64);
+  if (format === 'xlsx') return previewXlsx(base64, options);
   if (format === 'csv') return previewCsv(base64);
   // svg is previewed as-is on the client; pdf has a native <embed>;
   // pptx has no decent pure-JS renderer, skipped.

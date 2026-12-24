@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it } from "node:test"
@@ -9,6 +9,7 @@ import {
   createWorkspace,
   executeTool,
   getEffectiveToolAllowSet,
+  inspectWorkspace,
   listWorkspaceFiles,
   type AgentWorkspace,
 } from "../server/agents/tools"
@@ -233,5 +234,161 @@ describe("active session authority contract", () => {
       fetchImpl: async () => { throw new Error("authority unavailable") },
     })
     assert.equal(unavailable, null)
+  })
+})
+
+describe("workspace cancellation", () => {
+  it("prevents dispatch while resolving a host, even if the resolver never honours cancellation", async () => {
+    const stop = new AbortController()
+    let requests = 0
+    const task = safeFetch("https://public.test/source", { signal: stop.signal }, {
+      resolveHost: async () => new Promise(() => {}),
+      requestImpl: async () => { requests++; return new Response("unexpected") },
+    })
+    stop.abort()
+    await assert.rejects(task, { name: "AbortError" })
+    assert.equal(requests, 0)
+  })
+
+  it("keeps the caller's signal through redirects and refuses to follow a late redirect", async () => {
+    const stop = new AbortController()
+    let requests = 0
+    let cancelled = false
+    await assert.rejects(safeFetch("https://public.test/start", { signal: stop.signal }, {
+      resolveHost: async () => ["93.184.216.34"],
+      requestImpl: async (_url, init) => {
+        requests++
+        assert.ok(init.signal && !init.signal.aborted)
+        if (requests === 2) {
+          init.signal.addEventListener("abort", () => { cancelled = true }, { once: true })
+          stop.abort()
+        }
+        return new Response(null, { status: 302, headers: { location: "/next" } })
+      },
+    }), { name: "AbortError" })
+    assert.equal(requests, 2)
+    assert.ok(cancelled)
+  })
+
+  it("cancels an open body and refuses to hand off partial text", async () => {
+    let cancelled = 0
+    const response = new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new TextEncoder().encode("Parcial")) },
+      cancel() { cancelled++ },
+    }))
+    const stop = new AbortController()
+    const body = readResponseCapped(response, 500, stop.signal)
+    stop.abort()
+    await assert.rejects(body, { name: "AbortError" })
+    assert.equal(cancelled, 1)
+    assert.equal(response.body?.locked, false)
+  })
+
+  it("refuses a late file write, web search and read after Stop", async () => {
+    const stop = new AbortController()
+    const ws = { ...workspace(), signal: stop.signal }
+    stop.abort()
+    try {
+      for (const name of ["write", "web_search", "read"]) {
+        await assert.rejects(executeTool(name, { file_path: "late.md", content: "late" }, ws), { name: "AbortError" })
+      }
+      assert.deepEqual(listWorkspaceFiles(ws), [])
+    } finally {
+      rmSync(ws.root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("verified project delivery", () => {
+  function temporary(t: import("node:test").TestContext) {
+    const ws = workspace()
+    ws.revisions = new Map()
+    t.after(() => rmSync(ws.root, { recursive: true, force: true }))
+    return ws
+  }
+
+  it("does not overwrite unread or stale files, even at the same length", async t => {
+    const ws = temporary(t)
+    const file_path = "nota.md"
+    const path = join(ws.root, file_path)
+    writeFileSync(path, "Enero 10")
+    const replace = () => executeTool("write", { file_path, content: "otro" }, ws)
+    assert.equal((await replace()).summary, "precondition failed")
+    assert.equal((await executeTool("read", { file_path }, ws)).ok, true)
+    writeFileSync(path, "Enero 11")
+    assert.equal((await replace()).summary, "precondition failed")
+    assert.equal((await executeTool("edit", { file_path, old_string: "Enero", new_string: "Marzo" }, ws)).summary, "precondition failed")
+    assert.equal(readFileSync(path, "utf8"), "Enero 11")
+    assert.deepEqual(readdirSync(ws.root), [file_path])
+  })
+
+  it("edits literal text and detects overlapping or repeated matches without partial writes", async t => {
+    const ws = temporary(t)
+    const file_path = "dato.txt"
+    const update = (old_string: string) => executeTool("edit", { file_path, old_string, new_string: "$& $$ $1" }, ws)
+    assert.ok((await executeTool("write", { file_path, content: "aaa BBB BBB" }, ws)).ok)
+    const before = inspectWorkspace(ws)
+    assert.equal((await update("aa")).summary, "ambiguous match")
+    assert.equal((await update("BBB")).summary, "ambiguous match")
+    assert.equal(inspectWorkspace(ws).revision, before.revision)
+    assert.ok((await update("aaa")).ok)
+    assert.equal(readFileSync(join(ws.root, file_path), "utf8"), "$& $$ $1 BBB BBB")
+    assert.deepEqual(readdirSync(ws.root), [file_path])
+  })
+
+  it("pages UTF-8 text without splitting a symbol or overwriting an unseen suffix", async t => {
+    const ws = temporary(t)
+    const file_path = "largo.md"
+    const start = "ñ".repeat(10999)
+    const suffix = "🧭 página final"
+    const text = start + suffix
+    writeFileSync(join(ws.root, file_path), text)
+    const first = await executeTool("read", { file_path }, ws)
+    assert.match(first.observation, /offset="10999"/)
+    assert.ok(first.observation.endsWith(start))
+    assert.equal((await executeTool("read", { file_path, offset: "11000" }, ws)).ok, false)
+    assert.ok((await executeTool("read", { file_path, offset: "10999" }, ws)).observation.endsWith(suffix))
+    assert.equal((await executeTool("write", { file_path, content: start }, ws)).summary, "use edit")
+    assert.ok((await executeTool("edit", { file_path, old_string: "final", new_string: "nueva" }, ws)).ok)
+    assert.equal(readFileSync(join(ws.root, file_path), "utf8"), text.replace("final", "nueva"))
+  })
+
+  it("enforces archive path, encoding and file count before publishing", async t => {
+    const ws = temporary(t)
+    const write = (file_path: string, content = "A") => executeTool("write", { file_path, content }, ws)
+    for (const name of ["dist/a", ".saving-x", "src/.git/model", "a?.txt", "dir/ a", "x".repeat(256)]) {
+      assert.equal((await write(name)).ok, false, name)
+    }
+    assert.equal((await write("dato", "\0ab")).ok, false)
+    assert.equal((await write("texto", "\uD900")).ok, false)
+    assert.deepEqual(readdirSync(ws.root), [])
+    for (let i = 0; i < 99; i++) writeFileSync(join(ws.root, "f" + i), "B")
+    assert.ok((await write("final.txt")).ok)
+    assert.equal((await write("extra.txt")).summary, "archive limit")
+    assert.equal(inspectWorkspace(ws).entries.size, 100)
+    assert.equal(existsSync(join(ws.root, "extra.txt")), false)
+  })
+
+  it("allows exactly 8 MiB and refuses additions without damaging the existing archive", async t => {
+    const ws = temporary(t)
+    for (let i = 0; i < 16; i++) writeFileSync(join(ws.root, "f" + i), "a".repeat(512 * 1024))
+    const before = inspectWorkspace(ws)
+    assert.equal(before.size, 8 * 1024 * 1024)
+    assert.equal((await executeTool("write", { file_path: "extra", content: "a" }, ws)).summary, "archive limit")
+    assert.equal(inspectWorkspace(ws).revision, before.revision)
+  })
+
+  it("matches simple globs, literal search text and long wildcard patterns safely", async t => {
+    const ws = temporary(t)
+    mkdirSync(join(ws.root, "src/components"), { recursive: true })
+    for (const name of ["a.ts", "src/ab.ts", "src/components/index.ts", "src/test.js"]) {
+      writeFileSync(join(ws.root, name), name === "a.ts" ? "a.*b" : "acb")
+    }
+    const glob = async (pattern: string) => (await executeTool("glob", { pattern }, ws)).observation
+    assert.deepEqual((await glob("**/*.ts")).split("\n").sort(), ["a.ts", "src/ab.ts", "src/components/index.ts"])
+    assert.equal(await glob("src/a?.ts"), "src/ab.ts")
+    assert.equal(await glob("src/**/*.js"), "src/test.js")
+    assert.match(await glob("*a".repeat(120) + "z"), /sin coincidencias/)
+    assert.equal((await executeTool("grep", { pattern: "A.*B" }, ws)).observation, "a.ts:1:a.*b")
   })
 })

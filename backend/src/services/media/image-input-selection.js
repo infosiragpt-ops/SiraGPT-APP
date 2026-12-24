@@ -20,7 +20,7 @@ async function resolveImageGenerationFileId({ fileId, chatId, generationOnly, fi
  * image ("ahora en azul", "cambia el color del logo") edit that image instead
  * of starting from a blank text-to-image prompt.
  */
-function resolveImageOperation({ operation, prompt, fileId, referenceFileIds, selection, maskDataUrl, hasRecentImage = false } = {}) {
+function resolveImageOperation({ operation, prompt, fileId, referenceFileIds, selection, maskDataUrl, hasRecentImage = false, imageComposer = false } = {}) {
   if (operation && !['generate', 'edit', 'reframe'].includes(operation)) {
     const error = new Error('La operación de imagen no es válida.');
     error.code = 'E_PARAMS'; error.status = 400; throw error;
@@ -38,7 +38,13 @@ function resolveImageOperation({ operation, prompt, fileId, referenceFileIds, se
     hasRecentImage: Boolean(hasRecentImage),
   });
   if (classified.operation === 'reframe') return 'reframe';
-  if (hasInputs || classified.operation === 'edit') return 'edit';
+  if (hasInputs) return 'edit';
+  // A picture described by itself is a new one («en estilo anime dibuja un
+  // gato»); any other message works on the picture the chat already has.
+  const turn = require('./image-turn-intent');
+  if (imageComposer && hasRecentImage && turn.describesNewPicture(prompt)) return 'generate';
+  if (classified.operation === 'edit') return 'edit';
+  if (imageComposer && hasRecentImage && turn.continuesRecentImage(prompt)) return 'edit';
   // New requests never inherit a historical image merely because the chosen
   // model supports editing. History is consulted only for edit/reframe.
   return 'generate';

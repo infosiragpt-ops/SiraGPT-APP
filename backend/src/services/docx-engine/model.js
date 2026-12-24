@@ -134,7 +134,13 @@ function paragraphProps(xml, para) {
   if (style) props.style = X.attr(xml, style, 'w:val');
   const jc = X.child(pPr, 'w:jc');
   if (jc) props.align = X.attr(xml, jc, 'w:val');
-  if (X.child(pPr, 'w:numPr')) props.list = true;
+  const numbering = X.child(pPr, 'w:numPr');
+  if (numbering) {
+    props.list = true;
+    const id = X.child(numbering, 'w:numId'), level = X.child(numbering, 'w:ilvl');
+    props.numId = id ? X.attr(xml, id, 'w:val') : null;
+    props.level = level ? X.attr(xml, level, 'w:val') : null;
+  }
   if (X.child(pPr, 'w:sectPr')) props.sectionBreak = true;
   return props;
 }

@@ -1,3 +1,4 @@
+import { createHash, webcrypto } from "node:crypto"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("@/lib/client-logs", () => ({ reportClientLog: vi.fn() }))
@@ -6,6 +7,8 @@ import { apiClient as api } from "@/lib/api"
 import { authenticatedFetch, clearAuthRefreshBlock, clearAuthenticatedFetchCsrfCache } from "@/lib/authenticated-fetch"
 import {
   ChunkedUploadPausedError,
+  ChunkedUploadHttpError,
+  runResumableUpload,
   RESUME_STORAGE_KEY,
   createLocalResumeStore,
   createThroughputMeter,
@@ -15,6 +18,7 @@ import {
   formatRateEs,
   type ChunkedUploadStats,
 } from "@/lib/composer/resumable-upload"
+import { createSlotLimiter } from "@/lib/composer/upload-scheduler"
 
 /**
  * uploadFileChunked against an in-memory chunked-upload server: the real
@@ -75,22 +79,32 @@ async function fakeFetch(input: RequestInfo | URL, init: RequestInit = {}): Prom
     server.log.push("init")
     return json({ uploadId: id, chunkSize, totalChunks, size: body.size }, 201)
   }
-  const complete = /\/files\/upload\/chunked\/([a-z0-9]+)\/complete$/.exec(url)
+  const complete = /\/files\/upload\/chunked\/([a-z0-9]+)\/complete(-verified)?$/.exec(url)
   if (complete && method === "POST") {
     server.log.push("complete")
     const session = server.sessions.get(complete[1])
     if (!session) return json({ error: "La subida no existe o caducó.", code: "upload_not_found" }, 404)
     if (session.chunks.size !== session.totalChunks) return json({ error: "Faltan trozos", code: "chunks_missing" }, 409)
+    if (complete[2]) {
+      const content = createHash("sha256").update(await assembled(session)).digest("hex")
+      if (JSON.parse(String(init.body)).expectedSha256?.[0] !== content) return json({ code: "upload_content_conflict" }, 409)
+    }
     session.completed = true
-    return json({ files: [{ id: "file-1", name: session.name, success: true }], chunked: true })
+    return json({ files: [{ id: "file-1", name: session.name, success: true }], chunked: true, contentVerified: !!complete[2] })
   }
-  const one = /\/files\/upload\/chunked\/([a-z0-9]+)$/.exec(url)
+  const one = /\/files\/upload\/chunked\/([a-z0-9]+)(\?verifyContent=1)?$/.exec(url)
   if (one && method === "GET") {
     server.log.push("status")
     const session = server.sessions.get(one[1])
     if (!session) return json({ error: "La subida no existe o caducó.", code: "upload_not_found" }, 404)
     return json({
       uploadId: one[1],
+      ...(one[2] && { contentProof: { version: 1, ranges: await Promise.all(
+        [...session.chunks.entries()].sort((a, b) => a[0] - b[0]).map(async ([index, blob]) => ({
+          offset: index * session.chunkSize, length: blob.size,
+          sha256: createHash("sha256").update(await blobText(blob)).digest("hex"),
+        })),
+      ) } }),
       name: session.name,
       size: session.size,
       chunkSize: session.chunkSize,
@@ -209,6 +223,7 @@ const fastTiming = { retryBaseMs: 5, retryMaxMs: 20 }
 describe("uploadFileChunked · resumable, parallel, honest", () => {
   beforeEach(() => {
     server = new FakeServer()
+    vi.stubGlobal("crypto", webcrypto)
     vi.stubGlobal("fetch", vi.fn(fakeFetch))
     vi.stubGlobal("XMLHttpRequest", FakeXhr)
     clearAuthenticatedFetchCsrfCache()
@@ -239,6 +254,10 @@ describe("uploadFileChunked · resumable, parallel, honest", () => {
     expect(server.deletes).toHaveLength(0)
     const session = [...server.sessions.values()][0]
     expect(await assembled(session)).toBe(CONTENT)
+    expect(progress.filter(([, stats]) => stats.phase === "preparing")).toEqual([
+      [0, expect.objectContaining({ loaded: 0, preparedBytes: 0, bytesPerSec: null, etaSeconds: null })],
+      [0, expect.objectContaining({ loaded: 0, preparedBytes: 45, label: "Comprobando archivo · 45 B de 45 B" })],
+    ])
     const last = progress[progress.length - 1]
     expect(last[0]).toBe(100)
     expect(last[1]).toMatchObject({ phase: "completing", loaded: 45, total: 45 })
@@ -289,17 +308,25 @@ describe("uploadFileChunked · resumable, parallel, honest", () => {
       onProgress: (_p, _l, _t, stats) => labels.push(stats.label),
     })
     upload.then(() => { settled = true }, () => { settled = true })
-    for (let i = 0; i < 600 && !settled; i += 1) {
-      await vi.advanceTimersByTimeAsync(500)
-      if (server.networkDown && outageUntil && Date.now() >= outageUntil) server.networkDown = false
-    }
+    // Reading the file and WebCrypto run outside the simulated clock. Start
+    // measuring the outage only once the second chunk has actually landed.
+    await vi.waitFor(() => expect(server.networkDown).toBe(true), { interval: 10 })
+    await vi.advanceTimersByTimeAsync(outageUntil - Date.now() - 1)
+    expect(settled).toBe(false)
+    expect(server.log).not.toContain("complete")
+    expect(labels).toContain("Conexión perdida — reanudando")
+    await vi.advanceTimersByTimeAsync(1)
+    server.networkDown = false
+    // Allow the next retry (30 s plus jitter), then let native reads finish.
+    await vi.advanceTimersByTimeAsync(40_000)
+    await vi.waitFor(() => expect(settled).toBe(true), { interval: 10 })
     const result = await upload
     expect(result.files?.[0]).toMatchObject({ id: "file-1" })
     expect(server.deletes).toHaveLength(0)
     expect(server.log.filter((l) => l === "init")).toHaveLength(1)
     expect(server.putAttempts.get(0)).toBe(1)
     expect(server.putAttempts.get(1)).toBe(1)
-    expect(labels).toContain("Conexión perdida — reanudando")
+    expect(server.log).toContain("status")
     vi.useRealTimers()
     expect(await assembled([...server.sessions.values()][0])).toBe(CONTENT)
   })
@@ -361,7 +388,8 @@ describe("uploadFileChunked · resumable, parallel, honest", () => {
     await expect(first).rejects.toThrow(/vuelve a adjuntar el mismo archivo para continuar/)
     expect(server.deletes).toHaveLength(0)
     const record = JSON.parse(String(window.localStorage.getItem(RESUME_STORAGE_KEY)))
-    expect(Object.keys(record)).toEqual([fingerprintFile(file)])
+    expect(Object.keys(record)).toEqual([expect.stringMatching(/^v2:[a-f0-9]{64}$/)])
+    expect(JSON.stringify(record)).not.toContain(file.name)
 
     // "Reload": the network is back and the user drops the same file again.
     server.networkDown = false
@@ -381,15 +409,47 @@ describe("uploadFileChunked · resumable, parallel, honest", () => {
     for (const index of [0, 1, 2]) expect(server.putAttempts.get(index)).toBe(before.get(index))
     expect(server.putAttempts.get(3)).toBe((before.get(3) || 0) + 1)
     expect(server.putAttempts.get(4)).toBe((before.get(4) || 0) + 1)
+    expect(resumed.find(s => s.phase === "checking")).toMatchObject({
+      percent: 0, loaded: 0, label: "Verificando la copia anterior…",
+    })
     expect(resumed.some((s) => s.resumed && s.loaded >= 30)).toBe(true)
     expect(window.localStorage.getItem(RESUME_STORAGE_KEY)).toBeNull()
   })
 
-  it("a resume record whose session expired on the server starts a fresh upload", async () => {
+  it("reassembles a large project file before attaching it once to the chosen project", async () => {
+    const { projectsService } = await import("@/lib/projects-service")
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST" && String(input).endsWith("/projects/example/files/file-1")) {
+        server.log.push("attach")
+        return json({ attached: true })
+      }
+      return fakeFetch(input, init)
+    })
+    // Split a multi-byte character at the first 8 MiB boundary.
+    const source = "x" + "á".repeat(4_500_000) + "ok"
+    const file = new File([source], "example.txt", { type: "text/plain" })
+    const result = await projectsService.uploadFiles([file], {
+      owner: "owner", attachTo: "example", signal: new AbortController().signal,
+    })
+    expect(result).toEqual([{ id: "file-1" }])
+    expect(server.log.filter(evt => ["init", "complete", "attach"].includes(evt))).toEqual(["init", "complete", "attach"])
+    const parts = [...server.sessions.values()][0].chunks
+    const ordered = [...parts.keys()].sort((a, b) => a - b).map(index => parts.get(index)!)
+    expect(ordered.length).toBeGreaterThan(1)
+    expect(ordered.every(part => part.size <= 8 * 1024 * 1024)).toBe(true)
+    expect(await blobText(new Blob(ordered)) === source).toBe(true)
+    expect(window.localStorage.getItem(RESUME_STORAGE_KEY)).toBeNull()
+  })
+
+  it("an unknown legacy close needs permission before a fresh upload after a 404", async () => {
     const file = lecture()
     const store = createLocalResumeStore()
     store.set(fingerprintFile(file) as string, { uploadId: "f".repeat(32), size: 45, chunkSize: 10, totalChunks: 5, savedAt: Date.now() })
-    const result = await api.uploadFileChunked(file, { chunkBytes: 10, parallel: 3, timing: fastTiming })
+    const opts = { chunkBytes: 10, parallel: 3, timing: fastTiming }
+    await expect(api.uploadFileChunked(file, opts)).rejects.toMatchObject({ needsCopyConfirmation: true, status: 404 })
+    expect(server.log).toEqual(["status"])
+    expect(store.get(fingerprintFile(file)!)).toMatchObject({ uploadId: "f".repeat(32) })
+    const result = await api.uploadFileChunked(file, { ...opts, createAnotherCopy: true })
     expect(result.files?.[0]).toMatchObject({ id: "file-1" })
     expect(server.log.slice(0, 2)).toEqual(["status", "init"])
     expect(server.deletes).toHaveLength(0)
@@ -401,6 +461,115 @@ describe("uploadFileChunked · resumable, parallel, honest", () => {
       .rejects.toThrow(/No hay espacio suficiente/)
     expect(server.deletes).toHaveLength(0)
     expect(window.localStorage.getItem(RESUME_STORAGE_KEY)).not.toBeNull()
+  })
+})
+
+describe("resumable upload failure budgets", () => {
+  async function uploadWithStalledChunk(status: number, serverErrorRetries: number) {
+    let now = 0
+    let attempts = 0
+    let deletes = 0
+    const controller = new AbortController()
+    const received = new Set<number>()
+    const result = runResumableUpload({
+      file: lecture(),
+      chunkBytes: 10,
+      parallel: 1,
+      signal: controller.signal,
+      resumeStore: null,
+      now: () => now,
+      random: () => 0.5,
+      timing: { maxPauseMs: 2_000, retryBaseMs: 1_000, retryMaxMs: 1_000, serverErrorRetries },
+      wait: async (ms) => {
+        now += ms
+        // Bound the regression probe: the old implementation never exhausts
+        // either budget when GET status succeeds without any new bytes.
+        if (now >= 10_000) controller.abort()
+      },
+      transport: {
+        init: async () => ({ uploadId: "stalled-upload", chunkSize: 10, totalChunks: 5 }),
+        status: async () => ({ uploadId: "stalled-upload", size: 45, chunkSize: 10, totalChunks: 5, received: [...received] }),
+        putChunk: async ({ index }) => {
+          if (index === 0) { received.add(index); return }
+          attempts += 1
+          throw new ChunkedUploadHttpError(status, "Synthetic stalled upload")
+        },
+        complete: async () => ({ ok: true }),
+        abort: async () => { deletes += 1 },
+      },
+    }).catch((error: unknown) => error)
+    return { error: await result, attempts, deletes, received: [...received], elapsed: now }
+  }
+
+  it("parts in flight are bounded across uploads, so other requests to the origin keep a socket", async () => {
+    const slots = createSlotLimiter(4)
+    let inFlight = 0
+    let peak = 0
+    const transport = (id: string) => ({
+      init: async () => ({ uploadId: id, chunkSize: 10, totalChunks: 5 }),
+      status: async () => ({ uploadId: id, size: 45, chunkSize: 10, totalChunks: 5, received: [] }),
+      putChunk: async () => { peak = Math.max(peak, ++inFlight); await new Promise((r) => setTimeout(r, 5)); inFlight -= 1 },
+      complete: async () => ({ ok: id }),
+      abort: async () => {},
+    })
+    const results = await Promise.all(["a", "b"].map((id) => runResumableUpload({ file: lecture(), chunkBytes: 10, parallel: 3, resumeStore: null, partSlots: slots, transport: transport(id) })))
+    expect(results).toEqual([{ ok: "a" }, { ok: "b" }])
+    expect(peak).toBe(4)
+  })
+
+  it("newly confirmed chunks from lost PUT responses reset the pause budget", async () => {
+    let now = 0
+    const received = new Set<number>()
+    const result = await runResumableUpload({
+      file: lecture(),
+      chunkBytes: 10,
+      parallel: 1,
+      resumeStore: null,
+      now: () => now,
+      random: () => 0.5,
+      timing: { maxPauseMs: 1_500, retryBaseMs: 1_000, retryMaxMs: 1_000 },
+      wait: async (ms) => { now += ms },
+      transport: {
+        init: async () => ({ uploadId: "lost-responses", chunkSize: 10, totalChunks: 5 }),
+        status: async () => ({ uploadId: "lost-responses", size: 45, chunkSize: 10, totalChunks: 5, received: [...received] }),
+        putChunk: async ({ index }) => {
+          received.add(index)
+          throw new ChunkedUploadHttpError(0, "Response lost after storing the chunk")
+        },
+        complete: async () => ({ ok: true }),
+        abort: async () => { throw new Error("A resumable upload must not be deleted") },
+      },
+    })
+    expect(result).toEqual({ ok: true })
+    expect([...received]).toEqual([0, 1, 2, 3, 4])
+    expect(now).toBe(5_000)
+  })
+
+  it("a successful status read without new bytes does not reset the server failure budget", async () => {
+    const result = await uploadWithStalledChunk(500, 1)
+    expect(result.error).toBeInstanceOf(ChunkedUploadPausedError)
+    expect(result.attempts).toBe(2)
+    expect(result.elapsed).toBe(1_000)
+    expect(result.received).toEqual([0])
+    expect(result.deletes).toBe(0)
+  })
+
+  it("a successful status read without new bytes does not reset the network pause budget", async () => {
+    const result = await uploadWithStalledChunk(0, 6)
+    expect(result.error).toBeInstanceOf(ChunkedUploadPausedError)
+    expect(result.attempts).toBe(3)
+    expect(result.elapsed).toBe(2_000)
+    expect(result.received).toEqual([0])
+    expect(result.deletes).toBe(0)
+  })
+
+  it("without a resume store (extracted audio) a pause never promises to continue where it stopped", async () => {
+    for (const status of [0, 500, 401]) {
+      const result = await uploadWithStalledChunk(status, 0)
+      expect(result.error).toBeInstanceOf(ChunkedUploadPausedError)
+      expect(String((result.error as Error).message)).not.toMatch(/donde quedó/)
+      expect(String((result.error as Error).message)).toMatch(/adjunt/)
+    }
   })
 })
 

@@ -4,7 +4,7 @@
  * Each exported function has the same contract:
  *   async (query, opts) → NormalisedResult[]
  *
- * where opts = { maxResults, timeoutMs, mailto }.
+ * where opts = { maxResults, timeoutMs, mailto, signal }.
  *
  * All providers:
  *   - Fail soft: return [] on any HTTP / parse error.
@@ -40,17 +40,22 @@ function firstEnv(...names) {
 
 // ─── Shared helpers ───────────────────────────────────────────────────────
 
-async function fetchJson(url, { timeoutMs = DEFAULT_TIMEOUT_MS, mailto, extraHeaders = {} } = {}) {
+async function fetchJson(url, { timeoutMs = DEFAULT_TIMEOUT_MS, mailto, extraHeaders = {}, signal } = {}) {
+  if (signal?.aborted) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const ua = mailto ? `${USER_AGENT} (mailto:${mailto})` : USER_AGENT;
     const res = await fetch(url, {
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       headers: sanitizeHeaders({ "User-Agent": ua, Accept: "application/json", ...extraHeaders }),
     });
-    if (!res.ok) return null;
-    return await res.json();
+    if (!res.ok || signal?.aborted) {
+      await res.body?.cancel?.();
+      return null;
+    }
+    const body = await res.json();
+    return signal?.aborted ? null : body;
   } catch {
     return null;
   } finally {
@@ -184,7 +189,7 @@ async function searchOpenAlex(query, opts = {}) {
   url.searchParams.set("page", String(Math.floor(offset / perPage) + 1));
   if (apiKey) url.searchParams.set("api_key", apiKey);
   if (mailto) url.searchParams.set("mailto", mailto);
-  const body = await fetchJson(url.toString(), { timeoutMs: opts.timeoutMs, mailto });
+  const body = await fetchJson(url.toString(), { signal: opts.signal, timeoutMs: opts.timeoutMs, mailto });
   if (!body || !Array.isArray(body.results)) return [];
   return body.results.slice(0, maxResults).map((w, i) => {
     const doi = typeof w.doi === "string" ? w.doi.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "") : undefined;
@@ -220,6 +225,7 @@ async function searchSemanticScholar(query, opts = {}) {
   const apiKey = opts.apiKey || firstEnv("SEMANTIC_SCHOLAR_API_KEY", "SEMANTIC_API_KEY", "S2_API_KEY");
   const url = `https://api.semanticscholar.org/graph/v1/paper/search?query=${encodeURIComponent(query)}&limit=${Math.min(100, maxResults)}&offset=${offset}&fields=${encodeURIComponent(fields)}`;
   const body = await fetchJson(url, {
+    signal: opts.signal,
     timeoutMs: opts.timeoutMs,
     extraHeaders: apiKey ? { "x-api-key": apiKey } : undefined,
   });
@@ -254,7 +260,7 @@ async function searchCrossRef(query, opts = {}) {
   const mailto = opts.mailto;
   const offset = typeof opts.offset === "number" && opts.offset >= 0 ? opts.offset : 0;
   const url = `https://api.crossref.org/works?query=${encodeURIComponent(query)}&rows=${Math.min(200, maxResults)}&offset=${offset}`;
-  const body = await fetchJson(url, { timeoutMs: opts.timeoutMs, mailto });
+  const body = await fetchJson(url, { signal: opts.signal, timeoutMs: opts.timeoutMs, mailto });
   if (!body || !body.message || !Array.isArray(body.message.items)) return [];
   return body.message.items.slice(0, maxResults).map((w, i) => {
     const doi = w.DOI;
@@ -301,7 +307,7 @@ async function searchPubMed(query, opts = {}) {
   if (apiKey) searchUrl.searchParams.set("api_key", apiKey);
   if (tool) searchUrl.searchParams.set("tool", tool);
   if (email) searchUrl.searchParams.set("email", email);
-  const searchBody = await fetchJson(searchUrl.toString(), { timeoutMs, mailto: email });
+  const searchBody = await fetchJson(searchUrl.toString(), { signal: opts.signal, timeoutMs, mailto: email });
   const ids = searchBody?.esearchresult?.idlist;
   if (!Array.isArray(ids) || ids.length === 0) return [];
   // Step 2: esummary → metadata.
@@ -312,7 +318,7 @@ async function searchPubMed(query, opts = {}) {
   if (apiKey) sumUrl.searchParams.set("api_key", apiKey);
   if (tool) sumUrl.searchParams.set("tool", tool);
   if (email) sumUrl.searchParams.set("email", email);
-  const sumBody = await fetchJson(sumUrl.toString(), { timeoutMs, mailto: email });
+  const sumBody = await fetchJson(sumUrl.toString(), { signal: opts.signal, timeoutMs, mailto: email });
   const result = sumBody?.result;
   if (!result || typeof result !== "object") return [];
   return ids.slice(0, maxResults).map((id, i) => {
@@ -351,7 +357,7 @@ async function searchDOAJ(query, opts = {}) {
   const offset = typeof opts.offset === "number" && opts.offset >= 0 ? opts.offset : 0;
   const page = Math.floor(offset / pageSize) + 1;
   const url = `https://doaj.org/api/search/articles/${encodeURIComponent(query)}?page=${page}&pageSize=${pageSize}`;
-  const body = await fetchJson(url, { timeoutMs: opts.timeoutMs });
+  const body = await fetchJson(url, { signal: opts.signal, timeoutMs: opts.timeoutMs });
   if (!body || !Array.isArray(body.results)) return [];
   return body.results.slice(0, maxResults).map((row, i) => {
     const b = row.bibjson || {};
@@ -482,6 +488,7 @@ async function searchWebOfScience(query, opts = {}) {
   url.searchParams.set("optionView", opts.optionView || process.env.WOS_OPTION_VIEW || "SR");
 
   const body = await fetchJson(url.toString(), {
+    signal: opts.signal,
     timeoutMs: opts.timeoutMs,
     extraHeaders: { "X-ApiKey": apiKey },
   });
@@ -517,7 +524,7 @@ async function searchSciELO(query, opts = {}) {
   if (offset > 0) url.searchParams.set("offset", String(offset));
   if (opts.mailto) url.searchParams.set("mailto", opts.mailto);
 
-  const body = await fetchJson(url.toString(), { timeoutMs: opts.timeoutMs, mailto: opts.mailto });
+  const body = await fetchJson(url.toString(), { signal: opts.signal, timeoutMs: opts.timeoutMs, mailto: opts.mailto });
   const items = body?.message?.items;
   if (!Array.isArray(items)) return [];
 
@@ -573,25 +580,11 @@ async function searchScopus(query, opts = {}) {
   url.searchParams.set("view", "STANDARD");
   url.searchParams.set("sort", "relevancy");
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), opts.timeoutMs || DEFAULT_TIMEOUT_MS);
-  let body;
-  try {
-    const headers = {
-      Accept: "application/json",
-      "User-Agent": USER_AGENT,
-      "X-ELS-APIKey": apiKey,
-    };
-    if (insttoken) headers["X-ELS-Insttoken"] = insttoken;
-    if (authtoken) headers["X-ELS-Authtoken"] = authtoken;
-    const res = await fetch(url.toString(), { signal: controller.signal, headers });
-    if (!res.ok) return [];
-    body = await res.json();
-  } catch {
-    return [];
-  } finally {
-    clearTimeout(timer);
-  }
+  const extraHeaders = { "X-ELS-APIKey": apiKey };
+  if (insttoken) extraHeaders["X-ELS-Insttoken"] = insttoken;
+  if (authtoken) extraHeaders["X-ELS-Authtoken"] = authtoken;
+  const body = await fetchJson(url.toString(), { signal: opts.signal,
+    timeoutMs: opts.timeoutMs || DEFAULT_TIMEOUT_MS, extraHeaders });
 
   const entries = body?.["search-results"]?.entry;
   if (!Array.isArray(entries)) return [];
@@ -714,7 +707,7 @@ const REGISTRY = {
  */
 async function retrieveFromProvider({ source, query, maxResults, timeoutMs, mailto, offset, language, apiKey, insttoken, authtoken, signal }) {
   const fn = REGISTRY[source];
-  if (!fn) return [];
+  if (!fn || signal?.aborted) return [];
   try {
     const out = await fn(query, { maxResults, timeoutMs, mailto, offset, language, apiKey, insttoken, authtoken, signal });
     return Array.isArray(out) ? out : [];

@@ -78,6 +78,45 @@ const hash = "a".repeat(64)
 const pointer = { version: 1 as const, idempotencyKey: "doc-test-admission" }
 const file = () => new File([new Uint8Array([80, 75, 3, 4, 1])], "Modelo Informe.docx", { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" })
 const source = () => ({ id: "uploaded-1", name: "Modelo Informe.docx", file: file() })
+
+test("explicit English Word section changes use the shared command parser with the complete attachment set", () => {
+  const other = { id: "uploaded-2", name: "Methods.docx" }
+  const attachments = [source(), other]
+  for (const prompt of [
+    'In the “Results” section, change “Pending” to “Done” and “Low” to “High”.',
+    'In section “Results”, replace “Pending” with “Done”.',
+    'Replace “Pending” with “Done” only in section Results.',
+    'En el archivo «Modelo Informe.docx», en la sección Resultados, cambia «A» por «B».',
+  ]) {
+    assert.equal(looksLikeExplicitDocumentEdit(prompt), true, prompt)
+    assert.equal(resolveDocumentSandboxAdmission(prompt, { attachments: [source()] }).route, "edit", prompt)
+    const admission = resolveDocumentSandboxAdmission(prompt, { attachments })
+    // The server resolves exact names and refuses ambiguity. The client
+    // must never select one of two candidates on the user's behalf.
+    assert.equal(admission.route, "edit", prompt)
+    assert.deepEqual(collectDocumentEditReferences(admission.attachments), ["uploaded-1", "uploaded-2"])
+    assert.equal(resolveDocumentSandboxAdmission(prompt).route, null)
+  }
+})
+
+test("reported Word instructions, questions, negation and conditions do not authorize a section edit", () => {
+  for (const prompt of [
+    'In the “Results” section, change “Pending” to “Done”?',
+    'How do I replace “Pending” with “Done” in section “Results”?',
+    'The author requests: In section “Results”, replace “Pending” with “Done”.',
+    'Someone wrote: ‘In section “Results”, replace “Pending” with “Done”.’ What does that mean?',
+    'In the “Results” section, do not replace “Pending” with “Done”.',
+    '¿En la sección «Resultados», cambia «Pendiente» por «Listo»?',
+    'El autor escribió: en la sección Resultados, cambia «Pendiente» por «Listo».',
+    'No cambies «Pendiente» por «Listo» en la sección «Resultados».',
+    'En la sección «Resultados», cambia «Pendiente» por «Listo» si está aprobado.',
+  ]) {
+    assert.equal(looksLikeExplicitDocumentEdit(prompt), false, prompt)
+    for (const options of [{ attachments: [source()] }, { previewAttachments: [source()] }, { historyAttachments: [source()] }])
+      assert.notEqual(resolveDocumentSandboxAdmission(prompt, options).route, "edit", prompt)
+  }
+})
+
 const snapshot = (status = "queued", extra = {}) => ({ id: "job-1", status, eventSeq: 1, admissionReady: true, ...(status === "done" ? { outcome: "edited" } : {}),
   artifacts: [], errorCode: null, ...extra })
 const response = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } })
@@ -89,11 +128,11 @@ const artifacts = [
 ]
 const code = (expected: string) => (error: unknown) => error instanceof DocumentSandboxClientError && error.code === expected
 
-for (const instruction of ["cambia en el título de 2026 al 2027 en mi mismo Word", "por favor corrige la fecha", "quiero que reemplaces el título", "edita mi documento", "No cambies nada; solo confirma que lo lees", "No modifiques nada", "une los PDF", "replace the title",
+for (const instruction of ["cambia en el título de 2026 al 2027 en mi mismo Word", "por favor corrige la fecha", "quiero que reemplaces el título", "edita mi documento", "No cambies nada; devuelve el documento original intacto.", "No modifiques nada", "une los PDF", "replace the title",
   "¿Puedes cambiar el título a 2027?", "en el título cambia 2026 a 2027", "mejorar la redacción de mi Word", "corregir las faltas", "por favor cambia el título", "necesito corregir la tabla", "en mi mismo Word cambia el título a 2027"]) {
   test(`explicit edit routing: ${instruction}`, () => assert.equal(isExplicitDocumentEdit(instruction, [source()]), true))
 }
-for (const instruction of ["hola", "explica el cambio del documento", "¿Puedes editar este Word?", "describe cómo reemplazar un título", "resume este documento", "analiza el informe", "no edites nada de mi documento", 'El documento dice "reemplaza el título"', "qué cambios harías", "dime si se puede editar"]) {
+for (const instruction of ["No cambies nada; solo confirma que lo lees", "hola", "explica el cambio del documento", "¿Puedes editar este Word?", "describe cómo reemplazar un título", "resume este documento", "analiza el informe", "no edites nada de mi documento", 'El documento dice "reemplaza el título"', "qué cambios harías", "dime si se puede editar"]) {
   test(`does not hijack document discussion: ${instruction}`, () => assert.equal(isExplicitDocumentEdit(instruction, [source()]), false))
 }
 test("edits without a document or image-only attachments stay outside this adapter", () => {
@@ -546,4 +585,136 @@ test("SPEC eval prompts are explicit edits; bare highlight requests stay answers
   for (const prompt of [
     "resalta los puntos clave del documento", "destaca las ideas principales del texto", "sube el archivo a drive",
   ]) assert.equal(looksLikeExplicitDocumentEdit(prompt), false, prompt)
+})
+
+test("transform + placement phrasings edit the attached document; a bare summary stays a chat answer", () => {
+  const attached = { attachments: [{ id: "tesis-pdf", name: "TRABAJO DE INVESTIGACION.pdf" }] }
+  for (const prompt of [
+    "resume en 2 párrafos y agrégalo al inicio",
+    "Resume el documento en un párrafo y ponlo como introducción",
+    "haz un resumen de 150 palabras y añádelo al final del documento",
+    "traduce el abstract al inglés y colócalo después de la portada",
+    "por favor redacta una conclusión y agrégala al final",
+    "agrégalo al inicio del documento",
+  ]) {
+    assert.equal(looksLikeExplicitDocumentEdit(prompt), true, prompt)
+    assert.equal(resolveDocumentSandboxAdmission(prompt, attached).route, "edit", prompt)
+  }
+  // Follow-up on a document already in the chat: naming the document is enough.
+  assert.equal(resolveDocumentSandboxAdmission("resume en 2 párrafos y agrégalo al inicio del documento", {
+    historyAttachments: [{ id: "tesis-pdf", name: "TRABAJO DE INVESTIGACION.pdf" }],
+  }).route, "edit")
+  for (const prompt of [
+    "dame un resumen en 2 párrafos",
+    "resume el documento en 2 párrafos",
+    "resume la introducción y dime qué opinas",
+    "¿de qué trata el documento?",
+  ]) {
+    assert.equal(looksLikeExplicitDocumentEdit(prompt), false, prompt)
+  }
+})
+
+test("an exact PDF highlight binds to the active attachment, including occurrence and page qualifiers", () => {
+  const pdf = { id: "current", name: "Ventas.pdf" }
+  const old = { id: "other", name: "Otro.pdf" }
+  for (const prompt of [
+    'Resalta la segunda aparición de “Meta de ventas” en la página 2',
+    'Por favor, en el PDF adjunto resalta todas las apariciones de «Ventas»',
+    'Destaca en azul "Ventas" en la página 2',
+    'Please highlight the last occurrence of "Ventas" on page 2',
+  ]) {
+    assert.equal(looksLikeExplicitDocumentEdit(prompt), true, prompt)
+    assert.deepEqual(resolveDocumentSandboxAdmission(prompt, { attachments: [pdf], historyAttachments: [old] }),
+      { route: "edit", attachments: [pdf] }, prompt)
+    assert.deepEqual(resolveDocumentSandboxAdmission(prompt, { previewAttachments: [pdf], historyAttachments: [old] }),
+      { route: "edit", attachments: [pdf] }, prompt)
+    assert.equal(resolveDocumentSandboxAdmission(prompt).route, null)
+  }
+  for (const prompt of [
+    '¿Cómo resalto "Ventas" en el PDF?',
+    'Explica por qué resaltar "Ventas" en amarillo',
+    'No resaltes "Ventas" en este PDF',
+    'Por favor no resaltes la frase en verde',
+    'Qué significa «Resalta la primera aparición de Ventas»',
+    'Revisa el documento y resalta las ideas principales',
+  ]) assert.notEqual(resolveDocumentSandboxAdmission(prompt, { attachments: [pdf] }).route, "edit", prompt)
+})
+
+test("every way of asking for a cover edits the Word the user has, and only those", () => {
+  const word = [{ id: "cmfile000000000000000001", name: "tesis.docx" }]
+  for (const text of ["agrega la portada en este docuemto word porfavor", "crea una portada para este documento", "hazle una carátula a mi tesis",
+    "necesito una portada para este trabajo", "genera la portada de este documento con los datos que tiene", "reemplaza la portada", "rehaz la portada"]) {
+    assert.deepEqual(resolveDocumentSandboxAdmission(text, { attachments: word }), { route: "edit", attachments: word }, text)
+    assert.equal(resolveDocumentSandboxAdmission(text, { historyAttachments: word }).route, "edit", text)
+    assert.equal(resolveDocumentSandboxAdmission(text, {}).route, null, "with no file it is not an edit")
+  }
+  for (const text of ["¿cómo agrego una portada?", "crea una portada de facebook para mi negocio", "¿qué debe llevar la portada?", "dame un resumen en un solo párrafo"]) {
+    assert.equal(resolveDocumentSandboxAdmission(text, { attachments: word }).route, null, text)
+  }
+  // Only a Word can receive one, and with the Word further up in the chat the
+  // sentence must point at that file: «crea una portada para mi tesis» may be a new one.
+  for (const name of ["notas.xlsx", "informe.pdf", "avance.pptx"]) {
+    for (const text of ["crea una portada para este trabajo", "necesito una carátula"]) {
+      assert.notEqual(resolveDocumentSandboxAdmission(text, { attachments: [{ id: "cmfile000000000000000002", name }] }).route, "edit", `${text} · ${name}`)
+      assert.equal(resolveDocumentSandboxAdmission(text, { historyAttachments: [{ id: "cmfile000000000000000002", name }] }).route, null, `${text} · ${name}`)
+    }
+  }
+  assert.equal(resolveDocumentSandboxAdmission("crea una portada para una monografía sobre el agua", { historyAttachments: word }).route, null)
+  assert.equal(resolveDocumentSandboxAdmission("crea una portada para una monografía sobre el agua", { attachments: word }).route, "edit")
+})
+
+test("follow-up author/advisor edits and location-first edit clauses route to document edit", () => {
+  const word = [{ id: "cmfile000000000000000002", name: "tesis-investigacion.docx" }]
+  for (const prompt of [
+    "Agrega un autor más: Luis Carrera",
+    "Agrega al word un autor más: Luis Carrera",
+    "Agrega al asesor Dr. Pérez",
+    "Añade una tesista: Ana Torres",
+    "en el word agrega un autor más: Luis Carrera",
+    "en la tabla elimina la fila 3",
+    "en la portada quita el año 2024",
+  ]) {
+    assert.equal(looksLikeExplicitDocumentEdit(prompt), true, prompt)
+    assert.deepEqual(
+      resolveDocumentSandboxAdmission(prompt, { attachments: word }),
+      { route: "edit", attachments: word },
+      prompt,
+    )
+    assert.equal(
+      resolveDocumentSandboxAdmission(prompt, { historyAttachments: word }).route,
+      "edit",
+      prompt,
+    )
+  }
+  for (const prompt of [
+    "¿quién es el autor del documento?",
+    "dime quién es el asesor en esta tesis",
+    "¿cuántos tesistas aparecen en la portada?",
+  ]) {
+    assert.equal(looksLikeExplicitDocumentEdit(prompt), false, prompt)
+    assert.equal(resolveDocumentSandboxAdmission(prompt, { historyAttachments: word }).route, null, prompt)
+  }
+})
+
+test("a change goes to the picture just sent or drawn, unless the message names the document or puts the picture in it", () => {
+  const word = { id: "cmfile000000000000000002", name: "tesis.docx" }
+  const photo = { id: "cmfile000000000000000003", name: "foto.png", type: "image/png" }
+  const beside = { attachments: [photo], historyAttachments: [word] }
+  const drawnAfter = { historyAttachments: [word, photo] }
+  for (const prompt of ['cambia el título por "Gran venta"', "quita la firma de esta foto", "cambia el color del título a rojo", "agrega un título arriba", "cambia la portada"]) {
+    for (const options of [beside, drawnAfter]) assert.deepEqual(resolveDocumentSandboxAdmission(prompt, options), { route: null, attachments: [] }, prompt)
+    // The document is the newest file of the chat.
+    assert.equal(resolveDocumentSandboxAdmission(prompt, { historyAttachments: [photo, word] }).route, "edit", prompt)
+  }
+  for (const prompt of ["cambia el título del word", "corrige el párrafo 3", "agrega una fila a la tabla", "agrega esta foto al informe", "pon mi logo en el encabezado", "inserta esta imagen en la página 3", "cambia la foto de la portada por esta", "agrega la portada en este docuemto word porfavor"]) {
+    for (const options of [beside, drawnAfter]) assert.equal(resolveDocumentSandboxAdmission(prompt, options).route, "edit", prompt)
+  }
+  // With the document in the composer nothing changes.
+  assert.equal(resolveDocumentSandboxAdmission('cambia el título por "Gran venta"', { attachments: [word] }).route, "edit")
+})
+
+test("a pasted word of any length does not freeze the screen", () => {
+  const started = performance.now()
+  resolveDocumentSandboxAdmission("a".repeat(60_000), { attachments: [{ id: "cmfile000000000000000002", name: "tesis.docx" }] })
+  assert.ok(performance.now() - started < 1500, `${Math.round(performance.now() - started)} ms`)
 })

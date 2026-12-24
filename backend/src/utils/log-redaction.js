@@ -44,6 +44,9 @@ const SENSITIVE_KEYS = new Set([
   'secret_access_key',
   'webhooksecret',
   'webhook_secret',
+  'aadhaar', 'aadhaar_number', 'passport', 'passport_number', 'nino', 'dni', 'dni_pe',
+  'bot_token', 'jwt_secret', 'cookie_secret', 'session_secret', 'pkce_verifier',
+  'code_verifier', 'smtp_pass', 'smtp_password', 'vault_token', 'signing_secret',
   // Database DSNs are credentials even when the password is absent (remote
   // host/database names and signed Prisma URLs are still sensitive).
   'databaseurl',
@@ -60,9 +63,31 @@ function normalizeKey(key) {
   return String(key || '').replace(/[\s._-]+/g, '').toLowerCase();
 }
 
+const normalizedSensitiveKeys = new Set([...SENSITIVE_KEYS].map(normalizeKey));
+
 function isSensitiveKey(key) {
   const raw = String(key || '').toLowerCase();
-  return SENSITIVE_KEYS.has(raw) || SENSITIVE_KEYS.has(normalizeKey(raw));
+  if (SENSITIVE_KEYS.has(raw) || normalizedSensitiveKeys.has(normalizeKey(raw))) return true;
+  // Some telemetry adapters flatten nested keys. Match complete path
+  // components, not substrings like "tokenCount" or "authorizationMs".
+  if (!raw.includes('.')) return false;
+  const fields = raw.split('.');
+  let suffix = '';
+  for (let i = fields.length - 1; i >= Math.max(0, fields.length - 4); i--) {
+    suffix = normalizeKey(fields[i]) + suffix;
+    if (normalizedSensitiveKeys.has(suffix)) return true;
+  }
+  return false;
+}
+
+function safeString(value, opts) {
+  if (!opts.redactor) return redactString(value);
+  try {
+    const result = opts.redactor(value);
+    return typeof result === 'string' ? result : REDACTION_CENSOR;
+  } catch {
+    return REDACTION_CENSOR;
+  }
 }
 
 function redactErrorDeep(error, opts, seen, depth) {
@@ -79,16 +104,11 @@ function redactErrorDeep(error, opts, seen, depth) {
     const descriptor = Object.getOwnPropertyDescriptor(error, key);
     if (!descriptor) continue;
 
-    let child;
-    try {
-      child = error[key];
-    } catch (_err) {
-      child = '[unavailable]';
+    let value = opts.censor || REDACTION_CENSOR;
+    if (!isSensitiveKey(key)) {
+      try { value = redactPayloadDeep(error[key], opts, seen, depth + 1); }
+      catch { value = '[unavailable]'; }
     }
-
-    const value = isSensitiveKey(key)
-      ? (opts.censor || REDACTION_CENSOR)
-      : redactPayloadDeep(child, opts, seen, depth + 1);
 
     Object.defineProperty(redacted, key, {
       configurable: true,
@@ -113,7 +133,7 @@ function redactErrorDeep(error, opts, seen, depth) {
       configurable: true,
       enumerable: false,
       writable: true,
-      value: redactString(inherited),
+      value: safeString(inherited, opts),
     });
   }
 
@@ -125,23 +145,29 @@ function redactPayloadDeep(value, opts = {}, seen = new WeakSet(), depth = 0) {
   const maxDepth = opts.maxDepth ?? DEFAULT_MAX_DEPTH;
   const maxArrayItems = opts.maxArrayItems ?? DEFAULT_MAX_ARRAY_ITEMS;
 
-  if (typeof value === 'string') return redactString(value);
+  if (typeof value === 'string') return safeString(value, opts);
+  if (typeof value === 'function') return '[function]';
   if (value === null || value === undefined || typeof value !== 'object') return value;
-  if (value instanceof Date) return value;
-  if (Buffer.isBuffer(value)) return value;
-  if (value instanceof Error) return redactErrorDeep(value, opts, seen, depth);
+  if (value instanceof Date) return opts.jsonOnly ? Date.prototype.toISOString.call(value) : value;
+  if (Buffer.isBuffer(value)) return opts.jsonOnly ? '[buffer]' : value;
+  if (value instanceof Error && !opts.jsonOnly) return redactErrorDeep(value, opts, seen, depth);
   if (depth >= maxDepth) return '[truncated]';
   if (seen.has(value)) return '[circular]';
 
   seen.add(value);
 
-  if (Array.isArray(value)) {
-    return value.slice(0, maxArrayItems).map(item => redactPayloadDeep(item, opts, seen, depth + 1));
-  }
-
-  const out = {};
-  for (const [key, child] of Object.entries(value)) {
-    out[key] = isSensitiveKey(key) ? censor : redactPayloadDeep(child, opts, seen, depth + 1);
+  const isArray = Array.isArray(value);
+  const out = isArray ? [] : {};
+  const keys = isArray
+    ? Array.from({ length: Math.min(value.length, maxArrayItems) }, (_, i) => String(i))
+    : Object.keys(value);
+  for (const key of keys) {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    if (!field) continue;
+    // Never call record getters or a custom serializer to extract metadata.
+    const child = isSensitiveKey(key) ? censor : !('value' in field) ? '[unavailable]'
+      : redactPayloadDeep(field.value, opts, seen, depth + 1);
+    Object.defineProperty(out, key, { configurable: true, writable: true, enumerable: true, value: child });
   }
   return out;
 }

@@ -1,8 +1,7 @@
 "use client"
 
 import * as React from "react"
-import ReactMarkdown from "react-markdown"
-import { markdownRehypePlugins, markdownRemarkPlugins } from "@/lib/markdown-sanitize"
+import ReactMarkdown, { markdownRehypePlugins, markdownRemarkPlugins } from "./chat-markdown"
 import { normalizeMathDelimiters } from "@/lib/markdown/normalize-math"
 
 type Props = {

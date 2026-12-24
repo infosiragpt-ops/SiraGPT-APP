@@ -81,6 +81,9 @@ const SidebarProvider = React.forwardRef<
   // Adds a keyboard shortcut to toggle the sidebar.
   React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey) return
+      if (event.target instanceof HTMLElement && (event.target.isContentEditable ||
+        event.target.closest('[role="dialog"], .monaco-editor'))) return
       if (event.key === SIDEBAR_KEYBOARD_SHORTCUT && (event.metaKey || event.ctrlKey)) {
         event.preventDefault()
         toggleSidebar()
@@ -119,7 +122,10 @@ const SidebarProvider = React.forwardRef<
               ...style,
             } as React.CSSProperties
           }
-          className={cn("group/sidebar-wrapper  min-h-svh w-full has-[[data-variant=inset]]:bg-sidebar", className)}
+          // Without shadcn's `has-[[data-variant=inset]]:bg-sidebar`: no sidebar
+          // here is inset, and a :has() on this wrapper made the browser search
+          // the whole page for one on each key typed in the composer.
+          className={cn("group/sidebar-wrapper  min-h-svh w-full", className)}
           ref={ref}
           {...props}
         >

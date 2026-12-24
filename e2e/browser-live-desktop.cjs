@@ -144,9 +144,10 @@ async function main() {
     console.log('PASS real Docker: Node without CLI -> Engine exec -> separated output -> exit status -> timeout/abort -> no residual helpers');
   }
   const env = { NODE_ENV: 'test', SIRAGPT_AGENT_COMPUTER: '1', AGENT_COMPUTER_API_KEY: require('node:crypto').randomUUID() };
+  const formHtml = `<!doctype html><html><title>Formulario local de prueba</title><style>body{margin:40px;font:18px sans-serif}input,button{display:block;padding:12px;margin:12px 0}#long{margin-top:1100px}#wide{width:2400px;height:60px}</style><form onsubmit="event.preventDefault();document.querySelector('output').textContent='Guardado: '+this.city.value+' / '+this.subject.value"><label>Ciudad<input name="city"></label><label>Asunto<input name="subject"></label><button>Guardar</button></form><output></output><div id="long">Final del formulario</div><div id="wide">Desplazamiento horizontal</div><button id="secret" onclick="document.querySelector('#wall').hidden=false;document.querySelector('#pw').focus()">Entrar</button><div id="wall" hidden><h2>Inicia sesión</h2><label>Contraseña<input id="pw" type="password" value="fixture-private-do-not-echo"></label></div></html>`;
   const fixture = http.createServer((_req, res) => {
     res.setHeader('Content-Type', 'text/html');
-    res.end(`<!doctype html><html><title>Formulario local de prueba</title><style>body{margin:40px;font:18px sans-serif}input,button{display:block;padding:12px;margin:12px 0}#long{margin-top:1100px}#wide{width:2400px;height:60px}</style><form onsubmit="event.preventDefault();document.querySelector('output').textContent='Guardado: '+this.city.value+' / '+this.subject.value"><label>Ciudad<input name="city"></label><label>Asunto<input name="subject"></label><button>Guardar</button></form><output></output><div id="long">Final del formulario</div><div id="wide">Desplazamiento horizontal</div><button id="secret" onclick="document.querySelector('#wall').hidden=false;document.querySelector('#pw').focus()">Entrar</button><div id="wall" hidden><h2>Inicia sesión</h2><label>Contraseña<input id="pw" type="password" value="fixture-private-do-not-echo"></label></div></html>`);
+    res.end(formHtml);
   });
   const orch = createOrchestrator({ env, driver: 'local-real-desktop', runtime: {
     ensureContainer: async name => {
@@ -173,6 +174,10 @@ async function main() {
     phase = 'start';
     const chromeLog = fs.openSync('/tmp/browser-gate-chrome.log', 'w');
     const desktopFlags = CHROME_DOCKER_FLAGS.split(' ').filter(flag => !flag.startsWith('--user-data-dir='));
+    // Only the inert form is intercepted. All other non-loopback names
+    // fail closed even when no observer is attached during the RFB test.
+    desktopFlags.push('--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+      '--disable-background-networking', '--no-proxy-server');
     chromeProcess = spawn(chromium.executablePath(), [...desktopFlags, '--no-startup-window', `--user-data-dir=${profile}`, '--remote-debugging-port=9222', '--window-position=0,0', '--window-size=1280,900'], { stdio: ['ignore', 'ignore', chromeLog] });
     fs.closeSync(chromeLog);
     let ready = false;
@@ -199,8 +204,26 @@ async function main() {
       return parsed;
     };
     phase = 'form';
-    const url = `http://127.0.0.1:${fixture.address().port}/form`;
-    await run('computer_navigate', { url });
+    // The agent may navigate public addresses only. The manual desktop
+    // fixture is intentionally not a valid model-provided address.
+    const manualUrl = `http://127.0.0.1:${fixture.address().port}/form`;
+    const blockedLocal = await tools.find(t => t.name === 'computer_navigate').execute({ url: manualUrl });
+    assert.equal(blockedLocal.ok, false);
+    assert.equal(blockedLocal.error, 'invalid_url');
+    assert.equal(context.pages().length, 0, 'a refused address must not open a tab');
+
+    // Intercept exact fixture requests in this isolated Chrome context.
+    // Browser navigation, tab creation, input, CDP and Docker stay real.
+    const url = 'https://desktop-form.example.test/form';
+    const pages = new Set([url, url + '?second=1', url + '?third=1']);
+    const serveForm = route => {
+      const request = route.request();
+      if (request.method() !== 'GET' || !request.isNavigationRequest() || !pages.has(request.url())) return route.abort();
+      return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: formHtml });
+    };
+    await context.route('**/*', serveForm);
+    const opened = await run('computer_navigate', { url });
+    assert.equal(opened.result.url, url);
     assert.equal(context.pages().length, 1, 'first navigation creates a tab in the existing Chrome');
     const page = context.pages()[0];
     await page.waitForSelector('input[name=city]');
@@ -293,6 +316,11 @@ async function main() {
     await windowCdp.detach();
     console.log('PASS real browser: target tabs -> history -> reload -> select -> close -> fullscreen -> original window restored');
     phase = 'rfb';
+    // The observer is about to disconnect. The manual RFB test uses
+    // a real, local HTTP page and restores that same tab after detach.
+    await context.unroute('**/*', serveForm);
+    await navigatePage(session, manualUrl, env, undefined, { tabId: originalTab });
+    assert.equal(page.url(), manualUrl);
     // Production requests disconnect their CDP clients. Keeping this test's
     // original observer alive concealed viewport loss after the last detach.
     // The actual desktop Chrome was spawned above and remains running.
@@ -314,7 +342,7 @@ async function main() {
       } finally { await observer.close(); }
     };
     await verifyLiveViewport({
-      previousUrl: url,
+      previousUrl: manualUrl,
       withPage: withViewportPage,
       navigate: destination => navigatePage(session, destination, env, undefined, { tabId: originalTab }),
       state: () => browserState(session, env),
@@ -324,7 +352,7 @@ async function main() {
     phase = 'password';
     browser = await chromium.connectOverCDP('http://127.0.0.1:9222', { noDefaults: true });
     context = browser.contexts()[0];
-    const passwordPage = context.pages().find(candidate => candidate.url() === url);
+    const passwordPage = context.pages().find(candidate => candidate.url() === manualUrl);
     assert.ok(passwordPage, 'viewport cleanup returns the original native tab to its fixture');
     await passwordPage.locator('#secret').click();
     const blocked = await tools.find(t => t.name === 'computer_screenshot').execute();

@@ -1,6 +1,6 @@
 import * as React from "react"
 import { readFileSync } from "node:fs"
-import { SpreadsheetPreview } from "@/components/viewers/spreadsheet-preview"
+import { openPreview } from "./open-spreadsheet-preview"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { PdfRenderer, ServerConvertedPdfRenderer, type AttachmentLike } from "@/components/viewers/UnifiedDocumentViewer"
@@ -118,7 +118,7 @@ describe("spreadsheet native-object visual readback", () => {
     window.localStorage.setItem("auth-token", "fixture-token")
     const a = { id: "native-source-cache", name: "Resumen.xlsx", url: "/api/agent/artifact/abcdef123456", artifactId: "abcdef123456" }
     const visual = <ServerConvertedPdfRenderer a={a} previewUrl="/api/agent/artifact/abcdef123456/preview.pdf" toolbarContainer={host} fallback={<p>Visual no disponible</p>} />
-    const view = render(<SpreadsheetPreview buffer={workbook()} visualPreview={visual} />)
+    const view = await openPreview(workbook(), visual)
     expect(await screen.findByRole("table", { name: "Hoja Resumen" })).toBeInTheDocument()
     await waitFor(() => expect(pdf.documents.has(37)).toBe(true))
     expect(Array.from(pdf.documents.get(37).file.data)).toEqual(Array.from(bytes))
@@ -127,7 +127,7 @@ describe("spreadsheet native-object visual readback", () => {
     expect(new Headers(fetcher.mock.calls[0][1].headers).get("Authorization")).toBe("Bearer fixture-token")
     expect(fetcher.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal)
     expect(within(host).getByTestId("pdf-preview-controls")).toBeInTheDocument()
-    view.rerender(<SpreadsheetPreview buffer={workbook()} visualPreview={visual} />)
+    await openPreview(workbook(), visual, view)
     await screen.findByRole("table", { name: "Hoja Resumen" })
     expect(fetcher).toHaveBeenCalledTimes(1)
     view.unmount()
@@ -141,9 +141,9 @@ describe("spreadsheet native-object visual readback", () => {
   it("leaves the grid available and shows an honest fallback when conversion is unavailable", async () => {
     const fetcher = vi.fn().mockResolvedValue(new Response("unavailable", { status: 415 }))
     vi.stubGlobal("fetch", fetcher)
-    render(<SpreadsheetPreview buffer={workbook()} visualPreview={
+    await openPreview(workbook(),
       <ServerConvertedPdfRenderer a={{ id: "xlsx-unavailable", name: "Resumen.xlsx" }} fallback={<p role="status">Descarga el archivo para ver las gráficas.</p>} />
-    } />)
+    )
     expect(await screen.findByRole("table", { name: "Hoja Resumen" })).toBeInTheDocument()
     expect(await screen.findByText("Descarga el archivo para ver las gráficas.")).toBeInTheDocument()
     expect(fetcher).toHaveBeenCalledTimes(1)
@@ -165,15 +165,49 @@ describe("spreadsheet native-object visual readback", () => {
     expect(pdf.documents.size).toBe(0)
   })
 
-  it("stops a stalled visual conversion without a retry loop", async () => {
-    vi.useFakeTimers()
-    const fetcher = vi.fn().mockImplementation(() => new Promise(() => {}))
+  it.each(["xlsx", "doc", "docx", "ppt", "pptx"])("stops a stalled %s conversion at the deadline without a retry loop", async ext => {
+    // Only virtualise network deadlines. Advancing the loading indicator's
+    // animation frame by frame would simulate 7,500 unrelated renders here.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    const late = deferred<Response>()
+    const fetcher = vi.fn().mockImplementation(() => late.promise)
     vi.stubGlobal("fetch", fetcher)
-    render(<ServerConvertedPdfRenderer a={{ id: "bounded-stall", name: "Resumen.xlsx" }} fallback={<p>Vista no disponible</p>} />)
-    await act(async () => { await vi.advanceTimersByTimeAsync(120_001) })
+    const a = { id: "bounded-stall-" + ext, name: "Resumen." + ext }
+    const view = render(<ServerConvertedPdfRenderer a={a} fallback={<p>Vista no disponible</p>} />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(119_999) })
+    expect(screen.queryByText("Vista no disponible")).toBeNull()
+    expect(fetcher.mock.calls[0][1].signal.aborted).toBe(false)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
     expect(screen.getByText("Vista no disponible")).toBeInTheDocument()
-    expect(fetcher).toHaveBeenCalledTimes(1)
     expect(fetcher.mock.calls[0][1].signal.aborted).toBe(true)
+    await act(async () => {
+      late.resolve(new Response("busy", { status: 503 }))
+      await vi.advanceTimersByTimeAsync(120_000)
+    })
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(pdf.documents.size).toBe(0)
+    // Reopening the attachment is a new request, never the rejected promise.
+    view.unmount()
+    fetcher.mockResolvedValueOnce(new Response("unsupported", { status: 415 }))
+    await act(async () => { render(<ServerConvertedPdfRenderer a={a} fallback={<p>Nueva consulta</p>} />) })
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(screen.getByText("Nueva consulta")).toBeInTheDocument()
+  })
+
+  it("includes the Word PDF body in the conversion deadline and ignores late bytes", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    const body = deferred<ArrayBuffer>()
+    const response = new Response()
+    const read = vi.spyOn(response, "arrayBuffer").mockReturnValue(body.promise)
+    const fetcher = vi.fn().mockResolvedValue(response)
+    vi.stubGlobal("fetch", fetcher)
+    await act(async () => { render(<ServerConvertedPdfRenderer a={{ id: "body-stall", name: "Resumen.docx" }} fallback={<p>Demora</p>} />) })
+    expect(read).toHaveBeenCalledOnce()
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000) })
+    expect(screen.getByText("Demora")).toBeInTheDocument()
+    expect(fetcher.mock.calls[0][1].signal.aborted).toBe(true)
+    await act(async () => { body.resolve(Uint8Array.from([37, 80, 68, 70, 45]).buffer) })
+    expect(screen.getByText("Demora")).toBeInTheDocument()
     expect(pdf.documents.size).toBe(0)
   })
 

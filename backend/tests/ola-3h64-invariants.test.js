@@ -19,7 +19,7 @@ const w62 = require('../src/services/agent-runner/engine-3h62');
 const w63 = require('../src/services/agent-runner/engine-3h63');
 const w64 = require('../src/services/agent-runner/engine-3h64');
 const ad = require('../src/services/agent-runner/engine-adapter');
-const { classifyLoopError } = require('../src/services/agent-runner/loop');
+const { classifyLoopError, runAgentLoop } = require('../src/services/agent-runner/loop');
 const { createSSEWriter } = require('../src/utils/sse-writer');
 
 function latencyDir() {
@@ -404,7 +404,7 @@ test('3H64-J-001 adapter snapshot and DeepSeek lock are 3H64', () => {
   assert.equal(w64.refuseOpenRouterInWave3h64({ DEEPSEEK_BASE_URL: 'https://api.deepseek.com' }).ok, true);
 });
 
-test('3H64-K-001 live loop/generate/sse/sandbox import 3H64 + live helper names', () => {
+test('3H64-K-001 live loop/generate/sse/sandbox wiring keeps checkpoint replay isolated', () => {
   const loop = read('src/services/agent-runner/loop.js');
   assert.ok(loop.includes('cancelIfThreeStreamStalls'));
   assert.ok(loop.includes('enforceTotalTurnWall120s'));
@@ -414,11 +414,17 @@ test('3H64-K-001 live loop/generate/sse/sandbox import 3H64 + live helper names'
   assert.ok(loop.includes('compactNeverDropLastAssistantToolCalls'));
   assert.ok(loop.includes('skipCompactIfUnderBudget'));
   assert.ok(loop.includes('pinLastToolErrorOnCompact'));
-  assert.ok(loop.includes('replayToolResultsOnResume'));
-  assert.ok(loop.includes('boundStepsOnCheckpointResume'));
-  assert.ok(loop.includes('crc32CheckOnCheckpointLoad'));
-  assert.ok(loop.includes('gzipCheckpointIfOver64KiB'));
-  assert.ok(loop.includes('pruneCheckpointsKeepLastN'));
+  // G-001 exercises these helpers in the standalone checkpoint adapter.
+  // File rollback in the live loop must never restore a conversation by ID.
+  const checkpoint = read('src/services/agent-runner/engine-3h64.js');
+  for (const helper of [
+    'replayToolResultsOnResume', 'boundStepsOnCheckpointResume', 'crc32CheckOnCheckpointLoad',
+    'gzipCheckpointIfOver64KiB', 'pruneCheckpointsKeepLastN',
+  ]) {
+    assert.ok(checkpoint.includes(helper + '('), helper + ' must be wired in the checkpoint adapter');
+    assert.equal(loop.includes(helper), false, helper + ' must stay out of the live loop');
+  }
+  assert.doesNotMatch(loop, /\bapplyCheckpointResumeClosed\b/);
   assert.ok(loop.includes('classifyToolFailure'));
   assert.ok(loop.includes('sanitizeClientError'));
   assert.ok(loop.includes('observeAdapterLatency'));
@@ -447,4 +453,21 @@ test('3H64-K-001 live loop/generate/sse/sandbox import 3H64 + live helper names'
   const ver = read('src/routes/version.js');
   assert.ok(ver.includes('/latency'));
   assert.ok(ver.includes('adapterLatencySnapshot'));
+});
+
+test('3H64-K-002 a rollback ID cannot resume a transcript or silently start a new turn', async () => {
+  let modelCalls = 0;
+  const events = [];
+  const result = await runAgentLoop({
+    userId: 'fixture-owner', chatId: 'fixture-chat', threadId: 'fixture-thread', resumeFrom: 'fixture-thread',
+    messages: [{ role: 'user', content: 'Reanuda el turno' }],
+    client: { chat: { completions: { create: async () => { modelCalls++; throw Error('unexpected model call'); } } } },
+    onEvent: event => events.push(event),
+  });
+  assert.equal(modelCalls, 0);
+  assert.equal(result.stoppedReason, 'checkpoint_unavailable');
+  assert.equal(result.canResume, false);
+  assert.equal(result.iterations, 0);
+  assert.deepEqual(result.steps, []);
+  assert.deepEqual(events.map(e => [e.type, e.code, e.retryable]), [['error', 'checkpoint_unavailable', false]]);
 });

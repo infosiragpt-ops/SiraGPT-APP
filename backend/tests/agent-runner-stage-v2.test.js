@@ -150,7 +150,10 @@ test('stage v2: a failed result is status error; thinking events are kind thinki
 test('stage v2: default phrases for the office tools; verify_visual is a verification tool', () => {
   assert.equal(toStageEvent({ type: 'tool_call', tool: 'inspect_document' }).label, 'Leyendo el documento');
   assert.equal(toStageEvent({ type: 'tool_call', tool: 'office_edit' }).label, 'Editando el documento');
-  assert.equal(toStageEvent({ type: 'tool_call', tool: 'verify_visual' }).label, 'Comparando antes y después');
+  const check = { type: 'tool_call', tool: 'verify_visual' };
+  assert.equal(toStageEvent(check).label, STAGE_LABELS.verifying);
+  assert.equal(toStageEvent({ ...check, args: { after: 'new.docx' } }).label, STAGE_LABELS.verifying);
+  assert.equal(toStageEvent({ ...check, args: { before: 'old.docx', after: 'new.docx' } }).label, 'Comparando antes y después');
   assert.equal(STAGE_LABELS.comparing, 'Comparando antes y después');
   assert.ok(trace.VERIFY_TOOLS.has('verify_visual'));
   assert.ok(trace.VERIFY_TOOLS.has('render_preview'));
@@ -392,9 +395,17 @@ test('wiring: the chat streams + collects runner stages and persists them with t
   assert.ok(ai.indexOf('req._agentActivityTrace = agenticResult?.agentActivityTrace') < ai.indexOf('const __agenticOk = agenticStream.isHandledAgenticChatResult(agenticResult)'), 'preserve activity before success or degradation is decided');
   // AgentRunner trace first; a plain / agentic-chat turn persists its live
   // pipeline timeline (services/turn-progress) instead.
-  assert.equal((ai.match(/activityTrace: req\._agentActivityTrace \|\| req\._turnProgress\?\.toMetadata\(\{ durationMs: __firstByteAt \? __firstByteAt - __generateStartedAt : null \}\) \|\| null/g) || []).length, 2, 'both generate save paths');
+  // Inspect both the interrupted and completed call separately. They may
+  // differ in indentation or use a trailing comma in the metadata object.
+  const saves = ai.match(/const savedChat = await saveChatAndTrackUsage\([\s\S]*?\n\s*\);/g) || [];
+  assert.equal(saves.length, 2, 'both generate save paths');
+  for (const call of saves) {
+    assert.match(call, /activityTrace: req\._agentActivityTrace \|\| req\._turnProgress\?\.toMetadata\(\{\s*durationMs: __firstByteAt \? __firstByteAt - __generateStartedAt : null,?\s*\}\) \|\| null/);
+  }
   assert.match(ai, /rlhfFeedback = null, activityTrace = null \} = \{\}\) \{/);
-  assert.match(ai, /activityTrace && typeof activityTrace === 'object' && !agentRun\s*\?\s*\{ agentMetadata: activityTrace \}/);
+  assert.match(ai, /let activity = !agentRun && activityTrace && typeof activityTrace === 'object' \? activityTrace : null;/);
+  assert.match(ai, /if \(agentRun && !documentTurn\)[\s\S]*?activity = [^\n]+\.replyActivity\(/);
+  assert.match(ai, /\.\.\.\(activity \? \{ agentMetadata: activity \} : \{\}\)/);
   assert.match(ai, /_attempt \+ 1, \{ observabilityLog: persistenceLog, activityTrace, skipUsageMetering \}\)/);
 
   const index = read('src/services/agent-runner/index.js');

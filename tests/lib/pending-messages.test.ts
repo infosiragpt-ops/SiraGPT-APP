@@ -19,6 +19,8 @@ const store: Record<string, string> = {}
 beforeEach(() => {
   Object.keys(store).forEach((k) => delete store[k])
   vi.stubGlobal('localStorage', {
+    get length() { return Object.keys(store).length },
+    key: (index: number) => Object.keys(store)[index] ?? null,
     getItem: vi.fn((key: string) => store[key] ?? null),
     setItem: vi.fn((key: string, val: string) => { store[key] = val }),
     removeItem: vi.fn((key: string) => { delete store[key] }),

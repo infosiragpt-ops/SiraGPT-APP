@@ -145,20 +145,41 @@ export function isTransientPreviewHttpStatus(status: number): boolean {
 
 export const PREVIEW_TRANSIENT_RETRY_DELAYS_MS = [700, 1500, 3000, 5000, 8000] as const
 
+function waitForPreviewRetry(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted()
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort)
+      resolve()
+    }, ms)
+    function abort() {
+      clearTimeout(timer)
+      reject(signal?.reason)
+    }
+    signal?.addEventListener("abort", abort, { once: true })
+  })
+}
+
 export async function fetchWithTransientRetry(
   run: () => Promise<Response>,
-  delays: readonly number[] = PREVIEW_TRANSIENT_RETRY_DELAYS_MS,
-  sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  policy: readonly number[] | { signal: AbortSignal } = PREVIEW_TRANSIENT_RETRY_DELAYS_MS,
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void> = waitForPreviewRetry,
 ): Promise<Response> {
+  const signal = "signal" in policy ? policy.signal : undefined
+  const delays = "signal" in policy ? PREVIEW_TRANSIENT_RETRY_DELAYS_MS : policy
   for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted()
     const last = attempt >= delays.length
     try {
       const response = await run()
-      if (last || !isTransientPreviewHttpStatus(response.status)) return response
+      if (!signal?.aborted && (last || !isTransientPreviewHttpStatus(response.status))) return response
+      // A late response or the body of an intermediate 5xx is never consumed.
+      void response.body?.cancel().catch(() => {})
+      signal?.throwIfAborted()
     } catch (error) {
-      // Network drop (connection refused/reset through the proxy): retry too.
+      signal?.throwIfAborted()
       if (last || (error instanceof DOMException && error.name === "AbortError")) throw error
     }
-    await sleep(delays[attempt])
+    await sleep(delays[attempt], signal)
   }
 }

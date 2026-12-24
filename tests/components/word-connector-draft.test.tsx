@@ -24,6 +24,17 @@ describe('Word native draft persistence', () => {
   })
   afterEach(cleanup)
 
+  it('registers each editing mark once and preserves underline and custom link behavior', async () => {
+    render(<WordConnector onClose={() => {}} selectedModel="chosen" selectProvider="picked" />)
+    await waitFor(() => expect(state.editor).not.toBeNull())
+    const extensions = state.editor.extensionManager.extensions as Array<{ name: string; options: { openOnClick?: boolean } }>
+    for (const mark of ['underline', 'link']) expect(extensions.filter(ext => ext.name === mark)).toHaveLength(1)
+    expect(extensions.find(ext => ext.name === 'link')?.options.openOnClick).toBe(false)
+    act(() => { state.editor.commands.setContent('<p><a href="https://example.org"><u>Ensayo</u></a></p>') })
+    expect(state.editor.getHTML()).toContain('<u>Ensayo</u>')
+    expect(state.editor.getHTML()).toContain('href="https://example.org"')
+  })
+
   it('hydrates and renders AI updates without saving them as manual edits', async () => {
     const ref = React.createRef<React.ComponentRef<typeof WordConnector>>()
     const view = render(<WordConnector ref={ref} onClose={() => {}} selectedModel="chosen" selectProvider="picked" />)

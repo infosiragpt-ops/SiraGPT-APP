@@ -106,7 +106,8 @@ function buildCoworkSystemPrompt(userId, opts = {}) {
     }
   }
 
-  const skills = skillsRegistry.listSkills({ limit: 10 });
+  const clearance = skillsRegistry.clearanceForUser({ id: userId, plan: opts.plan });
+  const skills = skillsRegistry.listSkills({ limit: 10, clearance });
   if (skills.length > 0) {
     parts.push('### Available Skills');
     for (const skill of skills) {
@@ -216,7 +217,8 @@ async function enrichAIRequest(userId, content, opts = {}) {
     try {
       skillRuns = await skillsExecutor.executeRecommendedSkills(
         { query: String(content).slice(0, 500), tags: ['cowork', 'document'] },
-        { userId, content, prisma: opts.prisma, chatId: opts.chatId },
+        { userId, content, prisma: opts.prisma, chatId: opts.chatId,
+          userClearance: skillsRegistry.clearanceForUser({ id: userId, plan: opts.plan }) },
         { limit: 2 }
       );
     } catch (_skillErr) {
@@ -229,6 +231,7 @@ async function enrichAIRequest(userId, content, opts = {}) {
     chatId: opts.chatId,
     model: opts.model,
     memoryContext: memCtx15,
+    plan: opts.plan,
   });
 
   let deepAnalysisPrompt = '';

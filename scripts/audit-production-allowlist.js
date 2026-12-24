@@ -5,6 +5,7 @@ const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { classifyAuditReport } = require('./audit-backend-production.cjs');
+const { reportBlockedDependencies } = require('./lib/ci-dependency-annotations.cjs');
 const { auditTimeoutMs, runWithAuditRetries } = require('./lib/npm-audit-retry.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -129,6 +130,7 @@ function main() {
   for (const finding of accepted) printFinding('[audit-allowlist] accepted', finding);
 
   if (blocked.length > 0) {
+    reportBlockedDependencies('root', blocked.map((item) => item.name));
     for (const finding of blocked) printFinding('[audit-allowlist] blocked', finding);
     throw new Error(
       `${blocked.length} unallowlisted production advisories at ${config.level}+ severity`,

@@ -257,3 +257,32 @@ test('private enum-shaped error codes never cross the boundary', () => {
 
   assert.deepEqual(safeErrorFields(error), { errorName: 'error' });
 });
+
+test('document.persistence_failed retains attempt and committed booleans only', () => {
+  const { logger, records } = captureLogger();
+  const log = createGenerateLogger({ logger });
+
+  const payload = log.warn('document.persistence_failed', {
+    attempt: 1,
+    committed: false,
+    prompt: 'PRIVATE_PROMPT_SENTINEL',
+    chatId: 'chat-private-id',
+  });
+
+  assert.deepEqual(payload, {
+    event: 'ai.generate.document.persistence_failed',
+    attempt: 1,
+    committed: false,
+  });
+  assert.deepEqual(records[0].payload, payload);
+  assert.doesNotMatch(JSON.stringify(records[0]), /PRIVATE_|chat-private-id/);
+});
+
+test('document persistence failures retain an attempt and boolean only, never a filename or message', () => {
+  const fields = sanitizeGenerateFields({ attempt: 2, committed: true, filename: 'example.docx', message: 'example' });
+  assert.equal(fields.committed, true);
+  assert.equal(fields.attempt, 2);
+  assert.equal(fields.filename, undefined);
+  assert.equal(fields.message, undefined);
+  assert.equal(sanitizeGenerateFields({ committed: 'example.docx' }).committed, undefined);
+});

@@ -32,6 +32,8 @@ import apiClient, {
   type ResearchReferenceRecord,
   type ResearchTemplateRecord,
 } from "@/lib/api"
+import { useAuth } from "@/lib/auth-context-integrated"
+import { authSessionSignal } from "@/lib/authenticated-fetch"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -52,14 +54,84 @@ function downloadBlob(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
+type Selection = { organizationId: string; collectionId: string }
+type CommentDraft = { body: string; mention: string; sending: boolean }
+type UpdateDraft = (change: (draft: CommentDraft) => CommentDraft) => void
+const emptyDraft: CommentDraft = { body: "", mention: "", sending: false }
+
 export default function ResearchLibrary() {
+  const { user, sessionStatus } = useAuth()
+  if (sessionStatus !== "authenticated" || !user?.id) return null
+  return <SessionLibrary key={user.id} />
+}
+
+function SessionLibrary() {
+  const [session] = React.useState(authSessionSignal)
+  const [expired, setExpired] = React.useState(false)
   const searchParams = useSearchParams()
-  const [data, setData] = React.useState<ResearchLibraryEnvelope | null>(null)
+  const organizationId = searchParams.get("organizationId") || ""
+  const collectionId = searchParams.get("collectionId") || ""
+  const [selection, setSelection] = React.useState({ organizationId, collectionId, search: "" })
+  const select = React.useCallback((next: Selection) => {
+    setSelection(previous => ({ ...next, search: previous.organizationId === next.organizationId ? previous.search : "" }))
+  }, [])
   const [organizations, setOrganizations] = React.useState<OrganizationSummary[]>([])
-  const [organizationId, setOrganizationId] = React.useState("")
+  const [drafts, setDrafts] = React.useState(() => new Map<string, CommentDraft>())
+  const key = JSON.stringify([selection.organizationId, selection.collectionId])
+
+  React.useLayoutEffect(() => {
+    select({ organizationId, collectionId })
+  }, [organizationId, collectionId, select])
+
+  React.useLayoutEffect(() => {
+    const close = () => { setExpired(true); setDrafts(new Map()) }
+    if (session.aborted) return close()
+    session.addEventListener("abort", close)
+    return () => session.removeEventListener("abort", close)
+  }, [session])
+
+  React.useEffect(() => {
+    if (session.aborted) return
+    let cancelled = false
+    apiClient.listMyOrganizations()
+      .then(result => { if (!cancelled && !session.aborted) setOrganizations(result.items || []) })
+      .catch(() => { /* The private library is still available. */ })
+    return () => { cancelled = true }
+  }, [session])
+
+  // Kept only for this authenticated visit. A late receipt may settle its
+  // own draft even after navigation, never the draft in the visible pane.
+  const updateDraft = React.useCallback<UpdateDraft>(change => {
+    if (session.aborted) return
+    setDrafts(current => {
+      const previous = current.get(key) ?? emptyDraft
+      const draft = change(previous)
+      if (draft === previous) return current
+      const next = new Map(current)
+      if (draft.body || draft.mention || draft.sending) next.set(key, draft)
+      else next.delete(key)
+      return next
+    })
+  }, [key, session])
+
+  if (expired || session.aborted) return null
+  return <LibraryView key={key} selection={selection} select={select} session={session}
+    setSearch={search => setSelection(previous => ({ ...previous, search }))}
+    organizations={organizations} draft={drafts.get(key) ?? emptyDraft} updateDraft={updateDraft} />
+}
+
+function LibraryView({ selection, select, setSearch, session, organizations, draft, updateDraft }: {
+  selection: Selection & { search: string }
+  select: (next: Selection) => void
+  setSearch: (search: string) => void
+  session: AbortSignal
+  organizations: OrganizationSummary[]
+  draft: CommentDraft
+  updateDraft: UpdateDraft
+}) {
+  const { organizationId, collectionId, search } = selection
+  const [data, setData] = React.useState<ResearchLibraryEnvelope | null>(null)
   const [loading, setLoading] = React.useState(true)
-  const [search, setSearch] = React.useState("")
-  const [collectionId, setCollectionId] = React.useState("")
   const [selectedIds, setSelectedIds] = React.useState<string[]>([])
   const [activeReference, setActiveReference] = React.useState<ResearchReferenceRecord | null>(null)
   const [note, setNote] = React.useState("")
@@ -81,11 +153,10 @@ export default function ResearchLibrary() {
   const [shareOpen, setShareOpen] = React.useState(false)
   const [shareOrganizationId, setShareOrganizationId] = React.useState("")
   const [shareAccess, setShareAccess] = React.useState<"VIEW" | "EDIT">("EDIT")
-  const [sideTab, setSideTab] = React.useState<"reference" | "team">("reference")
+  const [sideTab, setSideTab] = React.useState<"reference" | "team">(organizationId ? "team" : "reference")
   const [comments, setComments] = React.useState<ResearchCollectionCommentRecord[]>([])
-  const [commentBody, setCommentBody] = React.useState("")
-  const [mentionUserId, setMentionUserId] = React.useState("")
   const [members, setMembers] = React.useState<OrganizationMember[]>([])
+  const mentionUserId = members.some(member => member.user?.id === draft.mention) ? draft.mention : ""
   const [commentsLoading, setCommentsLoading] = React.useState(false)
   const [canComment, setCanComment] = React.useState(false)
   const [templatesOpen, setTemplatesOpen] = React.useState(false)
@@ -95,50 +166,52 @@ export default function ResearchLibrary() {
   const [templateDescription, setTemplateDescription] = React.useState("")
   const [busy, setBusy] = React.useState<string | null>(null)
 
-  React.useEffect(() => {
-    const linkedOrganizationId = searchParams.get("organizationId") || ""
-    const linkedCollectionId = searchParams.get("collectionId") || ""
-    if (linkedOrganizationId) setOrganizationId(linkedOrganizationId)
-    if (linkedCollectionId) {
-      setCollectionId(linkedCollectionId)
-      setSideTab("team")
-    }
-  }, [searchParams])
+  const view = React.useRef({ active: false, search: "", request: 0 })
+  const current = React.useCallback(() => view.current.active && !session.aborted, [session])
+  React.useLayoutEffect(() => {
+    const state = view.current
+    state.active = true
+    return () => { state.active = false }
+  }, [])
 
   const load = React.useCallback(async () => {
+    if (!current()) return
+    const request = ++view.current.request
+    const valid = () => current() && request === view.current.request
     setLoading(true)
     try {
       const response = await apiClient.getResearchLibrary({
         limit: 100,
-        search: search.trim() || undefined,
+        search: view.current.search.trim() || undefined,
         collectionId: collectionId || undefined,
         organizationId: organizationId || undefined,
       })
+      if (!valid()) return
+      if ((response.organizationId ?? "") !== organizationId
+          || (response.scope && response.scope !== (organizationId ? "organization" : "personal"))
+          || (collectionId && !response.collections.some(item => item.id === collectionId))) {
+        throw new Error("No se pudo confirmar el espacio de la biblioteca")
+      }
       setData(response)
     } catch (error: any) {
+      if (!valid()) return
+      setData(null)
+      setSelectedIds([])
+      setActiveReference(null)
       toast.error(error?.message || "No se pudo cargar la biblioteca científica")
     } finally {
-      setLoading(false)
+      if (valid()) setLoading(false)
     }
-  }, [collectionId, organizationId, search])
+  }, [collectionId, organizationId, current])
 
-  React.useEffect(() => {
-    let cancelled = false
-    apiClient.listMyOrganizations()
-      .then((result) => { if (!cancelled) setOrganizations(result.items || []) })
-      .catch(() => { if (!cancelled) setOrganizations([]) })
-    return () => { cancelled = true }
-  }, [])
-
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
+    // Invalidate the previous search before the debounce, not at dispatch.
+    view.current.request++
+    view.current.search = search
+    setLoading(true)
     const timer = setTimeout(load, 250)
     return () => clearTimeout(timer)
-  }, [load])
-
-  React.useEffect(() => {
-    setSelectedIds([])
-    setActiveReference(null)
-  }, [collectionId, organizationId])
+  }, [load, search])
 
   const collections = data?.collections || []
   const references = data?.references || []
@@ -149,32 +222,47 @@ export default function ResearchLibrary() {
     ...(organizationId ? { organizationId } : {}),
   }
 
-  const loadTeamContext = React.useCallback(async () => {
-    if (!organizationId || !collectionId) {
+  const [collaborationDenied, setCollaborationDenied] = React.useState(false)
+  const team = Boolean(organizationId && activeCollection && !collaborationDenied)
+  const teamLoaded = React.useRef(false)
+  React.useLayoutEffect(() => {
+    if (!team || !current()) {
+      teamLoaded.current = false
       setComments([])
       setMembers([])
       setCanComment(false)
+      setCommentsLoading(false)
       return
     }
-    setCommentsLoading(true)
-    try {
-      const [commentsResult, membersResult] = await Promise.all([
-        apiClient.getResearchCollectionComments(collectionId, organizationId),
-        apiClient.listOrganizationMembers(organizationId),
-      ])
-      setComments(commentsResult.items || [])
-      setCanComment(Boolean(commentsResult.canComment))
-      setMembers(membersResult.items || [])
-    } catch (error: any) {
-      toast.error(error?.message || "No se pudo cargar la colaboración")
-    } finally {
-      setCommentsLoading(false)
+    // When returning to a collection during a pending publication, verify
+    // access afresh. Otherwise refresh only after the publication settles.
+    if (draft.sending && teamLoaded.current) return
+    let cancelled = false
+    async function loadTeam() {
+      setCommentsLoading(true)
+      try {
+        const [result, people] = await Promise.all([
+          apiClient.getResearchCollectionComments(collectionId, organizationId),
+          apiClient.listOrganizationMembers(organizationId),
+        ])
+        if (!current() || cancelled) return
+        teamLoaded.current = true
+        setComments((result.items || []).filter(row => row.organizationId === organizationId && row.collectionId === collectionId))
+        setCanComment(result.canComment === true)
+        setMembers(people.items || [])
+      } catch (error: any) {
+        if (!current() || cancelled) return
+        setComments([])
+        setMembers([])
+        setCanComment(false)
+        toast.error(error?.message || "No se pudo cargar la colaboración")
+      } finally {
+        if (current() && !cancelled) setCommentsLoading(false)
+      }
     }
-  }, [collectionId, organizationId])
-
-  React.useEffect(() => {
-    void loadTeamContext()
-  }, [loadTeamContext])
+    void loadTeam()
+    return () => { cancelled = true }
+  }, [team, collectionId, organizationId, current, draft.sending])
 
   const createCollection = async () => {
     if (!collectionName.trim()) return
@@ -185,13 +273,11 @@ export default function ResearchLibrary() {
         folder: collectionFolder.trim() || undefined,
         organizationId: organizationId || undefined,
       }) as ResearchCollectionRecord
-      setCreateOpen(false)
-      setCollectionName("")
-      setCollectionFolder("")
-      setCollectionId(created.id)
+      if (!current()) return
+      select({ organizationId, collectionId: created.id })
       toast.success("Colección creada")
-      await load()
     } catch (error: any) {
+      if (!current()) return
       toast.error(error?.message || "No se pudo crear la colección")
     } finally {
       setBusy(null)
@@ -206,7 +292,8 @@ export default function ResearchLibrary() {
         note: note.trim() || null,
         tags: tags.split(",").map((tag) => tag.trim()).filter(Boolean),
       }) as ResearchReferenceRecord
-      setActiveReference(updated)
+      if (!current()) return
+      setActiveReference(selected => selected === activeReference ? updated : selected)
       toast.success("Anotación guardada")
       await load()
     } finally {
@@ -218,6 +305,7 @@ export default function ResearchLibrary() {
     setBusy(format)
     try {
       const blob = await apiClient.exportResearchReferences({ ...selectionPayload, format })
+      if (!current()) return
       downloadBlob(blob, `siragpt-references.${format === "bibtex" ? "bib" : "ris"}`)
       toast.success(`Referencias exportadas en ${format === "bibtex" ? "BibTeX" : "RIS"}`)
     } finally {
@@ -228,7 +316,8 @@ export default function ResearchLibrary() {
   const runAudit = async () => {
     setBusy("audit")
     try {
-      setAuditResult(await apiClient.auditResearchReferences({ text: auditText, ...selectionPayload }))
+      const result = await apiClient.auditResearchReferences({ text: auditText, ...selectionPayload })
+      if (current()) setAuditResult(result)
     } finally {
       setBusy(null)
     }
@@ -238,7 +327,8 @@ export default function ResearchLibrary() {
     setBusy("graph")
     setGraphOpen(true)
     try {
-      setGraph(await apiClient.getResearchCitationGraph({ ...selectionPayload, limit: 5 }))
+      const result = await apiClient.getResearchCitationGraph({ ...selectionPayload, limit: 5 })
+      if (current()) setGraph(result)
     } finally {
       setBusy(null)
     }
@@ -249,6 +339,7 @@ export default function ResearchLibrary() {
     setBusy("conflicts")
     try {
       const result = await apiClient.getResearchReferenceConflicts() as any
+      if (!current()) return
       setConflicts(result.items || [])
     } finally {
       setBusy(null)
@@ -259,6 +350,7 @@ export default function ResearchLibrary() {
     setBusy(id)
     try {
       await apiClient.resolveResearchReferenceConflict(id, action)
+      if (!current()) return
       setConflicts((current) => current.filter((conflict) => conflict.id !== id))
       toast.success("Duplicado resuelto")
       await load()
@@ -275,10 +367,12 @@ export default function ResearchLibrary() {
       const result = syncProvider === "zotero"
         ? await apiClient.syncResearchCollectionToZotero({ ...base, apiKey: syncToken.trim(), zoteroUserId: syncUser.trim() })
         : await apiClient.syncResearchCollectionToMendeley({ ...base, accessToken: syncToken.trim() })
+      if (!current()) return
       toast.success(`${(result as any).created || 0} referencias enviadas; ${(result as any).skippedDuplicates || 0} duplicadas omitidas`)
       setSyncToken("")
       setSyncOpen(false)
     } catch (error: any) {
+      if (!current()) return
       toast.error(error?.message || "No se pudo sincronizar la colección")
     } finally {
       setBusy(null)
@@ -290,11 +384,11 @@ export default function ResearchLibrary() {
     setBusy("share")
     try {
       await apiClient.shareResearchCollection(activeCollection.id, shareOrganizationId, shareAccess)
+      if (!current()) return
       toast.success("Colección compartida con la Empresa")
-      setShareOpen(false)
-      setOrganizationId(shareOrganizationId)
-      setCollectionId(activeCollection.id)
+      select({ organizationId: shareOrganizationId, collectionId: activeCollection.id })
     } catch (error: any) {
+      if (!current()) return
       toast.error(error?.message || "No se pudo compartir la colección")
     } finally {
       setBusy(null)
@@ -302,22 +396,22 @@ export default function ResearchLibrary() {
   }
 
   const createComment = async () => {
-    if (!organizationId || !collectionId || !commentBody.trim()) return
-    setBusy("comment")
+    if (!current() || !team || !canComment || draft.sending || !draft.body.trim()) return
+    const sent = { ...draft, sending: true }
+    updateDraft(() => sent)
     try {
       await apiClient.createResearchCollectionComment(collectionId, {
         organizationId,
-        body: commentBody.trim(),
+        body: sent.body.trim(),
         mentionedUserIds: mentionUserId ? [mentionUserId] : [],
       })
-      setCommentBody("")
-      setMentionUserId("")
-      toast.success("Comentario publicado")
-      await loadTeamContext()
+      updateDraft(latest => latest === sent ? emptyDraft : { ...latest, sending: false })
+      if (current()) toast.success("Comentario publicado")
     } catch (error: any) {
+      updateDraft(latest => ({ ...latest, sending: false }))
+      if (!current()) return
+      if ([401, 403, 404].includes(error?.status)) setCollaborationDenied(true)
       toast.error(error?.message || "No se pudo publicar el comentario")
-    } finally {
-      setBusy(null)
     }
   }
 
@@ -327,8 +421,9 @@ export default function ResearchLibrary() {
     setBusy("templates")
     try {
       const result = await apiClient.getResearchTemplates(organizationId)
-      setTemplates(result.items || [])
+      if (current()) setTemplates((result.items || []).filter(item => item.organizationId === organizationId))
     } catch (error: any) {
+      if (!current()) return
       toast.error(error?.message || "No se pudieron cargar las plantillas")
     } finally {
       setBusy(null)
@@ -345,12 +440,14 @@ export default function ResearchLibrary() {
         description: templateDescription.trim() || undefined,
         query: templateQuery.trim(),
       })
+      if (!current()) return
       setTemplates((current) => [created, ...current])
       setTemplateName("")
       setTemplateDescription("")
       setTemplateQuery("")
       toast.success("Plantilla guardada para la Empresa")
     } catch (error: any) {
+      if (!current()) return
       toast.error(error?.message || "No se pudo crear la plantilla")
     } finally {
       setBusy(null)
@@ -375,18 +472,19 @@ export default function ResearchLibrary() {
       <div className="research-library overflow-hidden border border-border/60 bg-background">
         <div className="flex flex-col gap-3 border-b border-border/60 p-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <h2 className="text-lg font-semibold">{activeOrganization ? `Biblioteca de ${activeOrganization.name}` : "Referencias científicas"}</h2>
-            <p className="mt-0.5 text-sm text-muted-foreground">{activeOrganization ? "Fuentes, comentarios y plantillas compartidas por la Empresa." : "Colecciones privadas, notas, auditoría y exportación sin perder metadatos."}</p>
+            <h2 className="text-lg font-semibold">{activeOrganization ? `Biblioteca de ${activeOrganization.name}` : organizationId ? "Biblioteca compartida" : "Referencias científicas"}</h2>
+            <p className="mt-0.5 text-sm text-muted-foreground">{organizationId ? "Fuentes, comentarios y plantillas compartidas por la Empresa." : "Colecciones privadas, notas, auditoría y exportación sin perder metadatos."}</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <label className="sr-only" htmlFor="research-library-scope">Espacio de biblioteca</label>
             <select
               id="research-library-scope"
               value={organizationId}
-              onChange={(event) => { setOrganizationId(event.target.value); setCollectionId(""); setSideTab(event.target.value ? "team" : "reference") }}
+              onChange={event => select({ organizationId: event.target.value, collectionId: "" })}
               className="h-9 min-w-[190px] border border-input bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-ring"
             >
               <option value="">Mi biblioteca</option>
+              {organizationId && !activeOrganization && <option value={organizationId}>Biblioteca compartida</option>}
               {organizations.map((organization) => <option key={organization.id} value={organization.id}>{organization.name}</option>)}
             </select>
             <div className="relative min-w-[220px] flex-1 lg:w-72">
@@ -405,13 +503,13 @@ export default function ResearchLibrary() {
 
         <div className="grid min-h-[520px] lg:grid-cols-[230px_minmax(0,1fr)_300px]">
           <aside className="border-b border-border/60 p-3 lg:border-b-0 lg:border-r">
-            <button type="button" onClick={() => setCollectionId("")} className={`flex w-full items-center justify-between px-3 py-2 text-left text-sm ${!collectionId ? "bg-muted font-medium" : "hover:bg-muted/60"}`}>
+            <button type="button" onClick={() => select({ organizationId, collectionId: "" })} className={`flex w-full items-center justify-between px-3 py-2 text-left text-sm ${!collectionId ? "bg-muted font-medium" : "hover:bg-muted/60"}`}>
               <span className="flex items-center gap-2"><BookMarked className="h-4 w-4" />Todas</span><span>{data?.total || 0}</span>
             </button>
             <div className="mt-3 px-3 text-[11px] font-semibold uppercase text-muted-foreground">{organizationId ? "Colecciones de la Empresa" : "Colecciones"}</div>
             <div className="mt-1 space-y-0.5">
               {collections.map((collection) => (
-                <button key={collection.id} type="button" onClick={() => { setCollectionId(collection.id); if (organizationId) setSideTab("team") }} className={`flex w-full items-center justify-between px-3 py-2 text-left text-sm ${collectionId === collection.id ? "bg-muted font-medium" : "hover:bg-muted/60"}`}>
+                <button key={collection.id} type="button" onClick={() => { select({ organizationId, collectionId: collection.id }); if (organizationId) setSideTab("team") }} className={`flex w-full items-center justify-between px-3 py-2 text-left text-sm ${collectionId === collection.id ? "bg-muted font-medium" : "hover:bg-muted/60"}`}>
                   <span className="min-w-0 truncate">{collection.name}</span>
                   <span className="ml-2 flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
                     {organizationId && (collection._count?.comments || 0) > 0 && <span className="inline-flex items-center gap-0.5"><MessageSquare className="h-3 w-3" />{collection._count?.comments}</span>}
@@ -463,14 +561,14 @@ export default function ResearchLibrary() {
           </section>
 
           <aside className="p-4">
-            {organizationId && collectionId && (
+            {team && (
               <div className="mb-4 grid grid-cols-2 border border-border/60 p-1" role="tablist" aria-label="Detalle de colección">
                 <button type="button" role="tab" aria-selected={sideTab === "team"} onClick={() => setSideTab("team")} className={`flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs ${sideTab === "team" ? "bg-foreground text-background" : "text-muted-foreground"}`}><MessageSquare className="h-3.5 w-3.5" />Equipo</button>
                 <button type="button" role="tab" aria-selected={sideTab === "reference"} onClick={() => setSideTab("reference")} className={`flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs ${sideTab === "reference" ? "bg-foreground text-background" : "text-muted-foreground"}`}><BookMarked className="h-3.5 w-3.5" />Referencia</button>
               </div>
             )}
 
-            {organizationId && collectionId && sideTab === "team" ? (
+            {team && sideTab === "team" ? (
               <div>
                 <div className="flex items-start justify-between gap-2">
                   <div>
@@ -497,13 +595,13 @@ export default function ResearchLibrary() {
                 </div>
                 {canComment && (
                   <div className="mt-4">
-                    <textarea value={commentBody} onChange={(event) => setCommentBody(event.target.value)} rows={4} className="w-full resize-y border border-border bg-background p-2 text-sm outline-none focus:ring-2 focus:ring-ring" placeholder="Añade una decisión, observación o pregunta…" />
+                    <textarea value={draft.body} maxLength={5000} onChange={event => { const body = event.target.value; updateDraft(prev => ({ ...prev, body })) }} rows={4} className="w-full resize-y border border-border bg-background p-2 text-sm outline-none focus:ring-2 focus:ring-ring" placeholder="Añade una decisión, observación o pregunta…" />
                     <label className="mt-2 block text-[11px] font-medium text-muted-foreground" htmlFor="research-comment-mention">Mencionar a un miembro</label>
-                    <select id="research-comment-mention" value={mentionUserId} onChange={(event) => setMentionUserId(event.target.value)} className="mt-1 h-9 w-full border border-input bg-background px-2 text-xs outline-none focus:ring-2 focus:ring-ring">
+                    <select id="research-comment-mention" value={mentionUserId} onChange={event => { const mention = event.target.value; updateDraft(prev => ({ ...prev, mention })) }} className="mt-1 h-9 w-full border border-input bg-background px-2 text-xs outline-none focus:ring-2 focus:ring-ring">
                       <option value="">Sin mención</option>
                       {members.filter((member) => member.user).map((member) => <option key={member.user!.id} value={member.user!.id}>{member.user!.name} · {member.role}</option>)}
                     </select>
-                    <Button className="mt-2 w-full" onClick={() => void createComment()} disabled={!commentBody.trim() || busy === "comment"}>{busy === "comment" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <MessageSquare className="mr-2 h-4 w-4" />}Publicar comentario</Button>
+                    <Button className="mt-2 w-full" onClick={() => void createComment()} disabled={!draft.body.trim() || draft.sending}>{draft.sending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <MessageSquare className="mr-2 h-4 w-4" />}Publicar comentario</Button>
                   </div>
                 )}
               </div>
@@ -511,7 +609,7 @@ export default function ResearchLibrary() {
               <div>
                 <div className="flex items-start justify-between gap-2">
                   <h3 className="line-clamp-3 text-sm font-semibold leading-5">{activeReference.title}</h3>
-                  {activeReference.isOwned !== false && <Tooltip><TooltipTrigger asChild><Button size="icon" variant="ghost" aria-label="Eliminar referencia" onClick={async () => { await apiClient.deleteResearchReference(activeReference.id); setActiveReference(null); await load() }}><Trash2 className="h-4 w-4" /></Button></TooltipTrigger><TooltipContent>Eliminar</TooltipContent></Tooltip>}
+                  {activeReference.isOwned !== false && <Tooltip><TooltipTrigger asChild><Button size="icon" variant="ghost" aria-label="Eliminar referencia" onClick={async () => { await apiClient.deleteResearchReference(activeReference.id); if (!current()) return; setActiveReference(previous => previous === activeReference ? null : previous); await load() }}><Trash2 className="h-4 w-4" /></Button></TooltipTrigger><TooltipContent>Eliminar</TooltipContent></Tooltip>}
                 </div>
                 {activeReference.doi && <a href={`https://doi.org/${activeReference.doi}`} target="_blank" rel="noreferrer" className="mt-2 block break-all text-xs text-sky-700 hover:underline dark:text-sky-300">DOI {activeReference.doi}</a>}
                 {activeReference.isOwned === false ? (

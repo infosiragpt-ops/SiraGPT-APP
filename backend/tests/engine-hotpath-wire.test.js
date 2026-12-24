@@ -59,6 +59,38 @@ function scriptedClient(script) {
   };
 }
 
+test('checks saved data in the standalone checkpoint helper and refuses to replay by thread ID in Office', async () => {
+  const { applyCheckpointResumeClosed } = require('../src/services/agent-runner/engine-3h64');
+  const payload = { remaining: 4, messages: [{ role: 'user', content: 'Comprueba el documento' }] };
+  const saved = [];
+  const save = data => applyCheckpointResumeClosed({
+    payload: data, persist: true, remaining: 4,
+    crc32StampOnCheckpointSave: ad.crc32StampOnCheckpointSave,
+    crc32CheckOnCheckpointLoad: ad.crc32CheckOnCheckpointLoad,
+    persistFn: entry => saved.push(entry),
+  });
+  assert.equal(save(payload).ok, true);
+  assert.equal(saved.length, 1);
+  const options = { expectedCrc: saved[0].crc32 };
+  assert.equal(ad.crc32CheckOnCheckpointLoad(payload, options).ok, true);
+  assert.equal(ad.crc32CheckOnCheckpointLoad({ ...payload, remaining: 3 }, options).ok, false);
+
+  let requests = 0;
+  const events = [];
+  const result = await runAgentLoop({
+    threadId: 'unbound', resumeFrom: 'unbound', messages: payload.messages,
+    userId: 'fixture-user', chatId: 'fixture-chat',
+    client: { chat: { completions: { create: async () => { requests++; throw Error('unexpected turn'); } } } },
+    onEvent: event => events.push(event),
+  });
+  assert.equal(requests, 0);
+  assert.equal(result.stoppedReason, 'checkpoint_unavailable');
+  assert.equal(result.iterations, 0);
+  assert.equal(result.canResume, false);
+  assert.deepEqual(events.map(event => [event.type, event.code, event.retryable]),
+    [['error', 'checkpoint_unavailable', false]]);
+});
+
 test('hot-path source wires live #388 helper names (3H60 overlay may coexist)', () => {
   const loopSrc = fs.readFileSync(LOOP_PATH, 'utf8');
   const aiSrc = fs.readFileSync(AI_PATH, 'utf8');
@@ -114,7 +146,9 @@ test('hot-path source wires live #388 helper names (3H60 overlay may coexist)', 
   assert.match(loopSrc, /remainingWallClockCut/);
   assert.match(loopSrc, /compactKeepPinnedFactsAndLast3UserTurns/);
   assert.match(loopSrc, /compactNeverDropSystemPrompt/);
-  assert.match(loopSrc, /crc32CheckOnCheckpointLoad/);
+  // The loop cannot infer a conversation owner from a disk checkpoint.
+  assert.doesNotMatch(loopSrc, /hydrateSessionCheckpointClosed|applyCheckpointResumeClosed/);
+  assert.match(loopSrc, /checkpoint_unavailable/);
   assert.match(loopSrc, /classifyToolFailure/);
   assert.match(loopSrc, /sanitizeClientError/);
   assert.match(aiSrc, /detectSseGap/);

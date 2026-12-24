@@ -16,10 +16,10 @@
 # python_data), the command-line tools and the Node modules. The agent prompt
 # is built from a byte-identical copy in the backend
 # (agent-runner/sandbox-capabilities.json). The build fails unless
-# verify_env.py finds every entry AND the pytest suite in tests/ passes: one
-# functional test per library/tool/module that produces a real file and
+# verify_env.py finds every entry, the smoke_*.py proofs pass AND the pytest
+# suite in tests/ passes: every library/tool/module produces a real file and
 # reopens it, offline, as the sandbox user (tests/test_zz_catalog_coverage.py
-# fails the build when a catalog entry has no test).
+# fails the build when a catalog entry has neither a test nor a proof).
 #
 # Build (on the Docker host, see services/sandbox/DEPLOY.md):
 #   docker build -t siragpt-doc-sandbox:latest services/sandbox/runner
@@ -78,18 +78,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # the recipes promise.
 RUN sed -i 's/rights="none" pattern="\(PDF\|PS\|PS2\|PS3\|EPS\|XPS\)"/rights="read|write" pattern="\1"/' /etc/ImageMagick-6/policy.xml
 
-COPY capabilities.json verify_env.py build_manifests.py /opt/sira/
+COPY capabilities.json constraints.txt verify_env.py build_manifests.py smoke_formats.py /opt/sira/
+COPY smoke_precision.py smoke_document_toolkit.py smoke_document_interop.py smoke_document_publishing.py sira_layout.py sira_preserve.py /opt/sira/
 
 # Every Python package comes from capabilities.json (python[].pip). Binary
 # wheels only — nothing compiles inside this image, and a package that would
 # need a compiler fails the build instead of shipping half-installed. The
 # pure-Python names in python_sdist_ok have no wheel on PyPI and are the only
 # ones allowed to install from source. build_manifests.py turns the catalog
-# into the requirement/data lists this step consumes.
+# into the requirement/data lists this step consumes. constraints.txt pins
+# every package and dependency to the exact version CI tested, so a rebuild on
+# the server cannot pick up a release nobody ran the suite against.
 RUN python3 /opt/sira/build_manifests.py /tmp/sira-build \
     && pip3 install --no-cache-dir --only-binary=:all: \
          --no-binary="$(cat /tmp/sira-build/sdist-ok.txt)" \
-         -r /tmp/sira-build/requirements.txt \
+         -r /tmp/sira-build/requirements.txt -c /opt/sira/constraints.txt \
     && rm -rf /tmp/sira-build
 
 # The data the catalog promises (python_data): the spaCy language models of
@@ -97,6 +100,7 @@ RUN python3 /opt/sira/build_manifests.py /tmp/sira-build \
 # kernelspec nbclient/nbconvert need to execute notebooks.
 RUN python3 /opt/sira/build_manifests.py /tmp/sira-build \
     && pip3 install --no-cache-dir -r /tmp/sira-build/spacy-models.txt \
+    && pip3 check \
     && python3 -m nltk.downloader -q -d /usr/share/nltk_data $(cat /tmp/sira-build/nltk-data.txt) \
     # The downloader leaves corpora zipped; nltk 3.10 opens some lookups only
     # from the directory (omw-1.4) and others only from the zip (vader_lexicon),
@@ -129,17 +133,22 @@ USER sandbox
 WORKDIR /workspace
 
 # The image is only usable if everything the agent is told about works:
-# every import, binary, data set and Node module (verify_env.py), then the
-# functional suite — one real file per library/tool, produced and reopened as
-# the sandbox user, every catalog entry accounted for. The run also leaves
+# every import, binary, data set and Node module (verify_env.py), one file per
+# headline format (smoke_formats.py), the precision proofs (smoke_precision.py)
+# and the functional suite in tests/ — real files produced and reopened as the
+# sandbox user, every catalog entry accounted for. The run also leaves
 # the matplotlib font cache in /workspace/.cache: the root filesystem is
 # read-only at run time, and Docker seeds each new conversation volume
 # mounted on /workspace with this content, so the first chart of a
-# conversation does not rescan every font.
+# conversation does not rescan every font. Every other cache is dropped: it
+# would be copied into each conversation volume.
 RUN python3 /opt/sira/verify_env.py \
+    && python3 /opt/sira/smoke_formats.py /tmp/sira-smoke \
+    && python3 /opt/sira/smoke_precision.py /tmp/sira-precision \
     && PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider \
          --basetemp=/tmp/sira-tests --durations=20 /opt/sira/tests \
-    && rm -rf /tmp/sira-tests /workspace/.config/libreoffice /workspace/.local/share/jupyter/runtime
+    && rm -rf /tmp/sira-smoke /tmp/sira-precision /tmp/sira-tests /workspace/.config/libreoffice /workspace/.local/share/jupyter/runtime \
+    && find /workspace/.cache -mindepth 1 -maxdepth 1 ! -name matplotlib ! -name fontconfig -exec rm -rf '{}' +
 
 # Kept alive by the runner with `sleep infinity`; each tool call is a
 # `docker exec` with its own timeout. Nothing listens on any port and the

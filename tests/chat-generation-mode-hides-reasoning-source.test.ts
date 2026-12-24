@@ -9,11 +9,11 @@ const chatInterface = fs.readFileSync(
 )
 
 describe("generation modes hide text-reasoning controls", () => {
-  it("defines the generation-mode gate as exactly the four gen modalities", () => {
+  it("defines the generation-mode gate as exactly the three gen modalities", () => {
     assert.match(
       chatInterface,
-      /const isMediaToolActive = isImageGenerationActive \|\| isVoiceGenerationActive \|\| isMusicGenerationActive \|\| isVideoGenerationActive;/,
-      "the gate must cover Imágenes, Voz, Música and Video — and nothing else",
+      /const isMediaToolActive = isVoiceGenerationActive \|\| isMusicGenerationActive \|\| isVideoGenerationActive;/,
+      "the gate must cover Voz, Música and Video, and nothing else",
     )
     assert.doesNotMatch(
       chatInterface,

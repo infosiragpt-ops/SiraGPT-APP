@@ -15,6 +15,7 @@
 const {
   attachRedisListeners,
   createThrottledLogger,
+  disconnectRedisProducer,
   markRedisFailure,
   reconnectDelay,
 } = require('../agents/redis-resilience');
@@ -142,31 +143,45 @@ async function publishEvent(
 
 /**
  * Create a dedicated subscriber for one run. Calls `onEvent(envelope)` for each
- * live message. Returns `{ close }` to tear it down (unsubscribe + quit).
- * Returns null when Redis is not configured (caller falls back to replay-only).
+ * live message. The connection is dedicated, so closing it also unsubscribes.
+ * An unavailable broker must never hold up durable replay indefinitely.
  */
-async function createRunSubscriber(runId, onEvent, { env = process.env } = {}) {
-  const conn = newConnection('codex-pubsub-sub', env);
+async function createRunSubscriber(runId, onEvent, { env = process.env, signal, connection } = {}) {
+  if (signal?.aborted) return null;
+  const conn = connection || newConnection('codex-pubsub-sub', env);
   if (!conn) return null;
   const channel = channelFor(runId);
-  conn.on('message', (chan, message) => {
-    if (chan !== channel) return;
+  let closed = false;
+  function message(chan, raw) {
+    if (closed || chan !== channel) return;
     let envelope;
-    try { envelope = JSON.parse(message); } catch { return; }
+    try { envelope = JSON.parse(raw); } catch { return; }
     try { onEvent(envelope); } catch { /* consumer error must not kill the sub */ }
-  });
-  try {
-    await conn.subscribe(channel);
-  } catch (err) {
-    try { conn.disconnect(); } catch { /* ignore */ }
-    return null;
   }
-  return {
-    close: async () => {
-      try { await conn.unsubscribe(channel); } catch { /* ignore */ }
-      try { conn.disconnect(); } catch { /* ignore */ }
-    },
-  };
+  function close() {
+    if (closed) return;
+    closed = true;
+    conn.off('message', message);
+    // This dedicated socket has no other subscriptions. Retiring it is an
+    // expected close, not an outage of the process-wide queue.
+    try { disconnectRedisProducer(conn); } catch { /* already closed */ }
+  }
+  conn.on('message', message);
+  let cancel;
+  const abandoned = new Promise(resolve => { cancel = () => resolve(false); });
+  signal?.addEventListener('abort', cancel, { once: true });
+  const timeout = setTimeout(cancel, 2_000);
+  timeout.unref?.();
+  try {
+    const ready = Promise.resolve(conn.subscribe(channel)).then(() => true);
+    if (await Promise.race([ready, abandoned]) && !signal?.aborted) return { close };
+  } catch { /* The caller continues in replay-only mode. */ }
+  finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', cancel);
+  }
+  close();
+  return null;
 }
 
 /** Test/shutdown hook: drop the shared publisher connection. */

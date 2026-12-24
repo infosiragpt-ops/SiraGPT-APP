@@ -7,14 +7,61 @@ export LC_ALL=C
 REPO=/home/user/SiraGPT-APP
 DEPLOY=/home/user/deployments/iliagpt
 LOCK=/tmp/siragpt-publish.lock
+SHARED_LOCK="$DEPLOY/.siragpt-publish.lock"
 ORIGIN=https://siragpt.com
 exec 3>&1
-die() { printf '[publish] %s\n' "$1" >&3; exit 1; }
+SHARED_LOCK_OWNED=0; LOCK_OWNED=0; DEGRADED_GUARD_WRITTEN=0; LOCK_TOKEN=''
+release_shared_lock_if_owned() {
+  if [[ ${SHARED_LOCK_OWNED:-0} == 1 && -n ${SHARED_LOCK:-} && ! -L $SHARED_LOCK && ! -e $SHARED_LOCK/degraded ]]; then
+    rm -f "$SHARED_LOCK/owner" && rmdir "$SHARED_LOCK" || return 1
+    SHARED_LOCK_OWNED=0
+  fi
+}
+die() {
+  if [[ ${LOCK_OWNED:-0} == 0 ]]; then release_shared_lock_if_owned || true; fi
+  printf '[publish] %s\n' "$1" >&3
+  exit "${2:-1}"
+}
 [[ $# == 2 && $1 =~ ^[0-9a-f]{40}$ && $2 =~ ^[0-9a-f]{40}$ ]] || die 'Two full lowercase commit SHAs are required.'
 TARGET=$1; PREVIOUS=$2
 [[ $TARGET != "$PREVIOUS" ]] || die 'Target is already the expected live release.'
 [[ -d $REPO && -d $DEPLOY && ! -L $REPO && ! -L $DEPLOY ]] || die 'Unexpected Lenovo paths.'
-mkdir "$LOCK" 2>/dev/null || die 'Another publication owns the lock; do not remove it automatically.'
+[[ ! -L $SHARED_LOCK && ! -L $LOCK ]] || die 'Lock path must not be a symbolic link.' 2
+if [[ -n ${SIRAGPT_LOCK_TOKEN:-} ]]; then
+  [[ $SIRAGPT_LOCK_TOKEN =~ ^[0-9a-f]{32,64}$ ]] || die 'Inherited shared lock token is invalid.' 1
+  [[ -d $SHARED_LOCK && ! -L $SHARED_LOCK ]] || die 'Inherited shared lock directory is absent.' 1
+  [[ ! -e $SHARED_LOCK/degraded ]] || die 'Production lock is in DEGRADED state; run verified recovery before publishing.' 2
+  [[ -f $SHARED_LOCK/owner && ! -L $SHARED_LOCK/owner ]] || die 'Shared lock owner receipt is missing.' 1
+  owner_token=$(awk -F= '$1=="token"{sub(/^[^=]*=/,"");print;exit}' "$SHARED_LOCK/owner") || die 'Failed to read shared lock owner receipt.' 1
+  [[ $owner_token == "$SIRAGPT_LOCK_TOKEN" ]] || die 'Inherited shared lock token does not match active owner.' 1
+  LOCK_TOKEN=$SIRAGPT_LOCK_TOKEN
+  SHARED_LOCK_OWNED=0
+else
+  [[ ! -e $SHARED_LOCK/degraded ]] || die 'Production lock is in DEGRADED state; run verified recovery before publishing.' 2
+  if ! mkdir "$SHARED_LOCK" 2>/dev/null; then
+    [[ ! -e $SHARED_LOCK/degraded ]] || die 'Production lock is in DEGRADED state; run verified recovery before publishing.' 2
+    die 'Another publication or rollback owns the shared lock; do not remove it automatically.' 1
+  fi
+  LOCK_TOKEN=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \t\r\n') || { rmdir "$SHARED_LOCK" 2>/dev/null || true; die 'Failed to generate lock ownership token.' 1; }
+  [[ $LOCK_TOKEN =~ ^[0-9a-f]{32}$ ]] || { rmdir "$SHARED_LOCK" 2>/dev/null || true; die 'Invalid generated lock ownership token.' 1; }
+  owner_tmp=$(mktemp "$SHARED_LOCK/.tmp.XXXXXX") || { rmdir "$SHARED_LOCK" 2>/dev/null || true; die 'Failed to allocate shared lock owner receipt.' 1; }
+  if ! printf 'token=%s\nholder=publish-reviewed\npid=%s\nstarted_at=%s\ntarget=%s\nprevious=%s\n' \
+       "$LOCK_TOKEN" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$TARGET" "$PREVIOUS" > "$owner_tmp" \
+     || ! chmod 600 "$owner_tmp" || ! mv "$owner_tmp" "$SHARED_LOCK/owner"; then
+    rm -f "$owner_tmp"
+    rmdir "$SHARED_LOCK" 2>/dev/null || true
+    die 'Failed to persist shared lock owner receipt.' 1
+  fi
+  SHARED_LOCK_OWNED=1
+fi
+if [[ -n ${SIRAGPT_LOCK_TOKEN:-} && ${SIRAGPT_LEGACY_LOCK_HELD:-0} == 1 ]]; then
+  owner_legacy=$(awk -F= '$1=="legacy_lock_held"{sub(/^[^=]*=/,"");print;exit}' "$SHARED_LOCK/owner") || die 'Failed to read delegated legacy lock flag from owner receipt.' 1
+  [[ $owner_legacy == 1 && -d $LOCK && ! -L $LOCK ]] || die 'Delegated legacy lock receipt or directory is missing or unsafe.' 1
+  LOCK_OWNED=0
+else
+  mkdir "$LOCK" 2>/dev/null || die 'Another publication owns the lock; do not remove it automatically.'
+  LOCK_OWNED=1
+fi
 ACTIVATED=0; ENV_CHANGED=0; BACKUP=''; LOG=/dev/null
 COMPOSE=(docker compose -p iliagpt -f "$DEPLOY/compose.yaml" --env-file "$DEPLOY/.env")
 checkout_clean() {
@@ -70,7 +117,7 @@ wait_release() {
   return 1
 }
 finish() {
-  local status=$? rollback_ok=1
+  local status=$? rollback_ok=1 critical_degraded=0 degraded_tmp='' actual_reason=''
   trap - EXIT INT TERM HUP
   set +e
   if [[ $status != 0 ]]; then
@@ -82,11 +129,37 @@ finish() {
         "${COMPOSE[@]}" -f "$BACKUP/rollback.yaml" up -d --no-deps --no-build --pull never backend && wait_release "$PREVIOUS" || rollback_ok=0
       else rollback_ok=0; fi
       if [[ $rollback_ok == 1 ]]; then printf '[publish] Failed; previous release restored and verified.\n' >&3;
-      else printf '[publish] CRITICAL: rollback verification failed; manual recovery required.\n' >&3; status=2; fi
-    elif [[ $rollback_ok != 1 ]]; then printf '[publish] CRITICAL: release metadata restoration failed.\n' >&3; status=2;
+      else printf '[publish] CRITICAL: rollback verification failed; manual recovery required.\n' >&3; critical_degraded=1; status=2; fi
+    elif [[ $rollback_ok != 1 ]]; then printf '[publish] CRITICAL: release metadata restoration failed.\n' >&3; critical_degraded=1; status=2;
     else printf '[publish] Stopped before activation.\n' >&3; fi
   fi
-  rmdir "$LOCK" || status=2
+  if [[ $critical_degraded == 1 ]]; then
+    if [[ -n ${SHARED_LOCK:-} && -d ${SHARED_LOCK:-} && ! -L ${SHARED_LOCK:-} ]]; then
+      degraded_tmp=$(mktemp "$SHARED_LOCK/.tmp.XXXXXX") && \
+        printf 'status=degraded\nholder=publish-reviewed\nphase=finish\nreason=rollback_or_metadata_verification_failed\ntarget=%s\nprevious=%s\nbackup=%s\npid=%s\ntimestamp=%s\n' \
+          "${TARGET:-unknown}" "${PREVIOUS:-unknown}" "${BACKUP:-unknown}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$degraded_tmp" && \
+        chmod 600 "$degraded_tmp" && mv "$degraded_tmp" "$SHARED_LOCK/degraded" || rm -f "${degraded_tmp:-}"
+    fi
+    printf '[publish] CRITICAL: retaining publication locks in DEGRADED state until verified recovery.\n' >&3
+  else
+    if [[ ${DEGRADED_GUARD_WRITTEN:-0} == 1 && -n ${SHARED_LOCK:-} && -f ${SHARED_LOCK:-}/degraded && ! -L ${SHARED_LOCK:-}/degraded ]]; then
+      actual_reason=$(awk -F= '$1=="reason"{sub(/^[^=]*=/,"");print;exit}' "$SHARED_LOCK/degraded" 2>/dev/null)
+      if [[ $actual_reason == activation_in_progress ]]; then
+        rm -f "$SHARED_LOCK/degraded" || status=2
+      else
+        status=2
+      fi
+    fi
+    if [[ $status != 2 && ( -z ${SHARED_LOCK:-} || ! -e ${SHARED_LOCK:-}/degraded ) ]]; then
+      if [[ ${LOCK_OWNED:-0} == 1 ]]; then rmdir "$LOCK" || status=2; fi
+      if [[ ${SHARED_LOCK_OWNED:-0} == 1 && -n ${SHARED_LOCK:-} && ! -L ${SHARED_LOCK:-} ]]; then
+        rm -f "$SHARED_LOCK/owner" && rmdir "$SHARED_LOCK" || status=2
+      fi
+    else
+      status=2
+      printf '[publish] CRITICAL: retaining publication locks because degraded marker persists.\n' >&3
+    fi
+  fi
   exit "$status"
 }
 trap finish EXIT
@@ -148,6 +221,16 @@ while read -r service expected_image; do
 done < "$BACKUP/rollback.images"
 grep -E '^(GIT_COMMIT|SIRAGPT_VERSION)=' "$DEPLOY/.env" > "$BACKUP/preactivation.keys" || true
 cmp -s "$BACKUP/release.keys" "$BACKUP/preactivation.keys" || die 'Release metadata changed during the build.'
+if [[ -d $SHARED_LOCK && ! -L $SHARED_LOCK ]]; then
+  degraded_tmp=$(mktemp "$SHARED_LOCK/.tmp.XXXXXX") || die 'Failed to allocate activation crash-guard.'
+  if ! printf 'status=degraded\nholder=publish-reviewed\nphase=activation_in_progress\nreason=activation_in_progress\ntarget=%s\nprevious=%s\nbackup=%s\npid=%s\ntimestamp=%s\n' \
+       "$TARGET" "$PREVIOUS" "$BACKUP" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$degraded_tmp" \
+     || ! chmod 600 "$degraded_tmp" || ! mv "$degraded_tmp" "$SHARED_LOCK/degraded"; then
+    rm -f "$degraded_tmp"
+    die 'Failed to persist activation crash-guard.'
+  fi
+  DEGRADED_GUARD_WRITTEN=1
+fi
 ENV_CHANGED=1
 write_release_keys "$BACKUP/target.keys"
 ACTIVATED=1

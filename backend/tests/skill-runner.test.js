@@ -34,6 +34,116 @@ function mockD() {
 }
 const D = mockD();
 
+function searchClient(create) {
+  return { openai: { chat: { completions: { create } } } };
+}
+
+test('the bundled search rejects a web veto and private queries before asking the client', async () => {
+  const { execute } = require('../src/skills/web_search/handler');
+  const system = mockD();
+  system.get().skills.set('web_search', { id: 'web_search', capabilities: ['net:outbound:llm'], execute });
+  let calls = 0;
+  const ctx = searchClient(async () => { calls++; return { choices: [] }; });
+  const veto = { ...ctx, disableWebSearch: true };
+  const args = { query: 'noticias solares' };
+  assert.equal((await runner.runSkill('web_search', args, veto, system)).ok, false);
+  assert.equal((await execute(args, veto)).error, 'web_search_disabled');
+  assert.equal((await execute({ query: 'Sin buscar en la web, resume esta pregunta' }, ctx)).error, 'web_search_disabled');
+  for (const query of ['https://atlas.example.org/private?region=fixture', 'a@example.org', 'token=fixture', 'localhost']) {
+    const answer = await runner.runSkill('web_search', { query }, ctx, system);
+    assert.equal(answer.result?.error, 'private_or_url_query');
+  }
+  assert.equal(calls, 0);
+});
+
+test('bundled search preserves distinct public documents and cleans metadata before counting the limit', async () => {
+  const { execute } = require('../src/skills/web_search/handler');
+  const url = 'https://atlas.example.org/report?ref=';
+  const sources = ['http://localhost/', url + 'A&token=fixtureValue', url + 'A',
+    url + 'A&utm_source=mail', url + 'B#fragment', url + 'C'].map(link => ({
+    title: 'Report ?access_token=fixtureValue', snippet: 'Evidence ?password=fixtureValue',
+    url: link, source: 'Atlas', date: '2025-03-21', raw: 'fixtureValue',
+  }));
+  let calls = 0;
+  const ctx = searchClient(async input => {
+    calls++;
+    assert.equal(input.messages.at(-1).content, 'Busca en la web quién dijo «no buscar en la web»');
+    return { choices: [{ message: { content: JSON.stringify({ sources }) } }] };
+  });
+  const result = await execute({ query: 'Busca en la web quién dijo «no buscar en la web»', k: 2 }, ctx);
+  assert.equal(calls, 1);
+  assert.deepEqual(result.sources.map(s => s.url), [url + 'A', url + 'B']);
+  assert.equal(result.sources[0].date, '2025-03-21');
+  assert.equal(result.sources[0].source, 'Atlas');
+  assert.match(result.sources[0].snippet, /Evidence/);
+  assert.doesNotMatch(JSON.stringify(result), /fixtureValue|localhost|fragment|utm_source/);
+  assert.deepEqual((await execute({ query: 'noticias' }, searchClient(async () => ({ choices: [] })))).sources, []);
+});
+
+test('bundled search observes both Stop signals and ignores late responses from a non-cooperative client', async () => {
+  const { execute } = require('../src/skills/web_search/handler');
+  const ask = { query: 'noticias solares' };
+  const stopped = new AbortController();
+  stopped.abort();
+  let calls = 0;
+  await assert.rejects(execute(ask, {
+    ...searchClient(async () => { calls++; return { choices: [] }; }), signal: stopped.signal,
+  }), { name: 'AbortError' });
+  assert.equal(calls, 0);
+  for (const stopParent of [true, false]) {
+    const controller = new AbortController();
+    const step = new AbortController();
+    const entered = Promise.withResolvers();
+    const late = Promise.withResolvers();
+    const ctx = searchClient((_, opts) => { calls++; entered.resolve(opts?.signal); return late.promise; });
+    const pending = execute(ask, { ...ctx, signal: controller.signal, callSignal: step.signal })
+      .then(() => 'completed', err => err.name);
+    const signal = await entered.promise;
+    (stopParent ? controller : step).abort();
+    const outcome = await Promise.race([pending, new Promise(resolve => setImmediate(() => resolve('still pending')))]);
+    if (stopParent) late.resolve({ choices: [] });
+    else late.reject(new Error('late provider failure'));
+    assert.equal(outcome, 'AbortError');
+    assert.equal(signal?.aborted, true);
+    assert.equal((stopParent ? step : controller).signal.aborted, false);
+  }
+  assert.equal(calls, 2);
+});
+
+test('an explicit web veto applies to individual and chained skill calls, retaining local summaries', async () => {
+  const system = mockD();
+  const calls = [];
+  const publicIds = ['web_search', 'read_url', 'openalex_search', 'crossref_verify', 'weather', 'sunat_peru'];
+  for (const id of [...publicIds, 'summarize']) {
+    system.get().skills.set(id, {
+      id, capabilities: ['net:outbound'], execute: async args => { calls.push([id, args]); return { id }; },
+    });
+  }
+  const options = { ctx: { clearance: 'enterprise', disableWebSearch: true } };
+  const single = runner.buildRunSkillTool(options, system);
+  const pipeline = runner.buildRunSkillPipelineTool(options, system);
+  const url = 'https://example.org/atlas';
+  for (const skillId of publicIds) {
+    assert.equal(single.__allowedSkillIds.includes(skillId), false);
+    assert.equal(pipeline.__allowedSkillIds.includes(skillId), false);
+    const attempt = await single.execute({ skillId, args: { url } }, { disableWebSearch: false });
+    assert.equal(attempt.ok, false);
+    assert.match(attempt.error, /skill_not_allowed/);
+  }
+  const indirect = await pipeline.execute({ steps: [
+    { skillId: 'echo', args: { msg: url } },
+    { skillId: 'summarize', args: { url: { $fromStep: 0, path: ['result', 'echoed'] } } },
+  ] }, { disableWebSearch: false });
+  assert.equal(indirect.ok, false);
+  assert.equal(indirect.stoppedAt, 1);
+  assert.deepEqual(calls, []);
+  const local = await single.execute({ skillId: 'summarize', args: { source: 'archivo-ficticio' } });
+  assert.equal(local.ok, true);
+  const normal = runner.buildRunSkillTool({ ctx: { clearance: 'enterprise' } }, system);
+  assert.equal((await normal.execute({ skillId: 'read_url', args: { url } })).ok, true);
+  assert.deepEqual(calls, [['summarize', { source: 'archivo-ficticio' }], ['read_url', { url }]]);
+});
+
 describe('policyModeForClearance', () => {
   test('enterprise/paid → main, others → sandbox', () => {
     assert.equal(runner.policyModeForClearance('enterprise'), 'main');

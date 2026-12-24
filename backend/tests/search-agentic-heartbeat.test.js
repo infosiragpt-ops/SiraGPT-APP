@@ -31,6 +31,7 @@ stub('services/searchBrain/agenticBatch', {
     });
     if (signal.aborted) return;
     yield { type: 'summary', markdown: '## Resultado' };
+    yield { type: 'done', stats: { totalCollected: 0, dedupedCount: 0, selectedCount: 0 } };
   },
 });
 const router = require('../src/routes/search-agentic');

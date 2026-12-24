@@ -39,13 +39,10 @@ function IconStub(name: string) {
 }
 
 // UI primitives — minimal pass-throughs.
-vi.mock('@/components/ui/input', () => ({
-  Input: (props: any) => <input {...props} />,
-}))
 vi.mock('@/components/ui/dialog', () => ({
   Dialog: ({ children }: any) => <div>{children}</div>,
   DialogContent: ({ children, position, className, ...props }: any) => (
-    <div data-position={position || 'center'} className={className} {...props}>
+    <div data-position={position || 'center'} className={className} data-chat-search-dialog={props['data-chat-search-dialog']}>
       {children}
     </div>
   ),
@@ -57,6 +54,9 @@ vi.mock('@/components/ui/thinking-indicator', () => ({
 }))
 
 const searchChatsMock = vi.fn()
+vi.mock('@/lib/auth-context-integrated', () => ({
+  useAuth: () => ({ user: { id: 'owner' }, isAuthenticated: true }),
+}))
 const listProjectsMock = vi.fn()
 const { selectChatMock } = vi.hoisted(() => ({ selectChatMock: vi.fn() }))
 vi.mock('@/lib/api', () => ({
@@ -74,7 +74,7 @@ vi.mock('@/lib/chat-context-integrated', () => {
   // Stable identity across renders: the dialog's result effect depends on
   // `chats`, so a fresh array per render would loop forever.
   const CHATS = [
-    { id: 'c-local', title: 'Plan de tesis local', updatedAt: '2026-08-20T10:00:00Z', messages: [] },
+    { id: 'c-local', userId: 'owner', title: 'Plan de tesis local', updatedAt: '2026-08-20T10:00:00Z', messages: [] },
   ]
   // The dialog reads the list-only context (useChatList) so token flushes
   // of the open chat never re-render it; useChat stays mocked for parity.
@@ -167,8 +167,6 @@ describe('ChatSearchDialog full-text search wiring', () => {
     const titleRows = screen.getAllByText((_, element) =>
       element?.textContent === 'Tesis metodología' &&
       element.tagName === 'DIV' && element.className.includes('truncate')
-        ? true
-        : undefined
     )
     expect(titleRows.length).toBe(1)
     expect(screen.getByText('Asesoría')).toBeInTheDocument()
@@ -206,8 +204,6 @@ describe('ChatSearchDialog full-text search wiring', () => {
         element?.textContent === 'Plan de tesis local' &&
         element.tagName === 'DIV' &&
         element.className.includes('truncate')
-          ? true
-          : undefined
       )
     ).toBeInTheDocument()
   })
@@ -276,8 +272,9 @@ describe('ChatSearchDialog full-text search wiring', () => {
     const input = screen.getByRole('textbox')
     fireEvent.change(input, { target: { value: 'metodología' } })
 
-    // Debounce settles and the request starts: the recents from the empty
-    // query are still on screen, but the dialog must report it is searching.
+    // While the request is pending, neither pointer nor keyboard may
+    // select the recent conversation that belonged to the empty query.
+    expect(screen.queryByText('Plan de tesis local')).toBeNull()
     await act(async () => {
       vi.advanceTimersByTime(300)
     })
@@ -312,6 +309,47 @@ describe('ChatSearchDialog full-text search wiring', () => {
     expect(selectChatMock).toHaveBeenCalledWith('c-1')
   })
 
+  it('cancels on close, ignores a late answer and never reissues the old query on reopen', async () => {
+    let resolveSearch!: (value: unknown) => void
+    searchChatsMock.mockImplementationOnce(() => new Promise(resolve => { resolveSearch = resolve }))
+    const view = render(<ChatSearchDialog open onOpenChange={vi.fn()} />)
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'demora' } })
+    await act(async () => { vi.advanceTimersByTime(300) })
+    const signal = searchChatsMock.mock.calls[0][1].signal as AbortSignal
+    expect(signal.aborted).toBe(false)
+    view.rerender(<ChatSearchDialog open={false} onOpenChange={vi.fn()} />)
+    expect(signal.aborted).toBe(true)
+    await act(async () => {
+      resolveSearch({ query: 'demora', results: [{ chatId: 'c-old', chatTitle: 'Anterior' }] })
+    })
+    view.rerender(<ChatSearchDialog open onOpenChange={vi.fn()} />)
+    await act(async () => { vi.advanceTimersByTime(300) })
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    expect(screen.queryByText('Anterior')).toBeNull()
+    expect(screen.getByText('Plan de tesis local')).toBeInTheDocument()
+    expect(searchChatsMock).toHaveBeenCalledTimes(1)
+    expect(selectChatMock).not.toHaveBeenCalled()
+  })
+
+  it('never repeats a settled query on a late projects update, and clears stale results immediately', async () => {
+    let resolveProjects!: (value: unknown) => void
+    listProjectsMock.mockImplementationOnce(() => new Promise(resolve => { resolveProjects = resolve }))
+    searchChatsMock.mockResolvedValue({ results: [{ chatId: 'c-found', chatTitle: 'Otro chat' }] })
+    render(<ChatSearchDialog open onOpenChange={vi.fn()} />)
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'norte' } })
+    await act(async () => { vi.advanceTimersByTime(300) })
+    expect(screen.getByText('Otro chat')).toBeInTheDocument()
+    await act(async () => { resolveProjects([{ id: 'project-1', name: 'Empresa Norte' }]) })
+    await act(async () => { vi.advanceTimersByTime(300) })
+    expect(screen.getByTestId('icon-list')).toBeInTheDocument()
+    expect(searchChatsMock).toHaveBeenCalledTimes(1)
+    fireEvent.change(input, { target: { value: '' } })
+    expect(screen.queryByText('Otro chat')).toBeNull()
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(selectChatMock).toHaveBeenCalledWith('c-local')
+  })
+
   it('renders loaded recents without calling the server when the query is empty', async () => {
     render(<ChatSearchDialog open onOpenChange={vi.fn()} />)
 
@@ -325,7 +363,7 @@ describe('ChatSearchDialog full-text search wiring', () => {
 
   it('centers the command-palette dialog and always shows a close control', async () => {
     const onOpenChange = vi.fn()
-    render(<ChatSearchDialog open onOpenChange={onOpenChange} />)
+    await act(async () => { render(<ChatSearchDialog open onOpenChange={onOpenChange} />) })
 
     const dialog = document.querySelector('[data-chat-search-dialog="1"]')
     expect(dialog).toBeTruthy()

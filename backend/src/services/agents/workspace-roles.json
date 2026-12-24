@@ -1,0 +1,9 @@
+{
+  "builder": {"tier": "power", "maxTokens": 8192, "temperature": 0.3, "tools": ["read", "write", "edit", "glob", "grep", "web_search", "web_fetch"]},
+  "code-reviewer": {"tier": "eco", "maxTokens": 4096, "temperature": 0.2, "tools": ["read", "glob", "grep", "web_search"]},
+  "crm-builder": {"tier": "power", "maxTokens": 8192, "temperature": 0.25, "tools": ["read", "write", "edit", "glob", "grep", "web_search", "web_fetch"]},
+  "enterprise-builder": {"tier": "power", "maxTokens": 8192, "temperature": 0.25, "tools": ["read", "write", "edit", "glob", "grep", "web_search", "web_fetch"]},
+  "erp-builder": {"tier": "power", "maxTokens": 8192, "temperature": 0.22, "tools": ["read", "write", "edit", "glob", "grep", "web_search", "web_fetch"]},
+  "hr-builder": {"tier": "power", "maxTokens": 8192, "temperature": 0.25, "tools": ["read", "write", "edit", "glob", "grep", "web_search"]},
+  "researcher": {"tier": "eco", "maxTokens": 8192, "temperature": 0.1, "tools": ["web_search", "web_fetch"]}
+}

@@ -5,23 +5,23 @@
  * "/" at the start of the chat input, listing the available "/<command>"
  * shortcuts. Selecting one inserts the command prefix into the input.
  *
- * Today's commands:
- *   /goal <descripción>   →  Runs the research-agent autonomous loop
- *                            (continues working through phases until the
- *                            goal is met — paper search + browser visits +
- *                            screenshot analysis + decision/refine cycle).
+ * Commands use the same queue and permissions as ordinary chat turns.
  *
  * The component is intentionally framework-light: it doesn't manage the
  * textarea focus or DOM itself, it just reports back via onCommandPick.
  */
 
 import * as React from "react"
-import { Target, Search, FileText, ScrollText } from "lucide-react"
+import { Target, Search, FileText } from "lucide-react"
 
+import { SkillGlyph } from "@/components/chat/skills-menu"
 import type { ChatSkillSummary } from "@/lib/api"
 
+import type { ComposerCommand } from "@/lib/chat/composer-command"
+export { parseSlashPrefix } from "@/lib/chat/composer-command"
+
 export type SlashCommand = {
-  id: string
+  id: ComposerCommand
   label: string
   /** Short description shown under the label. */
   description: string
@@ -34,21 +34,21 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   {
     id: "goal",
     label: "Goal",
-    description: "Encadena agente de investigación hasta cumplir el objetivo (papers, web, screenshots, decisiones).",
+    description: "Trabaja por pasos en un objetivo y deja el resultado en este chat.",
     insert: "/goal ",
     icon: <Target className="h-4 w-4" />,
   },
   {
     id: "research",
     label: "Research",
-    description: "Búsqueda científica en arXiv + Semantic Scholar + OpenAlex + PubMed + Europe PMC.",
+    description: "Busca en índices científicos públicos y compara los estudios.",
     insert: "/research ",
     icon: <Search className="h-4 w-4" />,
   },
   {
     id: "summarize",
     label: "Summarize",
-    description: "Resume documentos adjuntos o el último mensaje.",
+    description: "Resume archivos adjuntos, un texto o la última respuesta del chat.",
     insert: "/summarize ",
     icon: <FileText className="h-4 w-4" />,
   },
@@ -193,7 +193,7 @@ export function SlashCommandMenu({ open, filter, onCommandPick, onClose, skills 
                     highlighted ? "bg-accent" : "hover:bg-accent/50"
                   }`}
                 >
-                  <ScrollText aria-hidden="true" className="h-4 w-4 shrink-0 text-foreground/80" />
+                  <SkillGlyph skill={item.skill} />
                   <span className="min-w-0 flex-1 truncate text-sm text-foreground">{item.skill.name}</span>
                   <span className="hidden max-w-[55%] truncate text-xs text-muted-foreground sm:block">{item.skill.description}</span>
                 </button>
@@ -255,22 +255,4 @@ export function detectSlashFilter(input: string): string | null {
   // or another character), the user has moved past the slash-menu phase.
   if (rest.length > m[0].length) return null
   return m[0]
-}
-
-/**
- * Strips the leading "/<command> " prefix from a message and returns it,
- * along with the command id. Returns null when the message has no such
- * prefix or the command is unknown.
- *
- *   parseSlashPrefix("/goal investigate X") → { command: "goal", remainder: "investigate X" }
- *   parseSlashPrefix("/goal")               → { command: "goal", remainder: "" }
- *   parseSlashPrefix("hello")               → null
- */
-export function parseSlashPrefix(input: string): { command: string; remainder: string } | null {
-  const m = input.match(/^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/)
-  if (!m) return null
-  const id = m[1].toLowerCase()
-  const known = SLASH_COMMANDS.some((c) => c.id === id)
-  if (!known) return null
-  return { command: id, remainder: m[2] || "" }
 }

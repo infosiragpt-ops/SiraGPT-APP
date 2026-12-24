@@ -36,6 +36,7 @@
  */
 
 const { listAgents, AGENTS_BY_ID } = require("./agentic-kernel");
+const { pictureRequest } = require("../media/media-request");
 
 const PRIMARY_INTENTS = Object.freeze([
   "text_answer",
@@ -419,7 +420,7 @@ function matchesWebAppAsk(lc) {
 }
 
 function matchesImageAsk(lc) {
-  return /\b(genera(?:r|me)?|crea(?:r|me)?|haz(?:me)?|disena(?:r|me)?|diseña(?:r|me)?|p[oó]ntame|dibuja(?:me)?)\s+(?:una?\s+)?(?:imagen|foto|ilustraci[oó]n|render|wallpaper|logo)/i.test(lc);
+  return pictureRequest(lc).asks;
 }
 
 function matchesVideoAsk(lc) {

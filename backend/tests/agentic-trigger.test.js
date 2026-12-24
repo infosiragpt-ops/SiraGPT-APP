@@ -180,3 +180,18 @@ test('descriptive colors are not fuzzy document edits, including prefaced visual
     assert.equal(isDocumentEditRequest(prompt), true, prompt);
   }
 });
+
+test('with nothing but pictures there is no document to edit, unless the words name one', () => {
+  const { isDocumentEditRequest } = require('../src/services/agents/agentic-trigger');
+  const photo = [{ id: 'a', name: 'ejercicio.png', mimeType: 'image/png' }];
+  const report = [{ id: 'b', name: 'informe.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }];
+  for (const text of ['corrige el ejercicio de la foto', 'completa la tabla', 'agrega 2 ejemplos más']) {
+    assert.equal(isDocumentEditRequest(text, photo), false, text);
+    assert.equal(isDocumentEditRequest(text, [...photo, ...report]), isDocumentEditRequest(text), text);
+  }
+  for (const text of ['pon esta imagen en la portada del word', 'agrega la foto al documento']) {
+    assert.equal(isDocumentEditRequest(text, photo), true, text);
+  }
+  // «correcta» is not «corregir»: the owner's question asked for an answer.
+  assert.equal(isDocumentEditRequest('de la imagen qie te di cual es la respuesta correcta del documento?', report), false);
+});

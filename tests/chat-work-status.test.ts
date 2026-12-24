@@ -39,7 +39,7 @@ describe("chat work status", () => {
 
   it("uses a yellow waiting state only for permission, approval, or a decision panel", () => {
     assert.equal(
-      resolveChatWorkStatus({ lastAssistant: { agentPermission: { id: "p1" } } }),
+      resolveChatWorkStatus({ lastAssistant: { agentPermission: { id: "p1", permissionId: "perm-live" } } }),
       "needs_reply",
     )
     assert.equal(
@@ -110,7 +110,7 @@ describe("chat decision request", () => {
     )
   })
 
-  it("marks Permitir ahora as the recommended permission option", () => {
+  it("requires an explicit decision without preselecting a permission", () => {
     const request = extractChatDecisionRequest({
       agentPermission: { permissionId: "perm-1", name: "shell", humanDescription: "npm install" },
     })
@@ -118,7 +118,8 @@ describe("chat decision request", () => {
     assert.equal(request?.permissionId, "perm-1")
     assert.equal(request?.questions[0]?.text.includes("shell"), true)
     assert.equal(request?.questions[0]?.options[0]?.id, "allow")
-    assert.equal(request?.questions[0]?.options[0]?.recommended, true)
+    assert.equal(request?.questions[0]?.options.some(o => o.recommended), false)
+    assert.equal(request?.allowSkip, false)
     assert.equal(request?.questions[0]?.options[0]?.label, "Permitir ahora")
   })
 
@@ -189,5 +190,60 @@ describe("chat decision request", () => {
       { role: "user", content: "web" },
     ])
     assert.equal(request, null)
+  })
+})
+
+describe("foreground outcome and explicit permission scope", () => {
+  it("never reports transport completion as the success of a failed or interrupted task", () => {
+    for (const status of ["failed", "interrupted", "cancelled"]) {
+      for (const lastAssistant of [{ agentRun: { status } }, { agentMetadata: JSON.stringify({ version: 1, status, steps: [] }) }]) {
+        assert.equal(resolveChatWorkStatus({ streamStatus: "done", lastAssistant }), status === "failed" ? "error" : "idle")
+        assert.equal(resolveChatWorkStatus({ streamStatus: "streaming", lastAssistant, lastMessageRole: "USER" }), "working")
+      }
+    }
+  })
+
+  it("offers reusable permission only for eligible reads with a server grant", () => {
+    for (const name of ["host_bash", "web_fetch", "web_search", "git_workflow", "mcp__local__change"]) {
+      for (const allowChatScope of [true, false, undefined]) {
+        const card = extractChatDecisionRequest({ agentPermission: { permissionId: "prompt", name, allowChatScope } })
+        const ids = card!.questions[0].options.map(option => option.id)
+        assert.deepEqual(ids, name.startsWith("web_") && allowChatScope ? ["allow", "always_allow_in_chat", "deny"] : ["allow", "deny"])
+      }
+    }
+  })
+
+  it("shows the intended file or public host without leaking arbitrary arguments", () => {
+    const card = (args: unknown) => extractChatDecisionRequest({
+      agentPermission: { name: "write_file", permissionId: "prompt", args: JSON.stringify(args) },
+    })
+    assert.equal(card({ path: "files/Informe.docx", data: "demo" })?.permissionTarget, "files/Informe.docx")
+    assert.equal(card({ url: "https://docs.example.org/x?query=demo" })?.permissionTarget, "docs.example.org")
+    for (const args of [{ url: "https://docs.example.org?token=demo" }, { path: "private/.env" }, { command: "demo" }]) {
+      assert.equal(card(args)?.permissionTarget, undefined)
+      assert.ok(!JSON.stringify(card(args)).includes("demo"))
+    }
+  })
+})
+
+describe("memory approval", () => {
+  const build = (name: string, args: unknown) => extractChatDecisionRequest({
+    agentPermission: { name, args, permissionId: "once", allowChatScope: true },
+  })
+  it("shows only the exact proposal in a one-shot card", () => {
+    for (const name of ["memory_write", "memory_forget", "workspace_memory"]) {
+      const request = build(name, JSON.stringify({ text: "Me gusta el jazz", query: "dato interno", path: "archivo" }))
+      assert.equal(request?.memoryPreview, "Me gusta el jazz")
+      assert.equal(request?.permissionTarget, undefined)
+      assert.deepEqual(request?.questions[0].options.map(x => x.id), ["allow", "deny"])
+      assert.doesNotMatch(JSON.stringify(request), /dato interno|archivo/)
+    }
+  })
+  it("cannot approve a missing, unreadable or incomplete value", () => {
+    for (const args of [null, '{"text":"cortado', {}, { text: "x".repeat(401) }, { text: "dato\u202eoculto" }]) {
+      const request = build("memory_write", args)
+      assert.equal(request?.memoryPreview, undefined)
+      assert.deepEqual(request?.questions[0].options.map(x => x.id), ["deny"])
+    }
   })
 })

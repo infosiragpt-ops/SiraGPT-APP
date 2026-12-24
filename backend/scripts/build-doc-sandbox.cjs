@@ -10,7 +10,7 @@ const result = spawnSync(process.execPath, [tsc, '-p', path.join(backend, 'tscon
 if (result.error) { process.stderr.write('No se pudo ejecutar TypeScript.\n'); process.exit(1); }
 if (result.status !== 0) process.exit(result.status || 1);
 if (!typeCheck) {
-  for (const relative of ['agent/prompts', 'validation/validator.py']) {
+  for (const relative of ['agent/prompts', 'validation/validator.py', 'shared']) {
     const source = path.join(backend, 'src/modules/doc-sandbox', relative);
     if (fs.existsSync(source)) fs.cpSync(source, path.join(backend, 'dist/doc-sandbox', relative), { recursive: true });
   }

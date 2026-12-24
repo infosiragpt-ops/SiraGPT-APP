@@ -1,4 +1,5 @@
 const { isSoftwareBuildRequest, isExplicitDocumentRequest } = require('./software-build-intent');
+const { isReadOnlyDocumentReview, isReviewOnlyRequest, asksForDocumentAdvice } = require('../document-editing/review-intent');
 const { classifyAttachmentKinds } = require('./agentic-execution-profile');
 
 function transcriptionToFileFormat(text) {
@@ -13,7 +14,7 @@ const SHEET_RE = /\b(excel|xlsx|spreadsheet|tabla|tabular|kpi|dashboard|f[oó]rm
 const DECK_RE = /\b(ppt|pptx|powerpoint|presentaci[oó]n|slides?|diapositivas?|pitch|defensa|exposici[oó]n|deck)\b/i;
 const PDF_RE = /\b(pdf|certificado|formulario|imprimible|constancia|recibo)\b/i;
 const LONG_DELIVERABLE_RE = /\b(extenso|profesional|completo|detallado|profund[oa]|acad[eé]mic[oa]|investigaci[oó]n|an[aá]lisis|estrategia|plan de negocio|consultor[ií]a|entregable)\b/i;
-const TRANSCRIPTION_RE = /\b(transcrib(?:e|ir|eme|irme|iendo|irlo|irla|elo|ela)?|transcripci[oó]n|transcribe|transcript|transcription)\b/i;
+const TRANSCRIPTION_RE = /\b(tran?s?cr[ií]b\w*|tran?s?cr[ií]p(?:ci[oó]n|cion|t\w*)?|trnadscr\w*|trnasc\w*|transcirb\w*|trasncri\w*|transcip\w*|trancip\w*|transcrb\w*|trascr[ií](?:b|p)\w*|transcript(?:ion)?)\b/i;
 const EXPLICIT_WORD_OUTPUT_RE = /\b(?:en|como|a|formato)\s+(?:un\s+|una\s+|el\s+|la\s+)?(?:word|docx|documento\s+word)\b|\b(?:word|docx|documento\s+word)\b/i;
 const EXPLICIT_SHEET_OUTPUT_RE = /\b(?:en|como|a|formato)\s+(?:un\s+|una\s+|el\s+|la\s+)?(?:excel|xlsx|spreadsheet|hoja\s+de\s+c[aá]lculo)\b|\b(?:excel|xlsx|spreadsheet)\b/i;
 const EXPLICIT_DECK_OUTPUT_RE = /\b(?:en|como|a|formato)\s+(?:un\s+|una\s+|el\s+|la\s+)?(?:ppt|pptx|power\s*point|powerpoint|presentaci[oó]n|diapositivas?)\b|\b(?:ppt|pptx|power\s*point|powerpoint)\b/i;
@@ -41,7 +42,7 @@ const SOURCE_MAP_CHAT_RE = /\b(?:mapa\s+de\s+fuentes|fuentes?\s+por\s+(?:archivo
 
 function isAttachedFactQuestion(requestText, files = []) {
   if (!Array.isArray(files) || files.length === 0) return false;
-  if (hasExplicitDocumentOutputRequest(requestText)) return false;
+  if (hasExplicitDocumentOutputRequest(requestText) || asksForDocumentAdvice(requestText)) return false;
   const text = normalizeIntentText(requestText);
   return /\b(?:documento|archivo|adjunto|word|docx|excel|xlsx|pdf|pptx|presentacion)\b/.test(text)
     && /\b(?:cual(?:es)?|quien(?:es)?|cuanto|cuanta|cuantos|cuantas|donde|cuando|por que|como se llama|que (?:es|fue|fecha|numero|nombre))\b/.test(text);
@@ -231,6 +232,9 @@ function attachmentKindsFrom(files = [], fileMetadata = []) {
 function classifyMode(requestText, estimatedWords, format, files = [], options = {}) {
   if (options.transcriptionOnly || options.chatOnlyDirective) return 'chat_only';
   if (isAttachedFactQuestion(requestText, files)) return 'chat_only';
+  // “El Word” may name the source. A comparison is not a request for an
+  // automatic Word just because the file format is mentioned.
+  if (Array.isArray(files) && files.length && isReviewOnlyRequest(options.userRequest || requestText)) return 'chat_only';
   if (isSoftwareBuildRequest(requestText) && !isExplicitDocumentRequest(requestText)) {
     return 'chat_only';
   }
@@ -244,6 +248,10 @@ function classifyMode(requestText, estimatedWords, format, files = [], options =
     || EXPLICIT_SHEET_OUTPUT_RE.test(requestText)
     || EXPLICIT_DECK_OUTPUT_RE.test(requestText)
     || EXPLICIT_PDF_OUTPUT_RE.test(requestText);
+  // "Revisa y dime los riesgos" asks for feedback. A word like "resumen"
+  // inside the question must not force an automatic Word on policy rebuild.
+  if (Array.isArray(files) && files.length && !explicitOutput && !explicitFileFormat
+    && isReadOnlyDocumentReview(options.userRequest || requestText)) return 'chat_only';
   // "resume el Word adjunto en el chat" is an explicit chat answer, even
   // if a source-preserving edit heuristic would otherwise fire.
   if (/\ben\s+el\s+chat\b/i.test(requestText) && !explicitOutput) {
@@ -374,6 +382,7 @@ function buildDocumentDeliveryPolicy({
     transcriptionToFile,
     chatOnlyDirective,
     fileMetadata,
+    userRequest: displayGoal || goal,
   });
   const tableSignals = SHEET_RE.test(text);
   const complexity = detectComplexity(text, estimated);

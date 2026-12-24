@@ -9,6 +9,7 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const { documentArtifactId } = require('../document-artifact-reference');
 const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
@@ -17,7 +18,7 @@ const { promisify } = require('util');
 const { Document, Packer, Paragraph, HeadingLevel, TextRun, Table, TableRow, TableCell, Header, Footer, ImageRun, AlignmentType, BorderStyle, WidthType, ShadingType, PageNumber, PageBreak } = require('docx');
 const PizZip = require('pizzip');
 const PptxGenJS = require('pptxgenjs');
-const PDFDocument = require('pdfkit');
+const { buildPdf, verifyPdfText } = require('./report-pdf');
 const ExcelJS = require('exceljs');
 const { renderPreview } = require('../doc-preview');
 const { generateSectionContent, fallbackBlock, generateSpreadsheetContent } = require('./content');
@@ -39,10 +40,18 @@ const {
   normalizeResearchSources,
   researchSourcesToReferenceBriefs,
 } = require('./research-artifact-input');
+const { workbookInput, workbookTitle, badTable } = require('./workbook-input');
+const { createDocumentProgress } = require('./document-progress');
+const { auditResearchPackage } = require('./research-package');
+const { buildResearchDocx } = require('./research-docx');
 const { buildGroundedResearchPptxPlan } = require('./research-pptx-plan');
 const {
   MAX_SIMULTANEOUS_DOCUMENTS,
 } = require('../../config/document-batch-limits');
+const { pastedTable } = require('./markdown-table');
+const { parseSourceContentBlocks, sourceBody } = require('./source-blocks');
+const { expectedContent, readWordContent, readHtmlContent } = require('./source-integrity');
+const { documentDiagnostics } = require('./document-diagnostics');
 const { writeJsonAtomic } = require('../../utils/atomic-json-write');
 
 const execFileAsync = promisify(execFile);
@@ -148,75 +157,6 @@ function stripResearchEvidenceContract(prompt = '') {
   return String(prompt || '')
     .replace(/\n\s*CONTRATO DE EVIDENCIA CIENT[IÍ]FICA:[\s\S]*$/i, '')
     .trim();
-}
-
-function parseSourceContentBlocks(sourceContent = '') {
-  const lines = String(sourceContent || '').replace(/\r\n/g, '\n').split('\n');
-  const blocks = [];
-  let paragraph = [];
-  const flushParagraph = () => {
-    const text = paragraph.join(' ').replace(/\s+/g, ' ').trim();
-    if (text) blocks.push({ type: 'paragraph', text });
-    paragraph = [];
-  };
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const raw = lines[i] || '';
-    const line = raw.trim();
-    if (!line) {
-      flushParagraph();
-      continue;
-    }
-
-    const heading = line.match(/^(#{1,6})\s+(.+)$/);
-    if (heading) {
-      flushParagraph();
-      blocks.push({ type: 'heading', level: Math.min(3, heading[1].length), text: heading[2].trim() });
-      continue;
-    }
-
-    const bullet = line.match(/^[-*]\s+(.+)$/);
-    if (bullet) {
-      flushParagraph();
-      blocks.push({ type: 'bullet', text: bullet[1].trim() });
-      continue;
-    }
-
-    const numbered = line.match(/^\d+[.)]\s+(.+)$/);
-    if (numbered) {
-      flushParagraph();
-      blocks.push({ type: 'bullet', text: numbered[1].trim() });
-      continue;
-    }
-
-    if (line.includes('|') && (line.match(/\|/g) || []).length >= 2) {
-      flushParagraph();
-      const tableLines = [];
-      while (i < lines.length) {
-        const candidate = (lines[i] || '').trim();
-        if (!candidate || !candidate.includes('|') || (candidate.match(/\|/g) || []).length < 2) break;
-        tableLines.push(candidate);
-        i += 1;
-      }
-      i -= 1;
-      const rows = tableLines
-        .filter((row) => !/^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/.test(row))
-        .map((row) => row.replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim()));
-      if (rows.length >= 2) {
-        const width = Math.max(...rows.map((row) => row.length));
-        const normalized = rows.map((row) => Array.from({ length: width }, (_, idx) => row[idx] || ''));
-        blocks.push({ type: 'table', headers: normalized[0], rows: normalized.slice(1) });
-      } else {
-        paragraph.push(line);
-      }
-      continue;
-    }
-
-    paragraph.push(line);
-  }
-
-  flushParagraph();
-  return blocks.length ? blocks : [{ type: 'paragraph', text: String(sourceContent || '').trim() }];
 }
 
 function inferFormulaBlocks(prompt = '') {
@@ -327,6 +267,8 @@ function buildDocxMarkdown(plan) {
     `% ${documentDate}`,
     '',
   ];
+
+  if (plan.draft) lines.push('**Plantilla para completar**', '');
 
   // Static, viewer-safe index for long-form documents only. Short documents
   // (a "200 palabras" request plans 1-2 sections) skip straight to content.
@@ -497,8 +439,11 @@ function titleFromPrompt(prompt, fallback = 'Documento profesional') {
   // When the user explicitly says "sobre X", X is the topic. Stop before
   // audience/style/inclusion clauses so those delivery conditions cannot
   // become the filename or cover title.
-  const explicitTopic = source.match(/\b(?:sobre|about)\s+(.+?)(?=\s+(?:para\s+(?:(?:un|una|el|la|los|las)\s+)?(?:directorio|directivos?|ejecutivos?|estudiantes?|clientes?|inversionistas?|equipo)|dirigid[oa]s?\s+a|debe\s+incluir|que\s+incluya|incluye|sin\s+inventar|con\s+(?:un|una|estilo))\b|[.?!]|$)/i);
-  if (explicitTopic?.[1]?.trim()) source = explicitTopic[1].trim();
+  const explicitTopic = source.match(/\b(?:sobre|about)\s+(.+?)(?=\s+(?:para\s+(?:(?:un|una|el|la|los|las)\s+)?(?:directorio|directivos?|ejecutivos?|estudiantes?|clientes?|inversionistas?|equipo)|dirigid[oa]s?\s+a|debe\s+incluir|que\s+incluya|incluye|sin\s+inventar|con\s+(?:un|una|estilo))\b|[.?!](?=\s|$)|$)/i);
+  const subject = explicitTopic?.[1]?.trim();
+  // A second sentence of delivery instructions belongs to the brief.
+  // Keep full stops inside a name, a version or a decimal.
+  source = subject || source.split(/[.?!;]\s+(?=(?:inclu[yi]\w*|debe[nr]?\b|agrega\w*|a[nñ]ad\w*|utiliza\w*|usa\b|con\s+(?:notas|tablas|im[aá]genes)|include\b|add\b|use\b))/i, 1)[0];
   const clean = source
     // Length directives describe the ASK, not the topic ("en 200 palabras").
     .replace(/\b(?:en|de)\s+\d{1,5}\s*(?:palabras|words|p[áa]ginas?|pages?)\b/gi, ' ')
@@ -507,11 +452,12 @@ function titleFromPrompt(prompt, fallback = 'Documento profesional') {
     .replace(/\b(?:por\s*favor|porfa(?:vor)?|gracias|please)\b/gi, ' ')
     .replace(/\bde\s+(?:forma|manera)\s+(?:muy\s+)?\w+\b/gi, ' ')
     .replace(/\bcient[ií]fic[oa](?=\s+de\b)/gi, ' ')
-    .replace(/\b(?:muy\s+)?(?:profesionali?(?:smo)?|profe\w*|bonito|bien\s+(?:elaborad[oa]|hech[oa])|executive|ejecutiv[oa]|minimalis\w*|corporativ[oa]|acad[eé]mic[oa])\b/gi, ' ')
+    .replace(/\b(?:muy\s+)?(?:profesionali?(?:smo)?|bonito|bien\s+(?:elaborad[oa]|hech[oa])|executive|ejecutiv[oa]|minimalis\w*|corporativ[oa]|acad[eé]mic[oa])\b/gi, match => subject ? match : ' ')
     .replace(/\bpara\s+(?:un\s+|una\s+|el\s+|la\s+|los\s+|las\s+)?(?:directorio|directivos?|ejecutivos?|estudiantes?|clientes?|inversionistas?|equipo)\b/gi, ' ')
     .replace(/\b(?:sobre|about)\s*$/gi, ' ')
-    .replace(/\b(cr[eé]a(?:me|nos)?|crear|genera(?:me|nos)?|generar|haz(?:me|nos)?|hacer|dame|prepara(?:me|nos)?|elabora(?:me|nos)?|en un|una|un|word|excel|powerpoint|power\s*point|ppt|pptx|xlsx|docx|pdf|documento|presentaci[oó]n|deck)\b/gi, ' ')
+    .replace(/\b(cr[eé]a(?:me|nos)?|crear|genera(?:me|nos)?|generar|haz(?:me|nos)?|hacer|dame|prepara(?:me|nos)?|elabora(?:me|nos)?|en un|una|un|word|excel|powerpoint|power\s*point|ppt|pptx|xlsx|docx|pdf|documento|presentaci[oó]n|deck)\b/gi, match => subject ? match : ' ')
     .replace(/\s+/g, ' ')
+    .replace(/^[\s.,;:!?]+|[\s.,;:!?]+$/g, '')
     .trim();
   if (!clean) return fallback;
   let title = clean;
@@ -530,7 +476,7 @@ function titleFromPrompt(prompt, fallback = 'Documento profesional') {
   }
   while (parts.length > 1) {
     const tail = parts[parts.length - 1].toLowerCase().replace(/[.,;:]+$/g, '');
-    if (tail.length > 4 && !weakTail.has(tail)) break;
+    if (!weakTail.has(tail)) break;
     parts = parts.slice(0, -1);
   }
   title = parts.join(' ').replace(/[.,;:]+$/g, '') || clean.slice(0, 90);
@@ -540,6 +486,7 @@ function titleFromPrompt(prompt, fallback = 'Documento profesional') {
 function titleFromSourceContent(sourceContent = '', fallback = 'Contenido convertido') {
   const lines = String(sourceContent || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const heading = lines.find((line) => /^#{1,6}\s+/.test(line)) || lines[0] || '';
+  if (heading.includes('|') && !heading.startsWith('#')) return 'Datos de la tabla';
   const clean = heading
     .replace(/^#{1,6}\s+/, '')
     .replace(/^\d+[.)]?\s*/, '')
@@ -924,7 +871,7 @@ function buildAiRiskProfessionalBlueprint(plan) {
 }
 
 function buildProfessionalWordBlueprint(plan) {
-  if (plan?.format !== 'docx') return null;
+  if (plan?.format !== 'docx' || plan.sourceContent) return null;
   if (isAiRiskRequest(plan.userRequest || plan.title || '')) return buildAiRiskProfessionalBlueprint(plan);
   return null;
 }
@@ -1007,13 +954,29 @@ function sectionBudgetForWords(wordTarget) {
   return null; // large asks keep the full template skeleton
 }
 
-function buildPlan({ prompt, format, template, complexity = 'standard', referenceFiles = [], outline = [], researchSources = [] }) {
+function buildPlan({ prompt, format, template, complexity = 'standard', referenceFiles = [], outline = [], researchSources = [], researchExport, suppliedContent }) {
   const rawUserRequest = extractUserDocumentRequest(prompt);
-  const sourceContent = extractSourceContent(rawUserRequest);
-  const userRequest = stripResearchEvidenceContract(stripSourceContent(rawUserRequest));
-  const title = sourceContent
-    ? titleFromSourceContent(sourceContent, 'Contenido convertido')
-    : titleFromPrompt(userRequest, template === 'academic' ? 'Informe académico profesional' : 'Documento profesional');
+  const body = typeof suppliedContent === 'string' ? suppliedContent.trim() : '';
+  const supplied = researchExport ? '' : body || extractSourceContent(rawUserRequest);
+  const request = stripResearchEvidenceContract(stripSourceContent(rawUserRequest));
+  const research = normalizeResearchSources(researchSources);
+  const pasted = !researchExport && !supplied && !research.length && !referenceFiles?.length && !outline?.length
+    && ['docx', 'html', 'pdf', 'csv', 'md', 'markdown'].includes(format) ? pastedTable(request) : null;
+  const sourceContent = supplied || pasted?.source || '';
+  const userRequest = pasted?.source ? pasted.request : request;
+  const researchTitle = research.length && !sourceContent
+    ? researchExport?.title || userRequest.match(/\beditable titulad[oa]\s+["“]([^\n]{1,160})["”](?:\s+con exactamente \d+ diapositivas en total)?\./i)?.[1]
+    : '';
+  const researchQuery = research.length
+    ? researchExport?.query ?? (userRequest.match(/^Consulta cient[ií]fica original:\s*(.+)$/im)?.[1]?.trim() || '')
+    : '';
+  const fallbackTitle = format === 'pptx'
+    ? (template === 'business' ? 'Resumen ejecutivo' : 'Presentación')
+    : (template === 'academic' ? 'Informe académico profesional' : 'Documento profesional');
+  const heading = sourceContent.match(/^#\s+([^\r\n]{1,120})(?:\r?\n|$)/)?.[1]?.trim();
+  const title = researchTitle || heading || pasted?.title || (pasted?.source ? 'Datos de la tabla'
+    : sourceContent ? titleFromSourceContent(sourceContent, 'Contenido convertido')
+      : titleFromPrompt(pasted?.request ?? userRequest, fallbackTitle));
   const normalizedReferenceFiles = normalizeReferenceFiles(referenceFiles);
   const baseSections = {
     // 'Portada' / 'Anexos' removed: they shipped as empty meta-sections the
@@ -1027,11 +990,15 @@ function buildPlan({ prompt, format, template, complexity = 'standard', referenc
   };
   const sections = baseSections[template] || baseSections.premium;
   const approvedOutline = normalizeArtifactOutline(outline);
-  const normalizedResearchSources = normalizeResearchSources(researchSources);
+  const researchReport = format === 'docx' && research.length > 0 && !sourceContent
+    && normalizedReferenceFiles.every(file => file.id.startsWith('research-'));
+  const hasEvidence = researchReport || (format === 'pptx' && research.length > 0);
   let plannedSections = approvedOutline.length
     ? [...approvedOutline]
-    : sourceContent ? ['Contenido convertido'] : [...sections];
-  if (!approvedOutline.length) {
+    : researchReport ? ['Resumen ejecutivo', 'Pregunta y alcance', 'Método de búsqueda', 'Síntesis de la evidencia',
+      'Limitaciones', 'Conclusiones y recomendaciones']
+      : sourceContent ? ['Contenido convertido'] : [...sections];
+  if (!approvedOutline.length && !researchReport) {
     for (const section of inferPromptSections(userRequest)) {
       plannedSections = addUniqueSection(plannedSections, section);
     }
@@ -1042,9 +1009,11 @@ function buildPlan({ prompt, format, template, complexity = 'standard', referenc
   // Honour an explicit length request BEFORE padding with reference material:
   // "en 200 palabras" must not fan out into an 8-section template skeleton.
   // Prompt-inferred sections (the user's own outline) survive the cut first.
-  const wordTarget = sourceContent ? null : parseRequestedLength(userRequest);
-  const slideTarget = sourceContent ? null : parseRequestedSlides(userRequest);
-  const presentationBrief = format === 'pptx' ? buildDeterministicPresentationBrief(userRequest) : undefined;
+  const wordTarget = sourceContent || hasEvidence ? null : parseRequestedLength(userRequest);
+  const slideTarget = sourceContent ? null : researchExport?.slideCount
+    || (researchTitle && Number(userRequest.match(/con exactamente (\d+) diapositivas en total/i)?.[1]))
+    || parseRequestedSlides(userRequest);
+  const presentationBrief = format === 'pptx' && !researchExport ? buildDeterministicPresentationBrief(userRequest) : undefined;
   const sectionBudget = sectionBudgetForWords(wordTarget);
   if (!approvedOutline.length && sectionBudget && plannedSections.length > sectionBudget) {
     const userSections = inferPromptSections(userRequest);
@@ -1058,7 +1027,7 @@ function buildPlan({ prompt, format, template, complexity = 'standard', referenc
     }
     plannedSections = keep.length > 0 ? keep : plannedSections.slice(0, sectionBudget);
   }
-  if (!approvedOutline.length && normalizedReferenceFiles.length > 0) {
+  if (!approvedOutline.length && !researchReport && normalizedReferenceFiles.length > 0) {
     plannedSections = addUniqueSection(plannedSections, 'Material de referencia incorporado');
   }
   const uploadedReferenceBriefs = normalizedReferenceFiles
@@ -1072,7 +1041,7 @@ function buildPlan({ prompt, format, template, complexity = 'standard', referenc
   // their visible PPTX references use only structured metadata. This prevents
   // untrusted instructions embedded in abstracts from reaching slide copy.
   const referenceBriefs = [
-    ...researchSourcesToReferenceBriefs(normalizedResearchSources),
+    ...researchSourcesToReferenceBriefs(research),
     ...uploadedReferenceBriefs,
   ];
   return {
@@ -1082,17 +1051,20 @@ function buildPlan({ prompt, format, template, complexity = 'standard', referenc
     template,
     complexity,
     outlineApproved: approvedOutline.length > 0,
+    researchQuery,
+    researchReport,
+    structuredExport: Boolean(researchExport),
     sourceContent,
     wordTarget,
     slideTarget,
     presentationBrief,
-    formulaBlocks: sourceContent ? [] : inferFormulaBlocks(userRequest),
+    formulaBlocks: sourceContent || hasEvidence ? [] : inferFormulaBlocks(userRequest),
     sections: plannedSections,
     referenceFiles: normalizedReferenceFiles.map(({ excerpt, ...file }) => file),
     referenceBriefs,
-    researchSources: normalizedResearchSources,
-    researchEvidenceTable: buildResearchEvidenceTable(normalizedResearchSources),
-    researchSourceLabels: normalizedResearchSources.map((source) => source.label),
+    researchSources: research,
+    researchEvidenceTable: buildResearchEvidenceTable(research),
+    researchSourceLabels: research.map((source) => source.label),
     slidePlan: buildPptxContentPlan({
       title,
       prompt: userRequest,
@@ -1104,12 +1076,12 @@ function buildPlan({ prompt, format, template, complexity = 'standard', referenc
     qualityTargets: {
       minTechnicalScore: MIN_TECHNICAL_SCORE,
       minQualityScore: MIN_QUALITY_SCORE,
-      typography: template === 'academic' ? 'APA 7 / Times New Roman' : 'Executive sans-serif',
-      palette: template === 'business' ? 'navy-cyan' : template === 'academic' ? 'navy-cream' : 'premium-neutral',
-      requiredSections: [...inferPromptSections(userRequest), ...inferProfessionalSections(userRequest, complexity)]
+      typography: researchReport ? 'Arial' : template === 'academic' ? 'APA 7 / Times New Roman' : 'Executive sans-serif',
+      palette: researchReport ? 'navy-blue' : template === 'business' ? 'navy-cyan' : template === 'academic' ? 'navy-cream' : 'premium-neutral',
+      requiredSections: hasEvidence ? [...plannedSections] : [...inferPromptSections(userRequest), ...inferProfessionalSections(userRequest, complexity)]
         .reduce((acc, section) => addUniqueSection(acc, section), []),
-      requiredTerms: inferRequiredTerms(userRequest),
-      professionalBlueprint: isAiRiskRequest(userRequest) ? 'ai-risk-professional-brief' : null,
+      requiredTerms: hasEvidence ? [] : inferRequiredTerms(userRequest),
+      professionalBlueprint: format === 'docx' && !hasEvidence && !sourceContent && isAiRiskRequest(userRequest) ? 'ai-risk-professional-brief' : null,
     },
   };
 }
@@ -1187,7 +1159,9 @@ function validateDocx(buffer, expected = {}) {
   const entries = zipEntries(buffer);
   const documentXml = zipText(buffer, 'word/document.xml');
   const headerFooter = entries.some((e) => /^word\/header\d+\.xml$/.test(e)) && entries.some((e) => /^word\/footer\d+\.xml$/.test(e));
-  const xmlText = documentXml.replace(/<[^>]+>/g, ' ');
+  const xmlText = documentXml.replace(/<[^>]+>/g, ' ')
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
   const normalizedText = normalizeForQuality(xmlText);
   const paragraphCount = (documentXml.match(/<w:p\b/g) || []).length;
   const tableCount = (documentXml.match(/<w:tbl\b/g) || []).length;
@@ -1201,13 +1175,14 @@ function validateDocx(buffer, expected = {}) {
     zipOpen: entries.length > 5,
     contentTypes: entries.includes('[Content_Types].xml'),
     documentXml: documentXml.includes('<w:document'),
-    headings: (documentXml.match(/Heading[1-6]/g) || []).length >= (expected.minHeadings || 2),
+    ...readWordContent(documentXml, expected),
+    headings: (documentXml.match(/Heading[1-6]/g) || []).length >= (expected.minHeadings ?? 2),
     table: tableCount >= (expected.minTables ?? 1),
     paragraphs: paragraphCount >= (expected.minParagraphs || 6),
     media: !expected.requiresImage || entries.some((e) => e.startsWith('word/media/')),
     headerFooter: !expected.requiresHeaderFooter || headerFooter,
     toc: !expected.requiresToc || documentXml.includes('TOC') || (expected.acceptsManualToc && /\bindice\b/.test(normalizedText)),
-    references: !expected.requiresReferences || /Referencias|References|APA/i.test(documentXml),
+    references: !expected.requiresReferences || /Referencias|References|Bibliograf[íi]a|APA/i.test(documentXml),
     formulaContent: !expected.requiresFormula || hasFormulaContent,
     requiredSections: missingSections.length === 0,
     requiredTerms: missingTerms.length === 0,
@@ -1383,19 +1358,24 @@ function validateText(buffer, format, expected = {}) {
   const isCsv = format === 'csv';
   const isHtml = format === 'html';
   const isMd = format === 'md' || format === 'markdown';
-  const lines = text.trim().split(/\r?\n/).filter(Boolean);
-  const headerColumns = (lines[0] || '').split(',').length;
+  const rows = isCsv ? require('../../utils/csv').parseCsv(text, { headers: false }).rows : [];
+  const headerColumns = rows[0]?.length || 0;
   const checks = isCsv ? {
-    notEmpty: text.length > (expected.minChars || 120),
-    header: headerColumns >= (expected.minColumns || 2),
-    rows: lines.length >= (expected.minRows || 2),
-    table: lines.every((line) => line.includes(',')),
-    structure: lines.slice(1).every((line) => line.split(',').length >= Math.min(headerColumns, 2)),
+    notEmpty: text.length > (expected.minChars ?? 0),
+    header: headerColumns >= (expected.minColumns || 2) && rows[0].every(cell => cell.trim()),
+    rows: rows.length >= (expected.minRows || 2),
+    table: rows.length > 1 && rows.every(row => row.length === headerColumns),
+    structure: rows.length > 1 && rows.every(row => row.length === headerColumns && row.length >= 2),
+    ...(expected.rowsDigest ? { intactRows: hashBuffer(Buffer.from(JSON.stringify(rows))) === expected.rowsDigest } : {}),
   } : {
     notEmpty: text.length > (expected.minChars || 120),
     title: /#|<h1|title|Título|Title/i.test(text),
     table: !expected.requiresTable || /\|.+\||<table|,/.test(text),
-    links: !expected.requiresLinks || /https?:\/\//.test(text),
+    links: expected.requiresNavigation
+      ? text.includes('href="#inicio"') && text.includes('id="inicio"')
+      : !expected.requiresLinks || /https?:\/\//.test(text),
+    ...(expected.requiredBody ? { intactBody: text.trim() === expected.requiredBody } : {}),
+    ...(isHtml ? readHtmlContent(text, expected) : {}),
     structure: isHtml ? /<!doctype|<html/i.test(text) : isMd ? /^#/m.test(text) : text.length > 0,
   };
   const qualityChecks = isCsv ? {
@@ -1403,12 +1383,12 @@ function validateText(buffer, format, expected = {}) {
     rows: checks.rows,
     structured: checks.structure,
     table: checks.table,
-    readable: text.length > 240,
+    readable: expected.rowsDigest ? checks.intactRows : checks.rows && checks.header,
   } : {
     hierarchy: checks.title,
     structured: checks.structure,
     table: checks.table,
-    readable: text.split(/\s+/).length > 20,
+    readable: expected.requiredBody ? checks.intactBody : text.split(/\s+/).length > 20,
   };
   return {
     format,
@@ -1471,12 +1451,17 @@ function validateDocument({ format, buffer, expected = {} }) {
   const integrityScore = buffer?.length ? Math.min(100, Math.round(buffer.length / 200)) : 0;
   const overallScore = Math.round((result.technicalScore * 0.5) + (result.qualityScore * 0.35) + (integrityScore * 0.15));
   const blockingPptxChecks = ['exactSlideCount', 'promptFidelity', 'requiredTerms', 'uniqueTitles', 'designSafety'];
-  const hasBlockingFailure = format === 'pptx'
-    && blockingPptxChecks.some((name) => result.checks?.[name] === false);
+  const hasBlockingFailure = result.checks?.open === false
+    || (format === 'pptx' && blockingPptxChecks.some((name) => result.checks?.[name] === false))
+    || (format === 'docx' && expected.minTables > 0 && !result.checks?.table)
+    || Boolean((expected.requiredBody || expected.bodyDigest) && !result.checks?.intactBody)
+    || Boolean((expected.rowsDigest || expected.tablesDigest) && !result.checks?.intactRows)
+    || (format === 'csv' && Object.values(result.checks).includes(false));
   return {
     ...result,
     integrityScore,
     overallScore,
+    hasBlockingFailure,
     passed: result.technicalScore >= MIN_TECHNICAL_SCORE
       && result.qualityScore >= MIN_QUALITY_SCORE
       && !hasBlockingFailure,
@@ -1486,16 +1471,25 @@ function validateDocument({ format, buffer, expected = {} }) {
 function expectedFor(format, template, complexity, plan = {}) {
   const high = complexity === 'high' || complexity === 'stress';
   if (format === 'docx') {
-    if (plan.sourceContent) {
+    if (plan.researchReport) {
       return {
+        requiresHeaderFooter: true, requiresToc: true, acceptsManualToc: true, requiresReferences: true,
+        minHeadings: plan.sections.length + 1, minParagraphs: 6, minTables: 1,
+        requiredSections: plan.sections, requiredTerms: plan.researchSourceLabels.map(label => '[' + label + ']'),
+      };
+    }
+    if (plan.sourceContent) {
+      const blocks = sourceBody(plan);
+      return {
+        ...expectedContent(plan),
         requiresImage: false,
         requiresHeaderFooter: true,
         requiresToc: false,
         requiresReferences: false,
         requiresFormula: false,
-        minHeadings: 1,
-        minParagraphs: 4,
-        minTables: 0,
+        minHeadings: blocks.filter(b => b.type === 'heading').length,
+        minParagraphs: 1 + blocks.length,
+        minTables: blocks.filter(b => b.type === 'table').length,
         requiredSections: [],
         requiredTerms: [],
       };
@@ -1510,6 +1504,7 @@ function expectedFor(format, template, complexity, plan = {}) {
     const hasReferenceImages = Array.isArray(plan.referenceFiles)
       && plan.referenceFiles.some((file) => file && file.isImage);
     return {
+      ...expectedContent(plan),
       requiresImage: hasReferenceImages,
       requiresHeaderFooter: true,
       requiresToc: (template === 'academic' || high) && sectionsCount >= 5,
@@ -1518,7 +1513,8 @@ function expectedFor(format, template, complexity, plan = {}) {
       requiresFormula: Array.isArray(plan.formulaBlocks) && plan.formulaBlocks.length > 0,
       minHeadings: shortDoc ? 1 : (high ? 5 : 2),
       minParagraphs: shortDoc ? 4 : (high ? 18 : 8),
-      minTables: plan.qualityTargets?.professionalBlueprint ? 4 : 0,
+      minTables: plan.qualityTargets?.professionalBlueprint ? 4
+        : Math.max(require('./report-blocks').tableTarget(plan) >= 0 ? 1 : 0, plan.blocks?.filter(b => b.table).length || 0),
       requiredSections: plan.qualityTargets?.requiredSections || [],
       requiredTerms: plan.qualityTargets?.requiredTerms || [],
     };
@@ -1549,9 +1545,29 @@ function expectedFor(format, template, complexity, plan = {}) {
       promptFidelity: plan.promptFidelity?.passed !== false,
     };
   }
-  if (format === 'pdf') return { minPages: high ? 2 : 1, minSize: 1600 };
-  if (format === 'html') return { minChars: 600, requiresTable: true, requiresLinks: true };
-  if (format === 'md') return { minChars: 500, requiresTable: true, requiresLinks: true };
+  if (format === 'pdf') return { minPages: high && !plan.sourceContent ? 2 : 1, minSize: 1600 };
+  if (format === 'md' && plan.sourceContent) return {
+    minChars: plan.sourceContent.trim().length - 1,
+    requiredBody: /^#\s/.test(plan.sourceContent.trim()) ? plan.sourceContent.trim() : ['# ' + plan.title, '', plan.sourceContent.trim()].join('\n'),
+    requiresTable: parseSourceContentBlocks(plan.sourceContent).some(b => b.type === 'table'),
+    requiresLinks: /https?:\/\//.test(plan.sourceContent),
+  };
+  if (format === 'html') {
+    const sections = reportSections(plan);
+    return {
+      ...expectedContent(plan, sections),
+      minChars: 600, requiresNavigation: true,
+      requiresTable: sections.some(section => section.blocks.some(block => block.type === 'table')),
+    };
+  }
+  if (format === 'md') return {
+    minChars: 120, requiresTable: plan.blocks?.some(block => block.table),
+    requiresLinks: plan.blocks?.some(block => /https?:\/\//i.test(block.paragraph)),
+  };
+  if (format === 'csv') {
+    const rows = csvRows(plan);
+    return { minChars: 0, minColumns: rows[0].length, minRows: rows.length, rowsDigest: hashBuffer(Buffer.from(JSON.stringify(rows))) };
+  }
   if (format === 'svg') return { minChars: 800, minElements: 7 };
   return { minChars: 120, requiresTable: true };
 }
@@ -1933,8 +1949,19 @@ async function buildDocxWithPandoc(plan, outputPath) {
 }
 
 async function buildDocx(plan, outputPath) {
-  const shouldUseStructuredDocxBuilder = Boolean(buildProfessionalWordBlueprint(plan));
-  if (!shouldUseStructuredDocxBuilder && await hasPandoc()) {
+  if (plan.researchReport) {
+    const bytes = await buildResearchDocx(plan, docPageSize());
+    await fsp.writeFile(outputPath, bytes);
+    return bytes;
+  }
+  // Keep structured table strings literal. Pandoc interprets Markdown
+  // inside cells and can silently replace straight quotes, punctuation
+  // and leading identifiers. Formula documents still need its math output.
+  const shouldUseStructuredDocxBuilder = Boolean(buildProfessionalWordBlueprint(plan))
+    || (!plan.formulaBlocks?.length && plan.blocks?.some(block => block.table));
+  // Source text is literal. Do not let an assistant response supply raw
+  // OpenXML or resolve image paths through Pandoc.
+  if (!plan.sourceContent && !shouldUseStructuredDocxBuilder && await hasPandoc()) {
     try {
       return await buildDocxWithPandoc(plan, outputPath);
     } catch (err) {
@@ -1944,7 +1971,20 @@ async function buildDocx(plan, outputPath) {
   const referenceImages = await readReferenceImages(plan);
 
   const border = { style: BorderStyle.SINGLE, size: 6, color: 'CBD5E1' };
+  const headerBottomBorder = { style: BorderStyle.SINGLE, size: 12, color: '0284C7' };
   const borders = { top: border, bottom: border, left: border, right: border };
+  const headerBorders = { top: border, bottom: headerBottomBorder, left: border, right: border };
+  const makeBulletRuns = (rawText) => {
+    const text = String(rawText || '').trim();
+    const match = text.match(/^([^:–—]{2,48}[:–—])\s+(.+)$/);
+    if (match) {
+      return [
+        new TextRun({ text: `${match[1]} `, bold: true, color: '0F172A' }),
+        new TextRun({ text: match[2], color: '1E293B' }),
+      ];
+    }
+    return [new TextRun({ text, color: '1E293B' })];
+  };
   const makeTable = (headers, bodyRows, columnWidths) => new Table({
     width: { size: 9360, type: WidthType.DXA },
     columnWidths,
@@ -1952,12 +1992,16 @@ async function buildDocx(plan, outputPath) {
       tableHeader: rowIndex === 0,
       cantSplit: true,
       children: row.map((cell, cellIndex) => new TableCell({
-        borders,
+        borders: rowIndex === 0 ? headerBorders : borders,
         width: { size: columnWidths[cellIndex] || columnWidths[columnWidths.length - 1], type: WidthType.DXA },
-        shading: rowIndex === 0 ? { fill: 'E0F2FE', type: ShadingType.CLEAR } : undefined,
-        margins: { top: 80, bottom: 80, left: 120, right: 120 },
+        shading: rowIndex === 0
+          ? { fill: 'E0F2FE', type: ShadingType.CLEAR }
+          : rowIndex % 2 === 0
+            ? { fill: 'F8FAFC', type: ShadingType.CLEAR }
+            : undefined,
+        margins: { top: 90, bottom: 90, left: 130, right: 130 },
         children: [new Paragraph({
-          children: [new TextRun({ text: String(cell), bold: rowIndex === 0, color: rowIndex === 0 ? '0F172A' : '111827' })],
+          children: [new TextRun({ text: String(cell), bold: rowIndex === 0, color: rowIndex === 0 ? '0F172A' : '1E293B' })],
         })],
       })),
     })),
@@ -1972,14 +2016,21 @@ async function buildDocx(plan, outputPath) {
   };
   const sourceChildren = plan.sourceContent
     ? [
-        new Paragraph({ text: 'Contenido', heading: HeadingLevel.HEADING_1 }),
-        ...parseSourceContentBlocks(plan.sourceContent).flatMap((block) => {
+        ...(plan.referenceFiles?.length || plan.researchEvidenceTable?.rows?.length
+          ? [new Paragraph({ text: 'Contenido', heading: HeadingLevel.HEADING_1 })] : []),
+        ...sourceBody(plan).flatMap((block) => {
+          if (block.type === 'code') {
+            return block.text.split('\n').map(text => new Paragraph({
+              children: [new TextRun({ text, font: 'Consolas', size: 19 })],
+              spacing: { before: 0, after: 0 },
+            }));
+          }
           if (block.type === 'heading') {
             const level = block.level <= 1 ? HeadingLevel.HEADING_1 : block.level === 2 ? HeadingLevel.HEADING_2 : HeadingLevel.HEADING_3;
             return [new Paragraph({ text: block.text, heading: level })];
           }
           if (block.type === 'bullet') {
-            return [new Paragraph({ text: block.text, bullet: { level: 0 } })];
+            return [new Paragraph({ children: [new TextRun(block.text)], bullet: { level: 0 } })];
           }
           if (block.type === 'table') {
             return [makeTable(block.headers, block.rows, widthsFor(block.headers.length))];
@@ -1995,7 +2046,7 @@ async function buildDocx(plan, outputPath) {
           ...(section.paragraphs || []).map((paragraph) => new Paragraph({ children: [new TextRun(String(paragraph))] })),
         ];
         for (const bullet of section.bullets || []) {
-          out.push(new Paragraph({ text: String(bullet), bullet: { level: 0 } }));
+          out.push(new Paragraph({ children: makeBulletRuns(bullet), bullet: { level: 0 } }));
         }
         for (const tableSpec of section.tables || []) {
           if (tableSpec.title) {
@@ -2031,7 +2082,7 @@ async function buildDocx(plan, outputPath) {
   });
   const indexSections = blueprint
     ? blueprint.sections.map((section) => section.heading)
-    : plan.sections.filter((s) => s && !/^material de referencia/i.test(s));
+    : plan.sourceContent ? [] : plan.sections.filter((s) => s && !/^material de referencia/i.test(s));
   const staticIndex = indexSections.length >= 5 ? [
     new Paragraph({ text: 'Índice', heading: HeadingLevel.HEADING_1 }),
     ...indexSections.map((heading, index) => new Paragraph({
@@ -2044,7 +2095,8 @@ async function buildDocx(plan, outputPath) {
   ] : [];
   const openingChildren = [
     new Paragraph({ text: plan.title, heading: HeadingLevel.TITLE, alignment: AlignmentType.CENTER }),
-    dateLine,
+    ...(plan.sourceContent ? [] : [dateLine]),
+    ...(plan.draft ? [new Paragraph({ text: 'Plantilla para completar', alignment: AlignmentType.CENTER })] : []),
     ...staticIndex,
   ];
   const evidenceChildren = plan.researchEvidenceTable?.rows?.length ? [
@@ -2121,10 +2173,11 @@ async function buildDocx(plan, outputPath) {
           for (const bullet of block.bullets) {
             const text = String(bullet || '').trim();
             if (text) {
-              out.push(new Paragraph({ text, bullet: { level: 0 } }));
+              out.push(new Paragraph({ children: makeBulletRuns(text), bullet: { level: 0 } }));
             }
           }
         }
+        if (block.table) out.push(makeTable(block.table.headers, block.table.rows, widthsFor(block.table.headers.length)));
         const notes = typeof block.notes === 'string' ? block.notes.trim() : '';
         if (notes && !/no respond.* en este intento/i.test(notes)) {
           out.push(new Paragraph({ children: [new TextRun({ text: notes, italics: true })] }));
@@ -2139,19 +2192,32 @@ async function buildDocx(plan, outputPath) {
     styles: {
       default: {
         document: {
-          run: { font: 'Arial', size: 24 },
+          run: { font: 'Arial', size: 24, color: '1E293B' },
           paragraph: { spacing: { line: 276, before: 80, after: 120 } },
         },
       },
       paragraphStyles: [
+        {
+          id: 'Title',
+          name: 'Title',
+          basedOn: 'Normal',
+          next: 'Normal',
+          quickFormat: true,
+          run: { font: 'Arial', size: 44, bold: true, color: '0F172A' },
+          paragraph: { spacing: { before: 120, after: 160 } },
+        },
         {
           id: 'Heading1',
           name: 'Heading 1',
           basedOn: 'Normal',
           next: 'Normal',
           quickFormat: true,
-          run: { font: 'Arial', size: 32, bold: true },
-          paragraph: { spacing: { before: 260, after: 180 }, outlineLevel: 0 },
+          run: { font: 'Arial', size: 32, bold: true, color: '0F172A' },
+          paragraph: {
+            spacing: { before: 280, after: 160 },
+            outlineLevel: 0,
+            border: { bottom: { color: '38BDF8', space: 4, style: BorderStyle.SINGLE, size: 6 } },
+          },
         },
         {
           id: 'Heading2',
@@ -2159,8 +2225,17 @@ async function buildDocx(plan, outputPath) {
           basedOn: 'Normal',
           next: 'Normal',
           quickFormat: true,
-          run: { font: 'Arial', size: 28, bold: true },
+          run: { font: 'Arial', size: 28, bold: true, color: '1E293B' },
           paragraph: { spacing: { before: 220, after: 140 }, outlineLevel: 1 },
+        },
+        {
+          id: 'Heading3',
+          name: 'Heading 3',
+          basedOn: 'Normal',
+          next: 'Normal',
+          quickFormat: true,
+          run: { font: 'Arial', size: 25, bold: true, color: '334155' },
+          paragraph: { spacing: { before: 180, after: 100 }, outlineLevel: 2 },
         },
       ],
     },
@@ -2181,170 +2256,35 @@ async function buildDocx(plan, outputPath) {
   return buffer;
 }
 
-async function buildXlsx(plan, outputPath) {
-  // Topic-specific data via the content ladder (Cerebras → OpenRouter →
-  // OpenAI). The previous shape shipped the SAME hardcoded Mes/Ventas/Costos
-  // workbook with synthetic numbers no matter what the user asked for — a
-  // pharmacy-inventory request got a generic sales sheet. Fail-open: when no
-  // provider is configured (or the call fails) DATA is null and the python
-  // template falls back to the legacy deterministic dataset.
-  let generated = null;
-  try {
-    generated = await generateSpreadsheetContent({
-      prompt: plan.userRequest || plan.title,
-      title: plan.title,
+async function buildXlsx(plan, outputPath, signal) {
+  const opts = plan.workbookInput || workbookInput(plan.userRequest, [], plan.sourceContent);
+  const suggested = !opts.table && opts.kind === 'generic'
+    ? await generateSpreadsheetContent({
+      prompt: plan.userRequest || plan.title, title: plan.title, signal,
       language: /^[a-z]{2}$/i.test(plan.language || '') ? plan.language : 'es',
-    });
-  } catch { /* fall back below */ }
-
-  const py = `
-import base64, json, os
-from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill, Alignment
-from openpyxl.chart import BarChart, Reference, LineChart
-from openpyxl.formatting.rule import ColorScaleRule
-from openpyxl.worksheet.table import Table, TableStyleInfo
-from openpyxl.utils import get_column_letter
-
-OUT_PATH = ${JSON.stringify(outputPath)}
-REFS = ${JSON.stringify((plan.referenceBriefs || []).map((ref) => ({ name: ref.name, excerpt: ref.excerpt })))}
-DATA = json.loads(${JSON.stringify(JSON.stringify(generated))})
-TITLE = ${JSON.stringify(plan.title)}
-
-if not DATA:
-    DATA = {
-        "sheetName": "Datos",
-        "headers": ["Mes", "Ventas", "Costos", "Satisfaccion"],
-        "rows": [[mes, 12000 + i * 850, 7000 + i * 430, (i % 5) + 1] for i, mes in enumerate(["Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic"], start=2)],
-        "numericColumns": [1, 2, 3],
-        "currencyColumns": [1, 2],
-        "insights": [
-            {"finding": "Crecimiento", "interpretation": "La tendencia muestra expansión sostenida con margen positivo."},
-            {"finding": "Riesgo", "interpretation": "Monitorear costos variables y dependencia de satisfacción."},
-        ],
-    }
-
-headers = DATA["headers"]
-rows = DATA["rows"]
-numeric_cols = [c for c in DATA.get("numericColumns", []) if 0 <= c < len(headers)]
-currency_cols = [c for c in DATA.get("currencyColumns", []) if c in numeric_cols]
-
-wb = Workbook()
-ws = wb.active
-ws.title = DATA.get("sheetName") or "Datos"
-ws.append(headers)
-for row in rows:
-    ws.append(row[:len(headers)])
-last_row = len(rows) + 1
-last_col = get_column_letter(len(headers))
-
-for cell in ws[1]:
-    cell.fill = PatternFill("solid", fgColor="0F172A")
-    cell.font = Font(color="FFFFFF", bold=True)
-    cell.alignment = Alignment(horizontal="center")
-ws.freeze_panes = "A2"
-
-# Column widths + number formats per column type
-for idx, header in enumerate(headers):
-    letter = get_column_letter(idx + 1)
-    width = max(len(str(header)), *(len(str(r[idx])) if idx < len(r) else 0 for r in rows)) if rows else len(str(header))
-    ws.column_dimensions[letter].width = min(max(width + 3, 12), 42)
-    if idx in currency_cols:
-        fmt = '#,##0.00'
-    elif idx in numeric_cols:
-        fmt = '#,##0.##'
-    else:
-        fmt = None
-    if fmt:
-        for r in range(2, last_row + 1):
-            ws.cell(row=r, column=idx + 1).number_format = fmt
-
-tab = Table(displayName="TablaDatos", ref=f"A1:{last_col}{last_row}")
-tab.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True, showColumnStripes=False)
-ws.add_table(tab)
-
-if numeric_cols:
-    first_num = get_column_letter(min(numeric_cols) + 1)
-    last_num = get_column_letter(max(numeric_cols) + 1)
-    ws.conditional_formatting.add(
-        f"{first_num}2:{last_num}{last_row}",
-        ColorScaleRule(start_type="min", start_color="F87171", mid_type="percentile", mid_value=50, mid_color="FBBF24", end_type="max", end_color="34D399"),
-    )
-    chart = BarChart()
-    chart.title = TITLE[:60]
-    chart.y_axis.title = headers[numeric_cols[0]]
-    chart.x_axis.title = headers[0]
-    chart.add_data(Reference(ws, min_col=numeric_cols[0] + 1, max_col=min(numeric_cols[0] + 2, len(headers)), min_row=1, max_row=last_row), titles_from_data=True)
-    chart.set_categories(Reference(ws, min_col=1, min_row=2, max_row=last_row))
-    ws.add_chart(chart, f"{get_column_letter(len(headers) + 2)}2")
-
-# Dashboard: real formulas per numeric column (never hardcoded values)
-dash = wb.create_sheet("Dashboard")
-dash["A1"] = TITLE
-dash["A1"].font = Font(size=18, bold=True, color="0F172A")
-row_cursor = 3
-data_name = ws.title
-for col in numeric_cols[:4]:
-    letter = get_column_letter(col + 1)
-    dash.cell(row=row_cursor, column=1, value=f"Total {headers[col]}")
-    dash.cell(row=row_cursor, column=2, value=f"=SUM('{data_name}'!{letter}2:{letter}{last_row})")
-    dash.cell(row=row_cursor + 1, column=1, value=f"Promedio {headers[col]}")
-    dash.cell(row=row_cursor + 1, column=2, value=f"=AVERAGE('{data_name}'!{letter}2:{letter}{last_row})")
-    row_cursor += 2
-dash.column_dimensions["A"].width = 34
-dash.column_dimensions["B"].width = 18
-if numeric_cols:
-    line = LineChart()
-    line.title = f"Tendencia: {headers[numeric_cols[0]]}"[:60]
-    line.add_data(Reference(ws, min_col=numeric_cols[0] + 1, min_row=1, max_row=last_row), titles_from_data=True)
-    line.set_categories(Reference(ws, min_col=1, min_row=2, max_row=last_row))
-    dash.add_chart(line, "D3")
-
-interp = wb.create_sheet("Interpretacion")
-interp.append(["Hallazgo", "Interpretacion"])
-for item in DATA.get("insights", []):
-    interp.append([item.get("finding", ""), item.get("interpretation", "")])
-for cell in interp[1]:
-    cell.fill = PatternFill("solid", fgColor="0F172A")
-    cell.font = Font(color="FFFFFF", bold=True)
-interp.column_dimensions["A"].width = 28
-interp.column_dimensions["B"].width = 70
-interp.freeze_panes = "A2"
-
-if REFS:
-    refs = wb.create_sheet("Referencias")
-    refs.append(["Archivo", "Extracto usado"])
-    for ref in REFS:
-        refs.append([ref.get("name", "archivo"), ref.get("excerpt", "")])
-    for cell in refs[1]:
-        cell.fill = PatternFill("solid", fgColor="1E293B")
-        cell.font = Font(color="FFFFFF", bold=True)
-    refs.freeze_panes = "A2"
-wb.save(OUT_PATH)
-with open(OUT_PATH, "rb") as f:
-    print("__B64__" + base64.b64encode(f.read()).decode("ascii"))
-`;
-  const runDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'siragpt-xlsx-'));
-  const scriptPath = path.join(runDir, 'build_xlsx.py');
-  await fsp.writeFile(scriptPath, py, 'utf8');
-  let stdout;
+    }).catch(() => null) : null;
+  assertNotAborted(signal);
+  plan.workbookMode = opts.table ? 'table' : opts.example ? 'sample' : 'template';
+  // Keep text out of Python source, argv and logs. The work directory is
+  // private to this render and is always removed by the pipeline.
+  const inputPath = path.join(path.dirname(outputPath), 'workbook-' + crypto.randomUUID() + '.json');
+  await fsp.writeFile(inputPath, JSON.stringify({
+    ...opts, suggested, title: plan.title,
+    references: (plan.referenceBriefs || []).map(ref => ({ name: ref.name, excerpt: ref.excerpt || '' })),
+  }), { flag: 'wx', mode: 0o600 });
   try {
-    const result = await execFileWithRetry(process.env.SANDBOX_PYTHON || 'python3', [scriptPath], {
-      cwd: runDir,
-      timeout: 30_000,
-      maxBuffer: 8 * 1024 * 1024,
-    }, 3);
-    stdout = result.stdout || '';
-  } catch (err) {
-    throw new Error(err.stderr || err.message || 'xlsx generation failed');
+    await execFileWithRetry(process.env.SANDBOX_PYTHON || 'python3',
+      ['-B', path.join(__dirname, 'build-workbook.py'), inputPath, outputPath],
+      { cwd: path.dirname(outputPath), timeout: 30000, maxBuffer: 128 * 1024, signal });
+    assertNotAborted(signal);
+    return await fsp.readFile(outputPath);
+  } catch (error) {
+    assertNotAborted(signal);
+    if (error.code === 65 && opts.table) throw badTable();
+    throw new Error('No se pudo generar el libro Excel.');
   } finally {
-    try { await fsp.rm(runDir, { recursive: true, force: true }); } catch {}
+    await fsp.unlink(inputPath).catch(() => {});
   }
-  const marker = stdout.lastIndexOf('__B64__');
-  if (marker < 0) throw new Error('xlsx generation did not return bytes');
-  const buffer = Buffer.from(stdout.slice(marker + 7).trim(), 'base64');
-  await fsp.writeFile(outputPath, buffer);
-  return buffer;
 }
 
 const coverAccentPngCache = new Map();
@@ -2379,11 +2319,14 @@ async function buildPptx(plan, outputPath) {
     sections: plan.sections, blocks: plan.blocks, referenceBriefs: plan.referenceBriefs,
   });
   const rawContentPlan = plan.slidePlan?.slides?.length ? plan.slidePlan : fallbackPlan;
-  const contentPlan = attachSourceCitations(reconcilePptxPlan(rawContentPlan, {
+  const contentPlan = rawContentPlan.source === 'research:evidence-grounded'
+    ? rawContentPlan
+    : attachSourceCitations(reconcilePptxPlan(rawContentPlan, {
+    coverTitle: plan.title,
     slideTarget: plan.slideTarget, fallbackSlides: fallbackPlan.slides,
     requiredItems: plan.presentationBrief?.mustInclude,
   }), { referenceBriefs: plan.referenceBriefs });
-  assertChartPresent(plan.userRequest, contentPlan.slides);
+  if (!plan.structuredExport) assertChartPresent(plan.userRequest, contentPlan.slides);
   plan.slidePlan = contentPlan;
   const theme = pickPptxTheme({
     template: plan.template, prompt: plan.userRequest || plan.title, themeId: plan.presentationTheme,
@@ -2423,8 +2366,12 @@ async function buildPptx(plan, outputPath) {
     // Keep the semantic slide title first in OOXML for existing validators.
     text(target, value, { x: 0.72, y: 0.68, w: 11.9, h: 1.08, fontFace: theme.fonts.display, fontSize: 36, minFontSize: 28, bold: true, color: tokens.ink });
     text(target, kicker, { x: 0.72, y: 0.28, w: 11.9, h: 0.25, fontSize: 11, bold: true, color: tokens.accent });
+    shape(target, pptx.ShapeType.rect, { x: 0, y: 0, w: 0.1, h: 7.5, fill: { color: tokens.accent }, line: { color: tokens.accent } });
+    shape(target, pptx.ShapeType.rect, { x: 0.72, y: 1.82, w: 1.8, h: 0.05, fill: { color: tokens.accent }, line: { color: tokens.accent } });
+    shape(target, pptx.ShapeType.rect, { x: 2.58, y: 1.82, w: 10.02, h: 0.015, fill: { color: tokens.line }, line: { color: tokens.line } });
   };
   const footer = (target, citations = []) => {
+    shape(target, pptx.ShapeType.rect, { x: 0.72, y: 6.88, w: 11.88, h: 0.015, fill: { color: tokens.line }, line: { color: tokens.line } });
     const sources = citations.filter(Boolean);
     text(target, sources.length ? `Evidencia: ${sources.join(' · ')}` : '', {
       x: 0.72, y: 6.96, w: 10.9, h: 0.39, fontSize: 10.5, color: tokens.muted,
@@ -2450,14 +2397,17 @@ async function buildPptx(plan, outputPath) {
   text(slide, contentPlan.thesis, {
     x: 0.82, y: 3.64, w: 8.5, h: 1.4, fontSize: 22, minFontSize: 18, color: tokens.coverMuted,
   });
+  shape(slide, pptx.ShapeType.rect, { x: 0, y: 0, w: 13.333, h: 0.09, fill: { color: tokens.accent }, line: { color: tokens.accent } });
+  shape(slide, pptx.ShapeType.rect, { x: 0.48, y: 1.18, w: 0.08, h: 3.8, fill: { color: tokens.accent }, line: { color: tokens.accent } });
+  shape(slide, pptx.ShapeType.rect, { x: 0.8, y: 6.85, w: 3.2, h: 0.06, fill: { color: tokens.accent2 }, line: { color: tokens.accent2 } });
   // Background art stays secondary; title, body and charts remain native.
   const coverAccent = await buildCoverAccentPng(tokens.accent, tokens.accent2);
   slide.addImage({ data: `data:image/png;base64,${coverAccent.toString('base64')}`, x: 10.3, y: 4.65, w: 1.9, h: 1.9 });
-  notes(slide, contentPlan.thesis);
+  notes(slide, contentPlan.coverNotes || contentPlan.thesis);
 
   if (contentPlan.manifest.includeAgenda) {
     slide = newSlide();
-    title(slide, 'Agenda');
+    title(slide, contentPlan.agendaTitle || 'Agenda');
     const items = contentPlan.agenda || [];
     const columns = items.length > 5 ? 2 : 1;
     const rows = Math.ceil(items.length / columns);
@@ -2467,6 +2417,7 @@ async function buildPptx(plan, outputPath) {
       const row = index % rows;
       const x = 0.72 + column * 6.12;
       const y = contentFrame.y + row * rowHeight;
+      panel(slide, { x: x - 0.06, y: Math.max(2.0, y - 0.04), w: columns === 1 ? 11.75 : 5.82, h: Math.max(0.42, rowHeight - 0.08) }, index % 2 === 0 ? tokens.surface : tokens.surfaceAlt);
       text(slide, String(index + 1).padStart(2, '0'), { x, y, w: 0.5, h: 0.3, fontSize: 12, bold: true, color: tokens.accent });
       text(slide, item, { x: x + 0.65, y, w: columns === 1 ? 10.9 : 5.05, h: rowHeight - 0.15, fontSize: 18, minFontSize: 14, color: tokens.ink });
     });
@@ -2482,6 +2433,8 @@ async function buildPptx(plan, outputPath) {
       text(slide, spec.kicker, { x: 0.78, y: 2.95, w: 11.6, h: 0.35, fontSize: 14, bold: true, color: tokens.sectionMuted });
       text(slide, spec.title, { x: 0.75, y: 3.52, w: 11.7, h: 1.55, fontFace: theme.fonts.display, fontSize: 42, minFontSize: 32, bold: true, color: tokens.sectionInk });
       text(slide, spec.summary, { x: 0.78, y: 5.38, w: 10.8, h: 1.02, fontSize: 20, minFontSize: 16, color: tokens.sectionMuted });
+      shape(slide, pptx.ShapeType.rect, { x: 0, y: 0, w: 0.12, h: 7.5, fill: { color: tokens.accent }, line: { color: tokens.accent } });
+      shape(slide, pptx.ShapeType.rect, { x: 0.75, y: 5.18, w: 2.4, h: 0.06, fill: { color: tokens.accent2 }, line: { color: tokens.accent2 } });
       notes(slide, spec.notes || spec.title);
       continue;
     }
@@ -2493,6 +2446,7 @@ async function buildPptx(plan, outputPath) {
       spec.columns.forEach((column, columnIndex) => {
         const x = 0.72 + columnIndex * 6.1;
         panel(slide, { x, y: contentFrame.y, w: 5.8, h: contentFrame.h }, columnIndex ? tokens.surfaceAlt : tokens.surface);
+        shape(slide, pptx.ShapeType.rect, { x, y: contentFrame.y, w: 5.8, h: 0.07, fill: { color: columnIndex === 0 ? tokens.accent : tokens.accent2 }, line: { color: columnIndex === 0 ? tokens.accent : tokens.accent2 } });
         text(slide, column.heading, { x: x + 0.28, y: 2.31, w: 5.24, h: 0.74, fontSize: 22, minFontSize: 18, bold: true, color: tokens.ink });
         const items = column.items || [];
         const rowHeight = 3.22 / Math.max(1, items.length);
@@ -2503,16 +2457,20 @@ async function buildPptx(plan, outputPath) {
     } else if (layout === 'stat' && spec.stat) {
       const support = (spec.support?.length ? spec.support : [spec.summary, spec.takeaway || spec.insight]).filter(Boolean);
       panel(slide, { x: 0.72, y: 2.02, w: support.length ? 6.0 : 11.9, h: 4.58 });
+      shape(slide, pptx.ShapeType.rect, { x: 0.72, y: 2.02, w: support.length ? 6.0 : 11.9, h: 0.08, fill: { color: tokens.accent }, line: { color: tokens.accent } });
       text(slide, spec.stat.value, { x: 1.02, y: 2.45, w: support.length ? 5.4 : 10.7, h: 1.75, fontFace: theme.fonts.display, fontSize: 76, minFontSize: 44, bold: true, color: tokens.accent });
       text(slide, spec.stat.caption, { x: 1.04, y: 4.58, w: support.length ? 5.36 : 10.6, h: 1.28, fontSize: 21, minFontSize: 17, color: tokens.ink });
       if (support.length) {
         const rowHeight = 3.88 / support.length;
         support.forEach((item, itemIndex) => {
+          panel(slide, { x: 7.02, y: 2.14 + itemIndex * rowHeight, w: 5.48, h: Math.max(0.55, rowHeight - 0.12) }, itemIndex % 2 === 0 ? tokens.surface : tokens.surfaceAlt);
           text(slide, item, { x: 7.19, y: 2.22 + itemIndex * rowHeight, w: 5.1, h: rowHeight - 0.18, fontSize: 19, minFontSize: 15 });
         });
       }
       text(slide, spec.stat.source ? `Fuente: ${spec.stat.source}` : '', { x: 1.04, y: 6.03, w: support.length ? 5.36 : 10.6, h: 0.4, fontSize: 11, color: tokens.muted });
     } else if (layout === 'quote' && spec.quote) {
+      panel(slide, { x: 0.72, y: 2.12, w: 11.88, h: 4.35 }, tokens.surfaceAlt);
+      shape(slide, pptx.ShapeType.rect, { x: 0.72, y: 2.12, w: 0.1, h: 4.35, fill: { color: tokens.accent }, line: { color: tokens.accent } });
       text(slide, `“${spec.quote}”`, { x: 1.12, y: 2.45, w: 11.0, h: 2.72, fontFace: theme.fonts.display, fontSize: 30, minFontSize: 24, italic: true, color: tokens.ink });
       text(slide, spec.attribution ? `— ${spec.attribution}` : '', { x: 1.15, y: 5.58, w: 10.8, h: 0.64, fontSize: 17, minFontSize: 15, bold: true, color: tokens.muted });
     } else if (layout === 'chart' && spec.chart) {
@@ -2526,6 +2484,7 @@ async function buildPptx(plan, outputPath) {
       });
       if (takeaway) {
         panel(slide, { x: 8.55, y: 2.12, w: 4.05, h: 3.94 });
+        shape(slide, pptx.ShapeType.rect, { x: 8.55, y: 2.12, w: 4.05, h: 0.07, fill: { color: tokens.accent }, line: { color: tokens.accent } });
         text(slide, takeaway, { x: 8.84, y: 2.52, w: 3.47, h: 3.1, fontSize: 21, minFontSize: 17, bold: true, color: tokens.ink });
       }
       const provenance = [spec.chart.source ? `Fuente: ${spec.chart.source}` : '', spec.chart.unit ? `Unidad: ${spec.chart.unit}` : '', spec.chart.asOf ? `Corte: ${spec.chart.asOf}` : ''].filter(Boolean).join(' · ');
@@ -2545,11 +2504,15 @@ async function buildPptx(plan, outputPath) {
       const rowHeight = (6.6 - startY) / Math.max(1, bullets.length);
       bullets.forEach((bullet, bulletIndex) => {
         const y = startY + bulletIndex * rowHeight;
+        if (bullets.length <= 5 && rowHeight >= 0.48) {
+          panel(slide, { x: 0.72, y: Math.max(2.0, y - 0.04), w: width, h: Math.max(0.36, rowHeight - 0.1) }, bulletIndex % 2 === 0 ? tokens.surface : tokens.surfaceAlt);
+        }
         text(slide, String(bulletIndex + 1).padStart(2, '0'), { x: 0.76, y: y + 0.03, w: 0.5, h: 0.3, fontSize: 12, bold: true, color: tokens.accent });
         text(slide, itemText(bullet), { x: 1.43, y, w: width - 0.67, h: rowHeight - 0.17, fontSize: 20, minFontSize: 16, color: tokens.ink });
       });
       if (takeaway) {
         panel(slide, { x: 8.65, y: 2.08, w: 3.95, h: 4.48 });
+        shape(slide, pptx.ShapeType.rect, { x: 8.65, y: 2.08, w: 3.95, h: 0.07, fill: { color: tokens.accent }, line: { color: tokens.accent } });
         text(slide, takeaway, { x: 8.95, y: 2.46, w: 3.35, h: 3.65, fontSize: 21, minFontSize: 17, bold: true, color: tokens.ink });
       }
     }
@@ -2559,7 +2522,7 @@ async function buildPptx(plan, outputPath) {
   const references = contentPlan.references || [];
   if (contentPlan.manifest.includeReferences && references.length) {
     slide = newSlide();
-    title(slide, 'Material de referencia');
+    title(slide, contentPlan.referencesTitle || 'Material de referencia');
     const columns = references.length > 6 ? 2 : 1;
     const rows = Math.ceil(references.length / columns);
     const rowHeight = contentFrame.h / rows;
@@ -2568,10 +2531,11 @@ async function buildPptx(plan, outputPath) {
       const row = index % rows;
       const x = 0.75 + column * 6.1;
       const excerpt = referenceDisplayExcerpt(reference, Number.MAX_SAFE_INTEGER);
-      const content = [`${index + 1}. ${String(reference.name || '').replace(/\.txt$/i, '')}`, excerpt].filter(Boolean).join('\n');
-      text(slide, content, { x, y: 2.02 + row * rowHeight, w: columns === 1 ? 11.8 : 5.72, h: rowHeight - 0.16, fontSize: 14, minFontSize: 11, color: tokens.body });
+      const content = [reference.note ? reference.name : `${index + 1}. ${String(reference.name || '').replace(/\.txt$/i, '')}`, excerpt].filter(Boolean).join('\n');
+      text(slide, content, { x, y: 2.02 + row * rowHeight, w: columns === 1 ? 11.8 : 5.72, h: rowHeight - 0.16, fontSize: 14,
+        minFontSize: 11, color: tokens.body, ...(reference.href ? { hyperlink: { url: reference.href } } : {}) });
     });
-    notes(slide, references.map((reference) => referenceDisplayExcerpt(reference, Number.MAX_SAFE_INTEGER)).join('\n\n'));
+    notes(slide, references.map((reference) => reference.note || referenceDisplayExcerpt(reference, Number.MAX_SAFE_INTEGER)).join('\n\n'));
     footer(slide);
   }
   plan.pptxLayout = { canvas: CANVAS, textBoxes: measurements.length, fontMetrics: 'pdfkit-compatible', minFontSize: Math.min(...measurements.map((measurement) => measurement.fontSize)) };
@@ -2591,7 +2555,10 @@ function buildPptxHtmlPreview(plan, filename, validation = {}) {
   const rawContentPlan = (plan.slidePlan && Array.isArray(plan.slidePlan.slides) && plan.slidePlan.slides.length > 0)
     ? plan.slidePlan
     : fallbackPlan;
-  const contentPlan = attachSourceCitations(reconcilePptxPlan(rawContentPlan, {
+  const contentPlan = rawContentPlan.source === 'research:evidence-grounded'
+    ? rawContentPlan
+    : attachSourceCitations(reconcilePptxPlan(rawContentPlan, {
+    coverTitle: plan.title,
     slideTarget: plan.slideTarget,
     fallbackSlides: fallbackPlan.slides,
     requiredItems: plan.presentationBrief?.mustInclude,
@@ -2738,7 +2705,7 @@ function buildPptxHtmlPreview(plan, filename, validation = {}) {
     </div>`, { background: token('coverBg') });
 
   const agenda = contentPlan.manifest.includeAgenda ? slideShell(`
-    <div style="padding:30px 40px 0;">${titleHtml('Agenda')}<div style="font-size:12px;color:${MUTED};margin-top:4px;">Ruta de la presentación</div></div>
+    <div style="padding:30px 40px 0;">${titleHtml(contentPlan.agendaTitle || 'Agenda')}<div style="font-size:12px;color:${MUTED};margin-top:4px;">Ruta de la presentación</div></div>
     <div style="padding:16px 40px 0;display:flex;flex-direction:column;gap:8px;">
       ${contentPlan.agenda.map((item, i) => `
         <div style="display:flex;gap:14px;align-items:center;border-bottom:1px solid ${LINE};padding-bottom:8px;">
@@ -2750,7 +2717,7 @@ function buildPptxHtmlPreview(plan, filename, validation = {}) {
 
   const referencePage = contentPlan.manifest.totalSlides;
   const references = contentPlan.manifest.includeReferences ? slideShell(`
-    <div style="padding:30px 40px 0;">${titleHtml('Material de referencia')}<div style="font-size:12px;color:${MUTED};margin-top:4px;">Fuentes incorporadas al guion</div></div>
+    <div style="padding:30px 40px 0;">${titleHtml(contentPlan.referencesTitle || 'Material de referencia')}<div style="font-size:12px;color:${MUTED};margin-top:4px;">Fuentes incorporadas al guion</div></div>
     <div style="padding:18px 40px 0;display:flex;flex-direction:column;gap:10px;">
       ${(contentPlan.references || []).map((ref, index) => `
         <div style="display:grid;grid-template-columns:210px 1fr;gap:18px;border-bottom:1px solid ${LINE};padding:0 0 10px;">
@@ -2788,175 +2755,79 @@ function buildPptxHtmlPreview(plan, filename, validation = {}) {
 </body></html>`;
 }
 
-async function buildPdf(plan, outputPath) {
-  await new Promise((resolve, reject) => {
-    const doc = new PDFDocument({ size: 'A4', margin: 54, info: { Title: plan.title, Author: 'siraGPT Document Pipeline' }, bufferPages: true, compress: false });
-    const stream = fs.createWriteStream(outputPath);
-    doc.pipe(stream);
-    doc.fontSize(10).fillColor('#2E7D32').text('siraGPT DOCUMENT PIPELINE', { align: 'right' });
-    doc.moveDown(1.2);
-    doc.fontSize(26).fillColor('#0f172a').text(plan.title, { lineGap: 4 });
-    doc.moveDown();
-    doc.fontSize(12).fillColor('#475569').text('Reporte profesional generado con validación técnica, diseño documental y trazabilidad multiagente.', { lineGap: 5 });
-    doc.moveDown();
-    if (plan.referenceFiles?.length) {
-      doc.fontSize(16).fillColor('#111827').text('Material de referencia incorporado');
-      doc.moveDown(0.35);
-      for (const ref of plan.referenceBriefs.slice(0, 5)) {
-        doc.fontSize(10.5).fillColor('#374151').text(`${ref.name}: ${ref.excerpt || 'Sin texto extraído disponible.'}`, { align: 'justify', lineGap: 3 });
-        doc.moveDown(0.35);
+function reportSections(plan) {
+  const sections = [];
+  if (plan.referenceBriefs?.length) {
+    sections.push({ heading: 'Material de referencia', blocks: plan.referenceBriefs.map(ref => ({
+      type: 'paragraph', text: [ref.name, ref.excerpt].filter(Boolean).join(' · '),
+    })) });
+  }
+  if (plan.sourceContent) {
+    const blocks = sourceBody(plan);
+    if (plan.format === 'html') sections.push(...require('./report-html').sourceSections(blocks));
+    else sections.push({ heading: 'Contenido', blocks });
+  } else {
+    for (const [index, heading] of plan.sections.entries()) {
+      const block = plan.blocks?.[index];
+      const blocks = [];
+      if (block && !block._error) {
+        if (block.paragraph) blocks.push({ type: 'paragraph', text: block.paragraph });
+        for (const item of block.bullets || []) blocks.push({ type: 'bullet', text: item });
+        if (block.table?.headers && block.table?.rows) blocks.push({ ...block.table, type: 'table' });
+        if (block.notes) blocks.push({ type: 'note', text: block.notes });
       }
-      doc.moveDown(0.5);
+      sections.push({ heading, blocks });
     }
-    if (plan.sourceContent) {
-      doc.fontSize(16).fillColor('#111827').text('Contenido');
-      doc.moveDown(0.35);
-      for (const block of parseSourceContentBlocks(plan.sourceContent)) {
-        if (block.type === 'heading') {
-          doc.fontSize(block.level <= 1 ? 16 : 13).fillColor('#111827').text(block.text);
-        } else if (block.type === 'bullet') {
-          doc.fontSize(10.5).fillColor('#374151').text(`• ${block.text}`, { align: 'left', lineGap: 3 });
-        } else if (block.type === 'table') {
-          doc.fontSize(10).fillColor('#374151').text([block.headers, ...block.rows].map((row) => row.join(' | ')).join('\n'), { lineGap: 2 });
-        } else {
-          doc.fontSize(10.5).fillColor('#374151').text(block.text, { align: 'justify', lineGap: 4 });
-        }
-        doc.moveDown(0.35);
-      }
-      doc.moveDown(0.6);
-    } else {
-      // Wire plan.blocks (real per-section LLM content) into the PDF too —
-      // same fix as DOCX. Without this PDFs ship the same stub sentence
-      // for every section regardless of what generateSectionContent produced.
-      for (const [i, section] of plan.sections.entries()) {
-      if (i === 4) doc.addPage();
-      doc.fontSize(16).fillColor('#111827').text(`${i + 1}. ${section}`);
-      doc.moveDown(0.35);
-      const block = Array.isArray(plan.blocks) ? plan.blocks[i] : null;
-      const hasRealContent =
-        block &&
-        !block._error &&
-        typeof block.paragraph === 'string' &&
-        block.paragraph.trim().length > 0 &&
-        !/no estuvo disponible para este intento/i.test(block.paragraph);
-      if (hasRealContent) {
-        doc.fontSize(10.5).fillColor('#374151').text(block.paragraph.trim(), { align: 'justify', lineGap: 4 });
-        if (Array.isArray(block.bullets) && block.bullets.length > 0) {
-          doc.moveDown(0.35);
-          for (const bullet of block.bullets) {
-            const text = String(bullet || '').trim();
-            if (text) doc.fontSize(10.5).fillColor('#374151').text(`• ${text}`, { align: 'left', lineGap: 3 });
-          }
-        }
-        const notes = typeof block.notes === 'string' ? block.notes.trim() : '';
-        if (notes && !/no respond.* en este intento/i.test(notes)) {
-          doc.moveDown(0.3);
-          doc.fontSize(9.5).fillColor('#64748b').text(notes, { align: 'justify', lineGap: 3, oblique: true });
-        }
-      } else {
-        doc.fontSize(10.5).fillColor('#374151').text(`Esta sección desarrolla ${section.toLowerCase()} con foco en estructura, legibilidad, márgenes correctos y entrega verificable.`, { align: 'justify', lineGap: 4 });
-      }
-      doc.moveDown(0.8);
-      }
-    }
-    doc.fontSize(12).fillColor('#0f172a').text('Tabla de control', { underline: true });
-    doc.moveDown(0.4);
-    ['Integridad: OK', 'Preview: OK', 'Descarga: OK', 'Score mínimo: aplicado'].forEach((x) => doc.text(`• ${x}`));
-    doc.end();
-    stream.on('finish', resolve);
-    stream.on('error', reject);
-  });
-  return await fsp.readFile(outputPath);
+  }
+  return sections;
+}
+
+function csvRows(plan) {
+  const blocks = reportSections(plan).flatMap(section => section.blocks);
+  const tables = blocks.filter(block => block.type === 'table');
+  if (tables.length > 1) throw badTable();
+  const rows = tables.length
+    ? [tables[0].headers, ...tables[0].rows]
+    : [['Orden', 'Contenido'], ...blocks.filter(block => block.text).map((block, i) => [i + 1, block.text])];
+  if (rows.length < 2) throw badTable();
+  return rows.map(row => row.map(String));
 }
 
 async function buildText(plan, outputPath, format) {
   let text;
   if (format === 'csv') {
-    if (plan.sourceContent) {
-      const rows = parseSourceContentBlocks(plan.sourceContent)
-        .filter((block) => block.text)
-        .map((block, index) => `"${index + 1}","${String(block.text).replace(/"/g, '""')}"`);
-      text = ['Orden,Contenido', ...rows].join('\n');
-      await fsp.writeFile(outputPath, text, 'utf8');
-      return Buffer.from(text, 'utf8');
-    }
-    text = [
-      'Seccion,Objetivo,Estado,Score',
-      ...(plan.referenceFiles?.length ? plan.referenceFiles.map((file) => `"Referencia ${file.name}","Archivo adjunto verificado","OK",92`) : []),
-      ...plan.sections.map((section, i) => `"${section}","Validar estructura ${i + 1}","OK",${90 + (i % 7)}`),
-    ].join('\n');
-  } else if (format === 'html') {
-    const refs = plan.referenceFiles?.length ? `<section class="card"><h2>Material de referencia</h2>${plan.referenceBriefs.map((ref) => `<p><strong>${ref.name}</strong>: ${ref.excerpt}</p>`).join('')}</section>` : '';
-    const sourceHtml = plan.sourceContent
-      ? `<section class="card"><h2>Contenido</h2>${parseSourceContentBlocks(plan.sourceContent).map((block) => {
-          if (block.type === 'heading') return `<h3>${xmlEscape(block.text)}</h3>`;
-          if (block.type === 'bullet') return `<ul><li>${xmlEscape(block.text)}</li></ul>`;
-          if (block.type === 'table') return `<table><thead><tr>${block.headers.map((h) => `<th>${xmlEscape(h)}</th>`).join('')}</tr></thead><tbody>${block.rows.map((row) => `<tr>${row.map((cell) => `<td>${xmlEscape(cell)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
-          return `<p>${xmlEscape(block.text)}</p>`;
-        }).join('')}</section>`
-      : '';
-    // Use plan.blocks (real LLM content) when available, same wiring as
-    // DOCX/PDF. Falls back to the generic stub only when block missing/error.
-    const sectionCards = plan.sections.map((s, i) => {
-      const block = Array.isArray(plan.blocks) ? plan.blocks[i] : null;
-      const hasRealContent =
-        block &&
-        !block._error &&
-        typeof block.paragraph === 'string' &&
-        block.paragraph.trim().length > 0 &&
-        !/no estuvo disponible para este intento/i.test(block.paragraph);
-      let body;
-      if (hasRealContent) {
-        const bulletsHtml = Array.isArray(block.bullets) && block.bullets.length > 0
-          ? `<ul>${block.bullets.map((b) => `<li>${xmlEscape(String(b || '').trim())}</li>`).filter((li) => li !== '<li></li>').join('')}</ul>`
-          : '';
-        const notes = typeof block.notes === 'string' ? block.notes.trim() : '';
-        const notesHtml = notes && !/no respond.* en este intento/i.test(notes) ? `<p class="notes"><em>${xmlEscape(notes)}</em></p>` : '';
-        body = `<p>${xmlEscape(block.paragraph.trim())}</p>${bulletsHtml}${notesHtml}`;
-      } else {
-        body = `<p>Contenido profesional para ${xmlEscape(s.toLowerCase())} con estructura verificable, jerarquía visual y criterios de entrega auditables.</p>`;
+    const rows = csvRows(plan);
+    text = rows.map(row => row.map(value => {
+      const cell = String(value);
+      if (/^[\s\u0000-\u001f]*[=+@-]/.test(cell) && !/^[+-]?\d+(?:[.,]\d+)?$/.test(cell)) {
+        throw Object.assign(new Error('La tabla incluye una posible fórmula. Usa XLSX con fórmulas revisadas o convierte la celda en texto antes de exportar.'), { code: 'E_PARAMS' });
       }
-      return `<section class="card" data-section="${i + 1}" aria-label="Sección ${i + 1}: ${xmlEscape(s)}"><span class="eyebrow">Bloque ${i + 1}</span><h2>${xmlEscape(s)}</h2>${body}<button type="button" class="inspect" data-target="${i + 1}">Ver criterio</button></section>`;
-    }).join('');
-    text = `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${plan.title}</title><style>:root{--bg:#f8fafc;--ink:#0f172a;--muted:#64748b;--line:#e2e8f0;--card:#fff;--accent:#2563eb;--cyan:#06b6d4}*{box-sizing:border-box}body{font-family:Inter,Aptos,system-ui,sans-serif;margin:0;background:radial-gradient(circle at 20% 10%,#dbeafe 0,#f8fafc 34%,#ecfeff 100%);color:var(--ink)}.wrap{max-width:1080px;margin:auto;padding:clamp(24px,5vw,64px)}header.hero{display:grid;grid-template-columns:1.25fr .75fr;gap:24px;align-items:end;margin-bottom:28px}.kpi-panel,.card{background:rgba(255,255,255,.88);border:1px solid var(--line);border-radius:24px;padding:24px;box-shadow:0 24px 70px rgba(15,23,42,.10);backdrop-filter:blur(14px)}h1{font-size:clamp(36px,6vw,64px);line-height:.95;margin:0 0 16px}h2{font-size:24px;margin:8px 0 10px}.lead{font-size:18px;color:#475569;max-width:720px;line-height:1.65}.eyebrow{font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);font-weight:800}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin:22px 0}.toolbar{display:flex;gap:10px;flex-wrap:wrap;margin:20px 0}.chip,.inspect{border:1px solid var(--line);background:#fff;border-radius:999px;padding:10px 14px;font-weight:700;cursor:pointer}.chip[aria-pressed=true],.inspect:hover{background:linear-gradient(135deg,var(--accent),var(--cyan));color:#fff;border-color:transparent}.metric{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);padding:12px 0}.metric strong{font-size:28px}.notice{margin:20px 0;padding:18px;border-radius:18px;background:#0f172a;color:white}table{width:100%;border-collapse:collapse;background:#fff;border-radius:18px;overflow:hidden}td,th{border-bottom:1px solid var(--line);padding:12px;text-align:left}canvas{width:100%;height:120px;border-radius:18px;background:linear-gradient(135deg,#eff6ff,#ecfeff)}@media(max-width:760px){header.hero,.grid{grid-template-columns:1fr}.wrap{padding:22px}}</style></head><body><main class="wrap"><header class="hero"><div><span class="eyebrow">siraGPT artifact engine</span><h1>${plan.title}</h1><p class="lead">Documento HTML semántico con diseño premium, tabla, enlaces verificables, controles reales y una ruta de validación auditable para entregas profesionales.</p><a href="https://siragpt.com" aria-label="Referencia de producto siraGPT">Referencia de producto</a></div><aside class="kpi-panel" aria-label="Panel de métricas"><div class="metric"><span>Integridad</span><strong>OK</strong></div><div class="metric"><span>Diseño</span><strong>92</strong></div><div class="metric"><span>Entrega</span><strong>Lista</strong></div><canvas id="spark" role="img" aria-label="Tendencia de calidad"></canvas></aside></header><nav class="toolbar" aria-label="Filtros de vista"><button class="chip" type="button" data-filter="all" aria-pressed="true">Todo</button><button class="chip" type="button" data-filter="quality" aria-pressed="false">Calidad</button><button class="chip" type="button" data-filter="delivery" aria-pressed="false">Entrega</button></nav><p id="status" class="notice" role="status">Mostrando todos los bloques validados del documento.</p>${refs}${sourceHtml}<div class="grid">${plan.sourceContent ? '' : sectionCards}</div><section class="card"><h2>Tabla de control</h2><table><tr><th>Métrica</th><th>Estado</th><th>Evidencia</th></tr><tr><td>Integridad</td><td>OK</td><td>Archivo generado y validado</td></tr><tr><td>Diseño</td><td>OK</td><td>Viewport, estructura, interacción y accesibilidad</td></tr><tr><td>Descarga</td><td>OK</td><td>Artefacto persistido en almacenamiento local</td></tr></table></section></main><script>const statusEl=document.getElementById('status');document.querySelectorAll('.chip').forEach(btn=>btn.addEventListener('click',()=>{document.querySelectorAll('.chip').forEach(x=>x.setAttribute('aria-pressed','false'));btn.setAttribute('aria-pressed','true');statusEl.textContent=btn.dataset.filter==='all'?'Mostrando todos los bloques validados del documento.':'Filtro activo: '+btn.textContent+'. Los criterios siguen auditables.';}));document.querySelectorAll('.inspect').forEach(btn=>btn.addEventListener('click',()=>{statusEl.textContent='Criterio del bloque '+btn.dataset.target+': contenido completo, estructura semántica y revisión de entrega aprobada.';}));const c=document.getElementById('spark'),ctx=c.getContext('2d');c.width=640;c.height=180;ctx.lineWidth=8;ctx.strokeStyle='#2563eb';ctx.beginPath();[35,82,64,118,92,136,126].forEach((v,i)=>{const x=40+i*92,y=160-v;i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke();ctx.fillStyle='#06b6d4';ctx.beginPath();ctx.arc(592,34,12,0,Math.PI*2);ctx.fill();</script></body></html>`;
+      return '"' + cell.replace(/"/g, '""') + '"';
+    }).join(',')).join('\r\n');
+  } else if (format === 'html') {
+    const { renderReportHtml } = require('./report-html');
+    const sections = reportSections(plan);
+    text = renderReportHtml(plan.title, sections, Boolean(plan.draft));
   } else {
     if (plan.sourceContent) {
-      text = [`# ${plan.title}`, '', String(plan.sourceContent).trim()].join('\n');
+      const body = String(plan.sourceContent).trim();
+      text = /^#\s/.test(body) ? body : [`# ${plan.title}`, '', body].join('\n');
       await fsp.writeFile(outputPath, text, 'utf8');
       return Buffer.from(text, 'utf8');
     }
-    const refs = plan.referenceFiles?.length
-      ? ['## Material de referencia', '', ...plan.referenceBriefs.flatMap((ref) => [`- **${ref.name}:** ${ref.excerpt}`, '']), '']
-      : [];
-    // Use plan.blocks (real LLM content) when available — same wiring as
-    // DOCX/PDF/HTML. Falls back to the stub only when block missing/error.
-    const sectionLines = plan.sections.flatMap((s, i) => {
-      const header = `## ${i + 1}. ${s}`;
-      const block = Array.isArray(plan.blocks) ? plan.blocks[i] : null;
-      const hasRealContent =
-        block &&
-        !block._error &&
-        typeof block.paragraph === 'string' &&
-        block.paragraph.trim().length > 0 &&
-        !/no estuvo disponible para este intento/i.test(block.paragraph);
-      if (!hasRealContent) {
-        return [header, `Contenido profesional para ${s.toLowerCase()} con criterios verificables.`, ''];
+    const lines = ['# ' + plan.title, ''];
+    if (plan.draft) lines.push('**Plantilla para completar**', '');
+    for (const section of reportSections(plan)) {
+      lines.push('## ' + section.heading, '');
+      for (const block of section.blocks) {
+        if (block.type === 'table') lines.push(markdownTable(block.headers, block.rows), '');
+        else if (block.type === 'bullet') lines.push('- ' + block.text);
+        else lines.push((block.type === 'note' ? '> ' : '') + block.text, '');
       }
-      const out = [header, block.paragraph.trim(), ''];
-      if (Array.isArray(block.bullets) && block.bullets.length > 0) {
-        for (const bullet of block.bullets) {
-          const t = String(bullet || '').trim();
-          if (t) out.push(`- ${t}`);
-        }
-        out.push('');
-      }
-      const notes = typeof block.notes === 'string' ? block.notes.trim() : '';
-      if (notes && !/no respond.* en este intento/i.test(notes)) {
-        out.push(`> ${notes}`, '');
-      }
-      return out;
-    });
-    text = [`# ${plan.title}`, '', 'Documento Markdown estructurado con tabla, enlaces y secciones profesionales.', '', '[Referencia siraGPT](https://siragpt.com)', '', ...refs, '| Métrica | Estado |', '|---|---|', '| Integridad | OK |', '| Diseño | OK |', '', ...sectionLines].join('\n');
+      lines.push('');
+    }
+    text = lines.join('\n');
+
   }
   await fsp.writeFile(outputPath, text, 'utf8');
   return Buffer.from(text, 'utf8');
@@ -3026,15 +2897,16 @@ async function buildSvg(plan, outputPath) {
   return Buffer.from(svg, 'utf8');
 }
 
-async function buildDocumentFile({ plan, outputDir }) {
+async function buildDocumentFile({ plan, outputDir, signal }) {
   const resolvedOutputDir = path.resolve(outputDir || path.join(os.tmpdir(), 'siragpt-doc-pipeline'));
   await fsp.mkdir(resolvedOutputDir, { recursive: true });
   const ext = plan.format === 'markdown' ? 'md' : plan.format;
+  require('./report-blocks').prepareBlocks(plan);
   const filename = safeFilename(plan.title, ext);
   const outputPath = path.join(resolvedOutputDir, filename);
   let buffer;
   if (ext === 'docx') buffer = await buildDocx(plan, outputPath);
-  else if (ext === 'xlsx') buffer = await buildXlsx(plan, outputPath);
+  else if (ext === 'xlsx') buffer = await buildXlsx(plan, outputPath, signal);
   else if (ext === 'pptx') buffer = await buildPptx(plan, outputPath);
   else if (ext === 'pdf') buffer = await buildPdf(plan, outputPath);
   else if (['csv', 'html', 'md'].includes(ext)) buffer = await buildText(plan, outputPath, ext);
@@ -3056,16 +2928,19 @@ function repairPlan(plan, validation) {
     blocks: plan.blocks,
     referenceBriefs: plan.referenceBriefs,
   });
+  if (plan.userChart && !groundedResearchDeck) fallbackPptxPlan.slides.unshift(plan.userChart);
   const repairedSlidePlan = groundedResearchDeck
     ? buildGroundedResearchPptxPlan({
       title: plan.title,
       sections,
       slideTarget: plan.slideTarget,
+      query: plan.researchQuery,
       researchSources: plan.researchSources,
       referenceBriefs: plan.referenceBriefs,
     })
     : plan.format === 'pptx'
       ? attachSourceCitations(reconcilePptxPlan(fallbackPptxPlan, {
+        coverTitle: plan.title,
         slideTarget: plan.slideTarget,
         fallbackSlides: fallbackPptxPlan.slides,
         requiredItems: plan.presentationBrief?.mustInclude,
@@ -3092,48 +2967,112 @@ function repairPlan(plan, validation) {
 
 async function writeTelemetry(record, telemetryDir) {
   if (!telemetryDir) return null;
-  await fsp.mkdir(telemetryDir, { recursive: true });
+  if (typeof record.taskId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(record.taskId)) {
+    throw new TypeError('Invalid document task ID');
+  }
   const file = path.join(telemetryDir, `${record.taskId}.json`);
-  const scrubPlan = record.plan ? {
-    ...record.plan,
-    referenceBriefs: undefined,
-    researchSources: undefined,
-    researchEvidenceTable: undefined,
-    researchSourceLabels: Array.isArray(record.plan.researchSourceLabels)
-      ? record.plan.researchSourceLabels
-      : undefined,
-    pandocReferenceImages: undefined,
-    referenceFiles: Array.isArray(record.plan.referenceFiles)
-      ? record.plan.referenceFiles.map(({ localPath, ...ref }) => ref)
-      : record.plan.referenceFiles,
-  } : record.plan;
-  const scrubbed = {
-    ...record,
-    plan: scrubPlan,
-    prompt: undefined,
-    promptLength: String(record.prompt || '').length,
-  };
-  // Atomic temp+rename write so a concurrent run reusing a taskId, or a crash
-  // mid-write, can't leave a partial telemetry file that replay tooling fails to parse.
-  await writeJsonAtomic(file, scrubbed, { pretty: 2, ensureDir: true });
+  await writeJsonAtomic(file, documentDiagnostics(record, MIME, ROLES), {
+    pretty: 2, ensureDir: true, mode: 0o600,
+  });
   return file;
 }
 
-async function runAdvancedDocumentPipeline({
+// Required checks run against the same in-memory bytes as saveArtifact.
+// A validator fault means verification is unavailable, never a passing grade.
+async function validateDelivery({ plan, prompt, artifact, validation }) {
+  const buffer = artifact.buffer;
+  const checks = validation.checks;
+  async function check(name, field, validate) {
+    try {
+      const report = await validate();
+      validation[field] = report;
+      checks[name] = report?.ok === true;
+    } catch {
+      validation[field] = { ok: false, reason: 'validator_unavailable' };
+      checks[name] = false;
+    }
+    return checks[name];
+  }
+  const mime = await check('mime_type', 'mimeType', () =>
+    require('../agents/mime-type-validator').validateMimeType({
+      buffer, declaredMime: artifact.mime, declaredExtension: plan.format,
+    }));
+  if (!mime) return false;
+  switch (plan.format) {
+    case 'pdf': {
+      const render = await check('pdf_render', 'pdfRender', () =>
+        require('../agents/pdf-render-validator').validatePdfRender({
+          buffer, prompt, minTextChars: plan.sourceContent ? 1 : undefined,
+          verifyText: text => verifyPdfText(plan, buffer, text),
+        }));
+      checks.intactBody = validation.pdfRender?.intactBody === true;
+      if (!checks.intactBody) validation.hasBlockingFailure = true;
+      return render && checks.intactBody;
+    }
+    case 'pptx':
+      return check('pptx_package', 'pptxPackage', () =>
+        require('../agents/pptx-package-validator').validatePptxPackage({
+          buffer, prompt, expectedSlides: plan.slidePlan?.manifest?.totalSlides || plan.slideTarget || undefined,
+        }));
+    case 'xlsx':
+      return check('xlsx_workbook', 'xlsxWorkbook', () =>
+        require('../agents/xlsx-workbook-validator').validateXlsxWorkbook({ buffer, prompt }));
+    default: return true;
+  }
+}
+
+// Non-streaming callers share exactly the same renderer and validation
+// gates. Consume its steps without exposing an SSE transport.
+async function runAdvancedDocumentPipeline(options = {}) {
+  const progress = createDocumentProgress();
+  const steps = documentSteps(options, progress);
+  try {
+    let next;
+    do { next = await steps.next(); } while (!next.done);
+    return next.value;
+  } finally {
+    progress.dispose();
+  }
+}
+
+// Renderers such as PptxGenJS write and reopen a local file. A common title
+// must never share that file across requests. Scope all attempts (including
+// intermediate Pandoc assets) to an exclusive directory with mode 0700.
+async function* documentSteps(options, progress) {
+  assertNotAborted(options.signal);
+  const root = path.resolve(options.outputDir || path.join(os.tmpdir(), 'siragpt-doc-pipeline'));
+  await fsp.mkdir(root, { recursive: true });
+  const outputDir = await fsp.mkdtemp(path.join(root, 'render-'));
+  try {
+    return yield* renderDocumentInWorkspace({ ...options, outputDir }, progress);
+  } finally {
+    // Only the directory returned by mkdtemp belongs to this operation.
+    await fsp.rm(outputDir, { force: true, recursive: true, maxRetries: 2 }).catch(() => {
+      console.warn('[document-pipeline] temporary workspace cleanup failed');
+    });
+  }
+}
+
+async function* renderDocumentInWorkspace({
   prompt,
   format,
   template,
   complexity = 'standard',
-  outputDir = path.join(os.tmpdir(), 'siragpt-doc-pipeline'),
+  outputDir,
   telemetryDir,
   maxRepairAttempts = 1,
   signal,
   referenceFiles = [],
   outline = [],
   researchSources = [],
+  researchExport,
   userId,
   chatId,
-} = {}) {
+  storeByCaller = false,
+  suppliedContent,
+}, progress) {
+  assertNotAborted(signal);
+  yield* progress.begin('plan', 7, 'Revisando el formato y las fuentes', 'Formato y fuentes revisados', 'plan');
   assertNotAborted(signal);
   const startedAt = Date.now();
   const taskId = createTaskId();
@@ -3141,19 +3080,30 @@ async function runAdvancedDocumentPipeline({
   const promptText = String(prompt || 'Crear documento profesional');
   const userPromptText = extractUserDocumentRequest(promptText);
   emit(events, 'orchestrator', 'running', 'Recepción de intención del usuario');
-  const detectedFormat = detectFormat(userPromptText, format);
-  const detectedTemplate = detectTemplate(userPromptText, template);
+  // A cell mentioning Excel or a source quoting a format name cannot
+  // override the user's requested file type or switch the template.
+  const promptBrief = stripResearchEvidenceContract(stripSourceContent(userPromptText));
+  const formatBrief = pastedTable(promptBrief)?.request ?? promptBrief;
+  const detectedFormat = detectFormat(formatBrief, format);
+  const detectedTemplate = detectTemplate(formatBrief, template);
   emit(events, 'orchestrator', 'complete', `Formato detectado: ${detectedFormat}`, { format: detectedFormat });
   emit(events, 'research', 'complete', 'Investigación contextual evaluada', { requiresResearch: /\b(real|doi|actual|fuentes|investiga)\b/i.test(userPromptText) });
   let plan = buildPlan({
     prompt: promptText,
+    suppliedContent,
     format: detectedFormat,
     template: detectedTemplate,
     complexity,
     referenceFiles,
     outline,
     researchSources,
+    researchExport,
   });
+  if (plan.format === 'xlsx') {
+    plan.workbookInput = workbookInput(plan.userRequest, referenceFiles, plan.sourceContent);
+    plan.title = workbookTitle(plan.userRequest, plan.workbookInput, plan.title);
+  }
+  const groundedExport = plan.researchReport || (plan.format === 'pptx' && plan.researchSources.length > 0);
   // Intent refinement (the "brain" layer): an LLM pass separates the CORE
   // TOPIC from delivery CONDITIONS and repairs constraint typos. Without it,
   // "crea una ppt de la gestión administrativa en 10 Landin porfavor de
@@ -3161,7 +3111,7 @@ async function runAdvancedDocumentPipeline({
   // hallucinated "las diez sucursales de Landin" — the misspelled
   // "10 láminas" was read as content. Fail-open: on any failure the
   // deterministic buildPlan parse stands.
-  if (!plan.sourceContent) {
+  if (!plan.sourceContent && !groundedExport && !plan.workbookInput) {
     try {
       const intent = await parseDocumentRequest({
         prompt: plan.userRequest,
@@ -3202,17 +3152,30 @@ async function runAdvancedDocumentPipeline({
   const groundedResearchDeck = plan.format === 'pptx'
     && Array.isArray(plan.researchSources)
     && plan.researchSources.length > 0;
+  yield* progress.begin('content', 27, groundedExport ? 'Organizando los estudios seleccionados'
+    : plan.workbookInput ? 'Preparando las columnas y los cálculos' : 'Preparando el contenido',
+  groundedExport ? 'Estudios organizados' : plan.workbookInput ? 'Estructura del libro definida' : 'Contenido preparado');
+  assertNotAborted(signal);
   emit(events, 'document_design', 'complete', 'Plantilla premium seleccionada', { template: detectedTemplate, palette: plan.qualityTargets.palette });
-  emit(events, 'content_generation', 'running', groundedResearchDeck
-    ? 'Estructurando evidencia científica seleccionada'
-    : 'Generando contenido por sección con LLM', { sections: plan.sections.length });
+  const converting = plan.sourceContent && ['docx', 'pdf', 'md', 'html', 'csv'].includes(plan.format);
+  emit(events, 'content_generation', 'running', plan.workbookInput
+    ? 'Preparando tipos de celda, cálculos y validaciones' : groundedExport
+    ? 'Estructurando evidencia científica seleccionada' : converting
+    ? 'Organizando el contenido original'
+    : 'Preparando el contenido de cada sección', { sections: plan.sections.length });
   // Per-section content generation. Without this step every slide falls
   // back to a hardcoded "Bloque N generado por la pipeline documental…"
   // placeholder regardless of what the user asked for. The call runs all
   // sections in parallel, swallows per-section errors via fallbackBlock,
   // and never aborts the wider pipeline — a content failure degrades to
   // the old shape rather than killing delivery.
-  if (groundedResearchDeck) {
+  if (converting) {
+    plan.blocks = [];
+    emit(events, 'content_generation', 'complete', 'Se conservó el contenido de origen');
+  } else if (plan.workbookInput) {
+    plan.blocks = [];
+    emit(events, 'content_generation', 'complete', 'Estructura del libro preparada');
+  } else if (groundedExport) {
     plan.blocks = [];
     emit(events, 'content_generation', 'complete', 'Contenido limitado a metadatos y hallazgos reportados', {
       sections: plan.sections.length,
@@ -3276,16 +3239,27 @@ async function runAdvancedDocumentPipeline({
     referenceBriefs: plan.referenceBriefs,
   });
   if (plan.format === 'pptx') {
+    if (!groundedResearchDeck && !llmDeck && !plan.sourceContent && !plan.referenceFiles.length) {
+      const chart = require('./pptx-user-table').chartFromTable(plan.userRequest);
+      if (chart) {
+        // Use the user's table as the source of truth for every series,
+        // including when no model is available to design the deck.
+        fallbackPptxPlan.slides.unshift(chart);
+        plan.userChart = chart;
+      }
+    }
     plan.slidePlan = groundedResearchDeck
       ? buildGroundedResearchPptxPlan({
         title: plan.title,
         sections: plan.sections,
         slideTarget: plan.slideTarget,
+        query: plan.researchQuery,
         researchSources: plan.researchSources,
         referenceBriefs: plan.referenceBriefs,
       })
       : attachSourceCitations(
         reconcilePptxPlan(llmDeck || fallbackPptxPlan, {
+          coverTitle: plan.title,
           slideTarget: plan.slideTarget,
           fallbackSlides: fallbackPptxPlan.slides,
           requiredItems: plan.presentationBrief?.mustInclude,
@@ -3324,9 +3298,17 @@ async function runAdvancedDocumentPipeline({
     assertNotAborted(signal);
     attempts += 1;
     emit(events, 'code', 'running', `Generando archivo técnico intento ${attempts}`);
-    artifact = await buildDocumentFile({ plan, outputDir });
+    yield* progress.begin('render', attempts === 1 ? 48 : 72,
+      (attempts === 1 ? 'Creando el archivo ' : 'Regenerando el archivo ') + plan.format.toUpperCase(),
+      'Archivo ' + plan.format.toUpperCase() + ' creado');
+    assertNotAborted(signal);
+    artifact = await buildDocumentFile({ plan, outputDir, signal });
     assertNotAborted(signal);
     emit(events, 'code', 'complete', 'Archivo técnico generado', { filename: artifact.filename, bytes: artifact.buffer.length });
+    yield* progress.begin('check', attempts === 1 ? 64 : 77,
+      groundedExport ? 'Verificando el esquema y las citas' : 'Verificando el archivo',
+      'Comprobaciones realizadas', 'verify');
+    assertNotAborted(signal);
     if (plan.format === 'xlsx') {
       try {
         excelJsInspection = await inspectXlsxCorporateStyle(artifact.buffer);
@@ -3342,6 +3324,10 @@ async function runAdvancedDocumentPipeline({
     const expected = expectedFor(plan.format, plan.template, plan.complexity, plan);
     emit(events, 'file_validation', 'running', 'Validando integridad y estructura interna');
     validation = validateDocument({ format: plan.format, buffer: artifact.buffer, expected });
+    if (groundedExport) {
+      Object.assign(validation.checks, auditResearchPackage(plan, artifact.buffer));
+      if (!Object.values(validation.checks).every(Boolean)) validation.passed = false;
+    }
     if (excelJsInspection) {
       validation.details = { ...(validation.details || {}), exceljs: excelJsInspection };
     }
@@ -3352,16 +3338,23 @@ async function runAdvancedDocumentPipeline({
     // layout defect safely. Return the diagnosis to the authoring agent.
     if (plan.format === 'pptx' && validation.checks?.designSafety === false) break;
     if (attempts > maxRepairAttempts) break;
+    yield* progress.finish(true);
     emit(events, 'qa', 'warning', 'Documento por debajo del umbral; iniciando reparación', { checks: validation.checks });
     plan = repairPlan(plan, validation);
     emit(events, 'refactor', 'complete', 'Plan documental reforzado para regeneración', { sections: plan.sections.length });
   }
 
+  assertNotAborted(signal);
+  const deliverable = await validateDelivery({ plan, prompt: promptText, artifact, validation });
+  if (!deliverable) validation.passed = false;
+  assertNotAborted(signal);
   // Visual QA is optional, but observations are never an approval. Record
   // coverage explicitly; a sampled or unavailable review cannot certify a deck.
   let critique;
   try {
-    critique = await runRenderCritique({
+    critique = !deliverable || plan.structuredExport
+      ? { skipped: true, reason: !deliverable ? 'file validation failed' : 'structured local export' }
+      : await runRenderCritique({
       filePath: artifact.outputPath,
       format: plan.format,
       expectation: `${plan.title} (${plan.template}, ${plan.format}) — solicitud: ${String(plan.userRequest || '').slice(0, 300)}`,
@@ -3410,7 +3403,9 @@ async function runAdvancedDocumentPipeline({
     events,
     artifact: {
       filename: artifact.filename,
-      path: artifact.outputPath,
+      // The renderer directory is removed in documentSteps, including on
+      // success. Never expose that temporary path as a stored artifact.
+      path: null,
       mime: artifact.mime,
       size: artifact.buffer.length,
       sha256: hashBuffer(artifact.buffer),
@@ -3423,18 +3418,27 @@ async function runAdvancedDocumentPipeline({
 
   const blockedPptxDesign = plan.format === 'pptx'
     && (validation.checks?.designSafety === false || validation.checks?.visualReview === false);
-  if ((groundedResearchDeck && !validation.passed) || blockedPptxDesign) {
-    try {
-      if (artifact.outputPath) await fsp.unlink(artifact.outputPath);
-    } catch { /* best effort cleanup before blocking delivery */ }
-    const error = new Error(blockedPptxDesign
-      ? 'La presentación necesita correcciones antes de entregarse. Revisa las diapositivas indicadas y conserva su contenido al ajustar el diseño.'
-      : 'La presentación científica no superó los controles de fidelidad y no se entregó. Revisa las fuentes seleccionadas o reduce el alcance.');
+  assertNotAborted(signal);
+  if (!deliverable || validation.hasBlockingFailure || (groundedExport && !validation.passed) || blockedPptxDesign) {
+    let message = 'No se pudo verificar el formato o la integridad del archivo. Se canceló su entrega.';
+    if (deliverable && blockedPptxDesign) {
+      message = 'La presentación necesita correcciones antes de entregarse. Revisa las diapositivas indicadas y conserva su contenido al ajustar el diseño.';
+    } else if (deliverable && groundedExport) {
+      message = plan.researchReport ? 'El informe científico no superó la verificación de las fuentes y el esquema.'
+        : 'La presentación científica no superó los controles de fidelidad y no se entregó. Revisa las fuentes seleccionadas o reduce el alcance.';
+    } else if (plan.format === 'pdf' && validation.pdfRender?.reason === 'text_mismatch') {
+      message = 'El texto leído del PDF difiere del original. Se canceló la entrega. Prueba con Word o HTML para conservar los caracteres y el orden.';
+    } else if (validation.checks?.intactRows === false || validation.checks?.intactBody === false) {
+      message = 'La copia no conserva el contenido original. Se canceló la entrega para evitar la pérdida de datos.';
+    }
+    const error = new Error(message);
     error.code = 'E_PARAMS';
     error.validation = validation;
     throw error;
   }
 
+  yield* progress.begin('store', 88, 'Preparando la descarga', 'Descarga preparada', 'persist');
+  assertNotAborted(signal);
   // ArtifactUrlResolver — persist the bytes once and hand the chat
   // a real URL instead of an inline `data:base64` blob. data URLs
   // were the original delivery channel because nothing else was wired
@@ -3450,128 +3454,40 @@ async function runAdvancedDocumentPipeline({
   // contract as agent-task artifacts.
   let url = null;
   let dataUrl = null;
-  try {
-    const { saveArtifact } = require('../agents/task-tools');
-    const persisted = saveArtifact({
-      filename: artifact.filename,
-      base64: artifact.buffer.toString('base64'),
-      mime: artifact.mime,
-      ownerUserId: userId || null,
-      chatId: chatId || null,
-      validation,
-    });
-    url = persisted.downloadUrl;
-  } catch (err) {
-    // If the artifact store is unavailable we fall back to the
-    // inline data URL channel so the user still gets the file.
-    console.warn('[document-pipeline] saveArtifact failed; falling back to dataUrl:', err?.message);
+  let artifactId = null;
+  let storedPath = null;
+  const owner = typeof userId === 'string' && userId.trim() === userId ? userId : '';
+  // Task delivery persists once, under its own task/chat scope. Standalone
+  // calls without an owner can return bytes but cannot create a shared file.
+  if (!storeByCaller && owner) {
+    try {
+      const { saveArtifact } = require('../agents/task-tools');
+      const persisted = saveArtifact({
+        filename: artifact.filename,
+        base64: artifact.buffer.toString('base64'),
+        mime: artifact.mime,
+        ownerUserId: owner,
+        chatId: chatId || null,
+        validation,
+      });
+      url = persisted.downloadUrl;
+      storedPath = persisted.path || null;
+      // The exact owner-scoped ID must survive delivery and chat replay.
+      // Never reconstruct it from the filename, preview or download URL.
+      artifactId = documentArtifactId(persisted.id);
+    } catch {
+      // If the artifact store is unavailable we fall back to the
+      // inline data URL channel so the user still gets the file.
+      console.warn('[document-pipeline] artifact persistence failed; inline delivery only');
+    }
+  }
+  if (!storeByCaller && !url) {
     dataUrl = `data:${artifact.mime};base64,${artifact.buffer.toString('base64')}`;
-  }
-
-  // The pipeline writes a working copy to outputDir while building the file;
-  // the durable bytes now live via saveArtifact (offloaded to R2 when
-  // enabled) or the inline dataUrl fallback. Drop the temp copy so it doesn't
-  // accumulate on the VM disk.
-  try {
-    if (artifact.outputPath) await fsp.unlink(artifact.outputPath);
-  } catch { /* best effort cleanup */ }
-
-  // PdfRenderValidator (phase 4) — gate "Validado" on PDFs the same
-  // way MathRenderValidator gates DOCX. Static integrity check:
-  // confirms the magic bytes, parses page count, and (when the
-  // prompt asked for prose) refuses to ship a 0-text PDF that
-  // silently dropped its body.
-  if (plan.format === 'pdf') {
-    try {
-      const { validatePdfRender } = require('../agents/pdf-render-validator');
-      const pdfReport = await validatePdfRender({
-        buffer: artifact.buffer,
-        prompt: promptText,
-      });
-      validation.checks = validation.checks || {};
-      validation.checks.pdf_render = pdfReport.ok;
-      if (!pdfReport.ok) {
-        validation.passed = false;
-      }
-      validation.pdfRender = pdfReport;
-    } catch (err) {
-      console.warn('[document-pipeline] pdf-render-validator failed:', err?.message);
-      validation.checks = validation.checks || {};
-      validation.checks.pdf_render = true;
-    }
-  }
-
-  // MimeTypeValidator (phase 5) — every format gets the magic-byte
-  // cross-check before delivery, so a renamed-binary masquerading
-  // as the declared format never reaches the chip with a green
-  // "Validado" badge. Plain-text formats (csv/md/txt/json/xml/html)
-  // fall through cleanly because they have no magic-byte signature
-  // and the validator trusts the declaration.
-  try {
-    const { validateMimeType } = require('../agents/mime-type-validator');
-    const mimeReport = await validateMimeType({
-      buffer: artifact.buffer,
-      declaredMime: artifact.mime,
-      declaredExtension: plan.format,
-    });
-    validation.checks = validation.checks || {};
-    validation.checks.mime_type = mimeReport.ok;
-    if (!mimeReport.ok) {
-      validation.passed = false;
-    }
-    validation.mimeType = mimeReport;
-  } catch (err) {
-    console.warn('[document-pipeline] mime-type-validator failed:', err?.message);
-    validation.checks = validation.checks || {};
-    validation.checks.mime_type = true;
-  }
-
-  // PptxPackageValidator (phase 6) — slide manifest vs. slide bodies
-  // on PPTX artifacts. Catches PowerPoint-specific failures: 0 slide
-  // bodies, manifest references slide ids that were never written.
-  if (plan.format === 'pptx') {
-    try {
-      const { validatePptxPackage } = require('../agents/pptx-package-validator');
-      const pptxReport = await validatePptxPackage({
-        buffer: artifact.buffer,
-        prompt: promptText,
-        expectedSlides: plan.slidePlan?.manifest?.totalSlides || plan.slideTarget || undefined,
-      });
-      validation.checks = validation.checks || {};
-      validation.checks.pptx_package = pptxReport.ok;
-      if (!pptxReport.ok) validation.passed = false;
-      validation.pptxPackage = pptxReport;
-    } catch (err) {
-      console.warn('[document-pipeline] pptx-package-validator failed:', err?.message);
-      validation.checks = validation.checks || {};
-      validation.checks.pptx_package = true;
-    }
-  }
-
-  // XlsxWorkbookValidator (phase 6) — sheet manifest vs. sheet
-  // bodies and cell content count for XLSX artifacts. Catches
-  // Excel-specific failures: 0 sheets, manifest references sheets
-  // that don't exist, content-shape prompt + zero cells.
-  if (plan.format === 'xlsx') {
-    try {
-      const { validateXlsxWorkbook } = require('../agents/xlsx-workbook-validator');
-      const xlsxReport = await validateXlsxWorkbook({
-        buffer: artifact.buffer,
-        prompt: promptText,
-      });
-      validation.checks = validation.checks || {};
-      validation.checks.xlsx_workbook = xlsxReport.ok;
-      if (!xlsxReport.ok) validation.passed = false;
-      validation.xlsxWorkbook = xlsxReport;
-    } catch (err) {
-      console.warn('[document-pipeline] xlsx-workbook-validator failed:', err?.message);
-      validation.checks = validation.checks || {};
-      validation.checks.xlsx_workbook = true;
-    }
   }
 
   return {
     ...record,
+    artifact: { ...record.artifact, path: storedPath, ...(artifactId ? { id: artifactId } : {}) },
     telemetryPath,
     buffer: artifact.buffer,
     url,
@@ -3580,20 +3496,12 @@ async function runAdvancedDocumentPipeline({
 }
 
 async function* streamAdvancedDocumentPipeline(opts = {}) {
-  const stages = [
-    [5, 'Orquestando agentes documentales'],
-    [14, 'Analizando intención y formato'],
-    [24, 'Diseñando estructura premium'],
-    [36, 'Generando contenido y archivo'],
-    [62, 'Validando integridad técnica'],
-    [74, 'Calculando métricas de calidad'],
-    [86, 'Supervisión y reparación automática'],
-    [96, 'Preparando entrega final'],
-  ];
-  for (const [pct, label] of stages.slice(0, 4)) yield { type: 'stage', pct, label };
+  const progress = createDocumentProgress();
   try {
-    const result = await runAdvancedDocumentPipeline(opts);
-    for (const [pct, label] of stages.slice(4)) yield { type: 'stage', pct, label };
+    const result = yield* documentSteps(opts, progress);
+    const needsPreview = ['docx', 'xlsx', 'pptx', 'csv'].includes(result.plan.format);
+    if (needsPreview) yield* progress.begin('preview', 94, 'Preparando la vista previa', 'Vista previa preparada');
+    assertNotAborted(opts.signal);
     const checks = result.validation.checks || {};
     const checkEntries = Object.entries(checks);
     const techPassed = checkEntries.filter(([, v]) => v === true).length;
@@ -3610,6 +3518,7 @@ async function* streamAdvancedDocumentPipeline(opts = {}) {
         : `Archivo ${String(result.plan.format || '').toUpperCase()} preparado.`,
       `${techPassed}/${techTotal} verificaciones técnicas pasadas`,
     ];
+    if (result.plan.draft) explanationParts.push('Plantilla para completar.');
     if (failedChecks.length > 0) {
       explanationParts.push(`Pendientes: ${failedChecks.join(', ')}.`);
     }
@@ -3618,18 +3527,23 @@ async function* streamAdvancedDocumentPipeline(opts = {}) {
       htmlPreview = buildPptxHtmlPreview(result.plan, result.artifact.filename, result.validation);
     } else if (['docx', 'xlsx', 'csv'].includes(result.plan.format)) {
       try {
-        const preview = await renderPreview(result.plan.format, result.buffer.toString('base64'));
+        const preview = await renderPreview(result.plan.format, result.buffer.toString('base64'), {
+          calculated: Boolean(result.plan.workbookInput),
+        });
         htmlPreview = preview?.html || null;
       } catch (err) {
         console.warn('[document-pipeline] preview render failed:', err?.message);
       }
     }
+    assertNotAborted(opts.signal);
+    yield* progress.finish(needsPreview && !htmlPreview);
     const file = {
       type: 'doc',
       artifactId: result.artifact.id,
       format: result.plan.format,
       title: result.plan.title,
       explanation: explanationParts.join(' '),
+      ...(result.plan.draft ? { draft: true } : {}),
       filename: result.artifact.filename,
       // Phase 3: prefer the auth-gated URL the artifact store gave us.
       // dataUrl stays as a transitional fallback for the rare case the
@@ -3648,7 +3562,6 @@ async function* streamAdvancedDocumentPipeline(opts = {}) {
       } : undefined,
       metrics: result.validation,
       taskId: result.taskId,
-      telemetryPath: result.telemetryPath,
     };
     const checksLine = failedChecks.length === 0
       ? `Verificaciones técnicas: ${techPassed}/${techTotal} ✓`
@@ -3656,9 +3569,15 @@ async function* streamAdvancedDocumentPipeline(opts = {}) {
     const sourcePreview = result.plan.sourceContent
       ? String(result.plan.sourceContent).trim().slice(0, 700).trim()
       : '';
-    const deliverySummary = result.plan.format === 'pptx'
+    const workbookSummary = {
+      table: 'Usé la tabla que compartiste. El libro incluye la hoja de datos, un resumen con fórmulas y una guía.',
+      sample: 'El libro contiene datos de ejemplo. Sustitúyelos por tus cifras antes de usar los resultados.',
+      template: 'Preparé una plantilla editable. Introduce tus cifras en las celdas de entrada para actualizar el resumen.',
+    }[result.plan.workbookMode];
+    const draftNote = result.plan.draft ? 'Preparé una plantilla editable. Hay secciones o tablas pendientes de completar con tus datos.' : '';
+    const deliverySummary = draftNote || workbookSummary || (result.plan.format === 'pptx'
       ? `Preparé una presentación de **${result.plan.slidePlan?.manifest?.totalSlides || result.validation?.details?.slides || 0} diapositivas** siguiendo el alcance solicitado. Puedes revisarla en la vista previa y descargar el PowerPoint editable.`
-      : 'Preparé el archivo solicitado y lo dejé disponible para vista previa y descarga.';
+      : 'Preparé el archivo solicitado y lo dejé disponible para vista previa y descarga.');
     const finalContent = sourcePreview
       ? `**${result.plan.title}**\n\nColoqué el contenido anterior en el archivo descargable.\n\nVista previa del contenido incluido:\n\n${sourcePreview}${result.plan.sourceContent.length > sourcePreview.length ? '…' : ''}\n\n${checksLine} · Intentos: **${result.attempts.length}**`
       : `**${result.plan.title}**\n\n${deliverySummary}\n\n${checksLine} · Intentos: **${result.attempts.length}**`;
@@ -3671,7 +3590,11 @@ async function* streamAdvancedDocumentPipeline(opts = {}) {
       taskId: result.taskId,
     };
   } catch (err) {
+    if (opts.signal?.aborted) throw err;
+    yield* progress.finish(true);
     yield { type: 'error', error: err.message || 'advanced document pipeline failed' };
+  } finally {
+    progress.dispose();
   }
 }
 

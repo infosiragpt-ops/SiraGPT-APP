@@ -235,12 +235,17 @@ describe('looksLikeDocumentFollowupQuestion — a question word alone is not a f
   test('self-contained questions never re-attach earlier files', () => {
     for (const q of [
       'cuando es 2+2?',
+      'Cuando termines, dime si entregaste la copia. Prueba de cola Zafiro.',
+      '¿Ya completaste el archivo?',
+      'Cuando termines dime si entregaste el documento.',
       '¿qué hora es?',
       '¿cómo estás?',
       '¿cuánto es 15*3?',
       'qué opinas de la inteligencia artificial',
       '¿dónde queda Lima?',
       'entiendo',
+      'revisa el clima de Lima',
+      'quiero el itinerario completo de mi viaje',
       'y puedes resolver ejercicios mas avanzado?',
     ]) {
       assert.equal(looksLikeDocumentFollowupQuestion(q), false, `expected false for: ${q}`);
@@ -251,11 +256,16 @@ describe('looksLikeDocumentFollowupQuestion — a question word alone is not a f
     for (const q of [
       'resúmelo',
       'explícalo mejor',
+      'dame un análisis',
+      'Haz un resumen breve',
       'de qué trata',
       '¿qué dice en la página 3?',
       'cuál es la conclusión',
       'y el título del de arriba?',
       'agrega una tabla al final',
+      'Revisa este Word y enumera riesgos',
+      'Revisar el documento de arriba',
+      'Completa el informe con una tabla',
     ]) {
       assert.equal(looksLikeDocumentFollowupQuestion(q), true, `expected true for: ${q}`);
     }
@@ -317,9 +327,59 @@ test('transcription-to-file detection tolerates one typo in the format word', ()
     assert.equal(ma.isPlainTranscriptionRequest(prompt), false, prompt);
   }
   // The attachment is the SOURCE here, not the output → plain transcription.
-  for (const prompt of ['transcribe el archivo', 'transcribe este documento', 'transcribe el word adjunto', 'transcripción literal del audio']) {
+  for (const prompt of [
+    'transcribe el archivo',
+    'transcribe este documento',
+    'transcribe el word adjunto',
+    'transcripción literal del audio',
+    'trnadscririrbi',
+    'trnadscribir este audio y la imagen',
+    'trnascribir por favor',
+    'trancribir el documento',
+    'transcirbir todo',
+    'trasncribir',
+    'trascribir',
+  ]) {
     assert.equal(ma.transcriptionFileOutputFormat(prompt), null, prompt);
     assert.equal(ma.isPlainTranscriptionRequest(prompt), true, prompt);
   }
   assert.equal(ma.isTranscriptionToFileRequest('hazme un word con el resumen'), false, 'not a transcription at all');
+});
+
+test('buildTranscriptionTextFromFiles combines document text with vision grounding for mixed image + document attachments', async () => {
+  const ma = require('../src/services/message-attachments');
+  const rows = [
+    {
+      id: 'doc-1',
+      userId: 'u1',
+      originalName: 'contrato.pdf',
+      filename: 'contrato.pdf',
+      mimeType: 'application/pdf',
+      extractedText: 'Cláusula primera: el servicio inicia el 1 de noviembre con soporte completo.',
+    },
+    {
+      id: 'img-1',
+      userId: 'u1',
+      originalName: 'firma-anexo.png',
+      filename: 'firma-anexo.png',
+      mimeType: 'image/png',
+      extractedText: '',
+    },
+  ];
+  const prisma = {
+    file: {
+      findMany: async ({ where }) => rows.filter(r => r.userId === where.userId && where.id.in.includes(r.id)),
+    },
+  };
+  const combined = await ma.buildTranscriptionTextFromFiles(prisma, {
+    userId: 'u1',
+    fileIds: ['doc-1', 'img-1'],
+    visionByFileId: {
+      'img-1': 'Anexo visual firmado con sello de aprobación y fecha 1 de noviembre.',
+    },
+  });
+  assert.match(combined, /contrato\.pdf/);
+  assert.match(combined, /Cláusula primera/);
+  assert.match(combined, /firma-anexo\.png/);
+  assert.match(combined, /Anexo visual firmado con sello de aprobación/);
 });

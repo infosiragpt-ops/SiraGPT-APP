@@ -109,16 +109,29 @@ describe("chat title (claude.ai style)", () => {
     const newChat = vi.fn()
     window.addEventListener(COMPOSER_PREFILL_EVENT, prefill)
     window.addEventListener(SKILL_NEW_CHAT_EVENT, newChat)
-    render(<ChatTitleMenu chat={chat} />)
+    render(<ChatTitleMenu chat={chat} ownerId="alice" />)
     await userEvent.click(screen.getByTestId("chat-title-menu-trigger"))
     await userEvent.click(await screen.findByText("Convertir en habilidad"))
     await waitFor(() => expect(newChat).toHaveBeenCalledTimes(1))
     expect(prefill).toHaveBeenCalledTimes(1)
     expect((newChat.mock.calls[0][0] as CustomEvent).detail.name).toBe("skill-creator")
-    expect(consumeComposerPrefill()).toMatch(/«resolver» \(ID de sesión chat_123\)/)
-    expect(consumeComposerPrefill()).toBeNull()
+    expect(consumeComposerPrefill("alice")).toEqual({
+      skill: "skill-creator", text: expect.stringMatching(/«resolver» \(ID de sesión chat_123\)/),
+    })
+    expect(sessionStorage.getItem("sira:try-skill")).toBeNull()
+    expect(consumeComposerPrefill("alice")).toBeNull()
     window.removeEventListener(COMPOSER_PREFILL_EVENT, prefill)
     window.removeEventListener(SKILL_NEW_CHAT_EVENT, newChat)
+  })
+
+  it("only hands the skill brief to the owner who chose the new chat", async () => {
+    render(<ChatTitleMenu chat={chat} ownerId="alice" />)
+    await userEvent.click(screen.getByTestId("chat-title-menu-trigger"))
+    await userEvent.click(await screen.findByText("Convertir en habilidad"))
+    await waitFor(() => expect(sessionStorage.getItem("sira:composer-prefill:owner")).toBe("alice"))
+    expect(sessionStorage.getItem("sira:try-skill")).toBeNull()
+    expect(consumeComposerPrefill("bob")).toBeNull()
+    expect(consumeComposerPrefill("alice")).toBeNull()
   })
 
   it("«Añadir al proyecto» lists the sidebar folders and marks the current one", async () => {

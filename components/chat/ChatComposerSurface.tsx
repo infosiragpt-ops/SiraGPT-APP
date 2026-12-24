@@ -101,13 +101,22 @@ export function ChatComposerSurface({
   )
 }
 
+// The Send button can become Stop at the same pointer coordinates before
+// the second click lands. Ignore only continuations of that click sequence.
+// Keyboard activation (detail 0) and a new click (detail 1) have no delay.
+function primaryClick(action: () => void) {
+  return (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (event.detail <= 1) action()
+  }
+}
+
 export function ChatComposerPrimaryAction({
   input,
   hasAttachment,
   requiresPromptBeforePrimarySend,
   busy,
+  holdLabel,
   isStopButtonVisible,
-  shouldPrioritizeStopButton,
   pendingStop,
   isCurrentChatStreaming,
   onSend,
@@ -117,13 +126,15 @@ export function ChatComposerPrimaryAction({
   hasAttachment: boolean
   requiresPromptBeforePrimarySend: boolean
   busy: boolean
+  holdLabel?: string
   isStopButtonVisible: boolean
-  shouldPrioritizeStopButton: boolean
   pendingStop: boolean
   isCurrentChatStreaming: boolean
   onSend: () => void
   onStop: () => void
 }) {
+  const blocked = busy || Boolean(holdLabel)
+  const followUp = holdLabel || "Enviar mensaje · se procesa en orden"
   const hasText = input.trim().length > 0
   const needsPrompt = requiresPromptBeforePrimarySend && !hasText
   const canSend = requiresPromptBeforePrimarySend ? hasText : (hasText || hasAttachment)
@@ -132,17 +143,17 @@ export function ChatComposerPrimaryAction({
   // button and voice mode lives in the "+" menu, so the bar never shows two
   // adjacent speech affordances that behave the same way.
   if (!isStopButtonVisible) {
-    const label = canSend
+    const label = holdLabel || (canSend
       ? "Enviar (⏎)"
       : needsPrompt
         ? "Describe lo que quieres crear"
-        : "Escribe un mensaje para enviar"
+        : "Escribe un mensaje para enviar")
     return (
       <Tooltip>
         <TooltipTrigger asChild>
           <Button
-            onClick={onSend}
-            disabled={!canSend || busy}
+            onClick={primaryClick(onSend)}
+            disabled={!canSend || blocked}
             size="icon"
             aria-label={label}
             className={cn(
@@ -151,6 +162,7 @@ export function ChatComposerPrimaryAction({
               "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2",
               "disabled:cursor-not-allowed disabled:active:scale-100 disabled:translate-y-0",
             )}
+            aria-busy={busy}
           >
             {busy ? (
               <ThinkingIndicator size="sm" className="h-[15px] w-[15px]" />
@@ -166,48 +178,49 @@ export function ChatComposerPrimaryAction({
     )
   }
 
-  if (hasText && !shouldPrioritizeStopButton) {
-    return (
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            onClick={onSend}
-            size="icon"
-            aria-label="Enviar a la cola · se procesa en orden"
-            className={cn(
-              "composer-send-button h-9 w-9 rounded-full p-0 transition-all duration-200",
-              "active:scale-[0.96]",
-            )}
-          >
-            <ComposerSendArrow className="h-[16px] w-[16px]" />
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent side="top"><p>Enviar a la cola · se procesa en orden</p></TooltipContent>
-      </Tooltip>
-    )
-  }
-
   return (
-    <Button
-      onClick={onStop}
-      size="icon"
-      aria-label="Detener generación"
-      title="Detener"
-      disabled={pendingStop && isCurrentChatStreaming}
-      className={cn(
-        "composer-stop-button h-9 w-9 rounded-full p-0 transition-all duration-200",
-        "active:scale-[0.96]",
-        "disabled:opacity-70 disabled:cursor-not-allowed disabled:active:scale-100",
+    <>
+      <Button
+        onClick={primaryClick(onStop)}
+        size="icon"
+        aria-label="Detener generación"
+        title="Detener"
+        disabled={pendingStop && isCurrentChatStreaming}
+        className={cn(
+          "composer-stop-button h-9 w-9 rounded-full p-0 transition-all duration-200",
+          "active:scale-[0.96]",
+          "disabled:opacity-70 disabled:cursor-not-allowed disabled:active:scale-100",
+        )}
+      >
+        {pendingStop ? (
+          <ThinkingIndicator size="sm" className="relative z-[1] h-[15px] w-[15px]" />
+        ) : (
+          <span
+            aria-hidden
+            className="composer-stop-icon relative z-[1] block h-2.5 w-2.5 shrink-0 rounded-[2px]"
+          />
+        )}
+      </Button>
+      {canSend && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              onClick={primaryClick(onSend)}
+              size="icon"
+              disabled={blocked}
+              aria-busy={busy}
+              aria-label={followUp}
+              className={cn(
+                "composer-send-button h-9 w-9 rounded-full p-0 transition-all duration-200",
+                "active:scale-[0.96]",
+              )}
+            >
+              {busy ? <ThinkingIndicator size="sm" className="h-[15px] w-[15px]" /> : <ComposerSendArrow className="h-[16px] w-[16px]" />}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="top"><p>{followUp}</p></TooltipContent>
+        </Tooltip>
       )}
-    >
-      {pendingStop ? (
-        <ThinkingIndicator size="sm" className="relative z-[1] h-[15px] w-[15px]" />
-      ) : (
-        <span
-          aria-hidden
-          className="composer-stop-icon relative z-[1] block h-2.5 w-2.5 shrink-0 rounded-[2px]"
-        />
-      )}
-    </Button>
+    </>
   )
 }

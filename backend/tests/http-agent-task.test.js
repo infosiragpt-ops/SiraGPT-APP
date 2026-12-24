@@ -208,21 +208,34 @@ describe('HTTP agent task route', () => {
 
 describe('HTTP admin queue route', () => {
   let restoreEnv;
-  let adminAuth;
-  let userAuth;
+  let session;
+  function actor(t, id, isAdmin) {
+    // Each session double intercepts all token reads, so install only
+    // the active identity. Exercise the real global permission middleware.
+    session = installAuthSessionMock({ id, email: id + '@example.test', isAdmin });
+    const prisma = require('../src/config/database');
+    const original = prisma.userRole.findMany;
+    const roles = t.mock.fn(async () => isAdmin ? [
+      { role: { permissions: [{ permission: { code: 'admin.queues.read' } }] } },
+    ] : []);
+    prisma.userRole.findMany = roles;
+    t.after(() => {
+      prisma.userRole.findMany = original;
+      assert.deepEqual(roles.mock.calls.map(call => call.arguments[0].where),
+        [{ userId: id, scope: 'GLOBAL', scopeId: null }]);
+    });
+    return session.authHeader;
+  }
 
   beforeEach(() => {
     restoreEnv = rememberEnv(['REDIS_URL']);
     delete process.env.REDIS_URL;
-    adminAuth = installAuthSessionMock({ id: 'admin-http-1', email: 'admin-http@example.com', isAdmin: true });
-    userAuth = installAuthSessionMock({ id: 'user-http-2', email: 'user-http-2@example.com', isAdmin: false });
     delete require.cache[require.resolve('../src/routes/admin-queues')];
   });
 
   afterEach(() => {
     delete require.cache[require.resolve('../src/routes/admin-queues')];
-    userAuth.restore();
-    adminAuth.restore();
+    session?.restore();
     restoreEnv();
   });
 
@@ -230,20 +243,23 @@ describe('HTTP admin queue route', () => {
     return buildRouteTestApp('/api/admin/queues', reloadModule('../src/routes/admin-queues'));
   }
 
-  test('requires admin privileges for queue status', async () => {
+  test('requires admin privileges for queue status', async t => {
+    const auth = actor(t, 'user-http-2', false);
     const res = await request(buildApp())
       .get('/api/admin/queues/status')
-      .set('Authorization', userAuth.authHeader);
+      .set('Authorization', auth);
 
     assert.equal(res.status, 403);
-    assert.equal(res.body.error, 'Admin access required');
+    assert.equal(res.body.error, 'forbidden');
+    assert.equal(res.body.missingPermission, 'admin.queues.read');
     assertContractResponse('admin.queues.status', 403, res.body);
   });
 
-  test('reports disabled queue board cleanly without Redis', async () => {
+  test('reports disabled queue board cleanly without Redis', async t => {
+    const auth = actor(t, 'admin-http-1', true);
     const res = await request(buildApp())
       .get('/api/admin/queues/status')
-      .set('Authorization', adminAuth.authHeader);
+      .set('Authorization', auth);
 
     assert.equal(res.status, 200);
     assert.equal(res.body.ok, true);

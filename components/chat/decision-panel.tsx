@@ -3,6 +3,7 @@
 import * as React from "react"
 import { ArrowRight, ChevronLeft, ChevronRight, Pencil, X } from "lucide-react"
 import { toast } from "sonner"
+import { ProjectEditReview, useProjectReview } from "./project-edit-review"
 import { cn } from "@/lib/utils"
 import { apiClient } from "@/lib/api"
 import { agentTaskService } from "@/lib/agent-task-service"
@@ -28,46 +29,81 @@ function pickDefault(question: ChatDecisionQuestion): ChatDecisionOption | null 
 
 export function ChatDecisionPanel({ request, onReply, onResolved }: ChatDecisionPanelProps) {
   const questions = request.questions
+  const project = useProjectReview(request.projectReview)
+  const needsReview = !!request.projectReview
   const [index, setIndex] = React.useState(0)
   const [answers, setAnswers] = React.useState<AnswerMap>({})
-  const [busy, setBusy] = React.useState(false)
+  const [sending, setBusy] = React.useState(false)
+  const busy = sending || project.vote === "sending" || project.vote === "unknown" || !!project.expired
   const [answered, setAnswered] = React.useState(false)
   const [customOpen, setCustomOpen] = React.useState(false)
   const [customText, setCustomText] = React.useState("")
   const question = questions[index]
-  const selected = (question && answers[question.id]) || pickDefault(question)
+  // Defaults and skip shortcuts belong to clarifications. A tool or task
+  // consent is a separate explicit button activation and has no default.
+  const clarification = request.kind === "clarification"
+  const selected = (question && answers[question.id]) || (question && clarification ? pickDefault(question) : null)
+  const submitted = React.useRef(false)
+  const questionIds = JSON.stringify(questions.map(item => item.id))
 
   React.useEffect(() => {
+    submitted.current = false
     setIndex(0)
     setAnswers({})
     setCustomOpen(false)
     setCustomText("")
     setAnswered(false)
     setBusy(false)
-  }, [request.permissionId, request.runId, questions.map((item) => item.id).join("|")])
+  }, [request.permissionId, request.runId, questionIds])
 
-  if (answered || !question) return null
+  React.useEffect(() => {
+    if (project.vote !== "confirmed" || answered) return
+    setAnswered(true)
+    onResolved?.()
+  }, [project.vote, answered, onResolved])
+
+  if (answered || project.vote === "confirmed" || !question) return null
 
   const total = questions.length
   const finishWith = async (finalAnswers: AnswerMap) => {
-    if (busy) return
-    setBusy(true)
+    if (submitted.current || busy) return
     const first = questions[0] ? finalAnswers[questions[0].id] : null
+    if (request.projectReview) {
+      const decision = first?.id
+      const { permissionId } = request.projectReview
+      if (request.kind !== "permission" || request.permissionId !== permissionId ||
+        (decision !== "deny" && (decision !== "allow" || !project.ready()))) return
+      project.decide(async () => {
+        const result = await apiClient.resolveAgentPermission(permissionId, decision, { singleDispatch: true })
+        return result?.ok === true && result.decision === decision
+      })
+      return
+    }
+    submitted.current = true
+    setBusy(true)
     try {
-      if (request.kind === "permission" && request.permissionId && first) {
-        const decision = first.id as "allow" | "always_allow_in_chat" | "deny"
-        await apiClient.resolveAgentPermission(request.permissionId, decision)
-      } else if (request.kind === "approval" && request.runId && first && (first.id === "approve" || first.id === "reject")) {
+      if (request.kind === "permission") {
+        const decision = first?.id
+        if (!request.permissionId || (decision !== "allow" && decision !== "always_allow_in_chat" && decision !== "deny")) {
+          throw new Error("No se pudo identificar este permiso.")
+        }
+        const result = await apiClient.resolveAgentPermission(request.permissionId, decision)
+        if (!result?.ok) throw new Error("No se pudo registrar el permiso.")
+      } else if (request.kind === "approval") {
+        if (!request.runId || (first?.id !== "approve" && first?.id !== "reject")) {
+          throw new Error("No se pudo identificar esta solicitud.")
+        }
         const result = await agentTaskService.resolveApproval(request.runId, first.id)
-        if (!result.ok) throw new Error(result.error || "No se pudo registrar la aprobación")
-      } else {
+        if (!result?.ok) throw new Error("No se pudo registrar la aprobación.")
+      } else if (clarification) {
         const text = formatDecisionAnswers(questions, finalAnswers)
         if (text) onReply(text)
       }
       setAnswered(true)
       onResolved?.()
-    } catch (error: any) {
-      toast.error(error?.message || "No se pudo enviar tu respuesta. Inténtalo de nuevo.")
+    } catch {
+      submitted.current = false
+      toast.error("No se pudo confirmar la decisión. Revisa el estado antes de reintentar.")
       setBusy(false)
     }
   }
@@ -86,12 +122,14 @@ export function ChatDecisionPanel({ request, onReply, onResolved }: ChatDecision
   }
 
   const skipCurrent = () => {
+    if (!clarification) return
     const fallback = pickDefault(question)
     if (!fallback) return
     recordAndAdvance(fallback)
   }
 
   const skipRemaining = () => {
+    if (!clarification) return
     const nextAnswers = { ...answers }
     for (let i = index; i < questions.length; i += 1) {
       const item = questions[i]
@@ -113,7 +151,7 @@ export function ChatDecisionPanel({ request, onReply, onResolved }: ChatDecision
   }
 
   const handlePanelKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
-    if (busy || !question || customOpen) return
+    if (!clarification || busy || !question || customOpen || event.repeat) return
     const target = event.target as HTMLElement | null
     if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
       return
@@ -151,7 +189,7 @@ export function ChatDecisionPanel({ request, onReply, onResolved }: ChatDecision
       data-decision-kind={request.kind}
       aria-label="El agente necesita tu decisión"
       onKeyDown={handlePanelKeyDown}
-      className="rounded-2xl border border-border/80 bg-background px-3.5 py-3 shadow-[0_8px_24px_-20px_hsl(220_24%_14%_/_0.28)]"
+      className="max-h-[min(52dvh,27rem)] overflow-y-auto overscroll-contain break-words rounded-2xl border border-border/80 bg-background px-3.5 py-3 shadow-[0_8px_24px_-20px_hsl(220_24%_14%_/_0.28)]"
     >
       <p className="sr-only" role="status" aria-live="polite">
         {`El agente necesita tu decisión${total > 1 ? ` (${index + 1} de ${total})` : ""}: ${question.text}`}
@@ -184,7 +222,7 @@ export function ChatDecisionPanel({ request, onReply, onResolved }: ChatDecision
               </button>
             </>
           ) : null}
-          {request.allowSkip ? (
+          {clarification && request.allowSkip ? (
             <button
               type="button"
               disabled={busy}
@@ -197,21 +235,38 @@ export function ChatDecisionPanel({ request, onReply, onResolved }: ChatDecision
           ) : null}
         </div>
       </header>
+      {request.projectReview ? <ProjectEditReview review={request.projectReview} state={project} /> : null}
+      {request.kind === "permission" && request.memoryPreview ? (
+        <blockquote data-testid="memory-preview" dir="auto" className="mt-2 whitespace-pre-wrap rounded-lg bg-muted/60 px-3 py-2 text-sm leading-5 [overflow-wrap:anywhere]">
+          {request.memoryPreview}
+        </blockquote>
+      ) : null}
+      {request.kind === "permission" && request.browserPreview ? (
+        <blockquote data-testid="browser-input-preview" dir="auto"
+          className="mt-2 max-h-32 select-text overflow-y-auto whitespace-pre-wrap rounded-lg bg-muted/60 px-3 py-2 text-sm leading-5 [overflow-wrap:anywhere]">
+          {request.browserPreview}
+        </blockquote>
+      ) : null}
+      {request.kind === "permission" && request.permissionTarget ? (
+        <p data-testid="decision-target" className="mt-1 break-all text-[12.5px] text-muted-foreground">
+          Destino <bdi dir="auto" className="font-mono text-foreground">{request.permissionTarget}</bdi>
+        </p>
+      ) : null}
 
       <div className="mt-2.5 rounded-xl border border-border/80 bg-muted/15 p-1">
         {question.options.map((option, optionIndex) => {
           const isSelected = selected?.id === option.id
-          const recommended = Boolean(option.recommended)
+          const recommended = clarification && Boolean(option.recommended)
           return (
             <button
               key={option.id}
               type="button"
-              disabled={busy}
+              disabled={busy || (needsReview && option.id !== "deny" && (!project.ready() || option.id !== "allow"))}
               aria-pressed={isSelected}
-              aria-keyshortcuts={optionIndex < 9 ? String(optionIndex + 1) : undefined}
+              aria-keyshortcuts={clarification && optionIndex < 9 ? String(optionIndex + 1) : undefined}
               onClick={() => recordAndAdvance(option)}
               className={cn(
-                "flex w-full items-start gap-3 rounded-lg px-2.5 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                "flex w-full items-start gap-3 rounded-lg px-2.5 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
                 optionIndex > 0 ? "mt-0.5" : "",
                 isSelected
                   ? "bg-background shadow-[inset_0_0_0_1.5px_hsl(var(--foreground))]"
@@ -277,7 +332,7 @@ export function ChatDecisionPanel({ request, onReply, onResolved }: ChatDecision
         </div>
       ) : (
         <div className="mt-2 flex items-center justify-between gap-2">
-          {request.allowCustomReply ? (
+          {clarification && request.allowCustomReply ? (
             <button
               type="button"
               disabled={busy}
@@ -288,7 +343,7 @@ export function ChatDecisionPanel({ request, onReply, onResolved }: ChatDecision
               Algo más
             </button>
           ) : <span />}
-          {request.allowSkip ? (
+          {clarification && request.allowSkip ? (
             <button
               type="button"
               disabled={busy}

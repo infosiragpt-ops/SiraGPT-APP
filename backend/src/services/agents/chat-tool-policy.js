@@ -29,6 +29,8 @@ const {
   resolveComposerPermission,
 } = require('../composer-permission');
 
+const { requiresReview } = require('../agent-harness/interactive-controls');
+
 const HIGH_RISK_TOOLS = new Set([
   'host_bash',
   'host_file',
@@ -79,28 +81,28 @@ function createChatToolGate(opts = {}) {
     : resolveComposerPermission(opts);
   const deferProtectedAsk = opts.deferProtectedAsk === true;
 
-  function authorize(toolName, authCtx = {}) {
+  function authorize(toolName, authCtx = {}, toolArgs) {
     if (typeof toolName !== 'string' || !toolName) {
       return { ok: false, reason: 'invalid_tool_name' };
     }
     const permission = authCtx.permission != null
       ? authCtx.permission
       : (authCtx.toolPermission != null ? authCtx.toolPermission : gatePermission);
-    const composer = authorizeComposerTool(permission, toolName, authCtx);
+    const composer = authorizeComposerTool(permission, toolName, { ...authCtx, toolArgs });
     if (composer.denied) {
       return { ok: false, reason: composer.reason || 'composer_permission_denied' };
     }
-    if (composer.needsPermission) {
-      // Protegido write with a live reviewer: let it through so the harness
-      // confirm tier pauses on permission_request. Without a reviewer this
-      // stays denied (fail-closed).
-      if (deferProtectedAsk) return { ok: true, deferredApproval: true };
+    // No live gate means the interactive chat cannot perform operations
+    // requiring explicit approval. This also covers a disabled harness.
+    if (opts.reviewerAvailable === false && requiresReview(toolName, toolArgs)) {
+      return { ok: false, reason: 'approval_unavailable' };
+    }
+    if (composer.needsPermission && !deferProtectedAsk) {
       return { ok: false, reason: composer.reason || 'composer_permission_denied' };
     }
-    // Low-risk tools: allow without ceremony.
-    if (!isHighRiskTool(toolName)) {
-      return { ok: true };
-    }
+    // A deferred review must never skip the deployment restrictions below.
+    const permitted = composer.needsPermission ? { ok: true, deferredApproval: true } : { ok: true };
+    if (!isHighRiskTool(toolName)) return permitted;
     // High-risk tools: apply deployment policy.
     if (policy.disabled) {
       return { ok: false, reason: 'host_tools_disabled' };
@@ -116,7 +118,7 @@ function createChatToolGate(opts = {}) {
         onAudit({ tool: toolName, userId: authCtx.userId || null, clearance: authCtx.clearance || null });
       } catch { /* audit must never break dispatch */ }
     }
-    return { ok: true };
+    return permitted;
   }
 
   return { authorize, policy, isHighRiskTool };

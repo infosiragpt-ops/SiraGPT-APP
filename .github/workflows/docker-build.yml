@@ -63,7 +63,7 @@ jobs:
   sandbox-runner:
     name: Docker · document sandbox SPSS
     runs-on: ubuntu-latest
-    # The image installs ~230 Python libraries, TeX Live and LibreOffice and
+    # The image installs ~260 Python libraries, TeX Live and LibreOffice and
     # then runs its own functional suite; a cold build takes about 20 minutes.
     timeout-minutes: 50
     steps:
@@ -123,10 +123,63 @@ jobs:
           # them in the isolation production uses (no network, no root, no
           # capabilities, read-only root filesystem) and keeps the per-test
           # log in the job output.
-          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+          # verify_env.py also runs inside a live production session at publish
+          # time, so give it exactly those limits (1 GB, 1 CPU, 100 processes):
+          # an import that only works on a bigger machine must fail here.
+          time docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --memory 1g --memory-swap 1g --cpus 1 --pids-limit 100 \
             --read-only --tmpfs /tmp --tmpfs /workspace:uid=10001,gid=10001 \
-            --entrypoint python3 siragpt-doc-sandbox:ci /opt/sira/verify_env.py
+            --entrypoint python3 siragpt-doc-sandbox:ci -E -s /opt/sira/verify_env.py
           docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
             --read-only --tmpfs /tmp --tmpfs /workspace:uid=10001,gid=10001 \
             -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python3 siragpt-doc-sandbox:ci \
             -m pytest -q -p no:cacheprovider --basetemp=/tmp/sira-tests --durations=25 /opt/sira/tests
+          # Docker copies /workspace into every new conversation volume.
+          seed_mb=$(docker run --rm --network none --entrypoint du siragpt-doc-sandbox:ci -sm /workspace | cut -f1)
+          echo "workspace seed: ${seed_mb} MB, image: $(docker image inspect siragpt-doc-sandbox:ci --format '{{.Size}}') bytes"
+          test "$seed_mb" -le 25
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --read-only --tmpfs /tmp --tmpfs /workspace:uid=10001,gid=10001 \
+            --entrypoint python3 siragpt-doc-sandbox:ci /opt/sira/smoke_formats.py /tmp/formats
+
+      - name: Precision toolkit works in the isolated Linux image
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof_dir="$RUNNER_TEMP/sandbox-precision-proof"
+          mkdir -p "$proof_dir"
+          # Exercise the exact startup contract against the actual image, not
+          # mocked metadata or the CI host's Python environment.
+          node - <<'JS' > "$proof_dir/runtime-probe.py"
+          process.stdout.write(require('./backend/src/services/agent-runner/runtime-verification').buildRuntimeProbe());
+          JS
+          docker run --rm -i --network none --cap-drop ALL --security-opt no-new-privileges \
+            --read-only --user 10001:10001 --memory 1g --cpus 1 --pids-limit 256 \
+            --entrypoint /usr/bin/python3 siragpt-doc-sandbox:ci -I -s - \
+            < "$proof_dir/runtime-probe.py" > "$proof_dir/runtime-contract.txt"
+          node - "$proof_dir/runtime-contract.txt" <<'JS'
+          const fs = require('node:fs');
+          const { parseRuntimeReport } = require('./backend/src/services/agent-runner/runtime-verification');
+          console.log(JSON.stringify(parseRuntimeReport({ exitCode: 0, stdout: fs.readFileSync(process.argv[2], 'utf8') })));
+          JS
+          docker image inspect siragpt-doc-sandbox:ci \
+            --format 'image_id={{.Id}} os={{.Os}} arch={{.Architecture}}' \
+            | tee "$proof_dir/image.txt"
+          # Use the built image, not packages installed on the CI host. Both
+          # writable directories are bounded tmpfs owned by the runtime user.
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --read-only --user 10001:10001 --memory 1g --memory-swap 1g --cpus 1 --pids-limit 256 \
+            --tmpfs /tmp:rw,exec,size=256m,uid=10001,gid=10001,mode=1777 \
+            --tmpfs /workspace:rw,exec,size=512m,uid=10001,gid=10001,mode=700 \
+            --entrypoint python3 siragpt-doc-sandbox:ci \
+            /opt/sira/smoke_precision.py /workspace/precision \
+            | tee "$proof_dir/results.jsonl"
+
+      - name: Upload precision proof from the built image
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-precision-proof
+          path: ${{ runner.temp }}/sandbox-precision-proof/
+          if-no-files-found: ignore
+          retention-days: 7

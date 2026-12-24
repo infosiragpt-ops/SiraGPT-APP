@@ -5,9 +5,8 @@
  * "haz un video de…", "compón una canción…", "narra este texto", "busca en
  * internet…": the request itself says which tool the user wants. This pure,
  * deterministic classifier turns that into a composer mode + the settings the
- * text implies (aspect ratio, count, quality, duration…) so the right chip
- * switches on with sensible defaults before the send — the user never has to
- * open the "+" menu first.
+ * text implies (aspect ratio, count, quality, duration…). Web search is a
+ * per-turn routing decision at send time, independent of the manual switch.
  *
  * Reuses the routing vocabulary of lib/ai-service.ts (video/music/voice media
  * patterns, image-analysis guard, output-format requests) and mirrors the
@@ -21,10 +20,13 @@ import {
   extractRequestedVideoDurationSeconds,
   extractRequestedVideoResolution,
   isImageAnalysisPrompt,
+  isPictureRequest,
   shouldAutoActivateVideoGeneration,
 } from "@/lib/ai-service"
 import { isAudioComposerFile, isMediaUnderstandingTurn, isVideoComposerFile } from "@/lib/chat/composer-files"
 import { detectDocumentChatFormat } from "@/lib/document-chat-request"
+import { currentPageFind, permittedWebInstruction } from "../../backend/src/services/computer/web-search-directive"
+import { pictureCount, recordingRequest } from "../../backend/src/services/media/media-request"
 
 export type ComposerAutoMode = "image" | "video" | "music" | "voice" | "web_search" | "docx" | "xlsx" | "pptx"
 
@@ -62,22 +64,6 @@ function normalize(text: string): string {
     .trim()
 }
 
-// Verbs that mean "produce it", shared by every mode.
-const CREATE_VERB =
-  "(?:cr(?:ea|eame|ear|eas)|gener(?:a|ame|ar|as|ate)|haz(?:me|melo|lo|la)?|hace(?:r|me)|dame|quiero|necesito|produc(?:e|eme|ir)|dise[nñ](?:a|ame|ar)|dibuj(?:a|ame|ar)|pint(?:a|ame|ar)|ilustr(?:a|ame|ar)|render(?:iza|izar)?|make|create|generate|draw|design|render|produce)"
-
-const IMAGE_NOUN =
-  "(?:imagen(?:es)?|image|foto(?:s|grafia|grafias)?|photo|picture|ilustraci(?:on|ones)|illustration|dibujo(?:s)?|drawing|logo(?:tipo|s)?|render(?:s)?|poster(?:s)?|afiche(?:s)?|banner(?:s)?|portada(?:s)?|wallpaper|thumbnail|miniatura|icono(?:s)?|icon|sticker(?:s)?|retrato(?:s)?|caricatura(?:s)?|infograf(?:ia|ias)|arte digital|pixel art)"
-
-const IMAGE_CREATE_RE = new RegExp(
-  `\\b${CREATE_VERB}\\b[^.?!]{0,90}\\b${IMAGE_NOUN}\\b|\\b${IMAGE_NOUN}\\b[^.?!]{0,60}\\b${CREATE_VERB}\\b`,
-  "i",
-)
-
-// "imagen corporativa/mental/de marca" and similar are not pictures.
-const IMAGE_FALSE_POSITIVE_RE =
-  /\b(?:imagen (?:corporativa|mental|de marca|publica|personal|profesional|institucional)|imagen que (?:proyect|d[ae]|transmit)|buena imagen|mala imagen|foto(?:s)? de perfil (?:que|donde)|logo(?:tipo)?s? (?:existentes?|actual(?:es)?) (?:que|y))\b/i
-
 const MUSIC_FALSE_POSITIVE_RE =
   /\b(?:letra(?:s)? (?:de|para) (?:una |la )?canci[oó]n|escrib\w* (?:la |una )?(?:letra|canci[oó]n)|analiza\w* (?:la |esta )?canci[oó]n|acordes|partitura|tablatura|historia de la m[uú]sica|teor[ií]a musical)\b/i
 
@@ -88,7 +74,7 @@ const QUESTION_OR_IDEATION_RE =
   /^(?:que|qu[eé]|cual|cu[aá]l|como|c[oó]mo|por que|por qu[eé]|cuando|cu[aá]ndo|donde|d[oó]nde|quien|qui[eé]n|cuanto|cu[aá]nto|explica|explicame|dime|cuentame|recomienda|sugiere|ideas? (?:de|para)|opciones (?:de|para))\b/i
 
 const WEB_SEARCH_RE =
-  /\b(?:busca(?:me|r)?|buscalo|investiga(?:me|r)?|averigua(?:me|r)?|consulta(?:me|r)?|search|look up|google(?:a|alo|ar)?)\b[^.?!]{0,60}\b(?:en (?:internet|la web|google|la red|linea|online)|online|noticias|ultim(?:a|as|o|os) (?:noticias|novedades)|actualizad[oa]|hoy|esta semana|este mes|precio actual|cotizaci[oó]n)\b|\b(?:ultim(?:as|os) noticias|noticias de hoy|que paso hoy|que esta pasando|tendencias actuales)\b/i
+  /\b(?:busca(?:me|r)?|buscalo|investiga(?:me|r)?|averigua(?:me|r)?|consulta(?:me|r)?|search|look up|google(?:a|alo|ar)?)\b[^.?!]{0,60}\b(?:en (?:internet|(?:la )?web(?! of science\b)|google|la red|linea|online)|online|noticias|ultim(?:a|as|o|os) (?:noticias|novedades)|actualizad[oa]|hoy|esta semana|este mes|precio actual|cotizaci[oó]n)\b|\b(?:ultim(?:as|os) noticias|noticias de hoy|que paso hoy|que esta pasando|tendencias actuales)\b/i
 
 const DOC_CREATE_RE =
   /\b(?:cr(?:ea|eame|ear)|gener(?:a|ame|ar)|haz(?:me)?|hace(?:r|me)|dame|quiero|necesito|elabora(?:me|r)?|redacta(?:me|r)?|prepara(?:me|r)?|arma(?:me|r)?|construye(?:me|r)?|exporta(?:me|r|lo|la|los|las)?|descarga(?:me|r|lo|la)?|convierte(?:lo|la|me|r)?|pasa(?:lo|la|me|r)?|make|create|generate|write|build|export)\b[^.?!]{0,80}\b(?:word|docx?|excel|xlsx?|hoja de calculo|spreadsheet|ppt|pptx|power ?point|presentaci[oó]n|diapositivas|slides?|deck|documento|informe|reporte|memoria|ensayo|monografia|tesis|carta|oficio|solicitud|curriculum|cv|contrato|acta|plantilla|tabla dinamica|cronograma)\b/i
@@ -96,16 +82,9 @@ const DOC_CREATE_RE =
 const DOC_FORMAT_QUESTION_RE =
   /\b(?:que dice|cual es|cuantas? (?:paginas?|filas?|columnas?|hojas?|diapositivas?)|resume\w*|explica\w*|analiza\w*|revisa\w*|corrige\w*|traduce\w*|lee\w*)\b[^.?!]{0,40}\b(?:el|la|este|esta|mi|del|de la)\b[^.?!]{0,20}\b(?:word|docx?|excel|xlsx?|ppt|pptx|presentaci[oó]n|documento|archivo|adjunto)\b/i
 
-const IMAGE_COUNT_RE = /\b(\d{1,2}|dos|tres|cuatro|cinco|seis)\s+(?:imagenes|imágenes|fotos|ilustraciones|versiones|variantes|variaciones|opciones|images|pictures|versions)\b/i
-const NUMBER_WORDS: Record<string, number> = { dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6 }
-
-function extractImageCount(normalized: string): number | null {
-  const m = normalized.match(IMAGE_COUNT_RE)
-  if (!m) return null
-  const raw = m[1]
-  const n = NUMBER_WORDS[raw] || Number(raw)
-  if (!Number.isFinite(n) || n < 1) return null
-  return Math.min(4, Math.max(1, n))
+function extractImageCount(text: string): number | null {
+  const count = pictureCount(text)
+  return count && Math.min(5, count)
 }
 
 function extractImageAspectRatio(normalized: string): string | null {
@@ -122,6 +101,19 @@ function extractImageQuality(normalized: string): string | null {
   if (/\b(?:4k|ultra hd|uhd|maxima calidad|alta resolucion|resolucion alta|hiperrealista\w*|fotorrealista\w*|ultra detallad[oa]s?)\b/.test(normalized)) return "4K"
   if (/\b(?:borrador|boceto|rapid[oa]|baja resolucion|sketch|draft|low res)\b/.test(normalized)) return "1K"
   return null
+}
+
+/** What the words say about a picture; the server decides what they leave out. */
+export function imageSettingsFromText(text: string): Pick<ComposerAutoSettings, "imageAspectRatio" | "imageCount" | "imageQuality"> {
+  const normalized = normalize(text)
+  const imageCount = extractImageCount(text)
+  const imageAspectRatio = extractImageAspectRatio(normalized)
+  const imageQuality = extractImageQuality(normalized)
+  return {
+    ...(imageCount ? { imageCount } : {}),
+    ...(imageAspectRatio ? { imageAspectRatio } : {}),
+    ...(imageQuality ? { imageQuality } : {}),
+  }
 }
 
 function extractMusicDuration(normalized: string): number | null {
@@ -177,6 +169,19 @@ export function detectComposerAutoMode(input: string, ctx: ComposerAutoContext =
   // video is never their input, so it never switches them on.
   const attachedMedia = hasMediaAttachment(ctx)
 
+  // Image: a picture is asked for and nothing else ("crea un burro", "una foto
+  // de una banda tocando música"). Nothing switches on: the send makes it.
+  if (isPictureRequest(raw)) {
+    // An attached document + "crea una imagen" usually means "based on this" — still image.
+    return {
+      mode: "image",
+      confidence: attachedImage ? "medium" : "high",
+      settings: imageSettingsFromText(raw),
+      cleanedPrompt: raw.trim(),
+      reason: attachedImage ? "image-edit-or-create" : "image-create",
+    }
+  }
+
   // Video (existing contract: same helper the typing effect already uses).
   if (shouldAutoActivateVideoGeneration(raw) && !MUSIC_FALSE_POSITIVE_RE.test(normalized) && !attachedMedia) {
     const settings: ComposerAutoSettings = {}
@@ -191,8 +196,10 @@ export function detectComposerAutoMode(input: string, ctx: ComposerAutoContext =
     return { mode: "video", confidence: "high", settings, cleanedPrompt: raw.trim(), reason: "video-create" }
   }
 
+  // «crea una app de música», «un resumen del audio»: neither asks for one.
+  const recording = recordingRequest(raw)
   // Music before voice: "una canción con voz" is a song.
-  if (ROUTING_PATTERNS.musicGeneration.test(normalized) && !MUSIC_FALSE_POSITIVE_RE.test(normalized)) {
+  if (recording && ROUTING_PATTERNS.musicGeneration.test(normalized) && !MUSIC_FALSE_POSITIVE_RE.test(normalized)) {
     const settings: ComposerAutoSettings = {}
     const duration = extractMusicDuration(normalized)
     if (duration) settings.musicDurationSeconds = duration
@@ -203,32 +210,13 @@ export function detectComposerAutoMode(input: string, ctx: ComposerAutoContext =
   // the instruction; the media pattern needs a second voice noun to fire.
   const VOICE_PREFIX_RE = /^\s*(?:por favor\s+)?(?:narra(?:me|r|lo|la)?|lee(?:me|lo|la)?|leeme|dilo en voz alta|convierte(?:lo)? (?:a|en) (?:audio|voz)|pon(?:le)? voz a|genera(?:me)? (?:un )?audio (?:de|con)|haz(?:me)? (?:un )?audio (?:de|con)|read(?: this)?(?: aloud)?|narrate|say)\b/i
   if (
-    (ROUTING_PATTERNS.voiceGeneration.test(normalized) || VOICE_PREFIX_RE.test(normalized))
+    ((recording && ROUTING_PATTERNS.voiceGeneration.test(normalized)) || VOICE_PREFIX_RE.test(normalized))
     && !VOICE_FALSE_POSITIVE_RE.test(normalized)
     && !isImageAnalysisPrompt(raw)
     && !attachedDoc
     && !attachedMedia
   ) {
     return { mode: "voice", confidence: "medium", settings: {}, cleanedPrompt: cleanVoicePrompt(raw), reason: "voice-create" }
-  }
-
-  // Image: needs a create verb + picture noun; analysis prompts stay on chat.
-  if (IMAGE_CREATE_RE.test(normalized) && !IMAGE_FALSE_POSITIVE_RE.test(normalized) && !isImageAnalysisPrompt(raw)) {
-    // An attached document + "crea una imagen" usually means "based on this" — still image.
-    const settings: ComposerAutoSettings = {}
-    const count = extractImageCount(normalized)
-    if (count) settings.imageCount = count
-    const aspect = extractImageAspectRatio(normalized)
-    if (aspect) settings.imageAspectRatio = aspect
-    const quality = extractImageQuality(normalized)
-    if (quality) settings.imageQuality = quality
-    return {
-      mode: "image",
-      confidence: attachedImage ? "medium" : "high",
-      settings,
-      cleanedPrompt: raw.trim(),
-      reason: attachedImage ? "image-edit-or-create" : "image-create",
-    }
   }
 
   // Documents: explicit "create/export a Word/PPT/Excel…" — never questions
@@ -248,7 +236,7 @@ export function detectComposerAutoMode(input: string, ctx: ComposerAutoContext =
     }
   }
 
-  if (WEB_SEARCH_RE.test(normalized)) {
+  if (currentPageFind(raw) === null && WEB_SEARCH_RE.test(permittedWebInstruction(raw))) {
     return { mode: "web_search", confidence: "medium", settings: {}, cleanedPrompt: raw.trim(), reason: "web-search" }
   }
 

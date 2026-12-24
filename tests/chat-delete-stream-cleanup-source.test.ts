@@ -16,11 +16,13 @@ function sliceBetween(startMarker: string, endMarker: string): string {
 
 describe("chat deletion streaming cleanup source contract", () => {
   it("has a chat-scoped stream discard helper that aborts local/backend generation and clears placeholders", () => {
-    assert.match(
-      source,
-      /const currentStreamIdRef = useRef<string \| null>\(null\)/,
-      "delete needs a ref for the latest stream id; callback closures can be stale while a stream is active",
-    )
+    assert.doesNotMatch(source, /currentStreamIdRef|abortControllerRef/, "no shared last-stream fallback")
+    const trackedShape = source.match(/const streamControllersRef = useRef\(new Map<string, \{([^{}]+)\}>/)?.[1]
+    assert.deepEqual(trackedShape?.split(";").map(field => field.trim()), [
+      "streamId: string", "controller: AbortController", "idempotencyKey?: string", "projectPermission?: LiveProjectPermission",
+    ])
+    assert.match(source, /markChatStreaming\(activeChat\.id, streamId, controller, turnIdempotencyKey\)/)
+    assert.match(source, /tracked\?\.controller !== controller \|\| tracked\.streamId !== streamId/)
 
     const cleanup = sliceBetween(
       "const discardActiveStreamForChat = useCallback(",
@@ -29,14 +31,19 @@ describe("chat deletion streaming cleanup source contract", () => {
 
     assert.match(cleanup, /streamControllersRef\.current\.get\(chatId\)/, "cleanup must find chat-scoped controllers")
     assert.match(cleanup, /tracked\?\.controller\.abort\(\)/, "cleanup must abort foreground/background fetches")
-    assert.match(cleanup, /abortControllerRef\.current\?\.abort\(\)/, "cleanup must abort non-default generator controllers for the current chat")
-    assert.match(cleanup, /activeStreamingChatIdsRef\.current\.delete\(chatId\)/, "cleanup must remove the deleted chat from active streaming ids")
+    assert.match(cleanup, /const streamIdToStop = tracked\?\.streamId\s*\n\s*try/, "no fallback to another chat's id")
+    assert.match(cleanup, /streamControllersRef\.current\.delete\(chatId\)/, "cleanup must remove the deleted chat from active streaming ids")
     assert.match(cleanup, /streamBuffersRef\.current\.get\(chatId\)/, "cleanup must dispose queued rAF token flushes so no empty assistant placeholder leaks")
-    assert.match(cleanup, /clearPending\(chatId\)/, "cleanup must prevent pending-message retry from resurrecting the deleted chat")
+    assert.match(
+      cleanup,
+      /const owner = currentUserIdRef\.current\s+if \(owner\) clearPending\(chatId,\s*owner\)/,
+      "cleanup must prevent pending-message retry from resurrecting the deleted chat for the current owner",
+    )
+    assert.doesNotMatch(cleanup, /clearPending\(chatId\)/, "cleanup must never discard another account's pending messages")
     assert.match(cleanup, /bg\.cancel\(chatId\)/, "cleanup must remove the deleted chat from background stream UI")
     assert.match(
       cleanup,
-      /apiClient\.stopAIStream\(streamIdToStop,\s*chatId\)/,
+      /apiClient\.stopAIStream\(streamIdToStop,\s*chatId, "chat", tracked\?\.idempotencyKey\)/,
       "cleanup must notify the backend with both stream and chat ids so the persisted Cowork run is cancelled",
     )
   })
@@ -49,7 +56,7 @@ describe("chat deletion streaming cleanup source contract", () => {
 
     assert.match(
       deleteBlock,
-      /discardActiveStreamForChat\(chatId,\s*\{\s*notifyBackend:\s*true\s*\}\)/,
+      /discardActiveStreamForChat\(chatId,\s*\{\s*notifyBackend:\s*true\s*\}\)[\s\S]*await apiClient\.deleteChat\(chatId\)/,
       "deleteChat must cancel an in-flight generation for the chat being deleted before awaiting the DELETE request",
     )
     assert.match(

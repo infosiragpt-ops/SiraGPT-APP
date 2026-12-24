@@ -402,3 +402,118 @@ test('TTL expiry drops stale entries on read', async () => {
   await new Promise((r) => setTimeout(r, 35));
   assert.equal(c.get('q', null), null);
 });
+
+for (const strategy of ['search', 'searchMany']) {
+  test(strategy + ' scopes cache keys to exact account IDs and structured search options', async () => {
+    let requests = 0;
+    webSearch.setProviders([{
+      id: 'fixture',
+      async search() { return [{ title: 'Solar panel ' + ++requests, url: 'https://energy.example.org/report' }]; },
+    }]);
+    const run = (userId, opts = {}) => webSearch[strategy]('Solar panel', { userId, locale: 'es-PE', ...opts });
+    const original = await run('TeamA');
+    assert.equal(original.results[0].title, 'Solar panel 1');
+    assert.equal((await run('TeamA')).cached, true);
+    const other = await run('teama');
+    assert.equal(other.cached, false);
+    assert.equal(other.results[0].title, 'Solar panel 2');
+    assert.equal((await run('TeamA', { maxResults: 2 })).cached, false);
+    assert.equal((await run('TeamA', { freshness: 'pd' })).cached, false);
+    assert.equal((await run('TeamA', { locale: 'es-PE|f=pd' })).cached, false);
+    assert.equal((await run('TeamA', { locale: 'es-pe' })).results[0].title, 'Solar panel 1');
+  });
+
+  test(strategy + ' hands out isolated result rows and provider lists', async () => {
+    webSearch.setProviders([makeProvider({ id: 'test', results: [
+      { title: 'Solar panel', url: 'https://energy.example.org/report', snippet: 'Report' },
+    ] })]);
+    const run = () => webSearch[strategy]('Solar panel', { userId: 'fixture' });
+    const fresh = await run();
+    fresh.results[0].title = 'Edited';
+    fresh.providers?.push('extra');
+    const cached = await run();
+    assert.equal(cached.results[0].title, 'Solar panel');
+    if (cached.providers) assert.deepEqual(cached.providers, ['test']);
+    cached.results[0].snippet = 'Modified';
+    cached.providers?.splice(0);
+    const repeat = await run();
+    assert.equal(repeat.results[0].snippet, 'Report');
+    if (repeat.providers) assert.deepEqual(repeat.providers, ['test']);
+  });
+}
+
+test('aggregate results keep distinct report IDs, path case and date hints while coalescing tracking URLs', async () => {
+  const paths = ['reports/A', 'reports/a', 'report?id=1', 'report?id=2', 'report?id=1&utm_medium=feed'];
+  webSearch.setProviders([makeProvider({ id: 'docs', results: paths.map((path) => ({
+    title: 'Solar panel', url: 'https://example.org/' + path, date: '2025-03-12',
+  })) })]);
+  const found = await webSearch.searchMany('Solar panel');
+  assert.equal(found.results.length, 4);
+  assert.ok(found.results.every(r => r.date === '2025-03-12'));
+});
+
+test('the aggregate keeps ref and si identities across providers without returning tracking duplicates', async () => {
+  const base = 'https://docs.example.org/survey';
+  const rows = queries => queries.map(q => ({ title: 'Solar report', url: base + q }));
+  const main = ['?year=2025&ref=A', '?ref=B&year=2025', '?si=C', '?si=D'];
+  webSearch.setProviders([
+    makeProvider({ id: 'public', results: rows(main) }),
+    makeProvider({ id: 'copy', results: [
+      ...rows(['?ref=A&year=2025&utm_campaign=email', '?si=D&fbclid=test']),
+      { url: 'https://blocked.docs.example.org/survey', title: 'Solar report' },
+    ] }),
+  ]);
+  const opts = { domains: ['docs.example.org'], excludeDomains: ['blocked.docs.example.org'] };
+  const found = await webSearch.searchMany('Solar report', opts);
+  assert.equal(found.results.length, 4);
+  assert.deepEqual(new Set(found.results.map(r => r.url)), new Set(main.map(q => base + q)));
+  assert.deepEqual((await webSearch.searchMany('Solar report', opts)).results, found.results);
+  assert.doesNotMatch(JSON.stringify(auditCaptured), /ref=|si=|Solar report|year=|docs\.example/);
+});
+
+test('single, unscoped and filtered aggregates reject private links and clean fields before caching', async () => {
+  const safe = 'https://docs.example.org/solar?ref=report';
+  webSearch.setProviders([makeProvider({ id: 'fixture', results: [
+    { url: 'http://localhost/reports', title: 'Solar report' },
+    { url: 'https://docs.example.org/reports?token=fixtureValue', title: 'Solar report' },
+    { url: safe + '#fragment', title: 'Solar report ?access_token=fixtureValue',
+      snippet: 'Solar report ?password=fixtureValue', date: '2025-04-08' },
+  ] })]);
+  for (const run of [
+    () => webSearch.search('Solar report'),
+    () => webSearch.searchMany('Solar report'),
+    () => webSearch.searchMany('Solar report', { domains: ['docs.example.org'] }),
+  ]) {
+    const current = await run();
+    assert.deepEqual(current.results.map(r => r.url), [safe]);
+    assert.match(current.results[0].title, /Solar report/);
+    assert.equal(current.results[0].date, '2025-04-08');
+    assert.doesNotMatch(JSON.stringify(current), /fixtureValue|localhost|#fragment/);
+    const cached = await run();
+    assert.equal(cached.cached, true);
+    assert.deepEqual(cached.results, current.results);
+  }
+  assert.doesNotMatch(JSON.stringify(auditCaptured), /fixtureValue|Solar report|ref=|docs\.example/);
+});
+
+test('chat and harness searches reject malformed site filters and use the same public scope', async () => {
+  const tool = require('../src/services/agent-harness/tools/web-search-tool').buildWebSearchTool();
+  const args = { query: 'Solar panel', site: 'docs.example.org', freshness: 'week' };
+  let calls = 0;
+  webSearch.setProviders([{ id: 'test', async search() {
+    calls++;
+    return [
+      { title: 'Solar panel', url: 'https://outside.example.org/' },
+      { title: 'Solar panel', url: 'https://docs.example.org/reference' },
+    ];
+  } }]);
+  assert.equal((await agentTools.web_search.handler({ query: args.query, domains: ['127.0.0.1'] })).error, 'invalid_search_scope');
+  assert.equal((await agentTools.web_search.handler({ query: args.query, domains: 'example.org' })).error, 'invalid_search_scope');
+  assert.equal((await tool.execute({ ...args, site: 'example.org/login' })).error, 'E_PARAMS');
+  assert.equal(calls, 0);
+  assert.equal(tool.inputSchema.safeParse(args).success, true);
+  const scoped = await tool.execute(args, { userId: 'Owner' });
+  assert.deepEqual(scoped.results.map(r => r.url), ['https://docs.example.org/reference']);
+  const fromChat = await agentTools.web_search.handler({ query: args.query, domains: [args.site] }, { userId: 'Owner' });
+  assert.deepEqual(fromChat.results.map(r => r.url), ['https://docs.example.org/reference']);
+});

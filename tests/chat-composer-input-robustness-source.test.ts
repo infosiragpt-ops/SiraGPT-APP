@@ -21,7 +21,8 @@ describe("chat composer input robustness", () => {
 
   it("aborts an in-flight upload when its chip is removed", () => {
     assert.match(source, /uploadAbortByTempRef = React\.useRef\(new Map/)
-    assert.match(source, /uploadFileChunked\(chunk\.files\[0\], \{\s*sourceChannel,\s*signal: chunkAbort\.signal,/)
+    // The sub-batch uploads what the browser prepared (`files`, the extracted audio when there is one).
+    assert.match(source, /uploadFileChunked\(files\[0\], \{\s*sourceChannel,\s*signal: chunkAbort\.signal,/)
     assert.match(source, /asyncProcessing: true,\s*signal: chunkAbort\.signal,/)
     assert.match(source, /inflight\.tempIds\.every\(id => cancelledTempIdsRef\.current\.has\(id\)\)\) inflight\.controller\.abort\(\)/)
     assert.match(source, /chunkError\?\.name === 'AbortError' && chunkTemps\.every/)
@@ -37,7 +38,9 @@ describe("chat composer input robustness", () => {
   })
 
   it("merges 'Editar última' with the in-progress draft instead of overwriting it", () => {
-    assert.match(source, /const nextInput = currentDraft\.trim\(\) \? `\$\{item\.msg\}\\n\\n\$\{currentDraft\}` : item\.msg;/)
+    assert.match(source, /const nextInput = text && draft\.trim\(\) \? `\$\{text\}\\n\\n\$\{draft\}` : text \|\| draft;/)
+    // A reply to a picture goes back as a reply, not as one more attachment.
+    assert.match(source, /if \(reply\) setReplyImageTarget\(reply\);\s*returnToComposer\(item\.msg, \(item\.files \|\| \[\]\)\.filter\(/)
   })
 
   it("treats an Office cell rendition as a text paste and does not echo copied file names", () => {
@@ -58,15 +61,22 @@ describe("chat composer input robustness", () => {
     assert.match(source, /if \(e\.key !== "\?" && !\(e\.key === "\/" && e\.shiftKey\)\) return;/)
   })
 
-  it("gives the slash-command text back on failure with Spanish copy", () => {
-    assert.match(source, /Escribe una consulta después de \/\$\{slash\.command\}/)
-    assert.match(source, /No se pudo completar \/\$\{slash\.command\}\. Vuelve a intentarlo en unos segundos\./)
-    assert.match(source, /if \(!ok\) setInput\(prev => prev \|\| rawMsg\);/)
-    assert.doesNotMatch(source, /failed: \$\{err\?\.message/)
+  it("keeps invalid slash commands intact and submits accepted turns only through the queue and chat", () => {
+    const plan = source.indexOf("const command = slash ? planCommand(")
+    const validation = source.indexOf("if (command?.problem)", plan)
+    const queue = source.indexOf("if (isBusy) {", validation)
+    assert.ok(plan > 0 && validation > plan && queue > validation)
+    assert.match(source.slice(validation, queue), /toast\.info\(command\.problem\)\s*return/)
+    assert.doesNotMatch(source.slice(plan, queue), /setInput\(""\)|chatDraft\.clear\(\)/)
+    assert.match(source, /msg: slash \? rawMsg : msg,/)
+    assert.match(source, /if \(parseSlashPrefix\(item\.msg\) \|\| shouldUseDedicatedAcademicSearch/)
+    assert.doesNotMatch(source, /runSlashCommand|research-agent\/stream|copyTextSafe\(lastReport/)
+    assert.match(source, /setInput\(previous => previous \|\| rawMsg\)/)
   })
 
   it("opens every right-pane tenant full screen on phones", () => {
-    assert.match(source, /const coworkMobileFullscreen = Boolean\(rightPanelActive && isSidebarMobile\);/)
+    assert.match(source, /const coworkMobileFullscreen = Boolean\(rightPanelActive && \(isSidebarMobile \|\| narrowSplit\)\);/)
+    assert.match(source, /area\.clientWidth < SPLIT_LEFT_MIN_PX \+ SPLIT_RIGHT_MIN_PX \+ 6/)
   })
 
   it("throttles the login-handoff poll and posts / opens each takeover once", () => {

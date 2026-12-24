@@ -11,6 +11,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
+const { execFileSync } = require('node:child_process');
 
 const REPO = path.resolve(__dirname, '..', '..');
 const RUNNER = path.join(REPO, 'services/sandbox/runner');
@@ -18,6 +19,45 @@ const read = (...parts) => fs.readFileSync(path.join(...parts), 'utf8');
 
 const catalog = JSON.parse(read(RUNNER, 'capabilities.json'));
 const environment = require('../src/services/agent-runner/sandbox-environment');
+
+// Existing capabilities retain the format-level smoke tests. This is an
+// exemption list, not a required catalog snapshot: removal is allowed, while
+// every new import needs an explicit functional proof. Listing a new package
+// must never silently count its import check as a successful operation.
+const LEGACY_IMPORTS = new Set([
+  'docx', 'docxtpl', 'openpyxl', 'xlsxwriter', 'xlrd', 'pptx', 'odf', 'mammoth', 'lxml',
+  'pypdf', 'pymupdf', 'pdfplumber', 'pikepdf', 'reportlab', 'fpdf', 'weasyprint',
+  'matplotlib', 'seaborn', 'plotly', 'ezdxf', 'shapely', 'trimesh', 'stl',
+  'simplekml', 'gpxpy', 'numpy', 'pandas', 'fastparquet', 'pyreadstat', 'tabulate',
+  'scipy', 'statsmodels', 'sklearn', 'sympy', 'networkx', 'PIL', 'imageio',
+  'cairosvg', 'svgwrite', 'qrcode', 'barcode', 'ebooklib', 'markdown', 'jinja2',
+  'bs4', 'yaml', 'latex2mathml', 'icalendar', 'pydub', 'mido',
+]);
+
+/** Every name a test of the image suite vouches for: @pytest.mark.covers("ezdxf", …). */
+function suiteCoverage() {
+  const covered = new Set();
+  const testsDir = path.join(RUNNER, 'tests');
+  for (const name of fs.readdirSync(testsDir).filter((file) => file.endsWith('.py'))) {
+    for (const match of read(testsDir, name).matchAll(/pytest\.mark\.covers\(([^)]*)\)/g)) {
+      for (const literal of match[1].matchAll(/["']([^"']+)["']/g)) covered.add(literal[1]);
+    }
+  }
+  return covered;
+}
+
+// A new import is proven by a registered proof id or by a test of the suite.
+function assertPrecisionCoverage(entries, proofIds, suiteCovers = new Set()) {
+  assert.ok(Array.isArray(proofIds) && proofIds.length > 0, 'functional proof registry is empty');
+  assert.equal(new Set(proofIds).size, proofIds.length, 'functional proof ids must be unique');
+  for (const id of proofIds) assert.match(id, /^[a-z][a-z0-9-]+$/, `invalid proof id ${id}`);
+  const available = new Set(proofIds);
+  for (const entry of entries) {
+    if ((LEGACY_IMPORTS.has(entry.import) || suiteCovers.has(entry.import)) && entry.proof == null) continue;
+    assert.equal(typeof entry.proof, 'string', `${entry.import} needs a functional proof`);
+    assert.ok(available.has(entry.proof), `${entry.import}: unregistered functional proof ${entry.proof}`);
+  }
+}
 
 // Which apt (or pip/npm) package provides each advertised command-line tool.
 const CLI_PACKAGE = {
@@ -78,7 +118,7 @@ test('the catalog is well formed and covers the professional formats', () => {
     assert.ok(entry.pip && entry.import && entry.area && entry.use, JSON.stringify(entry));
     assert.ok(!imports.has(entry.import), `duplicate import ${entry.import}`);
     imports.add(entry.import);
-    assert.match(entry.pip, /^[A-Za-z0-9._-]+(?:(?:==|>=|<=|~=|<|>)[0-9A-Za-z.*]+(?:,(?:==|>=|<=|~=|<|>)[0-9A-Za-z.*]+)*)?$/, `pip spec ${entry.pip}`);
+    assert.match(entry.pip, /^[A-Za-z0-9._-]+(?:\[[A-Za-z0-9._-]+(?:,[A-Za-z0-9._-]+)*\])?(?:(?:==|>=|<=|~=|<|>)[0-9A-Za-z.*]+(?:,(?:==|>=|<=|~=|<|>)[0-9A-Za-z.*]+)*)?$/, `pip spec ${entry.pip}`);
   }
   for (const needed of [
     'ezdxf', 'matplotlib', 'reportlab', 'weasyprint', 'docx', 'pptx', 'openpyxl', 'pandas', 'trimesh', 'ebooklib', 'scipy',
@@ -89,7 +129,7 @@ test('the catalog is well formed and covers the professional formats', () => {
   ]) {
     assert.ok(imports.has(needed), `${needed} missing from the catalog`);
   }
-  assert.ok(catalog.python.length >= 220, `catalog shrank to ${catalog.python.length} libraries`);
+  assert.ok(catalog.python.length >= 250, `catalog shrank to ${catalog.python.length} libraries`);
   const areas = new Set(catalog.python.map((entry) => entry.area));
   for (const area of ['office', 'pdf', 'charts', 'cad', '3d', 'geo', 'data', 'science', 'ml', 'optimization', 'finance', 'image', 'text', 'nlp', 'media', 'security', 'dates', 'validation', 'dev', 'files']) {
     assert.ok(areas.has(area), `no library in area ${area}`);
@@ -111,16 +151,49 @@ test('the catalog is well formed and covers the professional formats', () => {
   assert.ok(catalog.recipes.some((recipe) => /pdflatex/.test(recipe.how)));
 });
 
+test('every new library maps to a registered functional proof without importing optional packages', () => {
+  // Discovery must work with the plain CI Python too; the image job runs the
+  // discovered operations with the real libraries, under runtime isolation.
+  const output = execFileSync('python3', [path.join(RUNNER, 'smoke_precision.py'), '--list-proofs'], {
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assertPrecisionCoverage(catalog.python, JSON.parse(output), suiteCoverage());
+});
+
+test('functional coverage rejects missing, unknown and duplicate proof ids', () => {
+  assert.throws(
+    () => assertPrecisionCoverage([{ import: 'new_library' }], ['typography']),
+    /new_library needs a functional proof/,
+  );
+  assert.throws(
+    () => assertPrecisionCoverage([{ import: 'new_library', proof: 'just-import-it' }], ['typography']),
+    /unregistered functional proof/,
+  );
+  assert.throws(
+    () => assertPrecisionCoverage([{ import: 'new_library', proof: 'typography' }], ['typography', 'typography']),
+    /must be unique/,
+  );
+  assert.throws(() => assertPrecisionCoverage([], []), /registry is empty/);
+  assert.doesNotThrow(() => assertPrecisionCoverage([
+    { import: 'docx' },
+    { import: 'new_library', proof: 'typography' },
+  ], ['typography']));
+});
+
 test('the Dockerfile installs from the catalog and refuses an image that breaks it', () => {
   const dockerfile = read(RUNNER, 'Dockerfile');
-  assert.match(dockerfile, /COPY capabilities\.json verify_env\.py build_manifests\.py \/opt\/sira\//);
+  for (const file of ['capabilities.json', 'constraints.txt', 'build_manifests.py', 'verify_env.py', 'smoke_formats.py', 'smoke_precision.py', 'smoke_document_toolkit.py', 'smoke_document_interop.py', 'smoke_document_publishing.py']) {
+    assert.match(dockerfile, new RegExp(`^COPY[^\\n]*\\b${file.replace(/\./g, '\\.')}[^\\n]*/opt/sira/\\s*$`, 'm'), `${file} must ship in the real image`);
+  }
   assert.match(dockerfile, /COPY tests \/opt\/sira\/tests/);
   // Wheels only; the source-only exceptions come from the catalog, never from a hand-written list.
-  assert.match(dockerfile, /pip3 install --no-cache-dir --only-binary=:all: \\\n\s+--no-binary="\$\(cat \/tmp\/sira-build\/sdist-ok\.txt\)" \\\n\s+-r \/tmp\/sira-build\/requirements\.txt/);
+  assert.match(dockerfile, /pip3 install --no-cache-dir --only-binary=:all: \\\n\s+--no-binary="\$\(cat \/tmp\/sira-build\/sdist-ok\.txt\)" \\\n\s+-r \/tmp\/sira-build\/requirements\.txt -c \/opt\/sira\/constraints\.txt/);
   assert.match(dockerfile, /pip3 install --no-cache-dir -r \/tmp\/sira-build\/spacy-models\.txt/);
   assert.match(dockerfile, /nltk\.downloader -q -d \/usr\/share\/nltk_data \$\(cat \/tmp\/sira-build\/nltk-data\.txt\)/);
   assert.match(dockerfile, /ipykernel install --name python3 --prefix \/usr\/local/);
   assert.match(dockerfile, /npm install -g \$\(cat \/tmp\/node-modules\.txt\)/, 'node modules come from the catalog');
+  assert.match(dockerfile, /pip3 check/, 'an inconsistent dependency set must fail the build');
   assert.match(dockerfile, /NODE_PATH=\/usr\/local\/lib\/node_modules/, 'global Node modules must resolve from scripts');
   assert.match(dockerfile, /NLTK_DATA=\/usr\/share\/nltk_data/);
   assert.match(dockerfile, /policy\.xml/, 'ImageMagick must be allowed to read PDFs');
@@ -128,6 +201,8 @@ test('the Dockerfile installs from the catalog and refuses an image that breaks 
   const userAt = dockerfile.indexOf('USER sandbox');
   assert.ok(userAt > 0);
   assert.ok(dockerfile.indexOf('python3 /opt/sira/verify_env.py') > userAt);
+  assert.ok(dockerfile.indexOf('python3 /opt/sira/smoke_formats.py') > userAt);
+  assert.ok(dockerfile.indexOf('python3 /opt/sira/smoke_precision.py') > userAt);
   assert.ok(dockerfile.indexOf('python3 -m pytest -q -p no:cacheprovider') > userAt);
   assert.match(dockerfile, /\/opt\/sira\/tests\s*\\?\n/, 'the whole suite runs in the build');
   for (const entry of catalog.cli) {
@@ -142,7 +217,22 @@ test('the Dockerfile installs from the catalog and refuses an image that breaks 
   for (const lib of ['libpango-1.0-0', 'libpangoft2-1.0-0', 'libcairo2', 'libmagic1', 'libgomp1', 'texlive-lang-spanish', 'tesseract-ocr-spa', 'fonts-noto-color-emoji']) {
     assert.match(dockerfile, new RegExp(lib.replace(/[.-]/g, '\\$&')), `${lib} not installed`);
   }
-  assert.doesNotMatch(dockerfile, /smoke_formats/, 'the smoke script was replaced by the pytest suite');
+});
+
+test('constraints.txt freezes every catalog library at a version its own range accepts', () => {
+  const pins = new Map(read(RUNNER, 'constraints.txt').split('\n').filter((line) => line && !line.startsWith('#')).map((line) => {
+    assert.match(line, /^[a-z0-9][a-z0-9.-]*==[0-9][0-9A-Za-z.+!]*$/, `constraint ${line}`);
+    return line.split('==');
+  }));
+  const key = (name) => name.toLowerCase().replace(/[-_.]+/g, '-');
+  for (const entry of catalog.python) {
+    const pin = pins.get(key(environment.distributionName(entry.pip)));
+    assert.ok(pin, `${entry.pip} is not in constraints.txt; run build_manifests.py --lock`);
+    const exact = entry.pip.match(/==([0-9A-Za-z.]+)$/);
+    if (exact) assert.equal(pin, exact[1], entry.pip);
+  }
+  assert.ok(!pins.has('pip'), 'the on-demand installer runs on the distribution pip');
+  assert.ok(pins.size > catalog.python.length, 'dependencies are pinned too');
 });
 
 test('build_manifests.py derives every install list from the catalog', () => {
@@ -154,11 +244,12 @@ test('build_manifests.py derives every install list from the catalog', () => {
 
 test('verify_env.py checks every python import, binary and node module of the catalog', () => {
   const source = read(RUNNER, 'verify_env.py');
-  assert.match(source, /importlib\.import_module\(entry\["import"\]\)/);
+  assert.match(source, /importlib\.import_module\(name\)/);
+  assert.match(source, /importlib\.metadata\.version\(requirement\.name\)/);
   assert.match(source, /shutil\.which\(entry\["bin"\]\)/);
   assert.match(source, /require\.resolve/);
   assert.match(source, /nltk\.data\.find\(resource\)/);
-  assert.match(source, /spacy\.load\(model\)/);
+  assert.match(source, /spacy\.load\(name\)/);
   assert.match(source, /SIRA_ENV_OK/);
   // Every NLTK package the catalog downloads has a resource path verify_env.py can check.
   for (const pkg of catalog.python_data.nltk) assert.ok(source.includes(`"${pkg}"`), `verify_env.py cannot verify nltk ${pkg}`);
@@ -171,15 +262,10 @@ test('the pytest suite proves every catalog entry, one functional test per libra
   const modules = files.filter((name) => /^test_/.test(name) && name !== 'test_zz_catalog_coverage.py');
   assert.ok(modules.length >= 12, `only ${modules.length} test modules`);
   // Collect every covers() name across the suite, the same way the coverage test does at run time.
-  const covered = new Set();
-  for (const name of files) {
-    const source = read(testsDir, name);
-    for (const match of source.matchAll(/pytest\.mark\.covers\(([^)]*)\)/g)) {
-      for (const literal of match[1].matchAll(/["']([^"']+)["']/g)) covered.add(literal[1]);
-    }
-  }
+  const covered = suiteCoverage();
   const known = new Set([...catalog.python.map((e) => e.import), ...catalog.cli.map((e) => e.bin), ...catalog.node]);
-  const missing = [...known].filter((name) => !covered.has(name));
+  const proven = new Set(catalog.python.filter((e) => e.proof).map((e) => e.import)); // smoke_precision.py
+  const missing = [...known].filter((name) => !covered.has(name) && !proven.has(name));
   assert.deepEqual(missing, [], 'catalog entries without a functional test');
   const unknown = [...covered].filter((name) => !known.has(name));
   assert.deepEqual(unknown, [], 'covers() names that are not catalog entries');
@@ -217,6 +303,8 @@ test('the agent prompt advertises exactly the catalog and tells the model to bui
   assert.match(prompt, /NLTK data already installed/);
   assert.match(prompt, /spaCy models already installed: es_core_news_sm, en_core_web_sm/);
   assert.match(prompt, /NO internet: never download/);
+  assert.match(prompt, /install_sandbox_package, when that tool is offered/);
+  assert.match(prompt, /sira_layout/, 'the precision guidance stays');
   assert.doesNotMatch(prompt, /run Python 3 \(python-pptx, python-docx, openpyxl, lxml, Pillow, zipfile\)/, 'stale six-library tool line');
 });
 
@@ -304,10 +392,11 @@ test('CI and production rebuild the image when anything in its directory changes
   assert.match(build, /-m pytest -q -p no:cacheprovider --basetemp=\/tmp\/sira-tests --durations=25 \/opt\/sira\/tests/);
   assert.match(build, /--network none --cap-drop ALL/);
   assert.match(build, /--read-only --tmpfs \/tmp --tmpfs \/workspace:uid=10001,gid=10001/);
-  assert.doesNotMatch(build, /smoke_formats/);
+  assert.match(build, /\/opt\/sira\/smoke_formats\.py/);
+  assert.match(build, /--memory 1g --memory-swap 1g --cpus 1 --pids-limit 100/, 'verify_env.py must pass under the live session limits');
   const publish = read(REPO, '.github/workflows/publish-production.yml');
   assert.match(publish, /diff --name-only "\$LIVE" "\$TARGET" -- services\/sandbox\/runner\/\)/);
   assert.match(publish, /"\$candidate" \/opt\/sira\/verify_env\.py/);
-  assert.match(publish, /\/opt\/sira\/tests\/test_zz_catalog_coverage\.py/);
-  assert.match(read(REPO, 'backend/scripts/verify-agent-sandbox-runtime.cjs'), /python3 \/opt\/sira\/verify_env\.py/);
+  assert.match(publish, /15 \* 1048576/, 'the publish must check the disk before building the large image');
+  assert.match(read(REPO, 'backend/scripts/verify-agent-sandbox-runtime.cjs'), /python3 -E -s \/opt\/sira\/verify_env\.py/);
 });

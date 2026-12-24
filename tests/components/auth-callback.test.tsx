@@ -12,6 +12,7 @@ const auth = vi.hoisted(() => ({
   loginWithToken: vi.fn(),
   hydrateSession: vi.fn(),
   isLoading: false,
+  sessionStatus: 'loading',
 }))
 
 vi.mock('next/navigation', () => ({
@@ -37,6 +38,7 @@ describe('auth callback completion', () => {
     cleanup()
     localStorage.clear()
     vi.clearAllMocks()
+    auth.sessionStatus = 'loading'
     navigation.params = new URLSearchParams()
   })
 
@@ -58,8 +60,17 @@ describe('auth callback completion', () => {
     })
 
     expect(auth.hydrateSession).toHaveBeenCalledTimes(1)
+    expect(localStorage.getItem("siragpt:cookie-session-change")).toMatch(/^recheck:\d+$/)
     expect(auth.loginWithToken).not.toHaveBeenCalled()
     expect(localStorage.getItem('auth-token')).toBeNull()
+  })
+
+  it('does not hydrate a second time when the authenticated workspace mounts', async () => {
+    navigation.params = new URLSearchParams('sso=success')
+    auth.sessionStatus = 'authenticated'
+    render(<AuthCallback />)
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith('/agentes'))
+    expect(auth.hydrateSession).not.toHaveBeenCalled()
   })
 
   it('rejects OAuth session tokens in the query string without persisting them', async () => {

@@ -17,10 +17,23 @@ const COMPOSER_PERMISSIONS = Object.freeze([
   'full',
 ]);
 
+const { isProjectCommand } = require('./codex/project-action-review');
+
 const WRITE_TOOLS = new Set([
   'write',
-  'project_write',
+  'project_write', 'project_edit',
   'project_clone_repo',
+  // Persistent changes made by the actual chat, workspace and Office
+  // tools. The UI labels apply to the executor's names, not just aliases.
+  'memory_write', 'memory_forget',
+  'ws_write', 'ws_edit', 'ws_move', 'ws_delete', 'schedule_task',
+  'sandbox_write', 'sandbox_patch', 'document_edit', 'create_document', 'create_artifact',
+  'save_skill', 'install_skill', 'retranscribe_range', 'rename_speaker',
+  'github_create_issue', 'github_publish_project', 'github_open_repo',
+  'github_repo_write', 'github_open_pull_request', 'construir_scaffold',
+  'linkedin_publish_post', 'x_publish_post', 'git_commit_push', 'git_workflow',
+  'apply_deployment_fix',
+  'browser_click', 'browser_type', 'computer_click', 'computer_type', 'computer_keypress',
   'project_open_pull_request',
   'edit',
   'write_file',
@@ -42,6 +55,8 @@ const WRITE_TOOLS = new Set([
 const COMMAND_TOOLS = new Set([
   'bash',
   'project_exec',
+  'python_exec', 'bash_exec', 'run_javascript', 'sandbox_bash', 'github_repo_exec',
+  'run_tests', 'sandbox_install',
   'project_preview_start',
   'project_preview_stop',
   'execute_bash',
@@ -96,7 +111,7 @@ const TOOL_ALIASES = Object.freeze({
 
 function canonicalTool(name) {
   const raw = String(name || '').trim();
-  return TOOL_ALIASES[raw] || raw;
+  return Object.hasOwn(TOOL_ALIASES, raw) ? TOOL_ALIASES[raw] : raw;
 }
 
 function isComposerPermissionId(value) {
@@ -117,9 +132,38 @@ function resolveComposerPermission(source = {}) {
   return normalizeComposerPermission(raw);
 }
 
-function classifiesAsWrite(toolName) {
+// Reject conflicts instead of letting the sender choose a weaker alias.
+function declaredPermission(body = {}) {
+  const values = [body.permission, body.toolPermission, body.composerPermission].filter(v => v !== undefined);
+  if (values.some(v => typeof v !== 'string' || !COMPOSER_PERMISSIONS.includes(v)) || new Set(values).size > 1) return null;
+  return values[0] || 'default';
+}
+
+// The durable task worker does not host the interactive permission gate.
+// Legacy clients may omit the chip. Never downgrade an explicit restriction
+// or an unknown value to the background worker's default behavior.
+function requireBackgroundPermission(req, res, next) {
+  const permission = declaredPermission(req.body || {});
+  if (!permission) {
+    return res.status(400).json({ error: 'invalid_composer_permission' });
+  }
+  if (!['default', 'full'].includes(permission)) {
+    return res.status(403).json({ error: 'interactive_review_required',
+      message: 'El permiso elegido requiere continuar en el chat.' });
+  }
+  return next();
+}
+
+function classifiesAsWrite(toolName, args) {
   const tool = canonicalTool(toolName);
-  return WRITE_TOOLS.has(tool);
+  // Only the documented read operation may pass without a review. A
+  // missing, invalid or unknown operation is never assumed to be a read.
+  if (tool === 'workspace_memory') return args?.action !== 'recall';
+  if (tool === 'automations') return args?.action !== 'list';
+  if (tool.startsWith('mcp__')) return true;
+  // Project commands and dev servers can rewrite the same files that
+  // project_write protects. An approval never carries to the next command.
+  return WRITE_TOOLS.has(tool) || isProjectCommand(tool);
 }
 
 function classifiesAsCommand(toolName) {
@@ -134,12 +178,11 @@ function classifiesAsHostEscape(toolName) {
 
 /**
  * True when `toolName` is a write-side tool that Protegido must route to the
- * interactive reviewer instead of running directly. Commands (bash/shell)
- * are NOT writes: Protegido lets them run, Solo lectura still denies them
- * via authorizeComposerTool.
+ * interactive reviewer instead of running directly. This includes commands
+ * in the persistent project. Transient shell tools follow their own policy.
  */
-function isProtectedWriteTool(toolName) {
-  return classifiesAsWrite(toolName);
+function isProtectedWriteTool(toolName, args) {
+  return classifiesAsWrite(toolName, args);
 }
 
 /**
@@ -161,7 +204,7 @@ function isProtectedWriteTool(toolName) {
 function authorizeComposerTool(permission, toolName, opts = {}) {
   const level = normalizeComposerPermission(permission);
   const tool = canonicalTool(toolName);
-  const writable = classifiesAsWrite(toolName);
+  const writable = classifiesAsWrite(toolName, opts.toolArgs);
   const command = classifiesAsCommand(toolName);
   const approved = opts.approved === true || opts.approvalGranted === true;
 
@@ -252,6 +295,8 @@ module.exports = {
   isComposerPermissionId,
   normalizeComposerPermission,
   resolveComposerPermission,
+  declaredPermission,
+  requireBackgroundPermission,
   classifiesAsWrite,
   classifiesAsCommand,
   isProtectedWriteTool,

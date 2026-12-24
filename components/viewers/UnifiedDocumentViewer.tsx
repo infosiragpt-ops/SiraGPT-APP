@@ -39,7 +39,11 @@
 
 import * as React from "react"
 import { createPortal } from "react-dom"
+import { PreviewOverlay, PreviewTitle } from "./preview-overlay"
+import { previewIdentity, previewSessions } from "@/lib/documents/preview-cache"
+import { useDocumentPreviewOverlay } from "@/hooks/use-mobile"
 import { DocumentArtifactIcon } from "@/components/doc/document-artifact-chrome"
+import { OfficeFileIcon, officeKindForMime, officeKindForName } from "@/components/office-file-icon"
 import { statisticalPreviewPath, readStatisticalPreviewResponse } from "@/lib/tabular-preview"
 import { Button } from "@/components/ui/button"
 import {
@@ -63,8 +67,12 @@ import {
   Maximize2,
   RefreshCw,
   Reply,
+  FilePenLine,
 } from "lucide-react"
-import { cn } from "@/lib/utils"
+import { originalSource, type CopyAction } from "@/lib/documents/original"
+import { cn, downloadBlob, downloadUrlAsFile } from "@/lib/utils"
+import { checkedVersionResponse, isVersionAsset, isVersionProblem } from "@/lib/documents/version-error"
+import { notifyDownloadFailure, VersionNotice } from "@/components/doc/version-notice"
 import { ChatAudioPlayer, ChatVideoPlayer } from "@/components/chat/media-preview-players"
 import { normalizeBackendAssetUrl } from "@/lib/attachment-url"
 import {
@@ -231,6 +239,8 @@ export interface AttachmentLike {
   artifactId?: string | null
   /** File name with extension. */
   name: string
+  /** Relative folder path when uploaded via folder selection or drag-and-drop. */
+  relativePath?: string | null
   /** MIME type as reported by the browser / backend. */
   mimeType?: string | null
   /** Byte size (for the header badge). */
@@ -250,6 +260,7 @@ export interface AttachmentLike {
 }
 
 interface UnifiedDocumentViewerProps {
+  copyAction?: CopyAction
   open: boolean
   onClose: () => void
   /** Modal by default; panel renders inline inside the chat split view. */
@@ -312,28 +323,28 @@ function formatSize(n: number | null | undefined) {
 const VIEWER_INLINE_TOOLBAR_MIN_WIDTH = 720
 
 const liquidViewerHeaderClass =
-  "border-b border-white/55 bg-white/78 shadow-[0_18px_54px_rgba(23,23,23,0.08),inset_0_-1px_0_rgba(255,255,255,0.82)] backdrop-blur-2xl supports-[backdrop-filter]:bg-white/62 dark:border-white/10 dark:bg-zinc-950/72 dark:shadow-[0_18px_54px_rgba(0,0,0,0.28),inset_0_-1px_0_rgba(255,255,255,0.06)]"
+  "border-b border-zinc-200/80 bg-white/95 backdrop-blur-xl dark:border-white/10 dark:bg-zinc-950/90"
 
 const liquidFileBadgeClass =
-  "grid h-10 w-10 shrink-0 place-items-center rounded-2xl border border-white/65 bg-white/72 text-zinc-700 shadow-[inset_0_1px_0_rgba(255,255,255,0.88),0_12px_28px_rgba(23,23,23,0.08)] backdrop-blur-xl dark:border-white/10 dark:bg-white/10 dark:text-zinc-200"
+  "grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-zinc-200/80 bg-zinc-50 text-zinc-700 dark:border-white/10 dark:bg-white/10 dark:text-zinc-200"
 
 const liquidMetaPillClass =
-  "inline-flex h-5 items-center rounded-full border border-white/58 bg-white/56 px-2 text-[10.5px] font-semibold uppercase tracking-[0.06em] text-zinc-500 shadow-[inset_0_1px_0_rgba(255,255,255,0.72)] backdrop-blur-xl dark:border-white/10 dark:bg-white/8 dark:text-zinc-400"
+  "inline-flex h-5 shrink-0 items-center rounded-md bg-zinc-100 px-1.5 text-[10.5px] font-medium uppercase tracking-[0.04em] text-zinc-600 dark:bg-white/10 dark:text-zinc-300"
 
 const liquidIconButtonClass =
-  "inline-flex h-9 w-9 items-center justify-center rounded-full border border-white/55 bg-white/56 text-zinc-600 shadow-[inset_0_1px_0_rgba(255,255,255,0.78),0_10px_24px_rgba(23,23,23,0.08)] backdrop-blur-xl transition hover:-translate-y-0.5 hover:bg-white/78 hover:text-zinc-950 hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_14px_32px_rgba(23,23,23,0.12)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground/20 disabled:pointer-events-none disabled:opacity-40 dark:border-white/10 dark:bg-white/10 dark:text-zinc-300 dark:hover:bg-white/16 dark:hover:text-white"
+  "inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-200/80 bg-white text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground/20 disabled:pointer-events-none disabled:opacity-40 dark:border-white/10 dark:bg-white/10 dark:text-zinc-300 dark:hover:bg-white/16 dark:hover:text-white"
 
 const liquidGhostButtonClass =
-  "h-8 w-8 rounded-full border border-white/50 bg-white/54 text-zinc-600 shadow-[inset_0_1px_0_rgba(255,255,255,0.72),0_8px_20px_rgba(23,23,23,0.07)] backdrop-blur-xl hover:bg-white/78 hover:text-zinc-950 disabled:pointer-events-none disabled:opacity-40 dark:border-white/10 dark:bg-white/10 dark:text-zinc-300 dark:hover:bg-white/16 dark:hover:text-white"
+  "h-7 w-7 rounded-md text-zinc-600 hover:bg-zinc-100 hover:text-zinc-950 disabled:pointer-events-none disabled:opacity-40 dark:text-zinc-300 dark:hover:bg-white/14 dark:hover:text-white"
 
 const liquidControlShellClass =
-  "rounded-[999px] border border-white/70 bg-white/72 px-2 py-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_20px_54px_rgba(23,23,23,0.18)] backdrop-blur-2xl supports-[backdrop-filter]:bg-white/58 dark:border-white/10 dark:bg-zinc-950/64 dark:shadow-[0_20px_54px_rgba(0,0,0,0.36),inset_0_1px_0_rgba(255,255,255,0.08)]"
+  "rounded-xl border border-zinc-200/90 bg-white px-1.5 py-1 shadow-[0_1px_2px_rgba(0,0,0,0.04)] dark:border-white/10 dark:bg-zinc-900/90"
 
 const liquidMetricPillClass =
-  "flex h-8 min-w-[4.75rem] items-center justify-center rounded-full border border-white/58 bg-white/62 px-3 text-[11px] font-semibold tabular-nums text-zinc-700 shadow-[inset_0_1px_0_rgba(255,255,255,0.78)] backdrop-blur-xl dark:border-white/10 dark:bg-white/10 dark:text-zinc-100"
+  "flex h-7 min-w-[3.4rem] items-center justify-center rounded-md bg-zinc-100/80 px-2 text-[11px] font-semibold tabular-nums text-zinc-700 dark:bg-white/10 dark:text-zinc-100"
 
 const liquidControlDividerClass =
-  "mx-1 h-6 w-px bg-zinc-300/70 dark:bg-white/10"
+  "mx-1 h-4 w-px bg-zinc-200 dark:bg-white/12"
 
 function absUrl(u: string) {
   // Routes through the shared `normalizeBackendAssetUrl` so the
@@ -367,6 +378,7 @@ export default function UnifiedDocumentViewer({
   open,
   onClose,
   variant = "modal",
+  copyAction,
   attachment,
   siblings,
   onNavigate,
@@ -378,12 +390,14 @@ export default function UnifiedDocumentViewer({
   // between a value and null) flips the hook count and throws
   // "rendered more/fewer hooks than during the previous render".
   const isDark = useIsDark()
+  const compactViewport = useDocumentPreviewOverlay()
   // Retry counter used as React key on the renderer subtree — bumping
   // it forces a clean remount, which resets all internal state and
   // re-runs effects. The Retry button surfaced inside ErrorState calls
   // `onRetry` which lives in RendererCtx, so any renderer can trigger
   // a retry without explicit prop wiring.
   const [retryKey, setRetryKey] = React.useState(0)
+  const [downloading, setDownloading] = React.useState(false)
   const onRetry = React.useCallback(() => setRetryKey(k => k + 1), [])
   // Page/zoom controls of the PDF renderer portal into the header row (same
   // height as the action buttons) on wide panes, or a slim second row below
@@ -408,7 +422,7 @@ export default function UnifiedDocumentViewer({
   // safely on null attachment (idx = -1) so we can keep them outside
   // the early-return guard.
   const idx = (siblings && attachment)
-    ? siblings.findIndex(a => a === attachment || a.id === attachment.id)
+    ? siblings.findIndex(a => a === attachment || (!!attachment.id && a.id === attachment.id))
     : -1
   const canPrev = !!siblings && idx > 0
   const canNext = !!siblings && idx >= 0 && idx < siblings.length - 1
@@ -425,7 +439,7 @@ export default function UnifiedDocumentViewer({
   React.useEffect(() => {
     if (!open || !attachment) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return
+      if (e.defaultPrevented || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return
       const t = e.target as HTMLElement | null
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return
       if (e.key === "ArrowLeft" && canPrev) { e.preventDefault(); go(-1) }
@@ -441,86 +455,81 @@ export default function UnifiedDocumentViewer({
   if (variant === "modal" && typeof document === "undefined") return null
 
   const kind = detectKind(attachment)
+  const officeKind = officeKindForName(attachment.name) || officeKindForMime(attachment.mimeType)
   const Icon = iconForKind(kind)
   const previewGate = resolvePreviewGate(attachment)
+  const original = copyAction && previewGate.ready && originalSource(attachment)
 
   const downloadUrl = attachment.url ? absUrl(attachment.url) : null
   const canDownload = !!downloadUrl || !!attachment.file
 
   const handleDownload = async () => {
-    if (downloadUrl) {
-      window.open(downloadUrl, "_blank", "noopener,noreferrer")
-      return
-    }
-    if (attachment.file) {
-      const url = URL.createObjectURL(attachment.file)
-      const a = document.createElement("a")
-      a.href = url
-      a.download = attachment.name
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      setTimeout(() => URL.revokeObjectURL(url), 250)
+    if (downloading) return
+    setDownloading(true)
+    try {
+      if (attachment.file) downloadBlob(attachment.file, attachment.name)
+      else if (downloadUrl) await downloadUrlAsFile(downloadUrl, attachment.name)
+    } catch (error) {
+      notifyDownloadFailure(error)
+    } finally {
+      setDownloading(false)
     }
   }
 
+  const modal = variant === "modal"
+  const Title = modal ? PreviewTitle : "h2"
   const shell = (
-    <div
+    <section
+      role={modal ? "dialog" : "region"}
+      aria-modal={modal || undefined}
+      {...(!modal && { "aria-labelledby": "unified-document-viewer-title" })}
+      data-testid="unified-document-viewer-dialog"
       className={cn(
-        variant === "panel" ? "flex h-full w-full min-w-0 flex-col overflow-hidden" : "fixed inset-0 z-[10000]",
+        "unified-doc-viewer flex flex-col overflow-hidden border border-border bg-background p-0",
+        !modal
+          ? "min-w-0 h-full w-full rounded-none border-y-0 border-r-0 shadow-none"
+          : compactViewport
+            ? "fixed inset-0 h-[100dvh] w-full border-0 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
+            : "fixed left-1/2 top-1/2 h-[85vh] w-[min(96vw,64rem)] -translate-x-1/2 -translate-y-1/2 rounded-lg shadow-lg",
         className,
       )}
+      onClick={(e) => e.stopPropagation()}
     >
-      {variant === "modal" && (
-        <div
-          className="absolute inset-0 bg-black/80"
-          aria-hidden="true"
-          onClick={onClose}
-        />
-      )}
-      <section
-        role="dialog"
-        aria-modal={variant === "modal"}
-        aria-labelledby="unified-document-viewer-title"
-        data-testid="unified-document-viewer-dialog"
-        className={cn(
-          "unified-doc-viewer flex flex-col overflow-hidden border border-border bg-background p-0",
-          variant === "panel"
-            ? "h-full w-full rounded-none border-y-0 border-r-0 shadow-none"
-            : "fixed left-1/2 top-1/2 z-[10001] h-[85vh] w-[min(96vw,64rem)] -translate-x-1/2 -translate-y-1/2 rounded-lg shadow-lg",
+      <div ref={viewerHeaderRef} data-testid="unified-viewer-header" data-toolbar-layout={headerWide ? "inline" : "stacked"} className={cn(
+        "relative isolate flex min-h-14 flex-row flex-wrap items-center gap-2.5 overflow-hidden px-3.5 py-2",
+        liquidViewerHeaderClass,
+      )}>
+        {officeKind ? (
+          <OfficeFileIcon kind={officeKind} size={36} className="h-9 w-9 shrink-0" />
+        ) : kind === "spss" ? (
+          <div className={liquidFileBadgeClass}><DocumentArtifactIcon format="sav" /></div>
+        ) : (
+          <div className={liquidFileBadgeClass}><Icon className="h-[18px] w-[18px]" /></div>
         )}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div ref={viewerHeaderRef} data-testid="unified-viewer-header" data-toolbar-layout={headerWide ? "inline" : "stacked"} className={cn(
-          "relative isolate flex min-h-16 flex-row items-center gap-3 overflow-hidden px-4 py-2.5",
-          liquidViewerHeaderClass,
-        )}>
-          <div className="pointer-events-none absolute inset-x-8 top-0 h-px bg-white/80 dark:bg-white/10" aria-hidden="true" />
-          <div className={liquidFileBadgeClass}>
-            {kind === "spss" ? <DocumentArtifactIcon format="sav" /> : <Icon className="h-[18px] w-[18px]" />}
+        <div className="min-w-[7rem] flex-1">
+          <Title {...(!modal && { id: "unified-document-viewer-title" })} title={attachment.name} className="truncate text-[14px] font-semibold leading-5 text-zinc-950 dark:text-zinc-50">
+            {attachment.name}
+          </Title>
+          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 truncate text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">
+            {kind !== "unknown" && <span className="uppercase">{kind}</span>}
+            {kind !== "unknown" && attachment.size ? <span aria-hidden="true">·</span> : null}
+            {attachment.size ? <span className="tabular-nums">{formatSize(attachment.size)}</span> : null}
+            {previewGate.phase === "indexing" ? (
+              <span className={liquidMetaPillClass}>{INDEXING_STATUS_LABEL}</span>
+            ) : null}
+            {siblings && siblings.length > 1 && idx >= 0 ? (
+              <span className={liquidMetaPillClass}>{idx + 1} / {siblings.length}</span>
+            ) : null}
           </div>
-          <div className="min-w-0 flex-1">
-            <h2 id="unified-document-viewer-title" className="truncate text-[14.5px] font-semibold leading-5 text-zinc-950 dark:text-zinc-50">
-              {attachment.name}
-            </h2>
-            <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5">
-              {kind !== "unknown" && <span className={liquidMetaPillClass}>{kind}</span>}
-              {attachment.size ? <span className={liquidMetaPillClass}>{formatSize(attachment.size)}</span> : null}
-              {previewGate.phase === "indexing" ? (
-                <span className={liquidMetaPillClass}>{INDEXING_STATUS_LABEL}</span>
-              ) : null}
-              {siblings && siblings.length > 1 && idx >= 0 ? (
-                <span className={liquidMetaPillClass}>{idx + 1} / {siblings.length}</span>
-              ) : null}
-            </div>
-          </div>
+        </div>
 
-          {headerWide && (
-            <div ref={setToolbarEl} data-testid="unified-viewer-toolbar" className="flex shrink-0 items-center empty:hidden" />
-          )}
+        {headerWide && (
+          <div ref={setToolbarEl} data-testid="unified-viewer-toolbar" className="flex shrink-0 items-center empty:hidden" />
+        )}
 
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {siblings && siblings.length > 1 && (
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 className={liquidIconButtonClass}
@@ -571,26 +580,22 @@ export default function UnifiedDocumentViewer({
               <Reply className="h-4 w-4" />
             </button>
           )}
+          {original && copyAction && <button type="button" data-testid="preview-edit-copy"
+            className={liquidIconButtonClass} onClick={() => copyAction.open(original)}
+            title={copyAction.label} aria-label={copyAction.label}>
+            <FilePenLine className="h-4 w-4" />
+          </button>}
           {canDownload && (
             <button
               type="button"
               className={liquidIconButtonClass}
               onClick={handleDownload}
+              disabled={downloading}
+              aria-busy={downloading}
               title="Descargar"
               aria-label="Descargar"
             >
               <Download className="h-4 w-4" />
-            </button>
-          )}
-          {downloadUrl && (
-            <button
-              type="button"
-              className={liquidIconButtonClass}
-              onClick={() => window.open(downloadUrl, "_blank", "noopener,noreferrer")}
-              title="Abrir en nueva pestaña"
-              aria-label="Abrir en nueva pestaña"
-            >
-              <ExternalLink className="h-4 w-4" />
             </button>
           )}
           <button
@@ -603,28 +608,26 @@ export default function UnifiedDocumentViewer({
             <X className="h-4 w-4" />
           </button>
         </div>
+      </div>
 
-        {/* Renderer subtree, wrapped in a context that gives
-            LoadingState/ErrorState access to attachment+kind+onRetry,
-            and keyed on `retryKey` so "Reintentar" remounts the renderer
-            cleanly (resets all internal state, re-runs effects). */}
-        {!headerWide && (
-          <div ref={setToolbarEl} data-testid="unified-viewer-toolbar" className="flex justify-center border-b border-border/40 px-2 py-1.5 empty:hidden" />
-        )}
+      {/* Renderer subtree, wrapped in a context that gives
+          LoadingState/ErrorState access to attachment+kind+onRetry,
+          and keyed on `retryKey` so "Reintentar" remounts the renderer
+          cleanly (resets all internal state, re-runs effects). */}
+      {!headerWide && (
+        <div ref={setToolbarEl} data-testid="unified-viewer-toolbar" className="flex justify-center border-b border-border/40 px-2 py-1.5 empty:hidden" />
+      )}
 
-        <ViewerRenderBoundary name={attachment.name}>
-          <RendererCtx.Provider value={{ attachment, kind, onRetry, toolbarContainer: toolbarEl, inlineToolbar: headerWide }}>
-            <div className="min-h-0 flex-1 overflow-hidden" key={retryKey}>
-              <RendererDispatch kind={kind} attachment={attachment} isDark={isDark} />
-            </div>
-          </RendererCtx.Provider>
-        </ViewerRenderBoundary>
-      </section>
-    </div>
+      <ViewerRenderBoundary name={attachment.name}>
+        <RendererCtx.Provider value={{ attachment, kind, onRetry, toolbarContainer: toolbarEl, inlineToolbar: headerWide }}>
+          <div className="min-h-0 flex-1 overflow-hidden" key={previewIdentity(attachment) + ":" + retryKey}>
+            <RendererDispatch kind={kind} attachment={attachment} isDark={isDark} />
+          </div>
+        </RendererCtx.Provider>
+      </ViewerRenderBoundary>
+    </section>
   )
-
-  if (variant === "panel") return shell
-  return createPortal(shell, document.body)
+  return modal ? <PreviewOverlay onClose={onClose}>{shell}</PreviewOverlay> : shell
 }
 
 // ─── Renderer dispatch ───────────────────────────────────────────────
@@ -702,12 +705,11 @@ function RendererDispatch({
  * same session — the second click on the same PPTX/DOC chip is sub-ms.
  */
 
-const convertedPdfCache = new Map<string, AttachmentLike>()
-const convertedPdfPromiseCache = new Map<string, Promise<AttachmentLike>>()
+const previews = previewSessions<AttachmentLike>()
 const SPREADSHEET_PDF_MAX_BYTES = 32 * 1024 * 1024
-// The existing server conversion can take up to 90 seconds. Bound the optional
-// visual layer separately so it never keeps an already-readable grid waiting.
-const SPREADSHEET_PDF_TIMEOUT_MS = 120_000
+// Converting Office files can take 90 s. The deadline covers the response
+// body as well as the headers so a stalled render cannot pin the preview.
+const OFFICE_PDF_TIMEOUT_MS = 120_000
 
 async function readSpreadsheetPdf(response: Response): Promise<ArrayBuffer> {
   if (Number(response.headers.get("content-length")) > SPREADSHEET_PDF_MAX_BYTES) {
@@ -741,8 +743,13 @@ function hasClientPreviewSource(a: AttachmentLike): boolean {
   return !!a.file || !!a.url || !!a.extractedText
 }
 
+function conversionSource(a: AttachmentLike, previewUrl?: string): string | undefined {
+  if (previewUrl) return previewUrl
+  if (a.artifactId) return `/api/agent/artifact/${encodeURIComponent(a.artifactId)}/preview.pdf`
+}
+
 function canUseServerPdfConversion(a: AttachmentLike, previewUrl?: string): boolean {
-  if (previewUrl) return true
+  if (conversionSource(a, previewUrl)) return true
   const id = String(a.id || "")
   return !!id && !id.startsWith("temp")
 }
@@ -756,7 +763,10 @@ async function fetchServerConvertedPdfAttachment(a: AttachmentLike, previewUrl?:
     throw new Error("no-stable-id")
   }
 
-  const key = previewUrl || String(a.id)
+  const scope = previews()
+  const { convertedPdfCache, convertedPdfPromiseCache } = scope
+  const endpoint = conversionSource(a, previewUrl)
+  const key = endpoint || String(a.id)
   const cached = convertedPdfCache.get(key)
   if (cached) return cached
 
@@ -765,12 +775,16 @@ async function fetchServerConvertedPdfAttachment(a: AttachmentLike, previewUrl?:
 
   const promise = (async () => {
     const base = process.env.NEXT_PUBLIC_IMAGE_URL || ""
-    const url = previewUrl || `${base}/api/files/${encodeURIComponent(String(a.id))}/render?target=pdf`
+    const url = endpoint || `${base}/api/files/${encodeURIComponent(String(a.id))}/render?target=pdf`
     const spreadsheet = detectKind(a) === "xlsx"
-    const controller = spreadsheet ? new AbortController() : undefined
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    scope.signal.addEventListener("abort", abort, { once: true })
     let timer: ReturnType<typeof setTimeout> | undefined
     const load = async () => {
-      const res = await fetchAssetBytes(url, controller?.signal)
+      const res = await fetchAssetBytes(url, controller.signal)
+      controller.signal.throwIfAborted()
+      scope.check()
       if (!res.ok) {
         const err = new Error(`http-${res.status}`) as Error & { retryable?: boolean }
         if (isRetryablePreviewHttpStatus(res.status)) err.retryable = true
@@ -780,18 +794,21 @@ async function fetchServerConvertedPdfAttachment(a: AttachmentLike, previewUrl?:
     }
     let buf: ArrayBuffer
     try {
-      buf = spreadsheet ? await Promise.race([
+      buf = await Promise.race([
         load(),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
-            controller!.abort()
-            reject(new Error("spreadsheet-pdf-timeout"))
-          }, SPREADSHEET_PDF_TIMEOUT_MS)
+            controller.abort()
+            reject(new Error("office-pdf-timeout"))
+          }, OFFICE_PDF_TIMEOUT_MS)
         }),
-      ]) : await load()
-    } finally { if (timer) clearTimeout(timer) }
-    const cached = cloneArrayBuffer(buf)
-    const pdfBlob = new File([cloneArrayBuffer(cached)], renderedPdfName(a.name), { type: "application/pdf" })
+      ])
+    } finally {
+      scope.signal.removeEventListener("abort", abort)
+      if (timer) clearTimeout(timer)
+    }
+    scope.check()
+    const pdfBlob = new File([buf], renderedPdfName(a.name), { type: "application/pdf" })
     const pdfAtt: AttachmentLike = {
       // The render is a different representation. Never overwrite the source
       // XLSX bytes cached for reopening its cell grid.
@@ -801,8 +818,8 @@ async function fetchServerConvertedPdfAttachment(a: AttachmentLike, previewUrl?:
       size: buf.byteLength,
       file: pdfBlob,
     }
-    convertedPdfCache.set(key, pdfAtt)
-    cacheSet(cacheKeyFor(pdfAtt, "ab"), { buffer: cached })
+    convertedPdfCache.set(key, pdfAtt, pdfBlob.size)
+    scope.contentCache.set(cacheKeyFor(pdfAtt, "ab"), { buffer: buf }, buf.byteLength)
     return pdfAtt
   })()
 
@@ -811,17 +828,34 @@ async function fetchServerConvertedPdfAttachment(a: AttachmentLike, previewUrl?:
   return promise
 }
 
+const DOCX_INSTANT_CLIENT_FALLBACK_MS = 900
+
 export function ServerConvertedPdfRenderer({
   a, fallback, previewUrl, toolbarContainer, compactToolbar,
 }: { a: AttachmentLike; fallback: React.ReactNode; previewUrl?: string; toolbarContainer?: HTMLElement | null; compactToolbar?: boolean }) {
-  const [state, setState] = React.useState<"probing" | "ok" | "unavailable">("probing")
-  const [pdfAttachment, setPdfAttachment] = React.useState<AttachmentLike | null>(null)
+  const scope = previews()
+  const { convertedPdfCache } = scope
+  const endpoint = conversionSource(a, previewUrl)
+  const cacheKey = endpoint || (a.id ? String(a.id) : "")
+  const initialCachedPdf = cacheKey ? (convertedPdfCache.get(cacheKey) ?? null) : null
+  const [state, setState] = React.useState<"probing" | "ok" | "unavailable">(initialCachedPdf ? "ok" : "probing")
+  const [pdfAttachment, setPdfAttachment] = React.useState<AttachmentLike | null>(initialCachedPdf)
   const [unavailableReason, setUnavailableReason] = React.useState<string>("")
+  const [softClientFallback, setSoftClientFallback] = React.useState(false)
 
   React.useEffect(() => {
+    const cached = cacheKey ? (convertedPdfCache.get(cacheKey) ?? null) : null
+    if (cached) {
+      setPdfAttachment(cached)
+      setState("ok")
+      setUnavailableReason("")
+      setSoftClientFallback(false)
+      return
+    }
     setState("probing")
     setPdfAttachment(null)
     setUnavailableReason("")
+    setSoftClientFallback(false)
     if (!canUseServerPdfConversion(a, previewUrl)) {
       setState("unavailable")
       setUnavailableReason(a.id ? "temporary-id" : "no-id")
@@ -829,12 +863,28 @@ export function ServerConvertedPdfRenderer({
     }
 
     let cancelled = false
+    // Once the upload is already persisted (RendererDispatch gates mid-upload
+    // via resolvePreviewGate), never strand a DOCX user on a blank skeleton
+    // for 10s while LibreOffice cold-starts: paint the crisp client docx-preview
+    // after 900ms while the server PDF finishes warming in the background.
+    // Do not paint possibly older cached bytes while verifying a delivered copy.
+    const canInstantDocxFallback = detectKind(a) === "docx" && hasClientPreviewSource(a) &&
+      !(endpoint && isVersionAsset(endpoint, ASSET_BASE_URL))
+    const softTimer = canInstantDocxFallback
+      ? window.setTimeout(() => {
+        if (!cancelled) setSoftClientFallback(true)
+      }, DOCX_INSTANT_CLIENT_FALLBACK_MS)
+      : undefined
+
     ;(async () => {
       const maxAttempts = detectKind(a) === "xlsx" ? 1 : 8
       for (let attempt = 0; attempt < maxAttempts && !cancelled; attempt += 1) {
         try {
+          scope.check()
           const pdfAtt = await fetchServerConvertedPdfAttachment(a, previewUrl)
+          scope.check()
           if (cancelled) return
+          if (softTimer !== undefined) window.clearTimeout(softTimer)
           setPdfAttachment(pdfAtt)
           setState("ok")
           return
@@ -846,6 +896,7 @@ export function ServerConvertedPdfRenderer({
             continue
           }
           if (!cancelled) {
+            if (softTimer !== undefined) window.clearTimeout(softTimer)
             setUnavailableReason(e?.message || "fetch-failed")
             setState("unavailable")
           }
@@ -853,14 +904,20 @@ export function ServerConvertedPdfRenderer({
         }
       }
     })()
-    return () => { cancelled = true }
-  }, [a, previewUrl])
+    return () => {
+      cancelled = true
+      if (softTimer !== undefined) window.clearTimeout(softTimer)
+    }
+  }, [a, previewUrl, scope, convertedPdfCache, cacheKey, endpoint])
 
   // Never paint client-side office pages while the server object is
   // still uploading or LibreOffice is converting. A local File exists
   // the moment the user picks the document — that is what used to show
   // a finished 1/N thesis page at 80% upload.
   if (state === "probing") {
+    if (softClientFallback && hasClientPreviewSource(a)) {
+      return <>{fallback}</>
+    }
     const canWaitForServer = canUseServerPdfConversion(a, previewUrl) || !hasClientPreviewSource(a)
     if (canWaitForServer) {
       return <LoadingState label={CONVERSION_LOADING_LABEL} />
@@ -868,6 +925,7 @@ export function ServerConvertedPdfRenderer({
     return <>{fallback}</>
   }
   if (state === "unavailable" || !pdfAttachment) {
+    if (isVersionProblem(unavailableReason)) return <ErrorState error={unavailableReason} />
     if (process.env.NODE_ENV !== "production" && unavailableReason) {
       // eslint-disable-next-line no-console
       console.debug("[UnifiedDocumentViewer] server PDF unavailable:", unavailableReason)
@@ -904,18 +962,6 @@ function CopyButton({ text, className }: { text: string; className?: string }) {
 
 // ─── Utilities for loading raw content ───────────────────────────────
 
-// Module-level LRU cache so re-opening the same attachment (or opening a
-// chip after prewarm) avoids re-reading/re-fetching the same bytes.
-const MAX_CACHE_SIZE = 50
-
-interface CacheEntry {
-  text?: string
-  buffer?: ArrayBuffer
-  at: number
-}
-
-const contentCache = new Map<string, CacheEntry>()
-
 function isDetachedArrayBuffer(buf: ArrayBuffer | null | undefined): boolean {
   if (!buf) return false
   try {
@@ -930,47 +976,19 @@ function isDetachedArrayBuffer(buf: ArrayBuffer | null | undefined): boolean {
 }
 
 function cacheKeyFor(a: AttachmentLike, suffix: string): string {
-  return `${a.id || a.url || a.name || "anon"}:${suffix}`
+  return previewIdentity(a) + ":" + suffix
 }
 
-function cacheGet(key: string): CacheEntry | undefined {
-  const entry = contentCache.get(key)
-  if (!entry) return undefined
-  if (isDetachedArrayBuffer(entry.buffer)) {
-    contentCache.delete(key)
-    return undefined
-  }
-  entry.at = Date.now()
-  return entry
-}
-
-function cacheSet(key: string, partial: { text?: string; buffer?: ArrayBuffer }) {
-  if (contentCache.size >= MAX_CACHE_SIZE) {
-    let oldestKey = ""
-    let oldestAt = Infinity
-    for (const [k, v] of contentCache) {
-      if (v.at < oldestAt) { oldestAt = v.at; oldestKey = k }
-    }
-    if (oldestKey) contentCache.delete(oldestKey)
-  }
-  const existing = contentCache.get(key)
-  contentCache.set(key, {
-    text: partial.text ?? existing?.text,
-    buffer: partial.buffer ?? existing?.buffer,
-    at: Date.now(),
-  })
-}
-
-async function fetchAssetBytes(url: string, signal?: AbortSignal): Promise<Response> {
+async function fetchAssetBytes(url: string, signal = previews().signal): Promise<Response> {
   const normalized = absUrl(url)
   if (/^(data:|blob:)/i.test(normalized)) return fetch(normalized, { signal })
   // A publish restarts the backend for a few seconds; retry gateway 5xx
   // quietly instead of surfacing «HTTP 502».
   return fetchWithTransientRetry(() => (
     isTrustedSiraApiUrl(normalized, ASSET_BASE_URL)
-      ? authenticatedAssetFetch(normalized, { signal })
+      ? authenticatedAssetFetch(normalized, { signal, cache: "no-store" })
       : fetch(normalized, { signal })
-  ))
+  ), { signal }).then(response => checkedVersionResponse(response, normalized, signal, ASSET_BASE_URL))
 }
 
 function cloneArrayBuffer(buf: ArrayBuffer): ArrayBuffer {
@@ -982,72 +1000,59 @@ function cloneArrayBuffer(buf: ArrayBuffer): ArrayBuffer {
   return copy.buffer
 }
 
-function isDetachedBufferError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error || "")
-  return /detached/i.test(message)
-}
-
 async function readAsText(a: AttachmentLike): Promise<string> {
-  const tKey = cacheKeyFor(a, "text")
-  const cachedText = cacheGet(tKey)
-  if (cachedText?.text !== undefined) return cachedText.text
+  if (a.extractedText) return a.extractedText
+  const scope = previews()
+  const key = cacheKeyFor(a, "text")
+  const cached = scope.contentCache.get(key)
+  if (cached?.text !== undefined) return cached.text
 
-  if (a.extractedText) {
-    cacheSet(tKey, { text: a.extractedText })
-    return a.extractedText
-  }
-
-  if (a.file) {
-    const text = await a.file.text()
-    cacheSet(tKey, { text })
-    return text
-  }
-
-  if (a.url) {
-    const res = await fetchAssetBytes(a.url)
+  let text: string
+  if (a.file) text = await a.file.text()
+  else if (a.url) {
+    const res = await fetchAssetBytes(a.url, scope.signal)
+    scope.check()
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    const text = await res.text()
-    cacheSet(tKey, { text })
-    return text
-  }
+    text = await res.text()
+  } else throw new Error("No source available")
 
-  throw new Error("No source available")
+  scope.check()
+  scope.contentCache.set(key, { text }, text.length * 2)
+  return text
 }
 
 async function readAsArrayBuffer(a: AttachmentLike): Promise<ArrayBuffer> {
-  const bKey = cacheKeyFor(a, "ab")
-  const cachedBuf = cacheGet(bKey)
-  if (cachedBuf?.buffer) {
-    try {
-      return cloneArrayBuffer(cachedBuf.buffer)
-    } catch (error) {
-      if (!isDetachedBufferError(error)) throw error
-      contentCache.delete(bKey)
-    }
+  const scope = previews()
+  const key = cacheKeyFor(a, "ab")
+  const cached = scope.contentCache.get(key)
+  if (cached?.buffer) {
+    if (!isDetachedArrayBuffer(cached.buffer)) return cloneArrayBuffer(cached.buffer)
+    scope.contentCache.delete(key)
   }
 
+  let buffer: ArrayBuffer | undefined
   if (a.file) {
     try {
-      const buf = await a.file.arrayBuffer()
-      const cached = cloneArrayBuffer(buf)
-      cacheSet(bKey, { buffer: cached })
-      return cloneArrayBuffer(cached)
-    } catch (fileErr) {
-      if (isDetachedBufferError(fileErr)) contentCache.delete(bKey)
-      if (!a.url) throw fileErr
+      buffer = await a.file.arrayBuffer()
+      if (isDetachedArrayBuffer(buffer)) buffer = undefined
+    } catch (error) {
+      if (!a.url) throw error
     }
+    scope.check()
   }
-
-  if (a.url) {
-    const res = await fetchAssetBytes(a.url)
+  if (!buffer && a.url) {
+    const res = await fetchAssetBytes(a.url, scope.signal)
+    scope.check()
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    const buf = await res.arrayBuffer()
-    const cached = cloneArrayBuffer(buf)
-    cacheSet(bKey, { buffer: cached })
-    return cloneArrayBuffer(cached)
+    buffer = await res.arrayBuffer()
+    scope.check()
   }
-
-  throw new Error("No source available")
+  if (!buffer) throw new Error("No source available")
+  // A PDF/Office worker may transfer and detach its argument. Share only
+  // our private copy, never the consumer's ArrayBuffer.
+  const snapshot = cloneArrayBuffer(buffer)
+  scope.contentCache.set(key, { buffer: snapshot }, snapshot.byteLength)
+  return cloneArrayBuffer(snapshot)
 }
 
 function looksLikeZipContainer(buf: ArrayBuffer): boolean {
@@ -1280,6 +1285,7 @@ function LoadingState({ label, progress }: { label?: string; progress?: number }
 // attachment, and a Retry button that remounts the renderer.
 function ErrorState({ error, hint }: { error: string; hint?: string }) {
   const ctx = React.useContext(RendererCtx)
+  const problem = isVersionProblem(error) ? error : undefined
   const Icon = ctx ? iconForKind(ctx.kind) : AlertTriangle
   const a = ctx?.attachment
   const onRetry = ctx?.onRetry
@@ -1289,6 +1295,10 @@ function ErrorState({ error, hint }: { error: string; hint?: string }) {
   const handleDownload = async () => {
     if (!a) return
     if (downloadUrl) {
+      if (isVersionAsset(downloadUrl, ASSET_BASE_URL)) {
+        try { await downloadUrlAsFile(downloadUrl, a.name) } catch (cause) { notifyDownloadFailure(cause) }
+        return
+      }
       window.open(downloadUrl, "_blank", "noopener,noreferrer")
       return
     }
@@ -1311,11 +1321,13 @@ function ErrorState({ error, hint }: { error: string; hint?: string }) {
       </div>
       <div>
         <p className="text-[14px] font-semibold">No se pudo abrir el documento</p>
-        <p className="mx-auto mt-1 max-w-md text-[12px] text-muted-foreground">{error}</p>
-        {hint && <p className="mx-auto mt-1 max-w-md text-[11px] text-muted-foreground/70">{hint}</p>}
+        <p role="alert" className="mx-auto mt-1 max-w-md text-[12px] text-muted-foreground">
+          {problem ? <VersionNotice problem={problem} /> : error}
+        </p>
+        {!problem && hint && <p className="mx-auto mt-1 max-w-md text-[11px] text-muted-foreground/70">{hint}</p>}
       </div>
       <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
-        {canDownload && (
+        {canDownload && !problem && (
           <Button
             variant="outline"
             size="sm"
@@ -1326,7 +1338,7 @@ function ErrorState({ error, hint }: { error: string; hint?: string }) {
             Descargar archivo original
           </Button>
         )}
-        {onRetry && (
+        {onRetry && (!problem || problem === "versionUnavailable") && (
           <Button
             size="sm"
             onClick={onRetry}
@@ -1684,7 +1696,7 @@ export function PdfRenderer({ a, toolbarContainer: toolbarContainerProp, compact
             aria-label="Página anterior" title="Página anterior">
             <ChevronLeft className="h-3.5 w-3.5" />
           </Button>
-          <div className={cn("gap-1 px-1.5", liquidMetricPillClass)}>
+          <div className={cn("gap-0.5 px-1.5", liquidMetricPillClass)}>
             <input
               type="number"
               min={1}
@@ -1696,10 +1708,10 @@ export function PdfRenderer({ a, toolbarContainer: toolbarContainerProp, compact
               }}
               onKeyDown={e => { if (e.key === "Enter") goToPage(activePage) }}
               onBlur={() => goToPage(activePage)}
-              className="h-6 w-10 rounded-full border border-transparent bg-transparent px-1 text-center text-[11px] font-semibold tabular-nums focus:border-white/70 focus:bg-white/70 focus:outline-none dark:focus:border-white/20 dark:focus:bg-white/10"
+              className="h-6 w-7 rounded-md border border-transparent bg-transparent px-0.5 text-center text-[11px] font-semibold tabular-nums focus:border-zinc-300 focus:bg-white focus:outline-none dark:focus:border-white/20 dark:focus:bg-white/10"
               aria-label="Número de página"
             />
-            <span className="pr-1 text-muted-foreground">/ {numPages || "…"}</span>
+            <span className="pr-0.5 text-muted-foreground">/ {numPages || "…"}</span>
           </div>
           <Button size="icon" variant="ghost" className={liquidGhostButtonClass}
             disabled={activePage >= numPages}
@@ -2312,7 +2324,8 @@ function PptxRenderer({ a }: { a: AttachmentLike }) {
  *   3. Last-resort: if mammoth also throws, surface the error with a
  *      Download CTA so the user is never left at a broken modal.
  */
-function DocxRenderer({ a, isDark: _isDark }: { a: AttachmentLike; isDark: boolean }) {
+function DocxRenderer({ a, isDark }: { a: AttachmentLike; isDark: boolean }) {
+  const toolbar = React.useContext(RendererCtx)?.toolbarContainer
   const iframeRef = React.useRef<HTMLIFrameElement | null>(null)
   const [mode, setMode] = React.useState<"loading" | "native" | "fallback" | "extracted" | "error">("loading")
   const [fallbackHtml, setFallbackHtml] = React.useState<string>("")
@@ -2331,6 +2344,12 @@ function DocxRenderer({ a, isDark: _isDark }: { a: AttachmentLike; isDark: boole
     setPageCount(0)
     setActivePage(1)
   }, [a.id, a.name])
+
+  React.useEffect(() => {
+    if (mode !== "native") return
+    const style = iframeRef.current?.contentDocument?.documentElement.style
+    style?.setProperty("--page-background", isDark ? "#18181b" : "#fafafa")
+  }, [mode, isDark])
 
   const getNativeDocxPages = React.useCallback((): HTMLElement[] => {
     const frameDoc = iframeRef.current?.contentDocument
@@ -2374,11 +2393,16 @@ function DocxRenderer({ a, isDark: _isDark }: { a: AttachmentLike; isDark: boole
   const applyNativeZoom = React.useCallback((nextScale: number) => {
     const frameDoc = iframeRef.current?.contentDocument
     if (!frameDoc?.body) return
-    ;(frameDoc.body.style as CSSStyleDeclaration & { zoom?: string }).zoom = String(nextScale)
-    frameDoc.body.style.transformOrigin = "top center"
-    frameDoc.body.style.transition = "zoom 160ms ease"
+    // 100% fits the widest page in the available pane. Measure unzoomed
+    // CSS dimensions, so resizing or resetting never compounds a prior fit.
+    const widest = getNativeDocxPages().reduce((size, page) => Math.max(size, page.offsetWidth), 0)
+    const available = frameDoc.documentElement.clientWidth
+    if (widest && available) {
+      const fit = Math.min(1, (available - 2) / (widest + 32))
+      frameDoc.body.style.zoom = String(Math.max(.01, fit * nextScale))
+    }
     window.requestAnimationFrame(updateNativePageState)
-  }, [updateNativePageState])
+  }, [getNativeDocxPages, updateNativePageState])
 
   const goToNativePage = React.useCallback((page: number) => {
     const pages = getNativeDocxPages()
@@ -2401,11 +2425,18 @@ function DocxRenderer({ a, isDark: _isDark }: { a: AttachmentLike; isDark: boole
     if (!frameWin || !frameDoc) return
 
     const onViewportChange = () => updateNativePageState()
+    const onResize = () => applyNativeZoom(scale)
+    const onEscape = (event: KeyboardEvent) => {
+      // DOM events inside an iframe do not bubble into the outer dialog.
+      if (event.key === "Escape" && !event.defaultPrevented && frame?.closest('[aria-modal="true"]')) {
+        frame.closest('[role="dialog"]')?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+      }
+    }
     const onWheel = (event: WheelEvent) => {
       if (!(event.ctrlKey || event.metaKey)) return
       event.preventDefault()
       const factor = Math.exp(-event.deltaY * 0.0016)
-      setScale(current => Math.min(1.8, Math.max(0.65, +(current * factor).toFixed(3))))
+      setScale(current => Math.min(3, Math.max(0.65, +(current * factor).toFixed(3))))
     }
     const onDoubleClick = () => {
       setScale(current => (current === 1 ? 1.25 : 1))
@@ -2418,11 +2449,12 @@ function DocxRenderer({ a, isDark: _isDark }: { a: AttachmentLike; isDark: boole
       const gestureEvent = event as Event & { scale?: number }
       if (!gestureEvent.scale) return
       event.preventDefault()
-      const next = Math.min(1.8, Math.max(0.65, +(scaleRef.current * gestureEvent.scale).toFixed(3)))
+      const next = Math.min(3, Math.max(0.65, +(scaleRef.current * gestureEvent.scale).toFixed(3)))
       setScale(next)
     }
     frameWin.addEventListener("scroll", onViewportChange, { passive: true })
-    frameWin.addEventListener("resize", onViewportChange)
+    frameWin.addEventListener("resize", onResize)
+    frameDoc.addEventListener("keydown", onEscape)
     frameWin.addEventListener("wheel", onWheel, { passive: false })
     frameDoc.addEventListener("dblclick", onDoubleClick)
     frameDoc.addEventListener("gesturestart", onGestureStart)
@@ -2436,13 +2468,14 @@ function DocxRenderer({ a, isDark: _isDark }: { a: AttachmentLike; isDark: boole
       window.cancelAnimationFrame(raf)
       observer.disconnect()
       frameWin.removeEventListener("scroll", onViewportChange)
-      frameWin.removeEventListener("resize", onViewportChange)
+      frameWin.removeEventListener("resize", onResize)
+      frameDoc.removeEventListener("keydown", onEscape)
       frameWin.removeEventListener("wheel", onWheel)
       frameDoc.removeEventListener("dblclick", onDoubleClick)
       frameDoc.removeEventListener("gesturestart", onGestureStart)
       frameDoc.removeEventListener("gesturechange", onGestureChange)
     }
-  }, [mode, scale, updateNativePageState])
+  }, [mode, scale, updateNativePageState, applyNativeZoom])
 
   React.useEffect(() => {
     let cancelled = false
@@ -2479,11 +2512,12 @@ function DocxRenderer({ a, isDark: _isDark }: { a: AttachmentLike; isDark: boole
 <html>
   <head>
     <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; base-uri 'none'; form-action 'none'" />
     <style>
       html, body {
         margin: 0;
         min-height: 100%;
-        background: #262626;
+        background: var(--page-background, #fafafa);
         color: #111827;
         scrollbar-gutter: stable;
       }
@@ -2493,7 +2527,9 @@ function DocxRenderer({ a, isDark: _isDark }: { a: AttachmentLike; isDark: boole
       }
       #docx-preview-root {
         min-height: 100vh;
-        padding: 32px clamp(28px, 8vw, 96px) 112px;
+        padding: 24px 16px;
+        width: max-content;
+        min-width: 100%;
         box-sizing: border-box;
       }
       .docx-wrapper,
@@ -2512,17 +2548,20 @@ function DocxRenderer({ a, isDark: _isDark }: { a: AttachmentLike; isDark: boole
         background: white !important;
         color: black !important;
         outline: 1px solid rgba(255, 255, 255, 0.08);
-        box-shadow: 0 18px 50px rgba(0, 0, 0, 0.34);
+        box-shadow: 0 2px 15px rgba(0, 0, 0, 0.09);
       }
     </style>
   </head>
-  <body><div id="docx-preview-root"></div></body>
+  <body><div hidden id="docx-preview-styles"></div><div id="docx-preview-root"></div></body>
 </html>`)
           frameDoc.close()
           const root = frameDoc.getElementById("docx-preview-root")
-          if (cancelled || !root) return
+          // docx-preview clears its style host. Preserve the viewer's CSP
+          // and page geometry by giving it a separate element.
+          const styles = frameDoc.getElementById("docx-preview-styles")
+          if (cancelled || !root || !styles) return
 
-          await renderAsync(cloneArrayBuffer(buf), root, frameDoc.head, {
+          await renderAsync(cloneArrayBuffer(buf), root, styles, {
             className: "docx-preview-doc",
             inWrapper: true,
             ignoreWidth: false,
@@ -2538,6 +2577,12 @@ function DocxRenderer({ a, isDark: _isDark }: { a: AttachmentLike; isDark: boole
             renderFootnotes: true,
             renderEndnotes: true,
             renderChanges: false,
+            renderAltChunks: false,
+          })
+          // A Word link is not permission to navigate a private viewer.
+          // Keep document anchors and make other destinations plain text.
+          root.querySelectorAll("a[href]").forEach(anchor => {
+            if (!anchor.getAttribute("href")?.startsWith("#")) anchor.removeAttribute("href")
           })
           paginateOverflowingDocxSections(root, frameWin)
           if (!cancelled) setMode("native")
@@ -2582,7 +2627,7 @@ function DocxRenderer({ a, isDark: _isDark }: { a: AttachmentLike; isDark: boole
         // Last-resort: if the binary read failed but the message
         // carries extractedText (server-side parse), still show the
         // user something readable instead of "No source available".
-        if (a.extractedText) {
+        if (a.extractedText && !isVersionProblem(message)) {
           setFallbackHtml(extractedTextToHtml(a.extractedText, a.name))
           setMode("extracted")
           return
@@ -2625,9 +2670,8 @@ function DocxRenderer({ a, isDark: _isDark }: { a: AttachmentLike; isDark: boole
         )}
       />
 
-      {mode === "native" && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-5 z-30 flex justify-center px-3">
-          <div className={cn("pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1.5", liquidControlShellClass)}>
+      {mode === "native" && toolbar && createPortal(
+          <nav aria-label="Controles de Word" className={cn("flex max-w-full flex-wrap items-center justify-center gap-1.5", liquidControlShellClass)}>
             <Button
               size="icon"
               variant="ghost"
@@ -2679,14 +2723,13 @@ function DocxRenderer({ a, isDark: _isDark }: { a: AttachmentLike; isDark: boole
               size="icon"
               variant="ghost"
               className={liquidGhostButtonClass}
-              onClick={() => setScale(s => Math.min(1.6, +(s + 0.1).toFixed(2)))}
+              onClick={() => setScale(s => Math.min(3, +(s + 0.1).toFixed(2)))}
               aria-label="Aumentar zoom"
               title="Aumentar zoom"
             >
               <Plus className="h-3.5 w-3.5" />
             </Button>
-          </div>
-        </div>
+          </nav>, toolbar,
       )}
 
       {/* Mammoth fallback. */}

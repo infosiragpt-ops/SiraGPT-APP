@@ -84,7 +84,19 @@ describe("smart chat titles & sidebar display normalization", () => {
     const sidebar = read("components/app-sidebar.tsx")
     assert.match(sidebar, /normalizeDisplayChatTitle\(value,\s*"Nuevo chat"\)/)
     assert.match(sidebar, /brandModelLabel\(source\.model \|\| chat\.model \|\| ""\)/)
-    assert.match(sidebar, /'\/agentes',\s*'\/conexiones'/)
+    assert.match(sidebar, /router\.prefetch\(['"]\/agentes['"]\)/)
+    // Opening a new chat must keep the previous conversation in Back history.
+    const newChat = sidebar.slice(sidebar.indexOf("const startNewChat ="), sidebar.indexOf("const handleNewChat ="))
+    assert.match(newChat, /router\.push\(['"]\/agentes['"],\s*\{ scroll: false \}\)/)
+    assert.match(newChat, /if \(hasPathChatId\) syncAgentsConversationUrl\(null\)/)
+    assert.match(newChat, /else markAgentsNewChatHistoryState\(\)/)
+    assert.doesNotMatch(newChat, /router\.replace\(/)
+    const apps = sidebar.match(/<SidebarNavItem\s+href="\/conexiones"[\s\S]*?\/>/)?.[0] ?? ""
+    assert.match(apps, /prefetchOnHover=\{prefetchOnHover\}/)
+    assert.match(apps, /navigate=\{navigate\}/)
+    assert.match(sidebar, /<Link\s+href=\{href\}\s+prefetch=\{false\}/)
+    assert.match(sidebar, /onPointerEnter=\{\(\) => prefetchOnHover\(href\)\}/)
+    assert.match(sidebar, /onFocus=\{\(\) => prefetchOnHover\(href\)\}/)
 
     const ctx = read("lib/chat-context-integrated.tsx")
     assert.match(ctx, /deriveSmartChatTitle\(initialContent,\s*initialFiles,\s*"Nuevo chat"\)/)

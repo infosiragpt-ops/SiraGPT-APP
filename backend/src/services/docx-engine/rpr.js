@@ -144,4 +144,7 @@ function applyParagraphProps(pPrXml, props = {}) {
   return rebuild('w:pPr', parsed.open && parsed.name === 'w:pPr' ? parsed.open : '<w:pPr>', kids, PPR_ORDER);
 }
 
-module.exports = { applyRunProps, plainValueRPr, cleanInheritedRPr, paragraphMarkRPr, applyParagraphProps, RPR_ORDER, PPR_ORDER };
+const isColor = (value) => /^#?(?:[0-9a-f]{6}|auto)$/i.test(String(value));
+const isHighlight = (value) => HIGHLIGHTS.has(String(value));
+
+module.exports = { isColor, isHighlight, HIGHLIGHT_NAMES: [...HIGHLIGHTS], applyRunProps, plainValueRPr, cleanInheritedRPr, paragraphMarkRPr, applyParagraphProps, RPR_ORDER, PPR_ORDER };

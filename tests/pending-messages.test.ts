@@ -34,6 +34,8 @@ let store: Record<string, string> = {}
 function installFakeLocalStorage() {
   store = {}
   const fakeLocalStorage = {
+    get length() { return Object.keys(store).length },
+    key(index: number) { return Object.keys(store)[index] ?? null },
     getItem(key: string) {
       return key in store ? store[key] : null
     },
@@ -88,6 +90,21 @@ describe("pending-messages · save / clear / get round-trip", () => {
     assert.equal(payload.imageModel, imagePick.imageModel)
     assert.equal(payload.imageProvider, imagePick.imageProvider)
     assert.equal(payload.imageQuality, imagePick.imageQuality)
+  })
+
+  it("replays the original folder metadata after reload without borrowing another selection", () => {
+    const metadata = [{ id: "image-1", relativePath: "Referencias/Marca/reference.png" }]
+    const pending = save("analiza esta referencia", "chat-1", ["image-1"], undefined, "folder-turn", {
+      provider: "OpenAI", model: "chat-model", fileMetadata: metadata,
+    })
+    const payload = buildPendingGeneratePayload({
+      pending: getForChat("chat-1"),
+      fallbackEnvelope: { provider: "OpenAI", model: "chat-model", fileMetadata: [{ id: "other", relativePath: "Otra/imagen.png" }] },
+      prompt: pending.content, chatId: pending.chatId, files: pending.fileIds,
+      streamId: "stream", idempotencyKey: pending.idempotencyKey,
+    })
+    assert.deepEqual(payload.fileMetadata, metadata)
+    assert.deepEqual(payload.files, ["image-1"])
   })
 
   it("saving twice for the same chat REPLACES the previous draft", () => {
@@ -353,7 +370,9 @@ describe("pending-messages · retryAll", () => {
     }, { ownerId: "user-b" })
 
     assert.equal(sent, 0)
-    assert.deepEqual(result, { retried: 0, stillPending: 1 })
+    assert.deepEqual(result, { retried: 0, stillPending: 0 })
+    assert.equal(count("user-a"), 1)
+    assert.equal(count("user-b"), 0)
     assert.equal(getForChat("chat-1")?.attempts, 0)
     assert.equal(getForChat("chat-1")?.ownerId, "user-a")
   })

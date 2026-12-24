@@ -58,6 +58,50 @@ describe("BackgroundStreamsProvider", () => {
     expect(result.current.get("chat-1")).not.toBe(beforeStream)
   })
 
+  it("replaces only the active turn and keeps later tokens when reopening a chat", () => {
+    const { result } = renderHook(() => useBackgroundStreams(), { wrapper })
+    const previous = new AbortController()
+    const controller = new AbortController()
+    act(() => {
+      result.current.register("chat-1", "Chat", previous)
+      result.current.appendChunk("chat-1", "Primero", { controller: previous })
+      result.current.register("chat-1", "Chat", controller)
+      result.current.register("chat-2", "Otro", new AbortController())
+      result.current.appendChunk("chat-2", "Privado")
+      result.current.appendChunk("chat-1", "Borrador", { controller })
+      result.current.appendChunk("chat-1", "Última", { controller, replace: true })
+      result.current.appendChunk("chat-1", "Descartar", { controller: previous, replace: true })
+      result.current.appendChunk("chat-1", " edición", { controller })
+      result.current.complete("chat-1")
+      result.current.appendChunk("chat-1", "Tardío", { controller, replace: true })
+    })
+    expect(result.current.get("chat-1")?.partialContent).toBe("Última edición")
+    expect(result.current.get("chat-2")?.partialContent).toBe("Privado")
+  })
+
+  it("ignores late termination, failure and cancellation after a replacement took the same chat", () => {
+    const { result } = renderHook(() => useBackgroundStreams(), { wrapper })
+    const old = new AbortController()
+    const fresh = new AbortController()
+    act(() => {
+      result.current.register("chat", "Antes", old)
+      result.current.register("chat", "Ahora", fresh)
+      result.current.appendChunk("chat", "Pendiente", { controller: fresh })
+    })
+    for (const obsolete of [
+      () => result.current.complete("chat", old),
+      () => result.current.fail("chat", "old failure", old),
+      () => result.current.cancel("chat", old),
+    ]) {
+      act(obsolete)
+      expect(result.current.get("chat")).toMatchObject({ controller: fresh, status: "streaming", partialContent: "Pendiente" })
+      expect(result.current.activeCount).toBe(1)
+      expect(fresh.signal.aborted).toBe(false)
+    }
+    act(() => result.current.complete("chat", fresh))
+    expect(result.current.get("chat")?.status).toBe("done")
+  })
+
   it("cancels only the requested chat", () => {
     const { result } = renderHook(() => useBackgroundStreams(), { wrapper })
     const firstController = new AbortController()

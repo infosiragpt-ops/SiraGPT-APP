@@ -3,12 +3,13 @@
 import { useEffect, Suspense } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
 import { useAuth } from "@/lib/auth-context-integrated"
+import { announceCookieSession } from "@/lib/authenticated-fetch"
 import { AGENTS_HOME_PATH } from "@/lib/agents-home-path"
 import { ThinkingIndicator } from "@/components/ui/thinking-indicator"
 function AuthCallbackContent() {
   const router = useRouter()
   const searchParams = useSearchParams()
-  const { hydrateSession } = useAuth()
+  const { hydrateSession, sessionStatus, token: bearer } = useAuth()
 
   useEffect(() => {
 
@@ -28,8 +29,15 @@ function AuthCallbackContent() {
         router.replace('/auth/login?error=' + encodeURIComponent('Enlace de autenticación no válido'))
         return
       } else if (sso === 'success') {
+        // Successful hydration mounts a fresh account workspace. Reaching
+        // the callback in that workspace must not start another SSO check.
+        if (sessionStatus === 'authenticated' && !bearer) {
+          router.replace(AGENTS_HOME_PATH)
+          return
+        }
         const hydration = await hydrateSession()
         if (hydration.status === 'authenticated') {
+          announceCookieSession("recheck")
           router.replace(AGENTS_HOME_PATH)
         } else if (hydration.status === 'unauthenticated') {
           router.replace('/auth/login?error=' + encodeURIComponent('La sesión es inválida o expiró'))

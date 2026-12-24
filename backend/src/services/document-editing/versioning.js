@@ -6,6 +6,8 @@
 // re-serving an earlier artifact. Best-effort by contract: a versioning
 // failure must NEVER fail the edit itself (the user already has the file).
 
+const { lockVersionFile } = require('./version-lock');
+
 // Record a new version. Returns the created row, or null on any failure
 // (missing prisma / model / write error) — the caller ignores null.
 // `content` (optional, MVP): the edited Markdown for human manual edits. Kept
@@ -20,47 +22,56 @@ async function recordFileVersion(prisma, {
   validationPassed = true,
   createdByChatId = null,
   content = null,
+  upload = null,
+  signal,
 } = {}) {
   // Invalid candidates are never versions. This defensive guard protects
   // callers beyond the source-preserving editor as well as legacy code paths.
   if (!prisma?.fileVersion || !fileId || !userId || validationPassed !== true) return null;
-  try {
-    // Next monotonic version for this file. A unique([fileId, version])
-    // constraint guards against races; on collision we retry once.
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const last = await prisma.fileVersion.findFirst({
-        where: { fileId },
-        orderBy: { version: 'desc' },
-        select: { version: true },
-      });
-      const version = (last?.version || 0) + 1;
-      try {
-        return await prisma.fileVersion.create({
-          data: {
-            fileId,
-            userId,
-            version,
-            artifactId: artifactId || null,
-            filename: String(filename || 'documento').slice(0, 255),
-            summary: summary ? String(summary).slice(0, 2000) : null,
-            editPlan: editPlan || undefined,
-            validationPassed: Boolean(validationPassed),
-            createdByChatId: createdByChatId || null,
-            content: content !== null && content !== undefined
-              ? String(content).slice(0, 2_000_000)
-              : undefined,
-          },
+  const delivery = editPlan?.type === 'document_edit';
+  const append = async tx => {
+    if (delivery) {
+      const { file } = await lockVersionFile(tx, { fileId, userId, chatId: createdByChatId });
+      if (!file) return null;
+      if (upload) {
+        const { projectId, path, size, originalName } = upload;
+        if (projectId !== file.projectId) return null;
+        const same = await tx.file.findFirst({
+          where: { id: fileId, userId, deletedAt: null, projectId, path, size, originalName }, select: { id: true },
         });
-      } catch (err) {
-        // Unique-constraint race → recompute the next version and retry.
-        if (String(err?.code) === 'P2002') continue;
-        throw err;
+        if (same?.id !== fileId) return null;
       }
     }
-    return null;
-  } catch {
-    return null;
+    const last = await tx.fileVersion.findFirst({
+      where: { fileId }, orderBy: { version: 'desc' }, select: { version: true },
+    });
+    const version = (last?.version || 0) + 1;
+    if (signal?.aborted || version > 2147483647) return null;
+    return tx.fileVersion.create({
+      data: {
+        fileId, userId, version,
+        artifactId: artifactId || null,
+        filename: String(filename || 'documento').slice(0, 255),
+        summary: summary ? String(summary).slice(0, 2000) : null,
+        editPlan: editPlan || undefined,
+        validationPassed: true,
+        createdByChatId: createdByChatId || null,
+        content: content != null ? String(content).slice(0, 2_000_000) : undefined,
+      },
+    });
+  };
+
+  // A PostgreSQL conflict aborts the transaction. Re-open it only for
+  // known rollbacks, not after a lost acknowledgement or other I/O error.
+  for (let attempt = 0; attempt < 3 && !signal?.aborted; attempt++) {
+    try {
+      if (!delivery) return await append(prisma);
+      return await prisma.$transaction(append, { isolationLevel: 'ReadCommitted' });
+    } catch (error) {
+      if (error?.code !== 'P2002' && error?.code !== 'P2034') return null;
+    }
   }
+  return null;
 }
 
 // List versions for a file, newest first, scoped to the owner.
@@ -91,31 +102,7 @@ async function getFileVersion(prisma, { versionId, userId } = {}) {
   }
 }
 
-// Restore is non-destructive: it creates a new head that points to the exact
-// immutable artifact from an earlier version. The original upload and every
-// intermediate edit remain available in the history.
-async function restoreFileVersion(prisma, { fileId, versionId, userId, createdByChatId = null } = {}) {
-  if (!prisma?.fileVersion || !fileId || !versionId || !userId) return null;
-  const source = await prisma.fileVersion.findFirst({
-    where: { id: versionId, fileId, userId, validationPassed: true },
-  }).catch(() => null);
-  if (!source?.artifactId || source.validationPassed !== true) return null;
-  const restored = await recordFileVersion(prisma, {
-    fileId,
-    userId,
-    artifactId: source.artifactId,
-    filename: source.filename,
-    summary: `Restaurada desde la versión ${source.version}${source.summary ? `: ${source.summary}` : ''}`,
-    editPlan: {
-      type: 'restore',
-      sourceVersionId: source.id,
-      sourceVersion: source.version,
-    },
-    validationPassed: source.validationPassed,
-    createdByChatId,
-  });
-  return restored ? { source, restored } : null;
-}
+const { restoreFileVersion } = require('./binary-restore');
 
 module.exports = {
   getFileVersion,

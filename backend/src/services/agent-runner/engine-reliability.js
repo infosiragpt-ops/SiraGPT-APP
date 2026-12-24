@@ -1,5 +1,7 @@
 'use strict';
 
+const { stripTrailingCommas } = require('./tool-contract');
+
 /**
  * 3H16 — engine reliability helpers for AgentRunner /chat /code.
  *
@@ -122,8 +124,8 @@ function repairToolArgs(raw) {
   } catch (_) { /* repair */ }
 
   let repaired = s;
-  repaired = repaired.replace(/,\s*([}\]])/g, '$1');
-  repaired = repaired.replace(/'/g, '"');
+  repaired = stripTrailingCommas(repaired);
+  if (!repaired.includes('"')) repaired = repaired.replace(/'/g, '"');
   const fence = repaired.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fence) repaired = fence[1].trim();
   const firstBrace = repaired.indexOf('{');
@@ -138,7 +140,7 @@ function repairToolArgs(raw) {
     }
     repaired = `${repaired.slice(firstBrace)}${'}'.repeat(Math.max(0, open))}`;
   }
-  repaired = repaired.replace(/,\s*([}\]])/g, '$1');
+  repaired = stripTrailingCommas(repaired);
   try {
     return { ok: true, value: JSON.parse(repaired), repaired: true };
   } catch (err) {

@@ -56,6 +56,7 @@
  */
 
 const express = require('express');
+const { SSE_HEADERS } = require('../utils/sse-headers');
 const { authenticateToken } = require('../middleware/auth');
 const { isAgentesCodingV2Enabled } = require('../services/agentes-coding/flags');
 const {
@@ -336,11 +337,7 @@ function createAgentesCodingRouter(opts = {}) {
       try {
         const channel = hub.get(req.params.channelId);
         if (channel.sessionId !== req.params.id) failSessionMismatch();
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-store, no-cache, must-revalidate',
-          Connection: 'keep-alive',
-        });
+        res.writeHead(200, SSE_HEADERS);
         const transport = createSseTransport(res);
         channel.attach(transport);
         req.on('close', () => channel.detach(transport));

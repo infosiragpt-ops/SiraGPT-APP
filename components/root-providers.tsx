@@ -23,6 +23,7 @@ import { GlobalDropRedirector } from "@/components/GlobalDropRedirector"
 import { Toaster } from "@/components/ui/sonner"
 import { KeyboardShortcutsProvider } from "@/components/keyboard-shortcuts"
 import { OfflineBanner } from "@/components/offline-banner"
+import { SharedTranscriptVisitProvider } from "@/components/chat/shared-transcript-visit"
 
 export function RootProviders({ children }: { children: React.ReactNode }) {
   return (
@@ -31,23 +32,25 @@ export function RootProviders({ children }: { children: React.ReactNode }) {
           prefers-reduced-motion rule can't reach it; "user" makes every
           motion component honour the OS setting. */}
       <MotionConfig reducedMotion="user">
-        <AuthProvider>
-          <SettingsProvider>
-            <BackgroundStreamsProvider>
-              <ChatProvider>
-                <AppWrapper>
-                  <ErrorBoundary label="root:app">
-                    {children}
-                  </ErrorBoundary>
-                </AppWrapper>
-              </ChatProvider>
-            </BackgroundStreamsProvider>
-            <GlobalDropRedirector />
-            <KeyboardShortcutsProvider />
-            <OfflineBanner />
-            <Toaster />
-          </SettingsProvider>
-        </AuthProvider>
+        <SharedTranscriptVisitProvider>
+          <AuthProvider>
+            <SettingsProvider>
+              <BackgroundStreamsProvider>
+                <ChatProvider>
+                  <AppWrapper>
+                    <ErrorBoundary label="root:app">
+                      {children}
+                    </ErrorBoundary>
+                  </AppWrapper>
+                </ChatProvider>
+              </BackgroundStreamsProvider>
+              <GlobalDropRedirector />
+              <KeyboardShortcutsProvider />
+              <OfflineBanner />
+              <Toaster />
+            </SettingsProvider>
+          </AuthProvider>
+        </SharedTranscriptVisitProvider>
       </MotionConfig>
     </ThemeProvider>
   )

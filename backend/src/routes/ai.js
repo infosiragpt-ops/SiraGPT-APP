@@ -1,5 +1,8 @@
 const express = require('express');
+const { SSE_HEADERS, setSseHeaders } = require('../utils/sse-headers');
 const { body, validationResult } = require('express-validator');
+const { turnIdentifier, rejectInvalidTurn } = require('../middleware/turn-identity');
+const { normalizeTurnIdentifier, normalizeDocumentKey } = require('../utils/turn-identifier');
 const { authenticateToken } = require('../middleware/auth');
 const { requireScope } = require('../middleware/require-scope');
 const requirePaidPlan = require('../middleware/require-paid-plan');
@@ -83,6 +86,7 @@ const minimaxMusic = require('../services/ai/minimax-music');
 const sunoMusic = require('../services/ai/suno-music');
 const musicRegistry = require('../services/ai/music-model-registry');
 const { bindRequestAbort, isAbortError } = require('../utils/abort-signal');
+const { SlidingWindowRateLimiter } = require('../utils/sliding-window-rate-limiter');
 const { classifyImageGenError } = require('../services/image-error-classifier');
 const agentFilters = require('../services/agents/filters');
 const OpenAI = require('openai');
@@ -91,7 +95,6 @@ const usageService = require("../services/usage-service");
 const contextWindow = require("../services/context-window");
 const conversationCompactor = require('../services/conversation-compactor');
 const { optionalAuth } = require('../middleware/optionalAuth');
-const { trackAnonUsage } = require('../middleware/trackAnonUsage');
 const { responseCache } = require('../middleware/response-cache');
 const googleMCPService = require('../services/google-mcp');
 const documentService = require('../services/document-service');
@@ -104,7 +107,6 @@ const { runParaphrasePipeline } = require('../services/paraphrase-engine');
 const {
   buildModelQuotaPolicy,
   resolveModelForUser,
-  persistModelPreference,
 } = require('../services/model-quota-router');
 const {
   curateVisibleAdminMediaModels,
@@ -112,12 +114,13 @@ const {
 } = require('../services/visible-model-catalog');
 const { sortFalVideoModels } = require('../services/fal-video-model-catalog');
 const streamResume = require('../services/ai/stream-resume');
+const { createTurnStop, STOPPED_FRAME } = require('../services/ai/turn-stop');
 const promptInjectionDetector = require('../services/ai/prompt-injection-detector');
 const { publicWebTurnDedupe } = require('../services/ai/public-web-turn-dedupe');
 const { scrubPublicWebResponse } = require('../services/ai/public-web-safety');
 const longTermMemory = require('../services/long-term-memory');
-const { getRouteEnricher } = require('../orchestration/route-enricher');
-const routeEnricher = getRouteEnricher();
+const memoryErasure = require('../services/memory/erasure');
+const { automaticMemoryAllowed, memoryWriteCheck, readAutomaticMemory } = require('../services/memory/automatic');
 const artifactGenerator = require('../services/artifacts/artifact-generator');
 const {
   streamGeneration: streamDesignGeneration,
@@ -144,6 +147,7 @@ const chatLatencyPolicy = require('../services/chat-latency-policy');
 const documentProfessionalAnalyzer = require('../services/document-professional-analyzer');
 const documentResponseFidelity = require('../services/document-response-fidelity');
 const documentBlockBudget = require('../services/document-block-budget');
+const { ENRICHMENT_BLOCK_ORDER } = require('../services/document-enrichment-order');
 const documentAnalysisQuality = require('../services/document-analysis-quality');
 const directAnswerNormalizer = require('../services/direct-answer-normalizer');
 const { loadPreferenceRows } = require('../services/agents/feedback-durable');
@@ -204,7 +208,6 @@ const {
 const postResponseBrainHook = require('../services/sira/post-response-brain-hook');
 const coworkEngine = require('../services/cowork-engine');
 const activeMemory = require('../services/active-memory');
-const memoryDecision = require('../services/memory-decision');
 const memoryIntelligence = require('../services/memory-intelligence');
 const memoryEngine = require('../services/memory-engine');
 const memoryMetrics = require('../services/memory-metrics');
@@ -227,6 +230,8 @@ const {
   markActiveGenerateTurnClientDetached,
   resolveTurnIdentity,
 } = require('../services/chat-turn-idempotency');
+const { turnStopRelay } = require('../services/ai/turn-stop-relay');
+const { streamControlKey, resolveStreamControl, STREAM_SCOPES } = require('../services/ai/stream-control');
 const openclawCapabilityKernel = require('../services/openclaw-capability-kernel');
 const router = express.Router();
 const cookie = require('cookie');
@@ -234,15 +239,14 @@ const crypto = require('crypto');
 const mime = require('mime-types');
 const sharp = require('sharp');
 
-const { enrichWithWebSearch, getTracer, getMemoryAdapter, webSearchPlanned, sanitizeWebSearchQuery } = require('../orchestration/gateway-adapter');
+const { enrichWithWebSearch, getMemoryAdapter, webSearchPlanned, sanitizeWebSearchQuery } = require('../orchestration/gateway-adapter');
+const { readerIntentText } = require('../orchestration/web-address');
 
-const { exec } = require('child_process');
 // Dependencies ko file ke top par import karen
 const fs = require('fs').promises;
 const fsSync = require('fs'); // ✅ For synchronous file operations
 const objectStorage = require('../services/object-storage');
 const path = require('path');
-const { use } = require('passport');
 
 // Initialize OpenAI client
 // const openai = new OpenAI({
@@ -306,6 +310,7 @@ const {
   endGenerateSse,
   classifyGenerateError,
 } = require('../services/ai/generate-sse-close');
+const { loadConversationContext } = require('../services/ai/conversation-context');
 const { createClientGoneWriter } = require('../services/ai/sse-client-gone');
 // Live tracker of failed user turns (Admin → Logs → «Fallos de respuesta»).
 const turnFailures = require('../services/observability/turn-failures');
@@ -551,6 +556,40 @@ function buildCompactionCompletion(runtime, req) {
   };
 }
 
+/** Where the model that the person picked runs, or null when it cannot take a short question now. */
+async function pickedModelRuntime(req, { provider, model }) {
+  const picked = honorPickerModel(model, { provider });
+  const name = picked.model || String(model || '').trim();
+  const { isCustom } = await resolveCustomConnectionForTurn({ provider: picked.provider || provider, model: name, prisma });
+  const runsOn = resolveGenerateProvider(picked.provider || provider, name);
+  if (isCustom || isSiraMiniAlias(name) || /^typesafe$/i.test(runsOn) || !providerConnectionReady(runsOn)) return null;
+  const entry = modelRouter.getModel(name);
+  if (entry && !modelRouter.isPlanEligible(entry.plans, req.user.plan || 'FREE')) return null;
+  return { client: createProviderClientForRequest(runsOn, req, { model: name }).client, provider: runsOn, model: name };
+}
+
+/**
+ * What the person wants with a picture (media/picture-judge.js), read by the
+ * model they picked. Null when nothing has to be asked or it did not answer:
+ * the rule of media/media-request.js decides.
+ */
+async function judgePictureForTurn(req, { prompt, chatId, provider, model, repliedId, attachedIds, signal }) {
+  try {
+    return await require('../services/media/picture-judge').judgePicture({
+      prisma,
+      userId: req.user.id,
+      chatId,
+      prompt,
+      repliedId,
+      attachedIds,
+      ask: async (question) => {
+        const runtime = await pickedModelRuntime(req, { provider, model });
+        return runtime && require('../services/ai/short-answer').shortAnswer({ ...runtime, ...question, signal });
+      },
+    });
+  } catch (_) { return null; }
+}
+
 // One-shot boot-time provider-key audit. Logs a single WARN for each
 // missing key so operators see at a glance which providers will 503.
 // Note: models from unconfigured providers are still listed by
@@ -592,32 +631,6 @@ function buildCompactionCompletion(runtime, req) {
   }
 })();
 
-/**
- * Resolve a provider client with automatic failover via the
- * provider-registry. Falls back to createProviderClient() if
- * the registry has no matching provider registered.
- *
- * @param {string} provider — "OpenAI", "Gemini", "DeepSeek", "OpenRouter"
- * @returns {Promise<{ client: OpenAI, providerName: string }>}
- */
-async function resolveProviderWithFailover(provider) {
-  try {
-    const { getProviderRegistry } = require('../services/agents/provider-registry');
-    const registry = getProviderRegistry();
-    const resolved = await registry.resolve(provider);
-    if (resolved) {
-      const client = new OpenAI({ apiKey: resolved.apiKey, baseURL: resolved.baseURL });
-      return { client, providerName: resolved.name || provider };
-    }
-  } catch {
-    // Registry unavailable — fall through to legacy path
-  }
-  return { client: createProviderClient(provider), providerName: provider };
-}
-
-function isDirectDeepSeekModel(modelName) {
-  return /^deepseek-(v\d|chat|reasoner)/i.test(String(modelName || '').trim());
-}
 
 const PARAPHRASE_MODE_GUIDANCE = Object.freeze({
   standard: 'Reescribe con claridad, naturalidad y tono profesional, conservando la intención original.',
@@ -1064,6 +1077,30 @@ router.get('/models', optionalAuth, responseCache({ ttlMs: 5 * 60_000, namespace
   }
 });
 
+const pictureIntentLimiter = new SlidingWindowRateLimiter({ windowMs: 60_000, maxRequests: 60 });
+
+// Does the message ask to draw, to change the picture in view, or for words?
+// The composer asks before it sends the message; `kind: null` leaves the
+// answer to the rule that both sides share (media/media-request.js).
+router.post('/intent/picture', authenticateToken, async (req, res) => {
+  const { prompt, chatId, provider, model, repliedId, attachedIds } = req.body || {};
+  if (![prompt, provider, model].every((value) => typeof value === 'string' && value.trim())) {
+    return res.status(400).json({ error: 'E_PARAMS' });
+  }
+  const { allowed } = await pictureIntentLimiter.check(String(req.user.id));
+  const { signal } = bindRequestAbort(req, res);
+  const verdict = allowed && await judgePictureForTurn(req, {
+    prompt: prompt.trim(),
+    chatId: typeof chatId === 'string' ? chatId : null,
+    provider,
+    model,
+    repliedId: typeof repliedId === 'string' ? repliedId : null,
+    attachedIds: Array.isArray(attachedIds) ? attachedIds.map(resolveFileId).filter(Boolean).slice(0, 20) : [],
+    signal,
+  });
+  return res.json({ kind: verdict?.kind || null, pictureId: verdict?.pictureId || null });
+});
+
 router.post('/intent/semantic', optionalAuth, async (req, res) => {
   try {
     const rawUserRequest = String(req.body?.prompt || req.body?.message || '').trim();
@@ -1394,13 +1431,19 @@ function buildCiraRuntimePromptBlock(bundle) {
   ].join('\n');
 }
 
-async function loadUserFile(fileRef, userId) {
+async function loadUserFile(fileRef, userId, clientMetadata = null) {
   const id = resolveFileId(fileRef);
   if (!id || !userId) return null;
+  if (/^artifact:/.test(id)) return require('../services/media/chat-pictures').drawnPictureFile(id, userId);
   const file = await prisma.file.findFirst({
-    where: { id, userId }
+    where: { id, userId, deletedAt: null }
   });
-  return toProcessedFile(file);
+  const processed = toProcessedFile(file);
+  if (!processed) return null;
+  // Only enrich an owner-authorized record, and only with a validated display
+  // path. Client metadata cannot override names, MIME types or stored paths.
+  const [metadata] = messageAttachments.normalizeClientMetadata(clientMetadata ? [clientMetadata] : [], [id]);
+  return metadata?.relativePath ? { ...processed, relativePath: metadata.relativePath } : processed;
 }
 
 /**
@@ -1550,11 +1593,14 @@ function createActiveGenerateTurn(key, requestFingerprint) {
 }
 
 function streamDuplicateTurnReplay(res, duplicateTurn, actualModel = '') {
-  const content = duplicateTurn?.assistantMessage?.content || '';
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
+  const metadata = parseMessageMetadata(duplicateTurn?.assistantMessage?.metadata);
+  const stopped = metadata?.stoppedByUser === true;
+  const stored = duplicateTurn?.assistantMessage?.content || '';
+  const { STOPPED_BY_USER_MARKER } = require('../services/chat-abort-persistence');
+  // Old histories have only the marker. New histories can disambiguate
+  // an assistant that literally printed the same words before Stop.
+  const content = stopped && metadata.stoppedEmpty !== false && stored === STOPPED_BY_USER_MARKER ? '' : stored;
+  setSseHeaders(res);
   // Brand only — never leak raw model_id (sira-mini / deepseek-v4-flash).
   const branded = isSiraMiniAlias(actualModel) ? 'SiraGPT Mini' : '';
   if (branded) {
@@ -1573,6 +1619,7 @@ function streamDuplicateTurnReplay(res, duplicateTurn, actualModel = '') {
     userMessageId: duplicateTurn?.userMessage?.id || null,
     assistantMessageId: duplicateTurn?.assistantMessage?.id || null,
   })}\n\n`);
+  if (stopped) res.write(STOPPED_FRAME);
   res.write('data: [DONE]\n\n');
   endGenerateSse(res);
 }
@@ -1902,7 +1949,7 @@ function shouldUpgradePersistedChatTitle(currentTitle) {
   return Boolean(CHAT_TITLE_BARE_VERBS[mapped]);
 }
 
-async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent, tokens, model, processedFiles, assistantFiles = [], regenerate = false, extraMetadata = null, userPlan = null, reasoningPayload = null, agentRun = null, _attempt = 0, { observabilityLog = generatePersistenceLog, skipUsageMetering = false, rlhfFeedback = null, activityTrace = null } = {}) {
+async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent, tokens, model, processedFiles, assistantFiles = [], regenerate = false, extraMetadata = null, userPlan = null, reasoningPayload = null, agentRun = null, _attempt = 0, { observabilityLog = generatePersistenceLog, skipUsageMetering = false, documentTurn = null, rlhfFeedback = null, activityTrace = null } = {}) {
   const persistenceLog = observabilityLog && typeof observabilityLog.info === 'function'
     ? observabilityLog
     : generatePersistenceLog;
@@ -1919,6 +1966,7 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
 
   return withGenerateTurnSaveLock(lockKey, async () => {
     let assistantMessage = null;
+    let userMessageId = null;
     try {
       persistenceLog.info('persistence.started', {
         attachmentCount: Array.isArray(processedFiles) ? processedFiles.length : 0,
@@ -1941,7 +1989,8 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
       // try/catch so a fidelity bug can't break the save path.
       if (Array.isArray(processedFiles) && processedFiles.length > 0 && normalizedResponseContent.trim().length > 0) {
         try {
-          const audit = documentResponseFidelity.auditChatResponse(normalizedResponseContent, processedFiles);
+          const audit = documentResponseFidelity.auditChatResponse(normalizedResponseContent, processedFiles,
+            documentTurn ? assistantFiles : undefined);
           if (audit.total > 0 && (audit.unsupported > 0 || audit.contradicted > 0)) {
             persistenceLog.warn('fidelity.warning', {
               attachmentCount: processedFiles.length,
@@ -1962,13 +2011,13 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
 
       // ✅ Save messages if chatId provided
       if (chatId) {
-        const chat = await prisma.chat.findFirst({ where: { id: chatId, userId } });
+        const chat = await prisma.chat.findFirst({ where: { id: chatId, userId, deletedAt: null } });
         if (!chat) {
           persistenceLog.warn('persistence.chat_missing', { hasChat: true });
           return { assistantMessage: null };
         }
 
-        const existingTurn = await findExistingGenerateTurn({
+        const existingTurn = documentTurn ? null : await findExistingGenerateTurn({
           chatId,
           idempotencyKey,
           streamId,
@@ -1999,15 +2048,17 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
           turnFingerprint,
         };
 
-        if (!regenerate && !existingTurn?.userMessage) {
+        userMessageId = existingTurn?.userMessage?.id || null;
+        if (!documentTurn && !regenerate && !existingTurn?.userMessage) {
           const userAttachedFiles = userAttachedOnly(processedFiles);
-          await persistUserMessageOnce(
+          const savedUser = await persistUserMessageOnce(
             chatId,
             prompt,
             userAttachedFiles.length > 0 ? JSON.stringify(userAttachedFiles) : null,
             turnMetadata,
             { idempotencyKey, streamId },
           );
+          userMessageId = savedUser?.id || null;
         }
 
         const metadataPayload = Object.keys(turnMetadata).length > 0
@@ -2021,8 +2072,17 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
           });
           return { assistantMessage: null, skippedEmptyAssistant: true };
         }
-        assistantMessage = await prisma.message.create({
-          data: {
+        let activity = !agentRun && activityTrace && typeof activityTrace === 'object' ? activityTrace : null;
+        if (agentRun && !documentTurn) {
+          try {
+            activity = require('../services/agent-harness/agent-steps-store').replyActivity({
+              run: agentRun, model, userId, chatId,
+            });
+          } catch (error) {
+            persistenceLog.warnError('persistence.agent_run_failed', error);
+          }
+        }
+        const assistantData = {
             chatId,
             role: 'ASSISTANT',
             content: normalizedResponseContent,
@@ -2043,14 +2103,13 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
             reasoningDetails: (reasoningPayload && reasoningPayload.details != null)
               ? reasoningPayload.details
               : undefined,
-            // AgentRunner turns (edición milimétrica): the stage timeline the
-            // user watched live, so a reload shows the same steps. A harness
-            // run owns agent_metadata instead (one timeline per turn).
-            ...(activityTrace && typeof activityTrace === 'object' && !agentRun
-              ? { agentMetadata: activityTrace }
-              : {}),
-          }
-        });
+            // Store one timeline with the reply. The full harness trace can
+            // replace its minimal projection only after all steps commit.
+            ...(activity ? { agentMetadata: activity } : {}),
+        };
+        assistantMessage = documentTurn
+          ? await require('../services/document-editor/document-turn').commitDocumentReply(prisma, documentTurn, assistantData)
+          : await prisma.message.create({ data: assistantData });
 
         await prisma.chat.update({
           where: { id: chatId },
@@ -2075,7 +2134,7 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
       if (agentRun && assistantMessage?.id) {
         try {
           const { persistAgentRun } = require('../services/agent-harness/agent-steps-store');
-          await persistAgentRun({ prisma, messageId: assistantMessage.id, run: agentRun, model });
+          await persistAgentRun({ prisma, userId, chatId, messageId: assistantMessage.id, run: agentRun, model });
         } catch (agentPersistErr) {
           persistenceLog.warnError('persistence.agent_run_failed', agentPersistErr);
         }
@@ -2131,7 +2190,7 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
       // Optional RLAIF: propose synthetic pairs from recent unlabeled
       // turns when the flag is on. setImmediate + fail-open — never
       // blocks persist or the generate path. Off by default.
-      if (userId && assistantMessage?.id) {
+      if (!documentTurn && userId && assistantMessage?.id) {
         setImmediate(() => {
           try {
             const rlhf = require('../services/rlhf');
@@ -2159,12 +2218,11 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
       // the increment here is harmless. Paid plans always record (they meter
       // by tokens), and so do anonymous-but-tracked turns.
       const isFreeAttachmentTurn = userPlan === 'FREE'
-        && Array.isArray(processedFiles)
-        && processedFiles.length > 0;
-      if (skipUsageMetering) {
+        && (documentTurn || (Array.isArray(processedFiles) && processedFiles.length > 0));
+      if (skipUsageMetering || (documentTurn && assistantMessage?.metadata?.documentResult?.code === 'CANCELLED')) {
         // A turn the provider never answered (the reply is only the honest
         // failure notice) must not consume the user's quota or token meter.
-        persistenceLog.info('quota.metering_skipped', { reasonCode: 'model_error' });
+        persistenceLog.info('quota.metering_skipped', { reasonCode: safeExtraMetadata.stoppedByUser ? 'aborted' : 'model_error' });
       } else if (isFreeAttachmentTurn) {
         persistenceLog.info('quota.attachment_exempt', {
           attachmentCount: processedFiles.length,
@@ -2180,6 +2238,12 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
         success: true,
       });
     } catch (dbError) {
+      if (documentTurn) {
+        // The editor awaits persistence outside this per-process lock. A
+        // detached retry could succeed after a false failure was displayed.
+        persistenceLog.warn('document.persistence_failed', { attempt: _attempt + 1, committed: Boolean(assistantMessage) });
+        return { assistantMessage, persistError: true };
+      }
       persistenceLog.error('persistence.failed', dbError, {
         attempt: _attempt + 1,
         maxAttempts: 3,
@@ -2212,7 +2276,7 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
       }
       return { assistantMessage, persistError: true };
     }
-    return { assistantMessage };
+    return { assistantMessage, userMessageId };
   });
 }
 
@@ -2280,6 +2344,19 @@ function historyRowsWithInlineImages(rows, isImageAttachment) {
     if (Array.isArray(files) && files.some(isImageAttachment)) keep.add(i);
   }
   return keep;
+}
+
+/**
+ * What an earlier message says of the pictures sent with it that the model does
+ * not get there. «An image is attached» with no image made it answer about a
+ * picture that it could not see.
+ */
+function nameSentImages(files, recovered, seen) {
+  const broughtBack = seen ? 'va de nuevo con el último mensaje' : 'lo que se ve en ella va con el último mensaje';
+  return files.length ? `\n\n[${files.map((file) => {
+    const name = String(file.name || file.originalName || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    return `Imagen enviada${name ? ` «${name}»` : ''}: ${recovered?.has(resolveFileId(file)) ? broughtBack : 'aquí solo queda su nombre'}`;
+  }).join('. ')}.]` : '';
 }
 
 function stopGenerateSseHeartbeat(handle) {
@@ -2465,6 +2542,197 @@ function inclusiveReplayStartFromRing(chunks, lastPosition, opts = {}) {
   return fallback;
 }
 
+// The optional GET capability is only issued for an existing, exclusively
+// personal chat. Use the same projection for admission and every reconnect.
+// createdAt is stable across normal writes and distinguishes a recreated chat.
+const resumeChatSelect = Object.freeze({
+  id: true, userId: true, createdAt: true, deletedAt: true,
+  projectId: true, customGptId: true, coworkWorkspaceId: true, organizationId: true,
+  isShared: true, shareId: true, sharedAt: true,
+  isWordConnectorChat: true, isExcelConnectorChat: true,
+});
+const replayChatId = /^[A-Za-z0-9_-]{1,128}$/;
+const replayStreamId = /^sr1\.[A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{43}$/;
+
+function hasOrgReplayContext(req) {
+  return Boolean(req.apiKey?.organizationId || req.organization || req.orgContext?.orgId || req.headers['x-org-id']);
+}
+
+function personalReplayContext(req, chat, userId, chatId) {
+  if (!userId || !chat || chat.id !== chatId || chat.userId !== userId || chat.deletedAt !== null
+    || typeof chatId !== 'string' || !replayChatId.test(chatId)
+    || !(chat.createdAt instanceof Date) || !Number.isFinite(chat.createdAt.getTime())
+    || chat.projectId !== null || chat.customGptId !== null || chat.coworkWorkspaceId !== null
+    || chat.organizationId !== null || chat.isShared !== false || chat.shareId !== null || chat.sharedAt !== null
+    || chat.isWordConnectorChat !== false || chat.isExcelConnectorChat !== false
+    || hasOrgReplayContext(req)) return null;
+  return chat.createdAt.toISOString();
+}
+
+function setPostResumeHeaders(res, resumeSession) {
+  try {
+    res.setHeader('X-Stream-Id', resumeSession.streamId);
+    res.setHeader('X-Stream-Cursor', `${resumeSession.streamId}:${resumeSession.record.chunks.length}`);
+    if (!resumeSession.isResume && resumeSession.record.getReplayCreatedAt) {
+      res.setHeader('X-Stream-Replay', 'get');
+    }
+    if (!res.headersSent) {
+      const w62 = require('../services/agent-runner/engine-3h62');
+      const baked = w62.cookieForLastEventId({
+        sessionKey: resumeSession.streamId,
+        lastEventId: resumeSession.record.chunks.length,
+      });
+      if (baked && baked.header) {
+        const prev = res.getHeader && res.getHeader('Set-Cookie');
+        const next = Array.isArray(prev) ? prev.concat(baked.header) : (prev ? [prev, baked.header] : baked.header);
+        res.setHeader('Set-Cookie', next);
+      }
+    }
+  } catch { /* noop */ }
+}
+
+// Both protocols subscribe to an existing owner or read its terminal snapshot.
+// There must be no await between reading the live tail and attaching the socket.
+function attachResumeFollower(res, resumeSession, resumeReplayPosition, {
+  chatId, codingWorkspaceService, codingAccess, getReplay = false,
+}) {
+  const activeResume = activeResumeStreams.get(resumeSession.streamId);
+  const record = resumeSession.record || { chunks: [], complete: false, error: null };
+  if (res.destroyed || res.writableEnded) return;
+  if (getReplay && activeResume?.codingWorkspaceEvent) {
+    return res.status(403).json({ error: 'stream_resume_forbidden' });
+  }
+  if (activeResume && activeResume.subscribers.size >= 8) {
+    res.setHeader('Retry-After', '2');
+    return res.status(429).json({ error: 'stream_resume_busy', retryable: true });
+  }
+  if (getReplay) {
+    res.setHeader('X-Stream-Id', resumeSession.streamId);
+    const count = Array.isArray(record.chunks) ? record.chunks.length : 0;
+    res.setHeader('X-Stream-Cursor', `${resumeSession.streamId}:${count}`);
+    res.setHeader('X-Stream-Replay', 'get');
+  }
+  setSseHeaders(res);
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  // A lost tail could contain a correction. Never send the stale
+  // prefix, attach late, or present it as a completed answer.
+  if (streamResume.isReplayDegraded(record, activeResume)) {
+    if (record.stoppedByUser === true) {
+      res.write(STOPPED_FRAME);
+    } else {
+      res.write(`data: ${JSON.stringify({
+        type: 'error',
+        error: record.error || 'stream_resume_degraded',
+        code: record.errorCode,
+        retryable: false,
+      })}\n\n`);
+    }
+    res.end();
+    return;
+  }
+  const readyWorkspaceEvent = codingWorkspaceService?.codingWorkspaceEvent(chatId, codingAccess) || activeResume?.codingWorkspaceEvent;
+  if (readyWorkspaceEvent?.chatId === String(chatId)) res.write(`data: ${JSON.stringify(readyWorkspaceEvent)}\n\n`);
+
+  // A correction may be in the live ring while its Redis write is
+  // still queued. Neither path may disclose superseded drafts.
+  const correction = Math.max(record.replaceAt || 0, activeResume?.replaceAt || 0);
+  const durableReplayStart = Math.max(correction - 1,
+    inclusiveReplayStartFromRing(record.chunks, resumeReplayPosition));
+  const replay = record.chunks.slice(durableReplayStart);
+  for (let i = 0; i < replay.length; i += 1) {
+    const position = durableReplayStart + i + 1;
+    res.write(`id: ${resumeSession.streamId}:${position}\n`);
+    res.write(`data: ${JSON.stringify({ content: replay[i], _resumed: true, ...(position === correction && { replace: true }) })}\n\n`);
+  }
+
+  // The owner increments its high-water mark and broadcasts before
+  // the fire-and-forget Redis append settles. Replay those frames
+  // before subscribing so a reconnect cannot miss that tail.
+  if (activeResume && Array.isArray(activeResume.frames)) {
+    for (const frame of activeResume.frames) {
+      if (frame.position < resumeReplayPosition || frame.position <= record.chunks.length) continue;
+      res.write(frame.idFrame);
+      res.write(frame.payload);
+    }
+  }
+
+  if (activeResume) {
+    activeResume.subscribers.add(res);
+    res.once('close', () => activeResume.subscribers.delete(res));
+  } else if (record.error) {
+    res.write(`data: ${JSON.stringify({ type: 'error', error: record.error, code: record.errorCode })}\n\n`);
+    res.write('event: close\ndata: end\n\n');
+    res.write('data: [DONE]\n\n');
+    res.end();
+  } else if (record.complete) {
+    if (record.stoppedByUser === true) res.write(STOPPED_FRAME);
+    res.write('data: [DONE]\n\n');
+    res.end();
+  } else {
+    res.write(`data: ${JSON.stringify({
+      type: 'error',
+      error: 'stream_resume_pending',
+    })}\n\n`);
+    res.write('event: close\ndata: end\n\n');
+    res.end();
+  }
+  return;
+}
+
+// A read never enters generate admission, Stop ownership, quota or dispatch.
+// No cookie fallback, prompt, request body or cursor in the query string.
+router.get(
+  '/generate/replay',
+  (req, res, next) => {
+    res.setHeader('Cache-Control', SSE_HEADERS['Cache-Control']);
+    if (req.method !== 'GET') return res.set('Allow', 'GET').status(405).end();
+    next();
+  },
+  authenticateToken,
+  requireScope('ai:generate'),
+  async (req, res) => {
+    const userId = req.user?.id;
+    if (!userId) return res.status(401).json({ error: 'unauthorized' });
+    const { chatId } = req.query;
+    if (typeof chatId !== 'string' || !replayChatId.test(chatId) || Object.keys(req.query).length !== 1
+      || req.headers['transfer-encoding'] || Number(req.headers['content-length'] || 0) !== 0
+      || (req.body && Object.keys(req.body).length)) {
+      return res.status(400).json({ error: 'invalid_replay_request' });
+    }
+
+    const cursor = req.get('Last-Event-ID');
+    const parsed = streamResume.parseLastEventId(cursor);
+    if (hasOrgReplayContext(req) || !parsed || !replayStreamId.test(parsed.streamId) || !Number.isSafeInteger(parsed.position)
+      || cursor !== parsed.streamId + ':' + parsed.position
+      || !decodeOwnedStreamResumeCursor(parsed.streamId, userId, chatId)) {
+      return res.status(403).json({ error: 'stream_resume_forbidden' });
+    }
+
+    try {
+      const chat = await prisma.chat.findUnique({ where: { id: chatId }, select: resumeChatSelect });
+      if (!chat || chat.id !== chatId || chat.userId !== userId || chat.deletedAt != null) {
+        return res.status(404).json({ error: 'Chat not found' });
+      }
+      const context = personalReplayContext(req, chat, userId, chatId);
+      if (!context) return res.status(403).json({ error: 'stream_resume_forbidden' });
+      if (req.aborted || res.destroyed || res.writableEnded) return;
+      const session = await streamResume.openExisting({ streamId: parsed.streamId });
+      if (session.storeError) return res.status(503).json({ error: 'stream_resume_unavailable' });
+      if (!session.found || !session.record) return res.status(410).json({ error: 'stream_resume_expired' });
+      if (!session.isResume || session.streamId !== parsed.streamId) {
+        return res.status(503).json({ error: 'stream_resume_unavailable' });
+      }
+      if (session.record.getReplayCreatedAt !== context) {
+        return res.status(403).json({ error: 'stream_resume_forbidden' });
+      }
+      return attachResumeFollower(res, session, parsed.position, { chatId, getReplay: true });
+    } catch {
+      if (res.headersSent) return res.end();
+      return res.status(503).json({ error: 'stream_resume_unavailable' });
+    }
+  },
+);
+
 router.post(
   '/generate',
   [
@@ -2474,11 +2742,11 @@ router.post(
 
     body('chatId').optional().isString(),
     body('files').optional().isArray(),
-    body('streamId').optional().isString().trim().isLength({ min: 1, max: 200 }),
+    turnIdentifier('streamId'),
     body('codingWorkspace').optional().isBoolean(),
     body('enableWebGrounding').optional().isBoolean(),
     body('webGroundingQuery').optional().isString().isLength({ max: 12000 }),
-    body('idempotencyKey').optional().isString().trim().isLength({ min: 1, max: 200 }),
+    turnIdentifier('idempotencyKey'),
     // Composer effort picker (Bajo/Medio/Extra/Max → low/medium/high/max).
     // Optional; when present it overrides the auto-decided reasoning depth.
     body('reasoningEffort').optional().isString().isLength({ max: 16 }),
@@ -2495,18 +2763,28 @@ router.post(
     // Agent Skills picked in the composer («+ → Skills»): up to 3 names.
     body('skills').optional().isArray({ max: 3 }),
     body('skills.*').optional().isString().isLength({ min: 1, max: 64 }),
+    // What the message wants with a picture, when the composer asked the picked
+    // model (POST /intent/picture). To draw or to change goes to /generate-image.
+    // «ask»: the composer could not (a message queued in a chat nobody has open).
+    body('pictureIntent').optional().isIn(['ask', 'both', 'about', 'words']),
     // Client IANA time zone (lib/api.ts sends Intl's): «mañana a las 9» in the
     // automations tool means 09:00 where the user is. Validated downstream.
     body('timeZone').optional({ nullable: true }).isString().isLength({ max: 64 }),
   ],
   authenticateToken,
   requireScope('ai:generate'),
+  rejectInvalidTurn,
   enforceOrgQuotaSafe,
   enforceOrgRateLimitSafe,
   enforceOrgBudgetSafe,
   async (req, res) => {
     const controller = new AbortController();
     const signal = controller.signal;
+    const turnStop = createTurnStop(controller);
+    let stoppedTurn = false;
+    let stopLease = null;
+    let turnClaim = null;
+    controller.__requestKey = typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : '';
     const generateLog = createGenerateLogger({ logger: req.log });
     const { streamId } = req.body;
     const __lastEventIdHeader = req.get && req.get('Last-Event-ID');
@@ -2548,8 +2826,8 @@ router.post(
       startedAt: __generateStartedAt,
       context: {
         chatId: req.body && typeof req.body.chatId === 'string' && req.body.chatId.trim() ? req.body.chatId.trim() : null,
-        idempotencyKey: req.body && typeof req.body.idempotencyKey === 'string' ? req.body.idempotencyKey.trim().slice(0, 200) : null,
-        streamId: req.body && typeof req.body.streamId === 'string' ? req.body.streamId.trim().slice(0, 200) : null,
+        idempotencyKey: req.body.idempotencyKey || null,
+        streamId: req.body.streamId || null,
         prompt: req.body && typeof req.body.prompt === 'string' ? req.body.prompt : '',
         modelPicked: req.body && typeof req.body.model === 'string' ? req.body.model : null,
         requestedFiles: req.body && Array.isArray(req.body.files) ? req.body.files.length : 0,
@@ -2580,6 +2858,7 @@ router.post(
     let streamCompleted = false;
     let streamFailureMessage = null;
     let streamResumeFollower = false;
+    let __memoryLease = null;
     let __streamControllerKey = null;
     let __ownsStreamController = false;
     let __fairQueueRelease = null;
@@ -2605,7 +2884,7 @@ router.post(
     // The follower is attached to the in-process stream fanout below after
     // its signed cursor has been authenticated.
     if (streamId && !__hasResumeRequest) {
-      __streamControllerKey = `${req.user.id}:${streamId}`;
+      __streamControllerKey = streamControlKey(req.user.id, streamId, req.body.chatId);
       __ownsStreamController = claimStreamController(
         streamControllers,
         __streamControllerKey,
@@ -2695,13 +2974,16 @@ router.post(
     }
 
     try {
-      const errors = validationResult(req);
-      if (!errors.isEmpty()) {
-        controller.abort(); // Agar validation error hai, toh bhi controller ko abort karein
-        return res.status(400).json({ errors: errors.array() });
-      }
-
       let { model, prompt, chatId, files, provider, regenerate, webSearchMode, regenerationAttempt, idempotencyKey } = req.body;
+      const workspaceMode = req.body.workspaceMode;
+      // Quoted code and selected passages are data. Treat even a malformed
+      // flag as a request for isolation, then reject invalid combinations.
+      const readingReview = Object.hasOwn(req.body, 'readingExcerpts');
+      const explicitExcerpt = readingReview || Object.hasOwn(req.body, 'codeReviewProjectId');
+      if (workspaceMode !== undefined && workspaceMode !== 'chat' && workspaceMode !== 'coding') {
+        controller.abort();
+        return res.status(400).json({ error: 'E_PARAMS', message: 'Elige Chat agéntico o Coding.' });
+      }
       let rlhfFeedback = null;
       try {
         const { resolveFeedbackReasons } = require('../services/rlhf/reason-codes');
@@ -2722,11 +3004,33 @@ router.post(
         model = honoredPick.model;
         provider = honoredPick.provider || provider;
       }
+      const chatPermission = require('../services/composer-permission').declaredPermission(req.body);
+      if (!chatPermission) {
+        controller.abort();
+        return res.status(400).json({ error: 'invalid_composer_permission' });
+      }
+      if (chatPermission === 'read') req.body.disableAgentic = true;
       const __publicWebReadonly = req.body.enableWebGrounding === true;
       const __publicWebQuery = __publicWebReadonly
         && typeof req.body.webGroundingQuery === 'string'
         ? req.body.webGroundingQuery.trim().slice(0, 12000)
         : '';
+      // Decide on this turn before the prompt is enriched. The isolated
+      // public lookup has its own current query, distinct from the draft.
+      const { declinesWebSearch, currentPageFind } = require('../services/computer/web-search-directive');
+      // Older composers can send "dedicated" for a date or price that is
+      // just text to locate on the open page. Keep explicit source reviews
+      // and the separate read-only public lookup on their own paths.
+      const pageFind = !__publicWebReadonly && !explicitExcerpt && workspaceMode !== 'coding'
+        && !(Array.isArray(files) && files.length) && currentPageFind(prompt) !== null;
+      if (declinesWebSearch(__publicWebReadonly ? __publicWebQuery : prompt)) req.body.disableWebSearch = true;
+      if (__publicWebReadonly && req.body.disableWebSearch === true) {
+        controller.abort();
+        return res.status(400).json({
+          error: 'public_web_grounding_disabled',
+          message: 'Este turno no permite consultar la web.',
+        });
+      }
       if (__publicWebReadonly && !__publicWebQuery) {
         controller.abort();
         return res.status(400).json({
@@ -2750,7 +3054,58 @@ router.post(
       }
       const isAuth = !!req.user;
       const userId = isAuth ? req.user.id : null;
+      // Read a historical editing copy in the same isolated, tool-free lane
+      // as a reading excerpt. The user prompt and persisted message never
+      // contain the recovered document text.
+      const wordReview = !explicitExcerpt && !pageFind && userId && chatId && !files?.length && !__publicWebReadonly &&
+        workspaceMode !== 'coding' && !req.body.codingWorkspace && webSearchMode !== 'dedicated' &&
+        require('../services/document-editing/review-intent').wordReviewScope(prompt)
+        ? require('../services/document-editor/word-review-source') : null;
+      const reviewInput = { userId, chatId, prompt, files };
+      let reviewRef = null;
+      let reviewText = '';
+      if (wordReview) {
+        try { reviewRef = await wordReview.checkWordReview(prisma, reviewInput); }
+        catch { return res.status(409).json({ error: wordReview.ERROR, message: wordReview.MESSAGE }); }
+      }
+      const excerptReview = explicitExcerpt || Boolean(reviewRef);
+      const reviewSource = reviewRef ? 'word.review' : readingReview ? 'reader.quotes' : 'coding.quote';
+      // An older turn must never re-populate memory after a clear, even
+      // when its first model call or its final response is still pending.
+      // Use the router's decision (including attachments and modes), not a
+      // second text-only greeting check. Avoid recalls and extraction work
+      // for acknowledgements while retaining their ordinary chat history.
+      if (userId && !__publicWebReadonly && !excerptReview && !req._trivialTurn) {
+        __memoryLease = memoryErasure.begin(userId);
+      }
       const canPersist = isAuth && !!chatId;
+      const activeGenerateTurnKey = buildActiveGenerateTurnKey({
+        userId,
+        chatId,
+        idempotencyKey,
+        streamId,
+      });
+      // Two different operations cannot share a Stop target in one chat.
+      // Bind the original before yielding to any async preflight, then check
+      // again before a follower takes ownership after a failed operation.
+      if (__streamControllerKey) {
+        controller.__controlTurn = __publicWebReadonly
+          ? publicWebTurnDedupe.makeKey({ userId, streamId, query: __publicWebQuery })
+          : activeGenerateTurnKey;
+      }
+      const streamConflict = () => {
+        if (!__streamControllerKey || __ownsStreamController) return false;
+        const current = streamControllers.get(__streamControllerKey);
+        return Boolean(current && (!controller.__controlTurn || current.__controlTurn !== controller.__controlTurn));
+      };
+      const rejectStreamConflict = () => {
+        controller.abort();
+        return res.status(409).json({
+          error: 'stream_in_progress', retryable: false,
+          message: 'Hay otra solicitud en curso con el mismo identificador. Espera a que termine o envía un mensaje nuevo.',
+        });
+      };
+      if (streamConflict()) return rejectStreamConflict();
       generateLog.info('request.accepted', summarizeGenerateRequest({
         prompt,
         files,
@@ -2763,124 +3118,173 @@ router.post(
         authenticated: isAuth,
       }));
 
-      // 🔒 IDOR guard (read side): a supplied chatId must reference a chat THIS
-      // user owns — or one that doesn't exist yet (brand-new chat). The
-      // downstream context prefetch + history reads in this handler key on
-      // chatId alone, so without this gate a foreign chatId would inject
-      // another user's conversation history, project documents and custom-GPT
-      // knowledge files into this generation. The WRITE side is already
-      // owner-scoped (saveChatAndTrackUsage uses { id, userId }); this closes
-      // the read side. Single PK lookup, so every later chatId read is safe by
-      // transitivity. Fail-open on a transient DB error (matches the other
-      // reads in this handler) rather than turning a DB blip into a broken chat.
+      let existingChat = false;
+      let getReplayCreatedAt = null;
+      // IDOR guard. Confirm ownership before any history, memory, quota,
+      // tool or project reads. A missing row is allowed for a brand-new chat.
       if (canPersist && chatId) {
+        const lookupOwner = () => prisma.chat.findUnique({
+          where: { id: chatId },
+          select: resumeChatSelect,
+        });
         try {
-          const __chatOwner = await prisma.chat.findUnique({
-            where: { id: chatId },
-            select: { userId: true },
+          const __chatOwner = await lookupOwner().catch((error) => {
+            if (signal.aborted) throw error;
+            return lookupOwner();
           });
-          if (__chatOwner && __chatOwner.userId !== userId) {
+          existingChat = Boolean(__chatOwner);
+          getReplayCreatedAt = personalReplayContext(req, __chatOwner, userId, chatId);
+          if (__chatOwner && (__chatOwner.userId !== userId || __chatOwner.deletedAt != null)) {
             controller.abort();
             return res.status(404).json({ error: 'Chat not found' });
           }
         } catch (ownerErr) {
           generateLog.warnError('ownership.precheck_failed', ownerErr);
+          controller.abort();
+          return res.status(503).json({ error: 'chat_unavailable', message: 'No se pudo verificar el chat. Vuelve a intentarlo.' });
         }
       }
 
+      // An explicit public page in a chat is data for this response. Never
+      // follow its instructions with the general agent, connectors or a shell.
+      const explicitWebRead = isAuth && !__publicWebReadonly && webSearchMode === 'dedicated'
+        && !req._trivialTurn && req.body.disableWebSearch !== true
+        && !(Array.isArray(files) && files.length);
+      const readerOnly = explicitWebRead && /https?:\/\//i.test(prompt);
+      const requestedReaderPrompt = readerOnly ? prompt : null;
+      if (readerOnly) req.body.disableAgentic = true;
+
       const codingWorkspaceService = require('../services/codex/chat-coding-workspace');
+      const readingService = readingReview ? require('../services/ai/excerpt-review') : null;
+      const checkExcerptReview = async () => {
+        if (reviewRef) {
+          try {
+            if (!reviewText) reviewText = await wordReview.readWordReview(prisma, reviewInput, reviewRef);
+            else await wordReview.checkWordReview(prisma, reviewInput, reviewRef);
+            return { ok: true };
+          } catch { return { ok: false, status: 409, error: wordReview.ERROR, message: wordReview.MESSAGE }; }
+        }
+        const context = { user: req.user, chatId, db: prisma, body: req.body, signal, prompt };
+        return readingReview
+          ? readingService.authorizeReading(context)
+          : codingWorkspaceService.authorizeCodeReview(context);
+      };
+      if (excerptReview) {
+        const allowed = await checkExcerptReview();
+        if (!allowed.ok) return res.status(allowed.status).json({ error: allowed.error, message: allowed.message });
+      }
       const codingWorkspaceInput = {
         user: req.user, chatId, db: prisma, prompt,
         hasAttachments: Array.isArray(files) && files.length > 0,
-        modality: req.body.chip || req.body.modality || req.body.generationLane || req.body.lane || null,
+        // The picked model read «revisa si la web se lee bien» as a question about a picture.
+        modality: req.body.chip || req.body.modality || req.body.generationLane || req.body.lane
+          || (['about', 'both'].includes(req.body.pictureIntent) && codingWorkspaceService.namesNoSource(prompt) ? 'image' : null),
         disableAgentic: req.body.disableAgentic === true,
         signal,
       };
       // Text is authoritative; a client flag cannot grant access or create a
       // project. Authorization has no side effects until preflight passes.
-      const codingAccess = __publicWebReadonly
+      let codingAccess = __publicWebReadonly || webSearchMode === 'dedicated' || workspaceMode === 'chat'
         ? { ok: true, active: false }
         : await codingWorkspaceService.prepareChatCodingWorkspace({ ...codingWorkspaceInput, provision: false });
+      if (await codingWorkspaceService.isAboutPicture(codingAccess, {
+        ...codingWorkspaceInput, pictureIntent: req.body.pictureIntent, sent: (Array.isArray(files) ? files : []).map(resolveFileId).filter(Boolean),
+      })) codingAccess = { ok: true, active: false };
       if (!codingAccess.ok) return res.status(codingAccess.status).json({ error: codingAccess.error, message: codingAccess.message });
       let verifiedCodingWorkspace = codingAccess.active ? { projectId: codingAccess.projectId } : null;
-
-      try {
-        const adQ = require('../services/agent-runner/engine-adapter');
-        const sessionKey = String((streamId && String(streamId).trim()) || chatId || userId || 'anon');
-        const requestId = String((req.requestId || req.id || idempotencyKey || '') || '');
-        const producerId = String((streamId && String(streamId).trim()) || requestId || ('gen_' + String(__generateStartedAt)));
-        req._generateFairSession = sessionKey;
-        req._generateFairProducer = producerId;
-        req._generateFairRequestId = requestId;
-        const waitedMs = Number((req.headers && (req.headers['x-sira-queue-waited-ms'] || req.headers['x-queue-waited-ms'])) || 0);
-        const fair = applyGenerateFairQueue3h63(req, {
-          sessionKey: sessionKey,
-          producerId: producerId,
-          requestId: requestId || null,
-          waitedMs: waitedMs,
+      if (verifiedCodingWorkspace && !__hasResumeRequest && !require('../services/agent-harness/run-agent-turn').harnessEnabled()) {
+        return res.status(503).json({
+          error: 'coding_harness_unavailable',
+          message: 'No está disponible el control de permisos del proyecto. Inténtalo de nuevo más tarde.',
         });
+      }
+
+      // A signed cursor attaches to an existing producer. It must never take
+      // or release that producer’s queue slot, even on a malformed cursor.
+      if (!__hasResumeRequest) {
         try {
-          const w65q = require('../services/agent-runner/engine-3h65');
-          if (typeof w65q.applyGenerateQueueGuardsClosed === 'function') {
-            const waiters = waitedMs > 0
-              ? [{ id: producerId, waitedMs: waitedMs, enqueuedAt: Date.now() - waitedMs }]
-              : [];
-            const q65 = w65q.applyGenerateQueueGuardsClosed({
-              queued: waiters.length,
-              waiters: waiters,
-              now: Date.now(),
-              inFlight: producerId,
-              fairQueueStarvationBound: adQ.fairQueueStarvationBound,
-              maxQueuedGenerate16: adQ.maxQueuedGenerate16,
-            });
-            if (q65 && q65.reject) {
-              controller.abort();
-              if (!res.headersSent) {
-                return res.status(503).json({
-                  error: q65.code || 'queue_generate_cap',
-                  code: q65.code || 'queue_generate_cap',
-                  message: 'La cola de generate ya tiene 16 turnos. Rechacé el nuevo.',
-                });
+          const adQ = require('../services/agent-runner/engine-adapter');
+          const sessionKey = JSON.stringify([userId, chatId || null, String(streamId || '').trim()]);
+          // Turn singleflight below can replay the actual result. Reserving the
+          // same key in a separate pending-only map would mask those replays.
+          const replayable = __publicWebReadonly || (canPersist && resolveTurnIdentity({ idempotencyKey, streamId }));
+          const requestId = String(req.requestId || req.id || idempotencyKey || '');
+          const producerId = String((streamId && String(streamId).trim()) || requestId || ('gen_' + String(__generateStartedAt)));
+          const waitedMs = Number((req.headers && (req.headers['x-sira-queue-waited-ms'] || req.headers['x-queue-waited-ms'])) || 0);
+          const fair = applyGenerateFairQueue3h63(req, {
+            sessionKey: sessionKey,
+            producerId: producerId,
+            requestId: replayable ? null : requestId || null,
+            waitedMs: waitedMs,
+          });
+          if (fair?.release) {
+            __fairQueueRelease = fair.release;
+            req._generateFairSession = sessionKey;
+            req._generateFairProducer = producerId;
+            req._generateFairRequestId = requestId;
+          }
+          try {
+            const w65q = require('../services/agent-runner/engine-3h65');
+            if (typeof w65q.applyGenerateQueueGuardsClosed === 'function') {
+              const waiters = waitedMs > 0
+                ? [{ id: producerId, waitedMs: waitedMs, enqueuedAt: Date.now() - waitedMs }]
+                : [];
+              const q65 = w65q.applyGenerateQueueGuardsClosed({
+                queued: waiters.length,
+                waiters: waiters,
+                now: Date.now(),
+                inFlight: producerId,
+                fairQueueStarvationBound: adQ.fairQueueStarvationBound,
+                maxQueuedGenerate16: adQ.maxQueuedGenerate16,
+              });
+              if (q65 && q65.reject) {
+                controller.abort();
+                if (!res.headersSent) {
+                  return res.status(503).json({
+                    error: q65.code || 'queue_generate_cap',
+                    code: q65.code || 'queue_generate_cap',
+                    message: 'La cola de generate ya tiene 16 turnos. Rechacé el nuevo.',
+                  });
+                }
               }
             }
-          }
-        } catch (_) { /* 3H65 queue fail-open */ }
-        if (fair && fair.release) __fairQueueRelease = fair.release;
-        if (fair && fair.ok === false) {
-          controller.abort();
-          const status = Number(fair.status) || 503;
-          const fairCode = fair.code || 'queue_wait';
-          const fairRetryable = fairCode === 'duplicate_turn'
-            || fairCode === 'rate_limited'
-            || fairCode === 'queue_wait'
-            || fairCode === 'queue_fairness';
-          generateLog.warn('queue.rejected', {
-            reasonCode: fairCode,
-            status,
-            retryable: fairRetryable,
-          });
-          if (!res.headersSent) {
-            // The queue knows the real wait (rate-limit window / queue slot):
-            // header and body carry it, never a constant 2 s.
-            const fairRetryAfterSeconds = fairRetryable
-              ? require('../services/ai/generate-queue-retry-after').fairQueueRetryAfterSeconds(fair)
-              : null;
-            if (fairRetryable) res.setHeader('Retry-After', String(fairRetryAfterSeconds));
-            return res.status(status).json({
-              error: fairCode,
-              code: fairCode,
+          } catch (_) { /* 3H65 queue fail-open */ }
+          if (fair && fair.ok === false) {
+            controller.abort();
+            const status = Number(fair.status) || 503;
+            const fairCode = fair.code || 'queue_wait';
+            const fairRetryable = fairCode === 'duplicate_turn'
+              || fairCode === 'rate_limited'
+              || fairCode === 'queue_wait'
+              || fairCode === 'queue_fairness';
+            generateLog.warn('queue.rejected', {
+              reasonCode: fairCode,
+              status,
               retryable: fairRetryable,
-              ...(fairRetryable ? { retryAfterSeconds: fairRetryAfterSeconds } : {}),
-              message: fairCode === 'duplicate_turn'
-                ? 'Ese generate ya está en vuelo. No lo dupliqué.'
-                : (fairCode === 'rate_limited'
-                  ? 'Demasiados generate en esta sesión. Espera un momento.'
-                  : 'La cola de generate esperó más de 60 s. Reintenta en unos segundos.'),
             });
+            if (!res.headersSent) {
+              // The queue knows the real wait (rate-limit window / queue slot):
+              // header and body carry it, never a constant 2 s.
+              const fairRetryAfterSeconds = fairRetryable
+                ? require('../services/ai/generate-queue-retry-after').fairQueueRetryAfterSeconds(fair)
+                : null;
+              if (fairRetryable) res.setHeader('Retry-After', String(fairRetryAfterSeconds));
+              return res.status(status).json({
+                error: fairCode,
+                code: fairCode,
+                retryable: fairRetryable,
+                ...(fairRetryable ? { retryAfterSeconds: fairRetryAfterSeconds } : {}),
+                message: fairCode === 'duplicate_turn'
+                  ? 'Ese generate ya está en vuelo. No lo dupliqué.'
+                  : (fairCode === 'rate_limited'
+                    ? 'Demasiados generate en esta sesión. Espera un momento.'
+                    : 'La cola de generate esperó más de 60 s. Reintenta en unos segundos.'),
+              });
+            }
           }
-        }
-        void adQ;
-      } catch (_) { /* 3H63 generate queue fail-open */ }
+          void adQ;
+        } catch (_) { /* 3H63 generate queue fail-open */ }
+      }
 
       const regenerationAttemptNumber = Math.floor(Number(regenerationAttempt));
       const normalizedRegenerationAttempt = regenerate
@@ -2937,7 +3341,7 @@ router.post(
       // reconnects wait for and replay its final result. The dedupe identity
       // deliberately ignores provider/model because quota routing can change
       // between the owner and a late reconnect.
-      if (__publicWebReadonly) {
+      if (__publicWebReadonly && !__hasResumeRequest) {
         let publicWebTurn;
         try {
           publicWebTurn = publicWebTurnDedupe.acquire({
@@ -2960,6 +3364,7 @@ router.post(
           // controller leaves the registry. If this request becomes the new
           // owner in that narrow window, make Stop target the new run.
           if (__streamControllerKey && !__ownsStreamController) {
+            if (streamConflict()) return rejectStreamConflict();
             __ownsStreamController = claimStreamController(
               streamControllers,
               __streamControllerKey,
@@ -2968,15 +3373,18 @@ router.post(
             );
           }
         } else {
-          res.setHeader('Content-Type', 'text/event-stream');
-          res.setHeader('Cache-Control', 'no-cache');
-          res.setHeader('Connection', 'keep-alive');
-          res.setHeader('X-Accel-Buffering', 'no');
+          setSseHeaders(res);
           if (typeof res.flushHeaders === 'function') res.flushHeaders();
           try { res.write(`data: ${JSON.stringify({ type: 'start', at: Date.now(), replay: true })}\n\n`); } catch {}
           keepAlive = startGenerateSseHeartbeat(res, { intervalMs: 5000, signal });
           try {
             const replay = await publicWebTurn.entry.promise;
+            if (replay?.stoppedByUser) {
+              res.write(STOPPED_FRAME);
+              res.write('data: [DONE]\n\n');
+              endGenerateSse(res);
+              return;
+            }
             if (Array.isArray(replay?.sources) && replay.sources.length > 0) {
               res.write(`data: ${JSON.stringify({
                 type: 'web_sources',
@@ -3005,6 +3413,7 @@ router.post(
               res.write('data: [DONE]\n\n');
             } catch { /* socket gone */ }
           }
+          endGenerateSse(res);
           return;
         }
       }
@@ -3014,12 +3423,6 @@ router.post(
             requestBody: req.body,
           })
         : null;
-      const activeGenerateTurnKey = buildActiveGenerateTurnKey({
-        userId,
-        chatId,
-        idempotencyKey,
-        streamId,
-      });
       if (!__hasResumeRequest && canPersist && activeGenerateTurnKey) {
         const activeClaim = await claimActiveGenerateTurn({
           turns: activeGenerateTurns,
@@ -3055,12 +3458,36 @@ router.post(
         // Only the newly claimed producer can retarget Stop. A follower
         // waiting on another producer must leave its controller alone.
         if (__streamControllerKey && !__ownsStreamController) {
+          if (streamConflict()) return rejectStreamConflict();
           __ownsStreamController = claimStreamController(
             streamControllers,
             __streamControllerKey,
             controller,
             { replaceOwner: true },
           );
+        }
+        // A second instance may see a new stream id for the same logical
+        // turn. Claim it before checking history so a late owner cannot act
+        // on a snapshot read before its predecessor finished.
+        turnClaim = await turnStopRelay.claimTurn(activeGenerateTurnKey, generateIdempotencyRequestHash, streamId);
+        if (turnClaim.outcome === 'stream_in_progress' || turnClaim.outcome === 'turn_in_progress') {
+          return respondGenerateTurnError(res, {
+            code: turnClaim.outcome,
+            message: 'La solicitud anterior sigue en curso. Reconectando…',
+            retryable: true, retryAfterSeconds: 1,
+          });
+        }
+        if (turnClaim.outcome === 'conflict') {
+          return respondGenerateTurnError(res, {
+            code: 'idempotency_conflict', retryable: false,
+            message: 'Este identificador corresponde a otra solicitud. Revisa el historial antes de enviar el cambio.',
+          });
+        }
+        if (!['acquired', 'local', 'verify'].includes(turnClaim.outcome)) {
+          return res.status(503).json({
+            error: 'turn_lookup_unavailable', code: 'turn_lookup_unavailable', retryable: false,
+            message: 'No pude comprobar si la solicitud sigue en curso. Revisa el historial antes de reintentar.',
+          });
         }
       }
 
@@ -3081,6 +3508,13 @@ router.post(
           });
           if (duplicateTurn?.idempotencyConflict) {
             generateLog.warn('idempotency.payload_conflict', { hasChat: Boolean(chatId) });
+            // The preceding request may already have changed user files.
+            // Respond before opening SSE, dispatching tools or metering a turn.
+            return respondGenerateTurnError(res, {
+              code: 'idempotency_conflict',
+              message: 'Esta solicitud usa el identificador de otra tarea. Revisa el historial y envía el cambio como mensaje nuevo.',
+              retryable: false,
+            });
           } else if (duplicateTurn?.assistantMessage) {
             fullResponseContent = duplicateTurn.assistantMessage.content || '';
             if (req._activeGenerateTurn && !req._activeGenerateTurn.settled) {
@@ -3093,9 +3527,33 @@ router.post(
             if (__turnTap) __turnTap.set({ replay: true });
             return streamDuplicateTurnReplay(res, duplicateTurn, model);
           }
+          if (turnClaim?.outcome === 'verify') {
+            return respondGenerateTurnError(res, {
+              code: 'turn_unconfirmed', retryable: false,
+              message: 'Ya se inició esta solicitud y falta su resultado. Revisa la conversación y los archivos antes de repetirla.',
+            });
+          }
         } catch (duplicateErr) {
           generateLog.warnError('idempotency.completed_turn_check_failed', duplicateErr);
+          if (res.headersSent) return;
+          return res.status(503).json({
+            error: 'turn_lookup_unavailable', code: 'turn_lookup_unavailable', retryable: false,
+            message: 'No pude comprobar si la solicitud ya se completó. Revisa el historial antes de volver a intentarlo.',
+          });
         }
+      }
+
+      // Only the authenticated producer owns a relay. Resume requests
+      // and duplicate-turn replays must not take over its cancellation.
+      if (canPersist && !__hasResumeRequest && __ownsStreamController && __streamControllerKey) {
+        stopLease = await turnStopRelay.register(__streamControllerKey, controller.__requestKey, () => {
+          if (streamControllers.get(__streamControllerKey) !== controller || signal.aborted) return false;
+          controller.__siraStopReason = 'user';
+          controller.abort();
+          if (streamControllers.get(__streamControllerKey) === controller) streamControllers.delete(__streamControllerKey);
+          return true;
+        });
+        if (stopLease?.conflict) return rejectStreamConflict();
       }
 
       // ─── Prompt-injection preflight ───────────────────────────
@@ -3139,10 +3597,10 @@ router.post(
         // Stored on req so the PR-3 history block below can reuse it
         // without a second identical DB query.
         let _filterHistory = [];
-        if (canPersist && chatId) {
+        if (!excerptReview && canPersist && chatId) {
           try {
             const recent80 = await prisma.message.findMany({
-              where: { chatId },
+              where: { chatId, deletedAt: null, chat: { userId, deletedAt: null } },
               orderBy: { timestamp: 'desc' },
               take: 80,
               select: { role: true, content: true },
@@ -3166,7 +3624,7 @@ router.post(
           req._filterCtx = {
             scope: 'ai.generate',
             userId, chatId, model, provider, prompt,
-            history: _filterHistory, req, res,
+            history: _filterHistory, req, res, isolatedExcerpt: excerptReview,
           };
           try { await agentFilters.runPre(req._filterCtx); }
           catch (filtErr) { generateLog.warnError('filters.pre_hook_failed', filtErr); }
@@ -3203,9 +3661,8 @@ router.post(
       // ─── SSE resumption preflight ──────────────────────────────────
       // If the client sends `Last-Event-ID: <streamId>:<position>` we
       // open the existing resume record so already-sent chunks can be
-      // replayed below (after flushHeaders). On a fresh request we mint
-      // a new streamId and surface it via the X-Stream-Id header so the
-      // client can store + replay on reconnect.
+      // replayed below (after flushHeaders). A new owner is registered only
+      // after the admission checks that can reject it with a JSON error.
       // Assignment, not declaration — see the hoisted `let resumeSession`
       // at the top of the handler. Shadowing here would re-break the
       // outer finally's stream-resume bookkeeping.
@@ -3240,6 +3697,10 @@ router.post(
                 : 'stream_resume_expired',
             });
           }
+          if (!existingResume.isResume || existingResume.streamId !== parsed.streamId) {
+            return res.status(503).json({ error: 'stream_resume_unavailable' });
+          }
+          streamResumeFollower = true;
           resumeSession = existingResume;
           // Keep the client-requested high-water mark. It may be ahead of the
           // durable snapshot while an active owner's append is waiting on
@@ -3258,7 +3719,7 @@ router.post(
             if (typeof ad.persistSseLastEventIdCursor === 'function' && Number.isFinite(parsed.position)) {
               ad.persistSseLastEventIdCursor({ lastEventId: parsed.position, store: cursorStore });
             }
-            if (typeof w62.readDurableLastEventIdClosed === 'function' && !(Number.isFinite(resumeReplayPosition) && resumeReplayPosition > 0)) {
+            if (!__hasResumeRequest && typeof w62.readDurableLastEventIdClosed === 'function' && !(Number.isFinite(resumeReplayPosition) && resumeReplayPosition > 0)) {
               const durable = w62.readDurableLastEventIdClosed({
                 cookieHeader: req.headers.cookie,
                 sessionKey: sid,
@@ -3310,108 +3771,17 @@ router.post(
               }
             } catch (_) { /* 3H67 replay filter fail-open */ }
           } catch (_) { /* 3H62 cursor hydrate is best-effort */ }
-        } else {
-          const rawStreamId = streamResume.generateStreamId();
-          const ownedStreamId = encodeStreamResumeCursor(rawStreamId, userId, chatId);
-          if (ownedStreamId) {
-            resumeSession = await streamResume.open({ streamId: ownedStreamId });
-          } else {
-            // Startup validation requires a signing secret in production. A
-            // local/test process without one keeps chat working but does not
-            // advertise or accept a resumable bearer cursor.
-            generateLog.warn('resume.signing_secret_missing');
-          }
-        }
 
-        if (resumeSession && resumeSession.streamId) {
-          if (!resumeSession.isResume) {
-            const leaseStreamId = resumeSession.streamId;
-            resumeLeaseHeartbeat = setInterval(() => {
-              streamResume.touch(leaseStreamId).catch(() => {});
-            }, 30_000);
-            resumeLeaseHeartbeat.unref?.();
-          }
-          try {
-            res.setHeader('X-Stream-Id', resumeSession.streamId);
-            res.setHeader('X-Stream-Cursor', `${resumeSession.streamId}:${resumeSession.record.chunks.length}`);
-            if (!res.headersSent) {
-              const w62 = require('../services/agent-runner/engine-3h62');
-              const baked = w62.cookieForLastEventId({
-                sessionKey: resumeSession.streamId,
-                lastEventId: resumeSession.record.chunks.length,
-              });
-              if (baked && baked.header) {
-                const prev = res.getHeader && res.getHeader('Set-Cookie');
-                const next = Array.isArray(prev) ? prev.concat(baked.header) : (prev ? [prev, baked.header] : baked.header);
-                res.setHeader('Set-Cookie', next);
-              }
-            }
-          } catch { /* noop */ }
-
-          const activeResume = activeResumeStreams.get(resumeSession.streamId);
-          const record = resumeSession.record || { chunks: [], complete: false, error: null };
           // A valid resume cursor is never a permission to start a fresh
           // generation. This remains true when the process-local owner map
           // was lost during a restart and the durable record is incomplete.
           const shouldAttachToExisting = resumeSession.isResume;
           if (shouldAttachToExisting) {
-            res.setHeader('Content-Type', 'text/event-stream');
-            res.setHeader('Cache-Control', 'no-cache');
-            res.setHeader('Connection', 'keep-alive');
-            res.setHeader('X-Accel-Buffering', 'no');
-            if (typeof res.flushHeaders === 'function') res.flushHeaders();
-            const readyWorkspaceEvent = codingWorkspaceService.codingWorkspaceEvent(chatId, codingAccess) || activeResume?.codingWorkspaceEvent;
-            if (readyWorkspaceEvent?.chatId === String(chatId)) res.write(`data: ${JSON.stringify(readyWorkspaceEvent)}\n\n`);
-
-            const durableReplayStart = inclusiveReplayStartFromRing(record.chunks, resumeReplayPosition);
-            const replay = record.chunks.slice(durableReplayStart);
-            for (let i = 0; i < replay.length; i += 1) {
-              const position = durableReplayStart + i + 1;
-              res.write(`id: ${resumeSession.streamId}:${position}\n`);
-              res.write(`data: ${JSON.stringify({ content: replay[i], _resumed: true })}\n\n`);
-            }
-
-            // The owner increments its high-water mark and broadcasts before
-            // the fire-and-forget Redis append settles. Replay those frames
-            // before subscribing so a reconnect cannot miss that tail.
-            if (activeResume && Array.isArray(activeResume.frames)) {
-              for (const frame of activeResume.frames) {
-                if (frame.position <= resumeReplayPosition || frame.position <= record.chunks.length) continue;
-                res.write(frame.idFrame);
-                res.write(frame.payload);
-              }
-            }
-
-            streamResumeFollower = true;
-            if (activeResume) {
-              activeResume.subscribers.add(res);
-              res.once('close', () => activeResume.subscribers.delete(res));
-            } else if (record.error) {
-              res.write(`data: ${JSON.stringify({ type: 'error', error: record.error })}\n\n`);
-              res.write('event: close\ndata: end\n\n');
-              res.end();
-            } else if (record.complete) {
-              res.write('data: [DONE]\n\n');
-              res.end();
-            } else {
-              res.write(`data: ${JSON.stringify({
-                type: 'error',
-                error: 'stream_resume_pending',
-              })}\n\n`);
-              res.write('event: close\ndata: end\n\n');
-              res.end();
-            }
-            return;
+            setPostResumeHeaders(res, resumeSession);
+            return attachResumeFollower(res, resumeSession, resumeReplayPosition, {
+              chatId, codingWorkspaceService, codingAccess,
+            });
           }
-
-          // Register before enrichment/model dispatch so a reconnect that
-          // arrives during the slow pre-token phase attaches to this run.
-          activeResumeStreams.set(resumeSession.streamId, {
-            subscribers: new Set(),
-            frames: [],
-            resumeDegraded: false,
-            nextPosition: resumeSession.record.chunks.length,
-          });
         }
       } catch (resumeErr) {
         generateLog.warnError('resume.open_failed', resumeErr);
@@ -3501,6 +3871,11 @@ router.post(
         }
       }
 
+      // Ownership may have changed during queue admission or provider resolution.
+      if (excerptReview) {
+        const allowed = await checkExcerptReview();
+        if (!allowed.ok) return res.status(allowed.status).json({ error: allowed.error, message: allowed.message });
+      }
       // ✅ Check monthly limit (atomic FREE decrement / paid cap check
       // delegated to services/plan-quota.js; behavior preserved
       // byte-for-byte from the previous inline implementation).
@@ -3514,6 +3889,54 @@ router.post(
         if (!quota.ok) return res.status(quota.status).json(quota.body);
       }
 
+      // An admission failure has no stream, cursor, lease or owner. Replays
+      // have already returned above without consuming the plan quota.
+      try {
+        const rawStreamId = streamResume.generateStreamId();
+        const ownedStreamId = encodeStreamResumeCursor(rawStreamId, userId, chatId);
+        if (ownedStreamId) {
+          // Specialized review and Coding turns must repeat their original
+          // authorization path. A later change to the chat cannot opt them in.
+          const canReplayByGet = getReplayCreatedAt && !res.headersSent && replayStreamId.test(ownedStreamId)
+            && !excerptReview && !__publicWebReadonly && !codingAccess.active && workspaceMode !== 'coding'
+            && !req.body.codingWorkspace && !req.body.coworkWorkspaceId && !req.body.projectId
+            && !req.body.customGptId && !req.body.organizationId;
+          const opened = await streamResume.open({
+            streamId: ownedStreamId, getReplayCreatedAt: canReplayByGet ? getReplayCreatedAt : null,
+          });
+          // A fresh owner must never append to an existing session.
+          if (opened?.streamId === ownedStreamId && !opened.isResume) resumeSession = opened;
+        } else {
+          // Startup validation requires a signing secret in production. A
+          // local/test process without one keeps chat working but does not
+          // advertise or accept a resumable bearer cursor.
+          generateLog.warn('resume.signing_secret_missing');
+        }
+
+        if (resumeSession && resumeSession.streamId) {
+          if (!resumeSession.isResume) {
+            const leaseStreamId = resumeSession.streamId;
+            resumeLeaseHeartbeat = setInterval(() => {
+              streamResume.touch(leaseStreamId).catch(() => {});
+            }, 30_000);
+            resumeLeaseHeartbeat.unref?.();
+          }
+          setPostResumeHeaders(res, resumeSession);
+
+          // Register before enrichment/model dispatch so a reconnect that
+          // arrives during the slow pre-token phase attaches to this run.
+          activeResumeStreams.set(resumeSession.streamId, {
+            subscribers: new Set(),
+            frames: [],
+            resumeDegraded: false,
+            nextPosition: resumeSession.record.chunks.length,
+          });
+        }
+      } catch (resumeErr) {
+        generateLog.warnError('resume.open_failed', resumeErr);
+        resumeSession = null;
+      }
+
       // ── Early SSE connection ─────────────────────────────────────────────
       // All checks that can return a JSON error (validation, quota, model
       // gating, injection) are now done. Open the SSE stream immediately so
@@ -3521,10 +3944,7 @@ router.post(
       // enrichment DB queries (chat/user/org/memory) run in the background.
       // This eliminates the blank wait the user experiences before the first
       // token — the loading indicator fires right away.
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-      res.setHeader('X-Accel-Buffering', 'no');
+      setSseHeaders(res);
       if (typeof res.flushHeaders === 'function') res.flushHeaders();
       try { res.write(`data: ${JSON.stringify({ type: 'start', at: Date.now() })}\n\n`); } catch { /* socket gone */ }
       // Live #388 startCommentHeartbeat on the generate stream (ChatRun
@@ -3551,8 +3971,11 @@ router.post(
       const { createTurnProgress } = require('../services/turn-progress');
       const turnProgressLib = require('../services/turn-progress');
       const { createActivityTraceCollector } = require('../services/agent-runner/activity-trace');
+      const simpleTurn = req._turnDecision?.trivial === true && req._trivialTurn === true
+        && !files?.length && !verifiedCodingWorkspace && !excerptReview && !__publicWebReadonly;
       const turnProgress = createTurnProgress({
         emitStage,
+        directGreeting: simpleTurn,
         protocol: Number(req.body?.progressProtocol) === 2 ? 2 : 1,
         canWriteProgress: () => !res.writableNeedDrain,
         collector: createActivityTraceCollector(),
@@ -3605,16 +4028,34 @@ router.post(
       // attachments of the new user message (prod 2026-09-27: «cuando es 2+2?»
       // was saved and shown with the chat's earlier (a+b)² screenshot).
       let __recoveredFileRefs = null;
-      if (isAuth && userId && canPersist && (!Array.isArray(files) || files.length === 0)
-        && messageAttachments.looksLikeDocumentFollowupQuestion(prompt)) {
+      // What the message wants with a picture of the chat. The composer already
+      // asked the picked model; an answer made again asks it here.
+      const __askPicture = req.body.pictureIntent === 'ask' || (regenerate && !req.body.pictureIntent);
+      let pictureIntent = __askPicture ? null : req.body.pictureIntent || null;
+      // «De la imagen que te di, ¿cuál es la respuesta correcta?»: that picture
+      // and nothing else. Without one in the chat, «explica la foto» can still
+      // be about a picture inside a document.
+      let __chatPictures = [];
+      if (!excerptReview && isAuth && userId && canPersist) {
+        const sentFiles = (Array.isArray(files) ? files : []).map(resolveFileId).filter(Boolean);
         try {
-          const __reattachedDocs = await messageAttachments.resolveChatDocumentFileIds(prisma, {
-            userId,
-            chatId,
-            providedFileIds: [],
+          if (__askPicture && !verifiedCodingWorkspace && !__publicWebReadonly) {
+            pictureIntent = (await judgePictureForTurn(req, { prompt, chatId, provider, model, attachedIds: sentFiles, signal }))?.kind || null;
+          }
+          __chatPictures = await require('../services/media/chat-pictures').picturesForTurn(prisma, {
+            userId, chatId, prompt, intent: pictureIntent, sent: sentFiles,
           });
+          let __reattachedDocs = __chatPictures;
+          if (!__reattachedDocs.length && !sentFiles.length && messageAttachments.looksLikeDocumentFollowupQuestion(prompt)) {
+            __reattachedDocs = await messageAttachments.resolveChatDocumentFileIds(prisma, {
+              userId,
+              chatId,
+              providedFileIds: [],
+            });
+          }
           if (Array.isArray(__reattachedDocs) && __reattachedDocs.length > 0) {
-            files = __reattachedDocs;
+            // «¿Qué cláusula del contrato incumple el muro de la foto?» needs both.
+            files = [...files || [], ...__reattachedDocs];
             __recoveredFileRefs = new Set(__reattachedDocs.map((ref) => String(
               ref && typeof ref === 'object' ? (ref.id || ref.fileId || '') : ref,
             )).filter(Boolean));
@@ -3631,12 +4072,15 @@ router.post(
       let uploadedFileContextForTurn = '';
       let __attachmentsHandle = null;
       if (isAuth && files && files.length > 0) {
+        const folderMetadataById = new Map(messageAttachments.normalizeClientMetadata(
+          req.body.fileMetadata, files.map(resolveFileId),
+        ).map((file) => [file.id, file]));
         __attachmentsHandle = turnProgress.begin('attachments', turnProgressLib.attachmentsLabel(files, {
           recovered: Boolean(__recoveredFileRefs && __recoveredFileRefs.size > 0),
         }), { tool: 'read_file', kind: 'document', meta: { files: files.length } });
         processedFiles = await Promise.all(
           files.map(async (fileRef) => {
-            const processedFile = await loadUserFile(fileRef, userId);
+            const processedFile = await loadUserFile(fileRef, userId, folderMetadataById.get(resolveFileId(fileRef)));
             if (processedFile?.openaiFileId) {
               openaiFiles.push(processedFile.openaiFileId);
             }
@@ -3647,7 +4091,8 @@ router.post(
 
         let __skippedRecoveredImages = 0;
         if (__recoveredFileRefs && __recoveredFileRefs.size > 0) {
-          const imageRelevant = messageAttachments.looksLikeImageFollowupQuestion(prompt);
+          const imageRelevant = __chatPictures.length > 0
+            || (pictureIntent !== 'words' && messageAttachments.looksLikeImageFollowupQuestion(prompt));
           const __beforeImageFilter = processedFiles.length;
           processedFiles = processedFiles
             .filter((pf) => {
@@ -3714,7 +4159,7 @@ router.post(
       // This keeps multi-turn Q&A over an uploaded file working reliably.
       // Fail-open: any error here just means no recovered files.
       if (
-        isAuth && userId && canPersist && chatId
+        !excerptReview && isAuth && userId && canPersist && chatId
         && processedFiles.length === 0
         && !operationalRag.isPureGreetingPrompt(prompt)
       ) {
@@ -3801,14 +4246,18 @@ router.post(
       // contents may inform a text answer, but can never reach CREATE_DOCUMENT,
       // shell/files/connectors or durable user/company memory.
       if (__publicWebReadonly) {
+        turnStop.guard(res);
         const langResolution = await _langResolutionPromise;
+        turnStop.checkpoint();
         const webContext = await enrichWithWebSearch(__publicWebQuery, {
           mode: 'auto',
+          signal,
           directUrlGrounding: true,
         }).catch((error) => {
           generateLog.warnError('public_web.grounding_unavailable', error);
           return null;
         });
+        turnStop.checkpoint();
 
         if (Array.isArray(webContext?.sources) && webContext.sources.length > 0) {
           try {
@@ -3875,6 +4324,7 @@ router.post(
               catalogRow: _customResolution ? _customResolution.catalog || null : null,
             }),
           });
+          turnStop.checkpoint();
           // No directive is ever executed in this branch. Scrub the most
           // dangerous legacy control syntax from the visible answer as an
           // additional UI-level safeguard.
@@ -3924,6 +4374,7 @@ router.post(
             });
           } catch { /* metrics unavailable */ }
         } catch { /* socket gone */ }
+        turnStop.checkpoint();
         if (req._publicWebReadonlyTurn && !req._publicWebReadonlyTurn.settled) {
           req._publicWebReadonlyTurn.resolve({
             content: fullResponseContent,
@@ -3933,9 +4384,60 @@ router.post(
             usage: publicWebUsage,
           });
         }
-        try { res.write('data: [DONE]\n\n'); } catch { /* socket gone */ }
+        streamCompleted = true;
         return;
       }
+
+      // A stopped turn keeps its request identity, even before any output.
+      // Never bill for a stop during preparation, before model execution.
+      const persistStoppedReply = async ({ skipUsageMetering = false } = {}) => {
+        try {
+          const { resolveAbortedAssistantContent } = require('../services/chat-abort-persistence');
+          const abortedContent = resolveAbortedAssistantContent(fullResponseContent);
+          if (canPersist) {
+            const savedChat = await saveChatAndTrackUsage(
+              userId,
+              chatId,
+              prompt,
+              abortedContent,
+              abortedContent.length + prompt.length,
+              actualModel,
+              processedFiles,
+              [],
+              regenerate,
+              {
+                stoppedByUser: true,
+                stoppedEmpty: !fullResponseContent.trim(),
+                ...(excerptReview ? { source: reviewSource } : {}),
+                ...(idempotencyKey ? { idempotencyKey } : {}),
+                ...(streamId ? { streamId } : {}),
+                ...(generateIdempotencyRequestHash
+                  ? { [MESSAGE_IDEMPOTENCY_HASH_FIELD]: generateIdempotencyRequestHash }
+                  : {}),
+              },
+              req.user?.plan || null,
+              null,
+              req._agentRun || null,
+              0,
+              {
+                observabilityLog: generateLog, skipUsageMetering, rlhfFeedback,
+                activityTrace: req._agentActivityTrace || req._turnProgress?.toMetadata({
+                  durationMs: __firstByteAt ? __firstByteAt - __generateStartedAt : null,
+                }) || null,
+              },
+            );
+            if (req._activeGenerateTurn && !req._activeGenerateTurn.settled) {
+              req._activeGenerateTurn.resolve(savedChat);
+            }
+            generateLog.info('persistence.abort_saved', {
+              responseChars: abortedContent.length,
+              hasChat: Boolean(chatId),
+            });
+          }
+        } catch (saveErr) {
+          generateLog.warnError('persistence.abort_save_failed', saveErr);
+        }
+      };
 
       // ── Parallel prefetch: chat context + user profile + org settings ────
       // These three Prisma reads are fully independent — none depends on the
@@ -3962,43 +4464,58 @@ router.post(
         }
       })();
       const __orgIdForAi = (req.orgContext && req.orgContext.orgId) || null;
-      const [_chatPrefetch, _userPrefetch, _orgPrefetch] = await Promise.all([
-        canPersist
-          ? prisma.chat.findUnique({
-              where: { id: chatId },
-              include: {
-                customGpt: { include: { knowledgeFiles: true } },
-                project: {
-                  include: {
-                    files: true,
-                    memories: { orderBy: { createdAt: 'desc' }, take: 30, select: { fact: true, createdAt: true } },
-                    documents: { orderBy: { updatedAt: 'desc' }, take: 40, select: { id: true, title: true, content: true, updatedAt: true } },
-                    _count: { select: { files: true, chats: true, memories: true, documents: true } },
-                  },
-                },
-              },
-            })
-          : Promise.resolve(null),
-        isAuth && userId
-          ? prisma.user.findUnique({
-              where: { id: userId },
-              select: { name: true, locale: true, preferredTone: true, customInstructions: true, settings: true },
-            })
-          : Promise.resolve(null),
-        __orgIdForAi
-          ? prisma.organization.findUnique({ where: { id: __orgIdForAi }, select: { settings: true } })
-          : Promise.resolve(null),
-      ]);
+      let contextSnapshot;
+      try {
+        contextSnapshot = await loadConversationContext(prisma, {
+          userId, chatId: canPersist ? chatId : null, existingChat, orgId: __orgIdForAi, signal,
+        });
+        turnStop.checkpoint();
+        if (turnClaim?.outcome === 'acquired') {
+          const sealed = await turnClaim.seal();
+          turnStop.checkpoint();
+          if (!sealed) {
+            closeGenerateSseWithError(res, {
+              code: 'turn_unconfirmed', retryable: false,
+              message: 'No pude confirmar el estado del pedido. Revisa la conversación y los archivos antes de repetirlo.',
+            });
+            return;
+          }
+        }
+      } catch (error) {
+        if (!turnStop.requested()) throw error;
+        stoppedTurn = true;
+        await persistStoppedReply({ skipUsageMetering: true });
+        return;
+      }
+      const [_chatPrefetch, _userPrefetch, _orgPrefetch] = contextSnapshot;
+      // Opting out keeps saved entries accessible in Settings. Close the
+      // turn's lease before any personal recall, tool or extractor can run.
+      if (!automaticMemoryAllowed(_userPrefetch, req.body)) __memoryLease?.close();
+      const mayPersistMemory = memoryWriteCheck(prisma, userId);
 
       // Unpack chat result
-      if (_chatPrefetch && _chatPrefetch.project) {
-        project = _chatPrefetch.project;
+      const projectScope = !excerptReview && _chatPrefetch?.project
+        ? require('../services/ai/project-turn').projectTurn(_chatPrefetch, userId, chatId)
+        : null;
+      let projectFacts = null;
+      let projectRecall = null;
+      if (projectScope) {
+        project = projectScope.project;
+        if (__memoryLease?.current() && !signal.aborted) {
+          // Explicit materials stay usable if automatic recall is disabled
+          // or temporarily unavailable. An incomplete read cannot authorize
+          // later extraction from this turn.
+          projectRecall = chatLatencyPolicy.resolveWithinBudget(
+            require('../services/ai/project-turn').readFacts(prisma, projectScope.receipt),
+            { fallback: null, signal, label: 'project-memory' },
+          ).catch(() => null);
+        }
         generateLog.info('context.project_loaded', {
           attachmentCount: project.files?.length || 0,
           documentCount: project.documents?.length || 0,
         });
       }
-      if (_chatPrefetch && _chatPrefetch.customGpt) {
+      if (!excerptReview && _chatPrefetch && _chatPrefetch.customGpt) {
         customGpt = _chatPrefetch.customGpt;
         actualModel = _chatPrefetch.model || customGpt.modelName || model;
         actualTemperature = customGpt.temperature ?? actualTemperature;
@@ -4084,6 +4601,9 @@ router.post(
         generateLog.info('routing.gateway_selected', { success: true });
       }
 
+      // Keep the shared preflight, streaming, abort and persistence path. Only
+      // conversational turns may run contextual retrieval and intent routing.
+      async function prepareConversationPrompt() {
       // Unpack user profile result
       let userProfile = null;
       let inferredProfile = null;
@@ -4097,7 +4617,7 @@ router.post(
           };
           try {
             const { loadInferredProfile } = require('../services/user-profile-inference');
-            inferredProfile = loadInferredProfile(_userPrefetch);
+            if (__memoryLease?.current()) inferredProfile = loadInferredProfile(_userPrefetch);
           } catch (_inferErr) { /* keep null */ }
         } catch (profileErr) {
           generateLog.warnError('profile.load_failed', profileErr);
@@ -4109,6 +4629,22 @@ router.post(
       // del usuario y resolver coreferencias del mensaje actual. Ambos son
       // best-effort: cualquier fallo cae al comportamiento actual.
       const __pr3ExtraBlocks = [];
+      const personalExtras = new Set();
+      const addMemoryBlock = block => {
+        if (!block) return;
+        personalExtras.add(block);
+        __pr3ExtraBlocks.push(block);
+      };
+      // Learned preferences (services/learned-preferences): what this user
+      // taught us through repeated corrections («más corto», «más formal»,
+      // «en inglés») and explicit 👎 reasons. Small, inspectable, decaying.
+      try {
+        if (userId && !__publicWebReadonly && _userPrefetch && __memoryLease?.current()) {
+          const __learned = require('../services/learned-preferences');
+          const __learnedBlock = __learned.buildLearnedPreferencesBlock(__learned.loadLearnedPreferences(_userPrefetch));
+          addMemoryBlock(__learnedBlock);
+        }
+      } catch (_learnedErr) { /* learning is best-effort */ }
       // Request brief (services/request-brief): ONE structured reading of
       // what this turn asks — action, deliverable, target (attachment /
       // generated file / previous answer), constraints, ambiguity — computed
@@ -4141,7 +4677,7 @@ router.post(
           // in-thread turn still gets its history instead of threadTurns=0.
           if (__historyMsgs.length === 0) {
             __historyMsgs = await prisma.message.findMany({
-              where: { chatId },
+              where: { chatId, deletedAt: null, chat: { userId, deletedAt: null } },
               orderBy: { timestamp: 'desc' },
               take: 40,
               select: { role: true, content: true },
@@ -4193,6 +4729,22 @@ router.post(
             prevUserPrompt: __prevUser ? __prevUser.text : null,
           });
           __pr6RepairDetection = __repairDet || null;
+          if (__repairDet && __repairDet.isRepair && userId && !__publicWebReadonly && __memoryLease?.current()) {
+            // Teach the per-user preference store (fire-and-forget).
+            try {
+              const __learned = require('../services/learned-preferences');
+              const __traits = __learned.traitsFromRepair(__repairDet);
+              // Only a real correction of the previous answer teaches the
+              // store; «¿cómo se dice X en inglés?» is a request.
+              if (__traits.length && __learned.isLearnableCorrection({
+                prompt,
+                detection: __repairDet,
+                previousAnswer: __prevAssistant ? (__prevAssistant.text || __prevAssistant.content || '') : '',
+              })) {
+                __learned.recordSignals({ prisma, userId, traits: __traits, source: 'repair' }).catch(() => {});
+              }
+            } catch (_learnErr) { /* best-effort */ }
+          }
           if (__repairDet && __repairDet.isRepair) {
             const __repairCtx = __cr.buildRepairContext(__repairDet);
             if (__repairCtx.systemAddendum) {
@@ -4204,11 +4756,13 @@ router.post(
 
       let __pr3LexTerms = [];
       try {
-        if (userId && !__publicWebReadonly && String(process.env.SIRAGPT_LEXICON_DISABLED || '').toLowerCase() !== '1') {
-          const __lexTerms = await personalLexicon.lookupTerms({ userId, prompt, k: 5 });
-          __pr3LexTerms = Array.isArray(__lexTerms) ? __lexTerms : [];
-          const __lexBlock = personalLexicon.buildLexiconBlock(__lexTerms || []);
-          if (__lexBlock) __pr3ExtraBlocks.push(__lexBlock);
+        if (userId && !__publicWebReadonly && String(process.env.SIRAGPT_LEXICON_DISABLED || '').toLowerCase() !== '1' && __memoryLease?.current()) {
+          const __lexTerms = await chatLatencyPolicy.resolveWithinBudget(
+            personalLexicon.lookupTerms({ userId, prompt, k: 5 }), { signal, label: 'personal-lexicon' },
+          );
+          __pr3LexTerms = __memoryLease.current() && Array.isArray(__lexTerms) ? __lexTerms : [];
+          const __lexBlock = personalLexicon.buildLexiconBlock(__pr3LexTerms);
+          addMemoryBlock(__lexBlock);
         }
       } catch (_pr3LexErr) { /* swallow — lexicón es nice-to-have */ }
 
@@ -4250,10 +4804,11 @@ router.post(
           __requestBrief = requestBrief.buildRequestBrief({
             prompt,
             recentTurns: __pr3RecentTurns || [],
-            attachments: processedFiles,
+            attachments: processedFiles.map((file) => (__chatPictures.includes(file?.id) ? { ...file, fromChat: true } : file)),
             priorArtifact: __priorArtifact,
             coreference: __pr3CorefResult,
             repairDetection: __pr6RepairDetection,
+            readerPrompt: requestedReaderPrompt,
           });
           if (requestBrief.shouldRefineWithLlm(__requestBrief, { hasHistory: (__pr3RecentTurns || []).length > 0 })) {
             __requestBrief = await requestBrief.refineRequestBriefWithLlm(__requestBrief, {
@@ -4313,32 +4868,30 @@ router.post(
           .catch(() => { /* non-fatal */ });
       }
 
-      // ✅ Master prompt — the single source of truth for siraGPT's voice.
-      // Injects the 10 absolute rules, language policy, intent-specialized
-      // context, the user's personalization, and the custom GPT persona
-      // (when applicable) into the system message for THIS turn.
-      const promptBundle = masterPrompt.buildSystemPrompt({
-        language: langResolution.language,
-        userMessage: prompt,
-        customGpt: __publicWebReadonly ? null : customGpt,
-        project: __publicWebReadonly ? null : project,
-        userProfile: __publicWebReadonly ? null : userProfile,
-        inferredProfile: __publicWebReadonly ? null : inferredProfile,
-        fileIds: __publicWebReadonly
-          ? []
-          : processedFiles.map(f => f.id || f.fileId || f.openaiFileId || f.name || 'attachment'),
-        extraBlocks: __publicWebReadonly ? [] : __pr3ExtraBlocks,
-      });
+      // Regenerate re-enters /generate. For an explicit, owned Word upload
+      // the editor reads the original bytes and verifies the page boundary.
+      // Retrieval, long excerpts and chat compaction cannot help that edit.
+      const directWordCover = Boolean(isAuth && userId && !__publicWebReadonly && !verifiedCodingWorkspace
+        && req.body.disableAgentic !== true && customGpt?.capabilities?.documents !== false
+        && !(req.body.chip || req.body.modality || req.body.generationLane || req.body.lane)
+        && Array.isArray(req.body.files) && req.body.files.length === 1
+        && processedFiles.length === 1 && !isImageFileRecord(processedFiles[0])
+        && resolveFileId(req.body.files[0]) === processedFiles[0].id
+        && require('../services/docx-engine/cover-request').isSingleWordCoverEdit(prompt, processedFiles)
+        && !isSiraMiniAlias(actualModel) && !/^typesafe$/i.test(String(actualProvider || ''))
+        && require('../services/agentic-chat-stream').isEnabled());
 
       // ── Parallel enrichment: memory + cross-chat + RLHF exemplars ────────
       // All three reads are independent (same userId/prompt, no inter-deps).
       // Running them concurrently cuts ~2 additional DB/embedding round-trips.
       let memoryBlock = '';
+      let memoryIndexReceipt = null;
+      let usedMemoryIndex = false;
       let recalledMemoryFacts = [];
       let crossChatBlock = '';
       let crossChatTurnsForAttribution = [];
       let feedbackBlock = '';
-      if (userId && !__publicWebReadonly) {
+      if (userId && !__publicWebReadonly && !directWordCover && __memoryLease?.current()) {
         const _crossChatMod = (() => { try { return require('../services/cross-chat-retrieval'); } catch { return null; } })();
         const _crossChatEnabled = _crossChatMod && _crossChatMod.isEnabled && _crossChatMod.isEnabled();
         const _useSemanticEnrichment = chatLatencyPolicy.shouldUseSemanticEnrichment({
@@ -4369,7 +4922,7 @@ router.post(
               userId,
               currentPrompt: prompt,
               excludeChatId: canPersist ? chatId : null,
-              embedder: texts => rag.embed(texts),
+              embedder: texts => _crossChatMod.embedTurns(prisma, rag, texts),
               prismaClient: prisma,
             }).then((turns) => {
               __recallState.crossSettled = true; return turns;
@@ -4392,14 +4945,14 @@ router.post(
           : Promise.resolve({ block: '', applied: false, reason: 'skipped' });
         const [_memRecalled, _crossChatTurns, _exemplars] = await Promise.all([
           chatLatencyPolicy.resolveWithinBudget(_memoryPromise, {
-            fallback: [], budgetMs: _enrichmentBudgetMs, label: 'memory-recall',
+            fallback: [], signal, budgetMs: _enrichmentBudgetMs, label: 'memory-recall',
           }),
           chatLatencyPolicy.resolveWithinBudget(_crossChatPromise, {
-            fallback: [], budgetMs: _enrichmentBudgetMs, label: 'cross-chat-recall',
+            fallback: [], signal, budgetMs: _enrichmentBudgetMs, label: 'cross-chat-recall',
           }),
           chatLatencyPolicy.resolveWithinBudget(_feedbackPromise, {
             fallback: { block: '', applied: false, reason: 'skipped' },
-            budgetMs: _enrichmentBudgetMs, label: 'feedback-exemplars',
+            signal, budgetMs: _enrichmentBudgetMs, label: 'feedback-exemplars',
           }),
         ]);
         recalledMemoryFacts = Array.isArray(_memRecalled) ? _memRecalled : [];
@@ -4411,6 +4964,7 @@ router.post(
           let pgHits = [];
           if (typeof w62.retrieveMemoryBeforeGenerateClosed === 'function') {
             const retrieved = await w62.retrieveMemoryBeforeGenerateClosed({
+              signal,
               query: prompt,
               userId,
               chatId: canPersist ? chatId : null,
@@ -4450,7 +5004,10 @@ router.post(
           // Claude-Code-style memory: the INDEX is always loaded (topics +
           // most important entries); the model opens topics / searches /
           // writes on demand through the memory_* tools.
-          const _indexBlock = await require('../services/memory/vault').buildIndexBlock(userId);
+          const _indexBlock = await require('../services/memory/vault').buildIndexBlock(userId, {
+            onReceipt: receipt => { memoryIndexReceipt = receipt; },
+          });
+          usedMemoryIndex = Boolean(_indexBlock);
           if (_indexBlock) memoryBlock = `${memoryBlock}\n\n${_indexBlock}`;
         } catch (e) {
           generateLog.warnError('memory.index_block_failed', e);
@@ -4508,7 +5065,7 @@ router.post(
       // shows «Buscando los pasajes relevantes».
       const __ragProgress = turnProgressLib.ragProgressSink(turnProgress);
       let __ragFailed = false;
-      if (userId && !__publicWebReadonly) {
+      if (userId && !__publicWebReadonly && !directWordCover) {
         try {
           operationalRagContext = await operationalRag.buildRuntimeContext({
             rag,
@@ -4520,6 +5077,8 @@ router.post(
             customGpt,
             openai: rag.getOpenAI(),
             onProgress: __ragProgress.onProgress,
+            // «profundiza en el tercero» → also search the resolved item.
+            retrievalQuery: operationalRag.retrievalQueryFor(prompt, __pr3CorefResult),
           });
         } catch (ragErr) {
           __ragFailed = true;
@@ -4568,7 +5127,7 @@ router.post(
           if (ragFilter.isRagFilterEnabled()) {
             __ragProgress.noteFiltering();
             const __filtered = await ragFilter.filterHits({
-              query: prompt,
+              query: operationalRagContext.retrievalQuery || prompt,
               hits: operationalRagContext.hits,
               chatId: canPersist ? chatId : null,
               ledger: require('../services/rlcd').ledger,
@@ -4578,6 +5137,7 @@ router.post(
               operationalRagContext.hits = __filtered.hits;
               operationalRagContext.contextBlock = operationalRag.buildEvidenceBlock({
                 query: prompt,
+                focusQuery: operationalRagContext.retrievalQuery || null,
                 collection: operationalRagContext.collection,
                 docs: operationalRagContext.docs,
                 hits: __filtered.hits,
@@ -4610,6 +5170,7 @@ router.post(
       //   and pre-decomposes complex requests into a plan. Toggle off with
       //   SIRAGPT_CIRCUIT_ATTRIBUTION_DISABLED=1.
       let circuitAttributionBlock = '';
+      let attributedPersonalMemory = false;
       try {
         if (
           !__publicWebReadonly
@@ -4620,9 +5181,10 @@ router.post(
           //   → cross-language unifier → drift monitor → belief tracker →
           //   optional faithfulness postprocessor. One block, one telemetry.
           const attributionSuite = require('../services/attribution-suite');
-          const memoriesForAttribution = userId
+          const memoriesForAttribution = userId && __memoryLease?.current()
             ? activeMemory.recall(userId, prompt, { limit: 12 })
             : [];
+          attributedPersonalMemory = memoriesForAttribution.length > 0;
           const ragSnippetsForAttribution = Array.isArray(operationalRagContext?.snippets)
             ? operationalRagContext.snippets
             : (Array.isArray(operationalRagContext?.chunks) ? operationalRagContext.chunks : []);
@@ -4848,7 +5410,7 @@ router.post(
       let documentEnrichment = null;
       let documentEnrichmentBlock = '';
       let documentAnalysisQualityBlock = '';
-      if (processedFiles.length > 0) {
+      if (processedFiles.length > 0 && !directWordCover) {
         documentAnalysisQualityBlock = documentAnalysisQuality.buildPromptBlock({
           prompt,
           files: processedFiles,
@@ -4903,1166 +5465,13 @@ router.post(
               });
             }
           }
-          if (
-            documentEnrichment?.profileBlock
-            || documentEnrichment?.directiveBlock
-            || documentEnrichment?.insightsBlock
-            || documentEnrichment?.comparisonBlock
-            || documentEnrichment?.glossaryBlock
-            || documentEnrichment?.piiSafetyBlock
-            || documentEnrichment?.consistencyBlock
-            || documentEnrichment?.outlineBlock
-            || documentEnrichment?.readabilityBlock
-            || documentEnrichment?.qualityBlock
-            || documentEnrichment?.evidenceMapBlock
-            || documentEnrichment?.deepAnalysisBlock
-            || documentEnrichment?.quotesBlock
-            || documentEnrichment?.numericCoherenceBlock
-            || documentEnrichment?.temporalTimelineBlock
-            || documentEnrichment?.actionDashboardBlock
-            || documentEnrichment?.audienceToneBlock
-            || documentEnrichment?.semanticGraphBlock
-            || documentEnrichment?.kpisBlock
-            || documentEnrichment?.riskRegisterBlock
-            || documentEnrichment?.factDensityBlock
-            || documentEnrichment?.relationshipsBlock
-            || documentEnrichment?.sectionSimilarityBlock
-            || documentEnrichment?.numericStatisticsBlock
-            || documentEnrichment?.qualityGradeBlock
-            || documentEnrichment?.titlesBlock
-            || documentEnrichment?.tldrBlock
-            || documentEnrichment?.sentimentBlock
-            || documentEnrichment?.keyPhrasesBlock
-            || documentEnrichment?.obligationsBlock
-            || documentEnrichment?.scopeExclusionsBlock
-            || documentEnrichment?.stakeholderMapBlock
-            || documentEnrichment?.jurisdictionBlock
-            || documentEnrichment?.definitionsBlock
-            || documentEnrichment?.crossReferenceBlock
-            || documentEnrichment?.pricingBlock
-            || documentEnrichment?.metadataBlock
-            || documentEnrichment?.complianceBlock
-            || documentEnrichment?.warrantiesBlock
-            || documentEnrichment?.disputeResolutionBlock
-            || documentEnrichment?.indemnificationBlock
-            || documentEnrichment?.acronymsBlock
-            || documentEnrichment?.temporalExpressionsBlock
-            || documentEnrichment?.crossNumericBlock
-            || documentEnrichment?.signatureBlocksBlock
-            || documentEnrichment?.qaPairsBlock
-            || documentEnrichment?.hypothesesBlock
-            || documentEnrichment?.recommendationsBlock
-            || documentEnrichment?.assumptionsBlock
-            || documentEnrichment?.conditionalClausesBlock
-            || documentEnrichment?.counterArgumentsBlock
-            || documentEnrichment?.callsToActionBlock
-            || documentEnrichment?.disclosuresBlock
-            || documentEnrichment?.factVsOpinionBlock
-            || documentEnrichment?.scenariosBlock
-            || documentEnrichment?.benchmarksBlock
-            || documentEnrichment?.goalsTargetsBlock
-            || documentEnrichment?.slaTermsBlock
-            || documentEnrichment?.dataClassificationBlock
-            || documentEnrichment?.approvalWorkflowBlock
-            || documentEnrichment?.executiveSummaryBlock
-            || documentEnrichment?.urlsBlock
-            || documentEnrichment?.contactsBlock
-            || documentEnrichment?.footnotesBlock
-            || documentEnrichment?.tablesBlock
-            || documentEnrichment?.codeBlocksBlock
-            || documentEnrichment?.figureRefsBlock
-            || documentEnrichment?.checklistsBlock
-            || documentEnrichment?.identifiersBlock
-            || documentEnrichment?.bulletListsBlock
-            || documentEnrichment?.mermaidBlock
-            || documentEnrichment?.prioritiesBlock
-            || documentEnrichment?.ownershipBlock
-            || documentEnrichment?.timestampsBlock
-            || documentEnrichment?.statusBlock
-            || documentEnrichment?.acceptanceCriteriaBlock
-            || documentEnrichment?.apiEndpointsBlock
-            || documentEnrichment?.envVarsBlock
-            || documentEnrichment?.sqlBlock
-            || documentEnrichment?.filePathsBlock
-            || documentEnrichment?.cronBlock
-            || documentEnrichment?.licensesBlock
-            || documentEnrichment?.dependenciesBlock
-            || documentEnrichment?.riskMatrixBlock
-            || documentEnrichment?.versionsBlock
-            || documentEnrichment?.decisionRecordsBlock
-            || documentEnrichment?.domainsBlock
-            || documentEnrichment?.currencyBlock
-            || documentEnrichment?.percentagesBlock
-            || documentEnrichment?.citationsBlock
-            || documentEnrichment?.colorsBlock
-            || documentEnrichment?.coordinatesBlock
-            || documentEnrichment?.trademarkBlock
-            || documentEnrichment?.hashtagsBlock
-            || documentEnrichment?.sectionLabelsBlock
-            || documentEnrichment?.signoffsBlock
-            || documentEnrichment?.hashesBlock
-            || documentEnrichment?.couponsBlock
-            || documentEnrichment?.fileSizesBlock
-            || documentEnrichment?.vcsRefsBlock
-            || documentEnrichment?.standardsBlock
-            || documentEnrichment?.networkBlock
-            || documentEnrichment?.httpStatusBlock
-            || documentEnrichment?.timezonesBlock
-            || documentEnrichment?.mathBlock
-            || documentEnrichment?.booleanBlock
-            || documentEnrichment?.tocBlock
-            || documentEnrichment?.htmlAttrsBlock
-            || documentEnrichment?.blockquotesBlock
-            || documentEnrichment?.definitionListsBlock
-            || documentEnrichment?.todosBlock
-            || documentEnrichment?.imagesBlock
-            || documentEnrichment?.mediaBlock
-            || documentEnrichment?.languageRatioBlock
-            || documentEnrichment?.regexPatternsBlock
-            || documentEnrichment?.fileExtensionsBlock
-            || documentEnrichment?.codeDefsBlock
-            || documentEnrichment?.tonePolarityBlock
-            || documentEnrichment?.quantifiersBlock
-            || documentEnrichment?.modalsBlock
-            || documentEnrichment?.negationBlock
-            || documentEnrichment?.readingTimeBlock
-            || documentEnrichment?.attributionsBlock
-            || documentEnrichment?.comparativesBlock
-            || documentEnrichment?.causalBlock
-            || documentEnrichment?.concessionBlock
-            || documentEnrichment?.hedgingBlock
-            || documentEnrichment?.intensifiersBlock
-            || documentEnrichment?.reportingBlock
-            || documentEnrichment?.examplesBlock
-            || documentEnrichment?.approximationsBlock
-            || documentEnrichment?.questionsBlock
-            || documentEnrichment?.imperativesBlock
-            || documentEnrichment?.inTextDefinitionsBlock
-            || documentEnrichment?.fiscalYearBlock
-            || documentEnrichment?.ratiosBlock
-            || documentEnrichment?.ordinalsBlock
-            || documentEnrichment?.geoRegionsBlock
-            || documentEnrichment?.trackingBlock
-            || documentEnrichment?.weatherBlock
-            || documentEnrichment?.scientificNotationBlock
-            || documentEnrichment?.taxaBlock
-            || documentEnrichment?.chemistryBlock
-            || documentEnrichment?.fxRatesBlock
-            || documentEnrichment?.ibanSwiftBlock
-            || documentEnrichment?.licensePlatesBlock
-            || documentEnrichment?.legalCitationsBlock
-            || documentEnrichment?.socialUrlsBlock
-            || documentEnrichment?.geneProteinBlock
-            || documentEnrichment?.currencySymbolsBlock
-            || documentEnrichment?.phoneCodesBlock
-            || documentEnrichment?.postalCodesBlock
-            || documentEnrichment?.addressesBlock
-            || documentEnrichment?.mimeTypesBlock
-            || documentEnrichment?.utmParamsBlock
-            || documentEnrichment?.creditCardsBlock
-            || documentEnrichment?.ssnPiiBlock
-            || documentEnrichment?.apiKeysBlock
-            || documentEnrichment?.httpMethodsBlock
-            || documentEnrichment?.containerRefsBlock
-            || documentEnrichment?.k8sRefsBlock
-            || documentEnrichment?.metricsBlock
-            || documentEnrichment?.oauthScopesBlock
-            || documentEnrichment?.cspDirectivesBlock
-            || documentEnrichment?.mathOperatorsBlock
-            || documentEnrichment?.spdxComplexBlock
-            || documentEnrichment?.featureFlagsBlock
-            || documentEnrichment?.cookieAttrsBlock
-            || documentEnrichment?.otelTraceBlock
-            || documentEnrichment?.cloudArnsBlock
-            || documentEnrichment?.mlModelsBlock
-            || documentEnrichment?.dbConnStringsBlock
-            || documentEnrichment?.graphqlOpsBlock
-            || documentEnrichment?.grpcRefsBlock
-            || documentEnrichment?.stackTracesBlock
-            || documentEnrichment?.envNamesBlock
-            || documentEnrichment?.testBlocksBlock
-            || documentEnrichment?.gitShasBlock
-            || documentEnrichment?.cloudStorageBlock
-            || documentEnrichment?.webVitalsBlock
-            || documentEnrichment?.ariaA11yBlock
-            || documentEnrichment?.i18nKeysBlock
-            || documentEnrichment?.ciBuildIdsBlock
-            || documentEnrichment?.userAgentsBlock
-            || documentEnrichment?.cidrRangesBlock
-            || documentEnrichment?.cacheHeadersBlock
-            || documentEnrichment?.githubRefsBlock
-            || documentEnrichment?.apmRefsBlock
-            || documentEnrichment?.attackPatternsBlock
-            || documentEnrichment?.webhookUrlsBlock
-            || documentEnrichment?.sshFingerprintsBlock
-            || documentEnrichment?.npmRefsBlock
-            || documentEnrichment?.correlationIdsBlock
-            || documentEnrichment?.paymentIdsBlock
-            || documentEnrichment?.emailHeadersBlock
-            || documentEnrichment?.icalEventsBlock
-            || documentEnrichment?.frontmatterBlock
-            || documentEnrichment?.pullQuotesBlock
-            || documentEnrichment?.ghaStepsBlock
-            || documentEnrichment?.terraformRefsBlock
-            || documentEnrichment?.helmRefsBlock
-            || documentEnrichment?.naturalSchedulesBlock
-            || documentEnrichment?.chatPermalinksBlock
-            || documentEnrichment?.pmTicketsBlock
-            || documentEnrichment?.slaTargetsBlock
-            || documentEnrichment?.tldsBlock
-            || documentEnrichment?.stockTickersBlock
-            || documentEnrichment?.hardwareSpecsBlock
-            || documentEnrichment?.bandwidthUnitsBlock
-            || documentEnrichment?.trackingNumbersBlock
-            || documentEnrichment?.rateLimitHeadersBlock
-            || documentEnrichment?.cryptoWalletsBlock
-            || documentEnrichment?.cveIdsBlock
-            || documentEnrichment?.mediaTimestampsBlock
-            || documentEnrichment?.linuxSignalsBlock
-            || documentEnrichment?.exitCodesBlock
-            || documentEnrichment?.networkPortsBlock
-            || documentEnrichment?.linuxDistrosBlock
-            || documentEnrichment?.lifecyclePhasesBlock
-            || documentEnrichment?.projectCodenamesBlock
-            || documentEnrichment?.riskLevelsBlock
-            || documentEnrichment?.saasMetricsBlock
-            || documentEnrichment?.recipeMeasurementsBlock
-            || documentEnrichment?.isoLangsBlock
-            || documentEnrichment?.prReviewStatesBlock
-            || documentEnrichment?.pricingTiersBlock
-            || documentEnrichment?.arxivIdsBlock
-            || documentEnrichment?.doiIdsBlock
-            || documentEnrichment?.orcidIdsBlock
-            || documentEnrichment?.wikiRefsBlock
-            || documentEnrichment?.pubmedIdsBlock
-            || documentEnrichment?.serviceAccountsBlock
-            || documentEnrichment?.vinNumbersBlock
-            || documentEnrichment?.emojiShortcodesBlock
-            || documentEnrichment?.bibtexEntriesBlock
-            || documentEnrichment?.latexCommandsBlock
-            || documentEnrichment?.progLangsBlock
-            || documentEnrichment?.complianceRefsBlock
-            || documentEnrichment?.tlsCiphersBlock
-            || documentEnrichment?.dnsRecordsBlock
-            || documentEnrichment?.emailAuthBlock
-            || documentEnrichment?.openapiKeysBlock
-            || documentEnrichment?.kafkaRefsBlock
-            || documentEnrichment?.ansiEscapesBlock
-            || documentEnrichment?.sqlWindowsBlock
-            || documentEnrichment?.websocketMarkersBlock
-            || documentEnrichment?.isoDurationsBlock
-            || documentEnrichment?.browserSupportBlock
-            || documentEnrichment?.numberBasesBlock
-            || documentEnrichment?.dmsCoordsBlock
-            || documentEnrichment?.containerRegistriesBlock
-            || documentEnrichment?.wktGeometryBlock
-            || documentEnrichment?.mdRefLinksBlock
-            || documentEnrichment?.botTokensBlock
-            || documentEnrichment?.cargoPackagesBlock
-            || documentEnrichment?.goModulesBlock
-            || documentEnrichment?.mavenCoordsBlock
-            || documentEnrichment?.pipReqsBlock
-            || documentEnrichment?.composerPkgsBlock
-            || documentEnrichment?.nugetPkgsBlock
-            || documentEnrichment?.gemPkgsBlock
-            || documentEnrichment?.hexPkgsBlock
-            || documentEnrichment?.svgPathCmdsBlock
-            || documentEnrichment?.geojsonBlock
-            || documentEnrichment?.pwaManifestBlock
-            || documentEnrichment?.permissionsApiBlock
-            || documentEnrichment?.serverlessFnsBlock
-            || documentEnrichment?.dbMigrationsBlock
-            || documentEnrichment?.eslintRulesBlock
-            || documentEnrichment?.buildToolsBlock
-            || documentEnrichment?.jwtClaimsBlock
-            || documentEnrichment?.sriHashesBlock
-            || documentEnrichment?.jsonSchemaBlock
-            || documentEnrichment?.prismaSchemaBlock
-            || documentEnrichment?.graphqlFragmentsBlock
-            || documentEnrichment?.cssVarsBlock
-            || documentEnrichment?.composeServicesBlock
-            || documentEnrichment?.regexFlagsBlock
-            || documentEnrichment?.vueSfcBlock
-            || documentEnrichment?.astroBlock
-            || documentEnrichment?.e2eTestsBlock
-            || documentEnrichment?.mswHandlersBlock
-            || documentEnrichment?.ghWorkflowsBlock
-            || documentEnrichment?.jsonLdBlock
-            || documentEnrichment?.tailwindBlock
-            || documentEnrichment?.mongoAggBlock
-            || documentEnrichment?.helmBlock
-            || documentEnrichment?.vitestBlock
-            || documentEnrichment?.mjmlBlock
-            || documentEnrichment?.stripeBlock
-            || documentEnrichment?.terraformVarsBlock
-            || documentEnrichment?.openapiSecurityBlock
-            || documentEnrichment?.k8sResourcesBlock
-            || documentEnrichment?.cssAnimBlock
-            || documentEnrichment?.storybookBlock
-            || documentEnrichment?.sentryBlock
-            || documentEnrichment?.natsBlock
-            || documentEnrichment?.pkgJsonBlock
-            || documentEnrichment?.redisBlock
-            || documentEnrichment?.nginxBlock
-            || documentEnrichment?.otelBlock
-            || documentEnrichment?.moduleFederationBlock
-            || documentEnrichment?.drizzleBlock
-            || documentEnrichment?.twilioBlock
-            || documentEnrichment?.awsSdkBlock
-            || documentEnrichment?.oauthFlowsBlock
-            || documentEnrichment?.gqlClientsBlock
-            || documentEnrichment?.webhookSigsBlock
-            || documentEnrichment?.bullmqBlock
-            || documentEnrichment?.webCryptoBlock
-            || documentEnrichment?.discourseBlock
-            || documentEnrichment?.sectionRolesBlock
-          ) {
+          if (ENRICHMENT_BLOCK_ORDER.some((name) => documentEnrichment?.[name])) {
             const parts = [];
-            // PII safety frame goes FIRST so the model reads "do not echo
-            // these" before any other context — defence in depth even if a
-            // later instruction tries to override it.
-            if (documentEnrichment.piiSafetyBlock) parts.push(documentEnrichment.piiSafetyBlock);
-            // Profile establishes the file's identity and structural metadata.
-            if (documentEnrichment.profileBlock) parts.push(documentEnrichment.profileBlock);
-            // Outline = navigation map; helps the model locate topics by section.
-            if (documentEnrichment.outlineBlock) parts.push(documentEnrichment.outlineBlock);
-            // Glossary primes the vocabulary BEFORE the model sees facts —
-            // anchors acronyms and proper terms so insights don't get
-            // paraphrased away.
-            if (documentEnrichment.glossaryBlock) parts.push(documentEnrichment.glossaryBlock);
-            // Readability tells the model how to mirror the source's tone.
-            if (documentEnrichment.readabilityBlock) parts.push(documentEnrichment.readabilityBlock);
-            // Insights = pre-extracted facts (entities, dates, numbers, risks).
-            if (documentEnrichment.insightsBlock) parts.push(documentEnrichment.insightsBlock);
-            // Evidence map = citeable anchors by page/sheet/slide. Keep it
-            // before consistency/comparison so later synthesis stays grounded.
-            if (documentEnrichment.evidenceMapBlock) parts.push(documentEnrichment.evidenceMapBlock);
-            // Consistency check flags intra-document contradictions before
-            // the model commits to a position based on a single mention.
-            if (documentEnrichment.consistencyBlock) parts.push(documentEnrichment.consistencyBlock);
-            // Numeric coherence pairs with consistency: positive math
-            // validation (sums that audit cleanly) plus the soft signals
-            // the strict checker doesn't emit — percentage groups that
-            // almost-sum-to-100, growth-rate arithmetic, currency mixing,
-            // share splits, average vs declared range. Sits right after
-            // consistency so the model reads "what's wrong" then "what
-            // adds up" before moving to cross-doc synthesis.
-            if (documentEnrichment.numericCoherenceBlock) parts.push(documentEnrichment.numericCoherenceBlock);
-            // Temporal timeline = chronological ordering of dated events
-            // with each anchor sentence. Sits before comparison so the
-            // model has a time axis when synthesising across documents
-            // ("doc A says X happened in Q1, doc B says Y was due Q2").
-            if (documentEnrichment.temporalTimelineBlock) parts.push(documentEnrichment.temporalTimelineBlock);
-            // Operations dashboard fuses deep-analyzer + temporal-timeline
-            // into a single priority-ordered punch list (overdue →
-            // upcoming → open questions → dateless actions → risks →
-            // recent decisions). Sits AFTER the timeline (so the chrono
-            // axis is established) and BEFORE comparison so the model
-            // sees the working "what's next" view before doing
-            // cross-document synthesis.
-            if (documentEnrichment.actionDashboardBlock) parts.push(documentEnrichment.actionDashboardBlock);
-            // Audience + tone classification — register the writer is
-            // using. Sits AFTER the operations dashboard (factual punch
-            // list comes first) and BEFORE cross-document comparison
-            // so the model knows whether documents share a register
-            // before it synthesises across them.
-            if (documentEnrichment.audienceToneBlock) parts.push(documentEnrichment.audienceToneBlock);
-            // Cross-document semantic graph = entity-keyed view across
-            // all files. Sits BEFORE the cross-document comparison
-            // block (which is summary-level) so the model has the raw
-            // entity-mention map to ground its synthesis. Surfaces
-            // monetary conflicts when the same entity is paired with
-            // different amounts across files.
-            if (documentEnrichment.semanticGraphBlock) parts.push(documentEnrichment.semanticGraphBlock);
-            // KPI extractor = quantitative headline metrics with their
-            // period / trend / source sentence. Sits AFTER the entity
-            // graph (so the model has the entity ↔ doc map) and BEFORE
-            // cross-doc comparison so the synthesis can lean on the
-            // KPI list when it answers headline-number questions.
-            if (documentEnrichment.kpisBlock) parts.push(documentEnrichment.kpisBlock);
-            // Risk register = categorised, severity-scored threats with
-            // mitigation flags. Sits next to the KPIs (numbers + risks
-            // are the two operational axes) and BEFORE cross-doc
-            // comparison so the synthesis can lean on the severity-
-            // sorted register when answering "what should we worry
-            // about?".
-            if (documentEnrichment.riskRegisterBlock) parts.push(documentEnrichment.riskRegisterBlock);
-            // Fact-density map = sections ranked by verifiable-anchor
-            // density. Sits AFTER the operational axes (KPIs + risks)
-            // and BEFORE cross-doc comparison so the model knows
-            // WHERE the densest evidence lives before deciding which
-            // section to cite.
-            if (documentEnrichment.factDensityBlock) parts.push(documentEnrichment.factDensityBlock);
-            // Document relationships = pairwise classification
-            // (versions / complementary / conflicting / unrelated).
-            // Sits BEFORE cross-doc comparison so the model knows
-            // which pairs deserve side-by-side analysis vs which to
-            // analyse independently.
-            if (documentEnrichment.relationshipsBlock) parts.push(documentEnrichment.relationshipsBlock);
-            // Section similarity = top section-to-section matches across
-            // files. Sits BEFORE the comparison block so the model has
-            // matching sections anchored by their titles when it
-            // synthesises differences ("compare the scope clauses").
-            if (documentEnrichment.sectionSimilarityBlock) parts.push(documentEnrichment.sectionSimilarityBlock);
-            // Numeric statistics = distribution-shape language
-            // (mean / median / std dev / percentile / CI / p-value).
-            // Sits next to KPIs in spirit but lives later in the
-            // sequence so the model has KPIs + relationships first
-            // and treats this block as the statistical-claim register.
-            if (documentEnrichment.numericStatisticsBlock) parts.push(documentEnrichment.numericStatisticsBlock);
-            // Quality grade = compact letter grade per document over
-            // seven weighted dimensions. Sits BEFORE the comparison
-            // block so the model has the "weight by source quality"
-            // calibration before synthesising across files.
-            if (documentEnrichment.qualityGradeBlock) parts.push(documentEnrichment.qualityGradeBlock);
-            // Titles map = canonical title detected per file. Sits at
-            // the END of the per-file metadata layer so the model can
-            // cite each document by its human title rather than its
-            // filename for the rest of the answer.
-            if (documentEnrichment.titlesBlock) parts.push(documentEnrichment.titlesBlock);
-            // TL;DR = 3-bullet executive summary per file. Sits right
-            // after the titles block so the model can open analytical
-            // answers by quoting the bullets verbatim under each
-            // document's title.
-            if (documentEnrichment.tldrBlock) parts.push(documentEnrichment.tldrBlock);
-            // Sentiment = per-section polarity. Sits next to the TL;DR
-            // so the model has the rhetorical contour (positive lede,
-            // negative risk section, positive close) when it mirrors
-            // the source's tone in the answer.
-            if (documentEnrichment.sentimentBlock) parts.push(documentEnrichment.sentimentBlock);
-            // Key phrases = TF×IDF-light topical anchors. Sits BEFORE
-            // the comparison block so the model has each document's
-            // topical fingerprint when it synthesises across files.
-            if (documentEnrichment.keyPhrasesBlock) parts.push(documentEnrichment.keyPhrasesBlock);
-            // Obligations = binding clauses ("shall", "must", "deberá")
-            // with subject attribution + deadlines. Sits BEFORE the
-            // cross-doc comparison so the model has each party's
-            // commitments anchored when synthesising across files.
-            if (documentEnrichment.obligationsBlock) parts.push(documentEnrichment.obligationsBlock);
-            // Scope & exclusions = explicit "covers X" / "excludes Y"
-            // statements. Sits next to obligations so the model has
-            // the boundary frame ("what's in / out") before any
-            // cross-document synthesis.
-            if (documentEnrichment.scopeExclusionsBlock) parts.push(documentEnrichment.scopeExclusionsBlock);
-            // Stakeholder map = role-based stakeholders by group
-            // (leadership / operations / customer / partner / etc.).
-            // Sits next to obligations + scope so the model has the
-            // "who" frame before any cross-document synthesis.
-            if (documentEnrichment.stakeholderMapBlock) parts.push(documentEnrichment.stakeholderMapBlock);
-            // Jurisdiction = country / currency / regulator /
-            // governing-law signals. Sits next to obligations /
-            // scope / stakeholders so the model has the legal frame
-            // ready before any cross-document synthesis.
-            if (documentEnrichment.jurisdictionBlock) parts.push(documentEnrichment.jurisdictionBlock);
-            // Definitions = formal "X means Y" patterns. Sits next to
-            // jurisdiction / obligations / scope because legal-style
-            // docs lean on definitions; the chat needs them to anchor
-            // every later quote in the document's constrained sense.
-            if (documentEnrichment.definitionsBlock) parts.push(documentEnrichment.definitionsBlock);
-            // Cross-references = internal pointers (Section 4.2, Annex
-            // A). Sits next to definitions so the model can follow
-            // chained clauses inside the document, not just guess at
-            // their targets.
-            if (documentEnrichment.crossReferenceBlock) parts.push(documentEnrichment.crossReferenceBlock);
-            // Pricing & fees = labelled monetary anchors with cadence.
-            // Sits next to the obligations / scope cluster because the
-            // chat needs the commercial register (price + period)
-            // anchored before answering "how much does X cost?".
-            if (documentEnrichment.pricingBlock) parts.push(documentEnrichment.pricingBlock);
-            // Metadata = document-stamped version / dates / author /
-            // signer. Sits next to titles + grade so the model has the
-            // provenance frame before quoting body text.
-            if (documentEnrichment.metadataBlock) parts.push(documentEnrichment.metadataBlock);
-            // Compliance frameworks = regulated standards mentioned
-            // (GDPR / HIPAA / ISO 27001 / SOC 2 / PCI-DSS / SOX, etc.)
-            // with a short summary. Sits next to jurisdiction so the
-            // model has the full regulatory frame ready.
-            if (documentEnrichment.complianceBlock) parts.push(documentEnrichment.complianceBlock);
-            // Warranties = statements of fact a party asserts (vs
-            // obligations which compel future action). Sits in the
-            // legal cluster so the model has the full risk-allocation
-            // frame before answering "what does each party warrant?".
-            if (documentEnrichment.warrantiesBlock) parts.push(documentEnrichment.warrantiesBlock);
-            // Dispute resolution = mechanism + seat / forum. Completes
-            // the legal cluster so the model knows how disagreements
-            // get resolved before any cross-document synthesis.
-            if (documentEnrichment.disputeResolutionBlock) parts.push(documentEnrichment.disputeResolutionBlock);
-            // Indemnification + liability allocation = who pays when
-            // things go wrong. Closes the legal cluster (obligations
-            // + warranties + dispute resolution + indemnification)
-            // before any cross-document synthesis.
-            if (documentEnrichment.indemnificationBlock) parts.push(documentEnrichment.indemnificationBlock);
-            // Acronym expansions = document-stated mappings. Pair-wise
-            // with glossary so the model has both (a) the terms it
-            // should expect to encounter and (b) the document's own
-            // expansions when those are present.
-            if (documentEnrichment.acronymsBlock) parts.push(documentEnrichment.acronymsBlock);
-            // Temporal expressions = relative time anchors. Sits next
-            // to the absolute-date timeline so the model has both
-            // hard dates AND soft horizons (next quarter, end of
-            // year, dentro de 6 meses) when answering planning
-            // questions.
-            if (documentEnrichment.temporalExpressionsBlock) parts.push(documentEnrichment.temporalExpressionsBlock);
-            // Cross-file numeric comparison = leaderboard for shared
-            // concept-tags across files (only fires for 2+ files).
-            // Sits before the high-level comparison block so the
-            // model has the head-to-head number table before its
-            // narrative synthesis.
-            if (documentEnrichment.crossNumericBlock) parts.push(documentEnrichment.crossNumericBlock);
-            // Signature blocks = tail sign-off sections. Sits near the
-            // metadata block so the model has both the document's
-            // declared provenance (version + author at the top) AND
-            // the formal sign-off rows at the tail.
-            if (documentEnrichment.signatureBlocksBlock) parts.push(documentEnrichment.signatureBlocksBlock);
-            // Q&A pairs = FAQ / runbook question→answer mappings.
-            // When the user's question matches one already in the
-            // source, the chat answers from the verbatim pair rather
-            // than re-synthesising.
-            if (documentEnrichment.qaPairsBlock) parts.push(documentEnrichment.qaPairsBlock);
-            // Hypotheses = research / null hypotheses + research
-            // questions. Useful for academic / scientific docs;
-            // empty for non-research files.
-            if (documentEnrichment.hypothesesBlock) parts.push(documentEnrichment.hypothesesBlock);
-            // Recommendations = "we recommend / suggest / advise"
-            // sentences. Sits alongside the operational dashboard so
-            // suggested actions appear next to binding obligations.
-            if (documentEnrichment.recommendationsBlock) parts.push(documentEnrichment.recommendationsBlock);
-            // Assumptions = explicit author premises. Critical for
-            // auditability — the chat must condition claims on these.
-            if (documentEnrichment.assumptionsBlock) parts.push(documentEnrichment.assumptionsBlock);
-            // Conditional clauses = if/then logic the document declares.
-            // Lets the chat answer "what happens if X?" with citeable
-            // trigger sentences rather than inference from prose.
-            if (documentEnrichment.conditionalClausesBlock) parts.push(documentEnrichment.conditionalClausesBlock);
-            // Counter-arguments = sentences that introduce contrast /
-            // objections / caveats. Sits next to discourse so the chat
-            // has both the main argument and its self-stated objections.
-            if (documentEnrichment.counterArgumentsBlock) parts.push(documentEnrichment.counterArgumentsBlock);
-            // Calls-to-action = reader-directed imperatives. Useful
-            // mostly for marketing / sales docs; empty otherwise.
-            if (documentEnrichment.callsToActionBlock) parts.push(documentEnrichment.callsToActionBlock);
-            // Required disclosures = forward-looking / safe-harbour /
-            // risk-warning / conflict-of-interest / not-financial-
-            // advice caveats. Completes the regulated-doc cluster.
-            if (documentEnrichment.disclosuresBlock) parts.push(documentEnrichment.disclosuresBlock);
-            // Fact vs opinion = binary classifier per sentence so the
-            // chat can distinguish "verifiable" from "author's view".
-            if (documentEnrichment.factVsOpinionBlock) parts.push(documentEnrichment.factVsOpinionBlock);
-            // Scenarios = best / worst / base case + sensitivity.
-            // Useful for finance / strategy docs.
-            if (documentEnrichment.scenariosBlock) parts.push(documentEnrichment.scenariosBlock);
-            // Benchmarks = "vs X" / "industry average" / "compared
-            // to". Lets the chat answer "how does X compare?" with
-            // citeable trigger sentences.
-            if (documentEnrichment.benchmarksBlock) parts.push(documentEnrichment.benchmarksBlock);
-            // Goals & targets = explicit objectives / OKRs / targets.
-            // Sits next to recommendations / actions so the chat
-            // distinguishes aspirations from operational TODOs.
-            if (documentEnrichment.goalsTargetsBlock) parts.push(documentEnrichment.goalsTargetsBlock);
-            // SLA terms = quantitative service commitments (uptime /
-            // response / resolution / credit / RPO / RTO). Sits in
-            // the operational cluster so the chat has the firm
-            // numerical commitments ready.
-            if (documentEnrichment.slaTermsBlock) parts.push(documentEnrichment.slaTermsBlock);
-            // Data classification = document-level handling labels.
-            // The chat respects them when deciding how to surface or
-            // echo information.
-            if (documentEnrichment.dataClassificationBlock) parts.push(documentEnrichment.dataClassificationBlock);
-            // Approval workflow = drafted / reviewed / approved /
-            // released / signed stamps with names + dates. Useful
-            // for change-control questions.
-            if (documentEnrichment.approvalWorkflowBlock) parts.push(documentEnrichment.approvalWorkflowBlock);
-            // Executive summary = per-file single-card synthesis
-            // (title + grade + TL;DR + top KPI + top risk + top
-            // obligation). Sits at the END of the per-file block
-            // sequence so the model can use it as a stable opener
-            // for analytical answers.
-            if (documentEnrichment.executiveSummaryBlock) parts.push(documentEnrichment.executiveSummaryBlock);
-            // URLs & links = HTTP(S) hyperlinks with anchor /
-            // context. Useful for any document that references
-            // external resources.
-            if (documentEnrichment.urlsBlock) parts.push(documentEnrichment.urlsBlock);
-            // Contacts = emails / phones / socials / addresses with
-            // both raw + masked variants. The chat respects the
-            // document's data-classification label when echoing.
-            if (documentEnrichment.contactsBlock) parts.push(documentEnrichment.contactsBlock);
-            // Footnotes = marker → body pairs. Lets the chat answer
-            // "what does footnote N say?" by quoting the body
-            // verbatim instead of synthesising.
-            if (documentEnrichment.footnotesBlock) parts.push(documentEnrichment.footnotesBlock);
-            // Embedded tables = caption + header + first N rows of
-            // markdown tables found in the body. Lets the chat quote
-            // "table 3" verbatim instead of summarising.
-            if (documentEnrichment.tablesBlock) parts.push(documentEnrichment.tablesBlock);
-            // Code blocks = fenced ```language … ``` with snippet
-            // preview. Useful for technical / SDK / runbook docs.
-            if (documentEnrichment.codeBlocksBlock) parts.push(documentEnrichment.codeBlocksBlock);
-            // Figure / table refs = visual-artefact pointers with
-            // caption. Routes "what does Figure N show?" to a
-            // citeable list.
-            if (documentEnrichment.figureRefsBlock) parts.push(documentEnrichment.figureRefsBlock);
-            // Checklists = markdown checkbox items with state. Lets
-            // the chat answer "what's pending?" from source-marked
-            // bullets instead of inference.
-            if (documentEnrichment.checklistsBlock) parts.push(documentEnrichment.checklistsBlock);
-            // Identifiers = ISBN / DOI / arXiv / ticker / CVE / etc.
-            // Lets the chat anchor on the source's stated IDs.
-            if (documentEnrichment.identifiersBlock) parts.push(documentEnrichment.identifiersBlock);
-            // Bullet lists = markdown bullet / numbered lists grouped
-            // under their heading. Surfaces source-structured lists.
-            if (documentEnrichment.bulletListsBlock) parts.push(documentEnrichment.bulletListsBlock);
-            // Mermaid diagrams = fenced ```mermaid blocks with type
-            // classification + preview. Routes "what does the diagram
-            // show?" to a structured citeable preview.
-            if (documentEnrichment.mermaidBlock) parts.push(documentEnrichment.mermaidBlock);
-            // Priorities/severity tags = P0..P4, SEV-1..SEV-5, Blocker/
-            // Critical/Major/Minor/Trivial, Urgent, Spanish equivalents.
-            // Routes "what are the critical items?" to a citeable list.
-            if (documentEnrichment.prioritiesBlock) parts.push(documentEnrichment.prioritiesBlock);
-            // Ownership/DRI = Owner / Assignee / Reviewer / Approver /
-            // Stakeholder lines. Routes "who owns this?" to a citeable
-            // list (RACI/DACI/RFC conventions).
-            if (documentEnrichment.ownershipBlock) parts.push(documentEnrichment.ownershipBlock);
-            // Timestamps & durations = ISO 8601 datetimes, epoch s/ms,
-            // HTTP date format, ISO 8601 + human durations. Routes
-            // "when did X happen?" / "what's the SLA?" to a citeable list.
-            if (documentEnrichment.timestampsBlock) parts.push(documentEnrichment.timestampsBlock);
-            // Status / lifecycle = Status: Draft/Approved/Deprecated/etc.,
-            // inline [DRAFT] / (DEPRECATED) callouts, Spanish equivalents.
-            // Routes "is this approved?" / "what's the status?" to a signal.
-            if (documentEnrichment.statusBlock) parts.push(documentEnrichment.statusBlock);
-            // Acceptance criteria = Gherkin scenarios (Given-When-Then in
-            // English + Spanish) + labelled AC bullet lists. Routes
-            // "what are the acceptance criteria?" to citeable structure.
-            if (documentEnrichment.acceptanceCriteriaBlock) parts.push(documentEnrichment.acceptanceCriteriaBlock);
-            // API endpoints = HTTP method + path references (inline,
-            // markdown headers, OpenAPI paths blocks). Routes
-            // "what endpoints does this expose?" to a citeable inventory.
-            if (documentEnrichment.apiEndpointsBlock) parts.push(documentEnrichment.apiEndpointsBlock);
-            // Env vars / config flags = SCREAMING_SNAKE_CASE tokens
-            // referenced as env vars (bare, $/env/process.env prefixed,
-            // .env declarations). Routes "what env vars does this need?".
-            if (documentEnrichment.envVarsBlock) parts.push(documentEnrichment.envVarsBlock);
-            // SQL statements = DDL/DML/DQL/DCL/TCL classification with
-            // target tables. Routes "what tables does this touch?" /
-            // "is there a DDL change?" to a citeable inventory.
-            if (documentEnrichment.sqlBlock) parts.push(documentEnrichment.sqlBlock);
-            // File paths = POSIX/home/project/Windows path references.
-            // Routes "what files does this reference?" to a citeable list.
-            if (documentEnrichment.filePathsBlock) parts.push(documentEnrichment.filePathsBlock);
-            // Cron / scheduling = 5/6/7-field cron + named expressions
-            // (@daily/@hourly/etc.) + K8s schedule: lines.
-            if (documentEnrichment.cronBlock) parts.push(documentEnrichment.cronBlock);
-            // Licenses / copyright = SPDX IDs, SPDX header, "Licensed
-            // under …", Copyright lines, All Rights Reserved.
-            if (documentEnrichment.licensesBlock) parts.push(documentEnrichment.licensesBlock);
-            // Dependencies = npm/pip/cargo/gomod/maven packages with
-            // versions. Routes "what dependencies does this use?".
-            if (documentEnrichment.dependenciesBlock) parts.push(documentEnrichment.dependenciesBlock);
-            // Risk matrix = formal Likelihood × Impact pairings +
-            // Risk Score lines (English + Spanish). Routes "what's
-            // the risk score?" to a citeable matrix.
-            if (documentEnrichment.riskMatrixBlock) parts.push(documentEnrichment.riskMatrixBlock);
-            // Versions / releases = SemVer + labeled lines + release
-            // headers + CalVer. Routes "what version is this?".
-            if (documentEnrichment.versionsBlock) parts.push(documentEnrichment.versionsBlock);
-            // Decision records (ADR) = Decision / Context / Consequences
-            // / Alternatives / Trade-offs / Rationale. Routes "what's
-            // the decision?" / "why?" / "alternatives?".
-            if (documentEnrichment.decisionRecordsBlock) parts.push(documentEnrichment.decisionRecordsBlock);
-            // Domains = bare domain names. Routes "what domains does
-            // this reference?" to a citeable list.
-            if (documentEnrichment.domainsBlock) parts.push(documentEnrichment.domainsBlock);
-            // Currency amounts = monetary amounts with currency tags
-            // (symbol-prefix, ISO-suffix, ISO-prefix). Routes "what
-            // amount?" / "how much?" to a citeable list.
-            if (documentEnrichment.currencyBlock) parts.push(documentEnrichment.currencyBlock);
-            // Percentages = numeric (12%, +15%), word form (12 percent
-            // / por ciento), pp/bps. Routes "what's the rate?".
-            if (documentEnrichment.percentagesBlock) parts.push(documentEnrichment.percentagesBlock);
-            // Citations = academic citations (numeric, bracketed
-            // author-year, parenthetical, et al. in-text) +
-            // References section. Routes "what's cited?".
-            if (documentEnrichment.citationsBlock) parts.push(documentEnrichment.citationsBlock);
-            // Colors = hex/RGB/HSL/Tailwind/named CSS colors.
-            // Routes "what colors / palette?".
-            if (documentEnrichment.colorsBlock) parts.push(documentEnrichment.colorsBlock);
-            // Coordinates = decimal lat/lng, DMS, Plus codes.
-            // Routes "where is this?" / "what coordinates?".
-            if (documentEnrichment.coordinatesBlock) parts.push(documentEnrichment.coordinatesBlock);
-            // Trademark = inline TM/®/℠/© + attributions.
-            if (documentEnrichment.trademarkBlock) parts.push(documentEnrichment.trademarkBlock);
-            // Hashtags / handles = social-style #tag and @user references.
-            if (documentEnrichment.hashtagsBlock) parts.push(documentEnrichment.hashtagsBlock);
-            // Section labels = Section / § / Chapter / Article / Part /
-            // Annex / Appendix / Clause references with Spanish equivs.
-            // Routes "what's Section X?" / "what does Article 5 say?".
-            if (documentEnrichment.sectionLabelsBlock) parts.push(documentEnrichment.sectionLabelsBlock);
-            // Sign-offs = letter/email closings + name. Routes "who signed?".
-            if (documentEnrichment.signoffsBlock) parts.push(documentEnrichment.signoffsBlock);
-            // Hashes = MD5/SHA/BLAKE hex digests. Routes "what's the hash?".
-            if (documentEnrichment.hashesBlock) parts.push(documentEnrichment.hashesBlock);
-            // Coupons = promo/discount/voucher codes. Routes "promo code?".
-            if (documentEnrichment.couponsBlock) parts.push(documentEnrichment.couponsBlock);
-            // File sizes = KB/MB/GB/TB/PB + binary IEC + bandwidth.
-            if (documentEnrichment.fileSizesBlock) parts.push(documentEnrichment.fileSizesBlock);
-            // VCS refs = commit SHAs, PR/issue #, repo, branches, tags.
-            if (documentEnrichment.vcsRefsBlock) parts.push(documentEnrichment.vcsRefsBlock);
-            // Standards = ISO / ANSI / IEEE / RFC / NIST / W3C / EN /
-            // DIN / PCI-DSS / SOC / compliance abbreviations.
-            if (documentEnrichment.standardsBlock) parts.push(documentEnrichment.standardsBlock);
-            // Network = IPv4 / IPv6 (with CIDR) / MAC / ports.
-            if (documentEnrichment.networkBlock) parts.push(documentEnrichment.networkBlock);
-            // HTTP status codes = 1xx-5xx classes. Routes "what status?".
-            if (documentEnrichment.httpStatusBlock) parts.push(documentEnrichment.httpStatusBlock);
-            // Time zones = UTC/GMT offsets, named TZs, IANA IDs.
-            if (documentEnrichment.timezonesBlock) parts.push(documentEnrichment.timezonesBlock);
-            // Math = LaTeX inline / display / environment expressions.
-            if (documentEnrichment.mathBlock) parts.push(documentEnrichment.mathBlock);
-            // Boolean = labeled yes/no/true/false + glyph values.
-            if (documentEnrichment.booleanBlock) parts.push(documentEnrichment.booleanBlock);
-            // TOC = explicit Table-of-Contents sections.
-            if (documentEnrichment.tocBlock) parts.push(documentEnrichment.tocBlock);
-            // HTML attrs = referenced HTML attributes + aria/data.
-            if (documentEnrichment.htmlAttrsBlock) parts.push(documentEnrichment.htmlAttrsBlock);
-            // Blockquotes = markdown > quotes + attributions.
-            if (documentEnrichment.blockquotesBlock) parts.push(documentEnrichment.blockquotesBlock);
-            // Definition lists = term/definition pairs (Markdown DL / dt-dd).
-            if (documentEnrichment.definitionListsBlock) parts.push(documentEnrichment.definitionListsBlock);
-            // TODOs = TODO/FIXME/NOTE/HACK/XXX/WIP/BUG markers.
-            if (documentEnrichment.todosBlock) parts.push(documentEnrichment.todosBlock);
-            // Images = markdown / HTML images + emoji + a11y status.
-            if (documentEnrichment.imagesBlock) parts.push(documentEnrichment.imagesBlock);
-            // Media = audio/video filenames + timecodes + episode markers.
-            if (documentEnrichment.mediaBlock) parts.push(documentEnrichment.mediaBlock);
-            // Language ratio = per-doc multi-language mix.
-            if (documentEnrichment.languageRatioBlock) parts.push(documentEnrichment.languageRatioBlock);
-            // Regex patterns = inline regex literals (JS/Py/backtick).
-            if (documentEnrichment.regexPatternsBlock) parts.push(documentEnrichment.regexPatternsBlock);
-            // File extensions = distribution by category.
-            if (documentEnrichment.fileExtensionsBlock) parts.push(documentEnrichment.fileExtensionsBlock);
-            // Code defs = function/class/type definitions.
-            if (documentEnrichment.codeDefsBlock) parts.push(documentEnrichment.codeDefsBlock);
-            // Tone polarity = positive/negative/neutral/mixed scoring.
-            if (documentEnrichment.tonePolarityBlock) parts.push(documentEnrichment.tonePolarityBlock);
-            // Quantifiers = universal/existential/negative/cardinal scope.
-            if (documentEnrichment.quantifiersBlock) parts.push(documentEnrichment.quantifiersBlock);
-            // Modals = strong/recommended/permitted/possibility/prohibited.
-            if (documentEnrichment.modalsBlock) parts.push(documentEnrichment.modalsBlock);
-            // Negation = density + double-negation patterns.
-            if (documentEnrichment.negationBlock) parts.push(documentEnrichment.negationBlock);
-            // Reading time = per-file word count + time bands.
-            if (documentEnrichment.readingTimeBlock) parts.push(documentEnrichment.readingTimeBlock);
-            // Attributions = "According to X" / "Según X" source phrases.
-            if (documentEnrichment.attributionsBlock) parts.push(documentEnrichment.attributionsBlock);
-            // Comparatives = magnitude/percent/multiplier/vs phrases.
-            if (documentEnrichment.comparativesBlock) parts.push(documentEnrichment.comparativesBlock);
-            // Causal = because/due to/debido a markers.
-            if (documentEnrichment.causalBlock) parts.push(documentEnrichment.causalBlock);
-            // Concession = however/although/sin embargo markers.
-            if (documentEnrichment.concessionBlock) parts.push(documentEnrichment.concessionBlock);
-            // Hedging = perhaps/possibly/quizás softeners.
-            if (documentEnrichment.hedgingBlock) parts.push(documentEnrichment.hedgingBlock);
-            // Intensifiers = very/extremely/muy/extremadamente adverbs.
-            if (documentEnrichment.intensifiersBlock) parts.push(documentEnrichment.intensifiersBlock);
-            // Reporting verbs = said/stated/dijo/afirmó.
-            if (documentEnrichment.reportingBlock) parts.push(documentEnrichment.reportingBlock);
-            // Examples = for example/e.g./por ejemplo/es decir.
-            if (documentEnrichment.examplesBlock) parts.push(documentEnrichment.examplesBlock);
-            // Approximations = about/roughly/aproximadamente hedges.
-            if (documentEnrichment.approximationsBlock) parts.push(documentEnrichment.approximationsBlock);
-            // Questions = interrogative sentences classified by kind.
-            if (documentEnrichment.questionsBlock) parts.push(documentEnrichment.questionsBlock);
-            // Imperatives = commands/instructions (verb whitelist).
-            if (documentEnrichment.imperativesBlock) parts.push(documentEnrichment.imperativesBlock);
-            // In-text definitions = inline "X is Y" / "X means Y" patterns
-            // (distinct from glossary definitions extractor).
-            if (documentEnrichment.inTextDefinitionsBlock) parts.push(documentEnrichment.inTextDefinitionsBlock);
-            // Fiscal year = FY24/Q1/quarter markers.
-            if (documentEnrichment.fiscalYearBlock) parts.push(documentEnrichment.fiscalYearBlock);
-            // Ratios = 3:1 / "3 to 1" / X per Y / fractions.
-            if (documentEnrichment.ratiosBlock) parts.push(documentEnrichment.ratiosBlock);
-            // Ordinals = 1st/first/primero/1º ranking markers.
-            if (documentEnrichment.ordinalsBlock) parts.push(documentEnrichment.ordinalsBlock);
-            // Geo regions = continents/groupings/ISO/countries.
-            if (documentEnrichment.geoRegionsBlock) parts.push(documentEnrichment.geoRegionsBlock);
-            // Tracking = UPS/FedEx/USPS/DHL parcel codes.
-            if (documentEnrichment.trackingBlock) parts.push(documentEnrichment.trackingBlock);
-            // Weather = temperature/precipitation/wind/humidity/climate.
-            if (documentEnrichment.weatherBlock) parts.push(documentEnrichment.weatherBlock);
-            // Scientific notation = E-notation, ×10^, superscript pow-of-ten.
-            if (documentEnrichment.scientificNotationBlock) parts.push(documentEnrichment.scientificNotationBlock);
-            // Taxa = Linnaean binomial nomenclature.
-            if (documentEnrichment.taxaBlock) parts.push(documentEnrichment.taxaBlock);
-            // Chemistry = molecular formulas + element names.
-            if (documentEnrichment.chemistryBlock) parts.push(documentEnrichment.chemistryBlock);
-            // FX rates = currency pair exchange rates.
-            if (documentEnrichment.fxRatesBlock) parts.push(documentEnrichment.fxRatesBlock);
-            // IBAN/SWIFT = international banking codes.
-            if (documentEnrichment.ibanSwiftBlock) parts.push(documentEnrichment.ibanSwiftBlock);
-            // License plates = US/UK/MX/ES/labeled vehicle plates.
-            if (documentEnrichment.licensePlatesBlock) parts.push(documentEnrichment.licensePlatesBlock);
-            // Legal citations = case names + reporters + statutes.
-            if (documentEnrichment.legalCitationsBlock) parts.push(documentEnrichment.legalCitationsBlock);
-            // Social URLs = twitter/instagram/linkedin/github handles.
-            if (documentEnrichment.socialUrlsBlock) parts.push(documentEnrichment.socialUrlsBlock);
-            // Gene/protein symbols = HGNC + p-proteins + mRNA + ENST.
-            if (documentEnrichment.geneProteinBlock) parts.push(documentEnrichment.geneProteinBlock);
-            // Currency symbols standalone = €/$/£/¥/₹/₿ branding.
-            if (documentEnrichment.currencySymbolsBlock) parts.push(documentEnrichment.currencySymbolsBlock);
-            // Phone codes = E.164 + country resolution.
-            if (documentEnrichment.phoneCodesBlock) parts.push(documentEnrichment.phoneCodesBlock);
-            // Postal codes = UK/CA/BR/JP/US/labeled.
-            if (documentEnrichment.postalCodesBlock) parts.push(documentEnrichment.postalCodesBlock);
-            // Addresses = street lines (US/Spanish/PO Box).
-            if (documentEnrichment.addressesBlock) parts.push(documentEnrichment.addressesBlock);
-            // MIME types = IANA Media-Type references.
-            if (documentEnrichment.mimeTypesBlock) parts.push(documentEnrichment.mimeTypesBlock);
-            // UTM params = utm_source/medium/campaign URL tracking.
-            if (documentEnrichment.utmParamsBlock) parts.push(documentEnrichment.utmParamsBlock);
-            // Credit cards (MASKED) = Visa/MC/Amex/Discover/JCB/Diners with Luhn.
-            if (documentEnrichment.creditCardsBlock) parts.push(documentEnrichment.creditCardsBlock);
-            // SSN-style PII (MASKED) = US SSN / MX CURP / ES DNI / CA SIN / UK NINO / BR CPF.
-            if (documentEnrichment.ssnPiiBlock) parts.push(documentEnrichment.ssnPiiBlock);
-            // API keys (MASKED) = OpenAI/GitHub/AWS/Stripe/Slack/Bearer/JWT.
-            if (documentEnrichment.apiKeysBlock) parts.push(documentEnrichment.apiKeysBlock);
-            // HTTP methods census = aggregate counts of GET/POST/PUT/etc.
-            if (documentEnrichment.httpMethodsBlock) parts.push(documentEnrichment.httpMethodsBlock);
-            // Container refs = Docker / OCI image references.
-            if (documentEnrichment.containerRefsBlock) parts.push(documentEnrichment.containerRefsBlock);
-            // K8s refs = apiVersion / kind / namespace / kubectl.
-            if (documentEnrichment.k8sRefsBlock) parts.push(documentEnrichment.k8sRefsBlock);
-            // Metrics = Prometheus-style metric names with type.
-            if (documentEnrichment.metricsBlock) parts.push(documentEnrichment.metricsBlock);
-            // OAuth scopes census = read:user, users:read, Google URL, OIDC.
-            if (documentEnrichment.oauthScopesBlock) parts.push(documentEnrichment.oauthScopesBlock);
-            // CSP directives = default-src/script-src/frame-ancestors values.
-            if (documentEnrichment.cspDirectivesBlock) parts.push(documentEnrichment.cspDirectivesBlock);
-            // Math operators = ≠ ≤ ≥ ∈ ∀ ∃ → ⇒ etc. Unicode symbols.
-            if (documentEnrichment.mathOperatorsBlock) parts.push(documentEnrichment.mathOperatorsBlock);
-            // SPDX complex = "MIT OR Apache-2.0", "Apache-2.0 WITH LLVM-exception".
-            if (documentEnrichment.spdxComplexBlock) parts.push(documentEnrichment.spdxComplexBlock);
-            // Feature flag keys (LaunchDarkly / GrowthBook / Split / Unleash / PostHog / hooks).
-            if (documentEnrichment.featureFlagsBlock) parts.push(documentEnrichment.featureFlagsBlock);
-            // Set-Cookie attributes (HttpOnly, Secure, SameSite, Max-Age, Partitioned).
-            if (documentEnrichment.cookieAttrsBlock) parts.push(documentEnrichment.cookieAttrsBlock);
-            // OpenTelemetry trace / span IDs (W3C / GCP / AWS X-Ray / B3) — MASKED.
-            if (documentEnrichment.otelTraceBlock) parts.push(documentEnrichment.otelTraceBlock);
-            // Cloud resource IDs (AWS ARN / GCP / Azure) — account IDs MASKED.
-            if (documentEnrichment.cloudArnsBlock) parts.push(documentEnrichment.cloudArnsBlock);
-            // AI / ML model identifiers (OpenAI, Anthropic, Google, Meta, Mistral, DeepSeek, Qwen).
-            if (documentEnrichment.mlModelsBlock) parts.push(documentEnrichment.mlModelsBlock);
-            // Database connection strings (postgres/mysql/mongodb/redis) — passwords MASKED.
-            if (documentEnrichment.dbConnStringsBlock) parts.push(documentEnrichment.dbConnStringsBlock);
-            // GraphQL operations: query / mutation / subscription / fragment names.
-            if (documentEnrichment.graphqlOpsBlock) parts.push(documentEnrichment.graphqlOpsBlock);
-            // gRPC / protobuf references: package / service / rpc / wire paths.
-            if (documentEnrichment.grpcRefsBlock) parts.push(documentEnrichment.grpcRefsBlock);
-            // Stack-trace frames (JS / Python / Java / Go / Ruby) — error provenance.
-            if (documentEnrichment.stackTracesBlock) parts.push(documentEnrichment.stackTracesBlock);
-            // Deployment environment labels (prod/staging/dev/qa/sandbox/uat).
-            if (documentEnrichment.envNamesBlock) parts.push(documentEnrichment.envNamesBlock);
-            // Test framework blocks: describe/it/test/before/after, pytest, JUnit, go-test.
-            if (documentEnrichment.testBlocksBlock) parts.push(documentEnrichment.testBlocksBlock);
-            // Git commit SHAs — short (7-12) / medium / full (40).
-            if (documentEnrichment.gitShasBlock) parts.push(documentEnrichment.gitShasBlock);
-            // Cloud storage paths: s3:// / gs:// / abfs:// / wasb:// / hdfs://.
-            if (documentEnrichment.cloudStorageBlock) parts.push(documentEnrichment.cloudStorageBlock);
-            // Core Web Vitals (LCP / FID / INP / CLS / TTFB / FCP / TBT) with bucket classification.
-            if (documentEnrichment.webVitalsBlock) parts.push(documentEnrichment.webVitalsBlock);
-            // ARIA / a11y markers: role / aria-* / alt / tabindex.
-            if (documentEnrichment.ariaA11yBlock) parts.push(documentEnrichment.ariaA11yBlock);
-            // I18n keys: t() / I18n.t() / $t() / formatMessage / translate pipe.
-            if (documentEnrichment.i18nKeysBlock) parts.push(documentEnrichment.i18nKeysBlock);
-            // CI/CD build IDs (GHA / Jenkins / CircleCI / GitLab / Buildkite / Azure).
-            if (documentEnrichment.ciBuildIdsBlock) parts.push(documentEnrichment.ciBuildIdsBlock);
-            // User-Agent strings classified browser/mobile/bot/library.
-            if (documentEnrichment.userAgentsBlock) parts.push(documentEnrichment.userAgentsBlock);
-            // CIDR network ranges classified private/public/loopback/multicast.
-            if (documentEnrichment.cidrRangesBlock) parts.push(documentEnrichment.cidrRangesBlock);
-            // HTTP cache headers (Cache-Control, ETag, Last-Modified, Expires, Pragma, Vary, Age).
-            if (documentEnrichment.cacheHeadersBlock) parts.push(documentEnrichment.cacheHeadersBlock);
-            // GitHub references: owner/repo#N, GH-N, repo URLs, issue/PR URLs, @mentions.
-            if (documentEnrichment.githubRefsBlock) parts.push(documentEnrichment.githubRefsBlock);
-            // APM / observability tool refs (Sentry / Datadog / New Relic / Honeycomb / Bugsnag / Rollbar / PagerDuty).
-            if (documentEnrichment.apmRefsBlock) parts.push(documentEnrichment.apmRefsBlock);
-            // Attack pattern signatures (SQLi / XSS / LFI / cmdi / SSRF / Log4Shell / SSTI) for defensive triage.
-            if (documentEnrichment.attackPatternsBlock) parts.push(documentEnrichment.attackPatternsBlock);
-            // Webhook URLs (Slack/Discord/Teams/GitHub/generic) — tokens MASKED.
-            if (documentEnrichment.webhookUrlsBlock) parts.push(documentEnrichment.webhookUrlsBlock);
-            // SSH key fingerprints (SHA256 / MD5) and key blobs — MASKED.
-            if (documentEnrichment.sshFingerprintsBlock) parts.push(documentEnrichment.sshFingerprintsBlock);
-            // NPM package references (versioned, JSON deps, protocols, require/import).
-            if (documentEnrichment.npmRefsBlock) parts.push(documentEnrichment.npmRefsBlock);
-            // Request correlation IDs (X-Request-Id / CF-Ray / X-Amzn-RequestId etc) — MASKED.
-            if (documentEnrichment.correlationIdsBlock) parts.push(documentEnrichment.correlationIdsBlock);
-            // Payment object IDs (Stripe pi_/ch_/sub_/cus_/in_, PayPal PAY-, Square sq0_) — secrets MASKED.
-            if (documentEnrichment.paymentIdsBlock) parts.push(documentEnrichment.paymentIdsBlock);
-            // Email headers (From / To / Cc / Subject / Date / Message-Id / X-Mailer) — addresses masked.
-            if (documentEnrichment.emailHeadersBlock) parts.push(documentEnrichment.emailHeadersBlock);
-            // iCal VEVENT blocks: SUMMARY / DTSTART / DTEND / LOCATION / ATTENDEE / RRULE.
-            if (documentEnrichment.icalEventsBlock) parts.push(documentEnrichment.icalEventsBlock);
-            // Markdown / TOML / JSON frontmatter — top-level metadata keys.
-            if (documentEnrichment.frontmatterBlock) parts.push(documentEnrichment.frontmatterBlock);
-            // Pull quote attributions (dash, parenthetical, "said X").
-            if (documentEnrichment.pullQuotesBlock) parts.push(documentEnrichment.pullQuotesBlock);
-            // GitHub Actions step refs: uses: action@ref with official/community/local/docker classification.
-            if (documentEnrichment.ghaStepsBlock) parts.push(documentEnrichment.ghaStepsBlock);
-            // Terraform / HCL refs: resource, data, module, variable, output, cross-refs.
-            if (documentEnrichment.terraformRefsBlock) parts.push(documentEnrichment.terraformRefsBlock);
-            // Helm chart refs: install/upgrade commands, repo add, chart field, Chart.yaml name+version.
-            if (documentEnrichment.helmRefsBlock) parts.push(documentEnrichment.helmRefsBlock);
-            // Natural-language schedules ("every Monday at 9am", "every 15 minutes", "daily", "biweekly").
-            if (documentEnrichment.naturalSchedulesBlock) parts.push(documentEnrichment.naturalSchedulesBlock);
-            // Chat platform permalinks (Slack/Discord/Notion/Teams/Telegram).
-            if (documentEnrichment.chatPermalinksBlock) parts.push(documentEnrichment.chatPermalinksBlock);
-            // PM ticket IDs (Jira/Linear/Asana/Monday/Trello/ClickUp/Shortcut) — with reserved-word filter.
-            if (documentEnrichment.pmTicketsBlock) parts.push(documentEnrichment.pmTicketsBlock);
-            // SLA / SLO targets: uptime %, p99 latency, error rate, throughput, RPO/RTO.
-            if (documentEnrichment.slaTargetsBlock) parts.push(documentEnrichment.slaTargetsBlock);
-            // TLD census (generic/sponsored/new-gtld/country/other).
-            if (documentEnrichment.tldsBlock) parts.push(documentEnrichment.tldsBlock);
-            // Stock tickers ($AAPL / NYSE:TSLA / ISIN US0378331005) + contextual "shares of X".
-            if (documentEnrichment.stockTickersBlock) parts.push(documentEnrichment.stockTickersBlock);
-            // Hardware specs (cores / CPU brand / RAM / storage / GPU / network / arch).
-            if (documentEnrichment.hardwareSpecsBlock) parts.push(documentEnrichment.hardwareSpecsBlock);
-            // Bandwidth & volume units (Gbps / PB / rps / events per day).
-            if (documentEnrichment.bandwidthUnitsBlock) parts.push(documentEnrichment.bandwidthUnitsBlock);
-            // Shipping tracking numbers (UPS / Amazon / USPS / DHL / FedEx / Canada Post) — MASKED.
-            if (documentEnrichment.trackingNumbersBlock) parts.push(documentEnrichment.trackingNumbersBlock);
-            // Rate-limit headers (X-RateLimit-Limit/Remaining/Reset, Retry-After, RFC 8030 RateLimit).
-            if (documentEnrichment.rateLimitHeadersBlock) parts.push(documentEnrichment.rateLimitHeadersBlock);
-            // Crypto wallet addresses (BTC / ETH / SOL / ENS / TRON) — MASKED first-6…last-4.
-            if (documentEnrichment.cryptoWalletsBlock) parts.push(documentEnrichment.cryptoWalletsBlock);
-            // Security / vulnerability IDs (CVE / CWE / GHSA / OSV / RHSA / DSA / CAPEC / CVSS).
-            if (documentEnrichment.cveIdsBlock) parts.push(documentEnrichment.cveIdsBlock);
-            // Media timestamps (HH:MM:SS bracketed/parenthesised + SRT/VTT ranges).
-            if (documentEnrichment.mediaTimestampsBlock) parts.push(documentEnrichment.mediaTimestampsBlock);
-            // Linux signals (SIGTERM/SIGKILL/SIGINT/SIGSEGV via name, kill -N, "signal: N").
-            if (documentEnrichment.linuxSignalsBlock) parts.push(documentEnrichment.linuxSignalsBlock);
-            // Shell exit codes with standard descriptions (130 SIGINT, 137 SIGKILL, 143 SIGTERM, etc).
-            if (documentEnrichment.exitCodesBlock) parts.push(documentEnrichment.exitCodesBlock);
-            // Network ports (well-known services: ssh/http/https/postgres/redis/k8s-api/etc).
-            if (documentEnrichment.networkPortsBlock) parts.push(documentEnrichment.networkPortsBlock);
-            // Linux distros (Ubuntu/Debian/Alpine/RHEL/Rocky/AlmaLinux/Fedora/Amazon Linux with version).
-            if (documentEnrichment.linuxDistrosBlock) parts.push(documentEnrichment.linuxDistrosBlock);
-            // Lifecycle phases (alpha/beta/RC/GA/deprecated/EOL/sunset) — bare + version-attached.
-            if (documentEnrichment.lifecyclePhasesBlock) parts.push(documentEnrichment.lifecyclePhasesBlock);
-            // Project / operation codenames (Project Apollo, Operation Nightfall, codename Phoenix).
-            if (documentEnrichment.projectCodenamesBlock) parts.push(documentEnrichment.projectCodenamesBlock);
-            // Risk / severity levels (Critical/High/Medium/Low/Info + P0..P4 + Sev0..Sev5).
-            if (documentEnrichment.riskLevelsBlock) parts.push(documentEnrichment.riskLevelsBlock);
-            // SaaS / business metrics (ARR/MRR/CAC/LTV/churn/NRR/DAU/MAU/NPS/D7 retention).
-            if (documentEnrichment.saasMetricsBlock) parts.push(documentEnrichment.saasMetricsBlock);
-            // Recipe measurements (cup/tbsp/tsp/g/oz/lb + °F/°C + gas mark + cook time).
-            if (documentEnrichment.recipeMeasurementsBlock) parts.push(documentEnrichment.recipeMeasurementsBlock);
-            // ISO language tags / BCP-47 (en-US / es-MX / zh-Hans-CN with script).
-            if (documentEnrichment.isoLangsBlock) parts.push(documentEnrichment.isoLangsBlock);
-            // PR review states (LGTM, requested changes, dismissed, nit, FYI, +1/-1).
-            if (documentEnrichment.prReviewStatesBlock) parts.push(documentEnrichment.prReviewStatesBlock);
-            // Pricing tiers (Free/Pro/Business/Enterprise + billing cadence + trial periods).
-            if (documentEnrichment.pricingTiersBlock) parts.push(documentEnrichment.pricingTiersBlock);
-            // arXiv preprint IDs (new YYMM.NNNNN, old subject/NNNNNNN, URL + version suffix).
-            if (documentEnrichment.arxivIdsBlock) parts.push(documentEnrichment.arxivIdsBlock);
-            // DOI identifiers (10.NNNN/... bare, labeled, URL, dx.doi.org legacy).
-            if (documentEnrichment.doiIdsBlock) parts.push(documentEnrichment.doiIdsBlock);
-            // Research author IDs (ORCID, ResearcherID, Scopus, Google Scholar).
-            if (documentEnrichment.orcidIdsBlock) parts.push(documentEnrichment.orcidIdsBlock);
-            // Wikipedia / Wikidata / MediaWiki [[link]] / DBPedia references.
-            if (documentEnrichment.wikiRefsBlock) parts.push(documentEnrichment.wikiRefsBlock);
-            // NIH / NCBI biomedical IDs (PMID / PMC / NM_/NP_ accessions / NCT trials / dbSNP rs).
-            if (documentEnrichment.pubmedIdsBlock) parts.push(documentEnrichment.pubmedIdsBlock);
-            // Cloud service accounts (GCP iam.gserviceaccount.com, GitHub Apps[bot], Azure AD SPs) — MASKED.
-            if (documentEnrichment.serviceAccountsBlock) parts.push(documentEnrichment.serviceAccountsBlock);
-            // Vehicle Identification Numbers (VINs) — MASKED first-3 (WMI) + last-4 only.
-            if (documentEnrichment.vinNumbersBlock) parts.push(documentEnrichment.vinNumbersBlock);
-            // Emoji shortcodes + unicode emojis with sentiment classification.
-            if (documentEnrichment.emojiShortcodesBlock) parts.push(documentEnrichment.emojiShortcodesBlock);
-            // BibTeX / BibLaTeX bibliographic entries (article/book/inproceedings/etc).
-            if (documentEnrichment.bibtexEntriesBlock) parts.push(documentEnrichment.bibtexEntriesBlock);
-            // LaTeX commands: \section / \cite / \ref / environments / packages / math mode.
-            if (documentEnrichment.latexCommandsBlock) parts.push(documentEnrichment.latexCommandsBlock);
-            // Programming languages with version (30+ langs across compiled/scripting/jvm/etc).
-            if (documentEnrichment.progLangsBlock) parts.push(documentEnrichment.progLangsBlock);
-            // Compliance frameworks (GDPR / HIPAA / PCI DSS / SOC 2 / FedRAMP / NIST CSF / EU AI Act / etc).
-            if (documentEnrichment.complianceRefsBlock) parts.push(documentEnrichment.complianceRefsBlock);
-            // TLS cipher suites (TLS 1.3 / modern / legacy / weak classification).
-            if (documentEnrichment.tlsCiphersBlock) parts.push(documentEnrichment.tlsCiphersBlock);
-            // DNS records (A/AAAA/CNAME/MX/TXT/SOA/NS/SRV/CAA/PTR with zone-file + prose).
-            if (documentEnrichment.dnsRecordsBlock) parts.push(documentEnrichment.dnsRecordsBlock);
-            // Email auth (SPF / DKIM / DMARC / BIMI) — DKIM keys MASKED.
-            if (documentEnrichment.emailAuthBlock) parts.push(documentEnrichment.emailAuthBlock);
-            // OpenAPI / Swagger spec keys (version / paths / operationIds / $ref schemas / security).
-            if (documentEnrichment.openapiKeysBlock) parts.push(documentEnrichment.openapiKeysBlock);
-            // Kafka references (topic / consumer-group / partition / offset / kafka-* commands / bootstrap.servers).
-            if (documentEnrichment.kafkaRefsBlock) parts.push(documentEnrichment.kafkaRefsBlock);
-            // ANSI escape codes (SGR colors/styles, CSI cursor, OSC) — decoded.
-            if (documentEnrichment.ansiEscapesBlock) parts.push(documentEnrichment.ansiEscapesBlock);
-            // SQL window functions + CTEs + analytical aggregates + frame specs.
-            if (documentEnrichment.sqlWindowsBlock) parts.push(documentEnrichment.sqlWindowsBlock);
-            // WebSocket markers (ws/wss URLs, Sec-WebSocket-* headers, opcodes, subprotocols).
-            if (documentEnrichment.websocketMarkersBlock) parts.push(documentEnrichment.websocketMarkersBlock);
-            // ISO 8601 durations (PT1H30M, P3DT12H, P1Y6M) with seconds computation.
-            if (documentEnrichment.isoDurationsBlock) parts.push(documentEnrichment.isoDurationsBlock);
-            // Browser support matrix (Chrome/Firefox/Safari/Edge/iOS/Android version requirements).
-            if (documentEnrichment.browserSupportBlock) parts.push(documentEnrichment.browserSupportBlock);
-            // Number bases: 0x hex / 0b binary / 0o octal / 0NNN legacy / 1e8 exp.
-            if (documentEnrichment.numberBasesBlock) parts.push(documentEnrichment.numberBasesBlock);
-            // DMS / DDM geographic coordinates + UTM / MGRS military grids.
-            if (documentEnrichment.dmsCoordsBlock) parts.push(documentEnrichment.dmsCoordsBlock);
-            // Container registries (GCR / GAR / ECR / GHCR / Docker Hub / Quay / ACR) with digests MASKED.
-            if (documentEnrichment.containerRegistriesBlock) parts.push(documentEnrichment.containerRegistriesBlock);
-            // WKT geometry literals (POINT / LINESTRING / POLYGON / MULTI* / GEOMETRYCOLLECTION).
-            if (documentEnrichment.wktGeometryBlock) parts.push(documentEnrichment.wktGeometryBlock);
-            // Markdown reference-style link defs + footnotes + in-text usage.
-            if (documentEnrichment.mdRefLinksBlock) parts.push(documentEnrichment.mdRefLinksBlock);
-            // Messenger bot API tokens (Telegram / Slack / Discord) — ALWAYS MASKED.
-            if (documentEnrichment.botTokensBlock) parts.push(documentEnrichment.botTokensBlock);
-            // Cargo (Rust) packages: inline/table/Cargo.lock with workspace/git/path source.
-            if (documentEnrichment.cargoPackagesBlock) parts.push(documentEnrichment.cargoPackagesBlock);
-            // Go modules: module/require/replace/retract/import + pseudo-version detection.
-            if (documentEnrichment.goModulesBlock) parts.push(documentEnrichment.goModulesBlock);
-            // Maven/Gradle coordinates: GAV strings, pom.xml, Gradle string/map deps, Maven Central URLs.
-            if (documentEnrichment.mavenCoordsBlock) parts.push(documentEnrichment.mavenCoordsBlock);
-            // Python pip requirements: exact/min/max/compatible/exclude + markers + extras + VCS + editable.
-            if (documentEnrichment.pipReqsBlock) parts.push(documentEnrichment.pipReqsBlock);
-            // PHP Composer packages (vendor/package with caret/tilde/exact constraints + lock).
-            if (documentEnrichment.composerPkgsBlock) parts.push(documentEnrichment.composerPkgsBlock);
-            // .NET NuGet packages (PackageReference / packages.config / dotnet add / paket).
-            if (documentEnrichment.nugetPkgsBlock) parts.push(documentEnrichment.nugetPkgsBlock);
-            // Ruby gems (Gemfile / gemspec / Gemfile.lock with pessimistic ~&gt; constraints).
-            if (documentEnrichment.gemPkgsBlock) parts.push(documentEnrichment.gemPkgsBlock);
-            // Elixir Hex packages (mix.exs inline + table form with git/path/github sources).
-            if (documentEnrichment.hexPkgsBlock) parts.push(documentEnrichment.hexPkgsBlock);
-            // SVG path d="..." commands with decoded names (moveto / lineto / cubic-bezier / arc / etc).
-            if (documentEnrichment.svgPathCmdsBlock) parts.push(documentEnrichment.svgPathCmdsBlock);
-            // GeoJSON structure markers (type: Feature/Point/Polygon/etc + coordinates/properties/bbox/crs).
-            if (documentEnrichment.geojsonBlock) parts.push(documentEnrichment.geojsonBlock);
-            // PWA Web App Manifest fields (name / display / start_url / theme_color / icons / service worker).
-            if (documentEnrichment.pwaManifestBlock) parts.push(documentEnrichment.pwaManifestBlock);
-            // Browser Permissions / capability APIs (geolocation / media / clipboard / bluetooth / USB / wake lock).
-            if (documentEnrichment.permissionsApiBlock) parts.push(documentEnrichment.permissionsApiBlock);
-            // Serverless function entries (AWS Lambda / GCF / Cloud Run / Azure Functions / Cloudflare Workers / Vercel api routes).
-            if (documentEnrichment.serverlessFnsBlock) parts.push(documentEnrichment.serverlessFnsBlock);
-            // DB migration filenames (Flyway / Rails / Knex / Django / Goose / Alembic / Prisma / Sqitch).
-            if (documentEnrichment.dbMigrationsBlock) parts.push(documentEnrichment.dbMigrationsBlock);
-            // ESLint / Biome / Prettier rule references (disable directives, rule configs, severity).
-            if (documentEnrichment.eslintRulesBlock) parts.push(documentEnrichment.eslintRulesBlock);
-            // Build / bundler tool references (webpack / vite / rollup / esbuild / parcel / turbopack / swc / babel / tsc).
-            if (documentEnrichment.buildToolsBlock) parts.push(documentEnrichment.buildToolsBlock);
-            // JWT claims (iss / sub / aud / exp / scope / roles / email + OIDC profile claims, values masked).
-            if (documentEnrichment.jwtClaimsBlock) parts.push(documentEnrichment.jwtClaimsBlock);
-            // SRI hashes (integrity="sha256-/sha384-/sha512-..." on script/link tags, hashes masked).
-            if (documentEnrichment.sriHashesBlock) parts.push(documentEnrichment.sriHashesBlock);
-            // JSON Schema keywords ($schema / type / required / oneOf / properties / items / format).
-            if (documentEnrichment.jsonSchemaBlock) parts.push(documentEnrichment.jsonSchemaBlock);
-            // Prisma schema constructs (model / enum / datasource / generator / @id / @unique / @relation).
-            if (documentEnrichment.prismaSchemaBlock) parts.push(documentEnrichment.prismaSchemaBlock);
-            // GraphQL fragments / spreads / directives / type system (fragment X on Y, ...spread, @include, type/interface/enum).
-            if (documentEnrichment.graphqlFragmentsBlock) parts.push(documentEnrichment.graphqlFragmentsBlock);
-            // CSS custom properties (--var declarations, var() references, @property at-rule).
-            if (documentEnrichment.cssVarsBlock) parts.push(documentEnrichment.cssVarsBlock);
-            // Docker Compose service definitions (services / image / ports / depends_on / healthcheck / build).
-            if (documentEnrichment.composeServicesBlock) parts.push(documentEnrichment.composeServicesBlock);
-            // Regex literal patterns + flag analysis (g/i/m/s/u/y/d) + feature detection (lookaround / named groups).
-            if (documentEnrichment.regexFlagsBlock) parts.push(documentEnrichment.regexFlagsBlock);
-            // Vue SFC structure (template/script/style/i18n blocks, setup, scoped, composition API, defineProps/Emits, v-* directives).
-            if (documentEnrichment.vueSfcBlock) parts.push(documentEnrichment.vueSfcBlock);
-            // Astro components (frontmatter fences, Astro.props/url, getStaticPaths, client:* directives, slots, getCollection).
-            if (documentEnrichment.astroBlock) parts.push(documentEnrichment.astroBlock);
-            // E2E test framework calls (Cypress cy.X / Playwright page.X / WebdriverIO browser.X / describe/it/beforeEach).
-            if (documentEnrichment.e2eTestsBlock) parts.push(documentEnrichment.e2eTestsBlock);
-            // MSW mock handlers (rest.X v1 / http.X v2 / graphql.X / setupServer/Worker / HttpResponse / ctx.json).
-            if (documentEnrichment.mswHandlersBlock) parts.push(documentEnrichment.mswHandlersBlock);
-            // GitHub Actions workflow constructs (jobs / runs-on / uses / secrets-masked / permissions / concurrency / cancel-in-progress).
-            if (documentEnrichment.ghWorkflowsBlock) parts.push(documentEnrichment.ghWorkflowsBlock);
-            // JSON-LD structured data (@context / @type / @id / @graph + schema.org properties).
-            if (documentEnrichment.jsonLdBlock) parts.push(documentEnrichment.jsonLdBlock);
-            // Tailwind CSS utility classes (spacing/color/layout/typography/responsive prefixes/variants).
-            if (documentEnrichment.tailwindBlock) parts.push(documentEnrichment.tailwindBlock);
-            // MongoDB operators (stages $match/$group/$lookup, accumulators $sum/$avg, query $gte/$or, methods .aggregate/.find).
-            if (documentEnrichment.mongoAggBlock) parts.push(documentEnrichment.mongoAggBlock);
-            // Helm chart constructs (image.repository, replicaCount, resources, .Values.X templates, .Chart.X, .Release.X).
-            if (documentEnrichment.helmBlock) parts.push(documentEnrichment.helmBlock);
-            // Vitest / Jest test framework (describe/test/it + matchers + mocks + snapshot detection + framework classifier).
-            if (documentEnrichment.vitestBlock) parts.push(documentEnrichment.vitestBlock);
-            // MJML email template (mj-section/column/text/button/image + href/src/font + style block counts).
-            if (documentEnrichment.mjmlBlock) parts.push(documentEnrichment.mjmlBlock);
-            // Stripe API objects (customer/pi/charge/sub/price IDs MASKED, stripe.X resources, methods, webhook event names).
-            if (documentEnrichment.stripeBlock) parts.push(documentEnrichment.stripeBlock);
-            // Terraform / HCL constructs (variable/output/resource/data/module/locals + var.X / module.X refs + meta-args + required_providers).
-            if (documentEnrichment.terraformVarsBlock) parts.push(documentEnrichment.terraformVarsBlock);
-            // OpenAPI security schemes (http bearer/basic, apiKey in:header/cookie, oauth2 flows + scopes, openIdConnect).
-            if (documentEnrichment.openapiSecurityBlock) parts.push(documentEnrichment.openapiSecurityBlock);
-            // Kubernetes manifests (apiVersion/kind whitelisted, metadata.name/namespace, spec.replicas, image, ports, resource limits).
-            if (documentEnrichment.k8sResourcesBlock) parts.push(documentEnrichment.k8sResourcesBlock);
-            // CSS animations & at-rules (@keyframes, animation/transition shorthand, timing functions, @media/@supports/@container).
-            if (documentEnrichment.cssAnimBlock) parts.push(documentEnrichment.cssAnimBlock);
-            // Storybook CSF (default meta + title/component + story exports + args/argTypes/parameters/decorators/play + @storybook imports).
-            if (documentEnrichment.storybookBlock) parts.push(documentEnrichment.storybookBlock);
-            // Sentry SDK (init/captureException/captureMessage/addBreadcrumb/setTag/setUser, integrations, levels, DSN-masked).
-            if (documentEnrichment.sentryBlock) parts.push(documentEnrichment.sentryBlock);
-            // NATS / JetStream (publish/subscribe/request, subjects with wildcards, stream names, durable consumers, policies, headers).
-            if (documentEnrichment.natsBlock) parts.push(documentEnrichment.natsBlock);
-            // package.json structure (meta, scripts with masked bodies, dep counts + samples, engines, workspaces).
-            if (documentEnrichment.pkgJsonBlock) parts.push(documentEnrichment.pkgJsonBlock);
-            // Redis commands by category (string/hash/list/set/zset/stream/pubsub/script/server/pipeline + channels).
-            if (documentEnrichment.redisBlock) parts.push(documentEnrichment.redisBlock);
-            // Nginx config (server blocks, location, upstream, listen, proxy_pass, SSL, routing, rate limits, logs).
-            if (documentEnrichment.nginxBlock) parts.push(documentEnrichment.nginxBlock);
-            // OpenTelemetry (trace.getTracer, span ops, SpanKind/SpanStatus, semantic attrs, meters, propagators, instrumentations).
-            if (documentEnrichment.otelBlock) parts.push(documentEnrichment.otelBlock);
-            // Webpack Module Federation (ModuleFederationPlugin, remotes, exposes, shared, shareScope, __webpack_init_sharing__).
-            if (documentEnrichment.moduleFederationBlock) parts.push(documentEnrichment.moduleFederationBlock);
-            // Drizzle ORM (pgTable/mysqlTable/sqliteTable + column types + constraints + relations + db.select/insert/update/delete + indexes).
-            if (documentEnrichment.drizzleBlock) parts.push(documentEnrichment.drizzleBlock);
-            // Twilio API (SIDs MASKED by prefix type, twilio.X resources, methods, TwiML verbs, X-Twilio-Signature).
-            if (documentEnrichment.twilioBlock) parts.push(documentEnrichment.twilioBlock);
-            // AWS SDK v3 (Client/Command classes, send(), @aws-sdk/* imports, regions, ARNs with account masking, presigned URLs).
-            if (documentEnrichment.awsSdkBlock) parts.push(documentEnrichment.awsSdkBlock);
-            // OAuth 2.0 / OIDC flows (grant_type/response_type, PKCE, redirect_uri, client_id MASKED, scopes, endpoints, errors).
-            if (documentEnrichment.oauthFlowsBlock) parts.push(documentEnrichment.oauthFlowsBlock);
-            // GraphQL clients (Apollo/urql/Relay/graphql-request, useQuery/useMutation hooks, gql tagged templates classified by op).
-            if (documentEnrichment.gqlClientsBlock) parts.push(documentEnrichment.gqlClientsBlock);
-            // Webhook signature verification (Stripe/GitHub/Slack/Twilio/Shopify/Discord headers + HMAC primitives + timingSafeEqual).
-            if (documentEnrichment.webhookSigsBlock) parts.push(documentEnrichment.webhookSigsBlock);
-            // BullMQ / Bull job queues (Queue/Worker/QueueEvents/FlowProducer, job ops, options, event listeners, cron).
-            if (documentEnrichment.bullmqBlock) parts.push(documentEnrichment.bullmqBlock);
-            // Web Crypto API (crypto.subtle ops, algorithms AES-GCM/ECDSA/RSA-OAEP, hashes, curves, key formats/usages).
-            if (documentEnrichment.webCryptoBlock) parts.push(documentEnrichment.webCryptoBlock);
-            // Cross-document synthesis only fires for ≥2 files; sits next to
-            // insights so the model sees aggregate truth before per-file detail.
-            if (documentEnrichment.comparisonBlock) parts.push(documentEnrichment.comparisonBlock);
-            // Quality assurance scorecard — coverage / breadth / coherence
-            // of the extractor pipeline. Sits before the directive so the
-            // model self-calibrates ("I'm at 38% coverage, here's what I
-            // have evidence for") instead of hallucinating completeness.
-            if (documentEnrichment.qualityBlock) parts.push(documentEnrichment.qualityBlock);
-            // Deep analysis = sentence-level claims/actions/decisions/risks.
-            // Sits AFTER quality (so the model sees coverage caveat first)
-            // and BEFORE the directive (so the model has concrete semantic
-            // anchors when it commits to the recipe).
-            if (documentEnrichment.deepAnalysisBlock) parts.push(documentEnrichment.deepAnalysisBlock);
-            // Quotes & citations — verbatim language + bibliographic
-            // markers. Sits AFTER the deep-analysis (claims are
-            // paraphrasable summaries; quotes are literal) and BEFORE
-            // the directive so the model can route literal-quote and
-            // source-trace questions to this block directly.
-            if (documentEnrichment.quotesBlock) parts.push(documentEnrichment.quotesBlock);
-            // Discourse map = argumentative scaffolding (contrast,
-            // causation, sequence, conclusion). Sits BEFORE the
-            // directive so the model can route "what's the argument"
-            // / "where's the conclusion" navigation questions to this
-            // block instead of re-scanning the raw text.
-            if (documentEnrichment.discourseBlock) parts.push(documentEnrichment.discourseBlock);
-            // Section roles = rhetorical map of headings (intro,
-            // method, results, conclusion / preamble, obligations,
-            // termination). Sits right before the directive so the
-            // model has the schema-level anchor (academic vs legal)
-            // when it commits to a recipe.
-            if (documentEnrichment.sectionRolesBlock) parts.push(documentEnrichment.sectionRolesBlock);
-            // Directive = recipe the model should follow when answering.
-            if (documentEnrichment.directiveBlock) parts.push(documentEnrichment.directiveBlock);
+            // Reading order and the reason for each position live in
+            // services/document-enrichment-order.js.
+            for (const name of ENRICHMENT_BLOCK_ORDER) {
+              if (documentEnrichment[name]) parts.push(documentEnrichment[name]);
+            }
             documentEnrichmentBlock = `\n\n${parts.join('\n\n')}`;
             // Block-budget post-pass: with 75+ deterministic blocks the
             // concatenated enrichment can exceed the model's prompt
@@ -6080,29 +5489,6 @@ router.post(
               ? _rawEnrichmentCap : 80_000;
             if (documentEnrichmentBlock.length > enrichmentSoftCap) {
               try {
-                const ENRICHMENT_BLOCK_ORDER = [
-                  'piiSafetyBlock', 'profileBlock', 'outlineBlock', 'glossaryBlock',
-                  'readabilityBlock', 'insightsBlock', 'evidenceMapBlock',
-                  'consistencyBlock', 'numericCoherenceBlock', 'temporalTimelineBlock',
-                  'actionDashboardBlock', 'audienceToneBlock', 'semanticGraphBlock',
-                  'kpisBlock', 'riskRegisterBlock', 'factDensityBlock',
-                  'relationshipsBlock', 'sectionSimilarityBlock', 'numericStatisticsBlock',
-                  'qualityGradeBlock', 'titlesBlock', 'tldrBlock', 'sentimentBlock',
-                  'keyPhrasesBlock', 'obligationsBlock', 'scopeExclusionsBlock',
-                  'stakeholderMapBlock', 'jurisdictionBlock', 'definitionsBlock',
-                  'crossReferenceBlock', 'pricingBlock', 'metadataBlock',
-                  'complianceBlock', 'warrantiesBlock', 'disputeResolutionBlock',
-                  'indemnificationBlock', 'acronymsBlock', 'temporalExpressionsBlock',
-                  'crossNumericBlock', 'signatureBlocksBlock', 'qaPairsBlock',
-                  'hypothesesBlock', 'recommendationsBlock', 'assumptionsBlock',
-                  'conditionalClausesBlock', 'counterArgumentsBlock', 'callsToActionBlock',
-                  'disclosuresBlock', 'factVsOpinionBlock', 'scenariosBlock',
-                  'benchmarksBlock', 'goalsTargetsBlock', 'slaTermsBlock',
-                  'dataClassificationBlock', 'approvalWorkflowBlock', 'executiveSummaryBlock',
-                  'urlsBlock', 'contactsBlock', 'footnotesBlock', 'tablesBlock', 'codeBlocksBlock', 'figureRefsBlock', 'checklistsBlock', 'identifiersBlock', 'bulletListsBlock', 'mermaidBlock', 'prioritiesBlock', 'ownershipBlock', 'timestampsBlock', 'statusBlock', 'acceptanceCriteriaBlock', 'apiEndpointsBlock', 'envVarsBlock', 'sqlBlock', 'filePathsBlock', 'cronBlock', 'licensesBlock', 'dependenciesBlock', 'riskMatrixBlock', 'versionsBlock', 'decisionRecordsBlock', 'domainsBlock', 'currencyBlock', 'percentagesBlock', 'citationsBlock', 'colorsBlock', 'coordinatesBlock', 'trademarkBlock', 'hashtagsBlock', 'sectionLabelsBlock', 'signoffsBlock', 'hashesBlock', 'couponsBlock', 'fileSizesBlock', 'vcsRefsBlock', 'standardsBlock', 'networkBlock', 'httpStatusBlock', 'timezonesBlock', 'mathBlock', 'booleanBlock', 'tocBlock', 'htmlAttrsBlock', 'blockquotesBlock', 'definitionListsBlock', 'todosBlock', 'imagesBlock', 'mediaBlock', 'languageRatioBlock', 'regexPatternsBlock', 'fileExtensionsBlock', 'codeDefsBlock', 'tonePolarityBlock', 'quantifiersBlock', 'modalsBlock', 'negationBlock', 'readingTimeBlock', 'attributionsBlock', 'comparativesBlock', 'causalBlock', 'concessionBlock', 'hedgingBlock', 'intensifiersBlock', 'reportingBlock', 'examplesBlock', 'approximationsBlock', 'questionsBlock', 'imperativesBlock', 'inTextDefinitionsBlock', 'fiscalYearBlock', 'ratiosBlock', 'ordinalsBlock', 'geoRegionsBlock', 'trackingBlock', 'weatherBlock', 'scientificNotationBlock', 'taxaBlock', 'chemistryBlock', 'fxRatesBlock', 'ibanSwiftBlock', 'licensePlatesBlock', 'legalCitationsBlock', 'socialUrlsBlock', 'geneProteinBlock', 'currencySymbolsBlock', 'phoneCodesBlock', 'postalCodesBlock', 'addressesBlock', 'mimeTypesBlock', 'utmParamsBlock', 'creditCardsBlock', 'ssnPiiBlock', 'apiKeysBlock', 'httpMethodsBlock', 'containerRefsBlock', 'k8sRefsBlock', 'metricsBlock', 'oauthScopesBlock', 'cspDirectivesBlock', 'mathOperatorsBlock', 'spdxComplexBlock', 'featureFlagsBlock', 'cookieAttrsBlock', 'otelTraceBlock', 'cloudArnsBlock', 'mlModelsBlock', 'dbConnStringsBlock', 'graphqlOpsBlock', 'grpcRefsBlock', 'stackTracesBlock', 'envNamesBlock', 'testBlocksBlock', 'gitShasBlock', 'cloudStorageBlock', 'webVitalsBlock', 'ariaA11yBlock', 'i18nKeysBlock', 'ciBuildIdsBlock', 'userAgentsBlock', 'cidrRangesBlock', 'cacheHeadersBlock', 'githubRefsBlock', 'apmRefsBlock', 'attackPatternsBlock', 'webhookUrlsBlock', 'sshFingerprintsBlock', 'npmRefsBlock', 'correlationIdsBlock', 'paymentIdsBlock', 'emailHeadersBlock', 'icalEventsBlock', 'frontmatterBlock', 'pullQuotesBlock', 'ghaStepsBlock', 'terraformRefsBlock', 'helmRefsBlock', 'naturalSchedulesBlock', 'chatPermalinksBlock', 'pmTicketsBlock', 'slaTargetsBlock', 'tldsBlock', 'stockTickersBlock', 'hardwareSpecsBlock', 'bandwidthUnitsBlock', 'trackingNumbersBlock', 'rateLimitHeadersBlock', 'cryptoWalletsBlock', 'cveIdsBlock', 'mediaTimestampsBlock', 'linuxSignalsBlock', 'exitCodesBlock', 'networkPortsBlock', 'linuxDistrosBlock', 'lifecyclePhasesBlock', 'projectCodenamesBlock', 'riskLevelsBlock', 'saasMetricsBlock', 'recipeMeasurementsBlock', 'isoLangsBlock', 'prReviewStatesBlock', 'pricingTiersBlock', 'arxivIdsBlock', 'doiIdsBlock', 'orcidIdsBlock', 'wikiRefsBlock', 'pubmedIdsBlock', 'serviceAccountsBlock', 'vinNumbersBlock', 'emojiShortcodesBlock', 'bibtexEntriesBlock', 'latexCommandsBlock', 'progLangsBlock', 'complianceRefsBlock', 'tlsCiphersBlock', 'dnsRecordsBlock', 'emailAuthBlock', 'openapiKeysBlock', 'kafkaRefsBlock', 'ansiEscapesBlock', 'sqlWindowsBlock', 'websocketMarkersBlock', 'isoDurationsBlock', 'browserSupportBlock', 'numberBasesBlock', 'dmsCoordsBlock', 'containerRegistriesBlock', 'wktGeometryBlock', 'mdRefLinksBlock', 'botTokensBlock', 'cargoPackagesBlock', 'goModulesBlock', 'mavenCoordsBlock', 'pipReqsBlock', 'composerPkgsBlock', 'nugetPkgsBlock', 'gemPkgsBlock', 'hexPkgsBlock', 'svgPathCmdsBlock', 'geojsonBlock', 'pwaManifestBlock', 'permissionsApiBlock', 'serverlessFnsBlock', 'dbMigrationsBlock', 'eslintRulesBlock', 'buildToolsBlock', 'jwtClaimsBlock', 'sriHashesBlock', 'jsonSchemaBlock', 'prismaSchemaBlock', 'graphqlFragmentsBlock', 'cssVarsBlock', 'composeServicesBlock', 'regexFlagsBlock', 'vueSfcBlock', 'astroBlock', 'e2eTestsBlock', 'mswHandlersBlock', 'ghWorkflowsBlock', 'jsonLdBlock', 'tailwindBlock', 'mongoAggBlock', 'helmBlock', 'vitestBlock', 'mjmlBlock', 'stripeBlock', 'terraformVarsBlock', 'openapiSecurityBlock', 'k8sResourcesBlock', 'cssAnimBlock', 'storybookBlock', 'sentryBlock', 'natsBlock', 'pkgJsonBlock', 'redisBlock', 'nginxBlock', 'otelBlock', 'moduleFederationBlock', 'drizzleBlock', 'twilioBlock', 'awsSdkBlock', 'oauthFlowsBlock', 'gqlClientsBlock', 'webhookSigsBlock', 'bullmqBlock', 'webCryptoBlock',
-                  'comparisonBlock', 'qualityBlock', 'deepAnalysisBlock', 'quotesBlock',
-                  'discourseBlock', 'sectionRolesBlock', 'directiveBlock',
-                ];
                 const orderedNamed = ENRICHMENT_BLOCK_ORDER
                   .map((name) => ({ name, content: documentEnrichment[name] }))
                   .filter((p) => typeof p.content === 'string' && p.content.length > 0);
@@ -6138,581 +5524,597 @@ router.post(
       let ciraRuntimeBlock = '';
       let integrationRuntimeProfile = null;
       let enterpriseExecutionBlock = '';
-      const __planningHandle = turnProgress.begin('planning', 'Planificando la respuesta', { tool: 'plan', kind: 'thinking' });
-      try {
-        universalTaskContract = buildUniversalTaskContract({
-          rawUserRequest: prompt,
-          fileIds: processedFiles.map(f => f.id || f.fileId || f.openaiFileId || f.name || 'attachment'),
-        });
-        universalContractBlock = `\n\n${buildUniversalContractPrompt(universalTaskContract)}`;
-        enterpriseExecutionGraph = buildEnterpriseExecutionGraph({
-          contract: universalTaskContract,
-          taskId: `chat-${chatId || crypto.randomUUID()}`,
-          userId: userId || null,
-          chatId: canPersist ? chatId : null,
-        });
-        enterpriseToolRuntimePlan = buildToolRuntimePlan({
-          contract: universalTaskContract,
-          graph: enterpriseExecutionGraph,
-        });
-        enterpriseQaBoardReview = buildAgenticQaBoardReview({
-          contract: universalTaskContract,
-          graph: enterpriseExecutionGraph,
-          toolRuntimePlan: enterpriseToolRuntimePlan,
-          phase: 'preflight',
-        });
-        agenticOperatingCore = buildAgenticOperatingCore({
-          contract: universalTaskContract,
-          graph: enterpriseExecutionGraph,
-          toolRuntimePlan: enterpriseToolRuntimePlan,
-          qaBoardReview: enterpriseQaBoardReview,
-        });
-        // PR-4: short-query expander. Solo alimenta al router/triage; el
-        // LLM grande sigue viendo el `prompt` literal. Si el prompt ya
-        // tiene >= 10 tokens, no se expande (no_expansion).
-        let __routerPrompt = conversationUnderstanding.buildThreadAwarePrompt({
-          history: __conversationHistoryForUnderstanding,
-          currentPrompt: prompt,
-        });
-        // Typo repair (router-input only, deterministic ~0ms): fast/mobile
-        // typing ("docuemtno", "resumne") degraded triage/intent quality. The
-        // big LLM keeps seeing the literal prompt — same contract as PR-4.
+      // Only the router can classify a trivial turn. Never skip planning
+      // for an attachment, a selected excerpt or an active coding project.
+      // Keep the normal prompt, policy, generation and accounting below.
+      const directGreeting = simpleTurn && !processedFiles.length && !directWordCover;
+      if (directGreeting) {
+        req.body.disableAgentic = true;
+        req._thinkingLevel = 'disabled';
+        req._reasoningKernelBlock = '';
+        req._miniShortChitchat = isSiraMiniAlias(actualModel) && isShortChitchatPrompt(prompt);
+        generateLog.info('reasoning.trivial_kept_direct', { mode: 'direct' });
+      } else {
+        const __planningHandle = turnProgress.begin('planning', 'Planificando la respuesta', { tool: 'plan', kind: 'thinking' });
         try {
-          if (String(process.env.SIRAGPT_TYPO_REPAIR_ENABLED || 'true').toLowerCase() !== 'false') {
-            const { repairTypos } = require('../services/typo-repairer');
-            const __typo = repairTypos(__routerPrompt);
-            if (__typo.source === 'repaired') {
-              __routerPrompt = __typo.repaired;
-              generateLog.info('intent.typo_repaired', { patternCount: __typo.changes.length });
-            }
-          }
-        } catch (_typoErr) { /* fallback: prompt literal */ }
-        try {
-          if (String(process.env.SIRAGPT_SHORT_QUERY_EXPAND_ENABLED || 'true').toLowerCase() !== 'false') {
-            const __expansion = expandShortQuery({
-              prompt: __routerPrompt,
-              recentTurns: __pr3RecentTurns,
-              lexiconTerms: [], // El lexicón ya se inyectó al system prompt en PR-3
-            });
-            if (__expansion && __expansion.source === 'expanded') {
-              __routerPrompt = __expansion.expanded;
-            }
-          }
-        } catch (_pr4ExpErr) { /* fallback: usar prompt literal */ }
-
-        semanticIntentAnalysis = buildSemanticIntentAnalysis({
-          rawUserRequest: __routerPrompt,
-          files: processedFiles,
-          userId: userId || null,
-          chatId: canPersist ? chatId : null,
-        });
-        // ─── Intent Triage ──────────────────────────────────────────
-        // One pre-flight pass that may short-circuit with a single
-        // clarifying question instead of guessing. Gated by env flag
-        // and per-request header so it's easy to disable for testing.
-        try {
-          const triageEnabled = String(process.env.INTENT_TRIAGE_ENABLED || 'true').toLowerCase() !== 'false';
-          const triageHeaderOff = String(req.headers['x-sira-no-triage'] || '') === '1';
-          if (triageEnabled && !triageHeaderOff) {
-            intentTriageDecision = await triageIntent({
-              analysis: semanticIntentAnalysis,
-              prompt,
-              // PR-4: pasar historial reciente al ensemble para mejor
-              // calibración en zona gris. El recentTurns viene del bloque
-              // PR-3 ~líneas 1465-1483.
-              recentTurns: __pr3RecentTurns || [],
-              judge: __intentTriageJudge,
-            });
-            generateLog.info('routing.intent_triage_completed', {
-              action: intentTriageDecision.action,
-              source: intentTriageDecision.source,
-              score: intentTriageDecision.score,
-            });
-          }
-        } catch (triageErr) {
-          generateLog.warnError('routing.intent_triage_failed', triageErr);
-          intentTriageDecision = null;
-        }
-        // The request brief found no source at all («tradúcelo» with nothing
-        // attached and no history) or a format conflict («en word o pdf»):
-        // ask ONE question with options before spending a model call. Never
-        // overrides a question the triage already decided to ask.
-        try {
-          if (__requestBrief && __requestBrief.ambiguity && __requestBrief.ambiguity.ask && __requestBrief.ambiguity.question
-            && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
-            const __briefOptions = (__requestBrief.ambiguity.options || [])
-              .filter((o) => o && o.label)
-              .map((o) => ({ label: String(o.label), intentHint: 'text', contractPatch: {} }));
-            intentTriageDecision = {
-              action: 'ask',
-              question: __requestBrief.ambiguity.question,
-              reason: `request_brief:${(__requestBrief.ambiguity.reasons || []).join(',') || 'ambiguous'}`,
-              source: 'request_brief',
-              score: __requestBrief.ambiguity.score,
-              ...(__briefOptions.length >= 2 ? { options: __briefOptions, optionsSource: 'request_brief' } : {}),
-            };
-            generateLog.info('routing.request_brief_ask', { reason: intentTriageDecision.reason, options: __briefOptions.length });
-          }
-        } catch (_briefAskErr) { /* advisory */ }
-
-        // ─── Cognitive core: reasoning orchestrator ───────────────────────
-        // One pure, deterministic decision that assesses difficulty + risk,
-        // recommends the best model for the task, and PLANS how much test-time
-        // compute + verification the turn deserves. Recommend-only by default
-        // (SIRAGPT_AUTO_ROUTING=off): it emits telemetry and stores the
-        // decision on req for later phases (verification / test-time compute)
-        // WITHOUT changing the model. Set SIRAGPT_AUTO_ROUTING=escalate|auto to
-        // let it intelligently re-route the model. Fail-open: any error leaves
-        // the turn untouched.
-        try {
-          const reasoningOrchestrator = require('../services/reasoning-orchestrator');
-          const __ctxChars = Array.isArray(__conversationHistoryForUnderstanding)
-            ? __conversationHistoryForUnderstanding.reduce((sum, t) => sum + String((t && (t.content || t.text)) || '').length, 0)
-            : 0;
-          const __hasImagesForRoute = processedFiles.some((f) => f && isImageMime(f.mimeType));
-          const __hasGrounding = processedFiles.length > 0
-            || !!(operationalRagContext && operationalRagContext.active);
-          // Nivel 1: constrain intelligent routing to models that are actually
-          // reachable (provider key configured + not an aspirational catalog
-          // placeholder), so escalate/auto never re-routes to a dead model id.
-          let __reachableModelIds;
-          try {
-            const modelAvailability = require('../services/model-availability');
-            __reachableModelIds = modelAvailability.reachableModelIds(modelRouter.CATALOG);
-          } catch (_reachErr) { __reachableModelIds = undefined; }
-          // Outcome-based learning: bias routing away from models with a poor
-          // track record for this (intent, difficulty). Penalties only bite when
-          // intelligent routing is enabled; recording is always safe.
-          let __routingFeedback = null;
-          try { __routingFeedback = require('../services/routing-feedback'); } catch (_) { __routingFeedback = null; }
-          const cognitiveDecision = reasoningOrchestrator.decide({
-            prompt,
-            reachableModelIds: __reachableModelIds,
-            penaltyProvider: __routingFeedback ? (sig) => __routingFeedback.getModelPenalties(sig) : undefined,
-            userModel: actualModel,
-            userProvider: actualProvider,
-            plan: (req.user && req.user.plan) || 'FREE',
-            attachments: processedFiles,
-            contextSize: __ctxChars,
-            hasGrounding: __hasGrounding,
-            semanticIntent: semanticIntentAnalysis,
-            language: (langResolution && langResolution.language) || 'es',
+          // Classify the user's request, not terms inside the selected URLs.
+          // Retrieval, the literal user message and consent retain their own input.
+          const planningPrompt = readerOnly ? readerIntentText(requestedReaderPrompt) : prompt;
+          universalTaskContract = buildUniversalTaskContract({
+            rawUserRequest: planningPrompt,
+            fileIds: processedFiles.map(f => f.id || f.fileId || f.openaiFileId || f.name || 'attachment'),
           });
-          req._cognitiveDecision = cognitiveDecision;
-          // User-controlled reasoning effort (composer Bajo/Medio/Extra/Max).
-          // When the user picks an effort, FORCE the compute plan so the
-          // reasoning directive matches their choice instead of the auto plan.
+          universalContractBlock = `\n\n${buildUniversalContractPrompt(universalTaskContract)}`;
+          enterpriseExecutionGraph = buildEnterpriseExecutionGraph({
+            contract: universalTaskContract,
+            taskId: `chat-${chatId || crypto.randomUUID()}`,
+            userId: userId || null,
+            chatId: canPersist ? chatId : null,
+          });
+          enterpriseToolRuntimePlan = buildToolRuntimePlan({
+            contract: universalTaskContract,
+            graph: enterpriseExecutionGraph,
+          });
+          enterpriseQaBoardReview = buildAgenticQaBoardReview({
+            contract: universalTaskContract,
+            graph: enterpriseExecutionGraph,
+            toolRuntimePlan: enterpriseToolRuntimePlan,
+            phase: 'preflight',
+          });
+          agenticOperatingCore = buildAgenticOperatingCore({
+            contract: universalTaskContract,
+            graph: enterpriseExecutionGraph,
+            toolRuntimePlan: enterpriseToolRuntimePlan,
+            qaBoardReview: enterpriseQaBoardReview,
+          });
+          // PR-4: short-query expander. Solo alimenta al router/triage; el
+          // LLM grande sigue viendo el `prompt` literal. Si el prompt ya
+          // tiene >= 10 tokens, no se expande (no_expansion).
+          let __routerPrompt = conversationUnderstanding.buildThreadAwarePrompt({
+            history: __conversationHistoryForUnderstanding,
+            currentPrompt: planningPrompt,
+          });
+          // Typo repair (router-input only, deterministic ~0ms): fast/mobile
+          // typing ("docuemtno", "resumne") degraded triage/intent quality. The
+          // big LLM keeps seeing the literal prompt — same contract as PR-4.
           try {
-            const __effortOverride = reasoningOrchestrator.computeForEffort(req.body && req.body.reasoningEffort);
-            if (__effortOverride && cognitiveDecision) {
-              const __defaultMediumOnTrivial = cognitiveDecision.difficulty?.bucket === 'trivial'
-                || req._trivialTurn === true
-                || (req._turnDecision ? req._turnDecision.trivial === true : isTrivialChatTurn(prompt));
-              if (__defaultMediumOnTrivial) {
-                cognitiveDecision.compute = { mode: 'direct', samples: 1, reasoningEffort: 'low', reflection: false };
-                generateLog.info('reasoning.trivial_kept_direct', { mode: 'direct' });
-              } else {
-                cognitiveDecision.compute = __effortOverride;
-                // The composer "Esfuerzo" also drives the provider's native
-                // thinking knob (reasoning_effort / reasoning.effort / DeepSeek
-                // thinking) — see litellm-gateway applyThinkingControls.
-                const __providerLevel = reasoningOrchestrator.thinkingLevelForEffort(req.body && req.body.reasoningEffort);
-                if (__providerLevel && req._thinkingLevel !== 'disabled') {
-                  req._thinkingLevel = __providerLevel;
-                  req._thinkingLevelExplicit = true;
-                }
-                generateLog.info('reasoning.user_override_applied', { mode: __effortOverride.mode, thinkingLevel: __providerLevel || null });
+            if (String(process.env.SIRAGPT_TYPO_REPAIR_ENABLED || 'true').toLowerCase() !== 'false') {
+              const { repairTypos } = require('../services/typo-repairer');
+              const __typo = repairTypos(__routerPrompt);
+              if (__typo.source === 'repaired') {
+                __routerPrompt = __typo.repaired;
+                generateLog.info('intent.typo_repaired', { patternCount: __typo.changes.length });
               }
             }
-          } catch (_) { /* effort override must never break the turn */ }
+          } catch (_typoErr) { /* fallback: prompt literal */ }
           try {
-            const __documentCompute = documentAnalysisQuality.upgradeComputeForDocumentAnalysis(
-              cognitiveDecision && cognitiveDecision.compute,
-              { prompt, files: processedFiles },
-            );
-            if (__documentCompute.upgraded && cognitiveDecision) {
-              cognitiveDecision.compute = __documentCompute.compute;
-              generateLog.info('reasoning.document_compute_upgraded', { mode: __documentCompute.compute.mode });
-            }
-          } catch (_) { /* document-analysis guard must never break the turn */ }
-          generateLog.info('reasoning.decision_completed', { mode: cognitiveDecision?.compute?.mode });
-
-          // Instruction-following: extract the user's EXPLICIT constraints
-          // (one paragraph, in English, include X, without Y, max N words) and
-          // inject them as a hard MUST-satisfy checklist so the model honors
-          // them — the #1 perceived-quality lever. Stored on req for the
-          // post-generation adherence check. On unless SIRAGPT_CONSTRAINT_ADHERENCE=0.
-          req._constraints = [];
-          req._constraintBlock = '';
-          try {
-            if (String(process.env.SIRAGPT_CONSTRAINT_ADHERENCE || '').trim().toLowerCase() !== '0'
-              && String(process.env.SIRAGPT_CONSTRAINT_ADHERENCE || '').trim().toLowerCase() !== 'off') {
-              const constraintAdherence = require('../services/constraint-adherence');
-              const __constraints = constraintAdherence.extractConstraints(prompt);
-              if (Array.isArray(__constraints) && __constraints.length > 0) {
-                req._constraints = __constraints;
-                req._constraintBlock = constraintAdherence.buildConstraintPromptBlock(__constraints);
-                generateLog.info('constraints.extracted', { patternCount: __constraints.length });
+            if (String(process.env.SIRAGPT_SHORT_QUERY_EXPAND_ENABLED || 'true').toLowerCase() !== 'false') {
+              const __expansion = expandShortQuery({
+                prompt: __routerPrompt,
+                recentTurns: __pr3RecentTurns,
+                lexiconTerms: [], // El lexicón ya se inyectó al system prompt en PR-3
+              });
+              if (__expansion && __expansion.source === 'expanded') {
+                __routerPrompt = __expansion.expanded;
               }
             }
-          } catch (_caErr) { /* fail-open: no constraint block */ }
+          } catch (_pr4ExpErr) { /* fallback: usar prompt literal */ }
 
-          // A regenerate request is a negative signal: the prior answer for this
-          // signature was unsatisfactory. Feed it into the learning loop.
+          semanticIntentAnalysis = buildSemanticIntentAnalysis({
+            rawUserRequest: readerOnly ? readerIntentText(__routerPrompt) : __routerPrompt,
+            files: processedFiles,
+            userId: userId || null,
+            chatId: canPersist ? chatId : null,
+          });
+          // ─── Intent Triage ──────────────────────────────────────────
+          // One pre-flight pass that may short-circuit with a single
+          // clarifying question instead of guessing. Gated by env flag
+          // and per-request header so it's easy to disable for testing.
           try {
-            if (regenerate && __routingFeedback) {
-              __routingFeedback.recordOutcome({
-                intent: cognitiveDecision.intent,
-                difficulty: cognitiveDecision.difficulty,
-                model: actualModel,
-                outcome: 'regenerated',
+            const triageEnabled = String(process.env.INTENT_TRIAGE_ENABLED || 'true').toLowerCase() !== 'false';
+            const triageHeaderOff = String(req.headers['x-sira-no-triage'] || '') === '1';
+            if (triageEnabled && !triageHeaderOff) {
+              intentTriageDecision = await triageIntent({
+                analysis: semanticIntentAnalysis,
+                prompt: planningPrompt,
+                options: { codingDelivery: codingAccess.active === true },
+                // PR-4: pasar historial reciente al ensemble para mejor
+                // calibración en zona gris. El recentTurns viene del bloque
+                // PR-3 ~líneas 1465-1483.
+                recentTurns: __pr3RecentTurns || [],
+                judge: __intentTriageJudge,
+              });
+              generateLog.info('routing.intent_triage_completed', {
+                action: intentTriageDecision.action,
+                source: intentTriageDecision.source,
+                score: intentTriageDecision.score,
               });
             }
-            if (regenerate && canPersist && chatId) {
-              try {
-                require('../services/rlcd').recordOutcome({ chatId, outcome: 'regenerated', source: 'regenerate' });
-              } catch (_) { /* RLCD is advisory */ }
+          } catch (triageErr) {
+            generateLog.warnError('routing.intent_triage_failed', triageErr);
+            intentTriageDecision = null;
+          }
+          // The request brief found no source at all («tradúcelo» with nothing
+          // attached and no history) or a format conflict («en word o pdf»):
+          // ask ONE question with options before spending a model call. Never
+          // overrides a question the triage already decided to ask.
+          try {
+            if (__requestBrief && __requestBrief.ambiguity && __requestBrief.ambiguity.ask && __requestBrief.ambiguity.question
+              && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
+              const __briefOptions = (__requestBrief.ambiguity.options || [])
+                .filter((o) => o && o.label)
+                .map((o) => ({ label: String(o.label), intentHint: 'text', contractPatch: {} }));
+              intentTriageDecision = {
+                action: 'ask',
+                question: __requestBrief.ambiguity.question,
+                reason: `request_brief:${(__requestBrief.ambiguity.reasons || []).join(',') || 'ambiguous'}`,
+                source: 'request_brief',
+                score: __requestBrief.ambiguity.score,
+                ...(__briefOptions.length >= 2 ? { options: __briefOptions, optionsSource: 'request_brief' } : {}),
+              };
+              generateLog.info('routing.request_brief_ask', { reason: intentTriageDecision.reason, options: __briefOptions.length });
             }
-          } catch (_) { /* learning must never break the turn */ }
+          } catch (_briefAskErr) { /* advisory */ }
 
-          // Phase 6: record cognitive-core decisions for observability
-          // (router action/difficulty/risk + compute mode). Invisible counters,
-          // no behavior change. Exposed at /metrics.
+          // ─── Cognitive core: reasoning orchestrator ───────────────────────
+          // One pure, deterministic decision that assesses difficulty + risk,
+          // recommends the best model for the task, and PLANS how much test-time
+          // compute + verification the turn deserves. Recommend-only by default
+          // (SIRAGPT_AUTO_ROUTING=off): it emits telemetry and stores the
+          // decision on req for later phases (verification / test-time compute)
+          // WITHOUT changing the model. Set SIRAGPT_AUTO_ROUTING=escalate|auto to
+          // let it intelligently re-route the model. Fail-open: any error leaves
+          // the turn untouched.
           try {
-            const cognitiveMetrics = require('../services/cognitive-metrics');
-            cognitiveMetrics.recordRoutingDecision(cognitiveDecision);
-            cognitiveMetrics.recordCompute({ mode: cognitiveDecision.compute && cognitiveDecision.compute.mode });
-          } catch (_) { /* metrics must never break the turn */ }
-          // RLCD: record the turn's typed decisions with their stated
-          // confidence; outcomes (thumbs, regenerate, provider failure,
-          // faithfulness) are joined later by messageId / chat.
-          try {
-            const rlcd = require('../services/rlcd');
-            req._rlcdSignature = rlcd.signatureFor({ intent: cognitiveDecision.intent, difficulty: cognitiveDecision.difficulty, model: actualModel });
-            // Fase 2a — Jev turn judge: one calibrated fan-out per turn (lane,
-            // missing context, depth, model family, satisfaction with the
-            // previous answer). Runs BEFORE this turn's decisions are recorded
-            // so the satisfaction outcome lands on the previous turn. It may
-            // add or veto a clarification and adjust compute when the user did
-            // not pick a reasoning effort. Never overrides a picked model.
-            req._rlcdJudge = null;
+            const reasoningOrchestrator = require('../services/reasoning-orchestrator');
+            const __ctxChars = Array.isArray(__conversationHistoryForUnderstanding)
+              ? __conversationHistoryForUnderstanding.reduce((sum, t) => sum + String((t && (t.content || t.text)) || '').length, 0)
+              : 0;
+            const __hasImagesForRoute = processedFiles.some((f) => f && isImageMime(f.mimeType));
+            const __hasGrounding = processedFiles.length > 0
+              || !!(operationalRagContext && operationalRagContext.active);
+            // Nivel 1: constrain intelligent routing to models that are actually
+            // reachable (provider key configured + not an aspirational catalog
+            // placeholder), so escalate/auto never re-routes to a dead model id.
+            let __reachableModelIds;
             try {
-              const __hist = Array.isArray(__conversationHistoryForUnderstanding) ? __conversationHistoryForUnderstanding : [];
-              const __prevAnswer = [...__hist].reverse().find((m) => m && m.role === 'assistant');
-              const __files = (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles)) ? processedFiles : [];
-              const __judged = await rlcd.judgeTurnWithJev({
-                chatId: canPersist ? chatId : null,
-                text: prompt,
-                history: __hist.slice(-4),
-                previousAnswer: __prevAnswer ? __prevAnswer.content : null,
-                hasImage: __files.some((file) => file && isImageMime(file.mimeType || file.type)),
-                hasDocs: __files.some((file) => file && !isImageMime(file.mimeType || file.type)),
-                fileNames: __files.map((file) => file && (file.originalName || file.name || file.filename)).filter(Boolean),
-                userPickedModel: String(model || '').trim().length > 0,
-                userSetEffort: Boolean(req.body && req.body.reasoningEffort),
-                heuristicAsk: Boolean(intentTriageDecision && intentTriageDecision.action === 'ask'),
-                signature: req._rlcdSignature || null,
-              });
-              if (__judged) {
-                req._rlcdJudge = __judged;
-                const __a = __judged.actions;
-                generateLog.info('rlcd.turn_judged', { lane: __judged.judgement.lane.choice, laneP: __judged.judgement.lane.probability, needsContext: __judged.judgement.needsContext, depth: __judged.judgement.depth && __judged.judgement.depth.label, family: __judged.judgement.modelFamily && __judged.judgement.modelFamily.choice, satisfaction: __judged.satisfactionOutcome, latencyMs: __judged.judgement.latencyMs });
-                if (__a.ask && __judged.question && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
-                  intentTriageDecision = { action: 'ask', question: __judged.question, reason: 'jev_needs_context', source: 'rlcd_jev', score: __a.calibrated.ask };
-                  generateLog.info('rlcd.jev_ask', { calibrated: __a.calibrated.ask, needsContext: __judged.judgement.needsContext });
-                } else if (__a.vetoAsk && intentTriageDecision && intentTriageDecision.action === 'ask' && intentTriageDecision.source !== 'rlcd_media' && intentTriageDecision.source !== 'request_brief') {
-                  generateLog.info('rlcd.jev_ask', { vetoed: true, previousReason: intentTriageDecision.reason, needsContext: __judged.judgement.needsContext });
-                  intentTriageDecision = { ...intentTriageDecision, action: 'execute', vetoedBy: 'rlcd_jev' };
+              const modelAvailability = require('../services/model-availability');
+              __reachableModelIds = modelAvailability.reachableModelIds(modelRouter.CATALOG);
+            } catch (_reachErr) { __reachableModelIds = undefined; }
+            // Outcome-based learning: bias routing away from models with a poor
+            // track record for this (intent, difficulty). Penalties only bite when
+            // intelligent routing is enabled; recording is always safe.
+            let __routingFeedback = null;
+            try { __routingFeedback = require('../services/routing-feedback'); } catch (_) { __routingFeedback = null; }
+            const cognitiveDecision = reasoningOrchestrator.decide({
+              prompt: planningPrompt,
+              reachableModelIds: __reachableModelIds,
+              penaltyProvider: __routingFeedback ? (sig) => __routingFeedback.getModelPenalties(sig) : undefined,
+              userModel: actualModel,
+              userProvider: actualProvider,
+              plan: (req.user && req.user.plan) || 'FREE',
+              attachments: processedFiles,
+              contextSize: __ctxChars,
+              hasGrounding: __hasGrounding,
+              semanticIntent: semanticIntentAnalysis,
+              language: (langResolution && langResolution.language) || 'es',
+            });
+            req._cognitiveDecision = cognitiveDecision;
+            // User-controlled reasoning effort (composer Bajo/Medio/Extra/Max).
+            // When the user picks an effort, FORCE the compute plan so the
+            // reasoning directive matches their choice instead of the auto plan.
+            try {
+              const __effortOverride = reasoningOrchestrator.computeForEffort(req.body && req.body.reasoningEffort);
+              if (__effortOverride && cognitiveDecision) {
+                const __defaultMediumOnTrivial = cognitiveDecision.difficulty?.bucket === 'trivial'
+                  || req._trivialTurn === true
+                  || (req._turnDecision ? req._turnDecision.trivial === true : isTrivialChatTurn(prompt));
+                if (__defaultMediumOnTrivial) {
+                  cognitiveDecision.compute = { mode: 'direct', samples: 1, reasoningEffort: 'low', reflection: false };
+                  generateLog.info('reasoning.trivial_kept_direct', { mode: 'direct' });
+                } else {
+                  cognitiveDecision.compute = __effortOverride;
+                  // The composer "Esfuerzo" also drives the provider's native
+                  // thinking knob (reasoning_effort / reasoning.effort / DeepSeek
+                  // thinking) — see litellm-gateway applyThinkingControls.
+                  const __providerLevel = reasoningOrchestrator.thinkingLevelForEffort(req.body && req.body.reasoningEffort);
+                  if (__providerLevel && req._thinkingLevel !== 'disabled') {
+                    req._thinkingLevel = __providerLevel;
+                    req._thinkingLevelExplicit = true;
+                  }
+                  generateLog.info('reasoning.user_override_applied', { mode: __effortOverride.mode, thinkingLevel: __providerLevel || null });
                 }
-                if (__a.webSearch) {
-                  req._rlcdWebSearch = __a.webSearch;
-                  generateLog.info('rlcd.web_search_judged', { need: __a.webSearch.need, source: __a.webSearch.source, freshness: __a.webSearch.freshness, tool: __a.webSearch.tool, force: __a.webSearch.force, suggest: __a.webSearch.suggest, probability: __a.webSearch.probability });
+              }
+            } catch (_) { /* effort override must never break the turn */ }
+            try {
+              const __documentCompute = documentAnalysisQuality.upgradeComputeForDocumentAnalysis(
+                cognitiveDecision && cognitiveDecision.compute,
+                { prompt, files: processedFiles },
+              );
+              if (__documentCompute.upgraded && cognitiveDecision) {
+                cognitiveDecision.compute = __documentCompute.compute;
+                generateLog.info('reasoning.document_compute_upgraded', { mode: __documentCompute.compute.mode });
+              }
+            } catch (_) { /* document-analysis guard must never break the turn */ }
+            generateLog.info('reasoning.decision_completed', { mode: cognitiveDecision?.compute?.mode });
+
+            // Instruction-following: extract the user's EXPLICIT constraints
+            // (one paragraph, in English, include X, without Y, max N words) and
+            // inject them as a hard MUST-satisfy checklist so the model honors
+            // them — the #1 perceived-quality lever. Stored on req for the
+            // post-generation adherence check. On unless SIRAGPT_CONSTRAINT_ADHERENCE=0.
+            req._constraints = [];
+            req._constraintBlock = '';
+            try {
+              if (String(process.env.SIRAGPT_CONSTRAINT_ADHERENCE || '').trim().toLowerCase() !== '0'
+                && String(process.env.SIRAGPT_CONSTRAINT_ADHERENCE || '').trim().toLowerCase() !== 'off') {
+                const constraintAdherence = require('../services/constraint-adherence');
+                const __constraints = constraintAdherence.extractConstraints(planningPrompt);
+                if (Array.isArray(__constraints) && __constraints.length > 0) {
+                  req._constraints = __constraints;
+                  req._constraintBlock = constraintAdherence.buildConstraintPromptBlock(__constraints);
+                  generateLog.info('constraints.extracted', { patternCount: __constraints.length });
                 }
-                if (__a.computeLevel && cognitiveDecision) {
-                  const __ro = require('../services/reasoning-orchestrator');
-                  const __plan = __a.computeLevel === 'minimal'
-                    ? { mode: 'direct', samples: 1, reasoningEffort: 'low', reflection: false }
-                    : __ro.computeForEffort(__a.computeLevel);
-                  if (__plan) {
-                    cognitiveDecision.compute = __plan;
-                    generateLog.info('rlcd.jev_compute', { level: __a.computeLevel, depth: __judged.judgement.depth && __judged.judgement.depth.label, confidence: __judged.judgement.depth && __judged.judgement.depth.confidence });
+              }
+            } catch (_caErr) { /* fail-open: no constraint block */ }
+
+            // A regenerate request is a negative signal: the prior answer for this
+            // signature was unsatisfactory. Feed it into the learning loop.
+            try {
+              if (regenerate && __routingFeedback) {
+                __routingFeedback.recordOutcome({
+                  intent: cognitiveDecision.intent,
+                  difficulty: cognitiveDecision.difficulty,
+                  model: actualModel,
+                  outcome: 'regenerated',
+                });
+              }
+              if (regenerate && canPersist && chatId) {
+                try {
+                  require('../services/rlcd').recordOutcome({ chatId, outcome: 'regenerated', source: 'regenerate' });
+                } catch (_) { /* RLCD is advisory */ }
+              }
+            } catch (_) { /* learning must never break the turn */ }
+
+            // Phase 6: record cognitive-core decisions for observability
+            // (router action/difficulty/risk + compute mode). Invisible counters,
+            // no behavior change. Exposed at /metrics.
+            try {
+              const cognitiveMetrics = require('../services/cognitive-metrics');
+              cognitiveMetrics.recordRoutingDecision(cognitiveDecision);
+              cognitiveMetrics.recordCompute({ mode: cognitiveDecision.compute && cognitiveDecision.compute.mode });
+            } catch (_) { /* metrics must never break the turn */ }
+            // RLCD: record the turn's typed decisions with their stated
+            // confidence; outcomes (thumbs, regenerate, provider failure,
+            // faithfulness) are joined later by messageId / chat.
+            try {
+              const rlcd = require('../services/rlcd');
+              req._rlcdSignature = rlcd.signatureFor({ intent: cognitiveDecision.intent, difficulty: cognitiveDecision.difficulty, model: actualModel });
+              // Fase 2a — Jev turn judge: one calibrated fan-out per turn (lane,
+              // missing context, depth, model family, satisfaction with the
+              // previous answer). Runs BEFORE this turn's decisions are recorded
+              // so the satisfaction outcome lands on the previous turn. It may
+              // add or veto a clarification and adjust compute when the user did
+              // not pick a reasoning effort. Never overrides a picked model.
+              req._rlcdJudge = null;
+              try {
+                const __hist = Array.isArray(__conversationHistoryForUnderstanding) ? __conversationHistoryForUnderstanding : [];
+                const __prevAnswer = [...__hist].reverse().find((m) => m && m.role === 'assistant');
+                const __files = (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles)) ? processedFiles : [];
+                const __judged = await rlcd.judgeTurnWithJev({
+                  chatId: canPersist ? chatId : null,
+                  text: planningPrompt,
+                  history: __hist.slice(-4),
+                  previousAnswer: __prevAnswer ? __prevAnswer.content : null,
+                  hasImage: __files.some((file) => file && isImageMime(file.mimeType || file.type)),
+                  hasDocs: __files.some((file) => file && !isImageMime(file.mimeType || file.type)),
+                  fileNames: __files.map((file) => file && (file.originalName || file.name || file.filename)).filter(Boolean),
+                  userPickedModel: String(model || '').trim().length > 0,
+                  userSetEffort: Boolean(req.body && req.body.reasoningEffort),
+                  heuristicAsk: Boolean(intentTriageDecision && intentTriageDecision.action === 'ask'),
+                  signature: req._rlcdSignature || null,
+                });
+                if (__judged) {
+                  req._rlcdJudge = __judged;
+                  const __a = __judged.actions;
+                  generateLog.info('rlcd.turn_judged', { lane: __judged.judgement.lane.choice, laneP: __judged.judgement.lane.probability, needsContext: __judged.judgement.needsContext, depth: __judged.judgement.depth && __judged.judgement.depth.label, family: __judged.judgement.modelFamily && __judged.judgement.modelFamily.choice, satisfaction: __judged.satisfactionOutcome, latencyMs: __judged.judgement.latencyMs });
+                  if (__a.ask && __judged.question && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
+                    intentTriageDecision = { action: 'ask', question: __judged.question, reason: 'jev_needs_context', source: 'rlcd_jev', score: __a.calibrated.ask };
+                    generateLog.info('rlcd.jev_ask', { calibrated: __a.calibrated.ask, needsContext: __judged.judgement.needsContext });
+                  } else if (__a.vetoAsk && intentTriageDecision && intentTriageDecision.action === 'ask' && intentTriageDecision.source !== 'rlcd_media' && intentTriageDecision.source !== 'request_brief') {
+                    generateLog.info('rlcd.jev_ask', { vetoed: true, previousReason: intentTriageDecision.reason, needsContext: __judged.judgement.needsContext });
+                    intentTriageDecision = { ...intentTriageDecision, action: 'execute', vetoedBy: 'rlcd_jev' };
+                  }
+                  if (__a.webSearch) {
+                    req._rlcdWebSearch = __a.webSearch;
+                    generateLog.info('rlcd.web_search_judged', { need: __a.webSearch.need, source: __a.webSearch.source, freshness: __a.webSearch.freshness, tool: __a.webSearch.tool, force: __a.webSearch.force, suggest: __a.webSearch.suggest, probability: __a.webSearch.probability });
+                  }
+                  if (__a.computeLevel && cognitiveDecision) {
+                    const __ro = require('../services/reasoning-orchestrator');
+                    const __plan = __a.computeLevel === 'minimal'
+                      ? { mode: 'direct', samples: 1, reasoningEffort: 'low', reflection: false }
+                      : __ro.computeForEffort(__a.computeLevel);
+                    if (__plan) {
+                      cognitiveDecision.compute = __plan;
+                      generateLog.info('rlcd.jev_compute', { level: __a.computeLevel, depth: __judged.judgement.depth && __judged.judgement.depth.label, confidence: __judged.judgement.depth && __judged.judgement.depth.confidence });
+                    }
                   }
                 }
-              }
-            } catch (_) { /* judge is advisory */ }
-            req._rlcdDecisionIds = rlcd.recordTurnDecisions({
-              chatId: canPersist ? chatId : null,
-              triage: intentTriageDecision,
-              cognitive: cognitiveDecision,
-              model: actualModel,
-            });
-            if (req._rlcdJudge && req._rlcdJudge.decisionIds.length) {
-              req._rlcdDecisionIds.push(...req._rlcdJudge.decisionIds);
-              if (canPersist && chatId) rlcd.ledger.appendTurn(chatId, req._rlcdJudge.decisionIds);
-            }
-            if (req._rlcdDecisionIds.length) {
-              generateLog.info('rlcd.decisions_recorded', { count: req._rlcdDecisionIds.length });
-            }
-            // RLCD media intent: typed decision with a calibrated probability.
-            // force → agentic loop with media tools; ask → clarify first.
-            req._rlcdMedia = rlcd.decideMediaIntent({
-              chatId: canPersist ? chatId : null,
-              text: prompt,
-              signature: req._rlcdSignature || null,
-              hasImageAttachment: (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles))
-                ? processedFiles.some((file) => file && isImageMime(file.mimeType || file.type))
-                : false,
-            });
-            if (req._rlcdMedia.decisionId) req._rlcdDecisionIds.push(req._rlcdMedia.decisionId);
-            // TypeSafe Jev (when configured) re-decides the uncertain band with a
-            // model trained for calibrated probabilities. Fail-open, ≤1.5 s.
-            try {
-              const __refined = await rlcd.refineMediaIntentWithJev(req._rlcdMedia, {
+              } catch (_) { /* judge is advisory */ }
+              req._rlcdDecisionIds = rlcd.recordTurnDecisions({
                 chatId: canPersist ? chatId : null,
-                text: prompt,
+                triage: intentTriageDecision,
+                cognitive: cognitiveDecision,
+                model: actualModel,
+              });
+              if (req._rlcdJudge && req._rlcdJudge.decisionIds.length) {
+                req._rlcdDecisionIds.push(...req._rlcdJudge.decisionIds);
+                if (canPersist && chatId) rlcd.ledger.appendTurn(chatId, req._rlcdJudge.decisionIds);
+              }
+              if (req._rlcdDecisionIds.length) {
+                generateLog.info('rlcd.decisions_recorded', { count: req._rlcdDecisionIds.length });
+              }
+              // RLCD media intent: typed decision with a calibrated probability.
+              // force → agentic loop with media tools; ask → clarify first.
+              req._rlcdMedia = rlcd.decideMediaIntent({
+                chatId: canPersist ? chatId : null,
+                text: planningPrompt,
+                signature: req._rlcdSignature || null,
+                picture: pictureIntent,
                 hasImageAttachment: (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles))
                   ? processedFiles.some((file) => file && isImageMime(file.mimeType || file.type))
                   : false,
-                signature: req._rlcdSignature || null,
               });
-              if (__refined && __refined !== req._rlcdMedia) {
-                req._rlcdMedia = __refined;
-                if (__refined.decisionId) req._rlcdDecisionIds.push(__refined.decisionId);
-                generateLog.info('rlcd.media_refined_by_jev', { action: __refined.action, kind: __refined.kind, raw: __refined.raw, calibrated: __refined.calibrated, jevTool: __refined.jev && __refined.jev.tool, latencyMs: __refined.jev && __refined.jev.latencyMs });
-              }
-            } catch (_) { /* advisory */ }
-            // An attached document plus an edit instruction («Cambia 2024 por
-            // 2025 en la portada.») is an edit of that file: the media
-            // question must not pre-empt the document editor.
-            let __documentEditTurn = false;
-            try {
-              __documentEditTurn = (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles))
-                && processedFiles.some((file) => file && !isImageMime(file.mimeType || file.type))
-                && require('../services/agents/agentic-trigger').isDocumentEditRequest(prompt);
-            } catch (_) { __documentEditTurn = false; }
-            if (__documentEditTurn && req._rlcdMedia.ask) {
-              generateLog.info('rlcd.media_ask_skipped', { reason: 'document_edit_turn' });
-            }
-            if (!__documentEditTurn && req._rlcdMedia.ask && req._rlcdMedia.question && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
-              intentTriageDecision = { action: 'ask', question: req._rlcdMedia.question, reason: 'rlcd_media_uncertain', source: 'rlcd_media', score: 1 - (req._rlcdMedia.calibrated || 0) };
-            }
-            if (req._rlcdMedia.kind) {
-              generateLog.info('rlcd.media_decided', { action: req._rlcdMedia.action, calibrated: req._rlcdMedia.calibrated, repaired: Boolean(req._rlcdMedia.repaired) });
-            }
-          } catch (_) { /* RLCD is advisory */ }
-
-          // Phase 3: test-time compute. Turn the orchestrator's compute plan
-          // into a reasoning directive injected into the system prompt (extended
-          // thinking / self-consistency / best-of-N). ADAPTIVE: the directive is
-          // only emitted on moderate/complex turns (buildReasoningDirective
-          // returns '' for easy/direct ones), so simple turns stay fast and
-          // cheap. On by default; disable with SIRAGPT_TEST_TIME_COMPUTE=0|off.
-          // Fail-open.
-          req._reasoningKernelBlock = '';
-          req._miniShortChitchat = isSiraMiniAlias(actualModel) && (
-            (intentTriageDecision && intentTriageDecision.reason === 'short_chitchat')
-            || isShortChitchatPrompt(prompt)
-          );
-          req._trivialTurn = req._turnDecision
-            ? req._turnDecision.trivial === true
-            : (req._trivialTurn === true || isTrivialChatTurn(prompt));
-          if (req._trivialTurn && !verifiedCodingWorkspace) {
-            req.body.disableAgentic = true;
-            req._thinkingLevel = 'disabled';
-          }
-          try {
-            const __ttcFlag = String(process.env.SIRAGPT_TEST_TIME_COMPUTE || '').trim().toLowerCase();
-            if (req._trivialTurn || req._miniShortChitchat) {
-              req._reasoningKernelBlock = '';
-              generateLog.info('reasoning.test_time_compute_skipped', { mode: 'direct' });
-            } else if (__ttcFlag !== '0' && __ttcFlag !== 'off' && __ttcFlag !== 'false') {
-              const testTimeCompute = require('../services/test-time-compute');
-              req._reasoningKernelBlock = testTimeCompute.buildReasoningDirective(cognitiveDecision, {
-                language: (langResolution && langResolution.language) || 'es',
-              });
-              if (req._reasoningKernelBlock) {
-                generateLog.info('reasoning.test_time_compute_applied', {
-                  mode: cognitiveDecision.compute.mode,
-                  systemPromptChars: req._reasoningKernelBlock.length,
-                });
-              }
-            }
-          } catch (_ttcErr) { /* fail-open: no directive */ }
-
-          // Jev tier steering: apply the RLCD turn judge's model_family
-          // verdict (already computed above, no extra network call) to the
-          // Sira flash↔pro tier routing — reasoning/coding escalates a flash
-          // turn to the pro tier, fast_cheap vetoes a heuristic pro
-          // escalation. Only acts when actions.modelFamily.steer is true
-          // (SIRAGPT_RLCD_JEV_MODEL_STEERING on, confidence over threshold,
-          // no user-picked model); otherwise it logs the verdict as advisory.
-          // Application still goes through the same guards below (picker
-          // wins, plan gate, provider inference). Fail-open.
-          try {
-            if (req._rlcdJudge && cognitiveDecision && cognitiveDecision.routing) {
-              const jevRouter = require('../services/ai/jev-router');
-              const __jevRefined = jevRouter.refineRoutingWithJevJudgement(
-                cognitiveDecision.routing,
-                req._rlcdJudge,
-                {
-                  currentModel: actualModel,
-                  hasImages: __hasImagesForRoute,
-                  reachableModelIds: __reachableModelIds,
-                },
-              );
-              if (__jevRefined && __jevRefined.routing) cognitiveDecision.routing = __jevRefined.routing;
-              if (__jevRefined && __jevRefined.steering && __jevRefined.steering.family) {
-                generateLog.info('routing.jev_tier_steering', {
-                  family: __jevRefined.steering.family,
-                  applied: __jevRefined.steering.applied === true,
-                  reasonCode: __jevRefined.steering.reason || null,
-                  steer: __jevRefined.steering.steer === true,
-                  probability: __jevRefined.steering.probability,
-                });
-              }
-            }
-          } catch (jevErr) {
-            generateLog.warnError('routing.jev_tier_steering_failed', jevErr);
-          }
-
-          // Apply intelligent re-routing only when the orchestrator says so AND
-          // it's safe: no images (the vision path owns its own model choice),
-          // a real provider can be inferred, and the target is plan-eligible.
-          // The user's picker always wins — never auto-redirect a chosen model.
-          const honorUserModel = String(model || '').trim().length > 0;
-          const __route = cognitiveDecision.routing;
-          if (
-            __route
-            && __route.shouldApply
-            && __route.selectedModel
-            && __route.selectedModel !== actualModel
-            && !__hasImagesForRoute
-            && !honorUserModel
-          ) {
-            const __targetModel = __route.selectedModel;
-            const __targetCatalog = modelRouter.getModel(__targetModel);
-            const __planOk = !__targetCatalog
-              || modelRouter.isPlanEligible(__targetCatalog.plans, (req.user && req.user.plan) || 'FREE');
-            const __targetProvider = inferProviderFromModelId(__targetModel) || __route.selectedProvider;
-            // Only onto a provider whose connection is ready (key + base
-            // URL): re-routing to an unconfigured one turned a working turn
-            // into «proveedor no disponible». A user's own connection is a
-            // pick in all but name — never re-routed.
-            const __targetRuntimeProvider = __targetProvider
-              ? resolveGenerateProvider(__targetProvider, __targetModel)
-              : null;
-            // 'Custom' needs the user's own connection, which a re-route
-            // never has (providerConnectionReady('Custom') is always true).
-            const __targetReady = Boolean(__targetRuntimeProvider)
-              && !customConnection
-              && !isCustomProvider(__targetRuntimeProvider)
-              && providerConnectionReady(__targetRuntimeProvider);
-            // The new model must stream through ITS provider's client: build
-            // it first and switch model + provider + client together only
-            // when it exists, so a failed build never pairs the new model id
-            // with the previous provider's client.
-            let __targetResolution = null;
-            if (__planOk && __targetReady) {
+              if (req._rlcdMedia.decisionId) req._rlcdDecisionIds.push(req._rlcdMedia.decisionId);
+              // TypeSafe Jev (when configured) re-decides the uncertain band with a
+              // model trained for calibrated probabilities. Fail-open, ≤1.5 s.
               try {
-                __targetResolution = createProviderClientForRequest(__targetRuntimeProvider, req, { model: __targetModel });
-              } catch (_clientErr) {
-                // Keep the current model, provider and client (logged below
-                // as routing.reroute_skipped).
-                __targetResolution = null;
+                // The picked model already read what the message wants with a picture.
+                const __refined = !pictureIntent && await rlcd.refineMediaIntentWithJev(req._rlcdMedia, {
+                  chatId: canPersist ? chatId : null,
+                  text: planningPrompt,
+                  hasImageAttachment: (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles))
+                    ? processedFiles.some((file) => file && isImageMime(file.mimeType || file.type))
+                    : false,
+                  signature: req._rlcdSignature || null,
+                });
+                if (__refined && __refined !== req._rlcdMedia) {
+                  req._rlcdMedia = __refined;
+                  if (__refined.decisionId) req._rlcdDecisionIds.push(__refined.decisionId);
+                  generateLog.info('rlcd.media_refined_by_jev', { action: __refined.action, kind: __refined.kind, raw: __refined.raw, calibrated: __refined.calibrated, jevTool: __refined.jev && __refined.jev.tool, latencyMs: __refined.jev && __refined.jev.latencyMs });
+                }
+              } catch (_) { /* advisory */ }
+              // An attached document plus an edit instruction («Cambia 2024 por
+              // 2025 en la portada.») is an edit of that file: the media
+              // question must not pre-empt the document editor.
+              let __documentEditTurn = false;
+              try {
+                __documentEditTurn = (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles))
+                  && processedFiles.some((file) => file && !isImageMime(file.mimeType || file.type))
+                  && require('../services/agents/agentic-trigger').isDocumentEditRequest(prompt, processedFiles);
+              } catch (_) { __documentEditTurn = false; }
+              if (__documentEditTurn && req._rlcdMedia.ask) {
+                generateLog.info('rlcd.media_ask_skipped', { reason: 'document_edit_turn' });
+              }
+              if (!__documentEditTurn && req._rlcdMedia.ask && req._rlcdMedia.question && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
+                intentTriageDecision = { action: 'ask', question: req._rlcdMedia.question, reason: 'rlcd_media_uncertain', source: 'rlcd_media', score: 1 - (req._rlcdMedia.calibrated || 0) };
+              }
+              if (req._rlcdMedia.kind) {
+                generateLog.info('rlcd.media_decided', { action: req._rlcdMedia.action, calibrated: req._rlcdMedia.calibrated, repaired: Boolean(req._rlcdMedia.repaired) });
+              }
+            } catch (_) { /* RLCD is advisory */ }
+
+            // Phase 3: test-time compute. Turn the orchestrator's compute plan
+            // into a reasoning directive injected into the system prompt (extended
+            // thinking / self-consistency / best-of-N). ADAPTIVE: the directive is
+            // only emitted on moderate/complex turns (buildReasoningDirective
+            // returns '' for easy/direct ones), so simple turns stay fast and
+            // cheap. On by default; disable with SIRAGPT_TEST_TIME_COMPUTE=0|off.
+            // Fail-open.
+            req._reasoningKernelBlock = '';
+            req._miniShortChitchat = isSiraMiniAlias(actualModel) && (
+              (intentTriageDecision && intentTriageDecision.reason === 'short_chitchat')
+              || isShortChitchatPrompt(prompt)
+            );
+            req._trivialTurn = req._turnDecision
+              ? req._turnDecision.trivial === true
+              : (req._trivialTurn === true || isTrivialChatTurn(prompt));
+            if (req._trivialTurn && !verifiedCodingWorkspace) {
+              req.body.disableAgentic = true;
+              req._thinkingLevel = 'disabled';
+            }
+            try {
+              const __ttcFlag = String(process.env.SIRAGPT_TEST_TIME_COMPUTE || '').trim().toLowerCase();
+              if (req._trivialTurn || req._miniShortChitchat) {
+                req._reasoningKernelBlock = '';
+                generateLog.info('reasoning.test_time_compute_skipped', { mode: 'direct' });
+              } else if (__ttcFlag !== '0' && __ttcFlag !== 'off' && __ttcFlag !== 'false') {
+                const testTimeCompute = require('../services/test-time-compute');
+                req._reasoningKernelBlock = testTimeCompute.buildReasoningDirective(cognitiveDecision, {
+                  language: (langResolution && langResolution.language) || 'es',
+                });
+                if (req._reasoningKernelBlock) {
+                  generateLog.info('reasoning.test_time_compute_applied', {
+                    mode: cognitiveDecision.compute.mode,
+                    systemPromptChars: req._reasoningKernelBlock.length,
+                  });
+                }
+              }
+            } catch (_ttcErr) { /* fail-open: no directive */ }
+
+            // Jev tier steering: apply the RLCD turn judge's model_family
+            // verdict (already computed above, no extra network call) to the
+            // Sira flash↔pro tier routing — reasoning/coding escalates a flash
+            // turn to the pro tier, fast_cheap vetoes a heuristic pro
+            // escalation. Only acts when actions.modelFamily.steer is true
+            // (SIRAGPT_RLCD_JEV_MODEL_STEERING on, confidence over threshold,
+            // no user-picked model); otherwise it logs the verdict as advisory.
+            // Application still goes through the same guards below (picker
+            // wins, plan gate, provider inference). Fail-open.
+            try {
+              if (req._rlcdJudge && cognitiveDecision && cognitiveDecision.routing) {
+                const jevRouter = require('../services/ai/jev-router');
+                const __jevRefined = jevRouter.refineRoutingWithJevJudgement(
+                  cognitiveDecision.routing,
+                  req._rlcdJudge,
+                  {
+                    currentModel: actualModel,
+                    hasImages: __hasImagesForRoute,
+                    reachableModelIds: __reachableModelIds,
+                  },
+                );
+                if (__jevRefined && __jevRefined.routing) cognitiveDecision.routing = __jevRefined.routing;
+                if (__jevRefined && __jevRefined.steering && __jevRefined.steering.family) {
+                  generateLog.info('routing.jev_tier_steering', {
+                    family: __jevRefined.steering.family,
+                    applied: __jevRefined.steering.applied === true,
+                    reasonCode: __jevRefined.steering.reason || null,
+                    steer: __jevRefined.steering.steer === true,
+                    probability: __jevRefined.steering.probability,
+                  });
+                }
+              }
+            } catch (jevErr) {
+              generateLog.warnError('routing.jev_tier_steering_failed', jevErr);
+            }
+
+            // Apply intelligent re-routing only when the orchestrator says so AND
+            // it's safe: no images (the vision path owns its own model choice),
+            // a real provider can be inferred, and the target is plan-eligible.
+            // The user's picker always wins — never auto-redirect a chosen model.
+            const honorUserModel = String(model || '').trim().length > 0;
+            const __route = cognitiveDecision.routing;
+            if (
+              __route
+              && __route.shouldApply
+              && __route.selectedModel
+              && __route.selectedModel !== actualModel
+              && !__hasImagesForRoute
+              && !honorUserModel
+            ) {
+              const __targetModel = __route.selectedModel;
+              const __targetCatalog = modelRouter.getModel(__targetModel);
+              const __planOk = !__targetCatalog
+                || modelRouter.isPlanEligible(__targetCatalog.plans, (req.user && req.user.plan) || 'FREE');
+              const __targetProvider = inferProviderFromModelId(__targetModel) || __route.selectedProvider;
+              // Only onto a provider whose connection is ready (key + base
+              // URL): re-routing to an unconfigured one turned a working turn
+              // into «proveedor no disponible». A user's own connection is a
+              // pick in all but name — never re-routed.
+              const __targetRuntimeProvider = __targetProvider
+                ? resolveGenerateProvider(__targetProvider, __targetModel)
+                : null;
+              // 'Custom' needs the user's own connection, which a re-route
+              // never has (providerConnectionReady('Custom') is always true).
+              const __targetReady = Boolean(__targetRuntimeProvider)
+                && !customConnection
+                && !isCustomProvider(__targetRuntimeProvider)
+                && providerConnectionReady(__targetRuntimeProvider);
+              // The new model must stream through ITS provider's client: build
+              // it first and switch model + provider + client together only
+              // when it exists, so a failed build never pairs the new model id
+              // with the previous provider's client.
+              let __targetResolution = null;
+              if (__planOk && __targetReady) {
+                try {
+                  __targetResolution = createProviderClientForRequest(__targetRuntimeProvider, req, { model: __targetModel });
+                } catch (_clientErr) {
+                  // Keep the current model, provider and client (logged below
+                  // as routing.reroute_skipped).
+                  __targetResolution = null;
+                }
+              }
+              if (__targetResolution && __targetResolution.client) {
+                generateLog.info('routing.rerouted', {
+                  action: __route.action,
+                  reasonCode: __route.action === 'escalate' ? 'escalate' : 'auto_select',
+                  success: true,
+                });
+                actualModel = __targetModel;
+                actualProvider = __targetRuntimeProvider;
+                _providerResolution = __targetResolution;
+                openai = __targetResolution.client;
+              } else {
+                generateLog.info('routing.reroute_skipped', {
+                  reasonCode: 'not_applied',
+                  success: false,
+                });
               }
             }
-            if (__targetResolution && __targetResolution.client) {
-              generateLog.info('routing.rerouted', {
-                action: __route.action,
-                reasonCode: __route.action === 'escalate' ? 'escalate' : 'auto_select',
-                success: true,
-              });
-              actualModel = __targetModel;
-              actualProvider = __targetRuntimeProvider;
-              _providerResolution = __targetResolution;
-              openai = __targetResolution.client;
-            } else {
-              generateLog.info('routing.reroute_skipped', {
-                reasonCode: 'not_applied',
-                success: false,
-              });
-            }
+          } catch (orchErr) {
+            generateLog.warnError('reasoning.orchestrator_failed', orchErr);
           }
-        } catch (orchErr) {
-          generateLog.warnError('reasoning.orchestrator_failed', orchErr);
-        }
 
-        ciraRuntimeBundle = await ciraEngine.runUserMessage({
-          text: prompt,
-          attachments: processedFiles.map(toCiraAttachment).filter(Boolean),
-          history: __conversationHistoryForUnderstanding,
-          userProfile: userProfile || {},
-          userPlan: req.user?.plan || 'FREE',
-          conversationId: canPersist ? chatId : null,
-          userId: userId || null,
-          modelChoice: { model: { provider: actualProvider, id: actualModel } },
-          dryRun: true,
-          requestId: req.requestId || req.id || null,
-        });
-        ciraRuntimeBlock = buildCiraRuntimePromptBlock(ciraRuntimeBundle);
-        integrationRuntimeProfile = buildIntegrationRuntimeProfile({
-          contract: universalTaskContract,
-          semanticIntentAnalysis,
-          ciraRuntimeBundle,
-          attachments: processedFiles,
-          fileIds: processedFiles.map(f => f.id || f.fileId || f.openaiFileId || f.name || 'attachment'),
-        });
-        const aiProductOsProfile = semanticIntentAnalysis ? {
-          structuredIntent: {
-            intent_primary: semanticIntentAnalysis.structured_intent.intent_primary,
-            intent_secondary: semanticIntentAnalysis.structured_intent.intent_secondary,
-            final_output: semanticIntentAnalysis.structured_intent.final_output,
-            confidence: semanticIntentAnalysis.structured_intent.confidence,
-            skill_ids: semanticIntentAnalysis.structured_intent.skill_ids,
-            required_agents: semanticIntentAnalysis.structured_intent.required_agents,
-            required_tools: semanticIntentAnalysis.structured_intent.required_tools,
-          },
-          modelRouter: {
-            selected_model: semanticIntentAnalysis.model_routing.selection?.model?.id || null,
-            provider: semanticIntentAnalysis.model_routing.selection?.model?.provider || null,
-            score: semanticIntentAnalysis.model_routing.selection?.score || 0,
-            request: semanticIntentAnalysis.model_routing.request,
-          },
-          skillPlan: {
-            primary_skill_id: semanticIntentAnalysis.skill_plan.primary_skill_id,
-            selected_skills: semanticIntentAnalysis.skill_plan.selected_skills.map(skill => skill.id),
-            output_formats: semanticIntentAnalysis.skill_plan.output_formats,
-            quality_rules: semanticIntentAnalysis.skill_plan.quality_rules,
-            release_policy: semanticIntentAnalysis.skill_plan.release_policy,
-          },
-          graphRuntime: {
-            graph_id: semanticIntentAnalysis.product_os_plan.graph_id,
-            node_count: semanticIntentAnalysis.product_os_plan.nodes.length,
-            validation_ok: semanticIntentAnalysis.product_os_plan_validation.ok,
-            release_gate: semanticIntentAnalysis.product_os_plan.release_gate,
-          },
-        } : null;
-        enterpriseRuntimeProfile = {
-          ...buildEnterpriseRuntimeProfile(universalTaskContract, enterpriseExecutionGraph),
-          agenticOperatingCore: agenticOperatingCore.summary,
-          toolRuntime: enterpriseToolRuntimePlan.summary,
-          qaPreflight: enterpriseQaBoardReview.summary,
-          aiProductOs: aiProductOsProfile,
-          ciraRuntime: ciraRuntimeBundle ? {
-            request_id: ciraRuntimeBundle.envelope?.request_id,
-            stage: ciraRuntimeBundle.stage,
-            primary_intent: ciraRuntimeBundle.envelope?.intent_analysis?.primary_intent?.id,
-            workflow_nodes: ciraRuntimeBundle.envelope?.workflow_graph?.nodes?.length || 0,
-            release_decision: ciraRuntimeBundle.final_response_frame?.release_decision || null,
-            ready_to_deliver: ciraRuntimeBundle.validation_frame?.ready_to_deliver || false,
-          } : null,
-          integrationRuntime: integrationRuntimeProfile?.promptProfile || null,
-        };
-        enterpriseExecutionBlock = `\n\n${buildEnterpriseExecutionPrompt(enterpriseExecutionGraph)}\n\n${buildAgenticOperatingPrompt(agenticOperatingCore)}\n\nEnterprise runtime profile (policy summary, do not reveal to user):\n${JSON.stringify(enterpriseRuntimeProfile, null, 2)}${ciraRuntimeBlock}`;
-      } catch (contractErr) {
-        generateLog.warnError('tasks.enterprise_contract_unavailable', contractErr);
-      }
-      {
+          ciraRuntimeBundle = await ciraEngine.runUserMessage({
+            text: prompt,
+            attachments: processedFiles.map(toCiraAttachment).filter(Boolean),
+            history: __conversationHistoryForUnderstanding,
+            userProfile: userProfile || {},
+            userPlan: req.user?.plan || 'FREE',
+            conversationId: canPersist ? chatId : null,
+            userId: userId || null,
+            modelChoice: { model: { provider: actualProvider, id: actualModel } },
+            dryRun: true,
+            requestId: req.requestId || req.id || null,
+          });
+          ciraRuntimeBlock = buildCiraRuntimePromptBlock(ciraRuntimeBundle);
+          integrationRuntimeProfile = buildIntegrationRuntimeProfile({
+            contract: universalTaskContract,
+            semanticIntentAnalysis,
+            ciraRuntimeBundle,
+            attachments: processedFiles,
+            fileIds: processedFiles.map(f => f.id || f.fileId || f.openaiFileId || f.name || 'attachment'),
+          });
+          const aiProductOsProfile = semanticIntentAnalysis ? {
+            structuredIntent: {
+              intent_primary: semanticIntentAnalysis.structured_intent.intent_primary,
+              intent_secondary: semanticIntentAnalysis.structured_intent.intent_secondary,
+              final_output: semanticIntentAnalysis.structured_intent.final_output,
+              confidence: semanticIntentAnalysis.structured_intent.confidence,
+              skill_ids: semanticIntentAnalysis.structured_intent.skill_ids,
+              required_agents: semanticIntentAnalysis.structured_intent.required_agents,
+              required_tools: semanticIntentAnalysis.structured_intent.required_tools,
+            },
+            modelRouter: {
+              selected_model: semanticIntentAnalysis.model_routing.selection?.model?.id || null,
+              provider: semanticIntentAnalysis.model_routing.selection?.model?.provider || null,
+              score: semanticIntentAnalysis.model_routing.selection?.score || 0,
+              request: semanticIntentAnalysis.model_routing.request,
+            },
+            skillPlan: {
+              primary_skill_id: semanticIntentAnalysis.skill_plan.primary_skill_id,
+              selected_skills: semanticIntentAnalysis.skill_plan.selected_skills.map(skill => skill.id),
+              output_formats: semanticIntentAnalysis.skill_plan.output_formats,
+              quality_rules: semanticIntentAnalysis.skill_plan.quality_rules,
+              release_policy: semanticIntentAnalysis.skill_plan.release_policy,
+            },
+            graphRuntime: {
+              graph_id: semanticIntentAnalysis.product_os_plan.graph_id,
+              node_count: semanticIntentAnalysis.product_os_plan.nodes.length,
+              validation_ok: semanticIntentAnalysis.product_os_plan_validation.ok,
+              release_gate: semanticIntentAnalysis.product_os_plan.release_gate,
+            },
+          } : null;
+          enterpriseRuntimeProfile = {
+            ...buildEnterpriseRuntimeProfile(universalTaskContract, enterpriseExecutionGraph),
+            agenticOperatingCore: agenticOperatingCore.summary,
+            toolRuntime: enterpriseToolRuntimePlan.summary,
+            qaPreflight: enterpriseQaBoardReview.summary,
+            aiProductOs: aiProductOsProfile,
+            ciraRuntime: ciraRuntimeBundle ? {
+              request_id: ciraRuntimeBundle.envelope?.request_id,
+              stage: ciraRuntimeBundle.stage,
+              primary_intent: ciraRuntimeBundle.envelope?.intent_analysis?.primary_intent?.id,
+              workflow_nodes: ciraRuntimeBundle.envelope?.workflow_graph?.nodes?.length || 0,
+              release_decision: ciraRuntimeBundle.final_response_frame?.release_decision || null,
+              ready_to_deliver: ciraRuntimeBundle.validation_frame?.ready_to_deliver || false,
+            } : null,
+            integrationRuntime: integrationRuntimeProfile?.promptProfile || null,
+          };
+          enterpriseExecutionBlock = `\n\n${buildEnterpriseExecutionPrompt(enterpriseExecutionGraph)}\n\n${buildAgenticOperatingPrompt(agenticOperatingCore)}\n\nEnterprise runtime profile (policy summary, do not reveal to user):\n${JSON.stringify(enterpriseRuntimeProfile, null, 2)}${ciraRuntimeBlock}`;
+        } catch (contractErr) {
+          generateLog.warnError('tasks.enterprise_contract_unavailable', contractErr);
+        }
         // What the plan decided, in facts: difficulty, the effort the user
         // chose (only when chosen) and the model that will answer.
         const __planParts = [];
@@ -6740,6 +6142,7 @@ router.post(
       if (userId && !__publicWebReadonly) {
         try {
           const coworkPrompt = coworkEngine.buildCoworkSystemPrompt(userId, {
+            plan: req.user?.plan,
             chatId: canPersist ? chatId : null,
             model: actualModel,
           });
@@ -6798,22 +6201,31 @@ router.post(
       // is a security boundary: untrusted page text never gains shell/files/
       // connectors merely because the user pasted a URL.
       const _explicitWebGrounding = __publicWebReadonly;
+      const browserPolicy = require('../services/computer/browser-policy');
       const _webSearchAllowed =
-        req.body.disableWebSearch !== true
-        && (_explicitWebGrounding || req.body.disableAgentic !== true)
+        !pageFind && req.body.disableWebSearch !== true
+        && !browserPolicy.webBlocked(customGpt?.capabilities)
+        // Preserve an explicit reader request. A command for the current
+        // browser tab is not a public search query.
+        && (explicitWebRead || !browserPolicy.interactiveBrowserRequest(prompt))
+        && (_explicitWebGrounding || explicitWebRead || req.body.disableAgentic !== true)
         // A turn that ends in a clarifying question never searches the web.
         && !(intentTriageDecision && intentTriageDecision.action === 'ask' && intentTriageDecision.question);
       if (typeof prompt === 'string' && prompt.length > 0) {
         const _webGroundingPrompt = _explicitWebGrounding
           ? __publicWebQuery
-          : prompt;
+          : readerOnly ? requestedReaderPrompt : prompt;
         // Run web search + orchestration memory in parallel — both are
         // independent reads on the same prompt/userId.
-        const _memoryAdapter = userId && !__publicWebReadonly ? getMemoryAdapter() : null;
+        const _memoryAdapter = userId && !__publicWebReadonly && !signal.aborted && __memoryLease?.current() ? getMemoryAdapter() : null;
         const _wsStart = Date.now();
         const _webSearchOptions = {
           mode: webSearchMode === 'dedicated' ? 'dedicated' : 'auto',
-          directUrlGrounding: _explicitWebGrounding,
+          directUrlGrounding: _explicitWebGrounding || readerOnly,
+          readerOnly,
+          signal,
+          userId,
+          chatId: canPersist ? chatId : null,
         };
         // Announce the step only when a search really runs: «Buscando en la
         // web» on a «¿qué hay en esta imagen?» turn was a label, not a search.
@@ -6822,11 +6234,15 @@ router.post(
         // reduced to their origin), capped at 60 chars.
         let __webHandle = null;
         let __webFailed = false;
-        if (_willSearchWeb) __webHandle = turnProgress.begin('web', turnProgressLib.webLabel(sanitizeWebSearchQuery(_webGroundingPrompt)), { tool: 'web_search', kind: 'web' });
+        let readerCoverage = null;
+        if (_willSearchWeb) __webHandle = turnProgress.begin('web',
+          readerOnly ? 'Leyendo las fuentes seleccionadas' : turnProgressLib.webLabel(sanitizeWebSearchQuery(_webGroundingPrompt)),
+          { tool: 'web_search', kind: 'web' });
         const [_webCtx, _orchMem] = await Promise.all([
           _willSearchWeb
             ? enrichWithWebSearch(_webGroundingPrompt, {
               ..._webSearchOptions,
+              onReaderCoverage: (value) => { if (readerOnly) readerCoverage = value; },
               // Provider errors degrade to null inside: the outcome tells a
               // failed search from one that found nothing.
               onOutcome: (outcome) => { if (outcome === 'failed') __webFailed = true; },
@@ -6834,35 +6250,52 @@ router.post(
                 .catch((e) => { __webFailed = true; generateLog.warnError('web_search.unavailable', e); return null; })
             : Promise.resolve(null),
           _memoryAdapter
-            ? _memoryAdapter.buildMemoryPrompt(userId, prompt).catch((e) => { generateLog.warnError('memory.orchestration_unavailable', e); return null; })
+            ? _memoryAdapter.buildMemoryPrompt(userId, prompt, { signal }).catch((e) => { generateLog.warnError('memory.orchestration_unavailable', e); return null; })
             : Promise.resolve(null),
         ]);
         if (_webCtx?.block) webSearchBlock = _webCtx.block;
+        else if (readerOnly) webSearchBlock = 'No se pudo leer la fuente solicitada. Dilo claramente. No atribuyas datos a una página sin verificarla.';
         if (_orchMem) orchMemoryBlock = _orchMem;
-        if (Array.isArray(_webCtx?.sources) && _webCtx.sources.length > 0) {
+        if (readerCoverage || (Array.isArray(_webCtx?.sources) && _webCtx.sources.length > 0)) {
           const elapsedMs = Date.now() - _wsStart;
-          webSearchSources = _webCtx.sources;
-          if (__webHandle) {
+          webSearchSources = _webCtx?.sources || [];
+          if (__webHandle && !webSearchSources.length) {
+            __webHandle.fail('No se pudieron leer las fuentes seleccionadas', { detail: '' });
+          } else if (__webHandle) {
             __webHandle.done(webSearchSources.length === 1 ? 'Fuente encontrada' : 'Fuentes encontradas', {
               detail: turnProgressLib.sourcesNote(webSearchSources),
               meta: { sources: webSearchSources.length },
             });
           }
           webSearchMeta = {
-            provider: _webCtx.source || 'web',
-            query: _webCtx.query || _webGroundingPrompt.slice(0, 200),
+            provider: readerOnly ? 'web_fetch' : _webCtx.source || 'web',
+            query: readerOnly ? '' : _webCtx.query || _webGroundingPrompt.slice(0, 200),
             elapsedMs,
+            ...(readerCoverage ? { readerCoverage } : {}),
           };
           // Stream the searched sources to the client so the UI can render
           // the ChatGPT-style "Fuentes" chip + right-side Activity panel.
           // Best-effort: never let a socket error break generation.
           try {
-            res.write(`data: ${JSON.stringify({ type: 'web_sources', provider: webSearchMeta.provider, query: webSearchMeta.query, elapsedMs, sources: webSearchSources })}\n\n`);
+            res.write(`data: ${JSON.stringify({ type: 'web_sources', ...webSearchMeta, sources: webSearchSources })}\n\n`);
           } catch { /* socket gone */ }
         } else if (__webHandle && __webFailed) {
           __webHandle.fail('La búsqueda en la web no respondió', { detail: '' });
         } else if (__webHandle) {
           __webHandle.done('La búsqueda no aportó fuentes', { detail: '' });
+        }
+        // A settings change or deletion on a second replica cannot close
+        // this process's lease. Check once after web I/O, before active
+        // recall, its SSE frame, automatic learning and the model handoff.
+        if (_willSearchWeb && __memoryLease?.current() && !signal.aborted) {
+          const current = await chatLatencyPolicy.resolveWithinBudget(
+            Promise.all([
+              mayPersistMemory(),
+              require('../services/memory/vault').indexReceiptCurrent(userId, memoryIndexReceipt),
+            ]).then(([enabled, unchanged]) => enabled && unchanged),
+            { fallback: false, signal, label: 'memory-after-web' },
+          );
+          if (!current) __memoryLease.close();
         }
       }
 
@@ -6879,7 +6312,7 @@ router.post(
       let memoryItems = null;
       let memoryMeta = null;
       try {
-        if (userId && !__publicWebReadonly && typeof prompt === 'string' && prompt.trim()) {
+        if (userId && !__publicWebReadonly && !signal.aborted && typeof prompt === 'string' && prompt.trim() && __memoryLease?.current()) {
           memoryMetrics.record('turn');
           const mem = memoryIntelligence.analyze(prompt);
           // (a) FORGET: honour explicit "olvida eso / forget that".
@@ -6919,9 +6352,11 @@ router.post(
           if (memoryLlmExtract.available()) {
             const _uid = userId;
             const _prompt = prompt;
-            setImmediate(async () => {
+            memoryErasure.defer(_uid, async lease => {
               try {
+                if (!await mayPersistMemory(_uid) || !lease.current()) return;
                 const llmFacts = await memoryLlmExtract.extractFacts(_prompt);
+                if (!lease.current() || !llmFacts?.length || !await mayPersistMemory() || !lease.current()) return;
                 for (const f of llmFacts) {
                   try {
                     activeMemory.createMemoryEntry(_uid, f.fact, {
@@ -6960,10 +6395,15 @@ router.post(
               memoryMetrics.recordReason(reason);
               // Semantic re-rank: understands MEANING (real embeddings when a key
               // is configured). Fail-open — keeps lexical order if unavailable.
-              try { candidates = await memorySemantic.semanticRerank(prompt, candidates, { limit: 12 }); } catch { /* keep lexical */ }
+              try {
+                candidates = await chatLatencyPolicy.resolveWithinBudget(
+                  memorySemantic.semanticRerank(prompt, candidates, { limit: 12 }),
+                  { signal, fallback: candidates, label: 'memory-rerank' },
+                );
+              } catch { /* keep lexical */ }
               const bar = explicitCue ? EXPLICIT_BAR : IMPLICIT_BAR;
               const relevant = candidates.filter((m) => typeof m.score !== 'number' || m.score >= bar);
-            if (relevant.length > 0) {
+            if (relevant.length > 0 && !signal.aborted && __memoryLease.current()) {
               const now = Date.now();
               // Explainable, blended ranking: surfaces WHY each item was recalled.
               const ranked = memoryEngine.rankRecall(prompt, relevant, { topics: mem.recall.topics, limit: 6 });
@@ -6989,10 +6429,7 @@ router.post(
                };
                // Inject so the model actually USES + CITES what it remembered.
                activeMemoryBlock = memoryEngine.buildBlock(memoryItems);
-               // Stream a memory frame so the UI can render the MEMORIA section.
-               try {
-                 res.write(`data: ${JSON.stringify({ type: 'memory', reason: memoryMeta.reason, confidence: memoryMeta.confidence, items: memoryItems })}\n\n`);
-               } catch { /* socket gone */ }
+               // Show the facts only after the permission check at hand-off.
                // Count only: the facts are shown by the MEMORIA section, never here.
                __recallHandle.done(`Usando ${turnProgressLib.fmtInt(memoryItems.length)} ${memoryItems.length === 1 ? 'dato' : 'datos'} de tu memoria`, {
                  detail: '',
@@ -7006,6 +6443,74 @@ router.post(
           }
         }
       } catch (_memErr) { /* memory is best-effort, never break generation */ }
+
+      // Overlap the bounded project read with the rest of the turn. No
+      // automatic facts are attached until we have a usable receipt.
+      if (projectRecall && __memoryLease?.current() && !signal.aborted) {
+        projectFacts = await projectRecall;
+        if (projectFacts) projectScope.receipt.factIds = projectFacts.map(fact => fact.id);
+      }
+      // No block of personal text may outlive its source revision. In
+      // particular, a partial index read can return text without a receipt.
+      if (usedMemoryIndex && !memoryIndexReceipt) __memoryLease?.close();
+      if (__memoryLease && !__memoryLease.current()) {
+        memoryBlock = orchMemoryBlock = activeMemoryBlock = crossChatBlock = feedbackBlock = '';
+        if (attributedPersonalMemory) circuitAttributionBlock = '';
+        memoryItems = memoryMeta = null;
+        recalledMemoryFacts = [];
+        crossChatTurnsForAttribution = [];
+        __pr3LexTerms = [];
+        inferredProfile = null;
+      }
+
+      // At this point personal material can be embedded in other blocks
+      // (ranking, lexicon, instructions) and in the fitted system message.
+      // After assembly do not attempt to edit that message by substring.
+      const recalledProject = __memoryLease?.current() && projectFacts?.length;
+      const usesPersonalContext = __memoryLease?.current() && Boolean(
+        memoryBlock || orchMemoryBlock || activeMemoryBlock || crossChatBlock || feedbackBlock ||
+        inferredProfile || personalExtras.size || __pr3LexTerms?.length || recalledMemoryFacts.length ||
+        attributedPersonalMemory || memoryItems?.length || crossChatTurnsForAttribution.length || recalledProject
+      );
+      const checkAutomatic = !projectScope || Boolean(__memoryLease?.current());
+      const allowPreparedMemory = async () => {
+        const owned = () => !signal.aborted && req.user?.id === userId &&
+          (!checkAutomatic || (__memoryLease?.current() && req.body.disableMemory !== true));
+        if (!owned()) return false;
+        // Independent fresh reads. The extractor may have started a check
+        // against an older row. Never reuse it or share this grant with a
+        // subsequent hand-off (including a fallback after tool routing).
+        const valid = await chatLatencyPolicy.resolveWithinBudget(
+          Promise.all([
+            projectScope
+              ? require('../services/ai/project-turn').currentProjectTurn(
+                prisma, projectScope.receipt, { automatic: checkAutomatic },
+              )
+              : readAutomaticMemory(prisma, userId, req.body),
+            checkAutomatic && usedMemoryIndex ? require('../services/memory/vault').indexReceiptCurrent(userId, memoryIndexReceipt) : true,
+          ]).then(([enabled, unchanged]) => enabled && unchanged),
+          { fallback: false, signal, label: 'memory-before-dispatch' },
+        );
+        return valid && owned();
+      };
+
+      // Build the prompt only after recall. If the user edited, deleted or
+      // disabled memory while a read was pending, retain explicit profile
+      // and conversation instructions but omit previously derived blocks.
+      const promptBundle = masterPrompt.buildSystemPrompt({
+        language: langResolution.language,
+        userMessage: prompt,
+        customGpt: __publicWebReadonly ? null : customGpt,
+        project: __publicWebReadonly ? null : recalledProject
+          ? { ...project, memories: projectFacts, _count: { ...project._count, memories: projectFacts.length } }
+          : project,
+        userProfile: __publicWebReadonly ? null : userProfile,
+        inferredProfile: __publicWebReadonly ? null : inferredProfile,
+        fileIds: __publicWebReadonly
+          ? []
+          : processedFiles.map(f => f.id || f.fileId || f.openaiFileId || f.name || 'attachment'),
+        extraBlocks: __publicWebReadonly ? [] : __pr3ExtraBlocks.filter(block => !personalExtras.has(block) || __memoryLease?.current()),
+      });
 
       // PR-5: Grounding preface para tareas de alto coste. Detecta si
       // el contrato es de alto coste (presentations, video, deep
@@ -7345,7 +6850,9 @@ router.post(
       if (canPersist && !req._miniShortChitchat && historyMessages.length > 0) {
         let __compactHandle = null;
         try {
-          const __attachmentTokens = (Array.isArray(processedFiles) ? processedFiles : [])
+          // Keep normal history compaction. Only charge the prompt for
+          // attachments whose text is actually going into it.
+          const __attachmentTokens = (!directWordCover && Array.isArray(processedFiles) ? processedFiles : [])
             .reduce((acc, f) => acc + contextWindow.estimateTokens(String(f?.extractedText || '')), 0);
           const __compactionPlan = conversationCompactor.planCompaction({
             model: actualModel,
@@ -7362,6 +6869,7 @@ router.post(
               prisma,
               chatId,
               userId,
+              disableMemory: __publicWebReadonly || !__memoryLease?.current(),
               rows: __compactionPlan.rowsToCompact,
               previousSummary: __chatContextState?.contextSummary || '',
               previousMeta: __chatContextState?.contextSummaryMeta || null,
@@ -7423,11 +6931,12 @@ router.post(
       // turn (no document/spreadsheet/PDF attached) through a vision model
       // if one is reachable — so "transcribe this screenshot" works even on
       // the free text model. Document-centric turns keep the user's model
-      // and drop loose images, preserving the existing document focus.
+      // and drop loose images, preserving the existing document focus, unless
+      // the message is about a picture that was brought back for it.
       const nativeVisionForTurn = routeSupportsVision(actualProvider, actualModel);
       const keepImagesForVision = processedFiles.some(f => isImageFileRecord(f))
         && (nativeVisionForTurn
-          || (!currentTurnHasNonImageFiles && routeCanReachVision(actualProvider, actualModel)));
+          || ((!currentTurnHasNonImageFiles || __chatPictures.length > 0) && routeCanReachVision(actualProvider, actualModel)));
       let messages = [systemInstruction];
       // «está en inglés», «los nombres son…» said while recordings of this
       // turn or of earlier turns are still in the queue reach their jobs
@@ -7478,20 +6987,25 @@ router.post(
           // intentionally omitted so a "dame un resumen" request cannot
           // drift into a previous weather/image-generation context.
           const historicalImageFiles = parsedFiles.filter(isHistoryImageAttachment);
-          // Older image rows keep a named stub instead of their pixels.
-          const imagesInlineForRow = inlineImageRows.has(historyIndex);
-          const imageFiles = currentTurnHasNonImageFiles || !imagesInlineForRow ? [] : historicalImageFiles;
+          // Only a picture that can be opened here travels with its message.
+          // A question about an earlier one brings it back with the last
+          // message; the others are just named.
+          const canVision = routeSupportsVision(actualProvider, actualModel);
+          const imageFiles = canVision && !currentTurnHasNonImageFiles && inlineImageRows.has(historyIndex)
+            ? historicalImageFiles.filter((f) => f.path && fsSync.existsSync(f.path) && !__recoveredFileRefs?.has(resolveFileId(f)))
+            : [];
 
           const nonImageFiles = parsedFiles.filter(f =>
             !(isImageMime(f.mimeType) || isImageMime(f.type) || f?.type === 'image')
           );
 
-          const canVision = routeSupportsVision(actualProvider, actualModel);
+          const namedImages = m.role === 'USER'
+            ? nameSentImages(historicalImageFiles.filter((f) => !imageFiles.includes(f)), keepImagesForVision ? __recoveredFileRefs : null, nativeVisionForTurn) : '';
 
-          if (imageFiles.length > 0 && canVision) {
-            let textContent = m.content;
+          if (imageFiles.length > 0) {
+            let textContent = m.content + namedImages;
 
-            if (m.role === 'USER' && imageFiles.length > 0) {
+            if (m.role === 'USER') {
               // Task-first: the user's text is the task, the image is its
               // content. The old "please transcribe" wording hijacked terse
               // instructions into bare transcriptions.
@@ -7504,25 +7018,20 @@ router.post(
 
             for (const imgFile of imageFiles) {
               try {
-                const imagePath = imgFile.path;
-                if (imagePath && fsSync.existsSync(imagePath)) {
-                  // Async read: a multi-MB image read with readFileSync blocks
-                  // the event loop and stalls every concurrent SSE stream.
-                  const imageData = await fs.readFile(imagePath);
-                  const base64Image = imageData.toString('base64');
-                  const mimeType = imgFile.mimeType || imgFile.type || 'image/png';
+                // Async read: a multi-MB image read with readFileSync blocks
+                // the event loop and stalls every concurrent SSE stream.
+                const imageData = await fs.readFile(imgFile.path);
+                const base64Image = imageData.toString('base64');
+                const mimeType = imgFile.mimeType || imgFile.type || 'image/png';
 
-                  contentArray.push({
-                    type: 'image_url',
-                    image_url: {
-                      url: `data:${mimeType};base64,${base64Image}`,
-                      detail: 'high'
-                    }
-                  });
-                  generateLog.info('history.image_added', { imageCount: 1 });
-                } else {
-                  generateLog.warn('history.image_missing', { imageCount: 1 });
-                }
+                contentArray.push({
+                  type: 'image_url',
+                  image_url: {
+                    url: `data:${mimeType};base64,${base64Image}`,
+                    detail: 'high'
+                  }
+                });
+                generateLog.info('history.image_added', { imageCount: 1 });
               } catch (imgError) {
                 generateLog.warnError('history.image_processing_failed', imgError);
               }
@@ -7550,17 +7059,7 @@ router.post(
               content: contentArray
             });
           } else {
-            let messageContent = m.content;
-
-            if (imageFiles.length > 0 && !canVision) {
-              const imageNames = imageFiles.map(f => f.name || f.originalName || 'imagen').join(', ');
-              messageContent += `\n\n[${imageFiles.length} imagen(es) adjunta(s): ${imageNames}. Este modelo no soporta entrada de imagen; las imágenes no se pudieron procesar visualmente.]`;
-            } else if (currentTurnHasNonImageFiles && historicalImageFiles.length > 0) {
-              messageContent += `\n\n[${historicalImageFiles.length} previous image attachment(s) omitted because the current user turn has document attachments. Do not use those previous visuals unless explicitly requested.]`;
-            } else if (!imagesInlineForRow && historicalImageFiles.length > 0) {
-              const imageNames = historicalImageFiles.map(f => f.name || f.originalName || 'imagen').join(', ');
-              messageContent += `\n\n[${historicalImageFiles.length} imagen(es) adjunta(s) anteriormente: ${imageNames}. Solo las imágenes más recientes viajan en cada turno; si el usuario pide volver a esta, pídele que la reenvíe.]`;
-            }
+            let messageContent = m.content + namedImages;
 
             if (nonImageFiles.length > 0) {
               const fileContext = nonImageFiles.map(f => {
@@ -7593,11 +7092,13 @@ router.post(
       }
 
       let finalPrompt = prompt;
-      if (processedFiles.length > 0) {
+      if (processedFiles.length > 0 && !directWordCover) {
+        const preserveVerbatimExtract = messageAttachments.isExactDocumentExtractionQuestion(prompt);
         const describeFileForText = (f) => {
+          const displayPath = f.relativePath || f.name;
           const preparedContent = messageAttachments.isProfessionalDocumentSynthesisRequest(prompt)
             ? messageAttachments.prepareDocumentTextForProfessionalSynthesis(f.extractedText || '')
-            : '';
+            : messageAttachments.cleanExtractedDocumentText(f.extractedText || '', { preserveVerbatim: preserveVerbatimExtract });
           const content = preparedContent || f.extractedText || messageAttachments.describeUnextractedAttachment(f);
           // OCR text is labelled with its engine(s) and confidence so it is
           // never taken as exact: a low-confidence read can contradict the
@@ -7607,9 +7108,9 @@ router.post(
             : null;
           if (ocrProvenance && (ocrProvenance.header || isImageFileRecord(f))) {
             const pixelsNote = isImageFileRecord(f) && keepImagesForVision ? '; la imagen adjunta manda' : '';
-            return `File: ${f.name}\nContent (${imageAttachmentVision.describeOcrProvenance(ocrProvenance)}${pixelsNote}): ${content}`;
+            return `File: ${displayPath}\nContent (${imageAttachmentVision.describeOcrProvenance(ocrProvenance)}${pixelsNote}): ${content}`;
           }
-          return `File: ${f.name}\nContent: ${content}`;
+          return `File: ${displayPath}\nContent: ${content}`;
         };
 
         // Images that will be handed to a vision model are sent as real
@@ -7630,7 +7131,15 @@ router.post(
           });
           fileContext = textContextFiles.map(describeFileForText).join('\n\n');
         } else if (processedFiles.length > 1) {
-          fileContext = rawFileContext;
+          const folderEntries = processedFiles.filter((f) => f && typeof f.relativePath === 'string' && f.relativePath.includes('/'));
+          const folderHeader = folderEntries.length > 0
+            ? [
+              `Complete attached folder environment (${processedFiles.length} files across subfolders — analyze all files and fields cohesively):`,
+              ...processedFiles.slice(0, 120).map((f) => `- ${f.relativePath || f.name} (${f.mimeType || 'file'})`),
+              '',
+            ].join('\n')
+            : '';
+          fileContext = `${folderHeader}${rawFileContext}`;
         } else {
           // Single attachment: the uploaded-file context carries the OCR
           // provenance label too (a low-confidence read on a text-only turn
@@ -7705,7 +7214,7 @@ router.post(
             'Greek $\\alpha, \\beta, \\pi$, sub/superscripts $x_1, y^2$, matrices $\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$.';
         }
 
-        const documentTurnGuard = currentTurnHasNonImageFiles
+        const documentTurnGuard = currentTurnHasNonImageFiles && !__chatPictures.length
           ? [
             'CURRENT TURN DOCUMENT LOCK:',
             '- The attached document/spreadsheet/PDF files below are the active source for this user request.',
@@ -7737,6 +7246,77 @@ router.post(
         attachments: openaiFiles.map(fileId => ({ file_id: fileId, tools: [{ type: "file_search" }] }))
       });
 
+      return {
+        allowPreparedMemory: usesPersonalContext || projectScope ? allowPreparedMemory : null,
+        allowToolSources: _webSearchAllowed && !readerOnly && !__publicWebReadonly,
+        // An unpersonalized prompt may acquire a memory observation in
+        // the tool loop. Its next model call still needs a fresh grant.
+        allowToolMemory: checkAutomatic ? allowPreparedMemory : () => false,
+        messages, inferredProfile, __requestBrief, __requestBriefPublic, __requestBriefBlock, __requestBriefHints,
+        __conversationHistoryForUnderstanding, langResolution, promptBundle, directWordCover, directGreeting, memoryBlock,
+        crossChatBlock, feedbackBlock, operationalRagContext, evidenceBlock, documentEnrichment,
+        documentEnrichmentBlock, universalTaskContract, semanticIntentAnalysis, intentTriageDecision,
+        webSearchBlock, webSearchSources, webSearchMeta, activeMemoryBlock, memoryItems, memoryMeta,
+        selectedSkillsBlock, systemBlocks, historyMessages, nativeVisionForTurn, keepImagesForVision,
+        __mediaTranscriptTurn,
+      };
+      }
+
+      const preparedPrompt = reviewRef
+        ? wordReview.buildWordReviewPrompt(prompt, reviewText, await _langResolutionPromise)
+        : excerptReview
+        ? (readingReview ? readingService.buildReadingPrompt : codingWorkspaceService.buildCodeReviewPrompt)(
+          prompt, await _langResolutionPromise,
+        )
+        : await prepareConversationPrompt();
+      const {
+        inferredProfile, __requestBrief, __requestBriefPublic, __requestBriefBlock, __requestBriefHints,
+        __conversationHistoryForUnderstanding, langResolution, promptBundle, directWordCover, directGreeting, memoryBlock,
+        crossChatBlock, feedbackBlock, operationalRagContext, evidenceBlock, documentEnrichment,
+        documentEnrichmentBlock, universalTaskContract, semanticIntentAnalysis, intentTriageDecision,
+        webSearchBlock, activeMemoryBlock, memoryItems, memoryMeta,
+        selectedSkillsBlock, systemBlocks, historyMessages, nativeVisionForTurn, keepImagesForVision,
+        __mediaTranscriptTurn,
+      } = preparedPrompt;
+      let { messages, webSearchSources, webSearchMeta } = preparedPrompt;
+      let memoryContextChanged = false;
+      let memoryFrameSent = false;
+      let agentStarted = false;
+      const closeForChangedMemory = cache => {
+        const code = 'memory_context_changed';
+        const english = String(langResolution.language).toLowerCase().startsWith('en');
+        streamFailureMessage = projectScope
+          ? (english
+            ? 'I could not confirm the project or its memory permissions. Check the project and any completed steps before trying again.'
+            : 'No pude confirmar el proyecto o los permisos de memoria. Revisa el proyecto y los pasos ya completados antes de volver a intentarlo.')
+          : agentStarted
+          ? (english
+            ? 'I stopped because I could not confirm memory access. Check completed steps before repeating any action.'
+            : 'Detuve la tarea porque no pude confirmar el acceso a la memoria. Revisa los pasos completados antes de repetir una acción.')
+          : (english
+            ? 'I could not confirm memory access for this reply. Check your preferences before sending again.'
+            : 'No pude confirmar la memoria de este turno. Revisa tus preferencias antes de volver a enviar el mensaje.');
+        cache?.fail(code);
+        closeGenerateSseWithError(res, { message: streamFailureMessage, code, recovered: false, retryable: false });
+      };
+      const allowHandoff = async (publish = true) => {
+        if (memoryContextChanged) return false;
+        try {
+          const check = preparedPrompt.allowPreparedMemory || (!publish && preparedPrompt.allowToolMemory);
+          if (check && await check()) {
+            if (publish && memoryItems && memoryMeta && !memoryFrameSent && !signal.aborted) {
+              memoryFrameSent = true;
+              try {
+                res.write(`data: ${JSON.stringify({ type: 'memory', reason: memoryMeta.reason, confidence: memoryMeta.confidence, items: memoryItems })}\n\n`);
+              } catch { /* socket gone */ }
+            }
+            return !signal.aborted;
+          }
+        } catch { /* a changed or unreadable preference cannot grant access */ }
+        memoryContextChanged = true;
+        __memoryLease?.close();
+        return false;
+      };
       const fittedContext = contextWindow.fitMessagesToContext(messages, actualModel, {
         // Reserve enough completion room for trained-GPT full deliverables.
         reservedCompletionTokens: Math.min(
@@ -7823,8 +7403,17 @@ router.post(
           closeGenerateSseWithError(res, { message: streamFailureMessage, code: 'coding_tools_unavailable', recovered: false });
           return;
         }
+        // Provisioning a project is a side effect. The settings may have
+        // changed during preflight, before the agent can start work.
+        if (preparedPrompt.allowPreparedMemory && !await allowHandoff(false)) {
+          turnStop.checkpoint();
+          closeForChangedMemory();
+          return;
+        }
         const preparingProject = turnProgress.begin('coding-workspace', 'Preparando el proyecto', { tool: 'pipeline' });
-        const prepared = await codingWorkspaceService.prepareChatCodingWorkspace(codingWorkspaceInput);
+        const prepared = await codingWorkspaceService.prepareChatCodingWorkspace({
+          ...codingWorkspaceInput, expectedProjectId: verifiedCodingWorkspace.projectId,
+        });
         if (signal.aborted) return;
         if (!prepared.ok || !prepared.active || !prepared.projectId) {
           const code = prepared.error || 'coding_unavailable';
@@ -7870,7 +7459,7 @@ router.post(
         : { isCodeTask: false, confidence: 0 };
 
       let autonomousGoalRunId = null;
-      if (!verifiedCodingWorkspace && isAuth && chatId && typeof prompt === 'string') {
+      if (!excerptReview && !verifiedCodingWorkspace && isAuth && chatId && typeof prompt === 'string') {
         try {
           const goalEscalation = await autonomousGoalEscalation.maybeCreateAutonomousGoalRun({
             prisma,
@@ -7910,7 +7499,7 @@ router.post(
       req._autonomousGoalRunId = autonomousGoalRunId;
 
       let codexRunId = null;
-      if (!verifiedCodingWorkspace && isAuth && chatId && typeof prompt === 'string') {
+      if (!excerptReview && !verifiedCodingWorkspace && isAuth && chatId && typeof prompt === 'string') {
         if (codeIntent.isCodeTask && codeIntent.confidence >= 0.75) {
           try {
             const codexRun = enqueueCodexRun({
@@ -7993,6 +7582,11 @@ router.post(
         }
         // Wrap res.write to capture future content frames into resume store
         const prevWrite = res.write.bind(res);
+        const markReplayDegraded = () => {
+          if (activeResume.resumeDegraded) return;
+          activeResume.resumeDegraded = true;
+          streamResume.markDegraded(sid).catch(() => {});
+        };
         res.write = (payload, ...rest) => {
           let contentFrameId = null;
           if (typeof payload === 'string' && payload.startsWith('data:')) {
@@ -8000,16 +7594,18 @@ router.post(
               const raw = payload.slice(5).trim();
               if (raw && raw !== '[DONE]') {
                 const obj = JSON.parse(raw);
-                // Only mirror incremental content deltas. `replace:true` frames are
-                // full cumulative snapshots (agentic sentinel / final-answer); the
-                // resume buffer is append-only, so storing them makes a reconnect
-                // re-append every full snapshot, duplicating/garbling the answer.
-                if (obj && typeof obj.content === 'string' && !obj._resumed && !obj.replace) {
+                // Corrections and resets occupy a position of their own. A
+                // replay replaces earlier text instead of appending a snapshot.
+                if (obj && typeof obj.content === 'string' && !obj._resumed && (obj.content || obj.replace === true)) {
                   const nextPosition = activeResume.nextPosition + 1;
                   if (nextPosition <= streamResume.DEFAULT_MAX_CHUNKS) {
                     activeResume.nextPosition = nextPosition;
                     contentFrameId = `${sid}:${activeResume.nextPosition}`;
                     const idFrame = `id: ${contentFrameId}\n`;
+                    if (obj.replace === true) {
+                      activeResume.replaceAt = nextPosition;
+                      activeResume.frames.length = 0;
+                    }
                     const payloadFrame = payload;
                     activeResume.frames.push({
                       position: activeResume.nextPosition,
@@ -8019,10 +7615,9 @@ router.post(
                     if (activeResume.frames.length > streamResume.DEFAULT_MAX_CHUNKS) {
                       activeResume.frames.shift();
                     }
-                    // fire-and-forget — never block the write path. Memory is
-                    // updated before the Redis write, so active reconnects see
-                    // this high-water frame even while Redis is behind.
-                    streamResume.append(sid, obj.content).catch(() => {});
+                    // The live ring covers the gap while durable append waits.
+                    streamResume.append(sid, obj.content, { replace: obj.replace === true, position: nextPosition })
+                      .then(saved => { if (saved !== nextPosition) markReplayDegraded(); }, markReplayDegraded);
                     try {
                       const w62 = require('../services/agent-runner/engine-3h62');
                       const ad = require('../services/agent-runner/engine-adapter');
@@ -8063,6 +7658,7 @@ router.post(
                           const w64lat = require('../services/agent-runner/engine-3h64');
                           if (typeof w64lat.persistLatencyRingClosed === 'function') {
                             w64lat.persistLatencyRingClosed({
+                              includeSnapshot: false,
                               kind: 'first_token',
                               ms: activeResume._firstTokenAt - __generateStartedAt,
                               observeAdapterLatency: ad.observeAdapterLatency,
@@ -8083,7 +7679,7 @@ router.post(
                     // Do not emit an id beyond the durable chunk cap. The
                     // explicit frame tells clients that later tail content is
                     // live-only and cannot be replayed by this cursor.
-                    activeResume.resumeDegraded = true;
+                    markReplayDegraded();
                     const degradationFrame = `data: ${JSON.stringify({
                       type: 'stream_resume_degraded',
                       reason: 'chunk_cap',
@@ -8101,11 +7697,15 @@ router.post(
             prevWrite(idFrame);
           }
           broadcast(payload);
+          if (stoppedTurn && payload === STOPPED_FRAME) activeResume.stopSent = true;
+          if (payload === 'data: [DONE]\n\n') activeResume.doneSent = true;
           return prevWrite(payload, ...rest);
         };
       }
 
-            // NOTE: declared at function scope (see top of handler) so the
+      turnStop.guard(res);
+
+      // NOTE: declared at function scope (see top of handler) so the
       // outer `finally` block can read the final value. This is just an
       // assignment — promoting it to `let` here would shadow the outer
       // binding and re-introduce the responseChars:0 metric bug.
@@ -8116,7 +7716,7 @@ router.post(
       // one clarifying question, emit it as a normal assistant turn
       // and end the SSE stream. The user's next message naturally
       // becomes the disambiguating reply, no extra wiring required.
-      if (intentTriageDecision && intentTriageDecision.action === 'ask' && intentTriageDecision.question) {
+      if (!directWordCover && intentTriageDecision && intentTriageDecision.action === 'ask' && intentTriageDecision.question) {
         turnProgress.settleAll();
         turnProgress.note('clarify', 'Necesito una aclaración antes de seguir', { tool: 'plan' });
         const triageOptions = Array.isArray(intentTriageDecision.options)
@@ -8146,7 +7746,7 @@ router.post(
         fullResponseContent = triageQuestion;
         try {
           if (canPersist && userId && chatId) {
-            const __chat = await prisma.chat.findFirst({ where: { id: chatId, userId } });
+            const __chat = await prisma.chat.findFirst({ where: { id: chatId, userId, deletedAt: null } });
             if (__chat) {
               const triageTurnFingerprint = buildGenerateTurnFingerprint({
                 userId,
@@ -8238,7 +7838,7 @@ router.post(
       // visualization instead. Falls through to the normal stream on
       // refusal or error so the user never sees a blank reply.
       let artifactHandled = false;
-      if (!verifiedCodingWorkspace && artifactGenerator.isArtifactRequest(prompt)) {
+      if (!excerptReview && !verifiedCodingWorkspace && artifactGenerator.isArtifactRequest(prompt)) {
         turnProgress.settleAll();
         const __artifactHandle = turnProgress.begin('artifact', 'Diseñando la visualización interactiva', { tool: 'plan', kind: 'edit' });
         try {
@@ -8305,6 +7905,16 @@ router.post(
       // badge names the model that actually answered.
       let __modelFailover = null;
       try {
+        turnStop.checkpoint();
+        if (excerptReview) {
+          const allowed = await checkExcerptReview();
+          turnStop.checkpoint();
+          if (!allowed.ok) {
+            cacheHandle?.fail(allowed.error);
+            closeGenerateSseWithError(res, { message: allowed.message, code: allowed.error, recovered: false });
+            return;
+          }
+        }
         if (!artifactHandled) {
         // Keep images in the payload whenever this turn can reach a vision
         // model (decided above as keepImagesForVision). ai-service then
@@ -8342,7 +7952,7 @@ router.post(
             // Opening account consent does not require a tool-capable model.
             // Return through this same callback so the existing persistence,
             // active-turn ownership and stream completion remain canonical.
-            const connectionTurn = await require('../services/github/github-chat-turn').handleGithubConnectionTurn({
+            const connectionTurn = (excerptReview || directGreeting) ? null : await require('../services/github/github-chat-turn').handleGithubConnectionTurn({
               prompt, userId, chatId: canPersist ? chatId : null, db: prisma,
               files: Array.isArray(req.body.files) ? req.body.files : [],
               modality: req.body.chip || req.body.modality || req.body.generationLane || req.body.lane || null,
@@ -8377,9 +7987,14 @@ router.post(
             // Warm it now: resolved (usually without a DB read) by the time a
             // failure needs it, so the lookup never delays the first byte.
             void __turnModelLabel();
+            let __drawnPictures = '';
             // Set true once the agentic loop has streamed a sentinel to the
             // client; if we then fall back to the plain stream we must wipe
             // that sentinel first (aiService.generateStream only appends).
+            // An acknowledgement is never an instruction to reopen the last
+            // document, dispatch a project or probe a connector. Reuse the
+            // standard text generator, selected model and tool_choice below.
+            if (!excerptReview && !directGreeting) {
             let __agenticDidStream = false;
             let __chatGeneratedRefs = [];
             // ─── Agentic chat path (feature-flagged) ─────────────────
@@ -8396,7 +8011,7 @@ router.post(
               const hasImages = (processedFiles || []).some((f) => f && isImageMime(f.mimeType || f.type));
               const __imageMediaTurn = hasImages && (() => {
                 try {
-                  return require('../services/agents/media-intent').isImageMediaRequest(prompt);
+                  return require('../services/agents/media-intent').isImageMediaRequest(prompt, { picture: pictureIntent });
                 } catch (_) { return false; }
               })();
               const priorHistory = Array.isArray(messages) ? messages.slice(0, -1) : [];
@@ -8405,13 +8020,16 @@ router.post(
               // this gate, not the vision subset.
               let documentEditRequested = false;
               try {
-                documentEditRequested = require('../services/agents/agentic-trigger')
-                  .isDocumentEditRequest(prompt);
+                // A turn about a picture is never an edit of a document.
+                documentEditRequested = (!pictureIntent || pictureIntent === 'words')
+                  && require('../services/agents/agentic-trigger').isDocumentEditRequest(prompt, processedFiles || []);
               } catch (_) { documentEditRequested = false; }
               // «agrega 2 ejemplos más a tu explicación»: the brief resolved
               // the target to the previous ANSWER — the edit verb must not
               // send the turn to the document editor.
-              if (documentEditRequested && (__requestBriefHints.editsPreviousAnswer || __requestBriefHints.editsInlineText)) {
+              if (directWordCover) {
+                documentEditRequested = true;
+              } else if (documentEditRequested && (__requestBriefHints.editsPreviousAnswer || __requestBriefHints.editsInlineText)) {
                 documentEditRequested = false;
                 generateLog.info('routing.request_brief_veto', { gate: 'document_edit', target: 'previous_answer' });
               }
@@ -8429,6 +8047,7 @@ router.post(
                 prompt,
                 history: priorHistory,
                 files: processedFiles || [],
+                pictureIntent,
                 customGptCapabilities: customGpt ? (customGpt.capabilities || null) : null,
                 chip: req.body && (req.body.chip || req.body.modality || req.body.generationLane || req.body.lane),
               });
@@ -8458,7 +8077,7 @@ router.post(
                     }
                   } catch (_) { /* gate decides with what was read */ }
                 }
-                createDocRequested = __agentRunner.shouldRunAgentRunner({
+                createDocRequested = (!pictureIntent || pictureIntent === 'words') && __agentRunner.shouldRunAgentRunner({
                   files: processedFiles || [],
                   hasPriorArtifacts,
                   priorArtifactFormat,
@@ -8632,7 +8251,7 @@ router.post(
                 // rag_retrieve/docintel remain the fallback for the overflow.
                 let agenticAttachedDocuments = '';
                 try {
-                  const agenticDocs = (__chatGeneratedRefs.length ? [] : (processedFiles || []))
+                  const agenticDocs = (directWordCover || __chatGeneratedRefs.length ? [] : (processedFiles || []))
                     .filter((file) => file && !isImageMime(file.mimeType || file.type));
                   // NaN-only fallback: respect an explicit 0 (floors to the
                   // 8 KB/file minimum below) instead of `|| 120000` eating it.
@@ -8662,10 +8281,47 @@ router.post(
                 try {
                   agenticCustomGptPersona = customGpt ? (masterPrompt.buildCustomGptPromptBlock(customGpt) || '') : '';
                 } catch (_) { agenticCustomGptPersona = ''; }
+                // The loop's model sees the pictures of the turn, as the plain
+                // stream does. Four are enough to answer and to change one.
+                const turnPictures = processedFiles.filter(isImageFileRecord).slice(0, 4);
+                let agenticImages = [];
+                if (turnPictures.length && nativeVisionForTurn) {
+                  agenticImages = (await Promise.all(turnPictures
+                    .map((file) => aiService.prepareImageForVision(file.path, imageAttachmentVision.imageMimeFor(file))))).filter(Boolean);
+                } else if (turnPictures.length && !['draw', 'edit'].includes(pictureIntent) && !directWordCover) {
+                  // One that does not see them gets them read, and the person
+                  // is told by whom. Failing that, the text that was found in
+                  // them when they were uploaded.
+                  const tell = turnProgress.modelSink({ modelId: actualModel, modelLabel: await __turnModelLabel() });
+                  tell({ type: 'vision_prep', files: turnPictures.length, name: turnPictures[0].originalName || turnPictures[0].name });
+                  const read = await aiService.answerImagesWithVision(turnPictures, imageAttachmentVision.buildPictureReadingRequest(prompt), {
+                    provider: actualProvider, model: actualModel, signal, detailed: true,
+                  });
+                  if (read.text) tell({ type: 'vision_switch', from: actualModel, to: read.model });
+                  const seen = read.text || turnPictures.map((file) => String(file.extractedText || '').trim()).filter(Boolean).join('\n\n');
+                  agenticAttachedDocuments = [
+                    agenticAttachedDocuments,
+                    `--- ${turnPictures.length > 1 ? 'Imágenes' : 'Imagen'}: ${turnPictures.map((file) => file.originalName || file.name || 'imagen').join(', ')} ---\n${seen
+                      || 'No se pudo leer. Dilo así, sin suponer lo que muestra.'}`,
+                  ].filter(Boolean).join('\n\n');
+                }
                 __agenticDidStream = true;
                 // Hand-off: the pipeline rows are settled; the loop reports
                 // its own model calls as `agent_model` rows.
                 turnProgress.settleAll();
+                const agenticUserContext = (() => {
+                  const blocks = (Array.isArray(promptBundle?.systemBlocks) ? promptBundle.systemBlocks : [])
+                    .filter((b) => b && ['user-profile', 'inferred-profile', 'extra-block'].includes(b.kind))
+                    .map((b) => ({ kind: b.kind, text: String(b.text || '').trim() }))
+                    .filter((b) => b.text);
+                  const isPriority = (b) => b.kind !== 'extra-block' || b.text.startsWith('## PREFERENCIAS APRENDIDAS');
+                  return {
+                    priority: blocks.filter(isPriority).map((b) => b.text).join('\n\n').slice(0, 8000),
+                    support: blocks.filter((b) => !isPriority(b)).map((b) => b.text).join('\n\n').slice(0, 6000),
+                  };
+                })();
+                if (preparedPrompt.allowPreparedMemory && !await allowHandoff()) return '';
+                agentStarted = true;
                 const agenticResult = await agenticStream.runAgenticChat({
                   openai: agenticClient,
                   model: actualModel,
@@ -8678,6 +8334,16 @@ router.post(
                   requestBrief: __requestBriefPublic,
                   requestBriefBlock: __requestBriefBlock ? __requestBriefBlock.trim() : '',
                   preferenceBlock: feedbackBlock || '',
+                  // Who the user is and what they prefer: custom instructions,
+                  // inferred profile and the turn's understanding extras
+                  // (learned preferences, lexicon, coreference, repair).
+                  // Without it the loop only saw them inside the untrusted
+                  // history block, and lost them past 24k chars of history.
+                  userContextBlock: agenticUserContext.priority,
+                  // Lexicon, coreference and repair notes are derived by the
+                  // system from the conversation: useful context, but never
+                  // under the header that outranks the generic rules.
+                  supportContextBlock: agenticUserContext.support,
                   selectedSkillsBlock,
                   customGptCapabilities: customGpt ? (customGpt.capabilities || null) : null,
                   customGptSkillPlan: {
@@ -8695,6 +8361,8 @@ router.post(
                       ? (customGpt.actions || null)
                       : null,
                   userQuery: prompt,
+                  images: agenticImages,
+                  pictureIntent,
                   history: priorHistory,
                   res,
                   signal,
@@ -8704,12 +8372,16 @@ router.post(
                   toolCallMode: __toolCallMode,
                   thinkingLevel: req._thinkingLevel || null,
                   thinkingLevelExplicit: req._thinkingLevelExplicit === true && req._thinkingLevel !== 'disabled',
+                  pageFind,
                   webSearchIntent: req._rlcdWebSearch || null,
                   // The fresh results already in the system prompt: the loop
                   // answers from them instead of re-running the same search.
                   webGrounding: Array.isArray(webSearchSources) && webSearchSources.length
-                    ? { sources: webSearchSources.length }
+                    ? { sources: webSearchSources.filter(source => source.contextIncluded !== false).length }
                     : null,
+                  preparedWebSources: webSearchSources,
+                  collectSearchSources: preparedPrompt.allowToolSources === true,
+                  dedicatedSearch: webSearchMode === 'dedicated',
                   turnPolicy: __turnPolicy,
                   // A1: per-turn tool selection context — the cognitive decision
                   // (intent/difficulty) lets the agentic loop hand the model a
@@ -8727,16 +8399,26 @@ router.post(
                     },
                   },
                   toolContext: {
+                    userId,
+                    chatId: canPersist ? chatId : null,
+                    requestedOrganizationId: __requestedOrgIdForAi,
+                    activeOrganizationId: __orgIdForAi,
+                    disableWebSearch: req.body.disableWebSearch === true,
+                    disableMemory: !__memoryLease?.current(),
+                    hasPreparedMemory: Boolean(preparedPrompt.allowPreparedMemory),
+                    mayReusePrompt: () => allowHandoff(false),
+                    mayUseMemory: async owner => __memoryLease?.current() && await mayPersistMemory(owner) && __memoryLease.current(),
                     codingWorkspace: verifiedCodingWorkspace,
                     coworkDisabled: Boolean(verifiedCodingWorkspace),
-                    userId,
                     imageModel: typeof req.body?.imageModel === 'string' ? req.body.imageModel : undefined,
                     imageProvider: typeof req.body?.imageProvider === 'string' ? toImageEngineProvider(req.body.imageProvider) : undefined,
                     imageQuality: req.body?.imageQuality,
-                    permission: (req.body && (req.body.permission || req.body.toolPermission)) || 'default',
-                    requestedOrganizationId: __requestedOrgIdForAi,
-                    activeOrganizationId: __orgIdForAi,
-                    chatId: canPersist ? chatId : null,
+                    // Pictures drawn from the chat follow the rules of
+                    // /generate-image: the same plans and the same price.
+                    paidMedia: requirePaidPlan.hasPaidAccess(req.user),
+                    userPlan: req.user?.plan,
+                    chargePictures: ({ model: imageModel, count }) => recordApiUsage({ prisma, userId, model: imageModel, tokens: 1000 * count }),
+                    permission: chatPermission,
                     // IANA zone from the client (automations tool: «mañana a las 9» is
                     // the user's 09:00); UTC when absent or invalid. Inline on purpose:
                     // the route tests evaluate this handler in a sandbox without
@@ -8767,25 +8449,53 @@ router.post(
                       ? Math.max(0.01, Number(req.body.coworkBudget.maxCostUsd))
                       : null,
                     fileIds: agenticFileIds,
+                    // Files of earlier messages: a new picture is not made
+                    // from them, and a change works on the one asked about.
+                    recoveredFileIds: [...(__recoveredFileRefs || [])],
+                    chatPictureIds: __chatPictures,
+                    pictureIntent,
                     generatedArtifactRefs: __chatGeneratedRefs,
                     fileMetadata: (processedFiles || []).map((file) => ({
                       id: file && (file.id || file.fileId || file.uploadId || file.databaseId),
+                      ...(file?.relativePath ? { relativePath: file.relativePath } : {}),
                       mimeType: file && (file.mimeType || file.type || file.contentType),
                       name: file && (file.originalName || file.name || file.filename || file.path),
                     })).filter((file) => file.id || file.mimeType || file.name),
                     // Lets media-intent treat edit phrasings ("mejora la
                     // calidad", "recorta la imagen") as img2img edits.
                     hasImageAttachment: (processedFiles || []).some(
-                      (file) => file && isImageMime(file.mimeType || file.type)
+                      (file) => file && isImageMime(file.mimeType || file.type) && !__chatPictures.includes(file.id)
                     ),
                   },
                 });
+                if (memoryContextChanged || agenticResult?.stoppedReason === 'memory_context_changed') {
+                  memoryContextChanged = true;
+                  __memoryLease?.close();
+                  return '';
+                }
                 // Carry the harness trace to the persistence layer so the
                 // assistant message gets agent_steps + agent_metadata.
                 req._agentRun = agenticResult?.agentRun || null;
                 // AgentRunner turns: the stage timeline persisted with the
                 // assistant row (messages.agent_metadata.activityTrace).
                 req._agentActivityTrace = agenticResult?.agentActivityTrace || null;
+                // A confirmed background transcription keeps its identity even
+                // when another part of this turn fails verification or times out.
+                // These references come from executed tools, never model prose.
+                const deliveryFileIds = agenticResult?.transcriptionFileIds;
+                const hasMediaDelivery = typeof agenticResult?.mediaDeliveryHandoff === 'string'
+                  && /^[A-Za-z0-9_-]{1,160}$/.test(agenticResult.mediaDeliveryHandoff)
+                  && Array.isArray(deliveryFileIds) && deliveryFileIds.length > 0 && deliveryFileIds.length <= 50
+                  && deliveryFileIds.every((id) => typeof id === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(id));
+                if (hasMediaDelivery) {
+                  req._mediaDeliveryMetadata = {
+                    ...(typeof agenticResult.stoppedReason === 'string'
+                      ? { stoppedReason: agenticResult.stoppedReason.slice(0, 160) } : {}),
+                    mediaDeliveryHandoff: agenticResult.mediaDeliveryHandoff,
+                    transcriptionFileIds: [...new Set(deliveryFileIds)],
+                    servedBy: 'media_batch',
+                  };
+                }
                 const __agenticDurationMs = Number.isFinite(req._agentRun?.durationMs) && req._agentRun.durationMs >= 0
                   ? req._agentRun.durationMs
                   : Date.now() - __generateStartedAt;
@@ -8807,6 +8517,10 @@ router.post(
                 // them as success so the route delivers it instead of discarding
                 // it and re-generating via the plain stream.
                 const __agenticOk = agenticStream.isHandledAgenticChatResult(agenticResult);
+                // Pictures already drawn, and charged, stay with the answer
+                // whoever ends up writing it.
+                __drawnPictures = __agenticOk ? '' : agenticStream.drawnPicturesCard?.(agenticResult) || '';
+                req._agentDrawnPictures = __drawnPictures;
                 let __degrade = null;
                 if (!__agenticOk && agenticResult && agenticResult.stoppedReason) {
                   // One decision for every degraded run (agentic-degrade-policy):
@@ -8859,7 +8573,7 @@ router.post(
                       // honest close appends its own copy, so the user read
                       // both glued together. Clear the buffer first.
                       if (__agenticDidStream) {
-                        try { res.write(`data: ${JSON.stringify({ replace: true, content: '' })}\n\n`); } catch (_) { /* socket gone */ }
+                        try { res.write(`data: ${JSON.stringify({ replace: true, content: __drawnPictures })}\n\n`); } catch (_) { /* socket gone */ }
                       }
                       closeGenerateSseWithError(res, {
                         message: __degrade.message,
@@ -8876,12 +8590,23 @@ router.post(
                   }
                 }
                 if (__agenticOk) {
+                  // Only the accepted turn may update the references. Send
+                  // the whole selection because clients replace the SSE list.
+                  const selection = agenticResult.searchSelection;
+                  if (preparedPrompt.allowToolSources && !signal.aborted && selection?.sources?.length) {
+                    webSearchSources = selection.sources;
+                    webSearchMeta ||= { provider: 'web_search', query: selection.query };
+                    try {
+                      res.write(`data: ${JSON.stringify({ type: 'web_sources', ...webSearchMeta, sources: webSearchSources })}\n\n`);
+                    } catch { /* a disconnected client can reopen the same selection */ }
+                  }
                   // The live stream already contains artifact cards. Keep the
                   // compact persistence envelope separately from the model
                   // answer so post-processing and token accounting continue to
-                  // operate on real model text only.
-                  req._agentPersistedContent = Array.isArray(agenticResult.artifacts)
-                    && agenticResult.artifacts.length > 0
+                  // operate on real model text only. A pending delivery keeps
+                  // its state too, even though its artifacts do not exist yet.
+                  req._agentPersistedContent = (hasMediaDelivery || (Array.isArray(agenticResult.artifacts)
+                    && agenticResult.artifacts.length > 0))
                     && typeof agenticResult.persistedContent === 'string'
                     ? agenticResult.persistedContent
                     : null;
@@ -8904,6 +8629,7 @@ router.post(
               // Fall through to aiService.generateStream below.
             }
 
+            if (memoryContextChanged) return '';
             if (__chatGeneratedRefs.length) {
               const message = 'No pude abrir y verificar los archivos generados en este chat. No puedo concluir si sus datos coinciden; vuelve a intentarlo.';
               if (!res.writableEnded) res.write(`data: ${JSON.stringify({ replace: true, content: message })}\n\n`);
@@ -8923,8 +8649,10 @@ router.post(
             // does NOT emit a leading replace, so without this the plain answer
             // would render glued onto the discarded agent-task-state sentinel.
             if (__agenticDidStream && !res.writableEnded) {
-              try { res.write(`data: ${JSON.stringify({ replace: true, content: '' })}\n\n`); } catch (_) { /* socket gone */ }
+              try { res.write(`data: ${JSON.stringify({ replace: true, content: __drawnPictures })}\n\n`); } catch (_) { /* socket gone */ }
             }
+
+            } // End conversational tool routing.
 
             {
               // Hand-off to the model: pipeline rows are settled; the model
@@ -8936,7 +8664,9 @@ router.post(
                 : 0;
               if (__imageCount > 0) turnProgress.begin('vision', __imageCount === 1 ? 'Preparando la imagen para el modelo' : `Preparando ${__imageCount} imágenes para el modelo`, { tool: 'vision', kind: 'image', meta: { files: __imageCount } });
             }
+            if (preparedPrompt.allowPreparedMemory && !await allowHandoff()) return '';
             const out = await aiService.generateStream({
+              mayReusePrompt: preparedPrompt.allowPreparedMemory ? () => allowHandoff(false) : null,
               provider: actualProvider,
               model: actualModel,
               client: openai,
@@ -8977,7 +8707,7 @@ router.post(
               thinkingLevel: req._thinkingLevel || undefined,
               thinkingLevelExplicit: req._thinkingLevelExplicit === true && req._thinkingLevel !== 'disabled',
               trivialTurn: req._trivialTurn === true,
-              toolChoice: req._trivialTurn === true ? 'none' : undefined,
+              toolChoice: excerptReview || req._trivialTurn === true ? 'none' : undefined,
               // RLHF implicit signal: a failed turn (Conexión no disponible,
               // empty completion, fallback note, TTFB abort) is a negative
               // outcome for this (intent, difficulty, model) in routing-feedback
@@ -9033,6 +8763,12 @@ router.post(
               } catch (_) { /* advisory */ }
               throw __streamErr;
             });
+            turnStop.checkpoint();
+            if (memoryContextChanged) return '';
+            // A retry or a correction of this answer clears the screen.
+            if (__drawnPictures && !res.writableEnded) {
+              try { res.write(`data: ${JSON.stringify({ replace: true, content: `${__drawnPictures}${out || ''}` })}\n\n`); } catch (_) { /* socket gone */ }
+            }
             // Annotate the span with tokensIn / tokensOut now that we
             // have a final completion. Best-effort: failures don't
             // surface to the caller.
@@ -9084,9 +8820,16 @@ router.post(
           },
         );
 
+        turnStop.checkpoint();
+        if (memoryContextChanged) {
+          // Neither document repair, fallback generation, learning nor the
+          // successful-turn path may run on the discarded prompt.
+          closeForChangedMemory(cacheHandle);
+          return;
+        }
         // A connection instruction is fixed account UI copy; do not run
         // document repair or LLM response audits over it.
-        if (!req._githubConnectionTurn) {
+        if (!excerptReview && !req._githubConnectionTurn) {
         // Attachment "recovery" answers a weak/empty reply with the extracted
         // document text. On an EDIT turn that is an echo of the user's own
         // file presented as the answer (prod, 2026-09-25: the editor was
@@ -9384,6 +9127,7 @@ router.post(
         }
 
         }
+        turnStop.checkpoint();
         if (cacheHandle) cacheHandle.complete();
         }
 
@@ -9391,100 +9135,75 @@ router.post(
         // add them to the user's long-term memory. Runs on the next
         // tick so the reply is already ack'd to the client.
         if (!req._githubConnectionTurn && userId && !__publicWebReadonly && typeof prompt === 'string' && fullResponseContent) {
-          try {
-            // Memory extraction rides the provider ladder, never a single key.
-            const memoryOpenAI = require('../services/memory-llm-client').createMemoryLlmClient();
-            longTermMemory.extractFactsAsync({
-              openai: memoryOpenAI,
-              userId,
-              userMessage: prompt,
-              assistantMessage: fullResponseContent,
-            });
-            // PR-3: also extract personal lexicon terms from the same turn.
-            // Separate LLM call (different prompt, different output shape),
-            // also fire-and-forget. Disabled via SIRAGPT_LEXICON_DISABLED=1.
-            personalLexicon.extractTermsAsync({
-              openai: memoryOpenAI,
-              userId,
-              userMessage: prompt,
-              assistantMessage: fullResponseContent,
-            });
-            // Phase 3: learned user-profile inference. Runs every 5 user
-            // turns to keep cost bounded and to need at least a handful of
-            // signals before drawing conclusions. Best-effort; failures
-            // never affect the chat response.
+          if (__memoryLease?.current()) {
             try {
-              const __pi = require('../services/user-profile-inference');
-              const __piEnabled = String(process.env.ENABLE_PROFILE_INFERENCE || 'true').toLowerCase() !== 'false';
-              const __userTurnsForInference = (__conversationHistoryForUnderstanding || [])
-                .filter((m) => m && m.role === 'user');
-              const __turnCount = __userTurnsForInference.length + 1; // +1 for the current turn
-              const __cadence = Number(process.env.SIRA_PROFILE_INFERENCE_CADENCE || 5);
-              if (__piEnabled && __turnCount > 0 && __turnCount % Math.max(1, __cadence) === 0) {
-                setImmediate(async () => {
-                  try {
-                    let anthropicClient = null;
-                    const apiKey = process.env.ANTHROPIC_API_KEY || process.env.SIRA_ANTHROPIC_API_KEY;
-                    if (apiKey) {
-                      try {
-                        const Anthropic = require('@anthropic-ai/sdk');
-                        anthropicClient = new Anthropic({ apiKey });
-                      } catch (_initErr) { /* skip */ }
-                    }
-                    if (!anthropicClient) return;
-                    const messagesForInference = [
-                      ...__userTurnsForInference.map((m) => ({ role: 'user', content: m.content })),
-                      { role: 'user', content: prompt },
-                    ];
-                    const result = await __pi.inferAndPersistProfile({
-                      userId,
-                      messages: messagesForInference,
-                      anthropicClient,
-                      prismaClient: prisma,
-                      previousInferred: inferredProfile,
-                    });
-                    if (result && result.ok) {
-                      generateLog.info('profile.inference_applied', {
-                        confidence: result.inferred?.confidence || 0,
-                        success: true,
-                      });
-                    }
-                  } catch (_piErr) { /* swallow */ }
-                });
-              }
-            } catch (_piOuterErr) { /* swallow */ }
-            // Phase 4: fire-and-forget cross-chat indexing. Embeds both
-            // the user prompt and the assistant reply with category
-            // tags so they can be recalled in future chats.
-            try {
-              const crossChat = require('../services/cross-chat-retrieval');
-              if (crossChat.isEnabled() && canPersist && chatId) {
-                setImmediate(async () => {
-                  try {
-                    await crossChat.indexTurn({
-                      userId,
-                      chatId,
-                      role: 'user',
-                      content: prompt,
-                      embedder: texts => rag.embed(texts),
-                      prismaClient: prisma,
-                    });
-                    if (fullResponseContent) {
-                      await crossChat.indexTurn({
+              // Memory extraction rides the provider ladder, never a single key.
+              const memoryOpenAI = require('../services/memory-llm-client').createMemoryLlmClient();
+              longTermMemory.extractFactsAsync({
+                openai: memoryOpenAI,
+                userId,
+                mayPersistMemory,
+                userMessage: prompt,
+                assistantMessage: fullResponseContent,
+              });
+              // PR-3: also extract personal lexicon terms from the same turn.
+              // Separate LLM call (different prompt, different output shape),
+              // also fire-and-forget. Disabled via SIRAGPT_LEXICON_DISABLED=1.
+              personalLexicon.extractTermsAsync({
+                openai: memoryOpenAI,
+                userId,
+                mayPersistMemory,
+                userMessage: prompt,
+                assistantMessage: fullResponseContent,
+              });
+              // Phase 3: learned user-profile inference. Runs every 5 user
+              // turns to keep cost bounded and to need at least a handful of
+              // signals before drawing conclusions. Best-effort; failures
+              // never affect the chat response.
+              try {
+                const __pi = require('../services/user-profile-inference');
+                const __piEnabled = String(process.env.ENABLE_PROFILE_INFERENCE || 'true').toLowerCase() !== 'false';
+                const __userTurnsForInference = (__conversationHistoryForUnderstanding || [])
+                  .filter((m) => m && m.role === 'user');
+                const __turnCount = __userTurnsForInference.length + 1; // +1 for the current turn
+                const __cadence = Number(process.env.SIRA_PROFILE_INFERENCE_CADENCE || 5);
+                if (__piEnabled && __turnCount > 0 && __turnCount % Math.max(1, __cadence) === 0) {
+                  memoryErasure.defer(userId, async lease => {
+                    try {
+                      let anthropicClient = null;
+                      const apiKey = process.env.ANTHROPIC_API_KEY || process.env.SIRA_ANTHROPIC_API_KEY;
+                      if (apiKey) {
+                        try {
+                          const Anthropic = require('@anthropic-ai/sdk');
+                          anthropicClient = new Anthropic({ apiKey });
+                        } catch (_initErr) { /* skip */ }
+                      }
+                      if (!anthropicClient || !await mayPersistMemory(userId) || !lease.current()) return;
+                      const messagesForInference = [
+                        ...__userTurnsForInference.map((m) => ({ role: 'user', content: m.content })),
+                        { role: 'user', content: prompt },
+                      ];
+                      const result = await __pi.inferAndPersistProfile({
                         userId,
-                        chatId,
-                        role: 'assistant',
-                        content: fullResponseContent,
-                        embedder: texts => rag.embed(texts),
+                        messages: messagesForInference,
+                        anthropicClient,
                         prismaClient: prisma,
+                        lease,
+                        previousInferred: inferredProfile,
                       });
-                    }
-                  } catch (_ccErr) { /* swallow */ }
-                });
-              }
-            } catch (_ccOuterErr) { /* swallow */ }
-          } catch (memErr) {
-            generateLog.warnError('memory.extraction_schedule_failed', memErr);
+                      if (result && result.ok) {
+                        generateLog.info('profile.inference_applied', {
+                          confidence: result.inferred?.confidence || 0,
+                          success: true,
+                        });
+                      }
+                    } catch (_piErr) { /* swallow */ }
+                  });
+                }
+              } catch (_piOuterErr) { /* swallow */ }
+            } catch (memErr) {
+              generateLog.warnError('memory.extraction_schedule_failed', memErr);
+            }
           }
         }
 
@@ -9492,7 +9211,7 @@ router.post(
         // structured verdict (decision, blocking_flags, latency_ms,
         // reasons) so we can validate enforcement BEFORE flipping the
         // env flag SIRAGPT_BRAIN_ENFORCE=1. Never blocks delivery.
-        if (!req._githubConnectionTurn && userId && fullResponseContent) {
+        if (!excerptReview && !req._githubConnectionTurn && userId && fullResponseContent) {
           const documentClassification = documentEnrichment?.perFileProfile?.[0]
             ? { type: documentEnrichment.perFileProfile[0].type, confidence: documentEnrichment.perFileProfile[0].confidence }
             : null;
@@ -9512,8 +9231,14 @@ router.post(
           }).catch(() => { /* fully swallowed inside the hook */ });
         }
       } catch (apiError) {
-        if (cacheHandle) cacheHandle.fail(apiError && apiError.message ? apiError.message : 'stream failed');
-        if (apiError && typeof apiError === 'object' && 'name' in apiError && apiError.name === 'AbortError') {
+        stoppedTurn = turnStop.requested();
+        if (stoppedTurn) {
+          // The provider may reject, resolve with a different answer, or
+          // keep writing after Stop. Persist only pre-Stop text for this
+          // producer, even if a new turn already owns the live cache slot.
+          fullResponseContent = cacheHandle?.stop() ?? '';
+          // Upstream AbortError and first-byte timeouts must remain visible
+          // failures. Only the owner's stop request may mark history stopped.
           generateLog.warn('stream.aborted', { outcome: 'aborted' });
           // PR-2: record abandoned_stream signal (fire-and-forget).
           try {
@@ -9528,53 +9253,11 @@ router.post(
               } catch (_) {}
             });
           } catch (_) { /* fully swallowed */ }
-          // Persist-on-abort: don't throw away real work. If the model already
-          // produced meaningful content when the run was stopped, save it as
-          // the assistant message (save path is owner-scoped, save-locked and
-          // duplicate-guarded; needs no live socket) so the partial answer is
-          // still there after a reload — instead of silently vanishing.
-          try {
-            const { resolveAbortedAssistantContent } = require('../services/chat-abort-persistence');
-            const abortedContent = resolveAbortedAssistantContent(fullResponseContent);
-            if (canPersist) {
-              const savedChat = await saveChatAndTrackUsage(
-                userId,
-                chatId,
-                prompt,
-                abortedContent,
-                abortedContent.length + prompt.length,
-                actualModel,
-                processedFiles,
-                [],
-                regenerate,
-                {
-                  stoppedByUser: true,
-                  ...(idempotencyKey ? { idempotencyKey } : {}),
-                  ...(streamId ? { streamId } : {}),
-                  ...(generateIdempotencyRequestHash
-                    ? { [MESSAGE_IDEMPOTENCY_HASH_FIELD]: generateIdempotencyRequestHash }
-                    : {}),
-                },
-                req.user?.plan || null,
-                null,
-                req._agentRun || null,
-                0,
-                { observabilityLog: generateLog, rlhfFeedback, activityTrace: req._agentActivityTrace || req._turnProgress?.toMetadata({ durationMs: __firstByteAt ? __firstByteAt - __generateStartedAt : null }) || null },
-              );
-              if (req._activeGenerateTurn && !req._activeGenerateTurn.settled) {
-                req._activeGenerateTurn.resolve(savedChat);
-              }
-              generateLog.info('persistence.abort_saved', {
-                responseChars: abortedContent.length,
-                hasChat: Boolean(chatId),
-              });
-            }
-          } catch (saveErr) {
-            generateLog.warnError('persistence.abort_save_failed', saveErr);
-          }
-          // Don't rethrow, just return, as client has already aborted and doesn't expect more data/error
+          await persistStoppedReply();
+          // finally emits the stop status for any connected followers.
           return;
         }
+        if (cacheHandle) cacheHandle.fail(apiError && apiError.message ? apiError.message : 'stream failed');
         generateLog.error('stream.failed', apiError, { outcome: 'failed' });
 
         if (processedFiles.length > 0 && userId) {
@@ -9763,7 +9446,7 @@ router.post(
           }
         };
 
-        const directive = matchCreateDocumentDirective(fullResponseContent);
+        const directive = excerptReview ? null : matchCreateDocumentDirective(fullResponseContent);
 
         if (directive) {
           const { filename } = directive;
@@ -9934,7 +9617,7 @@ router.post(
         // (opening tag without a closing one, or a shape neither matcher
         // recognises) must never reach the user as raw directive syntax.
         // Strip just the tag markers and keep the inner text visible.
-        if (/\[\/?CREATE_DOCUMENT[^\]]*\]/i.test(finalContent)) {
+        if (!excerptReview && /\[\/?CREATE_DOCUMENT[^\]]*\]/i.test(finalContent)) {
           const scrubbed = finalContent.replace(/\[\/?CREATE_DOCUMENT[^\]]*\]/gi, '').trim();
           if (scrubbed.length >= MIN_VISIBLE_CHARS) finalContent = scrubbed;
         }
@@ -9960,6 +9643,8 @@ router.post(
         // cannot downgrade real deliverables to plain filenames.
         if (typeof req._agentPersistedContent === 'string' && req._agentPersistedContent.trim()) {
           finalContent = req._agentPersistedContent;
+        } else if (req._agentDrawnPictures) {
+          finalContent = `${req._agentDrawnPictures}${finalContent}`;
         }
 
         // RLCD: score confidence, optionally defer, attach metadata.
@@ -9972,7 +9657,7 @@ router.post(
             stripDocumentConfidenceFooter,
           } = require('../services/document-analysis-rlhf');
           const __rlcdAgentFin = _rlcdAgentFin({ files: processedFiles, prompt });
-          if (!req._githubConnectionTurn && rlcd.isDocumentEnabled() && __rlcdAgentFin === 'document') {
+          if (!excerptReview && !req._githubConnectionTurn && rlcd.isDocumentEnabled() && __rlcdAgentFin === 'document') {
             const __rlcdOut = rlcd.finalizeAnswer({
               text: finalContent,
               prompt,
@@ -10018,6 +9703,8 @@ router.post(
           : null;
         const assistantMeta = {
           ...(codexMeta || {}),
+          ...(excerptReview ? { source: reviewSource } : {}),
+          ...(req._mediaDeliveryMetadata || {}),
           ...(normalizedRegenerationAttempt ? { regeneration: { attempt: normalizedRegenerationAttempt } } : {}),
           ...(idempotencyKey ? { idempotencyKey } : {}),
           ...(streamId ? { streamId } : {}),
@@ -10025,7 +9712,7 @@ router.post(
             ? { [MESSAGE_IDEMPOTENCY_HASH_FIELD]: generateIdempotencyRequestHash }
             : {}),
           ...(webSearchSources ? { webSources: webSearchSources, webSearchMeta } : {}),
-          ...(memoryItems ? { memory: memoryItems, memoryMeta } : {}),
+          ...(memoryItems && __memoryLease?.current() ? { memory: memoryItems, memoryMeta } : {}),
           ...(req._contextCompaction ? { contextCompaction: req._contextCompaction } : {}),
           // Thinking duration for the collapsed trace header ("Pensó durante
           // 12 s") on historically loaded messages.
@@ -10080,6 +9767,33 @@ router.post(
         if (req._activeGenerateTurn && !req._activeGenerateTurn.settled) {
           req._activeGenerateTurn.resolve(savedChat);
         }
+        // Index only turns that were saved, with an exact reply id. An
+        // interrupted or deduplicated response has no new reply to index.
+        if (!req._githubConnectionTurn && !__publicWebReadonly && canPersist && chatId
+            && savedChat?.assistantMessage?.id && !savedChat.duplicate && !savedChat.persistError
+            && !regenerate && __memoryLease?.current()) {
+          if (projectScope && projectFacts && savedChat.userMessageId &&
+              !stoppedTurn && !signal.aborted && req.user?.id === userId) {
+            const { receipt } = projectScope;
+            const { name, description } = project;
+            const userMessageId = savedChat.userMessageId;
+            const assistantMessageId = savedChat.assistantMessage.id;
+            memoryErasure.defer(userId, lease => require('../services/project-memory').extractAndSave({
+              receipt, lease, projectName: name, projectDescription: description,
+              userMessageId, assistantMessageId, userMessage: prompt, assistantMessage: finalContent,
+            }));
+          }
+          try {
+            const crossChat = require('../services/cross-chat-retrieval');
+            if (crossChat.isEnabled()) {
+              const replyId = savedChat.assistantMessage.id;
+              memoryErasure.defer(userId, () => crossChat.indexTurn({
+                userId, chatId, replyId, role: 'user', content: prompt,
+                embedder: texts => crossChat.embedTurns(prisma, rag, texts), prismaClient: prisma, mayPersistMemory,
+              }));
+            }
+          } catch { /* optional recall */ }
+        }
         // Pre-emptive compaction: the thread is past half the context budget
         // but still fits — fold the older turns now, off the request path, so
         // the next turn does not pay the summarisation latency inline.
@@ -10111,25 +9825,6 @@ router.post(
             answer: finalContent,
             hits: operationalRagContext.hits,
             openai: rag.getOpenAI(),
-          });
-        }
-
-        // Project memory — fire-and-forget extraction of durable
-        // facts from this turn. Runs only when the chat belongs to a
-        // project; `project` was hydrated at the top of the handler.
-        // We setImmediate so response finalisation isn't blocked by
-        // an LLM call the user isn't waiting on.
-        if (project && project.id && chatId) {
-          const projectMemory = require('../services/project-memory');
-          setImmediate(() => {
-            projectMemory.extractAndSave({
-              projectId: project.id,
-              projectName: project.name,
-              projectDescription: project.description || null,
-              userMessage: prompt,
-              assistantMessage: finalContent,
-              sourceChatId: chatId,
-            }).catch(() => { /* swallowed inside extractAndSave */ });
           });
         }
       } else {
@@ -10178,7 +9873,7 @@ router.post(
                 // El mensaje actual ya se guardó en saveChatAndTrackUsage,
                 // así que el segundo más reciente es el "previo real". Pedimos 2.
                 const __recentUserMsgs = await prisma.message.findMany({
-                  where: { chatId, role: 'USER' },
+                  where: { chatId, role: 'USER', deletedAt: null, chat: { userId, deletedAt: null } },
                   orderBy: { timestamp: 'desc' },
                   take: 2,
                   select: { content: true, timestamp: true },
@@ -10259,18 +9954,18 @@ router.post(
         generateLog.warnError('usage.trailer_write_failed', usageErr);
       }
 
-      // ── Send [DONE] AFTER persistence ──────────────────────────
-      // The client's onClose callback triggers selectChat (API fetch)
-      // upon receiving [DONE]. If we send [DONE] before the DB write
-      // completes, the API returns a chat without the new assistant
-      // message and the merge overwrites the locally streamed content.
-      // Moving [DONE] after saveChatAndTrackUsage eliminates the race.
+      // The client reloads history at [DONE]. Mark success after persistence
+      // and let finally close the stream once, after any post-filter updates.
       streamCompleted = true;
-      if (!res.writableEnded) {
-        try { res.write('data: [DONE]\n\n'); } catch { /* socket gone */ }
-      }
-
     } catch (error) {
+      if (req._publicWebReadonlyTurn && turnStop.requested()) {
+        // Keep the dedupe claim for this deliberate stop. A waiting
+        // follower or reconnect must not restart search or generation.
+        stoppedTurn = true;
+        fullResponseContent = '';
+        req._publicWebReadonlyTurn.resolve({ stoppedByUser: true });
+        return;
+      }
       generateLog.error('request.failed', error, {
         durationMs: Date.now() - __generateStartedAt,
       });
@@ -10290,12 +9985,21 @@ router.post(
       }
     }
     finally {
+      __memoryLease?.close();
       // A follower response is owned by the original generation. It must stay
       // open until that owner broadcasts the terminal frame, and it must not
       // mark the shared resume record complete/failed a second time.
       if (streamResumeFollower) {
         if (__turnTap) turnFailures.finishTurn(__turnTap, { replay: true });
         return;
+      }
+      // A provider may end the original socket and return a public failure
+      // message instead of throwing. That still terminates a resumed reader
+      // as an error, even if the response text made it to chat history.
+      const terminalError = res._siraGenerateSseError;
+      if (terminalError) {
+        streamCompleted = false;
+        streamFailureMessage = terminalError.message;
       }
       if (__turnTap) {
         // Classify what the user actually got. Records nothing for a normal
@@ -10383,6 +10087,7 @@ router.post(
           });
         }
       } catch (_) { /* 3H66 sse settle order fail-open */ }
+      let namedDoneFrame = null;
       try {
         const w67set = require('../services/agent-runner/engine-3h67');
         const ad67set = require('../services/agent-runner/engine-adapter');
@@ -10401,7 +10106,7 @@ router.post(
             endSseWithEventDone: ad67set.endSseWithEventDone,
           });
           if (done67 && done67.writeDone && done67.frame && !res.writableEnded) {
-            try { res.write(done67.frame); } catch (_) { /* socket gone */ }
+            namedDoneFrame = done67.frame;
           }
         }
         if (typeof w67set.applyCreditErrorPathClosed === 'function') {
@@ -10430,6 +10135,7 @@ router.post(
           const adEnd = require('../services/agent-runner/engine-adapter');
           if (typeof w64end.persistLatencyRingClosed === 'function') {
             w64end.persistLatencyRingClosed({
+              includeSnapshot: false,
               kind: 'turn_end',
               startedAt: __generateStartedAt,
               now: Date.now(),
@@ -10546,6 +10252,7 @@ router.post(
         // replace-frame so the client sees the annotated reply.
         try {
           if (req._filterCtx && !req._filterCtx._postRan) {
+            if (stoppedTurn) req._filterCtx.aborted = true;
             if (res.headersSent && res.statusCode >= 400 && res.statusCode < 500) {
               if (!res.writableEnded) {
                 try { res.end(); } catch (_) { /* already closing */ }
@@ -10590,10 +10297,10 @@ router.post(
             if (activeGenerateTurns.get(turnRef.key) === turnRef) {
               activeGenerateTurns.delete(turnRef.key);
             }
-          }, 120_000);
+          }, 120_000).unref?.();
         }
       }
-  
+
       if (
         __ownsStreamController
         && __streamControllerKey
@@ -10603,41 +10310,58 @@ router.post(
         generateLog.info('stream.unregistered', { hasStream: Boolean(streamId) });
       }
 
+      if (stopLease?.close) await stopLease.close();
+      if (turnClaim?.close) await turnClaim.close();
+
       // ─── Mark resume session terminal ─────────────────────────────
       // Serialize the terminal state after all content appends. A failed
       // stream remains resumable/pending; never overwrite that failure with
       // complete=true in finally.
       try {
         if (resumeSession && resumeSession.streamId) {
-          if (streamCompleted) {
-            await streamResume.complete(resumeSession.streamId).catch(() => {});
+          const owner = activeResumeStreams.get(resumeSession.streamId);
+          const replayState = {
+            expectedChunks: owner?.nextPosition,
+            resumeDegraded: owner?.resumeDegraded === true,
+          };
+          if (stoppedTurn) {
+            await streamResume.complete(resumeSession.streamId, { ...replayState, stoppedByUser: true }).catch(() => {});
+          } else if (streamCompleted) {
+            await streamResume.complete(resumeSession.streamId, replayState).catch(() => {});
           } else if (streamFailureMessage) {
-            await streamResume.fail(resumeSession.streamId, streamFailureMessage).catch(() => {});
-          }
-
-          const activeResume = activeResumeStreams.get(resumeSession.streamId);
-          if (activeResume) {
-            activeResumeStreams.delete(resumeSession.streamId);
-            for (const subscriber of activeResume.subscribers) {
-              try {
-                if (!subscriber.writableEnded) subscriber.end();
-              } catch { /* subscriber already gone */ }
-            }
-            activeResume.subscribers.clear();
+            await streamResume.fail(resumeSession.streamId, streamFailureMessage, { code: terminalError?.code }).catch(() => {});
           }
         }
-      } catch (_) { /* never throw from finally */ }
+      } catch (_) { /* a failed resume store must not strand connected clients */ }
 
-      // Safari/Cloudflare can drop the socket after persist. If we still
-      // have a writable response, emit [DONE] so the client leaves Pensando.
-      // If the client is already gone, persist-then-poll recovers the row.
-      if (
-        !streamResumeFollower
-        && (streamCompleted || (typeof fullResponseContent === 'string' && fullResponseContent.trim()))
-        && !res.writableEnded
-        && !clientGone
-      ) {
-        try { res.write('data: [DONE]\n\n'); } catch { /* socket gone */ }
+      // Route every final update through the broadcast wrapper. The original
+      // browser may already be gone while a resumed browser is reading. The
+      // socket guard suppresses only the disconnected owner's actual write.
+      const activeResume = resumeSession?.streamId && activeResumeStreams.get(resumeSession.streamId);
+      if (!res.writableEnded && !res._siraGenerateSseClosed) {
+        if (stoppedTurn) {
+          try { turnStop.writeTerminal(res, STOPPED_FRAME); } catch (_) { /* socket gone */ }
+        }
+        if (namedDoneFrame) {
+          try { turnStop.writeTerminal(res, namedDoneFrame); } catch (_) { /* socket gone */ }
+        }
+        if (stoppedTurn || streamCompleted || (typeof fullResponseContent === 'string' && fullResponseContent.trim())) {
+          try { turnStop.writeTerminal(res, 'data: [DONE]\n\n'); } catch { /* socket gone */ }
+        }
+      }
+      if (activeResume) {
+        activeResumeStreams.delete(resumeSession.streamId);
+        for (const subscriber of activeResume.subscribers) {
+          try {
+            // The client can attach by header during preparation, before
+            // the token writer exists, or after the original socket closed.
+            if (!subscriber.writableEnded && terminalError) closeGenerateSseWithError(subscriber, terminalError);
+            if (!subscriber.writableEnded && stoppedTurn && !activeResume.stopSent) subscriber.write(STOPPED_FRAME);
+            if (!subscriber.writableEnded && stoppedTurn && !activeResume.doneSent) subscriber.write('data: [DONE]\n\n');
+            if (!subscriber.writableEnded) subscriber.end();
+          } catch { /* subscriber already gone */ }
+        }
+        activeResume.subscribers.clear();
       }
 
       // ✅ Only end response if not already ended
@@ -11199,27 +10923,29 @@ router.post(
     body('provider').optional().isString().trim().isLength({ max: 80 }),
     body('chatId').isString().trim().notEmpty(),
     body('fileIds').optional().isArray({ max: 10 }),
-    body('streamId').optional().isString().trim().isLength({ min: 1, max: 200 }),
-    body('idempotencyKey').optional().isString().trim().isLength({ min: 1, max: 200 }),
+    turnIdentifier('streamId', (value, req) =>
+      req.body.idempotencyKey == null ? normalizeDocumentKey(value) : normalizeTurnIdentifier(value)),
+    turnIdentifier('idempotencyKey', normalizeDocumentKey),
+    body('followLatest').optional().isBoolean(),
+    body('sourceVersion').optional().isString().isIn(['attached']),
+    body('attachmentIds').optional().isArray({ max: 10 }),
     body('permission').optional().isString().isIn(['default', 'read', 'protected', 'workspace', 'full']),
   ],
   authenticateToken,
   requireScope('ai:generate'),
+  rejectInvalidTurn,
   enforceOrgQuotaSafe,
   enforceOrgRateLimitSafe,
   enforceOrgBudgetSafe,
   async (req, res) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
-
     // Turn failure tracker for the chat document editor (Word/Excel/PPT).
     const __docTurnTap = turnFailures.beginTurn(req, res, {
       route: 'document-edit',
       context: {
         chatId: String(req.body.chatId || '').trim() || null,
-        idempotencyKey: String(req.body.idempotencyKey || req.body.streamId || '').trim().slice(0, 200) || null,
-        streamId: String(req.body.streamId || '').trim().slice(0, 200) || null,
-        prompt: String(req.body.prompt || ''),
+        idempotencyKey: req.body.idempotencyKey || req.body.streamId || null,
+        streamId: req.body.streamId || null,
+        prompt: '',
         modelPicked: String(req.body.model || '').trim() || null,
         modelLabel: lookupPickerDisplayName(String(req.body.model || '').trim()) || String(req.body.model || '').trim() || null,
       },
@@ -11228,12 +10954,15 @@ router.post(
     const userId = req.user.id;
     const prompt = String(req.body.prompt || '').trim();
     const chatId = String(req.body.chatId || '').trim();
-    const fileIds = (Array.isArray(req.body.fileIds) ? req.body.fileIds : [])
+    const submittedIds = (Array.isArray(req.body.fileIds) ? req.body.fileIds : [])
       .map((id) => String(id || '').trim())
       .filter(Boolean);
     const streamId = String(req.body.streamId || '').trim() || crypto.randomUUID();
     const idempotencyKey = String(req.body.idempotencyKey || '').trim() || streamId;
-    const permission = String(req.body.permission || 'default');
+    // Direct edits have no interactive reviewer. Apply the same declaration
+    // rules as chat before reading an upload or reserving a document turn.
+    const permission = require('../services/composer-permission').declaredPermission(req.body);
+    if (!permission) return res.status(400).json({ error: 'invalid_composer_permission' });
     if (permission === 'read' || permission === 'protected') {
       return res.status(403).json({
         error: 'permission_blocks_document_edit',
@@ -11241,11 +10970,15 @@ router.post(
       });
     }
 
-    const chat = await prisma.chat.findFirst({ where: { id: chatId, userId }, select: { id: true } }).catch(() => null);
+    const chat = await prisma.chat.findFirst({ where: { id: chatId, userId, deletedAt: null }, select: { id: true } }).catch(() => null);
     if (!chat) return res.status(404).json({ error: 'chat_not_found' });
 
-    // Same model resolution as /generate: honor the picker, then provider,
-    // Custom connections, connection readiness and plan gating.
+    // A stale composer must not turn a comparison or advice request into a
+    // mutation. Do this before resolving files, a model, a quota or a receipt.
+    if (require('../services/document-editing/review-intent').isReviewOnlyRequest(prompt)) {
+      return res.status(400).json({ error: 'DOCUMENT_REVIEW_ONLY',
+        message: 'Esta consulta pide una revisión en el chat. No modifiqué ningún archivo. Envía la consulta como mensaje de análisis.' });
+    }
     let model = String(req.body.model || '').trim();
     let provider = String(req.body.provider || '').trim();
     const honoredPick = honorPickerModel(model, { provider });
@@ -11253,23 +10986,119 @@ router.post(
       model = honoredPick.model;
       provider = honoredPick.provider || provider;
     }
+    // An exact redelivery confirms the historical result, even if a more
+    // recent edit is now open or the working copy went away. This read
+    // cannot authorize a new edit. The transaction below still decides
+    // races, expiry, conflicts and all reservations.
+    const { claimDocumentTurn, updateDocumentTurn, readReply, displayFiles, completedDocumentRetry } =
+      require('../services/document-editor/document-turn');
+    const followLatest = req.body.followLatest === true;
+    const request = { userId, chatId, idempotencyKey, streamId, prompt, fileIds: submittedIds,
+      model, provider, permission, followLatest, sourceVersion: req.body.sourceVersion };
+    let earlier;
+    try {
+      earlier = await completedDocumentRetry(prisma, request);
+    } catch {
+      return res.status(503).json({ error: 'DOCUMENT_RESERVATION_FAILED', retryable: false,
+        message: 'No pude consultar el estado del pedido. Revisa el historial antes de reenviar la edición.' });
+    }
+    if (earlier) {
+      if (earlier.status) return res.status(earlier.status).json(earlier.body);
+      setSseHeaders(res);
+      return res.end(`data: ${JSON.stringify(earlier.replay)}\n\n`);
+    }
+    const editor = require('../services/document-editor/chat-document-editor');
+    const unavailableVersion = () => res.status(409).json({ error: 'DOCUMENT_VERSION_UNCERTAIN',
+      message: 'No pude comprobar la copia elegida. Adjunta la versión exacta o selecciona el original para iniciar otra copia. No modifiqué ningún archivo.' });
+    let original;
+    try {
+      original = await editor.originalEditSelection({ prisma, userId, chatId, fileIds: submittedIds,
+        instruction: prompt, followLatest: req.body.followLatest === true });
+    } catch {
+      return unavailableVersion();
+    }
+    const fileIds = original ? [original.source.row.id] : submittedIds;
+    const sourceVersion = original ? 'attached' : req.body.sourceVersion;
+    const editPrompt = original?.instruction || prompt;
+    const wordComment = /\bcomentarios?\b/i.test(editPrompt)
+      ? require('../services/document-editing/docx-comment-intent').parseWordComment(editPrompt) : null;
+    if (wordComment?.error) return res.status(400).json({ error: 'DOCX_COMMENT_INSTRUCTION', message: wordComment.error });
+    const formulaFill = !wordComment && require('../services/document-editor/formula-fill').parseFormulaFill(editPrompt);
+    const slideText = !wordComment && require('../services/document-editing/slide-text-intent').parseSlideText(editPrompt);
+    const cellAssignments = !wordComment && !formulaFill && !slideText &&
+      /\b(?:celda|cell|casilla)\s+[A-Z]{1,3}\d/i.test(editPrompt) &&
+      require('../services/source-preserving-document-edit').parseXlsxCellAssignments(editPrompt);
+    const sectionSelection = req.body.fileIds?.length > 1 &&
+      require('../services/docx-engine/context-request').parseContextRequest(editPrompt)?.[0]?.kind === 'sectionReplace';
+    if ((req.body.sourceVersion === 'attached' && (req.body.followLatest || !submittedIds.length))
+      || ((req.body.sourceVersion === 'attached' || sectionSelection || ((original || wordComment || formulaFill || slideText || cellAssignments) && req.body.fileIds)) && (new Set(submittedIds).size !== req.body.fileIds.length
+        || req.body.fileIds.some(id => typeof id !== 'string' || !/^(?:[a-zA-Z0-9_-]{1,128}|artifact:[a-f0-9]{6,40})$/.test(id))))) {
+      return res.status(400).json({ error: 'DOCUMENT_EDIT_INVALID_SELECTION',
+        message: 'Selecciona los adjuntos originales antes de editar otra copia.' });
+    }
+
+    // A locally verified DOCX operation never calls a chat model. For a
+    // section command, check the entire selection before skipping provider
+    // setup. The editor resolves it again after reserving the turn.
+    const { coverRequest, isSingleWordCoverEdit } = require('../services/docx-engine/cover-request');
+    const localInstruction = !wordComment && fileIds.length <= 1 && require('../services/document-editor/chat-document-editor').localWordInstruction(editPrompt, { includeRejections: true });
+    const localFiles = fileIds.length === 1 && (coverRequest(editPrompt) || localInstruction)
+      ? [await loadUserFile(fileIds[0], userId).catch(() => null)].filter(Boolean) : null;
+    let historyWord = false;
+    if (sectionSelection || ((localInstruction || coverRequest(editPrompt)) &&
+        (!fileIds.length || (fileIds.length === 1 && /^artifact:/i.test(fileIds[0]))))) {
+      try {
+        historyWord = await require('../services/document-editor/chat-document-editor')
+          .hasOwnedWordTarget({ prisma, userId, chatId, fileIds, instruction: editPrompt, sourceVersion, followLatest: req.body.followLatest === true });
+      } catch {
+        return res.status(409).json({ error: 'DOCUMENT_VERSION_UNCERTAIN',
+          message: 'No pude confirmar qué versión corresponde a este chat. Revisa la copia antes de continuar.' });
+      }
+    }
+    const localWord = historyWord || isSingleWordCoverEdit(editPrompt, localFiles) ||
+      Boolean(localInstruction && /\.docx$/i.test(localFiles?.[0]?.originalName || localFiles?.[0]?.name || ''));
+
+    let pdfTarget, formulaTarget, slideTarget, cellTarget, commentTarget, versionTarget;
+    try {
+      const target = { prisma, userId, chatId, fileIds, instruction: editPrompt, sourceVersion, followLatest: req.body.followLatest === true };
+      if (wordComment) commentTarget = await editor.resolveWordCommentTarget(target);
+      else if (formulaFill) formulaTarget = await editor.resolveFormulaFillTarget(target);
+      else if (slideText) slideTarget = await editor.resolveSlideTextTarget(target);
+      else if (cellAssignments) cellTarget = await editor.resolveCellAssignmentTarget(target, cellAssignments);
+      else pdfTarget = await editor.resolvePdfHighlightTarget(target);
+      versionTarget = await editor.prepareEditVersion(target,
+        commentTarget || cellTarget || formulaTarget || slideTarget || pdfTarget, original?.source);
+    } catch (error) {
+      if (error.code === 'DOCUMENT_VERSION_UNCERTAIN' || error.code === 'DOCUMENT_VERSION_INVALID' ||
+          error.code === 'FILE_UNAVAILABLE' || error.code === 'FILE_TOO_LARGE') return unavailableVersion();
+      return res.status(409).json({ error: 'DOCUMENT_VERSION_UNCERTAIN',
+        message: wordComment ? 'Selecciona un solo archivo .docx disponible en este chat para comentar un párrafo.'
+          : cellAssignments ? 'Selecciona un único libro .xlsx disponible en este chat antes de cambiar las celdas.'
+          : formulaFill ? 'Selecciona un único libro .xlsx disponible en este chat antes de rellenar el rango.'
+          : slideText ? 'Selecciona una única presentación .pptx disponible en este chat antes de editar el texto.'
+            : 'Selecciona un único documento disponible en este chat antes de resaltar.' });
+    }
+    const localEdit = localWord || Boolean(commentTarget || pdfTarget || formulaTarget || slideTarget || cellTarget);
+
+    // Same model resolution as /generate: honor the picker, then provider,
+    // Custom connections, connection readiness and plan gating.
     const actualModel = isSiraMiniAlias(model) ? SIRA_MINI_PUBLIC_NAME : model;
     let actualProvider = resolveGenerateProvider(provider, model);
     let customConnection = null;
     try {
-      const custom = await resolveCustomConnectionForTurn({ provider, model, prisma });
-      if (custom.isCustom && !custom.connection) {
+      const custom = localEdit ? null : await resolveCustomConnectionForTurn({ provider, model, prisma });
+      if (custom?.isCustom && !custom.connection) {
         return res.status(503).json({
           error: 'custom_connection_unavailable',
           message: 'El modelo local no tiene una conexión Custom activa. Configúrala en Admin → Conexiones.',
         });
       }
-      if (custom.connection) {
+      if (custom?.connection) {
         customConnection = custom.connection;
         actualProvider = 'Custom';
       }
     } catch (_) { /* same fail-open as /generate */ }
-    if (!customConnection && !providerConnectionReady(actualProvider)) {
+    if (!localEdit && !customConnection && !providerConnectionReady(actualProvider)) {
       return res.status(503).json({
         error: 'provider_unavailable',
         message: await unconfiguredModelMessage({ model, provider: actualProvider }),
@@ -11288,78 +11117,121 @@ router.post(
         upgradeRequired: true,
       });
     }
-    // Editing a document is an attachment turn for FREE metering.
-    const quota = await tryConsumePlanQuota({ userId, prisma, user: req.user, hasAttachments: true });
-    if (!quota.ok) return res.status(quota.status).json(quota.body);
-
-    let client;
-    try {
-      client = createProviderClientForRequest(actualProvider, req, { customConnection, model: actualModel }).client;
-    } catch (clientErr) {
-      const classified = classifyGenerateError(clientErr);
-      return res.status(503).json({ error: classified.code, message: classified.message });
-    }
+    const editBudgetMs = Math.max(60_000, Number(process.env.SIRAGPT_DOCUMENT_EDIT_BUDGET_MS) || 8 * 60_000);
+    const attachmentIds = new Set(Array.isArray(req.body.attachmentIds) ? req.body.attachmentIds : submittedIds);
+    // Files inferred from history or the open preview are edit targets, not
+    // uploads. Only user-supplied, owner-verified references go on the bubble.
+    const processedFiles = displayFiles((localFiles || (await Promise.all(fileIds.map((id) =>
+      loadUserFile(id, userId).catch(() => null)))).filter(Boolean)).filter(f => attachmentIds.has(f.id)));
+    let client = null;
     let toolCallMode = 'native';
+    let claim;
     try {
-      const mode = require('../services/agentic-chat-stream').resolveToolCallMode(actualProvider, actualModel);
-      if (mode === 'prompted') toolCallMode = 'prompted';
-    } catch (_) { /* native by default */ }
+      claim = await claimDocumentTurn(prisma, { ...request, fileIds, sourceVersion,
+        submitted: request, processedFiles, budgetMs: editBudgetMs }, async (tx) => {
+        const quota = await tryConsumePlanQuota({ userId, prisma: tx, user: req.user, hasAttachments: true });
+        if (!quota.ok) return quota;
+        if (!localEdit) {
+          try {
+            client = createProviderClientForRequest(actualProvider, req, { customConnection, model: actualModel }).client;
+          } catch (clientErr) {
+            const classified = classifyGenerateError(clientErr);
+            return { status: 503, body: { error: classified.code, message: classified.message } };
+          }
+          try {
+            const mode = require('../services/agentic-chat-stream').resolveToolCallMode(actualProvider, actualModel);
+            if (mode === 'prompted') toolCallMode = 'prompted';
+          } catch (_) { /* native by default */ }
+        }
+        return { ok: true };
+      });
+    } catch {
+      return res.status(503).json({ error: 'DOCUMENT_RESERVATION_FAILED', retryable: false,
+        message: 'No pude confirmar la reserva del turno. Revisa el historial antes de reenviar la edición.' });
+    }
+    if (claim.status) return res.status(claim.status).json(claim.body);
+    const documentTurn = claim.turn;
 
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
+    setSseHeaders(res);
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
     const send = (payload) => {
       if (res.writableEnded || res.destroyed) return;
       try { res.write(`data: ${JSON.stringify(payload)}\n\n`); } catch (_) { /* client detached */ }
     };
+    if (claim.replay) {
+      send(claim.replay);
+      return res.end();
+    }
     const heartbeat = setInterval(() => {
       if (res.writableEnded || res.destroyed) return;
       try { res.write(': ping\n\n'); } catch (_) { /* client detached */ }
     }, 15000);
     const controller = new AbortController();
-    const controllerKey = `${userId}:${streamId}`;
+    const controllerKey = streamControlKey(userId, streamId, chatId, 'document');
+    controller.__documentEdit = chatId;
     streamControllers.set(controllerKey, controller);
     // The edit answers — or fails with a clear message — well before the
     // turn tracker's «sin cierre» (10 min): a stalled provider never keeps
     // the turn open. Luis's UPN form takes ~2–4 min with DeepSeek V4 Pro.
-    const editBudgetMs = Math.max(60_000, Number(process.env.SIRAGPT_DOCUMENT_EDIT_BUDGET_MS) || 8 * 60_000);
     let editBudgetExceeded = false;
     const editBudgetTimer = setTimeout(() => {
       editBudgetExceeded = true;
       try { controller.abort(new Error('document_edit_budget')); } catch (_) { /* already aborted */ }
     }, editBudgetMs);
     if (typeof editBudgetTimer.unref === 'function') editBudgetTimer.unref();
-    send({ type: 'start', streamId });
-
-    const processedFiles = fileIds.length
-      ? (await Promise.all(fileIds.map((id) => loadUserFile(id, userId).catch(() => null)))).filter(Boolean)
-      : [];
-    // Edición milimétrica (Fase G): the editor's stage timeline is persisted
-    // with the assistant row (agent_metadata.activityTrace), like runner turns.
+    send({ type: 'start', streamId, userMessageId: documentTurn.id, startedAt: documentTurn.startedAt, budgetMs: editBudgetMs });
+    const { privateStage } = require('../services/document-editor/operation-history');
     let editorTrace = null;
     try {
-      const { createActivityTraceCollector, createArtifactThumbSaver } = require('../services/agent-runner/activity-trace');
-      editorTrace = createActivityTraceCollector({ saveThumb: createArtifactThumbSaver({ userId }) });
-    } catch (_) { editorTrace = null; }
-    const persist = async (content, assistantFiles = []) => {
-      let activityTrace = null;
-      try { activityTrace = editorTrace ? editorTrace.toMetadata() : null; } catch (_) { activityTrace = null; }
+      const { createActivityTraceCollector } = require('../services/agent-runner/activity-trace');
+      editorTrace = createActivityTraceCollector();
+    } catch (_) { /* Editing does not depend on a diagnostic collector. */ }
+    let changed = false;
+    let syncing = false;
+    const syncProgress = async () => {
+      if (syncing || controller.signal.aborted) return;
+      syncing = true;
+      const dirty = changed;
+      changed = false;
       try {
-        const saved = await saveChatAndTrackUsage(
-          userId, chatId, prompt, content, prompt.length + content.length, actualModel,
-          processedFiles, assistantFiles, false,
-          { idempotencyKey, streamId, source: 'document-editor' }, userPlan,
-          null, null, 0, { activityTrace },
-        );
-        return saved?.assistantMessage?.id || null;
-      } catch (saveErr) {
-        console.warn('[ai/document-edit] persistence failed:', saveErr?.message || saveErr);
-        return null;
-      }
+        const status = await updateDocumentTurn(prisma, documentTurn, { trace: dirty ? editorTrace?.toMetadata() : null });
+        if (status !== 'active') {
+          controller.__siraStopReason = status === 'stop' ? 'user' : 'closed';
+          controller.abort();
+        }
+      } catch { changed ||= dirty; } finally { syncing = false; }
     };
-
+    // Bounded writes during work. A disconnected event stream never owns
+    // cancellation. A different API process can relay an explicit Stop.
+    const progressTimer = setInterval(syncProgress, 2000);
+    let outcome = { ok: false, code: 'FAILED' };
+    let confirmed = null;
+    const persist = async (content, assistantFiles = [], { skipUsageMetering = false } = {}) => {
+      const trace = editorTrace?.toMetadata({ durationMs: Date.now() - documentTurn.startedAt });
+      const activityTrace = trace && { ...trace, terminal: outcome.code || (outcome.ok ? 'DONE' : 'FAILED') };
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const saved = await saveChatAndTrackUsage(
+            userId, chatId, prompt, content, prompt.length + content.length, actualModel,
+            processedFiles, assistantFiles, false,
+            { idempotencyKey, streamId, source: 'document-editor', documentResult: outcome }, userPlan,
+            null, null, attempt, { activityTrace, skipUsageMetering, documentTurn },
+          );
+          const reply = saved?.assistantMessage;
+          if (reply?.id) {
+            if (reply.metadata?.documentResult?.code === 'CANCELLED') confirmed = {
+              type: 'done', chatId, ok: false, code: 'CANCELLED', content: reply.content, files: [], assistantMessageId: reply.id,
+            };
+            return reply.id;
+          }
+        } catch { /* The transaction may have committed before disconnection. */ }
+        try {
+          confirmed = await readReply(prisma, documentTurn, documentTurn.id);
+          if (confirmed) return confirmed.assistantMessageId;
+        } catch { /* Bound retries to persistence, never retry the edit. */ }
+      }
+      return null;
+    };
     try {
       const { runChatDocumentEdit, toAssistantFiles } = require('../services/document-editor/chat-document-editor');
       const result = await runChatDocumentEdit({
@@ -11367,7 +11239,16 @@ router.post(
         userId,
         chatId,
         fileIds,
-        instruction: prompt,
+        followLatest,
+        sourceVersion,
+        copyNumber: documentTurn.copyNumber,
+        pdfTarget,
+        formulaTarget,
+        slideTarget,
+        cellTarget,
+        commentTarget,
+        versionTarget,
+        instruction: editPrompt,
         llm: { client, model: actualModel, provider: actualProvider, toolCallMode },
         signal: controller.signal,
         onEvent: (stage) => {
@@ -11375,13 +11256,20 @@ router.post(
           // Stage v2 fields (callId / kind / status / description / detail /
           // thumbs) travel as-is; legacy stages keep { label, detail }.
           const frame = { ...stage, type: 'stage' };
-          try { if (editorTrace) editorTrace.push(frame); } catch (_) { /* trace never breaks the edit */ }
+          try { if (editorTrace) { editorTrace.push(privateStage(frame)); changed = true; } } catch (_) { /* trace never breaks the edit */ }
           send(frame);
         },
       });
+      controller.signal.throwIfAborted();
+      outcome = { ok: result.ok === true, ...(result.code ? { code: result.code } : {}) };
       const files = toAssistantFiles(result.artifacts || []);
       const { deliverDocumentEdit } = require('../services/document-editor/deliver-edit');
-      send(await deliverDocumentEdit({ result, files, persist, chatId }));
+      // An unchanged document is a valid answer. Failures still belong in the
+      // conversation, but must not spend the user's successful-use quota.
+      const completed = result.ok === true || result.code === 'NO_CHANGES_NEEDED';
+      const persistResult = (content, savedFiles) => persist(content, savedFiles, { skipUsageMetering: !completed });
+      const delivery = await deliverDocumentEdit({ result, files, persist: persistResult, chatId });
+      send({ ...(confirmed || delivery), userMessageId: documentTurn.id });
     } catch (err) {
       const cancelled = !editBudgetExceeded && (controller.signal.aborted || isAbortError(err));
       // The model's provider failed: which model and which cause (sin saldo,
@@ -11410,15 +11298,17 @@ router.post(
           : providerFailure
             ? `${providerFailure} El documento original no se modificó.`
             : 'No se pudo completar la edición del documento. El original no se modificó; inténtalo de nuevo.';
-      if (!cancelled) console.error('[ai/document-edit] failed:', editBudgetExceeded ? `time budget ${editBudgetMs} ms` : (err?.message || err));
+      if (!cancelled) console.error('[ai/document-edit] failed:', editBudgetExceeded ? `time budget ${editBudgetMs} ms` : 'editor_error');
       if (editBudgetExceeded) {
         try { turnFailures.noteTurn('provider_failure', { code: 'timeout', message: `document-edit superó ${Math.round(editBudgetMs / 1000)} s` }); } catch (_) { /* tracker optional */ }
       }
-      const assistantMessageId = await persist(content);
-      send({ type: 'done', ok: false, code: editBudgetExceeded ? 'TIMEOUT' : cancelled ? 'CANCELLED' : 'FAILED', content, files: [], assistantMessageId, chatId });
+      outcome = { ok: false, code: editBudgetExceeded ? 'TIMEOUT' : cancelled ? 'CANCELLED' : 'FAILED' };
+      const assistantMessageId = await persist(content, [], { skipUsageMetering: true });
+      send({ ...(confirmed || { type: 'done', ...outcome, content, files: [], assistantMessageId, chatId }), userMessageId: documentTurn.id });
     } finally {
       clearTimeout(editBudgetTimer);
       clearInterval(heartbeat);
+      clearInterval(progressTimer);
       if (__docTurnTap) {
         turnFailures.finishTurn(__docTurnTap, {
           userStopped: Boolean(controller.signal.aborted && controller.__siraStopReason),
@@ -11426,7 +11316,6 @@ router.post(
           // fileIds can reference previous versions/artifacts the editor
           // resolves itself — never infer «adjunto perdido» from them here.
           attachments: processedFiles.slice(0, 10).map((f) => ({
-            name: f && (f.originalName || f.name) ? String(f.originalName || f.name).slice(0, 160) : null,
             type: f && f.mimeType ? String(f.mimeType).slice(0, 80) : null,
             kind: f && f.attachmentKind ? f.attachmentKind : null,
           })),
@@ -11443,25 +11332,45 @@ router.post(
 );
 
 router.post('/stop-stream', authenticateToken, async (req, res) => {
-  const { streamId } = req.body;
-  if (!streamId) {
-    return res.status(400).json({ error: 'streamId is required' });
-  }
+  const streamId = normalizeTurnIdentifier(req.body?.streamId);
   const uid = req.user?.id || req.user?.userId;
+  const scope = req.body?.scope;
+  const requestedKey = req.body?.idempotencyKey;
+  if (requestedKey != null && (scope !== 'chat' || !normalizeTurnIdentifier(requestedKey))) {
+    return res.status(400).json({ error: 'invalid_stream_target' });
+  }
+  if (!streamId || (req.body?.chatId != null && typeof req.body.chatId !== 'string') ||
+      (scope != null && !STREAM_SCOPES.includes(scope))) {
+    return res.status(400).json({ error: 'invalid_stream_target' });
+  }
   const chatId = String(req.body?.chatId || '').trim();
+  const { controller, key, ambiguous } = resolveStreamControl(streamControllers, { userId: uid, streamId, chatId, scope });
+  if (ambiguous) {
+    return res.status(200).json({ stopped: false, ambiguous: true, cancelledRunIds: [] });
+  }
 
-  // Look up the controller under the caller's own namespaced key so a user
-  // can only stop their OWN in-flight stream (no cross-tenant abort, and no
-  // shared-key overwrite between two users reusing the same client streamId).
-  const controller = streamControllers.get(`${req.user.id}:${streamId}`);
-
-  if (controller) {
-    console.log(`>>> Aborting stream with ID: ${streamId}`);
-    controller.abort();
-    streamControllers.delete(`${req.user.id}:${streamId}`);
-    // Turn failure tracker: an explicit Stop is the user's choice (read by
-    // the generate finally, which runs after this synchronous block).
+  if (requestedKey && (!chatId || (controller && controller.__requestKey !== requestedKey.trim()))) {
+    return res.status(200).json({ stopped: false, alreadyFinished: true, cancelledRunIds: [] });
+  }
+  let remote = null;
+  if (!controller && scope === 'chat' && chatId && uid) {
+    remote = await turnStopRelay.requestStop(
+      streamControlKey(uid, streamId, chatId, scope), requestedKey?.trim(),
+    );
+  }
+  const documentStopped = (!scope || scope === 'document')
+    && await stopPersistedDocumentTurn(uid, chatId, streamId, controller);
+  const documentOnly = req.body?.scope === 'document' || !!controller?.__documentEdit || documentStopped;
+  if (controller && (!documentOnly || (chatId && controller.__documentEdit === chatId))) {
+    // Abort listeners may synchronously write a final chunk. Publish the
+    // cause first so the generating route can fence that write as well.
     controller.__siraStopReason = String(req.body?.reason || 'user').slice(0, 40);
+    controller.abort();
+    // Persistence above can yield. A newer controller under the same
+    // caller key must survive a delayed Stop for its predecessor.
+    if (streamControllers.get(key) === controller) {
+      streamControllers.delete(key);
+    }
     try {
       const adStop = require('../services/agent-runner/engine-adapter');
       if (typeof adStop.abortCascade === 'function') {
@@ -11477,7 +11386,9 @@ router.post('/stop-stream', authenticateToken, async (req, res) => {
   // explicit Stop must also cancel the persisted run and settle any in-memory
   // approval promise; merely aborting fetch is not sufficient.
   const cancelledRunIds = [];
-  if (chatId && uid && prisma.coworkRun) {
+  // Only legacy chat-wide cancellation reaches this branch. An exact
+  // chat turn must not affect unrelated approvals from the same chat.
+  if (!documentOnly && !scope && chatId && uid && prisma.coworkRun) {
     try {
       const coworkControl = require('../services/cowork/control-plane');
       const permissionManager = require('../services/agent-harness/permission-manager');
@@ -11505,11 +11416,14 @@ router.post('/stop-stream', authenticateToken, async (req, res) => {
     }
   }
 
-  const stopped = Boolean(controller || cancelledRunIds.length);
+  const stopped = Boolean(controller?.signal.aborted || documentStopped || cancelledRunIds.length || remote === 'confirmed');
+  if (!stopped && (remote === 'unconfirmed' || remote === 'unavailable')) {
+    return res.status(200).json({ stopped: false, unconfirmed: true, cancelledRunIds });
+  }
   if (!stopped) {
     // The client aborts its local fetch immediately before notifying the
     // backend, so this endpoint can legitimately arrive after cleanup.
-    console.info(`Stop request for an unknown or finished stream ID: ${streamId}`);
+    console.info('Stop requested for an unavailable stream.');
   }
   return res.status(200).json({
     message: stopped ? 'Stop signal sent.' : 'Stream not found or already finished.',
@@ -11518,6 +11432,17 @@ router.post('/stop-stream', authenticateToken, async (req, res) => {
     ...(!stopped ? { alreadyFinished: true } : {}),
   });
 });
+
+async function stopPersistedDocumentTurn(uid, chatId, streamId, controller) {
+  if (!chatId || !uid || (controller && controller.__documentEdit !== chatId)) return false;
+  try {
+    return await require('../services/document-editor/document-turn')
+      .updateDocumentTurn(prisma, { userId: uid, chatId, streamId }, { stop: true }) === 'stop';
+  } catch {
+    // The local controller still works when persistence is unavailable.
+    return false;
+  }
+}
 
 // // ✅ Generate AI image response
 router.post(
@@ -11559,7 +11484,6 @@ router.post(
           const timeoutPromise = new Promise((_, reject) => {
             setTimeout(() => reject(new Error('Image generation timeout')), 50000); // 50 second timeout
           });
-
 
 
           const imagePromise = openai.images.generate({
@@ -11757,9 +11681,6 @@ function normalizeImageQuality(value) {
   return ['512px', '1K', '2K', '4K'].includes(value) ? value : '2K';
 }
 
-function openAiImageQualityFor(quality) {
-  return quality === '2K' || quality === '4K' ? 'hd' : 'standard';
-}
 
 function usageNumber(value) {
   if (value === null || value === undefined) return 0;
@@ -11775,9 +11696,6 @@ function usagePayloadFor(user) {
   };
 }
 
-function openRouterImageSizeFor(quality) {
-  return quality === '2K' || quality === '4K' ? '2K' : '1K';
-}
 
 const ENGINE_PROVIDER_TO_ROUTE_PROVIDER = {
   openai: 'OpenAI',
@@ -11847,56 +11765,6 @@ function imageProviderAttemptTimeoutMs() {
   return Math.min(180000, Math.max(5000, raw));
 }
 
-// gpt-image-2 only accepts a fixed set of sizes (1024x1024 | 1536x1024 |
-// 1024x1536 | auto) and REJECTS the old DALL-E sizes (1792x1024 / 1024x1792
-// → 400 invalid size). Map the app's aspect ratio to the nearest valid
-// gpt-image size, deriving orientation from IMAGE_ASPECT_RATIOS (or the
-// raw "w:h" string) so new ratios stay supported. Defaults to square.
-function gptImageSizeFor(aspectRatio) {
-  let width;
-  let height;
-  const entry = IMAGE_ASPECT_RATIOS[aspectRatio];
-  if (entry) {
-    width = entry.width;
-    height = entry.height;
-  } else if (typeof aspectRatio === 'string' && aspectRatio.includes(':')) {
-    const [w, h] = aspectRatio.split(':').map((n) => Number.parseFloat(n));
-    if (Number.isFinite(w) && Number.isFinite(h)) {
-      width = w;
-      height = h;
-    }
-  }
-  if (Number.isFinite(width) && Number.isFinite(height) && width !== height) {
-    return width > height ? '1536x1024' : '1024x1536';
-  }
-  return '1024x1024';
-}
-
-// gpt-image-2 quality must be one of high | medium | low | auto and REJECTS
-// the old DALL-E 'standard'/'hd' tokens (400). Translate the app's quality
-// tokens ('512px'/'1K'/'2K'/'4K', same inputs openAiImageQualityFor handles).
-function gptImageQualityFor(quality) {
-  switch (quality) {
-    case '512px': return 'low';
-    case '1K': return 'medium';
-    case '2K': return 'high';
-    case '4K': return 'high';
-    default: return 'auto';
-  }
-}
-
-function isOpenAiResponsesImageModel(model) {
-  const normalized = String(model || '').trim().toLowerCase();
-  return normalized.startsWith('gpt-image-') || normalized === 'chatgpt-image-latest';
-}
-
-function openRouterImageModalitiesFor(model) {
-  void model;
-  // OpenRouter image-generation chat completions expect both requested output
-  // modalities; asking for image only can make recent image models return no
-  // usable image payload.
-  return ['image', 'text'];
-}
 
 function stripImageDataUrl(value) {
   if (typeof value !== 'string') return null;
@@ -11905,156 +11773,6 @@ function stripImageDataUrl(value) {
   return match ? match[1] : trimmed;
 }
 
-function extractOpenRouterImageBase64s(response) {
-  const message = response?.choices?.[0]?.message || {};
-  const candidates = [];
-
-  if (Array.isArray(message.images)) {
-    for (const image of message.images) {
-      candidates.push(
-        image?.image_url?.url ||
-        image?.imageUrl?.url ||
-        image?.url ||
-        image?.data
-      );
-    }
-  }
-
-  if (Array.isArray(message.content)) {
-    for (const part of message.content) {
-      candidates.push(
-        part?.image_url?.url ||
-        part?.imageUrl?.url ||
-        part?.url ||
-        part?.data
-      );
-    }
-  }
-
-  if (typeof message.content === 'string' && message.content.startsWith('data:image/')) {
-    candidates.push(message.content);
-  }
-
-  return candidates.map(stripImageDataUrl).filter(Boolean);
-}
-
-function createOpenRouterClient() {
-  return new OpenAI({
-    apiKey: process.env.OPENROUTER_API_KEY,
-    baseURL: 'https://openrouter.ai/api/v1',
-    defaultHeaders: {
-      'HTTP-Referer': process.env.NEXT_PUBLIC_URL || process.env.BASE_URL || 'http://localhost:3000',
-      'X-Title': 'siraGPT',
-    },
-  });
-}
-
-// Reliable OpenRouter image fallback. Keep this aligned with the current
-// OpenRouter model catalog: the route uses it when a requested image model has
-// no usable image output endpoint.
-const BEST_OPENROUTER_IMAGE_MODEL = 'google/gemini-2.5-flash-image';
-
-async function generateOpenRouterImage(openrouter, { model, prompt, aspectRatio, quality, signal }) {
-  if (!process.env.OPENROUTER_API_KEY) {
-    throw new Error('OPENROUTER_API_KEY is required for OpenRouter image generation.');
-  }
-
-  const callOnce = async (useModel) => {
-    const response = await openrouter.chat.completions.create(
-      {
-        model: useModel,
-        messages: [{ role: 'user', content: prompt }],
-        modalities: openRouterImageModalitiesFor(useModel),
-        image_config: {
-          aspect_ratio: aspectRatio,
-          image_size: openRouterImageSizeFor(quality),
-        },
-        stream: false,
-      },
-      { signal }
-    );
-
-    const images = extractOpenRouterImageBase64s(response);
-    if (!images.length) {
-      throw new Error('OpenRouter did not return an image.');
-    }
-    return images[0];
-  };
-
-  try {
-    return await callOnce(model);
-  } catch (err) {
-    // Some OpenRouter image models intermittently report no endpoint for the
-    // requested output modalities (HTTP 404) or return an empty payload.
-    // Fall back once to the best, broadly-available image model so the user
-    // still gets a result instead of a hard error.
-    const msg = String((err && err.message) || '').toLowerCase();
-    const status = err && (err.status || err.statusCode);
-    const recoverable =
-      status === 404 ||
-      msg.includes('no endpoints') ||
-      msg.includes('output modalities') ||
-      msg.includes('did not return an image') ||
-      msg.includes('not a valid model');
-    if (recoverable && model !== BEST_OPENROUTER_IMAGE_MODEL) {
-      console.warn(`[generate-image] model '${model}' failed (${msg || status}); retrying with ${BEST_OPENROUTER_IMAGE_MODEL}`);
-      return await callOnce(BEST_OPENROUTER_IMAGE_MODEL);
-    }
-    throw err;
-  }
-}
-
-// Map the app's "w:h" aspect ratio to fal.ai's `image_size` enum. fal.ai flux
-// endpoints accept a fixed set of named sizes (or an explicit {width,height});
-// we use the named enum so requests stay valid across flux/schnell|dev|pro.
-function falImageSizeFor(aspectRatio) {
-  switch (aspectRatio) {
-    case '9:16':
-    case '2:3': return 'portrait_16_9';
-    case '3:4': return 'portrait_4_3';
-    case '16:9':
-    case '3:2': return 'landscape_16_9';
-    case '4:3': return 'landscape_4_3';
-    case '1:1':
-    default: return 'square_hd';
-  }
-}
-
-// Generate an image via fal.ai (FLUX family). fal.ai is fast (~1-3s for schnell)
-// which sidesteps the GCLB ~30s response cut that made the slower OpenAI/Gemini
-// paths drop the connection. Returns the image as a base64 string (no data:
-// prefix) to match the other provider branches. Accepts FAL_KEY or FAL_API_KEY.
-async function generateFalImage({ model, prompt, aspectRatio, signal }) {
-  const credentials = process.env.FAL_KEY || process.env.FAL_API_KEY || '';
-  if (!credentials) {
-    throw new Error('La generación con fal.ai requiere FAL_KEY o FAL_API_KEY. Configúrala o elige otro modelo de imagen.');
-  }
-  // eslint-disable-next-line global-require
-  const { fal } = require('@fal-ai/client');
-  fal.config({ credentials });
-
-  const endpoint = String(model || 'fal-ai/flux/schnell').trim() || 'fal-ai/flux/schnell';
-  const result = await fal.subscribe(endpoint, {
-    input: {
-      prompt,
-      image_size: falImageSizeFor(aspectRatio),
-      num_images: 1,
-    },
-    logs: false,
-  });
-
-  const url = result?.data?.images?.[0]?.url || result?.images?.[0]?.url;
-  if (!url) {
-    throw new Error('fal.ai no devolvió ninguna imagen.');
-  }
-
-  const resp = await fetch(url, signal ? { signal } : undefined);
-  if (!resp || !resp.ok) {
-    throw new Error(`fal.ai: no se pudo descargar la imagen generada (HTTP ${resp ? resp.status : 'sin respuesta'}).`);
-  }
-  const buffer = Buffer.from(await resp.arrayBuffer());
-  return buffer.toString('base64');
-}
 
 function promptWithImageAspectRatio(prompt, aspectRatio, quality = '2K') {
   const descriptor = IMAGE_ASPECT_RATIOS[aspectRatio]?.prompt || IMAGE_ASPECT_RATIOS['1:1'].prompt;
@@ -12073,7 +11791,7 @@ function publicUploadUrl(pathname) {
   return publicBase ? `${publicBase}${relative}` : relative;
 }
 
-async function cropImageToAspectRatio(imageBuffer, aspectRatio) {
+async function cropImageToAspectRatio(imageBuffer, aspectRatio, canvas = null) {
   const ratioConfig = IMAGE_ASPECT_RATIOS[normalizeImageAspectRatio(aspectRatio)];
   const metadata = await sharp(imageBuffer).metadata();
   const width = metadata.width || 0;
@@ -12081,8 +11799,13 @@ async function cropImageToAspectRatio(imageBuffer, aspectRatio) {
 
   if (!width || !height) return imageBuffer;
 
-  const targetRatio = ratioConfig.width / ratioConfig.height;
   const currentRatio = width / height;
+  // A platform canvas («portada de Facebook») only when the model painted it;
+  // a provider limited to 16:9 keeps 16:9 instead of losing a third of the
+  // design to a crop.
+  const canvasRatio = canvas ? canvas.width / canvas.height : 0;
+  const targetRatio = canvasRatio && Math.abs(Math.log(currentRatio / canvasRatio)) < 0.06
+    ? canvasRatio : ratioConfig.width / ratioConfig.height;
 
   if (Math.abs(currentRatio - targetRatio) < 0.01) {
     return sharp(imageBuffer).png().toBuffer();
@@ -12107,7 +11830,7 @@ async function cropImageToAspectRatio(imageBuffer, aspectRatio) {
 }
 
 // Helper function to save a base64 encoded image to the filesystem
-async function saveBase64Image(base64Data, userId, prompt, aspectRatio = '1:1', { preservePixels = false } = {}) {
+async function saveBase64Image(base64Data, userId, prompt, aspectRatio = '1:1', { preservePixels = false, canvas = null } = {}) {
   if (!base64Data) {
     throw new Error('No base64 data provided to save.');
   }
@@ -12128,7 +11851,7 @@ async function saveBase64Image(base64Data, userId, prompt, aspectRatio = '1:1', 
 
 
   const rawImageBuffer = Buffer.from(stripImageDataUrl(base64Data), 'base64');
-  const imageBuffer = preservePixels ? await sharp(rawImageBuffer).png().toBuffer() : await cropImageToAspectRatio(rawImageBuffer, aspectRatio);
+  const imageBuffer = preservePixels ? await sharp(rawImageBuffer).png().toBuffer() : await cropImageToAspectRatio(rawImageBuffer, aspectRatio, canvas);
   const { width, height } = await sharp(imageBuffer).metadata();
   await fs.writeFile(filepath, imageBuffer);
 
@@ -12156,19 +11879,25 @@ router.post(
   [
     body('prompt').trim().notEmpty().withMessage('Prompt is required'),
     body('chatId').optional().isString(),
+    // Stop names the drawing with it.
+    body('streamId').optional().isString().isLength({ min: 1, max: 160 }),
     body('fileId').optional().isString().isLength({ min: 1, max: 160 }),
     body('referenceFileIds').optional().isArray({ max: 8 }),
     body('referenceFileIds.*').isString().isLength({ min: 1, max: 160 }),
+    body('documentFileIds').optional().isArray({ max: 6 }),
+    body('documentFileIds.*').isString().isLength({ min: 1, max: 160 }),
     body('operation').optional().isIn(['generate', 'edit', 'reframe']),
     body('background').optional().isIn(['transparent']),
     body('maskDataUrl').optional().isString().isLength({ max: 8 * 1024 * 1024 + 32 }),
-    body('provider').trim().notEmpty().withMessage('Provider is required'),
-    body('model').trim().notEmpty().withMessage('Model is required'),
+    // Nobody picks an image model on screen; API clients may still name one.
+    body('provider').optional().isString().trim(),
+    body('model').optional().isString().trim(),
     body('aspectRatio').optional().isIn(Object.keys(IMAGE_ASPECT_RATIOS)).withMessage('Invalid image aspect ratio'),
     body('quality').optional().isIn(['512px', '1K', '2K', '4K']).withMessage('Invalid image quality'),
     body('imageCount').optional().isInt({ min: 1, max: 5 }).withMessage('Image count must be between 1 and 5'),
     body('target').optional().isString().isLength({ max: 120 }).withMessage('Edit target must be a short string'),
     body('selection').optional().custom((v) => v === null || typeof v === 'object').withMessage('Selection must be an object'),
+    body('replyToImage').optional().isBoolean().withMessage('replyToImage must be a boolean'),
   ],
   authenticateToken,
   requirePaidPlan({ feature: 'image_generation' }),
@@ -12190,6 +11919,13 @@ router.post(
     // resultado en el chat, y el frontend lo recupera por polling.
     let detachOnDisconnect = false;
     let persistChatId = null;
+    // Closing the page lets it finish; Stop (POST /stop-stream) ends it here.
+    const stopKey = streamControlKey(req.user.id, req.body.streamId, req.body.chatId, 'image');
+    if (stopKey) streamControllers.set(stopKey, requestAbortController);
+    const stopped = () => Boolean(requestAbortController.__siraStopReason);
+    const closeToStop = () => {
+      if (streamControllers.get(stopKey) === requestAbortController) streamControllers.delete(stopKey);
+    };
     res.on('close', () => {
       if (!res.writableEnded) {
         clientDisconnected = true;
@@ -12206,31 +11942,95 @@ router.post(
       stopKeepAlive();
     });
 
-    // The picked image model's display name for the honest failure copy
-    // («<modelo> no pudo generar la imagen: <causa>…»). Never a raw id.
+    // The image model's display name for the honest failure copy («<modelo> no
+    // pudo generar la imagen: <causa>…»), never a raw id, and whether the
+    // request named that model: only the catalog's own choice may change.
     let imageModelLabel = '';
+    let imageModelNamed = false;
     try {
       const errors = validationResult(req);
       if (!errors.isEmpty()) {
         return res.status(400).json({ errors: errors.array() });
       }
-      let { prompt, chatId, provider, model, fileId, referenceFileIds, aspectRatio, quality, imageCount: rawImageCount, target: editTarget, selection: editSelection, operation: requestedOperation, maskDataUrl, background } = req.body;
+      let { prompt, chatId, provider, model, fileId, referenceFileIds, documentFileIds, aspectRatio, quality, imageCount: rawImageCount, target: editTarget, selection: editSelection, operation: requestedOperation, maskDataUrl, background, replyToImage } = req.body;
+      imageModelNamed = Boolean(model);
+      const isReplyToImage = replyToImage === true;
+      const originalAttachmentOrder = [fileId, ...(Array.isArray(referenceFileIds) ? referenceFileIds : [])].filter(Boolean).map(String);
+      let attachedDocRecords = [];
+      // Composer uploads put ALL attached IDs (including PDFs/DOCX/TXT) into
+      // fileId + referenceFileIds. Partition owned non-image documents into
+      // documentFileIds so PDF+Imágenes grounds generation/editing via RAG
+      // instead of failing image-source validation.
+      if ((!requestedOperation || requestedOperation === 'generate') && originalAttachmentOrder.length > 0 && req.user?.id) {
+        try {
+          const uniqueCandidateIds = [...new Set(originalAttachmentOrder)];
+          let fetchedRecords = [];
+          if (typeof prisma.file?.findMany === 'function') {
+            fetchedRecords = await prisma.file.findMany({ where: { id: { in: uniqueCandidateIds }, userId: req.user.id } });
+          } else if (typeof prisma.file?.findFirst === 'function') {
+            const loaded = await Promise.all(uniqueCandidateIds.map((id) => prisma.file.findFirst({ where: { id, userId: req.user.id } }).catch(() => null)));
+            fetchedRecords = loaded.filter(Boolean);
+          }
+          attachedDocRecords = (Array.isArray(fetchedRecords) ? fetchedRecords : []).filter((rec) => {
+            if (!rec || (rec.userId && String(rec.userId) !== String(req.user.id))) return false;
+            const mime = String(rec.mimeType || '').toLowerCase().trim();
+            return Boolean(mime) && !mime.startsWith('image/') && !mime.startsWith('audio/') && !mime.startsWith('video/');
+          });
+          if (attachedDocRecords.length > 0) {
+            const docIdSet = new Set(attachedDocRecords.map((rec) => String(rec.id)));
+            documentFileIds = [...new Set([...(Array.isArray(documentFileIds) ? documentFileIds.map(String) : []), ...docIdSet])];
+            const wasComposerUploadOrder = Boolean(fileId) && Array.isArray(referenceFileIds) && String(referenceFileIds[0]) === String(fileId);
+            if (Array.isArray(referenceFileIds)) {
+              const remainingRefs = referenceFileIds.filter((id) => !docIdSet.has(String(id)));
+              referenceFileIds = remainingRefs.length > 0 ? remainingRefs : undefined;
+            }
+            if (fileId && docIdSet.has(String(fileId))) {
+              fileId = (wasComposerUploadOrder && Array.isArray(referenceFileIds) && referenceFileIds.length > 0)
+                ? referenceFileIds[0]
+                : undefined;
+            }
+          }
+        } catch (_) { /* best-effort: leave fileId/referenceFileIds untouched */ }
+      }
       // «ahora en azul» from the composer arrives with no fileId: one bounded
       // history read, only for follow-up phrasings, keeps it an edit.
       let hasRecentImage = false;
-      if (!requestedOperation && !fileId && !referenceFileIds?.length && !editSelection && !maskDataUrl && chatId) {
+      const isImplicitHistoryFollowup = Boolean(
+        !requestedOperation
+        && !fileId
+        && !referenceFileIds?.length
+        && !editSelection
+        && !maskDataUrl
+        && !background
+        // A document sent with the message is what the picture is about.
+        && (!documentFileIds?.length || require('../services/agents/image-directive').detectPreviousImageCue(prompt, { strict: true }))
+      );
+      if (isImplicitHistoryFollowup && chatId) {
         try {
-          if (require('../services/agents/media-intent').isImageFollowupCandidate(prompt)) {
+          if (require('../services/agents/media-intent').isImageFollowupCandidate(prompt)
+            || require('../services/media/image-turn-intent').continuesRecentImage(prompt)) {
             hasRecentImage = await require('../services/media/image-followup-context').chatHasRecentImage(prisma, { userId: req.user.id, chatId });
           }
         } catch (_) { hasRecentImage = false; }
       }
-      let operation = resolveImageOperation({ operation: requestedOperation, prompt, fileId, referenceFileIds, selection: editSelection, maskDataUrl, hasRecentImage });
+      let operation = resolveImageOperation({ operation: requestedOperation, prompt, fileId, referenceFileIds, selection: editSelection, maskDataUrl, hasRecentImage, imageComposer: true });
       if (operation === 'generate' && (fileId || referenceFileIds?.length || editSelection || maskDataUrl)) {
         return res.status(400).json({ error: 'Para trabajar sobre una imagen existente, elige editar.', code: 'E_PARAMS' });
       }
+      const { backgroundIntent, requiresAlpha, cutoutEligible, cutoutBackground } = require('../services/media/image-cutout');
+      const backgroundRequest = backgroundIntent(prompt);
+      if (operation === 'edit' && !editSelection && !maskDataUrl && requiresAlpha(backgroundRequest)) {
+        background = 'transparent';
+      }
       if (background && (operation !== 'edit' || editSelection || maskDataUrl)) {
         return res.status(400).json({ error: 'Quitar el fondo requiere editar la imagen completa.', code: 'E_PARAMS' });
+      }
+      const imageModels = require('../services/media/active-image-model');
+      const imageModelNeeds = { prisma, editing: operation !== 'generate', background, plan: req.user.plan };
+      if (!model) {
+        const active = await imageModels.imageModelForTurn(imageModelNeeds);
+        if (!active) return res.status(503).json(imageModels.NO_MODEL);
+        ({ model, provider } = active);
       }
       const honoredImagePick = honorPickerModel(model, { provider });
       if (honoredImagePick.model) {
@@ -12270,14 +12070,27 @@ router.post(
       // name («un banner con este logo» → 16:9) beats the visual-type guess
       // («logo» → 1:1) and the picker default.
       let editWordedFrame = null;
+      let explicitPromptAspect = null;
+      // A finished design moved to another format («quiero que sea rectángulo
+      // para portada de Facebook»). Never for a marked zone (the canvas is
+      // fixed) or a transparent cut-out.
+      const turnIntent = require('../services/media/image-turn-intent');
+      const adaptation = (operation === 'edit' && !editSelection && !maskDataUrl && !background)
+        ? turnIntent.detectAdaptationFrame(prompt) : null;
       try {
         const imageDirective = require('../services/agents/image-directive');
-        const deliverable = (fileId || referenceFileIds?.length) ? imageDirective.detectReferenceDeliverableFrame(prompt) : null;
-        editWordedFrame = imageDirective.detectSpokenImageFrame(prompt) || deliverable;
-        const promptAspect = (deliverable && deliverable.frame) || require('../services/agents/media-intent').resolveImageAspectRatio(prompt);
-        if (promptAspect) aspectRatio = normalizeImageAspectRatio(promptAspect);
+        const deliverable = (fileId || referenceFileIds?.length)
+          ? imageDirective.detectReferenceDeliverableFrame(prompt)
+          : (hasRecentImage ? imageDirective.detectFollowupDeliverableFrame(prompt) : null);
+        editWordedFrame = (editSelection || maskDataUrl) ? null : (imageDirective.detectSpokenImageFrame(prompt) || deliverable || adaptation);
+        const viewerFrame = requestedOperation === 'reframe' && req.body.aspectRatio;
+        const promptAspect = viewerFrame ? null : (deliverable && deliverable.frame) || (adaptation && adaptation.frame) || require('../services/agents/media-intent').resolveImageAspectRatio(prompt);
+        if (promptAspect) {
+          explicitPromptAspect = normalizeImageAspectRatio(promptAspect);
+          aspectRatio = explicitPromptAspect;
+        }
       } catch (_) { /* best-effort: keep the picker aspect ratio */ }
-      const imagePrompt = promptWithImageAspectRatio(providerPromptBase, aspectRatio, quality);
+      let imagePrompt = promptWithImageAspectRatio(providerPromptBase, aspectRatio, quality);
       const requestedImageSize = imageGenerationSizeFor(provider, aspectRatio);
       const userId = req.user.id;
       console.log('userId', userId);
@@ -12302,17 +12115,22 @@ router.post(
       // the explicit words («la imagen anterior») reach back into the history.
       // API clients that send referenceFileIds alone keep the old contract
       // (first reference = canvas, clitic cue honoured).
-      const composerUploads = Boolean(fileId) && Array.isArray(referenceFileIds) && referenceFileIds.length >= 2
-        && String(referenceFileIds[0]) === String(fileId);
-      const previousImageCue = (() => { try { return require('../services/agents/image-directive').detectPreviousImageCue(prompt, { strict: composerUploads }); } catch (_) { return false; } })();
-      const primaryFromHistory = Boolean(previousImageCue) && !requestedOperation
+      const uploadOrder = Boolean(fileId) && Array.isArray(referenceFileIds) && String(referenceFileIds[0]) === String(fileId);
+      const composerUploads = uploadOrder && referenceFileIds.length >= 2;
+      // The composer says «edit» after reading the message with the model; the
+      // words still say which picture. «Ponle este logo a la imagen anterior»
+      // works on the chat's; a reply, a marked zone and the viewer pin theirs.
+      const composerEdit = uploadOrder && requestedOperation === 'edit' && !isReplyToImage && !editSelection && !maskDataUrl && !background;
+      const previousImageCue = (() => { try { return require('../services/agents/image-directive').detectPreviousImageCue(prompt, { strict: composerUploads || composerEdit }); } catch (_) { return false; } })();
+      const primaryFromHistory = Boolean(previousImageCue) && (!requestedOperation || composerEdit)
         && (!fileId || (Array.isArray(referenceFileIds) && referenceFileIds.map(String).includes(String(fileId))));
       // With the composer's upload order the pictures and the words pick the
       // canvas («ponle este logo a la foto» → the photo), never the first
       // file by accident. A history canvas, when the cue finds one, still
       // wins inside the resolver.
-      const arrangeByIntent = (!requestedOperation && composerUploads) ? prompt : null;
-      let sourceImages = operation === 'generate' ? [] : await require('../services/media/image-source').resolveImageSources({ fileId, referenceFileIds, primaryFromHistory, arrangeByIntent }, {
+      const arrangeByIntent = ((!requestedOperation || composerEdit) && composerUploads) ? prompt : null;
+      const { resolveImageSources, drawnHere } = require('../services/media/image-source');
+      let sourceImages = operation === 'generate' ? [] : await resolveImageSources({ fileId, referenceFileIds, primaryFromHistory, arrangeByIntent }, {
         prisma, userId, chatId, signal: requestAbortController.signal, requireChatOwnership: true,
       });
       // A follow-up promoted to an edit by the history pre-check, but the
@@ -12320,6 +12138,29 @@ router.post(
       if (operation !== 'generate' && !sourceImages.length && hasRecentImage && !fileId && !referenceFileIds?.length && !editSelection && !maskDataUrl && !background) {
         operation = 'generate';
         sourceImages = [];
+      }
+      // Conversational history follow-up on a text-to-image-only model
+      // (e.g. FLUX 1.1 Pro, Flux Schnell, Imagen 4, Grok 2 Image, DALL-E 3):
+      // keep the user's selected model (AGENTS.md §13) and pivot implicit edit/reframe
+      // to Visual-DNA + Cumulative-State locked generation instead of 400!
+      // Explicit edit inputs (viewer «Editar», fileId, referenceFileIds, mask,
+      // selection, transparent background) still validate and reject below,
+      // and so does a photo the person sent: only what was drawn here has a
+      // description to draw it again from.
+      let historyAnchorSource = null;
+      const modelSupportsPixelEdit = !grokImageRequested
+        && imageEngine.canEditImage({ model, provider: engineProviderForPick(grokImageRequested ? 'xAI' : provider, model) });
+      const canPivotToVisualDnaReply = Boolean(
+        isReplyToImage && !maskDataUrl && !editSelection && !background
+      );
+      if (drawnHere(sourceImages[0]) && !modelSupportsPixelEdit && (isImplicitHistoryFollowup || canPivotToVisualDnaReply)) {
+        historyAnchorSource = sourceImages[0];
+        if (!explicitPromptAspect && !editWordedFrame && historyAnchorSource?.metadata?.aspectRatio) {
+          aspectRatio = normalizeImageAspectRatio(historyAnchorSource.metadata.aspectRatio);
+          imagePrompt = promptWithImageAspectRatio(providerPromptBase, aspectRatio, quality);
+        }
+        sourceImages = [];
+        operation = 'generate';
       }
       const [sourceImage] = sourceImages;
       if (operation !== 'generate' && !sourceImage) {
@@ -12330,9 +12171,13 @@ router.post(
       }
       // The user's bubble lists the attachments in the order they were sent,
       // whatever order the editor received them in.
-      const requestOrder = [fileId, ...(Array.isArray(referenceFileIds) ? referenceFileIds : [])].filter(Boolean).map(String);
-      const uploadedReferences = sourceImages
-        .filter((source) => source.record && !source.metadata?.operation && !/^(?:generated-|image-)/.test(source.record.filename || ''))
+      const requestOrder = originalAttachmentOrder.length
+        ? originalAttachmentOrder
+        : [fileId, ...(Array.isArray(referenceFileIds) ? referenceFileIds : [])].filter(Boolean).map(String);
+      const uploadedReferences = [
+        ...sourceImages.filter((source) => source.record && !drawnHere(source)),
+        ...attachedDocRecords.map((rec) => ({ fileId: rec.id, record: rec })),
+      ]
         .slice()
         .sort((a, b) => {
           const ia = requestOrder.indexOf(String(a.fileId)); const ib = requestOrder.indexOf(String(b.fileId));
@@ -12358,6 +12203,16 @@ router.post(
         } catch (_) { /* keep the picker ratio */ }
       }
 
+      // Exact proportions of the result, for models that accept free sizes:
+      // the platform's canvas, the new frame, or the source picture itself.
+      const [ratioWidth, ratioHeight] = String(aspectRatio).split(':').map(Number);
+      const platformCanvas = adaptation?.canvas || (operation === 'generate' ? turnIntent.detectPlatformCanvas(prompt) : null);
+      const targetCanvas = platformCanvas
+        ? { width: platformCanvas.width, height: platformCanvas.height }
+        : (editCanvas && !editWordedFrame
+          ? { width: editCanvas.width, height: editCanvas.height }
+          : { width: ratioWidth || 1, height: ratioHeight || 1 });
+
       if (ADMIN_MANAGED_IMAGE_MODEL_NAMES.has(model)) {
         await modelSyncService.ensureStaticCatalogModels({ types: ['IMAGE'], maxAgeMs: modelSyncService.STATIC_CATALOG_MEMO_MS });
       }
@@ -12372,7 +12227,7 @@ router.post(
       if (grokImageRequested) {
         if (!activeGrokImage) {
           return res.status(403).json({
-            error: 'Este modelo de imagen no está activo. Elige un modelo disponible en la herramienta Imágenes.',
+            error: 'Este modelo de imagen no está activo.',
             code: 'image_model_inactive',
           });
         }
@@ -12381,7 +12236,7 @@ router.post(
         provider = 'xAI';
         if (sourceImage) {
           return res.status(400).json({
-            error: 'Este modelo permite crear imágenes nuevas. La edición de imágenes con este modelo aún no está disponible.',
+            error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.',
             code: 'image_edit_unsupported',
           });
         }
@@ -12391,28 +12246,34 @@ router.post(
       if (activeGrokImage) IMAGE_CAPABLE_PROVIDERS.add('xAI');
       if (!IMAGE_CAPABLE_PROVIDERS.has(provider)) {
         return res.status(400).json({
-          error: 'El modelo seleccionado no admite esta operación. Elige un modelo disponible en Imágenes.',
+          error: 'Este modelo no puede crear ni editar imágenes.',
           code: 'image_provider_unsupported',
         });
       }
       if (!isVerifiedChatImageModelName(model) && !activeGrokImage && !isActiveRoutableImageModel(adminModel, model)) {
         return res.status(400).json({
-          error: 'El modelo seleccionado no está disponible para generar imágenes. Elige uno de los modelos de Imágenes.',
+          error: 'Este modelo no está disponible para generar imágenes.',
           code: 'image_model_unverified',
         });
       }
       if (adminModel && normalizeCatalogModelType(adminModel).type === 'IMAGE' && !adminModel.isActive) {
         return res.status(403).json({
-          error: 'El modelo seleccionado no está activo. Elige un modelo disponible en Imágenes.',
+          error: 'Este modelo de imagen no está activo.',
           code: 'image_model_inactive',
         });
       }
 
-      if (background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background })) {
-        return res.status(400).json({ error: 'El modelo seleccionado no admite quitar el fondo con transparencia real. Elige un modelo de edición compatible.', code: 'E_PARAMS' });
+      const cutout = (sourceImage && cutoutEligible({
+        intent: backgroundRequest, target: editTarget, sourceCount: sourceImages.length, count: imageCount,
+        selection: editSelection, mask: maskDataUrl, operation,
+      }))
+        ? await cutoutBackground(sourceImage.buffer, { signal: requestAbortController.signal })
+        : null;
+      if (!cutout && background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background })) {
+        return res.status(400).json({ error: 'El modelo de imagen disponible ahora no puede dejar el fondo transparente.', code: 'E_PARAMS' });
       }
-      if (sourceImage && !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) {
-        return res.status(400).json({ error: 'El modelo seleccionado no permite esta edición. Elige un modelo compatible.', code: 'image_edit_unsupported' });
+      if (!cutout && sourceImage && !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) {
+        return res.status(400).json({ error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.', code: 'image_edit_unsupported' });
       }
 
       // Con un chat válido podemos persistir el resultado, así que a partir
@@ -12469,14 +12330,23 @@ router.post(
         }, 200000);
       });
 
+      let ragMeta = null;
       const generateSingleImage = async () => {
+        if (cutout) return [{ b64: cutout.toString('base64') }];
         if (sourceImage) {
           const imageDirective = require('../services/agents/image-directive');
           let editPrompt = operation === 'reframe'
             ? imageDirective.resolveReframeDirective(prompt, aspectRatio).prompt
             : imageDirective.resolveEditDirective(prompt, {
-              target: typeof editTarget === 'string' ? editTarget : undefined, selection: editSelection,
+              target: typeof editTarget === 'string' ? editTarget : undefined,
+              selection: editSelection,
+              hasMask: Boolean(maskDataUrl),
+              maskBounds: editCanvas?.maskBounds || null,
+              isReplyToImage,
             }).prompt;
+          if (operation === 'edit' && adaptation && sourceImages.length === 1) {
+            editPrompt = turnIntent.adaptationPrompt(prompt, adaptation, { language: imageDirective.pickEditLanguage(prompt) });
+          }
           // Several inputs whose roles are certain (viewer-chosen canvas,
           // history canvas, ranked on evidence): name the canvas and the
           // material for the editor. A coin toss or a composition gets none.
@@ -12487,13 +12357,37 @@ router.post(
               editPrompt = `${editPrompt}${describeInputRoles(sourceImages, { language: imageDirective.pickEditLanguage(prompt) })}`.trim();
             }
           }
+          if (operation !== 'reframe') {
+            try {
+              const { directImageEditPrompt } = require('../services/media/image-rag-director');
+              const ragEdit = await directImageEditPrompt({
+                editPrompt,
+                rawInstruction: prompt,
+                sourceImage,
+                aspectRatio,
+                userId,
+                chatId,
+                projectId: preValidatedChat?.projectId || undefined,
+                gptId: preValidatedChat?.customGptId || preValidatedChat?.gptId || undefined,
+                prisma,
+                documentFileIds,
+                chatPreValidated: Boolean(preValidatedChat),
+                hasMask: Boolean(maskDataUrl),
+                maskBounds: editCanvas?.maskBounds || null,
+                hasSelection: Boolean(editSelection),
+                isReplyToImage,
+              });
+              if (ragEdit && ragEdit.prompt) editPrompt = ragEdit.prompt;
+              ragMeta = ragEdit || null;
+            } catch (_) { /* best-effort: keep base editPrompt */ }
+          }
           const result = await imageEngine.editImage({
             prompt: editPrompt,
             imageBuffer: editCanvas.imageBuffer,
             mimeType: editCanvas.mimeType,
             referenceImages: sourceImages.slice(1).map((source) => ({ buffer: source.buffer, mimeType: source.mimeType })),
             maskBuffer: editCanvas.maskBuffer,
-            model, provider: engineProviderForPick(), aspectRatio, quality, n: imageCount, background,
+            model, provider: engineProviderForPick(), aspectRatio, quality, n: imageCount, background, canvas: targetCanvas,
             failover: false,
             signal: requestAbortController.signal,
             timeoutMs: imageProviderAttemptTimeoutMs(),
@@ -12512,11 +12406,40 @@ router.post(
             attempts: result.attempts || [],
           }));
         }
+        let directedImagePrompt = imagePrompt;
+        try {
+          const imageDirective = require('../services/agents/image-directive');
+          const { directImagePrompt } = require('../services/media/image-rag-director');
+          const detectedType = imageDirective.detectImageType(prompt);
+          const detectedStyle = imageDirective.detectImageStyle(prompt);
+          const ragResult = await directImagePrompt({
+            prompt: imagePrompt,
+            rawUserPrompt: prompt,
+            style: detectedStyle || undefined,
+            imageType: detectedType ? detectedType.type : undefined,
+            aspectRatio,
+            quality,
+            model,
+            count: imageCount,
+            userId,
+            chatId,
+            projectId: preValidatedChat?.projectId || undefined,
+            gptId: preValidatedChat?.customGptId || preValidatedChat?.gptId || undefined,
+            prisma,
+            documentFileIds,
+            historyAnchorSource,
+            signal: requestAbortController.signal,
+            chatPreValidated: Boolean(preValidatedChat),
+          });
+          if (ragResult && ragResult.prompt) directedImagePrompt = ragResult.prompt;
+          ragMeta = ragResult || null;
+        } catch (_) { /* best-effort: keep base imagePrompt */ }
         let result = await imageEngine.generateImage({
-          prompt: imagePrompt,
-          model: grokImageRequested ? model.replace(/^(?:x-ai|xai)\//i, '') : model,
+          prompt: directedImagePrompt,
+          model: isGrokImageModelName(model) ? model.replace(/^(?:x-ai|xai)\//i, '') : model,
           provider: engineProviderForPick(),
           aspectRatio,
+          canvas: targetCanvas,
           quality,
           n: imageCount,
           signal: requestAbortController.signal,
@@ -12529,7 +12452,7 @@ router.post(
             const alt = await pickImageAuthFallback({ prismaClient: prisma, failedProvider: engineProviderForPick(), excludeModel: model });
             if (alt) {
               const retry = await imageEngine.generateImage({
-                prompt: imagePrompt,
+                prompt: directedImagePrompt,
                 model: alt.engineModel,
                 provider: alt.engineProvider,
                 aspectRatio,
@@ -12561,14 +12484,35 @@ router.post(
         return result.images.map((img) => ({
           b64: img.b64,
           provider: actualProvider,
-          model: substitutedFrom ? model : (grokImageRequested ? model : result.model || model),
+          model: substitutedFrom ? model : (isGrokImageModelName(model) ? model : result.model || model),
           substitutedFrom,
           attempts: result.attempts || [],
         }));
       };
 
+      // An account without credit or a rejected key ends that model's turn, not
+      // the person's: nobody chose it, so the next active one draws.
+      const generateWithActiveModel = async () => {
+        for (;;) {
+          try { return await generateSingleImage(); } catch (error) {
+            const next = !imageModelNamed && !requestAbortController.signal.aborted
+              && await imageModels.nextImageModel({ model, provider }, error, { ...imageModelNeeds, editing: Boolean(sourceImage) });
+            if (!next) throw error;
+            console.warn(`[images] ${provider}/${model} cannot draw now; next: ${next.provider}/${next.model}`);
+            ({ model, provider } = next);
+            if (isGrokImageModelName(model)) provider = 'xAI';
+            imageModelLabel = await require('../services/ai/picked-model-label').resolvePickedModelLabel({ model, provider, prisma }).catch(() => '');
+          }
+        }
+      };
+
+      if (stopped()) {
+        clearTimeout(imageTimeoutTimer);
+        if (!res.writableEnded) res.end();
+        return;
+      }
       imageResults = await Promise.race([
-        generateSingleImage(),
+        generateWithActiveModel(),
         timeoutPromise,
       ]).finally(() => { clearTimeout(imageTimeoutTimer); });
       imageResults = imageResults.flat().filter((item) => item && (item.b64 || typeof item === 'string'));
@@ -12580,7 +12524,7 @@ router.post(
       // A blank picture is a failed generation for the user even though the
       // provider answered: «Fallos de respuesta» records it off the response
       // path (never delays or changes what the user receives).
-      turnFailures.recordBlankImagesIfAny(req, imageResults, {
+      if (!cutout) turnFailures.recordBlankImagesIfAny(req, imageResults, {
         provider: (imageResults[0] && imageResults[0].provider) || provider,
         model: (imageResults[0] && imageResults[0].model) || model,
         prompt,
@@ -12591,8 +12535,9 @@ router.post(
       // Si el usuario canceló de verdad (abort explícito) no persistimos.
       // Pero un simple cierre de conexión con chat válido (detachOnDisconnect)
       // NO debe descartar la imagen: seguimos para guardarla en el chat.
-      if (requestAbortController.signal.aborted && !clientDisconnected) {
+      if (stopped() || (requestAbortController.signal.aborted && !clientDisconnected)) {
         console.log('Image generation cancelled by client before persistence.');
+        if (!res.writableEnded) res.end();
         return;
       }
       if (clientDisconnected && !detachOnDisconnect) {
@@ -12600,38 +12545,65 @@ router.post(
         return;
       }
 
+      // It is saved from here on: a later Stop has nothing to stop.
+      closeToStop();
+
+      const lineageSource = sourceImage || historyAnchorSource || null;
+      const shouldFinishCanvas = Boolean(
+        editCanvas && (operation === 'reframe' || editSelection || maskDataUrl || !editWordedFrame)
+      );
       const generatedFiles = [];
       for (let index = 0; index < imageResults.length; index += 1) {
         const imageResult = typeof imageResults[index] === 'string'
           ? { b64: imageResults[index], provider, model }
           : imageResults[index];
-        const persistedB64 = editCanvas
+        const persistedB64 = shouldFinishCanvas && !cutout
           ? (await finishEditCanvas(Buffer.from(imageResult.b64, 'base64'), editCanvas)).toString('base64')
           : imageResult.b64;
-        const { imageUrl, fileId: newFileId, width, height } = await saveBase64Image(persistedB64, userId, prompt, aspectRatio, { preservePixels: Boolean(editCanvas) });
+        const { imageUrl, fileId: newFileId, width, height } = await saveBase64Image(persistedB64, userId, prompt, aspectRatio, { preservePixels: Boolean(cutout) || shouldFinishCanvas, canvas: platformCanvas ? targetCanvas : null });
         generatedFiles.push({
           type: 'image',
           url: imageUrl,
           prompt,
           fileId: newFileId,
-          parentFileId: sourceImage?.fileId || null,
-          referenceFileIds: sourceImages.map((source) => source.fileId).filter(Boolean),
-          rootFileId: sourceImage?.metadata?.rootFileId || sourceImage?.fileId || newFileId,
-          version: sourceImage ? (Number(sourceImage.metadata?.version) || 1) + 1 : 1,
+          parentFileId: lineageSource?.fileId || null,
+          referenceFileIds: sourceImages.length
+            ? sourceImages.map((source) => source.fileId).filter(Boolean)
+            : (historyAnchorSource?.fileId ? [historyAnchorSource.fileId] : []),
+          rootFileId: lineageSource?.metadata?.rootFileId || lineageSource?.fileId || newFileId,
+          version: lineageSource ? (Number(lineageSource.metadata?.version) || 1) + 1 : 1,
           operation, width, height,
           aspectRatio,
           index: index + 1,
           count: imageResults.length,
           substitutedFrom: imageResult.substitutedFrom || null,
-          model: imageResult.model || model,
-          provider: imageResult.provider || provider,
+          ...(cutout ? { processing: 'local-cutout' } : {
+            model: imageResult.model || model,
+            provider: imageResult.provider || provider,
+          }),
           quality,
           requestedQuality: quality,
           ...(background ? { background } : {}),
+          ...(ragMeta?.archetype ? { ragArchetype: ragMeta.archetype } : {}),
+          ...(Array.isArray(ragMeta?.facets) && ragMeta.facets.length ? { ragFacets: ragMeta.facets } : {}),
+          ...(ragMeta?.continuityMode && ragMeta.continuityMode !== 'none' ? { continuityMode: ragMeta.continuityMode } : {}),
+          ...((ragMeta?.visualAnchor || lineageSource?.metadata?.visualAnchor)
+            ? { visualAnchor: ragMeta?.visualAnchor || lineageSource?.metadata?.visualAnchor }
+            : {}),
+          ...((ragMeta?.visualDna || lineageSource?.metadata?.visualDna)
+            ? { visualDna: ragMeta?.visualDna || lineageSource?.metadata?.visualDna }
+            : {}),
+          ...((Array.isArray(ragMeta?.activeOverrides) && ragMeta.activeOverrides.length)
+            ? { activeOverrides: ragMeta.activeOverrides }
+            : (Array.isArray(lineageSource?.metadata?.activeOverrides) && lineageSource.metadata.activeOverrides.length
+              ? { activeOverrides: lineageSource.metadata.activeOverrides }
+              : {})),
+          ...(ragMeta?.grounded ? { ragGrounded: true } : {}),
         });
       }
 
       const primaryImageUrl = generatedFiles[0].url;
+      const imageTokens = cutout ? 0 : 1000 * generatedFiles.length;
 
       let messageId = null;
       if (chatId && preValidatedChat) {
@@ -12650,7 +12622,7 @@ router.post(
             chatId,
             role: 'ASSISTANT',
             content: primaryImageUrl,
-            tokens: 1000 * generatedFiles.length,
+            tokens: imageTokens,
             files: JSON.stringify(generatedFiles)
           }
         });
@@ -12669,7 +12641,7 @@ router.post(
 
       // ✅ Track usage (single source of truth: plan-quota.js)
       const usageModel = generatedFiles[0]?.model || model;
-      const updatedUser = await recordApiUsage({ prisma, userId, model: usageModel, tokens: 1000 * generatedFiles.length });
+      const updatedUser = cutout ? req.user : await recordApiUsage({ prisma, userId, model: usageModel, tokens: imageTokens });
 
       // Headers ya enviados arriba para sobrevivir al proxy; cerramos
       // con el payload JSON real (los espacios de heartbeat al inicio
@@ -12687,7 +12659,7 @@ router.post(
           aspectRatio,
           quality,
           imageCount: generatedFiles.length,
-          tokens: 1000 * generatedFiles.length,
+          tokens: imageTokens,
           usage: usagePayloadFor(updatedUser)
         }));
       }
@@ -12695,10 +12667,10 @@ router.post(
     } catch (error) {
       stopKeepAlive();
       // Cancelación REAL del usuario (abort explícito): no persistimos nada.
-      const wasRealAbort =
+      const wasRealAbort = stopped() || (
         !clientDisconnected &&
         requestAbortController.signal.aborted &&
-        error?.name === 'AbortError';
+        error?.name === 'AbortError');
       if (wasRealAbort) {
         console.log('Image generation request aborted by client.');
         if (!res.writableEnded) res.end();
@@ -12707,7 +12679,7 @@ router.post(
       // Classify into a clean, client-safe shape: maps provider quota/429
       // (e.g. Gemini RESOURCE_EXHAUSTED) to HTTP 429 and never echoes the raw
       // multi-KB provider JSON to the client or into a persisted chat message.
-      const classified = classifyImageGenError(error, { modelLabel: imageModelLabel });
+      const classified = classifyImageGenError(error, { modelLabel: imageModelLabel, picked: imageModelNamed });
       console.error('Image generation error:', classified.code, error?.status || '', classified.message);
       turnFailures.recordGenerationFailure(req, {
         kind: 'image',
@@ -12755,6 +12727,9 @@ router.post(
         // Mandamos el error en el cuerpo JSON para que el cliente lo vea.
         res.end(JSON.stringify(imageErrorBody));
       }
+    } finally {
+      closeToStop();
+      stopKeepAlive();
     }
   }
 );
@@ -12772,6 +12747,7 @@ router.post(
     body('aspect_ratio').optional().isIn(['auto', '16:9', '9:16', '1:1', '4:3', '3:4', '21:9']).withMessage('Invalid aspect ratio'),
     body('resolution').optional().isIn(['360p', '480p', '720p', '1080p', '4k']).withMessage('Invalid resolution'),
     body('duration').optional().isInt({ min: 3, max: 15 }).withMessage('Invalid duration'),
+    body('target_duration').optional().isInt({ min: 3, max: 300 }).withMessage('Invalid target duration'),
     body('audio').optional().isBoolean().withMessage('Invalid audio option').toBoolean(),
     body('negative_prompt').optional().isString(),
     body('files').optional().isArray(),
@@ -12793,7 +12769,7 @@ router.post(
         return res.status(400).json({ errors: errors.array() });
       }
 
-      const { prompt, chatId, aspect_ratio = '16:9', resolution = '720p', duration = 8, audio = true, negative_prompt, files, image_url, image_urls, model,
+      const { prompt, chatId, aspect_ratio = '16:9', resolution = '720p', duration = 8, target_duration: explicitTargetDuration = null, audio = true, negative_prompt, files, image_url, image_urls, model,
         history: providedHistory = null, continuation = null, professionalize = true
       } = req.body;
       const userId = req.user.id;
@@ -12830,6 +12806,13 @@ router.post(
         && (!Number.isFinite(requestedDuration) || requestedDuration === 5)
           ? 8
           : duration;
+      let resolvedTargetDuration = null;
+      try {
+        const parsedTarget = require('../services/video-duration-planner').parseRequestedVideoDurationSeconds(prompt, explicitTargetDuration);
+        if (parsedTarget && parsedTarget > Number(effectiveDuration || 8)) {
+          resolvedTargetDuration = parsedTarget;
+        }
+      } catch (_) { /* keep single-clip duration */ }
 
       console.log('🎬 Video generation request:', {
         prompt,
@@ -12969,6 +12952,7 @@ router.post(
           aspect_ratio: effectiveAspectRatio,
           resolution,
           duration: effectiveDuration,
+          ...(resolvedTargetDuration ? { target_duration: resolvedTargetDuration } : {}),
           audio,
           negative_prompt,
           ...(processedImageUrl && { image_url: processedImageUrl }),
@@ -14404,17 +14388,17 @@ router.post(
     body('provider').optional().isString(),
     body('model').optional().isString(),
     body('files').optional().isArray(),
-    body('streamId').optional().isString(),
+    turnIdentifier('streamId'),
   ],
   authenticateToken,
+  rejectInvalidTurn,
   async (req, res) => {
     const controller = new AbortController();
     const signal = controller.signal;
     const { streamId } = req.body;
-
-    if (streamId) {
-      streamControllers.set(`${req.user.id}:${streamId}`, controller);
-      console.log(`Web Dev Stream registered with ID: ${streamId}`);
+    const controllerKey = streamControlKey(req.user.id, streamId, req.body.chatId, 'webdev');
+    if (controllerKey && !claimStreamController(streamControllers, controllerKey, controller)) {
+      return res.status(409).json({ error: 'stream_in_progress' });
     }
 
     // Handle client disconnection. Use response close, not request
@@ -14432,12 +14416,6 @@ router.post(
     });
 
     try {
-      const errors = validationResult(req);
-      if (!errors.isEmpty()) {
-        controller.abort();
-        return res.status(400).json({ errors: errors.array() });
-      }
-
       const { prompt, chatId, provider = 'OpenAI', model = 'gpt-4o', files } = req.body;
       const displayPrompt = (req.body.displayPrompt || prompt).trim();
       const userId = req.user.id;
@@ -14603,10 +14581,7 @@ Every element should feel intentionally designed, polished, and premium. The use
       }
 
       // Set up streaming headers
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-      res.setHeader('X-Accel-Buffering', 'no');
+      setSseHeaders(res);
       res.flushHeaders();
 
       let fullResponseContent = '';
@@ -14773,9 +14748,8 @@ Every element should feel intentionally designed, polished, and premium. The use
         }
       }
     } finally {
-      if (streamId) {
-        streamControllers.delete(`${req.user.id}:${streamId}`);
-        console.log(`Web Dev Stream unregistered for ID: ${streamId}`);
+      if (controllerKey && streamControllers.get(controllerKey) === controller) {
+        streamControllers.delete(controllerKey);
       }
 
       if (!res.writableEnded) {

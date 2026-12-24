@@ -194,3 +194,29 @@ describe('pii-mask — validator internals', () => {
     assert.equal(_internals.phoneValid('123-456-7890'), true);
   });
 });
+
+describe('contextual identifiers in user-supplied text', () => {
+  test('replaces the value, retaining its label and exact UTF-16 offsets', () => {
+    const text = '🔵 Pasaporte N° A1234567, DNI: 87654321. Aadhaar 2345-6789-1234. NI AB 12 34 56 C.';
+    const expected = '🔵 Pasaporte N° <PASSPORT>, DNI: <DNI_PE>. Aadhaar <AADHAAR>. NI <NINO>.';
+    assert.equal(mask(text), expected);
+    for (const { start, end, original } of findPII(text)) assert.equal(text.slice(start, end), original);
+    assert.equal(mask('id AB123456C and passport: A1234567'), 'id <NINO> and passport: <PASSPORT>');
+    assert.equal(mask('RUC 12345678901, DNI 87654321', { policy: ['dni_pe'], tokens: { dni_pe: '-' } }), 'RUC 12345678901, DNI -');
+  });
+  test('keeps unrelated project identifiers, prose and unlabelled numbers', () => {
+    const text = 'release AB123456C, issue A1234567, row 12345678. Passport required. NI QQ123456C.';
+    assert.equal(mask(text), text);
+    assert.equal(mask('DNI: 87654321', { policy: ['email'] }), 'DNI: 87654321');
+    assert.equal(mask('Passport N12345678. DNI. 98765432'), 'Passport <PASSPORT>. DNI. <DNI_PE>');
+    assert.equal(mask('passportN12345678'), 'passportN12345678');
+  });
+  test('aliases and cycles cannot expose an unmasked original object', () => {
+    const shared = { address: 'local@example.test' };
+    shared.cycle = shared;
+    const masked = maskObject([shared, shared]);
+    assert.notEqual(masked[1], shared);
+    assert.equal(masked[1].address, '<EMAIL>');
+    assert.doesNotMatch(JSON.stringify(masked), /local@example/);
+  });
+});

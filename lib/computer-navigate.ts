@@ -4,11 +4,13 @@
  * URLs the API would reject.
  */
 
+import { canSearch, publicLink } from "./chat/browser-reader"
+
 const BLOCKED_SCHEME = /^(javascript|data|file|vbscript|blob|about|mailto|ftp|chrome|chrome-extension):/i
 const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i
 // "localhost:3000", "intranet:8080/app": a host with a port, not a scheme.
 const HOST_PORT_RE = /^[a-z0-9.-]+:\d{1,5}(?=[/?#]|$)/i
-const SINGLE_LABEL_RE = /^[a-z0-9_-]+$/i
+const SINGLE_LABEL_RE = /^[\p{L}\p{N}\p{M}\p{Extended_Pictographic}¿¡!?_-]+$/u
 const IPV4_RE = /^\d{1,3}(\.\d{1,3}){3}$/
 export const DEFAULT_SEARCH_URL = "https://www.google.com/search?q="
 export const MAX_SEARCH_QUERY_CHARS = 180
@@ -70,16 +72,21 @@ export function extractHttpUrlFromText(text: unknown): string | null {
 export const DEFAULT_BROWSER_HOME = "https://www.google.com/"
 
 export function searchUrlFor(query: unknown): string {
-  const q = String(query || "").replace(/\s+/g, " ").trim().slice(0, MAX_SEARCH_QUERY_CHARS)
+  const q = Array.from(String(query || "").replace(/\s+/g, " ").trim()).slice(0, MAX_SEARCH_QUERY_CHARS).join("")
   return `${DEFAULT_SEARCH_URL}${encodeURIComponent(q)}`
 }
 
-/** Open a pasted URL, otherwise search the prompt on Google in the live Chrome. */
-export function browserUrlFromPrompt(text: unknown): string {
+/**
+ * Only the explicit reader → browser command converts its query to a search.
+ * An automatic panel may show a public destination, never search the task.
+ */
+export function browserUrlFromPrompt(text: unknown, options: { automatic?: boolean } = {}): string {
   const direct = extractHttpUrlFromText(text)
-  if (direct) return direct
-  const q = String(text || "").replace(/\s+/g, " ").trim()
+  if (direct) return publicLink(direct) || ""
+  if (options.automatic) return ""
+  const q = String(text || "").trim()
   if (!q) return DEFAULT_BROWSER_HOME
+  if (!canSearch(q) || /[\ud800-\udfff]/u.test(q)) return ""
   return searchUrlFor(q)
 }
 
@@ -94,6 +101,7 @@ function hasScheme(value: string): boolean {
  */
 export function looksLikeSearchQuery(raw: unknown): boolean {
   const text = String(raw || "").trim()
+  if (/^(?:site|filetype|intitle|inurl):\S+/i.test(text)) return true
   if (!text || hasScheme(text)) return false
   const authority = text.split(/[/?#]/)[0]
   if (!authority) return false
@@ -106,16 +114,19 @@ export function looksLikeSearchQuery(raw: unknown): boolean {
 
 export function sanitizeNavigateUrl(raw: unknown): NavigateUrlResult {
   let value = String(raw || "").trim()
-  if (!value) return { ok: false, error: "La URL debe ser http(s)." }
+  if (!value || /[\u0000-\u001f\ud800-\udfff]/u.test(value)) return { ok: false, error: "La URL debe ser http(s)." }
   if (BLOCKED_SCHEME.test(value)) return { ok: false, error: "La URL debe ser http(s)." }
-  if (looksLikeSearchQuery(value)) return { ok: true, url: searchUrlFor(value) }
+  if (looksLikeSearchQuery(value)) {
+    if (!canSearch(value)) return { ok: false, error: "Escribe una búsqueda pública sin datos privados ni enlaces internos." }
+    return { ok: true, url: searchUrlFor(value) }
+  }
   if (!hasScheme(value)) value = `https://${value}`
   try {
     const parsed = new URL(value)
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return { ok: false, error: "La URL debe ser http(s)." }
     }
-    if (!parsed.hostname) return { ok: false, error: "La URL debe ser http(s)." }
+    if (!parsed.hostname || parsed.username || parsed.password) return { ok: false, error: "La URL debe ser http(s)." }
     return { ok: true, url: parsed.toString() }
   } catch {
     return { ok: false, error: "La URL debe ser http(s)." }

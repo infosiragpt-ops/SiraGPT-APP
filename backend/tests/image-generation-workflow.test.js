@@ -18,6 +18,7 @@ const { resolveImageSource } = require('../src/services/media/image-source');
 const { prepareEditCanvas, finishEditCanvas } = require('../src/services/media/image-edit-canvas');
 const { classifyImageGenError } = require('../src/services/image-error-classifier');
 const { checkPaidTokenCap } = require('../src/services/plan-quota');
+const { streamControlKey } = require('../src/services/ai/stream-control');
 const routeFile = path.resolve(__dirname, '../src/routes/ai.js');
 const routeSource = fsSync.readFileSync(routeFile, 'utf8');
 const routeStart = routeSource.indexOf("router.post(\n  '/generate-image',");
@@ -26,52 +27,94 @@ const fixtureDir = fs.mkdtemp(path.join(os.tmpdir(), 'image-handler-'));
 after(async () => fs.rm(await fixtureDir, { recursive: true, force: true }));
 const image = (color, width = 8, height = 4) => sharp({ create: { width, height, channels: 4, background: color } }).png().toBuffer();
 
-async function harness({ source = true, chatOwned = true, editable = true, user = {}, references = [], sourceAspect = '16:9', history = null } = {}) {
+async function harness({ source = true, catalog = [], chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null, refuse = {} } = {}) {
   const sourceBytes = await image('#de2070'); const outputBytes = await image('#1040fa');
-  const sourcePath = path.join(await fixtureDir, 'source.png'); await fs.writeFile(sourcePath, sourceBytes);
+  const dir = await fixtureDir;
+  const sourcePath = path.join(dir, 'source.png'); await fs.writeFile(sourcePath, sourceBytes);
   const calls = { generate: [], edit: [], saves: [], messages: [], reads: 0 };
+  const liveHistory = Array.isArray(history) ? [...history] : [];
   const records = source ? { beach: { id: 'beach', filename: 'generated-beach.png', mimeType: 'image/png', path: sourcePath } } : {};
   for (const id of references) records[id] = { id, filename: `${id}.png`, mimeType: 'image/png', path: sourcePath };
+  for (const [id, doc] of Object.entries(documents)) {
+    records[id] = {
+      id,
+      originalName: doc.originalName || `${id}.pdf`,
+      filename: doc.filename || `${id}.pdf`,
+      mimeType: doc.mimeType || 'application/pdf',
+      extractedText: doc.extractedText || '',
+    };
+  }
+  const sizedBytesFor = async (aspectRatio, color = '#1040fa') => {
+    if (!stateful) return outputBytes;
+    if (aspectRatio === '16:9') return image(color, 32, 18);
+    if (aspectRatio === '9:16') return image(color, 18, 32);
+    if (aspectRatio === '3:4') return image(color, 18, 24);
+    return image(color, 16, 16);
+  };
   const prisma = {
     chat: { findFirst: async () => chatOwned ? { id: 'chat', title: 'Image' } : null, update: async () => ({}) },
     file: { findFirst: async ({ where }) => records[where.id] || null },
     message: {
-      findMany: async () => { calls.reads++; if (history) return history; return source ? [
+      findMany: async () => { calls.reads++; if (stateful) return liveHistory; if (history) return history; return source ? [
         { files: [{ type: 'application/pdf', id: 'document' }] },
         { files: [{ type: 'image/png', fileId: 'beach', version: 2, ...(sourceAspect ? { aspectRatio: sourceAspect } : {}), rootFileId: 'original' }] },
       ] : []; },
-      create: async ({ data }) => { calls.messages.push(data); return { id: `message-${calls.messages.length}` }; },
+      create: async ({ data }) => {
+        calls.messages.push(data);
+        if (stateful && data.files) liveHistory.unshift({ role: data.role, content: data.content, files: data.files });
+        return { id: `message-${calls.messages.length}` };
+      },
     },
-    aiModel: { findUnique: async () => ({ name: 'gpt-image-2', provider: 'OpenAI', isActive: true, type: 'IMAGE' }) },
+    aiModel: { findMany: async () => catalog, findUnique: async ({ where } = {}) => ({ name: where?.name || 'gpt-image-2', provider: editable ? 'OpenAI' : 'Fal', isActive: true, type: 'IMAGE' }) },
   };
   let handler;
+  const streamControllers = new Map();
   const chain = new Proxy(() => {}, { get: () => () => chain });
   const context = {
     router: { post: (_path, ...args) => { handler = args.at(-1); } },
     body: () => chain, authenticateToken: () => {}, requirePaidPlan: () => () => {},
     validationResult: () => ({ isEmpty: () => true }),
+    streamControllers, streamControlKey,
     require: createRequire(routeFile), Buffer, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     console: { log() {}, warn() {}, error() {} },
     honorPickerModel: (model, { provider }) => ({ model, provider }), isGrokImageModelName: () => false,
     normalizeImageAspectRatio: (ratio) => ratio || '1:1', normalizeImageQuality: (quality) => quality || '2K', normalizeImageCount: (count) => Number(count) || 1,
     promptWithImageAspectRatio: (prompt) => prompt, imageGenerationSizeFor: () => '1024x1024',
+    modelSyncService: { ensureStaticCatalogModels: async () => [], STATIC_CATALOG_MEMO_MS: 0 },
     checkPaidTokenCap, prisma, resolveImageOperation, resolveImageSource, prepareEditCanvas, finishEditCanvas,
     ADMIN_MANAGED_IMAGE_MODEL_NAMES: new Set(), isActiveGrokImageModel: () => false,
     isVerifiedChatImageModelName: () => true, normalizeCatalogModelType: () => ({ type: 'IMAGE' }),
-    VERIFIED_CHAT_IMAGE_MODEL_NAMES: new Set(['gpt-image-2']), publicUploadUrl: (url) => url,
+    VERIFIED_CHAT_IMAGE_MODEL_NAMES: new Set(['gpt-image-2', 'fal-ai/flux-pro/v1.1']), publicUploadUrl: (url) => url,
     toImageEngineProvider: (provider) => provider.toLowerCase(), fromImageEngineProvider: (_actual, requested) => requested,
     imageProviderAttemptTimeoutMs: () => 1000,
     imageEngine: {
       canEditImage: (spec) => editable && (!spec.background || spec.provider === 'openai'),
-      generateImage: async (spec) => { calls.generate.push(spec); return { ok: true, images: [{ b64: outputBytes.toString('base64') }], model: spec.model, provider: 'openai' }; },
-      editImage: async (spec) => { calls.edit.push(spec); return { ok: true, images: Array.from({ length: spec.n }, () => ({ b64: outputBytes.toString('base64') })), model: spec.model, provider: 'openai' }; },
+      generateImage: async (spec) => {
+        calls.generate.push(spec);
+        if (refuse[spec.model]) return { ok: false, error: refuse[spec.model], code: 'PROVIDER_ERROR', attempts: [{ provider: spec.provider, model: spec.model, error: refuse[spec.model] }] };
+        const bytes = await sizedBytesFor(spec.aspectRatio, '#92400e');
+        return { ok: true, images: [{ b64: bytes.toString('base64') }], model: spec.model, provider: spec.provider || 'openai' };
+      },
+      editImage: async (spec) => {
+        calls.edit.push(spec);
+        if (refuse[spec.model]) return { ok: false, error: refuse[spec.model], code: 'PROVIDER_ERROR', attempts: [{ provider: spec.provider, model: spec.model, error: refuse[spec.model] }] };
+        const bytes = await sizedBytesFor(spec.aspectRatio, '#38bdf8');
+        return { ok: true, images: Array.from({ length: spec.n }, () => ({ b64: bytes.toString('base64') })), model: spec.model, provider: spec.provider || 'openai' };
+      },
     },
     saveBase64Image: async (b64, userId, prompt, aspectRatio, options) => {
       const buffer = Buffer.from(b64, 'base64'); const { width, height } = await sharp(buffer).metadata();
       calls.saves.push({ buffer, userId, prompt, aspectRatio, options });
-      return { imageUrl: `/uploads/images/result-${calls.saves.length}.png`, fileId: `result-${calls.saves.length}`, width, height };
+      const fileId = `result-${calls.saves.length}`;
+      if (stateful) {
+        const savedPath = path.join(dir, `${fileId}.png`);
+        await fs.writeFile(savedPath, buffer);
+        records[fileId] = { id: fileId, filename: `generated-${fileId}.png`, mimeType: 'image/png', path: savedPath };
+      }
+      return { imageUrl: `/uploads/images/${fileId}.png`, fileId, width, height };
     },
     recordApiUsage: async () => ({}), usagePayloadFor: () => ({}), classifyImageGenError,
+    isImageAuthFailure: () => false, imageAuthFallbackEnabled: () => false,
     // «Fallos de respuesta» hooks (turn-failures) — advisory, stubbed here.
     turnFailures: { recordGenerationFailure: async () => ({}), recordBlankImagesIfAny: async () => false },
     IMAGE_ASPECT_RATIOS: { '1:1': {}, '3:4': {}, '16:9': {}, '9:16': {} },
@@ -87,7 +130,7 @@ async function harness({ source = true, chatOwned = true, editable = true, user 
     await handler({ body: { prompt: 'edit', chatId: 'chat', provider: 'OpenAI', model: 'gpt-image-2', ...body }, user: { id: 'owner', ...user } }, res);
     return res;
   }
-  return { request, calls, sourceBytes };
+  return { request, calls, sourceBytes, streamControllers };
 }
 
 test('canonical route uses the same beach for vertical follow-up and stores linked versions', async () => {
@@ -102,6 +145,110 @@ test('canonical route uses the same beach for vertical follow-up and stores link
   const kept = await sharp(calls.saves[0].buffer).extract({ left: Math.floor((file.width - 8) / 2), top: Math.floor((file.height - 4) / 2), width: 8, height: 4 }).raw().toBuffer();
   assert.deepEqual(kept, await sharp(sourceBytes).raw().toBuffer());
   assert.equal(JSON.parse(calls.messages[1].files)[0].parentFileId, 'beach');
+});
+
+// Nobody picks an image model on screen: the browser sends the words alone.
+test('a request without a model is drawn by the active one, and an edit by one that edits', async () => {
+  const catalog = [
+    { id: 'a', name: 'fal-ai/flux-pro/v1.1', provider: 'Fal', type: 'IMAGE', isActive: true },
+    { id: 'b', name: 'gpt-image-2', provider: 'OpenAI', type: 'IMAGE', isActive: true },
+  ];
+  const saved = { FAL_KEY: process.env.FAL_KEY, OPENAI_API_KEY: process.env.OPENAI_API_KEY };
+  Object.assign(process.env, { FAL_KEY: 'test-fal-key', OPENAI_API_KEY: 'sk-test' });
+  try {
+    const { request, calls } = await harness({ catalog });
+    const words = { provider: undefined, model: undefined };
+    const drawn = await request({ ...words, prompt: 'crea una imagen de un dragón' });
+    assert.ok(!drawn.body.error, drawn.body.error);
+    assert.equal(calls.generate.at(-1).model, 'fal-ai/flux-pro/v1.1');
+    assert.equal(JSON.parse(calls.messages.at(-1).files)[0].model, 'fal-ai/flux-pro/v1.1');
+    const edited = await request({ ...words, prompt: 'ponle un sombrero' });
+    assert.ok(!edited.body.error, edited.body.error);
+    assert.equal(calls.edit.at(-1).model, 'gpt-image-2');
+  } finally {
+    for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+});
+
+// Luis, 2026-12-23: without a selector on screen, a provider out of credit
+// must not leave the person without the picture.
+test('the next active model draws when the first one has no credit; a named model never changes', async (t) => {
+  const billing = require('../src/services/ai/billing-failover');
+  const { _resting } = require('../src/services/media/active-image-model');
+  const saved = { FAL_KEY: process.env.FAL_KEY, OPENAI_API_KEY: process.env.OPENAI_API_KEY };
+  const forget = () => { billing.__resetForTests(); _resting.clear(); };
+  Object.assign(process.env, { FAL_KEY: 'test-fal-key', OPENAI_API_KEY: 'sk-test' });
+  t.after(() => {
+    forget();
+    for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  });
+  const catalog = [
+    { id: 'a', name: 'fal-ai/flux-pro/v1.1', provider: 'Fal', type: 'IMAGE', isActive: true },
+    { id: 'b', name: 'gpt-image-2', provider: 'OpenAI', type: 'IMAGE', isActive: true },
+  ];
+  const refuse = { 'fal-ai/flux-pro/v1.1': '403 User is locked. Reason: Exhausted balance.' };
+  const draw = { provider: undefined, model: undefined, prompt: 'crea una imagen de un dragón' };
+
+  const { request, calls } = await harness({ catalog, refuse });
+  const drawn = await request(draw);
+  assert.ok(!drawn.body.error, drawn.body.error);
+  assert.deepEqual(calls.generate.map(({ model }) => model), ['fal-ai/flux-pro/v1.1', 'gpt-image-2']);
+  assert.equal(drawn.body.files[0].model, 'gpt-image-2', 'the picture names the model that drew it');
+  assert.equal(JSON.parse(calls.messages.at(-1).files)[0].model, 'gpt-image-2');
+  assert.equal(calls.saves.length, 1);
+
+  forget();
+  const named = await harness({ catalog, refuse });
+  const failed = await named.request({ provider: 'Fal', model: 'fal-ai/flux-pro/v1.1', prompt: draw.prompt });
+  assert.ok(failed.body.error);
+  assert.deepEqual(named.calls.generate.map(({ model }) => model), ['fal-ai/flux-pro/v1.1']);
+
+  // The words of the person were refused: another provider is not asked to draw them.
+  forget();
+  const unsafe = await harness({ catalog, refuse: { 'fal-ai/flux-pro/v1.1': '400 Your request was rejected by the safety system' } });
+  assert.ok((await unsafe.request(draw)).body.error);
+  assert.equal(unsafe.calls.generate.length, 1);
+
+  // Nobody left: the message explains it without asking to pick another model.
+  forget();
+  const nobody = await harness({ catalog, refuse: { ...refuse, 'gpt-image-2': '429 insufficient_quota: You exceeded your current quota' } });
+  const { body } = await nobody.request(draw);
+  assert.ok(body.error);
+  assert.doesNotMatch(body.error, /elige otro|selector/i);
+  assert.equal(nobody.calls.generate.length, 2);
+});
+
+test('without an active image model the request says so and charges nothing', async () => {
+  const { request, calls } = await harness();
+  const res = await request({ provider: undefined, model: undefined, prompt: 'crea una imagen de un dragón' });
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, 'image_model_unavailable');
+  assert.equal(calls.generate.length + calls.edit.length + calls.messages.length, 0);
+});
+
+test('a picture the chat drew inside an answer is changed by its artifact id, only by its owner', async (t) => {
+  const id = 'abcdef123456'; const drawn = await image('#22aa44', 12, 12);
+  const previous = process.env.AGENT_ARTIFACT_DIR;
+  const dir = process.env.AGENT_ARTIFACT_DIR = path.join(await fixtureDir, 'drawn');
+  t.after(() => { if (previous === undefined) delete process.env.AGENT_ARTIFACT_DIR; else process.env.AGENT_ARTIFACT_DIR = previous; });
+  const ownedBy = async (ownerUserId) => {
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, `${id}-image_abcdef12.png`), drawn);
+    await fs.writeFile(path.join(dir, `${id}.json`), JSON.stringify({ id, ownerUserId, filename: 'image_abcdef12.png', mime: 'image/png', storedRelPath: `${id}-image_abcdef12.png` }));
+  };
+  const change = { operation: 'edit', fileId: `artifact:${id}`, prompt: 'ahora en azul' };
+  await ownedBy('owner');
+  const mine = await harness({ history: [{ role: 'ASSISTANT', content: `![Un sol](/api/agent/artifact/${id}?name=image_abcdef12.png)`, files: null }] });
+  const res = await mine.request(change);
+  assert.equal(res.statusCode, 200); assert.ok(!res.body.error, res.body.error);
+  assert.equal(mine.calls.generate.length, 0); assert.equal(mine.calls.edit.length, 1);
+  assert.deepEqual(mine.calls.edit[0].imageBuffer, drawn);
+  assert.equal(res.body.files[0].parentFileId, `artifact:${id}`);
+  await ownedBy('somebody');
+  const theirs = await harness({ history: [] });
+  const refused = await theirs.request(change);
+  assert.equal(refused.body.code, 'image_source_required');
+  assert.equal(theirs.calls.edit.length + theirs.calls.generate.length, 0, 'nor is another picture changed in its place');
 });
 
 test('canonical new generation does not inherit an image from history', async () => {
@@ -220,6 +367,60 @@ test('a previous-image cue makes the chat image the canvas and the attachment a 
   assert.equal(res.body.files[0].parentFileId, 'beach');
 });
 
+// What the composer sends once the model has read «edit»: the upload, by its
+// order, with the operation. The words still say which picture is edited.
+test('composer: an edit of the previous picture with a logo attached works on that picture, and one of the photo on the photo', async () => {
+  for (const [prompt, canvas, references] of [
+    ['integra este logo en la imagen anterior', 'beach', 1], ['coloca este logo en la imagen que generaste', 'beach', 1],
+    ['la imagen anterior pero con este logo', 'beach', 1], ['cambia el logo de la imagen anterior por este', 'beach', 1],
+    ['ponle a esta foto un sombrero al gato', 'logo', 0], ['ponle este logo a la camiseta', 'logo', 0],
+    ['ponle a esta foto el fondo de la imagen anterior', 'logo', 0], ['hazla en blanco y negro', 'logo', 0],
+  ]) {
+    const { request, calls } = await harness({ references: ['logo'] });
+    const res = await request({ prompt, operation: 'edit', fileId: 'logo', referenceFileIds: ['logo'] });
+    assert.ok(!res.body.error, `${prompt}: ${res.body.error}`);
+    assert.equal(res.body.files[0].parentFileId, canvas, prompt);
+    assert.equal(calls.edit[0].referenceImages.length, references, prompt);
+  }
+  // A reply names its picture: nothing in the words moves it.
+  const { request } = await harness({ references: ['logo'] });
+  const res = await request({ prompt: 'integra el logo de la imagen anterior', operation: 'edit', fileId: 'logo', referenceFileIds: ['logo'], replyToImage: true });
+  assert.equal(res.body.files[0].parentFileId, 'logo');
+});
+
+test('composer: two pictures attached with «edit» are still arranged by the words', async () => {
+  const { request } = await harness({ source: false, references: ['logo', 'foto'] });
+  const res = await request({ prompt: 'ponle este logo a la foto', operation: 'edit', fileId: 'logo', referenceFileIds: ['logo', 'foto'] });
+  assert.equal(res.body.files[0].parentFileId, 'foto');
+});
+
+test('without an editing model the person\'s own photo is never replaced by an invented one', async () => {
+  const own = await harness({ source: false, references: ['yo'], editable: false });
+  const res = await own.request({ prompt: 'ponle un sombrero', operation: 'edit', fileId: 'yo', replyToImage: true });
+  assert.equal(res.body.code, 'image_edit_unsupported');
+  assert.equal(own.calls.generate.length + own.calls.edit.length, 0); assert.equal(own.calls.messages.filter(({ role }) => role === 'ASSISTANT').length, own.calls.saves.length);
+  // What was drawn here can be drawn again from its description.
+  const drawn = await harness({ editable: false });
+  const again = await drawn.request({ prompt: 'ponle un sombrero', operation: 'edit', fileId: 'beach', replyToImage: true });
+  assert.ok(!again.body.error, again.body.error); assert.equal(drawn.calls.generate.length, 1);
+});
+
+test('Stop ends the drawing on the server: nothing is saved, and a later Stop finds nothing to end', async () => {
+  const { request, calls, streamControllers } = await harness({ catalog: [] });
+  const key = streamControlKey('owner', 'drawing-1', 'chat', 'image');
+  const original = Map.prototype.set;
+  streamControllers.set = function set(name, controller) {
+    original.call(this, name, controller);
+    controller.__siraStopReason = 'user_stop';
+    controller.abort();
+    return this;
+  };
+  const res = await request({ prompt: 'dibuja un gato', operation: 'generate', streamId: 'drawing-1' });
+  assert.equal(res.writableEnded, true);
+  assert.equal(calls.generate.length, 0); assert.equal(calls.saves.length, 0); assert.equal(calls.messages.length, 0);
+  assert.equal(streamControllers.has(key), false);
+});
+
 test('an upload without a stored aspect ratio keeps its own frame instead of the picker default', async () => {
   const { request, calls } = await harness({ sourceAspect: null });
   const res = await request({ operation: 'edit', fileId: 'beach', prompt: 'cambia el fondo a azul' });
@@ -302,4 +503,336 @@ test('composer: a catalog slug edits and generates through OpenRouter whatever f
   // A bare id keeps its provider.
   await request({ prompt: 'un gato', provider: 'Gemini', model: 'gemini-2.5-flash-image' });
   assert.equal(calls.generate[1].provider, 'gemini');
+});
+
+test('composer Image RAG: PDF attached with Imágenes chip grounds generation instead of failing source validation', async () => {
+  const { request, calls } = await harness({
+    source: false,
+    documents: {
+      'brand-pdf': {
+        originalName: 'manual-marca.pdf',
+        mimeType: 'application/pdf',
+        extractedText: 'Perfume Solaris: frasco octogonal en vidrio esmerilado con tapa de latón cepillado y paleta corporativa #0F172A y #38BDF8.',
+      },
+    },
+  });
+  const res = await request({
+    prompt: 'genera una foto de estudio del perfume descrito en el documento',
+    fileId: 'brand-pdf',
+    referenceFileIds: ['brand-pdf'],
+  });
+  assert.equal(res.statusCode, 200);
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(calls.generate.length, 1);
+  assert.equal(calls.edit.length, 0);
+  assert.match(calls.generate[0].prompt, /#0F172A, #38BDF8/);
+  assert.match(calls.generate[0].prompt, /vidrio esmerilado/i);
+  assert.equal(res.body.files[0].ragGrounded, true);
+  assert.equal(res.body.files[0].ragArchetype, 'commercial_product_studio');
+  assert.deepEqual(JSON.parse(calls.messages[0].files).map((f) => f.id), ['brand-pdf']);
+});
+
+test('a new picture about a document is drawn from it, also when the model of the turn already said «draw»', async () => {
+  const documents = { 'brand-pdf': { originalName: 'manual-marca.pdf', extractedText: 'Perfume Solaris: frasco octogonal en vidrio esmerilado, paleta corporativa #0F172A y #38BDF8.' } };
+  for (const operation of ['generate', undefined]) {
+    // The chat has an earlier picture: with a document sent, it is not the one to change.
+    const { request, calls } = await harness({ documents });
+    const res = await request({ operation, prompt: 'haz una imagen de portada con los colores del documento', fileId: 'brand-pdf', referenceFileIds: ['brand-pdf'] });
+    assert.ok(!res.body.error, res.body.error);
+    assert.deepEqual([calls.generate.length, calls.edit.length], [1, 0], String(operation));
+    assert.match(calls.generate[0].prompt, /#0F172A, #38BDF8/);
+  }
+  // Unless the words name the earlier picture.
+  const { request, calls } = await harness({ documents });
+  const res = await request({ prompt: 'ponle a la imagen anterior los colores del documento', fileId: 'brand-pdf', referenceFileIds: ['brand-pdf'] });
+  assert.ok(!res.body.error, res.body.error);
+  assert.deepEqual([calls.generate.length, calls.edit.length], [0, 1]);
+  assert.equal(res.body.files[0].parentFileId, 'beach');
+});
+
+test('composer Image RAG: PDF + photo attached together edits the photo grounded with the PDF brand palette', async () => {
+  const { request, calls } = await harness({
+    source: false,
+    references: ['foto'],
+    documents: {
+      'brand-pdf': {
+        originalName: 'brand-book.pdf',
+        mimeType: 'application/pdf',
+        extractedText: 'Guía de marca: fondos limpios con colores corporativos #1E293B y #F59E0B.',
+      },
+    },
+  });
+  const res = await request({
+    prompt: 'cambia el fondo aplicando los colores corporativos del manual de marca',
+    fileId: 'brand-pdf',
+    referenceFileIds: ['brand-pdf', 'foto'],
+  });
+  assert.equal(res.statusCode, 200);
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(calls.edit.length, 1);
+  assert.equal(calls.generate.length, 0);
+  assert.equal(res.body.files[0].parentFileId, 'foto');
+  assert.match(calls.edit[0].prompt, /#1E293B, #F59E0B/);
+  assert.deepEqual(JSON.parse(calls.messages[0].files).map((f) => f.id), ['brand-pdf', 'foto']);
+});
+
+test('composer Image RAG: cross-turn strict continuity carries prior character visual bible', async () => {
+  const { request, calls } = await harness({
+    history: [
+      {
+        files: JSON.stringify([
+          {
+            type: 'image',
+            prompt: 'Capitán espacial con traje blanco mate, casco dorado y parche azul cobalto',
+            aspectRatio: '16:9',
+          },
+        ]),
+      },
+    ],
+  });
+  const res = await request({
+    prompt: 'crea una escena nueva con el mismo personaje explorando un cañón marciano al atardecer',
+  });
+  assert.equal(res.statusCode, 200);
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(calls.generate.length, 1);
+  assert.ok(calls.reads >= 1);
+  assert.match(calls.generate[0].prompt, /Series visual continuity:[\s\S]*Capitán espacial con traje blanco mate/);
+  assert.equal(res.body.files[0].continuityMode, 'strict');
+  assert.match(res.body.files[0].visualAnchor, /Capitán espacial con traje blanco mate/);
+});
+
+test('composer Image RAG: 3-turn storyboard preserves Turn 1 visualAnchor in Turn 3 without anchor decay', async () => {
+  // Simulate Turn 1 having established protagonist, Turn 2 having stored visualAnchor, and now Turn 3 continuing.
+  const { request, calls } = await harness({
+    history: [
+      {
+        files: JSON.stringify([
+          {
+            type: 'image',
+            prompt: 'el mismo personaje reparando el motor de la nave',
+            visualAnchor: 'Elena, ingeniera orbital con chaqueta naranja reflectante y casco blanco',
+            aspectRatio: '16:9',
+          },
+        ]),
+      },
+    ],
+  });
+  const turn3 = await request({
+    prompt: 'el mismo personaje observando la Tierra desde la cúpula espacial',
+  });
+  assert.equal(turn3.statusCode, 200);
+  assert.ok(!turn3.body.error, turn3.body.error);
+  assert.equal(turn3.body.files[0].continuityMode, 'strict');
+  assert.equal(
+    turn3.body.files[0].visualAnchor,
+    'Elena, ingeniera orbital con chaqueta naranja reflectante y casco blanco'
+  );
+  assert.match(
+    calls.generate[0].prompt,
+    /Elena, ingeniera orbital con chaqueta naranja reflectante y casco blanco/
+  );
+  assert.match(
+    calls.generate[0].prompt,
+    /reparando el motor de la nave/
+  );
+});
+
+test('composer Image RAG: Spanish prompt grounds against an English brand guidelines PDF via cross-lingual expansion', async () => {
+  const { request, calls } = await harness({
+    source: false,
+    documents: {
+      'en-brand-pdf': {
+        originalName: 'brand-guidelines-en.pdf',
+        mimeType: 'application/pdf',
+        extractedText: 'Vesper Watch Co. Brand Guidelines: Octagonal bottle and brushed titanium watch case with primary palette #0F172A and Pantone 429 C.',
+      },
+    },
+  });
+  const res = await request({
+    prompt: 'genera una fotografía comercial del reloj siguiendo los colores del manual de marca',
+    fileId: 'en-brand-pdf',
+    referenceFileIds: ['en-brand-pdf'],
+  });
+  assert.equal(res.statusCode, 200);
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(res.body.files[0].ragGrounded, true);
+  assert.match(calls.generate[0].prompt, /#0F172A, Pantone 429 C/);
+  assert.match(calls.generate[0].prompt, /brushed titanium/i);
+});
+
+test('universal context continuity (FLUX 1.1 Pro / generation-only): 3-turn cat flow locks identity + sky-blue (#7DD3FC) + 16:9 Facebook cover on the exact selected model', async () => {
+  const { request, calls } = await harness({ source: false, editable: false, stateful: true });
+
+  // Turn 1: "crea una imagen de un gato" -> standalone creation, zero history DB reads.
+  const turn1 = await request({
+    prompt: 'crea una imagen de un gato',
+    provider: 'Fal',
+    model: 'fal-ai/flux-pro/v1.1',
+    aspectRatio: '1:1',
+  });
+  assert.equal(turn1.statusCode, 200);
+  assert.ok(!turn1.body.error, turn1.body.error);
+  assert.equal(calls.reads, 0, 'standalone creation never scans chat history');
+  assert.equal(calls.generate.length, 1);
+  assert.equal(calls.edit.length, 0);
+  assert.equal(calls.generate[0].model, 'fal-ai/flux-pro/v1.1');
+  assert.equal(turn1.body.files[0].fileId, 'result-1');
+  assert.equal(turn1.body.files[0].version, 1);
+
+  // Turn 2: "el gato de color celeste" -> pivots cleanly from implicit edit to Visual-DNA locked generation on FLUX 1.1 Pro!
+  const turn2 = await request({
+    prompt: 'el gato de color celeste',
+    provider: 'Fal',
+    model: 'fal-ai/flux-pro/v1.1',
+    aspectRatio: '1:1',
+  });
+  assert.equal(turn2.statusCode, 200, 'must NOT fail with 400 image_edit_unsupported');
+  assert.ok(!turn2.body.error, turn2.body.error);
+  assert.equal(calls.edit.length, 0);
+  assert.equal(calls.generate.length, 2);
+  assert.equal(calls.generate[1].model, 'fal-ai/flux-pro/v1.1', 'never switches user selected model');
+  assert.match(calls.generate[1].prompt, /^Reference continuity lock:/);
+  assert.match(calls.generate[1].prompt, /#7DD3FC/, 'locks vivid sky-blue hex');
+  assert.match(calls.generate[1].prompt, /vivid sky-blue \/ light cerulean/);
+  assert.match(calls.generate[1].prompt, /Subject visual DNA/);
+  assert.doesNotMatch(calls.generate[1].prompt, /honest uncontrived color/i, 'neutralizes conflicting natural-color realism');
+  assert.equal(turn2.body.files[0].parentFileId, 'result-1');
+  assert.equal(turn2.body.files[0].rootFileId, 'result-1');
+  assert.equal(turn2.body.files[0].version, 2);
+  assert.ok(Array.isArray(turn2.body.files[0].activeOverrides) && turn2.body.files[0].activeOverrides.some((o) => o.id === 'sky_blue'));
+
+  // Turn 3: "quiero el gato como portada de Facebook" -> resolves 16:9 AND retains BOTH Turn 1 cat identity AND Turn 2 sky-blue (#7DD3FC)!
+  const turn3 = await request({
+    prompt: 'quiero el gato como portada de Facebook',
+    provider: 'Fal',
+    model: 'fal-ai/flux-pro/v1.1',
+    aspectRatio: '1:1',
+  });
+  assert.equal(turn3.statusCode, 200);
+  assert.ok(!turn3.body.error, turn3.body.error);
+  assert.equal(calls.edit.length, 0);
+  assert.equal(calls.generate.length, 3);
+  assert.equal(calls.generate[2].model, 'fal-ai/flux-pro/v1.1');
+  assert.equal(calls.generate[2].aspectRatio, '16:9');
+  assert.equal(turn3.body.aspectRatio, '16:9');
+  assert.match(calls.generate[2].prompt, /#7DD3FC/, 'Turn 3 retains Turn 2 sky-blue cumulative state');
+  assert.match(calls.generate[2].prompt, /gato/i, 'Turn 3 retains Turn 1 cat subject');
+  assert.match(calls.generate[2].prompt, /16:9 \(portada de facebook\)/i);
+  assert.equal(turn3.body.files[0].parentFileId, 'result-2');
+  assert.equal(turn3.body.files[0].rootFileId, 'result-1');
+  assert.equal(turn3.body.files[0].version, 3);
+
+  // Explicit viewer/fileId edit on FLUX 1.1 Pro STILL rejects cleanly with 400 image_edit_unsupported!
+  const explicitEdit = await request({
+    operation: 'edit',
+    fileId: 'result-1',
+    prompt: 'cambia el fondo',
+    provider: 'Fal',
+    model: 'fal-ai/flux-pro/v1.1',
+  });
+  assert.equal(explicitEdit.statusCode, 400);
+  assert.equal(explicitEdit.body.code, 'image_edit_unsupported');
+});
+
+test('universal context continuity (GPT Image / edit-capable): 3-turn cat flow edits prior pixels, locks #7DD3FC, and preserves 16:9 Facebook cover without squashing to 1:1', async () => {
+  const { request, calls } = await harness({ source: false, editable: true, stateful: true });
+
+  const turn1 = await request({
+    prompt: 'crea una imagen de un gato',
+    provider: 'OpenAI',
+    model: 'gpt-image-2',
+    aspectRatio: '1:1',
+  });
+  assert.equal(turn1.statusCode, 200);
+  assert.equal(calls.generate.length, 1);
+
+  const turn2 = await request({
+    prompt: 'el gato de color celeste',
+    provider: 'OpenAI',
+    model: 'gpt-image-2',
+    aspectRatio: '1:1',
+  });
+  assert.equal(turn2.statusCode, 200);
+  assert.equal(calls.edit.length, 1);
+  assert.match(calls.edit[0].prompt, /#7DD3FC/);
+  assert.equal(turn2.body.files[0].parentFileId, 'result-1');
+  assert.equal(turn2.body.files[0].version, 2);
+
+  const turn3 = await request({
+    prompt: 'quiero el gato como portada de Facebook',
+    provider: 'OpenAI',
+    model: 'gpt-image-2',
+    aspectRatio: '1:1',
+  });
+  assert.equal(turn3.statusCode, 200);
+  assert.equal(calls.edit.length, 2);
+  assert.equal(calls.edit[1].aspectRatio, '16:9');
+  assert.match(calls.edit[1].prompt, /#7DD3FC/, 'Turn 3 edit prompt keeps cumulative sky-blue state');
+  assert.equal(turn3.body.aspectRatio, '16:9');
+  assert.equal(
+    turn3.body.files[0].width / turn3.body.files[0].height,
+    16 / 9,
+    'finishEditCanvas skipped on deliverable frame change so 16:9 is not squashed back to 1:1'
+  );
+  assert.equal(turn3.body.files[0].parentFileId, 'result-2');
+  assert.equal(turn3.body.files[0].rootFileId, 'result-1');
+  assert.equal(turn3.body.files[0].version, 3);
+});
+
+test('composer prompt obedience (FLUX 1.1 Pro): "crea una imagen de un perro celeste" compiles positive English sky-blue fur coat lock (#7DD3FC) before framing with zero brown/gray/merle poisoning', async () => {
+  const { request, calls } = await harness({ source: false, editable: false });
+
+  const res = await request({
+    prompt: 'crea una imagen de un perro celeste',
+    provider: 'Fal',
+    model: 'fal-ai/flux-pro/v1.1',
+    aspectRatio: '1:1',
+    quality: '2K',
+  });
+  assert.equal(res.statusCode, 200);
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(calls.reads, 0, 'standalone prompt performs zero history DB reads');
+  assert.equal(calls.generate.length, 1);
+  assert.equal(calls.generate[0].model, 'fal-ai/flux-pro/v1.1');
+
+  const sentPrompt = calls.generate[0].prompt;
+  assert.match(sentPrompt, /^un perro celeste Exact scene specification: A vivid sky-blue dog \(#7DD3FC\) with a bright light-cerulean sky-blue fur coat covering its entire head, ears, body, legs, and tail/);
+  assert.ok(
+    sentPrompt.indexOf('Exact scene specification:') < sentPrompt.indexOf('Visual direction:'),
+    'sky-blue dog coat lock sits inside prime CLIP tokens ahead of visual direction'
+  );
+  assert.doesNotMatch(sentPrompt, /\bbrown\b|\borange\b|\btan\b|\bgray\b|\bgrey\b|\bmerle\b|chiaroscuro|warm tungsten/i);
+  assert.equal(res.body.files[0].ragArchetype, 'faithful_subject_focus');
+});
+
+// «quiero que sea rectángulo par aportada de Facebook» came back as an
+// unrelated car advert, then twice as the same square.
+const REPORTED_COVER = 'quiero que sea rectángulo par aportada de Facebook';
+for (const [via, body] of [
+  ['the composer', { aspectRatio: '1:1' }],
+  ['a reply to the image', { aspectRatio: '1:1', operation: 'edit', fileId: 'beach', replyToImage: true }],
+  ['the viewer', { aspectRatio: '1:1', operation: 'edit', fileId: 'beach' }],
+]) {
+  test(`the reported Facebook cover request from ${via} edits the same image into a wide canvas`, async () => {
+    const { request, calls } = await harness({ sourceAspect: '1:1' });
+    const res = await request({ prompt: REPORTED_COVER, ...body });
+    assert.ok(!res.body.error, res.body.error);
+    assert.equal(calls.generate.length, 0); assert.equal(calls.edit.length, 1);
+    const spec = calls.edit[0];
+    assert.equal(spec.aspectRatio, '16:9');
+    assert.equal(spec.canvas.width, 820); assert.equal(spec.canvas.height, 312);
+    assert.ok(!spec.maskBuffer);
+    assert.match(spec.prompt, /MISMO diseño/); assert.match(spec.prompt, /textos palabra por palabra/);
+    assert.equal(calls.saves[0].options.preservePixels, false); // not squeezed back into the source square
+    assert.equal(calls.saves[0].options.canvas.width, 820);
+    assert.equal(res.body.files[0].parentFileId, 'beach');
+  });
+}
+
+test('a wording-only change keeps the source frame whatever the format picker says', async () => {
+  const { request, calls } = await harness();
+  const res = await request({ prompt: 'cambia el texto a HOLA', aspectRatio: '1:1' });
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(calls.generate.length, 0); assert.equal(calls.edit[0].aspectRatio, '16:9');
 });

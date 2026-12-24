@@ -254,8 +254,50 @@ for (const options of [{ upFail: true }, { badCandidateHealth: true }, { liveTam
   } finally { c.cleanup() }
 })
 
-for (const options of [{ upFail: true, rollbackFail: true }, { upFail: true, badRollbackHealth: true }]) test(`rollback failure stays visible (${JSON.stringify(options)})`, () => {
+for (const options of [{ upFail: true, rollbackFail: true }, { upFail: true, badRollbackHealth: true }]) test(`rollback failure stays visible and retains degraded locks (${JSON.stringify(options)})`, () => {
   const c = runCase(options)
-  try { assert.equal(c.result.status, 2, c.output); assert.match(c.output, /CRITICAL/); assert.equal(fs.existsSync(c.lock), false) }
+  try {
+    assert.equal(c.result.status, 2, c.output)
+    assert.match(c.output, /CRITICAL/)
+    assert.equal(fs.existsSync(c.lock), true, "legacy lock must be retained on unverified rollback")
+    const sharedLock = path.join(c.deploy, ".siragpt-publish.lock")
+    assert.equal(fs.existsSync(sharedLock), true, "shared lock must be retained on unverified rollback")
+    assert.equal(fs.existsSync(path.join(sharedLock, "degraded")), true, "degraded receipt must be written on unverified rollback")
+  }
   finally { c.cleanup() }
+})
+
+
+test("orchestrator publisher honors delegated dual-lock ownership and rejects missing legacy_lock_held receipt", () => {
+  const c = runCase({ alreadyCurrent: true })
+  try {
+    const shared = path.join(c.deploy, ".siragpt-publish.lock")
+    fs.mkdirSync(shared, { mode: 0o700 })
+    fs.mkdirSync(c.lock, { mode: 0o700 })
+    const token = "1029384756abcdef1029384756abcdef"
+    const script = path.join(c.dir, "publish.sh")
+    const baseEnv = {
+      PATH: `${path.join(c.dir, "bin")}:${process.env.PATH}`,
+      FIXTURE_ROOT: c.dir,
+      SIRAGPT_LOCK_TOKEN: token,
+      SIRAGPT_LEGACY_LOCK_HELD: "1",
+    }
+
+    // Missing legacy_lock_held=1 -> rejected without deleting either lock
+    fs.writeFileSync(path.join(shared, "owner"), `token=${token}\nholder=test\n`, { mode: 0o600 })
+    const bad = spawnSync("bash", [script, c.target], { env: baseEnv, encoding: "utf8", timeout: 30_000 })
+    assert.equal(bad.status, 1)
+    assert.match(bad.stdout + bad.stderr, /Delegated legacy lock/)
+    assert.equal(fs.existsSync(shared), true)
+    assert.equal(fs.existsSync(c.lock), true)
+
+    // Valid legacy_lock_held=1 -> succeeds and preserves BOTH workflow-owned locks
+    fs.writeFileSync(path.join(shared, "owner"), `token=${token}\nholder=publish-production-workflow\nlegacy_lock_held=1\n`, { mode: 0o600 })
+    const ok = spawnSync("bash", [script, c.target], { env: baseEnv, encoding: "utf8", timeout: 30_000 })
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr)
+    assert.equal(fs.existsSync(shared), true, "workflow-owned shared lock must remain intact")
+    assert.equal(fs.existsSync(c.lock), true, "workflow-owned legacy lock must remain intact")
+  } finally {
+    c.cleanup()
+  }
 })

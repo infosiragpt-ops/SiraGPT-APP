@@ -18,6 +18,8 @@
  *   ```
  */
 
+const { readArguments } = require('./tool-contract');
+
 const KNOWN = new Set([
   'execute_python',
   'execute_bash',
@@ -34,9 +36,15 @@ const KNOWN = new Set([
   'str_replace',
 ]);
 
-function parseJsonish(raw) {
+function parseJsonish(raw, name) {
   const s = String(raw || '').trim();
   if (!s) return {};
+  // A structured read is never a literal filename. Preserve valid paging
+  // options, but repair punctuation only for one unambiguous path.
+  if (name === 'read_file' && /^\{\s*"/.test(s)) {
+    const args = readArguments(s, { singlePathRepair: true });
+    return args && !Object.hasOwn(args, '__raw') ? args : { __parse_error: true };
+  }
   try { return JSON.parse(s); } catch (_) { /* fall through */ }
   // Bare python/bash bodies become { code } or { command }.
   return { __raw: s };
@@ -62,7 +70,7 @@ function parseReact(text) {
   while ((m = actionRe.exec(src))) {
     const name = String(m[1] || '').trim();
     if (!KNOWN.has(name)) continue;
-    let args = parseJsonish(m[2]);
+    let args = parseJsonish(m[2], name) ?? { __parse_error: true };
     if (args.__raw) {
       if (name === 'execute_python') args = { code: args.__raw };
       else if (name === 'execute_bash' || name === 'bash') args = { command: args.__raw };

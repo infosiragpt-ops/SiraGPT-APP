@@ -297,6 +297,50 @@ test('a pasted link is the object: «transcribe este video del minuto 1.5 al 10�
   assert.equal(JSON.stringify(pub).includes('"url":'), false, 'the public payload carries the host, never the raw link');
 });
 
+test('the reader brief counts the selected pages, ignores incidental links and never requests another fetch', () => {
+  const readerPrompt = [
+    'Compara ambas mediciones y cita sus fuentes. Contexto anterior https://omitir.example.org/archivo',
+    'Fuente https://datos.example.org/sierra?x=demo#oeste',
+    'Source https://datos.example.org/costa',
+    'Fuente https://datos.example.org/sierra?x=demo#este',
+  ].join('\n');
+  const b = brief(readerPrompt, { readerPrompt });
+  assert.equal(b.summary, 'Analizar las 2 fuentes seleccionadas');
+  assert.equal(b.target.kind, 'url');
+  assert.equal(b.target.count, 2);
+  assert.equal(b.target.name, null);
+  const block = rb.buildRequestBriefPromptBlock(b);
+  assert.match(block, /las 2 fuentes seleccionadas/);
+  assert.match(block, /solo el contenido recuperado por el lector/);
+  assert.match(block, /numeración original/);
+  assert.doesNotMatch(block + JSON.stringify(rb.publicRequestBrief(b)), /example\.org|sierra|oeste|demo|https?:|herramienta adecuada/);
+  assert.equal(rb.shouldRefineWithLlm({ ...b, confidence: 0.1 }, { hasHistory: true, env: {} }), false);
+});
+
+test('reader scope uses the original selection and a validated domain without URL-derived constraints', () => {
+  const readerPrompt = 'Resume el artículo.\nFuente https://www.atlas.example.org/rojo?lang=en#oculto';
+  const b = brief('Contexto https://omitir.example.org/archivo\n' + readerPrompt, { readerPrompt });
+  assert.equal(b.summary, 'Resumir el enlace de atlas.example.org');
+  assert.deepEqual(b.constraints, []);
+  assert.doesNotMatch(rb.buildRequestBriefPromptBlock(b) + JSON.stringify(rb.publicRequestBrief(b)), /omitir|rojo|lang=|oculto/);
+  const invalid = 'Resume el contenido.\nFuente https://privado.example.org/informe?token=ficcion';
+  const denied = brief(invalid, { readerPrompt: invalid });
+  assert.equal(denied.target.name, null);
+  assert.equal(denied.summary, 'Resumir la fuente seleccionada');
+  assert.doesNotMatch(rb.buildRequestBriefPromptBlock(denied) + JSON.stringify(rb.publicRequestBrief(denied)), /privado|informe|ficcion/);
+});
+
+test('a reader selection above the cap describes requested pages without claiming successful reads or offering media tools', () => {
+  const readerPrompt = 'Transcribe este video.\n' +
+    Array.from({ length: 6 }, (_, i) => 'Fuente https://youtu.be/video' + i).join('\n');
+  const b = brief(readerPrompt, { readerPrompt });
+  assert.equal(b.mediaLink, null);
+  assert.match(b.summary, /las 6 fuentes seleccionadas/);
+  const block = rb.buildRequestBriefPromptBlock(b);
+  assert.match(block, /no se pud/);
+  assert.doesNotMatch(block, /transcribe_url|youtu\.be|6 fuentes leídas/);
+});
+
 test('links with other verbs keep their action; mm:ss ranges and seconds are normalised; an attached audio wins over no link', () => {
   const sum = brief('resume https://example.com/articulo');
   assert.equal(sum.action, 'analyze');
@@ -655,4 +699,11 @@ test('round three: a question followed by an order keeps the order', () => {
   // An answer about the generated file never tells the model to modify it.
   const about = brief('¿cómo agregar diapositivas en PowerPoint?', { recentTurns: deckTurns, priorArtifact: deck });
   assert.doesNotMatch(rb.buildRequestBriefPromptBlock(about), /Modifícalo/);
+});
+
+test('a picture brought back from the chat is never the base of a new one unless the message says so', () => {
+  const photo = { id: 'p1', originalName: 'gato.png', mimeType: 'image/png' };
+  const block = (attachment) => rb.buildRequestBriefPromptBlock(brief('escribe un cuento de un gato y dibuja al gato', { attachments: [attachment] }));
+  assert.match(block({ ...photo, fromChat: true }), /la imagen que ya está en este chat \(«gato\.png»\)\. Si el mensaje pide además una imagen NUEVA, no la hagas a partir de esa/);
+  assert.match(block(photo), /el archivo adjunto «gato\.png»/);
 });

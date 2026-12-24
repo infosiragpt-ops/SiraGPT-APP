@@ -83,22 +83,18 @@ function visionItems(text) {
 function buildUserSummary({ modelSummary, changes, verification, filename }) {
   const lines = [];
   const clean = String(modelSummary || '').trim();
-  lines.push(clean || `Listo. Edité «${filename}» directamente, conservando su formato original.`);
+  lines.push(clean || `Preparé y verifiqué una copia de «${filename}».`);
   // Ground truth from the engine's change log (not the model's claim).
   const described = (changes || []).map(describeChangeForUser).filter(Boolean);
   if (described.length) {
-    lines.push('', '**Cambios aplicados en el documento:**');
+    lines.push('', '**Cambios aplicados en el documento**');
     for (const d of described.slice(0, 20)) lines.push(`- ${d}`);
-    if (described.length > 20) lines.push(`- … y ${described.length - 20} cambio(s) más.`);
+    const more = described.length - 20;
+    if (more > 0) lines.push('- Y ' + (more === 1 ? 'un cambio más.' : more + ' cambios más.'));
   }
   const r = verification?.report || {};
-  const facts = [];
-  if (r.pagesAfter) {
-    if (r.pagesBefore && r.pagesBefore !== r.pagesAfter) facts.push(`${r.pagesBefore} → ${r.pagesAfter} páginas`);
-    else if (r.pagesBefore) facts.push(`${r.pagesAfter} página(s), igual que el original`);
-    else facts.push(`${r.pagesAfter} página(s)`);
-  }
-  if (facts.length) lines.push('', `Verificado: ${facts.join('; ')}.`);
+  const pages = require('./page-summary').pageSummary(r);
+  if (pages) lines.push('', pages);
   // Edición milimétrica: say whether a vision model reviewed the rendered pages.
   if (r.visual && r.visual.unavailable !== true) {
     if (r.visual.visionOk === true) lines.push('', 'Revisión visual: un modelo de visión comparó el antes y el después y confirmó el cambio.');
@@ -152,11 +148,15 @@ async function editWordDocument({
     visualVerify,
   });
   if (!result.ok) {
-    const fallback = result.status === 'needs_input'
+    if (result.verification?.ok === false) {
+      const failure = require('./verification-outcome').verificationOutcome(result.verification);
+      return { ok: false, status: result.status, ...failure, changes: result.changes, verification: result.verification };
+    }
+    const fallback = result.failure || (result.status === 'no_changes_needed' ? result.summary : result.status === 'needs_input'
       ? (result.summary || 'Necesito un dato más para editar el documento.')
       : result.status === 'cannot'
         ? (result.summary || 'No es posible hacer ese cambio en este documento.')
-        : 'No pude completar la edición del documento con el modelo seleccionado. El original no se modificó; inténtalo de nuevo o reformula el cambio.';
+        : 'No pude completar la edición del documento con el modelo seleccionado. El original se conserva. Inténtalo de nuevo o precisa el cambio.');
     return { ok: false, status: result.status, message: fallback, changes: result.changes, verification: result.verification };
   }
   let outBuffer = result.buffer;

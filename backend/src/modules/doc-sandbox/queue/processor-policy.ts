@@ -49,7 +49,7 @@ export function prepareDocumentRun(input: {
   const formats = [...new Set(input.originals.map((file) => file.format))];
   const skills = formats.filter((format) => ['docx', 'xlsx', 'pptx', 'pdf'].includes(format)).sort();
   // Previous independent feedback remains inventory data, never instructions.
-  const inventory = { inputs: input.inventories, previousValidationReport:
+  const inventory = { inputs: structuredClone(input.inventories), previousValidationReport:
     input.previousReport ? JSON.parse(input.previousReport.toString('utf8')) as unknown : null };
   return { instructions: input.instructions, mode: 'preserve', formats, skills,
     modelTier: input.job.modelTier, requestedModel: input.job.requestedModel,

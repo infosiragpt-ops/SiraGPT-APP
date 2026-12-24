@@ -169,6 +169,14 @@ async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}) 
 const sameSource = (a, b) => Boolean(a && b) && (String(a.fileId || '') === String(b.fileId || '')
   || (artifactIdFrom(a.fileId) && artifactIdFrom(a.fileId) === artifactIdFrom(b.fileId)));
 
+/**
+ * Drawn by the app, so its own description can draw it again. A photo the
+ * person sent cannot: a model that only creates would invent somebody else.
+ */
+const drawnHere = (source) => Boolean(source) && source.source !== 'data-url' && (source.record
+  ? Boolean(source.metadata?.operation) || /^(?:generated-|image-)/.test(source.record.filename || '')
+  : Boolean(artifactIdFrom(source.fileId)));
+
 /** Resolve every explicitly supplied reference in caller order. Never silently
  * drop a missing reference, or replace it with an unrelated historical image.
  *
@@ -297,4 +305,4 @@ async function resolveImageSources({ fileId, referenceFileIds, imageUrl, primary
   return sources;
 }
 
-module.exports = { resolveImageSource, resolveImageSources, messageFiles, MAX_IMAGE_BYTES, MAX_REFERENCE_IMAGES, MAX_REFERENCE_BYTES };
+module.exports = { resolveImageSource, resolveImageSources, drawnHere, messageFiles, MAX_IMAGE_BYTES, MAX_REFERENCE_IMAGES, MAX_REFERENCE_BYTES };

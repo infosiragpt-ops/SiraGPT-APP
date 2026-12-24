@@ -253,7 +253,8 @@ test('fireJob checks the real planner/executor result even when synthesis succee
   const job = sched.createWebhookJob({ userId: 1, prompt: 'Complete an action' });
   const result = await sched.fireJob(job.id);
   assert.equal(calls, 3);
-  assert.equal(runResult.stoppedReason, 'finalized');
+  assert.equal(runResult.finalAnswer, 'The synthesizer returned a final answer despite the failed step.');
+  assert.equal(runResult.stoppedReason, 'step_failed');
   assert.match(runResult.stepResults[0].stoppedReason, /^model_error/);
   assert.equal(result.ok, false);
 });

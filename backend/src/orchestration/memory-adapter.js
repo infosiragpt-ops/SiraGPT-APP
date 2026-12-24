@@ -15,6 +15,8 @@
  */
 
 const longTermMemory = require('../services/long-term-memory');
+const erasure = require('../services/memory/erasure');
+const latency = require('../services/chat-latency-policy');
 const userMemoryStore = require('../services/user-memory-store');
 
 const MAX_SHORT_TERM = 20;
@@ -47,7 +49,7 @@ function expireShortTerm() {
 }
 
 function addShortTerm(userId, content, { category = 'episodic', importance = 0.5 } = {}) {
-  if (!userId || !content) return;
+  if (!userId || !content || erasure.erasing(userId)) return;
   let entries = _shortTerm.get(userId);
   if (!entries) {
     entries = [];
@@ -55,6 +57,15 @@ function addShortTerm(userId, content, { category = 'episodic', importance = 0.5
   }
   entries.push({ content, category, ts: now(), importance });
   while (entries.length > MAX_SHORT_TERM) entries.shift();
+}
+
+function forgetExact(userId, text) {
+  const entries = _shortTerm.get(userId);
+  if (!entries) return;
+  const { sameText } = require('../services/memory/fact-identity');
+  const remaining = entries.filter(item => !sameText(item.content, text));
+  if (remaining.length) _shortTerm.set(userId, remaining);
+  else _shortTerm.delete(userId);
 }
 
 function recallShortTerm(userId, query, k = 5) {
@@ -82,7 +93,7 @@ function recallShortTerm(userId, query, k = 5) {
     .slice(0, k);
 }
 
-async function recallLongTerm(userId, query, k = 5) {
+async function recallLongTerm(userId, query, k = 5, options) {
   const store = userMemoryStore.getStore();
   if (!store) {
     return longTermMemory.recallFacts(userId, query, k)
@@ -91,7 +102,7 @@ async function recallLongTerm(userId, query, k = 5) {
   }
 
   try {
-    const results = await store.recall(userId, query, k);
+    const results = await store.recall(userId, query, k, options);
     return results.map(r => ({ ...r, source: 'pgvector' }));
   } catch (_) {
     return [];
@@ -201,87 +212,97 @@ function extractDurableFactsFromTranscript(messages = []) {
 function createMemoryAdapter(opts = {}) {
   const consolidateOnRecall = opts.consolidateOnRecall !== false;
 
-  return {
-    async add(userId, content, meta = {}) {
-      addShortTerm(userId, content, meta);
+  async function addToMemory(userId, content, meta) {
+    addShortTerm(userId, content, meta);
 
-      const store = userMemoryStore.getStore();
-      if (store && meta.importance >= CONSOLIDATION_MIN_IMPORTANCE) {
-        try {
-          await store.upsertFacts(userId, [{
-            fact: content,
-            category: meta.category || 'episodic',
-            importanceScore: meta.importance || 0.5,
-            confidence: meta.confidence || 0.8,
-            source: meta.source || null,
-          }]);
-        } catch (_) {
-          /* pgvector store is best-effort */
-        }
+    const store = userMemoryStore.getStore();
+    if (store && meta.importance >= CONSOLIDATION_MIN_IMPORTANCE) {
+      try {
+        await store.upsertFacts(userId, [{
+          fact: content,
+          category: meta.category || 'episodic',
+          importanceScore: meta.importance || 0.5,
+          confidence: meta.confidence || 0.8,
+          source: meta.source || null,
+        }]);
+      } catch (_) {
+        /* pgvector store is best-effort */
       }
+    }
 
-      return { added: true, tier: meta.importance >= CONSOLIDATION_MIN_IMPORTANCE ? 'long_term' : 'short_term' };
-    },
+    return { added: true, tier: meta.importance >= CONSOLIDATION_MIN_IMPORTANCE ? 'long_term' : 'short_term' };
+  }
 
-    async recall(userId, query, k = 5) {
-      expireShortTerm();
+  async function recallContext(userId, query, k, lease, signal) {
+    expireShortTerm();
 
-      const [short, long] = await Promise.all([
-        recallShortTerm(userId, query, Math.min(k, 3)),
-        recallLongTerm(userId, query, k),
-      ]);
+    let access;
+    const [short, long] = await Promise.all([
+      recallShortTerm(userId, query, Math.min(k, 3)),
+      recallLongTerm(userId, query, k, {
+        reinforce: consolidateOnRecall,
+        deferAccess(operation) { access = operation; },
+      }),
+    ]);
 
-      // Blend: short term weighted higher for recency, long term for depth
-      const blended = new Map();
-      for (const item of short) {
-        blended.set(item.content, { ...item, score: item.score * 0.7, tier: 'short_term' });
-      }
-      for (const item of long) {
-        const existing = blended.get(item.text || item.content);
-        if (existing) {
-          existing.score = Math.max(existing.score, (item.score || 0) * 0.5);
-          existing.tier = 'blended';
-        } else {
-          blended.set(item.text || item.content, {
-            ...item,
-            content: item.text || item.content,
-            score: (item.score || 0) * 0.5,
-            tier: 'long_term',
-          });
-        }
-      }
+    // A detached read must not schedule a promotion on a new lease.
+    if (!lease.current() || signal?.aborted) return [];
 
-      // Consolidation trigger: promote frequently recalled facts
-      if (consolidateOnRecall && long.length > 0) {
-        setImmediate(() => {
-          const store = userMemoryStore.getStore();
-          if (!store) return;
-          for (const item of long) {
-            if ((item.importance || 0) >= 0.8) {
-              store.upsertFacts(userId, [{
-                fact: item.text || item.content,
-                category: item.category || 'knowledge',
-                importanceScore: 0.9,
-                source: 'consolidation',
-              }]).catch(() => {});
-            }
-          }
+    // Blend: short term weighted higher for recency, long term for depth
+    const blended = new Map();
+    for (const item of short) {
+      blended.set(item.content, { ...item, score: item.score * 0.7, tier: 'short_term' });
+    }
+    for (const item of long) {
+      const existing = blended.get(item.text || item.content);
+      if (existing) {
+        existing.score = Math.max(existing.score, (item.score || 0) * 0.5);
+        existing.tier = 'blended';
+      } else {
+        blended.set(item.text || item.content, {
+          ...item,
+          content: item.text || item.content,
+          score: (item.score || 0) * 0.5,
+          tier: 'long_term',
         });
       }
+    }
 
-      return Array.from(blended.values())
-        .sort((a, b) => b.score - a.score)
-        .slice(0, k);
+    // Never reconstruct a write from a search result. Only the store that
+    // read the row can update that same revision, once per recall.
+    if (lease.current() && access && long.length) {
+      erasure.defer(userId, promotion => promotion.commit(access));
+    }
+
+    return Array.from(blended.values())
+      .sort((a, b) => b.score - a.score)
+      .slice(0, k);
+  }
+
+  return {
+    async add(userId, content, meta = {}) {
+      return erasure.write(userId, () => addToMemory(userId, content, meta), { added: false });
+    },
+
+    async recall(userId, query, k = 5, { signal, budgetMs } = {}) {
+      const lease = erasure.begin(userId);
+      try {
+        if (!lease.current() || signal?.aborted) return [];
+        const read = recallContext(userId, query, k, lease, signal);
+        // Close the lease as soon as chat stops waiting, even if a database
+        // driver cannot cancel its query. Direct recall keeps its own policy.
+        const hits = Number.isFinite(budgetMs)
+          ? await latency.resolveWithinBudget(read, { signal, budgetMs, label: 'orchestration-memory' })
+          : await read;
+        return lease.current() && !signal?.aborted ? hits : [];
+      } finally { lease.close(); }
     },
 
     async clear(userId) {
-      _shortTerm.delete(userId);
-      const store = userMemoryStore.getStore();
-      if (store) {
-        try { await store.clear(userId); } catch (_) { /* best-effort */ }
-      }
-      try { await longTermMemory.clearUserMemory(userId); } catch (_) { /* best-effort */ }
-      return { cleared: true };
+      try {
+        await longTermMemory.clearUserMemory(userId);
+        return { cleared: true };
+      } catch { return { cleared: false }; }
     },
 
     async stats(userId) {
@@ -324,14 +345,6 @@ function createMemoryAdapter(opts = {}) {
     },
 
     /**
-     * Cross-chat reflection: scan a chat transcript, extract durable
-     * facts about the user, and promote them to the long-term tier
-     * so they are recallable in other chats with the same user.
-     * Returns the number of facts persisted plus the fact objects
-     * themselves (handy for telemetry / observability). Safe to call
-     * with empty/short transcripts — returns { persisted: 0, facts: [] }.
-     */
-    /**
      * Alias for add(). Kept for compatibility with the gateway-adapter
      * test contract (which expects `storeFact` on the adapter).
      */
@@ -357,7 +370,10 @@ function createMemoryAdapter(opts = {}) {
       const k = Number.isFinite(opts.k) ? opts.k : 5;
       let hits = [];
       try {
-        hits = await this.recall(userId, query, k);
+        hits = await this.recall(userId, query, k, {
+          signal: opts.signal,
+          budgetMs: latency.enrichmentBudgetMs(),
+        });
       } catch (_) {
         return null;
       }
@@ -384,6 +400,14 @@ function createMemoryAdapter(opts = {}) {
       ].join('\n');
     },
 
+    /**
+     * Cross-chat reflection: scan a chat transcript, extract durable
+     * facts about the user, and promote them to the long-term tier
+     * so they are recallable in other chats with the same user.
+     * Returns the number of facts persisted plus the fact objects
+     * themselves (handy for telemetry / observability). Safe to call
+     * with empty/short transcripts — returns { persisted: 0, facts: [] }.
+     */
     async reflectOnChat({ userId, messages } = {}) {
       if (!userId) return { persisted: 0, facts: [] };
       const candidates = extractDurableFactsFromTranscript(messages);
@@ -392,18 +416,23 @@ function createMemoryAdapter(opts = {}) {
       // and CONSOLIDATION_MIN_IMPORTANCE is 0.6, they will all attempt
       // a long-term upsert when pgvector is available. Errors are
       // swallowed by add() itself (best-effort).
-      const persistedFacts = [];
-      for (const c of candidates) {
-        // eslint-disable-next-line no-await-in-loop -- bounded by REFLECTION_MAX_FACTS (8)
-        const result = await this.add(userId, c.fact, {
-          category: c.category,
-          importance: c.importance,
-          confidence: c.confidence,
-          source: c.source,
-        });
-        if (result && result.added) persistedFacts.push(c);
-      }
-      return { persisted: persistedFacts.length, facts: persistedFacts };
+      const lease = erasure.begin(userId);
+      try {
+        const persistedFacts = [];
+        for (const c of candidates) {
+          if (!lease.current()) return { persisted: 0, facts: [] };
+          // eslint-disable-next-line no-await-in-loop -- bounded by REFLECTION_MAX_FACTS (8)
+          const result = await this.add(userId, c.fact, {
+            category: c.category,
+            importance: c.importance,
+            confidence: c.confidence,
+            source: c.source,
+          });
+          if (result && result.added) persistedFacts.push(c);
+        }
+        if (!lease.current()) return { persisted: 0, facts: [] };
+        return { persisted: persistedFacts.length, facts: persistedFacts };
+      } finally { lease.close(); }
     },
 
     async prune(userId, olderThanDays = PRUNE_AGE_DAYS) {
@@ -434,6 +463,8 @@ function createMemoryAdapter(opts = {}) {
 
 module.exports = {
   createMemoryAdapter,
+  forgetExact,
+  clearShortTerm: userId => _shortTerm.delete(userId),
   addShortTerm,
   recallShortTerm,
   recallLongTerm,

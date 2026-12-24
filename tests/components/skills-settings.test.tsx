@@ -65,7 +65,7 @@ afterEach(() => cleanup())
 
 describe("Ajustes → Skills", () => {
   it("lists «Creado por ti» and «De SiraGPT» with counts, dates and switched-off badges", async () => {
-    render(<SkillsSettings />)
+    render(<SkillsSettings ownerId="alice" />)
     const own = await screen.findByTestId("skill-row-titulo")
     expect(own).toHaveTextContent("por ti · titulo rs")
     expect(screen.getByText("Creado por ti").nextSibling).toHaveTextContent("2")
@@ -80,7 +80,7 @@ describe("Ajustes → Skills", () => {
   it("switches a skill off from its menu and tells the composer to reload", async () => {
     const changed = vi.fn()
     window.addEventListener(SKILLS_CHANGED_EVENT, changed)
-    render(<SkillsSettings />)
+    render(<SkillsSettings ownerId="alice" />)
     await screen.findByTestId("skill-row-titulo")
     await userEvent.click(screen.getByTestId("skill-row-menu-titulo"))
     await userEvent.click(await screen.findByTestId("skill-toggle-titulo"))
@@ -90,7 +90,7 @@ describe("Ajustes → Skills", () => {
   })
 
   it("«Descubrir» shows the featured skill, «Para ti» from memory, newest and categories; «+» installs", async () => {
-    render(<SkillsSettings />)
+    render(<SkillsSettings ownerId="alice" />)
     await userEvent.click(screen.getByTestId("skills-tab-discover"))
     expect(await screen.findByTestId("skills-featured")).toHaveTextContent("Análisis de datos")
     expect(screen.getByText(/Según lo que SiraGPT recuerda de ti/)).toBeInTheDocument()
@@ -110,20 +110,22 @@ describe("Ajustes → Skills", () => {
     const newChat = vi.fn()
     window.addEventListener(TRY_SKILL_EVENT, tried)
     window.addEventListener(SKILL_NEW_CHAT_EVENT, newChat)
-    render(<SkillsSettings />)
+    render(<SkillsSettings ownerId="alice" />)
     await userEvent.click(screen.getByTestId("skills-tab-discover"))
     const cardEl = (await screen.findAllByTestId("skill-card-citas-apa"))[0]
     await userEvent.click(within(cardEl).getByRole("button", { name: /Probar/ }))
     expect(tried).toHaveBeenCalledTimes(1)
-    expect((tried.mock.calls[0][0] as CustomEvent).detail.name).toBe("citas-apa")
+    expect((tried.mock.calls[0][0] as CustomEvent).detail.skill.name).toBe("citas-apa")
     expect(newChat).toHaveBeenCalledTimes(1)
-    expect(JSON.parse(window.sessionStorage.getItem("sira:try-skill") || "{}").skill.name).toBe("citas-apa")
+    expect(JSON.parse(window.sessionStorage.getItem("sira:try-skill:v2") || "{}")).toMatchObject({
+      ownerId: "alice", skill: { name: "citas-apa" },
+    })
     window.removeEventListener(TRY_SKILL_EVENT, tried)
     window.removeEventListener(SKILL_NEW_CHAT_EVENT, newChat)
   })
 
   it("«Añadir → Escribir instrucciones» validates the name and creates the skill", async () => {
-    render(<SkillsSettings />)
+    render(<SkillsSettings ownerId="alice" />)
     await screen.findByTestId("skill-row-titulo")
     await userEvent.click(screen.getByTestId("skills-add"))
     await userEvent.click(await screen.findByTestId("skills-add-write"))
@@ -145,7 +147,7 @@ describe("Ajustes → Skills", () => {
 
   it("opens on the tab requested by «Explorar habilidades»", async () => {
     act(() => { openSettingsSection("skills", { skillsTab: "discover" }) })
-    render(<SkillsSettings />)
+    render(<SkillsSettings ownerId="alice" />)
     expect(await screen.findByTestId("skills-featured")).toBeInTheDocument()
     expect(screen.getByTestId("skills-tab-discover")).toHaveAttribute("aria-selected", "true")
   })

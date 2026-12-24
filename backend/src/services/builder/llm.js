@@ -43,6 +43,7 @@ async function complete({
   createClient = createCerebrasClient,
   temperature = 0.4,
   maxTokens = 700,
+  maxRetries,
   timeoutMs = 12_000,
 } = {}) {
   const cfg = getCerebrasConfig({ env });
@@ -62,7 +63,8 @@ async function complete({
 
   try {
     const resp = await withTimeout(
-      client.chat.completions.create({ model: cfg.model, messages, temperature, max_tokens: maxTokens }),
+      client.chat.completions.create({ model: cfg.model, messages, temperature, max_tokens: maxTokens },
+        maxRetries === 0 ? { maxRetries: 0 } : undefined),
       timeoutMs,
     );
     const text = resp?.choices?.[0]?.message?.content;

@@ -120,18 +120,19 @@ needs from the image, and why:
 
 The automatic publish (`.github/workflows/publish-production.yml`) rebuilds
 this image whenever anything under `services/sandbox/runner/` changes
-(Dockerfile, `capabilities.json`, the checks, the test suite): it builds a
-candidate, runs `/opt/sira/verify_env.py` and the catalog-coverage test in it,
-tags it `latest`, proves the live backend reaches it
+(Dockerfile, `capabilities.json`, the checks, the test suite): it requires
+15 GiB free on the Docker host, builds a candidate, runs
+`/opt/sira/verify_env.py` in it, tags it `latest`, proves the live backend reaches it
 (`backend/scripts/verify-agent-sandbox-runtime.cjs`) and restores the previous
 image if any step fails. What the image ships is declared once in
-`runner/capabilities.json` (~230 Python libraries across 20 fields, 40
+`runner/capabilities.json` (258 Python libraries across 22 fields, 40
 command-line tools, 6 Node modules, NLTK data and spaCy models); the build
 itself fails unless every package, binary, data set and Node module
-imports/resolves (`verify_env.py`) and the pytest suite in `runner/tests/`
-passes: one functional test per entry that produces a real file and reopens it
+imports/resolves (`verify_env.py`), the `smoke_*.py` proofs pass and the pytest
+suite in `runner/tests/` passes: one functional test per entry that produces a real file and reopens it
 offline as the `sandbox` user, with `test_zz_catalog_coverage.py` failing when
-any catalog entry has no test. Expect a cold build of about 25 minutes and an
+any catalog entry has neither a test nor a proof. `runner/constraints.txt` pins
+every package to the version CI tested. Expect a cold build of about 25 minutes and an
 image of roughly 2.4 GB of content (TeX Live, LibreOffice, spaCy/NLTK data,
 scientific wheels); the suite itself takes about 100 s. Keep the previous image
 until the new one is verified.
@@ -147,6 +148,7 @@ docker run --rm siragpt-doc-sandbox:latest sh -c 'fc-match Calibri; fc-match "Ti
 docker run --rm --network none --read-only --tmpfs /tmp siragpt-doc-sandbox:latest python3 /opt/sira/verify_env.py      # → SIRA_ENV_OK
 docker run --rm --network none --read-only --tmpfs /tmp --tmpfs /workspace:uid=10001,gid=10001 -e PYTHONDONTWRITEBYTECODE=1 \
   siragpt-doc-sandbox:latest python3 -m pytest -q -p no:cacheprovider --basetemp=/tmp/t /opt/sira/tests   # → SIRA_TESTS_OK
+docker run --rm --network none siragpt-doc-sandbox:latest python3 /opt/sira/smoke_formats.py /tmp/f   # → SIRA_FORMATS_OK
 # one area only, e.g. the PDF stack:  … /opt/sira/tests/test_pdf.py
 docker exec siragpt-sandbox node scripts/smoke.js      # → SMOKE PASS
 ```
@@ -182,3 +184,101 @@ regenerating `.env` on the host + updating the Replit Secret.
   sessions destroyed on TTL (10 min) or `DELETE`.
 - The host's own SSH hardening (key-only auth, fail2ban, unattended-upgrades)
   is documented in `scripts/server-setup.sh` and applied during deploy.
+
+### Precision editing toolkit
+
+The runner's `precision` catalog entries are pinned and each names a functional
+`proof` in `smoke_precision.py`. They add measured text shaping and glyph
+coverage, WOFF2 round trips, colour contrast, independent PDF geometry and Excel
+reads, encrypted Office round trips, and strict OOXML preservation. Licences and
+scope are recorded in `runner/PRECISION_LIBRARIES.md`. Several packages previously
+arrived only transitively; the new direct pins make their availability explicit.
+
+`/opt/sira/sira_layout.py` supplies measurements, not a layout certification.
+The agent still renders and inspects the final file. The `office_verify` tool
+accepts an optional `expect.preserve` contract specifying exact XML text or
+attributes that may change; it protects all remaining parts and values. This
+is opt-in for compatibility, and the agent is instructed to use it for narrow
+edits. It is deliberately conservative about XML structure and whitespace.
+
+Build validation executes both the existing format smoke and the precision
+smoke. The Docker workflow repeats precision proofs as uid 10001, offline, with
+a read-only root filesystem and bounded temporary workspace, then saves the
+machine-readable report and image identity. No image is published by the tests.
+
+```bash
+python3 /opt/sira/smoke_precision.py --list-proofs
+python3 /opt/sira/smoke_precision.py /workspace/tmp/precision-proof
+```
+
+Adding a library to this toolkit requires a functional proof, not just a
+successful import. Library count is not a multiplier of quality, and these
+checks do not guarantee every document or every Office feature is supported.
+
+
+### Document toolkit extension
+
+The document toolkit brought the catalog to 84 explicit Python entries: the previous 60,
+twenty-three additional document/data libraries and an explicit `packaging` pin that
+was previously transitive. Exact releases, artifact license fingerprints and
+operating limits are documented in
+[`runner/DOCUMENT_TOOLKIT_LIBRARIES.md`](runner/DOCUMENT_TOOLKIT_LIBRARIES.md).
+
+Thirteen additional proof groups in `smoke_document_toolkit.py`,
+`smoke_document_interop.py` and `smoke_document_publishing.py` are registered by
+the existing `smoke_precision.py` entrypoint. The same offline, non-root build/CI gate checks
+real Word composition, structured edits, candidate matching, units, SVG,
+SVG/PNG/PDF charts, Parquet, visual fingerprints, Word merge fields,
+BibTeX/RIS metadata, native ODF edits, QR decoding and exact structured diffs. Run the precision command
+above in the candidate image and retain `precision-report.json` plus the image
+identity before claiming release validation. These checks do not certify every
+file format or arbitrary document layout.
+
+Before preparing a remote/Docker document workspace, AgentRunner now compares
+`/opt/sira/capabilities.json` with the backend release and checks every declared
+Python distribution version. It also reads distribution metadata from the
+persistent user-package directory selected by the existing `PYTHONUSERBASE`.
+An overlay of a catalogued distribution must match the verified base version;
+contradictory duplicate metadata fails the check. This never imports overlay
+code or executes its `.pth` files, and it never deletes user files or packages.
+The probe runs once per workspace preparation, without importing document
+libraries or reading credentials. Pure text turns
+that never allocate a sandbox do not run it. Local development is explicitly
+unverified, not treated as proof of the production image. This is a distribution
+metadata check, not attestation of arbitrary imported code: loose modules,
+custom import paths or executables, uncatalogued transitive packages and changes
+made after preparation are outside that guarantee.
+
+Release the matching runner image and backend together using the existing
+publish workflow, which rebuilds the runner before publishing the app. Old
+sessions must be recreated against that image when their release catalog no
+longer matches. An image mismatch stops document execution with an actionable
+update error; capacity, timeout and process failures remain distinct errors.
+CI exercises this same startup probe against the built Linux image in addition
+to the functional artifact checks.
+
+
+### Exact toolkit release check
+
+The production workflow supplies the SHA-256 of the TARGET checkout's backend
+catalog as an explicit argument to `verify-agent-sandbox-runtime.cjs`. The
+standalone script runs through the actual backend sandbox driver and verifies
+that hash before importing document libraries, then checks installed versions,
+imports, SAV round trips and every functional proof required by that catalog.
+It prints only bounded summary counts, the digest and the driver. A fresh,
+non-persistent workspace is used and cleanup is requested in `finally`; the
+driver may rely on its session TTL if immediate cleanup fails. This check does not
+require an interactive Cloudflare login: the Lenovo runner uses the existing
+backend container and its configured internal sandbox connection.
+
+The same check runs after app publication, including an already-live target.
+Failure at that point stops release verification without independently restoring
+an old runner image underneath the new backend. Public version/readiness checks
+remain separate; a green origin check does not certify the public browser path.
+
+Operational limitation: the current workflow retags the document runner before
+the app build/activation finishes. On future catalog changes, an old backend
+that already enforces a catalog hash can temporarily reject new document tasks
+until the matching backend is active. Coordinate the release window and runner /
+backend activation; do not disable the integrity check to hide this mismatch.
+Existing sessions keep their original image and must be recreated when needed.

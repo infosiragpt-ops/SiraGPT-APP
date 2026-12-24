@@ -1,6 +1,8 @@
 """Every catalog entry must be proven by at least one test in this suite.
 
 Collected last (file name), so it can read the markers of every other test.
+An entry with a `proof` id is proven by smoke_precision.py instead, which runs
+in the same build (backend/tests/sandbox-capabilities.test.js checks the ids).
 A library that is installed but never exercised is exactly the kind of promise
 the agent prompt should not make, so it fails the image build.
 """
@@ -17,7 +19,7 @@ def _covered(session) -> set[str]:
 
 def test_every_python_library_has_a_test(request, catalog):
     covered = _covered(request.session)
-    missing = sorted(entry["import"] for entry in catalog["python"] if entry["import"] not in covered)
+    missing = sorted(entry["import"] for entry in catalog["python"] if entry["import"] not in covered and not entry.get("proof"))
     assert not missing, f"python libraries without a functional test: {missing}"
 
 

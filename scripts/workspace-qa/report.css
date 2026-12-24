@@ -1,0 +1,81 @@
+* { box-sizing: border-box }
+:root {
+  color-scheme: light;
+  --line: #dce2ea;
+  --sub: #516078;
+  --ink: #162236;
+}
+body {
+  margin: 0;
+  background: white;
+  color: var(--ink);
+  font: 16px/1.5 ui-sans-serif, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+main { max-width: 980px; margin: auto; padding: 24px clamp(16px, 4vw, 56px) 48px }
+header { display: flex; align-items: center; gap: 16px; border-bottom: 1px solid var(--line); padding-bottom: 18px }
+header b { font-size: 21px; letter-spacing: -.04em }
+header > span:nth-child(2) { margin-right: auto; color: var(--sub); font-size: 14px }
+h1 { margin: 46px 0 8px; font: 500 clamp(30px, 4.7vw, 48px)/1.12 Georgia, serif; letter-spacing: -.04em }
+h2 { margin: 36px 0 16px; font-size: 21px; letter-spacing: -.035em }
+p, label, .totals, dl, code, .duration { color: var(--sub); font-size: 14px }
+.meta { margin: 0; overflow-wrap: anywhere }
+.track, .totals { display: flex; gap: 4px; margin: 24px 0 14px }
+.track i { flex: 1; background: var(--color); border-radius: 2px; height: 7px }
+.totals { margin-top: 0; gap: 4px 24px; flex-wrap: wrap }
+.totals b { color: var(--ink) }
+.passed { --color: #006b55; --shade: #e4f8ef }
+.running { --color: #214fc6; --shade: #eaf0ff }
+.failed { --color: #a82039; --shade: #ffeaed }
+.pending { --color: #58657a; --shade: #eef1f5 }
+.skipped { --color: #7d4d10; --shade: #fff2db }
+.badge { padding: 3px 10px; border-radius: 24px; font-size: 13px; font-weight: 600; background: var(--shade); color: var(--color); text-align: center }
+.warning { border-left: 3px solid #b53648; padding-left: 12px; color: #902136 }
+input { margin: 0 8px 0 0; width: 17px; height: 17px; vertical-align: middle; accent-color: #214fc6 }
+label { display: inline-block; line-height: 44px; cursor: pointer }
+#pending:checked ~ details.passed { display: none }
+:focus-visible { outline: 3px solid #214fc6; outline-offset: 2px }
+details { border-top: 1px solid var(--line) }
+details:last-child { border-bottom: 1px solid var(--line) }
+summary, li { display: grid; grid-template-columns: 16px minmax(0, 1fr) 110px 110px; gap: 12px; align-items: center; padding: 14px 4px }
+summary { cursor: pointer; list-style: none }
+summary::-webkit-details-marker { display: none }
+summary::before { content: ''; border: solid var(--sub); border-width: 0 2px 2px 0; width: 6px; height: 6px; transform: rotate(-45deg) }
+details[open] summary::before { transform: rotate(45deg) }
+summary:hover { background: #f6f8fc }
+summary strong { display: block; font-weight: 600 }
+details p { margin-left: 32px }
+.duration { text-align: right }
+ul { padding: 0; margin: 0 0 12px; background: #f6f8fc; border-radius: 10px }
+li { font-size: 14px; padding-block: 12px }
+li + li { border-top: 1px solid var(--line) }
+li div { grid-column: 2 }
+li code { color: var(--ink) }
+small { display: block; color: var(--sub); font-size: 13px }
+code { font: 13px/1.55 ui-monospace, monospace; overflow-wrap: anywhere }
+dl > div { display: grid; grid-template-columns: 170px minmax(0, 1fr); margin-bottom: 10px }
+dt { color: var(--ink); font-weight: 600 }
+dd { margin: 0 }
+@media (max-width: 610px) {
+  header { gap: 8px; flex-wrap: wrap }
+  header b { font-size: 18px }
+  header > span:nth-child(2) { font-size: 12px }
+  h1 { margin-top: 28px }
+  .totals { gap: 4px 16px }
+  .track { gap: 2px }
+  summary, li { grid-template-columns: 10px minmax(0, 1fr) auto; gap: 3px 8px; padding: 12px 2px }
+  summary strong { font-size: 15px }
+  summary::before, summary div, li div { grid-row: 1 / span 2 }
+  li { padding-right: 8px }
+  li div { grid-column: 1 / 3; padding-left: 10px }
+  .badge { padding: 3px 8px; font-size: 12px }
+  .duration { grid-column: 3; font-size: 12px; text-align: center }
+  dl > div { grid-template-columns: 1fr }
+}
+@media print {
+  main { padding: 0 }
+  input, label { display: none }
+  .track i, .badge { print-color-adjust: exact }
+  details, li, dl > div { break-inside: avoid }
+  h2, summary { break-after: avoid }
+}

@@ -52,7 +52,7 @@ const SUBAGENTS = {
   },
   frontend_builder: {
     description: 'Construye interfaces React + TypeScript de calidad producción: componentes, estados, estilos y navegación.',
-    tools: ['list_files', 'read_file', 'write_file', 'edit_file', 'type_check'],
+    tools: ['list_files', 'read_file', 'write_file', 'edit_file', 'apply_patch', 'type_check'],
     maxSteps: 10,
     effort: 'medium',
     systemPrompt: [
@@ -64,7 +64,7 @@ const SUBAGENTS = {
   },
   backend_engineer: {
     description: 'Diseña y escribe lógica de servidor, APIs y modelos de datos del proyecto.',
-    tools: ['list_files', 'read_file', 'write_file', 'edit_file', 'run_command', 'inspect_database', 'type_check'],
+    tools: ['list_files', 'read_file', 'write_file', 'edit_file', 'apply_patch', 'run_command', 'inspect_database', 'type_check'],
     maxSteps: 10,
     effort: 'medium',
     systemPrompt: [
@@ -76,7 +76,7 @@ const SUBAGENTS = {
   },
   db_architect: {
     description: 'Modela la base de datos: entidades, relaciones, tipos y esquema Prisma o modelos TypeScript.',
-    tools: ['list_files', 'read_file', 'write_file', 'edit_file', 'inspect_database'],
+    tools: ['list_files', 'read_file', 'write_file', 'edit_file', 'apply_patch', 'inspect_database'],
     maxSteps: 8,
     effort: 'medium',
     systemPrompt: [
@@ -152,7 +152,7 @@ const SUBAGENTS = {
   },
   debugger: {
     description: 'Diagnostica y corrige errores REALES: lee la salida de tsc y los logs del dev server, encuentra la causa raíz con grep y aplica el fix mínimo.',
-    tools: ['list_files', 'read_file', 'grep_search', 'run_command', 'type_check', 'dev_server_check', 'edit_file', 'write_file'],
+    tools: ['list_files', 'read_file', 'grep_search', 'run_command', 'type_check', 'dev_server_check', 'edit_file', 'apply_patch', 'write_file'],
     maxSteps: 10,
     effort: 'high',
     systemPrompt: [
@@ -204,7 +204,7 @@ function validateCustomAgent(raw) {
     : 'medium';
   const model = String(raw.model || '').trim().slice(0, 160) || null;
   const readOnly = raw.readOnly === true;
-  const writeTools = new Set(['write_file', 'edit_file', 'run_command', 'install_dependencies', 'resolve_conflict']);
+  const writeTools = new Set(['write_file', 'edit_file', 'apply_patch', 'run_command', 'install_dependencies', 'resolve_conflict']);
   const effectiveTools = readOnly ? tools.filter((tool) => !writeTools.has(tool)) : tools;
   if (!effectiveTools.length) return { def: null, reason: `"${name}" no tiene herramientas válidas para readOnly` };
   return {
@@ -300,18 +300,6 @@ async function freshFileTree(runner, project, signal = null) {
  * the run timeline as it happens; `deps.customAgents` extends the registry
  * with workspace-defined specialists.
  */
-async function sharedMemoryIndex(deps = {}) {
-  const userId = deps.userId || (deps.project && deps.project.userId) || null;
-  if (!userId || deps.sharedMemory === false) return '';
-  try {
-    // eslint-disable-next-line global-require
-    const block = await require('../../memory/vault').buildIndexBlock(userId, { maxLines: 8, maxChars: 1200, tools: false });
-    return block ? `Memoria compartida del usuario (índice):\n${block}` : '';
-  } catch {
-    return '';
-  }
-}
-
 async function runSubagent({ name, task, context = '', model = null, effort = null, deps = {} }) {
   const fail = (result) => ({ ok: false, agent: name, result, steps: 0, toolCallsCount: 0, actions: [], durationMs: 0, tokensIn: 0, tokensOut: 0 });
   const custom = deps.customAgents && typeof deps.customAgents === 'object' ? deps.customAgents : {};
@@ -348,10 +336,14 @@ async function runSubagent({ name, task, context = '', model = null, effort = nu
   const tree = await freshFileTree(runner, project, signal);
   const userParts = [String(task)];
   if (context) userParts.push(`Contexto del proyecto:\n${context}`);
-  // Shared memory: every specialist sees the same always-loaded index as the
-  // main loop (Postgres-backed, so a write by one is visible to the others).
-  const memoryIndex = await sharedMemoryIndex(deps);
-  if (memoryIndex) userParts.push(memoryIndex);
+  const { personalMemoryReader, userMemoryEnabled } = require('../user-memory');
+  const userId = deps.userId || project?.userId;
+  const sharing = deps.sharedMemory !== false && deps.disableMemory !== true && userMemoryEnabled(env)
+    && (!project?.userId || project.userId === userId);
+  const readPersonalMemory = deps.readPersonalMemory || personalMemoryReader({
+    userId, project, env, prisma: deps.prisma,
+    disableMemory: deps.disableMemory, sharedMemory: deps.sharedMemory,
+  });
   if (tree) userParts.push(`Archivos actuales del workspace:\n${tree}`);
   const messages = [
     {
@@ -390,8 +382,16 @@ async function runSubagent({ name, task, context = '', model = null, effort = nu
     if (signal?.aborted) return cancelled(step);
     let turn;
     try {
+      const index = sharing && await readPersonalMemory(userId, id =>
+        require('../../memory/vault').buildIndexBlock(id, { maxLines: 8, maxChars: 1200, tools: false }));
+      if (signal?.aborted) return cancelled(step);
+      const request = index ? [
+        messages[0],
+        { role: 'user', content: `${messages[1].content}\n\nMemoria compartida del usuario (índice):\n${index}` },
+        ...messages.slice(2),
+      ] : messages;
       turn = await llmTurn({
-        messages,
+        messages: request,
         tools: registry,
         signal,
         env,

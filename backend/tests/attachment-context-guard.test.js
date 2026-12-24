@@ -156,3 +156,24 @@ test('evidence directives and standalone source labels do not count as document 
   assert.equal(stripScaffolding(`${guidance}\nConcepto\tImporte\nMatrícula\t1432.50`), 'Concepto\tImporte\nMatrícula\t1432.50');
   assert.equal(stripScaffolding('Evidencia 2 [Contrato.pdf p. 3]: El plazo es de 90 días.'), 'El plazo es de 90 días.');
 });
+
+test('numbered citations and timestamps keep their real text without counting retrieval guidance', () => {
+  const guidance = [
+    '[tesis.docx] (application/docx)',
+    '[Cobertura parcial: la extracción o el índice no cubren todo el archivo.]',
+    '[No se encontró evidencia para esta pregunta en los fragmentos del archivo.',
+    '[1] Resultados [p.2] (Anexo):',
+    '[La evidencia procede de los fragmentos indexados disponibles.]',
+  ].join('\n');
+  const prose = [
+    '[1] El presupuesto inicial para la campaña era de 4800 soles antes de la revisión.',
+    '[01:45] La coordinadora señaló que se redujo el plazo de entrega a cuatro semanas.',
+    '[x] Los importes están pendientes de confirmación por parte del equipo de ventas.',
+  ].join('\n');
+  assert.equal(countUsefulWords(guidance), 0);
+  assert.equal(stripScaffolding(guidance + '\n' + prose), prose);
+  for (const [context, expectedThin] of [[guidance, true], [guidance + '\n' + prose, false]]) {
+    const assessment = assessAttachmentContext({ files: ['doc'], uploadedFileContext: context, userText: 'Revisa y dime los riesgos' });
+    assert.equal(assessment.isThin, expectedThin);
+  }
+});

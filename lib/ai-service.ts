@@ -4,8 +4,12 @@
 import { authenticatedFetch } from "./authenticated-fetch"
 import { devLog } from "./dev-log"
 import { isLiveComputerUsePrompt } from "./computer-login-handoff"
+import { declinesWebSearch, permittedWebInstruction } from "../backend/src/services/computer/web-search-directive"
+import { meantWords } from "../backend/src/services/meant-words"
+import { pictureRequest, recordingRequest } from "../backend/src/services/media/media-request"
 import { isSoftwareBuildRequest } from "./software-build-intent"
 import { isGeneratedArtifactReadRequest, isSavXlsxPairEditRequest } from "./generated-artifact-read-intent"
+import { isReadOnlyDocumentReview, isReadingConfirmation, isReviewOnlyRequest, wordReviewScope } from "../backend/src/services/document-editing/review-intent"
 import { fileConversionTarget } from "./file-conversion-intent"
 
 export interface IntentAnalysis {
@@ -246,7 +250,7 @@ export function buildProfessionalCapabilityPrompt(intent: ChatIntent, prompt: st
 }
 
 const normalizePrompt = (prompt: string) =>
-  (prompt || '')
+  meantWords(prompt)
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -480,14 +484,7 @@ export function shouldEditExistingDocument(
 ): boolean {
   const normalized = normalizePrompt(prompt)
   if (!normalized) return false
-  // Describing an edit or explicitly preserving the original does not grant
-  // editing authority. Keep genuinely mixed read/edit requests conservative.
-  const command = normalized.replace(/^[¿¡]\s*/, '').replace(/^(?:por favor\s*[, :]?\s*)+/, '')
-  const readOnly = /^(?:explica\b|describe\b|dime\s+(?:si|como|que)\b|no\s+(?:edites|reescribas)\b)/.test(command)
-    || (/^(?:resume|analiza|revisa)\b/.test(command)
-      && /\b(?:sin (?:editar|modificar|cambiar)|no (?:edites|modifiques|cambies))\b/.test(command))
-  const asksForMutation = /(?:[,;.]|\by\b|\bluego\b|\bdespues\b)\s*(?:cambia|edita|modifica|corrige|reemplaza|reescribe|elimina|agrega)\b/.test(command)
-  if (readOnly && !asksForMutation) return false
+  if (isReadOnlyDocumentReview(normalized)) return false
   const hasDocumentContext = hasDocumentAttachmentContext(conversationHistory)
   if (
     hasDocumentContext
@@ -528,7 +525,9 @@ export function shouldAnswerFromExistingDocument(
   const explicitReference = EXISTING_DOCUMENT_REFERENCE_RE.test(normalized)
   const historyHasDocument = hasDocumentAttachmentContext(conversationHistory)
   if (!explicitReference && !historyHasDocument) return false
-  if (!DOCUMENT_UNDERSTANDING_RE.test(normalized)) return false
+  const review = (explicitReference && /\brevis(?:a|ar|ame)\b/.test(normalized)) ||
+    (isReviewOnlyRequest(prompt) && (explicitReference || /\b(?:archivos?|documentos?|informes?|version(?:es)?|copias?|original(?:es)?|word|docx|adjuntos?|parrafos?|contradicciones)\b/.test(normalized)))
+  if (!review && !DOCUMENT_UNDERSTANDING_RE.test(normalized) && !isReadingConfirmation(prompt)) return false
 
   // Implicit-reattachment guard: when the prompt does NOT explicitly name a
   // document ("del Word", "ese archivo"…) and we're only inferring intent from a
@@ -551,6 +550,16 @@ export function shouldUseExistingDocumentFileContext(
   // Generated download cards are resolved by the server using owner + chat.
   // Reattaching an older upload would hide the validated SAV/XLSX delivery.
   if (isGeneratedArtifactReadRequest(prompt)) return false
+  // A delivered editing copy has an artifact ID, not an upload ID. Sending
+  // the older upload as a fresh attachment hides the actual requested copy.
+  const scope = wordReviewScope(prompt)
+  if (scope === "latest" || scope === "compare" || scope === "ambiguous") return false
+  if (scope && Array.isArray(conversationHistory)) {
+    const hasDelivery = conversationHistory.some((message) => parseFilesFromMessage(message).some((file) =>
+      (file?.artifactId || /\/api\/agent\/artifact\//.test(file?.url || "")) &&
+      (file.format === "docx" || /\.docx$/i.test(file.name || file.filename || ""))))
+    if (hasDelivery) return false
+  }
   return shouldAnswerFromExistingDocument(prompt, conversationHistory)
     || shouldEditExistingDocument(prompt, conversationHistory)
 }
@@ -568,7 +577,7 @@ export const ROUTING_PATTERNS = {
   implementationWork: /\b(implementa(r|me)?|mejora(r|s)?|optimiza(r)?|integra(r)?|aplica(r)?|añade|agrega(r)?|refactoriza(r)?|revisa(r)?|audita(r)?|haz(?:lo)?|build|ship|patch)\b/i,
   repoOperation: /\b(?:github\.com\/[\w.-]+\/[\w.-]+|git\s+clone|clona(?:r|me)?|clone(?:ar)?|fork|pull\s+request|pr\b|commit|push|sube(?:r)?\s+(?:a\s+)?(?:github|main)|repositorio|repo|checkout|branch|rama|main|ci\s+(?:verde|green)|actions?)\b/i,
   longRunningAgent: /\b(2 horas|dos horas|30 minutos|60 minutos|una hora|sin detenerse|sin parar|persistente|background|mientras salgo|aunque cierre|auto.?corrige|autonom(o|a)|verifica(r)?|self.?check|self.?supervision|modo\s+goal|goal\s+mode)\b|(?:^|\s)\/goal\b/i,
-  architecturePlan: /\b(plano|planos|blueprint|floor[- ]?plan|planta (arquitect|baj|alt)|plano arquitectonico|dxf)\b|\b(casa|vivienda|departamento|oficina)\b.*\b(plano|planta|arquitectonico|distribucion|habitaciones|dormitorios|banos)\b/i,
+  architecturePlan: /(?:^|(?:^|[^a-z0-9])(?!primer |segundo |medio )[a-z0-9]+ )planos?\b(?! (?:general|medio|americano|cerrado|detalle|entero)\b)|\b(blueprint|floor[- ]?plan|planta (arquitect|baj|alt)|plano arquitectonico|dxf)\b|\b(casa|vivienda|departamento|oficina)\b.*\b(plano|planta|arquitectonico|distribucion|habitaciones|dormitorios|banos)\b/i,
   artifact: /\b(calculadora (interactiva|de|para|con)|simulador|quiz|cuestionario|widget|componente interactivo|artifact|artefacto|editor (apa|en tiempo real|de citas?)|dashboard (interactivo|con inputs|que (calcul|actualiz|responda))|herramienta (interactiva|para calcular)|interfaz interactiva|visualizador (interactivo|que recalcul)|mapa interactivo|animacion(?:es)?(?: en)? 3d|three\.?js|threejs|modelo 3d|visor 3d|evaluador de ensayos|grader|rubrica interactiva)\b/i,
   math: /\b(integral|integrar|derivada|derivar|d\/dx|ecuacion|cronbach|alpha de cronbach|autovalor|eigenval|matriz (inversa|transpuesta|determinante)|regresion|chi[- ]?cuadrado|anova|t[- ]?test|p[- ]?valor|probabilidad (de|binomial|normal|poisson)|varianza|desviacion estandar|media aritmetica|desviacion tipica|limite cuando|serie de fourier|transformada de laplace|sistema de ecuaciones|factorizar|simplifica (la )?expresion|despejar|funcion (derivada|continua|inversa)|examen de (matematicas|fisica|quimica|estadistica)|problemas de (matematicas|fisica|quimica|estadistica))\b/i,
   // doc — match ONLY when there is an explicit generation/export verb
@@ -590,16 +599,12 @@ export const ROUTING_PATTERNS = {
 }
 
 export function shouldAutoActivateVideoGeneration(prompt: string): boolean {
-  const normalized = normalizePrompt(prompt)
-  return !!normalized && ROUTING_PATTERNS.video.test(normalized)
+  return isVideoRequest(prompt)
 }
 
 // Analysis/understanding questions ABOUT an image ("describe esta imagen",
-// "¿qué ves?", "transcribe la foto", "what does it say"). These mention image
-// words, so the bare `image` routing pattern misreads them as image
-// GENERATION — which hijacked "describir que ves en esta imagen" + an attached
-// photo into the image generator instead of the vision chat path. Inputs are
-// matched after normalizePrompt (lowercase, accents stripped).
+// "¿qué ves?", "transcribe la foto", "what does it say"). Inputs are matched
+// after normalizePrompt (lowercase, accents stripped).
 const IMAGE_ANALYSIS_PROMPT_RE = new RegExp(
   '(' + [
     // Spanish analysis verbs / question shapes
@@ -635,6 +640,25 @@ export function isImageAnalysisPrompt(prompt: string): boolean {
   const normalized = normalizePrompt(prompt)
   if (!normalized) return false
   return IMAGE_ANALYSIS_PROMPT_RE.test(normalized)
+}
+
+/**
+ * The message asks for a new picture and describes it: the image model can draw
+ * it at once. Anything that only mentions a picture («de la imagen que te di,
+ * cuál es la respuesta») belongs to the chat.
+ */
+export const isPictureRequest = (prompt: string): boolean => pictureRequest(prompt).direct
+
+/** «crea una imagen de lo que dijiste»: the chat reads the conversation, then draws. */
+const pictureIntent = (prompt: string): ChatIntent | null => {
+  const picture = pictureRequest(prompt)
+  return picture.direct ? 'image' : picture.asks ? 'text' : null
+}
+
+// «dame el resumen del video» names a recording; «crea un video de…» asks for one.
+const isVideoRequest = (prompt: string): boolean => {
+  const normalized = normalizePrompt(prompt)
+  return !!normalized && ROUTING_PATTERNS.video.test(normalized) && recordingRequest(prompt)
 }
 
 const CONTEXT_FOLLOWUP_RE =
@@ -673,6 +697,8 @@ const signalIntentFromText = (text: string): ChatIntent | null => {
   if (!normalized) return null
   if (fileConversionTarget(text)) return 'agent_task'
   if (GOAL_COMMAND_RE.test(text)) return 'agent_task'
+  // «una imagen de un mercado», «el logo de mi app»: what the picture shows is not a search or an app.
+  if (isPictureRequest(text)) return 'image'
 
   const asksForUrlReference = ROUTING_PATTERNS.urlReference.test(normalized)
   const asksForExternalResearch = ROUTING_PATTERNS.externalResearch.test(normalized)
@@ -697,7 +723,7 @@ const signalIntentFromText = (text: string): ChatIntent | null => {
     return 'agent_task'
   }
 
-  if (asksForExternalResearch || asksForRealtimeLookup || asksForUrlReference) return 'web_search'
+  if ((asksForExternalResearch || asksForRealtimeLookup || asksForUrlReference) && !declinesWebSearch(text)) return 'web_search'
   if (ROUTING_PATTERNS.architecturePlan.test(normalized)) return 'plan'
   if (ROUTING_PATTERNS.artifact.test(normalized)) return 'artifact'
   if (ROUTING_PATTERNS.math.test(normalized)) return 'math'
@@ -707,14 +733,9 @@ const signalIntentFromText = (text: string): ChatIntent | null => {
     return 'webdev'
   }
   if (ROUTING_PATTERNS.doc.test(normalized) || OUTPUT_FORMAT_REQUEST_RE.test(normalized)) return 'doc'
-  if (ROUTING_PATTERNS.video.test(normalized)) return 'video'
+  if (isVideoRequest(text)) return 'video'
   if (ROUTING_PATTERNS.musicGeneration.test(normalized) || ROUTING_PATTERNS.voiceGeneration.test(normalized)) return 'agent_task'
-  // "describe esta imagen / ¿qué ves? / transcribe la foto" is image
-  // ANALYSIS (vision chat), not generation — don't let the bare image-word
-  // pattern hijack it into the image generator.
-  if (ROUTING_PATTERNS.image.test(normalized) && !IMAGE_ANALYSIS_PROMPT_RE.test(normalized)) return 'image'
-  if (ROUTING_PATTERNS.figma.test(normalized)) return 'figma'
-  return null
+  return pictureIntent(text) || (ROUTING_PATTERNS.figma.test(normalized) ? 'figma' : null)
 }
 
 const latestUserContextIntent = (conversationHistory: any[] = []): ChatIntent | null => {
@@ -726,6 +747,8 @@ const latestUserContextIntent = (conversationHistory: any[] = []): ChatIntent | 
     const role = String(message?.role || '').toLowerCase()
     if (role && role !== 'user') continue
     const intent = signalIntentFromText(getMessageText(message))
+    // «¿y eso qué significa?» after a picture is a question, not another picture.
+    if (intent === 'image' || intent === 'video') return null
     if (intent && intent !== 'ambiguous') return normalizeRoutingIntent(intent)
   }
 
@@ -766,6 +789,7 @@ export function buildIntentAttributionGraph(
   const hasDocumentContext = allFiles.some(isDocumentLikeAttachment)
   const hasSpreadsheetContext = allFiles.some(isSpreadsheetLikeAttachment)
   const editsExistingDocument = hasDocumentContext
+    && !isReadOnlyDocumentReview(normalized)
     && !OUTPUT_FORMAT_REQUEST_RE.test(normalized)
     && (
       EXISTING_DOCUMENT_EDIT_RE.test(normalized)
@@ -900,9 +924,20 @@ export function buildIntentAttributionGraph(
 const LIGHTWEIGHT_CHAT_RE =
   /^(hola|hello|hi|hey|buenas|buenos dias|buenos días|buenas tardes|buenas noches|que tal|qué tal|como estas|cómo estás|gracias|ok|okay|vale|si|sí|no)[\s.!?¿¡]*$/i
 
+// Same bounded predicate as backend/services/media-link-context. The server
+// resolves the actual source from user turns; the client must not disable tools
+// merely because "Transcribir este enlace" contains only three words.
+export function isLinkTranscriptionRequest(prompt: string): boolean {
+  const text = String(prompt || '').slice(0, 8000).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+  return /\b(?:transcri\w*|transcirb\w*|trascri\w*|trasncri\w*|subtitul\w*)\b/.test(text)
+    && /\b(?:enlace|link|url|youtube|youtu)\b|https?:\/\//.test(text)
+    && !/\b(?:como\s+(?:(?:puedo|se)\s+)?(?:transcri|trascri|subtitul)|no\s+(?:(?:quiero|lo|la)\s+)?(?:transcri|trascri|subtitul))/.test(text)
+}
+
 export function isLightweightConversationalPrompt(prompt: string): boolean {
   const normalized = normalizePrompt(prompt)
   if (!normalized) return true
+  if (isLinkTranscriptionRequest(prompt)) return false
   if (LIGHTWEIGHT_CHAT_RE.test(normalized)) return true
 
   const words = normalized.split(/\s+/).filter(Boolean)
@@ -921,9 +956,11 @@ export function isLightweightConversationalPrompt(prompt: string): boolean {
       ROUTING_PATTERNS.math,
       ROUTING_PATTERNS.artifact,
       ROUTING_PATTERNS.webdev,
+      ROUTING_PATTERNS.image,
+      ROUTING_PATTERNS.video,
       ROUTING_PATTERNS.musicGeneration,
       ROUTING_PATTERNS.voiceGeneration,
-    ].some((pattern) => pattern.test(normalized))
+    ].some((pattern) => pattern.test(normalized)) || pictureRequest(prompt).asks
     return !hasWorkIntent
   }
 
@@ -1066,13 +1103,12 @@ export function shouldUseFastTextRoute(prompt: string): boolean {
     ROUTING_PATTERNS.math,
     ROUTING_PATTERNS.doc,
     ROUTING_PATTERNS.viz,
-    ROUTING_PATTERNS.image,
     ROUTING_PATTERNS.video,
     ROUTING_PATTERNS.musicGeneration,
     ROUTING_PATTERNS.voiceGeneration,
     ROUTING_PATTERNS.webdev,
     ROUTING_PATTERNS.figma,
-  ].some((pattern) => pattern.test(normalized))
+  ].some((pattern) => pattern.test(normalized)) || pictureRequest(prompt).asks
 
   if (hasExplicitWorkIntent) return false
 
@@ -1087,36 +1123,60 @@ export function shouldUseFastTextRoute(prompt: string): boolean {
 const AMBIGUOUS_LEAD_VERB_RE =
   /^(ayud(?:a|ame)|hazme?|haz(?:lo|elo)?|crea(?:me|lo)?|necesito|quiero|dame|prepara(?:me)?|exporta(?:me)?|envia(?:me)?|genera(?:me)?|sigueme|continua)$/
 
+const AMBIGUOUS_DEICTIC_EDIT_RE =
+  /^(?:arregl(?:a(?:lo|la)?|elo)|cambi(?:a(?:lo|la)?|elo)|modific(?:a(?:lo|la)?|alo)|edit(?:a(?:lo|la)?|alo)|mejor(?:a(?:lo|la)?|alo)|corrig(?:e(?:lo|la)?|elo)|rehaz(?:lo|la)?|pas(?:a(?:lo|la)?|alo)|mand(?:a(?:lo|la)?|alo))(?:\s+(?:esto|eso|aquello|mejor|bien|ya|ahora|por favor|porfa))?$/
+
+const AMBIGUOUS_VAGUE_CREATE_RE =
+  /^(?:por favor\s+)?(?:crea(?:me)?|genera(?:me)?|haz(?:me)?|prepara(?:me)?|arma(?:me)?|necesito|quiero)\s+(?:algo|una?\s+(?:cosa|material|contenido))\b/
+
 const AMBIGUOUS_FILLER_TOKEN_RE =
   /^(con|de|por|para|en|a|al|del|la|el|los|las|un|una|uno|unos|unas|algo|alg[uú]n|alguna|esto|eso|aquello|ese|esa|este|esta|aquel|mi|tu|su|nuestro|favor|porfa|porfis|porfavor|ya|ahora|hoy|ayuda|cosas?|temas?)$/
 
-/**
- * True when the prompt is a bare lead-verb / single-noun fragment with
- * no concrete object — the kind of input where the model, if it tries
- * to answer, will invent an unrelated deliverable. Routing these to the
- * `ambiguous` contract makes the model ask 1 short clarifying question.
- *
- * This is intentionally narrow:
- *   - greetings ("hola", "ok") → handled by isLightweightConversationalPrompt
- *   - questions ("¿qué es X?") → never flagged as ambiguous
- *   - prompts >4 words → never flagged
- *   - prompts with a concrete noun → never flagged
- *
- * Examples that DO trigger:
- *   "ayúdame", "necesito ayuda", "hazme algo", "tesis", "informe"
- *
- * Examples that do NOT trigger:
- *   "hola", "qué hora es", "dime sobre Python",
- *   "ayúdame con la tesis", "genera un informe en Word"
- */
-export function isAmbiguousPrompt(prompt: string): boolean {
+function looksLikeUnintelligibleText(normalized: string): boolean {
+  if (!normalized) return false
+  if (/\d\s*[-+*/^%=]\s*\d/.test(normalized)) return false
+  // Pure punctuation or symbols (e.g. "...", "???", "---")
+  if (!/[a-z0-9]/i.test(normalized)) return true
+  const words = normalized.split(/\s+/).filter(Boolean)
+  if (words.length > 3) return false
+  return words.every((w) => {
+    const letters = w.replace(/[^a-z]/g, '')
+    if (letters.length < 4) return false
+    // Repeated single character ("jjjjj", "aaaaa")
+    if (/^(.)\1{3,}$/.test(letters)) return true
+    // Keyboard smash with zero core vowels ("qwrtyz", "xkcdz", "sdfgh")
+    if (!/[aeiou]/.test(letters) && letters.length >= 5 && !/^(?:rhythm|myths?|crypts?|glyphs?|nymphs?|lynch|synths?|psych|trysts?)$/.test(letters)) return true
+    // Classic QWERTY home-row smash ("asdfgh", "zxcvbn", "qwertyui")
+    if (/^(?:asdf|sdfg|dfgh|fghj|ghjk|hjkl|qwer|wert|erty|zxcv|xcvb|cvbn)/.test(letters)) return true
+    return false
+  })
+}
+
+export function isAmbiguousPrompt(prompt: string, options: { hasContext?: boolean } = {}): boolean {
   const normalized = normalizePrompt(prompt)
   if (!normalized) return false
   if (LIGHTWEIGHT_CHAT_RE.test(normalized)) return false
+  if (looksLikeUnintelligibleText(normalized)) return true
   if (/[?¿]/.test(normalized)) return false
 
   const words = normalized.split(/\s+/).filter(Boolean)
   if (words.length === 0) return false
+
+  // Bare deictic edit/action with no prior context ("arréglalo", "cámbialo", "modifícalo")
+  if (!options.hasContext && words.length <= 3 && AMBIGUOUS_DEICTIC_EDIT_RE.test(normalized)) return true
+
+  // Vague creation request ("crea algo de marketing", "hazme un material sobre ventas")
+  // unless an explicit deliverable format or visual subject was specified.
+  if (
+    words.length <= 8
+    && AMBIGUOUS_VAGUE_CREATE_RE.test(normalized)
+    && !ROUTING_PATTERNS.deliverableFile.test(normalized)
+    && !ROUTING_PATTERNS.image.test(normalized)
+    && !ROUTING_PATTERNS.video.test(normalized)
+    && !ROUTING_PATTERNS.webdev.test(normalized)
+  ) {
+    return true
+  }
 
   // Single bare token that is itself a lead verb — "ayúdame", "hazlo",
   // "necesito" — is the textbook ambiguous case.
@@ -1139,10 +1199,10 @@ export function isAmbiguousPrompt(prompt: string): boolean {
 
 /** True when the user explicitly asks the agent to use its computer/browser. */
 export function isComputerRequestPrompt(prompt: string): boolean {
-  return ROUTING_PATTERNS.computerRequest.test(normalizePrompt(prompt))
+  return ROUTING_PATTERNS.computerRequest.test(permittedWebInstruction(prompt))
 }
 
-export function classifyIntentFastPath(prompt: string): ChatIntent | null {
+export function classifyIntentFastPath(prompt: string, options: { hasContext?: boolean } = {}): ChatIntent | null {
   const lc = normalizePrompt(prompt)
   if (fileConversionTarget(prompt)) return 'agent_task'
 
@@ -1150,12 +1210,15 @@ export function classifyIntentFastPath(prompt: string): ChatIntent | null {
   if (isGeneratedArtifactReadRequest(prompt)) return 'agent_task'
 
   if (GOAL_COMMAND_RE.test(prompt)) return 'agent_task'
+  if (isLinkTranscriptionRequest(prompt) && !declinesWebSearch(prompt)) return 'web_search'
 
   // Ambiguous comes first — under-specified prompts route to the
   // clarifying-question contract rather than being guessed at as 'text'.
   // Greetings ("hola") are filtered inside isAmbiguousPrompt and fall
   // through to the lightweight chat path below.
-  if (isAmbiguousPrompt(prompt)) return 'ambiguous'
+  if (isAmbiguousPrompt(prompt, options)) return 'ambiguous'
+
+  if (isPictureRequest(prompt)) return 'image'
 
   // Live computer / overlay browser (shop, book, DMV, "abre tu computadora").
   // Must beat lightweight chat, google_services ("agenda") and web_search cop-outs.
@@ -1170,7 +1233,7 @@ export function classifyIntentFastPath(prompt: string): ChatIntent | null {
   // "Abre tu computadora y …" — the user is explicitly asking for the
   // agent computer. Route to the agentic runtime (tools + steps) instead
   // of the plain model, which would truthfully answer it has no browser.
-  if (ROUTING_PATTERNS.computerRequest.test(lc)) return 'agent_task'
+  if (isComputerRequestPrompt(prompt)) return 'agent_task'
 
   // Media generation wins over research keywords: «créame un audio con lo
   // siguiente: Juan vende papas en el mercado» must create audio, not fall
@@ -1196,7 +1259,7 @@ export function classifyIntentFastPath(prompt: string): ChatIntent | null {
     return 'agent_task'
   }
 
-  if (asksForExternalResearch || asksForRealtimeLookup || asksForUrlReference) return 'web_search'
+  if ((asksForExternalResearch || asksForRealtimeLookup || asksForUrlReference) && !declinesWebSearch(prompt)) return 'web_search'
   if (ROUTING_PATTERNS.architecturePlan.test(lc)) return 'plan'
   if (ROUTING_PATTERNS.artifact.test(lc)) return 'artifact'
   if (ROUTING_PATTERNS.math.test(lc)) return 'math'
@@ -1206,13 +1269,8 @@ export function classifyIntentFastPath(prompt: string): ChatIntent | null {
     return 'webdev'
   }
   if (ROUTING_PATTERNS.doc.test(lc) || OUTPUT_FORMAT_REQUEST_RE.test(lc)) return 'doc'
-  if (ROUTING_PATTERNS.video.test(lc)) return 'video'
-  // Image ANALYSIS questions ("describe esta imagen") are vision chat, not
-  // generation — same gate as signalIntentFromText.
-  if (ROUTING_PATTERNS.image.test(lc) && !IMAGE_ANALYSIS_PROMPT_RE.test(lc)) return 'image'
-  if (ROUTING_PATTERNS.figma.test(lc)) return 'figma'
-
-  return null
+  if (isVideoRequest(prompt)) return 'video'
+  return pictureIntent(prompt) || (ROUTING_PATTERNS.figma.test(lc) ? 'figma' : null)
 }
 
 // Enhanced AI Service
@@ -1319,7 +1377,11 @@ export class AIService {
       return normalizeRoutingIntent(attributionGraph.inferredIntent);
     }
 
-    const deterministicIntent = classifyIntentFastPath(prompt);
+    const hasPriorContext = Array.isArray(conversationHistory) && conversationHistory.some((m: any) => {
+      const role = String(m?.role || '').toUpperCase()
+      return role === 'ASSISTANT' && Boolean(String(getMessageText(m) || '').trim() || parseFilesFromMessage(m).length)
+    })
+    const deterministicIntent = classifyIntentFastPath(prompt, { hasContext: hasPriorContext });
     if (deterministicIntent) return normalizeRoutingIntent(deterministicIntent);
 
     if (shouldUseFastTextRoute(prompt)) {
@@ -1331,7 +1393,9 @@ export class AIService {
       if (semanticIntent === 'doc' && shouldAnswerFromExistingDocument(prompt, conversationHistory)) {
         return 'agent_task';
       }
-      return normalizeRoutingIntent(semanticIntent);
+      // The rule above already sent every request for a picture; what is left
+      // only mentions one, and the chat still has its image tool.
+      return semanticIntent === 'image' ? 'text' : normalizeRoutingIntent(semanticIntent);
     }
 
     // The deterministic classifier already handles explicit tools and files,

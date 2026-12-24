@@ -7,6 +7,9 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import unquote, urlparse
 
 from lxml import etree
 
@@ -259,6 +262,179 @@ class TestXlsx(Base):
         self.assertFalse(res["ok"])
         self.assertIn("Presupuesto", res["errors"][0]["error"])
 
+    def protected_book(self, *, merge_range="F2:H3", array_range="F5:G6"):
+        src = self.out("protected.xlsx")
+        pkg = so.OfficePackage(self.xlsx)
+        part = so._xl_sheet_part(pkg, "Presupuesto")
+        root = pkg.xml(part)
+        if merge_range:
+            merges = etree.Element(so.S("mergeCells"), count="1")
+            etree.SubElement(merges, so.S("mergeCell"), ref=merge_range)
+            root.find(so.S("sheetData")).addnext(merges)
+            anchor = so._xl_get_cell(root, "F2", create=True)
+            anchor.set("t", "inlineStr")
+            etree.SubElement(etree.SubElement(anchor, so.S("is")), so.S("t")).text = "Título original"
+        if array_range:
+            anchor = so._xl_get_cell(root, "F5", create=True)
+            etree.SubElement(anchor, so.S("f"), t="array", ref=array_range).text = "B2:C3*2"
+            etree.SubElement(anchor, so.S("v")).text = "8"
+            follower = so._xl_get_cell(root, "G5", create=True)
+            etree.SubElement(follower, so.S("v")).text = "360"
+        pkg.touch(part)
+        pkg.save(src)
+        return src
+
+    def test_merged_nonanchor_rejected_before_any_mutation(self):
+        src = self.protected_book()
+        for ref, payload in (("$g$2", {"value": "Nuevo título"}), ("H3", {"formula": "=1+2"})):
+            with self.subTest(ref=ref):
+                pkg = so.OfficePackage(src)
+                root = pkg.xml(so._xl_sheet_part(pkg, "Presupuesto"))
+                before = etree.tostring(root)
+                with self.assertRaises(so.EditError) as caught:
+                    so.xlsx_apply(pkg, {"op": "set_cell", "sheet": "Presupuesto", "ref": ref, **payload}, {})
+                for detail in ("Presupuesto", "F2:H3", "F2", "combinad"):
+                    self.assertIn(detail, str(caught.exception))
+                self.assertEqual(etree.tostring(root), before)
+                self.assertEqual(pkg.modified, set())
+
+    def test_array_members_rejected_before_any_mutation(self):
+        src = self.protected_book()
+        for ref, payload in (("F5", {"value": 1}), ("G5", {"formula": "=1+2"}), ("$G$6", {"value": 999})):
+            with self.subTest(ref=ref):
+                pkg = so.OfficePackage(src)
+                root = pkg.xml(so._xl_sheet_part(pkg, "Presupuesto"))
+                before = etree.tostring(root)
+                with self.assertRaises(so.EditError) as caught:
+                    so.xlsx_apply(pkg, {"op": "set_cell", "sheet": 1, "ref": ref, **payload}, {})
+                for detail in ("Presupuesto", "F5:G6", "F5", "matricial"):
+                    self.assertIn(detail, str(caught.exception))
+                self.assertEqual(etree.tostring(root), before)
+                self.assertEqual(pkg.modified, set())
+
+    def test_protected_cell_aborts_whole_batch_and_preserves_original(self):
+        src = self.protected_book()
+        with open(src, "rb") as fh:
+            before = fh.read()
+        for ref in ("H3", "G6"):
+            with self.subTest(ref=ref):
+                dst = self.out(ref + ".xlsx")
+                result = so.edit(src, dst, [
+                    {"op": "set_cell", "ref": "C3", "value": 99.5},
+                    {"op": "set_cell", "ref": ref, "value": 999},
+                ])
+                self.assertFalse(result["ok"], result)
+                self.assertFalse(result["written"], result)
+                self.assertEqual(result["errors"][0]["index"], 1)
+                self.assertFalse(os.path.exists(dst))
+                with open(src, "rb") as fh:
+                    self.assertEqual(fh.read(), before)
+
+    def test_protected_cell_preserves_existing_destination(self):
+        src = self.protected_book()
+        original_parts = parts(src)
+        for ref in ("H3", "G6"):
+            with self.subTest(ref=ref):
+                dst = self.out(ref + "-existing.xlsx")
+                shutil.copy(self.xlsx, dst)
+                with open(dst, "rb") as fh:
+                    previous = fh.read()
+                result = so.edit(src, dst, [
+                    {"op": "set_cell", "ref": "C3", "value": 99.5},
+                    {"op": "set_cell", "ref": ref, "value": 999},
+                ])
+                self.assertFalse(result["written"], result)
+                with open(dst, "rb") as fh:
+                    self.assertEqual(fh.read(), previous)
+                self.assertEqual(parts(src), original_parts)
+
+    def test_partial_batch_does_not_create_protected_cells(self):
+        src = self.protected_book()
+        dst = self.out("partial.xlsx")
+        result = so.edit(src, dst, [
+            {"op": "set_cell", "ref": "H3", "value": "Invisible"},
+            {"op": "set_cell", "ref": "C3", "value": 99.5},
+            {"op": "set_cell", "ref": "G6", "value": 999},
+            {"op": "set_cell", "ref": "C4", "value": 55},
+        ], partial=True)
+        self.assertFalse(result["ok"], result)
+        self.assertTrue(result["written"], result)
+        self.assertEqual([e["index"] for e in result["errors"]], [0, 2])
+        self.assertEqual([a["index"] for a in result["applied"]], [1, 3])
+        for ref in ("H3", "G6"):
+            self.assertIsNone(self.cell(dst, "Presupuesto", ref)[0])
+        for ref, value in (("C3", "99.5"), ("C4", "55")):
+            self.assertEqual(self.cell(dst, "Presupuesto", ref)[0].find(so.S("v")).text, value)
+
+    def test_allowed_batch_keeps_formulas_styles_and_other_sheet(self):
+        src = self.protected_book()
+        dst = self.out("allowed.xlsx")
+        c3_before, _ = self.cell(src, "Presupuesto", "C3")
+        formula_before, _ = self.cell(src, "Presupuesto", "F5")
+        result = so.edit(src, dst, [
+            {"op": "set_cell", "sheet": "Presupuesto", "ref": "F2", "value": "Título nuevo"},
+            {"op": "set_cell", "sheet": "Presupuesto", "ref": "C3", "value": 99.5},
+            {"op": "set_cell_style", "sheet": "Presupuesto", "ref": "G5", "bold": True},
+            {"op": "set_cell_style", "sheet": "Presupuesto", "ref": "G2", "fill": "FFF2CC"},
+            {"op": "set_cell", "sheet": "Resumen", "ref": "G6", "value": 42},
+        ])
+        self.assertTrue(result["ok"], result)
+        anchor, pkg = self.cell(dst, "Presupuesto", "F2")
+        self.assertEqual(so._xl_cell_value(anchor, so._xl_shared_strings(pkg))[0], "Título nuevo")
+        c3_after, _ = self.cell(dst, "Presupuesto", "C3")
+        self.assertEqual(c3_after.get("s"), c3_before.get("s"))
+        formula_after, _ = self.cell(dst, "Presupuesto", "F5")
+        self.assertEqual(etree.tostring(formula_before), etree.tostring(formula_after))
+        follower, pkg = self.cell(dst, "Presupuesto", "G5")
+        self.assertEqual(follower.find(so.S("v")).text, "360")
+        self.assertTrue(so.XlStyles(pkg).describe(int(follower.get("s"))).get("bold"))
+        merged_style, pkg = self.cell(dst, "Presupuesto", "G2")
+        self.assertEqual(so.XlStyles(pkg).describe(int(merged_style.get("s"))).get("fill"), "FFF2CC")
+        before_root = so.OfficePackage(src).xml(so._xl_sheet_part(pkg, "Presupuesto"))
+        after_root = pkg.xml(so._xl_sheet_part(pkg, "Presupuesto"))
+        self.assertEqual(etree.tostring(before_root.find(so.S("mergeCells"))),
+                         etree.tostring(after_root.find(so.S("mergeCells"))))
+        self.assertEqual(self.cell(dst, "Resumen", "G6")[0].find(so.S("v")).text, "42")
+        a, b = parts(src), parts(dst)
+        for name in a:
+            if name not in result["changed_parts"]:
+                self.assertEqual(a[name], b[name], name)
+        for ref in ("D2", "D3", "D6"):
+            self.assertEqual(etree.tostring(self.cell(src, "Presupuesto", ref)[0]),
+                             etree.tostring(self.cell(dst, "Presupuesto", ref)[0]))
+
+    def test_large_protected_ranges_use_bounds_not_cell_expansion(self):
+        for kind in ("merge", "array"):
+            with self.subTest(kind=kind):
+                src = self.protected_book(
+                    merge_range="$F$2:$XFD$1048576" if kind == "merge" else None,
+                    array_range="$F$5:$XFD$1048576" if kind == "array" else None)
+                result = so.edit(src, self.out(kind + ".xlsx"), [
+                    {"op": "set_cell", "ref": "XFD1048576", "value": 9},
+                ])
+                self.assertFalse(result["written"], result)
+                self.assertIn("1048576", result["errors"][0]["error"])
+                self.assertNotIn("error interno", result["errors"][0]["error"])
+                self.assertNotIn("rango demasiado grande", result["errors"][0]["error"])
+
+    def test_shared_formula_protection_is_unchanged(self):
+        src = self.protected_book()
+        pkg = so.OfficePackage(src)
+        part = so._xl_sheet_part(pkg, "Presupuesto")
+        root = pkg.xml(part)
+        master = so._xl_get_cell(root, "F9", create=True)
+        etree.SubElement(master, so.S("f"), t="shared", ref="F9:F10", si="0").text = "C3*2"
+        follower = so._xl_get_cell(root, "F10", create=True)
+        etree.SubElement(follower, so.S("f"), t="shared", si="0")
+        pkg.touch(part)
+        pkg.save(src)
+        blocked = so.edit(src, self.out("master.xlsx"), [{"op": "set_cell", "ref": "F9", "value": 1}])
+        self.assertFalse(blocked["written"], blocked)
+        self.assertIn("compartida", blocked["errors"][0]["error"])
+        allowed = so.edit(src, self.out("follower.xlsx"), [{"op": "set_cell", "ref": "F10", "value": 1}])
+        self.assertTrue(allowed["ok"], allowed)
+        self.assertIsNone(self.cell(self.out("follower.xlsx"), "Presupuesto", "F10")[0].find(so.S("f")))
+
     @unittest.skipUnless(HAS_LO, "LibreOffice/poppler no disponibles")
     def test_recalculated_values(self):
         dst = self.out("f.xlsx")
@@ -350,8 +526,145 @@ class TestPptx(Base):
             self.assertIsNotNone(r.find(so.A("t")))
 
 # ─────────────────────── RENDER Y VERIFICACIÓN ───────────────────────
+class TestSofficeFreshness(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="sira conversión ")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.src = self.root / "resultado.docx"
+        shutil.copy(Path(HERE).parent / "fixtures" / "office" / "tesis_demo.docx", self.src)
+        self.outdir = self.root / "preview"
+        self.outdir.mkdir()
+        self.output = self.outdir / "resultado.pdf"
+        self.previous = b"previous successful conversion"
+        self.output.write_bytes(self.previous)
+
+    def _output_for(self, cmd):
+        return Path(cmd[cmd.index("--outdir") + 1]) / "resultado.pdf"
+
+    def _assert_failed(self, effect):
+        with patch.object(so.shutil, "which", return_value="/test/soffice"), \
+                patch.object(so.subprocess, "run", side_effect=effect):
+            with self.assertRaises(so.EditError):
+                so.soffice_convert(str(self.src), str(self.outdir))
+        self.assertEqual(self.output.read_bytes(), self.previous)
+        self.assertEqual(sorted(p.name for p in self.outdir.iterdir()), [self.output.name])
+
+    def test_failed_conversion_cannot_publish_even_a_new_output(self):
+        def fail(cmd, **kwargs):
+            self._output_for(cmd).write_bytes(b"incomplete replacement")
+            return subprocess.CompletedProcess(cmd, 1, "", "conversion failed")
+        self._assert_failed(fail)
+
+    def test_success_exit_without_output_cannot_reuse_previous_pdf(self):
+        self._assert_failed(lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+
+    def test_timeout_preserves_previous_pdf_and_removes_partial_attempt(self):
+        def timeout(cmd, **kwargs):
+            self._output_for(cmd).write_bytes(b"partial conversion")
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        self._assert_failed(timeout)
+
+    def test_invalid_output_is_not_published(self):
+        for kind in ("empty", "directory", "symlink"):
+            with self.subTest(kind=kind):
+                if self.output.is_dir():
+                    self.output.rmdir()
+                elif self.output.exists() or self.output.is_symlink():
+                    self.output.unlink()
+                self.output.write_bytes(self.previous)
+                def invalid(cmd, **kwargs):
+                    generated = self._output_for(cmd)
+                    if generated.exists():
+                        generated.unlink()
+                    if kind == "directory":
+                        generated.mkdir()
+                    elif kind == "symlink":
+                        generated.symlink_to(self.src)
+                    else:
+                        generated.write_bytes(b"")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                self._assert_failed(invalid)
+
+    def test_success_publishes_fresh_output_with_isolated_recalc_profiles(self):
+        attempts, profiles = [], []
+        def convert(cmd, **kwargs):
+            generated = self._output_for(cmd)
+            attempts.append(generated.parent)
+            profile_url = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("-env:UserInstallation="))
+            self.assertNotIn(" ", profile_url)
+            self.assertNotIn("ó", profile_url)
+            profile = Path(unquote(urlparse(profile_url).path))
+            profiles.append(profile)
+            self.assertIn('name="OOXMLRecalcMode"', (profile / "user" / "registrymodifications.xcu").read_text())
+            generated.write_bytes(b"conversion " + str(len(attempts)).encode())
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with patch.object(so.shutil, "which", return_value="/test/soffice"), \
+                patch.object(so.subprocess, "run", side_effect=convert):
+            for n in (1, 2):
+                self.assertEqual(so.soffice_convert(str(self.src), str(self.outdir)), str(self.output))
+                self.assertEqual(self.output.read_bytes(), b"conversion " + str(n).encode())
+        self.assertEqual(len(set(attempts)), 2)
+        self.assertEqual(len(set(profiles)), 2)
+        self.assertTrue(all(not p.exists() for p in attempts + profiles))
+        self.assertEqual(sorted(p.name for p in self.outdir.iterdir()), [self.output.name])
+
+    def test_verify_cannot_validate_previous_pdf_after_failed_conversion(self):
+        after_dir = self.outdir / "after"
+        after_dir.mkdir()
+        (after_dir / self.output.name).write_bytes(self.previous)
+        with patch.object(so.shutil, "which", return_value="/test/soffice"), \
+                patch.object(so.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                patch.object(so, "pdf_page_count", side_effect=AssertionError("stale PDF reached verifier")) as pages:
+            with self.assertRaises(so.EditError):
+                so.verify(None, str(self.src), str(self.outdir), expect={"contains": ["previous"]})
+        pages.assert_not_called()
+        self.assertEqual((after_dir / self.output.name).read_bytes(), self.previous)
+
+
 @unittest.skipUnless(HAS_LO, "LibreOffice/poppler no disponibles")
 class TestVerify(Base):
+    def test_removed_cover_and_changed_pages_beyond_detail_limit(self):
+        # Removing the first page shifts every page in a long document.
+        # Beyond max_detail_pages the scan records a change without boxes.
+        dst = self.out("sin-portada.docx")
+        with zipfile.ZipFile(self.long_docx) as src, zipfile.ZipFile(dst, "w") as out:
+            for entry in src.infolist():
+                data = src.read(entry)
+                if entry.filename == "word/document.xml":
+                    doc = etree.fromstring(data)
+                    body = doc.find("{*}body")
+                    for block in list(body)[:9]:
+                        body.remove(block)
+                    data = etree.tostring(doc, encoding="utf-8", xml_declaration=True)
+                out.writestr(entry, data)
+        with patch.object(so, "_raster", wraps=so._raster) as raster:
+            result = so.verify(self.long_docx, dst, self.out("cover"), dpi=60, max_detail_pages=1,
+                               expect={"removed_cover_page": True, "allowed_parts": ["word/document.xml"]})
+        # All shifted text pages are already candidates for comparison.
+        # Do not draw both complete documents just to discard the scans.
+        self.assertFalse(any(c.args[2] == 36 and c.args[3] for c in raster.call_args_list))
+        self.assertEqual([c.args[3] for c in raster.call_args_list if c.args[2] == 60], [[1], [1]])
+        self.assertTrue(result["ok"], result["summary"])
+        self.assertIn("una página menos", result["summary"])
+        self.assertIn("sin detalle", result["summary"])
+        self.assertEqual(result["visual"]["page_count_before"], result["visual"]["page_count_after"] + 1)
+        default = so.verify(self.long_docx, dst, self.out("default"), dpi=60, max_detail_pages=1)
+        self.assertFalse(default["ok"], default["summary"])
+
+    def test_repeated_conversion_contains_the_latest_real_edit(self):
+        from pypdf import PdfReader
+        dst = self.out("repeated.docx")
+        outdir = self.out("repeated-preview")
+        for year, previous in (("2025", "2024"), ("2026", "2025")):
+            result = so.edit(self.docx, dst, [{"op": "replace_text", "find": "2024", "replace": year, "paragraph": 8}])
+            self.assertTrue(result["ok"], result)
+            pdf = so.soffice_convert(dst, outdir)
+            text = PdfReader(pdf).pages[0].extract_text()
+            self.assertIn("Lima, " + year, text)
+            self.assertNotIn("Lima, " + previous, text)
+        self.assertIn("Lima, 2024", so.docx_para_text(so.docx_paragraphs(so.OfficePackage(self.docx))[8]))
+
     def test_render_all_pages(self):
         res = so.render(self.docx, self.out("render"), dpi=80)
         self.assertGreaterEqual(res["page_count"], 2)

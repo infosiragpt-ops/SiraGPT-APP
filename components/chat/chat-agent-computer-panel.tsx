@@ -19,9 +19,11 @@ import { CalendarClock, ChevronsRight, Settings, ArrowLeft } from "lucide-react"
 import { toast } from "sonner"
 
 import { cn } from "@/lib/utils"
+import type { BrowserReview } from "@/components/code/browser-action-review"
 import { AgentComputerShell } from "@/components/code/agent-computer-shell"
-import { DepartmentComputerPane } from "@/components/code/department-computer-pane"
+import { DepartmentComputerPane, type BrowserVisitSession, type CitationSession } from "@/components/code/department-computer-pane"
 import { IntegratedBrowserBar } from "@/components/chat/integrated-browser-bar"
+import type { BrowserWorkspace } from "@/lib/chat/use-browser-source"
 import { CodingPreviewPane } from "@/components/agentes/coding-preview-pane"
 import { ComputerLoginHandoffBanner } from "@/components/chat/computer-login-handoff-banner"
 import { coworkApi, type ScheduledCoworkTask } from "@/lib/cowork-api"
@@ -39,6 +41,8 @@ import {
 
 export type ChatAgentComputerPanelProps = {
   conversationId: string
+  browserWorkspace?: BrowserWorkspace
+  browserReview?: BrowserReview
   onClose: () => void
   loginHandoff?: boolean
   loginHandoffSite?: string | null
@@ -46,6 +50,9 @@ export type ChatAgentComputerPanelProps = {
   startExpanded?: boolean
   initialDock?: "browser" | "desktop" | "files" | "terminal"
   navigateUrl?: string
+  citationSession?: CitationSession
+  readerSession?: BrowserVisitSession
+  onReturnToReader?: () => void
   agentNavigating?: boolean
   projectPreview?: { projectId: string; projectName: string; revision?: number }
 }
@@ -101,6 +108,8 @@ export default function ChatAgentComputerPanel(props: ChatAgentComputerPanelProp
 
 function RemoteChatComputerPanel({
   conversationId,
+  browserWorkspace,
+  browserReview,
   onClose,
   loginHandoff = false,
   loginHandoffSite = null,
@@ -108,18 +117,28 @@ function RemoteChatComputerPanel({
   startExpanded = false,
   initialDock = "browser",
   navigateUrl = "",
+  citationSession,
+  readerSession,
+  onReturnToReader,
   agentNavigating = false,
 }: ChatAgentComputerPanelProps) {
   const chatId = String(conversationId || "").trim()
+  const sourceVisit = Boolean(citationSession)
+  const tabVisit = sourceVisit || Boolean(onReturnToReader)
   const [liveStatus, setLiveStatus] = React.useState<LiveStatus>("starting")
   const [expanded, setExpanded] = React.useState(Boolean(startExpanded || loginHandoff || initialDock === "browser"))
   const [maximized, setMaximized] = React.useState(false)
+  const panel = React.useRef<HTMLElement>(null)
   const [browserMode, setBrowserMode] = React.useState(initialDock === "browser")
   const [browserSession, setBrowserSession] = React.useState<{ sessionId: string; conversationId: string | null } | null>(null)
   const onSessionReady = React.useCallback((sessionId: string, conversationId: string | null) => setBrowserSession({ sessionId, conversationId }), [])
   React.useEffect(() => {
     if (!maximized) return
-    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") setMaximized(false) }
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return
+      if (event.target instanceof Node && event.target !== document.body && !panel.current?.contains(event.target)) return
+      setMaximized(false)
+    }
     window.addEventListener("keydown", escape)
     return () => window.removeEventListener("keydown", escape)
   }, [maximized])
@@ -176,8 +195,15 @@ function RemoteChatComputerPanel({
     return () => window.removeEventListener(LOGIN_HANDOFF_WINDOW_EVENT, onHandoff)
   }, [chatId])
 
+  // Provision routines only once the compact desktop has actually been
+  // shown. Visiting a source in the browser should not create a workspace.
+  const showExpanded = expanded || handoffActive
+  const [routinesChat, setRoutinesChat] = React.useState("")
   React.useEffect(() => {
-    if (!chatId) return
+    if (!showExpanded && !loginHandoff) setRoutinesChat(chatId)
+  }, [chatId, loginHandoff, showExpanded])
+  React.useEffect(() => {
+    if (!chatId || routinesChat !== chatId) return
     let cancelled = false
     void coworkApi
       .ensureWorkspace(chatId)
@@ -193,37 +219,49 @@ function RemoteChatComputerPanel({
     return () => {
       cancelled = true
     }
-  }, [chatId])
+  }, [chatId, routinesChat])
 
   React.useEffect(() => {
     if (!chatId) return
     let cancelled = false
-    const pullActivity = async () => {
-      try {
-        const res = await authenticatedFetch(
-          `${computerApiBase()}/agent-computer/activity?conversationId=${encodeURIComponent(chatId)}`,
-          { credentials: "include", headers: authHeaders(), signal: AbortSignal.timeout(15_000) },
-        )
-        const body = await res.json().catch(() => ({}))
-        if (cancelled || !res.ok) return
-        setActivity(body.activity || null)
-        setActivityUrl(String(body.url || ""))
-      } catch {
-        /* chip stays quiet without progress */
-      }
-    }
-    let pulling = false
+    let pending: AbortController | null = null
+    let timer: number | undefined
+    const visible = () => document.visibilityState !== "hidden"
+    const isCurrent = (controller: AbortController) =>
+      !cancelled && pending === controller && !controller.signal.aborted && visible()
     const pull = async () => {
-      if (pulling || cancelled) return
-      pulling = true
-      await pullActivity()
+      if (cancelled || !visible() || pending) return
+      const controller = new AbortController()
+      pending = controller
+      const requestOptions = () => ({
+        credentials: "include" as const,
+        headers: authHeaders(),
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
+      })
       try {
+        try {
+          const res = await authenticatedFetch(
+            `${computerApiBase()}/agent-computer/activity?conversationId=${encodeURIComponent(chatId)}`,
+            requestOptions(),
+          )
+          const body = await res.json().catch(() => ({}))
+          if (!isCurrent(controller)) return
+          if (res.ok) {
+            setActivity(body.activity || null)
+            setActivityUrl(String(body.url || ""))
+          }
+        } catch {
+          /* chip stays quiet without progress */
+        }
+        if (!isCurrent(controller)) return
+        // Automatic refresh honors the server's probe throttle. Explicit user
+        // handoff actions retain their own fresh-verification path.
         const res = await authenticatedFetch(
-          `${computerApiBase()}/agent-computer/login-handoff?conversationId=${encodeURIComponent(chatId)}&probe=1`,
-          { credentials: "include", headers: authHeaders(), signal: AbortSignal.timeout(15_000) },
+          `${computerApiBase()}/agent-computer/login-handoff?conversationId=${encodeURIComponent(chatId)}`,
+          requestOptions(),
         )
         const body = await res.json().catch(() => ({}))
-        if (cancelled || !res.ok) return
+        if (!isCurrent(controller) || !res.ok) return
         if (body && body.active) {
           setHandoffActive(true)
           setExpanded(true)
@@ -241,14 +279,31 @@ function RemoteChatComputerPanel({
       } catch {
         /* overlay stays usable without the banner */
       } finally {
-        pulling = false
+        // A resumed refresh owns a new controller; a late aborted request
+        // must not clear it or schedule a second polling loop.
+        if (pending === controller) {
+          pending = null
+          if (!cancelled && visible()) timer = window.setTimeout(() => void pull(), 4000)
+        }
       }
     }
+    const onVisibilityChange = () => {
+      window.clearTimeout(timer)
+      if (!visible()) {
+        pending?.abort()
+        pending = null
+      } else {
+        void pull()
+      }
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange)
     void pull()
-    const timer = window.setInterval(() => void pull(), 4000)
     return () => {
       cancelled = true
-      window.clearInterval(timer)
+      window.clearTimeout(timer)
+      pending?.abort()
+      pending = null
+      document.removeEventListener("visibilitychange", onVisibilityChange)
     }
   }, [chatId])
 
@@ -298,6 +353,7 @@ function RemoteChatComputerPanel({
       key={chatId}
       browserMode={browserMode}
       onSessionReady={onSessionReady}
+      citationSession={citationSession ?? readerSession}
       departmentName="Computadora"
       departmentId={chatId ? `chat:${chatId}` : "chat"}
       computerRunId={chatId ? `chat-${chatId}` : "chat"}
@@ -310,7 +366,6 @@ function RemoteChatComputerPanel({
   )
 
   const layout = overlayLayoutContract(viewportWidth)
-  const showExpanded = expanded || handoffActive
   const mobileFullScreen = Boolean(layout.fullScreen && handoffActive)
 
   let activityHost = ""
@@ -331,6 +386,7 @@ function RemoteChatComputerPanel({
         )}
         data-testid="chat-agent-computer-panel"
         data-chat-computer-conversation={chatId || undefined}
+        ref={panel}
         data-chat-computer-view="expanded"
         data-login-handoff={handoffActive ? "1" : "0"}
         data-full-screen={mobileFullScreen || maximized ? "1" : "0"}
@@ -364,7 +420,17 @@ function RemoteChatComputerPanel({
             conversationId={chatId}
             variant="overlay"
             cleanBrowser
-            browserSessionId={browserSession?.conversationId === (chatId || null) ? browserSession.sessionId : null}
+            browserSessionId={liveStatus === "live" && browserSession?.conversationId === (chatId || null) ? browserSession.sessionId : null}
+            browserReview={browserReview}
+            allowFind={!agentNavigating && !handoffActive && !loginHandoff}
+            browserWorkspace={browserWorkspace && !handoffActive && !loginHandoff ? {
+              owner: browserWorkspace.owner,
+              onUse: links => {
+                const error = browserWorkspace.onUse(links)
+                if (!error) setMaximized(false)
+                return error
+              },
+            } : undefined}
             onBrowserModeChange={setBrowserMode}
             maximized={maximized}
             onToggleMaximize={() => setMaximized((value) => !value)}
@@ -372,7 +438,9 @@ function RemoteChatComputerPanel({
             liveStatus={liveStatus}
             initialDock={initialDock}
             navigateUrl={navigateUrl}
-            autoNavigate={!agentNavigating && lastManualNavigation.current !== `${chatId}:${navigateUrl}`}
+            sourceVisit={sourceVisit}
+            onReturnToReader={onReturnToReader}
+            autoNavigate={!agentNavigating && (!tabVisit || (!handoffActive && !loginHandoff && !browserReview)) && lastManualNavigation.current !== `${chatId}:${navigateUrl}`}
             onAutoNavigationAttempt={() => { lastManualNavigation.current = `${chatId}:${navigateUrl}` }}
           >
             {pane}

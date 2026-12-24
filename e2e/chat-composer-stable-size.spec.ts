@@ -37,6 +37,7 @@ const catalogModels = [
 ]
 
 const chat = {
+  userId: user.id,
   id: "composer-size-chat",
   title: "Composer size QA",
   model: model.name,
@@ -239,20 +240,27 @@ test("desktop composer keeps the approved width across text, attachment, tool, a
   await page.goto("/agentes", { waitUntil: "domcontentloaded", timeout: 120_000 })
   await expect(page.getByTestId("chat-composer-surface")).toBeVisible({ timeout: 120_000 })
 
+  // A legacy, accountless full-access selection must not authorize this account.
+  const access = page.getByTestId("composer-permission-chip")
+  await expect(access).toHaveAttribute("data-level", "default")
+  await access.click()
+  await page.locator('[data-permission-level="full"]').click()
+  await expect(access).toHaveAttribute("data-level", "full")
   const approved = await composerMetrics(page)
-  expect(approved.width).toBeGreaterThan(764)
-  expect(approved.width).toBeLessThan(772)
-  expect(approved.height).toBeGreaterThan(108)
-  expect(approved.height).toBeLessThan(116)
+  // Wide workspaces share 69.5vw (up to 65rem) between the transcript and the composer.
+  expect(approved.width).toBeGreaterThan(999)
+  expect(approved.width).toBeLessThan(1002)
+  expect(approved.height).toBeGreaterThan(184)
+  expect(approved.height).toBeLessThan(188)
   expect(approved.borderTopWidth).toBe("1px")
-  expect(approved.borderRadius).toBe("20px")
+  expect(approved.borderRadius).toBe("32px")
   expect(approved.backgroundColor).toBe("rgb(255, 255, 255)")
   expect(approved.backdropFilter).toBe("none")
   expect(approved.beforeContent).toBe("none")
   expect(approved.modelBackgroundColor).toBe("rgba(0, 0, 0, 0)")
   expect(approved.modelBorderColor).toBe("rgba(0, 0, 0, 0)")
   expect(approved.textareaOutlineStyle).toBe("none")
-  expect(approved.placeholder).toBe("Escribe un mensaje…")
+  expect(approved.placeholder).toBe("Escribe un mensaje a SiraGPT…")
   expect(approved.permissionLabel).toBe("")
   expect(approved.permissionAria).toBe("Permisos: Acceso completo")
   expect(approved.permissionTitle).toBe("Acceso completo")
@@ -306,7 +314,9 @@ test("desktop composer keeps the approved width across text, attachment, tool, a
   expect(multiline.height).toBeGreaterThan(approved.height)
   expect(multiline.stacked).toBe(true)
   expect(multiline.modelBelowText).toBe(true)
-  expect(multiline.modelBottomGap).toBeLessThanOrEqual(16)
+  // The larger send target centers the model label 21 px above the border.
+  expect(multiline.modelBottomGap).toBeGreaterThanOrEqual(19)
+  expect(multiline.modelBottomGap).toBeLessThanOrEqual(23)
 
   await page.evaluate(() => {
     window.dispatchEvent(new CustomEvent("sira:reuse-attachment", {
@@ -337,7 +347,7 @@ test("desktop composer keeps the approved width across text, attachment, tool, a
   })
   await page.goto("/agentes?id=composer-size-chat", { waitUntil: "domcontentloaded", timeout: 120_000 })
   await expect(page.getByTestId("chat-composer-surface")).toBeVisible({ timeout: 120_000 })
-  await expect.poll(async () => (await composerMetrics(page)).width).toBeGreaterThan(764)
+  await expect.poll(async () => (await composerMetrics(page)).width).toBeGreaterThan(999)
   const inConversation = await composerMetrics(page)
   expectSameComposerWidth(inConversation, approved)
 })
@@ -442,7 +452,7 @@ test("context popover and model menu with effort submenu use real data", async (
   await expect(fastToggle).toHaveAttribute("aria-pressed", "false")
   await fastToggle.click()
   await expect(fastToggle).toHaveAttribute("aria-pressed", "true")
-  await expect.poll(() => page.evaluate(() => localStorage.getItem("sira.composer.fast"))).toBe("1")
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("sira.composer.session:v2:composer-size-user") || "{}").fast)).toBe(true)
   await page.screenshot({ path: "test-results/composer-toolbar.png", clip: await page.locator('[data-testid="chat-composer-surface"]:visible').last().boundingBox() || undefined })
 
   await page.reload({ waitUntil: "domcontentloaded" })
@@ -455,7 +465,9 @@ test("composer popovers remain inside a mobile viewport", async ({ page }) => {
   await mockChatApi(page, state)
 
   await page.goto("/agentes?id=composer-size-chat", { waitUntil: "domcontentloaded", timeout: 120_000 })
-  await page.getByTestId("composer-context-trigger").press("Enter")
+  const contextTrigger = page.getByTestId("composer-context-trigger")
+  await expect(contextTrigger).toBeVisible({ timeout: 120_000 })
+  await contextTrigger.press("Enter")
   const contextMenu = page.getByTestId("composer-context-menu")
   await expect(contextMenu).toBeVisible({ timeout: 120_000 })
 
@@ -493,8 +505,8 @@ test("conversation content rail aligns with the composer on desktop, narrow pane
   await expect(page.getByTestId("chat-composer-surface")).toBeVisible({ timeout: 120_000 })
 
   const desktop = await conversationAlignmentMetrics(page)
-  expect(desktop.composerWidth).toBeGreaterThan(764)
-  expect(desktop.composerWidth).toBeLessThan(772)
+  expect(desktop.composerWidth).toBeGreaterThan(999)
+  expect(desktop.composerWidth).toBeLessThan(1002)
   await expectConversationAlignedWithComposer(page)
 
   // Sidebar/panel width changes must recenter the shared rail in its pane.
@@ -503,6 +515,52 @@ test("conversation content rail aligns with the composer on desktop, narrow pane
 
   await page.setViewportSize({ width: 390, height: 844 })
   await expectConversationAlignedWithComposer(page)
+})
+
+// In a long chat with formulas every key restyled the whole page: 0.5-1 s per
+// key in Chrome on a slow computer and up to 9 s in Safari.
+test("typing restyles the composer, not the conversation", async ({ page, browser }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await mockChatApi(page, { hasConversation: true })
+  await page.goto("/agentes?id=composer-size-chat", { waitUntil: "domcontentloaded", timeout: 120_000 })
+
+  const textarea = page.locator('[data-testid="chat-composer-surface"]:visible textarea').last()
+  await expect(textarea).toBeVisible({ timeout: 120_000 })
+  await expect(page.locator(".chat-message-scroll-content")).toContainText("Párrafo 28.")
+  await textarea.click()
+  await page.keyboard.type("hola ")
+  await page.waitForTimeout(500)
+  await page.evaluate(() => {
+    const page = window as typeof window & { styleTagWrites: number }
+    page.styleTagWrites = 0
+    new MutationObserver((records) => {
+      page.styleTagWrites += records.filter(({ target }) => target.nodeName === "STYLE").length
+    }).observe(document, { subtree: true, childList: true, characterData: true })
+  })
+
+  const restyledBy = async (key: string) => {
+    await browser.startTracing(page, { categories: ["devtools.timeline"] })
+    await page.keyboard.press(key)
+    await page.waitForTimeout(250)
+    const trace = JSON.parse((await browser.stopTracing()).toString()) as {
+      traceEvents: Array<{ name: string; args?: { elementCount?: number } }>
+    }
+    return trace.traceEvents
+      .filter((event) => event.name === "UpdateLayoutTree")
+      .reduce((total, event) => total + (event.args?.elementCount ?? 0), 0)
+  }
+
+  const letters: number[] = []
+  for (const key of "bueno") letters.push(await restyledBy(key))
+  const newLine = await restyledBy("Shift+Enter")
+  await expect(textarea).toHaveValue("hola bueno\n")
+
+  const median = [...letters].sort((a, b) => a - b)[2]
+  expect.soft(median, `elements restyled by each letter: ${letters.join(", ")}`).toBeLessThan(100)
+  expect.soft(newLine, "elements restyled by a new line").toBeLessThan(200)
+  // Chrome compares the rules and forgives this one; Safari restyles the page.
+  const styleTagWrites = await page.evaluate(() => (window as typeof window & { styleTagWrites: number }).styleTagWrites)
+  expect.soft(styleTagWrites, "<style> tags written while typing").toBe(0)
 })
 
 test("conversation reaches the composer edge and the return pill reserves no row", async ({ page }) => {
@@ -561,10 +619,11 @@ for (const viewport of [
     await page.getByRole("button", { name: "Adjuntar archivos y herramientas" }).press("Enter")
 
     const toolsMenu = page.getByRole("menu", { name: "Adjuntar archivos y herramientas" })
-    for (const label of ["Subir documento", "Imágenes", "Voz", "Video", "Música", "Memoria"]) {
+    for (const label of ["Subir documento", "Voz", "Video", "Música", "Memoria"]) {
       await expect(toolsMenu.getByText(label, { exact: true })).toBeVisible()
     }
     for (const retiredLabel of [
+      "Imágenes",
       "Trabajo",
       "Trabajo activo",
       "Planifica, ejecuta y entrega archivos",

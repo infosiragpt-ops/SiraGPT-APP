@@ -1,6 +1,3 @@
-export type ImageAspectRatio = "1:1" | "2:3" | "3:2" | "3:4" | "9:16" | "4:3" | "16:9"
-export type ImageGenerationCount = 1 | 2 | 3 | 4 | 5
-export type ImageQuality = "512px" | "1K" | "2K" | "4K"
 export type VideoResolution = "480p" | "720p" | "1080p"
 export type VideoAspectRatio = "auto" | "16:9" | "9:16" | "1:1" | "4:3" | "3:4" | "21:9"
 export type VideoDuration = number
@@ -21,18 +18,6 @@ export type MediaAspectRatioOption<T> = {
   visibleByDefault?: boolean
 }
 
-export const IMAGE_ASPECT_RATIO_OPTIONS: ReadonlyArray<MediaAspectRatioOption<ImageAspectRatio>> = [
-  { value: "1:1", label: "Square", ratio: "1:1", className: "h-7 w-7", visibleByDefault: true },
-  { value: "2:3", label: "Portrait", ratio: "2:3", className: "h-8 w-[22px]", visibleByDefault: true },
-  { value: "3:2", label: "Landscape", ratio: "3:2", className: "h-[22px] w-8", visibleByDefault: true },
-  { value: "3:4", label: "Portrait", ratio: "3:4", className: "h-8 w-6", visibleByDefault: true },
-  { value: "4:3", label: "Classic", ratio: "4:3", className: "h-6 w-8" },
-  { value: "9:16", label: "Story", ratio: "9:16", className: "h-8 w-[18px]" },
-  { value: "16:9", label: "Wide", ratio: "16:9", className: "h-[18px] w-9", visibleByDefault: true },
-]
-
-export const IMAGE_QUALITY_OPTIONS: readonly ImageQuality[] = ["512px", "1K", "2K", "4K"]
-export const IMAGE_COUNT_OPTIONS: readonly ImageGenerationCount[] = [1, 2, 3, 4, 5]
 export const VIDEO_RESOLUTION_OPTIONS: readonly VideoResolution[] = ["480p", "720p", "1080p"]
 export const VIDEO_ASPECT_RATIO_OPTIONS: ReadonlyArray<MediaAspectRatioOption<VideoAspectRatio>> = [
   { value: "auto", label: "Auto", ratio: "Auto", className: "h-6 w-6", visibleByDefault: true },
@@ -67,8 +52,6 @@ export const MUSIC_STYLE_PROFILES: Readonly<Record<MusicStyle, { label: string; 
 }
 
 export const VOICE_COMPOSER_PLACEHOLDER = "Escribe el texto que quieres convertir en voz"
-export const DEFAULT_IMAGE_MODEL = ""
-export const DEFAULT_IMAGE_PROVIDER = "OpenAI"
 export const DEFAULT_VIDEO_MODEL = ""
 export const DEFAULT_VIDEO_DURATION: VideoDuration = 8
 
@@ -81,17 +64,6 @@ type MediaModelEntry = {
   isActive?: unknown
   virtual?: unknown
   id?: unknown
-}
-
-export function providerForMediaModel(modelName: string, fallback = DEFAULT_IMAGE_PROVIDER): string {
-  const value = String(modelName || "").toLowerCase()
-  if (value.includes("deepseek")) return "DeepSeek"
-  if (value.includes("openrouter")) return "DeepSeek"
-  if (value.includes("seedream")) return "OpenAI"
-  if (value.includes("google") || value.includes("imagen") || value.includes("gemini") || value.includes("veo")) return "Google"
-  if (value.includes("kling")) return "Kling"
-  if (value.includes("openai") || value.includes("dall") || value.includes("gpt-image")) return "OpenAI"
-  return fallback
 }
 
 export function isImageModelEntry(model: MediaModelEntry | null | undefined): boolean {

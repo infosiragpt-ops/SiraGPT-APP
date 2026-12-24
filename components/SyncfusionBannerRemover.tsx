@@ -65,15 +65,13 @@ export function SyncfusionBannerRemover() {
         'div[class*="e-dlg"]',
       ];
 
-      selectors.forEach(selector => {
-        const elements = document.querySelectorAll(selector);
-        elements.forEach((element) => {
-          if (isAppOwned(element)) return;
-          const text = element.textContent?.toLowerCase() || '';
-          if (isSyncfusionNag(text)) {
-            element.remove();
-          }
-        });
+      // One search of the page for all of them, not one search each.
+      document.querySelectorAll(selectors.join(',')).forEach((element) => {
+        if (isAppOwned(element)) return;
+        const text = element.textContent?.toLowerCase() || '';
+        if (isSyncfusionNag(text)) {
+          element.remove();
+        }
       });
 
       // Also remove any Syncfusion backdrop/overlay elements.
@@ -121,8 +119,10 @@ export function SyncfusionBannerRemover() {
     // (2s) for banners that mutate in place without adding nodes.
     const interval = setInterval(removeBanner, 2000);
 
-    // Also run on various events that might trigger modals
-    const events = ['click', 'focus', 'mousedown', 'keydown'];
+    // Also run on various events that might trigger modals. Not on keydown:
+    // it searched the whole page for each key typed in a long chat, and the
+    // observer above already removes a banner as soon as it appears.
+    const events = ['click', 'focus', 'mousedown'];
     const eventHandler = () => setTimeout(removeBanner, 50);
     events.forEach(event => document.addEventListener(event, eventHandler, true));
 

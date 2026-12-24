@@ -34,6 +34,15 @@ try { Ajv = require('ajv'); } catch (_) { Ajv = null; }
 const ajv = Ajv ? new Ajv({ allErrors: true, strict: false, coerceTypes: true }) : null;
 const validatorCache = new Map();
 const { recordSkillRun } = require('./skill-prompt-sandbox');
+const { WEB_TOOLS } = require('../computer/browser-policy');
+
+// Match the bundled public lookup skills by operation. A blanket network
+// capability filter would also remove local text and attachment workflows.
+const PUBLIC_LOOKUPS = new Set([...WEB_TOOLS, 'openalex_search', 'crossref_verify', 'weather', 'sunat_peru']);
+function webSkillBlocked(ctx, id, args) {
+  return ctx?.disableWebSearch === true &&
+    (PUBLIC_LOOKUPS.has(id) || (id === 'summarize' && Boolean(args?.url)));
+}
 
 const SKILLS_DISABLED = ['0', 'off', 'false', 'no'].includes(
   String(process.env.SIRAGPT_SKILLS_IN_CHAT || '').trim().toLowerCase()
@@ -145,9 +154,8 @@ function listSkillDescriptors(ctx = {}, d = null, pluginSkills = null) {
   const map = buildSkillsCatalog(d, pluginSkills).skills;
   if (!D || !map) return [];
   const allowed = normalizeAllowedSkillIds(ctx.allowedSkillIds);
-  const candidates = allowed
-    ? [...map.values()].filter((skill) => allowed.has(String(skill.id)))
-    : [...map.values()];
+  const candidates = [...map.values()].filter(skill =>
+    (!allowed || allowed.has(String(skill.id))) && !webSkillBlocked(ctx, skill.id));
   try {
     const pol = D.createPolicy({
       mode: policyModeForClearance(ctx.clearance),
@@ -219,7 +227,7 @@ async function runSkill(skillId, args, ctx = {}, d = null, pluginSkills = null) 
     return outcome;
   }
   const allowed = normalizeAllowedSkillIds(ctx.allowedSkillIds);
-  if (allowed && !allowed.has(id)) {
+  if ((allowed && !allowed.has(id)) || webSkillBlocked(ctx, id, args)) {
     const outcome = { ok: false, skillId: id, error: `skill_not_allowed: ${id}` };
     emitSkillRun(ctx, outcome);
     return outcome;
@@ -463,6 +471,7 @@ function buildRunSkillTool(opts = {}, d = null) {
     execute: async (callArgs, runCtx) => {
       const a = callArgs || {};
       const executionCtx = { ...ctx, ...(runCtx || {}), ...(allowedSkillIds ? { allowedSkillIds } : {}) };
+      if (ctx.disableWebSearch) executionCtx.disableWebSearch = true;
       return runSkill(a.skillId, a.args || {}, executionCtx, d, opts.pluginSkills);
     },
     __skillRunner: true,
@@ -511,6 +520,7 @@ function buildRunSkillPipelineTool(opts = {}, d = null) {
       const a = callArgs || {};
       const allowedSkillIds = single.__allowedSkillIds;
       const executionCtx = { ...(opts.ctx || {}), ...(runCtx || {}), ...(allowedSkillIds ? { allowedSkillIds } : {}) };
+      if (opts.ctx?.disableWebSearch) executionCtx.disableWebSearch = true;
       return runSkillPipeline(a.steps || [], executionCtx, d, opts.pluginSkills, { continueOnError: a.continueOnError === true });
     },
     __skillRunner: true,

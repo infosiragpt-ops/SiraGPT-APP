@@ -112,6 +112,7 @@ const DISCIPLINES = Object.freeze([
     aliases: ['business', 'management', 'economics', 'economia', 'administracion', 'gestion empresarial', 'finance', 'finanzas'],
     keywords: [
       ['business', 3], ['empresa', 3], ['management', 3], ['gestion', 3], ['administracion', 3],
+      ['gestion administrativa', 4], ['administrativa', 3], ['administrativo', 3], ['administrative', 3],
       ['economics', 4], ['economia', 4], ['finance', 4], ['finanzas', 4], ['marketing', 3],
       ['productivity', 3], ['productividad', 3], ['entrepreneurship', 4], ['emprendimiento', 4],
     ],

@@ -23,29 +23,28 @@ describe("media-understanding routing (source contract)", () => {
 
   it("decides the media turn before any tool mode and before classifyIntent", () => {
     const send = between("const handleSend = async () => {", "const handleGmailCommand = async")
-    const decided = send.indexOf("const mediaUnderstandingTurn = !codingWorkspace")
+    const decided = send.indexOf("const mediaUnderstandingTurn = !researchCommand && !codingWorkspace")
     assert.ok(decided > 0, "handleSend must compute mediaUnderstandingTurn")
     assert.match(
       send,
-      /const mediaFollowupFiles = !codingWorkspace && composerFiles\.length === 0\s*\? resolveMediaFollowupFiles\(msg, currentChat\?\.messages \|\| \[\]\)/,
+      /const mediaFollowupFiles = !researchCommand && !summarizing && !codingWorkspace && composerFiles\.length === 0\s*\? resolveMediaFollowupFiles\(msg, currentChat\?\.messages \|\| \[\]\)/,
     )
-    assert.match(send, /const mediaUnderstandingTurn = !codingWorkspace\s*&& \(mediaFollowupFiles\.length > 0 \|\| isMediaUnderstandingTurn\(msg, composerFiles\)\);/)
+    assert.match(send, /const mediaUnderstandingTurn = !researchCommand && !codingWorkspace\s*&& \(mediaFollowupFiles\.length > 0 \|\| isMediaUnderstandingTurn\(msg, composerFiles\)\);/)
 
     const freePreview = send.indexOf("const activeFreePreviewTool = isFreePlan && !mediaUnderstandingTurn")
-    const imagePreflight = send.indexOf("if ((isImageGenerationActive || chatType === 'image') && !mediaUnderstandingTurn) {")
-    const videoSticky = send.indexOf("if ((isVideoGenerationActive || chatType === 'video') && !mediaUnderstandingTurn) {")
-    const voice = send.indexOf("if (isVoiceGenerationActive && !mediaUnderstandingTurn) {")
-    const music = send.indexOf("if (isMusicGenerationActive && !mediaUnderstandingTurn) {")
+    const videoSticky = send.indexOf("if ((isVideoGenerationActive || chatType === 'video') && !mediaUnderstandingTurn && !pictureTurn) {")
+    const voice = send.indexOf("if (isVoiceGenerationActive && !mediaUnderstandingTurn && !pictureTurn) {")
+    const music = send.indexOf("if (isMusicGenerationActive && !mediaUnderstandingTurn && !pictureTurn) {")
     const agentLoop = send.indexOf("|| mediaUnderstandingTurn")
-    const earlyAgentTask = send.indexOf("await handleAgentTask(msg, filesToSend, { userMessageAlreadyAdded: false });", agentLoop)
+    const earlyAgentTask = send.indexOf("await handleAgentTask(msg, filesToSend, { userMessageAlreadyAdded: false, idempotencyKey, queuedSkills, turnRevision, onLaunchReceipt })", agentLoop)
     const classify = send.indexOf("await aiService.classifyIntent(")
-    for (const [name, index] of Object.entries({ freePreview, imagePreflight, videoSticky, voice, music, agentLoop, earlyAgentTask, classify })) {
+    for (const [name, index] of Object.entries({ freePreview, videoSticky, voice, music, agentLoop, earlyAgentTask, classify })) {
       assert.ok(index > 0, `missing ${name}`)
     }
-    assert.ok(decided < freePreview && freePreview < imagePreflight, "the media decision gates the premium preview and image-model preflight")
-    assert.ok(imagePreflight < videoSticky && videoSticky < voice && voice < music, "sticky Video/Voz/Música chips cannot claim a media turn")
+    assert.ok(decided < freePreview && freePreview < videoSticky, "the media decision gates the premium preview")
+    assert.ok(videoSticky < voice && voice < music, "sticky Video/Voz/Música chips cannot claim a media turn")
     assert.ok(music < agentLoop && agentLoop < earlyAgentTask && earlyAgentTask < classify, "media turns reach handleAgentTask before classifyIntent")
-    assert.match(send, /const shouldStartAgenticLoopImmediately = shouldUseWorkModeAgent\s*\|\| mediaUnderstandingTurn/)
+    assert.match(send, /const shouldStartAgenticLoopImmediately = goalCommand \|\| shouldUseWorkModeAgent\s*\|\| mediaUnderstandingTurn/)
   })
 
   it("sends recordings beside a video/image intent to the agent task instead of the image-only toast", () => {
@@ -57,7 +56,7 @@ describe("media-understanding routing (source contract)", () => {
     assert.ok(handOff > 0 && toast > handOff, "the media hand-off must run before the image-only toast")
     assert.match(
       guard.slice(handOff, toast),
-      /await handleAgentTask\(msg, filesToSend, \{\s*userMessageAlreadyAdded: true,\s*assistantMessageId: assistantPlaceholder\.id,\s*\}\);\s*markQueuedSendSucceeded\(\);\s*return;/,
+      /if \(await handleAgentTask\(msg, filesToSend, \{\s*queuedSkills,\s*turnRevision,\s*onLaunchReceipt,\s*userMessageAlreadyAdded: true,\s*assistantMessageId: assistantPlaceholder\.id,\s*idempotencyKey,\s*\}\)\) markQueuedSendSucceeded\(\);\s*return;/,
     )
   })
 
@@ -74,7 +73,7 @@ describe("media-understanding routing (source contract)", () => {
       source,
       /const wantsVideo = shouldAutoActivateVideoGeneration\(input\)\s*&& !composerHasMediaAttachment\s*&& !draftIsMediaUnderstanding;/,
     )
-    const autoMode = between("const autoModeActivationRef = React.useRef", "React.useEffect(() => {\n    setActiveSearchActivityId(null);")
+    const autoMode = between("const autoModeActivationRef = React.useRef", "autoModeActivationRef.current = { mode: 'voice', input: draft };")
     const skip = autoMode.indexOf("if (draftIsMediaUnderstanding) return;")
     const decide = autoMode.indexOf("const decision = detectComposerAutoMode(draft, { attachments: uploadedFiles as any });")
     assert.ok(skip > 0 && decide > skip, "the auto mode skips media drafts before classifying")

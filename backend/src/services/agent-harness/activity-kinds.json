@@ -1,0 +1,38 @@
+{
+  "search": [
+    "web_search", "search_web", "academic_search", "rag_retrieve", "scientific_search", "search_docs",
+    "x_search"
+  ],
+  "browse": [
+    "web_fetch", "browser_navigate", "computer_navigate", "browse_web", "read_web_page", "browse_page",
+    "read_url", "web_extract"
+  ],
+  "memory": ["memory_read_topic", "memory_search", "memory_write", "memory_forget", "workspace_memory"],
+  "history": ["chat_history_search", "session_history", "session_search", "session_list"],
+  "connection": ["connector_search"],
+  "read": [
+    "read_file", "list_files", "list_dir", "read_document", "search_files", "view_file", "grep", "glob",
+    "search_code", "get_symbol", "project_read", "project_list", "ws_read", "ws_glob", "ws_grep",
+    "sandbox_read", "inspect_document", "github_repo_read", "github_repo_list", "codex_read_file",
+    "docintel_analyze", "docintel_retrieve", "docintel_extract_tables", "docintel_compare"
+  ],
+  "edit": [
+    "write_file", "edit_file", "apply_patch", "edit_document", "replace_in_file", "project_write",
+    "project_edit", "ws_write", "ws_edit", "ws_delete", "ws_move", "sandbox_write", "sandbox_patch",
+    "document_edit", "office_edit", "github_repo_write", "codex_write_file", "add_slide",
+    "set_slide_background", "set_text_format", "insert_shape", "insert_textbox", "set_range", "fill_formula",
+    "set_slide_notes"
+  ],
+  "document": [
+    "create_document", "create_presentation", "presentation", "spreadsheet", "document_pipeline", "pdf",
+    "create_pptx"
+  ],
+  "compute": [
+    "execute_python", "python_exec", "python", "code_sandbox", "sandbox_exec", "bash", "shell", "execute_bash",
+    "run_javascript", "project_exec", "github_repo_exec", "sandbox_bash", "bash_exec"
+  ],
+  "verify": [
+    "run_tests", "verify_artifact", "render_preview", "project_preview_status", "project_changes",
+    "project_pull_request_checks", "verify_visual", "static_checks"
+  ]
+}

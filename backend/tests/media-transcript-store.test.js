@@ -481,6 +481,7 @@ test('the C5 fields round-trip through the sidecar, which stays version 1', asyn
   assert.deepEqual(back.embeddedSubtitles.segments, [{ start: 1, end: 2, text: 'Hello.' }]);
   assert.deepEqual(back.onScreenText, [{ start: 3, end: 30, text: 'Tema 3', confidence: 0.91 }]);
   assert.equal(back.cleanup.echoes, 1);
+  assert.equal(back.sourceMedia, undefined, 'only audio extracted from a video says so');
   // The formatter accepts the loaded shape directly.
   assert.match(fmt.renderText(back, { now: NOW }), /\nCalidad: media\n/);
 });
@@ -539,4 +540,65 @@ test('purgeMediaTranscript also removes the checkpoint directory its pointer nam
   fs.writeFileSync(path.join(root, 'f6.ckpt.json'), JSON.stringify({ version: 1, fileId: 'f6', userId: 'u1', dir: '../../etc' }));
   assert.deepEqual(await store.purgeMediaTranscript('f6', { root, checkpointRoot: ckptRoot }), { sidecar: false, clip: false });
   assert.equal(fs.existsSync(path.join(root, 'f6.ckpt.json')), false, 'the bad pointer itself is removed');
+});
+
+test('audio the browser extracted from a video keeps sourceMedia: video through the sidecar', async (t) => {
+  const root = tmpRoot(t);
+  const { sidecar } = await store.writeSidecar({ fileId: 'f9', userId: 'u1', result: { ...RESULT, sourceMedia: 'video', sourceName: 'Clase\u0000 3.mp4' } }, { root, now: NOW });
+  assert.equal(sidecar.sourceMedia, 'video');
+  assert.equal(sidecar.sourceName, 'Clase 3.mp4');
+  const back = store.normalizeSidecar(await store.readSidecar('f9', { root }));
+  assert.equal(back.sourceMedia, 'video');
+  assert.equal(back.sourceName, 'Clase 3.mp4');
+  const { sidecar: other } = await store.writeSidecar({ fileId: 'f8', userId: 'u1', result: { ...RESULT, sourceMedia: 'cassette' } }, { root, now: NOW });
+  assert.equal(other.sourceMedia, undefined);
+});
+
+test('readMediaAnalysisInfo returns the normalized clientExtracted of the file', async () => {
+  const prisma = { documentAnalysis: { findUnique: async () => ({ userId: 'u1', metadata: { durationSec: 600,
+    clientExtracted: { tier: 'opus', sourceName: 'clase.mp4', sourceSize: 900, sourceType: 'VIDEO/MP4', codec: 'aac', durationSeconds: 600 } } }) } };
+  const info = await store.readMediaAnalysisInfo(prisma, { fileId: 'f1', userId: 'u1' });
+  assert.equal(info.clientExtracted.sourceType, 'video/mp4');
+  assert.equal(info.durationSec, 600);
+  const foreign = await store.readMediaAnalysisInfo(prisma, { fileId: 'f1', userId: 'u2' });
+  assert.equal(foreign.clientExtracted, null);
+});
+
+test('extracted audio keeps sourceMedia: audio + sourceName, and hydrateClientExtractedRows overlays names in one batch query', async (t) => {
+  const root = tmpRoot(t);
+  const { sidecar } = await store.writeSidecar({ fileId: 'fa1', userId: 'u1',
+    result: { ...RESULT, sourceMedia: 'audio', sourceName: 'Audiencia_04.wav' } }, { root, now: NOW });
+  assert.equal(sidecar.sourceMedia, 'audio');
+  assert.equal(sidecar.sourceName, 'Audiencia_04.wav');
+  const back = store.normalizeSidecar(await store.readSidecar('fa1', { root }));
+  assert.equal(back.sourceMedia, 'audio');
+  assert.equal(back.sourceName, 'Audiencia_04.wav');
+
+  let queries = 0;
+  const prisma = {
+    documentAnalysis: {
+      findMany: async () => {
+        queries += 1;
+        return [
+          { fileId: 'f-vid', userId: 'u1', metadata: { clientExtracted: { tier: 'opus', sourceName: 'Clase 3.mp4', sourceSize: 500_000_000, sourceType: 'video/mp4' } } },
+          { fileId: 'f-aud', userId: 'u1', metadata: { clientExtracted: { tier: 'opus', sourceName: 'Entrevista.wav', sourceSize: 80_000_000, sourceType: 'audio/wav' } } },
+          { fileId: 'f-foreign', userId: 'u2', metadata: { clientExtracted: { tier: 'opus', sourceName: 'Ajeno.mp4', sourceSize: 100, sourceType: 'video/mp4' } } },
+        ];
+      },
+    },
+  };
+  const hydrated = await store.hydrateClientExtractedRows(prisma, {
+    userId: 'u1',
+    rows: [
+      { id: 'f-vid', originalName: 'Clase 3.audio.ogg', mimeType: 'audio/ogg' },
+      { id: 'f-aud', originalName: 'Entrevista.audio.ogg', mimeType: 'audio/ogg' },
+      { id: 'f-foreign', originalName: 'raw.ogg', mimeType: 'audio/ogg' },
+    ],
+  });
+  assert.equal(queries, 1);
+  assert.equal(hydrated[0].originalName, 'Clase 3.mp4');
+  assert.equal(hydrated[0].sourceMedia, 'video');
+  assert.equal(hydrated[1].originalName, 'Entrevista.wav');
+  assert.equal(hydrated[1].sourceMedia, 'audio');
+  assert.equal(hydrated[2].originalName, 'raw.ogg', 'foreign metadata is ignored');
 });

@@ -152,12 +152,14 @@ async function searchArticleMeta(query, { maxResults, signal }) {
 async function search(query, { maxResults = 5, signal, locale } = {}) {
   // 1) Solr full-text first.
   const primary = await searchSolr(query, { maxResults, signal, locale });
+  signal?.throwIfAborted();
   if (primary.length > 0) return primary;
   // 2) DOI fallback via ArticleMeta. If anything throws, surface
   //    empty so the adapter advances to the next provider.
   try {
     return await searchArticleMeta(query, { maxResults, signal });
   } catch (_) {
+    signal?.throwIfAborted();
     return [];
   }
 }

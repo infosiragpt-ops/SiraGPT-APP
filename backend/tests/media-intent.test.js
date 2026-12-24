@@ -560,3 +560,111 @@ test('isImageMediaRequest / isImageAttachment are the shared gates for route and
   assert.match('edit the screenshot', _internal.ANY_IMAGE_REF);
   assert.ok(typeof _internal.CREATE_VERB_SOURCE === 'string' && _internal.CREATE_VERB_SOURCE.includes('gener'));
 });
+
+test('buildMediaIntentHint preserves literal quoted lettering and document/brand grounding cues for image tools', () => {
+  const posterIntent = detectMediaIntent('crea un póster para mi cafetería que diga "CAFÉ AURORA" según el manual de marca');
+  assert.equal(posterIntent.kind, 'image');
+  assert.deepEqual(posterIntent.specs.quotedText, ['CAFÉ AURORA']);
+  assert.equal(posterIntent.specs.documentGrounded, true);
+
+  const posterHint = buildMediaIntentHint(posterIntent);
+  assert.match(posterHint, /texto literal en la imagen: incluye exactamente "CAFÉ AURORA"/);
+  assert.match(posterHint, /anclaje documental\/marca detectado/);
+
+  const editBrandIntent = detectMediaIntents('edita esta foto aplicando los colores corporativos del manual de marca y que el letrero diga "ABIERTO"', {
+    hasImageAttachment: true,
+  })[0];
+  assert.equal(editBrandIntent.kind, 'image-edit');
+  assert.deepEqual(editBrandIntent.specs.quotedText, ['ABIERTO']);
+  assert.equal(editBrandIntent.specs.documentGrounded, true);
+
+  const editHint = buildMediaIntentHint(editBrandIntent);
+  assert.match(editHint, /texto literal en la edición: conserva exactamente "ABIERTO"/);
+  assert.match(editHint, /anclaje documental\/marca detectado/);
+
+  // Plain image requests do not emit quotedText or documentGrounded bullets.
+  const plainIntent = detectMediaIntent('crea una imagen de un bosque nevado');
+  assert.equal(plainIntent.specs.quotedText, undefined);
+  assert.equal(plainIntent.specs.documentGrounded, undefined);
+  assert.doesNotMatch(buildMediaIntentHint(plainIntent), /texto literal|anclaje documental/);
+});
+
+test('natural definite-article and deliverable follow-ups capture recent chat image context without claiming standalone creations or document cover requests', () => {
+  const followupPhrases = [
+    'el gato de color celeste',
+    'quiero el gato como portada de Facebook',
+    'el perro con sombrero rojo',
+    'the cat in sky blue',
+    'de color celeste',
+    'como portada de Facebook',
+  ];
+  for (const phrase of followupPhrases) {
+    assert.equal(isImageFollowupCandidate(phrase), true, `candidate: ${phrase}`);
+    assert.equal(
+      classifyImageRequest(phrase, { hasRecentImage: true }).operation,
+      'edit',
+      `with recent image: ${phrase}`
+    );
+    assert.notEqual(
+      classifyImageRequest(phrase, { hasRecentImage: false }).operation,
+      'edit',
+      `without recent image must NOT edit: ${phrase}`
+    );
+  }
+
+  // Standalone creations stay 'generate' even when the chat already has a recent image.
+  for (const fresh of [
+    'crea una imagen de un gato',
+    'crea una imagen anime de un gato',
+    'crea otra imagen de una ciudad',
+    'dibuja un paisaje montañoso',
+  ]) {
+    assert.equal(classifyImageRequest(fresh, { hasRecentImage: true }).operation, 'generate', fresh);
+  }
+
+  // Document-runner cover placement veto stays intact.
+  assert.equal(_internal.documentDeliverableVeto('ponle esta foto al word'), true);
+  assert.notEqual(
+    classifyImageRequest('inserta la imagen en la portada', { hasRecentImage: true }).operation,
+    'edit'
+  );
+});
+
+test('what the model of the turn read in the message wins over the words', () => {
+  const { isImageMediaRequest } = require('../src/services/agents/media-intent');
+  const kinds = (text, options) => detectMediaIntents(text, options).map(({ tool, confidence }) => `${tool}:${confidence}`);
+  // No word of these names a picture, a draw verb or a change.
+  assert.deepEqual(kinds('cuéntame la leyenda del sol y cómo se vería', { picture: 'both' }), ['generate_image:high']);
+  assert.deepEqual(kinds('escribe feliz día mamá arriba', { picture: 'edit' }), ['edit_image:high']);
+  assert.deepEqual(kinds('hazla vertical', { picture: 'edit', hasRecentImage: true }), ['edit_image:high']);
+  assert.deepEqual(kinds('un perro manejando un taxi', { picture: 'draw' }), ['generate_image:high']);
+  // And these do, but an answer in words was wanted.
+  for (const text of ['mejora la foto de mi perfil, ¿qué me recomiendas?', 'cambia el color del logo', 'crea una imagen de un gato']) {
+    for (const picture of ['about', 'words']) assert.deepEqual(kinds(text, { picture, hasImageAttachment: true }), [], `${picture}: ${text}`);
+  }
+  assert.equal(isImageMediaRequest('¿qué te parece?', { picture: 'edit' }), true);
+  assert.equal(isImageMediaRequest('hazla vertical', { picture: 'about' }), false);
+  // Without a verdict, a question about a picture of the chat makes none.
+  for (const text of ['de la imagen qie te di cual es la respuesta correcta?', 'resuelve el ejercicio de la imagen', '¿qué dice la foto?']) {
+    assert.deepEqual(kinds(text, { hasRecentImage: true }), [], text);
+  }
+  // The verdict is only about pictures.
+  assert.deepEqual(kinds('crea un video de un gato', { picture: 'words' }), ['generate_video:high']);
+});
+
+test('the hint of a picture never replaces the words that were also asked for', () => {
+  const [picture] = detectMediaIntents('explícame qué es un volcán con una imagen', { picture: 'both' });
+  assert.match(buildMediaIntentHint(picture), /también pide algo escrito .* escríbelo completo/);
+});
+
+test('a new picture starts from the one in view only when the words say so', () => {
+  const { startsFromPicture } = require('../src/services/agents/media-intent');
+  for (const text of ['escribe un cuento de un gato y dibuja al gato', 'resuelve el ejercicio y haz una imagen de portada', 'crea un poema del mar y una imagen del mar']) {
+    assert.equal(startsFromPicture(text, 'both'), false, text);
+  }
+  for (const text of ['escribe un post y haz un banner con este logo', 'dime un título y ponle un marco a la foto', 'hazme una portada con esta foto y escribe el texto']) {
+    assert.equal(startsFromPicture(text, 'both'), true, text);
+  }
+  // Without a verdict that asks for a new one, the attached picture is worked on as always.
+  assert.equal(startsFromPicture('dibuja un gato', undefined), true);
+});

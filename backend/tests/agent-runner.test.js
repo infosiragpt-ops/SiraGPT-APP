@@ -661,17 +661,28 @@ test('AgentRunner does not say Listo or deliver unverified metadata instead of t
   const client = scriptedClient([
     { toolCalls: [{ name: 'write_file', args: { path: 'outputs/metadatos.json', content: '{"archivo_sav":"NO GENERADO"}' } }] },
   ]);
+  const events = [];
+  let saves = 0;
   const ran = await runAgentRunnerForChat({
     instruction: 'Genera un SAV de SPSS y un Excel con 20 preguntas.',
     client, driver: 'local', maxIterations: 1,
+    onEvent: (event) => events.push(event),
     userId: 'incomplete-delivery-user', chatId: 'incomplete-delivery-chat',
-    saveArtifact: ({ filename }) => ({ id: 'metadata-id', filename, format: 'json', mime: 'application/json', downloadUrl: '/api/agent/artifact/metadata-id' }),
+    saveArtifact: () => { saves += 1; },
   });
   assert.equal(ran.ok, false);
   assert.equal(ran.stoppedReason, 'max_iterations');
   assert.equal(ran.artifacts.length, 0);
   assert.match(ran.summary, /No pude verificar/);
   assert.doesNotMatch(ran.summary, /Listo|Generé el SAV/);
+  assert.equal(saves, 0);
+  const finals = events.filter((event) => event.type === 'final');
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].label, 'Sin verificar');
+  assert.equal(finals[0].verified, false);
+  assert.deepEqual(events.filter((event) => event.type === 'outputs'), [
+    { type: 'outputs', count: 0, names: [], label: 'Sin verificar' },
+  ]);
 });
 
 test('AgentRunner preserves provider failure when a requested SAV and Excel produced no files', async () => {
@@ -827,6 +838,8 @@ test('runAgentRunnerForDocRoute: runner-first result in the doc-route file shape
   assert.equal(result.format, 'pptx');
   assert.equal(result.file.type, 'doc');
   assert.equal(result.file.filename, 'embarazo.pptx');
+  assert.match(result.file.artifactId, /^[a-f0-9]{16}$/);
+  assert.equal(result.file.artifactId, result.artifacts[0].id);
   assert.ok(String(result.file.url).startsWith('/api/agent/artifact/'));
   assert.ok(String(result.content).includes('embarazo'));
   assert.equal(upserts.length, 1, 'artifact persisted for follow-ups');

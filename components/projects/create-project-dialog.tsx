@@ -13,6 +13,7 @@ import { toast } from "sonner"
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
   DialogFooter,
@@ -22,6 +23,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import { projectsService, type Project } from "@/lib/projects-service"
+import { authSessionSignal, captureAuthSession, isAuthSessionCurrent } from "@/lib/authenticated-fetch"
 import { normalizeChatInput, shouldWarnUser } from "@/lib/chat-input-normalize"
 import { cn } from "@/lib/utils"
 
@@ -39,6 +41,12 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: Props) {
   const [folderFiles, setFolderFiles] = React.useState<File[]>([])
   const [submitting, setSubmitting] = React.useState(false)
   const folderInputRef = React.useRef<HTMLInputElement | null>(null)
+  const creation = React.useRef<AbortController | null>(null)
+
+  React.useLayoutEffect(() => () => {
+    creation.current?.abort()
+    creation.current = null
+  }, [open])
 
   React.useEffect(() => {
     if (!open) {
@@ -54,7 +62,7 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: Props) {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
-    if (!canSubmit) return
+    if (!canSubmit || creation.current) return
     const cleanName = normalizeChatInput(name).value.trim()
     const normalizedDesc = normalizeChatInput(description)
     if (shouldWarnUser(normalizedDesc)) {
@@ -64,18 +72,28 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: Props) {
       )
     }
     const cleanDesc = normalizedDesc.value.trim()
+    const request = new AbortController()
+    creation.current = request
+    const signal = AbortSignal.any([request.signal, authSessionSignal()])
+    const identity = captureAuthSession()
     setSubmitting(true)
     try {
       const project = await projectsService.create({
         name: cleanName,
         description: cleanDesc || undefined,
         type: "general",
-      })
+      }, signal)
+      if (signal.aborted || !isAuthSessionCurrent(identity)) return
       onCreated?.(project, useFolder ? folderFiles : undefined)
       onOpenChange(false)
     } catch (err: any) {
+      if (signal.aborted || !isAuthSessionCurrent(identity)) return
       toast.error(err?.message || t("createFailed"))
-      setSubmitting(false)
+    } finally {
+      if (creation.current === request) {
+        creation.current = null
+        setSubmitting(false)
+      }
     }
   }
 
@@ -87,6 +105,7 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: Props) {
             <DialogTitle className="text-[17px] font-semibold tracking-tight">
               {t("createTitle")}
             </DialogTitle>
+            <DialogDescription className="sr-only">{t("knowledgeHint")}</DialogDescription>
           </DialogHeader>
 
           <div className="space-y-4 px-5 py-3">
@@ -125,6 +144,7 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: Props) {
             <button
               type="button"
               data-testid="project-use-folder"
+              disabled={submitting}
               onClick={() => folderInputRef.current?.click()}
               className={cn(
                 "inline-flex items-center gap-2 rounded-md px-1 py-1 text-[13px] text-foreground/80 hover:text-foreground",

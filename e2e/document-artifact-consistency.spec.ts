@@ -110,7 +110,7 @@ async function installFixture(context: BrowserContext, baseURL: string, fixtures
     done: true, finalText: "Versiones editadas de fixture, sin ejecutar un modelo.",
   }
   const chat = {
-    id: chatId, title: "QA tarjetas y visor", model: model.name, createdAt: timestamp, updatedAt: timestamp,
+    id: chatId, userId: user.id, title: "QA tarjetas y visor", model: model.name, createdAt: timestamp, updatedAt: timestamp,
     messages: [
       { id: "qa-user-message", chatId, role: "USER", content: "Comparar documentos sinteticos.", timestamp },
       { id: "qa-originals", chatId, role: "ASSISTANT", content: "Primera version de fixture.", timestamp, files: fixtures.filter(f => f.edition === "original").map(f => ({ type: "doc", format: f.format, filename: f.filename, url: f.url, mime: mime[f.format], size: f.bytes.length })) },
@@ -287,7 +287,11 @@ for (const [name, viewport] of [["desktop", { width: 1440, height: 1000 }], ["mo
     const fixtures = await buildFixtures()
     const evidence = await installFixture(context, baseURL!, fixtures)
     page.on("pageerror", error => evidence.errors.push(error.message))
-    page.on("console", message => { if (message.type() === "error") evidence.errors.push(message.text()) })
+    page.on("console", message => {
+      if (message.type() !== "error") return
+      const { url } = message.location()
+      evidence.errors.push([message.text(), url?.split(/[?#]/)[0]].filter(Boolean).join(" "))
+    })
     await page.setViewportSize(viewport)
     await page.goto("/agentes", { waitUntil: "domcontentloaded", timeout: 120_000 })
     expect(new URL(page.url()).pathname).toBe("/agentes")
@@ -323,6 +327,82 @@ for (const [name, viewport] of [["desktop", { width: 1440, height: 1000 }], ["mo
       await verifyViewer(page, fixtures[0], { keepOpen: true })
       await verifyViewer(page, fixtures[6])
     }
+    expect(evidence.externalRequests).toEqual([])
+    expect(evidence.errors).toEqual([])
+  })
+}
+
+for (const width of [1366, 390]) {
+  test("opens the chosen generated version in the local copy editor at " + width, async ({ page, context, baseURL }, info) => {
+    const fixtures = await buildFixtures()
+    const evidence = await installFixture(context, baseURL!, fixtures)
+    const current = fixtures.find(f => f.format === "docx" && f.edition === "editado")!
+    const first = fixtures.find(f => f.format === "docx" && f.edition === "original")!
+    const sum = sha256(current.bytes)
+    const calls: string[] = []
+    page.on("pageerror", error => evidence.errors.push(error.message))
+    page.on("request", req => {
+      const url = new URL(req.url())
+      if (url.pathname.startsWith("/api/")) calls.push(req.method() + " " + url.pathname + url.search)
+    })
+    await page.setViewportSize({ width, height: width < 700 ? 844 : 950 })
+    await page.goto("/agentes", { waitUntil: "domcontentloaded" })
+    await expect(page.getByTestId("generated-document-card")).toHaveCount(4, { timeout: 120_000 })
+    const shell = page.getByTestId("document-preview-shell")
+    const open = async (doc: Fixture) => {
+      await cardFor(page, doc).getByRole("button", { name: "Ver documento: " + doc.filename, exact: true }).click()
+      await expect(shell).toBeVisible()
+      if (await shell.getAttribute("data-presentation") === "mobile-overlay") {
+        await shell.getByRole("button", { name: "Más opciones" }).click()
+      }
+    }
+    // The first card only has a URL. A viewer must not infer a source ID
+    // from that URL or switch to the other card, even with similar names.
+    await open(first)
+    await expect(page.getByTestId("preview-edit-copy")).toHaveCount(0)
+    if (width < 700) {
+      await expect(page.getByRole("menuitem", { name: "Descargar" })).toBeVisible()
+      await page.keyboard.press("Escape")
+      await expect(page.getByRole("menuitem", { name: "Descargar" })).toHaveCount(0)
+      await expect(shell).toBeVisible()
+    }
+    if (width < 700) await shell.getByRole("button", { name: "Más opciones" }).click()
+    const [sourceDownload] = await Promise.all([
+      page.waitForEvent("download"),
+      width < 700 ? page.getByRole("menuitem", { name: "Descargar" }).click()
+        : shell.getByRole("button", { name: "Descargar", exact: true }).click(),
+    ])
+    expect(sourceDownload.suggestedFilename()).toBe(first.filename)
+    expect(sha256(await readFile(await sourceDownload.path()))).toBe(sha256(first.bytes))
+    await shell.getByRole("button", { name: "Cerrar previsualización", exact: true }).click()
+    await expect(shell).toHaveCount(0)
+    await open(current)
+    const action = page.getByTestId("preview-edit-copy")
+    await expect(action).toBeVisible()
+    if (width < 700) await expect(page.getByRole("menu")).toHaveCSS("opacity", "1")
+    await expect(shell.locator("canvas").first()).toBeVisible()
+    await page.screenshot({ path: info.outputPath("generated-copy-" + width + ".png") })
+    const offset = calls.length
+    await action.click()
+    const editor = page.getByTestId("document-studio")
+    await expect(editor).toBeVisible()
+    await expect(shell).toHaveCount(0)
+    await expect(editor.locator(".studio-file")).toContainText(current.filename)
+    const field = editor.getByTestId("studio-revision")
+    await expect(field).toHaveValue("QA DOCX editado")
+    await field.fill("Versión local independiente")
+    const pending = page.waitForEvent("download")
+    await editor.getByTestId("studio-download").click()
+    const copy = await pending
+    const zip = await JSZip.loadAsync(await readFile(await copy.path()))
+    const xml = await zip.file("word/document.xml")!.async("string")
+    expect(xml).toContain("Versión local independiente")
+    expect(xml).toContain("Contenido sintetico sin datos de usuarios.")
+    expect(xml).not.toContain("QA DOCX original")
+    expect(sha256(current.bytes)).toBe(sum)
+    expect(calls.slice(offset).filter(call => /^GET \/api\/agent\/artifact\/[ab]\d{15}$/.test(call)))
+      .toEqual(["GET /api/agent/artifact/" + current.id])
+    expect(calls.some(call => /^POST .*\/(?:files\/upload|ai\/generate|agent\/task)/.test(call))).toBe(false)
     expect(evidence.externalRequests).toEqual([])
     expect(evidence.errors).toEqual([])
   })

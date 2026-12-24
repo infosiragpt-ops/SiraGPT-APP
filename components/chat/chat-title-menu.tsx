@@ -42,7 +42,7 @@ import { ThinkingIndicator } from "@/components/ui/thinking-indicator"
 import { useChatList } from "@/lib/chat-context-integrated"
 import { readChatFolders, requestChatAction, setComposerPrefill, skillFromChatPrompt } from "@/lib/chat/chat-actions"
 import { removePinnedChatId, setChatPinned, usePinnedChats } from "@/lib/chat/pinned-chats"
-import { startChatWithSkill } from "@/lib/chat/skills-events"
+import { openSkillChat } from "@/lib/chat/skills-events"
 import { writeText as copyTextSafe } from "@/lib/native/clipboard"
 import { cn } from "@/lib/utils"
 
@@ -84,9 +84,11 @@ export type ChatTitleMenuChat = {
 export function ChatTitleMenu({
   chat,
   className,
+  ownerId,
 }: {
   chat: ChatTitleMenuChat | null | undefined
   className?: string
+  ownerId?: string | null
 }) {
   const { renameChat, deleteChat } = useChatList()
   const pinnedIds = usePinnedChats()
@@ -166,10 +168,10 @@ export function ChatTitleMenu({
   }, [chatId])
 
   const convertToSkill = React.useCallback(() => {
-    if (!chatId) return
-    setComposerPrefill(skillFromChatPrompt(title, chatId))
-    startChatWithSkill(SKILL_CREATOR)
-  }, [chatId, title])
+    if (!chatId || !ownerId?.trim()) return
+    setComposerPrefill(skillFromChatPrompt(title, chatId), { ownerId, sourceChatId: chatId, skill: "skill-creator" })
+    openSkillChat(SKILL_CREATOR)
+  }, [chatId, title, ownerId])
 
   const schedule = React.useCallback(() => {
     if (!chatId) return
@@ -314,7 +316,7 @@ export function ChatTitleMenu({
                 <Clock className={MENU_ICON} />
                 Programar
               </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => defer(convertToSkill)} className={MENU_ITEM}>
+              <DropdownMenuItem disabled={!ownerId} onSelect={convertToSkill} className={MENU_ITEM}>
                 <ScrollText className={MENU_ICON} />
                 Convertir en habilidad
               </DropdownMenuItem>

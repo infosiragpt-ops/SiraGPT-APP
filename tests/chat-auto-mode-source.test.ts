@@ -13,21 +13,23 @@ const modelsRoute = fs.readFileSync(
 )
 
 describe("composer auto mode wiring (source contract)", () => {
-  it("runs the deterministic classifier on every draft and flips the matching chip", () => {
-    assert.match(chatInterface, /import \{ detectComposerAutoMode, type ComposerAutoMode \} from "@\/lib\/chat\/composer-auto-mode"/)
+  it("runs the deterministic media classifier on drafts and decides public search at send time", () => {
+    assert.match(chatInterface, /import \{ detectComposerAutoMode, imageSettingsFromText, type ComposerAutoMode \} from "@\/lib\/chat\/composer-auto-mode"/)
     assert.match(chatInterface, /const decision = detectComposerAutoMode\(draft, \{ attachments: uploadedFiles as any \}\)/)
     assert.match(
       chatInterface,
       /if \(shouldAutoActivateVideoGeneration\(draft\)\) return; \/\/ owned by the video effect/,
       "video keeps its own contract-pinned effect",
     )
-    assert.match(chatInterface, /if \(decision\.mode === 'image'\) \{[\s\S]{0,400}setIsImageGenerationActive\(true\);[\s\S]{0,80}setChatType\('image'\);/)
-    assert.match(chatInterface, /setSelectedImageAspectRatio\(imageAspectRatio as ImageAspectRatio\)/)
-    assert.match(chatInterface, /setSelectedImageCount\(imageCount as ImageGenerationCount\)/)
-    assert.match(chatInterface, /setSelectedImageQuality\(imageQuality as ImageQuality\)/)
+    // Pictures switch nothing on: the send reads the words.
+    assert.doesNotMatch(chatInterface, /decision\.mode === 'image'/)
     assert.match(chatInterface, /if \(decision\.mode === 'music'\) \{[\s\S]{0,200}setIsMusicGenerationActive\(true\);/)
     assert.match(chatInterface, /if \(decision\.mode === 'voice'\) \{[\s\S]{0,200}setIsVoiceGenerationActive\(true\);/)
-    assert.match(chatInterface, /if \(decision\.mode === 'web_search'\) \{[\s\S]{0,120}setIsWebSearchActive\(true\);/)
+    const draft = chatInterface.slice(chatInterface.indexOf("const autoModeActivationRef"), chatInterface.indexOf("const handleSend = async ()"))
+    assert.ok(draft.includes("detectComposerAutoMode(draft"))
+    assert.doesNotMatch(draft, /setIsWebSearchActive\(true\)/)
+    assert.match(chatInterface, /detectComposerAutoMode\(rawMsg\)\?\.mode === "web_search"\) \{\s+choices\.webSearchMode = "dedicated"/)
+    assert.match(chatInterface, /webSearchMode: isWebSearchActive \? "dedicated" : undefined/)
   })
 
   it("never overrides a tool the user already chose and flips once per draft", () => {

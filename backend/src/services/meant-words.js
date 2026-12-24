@@ -1,0 +1,51 @@
+'use strict';
+
+/**
+ * The words of a request as they were meant, when the phone's corrector or a
+ * quick thumb changed them. «crea un excel que pueda medir mis ingresos y
+ * gastos» arrived as «crea un excelente que pueda medir mis ingresos y gatos»,
+ * and the chat drew a picture (prod 2026-12-24). Only what leaves no doubt:
+ * «un excelente resumen» and «mis gatos» stay as they are. The browser and the
+ * server read a request the same way; the message on screen keeps its words.
+ */
+
+const WORD_ENDS = '(?![\\wáéíóúñ])';
+// «crea un excelente, que tenga…» asks for the file; «haz un excelente, claro y breve resumen» praises the summary.
+const THEN = `(?=\\s*(?:$|[.;:!?)\\n])|\\s*,\\s*(?:que|para|con|de|donde|por\\s+favor|porfa\\w*|plis|pls|necesito|quiero|debe\\w*|tiene|gracias|that|for|with|to|please|thanks)${WORD_ENDS}|\\s*,\\s*$|\\s+(?:que|para|de|del|con|donde|sobre|por\\s+favor|porfa\\w*|that|to|for|with|of|please)${WORD_ENDS})`;
+const ORDER = '(?:cr[eé]|gen[eé]r|h[aá]z|has(?=me|nos|\\s)|hac|hag|[aá]rm|prep[aá]r|elab[oó]r|dise[nñ]|constru|desarroll|dame|danos|p[aá]s|m[aá]nd|env[ií]|quier|quisier|necesit|make|build|generat|give|need|want)[a-záéíóúñ]*';
+const FILLER = '(?:\\s+(?:por\\s+favor|porfa(?:vor)?|tambi[eé]n|ahora|ya|solo|me|nos|please))*';
+const MONEY = '(?:ingresos?|egresos?|ventas?|compras?|ahorros?|deudas?|presupuestos?|gastos?)';
+
+// What the same letters are when they are no mistake.
+const STATE_RE = /(?:^|\s)(?:est[aáeé]n?|estaban?|qued\S*|sigue[ns]?|encuentran?|conserva\S*|calificaci[oó]n|calificado|nota|de\s+\S+)\s*$/i;
+const COMPANY_RE = /\b(?:la|una|del?)\s+(?:empresa|compa[nñ][ií]a|marca|grupo|cliente|proveedor|firma)\s+$/i;
+const PETS_RE = /\b(?:gastos|refugios?|veterinari[oa]s?|mascotas?|adoptad[oa]s?|adopci[oó]n|perr[oa]s?|animal(?:es)?|vacunas?|razas?|felinos?|cachorros?|croquetas)\b/i;
+const CLAUSE_START_RE = /(?:^|[.,;:!?¿¡\n(«"]\s*|(?:^|\s)(?:yo|y|e|pero|tambi[eé]n|ahora|hola|buenas|oye|ok|s[ií]|no|ya|solo|porque|que|lo|la|los|las|te|le|les)\s+)$/i;
+
+const MEANT = [
+  // «crea un excelente que…»: nothing is excellent there, it is the file.
+  [`(\\b${ORDER}${FILLER}\\s+(?:un|otro|mi|el|este|an?)\\s+(?:nuevo\\s+)?(?:archivo\\s+(?:(?:de|en)\\s+)?)?)excell?ent(?:e|es)?${THEN}`, '$1excel'],
+  // «ponlo en excelente», «un cuadro en formato excelente»; not «está en excelente…».
+  [`(\\ben\\s+(?:un\\s+)?(?:formato\\s+|archivo\\s+)?|(?:lo|la|los|las)\\s+a\\s+(?:un\\s+)?)excelente(?=\\s*(?:$|[.,;:!?)\\n])|\\s+(?:que|para|con|por\\s+favor|porfa\\w*)${WORD_ENDS})`, '$1excel', ({ before }) => STATE_RE.test(before)],
+  // «la empresa Exel», «Exel Logistics» are names.
+  ['\\b(?:exell?|excell|excle|exsel|exzel|e[cs]c?xel|e[cs]?cel)\\b', 'excel', ({ before, word, after }) => COMPANY_RE.test(before) || (/^E/.test(word) && /^\s+[A-ZÁÉÍÓÚ]/.test(after))],
+  ['\\b(?:wrod|owrd|wodr|worrd|wordd|guord)\\b', 'word'],
+  ['\\b(?!necesit|nicecito)n[ei][csz]e[csz]it(o|a|amos|aba|aria)\\b', 'necesit$1'],
+  // «el kero inca» is a cup.
+  ['\\b(?:ki|qi|kui|qu|k|q)ero\\b', 'quiero', ({ before, word }) => /^(?:k|qu)ero$/i.test(word) && !CLAUSE_START_RE.test(before)],
+  ['\\b(?!power[\\s-]?point\\b)(?:p[ao]w?u?er|powe|poer|pwer|powr)\\s?-?(?:point|poin|poit|ponit|pont|pint|poing)\\b', 'powerpoint'],
+  [`(\\b${MONEY}\\s*(?:y|e|o|u|,|/|vs\\.?)\\s*(?:(?:mis|los|sus)\\s+)?)gatos\\b`, '$1gastos', ({ whole }) => PETS_RE.test(whole)],
+  [`\\bgatos(?=\\s*(?:y|e|o|u|,|/|vs\\.?)\\s*(?:(?:mis|los|sus)\\s+)?${MONEY}\\b|\\s+(?:mensuales|fijos|variables|operativos|administrativos|hormiga)\\b)`, 'gastos', ({ whole }) => PETS_RE.test(whole)],
+].map(([pattern, word, isRight]) => ({ pattern: new RegExp(pattern, 'gi'), word, isRight }));
+
+function meantWords(text) {
+  const said = String(text == null ? '' : text);
+  return MEANT.reduce((read, { pattern, word, isRight }) => read.replace(pattern, (match, ...rest) => {
+    const at = rest.findIndex((part) => typeof part === 'number');
+    const offset = rest[at];
+    if (isRight && isRight({ whole: read, word: match, before: read.slice(Math.max(0, offset - 40), offset), after: read.slice(offset + match.length, offset + match.length + 20) })) return match;
+    return word.replace('$1', at > 0 ? rest[0] : '');
+  }), said);
+}
+
+module.exports = { meantWords };

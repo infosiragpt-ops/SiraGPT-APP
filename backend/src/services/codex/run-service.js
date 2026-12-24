@@ -11,6 +11,8 @@
  * emitted exactly once.
  */
 
+const { createHash, randomUUID } = require('node:crypto');
+const { lockOwnedProject } = require('./project-mutation');
 const defaultPrisma = (() => {
   try { return require('../../config/database'); } catch { return null; }
 })();
@@ -26,6 +28,15 @@ const APPROVABLE_PLAN_STATUSES = ['waiting_approval', 'done'];
 const REASONING_EFFORTS = ['low', 'medium', 'high', 'max'];
 const DEFAULT_MAX_CONCURRENT_RUNS = 1;
 const MAX_CONCURRENT_RUNS_HARD_CAP = 32;
+const REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+// Actor and project are server-owned. Keep the existing globally unique
+// column separate from internal keys used by specialists and schedulers.
+function planRequestKeys(userId, projectId, id) {
+  const scope = createHash('sha256').update(JSON.stringify([userId, projectId])).digest('hex');
+  const prefix = `apps-plan-v1:${scope}:${id.toLowerCase()}`;
+  return [prefix + ':0', prefix + ':1'];
+}
 
 class RunServiceError extends Error {
   constructor(code, message, status = 400) {
@@ -77,6 +88,9 @@ async function insertRunGuarded(
   },
 ) {
   const enforce = async (client) => {
+    if (!await lockOwnedProject(client, projectId, data.userId)) {
+      throw new RunServiceError('project_not_found', 'project not found', 404);
+    }
     if (existingWhere) {
       const existing = await client.codexRun.findFirst({ where: existingWhere });
       if (existing) return { row: existing, created: false };
@@ -160,6 +174,10 @@ function publicRun(row) {
     finishedAt: row.finishedAt ?? null,
   };
   if (row.metric) out.metric = publicMetric(row.metric);
+  if (row.mode === 'plan' && row.idempotencyKey?.startsWith('apps-plan-v1:')) {
+    const request = row.idempotencyKey.split(':')[2];
+    if (REQUEST_ID.test(request)) out.clientRequestId = request;
+  }
   return out;
 }
 
@@ -196,7 +214,9 @@ async function createRun({
   reasoningEffort = null,
   planRunId = null,
   autoExecute = false,
+  disableMemory = false,
   idempotencyKey = null,
+  clientRequestId = null,
   departmentPoolId = null,
   swarmTaskId = null,
   db = defaultPrisma,
@@ -215,7 +235,17 @@ async function createRun({
     }
     return normalized;
   };
-  const normalizedIdempotencyKey = normalizeLink(idempotencyKey, 'idempotency_key', 300);
+  // Only server framing may opt a run into automatic continuation. A
+  // client without a receipt must respect the same reserved prefix.
+  if (autonomousRunPolicy.isAutoExecutePrompt(prompt) ||
+      (clientRequestId != null && (typeof clientRequestId !== 'string' || !REQUEST_ID.test(clientRequestId) ||
+        mode !== 'plan' || planRunId || idempotencyKey || swarmTaskId || departmentPoolId))) {
+    throw new RunServiceError('invalid_plan_request', 'invalid plan request', 400);
+  }
+  const requestKeys = clientRequestId ? planRequestKeys(userId, projectId, clientRequestId) : null;
+  const normalizedIdempotencyKey = requestKeys
+    ? requestKeys[disableMemory ? 1 : 0]
+    : normalizeLink(idempotencyKey, 'idempotency_key', 300);
   const requestedDepartmentPoolId = normalizeLink(departmentPoolId, 'department_pool_id');
   const requestedSwarmTaskId = normalizeLink(swarmTaskId, 'swarm_task_id');
   const normalizedReasoningEffort = reasoningEffort == null || String(reasoningEffort).trim() === ''
@@ -229,7 +259,7 @@ async function createRun({
     );
   }
 
-  const project = await prisma.codexProject.findFirst({ where: { id: projectId, userId } });
+  const project = await prisma.codexProject.findFirst({ where: { id: projectId, userId, deletedAt: null } });
   if (!project) throw new RunServiceError('project_not_found', 'project not found', 404);
 
   let planRun = null;
@@ -327,7 +357,7 @@ async function createRun({
     ? autonomousRunPolicy.withAutoExecutePrompt(sourcePrompt)
     : sourcePrompt;
   const existingWhere = normalizedIdempotencyKey
-    ? { projectId, userId, idempotencyKey: normalizedIdempotencyKey }
+    ? { projectId, userId, idempotencyKey: requestKeys ? { in: requestKeys } : normalizedIdempotencyKey }
     : mode === 'build' && planRunId
       ? { projectId, userId, mode: 'build', planRunId }
       : null;
@@ -367,12 +397,23 @@ async function createRun({
     },
   });
   const { row, created } = inserted;
+  if (requestKeys && !created && (
+    row.mode !== mode || row.prompt !== storedPrompt || row.model !== effectiveModel ||
+    row.tier !== effectiveTier || row.reasoningEffort !== effectiveReasoningEffort ||
+    row.idempotencyKey !== normalizedIdempotencyKey
+  )) {
+    throw new RunServiceError('plan_request_conflict', 'the request was already used for a different plan', 409);
+  }
 
   if (created) {
     try {
-      const job = await queue.enqueueCodexRun({ runId: row.id });
+      const { admissionVeto } = require('./user-memory');
+      const veto = await admissionVeto({ userId, prisma, disableMemory, env, planRun, queue });
+      const job = await queue.enqueueCodexRun({ runId: row.id, disableMemory: veto });
       if (job?.id) {
-        await prisma.codexRun.update({ where: { id: row.id }, data: { jobId: String(job.id) } });
+        // A boot sweep or rapid tool approval may already own a new
+        // delivery. Never replace that receipt with this late acknowledgement.
+        await prisma.codexRun.updateMany({ where: { id: row.id, jobId: null }, data: { jobId: String(job.id) } });
       }
     } catch (err) {
       // Leave the row `queued`; boot-recovery re-enqueues stuck rows. Surface a
@@ -418,7 +459,7 @@ async function fanoutCancelledRun({
   abortRun,
   env,
 }) {
-  await queue.cancelQueuedCodexRun(run.id).catch(() => {});
+  await queue.cancelQueuedCodexRun(run.jobId || run.id).catch(() => {});
   try {
     const abort = abortRun || require('./run-processor').abortRun;
     if (typeof abort === 'function') abort(run.id, new Error('codex run cancelled'));
@@ -591,67 +632,99 @@ async function resolveToolPermission({
   db = defaultPrisma,
   queue = runQueue,
   eventStore = eventStoreDefault,
-  clock = () => new Date(),
 }) {
   const prisma = requireDb(db);
-  if (!['allow', 'deny'].includes(decision)) {
-    throw new RunServiceError('invalid_permission_decision', 'decision must be allow or deny', 400);
+  if (!['allow', 'deny', 'review'].includes(decision)) {
+    throw new RunServiceError('invalid_permission_decision', 'invalid permission decision', 400);
   }
-  const run = await prisma.codexRun.findFirst({ where: { id: runId, userId } });
-  if (!run) throw new RunServiceError('run_not_found', 'run not found', 404);
-  if (run.mode !== 'build' || run.status !== 'waiting_approval') {
-    throw new RunServiceError('run_not_waiting_tool_permission', 'build run is not waiting for tool approval', 409);
-  }
-
-  const events = await eventStore.listEvents(run.id, { afterSeq: 0, prisma });
-  const request = [...events].reverse().find(
-    (event) => event?.type === 'tool_permission_required' && event.data?.permissionId === permissionId,
-  );
-  if (!request) throw new RunServiceError('tool_permission_not_found', 'tool permission request not found', 404);
-  const alreadyResolved = events.some(
-    (event) =>
-      event?.type === 'tool_permission_resolved'
-      && event.data?.permissionId === permissionId
-      && Number(event.seq) > Number(request.seq),
-  );
-  if (alreadyResolved) {
-    throw new RunServiceError('tool_permission_already_resolved', 'tool permission was already resolved', 409);
-  }
-
-  await eventStore.appendEvent(
-    run.id,
-    'tool_permission_resolved',
-    {
-      permissionId,
-      toolName: request.data.toolName,
-      bindingHash: request.data.bindingHash,
-      decision,
-    },
-    { prisma },
-  );
-  const flip = await prisma.codexRun.updateMany({
-    where: { id: run.id, userId, status: 'waiting_approval' },
-    data: { status: 'queued', error: null, finishedAt: null },
-  });
-  if (!flip?.count) throw new RunServiceError('tool_permission_race', 'run changed while resolving permission', 409);
-  await eventStore.appendEvent(run.id, 'run_status', { status: 'queued' }, { prisma });
-
-  try {
-    const job = await queue.enqueueCodexRun({
-      runId: run.id,
-      jobId: `${run.id}:permission:${clock().getTime()}`,
-    });
-    if (job?.id) {
-      await prisma.codexRun.update({ where: { id: run.id }, data: { jobId: String(job.id) } });
+  // Only a persisted decision and its queued status can release a tool.
+  // Serialize against cancellation and other tabs on the same run, then
+  // publish and enqueue outside the transaction.
+  const result = await eventStore.commitRunTransition(runId, async tx => {
+    const rows = await tx.$queryRawUnsafe(
+      `SELECT r.id FROM codex_runs r JOIN codex_projects p ON p.id = r."projectId"
+       WHERE r.id = $1 AND r."userId" = $2 AND p."userId" = $2 AND p."deletedAt" IS NULL
+       FOR UPDATE OF r FOR SHARE OF p`, runId, userId,
+    );
+    if (!rows.length) throw new RunServiceError('run_not_found', 'run not found', 404);
+    const run = await tx.codexRun.findFirst({ where: { id: runId, userId } });
+    if (!run) throw new RunServiceError('run_not_found', 'run not found', 404);
+    if (run.mode !== 'build') {
+      throw new RunServiceError('run_not_waiting_tool_permission', 'build run is not waiting for tool approval', 409);
     }
+    // Never look up an arbitrary old permission while the worker waits on
+    // a different one. Large transcripts can exceed a full replay page.
+    const request = await tx.codexEvent.findFirst({
+      where: { runId, type: 'tool_permission_required' }, orderBy: { seq: 'desc' },
+    });
+    if (!request || request.payload?.permissionId !== permissionId) {
+      throw new RunServiceError('tool_permission_not_found', 'tool permission request not found', 404);
+    }
+    const tail = await tx.codexEvent.findMany({
+      where: { runId, seq: { gt: request.seq },
+        type: { in: ['tool_permission_resolved', 'tool_permission_consumed', 'run_status'] } },
+      orderBy: { seq: 'asc' },
+    });
+    const decisions = tail.filter(row => row.type === 'tool_permission_resolved' && row.payload?.permissionId === permissionId);
+    const receipt = decisions[0];
+    const { toolName, bindingHash } = request.payload;
+    const queued = tail.some(row => row.type === 'run_status' && row.payload?.status === 'queued' && row.seq > receipt?.seq);
+    if (run.status !== 'waiting_approval') {
+      // A lost response after a successful commit is a read of the original
+      // receipt. A different answer must never change it or launch another job.
+      if (decisions.length === 1 && queued && receipt.payload.decision === decision &&
+          receipt.payload.toolName === toolName && receipt.payload.bindingHash === bindingHash) {
+        return { value: { run } };
+      }
+      throw new RunServiceError('run_not_waiting_tool_permission', 'build run is not waiting for tool approval', 409);
+    }
+    if (tail.some(row => row.type === 'tool_permission_consumed' ||
+        (row.type === 'run_status' && row.payload?.status !== 'waiting_approval'))) {
+      throw new RunServiceError('tool_permission_already_resolved', 'tool permission was already resolved', 409);
+    }
+    if (decisions.length) {
+      if (decision !== 'review') {
+        throw new RunServiceError('tool_permission_review_required', 'a new permission request is required', 409);
+      }
+      // Older servers could append a decision before crashing or losing
+      // the status race. Issue a new challenge only, never reuse that vote.
+      const renewed = { toolName, bindingHash, permissionId: `${runId}:review:${randomUUID()}`,
+        ...require('./project-hooks').permissionPreview(toolName, request.payload.argsPreview) };
+      return { value: { run }, events: [{ type: 'tool_permission_required', data: renewed }] };
+    }
+    if (decision === 'review') {
+      throw new RunServiceError('tool_permission_still_pending', 'permission request still pending', 409);
+    }
+
+    const jobId = `${run.id}-permission-${request.seq}`;
+    const flip = await tx.codexRun.updateMany({
+      where: { id: run.id, userId, mode: 'build', status: 'waiting_approval' },
+      data: { status: 'queued', jobId, error: null, finishedAt: null },
+    });
+    if (!flip?.count) throw new RunServiceError('tool_permission_race', 'run changed while resolving permission', 409);
+    return {
+      value: { run: { ...run, status: 'queued' }, jobId },
+      events: [
+        { type: 'tool_permission_resolved', data: { permissionId, toolName, bindingHash, decision } },
+        { type: 'run_status', data: { status: 'queued' } },
+      ],
+    };
+  }, { prisma });
+
+  if (!result.jobId) return publicRun(result.run);
+  const fresh = await prisma.codexRun.findUnique({ where: { id: runId } });
+  if (!fresh || fresh.status !== 'queued' || fresh.jobId !== result.jobId) {
+    return publicRun(fresh || result.run);
+  }
+  try {
+    await queue.enqueueCodexRun({ runId, jobId: result.jobId });
   } catch (error) {
     // Keep queued: boot recovery will re-enqueue it.
     if (process.env.NODE_ENV !== 'test') {
       console.warn('[codex run-service] permission resume enqueue failed:', error?.message || error);
     }
   }
-  const fresh = await prisma.codexRun.findUnique({ where: { id: run.id } });
-  return publicRun(fresh || { ...run, status: 'queued' });
+  return publicRun(fresh);
 }
 
 /** True when the project has a queued/running/waiting_approval run. Used by

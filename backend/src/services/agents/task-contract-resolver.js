@@ -21,6 +21,8 @@
 
 const Ajv = require("ajv");
 const addFormats = require("ajv-formats");
+const { composeAbortSignals, throwIfAborted } = require("../../utils/abort-signals");
+const { raceWithSignal } = require("../../utils/async-guard");
 
 const {
   taskContractSchema,
@@ -186,29 +188,15 @@ function resolverTimeoutMs(explicit) {
 }
 
 /**
- * Resolve `promise`, but reject with a timeout error if it does not settle
- * within `ms`. A non-positive / non-finite `ms` disables the cap. The timer
- * is unref'd so it never keeps the process alive, and always cleared.
- */
-function raceWithTimeout(promise, ms) {
-  if (!Number.isFinite(ms) || ms <= 0) return promise;
-  let timer = null;
-  const timeout = new Promise((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`task-contract-resolver timed out after ${ms}ms`)), ms);
-    if (timer && typeof timer.unref === "function") timer.unref();
-  });
-  return Promise.race([promise, timeout]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
-}
-
-/**
  * Resolve a TaskContract for a raw user message.
  *
  * @param {object} args
  * @param {string} args.goal — the user message / task goal
  * @param {OpenAI} [args.openai] — OpenAI client (optional; without it we fall back)
  * @param {string} [args.model="gpt-4o-mini"]
+ * @param {string} [args.provider] — provider behind `openai` (picked models)
+ * @param {boolean} [args.pinned=false] — the user picked `model`: use exactly
+ *   (openai, model), never a remap or another provider
  * @param {string[]} [args.fileIds] — ids of already-uploaded files (passed as hint)
  * @param {function} [args.fallback] — ({goal, fileIds}) => TaskContract
  *
@@ -219,7 +207,7 @@ function raceWithTimeout(promise, ms) {
  *   durationMs: number,
  * }>}
  */
-async function resolveTaskContract({ goal, openai, model = "gpt-4o-mini", fileIds, fallback, timeoutMs, env = process.env, deps = {} }) {
+async function resolveTaskContract({ goal, openai, model = "gpt-4o-mini", provider = null, pinned = false, fileIds, fallback, timeoutMs, env = process.env, deps = {} }) {
   const t0 = Date.now();
   const effTimeoutMs = resolverTimeoutMs(timeoutMs);
   const hint = Array.isArray(fileIds) && fileIds.length > 0
@@ -251,7 +239,7 @@ async function resolveTaskContract({ goal, openai, model = "gpt-4o-mini", fileId
   let effectiveProvider = null;
   let effectiveKey = '';
   try {
-    const picked = pickResolverRuntime({ openai, model, env, deps });
+    const picked = pickResolverRuntime({ openai, model, provider, pinned, env, deps });
     effectiveOpenai = picked.client;
     effectiveModel = picked.model;
     effectiveProvider = picked.provider;
@@ -265,18 +253,34 @@ async function resolveTaskContract({ goal, openai, model = "gpt-4o-mini", fileId
 
   // Try LLM with Structured Outputs first.
   if (effectiveOpenai && typeof effectiveOpenai.chat?.completions?.create === "function" && typeof goal === "string" && goal.trim().length > 0) {
+    // Both response formats share one planning budget. Aborting the same
+    // signal also stops the SDK fetch; racing it keeps compatibility with
+    // shims that do not yet honor cancellation themselves.
+    const deadline = composeAbortSignals([], {
+      timeoutMs: effTimeoutMs,
+      timeoutReason: `task-contract-resolver timed out after ${effTimeoutMs}ms`,
+    });
     try {
-      const request = (responseFormat) => raceWithTimeout(effectiveOpenai.chat.completions.create({
-        model: effectiveModel,
-        temperature: 0,
-        max_tokens: 1400,
-        messages: [
-          { role: "system", content: RESOLVER_SYSTEM_PROMPT },
-          ...fewShotMessages(),
-          { role: "user", content: goal + hint },
-        ],
-        response_format: responseFormat,
-      }), effTimeoutMs);
+      const request = (responseFormat) => {
+        throwIfAborted(deadline.signal);
+        return raceWithSignal(effectiveOpenai.chat.completions.create({
+          model: effectiveModel,
+          temperature: 0,
+          max_tokens: 1400,
+          messages: [
+            { role: "system", content: RESOLVER_SYSTEM_PROMPT },
+            ...fewShotMessages(),
+            { role: "user", content: goal + hint },
+          ],
+          response_format: responseFormat,
+        }, {
+          signal: deadline.signal,
+          // A billing 429 is terminal. Disable opaque SDK retries so the
+          // resolver can record the failure immediately and use its existing
+          // heuristic contract. Only format adaptation is retried below.
+          maxRetries: 0,
+        }), deadline.signal);
+      };
       // OpenAI Structured Outputs (strict json_schema) where the provider
       // takes it; DeepSeek only takes JSON mode (prod 2026-09-29: «400 This
       // response_format type is unavailable now»). Either way ajv validates
@@ -317,6 +321,8 @@ async function resolveTaskContract({ goal, openai, model = "gpt-4o-mini", fileId
         `fail:${effectiveProvider || 'client'}:${status || 'err'}:${String(err?.message || err).slice(0, 80)}`,
         `[task-contract-resolver] LLM resolve failed${effectiveProvider ? ` (${effectiveProvider}:${effectiveModel})` : ''}: ${err?.message || err}`,
       );
+    } finally {
+      deadline.cleanup();
     }
   }
 
@@ -395,7 +401,7 @@ function defaultCreateClient(target, env) {
   if (target.baseURL) opts.baseURL = target.baseURL;
   const timeoutMs = Number.parseInt(env.AGENT_TASK_LLM_TIMEOUT_MS || '', 10);
   opts.timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 60_000;
-  opts.maxRetries = 1;
+  opts.maxRetries = 0;
   const client = new OpenAI(opts);
   if (target.provider === 'OpenAI') {
     try { return require('../ai/openai-sampling-params').wrapOpenAIChatClient(client); } catch (_) { return client; }
@@ -423,8 +429,39 @@ function providerBlockedReason(target, env, { keyHealth, billing }) {
   return null;
 }
 
-function pickResolverRuntime({ openai, model, env = process.env, deps = {} } = {}) {
+// Key behind a picked provider's client, for the dead-key / no-credit memo.
+const PINNED_PROVIDER_KEY_ENV = Object.freeze({
+  OpenAI: 'OPENAI_API_KEY',
+  DeepSeek: 'DEEPSEEK_API_KEY',
+  Gemini: 'GEMINI_API_KEY',
+  xAI: 'XAI_API_KEY',
+  OpenRouter: 'OPENROUTER_API_KEY',
+  Anthropic: 'ANTHROPIC_API_KEY',
+  Cerebras: 'CEREBRAS_API_KEY',
+  Groq: 'GROQ_API_KEY',
+});
+
+function pickResolverRuntime({ openai, model, provider = null, pinned = false, env = process.env, deps = {} } = {}) {
   const d = resolverDeps(deps);
+  if (pinned) {
+    // The user's picked model resolves its own task contract: no remap (a Pro
+    // pick stays Pro) and no ladder of other providers (owner policy,
+    // AGENTS.md §13). Without its client the heuristic contract is used —
+    // local code, not another model.
+    const keyEnv = provider ? PINNED_PROVIDER_KEY_ENV[String(provider)] : null;
+    if (provider && keyEnv) {
+      const blockedReason = providerBlockedReason({ provider: String(provider), apiKeyEnv: keyEnv }, env, d);
+      if (blockedReason && blockedReason !== 'no_key') {
+        return { client: null, model, provider: String(provider), key: '', skipped: `${provider}:${blockedReason}` };
+      }
+    }
+    const resolvedModel = /^deepseek$/i.test(String(provider || ''))
+      ? (String(model || '').replace(/^deepseek\//i, '') || model)
+      : model;
+    return openai
+      ? { client: openai, model: resolvedModel, provider: provider || null, key: keyEnv ? String(env[keyEnv] || '').trim() : '', skipped: null }
+      : { client: null, model: resolvedModel, provider: provider || null, key: '', skipped: 'picked model unavailable' };
+  }
   const baseURL = openai?.baseURL || openai?.client?.baseURL || openai?._options?.baseURL || '';
   const isDeepseek = /(^|\.)deepseek\.com/i.test(String(baseURL));
   const isOpenAINative = Boolean(openai) && (!baseURL || /(^|\.)openai\.com/i.test(String(baseURL)));

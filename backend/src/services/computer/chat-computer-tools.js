@@ -17,15 +17,11 @@ const liveActions = require('./live-actions');
 const { HAS_COMPUTER_POLICY_ES, POLICY_ES } = require('./login-handoff');
 const { createWorkspaceFileApi } = require('./workspace-files');
 const { authorizeComposerTool, composerDeniedResult } = require('../composer-permission');
-const { sanitizeNavigateUrl } = require('./navigate-url');
+const { sanitizeNavigateUrl, publicBrowserAddress, observedAddress } = require('./navigate-url');
 
+const { LIVE_BROWSER_TOOLS } = require('./browser-policy');
 const COMPUTER_TOOL_NAMES = Object.freeze([
-  'computer_screenshot',
-  'computer_click',
-  'computer_type',
-  'computer_scroll',
-  'computer_keypress',
-  'computer_navigate',
+  ...LIVE_BROWSER_TOOLS,
   'computer_list_files',
   'computer_read_file',
   'computer_write_file',
@@ -52,7 +48,9 @@ function buildNavigateTool({ userId, conversationId, env }) {
     async execute(args = {}, ctx = {}) {
       let url;
       try {
-        url = sanitizeNavigateUrl(args.url || args.href);
+        const input = args.url || args.href;
+        url = typeof input === 'string' && publicBrowserAddress(sanitizeNavigateUrl(input, env));
+        if (!url) return { ok: false, error: 'invalid_url', message: 'Usa una dirección pública sin datos privados.' };
       } catch (err) {
         return { ok: false, error: 'invalid_url', message: (err && err.publicMessage) || 'computer_navigate requiere una URL http(s).' };
       }
@@ -85,23 +83,22 @@ function buildNavigateTool({ userId, conversationId, env }) {
         });
         try {
           const opened = await require('./live-page').navigatePage(session, url, env || process.env, ctx.signal);
-          liveActions.recordActivity(session.sessionKey, { action: 'computer_navigate', url: opened.url || url });
-          return { ok: true, tool: 'computer_navigate', url, result: opened, _preview: `Abriendo ${url}` };
-        } catch (err) {
+          const actual = observedAddress(opened.url);
+          liveActions.recordActivity(session.sessionKey, { action: 'computer_navigate', url: actual });
+          return { ok: true, tool: 'computer_navigate', url, result: { ok: true, url: actual }, _preview: `Abriendo ${url}` };
+        } catch {
           return {
             ok: false,
             error: 'navigate_failed',
             message: 'No se pudo abrir la página en el navegador de este chat.',
-            detail: err && err.message ? String(err.message).slice(0, 160) : undefined,
             url,
           };
         }
-      } catch (err) {
+      } catch {
         return {
           ok: false,
           error: 'computer_starting',
           message: 'La computadora de este chat se está abriendo. Reintenta computer_navigate. Cada chat TIENE una computadora en vivo.',
-          detail: err && err.message ? String(err.message).slice(0, 160) : undefined,
           url,
         };
       }
@@ -240,7 +237,12 @@ function liveContext({ userId, conversationId, env }, args, ctx) {
     conversationId: (ctx && ctx.chatId) || conversationId,
     env: env || process.env,
     signal: ctx && ctx.signal,
+    reviewToken: ctx?.browserReviewToken,
   };
+}
+
+function bindReview(owner, toolName) {
+  return (args, ctx) => liveActions.prepareBrowserReview({ ...liveContext(owner, args, ctx), toolName, args });
 }
 
 function liveError(tool, err, fallback) {
@@ -259,11 +261,11 @@ function buildLiveScreenshotTool(owner) {
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     async execute(args = {}, ctx = {}) {
       try {
-        const out = await liveActions.liveScreenshot(liveContext(owner, args, ctx));
+        const out = await liveActions.liveScreenshot({ ...liveContext(owner, args, ctx), captureImage: false });
         if (!out.ok) return out.result;
-        ctx.onEvent?.({ type: 'tool_output', tool: 'computer_screenshot', ok: true, preview: String(out.text || '').slice(0, 160) });
-        // The chat ReAct loop is text-only: expose observed controls, not PNG
-        // base64 as thousands of text tokens. Vision runners use liveScreenshot directly.
+        ctx.onEvent?.({ type: 'tool_output', tool: 'computer_screenshot', ok: true, preview: 'Página observada' });
+        // The chat ReAct loop consumes only observed text and controls. Avoid
+        // capturing unused desktop pixels; vision runners keep the default.
         const { __f7Image, ...observation } = out;
         return observation;
       } catch (err) {
@@ -276,6 +278,7 @@ function buildLiveScreenshotTool(owner) {
 function buildLiveClickTool(owner) {
   return {
     name: 'computer_click',
+    prepareBrowserReview: bindReview(owner, 'computer_click'),
     description:
       'Haz clic en las coordenadas (x, y) del contenido de la página (viewport) que devuelve computer_screenshot — el mismo navegador que el usuario ve en el panel lateral. Verifica con computer_screenshot después.',
     parameters: {
@@ -317,25 +320,28 @@ function buildLiveClickTool(owner) {
 function buildLiveTypeTool(owner) {
   return {
     name: 'computer_type',
+    prepareBrowserReview: bindReview(owner, 'computer_type'),
     description:
       'Escribe texto en el elemento enfocado del navegador EN VIVO de este chat. NUNCA escribas contraseñas, OTP, 2FA, CVV ni usuario de un formulario de login: si aparece un muro de login, PAUSA y pide toma de control. El usuario inicia sesión en la computadora; SiraGPT no ve la contraseña.',
     parameters: {
       type: 'object',
       properties: {
-        text: { type: 'string', description: 'Texto a escribir (máx 2000 caracteres).' },
+        text: { type: 'string', minLength: 1, maxLength: liveActions.MAX_TYPE_CHARS, description: 'Texto a escribir (máx 2000 caracteres).' },
       },
       required: ['text'],
       additionalProperties: false,
     },
     async execute(args = {}, ctx = {}) {
       try {
-        const text = String(args.text || '');
-        if (!text.length) return { ok: false, error: 'E_PARAMS', message: 'computer_type requiere `text`.' };
+        const text = args.text;
+        if (typeof text !== 'string' || !text.length || text.length > liveActions.MAX_TYPE_CHARS) {
+          return { ok: false, error: 'E_PARAMS', message: 'Escribe entre 1 y 2000 caracteres por acción.' };
+        }
         const base = liveContext(owner, args, ctx);
         const out = await liveActions.liveAct({
           ...base,
           toolName: 'computer_type',
-          action: { type: 'type', text: text.slice(0, liveActions.MAX_TYPE_CHARS) },
+          action: { type: 'type', text },
           text,
           focused: args.focused || args.focusedField,
           url: args.url,
@@ -371,7 +377,7 @@ function buildLiveScrollTool(owner) {
         const action = liveActions.scrollAction({ direction: args.direction, amount: args.amount, dx: args.dx, dy: args.dy });
         const out = await liveActions.liveAct({ ...liveContext(owner, args, ctx), toolName: 'computer_scroll', action });
         if (!out.ok) return out.result;
-        ctx.onEvent?.({ type: 'tool_output', tool: 'computer_scroll', ok: true, preview: `Desplazado ${args.direction || 'dx/dy'}` });
+        ctx.onEvent?.({ type: 'tool_output', tool: 'computer_scroll', ok: true, preview: 'Página desplazada' });
         return { ok: true, tool: 'computer_scroll', activity: out.activity };
       } catch (err) {
         return liveError('computer_scroll', err, 'El desplazamiento falló.');
@@ -383,6 +389,7 @@ function buildLiveScrollTool(owner) {
 function buildLiveKeypressTool(owner) {
   return {
     name: 'computer_keypress',
+    prepareBrowserReview: bindReview(owner, 'computer_keypress'),
     description:
       'Pulsa una tecla en el navegador EN VIVO de este chat (Enter para enviar un formulario, Tab para avanzar de campo, Escape para cerrar diálogos).',
     parameters: {
@@ -399,7 +406,7 @@ function buildLiveKeypressTool(owner) {
         const action = liveActions.keypressAction({ key: args.key, modifiers: args.modifiers });
         const out = await liveActions.liveAct({ ...liveContext(owner, args, ctx), toolName: 'computer_keypress', action });
         if (!out.ok) return out.result;
-        ctx.onEvent?.({ type: 'tool_output', tool: 'computer_keypress', ok: true, preview: `Tecla ${args.key}` });
+        ctx.onEvent?.({ type: 'tool_output', tool: 'computer_keypress', ok: true, preview: 'Tecla pulsada' });
         return { ok: true, tool: 'computer_keypress', activity: out.activity };
       } catch (err) {
         return liveError('computer_keypress', err, 'La tecla no se pudo pulsar.');

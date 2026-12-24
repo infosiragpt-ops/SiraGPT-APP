@@ -452,12 +452,20 @@ test('vision ladder: quota errors fail over; "cannot take images" fails over AND
   await client.chat.completions.create({ model: 'ignored', messages: [] });
   assert.deepEqual(seen, ['deepseek-flash'], '402 is transient: DeepSeek is tried again next time');
 
+  // A model that cannot take images fails on every image; a broken image
+  // fails on every model. One 400 is not proof: two different images are.
+  const image = (data) => ({ model: 'ignored', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${data}` } }] }] });
   behaviour['deepseek-flash'] = [Object.assign(new Error('unsupported image'), { status: 400 })];
   seen.length = 0;
-  await client.chat.completions.create({ model: 'ignored', messages: [] });
+  await client.chat.completions.create(image('AAAA'));
   seen.length = 0;
-  await client.chat.completions.create({ model: 'ignored', messages: [] });
-  assert.deepEqual(seen, ['grok-4.6'], 'a 400 on images demotes the candidate (live probe, cached)');
+  await client.chat.completions.create(image('BBBB'));
+  assert.deepEqual(seen, ['deepseek-flash'], 'one image refused is not proof: the next image tries it again');
+  behaviour['deepseek-flash'] = [Object.assign(new Error('unsupported image'), { status: 400 })];
+  await client.chat.completions.create(image('CCCC'));
+  seen.length = 0;
+  await client.chat.completions.create(image('DDDD'));
+  assert.deepEqual(seen, ['grok-4.6'], 'a 400 on two different images demotes the candidate (live probe, cached)');
   ladder.resetVisionDemotions();
 });
 
@@ -520,6 +528,12 @@ test('runner: the reply says when no vision model reviewed the result', () => {
   assert.equal(runner.withVisionHonesty(t, { passed: true, visionOk: true }), t);
   assert.equal(runner.withVisionHonesty(`${t} Sin revisión visual.`, { passed: true, visionOk: null }), `${t} Sin revisión visual.`);
   assert.equal(runner.withVisionHonesty(t, null), t);
+  const created = runner.withVisionHonesty('Creé un documento.', { passed: true, visionOk: null });
+  assert.doesNotMatch(created, /antes y después|se compararon|se revisó el texto/i);
+  assert.match(created, /controles automáticos/i);
+  const note = { passed: true, visionOk: null };
+  assert.equal(runner.withVisionHonesty(created, note), created);
+  assert.match(runner.withVisionHonesty('Solicitaste revisión visual.', note), /no hubo revisión con modelo de visión/);
   assert.equal(runner.buildVisionVerifier({ env: { NODE_ENV: 'test', XAI_API_KEY: 'x' } }), null, 'no network in tests');
 });
 
@@ -659,4 +673,41 @@ test('a sandbox without LibreOffice is reported to the turn-failure tracker', as
   const out = await ex.verify_visual({ after: 'outputs/t.docx', checklist: ['x'] });
   assert.match(out, /^ERROR: LibreOffice/);
   assert.deepEqual(failures.map((f) => [f.tool, f.code]), [['verify_visual', 'renderer_unavailable']]);
+});
+
+test('a renderer resource failure stops the batch without a second edit or no-output retry', async () => {
+  const { makeOfficeToolExecutors } = require('../src/services/agent-runner/tools.office');
+  const { terminalOutcome } = require('../src/services/agent-runner/terminal-outcome');
+  for (const failure of [
+    { stdout: JSON.stringify({ ok: false, code: 'renderer_resource_limit', error: 'synthetic detail' }), exitCode: 0 },
+    { stdout: '', exitCode: 137 },
+    { stdout: '', exitCode: 0, timedOut: true },
+  ]) {
+    const failures = [], events = [];
+    let written = 0;
+    const client = scriptedClient([
+      { toolCalls: [
+        { name: 'verify_visual', args: { after: 'outputs/datos.xlsx', checklist: ['Ventas'] } },
+        { name: 'write_file', args: { path: 'outputs/reintento.txt', content: 'no' } },
+      ] },
+      { content: 'Listo.' },
+    ]);
+    const executors = makeOfficeToolExecutors({
+      async writeFile() {}, async exec() { return failure; },
+    }, { onFailure: v => failures.push(v) });
+    const result = await runAgentLoop({
+      client, model: 'test', messages: [{ role: 'user', content: 'Revisa ventas' }],
+      tools: tools.buildToolDefinitions({ NODE_ENV: 'test' }),
+      executors: { ...executors, async write_file() { written++; return 'ok'; } },
+      maxIterations: 5, onEvent: event => events.push(event),
+    });
+    assert.equal(written, 0);
+    assert.equal(result.stoppedReason, 'renderer_resource_limit');
+    assert.match(terminalOutcome(result), /verificación/);
+    assert.deepEqual(result.steps.map(s => [s.tool, s.ok]), [['verify_visual', false]]);
+    assert.deepEqual(failures.map(f => f.code), ['renderer_resource_limit']);
+    assert.equal(events.some(e => e.type === 'final' || e.type === 'retry'), false);
+    assert.equal(events.filter(e => e.type === 'error' && e.retryable === false).length, 1);
+    assert.doesNotMatch(JSON.stringify(events), /synthetic detail/);
+  }
 });

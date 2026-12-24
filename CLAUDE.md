@@ -2441,6 +2441,68 @@ bloqueaban todo PR que tocara `package.json`. Parche en el PR de presentaciones 
 - `THIRD_PARTY_LICENSES.md` se editó a mano (sin `node_modules` aquí); si el job Licenses
   marca drift, aplicar el diff que imprime y ya.
 
+## Parche de dependencias — audits del 26-oct-2026 + excepción temporal de zod (added 2026-10-26; excepción retirada 2026-10-27)
+
+Avisos nuevos (multer, undici, body-parser, zod) bloqueaban todo PR que tocara dependencias.
+- Raíz: `multer` ^2.5.0, `zod` ^4.6.7 (único uso en el front: `lib/attachments/registry.ts`,
+  compatible) y `undici` 7.30.1 / 6.29.1 (transitivos). zod 4 exige dos argumentos en
+  `z.record` → `z.record(z.string(), …)` en `server/intelligence/ports/common.ts` y
+  `server/schemas/{orchestration.ts,ai.ts,ai-schemas.js}`.
+- Backend: `multer` ^2.5.0, `undici` ^7.30.1, `puppeteer` 25.16.0 (pin exacto; su
+  `chromium-bidi` ya no arrastra el zod vulnerable; el contenedor sigue usando el Chromium del
+  sistema), `body-parser` 1.20.9 (express 4) y 2.4.0 (express 5 del MCP SDK), y las copias
+  anidadas de zod 4 (openai, MCP SDK, llamaindex) deduplicadas a 4.6.7.
+- **Excepción temporal aprobada por Luis** (ya retirada: ver «Backend en zod 4» abajo) —
+  GHSA-mrhx-c7xc-m3w5 (zod < 4.6.6, agotamiento de memoria) solo tiene arreglo en zod 4 (el
+  subpath `zod/v3` NO está parcheado). El mecanismo queda: `scripts/audit-backend-exceptions.json` registra URL exacta +
+  paquete + copias instaladas exactas (`nodes`) + quién aprobó + motivo + `createdOn`/`expiresOn`:
+  máximo 14 días, nunca critical; una copia vulnerable nueva (otro `nodes`) bloquea. Solo la lee
+  `scripts/audit-backend-production.cjs`; el gate raíz llama `classifyAuditReport(report)` sin
+  opciones y nunca hereda excepciones. Una excepción inválida (fecha futura, más de 14 días, sin
+  `nodes`, JSON roto) hace fallar el gate en vez de ignorarse, y un cambio al JSON vuelve a correr
+  la auditoría en el PR (filtro `deps` de `ci.yml`).
+- La entrada de zod vencía el 2026-11-09; la migración la borró el 2026-10-27 (lista vacía). Una
+  excepción nueva necesita la aprobación explícita de Luis.
+- `THIRD_PARTY_LICENSES.md` regenerado como el job: worktree limpio + `npm ci` (raíz y backend)
+  + `npm run licenses:report`.
+- Pendiente (moderado, por debajo del gate): `qs` 6.15.2 (override `^6.15.2`) tiene
+  GHSA-x5fp-wj9c-mxmx y GHSA-4mjr-xmp4-gh2g; body-parser 1.20.9 declara `qs ~6.16.0`.
+- Tests: `tests/audit-backend-production.test.ts` (+4: alcance exacto, vencimiento, fallo
+  cerrado, gate raíz sin excepciones) y `tests/ci-speed-gates.test.ts` (filtro de CI).
+
+### Backend en zod 4 (added 2026-10-27)
+- `backend/package.json`: `zod` ^4.6.7, una sola copia para todo el backend. `openai@5` (directo y
+  vía `@llamaindex/openai`) declara un peer opcional `zod ^3.23.8` y npm entraba en un bucle de
+  `ERESOLVE`: `overrides.openai.zod = "$zod"` lo resuelve. Nadie usa `openai/helpers/zod`, lo único
+  de openai 5 que toca zod. `zod-to-json-schema` salió de las dependencias directas (sigue como
+  transitiva de langgraph y del MCP SDK, que ya manejan zod 4).
+- **JSON Schema** (`src/utils/zod-json-schema.js`, `zodToLegacyJsonSchema`): zod-to-json-schema
+  devuelve un esquema vacío para zod 4, así que las 32 herramientas del harness fallaban al
+  registrarse y `runAgentTurn` (que las registra sin try) rompía todo turno agéntico.
+  `z.toJSONSchema` (`io: 'input'`) se normaliza a la forma de zod 3. Lo usan `tool-registry.js`
+  (parámetros que ve el LLM), `contracts/schema-registry.js` (contratos MCP/rutas, OpenAPI; target
+  `openApi3`) y `scripts/generate-api-types.js` (`lib/api-types.ts` queda byte a byte igual).
+  Verificado: las 32 herramientas, los 7 contratos MCP, el registro y el OpenAPI son idénticos al
+  de zod 3 salvo la metadata `protocol` (`jsonSchemaGenerator`, `zodMajor: 4`).
+- Reglas de la normalización:
+  - Una clave que acepta `undefined` no es requerida.
+  - Objetos strip/strict llevan `additionalProperties:false` y passthrough `true`.
+  - Sin cotas de entero seguro, `propertyNames`, regex de formato, `items: {}`, `additionalItems`
+    ni `default` de `.catch()`.
+  - Las uniones discriminadas van como `anyOf` (no `oneOf`).
+  - `null` va como `{type:'null'}` y las fechas como `format: date-time`.
+- Esquemas: `z.record` con dos argumentos (`schemas/{chats,files,index}.js`,
+  `contracts/schema-registry.js`, `skills/types.ts`). `.uuid()` → `.guid()` en `schemas/index.js`:
+  zod 3 aceptaba cualquier id 8-4-4-4-12 hexadecimal, y el `uuid()` de zod 4 exige los bits RFC.
+- Cambios de v4 aceptados porque nadie depende de ellos (el front no usa códigos de zod):
+  - Los mensajes por defecto y algunos códigos de issue cambian (`invalid_string` →
+    `invalid_format`, `invalid_enum_value` → `invalid_value`).
+  - `ZodError.errors` ya no existe: `validate-body.js` ya caía a `.issues`.
+  - `name` sigue siendo `ZodError` y `.flatten()` existe.
+- Tests: `backend/tests/zod4-migration.test.js` (6; 5 fallan con el código anterior y zod 4
+  instalado): una sola zod ≥ 4.6.6, todas las herramientas registran con la forma de zod 3,
+  normalización exacta, contratos openApi3, ids `guid()`, sin excepción de zod.
+
 ## Diez mejoras de alto impacto — backend + frontend (added 2026-10-08)
 
 Pedido de Jorge: «Aplica 10 mejoras de alto impacto en frontend y backend». Auditoría con
@@ -2703,8 +2765,8 @@ de tres órbitas (2026-10-02). UI lock re-baselineado para los archivos tocados.
   (CI nunca lo renderiza); regenerar con `fonts-liberation` instalada. Las capturas de ficha de
   tienda `docs/store-submission/assets/**` (14 PNG) se regeneraron con
   `npm run native:store:assets:generate` (Playwright + Chromium; en un sandbox sin el build fijado,
-  un preload que fuerce `executablePath` al Chromium del sistema basta). Queda solo la copia
-  heredada `siraGPT/`, que no se compila ni se sirve.
+  un preload que fuerce `executablePath` al Chromium del sistema basta). La copia heredada
+  `siraGPT/` (no se compilaba ni se servía) se retiró el 2026-10-21.
 - Tests: `tests/lib/sira-motion.test.ts` (8, vitest), `brand-clover-source`,
   `thinking-core-source`, `sidebar-brand-header-source`, `claude-thinking-surface-source`,
   `claude-trace-rail-source`, `mobile-thinking-polish-source` actualizados; snapshot de
@@ -2715,22 +2777,33 @@ de tres órbitas (2026-10-02). UI lock re-baselineado para los archivos tocados.
 
 Pedido de Jorge en dos pasos: (1) ampliar la imagen del sandbox con más librerías y decirle al modelo que tiene un entorno Python completo; (2) «activar todas las librerías que existen», con pruebas internas escritas en Python que cubran todos los campos.
 
-- **Catálogo único** (`services/sandbox/runner/capabilities.json`, versión 3): `python[]` (`pip`, `import`, `area`, `use`; ~235 librerías en 20 áreas: office, pdf, charts, cad, 3d, geo, data, science, ml, optimization, finance, image, text, nlp, media, security, dates, validation, dev, files), `python_sdist_ok[]` (las únicas sin wheel, Python puro: odfpy, ta, PyLaTeX, langdetect, MIDIUtil, srt) + `python_sdist_ok_deps{}` (docopt, dependencia de num2words), `python_data` (corpus NLTK + modelos spaCy `es_core_news_sm`/`en_core_web_sm`), `cli[]` (40 binarios), `node[]` (docx, exceljs, pptxgenjs, pdf-lib, jszip, markdown-it; CommonJS, porque `require()` desde NODE_PATH no resuelve módulos ESM como marked ≥ 5) y `recipes[]` (20 recetas por tipo de entregable).
+- **Catálogo único** (`services/sandbox/runner/capabilities.json`, versión 4): `python[]` (`pip`, `import`, `area`, `use`, y `proof` en las de `smoke_precision.py`; 258 librerías: las 84 que ya tenía producción con sus pines exactos + 174 nuevas, en 22 áreas: office, pdf, charts, cad, 3d, geo, data, science, ml, optimization, finance, image, text, nlp, media, security, dates, validation, dev, files, precision, bibliography), `python_sdist_ok[]` (las únicas sin wheel, Python puro: odfpy, ta, PyLaTeX, langdetect, MIDIUtil, srt) + `python_sdist_ok_deps{}` (docopt, dependencia de num2words), `python_data` (corpus NLTK + modelos spaCy `es_core_news_sm`/`en_core_web_sm`), `cli[]` (40 binarios), `node[]` (docx, exceljs, pptxgenjs, pdf-lib, jszip, markdown-it; CommonJS, porque `require()` desde NODE_PATH no resuelve módulos ESM como marked ≥ 5) y `recipes[]` (31 recetas por tipo de entregable).
   - `build_manifests.py` convierte el catálogo en `requirements.txt`, la lista `--no-binary`, los datos NLTK y las URL de los modelos spaCy (misma versión menor que el spaCy instalado). El Dockerfile no lista paquetes a mano.
+  - **`constraints.txt`** fija la versión exacta de cada paquete y dependencia que probó el CI (`pip -c`), para que la Lenovo construya la misma imagen. Tras cambiar el catálogo: `python3 services/sandbox/runner/build_manifests.py --lock` (necesita `uv`; solo resuelve, no instala; versiones con ≥ 7 días). `pip` queda fuera a propósito: el instalador bajo demanda usa el de la distribución.
   - `backend/src/services/agent-runner/sandbox-capabilities.json` es una copia byte a byte; un test lo exige. Cambiar el catálogo = editar ambos.
   - Fuera por tamaño o por no tener wheel Linux: PyTorch/TensorFlow, CatBoost, Java (plantuml/tabula), Chromium (kaleido/mermaid), moviepy (exige Pillow < 12 y choca con pdfplumber/ocrmypdf: el video se hace con ffmpeg-python + imageio-ffmpeg), svglib (pycairo compilado), pyvista/cadquery/open3d, prophet, factor_analyzer (roto con scikit-learn ≥ 1.8; sklearn.decomposition.FactorAnalysis lo cubre). numba sí entra (librosa, umap, hdbscan). ortools y highspy no pueden importarse en el mismo proceso (cada uno trae su libhighs): la receta lo advierte. **Wheels abi3 compilados con Cython (cftime ≥ 1.6.6, netCDF4 ≥ 1.7.3, astropy ≥ 7.2) registran un tipo compartido de Cython de otro tamaño y rompen CUALQUIER import posterior («Shared Cython type cython_function_or_method has the wrong size»)**: sus pines quedan por debajo, y numpy < 2.4 porque astropy 7.1 usa `np.in1d` (eliminado en 2.4). Los wheels abi3 en C puro (cryptography, pymupdf, opencv…) no tienen ese problema.
 - **Herramientas del sistema:** LibreOffice, TeX Live (latex-recommended + español + XeTeX + latexmk + bibtex), pandoc, Graphviz, librsvg, ImageMagick (`convert`, con la política de PDF/PS abierta en `policy.xml`), MuPDF, qpdf, Ghostscript, poppler, exiftool, potrace, qrencode, Tesseract (eng/spa/por/fra/deu/ita) + unpaper + pngquant, FFmpeg, sox, mediainfo, espeak-ng (texto a voz sin red), sqlite3, jq, ripgrep, tree, bc, gnupg, 7-Zip; Noto + emoji; libmagic, libgomp. Via pip: ocrmypdf, img2pdf, csvkit, yq, ruff, jupyter. `NODE_PATH` resuelve los módulos npm globales; `NLTK_DATA=/usr/share/nltk_data`; kernelspec `python3` en `/usr/local` para nbclient/nbconvert.
 - **La imagen se prueba sola** (`RUN` como usuario `sandbox`, al final del Dockerfile):
-  - `verify_env.py`: importa cada librería, encuentra cada binario, resuelve cada módulo Node, encuentra cada paquete NLTK (`nltk.data.find`) y carga cada modelo spaCy.
-  - **Suite pytest `services/sandbox/runner/tests/`** (sustituye a `smoke_formats.py`): un módulo por campo (`test_office`, `test_pdf`, `test_latex`, `test_charts`, `test_image`, `test_cad_3d`, `test_data`, `test_science`, `test_ml_optimization`, `test_geo`, `test_text`, `test_nlp`, `test_media`, `test_security_dates_validation`, `test_dev_files_node`). Cada test produce un archivo real y lo reabre con un lector independiente (regresión con pendiente conocida, óptimo de un LP, IRR, peso molecular del etanol, página PDF con el texto, DXF con sus capas, malla hermética…). Cada test lleva `@pytest.mark.covers("<import>|<bin>|<módulo node>")` y `test_zz_catalog_coverage.py` falla si CUALQUIER entrada del catálogo queda sin prueba o si un marcador nombra algo que no está en el catálogo. `conftest.py` imprime `SIRA_TESTS_OK passed=N`; con `SIRA_TESTS_SKIP_MISSING=1` (solo en una estación de trabajo) salta lo que no esté instalado. Imports pesados solo dentro de las funciones (la colección funciona en cualquier máquina; un test del backend lo fija).
+  - `verify_env.py`: importa cada librería, encuentra cada binario, resuelve cada módulo Node, encuentra cada paquete NLTK (`nltk.data.find`) y carga cada modelo spaCy. Los imports van en lotes de 20, cada lote en su proceso: la verificación en vivo corre en una sesión de 1 GB, 1 CPU y 100 procesos (CI la repite con esos mismos límites) y su tope son 300 s. La línea `SIRA_ENV_OK` se compara literalmente en el publish: no añadirle campos (lo demás va a stderr).
+  - `smoke_formats.py`, `smoke_precision.py` y las pruebas de documentos se conservan y corren en el mismo build.
+  - **Suite pytest `services/sandbox/runner/tests/`** (se suma a los `smoke_*.py`): un módulo por campo (`test_office`, `test_pdf`, `test_latex`, `test_charts`, `test_image`, `test_cad_3d`, `test_data`, `test_science`, `test_ml_optimization`, `test_geo`, `test_text`, `test_nlp`, `test_media`, `test_security_dates_validation`, `test_dev_files_node`). Cada test produce un archivo real y lo reabre con un lector independiente (regresión con pendiente conocida, óptimo de un LP, IRR, peso molecular del etanol, página PDF con el texto, DXF con sus capas, malla hermética…). Cada test lleva `@pytest.mark.covers("<import>|<bin>|<módulo node>")` y `test_zz_catalog_coverage.py` falla si CUALQUIER entrada del catálogo queda sin prueba (las que tienen `proof` las cubre `smoke_precision.py`) o si un marcador nombra algo que no está en el catálogo. `conftest.py` imprime `SIRA_TESTS_OK passed=N`; con `SIRA_TESTS_SKIP_MISSING=1` (solo en una estación de trabajo) salta lo que no esté instalado. Imports pesados solo dentro de las funciones (la colección funciona en cualquier máquina; un test del backend lo fija).
 
-  CI (`docker-build.yml`, filtro `services/sandbox/runner/**`, `timeout-minutes: 50`) repite `verify_env.py` y la suite completa con `--network none --cap-drop ALL --read-only` y `/workspace` en tmpfs del uid 10001. `publish-production.yml` reconstruye la imagen si cambia ese directorio, corre `verify_env.py` + el test de cobertura en la candidata y `verify-agent-sandbox-runtime.cjs` contra el sandbox vivo, con rollback. Construcción en frío ≈ 25 min; imagen ≈ 2,4 GB de contenido (la anterior pesaba 860 MB); la suite tarda ≈ 100 s (umap es el test más lento, 26 s).
+  CI (`docker-build.yml`, filtro `services/sandbox/runner/**`, `timeout-minutes: 50`) repite `verify_env.py` y la suite completa con `--network none --cap-drop ALL --read-only` y `/workspace` en tmpfs del uid 10001. `publish-production.yml` reconstruye la imagen si cambia ese directorio, exige antes 15 GiB libres en el disco de Docker, corre `verify_env.py` en la candidata y `verify-agent-sandbox-runtime.cjs` contra el sandbox vivo (que además informa `fields`: un archivo real de LaTeX, GIS, estadística, ML, NLP y voz; nunca bloquea), con rollback. El test de cobertura no se corre suelto: solo ve los marcadores si se recolecta la suite entera; la suite tarda ≈ 100 s (umap es el test más lento, 26 s).
 - **Caché de matplotlib:** el rootfs es de solo lectura en producción. La caché de fuentes queda en `/workspace/.cache` (la ubicación por defecto con `HOME=/workspace`); Docker la copia a cada volumen de conversación nuevo. No usar `MPLCONFIGDIR` fuera de `/workspace`.
-- **Prompt** (`agent-runner/sandbox-environment.js`): el bloque SANDBOX ENVIRONMENT (librerías por área con etiqueta por campo, CLI, Node, datos NLTK/spaCy ya instalados, «NO internet: never download», recetas, «BUILD the real file», verificar antes de anunciar) va antes de TOOLS; `execute_python` / `execute_bash` describen el entorno completo. Pesa ~10 KB.
+- **Prompt** (`agent-runner/sandbox-environment.js`): el bloque SANDBOX ENVIRONMENT (librerías por área con etiqueta por campo, CLI, Node, datos NLTK/spaCy ya instalados, «NO internet: never download» con la salida a `install_sandbox_package`, recetas, «BUILD the real file», verificar antes de anunciar) va antes de TOOLS; `execute_python` / `execute_bash` describen el entorno completo. Pesa ~16 KB.
 - **Ruteo:** `isSandboxFileRequest` = verbo de creación/compilación/firma + formato que solo produce el sandbox: DXF/AutoCAD, STL/OBJ/GLB/3D, EPUB, KML/KMZ/GPX/GPKG/GeoJSON/shapefile/GeoTIFF, MIDI/MusicXML/partitura, ODT/ODS/ODP/RTF, QR/código de barras, ICS, Parquet/Feather/Avro/HDF5/NetCDF, SQLite, notebook Jupyter/ipynb, LaTeX/TeX/BibTeX, GIF animado, PDF firmado, 7z. Entra en `isCreateDocumentRequest`. Una petición de software («app que exporte a dxf») sigue en el modo código; «¿qué es latex?» / «resume este notebook» no entran.
 - **MIME:** `EXTENSION_TO_MIME` (`agents/task-tools.js`) cubre los formatos nuevos (ipynb, gpkg/shp, h5/nc/avro/feather, musicxml, vtk/gltf, fuentes, archivos comprimidos, firmas PGP, etc.).
 - Tests del backend: `backend/tests/sandbox-capabilities.test.js` (contrato del catálogo, Dockerfile, manifiestos, suite ⊇ catálogo por análisis estático de los marcadores, prompt, ruteo, MIME, workflows) y `sandbox-runner-image-contract.test.js`.
 - Validación local: venv de referencia + construcción real de la imagen con la suite (ver el PR). Gotcha: pip no puede mezclar `--only-binary=:all:` con sdists en un `--dry-run` multiplataforma; la resolución se hizo excluyendo las `python_sdist_ok`.
+
+## Código del modelo en el chat corre en el sandbox aislado (added 2026-10-20)
+
+`python_exec`, `bash_exec` y `create_document` (herramientas del chat agéntico, `agents/task-tools.js`) ejecutaban el código del modelo en el contenedor del BACKEND (`agents/code-sandbox.js`): misma red, mismo `/proc` del proceso con las claves (el `stripEnv` no es una frontera) y un Python Alpine solo con openpyxl, aunque las descripciones prometían pandas/matplotlib/python-docx/pptx.
+
+- **`agents/isolated-code-runner.js`** (`runIsolated`): un contenedor nuevo por ejecución vía `doc-agent/sandbox.js` `createSandbox` (siempre: contenedor aparte, `--network none`, no-root, no-new-privileges, límites de CPU/memoria/pids; el driver docker suma gVisor, rootfs de solo lectura y cap-drop ALL. **Producción usa el driver remoto** — microservicio `services/sandbox` — que no suma esos tres: la verificación de publicación reporta `codeRunner {status:'ok', driver:'remote', gvisor:false}`) con el catálogo completo; escribe `main.py`/`main.js` + `.stdin` en `/workspace/tmp/run-<hex>/`, corre `timeout -k 2 <s>` dentro del contenedor (exit 124 → `timedOut`), coloca `inputs` y relee `collect`; `destroy()` siempre. Con `persistKey` = chatId monta el volumen de la conversación que ya usa el agente de documentos (cachés de fuentes/matplotlib sembradas por la imagen siguen calientes; en tmpfs se recalcularían en cada contenedor) y borra el directorio del run al terminar. Semáforo FIFO (`SIRAGPT_CODE_SANDBOX_MAX_CONCURRENT`, 4). Sandbox caído → `unavailable` + mensaje honesto, **nunca** cae al host.
+- **Modo** `SIRAGPT_CODE_SANDBOX` (`auto` = aislado en producción, host en dev/CI; `isolated`; `host` = reversión), leído en cada llamada.
+- **task-tools:** `python_exec` copia los artefactos del chat a `inputs/archivo_N.ext` y `ARTIFACT_FILES` apunta a esas copias (rutas absolutas dentro del contenedor); `create_document` fija `OUT_PATH` en `out/<nombre>` del run y relee el archivo a `tmpOut`, así validación/registro no cambian; el sondeo y la inspección SPSS (`pyreadstat`) también van al contenedor. Descripción de `python_exec` veraz por modo (en aislado lista librerías del catálogo). `verify_artifact` (script propio) sigue en el host. Error `E_SANDBOX_UNAVAILABLE`.
+- Tests: `backend/tests/isolated-code-runner.test.js` (14, incluye ejecución real con el driver local) y `task-tools-isolated-exec.test.js` (10, incluye E2E real con artefactos del chat). Variables en `docs/ENV_VARIABLES.md`.
 
 ## Auto-instalación de capacidades — nivel 1: librerías Python del sandbox (added 2026-10-11)
 
@@ -2876,6 +2949,120 @@ Pedido de Jorge: «la transcripción nunca debe fallar… cualquier tipo de audi
 - **Pendiente (decisión de Luis)**: rungs pagados (`TRANSCRIBE_ESCALATION_PROVIDERS=elevenlabs`, `OCR_ENSEMBLE_VERIFY_GLM`, `SIRAGPT_OCR_PDF_VISION_CLOUD`, `SIRAGPT_VIDEO_OCR_CLOUD`, `SIRAGPT_DICTATION_FREE_CLOUD`), confirmar saldo de Gemini/xAI, salto de whisper.cpp + modelo turbo/GPU, presupuesto de minutos de nube por usuario, timeout/reintentos del dictado en `lib/api.ts` (UI lock).
 - Tests (registrados): `archive-media-expander`, `audio-quality`, `audio-transcriber-{admission-lanes,intake,quality-loop}`, `elevenlabs-dictation`, `media-delivery-quality`, `media-probe`, `media-queue-lanes`, `media-video-fallback`, `ocr-engine-input`, `ocr-input`, `ocr-ladder`, `ocr-quality`, `ocr-scanned-pdf`, `transcribe-url-captions`, `transcript-tools`, `transcription-capabilities`, `transcription-hints`, `video-onscreen-text`; frontend `tests/chat-voice-studio-source.test.ts` (contrato nuevo del dictado). Envs en `docs/ENV_VARIABLES.md`.
 
+## Editor de imágenes que no pierde el hilo (added 2026-12-19)
+
+Reporte de Luis: «quiero que sea rectángulo par aportada de Facebook» tras una imagen creó un anuncio de autos ajeno y, al responder o usar el visor, devolvió dos veces el mismo cuadrado.
+- **Continuación o imagen nueva** (`backend/src/services/media/image-turn-intent.js`, puro): `continuesRecentImage` invierte el criterio del compositor de Imágenes (`resolveImageOperation({ imageComposer: true })`): con una imagen en el chat, el mensaje la EDITA salvo que describa otra («crea un logo de una cafetería», «un gato astronauta»). Los demás llamadores conservan el criterio anterior.
+- **Formato pedido**: `detectAdaptationFrame` lee «rectángulo» solo como formato (no «dibuja un rectángulo rojo»), portadas y banners; tolera «par aportada». El formato dicho gana al del origen por las tres vías (compositor, responder, visor) y en `edit_image`. `adaptationPrompt` pide recomponer el MISMO diseño con todos sus textos. Portada de Facebook 820×312 y encabezado de X 1500×500 (`canvas`).
+- **Tamaños** (`image-engine.js` `openAIImageSizeFor`): `gpt-image-2+` recibe el tamaño exacto (múltiplos de 16, ≤ 3:1); antes 16:9 salía 3:2 y se recortaba cortando texto. `gpt-image-1*` sigue con tres tamaños; un proveedor sin tamaños libres entrega 16:9.
+- **Quitar fondo** (`image-background-key.js`): si la API rechaza `background: transparent` (400), el MISMO modelo pinta un fondo plano y el color se vuelve alfa aquí. Un resultado opaco nunca se entrega.
+- **Visor**: Tamaño con formato predefinido completa la imagen con IA (`reframe`); con píxeles exactos sigue local. «Portada de Facebook» en un clic. Anotar con texto edita lo marcado; sin texto guarda los trazos. Comentar → «Aplicar comentarios». El lightbox plano sigue (decisión del 2026-09-30) y suma «Editar».
+- **Chat sin herramienta** (`lib/chat/image-followup.ts`): un pedido claro de edición justo después de una respuesta con imagen va a esa imagen; lo demás sigue en el chat.
+- Tests: `backend/tests/image-turn-intent.test.js`, `image-generation-workflow.test.js` (la frase literal por las tres vías), `tests/lib/image-followup.test.ts`, `tests/components/image-{viewer,workspace}.test.tsx`.
+
+## Imágenes solo por texto (added 2026-12-24)
+
+Pedido de Luis tras «de la imagen qie te di cual es la respuesta correcta?» y «crea un excelente que pueda medir mis
+ingresos y gatos», que crearon una imagen: sin selector de herramienta de imagen, todo por texto.
+- **Quién decide**: `media/media-request.js` (pura; el navegador importa el mismo archivo) resuelve lo obvio y
+  `pictureDoubt` dice cuándo hay duda. En la duda se pregunta al modelo que el usuario eligió, con una palabra
+  (`media/picture-judge.js` + `ai/short-answer.js`: un intento, sin razonar, 6 s): `draw | edit | both | about | words`.
+  Sin respuesta decide la regla, y un modelo que falló o tardó descansa 10 min. Un «no» nunca dibuja: dibujar cuesta.
+- **Navegador**: `handleSend` lee el turno con `lib/chat/picture-intent.ts` (`POST /api/ai/intent/picture`; Detener ya
+  funciona y se ve la señal de pensar). `draw`/`edit` → `/api/ai/generate-image`; `about`/`both`/`words` → `/generate`
+  con `pictureIntent`. `Regenerar` y un mensaje en cola de un chat cerrado (`pictureIntent: 'ask'`) los pregunta el
+  servidor. Solo dibuja lo que se leyó ahí. Reintentar una imagen que falló repite el mismo pedido (`imageRequest`).
+  Detener corta también el dibujo en el servidor (`streamId`, `/stop-stream` con scope `image`), y un mensaje que no
+  llegó a salir vuelve al compositor. Una respuesta a una imagen en cola recuerda a cuál y espera a que se abra su chat.
+- **La imagen de la que se habla** (`media/chat-pictures.js`): la respondida, la adjunta o la última de los 6 mensajes
+  anteriores, enviada o dibujada (también dentro de una respuesta: `artifact:<id>`), solo del dueño del chat. Viaja con
+  el mensaje para que el modelo la vea y nunca se guarda como adjunto de la pregunta; a un modelo que no ve imágenes se
+  la lee otro. «¿El muro de la foto cumple este contrato?» lleva la foto y el documento.
+- **¿Cambia la foto o el Word?** (`lib/document-sandbox-routing.ts`): con una foto adjunta o más nueva que el documento
+  del chat, el cambio va a la foto, salvo que el mensaje nombre el documento («el título del word», «el párrafo 3») o
+  la ponga dentro («pon mi logo en el encabezado»).
+- **Palabras de programación junto a una imagen** («agrega la web abajo», «cambia el nombre de la app»): si el chat no
+  tiene proyecto, las lee el modelo elegido (`codeWordsMeanPicture`) y el servidor no las rechaza
+  (`chat-coding-workspace.isAboutPicture`). Con proyecto, repositorio o código pegado siguen en programación.
+- **En el chat**: «crea un cuento y dibújalo» lo hace la herramienta de imagen del bucle (`agents/image-directive.js`),
+  una vez por turno y solo con plan de pago. Dibuja una NUEVA salvo que el mensaje parta de la que hay a la vista
+  (`startsFromPicture`). Si no sale, el texto se entrega con el motivo en palabras (`pictureFailure`; el error del
+  proveedor queda en el log). Un gráfico hecho con código se puede preguntar, no editar con la IA.
+- **Modelo de imagen**: nadie lo elige. `active-image-model.js` toma el primero activo en Admin → Modelos que esté
+  conectado, con saldo y, para editar, que sepa editar; sin saldo, sin saldo para una imagen o retirado por su
+  proveedor, sigue el siguiente. Un modelo nombrado no cambia, y una negativa por contenido no pasa a otro.
+  Sin ninguno: 503 `image_model_unavailable`. Plan gratuito: 402 `UPGRADE_REQUIRED` → `/planes`.
+- **Palabras mal escritas** (`services/meant-words.js`): «crea un excelente que mida mis gastos» es un Excel; una
+  palabra bien usada no se toca. La cantidad («3 logos») se lee en un solo sitio (`pictureCount`).
+- **Matrices con fracciones** (`lib/markdown/roomy-matrices.ts`): KaTeX no deja espacio entre filas; esas matrices
+  usan filas más altas, y más aún con `\dfrac`.
+- Tests: `backend/tests/{media-request,picture-judge,short-answer,chat-pictures,chat-picture-tools,active-image-model,
+  chat-earlier-picture-http,chat-picture-in-answer-http,react-agent-turn-pictures,meant-words}.test.js`, casos en
+  `image-generation-workflow` e `image-chat-routing`, `tests/lib/{picture-intent,image-followup}.test.ts`,
+  `tests/{direct-image-and-clarify,document-sandbox-client}.test.ts`.
+
+## Mensajes normales después de un archivo (added 2026-12-24)
+
+Tras generar un archivo, o con un documento adjunto, 78 de 79 mensajes normales («hazme un chiste», «crea una
+contraseña segura», «qué cambió en la ley») los tomaba el agente de documentos. `agent-runner/file-work.js` lee la
+primera orden del mensaje:
+- Un cambio («corrige», «agrega», «quita») trabaja sobre el archivo; con un archivo solo generado antes, no si habla
+  de una cuenta, una reunión o la memoria.
+- Algo nuevo es para el archivo solo si es parte de él, otro igual o va dentro. Un resumen, preguntas o ideas se
+  responden en el chat aunque salgan del documento. Un verbo contado («qué cambió», «quién crea») no es una orden.
+- Tests: `backend/tests/agent-runner-file-work.test.js`.
+
+## Escribir sin demora en un chat largo (added 2026-12-24)
+
+Cada tecla volvía a calcular el estilo de toda la conversación: 9,3 s en el motor de Safari y 0,7 s en Chrome lento con
+159 fórmulas; ahora 29 y 94 ms. Las causas, para no repetirlas al tocar `/agentes`:
+- `body:has(…)` o `:has()` en un contenedor de la conversación: `WorkspaceBodyMark` marca el `<body>` en su lugar.
+- `:not(:where(.not-prose *))` busca hacia arriba desde cada elemento de una respuesta. La app no usa `not-prose`;
+  `tailwind.config.js` genera la tipografía sin esa búsqueda.
+- Una variable heredada que cambia al escribir. `--chat-composer-height` se escribe en su único lector y se declara con
+  `@property … inherits: false`.
+- Volver a renderizar el área de mensajes: Radix reescribe su `<style>` y eso recalcula la página. `ChatTranscript` y
+  `ScrollArea` reciben props estables, y un menú cerrado no fija estado en cada tecla.
+- Tests: `tests/composer-typing-restyle-source.test.ts`, `tests/components/{scroll-area-stable-viewport,
+  syncfusion-banner-remover}.test.tsx`.
+
+## Documentos con GPT 6 Luna y portada en un Word (added 2026-12-23)
+
+Capturas de Luis: con GPT 6 Luna y un Word adjunto, «dame un resumen…» daba «El modelo elegido no pudo
+responder…» y «agrega la portada en este docuemto word porfavor», «No pude completar la edición del
+documento con el modelo seleccionado…».
+- **Herramientas con GPT-6**: OpenAI las acepta en Chat Completions solo con `reasoning_effort: 'none'`
+  (`ai/openai-sampling-params.js`, que también pasa `max_tokens` a `max_completion_tokens`); el fallo nombra
+  el modelo (`namePinnedModel`, `resolvePickedModelLabel`), el guard de cierre pide leer el adjunto una vez y
+  respeta la respuesta solo si el prompt trae TODOS los adjuntos enteros (`onCoverage`) o si ya leyó uno.
+- **Documento nuevo o cambio** (`agent-runner/create-intent.js`): «crear una ppt…» en infinitivo o a secas
+  llega al creador. No son creaciones «hacer la ppt con fondo azul», «dame ideas para…», un programa que lee
+  un Excel ni «la ppt no abre». El formato es el del documento que se pide hacer (`requestedCreateFormat`):
+  «crea una carta de presentación en word» entrega el Word.
+- **Portada** (`docx-engine/cover-request.js` `coverAddRequest`, `cover-add.js`): «agrega / ponle / hazle /
+  crea una portada…» (también con erratas; la misma regla en el navegador, `lib/document-sandbox-routing.ts`,
+  solo con un Word). El modelo elegido solo dice los DATOS (`set_cover`), y cada uno debe constar
+  en el documento o en el mensaje: lo inventado se descarta, las etiquetas del propio archivo («Tesista: …»)
+  completan y mandan sobre un nombre de la bibliografía, y lo que falta queda entre corchetes y en el resumen.
+  Aquí se compone (fuente del documento, sección propia, sin encabezados, página 0) y se prueba en la copia
+  reabierta: cada byte posterior es el original, una página más y las demás iguales. Si ya hay portada no se
+  duplica: «reemplaza la portada» la rehace. «… y corrige la ortografía» sigue en el editor sobre la copia con
+  portada; si esa parte falla se entrega la portada y se dice. Otras formas de pedirla: herramienta `insert_cover`.
+  Un autor citado no pasa por autor del documento, un informe de empresa no recibe campos de tesis y los
+  números de página siguen iguales. Con dos Word adjuntos se dice en cuál se puso.
+- **Modelos sin herramientas nativas** (`document-editor/prompted-tool-client.js`): el editor de Word cierra
+  con `finish` y nunca se le ofrece `finalize`; cambios y cierre en un mismo mensaje ya no pierden los cambios;
+  JSON con saltos de línea o coma final se lee, y un bloque ilegible se pide otra vez. Un cambio que no se
+  aplicó devuelve el cierre una vez en lugar de anunciarse como hecho.
+- **Motor de Word** (`docx-engine/agent.js`): lo que el modelo pregunta o explica llega al usuario
+  (`explainsItself`; un «listo» sin cambios, no); el número de páginas puede variar si lo explica el texto
+  añadido o quitado (`pagesFollowText`) o una letra más grande, nunca hojas vacías; borrar un párrafo, una
+  fila o una tabla que el usuario pidió quitar se entrega; un documento largo se revisa por las zonas que
+  cambiaron (`intent-review.changedRegions`, con su capítulo y su tabla) en vez de rechazarse por tamaño.
+- Tests: `backend/tests/{agent-task-gpt6-tools,docx-engine-cover-add,docx-engine-cover-review,docx-engine-text-tools-review,docx-engine-chat-models}.test.js`,
+  casos en `openai-sampling-params`, `agent-runner-create-routing`, `agent-runner-office-delivery` y
+  `tests/document-sandbox-client.test.ts`.
+
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP
 - Remoto: `origin`
@@ -2883,3 +3070,811 @@ Pedido de Jorge: «la transcripción nunca debe fallar… cualquier tipo de audi
 - CI: GitHub Actions, check requerido "CI · required checks passed" (frontend, backend en 4
   shards, seguridad, licencias, UI lock, visual regression, e2e-critical, desktop)
 - Producción: https://siragpt.com (health en `/api/health`; `api.siragpt.com` es 404)
+
+## Entendimiento: presupuesto del prompt y preguntas aclaratorias (added 2026-10-20)
+
+Medido con el prompt maestro real en un turno pesado (bloque operativo agéntico de ~140k chars):
+- **Presupuesto** (`prompt-budget-allocator.js`): instrucciones personalizadas, restricciones explícitas, fecha y contrato de formato no estaban en `TIER_BY_KIND` → tier 3 → quedaban al ~4%; la evidencia RAG al 4.5% y los ejemplos 👍 al 9%. Ahora `user-profile`, `constraints`, `response-posture`, `current-datetime`, `formatting-contract` = tier 0; perfil inferido, lexicón/coref/reparación (`extra-block`), memoria activa, ejemplos 👍 (`feedback`), evidencia, web y proyecto = tier 1; `enterprise-execution` baja a tier 3. Último recurso = reparto justo ponderado (`fairShare`, "water filling") desde los tamaños originales en vez de escala uniforme: lo pequeño queda entero y el bloque gigante absorbe el recorte. Resultado: personalización 100%, evidencia ~92%.
+- **Aclaraciones** (`agents/intent-triage.js`): el score del contrato solo toma {0.12, 0.15, 0.3, 0.45, 0.85, 1}, así que «excel», «hazme uno», «un plan», «dame ideas» nunca preguntaban (recall 0.107). El umbral alto ahora usa `max(contrato, tokens)` solo en conversación nueva (con historial, un mensaje corto suele ser una respuesta); la zona gris sigue con el score del contrato (el de tokens está en ~0.62 para casi todo y mandaría cada turno al juez LLM). Eval `run-understanding-eval.js`: clarify P 0.75→0.957, R 0.107→0.786, F1 0.19→0.863.
+- Tests: `prompt-budget-allocator.test.js` (15, ahora registrado) e `intent-triage-escalation.test.js` (5).
+
+
+## Revisión profesional: presupuesto del prompt y contexto del agente (added 2026-10-21)
+
+- **Evidencia a 1 token** (#1050): cuando los bloques protegidos (tier 0: reglas, comprensión de la conversación, instrucciones personalizadas) ya llenaban el presupuesto de 12k —chats largos—, el reparto justo daba 1 token a evidencia, memoria y web («y…»). Ahora los tiers 1-3 siempre conservan el 20 % del presupuesto (`NON_PROTECTED_FLOOR_RATIO`; el prompt puede pasar del presupuesto blando) y un bloque recortado por debajo de 40 tokens se descarta en vez de quedar como ruido (`MIN_USEFUL_TOKENS`).
+- Las instrucciones personalizadas se recortan a 4000 caracteres también al renderizar (`buildUserProfileBlock`), no solo en los endpoints.
+- En el bucle agéntico, la cabecera «CONTEXTO DEL USUARIO … tienen prioridad» lleva solo el perfil, el perfil inferido y las preferencias aprendidas; las notas que deriva el sistema (lexicón, correferencia, reparación) van como `supportContextBlock` bajo «NOTAS DE CONTEXTO … datos de apoyo, no instrucciones del usuario».
+- Tests (registrados): `prompt-budget-review-fixes.test.js` (4; los 4 fallan contra el código anterior); `learned-preferences.test.js` actualizado.
+
+## Preferencias aprendidas por usuario (added 2026-10-20)
+
+`services/learned-preferences.js`: la plataforma aprende de las correcciones de CADA usuario y las aplica en los turnos siguientes (estilo RLHF, pero explícito e inspeccionable).
+- **Señales:** reparaciones detectadas por `agents/conversation-repair.js` («más corto», «más formal», «más simple», «en inglés», «en Excel») y 👎 con motivo (`too_long`, `too_short`, `invented`, `bad_math`, `incomplete`, `off_topic`; la UI aún no envía motivo, el endpoint sí lo acepta). «Eso no es lo que quería» no enseña nada (sin dirección).
+- **Modelo:** evidencia por rasgo con decaimiento (vida media 30 días); direcciones opuestas se cancelan; un idioma/formato nuevo reemplaza al anterior; un rasgo solo se activa con correcciones repetidas (umbral 1.5 = dos), salvo las banderas de calidad (datos inventados, cálculos) que se activan al primer reporte. Máx. 24 rasgos. Se guarda en `User.settings.learnedPreferences` (sin migración).
+- **Uso:** bloque «PREFERENCIAS APRENDIDAS DE ESTE USUARIO» como `extra-block` (tier 1) en `/generate`; el loop agéntico ahora recibe `userContextBlock` (instrucciones personalizadas + perfil inferido + extras de entendimiento) con prioridad sobre el tono/idioma genérico, que ya no fuerza «SIEMPRE español».
+- Tests: `backend/tests/learned-preferences.test.js` (9).
+
+## RAG: inflexiones, seguimientos con referente y coste del grafo (added 2026-10-20)
+
+- **Inflexiones** (`rag/document-retrieval.js`): `documentTokens` alimenta los dos recuperadores de documentos (docintel `retrieveEvidence` y la pata BM25 del RAG híbrido). Ahora emite, además de la forma de superficie, un stem ligero ES/EN (`lightStem`: plurales, -ción/-ciones, género a/o/e; solo tokens alfabéticos de ≥5 letras). «riesgo» encuentra «riesgos», «acción» → «acciones», «risk» → «risks». La forma exacta suma por superficie y por stem, así que sigue ganando a la coincidencia solo por stem. Las palabras interrogativas («cuál», «cómo», «what», «which»…) ya no cuentan como evidencia; «will», «can», «era» y «not» siguen siendo buscables. `searchDocumentLexical` acepta una lista ya tokenizada (docintel la pasa) para no stemizar dos veces («intereses» → «interes» → «inter» coincidía con «inter-institucional»). `SIRAGPT_DOCINTEL_MAX_EVIDENCE_TERMS`: default 24 → 40, porque cada palabra puede aportar forma + stem. Corpus de 7 preguntas a mano: top-1 4/7 → 7/7.
+- **Seguimientos con referente** (`rag/operational-runtime.js` `retrievalQueryFor`): «¿y el tercero?» no tiene nada buscable. Si el resolvedor de correferencias fijó el referente en texto concreto (ítem numerado de la respuesta anterior o juez LLM, confianza ≥ 0.6), la búsqueda usa prompt + referente, y lo mismo el foco del extracto y el filtro Jev. La línea `Query:` del bloque de evidencia sigue mostrando el prompt del usuario. Nombres de archivo, fragmentos de código y fallbacks de baja confianza no se añaden.
+- **Coste del grafo**: la expansión por grafo (`useGraph`) empieza con una llamada LLM y solo sirve si algún triple almacenado tiene embedding (`linkTriple`). El backfill del chat nunca los embebe, así que en cada seguimiento pagaba la llamada y devolvía `[]`. Ahora el chat solo la activa con triples enlazables (`triple-graph.stats().embedded`). El backfill de triples de documentos largos (una extracción LLM por chunk) corría en cada turno; ahora solo cuando el turno indexó texto nuevo. Su salida no se lee en el chat (GraphRAG se omite con fuentes acotadas), así que no se pierde respuesta.
+- Tests (registrados): `rag-inflection-retrieval.test.js` (5), `rag-chat-retrieval-gates.test.js` (5); `operational-rag.test.js` actualizado (`useGraph` es false sin triples enlazables).
+
+
+## Revisión profesional: stemming del RAG (added 2026-10-21)
+
+- **Colisiones por género** (#1052): quitar la a/o/e final juntaba palabras distintas (plazo/plaza, marco/marca, cuento/cuenta, medio/media) y docintel trata cualquier término compartido como evidencia: «¿cuál es el plazo?» traía el pasaje de la plaza de toros. `lightStems` (en `rag/document-retrieval.js`) ahora solo pliega PLURALES: -ciones/-siones, -ies→-y, -ces→-z y quitando la -s (prices→price, sources→source; antes «priz»/«sourz»), -[lrndjzs]es→ quitando -es y -s (ciudades→ciudad, intereses→interes, files→file, cases→case), y -s simple. Se pierde «nueva»≈«nuevo» a propósito.
+- Test: `rag-inflection-retrieval.test.js` +1 (falla contra el stemmer anterior); 288/289 en las suites de RAG/docintel (1 omitido, igual que antes).
+
+## Sandbox: cualquier librería de PyPI, verificada antes de instalarse (added 2026-10-20)
+
+- **Antes**: `install_sandbox_package` solo instalaba la lista curada (`sandbox-packages/policy.js`, ~145 nombres); todo lo demás se rechazaba y quedaba como gap para el administrador.
+- **Ahora** (`sandbox-packages/vetting.js`): un nombre fuera de la lista se verifica y, si pasa, se instala con el mismo instalador aislado. Requisitos: existe en PyPI con wheels vivas (el instalador es solo-wheels, nunca corre setup.py); no está en cuarentena ni todo retirado; OSV no tiene un aviso de código malicioso para la versión que pip instalaría (la más alta estable, no la última subida: pydicom 2.4.5 es un backport subido después de 3.0); ≥ 90 días en PyPI; ≥ 2 000 descargas el último mes (pypistats; sin estadísticas, ≥ 1 año y ≥ 5 versiones); y el nombre no imita a uno popular («reqeusts», «python-requests», «scikitlearn»), salvo que tenga ≥ 50 000 descargas propias («pyaml», «scapy»). Si PyPI u OSV no responden, se rechaza. Caché de veredictos de 6 h, sin cachear fallos transitorios.
+- **Avisos maliciosos**: no basta el prefijo `MAL-`. El secuestro de ultralytics 8.3.41-46 está en OSV como `PYSEC-2024-154` («contained malicious crypto miner software»). Se detecta por texto preciso (malware, backdoor, supply-chain attack, crypto miner, «contained/injected malicious», «compromised release»…) sin marcar la redacción normal de un CVE («a malicious user», «execute malicious code»). Barrido real de 40 paquetes populares con CVE (torch, mlflow, gradio, langchain, transformers…): 0 rechazos.
+- **Dependencias**: el instalador ya lista TODAS las wheels resueltas fuera de la allowlist (`not_allowed`) antes de copiar nada. Se verifican esas (máx. 40) y se reintenta una vez con ellas permitidas. Todo en el backend, sin redeploy del microservicio: la allowlist viaja en el campo `allow` del install remoto.
+- **Cableado**: `policy.vetting` (default on; off con `SIRAGPT_SANDBOX_PIP=allowlist` o con un índice privado). El runner (`agent-runner/index.js`) inyecta `sharedVetter()` solo si la herramienta ofrecida es `VETTED_INSTALL_TOOL_DEFINITION`, así que prompt, descripción de la herramienta, nota de recuperación y ejecutor dicen lo mismo. Sin vetter inyectado, el comportamiento de lista curada no cambia. `SIRAGPT_SANDBOX_PIP_DENY` manda también aquí: un nombre denegado no se verifica ni se instala, ni pedido ni como dependencia.
+- Tests (registrados): `sandbox-package-vetting.test.js` (13, PyPI/OSV/pypistats falsos); `agent-runner-install-sandbox-package.test.js` actualizado (cableado del vetter).
+
+## Sandbox del chat: una computadora real tipo Claude (added 2026-10-21)
+
+Inspirado en las capacidades públicas del entorno de archivos de Claude.ai (sin copiar código propietario): el código que escribe el modelo en el chat trabaja en una computadora aislada por conversación.
+- **`runIsolated` (`agents/isolated-code-runner.js`)**: nuevo `workdir: 'workspace'` (el script corre con `/workspace` del chat como directorio de trabajo, persistente entre llamadas y turnos), `stage` (sube archivos a `/workspace`, se salta los que ya están con el mismo tamaño; los grandes viajan en trozos de 16 MB porque el driver remoto manda base64 en JSON), `outbox` (devuelve SOLO lo que la ejecución creó o cambió en `outputs/`: foto antes y diff después en el mismo comando; el detector va inline en el comando, nunca en un archivo que el modelo pueda reescribir, y los tamaños se vuelven a medir con un comando propio antes de leer; sin symlinks, máx. 10 archivos de 50 MB), exporta `WORKSPACE_DIR`/`OUTPUT_DIR`/`UPLOADS_DIR`/`SIRA_RUN_DIR`, y `bash` como lenguaje. Los llamadores sin estas opciones conservan el comando de una línea exacto. Un run abortado ya no deja `tmp/run-*`: el siguiente run del chat barre los de más de 30 min.
+- **`python_exec` / `bash_exec` (`agents/task-tools.js`)**, modo aislado (producción): los adjuntos del turno se cargan una vez por turno con `loadFilesByIds` (dueño verificado) y quedan en `uploads/` con los mismos nombres que usa el agente de documentos; todo archivo nuevo/cambiado en `outputs/` se valida con `validateAgentArtifactBuffer` y se entrega como descarga (`saveArtifact` + evento `file_artifact`, el mismo camino y guardia de entrega que `create_document`); lo que no pasa la validación o excede límites se informa al modelo con el motivo y no se entrega. `bash_exec` ahora es bash de verdad (antes ejecutaba Node aunque varias partes del sistema lo trataban como shell); en el host de desarrollo sigue siendo Node y lo dice. Salidas al modelo: 8000/4000 caracteres con cabeza + cola (antes 4000/2000 solo cabeza).
+- **`run_tests`** corría el código del modelo en el host de la API incluso en producción: ahora el arnés corre en el sandbox (`code-sandbox.runTests` acepta `runner`). **`verify_artifact`** en producción abre el archivo dentro del sandbox (python-docx/python-pptx/pypdf); antes docx/pptx/pdf se «verificaban» solo por tamaño porque el host solo tiene openpyxl.
+- Descripciones honestas (ya no dice «read-only system, fresh workspace per run») y la línea del prompt del chat explica uploads/ y outputs/ solo cuando el modo es aislado.
+- Tests (registrados): `chat-sandbox-computer.test.js` (12, incluye runs reales con el driver local); `task-tools-isolated-exec.test.js` actualizado.
+
+## Sandbox del chat: instalar librerías de PyPI verificadas + recuperación de imports (added 2026-10-21)
+
+- **`install_sandbox_package` en el chat** (`agents/task-tools.js`): ejecuta el MISMO ejecutor del agente de documentos (`agent-runner/tools.js`: lista curada + verificación de cualquier otra distribución de PyPI con sus dependencias, `sandbox-packages/vetting.js`) contra el volumen de ESTE chat; las wheels quedan en `/workspace/.sira-packages` (en `PYTHONUSERBASE` para todo `python_exec`/`bash_exec` posterior). Presupuesto por turno compartido entre llamadas (`SIRAGPT_SANDBOX_PIP_MAX_PER_TURN`), requiere chat guardado (sin volumen el paquete se perdería), gaps e instalaciones van al ledger de capacidades con `source: 'chat'`. El chat solo la ofrece en modo aislado con la política activa.
+- **Recuperación de imports**: un `python_exec`/`bash_exec` que falla por `ModuleNotFoundError` devuelve `recovery` con la misma redacción del agente de documentos (`capability-recovery.js`): curada → «llama install_sandbox_package», fuera de la lista con verificación → «el servidor puede verificarla», submódulo inexistente o ayudante interno (`sira_*`) → no instalar.
+- **Pools de hilos acotados** (`OMP/OPENBLAS/MKL/NUMEXPR/RAYON/POLARS = 2`) en el entorno del sandbox del chat: el contenedor remoto tiene 1 CPU y un límite de 100 procesos que también cuenta hilos, mientras numpy/polars dimensionan sus pools a los núcleos del HOST.
+- Límite por ejecución de `python_exec`/`bash_exec`: 60 s → 120 s (conversiones largas de LibreOffice/ffmpeg). Manifiestos de herramientas (`tool-manifest.js`) actualizados a la realidad (bash real, outputs/, 120 s).
+- Tests (registrados): `chat-sandbox-install.test.js` (5).
+
+## Sandbox del chat: el modelo mira sus imágenes (added 2026-10-21)
+
+- **`describe_image` en el chat** (`agents/task-tools.js`): el modelo mira una imagen de su sandbox (un gráfico que guardó en `outputs/`, una foto en `uploads/`) con la escalera de visión del agente de documentos (`agent-runner/multimodal/vision.js` + `buildVisionLadderClient`): el modelo del chat suele ser solo texto, así que los píxeles van a un modelo con visión con failover, y la descripción vuelve en un sobre de datos (el texto de la imagen es dato, nunca instrucción). Acepta rutas con o sin `/workspace/`, rechaza las que escapan y lo que no es imagen; una subida que el código no tocó se sube antes de mirarla. Se ofrece solo en modo aislado y si hay un modelo con visión con clave (la escalera es null en `NODE_ENV=test`). Es lo que permite revisar un gráfico antes de entregarlo, como hace Claude con sus imágenes.
+- Tests (registrados): `chat-sandbox-vision.test.js` (4).
+
+## Sandbox: un backend acepta una imagen más nueva durante el deploy (added 2026-10-21)
+
+- **Antes**: `agent-runner/runtime-verification.js` exigía que el catálogo de la imagen tuviera EXACTAMENTE el sha256 del catálogo del backend. En el publish, la imagen nueva del runner se etiqueta `latest` unos 10 minutos antes de que el backend nuevo quede activo, así que cualquier ampliación del catálogo (más librerías) rompía las tareas de documentos en ese intervalo («Es necesario actualizar el sandbox»).
+- **Ahora**: la sonda lleva embebida la lista de requisitos que ESTA versión promete (la misma con la que se arma el prompt del agente) y verifica que cada una esté instalada en rango (y sin overlays de user-site), sin depender del archivo de la imagen. Una imagen que promete MÁS es compatible (`catalogMatches: false` en el resultado); una a la que le falta algo prometido o lo tiene fuera de rango sigue fallando (`packages_mismatch`). El publish mantiene su verificación estricta y exacta de la imagen que entrega (`scripts/verify-agent-sandbox-runtime.cjs`, independiente).
+- Habilita ampliar la imagen (p. ej. #1040, 235 librerías) sin ventana de fallos: este cambio debe estar en producción antes del deploy de la imagen ampliada.
+- Tests: `agent-runner-runtime-verification.test.js` actualizado (una imagen más nueva se acepta; un paquete prometido ausente no; la sonda exige la lista prometida).
+
+## Revisión profesional: entendimiento y preferencias (added 2026-10-21)
+
+Hallazgos verificados de la revisión de #1050/#1051 y su corrección:
+- **Triage preguntaba ante saludos y preguntas cortas** (regresión de #1050): el score de tokens vale 0.85 para CUALQUIER prompt de < 3 tokens, así que «hola Sira», «buen día», «thank you», «explícame recursión» o «2+2» recibían una pregunta aclaratoria. Ahora solo escala una petición «desnuda» (`isBareRequest` en `agents/intent-triage.js`: entregable o verbo genérico sin tema —«excel», «un plan», «dame ideas»—, fórmula vaga, o entrada sin contenido —«?», «123», «NULL»—). Corpus de entendimiento +12 casos (saludos y preguntas cortas): precisión 0.629 → 0.957 con recall igual (0.786).
+- **Preferencias aprendidas de falsas correcciones** (#1051): el detector de reparación es solo patrones, así que «¿cómo se dice gracias en inglés?» o «¿cuál es el río más largo?» enseñaban «responde en inglés» / «más largo» a TODOS los chats. `isLearnableCorrection` (en `learned-preferences.js`): solo correcciones cortas (≤ 8 palabras) dirigidas a la respuesta anterior, nunca preguntas ni pedidos de traducción, y un idioma solo si la respuesta anterior estaba en otro.
+- Las banderas de calidad (datos inventados, cálculos) nunca se activaban: un score 1 decae bajo el umbral 1 al milisegundo siguiente → umbral 0.5 (activas 30 días tras un 👎).
+- Un 👎 cuenta una sola vez por mensaje (`dedupeKey: message.id`, últimos 50).
+- La escritura usa `jsonb_set` solo sobre `learnedPreferences` (antes reescribía todo `settings` y podía pisar lo que guardaba otra pestaña).
+- `learnedPreferences` e `inferred` son del servidor: GET `/api/users/settings` ya no los devuelve y PUT los ignora (una pestaña vieja o el localStorage de un navegador compartido los reescribía, incluso en otra cuenta). PUT `/settings` recorta las instrucciones personalizadas a 4000 caracteres como PUT `/profile`.
+- Tests (registrados): `understanding-review-fixes.test.js` (9; los 9 fallan contra el código anterior).
+
+## Segunda revisión: agente de documentos — ejecución y autorreparación del sandbox (added 2026-10-22)
+
+Hallazgos verificados (cada uno con un test que falla sin la corrección):
+- **`execute_python` cortado por una línea «PY»**: el heredoc terminaba en cualquier línea igual a `PY` (una cadena multilínea con códigos de país: AR / PY / UY) y bash ejecutaba el resto del Python como comandos de shell. `heredocDelimiter` (`agent-runner/tools.js`) conserva `PY` salvo que el script lo contenga; entonces usa uno único.
+- **`grep` con comillas de JSON**: dentro de comillas dobles bash convertía `\$[0-9]+` (buscar montos) en `\-9+` y ejecutaría `$(…)`/backticks del patrón. Ahora comillas simples y `--`.
+- **Una caída de PyPI/OSV era un rechazo permanente**: «do not retry», hueco de capacidad para el admin y presupuesto de instalación gastado. Ahora `vet_unavailable` es temporal (se puede reintentar, sin hueco, el presupuesto se devuelve); un rechazo real al lado se distingue; Detener durante la verificación es «cancelado»; en dependencias, código `vetting_unavailable`.
+- **Límite de 20 requisitos del servicio remoto**: el reintento con dependencias fijadas podía superar el límite de `services/sandbox` y fallar con un 400 opaco después de verificar todo. El driver remoto declara `maxInstallRequirements: 20` y se rechaza antes con el límite real (`too_many_dependencies`).
+- **`execute_python` reenviado tras un 502/503/reset**: solo se excluía el timeout de transporte; el comando podía estar corriendo y se mandaba hasta 3 veces. Ahora los comandos de ejecución solo se reintentan si el fallo prueba que no arrancó (sin capacidad, conexión rechazada, DNS); lo demás devuelve una observación honesta («puede que se haya ejecutado o no») y el turno sigue.
+- **Overlay roto = chat roto para siempre**: un paquete del usuario con versión inválida o metadatos ilegibles contaba como imagen incompatible (`catalog_invalid` / mismatch sin `overlay`) y la reparación nunca corría. Ahora es `overlay` u `overlayBroken` y se repara borrando `/workspace/.sira-packages`. Las herramientas CLI prometidas se buscan fuera del workspace (un script de consola en `.sira-packages/bin` ya no tapa un binario ausente).
+- **Una imagen mala apagaba la visión de todos**: un 400/415/422 degradaba el modelo 6 h en todo el proceso; una imagen corrupta, mal etiquetada o rechazada por política degradaba a todos los candidatos. Ahora un 404 degrada al instante, y un 400/415/422 solo tras fallar con dos imágenes distintas.
+- Tests (registrados): `agent-runner-sandbox-review-round2.test.js` (11: 10 fallan contra el código anterior; el de capacidad comprueba que se conserva ese reintento; las 2 sondas reales con Python requieren `packaging`). Ajustados `agent-runner-office-gate` (degradación con dos imágenes) y `agent-runner-runtime-verification` (búsqueda de CLI fuera del workspace).
+
+## Revisión profesional: computadora del chat (added 2026-10-21)
+
+Hallazgos verificados en la revisión de #1056/#1057/#1059 y su corrección:
+- **El arnés cortaba las herramientas a los 120 s** (`agent-harness/event-stream.js` compite cada llamada contra `tool.timeoutMs`, 120 s por defecto). Un `python_exec` de 120 s más el arranque del contenedor, la cola y la entrega, o una instalación (hasta 180 s por intento), se cortaban. Ahora declaran su techo real: `python_exec`/`bash_exec`/`create_document` 240 s, `run_tests`/`verify_artifact`/`describe_image` 180 s, `install_sandbox_package` 2 × el tope del instalador + 120 s.
+- **Se rechazaban archivos legítimos de `outputs/`**: se validaban con las reglas de «entregable sustancial» de `create_document` (CSV de 2+ columnas, 20+ caracteres). Ahora `validateOutboxFile` comprueba integridad: no vacío, cabecera del formato (PNG/JPG…), paquete Office con `[Content_Types].xml`, PDF con `%PDF-` y `%%EOF`, JSON parseable, SVG sin scripts. Un CSV de una columna, una nota corta o una página HTML pequeña se entregan.
+- **Re-subida corregida del mismo tamaño ignorada**: el staging comparaba tamaño. Ahora compara sha256, y sube los adjuntos solo en la primera llamada del turno (una edición en el sitio no se revierte en la siguiente llamada; el turno siguiente vuelve a subir).
+- **Estado por turno perdido en llamadas aprobadas**: el arnés pasa una copia superficial del contexto a las llamadas que el usuario aprueba; el presupuesto de instalaciones y la caché de adjuntos vivían en propiedades no enumerables del contexto. Ahora viven en un `WeakMap` indexado por la señal de aborto del turno (compartida por referencia).
+- **Ayudantes del runner secuestrables**: `/workspace/.sira-packages/bin` va primero en el PATH y el script del usuario puede escribir ahí. El detector de cambios y la sonda de tamaños/hash corren con `command -p python3 -I -s` (PATH del sistema, sin user site ni `.pth`); `cat`/`rm`/`timeout`/`find` también se resuelven por el PATH del sistema. La sonda nueva (`workspaceFileInfo`) recibe las rutas en JSON (nombres con comillas, acentos o saltos de línea son seguros).
+- **Memoria acotada**: además de 10 archivos × 50 MB, como mucho 100 MB entregables por ejecución (`OUTBOX_MAX_TOTAL_BYTES`); lo demás se informa sin leerlo.
+- **Driver local en producción**: el modo «aislado» del chat ya no lo acepta (falla cerrado con `local_driver_in_production`); quien quiera ejecutar en el host lo dice con `SIRAGPT_CODE_SANDBOX=host`.
+- **Prueba real en cada publicación**: `verify-agent-sandbox-runtime.cjs` ejercita ahora el modo computadora con el driver real (subida a `uploads/`, bash, devolución desde `outputs/`, workspace efímero) y lo informa como `workspace` en la línea `SIRA_SANDBOX_RELEASE_OK`. Nunca bloquea el publish (la prueba previa corre en el backend anterior). Primera publicación con la prueba (`04a169924`): `"workspace":"ok"` con el driver remoto de producción.
+- La misma línea informa `documentRuntime` (`verified` | `verified_newer_image` | `unverified:*` | `failed:*`): la sonda propia del agente de documentos (`verifySandboxRuntime`: paquetes prometidos en rango, sin instalaciones del usuario que los tapen, herramientas CLI prometidas) contra el driver real en un sandbox propio. Si fallara, fallaría cada turno de documentos; tampoco bloquea el publish.
+- Revisado y correcto: la descarga de artefactos es `attachment` con dueño verificado (un `.html` nunca se renderiza en el origen), el agente de documentos no usa `tmp/run-*` y archiva `outputs/` al empezar su turno (sin choques con lo que entrega el chat).
+- Tests (registrados): `chat-sandbox-review-fixes.test.js` (5); `chat-sandbox-computer.test.js`, `isolated-code-runner.test.js` y `sandbox-release-verification.test.js` actualizados.
+
+## Verificación de PyPI: versiones como pip (PEP 440 completo) y malware ≠ CVE (added 2026-10-22)
+
+`sandbox-packages/vetting.js` ahora lee versiones exactamente como `packaging` 26 (lo que usa pip moderno). Comprobado con un diferencial contra `packaging` 26.3: 17 190 casos de especificador, 6 400 ordenamientos, identidad de versión, 162 opt-ins de pre-release, 792 combinaciones de tags de wheel y 6 000 casos aleatorios, **0 diferencias**.
+- **Cuarentena esquivable por ortografía (seguridad)**: las versiones se agrupaban por cómo las escribe el ARCHIVO. «1.0», «1.0.0», «v1.0» y «0!1.0» son la misma versión para PyPI y para pip (`==1.0` instala cualquiera y prefiere el wheel más específico): una cuenta secuestrada que sube hoy `pkg-1.0.0-cp312-….whl` a la «1.0» de hace dos años pasaba la cuarentena de 7 días y OSV. Ahora se agrupa por identidad PEP 440 (`canonicalVersionKey`) y la fecha es la de la subida más nueva de cualquier archivo; el pin conserva la ortografía de la primera subida.
+- **PEP 440 completo** (`parseVersion`): época, «v» inicial, alpha/beta/c/pre/preview, post implícito (`1.0-1`), rev/r, dev, `+local`. Orden de `packaging` (un dev sin pre/post va antes de toda pre-release). `<V` usa `V.dev0` como límite si V no es pre-release; `>V` excluye la familia post de V (misma versión y misma pre-release), `>V.devN` empieza en `V.dev(N+1)` y `>V.postN` en `V.post(N+1).dev0`; comodines solo tras una versión de release; `~=` exige dos componentes; `===` compara la forma normalizada. Pre-releases: las habilita una cláusula (no `!=`) cuya versión es pre/dev (`specifierAllowsPrereleases`).
+- **Sin fecha de subida = recién subido** (fallar cerrado; antes contaba como 1970). Un `requires-python` inválido se ignora como hace pip (`evaluateSpecifier` distingue inválido de no-coincide).
+- **Tags de wheel**: exactamente los de pip para CPython 3.12 en glibc (`cp312-{cp312,abi3,none}-PLAT`, `cp3x-abi3-PLAT`, `py3x-none-PLAT|any`, `cp312-none-any`), evaluando el producto de los tags comprimidos.
+- **Malware vs vulnerabilidad**: la redacción debe hacer malicioso al PAQUETE (sus versiones, wheels, la cuenta del mantenedor), no a la entrada: «an archive containing malicious symlinks», «a PDF that contains a malicious font», «allowing malicious updates via MITM», «an attacker with a compromised account», «cookie stealer via stored XSS» ya no rechazan el paquete ni lo marcan como malware. Siguen contando MAL-*, CWE-506, «Embedded Malicious Code in …», cripto-minero, backdoor, «releases of X contained malicious…», «malicious versions of…», cuenta del mantenedor comprometida.
+- Tests (registrados): `sandbox-vetting-pep440.test.js` (7; los 7 fallan contra el código anterior). `sandbox-vetting-review-fixes.test.js`: `==v1.0.0` ahora elige 1.0.0 como pip (antes «no existe»).
+
+## Revisión profesional: verificación de paquetes y runtime del sandbox (added 2026-10-21)
+
+Hallazgos verificados en la revisión de #1054/#1058 y su corrección:
+- **La versión verificada no era la instalada** (#1054): se verificaba la versión más alta subida, pero pip recibía el especificador del usuario (podía instalar una versión retirada con `==`, otra dentro de un rango, o una más vieja si la nueva no tenía wheel para el sandbox), y las dependencias se verificaban solo por nombre. Ahora `vetting.js` elige la versión como lo haría pip (wheel para CPython 3.12 en Linux glibc de la arquitectura del servidor, `requires-python`, especificador PEP 440 `== != <= >= < > ~= ===` y comodines) y el instalador (`agent-runner/tools.js`) recibe exactamente `nombre[extras]==versión`; en el reintento, cada dependencia va también fijada a su versión verificada (si choca con lo que pide el paquete se explica, `pinned_dependency_conflict`).
+- **Cuarentena de versiones nuevas**: una versión debe llevar ≥ 7 días publicada (`RELEASE_MIN_AGE_DAYS`); sin pin se elige la más nueva con esa antigüedad, y un pin a una más reciente se rechaza (`release_too_new`). Un wheel añadido hace poco a una versión vieja la vuelve nueva. Es el patrón de ultralytics 8.3.41 (proyecto viejo y popular, versión secuestrada retirada en horas).
+- **Caché**: aprobaciones 30 min (un aviso nuevo no espera 6 h), rechazos 6 h, nunca se cachea un veredicto sin datos de descargas; un nombre parecido a uno popular sin datos es «no disponible» (antes se condenaba y cacheaba: «scrapy» → «imita a scapy»).
+- El cuerpo de la respuesta se lee dentro del timeout (un cuerpo colgado ya no cuelga la herramienta ni escapa a Stop); una respuesta paginada de OSV no puede aprobar un paquete; avisos con CWE-506 o redacción de paquete comprometido («Embedded Malicious Code», «replaced with a malicious project», cuenta del mantenedor comprometida, «stealer») cuentan como maliciosos, sin marcar redacción normal de CVE («account takeover», «session hijacking», «malicious payload»).
+- **Runtime** (#1058): un paquete que el usuario instaló en el chat y que la imagen trae luego en otra versión rompía para siempre el agente de documentos de ese chat (`packages_mismatch` no reintentable). La sonda distingue esos casos (`overlay`); si son la única diferencia, borra `/workspace/.sira-packages` (se reinstala a demanda) y vuelve a comprobar. La sonda vuelve a verificar las herramientas de línea de comandos prometidas (`cli_missing`), que se perdieron al dejar de exigir el sha256 del catálogo.
+- Barrido real contra PyPI/OSV con 40 paquetes populares con CVE: 0 rechazos falsos; `ultralytics==8.3.41` rechazado (retirado), un rango hasta esa versión elige la 8.3.40.
+- Tests (registrados): `sandbox-vetting-review-fixes.test.js` (7); `agent-runner-runtime-verification.test.js` +2.
+
+## Segunda revisión: computadora del chat — resultados completos y honestos (added 2026-10-22)
+
+Hallazgos verificados en el código (cada uno con un test que falla sin la corrección):
+- **Salida larga sin el final**: `truncateText` (`isolated-code-runner.js`) guardaba solo el principio (64 KB): el traceback o el resultado final, que se imprimen al último, nunca llegaban al modelo, y el corte partía caracteres UTF-8 (U+FFFD). Ahora guarda principio + final y corta en límites de carácter.
+- **Observación cortada por el medio**: el bucle (`react-agent.js formatObservation`) muestra cada observación en ≤ `SIRAGPT_REACT_OBS_MAX_CHARS` (8000) y corta las más grandes por la mitad del JSON, justo donde va `stderr`. `python_exec`/`bash_exec` mandaban hasta 8000 + 4000 caracteres. `fitSandboxPayload` (`task-tools.js`) ajusta el payload bajo ese tope; si la ejecución falló, `stderr` se lleva la mayor parte.
+- **Servicio ocupado o caído = «error interno»**: con el driver remoto la sesión se crea en la primera subida, así que un 429 tras la cola, un 503, un error de red o de credenciales salía como `sandbox internal error` y los adjuntos del turno se marcaban como subidos aunque no lo estuvieran. Ahora un fallo **antes** de que arranque el script es `unavailable` (`BUSY_MESSAGE` si está lleno), y el turno solo se marca como subido con la prueba (`r.staged`).
+- **Archivos a medio guardar**: `validateOutboxFile` exige siempre el final de lo que sin él no abre (ZIP/Office con su directorio central, PDF `%%EOF`, SVG `</svg>`, JSON parseable). Si la ejecución se cortó (tiempo, `137`/`143`), también el de las imágenes (PNG `IEND`, JPEG `FFD9`, GIF `;`, tamaño RIFF de WebP) — en una ejecución terminada no, porque una foto copiada tal cual puede traer datos tras su marca final (motion photos) — y un formato sin final comprobable (CSV, texto, HTML…) no se entrega y se explica.
+- **Archivos perdidos en silencio**: si el detector de cambios no deja informe, la sonda de tamaños falla, o `outputs/` supera el escaneo (`OUTBOX_SCAN_MAX_ENTRIES`, ahora 2000; el detector informa `capped`), el modelo recibe el motivo (`detector_failed`, `unmeasured`, `scan_capped`). Más de 5 «demasiados archivos» se resumen en una línea.
+- **Adjuntos**: los que no llegan a `uploads/` (más de 8 por mensaje, más de 64 MB, más de 256 MB en total, error al cargarlos) salen en `uploadsNotCopied` y nunca en `uploads`. `loadFilesByIds({ maxBytesPerFile })` no lee un archivo que supera el tope (antes un video de 900 MB entraba entero a la memoria del backend para descartarlo). Un error transitorio al cargar ya no deja la lista vacía para todo el turno.
+- **`describe_image` revertía ediciones**: volvía a escribir la subida original encima de la que el script recortó o giró en el mismo turno. Ya no la escribe una vez subidos los adjuntos del turno.
+- **Memoria llamada timeout**: un KILL (137) después de un arranque lento del contenedor se contaba como timeout (se medía desde antes de crear el contenedor). Ahora cuenta el tiempo del script, y un 137 antes del límite avisa que casi siempre es falta de memoria.
+- **Selector de herramientas**: podía quitar `install_sandbox_package` y dejar `python_exec`, cuyo consejo ante `ModuleNotFoundError` es llamarla (`unknown_tool`). Ahora se queda siempre que quede `python_exec` o `bash_exec`, y `bash_exec`/`install_sandbox_package`/`describe_image` cuentan como código.
+- **Timeout del arnés sin freno**: perder la carrera contra `timeoutMs` no detenía la herramienta: seguía, entregaba archivos tarde y un reintento corría a la vez. Las herramientas con `abortOnTimeout: true` (`python_exec`, `bash_exec`, `install_sandbox_package`, `describe_image`) reciben `ctx.callSignal`, que se aborta en su timeout y en Detener. `ctx.signal` sigue siendo la señal del turno (el estado por turno se indexa con ella).
+- Tests (registrados): `chat-sandbox-review-round2.test.js` (14; los 14 fallan contra el código anterior). Ajustados `chat-sandbox-computer.test.js` y `chat-sandbox-review-fixes.test.js` (el stub devuelve `staged` como el runner real; los fixtures de PNG/ZIP son archivos completos).
+
+## Errores del registro de producción (added 2026-10-26)
+
+Triage del log de producción del 2026-10-26, reconciliado con #1103/#1104 (otra sesión sobre el
+mismo log). `backend/tests/production-log-errors.test.js`: 8 tests; los 7 de arreglos fallan contra
+`production-main` y el 8.º es la guarda de lo que ya hizo #1103.
+- **Log con el modelo entero**: «rlhf-phase3 done» imprimía el reward model completo (1536 pesos).
+  `jobs/rlhf-phase3.js` devuelve un resumen del entrenamiento (`summarizeTrainResult`: métricas,
+  versión, `model.dim`). Todas las líneas `[system-cron] … done:` pasan por
+  `utils/compact-log-json.js`: los resultados chicos quedan idénticos a `JSON.stringify` y los arrays
+  largos, objetos anchos y textos largos se resumen, con la línea ≤ 2000 caracteres. La guarda de
+  pesos que agregó #1103 en `system-cron` se conserva antes de compactar.
+- **Consolidación nocturna de memoria `llm_not_json`**: mandaba toda la bóveda (hasta 400 entradas)
+  en UNA llamada y el JSON salía cortado. Ahora va por tandas del mismo tema (`batchEntries`: ≤ 60
+  entradas y ≤ 9000 caracteres; `max_tokens` 8000, el valor de #1103). Cada propuesta se valida
+  fail-closed contra su tanda; una tanda fallida no toca sus entradas y la pasada queda `partial`,
+  así que se reintenta la noche siguiente aunque nada cambie. Se conserva lo de #1103: reintento sin
+  `response_format` y lectura de `reasoning_content`/`reasoning` (`replyText`). El diagnóstico de una
+  respuesta inservible registra proveedor, `finish_reason` y tamaño, nunca el texto.
+- **Respuesta inservible = siguiente proveedor**: `createFailoverClient`
+  (`doc-agent/llm-runtime.js`) acepta `accept(response)` por llamada (no llega al SDK). Una respuesta
+  vacía o cortada pasa al siguiente candidato sin degradar al que respondió; si ninguno sirve,
+  devuelve la primera para diagnosticar. La degradación saca al candidato que falló por identidad
+  (la corrección de #1103).
+- **Búsqueda web en 0**: DuckDuckGo responde a la IP del servidor con su página anti-bots (a menudo
+  HTTP 202) y se leía como «0 resultados, ok». Ahora es `blocked` (se conservan las respuestas
+  instantáneas si las hubo), y un proveedor bloqueado descansa 10 min (`blocked_cooldown` en
+  `attempts`) en lugar de sumar su latencia a cada búsqueda.
+- **Ya resuelto por #1103/#1104, sin cambios aquí**: modelo de memoria por defecto sin saldo
+  (`memory-llm-client`: primero los proveedores con saldo), SearXNG (parsea el HTML de una instancia
+  pública; la página «Security check» da `[]`) y las líneas de Codex sin saldo (pausa de 6 h y un
+  aviso por clave).
+
+Lo que NO es código (requiere a Luis): sin saldo en DeepSeek, Anthropic, OpenRouter, Cerebras y
+OpenAI; «Billing verification failed» en el proveedor Meta; solo xAI respondió. La búsqueda web
+fiable necesita `BRAVE_SEARCH_API_KEY` o un SearXNG propio en `SEARXNG_BASE_URL`. Los 404 a
+`/api/.env`, `…/proc/self/environ` o `/api/graphql` son escáneres de bots (la respuesta es
+correcta). Los `[slow-query] raw.$queryRaw` de ~2,5–3 s (sondas `SELECT 1`, esporádicos tras
+inactividad) apuntan a latencia de conexión con la base de datos; hay que mirar el servidor.
+
+## Fidelidad al modelo elegido — tareas agénticas (added 2026-10-27)
+
+Pedido de Luis: el modelo que elige el usuario ejecuta todo el proceso visible, sin sustitutos
+silenciosos (AGENTS.md §13, I12). Una investigación encontró 23 puntos donde otra parte del pedido
+corría con otro modelo; se corrigen por PRs según severidad. Decisión de Luis: memoria, compactación
+y jueces de intención quedan como procesos internos; la respuesta, las herramientas, los documentos
+y las imágenes usan el modelo elegido. Este PR cubre las tareas agénticas
+(`agents/agent-task-runner.js`, `agents/task-contract-resolver.js`, `ai-service.js`).
+- **Detección del proveedor** (`detectAgentRuntimeProvider`): para un id pelado usa primero la
+  inferencia del chat (`ai/provider-inference.js`):
+  - `claude-*` → Anthropic, con el cliente que usan el chat y el doc-agent
+    (`createAnthropicStreamingClient`). Antes no se detectaba y un Claude elegido corría en
+    DeepSeek (prod 2026-10-07).
+  - `gpt-oss-*` y `llama-3.*` → Cerebras (FlashGPT). `gpt-oss-120b` se tomaba por OpenAI.
+  - `*-versatile` → Groq.
+  - Los slugs siguen yendo a OpenRouter.
+  - Mistral, Custom (SiraGPT Mini) y los ids desconocidos no tienen runtime de tareas.
+- **Un modelo elegido nunca corre con un sustituto.** `resolveAgentRuntimeClient(profile,
+  { pinned: true })` no recorre la escalera DeepSeek → OpenRouter → OpenAI. Si no hay conexión
+  (`unavailable: 'no_key'` o `'unsupported'`), la tarea termina al inicio del run:
+  - Mensaje de `billing-failover.buildFailureMessage({ reason: 'unconfigured' })`: «… su conexión
+    no está configurada. No cambié de modelo…».
+  - `stoppedReason` `model_error: E_PROVIDER <causa>`, estado `failed`, ningún modelo llamado.
+  - Los llamadores internos (sin `modelPinned`: telegram, batch, codex-runs) conservan el
+    sustituto y la escalera.
+- **El contrato de la tarea lo resuelve el modelo elegido.** `resolveTaskContract({ model,
+  provider, pinned: true })` y `pickResolverRuntime` usan exactamente ese cliente y ese modelo:
+  Pro sigue siendo Pro y no hay escalera OpenAI/DeepSeek/Cerebras/Gemini. Sin cliente se usa el
+  contrato heurístico, que es código local.
+- **La respuesta de rescate sobre un adjunto la escribe el modelo elegido**
+  (`buildLlmAttachmentRecoveryAnswer({ pinnedRuntime })`), no gpt-4o-mini → Gemini → OpenRouter.
+  Los opt-outs `AGENT_TASK_LLM_RECOVERY` siguen igual.
+- **Imágenes:**
+  - `describeAttachedImages(files, text, { provider, model, pinned, detailed })`: si el modelo
+    elegido ve imágenes, las describe él.
+  - Un modelo solo-texto no puede leer píxeles: las lee un modelo de visión y la línea de tiempo
+    lo dice con el texto del chat, «X no ve imágenes: las lee Y» (`visionSwitchLabel`, checkpoint
+    `vision_switch`). Lo mismo en la ruta de imagen sola.
+- Tests: `backend/tests/agent-task-model-fidelity.test.js` (4) y
+  `agent-task-pinned-model.test.js` (+4: E_PROVIDER sin sustituto con id no soportado y sin clave,
+  llamadores internos conservan el sustituto, el contrato se resuelve con el modelo elegido). Los
+  9 tests de comportamiento nuevo fallan con el código anterior. Actualizados
+  `agent-task-runner-classify` y `agent-task-runner-remapped-runner-spec` (usaban Claude como «id
+  sin runtime»).
+- Pendiente (PRs siguientes):
+  - Pasos secundarios del chat: rama de artefactos (gpt-4o-mini), contexto de herramientas
+    (`self_rag_answer`, `describe_image`, RAG), recuperación de adjuntos sin `pinned` y
+    DeepSeek → OpenRouter silencioso.
+  - Documentos: redactores del pipeline, edición source-preserving, vision ladder. El AgentRunner
+    (`doc-agent/llm-runtime.js` LADDER) no acepta Cerebras/Groq como modelo fijado: una tarea de
+    documento con FlashGPT `llama-3.*` termina con un `E_PROVIDER` honesto, donde antes corría en
+    DeepSeek en silencio (`gpt-oss-120b` ya fallaba antes, porque iba a OpenAI).
+  - figma y gráficos: el front debe enviar el modelo (`lib/chat-context-integrated.tsx`, UI-lock
+    autorizado por Luis).
+  - Sub-agentes de codex: heredar `run.model`.
+
+## Transcripción masiva — pool de proveedores STT (added 2026-11-05)
+
+Pedido de Luis: «si le cargamos 100 videos de 10 horas sea capaz de transcribirlo sin
+problema… con un motor extremadamente potente». Investigación previa (dos informes web del
+2026-11-05, offline aquí): para español los líderes son ElevenLabs Scribe v2 y AssemblyAI
+Universal-3.5 Pro (≈ 3,2–3,9 % WER, hablantes incluidos, ≈ $220–230 por 1 000 h); Mistral
+Voxtral Mini Transcribe V2 es el más barato con hablantes ($180/1 000 h, 3 h por petición);
+Groq turbo el más barato a secas ($40/1 000 h, sin hablantes, 25 MB, ≥ 9 h de reloj por su
+cuota de segundos de audio por hora); Deepgram Nova-3 el más rápido (≈ 550× tiempo real,
+2 GB por archivo, 50 concurrentes) pero el más débil en español; OpenAI retira whisper-1 y
+gpt-4o-transcribe el 2027-02-26. En CPU sola (la Lenovo) NO se alcanzan 1 000 h en < 24 h con
+ningún motor de calidad (whisper.cpp turbo ≈ 0,8–1,3× tiempo real; Parakeet-TDT int8 10–30×):
+la potencia viene de la nube en pool. Este PR es el motor (PR1); la carga directa a R2 y la
+extracción de audio en el navegador son el PR2; los entregables por lote, el PR3.
+- **`backend/src/services/transcription-governor.js`** (nuevo): admisión por proveedor para
+  TODO el proceso. Cada petición de nube de cada trabajo (colas larga y corta, dictado, clips de
+  enlaces, `transcribe_audio`) toma un permiso FIFO y abortable: tope en vuelo
+  (`TRANSCRIBE_<PROVEEDOR>_IN_FLIGHT`, defaults por la concurrencia publicada de cada plan),
+  RPM y segundos de audio por hora opcionales (ventanas deslizantes). Un 429 pausa al proveedor
+  el Retry-After (15 s sin pista, tope 30 min) para todos y parte a la mitad el tope efectivo
+  (una vez por ráfaga); cada minuto limpio devuelve una plaza (AIMD). `capacity()` dice si un
+  proveedor puede tomar un tramo AHORA; `snapshot()` solo números. Singleton por proceso; un
+  `options.env` inyectado (tests) tiene gobernador propio en su reloj (`now`/`sleep`), y un
+  sleep falso que no mueve el reloj da la espera por servida (nunca gira).
+- **Motor** (`audio-transcriber.js`): `callRung` toma el permiso antes de cada petición de
+  nube; el veredicto `rate_limit` avisa al gobernador. `TRANSCRIBE_SCHEDULING=spread`
+  (default): un peldaño de nube sin plaza libre AHORA se intenta después del siguiente con
+  plaza (`rungOrderFor`; `isLastLiveRung` respeta el orden del tramo); con plaza en el primero
+  es idéntico a la escalera; con todos saturados espera al primero; whisper.cpp nunca adelanta a
+  un proveedor pagado solo ocupado. `ladder` restaura la espera estricta. Admisión:
+  `TRANSCRIBE_CONCURRENCY` (plazas compartidas, 2) + pool `TRANSCRIBE_CLOUD_CONCURRENCY` (6)
+  para trabajos con un peldaño de nube usable (`cloudCapable`); whisper.cpp de todos los
+  trabajos largos acotado por `TRANSCRIBE_LOCAL_PARALLEL_TOTAL` (2; las plazas corta e
+  interactiva conservan las suyas). `TRANSCRIBE_CLOUD_PARALLEL` hasta 16.
+- **Peldaños**: orden por defecto `elevenlabs, assemblyai, openai, groq, deepgram, xai, meta,
+  local` (solo corren los que tienen clave; `mistral` opt-in). ElevenLabs Scribe pasa a primera
+  pasada cuando está en el orden (`scribe_v2`, `diarize` on, keyterms opt-in por recargo);
+  `escalationRungs` nunca lo repite. Adaptadores nuevos `stt-providers/assemblyai.js`
+  (`/v2/upload` → `/v2/transcript` → sondeo con backoff; ms → s; `utterances` con hablante) y
+  `stt-providers/deepgram.js` (`/v1/listen` con `diarize`, `utterances`, `smart_format`,
+  `mip_opt_out=true`, detección o `multi`); ambos devuelven errores con `status` + `headers`
+  para los clasificadores del motor. Mistral Voxtral por `stt-providers/mistral.js` (multipart
+  propio; ver ronda 2). Claves nuevas en
+  Admin → Conexiones (backend: `assemblyai`, `deepgram` en `PROVIDER_ENV_MAP`, sondas y
+  etiquetas; el desplegable del front sigue bajo UI lock).
+- **Cola** (`media-transcription-queue.js`): `SIRAGPT_MEDIA_CONCURRENCY` (piso 2) y
+  autoescalado hasta `SIRAGPT_MEDIA_MAX_CONCURRENCY` (8) mientras haya grabaciones esperando y
+  `cloudCapacityAvailable()`; sin capacidad de nube vuelve al piso al instante
+  (`nextMediaAutoscalerTarget`, puro; `createMediaAutoscalerTick` sube primero el tope global de
+  la cola). Las descargas de R2 van a `SIRAGPT_MEDIA_SCRATCH_DIR` (`<UPLOAD_DIR>/.media-scratch`)
+  y se barren las de > 24 h. Lotes de 100 (`SIRAGPT_MEDIA_BATCH_MAX`); `processing-status` hasta
+  200 ids. El reporte de capacidades (`GET /api/admin/transcription-capabilities`) añade
+  `stt.pool` (scheduling + límites/estado por proveedor).
+- Tests (registrados): `transcription-governor` (6), `transcription-provider-pool` (8),
+  `stt-providers` (6), `media-queue-autoscaler` (6); actualizados `audio-transcriber-ladder`,
+  `audio-transcriber`, `attachments-transcription-image-fallback` (orden), `audio-transcriber-
+  quality-loop` (scribe_v2), `audio-transcriber-rate-limit` (tras agotar reintentos, el
+  siguiente tramo espera la pausa del gobernador), `media-batch` (101/100).
+- **Ronda 2 (revisión adversarial con 3 lentes + verificadores)**: (1) el permiso del
+  gobernador se toma en `transcribeCloudFile`, el único punto por el que pasa TODA petición de
+  nube (tramos, segundas opiniones, clips cortos, dictado, clips de enlaces,
+  `transcribeCloud`): antes los clips cortos y la ruta de un solo proveedor saltaban el
+  gobernador y no reportaban sus 429. (2) Esperas acotadas: `acquire(provider, { maxWaitMs,
+  priority })` → `GovernorError` (`governor_busy` / `governor_paused` /
+  `governor_wait_timeout`, `isGovernorError`, nunca con forma de abort); el ladder usa
+  `slotWaitMs` (= `TRANSCRIBE_RATE_LIMIT_MAX_WAIT_MS`; plaza corta 60 s, interactiva 10 s) salvo
+  el último peldaño vivo (`Infinity`) y trata «busy» como democión sin contar fallo; antes un
+  proveedor pausado 30 min por otro trabajo retenía cada tramo 30 min. Una segunda opinión
+  (`obtainHypothesis`) pide `maxWaitMs: 0` → `skipped`. Prioridad por plaza interactiva 2 ·
+  corta 1 · lote 0. (3) `reviewPlan` considera segunda opinión también los peldaños ANTES del
+  productor (spread pudo saltarlos por ocupados); `rungOrderFor` sin ningún peldaño con plaza
+  devuelve el orden configurado. (4) Admisión: una plaza reservada (corta/interactiva) antes
+  que el pool de nube; `localWholeFileAnswer` toma los permisos compartidos de whisper.cpp
+  (salvo plazas reservadas; se libera en `finally`). (5) `cloudUsable()` (clave sin cuarentena y
+  sin pausa; un pool lleno con nuestro tráfico cuenta) alimenta el autoescalado, no
+  `cloudCapacityAvailable`. (6) Dictado de pago / gratis con nube: `dictationLadderOptions`
+  devuelve el orden compartido SIN `elevenlabs` (la ruta ya probó Scribe con su
+  sub-presupuesto). (7) Adaptadores: `stt-providers/http-shared.js` `boundedSignal` → un tope
+  agotado es `ETIMEDOUT` (no «aborted», que el motor leía como cancelación del usuario);
+  `stt-providers/mistral.js` (multipart documentado por Mistral, en vez del SDK de OpenAI;
+  `TRANSCRIBE_MISTRAL_DIARIZE`); AssemblyAI sondea con reintento transitorio (nunca re-sube) y
+  usa la pista de idioma en clips < 50 s; `cloudSegmentTimeoutMs` honra
+  `TRANSCRIBE_CLOUD_TIMEOUT_MS` explícito para todos y `rung.requestTimeoutMs` (AssemblyAI
+  máx(300 s, 90 s + 1 s/s)). (8) ElevenLabs: keyterms saneados al contrato de la API; un 401
+  `quota_exceeded` es saldo, no clave. Sonda de Deepgram en `/v1/auth/token`. Tests: +7 en
+  `transcription-provider-pool` (14), +2 en `transcription-governor` (8), +4 en `stt-providers`
+  (10); `transcription-capabilities` actualizado (dictado sin Scribe).
+- **Decisiones de Luis pendientes**: financiar/pegar claves (ElevenLabs STT ya en prod — y con
+  ella Scribe v2 pasa a ser la primera pasada de PAGO de toda grabación, ≈ $0,22/h;
+  AssemblyAI, Deepgram, Mistral nuevas); si no quiere gastar aún, `TRANSCRIBE_PROVIDERS=openai,
+  groq,xai,local` restaura el comportamiento previo. GPU en la Lenovo (RTX 4070/5070 Ti 16 GB)
+  para un peldaño local Parakeet-TDT que sí alcance 1 000 h/día sin nube. Benchmark propio de
+  2–3 h de audio LatAm antes de fijar el orden definitivo.
+
+## Carga rápida — audio extraído en el navegador + subidas en paralelo (added 2026-11-05)
+
+PR2 del pedido «carga extremadamente rápida, como WhatsApp». Lo que hace instantánea una subida
+no es la red: es no subir el video. Solo lógica (UI lock re-baselineado para los archivos de
+lógica tocados: `components/chat-interface-enhanced.tsx` (bucle de subida), `lib/api.ts`,
+`lib/attachment-ingest.ts`, `lib/composer/resumable-upload.ts`); sin cambios visuales.
+- **`lib/media/client-audio-extract.ts`**: extracción en el navegador con mediabunny 1.65.2
+  (MPL-2.0, permitida por `scripts/oss-license-policy.js`; `import("mediabunny")` dinámico, nada
+  se carga hasta adjuntar un medio). Tiers: `opus` (WebCodecs → Opus 16 kHz mono 24 kbps en Ogg;
+  10 h ≈ 108 MB), `copy` (sin codificador Opus: la pista de audio tal cual a m4a/mp3/ogg/flac/wav/
+  mka, descartando el video) y `none` (se sube el original). Verificación antes de reemplazar:
+  la salida tiene pista de audio legible, ganancia ≥ 10 %, duración igual a la fuente
+  (± 1,5 s / 0,5 %). Solo la pista de audio principal (`tracks: 'primary'`). Sube el original
+  si el audio empieza > 0,1 s después del video (`audio_offset`) o si la pista es silencio
+  (pico < −50 dBFS medido en `process`, `silent_audio`: el servidor necesita el video para
+  subtítulos y texto en pantalla). Un video de menos de 20 min conserva el original sea cual sea
+  su tamaño (`short_video`, `NEXT_PUBLIC_CLIENT_AUDIO_EXTRACT_MIN_VIDEO_MINUTES`): un clip se mira
+  tanto como se escucha, y las clases y reuniones largas, el objetivo, quedan muy por encima.
+  Varias pistas cuya elección importa (idiomas distintos, comentario, audiodescripción) también
+  suben el original (`multiple_audio_tracks`): el servidor elige con la pista de idioma que da el
+  usuario; pistas sin idioma (micrófono + escritorio de OBS) sí se extraen. La
+  copia de pista (`copy`) no mide silencio; la de AAC escribe con `fastStart: false` (con
+  «in-memory» el muxer retenía los buffers de lectura de la fuente: ≈ el video entero en RAM).
+  La duración de la fuente sale solo de los metadatos (calcularla lee el archivo entero); sin
+  ella, la regla de 20 min usa la duración leída de la salida, y la conversión no usa el
+  `onProgress` de mediabunny (que la calcularía leyendo el archivo entero antes de convertir): el
+  progreso es la parte del archivo leída (`followReads`, eventos `read` de la fuente, cada 1 % y
+  al menos una vez por segundo, así el vigilante de 60 s la ve viva). El sondeo se cancela al
+  instante (✕ libera la entrada), y la conversión también: el ✕ la cancela y libera la entrada,
+  lo que rechaza las lecturas en vuelo. Abort real, también durante `Conversion.init`. Gate
+  puro `planAudioExtraction` (video ≥ 100 MB, audio ≥ 32 MB); el interruptor
+  `NEXT_PUBLIC_CLIENT_AUDIO_EXTRACT` se lee con un acceso literal (`BUILD_ENV`): Next solo
+  inyecta así las `NEXT_PUBLIC_*` en el navegador. `extractedFileName` («Clase 3.mp4» →
+  «Clase 3.audio.ogg»), `clientExtractedMetadata`. Seam `loadMediabunny` para tests.
+- **`lib/media/prepare-upload-media.ts`**: orquestación pura por sub-tanda (extractor inyectable,
+  señal por archivo, progreso 0–1, outcome por índice); lo que falla o se cancela se sube
+  original; la alineación archivo ↔ chip nunca cambia. Un limitador para toda la pestaña
+  (`sharedExtractionLimiter`, 1–2 según núcleos) acota las extracciones de todas las sub-tandas,
+  drops y reintentos. Un vigilante abandona una extracción sin progreso en 60 s (`stalled`: se
+  sube el original) y una cancelada que no se detiene suelta su lugar a los 5 s.
+- **Partes en vuelo** (`lib/composer/resumable-upload.ts`): como mucho 4 sumando todas las subidas
+  (`CHUNKED_UPLOAD_TOTAL_PARTS`, semáforo `createSlotLimiter` de `upload-scheduler.ts`): en
+  HTTP/1.1 dos archivos × 3 partes ocupaban los 6 sockets del origen y el chat esperaba.
+- **`lib/media/extracted-source-memory.ts`**: los videos cuyo audio extraído ya se subió
+  (`name|size|lastModified`, 24 h, máx. 200, en `localStorage` y en memoria si está bloqueado).
+  Re-adjuntar uno sube el video completo (`reattached_original`): es el remedio que dan los
+  mensajes del servidor. El compositor lo recuerda solo cuando la subida del audio terminó bien,
+  así quitar un chip y volver a ponerlo antes sigue extrayendo.
+- **`lib/composer/upload-scheduler.ts`**: cola FIFO con N en vuelo (`runUploadQueue`,
+  `NEXT_PUBLIC_COMPOSER_PARALLEL_UPLOADS` = 2), cancel por trabajo (pendiente nunca arranca,
+  en curso se aborta y se da por cancelado al instante) y global, resultados en orden de entrada.
+- **Compositor** (`handleAndUploadFiles`): el bucle serial `for (chunkIndex…)` pasa a
+  `processChunk` + `runUploadQueue`; dentro de cada sub-tanda, `prepareMediaForUpload` extrae
+  antes de subir (la extracción ocupa el primer 40 % del progreso del chip,
+  `EXTRACTION_PROGRESS_SHARE`; el ✕ del chip aborta extracción y subida con el mismo
+  `chunkAbort`). El archivo extraído viaja por el camino de siempre (chunked ≥ 32 MB o
+  multipart) con `clientExtracted` (init del chunked; en el multipart un arreglo alineado con
+  las partes, así dos archivos con el mismo nombre no se cruzan). El audio extraído no se
+  reanuda tras recargar (`resume: false`: otra codificación tiene otros números de serie Ogg), y
+  sin almacén de reanudación una pausa dice «vuelve a adjuntar el archivo» sin prometer que
+  «continuará donde quedó» (`RESTART_MESSAGES`). El progreso de la extracción llega a React solo
+  cuando sube un punto entero.
+- **Tope**: `MAX_MEDIA_FILES_PER_MESSAGE = 100` (`lib/attachment-ingest.ts`), igual que
+  `SIRAGPT_MEDIA_BATCH_MAX`.
+- **Backend**: `services/client-extracted-metadata.js` (normalizador estricto: tier, nombre,
+  tamaño, tipo, códec, duración acotados; nunca lanza); `routes/files.js` lo lee en
+  `POST /upload/chunked/init` (viaja en la sesión, `chunked-upload-store`) y en `POST /upload`
+  (por índice; el mapa por nombre solo para pestañas viejas) y lo guarda en
+  `DocumentAnalysis.metadata.clientExtracted` con `archiveMediaExpander.mergeAnalysisMetadata`.
+  El trabajo de transcripción guarda `sourceName` (el nombre de lo que subió el usuario) de todo
+  audio extraído, también de un audio re-codificado («Entrevista.mp3»), y marca `sourceMedia:
+  'video'` cuando la fuente era video (`readMediaAnalysisInfo` + `isExtractedFromVideo`: por el tipo, o por
+  la extensión cuando el navegador no dio tipo, como un `.mkv` vacío o `application/octet-stream`;
+  un tipo `audio/*` gana), también en una corrección de tramo
+  (`spliceRefinedRange` los conserva); `isVideoRow` lo respeta (los subtítulos automáticos
+  siguen) y los entregables llevan el nombre de la fuente, no «Clase 3.audio.ogg»: la
+  transcripción y también la traducción y el análisis (`mediaRowsForAnalysis` renombra las filas
+  con o sin tramo; la entrega durable lo llama siempre). También el texto: el mensaje de la entrega,
+  su notificación y el título de un chat re-creado (la entrega renombra las filas con el
+  `sourceName` de la transcripción), y en el turno la etiqueta y el progreso, el hand-off, los
+  `fileNames` del registro (la línea «Detuve…») y la vista previa (`loadPresentedNames` lee
+  `clientExtracted` de la subida en una consulta; `presentRows`). Una grabación que falló o sigue en
+  cola cuando cierra la entrega conserva el nombre que el runner guardó (`record.fileNames`), y las
+  herramientas del chat (`transcript_lookup`, `retranscribe_range`, `rename_speaker`) también nombran y
+  encuentran lo que se subió (`presentedRows`). Una corrección por nombre encuentra la grabación por
+  lo que subió el usuario («revisa el minuto 12 de Clase 3»; `pickRowByName` ignora el «.audio» de la
+  extracción y compara el nombre entero: «Clase 10» nunca es «Clase 1», y «clase2.mp4» responde a «la
+  clase 2»). Si el audio de un video no
+  tiene voz, el fallo es final y lo explica (`extracted_audio_no_speech`: subtítulos y texto en
+  pantalla quedaron en el video; «vuelve a adjuntar el mismo video: esta vez se sube completo»).
+  Las herramientas de cuadros sobre un video del que solo se subió el audio dicen eso y el mismo
+  remedio (`MEDIA_ORIGINAL_NOT_UPLOADED`) en vez de «no encontrado».
+  La entrega durable admite 500 archivos (`MAX_FILES`; antes 50, por debajo del lote de 100), y
+  el seguimiento del compositor reconoce el lote de 100 (`resolveMediaFollowupFiles`).
+- Tests: `tests/lib/upload-scheduler.test.ts` (6), `tests/lib/client-audio-extract.test.ts` (14),
+  `tests/lib/prepare-upload-media.test.ts` (7), `tests/lib/extracted-source-memory.test.ts` (4),
+  `tests/chat-fast-upload-source.test.ts` (6), `tests/attachment-ingest.test.ts` (100/101),
+  `backend/tests/client-extracted-metadata.test.js`, `backend/tests/client-extracted-names.test.js`
+  (9: nombres en la transcripción guardada, sus archivos, la traducción y el análisis; silencio de
+  un audio que no es video; corrección por nombre, progreso y vista previa),
+  `backend/tests/package-test-script-paths.test.js`
+  (cada ruta del script `npm test` existe), casos nuevos en `media-transcript-artifacts`,
+  `media-transcript-store`, `media-delivery-store`, `chunked-upload-resumable` y
+  `chat-composer-files`.
+- **Pendiente (PR2b, requiere R2 en producción)**: multipart directo a R2 desde el navegador
+  (`createR2MultipartTransport` sobre `ResumableUploadTransport`, firmante con
+  `requestChecksumCalculation: 'WHEN_REQUIRED'`, CORS con `ExposeHeaders: ETag`, lifecycle
+  `AbortIncompleteMultipartUpload` 1 día) y lectura por rangos en el worker. Hoy producción no
+  pasa `R2_*` al backend. También: validación real en Safari/Firefox (WebCodecs Opus), cola de
+  extracción persistente entre recargas (IndexedDB). mediabunny no lee pistas de subtítulos de
+  entrada, así que un video ≥ 100 MB con subtítulos incrustados pierde su contraste de
+  subtítulos (los videos con pista en silencio sí suben originales). Un video largo con música
+  pero sin voz, o al que luego se le piden cuadros, necesita el original: se consigue
+  re-adjuntándolo. Una opción visible por archivo («subir el original») o subir el video en
+  segundo plano tras el audio es UI, decisión de Luis.
+
+### Entregables profesionales por lote (PR3), fidelidad de nombre extraído y ajustes del pool STT (2026-11-11)
+
+- **Paquete ZIP por lote e índice maestro (`backend/src/services/media-transcript-artifacts.js`, `media-delivery.js`, `media-delivery-store.js`, `media-handoff.js`, `agents/agent-task-runner.js`)**:
+  - Completa el **PR3** pendiente de transcripciones por lote sin añadir dependencias nuevas (usa `pizzip` ya instalado).
+  - Genera `Transcripciones (N archivos).zip` (`application/zip`) automáticamente a partir de `BATCH_ZIP_THRESHOLD = 5` archivos listos/parciales, cuando el usuario pide paquete/archivos separados (`wantsZip`), o cuando hay `> 20` archivos con subtítulos (`SUBTITLE_FILE_CAP`).
+  - Incluye `00-INDICE.md` y `00-INDICE.csv` (UTF-8 con BOM `\uFEFF` para Excel) con estado honesto de **todo** el lote (`allRows`: completos, parciales, con incidencia y pendientes, duración, idioma, palabras, hablantes, cobertura, calidad y tramos dudosos/faltantes), `txt/<NN> - <Nombre>.txt` individual por grabación, `srt/` y `vtt/` para todos los videos del lote y para los 25–100 archivos cuando se piden subtítulos (eliminando la pérdida a partir del archivo 21 sin inundar las tarjetas sueltas del chat), y `subtitulos-incrustados/` cuando hay pista embebida.
+  - Soporta solicitud dual `Word y PDF` (`alsoPdf: true` conserva `docx` + añade `pdf`) y protege a Pandoc/`docx` frente a OOM en lotes masivos (`MAX_COMBINED_DOC_MARKDOWN_CHARS = 1_200_000`) generando un documento compacto de índice + extractos mientras el texto íntegro queda en TXT y ZIP; carga de sidecars acotada en paralelo (`8` a la vez).
+- **Fidelidad de `sourceName` / `sourceMedia` sin fugas `.audio.ogg` y mejoras del pool STT**:
+  - `media-transcription-queue.js` + `media-transcript-store.js` + `media-batch.js` + `media-delivery.js`: preserva `sourceMedia: 'audio'` + `sourceName` también cuando el navegador recodifica audios grandes (`≥ 32 MB`, p. ej. `Entrevista.wav` → `.audio.ogg`) sin tratarlos como video ni disparar `extracted_audio_no_speech`, e hidrata `DocumentAnalysis.metadata.clientExtracted` en lote (`hydrateClientExtractedRows`) para que progreso, hand-off, vista previa (`buildTranscriptChatPreview`), título del chat, mensaje de entrega (acotado para lotes `> 30` sin ocultar incidencias) y notificaciones muestren siempre el nombre real.
+  - `transcription-governor.js`: reprograma el despertar cuando entra un waiter interactivo con `maxWaitMs` menor que el sleep de lote en curso (`wakeSeq`), evitando bloqueos de dictado.
+  - `audio-transcriber.js` + `stt-providers/{assemblyai,deepgram,mistral}.js`: propaga `hints.speakers` (`speakers_expected` en AssemblyAI, `numSpeakers` en ElevenLabs Scribe) y `hints.verbatim` (`disfluencies: true` en AssemblyAI), preserva `confidence` promediada al agrupar palabras en AssemblyAI/Deepgram, clasifica `mistral`/`voxtral` como motor cloud (`Mistral`) y verifica `signal.aborted` antes de leer disco; `media-delivery.js` respeta `model.pinned` en análisis/traducción diferida (`AGENTS.md` §13) y `transcription-document-fast-path.js` usa copia temporal UUID con limpieza en `finally`.
+
+## Detener y seguimientos durante una transcripción en segundo plano (added 2026-11-05)
+
+Pedido de Luis con captura: tras «te aviso aquí cuando termine», Detener quedaba gris y un mensaje
+nuevo esperaba hasta 4 min y terminaba en una segunda entrega.
+- **Detener** (`components/chat-interface-enhanced.tsx`): `hasPendingMediaDelivery` (memo de
+  `pendingMediaDeliveries`, no se recalcula durante un stream) mantiene `isStopButtonVisible`;
+  `isForegroundWorkRunning` (lo mismo sin la entrega) alimenta el ícono de la computadora. Si solo
+  queda la entrega, Detener llama `apiClient.cancelMediaDeliveries` y vuelve a leer el chat. Enviar
+  no se encola por la entrega (`isBusy` no la incluye). Mientras corre la cancelación, el disco de
+  Detener muestra su spinner (`cancellingDeliveryChatId` → `pendingStop`). Toasts: «Sigo
+  transcribiendo…» para un hand-off, «Anotado…» para un seguimiento.
+- **Servidor**: `POST /api/media-deliveries/cancel` `{ chatId, deliveryIds?, fileIds? }` (auth + CSRF,
+  solo entregas del usuario). Con ids, detiene también toda entrega abierta del chat con la misma
+  tarea o los mismos archivos: dos enlaces en un turno son dos entregas y el hand-off nombra solo la
+  primera (el compositor manda los `sourceFileIds` de los pendientes). Store: estado `cancelled`; `cancel` cierra bajo el lock y, si un holder está
+  entregando, deja `md_<id>.cancel`, que el holder honra antes de publicar y que `claim` cierra;
+  `amend` solo con `pending`; `listActiveForChat`; `mergeDeliveryAmendment` puro; `MAX_FILES` 500.
+  `cancelDelivery` publica la línea que cierra el pendiente (`source: 'media-delivery'` +
+  `mediaDelivery` + `deliveryKind: 'cancelled'`, sin `servedBy`) ANTES de cerrar el registro, bajo
+  el lock (`beforeClose`): un corte entre ambos pasos deja un registro cuyo siguiente intento
+  encuentra esa línea y no publica nada más. Luego detiene los trabajos de los archivos que ninguna
+  otra entrega abierta necesita (`cancelUnneededMediaJobs`). Un fallo definitivo publica otra
+  línea (`'failed'`). La marca `.cancel` se escribe bajo el lock antes de la línea: un reinicio
+  entre la línea y el cierre deja una entrega detenida (el seguimiento recibe `cancelled`, y el
+  barrido la cierra con su línea y detiene los trabajos), nunca una abierta. Un «Detener» sobre una
+  entrega ya cerrada sin línea en el chat (un post fallido, o un fallo de antes de que hubiera
+  línea) la publica ahora y el pendiente se cierra. El holder de una entrega vigila la marca cada
+  2 s y aborta el análisis o la traducción en curso (`signal` en `analyze` → `translateMediaBatch`
+  / `analyzeMediaBatch`): «Detener» no sigue pagando cada fragmento ni retiene la compuerta de
+  entregas. Una corrección de tramo detenida detiene su trabajo (`refines` en
+  `cancelMediaTranscription`: el job `refineJobIdFor` en espera se quita y el que corre se aborta;
+  la transcripción guardada no cambia).
+- **Cola**: `cancelMediaTranscription` quita el trabajo en espera y aborta el que corre
+  (`media_cancelled`, sin reintento, conserva checkpoints); otro proceso lo ve en su chequeo de
+  propiedad. La fila queda `failed` + `CANCELLED_NOTE`: la recuperación de 60 s no la toca y
+  `waitForMediaBatch` la reencola cuando se pide de nuevo (`isUserCancelledRow`). Un trabajo que
+  llega a una fila detenida no corre. Una fila que ya había fallado (DRM, sin audio) conserva su
+  motivo y no se reencola. Un reintento transitorio o un apagado en otro worker nunca borra la
+  nota de Detener (`writeUnlessStopped`, escritura condicional). Pedirla de nuevo reemplaza un
+  trabajo detenido que sobrevivió (un corte de Redis). Abortar solo una corrección de tramo deja
+  la fila escrita (un reintento de huecos que esperaba detrás vuelve a `ready` + nota parcial).
+  El chip muestra «Transcripción detenida» sin guardarlo como terminal y lo vuelve a leer (15 s,
+  luego 30 s, 60 s y cada 2 min; tras un día detenida, cada 30 min); un chip nuevo de la grabación
+  (el del mensaje que la pide de nuevo) la lee al instante, todos los chips lo siguen, y el trabajo
+  retomado tiene su propia ventana de 24 h contada desde que se retomó. Detener durante la espera en línea del turno (antes del
+  hand-off) también detiene esos trabajos: `claimTaskCancel` marca `cancelClaimed` en el registro
+  de la tarea, así un vencimiento o un apagado no los toca.
+- **Seguimientos** (`agent-task-runner.js`, antes de `step_start media_transcription`): con una
+  entrega abierta que cubre esos archivos, `amendDelivery` suma traducción
+  (`output.translationTarget` gana sobre el objetivo leído del goal), resumen o pregunta (solo
+  entregable explícito), Word/PDF, subtítulos, rango, idioma y nombres, y también quita
+  («ya no la traduzcas» → `no_translation`, «sin resumen» → `no_analysis`). «reintenta» reencola
+  lo fallido y la misma entrega lo espera. Una instrucción que ninguna regla nombra («solo lo que
+  dice el profesor») pide el análisis, que la responde; un «gracias», un «transcribe» repetido o
+  una instrucción que las reglas sí leyeron y que ya estaba así («en Word» dos veces, «sin
+  traducción» sin traducción pendiente) no. El idioma se confirma con su nombre («al catalán»).
+  Un tramo en el seguimiento recorta los archivos de la transcripción solo si pide esa parte
+  («solo del minuto 10 al 20», «transcribe del 10 al 20», un tramo a secas). Una pregunta o un
+  resumen de un tramo lo leen solo (`output.analysisRange`; dos preguntas sobre dos momentos
+  leen ambos, su extensión; una sin tramo después de una con tramo lee toda la grabación). Una
+  traducción de un momento o de un tramo lo traduce solo (`output.translationRange`), y la
+  traducción de un momento no suma resumen. «no lo analices» (también con «c»), «no lo quiero
+  en Word» o «sin subtítulos» quitan, nunca agregan (`negatedTranscriptFormats` en
+  `resolveTranscriptOutput`: también en un primer pedido). El modelo de la entrega cambia solo si
+  el seguimiento pide trabajo del modelo (traducción, resumen, su tramo) o si la entrega no tenía
+  ninguno: «en Word» o los nombres no cambian el modelo que debía escribir un resumen (AGENTS.md
+  sección 13). «Regenerar» sobre
+  un «Anotado» vuelve a leer el chat como en un hand-off. Un «Detener» que el almacén no pudo
+  registrar responde 500 (`cancel_failed`, nunca «ya había terminado») y detiene igual los
+  trabajos. El modelo del turno del seguimiento escribe el análisis o la traducción. Si el usuario lo
+  eligió (`model.pinned`, el indicador que guarda el runner y lee `defaultAnalyze`), la entrega lo
+  resuelve fijado: sin conexión falla con «X no pudo responder: su conexión no está configurada. No
+  cambié de modelo…» en vez de pasar en silencio a DeepSeek u otro proveedor. Un modelo que el
+  usuario no eligió, o una entrega sin modelo (enlaces, notas de voz), conserva la escalera. Responde
+  `amendedMessage`/`stillRunningMessage` con `stoppedReason: 'media_delivery_amended'`
+  (notificación diferida). `too_late`, `cancelled` y `busy` siguen el camino de siempre. No aplica
+  a una corrección de tramo ni a un turno con otros adjuntos.
+- **Análisis no pedido** (`media-batch.wantsMediaAnalysis`): un pedido de transcripción («transcribe…»,
+  «la transcripción», «subtítulos») solo suma un análisis con un entregable explícito (resumen, acta,
+  capítulos, puntos clave, comparar, extraer, decisiones, próximos pasos…) o una pregunta real sobre la
+  grabación. Antes «todo lo que dicen», «del tema 3», «es para una tarea» o «sistemas operativos» («tema»
+  dentro de la palabra) disparaban un análisis pagado de todo el lote; en 100 × 10 h topaba con el límite
+  de llamadas y terminaba en «No pude terminar el análisis que pediste». También cuentan los temas,
+  preguntas para estudiar y lo que dice, pedidos con su verbo («dime los temas», «hazme 5 preguntas»,
+  «dime de qué trata», «cuéntame qué dijo»); «dime cuando termines» o «del tema 3» no. En los demás
+  pedidos sigue la lectura amplia, ahora con «qué» acentuado.
+- **Compositor** (`lib/chat/composer-files.ts`): mientras el lote se transcribe, una instrucción
+  corta sobre su resultado va a ese lote (`isPendingDeliveryAmendPrompt`: vocabulario cerrado,
+  ≤ 10 palabras, sin enlace). Un hecho de la grabación («está en inglés», «los nombres son…»,
+  «son 3 hablantes») la alcanza aunque haya pasado varios turnos (hasta 30), igual que un pedido
+  que nombra la grabación. Un deseo sobre el resultado («en Word», «sin resumen») o un
+  «tradúcelo» solo justo después del lote o de otra enmienda (cuyo mensaje lleva el lote): pueden
+  ser sobre la respuesta de arriba (un correo escrito mientras tanto). Una pregunta solo si es
+  corta y sin nada después del verbo («¿de qué hablan?», «¿qué dijo?»); «¿cómo se explica la
+  fotosíntesis?» o «hay 3 personas en mi equipo, ¿cómo…?» quedan en el chat. Un «en inglés» a
+  secas no se enruta. `pendingMediaDeliveries` se memoiza por arreglo de mensajes
+  (`pendingMediaDeliveryFileIds`).
+- **Quién detiene qué** (tercera revisión): el aborto en el mismo proceso es solo del dueño
+  (`stops` guarda `{ stopper, userId }`); un id pedido que no está abierto en el chat se reporta
+  `missing` sin efectos (una rama o un compartido guardado copian el hand-off). Las copias se marcan:
+  `withoutMediaDeliveryState` (`lib/chat/branch-metadata.ts` y `backend/src/utils/copied-message-metadata.js`
+  en `/chats/save-shared`) quita `mediaDeliveryHandoff`/`mediaDeliveryAmended` y el `stoppedReason`
+  de entrega y deja `mediaDeliveryCopy: true`, que `pendingMediaDeliveries` y la guarda de «Regenerar»
+  ignoran. Un «Detener» que no encuentra nada abierto oculta Detener para esos hand-offs en la pestaña,
+  solo en ese chat (`settledHandoffKeys` por `chatId:pendingHandoffKey`: una rama vieja que nombra el
+  trabajo del chat original no oculta el Detener de este). El hand-off de una corrección de tramo espera
+  solo la grabación corregida (`transcriptionFileIds: [fileId]`; los viejos que listaban el lote se
+  leen por `mediaRefine.fileId`).
+- **Detener ante fallos**: si la línea no se pudo publicar (`settleFailure`: un `chat_unavailable`
+  cierra; lo demás no), `store.cancel` deja el registro abierto con su marca (`settleFailed`,
+  `cancel_requested`) hasta 6 h (`cancelSettleRetryMs`; la marca conserva la hora del primer Detener):
+  el siguiente Detener lo encuentra entre los abiertos del chat y el barrido publica la línea. Con la
+  marca, el barrido detiene los trabajos aunque `cancel` no consiga el lock (un proceso que murió a
+  mitad) y no entrega nada (`cancelling`). Los detiene una sola vez por Detener (`jobsStopped` en la
+  marca, `noteJobsStopped`): el barrido que solo reintenta la línea nunca detiene una grabación que el
+  usuario volvió a pedir. La marca solo se escribe si todos los trabajos quedaron detenidos
+  (`cancelUnneededMediaJobs` → `complete`); si una caída de la base de datos deja alguno corriendo, la
+  marca anota solo esos (`pendingStops`, `unsettled`) y el barrido, el siguiente Detener o el holder
+  detienen únicamente lo que quedó (`stopWhatTheStopLeft`; una marca anterior sin la lista conserva el
+  barrido completo). Los trabajos se detienen antes de cerrar: dentro del `beforeClose` de
+  `store.cancel` (Detener y barrido) y antes de `markCancelled` (un holder que honra el Detener); con uno
+  todavía corriendo, la línea se publica igual pero el registro queda abierto (`stop_incomplete`), así
+  nunca dice «Detuve…» mientras una grabación sigue facturando. Pedir de nuevo la transcripción
+  (`resumeScope`) libera esas grabaciones de un Detener pendiente (`releasePendingStops`), y un
+  Detener que espera a otro proceso (`cancel_requested`) sigue sin marcarse como hecho. Un pedido de transcripción retoma solo lo que nombra (`resumeScope`: «transcribe la clase 2»
+  → esa; «la clase 2» nunca es «Clase 20» y «clase2.mp4» responde a «la clase 2») y nada si habla de
+  las terminadas («pasa a PDF las que ya están transcritas», `limitsToFinished`), salvo un «retómalas»
+  o «reintenta» explícito; un «ya» de relleno («ya, listo: transcribe…») no limita. Los nombres se leen
+  con `namedRecordings`: varios a la vez («la clase 2 y la 3», «las clases 2 y 3»), exclusiones
+  («todas menos la clase 4», «la clase 4 no», «sin la clase 4», «no transcribas la clase 4») y el
+  nombre más largo gana donde dos coinciden («la reunión 2» es «Reunión 2», «la clase 2b» es «Clase
+  2B», «los ejercicios de la clase 2» es «Clase 2 - ejercicios»); `pickRowByName` (correcciones por
+  nombre y herramientas del chat) usa la misma lectura. «reintenta los audios fallidos» reintenta solo
+  lo que falló; una grabación detenida vuelve solo por `resumeStopped`. «… y retoma las demás»
+  retoma aunque el verbo no abra el mensaje (`asksToResume`, por cláusula). Con una entrega abierta,
+  «transcribe también la clase 3» o «retómalas» vuelven a poner en cola esas grabaciones («Retomo la
+  transcripción de…») y nunca compran un resumen; el hand-off nombra las que siguen detenidas, la
+  entrega las lista como «detenida (escribe «retómala»…)» y una tarea que las deja detenidas termina
+  como parcial, no como fallida. Un resumen, una
+  traducción o una pregunta también retoman cuando nada más está transcrito ni en curso, o cuando nombran
+  una grabación detenida (solo esa); «no la retomes» o «déjala así» no retoman nada (`refusesResume`). El
+  informe del turno cuenta aparte las detenidas («Una grabación sigue detenida: escribe «retómala»…»),
+  nunca como «no se pudo transcribir». Un pedido detenido con su línea pendiente no necesita nada: no retiene los
+  trabajos de otro Detener, y una corrección de tramo detenida en un chat conserva el trabajo que
+  comparte con una corrección abierta del mismo tramo en otro chat. Tras «Detuve…», «retómala»,
+  «reanuda la transcripción» o «sigue transcribiendo las clases» llegan a las grabaciones (solo
+  después de esa línea; «continúa» a secas sigue en el chat) y el runner las lee como transcripción,
+  sin análisis pagado. Cuánto después cuenta (`turnsSinceStop` → `resumeAnswersStop`): lo que nombra
+  la transcripción o las grabaciones, hasta 4 turnos sobre otra cosa; «retómala», justo después o tras
+  un pedido sobre esas mismas grabaciones (su mensaje las lleva y no corta la búsqueda); «continúalo»
+  o una clase como objeto («continúa la clase», «sigue con la sesión»), solo justo después de la línea.
+  La grabación tiene que ser el objeto del verbo, como en el servidor (`RESUME_TRANSCRIPT_RE`): «sigue
+  explicando la clase», «continúa con la explicación de la clase» o «sigue profe» se quedan en el chat;
+  una muletilla en medio no corta («retoma por favor la transcripción», «retoma de nuevo…», «retoma
+  también los audios», «Sí, por favor, retómala»; `RESUME_FILLER`), y «la junta», «la audiencia» o «el
+  archivo» cuentan como una clase (solo justo después de la línea: «sigue con el archivo» tras pedir un
+  Excel es ese Excel). La línea ancla las grabaciones que nombra (`stoppedBatchFiles`): un audio o un PDF
+  enviados mientras se transcribía nunca la reemplazan. Una respuesta que pide «escribe «retómala»» (el
+  aviso, una respuesta sobre las listas o la entrega con una «detenida») lleva `metadata.stoppedFileIds`
+  y cuenta como esa línea, también tras un Detener durante la espera en línea. Un
+  hecho con muletilla o dos puntos («Por cierto, está en inglés», «Ojo: son 3 hablantes», «Los nombres
+  son: Juan…») llega al lote pendiente; uno de dos idiomas («está en inglés y español») se queda en el
+  chat y, si llega, cuenta como leído (`statesRecordingLanguages`, nunca el análisis de reserva). Un
+  mensaje en cola que retoma o modifica un lote espera a que se abra su chat (`mayReachMediaBatch` en
+  el drenado de fondo, siempre: la fila de la lista de chats que deja una recarga trae un solo
+  mensaje), y el drenado de fondo solo toma el primer mensaje en cola de cada chat: uno posterior nunca
+  se adelanta a uno retenido. Una pregunta dictada sin «?» («qué dice el profesor cuando habla en
+  inglés») es una pregunta (`asksForDeliverable`), también junto a un idioma o a dos. Una opción ya pedida junto a una pregunta («en Word y dime de qué trata la
+  clase», «no lo traduzcas, solo dime qué dice el profesor»; también junto a «transcribe…», un tramo,
+  el idioma o nombres) pide el análisis solo con un entregable o una pregunta real
+  (`asksForDeliverable`: «que es más fácil de editar», «porque…», «de acuerdo» no lo son); la opción
+  sola ya no marca el mensaje como leído. «no la traduzcas porfa / por ahora / aún» retira la
+  traducción, y una condición («no traduzcas los nombres propios») cuenta como leída, nunca como
+  análisis de reserva. «¿y en el minuto 45?» lee ese momento, no la ventana anterior. «traduce lo
+  que dice del 10 al 20» no agrega resumen, «transcribe lo que dice del 10 al 20» recorta, y
+  «transcribe del 10 al 20 y dime de qué trata» recorta y analiza. En el primer pedido, un formato
+  solo («ponlo en Word», `EXPORT_FORMAT_RE`) es transcripción y uno con informe o «lo más
+  importante» no; «resúmemelo», «me la resumes», «menciona los acuerdos» y «compárala» piden su
+  análisis. «ponlo en
+  txt» ya es así (el TXT siempre va) y nunca dispara el análisis de reserva. Recién hecho el aviso, un
+  pedido suelto («¿de qué trata?», «dime los temas», «hazme 5 preguntas») llega al lote pendiente. Un momento de una grabación que la entrega ya traduce completa al
+  mismo idioma no estrecha la traducción (`translation_moment_covered`: «completa (incluye ese
+  momento)»). Los tramos de traducción se suman: los que la traducción ya lee (sus tramos, el rango
+  de la transcripción o toda la grabación) nunca se achican; un momento dentro no cambia nada
+  (`translation_moment_included`) y uno fuera se agrega como tramo propio (`translation_range_added`,
+  `output.translationRanges`: dos momentos lejanos se traducen cada uno, nunca lo que hay entre ellos,
+  y un tramo abierto sigue abierto: «desde 30.00»). El momento de un primer pedido («traduce al inglés
+  lo que dice en el minuto 30») se guarda igual, como tramo de la traducción (`output.translationRange`),
+  sin recortar la transcripción. «traduce también al inglés lo que dice en el minuto 50» y «traduce al
+  inglés lo del minuto 50» son tramos de traducción, sin resumen; «lo del minuto 30» solo es un momento
+  junto a una traducción («transcribe lo del minuto 30» o «solo lo del minuto 10 al 20» no compran un
+  análisis). Solo «tradúcela completa», «tradúcelo todo», «traduce toda la clase» o «quiero la
+  traducción completa» (`asksWholeTranslation` → `translationWhole`) traducen la grabación entera, sin
+  nombrar el idioma: un seguimiento que pide traducir sin idioma toma el de la traducción pendiente
+  (`asksToTranslate`: un pedido, nunca «la traduzco yo» ni «¿la traducción estará completa?») y nunca
+  llega al análisis de reserva; sin traducción pendiente, se pregunta el idioma («¿A qué idioma la
+  traduzco?»). Nombrar el idioma otra vez, o cambiarlo («mejor al francés»),
+  conserva el tramo y dice cómo pedirla completa (`translation_range_kept`). Un momento en otro idioma
+  («traduce también al francés lo del minuto 30») es una segunda traducción (`output.extraTranslations`,
+  cada una con sus tramos; «también» cuenta junto al verbo o al idioma, `asksAlsoTranslation`: «… y
+  también en Word» cambia el idioma): la primera sigue completa. «no lo traduzcas al inglés sino al francés»
+  cambia el idioma (`switchedTranslationTarget`). Un «traduce…» rechazado retira la traducción salvo
+  que nombre una parte o una manera (`CONDITION_OBJECT_RE` o un determinante con algo que no es la
+  grabación): «no la traduzcas porfavor / por fa / para nada / en absoluto / a ningún idioma» y «no
+  traduzcas los audios / de momento» la retiran («sin la traducción»); una condición («no traduzcas
+  los nombres propios», «no traduzcas el saludo inicial», «deja las siglas sin traducir», «no lo
+  traduzcas literal») la conserva y llega al traductor, igual que una indicación positiva («tradúcelo
+  literal», «deja las siglas en inglés», «mantén los términos técnicos en español»): `translationConditions`
+  del pedido y de cada seguimiento → `translateMediaBatch({ conditions })`; la última sobre la misma
+  parte gana («incluidos los nombres» deshace «no traduzcas los nombres propios») y la respuesta dice
+  «con tus indicaciones para la traducción». Cambiar Word por PDF quita el Word de `formats` y la respuesta lo dice
+  («en PDF en lugar de Word», `document_replaced`), un formato rechazado sale de `formats` aunque otro lo
+  hubiera reemplazado, y la entrega no arma ni reporta como faltante un documento rechazado o
+  reemplazado. El formato que un cambio reemplaza queda rechazado (`negatedTranscriptFormats`: «en PDF en
+  lugar de / en vez de Word», «mejor en PDF que en Word», «pasa el Word a PDF»), también el Word
+  automático. «también en PDF» (o «en Word y PDF», `alsoPdf` de #1137) conserva el Word y suma el PDF
+  («en Word y en PDF», `document_added`; «también» cuenta solo junto al formato, `addsDocumentFormat`); «sin
+  el PDF», «sin Word» y «solo en Word» los quitan de a uno. «documento» nombra el documento entregable:
+  «ya no lo quiero en documento» o «sin documento» rechazan Word y PDF (nunca agregan un Word) y llegan
+  al lote desde el compositor. Una grabación fallida cuyo audio
+  extrajo el navegador conserva el nombre que el runner guardó al entregarla (`record.fileNames`).
+  «Regenerar» sobre un «Anotado» de un trabajo ya cerrado avisa «Esa
+  transcripción ya terminó o se detuvo». Un Detener que el dueño honró a mitad del análisis y cuya
+  línea no se publicó cuenta como detenido (`cancel_requested`, nunca «ya había terminado»): el
+  hand-off conserva Detener y el siguiente lo publica. El manejador `failed` de BullMQ no reescribe
+  la nota de un trabajo detenido (`media_cancelled`): la fila ya la tiene o se volvió a pedir. Una
+  grabación detenida solo se reanuda cuando se vuelve a pedir la transcripción
+  (`waitForMediaBatch({ resumeStopped })`: el runner lo pasa con un pedido de transcripción,
+  «retómala» o «reintenta»); un resumen o una pregunta sobre las listas no reinicia (ni cobra) las
+  demás; nombrar «la transcripción» («resume la transcripción de la clase 1») o «pásalo a Word» no es
+  pedirla de nuevo: solo un verbo de pedido («transcribe…», «dame la transcripción»), `isResumeGoal`
+  o «reintenta». Detener escribe el estado detenido él mismo (`settleStoppedRow`, solo sobre una fila aún
+  pendiente: una que terminó entretanto conserva su transcripción), y el barrido de recuperación
+  (sin `retry`) nunca borra una nota escrita después de leer la fila (`writeUnlessStopped`). Una corrección de tramo que sobrevivió al Detener termina
+  antes de llamar a un proveedor y la que corre en otro worker se detiene en su chequeo
+  (`isRefineJobWanted` → `isRefineWanted` en la cola; otra entrega abierta con la misma clave de
+  trabajo la mantiene). Pedirla de nuevo con el trabajo detenido aún `active` sin abort local
+  (atascado tras un despliegue, otro worker) borra la nota sin esperar; un trabajo que terminó por la
+  nota de otro proceso no reescribe la fila (`localStop` marca el abort local), y la recuperación lo
+  vuelve a correr (`askedAgain`: `failedReason` = nota y fila sin nota).
+- **Negaciones y tramos** (cuarta revisión): `backend/src/services/request-negation.js` lee qué rechaza
+  un pedido (ES/EN, sin acentos): una negación («no», «sin», «ni», «nada de», «no hace falta», «quita»,
+  «without», «don't») cubre su cláusula hasta una coma, un punto, «pero», «sino», «y» u ocho palabras; «Word
+  no» cierra la suya; «no, mejor en PDF», «no solo», «no olvides», «no sé», «sin embargo» y una sugerencia
+  («¿por qué no lo pones en Word?») no rechazan nada. Lo usan `negatedTranscriptFormats` (un formato
+  rechazado cede ante el mismo formato pedido en otra parte), `stripNegatedAnalysis`, `refusesAnalysis`
+  (el `explicitNoAnalysis` del runner) y `negatesTranslation` (solo una retractación: «no traduzcas los
+  nombres propios» o «no lo traduzcas literal» son condiciones y la traducción sigue). Lo rechazado
+  queda en `output.declinedDocuments` / `declinedSubtitles` y apaga también el Word y los subtítulos
+  automáticos (cambio `no_auto_document` → «sin Word»). Un pedido de transcripción con formato («en
+  Word», «pásalo a PDF», «pasa estos audios a texto»: `isTranscriptGoal`) no paga un análisis. Las
+  alternativas de pedido de `wantsMediaAnalysis` abren su cláusula (`CLAUSE_LEAD`): «el profesor explica…»,
+  «el ministro responde las preguntas», «son temas clave», «resume» en tercera persona o «fotosíntesis»
+  (ya no «síntesis») no son pedidos. Tramos del seguimiento: uno abierto («desde el minuto 90») llega al
+  final; una pregunta sin «?» («qué dice del minuto 10 al 20») se responde; una pregunta o un resumen de
+  un tramo nunca recorta los archivos; «traduce lo del minuto 30 y resúmelo» resume ese momento; el
+  tramo de la traducción gana al rango de la entrega y una traducción completa lo borra
+  (`translation_whole`); el análisis genérico del catch-all conserva la ventana (`keepWindow`). El
+  compositor envía al lote los rechazos («sin subtítulos», «nada de PDF», «no quiero que lo resumas»). Un
+  hecho se lee en su primera cláusula («está en inglés, gracias», «son 2 hablantes: Juan y María») y nunca
+  en una pregunta; los nombres llegan si van con mayúscula, comillas o «correctos son» («los términos son
+  confusos» queda en el chat). Una pregunta corta sobre la grabación admite un tema con preposición o un
+  momento («¿qué dice sobre el examen?», «¿y qué dice al final?»), nunca un sujeto ni «se». Un «ok gracias»
+  o «¿cuánto falta?» entre medio no corta el alcance (`ACK_TURN_RE`).
+- **Novena y décima revisión (2026-11-12; 14 y 15 hallazgos, la décima revisó la novena)**:
+  - **Traducción**:
+    - Un cambio de idioma con tramo («mejor tradúcela al francés del minuto 10 al 20», «no la
+      traduzcas al inglés sino al francés…», «en vez de (al) inglés…») reemplaza el idioma y toma ese
+      tramo (`translationSwitch`, `replacesTranslation`); nunca suma uno nuevo cobrando el rechazado. La
+      señal debe nombrar el idioma correcto (el nuevo tras «mejor»/«cámbiala», el pendiente tras «en vez
+      de»: «el profesor cambia al inglés» no cambia nada) y «también» siempre suma.
+    - «ya no la traduzcas al francés» quita solo ese idioma (`refusedTranslationTargets`: si nombra
+      todos los pendientes, «… al francés ni al inglés», «…, tampoco al inglés», los quita todos;
+      `refusedTranslationTarget` →
+      `removeTranslationTarget`, cambio `no_translation:<código>`, «sin la traducción al francés (sigue
+      la traducción al inglés)»). Quitar el primero promueve el agregado con sus tramos; un idioma que no
+      estaba pendiente no cambia nada.
+    - Un idioma agregado guarda sus tramos propios; sin tramo propio lee los de la primera traducción
+      (también un rango puesto después), y solo «completa» lo marca como toda la grabación (`whole`).
+      La respuesta dice cuál.
+    - El traductor recibe hasta 5 indicaciones, las mismas que lee `translationConditions`.
+  - **Formatos**:
+    - «pásalo de Word a PDF», «conviértelo de PDF a Word» y «cambia el PDF por un documento Word»
+      convierten: el formato de origen queda rechazado (`SOURCE_FORMAT_RE`) y el compositor las manda al
+      lote pendiente (`FORMAT_CONVERSION_RE`: solo «de PDF a Word» pelado tras el verbo; «la
+      transcripción de mi PDF en Word» sigue siendo otra fuente).
+    - Un «no» después del formato lo rechaza (`request-negation`: «el Word sí, el PDF no», «… que el
+      PDF no me sirve», «el PDF no lo necesito»; «el PDF no se ve bien» no), y «solo en …» nunca deja
+      los dos (`documentOnly` antes que `bothAsked`; «solo en Word y PDF» pide ambos). El compositor
+      enruta solo esas formas de cierre (`FORMAT_CHOICE`, `FORMAT_CHOICE_END`).
+    - «también lo quiero en PDF», «el PDF también lo quiero» y «el PDF también mándamelo» suman el PDF
+      (`ALSO_FORMAT_RE`: pocas palabras dentro de la cláusula).
+    - «también en PDF» sin documento elegido conserva el Word automático de una grabación larga
+      (`professionalBuildArtifacts` deja `documentFormat` nulo con `alsoPdf`).
+  - **Detener**:
+    - Una grabación que el Detener aún no pudo parar se lee como detenida en el turno
+      (`pendingStopFileIds` → `asStoppedRows`, y la espera la mantiene así). Un seguimiento sobre las
+      otras nunca la encola, espera ni entrega; solo pedirla de nuevo la retoma y la libera, incluido
+      «todas menos la clase 4». No cuenta la que otro pedido abierto, anterior al Detener, sigue
+      necesitando, y un reintento parcial detenido se lee como su transcripción parcial.
+    - Un pedido creado después del Detener no la protege del barrido (`stoppedAt`), salvo una corrección
+      del mismo tramo, que sigue compartiendo su trabajo de refine.
+    - Las escrituras del marcador van en serie por entrega (`withMarker`). La lista que reescribe un
+      reintento nunca vuelve a agregar lo liberado: la marca guarda `released`. La cola revisa la marca
+      justo antes de detener cada grabación (`cancelMediaTranscription({ shouldStop })` → `released`).
+  - **Compositor**:
+    - El servidor lee como retomar todo lo que el compositor enruta: rellenos, «la junta», «la
+      audiencia» (`RESUME_TRANSCRIPT_RE` con `RESUME_FILLER` y `RESUME_RECORDING_WORDS`). Un retomar con
+      un entregable («sigue con esta entrevista y dame los puntos importantes») no es solo transcripción.
+    - «las demás / el resto» retoma si después viene una palabra de grabación («de las grabaciones»,
+      «transcripciones»), «que detuve» o un relleno; «sigue con los otros puntos» continúa la respuesta,
+      en ambos lados (`RESUME_TAIL_WORDS`).
+    - Una respuesta o una entrega con `stoppedFileIds` ancla la transcripción o cualquier retomar con
+      «retoma/reanuda» (`StopAnchor` `answer`, `RESUME_NAMED_RE`), nunca «continúalo» ni «sigue con la
+      clase». Un turno con archivos del mismo lote (`transcriptionFileIds` ∪ `stoppedFileIds`) no corta
+      la búsqueda.
+    - Una exclamación o un «cuánto falta» no es una pregunta dictada (`EXCLAMATION_OPENING_RE`); una
+      pregunta con tilde al inicio sí lo es («cuándo es el examen y pásalo a Word»), y «como/cuando/donde»
+      sin tilde necesitan un verbo de lo dicho.
+- **Undécima revisión (2026-11-12; 10 hallazgos sobre los arreglos de la décima)**:
+  - Traducción: «ya no la traduzcas al francés solo al inglés» quita el francés y conserva el inglés
+    (la cláusula del rechazo termina en «solo/sino/mejor/déjala…»); con tres idiomas, nombrar dos quita
+    solo esos (`removeTranslationTargets`, una lista). «cambia/cámbiame la traducción al francés» y
+    «puedes cambiar la traducción…» cambian el idioma; un cambio explícito gana a un «también» que habla
+    de una parte («traduce también los títulos»): `ALSO_TRANSLATE_RE` exige un idioma.
+  - Formatos: «solo en Word y el PDF no lo mandes» entrega solo el Word; «en Word también quiero el
+    resumen» no suma un PDF (el «también» posterior debe cerrar la cláusula). En el compositor, una
+    conversión con otra fuente («pásame de PDF a Word el documento de mi tesis») y una elección sin coma
+    ni «y» («el pdf no el word sí», «PDF no tiene portada») quedan en el chat.
+  - Preguntas y retomar: «cómo vas, ponlo en Word» no compra un análisis (una pregunta con tilde necesita
+    un verbo de lo dicho o de contenido); «Retómala, la necesito para mi informe» sigue siendo
+    transcripción (`DELIVERABLE_ASK_RE`: un entregable pedido, no un propósito). «retómala» sobre un
+    reintento de huecos que el Detener aún no paró lo vuelve a encolar y espera la transcripción entera
+    (`stopPending` cuenta como detenida).
+- Tests: `backend/tests/media-delivery-stop-and-followup.test.js` (19),
+  `backend/tests/media-delivery-pinned-model.test.js` (2),
+  casos de las revisiones en `backend/tests/media-batch.test.js` y `tests/chat-composer-files.test.ts`,
+  `backend/tests/media-delivery-stop-review.test.js` (un hallazgo de las revisiones adversariales
+  por prueba; la base simulada lee `NOT` como PostgreSQL), `tests/lib/file-processing-status-hook.test.tsx` (chip detenido),
+  `tests/lib/media-delivery-refresh.test.ts` (copias), `tests/chat-background-transcription-stop-source.test.ts`, casos nuevos en
+  `backend/tests/media-batch.test.js` (rama del runner con la entrega abierta) y
+  `tests/chat-composer-files.test.ts` (enrutado al lote pendiente).

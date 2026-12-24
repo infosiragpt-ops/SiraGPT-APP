@@ -5,6 +5,17 @@ import { detectComposerAutoMode, __test } from "../lib/chat/composer-auto-mode"
 const mode = (input: string, ctx?: Parameters<typeof detectComposerAutoMode>[1]) => detectComposerAutoMode(input, ctx)?.mode ?? null
 
 describe("composer auto mode — deterministic intent → tool chip", () => {
+  it("keeps a find-in-page command local even when the text sounds time-sensitive", () => {
+    for (const prompt of [
+      "Busca en esta página el precio de hoy", "Busca en la página actual los avisos de hoy",
+      "Busca en esta pestaña las noticias", "Search this page for news today",
+    ]) assert.equal(mode(prompt), null, prompt)
+    for (const prompt of [
+      "Busca en la web el precio de hoy", "Busca en la web cómo usar Buscar en esta página",
+      "Busca en esta página y en internet los precios de hoy",
+    ]) assert.equal(mode(prompt), "web_search", prompt)
+  })
+
   it("switches on Imágenes for create requests and extracts settings", () => {
     assert.equal(mode("crea una imagen de un gato astronauta"), "image")
     assert.equal(mode("hazme un logo minimalista para una cafetería"), "image")
@@ -33,6 +44,17 @@ describe("composer auto mode — deterministic intent → tool chip", () => {
     const voice = detectComposerAutoMode("narra este texto: Había una vez un reino lejano.")!
     assert.equal(voice.mode, "voice")
     assert.equal(voice.cleanedPrompt, "Había una vez un reino lejano.")
+  })
+
+  it("takes a picture with music or a podcast in it for a picture, and homework about them for text", () => {
+    for (const prompt of ["crea una imagen de un gato cantando una cancion", "crea una imagen de una banda tocando musica", "hazme un logo para mi podcast"]) {
+      assert.equal(mode(prompt), "image", prompt)
+    }
+    for (const prompt of [
+      "dame un resumen del audio", "hazme un speech de ventas", "crea un guion para mi podcast", "crea una app de musica",
+      "crea una animacion en css", "quiero ver un video de como sumar fracciones", "quiero aprender musica", "haz una lista de canciones de los 80",
+    ]) assert.equal(mode(prompt), null, prompt)
+    assert.ok(!["music", "voice"].includes(String(mode("haz un ensayo sobre la musica criolla"))))
   })
 
   it("keeps lyrics, opinions and advice on plain chat", () => {
@@ -65,9 +87,39 @@ describe("composer auto mode — deterministic intent → tool chip", () => {
     assert.equal(mode("hola"), null)
   })
 
+  it("recognizes explicit web requests with or without the article, without claiming an academic database", () => {
+    for (const prompt of ["busca en web el atlas solar", "busca el atlas en la web", "Búscame en WEB: mapas de riego"]) {
+      assert.equal(mode(prompt), "web_search", prompt)
+    }
+    assert.equal(mode("Busca en Web of Science un artículo sobre riego"), null)
+    assert.equal(mode("Busca en el documento cómo diseñar una web"), null)
+    assert.equal(mode("Traduce «busca en la web el atlas solar»"), null)
+    assert.equal(mode("En el chat anterior dije sin buscar en la web. Ahora busca en web el atlas solar"), "web_search")
+    assert.equal(mode("Busca en internet quién escribió «sin buscar en la web»"), "web_search")
+  })
+
+  it("respects explicit refusals even with freshness cues and keeps other requested tools", () => {
+    for (const prompt of [
+      "Sin buscar en la web, resume las últimas noticias",
+      "No buscar en web el atlas solar",
+      "No quiero buscar en la web el atlas solar",
+      "No quiero que busques en internet las noticias de hoy",
+      "Revisa las noticias de hoy sin consultar la web",
+      "Sin búsqueda web, resume las últimas noticias",
+      "Busca las noticias de hoy solo con lo anterior.",
+      "Busca los precios de hoy. No consultes otras fuentes.",
+      "Busca las noticias de hoy sin consultas externas.",
+    ]) assert.equal(mode(prompt), null, prompt)
+    assert.equal(mode("Crea un Excel sin buscar en la web"), "xlsx")
+    assert.equal(mode("Crea un Excel solo con lo ya leído"), "xlsx")
+    assert.equal(mode("No uses solo lo anterior, busca en la web las noticias de hoy"), "web_search")
+    assert.equal(mode("Busca en la web la expresión «solo con lo anterior»"), "web_search")
+    assert.equal(mode("Sin buscar en mis archivos, busca en la web el atlas solar"), "web_search")
+  })
+
   it("exposes the settings extractors", () => {
     assert.equal(__test.extractImageCount("dame cuatro versiones"), 4)
-    assert.equal(__test.extractImageCount("dame 12 imagenes"), 4, "clamped to the picker maximum")
+    assert.equal(__test.extractImageCount("dame 12 imagenes"), 5, "what the server makes at once")
     assert.equal(__test.extractMusicDuration("una pista de 45 segundos"), 45)
     assert.equal(__test.cleanVoicePrompt("Lee este texto: buenas noches a todos"), "buenas noches a todos")
   })

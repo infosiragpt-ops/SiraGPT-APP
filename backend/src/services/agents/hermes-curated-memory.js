@@ -56,7 +56,7 @@ function normalizeUserId(userId) {
 }
 
 function sessionKey(userId, chatId) {
-  return `${userId}::${chatId ? String(chatId).slice(0, 80) : '_default'}`;
+  return JSON.stringify([userId, chatId == null ? null : String(chatId)]);
 }
 
 function emptyMeta() {
@@ -1048,8 +1048,8 @@ function invalidateSnapshots(userId) {
   const id = normalizeUserId(userId);
   if (!id) return 0;
   let removed = 0;
-  for (const key of snapshots.keys()) {
-    if (key.startsWith(`${id}::`)) {
+  for (const [key, snapshot] of snapshots) {
+    if (snapshot.userId === id) {
       snapshots.delete(key);
       removed += 1;
     }
@@ -1057,13 +1057,43 @@ function invalidateSnapshots(userId) {
   return removed;
 }
 
+// Retire only exact mirrors of a reviewed fact. Keep longer notes and
+// unrelated entries. Stage the change before publishing the new snapshot.
+function forgetExact(userId, text) {
+  const id = normalizeUserId(userId);
+  if (!id || !text) return;
+  const { sameText } = require('../memory/fact-identity');
+  const current = storesFor(id);
+  const next = structuredClone(current);
+  let changed = false;
+  for (const target of ['memory', 'user']) {
+    next[target] = next[target].filter(item => !sameText(item, text));
+    if (current[target].length !== next[target].length) changed = true;
+    pruneMeta(next, target, next[target]);
+    for (const value of Object.values(next.meta[target])) {
+      if (!sameText(value?.provenance?.sourceText, text)) continue;
+      delete value.provenance;
+      changed = true;
+    }
+  }
+  next.notes = next.notes.filter(item => !sameText(item.text, text));
+  next.promotions = next.promotions.filter(p => !sameText(p.sourceText, text) && !sameText(p.promotedText, text));
+  if (changed || current.notes.length !== next.notes.length || current.promotions.length !== next.promotions.length) {
+    diskPersistence.saveCuratedMemory(id, next);
+    liveByUser.set(id, next);
+  }
+  invalidateSnapshots(id);
+}
+
 function clearUser(userId) {
   const id = normalizeUserId(userId);
   if (!id) return { cleared: 0 };
   const stores = storesFor(id);
   const cleared = stores.memory.length + stores.user.length + (stores.notes ? stores.notes.length : 0);
-  liveByUser.set(id, emptyStores());
-  persistUser(id);
+  // Clearing is a privacy request. Do not report success if disk failed.
+  const empty = emptyStores();
+  diskPersistence.saveCuratedMemory(id, empty);
+  liveByUser.set(id, empty);
   invalidateSnapshots(id);
   return { cleared };
 }
@@ -1082,7 +1112,7 @@ function status(userId) {
     ...base,
     memory: usagePayload(stores, 'memory'),
     user: usagePayload(stores, 'user'),
-    snapshots: [...snapshots.keys()].filter((key) => key.startsWith(`${id}::`)).length,
+    snapshots: [...snapshots.values()].filter(snapshot => snapshot.userId === id).length,
   };
 }
 
@@ -1114,6 +1144,7 @@ module.exports = {
   listPromotions,
   invalidateSnapshots,
   clearUser,
+  forgetExact,
   status,
   scanMemoryContent,
   resetForTests,

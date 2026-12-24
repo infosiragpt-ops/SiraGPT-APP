@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef } from "react"
 import { apiClient } from "./api"
+import { composerRevision, sameComposerRevision } from "./chat/composer-session"
 import type { useChat } from "./chat-context-integrated"
 import { collectUploadFileIds, snapshotComposerFilesForMessage } from "./chat/composer-files"
 import { documentSandboxClient, documentJobState, DocumentSandboxClientError, parseDocumentJobPointer,
@@ -102,6 +103,7 @@ export function useDocumentSandboxChat(options: Options) {
     onChatReady?: (chatId: string) => void): Promise<boolean> => {
     const context = latest.current
     const startEpoch = epoch.current
+    const revision = composerRevision(context.userId)
     const startKey = `${startEpoch}:${context.userId}:${context.currentChat?.id || "new"}`
     if (starting.current.has(startKey)) throw new DocumentSandboxClientError("E_CONFLICT")
     starting.current.add(startKey)
@@ -110,9 +112,11 @@ export function useDocumentSandboxChat(options: Options) {
     const guard = () => {
       signal?.throwIfAborted()
       if (epoch.current !== startEpoch || latest.current.userId !== context.userId) throw new DocumentSandboxClientError("E_CANCELLED")
+      if (!sameComposerRevision(context.userId, revision)) throw new DocumentSandboxClientError("E_PLAN_GATE", 403, true)
     }
     // Match the selected model before any job, persistent pointer or paid request.
-    const form = await documentSandboxClient.prepare(prompt, attachments, context.selectedModel, signal)
+    guard()
+    const form = await documentSandboxClient.prepare(prompt, attachments, context.selectedModel, signal, context.userId)
     guard()
     if (latest.current.currentChat?.id !== context.currentChat?.id) throw new DocumentSandboxClientError("E_CANCELLED")
     let chat: Chat | null = context.currentChat
@@ -150,6 +154,7 @@ export function useDocumentSandboxChat(options: Options) {
       return { ...current, messages: [...current.messages.filter((message) => !ids.has(message.id)), ...added] }
     })
     try {
+      guard()
       const submitted = await documentSandboxClient.submit(form, pointer, run.controller.signal)
       await observe(run, submitted)
     } catch (error) {

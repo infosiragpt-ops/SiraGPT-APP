@@ -95,11 +95,11 @@ test('the dispatch-level budget caps unwrapped tools, in parallel too, per group
 test('wiring: the route passes its fresh sources and the loop starts from them', () => {
   const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
   const ai = read('src/routes/ai.js');
-  assert.match(ai, /webGrounding: Array\.isArray\(webSearchSources\) && webSearchSources\.length\s*\? \{ sources: webSearchSources\.length \}\s*: null,/);
+  assert.match(ai, /webGrounding: Array\.isArray\(webSearchSources\) && webSearchSources\.length\s*\? \{ sources: webSearchSources\.filter\(source => source\.contextIncluded !== false\)\.length \}\s*: null,/);
   const stream = read('src/services/agentic-chat-stream.js');
   assert.match(stream, /if \(preGroundedSources > 0 && initialToolChoice === 'web_search'\) initialToolChoice = null;/);
   assert.match(stream, /tools = withWebReadBudget\(withWebSearchBudget\(tools, webLookupLimit\), webReadLimit\);/);
   assert.match(stream, /checkToolBudget: \(name, usage\) => checkWebToolBudget\(name, usage, \{ searches: webLookupLimit, reads: webReadLimit \}\),/);
-  assert.match(stream, /if \(!initialToolChoice && preGroundedSources === 0 && availableToolNames\.has\('web_search'\)\) \{/);
+  assert.match(stream, /if \(!preferLiveBrowser && !initialToolChoice && preGroundedSources === 0 && availableToolNames\.has\('web_search'\)\) \{/);
   assert.match(stream, /Ya tienes \$\{preGroundedSources\} resultados web recientes para esta pregunta en «Fresh Web Context»/);
 });

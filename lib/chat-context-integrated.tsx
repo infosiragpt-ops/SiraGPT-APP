@@ -6,22 +6,28 @@
 // proxy's response size cap.
 import "katex/dist/katex.min.css"
 import React from "react"
+import { stoppedEmpty } from "./chat/stopped-reply"
 import { createContext, useContext, useState, useCallback, useEffect, useMemo, useRef } from "react"
 import { useAuth } from "./auth-context-integrated"
-import { apiClient, type AIUsagePayload, type ClarifyOptionsPayload, type RequestBriefPayload } from "./api"
+import { createUploadNavigation, type UploadSignal } from "@/hooks/use-composer-uploads"
+import { authSessionSignal } from "./authenticated-fetch"
+import { apiClient, type AIUsagePayload, type ClarifyOptionsPayload, type PersistedTurnRead, type PictureIntent, type RequestBriefPayload } from "./api"
 import { resolveVideoReferenceUrls } from "./chat/video-references"
-import { shouldRecoverImageGenerationViaPolling } from "./image-generation-recovery"
 import { pollPersistedAssistantTurn, shouldRecoverPersistedGenerate } from "./recover-persisted-turn"
 import { appendActivity, finalizeActivity, type ActivityEvent, type ActivityStep } from "./chat/activity-log"
 import { shouldPollPersistedTurnOnStreamClose } from "./generate-stream-complete"
 import { resolvePickerBadgeSource } from "./chat/reply-badge-model"
 import { aiService, buildProfessionalCapabilityPrompt, isLightweightConversationalPrompt, shouldUseExistingDocumentFileContext, type ChatIntent } from "./ai-service"
 import { buildDocumentChatRequest } from "./document-chat-request"
+import { deliverDocumentTurn, documentDelivery } from "./document-delivery"
+import { buildResearchExport, type ResearchArtifactRequest } from "./research-artifacts"
 import { looksLikeExplicitDocumentEdit } from "./document-sandbox-client"
-import { collectMessageFileIds, snapshotComposerFilesForMessage } from "./chat/composer-files"
+import { isQuoteTurn } from "./agentes-coding/quote-message"
+import { documentRevision, isDocumentReply } from "./document-revisions"
+import { buildAgentFileMetadata, collectMessageFileIds, snapshotComposerFilesForMessage } from "./chat/composer-files"
 import { deriveSmartChatTitle } from "./chat/smart-chat-title"
 import { filterTextCatalogModels, isActiveCatalogSelection, pickPreferredCatalogModel, resolveCatalogModel } from "./chat/catalog-model"
-import { composerGenerateFlags } from "./chat/composer-session"
+import { canReplayComposerRequest, composerGenerateFlags, composerRevision, sameComposerRevision } from "./chat/composer-session"
 import { emitGithubConnectionRequired, GITHUB_CONNECTION_TURN_SETTLED_EVENT } from "./chat/github-connect-handoff"
 import { emitCodingWorkspaceReady } from "./chat/coding-workspace-event"
 import { emitCodingPreviewReady } from "./chat/coding-preview-event"
@@ -34,18 +40,23 @@ import {
   normalizeComposerEffort,
 } from "./chat/composer-effort"
 import { getLastModel, getPinnedModel } from "./chat/model-preference"
-import { hasCompletedAgentTaskAssistantContent, mergeChatPreservingUserMessages } from "./message-preservation"
+import { setComposerPrefill } from "./chat/chat-actions"
+import { hasCompletedAgentTaskAssistantContent, mergeChatPreservingUserMessages, parseAgentTaskContent } from "./message-preservation"
 import { toast } from "sonner"
 import { useBackgroundStreams } from "./background-streams-context"
 import {
   save as savePending,
   buildPendingGeneratePayload,
+  canCheckPendingTurn,
   clear as clearPending,
   clearTurn as clearPendingTurn,
   clearTurnsForMessages,
-  enableAutomaticRetry,
+  prepareTurnDispatch,
+  deferComposerQueueReplay,
   findPendingTurnMatch,
+  getAll as getAllPending,
   getTurn as getPendingTurn,
+  isTurnLeaseLive,
   isTurnLeasedByAnotherTab,
   markTurnInFlight,
   markTurnTerminal,
@@ -53,6 +64,8 @@ import {
   refreshTurnLease,
   releaseTurnLease,
   retryAll,
+  retryPendingDiscard,
+  samePendingSubmission,
   scheduleTurnRetry,
   subscribeOnlineRetry,
   supersedeOtherTurns,
@@ -60,18 +73,20 @@ import {
   type PendingMessage,
   type PendingRetryResult,
 } from "./pending-messages"
-import { GENERATE_ERROR_COPY, describeGenerateFailure } from "./generate-retry-policy"
+import { GENERATE_ERROR_COPY, describeGenerateFailure, type GenerateFailureKind } from "./generate-retry-policy"
+import { attachOptimisticReply, confirmedTurnPair, currentReview, recoverReviewedTurn, reviewForFailure, type OptimisticTurn, type TurnReview } from "./chat/turn-review"
+import { contextRetry, checkContextRetry, type ContextRetry } from "./chat/context-retry"
 import { devLog } from "./dev-log"
-import {
-  emitComputerNavigate,
-  isComputerNavigateTool,
-  parseNavigateUrlFromToolArgs,
-} from "./computer-navigate"
+import { emitComputerNavigate } from "./computer-navigate"
+import { createAgentTraceHandlers, settledTrace } from "./chat/agent-trace-events"
+import { liveProjectPermission, resumeProjectPermission, type LiveProjectPermission } from "./chat/live-project-permission"
+import { refreshMemoryStatus } from "./chat/use-memory-status"
 import { createStreamBuffer, type StreamBuffer } from "./stream-buffer"
 import { safeUUID } from "./safe-uuid"
 import { hydrateTrailingAssistant } from "./hydrate-streaming-chat"
 import { createPollingRegistry, type PollingRegistry } from "./polling-registry"
 import { startSerializedPreviewPoll, type SerializedPreviewPollController } from "./code-preview-poll"
+import { pendingMediaDeliveries, pendingMediaDeliveryRefreshKey } from "./media-delivery-refresh"
 import { awaitCancellableChatStep } from "./chat/turn-cancellation"
 import { mentionPayloadForGenerate } from "./apps-mentions"
 
@@ -222,7 +237,9 @@ const collectRecentDocumentContextIds = (messages: any[] = []) => {
   return ids;
 };
 
-interface Message {
+export interface Message {
+  /** Ephemeral research progress stays outside the message body. */
+  academic?: import("./chat/academic-history").ResearchBadge
   id: string
   chatId: string
   role: "USER" | "ASSISTANT"
@@ -250,8 +267,14 @@ interface Message {
   }
   presentation?: string // Add this line
   error?: any
+  contextRetry?: ContextRetry
+  turnReview?: TurnReview
   metadata?: string | Record<string, unknown>
   sources?: Array<{
+    readerIndex?: number
+    urlWithheld?: boolean
+    contextIncluded?: boolean
+    truncated?: boolean
     title: string
     url: string
     snippet?: string
@@ -259,6 +282,7 @@ interface Message {
     confidence?: string
   }>
   searchActivity?: {
+    readerCoverage?: import("./chat/reader-sources").ReaderCoverage
     provider?: string
     query?: string
     elapsedMs?: number
@@ -296,7 +320,7 @@ interface Message {
   // typed tool_call_start / tool_executing / tool_result frames (ordered by
   // blockIndex+seq) until `agent_done` closes `agentRun`; historical messages
   // hydrate both from the persisted `agentMetadata` column (see
-  // extractAgentTrace in message-component).
+  // extractAgentTrace in chat/agent-trace-events).
   agentSteps?: AgentStepClient[]
   agentRun?: AgentRunClient | null
   agentPermission?: AgentPermissionClient | null
@@ -328,6 +352,8 @@ export interface AgentStepClient {
 }
 
 export interface AgentRunClient {
+  /** Only present when the saved message contains a partial step history. */
+  history?: import("./chat/agent-activity").HistoryPreview
   status: 'queued' | 'running' | 'paused' | 'waiting_approval' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
   id?: string
   workspaceId?: string
@@ -351,10 +377,46 @@ export interface AgentRunClient {
 
 export interface AgentPermissionClient {
   permissionId: string
+  allowChatScope?: boolean
   id: string
   name: string
   humanDescription?: string
   args?: string
+}
+
+type PendingReceipt = Parameters<typeof confirmedTurnPair>[1]
+function hasAcceptedQuestion(history: Chat, receipt: PendingReceipt) {
+  if (history?.id !== receipt.chatId || history.userId !== receipt.owner || !Array.isArray(history.messages)) return false
+  return history.messages.some(row => {
+    if (!row?.id || row.chatId !== receipt.chatId || row.role !== 'USER' ||
+        row.content !== receipt.prompt || ('deletedAt' in row && row.deletedAt)) return false
+    const meta = parseMessageMetadata(row.metadata)
+    return meta.idempotencyKey === receipt.key && meta.source !== 'agent-task' &&
+      meta.source !== 'agent-task-user' && meta.source !== 'document-editor'
+  })
+}
+
+// Older regenerations wrote no key on the replacement assistant. Retire
+// that automatic draft only on an explicit regeneration of its own exact
+// question. This is never a delivery receipt for the original generation.
+function hasLegacyRegeneration(history: Chat, receipt: PendingReceipt, userIndex: number) {
+  if (!hasAcceptedQuestion(history, receipt)) return false
+  const question = history.messages[userIndex]
+  const answer = history.messages[userIndex + 1]
+  if (!question || parseMessageMetadata(question.metadata).idempotencyKey !== receipt.key ||
+      history.messages.some((row, i) => i !== userIndex && parseMessageMetadata(row?.metadata).idempotencyKey === receipt.key) ||
+      !answer?.id || answer.id === question.id || answer.role !== 'ASSISTANT' || answer.chatId !== receipt.chatId ||
+      typeof answer.content !== 'string' || !answer.content.trim() || answer.agentMetadata != null) return false
+  for (const row of [question, answer]) {
+    const meta = parseMessageMetadata(row.metadata)
+    if (row.error || ('isError' in row && row.isError) || row.turnReview || ('deletedAt' in row && row.deletedAt) ||
+        ('isStreaming' in row && row.isStreaming) || meta.error || meta.modelError || meta.stoppedByUser ||
+        meta.source === 'agent-task' || meta.source === 'agent-task-user' || meta.source === 'document-editor' ||
+        meta.documentEdit || meta.documentResult) return false
+  }
+  const meta = parseMessageMetadata(answer.metadata)
+  const attempt = meta.regeneration?.attempt ?? meta.regenerationAttempt ?? meta.regenerateAttempt
+  return meta.idempotencyKey == null && Number.isSafeInteger(attempt) && attempt > 0 && attempt <= 999
 }
 
 function parseMessageMetadata(metadata: unknown): Record<string, any> {
@@ -382,68 +444,99 @@ function createReasoningHandlers(opts: {
   setChat: (updater: (prev: any) => any) => void
   messageId: string
   isCancelled: () => boolean
-  conversationId?: string | null
+  signal: AbortSignal
+  session: AbortSignal
 }) {
-  const { setChat, messageId, isCancelled, conversationId } = opts
+  const { setChat, messageId, isCancelled, signal, session } = opts
   let reasoningAcc = ''
+  let reasoningPending = false
+  let live = false
+  let toolsPending = false
+  let finished = false
   let flushTimer: ReturnType<typeof setTimeout> | null = null
   const toolCalls = new Map<number, { index: number; name?: string; args: string }>()
 
-  const patchMessage = (patch: Record<string, any>) => {
-    setChat((prevChat: any) => {
-      if (!prevChat) return prevChat
-      const newMessages = prevChat.messages.map((msg: any) =>
-        msg.id === messageId ? { ...msg, ...patch } : msg
-      )
-      return { ...prevChat, messages: newMessages }
+  const patchMessage = (patch: Partial<Message>) => {
+    setChat((chat: Chat) => {
+      const index = chat.messages.findIndex(msg => msg.id === messageId && msg.role === 'ASSISTANT')
+      if (index < 0) return chat
+      const messages = chat.messages.slice()
+      messages[index] = { ...messages[index], ...patch }
+      return { ...chat, messages }
     })
   }
 
-  const flush = (streaming: boolean, durationMs?: number) => {
+  const cancelTimer = () => {
     if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
-    patchMessage({
-      reasoning: reasoningAcc,
-      reasoningStreaming: streaming,
-      ...(durationMs !== undefined ? { reasoningDurationMs: durationMs } : {}),
-    })
   }
-  let finished = false
+  const flush = (streaming: boolean, durationMs?: number) => {
+    cancelTimer()
+    if (isCancelled() || finished) return
+    const patch: Partial<Message> = {}
+    // An arguments-only batch must not reopen a completed reasoning section.
+    if (reasoningPending || (!streaming && live) || durationMs !== undefined) {
+      patch.reasoning = reasoningAcc
+      live = streaming
+      patch.reasoningStreaming = streaming
+      if (durationMs !== undefined) patch.reasoningDurationMs = durationMs
+      reasoningPending = false
+    }
+    if (toolsPending) {
+      patch.reasoningToolCalls = Array.from(toolCalls.values())
+      toolsPending = false
+    }
+    if (Object.keys(patch).length) patchMessage(patch)
+  }
+  const schedule = () => {
+    if (!flushTimer) flushTimer = setTimeout(() => flush(true), 80)
+  }
+  // Stop can detach the buffer before onClose/onError and the transport may
+  // remain suspended. Disarm synchronously, without publishing after Stop.
+  const dispose = () => {
+    finished = true
+    cancelTimer()
+    signal.removeEventListener('abort', dispose)
+    session.removeEventListener('abort', dispose)
+  }
+  if (isCancelled()) dispose()
+  else {
+    signal.addEventListener('abort', dispose, { once: true })
+    session.addEventListener('abort', dispose, { once: true })
+  }
 
   return {
     onReasoning: (delta: string) => {
       if (isCancelled() || finished) return
       reasoningAcc += delta
-      if (!flushTimer) flushTimer = setTimeout(() => { flushTimer = null; flush(true) }, 80)
+      reasoningPending = true
+      schedule()
     },
-    onReasoningDone: (durationMs: number) => {
-      if (isCancelled() || finished) return
-      flush(false, durationMs)
-    },
-    /**
-     * The stream is over (close or error): cancel the pending 80 ms flush and
-     * settle the trace, so a late timer can never flip it back to streaming.
-     */
+    onReasoningDone: (durationMs: number) => flush(false, durationMs),
     finish: () => {
       if (finished) return
-      finished = true
-      const pending = flushTimer !== null
-      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
-      if (pending || reasoningAcc) flush(false)
+      flush(false)
+      dispose()
     },
     onToolCall: (payload: { index: number; name?: string; argsDelta?: string }) => {
-      if (isCancelled()) return
-      const existing = toolCalls.get(payload.index) || { index: payload.index, args: '' }
-      if (payload.name) existing.name = payload.name
-      if (payload.argsDelta) existing.args += payload.argsDelta
-      toolCalls.set(payload.index, existing)
-      patchMessage({ reasoningToolCalls: Array.from(toolCalls.values()) })
-      if (isComputerNavigateTool(existing.name)) {
-        const url = parseNavigateUrlFromToolArgs(existing.args)
-        if (url) emitComputerNavigate({ url, conversationId, tool: existing.name })
+      if (isCancelled() || finished) return
+      const previous = toolCalls.get(payload.index)
+      const name = payload.name || previous?.name
+      if (previous && name === previous.name && !payload.argsDelta) return
+      // Never mutate objects already passed to React. Publish a new call
+      // or its name immediately, batch subsequent argument fragments.
+      toolCalls.set(payload.index, {
+        index: payload.index, name, args: (previous?.args || '') + (payload.argsDelta || ''),
+      })
+      if (!previous || name !== previous.name) {
+        patchMessage({ reasoningToolCalls: Array.from(toolCalls.values()) })
+        toolsPending = false
+      } else {
+        toolsPending = true
+        schedule()
       }
     },
     onUsage: (payload: AIUsagePayload) => {
-      if (isCancelled()) return
+      if (isCancelled() || finished) return
       patchMessage({
         generationUsage: {
           ...payload,
@@ -541,196 +634,14 @@ function hasVisibleAssistantOutput(msg: any): boolean {
  * so «Pensando» can never outlive the request. With `error` the bubble shows
  * it; with `markEmpty` a turn that produced nothing says so in Spanish.
  */
-function finalizeAssistantPlaceholder(msg: any, opts: { error?: string | null; markEmpty?: boolean } = {}) {
-  const settled = settleActivity(msg)
+function finalizeAssistantPlaceholder(msg: any, opts: { error?: string | null; markEmpty?: boolean; contextRetry?: ContextRetry; turnReview?: TurnReview } = {}) {
+  const settled = settledTrace(settleActivity(msg), opts.error ? "transport_closed" : "cancelled")
   const next = { ...settled, reasoningStreaming: false, progressStage: undefined }
-  if (opts.error) return { ...next, error: opts.error }
+  if (opts.error) return { ...next, error: opts.error, contextRetry: opts.contextRetry, turnReview: opts.turnReview }
   if (opts.markEmpty && !next.error && !hasVisibleAssistantOutput(next)) {
     return { ...next, error: GENERATE_ERROR_COPY.empty }
   }
   return next
-}
-
-/**
- * Per-stream handlers for the agent-harness typed SSE frames
- * (tool_call_start / tool_executing / tool_result / permission_request /
- * permission_resolved / agent_done). Steps are keyed by call id and ordered
- * by (blockIndex, seq); a stale frame (seq ≤ the one already applied to that
- * step) is dropped, which makes the reducer safe under reconnects and
- * out-of-order delivery. Same functional-setChat discipline as
- * createReasoningHandlers so agent frames never clobber text/reasoning state.
- */
-function createAgentTraceHandlers(opts: {
-  setChat: (updater: (prev: any) => any) => void
-  messageId: string
-  isCancelled: () => boolean
-  conversationId?: string | null
-}) {
-  const { setChat, messageId, isCancelled, conversationId } = opts
-  const steps = new Map<string, AgentStepClient>()
-  let lastSeqByStep = new Map<string, number>()
-  let coworkChecklist: AgentRunClient['checklist'] = []
-  let coworkRun: Partial<AgentRunClient> = {}
-
-  const patchMessage = (patch: Record<string, any>) => {
-    setChat((prevChat: any) => {
-      if (!prevChat) return prevChat
-      const newMessages = prevChat.messages.map((msg: any) =>
-        msg.id === messageId ? { ...msg, ...patch } : msg
-      )
-      return { ...prevChat, messages: newMessages }
-    })
-  }
-
-  const orderedSteps = () =>
-    Array.from(steps.values()).sort((a, b) => (a.blockIndex - b.blockIndex) || (a.seq - b.seq))
-
-  return {
-    onAgentEvent: (event: import('./api').AgentStreamEvent) => {
-      if (isCancelled() && event.type !== 'agent_done') return
-      switch (event.type) {
-        case 'tool_call_start': {
-          const prevSeq = lastSeqByStep.get(event.id) || 0
-          if (event.seq <= prevSeq) return
-          lastSeqByStep.set(event.id, event.seq)
-          steps.set(event.id, {
-            id: event.id,
-            blockIndex: event.blockIndex,
-            seq: event.seq,
-            type: 'tool_call',
-            name: event.name,
-            humanDescription: event.humanDescription,
-            args: event.args,
-            status: 'planned',
-          })
-          patchMessage({ agentSteps: orderedSteps(), agentRun: { status: 'running', ...coworkRun, checklist: coworkChecklist } })
-          if (isComputerNavigateTool(event.name)) {
-            const url = parseNavigateUrlFromToolArgs(event.args)
-            if (url) emitComputerNavigate({ url, conversationId, tool: event.name })
-          }
-          break
-        }
-        case 'tool_executing': {
-          const step = steps.get(event.id)
-          if (!step || event.seq <= (lastSeqByStep.get(event.id) || 0)) return
-          lastSeqByStep.set(event.id, event.seq)
-          steps.set(event.id, { ...step, status: 'executing' })
-          patchMessage({ agentSteps: orderedSteps() })
-          break
-        }
-        case 'tool_result': {
-          const step = steps.get(event.id)
-          if (!step || event.seq <= (lastSeqByStep.get(event.id) || 0)) return
-          lastSeqByStep.set(event.id, event.seq)
-          steps.set(event.id, {
-            ...step,
-            status: event.status === 'denied' ? 'denied'
-              : event.status === 'interrupted' ? 'interrupted'
-                : event.isError ? 'error' : 'completed',
-            isError: Boolean(event.isError),
-            preview: event.preview,
-            durationMs: event.durationMs,
-            ...(event.search ? { search: event.search } : {}),
-          })
-          patchMessage({ agentSteps: orderedSteps() })
-          break
-        }
-        case 'permission_request': {
-          patchMessage({
-            agentPermission: {
-              permissionId: event.permissionId,
-              id: event.id,
-              name: event.name,
-              humanDescription: event.humanDescription,
-              args: event.args,
-            },
-          })
-          break
-        }
-        case 'permission_resolved': {
-          patchMessage({ agentPermission: null })
-          break
-        }
-        case 'agent_done': {
-          patchMessage({
-            agentPermission: null,
-            agentSteps: orderedSteps(),
-            agentRun: {
-              ...coworkRun,
-              status: event.interrupted ? 'interrupted' : 'completed',
-              checklist: coworkChecklist,
-              toolCalls: event.toolCalls,
-              errors: event.errors,
-              durationMs: event.durationMs,
-              tokensEstimate: event.tokensEstimate,
-              costUsdEstimate: event.costUsdEstimate ?? null,
-              stoppedReason: event.stoppedReason ?? null,
-            },
-          })
-          break
-        }
-        case 'cowork_run_started': {
-          coworkChecklist = event.run.checklist || []
-          coworkRun = {
-            id: event.run.id,
-            workspaceId: event.run.workspaceId,
-            status: 'running',
-            maxSteps: event.run.maxSteps,
-            maxCostUsd: event.run.maxCostUsd,
-          }
-          patchMessage({
-            agentRun: {
-              ...coworkRun,
-              status: 'running',
-              checklist: coworkChecklist,
-            },
-          })
-          break
-        }
-        case 'cowork_checklist': {
-          coworkChecklist = event.checklist || []
-          patchMessage({
-            agentRun: {
-              ...coworkRun,
-              status: 'running',
-              checklist: coworkChecklist,
-            },
-          })
-          break
-        }
-        case 'cowork_model_fallback': {
-          coworkRun = {
-            ...coworkRun,
-            id: event.runId,
-            status: 'running',
-            fallbackModel: event.model,
-          }
-          patchMessage({ agentRun: { ...coworkRun, checklist: coworkChecklist } })
-          break
-        }
-        case 'cowork_run_finished': {
-          coworkRun = {
-            ...coworkRun,
-            id: event.run.id,
-            workspaceId: event.run.workspaceId,
-            status: event.run.status as AgentRunClient['status'],
-            currentStep: event.run.currentStep,
-            maxSteps: event.run.maxSteps,
-            tokensEstimate: event.run.tokensEstimate ?? undefined,
-            costUsdEstimate: event.run.costUsd == null ? null : Number(event.run.costUsd),
-            stoppedReason: event.run.lastEvent,
-          }
-          patchMessage({
-            agentRun: {
-              ...coworkRun,
-              checklist: coworkChecklist,
-            },
-          })
-          break
-        }
-      }
-    },
-  }
 }
 
 function getRegenerationAttempt(message?: Message | null): number {
@@ -746,6 +657,7 @@ type VideoGenerationOptions = {
   resolution?: '480p' | '720p'
   aspectRatio?: 'auto' | '16:9' | '9:16' | '1:1' | '4:3' | '3:4' | '21:9'
   duration?: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15
+  targetDuration?: number
   audio?: boolean
   model?: string
   sourceImageUrls?: string[]
@@ -759,7 +671,7 @@ type VideoGenerationOptions = {
 
 // Update the Chat interface around line 24
 
-interface Chat {
+export interface Chat {
   id: string
   userId: string
   title: string
@@ -838,6 +750,7 @@ interface Chat {
     }>
   }
 }
+export type ChatPageResult = "loaded" | "failed" | "ignored"
 interface PaginationInfo {
   page: number
   limit: number
@@ -845,15 +758,31 @@ interface PaginationInfo {
   pages: number
 }
 interface AddMessageOptions {
+  /** Explicit selection from the active conversation's research dialog. */
+  researchArtifact?: ResearchArtifactRequest
+  /** Standalone regeneration never borrows another attachment from history. */
+  documentRevision?: boolean
+  /** Summaries must not start a tool action based on the supplied text. */
+  answerOnly?: boolean
+  /** A pasted excerpt for a text-only review of an already bound project. */
+  codeReviewProjectId?: string
+  readingExcerpts?: true
+  /** Opaque local equality check. Never transmitted as a grant. */
+  accessRevision?: string
   /** Automatic account handoffs must not consume files from a new unsent draft. */
   preserveComposerAttachments?: boolean
   codingWorkspace?: boolean
+  workspaceMode?: "chat" | "coding"
   imageModel?: string
   imageProvider?: string
   imageQuality?: string
   idempotencyKey?: string
+  /** The durable composer queue owns replay and manual review for this turn. */
+  fromComposerQueue?: boolean
   streamId?: string
   reusePending?: boolean
+  /** UI-only IDs for the pair already displayed by this composer. */
+  optimisticTurn?: OptimisticTurn
   requestEnvelope?: PendingAIRequestEnvelope
   mentionedApps?: string[]
   /** Persistent app pins — included in the turn payload so the agentic
@@ -863,9 +792,30 @@ interface AddMessageOptions {
   /** «Búsqueda web» chip on a non-academic ask: the turn searches the web
       before answering, whatever the wording. */
   webSearchMode?: 'dedicated'
+  /** What the picked model said the message wants with a picture (lib/chat/picture-intent). */
+  pictureIntent?: PictureIntent | "ask"
   /** Agent Skills picked in the composer («+ → Skills») for this turn. */
   skills?: string[]
 }
+interface NewChatOptions extends Pick<AddMessageOptions, "answerOnly" | "accessRevision" | "codingWorkspace" | "workspaceMode" | "idempotencyKey" | "fromComposerQueue" |
+  "pinnedAppIds" | "imageModel" | "imageProvider" | "imageQuality" | "webSearchMode" | "pictureIntent" | "skills"> {
+  skipInitialProcessing?: boolean
+  /** Background creation must not navigate away from a different chat. */
+  shouldSelect?: () => boolean
+  isWordConnectorChat?: boolean
+  isExcelConnectorChat?: boolean
+  projectId?: string
+  initialIntent?: ChatIntent
+  model?: string
+  /** An optimistic text composer already detached the submitted files. */
+  temporaryChatId?: string
+  // Bind only this request's queue before waiting for pins or navigation.
+  onChatCreated?: (chatId: string) => void
+  onCreated?: (chatId: string, background?: boolean) => void
+}
+/** Called only after an authenticated history read, never from the preview.
+ * Recheck the same visit before applying a composer handoff after render. */
+type ChatVisitReady = (stillSelected: () => boolean) => void
 interface ChatContextType {
   chats: Chat[]
   currentChat: Chat | null
@@ -874,9 +824,9 @@ interface ChatContextType {
     type?: 'text' | 'image' | 'video' | 'webdev' | 'gmail' | 'google_services' | 'spotify' | 'computer-use' | 'thesis',
     content?: string,
     files?: any[],
-    options?: { codingWorkspace?: boolean; skipInitialProcessing?: boolean; isWordConnectorChat?: boolean; isExcelConnectorChat?: boolean; projectId?: string; initialIntent?: ChatIntent; model?: string; idempotencyKey?: string; pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; webSearchMode?: 'dedicated'; skills?: string[] }
+    options?: NewChatOptions
   ) => Promise<any>
-  selectChat: (chatId: string) => void
+  selectChat: (chatId: string, onReady?: ChatVisitReady) => void
   addMessage: (content: string, files?: any[], chat?: any, skipUserMessage?: boolean, intentOverride?: ChatIntent, options?: AddMessageOptions) => Promise<boolean>
   addVideoMessage: (prompt: string, fileIds?: string[], chat?: any, options?: VideoGenerationOptions) => Promise<void>
   addThesisMessage: (topics: string[]) => Promise<void>
@@ -896,6 +846,7 @@ interface ChatContextType {
   uploadedFiles: any[]
   setChatType: React.Dispatch<React.SetStateAction<'text' | 'image' | 'video' | 'webdev' | 'gmail' | 'google_services' | 'spotify' | 'computer-use' | 'thesis'>>
   setUploadedFiles: React.Dispatch<React.SetStateAction<any[]>>
+  getUploadSignal?: UploadSignal
   regenerateLastMessage: () => void
   regenerateMessage: (messageId?: string) => void
   editAndRegenerate: (messageId: string, newContent: string, files?: any[]) => void
@@ -909,7 +860,7 @@ interface ChatContextType {
   pagination: PaginationInfo | null
   isLoadingMore: boolean
   hasMoreChats: boolean
-  loadMoreChats: () => Promise<void>
+  loadMoreChats: () => Promise<ChatPageResult>
   resetChats: () => void
 }
 
@@ -923,7 +874,35 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   // different chat. The actual network call still lives here.
   const bg = useBackgroundStreams()
   const [chats, setChats] = useState<Chat[]>([])
-  const [currentChat, setCurrentChat] = useState<Chat | null>(null)
+  const [currentChat, commitCurrentChat] = useState<Chat | null>(null)
+  const latestSelectedChatIdRef = useRef<string | null>(null)
+  const activeVisitRef = useRef<symbol | null>(null)
+  const historyReadsRef = useRef(new Map<string, symbol>())
+  const [uploadNavigation] = useState(() => createUploadNavigation(() => {
+    const target = latestSelectedChatIdRef.current
+    return target && historyReadsRef.current.has(target) ? target : null
+  }))
+  const noticeSerial = useRef(0)
+  const deliveryNotice = useRef<{ owner: string; chatId: string; close: () => void } | null>(null)
+  useEffect(() => {
+    const notice = deliveryNotice.current
+    if (notice && (!isAuthenticated || notice.owner !== user?.id || notice.chatId !== currentChat?.id)) notice.close()
+  }, [user?.id, isAuthenticated, currentChat?.id])
+  // A direct replacement (including "Nuevo agente") ends the previous visit.
+  // In-place stream/draft updates must not invalidate a history read.
+  const setCurrentChat = useCallback<React.Dispatch<React.SetStateAction<Chat | null>>>(action => {
+    if (action === null) {
+      latestSelectedChatIdRef.current = null
+      uploadNavigation.cancel()
+    } else if (typeof action !== "function") {
+      latestSelectedChatIdRef.current = action.id
+    }
+    if (typeof action !== "function") {
+      deliveryNotice.current?.close()
+      activeVisitRef.current = null
+    }
+    commitCurrentChat(action)
+  }, [uploadNavigation])
   const [selectedModel, setSelectedModel] = useState("")
   const selectedModelRef = useRef(selectedModel)
   selectedModelRef.current = selectedModel
@@ -954,7 +933,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   }, [])
   const [selectProvider, setSelectedProivder] = useState("")
   const [availableModels, setAvailableModels] = useState<any[]>([])
-  const [isLoading, setIsLoading] = useState(false)
+  const [isMediaLoading, setMediaLoading] = useState(false)
   const [uploadedFiles, setUploadedFiles] = useState<any[]>([])
   const [hasInitialized, setHasInitialized] = useState(false)
   const [chatType, setChatType] = useState<'text' | 'image' | 'video' | 'webdev' | 'gmail' | 'google_services' | 'spotify' | 'computer-use' | 'thesis'>('text')
@@ -968,48 +947,113 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   // apart from `isLoading`, which tracks message streaming: the sidebar
   // skeleton must show while the list loads, not during every reply.
   const [isLoadingChatList, setIsLoadingChatList] = useState(false)
-  const chatListLoadsRef = useRef(0)
+  const [failedListSession, setFailedListSession] = useState<AbortSignal | null>(null)
+  const chatListOwner = useRef<string | null>(null)
+  const [listedOwner, setListedOwner] = useState<string | null>(null)
+  const chatListRequest = useRef<object | null>(null)
+  const chatListPage = useRef<PaginationInfo | null>(null)
   const [hasMoreChats, setHasMoreChats] = useState(true)
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [activeStreamingChatIds, setActiveStreamingChatIds] = useState<string[]>([]);
-  const [currentStreamId, setCurrentStreamId] = useState<string | null>(null);
-  const [pendingStop, setPendingStop] = useState(false);
-  // ── Per-chat pending-stop tracking ──────────────────────────────
-  // Replaces the old global pendingStopRef singleton. With parallel
-  // conversations, a single boolean was shared across ALL streams:
-  // stopping chat B set pendingStopRef=true, which silently dropped
-  // every chunk of chat A (still streaming). Now each chat has its own
-  // entry in the Set; `pendingStop` state still mirrors the CURRENT
-  // chat's flag for the composer UI.
-  const pendingStopsRef = useRef<Set<string>>(new Set());
-  const setPendingStopSynced = useCallback((value: boolean, chatId?: string) => {
-    const id = chatId || currentChatRef.current?.id;
-    if (value && id) {
-      pendingStopsRef.current.add(id);
-    } else if (!value && id) {
-      pendingStopsRef.current.delete(id);
-    } else if (!value) {
-      pendingStopsRef.current.clear();
-    }
-    const currentId = currentChatRef.current?.id;
-    setPendingStop(currentId ? pendingStopsRef.current.has(currentId) : false);
-  }, []);
+  // One controller per conversation, including classification, attachments,
+  // regenerations and edits. Derive both indicators from the same snapshot.
+  // Only /ai/generate has a server-side chat controller. Documents,
+  // plans and other dedicated endpoints cancel with their own signal.
+  const chatRequests = useRef(new WeakSet<AbortController>())
+  const detachedStreams = useRef(new WeakSet<AbortController>())
+  const streamControllersRef = useRef(new Map<string, {
+    streamId: string; controller: AbortController; idempotencyKey?: string; projectPermission?: LiveProjectPermission
+  }>())
+  const [activeStreamingChatIds, setActiveStreamingChatIds] = useState<string[]>([])
+  const isStreaming = activeStreamingChatIds.length > 0
+  const isLoading = isStreaming || isMediaLoading
 
-  const abortControllerRef = useRef<AbortController | null>(null);
-  const streamControllersRef = useRef<Map<string, { streamId: string; controller: AbortController }>>(new Map());
-  const activeStreamingChatIdsRef = useRef<Set<string>>(new Set());
+  const pendingStopsRef = useRef(new Map<string, AbortController>())
+  const [stoppingChatIds, setStoppingChatIds] = useState<string[]>([])
+  const pendingStop = Boolean(currentChat && stoppingChatIds.includes(currentChat.id))
+  const releasePendingStop = useCallback((chatId: string, controller?: AbortController) => {
+    const pending = pendingStopsRef.current.get(chatId)
+    if (!pending || (controller && pending !== controller)) return
+    pendingStopsRef.current.delete(chatId)
+    setStoppingChatIds(Array.from(pendingStopsRef.current.keys()))
+  }, [])
+
   // Per-chat stream buffers — replaces the old global streamBufferRef
   // singleton. Previously, starting a new stream in chat B disposed
   // chat A's buffer via `streamBufferRef.current?.dispose()`, losing
   // any queued tokens that hadn't flushed yet. Now each chat has its
   // own buffer entry; only the SAME chat's old buffer is disposed.
   const streamBuffersRef = useRef<Map<string, StreamBuffer>>(new Map());
-  const currentStreamIdRef = useRef<string | null>(null)
+  // Corrections can arrive mid-stream (including an empty reset before a
+  // retry). Keep the same buffer alive so later deltas still reach the UI.
+  const applyStreamChange = bg.appendChunk
+  const replaceStreamContent = useCallback((
+    chatId: string, messageId: string, controller: AbortController, buffer: StreamBuffer, replacement: string,
+  ) => {
+    if (pendingStopsRef.current.has(chatId) || streamBuffersRef.current.get(chatId) !== buffer) return
+    buffer.reset()
+    applyStreamChange(chatId, replacement, { controller, replace: true })
+    setCurrentChat(prev => {
+      if (!prev || prev.id !== chatId) return prev
+      return {
+        ...prev, messages: prev.messages.map(message =>
+          message.id === messageId ? { ...message, content: replacement } : message),
+      }
+    })
+  }, [applyStreamChange, setCurrentChat])
+  const getBackgroundStream = bg.get
+  const markStreamStopped = useCallback((chatId: string, messageId: string, buffer: StreamBuffer) => {
+    // The key is the live buffer, not just the conversation. A delayed
+    // follower must not settle the next run's placeholder.
+    if (streamBuffersRef.current.get(chatId) !== buffer) return
+    buffer.flush()
+    const partial = getBackgroundStream(chatId)?.partialContent
+    const settle = (chat: Chat): Chat => {
+      if (chat.id !== chatId) return chat
+      const index = chat.messages?.findIndex(message => message.id === messageId && message.role === "ASSISTANT") ?? -1
+      if (index < 0) return chat
+      const messages = [...chat.messages]
+      const message = messages[index]
+      const content = partial ?? message.content ?? ""
+      messages[index] = {
+        ...finalizeAssistantPlaceholder(message),
+        metadata: { ...parseMessageMetadata(message.metadata), stoppedByUser: true, stoppedEmpty: !content.trim() },
+        content: content.trim() ? content : stoppedEmpty,
+      }
+      return { ...chat, messages }
+    }
+    setCurrentChat(previous => previous && settle(previous))
+    setChats(previous => previous.map(chat => chat ? settle(chat) : chat))
+  }, [getBackgroundStream, setCurrentChat])
   const chatsRef = useRef<Chat[]>([])
-  const isStreamingRef = useRef(false)
   const currentChatRef = useRef<Chat | null>(null)
-  const currentUserIdRef = useRef<string | null>(user?.id ? String(user.id) : null)
-  const latestSelectedChatIdRef = useRef<string | null>(null)
+  const currentUserIdRef = useRef<string | null>(isAuthenticated && user?.id ? String(user.id) : null)
+  // All live annotations belong to the same placeholder and authenticated
+  // session. React may apply the queued update after navigating or logging out.
+  const traceTarget = useCallback((conversationId: string, messageId: string, signal: AbortSignal, session: AbortSignal) => {
+    const owner = user?.id ? String(user.id) : null
+    const sameOwner = () => !!owner && owner === currentUserIdRef.current && !session.aborted
+    const isCancelled = () => !sameOwner() || signal.aborted || pendingStopsRef.current.has(conversationId)
+    return {
+      conversationId, messageId, signal, session, isCancelled,
+      onLivePermission(request: AgentPermissionClient | undefined) {
+        const live = streamControllersRef.current.get(conversationId)
+        if (!live || live.controller.signal !== signal) return
+        live.projectPermission = owner && !isCancelled()
+          ? liveProjectPermission(request, owner, conversationId, messageId, session) : undefined
+      },
+      setChat(update: (chat: Chat) => Chat | null) {
+        if (isCancelled()) return
+        setCurrentChat(prev => {
+          if (!prev || prev.id !== conversationId || !sameOwner() || (prev.userId && prev.userId !== owner)) return prev
+          return update(prev)
+        })
+      },
+    }
+  }, [setCurrentChat, user?.id])
+
+  const refreshOwnMemory = useCallback(() => {
+    const owner = user?.id ? String(user.id) : null
+    if (owner && owner === currentUserIdRef.current) void refreshMemoryStatus(owner, { invalidate: true })
+  }, [user?.id])
 
   useEffect(() => {
     // React StrictMode intentionally runs setup → cleanup → setup in dev, so
@@ -1026,89 +1070,159 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   }, [pollingRegistry])
 
   useEffect(() => { chatsRef.current = chats }, [chats])
-  useEffect(() => { isStreamingRef.current = isStreaming }, [isStreaming])
-  useEffect(() => { currentStreamIdRef.current = currentStreamId }, [currentStreamId])
   useEffect(() => { currentChatRef.current = currentChat }, [currentChat])
   useEffect(() => {
-    currentUserIdRef.current = user?.id ? String(user.id) : null
-  }, [user?.id])
+    currentUserIdRef.current = isAuthenticated && user?.id ? String(user.id) : null
+  }, [isAuthenticated, user?.id])
+
+  const pendingMediaDeliveryKey = useMemo(
+    () => pendingMediaDeliveryRefreshKey(currentChat?.messages), [currentChat?.messages],
+  )
+  const currentChatIsStreaming = Boolean(currentChat?.id && activeStreamingChatIds.includes(currentChat.id))
+  useEffect(() => {
+    const chatId = currentChat?.id
+    const ownerId = user?.id ? String(user.id) : null
+    if (!chatId || !ownerId || !isAuthenticated || !pendingMediaDeliveryKey || currentChatIsStreaming) return
+
+    let disposed = false
+    let poll: SerializedPreviewPollController | null = null
+    const ownsChat = () => !disposed && providerMountedRef.current
+      && currentUserIdRef.current === ownerId && currentChatRef.current?.id === chatId
+      && !streamControllersRef.current.has(chatId) && document.visibilityState !== 'hidden'
+    const stop = () => { poll?.stop(); poll = null }
+    const start = () => {
+      stop()
+      if (!ownsChat()) return
+      let consecutiveErrors = 0
+      // Long recordings may take hours. Keep checking durable results while
+      // this chat is visible, without starting another model turn or task.
+      poll = startSerializedPreviewPoll({
+        intervalMs: 30_000,
+        read: async (signal) => {
+          const response = await apiClient.getChat(chatId, { signal })
+          if (!response?.chat || response.chat.id !== chatId || !Array.isArray(response.chat.messages)) {
+            throw new Error('Invalid chat refresh response')
+          }
+          return response
+        },
+        isCurrent: ownsChat,
+        onValue: (response) => {
+          consecutiveErrors = 0
+          const freshChat = response.chat
+          const localChat = currentChatRef.current
+          if (!localChat || !ownsChat()) return false
+          const merged = mergeChatPreservingUserMessages(freshChat, localChat)
+          setCurrentChat(prev => prev?.id === chatId ? mergeChatPreservingUserMessages(freshChat, prev) : prev)
+          setChats(prev => prev.map(chat => chat.id === chatId ? mergeChatPreservingUserMessages(freshChat, chat) : chat))
+          return Boolean(pendingMediaDeliveryRefreshKey(merged.messages))
+        },
+        onError: (error: any) => {
+          const status = error?.status ?? error?.statusCode ?? error?.response?.status
+          if (error?.name === 'AbortError' || [401, 403, 404, 410].includes(status)) return false
+          // Back off failed reads without abandoning a durable result or
+          // retrying its work. Focus/connectivity recovery can resume sooner.
+          consecutiveErrors += 1
+          return true
+        },
+        schedule: (callback, delayMs) => setTimeout(callback, consecutiveErrors > 0
+          ? Math.min(120_000, 30_000 * (2 ** Math.min(3, consecutiveErrors - 1)))
+          : delayMs),
+        clear: (timer) => clearTimeout(timer),
+      })
+    }
+    const onVisibility = () => { if (document.visibilityState === 'hidden') stop(); else start() }
+    start()
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('focus', start)
+    window.addEventListener('online', start)
+    return () => {
+      disposed = true
+      stop()
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('focus', start)
+      window.removeEventListener('online', start)
+    }
+  }, [currentChat?.id, user?.id, isAuthenticated, pendingMediaDeliveryKey, currentChatIsStreaming, setCurrentChat])
 
   const syncActiveStreamingState = useCallback(() => {
-    const ids = Array.from(activeStreamingChatIdsRef.current)
-    setActiveStreamingChatIds(ids)
-    setIsStreaming(ids.length > 0)
-    setIsLoading(ids.length > 0)
+    setActiveStreamingChatIds(Array.from(streamControllersRef.current.keys()))
   }, [])
 
-  const markChatStreaming = useCallback((chatId: string, streamId?: string, controller?: AbortController) => {
-    if (!chatId) return
-    activeStreamingChatIdsRef.current.add(chatId)
-    if (streamId && controller) {
-      streamControllersRef.current.set(chatId, { streamId, controller })
-    }
-    if (currentChatRef.current?.id === chatId && streamId) {
-      currentStreamIdRef.current = streamId
-      setCurrentStreamId(streamId)
-    }
+  const markChatStreaming = useCallback((chatId: string, streamId: string, controller: AbortController, idempotencyKey?: string) => {
+    // A previous history check can return *after* this entire turn. A
+    // live-controller check alone would then overwrite the newer reply.
+    historyReadsRef.current.delete(chatId)
+    if (latestSelectedChatIdRef.current === chatId) activeVisitRef.current = null
+    if (deliveryNotice.current?.chatId === chatId) deliveryNotice.current.close()
+    releasePendingStop(chatId)
+    streamControllersRef.current.set(chatId, { streamId, controller, idempotencyKey })
     syncActiveStreamingState()
-  }, [syncActiveStreamingState])
+  }, [releasePendingStop, syncActiveStreamingState])
 
-  const markChatIdle = useCallback((chatId: string, streamId?: string) => {
-    if (!chatId) return
+  const markChatIdle = useCallback((chatId: string, streamId: string, controller: AbortController) => {
     const tracked = streamControllersRef.current.get(chatId)
-    if (!streamId || !tracked || tracked.streamId === streamId) {
-      streamControllersRef.current.delete(chatId)
-      activeStreamingChatIdsRef.current.delete(chatId)
-    }
-    if (currentChatRef.current?.id === chatId) {
-      currentStreamIdRef.current = null
-      setCurrentStreamId(null)
-    }
+    // A retry can reuse a stream id. Only the exact local owner may release it.
+    if (tracked?.controller !== controller || tracked.streamId !== streamId) return
+    streamControllersRef.current.delete(chatId)
     syncActiveStreamingState()
   }, [syncActiveStreamingState])
 
+  // All three streaming paths reconcile persisted IDs after delivery. A
+  // response arriving after another turn, deletion or sign-out is obsolete.
+  const cancelBackgroundStream = bg.cancel
+  const syncCompletedTurn = useCallback((chatId: string, controller: AbortController, receiptOnly = false) => {
+    const owner = currentUserIdRef.current
+    const current = () => owner && owner === currentUserIdRef.current && !controller.signal.aborted &&
+      !streamControllersRef.current.has(chatId) && getBackgroundStream(chatId)?.controller === controller
+    const syncIds = async (attempt = 1) => {
+      if (!current()) return
+      try {
+        const { chat } = receiptOnly
+          ? await apiClient.getChat(chatId, { signal: controller.signal, cache: 'no-store', readOnly: true })
+          : await apiClient.getChat(chatId)
+        if (!current() || chat?.id !== chatId || (receiptOnly && chat.userId !== owner)) return
+        setCurrentChat(prev => prev?.id === chatId && current() ? mergeChatPreservingUserMessages(chat, prev) : prev)
+        setChats(prev => current() ? prev.map(item => item?.id === chatId
+          ? mergeChatPreservingUserMessages(chat, item) : item) : prev)
+      } catch {
+        if (attempt < 3 && current()) setTimeout(() => syncIds(attempt + 1), 2000 * attempt)
+      }
+    }
+    setTimeout(() => syncIds(), 2000)
+  }, [getBackgroundStream, setCurrentChat])
+
+  // The retry leader reads one turn at a time. A chat deletion must cancel
+  // only that read, without tearing down retries for the owner's other chats.
+  const retryReadRef = useRef<{ chatId: string; owner: string; controller: AbortController } | null>(null)
   const discardActiveStreamForChat = useCallback(
     (chatId: string, options: { notifyBackend?: boolean } = {}) => {
       if (!chatId) return
 
       const tracked = streamControllersRef.current.get(chatId)
-      const isCurrentChat = currentChatRef.current?.id === chatId
-      const streamIdToStop = tracked?.streamId || (isCurrentChat ? currentStreamIdRef.current : null)
-
-      // Abort the browser-side request immediately. Default text streams
-      // are stored per chat in streamControllersRef; non-default streams
-      // (doc/math/viz/plan/artifact) still use the legacy current-chat
-      // abortControllerRef, so cover both paths.
+      const streamIdToStop = tracked?.streamId
       try { tracked?.controller.abort() } catch { /* already aborted */ }
-      if (isCurrentChat && abortControllerRef.current) {
-        try { abortControllerRef.current?.abort() } catch { /* already aborted */ }
-        abortControllerRef.current = null
-      }
-
       streamControllersRef.current.delete(chatId)
-      activeStreamingChatIdsRef.current.delete(chatId)
-      clearPending(chatId)
+      releasePendingStop(chatId)
+      const owner = currentUserIdRef.current
+      if (owner) clearPending(chatId, owner)
+      const read = retryReadRef.current
+      if (read?.chatId === chatId && read.owner === owner) read.controller.abort()
       bg.cancel(chatId)
 
-      if (isCurrentChat) {
-        currentStreamIdRef.current = null
-        setCurrentStreamId(null)
-        setPendingStopSynced(false, chatId)
-      }
       // Dispose this chat's buffer (per-chat, won't touch other chats')
       const buf = streamBuffersRef.current.get(chatId)
       if (buf) { buf.dispose(); streamBuffersRef.current.delete(chatId) }
 
       syncActiveStreamingState()
 
-      if (options.notifyBackend && streamIdToStop) {
-        apiClient.stopAIStream(streamIdToStop, chatId)
+      if (options.notifyBackend && streamIdToStop && tracked && chatRequests.current.has(tracked.controller)) {
+        apiClient.stopAIStream(streamIdToStop, chatId, "chat", tracked?.idempotencyKey)
           .catch((error) => {
             console.error("Failed to stop deleted chat stream:", error)
           })
       }
     },
-    [bg, setPendingStopSynced, syncActiveStreamingState],
+    [bg, releasePendingStop, syncActiveStreamingState],
   )
 
   // Stable, identity-preserving snapshot getter for consumers that
@@ -1117,25 +1231,51 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   // consumers so the sidebar stays inert during token streams.
   const getCurrentChatSnapshot = useCallback(() => currentChatRef.current, [])
 
-  // Dispose the per-frame stream buffer when the provider unmounts so a
-  // late rAF callback can't fire setState on a torn-down tree.
-  useEffect(() => {
+  // Detach before the background provider's passive cleanup can abort a
+  // stream and run its callbacks. An explicit Stop already removed its
+  // controller from the live map and must keep its terminal semantics.
+  React.useLayoutEffect(() => {
     const buffers = streamBuffersRef.current;
+    const controllers = streamControllersRef.current;
+    const detached = detachedStreams.current
+    const historyReads = historyReadsRef.current
     return () => {
+      currentUserIdRef.current = null;
+      currentChatRef.current = null
+      chatsRef.current = []
+      deliveryNotice.current?.close()
+      activeVisitRef.current = null
+      historyReads.clear()
       for (const buffer of buffers.values()) {
         buffer.dispose();
       }
       buffers.clear();
+      for (const { controller } of controllers.values()) {
+        detached.add(controller)
+        controller.abort()
+      }
+      controllers.clear()
     };
   }, []);
 
-  // Load user's chats
+  // This provider can stay mounted across login changes. A continuation
+  // for A must never populate B's list, or a later visit to A.
   useEffect(() => {
-    if (user && isAuthenticated) {
-      initializeChat()
+    const owner = isAuthenticated && user?.id ? String(user.id) : null
+    if (chatListOwner.current !== owner) {
+      chatListOwner.current = owner
+      setListedOwner(owner)
+      setFailedListSession(null)
+      chatListRequest.current = null
+      chatListPage.current = null
+      setChats([])
+      setPagination(null)
+      setHasMoreChats(true)
+      setIsLoadingMore(false)
+      setIsLoadingChatList(false)
+      if (owner && hasInitialized) void loadUserChats()
     }
-    // initializeChat has its own hasInitialized guard so it runs once
-    // per session; listing it would lint-loop.
+    if (owner && !hasInitialized) void initializeChat()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, isAuthenticated])
 
@@ -1261,194 +1401,190 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     };
   }, [refreshModels, hasInitialized]);
 
-  // const loadUserChats = async () => {
-  //   try {
-  //     const response = await apiClient.getChats()
-  //     setChats(response.chats)
-  //   } catch (error) {
-  //     console.error("Failed to load chats:", error)
-  //   }
-  // }
-  const loadUserChats = async (page: number = 1, limit: number = 20) => {
-    const isFirstPage = page === 1
-    if (isFirstPage) {
-      chatListLoadsRef.current += 1
-      setIsLoadingChatList(true)
+  const loadUserChats = async (page = 1, limit = 20): Promise<ChatPageResult> => {
+    const owner = chatListOwner.current
+    const session = authSessionSignal()
+    const first = page === 1
+    if (!owner || owner !== currentUserIdRef.current || session.aborted) return "ignored"
+    if (!first && chatListRequest.current) return "ignored"
+    const request = {}
+    chatListRequest.current = request
+    const live = () => providerMountedRef.current && owner === currentUserIdRef.current &&
+      owner === chatListOwner.current && !session.aborted && chatListRequest.current === request
+
+    const failed = (): ChatPageResult => {
+      if (!live()) return "ignored"
+      if (first) {
+        setFailedListSession(session)
+        setHasMoreChats(false)
+      }
+      return "failed"
     }
+
+    if (first) {
+      setFailedListSession(null)
+      chatListPage.current = null
+      setIsLoadingMore(false)
+      setIsLoadingChatList(true)
+    } else setIsLoadingMore(true)
+
     try {
       const response = await apiClient.getChats({ page, limit })
+      if (!live()) return "ignored"
+      if (!Array.isArray(response?.chats)) return failed()
+      // Legacy flat lists are a complete first page. No continuation can
+      // advance the cursor without an explicit matching page and limit.
+      const cursor = response.pagination ?? (first
+        ? { page, limit, total: response.chats.length, pages: 1 } : null)
+      if (cursor?.page !== page ||
+          (cursor.limit !== limit && !(first && cursor.limit == null)) ||
+          !Number.isSafeInteger(cursor.pages) || cursor.pages < 0 ||
+          !Number.isSafeInteger(cursor.total) || cursor.total < 0) return failed()
 
-      if (isFirstPage) {
-        // First page - replace all chats
-        setChats(response.chats)
-      } else {
-        // Subsequent pages - append, skipping chats already listed: pagination
-        // is offset-based, so a chat created meanwhile shifts the server order
-        // and the next page repeats rows (duplicate sidebar keys).
-        setChats(prev => {
-          const seen = new Set(prev.map((c: any) => c?.id))
-          return [...prev, ...(response.chats || []).filter((c: any) => c?.id && !seen.has(c.id))]
-        })
-      }
-
-      setPagination(response.pagination)
-      setHasMoreChats(response.pagination.page < response.pagination.pages)
-    } catch (error) {
-      console.error("Failed to load chats:", error)
+      // Only the old authenticated flat list omitted owners. Paginated
+      // responses always identify the account, including page one. Check
+      // that before deduplication so an orphan cannot displace a valid id.
+      const legacyFlatList = first && response.pagination == null
+      const rows: Chat[] = response.chats.filter((c: Chat & { deletedAt?: unknown; isArchived?: boolean }) =>
+        typeof c?.id === "string" && c.id && (c.userId === owner || (legacyFlatList && c.userId == null)) &&
+        !c.deletedAt && !c.isArchived && !c.projectId)
+      setChats(prev => {
+        // A new chat can shift the offset while the request is in flight.
+        // Check the current list and repeated IDs within this page together.
+        const kept = first ? [] : prev
+        const seen = new Set(kept.map(c => c?.id))
+        const next = [...kept]
+        for (const c of rows) {
+          if (!seen.has(c.id)) {
+            seen.add(c.id)
+            next.push(c)
+          }
+        }
+        return next
+      })
+      chatListPage.current = { page, limit, pages: cursor.pages, total: cursor.total }
+      setPagination(chatListPage.current)
+      setHasMoreChats(page < cursor.pages)
+      return "loaded"
+    } catch {
+      return failed()
     } finally {
-      if (isFirstPage) {
-        chatListLoadsRef.current = Math.max(0, chatListLoadsRef.current - 1)
-        if (chatListLoadsRef.current === 0) setIsLoadingChatList(false)
+      if (chatListRequest.current === request) {
+        chatListRequest.current = null
+        if (first) setIsLoadingChatList(false)
+        else setIsLoadingMore(false)
       }
     }
   }
 
-  // Load more chats for infinite scroll
-  const loadMoreChats = useCallback(async () => {
-    if (!hasMoreChats || isLoadingMore || !pagination) return
+  // Load more chats for infinite scroll, search, and the task dialog. A ref
+  // closes the gap between two calls in one render or a just-completed GET.
+  const loadMoreChats = useCallback(async (): Promise<ChatPageResult> => {
+    const cursor = chatListPage.current
+    if (!cursor || cursor.page >= cursor.pages) return "ignored"
+    return loadUserChats(cursor.page + 1, cursor.limit)
+  }, [])
 
-    setIsLoadingMore(true)
-    try {
-      await loadUserChats(pagination.page + 1, pagination.limit)
-    } catch (error) {
-      console.error("Failed to load more chats:", error)
-    } finally {
-      setIsLoadingMore(false)
-    }
-  }, [hasMoreChats, isLoadingMore, pagination])
+  // A retry is only a read. Never clear an active draft, reset a newer
+  // page or allow a click in both the dialog and sidebar to start two GETs.
+  const retryChatList = useCallback(() => {
+    if (!failedListSession || failedListSession.aborted || !providerMountedRef.current ||
+        !listedOwner || listedOwner !== chatListOwner.current || chatListPage.current || chatListRequest.current) return
+    void loadUserChats()
+  }, [failedListSession, listedOwner])
 
   const resetChats = useCallback(() => {
     setChats([])
     setPagination(null)
     setHasMoreChats(true)
-    loadUserChats()
+    void loadUserChats()
   }, [])
-  // ✅ Naya function: Streaming ko rokne ke liye
-  // const stopStreaming = useCallback(() => {
-  //   if (abortControllerRef.current) {
-  //     abortControllerRef.current.abort(); // Fetch request ko abort karein
-  //     devLog("Client-side stream abortion requested.");
-
-  //     // UI state ko immediately update karein
-  //     setIsLoading(false);
-  //     setIsStreaming(false);
-  //     abortControllerRef.current = null;
-
-  //     // Last AI message ko update karein taaki user ko pata chale ki generation ruk gayi hai
-  //     setCurrentChat(prevChat => {
-  //       if (!prevChat) return prevChat;
-  //       const lastMessageIndex = prevChat.messages.length - 1;
-  //       if (lastMessageIndex >= 0 && prevChat.messages[lastMessageIndex].role === 'ASSISTANT') {
-  //         const lastMessage = prevChat.messages[lastMessageIndex];
-  //         // Agar message khaali ya incomplete hai, toh usko "Stopped" mark karein
-  //         if (lastMessage.content === '' || (lastMessage.content.trim().length > 0 && !lastMessage.content.endsWith('.'))) {
-  //           const updatedMessages = [...prevChat.messages];
-  //           updatedMessages[lastMessageIndex] = {
-  //             ...lastMessage,
-  //             content: lastMessage.content + " (Generation stopped by user)."
-  //           };
-  //           return { ...prevChat, messages: updatedMessages };
-  //         }
-  //       }
-  //       return prevChat;
-  //     });
-  //   }
-  // }, [setCurrentChat]);
 
   const stopStreaming = useCallback(() => {
-    const targetChatId = currentChatRef.current?.id || null;
-    const targetStream = targetChatId ? streamControllersRef.current.get(targetChatId) : null;
-    const streamIdToStop = targetStream?.streamId || currentStreamId;
-    devLog("Stop Streaming triggered", { currentStreamId: streamIdToStop, targetChatId, isStreaming, isLoading });
-
-    // IMMEDIATE UI State Reset - no waiting for API
-    setPendingStopSynced(true, targetChatId || undefined);
-    if (targetChatId) {
-      markChatIdle(targetChatId, streamIdToStop || undefined);
-    } else {
-      setIsStreaming(false);
-      setIsLoading(false);
-    }
-
-    // Abort local fetch request immediately.
-    if (targetStream?.controller) {
-      devLog("Aborting chat-scoped fetch request");
-      targetStream.controller.abort();
-    } else if (
-      abortControllerRef.current &&
-      // The shared abortControllerRef is a process-global slot that non-default
-      // intents (doc/viz/math/plan) still write to. Only fall back to it when
-      // NO OTHER chat is streaming — otherwise Stop on chat A could abort a
-      // background chat B whose controller happens to sit in the shared slot.
-      activeStreamingChatIdsRef.current.size <= 1
-    ) {
-      devLog("Aborting local fetch request (shared slot, single active stream)");
-      abortControllerRef.current.abort();
-      abortControllerRef.current = null;
-    }
+    const targetChatId = currentChatRef.current?.id
+    if (!targetChatId) return
+    const target = streamControllersRef.current.get(targetChatId)
+    if (!target) return
+    const { controller, streamId: streamIdToStop } = target
+    pendingStopsRef.current.set(targetChatId, controller)
+    setStoppingChatIds(Array.from(pendingStopsRef.current.keys()))
+    markChatIdle(targetChatId, streamIdToStop, controller)
+    controller.abort()
 
     // Flush any tokens still in the per-frame buffer so the user sees
-    // the full last batch before the Spanish "Generación detenida" marker
-    // is appended below, then dispose the buffer so no later flush leaks.
-    if (targetChatId) {
-      const buf = streamBuffersRef.current.get(targetChatId);
-      if (buf) {
-        buf.flush();
-        buf.dispose();
-        streamBuffersRef.current.delete(targetChatId);
-      }
+    // the last batch before setting the stopped status. Dispose the buffer
+    // so no queued update can overwrite the settled message.
+    const buf = streamBuffersRef.current.get(targetChatId)
+    if (buf) {
+      buf.flush()
+      buf.dispose()
+      streamBuffersRef.current.delete(targetChatId)
     }
+    const background = getBackgroundStream(targetChatId)
+    const partial = background?.controller === controller ? background.partialContent : undefined
+    cancelBackgroundStream(targetChatId, controller)
 
     // Update the last AI message to show it was stopped, and settle the
     // placeholder (activity steps, reasoning, progress stage) so nothing
     // keeps shimmering "live" after Stop.
-    setCurrentChat(prevChat => {
-      if (!prevChat) return prevChat;
-      if (targetChatId && prevChat.id !== targetChatId) return prevChat;
-      const lastMessageIndex = prevChat.messages.length - 1;
+    const settleStop = (prevChat: Chat) => {
+      if (prevChat.id !== targetChatId) return prevChat;
+      const lastMessageIndex = (prevChat.messages?.length ?? 0) - 1;
       if (lastMessageIndex >= 0 && prevChat.messages[lastMessageIndex].role === 'ASSISTANT') {
         const lastMessage = prevChat.messages[lastMessageIndex];
-        const current = typeof lastMessage.content === 'string' ? lastMessage.content : '';
-        // Accept the legacy English marker the backend still persists.
-        const alreadyMarked = current.includes('(Generation stopped') || current.includes('Generación detenida');
-        const stoppedContent = alreadyMarked
-          ? current
-          : current.trim() === ''
-            ? 'Generación detenida.'
-            : current + '\n\n_Generación detenida._';
+        const current = partial ?? (typeof lastMessage.content === 'string' ? lastMessage.content : '');
+        // Generación detenida is a status, separate from copyable text.
         const updatedMessages = [...prevChat.messages];
         updatedMessages[lastMessageIndex] = {
           ...finalizeAssistantPlaceholder(lastMessage),
-          content: stoppedContent,
+          metadata: { ...parseMessageMetadata(lastMessage.metadata), stoppedByUser: true, stoppedEmpty: !current.trim() },
+          content: current.trim() ? current : stoppedEmpty,
         };
         return { ...prevChat, messages: updatedMessages };
       }
       return prevChat;
-    });
-
-    // Send stop signal to backend (non-blocking)
-    if (streamIdToStop) {
-      devLog(`Sending stop signal to backend: ${streamIdToStop}`);
-      apiClient.stopAIStream(streamIdToStop, targetChatId)
-        .then(() => {
-          devLog("Backend stop signal sent successfully");
-        })
-        .catch((error) => {
-          console.error("Failed to send stop signal to backend:", error);
-        })
-        .finally(() => {
-          setCurrentStreamId(null);
-          setPendingStopSynced(false, targetChatId || undefined);
-        });
-    } else {
-      setCurrentStreamId(null);
-      setPendingStopSynced(false, targetChatId || undefined);
     }
-  }, [currentStreamId, isStreaming, isLoading, markChatIdle, setPendingStopSynced]);
+    setCurrentChat(prevChat => prevChat && settleStop(prevChat))
+    setChats(prev => prev.map(chat => chat ? settleStop(chat) : chat))
+
+    if (!chatRequests.current.has(controller)) {
+      releasePendingStop(targetChatId, controller)
+      return
+    }
+
+    // An older Stop acknowledgement cannot clear a newer stop in this chat.
+    const unconfirmed = () => {
+      if (pendingStopsRef.current.get(targetChatId) !== controller) return
+      const mark = (chat: Chat) => {
+        if (chat.id !== targetChatId) return chat
+        const last = chat.messages?.at(-1)
+        const metadata = parseMessageMetadata(last?.metadata)
+        if (last?.role !== "ASSISTANT" || metadata.stoppedByUser !== true) return chat
+        return { ...chat, messages: [...chat.messages.slice(0, -1),
+          { ...last, metadata: { ...metadata, stopUnconfirmed: true } }] }
+      }
+      setCurrentChat(prev => prev && mark(prev))
+      setChats(prev => prev.map(chat => chat ? mark(chat) : chat))
+    }
+    void apiClient.stopAIStream(streamIdToStop, targetChatId, "chat", target.idempotencyKey)
+      .then(result => { if ((result as { stopped?: boolean })?.stopped !== true) unconfirmed() })
+      .catch(unconfirmed)
+      .finally(() => releasePendingStop(targetChatId, controller))
+  }, [cancelBackgroundStream, getBackgroundStream, markChatIdle, releasePendingStop, setCurrentChat])
+
   const addMessage = useCallback(
     async (content: string, fileIds?: any[], chat?: any, skipUserMessage?: boolean, intentOverride?: ChatIntent, options?: AddMessageOptions) => { // Added skipUserMessage and forceFlowChartDiagram parameters
       const activeChat = chat || currentChat; // Use provided chat or fallback to currentChat
       if (!activeChat || !user || !isAuthenticated) return false;
+      const owner = String(user.id)
+      const accessRevision = options?.accessRevision ?? composerRevision(owner)
+      if (currentUserIdRef.current !== owner) return false
+      if ((options?.researchArtifact || options?.documentRevision) && (streamControllersRef.current.has(activeChat.id)
+        || currentChatRef.current?.id !== activeChat.id || intentOverride !== 'doc')) return false
+      if (!sameComposerRevision(owner, accessRevision) ||
+        (options?.requestEnvelope && !canReplayComposerRequest(owner, options.requestEnvelope))) {
+        throw new Error("Cambiaron los permisos o el modo rápido. Revisa el mensaje antes de volver a enviarlo.")
+      }
       if (chatType === 'text' && !isActiveCatalogSelection(selectedModel, availableModels)) {
         toast.error('No hay modelos activos. Activa uno desde Administración e inténtalo de nuevo.');
         return false;
@@ -1459,11 +1595,14 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       const normalizedFileIds = displayFiles
         .map(resolveAttachmentId)
         .filter((id): id is string => Boolean(id));
-      const conversationForRouting = activeChat?.messages || currentChat?.messages || [];
-      const historicalDocumentFileIds = !options?.codingWorkspace && normalizedFileIds.length === 0 && shouldUseExistingDocumentFileContext(content, conversationForRouting)
+      const conversationForRouting = activeChat.messages || [];
+      const historicalDocumentFileIds = !options?.reusePending && !options?.documentRevision && !options?.researchArtifact && !options?.answerOnly && !options?.codingWorkspace && normalizedFileIds.length === 0 && shouldUseExistingDocumentFileContext(content, conversationForRouting)
         ? collectRecentDocumentContextIds(conversationForRouting)
         : [];
       const requestFileIds = normalizedFileIds.length > 0 ? normalizedFileIds : historicalDocumentFileIds;
+      const folderFileMetadata = buildAgentFileMetadata(displayFiles).flatMap((file) => (
+        file.relativePath ? [{ id: file.id, relativePath: file.relativePath }] : []
+      ));
 
       // Generate/persist the backend turn identity BEFORE the first attempt.
       // Offline/reload retries pass reusePending=true and reuse this exact key
@@ -1478,6 +1617,13 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       const requestedIdempotencyKey = typeof options?.idempotencyKey === 'string'
         ? options.idempotencyKey.trim()
         : '';
+      const fromComposerQueue = options?.fromComposerQueue === true
+      if (fromComposerQueue && !requestedIdempotencyKey) return false
+      const optimisticTurn = options?.optimisticTurn
+      if (optimisticTurn && (!skipUserMessage || options?.reusePending || !requestedIdempotencyKey ||
+          !optimisticTurn.userMessageId || !optimisticTurn.assistantMessageId ||
+          optimisticTurn.userMessageId === optimisticTurn.assistantMessageId ||
+          (activeChat.userId !== undefined && activeChat.userId !== owner))) return false
       // The transport id is part of Stop ownership, not just presentation.
       // Persist/reuse it across reload followers so POST /stop-stream targets
       // the original server-side owner rather than a newly minted follower id.
@@ -1494,19 +1640,27 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             ...(options?.imageProvider ? { imageProvider: options.imageProvider } : {}),
             ...(options?.imageQuality ? { imageQuality: options.imageQuality } : {}),
             reasoningEffort: selectedEffort,
-            ...composerGenerateFlags(),
+            ...(folderFileMetadata.length ? { fileMetadata: folderFileMetadata } : {}),
+            ...composerGenerateFlags(owner),
+            ...(options?.workspaceMode ? { workspaceMode: options.workspaceMode } : {}),
             ...(options?.codingWorkspace ? { codingWorkspace: true } : {}),
-            ...(((lightweightTurn && !options?.codingWorkspace) || composerGenerateFlags().disableAgentic) ? { disableAgentic: true } : {}),
-            ...mentionPayloadForGenerate(content, options?.mentionedApps || []),
+            ...((options?.answerOnly || (lightweightTurn && !options?.codingWorkspace && options?.webSearchMode !== "dedicated") || composerGenerateFlags(owner).disableAgentic) ? { disableAgentic: true } : {}),
+            ...(options?.codeReviewProjectId || options?.readingExcerpts ? {
+              ...(options.readingExcerpts ? { readingExcerpts: true as const } : { codeReviewProjectId: options.codeReviewProjectId }),
+              disableWebSearch: true, disableAgentic: true,
+            } : mentionPayloadForGenerate(content, options?.mentionedApps || [])),
             ...(Array.isArray(options?.pinnedAppIds) && options.pinnedAppIds.length
               ? { pinnedAppIds: options.pinnedAppIds.slice(0, 4) }
               : {}),
             ...(options?.webSearchMode === 'dedicated' ? { webSearchMode: 'dedicated' } : {}),
+            ...(options?.pictureIntent ? { pictureIntent: options.pictureIntent } : {}),
             ...(Array.isArray(options?.skills) && options.skills.length
               ? { skills: options.skills.slice(0, 3) }
               : {}),
           };
-      const pendingMessage = options?.reusePending
+      // A queued send already has its own durable owner. A second pending
+      // draft could be replayed by another tab after this tab's lease expires.
+      const pendingMessage = options?.reusePending || fromComposerQueue
         ? null
         : savePending(
             content,
@@ -1523,12 +1677,72 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         || safeUUID();
       const streamId = pendingMessage?.streamId || requestedStreamId;
       const pendingOwnerId = String(user.id);
+      const receipt = { owner: pendingOwnerId, chatId: activeChat.id, key: turnIdempotencyKey, prompt: content }
+      const pendingIdentity = fromComposerQueue ? { idempotencyKey: turnIdempotencyKey } : {
+        idempotencyKey: turnIdempotencyKey, turnKey: turnIdempotencyKey, streamId,
+      }
+      let turnAccepted = false
+      const staleProbe = (signal?: AbortSignal) => signal && (
+        signal.aborted || streamControllersRef.current.get(receipt.chatId)?.controller !== controller
+      )
+      const readTurnHistory = async (id: string, probe?: AbortSignal) => {
+        if (staleProbe(probe) || currentUserIdRef.current !== owner || id !== receipt.chatId) return null
+        const response = await apiClient.getChat(id, { cache: 'no-store', readOnly: true,
+          ...(probe ? { signal: AbortSignal.any([controller.signal, traceSession, probe]) }
+            : !fromComposerQueue && { signal: AbortSignal.any([controller.signal, traceSession]) }) })
+        const chat = response?.chat ?? response
+        if (staleProbe(probe) || currentUserIdRef.current !== owner || traceSession.aborted || controller.signal.aborted ||
+            chat?.id !== id || chat?.userId !== owner || chat.deletedAt) return null
+        // Losing the HTTP acknowledgement does not imply the question was
+        // lost. Only the authenticated history can prove that it landed.
+        if (!fromComposerQueue && hasAcceptedQuestion(chat, receipt)) rememberAcceptance()
+        if ((fromComposerQueue || turnAccepted) && !confirmedTurnPair(chat, receipt)) return null
+        return response
+      }
+      const reviewFailure = (kind: GenerateFailureKind, error: unknown): TurnReview | undefined => {
+        const review = reviewForFailure(kind, error, receipt)
+        if (review || (!fromComposerQueue && !turnAccepted)) return review
+        // The failed bubble must not offer a second path through regenerate.
+        return ['transport', 'empty', 'restarting'].includes(kind)
+          ? reviewForFailure('unconfirmed', error, receipt)
+          : { mode: 'blocked' }
+      }
+      const retryForContext = () => contextRetry(turnIdempotencyKey, {
+        owner: pendingOwnerId, chatId: activeChat.id, streamId,
+        revision: accessRevision, fileIds: requestFileIds, envelope: requestEnvelope,
+      });
+      const pendingVersion = {
+        ownerId: pendingOwnerId,
+        expected: pendingMessage ?? getPendingTurn(activeChat.id, turnIdempotencyKey, pendingOwnerId),
+      }
+      if (pendingVersion.expected?.content !== content) pendingVersion.expected = undefined
       const clearThisPendingTurn = () => clearPendingTurn(
         activeChat.id,
         turnIdempotencyKey,
-        pendingOwnerId,
+        pendingVersion,
       );
-      const turnMetadata = JSON.stringify({ idempotencyKey: turnIdempotencyKey });
+      const rememberAcceptance = () => {
+        if (turnAccepted || fromComposerQueue || traceSession.aborted || controller.signal.aborted ||
+            currentUserIdRef.current !== owner || (activeChat.userId && activeChat.userId !== owner)) return
+        turnAccepted = true
+        // A reload or another tab must not need the in-memory flight map to
+        // recognise a live answer. Never persist a replay cursor or token.
+        // If the update fails, the pre-dispatch pause still protects the
+        // draft. It must remain available for an explicit history check.
+        markTurnTerminal(activeChat.id, turnIdempotencyKey, pendingVersion, 'turn_accepted')
+      }
+      // Remove a second draft left by an older tab, never the queue entry.
+      if (fromComposerQueue) clearThisPendingTurn()
+      const turnMetadata = JSON.stringify({
+        ...(requestEnvelope.codeReviewProjectId ? { source: "coding.quote" } : {}),
+        ...(requestEnvelope.readingExcerpts ? { source: "reader.quotes" } : {}),
+        idempotencyKey: turnIdempotencyKey,
+        ...(intentOverride === "doc" || intentOverride === "ppt" ? {
+          source: "doc.generate",
+          documentInput: options?.researchArtifact ? "sources" : requestFileIds.length ? "files"
+            : options?.skills?.length ? "skills" : options?.documentRevision ? "request" : "context",
+        } : {}),
+      });
       // A new turn in this chat: older drafts of the chat are never replayed
       // after it (that would answer an old prompt out of order). Replays of
       // this very turn (reusePending) keep the others as they are.
@@ -1576,6 +1790,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             ...existingPlaceholder,
             content: '',
             error: undefined,
+            contextRetry: undefined,
+            turnReview: undefined,
             metadata: turnMetadata,
             model: pickerBadge,
           }
@@ -1591,45 +1807,33 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             thinkingStartedAt: Date.now(),
           };
       const reuseAssistantPlaceholder = Boolean(existingPlaceholder);
-
-      // Add AI placeholder to chat
-      setCurrentChat(prevChat => {
-        if (!prevChat) return prevChat;
-        if (prevChat.id !== activeChat.id) return prevChat;
+      // Match the placeholder that the composer already painted, including
+      // when React has not committed it to the history cache yet.
+      const projectedQuestion: Message | null = optimisticTurn ? {
+        id: optimisticTurn.userMessageId, chatId: activeChat.id, role: "USER", content,
+        timestamp: aiMessagePlaceholder.timestamp, metadata: turnMetadata,
+        files: displayFiles.length ? displayFiles : undefined,
+      } : null
+      const beginReply = (target: Chat) => {
+        if (target.id !== activeChat.id) return target
+        if (optimisticTurn && projectedQuestion) {
+          return attachOptimisticReply(target, receipt, optimisticTurn, projectedQuestion, aiMessagePlaceholder)
+        }
+        const messages = target.messages || []
         return {
-          ...prevChat,
+          ...target,
           messages: reuseAssistantPlaceholder
-            ? prevChat.messages.map((message) => (
-                message.id === aiMessagePlaceholder.id ? aiMessagePlaceholder : message
-              ))
-            : [...prevChat.messages, aiMessagePlaceholder]
-        };
-      });
-      // Mirror the assistant placeholder into the `chats` cache too. When the
-      // user switches away and back mid-stream, selectChat restores the chat
-      // from this cache; without the placeholder present there was no target
-      // for the mid-stream token flush to hydrate (fix for lost in-progress
-      // answers). Separate from the user-message setChats above because this
-      // block also runs when skipUserMessage=true.
-      setChats(prev => prev.filter(c => c && c.id).map(c =>
-        c.id === activeChat.id
-          ? {
-              ...c,
-              messages: reuseAssistantPlaceholder
-                ? (c.messages || []).map((message) => (
-                    message.id === aiMessagePlaceholder.id ? aiMessagePlaceholder : message
-                  ))
-                : [...(c.messages || []), aiMessagePlaceholder],
-            }
-          : c
-      ));
+            ? messages.map(message => message.id === aiMessagePlaceholder.id ? aiMessagePlaceholder : message)
+            : [...messages, aiMessagePlaceholder],
+        }
+      }
+      setCurrentChat(prev => prev ? beginReply(prev) : prev)
+      setChats(prev => prev.filter(c => c && c.id).map(beginReply))
 
       if (!options?.preserveComposerAttachments) setUploadedFiles([]);
       const controller = new AbortController();
-      abortControllerRef.current = controller;
-      markChatStreaming(activeChat.id, streamId, controller);
-      // Reset pending stop state for THIS chat only (per-chat tracking)
-      setPendingStopSynced(false, activeChat.id);
+      const traceSession = authSessionSignal()
+      markChatStreaming(activeChat.id, streamId, controller, turnIdempotencyKey);
       let streamFailed = false;
       let terminalSucceeded = false;
       let waitsForDefaultStreamTerminal = false;
@@ -1644,6 +1848,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       try {
         const intent = intentOverride || await aiService.classifyIntent(content, conversationForRouting);
         throwIfTurnCancelled();
+        if (currentUserIdRef.current !== owner || !sameComposerRevision(owner, accessRevision)) {
+          markTurnTerminal(activeChat.id, turnIdempotencyKey, pendingVersion, "preferences_changed")
+          throw new Error("Cambiaron los permisos o el modo rápido. Revisa el mensaje antes de volver a enviarlo.")
+        }
         const professionalPrompt = buildProfessionalCapabilityPrompt(intent, content);
         devLog('intent', intent);
 
@@ -1668,10 +1876,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             return { ...prevChat, messages: newMessages };
           });
 
-          setIsLoading(false);
-          setIsStreaming(false);
-          setCurrentStreamId(null);
-
         } else if (intent === 'figma') {
           // Handle Figma flowchart generation
           throwIfTurnCancelled();
@@ -1693,17 +1897,11 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             return { ...prevChat, messages: newMessages };
           });
 
-          setIsLoading(false);
-          setIsStreaming(false);
-          setCurrentStreamId(null);
-
         } else if (intent === 'artifact') {
           // Interactive React artefact — calculators, simulators,
           // quizzes, dashboards with inputs. Server emits JSX; front
           // mounts it in a sandboxed iframe with React + Babel +
           // curated CDN libs.
-          abortControllerRef.current = controller;
-          markChatStreaming(activeChat.id, streamId, controller);
           bg.register(activeChat.id, activeChat.title || 'Nuevo chat', controller);
           let finalMsg: any = null;
           let lastStage = 'Diseñando el artefacto';
@@ -1767,12 +1965,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               return { ...prev, messages: msgs };
             });
           }
-          abortControllerRef.current = null;
-          setIsLoading(false);
-          setIsStreaming(false);
-          setCurrentStreamId(null);
 
-        } else if ((intent === 'doc' || intent === 'ppt') && looksLikeExplicitDocumentEdit(content)) {
+        } else if ((intent === 'doc' || intent === 'ppt') && !options?.researchArtifact && looksLikeExplicitDocumentEdit(content)) {
           // Verified edits must go through F1 /api/docs/jobs. Never recreate
           // the file on the legacy /api/doc/generate path.
           const blocked = {
@@ -1788,48 +1982,43 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             );
             return { ...prev, messages: msgs };
           });
-          abortControllerRef.current = null;
-          setIsLoading(false);
-          setIsStreaming(false);
-          setCurrentStreamId(null);
 
         } else if (intent === 'doc' || intent === 'ppt') {
-          // Document generation — Word / Excel / PowerPoint / PDF / SVG.
-          // Same SSE + progressStage contract as viz/math/plan; the
-          // assistant message carries a `doc`-typed file with a base64
-          // data URL that <DocArtifactDisplay/> turns into a download
-          // card (and inline preview for PDF/SVG).
-          abortControllerRef.current = controller;
-          markChatStreaming(activeChat.id, streamId, controller);
+          // Document generation — Word, Excel, PowerPoint, PDF and exports
+          // share cancellation, visible progress and the owned turn receipt.
           bg.register(activeChat.id, activeChat.title || 'Nuevo chat', controller);
           let finalMsg: any = null;
           let lastStage = 'Generando documento';
           let lastPct = 0;
           // The AgentRunner's step rows (stage v2) → the same timeline as chat turns.
           let docActivity: ActivityStep[] = [];
+          const updateDocument = (patch: (chat: Chat) => Chat) => {
+            const apply = (chat: Chat) => currentUserIdRef.current === owner && chat?.id === activeChat.id
+              && !controller.signal.aborted ? patch(chat) : chat;
+            setCurrentChat(prev => prev ? apply(prev) : prev);
+            setChats(prev => prev.map(apply));
+          };
           const renderProgress = () => {
-            setCurrentChat((prev) => {
-              if (!prev) return prev;
-              const msgs = prev.messages.map((m: any) =>
-                m.id === aiMessagePlaceholder.id
-                  ? { ...m, content: '', progressStage: lastStage, progressPct: lastPct, activityLog: docActivity }
-                  : m
-              );
-              return { ...prev, messages: msgs };
-            });
+            const step = { progressStage: lastStage, progressPct: lastPct, activityLog: docActivity };
+            updateDocument(chat => ({
+              ...chat, messages: (chat.messages || []).map(row => row.id === aiMessagePlaceholder.id
+                ? { ...row, content: '', ...step } : row),
+            }));
           };
           try {
-            const docRequest = buildDocumentChatRequest({
-              prompt: content,
-              chatId: activeChat.id,
-              model: catalogModel.name,
-              fileIds: requestFileIds,
-            });
+            const payload = options?.researchArtifact
+              ? buildResearchExport(options.researchArtifact)
+              : buildDocumentChatRequest({
+                  prompt: content, chatId: activeChat.id, model: catalogModel.name, fileIds: requestFileIds,
+                });
+            const docRequest = {
+              ...payload, chatId: activeChat.id, model: catalogModel.name, idempotencyKey: turnIdempotencyKey,
+              ...(options?.documentRevision ? { inputScope: "standalone" as const } : {}),
+              ...(!options?.researchArtifact && options?.skills?.length ? { skills: options.skills.slice(0, 3) } : {}),
+            };
             throwIfTurnCancelled();
             await apiClient.generateDocStream(
-              Array.isArray(options?.skills) && options.skills.length
-                ? { ...docRequest, skills: options.skills.slice(0, 3) }
-                : docRequest,
+              docRequest,
               (ev: any) => {
                 if (controller.signal.aborted) return;
                 if (ev.type === 'stage') {
@@ -1837,59 +2026,26 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                   lastPct = typeof ev.pct === 'number' ? ev.pct : lastPct;
                   if (ev.tool || ev.callId) docActivity = appendActivity(docActivity, ev);
                   renderProgress();
-                } else if (ev.type === 'final') {
-                  finalMsg = ev.assistantMessage || {
-                    id: aiMessagePlaceholder.id,
-                    role: 'ASSISTANT',
-                    content: ev.content || 'Listo.',
-                    files: ev.file ? [ev.file] : [],
-                  };
-                  // The persisted assistantMessage strips the
-                  // dataUrl to keep rows small; the SSE `file`
-                  // payload still has it. Patch the assistant
-                  // message's first file with the real dataUrl so
-                  // the in-session download button works.
-                  if (finalMsg?.files?.[0] && ev.file?.dataUrl) {
-                    finalMsg.files[0] = { ...finalMsg.files[0], dataUrl: ev.file.dataUrl };
-                  }
-                } else if (ev.type === 'error') {
-                  finalMsg = ev.assistantMessage || {
-                    id: aiMessagePlaceholder.id,
-                    role: 'ASSISTANT',
-                    content: `No pude generar el documento: ${ev.error || 'error desconocido'}.`,
-                    files: [],
-                  };
+                } else if (ev.type === 'final' || ev.type === 'error') {
+                  finalMsg = documentDelivery(ev, aiMessagePlaceholder, turnIdempotencyKey);
                 }
               },
               { signal: controller.signal },
             );
           } catch (err: any) {
-            if (err?.name !== 'AbortError') {
-              finalMsg = finalMsg || {
-                id: aiMessagePlaceholder.id,
-                role: 'ASSISTANT',
-                content: `No pude generar el documento: ${err?.message || 'error de red'}.`,
-                files: [],
-              };
-            }
+            if (err?.name === 'AbortError') throw err;
+            finalMsg = documentDelivery({
+              type: 'error', message: err?.message || 'No pude confirmar la entrega del documento.',
+            }, aiMessagePlaceholder, turnIdempotencyKey);
           }
           throwIfTurnCancelled();
+          if (currentUserIdRef.current !== owner) return false;
           if (finalMsg) {
-            const delivered = docActivity.length
+            const delivered = docActivity.length && !finalMsg.activityLog?.length
               ? { ...finalMsg, activityLog: finalizeActivity(docActivity), thinkingStartedAt: aiMessagePlaceholder.thinkingStartedAt, thinkingEndedAt: Date.now() }
               : finalMsg;
-            setCurrentChat((prev) => {
-              if (!prev) return prev;
-              const msgs = prev.messages.map((m: any) =>
-                m.id === aiMessagePlaceholder.id ? delivered : m
-              );
-              return { ...prev, messages: msgs };
-            });
+            updateDocument(chat => deliverDocumentTurn(chat, aiMessagePlaceholder.id, delivered));
           }
-          abortControllerRef.current = null;
-          setIsLoading(false);
-          setIsStreaming(false);
-          setCurrentStreamId(null);
 
         } else if (intent === 'viz') {
           // Data-visualisation dispatch. The server picks the best
@@ -1898,8 +2054,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           // custom visuals, Mermaid for diagrams) and emits an
           // assistant message with a single `viz`-typed file. Inline
           // rendering is handled by <VizArtifactDisplay/>.
-          abortControllerRef.current = controller;
-          markChatStreaming(activeChat.id, streamId, controller);
           bg.register(activeChat.id, activeChat.title || 'Nuevo chat', controller);
           let finalMsg: any = null;
           let lastStage = 'Generando visualización';
@@ -1963,10 +2117,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               return { ...prev, messages: msgs };
             });
           }
-          abortControllerRef.current = null;
-          setIsLoading(false);
-          setIsStreaming(false);
-          setCurrentStreamId(null);
 
         } else if (intent === 'math') {
           // Math / science solver via SSE. The backend streams staging
@@ -1975,8 +2125,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           // LaTeX") then emits the final markdown string, which the
           // existing ReactMarkdown + remark-math + rehype-katex
           // pipeline renders with KaTeX automatically.
-          abortControllerRef.current = controller;
-          markChatStreaming(activeChat.id, streamId, controller);
           bg.register(activeChat.id, activeChat.title || 'Nuevo chat', controller);
 
           let finalMsg: any = null;
@@ -2045,11 +2193,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             });
           }
 
-          abortControllerRef.current = null;
-          setIsLoading(false);
-          setIsStreaming(false);
-          setCurrentStreamId(null);
-
         } else if (intent === 'plan') {
           // Architectural floor-plan DXF generation via SSE. The server
           // emits progress events (stage / tokens) so the user sees
@@ -2057,8 +2200,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           // spinner for 30-60s. On `final`/`error` we swap the
           // placeholder for the assistant message returned by the
           // backend (which is already persisted in the DB).
-          abortControllerRef.current = controller;
-          markChatStreaming(activeChat.id, streamId, controller);
           bg.register(activeChat.id, activeChat.title || 'Nuevo chat', controller);
 
           let finalMsg: any = null;
@@ -2138,42 +2279,40 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             });
           }
 
-          abortControllerRef.current = null;
-          setIsLoading(false);
-          setIsStreaming(false);
-          setCurrentStreamId(null);
-
         } else {
           waitsForDefaultStreamTerminal = true;
           // This branch is protected by the backend's turn-idempotency
           // contract. Persist both the resolved intent and the exact original
           // model/provider envelope before opening the socket so a reload
           // cannot retry the same key using the user's newer model selection.
-          const retryablePending = enableAutomaticRetry(
+          const retryablePending = fromComposerQueue ? undefined : prepareTurnDispatch(
             activeChat.id,
             turnIdempotencyKey,
             intent,
             requestEnvelope,
-            String(user.id),
+            pendingVersion,
           );
+          if (retryablePending) pendingVersion.expected = retryablePending
+          else if (options?.reusePending && !fromComposerQueue) {
+            // A retry cannot leave its old automatic row behind. A first
+            // direct send still works when storage is entirely unavailable.
+            throw Object.assign(new Error(GENERATE_ERROR_COPY.unconfirmed), { kind: "unconfirmed", retryable: false })
+          }
           // This tab now streams the turn: other tabs (and this tab's own
           // online/heartbeat replays) must not re-send it meanwhile. The
           // lease is refreshed while streaming and released in `finally`.
-          markTurnInFlight(activeChat.id, turnIdempotencyKey, pendingOwnerId);
+          markTurnInFlight(activeChat.id, turnIdempotencyKey, pendingVersion);
           turnLeaseTimer = setInterval(() => {
-            refreshTurnLease(activeChat.id, turnIdempotencyKey, pendingOwnerId);
+            refreshTurnLease(activeChat.id, turnIdempotencyKey, pendingVersion);
           }, TURN_LEASE_REFRESH_MS);
           let turnLeaseTouchedAt = Date.now();
           const touchTurnLease = () => {
             const now = Date.now();
             if (now - turnLeaseTouchedAt < TURN_LEASE_TOUCH_MS) return;
             turnLeaseTouchedAt = now;
-            refreshTurnLease(activeChat.id, turnIdempotencyKey, pendingOwnerId);
+            refreshTurnLease(activeChat.id, turnIdempotencyKey, pendingVersion);
           };
           const activeRequestEnvelope = retryablePending?.requestEnvelope || requestEnvelope;
-          // Create new AbortController for this request
-          abortControllerRef.current = controller;
-          markChatStreaming(activeChat.id, streamId, controller);
 
           // Register this chat's stream in the BackgroundStreams
           // context so it keeps accruing tokens even if the user
@@ -2215,38 +2354,48 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           });
           streamBuffersRef.current.set(activeChat.id, fgBuffer);
 
-          const recoverPersistedTurnNow = async (recoverOptions?: { attempts?: number }) => {
+          // A queue entry is unblocked only by a non-empty live answer with a
+          // completed run, or by the authenticated receipt for this exact turn.
+          // HTTP 200 and [DONE] also terminate interrupted and failed runs.
+          let receivedText = false
+          let receivedHistory = false
+          let awaitingAgent = false
+          let failedAgent = false
+          const recoverPersistedTurnNow = async (recoverOptions?: PersistedTurnRead) => {
+            const cancelled = () => staleProbe(recoverOptions?.signal) || controller.signal.aborted || traceSession.aborted ||
+              currentUserIdRef.current !== owner || pendingStopsRef.current.has(activeChat.id);
             const recovered = await pollPersistedAssistantTurn({
-              getChat: (id) => apiClient.getChat(id),
+              getChat: id => readTurnHistory(id, recoverOptions?.signal),
               chatId: activeChat.id,
-              pending: {
-                idempotencyKey: turnIdempotencyKey,
-                turnKey: turnIdempotencyKey,
-                streamId,
-              },
+              pending: pendingIdentity,
               attempts: recoverOptions?.attempts ?? 4,
               delayMs: 0,
-              isCancelled: () => controller.signal.aborted || pendingStopsRef.current.has(activeChat.id),
+              isCancelled: cancelled,
             });
-            if (!recovered?.chat) return false;
-            setCurrentChat((prev) => {
-              if (!prev || prev.id !== activeChat.id) return prev;
-              return mergeChatPreservingUserMessages(recovered.chat, prev);
-            });
-            setChats((prev) => prev.filter((c) => c && c.id).map((c) => (
-              c.id === activeChat.id ? mergeChatPreservingUserMessages(recovered.chat, c) : c
-            )));
+            if (!recovered?.chat || cancelled()) return false;
+            const commit = () => {
+              if (cancelled()) return false;
+              receivedHistory = true
+              setCurrentChat((prev) => {
+                if (!prev || prev.id !== activeChat.id) return prev;
+                return mergeChatPreservingUserMessages(recovered.chat, prev);
+              });
+              setChats((prev) => prev.filter((c) => c && c.id).map((c) => (
+                c.id === activeChat.id ? mergeChatPreservingUserMessages(recovered.chat, c) : c
+              )));
+              return true;
+            };
+            if (!recoverOptions?.defer) return commit();
+            recoverOptions.defer(commit);
             return true;
           };
 
-          const { finish: finishReasoning, ...reasoningStreamHandlers } = createReasoningHandlers({
-            setChat: setCurrentChat,
-            messageId: aiMessagePlaceholder.id,
-            isCancelled: () => controller.signal.aborted || pendingStopsRef.current.has(activeChat.id),
-            conversationId: activeChat.id,
-          });
-          const isUserStopped = () => controller.signal.aborted || pendingStopsRef.current.has(activeChat.id);
-          const finalizePlaceholder = (opts: { error?: string | null; markEmpty?: boolean }) => {
+          const trace = traceTarget(activeChat.id, aiMessagePlaceholder.id, controller.signal, traceSession)
+          const reasoningStreamHandlers = createReasoningHandlers(trace)
+          const { finish: finishReasoning } = reasoningStreamHandlers
+          let stopAcknowledged = false
+          const isUserStopped = () => stopAcknowledged || controller.signal.aborted || pendingStopsRef.current.has(activeChat.id);
+          const finalizePlaceholder = (opts: { error?: string | null; markEmpty?: boolean; contextRetry?: ContextRetry; turnReview?: TurnReview }) => {
             setCurrentChat((prevChat) => {
               if (!prevChat || prevChat.id !== activeChat.id) return prevChat;
               return {
@@ -2260,6 +2409,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
           // STEP 3: Nayi streaming API call karein
           throwIfTurnCancelled();
+          chatRequests.current.add(controller)
           await apiClient.generateAIStream(
             buildPendingGeneratePayload({
               pending: retryablePending,
@@ -2272,9 +2422,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             }),
             (chunk) => {
               touchTurnLease();
+              if (chunk.trim()) receivedText = true
               // Always accumulate in the background-streams store so
               // the user sees progress even if they navigated away.
-              bg.appendChunk(activeChat.id, chunk);
+              bg.appendChunk(activeChat.id, chunk, { controller });
 
               // User Stop still drops foreground tokens. Safari abort after a
               // completed Mini turn must still paint replayed content.
@@ -2285,9 +2436,11 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               // Queue the chunk; the buffer flushes once per frame.
               fgBuffer.append(chunk);
             },
-            async () => {
-              // onClose: Jab stream khatam ho jaye
-              terminalSucceeded = true;
+            async function onChatReplyClose() {
+              // A previous socket may finish after Stop and a new send.
+              if (streamBuffersRef.current.get(activeChat.id) !== fgBuffer) return
+              const mustCheck = fromComposerQueue && !receivedHistory && (!receivedText || awaitingAgent)
+              terminalSucceeded = !fromComposerQueue || (!isUserStopped() && !mustCheck && !failedAgent)
               finishReasoning();
               fgBuffer.flush();
               fgBuffer.dispose();
@@ -2300,8 +2453,18 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                   messages: prevChat.messages.map((msg) => (msg.id === aiMessagePlaceholder.id ? settleActivity(msg) : msg)),
                 };
               });
+              // A contentless [DONE] can follow an interrupted accepted
+              // stream. The parser already tried history before closing.
+              if (turnAccepted && !receivedText && !receivedHistory && !isUserStopped()) {
+                terminalSucceeded = false
+                streamFailed = true
+                bg.fail(activeChat.id, 'turn_unconfirmed', controller)
+                finalizePlaceholder({ error: GENERATE_ERROR_COPY.unconfirmed,
+                  turnReview: reviewForFailure('unconfirmed', undefined, receipt) })
+                return
+              }
               clearThisPendingTurn();
-              bg.complete(activeChat.id);
+              if (terminalSucceeded) bg.complete(activeChat.id, controller);
               // Fold final partial into chats list so a background-finished
               // chat is fully readable when the user re-opens it.
               const finalPartial = bg.get(activeChat.id)?.partialContent;
@@ -2316,8 +2479,19 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                   }),
                 );
               }
-              let recoveredOnClose = false;
-              if (shouldPollPersistedTurnOnStreamClose({
+              let recoveredOnClose = receivedHistory;
+              if (fromComposerQueue) {
+                if (!isUserStopped() && !failedAgent && mustCheck) {
+                  try { recoveredOnClose = await recoverPersistedTurnNow({ attempts: 1 }) } catch { /* leave for review */ }
+                  terminalSucceeded = recoveredOnClose && !isUserStopped()
+                  if (terminalSucceeded) bg.complete(activeChat.id, controller)
+                }
+                if (!terminalSucceeded) {
+                  streamFailed = true
+                  if (isUserStopped()) bg.cancel(activeChat.id, controller)
+                  else bg.fail(activeChat.id, 'queue_unconfirmed', controller)
+                }
+              } else if (!stopAcknowledged && !receivedHistory && !receivedText && shouldPollPersistedTurnOnStreamClose({
                 deliveredContent: finalPartial,
                 seenDone: true,
                 streamFailed,
@@ -2331,40 +2505,11 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                 finalizePlaceholder({ markEmpty: true });
               }
               if (!controller.signal.aborted && !pendingStopsRef.current.has(activeChat.id)) {
-                // Do NOT force setIsStreaming(false) — sibling chats may still
-                // stream. markChatIdle in `finally` re-syncs aggregates.
-                if (currentChatRef.current?.id === activeChat.id) {
-                  setCurrentStreamId(null);
-                }
-                if (abortControllerRef.current === controller) {
-                  abortControllerRef.current = null;
-                }
-                // Persist ID sync + cache update even for background chats.
-                const syncIds = async (attempt = 1) => {
-                  try {
-                    const resp = await apiClient.getChat(activeChat.id);
-                    const serverChat = resp.chat;
-                    setCurrentChat(prev => {
-                      if (!prev || prev.id !== activeChat.id) return prev;
-                      return mergeChatPreservingUserMessages(serverChat, prev);
-                    });
-                    setChats((prev) =>
-                      prev.filter((c) => c && c.id).map((c) =>
-                        c.id === activeChat.id
-                          ? mergeChatPreservingUserMessages(serverChat, c)
-                          : c,
-                      ),
-                    );
-                  } catch {
-                    if (attempt < 3) {
-                      setTimeout(() => syncIds(attempt + 1), 2000 * attempt);
-                    }
-                  }
-                };
-                setTimeout(() => syncIds(), 2000);
+                syncCompletedTurn(activeChat.id, controller, turnAccepted || fromComposerQueue)
               }
             },
-            (error) => {
+            function onChatReplyError(error) {
+              if (streamBuffersRef.current.get(activeChat.id) !== fgBuffer) return
               streamFailed = true;
               console.error("Streaming failed:", error);
               // Flush whatever made it through before the error so the
@@ -2390,9 +2535,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               // Mirror the outcome into BackgroundStreams: a user Stop clears
               // the entry (no error dot); a real failure shows the error state.
               if (isUserStopped()) {
-                bg.cancel(activeChat.id);
+                bg.cancel(activeChat.id, controller);
               } else {
-                bg.fail(activeChat.id, error?.message || 'stream failed');
+                bg.fail(activeChat.id, error?.message || 'stream failed', controller);
               }
               finishReasoning();
 
@@ -2409,15 +2554,15 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               // «Reintentar» and is never auto-replayed. A failure after part
               // of the answer was painted is never replayed (the replay would
               // reset what the user is reading).
-              if (!userStopped) {
-                if (failure.retryable && !(error as any)?.contentDelivered) {
-                  scheduleTurnRetry(activeChat.id, turnIdempotencyKey, pendingOwnerId, {
+              if (!userStopped && !turnAccepted) {
+                if (!fromComposerQueue && failure.retryable && !(error as any)?.contentDelivered) {
+                  scheduleTurnRetry(activeChat.id, turnIdempotencyKey, pendingVersion, {
                     retryAfterMs: failure.retryAfterMs,
                     minDelayMs: PENDING_REPLAY_MIN_DELAY_MS,
                     lastError: failure.kind,
                   });
                 } else {
-                  markTurnTerminal(activeChat.id, turnIdempotencyKey, pendingOwnerId, failure.kind);
+                  markTurnTerminal(activeChat.id, turnIdempotencyKey, pendingVersion, failure.kind);
                 }
               }
 
@@ -2434,7 +2579,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                     const newMessages = prevChat.messages.map((msg) => {
                       if (msg.id === aiMessagePlaceholder.id) {
                         return {
-                          ...finalizeAssistantPlaceholder(msg, { error: quotaMessage }),
+                          ...finalizeAssistantPlaceholder(msg, { error: quotaMessage, turnReview: reviewFailure(failure.kind, error) }),
                           content: msg.content?.trim() ? msg.content : quotaMessage,
                         };
                       }
@@ -2444,27 +2589,28 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                   });
                 }
 
-                setIsLoading(false);
-                setIsStreaming(false);
-                setCurrentStreamId(null);
-                abortControllerRef.current = null;
                 return;
               }
 
               // Only update UI if not manually stopped
               if (!controller.signal.aborted && !pendingStopsRef.current.has(activeChat.id)) {
-                setIsLoading(false);
-                setIsStreaming(false);
-                setCurrentStreamId(null);
-                abortControllerRef.current = null;
 
                 if (error.name !== 'AbortError') {
-                  finalizePlaceholder({ error: chatErrorText(error, 'Ocurrió un error al generar la respuesta.') });
+                  finalizePlaceholder({
+                    error: (fromComposerQueue || turnAccepted) && failure.kind === 'transport' ? GENERATE_ERROR_COPY.unconfirmed
+                      : chatErrorText(error, 'Ocurrió un error al generar la respuesta.'),
+                    contextRetry: !fromComposerQueue && !turnAccepted && failure.kind === 'context' ? retryForContext() : undefined,
+                    turnReview: reviewFailure(failure.kind, error),
+                  });
                 }
               }
             },
             controller.signal, // Pass the abort signal
             {
+              fromComposerQueue,
+              queuedOwnerId: fromComposerQueue ? pendingOwnerId : undefined,
+              onTurnAccepted: rememberAcceptance,
+              isTurnAccepted: () => turnAccepted,
               onGithubConnectionRequired: (payload) => {
                 if (controller.signal.aborted || pendingStopsRef.current.has(activeChat.id)) return;
                 emitGithubConnectionRequired(payload, pendingOwnerId, activeChat.id);
@@ -2479,11 +2625,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               },
               ...reasoningStreamHandlers,
               ...(() => {
-                const activityHandlers = createActivityHandlers({
-                  setChat: setCurrentChat,
-                  messageId: aiMessagePlaceholder.id,
-                  isCancelled: () => controller.signal.aborted || pendingStopsRef.current.has(activeChat.id),
-                });
+                const activityHandlers = createActivityHandlers(trace);
                 return {
                   ...activityHandlers,
                   onActivity: (text: string, event?: ActivityEvent) => {
@@ -2492,36 +2634,27 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                   },
                 };
               })(),
+              onAgentActivity: () => {
+                awaitingAgent = true
+                // A tab close during approval/execution must never turn into
+                // a fresh POST after the cross-tab lease expires.
+                markTurnTerminal(activeChat.id, turnIdempotencyKey, pendingVersion, "agent_started");
+              },
               ...createAgentTraceHandlers({
-                setChat: setCurrentChat,
-                messageId: aiMessagePlaceholder.id,
-                isCancelled: () => controller.signal.aborted || pendingStopsRef.current.has(activeChat.id),
-                conversationId: activeChat.id,
+                onNavigate: emitComputerNavigate, onMemoryChange: refreshOwnMemory,
+                ...trace,
+                onTerminal(status) {
+                  awaitingAgent = false
+                  if (status !== "completed") failedAgent = true
+                },
               }),
+              onTurnStopped: () => {
+                stopAcknowledged = true
+                markStreamStopped(activeChat.id, aiMessagePlaceholder.id, fgBuffer)
+              },
               onReplace: (replacement) => {
-                if (pendingStopsRef.current.has(activeChat.id)) {
-                  return;
-                }
-                // Drop any queued tokens — the replacement is authoritative.
-                fgBuffer.dispose();
-                streamBuffersRef.current.delete(activeChat.id);
-                setCurrentChat((prevChat) => {
-                  if (!prevChat) return prevChat;
-                  const newMessages = prevChat.messages.map((msg) => {
-                    if (msg.id === aiMessagePlaceholder.id) {
-                      return { ...msg, content: replacement };
-                    }
-                    return msg;
-                  });
-                  return { ...prevChat, messages: newMessages };
-                });
-                // The corrective replacement is the final answer — release the
-                // composer immediately instead of waiting for [DONE]. Some
-                // backends pause briefly between the replace frame and the
-                // terminator (e.g. while persisting), and that gap was leaving
-                // the stop button visible after the visible reply was rendered.
-                setIsLoading(false);
-                setIsStreaming(false);
+                receivedText = Boolean(replacement.trim())
+                replaceStreamContent(activeChat.id, aiMessagePlaceholder.id, controller, fgBuffer, replacement)
               },
               onSources: (payload) => {
                 if (controller.signal.aborted || pendingStopsRef.current.has(activeChat.id)) return;
@@ -2533,6 +2666,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                         ...msg,
                         sources: payload.sources,
                         searchActivity: {
+                          readerCoverage: payload.readerCoverage,
                           provider: payload.provider,
                           query: payload.query,
                           elapsedMs: payload.elapsedMs,
@@ -2569,13 +2703,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         const userStopped = controller.signal.aborted || pendingStopsRef.current.has(activeChat.id);
         if (waitsForDefaultStreamTerminal && !terminalSucceeded && !userStopped && !streamFailed) {
           const recovered = await pollPersistedAssistantTurn({
-            getChat: (id) => apiClient.getChat(id),
+            getChat: readTurnHistory,
             chatId: activeChat.id,
-            pending: {
-              idempotencyKey: turnIdempotencyKey,
-              turnKey: turnIdempotencyKey,
-              streamId,
-            },
+            pending: pendingIdentity,
             isCancelled: () => controller.signal.aborted || pendingStopsRef.current.has(activeChat.id),
           });
           if (recovered?.chat) {
@@ -2589,10 +2719,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             terminalSucceeded = true;
             streamFailed = false;
             clearThisPendingTurn();
-            bg.complete(activeChat.id);
-            if (currentChatRef.current?.id === activeChat.id) {
-              setCurrentStreamId(null);
-            }
+            bg.complete(activeChat.id, controller);
           }
         }
         // Synchronous intent endpoints are terminal when their awaited call
@@ -2605,26 +2732,22 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (error: any) {
         streamFailed = true;
+        // Leaving a session closes its transport locally, not the accepted
+        // turn. Preserve the receipt for a read-only check by its owner.
+        if (detachedStreams.current.has(controller)) return false
         if (controller.signal.aborted || pendingStopsRef.current.has(activeChat.id)) {
           // Explicit Stop is terminal user intent, not a transport failure.
           // Remove the durable draft so online recovery cannot resurrect a
           // billable operation the user already cancelled.
           clearThisPendingTurn();
-          terminalSucceeded = true;
-          if (currentChatRef.current?.id === activeChat.id) {
-            setCurrentStreamId(null);
-          }
-          return true;
+          terminalSucceeded = !fromComposerQueue;
+          return terminalSucceeded;
         }
         if (shouldRecoverPersistedGenerate(error, { signal: controller.signal })) {
           const recovered = await pollPersistedAssistantTurn({
-            getChat: (id) => apiClient.getChat(id),
+            getChat: readTurnHistory,
             chatId: activeChat.id,
-            pending: {
-              idempotencyKey: turnIdempotencyKey,
-              turnKey: turnIdempotencyKey,
-              streamId,
-            },
+            pending: pendingIdentity,
             isCancelled: () => controller.signal.aborted || pendingStopsRef.current.has(activeChat.id),
           });
           if (recovered?.chat) {
@@ -2638,37 +2761,17 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             terminalSucceeded = true;
             streamFailed = false;
             clearThisPendingTurn();
-            bg.complete(activeChat.id);
-            if (currentChatRef.current?.id === activeChat.id) {
-              setCurrentStreamId(null);
-            }
+            bg.complete(activeChat.id, controller);
             return true;
           }
         }
         console.error("Failed to start AI stream:", error);
 
-        // If the stream already completed successfully (onClose was called),
-        // don't wipe the content the user can already see.
-        if (!isStreamingRef.current && aiMessagePlaceholder) {
-          const alreadyHasContent = (() => {
-            let hasContent = false;
-            setCurrentChat(prev => {
-              if (!prev) return prev;
-              const msg = prev.messages?.find((m: any) => m.id === aiMessagePlaceholder.id);
-              hasContent = !!(msg?.content && typeof msg.content === 'string' && msg.content.trim().length > 10);
-              return prev;
-            });
-            return hasContent;
-          })();
-          if (alreadyHasContent) {
-            // Stream completed, this is a post-DONE socket error. Leave the content alone.
-            setIsLoading(false);
-            setIsStreaming(false);
-            setCurrentStreamId(null);
-            clearThisPendingTurn();
-            terminalSucceeded = true;
-            return true;
-          }
+        // The settled turn itself is authoritative after a post-DONE socket
+        // error. A different chat may still be streaming at this point.
+        if (terminalSucceeded) {
+          clearThisPendingTurn()
+          return true
         }
 
         // Only the user's own plan quota / credits opens the upgrade prompt.
@@ -2676,8 +2779,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         const errorData = (error as any)?.errorData;
         const failure = describeGenerateFailure(error);
         // A failure a replay cannot fix is never auto-replayed.
-        if (!failure.retryable) {
-          markTurnTerminal(activeChat.id, turnIdempotencyKey, pendingOwnerId, failure.kind);
+        if (!failure.retryable && !turnAccepted) {
+          markTurnTerminal(activeChat.id, turnIdempotencyKey, pendingVersion, failure.kind);
         }
 
         if (failure.kind === 'quota') {
@@ -2691,7 +2794,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             const newMessages = prevChat.messages.map((msg) => {
               if (msg.id === aiMessagePlaceholder.id) {
                 return {
-                  ...finalizeAssistantPlaceholder(msg, { error: quotaMessage }),
+                  ...finalizeAssistantPlaceholder(msg, { error: quotaMessage, turnReview: reviewFailure(failure.kind, error) }),
                   content: msg.content?.trim() ? msg.content : quotaMessage,
                 };
               }
@@ -2701,12 +2804,15 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           });
         } else {
           // Handle other errors normally — only if placeholder doesn't already have real content
-          const failureText = chatErrorText(error, 'Ocurrió un error al generar la respuesta.');
+          const failureText = (fromComposerQueue || turnAccepted) && failure.kind === 'transport' ? GENERATE_ERROR_COPY.unconfirmed
+            : chatErrorText(error, 'Ocurrió un error al generar la respuesta.');
+          const retry = !fromComposerQueue && !turnAccepted && failure.kind === 'context' ? retryForContext() : undefined;
+          const review = reviewFailure(failure.kind, error)
           setCurrentChat((prevChat) => {
             if (!prevChat) return prevChat;
             const newMessages = prevChat.messages.map((msg) => {
               if (msg.id === aiMessagePlaceholder.id) {
-                return finalizeAssistantPlaceholder(msg, { error: failureText });
+                return finalizeAssistantPlaceholder(msg, { error: failureText, contextRetry: retry, turnReview: review });
               }
               return msg;
             });
@@ -2714,23 +2820,25 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           });
         }
 
-        // Aggregate streaming flags re-synced by markChatIdle — never force
-        // global flags off while sibling chats may still run.
-        if (currentChatRef.current?.id === activeChat.id) {
-          setCurrentStreamId(null);
-        }
       } finally {
         if (turnLeaseTimer) clearInterval(turnLeaseTimer);
         window.dispatchEvent(new CustomEvent(GITHUB_CONNECTION_TURN_SETTLED_EVENT, { detail: { userId: pendingOwnerId, chatId: activeChat.id } }));
         if (waitsForDefaultStreamTerminal) {
-          releaseTurnLease(activeChat.id, turnIdempotencyKey, pendingOwnerId);
+          releaseTurnLease(activeChat.id, turnIdempotencyKey, pendingVersion);
         }
-        markChatIdle(activeChat.id, streamId);
-        pendingStopsRef.current.delete(activeChat.id);
+        if (streamControllersRef.current.get(activeChat.id)?.controller === controller) {
+          streamBuffersRef.current.get(activeChat.id)?.dispose()
+          streamBuffersRef.current.delete(activeChat.id)
+        }
+        markChatIdle(activeChat.id, streamId, controller);
         // Mark the background stream as done for non-default intents
         // (the default branch already calls bg.complete in onClose).
         if (!streamFailed && terminalSucceeded) {
-          bg.complete(activeChat.id);
+          bg.complete(activeChat.id, controller);
+        } else if (controller.signal.aborted) {
+          bg.cancel(activeChat.id, controller)
+        } else {
+          bg.fail(activeChat.id, 'stream failed', controller)
         }
       }
       return terminalSucceeded;
@@ -2740,62 +2848,107 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     // per render. The hook is scoped to the user-facing inputs
     // (chat, auth, model, files) that matter for the send action.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [currentChat, user, isAuthenticated, selectedModel, selectedEffort, selectProvider, availableModels, uploadedFiles, chatType, markChatStreaming, markChatIdle]
+    [currentChat, user, isAuthenticated, selectedModel, selectedEffort, selectProvider, availableModels, uploadedFiles, chatType, markChatStreaming, markChatIdle, markStreamStopped, replaceStreamContent, syncCompletedTurn, traceTarget]
   );
 
+  const retrySignalRef = useRef<AbortSignal | null>(null)
   const retryPendingMessage = useCallback(async (msg: PendingMessage): Promise<PendingRetryResult> => {
+    let signal = retrySignalRef.current
+    const current = () => signal && !signal.aborted && msg.ownerId === currentUserIdRef.current
     try {
       // Legacy drafts and non-default deliverables are intentionally manual:
       // their paid provider operations do not participate in /ai/generate's
       // idempotency contract, so an automatic replay could double-bill.
       if (msg.retryPolicy !== 'automatic' || !msg.requestEnvelope) return 'defer'
       if (!msg.ownerId || msg.ownerId !== currentUserIdRef.current) return 'defer'
+      if (!signal || signal.aborted) return 'defer'
 
       // If the original send is still streaming, the pending draft is not
       // actually stale yet. Retrying now would call addMessage() again,
       // creating a second ASSISTANT placeholder/stream for the same USER turn.
-      if (activeStreamingChatIdsRef.current.has(msg.chatId)) return 'defer'
+      if (streamControllersRef.current.has(msg.chatId)) return 'defer'
 
       // Another tab is streaming this turn (live lease), or this tab's
       // generate client already runs this key: never a second POST.
       const pendingTurnKey = msg.idempotencyKey || msg.turnKey || msg.id
       if (isTurnLeasedByAnotherTab(msg.chatId, pendingTurnKey, msg.ownerId)) return 'defer'
-      if (apiClient.isGenerateTurnInFlight(pendingTurnKey)) return 'defer'
+      if (apiClient.isGenerateTurnInFlight(pendingTurnKey, msg.chatId)) return 'defer'
 
-      let targetChat =
-        currentChatRef.current?.id === msg.chatId
-          ? currentChatRef.current
-          : chatsRef.current.find((chat) => chat?.id === msg.chatId)
-
-      if (!targetChat) {
-        const response = await apiClient.getChat(msg.chatId)
+      // A list preview or an optimistic local echo cannot determine that a
+      // fresh POST is safe. Check the server before every prospective replay.
+      let targetChat: Chat | undefined
+      const read = { chatId: msg.chatId, owner: msg.ownerId, controller: new AbortController() }
+      signal = AbortSignal.any([signal, read.controller.signal, authSessionSignal()])
+      retryReadRef.current = read
+      try {
+        const response = await apiClient.getChat(msg.chatId, { signal, cache: 'no-store', readOnly: true })
         targetChat = response.chat
+      } finally {
+        if (retryReadRef.current === read) retryReadRef.current = null
       }
 
-      if (msg.ownerId !== currentUserIdRef.current) return 'defer'
-      if (!targetChat) return 'failure'
+      // Even a return to the same account is a different retry subscription.
+      // Do not let an obsolete GET settle or replay a replacement draft.
+      if (!current() || targetChat?.id !== msg.chatId || targetChat.userId !== msg.ownerId ||
+          ('deletedAt' in targetChat && targetChat.deletedAt) ||
+          !Array.isArray(targetChat.messages)) return 'defer'
+      const storedTurn = getPendingTurn(msg.chatId, pendingTurnKey, msg.ownerId)
+      if (!storedTurn || !samePendingSubmission(storedTurn, msg) || storedTurn.terminalKind ||
+          storedTurn.retryPolicy !== 'automatic' || storedTurn.nextRetryAt !== msg.nextRetryAt ||
+          storedTurn.attempts !== msg.attempts || isTurnLeaseLive(storedTurn) ||
+          apiClient.isGenerateTurnInFlight(pendingTurnKey, msg.chatId)) return 'defer'
 
       const messages: any[] = targetChat.messages || []
       const pendingTurn = findPendingTurnMatch(messages, msg)
-      const alreadyEchoed = pendingTurn.userIndex !== -1
+      let alreadyEchoed = pendingTurn.userIndex !== -1
 
       // A completed retry is recognized by the persisted turn identity on
-      // both USER and ASSISTANT rows (equal prompt text is irrelevant). Any
-      // other ASSISTANT row after its USER row (a «Reintentar» regeneration)
-      // also answered it; a later USER turn means the conversation moved on
-      // and a replay would answer out of order. Never a second answer.
+      // both USER and ASSISTANT rows. A different response can prevent
+      // replay, but never establishes that our own operation succeeded.
       const replayState = pendingTurnReplayState(messages, msg)
-      if (replayState === 'answered') return 'success'
-      if (replayState === 'superseded') {
-        markTurnTerminal(msg.chatId, pendingTurnKey, msg.ownerId, 'superseded')
+      const receipt = { chatId: msg.chatId, owner: msg.ownerId, key: pendingTurnKey, prompt: msg.content }
+      if (replayState === 'answered' && confirmedTurnPair(targetChat, receipt)) {
+        return 'success'
+      }
+      const version = { ownerId: msg.ownerId, expected: msg }
+      if (replayState === 'answered' && pendingTurn.assistantIndex === -1 &&
+          hasLegacyRegeneration(targetChat, receipt, pendingTurn.userIndex)) {
+        clearPendingTurn(msg.chatId, pendingTurnKey, version)
         return 'defer'
+      }
+      if (replayState === 'superseded') {
+        markTurnTerminal(msg.chatId, pendingTurnKey, version, 'superseded')
+        return 'defer'
+      }
+      if (msg.inFlightTabId || alreadyEchoed ||
+          messages.some(row => parseMessageMetadata(row?.metadata).idempotencyKey === pendingTurnKey)) {
+        // Covers older clients and a write failure during acceptance. A USER
+        // row or an abandoned lease can stop replay but never proves success.
+        markTurnTerminal(msg.chatId, pendingTurnKey, version,
+          hasAcceptedQuestion(targetChat, receipt)
+            ? 'turn_accepted' : 'unconfirmed')
+        return 'defer'
+      }
+
+      // A negative server check permits replay, but the active chat may
+      // already contain this turn's optimistic question and placeholder.
+      const local = currentChatRef.current?.id === msg.chatId
+        ? currentChatRef.current : chatsRef.current.find(chat => chat?.id === msg.chatId)
+      if (local?.userId === msg.ownerId && Array.isArray(local.messages)) {
+        const echo = findPendingTurnMatch(local.messages, msg)
+        if (echo.userIndex !== -1) {
+          if (local.messages[echo.userIndex]?.content !== msg.content ||
+              pendingTurnReplayState(local.messages, msg) !== 'replay') return 'defer'
+          targetChat = local
+          alreadyEchoed = true
+        }
       }
 
       // The await above may have raced a «Reintentar», an edit or a newer
       // send: re-check that this turn is still ours to replay.
-      if (activeStreamingChatIdsRef.current.has(msg.chatId)) return 'defer'
-      const storedTurn = getPendingTurn(msg.chatId, pendingTurnKey, msg.ownerId)
-      if (!storedTurn || storedTurn.terminalKind || storedTurn.retryPolicy !== 'automatic') return 'defer'
+      if (streamControllersRef.current.has(msg.chatId)) return 'defer'
+      if (deferComposerQueueReplay(storedTurn)) return 'defer'
+      if (!canReplayComposerRequest(msg.ownerId, msg.requestEnvelope)) return 'defer'
 
       const terminal = await addMessage(
         msg.content,
@@ -2810,8 +2963,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           streamId: msg.streamId,
         },
       )
+      if (!current()) return 'defer'
       return terminal === true ? 'success' : 'failure'
     } catch (error) {
+      if (!current()) return 'defer'
       console.warn("Pending message retry failed:", error)
       return 'failure'
     }
@@ -2825,10 +2980,15 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const retryOwnerId = user?.id ? String(user.id) : ''
   useEffect(() => {
     if (!retryOwnerId || !isAuthenticated) return
-    const retryWithLatestContext = (message: PendingMessage) => retryPendingMessageRef.current(message)
+    const controller = new AbortController()
+    retrySignalRef.current = controller.signal
+    const retryWithLatestContext = (message: PendingMessage): Promise<PendingRetryResult> =>
+      controller.signal.aborted || message.ownerId !== retryOwnerId
+        ? Promise.resolve('defer') : retryPendingMessageRef.current(message)
     const retryOptions = { ownerId: retryOwnerId }
     void retryAll(retryWithLatestContext, retryOptions)
-    return subscribeOnlineRetry(retryWithLatestContext, retryOptions)
+    const unsubscribe = subscribeOnlineRetry(retryWithLatestContext, retryOptions)
+    return () => { controller.abort(); unsubscribe() }
   }, [retryOwnerId, isAuthenticated])
 
   const handleNewChatWithPlaceholder = useCallback(async (newChat: Chat, initialContent: string, placeholderContent: string, uploadedFiles: any[]) => {
@@ -2857,16 +3017,22 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       const updatedMessages = [...(prevChat.messages || []), userMessage, assistantPlaceholder];
       return { ...prevChat, messages: updatedMessages };
     });
-  }, []);
+  }, [setCurrentChat]);
 
   const createNewChat = useCallback(async (
     type: 'text' | 'image' | 'video' | 'webdev' | 'gmail' | 'google_services' | 'spotify' | 'computer-use' | 'thesis' = 'text',
     initialContent?: string,
     initialFiles?: any[],
-    options?: { codingWorkspace?: boolean; skipInitialProcessing?: boolean; isWordConnectorChat?: boolean; isExcelConnectorChat?: boolean; projectId?: string; initialIntent?: ChatIntent; model?: string; idempotencyKey?: string; pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; webSearchMode?: 'dedicated'; skills?: string[] }
+    options?: NewChatOptions
   ) => {
     const chatModel = options?.model || selectedModel;
     if (!user || !isAuthenticated || !chatModel) return;
+    if (options?.fromComposerQueue && !options.idempotencyKey?.trim()) return
+    const session = authSessionSignal()
+    const subscription = retrySignalRef.current
+    const owner = String(user.id)
+    const current = () => currentUserIdRef.current === owner && !subscription?.aborted && !session.aborted
+    if (!current()) return
     setChatType(type);
     try {
       const response = await apiClient.createChat({
@@ -2876,8 +3042,12 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         isExcelConnectorChat: options?.isExcelConnectorChat || false,
         projectId: options?.projectId,
         idempotencyKey: options?.idempotencyKey,
-      });
+      }, { fromComposerQueue: options?.fromComposerQueue });
       const newChat = response.chat;
+      if (!current() || (newChat?.userId != null && String(newChat.userId) !== owner)) return
+      if (newChat?.id) {
+        options?.onChatCreated?.(newChat.id);
+      }
       // Migrate draft pins into the new conversation on the very first turn.
       const draftPins = Array.isArray(options?.pinnedAppIds) ? options.pinnedAppIds.slice(0, 4) : [];
       if (draftPins.length && newChat?.id) {
@@ -2890,55 +3060,27 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           toast.error("No se pudieron guardar las aplicaciones seleccionadas. Puedes volver a fijarlas en este chat.")
         }
       }
+      if (!current()) return
       newChat.messages = [];
 
-      setChats((prev) => [newChat, ...prev]);
-      try { localStorage.setItem('currentChatId', newChat.id) } catch { /* storage blocked/full */ }
-      setCurrentChat(newChat);
-      setUploadedFiles([]);
+      setChats((prev) => [newChat, ...prev.filter(chat => chat?.id !== newChat.id)]);
+      if (options?.skipInitialProcessing && options.shouldSelect && !options.shouldSelect()) return newChat;
+      // A first turn still belongs to its original chat after navigation.
+      // Only the exact temporary conversation can take over the composer.
+      const optimistic = type === 'text' && Boolean(options?.temporaryChatId?.startsWith('temp-chat-'))
+      const background = optimistic && latestSelectedChatIdRef.current !== options?.temporaryChatId
+      if (background) {
+        options?.onCreated?.(newChat.id, true)
+      } else {
+        try { localStorage.setItem('currentChatId', newChat.id) } catch { /* storage blocked/full */ }
+        options?.onCreated?.(newChat.id)
+        setCurrentChat(newChat)
+        if (!optimistic) setUploadedFiles([])
+      }
 
       if (initialContent && !options?.skipInitialProcessing) {
         try {
           switch (type) {
-            case 'image':
-              await handleNewChatWithPlaceholder(newChat, initialContent, '[GENERATING_IMAGE]', uploadedFiles);
-
-              const imageCatalog = resolveCatalogModel(chatModel, availableModels, selectProvider);
-              const imageGenerationPayload = {
-                prompt: initialContent,
-                chatId: newChat.id,
-                provider: imageCatalog.provider,
-                model: imageCatalog.name,
-              };
-              if (initialFiles && initialFiles.length > 0) {
-                (imageGenerationPayload as any).fileId = resolveAttachmentId(initialFiles[0]);
-              }
-              {
-                const imageRequestStartedAt = Date.now();
-                try {
-                  await apiClient.generateImage(imageGenerationPayload);
-                } catch (genError: any) {
-                  const elapsed = Date.now() - imageRequestStartedAt;
-                  // El edge proxy de la Reserved VM corta la conexión a los
-                  // ~30s mientras el backend sigue generando y persiste la
-                  // imagen en el chat; en ese caso sondeamos hasta que aparezca
-                  // y recargamos el chat. Cualquier otro error se propaga.
-                  const connectionCut = shouldRecoverImageGenerationViaPolling(genError, imageRequestStartedAt, {
-                    nowMs: imageRequestStartedAt + elapsed,
-                  });
-                  if (!connectionCut) {
-                    throw genError;
-                  }
-                  const outcome = await apiClient.waitForGeneratedImage(newChat.id, imageRequestStartedAt);
-                  if (outcome === 'timeout') {
-                    throw genError;
-                  }
-                  // 'image' o 'error' ya quedaron persistidos en el chat;
-                  // recargamos para que el usuario vea la imagen o el aviso.
-                  await selectChat(newChat.id);
-                }
-              }
-              break;
             case 'video':
               await addVideoMessage(initialContent, [], newChat);
               break;
@@ -3007,9 +3149,17 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                 await handleNewChatWithPlaceholder(newChat, initialContent || '', '[THESIS_ERROR: Need at least 1 topic]', uploadedFiles);
               }
               break;
-            default:
-              await addMessage(initialContent, initialFiles, newChat, false, options?.initialIntent, { codingWorkspace: options?.codingWorkspace, idempotencyKey: options?.idempotencyKey, imageModel: options?.imageModel, imageProvider: options?.imageProvider, imageQuality: options?.imageQuality, webSearchMode: options?.webSearchMode, skills: options?.skills });
+            default: {
+              const delivered = await addMessage(initialContent, initialFiles, newChat, false, options?.initialIntent, {
+                preserveComposerAttachments: optimistic,
+                answerOnly: options?.answerOnly, accessRevision: options?.accessRevision, workspaceMode: options?.workspaceMode,
+                codingWorkspace: options?.codingWorkspace, pinnedAppIds: options?.pinnedAppIds, idempotencyKey: options?.idempotencyKey,
+                fromComposerQueue: options?.fromComposerQueue, pictureIntent: options?.pictureIntent, imageModel: options?.imageModel, imageProvider: options?.imageProvider,
+                imageQuality: options?.imageQuality, webSearchMode: options?.webSearchMode, skills: options?.skills,
+              });
+              if (options?.fromComposerQueue && !delivered) return
               break;
+            }
           }
         } catch (error) {
           console.error(`${type} processing failed during chat creation:`, error);
@@ -3041,9 +3191,25 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   }, [availableModels])
 
   const selectChat = useCallback(
-    async (chatId: string) => {
+    async (chatId: string, onReady?: ChatVisitReady) => {
+      deliveryNotice.current?.close()
+      const isChangingChat = currentChatRef.current?.id !== chatId;
+      if (isChangingChat || latestSelectedChatIdRef.current !== chatId) uploadNavigation.cancel()
+      // Clear once at navigation start, never when an async refresh completes:
+      // new attachments may already belong to the visible conversation's draft.
+      if (isChangingChat) setUploadedFiles([]);
+      // A → New → A can have two reads for the same id in flight. An older
+      // read for a *different* chat can still populate that chat's cache.
+      const owner = currentUserIdRef.current
+      const session = authSessionSignal()
+      const visit = Symbol(chatId)
       latestSelectedChatIdRef.current = chatId
-      const targetIsStreaming = activeStreamingChatIdsRef.current.has(chatId)
+      activeVisitRef.current = visit
+      const reads = historyReadsRef.current
+      reads.delete(chatId)
+      const sameAccount = () => !!owner && owner === currentUserIdRef.current && !session.aborted
+      const focused = () => activeVisitRef.current === visit && sameAccount()
+      const targetIsStreaming = streamControllersRef.current.has(chatId)
         || bg.get(chatId)?.status === "streaming"
       const cachedChat = chatsRef.current.find(chat => chat?.id === chatId)
       // Startup restore of the saved id (not a click): a dead id is cleared
@@ -3052,6 +3218,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       try { restoredFromStorage = !cachedChat && localStorage.getItem('currentChatId') === chatId } catch { /* private mode */ }
       if (cachedChat) {
         setCurrentChat(prev => {
+          if (!focused()) return prev
           if (prev?.id === chatId && (prev.messages?.length || 0) > 0) {
             // Re-hydrate trailing assistant if this chat is streaming — the
             // in-view copy can lag the background partial by a frame.
@@ -3076,11 +3243,14 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               restored.messages,
               bg.get(chatId)?.partialContent,
             )
+            const live = streamControllersRef.current.get(chatId)
+            if (live && !live.controller.signal.aborted && !pendingStopsRef.current.has(chatId)) {
+              return resumeProjectPermission(restored, live.projectPermission, owner, session)
+            }
           }
           return restored
         })
         try { localStorage.setItem('currentChatId', chatId) } catch { /* storage blocked/full */ }
-        setUploadedFiles([])
         applyChatModelSelection(cachedChat)
       }
 
@@ -3090,16 +3260,24 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       // selectable so one background generation never locks the app.
       if (targetIsStreaming) return
 
+      reads.set(chatId, visit)
       try {
-        const response = await apiClient.getChat(chatId)
+        // Capture the version before the asynchronous GET. A replacement
+        // with the same key or text must not be retired by this response.
+        const checks = owner ? getAllPending(owner).filter(row => canCheckPendingTurn(row, owner, chatId)) : []
+        const response = checks.length
+          ? await apiClient.getChat(chatId, { signal: session, cache: 'no-store', readOnly: true })
+          : await apiClient.getChat(chatId)
+        if (reads.get(chatId) !== visit || !sameAccount()) return
         const chat = response.chat
+        if (!chat || chat.id !== chatId || (chat.userId && chat.userId !== owner)) throw new Error("Unexpected chat identity")
         setCurrentChat(prev => {
-          if (latestSelectedChatIdRef.current !== chatId) return prev
+          if (latestSelectedChatIdRef.current !== chatId || !focused()) return prev
           if (!prev || prev.id !== chatId) return mergeChatPreservingUserMessages(chat, prev)
 
           // Re-check this chat in case it started streaming while the
           // API call was in flight.
-          if (activeStreamingChatIdsRef.current.has(chatId)) return prev;
+          if (streamControllersRef.current.has(chatId)) return prev;
 
           // NEVER overwrite a local chat that has more assistant content
           // than the server returned — the backend may not have persisted
@@ -3132,9 +3310,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           }
         })
 
+        if (!focused()) return
         if (latestSelectedChatIdRef.current === chatId) {
           try { localStorage.setItem('currentChatId', chatId) } catch { /* storage blocked/full */ }
-          setUploadedFiles([])
           applyChatModelSelection(chat)
         }
 
@@ -3145,15 +3323,74 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         const last = msgs[msgs.length - 1]
         const lastIsLonelyUser =
           last && String(last.role || "").toUpperCase() === "USER"
+        const receiptFor = (row: PendingMessage) => ({ owner: row.ownerId!, chatId,
+          key: row.idempotencyKey, prompt: row.content })
+        const clearAccepted = (row: PendingMessage) => clearPendingTurn(
+          chatId, row.idempotencyKey, { ownerId: row.ownerId!, expected: row })
+        const stillPending = (row: PendingMessage) => {
+          if (!owner || !focused() || chat.userId !== owner || chat.deletedAt ||
+              streamControllersRef.current.has(chatId)) return false
+          const pending = getPendingTurn(chatId, row.idempotencyKey, owner)
+          return !!pending && canCheckPendingTurn(pending, owner, chatId) && samePendingSubmission(pending, row)
+        }
+        const unresolved = checks.filter(row => {
+          if (!stillPending(row)) return false
+          if (!confirmedTurnPair(chat, receiptFor(row))) return true
+          clearAccepted(row)
+          return false
+        })
+        const draft = unresolved.find(row => row.idempotencyKey === parseMessageMetadata(last?.metadata).idempotencyKey)
+          ?? unresolved.at(-1)
+        if (draft && owner) {
+          // A closing toast can still receive a click. Bind both actions
+          // and dismissal to one visit, even across A → B → A navigation.
+          const id = `pending-reply-${JSON.stringify([owner, chatId])}-${++noticeSerial.current}`
+          const retire = (): boolean => {
+            if (deliveryNotice.current?.close !== close) return false
+            deliveryNotice.current = null
+            session.removeEventListener('abort', close)
+            window.removeEventListener('storage', changed)
+            return true
+          }
+          const close = (): void => { if (retire()) toast.dismiss(id) }
+          const changed = () => { if (!stillPending(draft)) close() }
+          deliveryNotice.current = { owner, chatId, close }
+          session.addEventListener('abort', close, { once: true })
+          window.addEventListener('storage', changed)
+          const usable = () => deliveryNotice.current?.close === close && providerMountedRef.current && stillPending(draft) &&
+            currentChatRef.current?.id === chatId && currentChatRef.current?.userId === owner
+          const buttonStyle = {
+            marginInline: 0, flex: '1 1 146px', minHeight: 44, justifyContent: 'center', fontSize: 13, borderRadius: 10,
+          }
+          toast.info("Aún falta confirmar la respuesta. Revisa el historial antes de volver a enviar la pregunta.", {
+            id,
+            duration: 15000,
+            onDismiss: retire, onAutoClose: retire,
+            icon: null,
+            style: { width: 'min(356px, calc(100vw - 32px))', flexWrap: 'wrap', gap: 8, fontSize: 13 },
+            actionButtonStyle: buttonStyle, cancelButtonStyle: buttonStyle,
+            action: { label: "Comprobar entrega", onClick: () => {
+              if (usable()) void selectChatRef.current(chatId)
+              else close()
+            } },
+            cancel: { label: "Recuperar borrador", onClick: () => {
+              if (usable()) setComposerPrefill(draft.content)
+              close()
+            } },
+          })
+        }
         if (lastIsLonelyUser) {
+          const accepted = draft && receiptFor(draft)
           const pollBg = async (attempt = 1) => {
-            if (currentChatRef.current?.id !== chatId) return
-            if (activeStreamingChatIdsRef.current.has(chatId)) return
+            if (!focused() || currentChatRef.current?.id !== chatId) return
+            if (streamControllersRef.current.has(chatId)) return
             try {
-              const again = await apiClient.getChat(chatId)
+              const again = await apiClient.getChat(chatId, { signal: session, cache: 'no-store', readOnly: true })
+              if (!focused() || streamControllersRef.current.has(chatId)) return
               const server = again.chat
+              if (server?.id !== chatId || (server.userId && server.userId !== owner)) return
               const sMsgs = server?.messages || []
-              const hasAssistantTail = sMsgs.some(
+              const hasAssistantTail = accepted ? confirmedTurnPair(server, accepted) : sMsgs.some(
                 (m: any, i: number) =>
                   i >= msgs.length - 1 &&
                   String(m?.role || "").toUpperCase() === "ASSISTANT" &&
@@ -3161,8 +3398,12 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                   m.content.trim().length > 0,
               )
               if (hasAssistantTail) {
+                if (draft) {
+                  clearAccepted(draft)
+                  if (deliveryNotice.current?.chatId === chatId) deliveryNotice.current.close()
+                }
                 setCurrentChat((prev) => {
-                  if (!prev || prev.id !== chatId) return prev
+                  if (!focused() || !prev || prev.id !== chatId) return prev
                   return mergeChatPreservingUserMessages(server, prev)
                 })
                 setChats((prev) =>
@@ -3173,13 +3414,17 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                 return
               }
             } catch { /* retry */ }
-            if (attempt < 4) {
+            if (attempt < 4 && focused()) {
               setTimeout(() => { void pollBg(attempt + 1) }, 1500 * attempt)
             }
           }
           setTimeout(() => { void pollBg() }, 1200)
         }
+        if (onReady && chat.userId === owner && !chat.deletedAt && focused() && latestSelectedChatIdRef.current === chatId) {
+          onReady(() => focused() && latestSelectedChatIdRef.current === chatId)
+        }
       } catch (error) {
+        if (reads.get(chatId) !== visit || !focused()) return
         console.error("Failed to load chat:", error)
         const status = (error as any)?.status ?? (error as any)?.statusCode
         const stillSelected = latestSelectedChatIdRef.current === chatId
@@ -3196,43 +3441,48 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           // Otherwise the user is left with the 240-char list preview only.
           toast.error("No se pudo cargar la conversación completa.", {
             id: `chat-load-${chatId}`,
-            action: { label: "Reintentar", onClick: () => { void selectChatRef.current(chatId) } },
+            action: { label: "Reintentar", onClick: () => { if (focused()) void selectChatRef.current(chatId) } },
           })
         }
+      } finally {
+        if (reads.get(chatId) === visit) reads.delete(chatId)
       }
     },
     // bg is read to hydrate a mid-stream chat's partial answer on switch-back.
     // Safe to include: exported consumers call through selectChatRef, so the
     // callback identity churn does not cause extra renders.
-    [applyChatModelSelection, bg],
+    [applyChatModelSelection, bg, uploadNavigation, setCurrentChat],
   )
 
   const clearCurrentChat = useCallback(async () => {
-    if (!currentChat || !isAuthenticated) return
+    const owner = user?.id
+    if (!isAuthenticated || !owner || !currentChat?.id || currentChat.userId !== owner) return
+    const chatId = currentChat.id
+    const visit = activeVisitRef.current
+    const identity = authSessionSignal()
+    const session = retrySignalRef.current
+    const sameVisit = () => !!session && !session.aborted && !identity.aborted &&
+      currentUserIdRef.current === owner && activeVisitRef.current === visit &&
+      latestSelectedChatIdRef.current === chatId && currentChatRef.current?.id === chatId &&
+      currentChatRef.current.userId === owner && !streamControllersRef.current.has(chatId) &&
+      !historyReadsRef.current.has(chatId)
+    if (!sameVisit() || currentChatRef.current?.messages !== currentChat.messages) return
+    const listed = chatsRef.current.find(chat => chat?.id === chatId && chat.userId === owner)
 
     try {
-      await apiClient.clearChat(currentChat.id)
-
-      // Empty messages array — the chat surface re-renders the
-      // empty-state hero (greeting + example prompt chips) instead of
-      // a pre-seeded assistant turn the user never asked for. Matches
-      // Claude.ai's "clear chat" UX where the canvas resets fully.
-      const clearedChat = {
-        ...currentChat,
-        title: "Nuevo chat",
-        messages: [],
-        updatedAt: new Date().toISOString(),
-      }
-
-      setCurrentChat(clearedChat)
-      setChats((prev) => prev.filter(chat => chat && chat.id).map((chat) =>
-        chat.id === currentChat.id ? clearedChat : chat
-      ))
-      setUploadedFiles([]) // Clear uploaded files
+      const cleared = await apiClient.clearChat(chatId)
+      if (!cleared || !sameVisit() || currentChatRef.current?.messages !== currentChat.messages) return
+      // Only the history was cleared. The unsent draft and uploads are
+      // independent and the user may have changed them while waiting.
+      const updatedAt = new Date().toISOString()
+      const empty = (chat: Chat): Chat => ({ ...chat, title: "Nuevo chat", messages: [], updatedAt })
+      setCurrentChat(prev => sameVisit() && prev?.id === chatId && prev.userId === owner &&
+        prev.messages === currentChat.messages ? empty(prev) : prev)
+      if (listed) setChats(prev => sameVisit() ? prev.map(chat => chat === listed ? empty(chat) : chat) : prev)
     } catch (error) {
       console.error("Failed to clear chat:", error)
     }
-  }, [currentChat, isAuthenticated])
+  }, [currentChat, isAuthenticated, setCurrentChat, user?.id])
 
   // Rename used by the /agentes header title menu. Patches the sidebar
   // list and the open chat optimistically, then persists and re-syncs the
@@ -3265,20 +3515,31 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       }
       return false
     }
-  }, [isAuthenticated])
+  }, [isAuthenticated, setCurrentChat])
 
   const deleteChat = useCallback(
     async (chatId: string): Promise<boolean> => {
-      if (!isAuthenticated) return false
+      const owner = currentUserIdRef.current
+      const session = retrySignalRef.current
+      if (!isAuthenticated || !chatId || !owner || !session || session.aborted) return false
+      const identity = authSessionSignal()
+      const current = () => !session.aborted && !identity.aborted && owner === currentUserIdRef.current
 
       const wasCurrentChat = currentChatRef.current?.id === chatId
       discardActiveStreamForChat(chatId, { notifyBackend: true })
 
       try {
         await apiClient.deleteChat(chatId)
+        if (!current()) return false
+        historyReadsRef.current.delete(chatId)
+        if (latestSelectedChatIdRef.current === chatId) {
+          activeVisitRef.current = null
+          latestSelectedChatIdRef.current = null
+        }
         setChats((prev) => prev.filter((chat) => chat.id !== chatId))
         setCurrentChat(prev => (prev?.id === chatId ? null : prev))
-        if (wasCurrentChat) {
+        if (wasCurrentChat && currentChatRef.current?.id === chatId && !latestSelectedChatIdRef.current) {
+          uploadNavigation.cancel()
           try { localStorage.removeItem('currentChatId') } catch { /* ignore storage failures */ }
           setUploadedFiles([])
         } else {
@@ -3292,20 +3553,21 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       } catch (error) {
         console.error("Failed to delete chat:", error)
         return false
+      } finally {
+        // Even a failed DELETE must respect the separate intent to stop.
+        if (current()) retryPendingDiscard(chatId, owner)
       }
     },
-    [discardActiveStreamForChat, isAuthenticated],
+    [discardActiveStreamForChat, isAuthenticated, uploadNavigation, setCurrentChat],
   )
 
+  const reviewingTurns = useRef(new Set<TurnReview>())
+  const mediaDeliveryRefreshesRef = useRef(new Set<string>());
 
   const regenerateMessageImpl = async (messageId?: string) => {
     // Per-chat guard (NOT the global isLoading aggregate): regenerating in an
     // idle chat must work even while another chat streams in the background.
-    if (!currentChat || activeStreamingChatIdsRef.current.has(currentChat.id)) return;
-    if (!isActiveCatalogSelection(selectedModel, availableModels)) {
-      toast.error('No hay modelos activos. Activa uno desde Administración e inténtalo de nuevo.');
-      return;
-    }
+    if (!currentChat || streamControllersRef.current.has(currentChat.id)) return;
 
     let targetAiMessageIndex = -1;
 
@@ -3327,6 +3589,140 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
+    const targetAssistant = currentChat.messages[targetAiMessageIndex];
+    // A document is an independently owned receipt. Only a reviewed new turn
+    // may generate another version. Also guard keyboard / programmatic callers.
+    if (isDocumentReply(targetAssistant)) {
+      toast.info("Revisa la instrucción del documento para solicitar otra copia.")
+      return
+    }
+    if (targetAssistant.turnReview) {
+      // Never fall through to deletion or another POST, including when this
+      // action is invoked by a shortcut or a stale event after navigation.
+      const ticket = targetAssistant.turnReview
+      const owner = currentUserIdRef.current
+      const chatId = currentChat.id
+      if (!owner || owner !== String(user?.id) || ticket.mode !== "history" || reviewingTurns.current.has(ticket)) return
+      const initial = currentReview(ticket, owner, currentChatRef.current)
+      if (!initial) return
+      const session = authSessionSignal()
+      const draft = getPendingTurn(chatId, initial.receipt.key, owner)
+      const eligible = () => !session.aborted && currentUserIdRef.current === owner &&
+        Boolean(currentReview(ticket, owner, currentChatRef.current))
+      reviewingTurns.current.add(ticket)
+      try {
+        const response = await apiClient.getChat(chatId, { signal: session, cache: 'no-store', readOnly: true })
+        const loaded = response?.chat ?? response
+        const latest = currentChatRef.current
+        if (!latest || !eligible()) return
+        const review = currentReview(ticket, owner, latest)
+        const recovered = recoverReviewedTurn(ticket, owner, latest, loaded)
+        if (!review || !recovered) {
+          toast.info("Aún no hay una respuesta confirmada para este mensaje.")
+          return
+        }
+        if (draft?.content === review.receipt.prompt) {
+          clearPendingTurn(chatId, review.receipt.key, { ownerId: owner, expected: draft })
+        }
+        setCurrentChat(prev => prev && currentUserIdRef.current === owner ?
+          recoverReviewedTurn(ticket, owner, prev, loaded) ?? prev : prev)
+        setChats(prev => currentUserIdRef.current !== owner ? prev : prev.map(chat =>
+          chat.id === chatId ? recoverReviewedTurn(ticket, owner, chat, loaded) ?? chat : chat))
+      } catch {
+        if (eligible()) toast.error("No se pudo comprobar el historial. Puedes volver a consultarlo.")
+      } finally {
+        reviewingTurns.current.delete(ticket)
+      }
+      return
+    }
+    if (targetAssistant.contextRetry) {
+      // A rejected prefetch did not persist the question or run tools.
+      // Retry that send rather than deleting the rest of the conversation.
+      const ticket = targetAssistant.contextRetry
+      const owner = currentUserIdRef.current
+      if (!owner || owner !== String(user?.id) || currentChatRef.current?.id !== currentChat.id ||
+          pendingStopsRef.current.has(currentChat.id)) return
+      const draft = getPendingTurn(currentChat.id, ticket.key, owner)
+      const original = checkContextRetry(ticket, draft, {
+        owner, chatId: currentChat.id, messages: currentChat.messages, revision: composerRevision(owner),
+      })
+      if (!original || !draft || !canReplayComposerRequest(owner, original.envelope)) {
+        toast.info("El pedido cambió o dejó de ser el último. Revisa la pregunta y envíala como mensaje nuevo.")
+        return
+      }
+      if (isTurnLeasedByAnotherTab(currentChat.id, ticket.key, owner) ||
+          apiClient.isGenerateTurnInFlight(ticket.key, currentChat.id)) {
+        toast.info("Esta pregunta ya está en curso.")
+        return
+      }
+      try {
+        // This retry always enters the original /ai/generate path. Never
+        // route to a document or media endpoint based on a stored intent.
+        await addMessage(draft.content, original.fileIds, currentChat, true, "text", {
+          reusePending: true, preserveComposerAttachments: true,
+          accessRevision: original.revision, requestEnvelope: original.envelope,
+          streamId: original.streamId, idempotencyKey: ticket.key,
+        })
+      } catch {
+        toast.error("No se pudo reintentar. Revisa la pregunta y los permisos del chat.")
+      }
+      return
+    }
+    if (isQuoteTurn(targetAssistant)) return
+    const targetMetadata = parseMessageMetadata(targetAssistant.metadata);
+    const targetTask = parseAgentTaskContent(targetAssistant.content);
+    // A follow-up folded into that job («Anotado: …») acknowledged it too:
+    // regenerating would ask a text model to answer it with no transcript.
+    // A copy in another chat (a branch, a saved share) owns no job: it regenerates.
+    const isMediaHandoff = targetMetadata.mediaDeliveryCopy !== true && ((typeof targetMetadata.mediaDeliveryHandoff === 'string'
+      && targetMetadata.mediaDeliveryHandoff.trim().length > 0)
+      || (typeof targetMetadata.mediaDeliveryAmended === 'string' && targetMetadata.mediaDeliveryAmended.trim().length > 0)
+      || targetMetadata.stoppedReason === 'media_delivery_handoff'
+      || targetMetadata.stoppedReason === 'media_delivery_amended'
+      || (targetTask.done && !targetTask.error
+        && (targetTask.stoppedReason === 'media_delivery_handoff' || targetTask.stoppedReason === 'media_delivery_amended')));
+    if (isMediaHandoff) {
+      // This answer acknowledged a durable job; it was not the transcript.
+      // Deleting it (and later turns) then calling /ai/generate loses the
+      // delivery context and asks a text model to invent a replacement.
+      // Refresh the origin chat instead: the same job owns its final files.
+      const chatId = currentChat.id;
+      if (mediaDeliveryRefreshesRef.current.has(chatId)) return;
+      mediaDeliveryRefreshesRef.current.add(chatId);
+      try {
+        const response = await apiClient.getChat(chatId);
+        if (!response?.chat || response.chat.id !== chatId) throw new Error('chat_refresh_unavailable');
+        const freshChat = response.chat;
+        setCurrentChat(prev => prev?.id === chatId ? mergeChatPreservingUserMessages(freshChat, prev) : prev);
+        setChats(prev => prev.map(chat => chat.id === chatId ? mergeChatPreservingUserMessages(freshChat, chat) : chat));
+        if (currentChatRef.current?.id === chatId) {
+          // Only a job that still runs keeps the request: once it was
+          // delivered, failed or stopped («Detener»), nothing else arrives.
+          const jobId = [targetMetadata.mediaDeliveryHandoff, targetMetadata.mediaDeliveryAmended]
+            .find((value): value is string => typeof value === 'string' && value.trim().length > 0)?.trim() || '';
+          const stillPending = pendingMediaDeliveries(Array.isArray(freshChat.messages) ? freshChat.messages : [])
+            .some(delivery => !jobId || delivery.deliveryId === jobId);
+          if (stillPending) {
+            toast.info('Conversación actualizada. Se conserva la solicitud de transcripción sin reiniciar el trabajo.');
+          } else {
+            toast.info('Esa transcripción ya terminó o se detuvo. Si la necesitas, pídela de nuevo.');
+          }
+        }
+      } catch {
+        if (currentChatRef.current?.id === chatId) {
+          toast.error('No se pudo actualizar la conversación. Tu solicitud de transcripción se conserva; puedes volver a intentarlo.');
+        }
+      } finally {
+        mediaDeliveryRefreshesRef.current.delete(chatId);
+      }
+      return;
+    }
+
+    if (!isActiveCatalogSelection(selectedModel, availableModels)) {
+      toast.error('No hay modelos activos. Activa uno desde Administración e inténtalo de nuevo.');
+      return;
+    }
+
     const targetUserMessageIndex = targetAiMessageIndex - 1;
     if (targetUserMessageIndex < 0 || currentChat.messages[targetUserMessageIndex].role !== 'USER') {
       console.error("Could not find the corresponding user message.");
@@ -3334,6 +3730,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     }
 
     const originalUserMessage = currentChat.messages[targetUserMessageIndex];
+    // Standard regeneration deletes later messages and re-routes the prompt.
+    // Recovery above may only replay the unchanged, scoped envelope.
+    if (isQuoteTurn(originalUserMessage)) return
     const nextRegenerationAttempt = getRegenerationAttempt(currentChat.messages[targetAiMessageIndex]) + 1;
 
     // Keep only messages up to (and including) the user message we want to regenerate from
@@ -3356,9 +3755,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     devLog('Messages to delete from backend:', messagesToDelete.length);
     devLog('Original total messages:', currentChat.messages.length);
 
-    setIsLoading(true);
     const streamId = safeUUID();
     const controller = new AbortController();
+    const traceSession = authSessionSignal()
     const isRegenerationCancelled = () => (
       controller.signal.aborted || pendingStopsRef.current.has(currentChat.id)
     );
@@ -3372,10 +3771,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     // Own the Stop controller before the first destructive await. A user can
     // press Stop while a slow delete is in flight; the post-await fence below
     // then prevents the generation request and every late UI mutation.
-    setCurrentStreamId(streamId);
-    setIsStreaming(true);
-    setPendingStopSynced(false, currentChat.id);
-    abortControllerRef.current = controller;
     markChatStreaming(currentChat.id, streamId, controller);
     bg.register(currentChat.id, currentChat.title || 'Chat', controller);
 
@@ -3397,26 +3792,18 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       if (!cancelled) {
         console.error('Error deleting messages from backend:', error);
         toast.error('Failed to delete previous messages. Please try again.');
-        bg.fail(currentChat.id, (error as any)?.message || 'delete failed');
+        bg.fail(currentChat.id, (error as any)?.message || 'delete failed', controller);
       } else {
-        bg.cancel(currentChat.id);
+        bg.cancel(currentChat.id, controller);
       }
-      markChatIdle(currentChat.id, streamId);
-      setIsLoading(false);
-      setIsStreaming(false);
-      setCurrentStreamId(null);
-      if (abortControllerRef.current === controller) abortControllerRef.current = null;
+      markChatIdle(currentChat.id, streamId, controller);
       return;
     }
 
     // STEP 2: Update UI state and start regeneration
     if (isRegenerationCancelled()) {
-      bg.cancel(currentChat.id);
-      markChatIdle(currentChat.id, streamId);
-      setIsLoading(false);
-      setIsStreaming(false);
-      setCurrentStreamId(null);
-      if (abortControllerRef.current === controller) abortControllerRef.current = null;
+      bg.cancel(currentChat.id, controller);
+      markChatIdle(currentChat.id, streamId, controller);
       return;
     }
 
@@ -3434,7 +3821,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     // Update chat to include messages before regeneration + new placeholder
     setCurrentChat(prev => {
       if (isRegenerationCancelled()) return prev;
-      if (!prev) return null;
+      if (prev?.id !== currentChat.id) return prev;
       const newState = {
         ...prev,
         messages: [...messagesBeforeRegeneration, aiMessagePlaceholder]
@@ -3470,13 +3857,15 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         setSelectedModel(regenCatalogModel.name);
         if (regenCatalogModel.provider) setSelectedProivder(regenCatalogModel.provider);
       }
+      const trace = traceTarget(currentChat.id, aiMessagePlaceholder.id, controller.signal, traceSession)
       throwIfRegenerationCancelled();
+      chatRequests.current.add(controller)
       await apiClient.generateAIStream(
         {
           provider: regenCatalogModel.provider,
           model: regenCatalogModel.name,
           reasoningEffort: selectedEffort,
-          ...composerGenerateFlags(),
+          ...composerGenerateFlags(user?.id),
           prompt: originalUserMessage.content,
           ...mentionPayloadForGenerate(originalUserMessage.content),
           chatId: currentChat.id,
@@ -3492,7 +3881,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         (chunk) => {
           // Keep the background-streams partialContent truthful so the
           // sidebar spinner / "chats en progreso" pill reflect reality.
-          bg.appendChunk(currentChat.id, chunk);
+          bg.appendChunk(currentChat.id, chunk, { controller });
           // Check if we should stop processing chunks
           if (controller.signal.aborted || pendingStopsRef.current.has(currentChat.id)) {
             return;
@@ -3501,59 +3890,33 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         },
         async () => {
           // onClose: Stop loading only if not manually stopped
+          if (streamBuffersRef.current.get(currentChat.id) !== regenBuffer) return
           regenBuffer.flush();
           regenBuffer.dispose();
           streamBuffersRef.current.delete(currentChat.id);
           // Mark the background stream as done so the sidebar spinner
           // clears (GC'd ~12s later in background-streams-context).
-          bg.complete(currentChat.id);
+          bg.complete(currentChat.id, controller);
           if (!controller.signal.aborted && !pendingStopsRef.current.has(currentChat.id)) {
             devLog('Regeneration completed successfully');
-            markChatIdle(currentChat.id, streamId);
-            pendingStopsRef.current.delete(currentChat.id);
-            setIsLoading(false);
-            setIsStreaming(false);
-            setCurrentStreamId(null);
-            abortControllerRef.current = null;
+            markChatIdle(currentChat.id, streamId, controller);
 
-            // Delayed ID sync — same pattern as addMessage onClose.
-            // The backend may still be persisting the regenerated turn.
-            const regenChatId = currentChat?.id;
-            if (regenChatId) {
-              const syncIds = async (attempt = 1) => {
-                if (isStreamingRef.current) return;
-                try {
-                  const freshChat = await apiClient.getChat(regenChatId);
-                  setCurrentChat(prev => {
-                    if (!prev || prev.id !== regenChatId || isStreamingRef.current) return prev;
-                    return mergeChatPreservingUserMessages(freshChat.chat, prev);
-                  });
-                  setChats(prevChats =>
-                    prevChats.filter(chat => chat && chat.id).map(chat =>
-                      chat.id === regenChatId ? mergeChatPreservingUserMessages(freshChat.chat, chat) : chat
-                    )
-                  );
-                } catch {
-                  if (attempt < 3) {
-                    setTimeout(() => syncIds(attempt + 1), 2000 * attempt);
-                  }
-                }
-              };
-              setTimeout(() => syncIds(), 2000);
-            }
+            syncCompletedTurn(currentChat.id, controller)
           }
         },
         (error: any) => {
           // onError: Handle error only if not manually stopped
+          if (streamBuffersRef.current.get(currentChat.id) !== regenBuffer) return
           regenBuffer.flush();
           regenBuffer.dispose();
           streamBuffersRef.current.delete(currentChat.id);
+          markChatIdle(currentChat.id, streamId, controller)
           // Mirror the failure into BackgroundStreams so the sidebar
           // pill leaves the "streaming" state instead of spinning forever.
           if (isRegenerationCancelled()) {
-            bg.cancel(currentChat.id);
+            bg.cancel(currentChat.id, controller);
           } else {
-            bg.fail(currentChat.id, error?.message || 'stream failed');
+            bg.fail(currentChat.id, error?.message || 'stream failed', controller);
           }
           if (!controller.signal.aborted && !pendingStopsRef.current.has(currentChat.id)) {
             console.error("Streaming failed during regeneration:", error);
@@ -3587,7 +3950,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                 if (!prevChat) return prevChat;
                 const errorMessages = prevChat.messages.map((msg) => {
                   if (msg.id === aiMessagePlaceholder.id) {
-                    return finalizeAssistantPlaceholder(msg, { error: failureText });
+                    return finalizeAssistantPlaceholder(msg, { error: failureText, turnReview: reviewForFailure(describeGenerateFailure(error).kind, error) });
                   }
                   return msg;
                 });
@@ -3595,48 +3958,20 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               });
             }
 
-            setIsLoading(false);
-            setIsStreaming(false);
-            setCurrentStreamId(null);
-            abortControllerRef.current = null;
           }
         },
         controller.signal, // Pass the abort signal
         {
-          ...createReasoningHandlers({
-            setChat: setCurrentChat,
-            messageId: aiMessagePlaceholder.id,
-            isCancelled: () => controller.signal.aborted || pendingStopsRef.current.has(currentChat.id),
-            conversationId: currentChat.id,
-          }),
-          ...createActivityHandlers({
-            setChat: setCurrentChat,
-            messageId: aiMessagePlaceholder.id,
-            isCancelled: () => controller.signal.aborted || pendingStopsRef.current.has(currentChat.id),
-          }),
+          ...createReasoningHandlers(trace),
+          ...createActivityHandlers(trace),
           ...createAgentTraceHandlers({
-            setChat: setCurrentChat,
-            messageId: aiMessagePlaceholder.id,
-            isCancelled: () => controller.signal.aborted || pendingStopsRef.current.has(currentChat.id),
-            conversationId: currentChat.id,
+            onNavigate: emitComputerNavigate, onMemoryChange: refreshOwnMemory,
+            ...trace,
           }),
-          onReplace: (replacement) => {
-            if (pendingStopsRef.current.has(currentChat.id)) {
-              return;
-            }
-            regenBuffer.dispose();
-            streamBuffersRef.current.delete(currentChat.id);
-            setCurrentChat((prevChat) => {
-              if (!prevChat) return prevChat;
-              const updatedMessages = prevChat.messages.map((msg) => {
-                if (msg.id === aiMessagePlaceholder.id) {
-                  return { ...msg, content: replacement };
-                }
-                return msg;
-              });
-              return { ...prevChat, messages: updatedMessages };
-            });
-          },
+          onTurnStopped: () => markStreamStopped(currentChat.id, aiMessagePlaceholder.id, regenBuffer),
+          onReplace: (replacement) => replaceStreamContent(
+            currentChat.id, aiMessagePlaceholder.id, controller, regenBuffer, replacement,
+          ),
         }
       );
 
@@ -3645,21 +3980,18 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       if (!cancelled) console.error("Regeneration failed:", error);
       // Defensive: if generateAIStream throws before onError fires, the
       // buffer would otherwise stay alive and flush into a stale tree.
-      streamBuffersRef.current.get(currentChat.id)?.dispose();
-      streamBuffersRef.current.delete(currentChat.id);
+      if (streamControllersRef.current.get(currentChat.id)?.controller === controller) {
+        streamBuffersRef.current.get(currentChat.id)?.dispose()
+        streamBuffersRef.current.delete(currentChat.id)
+      }
       // Ensure the background stream leaves the "streaming" state even
       // when the failure bypasses the onError callback.
       if (cancelled) {
-        bg.cancel(currentChat.id);
+        bg.cancel(currentChat.id, controller);
       } else {
-        bg.fail(currentChat.id, (error as any)?.message || 'stream failed');
+        bg.fail(currentChat.id, (error as any)?.message || 'stream failed', controller);
       }
-      markChatIdle(currentChat.id, streamId);
-      if (!cancelled) pendingStopsRef.current.delete(currentChat.id);
-      setIsLoading(false);
-      setIsStreaming(false);
-      setCurrentStreamId(null);
-      if (abortControllerRef.current === controller) abortControllerRef.current = null;
+      markChatIdle(currentChat.id, streamId, controller);
     }
   };
 
@@ -3676,7 +4008,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const editAndRegenerate = useCallback(async (messageId: string, newContent: string, files?: any[]) => {
     // Per-chat guard (NOT the global isLoading aggregate): editing in an idle
     // chat must work even while another chat streams in the background.
-    if (!currentChat || activeStreamingChatIdsRef.current.has(currentChat.id)) return;
+    if (!currentChat || streamControllersRef.current.has(currentChat.id)) return;
     if (!isActiveCatalogSelection(selectedModel, availableModels)) {
       toast.error('No hay modelos activos. Activa uno desde Administración e inténtalo de nuevo.');
       return;
@@ -3686,6 +4018,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     if (messageIndex === -1) return;
 
     const originalMessage = currentChat.messages[messageIndex];
+    // Document revisions belong to a new versioned turn. Never delete the
+    // old reply or rewrite the prompt before a verified edit is accepted.
+    if (originalMessage.role !== 'USER' || isQuoteTurn(originalMessage) || documentRevision(originalMessage, newContent)) return;
     const messagesUpToEdit = currentChat.messages.slice(0, messageIndex);
     const updatedFiles = files ?? originalMessage.files;
 
@@ -3712,23 +4047,18 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     };
 
     // Update UI state in one go to prevent race conditions
-    setCurrentChat(prev => prev ? { ...prev, messages: [...messagesUpToEdit, updatedUserMessage, aiMessagePlaceholder] } : null);
-    setIsLoading(true);
-    setIsStreaming(true);
-    setPendingStopSynced(false, currentChat.id);
+    setCurrentChat(prev => prev?.id === currentChat.id ? { ...prev, messages: [...messagesUpToEdit, updatedUserMessage, aiMessagePlaceholder] } : prev);
     const streamId = safeUUID();
-    setCurrentStreamId(streamId);
 
     // Create new AbortController for edit and regeneration
     const controller = new AbortController();
-    abortControllerRef.current = controller;
+    const traceSession = authSessionSignal()
 
     // Register this chat as actively streaming so the UI lights up the
     // thinking placeholder (animated SVG) and the stop-chat button —
     // same path the normal send flow uses via markChatStreaming.
     markChatStreaming(currentChat.id, streamId, controller);
     bg.register(currentChat.id, currentChat.title || 'Chat', controller);
-    setPendingStopSynced(false, currentChat.id);
     const isEditRegenerationCancelled = () => (
       controller.signal.aborted || pendingStopsRef.current.has(currentChat.id)
     );
@@ -3751,108 +4081,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         ),
       });
 
-      const parsedFiles = typeof updatedUserMessage.files === 'string'
-        ? JSON.parse(updatedUserMessage.files)
-        : updatedUserMessage.files;
-
-      // Documento adjunto + verbo de edición → mismo camino del editor de
-      // documentos que el envío normal. El stream genérico respondería con
-      // el gate de aclaración ("¿qué formato quieres?") y la instrucción de
-      // edición se perdería — exactamente el bug de "reenviar" reportado.
-      const editFilesArr: any[] = Array.isArray(parsedFiles) ? parsedFiles : [];
-      const editFileIds = collectMessageFileIds(parsedFiles);
-      const editHasDocAttachment = editFilesArr.some((f: any) => {
-        const name = String(f?.name || f?.originalName || f?.filename || '');
-        const mime = String(f?.mimeType || f?.type || '');
-        return /\.(docx?|xlsx?|pptx?|pdf|txt|md|csv)$/i.test(name)
-          || /(wordprocessingml|spreadsheetml|presentationml|msword|ms-excel|ms-powerpoint|pdf|text\/)/i.test(mime);
-      });
-      const editVerbHay = `${newContent} ${newContent.replace(/([a-zA-Z])\1+/g, '$1')}`;
-      const editLooksLikeDocEdit = /\b(agrega\w*|a[ñn]ad\w*|borr\w*|elimin\w*|quit\w*|reemplaz\w*|complet\w*|rellen\w*|llen\w*|edit\w*|modific\w*|corrig\w*|insert\w*|cambi\w*|actualiz\w*)\b/i.test(editVerbHay);
-      if (editHasDocAttachment && editLooksLikeDocEdit && editFileIds.length) {
-        let docFinalMsg: any = null;
-        let docStage = 'Editando documento';
-        let docPct = 0;
-        let docActivity: ActivityStep[] = [];
-        const renderDocProgress = () => {
-          setCurrentChat((prev) => {
-            if (isEditRegenerationCancelled()) return prev;
-            if (!prev) return prev;
-            const msgs = prev.messages.map((m: any) =>
-              m.id === aiMessagePlaceholder.id
-                ? { ...m, content: '', progressStage: docStage, progressPct: docPct, activityLog: docActivity }
-                : m
-            );
-            return { ...prev, messages: msgs };
-          });
-        };
-        throwIfEditRegenerationCancelled();
-        renderDocProgress();
-        try {
-          await apiClient.generateDocStream(
-            { prompt: newContent, chatId: currentChat.id, files: editFileIds },
-            (ev: any) => {
-              if (controller.signal.aborted) return;
-              if (ev.type === 'stage') {
-                docStage = ev.label || docStage;
-                docPct = typeof ev.pct === 'number' ? ev.pct : docPct;
-                if (ev.tool || ev.callId) docActivity = appendActivity(docActivity, ev);
-                renderDocProgress();
-              } else if (ev.type === 'final') {
-                docFinalMsg = ev.assistantMessage || {
-                  id: aiMessagePlaceholder.id,
-                  role: 'ASSISTANT',
-                  content: ev.content || 'Listo.',
-                  files: ev.file ? [ev.file] : [],
-                };
-                if (docFinalMsg?.files?.[0] && ev.file?.dataUrl) {
-                  docFinalMsg.files[0] = { ...docFinalMsg.files[0], dataUrl: ev.file.dataUrl };
-                }
-              } else if (ev.type === 'error') {
-                docFinalMsg = ev.assistantMessage || {
-                  id: aiMessagePlaceholder.id,
-                  role: 'ASSISTANT',
-                  content: `No pude editar el documento: ${ev.error || 'error desconocido'}.`,
-                  files: [],
-                };
-              }
-            },
-            { signal: controller.signal },
-          );
-        } catch (err: any) {
-          if (err?.name === 'AbortError' || isEditRegenerationCancelled()) throw err;
-          docFinalMsg = docFinalMsg || {
-            id: aiMessagePlaceholder.id,
-            role: 'ASSISTANT',
-            content: `No pude editar el documento: ${err?.message || 'error de red'}.`,
-            files: [],
-          };
-        }
-        throwIfEditRegenerationCancelled();
-        if (docFinalMsg) {
-          const deliveredDoc = docActivity.length
-            ? { ...docFinalMsg, activityLog: finalizeActivity(docActivity), thinkingEndedAt: Date.now() }
-            : docFinalMsg;
-          setCurrentChat((prev) => {
-            if (isEditRegenerationCancelled()) return prev;
-            if (!prev) return prev;
-            const msgs = prev.messages.map((m: any) =>
-              m.id === aiMessagePlaceholder.id ? { ...deliveredDoc, id: deliveredDoc.id || aiMessagePlaceholder.id } : m
-            );
-            return { ...prev, messages: msgs };
-          });
-        }
-        markChatIdle(currentChat.id, streamId);
-        // Release the background-streams entry — the doc-edit branch is a
-        // terminal exit that also registered a streaming entry at line ~2633.
-        bg.complete(currentChat.id);
-        setIsLoading(false);
-        setIsStreaming(false);
-        setCurrentStreamId(null);
-        abortControllerRef.current = null;
-        pendingStopsRef.current.delete(currentChat.id);
-        return;
-      }
+      const parsedFiles = parseMessageFiles(updatedUserMessage.files);
 
       // Per-frame buffer (edit-and-regenerate path) — per-chat.
       throwIfEditRegenerationCancelled();
@@ -3880,13 +4109,15 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         setSelectedModel(editCatalogModel.name);
         if (editCatalogModel.provider) setSelectedProivder(editCatalogModel.provider);
       }
+      const trace = traceTarget(currentChat.id, aiMessagePlaceholder.id, controller.signal, traceSession)
       throwIfEditRegenerationCancelled();
+      chatRequests.current.add(controller)
       await apiClient.generateAIStream(
         {
           provider: editCatalogModel.provider,
           model: editCatalogModel.name,
           reasoningEffort: selectedEffort,
-          ...composerGenerateFlags(),
+          ...composerGenerateFlags(user?.id),
           prompt: newContent,
           ...mentionPayloadForGenerate(newContent),
           chatId: currentChat.id,
@@ -3901,7 +4132,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         (chunk) => {
           // Keep the background-streams partialContent truthful so the
           // sidebar spinner / "chats en progreso" pill reflect reality.
-          bg.appendChunk(currentChat.id, chunk);
+          bg.appendChunk(currentChat.id, chunk, { controller });
           // Check if we should stop processing chunks
           if (controller.signal.aborted || pendingStopsRef.current.has(currentChat.id)) {
             return;
@@ -3910,55 +4141,32 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         },
         async () => {
           // Only complete if not manually stopped
+          if (streamBuffersRef.current.get(currentChat.id) !== editBuffer) return
           editBuffer.flush();
           editBuffer.dispose();
           streamBuffersRef.current.delete(currentChat.id);
           // Mark the background stream as done so the sidebar spinner
           // clears (GC'd ~12s later in background-streams-context).
-          bg.complete(currentChat.id);
+          bg.complete(currentChat.id, controller);
           if (!controller.signal.aborted && !pendingStopsRef.current.has(currentChat.id)) {
-            markChatIdle(currentChat.id, streamId);
-            pendingStopsRef.current.delete(currentChat.id);
-            setIsLoading(false);
-            setIsStreaming(false);
-            setCurrentStreamId(null);
-            abortControllerRef.current = null;
+            markChatIdle(currentChat.id, streamId, controller);
 
-            // Delayed ID sync — same pattern as addMessage/regenerateMessage onClose.
-            const editChatId = currentChat.id;
-            const syncIds = async (attempt = 1) => {
-              if (isStreamingRef.current) return;
-              try {
-                const freshChat = await apiClient.getChat(editChatId);
-                setCurrentChat(prev => {
-                  if (!prev || prev.id !== editChatId || isStreamingRef.current) return prev;
-                  return mergeChatPreservingUserMessages(freshChat.chat, prev);
-                });
-                setChats(prevChats =>
-                  prevChats.filter(chat => chat && chat.id).map(chat =>
-                    chat.id === editChatId ? mergeChatPreservingUserMessages(freshChat.chat, chat) : chat
-                  )
-                );
-              } catch {
-                if (attempt < 3) {
-                  setTimeout(() => syncIds(attempt + 1), 2000 * attempt);
-                }
-              }
-            };
-            setTimeout(() => syncIds(), 2000);
+            syncCompletedTurn(currentChat.id, controller)
           }
         },
         (error: any) => {
           // Only handle error if not manually stopped
+          if (streamBuffersRef.current.get(currentChat.id) !== editBuffer) return
           editBuffer.flush();
           editBuffer.dispose();
           streamBuffersRef.current.delete(currentChat.id);
+          markChatIdle(currentChat.id, streamId, controller)
           // Mirror the failure into BackgroundStreams so the sidebar
           // pill leaves the "streaming" state instead of spinning forever.
           if (isEditRegenerationCancelled()) {
-            bg.cancel(currentChat.id);
+            bg.cancel(currentChat.id, controller);
           } else {
-            bg.fail(currentChat.id, error?.message || 'stream failed');
+            bg.fail(currentChat.id, error?.message || 'stream failed', controller);
           }
           if (!controller.signal.aborted && !pendingStopsRef.current.has(currentChat.id)) {
             console.error("Streaming failed during regeneration:", error);
@@ -3992,7 +4200,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                 if (!prevChat) return prevChat;
                 const errorMessages = prevChat.messages.map((msg) => {
                   if (msg.id === aiMessagePlaceholder.id) {
-                    return finalizeAssistantPlaceholder(msg, { error: failureText });
+                    return finalizeAssistantPlaceholder(msg, { error: failureText, turnReview: reviewForFailure(describeGenerateFailure(error).kind, error) });
                   }
                   return msg;
                 });
@@ -4000,82 +4208,48 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               });
             }
 
-            markChatIdle(currentChat.id, streamId);
-            setIsLoading(false);
-            setIsStreaming(false);
-            setCurrentStreamId(null);
-            abortControllerRef.current = null;
-            pendingStopsRef.current.delete(currentChat.id);
+            markChatIdle(currentChat.id, streamId, controller);
           }
         },
         controller.signal, // Pass the abort signal
         {
-          ...createReasoningHandlers({
-            setChat: setCurrentChat,
-            messageId: aiMessagePlaceholder.id,
-            isCancelled: () => controller.signal.aborted || pendingStopsRef.current.has(currentChat.id),
-            conversationId: currentChat.id,
-          }),
-          ...createActivityHandlers({
-            setChat: setCurrentChat,
-            messageId: aiMessagePlaceholder.id,
-            isCancelled: () => controller.signal.aborted || pendingStopsRef.current.has(currentChat.id),
-          }),
+          ...createReasoningHandlers(trace),
+          ...createActivityHandlers(trace),
           ...createAgentTraceHandlers({
-            setChat: setCurrentChat,
-            messageId: aiMessagePlaceholder.id,
-            isCancelled: () => controller.signal.aborted || pendingStopsRef.current.has(currentChat.id),
-            conversationId: currentChat.id,
+            onNavigate: emitComputerNavigate, onMemoryChange: refreshOwnMemory,
+            ...trace,
           }),
-          onReplace: (replacement) => {
-            if (pendingStopsRef.current.has(currentChat.id)) {
-              return;
-            }
-            editBuffer.dispose();
-            streamBuffersRef.current.delete(currentChat.id);
-            setCurrentChat((prevChat) => {
-              if (!prevChat) return prevChat;
-              const updatedMessages = prevChat.messages.map((msg) => {
-                if (msg.id === aiMessagePlaceholder.id) {
-                  return { ...msg, content: replacement };
-                }
-                return msg;
-              });
-              return { ...prevChat, messages: updatedMessages };
-            });
-          },
+          onTurnStopped: () => markStreamStopped(currentChat.id, aiMessagePlaceholder.id, editBuffer),
+          onReplace: (replacement) => replaceStreamContent(
+            currentChat.id, aiMessagePlaceholder.id, controller, editBuffer, replacement,
+          ),
         }
       );
     } catch (error) {
       const cancelled = isEditRegenerationCancelled() || (error as any)?.name === 'AbortError';
       if (!cancelled) console.error("Failed to edit and regenerate:", error);
-      streamBuffersRef.current.get(currentChat.id)?.dispose();
-      streamBuffersRef.current.delete(currentChat.id);
+      if (streamControllersRef.current.get(currentChat.id)?.controller === controller) {
+        streamBuffersRef.current.get(currentChat.id)?.dispose()
+        streamBuffersRef.current.delete(currentChat.id)
+      }
       // Ensure the background stream leaves the "streaming" state even
       // when the failure bypasses the onError callback.
       if (cancelled) {
-        bg.cancel(currentChat.id);
+        bg.cancel(currentChat.id, controller);
       } else {
-        bg.fail(currentChat.id, (error as any)?.message || 'stream failed');
+        bg.fail(currentChat.id, (error as any)?.message || 'stream failed', controller);
       }
-      markChatIdle(currentChat.id, streamId);
-      if (!cancelled) pendingStopsRef.current.delete(currentChat.id);
-      setIsLoading(false);
-      setIsStreaming(false);
-      setCurrentStreamId(null);
-      if (abortControllerRef.current === controller) abortControllerRef.current = null;
+      markChatIdle(currentChat.id, streamId, controller);
       if (!cancelled) {
         // Revert UI state only for a real failure. Stop already rendered a
         // terminal marker and must not be overwritten by this late catch.
-        setCurrentChat(prev => prev ? { ...prev, messages: currentChat.messages } : null);
+        setCurrentChat(prev => prev?.id === currentChat.id ? { ...prev, messages: currentChat.messages } : prev);
         toast.error("No se pudo regenerar la respuesta.");
       }
     }
-    // pendingStop is a boolean state read inside the regen loop; the
-    // latest closure is captured at call time, so listing it would
-    // re-create the callback on every keystroke that flips the flag.
+    // Turn callbacks use refs for cancellation and controller ownership.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentChat, user, isLoading, selectProvider, selectedModel, availableModels, selectChat, setCurrentChat, setIsLoading, setIsStreaming, setCurrentStreamId, markChatStreaming, markChatIdle]);
+  }, [currentChat, user, isLoading, selectProvider, selectedModel, availableModels, selectChat, setCurrentChat, markChatStreaming, markChatIdle, markStreamStopped, replaceStreamContent, syncCompletedTurn, traceTarget]);
 
   const pollVideoStatus = useCallback((
     operationId: string,
@@ -4142,7 +4316,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       pollController?.stop();
       pollingRegistry.clear(operationId);
       options?.signal?.removeEventListener('abort', onAbort);
-      setIsLoading(false);
+      setMediaLoading(false);
       options?.onSettled?.(status, payload);
     };
 
@@ -4240,7 +4414,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     const videoCatalog = resolveCatalogModel(options?.model || selectedModel, availableModels, selectProvider);
     const model = videoCatalog.name;
 
-    setIsLoading(true);
+    setMediaLoading(true);
     try {
       const baseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000/api';
       const backendBaseUrl = baseUrl.replace('/api', '');
@@ -4275,10 +4449,14 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       });
 
       // 2) Kick off video generation with files and image URL
+      const targetDuration = options?.targetDuration && options.targetDuration > duration
+        ? Math.min(300, Math.round(options.targetDuration))
+        : undefined
       const videoResponse = await apiClient.generateVideo({
         prompt,
         aspect_ratio: aspectRatio,
         duration,
+        ...(targetDuration ? { target_duration: targetDuration } : {}),
         resolution,
         audio,
         chatId: activeChat.id,
@@ -4331,7 +4509,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       console.error("❌ Failed to generate video:", error);
       throw error;
     } finally {
-      setIsLoading(false);
+      setMediaLoading(false);
       setUploadedFiles([]); // Clear uploaded files after processing
     }
     // Auth transport intentionally omitted — apiClient reads the latest
@@ -4343,7 +4521,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     const activeChat = chat || currentChat;
     if (!activeChat || !user || !isAuthenticated) return;
 
-    setIsLoading(true);
+    setMediaLoading(true);
     try {
       // Create user message first
       await apiClient.addMessage(activeChat.id, {
@@ -4384,7 +4562,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       toast.error(error.message || 'Failed to start thesis generation');
       throw error;
     } finally {
-      setIsLoading(false);
+      setMediaLoading(false);
     }
     // pollThesisStatus is defined just below — adding it here would
     // be a use-before-define. We use the latest closure (recreated
@@ -4571,7 +4749,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       },
       clear: (timer) => clearTimeout(timer),
     });
-  }, [pollingRegistry]);
+  }, [pollingRegistry, setCurrentChat]);
 
   const updateMessageInChat = useCallback((messageId: string, newContent: string) => {
     setCurrentChat(prevChat => {
@@ -4589,7 +4767,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         messages: updatedMessages
       }
     })
-  }, [])
+  }, [setCurrentChat])
 
   // ────────────────────────────────────────────────────────────────
   // Context split (task #57). The provider still owns all state in a
@@ -4637,18 +4815,22 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => { resetChatsRef.current = resetChats }, [resetChats])
   const stableCreateNewChat = useCallback(((...args: Parameters<typeof createNewChat>) =>
     createNewChatRef.current(...args)) as typeof createNewChat, [])
-  const stableSelectChat = useCallback((chatId: string) => selectChatRef.current(chatId), [])
+  const stableSelectChat = useCallback((chatId: string, onReady?: ChatVisitReady) => selectChatRef.current(chatId, onReady), [])
   const stableDeleteChat = useCallback((chatId: string) => deleteChatRef.current(chatId), [])
   const stableRenameChat = useCallback((chatId: string, title: string) => renameChatRef.current(chatId, title), [])
   const stableLoadMoreChats = useCallback(() => loadMoreChatsRef.current(), [])
   const stableResetChats = useCallback(() => resetChatsRef.current(), [])
 
+  // Do not expose a previous account's list for the render before the
+  // identity effect clears it, even to consumers outside the sidebar.
+  const showList = Boolean(isAuthenticated && user?.id && String(user.id) === listedOwner)
   const chatListValue = useMemo<ChatListContextType>(() => ({
-    chats,
-    pagination,
-    hasMoreChats,
+    chats: showList ? chats : [],
+    pagination: showList ? pagination : null,
+    hasMoreChats: showList && hasMoreChats,
     isLoadingMore,
     isLoadingChats: isLoadingChatList,
+    retryChatList: showList && failedListSession && !failedListSession.aborted ? retryChatList : undefined,
     currentChatId,
     currentChatTitle,
     setCurrentChat,
@@ -4660,7 +4842,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     resetChats: stableResetChats,
     getCurrentChatSnapshot,
   }), [
-    chats, pagination, hasMoreChats, isLoadingMore, isLoadingChatList,
+    showList, chats, pagination, hasMoreChats, isLoadingMore, isLoadingChatList, failedListSession, retryChatList,
     currentChatId, currentChatTitle,
     setCurrentChat, stableSelectChat, stableDeleteChat, stableRenameChat, stableCreateNewChat,
     stableLoadMoreChats, stableResetChats, getCurrentChatSnapshot,
@@ -4706,9 +4888,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     refreshModels,
     uploadedFiles,
     setUploadedFiles,
+    getUploadSignal: uploadNavigation.signal,
   }), [
     selectedModel, setSelectedModel, selectedEffort, setSelectedEffort, selectProvider, setSelectedProivder,
-    availableModels, refreshModels, uploadedFiles, setUploadedFiles,
+    availableModels, refreshModels, uploadedFiles, setUploadedFiles, uploadNavigation,
   ])
 
   return (
@@ -4734,16 +4917,17 @@ interface ChatListContextType {
   hasMoreChats: boolean
   isLoadingMore: boolean
   isLoadingChats: boolean
+  retryChatList?: () => void
   /** Only the id/title summary of the active chat — full object lives
    *  in CurrentChatContext so token streams don't re-render the sidebar. */
   currentChatId: string | null
   currentChatTitle: string | null
   setCurrentChat: React.Dispatch<React.SetStateAction<Chat | null>>
-  selectChat: (chatId: string) => void
+  selectChat: (chatId: string, onReady?: ChatVisitReady) => void
   deleteChat: (chatId: string) => Promise<boolean> | boolean
   renameChat: (chatId: string, title: string) => Promise<boolean>
   createNewChat: ChatContextType["createNewChat"]
-  loadMoreChats: () => Promise<void>
+  loadMoreChats: () => Promise<ChatPageResult>
   resetChats: () => void
   /** Read the current chat without subscribing — useful for rare
    *  click handlers (e.g. exporting) that need messages on demand. */
@@ -4785,6 +4969,7 @@ interface ModelsFilesContextType {
   refreshModels: () => void | Promise<void>
   uploadedFiles: any[]
   setUploadedFiles: React.Dispatch<React.SetStateAction<any[]>>
+  getUploadSignal?: UploadSignal
 }
 
 const ChatListContext = createContext<ChatListContextType | undefined>(undefined)
@@ -4856,6 +5041,7 @@ export function useChat(): ChatContextType {
     setChatType: current.setChatType,
     uploadedFiles: mf.uploadedFiles,
     setUploadedFiles: mf.setUploadedFiles,
+    getUploadSignal: mf.getUploadSignal,
     regenerateLastMessage: current.regenerateLastMessage,
     regenerateMessage: current.regenerateMessage,
     editAndRegenerate: current.editAndRegenerate,

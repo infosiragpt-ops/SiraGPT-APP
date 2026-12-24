@@ -25,6 +25,10 @@ async function generateAutoDocument({
   emit,
 } = {}) {
   if (!policy || policy.mode === 'chat_only') return null;
+  const owner = task?.userId;
+  if (typeof owner !== 'string' || !owner || owner.trim() !== owner) {
+    throw Object.assign(new Error('No se pudo confirmar la cuenta del documento.'), { code: 'missing_artifact_owner' });
+  }
   const format = policy.format || 'docx';
   const template = policy.template || 'business';
   const complexity = policy.complexity || 'standard';
@@ -36,23 +40,32 @@ async function generateAutoDocument({
     payload: { format, template, mode: policy.mode },
   });
 
+  // A completed answer (including a transcript) is the actual document
+  // body. Keep it separate from the brief. Sending it through another
+  // generation pass can omit facts, tables or the end of a recording.
+  const body = typeof finalText === 'string' ? finalText.trim() : '';
+  const useBody = ['docx', 'pdf', 'md', 'markdown', 'html'].includes(format)
+    && !require('../document-followup-context').INTERNAL.isDocumentDeliveryBoilerplate(body);
   const result = await runAdvancedDocumentPipeline({
-    prompt: documentPrompt({ goal, finalText, policy }),
+    prompt: useBody ? (goal || 'Documento') : documentPrompt({ goal, finalText, policy }),
+    suppliedContent: useBody ? body : undefined,
     format,
     template,
     complexity,
     outputDir: path.join(os.tmpdir(), 'siragpt-agent-documents'),
     maxRepairAttempts: 2,
+    storeByCaller: true,
     signal,
   });
 
+  signal?.throwIfAborted?.();
   const mime = result.artifact?.mime || EXTENSION_TO_MIME[format] || 'application/octet-stream';
   const filename = result.artifact?.filename || `siragpt_document.${format}`;
   const artifact = saveArtifact({
     filename,
     base64: result.buffer.toString('base64'),
     mime,
-    ownerUserId: task.userId,
+    ownerUserId: owner,
     chatId: task.chatId,
     validation: result.validation,
   });
@@ -67,7 +80,7 @@ async function generateAutoDocument({
         type: 'quality_gate',
         gate: 'preview',
         passed: false,
-        summary: `Preview no disponible: ${err.message}`,
+        summary: 'Vista previa no disponible.',
       });
     }
   }
@@ -84,8 +97,9 @@ async function generateAutoDocument({
     label: `Validación ${format.toUpperCase()}`,
     passed: Boolean(result.validation?.passed),
     score: result.validation?.overallScore ?? null,
-    summary: result.validation?.passed
-      ? 'Documento verificado antes de entregar.'
+    summary: result.plan?.draft ? 'Plantilla editable con datos pendientes de completar.'
+      : result.validation?.passed
+      ? 'Archivo comprobado antes de la entrega.'
       : 'Documento generado con advertencias de validación.',
     payload: gatePayload,
   });
@@ -107,6 +121,7 @@ async function generateAutoDocument({
       sizeBytes: artifact.sizeBytes,
       downloadUrl: artifact.downloadUrl,
       previewHtml,
+      ...(result.plan?.draft ? { draft: true } : {}),
       validation: result.validation,
     },
   });

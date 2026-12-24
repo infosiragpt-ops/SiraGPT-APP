@@ -140,6 +140,7 @@ export function resolveBackendHealthUrls(endpoint = "/health"): string[] {
     process.env.BACKEND_INTERNAL_URL,
     process.env.SIRAGPT_INTERNAL_API_URL,
     process.env.NEXT_PUBLIC_API_URL,
+    process.env.SIRA_DOCKER_HEALTH_ORIGIN,
     "http://127.0.0.1:5000",
     "http://127.0.0.1:5050",
   ]

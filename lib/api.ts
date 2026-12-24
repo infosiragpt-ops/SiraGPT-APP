@@ -1,4 +1,5 @@
 // Frontend API client for backend integration
+import { readGenerateReplay, replayPosition, type GenerateReplay } from "./generate-replay"
 import { fetchResumeHeaders, streamSseJson, freshGenerateHeaders, clampDeepSeekModel } from "./sse-client"
 import {
   GENERATE_STREAM_CONNECT_MS,
@@ -9,11 +10,15 @@ import {
   withTimeout,
 } from "./sse-idle"
 import { sanitizeFetchHeaders } from "./fetch-sanitize"
-import { emitComputerNavigate, sanitizeNavigateUrl } from "./computer-navigate"
+import { emitComputerNavigate } from "./computer-navigate"
+import { publicLink } from "./chat/browser-reader"
+import { automaticMemoryRestricted } from "./chat/automatic-memory"
 import {
   authenticatedFetch,
   blockAuthRefresh,
+  COOKIE_SESSION_NOTICE,
   clearAuthRefreshBlock,
+  authSessionSignal,
   captureAuthSession,
   invalidateAuthSession,
   isAuthSessionCurrent,
@@ -36,7 +41,12 @@ import type {
   SystemIssueStatus,
 } from "./admin/system-issues-types"
 import { safeUUID } from "./safe-uuid"
+import { streamDocument } from "./document-stream"
+import { streamDocumentEdit, type DocumentEditStreamEvent, type PendingDocumentEdit } from "./document-edit-stream"
+export type { DocumentEditStreamEvent } from "./document-edit-stream"
 import { pinGenerateRequest } from "./chat/catalog-model"
+import { findPendingTurnMatch } from "./pending-messages"
+import { confirmedTurnPair } from "./chat/turn-review"
 import {
   decideEmptyGenerateStreamAction,
   isSseKeepaliveComment,
@@ -87,6 +97,9 @@ export type MemoryConsolidationReport = {
   reverted: boolean
   revertedAt?: string
   snapshotSize: number
+  canRevert?: boolean
+  partial?: boolean
+  failedBatches?: number
 }
 
 export { getNormalizedApiBaseUrl, getSameOriginApiBaseUrl } from "./api-base-url"
@@ -173,9 +186,26 @@ export type AgentTaskPointer = {
   displayGoal?: string | null
   updatedAt?: string | null
 }
+export type PendingDocumentEditSnapshot = {
+  userMessageId: string
+  assistantMessageId: string
+  streamId: string
+  idempotencyKey: string
+  startedAt: number
+  budgetMs: number
+  elapsedMs: number
+  stopping: boolean
+  trace?: {
+    activityTrace?: Array<Record<string, unknown>>
+    omitted?: number
+    durationMs?: number
+    terminal?: string
+  } | null
+}
 export type ChatPendingStreamEnvelope = {
   ok: boolean
   pending: Record<string, unknown> | null
+  documentEdit?: PendingDocumentEditSnapshot | PendingDocumentEdit | null
   activeTasks: AgentTaskPointer[]
   latestTask: AgentTaskPointer | null
 }
@@ -315,7 +345,14 @@ export type SkillsDiscoverResponse = {
 
 export type SkillDetail = ChatSkillSummary & { body: string; enabled?: boolean }
 
-export type GenerateStreamRequest = { provider: string; model: string; prompt: string; chatId?: string; files?: string[], streamId: string, regenerate?: boolean, regenerationAttempt?: number, codingWorkspace?: boolean, disableAgentic?: boolean, enableWebGrounding?: boolean, webGroundingQuery?: string, webSearchMode?: string, reasoningEffort?: string, permission?: string, idempotencyKey?: string, mentionedApps?: string[], pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; skills?: string[]; timeZone?: string }
+/**
+ * What a message wants with a picture: a new one, a change of the one in view,
+ * both a picture and words, words about it, or nothing to do with it.
+ */
+export type PictureIntent = "draw" | "edit" | "both" | "about" | "words"
+export type PictureVerdict = { kind: PictureIntent; pictureId?: string | null }
+
+export type GenerateStreamRequest = { provider: string; model: string; prompt: string; chatId?: string; files?: string[], streamId: string, regenerate?: boolean, regenerationAttempt?: number, codingWorkspace?: boolean, workspaceMode?: "chat" | "coding", disableAgentic?: boolean, disableWebSearch?: boolean, codeReviewProjectId?: string, readingExcerpts?: true, enableWebGrounding?: boolean, webGroundingQuery?: string, webSearchMode?: string, reasoningEffort?: string, permission?: string, idempotencyKey?: string, mentionedApps?: string[], pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; pictureIntent?: string; skills?: string[]; timeZone?: string }
 
 /**
  * The browser's IANA time zone, or undefined when Intl cannot tell (some
@@ -345,6 +382,8 @@ export type GenerateStreamError = Error & {
    * the partial answer the user is reading.
    */
   contentDelivered?: boolean
+  /** The server may already have performed an action, even without a text token. */
+  agentActivity?: boolean
 }
 
 function decorateGenerateError(error: Error, decision: GenerateFailureDecision): GenerateStreamError {
@@ -381,6 +420,20 @@ function withGenerateFailure(error: unknown): GenerateStreamError {
   const decision = describeGenerateFailure(error)
   if (!isHumanErrorCopy(base.message)) base.message = decision.userMessage
   return decorateGenerateError(base, decision)
+}
+
+function memoryCondition(revision?: string, owner?: string): HeadersInit | undefined {
+  if (revision === undefined && owner === undefined) return undefined
+  const headers: Record<string, string> = {}
+  if (revision !== undefined) {
+    if (!/^[a-f0-9]{32}$/.test(revision)) throw new Error("invalid_memory_revision")
+    headers["If-Match"] = `"memory-${revision}"`
+  }
+  if (owner !== undefined) {
+    if (typeof owner !== "string" || !owner.trim() || owner.length > 256) throw new Error("invalid_memory_owner")
+    headers["X-Memory-Account"] = encodeURIComponent(owner)
+  }
+  return headers
 }
 
 /**
@@ -436,10 +489,25 @@ function settledOrAborted(promise: Promise<unknown>, signal?: AbortSignal | null
   })
 }
 
+// The caller may supply the same turn key in unrelated chats. Never put
+// account tokens in the map key. Token rotation preserves the session epoch.
+function generateFlightKey(turnKey: string, chatId?: string | null): string {
+  return JSON.stringify([captureAuthSession().epoch, chatId || null, turnKey])
+}
+
 // One network loop per generate turn key in this tab: a second caller with
 // the same idempotency key waits for the first to settle, so the browser
 // never has two POSTs for one turn in flight at once.
 const generateTurnFlights = createKeyedSingleFlight<void>()
+// Only retain a marker on the flight, never the other caller's content.
+const agentFlights = new WeakSet<Promise<void>>()
+const pendingResumeFlights = new WeakSet<Promise<void>>()
+
+// The server authenticates the opaque stream id against user and chat.
+// A replay may advance the position, never switch streams.
+function generateCursorOwner(cursor?: string | null): string | null {
+  return cursor?.match(/^([^:\s]+):\d+$/)?.[1] ?? null
+}
 
 function getResponseHeader(response: Response | { headers?: { get?: (name: string) => string | null } }, name: string): string | null {
   try {
@@ -568,6 +636,10 @@ function isExpectedMissingChat(args: {
 }
 
 export type WebSource = {
+  readerIndex?: number
+  urlWithheld?: boolean
+  contextIncluded?: boolean
+  truncated?: boolean
   title: string
   url: string
   snippet?: string
@@ -576,6 +648,7 @@ export type WebSource = {
 }
 
 export type WebSourcesPayload = {
+  readerCoverage?: import("./chat/reader-sources").ReaderCoverage
   provider?: string
   query?: string
   elapsedMs?: number
@@ -666,12 +739,31 @@ export type ResearchTemplateRecord = {
 
 export type FileVersionRecord = {
   id: string
+  artifactId?: string
   version: number
   filename: string
   summary?: string | null
   validationPassed: boolean
   createdAt: string
   downloadUrl?: string | null
+}
+
+export type FileVersionHistory = {
+  fileId: string
+  latestVersion?: number
+  versions: FileVersionRecord[]
+  restoreReceipt?: { versionId: string; sourceVersionId: string } | null
+}
+
+export type FileRestoreRequest = {
+  requestId: string
+  expectedVersion: number
+}
+
+export type FileRestoreResult = {
+  sourceVersion: number
+  version: FileVersionRecord
+  reused?: boolean
 }
 
 export type ResearchSavedSearchRecord = {
@@ -757,6 +849,7 @@ export type AgentSearchSummary = {
 }
 export type AgentPermissionRequestEvent = {
   type: 'permission_request'
+  allowChatScope?: boolean
   seq: number
   blockIndex: number
   id: string
@@ -768,6 +861,7 @@ export type AgentPermissionRequestEvent = {
 }
 export type AgentPermissionResolvedEvent = {
   type: 'permission_resolved'
+  permissionId?: string
   seq: number
   blockIndex: number
   id: string
@@ -777,6 +871,7 @@ export type AgentPermissionResolvedEvent = {
 }
 export type AgentDoneEvent = {
   type: 'agent_done'
+  status?: "completed" | "failed" | "interrupted"
   seq: number
   blockIndex?: number
   steps?: number
@@ -1081,7 +1176,23 @@ export function parseRequestBriefPayload(raw: unknown): RequestBriefPayload | nu
   }
 }
 
+export type PersistedTurnRead = {
+  attempts?: number
+  /** Only a heartbeat races the next live SSE data. Commit a confirmed
+   * receipt only if that read wins while this turn is still active. */
+  signal?: AbortSignal
+  defer?: (commit: () => boolean) => void
+}
+
 type AIStreamOptions = {
+  /** The composer owns this send. Only its authenticated cursor may reconnect. */
+  fromComposerQueue?: boolean
+  /** Local-only scope for an authenticated degraded-stream history read. */
+  queuedOwnerId?: string
+  /** This turn is now resume-only. This is not a completion receipt. */
+  onTurnAccepted?: () => void
+  /** A history check found the turn even though its HTTP acknowledgement was lost. */
+  isTurnAccepted?: () => boolean
   // What the backend understood from this message (request-brief frame).
   onRequestBrief?: (brief: RequestBriefPayload) => void
   // The turn ended with a clarifying question: its option chips.
@@ -1090,6 +1201,8 @@ type AIStreamOptions = {
   onCodingWorkspace?: (payload: CodingWorkspacePayload) => void
   onCodingPreviewReady?: (payload: CodingPreviewPayload) => void
   onReplace?: (content: string) => void
+  /** The server sealed the partial response, including a Stop from another tab. */
+  onTurnStopped?: () => void
   onSources?: (payload: WebSourcesPayload) => void
   onMemory?: (payload: MemoryPayload) => void
   // Claude-style extended thinking. `onReasoning` receives each
@@ -1103,6 +1216,9 @@ type AIStreamOptions = {
   onToolCall?: (payload: { index: number; name?: string; argsDelta?: string }) => void
   // Agent harness: typed tool-call / permission / done frames (AgentTrace).
   onAgentEvent?: (event: AgentStreamEvent) => void
+  onAgentActivity?: () => void
+  onAgentEnd?: () => void
+  finish?: () => void
   // Claude-style live activity (tool / thinking beat). One Spanish line.
   onActivity?: (text: string, event?: { type?: string; tool?: string; label?: string }) => void
   // Real token usage (+ optional USD cost) emitted once at stream end, so a
@@ -1113,7 +1229,7 @@ type AIStreamOptions = {
   // When the model already persisted but this tab painted no tokens
   // ([DONE] / socket close), recover that row immediately. `attempts` caps
   // the chat reads of one check (the in-progress / restart waits use 1).
-  tryRecoverPersistedTurn?: (options?: { attempts?: number }) => Promise<boolean>
+  tryRecoverPersistedTurn?: (options?: PersistedTurnRead) => Promise<boolean>
 }
 
 export type GrokVoiceSessionSnapshot = {
@@ -1317,16 +1433,6 @@ export interface VoiceStudioJob {
   finishedAt: string | null;
 }
 
-export type DocumentEditStreamEvent =
-  | { type: 'start'; streamId: string }
-  | {
-      type: 'stage'; label: string; detail?: string
-      // Stage v2 (edición milimétrica): one timeline row per tool call.
-      step?: string; tool?: string; callId?: string; kind?: string; status?: string
-      description?: string; preview?: string; ok?: boolean; thumbs?: string[]
-    }
-  | { type: 'done'; ok: boolean; code?: string; content: string; files: any[]; assistantMessageId: string | null; chatId: string }
-
 const AUTH_TOKEN_STORAGE_KEY = 'auth-token';
 
 /**
@@ -1354,6 +1460,16 @@ function writeStoredAuthToken(token: string | null): void {
   }
 }
 
+// URLSearchParams(record) stringifies even an explicit undefined. Do not
+// turn an omitted category or project into a literal server-side filter.
+function listQuery(params?: Record<string, string | number | boolean | undefined>): string {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(params ?? {})) {
+    if (value != null) query.set(key, String(value))
+  }
+  return query.toString()
+}
+
 class ApiClient {
   private baseURL: string;
   private token: string | null = null;
@@ -1377,10 +1493,6 @@ class ApiClient {
   // failure closes the session and blocks new attempts for a minute.
   private _refreshBlockedUntil = 0;
   private readonly REFRESH_FAILURE_COOLDOWN_MS = 60_000;
-  private _pendingQueue: Array<{
-    resolve: (value: any) => void;
-    reject: (err: any) => void;
-  }> = [];
 
   constructor(baseURL: string) {
     this.baseURL = baseURL;
@@ -1389,7 +1501,9 @@ class ApiClient {
     this.token = readStoredAuthToken();
     if (typeof window !== "undefined") {
       window.addEventListener("storage", event => {
-        if (event.key === null || event.key === "auth-token") this.token = readStoredAuthToken();
+        if (event.key === null || event.key === "auth-token" || event.key === COOKIE_SESSION_NOTICE) {
+          this.token = readStoredAuthToken();
+        }
       });
     }
   }
@@ -1452,24 +1566,26 @@ class ApiClient {
    *     RETRY_AFTER_MAX_MS so a misbehaving server with a 1-hour
    *     Retry-After can't pin the UI for an hour.
    */
-  private async request(endpoint: string, options: RequestInit & { timeoutMs?: number; maxRetries?: number; suppressFailureLog?: boolean } = {}) {
+  private async request(endpoint: string, options: RequestInit & {
+    timeoutMs?: number; maxRetries?: number; suppressFailureLog?: boolean; timeoutThroughJson?: boolean
+  } = {}, singleDispatch = false) {
+    const { timeoutThroughJson, ...fetchOptions } = options;
     const url = `${this.baseURL}${endpoint}`;
     let requestSession = captureAuthSession();
     let authRefreshAttempted = false;
     const timeoutMs = options.timeoutMs ?? this.DEFAULT_TIMEOUT_MS;
     const callerSignal = options.signal as AbortSignal | undefined;
     const makeAbortError = () => {
-      const error = typeof DOMException !== 'undefined'
-        ? new DOMException('Request aborted', 'AbortError')
-        : new Error('Request aborted');
-      (error as any).name = 'AbortError';
+      if (typeof DOMException !== 'undefined') return new DOMException('Request aborted', 'AbortError');
+      const error = new Error('Request aborted');
+      error.name = 'AbortError';
       return error;
     };
     // Per-request retry override. Expensive, non-idempotent generations
     // (image/video) pass 0: an automatic retry of a timed-out generation
     // triples the provider spend and multiplies the user's wait — the
     // caller recovers via chat polling instead.
-    const maxRetries = options.maxRetries ?? this.MAX_RETRIES;
+    const maxRetries = singleDispatch ? 0 : (options.maxRetries ?? this.MAX_RETRIES);
 
     // Build headers once (they don't change between retries — and
     // Idempotency-Key MUST stay stable across retries for the
@@ -1538,7 +1654,7 @@ class ApiClient {
 
       try {
         const config: RequestInit = {
-          ...options,
+          ...fetchOptions,
           // Snapshot headers per attempt. The canonical `headers` object is
           // intentionally mutated after refresh (new Authorization), but each
           // fetch call should see the headers as they were at dispatch time.
@@ -1555,15 +1671,25 @@ class ApiClient {
           // the transport's own refetch doubled every attempt against a
           // server that had just asked for relief.
           retryTransient: false,
+          // A cancellable reader POST can stall before dispatch. Bind its
+          // preparation to this attempt without changing its retry policy.
+          ...(singleDispatch || (timeoutThroughJson && callerSignal && method === "POST")
+            ? { singleDispatch, csrfSignal: controller.signal } : {}),
           onTokenRefreshed: token => { this.token = token; },
         });
 
+        // A version receipt can stall after headers. Keep the attempt timer
+        // active through its JSON body and release it in finally. Other callers
+        // retain their headers-only deadline.
+        const readJson = () => {
+          if (!timeoutThroughJson) clearTimeout(timeoutId);
+          return response.json();
+        };
         // HTTP-level success (2xx)
         if (response.ok) {
-          clearTimeout(timeoutId);
           // Handle 204 No Content
           if (response.status === 204) return null;
-          return await response.json();
+          return await readJson();
         }
 
         // 429 — rate limited / quota exceeded. Honor Retry-After
@@ -1571,8 +1697,8 @@ class ApiClient {
         // intentionally branch on 429 BEFORE the generic 4xx block
         // because 429 IS retryable (unlike 400, 403, 404, 409).
         if (response.status === 429 || response.status === 503) {
-          clearTimeout(timeoutId);
           if (attempt < maxRetries) {
+            clearTimeout(timeoutId);
             const retryAfterMs = this._parseRetryAfter(getResponseHeader(response, 'retry-after'));
             const waitMs = retryAfterMs !== null
               ? Math.min(retryAfterMs, this.RETRY_AFTER_MAX_MS)
@@ -1585,7 +1711,7 @@ class ApiClient {
           }
           // Out of retries — fall through to the 4xx error path so
           // the caller sees the structured response body.
-          const errorData = await response.json().catch(() => ({ error: 'Rate limited' }));
+          const errorData = await readJson().catch(() => ({ error: 'Rate limited' }));
           const error = requestError(response.status, errorData);
           if (!options.suppressFailureLog) {
             this._reportApiFailure({
@@ -1605,6 +1731,7 @@ class ApiClient {
           // 401 — attempt token refresh once before failing
           if (
             response.status === 401 &&
+            !singleDispatch &&
             this.token &&
             !authRefreshAttempted &&
             endpoint !== '/auth/logout' &&
@@ -1626,8 +1753,7 @@ class ApiClient {
             }
           }
 
-          clearTimeout(timeoutId);
-          const errorData = await response.json().catch(() => ({ error: 'Request failed' }));
+          const errorData = await readJson().catch(() => ({ error: 'Request failed' }));
           const error = requestError(response.status, errorData);
           if (!options.suppressFailureLog) {
             this._reportApiFailure({
@@ -1643,14 +1769,13 @@ class ApiClient {
         }
 
         // 5xx — server error, retry with backoff
-        clearTimeout(timeoutId);
         lastError = new Error(`HTTP ${response.status}`);
         (lastError as any).status = response.status;
         (lastError as any).statusCode = response.status;
 
         // If it's the last attempt, try to parse the body for better error
         if (attempt === maxRetries) {
-          const errorData = await response.json().catch(() => ({ error: 'Server error' }));
+          const errorData = await readJson().catch(() => ({ error: 'Server error' }));
           lastError!.message = errorData.error || lastError!.message;
           (lastError as any).errorData = errorData;
         }
@@ -1717,10 +1842,11 @@ class ApiClient {
     return this.baseURL;
   }
 
-  private authenticatedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  private authenticatedFetch(input: RequestInfo | URL, init: RequestInit = {}, singleDispatch = false): Promise<Response> {
     return authenticatedFetch(input, init, {
       bearerToken: this._getAccessTokenSnapshot(),
       onTokenRefreshed: token => { this.token = token; },
+      ...(singleDispatch ? { singleDispatch, csrfSignal: init.signal || undefined } : {}),
     });
   }
 
@@ -1929,10 +2055,6 @@ class ApiClient {
     })) as ImpersonateEnvelope;
   }
 
-  async endImpersonation(): Promise<SuccessEnvelope> {
-    return (await this.request('/auth/end-impersonation', { method: 'POST' })) as SuccessEnvelope;
-  }
-
   // Returns CurrentUserEnvelope at runtime, but typed as `any` because the
   // local User type in auth-context narrows `id` to `string` while the
   // codegen accepts `string | number`. Callers cast at consumption sites.
@@ -1944,8 +2066,8 @@ class ApiClient {
   // Returns ChatsEnvelope at runtime — kept as `any` because consumers
   // store the result in the local Chat[] state (id: string only).
   async getChats(params?: { page?: number; limit?: number; projectId?: string; includeProjects?: boolean; includeArchived?: boolean; search?: string }): Promise<any> {
-    const query = new URLSearchParams(params as any).toString();
-    return this.request(`/chats${query ? `?${query}` : ''}`);
+    const query = listQuery(params);
+    return this.request(`/chats${query ? `?${query}` : ''}`, { timeoutThroughJson: true });
   }
 
   // Full-text search across the user's chat history (server-side Postgres
@@ -1979,15 +2101,33 @@ class ApiClient {
   // (which narrows `id` to `string`). Cycle 42 keeps these as `any` to
   // avoid a 50+ callsite refactor; revisit after the local Chat type is
   // generated from ChatResponse.
-  async createChat(data: CreateChatRequest): Promise<any> {
+  async createChat(data: CreateChatRequest, options: { fromComposerQueue?: boolean } = {}): Promise<any> {
+    const queued = options.fromComposerQueue === true
+    if (queued && !data.idempotencyKey?.trim()) throw new Error('Missing queued turn identity')
     return this.request('/chats', {
       method: 'POST',
       body: JSON.stringify(data),
-    });
+      ...(queued ? { redirect: 'error' as const, signal: authSessionSignal() } : {}),
+    }, queued);
   }
 
-  async getChat(id: string): Promise<any> {
-    return this.request(`/chats/${id}`);
+  async getChat(id: string, options?: { signal?: AbortSignal; cache?: 'no-store'; readOnly?: boolean }): Promise<any> {
+    const readOnly = options?.readOnly === true
+    if (readOnly && (!id || id === "." || id === ".." || id.length > 255 || /[/?#%\\\p{Cc}\p{Cs}]/u.test(id))) {
+      throw new Error("Invalid chat identity")
+    }
+    return this.request(`/chats/${encodeURIComponent(id)}`, {
+      signal: options?.signal, cache: options?.cache,
+      ...(readOnly ? { cache: 'no-store' as const, redirect: "error" as const, suppressFailureLog: true, timeoutThroughJson: true } : {}),
+    }, readOnly);
+  }
+
+  async getChatWorkSummary(ids: readonly string[], signal: AbortSignal): Promise<unknown> {
+    const query = new URLSearchParams({ ids: ids.join(",") })
+    return this.request("/chats/work/summary?" + query.toString(), {
+      method: "GET", signal, cache: "no-store", redirect: "error", timeoutMs: 12_000,
+      maxRetries: 0, suppressFailureLog: true, timeoutThroughJson: true,
+    }, true)
   }
 
   /**
@@ -1995,8 +2135,30 @@ class ApiClient {
    * completions, the endpoint exposes queued/running agent tasks so /chat can
    * reconnect its UI after a reload without restarting or cancelling work.
    */
-  async getChatPendingStream(chatId: string): Promise<ChatPendingStreamEnvelope> {
-    return this.request(`/chats/${encodeURIComponent(chatId)}/pending-stream`);
+  async getChatPendingStream(chatId: string, signal?: AbortSignal): Promise<ChatPendingStreamEnvelope> {
+    // Recovery already controls its own backoff. A response that stops
+    // after headers must release the queue just like a connection timeout.
+    return this.request(`/chats/${encodeURIComponent(chatId)}/pending-stream`, {
+      method: "GET", cache: "no-store", redirect: "error", signal,
+      timeoutMs: 12_000, timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true,
+    });
+  }
+
+  /**
+   * «Detener» on the transcriptions a chat handed off («te aviso aquí cuando
+   * termine»). The server closes those deliveries, stops their recordings
+   * unless another open request needs them, and leaves one line in the chat
+   * that settles the pending turn.
+   */
+  async cancelMediaDeliveries(chatId: string, deliveryIds: string[] = [], fileIds: string[] = []): Promise<{
+    ok: boolean
+    cancelled: number
+    results: Array<{ id: string; outcome: string; messageId?: string | null }>
+  }> {
+    return this.request('/media-deliveries/cancel', {
+      method: 'POST',
+      body: JSON.stringify({ chatId, ...(deliveryIds.length ? { deliveryIds } : {}), ...(fileIds.length ? { fileIds } : {}) }),
+    });
   }
 
   async updateChat(id: string, data: { title?: string; model?: string }): Promise<any> {
@@ -2012,34 +2174,17 @@ class ApiClient {
       | null;
   }
 
-  async getActiveChatRuns(): Promise<{ runs: ChatRunSummary[] }> {
-    return (await this.request('/chats/active-runs')) as { runs: ChatRunSummary[] };
-  }
-
-  async getActiveAgentTasks(): Promise<{ ok: boolean; tasks: AgentTaskPointer[] }> {
-    return (await this.request('/chats/active-tasks')) as { ok: boolean; tasks: AgentTaskPointer[] };
-  }
-
   /** Forget a single recalled memory by id (powers the "Olvidar" action). */
-  async forgetMemory(id: string): Promise<boolean> {
-    if (!id) return false;
+  async forgetMemory(id: string, signal?: AbortSignal): Promise<boolean> {
+    if (!id || signal?.aborted) return false;
     try {
-      await this.request(`/cowork/memory/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      await this.request(`/cowork/memory/${encodeURIComponent(id)}`, {
+        method: 'DELETE', signal, maxRetries: 0, suppressFailureLog: true,
+      });
       return true;
     } catch {
       return false;
     }
-  }
-
-  async getActiveChatRun(chatId: string): Promise<{ run: ChatRunSummary | null }> {
-    return (await this.request(`/chats/${chatId}/run/active`)) as { run: ChatRunSummary | null };
-  }
-
-  async cancelChatRun(chatId: string, runId: string, reason = 'user_cancel'): Promise<{ ok: boolean; run: ChatRunSummary; noop?: boolean }> {
-    return (await this.request(`/chats/${chatId}/run/${runId}/cancel`, {
-      method: 'POST',
-      body: JSON.stringify({ reason }),
-    })) as { ok: boolean; run: ChatRunSummary; noop?: boolean };
   }
 
   async pinChat(id: string, pinned: boolean): Promise<{ chat: { id: string; isPinned: boolean; pinnedAt: string | null } }> {
@@ -2063,12 +2208,6 @@ class ApiClient {
       method: 'POST',
       body: JSON.stringify(data),
     });
-  }
-
-  /** Persistent app pins of a conversation (server-side source of truth). */
-  async getChatPins(chatId: string): Promise<string[]> {
-    const res = await this.request(`/chats/${chatId}/pins`, { method: 'GET' });
-    return Array.isArray(res?.pinnedAppIds) ? res.pinnedAppIds.map(String) : [];
   }
 
   /** Replace the conversation's pinned apps. Throws with { code, appId } on rejection. */
@@ -2121,39 +2260,39 @@ class ApiClient {
   }
 
   // Get shared chat content — returns shared chat payload (chat + meta).
-  async shareChatIdLink(shareId: String): Promise<{
+  async shareChatIdLink(shareId: string, signal?: AbortSignal): Promise<{
     chat?: { title?: string; [key: string]: unknown }
     chatTitle?: string
     [key: string]: unknown
   }> {
-    return (await this.request(`/public/share/${shareId}`, {
-      method: 'GET',
-      // body: JSON.stringify({}),
+    return (await this.request(`/public/share/${encodeURIComponent(shareId)}`, {
+      method: 'GET', signal, cache: 'no-store', redirect: 'error', suppressFailureLog: true,
     })) as { chat?: { title?: string; [key: string]: unknown }; chatTitle?: string; [key: string]: unknown };
   }
 
   // Get shared message content
-  async shareMessageIdLink(shareId: String): Promise<{
+  async shareMessageIdLink(shareId: string, signal?: AbortSignal): Promise<{
     chat?: { title?: string; [key: string]: unknown }
     chatTitle?: string
     [key: string]: unknown
   }> {
-    return (await this.request(`/public/share/message/${shareId}`, {
-      method: 'GET',
-      // body: JSON.stringify({}),
+    return (await this.request(`/public/share/message/${encodeURIComponent(shareId)}`, {
+      method: 'GET', signal, cache: 'no-store', redirect: 'error', suppressFailureLog: true,
     })) as { chat?: { title?: string; [key: string]: unknown }; chatTitle?: string; [key: string]: unknown };
   }
 
   // Save shared content to user's account
-  async saveSharedContent(shareType: 'message' | 'complete', shareData: any, title?: string): Promise<SuccessEnvelope & { chatId?: string | number }> {
+  async saveSharedContent(shareType: 'message' | 'complete', shareData: unknown, title?: string,
+    options?: { recipientId: string; signal: AbortSignal }): Promise<SuccessEnvelope & { chatId?: string; reused?: boolean }> {
     return (await this.request('/chats/save-shared', {
-      method: 'POST',
+      method: 'POST', signal: options?.signal, redirect: 'error', cache: 'no-store', suppressFailureLog: true,
       body: JSON.stringify({
         shareType,
         shareData,
+        recipientId: options?.recipientId,
         title
       }),
-    })) as SuccessEnvelope & { chatId?: string | number };
+    })) as SuccessEnvelope & { chatId?: string; reused?: boolean };
   }
 
   async editUserMessage(
@@ -2170,6 +2309,14 @@ class ApiClient {
 
 
   // File endpoints
+  async getUploadReceipt(intent: { key: string; chatId?: string }, signal: AbortSignal): Promise<unknown> {
+    const query = listQuery({ chatId: intent.chatId })
+    return this.request("/files/upload/receipt" + (query ? "?" + query : ""), {
+      method: "GET", headers: { "Idempotency-Key": intent.key }, cache: "no-store",
+      redirect: "error", timeoutMs: 12_000, maxRetries: 0, suppressFailureLog: true, signal,
+    }, true)
+  }
+
   /**
    * Upload files to the backend with REAL progress (XHR-based — `fetch`
    * has no upload progress events as of late-2025 Safari/Firefox).
@@ -2188,15 +2335,29 @@ class ApiClient {
     opts: {
       sourceChannel?: string
       idempotencyKey?: string
+      uploadReceipt?: { chatId?: string }
       asyncProcessing?: boolean
       onProgress?: (percent: number, loadedBytes: number, totalBytes: number) => void
       signal?: AbortSignal
+      /** Per uploaded file name: the source it was extracted from in the browser (lib/media/client-audio-extract). */
+      /**
+       * What the browser extracted, aligned with `files` (null for a file it
+       * sent as it is). See lib/media/client-audio-extract.
+       */
+      clientExtracted?: Array<Record<string, unknown> | null>
     } = {}
   ): Promise<FileUploadResponse> {
     const formData = new FormData();
-    Array.from(files).forEach((file) => formData.append('files', file));
+    // Directory-picked Files may otherwise serialize webkitRelativePath as the
+    // multipart filename. Keep the original basename; folder paths are metadata.
+    Array.from(files).forEach((file) => formData.append('files', file, file.name));
     if (opts.sourceChannel) formData.append('sourceChannel', opts.sourceChannel);
     if (opts.asyncProcessing) formData.append('asyncProcessing', '1');
+    if (opts.uploadReceipt && opts.asyncProcessing && opts.idempotencyKey) {
+      formData.append("uploadReceipt", "1")
+      if (opts.uploadReceipt.chatId) formData.append("chatId", opts.uploadReceipt.chatId)
+    }
+    if (opts.clientExtracted && opts.clientExtracted.some(Boolean)) formData.append('clientExtracted', JSON.stringify(opts.clientExtracted));
 
     const url = `${this.baseURL}/files/upload`;
     const prepared = await prepareAuthenticatedRequest(url, {
@@ -2231,11 +2392,13 @@ class ApiClient {
         } else {
           let msg = `HTTP ${xhr.status}`;
           try { msg = JSON.parse(xhr.responseText).error || msg; } catch {}
-          reject(new Error(msg));
+          // A gateway error can arrive after the server committed the files.
+          const uploadUnconfirmed = xhr.status === 0 || xhr.status >= 500 || [408, 409, 425, 499].includes(xhr.status)
+          reject(Object.assign(new Error(msg), { status: xhr.status, uploadUnconfirmed }));
         }
       };
-      xhr.onerror = () => reject(new Error('Network error during upload'));
-      xhr.ontimeout = () => reject(new Error('Upload timed out'));
+      xhr.onerror = () => reject(Object.assign(new Error('Network error during upload'), { uploadUnconfirmed: true }));
+      xhr.ontimeout = () => reject(Object.assign(new Error('Upload timed out'), { uploadUnconfirmed: true }));
       xhr.onabort = () => reject(Object.assign(new Error('Upload aborted'), { name: 'AbortError' }));
 
       if (opts.signal) {
@@ -2243,7 +2406,9 @@ class ApiClient {
           reject(Object.assign(new Error('Upload aborted'), { name: 'AbortError' }));
           return;
         }
-        opts.signal.addEventListener('abort', () => xhr.abort(), { once: true });
+        const cancel = () => xhr.abort()
+        opts.signal.addEventListener('abort', cancel, { once: true })
+        xhr.onloadend = () => opts.signal?.removeEventListener('abort', cancel)
       }
 
       xhr.send(formData);
@@ -2251,11 +2416,10 @@ class ApiClient {
   }
 
   /**
-   * Chunked, resumable upload for large media. The production edge rejects
-   * request bodies over 100 MB, so the file is announced (init), sent in
-   * ≤64 MB chunks (2-3 parallel XHR PUTs with real upload progress) and
-   * assembled by the backend (complete), which then runs the same async
-   * pipeline as `uploadFiles` and answers with the same `{ files: [...] }`.
+   * The browser announces the file (init) and sends parts of at most 8 MiB
+   * in parallel. Final assembly (complete) runs the async upload pipeline
+   * and returns the same `{ files: [...] }` as multipart. A resumed larger
+   * index uses smaller PUTs only when the status route advertises support.
    *
    * Transient failures (network, offline, 408/425/429, 5xx, a stalled
    * connection) pause the upload — up to ~45 min, woken early by `online` or
@@ -2278,8 +2442,14 @@ class ApiClient {
       parallel?: number
       /** false: do not remember/resume this upload across reloads. */
       resume?: boolean
+      /** Account, workspace and conversation only used by the local resume key. */
+      resumeScope?: string
+      /** Explicit request after the user reviewed an unconfirmed upload. */
+      createAnotherCopy?: boolean
       /** Backoff / pause budget overrides (tests, diagnostics). */
       timing?: Partial<ResumableTiming>
+      /** The audio was extracted in the browser from this source (lib/media/client-audio-extract). */
+      clientExtracted?: Record<string, unknown> | null
     } = {}
   ): Promise<FileUploadResponse> {
     const [{ CHUNKED_UPLOAD_CHUNK_BYTES, CHUNKED_UPLOAD_PARALLEL }, engine] = await Promise.all([
@@ -2298,12 +2468,15 @@ class ApiClient {
     return engine.runResumableUpload<FileUploadResponse>({
       file,
       transport,
-      chunkBytes: opts.chunkBytes || CHUNKED_UPLOAD_CHUNK_BYTES,
+      chunkBytes: Math.min(opts.chunkBytes || CHUNKED_UPLOAD_CHUNK_BYTES, CHUNKED_UPLOAD_CHUNK_BYTES),
       parallel: opts.parallel ?? CHUNKED_UPLOAD_PARALLEL,
       signal: opts.signal,
       onProgress: opts.onProgress,
       sourceChannel: opts.sourceChannel ?? null,
+      clientExtracted: opts.clientExtracted ?? null,
       resumeStore: opts.resume === false ? null : undefined,
+      resumeScope: opts.resumeScope,
+      createAnotherCopy: opts.createAnotherCopy,
       timing: {
         ...(opts.maxRetries !== undefined ? { serverErrorRetries: Math.max(0, opts.maxRetries) } : {}),
         ...(opts.timing || {}),
@@ -2311,13 +2484,8 @@ class ApiClient {
     });
   }
 
-  async getFiles(params?: { page?: number; limit?: number; type?: string }) {
-    const query = new URLSearchParams(params as any).toString();
-    return this.request(`/files${query ? `?${query}` : ''}`);
-  }
-
-  async getFilesProcessingStatus(ids: string[]): Promise<any> {
-    return this.request(`/files/processing-status?ids=${encodeURIComponent(ids.join(','))}`, { timeoutMs: 20_000, maxRetries: 0 });
+  async getFilesProcessingStatus(ids: string[], options: { signal?: AbortSignal } = {}): Promise<any> {
+    return this.request(`/files/processing-status?ids=${encodeURIComponent(ids.join(','))}`, { timeoutMs: 20_000, maxRetries: 0, signal: options.signal });
   }
 
   async retryFileProcessing(id: string): Promise<any> {
@@ -2346,15 +2514,23 @@ class ApiClient {
     return response.text();
   }
 
-  async getFileVersions(id: string): Promise<{ fileId: string; versions: FileVersionRecord[] }> {
-    return (await this.request(`/files/${encodeURIComponent(id)}/versions`)) as { fileId: string; versions: FileVersionRecord[] };
+  async getFileVersions(id: string, restoreRequestId?: string): Promise<FileVersionHistory> {
+    const query = restoreRequestId ? "?restoreRequestId=" + encodeURIComponent(restoreRequestId) : ""
+    return (await this.request(`/files/${encodeURIComponent(id)}/versions${query}`, {
+      cache: 'no-store', suppressFailureLog: true, timeoutThroughJson: true,
+    })) as FileVersionHistory
   }
 
-  async restoreFileVersion(fileId: string, versionId: string, chatId?: string): Promise<{ sourceVersion: number; version: FileVersionRecord }> {
+  async restoreFileVersion(fileId: string, versionId: string, request?: FileRestoreRequest | string): Promise<FileRestoreResult> {
+    const body = typeof request === 'string' ? { chatId: request } : request
+    // One mutation. A lost acknowledgment is checked against the file's
+    // read-only history, never by dispatching a second restore.
     return (await this.request(`/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}/restore`, {
       method: 'POST',
-      body: JSON.stringify({ chatId: chatId || undefined }),
-    })) as { sourceVersion: number; version: FileVersionRecord };
+      headers: typeof request === 'object' ? { 'Idempotency-Key': request.requestId } : undefined,
+      body: JSON.stringify(body || {}),
+      suppressFailureLog: true, timeoutThroughJson: true,
+    }, true)) as FileRestoreResult
   }
 
   // AI endpoints
@@ -2365,10 +2541,12 @@ class ApiClient {
   //   });
   // }
 
-  async stopAIStream(streamId: string, chatId?: string | null) {
+  async stopAIStream(streamId: string, chatId?: string | null, scope?: 'chat' | 'document' | 'webdev' | 'image', idempotencyKey?: string) {
     return this.request('/ai/stop-stream', {
       method: 'POST',
-      body: JSON.stringify({ streamId, ...(chatId ? { chatId } : {}) }),
+      ...(scope === 'chat' || scope === 'image' ? { timeoutMs: 6500, maxRetries: 0, suppressFailureLog: true } : {}),
+      body: JSON.stringify({ streamId, ...(chatId ? { chatId } : {}), ...(scope ? { scope } : {}),
+        ...(scope === 'chat' && idempotencyKey ? { idempotencyKey } : {}) }),
     });
   }
 
@@ -2378,11 +2556,31 @@ class ApiClient {
    * additionally whitelists the tool for the rest of the chat, `deny` feeds
    * a permission-denied tool result back to the model.
    */
-  async resolveAgentPermission(permissionId: string, decision: 'allow' | 'always_allow_in_chat' | 'deny') {
-    return this.request('/agent/permission', {
-      method: 'POST',
-      body: JSON.stringify({ permissionId, decision }),
-    });
+  async resolveAgentPermission(permissionId: string, decision: 'allow' | 'always_allow_in_chat' | 'deny',
+    options?: { singleDispatch?: boolean }): Promise<{ ok: boolean; decision: string; resumeScheduled?: boolean }> {
+    const session = options?.singleDispatch ? authSessionSignal() : null
+    try {
+      return await this.request('/agent/permission', {
+        method: 'POST', maxRetries: 0, suppressFailureLog: true,
+        ...(session ? { signal: session, redirect: "error" as const } : {}),
+        body: JSON.stringify({ permissionId, decision }),
+      }, !!session)
+    } catch (error) {
+      const failure = error as { status?: number; code?: string }
+      if (session && !session.aborted && failure?.status === 403 && failure.code === "csrf_invalid" &&
+        !this._getAccessTokenSnapshot()) {
+        // Only refresh the CSRF token for a future explicit decision.
+        void authenticatedFetch.csrfManager.getToken(true, session).catch(() => {})
+      }
+      throw error
+    }
+  }
+
+  async getAgentActivity(scope: import("./chat/agent-activity").ActionScope, signal: AbortSignal): Promise<unknown> {
+    const params = new URLSearchParams({ chatId: scope.chatId, messageId: scope.messageId })
+    return this.request('/agent-runs/' + encodeURIComponent(scope.traceId) + '/activity?' + params, {
+      method: 'GET', signal, cache: 'no-store', maxRetries: 0, timeoutMs: 10_000, suppressFailureLog: true,
+    })
   }
 
   // ── External MCP servers (agent harness) ─────────────────────────────────
@@ -2405,8 +2603,9 @@ class ApiClient {
     const qs = new URLSearchParams()
     if (params.q) qs.set('q', params.q)
     if (params.category) qs.set('category', params.category)
+    if (automaticMemoryRestricted(authSessionSignal())) qs.set('disableMemory', '1')
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
-    return this.request(`/skills/discover${suffix}`, { method: 'GET' });
+    return this.request(`/skills/discover${suffix}`, { method: 'GET', cache: 'no-store' });
   }
 
   async getSkill(name: string): Promise<{ ok: boolean; skill: SkillDetail }> {
@@ -2488,30 +2687,98 @@ class ApiClient {
     const turnKey = typeof data.idempotencyKey === 'string' && data.idempotencyKey.trim()
       ? data.idempotencyKey.trim()
       : safeUUID();
+    const session = authSessionSignal()
     data = {
       ...data,
+      ...(automaticMemoryRestricted(session) ? { disableMemory: true } : {}),
       provider: locked.provider,
       model: clampDeepSeekModel(locked.model) || locked.model,
       idempotencyKey: turnKey,
     };
+    const flightKey = generateFlightKey(turnKey, data.chatId)
+    const caller = signal
+    const linked = new AbortController()
+    const abort = () => linked.abort()
+    if (caller?.aborted || session.aborted) abort()
+    else {
+      caller?.addEventListener("abort", abort, { once: true })
+      session.addEventListener("abort", abort, { once: true })
+    }
+    signal = linked.signal
+    const reportError = (error: Error) => onError(session.aborted
+      ? Object.assign(new Error("Session changed"), { name: "AbortError", code: "session_changed", retryable: false })
+      : error)
+    // History recovery may finish after logout, even after the reader
+    // reached EOF. Never report that stale success to a new workspace.
+    let closing: Promise<void> | undefined
+    const reportClose = () => {
+      if (session.aborted) return reportError(new Error("Request aborted"))
+      if (!options.fromComposerQueue) return onClose()
+      // Keep the flight registered until a queued caller finishes its
+      // read-only check, even if a parser callback itself cannot await it.
+      closing ??= Promise.resolve(onClose())
+    }
     // Single flight per turn key in this tab: a second caller with the same
     // key (a pending replay racing the original send) waits for the first
     // network loop to settle instead of opening a parallel POST.
-    while (generateTurnFlights.has(turnKey)) {
-      const current = generateTurnFlights.get(turnKey);
-      if (current) await settledOrAborted(current, signal);
-      if (signal?.aborted) { onError(new Error('Request aborted')); return; }
+    try {
+      while (generateTurnFlights.has(flightKey)) {
+        const current = generateTurnFlights.get(flightKey);
+        if (current) await settledOrAborted(current, signal);
+        if (signal.aborted) { reportError(new Error('Request aborted')); return; }
+        if (current && (options.fromComposerQueue || agentFlights.has(current) || pendingResumeFlights.has(current))) {
+          // Don't reissue a completed/ambiguous action on behalf of a
+          // concurrent caller. Query only this caller's persisted turn.
+          const agentStarted = agentFlights.has(current);
+          if (agentStarted) options.onAgentActivity?.();
+          else if (!options.fromComposerQueue) options.onTurnAccepted?.();
+          let found = false;
+          try { found = Boolean(await options.tryRecoverPersistedTurn?.({ attempts: 1 })); } catch { /* ambiguous */ }
+          if (found && !signal?.aborted) { await onClose(); return; }
+          const uncertain = generateError('transport');
+          uncertain.retryable = false;
+          if (agentStarted) uncertain.agentActivity = true;
+          reportError(uncertain);
+          return;
+        }
+      }
+      const flight: Promise<void> = generateTurnFlights.run(
+        flightKey,
+        async () => {
+          const accepted = () => {
+            if (pendingResumeFlights.has(flight)) return;
+            pendingResumeFlights.add(flight);
+            if (!options.fromComposerQueue) options.onTurnAccepted?.();
+          };
+          await this.streamGenerateTurn(data, turnKey, onData, reportClose, reportError, signal, {
+            ...options,
+            onResumePending: accepted,
+            onAgentActivity: () => {
+              agentFlights.add(flight);
+              options.onAgentActivity?.();
+            },
+          })
+          // A lost acknowledgement can be recovered by history without
+          // another loop iteration. A waiting caller must only read its
+          // own receipt even in that case.
+          if (!options.fromComposerQueue && options.isTurnAccepted?.()) accepted();
+          if (closing) await closing
+        },
+      );
+      if (options.fromComposerQueue) pendingResumeFlights.add(flight);
+      await flight;
+    } finally {
+      caller?.removeEventListener("abort", abort)
+      session.removeEventListener("abort", abort)
+      options.finish?.();
+      options.onAgentEnd?.();
     }
-    return generateTurnFlights.run(
-      turnKey,
-      () => this.streamGenerateTurn(data, turnKey, onData, onClose, onError, signal, options),
-    );
   }
 
   /** True while this tab is already streaming the generate turn `key`. */
-  isGenerateTurnInFlight(key: string | null | undefined): boolean {
+  isGenerateTurnInFlight(key: string | null | undefined, chatId?: string | null): boolean {
     const normalized = typeof key === 'string' ? key.trim() : '';
-    return Boolean(normalized) && generateTurnFlights.has(normalized);
+    return Boolean(normalized) && generateTurnFlights.has(generateFlightKey(normalized, chatId));
   }
 
   /**
@@ -2574,11 +2841,12 @@ class ApiClient {
     onClose: () => void,
     onError: (error: Error) => void,
     signal: AbortSignal | undefined,
-    options: AIStreamOptions,
+    options: AIStreamOptions & { onResumePending: () => void },
   ): Promise<void> {
     const url = `${this.baseURL}/ai/generate`;
     const baseConfig: RequestInit = {
       method: 'POST',
+      ...(options.fromComposerQueue ? { redirect: 'error' as const } : {}),
       headers: {
         'Content-Type': 'application/json',
       },
@@ -2609,12 +2877,26 @@ class ApiClient {
     //  - Per-attempt timing is logged so we can audit recovery cost
     const MAX_CONNECT_ATTEMPTS = 5;
     let hasDeliveredAnyContent = false;
+    let hasAgentActivity = false;
+    let resumeOnly = false;
+    let replay: GenerateReplay | null = null;
+    let liveTailOnly = false;
+    const requireExistingStream = () => {
+      if (resumeOnly) return;
+      resumeOnly = true;
+      options.onResumePending();
+    };
     let lastError: any = null;
     // A fresh turn never starts from a stored cursor: resuming the PREVIOUS
     // turn's stream on a reconnect replays only its [DONE] and closes this
     // turn contentless. This turn's cursor comes from the response headers
     // and `id:` frames below.
     let lastEventId: string | null = null;
+    // The server deliberately replays the last received position inclusively.
+    // Count positions within this turn, never words. Equal adjacent tokens are
+    // valid and the server stops assigning ids beyond its bounded replay ring.
+    const consumedEvents = new Set<string>();
+    let batchBuffer = '';
     let terminalErrorDelivered = false;
     let streamFinished = false;
     // Short replies ("Hola, Luis…") used to sit in batchBuffer until [DONE],
@@ -2689,6 +2971,13 @@ class ApiClient {
           decorated.contentDelivered = true;
           decorated.retryable = false;
         }
+        if (hasAgentActivity) {
+          decorated.agentActivity = true;
+          decorated.retryable = false;
+        }
+        // A replica has confirmed that this turn exists. The durable draft
+        // must not send it afresh if the cursor or the wait budget expires.
+        if (resumeOnly) decorated.retryable = false;
         // The 10-min wait for a live turn is never started again by a replay.
         if (turnInProgressExhausted && decorated.kind === 'turn_in_progress') {
           decorated.retryable = false;
@@ -2699,6 +2988,61 @@ class ApiClient {
         String(delivered?.message || 'stream error'),
       );
       onError(delivered);
+    };
+
+    // The live owner can continue after its replay ring fills. If the
+    // socket breaks, only the persisted turn can confirm the entire answer.
+    // A correction can be shorter than the draft: replace it, never append.
+    const recoverDegradedStream = async () => {
+      requireExistingStream();
+      const chatId = data.chatId;
+      let replacement: string | undefined;
+      if (chatId && !signal?.aborted && (!hasDeliveredAnyContent || options.onReplace)) {
+        try {
+          const read = withTimeout(
+            (readSignal) => this.getChat(chatId, { signal: readSignal, ...(options.fromComposerQueue || replay ? { cache: "no-store" as const, readOnly: true } : {}) }),
+            { ms: GENERATE_STREAM_CONNECT_MS, signal, createError: () => createGenerateStreamStallError('connect') },
+          );
+          await settledOrAborted(read, signal);
+          if (!signal?.aborted) {
+            const response = await read;
+            const chat = response?.chat ?? response;
+            // No legacy stream-id fallback: both rows must carry this turn key.
+            const match = findPendingTurnMatch(chat?.messages, { idempotencyKey: turnKey });
+            if (options.fromComposerQueue) {
+              replacement = confirmedTurnPair(chat, {
+                owner: options.queuedOwnerId || "", chatId, key: turnKey, prompt: data.prompt,
+              })?.answer.content
+            } else if (chat?.id === chatId && match.hasAssistantReply) {
+              const user = chat.messages[match.userIndex];
+              const assistant = chat.messages[match.assistantIndex];
+              const metadata = typeof assistant.metadata === 'string' ? JSON.parse(assistant.metadata) : assistant.metadata;
+              const agent = typeof assistant.agentMetadata === 'string' ? JSON.parse(assistant.agentMetadata) : assistant.agentMetadata;
+              if ((user.chatId == null || user.chatId === chatId) && (assistant.chatId == null || assistant.chatId === chatId)
+                && !user.deletedAt && !assistant.deletedAt && !assistant.isError && !assistant.isStreaming
+                && !metadata?.stoppedByUser && !metadata?.error && !metadata?.modelError
+                && (agent?.status == null || agent.status === 'completed')) {
+                replacement = assistant.content;
+              }
+            }
+          }
+        } catch { /* The partial answer remains visible if history is unavailable. */ }
+      }
+      if (signal?.aborted) {
+        deliverStreamError(Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
+        return;
+      }
+      if (replacement) {
+        if (options.onReplace) options.onReplace(replacement);
+        else onData(replacement);
+        hasDeliveredAnyContent = true;
+        streamFinished = true;
+        onClose();
+        return;
+      }
+      const error = generateError('transport', 'La conexión se cortó y no pude verificar la respuesta completa. Revisa el historial de este chat.');
+      error.code = 'stream_resume_degraded';
+      deliverStreamError(error);
     };
 
     const retryDelay = (attempt: number, retryAfterMs?: number | null) =>
@@ -2730,6 +3074,9 @@ class ApiClient {
       attempt: number,
     ): Promise<'spend' | 'free' | 'recovered' | 'stop'> => {
       if (signal?.aborted || !failure.retryable) return 'stop';
+      if (options.fromComposerQueue && !generateCursorOwner(lastEventId)) {
+        return await recoverPersistedTurn() ? 'recovered' : 'stop';
+      }
       const now = Date.now();
       if (failure.kind === 'turn_in_progress') {
         turnInProgressSince ??= now;
@@ -2741,8 +3088,11 @@ class ApiClient {
         if (turnInProgressTries === 1) options.onActivity?.(TURN_IN_PROGRESS_ACTIVITY);
         // Never a tight re-POST loop: each POST parks a server follower.
         const floorMs = Math.min(15_000, 2_000 * 2 ** (turnInProgressTries - 1));
-        await sleep(retryDelay(turnInProgressTries, Math.max(failure.retryAfterMs ?? 0, floorMs)));
+        const delay = retryDelay(turnInProgressTries, Math.max(failure.retryAfterMs ?? 0, floorMs));
+        const remaining = TURN_IN_PROGRESS_MAX_WAIT_MS - (now - turnInProgressSince);
+        await sleep(resumeOnly ? Math.min(delay, remaining) : delay);
         if (signal?.aborted) return 'stop';
+        if (resumeOnly && Date.now() - turnInProgressSince >= TURN_IN_PROGRESS_MAX_WAIT_MS) return 'stop';
         if (await recoverPersistedTurn()) return 'recovered';
         return 'free';
       }
@@ -2804,19 +3154,39 @@ class ApiClient {
       connectTimedOutLastAttempt = false;
 
       try {
-        const requestHeaders = new Headers(baseConfig.headers);
+        // A negotiated replay never inherits a body, content type or redirect
+        // policy from the mutation, including on free retries or token expiry.
+        const replayRequest: GenerateReplay | null = replay;
+        const config: RequestInit = replayRequest
+          ? { method: 'GET', cache: 'no-store', redirect: 'error' }
+          : baseConfig;
+        const requestHeaders = new Headers(config.headers);
         // Leftover: fresh POST must not send Last-Event-ID (would resume a prior turn).
-        const extraHeaders = attempt === 1 ? freshGenerateHeaders() : fetchResumeHeaders(lastEventId);
+        if (loopGuard > 1 && !resumeOnly && !options.fromComposerQueue && options.isTurnAccepted?.()) {
+          requireExistingStream();
+        }
+        const extraHeaders = attempt === 1 && !hasAgentActivity && !resumeOnly ? freshGenerateHeaders() : fetchResumeHeaders(lastEventId);
+        const resumeOwner = generateCursorOwner(extraHeaders['Last-Event-ID']);
+        // No fresh POST after the first tool/permission frame, even on
+        // "free" retries that did not consume the first attempt.
+        if ((hasAgentActivity && !extraHeaders['Last-Event-ID']) || (resumeOnly && !resumeOwner)
+          || (replayRequest && replayPosition(replayRequest.owner, lastEventId) == null)) {
+          deliverStreamError(generateError('transport'));
+          return;
+        }
+        // From the first dispatch onward the queue can only read history
+        // or follow this exact stream. Even a free retry must carry its cursor.
+        if (options.fromComposerQueue) resumeOnly = true;
         for (const [key, value] of Object.entries(extraHeaders)) requestHeaders.set(key, value);
         const connectStartedAt = Date.now();
         let response: Response;
         try {
           response = await withTimeout(
-            (connectSignal) => this.authenticatedFetch(url, {
-              ...baseConfig,
+            (connectSignal) => this.authenticatedFetch(replayRequest?.url ?? url, {
+              ...config,
               headers: requestHeaders,
               signal: connectSignal,
-            }),
+            }, Boolean(replayRequest) || options.fromComposerQueue),
             {
               ms: connectMs,
               signal,
@@ -2868,19 +3238,81 @@ class ApiClient {
         // backend chargeCredits middleware) before we start streaming tokens.
         notifyFreeIaFallback(response);
 
+        // The server only opts in after accepting a personal chat turn.
+        // Keep old servers and scoped POST followers on their existing path.
+        // Once advertised, even a bad response must not trigger a fresh turn.
+        if (replayRequest || getResponseHeader(response, 'x-stream-replay') === 'get') {
+          requireExistingStream();
+          replay = readGenerateReplay(url, data.chatId, response, replayRequest);
+          if (!replay) {
+            void response.body?.cancel().catch(() => {});
+            deliverStreamError(generateError('transport'));
+            return;
+          }
+        }
         const responseStreamId = getResponseHeader(response, 'x-stream-id');
         const responseCursor = getResponseHeader(response, 'x-stream-cursor');
-        if (responseCursor) {
-          lastEventId = responseCursor;
-        } else if (responseStreamId && !lastEventId) {
-          lastEventId = `${responseStreamId}:0`;
+        const streamOwner = resumeOwner || responseStreamId || generateCursorOwner(responseCursor);
+        if (streamOwner && ((responseStreamId && responseStreamId !== streamOwner)
+          || (responseCursor && generateCursorOwner(responseCursor) !== streamOwner))) {
+          requireExistingStream();
+          void response.body?.cancel().catch(() => {});
+          deliverStreamError(generateError('transport'));
+          return;
+        }
+        // A reconnect header describes the server head, including bytes
+        // this reader has not received. Only complete frames advance our cursor.
+        if (!lastEventId) {
+          if (responseCursor) {
+            lastEventId = responseCursor;
+          } else if (responseStreamId) {
+            lastEventId = `${responseStreamId}:0`;
+          }
         }
 
         const reader = response.body?.getReader();
         if (!reader) throw new Error('Response body is not readable');
 
+        // A search or browser action can legitimately take many heartbeats.
+        // Keep reading live frames while ONE read-only receipt check runs.
+        // A comment alone neither advances the cursor nor restarts that GET.
+        type Probe = { controller: AbortController; result: Promise<boolean>; commit?: () => boolean }
+        let probe: Probe | undefined;
+        let checking = false;
+        const discardProbe = () => {
+          probe?.controller.abort();
+          probe = undefined;
+        };
+        const checkHeartbeat = () => {
+          const check = options.tryRecoverPersistedTurn;
+          if (!check || probe || checking || signal?.aborted || batchBuffer.trim() ||
+              !shouldRecoverOnKeepalive({ hasDeliveredAnyContent, streamFailed: false })) return;
+          const controller = new AbortController();
+          const { signal: pending } = controller;
+          checking = true;
+          const result = Promise.resolve().then(() => !pending.aborted && !signal?.aborted && check({
+            attempts: 1, signal: pending,
+            defer: commit => { if (probe?.controller === controller) probe.commit = commit; },
+          })).catch(() => false).finally(() => { checking = false; });
+          probe = { controller, result };
+        };
+        const nextFrame = () => {
+          const incoming = reader.read();
+          const active = probe;
+          if (!active) return incoming;
+          return Promise.race([incoming, active.result]).then(result => {
+            if (typeof result !== 'boolean') return result;
+            if (probe !== active || signal?.aborted) return incoming;
+            let accepted = result;
+            if (accepted && active.commit) {
+              try { accepted = active.commit() } catch { accepted = false }
+            }
+            discardProbe();
+            return accepted ? null : incoming;
+          });
+        };
+
         const decoder = new TextDecoder('utf-8');
-        let batchBuffer = '';
         // Sticky cross-read buffer — TCP packetization can split a single
         // SSE frame (`data: ...\n\n`) across two reader.read() calls, and
         // `[DONE]` / `replace` events arriving on the boundary used to be
@@ -2900,7 +3332,22 @@ class ApiClient {
         const batchProcessingDelay = 20;
         let lastProcessTime = Date.now();
 
+        // Replay always uses lastEventId, advanced for every accepted frame.
+        // Coalesce only uninterrupted synchronous text. Persist before any
+        // callback or yield, including an unpainted tail before the next read.
+        let pendingCursor: string | null = null;
+        const persistCursor = () => {
+          const id = pendingCursor;
+          pendingCursor = null;
+          if (!id || !data.chatId) return;
+          try {
+            if (typeof sessionStorage !== "undefined") {
+              sessionStorage.setItem(`siragpt:lastEventId:${data.chatId}`, id);
+            }
+          } catch { /* quota / private mode */ }
+        };
         const flushBatch = () => {
+          persistCursor();
           clearFlushTimer();
           if (batchBuffer.trim()) {
             onData(batchBuffer);
@@ -2911,23 +3358,39 @@ class ApiClient {
         };
 
         while (true) {
-          if (signal?.aborted) { reader.cancel(); throw new Error('Request aborted'); }
-
           let done: boolean
           let value: Uint8Array | undefined
           try {
-            ({ done, value } = await readWithIdle(() => reader.read(), {
+            if (signal?.aborted) throw new Error('Request aborted')
+            const frame = await readWithIdle(nextFrame, {
               idleMs: GENERATE_STREAM_IDLE_MS,
               signal,
-            }))
+            })
+            if (signal?.aborted) throw new Error('Request aborted')
+            if (frame === null) {
+              streamFinished = true;
+              try { void Promise.resolve(reader.cancel()).catch(() => {}) } catch { /* already closed */ }
+              onClose();
+              return;
+            }
+            ;({ done, value } = frame)
           } catch (idleErr: any) {
-            if (isGenerateStreamStall(idleErr)) {
-              try { reader.cancel() } catch { /* already closed */ }
+            discardProbe();
+            // Retain every complete frame before the transport drops, even
+            // when the 40 ms paint timer has not fired yet.
+            if (!signal?.aborted) flushBatch();
+            if (signal?.aborted || isGenerateStreamStall(idleErr)) {
+              try { void Promise.resolve(reader.cancel()).catch(() => {}) } catch { /* already closed */ }
             }
             throw idleErr
           }
           if (done) {
+            discardProbe();
             flushBatch();
+            if (liveTailOnly && !doneMessageSeen) {
+              await recoverDegradedStream();
+              return;
+            }
             if (!hasDeliveredAnyContent && options.tryRecoverPersistedTurn) {
               try {
                 if (await options.tryRecoverPersistedTurn()) {
@@ -2943,7 +3406,7 @@ class ApiClient {
               persistedAssistant: false,
               hasResumeCursor: Boolean(lastEventId),
             });
-            if (emptyAction === "close" || hasDeliveredAnyContent) {
+            if (emptyAction === "close") {
               streamFinished = true;
               onClose();
               return;
@@ -2979,14 +3442,19 @@ class ApiClient {
             return;
           }
 
-          frameBuffer += decoder.decode(value, { stream: true });
+          frameBuffer = (frameBuffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n');
           const lastBoundary = frameBuffer.lastIndexOf('\n\n');
+          // A split event already belongs to the live response. Do not
+          // replace it while waiting for the rest of its bytes.
+          if (probe && frameBuffer.slice(lastBoundary === -1 ? 0 : lastBoundary + 2).trim()) discardProbe();
           if (lastBoundary === -1) continue;
           const consumable = frameBuffer.slice(0, lastBoundary);
           frameBuffer = frameBuffer.slice(lastBoundary + 2);
           const lines = consumable.split('\n\n');
 
+          let checkOnIdle = false;
           for (const line of lines) {
+            if (signal?.aborted) break;
             const eventLines = line.split(/\r?\n/);
             let eventId: string | null = null;
             let dataLine: string | null = null;
@@ -2994,36 +3462,33 @@ class ApiClient {
             for (const eventLine of eventLines) {
               if (eventLine.startsWith('id:')) {
                 eventId = eventLine.substring(3).trim();
-              } else if (eventLine.startsWith('data: ')) {
-                dataLine = eventLine.substring(6);
+              } else if (eventLine.startsWith('data:')) {
+                dataLine = eventLine.slice(5).replace(/^ /, '');
               } else if (isSseKeepaliveComment(eventLine)) {
                 isKeepalive = true;
               }
             }
-            if (eventId) {
+            if (dataLine != null) {
+              checkOnIdle = false;
+              if (probe) discardProbe();
+            }
+            if (eventId && dataLine != null) {
+              if ((streamOwner && generateCursorOwner(eventId) !== streamOwner)
+                || (replay && replayPosition(replay.owner, eventId) == null)) {
+                persistCursor();
+                requireExistingStream();
+                flushBatch();
+                void reader.cancel().catch(() => {});
+                deliverStreamError(generateError('transport'));
+                return;
+              }
+              if (consumedEvents.has(eventId)) continue;
+              consumedEvents.add(eventId);
               lastEventId = eventId;
-              try {
-                if (typeof sessionStorage !== "undefined" && data.chatId) {
-                  sessionStorage.setItem(`siragpt:lastEventId:${data.chatId}`, eventId);
-                }
-              } catch { /* quota / private mode */ }
+              pendingCursor = eventId;
             }
             if (dataLine == null) {
-              // `: ping` keeps the socket open after persist. Recover the
-              // saved assistant now — do not wait for [DONE] + 5 reconnects.
-              if (
-                isKeepalive
-                && shouldRecoverOnKeepalive({ hasDeliveredAnyContent, streamFailed: false })
-                && options.tryRecoverPersistedTurn
-              ) {
-                try {
-                  if (await options.tryRecoverPersistedTurn()) {
-                    streamFinished = true;
-                    onClose();
-                    return;
-                  }
-                } catch { /* persist not ready yet; keep reading tokens */ }
-              }
+              if (isKeepalive) checkOnIdle = true;
               continue;
             }
             const payload = dataLine;
@@ -3043,6 +3508,10 @@ class ApiClient {
                     return;
                   }
                 } catch { /* persist poll failed; still close — [DONE] is terminal */ }
+              }
+              if (options.fromComposerQueue && !hasDeliveredAnyContent) {
+                deliverStreamError(generateError('unconfirmed'));
+                return;
               }
               const doneAction = decideEmptyGenerateStreamAction({
                 seenDone: true,
@@ -3073,15 +3542,38 @@ class ApiClient {
             }
             try {
               const jsonData = JSON.parse(payload);
+              if ((jsonData.type !== 'text_delta' && jsonData.type !== 'token')
+                || jsonData.replace || typeof jsonData.content !== 'string' || !jsonData.content) persistCursor();
+              if (jsonData.type === 'stream_resume_degraded') {
+                // A warning on the intact socket is not a terminal error.
+                liveTailOnly = true;
+                requireExistingStream();
+                continue;
+              }
+              if (jsonData.type === 'error' && jsonData.error === 'stream_resume_degraded') {
+                flushBatch();
+                void reader.cancel().catch(() => {});
+                await recoverDegradedStream();
+                return;
+              }
+              if (jsonData.type === 'turn_stopped' && jsonData.stoppedByUser === true) {
+                // Stop is terminal even with no tokens. A lost final sentinel
+                // must not turn an intentional cancellation into a new POST.
+                flushBatch();
+                streamFinished = true;
+                options.onTurnStopped?.();
+                onClose();
+                return;
+              }
               if (jsonData.replace && typeof jsonData.content === 'string') {
                 flushBatch();
                 if (options.onReplace) {
                   options.onReplace(jsonData.content);
                 }
-                // Safari can abort the first SSE after Mini finished. A
-                // duplicate_turn_replay must still deliver tokens even if
-                // onReplace no-ops on an aborted controller.
-                if (jsonData.type === 'duplicate_turn_replay' || !options.onReplace) {
+                // A replay usually sends text_delta followed by a matching
+                // snapshot. Keep Safari's onData fallback for a lone snapshot
+                // without appending a second copy to an already painted reply.
+                if (jsonData.type === 'duplicate_turn_replay' ? !hasDeliveredAnyContent : !options.onReplace) {
                   onData(jsonData.content);
                 }
                 hasDeliveredAnyContent = true;
@@ -3104,7 +3596,7 @@ class ApiClient {
                 else if (!flushTimer) {
                   flushTimer = setTimeout(() => {
                     flushTimer = null;
-                    if (!streamFinished && !terminalErrorDelivered) flushBatch();
+                    if (!streamFinished && !terminalErrorDelivered && !signal?.aborted) flushBatch();
                   }, 40);
                 }
               } else if (jsonData.type === 'github_connection_required') {
@@ -3118,9 +3610,9 @@ class ApiClient {
               } else if (jsonData.type === 'computer_navigate' && typeof jsonData.url === 'string') {
                 // A tool (transcribe_url behind a login) opened a page in the
                 // chat computer: show that panel so the user can sign in.
-                const target = sanitizeNavigateUrl(jsonData.url)
-                if (target.ok && (!jsonData.chatId || jsonData.chatId === data.chatId)) {
-                  emitComputerNavigate({ url: target.url, conversationId: data.chatId, tool: typeof jsonData.tool === 'string' ? jsonData.tool : undefined })
+                const target = publicLink(jsonData.url)
+                if (target && data.chatId && (!jsonData.chatId || jsonData.chatId === data.chatId)) {
+                  emitComputerNavigate({ url: target, conversationId: data.chatId, tool: typeof jsonData.tool === 'string' ? jsonData.tool : undefined })
                 }
                 lastProcessTime = Date.now();
               } else if (jsonData.type === 'coding_preview_ready') {
@@ -3177,6 +3669,10 @@ class ApiClient {
                 // Agent harness typed frames (tool_call_start / tool_executing /
                 // tool_result / permission_request / permission_resolved /
                 // agent_done) — ordered by seq/blockIndex in the store.
+                if (!hasAgentActivity) {
+                  hasAgentActivity = true;
+                  options.onAgentActivity?.();
+                }
                 if (options.onAgentEvent) {
                   options.onAgentEvent(jsonData as AgentStreamEvent);
                 }
@@ -3193,6 +3689,7 @@ class ApiClient {
                     query: jsonData.query,
                     elapsedMs: jsonData.elapsedMs,
                     sources: jsonData.sources,
+                    ...(jsonData.readerCoverage ? { readerCoverage: jsonData.readerCoverage } : {}),
                   });
                 }
               } else if (jsonData.type === 'memory' && Array.isArray(jsonData.items)) {
@@ -3229,13 +3726,40 @@ class ApiClient {
                     upgradeRequired: jsonData.upgradeRequired,
                   });
                   const frameError = decorateGenerateError(new Error(frameDecision.userMessage), frameDecision);
+                  // Another replica can have a durable prefix but no local
+                  // subscriber. Wait under the live-turn budget and reconnect
+                  // only to the same stream, retaining its inclusive replay ids.
+                  if (jsonData.error === 'stream_resume_pending' || frameDecision.code === 'stream_resume_pending') {
+                    requireExistingStream();
+                    void reader.cancel().catch(() => {});
+                    if (resumeOwner && !eventId && jsonData.type === 'error' && jsonData.error === 'stream_resume_pending'
+                      && (jsonData.code == null || jsonData.code === jsonData.error)
+                      && (jsonData.chatId == null || jsonData.chatId === data.chatId)
+                      && (jsonData.retryable === undefined || jsonData.retryable === true)
+                      && jsonData.status == null && frameDecision.kind === 'transport' && frameDecision.retryable) {
+                      lastError = frameError;
+                      const wait = planRetry({ ...frameDecision, kind: 'turn_in_progress' }, attempt);
+                      await settledOrAborted(wait, signal);
+                      if (signal?.aborted) {
+                        deliverStreamError(Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
+                        return;
+                      }
+                      const next = await wait;
+                      if (next === 'recovered') { streamFinished = true; onClose(); return; }
+                      if (next === 'free') { sseErrorRetry = next; break; }
+                    }
+                    deliverStreamError(frameError);
+                    return;
+                  }
                   // Explicitly retryable (capacity, restart, turn still
                   // running) and nothing painted yet: re-POST fresh. After
                   // content it is terminal.
-                  if (jsonData.retryable === true && frameDecision.retryable && !hasDeliveredAnyContent) {
+                  if (jsonData.retryable === true && frameDecision.retryable && !hasDeliveredAnyContent && !hasAgentActivity && !resumeOnly) {
                     try { await reader.cancel('retry'); } catch { /* already closed */ }
                     lastError = frameError;
                     lastEventId = null;
+                    consumedEvents.clear();
+                    batchBuffer = '';
                     const next = await planRetry(frameDecision, attempt);
                     if (next === 'recovered') { streamFinished = true; onClose(); return; }
                     if (next === 'spend' || next === 'free') {
@@ -3249,10 +3773,14 @@ class ApiClient {
                 }
               }
             } catch (e) {
+              persistCursor();
               console.warn('Failed to parse streaming data:', e);
             }
           }
+          persistCursor();
           if (retryEmptyStream || sseErrorRetry) break; // reconnect via the outer attempt loop
+          // A proxy can deliver the ping, sources and reply in one read.
+          if (checkOnIdle && !frameBuffer.trim()) checkHeartbeat();
         }
         if (sseErrorRetry === 'free') attempt--;
       } catch (error: any) {
@@ -3260,6 +3788,10 @@ class ApiClient {
         clearFlushTimer();
         if (signal?.aborted) {
           deliverStreamError(error);
+          return;
+        }
+        if (liveTailOnly) {
+          await recoverDegradedStream();
           return;
         }
 
@@ -3296,7 +3828,12 @@ class ApiClient {
         // (and mid-stream resume WITH a cursor) stay retryable.
         // User Stop (signal.aborted) already returned above. HTTP 503
         // connection_unavailable is handled in the !response.ok path.
-        if (isNetworkError && attempt < MAX_CONNECT_ATTEMPTS && (canResume || !hasDeliveredAnyContent)) {
+        if (isNetworkError && options.fromComposerQueue && !generateCursorOwner(lastEventId)) {
+          deliverStreamError(generateError('unconfirmed'));
+          return;
+        }
+        if (isNetworkError && attempt < MAX_CONNECT_ATTEMPTS && (canResume || !hasDeliveredAnyContent)
+          && (canResume || !hasAgentActivity)) {
           const delay = retryDelay(attempt);
           console.warn(`[ai-stream] network error on attempt ${attempt}/${MAX_CONNECT_ATTEMPTS}: "${error.message}" — ${canResume ? 'resuming' : 'reconnecting'} in ${delay}ms`);
           await sleep(delay);
@@ -3332,15 +3869,31 @@ class ApiClient {
       deliverStreamError(withGenerateFailure(lastError));
     }
   }
+  /** What a message wants with a picture, read by the model the person picked. Null when it did not answer. */
+  async pictureIntent(
+    data: { prompt: string; provider: string; model: string; chatId?: string; repliedId?: string; attachedIds?: string[] },
+    signal?: AbortSignal,
+  ): Promise<PictureVerdict | null> {
+    try {
+      const said = await this.request('/ai/intent/picture', {
+        method: 'POST', body: JSON.stringify(data), signal, timeoutMs: 8000, maxRetries: 0, suppressFailureLog: true,
+      });
+      return said?.kind ? said : null;
+    } catch {
+      return null;
+    }
+  }
+
   async generateImage(
-    data: { prompt: string; chatId?: string; provider: string; model: string; fileId?: string; referenceFileIds?: string[]; operation?: 'generate' | 'edit' | 'reframe'; background?: 'transparent'; aspectRatio?: string; quality?: string; imageCount?: number; selection?: { kind?: string; x: number; y: number; width: number; height: number }; maskDataUrl?: string },
+    // Without a model, the server picks an active one that can do the job.
+    data: { prompt: string; chatId?: string; streamId?: string; provider?: string; model?: string; fileId?: string; referenceFileIds?: string[]; operation?: 'generate' | 'edit' | 'reframe'; background?: 'transparent'; aspectRatio?: string; quality?: string; imageCount?: number; selection?: { kind?: string; x: number; y: number; width: number; height: number }; maskDataUrl?: string; replyToImage?: boolean },
     options: { signal?: AbortSignal } = {},
   ) {
     const timeoutMs = 210000;
     const imageRequestStartedAt = Date.now();
     const requestPromise = this.request('/ai/generate-image', {
       method: 'POST',
-      body: JSON.stringify(pinGenerateRequest(data)),
+      body: JSON.stringify(data.model ? pinGenerateRequest(data) : data),
       signal: options.signal,
       // Image generation routinely takes 60-180s (gpt-image-2, Seedream,
       // Imagen). The backend enforces its own 200s deadline and answers
@@ -3371,28 +3924,6 @@ class ApiClient {
       throw err;
     }
     return response;
-  }
-  async generateImageByImage(data: { fileId: string, prompt: string; chatId?: string, provider: string; model: string; }) {
-    const timeoutMs = 210000;
-    const imageRequestStartedAt = Date.now();
-    const requestPromise = this.request('/ai/generate-image', {
-      method: 'POST',
-      body: JSON.stringify(pinGenerateRequest(data)),
-      timeoutMs, // > backend 200s deadline; see generateImage
-      maxRetries: 0,     // non-idempotent paid generation — never auto-retry
-      suppressFailureLog: true,
-    })
-    const response = await this.resolveImageRequestWithChatRecovery(requestPromise, {
-      chatId: data.chatId,
-      sinceMs: imageRequestStartedAt,
-      timeoutMs,
-    });
-    if (response && typeof response === 'object' && (response as any).error) {
-      const err: any = new Error((response as any).error);
-      err.code = (response as any).code;
-      throw err;
-    }
-    return response
   }
 
   private async resolveImageRequestWithChatRecovery(
@@ -3786,20 +4317,6 @@ class ApiClient {
     });
   }
 
-  async createPayPalPayment(data: Pick<CreatePaymentRequest, 'plan'>) {
-    return this.request('/payments/paypal', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    });
-  }
-
-  async createMercadoPagoPayment(data: Pick<CreatePaymentRequest, 'plan'>) {
-    return this.request('/payments/mercadopago', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    });
-  }
-
   async getPayments(params?: { page?: number; limit?: number }) {
     const query = new URLSearchParams(params as any).toString();
     return this.request(`/payments${query ? `?${query}` : ''}`);
@@ -3842,26 +4359,10 @@ class ApiClient {
     })) as OrganizationInvitationAcceptResult;
   }
 
-  // User endpoints
-  async getUserProfile() {
-    return this.request('/users/profile');
-  }
-
   async updateUserProfile(data: { name?: string; email?: string; avatar?: string }) {
     return this.request('/users/profile', {
       method: 'PUT',
       body: JSON.stringify(data),
-    });
-  }
-
-  async getUserSettings() {
-    return this.request('/users/settings');
-  }
-
-  async updateUserSettings(patch: Record<string, any>) {
-    return this.request('/users/settings', {
-      method: 'PUT',
-      body: JSON.stringify(patch),
     });
   }
 
@@ -3896,93 +4397,81 @@ class ApiClient {
     return this.request('/users/chats/clear-history', { method: 'POST' });
   }
 
+  async readWeb(input: import("./chat/browser-reader").ReaderRequest, signal: AbortSignal, refresh = false): Promise<import("./chat/browser-reader").ReaderResponse> {
+    // The flag is transport-only. Older readers accept the same strict body.
+    const path = refresh && input.kind === "search" ? "/search/reader?refresh=1" : "/search/reader"
+    return this.request(path, {
+      method: "POST", body: JSON.stringify(input), signal,
+      timeoutMs: 18_000, timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true,
+    })
+  }
+
   // ── Memory document (per-user, auto-learned + editable) ──────────
-  async getMemory(): Promise<{ entries: any[]; markdown: string; stats: { total: number; byCategory: Record<string, number> } }> {
-    return this.request('/memory');
+  async getMemoryLinks(signal: AbortSignal, confirmAccount = false, owner?: string): Promise<{ links: string[]; truncated: boolean; account?: string }> {
+    return this.request(confirmAccount ? '/memory/links?confirmAccount=1' : '/memory/links', {
+      signal, headers: memoryCondition(undefined, owner), cache: 'no-store', timeoutMs: 10_000, timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true,
+    })
   }
-  async searchMemory(q: string): Promise<{ query: string; results: any[] }> {
-    return this.request(`/memory/search?q=${encodeURIComponent(q)}`);
+
+  async getMemoryStatus(owner: string): Promise<{ stats: { total: number } }> {
+    if (owner == null) throw new Error("invalid_memory_owner")
+    return this.request('/memory/status', { headers: memoryCondition(undefined, owner), cache: 'no-store', timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true })
   }
-  async addMemoryEntry(text: string, category?: string): Promise<{ entry: any }> {
-    return this.request('/memory', { method: 'POST', body: JSON.stringify({ text, category }) });
+  async getMemory(owner?: string): Promise<{ entries: any[]; markdown: string; stats: { total: number; byCategory: Record<string, number> } }> {
+    return this.request('/memory', { headers: memoryCondition(undefined, owner), cache: 'no-store', timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true });
   }
-  async updateMemoryEntry(id: string, patch: { text?: string; category?: string }): Promise<{ entry: any }> {
-    return this.request(`/memory/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) });
+  // One dispatch, including during session refresh. A missing receipt can
+  // mean the change already took effect. Let the caller reconcile by reading.
+  private async writeMemory(endpoint: string, options: RequestInit & { timeoutMs?: number }) {
+    try {
+      return await this.request(endpoint, {
+        ...options, redirect: 'error', timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true,
+      }, true);
+    } catch (cause) {
+      const error = cause as { name?: string; status?: number; code?: string; errorData?: unknown };
+      if (error.status === 0 || (error.status === 408 && !error.code) || error.name === 'SyntaxError') {
+        throw requestError(error.status ?? 502, { error: 'memory_write_unconfirmed' });
+      }
+      // The generic 5xx path retains the JSON but omits its machine code.
+      // Preserve explicit partial-clear results for the settings panel.
+      if (error.status && error.status >= 500 && error.errorData && !error.code) {
+        throw requestError(error.status, error.errorData);
+      }
+      throw cause;
+    }
   }
-  async deleteMemoryEntry(id: string): Promise<{ ok: boolean }> {
-    return this.request(`/memory/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  async addMemoryEntry(text: string, category?: string, expectedAccount?: string): Promise<{ entry: any; created?: boolean; bookmarkPreserved?: boolean }> {
+    return this.writeMemory('/memory', {
+      method: 'POST',
+      headers: memoryCondition(undefined, expectedAccount), body: JSON.stringify({ text, category }),
+    });
   }
-  async clearMemory(): Promise<{ ok: boolean }> {
-    return this.request('/memory', { method: 'DELETE' });
+  async updateMemoryEntry(id: string, patch: { text?: string; category?: string }, revision?: string, owner?: string): Promise<{ entry: any }> {
+    return this.writeMemory(`/memory/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: memoryCondition(revision, owner), body: JSON.stringify(patch),
+    });
   }
-  async getMemoryConsolidation(): Promise<{ enabled: boolean; reports: MemoryConsolidationReport[] }> {
-    return this.request('/memory/consolidation');
+  async deleteMemoryEntry(id: string, revision?: string, owner?: string): Promise<{ ok: boolean }> {
+    return this.writeMemory(`/memory/${encodeURIComponent(id)}`, {
+      method: 'DELETE', headers: memoryCondition(revision, owner),
+    });
   }
-  async runMemoryConsolidation(): Promise<{ ok: boolean; skipped: string | null; report: MemoryConsolidationReport | null }> {
-    return this.request('/memory/consolidation/run', { method: 'POST' });
+  async clearMemory(owner?: string): Promise<{ ok: boolean }> {
+    return this.writeMemory('/memory', { method: 'DELETE', headers: memoryCondition(undefined, owner) });
   }
-  async revertMemoryConsolidation(id: string): Promise<{ ok: boolean; restored: number; report: MemoryConsolidationReport }> {
-    return this.request(`/memory/consolidation/${encodeURIComponent(id)}/revert`, { method: 'POST' });
+  async getMemoryConsolidation(owner?: string): Promise<{ enabled: boolean; reports: MemoryConsolidationReport[] }> {
+    return this.request('/memory/consolidation', { headers: memoryCondition(undefined, owner), cache: 'no-store', timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true });
+  }
+  async runMemoryConsolidation(owner?: string): Promise<{ ok: boolean; skipped: string | null; report: MemoryConsolidationReport | null }> {
+    return this.writeMemory('/memory/consolidation/run', { method: 'POST', headers: memoryCondition(undefined, owner), timeoutMs: 180_000 });
+  }
+  async revertMemoryConsolidation(id: string, owner?: string): Promise<{ ok: boolean; restored: number; report: MemoryConsolidationReport }> {
+    return this.writeMemory(`/memory/consolidation/${encodeURIComponent(id)}/revert`, { method: 'POST', headers: memoryCondition(undefined, owner) });
   }
 
   async changePassword(data: { currentPassword: string; newPassword: string }) {
     return this.request('/users/password', {
-      method: 'PUT',
-      body: JSON.stringify(data),
-    });
-  }
-
-  async getUserUsage(period?: string) {
-    return this.request(`/users/usage${period ? `?period=${period}` : ''}`);
-  }
-
-  async deleteAccount() {
-    return this.request('/users/account', { method: 'DELETE' });
-  }
-
-  // User preferences endpoints
-  async getUserPreferences() {
-    return this.request('/users/preferences');
-  }
-
-  async updateUserPreferences(data: any) {
-    return this.request('/users/preferences', {
-      method: 'PUT',
-      body: JSON.stringify(data),
-    });
-  }
-
-  // Payment method endpoints
-  async getPaymentMethods() {
-    return this.request('/payments/methods');
-  }
-
-  async addPaymentMethod(data: any) {
-    return this.request('/payments/methods', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    });
-  }
-
-  async removePaymentMethod(id: string) {
-    return this.request(`/payments/methods/${id}`, {
-      method: 'DELETE',
-    });
-  }
-
-  async setDefaultPaymentMethod(id: string) {
-    return this.request(`/payments/methods/${id}/default`, {
-      method: 'PUT',
-    });
-  }
-
-  // Billing address endpoints
-  async getBillingAddress() {
-    return this.request('/payments/billing-address');
-  }
-
-  async updateBillingAddress(data: any) {
-    return this.request('/payments/billing-address', {
       method: 'PUT',
       body: JSON.stringify(data),
     });
@@ -4115,16 +4604,6 @@ class ApiClient {
     return this.request(`/admin/stats/usage${query ? `?${query}` : ''}`);
   }
 
-  async getAdminFileStats(params?: { from?: string; to?: string }) {
-    const query = new URLSearchParams(params as any).toString();
-    return this.request(`/admin/stats/files${query ? `?${query}` : ''}`);
-  }
-
-  async getAdminAgentStats(params?: { from?: string; to?: string }) {
-    const query = new URLSearchParams(params as any).toString();
-    return this.request(`/admin/stats/agents${query ? `?${query}` : ''}`);
-  }
-
   async getAdminProductQualityStats(params?: { from?: string; to?: string }) {
     const query = new URLSearchParams(params as any).toString();
     return this.request(`/admin/stats/product-quality${query ? `?${query}` : ''}`);
@@ -4132,29 +4611,6 @@ class ApiClient {
 
   async getAdminServiceHealth() {
     return this.request('/admin/health/services');
-  }
-
-  async getAdminBackups() {
-    return this.request('/admin/backups');
-  }
-
-  async getAdminMaintenanceMode() {
-    return this.request('/admin/maintenance/mode');
-  }
-
-  async setAdminMaintenanceMode(data: { enabled: boolean; message?: string | null }) {
-    return this.request('/admin/maintenance/mode', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    });
-  }
-
-  async getAdminSystemSummary() {
-    return this.request('/admin/system-summary');
-  }
-
-  async getAdminSystemSnapshot() {
-    return this.request('/admin/system-snapshot');
   }
 
   async getAdminAuditLogs(params?: {
@@ -4308,30 +4764,6 @@ class ApiClient {
     return response.text()
   }
 
-  async getAdminSoftwareErrors(params?: {
-    page?: number
-    limit?: number
-    severity?: string
-    service?: string
-    status?: string
-    from?: string
-    to?: string
-    q?: string
-  }) {
-    const query = new URLSearchParams(
-      Object.fromEntries(
-        Object.entries(params || {}).filter(([, v]) => v !== undefined && v !== null && v !== ''),
-      ) as Record<string, string>,
-    ).toString();
-    return this.request(`/admin/software-errors${query ? `?${query}` : ''}`);
-  }
-
-  async retryAdminSoftwareError(id: string) {
-    return this.request(`/admin/software-errors/${encodeURIComponent(id)}/retry`, {
-      method: 'POST',
-    });
-  }
-
   // Admin invoices
   async getAdminStripeInvoices(params?: { limit?: number; starting_after?: string }) {
     const query = new URLSearchParams(params as any).toString();
@@ -4368,16 +4800,15 @@ class ApiClient {
     return response.text();
   }
 
-  // Download endpoints
-  async downloadExcel(messageId: string, filename?: string) {
-    const url = `${this.baseURL}/download/excel`;
+  // Download endpoints: the server renders a message as a file of the given kind.
+  private async downloadMessageExport(kind: 'excel' | 'csv' | 'text' | 'word' | 'powerpoint', messageId: string, filename?: string) {
     const config = await this.prepareMutatingFetch({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ messageId, filename }),
     });
 
-    const response = await this.authenticatedFetch(url, config);
+    const response = await this.authenticatedFetch(`${this.baseURL}/download/${kind}`, config);
 
     if (!response.ok) {
       const error = await response.json().catch(() => ({ error: 'Network error' }));
@@ -4387,76 +4818,24 @@ class ApiClient {
     return response.blob();
   }
 
-  async downloadCSV(messageId: string, filename?: string) {
-    const url = `${this.baseURL}/download/csv`;
-    const config = await this.prepareMutatingFetch({
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messageId, filename }),
-    });
-
-    const response = await this.authenticatedFetch(url, config);
-
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({ error: 'Network error' }));
-      throw new Error(error.error || `HTTP ${response.status}`);
-    }
-
-    return response.blob();
+  downloadExcel(messageId: string, filename?: string) {
+    return this.downloadMessageExport('excel', messageId, filename);
   }
 
-  async downloadText(messageId: string, filename?: string) {
-    const url = `${this.baseURL}/download/text`;
-    const config = await this.prepareMutatingFetch({
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messageId, filename }),
-    });
-
-    const response = await this.authenticatedFetch(url, config);
-
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({ error: 'Network error' }));
-      throw new Error(error.error || `HTTP ${response.status}`);
-    }
-
-    return response.blob();
+  downloadCSV(messageId: string, filename?: string) {
+    return this.downloadMessageExport('csv', messageId, filename);
   }
 
-  async downloadWord(messageId: string, filename?: string) {
-    const url = `${this.baseURL}/download/word`;
-    const config = await this.prepareMutatingFetch({
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messageId, filename }),
-    });
-
-    const response = await this.authenticatedFetch(url, config);
-
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({ error: 'Network error' }));
-      throw new Error(error.error || `HTTP ${response.status}`);
-    }
-
-    return response.blob();
+  downloadText(messageId: string, filename?: string) {
+    return this.downloadMessageExport('text', messageId, filename);
   }
 
-  async downloadPowerPoint(messageId: string, filename?: string) {
-    const url = `${this.baseURL}/download/powerpoint`;
-    const config = await this.prepareMutatingFetch({
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messageId, filename }),
-    });
+  downloadWord(messageId: string, filename?: string) {
+    return this.downloadMessageExport('word', messageId, filename);
+  }
 
-    const response = await this.authenticatedFetch(url, config);
-
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({ error: 'Network error' }));
-      throw new Error(error.error || `HTTP ${response.status}`);
-    }
-
-    return response.blob();
+  downloadPowerPoint(messageId: string, filename?: string) {
+    return this.downloadMessageExport('powerpoint', messageId, filename);
   }
 
   // ── Sira Voz — VoiceStudio (open source, local, free) ─────────────────
@@ -4613,14 +4992,6 @@ class ApiClient {
     return this.request(`/elevenlabs/pvc/voices/${encodeURIComponent(voiceId)}`, { suppressFailureLog: true });
   }
 
-  async deleteElevenLabsPvcSample(voiceId: string, sampleId: string): Promise<Record<string, unknown>> {
-    return this.request(`/elevenlabs/pvc/voices/${encodeURIComponent(voiceId)}/samples/${encodeURIComponent(sampleId)}`, { method: 'DELETE' });
-  }
-
-  async getElevenLabsPvcCaptcha(voiceId: string): Promise<Record<string, unknown>> {
-    return this.request(`/elevenlabs/pvc/voices/${encodeURIComponent(voiceId)}/captcha`);
-  }
-
   async requestElevenLabsPvcVerification(voiceId: string): Promise<Record<string, unknown>> {
     return this.request(`/elevenlabs/pvc/voices/${encodeURIComponent(voiceId)}/verification`, { method: 'POST', body: JSON.stringify({}), maxRetries: 0 });
   }
@@ -4728,26 +5099,42 @@ class ApiClient {
    * keeps working after a dropped socket and persists the result itself.
    */
   async editDocumentStream(
-    data: { prompt: string; chatId: string; fileIds: string[]; model: string; provider: string; streamId: string; idempotencyKey: string; permission?: string },
+    data: {
+      prompt: string; chatId: string; fileIds: string[]; model: string; provider: string
+      streamId: string; idempotencyKey: string; permission?: string
+      followLatest?: boolean; attachmentIds?: string[]; sourceVersion?: "attached"
+    },
     onEvent: (event: DocumentEditStreamEvent) => void,
     signal?: AbortSignal,
+    options: { fromComposerQueue?: boolean } = {},
   ): Promise<void> {
     // Same picker pinning as generateAIStream: the model the user chose reaches the server unchanged.
     const locked = pinGenerateRequest({ model: data.model, provider: data.provider });
-    const response = await this.authenticatedFetch(`${this.baseURL}/ai/document-edit`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...freshGenerateHeaders() },
-      body: JSON.stringify({ ...data, provider: locked.provider, model: clampDeepSeekModel(locked.model) || locked.model }),
-      signal,
+    const body = JSON.stringify({ ...data, provider: locked.provider, model: clampDeepSeekModel(locked.model) || locked.model });
+    return streamDocumentEdit(data, onEvent, {
+      ...this.documentEditReader(data.chatId, signal, options.fromComposerQueue),
+      open: attempt => this.authenticatedFetch(`${this.baseURL}/ai/document-edit`, {
+        method: 'POST', signal: attempt, cache: 'no-store', redirect: 'error', body,
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...freshGenerateHeaders() },
+      }, options.fromComposerQueue),
     });
-    if (!response.ok || !response.body) {
-      let details: any = {};
-      try { details = await response.json(); } catch { /* non-JSON error body */ }
-      throw new Error(details.message || details.error || `HTTP ${response.status}`);
-    }
-    for await (const event of streamSseJson<DocumentEditStreamEvent>(response.body, { signal })) {
-      if (event && typeof event === 'object' && typeof (event as { type?: unknown }).type === 'string') onEvent(event);
-    }
+  }
+
+  followDocumentEdit(edit: PendingDocumentEdit, onEvent: (event: DocumentEditStreamEvent) => void, signal?: AbortSignal) {
+    return streamDocumentEdit(edit, onEvent, this.documentEditReader(edit.chatId, signal));
+  }
+
+  private documentEditReader(chatId: string, signal?: AbortSignal, singleDispatch = false) {
+    return {
+      signal,
+      read: (init: RequestInit) => this.authenticatedFetch(
+        `${this.baseURL}/chats/${encodeURIComponent(chatId)}/document-edit/receipt`, init, singleDispatch),
+      refusal: (status: number, details: unknown) => {
+        const error = withGenerateFailure(requestError(status, details));
+        error.retryable = false;
+        return error;
+      },
+    };
   }
 
   async generateMusicMessage(data: {
@@ -4841,14 +5228,6 @@ class ApiClient {
 
 
 
-  async getVoiceSettings(voiceId: string) {
-    return this.request(`/elevenlabs/voices/${voiceId}/settings`);
-  }
-
-  async getElevenLabsSubscription() {
-    return this.request('/elevenlabs/user/subscription');
-  }
-
   async getAudioFile(filename: string) {
     const response = await this.request(`/elevenlabs/audio/${filename}`);
     return response.blob();
@@ -4873,48 +5252,6 @@ class ApiClient {
   }
 
 
-  // // Web Search endpoints
-  // async webSearch(data: { query: string; chatId?: string }) {
-  //   return this.request('/search/web', {
-  //     method: 'POST',
-  //     body: JSON.stringify(data),
-  //   });
-  // }
-  // Replace the webSearch method with this streaming version:
-
-  // Web Search endpoints
-  async webSearchStream(
-    data: { query: string; chatId?: string; model?: string; provider?: string },
-    onData: (chunk: any) => void,
-    onComplete: (data: any) => void,
-    onError: (error: Error) => void
-  ) {
-    const url = `${this.baseURL}/search/web`;
-    const config = await this.prepareMutatingFetch({
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    });
-
-    try {
-      const response = await this.authenticatedFetch(url, config);
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-
-      if (!response.body) {
-        throw new Error('No response body');
-      }
-
-      for await (const jsonData of streamSseJson<any>(response.body, { stopOnDoneMessage: true })) {
-        onData(jsonData);
-      }
-    } catch (error: any) {
-      console.error('Web search stream failed:', error);
-      onError(error);
-    }
-  }
   // Update the video generation method
   // Update the generateVideo method:
 
@@ -4923,6 +5260,7 @@ class ApiClient {
     aspect_ratio?: 'auto' | '16:9' | '9:16' | '1:1' | '4:3' | '3:4' | '21:9';
     resolution?: '480p' | '720p' | '1080p';
     duration?: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30;
+    target_duration?: number;
     audio?: boolean;
     negative_prompt?: string;
     chatId?: string;
@@ -4964,13 +5302,6 @@ class ApiClient {
       suppressFailureLog: true,
     });
   }
-  async getVideoHistory(params?: {
-    page?: number;
-    limit?: number;
-  }) {
-    const query = new URLSearchParams(params as any).toString();
-    return this.request(`/video/history${query ? `?${query}` : ''}`);
-  }
 
   getVideoFile(filename: string) {
     return `${this.apiBaseURL}/video/watch/${filename}`;
@@ -4988,21 +5319,9 @@ class ApiClient {
     }
     return response.blob();
   }
-  async getAnonQuota() {
-    try { localStorage.setItem('currentChatId', "") } catch { /* storage blocked */ }
-
-    const res = await fetch(`${this.apiBaseURL}/ai/anon-quota`, {
-      method: 'GET',
-      credentials: 'include'
-    });
-    if (!res.ok) {
-      throw new Error('Failed to fetch anonymous quota');
-    }
-    return res.json();
-  }
 
   async getMediaLibrary(params?: { page?: number; limit?: number; type?: 'image' | 'video' | 'audio' | 'music' | 'webapp' | 'mobileapp' }) {
-    const query = new URLSearchParams(params as any).toString();
+    const query = listQuery(params);
     return this.request(`/library/media-library${query ? `?${query}` : ''}`);
   }
 
@@ -5039,28 +5358,11 @@ class ApiClient {
     return this.request('/research-library/collections', { method: 'POST', body: JSON.stringify(data) });
   }
 
-  async updateResearchCollection(id: string, data: { name?: string; description?: string | null; folder?: string | null; tags?: string[]; organizationId?: string }) {
-    return this.request(`/research-library/collections/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(data) });
-  }
-
-  async deleteResearchCollection(id: string, organizationId?: string) {
-    const query = organizationId ? `?organizationId=${encodeURIComponent(organizationId)}` : '';
-    return this.request(`/research-library/collections/${encodeURIComponent(id)}${query}`, { method: 'DELETE' });
-  }
-
-  async addReferencesToResearchCollection(collectionId: string, referenceIds: string[], organizationId?: string) {
-    return this.request(`/research-library/collections/${encodeURIComponent(collectionId)}/references`, { method: 'POST', body: JSON.stringify({ referenceIds, organizationId }) });
-  }
-
   async shareResearchCollection(collectionId: string, organizationId: string, access: 'VIEW' | 'EDIT') {
     return this.request(`/research-library/collections/${encodeURIComponent(collectionId)}/share`, {
       method: 'POST',
       body: JSON.stringify({ organizationId, access }),
     });
-  }
-
-  async unshareResearchCollection(collectionId: string, organizationId: string) {
-    return this.request(`/research-library/collections/${encodeURIComponent(collectionId)}/share/${encodeURIComponent(organizationId)}`, { method: 'DELETE' });
   }
 
   async getResearchCollectionComments(collectionId: string, organizationId: string): Promise<{ items: ResearchCollectionCommentRecord[]; canComment: boolean; canEdit: boolean }> {
@@ -5074,20 +5376,12 @@ class ApiClient {
     }) as Promise<ResearchCollectionCommentRecord>;
   }
 
-  async deleteResearchCollectionComment(collectionId: string, commentId: string, organizationId: string) {
-    return this.request(`/research-library/collections/${encodeURIComponent(collectionId)}/comments/${encodeURIComponent(commentId)}?organizationId=${encodeURIComponent(organizationId)}`, { method: 'DELETE' });
-  }
-
   async getResearchTemplates(organizationId: string): Promise<{ items: ResearchTemplateRecord[]; role: OrganizationRole }> {
     return (await this.request(`/research-library/templates?organizationId=${encodeURIComponent(organizationId)}`)) as { items: ResearchTemplateRecord[]; role: OrganizationRole };
   }
 
   async createResearchTemplate(data: { organizationId: string; name: string; description?: string; query: string; filters?: Record<string, unknown>; methodology?: Record<string, unknown>; tags?: string[]; isDefault?: boolean }) {
     return this.request('/research-library/templates', { method: 'POST', body: JSON.stringify(data) }) as Promise<ResearchTemplateRecord>;
-  }
-
-  async deleteResearchTemplate(id: string, organizationId: string) {
-    return this.request(`/research-library/templates/${encodeURIComponent(id)}?organizationId=${encodeURIComponent(organizationId)}`, { method: 'DELETE' });
   }
 
   async exportResearchReferences(data: { collectionId?: string; referenceIds?: string[]; format: 'bibtex' | 'ris'; organizationId?: string }) {
@@ -5105,7 +5399,13 @@ class ApiClient {
     return this.request('/research-library/audit', { method: 'POST', body: JSON.stringify(data) });
   }
 
-  async getResearchCitationGraph(data: { collectionId?: string; referenceIds?: string[]; limit?: number; organizationId?: string }) {
+  async getResearchCitationGraph(data: {
+    collectionId?: string
+    referenceIds?: string[]
+    sources?: Array<{ title?: string | null; doi?: string | null; year?: number | null; url?: string | null; citationCount?: number | null }>
+    limit?: number
+    organizationId?: string
+  }) {
     return this.request('/research-library/citation-graph', { method: 'POST', body: JSON.stringify(data), timeoutMs: 60000 });
   }
 
@@ -5229,6 +5529,9 @@ class ApiClient {
       displayPrompt?: string;
       chatId?: string;
       model?: string;
+      idempotencyKey?: string;
+      inputScope?: "standalone";
+      researchExport?: { title: string; query: string; slideCount?: number };
       format?: 'docx' | 'xlsx' | 'pptx' | 'pdf' | 'svg' | 'csv' | 'html' | 'md' | 'markdown';
       template?: string;
       complexity?: 'simple' | 'standard' | 'high' | 'stress';
@@ -5263,7 +5566,14 @@ class ApiClient {
     onEvent: (ev: any) => void,
     opts: { signal?: AbortSignal } = {},
   ): Promise<void> {
-    return this._sseStream('/doc/generate', data, onEvent, opts);
+    const request = !data.inputScope && automaticMemoryRestricted(authSessionSignal())
+      ? { ...data, disableMemory: true } : data
+    return streamDocument(request, onEvent, {
+      signal: opts.signal,
+      open: async init => this.authenticatedFetch(this.baseURL + '/doc/generate', await this.prepareMutatingFetch(init)),
+      read: (chatId, init) => this.authenticatedFetch(this.baseURL + '/doc/receipt?chatId=' + encodeURIComponent(chatId), init),
+      refresh: () => this._tryRefresh(),
+    });
   }
 
   async generateArtifactStream(
@@ -5310,37 +5620,8 @@ class ApiClient {
       });
       res = await this.authenticatedFetch(`${this.baseURL}${path}`, config);
 
-      // A gateway 502/503/504 before the SSE stream starts means the
-      // backend was restarting (deploy window); nothing has been
-      // generated or persisted yet, so a short retry is safe.
-      if ((res.status === 502 || res.status === 503 || res.status === 504) && !opts.signal?.aborted) {
-        let retried = false;
-        for (let attempt = 0; attempt < 3 && !retried; attempt++) {
-          await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
-          if (opts.signal?.aborted) break;
-          try {
-            const retryConfig = await this.prepareMutatingFetch({
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...freshGenerateHeaders(),
-              },
-              body: JSON.stringify({
-                ...data,
-                model: clampDeepSeekModel(data?.model) || data?.model,
-                provider: data?.provider,
-              }),
-              signal: opts.signal,
-            });
-            const retryRes = await this.authenticatedFetch(`${this.baseURL}${path}`, retryConfig);
-            if (retryRes.ok || (retryRes.status !== 502 && retryRes.status !== 503 && retryRes.status !== 504)) {
-              res = retryRes;
-              retried = true;
-            }
-          } catch {}
-        }
-      }
-
+      // A gateway error can follow a completed mutation. Never issue a
+      // fresh generation after an ambiguous acknowledgement.
       if (res.ok) break;
 
       if (res.status === 401 && !retriedAfterRefresh && !isCredentialHandshake(path, 'POST')) {
@@ -5355,25 +5636,12 @@ class ApiClient {
     }
 
     if (!res.body) throw new Error('Stream body missing');
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buffer.indexOf('\n\n')) !== -1) {
-        const raw = buffer.slice(0, idx);
-        buffer = buffer.slice(idx + 2);
-        const payload = raw
-          .split('\n')
-          .filter(l => l.startsWith('data: '))
-          .map(l => l.slice(6))
-          .join('\n');
-        if (!payload) continue;
-        try { onEvent(JSON.parse(payload)); } catch {}
-      }
+    for await (const event of streamSseJson(res.body, {
+      signal: opts.signal, stopOnDoneMessage: true, flushAtEof: true, cancelOnReturn: true,
+      onMalformedMessage() { throw new Error("La respuesta llegó incompleta."); },
+    })) {
+      if (opts.signal?.aborted) break;
+      onEvent(event);
     }
   }
 
@@ -5480,49 +5748,13 @@ class ApiClient {
     return response.blob();
   }
 
-  // Gmail endpoints
-  async getGmailStatus() {
-    return this.request('/gmail/status');
-  }
-
   async connectGmail() {
     return this.request('/gmail/connect');
-  }
-
-  async sendGmailEmail(data: {
-    to: string;
-    subject: string;
-    message: string;
-    cc?: string;
-    bcc?: string;
-  }) {
-    return this.request('/gmail/send', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    });
-  }
-
-  async getGmailEmails(params?: {
-    maxResults?: number;
-    query?: string;
-    labelIds?: string[];
-  }) {
-    const query = new URLSearchParams(params as any).toString();
-    return this.request(`/gmail/emails${query ? `?${query}` : ''}`);
   }
 
   async deleteGmailEmail(emailId: string) {
     return this.request(`/gmail/email/${emailId}`, {
       method: 'DELETE',
-    });
-  }
-
-  // Prefer using replyGmail below which matches backend contract
-
-  async searchGmailEmails(query: string, limit: number = 10) {
-    const q = encodeURIComponent(query);
-    return this.request(`/gmail/search?q=${q}&limit=${limit}`, {
-      method: 'GET'
     });
   }
 
@@ -5555,29 +5787,6 @@ class ApiClient {
     return this.request(`/gmail/email/${messageId}/archive`, {
       method: 'PATCH',
       body: JSON.stringify({ archive })
-    });
-  }
-
-  // Gmail chat command endpoint
-  async processGmailCommand(data: { command: string; chatId: string }) {
-    return this.request('/gmail/chat-command', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    });
-  }
-
-  // Google Services (Calendar & Drive) endpoints
-  async getGoogleServicesStatus() {
-    return this.request('/auth/google-services/status');
-  }
-
-  async connectGoogleServices() {
-    return this.request('/auth/google-services');
-  }
-
-  async disconnectGoogleServices() {
-    return this.request('/auth/google-services/disconnect', {
-      method: 'POST',
     });
   }
 
@@ -5644,13 +5853,6 @@ class ApiClient {
     return this.request(`/thesis/status/${sessionId}`);
   }
 
-  async updateWordContent(chatId: string, content: string) {
-    return this.request(`/chats/${chatId}/word-content`, {
-      method: 'PUT',
-      body: JSON.stringify({ content }),
-    });
-  }
-
   async saveOfficeDraft(chatId: string, kind: 'word' | 'excel', content: unknown, expectedContent: unknown) {
     return this.request(`/chats/${encodeURIComponent(chatId)}/${kind}-content`, {
       method: 'PUT',
@@ -5686,11 +5888,6 @@ class ApiClient {
     document.body.removeChild(a);
   }
 
-  // ── Contabilidad (módulo contable PCGE) ────────────────────────────────────
-  async getAccountingTrialBalance(params: { from?: string; to?: string } = {}) {
-    const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v)).toString();
-    return this.request(`/accounting/trial-balance${qs ? `?${qs}` : ''}`);
-  }
   async listAccountingJournalEntries(params: { from?: string; to?: string; take?: number } = {}) {
     const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v != null).map(([k, v]) => [k, String(v)])).toString();
     return this.request(`/accounting/journal-entries${qs ? `?${qs}` : ''}`);
@@ -5706,10 +5903,6 @@ class ApiClient {
   async getAccountingBalanceSheet(params: { asOf?: string } = {}) {
     const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v)).toString();
     return this.request(`/accounting/reports/balance-sheet${qs ? `?${qs}` : ''}`);
-  }
-  async getAccountingCashFlow(params: { from?: string; to?: string } = {}) {
-    const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v)).toString();
-    return this.request(`/accounting/reports/cash-flow${qs ? `?${qs}` : ''}`);
   }
   /** Download an accounting export (xlsx/pdf) with auth, triggering a browser save. */
   async downloadAccountingExport(path: string, filename: string) {
@@ -5731,141 +5924,4 @@ class ApiClient {
 
 export const apiClient = new ApiClient(API_BASE_URL);
 
-// -----------------------------------------------------------------------------
-// SWR-style cache for static-ish data (user profile, model list, plan info).
-//
-// Why parallel to existing methods, not a replacement:
-//   - Existing call sites assume each call returns fresh data; reordering
-//     reads to a cached promise could surface stale data in flows that
-//     depend on side effects (e.g. just-saved profile changes).
-//   - `apiClient.swr.*` is an opt-in surface for new code that wants
-//     stale-while-revalidate semantics without breaking anything else.
-//
-// Semantics:
-//   - Returns the cached value immediately if present (fresh or stale).
-//   - In parallel kicks off a background revalidate when stale or on
-//     window focus.
-//   - Two-tier: in-memory (per-tab, instant) + sessionStorage (per-tab,
-//     survives navigation but not full window close — matches OWASP
-//     guidance for not persisting auth-bearing state to localStorage).
-// -----------------------------------------------------------------------------
-
-type SWREntry<T> = { value: T; storedAt: number };
-type SWRFetcher<T> = () => Promise<T>;
-
-const SWR_FRESH_MS = 30_000;    // value is fresh for 30s
-const SWR_STALE_MS = 5 * 60_000; // stale but usable up to 5m
-const SWR_NAMESPACE = 'sira:swr:v1';
-
-class SWRCache {
-  private mem = new Map<string, SWREntry<unknown>>();
-  private inflight = new Map<string, Promise<unknown>>();
-  private listeners: Set<(key: string) => void> = new Set();
-  private focusBound = false;
-
-  private storageKey(key: string): string {
-    return `${SWR_NAMESPACE}:${key}`;
-  }
-
-  private readSession<T>(key: string): SWREntry<T> | null {
-    if (typeof window === 'undefined' || !window.sessionStorage) return null;
-    try {
-      const raw = window.sessionStorage.getItem(this.storageKey(key));
-      if (!raw) return null;
-      return JSON.parse(raw) as SWREntry<T>;
-    } catch {
-      return null;
-    }
-  }
-
-  private writeSession<T>(key: string, entry: SWREntry<T>): void {
-    if (typeof window === 'undefined' || !window.sessionStorage) return;
-    try {
-      window.sessionStorage.setItem(this.storageKey(key), JSON.stringify(entry));
-    } catch {
-      // Quota / private mode — silently degrade to in-memory only.
-    }
-  }
-
-  private bindFocusOnce(): void {
-    if (this.focusBound || typeof window === 'undefined') return;
-    this.focusBound = true;
-    window.addEventListener('focus', () => {
-      // Revalidate every entry that's older than the fresh threshold.
-      const now = Date.now();
-      this.mem.forEach((entry, key) => {
-        if (now - entry.storedAt > SWR_FRESH_MS) {
-          this.listeners.forEach((l) => l(key));
-        }
-      });
-    });
-  }
-
-  get<T>(key: string): SWREntry<T> | null {
-    if (this.mem.has(key)) return this.mem.get(key) as SWREntry<T>;
-    const fromSession = this.readSession<T>(key);
-    if (fromSession) this.mem.set(key, fromSession);
-    return fromSession;
-  }
-
-  set<T>(key: string, value: T): void {
-    const entry: SWREntry<T> = { value, storedAt: Date.now() };
-    this.mem.set(key, entry);
-    this.writeSession(key, entry);
-  }
-
-  invalidate(key: string): void {
-    this.mem.delete(key);
-    if (typeof window !== 'undefined' && window.sessionStorage) {
-      try { window.sessionStorage.removeItem(this.storageKey(key)); } catch { /* noop */ }
-    }
-  }
-
-  async fetch<T>(key: string, fetcher: SWRFetcher<T>): Promise<T> {
-    this.bindFocusOnce();
-    const cached = this.get<T>(key);
-    const now = Date.now();
-    if (cached && now - cached.storedAt < SWR_FRESH_MS) {
-      // Fresh — return immediately, no revalidation needed.
-      return cached.value;
-    }
-    if (cached && now - cached.storedAt < SWR_STALE_MS) {
-      // Stale-but-usable: return cached value AND kick off background revalidate.
-      if (!this.inflight.has(key)) {
-        const p = fetcher()
-          .then((v) => { this.set(key, v); return v; })
-          .catch(() => cached.value)
-          .finally(() => { this.inflight.delete(key); });
-        this.inflight.set(key, p);
-      }
-      return cached.value;
-    }
-    // Cold / fully expired: dedupe concurrent callers on the inflight promise.
-    let inflight = this.inflight.get(key) as Promise<T> | undefined;
-    if (!inflight) {
-      inflight = fetcher()
-        .then((v) => { this.set(key, v); return v; })
-        .finally(() => { this.inflight.delete(key); });
-      this.inflight.set(key, inflight);
-    }
-    return inflight;
-  }
-}
-
-const swrCache = new SWRCache();
-
-// Augment apiClient with an `swr` surface. Add new entries here as the
-// caller list grows — keep existing methods untouched.
-type SWRSurface = {
-  getModels: () => Promise<unknown>;
-  invalidate: (key: string) => void;
-  _cache: SWRCache;
-};
-(apiClient as unknown as { swr: SWRSurface }).swr = {
-  getModels: () => swrCache.fetch('models', () => apiClient.getModels()),
-  invalidate: (key: string) => swrCache.invalidate(key),
-  _cache: swrCache,
-};
-
-export { swrCache };
 export default apiClient;

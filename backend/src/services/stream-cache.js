@@ -45,7 +45,7 @@ function getCacheInstance() {
 }
 
 function key(userId, chatId) {
-  return `${userId || 'anon'}:${chatId}`;
+  return JSON.stringify([userId == null ? null : String(userId), String(chatId)]);
 }
 
 /**
@@ -60,6 +60,8 @@ function key(userId, chatId) {
 async function start(userId, chatId, { ttlMs = DEFAULT_TTL_MS, title = '' } = {}) {
   const cache = await getCacheInstance();
   const k = key(userId, chatId);
+  const previous = cache.peek(k);
+  if (previous) previous.superseded = true;
   const entry = {
     userId,
     chatId,
@@ -80,40 +82,56 @@ async function start(userId, chatId, { ttlMs = DEFAULT_TTL_MS, title = '' } = {}
   // a wrapper LRU per TTL bucket; not worth it for now.
   void ttlMs;
 
+  // A new generation can start while the old provider finishes cancelling.
+  // A superseded handle retains its own text for persistence, but can never
+  // publish to, clear or settle its successor's cache entry.
+  function publish() {
+    entry.updatedAt = Date.now();
+    const current = cache.peek(k);
+    if (!entry.superseded && (!current || current === entry)) cache.set(k, entry);
+  }
+
   return {
+    stop() {
+      if (entry.status !== 'cancelled') {
+        entry.status = 'cancelled';
+        entry.error = null;
+        publish();
+      }
+      return entry.content;
+    },
     append(chunk) {
-      if (!chunk) return;
+      if (!chunk || entry.status === 'cancelled') return;
       entry.content += chunk;
-      entry.updatedAt = Date.now();
-      cache.set(k, entry); // refresh sliding TTL
+      publish();
     },
     replace(content) {
+      if (entry.status === 'cancelled') return;
       entry.content = String(content || '');
-      entry.updatedAt = Date.now();
-      entry.expiresAt = entry.updatedAt + ttlMs;
+      publish();
     },
     complete() {
+      if (entry.status === 'cancelled') return;
       entry.status = 'done';
-      entry.updatedAt = Date.now();
-      cache.set(k, entry);
+      publish();
     },
     fail(message) {
+      if (entry.status === 'cancelled') return;
       entry.status = 'error';
       entry.error = message || 'stream failed';
-      entry.updatedAt = Date.now();
-      cache.set(k, entry);
+      publish();
     },
     setAgentProgress({ taskId, phase, percent } = {}) {
+      if (entry.status === 'cancelled') return;
       if (taskId) entry.taskId = String(taskId);
       if (phase) entry.agentPhase = String(phase);
       if (Number.isFinite(Number(percent))) {
         entry.agentPercent = Math.max(0, Math.min(100, Math.floor(Number(percent))));
       }
-      entry.updatedAt = Date.now();
-      cache.set(k, entry);
+      publish();
     },
     forget() {
-      cache.delete(k);
+      if (cache.peek(k) === entry) cache.delete(k);
     },
   };
 }
@@ -148,7 +166,7 @@ async function updateAgentProgress(userId, chatId, progress = {}) {
   const cache = await getCacheInstance();
   const k = key(userId, chatId);
   const e = cache.get(k);
-  if (!e) return null;
+  if (!e || e.status === 'cancelled') return null;
   if (progress.taskId) e.taskId = String(progress.taskId);
   if (progress.phase) e.agentPhase = String(progress.phase);
   if (Number.isFinite(Number(progress.percent))) {
@@ -164,8 +182,23 @@ async function updateAgentProgress(userId, chatId, progress = {}) {
   };
 }
 
+// A summary read does not need partial replies, titles, errors or tool data.
+// Peeking also leaves the eviction order and the writer's TTL untouched.
+async function activeStreamTimes(userId, chatIds) {
+  const times = new Map();
+  if (!userId || !chatIds.length) return times;
+  const cache = await getCacheInstance();
+  for (const chatId of chatIds) {
+    const entry = cache.peek(key(userId, chatId));
+    if (entry?.status === 'streaming' && !entry.superseded && entry.userId === userId && entry.chatId === chatId) {
+      times.set(chatId, entry.updatedAt);
+    }
+  }
+  return times;
+}
+
 /** Test helpers — not part of the public contract. */
 async function _reset() { (await getCacheInstance()).clear(); }
 async function _size() { return (await getCacheInstance()).size; }
 
-module.exports = { start, resume, updateAgentProgress, _reset, _size };
+module.exports = { start, resume, activeStreamTimes, updateAgentProgress, _reset, _size };

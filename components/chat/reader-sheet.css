@@ -1,0 +1,19 @@
+.reading-panel .read-sheet-open { margin-inline-start: .55rem; }
+.read-sheet { overflow-wrap: anywhere; }
+.read-sheet .inquiry-question h3 {
+  display: flex; align-items: center; gap: .55rem;
+  font-weight: 600; line-height: 1.3; font-size: 1.05rem;
+}
+.read-sheet .inquiry-question h3 svg { color: var(--rd-accent); }
+.read-sheet h4 { margin-top: 1.25rem; font-weight: 600; }
+.read-sheet-request { display: block; color: var(--rd-weak); font-size: .81rem; margin-top: .5rem; }
+.read-sheet dl { padding: 1rem; border: 1px solid var(--rd-line); border-radius: 1rem; margin-bottom: .8rem; }
+.read-sheet dl div { display: flex; gap: .15rem .6rem; flex-wrap: wrap; font-size: .89rem; }
+.read-sheet dl div + div { margin-top: .4rem; }
+.read-sheet dt { color: var(--rd-weak); flex: 0 0 6.4rem; }
+.read-sheet dd { flex: 1 1 8rem; min-width: 0; white-space: pre-wrap; }
+.read-sheet dl div:nth-child(2) dd { font-family: var(--rd-book); font-size: 1.06rem; }
+@media (max-width: 760px) {
+  .reading-panel .read-sheet-open { margin-inline-start: 0; }
+  .read-sheet .inquiry-item { min-height: 44px; }
+}

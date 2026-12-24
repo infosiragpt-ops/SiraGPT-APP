@@ -24,14 +24,20 @@
  */
 
 import * as React from "react"
+import NextImage from "next/image"
 import {
   Download, Code2, ChevronDown, ChevronUp,
-  Eye, EyeOff} from "lucide-react"
+  Eye, EyeOff, History,
+} from "lucide-react"
+import { useTranslations } from "next-intl"
 
 import { DOCUMENT_ACTION_CLASS, DOCUMENT_ACTION_ICON_CLASS, DOCUMENT_CARD_CLASS, DocumentArtifactIcon } from "./document-artifact-chrome"
 import type { DocumentPreviewTarget } from "@/components/document-preview"
 import { downloadUrlAsFile } from "@/lib/utils"
-import { toast } from "sonner"
+import { notifyDownloadFailure } from "./version-notice"
+import { comparisonSource, copyDisplayName, versionHistorySource } from "@/lib/documents/comparison-source"
+import { FileVersionHistoryDialog } from "./file-version-history-dialog"
+import { DocumentComparison } from "./document-comparison"
 
 import { ThinkingIndicator } from "@/components/ui/thinking-indicator"
 interface DocFile {
@@ -39,6 +45,7 @@ interface DocFile {
   format: "docx" | "xlsx" | "pptx" | "pdf" | "svg" | "csv"
   title?: string
   explanation?: string
+  validation?: unknown
   filename: string
   artifactId?: string
   fileId?: string
@@ -62,8 +69,9 @@ function formatBytes(n?: number) {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`
 }
 
-export function DocArtifactDisplay({ files, onDocumentPreview }: {
+export function DocArtifactDisplay({ files, onDocumentPreview, chatId }: {
   files: any[]
+  chatId?: string | null
   onDocumentPreview?: (target: DocumentPreviewTarget) => void
 }) {
   const docs = React.useMemo<DocFile[]>(
@@ -73,7 +81,7 @@ export function DocArtifactDisplay({ files, onDocumentPreview }: {
   if (docs.length === 0) return null
   return (
     <div className="mt-3 space-y-3">
-      {docs.map((d, i) => <DocCard key={i} doc={d} onDocumentPreview={onDocumentPreview} />)}
+      {docs.map((d, i) => <DocCard key={JSON.stringify([chatId, d.artifactId, i])} doc={d} chatId={chatId} onDocumentPreview={onDocumentPreview} />)}
     </div>
   )
 }
@@ -82,7 +90,33 @@ function htmlPreviewDataUrl(html: string) {
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
 }
 
-function DocCard({ doc, onDocumentPreview }: { doc: DocFile; onDocumentPreview?: (target: DocumentPreviewTarget) => void }) {
+function VersionHistoryAction({ fileId, artifactId, filename, chatId, onPreview }: {
+  onPreview?: (target: DocumentPreviewTarget) => void
+  fileId: string
+  filename: string
+  artifactId?: string
+  chatId?: string | null
+}) {
+  const t = useTranslations("studio")
+  const [opener, setOpener] = React.useState<HTMLButtonElement | null>(null)
+  return <>
+    <button type="button" aria-haspopup="dialog" aria-expanded={!!opener}
+      title={t("versionsRead")} aria-label={t("versionsSource", { name: filename })}
+      data-history-file={fileId} onClick={event => setOpener(event.currentTarget)}
+      className="flex min-h-11 min-w-11 items-center justify-center gap-2 border-t border-border/70 px-3 py-2 text-[13px] font-medium transition-colors hover:bg-muted focus-visible:ring-inset [&:not(:first-child)]:border-l">
+      <History aria-hidden className="size-4 shrink-0" />
+      <span className="max-sm:sr-only">{t("versionsButton")}</span>
+    </button>
+    {opener && <FileVersionHistoryDialog fileId={fileId} chatId={chatId} artifactId={artifactId}
+      onPreview={onPreview} opener={opener} open onOpenChange={open => { if (!open) setOpener(null) }} />}
+  </>
+}
+
+function DocCard({ doc: delivered, chatId, onDocumentPreview }: { doc: DocFile; chatId?: string | null; onDocumentPreview?: (target: DocumentPreviewTarget) => void }) {
+  const comparison = React.useMemo(() => comparisonSource(delivered), [delivered])
+  const fileId = versionHistorySource(delivered)
+  const name = copyDisplayName(delivered)
+  const doc = name ? { ...delivered, filename: name, title: delivered.title === delivered.filename ? name : delivered.title } : delivered
   // Source for preview / download — prefer the auth-gated URL when
   // the pipeline hands one back, otherwise fall through to the
   // legacy data URL (backward compat with messages persisted before
@@ -131,18 +165,9 @@ function DocCard({ doc, onDocumentPreview }: { doc: DocFile; onDocumentPreview?:
     if (!sourceUrl || isDownloading) return
     setIsDownloading(true)
     try {
-      // /api/agent/artifact/<id> is auth-gated; cookies alone are
-      // not enough on this app (JWT lives in localStorage). data:
-      // and blob: URLs ignore the init silently and download via
-      // the existing branches in downloadUrlAsFile.
-      const token = typeof window !== "undefined" ? localStorage.getItem("auth-token") : null
-      await downloadUrlAsFile(sourceUrl, doc.filename, {
-        credentials: "include",
-        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-      })
+      await downloadUrlAsFile(sourceUrl, doc.filename)
     } catch (error) {
-      console.error("[DocArtifactDisplay] download failed:", error)
-      toast.error("No se pudo descargar el documento")
+      notifyDownloadFailure(error)
     } finally {
       setIsDownloading(false)
     }
@@ -198,16 +223,22 @@ function DocCard({ doc, onDocumentPreview }: { doc: DocFile; onDocumentPreview?:
         </div>
       </div>
 
+      {(comparison || fileId) && <div className={comparison && fileId ? "grid grid-cols-[minmax(0,1fr)_auto]" : "grid"}>
+        {comparison && <DocumentComparison key={JSON.stringify(comparison)} source={comparison} />}
+        {fileId && <VersionHistoryAction key={fileId} fileId={fileId} chatId={chatId}
+          onPreview={onDocumentPreview} filename={doc.filename} artifactId={doc.artifactId} />}
+      </div>}
+
       {/* Preview area */}
       {previewOpen && anyPreview && (
         <div className="border-t border-border/50 bg-muted/5">
           {hasPdfPreview && sourceUrl ? (
             <embed src={sourceUrl} type="application/pdf" className="h-[70vh] w-full" />
           ) : hasSvgPreview && sourceUrl ? (
-            <img
+            <NextImage unoptimized width={960} height={720}
               src={sourceUrl}
               alt={doc.title || doc.filename}
-              className="mx-auto max-h-[70vh] w-full bg-white dark:bg-zinc-900 object-contain"
+              className="mx-auto h-auto max-h-[70vh] w-full bg-white dark:bg-zinc-900 object-contain"
             />
           ) : hasHtmlPreview ? (
             <iframe

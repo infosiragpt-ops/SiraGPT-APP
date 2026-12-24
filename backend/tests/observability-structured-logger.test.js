@@ -143,3 +143,28 @@ describe('LEVELS export', () => {
     assert.deepEqual([...LEVELS], ['trace', 'debug', 'info', 'warn', 'error', 'fatal']);
   });
 });
+
+describe('account-safe structured metadata', () => {
+  test('censors bindings, snapshots and nested object keys before serializing', () => {
+    const c = collect();
+    const bindings = { label: 'web', cookieSecret: 'private-fixture', owner: 'local@example.test' };
+    const log = createStructuredLogger({ sink: c.sink, bindings }).child({ jwt_secret: 'private-fixture' });
+    log.info('turn', { codeVerifier: 'private-fixture', links: [{ bot_token: 'private-fixture' }], tokens: 4 });
+    const serialized = JSON.stringify([log.snapshot(), c.lines]);
+    assert.doesNotMatch(serialized, /private-fixture|local@example\.test/);
+    assert.equal(c.lines[0].label, 'web');
+    assert.equal(c.lines[0].tokens, 4);
+    assert.equal(c.lines[0].links[0].bot_token, '[REDACTED]');
+    assert.equal(bindings.cookieSecret, 'private-fixture');
+  });
+  test('custom string redaction does not unmask object keys even if it throws or returns quotes', () => {
+    const c = collect();
+    const log = createStructuredLogger({ sink: c.sink, redactor: value => {
+      if (value === 'throw-fixture') throw new Error('failure');
+      return '"' + value + '"';
+    } });
+    log.info('turn', { nested: { password: 'private-fixture', label: 'one', note: 'throw-fixture' } });
+    assert.equal(c.lines[0].nested.label, '"one"');
+    assert.doesNotMatch(JSON.stringify(c.lines), /private-fixture|throw-fixture/);
+  });
+});

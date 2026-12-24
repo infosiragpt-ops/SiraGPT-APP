@@ -8,12 +8,29 @@ const {
   looksLikePdf,
 } = require('../src/services/agents/pdf-render-validator');
 
-// Real-PDF tests would be flaky here: pdf-parse trips on quirky
-// generators ("Command token too long" on some agent-artifacts on
-// disk locally) and CI doesn't have any sample PDFs at all. The
-// failure modes the validator actually defends against are covered
-// by the unit-level tests below: magic-byte check, empty input,
-// magic-missing input, corrupt body, content-expectation logic.
+test('two pages keep their text across pooled Node buffers with different offsets', async () => {
+  const PDFDocument = require('pdfkit');
+  const pdf = new PDFDocument();
+  const chunks = [];
+  const done = require('node:events').once(pdf, 'end');
+  pdf.on('data', part => chunks.push(part));
+  pdf.text('Indicadores del piloto ficticio.');
+  pdf.addPage().text('Conclusiones y próximos pasos.');
+  pdf.end();
+  await done;
+  const bytes = Buffer.concat(chunks);
+  const backing = Buffer.allocUnsafeSlow(bytes.length + 200);
+  for (const offset of [1, 15, 32, 61, 76, 118, 130, 193]) {
+    backing.fill(0x2e);
+    bytes.copy(backing, offset);
+    const buffer = backing.subarray(offset, offset + bytes.length);
+    const verdict = await validatePdfRender({ buffer, prompt: 'Crea un informe' });
+    assert.equal(verdict.ok, true, verdict.reason);
+    assert.equal(verdict.pages, 2);
+    assert.ok(verdict.textLength > 48);
+    assert.deepEqual(buffer, bytes);
+  }
+});
 
 test('looksLikePdf accepts a buffer that starts with %PDF-', () => {
   const buf = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(300, 0x20)]);

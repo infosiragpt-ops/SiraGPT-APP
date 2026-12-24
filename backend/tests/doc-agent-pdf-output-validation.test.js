@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { PDFDocument, StandardFonts } = require('pdf-lib');
+const { PDFDocument, StandardFonts, degrees } = require('pdf-lib');
 const { runDocumentAgent } = require('../src/services/doc-agent');
 const { unquotedReplacementPairs } = require('../src/services/doc-agent/pdf-output-validation');
 const { collectValidOutputs } = require('../src/services/agent-runner');
@@ -33,11 +33,11 @@ function clientThatWrites(bytes) {
   } } } };
 }
 
-async function runWith(source, output) {
+async function runWith(source, output, task = instruction) {
   const events = [];
   const result = await runDocumentAgent({
     files: [{ name: 'original.pdf', buffer: source }],
-    instruction, model: 'test-selected-model', client: clientThatWrites(output),
+    instruction: task, model: 'test-selected-model', client: clientThatWrites(output),
     route: 'sandbox', driver: 'local', maxAttempts: 1,
     onEvent: (event) => events.push({ type: event.type, reason: event.reason }),
   });
@@ -177,4 +177,127 @@ test('the general agent accepts a verified PDF literal edit', async () => {
   const { output } = await runAgentOutputCheck(source, edited, instruction);
   assert.equal(output.valid, true);
   assert.equal(output.validation?.passed, true);
+});
+
+async function reports(pages, { backwards = false, move = 0 } = {}) {
+  const document = await PDFDocument.create();
+  const font = await document.embedFont(StandardFonts.Helvetica);
+  for (const lines of pages) {
+    const page = document.addPage([420, 620]);
+    const placements = lines.map((text, index) => ({ text, y: 510 - index * 34 }));
+    for (const { text, y } of backwards ? placements.reverse() : placements) {
+      page.drawText(text, { x: 42 + move, y, size: 13, font });
+    }
+  }
+  return Buffer.from(await document.save());
+}
+
+const repeat = [['Informe', 'Mayo', 'Mayo'], ['Otro', 'Mayo / Mayo', 'Control']];
+const target = 'En la página 2 del PDF cambia solo la segunda aparición de «Mayo» por «Junio».';
+const correct = [['Informe', 'Mayo', 'Mayo'], ['Otro', 'Mayo / Junio', 'Control']];
+const excessive = [['Informe', 'Junio', 'Junio'], ['Otro', 'Junio / Junio', 'Control']];
+
+test('both agent paths retain the first occurrence and both lines on the other page', async () => {
+  const original = await reports(repeat);
+  const edited = await reports(correct);
+  const general = await runAgentOutputCheck(original, edited, target);
+  assert.equal(general.output.validation.reason, 'pdf_literal_edit_verified');
+  assert.equal(general.output.valid, true);
+  const local = await runWith(original, edited, target);
+  assert.equal(local.result.outputs[0].valid, true);
+});
+
+test('bulk replacement must not be accepted as a scoped edit in either agent', async () => {
+  const source = await reports(repeat);
+  const edited = await reports(excessive);
+  const general = await runAgentOutputCheck(source, edited, target);
+  assert.equal(general.output.valid, false);
+  const local = await runWith(source, edited, target);
+  assert.equal(local.result.outputs[0].valid, false);
+  assert.ok(local.events.some(event => event.type === 'output_invalid' && event.reason === 'pdf_edit_unverified'));
+});
+
+test('first instead of second, unrelated text, moved text and out-of-bounds targets fail', async () => {
+  const source = await reports(repeat);
+  const wrong = [['Informe', 'Mayo', 'Mayo'], ['Otro', 'Junio / Mayo', 'Control']];
+  for (const [buffer, request] of [
+    [await reports(wrong), target], [await reports(correct, { move: 5 }), target],
+    [await reports([correct[0], [...correct[1], 'Extra']]), target],
+    [await reports(excessive), target.replace('segunda', 'quinta')],
+    [await reports(excessive), target.replace('página 2', 'página 20')],
+    [await reports(excessive), target.replace('página 2', 'página 1 y 2')],
+    [await reports(excessive), target.replace('segunda', 'penúltima')],
+  ]) {
+    assert.equal((await runAgentOutputCheck(source, buffer, request)).output.valid, false, request);
+  }
+});
+
+test('explicit all, page-specific all, occurrence and last refer to the original layout', async () => {
+  const source = await reports(repeat, { backwards: true });
+  const one = [['Informe', 'Mayo', 'Junio'], repeat[1]];
+  for (const [pages, request] of [
+    [excessive, 'Reemplaza todas las apariciones de «Mayo» por «Junio».'],
+    [[repeat[0], excessive[1]], 'En la segunda página cambia todas las apariciones de «Mayo» por «Junio».'],
+    [one, 'Replace the second occurrence of "Mayo" with "Junio" in the PDF.'],
+    [one, 'Reemplaza la aparición 2 de «Mayo» por «Junio».'],
+    [correct, 'Replace the last occurrence of "Mayo" with "Junio".'],
+    [correct, 'En la página 2 cambia la segunda aparición de Mayo por Junio.'],
+  ]) {
+    const result = await runAgentOutputCheck(source, await reports(pages), request);
+    assert.equal(result.output.validation.reason, 'pdf_literal_edit_verified', request);
+    assert.equal(result.output.valid, true, request);
+  }
+  const vague = await runAgentOutputCheck(source, await reports(excessive), 'Cambia «Mayo» por «Junio».');
+  assert.equal(vague.output.valid, false);
+});
+
+test('literal replacement values are not templates or a second pass over new content', async () => {
+  const source = await reports([['Inicial', 'Nuevo', 'Control']]);
+  const task = 'Cambia «Inicial» por «Nuevo» y «Nuevo» por «Final».';
+  const intended = await reports([['Nuevo', 'Final', 'Control']]);
+  const cascade = await reports([['Final', 'Final', 'Control']]);
+  assert.equal((await runAgentOutputCheck(source, intended, task)).output.valid, true);
+  assert.equal((await runAgentOutputCheck(source, cascade, task)).output.valid, false);
+  const cash = await reports([['$&', 'Nuevo', 'Control']]);
+  assert.equal((await runAgentOutputCheck(source, cash, 'Cambia «Inicial» por «$&».')).output.valid, true);
+});
+
+
+test('unchanged text coordinates do not excuse a page rotated or cropped around them', async () => {
+  const original = await reports(repeat);
+  for (const change of ['rotate', 'crop']) {
+    const altered = await PDFDocument.load(await reports(correct));
+    const page = altered.getPage(0);
+    if (change === 'rotate') page.setRotation(degrees(180));
+    else {
+      page.setMediaBox(-20, -20, 510, 710);
+      page.setCropBox(30, 35, 420, 620);
+    }
+    const result = await runAgentOutputCheck(original, Buffer.from(await altered.save()), target);
+    assert.equal(result.output.valid, false, change);
+  }
+});
+
+test('quoted literals that resemble selectors stay literal, including scope words in the new text', async () => {
+  const original = await reports([['Page 3', 'Control']]);
+  const result = await runAgentOutputCheck(original, await reports([['Page 7', 'Control']]), 'Replace "Page 3" with "Page 7".');
+  assert.equal(result.output.valid, true);
+  const many = await reports(repeat);
+  const global = await reports(excessive);
+  for (const request of [
+    'Cambia «Mayo» por «Junio». Conserva todo lo demás.',
+    'En las páginas 1 a 2 cambia «Mayo» por «Junio».',
+    'En la página 1 y la página 2 cambia «Mayo» por «Junio».',
+    'Reemplaza todas las apariciones de «Mayo» por «Junio», excepto la primera.',
+    'Reemplaza todas las apariciones de «Mayo» por «Junio» menos la segunda.',
+  ]) {
+    assert.equal((await runAgentOutputCheck(many, global, request)).output.valid, false, request);
+  }
+});
+
+test('multiple changes cannot offset each other or edit overlapping text', async () => {
+  const source = await reports([['Mayo', 'Control']]);
+  const edited = await reports([['Enero', 'Control']]);
+  const request = 'Cambia «Mayo» por «Enero» y «ay» por «al».';
+  assert.equal((await runAgentOutputCheck(source, edited, request)).output.valid, false);
 });

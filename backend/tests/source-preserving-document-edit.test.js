@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { describe, it } = require('node:test');
-const { randomBytes } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -298,6 +298,24 @@ async function makeDocxWithSingleHeaderCronogramaBuffer({
 }
 
 describe('source-preserving document edit', () => {
+  it('keeps generic summary requests out of the source editor before a search', () => {
+    for (const prompt of [
+      'Consulta la guía y resume el dato principal.',
+      'Resume mi idea principal',
+      'Investiga estas cifras y resume la tendencia general',
+      'Traduce mi frase principal al inglés',
+      'Reescribe mi opinión general',
+      'Cambia el argumento principal',
+      'Actualiza el dato principal con la cifra de hoy',
+    ]) assert.equal(isSourcePreservingEditRequest(prompt, []), false, prompt);
+    for (const prompt of [
+      'Resume mi documento principal',
+      'Reescribe el archivo general',
+      'Actualiza el dato principal en mi Word',
+      'Agrégalo al principal',
+    ]) assert.equal(isSourcePreservingEditRequest(prompt, []), true, prompt);
+  });
+
   it('detects requests to edit the uploaded document instead of creating a new file', () => {
     const prompt = 'quiero que agregues al final el intuemtno de tesis que vamos a aplicar en esta tesis';
 
@@ -1032,6 +1050,8 @@ describe('source-preserving document edit', () => {
     assert.equal(result.format, 'docx');
     assert.equal(result.file.format, 'docx');
     assert.match(result.file.filename, /con_anexos\.docx$/);
+    assert.match(result.file.artifactId, /^[a-f0-9]{16}$/);
+    assert.equal(result.file.artifactId, result.artifact.id);
     assert.ok(result.file.url);
     assert.equal(Object.prototype.hasOwnProperty.call(result.file, 'htmlPreview'), true);
 
@@ -1239,6 +1259,9 @@ describe('source-preserving document edit', () => {
       assert.match(result.content, /Anexo 3/);
 
       const edited = fs.readFileSync(result.artifact.path);
+      assert.equal(result.validation.inputSha256, createHash('sha256').update(fs.readFileSync(originalPath)).digest('hex'));
+      assert.equal(result.validation.outputSha256, createHash('sha256').update(edited).digest('hex'));
+      assert.notEqual(result.validation.inputSha256, result.validation.outputSha256);
       const xml = new PizZip(edited).file('word/document.xml').asText();
       assert.match(xml, /ANEXO 1/);
       assert.match(xml, /ANEXO 3/);

@@ -27,10 +27,17 @@ async function resolveWithinBudget(promise, {
   budgetMs = enrichmentBudgetMs(),
   label = 'semantic-enrichment',
   logger = console,
+  signal,
 } = {}) {
   let timer = null;
   let timedOut = false;
+  let stop;
   const deadline = new Promise((resolve) => {
+    if (signal) {
+      stop = () => resolve(fallback);
+      if (signal.aborted) return stop();
+      signal.addEventListener('abort', stop, { once: true });
+    }
     timer = setTimeout(() => {
       timedOut = true;
       resolve(fallback);
@@ -38,11 +45,15 @@ async function resolveWithinBudget(promise, {
   });
 
   try {
-    const value = await Promise.race([Promise.resolve(promise), deadline]);
+    // Always observe the original work, even if Stop came first. A late
+    // read may reject after its caller already moved on.
+    const value = await Promise.race([deadline, Promise.resolve(promise)]);
+    if (signal?.aborted) return fallback;
     if (timedOut) logger.warn?.(`[chat-latency] ${label} exceeded ${budgetMs}ms; continuing without it`);
     return value;
   } finally {
     if (timer) clearTimeout(timer);
+    if (stop) signal.removeEventListener('abort', stop);
   }
 }
 

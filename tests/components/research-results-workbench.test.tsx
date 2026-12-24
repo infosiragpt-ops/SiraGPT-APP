@@ -1,9 +1,10 @@
 import * as React from "react"
-import { fireEvent, render, screen } from "@testing-library/react"
+import { act, fireEvent, render, screen } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 
 import ResearchResultsWorkbench from "@/components/research/ResearchResultsWorkbench"
 import { RESEARCH_FOLLOW_UP_EVENT, type ResearchResultSource } from "@/lib/research-results"
+import { ResearchActions } from "@/lib/chat/research-actions"
 import { RESEARCH_ARTIFACT_EVENT } from "@/lib/research-artifacts"
 
 const sources: ResearchResultSource[] = [
@@ -48,8 +49,9 @@ describe("ResearchResultsWorkbench", () => {
     fireEvent.click(screen.getByRole("button", { name: "Preguntar" }))
     expect(listener).toHaveBeenCalledTimes(1)
 
-    fireEvent.click(screen.getByRole("button", { name: "Guardar 1" }))
-    await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Guardar 1" })) })
+    expect(onSave).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole("button", { name: "Guardar 1" }).hasAttribute("disabled")).toBe(false)
     expect(onSave.mock.calls[0][0].map((source) => source.title)).toEqual(["Recent trial"])
     document.removeEventListener(RESEARCH_FOLLOW_UP_EVENT, listener)
   })
@@ -73,5 +75,67 @@ describe("ResearchResultsWorkbench", () => {
     expect(detail.outline[0]).toBe("Pregunta clínica")
     expect(detail.sources).toHaveLength(3)
     document.removeEventListener(RESEARCH_ARTIFACT_EVENT, listener)
+  })
+})
+
+describe("scoped exports", () => {
+  it("keeps edited headings on resize and format changes, blocks duplicates and freezes the selection", () => {
+    const actions = { scope: "chat-a", create: vi.fn(() => true), followUp: vi.fn(() => true) }
+    const workbench = (items: ResearchResultSource[]) => (
+      <ResearchActions.Provider value={actions}>
+        <ResearchResultsWorkbench query="bosque" sources={items} />
+      </ResearchActions.Provider>
+    )
+    const { rerender } = render(workbench(sources))
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }))
+    const change = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } })
+    const get = (name: string) => (screen.getByLabelText(name) as HTMLInputElement).value
+    fireEvent.click(screen.getByLabelText("Seleccionar Recent trial para comparar"))
+    click("Preguntar")
+    expect(actions.followUp).toHaveBeenCalledWith(expect.stringContaining("Recent trial"))
+    click("Crear archivo")
+    rerender(workbench([{ title: "Do not include" }]))
+    change("Sección 1", "Incidencia")
+    click("PowerPoint")
+    change("Sección 5", "Balance final")
+    change("Diapositivas totales", "2")
+    expect(screen.getAllByLabelText(/Sección \d+/)).toHaveLength(1)
+    change("Diapositivas totales", "8")
+    expect(get("Sección 5")).toBe("Balance final")
+    click("Word")
+    expect(get("Sección 1")).toBe("Incidencia")
+    click("PowerPoint")
+    change("Sección 1", "balance FINAL")
+    expect(screen.getByRole("alert").textContent).toMatch(/repetidas/)
+    click("Crear PowerPoint")
+    expect(actions.create).not.toHaveBeenCalled()
+    change("Sección 1", "Antecedentes")
+    click("Crear PowerPoint")
+    expect(actions.create).toHaveBeenCalledWith(expect.objectContaining({
+      sources: [sources[1]], outline: ["Antecedentes", expect.any(String), expect.any(String), expect.any(String), "Balance final"],
+    }))
+  })
+
+  it("does not close on busy, send global events or carry an open export into another chat", () => {
+    const create = vi.fn(() => false)
+    const listener = vi.fn()
+    document.addEventListener(RESEARCH_ARTIFACT_EVENT, listener)
+    const workbench = (scope: string) => (
+      <ResearchActions.Provider value={{ scope, followUp: () => true, create }}>
+        <ResearchResultsWorkbench query="bosque" sources={sources} />
+      </ResearchActions.Provider>
+    )
+    try {
+      const { rerender } = render(workbench("chat-a"))
+      fireEvent.click(screen.getByRole("button", { name: "Crear archivo" }))
+      fireEvent.click(screen.getByRole("button", { name: "Crear Word" }))
+      expect(create).toHaveBeenCalledOnce()
+      expect(screen.queryByRole("dialog")).toBeTruthy()
+      rerender(workbench("chat-b"))
+      expect(screen.queryByRole("dialog")).toBeNull()
+      expect(listener).not.toHaveBeenCalled()
+    } finally {
+      document.removeEventListener(RESEARCH_ARTIFACT_EVENT, listener)
+    }
   })
 })

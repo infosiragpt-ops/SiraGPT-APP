@@ -65,7 +65,9 @@ const memorySearch = {
   },
   async execute({ query, topic, limit } = {}, ctx = {}) {
     const gate = needUser(ctx, 'memory_search'); if (gate) return gate;
-    if (!query || typeof query !== 'string') return { ok: false, error: 'memory_search requires a "query"' };
+    if (typeof query !== 'string' || !query.trim()) return { ok: false, error: 'memory_search requires a "query"' };
+    if (!vault.validQuery(query)) return { ok: false, error: 'invalid_memory_query' };
+    query = query.trim();
     ctx.onEvent?.({ type: 'tool_call', tool: 'memory_search', preview: preview(query, 80) });
     const lim = Math.max(1, Math.min(30, Number(limit) || 8));
     const res = topic
@@ -93,7 +95,10 @@ const memoryWrite = {
     const gate = needUser(ctx, 'memory_write'); if (gate) return gate;
     ctx.onEvent?.({ type: 'tool_call', tool: 'memory_write', preview: preview(text, 80) });
     const source = ctx.chatId ? `tool:${String(ctx.chatId).slice(0, 40)}` : 'tool';
-    const res = await vault.write(ctx.userId, { text, topic, importance: importance == null ? 0.6 : importance, source, confidence: 0.9 });
+    // This is a model action, separate from a user's manual POST /memory.
+    const res = await vault.write(ctx.userId, {
+      text, topic, importance: importance == null ? 0.6 : importance, source, confidence: 0.9,
+    }, { automatic: true });
     ctx.onEvent?.({ type: 'tool_output', tool: 'memory_write', ok: !!res.ok, preview: res.ok ? (res.created ? 'Guardado en memoria' : 'Ya estaba en memoria; reforzado') : `No guardado: ${res.error}` });
     if (!res.ok) return { ok: false, error: res.error };
     return { ok: true, created: res.created, entry: { id: res.entry.id, topic: res.entry.topic, text: res.entry.text }, _preview: res.created ? 'Memoria guardada' : 'Memoria reforzada' };
@@ -115,11 +120,16 @@ const memoryForget = {
     const gate = needUser(ctx, 'memory_forget'); if (gate) return gate;
     if (!id && !query) return { ok: false, error: 'memory_forget requires "id" or "query"' };
     ctx.onEvent?.({ type: 'tool_call', tool: 'memory_forget', preview: preview(id || query, 60) });
-    const res = id ? await vault.forget(ctx.userId, id) : await vault.forgetMatching(ctx.userId, query, { limit: 3 });
-    const removed = id ? (res.ok ? 1 : 0) : (res.removed || []).length;
+    // The live reviewer resolves a query before asking. Never rerun that
+    // search after approval or remove a different version of the entry.
+    const reviewed = ctx.reviewedRemoval;
+    const res = reviewed
+      ? await vault.forget(ctx.userId, reviewed.id, { expectedText: reviewed.text })
+      : id ? await vault.forget(ctx.userId, id) : await vault.forgetMatching(ctx.userId, query, { limit: 3 });
+    const removed = id || reviewed ? (res.ok ? 1 : 0) : (res.removed || []).length;
     ctx.onEvent?.({ type: 'tool_output', tool: 'memory_forget', ok: !!res.ok, preview: `${removed} entrada(s) olvidada(s)` });
     if (!res.ok) return { ok: false, error: res.error || 'not_found' };
-    return { ok: true, removed, entries: id ? undefined : (res.removed || []).map((e) => ({ id: e.id, text: e.text })), _preview: `${removed} recuerdo(s) eliminado(s)` };
+    return { ok: true, removed, entries: id || reviewed ? undefined : (res.removed || []).map((e) => ({ id: e.id, text: e.text })), _preview: `${removed} recuerdo(s) eliminado(s)` };
   },
 };
 

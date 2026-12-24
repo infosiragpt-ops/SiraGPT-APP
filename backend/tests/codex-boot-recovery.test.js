@@ -51,7 +51,10 @@ test('interrupted running runs RESUME: re-queued with resume narrative, error cl
   assert.deepEqual(byRun, ['r1', 'r2']);
   // The resume MUST carry a unique jobId (runId alone is a BullMQ no-op while
   // the dead original job record lingers in Redis).
-  for (const e of d.enqueued) assert.equal(e.jobId, `${e.runId}:r1`);
+  for (const e of d.enqueued) {
+    assert.equal(e.jobId, e.runId + '-boot-r1');
+    assert.equal(runs.find(row => row.id === e.runId).jobId, e.jobId);
+  }
   const resumeNotes = d.events.filter((e) => e.type === 'narrative_delta' && String(e.data.text).includes(RESUME_MARKER));
   assert.equal(resumeNotes.length, 2);
   const queuedEvents = d.events.filter((e) => e.type === 'run_status' && e.data.status === 'queued');
@@ -97,7 +100,8 @@ test('queued runs with no live job are re-enqueued; those with a job are left al
   assert.equal(res.reenqueuedQueued, 1);
   assert.equal(d.enqueued.length, 1);
   assert.equal(d.enqueued[0].runId, 'q1');
-  assert.match(String(d.enqueued[0].jobId), /^q1:rq\d+$/);
+  assert.match(d.enqueued[0].jobId, /^q1-boot-q-[a-f0-9]{20}$/);
+  assert.equal(runs[0].jobId, d.enqueued[0].jobId);
 });
 
 test('concurrent boot sweeps claim a running run only once', async () => {
@@ -130,4 +134,72 @@ test('a DB failure never throws out of the sweep', async () => {
   const prisma = { codexRun: { async findMany() { throw new Error('db down'); } } };
   const res = await recoverCodexRunsAfterBoot({ prisma, env: { CODEX_AGENT_V2: '1', NODE_ENV: 'test' } });
   assert.deepEqual(res, EMPTY);
+});
+
+const enabled = { NODE_ENV: 'test', CODEX_AGENT_V2: '1' };
+const saved = {
+  version: 1, projectId: 'p1', sessionId: 'owner-run', cursorSeq: 77,
+  loopState: { summary: 'Informe de ejemplo' }, checkpointSha: 'deadbee',
+};
+
+test('a lookup failure is not evidence of an abandoned delivery', async () => {
+  const running = { id: 'r1', status: 'running', jobId: 'r1-boot-r1' };
+  const queued = { id: 'q1', status: 'queued', jobId: 'q1-permission-5' };
+  const d = makeDeps([running, queued]);
+  const lookedUp = [];
+  d.queue.peekLiveCodexJob = async key => { lookedUp.push(key); throw new Error('offline'); };
+  const result = await recoverCodexRunsAfterBoot({ ...d, env: enabled });
+  assert.deepEqual(result, { ...EMPTY, scanned: 2 });
+  assert.deepEqual(lookedUp, [running.jobId, queued.jobId]);
+  assert.equal(running.status, 'running');
+  assert.equal(queued.status, 'queued');
+  assert.deepEqual(d.events, []);
+  assert.deepEqual(d.enqueued, []);
+});
+
+test('a failed enqueue retains the resume reference across a second boot', async () => {
+  const run = { id: saved.sessionId, projectId: saved.projectId, status: 'running' };
+  const d = makeDeps([run]);
+  const issued = [];
+  d.queue.enqueueCodexRun = async payload => {
+    issued.push(payload);
+    if (issued.length === 1) throw new Error('lost before enqueue');
+  };
+  const sessionService = { readSnapshot: async () => saved };
+  const sweep = () => recoverCodexRunsAfterBoot({ ...d, env: enabled, sessionService });
+  assert.equal((await sweep()).resumedRunning, 0);
+  assert.equal(run.status, 'queued');
+  assert.equal(run.jobId, 'owner-run-boot-r1');
+  assert.equal((await sweep()).reenqueuedQueued, 1);
+  assert.equal(issued.length, 2);
+  assert.deepEqual(issued[0], issued[1]);
+  assert.deepEqual(issued[1].resumeSnapshot, { sessionId: run.id, cursorSeq: 77, checkpointSha: 'deadbee' });
+  assert.ok(!JSON.stringify(issued).includes('Informe'));
+});
+
+for (const status of ['running', 'queued']) {
+  test('a ' + status + ' resume cannot use a snapshot from a different project, run or invalid checkpoint', async () => {
+    for (const patch of [{ projectId: 'another' }, { sessionId: 'another' }, { checkpointSha: 'not-a-checkpoint' }]) {
+      const run = { id: saved.sessionId, projectId: saved.projectId, status, jobId: 'owner-run-boot-r1' };
+      const d = makeDeps([run]);
+      const sessionService = {
+        readSnapshot: async () => ({ ...saved, ...patch }),
+        hasResumableSnapshot: async () => true,
+      };
+      const result = await recoverCodexRunsAfterBoot({ ...d, sessionService, env: enabled });
+      assert.equal(status === 'running' ? result.erroredRunning : result.erroredQueued, 1);
+      assert.equal(run.status, 'error');
+      assert.deepEqual(d.enqueued, []);
+      assert.deepEqual(d.events, [{ runId: run.id, type: 'run_status', data: { status: 'error' } }]);
+    }
+  });
+}
+
+test('an unrelated stall does not affect a newer claim or sweep the whole queue', async () => {
+  const running = { id: 'r1', status: 'running', jobId: 'r1-boot-r1' };
+  const d = makeDeps([running, { id: 'q1', status: 'queued' }]);
+  await recoverCodexRunsAfterBoot({ ...d, env: enabled, stalledJob: { runId: 'r1', jobId: 'r1' } });
+  assert.equal(running.status, 'running');
+  assert.deepEqual(d.events, []);
+  assert.deepEqual(d.enqueued, []);
 });

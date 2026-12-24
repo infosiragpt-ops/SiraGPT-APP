@@ -23,11 +23,11 @@ describe("pending message retry active stream contract", () => {
 
     assert.match(
       retryPendingMessage,
-      /activeStreamingChatIdsRef\.current\.has\(msg\.chatId\)[\s\S]{0,160}return 'defer'/,
+      /streamControllersRef\.current\.has\(msg\.chatId\)[\s\S]{0,160}return 'defer'/,
       "online/init pending-message retry must skip active streaming chats instead of calling addMessage a second time"
     )
 
-    const guardIndex = retryPendingMessage.indexOf("activeStreamingChatIdsRef.current.has(msg.chatId)")
+    const guardIndex = retryPendingMessage.indexOf("streamControllersRef.current.has(msg.chatId)")
     const addMessageIndex = retryPendingMessage.indexOf("await addMessage(")
     assert.ok(guardIndex >= 0 && addMessageIndex >= 0 && guardIndex < addMessageIndex,
       "active-stream guard must run before retryPendingMessage can call addMessage")
@@ -44,7 +44,8 @@ describe("pending message retry active stream contract", () => {
     )
 
     assert.match(addMessage, /savePending\([\s\S]*?requestedIdempotencyKey \|\| undefined/)
-    assert.match(addMessage, /enableAutomaticRetry\([\s\S]*?turnIdempotencyKey[\s\S]*?requestEnvelope/)
+    assert.match(addMessage, /prepareTurnDispatch\([\s\S]*?turnIdempotencyKey[\s\S]*?requestEnvelope[\s\S]*?pendingVersion/)
+    assert.match(addMessage, /if \(!userStopped && !turnAccepted\) \{[\s\S]{0,164}scheduleTurnRetry\(/)
     assert.match(addMessage, /buildPendingGeneratePayload\(\{[\s\S]*?idempotencyKey: turnIdempotencyKey/)
     assert.match(addMessage, /metadata: turnMetadata/)
     assert.match(addMessage, /findPendingTurnMatch\(activeChat\.messages \|\| \[\]/)

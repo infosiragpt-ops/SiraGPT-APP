@@ -25,6 +25,7 @@ const user = {
 }
 
 const chat = {
+  userId: user.id,
   id: "live-progress-chat",
   title: "Progreso QA",
   model: "deepseek-v4-flash",

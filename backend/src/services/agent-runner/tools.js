@@ -27,6 +27,7 @@
 const { makeToolExecutors: makeDocExecutors } = require('../doc-agent/tools');
 const { capabilityRecoveryGuidance, detectMissingDependency } = require('./capability-recovery');
 const sandboxPackages = require('./sandbox-packages/policy');
+const { describeEvidence: describeVettingEvidence } = require('./sandbox-packages/vetting');
 const { PACKAGES_DIR } = require('../doc-agent/sandbox-pip');
 const { CHART_SCHEMA, normalizeNativeChart } = require('../document-pipeline/pptx-native-chart');
 const { executePythonDescription, executeBashDescription } = require('./sandbox-environment');
@@ -164,7 +165,7 @@ const MAX_TABLE_COLS = 8;
 function normalizeOutline(raw) {
   if (!Array.isArray(raw)) return [];
   if (raw.length > 20 && raw.some((item) => item?.chart)) throw new Error('E_PARAMS: Más de 20 diapositivas con gráficas; usa execute_python sin recortar el contenido.');
-  const { normalizeLayoutName, stepParts, tableParts, columnParts, quoteParts } = require('./deck-builder');
+  const { normalizeLayoutName, stepParts, tableParts, columnParts, matrixParts, quoteParts, statParts } = require('./deck-builder');
   const out = [];
   for (const item of raw.slice(0, 20)) {
     if (typeof item === 'string') {
@@ -184,16 +185,32 @@ function normalizeOutline(raw) {
     const entry = { title: t.slice(0, 200), bullets };
     const layout = normalizeLayoutName(item.layout);
     if (layout !== 'auto') entry.layout = layout;
+    if (typeof item.kicker === 'string' && item.kicker.trim()) entry.kicker = item.kicker.trim().slice(0, 60);
     if (typeof item.subtitle === 'string' && item.subtitle.trim()) entry.subtitle = item.subtitle.trim().slice(0, 200);
+    if (typeof item.takeaway === 'string' && item.takeaway.trim()) entry.takeaway = item.takeaway.trim().slice(0, 200);
     if (typeof item.notes === 'string' && item.notes.trim()) entry.notes = item.notes.trim().slice(0, 1500);
-    const columns = columnParts(item.columns);
-    if (columns) {
-      entry.columns = columns.map((col) => ({
-        title: col.title.slice(0, 80),
-        bullets: col.bullets.slice(0, 8).map((b) => b.slice(0, 220)),
+    const stat = statParts(item.stat);
+    if (stat) entry.stat = { value: stat.value.slice(0, 40), caption: String(stat.caption || stat.label || '').slice(0, 140), ...(stat.source ? { source: stat.source.slice(0, 80) } : {}) };
+    const matrixSource = item.matrix || (layout === 'matrix' ? item.columns : null);
+    const matrix = matrixParts(matrixSource);
+    if (matrix) {
+      entry.matrix = matrix.map((cell) => ({
+        title: cell.title.slice(0, 80),
+        bullets: cell.bullets.slice(0, 6).map((b) => b.slice(0, 180)),
       }));
-    } else if (Array.isArray(item.columns) && item.columns.length > 3) {
-      throw new Error(`E_PARAMS: «${entry.title}» tiene ${item.columns.length} columnas; máximo 3 por diapositiva (divide en dos diapositivas).`);
+    } else if (Array.isArray(item.matrix) && item.matrix.length > 4) {
+      throw new Error(`E_PARAMS: «${entry.title}» tiene ${item.matrix.length} cuadrantes; máximo 4 por diapositiva (2×2).`);
+    }
+    if (layout !== 'matrix') {
+      const columns = columnParts(item.columns);
+      if (columns) {
+        entry.columns = columns.map((col) => ({
+          title: col.title.slice(0, 80),
+          bullets: col.bullets.slice(0, 8).map((b) => b.slice(0, 220)),
+        }));
+      } else if (Array.isArray(item.columns) && item.columns.length > 3) {
+        throw new Error(`E_PARAMS: «${entry.title}» tiene ${item.columns.length} columnas; máximo 3 por diapositiva (divide en dos diapositivas).`);
+      }
     }
     const steps = (Array.isArray(item.steps) ? item.steps : []).map(stepParts).filter(Boolean);
     if (steps.length >= 2) {
@@ -291,14 +308,28 @@ const SLIDE_SCHEMA = {
   type: 'object',
   properties: {
     title: { type: 'string', description: 'Takeaway title, ≤ 8 words.' },
+    kicker: { type: 'string', description: 'Optional uppercase category/section eyebrow above the title (1-4 words, e.g. «IMPACTO FINANCIERO», «ARQUITECTURA»).' },
     bullets: { type: 'array', items: { type: 'string' }, description: '3-5 bullets of ≤ 14 words. «35% ahorro anual» (figure first) renders as a KPI tile.' },
-    layout: { type: 'string', description: 'Optional. Design mode: bullets | columns | timeline | table | quote | agenda | section | closing (default auto, inferred from the fields). Template mode: the template layout name or index for this slide.' },
+    layout: { type: 'string', description: 'Optional. Design mode: bullets | columns | matrix | timeline | table | quote | agenda | section | closing (default auto, inferred from the fields). Template mode: the template layout name or index for this slide.' },
     role: { type: 'string', enum: ['cover', 'content', 'section', 'closing'], description: 'Template mode: which kind of layout to pick when `layout` is omitted.' },
     subtitle: { type: 'string', description: 'Optional one-line context under the title (template mode: the subtitle placeholder text).' },
+    takeaway: { type: 'string', description: 'Optional bottom executive synthesis callout bar (1 concise sentence, ≤ 18 words).' },
     notes: { type: 'string', description: 'Speaker notes: 1-3 sentences the presenter says on this slide.' },
+    stat: {
+      type: 'object',
+      description: 'Hero metric highlight on the left + supporting bullets on the right: {value: "+42%", caption: "Incremento YoY en margen operativo", source?: "Q4"}.',
+      properties: { value: { type: 'string' }, caption: { type: 'string' }, label: { type: 'string' }, source: { type: 'string' } },
+      required: ['value'],
+      additionalProperties: false,
+    },
     columns: {
       type: 'array',
       description: '2-3 columns to compare options/scenarios: [{title, bullets}].',
+      items: { type: 'object', properties: { title: { type: 'string' }, bullets: { type: 'array', items: { type: 'string' } } }, required: ['title'], additionalProperties: false },
+    },
+    matrix: {
+      type: 'array',
+      description: '2×2 quadrant / SWOT / FODA grid (up to 4 cards): [{title, bullets}].',
       items: { type: 'object', properties: { title: { type: 'string' }, bullets: { type: 'array', items: { type: 'string' } } }, required: ['title'], additionalProperties: false },
     },
     steps: {
@@ -485,7 +516,7 @@ const BASE_TOOL_DEFINITIONS = [
     function: {
       name: 'create_presentation',
       description:
-        'Create a NEW PowerPoint. With `template` (an uploaded .pptx/.potx the user asked to follow: "con este formato", "usa esta plantilla") the deck is BUILT ON that file: its masters, layouts, theme, fonts and logos are kept byte-identical, its sample slides are removed and every outline entry fills one of ITS layouts (optional per-entry `layout` name/index and `role` cover|content|section|closing). Without `template` it starts from scratch with the professional design system (cover, agenda, cards, KPI tiles, comparison columns, process timelines, styled tables, quotes, section dividers, closing slide, footer «NN / TT», speaker notes). Always adds one title slide before the outline. REQUIRED: pass `outline` with REAL content slides only, excluding the cover. Each entry has a title and ONE of: bullets (3-5, ≤14 words; «35% ahorro» becomes a KPI tile), columns (2-3 {title,bullets} to compare), steps (2-6 {title,description} of a process), table ({headers,rows} ≤14×8), quote ({text,author}), or a native editable `chart`; plus optional `layout`, `subtitle` and speaker `notes`. For N total slides (N >= 2), provide N-1 outline entries. For a single slide or a coverless deck, use execute_python. Preserve requested chart type, all values, series, colors and layout. Use execute_python for unsupported designs; never replace a requested chart with bullets. `color` sets the overall slide background only when requested; series colors belong in chart.series[].color. Omit color for a clean light theme; never pass theme or color together with `template`. Without a template the result lists `designWarnings` (dense slides, long titles, missing notes…): fix them and call again with the same filename. Writes /workspace/outputs/<file>.pptx.',
+        'Create a NEW PowerPoint. With `template` (an uploaded .pptx/.potx the user asked to follow: "con este formato", "usa esta plantilla") the deck is BUILT ON that file: its masters, layouts, theme, fonts and logos are kept byte-identical, its sample slides are removed and every outline entry fills one of ITS layouts (optional per-entry `layout` name/index and `role` cover|content|section|closing). Without `template` it starts from scratch with the professional design system (cover, agenda, cards, KPI tiles, hero stat + context, 2×2 matrix/SWOT, comparison columns, process timelines, styled tables, quotes, section dividers, closing slide, takeaway bar, footer «NN / TT», speaker notes). Always adds one title slide before the outline. REQUIRED: pass `outline` with REAL content slides only, excluding the cover. Each entry has a title and ONE of: bullets (3-5, ≤14 words; «35% ahorro» becomes a KPI tile), stat ({value,caption,source} + bullets), columns (2-3 {title,bullets} to compare), matrix (2-4 {title,bullets} 2×2 quadrant/SWOT), steps (2-6 {title,description} of a process), table ({headers,rows} ≤14×8), quote ({text,author}), or a native editable `chart`; plus optional `kicker`, `layout`, `subtitle`, `takeaway`, and speaker `notes`. For N total slides (N >= 2), provide N-1 outline entries. For a single slide or a coverless deck, use execute_python. Preserve requested chart type, all values, series, colors and layout. Use execute_python for unsupported designs; never replace a requested chart with bullets. `color` sets the overall slide background only when requested; series colors belong in chart.series[].color. Omit color for a clean light theme; never pass theme or color together with `template`. Without a template the result lists `designWarnings` (dense slides, long titles, missing notes…): fix them and call again with the same filename. Writes /workspace/outputs/<file>.pptx.',
       parameters: {
         type: 'object',
         properties: {
@@ -506,7 +537,7 @@ const BASE_TOOL_DEFINITIONS = [
           slides: { type: 'integer', description: 'Slide count when no outline is given (2-20).' },
           filename: { type: 'string', description: 'Output filename ending in .pptx' },
           template: { type: 'string', description: 'MANDATORY when the user attached a format/template: path of the uploaded .pptx/.potx (uploads/<name>). The deck is built on it; never pass a SiraGPT theme or color together with it.' },
-          subtitle: { type: 'string', description: 'Cover subtitle (template mode).' },
+          subtitle: { type: 'string', description: 'Optional cover subtitle (one executive line under the cover title).' },
           keep_sample_slides: { type: 'boolean', description: 'Template mode: keep the template\'s own sample slides before the new ones (default false: they are removed).' },
         },
         required: ['topic'],
@@ -519,18 +550,22 @@ const BASE_TOOL_DEFINITIONS = [
     function: {
       name: 'add_slide',
       description:
-        'Add ONE new slide to an EXISTING deck created by SiraGPT (create_presentation or a sira_design restyle), keeping its theme, fonts, cards and footer numbering. Give it REAL content with the same fields as a create_presentation outline entry: title plus bullets, columns, steps, table or quote, optional layout / subtitle / notes. `position` is the 1-based place of the new slide (default: before the closing slide when the deck ends with one, else last). Writes /workspace/outputs/<stem>-v2.pptx (or -v(N+1)). Not for charts (use execute_python) nor for decks made elsewhere (the tool answers ERROR: copy an existing slide\'s format with python-pptx instead). On a deck built from the user\'s template use office_edit ops add_slide / duplicate_slide (they reuse the template layouts). Never rebuild the deck to add a slide.',
+        'Add ONE new slide to an EXISTING deck created by SiraGPT (create_presentation or a sira_design restyle), keeping its theme, fonts, cards and footer numbering. Give it REAL content with the same fields as a create_presentation outline entry: title plus bullets, stat, columns, matrix, steps, table or quote, optional kicker / layout / subtitle / takeaway / notes. `position` is the 1-based place of the new slide (default: before the closing slide when the deck ends with one, else last). Writes /workspace/outputs/<stem>-v2.pptx (or -v(N+1)). Not for charts (use execute_python) nor for decks made elsewhere (the tool answers ERROR: copy an existing slide\'s format with python-pptx instead). On a deck built from the user\'s template use office_edit ops add_slide / duplicate_slide (they reuse the template layouts). Never rebuild the deck to add a slide.',
       parameters: {
         type: 'object',
         properties: {
           description: DESCRIPTION_PARAM,
           path: { type: 'string', description: 'pptx path relative to /workspace (the LAST version of the deck).' },
           title: { type: 'string', description: 'Slide title (≤ 8 words).' },
+          kicker: { type: 'string', description: 'Optional uppercase category eyebrow above the title (1-4 words).' },
           bullets: { type: 'array', items: { type: 'string' } },
-          layout: { type: 'string', description: 'bullets | columns | timeline | table | quote | section | closing (default auto).' },
+          layout: { type: 'string', description: 'bullets | columns | matrix | timeline | table | quote | section | closing (default auto).' },
           subtitle: { type: 'string' },
+          takeaway: { type: 'string', description: 'Optional bottom executive takeaway callout bar (1 sentence).' },
           notes: { type: 'string', description: 'Speaker notes (1-3 sentences).' },
+          stat: { type: 'object', properties: { value: { type: 'string' }, caption: { type: 'string' }, label: { type: 'string' }, source: { type: 'string' } }, required: ['value'], additionalProperties: false },
           columns: { type: 'array', items: { type: 'object', properties: { title: { type: 'string' }, bullets: { type: 'array', items: { type: 'string' } } }, required: ['title'], additionalProperties: false } },
+          matrix: { type: 'array', items: { type: 'object', properties: { title: { type: 'string' }, bullets: { type: 'array', items: { type: 'string' } } }, required: ['title'], additionalProperties: false } },
           steps: { type: 'array', items: { type: 'object', properties: { title: { type: 'string' }, description: { type: 'string' } }, required: ['title'], additionalProperties: false } },
           table: { type: 'object', properties: { headers: { type: 'array', items: { type: 'string' } }, rows: { type: 'array', items: { type: 'array', items: { type: 'string' } } } }, required: ['rows'], additionalProperties: false },
           quote: { type: 'object', properties: { text: { type: 'string' }, author: { type: 'string' } }, required: ['text'], additionalProperties: false },
@@ -591,6 +626,58 @@ const INSTALL_TOOL_DEFINITION = {
   },
 };
 
+/**
+ * The same tool when vetting is on (policy.vetting): names outside the
+ * curated list are not refused outright; the server vets them first.
+ */
+const VETTED_INSTALL_TOOL_DEFINITION = {
+  type: 'function',
+  function: {
+    ...INSTALL_TOOL_DEFINITION.function,
+    description:
+      'Install Python packages from PyPI into this conversation\'s sandbox (kept for later turns). Call it ONLY after an import failed with ModuleNotFoundError; pass exact PyPI distribution names («opencv-python-headless», «seaborn==0.13.2»), never URLs, paths or modules («cv2»; the import name can differ from the distribution). Curated packages install directly; any other package is vetted first (PyPI history and adoption, malware advisories, look-alike names) together with its dependencies, and a refused name must not be retried. execute_python keeps no network; only the installer reaches the package index.',
+  },
+};
+
+/** A requirement pinned to the release the vetting approved (extras kept). */
+function pinnedRequirement(parsed, verdict) {
+  const name = (verdict && verdict.name) || (parsed && parsed.name);
+  const version = verdict && verdict.evidence && verdict.evidence.version;
+  if (!name || !version) return parsed || null;
+  const extras = (parsed && parsed.extras) || '';
+  return { ...(parsed || {}), name, extras, specifier: `==${version}`, spec: `${name}${extras}==${version}` };
+}
+
+// Dependencies outside the curated list vetted for one install; a library
+// pulling in more than this is refused rather than vetted name by name.
+const MAX_VETTED_DEPENDENCIES = 40;
+
+/** POSIX single-quote: nothing inside is expanded by the shell ($, `…`, \). */
+function shQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * The heredoc terminator for a script: «PY» unless one of the script's own
+ * lines is exactly «PY» (a multi-line string listing country codes, AR / PY /
+ * UY…). Bash would end the heredoc there and run the rest of the Python as
+ * shell commands.
+ */
+function heredocDelimiter(code) {
+  const lines = new Set(String(code).split('\n'));
+  if (!lines.has('PY')) return 'PY';
+  let delimiter;
+  do {
+    delimiter = `SIRA_PY_${require('crypto').randomBytes(6).toString('hex')}`;
+  } while (lines.has(delimiter));
+  return delimiter;
+}
+
+/** The install tool definition for a resolved package policy. */
+function installToolDefinition(policy) {
+  return policy && policy.vetting ? VETTED_INSTALL_TOOL_DEFINITION : INSTALL_TOOL_DEFINITION;
+}
+
 const PREVIEW_SCRIPT = `
 import json, os, sys, glob
 out_dir = sys.argv[1]
@@ -631,6 +718,10 @@ function makeToolExecutors(sandbox, { setSlideBackgrounds, web, office, deck, ca
   const policy = capabilityOpts.policy || sandboxPackages.resolvePolicy(capabilityOpts.env || process.env);
   const onGap = typeof capabilityOpts.onGap === 'function' ? capabilityOpts.onGap : null;
   const onInstall = typeof capabilityOpts.onInstall === 'function' ? capabilityOpts.onInstall : null;
+  // Vetting of names outside the curated list (sandbox-packages/vetting.js)
+  // runs only when the caller wires a vetter AND the policy allows it.
+  const vetter = capabilityOpts.vetter && typeof capabilityOpts.vetter.vet === 'function' ? capabilityOpts.vetter : null;
+  const vettingOn = Boolean(vetter && policy.enabled && policy.vetting);
   const reportedGaps = new Set();
   let installCalls = 0;
   const reportGap = (gap) => {
@@ -671,7 +762,7 @@ function makeToolExecutors(sandbox, { setSlideBackgrounds, web, office, deck, ca
       allowed: policy.enabled && allowed,
       tool,
     });
-    return capabilityRecoveryGuidance(stderr, { language: lang, exitCode, policy, package: pkg, allowed });
+    return capabilityRecoveryGuidance(stderr, { language: lang, exitCode, policy, package: pkg, allowed, vetting: vettingOn });
   };
   const explainInstallFailure = (result) => {
     const code = String(result && result.code || 'install_failed');
@@ -693,6 +784,19 @@ function makeToolExecutors(sandbox, { setSlideBackgrounds, web, office, deck, ca
         return 'the sandbox has no space left; nothing was installed.';
       case 'conflict':
         return 'the request conflicts with the libraries built into the sandbox image (their versions are fixed so numpy/pandas/lxml/python-pptx keep working); nothing was installed. Drop the version pin or use the installed version.';
+      case 'dependency_refused':
+        return `the dependencies it needs did not pass vetting (${(result.refusedDependencies || []).map((v) => `«${v.name}»: ${v.detail}`).join('; ')}); nothing was installed. Do not retry; use an installed equivalent or state the missing capability.`;
+      case 'vetting_unavailable':
+        return `the dependencies it needs could not be verified right now (${(result.unverifiedDependencies || []).map((v) => `«${v.name}»: ${v.detail}`).join('; ')}); nothing was installed. This is temporary (the package index or the advisory database did not answer): retry once in a moment, or continue with the installed libraries.`;
+      case 'pinned_dependency_conflict':
+        return `its dependencies only install at the vetted releases (${(result.pinnedDependencies || []).join(', ')}), and the package requires other versions of them; nothing was installed. Pin a release of the package that accepts those versions, or use an installed equivalent.`;
+      case 'too_many_dependencies': {
+        const limit = Number.isInteger(result.dependencyLimit) ? result.dependencyLimit : MAX_VETTED_DEPENDENCIES;
+        const why = limit < MAX_VETTED_DEPENDENCIES
+          ? `this sandbox installs at most ${limit} of them together with the package`
+          : `at most ${MAX_VETTED_DEPENDENCIES} are vetted per install`;
+        return `it pulls in ${result.dependencyCount} packages outside the curated list (${why}); nothing was installed. Use a lighter library or state the missing capability.`;
+      }
       case 'commit_failed':
         return 'the packages were downloaded but could not be written into the workspace, so the package folder may be incomplete; do not rely on them in this turn.';
       default:
@@ -732,7 +836,8 @@ function makeToolExecutors(sandbox, { setSlideBackgrounds, web, office, deck, ca
       // Compile the user's source separately so future imports and line
       // numbers retain normal stdin semantics instead of receiving a prefix.
       const bootstrap = "import sys; sys.path.insert(0, '/workspace/tmp'); sys.argv[0] = '-'; globals()['__file__'] = '<stdin>'; exec(compile(sys.stdin.read(), '<stdin>', 'exec'))";
-      const wrapped = `python3 -c "${bootstrap}" <<'PY'\n${code}\nPY`;
+      const delimiter = heredocDelimiter(code);
+      const wrapped = `python3 -c "${bootstrap}" <<'${delimiter}'\n${code}\n${delimiter}`;
       const r = await sandbox.exec(wrapped, { timeoutMs: CMD_TIMEOUT_MS, signal: ctx.signal });
       const parts = [];
       if (r.stdout) parts.push(r.stdout);
@@ -774,15 +879,22 @@ function makeToolExecutors(sandbox, { setSlideBackgrounds, web, office, deck, ca
       const raw = args && args.packages;
       const list = Array.isArray(raw) ? raw : (raw ? [raw] : []);
       const checked = sandboxPackages.validateRequest(list, policy);
-      if (!checked.ok) {
-        const invalid = checked.rejected.filter((r) => r.reason === 'invalid_spec').map((r) => r.raw);
-        const denied = checked.rejected.filter((r) => r.reason === 'not_allowed').map((r) => r.name);
-        const tooMany = checked.rejected.find((r) => r.reason === 'too_many');
-        for (const name of denied) reportGap({ kind: 'python_package', name, package: name, allowed: false, tool: 'install_sandbox_package' });
+      const invalid = checked.rejected.filter((r) => r.reason === 'invalid_spec').map((r) => r.raw);
+      const outside = checked.rejected.filter((r) => r.reason === 'not_allowed');
+      const tooMany = checked.rejected.find((r) => r.reason === 'too_many')
+        || (vettingOn && checked.requirements.length + outside.length > policy.maxPackages ? { limit: policy.maxPackages } : null);
+      // With vetting on, a name outside the curated list is vetted instead of
+      // refused. Invalid specs and oversize batches are still refused whole.
+      const vetOutside = vettingOn && outside.length > 0 && !invalid.length && !tooMany;
+      if (!checked.ok && !vetOutside) {
+        const denied = outside.map((r) => r.name);
+        // With vetting on these names were not judged (the batch failed for
+        // another reason), so they are not gaps yet.
+        if (!vettingOn) for (const name of denied) reportGap({ kind: 'python_package', name, package: name, allowed: false, tool: 'install_sandbox_package' });
         const parts = ['ERROR: nothing was installed.'];
         if (!list.length) parts.push('Pass packages: ["name", …].');
         if (invalid.length) parts.push(`Invalid specs (only «name», «name[extra]», «name==1.2» are accepted; never URLs, paths or module names): ${invalid.join(', ')}.`);
-        if (denied.length) parts.push(`Not on the approved package list (reported to the administrator; do not retry them): ${denied.join(', ')}.`);
+        if (denied.length && !vettingOn) parts.push(`Not on the approved package list (reported to the administrator; do not retry them): ${denied.join(', ')}.`);
         if (tooMany) parts.push(`At most ${tooMany.limit} packages per call.`);
         parts.push('Use an installed equivalent or tell the user precisely which capability is missing.');
         return parts.join(' ');
@@ -790,37 +902,138 @@ function makeToolExecutors(sandbox, { setSlideBackgrounds, web, office, deck, ca
       if (installCalls >= policy.maxPerTurn) {
         return `ERROR: the install budget for this turn is exhausted (${policy.maxPerTurn} calls). Work with what is installed or state the missing capability.`;
       }
+      const isDenied = (name) => Boolean(policy.deny && policy.deny.has(sandboxPackages.normalizePackageName(name)));
+      const deniedOutside = vetOutside ? outside.filter((r) => isDenied(r.name)).map((r) => r.name) : [];
+      if (deniedOutside.length) {
+        for (const name of deniedOutside) reportGap({ kind: 'python_package', name, package: name, allowed: false, tool: 'install_sandbox_package' });
+        return `ERROR: nothing was installed. Blocked by the administrator on this server: ${deniedOutside.join(', ')}. Do not retry them; use an installed equivalent or tell the user precisely which capability is missing.`;
+      }
       installCalls += 1;
-      const specs = checked.requirements.map((r) => r.spec);
       const startedAt = Date.now();
-      let result;
-      try {
-        result = await sandbox.installPythonPackages({
-          requirements: specs,
-          allowJson: sandboxPackages.allowlistJson(policy),
-          indexUrl: policy.indexUrl,
-          network: policy.network,
-          timeoutMs: policy.timeoutMs,
-          maxBytes: policy.maxBytes,
-          tmpSize: policy.tmpSize,
-          signal: ctx.signal,
-        });
-      } catch (err) {
-        result = {
-          ok: false, code: 'install_failed', installed: [], notAllowed: [], notFound: [], bytes: 0,
-          durationMs: Date.now() - startedAt, detail: String(err && err.message || err).slice(0, 300),
-        };
+      const requirements = [...checked.requirements];
+      const allow = new Set(policy.allow);
+      let vetted = [];
+      if (vetOutside) {
+        const parsedOutside = outside.map((r) => sandboxPackages.parseRequirement(r.raw)).filter(Boolean);
+        const verdicts = await vetter.vet(
+          parsedOutside.map((r) => ({ name: r.name, specifier: r.specifier || '' })),
+          { signal: ctx.signal },
+        );
+        const refused = verdicts.filter((v) => !v || !v.ok);
+        if (refused.length) {
+          // Stop pressed while vetting: the verdicts read «unavailable», but
+          // the truth is that the user cancelled.
+          if (ctx.signal && ctx.signal.aborted) {
+            installCalls -= 1;
+            return `ERROR: ${explainInstallFailure({ code: 'aborted' })}`;
+          }
+          // An outage (PyPI / OSV unreachable, adoption data missing) is not a
+          // verdict: never a capability gap for the administrator, never
+          // «do not retry», and it does not spend the turn's install budget.
+          const definitive = refused.filter((v) => !v || v.reason !== 'vet_unavailable');
+          const unverified = refused.filter((v) => v && v.reason === 'vet_unavailable');
+          for (const v of definitive) reportGap({ kind: 'python_package', name: v && v.name, package: v && v.name, allowed: false, tool: 'install_sandbox_package' });
+          if (onInstall) {
+            try { onInstall({ requested: parsedOutside.map((r) => r.spec), driver: sandbox.driver || null, ok: false, code: definitive.length ? 'vetting_refused' : 'vetting_unavailable', refused: refused.map((v) => ({ name: v && v.name, reason: v && v.reason })) }); } catch (_) { /* telemetry never breaks a tool */ }
+          }
+          const describe = (list) => list.map((v) => `«${v && v.name}»: ${v && v.detail}`).join('; ');
+          if (!definitive.length) {
+            installCalls -= 1;
+            return `ERROR: nothing was installed. The package vetting could not verify ${describe(unverified)}. This is temporary (the package index or the advisory database did not answer): retry once in a moment, or continue with the installed libraries.`;
+          }
+          const parts = [`ERROR: nothing was installed. Refused by the package vetting: ${describe(definitive)}. Do not retry these names; use an installed equivalent or tell the user precisely which capability is missing.`];
+          if (unverified.length) parts.push(`Could not be verified right now (temporary; may be retried once later): ${describe(unverified)}.`);
+          return parts.join(' ');
+        }
+        vetted = verdicts;
+        for (const v of verdicts) allow.add(v.name);
+        // pip gets EXACTLY the vetted release: an open range or an unpinned
+        // name could otherwise resolve to another (unvetted) version.
+        requirements.push(...parsedOutside.map((r, i) => pinnedRequirement(r, verdicts[i])));
+      }
+      let specs = requirements.map((r) => r.spec);
+      const install = async (timeoutMs) => {
+        try {
+          return await sandbox.installPythonPackages({
+            requirements: specs,
+            allowJson: JSON.stringify([...allow].sort()),
+            indexUrl: policy.indexUrl,
+            network: policy.network,
+            timeoutMs,
+            maxBytes: policy.maxBytes,
+            tmpSize: policy.tmpSize,
+            signal: ctx.signal,
+          });
+        } catch (err) {
+          return {
+            ok: false, code: 'install_failed', installed: [], notAllowed: [], notFound: [], bytes: 0,
+            durationMs: Date.now() - startedAt, detail: String(err && err.message || err).slice(0, 300),
+          };
+        }
+      };
+      let result = await install(policy.timeoutMs);
+      // The retry sends the package AND its pinned dependencies: a driver
+      // that takes a bounded list (the remote sandbox service: 20 entries)
+      // would answer an opaque «400 invalid_install_request» after all the
+      // vetting work. Refuse up front with the real limit instead.
+      const driverCap = Number.isInteger(sandbox.maxInstallRequirements) && sandbox.maxInstallRequirements > 0
+        ? sandbox.maxInstallRequirements
+        : Infinity;
+      const dependencyLimit = Math.max(0, Math.min(MAX_VETTED_DEPENDENCIES, driverCap - requirements.length));
+      // pip resolved dependencies outside the list. The installer refused
+      // BEFORE streaming anything, so vet exactly those names and try once
+      // more with them allowed.
+      if (vettingOn && result && result.code === 'not_allowed' && Array.isArray(result.notAllowed) && result.notAllowed.length) {
+        const deps = [...new Set(result.notAllowed.map((n) => sandboxPackages.normalizePackageName(n)))].filter((n) => n && !allow.has(n));
+        const blockedDeps = deps.filter(isDenied);
+        if (blockedDeps.length) {
+          result = {
+            ...result,
+            code: 'dependency_refused',
+            refusedDependencies: blockedDeps.map((name) => ({ name, detail: 'blocked by the administrator on this server' })),
+            notAllowed: blockedDeps,
+          };
+        } else if (deps.length > dependencyLimit) {
+          result = { ...result, code: 'too_many_dependencies', dependencyCount: deps.length, dependencyLimit };
+        } else if (deps.length) {
+          const verdicts = await vetter.vet(deps.map((name) => ({ name })), { signal: ctx.signal });
+          const refusedDeps = verdicts.filter((v) => !v || !v.ok);
+          const definitiveDeps = refusedDeps.filter((v) => !v || v.reason !== 'vet_unavailable');
+          if (refusedDeps.length && ctx.signal && ctx.signal.aborted) {
+            result = { ...result, code: 'aborted', notAllowed: [] };
+          } else if (definitiveDeps.length) {
+            result = { ...result, code: 'dependency_refused', refusedDependencies: definitiveDeps, notAllowed: definitiveDeps.map((v) => v && v.name) };
+          } else if (refusedDeps.length) {
+            // Only an outage: no gap is reported and the model may retry.
+            result = { ...result, code: 'vetting_unavailable', unverifiedDependencies: refusedDeps, notAllowed: [] };
+          } else {
+            vetted = [...vetted, ...verdicts];
+            for (const v of verdicts) allow.add(v.name);
+            // The dependencies are pinned to the vetted releases too.
+            const pinnedDeps = verdicts.map((v) => pinnedRequirement(null, v)).filter(Boolean);
+            requirements.push(...pinnedDeps);
+            specs = requirements.map((r) => r.spec);
+            result = await install(Math.max(30_000, policy.timeoutMs - (Date.now() - startedAt)));
+            if (result && result.code === 'conflict') {
+              result = { ...result, code: 'pinned_dependency_conflict', pinnedDependencies: pinnedDeps.map((r) => r.spec) };
+            }
+          }
+        }
       }
       if (!result || typeof result !== 'object') result = { ok: false, code: 'install_failed', installed: [], notAllowed: [], notFound: [], bytes: 0, durationMs: Date.now() - startedAt, detail: '' };
       if (onInstall) {
-        try { onInstall({ requested: specs, driver: sandbox.driver || null, ...result }); } catch (_) { /* telemetry never breaks a tool */ }
+        const vettedTelemetry = vetted.length ? { vetted: vetted.map((v) => ({ name: v.name, ...v.evidence })) } : {};
+        try { onInstall({ requested: specs, driver: sandbox.driver || null, ...result, ...vettedTelemetry }); } catch (_) { /* telemetry never breaks a tool */ }
       }
       if (result.ok) {
         const installed = Array.isArray(result.installed) ? result.installed : [];
         await updateManifest(installed, specs);
         const names = installed.map((i) => `${i.name}${i.version ? ` ${i.version}` : ''}`);
+        const vettedNote = vetted.length
+          ? ` Outside the curated list, vetted: ${vetted.map((v) => `${v.name} (${describeVettingEvidence(v.evidence)})`).join('; ')}.`
+          : '';
         return names.length
-          ? `Installed into the sandbox: ${names.join(', ')}. Import them normally in execute_python (no restart needed).`
+          ? `Installed into the sandbox: ${names.join(', ')}. Import them normally in execute_python (no restart needed).${vettedNote}`
           : `Already available: ${specs.join(', ')} (nothing new was needed). Import them normally in execute_python.`;
       }
       for (const name of result.notAllowed || []) reportGap({ kind: 'python_package', name, package: name, allowed: false, tool: 'install_sandbox_package' });
@@ -854,8 +1067,11 @@ function makeToolExecutors(sandbox, { setSlideBackgrounds, web, office, deck, ca
       if (!pattern) return 'ERROR: pattern is required';
       const rel = String(args?.path || '.').replace(/^\/workspace\/?/, '') || '.';
       const exclude = /^(\.\/)?\.sira-packages/.test(rel) ? '' : "--exclude-dir='.sira-packages*' ";
+      // Single quotes: inside double quotes bash would expand «\$[0-9]+» (a
+      // search for currency amounts) to «\-9+» and run $(…) / `…` in a
+      // pattern. `--` keeps a pattern that starts with «-» a pattern.
       const r = await sandbox.exec(
-        `cd /workspace && grep -rnE --binary-files=without-match ${exclude}-m 50 ${JSON.stringify(pattern)} ${JSON.stringify(rel)} 2>/dev/null | head -200`,
+        `cd /workspace && grep -rnE --binary-files=without-match ${exclude}-m 50 -- ${shQuote(pattern)} ${shQuote(rel)} 2>/dev/null | head -200`,
         { timeoutMs: 30_000, signal: ctx.signal },
       );
       const out = String(r.stdout || '').trim();
@@ -916,11 +1132,21 @@ function makeToolExecutors(sandbox, { setSlideBackgrounds, web, office, deck, ca
         const filename = String(args?.filename || `${topic.replace(/[^\w\-]+/g, '-').slice(0, 40) || 'presentacion'}.pptx`).replace(/\.(pptx|potx|pptm)$/i, '') + '.pptx';
         const outRel = `outputs/${filename}`;
         const rawOutline = Array.isArray(args?.outline) ? args.outline : [];
+        if (outline.length !== rawOutline.length) {
+          return 'ERROR: E_PARAMS: Cada elemento de la plantilla necesita título. Divide el contenido en lotes de hasta 20 láminas.';
+        }
+        if (rawOutline.some(item => item?.notes !== undefined &&
+          (typeof item.notes !== 'string' || item.notes.length > 16000))) {
+          return 'ERROR: E_PARAMS: Las notas de cada lámina deben ser texto de hasta 16000 caracteres.';
+        }
         const items = outline.map((item, i) => ({
           title: item.title,
           bullets: item.bullets,
           ...(item.chart ? { chart: item.chart } : {}),
           ...(rawOutline[i] && rawOutline[i].layout ? { layout: rawOutline[i].layout } : {}),
+          // Template notes are written directly to the notes part. Preserve
+          // line breaks and avoid the shorter limit for the generated deck.
+          ...(rawOutline[i]?.notes !== undefined ? { notes: rawOutline[i].notes } : {}),
           ...(rawOutline[i] && rawOutline[i].role ? { role: rawOutline[i].role } : {}),
           ...(rawOutline[i] && rawOutline[i].subtitle ? { subtitle: rawOutline[i].subtitle } : {}),
         }));
@@ -942,6 +1168,7 @@ function makeToolExecutors(sandbox, { setSlideBackgrounds, web, office, deck, ca
             theme: 'template',
             slides: res.slides,
             layoutsUsed: (res.created || []).map((c) => c.layout),
+            notesSlides: res.notes_count,
             removedSampleSlides: res.removed_sample_slides,
             leftoverPlaceholderTextOn: res.leftover_placeholder_text_on || [],
             warnings: res.warnings || [],
@@ -976,7 +1203,8 @@ function makeToolExecutors(sandbox, { setSlideBackgrounds, web, office, deck, ca
         const theme = resolveDesignTheme({ prompt: deckPrompt, colorHex: requestedHex, themeId: requestedHex ? null : (args?.theme || null) });
         if (theme && theme.palette) {
           if (!requestedHex) hex = theme.palette.bg;
-          const buffer = await buildThemedDeck({ PptxGenJS, title, topic, plan, theme, colorLocked: Boolean(requestedHex) });
+          const coverSubtitle = typeof args?.subtitle === 'string' && args.subtitle.trim() ? args.subtitle.trim().slice(0, 200) : '';
+          const buffer = await buildThemedDeck({ PptxGenJS, title, topic, subtitle: coverSubtitle, plan, theme, colorLocked: Boolean(requestedHex) });
           const outRel = `outputs/${filename}`;
           await sandbox.writeFile(outRel, buffer);
           const designWarnings = outline.length ? auditDeckPlan(plan) : ['Sin outline: la presentación solo tiene títulos de sección; vuelve a llamar con el contenido real.'];
@@ -1066,8 +1294,10 @@ function makeToolExecutors(sandbox, { setSlideBackgrounds, web, office, deck, ca
       let item;
       try {
         const [normalized] = normalizeOutline([{
-          title: args?.title, bullets: args?.bullets, layout: args?.layout, subtitle: args?.subtitle, notes: args?.notes,
-          columns: args?.columns, steps: args?.steps, table: args?.table, quote: args?.quote,
+          title: args?.title, kicker: args?.kicker, bullets: args?.bullets, layout: args?.layout,
+          subtitle: args?.subtitle, takeaway: args?.takeaway, notes: args?.notes,
+          stat: args?.stat, columns: args?.columns, matrix: args?.matrix, steps: args?.steps,
+          table: args?.table, quote: args?.quote,
         }]);
         item = normalized;
       } catch (err) {
@@ -1170,7 +1400,7 @@ function makeToolExecutors(sandbox, { setSlideBackgrounds, web, office, deck, ca
  */
 function buildToolDefinitions(env = process.env) {
   const base = officeEngineEnabled(env) ? withOfficeTools(BASE_TOOL_DEFINITIONS) : [...BASE_TOOL_DEFINITIONS];
-  if (sandboxPipEnabled(env)) base.push(INSTALL_TOOL_DEFINITION);
+  if (sandboxPipEnabled(env)) base.push(installToolDefinition(sandboxPackages.resolvePolicy(env)));
   return webToolsEnabled(env) ? [...base, ...WEB_TOOL_DEFINITIONS] : base;
 }
 
@@ -1204,6 +1434,8 @@ module.exports = {
   webToolsEnabled,
   sandboxPipEnabled,
   INSTALL_TOOL_DEFINITION,
+  VETTED_INSTALL_TOOL_DEFINITION,
+  installToolDefinition,
   PACKAGES_DIR,
   MANIFEST_REL,
   normalizeHex,

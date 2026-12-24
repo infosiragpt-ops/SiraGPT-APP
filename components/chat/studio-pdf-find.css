@@ -1,0 +1,56 @@
+.studio-pdf-find {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: hsl(var(--background));
+  padding-block: .25rem;
+  min-width: 0;
+  display: grid;
+  gap: .25rem;
+}
+.studio-pdf-find > div { display: flex; align-items: center; gap: .18rem; }
+.studio-shell .studio-pdf-find input {
+  flex: 1 1 0;
+  min-width: 0;
+  width: 0;
+  padding: .5rem .65rem;
+  font-size: 1rem;
+  border: 1px solid var(--studio-edge);
+  border-radius: .8rem;
+  background-color: hsl(var(--background));
+  color: hsl(var(--foreground));
+}
+.studio-shell .studio-pdf-find input:focus-visible { outline: 2px solid var(--studio-blue); outline-offset: -2px; }
+.studio-shell .studio-pdf-find button { min-width: 2.5rem; min-height: 2.5rem; }
+.studio-pdf-find .studio-caption {
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+  column-gap: .5rem;
+}
+.studio-pdf-find .studio-caption span + span {
+  padding-inline-start: .5rem;
+  border-inline-start: 1px solid var(--studio-edge);
+}
+.studio-shell .studio-pdf-find .studio-caption button {
+  color: var(--studio-blue);
+  font-size: .83rem;
+  min-height: 1.65rem;
+  padding-block: .1rem;
+}
+.studio-pdf-preview .pdf-find-hit {
+  position: absolute;
+  pointer-events: none;
+  background: rgb(100 170 251 / .32);
+  outline: 1.5px solid #1266ec;
+  outline-offset: 1px;
+  border-radius: 1px;
+}
+.studio-pdf-preview .pdf-find-hit[data-exact=false] {
+  outline-style: dashed;
+  background: transparent;
+}
+.studio-shell button.pdf-find-mark { color: var(--studio-blue); font-size: .85rem; }
+.studio-shell button.pdf-find-mark:enabled { background: var(--studio-tint); }
+@media (max-width: 680px) {
+  .studio-shell .studio-pdf-find > div:first-child button { min-height: 2.75rem; min-width: 2.75rem; }
+}

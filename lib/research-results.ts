@@ -18,8 +18,15 @@ export type ResearchResultSource = {
   rerankScore?: number | null
   retrievalScore?: number | null
   qualityScore?: number | null
+  evidenceScore?: number | null
+  evidenceLevel?: "high" | "moderate" | "low" | string | null
+  findingDirection?: "positive" | "negative" | "mixed" | "neutral" | string | null
+  methodology?: string | null
+  limitations?: string | null
+  sourceCount?: number | null
   doiStatus?: string | null
   doiResolutionStatus?: string | null
+  doiResolvedUrl?: string | null
   publicationStage?: string | null
   peerReviewStatus?: string | null
   studyType?: string | null
@@ -151,7 +158,7 @@ export function sortResearchResults(sources: ResearchResultSource[], mode: Resea
 }
 
 export function buildResearchFollowUpPrompt(query: string, sources: ResearchResultSource[]) {
-  const selected = sources.slice(0, 8)
+  const selected = sources.slice(0, 12)
   const lines = selected.map((source, index) => {
     const doi = String(source.doi || "").replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "")
     const meta = [source.year || null, source.studyType || null, doi ? `DOI ${doi}` : null].filter(Boolean).join(" · ")
@@ -165,6 +172,30 @@ export function buildResearchFollowUpPrompt(query: string, sources: ResearchResu
     "",
     "Pregunta de seguimiento: ",
   ].filter((line) => line !== "").join("\n")
+}
+
+export type ResearchAnalysisFocus = "synthesize" | "methods" | "gaps" | "framework"
+
+const ANALYSIS_INSTRUCTIONS: Record<ResearchAnalysisFocus, string> = {
+  synthesize: "Sintetiza los hallazgos principales de estos estudios, destacando puntos de consenso, divergencias y nivel de evidencia con citas en formato APA 7.",
+  methods: "Compara las metodologías, diseños de estudio, tamaños muestrales y limitaciones de estos estudios en una tabla estructurada.",
+  gaps: "Identifica los vacíos de investigación, contradicciones y futuras líneas de estudio que se desprenden de estas fuentes.",
+  framework: "Redacta un marco teórico académico cohesionado integrando estas fuentes con citas en el texto (APA 7) y lista de referencias verificadas.",
+}
+
+export function buildResearchAnalysisPrompt(query: string, sources: ResearchResultSource[], focus: ResearchAnalysisFocus) {
+  const selected = sources.slice(0, 12)
+  const lines = selected.map((source, index) => {
+    const doi = String(source.doi || "").replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "")
+    const meta = [source.year || null, source.studyType || null, doi ? `DOI ${doi}` : null].filter(Boolean).join(" · ")
+    return `${index + 1}. ${source.title || "Fuente sin título"}${meta ? ` (${meta})` : ""}`
+  })
+  return [
+    ANALYSIS_INSTRUCTIONS[focus],
+    query ? `Tema de investigación: ${query}` : "",
+    "Fuentes seleccionadas:",
+    ...lines,
+  ].filter(Boolean).join("\n")
 }
 
 export const RESEARCH_FOLLOW_UP_EVENT = "siragpt:research-follow-up"

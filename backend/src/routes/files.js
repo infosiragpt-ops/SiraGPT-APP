@@ -5,10 +5,12 @@ const { parsePositiveInt } = require('../services/chat-scope');
 const { softDeleteWhere } = require('../utils/prisma-soft-delete');
 const { requireScope } = require('../middleware/require-scope');
 const upload = require('../middleware/upload');
+const receipt = require('../services/upload-receipt');
 const fileProcessingStatus = require('../services/file-processing-status');
 const mediaTranscription = require('../services/media-transcription-queue');
 const mediaTranscriptStore = require('../services/media-transcript-store');
 const archiveMediaExpander = require('../services/archive-media-expander');
+const clientExtractedMetadata = require('../services/client-extracted-metadata');
 const fileProcessor = require('../services/fileProcessor');
 const extractionSingleflight = require('../services/file-extraction-singleflight');
 const documentRenderer = require('../services/documentRenderer');
@@ -51,6 +53,8 @@ const {
 // Never advertise a batch maxCount larger than multer actually accepts, else
 // over-limit uploads fail with LIMIT_FILE_COUNT instead of the route's contract.
 const UPLOAD_BATCH_MAX = Math.min(MAX_SIMULTANEOUS_DOCUMENTS, upload.filesLimit || MAX_SIMULTANEOUS_DOCUMENTS);
+// GET /processing-status: ids per poll (a batch of 100 recordings + their documents).
+const PROCESSING_STATUS_MAX_IDS = 200;
 const {
   contentDispositionHeader,
   safeDownloadFilename,
@@ -117,7 +121,7 @@ function scheduleDefaultRagIndex(userId, fileRecord) {
     // No document to index; treat the upload as terminal-ready so
     // the file row converges to a non-pending state for the UI to
     // poll. (Images / pure thumbnails land here.)
-    fileProcessingStatus.setStage(prisma, fileRecord.id, 'ready', { userId });
+    trackBackgroundPromise(fileProcessingStatus.setStage(prisma, fileRecord.id, 'ready', { userId }));
     return false;
   }
 
@@ -131,11 +135,11 @@ function scheduleDefaultRagIndex(userId, fileRecord) {
       user_id: userId,
       chars: fileRecord.extractedText ? fileRecord.extractedText.length : 0,
     }));
-    fileProcessingStatus.setStage(prisma, fileRecord.id, 'ready', { userId });
+    trackBackgroundPromise(fileProcessingStatus.setStage(prisma, fileRecord.id, 'ready', { userId }));
     return false;
   }
 
-  setImmediate(async () => {
+  scheduleTrackedImmediate(async () => {
     // Mark the entry into the async pipeline so the frontend can
     // distinguish "extraction done, still indexing" from "ready".
     // Guarded: this is the one await outside the try blocks below, so a
@@ -397,7 +401,7 @@ async function uploadToOpenAiFiles(file) {
 // id). Never make the user wait for it: run it after the upload settles and
 // patch the row when it lands.
 function scheduleOpenAiFilesUpload(prismaClient, fileRecordId, file) {
-  Promise.resolve()
+  const work = Promise.resolve()
     .then(() => uploadToOpenAiFiles(file))
     .then(async (openaiFileId) => {
       if (!openaiFileId) return;
@@ -409,6 +413,13 @@ function scheduleOpenAiFilesUpload(prismaClient, fileRecordId, file) {
     .catch((err) => {
       console.warn('[files] OpenAI Files background upload failed:', err?.message || err);
     });
+  // Register synchronously in module scope so every caller (sync and async)
+  // is tracked before idle is declared, while keeping this function snippet
+  // self-contained for VM-isolated unit tests (files-background-upload.test.js).
+  if (typeof trackBackgroundPromise === 'function') {
+    trackBackgroundPromise(work);
+  }
+  return work;
 }
 
 
@@ -419,6 +430,84 @@ const MAX_CONCURRENT = extractFastpath.uploadConcurrency();
 const ASYNC_FILE_PROCESSING_CONCURRENCY = extractFastpath.asyncFileProcessingConcurrency();
 const asyncFileProcessingQueue = [];
 let activeAsyncFileProcessors = 0;
+let activeUploadHandlers = 0;
+let activeBackgroundTasks = 0;
+let asyncWorkEpoch = 0;
+let asyncFileProcessingSealed = false;
+let asyncTasksSettled = 0;
+let asyncTasksFailed = 0;
+let asyncEnrichmentWarnings = 0;
+let lateEnqueuesBlocked = 0;
+const asyncFileProcessingIdleWaiters = new Set();
+
+function isAsyncFileProcessingIdle() {
+  return activeUploadHandlers === 0
+    && activeAsyncFileProcessors === 0
+    && asyncFileProcessingQueue.length === 0
+    && activeBackgroundTasks === 0;
+}
+
+function getAsyncFileProcessingState() {
+  return {
+    active: activeAsyncFileProcessors,
+    queued: asyncFileProcessingQueue.length,
+    activeUploadHandlers,
+    backgroundPending: activeBackgroundTasks,
+    sealed: asyncFileProcessingSealed,
+    settledTasks: asyncTasksSettled,
+    failedTasks: asyncTasksFailed,
+    enrichmentWarnings: asyncEnrichmentWarnings,
+    allSettledWithoutError: isAsyncFileProcessingIdle() && asyncTasksFailed === 0 && asyncEnrichmentWarnings === 0,
+    lateEnqueuesBlocked,
+  };
+}
+
+function notifyAsyncFileProcessingIdle() {
+  if (!isAsyncFileProcessingIdle()) return;
+  for (const onIdle of Array.from(asyncFileProcessingIdleWaiters)) {
+    asyncFileProcessingIdleWaiters.delete(onIdle);
+    onIdle();
+  }
+}
+
+function trackBackgroundPromise(promise) {
+  activeBackgroundTasks += 1;
+  asyncWorkEpoch += 1;
+  Promise.resolve(promise)
+    .catch((err) => {
+      asyncTasksFailed += 1;
+      console.warn('[files] tracked background promise failed:', err?.message || err);
+    })
+    .finally(() => {
+      asyncTasksSettled += 1;
+      activeBackgroundTasks = Math.max(0, activeBackgroundTasks - 1);
+      notifyAsyncFileProcessingIdle();
+    });
+  return promise;
+}
+
+function scheduleTrackedImmediate(fn) {
+  if (asyncFileProcessingSealed) {
+    lateEnqueuesBlocked += 1;
+    console.warn('[files] blocked late background task after drain seal');
+    return false;
+  }
+  activeBackgroundTasks += 1;
+  asyncWorkEpoch += 1;
+  setImmediate(async () => {
+    try {
+      await fn();
+    } catch (err) {
+      asyncTasksFailed += 1;
+      console.warn('[files] tracked background task failed:', err?.message || err);
+    } finally {
+      asyncTasksSettled += 1;
+      activeBackgroundTasks = Math.max(0, activeBackgroundTasks - 1);
+      notifyAsyncFileProcessingIdle();
+    }
+  });
+  return true;
+}
 
 function drainAsyncFileProcessingQueue() {
   while (activeAsyncFileProcessors < ASYNC_FILE_PROCESSING_CONCURRENCY && asyncFileProcessingQueue.length > 0) {
@@ -426,17 +515,108 @@ function drainAsyncFileProcessingQueue() {
     activeAsyncFileProcessors += 1;
     Promise.resolve()
       .then(task)
-      .catch(err => console.warn('[files] async post-upload processing failed:', err?.message || err))
+      .catch(err => {
+        asyncTasksFailed += 1;
+        console.warn('[files] async post-upload processing failed:', err?.message || err);
+      })
       .finally(() => {
+        asyncTasksSettled += 1;
         activeAsyncFileProcessors = Math.max(0, activeAsyncFileProcessors - 1);
         drainAsyncFileProcessingQueue();
+        notifyAsyncFileProcessingIdle();
       });
   }
+  notifyAsyncFileProcessingIdle();
 }
 
 function enqueueAsyncFileProcessing(task) {
+  if (asyncFileProcessingSealed) {
+    lateEnqueuesBlocked += 1;
+    console.warn('[files] blocked late async file processing task after drain seal');
+    return false;
+  }
+  asyncWorkEpoch += 1;
   asyncFileProcessingQueue.push(task);
   setImmediate(drainAsyncFileProcessingQueue);
+  return true;
+}
+
+/**
+ * Resolve once all in-flight upload handlers, queued/active async file
+ * processors, and tracked post-response background tasks have settled and
+ * remained quiescent across a `setImmediate` turn, bounded by `timeoutMs`.
+ *
+ * Important semantics:
+ * - The deadline timer is intentionally referenced (NOT `.unref()`ed) while
+ *   waiting so a subprocess with no other referenced handles cannot exit
+ *   silently before the timeout rejects. It is always cleared on idle.
+ * - "Settled" (`drained: true`) means tasks finished without hanging, NOT
+ *   necessarily that every task succeeded without errors (`failedTasks`,
+ *   `enrichmentWarnings`, `allSettledWithoutError`).
+ * - On timeout, rejects with `ASYNC_FILE_PROCESSING_DRAIN_TIMEOUT` and
+ *   `drainIncomplete: true`; pending tasks may still be running.
+ */
+function waitForAsyncFileProcessing(timeoutOrOptions = 5_000) {
+  const opts = (timeoutOrOptions && typeof timeoutOrOptions === 'object')
+    ? timeoutOrOptions
+    : { timeoutMs: timeoutOrOptions };
+  const limitMs = Math.max(1, Number(opts.timeoutMs) || 5_000);
+  const sealOnIdle = opts.sealOnIdle === true;
+
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let timer = null;
+    let quiesceHandle = null;
+
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (quiesceHandle) { clearImmediate(quiesceHandle); quiesceHandle = null; }
+      asyncFileProcessingIdleWaiters.delete(scheduleQuiesceCheck);
+    };
+
+    const scheduleQuiesceCheck = () => {
+      if (done || quiesceHandle || !isAsyncFileProcessingIdle()) return;
+      const epochAtZero = asyncWorkEpoch;
+      quiesceHandle = setImmediate(() => {
+        quiesceHandle = null;
+        if (done) return;
+        if (isAsyncFileProcessingIdle() && asyncWorkEpoch === epochAtZero) {
+          done = true;
+          cleanup();
+          if (sealOnIdle) asyncFileProcessingSealed = true;
+          resolve({ drained: true, ...getAsyncFileProcessingState() });
+          return;
+        }
+        // New work arrived during the quiescence tick: keep waiting within the same deadline.
+        if (isAsyncFileProcessingIdle()) {
+          scheduleQuiesceCheck();
+        } else {
+          asyncFileProcessingIdleWaiters.add(scheduleQuiesceCheck);
+        }
+      });
+    };
+
+    timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      cleanup();
+      const state = getAsyncFileProcessingState();
+      const err = new Error(
+        `Timed out after ${limitMs}ms waiting for async file processing to drain `
+        + `(active=${state.active}, queued=${state.queued}, uploadHandlers=${state.activeUploadHandlers}, background=${state.backgroundPending})`,
+      );
+      err.code = 'ASYNC_FILE_PROCESSING_DRAIN_TIMEOUT';
+      err.drainIncomplete = true;
+      Object.assign(err, state);
+      reject(err);
+    }, limitMs);
+
+    if (isAsyncFileProcessingIdle()) {
+      scheduleQuiesceCheck();
+    } else {
+      asyncFileProcessingIdleWaiters.add(scheduleQuiesceCheck);
+    }
+  });
 }
 
 function extractProcessOptions() {
@@ -484,10 +664,13 @@ function schedulePostExtractEnrichment({
   thumbnailPath,
   analyzeTimeoutMs,
 }) {
+  // Start PDF preview warm-up immediately in parallel instead of waiting
+  // behind slow embedded-image OCR so clicking the document chip is instant.
+  const warmPreviewPromise = warmLibreOfficePreview(file, fileRecord);
   enqueueAsyncFileProcessing(async () => {
     try {
       fileRecord = await appendDeferredOfficeImageOcr(file.path, fileRecord, prismaClient);
-      await warmLibreOfficePreview(file, fileRecord);
+      await warmPreviewPromise;
       try {
         await withTimeout(
           documentIntelligence.analyzeFile(prismaClient, { userId, fileRecord, extractionResult: result, force: true }),
@@ -495,6 +678,7 @@ function schedulePostExtractEnrichment({
           `document analysis (${file.originalname})`,
         );
       } catch (analysisError) {
+        asyncEnrichmentWarnings += 1;
         console.warn('[files] document analysis failed:', analysisError.message || analysisError);
       }
       if (file.archiveParent) {
@@ -512,9 +696,11 @@ function schedulePostExtractEnrichment({
           await prismaClient.file.update({ where: { id: fileRecord.id }, data: { path: storedRef } });
         }
       } catch (offloadErr) {
+        asyncEnrichmentWarnings += 1;
         console.warn('[files] R2 offload step failed:', offloadErr?.message || offloadErr);
       }
     } catch (err) {
+      asyncEnrichmentWarnings += 1;
       console.warn('[files] post-extract enrichment failed:', err?.message || err);
     }
   });
@@ -575,7 +761,10 @@ async function appendDeferredOfficeImageOcr(filePath, fileRecord, prismaClient) 
  * Controlled concurrency prevents overloading event loop and API rate limits.
  */
 async function processFilesInParallel(files, userId, prismaClient) {
-  const results = new Array(files.length).fill(null);
+  activeUploadHandlers += 1;
+  asyncWorkEpoch += 1;
+  try {
+    const results = new Array(files.length).fill(null);
 
   for (let i = 0; i < files.length; i += MAX_CONCURRENT) {
     const batch = files.slice(i, i + MAX_CONCURRENT);
@@ -718,6 +907,10 @@ async function processFilesInParallel(files, userId, prismaClient) {
     for (let j = 0; j < batchResults.length; j++) results[i + j] = batchResults[j];
   }
   return results;
+  } finally {
+    activeUploadHandlers = Math.max(0, activeUploadHandlers - 1);
+    notifyAsyncFileProcessingIdle();
+  }
 }
 
 // Move an uploaded binary (and optional thumbnail) off the VM into R2 so
@@ -861,55 +1054,87 @@ function scheduleFileAfterFastUpload(file, userId, prismaClient, fileRecord) {
   if (mediaTranscription.isMediaFile(fileRecord)) {
     // The File row is already durable. Never delete its binary if Redis is
     // temporarily unavailable: the media worker reconciles pending rows.
-    void mediaTranscription.enqueueMediaTranscription({ fileId: fileRecord.id, userId })
-      .catch(() => console.warn('[files] media queued for reconciliation', fileRecord.id));
+    trackBackgroundPromise(
+      mediaTranscription.enqueueMediaTranscription({ fileId: fileRecord.id, userId })
+        .catch(() => console.warn('[files] media queued for reconciliation', fileRecord.id)),
+    );
     return;
+  }
+  // Start LibreOffice PDF preview warm-up immediately upon fast-upload
+  // completion (in parallel with text extraction); in-flight dedup inside
+  // documentRenderer guarantees a click on /:id/render joins this exact job.
+  if (documentRenderer.isConvertible(file?.mimetype || fileRecord?.mimeType, file?.originalname || fileRecord?.originalName)) {
+    trackBackgroundPromise(warmLibreOfficePreview(file, fileRecord));
   }
   enqueueAsyncFileProcessing(() => processFileAfterFastUpload(file, userId, prismaClient, fileRecord));
 }
 
-async function processFilesForAsyncPreview(files, userId, prismaClient) {
-  const results = new Array(files.length).fill(null);
+async function checkUploadFile(file) {
+  const detection = await detectMime(file.path, file.mimetype);
+  const policy = validateUploadPolicy({
+    originalName: file.originalname,
+    declaredMime: file.mimetype,
+    detectedMime: detection.mime,
+    detectionSource: detection.source,
+    size: file.size,
+  });
+  return { detection, policy };
+}
+
+async function processFilesForAsyncPreview(files, userId, prismaClient, preflight = null) {
+  activeUploadHandlers += 1;
+  asyncWorkEpoch += 1;
+  try {
+    const results = new Array(files.length).fill(null);
 
   for (let i = 0; i < files.length; i += MAX_CONCURRENT) {
     const batch = files.slice(i, i + MAX_CONCURRENT);
-    const batchPromises = batch.map(async (file) => {
-      let fileRecord = null;
-      try {
-        fileRecord = await prismaClient.file.create({
-          data: {
-            userId,
-            filename: file.filename,
-            originalName: file.originalname,
-            mimeType: file.mimetype,
-            size: dbFileSize(file.size),
-            path: file.path,
-            extractedText: null,
-            openaiFileId: null,
-            processingStage: 'uploaded',
-            processingStageAt: new Date(),
-          },
-        });
-      } catch (createError) {
-        console.error('[files] could not create File row:', createError.message || createError);
+    const batchPromises = batch.map(async (file, offset) => {
+      const checked = preflight?.[i + offset];
+      if (checked && !checked.policy.ok) {
         await unlinkQuiet(file.path);
-        return {
-          name: file.originalname, size: file.size, type: file.mimetype,
-          success: false, error: 'No se pudo registrar el archivo en la base de datos.',
-          code: 'db_create_failed',
-        };
+        return { success: false, code: checked.policy.code };
+      }
+      const data = {
+        ...(checked && { id: checked.id }),
+        userId,
+        filename: file.filename,
+        originalName: file.originalname,
+        mimeType: file.mimetype,
+        size: dbFileSize(file.size),
+        path: file.path,
+        extractedText: null,
+        openaiFileId: null,
+        processingStage: 'uploaded',
+        processingStageAt: new Date(),
+      };
+      let fileRecord;
+      try {
+        fileRecord = await prismaClient.file.create({ data });
+      } catch (createError) {
+        if (checked) {
+          const result = await receipt.confirmInsert(prismaClient, data);
+          if (result.uncertain) {
+            if (result.discard) await unlinkQuiet(file.path);
+            return { uncertain: result.uncertain };
+          }
+          fileRecord = result.row;
+        } else {
+          console.error('[files] could not create File row:', createError.message || createError);
+        }
+        if (!fileRecord) {
+          await unlinkQuiet(file.path);
+          return {
+            name: file.originalname, size: file.size, type: file.mimetype,
+            success: false, error: 'No se pudo registrar el archivo en la base de datos.',
+            code: 'db_create_failed',
+          };
+        }
       }
 
       try {
         await fileProcessingStatus.setStage(prismaClient, fileRecord.id, 'validating', { userId });
-        const detection = await detectMime(file.path, file.mimetype);
-        const policy = validateUploadPolicy({
-          originalName: file.originalname,
-          declaredMime: file.mimetype,
-          detectedMime: detection.mime,
-          detectionSource: detection.source,
-          size: file.size,
-        });
+        const { detection, policy } = checked || await checkUploadFile(file);
         if (!policy.ok) {
           console.warn(`[files] rejected ${file.originalname}: declared=${file.mimetype} real=${detection.mime || 'unknown'} reason=${policy.code}`);
           await fileProcessingStatus.setStage(prismaClient, fileRecord.id, 'failed', { userId, error: `${policy.code}: ${policy.message}` });
@@ -924,13 +1149,20 @@ async function processFilesForAsyncPreview(files, userId, prismaClient) {
           });
         }
 
+        if (file.clientExtracted && typeof file.clientExtracted === 'object') {
+          // Best-effort: the transcript deliverables name the source video,
+          // and the admin can tell an extracted audio from an original upload.
+          await archiveMediaExpander.mergeAnalysisMetadata(prismaClient, {
+            fileId: fileRecord.id, userId, patch: { clientExtracted: file.clientExtracted }, mimeType: file.mimetype,
+          });
+        }
         await fileProcessingStatus.setStage(prismaClient, fileRecord.id, mediaTranscription.isMediaFile(fileRecord) ? 'uploaded' : 'extracting', { userId });
         scheduleFileAfterFastUpload(file, userId, prismaClient, fileRecord);
         return uploadResponseForFile(file, fileRecord, {
           processingStage: mediaTranscription.isMediaFile(fileRecord) ? 'uploaded' : 'extracting',
         });
       } catch (error) {
-        console.error('Fast upload validation error:', error);
+        if (!preflight) console.error('Fast upload validation error:', error);
         if (fileRecord?.id) {
           await fileProcessingStatus.setStage(prismaClient, fileRecord.id, 'failed', { userId, error: `processing: ${error?.message || error}` });
         }
@@ -943,13 +1175,17 @@ async function processFilesForAsyncPreview(files, userId, prismaClient) {
   }
 
   return results;
+  } finally {
+    activeUploadHandlers = Math.max(0, activeUploadHandlers - 1);
+    notifyAsyncFileProcessingIdle();
+  }
 }
 
 function scheduleCrossDocumentAnalysisWhenReady(fileIds, userId) {
   const ids = Array.from(new Set((fileIds || []).map(String).filter(Boolean))).slice(0, MAX_SIMULTANEOUS_DOCUMENTS);
   if (ids.length < 2) return;
 
-  setImmediate(async () => {
+  scheduleTrackedImmediate(async () => {
     const deadline = Date.now() + Number.parseInt(process.env.SIRAGPT_BATCH_CONTEXT_WAIT_MS || '60000', 10);
     let records = [];
     while (Date.now() < deadline) {
@@ -973,7 +1209,7 @@ function scheduleCrossDocumentAnalysisWhenReady(fileIds, userId) {
         success: true,
       }));
     if (readyFiles.length >= 2) {
-      scheduleCrossDocumentAnalysis(readyFiles, userId).catch(err =>
+      await scheduleCrossDocumentAnalysis(readyFiles, userId).catch(err =>
         console.warn('[files] async cross-document analysis error:', err.message || err)
       );
     }
@@ -991,6 +1227,7 @@ router.post('/media-token', authenticateToken, uploadMediaTokenHandler);
 // extraction / transcription → RAG), returning the same response shape.
 // Resumable: GET /upload/chunked/:id says which chunks already landed, and a
 // repeated complete returns the same File row (the meta keeps its id).
+const { withUploadVerificationPulse } = require('../middleware/upload-verification-pulse');
 const chunkedUploads = require('../services/chunked-upload-store');
 const CHUNK_BODY_LIMIT = chunkedUploads.MAX_CHUNK_BYTES + 64 * 1024;
 
@@ -1020,8 +1257,10 @@ archiveMediaExpander.startArchiveExpansionResume({
 // a retry queues that row again. Everything else is scheduled like an upload.
 function scheduleResumedArchiveChild(child, row) {
   if (child && child.repaired && mediaTranscription.isMediaFile(row)) {
-    void mediaTranscription.enqueueMediaTranscription({ fileId: row.id, userId: row.userId, retry: true })
-      .catch(() => console.warn('[files] media queued for reconciliation', row.id));
+    trackBackgroundPromise(
+      mediaTranscription.enqueueMediaTranscription({ fileId: row.id, userId: row.userId, retry: true })
+        .catch(() => console.warn('[files] media queued for reconciliation', row.id)),
+    );
     return;
   }
   scheduleFileAfterFastUpload(child, row.userId, prisma, row);
@@ -1050,6 +1289,10 @@ function sendChunkedError(res, err) {
 router.post('/upload/chunked/init', authenticateToken, requireScope('files:write'), enforceOrgRateLimitSafe, async (req, res) => {
   try {
     const { name, size, mimeType, chunkSize } = req.body || {};
+    // The browser may have extracted this audio from a larger video
+    // (lib/media/client-audio-extract): the validated source metadata travels
+    // with the session and lands in DocumentAnalysis.metadata.clientExtracted.
+    const clientExtracted = clientExtractedMetadata.parseClientExtracted(req.body?.clientExtracted);
     const originalName = upload.fixLatin1Filename(String(name || '').trim());
     if (!originalName) return res.status(400).json({ error: 'Falta el nombre del archivo.', code: 'bad_name' });
     const declared = { originalname: originalName, mimetype: String(mimeType || '').toLowerCase() || 'application/octet-stream' };
@@ -1070,6 +1313,7 @@ router.post('/upload/chunked/init', authenticateToken, requireScope('files:write
       // 507 up front when the disk cannot hold size × 1.1, instead of an
       // ENOSPC at chunk N of a multi-gigabyte lecture.
       checkFreeSpace: true,
+      clientExtracted,
     });
     return res.status(201).json({ ...session, maxChunkBytes: chunkedUploads.MAX_CHUNK_BYTES });
   } catch (err) {
@@ -1077,15 +1321,45 @@ router.post('/upload/chunked/init', authenticateToken, requireScope('files:write
   }
 });
 
+// Verified recovery never contacts object storage. A stale local copy cannot
+// establish the contents of a row that has moved, been removed or changed.
+function recoveryVerification(req, res) {
+  let completedRow;
+  return {
+    get completedRow() { return completedRow; },
+    closed: () => req.aborted || res.destroyed,
+    checkCompleted: async file => {
+      const row = await prisma.file.findFirst({
+        where: softDeleteWhere({ id: file.id, userId: req.user.id }),
+        select: { id: true, userId: true, path: true, filename: true, size: true, mimeType: true, processingStage: true },
+      });
+      if (!row || row.id !== file.id || row.userId !== req.user.id) {
+        throw new chunkedUploads.ChunkedUploadError(404, 'upload_not_found', 'El archivo de esta subida ya no está disponible.');
+      }
+      if (row.path !== file.path || row.filename !== file.filename || row.size !== dbFileSize(file.size)) return false;
+      completedRow = row;
+      return true;
+    },
+  };
+}
+
 // Resume support: which chunks the server already has. Owner-scoped by
 // construction — the session is looked up in the caller's own upload dir, so
 // another user's id is a plain 404.
 router.get('/upload/chunked/:uploadId', authenticateToken, requireScope('files:write'), async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   try {
     const userDir = upload.resolveUserUploadDir(req.user.id);
     if (!userDir) return res.status(400).json({ error: 'Propietario de la subida inválido.', code: 'bad_owner' });
-    const status = await chunkedUploads.getChunkedUploadStatus({ userDir, uploadId: req.params.uploadId });
-    res.set('Cache-Control', 'no-store');
+    if (req.query.verifyContent !== undefined && req.query.verifyContent !== '1') {
+      return res.status(400).json({ code: 'bad_content_proof', error: 'Solicitud de verificación inválida.' });
+    }
+    const session = { userDir, uploadId: req.params.uploadId };
+    const status = req.query.verifyContent === '1'
+      ? await withUploadVerificationPulse(res, () => chunkedUploads.getChunkedUploadStatus({
+        ...session, verification: recoveryVerification(req, res),
+      }))
+      : await chunkedUploads.getChunkedUploadStatus(session);
     return res.json({ ...status, maxChunkBytes: chunkedUploads.MAX_CHUNK_BYTES });
   } catch (err) {
     return sendChunkedError(res, err);
@@ -1099,7 +1373,8 @@ router.put('/upload/chunked/:uploadId/:index', authenticateToken, requireScope('
     const result = await chunkedUploads.writeChunk({
       userDir,
       uploadId: req.params.uploadId,
-      index: Number(req.params.index),
+      index: req.params.index,
+      part: req.query.part,
       buffer: Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0),
     });
     return res.json(result);
@@ -1120,9 +1395,22 @@ router.delete('/upload/chunked/:uploadId', authenticateToken, requireScope('file
 });
 
 router.post('/upload/chunked/:uploadId/complete', authenticateToken, requireScope('files:write'), enforceOrgRateLimitSafe, async (req, res) => {
+  return completeUpload(req, res, false);
+});
+
+// A distinct path is intentional: a server predating this protocol must
+// never mistake a verification request for a normal completion.
+router.post('/upload/chunked/:uploadId/complete-verified', authenticateToken, requireScope('files:write'), enforceOrgRateLimitSafe, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  return withUploadVerificationPulse(res, () => completeUpload(req, res, true));
+});
+
+async function completeUpload(req, res, verified) {
   try {
     const userDir = upload.resolveUserUploadDir(req.user.id);
     if (!userDir) return res.status(400).json({ error: 'Propietario de la subida inválido.', code: 'bad_owner' });
+    const verification = verified ? recoveryVerification(req, res) : null;
+    if (verification) verification.expectedSha256 = req.body?.expectedSha256;
     let rejectedBatch = null;
     let processedFiles = null;
     // The File row is created INSIDE the upload's lock (finalize), and its id
@@ -1146,10 +1434,12 @@ router.post('/upload/chunked/:uploadId/complete', authenticateToken, requireScop
         const first = processedFiles && processedFiles[0];
         return { fileId: first && first.success !== false && typeof first.id === 'string' ? first.id : null };
       },
+      verification,
     });
+
     if (rejectedBatch) return res.status(413).json({ error: rejectedBatch.message, code: rejectedBatch.code });
     if (file.replayed) {
-      const row = file.completedFileId
+      const row = verification ? verification.completedRow : file.completedFileId
         ? await prisma.file.findFirst({
           where: softDeleteWhere({ id: file.completedFileId, userId: req.user.id }),
           select: { id: true, userId: true, mimeType: true, processingStage: true },
@@ -1163,15 +1453,73 @@ router.post('/upload/chunked/:uploadId/complete', authenticateToken, requireScop
         files: [uploadResponseForFile(replayFile, row, { processingStage: row.processingStage || 'uploaded' })],
         chunked: true,
         replayed: true,
+        ...(file.contentVerified && { contentVerified: true }),
       });
+    }
+    if (file.contentVerified && file.completedFileId) {
+      return res.json({ files: processedFiles, chunked: true, contentVerified: true });
     }
     return res.json({ files: processedFiles, chunked: true });
   } catch (err) {
     return sendChunkedError(res, err);
   }
+}
+
+function discardUpload(req) {
+  return Promise.all((req.files || []).map(file => unlinkQuiet(file.path)));
+}
+
+// Multer already wrote these temporary files before the organization check.
+// Keep that check on every POST, including repeats, and clean refused uploads.
+async function checkUploadRate(req, res, next) {
+  let admitted = false;
+  try {
+    await enforceOrgRateLimitSafe(req, res, () => { admitted = true; next(); });
+  } catch (err) { next(err); } finally {
+    if (!admitted) await discardUpload(req);
+  }
+}
+
+async function sendReceipt(res, target, state) {
+  const result = state.status === 'ready'
+    ? await receipt.recover(prisma, target, state, uploadResponseForFile, dbFileSize)
+    : state;
+  const receiptStatus = result.status;
+  if (receiptStatus !== 'ready') {
+    if (receiptStatus === 'pending') res.set('Retry-After', '1');
+    const status = result.code || ({ pending: 202, missing: 404, conflict: 409, unavailable: 503 })[receiptStatus];
+    return res.status(status).json({ receiptStatus });
+  }
+  const { files } = result;
+  const ok = files.filter(file => file.success).length;
+  return res.json({
+    receiptStatus, files,
+    message: ok === files.length ? 'Files processed successfully' : ok + ' of ' + files.length + ' files processed',
+    batch: { asyncProcessing: true, total: files.length, maxDocuments: MAX_SIMULTANEOUS_DOCUMENTS, familyLimits: DOCUMENT_FAMILY_LIMITS },
+  });
+}
+
+function privateReceipt(_req, res, next) {
+  res.set('Cache-Control', 'no-store');
+  next();
+}
+
+router.get('/upload/receipt', privateReceipt, authenticateToken, requireScope('files:write'), async (req, res) => {
+  if (req.method !== 'GET') return res.sendStatus(405);
+  try {
+    const target = receipt.scope(req, upload.resolveUserUploadDir(req.user.id));
+    if (target.status) return await sendReceipt(res, target, target);
+    if (!await receipt.hasChat(prisma, target)) return await sendReceipt(res, target, { status: 'missing' });
+    return await sendReceipt(res, target, await receipt.inspect(target));
+  } catch {
+    return res.status(503).json({ receiptStatus: 'unavailable' });
+  }
 });
 
-router.post('/upload', authenticateToken, requireScope('files:write'), upload.array('files', UPLOAD_BATCH_MAX), enforceOrgRateLimitSafe, async (req, res) => {
+router.post('/upload', authenticateToken, requireScope('files:write'), upload.array('files', UPLOAD_BATCH_MAX), checkUploadRate, async (req, res) => {
+  const optedIn = req.body?.uploadReceipt !== undefined;
+  if (optedIn) res.set('Cache-Control', 'no-store');
+  let processing = false;
   try {
     if (!req.files || req.files.length === 0) {
       return res.status(400).json({ error: 'No files uploaded' });
@@ -1190,11 +1538,50 @@ router.post('/upload', authenticateToken, requireScope('files:write'), upload.ar
       });
     }
 
+    // Audio extracted in the browser from a larger source: the composer sends
+    // one entry per file, aligned with the `files` parts (an older tab sends
+    // a map by file name).
+    const extracted = clientExtractedMetadata.parseClientExtractedField(req.body?.clientExtracted);
+    if (extracted.byIndex) {
+      req.files.forEach((file, index) => {
+        const meta = extracted.byIndex[index];
+        if (meta) file.clientExtracted = meta;
+      });
+    } else if (extracted.byName.size > 0) {
+      for (const file of req.files) {
+        const meta = extracted.byName.get(file.originalname) || extracted.byName.get(upload.fixLatin1Filename(String(file.originalname || '')));
+        if (meta) file.clientExtracted = meta;
+      }
+    }
+
     const asyncProcessing = isAsyncUploadRequest(req) || req.files.some(file => mediaTranscription.isMediaFile({
       mimeType: file.mimetype, originalName: file.originalname,
     }));
+    let target;
+    let reservation;
+    let preflight;
+    if (optedIn) {
+      target = receipt.scope(req, upload.resolveUserUploadDir(req.user.id));
+      const reject = async state => {
+        await discardUpload(req);
+        return sendReceipt(res, target, state);
+      };
+      if (target.status) return await reject(target);
+      if (!await receipt.hasChat(prisma, target)) return await reject({ status: 'missing' });
+      const hash = await receipt.fingerprint(req.files, req.body.sourceChannel);
+      // Check all positions before publishing the claim or scheduling any work.
+      preflight = [];
+      for (const [index, file] of req.files.entries()) {
+        preflight.push({ id: receipt.fileId(target, index), ...await checkUploadFile(file) });
+      }
+      if (!await receipt.hasChat(prisma, target)) return await reject({ status: 'missing' });
+      reservation = await receipt.admit(prisma, target, hash, req.files.length);
+      if (reservation.status !== 'claimed') return await reject(reservation);
+    }
+
+    processing = true;
     const processedFiles = asyncProcessing
-      ? await processFilesForAsyncPreview(req.files, req.user.id, prisma)
+      ? await processFilesForAsyncPreview(req.files, req.user.id, prisma, preflight)
       : await processFilesInParallel(req.files, req.user.id, prisma);
 
     // ── Cross-document context for batch uploads ──
@@ -1218,6 +1605,7 @@ router.post('/upload', authenticateToken, requireScope('files:write'), upload.ar
       }
     }
 
+    if (reservation) return await sendReceipt(res, target, await receipt.finish(reservation, processedFiles));
     const ok = processedFiles.filter(f => f.success).length;
     res.json({
       message: ok === req.files.length
@@ -1233,6 +1621,10 @@ router.post('/upload', authenticateToken, requireScope('files:write'), upload.ar
       },
     });
   } catch (error) {
+    if (optedIn) {
+      if (!processing) await discardUpload(req);
+      return res.status(503).json({ receiptStatus: 'unavailable' });
+    }
     console.error('Upload error:', error);
     res.status(500).json({ error: 'File upload failed' });
   }
@@ -1244,18 +1636,25 @@ router.post('/upload', authenticateToken, requireScope('files:write'), upload.ar
  * structured analysis for the chat to reference later.
  */
 function scheduleCrossDocumentAnalysis(processedFiles, userId) {
+  if (asyncFileProcessingSealed) {
+    lateEnqueuesBlocked += 1;
+    console.warn('[files] blocked late cross-document analysis after drain seal');
+    return Promise.resolve();
+  }
+  activeBackgroundTasks += 1;
+  asyncWorkEpoch += 1;
   return new Promise(resolve => {
     setImmediate(async () => {
       try {
         const fileIds = processedFiles.filter(f => f.success && f.id && f.extractedText?.length > 200).map(f => f.id);
-        if (fileIds.length < 2) { resolve(); return; }
+        if (fileIds.length < 2) { return; }
 
         const records = await prisma.file.findMany({
           where: { id: { in: fileIds }, userId },
           select: { id: true, originalName: true, extractedText: true, mimeType: true, size: true },
         });
 
-        if (records.length < 2) { resolve(); return; }
+        if (records.length < 2) { return; }
 
         // Convert to the format document-intent-analyzer expects
         const docs = records.map(r => ({
@@ -1297,9 +1696,14 @@ function scheduleCrossDocumentAnalysis(processedFiles, userId) {
         console.log('[files] intent analysis for ' + records.length + ' files: ' +
           intentResult.primaryIntent + ' (batchId=' + intentResult.batchId + ')');
       } catch (err) {
+        asyncEnrichmentWarnings += 1;
         console.warn('[files] cross-document analysis failed:', err.message || err);
+      } finally {
+        asyncTasksSettled += 1;
+        activeBackgroundTasks = Math.max(0, activeBackgroundTasks - 1);
+        notifyAsyncFileProcessingIdle();
+        resolve();
       }
-      resolve();
     });
   });
 }
@@ -1319,8 +1723,9 @@ function scheduleCrossDocumentAnalysis(processedFiles, userId) {
  */
 router.get('/processing-status', authenticateToken, async (req, res) => {
   const ids = [...new Set(String(req.query.ids || '').split(',').filter(Boolean))];
-  if (!ids.length || ids.length > 50 || ids.some(id => id.length > 160)) {
-    return res.status(400).json({ error: 'Consulta entre 1 y 50 archivos.' });
+  // 200: a batch of 100 recordings plus its images and documents in one poll.
+  if (!ids.length || ids.length > PROCESSING_STATUS_MAX_IDS || ids.some(id => id.length > 160)) {
+    return res.status(400).json({ error: `Consulta entre 1 y ${PROCESSING_STATUS_MAX_IDS} archivos.` });
   }
   try {
     const files = await prisma.file.findMany({
@@ -1451,31 +1856,16 @@ router.get('/', authenticateToken, async (req, res) => {
 // Edit-history for an uploaded file: every surgical edit records an immutable
 // version pointing at the artifact holding the edited bytes. The original
 // upload is never mutated, so this is a pure read of the version list.
-// Auth + ownership scoped. Empty array when versioning isn't available yet.
+// A read failure is not an empty history. No artifact is opened here.
 router.get('/:id/versions', authenticateToken, async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
   try {
-    const file = await prisma.file.findFirst({
-      where: { id: req.params.id, userId: req.user.id },
-      select: { id: true },
-    });
-    if (!file) return res.status(404).json({ error: 'File not found' });
-    const { listFileVersions } = require('../services/document-editing/versioning');
-    const versions = await listFileVersions(prisma, { fileId: file.id, userId: req.user.id });
-    // Each version's edited bytes download from the agent-artifact endpoint;
-    // "restore" = fetch that URL (the original upload is always version 0).
-    return res.json({
-      fileId: file.id,
-      versions: versions.map((v) => ({
-        id: v.id,
-        version: v.version,
-        filename: v.filename,
-        summary: v.summary,
-        validationPassed: v.validationPassed,
-        createdAt: v.createdAt,
-        downloadUrl: v.artifactId ? `/api/agent/artifact/${v.artifactId}` : null,
-      })),
-    });
-  } catch (error) {
+    const { history } = require('../services/document-editing/binary-restore');
+    const result = await history(prisma, { fileId: req.params.id, userId: req.user.id,
+      restoreRequestId: req.query.restoreRequestId });
+    if (!result) return res.status(404).json({ error: 'File not found' });
+    return res.status(result.status).json(result.body);
+  } catch {
     return res.status(500).json({ error: 'No se pudo listar el historial de versiones' });
   }
 });
@@ -1483,22 +1873,22 @@ router.get('/:id/versions', authenticateToken, async (req, res) => {
 // Restore an immutable prior artifact as a new version. This never overwrites
 // the uploaded original and keeps a complete audit trail for undo/redo.
 router.post('/:id/versions/:versionId/restore', authenticateToken, async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
   try {
-    const file = await prisma.file.findFirst({
-      where: { id: req.params.id, userId: req.user.id },
-      select: { id: true },
-    });
-    if (!file) return res.status(404).json({ error: 'File not found' });
     const { restoreFileVersion } = require('../services/document-editing/versioning');
     const result = await restoreFileVersion(prisma, {
-      fileId: file.id,
+      fileId: req.params.id,
       versionId: req.params.versionId,
       userId: req.user.id,
-      createdByChatId: typeof req.body?.chatId === 'string' ? req.body.chatId : null,
+      createdByChatId: req.body?.chatId ?? null,
+      requestId: req.body?.requestId,
+      expectedVersion: req.body?.expectedVersion,
     });
     if (!result) return res.status(404).json({ error: 'Versión restaurable no encontrada' });
+    if (result.status) return res.status(result.status).json(result.body);
     const version = result.restored;
-    return res.status(201).json({
+    return res.status(result.reused ? 200 : 201).json({
+      ...(result.reused ? { reused: true } : {}),
       sourceVersion: result.source.version,
       version: {
         id: version.id,
@@ -1515,104 +1905,32 @@ router.post('/:id/versions/:versionId/restore', authenticateToken, async (req, r
   }
 });
 
-// Persist a manual (human) edit from the /chat rich-text editor as a new
-// FileVersion. Auth + ownership scoped, exactly like the versions routes.
-// The ORIGINAL upload is never mutated; the edited Markdown is recorded as
-// the version's `content` and also mirrored into `summary` so the version list
-// (which only selects summary) shows a human-readable "qué cambió" line, and
-// "recargar conserva el estado" works via GET /:id/versions/{id}/content.
-// The edit route accepts `{ content, chatId?, summary? }`.
-router.post('/:id/edit', authenticateToken, async (req, res) => {
-  try {
-    const file = await prisma.file.findFirst({
-      where: { id: req.params.id, userId: req.user.id },
-      select: { id: true, filename: true, originalName: true },
-    });
-    if (!file) return res.status(404).json({ error: 'File not found' });
-
-    const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
-    if (!content) return res.status(400).json({ error: 'El contenido editado no puede estar vacío' });
-    if (content.length > 2_000_000) {
-      return res.status(400).json({ error: 'El contenido excede el tamaño máximo permitido' });
+// Manual text history stays separate from binary artifact restore. The
+// service locks current ownership, inserts the text once and can confirm a
+// lost acknowledgement by requestId with a read-only lookup.
+const textVersions = require('../services/document-editing/text-versions');
+function textVersionHandler(operation, failure) {
+  return async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+      const { status, body } = await operation(prisma, {
+        userId: req.user.id, fileId: req.params.id, versionId: req.params.versionId,
+        body: req.body, requestId: req.query.requestId,
+      });
+      return res.status(status).json(body);
+    } catch {
+      // Do not log database errors that may include document text.
+      return res.status(500).json({ error: failure });
     }
+  };
+}
 
-    const summary = typeof req.body?.summary === 'string' && req.body.summary.trim()
-      ? req.body.summary.trim().slice(0, 500)
-      : 'Edición manual desde el editor de documentos';
-    const createdByChatId = typeof req.body?.chatId === 'string' && req.body.chatId
-      ? req.body.chatId
-      : null;
-
-    const { recordFileVersion } = require('../services/document-editing/versioning');
-    const version = await recordFileVersion(prisma, {
-      fileId: file.id,
-      userId: req.user.id,
-      artifactId: null, // MVP: no binary artifact — the edited content lives on the version row
-      filename: String(file.originalName || file.filename || 'documento'),
-      summary,
-      validationPassed: true,
-      createdByChatId,
-      editPlan: { type: 'manual_edit', source: 'chat-document-editor' },
-    });
-
-    if (!version) {
-      return res.status(500).json({ error: 'No se pudo registrar la versión del documento' });
-    }
-
-    // Persist the edited content on the version row (additive `content` field)
-    // so a reload can rehydrate the editor without re-parsing the original file.
-    await prisma.fileVersion.update({
-      where: { id: version.id },
-      data: { content },
-    }).catch(() => null);
-
-    return res.status(201).json({
-      fileId: file.id,
-      version: {
-        id: version.id,
-        version: version.version,
-        filename: version.filename,
-        summary: version.summary,
-        validationPassed: version.validationPassed,
-        createdAt: version.createdAt,
-        downloadUrl: null,
-      },
-    });
-  } catch (error) {
-    console.error('File edit error:', error);
-    return res.status(500).json({ error: 'No se pudo guardar la edición del documento' });
-  }
-});
-
-// Read the Markdown content of a specific FileVersion — used to rehydrate the
-// /chat document editor ("recargar conserva el estado"). Returns 404 when the
-// row exists but predates the `content` column (e.g. versions recorded by the
-// background editor, which store a file artifact instead of text); the client
-// falls back to the original extracted text in that case.
-router.get('/:id/versions/:versionId/content', authenticateToken, async (req, res) => {
-  try {
-    const version = await prisma.fileVersion.findFirst({
-      where: { id: req.params.versionId, fileId: req.params.id, userId: req.user.id, validationPassed: true },
-      select: { id: true, content: true, version: true, filename: true },
-    });
-    if (!version) return res.status(404).json({ error: 'Versión no encontrada' });
-    if (typeof version.content !== 'string' || !version.content.trim()) {
-      return res.status(404).json({ error: 'Esta versión no guarda texto editable' });
-    }
-    return res.json({
-      fileId: req.params.id,
-      version: {
-        id: version.id,
-        version: version.version,
-        filename: version.filename,
-        content: version.content,
-      },
-    });
-  } catch (error) {
-    console.error('File version content error:', error);
-    return res.status(500).json({ error: 'No se pudo leer el contenido de la versión' });
-  }
-});
+router.post('/:id/edit', authenticateToken,
+  textVersionHandler(textVersions.save, 'No se pudo guardar la edición del documento'));
+router.get('/:id/text-versions', authenticateToken,
+  textVersionHandler(textVersions.list, 'No se pudo listar el historial de texto'));
+router.get('/:id/versions/:versionId/content', authenticateToken,
+  textVersionHandler(textVersions.read, 'No se pudo leer el contenido de la versión'));
 
 router.get('/:id/analysis', authenticateToken, async (req, res) => {
   try {
@@ -1748,6 +2066,15 @@ router.get('/:id', authenticateToken, async (req, res) => {
     res.status(500).json({ error: 'Failed to fetch file' });
   }
 });
+
+// Read the exact persisted upload for a local editable copy.
+router.get('/:id/original', authenticateToken, requireScope('files:read'),
+  require('../services/document-pipeline/original-file').originalFileHandler({ prisma, upload, objectStorage }));
+
+// Convert only a persisted, caller-owned legacy attachment. No user paths,
+// raw upload bodies or persistent agent workspaces are accepted here.
+router.post('/:id/editable-copy', authenticateToken, requireScope('files:read'), enforceOrgRateLimitSafe,
+  require('../services/document-pipeline/original-file').originalFileHandler({ prisma, upload, objectStorage, editableCopy: true }));
 
 // Get file content
 router.get('/:id/content', authenticateToken, async (req, res) => {
@@ -2277,4 +2604,6 @@ router.post('/:id/deep-ask', authenticateToken, async (req, res) => {
   }
 });
 
+router.waitForAsyncFileProcessing = waitForAsyncFileProcessing;
+router.getAsyncFileProcessingState = getAsyncFileProcessingState;
 module.exports = router;

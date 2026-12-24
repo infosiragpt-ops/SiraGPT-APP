@@ -87,7 +87,10 @@ describe("message render stability · source contracts", () => {
   it("keeps the dislike state neutral and spaces the more-actions menu items", () => {
     const rail = source("components/MessageActionRail.tsx")
     assert.doesNotMatch(rail, /destructive/)
-    assert.equal(rail.match(/className="gap-2\.5"/g)?.length, 4)
+    const items = rail.match(/<DropdownMenuItem\b[\s\S]*?<\/DropdownMenuItem>/g) || []
+    assert.equal(items.length, 4)
+    assert.match(rail, /data-testid="answer-create-document"/)
+    for (const item of items) assert.match(item, /className="gap-2\.5"/)
   })
 
   it("loads docx lazily from the table download helpers", () => {

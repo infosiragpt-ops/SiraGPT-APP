@@ -48,6 +48,8 @@ const {
 const { resolvePaperDois } = require("../research/doi-resolver");
 const { orderProvidersForDiscipline } = require("../research/research-discipline-router");
 const { extractEvidence } = require("../research/evidence-extractor");
+const { synthesize } = require("../research/literature-synthesizer");
+const { assessSourceQuality } = require("../research/research-quality-agents");
 const {
   buildPrismaFlow,
   buildProtocol,
@@ -67,7 +69,8 @@ const DEFAULT_PROVIDERS = [
   "redalyc", "doaj", "arxiv", "dblp", "datacite", "biorxiv", "medrxiv",
   "core", "wos", "scopus",
 ];
-const DEFAULT_TIMEOUT_MS = 12000;
+const DEFAULT_TIMEOUT_MS = 9000;
+const DEFAULT_ROUND_GRACE_MS = 1500;
 const MAX_PROVIDER_ERRORS = 2;
 const HARD_ROUND_CAP = 60; // safety: never spin more rounds than this
 const SOURCE_AUTHORITY = Object.freeze({
@@ -286,11 +289,21 @@ function rankDeterministically(items, queries, conceptGroups, filters = {}) {
     ));
 }
 
-function compactSource(item) {
+function compactSource(item, index = 0) {
   // The SSE payload goes over the wire on every batch — keep it lean
   // by stripping the raw provider blob (often tens of KB).
-  const extractedEvidence = item.evidence || extractEvidence(item, [], { maxFindings: 1 });
+  const extractedEvidence = item.evidence || extractEvidence(item, [], { maxFindings: 2 });
   const extractedEffects = item.effects || extractEffectEstimates(item.abstract || "");
+  const qualityAssessment = assessSourceQuality(
+    { ...item, evidence: extractedEvidence },
+    index,
+  );
+  const topFindingObj = Array.isArray(extractedEvidence?.findings) ? extractedEvidence.findings[0] : null;
+  const trimNote = (value, max = 220) => {
+    const clean = typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+    if (!clean) return undefined;
+    return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+  };
   return {
     source: item.source,
     title: item.title,
@@ -304,19 +317,21 @@ function compactSource(item) {
     url: item.url,
     pdfUrl: item.pdfUrl,
     abstract: typeof item.abstract === "string"
-      ? item.abstract.slice(0, 320) + (item.abstract.length > 320 ? "…" : "")
+      ? item.abstract.slice(0, 380) + (item.abstract.length > 380 ? "…" : "")
       : undefined,
     citationCount: item.citationCount,
     openAccess: item.openAccess,
     rerankScore: item.rerankScore,
     retrievalScore: item.retrievalScore,
     qualityScore: item.qualityScore,
+    evidenceScore: qualityAssessment.score,
+    evidenceLevel: qualityAssessment.level,
     sources: Array.isArray(item.sources) ? item.sources : (item.source ? [item.source] : []),
     sourceCount: item.sourceCount || (Array.isArray(item.sources) ? item.sources.length : 1),
     doiStatus: item.doiStatus,
     publicationStage: item.publicationStage,
     peerReviewStatus: item.peerReviewStatus,
-    studyType: item.studyType,
+    studyType: item.studyType || extractedEvidence?.studyType,
     integrityStatus: item.integrityStatus,
     integrityAlerts: Array.isArray(item.integrityAlerts) ? item.integrityAlerts : [],
     doiResolutionStatus: item.doiResolutionStatus,
@@ -328,7 +343,10 @@ function compactSource(item) {
     screening: item.screening,
     riskOfBias: item.riskOfBias,
     sampleSizes: Array.isArray(extractedEffects?.sampleSizes) ? extractedEffects.sampleSizes.slice(0, 3) : [],
-    keyFinding: extractedEvidence?.topFinding || extractedEvidence?.findings?.[0]?.sentence || null,
+    keyFinding: extractedEvidence?.topFinding || topFindingObj?.sentence || null,
+    findingDirection: topFindingObj?.direction || null,
+    methodology: trimNote(extractedEvidence?.methodology, 200),
+    limitations: trimNote(extractedEvidence?.limitations, 200),
   };
 }
 
@@ -393,7 +411,117 @@ function formatArticleCitation(source, index) {
   if (source.screening?.decision === "uncertain") signals.push("Cribado: requiere revisión humana");
   if (source.riskOfBias?.level) signals.push(`Sesgo preliminar: ${source.riskOfBias.level}`);
   const integrity = signals.length ? `\n_${signals.join(" · ")}._` : "";
-  return `${index + 1}. ${metadata}${link ? `\n${link}` : ""}${provenance}${integrity}`;
+  const sampleNote = Array.isArray(source.sampleSizes) && source.sampleSizes.length
+    ? `\n**Muestra:** ${source.sampleSizes.map((n) => `n=${n}`).join(", ")}.`
+    : "";
+  const findingNote = typeof source.keyFinding === "string" && source.keyFinding.trim()
+    ? `\n**Hallazgo clave:** ${ensureSentence(source.keyFinding.trim())}`
+    : "";
+  return `${index + 1}. ${metadata}${link ? `\n${link}` : ""}${findingNote}${sampleNote}${provenance}${integrity}`;
+}
+
+function escapeTableCell(value, max = 72) {
+  const clean = String(value ?? "—").replace(/[\r\n|]+/g, " ").replace(/\s+/g, " ").trim() || "—";
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+function verificationCellLabel(source) {
+  const parts = [];
+  if (source.doiResolutionStatus === "resolved") parts.push("DOI verificado");
+  else if (source.doiStatus === "format_valid") parts.push("DOI válido");
+  if (source.peerReviewStatus === "confirmed") parts.push("Revisado por pares");
+  else if (source.publicationStage === "preprint") parts.push("Preprint");
+  if (source.openAccess === true) parts.push("Acceso abierto");
+  if ((source.sourceCount || 1) >= 2) parts.push(`${source.sourceCount} índices`);
+  return parts.length ? parts.join(" · ") : "Metadatos";
+}
+
+function buildComparativeMatrixMarkdown(top) {
+  if (!Array.isArray(top) || top.length < 2) return "";
+  const rows = top.slice(0, 12).map((source, index) => {
+    const design = source.studyType && source.studyType !== "unknown"
+      ? source.studyType.replace(/_/g, " ")
+      : "Estudio";
+    const citations = Number.isFinite(Number(source.citationCount)) ? String(source.citationCount) : "—";
+    return `| ${index + 1} | ${escapeTableCell(source.title || "Sin título", 68)} | ${source.year || "s. f."} | ${escapeTableCell(design, 24)} | ${citations} | ${escapeTableCell(verificationCellLabel(source), 40)} |`;
+  });
+  return [
+    "### Matriz comparativa rápida",
+    "",
+    "| # | Estudio | Año | Diseño | Citas | Verificación |",
+    "|:-:|:--|:-:|:-:|--:|:--|",
+    ...rows,
+  ].join("\n");
+}
+
+function buildSynthesisPayload(selected, top, plan) {
+  if (!Array.isArray(selected) || selected.length === 0) return null;
+  const enriched = selected.map((paper, index) => {
+    const evidence = paper.evidence || extractEvidence(paper, plan?.terms || [], { maxFindings: 2 });
+    return {
+      ...paper,
+      citations: Number.isFinite(Number(paper.citationCount)) ? Number(paper.citationCount) : 0,
+      evidence,
+      topIndex: index,
+    };
+  });
+  const synth = synthesize(enriched, plan || {});
+  const qualityBreakdown = { high: 0, moderate: 0, low: 0 };
+  for (const item of top || []) {
+    if (item.evidenceLevel === "high") qualityBreakdown.high += 1;
+    else if (item.evidenceLevel === "moderate") qualityBreakdown.moderate += 1;
+    else qualityBreakdown.low += 1;
+  }
+  return {
+    overview: synth.overview,
+    stats: synth.stats,
+    themes: (synth.themes || []).slice(0, 5),
+    consensus: (synth.consensus || []).slice(0, 4),
+    contradictions: (synth.contradictions || []).slice(0, 4),
+    gaps: (synth.gaps || []).slice(0, 4),
+    keyFindings: (synth.keyFindings || []).slice(0, 5).map((finding) => ({
+      paperIndex: finding.paperIndex,
+      title: finding.title,
+      year: finding.year,
+      sentence: finding.sentence,
+      direction: finding.direction,
+    })),
+    qualityBreakdown,
+  };
+}
+
+function buildEvidenceSynthesisSection(synthesis) {
+  if (!synthesis) return "";
+  const lines = ["## Síntesis de evidencia", ""];
+  if (synthesis.overview) {
+    lines.push(synthesis.overview);
+    lines.push("");
+  }
+  if (Array.isArray(synthesis.themes) && synthesis.themes.length > 0) {
+    const themeLabels = synthesis.themes.map((t) => `**${t.label}** (${t.count})`).join(" · ");
+    lines.push(`- **Ejes temáticos dominantes:** ${themeLabels}`);
+  }
+  if (Array.isArray(synthesis.consensus) && synthesis.consensus.length > 0) {
+    for (const item of synthesis.consensus.slice(0, 2)) lines.push(`- **Consenso:** ${item}`);
+  }
+  if (Array.isArray(synthesis.contradictions) && synthesis.contradictions.length > 0) {
+    for (const item of synthesis.contradictions.slice(0, 2)) lines.push(`- **Divergencia:** ${item}`);
+  }
+  if (Array.isArray(synthesis.keyFindings) && synthesis.keyFindings.length > 0) {
+    lines.push("");
+    lines.push("### Hallazgos destacados");
+    for (const item of synthesis.keyFindings.slice(0, 4)) {
+      const refNum = Number.isInteger(item.paperIndex) ? `[${item.paperIndex + 1}]` : "";
+      lines.push(`- ${refNum ? `${refNum} ` : ""}${ensureSentence(item.sentence)}`);
+    }
+  }
+  if (Array.isArray(synthesis.gaps) && synthesis.gaps.length > 0) {
+    lines.push("");
+    lines.push("### Vacíos y oportunidades detectadas");
+    for (const gap of synthesis.gaps.slice(0, 3)) lines.push(`- ${gap}`);
+  }
+  lines.push("");
+  return lines.join("\n");
 }
 
 function buildSystematicSummary(systematicReview) {
@@ -423,17 +551,26 @@ function buildSystematicSummary(systematicReview) {
   return lines.join("\n");
 }
 
-function buildSummaryMarkdown({ query, totalCollected, dedupedCount, top, providerStats, systematicReview }) {
+function buildSummaryMarkdown({ query, totalCollected, dedupedCount, top, providerStats, systematicReview, synthesis }) {
   const lines = [];
   const providersUsed = Object.entries(providerStats || {})
     .filter(([, stats]) => stats && stats.contributed > 0)
     .map(([provider]) => provider);
+  const synthesisSection = buildEvidenceSynthesisSection(synthesis);
+  if (synthesisSection) {
+    lines.push(synthesisSection);
+  }
   lines.push("## Artículos encontrados");
   lines.push("");
   top.forEach((s, i) => {
     lines.push(formatArticleCitation(s, i));
     lines.push("");
   });
+  const matrix = buildComparativeMatrixMarkdown(top);
+  if (matrix) {
+    lines.push(matrix);
+    lines.push("");
+  }
   lines.push("---");
   const systematic = buildSystematicSummary(systematicReview);
   if (systematic) {
@@ -499,6 +636,9 @@ async function* runAgenticBatch(opts) {
     : DEFAULT_PROVIDERS.filter((p) => p in REGISTRY);
   let providers = requestedProviders.length > 0 ? requestedProviders : DEFAULT_PROVIDERS;
   const timeoutMs = Number(opts.timeoutMs) || DEFAULT_TIMEOUT_MS;
+  const roundGraceMs = opts.roundGraceMs === 0
+    ? 0
+    : Math.max(0, Number.isFinite(Number(opts.roundGraceMs)) ? Number(opts.roundGraceMs) : DEFAULT_ROUND_GRACE_MS);
   const mailto = opts.mailto;
   const signal = opts.signal;
   const deps = opts.deps || {};
@@ -721,6 +861,13 @@ async function* runAgenticBatch(opts) {
     const queryIndex = round % searchQueries.length;
     const laneQuery = searchQueries[queryIndex];
     const pending = new Map();
+    const roundController = new AbortController();
+    const onOuterAbort = () => roundController.abort();
+    if (signal) {
+      if (signal.aborted) roundController.abort();
+      else signal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+    const providerSignal = roundController.signal;
 
     for (const provider of providers) {
       const lane = lanes.get(laneKey(provider, queryIndex));
@@ -738,7 +885,7 @@ async function* runAgenticBatch(opts) {
           mailto,
           timeoutMs,
           language,
-          signal,
+          signal: providerSignal,
         }))
         .then((batch) => ({ provider, lane, offset, batch, error: null, durationMs: Date.now() - providerStartedAt }))
         .catch((err) => ({
@@ -753,125 +900,189 @@ async function* runAgenticBatch(opts) {
     }
 
     // Providers are independent hosts, so run one sweep concurrently and emit
-    // each batch as soon as that provider settles. A slow commercial index can
-    // no longer block fifteen public sources in sequence.
-    while (pending.size > 0) {
-      const result = await Promise.race(Array.from(pending.values()));
-      pending.delete(result.provider);
-      const { provider, lane, batch, error: providerError } = result;
-      providerMetrics[provider].durationMs += Number(result.durationMs) || 0;
+    // each batch as soon as that provider settles. Once target is reached and
+    // multiple fast indexes have settled, bound straggler tail latency with a
+    // short grace window so a hung remote server never freezes the round.
+    let settledThisRound = 0;
+    const minSettledForGrace = Math.min(pending.size, Math.max(2, Math.min(4, Math.ceil(pending.size * 0.4))));
+    let graceTimer = null;
+    let gracePromise = null;
+    let graceTimedOut = false;
 
-      if (signal?.aborted) {
-        yield { type: "aborted", reason: "client_disconnect", provider, round };
-        return;
-      }
+    const armGraceIfReady = () => {
+      if (graceTimer || roundGraceMs <= 0 || pending.size === 0 || providers.length <= 1) return;
+      if (collected.length < target || settledThisRound < minSettledForGrace) return;
+      gracePromise = new Promise((resolve) => {
+        graceTimer = setTimeout(() => {
+          graceTimedOut = true;
+          resolve({ __roundDeadline: true });
+        }, roundGraceMs);
+        graceTimer.unref?.();
+      });
+    };
 
-      if (providerError) {
-        lane.errors += 1;
-        errors[provider] += 1;
-        if (lane.errors >= MAX_PROVIDER_ERRORS) {
-          lane.exhausted = true;
-          lane.reason = "errors";
-        }
-        yield {
-          type: "batch_error",
-          batchN: batchN + 1,
-          provider,
-          query: laneQuery,
-          error: providerError,
-          totalCollected: collected.length,
-        };
-      } else if (!Array.isArray(batch) || batch.length === 0) {
-        lane.exhausted = true;
-        lane.reason = "no_more_results";
-      } else {
-        lane.offset += batch.length;
-        totalMatches += batch.length;
-        providerMetrics[provider].received += batch.length;
-        const fresh = [];
-        let duplicateCount = 0;
-        let confirmationCount = 0;
-        let filteredCount = 0;
-        let cappedCount = 0;
+    try {
+      while (pending.size > 0) {
+        armGraceIfReady();
+        const racers = Array.from(pending.values());
+        if (gracePromise) racers.push(gracePromise);
+        const result = await Promise.race(racers);
 
-        for (const rawItem of batch) {
-          if (!rawItem || typeof rawItem !== "object") continue;
-          const annotatedItem = annotateSource({ ...rawItem, source: rawItem.source || provider });
-          if (protocol.active) {
-            const key = dedupKey(annotatedItem);
-            const previous = systematicPool.get(key);
-            systematicPool.set(key, previous ? mergeCandidate(previous, annotatedItem) : annotatedItem);
-          }
-          if (!passesFilters(annotatedItem, filters)) {
-            filteredCount += 1;
-            totalFiltered += 1;
-            if (!passesIntegrityFilters(annotatedItem, filters)) integrityFilteredKeys.add(dedupKey(annotatedItem));
-            continue;
-          }
-          const merged = mergeIntoCollection(annotatedItem, provider, laneQuery);
-          if (merged.fresh) fresh.push(merged.fresh);
-          else duplicateCount += 1;
-          if (merged.confirmed) confirmationCount += 1;
-          if (merged.capped) cappedCount += 1;
+        if (signal?.aborted) {
+          yield { type: "aborted", reason: "client_disconnect", round };
+          return;
         }
 
-        contributed[provider] += fresh.length;
-        confirmations[provider] += confirmationCount;
-        providerMetrics[provider].filtered += filteredCount;
-        batchN++;
-        yield {
-          type: "batch",
-          batchN,
-          round: round + 1,
-          provider,
-          query: laneQuery,
-          requested: batchSize,
-          received: batch.length,
-          unique: fresh.length,
-          duplicates: duplicateCount,
-          confirmations: confirmationCount,
-          filtered: filteredCount,
-          capped: cappedCount,
-          totalCollected: collected.length,
-          target,
-          sources: fresh.map(compactSource),
-        };
+        if (result && result.__roundDeadline) {
+          roundController.abort();
+          for (const straggler of pending.keys()) {
+            const lane = lanes.get(laneKey(straggler, queryIndex));
+            if (lane && !lane.exhausted) {
+              lane.exhausted = true;
+              lane.reason = "round_deadline";
+            }
+            if (providerFinished(straggler) && !providerDoneEmitted.has(straggler)) {
+              providerDoneEmitted.add(straggler);
+              exhausted.add(straggler);
+              yield {
+                type: "provider_done",
+                provider: straggler,
+                contributed: contributed[straggler],
+                confirmations: confirmations[straggler],
+                reason: "round_deadline",
+                calls: providerMetrics[straggler].calls,
+                received: providerMetrics[straggler].received,
+                filtered: providerMetrics[straggler].filtered,
+                errors: errors[straggler],
+                durationMs: providerMetrics[straggler].durationMs,
+              };
+            }
+          }
+          pending.clear();
+          break;
+        }
 
-        if (batch.length < batchSize) {
-          lane.exhausted = true;
-          lane.reason = "page_short";
-        } else if (fresh.length === 0) {
-          lane.stalePages += 1;
-          const canAdvance = (confirmationCount > 0 || filteredCount === batch.length) && lane.stalePages < 2;
-          if (!canAdvance) {
+        pending.delete(result.provider);
+        settledThisRound += 1;
+        const { provider, lane, batch, error: providerError } = result;
+        providerMetrics[provider].durationMs += Number(result.durationMs) || 0;
+
+        if (signal?.aborted) {
+          yield { type: "aborted", reason: "client_disconnect", provider, round };
+          return;
+        }
+
+        if (providerError) {
+          lane.errors += 1;
+          errors[provider] += 1;
+          if (lane.errors >= MAX_PROVIDER_ERRORS) {
             lane.exhausted = true;
-            lane.reason = "no_new_results";
+            lane.reason = "errors";
           }
+          yield {
+            type: "batch_error",
+            batchN: batchN + 1,
+            provider,
+            query: laneQuery,
+            error: providerError,
+            totalCollected: collected.length,
+          };
+        } else if (!Array.isArray(batch) || batch.length === 0) {
+          lane.exhausted = true;
+          lane.reason = "no_more_results";
         } else {
-          lane.stalePages = 0;
+          lane.offset += batch.length;
+          totalMatches += batch.length;
+          providerMetrics[provider].received += batch.length;
+          const fresh = [];
+          let duplicateCount = 0;
+          let confirmationCount = 0;
+          let filteredCount = 0;
+          let cappedCount = 0;
+
+          for (const rawItem of batch) {
+            if (!rawItem || typeof rawItem !== "object") continue;
+            const annotatedItem = annotateSource({ ...rawItem, source: rawItem.source || provider });
+            if (protocol.active) {
+              const key = dedupKey(annotatedItem);
+              const previous = systematicPool.get(key);
+              systematicPool.set(key, previous ? mergeCandidate(previous, annotatedItem) : annotatedItem);
+            }
+            if (!passesFilters(annotatedItem, filters)) {
+              filteredCount += 1;
+              totalFiltered += 1;
+              if (!passesIntegrityFilters(annotatedItem, filters)) integrityFilteredKeys.add(dedupKey(annotatedItem));
+              continue;
+            }
+            const merged = mergeIntoCollection(annotatedItem, provider, laneQuery);
+            if (merged.fresh) fresh.push(merged.fresh);
+            else duplicateCount += 1;
+            if (merged.confirmed) confirmationCount += 1;
+            if (merged.capped) cappedCount += 1;
+          }
+
+          contributed[provider] += fresh.length;
+          confirmations[provider] += confirmationCount;
+          providerMetrics[provider].filtered += filteredCount;
+          batchN++;
+          yield {
+            type: "batch",
+            batchN,
+            round: round + 1,
+            provider,
+            query: laneQuery,
+            requested: batchSize,
+            received: batch.length,
+            unique: fresh.length,
+            duplicates: duplicateCount,
+            confirmations: confirmationCount,
+            filtered: filteredCount,
+            capped: cappedCount,
+            totalCollected: collected.length,
+            target,
+            sources: fresh.map((item, idx) => compactSource(item, idx)),
+          };
+
+          if (batch.length < batchSize) {
+            lane.exhausted = true;
+            lane.reason = "page_short";
+          } else if (fresh.length === 0) {
+            lane.stalePages += 1;
+            const canAdvance = (confirmationCount > 0 || filteredCount === batch.length) && lane.stalePages < 2;
+            if (!canAdvance) {
+              lane.exhausted = true;
+              lane.reason = "no_new_results";
+            }
+          } else {
+            lane.stalePages = 0;
+          }
+        }
+
+        if (providerFinished(provider) && !providerDoneEmitted.has(provider)) {
+          providerDoneEmitted.add(provider);
+          exhausted.add(provider);
+          const reasons = searchQueries.map((_, index) => lanes.get(laneKey(provider, index))?.reason).filter(Boolean);
+          const reason = reasons.length > 0 && reasons.every((value) => value === "errors")
+            ? "errors"
+            : (reasons[reasons.length - 1] || "complete");
+          yield {
+            type: "provider_done",
+            provider,
+            contributed: contributed[provider],
+            confirmations: confirmations[provider],
+            reason,
+            calls: providerMetrics[provider].calls,
+            received: providerMetrics[provider].received,
+            filtered: providerMetrics[provider].filtered,
+            errors: errors[provider],
+            durationMs: providerMetrics[provider].durationMs,
+          };
         }
       }
-
-      if (providerFinished(provider) && !providerDoneEmitted.has(provider)) {
-        providerDoneEmitted.add(provider);
-        exhausted.add(provider);
-        const reasons = searchQueries.map((_, index) => lanes.get(laneKey(provider, index))?.reason).filter(Boolean);
-        const reason = reasons.length > 0 && reasons.every((value) => value === "errors")
-          ? "errors"
-          : (reasons[reasons.length - 1] || "complete");
-        yield {
-          type: "provider_done",
-          provider,
-          contributed: contributed[provider],
-          confirmations: confirmations[provider],
-          reason,
-          calls: providerMetrics[provider].calls,
-          received: providerMetrics[provider].received,
-          filtered: providerMetrics[provider].filtered,
-          errors: errors[provider],
-          durationMs: providerMetrics[provider].durationMs,
-        };
-      }
+    } finally {
+      if (graceTimer) clearTimeout(graceTimer);
+      if (signal) signal.removeEventListener("abort", onOuterAbort);
+      if (graceTimedOut) roundController.abort();
     }
 
     if (round + 1 >= minimumSearchRounds && collected.length >= target) {
@@ -1033,13 +1244,20 @@ async function* runAgenticBatch(opts) {
   }
   const systematicReview = systematicReviewFor(selected);
   if (systematicReview) yield { type: "systematic_review", ...systematicReview };
-  const top = selected.map(compactSource);
+  const top = selected.map((item, idx) => compactSource(item, idx));
+  const synthesis = buildSynthesisPayload(selected, top, plan);
   yield {
     type: "selected",
     topK: top.length,
     rerankerWasUsed,
     sources: top,
   };
+  if (synthesis) {
+    yield {
+      type: "synthesis",
+      ...synthesis,
+    };
+  }
 
   const providerStats = providers.reduce((acc, p) => {
     acc[p] = {
@@ -1058,6 +1276,7 @@ async function* runAgenticBatch(opts) {
     top,
     providerStats,
     systematicReview,
+    synthesis,
   });
   yield { type: "summary", markdown };
 
@@ -1079,6 +1298,8 @@ async function* runAgenticBatch(opts) {
       integrityFilteredCount: integrityFilteredKeys.size,
       elapsedMs: Date.now() - startedAt,
       rerankerWasUsed,
+      discipline: plan.discipline,
+      synthesis,
       searchAudit: searchAuditSnapshot(top),
     },
   };

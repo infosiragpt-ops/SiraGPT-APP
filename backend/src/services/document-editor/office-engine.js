@@ -175,7 +175,7 @@ function makeOfficeVisualVerifier({
   thumbs = true,
 } = {}) {
   if (!visualVerifyEnabled(env)) return null;
-  return async function officeVisualVerify({ originalBuffer, editedBuffer, filename, instruction, expectedValues = [], signal } = {}) {
+  return async function officeVisualVerify({ originalBuffer, editedBuffer, filename, instruction, expectedValues = [], checkedCells = [], removedCoverPage = false, pagesMayChange = false, signal } = {}) {
     if (!Buffer.isBuffer(originalBuffer) || !Buffer.isBuffer(editedBuffer)) return { ok: null, unavailable: true };
     const office = require('../agent-runner/tools.office');
     const { thumbsToDataUrls } = require('../agent-runner/loop');
@@ -206,10 +206,20 @@ function makeOfficeVisualVerifier({
           .map((v) => String(v || '').replace(/\s+/g, ' ').trim())
           .filter(Boolean)
           .slice(0, 8)
-          .map((v) => `Se ve «${v.slice(0, 120)}» en el documento`),
-        'No cambia nada más del documento',
+          .map((v) => checkedCells?.length && /^.{1,128}?\s+[–—\-|]\s+[^:\n]{1,128}:\s*.+$/u.test(v)
+            ? `Comprueba la relación fila, columna y valor de «${v.slice(0, 160)}» en sus celdas separadas`
+            : `Se ve «${v.slice(0, 120)}» en el documento`),
+        removedCoverPage
+          ? 'La antigua página 2 es ahora la primera. El contenido posterior se adelanta una página y se conserva.'
+          : 'Comprueba que el contenido y el formato ajenos al pedido se conservan en orden. Una inserción puede desplazar el texto siguiente. Rechaza pérdidas, recortes y cambios adicionales.',
       ];
-      const out = await executors.verify_visual({ before: beforeRel, after: afterRel, checklist }, { signal });
+      // Only the cover verifier can prove a loss of exactly one page with
+      // the retained body unchanged. Every other edit keeps the default.
+      const out = await executors.verify_visual({ before: beforeRel, after: afterRel, checklist,
+        ...(removedCoverPage ? { expect: { removed_cover_page: true, allowed_parts: ['word/document.xml'] } }
+          // The engine already matched the new pages to the text that was added.
+          : pagesMayChange ? { expect: { same_page_count: false } } : {}),
+      }, { signal });
       const text = typeof out === 'string' ? out : String((out && out.text) || '');
       if (/renderer_unavailable|no está instalado/.test(text)) return { ok: null, unavailable: true, text };
       const passed = !text.startsWith('ERROR') && !/NO VERIFICADO/.test(text);

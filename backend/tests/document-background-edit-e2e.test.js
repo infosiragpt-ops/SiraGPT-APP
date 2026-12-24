@@ -86,6 +86,14 @@ function fakePrisma(rows) {
   const versionAttempts = [];
   return {
     versionAttempts,
+    async $transaction(work) { return work(this); },
+    async $queryRaw(sql, id, userId) {
+      if (sql[0].includes('FROM files') && rows.some(row => row.id === id && row.userId === userId)) {
+        return [{ id, projectId: null }];
+      }
+      if (sql[0].includes('FROM chats')) return [{ id, projectId: null }];
+      throw new Error('unexpected index query');
+    },
     file: {
       async findMany(query = {}) {
         const wanted = new Set((query.where?.id?.in || []).map(String));

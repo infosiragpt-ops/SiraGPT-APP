@@ -233,7 +233,7 @@ describe("user-facing copy", () => {
     assert.equal(friendlyGenerateError({ status: 401, message: "Tu token no es válido." }), SESSION_EXPIRED_MESSAGE)
     assert.equal(friendlyGenerateError({ status: 403, error: "Invalid token" }), SESSION_EXPIRED_MESSAGE)
     // A 403 about something else keeps its own Spanish copy.
-    const inactive = "El modelo seleccionado ya no está activo. Elige otro modelo en Imágenes y vuelve a enviar."
+    const inactive = "Este modelo de imagen no está activo."
     assert.equal(friendlyGenerateError({ status: 403, error: "image_model_inactive", message: inactive }), inactive)
   })
 
@@ -387,4 +387,25 @@ describe("createKeyedSingleFlight", () => {
     assert.equal(flights.has("turn-2"), false)
     assert.equal(await flights.run("turn-2", async () => "ok"), "ok")
   })
+})
+
+describe("replay after agent actions", () => {
+  it("blocks a fresh draft even when a nested transport hint or attached classification is retryable", () => {
+    for (const kind of ["transport", "rate_limited", undefined]) {
+      const input = { kind, status: 429, agentActivity: true, errorData: { retryable: true } }
+      assert.equal(describeGenerateFailure(input).retryable, false)
+      assert.equal(describeGenerateFailure({ ...input, agentActivity: false }).retryable, true)
+    }
+  })
+})
+
+it("reserves a manual retry for a context failure and never shows provider copy, billing or internal text", () => {
+  for (const status of [undefined, 500, 503]) {
+    const failure = classifyGenerateFailure({ status, code: "E_CONTEXT_UNAVAILABLE", message: "SQL error (private fixture)" })
+    assert.equal(failure.kind, "context")
+    assert.equal(failure.userMessage, "No pude cargar los datos de esta conversación. Vuelve a intentarlo.")
+    assert.equal(failure.retryable, false)
+    assert.equal(failure.showUpgrade, false)
+    assert.equal(describeGenerateFailure({ ...failure, message: failure.userMessage }).kind, "context")
+  }
 })

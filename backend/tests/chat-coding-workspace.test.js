@@ -3,6 +3,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { PassThrough } = require('node:stream');
 const fs = require('node:fs/promises');
+const { safeReadEditorFile, safeSaveEditorFile } = require('../../scripts/code-runner-fs-helper');
 const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
@@ -37,7 +38,12 @@ test('project write/exec/preview/PR obey read, protected and workspace permissio
 
 test('coding tool surface contains only project-scoped tools, never host or alternate scaffold engines', () => {
   const tools = codingTools();
-  assert.equal(tools.length, 10);
+  assert.deepEqual(tools.map(tool => tool.name), [
+    'project_list', 'project_read', 'project_write', 'project_edit', 'project_exec',
+    'project_preview_start', 'project_preview_status', 'project_preview_stop',
+    'project_changes', 'project_open_pull_request', 'project_pull_request_checks',
+  ]);
+  assert.deepEqual(tools.find(tool => tool.name === 'project_edit').parameters.required, ['path', 'edits']);
   for (const tool of tools) { assert.match(tool.name, /^project_/); assert.equal(typeof tool.execute, 'function'); }
 });
 
@@ -53,7 +59,7 @@ test('coding research reuses only audited read-only public web tools', async () 
 });
 
 test('project_list filters secrets and reports runner failure honestly', async () => {
-  const context = { userId: 'u1', chatId: 'chat1', projectTools: { binding: deps.binding, runner: { exec: async () => ({ ok: true, stdout: 'src/app.js\n.env\nx/.env.local\n../escape\nid_ed25519\n' }) } } };
+  const context = { userId: 'u1', chatId: 'chat1', projectTools: { binding: deps.binding, runner: { exec: async () => ({ ok: true, stdout: 'src/app.js\0.env\0x/.env.local\0../escape\0id_ed25519\0' }) } } };
   assert.deepEqual((await projectListTool.execute({}, context)).files, ['src/app.js']);
   context.projectTools.runner.exec = async () => ({ ok: false });
   assert.equal((await projectListTool.execute({}, context)).ok, false);
@@ -87,11 +93,11 @@ test('chat ReAct recovers a preflight rejection and tests the SAME project after
   const originalHistory = structuredClone(history);
   const runnerCalls = [], requests = [];
   const runner = {
-    async readFile(id, rel) { runnerCalls.push(id); return { content: await fs.readFile(path.join(root, rel), 'utf8') }; },
-    async writeFiles(id, files) { runnerCalls.push(id); for (const f of files) await fs.writeFile(path.join(root, f.path), f.content); return { ok: true, written: files.length }; },
+    async readEditorFile(id, rel) { runnerCalls.push(id); return { ok: true, ...safeReadEditorFile(root, rel) }; },
+    async saveEditorFile(id, file) { runnerCalls.push(id); return { ok: true, ...safeSaveEditorFile(root, file) }; },
     async exec(id, cmd) {
       runnerCalls.push(id);
-      if (cmd[0] === 'git') return { ok: true, stdout: 'app.js\n', exitCode: 0 };
+      if (cmd[0] === 'git') return { ok: true, stdout: 'app.js\0', exitCode: 0 };
       if (cmd[0] === 'npx') throw new RunnerError('invalid_command', { status: 400, body: { ok: false, error: 'invalid_command' } });
       const childEnv = { ...process.env };
       delete childEnv.NODE_TEST_CONTEXT; // The project suite is an independent runner process.
@@ -162,4 +168,20 @@ test('real coding loop forwards ready preview metadata without its URL or token'
     assert.deepEqual(events.filter(event => event.type === 'coding_preview_ready'), [{ type: 'coding_preview_ready', chatId: 'chat1', projectId: 'p1' }]);
     assert.ok(!JSON.stringify(events.filter(event => event.type === 'coding_preview_ready')).includes('TOKEN'));
   } finally { res.destroy(); }
+});
+
+test('a refusal to program is only for software, not for a picture in view', async () => {
+  const { isAboutPicture } = require('../src/services/codex/chat-coding-workspace');
+  const files = JSON.stringify([{ type: 'image', url: '/uploads/images/a.png', fileId: 'a' }]);
+  const chat = (rows) => ({ chat: { findFirst: async () => ({ id: 'chat-1' }) }, message: { findMany: async () => rows } });
+  const about = (error, prompt, options = {}) => isAboutPicture({ ok: false, error }, {
+    prompt, user: { id: 'user-1' }, chatId: 'chat-1', sent: [], db: chat([{ role: 'ASSISTANT', content: '', files }]), ...options,
+  });
+  // An account that may program is asked for a repository instead.
+  for (const error of ['coding_forbidden', 'coding_source_required', 'coding_repository_url_required']) assert.equal(await about(error, 'agrega el logo de github'), true, error);
+  for (const error of ['coding_unavailable', 'coding_project_not_ready', 'coding_tools_disabled']) assert.equal(await about(error, 'cambia el nombre de la app'), false, error);
+  for (const prompt of ['crea una app de tareas', 'revisa el repositorio https://github.com/acme/tienda', 'corrige este codigo:\n```js\nconst a = 1\n```']) assert.equal(await about('coding_forbidden', prompt), false, prompt);
+  assert.equal(await about('coding_forbidden', 'cambia el nombre de la app', { pictureIntent: 'words' }), false);
+  assert.equal(await about('coding_forbidden', 'cambia el nombre de la app', { db: chat([{ role: 'ASSISTANT', content: 'Hola.', files: null }]) }), false);
+  assert.equal(await isAboutPicture({ ok: true, active: true }, {}), false);
 });

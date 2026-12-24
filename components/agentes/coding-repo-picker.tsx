@@ -82,11 +82,18 @@ function bindErrorMessage(err: unknown): string {
     return "Este chat ya tiene un proyecto vinculado. Ábrelo desde «Mis proyectos…»."
   }
   if (e?.status === 404) return "El repositorio no existe o tu cuenta de GitHub no tiene acceso."
-  if (e?.status === 401 || code === "github_auth_required") return "Conecta GitHub para clonar repositorios privados."
+  if (code === "github_auth_required") return "Conecta GitHub para clonar repositorios privados."
+  if (e?.status === 401) return "Vuelve a iniciar sesión y revisa el repositorio y la rama antes de vincularlos."
+  if (e?.status === 403 && code === "csrf_invalid") return "Actualiza la página y revisa el repositorio y la rama antes de vincularlos."
+  if (e?.status === 403) return "Tu cuenta no tiene permiso para vincular este repositorio."
   return e?.body?.message || e?.message || "No se pudo vincular el repositorio."
 }
 
-export function CodingRepoPicker({
+export function CodingRepoPicker(props: CodingRepoPickerProps) {
+  return <ChatRepoPicker key={props.chatId} {...props} />
+}
+
+function ChatRepoPicker({
   chatId,
   sourceControl = null,
   disabled = false,
@@ -108,7 +115,19 @@ export function CodingRepoPicker({
   const [cloning, setCloning] = React.useState(false)
   const [error, setError] = React.useState("")
   const loadedRef = React.useRef(false)
+  const active = React.useRef(false)
+  const selection = React.useRef(0)
+  const binding = React.useRef(false)
   const connected = Boolean(status?.connected)
+  const canBind = !!selected && !!branch.trim() && !branchesLoading && !cloning && !disabled && !!chatId
+
+  React.useLayoutEffect(() => {
+    active.current = true
+    return () => {
+      active.current = false
+      selection.current += 1
+    }
+  }, [])
 
   const goTo = React.useCallback(
     (url: string) => {
@@ -121,10 +140,10 @@ export function CodingRepoPicker({
   // Estado de GitHub + repos del usuario: una sola carga al abrir por primera vez.
   React.useEffect(() => {
     if (!open || loadedRef.current) return
-    loadedRef.current = true
     let cancelled = false
     void (async () => {
       setStatusLoading(true)
+      setReposLoading(false)
       try {
         const st = await githubService.status()
         if (cancelled) return
@@ -143,7 +162,10 @@ export function CodingRepoPicker({
       } catch {
         if (!cancelled) setStatus({ connected: false, configured: true } as GithubStatus)
       } finally {
-        if (!cancelled) setStatusLoading(false)
+        if (!cancelled) {
+          loadedRef.current = true
+          setStatusLoading(false)
+        }
       }
     })()
     return () => {
@@ -189,25 +211,47 @@ export function CodingRepoPicker({
     return merged.slice(0, 30)
   }, [localHits, searchHits])
 
+  function updateQuery(value: string) {
+    selection.current += 1
+    setQuery(value)
+    setSelected(null)
+    setSearchHits([])
+    setBranchesLoading(false)
+    setBranch("")
+    setError("")
+  }
+
   async function selectRepo(repo: GithubRepo) {
+    if (binding.current || disabled) return
+    const request = ++selection.current
     setSelected(repo)
     setError("")
     setBranches([])
     setBranchesFailed(false)
     setBranch(repo.defaultBranch || "main")
     if (!connected) {
+      setBranchesLoading(false)
       setBranchesFailed(true)
       return
     }
     setBranchesLoading(true)
     try {
       const out = await githubService.listBranches(repo.owner, repo.name)
+      if (selection.current !== request) return
+      if (out.owner?.toLowerCase() !== repo.owner.toLowerCase() || out.repo?.toLowerCase() !== repo.name.toLowerCase()) {
+        setSelected(null)
+        setError("No se pudieron comprobar las ramas de este repositorio. Vuelve a seleccionarlo.")
+        return
+      }
       setBranches(out.branches)
-      setBranch(out.defaultBranch || repo.defaultBranch || "main")
+      const preferred = out.defaultBranch || repo.defaultBranch || "main"
+      // A partial list can omit the default. Never submit a value which is
+      // not the one the browser displays in the select.
+      setBranch(!out.branches.length || out.branches.some(item => item.name === preferred) ? preferred : "")
     } catch {
-      setBranchesFailed(true)
+      if (selection.current === request) setBranchesFailed(true)
     } finally {
-      setBranchesLoading(false)
+      if (selection.current === request) setBranchesLoading(false)
     }
   }
 
@@ -228,6 +272,7 @@ export function CodingRepoPicker({
     setError("")
     try {
       const { url } = await githubService.connectUrl()
+      if (!active.current) return
       if (!url) throw new Error("No se pudo iniciar la conexión con GitHub.")
       goTo(url)
     } catch (err) {
@@ -236,7 +281,8 @@ export function CodingRepoPicker({
   }
 
   async function handleBind() {
-    if (!selected || !branch.trim() || cloning || !chatId) return
+    if (!selected || !canBind || binding.current) return
+    binding.current = true
     setCloning(true)
     setError("")
     try {
@@ -246,12 +292,23 @@ export function CodingRepoPicker({
         branch: branch.trim(),
         chatId,
       })
+      if (!active.current) return
+      const destination = selected.fullName.toLowerCase()
+      if (!result.project?.id || result.chatId !== chatId || result.project.chatId !== chatId ||
+        result.sourceControl?.fullName?.toLowerCase() !== destination ||
+        result.sourceControl.sourceBranch !== branch.trim() ||
+        result.project.sourceControl?.fullName?.toLowerCase() !== destination ||
+        result.project.sourceControl.sourceBranch !== branch.trim()) {
+        setError("No se pudo confirmar la vinculación. Revisa los proyectos del chat antes de volver a intentarlo.")
+        return
+      }
       await onBound(result)
-      setOpen(false)
+      if (active.current) setOpen(false)
     } catch (err) {
-      setError(bindErrorMessage(err))
+      if (active.current) setError(bindErrorMessage(err))
     } finally {
-      setCloning(false)
+      binding.current = false
+      if (active.current) setCloning(false)
     }
   }
 
@@ -359,7 +416,8 @@ export function CodingRepoPicker({
             <input
               className="h-8 w-full rounded-md border border-border bg-background pl-7 pr-2"
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => updateQuery(event.target.value)}
+              disabled={cloning || disabled}
               placeholder={connected ? "Buscar repositorio o pegar URL…" : "URL del repositorio público, p. ej. github.com/owner/repo"}
               aria-label="Buscar repositorio"
               autoFocus
@@ -377,6 +435,7 @@ export function CodingRepoPicker({
                     selected?.fullName === manual.fullName && "bg-muted",
                   )}
                   onClick={() => selectManual(manual)}
+                  disabled={cloning || disabled}
                   aria-pressed={selected?.fullName === manual.fullName}
                   data-testid="agentes-coding-repo-manual"
                 >
@@ -394,6 +453,7 @@ export function CodingRepoPicker({
                     selected?.fullName === repo.fullName && "bg-muted",
                   )}
                   onClick={() => void selectRepo(repo)}
+                  disabled={cloning || disabled}
                   aria-pressed={selected?.fullName === repo.fullName}
                   data-testid="agentes-coding-repo-option"
                 >
@@ -431,7 +491,9 @@ export function CodingRepoPicker({
                   onChange={(event) => setBranch(event.target.value)}
                   aria-label="Rama"
                   data-testid="agentes-coding-repo-branch"
+                  disabled={cloning || disabled}
                 >
+                  {!branch ? <option value="" disabled>Elige una rama</option> : null}
                   {branches.map((b) => (
                     <option key={b.name} value={b.name}>
                       {b.name}
@@ -445,6 +507,7 @@ export function CodingRepoPicker({
                   onChange={(event) => setBranch(event.target.value)}
                   aria-label="Rama"
                   data-testid="agentes-coding-repo-branch-input"
+                  disabled={cloning || disabled}
                 />
               )}
             </div>
@@ -462,7 +525,7 @@ export function CodingRepoPicker({
               type="button"
               className="h-8 rounded-md bg-primary px-3 text-primary-foreground disabled:opacity-50"
               onClick={handleBind}
-              disabled={!selected || !branch.trim() || cloning || !chatId}
+              disabled={!canBind}
               data-testid="agentes-coding-repo-bind"
             >
               Abrir en este chat

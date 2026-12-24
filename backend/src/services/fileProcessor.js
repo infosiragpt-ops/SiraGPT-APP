@@ -299,7 +299,6 @@ class FileProcessor {
       let transcription = null;
       let ocr = ocrEngine.skipped('not_ocr_applicable').ocr;
 
-      console.log(`Processing file: ${originalname}, type: ${mimetype}${effectiveMimeType !== mimetype ? ` -> ${effectiveMimeType}` : ''}, path: ${filePath}`);
 
       // ── Early detection: password-protected or corrupt files ──
       const protection = await detectProtectedFile(filePath, effectiveMimeType, originalname);
@@ -315,8 +314,27 @@ class FileProcessor {
 
       const corruption = await detectCorruptFile(filePath, effectiveMimeType, originalname);
       if (corruption.corrupt) {
-        console.warn(`[fileProcessor] corrupt file detected: ${originalname} — ${corruption.message}`);
+        console.warn('[fileProcessor] corrupt file detected');
         // Don't block — still attempt processing, but flag it
+      }
+
+      // Binary Office input goes to a disposable document worker only.
+      // Short documents are valid. Never feed a binary fallback to a ZIP
+      // parser, send it through the external chain or claim it was read.
+      const bareExt = path.extname(String(originalname || '')).toLowerCase().slice(1);
+      if (isLegacyFormat(bareExt)) {
+        try {
+          extractedText = await extractLegacyText(filePath, bareExt, { signal: options.signal });
+        } catch {
+          // A failed conversion must not expose file paths or worker errors.
+          console.warn('[fileProcessor] legacy conversion unavailable');
+        }
+        return {
+          success: true,
+          extractedText: extractedText || opaqueBinaryPlaceholder(originalname, effectiveMimeType),
+          ocr, timings: timer.snapshot(),
+          fileInfo: { name: originalname, type: effectiveMimeType || mimetype, size: fileSize },
+        };
       }
 
       // ── Try external parser chain (Marker → Docling → MarkItDown) ──
@@ -351,31 +369,12 @@ class FileProcessor {
             FileProcessor._externalParserLastFailed = now;
             if (!FileProcessor._externalParserLogged) {
               FileProcessor._externalParserLogged = true;
-              console.warn(`[fileProcessor] external parser chain error (cooldown ${_EXT_COOLDOWN_MS}ms), using built-in parsers: ${err && err.message}`);
+              console.warn('[fileProcessor] external parser unavailable, using built-in parsers');
             }
           }
         }
       }
       timer.mark('external_parser');
-
-      // ── Legacy format detection & conversion (.doc, .xls, .ppt via LibreOffice) ──
-      const fileExt = path.extname(String(originalname || '')).toLowerCase();
-      // LEGACY_EXTENSIONS holds bare names ('doc'), so strip the dot — with it
-      // this branch never ran and .doc/.xls/.ppt reached parsers that cannot
-      // read OLE2 binaries.
-      const bareExt = fileExt.replace(/^\./, '');
-      if (effectiveMimeType !== '__external_done' && isLegacyFormat(bareExt)) {
-        try {
-          const legacyText = await extractLegacyText(filePath, bareExt);
-          if (legacyText && legacyText.trim().length > 20) {
-            extractedText = legacyText;
-            console.log(`[fileProcessor] legacy format (${fileExt}) converted via LibreOffice: ${legacyText.length} chars`);
-            effectiveMimeType = '__external_done';
-          }
-        } catch (err) {
-          console.warn(`[fileProcessor] legacy format conversion failed (${fileExt}): ${err && err.message}`);
-        }
-      }
 
       // ── Long-tail formats (iWork, WordPerfect, Visio, 7z/tar/gz, .msg,
       // .eml/.mbox, MOBI…) — see universal-document-extractor. Runs only when
@@ -400,8 +399,7 @@ class FileProcessor {
           break;
 
         case 'application/msword':
-          // Reached only when LibreOffice could not convert the .doc above;
-          // keep the upload usable (stored + downloadable) instead of failing.
+          // Binary MIME without a supported filename stays downloadable.
           extractedText = opaqueBinaryPlaceholder(originalname, effectiveMimeType);
           break;
         case 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':
@@ -519,14 +517,12 @@ class FileProcessor {
       timer.mark('extract');
       const timings = timer.snapshot();
       extractFastpath.logExtractTiming({
-        file: originalname,
         mime: effectiveMimeType || mimetype,
         bytes: fileSize,
         chars: String(extractedText || '').length,
         totalMs: timings.totalMs,
         stages: timings.stages,
       });
-      console.log(`File processing complete for ${originalname}: ${String(extractedText || '').length} characters extracted in ${timings.totalMs}ms`);
 
       return {
         success: true,
@@ -542,7 +538,12 @@ class FileProcessor {
       };
     } catch (error) {
       if (audioTranscriber.isAbortError(error, options.signal)) throw error;
-      console.error('File processing error:', error);
+      const expectedMediaOutcome = new Set(['file_empty', 'no_speech', 'no_audio_track', 'truncated_container', 'drm_protected']);
+      if (expectedMediaOutcome.has(String(error?.code || ''))) {
+        console.warn(`[fileProcessor] media extraction skipped (${error.code}): ${error.message}`);
+      } else {
+        console.error('File processing error:', /^[A-Z_]{3,48}$/.test(error?.code) ? error.code : 'EXTRACTION_FAILED');
+      }
       return {
         success: false,
         code: error.code || 'extraction_failed',
@@ -962,7 +963,6 @@ class FileProcessor {
       // structured text instead of a flat paragraph soup.
       const { value: html } = await mammoth.convertToHtml({ path: filePath });
       const markdown = this._htmlToMarkdown(html);
-      console.log(`Word file processed: ${filePath}, html=${html.length} chars, md=${markdown.length} chars`);
       const header = `Word document — ${markdown.length} characters extracted, structure preserved as markdown\n---\n`;
       return this._withEmbeddedImageText(filePath, header + markdown, 'docx', options);
     } catch (error) {
@@ -972,7 +972,7 @@ class FileProcessor {
       // its own try/catch, so we just log a compact warning and try
       // the raw-text fallback before giving up.
       const conciseMessage = error?.message || String(error);
-      console.warn(`Word file processing failed for ${filePath}: ${conciseMessage}`);
+      console.warn('[fileProcessor] Word structure extraction failed');
       if (/not a readable DOCX zip/i.test(conciseMessage)) {
         throw new Error(conciseMessage);
       }
@@ -981,11 +981,9 @@ class FileProcessor {
       try {
         const fallback = await mammoth.extractRawText({ path: filePath });
         return fallback.value;
-      } catch (fallbackErr) {
-        // Log the fallback's distinct failure reason (often a different jszip
-        // corruption signature) before rethrowing with the original message —
-        // the thrown error and control flow are unchanged.
-        console.warn(`[fileProcessor] Word raw-text fallback also failed for ${filePath}:`, fallbackErr && fallbackErr.message || fallbackErr);
+      } catch {
+        // Parser messages can include the file path or fragments of XML.
+        console.warn('[fileProcessor] Word raw-text fallback failed');
         throw new Error(`Word document processing failed: ${conciseMessage}`);
       }
     }

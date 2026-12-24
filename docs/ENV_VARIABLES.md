@@ -772,7 +772,17 @@ librería ESTÁ y la API es otra) o de un helper de SiraGPT (`sira_charts`) no s
 como paquete faltante; en raíces *namespace* (`google.protobuf`) la distribución es el
 segundo componente. Todo comando del sandbox exporta
 `PYTHONUSERBASE=/workspace/.sira-packages`, así que la librería queda importable sin
-reiniciar nada. Un paquete fuera de la lista nunca se instala: queda como
+reiniciar nada. Un paquete fuera de la lista se **verifica** antes de instalarse
+(`sandbox-packages/vetting.js`, junto con las dependencias que pip resuelva fuera de la
+lista): existe en PyPI con un wheel instalable en el sandbox (CPython 3.12, Linux glibc de
+la arquitectura del servidor, `requires-python`), la versión elegida respeta el
+especificador pedido y lleva ≥ 7 días publicada (sin pin: la más nueva con esa
+antigüedad), y el instalador recibe exactamente `nombre==versión` (dependencias incluidas);
+no está en cuarentena, OSV no tiene un aviso de código malicioso para esa versión (MAL-*,
+CWE-506 o texto de paquete comprometido), el proyecto tiene ≥ 90 días y ≥ 2 000 descargas
+el último mes (sin estadísticas: ≥ 1 año y ≥ 5 versiones) y su nombre no imita a uno
+popular. Si PyPI u OSV no responden (o OSV pagina), se rechaza; las aprobaciones se
+recuerdan 30 min y los rechazos 6 h. Lo rechazado queda como
 `agent.capability_gap` en Admin → Logs → Auditoría (y en `GET /api/admin/capabilities`)
 para que el administrador decida si ampliar la lista. La allowlist por defecto vive en
 `backend/src/services/agent-runner/sandbox-packages/policy.js` (datos, documentos,
@@ -781,7 +791,7 @@ imágenes, texto; con sus dependencias transitivas). Driver remoto: el microserv
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `SIRAGPT_SANDBOX_PIP` | `1` (`0` en `NODE_ENV=test`) | `0` apaga el instalador: la herramienta no se ofrece y la guía vuelve a «el sandbox no tiene red» |
+| `SIRAGPT_SANDBOX_PIP` | `1` (`0` en `NODE_ENV=test`) | `0` apaga el instalador: la herramienta no se ofrece y la guía vuelve a «el sandbox no tiene red». `allowlist` instala SOLO la lista curada (sin verificación de otros paquetes). Con `SIRAGPT_SANDBOX_PIP_INDEX_URL` definido tampoco se verifican paquetes fuera de la lista |
 | `SIRAGPT_SANDBOX_PIP_EXTRA_ALLOW` | — | Lista (comas/espacios) de distribuciones que se SUMAN a la allowlist (nombres PEP 503; `My_Pkg` → `my-pkg`) |
 | `SIRAGPT_SANDBOX_PIP_DENY` | — | Lista que se QUITA de la allowlist por defecto |
 | `SIRAGPT_SANDBOX_PIP_INDEX_URL` | PyPI | Índice de paquetes (`https://…`), p. ej. un devpi/proxy local con los paquetes fijados; solo http(s) |
@@ -825,10 +835,34 @@ aplica a `host_bash`, `clone_project`, `install_skill`, `save_skill` ni
 | `SIRAGPT_HOST_BASH_ENV_EXTRA` | — | Nombres de variables adicionales que el hijo puede ver (las que parecen secretos se rechazan igual) |
 | `SIRAGPT_ALLOW_SELF_MODIFY` | — | `1` permite operaciones git de escritura sobre el propio código de SiraGPT (nunca en producción) |
 
+## Código del modelo en el chat (`python_exec`, `bash_exec`, `create_document`) — sandbox aislado (added 2026-10-20)
+
+Estas herramientas ejecutan código que escribió el modelo. En producción corren en un
+contenedor NUEVO del sandbox de documentos (`services/agents/isolated-code-runner.js` →
+`doc-agent/sandbox.js`: siempre `--network none`, usuario sin privilegios,
+`no-new-privileges` y límites de CPU/memoria/pids; el driver docker suma gVisor `runsc`,
+raíz de solo lectura y `--cap-drop ALL`, el driver remoto —el que usa producción hoy— no)
+con todo el catálogo de `services/sandbox/runner/capabilities.json`; el contenedor se destruye al
+terminar cada ejecución. Con chat, monta el volumen de la conversación (el mismo del agente
+de documentos) y borra su directorio de ejecución al terminar. Antes corrían en el contenedor del backend (misma red y mismo
+`/proc` que el proceso con las claves) y con un intérprete sin pandas/matplotlib/docx.
+Si el sandbox no está disponible la herramienta responde `E_SANDBOX_UNAVAILABLE`: nunca
+cae al host en silencio. `verify_artifact` (script propio, no del modelo) sigue en el host.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `SIRAGPT_CODE_SANDBOX` | `auto` | `auto` = aislado en `NODE_ENV=production`, host en dev/CI; `isolated` siempre contenedor; `host` vuelve al runner del host (interruptor de reversión) |
+| `SIRAGPT_CODE_SANDBOX_DRIVER` | — (auto) | Driver de `createSandbox` para estas ejecuciones (`docker`, `remote`, `local`); vacío = misma resolución que el agente de documentos |
+| `SIRAGPT_CODE_SANDBOX_MAX_CONCURRENT` | `4` | Contenedores simultáneos para estas herramientas por proceso (máx. 32); el resto espera en cola FIFO |
+| `SIRAGPT_CODE_SANDBOX_MAX_OUTPUT_BYTES` | `65536` | Tope de stdout/stderr devuelto al modelo por ejecución |
+
 ## Transcripción de audio (escalera)
 
-`backend/src/services/audio-transcriber.js`. Orden por defecto: OpenAI → Groq →
-xAI → (Meta solo opt-in) → Whisper local (`whisper.cpp`, sin clave). Un
+`backend/src/services/audio-transcriber.js`. Orden por defecto desde 2026-11-05:
+ElevenLabs Scribe v2 → AssemblyAI → OpenAI → Groq → Deepgram → xAI → (Meta solo
+opt-in) → Whisper local (`whisper.cpp`, sin clave); Mistral Voxtral solo si se
+lista. Solo corren los peldaños CON clave: una instalación con una sola clave se
+comporta como antes. Un
 proveedor que rechaza la clave (401/403) o no tiene saldo (402 / 429 de
 facturación) se salta durante `TRANSCRIBE_PROVIDER_COOLDOWN_MS`; la línea final
 del log resume la escalera (`providers tried: openai(429 billing) groq(ok)
@@ -838,7 +872,7 @@ WARN `[local-whisper] unavailable: <motivo>` si el motor local no puede correr
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `TRANSCRIBE_PROVIDERS` | `openai,groq,xai,meta,local` | Orden de la escalera (`voicestudio` opcional; listar `meta` aquí también la habilita). En clips cortos se respeta el orden entre `local` y `voicestudio`: listado después de `local`, Sira Voz solo es el respaldo y la segunda opinión de whisper.cpp (el reporte de capacidades muestra `voicestudio_short=after_local`) |
+| `TRANSCRIBE_PROVIDERS` | `elevenlabs,assemblyai,openai,groq,deepgram,xai,meta,local` | Orden de la escalera (`voicestudio` y `mistral` opcionales; listar `meta` aquí también la habilita). En clips cortos se respeta el orden entre `local` y `voicestudio`: listado después de `local`, Sira Voz solo es el respaldo y la segunda opinión de whisper.cpp (el reporte de capacidades muestra `voicestudio_short=after_local`) |
 | `GROQ_API_KEY` | — | Activa el peldaño Groq (`/openai/v1/audio/transcriptions`) |
 | `GROQ_TRANSCRIBE_MODEL` | `whisper-large-v3-turbo` | Modelo STT de Groq |
 | `GROQ_BASE_URL` | `https://api.groq.com/openai/v1` | Base OpenAI-compatible de Groq |
@@ -848,14 +882,14 @@ WARN `[local-whisper] unavailable: <motivo>` si el motor local no puede correr
 | `WHISPER_CPP_BIN` / `WHISPER_CPP_MODEL` | `/usr/local/bin/whisper-cli` / `/usr/local/share/whisper/ggml-base.bin` | Motor local; el modelo debe ser legible por `appuser` (uid 100): la imagen lo deja en `0644` |
 | `WHISPER_LANGUAGE` | (vacío; la imagen pone `es`) | Desde 2026-10-16 solo es la pista que fija el idioma de las grabaciones largas segmentadas: los clips cortos y los de duración desconocida detectan el idioma. Un idioma detectado que la contradice necesita un segundo tramo que coincida |
 | `WHISPER_CPP_BEAM_SIZE` | `5` hasta 10 min, `2` más | Ancho del beam de whisper.cpp |
-| `TRANSCRIBE_CLOUD_PARALLEL` | `3` (1–8) | Tramos en vuelo a la vez por trabajo en proveedores de nube |
+| `TRANSCRIBE_CLOUD_PARALLEL` | `3` (1–16) | Tramos en vuelo a la vez por trabajo en proveedores de nube (el gobernador por proveedor acota la suma de todos los trabajos) |
 | `TRANSCRIBE_LOCAL_PARALLEL` | `1` (1–4) | Procesos whisper.cpp a la vez por trabajo |
 | `TRANSCRIBE_MIN_COVERAGE` | `0.8` | Por debajo de esta cobertura (tramos transcritos / total) el trabajo falla con `low_coverage` y se reintenta solo lo que falta; por encima se entrega parcial con los huecos marcados |
 | `TRANSCRIBE_RATE_LIMIT_MAX_WAIT_MS` | `300000` | Espera máxima por un límite de uso (429 / Retry-After) antes de reintentar el mismo proveedor; una espera mayor (cuota diaria) salta ese proveedor en este trabajo. Un 429 de límite de uso ya NO activa la cuarentena de 30 min de «sin saldo» |
 | `TRANSCRIBE_RATE_LIMIT_RETRIES` | `5` | Esperas por límite de uso por tramo y proveedor |
 | `TRANSCRIBE_SEGMENT_RETRIES` | `2` | Reintentos de un tramo ante 5xx / timeout de nube antes de pasar ese tramo al siguiente proveedor |
 | `TRANSCRIBE_LOCAL_RETRIES` | `0` | Reintentos de un tramo en whisper.cpp |
-| `TRANSCRIBE_CLOUD_TIMEOUT_MS` | máx(120 s, 0,4 s por segundo de audio) | Tope por petición de un tramo en la nube |
+| `TRANSCRIBE_CLOUD_TIMEOUT_MS` | máx(120 s, 0,4 s por segundo de audio); adaptadores HTTP (ElevenLabs, AssemblyAI, Deepgram, Mistral, xAI) máx(45 s, 60 s + 0,2 s por segundo de audio); AssemblyAI (trabajo asíncrono: subida → cola → sondeo) máx(300 s, 90 s + 1 s por segundo de audio) | Tope por petición de un tramo en la nube. Fijado explícitamente manda para TODOS los peldaños. Un tope agotado es un timeout (`ETIMEDOUT`, transitorio: reintento y luego el siguiente peldaño), nunca la cancelación del usuario |
 | `TRANSCRIBE_SILENCE_SNAP` | on | `0` corta los tramos en tiempos fijos en vez de alinearlos a silencios |
 
 ## Barrido de recuperación de transcripciones (`media-transcription-queue.js`)
@@ -898,6 +932,7 @@ las entregas en `<UPLOAD_DIR>/.transcription-deliveries/`.
 | `SIRAGPT_CHUNKED_UPLOAD_STALE_MS` | `172800000` (48 h; 10 min – 30 días) | Cuánto se conserva una subida por partes sin terminar (se puede reanudar). Un barrido global cada 30 min libera las vencidas |
 | `NEXT_PUBLIC_CHUNKED_MEDIA_THRESHOLD_MB` | `32` | Audio/video desde este tamaño se suben por partes, reanudables |
 | `NEXT_PUBLIC_CHUNKED_UPLOAD_PARALLEL` | `3` (1–4) | Partes en vuelo a la vez durante una subida grande |
+| `NEXT_PUBLIC_CHUNKED_UPLOAD_TOTAL_PARTS` | `4` (1–12) | Partes en vuelo sumando todas las subidas de la pestaña: en HTTP/1.1 deja sockets libres para el chat, su stream y los sondeos |
 
 ## Robustez — tiempos máximos y retención (added 2026-10-15)
 
@@ -910,6 +945,7 @@ undici) y estado en memoria que crecía hasta el próximo reinicio.
 | `APPS_AI_TIMEOUT_MS` | `30000` (máx. `120000`) | Tiempo total de una llamada a `/api/apps-ai/chat` (IA de las apps generadas). Al vencer: `504 ai_timeout`, o el evento SSE `{"error":"ai_timeout"}` si el stream ya empezó. Si la app cierra la conexión, la llamada al proveedor se cancela |
 | `SIRAGPT_THESIS_SESSION_TTL_MS` | `86400000` (mín. `60000`) | Una sesión de tesis terminada (completada o con error) se olvida tras este tiempo sin cambios. Una sesión en curso nunca se olvida |
 | `SIRAGPT_THESIS_SESSION_MAX` | `500` | Tope de sesiones de tesis en memoria; al superarlo se olvidan primero las terminadas más antiguas |
+| `SIRAGPT_PANDOC_TIMEOUT_MS` | `120000` (5 s – 10 min) | Tiempo máximo de pandoc al crear un Word (`document-service.createDocx`). Al vencer, pandoc se mata (`SIGKILL`) y la creación falla con `pandoc_timeout`: la entrega dice que no pudo generar el Word y conserva el TXT |
 
 ## Transcripción que nunca falla — audio, video y texto borroso (added 2026-10-16)
 
@@ -1000,6 +1036,100 @@ Un error de plan o cuota ya no devuelve un texto de «éxito» falso, y el dicta
 - La imagen agrega `libheif-tools` y los idiomas de Tesseract `por`, `fra`, `ita` y `deu`.
 - `GET /api/admin/transcription-capabilities` (superadmin) informa: rungs de STT configurados, modelo local, flags de whisper, filtros de ffmpeg, idiomas de Tesseract, HEIF, GLM-OCR y runtimes de visión.
 - Al arrancar se escribe una línea de resumen. `SIRAGPT_TRANSCRIPTION_CAPABILITIES_LOG=0` la apaga.
+
+## Transcripción masiva — pool de proveedores STT (added 2026-11-05)
+
+`backend/src/services/transcription-governor.js` (admisión por proveedor para todo el
+proceso), `stt-providers/{assemblyai,deepgram,mistral}.js` (adaptadores nuevos, con
+`http-shared.js` como tope de petición común) y los cambios en `audio-transcriber.js` /
+`media-transcription-queue.js`. Objetivo: 100 videos de 10 h fluyen por TODOS los
+proveedores configurados sin que ninguno vea más peticiones que las que su plan permite,
+y un 429 visto por un trabajo frena el tráfico de todos.
+
+> **Con `ELEVENLABS_API_KEY` ya presente (producción), Scribe v2 pasa a ser la PRIMERA
+> pasada de PAGO de toda grabación** (antes solo era escalada opt-in en tramos dudosos):
+> ≈ $0,22 por hora de audio, hablantes incluidos. Para no gastar todavía,
+> `TRANSCRIBE_PROVIDERS=openai,groq,xai,local` restaura el orden anterior. El resumen de
+> arranque (`[transcription-capabilities]`) dice qué peldaño va primero.
+
+**Dónde se toma el permiso.** TODA petición de nube pasa por un solo punto
+(`transcribeCloudFile`): tramos de grabaciones largas, segundas opiniones de la revisión,
+clips cortos, dictado (plaza interactiva), clips de enlaces y `transcribe_audio`. Un 429
+de cualquiera de ellos pausa al proveedor para todos. Un tramo espera una plaza como
+mucho `TRANSCRIBE_RATE_LIMIT_MAX_WAIT_MS` (5 min; una nota de voz de la plaza corta 60 s,
+un dictado 10 s) y pasa al SIGUIENTE peldaño sin contar un fallo del proveedor; solo el
+último peldaño vivo espera lo que haga falta (un hueco es peor). Una segunda opinión
+nunca espera una plaza: si el proveedor está lleno, se omite. Los dictados entran en la
+fila por delante de los tramos del lote (prioridad por plaza: interactiva > corta > lote).
+
+**Pool y reparto** (`audio-transcriber.js`)
+
+| Variable | Default | Qué hace |
+|---|---|---|
+| `TRANSCRIBE_SCHEDULING` | `spread` | Cómo elige peldaño cada tramo. `spread`: un proveedor de nube sin plaza libre AHORA (tope en vuelo, pausa por 429, cuota agotada) se intenta después del siguiente con plaza; con plaza libre en el primero es idéntico a la escalera; sin ningún proveedor con plaza, el orden configurado se mantiene (el primero espera su presupuesto de plaza y el tramo sigue). `ladder`: siempre el orden configurado (con la misma espera acotada por plaza) |
+| `TRANSCRIBE_<PROVEEDOR>_IN_FLIGHT` | elevenlabs 8 · assemblyai 32 · deepgram 24 · openai 12 · groq 8 · xai 8 · mistral 8 · meta 4 · otros 6 (1–200) | Peticiones en vuelo a la vez a ese proveedor sumando todos los trabajos del proceso (concurrencia publicada de los planes de pago por uso; ElevenLabs la fija por plan: Free 8 … Scale 60) |
+| `TRANSCRIBE_<PROVEEDOR>_RPM` | (sin límite) | Peticiones por minuto (ventana deslizante) |
+| `TRANSCRIBE_<PROVEEDOR>_AUDIO_SECONDS_PER_HOUR` | (sin límite) | Segundos de audio por hora (ventana deslizante). Groq publica 7 200 (Free) y 400 000 (Developer); sin fijarlo, el 429 decide |
+| — | — | Adaptación automática: un 429 pausa al proveedor el Retry-After (15 s sin pista, nunca más de 30 min) para TODOS los trabajos y parte a la mitad su tope efectivo (una vez por ráfaga); cada minuto de tráfico limpio devuelve una plaza |
+| `TRANSCRIBE_CONCURRENCY` | `2` (1–32) | Plazas compartidas del motor (trabajo en CPU) |
+| `TRANSCRIBE_CLOUD_CONCURRENCY` | `6` (0–32) | Plazas extra para trabajos con un peldaño de nube usable (clave sin cuarentena): su trabajo pesado va fuera del host. Un trabajo de la plaza corta o interactiva toma su plaza reservada ANTES que una del pool: el pool queda para el lote |
+| `TRANSCRIBE_LOCAL_PARALLEL_TOTAL` | `2` (1–16, nunca menos que `TRANSCRIBE_LOCAL_PARALLEL`) | Procesos whisper.cpp sumando todos los trabajos largos y las lecturas de archivo entero de clips cortos (una tanda cuyos peldaños de nube murieron no arranca uno por trabajo). Las plazas corta e interactiva conservan las suyas |
+
+**Peldaños nuevos** (todos solo con clave; `TRANSCRIBE_<PROVEEDOR>_DISABLED=1` apaga uno sin quitarla)
+
+| Variable | Default | Qué hace |
+|---|---|---|
+| `ELEVENLABS_STT_MODEL` | `scribe_v2` | Scribe en PRIMERA pasada cuando está en el orden (antes solo escalada opt-in). Hablantes incluidos (`TRANSCRIBE_ELEVENLABS_DIARIZE=0` los quita); `TRANSCRIBE_ELEVENLABS_KEYTERMS=1` envía los términos del trabajo (recargo del 20 %; se sanean al contrato de la API: < 50 caracteres, ≤ 5 palabras, sin `<>{}[]\`, máx. 100). Un 401 `quota_exceeded` de ElevenLabs es «sin saldo» (cuarentena de saldo), no una clave rechazada. El dictado de pago, que ya probó Scribe con su propio sub-presupuesto, sigue con el orden compartido SIN `elevenlabs` (igual que un dictado gratis con `SIRAGPT_DICTATION_FREE_CLOUD=1`) |
+| `ASSEMBLYAI_API_KEY` | — | Activa AssemblyAI Universal (`/v2/upload` → `/v2/transcript` → sondeo). `ASSEMBLYAI_SPEECH_MODEL` (vacío = el modelo por defecto de la cuenta), `ASSEMBLYAI_BASE_URL`, `TRANSCRIBE_ASSEMBLYAI_DIARIZE` (on), `TRANSCRIBE_ASSEMBLYAI_KEYTERMS` (off → `keyterms_prompt`) |
+| `DEEPGRAM_API_KEY` | — | Activa Deepgram Nova-3 (`/v1/listen`, el más rápido: ≈ 550× tiempo real; más débil en español). `DEEPGRAM_MODEL` (`nova-3`), `DEEPGRAM_LANGUAGE` (vacío = detección; `multi` = cambio de idioma), `DEEPGRAM_BASE_URL`, `TRANSCRIBE_DEEPGRAM_DIARIZE` (on), `TRANSCRIBE_DEEPGRAM_KEYTERMS` (off). Siempre `mip_opt_out=true`. La sonda de Admin → Conexiones usa `GET /v1/auth/token` (válida también para una clave solo de transcripción) |
+| `ASSEMBLYAI_API_KEY` (detalle) | — | La detección automática de idioma exige ≥ 50 s de audio: un clip más corto va con la pista configurada (`WHISPER_LANGUAGE` / `es`). Un sondeo que falla de forma transitoria (5xx, 429, red) se repite con backoff (máx. 4), nunca se vuelve a subir el audio (facturaría dos veces) |
+| `MISTRAL_TRANSCRIBE_MODEL` | `voxtral-mini-latest` | Voxtral por su propio adaptador multipart (`POST /v1/audio/transcriptions`: `model`, `file`, `language`, un campo `timestamp_granularities=segment`; nunca el SDK de OpenAI, cuya codificación de arrays Mistral no documenta); usa `MISTRAL_API_KEY`, `MISTRAL_BASE_URL`. Opt-in: listar `mistral` en `TRANSCRIBE_PROVIDERS` |
+| `TRANSCRIBE_MISTRAL_DIARIZE` | off | `1` pide hablantes a Voxtral (`diarize=true`, Voxtral Transcribe 2) |
+
+**Cola larga** (`media-transcription-queue.js`)
+
+| Variable | Default | Qué hace |
+|---|---|---|
+| `SIRAGPT_MEDIA_CONCURRENCY` | `2` (1–16) | Concurrencia inicial (piso) de la cola larga por proceso |
+| `SIRAGPT_MEDIA_MAX_CONCURRENCY` | `8` (≥ piso, ≤ 32) | Techo del autoescalado. Igual al piso = sin autoescalado |
+| `SIRAGPT_MEDIA_AUTOSCALE` | on | `0` apaga el autoescalado |
+| `SIRAGPT_MEDIA_AUTOSCALE_QUEUE_DEPTH` | `1` | Grabaciones en espera a partir de las cuales crece (si algún proveedor de nube es USABLE: clave sin cuarentena y sin pausa por 429; un pool lleno con nuestro propio tráfico sigue contando) |
+| `SIRAGPT_MEDIA_AUTOSCALE_STEP` | `2` | Cuánto crece por tick |
+| `SIRAGPT_MEDIA_AUTOSCALE_SCALE_DOWN_MS` | `120000` | Silencio antes de volver al piso. Sin proveedor de nube usable (claves en cuarentena o todos pausados por 429) vuelve al piso de inmediato: whisper.cpp es CPU |
+| `SIRAGPT_MEDIA_AUTOSCALE_INTERVAL_MS` | `15000` (mín. 5000) | Cadencia del tick (lee la cola y la capacidad de nube; sube primero el tope global de la cola y luego la concurrencia del worker) |
+| `SIRAGPT_MEDIA_SCRATCH_DIR` | `<UPLOAD_DIR>/.media-scratch` (sin `UPLOAD_DIR`: temp del SO) | Dónde se descargan las grabaciones remotas (R2) antes del corte: el volumen de datos, nunca servido (ruta con punto). Los `sira-media-*` de más de 24 h se barren al arrancar |
+| `SIRAGPT_MEDIA_BATCH_MAX` | `100` (1–500) | Grabaciones por lote (turno del chat / entrega). `GET /api/files/processing-status` acepta hasta 200 ids por consulta. El compositor de `/agentes` acepta los mismos 100 medios por mensaje (`MAX_MEDIA_FILES_PER_MESSAGE` en `lib/attachment-ingest.ts`) |
+
+## Carga rápida del compositor — audio extraído en el navegador + subidas en paralelo (added 2026-11-05)
+
+Lo que hace que WhatsApp «suba en segundos» no es una red más rápida: no sube el video.
+Para transcribir solo hace falta el audio, así que el compositor de `/agentes` extrae el audio
+de cada grabación EN EL NAVEGADOR antes de subirla (`lib/media/client-audio-extract.ts`,
+mediabunny 1.65.2 MPL-2.0 importado bajo demanda, WebCodecs): un video de 10 h (≈ 3 GB)
+viaja como ≈ 108 MB de Opus mono 16 kHz; 100 videos pasan de ≈ 300 GB a ≈ 11 GB. Si el
+navegador no codifica Opus (Safari antiguo) copia la pista de audio tal cual a un contenedor
+solo-audio (`copy`, ≈ 5×); si nada sirve (sin pista de audio, archivo ilegible, duración que no
+coincide, sin ganancia) sube el ORIGINAL, como antes. Cada resultado se verifica (con pista de
+audio legible y misma duración ± 1,5 s / 0,5 %) antes de reemplazar al original. Solo se convierte
+la pista de audio principal. También sube el original cuando el audio empieza después del video
+(el servidor conserva ese desfase en las marcas de tiempo) y cuando la pista no tiene sonido (el
+servidor lee los subtítulos o el texto en pantalla, que necesitan el video). Un video extraído
+sigue contando como video para los subtítulos automáticos (`sourceMedia` en la transcripción). Las sub-tandas de subida
+corren en una cola paralela acotada (`lib/composer/upload-scheduler.ts`) en vez de una tras
+otra, y el tope del compositor sube a 100 medios por mensaje. El servidor guarda lo que el audio
+representa en `DocumentAnalysis.metadata.clientExtracted` (`{ tier, sourceName, sourceSize,
+sourceType, codec, durationSeconds }`, validado por `services/client-extracted-metadata.js`).
+Todas son variables públicas del build del frontend (`NEXT_PUBLIC_*`).
+
+| Variable | Default | Qué hace |
+|---|---|---|
+| `NEXT_PUBLIC_CLIENT_AUDIO_EXTRACT` | on | `0` / `off` desactiva la extracción: todo se sube como antes (se lee en el build) |
+| `NEXT_PUBLIC_CLIENT_AUDIO_EXTRACT_MIN_VIDEO_MB` | `100` | Videos desde este tamaño se extraen. Debajo el ahorro es poco y el original conserva todo lo que el servidor hace con el video (cuadros, subtítulos incrustados, referencia de video) |
+| `NEXT_PUBLIC_CLIENT_AUDIO_EXTRACT_MIN_VIDEO_MINUTES` | `20` | Un video más corto conserva el original sea cual sea su tamaño: un clip se mira tanto como se escucha (cuadros, texto en pantalla). Las clases y reuniones largas se extraen |
+| `NEXT_PUBLIC_CLIENT_AUDIO_EXTRACT_MIN_AUDIO_MB` | `32` | Audios desde este tamaño se recodifican a Opus (un MP3 de 320 kbps baja ≈ 13×); los pequeños no valen una decodificación |
+| `NEXT_PUBLIC_CLIENT_AUDIO_EXTRACT_MAX_COPY_GB` | `4` | La copia de pista (`copy`) se queda en memoria: no se intenta sobre fuentes mayores |
+| `NEXT_PUBLIC_COMPOSER_PARALLEL_UPLOADS` | `2` (1–6) | Sub-tandas de subida a la vez (solo red: las extracciones en el navegador las acota un limitador compartido, 1 o 2 según los núcleos) |
+| `NEXT_PUBLIC_COMPOSER_MAX_FILES` | `400` | Archivos por mensaje (existente); los audios/videos tienen además el tope fijo de 100 |
 
 ## Chat attachments — any format (optional)
 

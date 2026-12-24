@@ -19,15 +19,20 @@ describe("premium tool preview source contract", () => {
       "premium preview tools must use a narrow disabled guard so video config remains selectable during assistant loading and video rendering"
     )
 
-    const premiumMenuStart = source.indexOf("{/* Image Generation */}")
+    const premiumMenuStart = source.indexOf("{/* Voz / Audio quick action")
     const premiumMenuEnd = source.indexOf("</DropdownMenuContent>", premiumMenuStart)
     assert.notEqual(premiumMenuStart, -1, "missing premium tools menu start")
     assert.notEqual(premiumMenuEnd, -1, "missing premium tools menu end")
 
     const premiumMenu = source.slice(premiumMenuStart, premiumMenuEnd)
-    for (const label of ["Imágenes", "Voz", "Video Generation", "Música"]) {
+    for (const label of ["Voz", "Video Generation", "Música"]) {
       assert.match(premiumMenu, new RegExp(label), `missing premium menu label ${label}`)
     }
+    assert.doesNotMatch(
+      premiumMenu,
+      /Genera imágenes con IA/,
+      "images are generated automatically from chat without a manual tool item",
+    )
     assert.doesNotMatch(
       premiumMenu,
       /Generador de tesis|Vista previa de tesis|<GraduationCap\b/,
@@ -35,7 +40,7 @@ describe("premium tool preview source contract", () => {
     )
 
     const previewDisabledCount = (premiumMenu.match(/disabled=\{isPremiumPreviewSwitchDisabled\}/g) || []).length
-    assert.equal(previewDisabledCount, 4, "all four premium preview tools should use the narrow preview disabled guard")
+    assert.equal(previewDisabledCount, 3, "all three remaining premium preview tools should use the narrow preview disabled guard")
     assert.doesNotMatch(
       premiumMenu,
       /disabled=\{[^}]*currentPlan[^}]*FREE|disabled=\{isToolSwitchDisabled\}/,

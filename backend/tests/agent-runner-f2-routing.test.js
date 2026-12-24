@@ -433,40 +433,61 @@ test('agent-task: non-claimed goal never invokes the runner and keeps the normal
   }
 });
 
+function ownedEditHistory(chatId, userId, originalRecords) {
+  const messages = [{ id: 'prior-user', chatId, role: 'USER', content: originalRecords,
+    timestamp: new Date('2026-01-01T00:00:00Z'), metadata: {} }];
+  // This routing contract deliberately reaches the loop after the quick
+  // editor reports no base. Supply its DB boundary explicitly, never a live
+  // CI database: the new history guard still executes against owned turns.
+  const prisma = {
+    chat: { findFirst: async ({ where }) => where.id === chatId && where.userId === userId
+      ? { id: where.id, userId: where.userId } : null },
+    generatedArtifact: { findMany: async () => [] },
+    file: { findMany: async () => [] },
+    message: {
+      create: async ({ data }) => { const row = { id: `current-${messages.length}`, ...data }; messages.push(row); return row; },
+      update: async ({ where, data }) => {
+        assert.equal(where.chat.userId, userId);
+        assert.equal(where.chatId, chatId);
+        const answer = messages.find(row => row.id === where.id && row.role === 'ASSISTANT');
+        assert.ok(answer);
+        return Object.assign(answer, data);
+      },
+      findFirst: async ({ where }) => {
+        assert.equal(where.chat.userId, userId);
+        assert.equal(where.chatId, chatId);
+        assert.equal(where.role, 'USER');
+        return messages.find(row => row.chatId === where.chatId && row.role === where.role
+          && row.metadata?.taskId === where.metadata.equals) || null;
+      },
+      findMany: async ({ where, take }) => {
+        assert.equal(where.chat.userId, userId);
+        assert.equal(where.chatId, chatId);
+        if (where.metadata) {
+          // The exact task-pair check includes tombstones so deletion
+          // cannot be interpreted as permission to insert a new turn.
+          assert.deepEqual(where.metadata.path, ['taskId']);
+          assert.deepEqual(where.role.in, ['USER', 'ASSISTANT']);
+          assert.equal(where.deletedAt, undefined);
+          assert.equal(where.chat.deletedAt, null);
+          assert.equal(take, 3);
+          return messages.filter(row => row.metadata?.taskId === where.metadata.equals).slice(0, take);
+        }
+        assert.equal(where.deletedAt, null);
+        return [messages[0]];
+      },
+    },
+  };
+  return prisma;
+}
+
 test('agent-task: claimed EDIT turn + runner failure keeps the loop but bans create_document + auto pipeline', async () => {
   const env = setupAgentTaskEnv('edit-continues');
   let loopToolNames = null;
   let loopHistory = '';
   let quickEditCalls = 0;
   const originalRecords = 'Trimestre,importe\nT1,12\nT2,30';
-  const messages = [{ id: 'prior-user', chatId: 'chat-f2-4', role: 'USER', content: originalRecords,
-    timestamp: new Date('2026-01-01T00:00:00Z'), metadata: {} }];
-  // This routing contract deliberately reaches the loop after the quick
-  // editor reports no base. Supply its DB boundary explicitly, never a live
-  // CI database: the new history guard still executes against owned turns.
-  const prisma = {
-    chat: { findFirst: async ({ where }) => where.id === 'chat-f2-4' && where.userId === 'user-f2-4'
-      ? { id: where.id, userId: where.userId } : null },
-    generatedArtifact: { findMany: async () => [] },
-    file: { findMany: async () => [] },
-    message: {
-      create: async ({ data }) => { const row = { id: `current-${messages.length}`, ...data }; messages.push(row); return row; },
-      update: async ({ where, data }) => ({ id: where.id, ...data }),
-      findFirst: async ({ where }) => {
-        assert.equal(where.chat.userId, 'user-f2-4');
-        assert.equal(where.chatId, 'chat-f2-4');
-        assert.equal(where.role, 'USER');
-        return messages.find(row => row.chatId === where.chatId && row.role === where.role
-          && row.metadata?.taskId === where.metadata.equals) || null;
-      },
-      findMany: async ({ where }) => {
-        assert.equal(where.chat.userId, 'user-f2-4');
-        assert.equal(where.chatId, 'chat-f2-4');
-        assert.equal(where.deletedAt, null);
-        return [messages[0]];
-      },
-    },
-  };
+  const prisma = ownedEditHistory('chat-f2-4', 'user-f2-4', originalRecords);
   env.setReactRun(async (_client, args) => {
     loopToolNames = (args.tools || []).map((tool) => tool && tool.name).filter(Boolean);
     loopHistory = args.extraSystem;
@@ -643,3 +664,81 @@ test('F2: an image edit / reference turn with image evidence is never claimed by
   // No image evidence ⇒ no veto (the style follow-up tests above still hold).
   assert.equal(agentRunner.shouldRunAgentRunner({ fileIds: ['f1'], text: 'mejora el diseño' }), true);
 });
+
+for (const [reason, pattern] of [
+  ['queue_outcome_unknown', /Comprueba el chat/i],
+  ['tool_outcome_unknown', /Comprueba el resultado/i],
+  ['turn_deadline', /tiempo/i],
+  ['exception', /Comprueba el chat/i],
+  ['thrown', /Comprueba el chat/i],
+  ['E_QUOTA', /pendientes/i],
+  ['selected_files_unavailable', /archivos seleccionados/i],
+  ['token_usage_unavailable', /consumo/i],
+]) {
+  test('chat edit stops before any second attempt on ' + reason, async () => {
+    let claimed = 0, repeats = 0;
+    const openai = { chat: { completions: { create: async () => {
+      repeats++;
+      return { choices: [{ message: { role: 'assistant', content: 'Control negativo.' } }] };
+    } } } };
+    const id = require.resolve('../src/services/agentic-chat-stream');
+    delete require.cache[id];
+    try {
+      await withStubbedAgentRunner({
+        hasConversationArtifacts: async () => false,
+        executeAgentRunnerTurn: async () => {
+          claimed++;
+          if (reason === 'thrown') throw new Error('synthetic loss of receipt');
+          return { ok: false, summary: '', artifacts: [], steps: [], stoppedReason: reason };
+        },
+      }, async () => {
+        const result = await require(id).runAgenticChat({
+          openai, model: 'gpt-4o-mini', userQuery: 'edita el documento adjunto: cambia el título a Informe Final',
+          history: [], res: makeFakeRes().res,
+          toolContext: { userId: 'owner', chatId: 'doc', fileIds: ['original'], prisma: {} },
+          toolsOverride: [{ name: 'document_edit', description: 'Only for the selected upload',
+            parameters: { type: 'object', properties: {} }, execute: async () => { repeats++; } }],
+        });
+        assert.equal(claimed, 1);
+        assert.equal(repeats, 0);
+        assert.equal(result.stoppedReason, 'agent_runner_failed');
+        assert.match(result.finalAnswer, pattern);
+      });
+    } finally { delete require.cache[id]; }
+  });
+}
+
+for (const kind of ['thrown', 'queue_outcome_unknown']) {
+  test('a task never launches the quick editor or model on ' + kind, async () => {
+    const env = setupAgentTaskEnv('unknown');
+    let claimed = 0, fallback = 0;
+    env.setReactRun(async () => { fallback++; return { finalAnswer: 'Control negativo.', steps: [], stoppedReason: 'completed' }; });
+    try {
+      await withStubbedAgentRunner({
+        hasConversationArtifacts: async () => true,
+        executeAgentRunnerTurn: async () => {
+          claimed++;
+          if (kind === 'thrown') throw new Error('synthetic loss of receipt');
+          return { ok: false, summary: '', artifacts: [], steps: [], stoppedReason: 'queue_outcome_unknown', retryable: false };
+        },
+      }, async () => {
+        const taskId = 'task-unknown', user = { id: 'owner-unknown', email: 'owner@example.invalid' };
+        const result = await require('../src/services/agents/agent-task-runner').runAgentTaskJob({
+          taskId, traceId: 'trace-unknown', user, goal: 'agrega los totales del trimestre al archivo anterior',
+          files: [], fileMetadata: [], chatId: 'chat-unknown', model: 'gpt-4o',
+          documentPolicy: { mode: 'doc_required', format: 'xlsx', autoGenerate: true },
+          maxSteps: 4, maxRuntimeMs: 60_000,
+        });
+        assert.equal(claimed, 1);
+        assert.equal(fallback, 0);
+        assert.equal(result.status, 'failed');
+        const snapshot = require('../src/services/agents/task-store').getTaskSnapshotForUser(taskId, user.id);
+        assert.match(snapshot.streamState.finalText, /Comprueba el chat/);
+        assert.equal(env.counters.persistedArtifacts, 0);
+      }, {
+        quickEdit: async () => { fallback++; return null; },
+        prisma: ownedEditHistory('chat-unknown', 'owner-unknown', 'Trimestre,importe\nT1,12\nT2,30'),
+      });
+    } finally { env.cleanup(); }
+  });
+}

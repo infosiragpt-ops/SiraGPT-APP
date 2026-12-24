@@ -1,6 +1,7 @@
 'use strict';
 
 const defaultTaskStore = require('./task-store');
+const { claimBootRetry, resolveRetryMessages } = require('./agent-task-retry');
 
 const DEFAULT_BOOT_RECOVERY_STALE_MS = 60 * 1000;
 const DEFAULT_JOB_BACKED_STALE_MS = 24 * 60 * 60 * 1000;
@@ -45,6 +46,7 @@ async function resumeCheckpointedTasks({
   taskStore = defaultTaskStore,
   recoveredRows = [],
   enqueue = null,
+  prisma = null,
 } = {}) {
   const limit = parseNonNegativeInt(env.AGENT_TASK_BOOT_RESUME_LIMIT, DEFAULT_BOOT_RESUME_LIMIT);
   if (limit === 0) return { resumed: 0, reason: 'limit_zero' };
@@ -53,19 +55,32 @@ async function resumeCheckpointedTasks({
   // eslint-disable-next-line global-require
   const enqueueAgentTask = enqueue || require('./agent-task-queue').enqueueAgentTask;
   let resumed = 0;
+  let attempts = 0;
   for (const row of recoveredRows) {
-    if (resumed >= limit) break;
+    if (attempts >= limit) break;
     if (!row?.taskId || !row?.userId) continue;
-    let snapshot;
+    let retry;
     try {
-      snapshot = taskStore.readTaskSnapshot(row.taskId);
-    } catch { continue; }
-    const checkpoint = snapshot?.runnerCheckpoint;
-    if (!checkpoint || !(Number(checkpoint.stepsCompleted) > 0)) continue;
-    try {
+      const snapshot = taskStore.readTaskSnapshot(row.taskId);
+      retry = claimBootRetry(snapshot, row);
+      if (!retry.allowed) continue;
+      const checkpoint = snapshot.runnerCheckpoint;
+      const pair = await resolveRetryMessages(prisma || require('../../config/database'), snapshot, { requireRunning: true });
+      if (!pair) continue;
+      // Recheck after the asynchronous history lookup. Keep the latch on
+      // an ambiguous queue acknowledgement, just like an explicit retry.
+      const reserved = taskStore.updateTaskSnapshot(snapshot.taskId, snapshot.userId, {
+        retryPending: true,
+      }, { ifCurrent: snapshot });
+      if (!reserved) continue;
+      attempts++;
       const job = await enqueueAgentTask({
         taskId: snapshot.taskId,
+        createdAt: snapshot.createdAt,
         traceId: snapshot.traceId || null,
+        disableMemory: snapshot.disableMemory === true,
+        userMessageId: pair.user.id,
+        assistantMessageId: pair.assistant.id,
         user: { id: snapshot.userId, clearance: snapshot.userClearance || 'authenticated' },
         goal: snapshot.agentGoal || snapshot.displayGoal,
         displayGoal: snapshot.displayGoal,
@@ -80,21 +95,32 @@ async function resumeCheckpointedTasks({
         documentPolicy: snapshot.documentPolicy || null,
         openclawRuntimeProfile: snapshot.openclawRuntimeProfile || null,
         retryOf: snapshot.taskId,
+        bootResume: true,
+        previousJobId: snapshot.jobId,
         resumeCheckpoint: checkpoint,
-      }, { priority: 1, jobId: `${snapshot.taskId}-boot-resume-${Date.now()}` });
-      taskStore.appendTaskEvent(
-        { ...snapshot, status: 'queued', jobId: String(job.id) },
-        {
-          type: 'repair_attempt',
-          status: 'queued',
+      }, { priority: 1, jobId: retry.jobId, requireConfirmation: true });
+      if (job?.id !== retry.jobId) throw new Error('retry_outcome_unknown');
+      const latest = taskStore.readTaskSnapshot(row.taskId);
+      if (latest?.userId !== snapshot.userId || latest.chatId !== snapshot.chatId) continue;
+      if (latest.jobId !== job.id) {
+        if (JSON.stringify(latest) !== JSON.stringify(reserved)) continue;
+        const event = {
+          type: 'repair_attempt', status: 'queued', bootResume: true,
           message: `Reanudando automáticamente desde el paso ${checkpoint.stepsCompleted} tras un reinicio del servidor.`,
-        },
-        { ...(snapshot.streamState || {}), done: false, error: null },
-      );
+        };
+        const written = taskStore.appendTaskEvent(
+          { ...reserved, status: 'queued', jobId: job.id }, event,
+          { steps: [], artifacts: [], finalText: '', done: false, error: null,
+            meta: snapshot.streamState.meta, repairs: [...(snapshot.streamState.repairs || []), event] },
+        );
+        if (written?.jobId !== job.id) continue;
+      }
       resumed += 1;
       logWarn(logger, { taskId: snapshot.taskId, step: checkpoint.stepsCompleted, jobId: String(job.id) }, 'agent_task_boot_resume_enqueued');
     } catch (err) {
-      logWarn(logger, { taskId: row.taskId, error: err?.message || String(err) }, 'agent_task_boot_resume_enqueue_failed');
+      logWarn(logger, { taskId: row.taskId, code: err?.code || 'retry_unconfirmed' }, 'agent_task_boot_resume_enqueue_failed');
+    } finally {
+      retry?.release?.();
     }
   }
   return { resumed };

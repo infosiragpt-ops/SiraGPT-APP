@@ -59,7 +59,7 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      /isVideoGenerationActive \|\| chatType === 'video'[\s\S]{0,220}handleVideoGeneration\(msg, collectUploadFileIds\(filesToSend\), filesToSend\)/,
+      /const videoTool = isVideoGenerationActive \|\| chatType === 'video';[\s\S]*?if \(videoTool && !picture\) \{[\s\S]{0,220}handleVideoGeneration\(msg, collectUploadFileIds\(filesToSend\), filesToSend\)/,
       "explicit video mode sends must preserve original attachment objects for image-to-video context"
     )
     assert.match(
@@ -115,7 +115,7 @@ describe("chat video auto-activation source contract", () => {
       source,
       // Web search joined the inline set in 318c1f274 (keep web search
       // active after send) — the contract accepts media-only or media+web.
-      /const isMediaToolActive = isImageGenerationActive \|\| isVoiceGenerationActive \|\| isMusicGenerationActive \|\| isVideoGenerationActive;[\s\S]{0,80}const shouldInlineActiveTools = isMediaToolActive( \|\| isWebSearchActive)?;/,
+      /const isMediaToolActive = isVoiceGenerationActive \|\| isMusicGenerationActive \|\| isVideoGenerationActive;[\s\S]{0,80}const shouldInlineActiveTools = isMediaToolActive( \|\| isWebSearchActive)?;/,
       "active media modes should opt into inline composer controls"
     )
     assert.match(
@@ -166,7 +166,7 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       composerSurface,
-      /onClick=\{onSend\}/,
+      /onClick=\{primaryClick\(onSend\)\}/,
       "the primary button must always send — never open Voice Studio"
     )
     assert.doesNotMatch(
@@ -174,9 +174,10 @@ describe("chat video auto-activation source contract", () => {
       /const action = canSend[\s\S]{0,80}openGrokVoicePanel/,
       "no composer variant should route its primary action to Voice Studio"
     )
+    assert.match(composerSurface, /const blocked = busy \|\| Boolean\(holdLabel\)/)
     assert.match(
       composerSurface,
-      /disabled=\{!canSend \|\| busy\}/,
+      /disabled=\{!canSend \|\| blocked\}/,
       "empty prompt-driven video sends should be disabled in the shared primary action"
     )
   })
@@ -199,9 +200,9 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      // A turn about an attached/last recording is the only exception
-      // (tests/chat-media-understanding-routing-source.test.ts).
-      /if \(isVoiceGenerationActive && !mediaUnderstandingTurn\) \{[\s\S]{0,420}await handleVoiceGeneration\(msg, filesToSend\)/,
+      // Only a turn about a recording (tests/chat-media-understanding-routing-source.test.ts)
+      // or one that asks for a picture goes elsewhere.
+      /if \(isVoiceGenerationActive && !mediaUnderstandingTurn && !pictureTurn\) \{[\s\S]{0,420}await handleVoiceGeneration\(msg, filesToSend\)/,
       "Voice mode sends should bypass normal chat classification and call the deterministic speech artifact path"
     )
   })
@@ -209,7 +210,7 @@ describe("chat video auto-activation source contract", () => {
   it("routes active Music mode to the deterministic music generation path", () => {
     assert.match(
       source,
-      /if \(isMusicGenerationActive && !mediaUnderstandingTurn\) \{[\s\S]{0,420}await handleMusicGeneration\(msg, filesToSend\)/,
+      /if \(isMusicGenerationActive && !mediaUnderstandingTurn && !pictureTurn\) \{[\s\S]{0,420}await handleMusicGeneration\(msg, filesToSend\)/,
       "Music mode sends should bypass normal chat classification and call the deterministic music artifact path"
     )
     assert.doesNotMatch(
@@ -323,7 +324,7 @@ describe("chat video auto-activation source contract", () => {
     )
     // With parallel chats the stop button became per-chat: voice now flows
     // through isCurrentChatMediaBusy (which must keep listing isGeneratingVoice)
-    // into isStopButtonVisible/shouldPrioritizeStopButton. Same guarantee,
+    // into isStopButtonVisible. Same guarantee,
     // per-chat scoped.
     assert.match(
       source,
@@ -336,19 +337,14 @@ describe("chat video auto-activation source contract", () => {
       "Voice generation should force the stop button visible"
     )
     assert.match(
-      source,
-      /const shouldPrioritizeStopButton = isCurrentChatMediaBusy/,
-      "Voice generation should prioritize cancel over queue-send"
-    )
-    assert.match(
       composerSurface,
-      /if \(hasText && !shouldPrioritizeStopButton\)/,
-      "Queue send should be suppressed while Voice generation needs the stop button"
+      /onClick=\{primaryClick\(onStop\)\}[\s\S]{0,1100}\{canSend && \([\s\S]{0,170}onClick=\{primaryClick\(onSend\)\}/,
+      "A new instruction must be accepted while voice work continues"
     )
     assert.match(
       composerSurface,
       /aria-label="Detener generación"/,
-      "The stop button should remain available even if the composer has text during Voice generation"
+      "The stop button remains available when the composer is empty during Voice generation"
     )
   })
 
@@ -412,12 +408,12 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      /if \(isVideoGenerationActive \|\| chatType === 'video'\) \{[\s\S]{0,220}isGeneratingVideoRef\.current = true;[\s\S]{0,220}isVideoGenerationActiveRef\.current = true;/,
+      /if \(\(isVideoGenerationActive \|\| chatType === 'video'\) && !mediaUnderstandingTurn && !pictureTurn\) \{[\s\S]{0,220}isGeneratingVideoRef\.current = true;[\s\S]{0,220}isVideoGenerationActiveRef\.current = true;/,
       "video mode must be stamped before optimistic setCurrentChat / createNewChat",
     )
     assert.doesNotMatch(
       source,
-      /if \(isVideoGenerationActive \|\| chatType === 'video'\) \{[\s\S]{0,180}setIsVideoGenerationActive\(false\)/,
+      /if \((?:\(isVideoGenerationActive \|\| chatType === 'video'\) && !mediaUnderstandingTurn && !pictureTurn|videoTool && !picture)\) \{[\s\S]{0,180}setIsVideoGenerationActive\(false\)/,
       "the explicit video send path must not clear videoMode",
     )
     assert.match(

@@ -27,29 +27,22 @@
  */
 
 const { z } = require('zod');
-const { zodToJsonSchema } = require('zod-to-json-schema');
+const { zodToLegacyJsonSchema } = require('../../utils/zod-json-schema');
 
 const VALID_TIERS = new Set(['auto', 'confirm']);
 
-/**
- * Tools defined OUTSIDE the harness that must pause for user confirmation
- * when the interactive permission gate is active. Host-level tools remain
- * additionally guarded by chat-tool-policy clearances — this tier only adds
- * the in-chat confirmation card on top.
- */
-const DEFAULT_TIER_OVERRIDES = Object.freeze({
-  host_bash: 'confirm',
-  host_file: 'confirm',
-  clone_project: 'confirm',
-  git_commit_push: 'confirm',
-  git_workflow: 'confirm',
-});
+const { requiresReview, DEFAULT_TIER_OVERRIDES } = require('./interactive-controls');
 
 function jsonSchemaFromZod(schema, name) {
-  const json = zodToJsonSchema(schema, { $refStrategy: 'none', name: undefined });
-  // AJV (react-agent arg validation) compiles tool.parameters directly; the
-  // $schema meta key is noise there and in the OpenAI payload.
-  if (json && typeof json === 'object') delete json.$schema;
+  // Same document zod-to-json-schema produced under zod 3 (it cannot read zod
+  // 4 schemas), without the $schema meta key: AJV (react-agent arg validation)
+  // compiles tool.parameters directly and it is noise in the OpenAI payload.
+  let json = null;
+  try {
+    json = zodToLegacyJsonSchema(schema);
+  } catch (err) {
+    throw new Error(`tool ${name}: inputSchema could not be converted (${String((err && err.message) || err).slice(0, 160)})`);
+  }
   if (!json || json.type !== 'object') {
     throw new Error(`tool ${name}: inputSchema must be a Zod object schema`);
   }
@@ -95,7 +88,10 @@ function createToolRegistry() {
         ? def.humanDescription
         : () => `Usando ${name}`,
       execute: def.execute,
+      readOnly: typeof def.readOnly === 'boolean' ? def.readOnly : undefined,
+      cacheable: def.cacheable !== false,
       source: def.source || 'builtin',
+      abortOnTimeout: def.abortOnTimeout === true,
       timeoutMs: Number(def.timeoutMs) > 0 ? Number(def.timeoutMs) : null,
     };
     tools.set(name, normalized);
@@ -134,9 +130,13 @@ function createToolRegistry() {
       name: tool.name,
       description: tool.description,
       parameters: tool.parameters,
+      ...(typeof tool.readOnly === 'boolean' ? { readOnly: tool.readOnly } : {}),
+      ...(!tool.cacheable ? { cacheable: false } : {}),
+      ...(tierFor(tool.name) === 'confirm' ? { permissionTier: 'confirm' } : {}),
       // The harness wrapper reads it (event-stream wrapTools): without it a
       // tool's own bound was lost and every call was cut at the global 2 min.
       ...(tool.timeoutMs ? { timeoutMs: tool.timeoutMs } : {}),
+      ...(tool.abortOnTimeout ? { abortOnTimeout: true } : {}),
       execute: async (args, ctx) => {
         const validation = validateArgs(tool.name, args);
         if (!validation.ok) throw new Error(validation.error);
@@ -169,6 +169,12 @@ function createToolRegistry() {
     metaOverlay.set(key, { ...existing, ...meta });
   }
 
+  // A static query must not evaluate a human description with missing args.
+  function tierFor(name, args = {}) {
+    if (requiresReview(name, args)) return 'confirm';
+    return metaOverlay.get(name)?.permissionTier || tools.get(name)?.permissionTier || 'auto';
+  }
+
   /**
    * Resolve harness metadata (tier + human description) for ANY tool name —
    * registry tools, overlay-annotated existing tools, or MCP tools (which
@@ -179,9 +185,7 @@ function createToolRegistry() {
     const tool = tools.get(key);
     const overlay = metaOverlay.get(key) || {};
     const isMcp = key.startsWith('mcp__');
-    const permissionTier = overlay.permissionTier
-      || (tool && tool.permissionTier)
-      || (isMcp ? 'confirm' : 'auto');
+    const permissionTier = tierFor(key, args);
     let humanDescription = null;
     const describe = overlay.humanDescription
       || (tool && tool.humanDescription)
@@ -208,6 +212,7 @@ function createToolRegistry() {
     toAgentTools,
     toOpenAITools,
     setToolMeta,
+    tierFor,
     metaFor,
   };
 }

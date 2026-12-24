@@ -87,7 +87,7 @@ function isImageOnlyAttachmentSet(files = []) {
 // lib/chat/ocr-preprocess.ts looksLikeTranscriptionRequest, extended).
 // «qué dice» counts, «haz lo que dice» does not (that is an instruction to
 // follow): «lo que dice» only with a reading verb in front of it.
-const TRANSCRIPTION_REQUEST_RE = /(?:\btrans?cr[ií](?:b|p)\w*|\btrascr[ií](?:b|p)\w*|\bocr\b|(?<!\blo\s)qu[eé]\s+(?:dice|pone|est[aá]\s+escrito)|\b(?:dime|d[ií]game|lee|l[eé]eme|copia|c[oó]piame|escribe|escr[ií]beme)\s+lo\s+que\s+(?:dice|pone)|\bp[aá]s(?:a|alo|ala|ar|ame|amelo)(?:\s+(?:esto|eso|est[ae]\s+\S+|l[ao]s?\s+\S+|el\s+\S+))?\s+(?:a|en)\s+(?:texto|word|limpio)|\bcopi(?:a|ame|ar|alo)\s+(?:el|todo\s+el|los)\s+textos?|\bextra(?:e|er|eme)\s+(?:el|todo\s+el|los)\s+textos?|\b(?:lee|leer|leeme|léeme|lees)\s+(?:el|la|este|esta|lo\s+que)\s+(?:texto|imagen|foto|captura|documento|dice|escrito|letra)|\bwhat\s+does\s+(?:it|this|the\s+\w+)\s+say|\b(?:read|extract|copy)\s+(?:out\s+)?(?:all\s+)?(?:the\s+)?text)/iu;
+const TRANSCRIPTION_REQUEST_RE = /(?:\btran?s?cr[ií](?:b|p)\w*|\btrascr[ií](?:b|p)\w*|\btrnadscr\w*|\btrnasc\w*|\btranscirb\w*|\btrasncri\w*|\btranscip\w*|\btrancip\w*|\btranscrb\w*|\bocr\b|(?<!\blo\s)qu[eé]\s+(?:dice|pone|est[aá]\s+escrito)|\b(?:dime|d[ií]game|lee|l[eé]eme|copia|c[oó]piame|escribe|escr[ií]beme)\s+lo\s+que\s+(?:dice|pone)|\bp[aá]s(?:a|alo|ala|ar|ame|amelo)(?:\s+(?:esto|eso|est[ae]\s+\S+|l[ao]s?\s+\S+|el\s+\S+))?\s+(?:a|en)\s+(?:texto|word|limpio)|\bcopi(?:a|ame|ar|alo)\s+(?:el|todo\s+el|los)\s+textos?|\bextra(?:e|er|eme)\s+(?:el|todo\s+el|los)\s+textos?|\b(?:lee|leer|leeme|léeme|lees)\s+(?:el|la|este|esta|lo\s+que)\s+(?:texto|imagen|foto|captura|documento|dice|escrito|letra)|\bwhat\s+does\s+(?:it|this|the\s+\w+)\s+say|\b(?:read|extract|copy)\s+(?:out\s+)?(?:all\s+)?(?:the\s+)?text)/iu;
 
 // Another operation on the text (translate, summarise, solve, explain…)
 // turns the request into a TASK: the copy-only protocol would refuse it.
@@ -344,6 +344,17 @@ async function answerImageTurnWithVision({
 }
 
 /**
+ * What to ask a vision model about the pictures of a message that another
+ * model, one that does not see them, is going to answer.
+ */
+function buildPictureReadingRequest(prompt) {
+  return [
+    'Otro modelo que no ve imágenes va a responder el mensaje de abajo solo con lo que tú escribas. Describe cada imagen con todo lo que haga falta para responderlo: qué se ve, dónde está, colores, cantidades y relaciones. Copia todo el texto visible tal cual y escribe las fórmulas en LaTeX. No respondas el mensaje ni lo comentes.',
+    `Mensaje: «${String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 1500)}»`,
+  ].join('\n\n');
+}
+
+/**
  * Honest notice when no vision runtime could read the image. Deliberately
  * different from the document copy: it never tells the user the picture had
  * "no text" nor asks for OCR — the problem is the vision service, not the file.
@@ -372,6 +383,7 @@ module.exports = {
   describeOcrProvenance,
   labelUploadedOcrContext,
   buildImageTranscriptionProtocol,
+  buildPictureReadingRequest,
   isImageAttachment,
   imageMimeFor,
   imageAttachments,

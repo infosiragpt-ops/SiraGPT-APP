@@ -7,7 +7,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const {
-  safeReadEditorFile, safeSaveEditorFile, safeWriteFiles, EDITOR_MAX_BYTES,
+  safeReadEditorFile, safeSaveEditorFile, safeWriteFiles, searchEditorFiles, EDITOR_MAX_BYTES,
 } = require('../../scripts/code-runner-fs-helper');
 const helperPath = path.resolve(__dirname, '../../scripts/code-runner-fs-helper.js');
 
@@ -183,4 +183,73 @@ test('Linux lock rejection stays file_busy when the save payload outlives flock 
   process.kill(-lock.pid, 'SIGKILL');
   await new Promise((resolve) => lock.once('close', resolve));
   assert.deepEqual(fs.readdirSync(root), []);
+});
+
+const lookup = (query, paths, options = {}) => ({ query, paths, matchCase: false, wholeWord: false, ...options });
+
+test('project search is literal and bound to exact UTF-8 revisions and Monaco UTF-16 positions', t => {
+  const root = setup(t);
+  const file = 'medición.js';
+  const body = '\uFEFF// precioXtotal\r\n// 🌕 Precio.total + precio.total\rprecio.totalBruto\n$precio.total';
+  fs.writeFileSync(path.join(root, file), body);
+  const input = lookup('precio.total', [file], { wholeWord: true });
+  const out = searchEditorFiles(root, input);
+  const common = { revision: hash(body), path: file, row: 2 };
+  assert.deepEqual(out, { hits: [
+    { ...common, match: 'Precio.total', column: 7, before: '// 🌕 ', after: ' + precio.total' },
+    { ...common, match: 'precio.total', column: 22, before: '// 🌕 Precio.total + ', after: '' },
+  ], scanned: 1, skipped: 0, truncated: false });
+  const exact = searchEditorFiles(root, { ...input, matchCase: true, wholeWord: false });
+  assert.deepEqual(exact.hits.map(({ row, column }) => [row, column]), [[2, 22], [3, 1], [4, 2]]);
+  const raw = '(?=a)[z]*.^$+|\\';
+  fs.writeFileSync(path.join(root, file), raw);
+  assert.equal(searchEditorFiles(root, lookup(raw, [file])).hits[0].match, raw);
+  assert.equal(fs.readFileSync(path.join(root, file), 'utf8'), raw);
+});
+
+test('search helper skips protected, changed, binary, oversized and linked files and elides sensitive or very long lines', t => {
+  const root = setup(t);
+  const records = ['.env', '.private/item.js', 'key.pem', 'secrets.json', 'node_modules/dep/index.js',
+    'api-keys.ts', 'config/credentials.yml', 'dist/index.js', 'data.sqlite', 'id_rsa', 'build/index.js'];
+  for (const name of records) {
+    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+    fs.writeFileSync(path.join(root, name), 'target not-shown');
+  }
+  fs.writeFileSync(path.join(root, 'binary.js'), 'target\0ignored');
+  fs.writeFileSync(path.join(root, 'too-large.js'), 'target' + 'x'.repeat(EDITOR_MAX_BYTES));
+  fs.symlinkSync('.env', path.join(root, 'alias.js'));
+  fs.linkSync(path.join(root, 'key.pem'), path.join(root, 'copy.js'));
+  fs.writeFileSync(path.join(root, 'regular.ts'), "const token = 'target omitted';\n" + ' '.repeat(2050) + 'target\nreturn target;');
+  const paths = [...records, 'missing.js', 'binary.js', 'alias.js', 'copy.js', 'too-large.js', 'regular.ts'];
+  const result = searchEditorFiles(root, lookup('target', paths));
+  assert.equal(result.scanned, 1);
+  assert.equal(result.skipped, paths.length - 1);
+  assert.equal(result.hits.length, 3);
+  assert.deepEqual(result.hits.map(t => t.before), [undefined, undefined, 'return ']);
+  assert.doesNotMatch(JSON.stringify(result), /omitted|not-shown/);
+  for (const query of ['', '  ', 'a'.repeat(129), 'a\nb', '\0', '\ud800']) {
+    assert.throws(() => searchEditorFiles(root, lookup(query, paths)), expects('invalid_request'));
+  }
+  assert.throws(() => searchEditorFiles(root, lookup('hit', ['regular.ts', 'regular.ts'])), expects('invalid_request'));
+});
+
+test('locked search process caps matches, accepts input on stdin and leaves the fixture untouched', async t => {
+  const root = setup(t);
+  const file = path.join(root, 'a.ts');
+  const content = 'function calcula() {}\r\n'.repeat(151);
+  fs.writeFileSync(file, content);
+  const out = await new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, [helperPath, 'search-editor'], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
+    let result = '';
+    proc.stdout.on('data', chunk => { result += chunk; });
+    proc.once('error', reject);
+    proc.once('exit', code => code ? reject(Error('helper exited ' + code)) : resolve(result));
+    proc.stdin.end(JSON.stringify(lookup('calcula', ['a.ts'])));
+  });
+  const data = JSON.parse(out);
+  assert.equal(data.ok, true);
+  assert.equal(data.hits.length, 150);
+  assert.equal(data.hits.at(-1).row, 150);
+  assert.equal(data.truncated, true);
+  assert.equal(fs.readFileSync(file, 'utf8'), content);
 });

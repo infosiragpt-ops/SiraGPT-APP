@@ -36,17 +36,16 @@ describe("app sidebar single recent-chats collapse source contract", () => {
 })
 
 describe("app sidebar recent-chats toolbar source contract", () => {
-  it("removes the standalone Buscar chats row from the Nuevo chat / Library nav block", () => {
+  it("has one keyboard-accessible history search in each mutually exclusive sidebar layout", () => {
     const navStart = source.indexOf("New Chat, Search, and Library")
     const libraryStart = source.indexOf('href="/library"')
     assert.ok(navStart > 0 && libraryStart > navStart, "nav block markers must exist")
     const navBlock = source.slice(navStart, libraryStart)
-    assert.doesNotMatch(navBlock, /t\("searchChats"\)/,
-      "the open sidebar nav must not keep a Buscar chats menu row")
-    assert.doesNotMatch(navBlock, /<SidebarMenuButton[\s\S]*searchChats/,
-      "search must not remain a SidebarMenuButton in the nav list")
-    assert.match(source, /data-sidebar-collapsed-search="1"/,
-      "the collapsed icon-rail may keep a search affordance that opens the dialog")
+    assert.match(navBlock, /state === "open" && \(\s*<button [^>]*data-testid="workspace-search-chats"[^>]*onClick=\{handleSearchClick\}[\s\S]*?t\("searchChats"\)/)
+    assert.match(navBlock, /state === "closed" && \(\s*<SidebarChromeTooltip label="Buscar ⌘K"[\s\S]*?data-sidebar-collapsed-search="1"[\s\S]*?onClick=\{handleSearchClick\}/)
+    assert.equal(navBlock.match(/aria-keyshortcuts="Control\+k Meta\+k"/g)?.length, 2)
+    assert.equal(source.match(/onClick=\{handleSearchClick\}/g)?.length, 2, "there should be no duplicate search in the recents toolbar")
+    assert.doesNotMatch(source, /data-sidebar-recent-search=/)
   })
 
   it("renders Carpetas above recent chats with a + aligned to the 3-dot column", () => {
@@ -85,15 +84,13 @@ describe("app sidebar recent-chats toolbar source contract", () => {
     assert.match(source, /Esta carpeta está vacía/)
   })
 
-  it("opens the centered ChatSearchDialog from the recent-chats lupa and ⌘K", () => {
+  it("keeps recent filters separate from the centered ChatSearchDialog and ⌘K", () => {
     const toolbarStart = source.indexOf('id="sidebar-recent-chats-toolbar"')
     assert.ok(toolbarStart > 0, "recent-chats toolbar id must exist")
     const toolbar = source.slice(toolbarStart, source.indexOf('id="sidebar-recent-chats-content"'))
     assert.match(toolbar, /data-sidebar-recent-toolbar="1"/)
-    assert.match(toolbar, /data-sidebar-recent-search="1"/)
     assert.match(toolbar, /data-sidebar-recent-filter="1"/)
-    assert.match(toolbar, /Buscar ⌘K/)
-    assert.match(toolbar, /onClick=\{handleSearchClick\}/)
+    assert.doesNotMatch(toolbar, /handleSearchClick/)
     assert.match(toolbar, /SlidersHorizontal/)
     assert.match(toolbar, /Filtrar chats/)
     assert.match(toolbar, /label: "Tipo"/)

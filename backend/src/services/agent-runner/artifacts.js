@@ -2,6 +2,7 @@
 
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { throwIfAborted } = require('../../utils/abort-signals');
 const { hasVerifiedSavBytes } = require('./sav-validation');
 const { hasVerifiedMediaBytes, MEDIA_PATH_RE } = require('./media-validation');
 const { fileConversionTarget } = require('./conversion-intent');
@@ -41,12 +42,33 @@ function conversionSourceSelection(text) {
   return { latest: true };
 }
 
+const MAX_UPLOAD_NAME = 180;
+
 // Match the exact workspace basename used by runAgentRunner. A prior output
 // and a reattached upload with this same name occupy the same sandbox path.
 function sanitizeUploadName(name, index) {
   const base = String(name || `file-${index + 1}`).split(/[\\/]/).pop();
-  const clean = base.replace(/[^\w.\-() À-ɏ]/g, '_').slice(0, 180);
-  return clean || `file-${index + 1}`;
+  const clean = base.replace(/[^\w.\-() À-ɏ]/g, '_').slice(0, MAX_UPLOAD_NAME);
+  return clean && clean !== '.' && clean !== '..' ? clean : `file-${index + 1}`;
+}
+
+/**
+ * Sanitize an attached folder `relativePath` (e.g. `Proyecto/Legal/informe.docx`)
+ * for safe staging inside `/workspace/uploads/<relPath>` without `..` traversal,
+ * allowing identical basenames across distinct subfolders to coexist cleanly.
+ */
+function sanitizeUploadRelativePath(relativePath, fallbackName, index) {
+  if (typeof relativePath === 'string' && relativePath.includes('/') && !relativePath.startsWith('/') && !/[\\\u0000-\u001f\u007f]/.test(relativePath) && !/^[a-z]:/i.test(relativePath)) {
+    const rawParts = relativePath.split('/').filter(Boolean);
+    if (rawParts.length >= 2 && rawParts.length <= 24 && !rawParts.some((p) => p === '.' || p === '..')) {
+      const cleanDirs = rawParts.slice(0, -1).map((seg) => seg.replace(/[^\w.\-() À-ɏ]/g, '_').slice(0, 80) || 'dir');
+      // Client metadata controls folder placement only. Keep the name and
+      // extension of the file that was actually read under this owner.
+      const cleanLeaf = sanitizeUploadName(fallbackName || rawParts.at(-1), index);
+      return `${cleanDirs.join('/')}/${cleanLeaf}`;
+    }
+  }
+  return sanitizeUploadName(fallbackName, index);
 }
 
 async function listConversationArtifacts(prisma, { userId, chatId, take = 8 } = {}) {
@@ -189,7 +211,11 @@ async function resolveTurnFiles({
   objectStorage,
   instruction = '',
   artifactDir,
+  standaloneDocument = false,
+  signal,
 } = {}) {
+  throwIfAborted(signal);
+  if (standaloneDocument) return { files: [], priorArtifacts: [], latest: null };
   const attached = Array.isArray(attachedFiles) ? attachedFiles.filter((f) => f && f.buffer) : [];
   const generatedFollowup = require('../agents/generated-artifact-followup');
   const pairEdit = generatedFollowup.isSavXlsxPairEditRequest(instruction);
@@ -212,6 +238,7 @@ async function resolveTurnFiles({
       allowGeneratedPairEdit: true,
       ...(artifactDir ? { artifactDir } : {}),
     });
+    throwIfAborted(signal);
     // A pair is one delivery. Never edit only the newest workbook or borrow a
     // SAV from an older task when the last delivery is incomplete/corrupt.
     const byFormat = new Map(refs.map((ref) => [ref.format, ref]));
@@ -220,6 +247,7 @@ async function resolveTurnFiles({
     }
     const prior = [];
     for (const format of ['sav', 'xlsx']) {
+      throwIfAborted(signal);
       const ref = byFormat.get(format);
       const buffer = await loadArtifactBuffer({
         id: ref.id,
@@ -245,6 +273,7 @@ async function resolveTurnFiles({
     throw new Error('Adjunta ambos originales SAV y Excel para esta edición conjunta. No se usó un archivo anterior ni se inició una edición parcial.');
   }
   const latest = await getLatestConversationArtifact(prisma, { userId, chatId, instruction });
+  throwIfAborted(signal);
   const prior = [];
   if (latest) {
     const buffer = await loadArtifactBuffer({ ...latest, userId, chatId }, { objectStorage, artifactDir });
@@ -269,7 +298,7 @@ async function resolveTurnFiles({
   const sourceFileId = String(latest?.validation?.documentEdit?.sourceFileId || '');
   const otherAttachments = priorName
     ? attached.filter((file, index) => {
-      if (sanitizeUploadName(file.name, index).toLowerCase() !== priorName) return true;
+      if (sanitizeUploadRelativePath(file.relativePath, file.name, index).toLowerCase() !== priorName) return true;
       // When stored lineage exists, a different upload with the same name is
       // not the source of this version. Let the staging collision gate report
       // the ambiguity instead of silently discarding that user's attachment.
@@ -298,7 +327,9 @@ async function persistOutputs({
   prisma,
   onEvent = () => {},
   atomicSavXlsxPair = false,
+  signal,
 } = {}) {
+  throwIfAborted(signal);
   const taskTools = require('../agents/task-tools');
   const save = saveArtifact || taskTools.saveArtifact;
   const artifacts = [];
@@ -382,6 +413,8 @@ async function persistOutputs({
     }
   };
 
+  const savedIds = new Set();
+  const savedLinks = new Set();
   for (const { out, ext } of eligible) {
     const mime = (
       ext === 'pptx' ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
@@ -396,6 +429,7 @@ async function persistOutputs({
     let saved;
     const validation = out.validation || { ok: true, passed: true, engine: 'agent_runner', scope: 'file_structure_only' };
     try {
+      throwIfAborted(signal);
       saved = await save({
         filename: out.name,
         base64: out.buffer.toString('base64'),
@@ -405,8 +439,18 @@ async function persistOutputs({
         category: 'agent_artifact',
         validation,
       });
-      if (!saved?.id || !saved?.filename || !saved?.downloadUrl) throw new Error('artifact_persistence_incomplete');
+      throwIfAborted(signal);
+      if (!saved?.id || !saved?.filename || !saved?.downloadUrl ||
+          savedIds.has(String(saved.id)) || savedLinks.has(saved.downloadUrl)) {
+        throw new Error('artifact_persistence_incomplete');
+      }
+      savedIds.add(String(saved.id));
+      savedLinks.add(saved.downloadUrl);
     } catch (err) {
+      if (signal?.aborted) {
+        if (atomicSavXlsxPair) await rollbackPair();
+        throwIfAborted(signal);
+      }
       try { onEvent({ type: 'output_invalid', name: out.name, reason: 'artifact_persistence_failed' }); } catch { /* non-fatal UI event */ }
       if (atomicSavXlsxPair) {
         await rollbackPair();
@@ -450,6 +494,7 @@ async function persistOutputs({
       } catch (_) { /* follow-ups can still use disk metadata */ }
     }
     if (!atomicSavXlsxPair) {
+      throwIfAborted(signal);
       try { onEvent({ type: 'file_artifact', artifact }); } catch (_) { /* UI must never fail the run */ }
     }
     artifacts.push(artifact);
@@ -493,6 +538,7 @@ async function persistOutputs({
       }
     }
     for (const artifact of artifacts) {
+      throwIfAborted(signal);
       try { onEvent({ type: 'file_artifact', artifact }); } catch (_) { /* UI must never fail the run */ }
     }
   }
@@ -500,6 +546,7 @@ async function persistOutputs({
 }
 
 module.exports = {
+  MAX_UPLOAD_NAME,
   listConversationArtifacts,
   getLatestConversationArtifact,
   hasConversationArtifacts,
@@ -510,4 +557,5 @@ module.exports = {
   persistOutputs,
   mimeToExt,
   sanitizeUploadName,
+  sanitizeUploadRelativePath,
 };

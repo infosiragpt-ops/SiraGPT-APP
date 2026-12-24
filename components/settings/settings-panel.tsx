@@ -207,7 +207,7 @@ export function SettingsPanel({
       {section === "usage" && <UsageSection />}
       {section === "capabilities" && <CapabilitiesSection />}
       {section === "cowork" && <CoworkSection />}
-      {section === "skills" && <SkillsSettings />}
+      {section === "skills" && <SkillsSettings key={user.id} ownerId={user.id} />}
     </>
   )
 
@@ -356,9 +356,7 @@ export function SettingsPanel({
 }
 
 // ────────────────────────────────────────────────────────────
-// Save indicator — reads saveStatus from context and renders a
-// tight 3-state badge (idle / saving / saved) + a "hace Xs"
-// timestamp that self-refreshes every 10s.
+// Save indicator — status and a timestamp that refreshes every 10s.
 // ────────────────────────────────────────────────────────────
 function SaveIndicator() {
   const t = useTranslations("settings")
@@ -384,6 +382,14 @@ function SaveIndicator() {
       <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
         <ThinkingIndicator size="xs" />
         {t("saving")}
+      </div>
+    )
+  }
+  if (saveStatus === 'conflict') {
+    return (
+      <div role="alert" className="flex max-w-[min(46vw,17rem)] items-center gap-1.5 text-xs text-amber-700 dark:text-amber-400">
+        <AlertTriangle aria-hidden className="h-3 w-3 shrink-0" />
+        {t("conflict")}
       </div>
     )
   }

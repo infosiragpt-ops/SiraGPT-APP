@@ -127,14 +127,8 @@ function productionFeatureEnabled(env, key) {
 }
 
 function boundedArgsPreview(value, maxChars = 4000) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-  try {
-    const text = JSON.stringify(value);
-    if (text.length <= maxChars) return JSON.parse(text);
-    return { summary: `${text.slice(0, maxChars)}…[args recortados]` };
-  } catch {
-    return { summary: '[args no serializables]' };
-  }
+  const { argsPreview } = projectHooks.permissionPreview('', value);
+  return JSON.stringify(argsPreview).length <= maxChars ? argsPreview : {};
 }
 
 function messageContentText(content) {
@@ -792,32 +786,48 @@ async function loadResolvedToolPermissions({ runId, eventStore, prisma }) {
   allowed.decisions = [];
   if (!runId || typeof eventStore?.listEvents !== 'function') return allowed;
   try {
-    const events = await eventStore.listEvents(runId, { afterSeq: 0, prisma });
+    const events = eventStore.listPermissionEvents
+      ? await eventStore.listPermissionEvents(runId, { prisma })
+      : await eventStore.listEvents(runId, { afterSeq: 0, prisma });
+    // Older servers could record both decisions for the same challenge. A
+    // rejected vote must never become the effective permission on replay.
+    const votes = new Map(), requests = new Map(), consumed = new Set();
+    for (const event of events) {
+      const id = event.data?.permissionId;
+      if (event.type === 'tool_permission_required') requests.set(id, event);
+      if (event.type === 'tool_permission_resolved') votes.set(id, (votes.get(id) || 0) + 1);
+      if (event.type === 'tool_permission_consumed') consumed.add(id);
+    }
     for (const event of events) {
       const toolName = String(event.data?.toolName || '');
       const permissionId = String(event.data?.permissionId || '');
       const bindingHash = String(event.data?.bindingHash || '');
       if (!/^[a-f0-9]{64}$/.test(bindingHash)) continue;
-      if (event?.type === 'tool_permission_resolved') {
-        if (event.data?.decision === 'allow') {
-          allowed.add(bindingHash);
-          allowed.permissionIds.set(bindingHash, permissionId);
-        }
-        if (event.data?.decision === 'deny') {
-          allowed.delete(bindingHash);
-          allowed.permissionIds.delete(bindingHash);
-        }
-        allowed.decisions.push({ toolName, bindingHash, decision: event.data?.decision });
-      }
-      if (
-        event?.type === 'tool_permission_consumed'
-        && allowed.permissionIds.get(bindingHash) === permissionId
-      ) {
+      if (event?.type === 'tool_permission_required') {
         allowed.delete(bindingHash);
         allowed.permissionIds.delete(bindingHash);
       }
+      if (event?.type === 'tool_permission_resolved') {
+        const request = requests.get(permissionId);
+        const unique = permissionId && toolName && votes.get(permissionId) === 1 &&
+          (!request || (request.seq < event.seq && request.data?.toolName === toolName &&
+            request.data?.bindingHash === bindingHash));
+        const decision = unique && ['deny', 'allow'].includes(event.data?.decision) ? event.data.decision : 'review';
+        if (decision === 'allow' && !consumed.has(permissionId)) {
+          allowed.add(bindingHash);
+          allowed.permissionIds.set(bindingHash, permissionId);
+        } else {
+          allowed.delete(bindingHash);
+          allowed.permissionIds.delete(bindingHash);
+        }
+        allowed.decisions.push({ toolName, bindingHash, decision });
+      }
     }
-  } catch { /* no persisted permission decisions yet */ }
+  } catch {
+    allowed.clear();
+    allowed.permissionIds.clear();
+    allowed.decisions.length = 0;
+  }
   return allowed;
 }
 
@@ -1291,9 +1301,12 @@ async function safeFileTree(runner, projectId) {
 }
 
 /**
- * Project memory (CLAUDE.md pattern): root SIRA.md is the durable instruction
- * file and `.sira/notes.md` is the compact operational notebook. Both are
- * loaded on every run so a new session inherits conventions immediately.
+ * Project memory (SIRA.md + OpenCode AGENTS.md/CLAUDE.md hierarchy):
+ * root SIRA.md is SiraGPT's durable instruction file, root AGENTS.md (falling
+ * back to CLAUDE.md when AGENTS.md is absent, per OpenCode preferAgents)
+ * provides repository instructions, and `.sira/notes.md` is the compact
+ * operational notebook. Loaded on every run so a new session inherits
+ * conventions immediately.
  */
 async function safeProjectNotes(runner, projectId) {
   const read = async (path) => {
@@ -1304,11 +1317,18 @@ async function safeProjectNotes(runner, projectId) {
       return '';
     }
   };
-  const [instructions, notes] = await Promise.all([read('SIRA.md'), read('.sira/notes.md')]);
-  if (!instructions) return notes.slice(0, 2400);
+  const [siraMd, agentsMd, notes] = await Promise.all([
+    read('SIRA.md'),
+    read('AGENTS.md'),
+    read('.sira/notes.md'),
+  ]);
+  const repoInstrName = agentsMd ? 'AGENTS.md' : 'CLAUDE.md';
+  const repoInstr = agentsMd || (await read('CLAUDE.md'));
+  if (!siraMd && !repoInstr) return notes.slice(0, 2400);
   const sections = [];
-  if (instructions) sections.push(`## SIRA.md\n${instructions.slice(0, 5000)}`);
-  if (notes) sections.push(`## .sira/notes.md\n${notes.slice(0, 3000)}`);
+  if (siraMd) sections.push(`## SIRA.md\n${siraMd.slice(0, 4200)}`);
+  if (repoInstr) sections.push(`## ${repoInstrName}\n${repoInstr.slice(0, siraMd ? 2400 : 4800)}`);
+  if (notes) sections.push(`## .sira/notes.md\n${notes.slice(0, 2400)}`);
   return sections.join('\n\n').slice(0, 8000);
 }
 
@@ -1832,27 +1852,18 @@ async function runBuildLoop({ run, project, signal, isCancelled, deps }) {
     eventStore,
     prisma,
   });
+  const { loadUserMemory, personalMemoryReader } = require('./user-memory');
+  const readPersonalMemory = personalMemoryReader({
+    userId: run.userId, project, prisma, env,
+    disableMemory: deps.disableMemory, sharedMemory: deps.sharedMemory,
+  });
+  const systemPrompt = userMemory => buildSystemPrompt({
+    project, plan, fileTree, sourcePrompt, projectNotes, progressContext, projectSettings,
+    parallelSubagents, parallelTools, openclawPromptBlock: deps.openclawPromptBlock || '',
+    companySoul, preserveExistingNext, userMemory,
+  });
   const messages = [
-    {
-      role: 'system',
-      content: buildSystemPrompt({
-        project,
-        plan,
-        fileTree,
-        sourcePrompt,
-        projectNotes,
-        progressContext,
-        projectSettings,
-        parallelSubagents,
-        parallelTools,
-        openclawPromptBlock: deps.openclawPromptBlock || '',
-        companySoul,
-        preserveExistingNext,
-        userMemory: deps.userMemory != null
-          ? deps.userMemory
-          : require('./user-memory').loadUserMemory({ userId: run?.userId || null, chatId: run?.chatId || null, env }),
-      }),
-    },
+    { role: 'system', content: systemPrompt('') },
     { role: 'user', content: sourcePrompt || 'Construye el proyecto según el plan aprobado.' },
   ];
   let contextSummary = String(resumeSnapshot?.summary || '').slice(0, CONTEXT_SUMMARY_CAP);
@@ -1880,7 +1891,8 @@ async function runBuildLoop({ run, project, signal, isCancelled, deps }) {
   if (resolvedToolPermissions.decisions?.length) {
     const decisions = resolvedToolPermissions.decisions
       .slice(-8)
-      .map((row) => `- ${row.toolName}: ${row.decision === 'allow' ? 'aprobada una vez' : 'denegada; busca una alternativa'}`)
+      .map((row) => `- ${row.toolName}: ${row.decision === 'review' ? 'solicita una nueva autorización' :
+        row.decision === 'allow' ? 'aprobada una vez' : 'denegada; busca una alternativa'}`)
       .join('\n');
     messages.push({ role: 'user', content: `[PERMISOS RESUELTOS]\n${decisions}` });
   }
@@ -2088,8 +2100,16 @@ async function runBuildLoop({ run, project, signal, isCancelled, deps }) {
     try {
       for (let attempt = 0; ; attempt += 1) {
         try {
+          // Keep personal facts out of snapshots and re-evaluate them for
+          // every model request, including retries and delegated work.
+          const personal = await readPersonalMemory(run.userId, userId =>
+            deps.userMemory ?? loadUserMemory({ userId, chatId: run.chatId, env }));
+          if (signal?.aborted) throw signal.reason || new Error('cancelled');
+          const withMemory = personal && [
+            { role: 'system', content: systemPrompt(personal) }, ...messages.slice(1),
+          ];
           turn = await llmTurn({
-            messages,
+            messages: withMemory && messageChars(withMemory) <= contextMaxChars ? withMemory : messages,
             tools: registry,
             signal,
             env,
@@ -2340,8 +2360,7 @@ async function runBuildLoop({ run, project, signal, isCancelled, deps }) {
         return { message: `[TOOL_RESULT ${call.name}] Error: herramienta desconocida.`, blocking: null };
       }
 
-      const preHook = projectHooks.applyPreHooks(hookState?.hooks, call.name, call.args);
-      const effectiveArgs = preHook.args;
+      const { preHook, args: effectiveArgs } = call;
       const command = tool.commandFor(effectiveArgs);
       const path = tool.pathFor(effectiveArgs);
       if (!preHook.allowed) {
@@ -2377,13 +2396,15 @@ async function runBuildLoop({ run, project, signal, isCancelled, deps }) {
           // tool asks again unless project policy is changed. Consume it
           // durably before execution so a worker restart cannot reuse it.
           const permissionId = resolvedToolPermissions.permissionIds.get(bindingHash);
+          // Reserve synchronously so two calls in the same batch cannot
+          // both observe a grant while its durable receipt is in flight.
+          resolvedToolPermissions.delete(bindingHash);
+          resolvedToolPermissions.permissionIds.delete(bindingHash);
           await eventStore.appendEvent(run.id, 'tool_permission_consumed', {
             permissionId,
             toolName: call.name,
             bindingHash,
           }, { prisma });
-          resolvedToolPermissions.delete(bindingHash);
-          resolvedToolPermissions.permissionIds.delete(bindingHash);
         } else {
           return {
             message: `[TOOL_RESULT ${call.name}] Pendiente de aprobación del usuario; la herramienta todavía NO se ejecutó.`,
@@ -2392,8 +2413,7 @@ async function runBuildLoop({ run, project, signal, isCancelled, deps }) {
               permissionId: `${run.id}:${actionId}:${randomUUID()}`,
               toolName: call.name,
               bindingHash,
-              humanDescription: command || path || `Ejecutar ${call.name}`,
-              argsPreview: boundedArgsPreview(effectiveArgs),
+              ...projectHooks.permissionPreview(call.name, effectiveArgs),
             },
           };
         }
@@ -2408,6 +2428,7 @@ async function runBuildLoop({ run, project, signal, isCancelled, deps }) {
         projectRecord: project,
         run,
         userId: run?.userId || null,
+        readPersonalMemory,
         webSearch,
         env,
         signal,
@@ -2526,10 +2547,10 @@ async function runBuildLoop({ run, project, signal, isCancelled, deps }) {
 
       // Anti-thrash nudge: on a run of consecutive successful writes to the
       // SAME path, tell the model to stop rewriting it and advance the plan.
-      // Writes are always on the sequential (non-delegation) path, so mutating
-      // this state here is race-free.
+      // Same-file mutations are serialized by the scheduler. Independent
+      // files can finish in either order, with separate per-path counts.
       let thrashNudge = '';
-      if (!result.isError && (call.name === 'write_file' || call.name === 'edit_file') && path) {
+      if (!result.isError && (call.name === 'write_file' || call.name === 'edit_file' || call.name === 'apply_patch') && path) {
         if (path === lastWritePath) sameWriteRun += 1;
         else { lastWritePath = path; sameWriteRun = 1; }
         const total = (writeTotals.get(path) || 0) + 1;
@@ -2571,8 +2592,16 @@ async function runBuildLoop({ run, project, signal, isCancelled, deps }) {
       };
     };
 
+    // Project transformations are pure. Plan dependencies, permission
+    // bindings and execution against exactly the same arguments. Otherwise
+    // a redirected write can race the next read of its actual destination.
+    const planned = calls.map(call => {
+      if (call.name === 'update_plan') return call;
+      const preHook = projectHooks.applyPreHooks(hookState?.hooks, call.name, call.args);
+      return { ...call, args: preHook.args, preHook };
+    });
     const outcomes = [];
-    const batches = toolScheduler.scheduleToolCalls(calls, {
+    const batches = toolScheduler.scheduleToolCalls(planned, {
       enabled: parallelTools,
       parallelSubagents,
     });

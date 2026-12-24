@@ -4,6 +4,7 @@
  * Mounted at /api/artifacts.
  *
  * Endpoints:
+ *   POST /re-presign   — renew a short read link for an owned stored file.
  *   POST /generate     — produce an artifact from a prompt (+ optional
  *                        image description). Returns { title, description,
  *                        html, refused?, reason? }.
@@ -19,7 +20,15 @@ const { authenticateToken } = require('../middleware/auth');
 const rag = require('../services/rag-service');
 const { generate, isArtifactRequest } = require('../services/artifacts/artifact-generator');
 
+const { requireScope } = require('../middleware/require-scope');
+const { downloadRenewalHandler } = require('../services/artifacts/download-renewal');
+
 const router = express.Router();
+
+router.post('/re-presign', authenticateToken, requireScope('files:read'), downloadRenewalHandler({
+  prisma: require('../config/database'),
+  storage: require('../services/object-storage'),
+}));
 
 router.post(
   '/generate',

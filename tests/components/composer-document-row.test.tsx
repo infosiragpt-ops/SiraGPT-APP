@@ -14,6 +14,16 @@ const ready = {
 }
 
 describe("compact composer documents", () => {
+  it("shows verification in place and restores the ordinary metadata once ready", () => {
+    const progress = { busy: true, failed: false, label: "Verificando la copia anterior…" }
+    const props = { ...ready, details: "XLSX · 15 MB" }
+    const { rerender } = render(<ComposerDocumentRow {...props} uploading progress={progress} />)
+    expect(screen.getByTestId("composer-document-meta")).toHaveTextContent(progress.label)
+    expect(screen.getByRole("button", { name: "Abrir COMUNICACIONES.xlsx" })).toHaveAccessibleDescription(progress.label)
+    rerender(<ComposerDocumentRow {...props} />)
+    expect(screen.getByTestId("composer-document-meta")).toHaveTextContent("XLSX · 15 MB")
+    expect(screen.queryByText(progress.label)).not.toBeInTheDocument()
+  })
   it("opens the named document and removes it through a separate accessible control", () => {
     const onOpen = vi.fn()
     const onRemove = vi.fn()
@@ -42,7 +52,9 @@ describe("compact composer documents", () => {
     expect(open).toHaveAttribute("aria-disabled", "true")
     fireEvent.click(open)
     expect(onOpen).not.toHaveBeenCalled()
-    expect(screen.getByText("Subiendo · 42%")).toBeVisible()
+    expect(screen.getByRole("status", { name: "Subiendo · 42%" })).toBeVisible()
+    expect(open).toHaveAccessibleDescription("Subiendo · 42%")
+    expect(screen.getByTestId("composer-document-meta")).toHaveTextContent("Subiendo · 42%")
     fireEvent.click(screen.getByRole("button", { name: "Cancelar subida de COMUNICACIONES.xlsx" }))
     expect(onRemove).toHaveBeenCalledOnce()
   })
@@ -51,7 +63,8 @@ describe("compact composer documents", () => {
     const { rerender } = render(<ComposerDocumentRow {...ready}
       progress={{ label: "Subido · Extrayendo texto", busy: true, failed: false }}
     />)
-    expect(screen.getByText("Subido · Extrayendo texto")).toBeVisible()
+    expect(screen.getByRole("status", { name: "Subido · Extrayendo texto" })).toBeVisible()
+    expect(screen.getByRole("button", { name: `Abrir ${ready.name}` })).toHaveAccessibleDescription("Subido · Extrayendo texto")
     expect(screen.getAllByText(ready.name)).toHaveLength(1)
     rerender(<ComposerDocumentRow {...ready} />)
     expect(screen.queryByText("Subido · Extrayendo texto")).not.toBeInTheDocument()
@@ -78,7 +91,32 @@ describe("compact composer documents", () => {
     render(<ComposerDocumentRow {...ready} name={name} onKeyDown={onKeyDown} />)
     const open = screen.getByRole("button", { name: `Abrir ${name}` })
     expect(open).toHaveAttribute("title", name)
+    expect(screen.getByTestId("composer-document-name")).toHaveTextContent(name)
+    expect(screen.getByTestId("composer-document-name").lastElementChild).toHaveTextContent("xtensos.xlsx")
     fireEvent.keyDown(open, { key: "ArrowDown", altKey: true })
     expect(onKeyDown).toHaveBeenCalledOnce()
+  })
+  it.each(["Dockerfile", ".gitignore", "Informe 📊 final.xlsx"])("retains the exact short name %s", (name) => {
+    render(<ComposerDocumentRow {...ready} name={name} />)
+    expect(screen.getByTestId("composer-document-name")).toHaveTextContent(name)
+    expect(screen.getByRole("button", { name: `Abrir ${name}` })).toHaveAttribute("title", name)
+  })
+
+  it("renders a wider professional Word document card with format and size metadata", () => {
+    const name = "trabajo_investigacion_IA_v3.docx"
+    render(
+      <ComposerDocumentRow
+        {...ready}
+        name={name}
+        mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        details="Documento · 139 KB"
+      />,
+    )
+    const row = screen.getByTestId("composer-document-row")
+    expect(row.className).toContain("max-w-[23.5rem]")
+    expect(row.className).toContain("rounded-xl")
+    expect(screen.getByTestId("composer-document-name")).toHaveTextContent(name)
+    expect(screen.getByTestId("composer-document-meta")).toHaveTextContent("DOCX · 139 KB")
+    expect(screen.getAllByText(name)).toHaveLength(1)
   })
 })

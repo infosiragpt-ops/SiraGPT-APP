@@ -1,0 +1,115 @@
+.coding-cite, .coding-quote-review, .coding-quote-chip {
+  --quote-ink: #1854bf;
+  --quote-bg: #edf4ff;
+  --quote-soft: #f7f9fc;
+  --quote-border: #d4e3fa;
+}
+.dark :is(.coding-cite, .coding-quote-review, .coding-quote-chip) {
+  --quote-ink: #a4c8ff;
+  --quote-bg: #1b2d4a;
+  --quote-soft: #17191d;
+  --quote-border: #31476b;
+}
+.code-breadcrumb .coding-cite, .coding-quote-chip button, .coding-quote-review button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: none;
+  padding: 0 10px;
+  border-radius: 9px;
+  min-height: 34px;
+  font-weight: 500;
+  font-size: 13px;
+}
+.code-breadcrumb .coding-cite { margin-inline-start: auto; color: var(--quote-ink); }
+.code-breadcrumb .coding-cite:hover, .coding-quote-review button:hover { background: var(--quote-bg); }
+.coding-quote-chip button:focus-visible, .coding-quote-review :is(button, pre):focus-visible,
+.code-breadcrumb .coding-cite:focus-visible { outline: 2px solid var(--quote-ink); outline-offset: 2px; }
+.code-breadcrumb .coding-cite:disabled { opacity: .5; }
+@container (max-width: 378px) {
+  .code-breadcrumb .coding-cite { width: 32px; padding-inline: 0; }
+  .code-breadcrumb .coding-cite span { display: none; }
+}
+.coding-quote-overlay[data-state] { z-index: 84; }
+.coding-quote-review[role=dialog] {
+  z-index: 85;
+  width: min(38rem, calc(100vw - 24px));
+  max-width: none;
+  max-height: calc(100dvh - 36px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  grid-template-columns: minmax(0, 1fr);
+  padding: clamp(16px, 3vw, 26px);
+  gap: 12px;
+  border-radius: 20px;
+  background: hsl(var(--background));
+  color: hsl(var(--foreground));
+}
+.coding-quote-header, .coding-quote-file, .coding-quote-actions, .coding-quote-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.coding-quote-header { justify-content: space-between; }
+.coding-quote-header button { margin-right: -6px; color: hsl(var(--muted-foreground)); }
+.coding-quote-file { font-size: 13px; margin-top: 4px; }
+.coding-quote-file svg, .coding-quote-chip svg { flex-shrink: 0; color: var(--quote-ink); }
+.coding-quote-file bdi, .coding-quote-chip bdi {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: pre;
+}
+.coding-quote-file small { flex: none; color: var(--quote-ink); font-size: 12px; }
+.coding-quote-code {
+  border: 1px solid hsl(var(--border));
+  background: var(--quote-soft);
+  border-radius: 12px;
+  overflow: hidden;
+  min-height: min(92px, 25vh);
+}
+.coding-quote-code > div {
+  border-bottom: 1px solid hsl(var(--border));
+  padding: 8px 14px;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+}
+.coding-quote-code pre {
+  overflow: auto;
+  overscroll-behavior: contain;
+  line-height: 1.65;
+  font: 13px/1.65 ui-monospace, SFMono-Regular, Consolas, monospace;
+  tab-size: 2;
+  max-height: min(36dvh, 380px);
+  padding: 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.coding-quote-code pre:focus-visible { outline-offset: -3px; }
+.coding-quote-copy, .coding-quote-error { font-size: 13px; line-height: 1.5; color: hsl(var(--muted-foreground)); }
+.coding-quote-error { color: hsl(var(--destructive)); }
+.coding-quote-actions { justify-content: flex-end; flex-wrap: wrap; margin-top: 5px; }
+.coding-quote-actions button { height: 38px; }
+.coding-quote-actions .primary { color: white; background: #1b5bd7; padding-inline: 15px; }
+.coding-quote-actions .primary:hover { background: #144ab2; }
+.coding-quote-chip {
+  color: var(--quote-ink);
+  gap: 0;
+  width: fit-content;
+  max-width: min(100%, 530px);
+  background: var(--quote-bg);
+  border: 1px solid var(--quote-border);
+  border-radius: 12px;
+  margin-block-end: 7px;
+}
+.coding-quote-chip button:first-child { min-width: 0; flex: 1 1 auto; }
+.coding-quote-chip button:last-child { padding-inline: 8px; }
+.coding-quote-chip button:hover { background: var(--quote-border); }
+.coding-quote-unsaved { width: 6px; height: 6px; flex: none; background: currentColor; border-radius: 50%; }
+@media (max-width: 420px) {
+  .coding-quote-review[role=dialog] { gap: 9px; }
+  .coding-quote-actions button { min-height: 42px; }
+  .coding-quote-actions .primary { padding-inline: 9px; }
+}

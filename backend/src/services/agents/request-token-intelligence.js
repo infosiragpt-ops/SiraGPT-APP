@@ -9,6 +9,8 @@
  */
 
 const VERSION = "token-intelligence-2026-05";
+const { fileConversionIntent } = require("../agent-runner/conversion-intent");
+const { hasNoSearchDirective } = require("../computer/web-search-directive");
 
 const PIPELINE_BY_INTENT = Object.freeze({
   visual_artifact: "VisualArtifactPipeline",
@@ -108,7 +110,7 @@ const LEXICON = Object.freeze({
   action: ["gmail", "correo", "email", "calendario", "calendar", "reserva", "reservar", "whatsapp", "telegram", "agenda"],
   goalCommand: ["goal", "modo goal", "goal mode"],
   fileContext: ["adjunto", "adjuntos", "subido", "cargado", "uploaded", "attached", "archivo", "documento", "este", "esta", "del", "de la", "segun"],
-  negation: ["no", "sin", "nunca", "jamas", "excepto"],
+  negation: ["no", "ni", "sin", "nunca", "jamas", "excepto"],
   strict: ["100%", "reales", "verifica", "validar", "validado", "no inventes", "sin inventar", "doi", "preciso", "precisa"],
   longRunning: ["30 minutos", "60 minutos", "2 horas", "dos horas", "una hora", "sin parar", "sin detenerse", "autonomo", "autonoma", "autocorrige", "ejecuta pruebas", "goal", "modo goal", "goal mode"],
 });
@@ -121,7 +123,7 @@ function analyzeRequestTokens({ rawUserRequest = "", fileIds = [], conversationH
   const terms = new Set([...tokens.map(t => t.value), ...ngrams.map(n => n.value)]);
   const evidence = buildEvidence(terms);
   const formatEvidence = detectRequestedFormats({ tokens, terms, evidence });
-  const context = buildContext({ tokens, terms, evidence, fileIds, conversationHistory, requestedFormats: formatEvidence.requested_formats });
+  const context = buildContext({ raw, tokens, terms, evidence, fileIds, conversationHistory, requestedFormats: formatEvidence.requested_formats, textOnly: formatEvidence.textOnly });
   const intentScores = scoreIntents({ evidence, context, requestedFormats: formatEvidence.requested_formats, excludedFormats: formatEvidence.excluded_formats });
   const best = intentScores[0] || { intent: "direct_answer", score: 0.25, reasons: ["fallback"] };
   const pipeline = inferPipeline(best.intent, formatEvidence.requested_formats, context);
@@ -157,26 +159,82 @@ function buildEvidence(terms) {
   return Object.freeze(out);
 }
 
+// "Dame" alone can introduce a question about an uploaded document. Only
+// the adjacent delivery phrase is output evidence, never the whole request.
+const FORMAT_DELIVERY_RE = new RegExp("\\b(?:" + LEXICON.create.join("|")
+  + "|dame|quiero|necesito|exporta|entrega|entregame)(?: tambien| ademas)?(?: un| una)?(?: (?:archivo|documento|libro|informe|reporte)(?: de)?)?$");
+const FORMAT_TOPIC_RE = /\b(?:sobre|acerca de|about)(?: el| la| los| las)?(?: [a-z]+ de)?(?: microsoft)?$/;
+const CONVERSION_TOPIC_RE = /\b(?:sobre|acerca de) (?:como )?(?:convertir|pasar|exportar|transformar)(?: [a-z]+ a)?$/;
+const FORMAT_DESTINATION_RE = /\b(?:en|como)(?: formato)?(?: un| una)?$/;
+const SUPPLIED_DOCUMENT_RE = /^(?:adjunto|subido|cargado|anterior|que (?:te )?(?:adjunte|subi|cargue|envie|mande))\b/;
+const FILE_SUFFIXES = new Set(FORMAT_DEFINITIONS.flatMap(definition =>
+  [definition.extension, ...definition.terms.filter(term => term.startsWith("."))]));
+
+// Keep the original tokens intact. For format matching only, a final stop
+// is punctuation, an isolated ".xlsx" is a format and "sales.xlsx" a file.
+function deliveryToken(token) {
+  const value = token.value.replace(/\.+$/, "");
+  const dot = value.lastIndexOf(".");
+  if (dot > 0 && FILE_SUFFIXES.has(value.slice(dot))) {
+    return { ...token, value: value.slice(dot), filename: true };
+  }
+  return value === token.value ? token : { ...token, value };
+}
+
+function extendDeliveryLists(tokens, groups) {
+  // The catalog is ordered by format, but a list follows the user's order.
+  const mentions = groups.flatMap(group => group.occurrenceEvidence)
+    .sort((a, b) => a.start - b.start || b.end - a.end);
+  const firstConversion = mentions.find(mention => mention.converted);
+  let previousEnd = -1;
+  for (const mention of mentions) {
+    if (firstConversion && mention.start < firstConversion.start) mention.source = true;
+    if (mention.source || mention.negated || mention.start <= previousEnd) continue;
+    const follows = previousEnd >= 0 && mention.start - previousEnd <= 5
+      && tokens.slice(previousEnd + 1, mention.start).every(t => /^(y|e|tambien|ademas|un|una)$/.test(t.value));
+    if (mention.delivery || follows) {
+      mention.delivery = true;
+      mention.output = true;
+      previousEnd = mention.end;
+    }
+  }
+}
+
 function detectRequestedFormats({ tokens, terms, evidence }) {
   const requested = [];
   const excluded = [];
-  const textOnly = hasTextOnlyDirective(tokens);
+  const text = tokensText(tokens);
+  const rejectsFormat = REJECT_FORMAT_RE.test(text);
+  const conversion = fileConversionIntent(text);
+  const checkDelivery = terms.has("dame") || rejectsFormat || Boolean(conversion?.isDestination);
+  const formatTokens = tokens.map(deliveryToken);
+  const formatWords = new Set(formatTokens.map(t => t.value));
+  const groups = [];
   for (const definition of FORMAT_DEFINITIONS) {
     const occurrences = [];
     for (const term of definition.terms) {
       const normalizedTerm = normalize(term);
-      if (!terms.has(normalizedTerm)) continue;
-      occurrences.push(...findTermOccurrences(tokens, normalizedTerm));
+      if (!formatWords.has(normalizedTerm.split(" ", 1)[0])) continue;
+      occurrences.push(...findTermOccurrences(formatTokens, normalizedTerm));
     }
     if (occurrences.length === 0) continue;
+    const occurrenceEvidence = occurrences.map(occurrence =>
+      classifyFormatOccurrence({ tokens: formatTokens, occurrence, evidence, checkDelivery, conversion }));
+    groups.push({ definition, occurrenceEvidence });
+  }
 
-    const occurrenceEvidence = occurrences.map(occ => classifyFormatOccurrence({ tokens, occurrence: occ, evidence }));
+  extendDeliveryLists(formatTokens, groups);
+  for (const { definition, occurrenceEvidence } of groups) {
     const excludedOnly = occurrenceEvidence.every(item => item.negated);
     const outputEvidence = occurrenceEvidence.find(item => item.output);
     const inputOnly = occurrenceEvidence.length > 0 && occurrenceEvidence.every(item => item.input && !item.output);
 
-    if (excludedOnly) {
-      excluded.push({ ...definition, reason: "negated_by_user", evidence: occurrenceEvidence.flatMap(e => e.evidence).slice(0, 8) });
+    // The contract's fallback sees "dame" as a generation verb. Carry
+    // unambiguous input references through so it cannot invent an output.
+    const sourceOnly = (checkDelivery && inputOnly) || occurrenceEvidence.every(item => item.source || item.negated);
+    if (excludedOnly || sourceOnly) {
+      const reason = excludedOnly ? "negated_by_user" : "input_document";
+      excluded.push({ ...definition, reason, evidence: occurrenceEvidence.flatMap(e => e.evidence).slice(0, 8) });
       continue;
     }
     if (inputOnly) continue;
@@ -191,8 +249,18 @@ function detectRequestedFormats({ tokens, terms, evidence }) {
       });
     }
   }
+  // Only relax a format-specific refusal when a separate output is explicit.
+  // A filename or a mention of the rejected format by another alias cannot
+  // override it. A blanket refusal of files always wins.
+  const alternative = rejectsFormat && requested.length > 0
+    && excluded.some(item => item.reason === "negated_by_user")
+    && requested.every(format => groups.some(group => group.definition.extension === format.extension
+      && group.occurrenceEvidence.some(item => item.delivery && !item.source)
+      && !group.occurrenceEvidence.some(item => item.negated)));
+  const textOnly = TEXT_ONLY_RE.test(text) || (rejectsFormat && !alternative);
   if (textOnly && requested.length > 0) {
     return {
+      textOnly,
       requested_formats: [],
       excluded_formats: dedupeFormats([
         ...excluded,
@@ -205,12 +273,13 @@ function detectRequestedFormats({ tokens, terms, evidence }) {
     };
   }
   return {
+    textOnly,
     requested_formats: dedupeFormats(requested),
     excluded_formats: dedupeFormats(excluded),
   };
 }
 
-function classifyFormatOccurrence({ tokens, occurrence, evidence }) {
+function classifyFormatOccurrence({ tokens, occurrence, evidence, checkDelivery, conversion }) {
   const start = occurrence.start;
   const end = occurrence.end;
   const before = tokens.slice(Math.max(0, start - 8), start).map(t => t.value);
@@ -218,34 +287,55 @@ function classifyFormatOccurrence({ tokens, occurrence, evidence }) {
   const window = [...before, ...tokens.slice(start, end + 1).map(t => t.value), ...after];
   const beforeText = before.join(" ");
   const afterText = after.join(" ");
-  const negated = before.slice(-4).some(t => LEXICON.negation.map(normalize).includes(t));
+  // A new delivery clause ends a previous negation ("no X, dame Y").
+  const words = checkDelivery ? beforeText.replace(REJECT_FORMAT_RE, "").split(" ") : before;
+  const scope = checkDelivery ? words.slice(words.lastIndexOf("dame") + 1) : words;
+  const negated = scope.slice(-4).some(t => LEXICON.negation.includes(t));
   const generationTerms = new Set([...LEXICON.create, ...LEXICON.export].map(normalize));
   const understandTerms = new Set(LEXICON.understand.map(normalize));
   const localGeneration = before.slice(-4).some(t => generationTerms.has(t));
   const localUnderstanding = before.slice(-6).some(t => understandTerms.has(t));
   const nearBeforeText = before.slice(-5).join(" ");
-  const inputLeadIn = /\b(basado en|basada en|a partir de|desde|datos de|archivo de|del archivo|de la hoja|de los datos|con datos de|usando datos de|segun)\s*(?:un|una|el|la|este|esta|ese|esa|mi|mis)?\s*$/.test(beforeText);
+  const inputLeadIn = /\b(basado en|basada en|a partir de|desde|datos de|archivo de|del archivo|de la hoja|de los datos|con datos de|usando datos de|segun)\s*(?:un|una|el|la|los|las|este|esta|ese|esa|mi|mis)?\s*$/.test(beforeText);
   const input = inputLeadIn
     || /\b(del|de la|de el|este|esta|ese|esa|mi|mis|adjunto|subido|cargado|uploaded|attached|segun)\b/.test(nearBeforeText)
     || /\b(adjunto|subido|cargado|uploaded|attached|anterior)\b/.test(afterText)
     || (localUnderstanding && !localGeneration);
+  const deliveryVerb = FORMAT_DELIVERY_RE.test(beforeText);
+  const destination = FORMAT_DESTINATION_RE.test(nearBeforeText);
+  const converted = conversion?.isDestination?.(beforeText);
+  const namedOutput = converted || deliveryVerb || destination || /\b(?:llamad[oa]|con nombre|named)$/.test(nearBeforeText);
+  const sourceFilename = tokens[start].filename === true && !namedOutput;
+  const supplied = sourceFilename || SUPPLIED_DOCUMENT_RE.test(afterText);
+  const direct = !supplied && deliveryVerb;
+  // "Una presentación sobre Excel" has one deliverable. A later explicit
+  // "y dame un Excel" is a separate occurrence and can still be requested.
+  const source = sourceFilename || FORMAT_TOPIC_RE.test(beforeText) || CONVERSION_TOPIC_RE.test(beforeText)
+    || (inputLeadIn && !deliveryVerb) || (checkDelivery && !direct && (supplied
+    || /\b(?:este|esta|ese|esa|del|de (?:un|una|la|mi))$/.test(nearBeforeText)
+    || (!localGeneration && /\bmi$/.test(nearBeforeText))));
+  const delivery = converted || direct || (checkDelivery && !source && destination);
   const explicitOutput = (!inputLeadIn && /\b(en|como|a|formato)\s+(?:un|una|el|la)?\s*$/.test(nearBeforeText))
     || /\b(exporta|exportar|descarga|descargar|download|entrega|entregar)\b/.test(nearBeforeText)
     || /\b(final|descargable|editable|para descargar|de salida)\b/.test(afterText);
   const output = explicitOutput || localGeneration || ((!input && !negated) && (evidence.create.present || evidence.export.present));
   return {
+    start,
+    end,
+    converted,
+    delivery,
     negated,
+    source,
     input,
     output,
     evidence: window.slice(0, 16),
   };
 }
 
-const NO_SEARCH_RE =
-  /\b(?:sin\s+(?:internet|b[uú]squeda(?:\s+web)?|buscar\s+(?:en\s+)?(?:internet|la\s+web|web)|consultar\s+(?:internet|la\s+web|web)|fuentes|citas|referencias)|no\s+(?:busques?|buscar|uses?\s+internet|consultes?\s+(?:internet|la\s+web|web)))\b/i;
-
 const TEXT_ONLY_RE =
-  /\b(?:solo|solamente|unicamente)\s+(?:texto|respuesta|contenido|explicacion|responde(?:r)?\s+(?:aqui|en\s+el\s+chat))\b|\b(?:solo\s+)?responde(?:me)?\s+(?:aqui|en\s+el\s+chat)\b|\b(?:solo\s+)?(?:aqui|aca)\s+en\s+el\s+chat\b|\brespuesta\s+textual\b|\btexto\s+plano\b|\b(?:sin|no\s+(?:me\s+)?(?:crees?|crear|generes?|generar|hagas?|hacer|entregues?|entregar|produzcas?|producir|adjuntes?|adjuntar))\s+(?:un\s+|una\s+|el\s+|la\s+)?(?:archivo|documento|docx|word|ppt|pptx|powerpoint|power\s+point|presentacion|pdf|excel|xlsx)\b/i;
+  /\b(?:solo|solamente|unicamente)\s+(?:texto|respuesta|contenido|explicacion|responde(?:r)?\s+(?:aqui|en\s+el\s+chat))\b|\b(?:solo\s+)?responde(?:me)?\s+(?:aqui|en\s+el\s+chat)\b|\b(?:solo\s+)?(?:aqui|aca)\s+en\s+el\s+chat\b|\brespuesta\s+textual\b|\btexto\s+plano\b|\bno\s+(?:me\s+)?adjuntes\s+nada\b|\b(?:sin|no|no\s+(?:me\s+)?(?:crees?|crear|generes?|generar|hagas?|hacer|entregues?|entregar|produzcas?|producir|adjuntes?|adjuntar))\s+(?:un\s+|una\s+|el\s+|la\s+|ningun\s+)?(?:archivos?|documentos?|adjuntos?)\b/i;
+const REJECT_FORMAT_RE =
+  /\b(?:sin|no\s+(?:me\s+)?(?:crees?|crear|generes?|generar|hagas?|hacer|entregues?|entregar|produzcas?|producir|adjuntes?|adjuntar))\s+(?:un\s+|una\s+|el\s+|la\s+)?(?:docx|word|ppt|pptx|powerpoint|power\s+point|presentacion|pdf|excel|xlsx)\b/i;
 
 const PRIVATE_FILE_REFERENCE_RE =
   /\b(?:adjunt[oa]s?|subido|cargado|uploaded|attached)\b|\b(?:este|esta|ese|esa|el|la|mi|mis)\s+(?:archivo|documento|pdf|word|docx|excel|xlsx|ppt|pptx)\b|\b(?:archivo|documento|pdf|word|docx|excel|xlsx|ppt|pptx)\s+(?:adjunto|subido|cargado|anterior)\b/i;
@@ -254,16 +344,21 @@ function tokensText(tokens) {
   return tokens.map(t => t.value).join(" ");
 }
 
-function hasExplicitNoSearch(tokens) {
-  return NO_SEARCH_RE.test(tokensText(tokens));
+function hasTextOnlyRequest(raw, analysis) {
+  if (analysis?.context?.has_text_only_directive) return true;
+  const text = normalize(raw);
+  if (TEXT_ONLY_RE.test(text)) return true;
+  if (!REJECT_FORMAT_RE.test(text)) return false;
+  if (analysis?.normalized_request === text && analysis.context?.has_text_only_directive === false) return false;
+  return analyzeRequestTokens({ rawUserRequest: raw }).context.has_text_only_directive;
 }
 
 function hasTextOnlyDirective(tokens) {
-  return TEXT_ONLY_RE.test(tokensText(tokens));
+  return hasTextOnlyRequest(tokensText(tokens));
 }
 
-function hasExplicitPrivateFileReference(tokens) {
-  if (hasTextOnlyDirective(tokens)) return false;
+function hasExplicitPrivateFileReference(tokens, textOnly = hasTextOnlyDirective(tokens)) {
+  if (textOnly) return false;
   return PRIVATE_FILE_REFERENCE_RE.test(tokensText(tokens));
 }
 
@@ -285,15 +380,14 @@ function isContextualFollowup(tokens, conversationHistory = []) {
     || /\b(?:en|como)\s+(?:pdf|word|docx|excel|xlsx|pptx|powerpoint|espanol|ingles)\b/i.test(text);
 }
 
-function buildContext({ tokens, terms, evidence, fileIds, conversationHistory, requestedFormats }) {
+function buildContext({ raw, tokens, terms, evidence, fileIds, conversationHistory, requestedFormats, textOnly }) {
   const hasFiles = Array.isArray(fileIds) && fileIds.length > 0;
   const hasHistoryFiles = Array.isArray(conversationHistory)
     && conversationHistory.slice(-6).some(m => Array.isArray(m?.files) && m.files.length > 0);
-  const noSearch = hasExplicitNoSearch(tokens);
-  const textOnly = hasTextOnlyDirective(tokens);
+  const noSearch = hasNoSearchDirective(raw);
   const freshnessLookup = !noSearch && isFreshnessLookup(tokens);
   const contextualFollowup = isContextualFollowup(tokens, conversationHistory);
-  const explicitPrivateFileReference = hasExplicitPrivateFileReference(tokens);
+  const explicitPrivateFileReference = hasExplicitPrivateFileReference(tokens, textOnly);
   const asksExistingDocumentQuestion = evidence.understand.present
     && (hasFiles || hasHistoryFiles || explicitPrivateFileReference)
     && !textOnly
@@ -472,6 +566,7 @@ module.exports = {
   VERSION,
   FORMAT_DEFINITIONS,
   analyzeRequestTokens,
+  hasTextOnlyRequest,
   INTERNAL: {
     normalize,
     tokenize,

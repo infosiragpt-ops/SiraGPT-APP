@@ -12,7 +12,8 @@ import { toast } from "sonner"
 import { useTranslations } from "next-intl"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { Loader2, Plus, Eye, FileCode2, ListChecks, Plug, Play } from "lucide-react"
-import { codexApi, type CodexAccess, type CodexProject, type CodexRunMetric } from "@/lib/codex/codex-api"
+import { codexApi, type CodexAccess, type CodexProject, type CodexRun, type CodexRunMetric } from "@/lib/codex/codex-api"
+import { authSessionSignal } from "@/lib/authenticated-fetch"
 import { DEFAULT_TIER } from "@/lib/codex/model-tiers"
 import { expandCodexSlashCommand } from "@/lib/codex/slash-commands"
 import { useCodexRun } from "@/lib/codex/use-codex-run"
@@ -24,7 +25,7 @@ import { CheckpointCard } from "./checkpoint-card"
 import { RunSummaryCard, type RunSessionUsage } from "./run-summary-card"
 import { ActionRequiredCard } from "./action-required-card"
 import { ToolPermissionCard } from "./tool-permission-card"
-import { Composer, type ComposerSendPayload } from "./composer"
+import { Composer, MAX_PLAN_CHARS, type ComposerSendPayload, type ComposerSendResult } from "./composer"
 import { BottomTabBar } from "./bottom-tab-bar"
 import { WebTab } from "./web-tab"
 import { ChecklistTab } from "./checklist-tab"
@@ -32,6 +33,7 @@ import { FilesTab } from "./files-tab"
 import { McpServersCard } from "@/components/settings/McpServersCard"
 import { tabsReducer, initialTabsState, type CodexTabId } from "@/lib/codex/workspace-tabs"
 import type { TimelineItem } from "@/lib/codex/timeline-reducer"
+import { planReferences } from "@/lib/codex/plan-input"
 import { buildAppsModePrompt } from "@/lib/code-agent/apps-mode-contract"
 
 // Right-pane tabs on the desktop 3-pane layout (the left pane is always the
@@ -44,14 +46,37 @@ const RIGHT_TABS: { id: CodexTabId; labelKey: string; icon: typeof Eye }[] = [
 ]
 
 
+function projectScope(projectId: string | null, sending = false) {
+  return {
+    projectId, controller: new AbortController(), sending,
+    ready: Promise.resolve(true), runId: null as string | null,
+    files: 0, revision: 0, approving: false, stopping: false, following: false,
+  }
+}
+
+type Scope = ReturnType<typeof projectScope>
+const terminal = (status?: string | null) => ["done", "error", "cancelled"].includes(status || "")
+const mayHaveStarted = (error: unknown) => {
+  const status = Number((error as { status?: number })?.status)
+  return !status || status === 408 || status >= 500
+}
+
 export function CodexAgentPanel({ surface = "code" }: { surface?: "code" | "apps" } = {}) {
   const t = useTranslations("codex")
+  const streamText = useTranslations("codexStream")
   const workspace = useOptionalCodeWorkspace()
+  const storedFolder = useRef(surface === "apps" ? workspace?.activeFolder?.id : undefined).current
   const [access, setAccess] = useState<CodexAccess | null>(null)
   const [projects, setProjects] = useState<CodexProject[] | null>(null)
   const [project, setProject] = useState<CodexProject | null>(null)
-  const [activeRunId, setActiveRunId] = useState<string | null>(null)
+  const [activeRun, setActiveRun] = useState<CodexRun | null>(null)
+  const activeRunId = activeRun?.id ?? null
+  const session = useRef(authSessionSignal()).current
+  const scope = useRef(projectScope(null))
+  const current = useCallback((view: Scope) =>
+    scope.current === view && !view.controller.signal.aborted && !session.aborted, [session])
   const [busy, setBusy] = useState(false)
+  const [draftGeneration, resetDraft] = useReducer((generation: number) => generation + 1, 0)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [filesRefreshNonce, setFilesRefreshNonce] = useState(0)
   const [pendingAutoBuild, setPendingAutoBuild] = useState<{ planRunId: string; tier?: string } | null>(null)
@@ -59,13 +84,39 @@ export function CodexAgentPanel({ surface = "code" }: { surface?: "code" | "apps
   const autoApprovingRef = useRef<Set<string>>(new Set())
   const completedRunRef = useRef<Set<string>>(new Set())
 
-  const { state, status, active, markApproved } = useCodexRun(activeRunId)
+  const { state, status: streamed, continuationId, markApproved, replay, issue } =
+    useCodexRun(activeRunId, project?.id ?? null, activeRun?.mode)
+  const unavailable = issue === "unavailable"
+  const interruption = unavailable || !terminal(activeRun?.status) ? issue : null
+  const status = interruption ? null
+    : terminal(activeRun?.status) ? activeRun?.status ?? null : streamed ?? activeRun?.status ?? null
+  const active = Boolean(activeRun && !interruption && !terminal(status))
+  const showRun = useCallback((view: Scope, run: CodexRun) => {
+    if (!current(view) || !run?.id || run.projectId !== view.projectId) return
+    // A confirmed cancellation can keep the same run id. Discard older
+    // acknowledgements even when they refer to that exact run.
+    view.revision++
+    view.runId = run.id
+    setActiveRun(run)
+    setActivePlanOnly(run.mode === "plan" && run.autoExecute === false)
+  }, [current])
 
   // Session usage accumulator (feature 08, req 9): each run's timeline resets in
   // useCodexRun, so we fold every run's final `run_summary` metric into a
   // panel-level map keyed by runId (idempotent — replays of the same metric are
   // ignored). The session total is the sum of applied costs across all runs.
   const [usageByRun, setUsageByRun] = useState<Record<string, CodexRunMetric>>({})
+  useEffect(() => {
+    if (!interruption) return
+    setPendingAutoBuild(null)
+    if (unavailable) {
+      // Ignore pending receipts and file hydration for an inaccessible run.
+      scope.current.revision++
+      scope.current.files++
+      setUsageByRun({})
+      setPreviewUrl(null)
+    }
+  }, [interruption, unavailable])
   useEffect(() => {
     if (!activeRunId) return
     const summary = state.items.find((it) => it.kind === "summary") as Extract<TimelineItem, { kind: "summary" }> | undefined
@@ -109,10 +160,33 @@ export function CodexAgentPanel({ surface = "code" }: { surface?: "code" | "apps
   // (re)starts THIS project's dev server, then the iframe is remounted to reload.
   const [previewStarting, setPreviewStarting] = useState(false)
   const [previewReloadKey, setPreviewReloadKey] = useState(0)
+  const chooseProject = useCallback((next: CodexProject | null, sending = false) => {
+    // The initial send creates its own project asynchronously. Let the
+    // author keep typing in that draft, but isolate every manual switch.
+    if (!sending || scope.current.projectId !== null) resetDraft()
+    scope.current.controller.abort()
+    const view = projectScope(next?.id ?? null, sending)
+    scope.current = view
+    setActiveRun(null)
+    setPendingAutoBuild(null)
+    setActivePlanOnly(false)
+    setProject(next)
+    setBusy(sending || Boolean(next))
+    setPreviewUrl(next?.previewUrl ?? null)
+    setPreviewStarting(false)
+    setPreviewReloadKey(k => k + 1)
+    setUsageByRun({})
+    return view
+  }, [])
   const syncWorkspaceFiles = useCallback(async () => {
-    if (!project) return
+    const view = scope.current
+    if (!project || !current(view) || view.projectId !== project.id) return
+    const sequence = ++view.files
+    const live = () => current(view) && view.files === sequence
     try {
+      if (!await view.ready || !live()) return
       const paths = await codexApi.listFiles(project.id)
+      if (!live()) return
       const sourcePaths = paths
         .filter((p) => !/(^|\/)(node_modules|\.git|dist|build|\.next)\//.test(p))
         .slice(0, 80)
@@ -126,68 +200,99 @@ export function CodexAgentPanel({ surface = "code" }: { surface?: "code" | "apps
           }
         }),
       )
+      if (!live()) return
       const clean = files.filter((f): f is { path: string; content: string } => Boolean(f))
-      if (clean.length > 0) workspace?.hydrateFiles(clean)
+      if (clean.length > 0 || !sourcePaths.length) {
+        workspace?.hydrateFiles(clean, surface === "apps" ? `codex:${project.id}` : undefined)
+      }
       setFilesRefreshNonce((n) => n + 1)
     } catch {
       /* file sync is best-effort; the Files tab can still refresh manually */
     }
-  }, [project, workspace])
+  }, [current, project, surface, workspace])
 
   const startPreviewPane = useCallback(async () => {
-    if (!project) return
+    const view = scope.current
+    if (!project || !current(view) || view.projectId !== project.id) return
     setPreviewStarting(true)
     try {
       const out = await codexApi.startPreview(project.id)
+      if (!current(view)) return
       setPreviewUrl(out.previewUrl || out.devUrl || out.basePath || null)
       setPreviewReloadKey((k) => k + 1)
       await syncWorkspaceFiles()
     } catch (e: any) {
-      toast.error(e?.message || t("errors.openPreview"))
+      if (current(view)) toast.error(e?.message || t("errors.openPreview"))
     } finally {
-      setPreviewStarting(false)
+      if (current(view)) setPreviewStarting(false)
     }
-  }, [project, syncWorkspaceFiles, t])
+  }, [current, project, syncWorkspaceFiles, t])
 
-  // Approve the plan → create the build run and switch the timeline to it.
-  // The plan card is only marked approved AFTER the build run is created, so a
-  // failed request never leaves the card collapsed-approved with no build run
-  // (req 5: no inconsistent UI state on error). The PlanCard's own busy spinner
-  // covers the in-flight state while we await.
-  const approvePlan = useCallback(async (planRunId = activeRunId, tier?: string) => {
-    if (!project || !planRunId) return
+  // A server-side automatic plan and a manual approval both create one
+  // continuation. Only switch after reading the matching owner/project pair.
+  const follow = useCallback(async (view: Scope, planId: string, buildId?: string | null) => {
+    if (!current(view) || !view.projectId || view.runId !== planId || view.following || view.stopping) return
+    view.following = true
+    const revision = view.revision
     try {
-      // APPS builds must keep running after the browser tab closes / for hours.
+      const rows = buildId
+        ? [await codexApi.getRun(view.projectId, buildId)]
+        : await codexApi.listRuns(view.projectId)
+      if (!current(view) || view.revision !== revision || view.runId !== planId || view.stopping) return
+      const matches = rows.filter(r => r?.mode === "build" && r.projectId === view.projectId &&
+        r.planRunId === planId && (!buildId || r.id === buildId))
+      if (matches.length !== 1) throw new Error("unconfirmed")
+      showRun(view, matches[0])
+    } catch {
+      if (current(view) && view.revision === revision && view.runId === planId && !view.stopping) toast.error(t("errors.recoverRun"))
+    } finally { view.following = false }
+  }, [current, showRun, t])
+
+  const approvePlan = useCallback(async (planRunId = activeRunId, tier?: string) => {
+    const view = scope.current
+    if (!project || !planRunId || !current(view) || view.projectId !== project.id ||
+      view.runId !== planRunId || view.approving || view.stopping || status !== "waiting_approval" ||
+      activeRun?.mode !== "plan") return
+    view.approving = true
+    const revision = view.revision
+    try {
       const build = await codexApi.approvePlan(project.id, planRunId, tier, {
         autoExecute: surface === "apps",
       })
+      if (!current(view) || view.revision !== revision || view.runId !== planRunId || view.stopping) return
+      if (build?.projectId !== project.id || build?.planRunId !== planRunId || build.mode !== "build" || !build.id) {
+        throw new Error("unconfirmed")
+      }
       markApproved()
-      setActiveRunId(build.id)
-    } catch (e: any) {
-      toast.error(e?.message || t("errors.approvePlan"))
-    }
-  }, [activeRunId, markApproved, project, surface, t])
+      showRun(view, build)
+    } catch (error) {
+      if (!current(view) || view.revision !== revision || view.runId !== planRunId || view.stopping) return
+      if (mayHaveStarted(error)) await follow(view, planRunId)
+      else toast.error(t("errors.approvePlan"))
+    } finally { view.approving = false }
+  }, [activeRun, activeRunId, current, follow, markApproved, project, showRun, status, surface, t])
 
   useEffect(() => {
-    if (!pendingAutoBuild || !activeRunId) return
-    if (activeRunId !== pendingAutoBuild.planRunId) return
-    if (status !== "waiting_approval") return
-    if (autoApprovingRef.current.has(activeRunId)) return
+    if (!pendingAutoBuild || !activeRunId || activeRunId !== pendingAutoBuild.planRunId) return
+    if (status !== "waiting_approval" || autoApprovingRef.current.has(activeRunId)) return
     autoApprovingRef.current.add(activeRunId)
     void approvePlan(activeRunId, pendingAutoBuild.tier)
     setPendingAutoBuild(null)
   }, [activeRunId, approvePlan, pendingAutoBuild, status])
 
   useEffect(() => {
-    if (!activeRunId || status !== "done") return
-    if (completedRunRef.current.has(activeRunId)) return
+    const view = scope.current
+    if (!activeRunId || status !== "done" || !current(view) || view.runId !== activeRunId ||
+      view.stopping || view.approving || completedRunRef.current.has(activeRunId)) return
     completedRunRef.current.add(activeRunId)
-    void (async () => {
-      await syncWorkspaceFiles()
-      await startPreviewPane()
-    })()
-  }, [activeRunId, startPreviewPane, status, syncWorkspaceFiles])
+    if (activeRun?.mode === "plan") {
+      void follow(view, activeRunId, continuationId)
+    } else {
+      void startPreviewPane()
+    }
+  }, [activeRun, activeRunId, continuationId, current, follow, startPreviewPane, status])
 
+  const latestPermission = [...state.items].reverse().find(item => item.kind === "tool_permission")
   // Map plan/checkpoint/summary/action_required items to their rich cards.
   function renderCard(item: TimelineItem): React.ReactNode | null {
     switch (item.kind) {
@@ -224,15 +329,36 @@ export function CodexAgentPanel({ surface = "code" }: { surface?: "code" | "apps
         return (
           <ToolPermissionCard
             toolName={item.toolName}
-            humanDescription={item.humanDescription}
             argsPreview={item.argsPreview}
             decision={item.decision}
+            waiting={activeRun?.mode === "build" && status === "waiting_approval" && latestPermission === item}
+            canReview={access?.toolPermissionReview === true}
             onResolve={async (decision) => {
-              if (!activeRunId) return
+              const view = scope.current
+              if (!activeRunId || !project || !current(view) || view.projectId !== project.id ||
+                view.runId !== activeRunId || view.stopping || status !== "waiting_approval" ||
+                latestPermission !== item || (decision === "review" && !access?.toolPermissionReview)) return
+              const revision = view.revision
+              const live = () => current(view) && view.revision === revision && view.runId === activeRunId && !view.stopping
+              const receive = (run: CodexRun) => {
+                if (!live()) return
+                if (run?.id !== activeRunId || run.projectId !== project.id || run.mode !== "build") {
+                  throw new Error("unconfirmed")
+                }
+                showRun(view, run)
+                replay()
+              }
               try {
-                await codexApi.resolveToolPermission(activeRunId, item.permissionId, decision)
-              } catch (error: any) {
-                toast.error(error?.message || "No se pudo resolver el permiso")
+                const run = decision === "review"
+                  ? await codexApi.reviewToolPermission(activeRunId, item.permissionId)
+                  : await codexApi.resolveToolPermission(activeRunId, item.permissionId, decision)
+                receive(run)
+              } catch (error) {
+                if (!live()) return
+                if (mayHaveStarted(error)) {
+                  const fresh = await codexApi.getRun(project.id, activeRunId)
+                  if (fresh?.status && fresh.status !== "waiting_approval") return receive(fresh)
+                }
                 throw error
               }
             }}
@@ -244,67 +370,88 @@ export function CodexAgentPanel({ surface = "code" }: { surface?: "code" | "apps
   }
 
   useEffect(() => {
-    codexApi.access()
-      .then((a) => {
-        setAccess(a)
-        if (!a.enabled || !a.canRun) {
-          setProjects([])
-          return
-        }
-        codexApi.listProjects()
-          .then((list) => {
-            setProjects(list)
-            // Claude Code style: drop the user into a workspace immediately.
-            // Prefer the most recent project; if none exist we'll bootstrap on send.
-            if (!project && list.length > 0) setProject(list[0])
-          })
-          .catch(() => setProjects([]))
-      })
-      .catch(() => {
-        setAccess({ ok: false, enabled: false, canRun: false, allowlistConfigured: false })
+    if (scope.current.controller.signal.aborted) scope.current = projectScope(null)
+    const initial = scope.current
+    const clear = () => {
+      scope.current.controller.abort()
+      setActiveRun(null)
+      setAccess(null)
+      setProjects(null)
+      setProject(null)
+    }
+    if (session.aborted) { clear(); return }
+    session.addEventListener("abort", clear, { once: true })
+    void (async () => {
+      if (!current(initial)) return
+      try {
+        const result = await codexApi.access()
+        if (!current(initial)) return
+        setAccess(result)
+        const list = result.enabled && result.canRun ? await codexApi.listProjects() : []
+        if (!current(initial)) return
+        setProjects(list)
+        // Restore only a selection returned by this account's live API.
+        // Browser state is a hint, never authority to open a project.
+        if (list.length) chooseProject(list.find(row => `codex:${row.id}` === storedFolder) || list[0])
+      } catch {
+        if (!current(initial)) return
+        setAccess(previous => previous || { ok: false, enabled: false, canRun: false, allowlistConfigured: false })
         setProjects([])
-      })
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- bootstrap once on mount
-  }, [])
+      }
+    })()
+    return () => {
+      session.removeEventListener("abort", clear)
+      scope.current.controller.abort()
+    }
+  }, [chooseProject, current, session, storedFolder])
 
-  // Pick the most recent active/last run for the selected project.
   useEffect(() => {
-    if (!project) return
-    setPreviewUrl(project.previewUrl ?? null)
-    upsertCodexProject({ id: codexIdForProject(project.id), name: project.name, kind: "project" })
-    workspace?.switchCodexWorkspace({ id: codexIdForProject(project.id), name: project.name, kind: "project", projectId: project.id }).catch(() => {})
-    codexApi.listRuns(project.id).then((runs) => {
-      if (runs.length) setActiveRunId(runs[0].id)
-    }).catch(() => {})
+    const view = scope.current
+    if (!project || !current(view) || view.projectId !== project.id) return
+    const id = surface === "apps" ? `codex:${project.id}` : codexIdForProject(project.id)
+    const identity = { id, name: project.name, kind: "project" as const }
+    // The authenticated provider adds an app to its owner's recent projects
+    // only after the backend confirms the requested CodexProject.
+    if (surface !== "apps") upsertCodexProject(identity)
+    view.ready = workspace?.switchCodexWorkspace({
+      ...identity, projectId: project.id, signal: view.controller.signal,
+    }).then(() => current(view), () => false) ?? Promise.resolve(true)
+    if (!view.sending) {
+      codexApi.listRuns(project.id).then(rows => {
+        if (!current(view) || view.runId || view.sending) return
+        const own = rows.filter(r => r?.id && r.projectId === project.id)
+        const latest = own.find(r => !terminal(r.status)) || own[0]
+        if (latest) showRun(view, latest)
+      }).catch(() => {}).finally(() => { if (current(view) && !view.sending) setBusy(false) })
+    }
     void syncWorkspaceFiles()
+    // The workspace provider rerenders as it loads files. Never bootstrap
+    // this selection a second time from its own hydration.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project?.id])
-
-  async function createProject(nameHint?: string, opts?: { manageBusy?: boolean }): Promise<CodexProject | null> {
-    const manageBusy = opts?.manageBusy !== false
-    if (manageBusy) setBusy(true)
+  async function createProject(nameHint?: string, sending = false) {
+    const view = scope.current
+    if (!current(view) || (view.sending && !sending)) return null
+    view.sending = true
+    setBusy(true)
     try {
       const defaultName = t(surface === "apps" ? "panel.defaultAppName" : "panel.defaultProjectName", {
         n: (projects?.length || 0) + 1,
       })
       const p = await codexApi.createProject(nameHint?.trim() || defaultName)
-      setProjects((cur) => [p, ...(cur || [])])
-      setProject(p)
-      return p
-    } catch (e: any) {
-      toast.error(e?.message || t("errors.createProject"))
+      if (!current(view)) return null
+      if (!p?.id) throw new Error("unconfirmed")
+      setProjects(cur => [p, ...(cur || [])])
+      return { target: p, view: chooseProject(p, sending) }
+    } catch {
+      if (current(view)) toast.error(t("errors.createProject"))
       return null
     } finally {
-      if (manageBusy) setBusy(false)
+      if (current(view)) { view.sending = false; setBusy(false) }
     }
   }
-
-  function buildAutonomousPrompt(fullPrompt: string): string {
-    // Single source of truth for APPS durability + Claude Code / Codex parity.
-    const base = buildAppsModePrompt(fullPrompt)
-    if (surface !== "apps") return base
-    return [
-      base,
-      "",
+  function buildAutonomousPrompt(request: string, references: string): string {
+    const instructions = surface === "apps" ? [
       "ORQUESTACIÓN CLAUDE CODE / CURSOR / CODEX:",
       "- Explora el workspace con list/read/glob/grep antes de escribir (nunca asumas el árbol).",
       "- Prefiere edit quirúrgico sobre reescritura total cuando el archivo ya existe.",
@@ -312,52 +459,80 @@ export function CodexAgentPanel({ surface = "code" }: { surface?: "code" | "apps
       "- Usa subagentes en paralelo cuando las tareas no dependan entre sí (frontend_builder + backend_engineer + db_architect).",
       "- Cierra con qa_reviewer/debugger si typecheck o preview fallan; no declares éxito sin evidencia.",
       "- Entrega como Claude Code: archivos, checks, preview URL y riesgos reales pendientes.",
-    ].join("\n")
+    ].join("\n") : ""
+    return buildAppsModePrompt(request, [instructions, references])
   }
 
   // A composer send starts with a real plan run. In APPS default mode the plan
   // auto-approves into build when ready; Plan mode stops at the plan card.
   // If there is no project yet (first visit), bootstrap one automatically —
   // Claude Code never asks you to "create a folder" before the first prompt.
-  async function send(payload: ComposerSendPayload) {
-    const attachText = payload.attachments.map((a) => `--- ${a.name} ---\n${a.content}`).join("\n\n")
+  async function send(payload: ComposerSendPayload): Promise<ComposerSendResult> {
+    let view = scope.current
+    if (!current(view) || busy || active || interruption || view.sending || view.stopping) return "not-started"
     const expanded = expandCodexSlashCommand(payload.prompt)
-    const fullPrompt = [attachText, expanded.prompt].filter(Boolean).join("\n\n").trim()
-    if (!fullPrompt) return
+    const references = planReferences(payload.attachments)
+    if (!expanded.prompt && !references) return "not-started"
+    const request = expanded.prompt || "Revisa el contenido y prepara un plan para mi aprobación. Espera mi confirmación para construir."
+    const planPrompt = buildAutonomousPrompt(request, references)
+    if (planPrompt.length > MAX_PLAN_CHARS) {
+      toast.error(t("composer.planTooLong", { count: planPrompt.length - MAX_PLAN_CHARS }))
+      return "not-started"
+    }
 
+    view.sending = true
     setBusy(true)
     try {
       let target = project
       if (!target) {
-        // Derive a short app name from the first meaningful words of the prompt.
-        const hint = fullPrompt
-          .replace(/\s+/g, " ")
-          .slice(0, 48)
-          .replace(/[.,;:!?]+$/g, "")
-          .trim()
-        target = await createProject(hint || undefined, { manageBusy: false })
-        if (!target) return
+        // Attachments are project inputs, never a source of project titles.
+        const hint = payload.prompt.replace(/\s+/g, " ").slice(0, 48).replace(/[.,;:!?]+$/g, "").trim()
+        const created = await createProject(hint || undefined, true)
+        if (!created) return "not-started"
+        view = created.view
+        target = created.target
       }
-      const run = await codexApi.createRun(target.id, {
-        mode: "plan",
-        prompt: buildAutonomousPrompt(fullPrompt),
-        tier: payload.tier,
-        // APPS: durable multi-hour execution (plan auto-continues into build).
-        autoExecute: surface === "apps",
-      })
+      if (!current(view) || view.projectId !== target.id) return
+      const projectId = target.id
+      const clientRequestId = surface === "apps" && access?.planReceipts ? globalThis.crypto.randomUUID() : undefined
+      const valid = (row: CodexRun) => Boolean(row?.id && row.projectId === projectId && row.mode === "plan" &&
+        (!clientRequestId || row.clientRequestId === clientRequestId) && !(payload.planOnly && row.autoExecute))
+      let run: CodexRun
+      try {
+        run = await codexApi.createRun(projectId, {
+          mode: "plan",
+          prompt: planPrompt,
+          tier: payload.tier,
+          autoExecute: surface === "apps" && !payload.planOnly,
+          ...(clientRequestId ? { clientRequestId } : {}),
+        })
+        if (!valid(run)) throw new Error("unconfirmed")
+      } catch (error) {
+        if (!current(view)) return
+        if (!mayHaveStarted(error)) throw error
+        // A disconnected POST may already be running. Reconcile only its
+        // own receipt, without guessing from prompt text or launching again.
+        const receipts = clientRequestId ? (await codexApi.listRuns(projectId).catch(() => [])).filter(valid) : []
+        if (!current(view)) return
+        if (receipts.length !== 1) { toast.error(t("errors.recoverRun")); return "unconfirmed" }
+        run = receipts[0]
+      }
+      if (!current(view)) return
+      showRun(view, run)
       setActivePlanOnly(payload.planOnly)
-      if (!payload.planOnly) setPendingAutoBuild({ planRunId: run.id, tier: payload.tier })
-      else setPendingAutoBuild(null)
-      setActiveRunId(run.id)
-      // After starting a build, surface the Preview tab so the user sees progress + result.
+      setPendingAutoBuild(!payload.planOnly && !run.autoExecute
+        ? { planRunId: run.id, tier: payload.tier } : null)
       if (surface === "apps" && !payload.planOnly) setRightTab("preview")
-    } catch (e: any) {
-      toast.error(e?.message || t("errors.startRun"))
+    } catch (error) {
+      if (current(view)) {
+        if (mayHaveStarted(error)) { toast.error(t("errors.recoverRun")); return "unconfirmed" }
+        toast.error(t("errors.startRun"))
+        return "not-started"
+      }
     } finally {
-      setBusy(false)
+      if (current(view)) { view.sending = false; setBusy(false) }
     }
   }
-
   async function sendStarter(prompt: string) {
     // APPS product builds need the strongest available model tier by default.
     await send({
@@ -369,10 +544,33 @@ export function CodexAgentPanel({ surface = "code" }: { surface?: "code" | "apps
   }
 
   async function stop() {
-    if (!activeRunId || !active) return
-    try { await codexApi.cancelRun(activeRunId) } catch (e: any) { toast.error(e?.message || t("errors.stopRun")) }
+    const view = scope.current
+    if (!active || !project || !activeRun || !current(view) || view.stopping || view.runId !== activeRun.id) return
+    const root = activeRun.planRunId || activeRun.id
+    view.stopping = true
+    setPendingAutoBuild(null)
+    setBusy(true)
+    try {
+      let rows: CodexRun[]
+      try {
+        rows = (await codexApi.cancelRunFamily(root)).runs
+      } catch (error) {
+        if (!current(view) || !mayHaveStarted(error)) throw error
+        rows = await codexApi.listRuns(project.id)
+      }
+      if (!current(view) || view.runId !== activeRun.id) return
+      const family = rows.filter(row => row?.projectId === project.id && (row.id === root || row.planRunId === root))
+      const latest = family.find(row => row.mode === "build") || family.find(row => row.id === root)
+      if (!latest || !terminal(latest.status) || family.some(row => !terminal(row.status))) {
+        throw new Error("unconfirmed")
+      }
+      showRun(view, latest)
+    } catch {
+      if (current(view)) toast.error(t("errors.stopRun"))
+    } finally {
+      if (current(view)) { view.stopping = false; setBusy(false) }
+    }
   }
-
   if (access === null || projects === null) {
     return <div className="flex h-full items-center justify-center text-sm text-muted-foreground"><Loader2 className="mr-2 h-4 w-4 animate-spin" /> {t("panel.loading")}</div>
   }
@@ -449,7 +647,7 @@ export function CodexAgentPanel({ surface = "code" }: { surface?: "code" | "apps
   const agentView = (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex min-h-0 flex-1 flex-col">
-        {activeRunId ? (
+        {unavailable ? null : activeRunId ? (
           <CodexRunTimeline state={state} cardRenderer={renderCard} runId={activeRunId} />
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center gap-5 overflow-y-auto px-6 py-8">
@@ -495,7 +693,8 @@ export function CodexAgentPanel({ surface = "code" }: { surface?: "code" | "apps
       </div>
       {/* Composer always enabled: first send auto-creates the workspace (Claude Code ergonomics). */}
       <Composer
-        disabled={false}
+        key={draftGeneration}
+        disabled={Boolean(interruption)}
         busy={busy}
         active={active}
         showPlanToggle
@@ -519,6 +718,7 @@ export function CodexAgentPanel({ surface = "code" }: { surface?: "code" | "apps
   )
 
   const tabContent = (tab: CodexTabId): React.ReactNode => {
+    if (unavailable && tab !== "agent") return null
     switch (tab) {
       case "preview":
       case "web":
@@ -542,7 +742,7 @@ export function CodexAgentPanel({ surface = "code" }: { surface?: "code" | "apps
         <select
           className="ml-2 rounded-md border border-white/10 bg-white/5 px-2 py-1 text-xs"
           value={project?.id || ""}
-          onChange={(e) => setProject(projects.find((p) => p.id === e.target.value) || null)}
+          onChange={(e) => chooseProject(projects.find((p) => p.id === e.target.value) || null)}
         >
           <option value="">{t("panel.selectProject")}</option>
           {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
@@ -558,6 +758,17 @@ export function CodexAgentPanel({ surface = "code" }: { surface?: "code" | "apps
         {status && <span className="rounded-full bg-white/5 px-2 py-0.5 text-[10px] uppercase tracking-wide text-zinc-400">{status}</span>}
       </header>
 
+      {interruption && (
+        <div role="status" className="flex flex-wrap items-center gap-2 border-b border-amber-400/25 bg-amber-400/10 px-3 py-2 text-sm text-amber-100">
+          <span className="min-w-0 flex-1">{streamText(unavailable ? "runUnavailable" :
+            interruption === "checking" ? "checkingRun" : "streamInterrupted")}</span>
+          {interruption === "uncertain" && (
+            <button type="button" onClick={replay} className="min-h-11 rounded border border-current px-3 font-medium">
+              {streamText("readProgress")}
+            </button>
+          )}
+        </div>
+      )}
       {isMobile ? (
         <div className="flex min-h-0 flex-1 flex-col">{tabContent(activeTab)}</div>
       ) : (

@@ -355,3 +355,15 @@ test('a second "cannot" after the push is respected (no infinite nudging)', asyn
   assert.match(out.summary, /no tiene columna/);
   assert.equal(client.calls.length, 2);
 });
+
+test('summary uses the verified page counts, including the Spanish singular, without asserting an unmeasured layout', () => {
+  const summary = (pagesBefore, pagesAfter) => buildUserSummary({
+    filename: 'Plan.docx', changes: [], verification: { report: { pagesBefore, pagesAfter } },
+  });
+  assert.match(summary(1, 1), /conserva 1 página, igual que el original/);
+  assert.match(summary(3, 3), /conserva 3 páginas, igual que el original/);
+  assert.match(summary(3, 1), /de 3 páginas a 1 página\./);
+  assert.match(summary(0, 2), /tiene 2 páginas\./);
+  assert.doesNotMatch(summary(undefined, undefined), /página/);
+  assert.doesNotMatch(summary(1, 1), /página\(s\)|diseño.*sin alterar/);
+});

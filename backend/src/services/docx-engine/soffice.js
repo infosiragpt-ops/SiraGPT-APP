@@ -71,9 +71,12 @@ async function docxToDoc(buffer) {
 }
 
 async function pdfInfo(pdfBuffer) {
-  const pdfParse = require('pdf-parse/lib/pdf-parse.js');
-  const parsed = await pdfParse(pdfBuffer);
-  return { pages: parsed.numpages || 0, text: String(parsed.text || '') };
+  // Read modern LibreOffice cross-reference streams and retain individual
+  // page text so a year on page two cannot masquerade as a cover date.
+  const { inspectPdf } = require('../doc-agent/pdf-output-validation');
+  const pages = await inspectPdf(pdfBuffer, { withText: true });
+  const pageTexts = pages.map((page) => page.items.map((item) => item.text).join(' '));
+  return { pages: pages.length, text: pageTexts.join('\n'), pageTexts };
 }
 
 module.exports = { sofficeAvailable, renderDocxToPdf, docToDocx, docxToDoc, pdfInfo };

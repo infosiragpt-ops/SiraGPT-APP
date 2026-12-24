@@ -68,15 +68,100 @@ function pickHeuristicQuestion(analysis) {
   return null;
 }
 
+function clampScore(s) {
+  if (typeof s !== "number" || !Number.isFinite(s)) return 0;
+  if (s < 0) return 0;
+  if (s > 1) return 1;
+  return s;
+}
+
+// Score that drives the low / gray-zone decision (and therefore whether the
+// LLM judge is consulted). The task contract's score is the calibrated one;
+// the token-level score sits at ~0.62 for almost every ordinary prompt, so
+// using it here would send nearly every turn to the judge (latency + cost).
 function readScore(analysis) {
   const contractScore = analysis?.contract?.ambiguity_score;
   const s = typeof contractScore === "number" && Number.isFinite(contractScore)
     ? contractScore
     : analysis?.request_intelligence?.ambiguity_score;
-  if (typeof s !== "number" || !Number.isFinite(s)) return 0;
-  if (s < 0) return 0;
-  if (s > 1) return 1;
-  return s;
+  return clampScore(s);
+}
+
+// Score that may ESCALATE straight to a clarifying question. The contract
+// score only takes the values {0.12, 0.15, 0.3, 0.45, 0.85, 1}, so it never
+// flags a vague one-liner ("excel", "hazme uno", "un plan", "dame ideas"),
+// while the token-level analysis does (0.85 for bare 1-3 token requests
+// without files). Taking the max for the high threshold restores those asks
+// without touching the gray zone.
+function readEscalationScore(analysis) {
+  const scores = [analysis?.contract?.ambiguity_score, analysis?.request_intelligence?.ambiguity_score]
+    .filter((v) => typeof v === "number" && Number.isFinite(v))
+    .map(clampScore);
+  return scores.length ? Math.max(...scores) : 0;
+}
+
+// A BARE request has nothing to answer about yet: a deliverable or a generic
+// verb with no topic («excel», «un plan», «dame ideas», «hazlo ya»), one of
+// the vague formulas below, or input with no content («?», «123», «NULL»).
+// Only bare requests may escalate on the token score: that score is 0.85 for
+// ANY prompt under 3 tokens, so without this gate «buen día», «thank you»,
+// «2+2» or «explícame recursión» were answered with a clarifying question.
+const BARE_DELIVERABLES = new Set([
+  'informe', 'informes', 'reporte', 'reportes', 'documento', 'documentos', 'doc', 'word', 'excel', 'pdf',
+  'ppt', 'pptx', 'powerpoint', 'presentacion', 'presentaciones', 'diapositivas', 'slides', 'plan', 'planes',
+  'resumen', 'resumenes', 'tabla', 'tablas', 'grafico', 'graficos', 'imagen', 'imagenes', 'foto', 'fotos',
+  'logo', 'logos', 'video', 'videos', 'cancion', 'canciones', 'musica', 'audio', 'idea', 'ideas', 'lista',
+  'listas', 'contenido', 'material', 'texto', 'textos', 'articulo', 'ensayo', 'carta', 'correo', 'email',
+  'mensaje', 'codigo', 'script', 'app', 'aplicacion', 'pagina', 'web', 'landing', 'sitio', 'report',
+  'document', 'presentation', 'chart', 'image', 'picture', 'song', 'list', 'content', 'text', 'essay',
+  'letter', 'code', 'page', 'website', 'site', 'summary', 'table', 'spreadsheet', 'deck',
+]);
+const BARE_VERBS = new Set([
+  'haz', 'hazme', 'hazlo', 'hazla', 'hacer', 'hacelo', 'hace', 'crea', 'creame', 'crealo', 'crear', 'genera',
+  'generame', 'generalo', 'generar', 'dame', 'damelo', 'quiero', 'necesito', 'prepara', 'preparame',
+  'preparalo', 'preparala', 'escribe', 'escribeme', 'redacta', 'redactame', 'arma', 'armame', 'elabora',
+  'elaborame', 'manda', 'mandame', 'pasame', 'make', 'create', 'give', 'write', 'generate', 'need', 'want',
+  'build', 'do',
+]);
+const BARE_FILLERS = new Set([
+  'un', 'una', 'unos', 'unas', 'el', 'la', 'los', 'las', 'lo', 'algo', 'uno', 'eso', 'esto', 'ese', 'esa',
+  'que', 'de', 'del', 'para', 'con', 'por', 'favor', 'porfa', 'me', 'mi', 'ya', 'ahora', 'rapido', 'pls',
+  'plz', 'please', 'a', 'an', 'the', 'some', 'something', 'one', 'it', 'me', 'now',
+]);
+const BARE_JUNK = new Set(['null', 'undefined', 'none', 'nan', 'test', 'asdf', 'xxx']);
+
+function looksLikeUnintelligiblePrompt(promptText) {
+  const s = String(promptText || '').trim();
+  if (!s) return false;
+  if (/\d\s*[-+*/^%=]\s*\d/.test(s)) return false;
+  const norm = s.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '');
+  if (!/[a-z0-9]/i.test(norm)) return true;
+  const words = norm.split(/\s+/).filter(Boolean);
+  if (words.length > 3) return false;
+  return words.every((w) => {
+    const letters = w.replace(/[^a-z]/g, '');
+    if (letters.length < 4) return false;
+    if (/^(.)\1{3,}$/.test(letters)) return true;
+    if (!/[aeiou]/.test(letters) && letters.length >= 5 && !/^(?:rhythm|myths?|crypts?|glyphs?|nymphs?|lynch|synths?|psych|trysts?)$/.test(letters)) return true;
+    if (/^(?:asdf|sdfg|dfgh|fghj|ghjk|hjkl|qwer|wert|erty|zxcv|xcvb|cvbn)/.test(letters)) return true;
+    return false;
+  });
+}
+
+function isBareRequest(promptText) {
+  const text = String(promptText || '').trim();
+  if (!text) return false;
+  if (looksLikeUnintelligiblePrompt(text)) return true;
+  if (looksLikeVagueRequest(text)) return true;
+  const norm = text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '');
+  if (!/\p{L}/u.test(norm)) {
+    // «?», «...», «123» carry no request; «2+2» or «15*3» is a computation.
+    return !/\d\s*[-+*/x^%=]\s*\d/.test(norm);
+  }
+  const words = norm.match(/[\p{L}\p{N}]+/gu) || [];
+  if (!words.length || words.length > 6) return false;
+  return words.every((word) => BARE_DELIVERABLES.has(word) || BARE_VERBS.has(word)
+    || BARE_FILLERS.has(word) || BARE_JUNK.has(word));
 }
 
 // PR-12: detección de peticiones vagas para fallback determinista
@@ -98,7 +183,13 @@ function looksLikeVagueRequest(promptText) {
   // Resto de heurísticas requieren prompt cortish (filtra detalle largo)
   if (!isShortish) return null;
   // 1. Acciones genéricas sin objeto concreto
-  if (/^(?:algo|cualquier(?:a)?\s+cosa|lo\s+que\s+sea|haz(?:me)?\s+algo|hazme\s+uno|dame\s+uno)\b/.test(t)) {
+  if (
+    /^(?:algo|cualquier(?:a)?\s+cosa|lo\s+que\s+sea|haz(?:me)?\s+algo|hazme\s+uno|dame\s+uno)\b/.test(t)
+    || (
+      /^(?:por\s+favor\s+)?(?:crea(?:me)?|genera(?:me)?|haz(?:me)?|prepara(?:me)?|arma(?:me)?|necesito|quiero)\s+(?:algo|una?\s+(?:cosa|material|contenido))\b/.test(t)
+      && !/\b(?:word|docx?|excel|xlsx?|ppt|pptx?|powerpoint|presentaci[oó]n|pdf|imagen|foto|logo|video|audio|voz|canci[oó]n|m[uú]sica|c[oó]digo|web|app)\b/.test(t)
+    )
+  ) {
     return "generic_action";
   }
   // 2. Verbos de transformación sin fuente
@@ -136,9 +227,15 @@ function withTimeout(promise, ms) {
 async function triageIntent({ analysis, prompt, recentTurns = [], judge, options = {} } = {}) {
   const cfg = { ...DEFAULTS, ...options };
   const score = readScore(analysis);
+  // With prior turns a terse message is usually an ANSWER ("resumen" after
+  // "¿qué necesitas de la tesis?"): the token-level score ignores history, so
+  // it may only escalate on a fresh conversation.
+  const hasHistory = Array.isArray(recentTurns) && recentTurns.length > 0;
+  const promptText = String(prompt || "").trim();
+  // Only a bare request («excel», «un plan») may escalate on the token score.
+  const escalationScore = hasHistory || !isBareRequest(promptText) ? score : readEscalationScore(analysis);
   const needsFlag = Boolean(analysis?.needs_clarification);
   const heuristicQ = pickHeuristicQuestion(analysis);
-  const promptText = String(prompt || "").trim();
 
   if (!promptText) {
     return { action: "execute", reason: "empty_prompt", source: "skip", score };
@@ -179,9 +276,29 @@ async function triageIntent({ analysis, prompt, recentTurns = [], judge, options
     return { action: "execute", reason: "cjk_question", source: "heuristic_override", score };
   }
 
+  // Unintelligible / keyboard-smash input on a fresh chat → ask immediately
+  // instead of guessing or fabricating an answer.
+  if (!hasHistory && looksLikeUnintelligiblePrompt(promptText)) {
+    return {
+      action: "ask",
+      question: "No entendí bien tu petición. ¿Me puedes explicar con un poco más de detalle qué necesitas?",
+      reason: "unintelligible_prompt",
+      source: "heuristic",
+      score: Math.max(score, 0.9),
+    };
+  }
+
   // High-confidence ambiguity → ask immediately with heuristic question.
-  if (needsFlag || score >= cfg.highThreshold) {
+  if (needsFlag || escalationScore >= cfg.highThreshold) {
     const built = tryBuildOptions(analysis, promptText, recentTurns);
+    // A server-verified coding request already has a delivery target. This
+    // applies only to the envelope's generic format question. Keep specific
+    // missing-input or disambiguation options, including the request brief.
+    const policy = analysis?.cira_task_envelope?.clarification_policy;
+    if (cfg.codingDelivery === true && policy?.question_kind === "delivery_format"
+      && policy.questions?.length === 1 && (!built || built.source === "canonical_fallback")) {
+      return { action: "execute", reason: "coding_delivery_resolved", source: "heuristic_override", score };
+    }
     const baseQuestion = built?.question || heuristicQ;
     const question = normalizeQuestion(
       baseQuestion,
@@ -193,7 +310,7 @@ async function triageIntent({ analysis, prompt, recentTurns = [], judge, options
         question,
         reason: needsFlag ? "envelope_needs_clarification" : "ambiguity_score_high",
         source: "heuristic",
-        score,
+        score: Math.max(score, escalationScore),
       };
       if (built && built.options && built.options.length > 0) {
         out.options = built.options;
@@ -289,5 +406,5 @@ module.exports = {
   isShortChitchatPrompt,
   DEFAULTS,
   // exposed for tests
-  _internal: { normalizeQuestion, pickHeuristicQuestion, readScore, withTimeout, looksLikeVagueRequest },
+  _internal: { normalizeQuestion, pickHeuristicQuestion, readScore, withTimeout, looksLikeVagueRequest, isBareRequest },
 };

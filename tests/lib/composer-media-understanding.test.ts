@@ -91,13 +91,12 @@ describe("isMediaUnderstandingTurn — phrasing × attachment", () => {
   }
 
   it("covers the audited breakers that classify as video generation or Voz", () => {
-    // The fast path still says «video» for these; the media turn wins first.
     for (const phrase of ["quiero la transcripción de este video", "hazme subtítulos srt de este video", "transcribe el video y hazme un resumen"]) {
-      expect(classifyIntentFastPath(phrase)).toBe("video")
+      expect(classifyIntentFastPath(phrase)).not.toBe("video")
       expect(route(phrase, [VIDEO])).toBe("media_task")
     }
     // «dame … audio» used to flip Voz and read the prompt aloud.
-    expect(detectComposerAutoMode("dame la transcripción del audio")?.mode).toBe("voice")
+    expect(detectComposerAutoMode("dame la transcripción del audio")?.mode).not.toBe("voice")
     expect(route("dame la transcripción del audio", [AUDIO])).toBe("media_task")
   })
 

@@ -18,7 +18,17 @@ const transcriptFormat = require('./media-transcript-format');
 const QUEUE_NAME = 'siragpt-media-transcription';
 const SHORT_QUEUE_NAME = 'siragpt-media-transcription-short';
 const ATTEMPTS = 3;
-const CONCURRENCY = 2;
+// Long-lane concurrency per process: the floor the autoscaler starts from
+// (SIRAGPT_MEDIA_CONCURRENCY) and the ceiling it may grow to while recordings
+// wait and a cloud provider has free capacity (SIRAGPT_MEDIA_MAX_CONCURRENCY).
+// The engine admits those extra jobs through its cloud pool
+// (TRANSCRIBE_CLOUD_CONCURRENCY); its two shared CPU slots do not grow.
+const CONCURRENCY = clampInt(process.env.SIRAGPT_MEDIA_CONCURRENCY, 2, 1, 16);
+const MAX_CONCURRENCY = Math.max(CONCURRENCY, clampInt(process.env.SIRAGPT_MEDIA_MAX_CONCURRENCY, 8, 1, 32));
+const AUTOSCALE_DEFAULTS = Object.freeze({ queueDepth: 1, step: 2, scaleDownMs: 120_000, intervalMs: 15_000 });
+// Remote (R2) recordings are downloaded to scratch before the cut. Stale
+// scratch (a crash mid-download) older than this is removed at worker start.
+const SCRATCH_STALE_MS = 24 * 3600 * 1000;
 const SHORT_CONCURRENCY = Math.min(4, Math.max(1, positiveMs(process.env.SIRAGPT_MEDIA_SHORT_CONCURRENCY, 1)));
 const SHORT_LANE_MAX_SEC = positiveMs(process.env.SIRAGPT_MEDIA_SHORT_LANE_MAX_SEC, 15 * 60);
 // The enqueue-time duration probe is a format header read (ffprobe, no
@@ -138,6 +148,91 @@ function pendingMediaWhere(nowMs, graceMs = 120000) {
 function positiveMs(value, fallback) {
   const n = Number.parseInt(value, 10);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function clampInt(value, fallback, min, max) {
+  const n = Number.parseInt(value, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function getMediaAutoscalerConfig(env = process.env) {
+  const floor = clampInt(env.SIRAGPT_MEDIA_CONCURRENCY, 2, 1, 16);
+  const ceiling = Math.max(floor, clampInt(env.SIRAGPT_MEDIA_MAX_CONCURRENCY, 8, 1, 32));
+  return {
+    enabled: ceiling > floor && String(env.SIRAGPT_MEDIA_AUTOSCALE || '') !== '0',
+    floor,
+    ceiling,
+    scaleUpThreshold: clampInt(env.SIRAGPT_MEDIA_AUTOSCALE_QUEUE_DEPTH, AUTOSCALE_DEFAULTS.queueDepth, 1, 1000),
+    scaleUpStep: clampInt(env.SIRAGPT_MEDIA_AUTOSCALE_STEP, AUTOSCALE_DEFAULTS.step, 1, 16),
+    scaleDownAfterMs: positiveMs(env.SIRAGPT_MEDIA_AUTOSCALE_SCALE_DOWN_MS, AUTOSCALE_DEFAULTS.scaleDownMs),
+    intervalMs: Math.max(5_000, positiveMs(env.SIRAGPT_MEDIA_AUTOSCALE_INTERVAL_MS, AUTOSCALE_DEFAULTS.intervalMs)),
+  };
+}
+
+/**
+ * Next long-lane concurrency (pure). Grows by `scaleUpStep` while at least
+ * `scaleUpThreshold` recordings wait AND a cloud provider is usable
+ * (`cloudReady`: a key not in cooldown and not paused — a pool merely full
+ * with our own traffic still counts), never above the ceiling. Without a
+ * usable cloud provider (local engines only) it returns to the floor at once:
+ * whisper.cpp is CPU-bound and the engine's shared slots already bound it.
+ * With nothing waiting it returns to the floor after `scaleDownAfterMs` of quiet.
+ */
+function nextMediaAutoscalerTarget({ depth, current, busySinceMs, now, config, cloudReady }) {
+  const floor = config.floor;
+  if (!cloudReady) {
+    return { target: floor, changed: current !== floor, busySinceMs: depth > 0 ? now : busySinceMs };
+  }
+  if (depth >= config.scaleUpThreshold) {
+    const target = Math.min(config.ceiling, Math.max(floor, current + config.scaleUpStep));
+    return { target, changed: target !== current, busySinceMs: now };
+  }
+  if (depth > 0) return { target: current, changed: false, busySinceMs: now };
+  const quietForMs = busySinceMs == null ? Infinity : now - busySinceMs;
+  if (current > floor && quietForMs >= config.scaleDownAfterMs) {
+    return { target: floor, changed: true, busySinceMs: null };
+  }
+  return { target: current, changed: false, busySinceMs };
+}
+
+/**
+ * Where remote recordings are downloaded before the cut: SIRAGPT_MEDIA_SCRATCH_DIR,
+ * else `<UPLOAD_DIR>/.media-scratch` (the data volume, never served: a
+ * dot-prefixed path), else the OS temp dir.
+ */
+function mediaScratchRoot(env = process.env) {
+  const explicit = String(env.SIRAGPT_MEDIA_SCRATCH_DIR || '').trim();
+  if (explicit) return explicit;
+  const uploads = String(env.UPLOAD_DIR || '').trim();
+  return uploads ? path.join(uploads, '.media-scratch') : os.tmpdir();
+}
+
+async function ensureScratchRoot(root) {
+  try {
+    await fs.promises.mkdir(root, { recursive: true });
+    return root;
+  } catch (_) {
+    return os.tmpdir();
+  }
+}
+
+/** Remove `sira-media-*` scratch directories older than SCRATCH_STALE_MS (a crash mid-download). Best-effort. */
+async function sweepMediaScratch({ root = mediaScratchRoot(), now = Date.now(), staleMs = SCRATCH_STALE_MS } = {}) {
+  let removed = 0;
+  let entries = [];
+  try { entries = await fs.promises.readdir(root, { withFileTypes: true }); } catch (_) { return removed; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith('sira-media-')) continue;
+    const full = path.join(root, entry.name);
+    try {
+      const stat = await fs.promises.stat(full);
+      if (now - stat.mtimeMs < staleMs) continue;
+      await fs.promises.rm(full, { recursive: true, force: true });
+      removed++;
+    } catch (_) { /* best-effort */ }
+  }
+  return removed;
 }
 
 function checkpointRoot(env = process.env) {
@@ -313,6 +408,17 @@ function hasTranscript(file) {
 // retry re-runs only the missing segments (the checkpoints are kept).
 const PARTIAL_PREFIX = 'Parcial:';
 const RETRYING_PARTIAL = 'Reintentando los tramos sin transcribir…';
+// «Detener» on a handed-off transcription. The row reads `failed` with this
+// note: nothing re-queues it on its own, and asking for it again resumes
+// from its checkpoints (media-batch treats it as retryable).
+const CANCELLED_NOTE = 'Transcripción detenida. Pídela de nuevo para retomarla donde quedó.';
+// How long a re-request after «Detener» waits for the stopped job to settle.
+const STOPPED_JOB_SETTLE_MS = 5000;
+
+/** The user stopped this recording's transcription («Detener»). */
+function isUserCancelledRow(row) {
+  return Boolean(row && row.processingStage === 'failed' && row.processingError === CANCELLED_NOTE);
+}
 // Below this length a timestamped layout is noise («[00:00] hola»); a voice
 // note keeps its plain text.
 const TIMESTAMPED_TEXT_MIN_SECONDS = 120;
@@ -785,6 +891,9 @@ function spliceRefinedRange(previous, refined, range) {
     const value = key === 'embeddedSubtitles' ? pickObject(previous[key], refined[key]) : pickObject(refined[key], previous[key]);
     if (value) out[key] = value;
   }
+  // Audio extracted from a video stays that video (name, automatic SRT/VTT).
+  if (previous.sourceMedia === 'video' || refined.sourceMedia === 'video') out.sourceMedia = 'video';
+  if (previous.sourceName || refined.sourceName) out.sourceName = previous.sourceName || refined.sourceName;
   // The refine's names count for the whole file; its language does not (the
   // stored one stays), unless the window is the whole recording.
   const windowHints = pickObject(refined.hints, null);
@@ -985,6 +1094,8 @@ function publicFailureMessage(err) {
   if (unread && err?.code === 'no_speech') return `No se detectó voz en este video y ${unread}. Puedes reintentar este archivo.`;
   if (unread && err?.code === 'no_audio_track') return `Este video no tiene pista de audio y ${unread}. Puedes reintentar este archivo.`;
   switch (err?.code) {
+    case 'extracted_audio_no_speech': return String(err?.message || 'No se detectó voz en este archivo.');
+    case 'media_cancelled': return CANCELLED_NOTE;
     case 'no_speech': return err?.videoChecked
       ? 'No se detectó voz ni texto legible en pantalla en este video.'
       : 'No se detectó voz en este archivo.';
@@ -996,6 +1107,7 @@ function publicFailureMessage(err) {
     case 'drm_protected': return 'Este archivo está protegido contra copia (DRM) y su audio no se puede leer.';
     case 'file_empty': return 'Este archivo está vacío.';
     case 'file_unavailable': case 'ENOENT': return 'No se pudo recuperar el archivo. Vuelve a subirlo.';
+    case 'audio_decode_incomplete': return 'No se pudo leer todo el audio de la grabación. Puedes reintentar el archivo; los tramos ya transcritos se conservan.';
     case 'audio_decode_failed': case 'invalid_media': return 'No se pudo leer el audio. Comprueba que el archivo no esté dañado.';
     case 'media_timeout': return 'La transcripción superó el tiempo permitido. Puedes reintentar este archivo.';
     case 'low_coverage': return 'Demasiados tramos no se pudieron transcribir. Reintentar recupera solo los tramos que faltan; lo ya transcrito se conserva.';
@@ -1007,21 +1119,22 @@ function isTransientMediaError(err) {
   // A video whose text could not be read (OCR/ffmpeg down, no frame decoded)
   // is retried: the verdict about its voice stands, the reading did not happen.
   if (err?.textUnread && err?.retryable === true && /^(no_speech|no_audio_track)$/.test(String(err?.code || ''))) return true;
-  if (/^(no_speech|no_audio_track|truncated_container|drm_protected|file_empty|file_unavailable|audio_decode_failed|unsupported_media|invalid_media|invalid_range|refine_not_ready|refine_untimed|refine_incomplete|media_not_found|media_owner_required)$/i.test(String(err?.code || ''))) return false;
+  if (/^(no_speech|no_audio_track|truncated_container|drm_protected|file_empty|file_unavailable|audio_decode_failed|unsupported_media|invalid_media|invalid_range|refine_not_ready|refine_untimed|refine_incomplete|media_not_found|media_owner_required|extracted_audio_no_speech|media_cancelled)$/i.test(String(err?.code || ''))) return false;
   if (typeof err?.retryable === 'boolean') return err.retryable;
   const status = Number(err?.status || err?.statusCode || err?.response?.status);
   if (status === 429 || status === 408 || status >= 500 && status <= 599) return true;
   // low_coverage: too many segments failed on every engine this time; a
   // retry re-runs only those segments (the others are checkpointed).
-  if (/^(ETIMEDOUT|ECONNRESET|ECONNREFUSED|EPIPE|EAI_AGAIN|ENETUNREACH|P1001|P1002|P1008|P1017|P2024|P2034|media_timeout|media_shutdown|media_busy|transcription_timeout|provider_timeout|local_unavailable|low_coverage)$/i.test(String(err?.code || ''))) return true;
+  if (/^(ETIMEDOUT|ECONNRESET|ECONNREFUSED|EPIPE|EAI_AGAIN|ENETUNREACH|P1001|P1002|P1008|P1017|P2024|P2034|media_timeout|media_shutdown|media_busy|transcription_timeout|provider_timeout|local_unavailable|low_coverage|audio_decode_incomplete)$/i.test(String(err?.code || ''))) return true;
   return /rate.?limit|temporar(?:y|ily)|service unavailable|socket hang up|fetch failed|timed? out|timeout|\b429\b|\b50[234]\b/i.test(String(err?.message || ''));
 }
 
 // Unlike an unbounded toLocalTemp download, this stream is abortable and its
 // scratch directory is removed on every exit, including a failed R2 download.
-async function materializeMedia(ref, { signal, storage = require('./object-storage') } = {}) {
+async function materializeMedia(ref, { signal, storage = require('./object-storage'), scratchRoot = null } = {}) {
   if (!storage.isRemote(ref)) return { path: ref, cleanup: async () => {} };
-  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'sira-media-'));
+  const root = await ensureScratchRoot(scratchRoot || mediaScratchRoot());
+  const dir = await fs.promises.mkdtemp(path.join(root, 'sira-media-'));
   const target = path.join(dir, `source${path.extname(storage.keyFromRef(ref))}`);
   const cleanup = () => fs.promises.rm(dir, { recursive: true, force: true });
   try {
@@ -1159,8 +1272,15 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
   readLinkCaptions = null,
   // Keep the checkpointed segment texts after a complete transcript (the cut
   // audio is removed), so a refine re-transcribes one piece, not the file.
-  keepPartsAfterSuccess = false }) {
+  keepPartsAfterSuccess = false,
+  // ({ deliveryId, fileId, userId }) → false when the refine's delivery was
+  // stopped and no other open request wants the same job (media-delivery
+  // isRefineJobWanted). null: a refine always runs (today's behaviour).
+  isRefineWanted = null }) {
   const activeControllers = new Set();
+  // The controllers of the jobs running here, by file («Detener» aborts them).
+  const runningByFile = new Map();
+  const controllerKinds = new WeakMap();
   // Files with a job running in this process (a refine and a gap retry of the
   // same recording share its checkpoints and its sidecar).
   const busyFiles = new Set();
@@ -1244,6 +1364,26 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
     const out = { ...(media.language ? { language: media.language } : {}), ...(media.hints || {}) };
     return Object.keys(out).length ? out : null;
   };
+  // Audio the browser extracted from a video or a large audio file
+  // (DocumentAnalysis.metadata.clientExtracted) keeps the name of what the
+  // user uploaded in the deliverables, and one extracted from a video stays
+  // that video (the automatic SRT/VTT). { sourceMedia: 'video' | 'audio',
+  // sourceName? } or null.
+  async function sourceMediaOf(row) {
+    if (typeof transcriptStore?.readMediaAnalysisInfo !== 'function') return null;
+    try {
+      const info = await transcriptStore.readMediaAnalysisInfo(prisma, { fileId: row.id, userId: row.userId });
+      const extracted = info?.clientExtracted;
+      if (!extracted || typeof extracted !== 'object') return null;
+      const { isExtractedFromVideo } = require('./client-extracted-metadata');
+      const sourceMedia = isExtractedFromVideo(extracted) ? 'video' : 'audio';
+      const sourceName = extracted.sourceName ? String(extracted.sourceName).slice(0, 255) : '';
+      if (sourceMedia === 'audio' && !sourceName) return null;
+      return { sourceMedia, ...(sourceName ? { sourceName } : {}) };
+    } catch (_) {
+      return null;
+    }
+  }
 
   // ── checkpoints after the result is durable ─────────────────────────────
   async function rememberCheckpoint(checkpoint, row) {
@@ -1277,6 +1417,15 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
     }
     throw failure('media_busy', 'El archivo se está procesando; se reintentará en unos segundos.');
   }
+  // A reset that must never undo «Detener» (written by another worker):
+  // one conditional write, nothing written when the row reads as stopped
+  // (failed + CANCELLED_NOTE). Spelled as an OR so a NULL stage or error
+  // matches: a bare `not` on a nullable column excludes NULL (SQL `<>`).
+  const writeUnlessStopped = async (fileId, userId, data) => {
+    const result = await prisma.file.updateMany({ where: { id: fileId, userId, deletedAt: null,
+      OR: [{ processingStage: null }, { processingStage: { not: 'failed' } }, { processingError: null }, { processingError: { not: CANCELLED_NOTE } }] }, data });
+    return result.count === 1;
+  };
   const loadOwned = async (fileId, userId) => {
     if (!fileId || !userId) throw failure('media_owner_required', 'Falta el archivo o su propietario.');
     const row = await prisma.file.findFirst({ where: { id: fileId, userId, deletedAt: null } });
@@ -1347,15 +1496,43 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
     const lanes = laneQueues(); // Must throw honestly if durable Redis is absent.
     const jobId = jobIdFor(fileId, userId);
     const found = await findJob(jobId, lanes);
-    const previous = found?.job || null;
+    let previous = found?.job || null;
+    if (previous && retry && isUserCancelledRow(row)) {
+      // Asked again after «Detener». A job that survived the Stop (Redis
+      // blip) would start, read the stop note and end: replace it. One still
+      // settling its abort is waited out briefly first.
+      let state = await previous.getState().catch(() => 'unknown');
+      for (let waited = 0; state === 'active' && runningByFile.get(fileId)?.size && waited < STOPPED_JOB_SETTLE_MS; waited += 250) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        state = await previous.getState().catch(() => 'unknown');
+      }
+      if (['waiting', 'delayed', 'prioritized', 'waiting-children', 'paused'].includes(state)) {
+        await previous.remove().catch(() => {});
+        previous = null;
+      } else if (state === 'active' && !runningByFile.get(fileId)?.size) {
+        // Still active with no abort in flight here: stalled by a deploy or a
+        // crash, or running on another worker. Without the note it carries
+        // on (a stalled one resumes from its checkpoints); one that already
+        // ended on the note leaves the row pending and the recovery pass
+        // runs it again (see askedAgain below).
+        await writeOwned(fileId, userId, { processingStage: 'uploaded', processingStageAt: new Date(now()), processingError: null });
+        return { id: fileId, queued: true, stage: 'uploaded' };
+      }
+    }
     if (previous) {
       const state = await previous.getState();
       if (state === 'failed') {
-        if (!retry) {
+        // It ended on a Stop and the recording was asked for again since
+        // (the row lost its note): running it again is that request.
+        const askedAgain = previous.failedReason === CANCELLED_NOTE && !isUserCancelledRow(row) && row.processingStage !== 'failed';
+        if (!retry && !askedAgain) {
           await stage(fileId, userId, 'failed', 'La transcripción se interrumpió. Puedes reintentar este archivo.');
           return { id: fileId, queued: false, stage: 'failed' };
         }
-        await writeOwned(fileId, userId, { processingStage: 'uploaded', processingStageAt: new Date(now()), processingError: null, extractedText: null });
+        const reset = { processingStage: 'uploaded', processingStageAt: new Date(now()), processingError: null, extractedText: null };
+        // Only an explicit retry resumes a row a Stop noted after we read it.
+        if (retry) await writeOwned(fileId, userId, reset);
+        else if (!(await writeUnlessStopped(fileId, userId, reset))) return { id: fileId, queued: false, stage: 'failed' };
         await previous.retry('failed', { resetAttemptsMade: true });
         return { id: fileId, queued: true, stage: 'uploaded' };
       }
@@ -1364,8 +1541,12 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
       // also permits recovery after a deployment of an older, broken worker.
       await previous.remove();
     }
-    await writeOwned(fileId, userId, { processingStage: 'uploaded', processingStageAt: new Date(now()), processingError: null,
-      ...(row.processingStage === 'failed' ? { extractedText: null } : {}) });
+    const reset = { processingStage: 'uploaded', processingStageAt: new Date(now()), processingError: null,
+      ...(row.processingStage === 'failed' ? { extractedText: null } : {}) };
+    // The recovery pass (no retry) read the row before a Stop wrote its note:
+    // it never erases that note nor queues the recording again.
+    if (retry) await writeOwned(fileId, userId, reset);
+    else if (!(await writeUnlessStopped(fileId, userId, reset))) return { id: fileId, queued: false, stage: 'failed' };
     const offset = clipOffset(timeOffsetSec);
     const target = await chooseLane(row, lanes);
     await target.queue.add('transcribe', { fileId, userId, ...(offset ? { timeOffsetSec: offset } : {}), ...mediaJobFields(media),
@@ -1650,6 +1831,12 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
       const fallback = extra.range ? null
         : (await videoFallback(engineError, { local, row, mimeType, probe, media, checkpoint, signal })
           || await linkCaptionsFallback(engineError, { row, offsetSec, probe }));
+      if (!fallback && !extra.range && /^(?:no_speech|no_audio_track)$/.test(String(engineError?.code || ''))) {
+        // Only the audio of a video reached the server (extracted in the
+        // browser): its subtitles and on-screen text stayed in the video.
+        const source = await sourceMediaOf(row);
+        if (source?.sourceMedia === 'video') throw failure('extracted_audio_no_speech', `Solo se subió el audio de «${source.sourceName || row.originalName || 'el video'}» y no se detecta voz en él. Para leer sus subtítulos o el texto en pantalla, vuelve a adjuntar el mismo video: esta vez se sube completo.`);
+      }
       if (!fallback) throw engineError;
       return { transcription: fallback, plain: fallback.transcript };
     }
@@ -1660,7 +1847,10 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
         if (embedded) transcription = { ...transcription, embeddedSubtitles: embedded };
       }
       const hints = storedHints(media);
-      transcription = { ...transcription, source: transcription.source || 'asr', ...(hints ? { hints } : {}) };
+      // A refine too: its spliced result is the stored transcript afterwards.
+      const source = await sourceMediaOf(row);
+      transcription = { ...transcription, source: transcription.source || 'asr', ...(hints ? { hints } : {}),
+        ...(source || {}) };
     }
     return { transcription, plain };
   }
@@ -1673,16 +1863,43 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
   }
 
   // Abort controller, 12 h budget and the deleted-file watch of one job.
-  function openJobContext(fileId, userId) {
+  // `refine` marks a refine job (and its delivery): a Stop on that delivery
+  // aborts it alone, and its abort never writes the row.
+  // A refine whose request was stopped («Detener») after its job was queued,
+  // or on another worker: it never runs, or stops at its next check. A
+  // failed lookup lets it run.
+  async function refineStopped(deliveryId, fileId, userId) {
+    if (!deliveryId || typeof isRefineWanted !== 'function') return false;
+    try { return (await isRefineWanted({ deliveryId, fileId, userId })) === false; } catch (_) { return false; }
+  }
+
+  function openJobContext(fileId, userId, { refine = false, deliveryId = null } = {}) {
     const controller = new AbortController();
     activeControllers.add(controller);
+    controllerKinds.set(controller, { refine: Boolean(refine), deliveryId: deliveryId || null });
+    if (fileId) {
+      if (!runningByFile.has(fileId)) runningByFile.set(fileId, new Set());
+      runningByFile.get(fileId).add(controller);
+    }
     const timer = setTimeout(() => controller.abort(failure('media_timeout', 'La transcripción superó el tiempo permitido.')), timeoutMs);
     timer.unref?.();
     let ownershipTimer = null;
     if (ownershipCheckMs > 0 && fileId && userId) {
       ownershipTimer = setInterval(() => {
-        void prisma.file.findFirst({ where: { id: fileId, userId, deletedAt: null }, select: { id: true } })
-          .then(found => { if (!found && !controller.signal.aborted) controller.abort(failure('media_not_found', 'El archivo se eliminó durante la transcripción.')); })
+        void prisma.file.findFirst({ where: { id: fileId, userId, deletedAt: null }, select: { id: true, processingError: true } })
+          .then(found => {
+            if (controller.signal.aborted) return;
+            if (!found) controller.abort(failure('media_not_found', 'El archivo se eliminó durante la transcripción.'));
+            // Stopped from another process: its note is on the row.
+            else if (found.processingError === CANCELLED_NOTE) controller.abort(failure('media_cancelled', CANCELLED_NOTE));
+            // A refine leaves its row ready: its stopped delivery tells.
+            else if (refine && deliveryId) {
+              return refineStopped(deliveryId, fileId, userId).then((stopped) => {
+                if (stopped && !controller.signal.aborted) controller.abort(failure('media_cancelled', CANCELLED_NOTE));
+              });
+            }
+            return null;
+          })
           .catch(() => { /* a DB blip never aborts a transcription */ });
       }, ownershipCheckMs);
       ownershipTimer.unref?.();
@@ -1693,6 +1910,11 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
         clearTimeout(timer);
         if (ownershipTimer) clearInterval(ownershipTimer);
         activeControllers.delete(controller);
+        const running = fileId ? runningByFile.get(fileId) : null;
+        if (running) {
+          running.delete(controller);
+          if (!running.size) runningByFile.delete(fileId);
+        }
       },
     };
   }
@@ -1713,6 +1935,9 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
     const jobStartedAt = now();
     try {
       const row = await loadOwned(fileId, userId);
+      // Stopped («Detener») after this job was queued, or on another worker
+      // while it was being removed: it never runs. Asking again re-queues it.
+      if (isUserCancelledRow(row)) throw failure('media_cancelled', CANCELLED_NOTE);
       // The row, not the job, says whether gaps are being retried: a replayed
       // gap retry of a file that is already ready is a cache hit, and any job
       // that meets the retry marker runs the gap retry.
@@ -1786,7 +2011,7 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
           // keeps its marker, or recovery and delivery would take the old
           // partial text for a complete transcript.
           if (claimed) {
-            await writeOwned(fileId, userId, { processingStage: 'uploaded', processingStageAt: new Date(now()),
+            await writeUnlessStopped(fileId, userId, { processingStage: 'uploaded', processingStageAt: new Date(now()),
               processingError: forced ? RETRYING_PARTIAL : null }).catch(() => {});
           }
           const { DelayedError } = require('bullmq');
@@ -1805,20 +2030,26 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
       }
       // A deleted/foreign file must never be resurrected or mutated. A job
       // that never claimed the row has nothing to undo before its next
-      // attempt (writing `uploaded` would wipe a gap retry's marker).
-      if (err.code !== 'media_not_found' && err.code !== 'media_owner_required' && (claimed || !willRetry)) {
+      // attempt (writing `uploaded` would wipe a gap retry's marker). One
+      // that ended on a Stop noted on the row by another process leaves the
+      // row alone: it says so already, or was asked for again since.
+      const stopNotedElsewhere = err?.code === 'media_cancelled' && !err.localStop;
+      if (!stopNotedElsewhere && err.code !== 'media_not_found' && err.code !== 'media_owner_required' && (claimed || !willRetry)) {
         if (forced && previousRow) {
           // A failed retry of a partial transcript never loses the partial
           // text: it goes back to `ready` with its original note.
-          await writeOwned(fileId, userId, willRetry
-            ? { processingStage: 'uploaded', processingStageAt: new Date(now()), processingError: RETRYING_PARTIAL }
-            : { processingStage: 'ready', processingStageAt: new Date(now()),
-              processingError: job.data?.previousError || `${PARTIAL_PREFIX} la transcripción quedó incompleta. Reintentar recupera solo esos tramos.` }).catch(() => {});
+          await (willRetry
+            ? writeUnlessStopped(fileId, userId, { processingStage: 'uploaded', processingStageAt: new Date(now()), processingError: RETRYING_PARTIAL })
+            : writeOwned(fileId, userId, { processingStage: 'ready', processingStageAt: new Date(now()),
+              processingError: job.data?.previousError || `${PARTIAL_PREFIX} la transcripción quedó incompleta. Reintentar recupera solo esos tramos.` })).catch(() => {});
           if (!willRetry) notifyTerminal(fileId, userId, 'partial');
+        } else if (willRetry) {
+          // Stopped from another worker before this one heard it: the reset
+          // never erases the stop note, so the next attempt reads it and ends.
+          await writeUnlessStopped(fileId, userId, { processingStage: 'uploaded', processingStageAt: new Date(now()), processingError: null });
         } else {
-          await stage(fileId, userId, willRetry ? 'uploaded' : 'failed',
-            willRetry ? null : publicFailureMessage(err));
-          if (!willRetry) notifyTerminal(fileId, userId, 'failed');
+          await stage(fileId, userId, 'failed', publicFailureMessage(err));
+          notifyTerminal(fileId, userId, 'failed');
         }
       }
       throw err;
@@ -1843,7 +2074,7 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
     let checkpoint = null;
     let holdsFile = false;
     let sidecarWritten = false;
-    const context = openJobContext(fileId, userId);
+    const context = openJobContext(fileId, userId, { refine: true, deliveryId });
     const { controller } = context;
     const jobStartedAt = now();
     try {
@@ -1854,6 +2085,9 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
         if (PENDING_STAGES.includes(row.processingStage)) await parkBusy(job, token);
         throw failure('refine_not_ready', 'La transcripción de este archivo no está lista.');
       }
+      // Stopped after it was queued (a job that survived the Stop: a deploy,
+      // a Redis blip, another worker): no provider call, no splice.
+      if (await refineStopped(deliveryId, fileId, userId)) throw failure('media_cancelled', CANCELLED_NOTE);
       if (busyFiles.has(fileId)) await parkBusy(job, token);
       busyFiles.add(fileId);
       holdsFile = true;
@@ -2016,7 +2250,166 @@ function createMediaTranscriptionService({ prisma, getQueue, processFile, materi
     return out;
   }
 
-  return { enqueueMediaTranscription, enqueueRefine, processMediaJob, reconcilePendingMedia, readMediaProgress,
+  // Delivery must distinguish an absent job from a temporarily unreachable
+  // queue. Progress alone cannot do that: a waiting job has no progress yet.
+  async function readMediaJobStates({ fileIds = [], userId, timeoutMs: readTimeoutMs = 1500 } = {}) {
+    const ids = [...new Set(fileIds)];
+    if (!userId || !ids.length) return {};
+    const unknown = () => Object.fromEntries(ids.map(id => [id, 'unknown']));
+    let queues;
+    try {
+      queues = [getQueue()];
+      if (typeof getShortQueue === 'function') {
+        const short = getShortQueue();
+        if (short) queues.push(short);
+      }
+    } catch { return unknown(); }
+    const read = Promise.all(ids.map(async fileId => {
+      let uncertain = false;
+      let terminal = 'missing';
+      for (const queue of queues) {
+        try {
+          const job = await queue.getJob(jobIdFor(fileId, userId));
+          if (!job) continue;
+          const state = await job.getState() || 'unknown';
+          if (state === 'unknown') uncertain = true;
+          else if (state !== 'completed' && state !== 'failed') return [fileId, state];
+          else terminal = state;
+        } catch { uncertain = true; }
+      }
+      // A retained terminal job in one lane says nothing about work in the
+      // other lane (its estimate may have changed when it was re-queued).
+      return [fileId, uncertain ? 'unknown' : terminal];
+    })).then(entries => Object.fromEntries(entries));
+    let timer;
+    try {
+      return await Promise.race([read, new Promise(resolve => {
+        timer = setTimeout(() => resolve(unknown()), Math.max(1, Number(readTimeoutMs) || 1500));
+      })]);
+    } finally { clearTimeout(timer); }
+  }
+
+  /**
+   * «Detener»: stop these recordings' transcription. A queued job is
+   * removed; one running here is aborted at once, one running on another
+   * worker at its next ownership check (the row's note tells it). A row that
+   * already has its text keeps it, and a gap retry keeps its partial text.
+   * A stopped row reads `failed` with CANCELLED_NOTE: the 60 s recovery
+   * leaves it alone, and asking for it again resumes from its checkpoints.
+   * Owner-scoped; never throws. Returns { stopped, results }.
+   */
+  /**
+   * The stop state of a recording, written only while its row is still
+   * pending: a job that finished meanwhile (here or on another worker)
+   * keeps its transcript. A gap retry goes back to its partial transcript.
+   */
+  const settleStoppedRow = async (fileId, userId, row) => {
+    const owned = { id: fileId, userId, deletedAt: null, processingStage: { in: PENDING_STAGES } };
+    if (isReprocessingPartial(row)) {
+      await prisma.file.updateMany({ where: { ...owned, processingError: RETRYING_PARTIAL }, data: {
+        processingStage: 'ready', processingStageAt: new Date(now()),
+        processingError: `${PARTIAL_PREFIX} la transcripción quedó incompleta. Reintentar recupera solo esos tramos.` } });
+      return;
+    }
+    await prisma.file.updateMany({ where: owned, data: { processingStage: 'failed', processingStageAt: new Date(now()), processingError: CANCELLED_NOTE } });
+  };
+
+  async function cancelMediaTranscription({ fileIds = [], userId, refines = [], shouldStop = null } = {}) {
+    const ids = [...new Set((Array.isArray(fileIds) ? fileIds : [])
+      .filter(id => typeof id === 'string' && id && id.length <= 200))].slice(0, 500);
+    const refineSpecs = (Array.isArray(refines) ? refines : [])
+      .filter(spec => spec && typeof spec.fileId === 'string' && spec.fileId && spec.fileId.length <= 200).slice(0, 50);
+    if (!userId || (!ids.length && !refineSpecs.length)) return { stopped: 0, results: [] };
+    let lanes = [];
+    try { lanes = laneQueues(); } catch (_) { lanes = []; }
+    const results = [];
+    // A refine («revisa el minuto 12») stopped with its delivery: its queued
+    // job goes, a running one is aborted. The stored transcript stays as it
+    // was (a refine only writes on success).
+    for (const spec of refineSpecs) {
+      try {
+        let removed = false;
+        const window = normalizeRange(spec.range);
+        if (window && lanes.length) {
+          const media = requestMedia({ language: spec.language || null, hints: spec.hints || null }, now());
+          const found = await findJob(refineJobIdFor(spec.fileId, userId, window, media), lanes).catch(() => null);
+          const state = found ? await found.job.getState().catch(() => 'unknown') : null;
+          if (found && ['waiting', 'delayed', 'prioritized', 'waiting-children', 'paused'].includes(state)) {
+            removed = await found.job.remove().then(() => true, () => false);
+          }
+        }
+        let aborted = false;
+        for (const controller of runningByFile.get(spec.fileId) || []) {
+          const kind = controllerKinds.get(controller);
+          if (!kind?.refine || (spec.deliveryId && kind.deliveryId && kind.deliveryId !== spec.deliveryId)) continue;
+          controller.abort(failure('media_cancelled', CANCELLED_NOTE));
+          aborted = true;
+        }
+        results.push({ id: spec.fileId, refine: true, outcome: aborted ? 'aborted' : removed ? 'removed' : 'idle' });
+      } catch (err) {
+        results.push({ id: spec.fileId, refine: true, outcome: 'error', code: err?.code || null });
+      }
+    }
+    for (const fileId of ids) {
+      try {
+        const row = await loadOwned(fileId, userId);
+        // Asked for again while this stop waited on the database: it stays.
+        if (typeof shouldStop === 'function' && !(await Promise.resolve(shouldStop(fileId)).catch(() => true))) {
+          results.push({ id: fileId, outcome: 'released' });
+          continue;
+        }
+        if (hasTranscript(row) && !isReprocessingPartial(row)) {
+          results.push({ id: fileId, outcome: 'ready' });
+          continue;
+        }
+        // Already failed (DRM, no audio track, an earlier Stop): no job is
+        // left, and its own reason stays («Transcripción detenida» would
+        // hide it and make the next turn re-queue it).
+        if (row.processingStage === 'failed') {
+          results.push({ id: fileId, outcome: 'failed' });
+          continue;
+        }
+        let removed = false;
+        const found = lanes.length ? await findJob(jobIdFor(fileId, userId), lanes).catch(() => null) : null;
+        if (found) {
+          const state = await found.job.getState().catch(() => 'unknown');
+          if (['waiting', 'delayed', 'prioritized', 'waiting-children', 'paused'].includes(state)) {
+            removed = await found.job.remove().then(() => true, () => false);
+          }
+        }
+        const running = runningByFile.get(fileId);
+        if (running?.size) {
+          let writesRow = false;
+          for (const controller of running) {
+            // This process stopped it: the job's own failure path writes the note.
+            controller.abort(Object.assign(failure('media_cancelled', CANCELLED_NOTE), { localStop: true }));
+            if (!controllerKinds.get(controller)?.refine) writesRow = true;
+          }
+          // A transcription job's own failure path writes the row (and keeps
+          // a gap retry's partial text). A refine's never does: a gap retry
+          // waiting behind it is settled below, or recovery would re-queue it.
+          // An aborted job may still never write it (it finishes an offload
+          // as 'ready', parks behind a refine or a deploy, handles a
+          // transient failure): the stop state is written here as well.
+          if (writesRow) {
+            await settleStoppedRow(fileId, userId, row);
+            results.push({ id: fileId, outcome: 'aborted' });
+            continue;
+          }
+        }
+        await settleStoppedRow(fileId, userId, row);
+        results.push({ id: fileId, outcome: removed ? 'removed' : 'stopped' });
+      } catch (err) {
+        results.push({ id: fileId, outcome: 'error', code: err?.code || null });
+      }
+    }
+    const stopped = results.filter(result => ['aborted', 'removed', 'stopped'].includes(result.outcome)).length;
+    logger?.info?.(`[media-transcription-queue] stopped files=${stopped}/${ids.length}`);
+    return { stopped, results };
+  }
+
+  return { enqueueMediaTranscription, enqueueRefine, processMediaJob, reconcilePendingMedia, readMediaProgress, readMediaJobStates,
+    cancelMediaTranscription,
     abortActive: () => {
       const count = activeControllers.size;
       for (const controller of activeControllers) controller.abort(failure('media_shutdown', 'La transcripción se reanudará después del reinicio.'));
@@ -2046,6 +2439,63 @@ function createRecoveryTick({ reconcileMedia, sweepDeliveries, warn = (...args) 
 }
 
 let queue, shortQueue, queueConnection, worker, shortWorker, workerConnection, shortWorkerConnection, service, recoveryTimer;
+let autoscalerTimer = null;
+let autoscalerState = null;
+
+/**
+ * Long-lane autoscaler: every `intervalMs` reads the waiting depth and the
+ * engine's cloud capacity and moves the queue-wide cap and this worker's
+ * concurrency between the floor and the ceiling (nextMediaAutoscalerTarget).
+ */
+/**
+ * One autoscaler step, bound to a worker and its queue (injectable for tests):
+ * reads the waiting depth and the engine's cloud capacity, moves the
+ * queue-wide cap and the worker's concurrency when the target changes.
+ */
+function createMediaAutoscalerTick({ worker: target, getQueue, config, cloudReady, state, log = console, now = () => Date.now() }) {
+  return async () => {
+    if (!target) return null;
+    try {
+      const laneQueue = getQueue();
+      const depth = await laneQueue.getWaitingCount();
+      let ready = false;
+      try { ready = Boolean(cloudReady()); } catch (_) { ready = false; }
+      const next = nextMediaAutoscalerTarget({ depth, current: state.current, busySinceMs: state.busySinceMs, now: now(), config, cloudReady: ready });
+      state.busySinceMs = next.busySinceMs;
+      if (next.changed) {
+        // The queue-wide cap first (it bounds every replica), then this worker.
+        await configureMediaQueue(laneQueue, next.target);
+        target.concurrency = next.target;
+        state.current = next.target;
+        log.info?.(`[media-transcription-worker] autoscaler concurrency ${next.target} (waiting=${depth} cloud=${ready ? 'ready' : 'none'})`);
+      }
+      return { depth, cloudReady: ready, target: state.current, changed: next.changed };
+    } catch (err) {
+      log.warn?.(`[media-transcription-worker] autoscaler tick failed: ${err?.code || err?.message || 'autoscale_error'}`);
+      return null;
+    }
+  };
+}
+
+function startMediaAutoscaler({ env = process.env, log = console, cloudReady = null } = {}) {
+  if (!worker || autoscalerTimer) return null;
+  const config = getMediaAutoscalerConfig(env);
+  if (!config.enabled) return null;
+  // «Usable» (a key not in cooldown, not paused), not «free this instant»: a
+  // pool full with the batch's own requests must not read as «no cloud».
+  const isCloudReady = typeof cloudReady === 'function' ? cloudReady : () => require('./audio-transcriber').cloudUsable();
+  autoscalerState = { busySinceMs: null, current: worker.concurrency };
+  const tick = createMediaAutoscalerTick({ worker, getQueue: getMediaQueue, config, cloudReady: isCloudReady, state: autoscalerState, log });
+  autoscalerTimer = setInterval(() => { void tick(); }, config.intervalMs);
+  autoscalerTimer.unref?.();
+  return { config, tick };
+}
+
+function stopMediaAutoscaler() {
+  if (autoscalerTimer) clearInterval(autoscalerTimer);
+  autoscalerTimer = null;
+  autoscalerState = null;
+}
 function mediaQueueUnavailable() {
   return failure('media_queue_unavailable', 'La cola de transcripción no está disponible. El archivo permanece guardado.');
 }
@@ -2105,7 +2555,8 @@ function getService() {
       keepPartsAfterSuccess: envFlagOn(process.env.SIRAGPT_MEDIA_KEEP_REFINE_PARTS, true),
       processFile: (...args) => require('./fileProcessor').processFile(...args),
       transcriptStore: store, formatter,
-      onTerminal: payload => require('./media-delivery').onMediaTerminal(payload) });
+      onTerminal: payload => require('./media-delivery').onMediaTerminal(payload),
+      isRefineWanted: options => require('./media-delivery').isRefineJobWanted(options) });
   }
   return service;
 }
@@ -2138,9 +2589,15 @@ function onWorkerFailed(job, err) {
       return;
     }
     if (!row || hasTranscript(row)) return;
-    await prisma.file.updateMany({ where: { id: row.id, userId: row.userId, deletedAt: null }, data: {
-      processingStage: 'failed', processingStageAt: new Date(), processingError: publicFailureMessage(err),
-    } });
+    // A job that ended on a Stop: the processor already settled the row (a
+    // local Stop wrote the note; otherwise the row says so, or the user
+    // asked for the recording again since). Writing the note here would
+    // undo that request.
+    if (err?.code !== 'media_cancelled') {
+      await prisma.file.updateMany({ where: { id: row.id, userId: row.userId, deletedAt: null }, data: {
+        processingStage: 'failed', processingStageAt: new Date(), processingError: publicFailureMessage(err),
+      } });
+    }
     // The chat that waits for this file learns about it through delivery.
     await Promise.resolve(require('./media-delivery').onMediaTerminal({ fileId: row.id, userId: row.userId, stage: 'failed' }))
       .catch(() => console.warn('[media-transcription-worker] delivery hook pending recovery'));
@@ -2170,7 +2627,7 @@ function startMediaTranscriptionWorker() {
     });
   }
   const lanes = () => [
-    { current: worker, getQueue: getMediaQueue, concurrency: CONCURRENCY },
+    { current: worker, getQueue: getMediaQueue, concurrency: autoscalerState?.current ?? CONCURRENCY },
     ...(shortWorker ? [{ current: shortWorker, getQueue: getShortMediaQueue, concurrency: SHORT_CONCURRENCY }] : []),
   ];
   let starting = false;
@@ -2199,7 +2656,13 @@ function startMediaTranscriptionWorker() {
     reconcileMedia: () => getService().reconcilePendingMedia(),
     sweepDeliveries: () => require('./media-delivery').sweepPendingDeliveries(),
   });
-  worker.on('ready', () => { void ensureRunning(); void reconcile(); void sweepStaleCheckpoints().catch(() => {}); });
+  worker.on('ready', () => {
+    void ensureRunning();
+    void reconcile();
+    void sweepStaleCheckpoints().catch(() => {});
+    void sweepMediaScratch().catch(() => {});
+    startMediaAutoscaler();
+  });
   if (shortWorker) shortWorker.on('ready', () => { void ensureRunning(); });
   recoveryTimer = setInterval(() => { void ensureRunning(); void reconcile(); }, RECONCILE_INTERVAL_MS);
   recoveryTimer.unref?.();
@@ -2209,6 +2672,7 @@ function startMediaTranscriptionWorker() {
 async function closeMediaTranscriptionQueue() {
   clearInterval(recoveryTimer);
   recoveryTimer = null;
+  stopMediaAutoscaler();
   // Give aborted jobs a moment to park themselves (moveToDelayed) before
   // the connection is force-closed; they resume from checkpoints.
   if (service?.abortActive()) await new Promise(resolve => setTimeout(resolve, 1500));
@@ -2231,17 +2695,22 @@ async function closeMediaTranscriptionQueue() {
 
 module.exports = {
   isMediaFile, hasTranscript, isPartialTranscript, isReprocessingPartial, partialFailureMessage, transcriptTextFor, onRecordingClock, createRecoveryTick,
-  keytermsFromFileName, linkCaptionsTranscription, PARTIAL_PREFIX, RETRYING_PARTIAL, TIMESTAMPED_TEXT_MIN_SECONDS, jobIdFor, isTransientMediaError, materializeMedia, configureMediaQueue, createMediaTranscriptionService,
+  keytermsFromFileName, linkCaptionsTranscription, PARTIAL_PREFIX, RETRYING_PARTIAL, CANCELLED_NOTE, isUserCancelledRow, TIMESTAMPED_TEXT_MIN_SECONDS, jobIdFor, isTransientMediaError, publicFailureMessage, materializeMedia, configureMediaQueue, createMediaTranscriptionService,
   createDiskCheckpoint, createStagedCheckpoint, checkpointFor, checkpointRoot, sweepStaleCheckpoints, createProgressTracker,
   readMediaProgress: payload => getService().readMediaProgress(payload),
+  readMediaJobStates: payload => getService().readMediaJobStates(payload),
   enqueueMediaTranscription: payload => getService().enqueueMediaTranscription(payload),
   enqueueRefine: payload => getService().enqueueRefine(payload),
+  cancelMediaTranscription: payload => getService().cancelMediaTranscription(payload),
   reconcilePendingMedia: () => getService().reconcilePendingMedia(),
-  startMediaTranscriptionWorker, closeMediaTranscriptionQueue, pendingMediaWhere,
+  startMediaTranscriptionWorker, closeMediaTranscriptionQueue, pendingMediaWhere, onWorkerFailed,
   // lanes, hints, refine and video fallbacks (contract C5)
   keytermsFor, cleanTranscription, spliceRefinedRange, refineSpliceWindow, refineLosesText, refineHeardNothing, normalizeRange, refineJobIdFor, requestMedia, pickSubtitleTrack,
   subtitleTranscription, onScreenTranscription, estimateDurationFromSize, laneForDuration, shortLaneEnabled,
   createEnqueueDurationProbe, isVideoLike, getShortMediaQueue,
+  // long-lane autoscaler + scratch (batches of long recordings)
+  getMediaAutoscalerConfig, nextMediaAutoscalerTarget, createMediaAutoscalerTick, startMediaAutoscaler, stopMediaAutoscaler,
+  mediaScratchRoot, sweepMediaScratch, MAX_CONCURRENCY,
   QUEUE_NAME, SHORT_QUEUE_NAME, CONCURRENCY, SHORT_CONCURRENCY, SHORT_LANE_MAX_SEC, ATTEMPTS, PROCESS_TIMEOUT_MS, MAX_STALLED_COUNT, OWNERSHIP_CHECK_MS,
   RECONCILE_INTERVAL_MS, RECONCILE_MAX_ROWS, RECONCILE_PAGE_SIZE, RECONCILE_SELECT, MEDIA_MIME_FILTER,
 };

@@ -54,7 +54,6 @@ async function login(page: Page) {
     localStorage.removeItem("currentChatId")
     localStorage.setItem("sira:chat:pinned-model", model)
     localStorage.setItem("sira:chat:last-model", model)
-    localStorage.setItem("sira.composer.access", "workspace")
   }, { model })
   await page.goto("/auth/login")
   await page.locator("#email").fill(required("DOC_SANDBOX_E2E_EMAIL"))
@@ -66,6 +65,9 @@ async function login(page: Page) {
   await page.goto("/agentes")
   await expect(page.getByTestId("chat-composer-surface")).toBeVisible({ timeout: 60_000 })
   expect(new URL(page.url()).pathname).toMatch(/\/agentes\/?$/)
+  await page.getByTestId("composer-permission-chip").click()
+  await page.locator('[data-permission-level="workspace"]').click()
+  await expect(page.getByTestId("composer-permission-chip")).toHaveAttribute("data-level", "workspace")
   expect(await page.title()).not.toBe("")
   return model
 }

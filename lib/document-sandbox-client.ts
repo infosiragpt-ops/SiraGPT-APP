@@ -1,3 +1,6 @@
+import { parseHighlightRequest } from "../backend/src/modules/doc-sandbox/shared/pdf-highlight-intent"
+import { isReviewOnlyRequest } from "../backend/src/services/document-editing/review-intent"
+import { isSectionReplacement } from "../backend/src/services/docx-engine/section-request"
 import { authenticatedFetch } from "./authenticated-fetch"
 import { getNormalizedApiBaseUrl } from "./api-base-url"
 import { getAttachmentLocalFile } from "./document-viewer-attachment"
@@ -113,6 +116,18 @@ const HIGHLIGHT_EDIT_RE = /\b(?:resalt|subray)\w*\b[^.;\n]{0,60}?\b(?:celdas?|fi
 const EDIT_COURTESY_RE = /^(?:(?:por favor|ahora|quiero que|necesito que|te pido que|deseo que|quiero|necesito|puedes|podrias|podras|me puedes|me podrias)\s*[, :]?\s*)+/
 const QUOTED_EDIT_TEXT_RE = /"[^"\n]*"|'[^'\n]*'|“[^”\n]*”|«[^»\n]*»/g
 
+// «Resume en 2 párrafos y agrégalo al inicio», «traduce el resumen y ponlo al
+// final del documento»: the leading verb reads, but the second clause places
+// the result INTO the file, so the turn is an edit. A bare «resume el
+// documento» (no placement) stays a chat answer. Accent-free, lowercased.
+const TRANSFORM_LEAD_RE = /^(?:resume(?:lo|la|me)?|haz(?:me)? un resumen|sintetiza(?:lo|la)?|redacta(?:me)?|escribe(?:me)?|traduce(?:lo|la)?|genera(?:me)? un (?:resumen|parrafo|abstract)|elabora(?:me)? un (?:resumen|parrafo|abstract))\b/
+const PLACE_IN_DOCUMENT_RE = /\b(?:y|luego|despues|e)\s+(?:(?:lo|la|los|las)\s+)?(?:agrega(?:lo|la|los|las|r)?|agregues|anade(?:lo|la|los|las)?|anadir|inserta(?:lo|la|los|las|r)?|insertes|pon(?:lo|la|los|las)?|coloca(?:lo|la|los|las|r)?|incluye(?:lo|la|los|las)?|incorpora(?:lo|la|los|las)?|mete(?:lo|la)?|reemplaza(?:lo|la)?|sustituye(?:lo|la)?)\b[^.;\n]{0,80}?\b(?:al (?:inicio|principio|comienzo|final)|antes de|despues de|debajo de|encima de|en (?:el|la|mi|este|esta) (?:documento|word|pdf|archivo|informe|trabajo|tesis|portada|introduccion|primera pagina|seccion)|como (?:introduccion|resumen|abstract|conclusion|primer parrafo))\b/
+
+function transformThenPlaceInDocument(text: string): boolean {
+  const command = text.replace(QUOTED_EDIT_TEXT_RE, " ").replace(/^[¿¡]\s*/, "").replace(EDIT_COURTESY_RE, "").trim()
+  return TRANSFORM_LEAD_RE.test(command) && PLACE_IN_DOCUMENT_RE.test(command)
+}
+
 /** "Crea un Word e incorpora la gráfica" creates a file; inclusion verbs describe its contents. */
 export function isNewDocumentCreationRequest(prompt: string): boolean {
   const command = prompt.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
@@ -132,10 +147,29 @@ function reviewRequestsCorrection(text: string): boolean {
 /** Language-only explicit-edit detector. Attachments are resolved by the admission helper. */
 export function looksLikeExplicitDocumentEdit(prompt: string): boolean {
   const text = prompt.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim()
-  if (isGeneratedArtifactReadRequest(prompt)) return false
+  if (isGeneratedArtifactReadRequest(prompt) || isReviewOnlyRequest(prompt)) return false
   if (isNewDocumentCreationRequest(prompt)) return false
   if (/^no (?:cambies|cambiar|modifiques) nada\b/.test(text)) return true
+  // The same parser supplies the server's exact occurrence. A question or
+  // negation around a quoted phrase must never be permission to highlight it.
+  const unquoted = text.replace(QUOTED_EDIT_TEXT_RE, " ")
+  if (/\b(?:seccion|apartado|capitulo|section|chapter)\b/.test(text)) {
+    // Only a complete structural command takes this path. A quoted example,
+    // a question or an instruction reported by a third party is not consent.
+    if (isSectionReplacement(prompt)) return true
+    if (/\b(?:cambia|reemplaza|sustituye|modifica|replace|change|substitute|update)\b/.test(text) &&
+        (/[?¿]/.test(unquoted) || /^["'“«‘]/.test(text) || /\b(?:si|excepto|salvo|if|unless|except)\b/.test(unquoted) ||
+          /\b(?:escribio|escribe|dijo|dice|pidio|solicito|pregunto|explica|ejemplo|wrote|writes|said|says|asked|requests?|requested|explain|example)\b/.test(unquoted)))
+      return false
+  }
+  const lead = unquoted.replace(/^[¿¡]\s*/, "").replace(EDIT_COURTESY_RE, "")
+  if (/\b(?:resalt\w*|subray\w*|destac\w*|highlight\w*)\b/.test(unquoted) && (
+    /^(?:como|que significa|explica\w*|por que|dime si|how|explain|why)\b/.test(lead) ||
+    /\b(?:no|sin|never|don't|do not)\s+(?:(?:lo|la|las|los|me|debes|deberias|vayas a|quiero que|puedes|ever)\s+){0,2}(?:resalt\w*|subray\w*|destac\w*|highlight\w*)\b/.test(lead)
+  )) return false
+  if (parseHighlightRequest(prompt)?.kind === "pdf_highlight") return true
   if (reviewRequestsCorrection(text)) return true
+  if (transformThenPlaceInDocument(text)) return true
   if (clauseLooksLikeEdit(text)) return true
   if (HIGHLIGHT_EDIT_RE.test(text.replace(QUOTED_EDIT_TEXT_RE, '""'))) return true
   // Real follow-ups name the file first and ask later ("en el mismo documento
@@ -145,7 +179,7 @@ export function looksLikeExplicitDocumentEdit(prompt: string): boolean {
     .replace(QUOTED_EDIT_TEXT_RE, " ")
     .replace(/\\_/g, "_")
     .replace(/#+\s*/g, " ")
-    .replace(/\S+\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, " ")
+    .replace(/\S{1,200}\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, " ")
   if (cleaned
     .split(/[\n.;]+/)
     .map((clause) => clause.replace(/^\s*(?:(?:el|la|mi|este|esta)\s+)?(?:docx|word|excel|xlsx|pptx|powerpoint|pdf|documento|archivo)\b\s*[,:]?\s*/, "").trim())
@@ -163,7 +197,7 @@ const FUZZY_EDIT_STEMS = [
   "llen", "rellen", "marc", "coment", "edit", "modif", "modific", "corrig", "correg", "cambi", "reempl", "sustitu",
   "actualiz", "quit", "borr", "elimin", "mejor", "arregl", "ajust", "renombr", "reescrib", "traduc", "parafrase", "numer",
 ]
-const FUZZY_DOC_TARGET_RE = /\b(?:documento|archivo|word|docx|excel|xlsx|hoja|celda|fila|columna|tabla|powerpoint|pptx|presentacion|diapositiva|slide|pdf|titulo|subtitulo|parrafo|seccion|capitulo|pagina|portada|anexo|informe|tesis|introduccion|conclusion(?:es)?|bibliografia|referencias|indice|encabezado|pie de pagina|vinetas?|grafico|observacion(?:es)?|comentarios?|campos?|casillas?|firma|formulario|matriz|ficha|items?|preguntas?|respuestas?|filas|columnas|celdas|notas?|texto)\b/
+const FUZZY_DOC_TARGET_RE = /\b(?:documento|archivo|word|docx|excel|xlsx|hoja|celda|fila|columna|tabla|powerpoint|pptx|presentacion|diapositiva|slide|pdf|titulo|subtitulo|parrafo|seccion|capitulo|pagina|portada|caratula|anexo|informe|tesis|introduccion|conclusion(?:es)?|bibliografia|referencias|indice|encabezado|pie de pagina|vinetas?|grafico|observacion(?:es)?|comentarios?|campos?|casillas?|firma|formulario|matriz|ficha|items?|preguntas?|respuestas?|filas|columnas|celdas|notas?|texto|autor(?:a|es|as)?|coautor(?:a|es|as)?|asesor(?:a|es|as)?|tesistas?|bachiller(?:es)?|jurados?)\b/
 const FUZZY_READ_ONLY_RE = /^\s*(?:explica|explicame|describe|resume|resumeme|analiza|revisa|que|como|por que|dime|cual|cuales|cuanto|traduceme lo que|no (?:edites|modifiques|reescribas|cambies))\b/
 
 function editDistanceAtMostOne(a: string, b: string): boolean {
@@ -204,7 +238,7 @@ export function fuzzyLooksLikeDocumentEdit(prompt: string): boolean {
   const text = raw
     .replace(/"[^"\n]*"|'[^'\n]*'|“[^”\n]*”|«[^»\n]*»/g, " ")
     .replace(/\\_/g, "_").replace(/#+\s*/g, " ")
-    .replace(/\S+\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, " ")
+    .replace(/\S{1,200}\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, " ")
     .replace(/[^a-z0-9ñ\s]/g, " ").replace(/\s+/g, " ").trim()
   if (!text || FUZZY_READ_ONLY_RE.test(text)) return false
   if (FUZZY_NEW_DOC_RE.test(text)) return false
@@ -219,8 +253,8 @@ function clauseLooksLikeEdit(text: string): boolean {
   const polite = /^(?:puedes|podrias|podras|me puedes|me podrias)\s+/.test(command)
   command = command.replace(EDIT_COURTESY_RE, "")
   // A location before the verb is still a direct instruction, not an inferred edit.
-  command = command.replace(/^(?:en|sobre)\s+(?:el|la|los|las|mi|este|esta)\s+(?:mismo\s+)?(?:titulo|portada|documento|word|archivo|informe|tabla|celda|hoja|diapositiva|pdf)\b[^,;.!?\n]{0,100}?(?=\s+(?:cambi|edit|modific|corrig|correg|reempla|sustitu|mejor|actualiz|pon|coloc))\s*[, :]?\s*/, "")
-  const action = /^(?:cambia(?:r|me|lo|la)?|cambies|edita(?:r|lo|la)?|edites|modifica(?:r|lo|la)?|modifiques|corrige(?:lo|la)?|corrijas|corregir|mejora(?:r|lo|la)?|mejores|reemplaza(?:r)?|reemplaces|sustituye|sustituyas|sustituir|renombra(?:r)?|renombres|borra(?:r)?|borres|elimina(?:r)?|elimines|quita(?:r)?|quites|agrega(?:r)?|agregues|anade|anadas|anadir|inserta(?:r)?|insertes|reescribe|reescribas|reescribir|actualiza(?:r)?|actualices|traduce|traduzcas|traducir|parafrasea(?:r)?|parafrasees|une|unas|unir|fusiona(?:r)?|fusiones|numera(?:r)?|numeres|rota(?:r)?|rotes|pon|poner|coloca(?:r)?|completa(?:r|lo|la|me)?|completes|llena(?:r|lo|la)?|llenes|rellena(?:r|lo|la)?|rellenes|marca(?:r|lo|la)?|marques|incorpora(?:r)?|incorpores|incluye|incluyas|replace|edit|modify|rewrite|rename|remove|merge|rotate|fill)\b/
+  command = command.replace(/^(?:en|sobre)\s+(?:el|la|los|las|mi|este|esta)\s+(?:mismo\s+)?(?:titulo|portada|caratula|documento|word|archivo|informe|tabla|celda|hoja|diapositiva|pdf)\b[^,;.!?\n]{0,100}?(?=\s+(?:cambi|edit|modific|corrig|correg|reempla|sustitu|mejor|actualiz|pon|coloc|agreg|anad|insert|incorpor|inclu|borr|elimin|quit|complet|llen|rellen|reescrib|traduc|parafrase|marc|numer))\s*[, :]?\s*/, "")
+  const action = /^(?:cambia(?:r|me|lo|la)?|cambies|edita(?:r|lo|la)?|edites|modifica(?:r|lo|la)?|modifiques|corrige(?:lo|la)?|corrijas|corregir|mejora(?:r|lo|la)?|mejores|reemplaza(?:r)?|reemplaces|sustituye|sustituyas|sustituir|renombra(?:r)?|renombres|borra(?:r)?|borres|elimina(?:r)?|elimines|quita(?:r)?|quites|agrega(?:r|lo|la|los|las)?|agregues|anade(?:lo|la|los|las)?|anadas|anadir|inserta(?:r|lo|la|los|las)?|insertes|reescribe|reescribas|reescribir|actualiza(?:r)?|actualices|traduce|traduzcas|traducir|parafrasea(?:r)?|parafrasees|une|unas|unir|fusiona(?:r)?|fusiones|numera(?:r)?|numeres|rota(?:r)?|rotes|pon|poner|coloca(?:r)?|completa(?:r|lo|la|me)?|completes|llena(?:r|lo|la)?|llenes|rellena(?:r|lo|la)?|rellenes|marca(?:r|lo|la)?|marques|incorpora(?:r)?|incorpores|incluye|incluyas|replace|edit|modify|rewrite|rename|remove|merge|rotate|fill)\b/
   const match = command.match(action)
   if (!match) return false
   // "¿Puedes editar documentos?" asks about capability; a concrete requested
@@ -359,8 +393,8 @@ export function createDocumentSandboxClient(options: ClientOptions = {}) {
       limits: { maxFiles: integer(limits.maxFiles) ? Math.min(limits.maxFiles, 10) : 0,
         maxFileBytes: integer(limits.maxFileBytes) ? Math.min(limits.maxFileBytes, 50 * 1024 * 1024) : 0 } }
   }
-  async function prepare(prompt: string, attachments: readonly unknown[], model: string, signal?: AbortSignal) {
-    const permission = (options.readPermission || readComposerPermission)()
+  async function prepare(prompt: string, attachments: readonly unknown[], model: string, signal?: AbortSignal, ownerId?: string | null) {
+    const permission = options.readPermission?.() ?? readComposerPermission(ownerId)
     if (composerBlocksTools(permission)) throw new DocumentSandboxClientError("E_PLAN_GATE")
     const caps = await capabilities(model, signal)
     if (!caps.enabled || !caps.ready) throw new DocumentSandboxClientError("E_NOT_READY")

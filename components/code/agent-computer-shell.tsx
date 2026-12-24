@@ -22,13 +22,16 @@ import {
 } from "lucide-react"
 
 import { cn } from "@/lib/utils"
-import { authenticatedFetch } from "@/lib/authenticated-fetch"
+import { authenticatedFetch, authSessionSignal } from "@/lib/authenticated-fetch"
 import { getSameOriginApiBaseUrl } from "@/lib/api-base-url"
 import { actComputerBrowser, readComputerBrowser, postComputerNavigate, type ComputerBrowserState, type ComputerBrowserAction } from "@/lib/computer-navigate-client"
 import { sanitizeNavigateUrl } from "@/lib/computer-navigate"
 import { PensandoBars } from "@/components/pensando-bars"
 import { imagePoint, type ImageViewerStroke } from "@/lib/image-viewer"
 import { IntegratedBrowserBar } from "@/components/chat/integrated-browser-bar"
+import { BrowserTextFinder, type FindHandle } from "./browser-text-finder"
+import { BrowserActionReview, type BrowserReview } from "./browser-action-review"
+import { useBrowserSource, type BrowserWorkspace } from "@/lib/chat/use-browser-source"
 import {
   CODE_PREVIEW_STATE_EVENT,
   type CodePreviewState,
@@ -42,12 +45,32 @@ function computerApiBase() {
 
 type DockApp = "desktop" | "browser" | "files" | "terminal"
 
-function isPresentationRepair(action: ComputerBrowserAction | null): boolean {
+type PresentationRepair = ComputerBrowserAction & { type: "browser_present" | "browser_resize" }
+type InventoryCheck = { action: ComputerBrowserAction["type"] | "source" | "reader" | "navigate"; failed?: boolean }
+
+// A redirect may change the request. Compare the final address acknowledged
+// by Chrome with the subsequent live inventory, including query and fragment.
+function confirmsDestination(state: ComputerBrowserState, target: string | null | undefined, actual: string) {
+  if (target && state.activeTabId !== target) return false
+  const active = state.tabs.find(tab => tab.id === state.activeTabId)
+  if (!active || !/^https?:\/\//i.test(active.url)) return false
+  try { return new URL(active.url).href === actual }
+  catch { return false }
+}
+
+function isPresentationRepair(action: ComputerBrowserAction | null): action is PresentationRepair {
   return action?.type === "browser_present" || action?.type === "browser_resize"
 }
 
 /** Phases that mean the agent computer is still coming up / working. */
 const IN_PROGRESS_PHASES = new Set(["starting", "loading", "building", "booting", "running"])
+// Explicit, user-clicked destinations only; the empty tab never navigates by itself.
+const QUICK_LINKS = [
+  { label: "Google", url: "https://www.google.com/" },
+  { label: "Wikipedia", url: "https://es.wikipedia.org/" },
+  { label: "YouTube", url: "https://www.youtube.com/" },
+  { label: "GitHub", url: "https://github.com/" },
+] as const
 
 export type AgentComputerLiveStatus = "starting" | "live" | "error" | "idle"
 
@@ -63,10 +86,15 @@ export type AgentComputerShellProps = {
   /** Open focused on the live browser so the agent can search the web. */
   initialDock?: DockApp
   navigateUrl?: string
+  sourceVisit?: boolean
+  onReturnToReader?: () => void
   autoNavigate?: boolean
   onAutoNavigationAttempt?: () => void
   cleanBrowser?: boolean
   browserSessionId?: string | null
+  browserWorkspace?: BrowserWorkspace
+  browserReview?: BrowserReview
+  allowFind?: boolean
   onBrowserModeChange?: (active: boolean) => void
   maximized?: boolean
   onToggleMaximize?: () => void
@@ -80,15 +108,21 @@ export function AgentComputerShell({
   liveStatus,
   initialDock = "browser",
   navigateUrl = "",
+  sourceVisit = false,
+  onReturnToReader,
   autoNavigate = true,
   onAutoNavigationAttempt,
   cleanBrowser = false,
   browserSessionId,
+  browserWorkspace,
+  browserReview,
+  allowFind = false,
   onBrowserModeChange,
   maximized = false,
   onToggleMaximize,
 }: AgentComputerShellProps) {
   const t = useTranslations("codex.panel.agentComputer")
+  const reader = useTranslations("reader")
   const [preview, setPreview] = React.useState<CodePreviewState | null>(null)
   const [routinesOpen, setRoutinesOpen] = React.useState(true)
   const [activeApp, setActiveApp] = React.useState<DockApp>(initialDock)
@@ -115,13 +149,22 @@ export function AgentComputerShell({
   const [browserState, setBrowserState] = React.useState<ComputerBrowserState | null>(null)
   const [browserBusy, setBrowserBusy] = React.useState(false)
   const [viewportGeneration, setViewportGeneration] = React.useState(0)
-  const [browserError, setBrowserError] = React.useState<string | null>(null)
+  const [browserError, setBrowserError] = React.useState<string | InventoryCheck | null>(null)
+  const inspection = browserError && typeof browserError !== "string" ? browserError : null
+  const checkAction = inspection?.action
+  const [checking, setChecking] = React.useState(false)
+  const checkInventory = React.useRef<(() => void) | null>(null)
+  const browserAuth = React.useMemo(() => authSessionSignal(), [conversationId, browserSessionId])
   const browserBusyRef = React.useRef(false)
   const browserBackgroundResize = React.useRef(false)
   const browserEpoch = React.useRef(0)
   const browserMutation = React.useRef(0)
   const browserReadAbort = React.useRef<AbortController | null>(null)
-  const retryBrowserAction = React.useRef<ComputerBrowserAction | null>(null)
+  // An unconfirmed tab or history change may already have run. Never retain
+  // a replayable command for it, even if the subsequent inventory read fails.
+  const retryBrowserAction = React.useRef<PresentationRepair | null>(null)
+  const tabCreationBlocked = React.useRef(false)
+  tabCreationBlocked.current = browserState?.canCreateTab === false
   const confirmedViewport = React.useRef(browserState?.viewport)
   confirmedViewport.current = browserState?.viewport
   const browserOperations = React.useRef<Promise<unknown>>(Promise.resolve())
@@ -183,7 +226,7 @@ export function AgentComputerShell({
       })
     return () => {
       stopped = true
-      if (browserEpoch.current === epoch) browserEpoch.current++
+      if (browserEpoch.current === epoch) browserEpoch.current = epoch + 1
       browserBusyRef.current = false
       browserBackgroundResize.current = false
       // Keep the shared wait reachable by rapid dock changes until it settles.
@@ -193,16 +236,24 @@ export function AgentComputerShell({
 
   const hasBrowserState = browserState !== null
   React.useEffect(() => {
+    setChecking(false)
     const chatId = conversationId?.trim() || ""
-    if (!browserVisible || !hasBrowserState || !browserSessionId) return
+    if (!browserVisible || !hasBrowserState || !browserSessionId || browserAuth.aborted) return
     const epoch = browserEpoch.current
+    // A recovered poll retires its own connection warning, without erasing
+    // a separate presentation or viewport repair requested by the server.
+    const pollRecovery: PresentationRepair = { type: "browser_present" }
     let stopped = false
+    let reading = false
     let timer: ReturnType<typeof setTimeout>
-    const pull = async () => {
-      if (stopped) return
+    const pull = async (manual = false) => {
+      if (stopped || reading || browserEpoch.current !== epoch) return
+      if (manual) clearTimeout(timer)
+      reading = true
       const mutation = browserMutation.current
       try {
         if (document.visibilityState !== "hidden" && !browserBusyRef.current) {
+          if (checkAction) setChecking(true)
           const controller = new AbortController()
           browserReadAbort.current = controller
           const state = await readComputerBrowser(chatId, browserSessionId, controller.signal)
@@ -211,45 +262,72 @@ export function AgentComputerShell({
             if (state.presentation === "desktop") {
               retryBrowserAction.current = { type: "browser_present" }
               setBrowserError("La vista del navegador necesita reconectarse. Pulsa Reintentar.")
+            } else if (checkAction) {
+              // A poll can show a changed URL but cannot prove that a reload
+              // ran. Acknowledge only an explicit inspection or a full bar.
+              const full = checkAction === "browser_tab_create" && state.canCreateTab === false
+              setBrowserError(manual || full ? null : { action: checkAction })
             } else {
+              if (retryBrowserAction.current === pollRecovery) retryBrowserAction.current = null
               setBrowserError((previous) => previous === "No se pudo actualizar el navegador. Inténtalo de nuevo." ? null : previous)
             }
           }
         }
       } catch {
         if (!stopped && browserEpoch.current === epoch && browserMutation.current === mutation) {
-          retryBrowserAction.current ||= { type: "browser_present" }
-          setBrowserError((previous) => previous || "No se pudo actualizar el navegador. Inténtalo de nuevo.")
+          if (checkAction) setBrowserError({ action: checkAction, failed: true })
+          else {
+            retryBrowserAction.current ||= pollRecovery
+            setBrowserError((previous) => previous || "No se pudo actualizar el navegador. Inténtalo de nuevo.")
+          }
         }
       } finally {
-        if (!stopped) timer = setTimeout(() => void pull(), 4000)
+        reading = false
+        if (!stopped) {
+          if (checkAction) setChecking(false)
+          timer = setTimeout(() => void pull(), 4000)
+        }
       }
     }
+    // Manual checks use the same single-flight read, epoch and abort signal
+    // as polling. Closing, logout or a replacement session detaches both.
+    if (checkAction) checkInventory.current = () => { void pull(true) }
     timer = setTimeout(() => void pull(), 4000)
-    return () => { stopped = true; clearTimeout(timer); browserReadAbort.current?.abort() }
-  }, [browserVisible, hasBrowserState, conversationId, browserSessionId])
+    const stop = () => {
+      if (stopped) return
+      stopped = true
+      clearTimeout(timer)
+      checkInventory.current = null
+      browserReadAbort.current?.abort()
+    }
+    browserAuth.addEventListener("abort", stop, { once: true })
+    return () => { browserAuth.removeEventListener("abort", stop); stop() }
+  }, [browserVisible, hasBrowserState, conversationId, browserSessionId, browserAuth, checkAction])
 
   const browserAction = React.useCallback(async (action: ComputerBrowserAction, recoverPresentation = false, backgroundResize = false) => {
     const chatId = conversationId?.trim() || ""
     if (!browserSessionId || (browserBusyRef.current && !browserBackgroundResize.current)) return null
+    // A retry can outlive a poll that reported a newly full browser.
+    if (action.type === "browser_tab_create" && tabCreationBlocked.current) return null
     if (["browser_tab_create", "browser_tab_select", "browser_tab_close", "browser_back", "browser_forward", "browser_reload", "browser_restore"].includes(action.type)) resetAnnotations()
     const epoch = browserEpoch.current
     const mutation = ++browserMutation.current
     browserReadAbort.current?.abort()
     // A pending presentation repair must survive later commands that the
     // server refuses until the viewport is usable again.
-    let pendingRepair = isPresentationRepair(retryBrowserAction.current) ? retryBrowserAction.current : null
-    retryBrowserAction.current = pendingRepair
+    // A background resize cannot confirm an earlier source or navigation.
+    const keepNotice = backgroundResize && !retryBrowserAction.current
+    let pendingRepair = retryBrowserAction.current
     browserBusyRef.current = true
     // Automatic sizing must not discard a URL entered between its start and end.
     // The first foreground command joins this queue and owns the busy state.
     browserBackgroundResize.current = backgroundResize && action.type === "browser_resize"
     setBrowserBusy(!browserBackgroundResize.current)
-    if (!pendingRepair) setBrowserError(null)
+    if (!pendingRepair && !keepNotice) setBrowserError(null)
     try {
       const state = await queueBrowser(async () => {
         if (browserEpoch.current !== epoch) throw new Error("La vista del navegador cambió")
-        if (isPresentationRepair(retryBrowserAction.current)) pendingRepair = retryBrowserAction.current
+        if (retryBrowserAction.current) pendingRepair = retryBrowserAction.current
         // An explicit retry can recover a partially restored framebuffer. Keep
         // both steps in this operation so no navigation can run between them.
         if (recoverPresentation && action.type === "browser_present") {
@@ -268,15 +346,17 @@ export function AgentComputerShell({
         if (recoverPresentation && action.type === "browser_present") setViewportGeneration((current) => current + 1)
         if (!pendingRepair || isPresentationRepair(action) || action.type === "browser_restore") {
           retryBrowserAction.current = null
-          setBrowserError(null)
+          if (!keepNotice) setBrowserError(null)
         }
         return state
       }
       return null
     } catch {
       if (browserEpoch.current === epoch) {
-        retryBrowserAction.current = isPresentationRepair(action) ? action : pendingRepair || action
-        setBrowserError("No se pudo completar la acción del navegador. Inténtalo de nuevo.")
+        retryBrowserAction.current = isPresentationRepair(action) ? action : pendingRepair
+        setBrowserError(retryBrowserAction.current
+          ? "No se pudo completar la acción del navegador. Inténtalo de nuevo."
+          : { action: action.type })
       }
       return null
     } finally {
@@ -287,32 +367,82 @@ export function AgentComputerShell({
       }
     }
   }, [conversationId, browserSessionId, queueBrowser, resetAnnotations])
-  const browserNavigate = async (url: string) => {
+  // A temporary handoff invalidates the previous intent even if the same
+  // chat and tab become available again before the server responds.
+  const tabVisit = sourceVisit ? "source" : onReturnToReader ? "reader" : null
+  const visitScope = React.useRef<object | null>(null)
+  React.useLayoutEffect(() => {
+    if (!tabVisit || !browserVisible || browserReview || !allowFind || !browserSessionId) return
+    visitScope.current = {}
+    return () => { visitScope.current = null }
+  }, [tabVisit, browserVisible, browserReview, allowFind, browserSessionId, conversationId, navigateUrl])
+  const browserNavigate = async (url: string, separateTab = false) => {
     if (!browserSessionId || (browserBusyRef.current && !browserBackgroundResize.current)) throw new Error("Navegador ocupado")
+    const scope = visitScope.current
+    let atLimit = false
     resetAnnotations()
     const epoch = browserEpoch.current
     const mutation = ++browserMutation.current
     browserReadAbort.current?.abort()
     // A pending presentation repair must survive later commands that the
     // server refuses until the viewport is usable again.
-    const pendingRepair = isPresentationRepair(retryBrowserAction.current) ? retryBrowserAction.current : null
-    retryBrowserAction.current = pendingRepair
+    const pendingRepair = retryBrowserAction.current
     browserBusyRef.current = true
     browserBackgroundResize.current = false
     setBrowserBusy(true)
     if (!pendingRepair) setBrowserError(null)
     try {
       const result = await queueBrowser(async () => {
-        if (browserEpoch.current !== epoch) throw new Error("La vista del navegador cambió")
-        const actual = await postComputerNavigate(conversationId, url, browserState?.activeTabId || undefined, browserSessionId)
-        const state = await readComputerBrowser(conversationId?.trim() || "", browserSessionId)
-        return { actual, state }
+        const chatId = conversationId?.trim() || ""
+        const checkScope = () => {
+          if (browserAuth.aborted || browserEpoch.current !== epoch || (separateTab && (!scope || visitScope.current !== scope))) {
+            throw new Error("La vista del navegador cambió")
+          }
+        }
+        checkScope()
+        let target = browserState?.activeTabId
+        if (separateTab) {
+          if (!browserState) throw new Error("source_unavailable")
+          const existing = browserState.tabs.find(tab => tab.id === target && tab.url === url)
+            ?? browserState.tabs.find(tab => tab.url === url)
+          if (existing) {
+            const state = existing.id === target ? browserState :
+              await actComputerBrowser(chatId, browserSessionId, { type: "browser_tab_select", tabId: existing.id })
+            checkScope()
+            return { state, actual: url, target: existing.id }
+          }
+          // Never navigate a tab already owned by the user, even if the
+          // response to creating a tab is late or ambiguous.
+          atLimit = browserState.canCreateTab === false || tabCreationBlocked.current
+          if (atLimit) throw new Error("source_tab_limit")
+          const next = await actComputerBrowser(chatId, browserSessionId, { type: "browser_tab_create" })
+          checkScope()
+          const created = next.tabs.find(tab => tab.id === next.activeTabId)
+          if (!created?.id || created.url !== "about:blank" || browserState.tabs.some(tab => tab.id === created.id)) {
+            throw new Error("source_tab_unconfirmed")
+          }
+          setBrowserState(next)
+          target = created.id
+        }
+        const actual = await postComputerNavigate(conversationId, url, target || undefined, browserSessionId)
+        checkScope()
+        const state = await readComputerBrowser(chatId, browserSessionId)
+        checkScope()
+        return { actual, state, target }
       })
-      if (browserEpoch.current !== epoch) throw new Error("La conversación cambió")
+      if (browserAuth.aborted || browserEpoch.current !== epoch) return null
       setBrowserState(result.state)
+      if (!confirmsDestination(result.state, result.target, result.actual)) {
+        // Keep the real tab visible. A fresh inventory is the only safe
+        // follow-up: never repeat a possibly committed POST.
+        if (!pendingRepair && !retryBrowserAction.current) setBrowserError({ action: separateTab && tabVisit || "navigate" })
+        return null
+      }
       return result.actual
     } catch {
-      if (browserEpoch.current === epoch) setBrowserError("No se pudo abrir la página. Revisa la dirección e inténtalo de nuevo.")
+      if (browserAuth.aborted || browserEpoch.current !== epoch) return null
+      setBrowserError(separateTab ?
+        reader(atLimit ? "interactiveTabLimit" : tabVisit === "reader" ? "readerTabFailed" : "sourceTabFailed") : "No se pudo abrir la página. Revisa la dirección e inténtalo de nuevo.")
       throw new Error("No se pudo abrir la página")
     } finally {
       if (browserEpoch.current === epoch && browserMutation.current === mutation) {
@@ -333,8 +463,8 @@ export function AgentComputerShell({
     if (!browserVisible || !hasBrowserState || browserBusy || !autoNavigate || !parsed.ok || lastAutoNavigation.current === stamp) return
     lastAutoNavigation.current = stamp
     autoAttemptCallback.current?.()
-    void navigateCallback.current(parsed.url).catch(() => undefined) // browserNavigate exposes the failure above.
-  }, [browserVisible, hasBrowserState, browserBusy, autoNavigate, navigateUrl, conversationId])
+    void navigateCallback.current(parsed.url, Boolean(tabVisit)).catch(() => undefined) // browserNavigate exposes the failure above.
+  }, [browserVisible, hasBrowserState, browserBusy, autoNavigate, navigateUrl, conversationId, tabVisit])
 
   // Resize the actual remote viewport, not a CSS crop. One request runs at a
   // time; resizing the panel replaces the pending size instead of building a queue.
@@ -375,6 +505,10 @@ export function AgentComputerShell({
     return () => { stopped = true; clearTimeout(timer); observer.disconnect() }
   }, [browserVisible, hasBrowserState, browserAction, viewportGeneration])
   const activeBrowserTab = browserState?.tabs.find((tab) => tab.id === browserState.activeTabId)
+  const source = useBrowserSource({
+    workspace: browserWorkspace, conversationId, sessionId: browserSessionId, tab: activeBrowserTab,
+    ready: browserVisible && !!browserState?.viewport && !browserBusy && !browserError && liveStatus !== "error",
+  })
   const emptyBrowser = browserVisible && browserState && (!activeBrowserTab || /^(?:about:blank|chrome:\/\/(?:newtab|new-tab-page)\/?|)$/.test(activeBrowserTab.url))
 
   React.useEffect(() => {
@@ -403,7 +537,19 @@ export function AgentComputerShell({
   const isError = useSessionStatus ? liveStatus === "error" : preview?.phase === "error"
   const statusPhase = useSessionStatus ? liveStatus : (preview?.phase ?? "idle")
 
-  const annotationAvailable = Boolean(browserVisible && browserState && !emptyBrowser && isLive && !browserBusy && !browserError)
+  const finder = React.useRef<FindHandle>(null)
+  const findSource = allowFind && isLive && !browserReview && source?.canAdd && browserWorkspace && browserSessionId &&
+    browserState?.presentation === "embedded" && activeBrowserTab && annotationMode === "interact" && !annotationStrokes.length
+    ? { userId: browserWorkspace.owner, conversationId: conversationId?.trim() || null,
+        sessionId: browserSessionId, tabId: activeBrowserTab.id, url: activeBrowserTab.url }
+    : null
+  const bookmarkContext = allowFind && isLive && !browserReview && browserVisible && !browserBusy && !browserError &&
+    browserWorkspace?.owner && browserSessionId && browserState?.presentation === "embedded" && activeBrowserTab &&
+    (emptyBrowser || source?.canAdd) && annotationMode === "interact" && !annotationStrokes.length
+      ? { owner: browserWorkspace.owner, label: reader("savedLinks"),
+          scope: JSON.stringify([browserWorkspace.owner, conversationId, browserSessionId, activeBrowserTab.id, activeBrowserTab.url]) }
+      : undefined
+  const annotationAvailable = Boolean(browserVisible && browserState?.viewport && !emptyBrowser && isLive && !browserBusy && !browserError)
   React.useEffect(() => {
     resetAnnotations()
   }, [browserVisible, browserSessionId, conversationId, activeBrowserTab?.id, activeBrowserTab?.url, resetAnnotations])
@@ -497,6 +643,10 @@ export function AgentComputerShell({
     if (!willNavigate && initialDock && initialDock !== "desktop") void focusApp(initialDock)
   }, [conversationId, initialDock, focusApp, autoNavigate, navigateUrl, cleanBrowser])
 
+  const checkLabel = inspection?.failed ? "checkFailed" : checkAction === "source" ? "sourceTabFailed"
+    : checkAction === "reader" ? "readerTabFailed" : "checkAction"
+  const notice = typeof browserError === "string" ? browserError : inspection ? reader(checkLabel) : null
+  const repair = retryBrowserAction.current
   return (
     <section
       className={cn("flex h-full min-h-0 min-w-0 flex-col", browserVisible ? "sira-browser-window bg-white dark:bg-zinc-950" : "bg-[#e8e8ea] dark:bg-[#101012]")}
@@ -507,10 +657,17 @@ export function AgentComputerShell({
     >
       {/* The browser uses real session controls; other desktop apps keep their existing chrome. */}
       {browserVisible ? <IntegratedBrowserBar browserControls={{
-        state: browserState, busy: browserBusy || !browserSessionId, error: browserError || (liveStatus === "error" ? "La computadora no está disponible. Usa el botón Reintentar de la pantalla." : null),
+        source,
+        bookmarks: bookmarkContext,
+        find: findSource ? { open: () => finder.current?.open(), label: reader("find") } : undefined,
+        state: browserState, busy: browserBusy || !browserSessionId, error: notice || (liveStatus === "error" ? "La computadora no está disponible. Usa el botón Reintentar de la pantalla." : null),
         onAction: browserAction,
-        onRetry: retryBrowserAction.current ? () => browserAction(retryBrowserAction.current!, retryBrowserAction.current?.type === "browser_present") : undefined,
-        onNavigate: browserNavigate, onClose, onToggleMaximize, maximized,
+        onCheck: inspection ? () => checkInventory.current?.() : undefined, checking,
+        onRetry: repair ? async () => {
+          if (repair === retryBrowserAction.current && !browserAuth.aborted) await browserAction(repair, repair.type === "browser_present")
+        } : undefined,
+        onNavigate: browserNavigate, onClose, returnToSources: sourceVisit, onToggleMaximize, maximized,
+        onReturnToReader: allowFind && !browserReview && !sourceVisit ? onReturnToReader : undefined,
         annotationMode, annotationAvailable, hasAnnotations: annotationStrokes.length > 0,
         onAnnotationModeChange: (mode) => { stopAnnotationStroke(); setAnnotationMode(mode === "draw" && annotationAvailable ? "draw" : "interact") },
         onClearAnnotations: clearAnnotations,
@@ -532,7 +689,7 @@ export function AgentComputerShell({
           <IntegratedBrowserBar
             conversationId={conversationId}
             initialUrl={navigateUrl}
-            autoNavigate={autoNavigate}
+            autoNavigate={autoNavigate && !tabVisit}
             onNavigated={() => {
               setActiveApp("browser")
               setFocusNote(t("dock.focusedBrowser"))
@@ -578,6 +735,12 @@ export function AgentComputerShell({
       {/* Live viewport — the existing preview canvas, framed */}
       <div ref={browserViewport} data-testid="browser-viewport" className="relative min-h-0 min-w-0 flex-1">
         {children}
+        {findSource && <BrowserTextFinder key={JSON.stringify(findSource)} ref={finder}
+          viewport={browserViewport} source={findSource} />}
+        {browserReview ? (
+          <BrowserActionReview review={browserReview} viewport={browserViewport}
+            state={browserVisible && isLive && !browserError && !browserBusy ? browserState : null} />
+        ) : null}
         {annotationAvailable || (browserVisible && annotationStrokes.length > 0) ? <svg
           ref={annotationSurface} viewBox="0 0 100 100" preserveAspectRatio="none" tabIndex={-1}
           aria-label="Anotaciones temporales de la página" data-testid="browser-annotations"
@@ -589,10 +752,21 @@ export function AgentComputerShell({
           points={stroke.points.map((point) => `${point.x},${point.y}`).join(" ")} fill="none" stroke={stroke.color}
           strokeWidth={stroke.width} strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" pointerEvents="none"
         />)}</svg> : null}
-        {emptyBrowser ? <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-white px-6 text-center dark:bg-zinc-950" data-testid="browser-empty-state">
-          <Globe className="h-7 w-7 text-zinc-400" aria-hidden />
-          <h2 className="text-lg font-medium">Navega con SiraGPT</h2>
-          <p className="max-w-sm text-sm leading-6 text-muted-foreground">Escribe una URL o pídele a SiraGPT que abra un sitio. Puedes navegar desde aquí.</p>
+        {emptyBrowser ? <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-5 bg-gradient-to-b from-white to-slate-50 px-6 text-center dark:from-zinc-950 dark:to-[#0c0c0e]" data-testid="browser-empty-state">
+          <span className="flex h-14 w-14 items-center justify-center rounded-2xl border border-slate-200/90 bg-white shadow-[0_8px_24px_-8px_rgb(15_23_42/0.18)] dark:border-zinc-800 dark:bg-zinc-900" aria-hidden>
+            <Globe className="h-7 w-7 text-sky-500" />
+          </span>
+          <div className="flex flex-col items-center gap-2">
+            <h2 className="text-[19px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">Navega con SiraGPT</h2>
+            <p className="max-w-md text-[14px] leading-relaxed text-muted-foreground">Escribe una URL o pídele a SiraGPT que abra un sitio. Puedes navegar desde aquí.</p>
+          </div>
+          <div className="flex max-w-lg flex-wrap items-center justify-center gap-2.5" data-testid="browser-quick-links">
+            {QUICK_LINKS.map((link) => <button key={link.url} type="button" disabled={browserBusy || !browserSessionId}
+              className="no-default-focus-ring inline-flex h-9 items-center gap-2 rounded-full border border-slate-200/90 bg-white px-4 text-[13px] font-medium text-zinc-700 shadow-sm transition-all hover:-translate-y-0.5 hover:border-sky-300 hover:text-sky-700 hover:shadow-md focus-visible:shadow-[inset_0_0_0_2px_hsl(var(--celeste))] disabled:pointer-events-none disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:border-sky-700 dark:hover:text-sky-300"
+              onClick={() => { void browserNavigate(link.url).catch(() => undefined) }}>
+              <Globe className="h-4 w-4 text-zinc-400" aria-hidden />{link.label}
+            </button>)}
+          </div>
         </div> : null}
         {browserVisible && !browserState && !browserError && liveStatus !== "error" ? <div className="absolute inset-0 z-10 flex items-center justify-center gap-2 bg-white text-sm text-muted-foreground dark:bg-zinc-950" role="status"><PensandoBars size={20} />Preparando navegador…</div> : null}
         {isInProgress && !browserVisible ? (

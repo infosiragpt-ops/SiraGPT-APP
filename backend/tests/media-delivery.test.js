@@ -77,6 +77,7 @@ async function harness(t, { files = [], chats = ['chat1'], transcripts = {}, env
       return ids.map(id => state.files.get(id)).filter(row => row && row.userId === userId && !row.deletedAt).map(row => ({ ...row }));
     },
     loadTranscript: async (_prisma, { fileId }) => transcripts[fileId] || null,
+    readJobStates: async ({ fileIds }) => Object.fromEntries(fileIds.map(id => [id, 'missing'])),
     buildArtifacts: async ({ rows }) => {
       state.built++;
       return [{ filename: 'clase-transcripcion.txt', base64: Buffer.from(rows.map(r => r.extractedText || '').join('\n')).toString('base64'), mime: 'text/plain' }];
@@ -583,7 +584,7 @@ test('a translation covers the transcript asked for, never only the moment asked
   assert.deepEqual(labelled[1], { start: 600, end: 1200 });
 });
 
-test('files still pending past the ceiling are delivered as pending', async (t) => {
+test('orphaned files past the ceiling are honestly reported as pending', async (t) => {
   const { service, state, clock } = await harness(t, { files: [ready('a'), fileRow('b')] });
   const record = await service.createDelivery(newDelivery({ fileIds: ['a', 'b'], fileNames: ['a.mp4', 'b.mp4'] }));
   assert.equal((await service.deliverOne(record.id)).status, 'waiting');
@@ -593,6 +594,38 @@ test('files still pending past the ceiling are delivered as pending', async (t) 
   assert.match(content, /1 completo, 1 pendiente/);
   assert.match(content, /«b\.mp4»: sigue en la cola/);
   assert.match(content, /continúa transcribiéndose/);
+});
+
+test('a queued ten-hour recording still delivers after more than a day and only once', async (t) => {
+  for (const jobState of ['waiting', 'active', 'delayed', 'paused', 'prioritized', 'waiting-children']) {
+    const reads = [];
+    const h = await harness(t, { files: [ready('a'), fileRow('b')], overrides: {
+      readJobStates: async args => { reads.push(args); return { b: jobState }; },
+    } });
+    const record = await h.service.createDelivery(newDelivery({ fileIds: ['a', 'b'] }));
+    h.clock.t += 48 * 60 * MIN;
+    assert.equal((await h.service.deliverOne(record.id)).status, 'waiting', jobState);
+    assert.equal(h.state.messages.length, 0);
+    assert.equal((await h.store.get(record.id)).status, 'pending');
+    assert.deepEqual(reads[0], { fileIds: ['b'], userId: 'u1' });
+    h.state.files.set('b', ready('b'));
+    await h.service.onMediaTerminal({ fileId: 'b', userId: 'u1' });
+    assert.equal(h.state.messages.length, 1);
+    assert.equal(h.state.messages[0].metadata.mediaBatch.ready, 2);
+    await h.service.onMediaTerminal({ fileId: 'b', userId: 'u1' });
+    assert.equal(h.state.messages.length, 1);
+  }
+});
+
+test('a temporarily unreachable queue never expires an overdue delivery', async (t) => {
+  for (const readJobStates of [async () => ({ clase: 'unknown' }), async () => { throw new Error('Redis unavailable'); }]) {
+    const h = await harness(t, { files: [fileRow('clase')], overrides: { readJobStates } });
+    const record = await h.service.createDelivery(newDelivery());
+    h.clock.t += 48 * 60 * MIN;
+    assert.equal((await h.service.deliverOne(record.id)).status, 'waiting');
+    assert.equal(h.state.messages.length, 0);
+    assert.equal((await h.store.get(record.id)).status, 'pending');
+  }
 });
 
 test('onMediaTerminal only touches the owner\'s deliveries and rejects bad ids', async (t) => {
@@ -631,6 +664,9 @@ test('default chat + message writers: ownership check, agent-task envelope, chat
   assert.match(msg.content, /^```agent-task-state\n/);
   const envelope = JSON.parse(msg.content.split('\n')[1]);
   assert.equal(envelope.done, true);
+  assert.deepEqual(envelope.approvals, []);
+  assert.deepEqual(envelope.qualityGates, []);
+  assert.deepEqual(envelope.repairs, []);
   assert.equal(envelope.artifacts[0].id, 'art1');
   assert.match(envelope.finalText, /Tu transcripción de «clase\.mp4» está lista/);
   assert.equal(msg.metadata.source, 'media-delivery');
@@ -972,4 +1008,56 @@ test('fallback Word render: a unique working copy that is removed afterwards', a
   assert.equal(new Set(names).size, 2, 'each render gets its own working name');
   assert.ok(names.every(name => /^transcript-[0-9a-f-]{36}\.docx$/.test(name)));
   assert.deepEqual(await fs.readdir(dir), [], 'no working copy left behind');
+});
+
+test('Mistral cloud RTF, extracted sourceName fidelity, >30-file status cap, and pinned model fidelity', async (t) => {
+  const { engineFamily, estimateTranscriptionSeconds } = require('../src/services/media-delivery');
+  assert.equal(engineFamily('mistral'), 'cloud');
+  assert.equal(engineFamily('voxtral-mini-latest'), 'cloud');
+  assert.ok(estimateTranscriptionSeconds({ durationSec: 3600, engine: 'mistral' }) < estimateTranscriptionSeconds({ durationSec: 3600, engine: 'local' }));
+
+  // Extracted video delivered into a fresh chat uses sourceName in chat title, message, and push notification.
+  const extractedFile = Object.assign(ready('ext-vid', { originalName: 'Seminario_IA.audio.ogg', mimeType: 'audio/ogg' }), {});
+  let createdChatTitle = null;
+  const h = await harness(t, {
+    chats: ['chat1', 'fresh-chat'],
+    files: [extractedFile],
+    transcripts: { 'ext-vid': { language: 'es', durationSec: 900, sourceMedia: 'video', sourceName: 'Seminario_IA.mp4',
+      segments: [{ start: 0, end: 30, text: 'Bienvenidos al seminario de inteligencia artificial.' }] } },
+    overrides: {
+      ensureChat: async ({ title }) => { createdChatTitle = title; return { chatId: 'fresh-chat', created: true }; },
+    },
+  });
+  const rec = await h.service.createDelivery(newDelivery({ fileIds: ['ext-vid'], fileNames: ['Seminario_IA.audio.ogg'], chatId: null }));
+  const delivered = await h.service.deliverOne(rec.id);
+  assert.equal(delivered.status, 'delivered');
+  assert.match(createdChatTitle, /Seminario_IA\.mp4/);
+  assert.doesNotMatch(createdChatTitle, /audio\.ogg/);
+  assert.match(h.state.messages[0].content, /Seminario\\_IA\.mp4|Seminario_IA\.mp4/);
+  assert.doesNotMatch(h.state.messages[0].content, /audio\.ogg/);
+  assert.match(h.state.notifications[0].title, /Seminario_IA\.mp4/);
+
+  // >30 files: every failed and partial row is preserved while ready rows are bounded cleanly.
+  const { deliveryMessage } = require('../src/services/media-delivery');
+  const bulkRows = [
+    ...Array.from({ length: 34 }, (_, i) => ({ id: `r${i + 1}`, originalName: `Audio_${i + 1}.mp3`, processingStage: 'ready',
+      deliveryState: 'ready', extractedText: `Texto completo del archivo ${i + 1}.` })),
+    { id: 'f-err', originalName: 'Audio_Roto.mp3', processingStage: 'failed', deliveryState: 'failed', processingError: 'Archivo dañado', extractedText: null },
+  ];
+  const msg = deliveryMessage({ delivery: { mode: 'transcript', formats: ['txt', 'zip'] }, rows: bulkRows, transcripts: {}, artifacts: [] });
+  assert.match(msg, /Audio_Roto\.mp3.*Archivo dañado/, 'failed rows are never hidden');
+  assert.match(msg, /…y 14 archivos completos más \(incluidos en los adjuntos\)/);
+
+  // Pinned model flag survives store normalization and reaches resolveAgentRuntimeClient.
+  const pinnedRecord = await h.service.createDelivery(newDelivery({
+    fileIds: ['ext-vid'],
+    mode: 'analysis',
+    model: { id: 'deepseek-v4-pro', provider: 'deepseek', pinned: true },
+    output: { wantsZip: true, alsoPdf: true },
+    formats: ['txt', 'docx', 'pdf', 'zip'],
+  }));
+  assert.equal(pinnedRecord.model.pinned, true);
+  assert.equal(pinnedRecord.output.wantsZip, true);
+  assert.equal(pinnedRecord.output.alsoPdf, true);
+  assert.ok(pinnedRecord.formats.includes('zip'));
 });

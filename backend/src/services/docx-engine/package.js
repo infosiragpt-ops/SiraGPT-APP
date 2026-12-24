@@ -36,7 +36,7 @@ function partLabel(name) {
   return name;
 }
 
-function readSafeXml(entry) {
+function readOfficeXml(entry) {
   const bytes = entry.asNodeBuffer();
   if (bytes.length > MAX_PART_BYTES) throw new DocxPackageError('Una parte del documento es demasiado grande para editarla con precisión.', 'DOCX_ENGINE_TOO_LARGE');
   const xml = bytes.toString('utf8');
@@ -44,6 +44,11 @@ function readSafeXml(entry) {
     || /<\?xml\b[^?]*encoding\s*=\s*["'](?!UTF-8["']|utf-8["'])/i.test(xml)
     || XMLValidator.validate(xml) !== true)
     throw new DocxPackageError('El Word contiene XML inválido o no compatible.');
+  return xml;
+}
+
+function readSafeXml(entry) {
+  const xml = readOfficeXml(entry);
   // Operations intentionally use the standard w: prefix. Fail closed for
   // rebinding it instead of treating arbitrary XML as WordprocessingML.
   const namespaces = [...xml.matchAll(/\bxmlns:w\s*=\s*["']([^"']+)["']/g)];
@@ -135,4 +140,4 @@ function saveDocxPackage(pkg) {
   return output.generate({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 6 } });
 }
 
-module.exports = { openDocxPackage, saveDocxPackage, partLabel, DocxPackageError, EDITABLE_PART_RE };
+module.exports = { readOfficeXml, readSafeXml, openDocxPackage, saveDocxPackage, partLabel, DocxPackageError, EDITABLE_PART_RE };

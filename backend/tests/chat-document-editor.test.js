@@ -115,7 +115,10 @@ test('attached documents are edited by the picked model client and saved as chat
   assert.equal(saved[0].chatId, 'chat-1');
   assert.equal(result.artifacts[0].downloadUrl, '/api/agent/artifact/abc1def?name=informe-editado.docx');
   assert.equal(result.summary, 'Listo. Generé el archivo **`informe-editado.docx`**.');
-  assert.deepEqual(stages.map((s) => s.label), ['Abriendo el documento', 'Editando el documento']);
+  assert.deepEqual(stages.map((s) => s.label), ['Abriendo el documento', 'Abriendo el documento', 'Editando el documento']);
+  assert.deepEqual(stages.slice(0, 2).map(s => s.step), ['tool_call', 'tool_result']);
+  assert.equal(stages[0].callId, stages[1].callId);
+  assert.equal(stages[1].ok, true);
 });
 
 test('provider-level failures never switch away from the selected client or model', async () => {
@@ -732,4 +735,92 @@ test('agent-loop artifacts stored in the agent-task-state block are found as the
   assert.deepEqual(reattached.map((s) => s.name), ['CARTA_rgp__editado_.docx']);
   const followup = await resolveEditSources({ prisma, userId: USER, chatId: 'chat-1', deps });
   assert.deepEqual(followup.map((s) => s.name), ['CARTA_rgp__editado_.docx']);
+});
+
+test('automatic filenames retain a readable revision suffix across storage, including long names', () => {
+  const { revisionFilename } = INTERNAL;
+  const { sanitizeArtifactFilename } = require('../src/services/agents/task-tools').INTERNAL;
+  const { editedFilename } = require('../src/services/docx-engine');
+  const first = sanitizeArtifactFilename(revisionFilename(editedFilename('Plan.docx')));
+  assert.equal(first, 'Plan-editado.docx');
+  const second = sanitizeArtifactFilename(revisionFilename(editedFilename(first)));
+  assert.equal(second, 'Plan-editado_v2.docx');
+  assert.equal(editedFilename(second), 'Plan (editado v3).docx');
+  assert.equal(revisionFilename('Plan (editado).docx', 2), 'Plan-copia-2.docx');
+  const long = sanitizeArtifactFilename(revisionFilename('z'.repeat(190) + ' (editado v4).docx', 13));
+  assert.equal(long.length, 120);
+  assert.match(long, /-copia-13\.docx$/);
+  assert.equal(revisionFilename('Informe_final.xlsx'), 'Informe_final.xlsx');
+  for (const ext of ['.pptx', '.xlsx']) {
+    const delivered = revisionFilename(editedFilename('Plan-editado' + ext));
+    assert.equal(delivered, 'Plan (editado v2)' + ext);
+    assert.equal(editedFilename(sanitizeArtifactFilename(delivered)), 'Plan (editado v3)' + ext);
+    const longAuto = revisionFilename(editedFilename('ñ'.repeat(190) + '-editado' + ext));
+    assert.equal(longAuto.length, 120);
+    assert.ok(longAuto.endsWith(' (editado v2)' + ext));
+    assert.equal(revisionFilename(delivered, 3), 'Plan-copia-3' + ext);
+  }
+  assert.equal(revisionFilename('Mi editado.docx'), 'Mi editado.docx');
+});
+
+for (const ext of ['pptx', 'xlsx']) test('pinned ' + ext + ' revisions keep exactly the passed file through delivery', async () => {
+  const prisma = fakePrisma({ files: [{ id: 'first', userId: USER, originalName: 'Plan.' + ext, path: 'r2:uploads/one' }] });
+  const input = Buffer.from('fixture-only');
+  const selections = [];
+  let legacyCalls = 0;
+  const { deps, saved } = baseDeps({
+    readSourceBuffer: async () => ({ buffer: input, async cleanup() {} }),
+    tryDeterministicEdit: async () => { legacyCalls++; return null; },
+    runDocumentAgent: async ({ files }) => {
+      selections.push(files);
+      return { stoppedReason: 'final', outputs: [{ name: 'Plan.' + ext, buffer: Buffer.from('revised'), valid: true }] };
+    },
+  });
+  const result = await runChatDocumentEdit({
+    prisma, userId: USER, chatId: 'chat-1', fileIds: ['first'], instruction: 'Cambia el título por «Norte»',
+    sourceVersion: 'attached', copyNumber: 3, deps,
+    llm: { client: { chat: { completions: { create() {} } } }, model: 'test', provider: 'test' },
+  });
+  assert.equal(result.ok, true, result.message);
+  assert.equal(legacyCalls, 0);
+  assert.deepEqual(prisma.calls.message, []);
+  assert.equal(selections.length, 1);
+  assert.equal(selections[0].length, 1);
+  assert.equal(String(selections[0][0].buffer), 'fixture-only');
+  assert.equal(saved[0].filename, 'Plan-copia-3.' + ext);
+  assert.equal(saved[0].validation.documentEdit.sourceFileId, 'first');
+});
+
+test('follow-ups resolve the exact visible alias of old edited copies and preserve ownership', async (t) => {
+  const item = (filename, sourceFileId, chatId = 'chat-1') => ({
+    metadata: { filename, ownerUserId: USER, chatId, validation: {
+      documentEdit: { sourceFileId, sourceFilename: 'Plan.docx' },
+    } }, bytes: Buffer.from('test'),
+  });
+  const artifactDir = tempArtifactDir({
+    aaa111: item('Plan_-_editado_v2_.docx', 'f1'),
+    bbb222: item('Plan-copia-3.docx', 'f1'),
+    ccc333: item('Plan-editado_v2.docx', 'f2', 'chat-2'),
+    ddd444: item('Plan-editado_v2.docx', 'f3'),
+    eee555: { metadata: { ownerUserId: USER, filename: 'Plan__editado_v2_.docx' }, bytes: Buffer.from('raw') },
+  });
+  t.after(() => fs.rmSync(artifactDir, { recursive: true, force: true }));
+  const { deps } = baseDeps({ artifactDir });
+  const make = (ids) => fakePrisma({
+    files: [{ id: 'f1', userId: USER, originalName: 'Plan.docx' }, { id: 'f2', userId: USER, originalName: 'Plan-editado_v2.docx' }],
+    messages: ids.map(artifactId => ({ role: 'ASSISTANT', files: [{ artifactId }] })),
+  });
+  const options = { prisma: make(['ccc333', 'bbb222', 'aaa111']), deps, userId: USER,
+    chatId: 'chat-1', instruction: 'Modifica el título de Plan-editado_v2.docx.' };
+  const precise = { ...options, fileIds: ['f1'], instruction: 'En Plan-editado_v2.docx recién editado cambia solo el título.' };
+  for (const request of [options, precise, { ...options, instruction: 'Edita el título de Plan_-_editado_v2_.docx.' }]) {
+    const picked = await resolveEditSources(request);
+    assert.deepEqual(picked.map(s => [s.artifactId, s.name]), [['aaa111', 'Plan_-_editado_v2_.docx']]);
+  }
+  for (const request of [options, precise]) {
+    await assert.rejects(resolveEditSources({ ...request, prisma: make(['ddd444', 'aaa111']) }),
+      { code: 'DOCUMENT_EDIT_SOURCE_AMBIGUOUS' });
+  }
+  await assert.rejects(resolveEditSources({ ...precise, fileIds: ['f2'] }), { code: 'DOCUMENT_EDIT_SOURCE_AMBIGUOUS' });
+  await assert.rejects(resolveEditSources({ ...options, prisma: make(['eee555']) }), { code: 'DOCUMENT_EDIT_SOURCE_NOT_FOUND' });
 });

@@ -44,7 +44,9 @@ import {
 import { Input } from "@/components/ui/input"
 import { SidebarTrigger } from "@/components/ui/sidebar"
 import { cn } from "@/lib/utils"
-import { projectsService, type Project } from "@/lib/projects-service"
+import { projectsService, ProjectUploadError, type Project } from "@/lib/projects-service"
+import { useAuth } from "@/lib/auth-context-integrated"
+import { authSessionSignal, captureAuthSession, isAuthSessionCurrent } from "@/lib/authenticated-fetch"
 import { CreateProjectDialog } from "@/components/projects/create-project-dialog"
 import {
   daysUntilProjectDelete,
@@ -85,6 +87,12 @@ const ARTIFACT_OPTIONS: Array<{ value: ArtifactFilter; label: string }> = [
 ]
 
 export default function ProjectsPage() {
+  const { user } = useAuth()
+  const owner = user?.id || ""
+  return <ProjectsGallery key={owner} owner={owner} />
+}
+
+function ProjectsGallery({ owner }: { owner: string }) {
   const t = useTranslations("projects")
   const router = useRouter()
 
@@ -99,6 +107,19 @@ export default function ProjectsPage() {
   const [restoringProjectId, setRestoringProjectId] = React.useState<string | null>(null)
   const [deleteProject, setDeleteProject] = React.useState<AppProject | null>(null)
   const [createOpen, setCreateOpen] = React.useState(false)
+  const [uploading, setUploading] = React.useState(false)
+  const [session] = React.useState(authSessionSignal)
+  const lifetime = React.useRef<AbortSignal | null>(null)
+  React.useLayoutEffect(() => {
+    const request = new AbortController()
+    lifetime.current = AbortSignal.any([session, request.signal])
+    const clear = () => { setCreateOpen(false); setProjects([]) }
+    session.addEventListener("abort", clear, { once: true })
+    return () => {
+      session.removeEventListener("abort", clear)
+      request.abort()
+    }
+  }, [session])
 
   const dateLocale = React.useMemo(() => {
     if (typeof document !== "undefined" && document.documentElement.lang?.startsWith("es")) return dfEs
@@ -106,15 +127,16 @@ export default function ProjectsPage() {
   }, [])
 
   const loadProjects = React.useCallback(() => {
+    if (!owner || session.aborted) return
     let cancelled = false
     setLoading(true)
     projectsService
       .list({ sort: "activity", trash: projectScope === "trash" })
       .then((rows) => {
-        if (!cancelled) setProjects(rows)
+        if (!cancelled && !session.aborted) setProjects(rows)
       })
       .catch((err: any) => {
-        if (!cancelled) {
+        if (!cancelled && !session.aborted) {
           setProjects([])
           toast.error(err?.message || t("listFailed"))
         }
@@ -125,7 +147,7 @@ export default function ProjectsPage() {
     return () => {
       cancelled = true
     }
-  }, [projectScope, t])
+  }, [owner, projectScope, session, t])
 
   React.useEffect(() => loadProjects(), [loadProjects])
 
@@ -189,20 +211,28 @@ export default function ProjectsPage() {
   }, [restoringProjectId])
 
   const createKnowledgeProject = React.useCallback(async (project: Project, folderFiles?: File[]) => {
+    const signal = lifetime.current
+    if (!owner || !signal || signal.aborted) return
+    if (!project?.id || (project.userId != null && project.userId !== owner)) {
+      toast.error(t("createFailed"))
+      return
+    }
+    const identity = captureAuthSession()
+    const current = () => !signal.aborted && isAuthSessionCurrent(identity)
     setProjects((prev) => [project, ...prev.filter((row) => row.id !== project.id)])
     if (folderFiles && folderFiles.length > 0) {
+      setUploading(true)
       try {
-        const uploaded = await projectsService.uploadFiles(folderFiles)
-        for (const file of uploaded) {
-          await projectsService.attachFile(project.id, file.id)
-        }
-        toast.success(`${folderFiles.length} archivo(s) de la carpeta añadidos`)
-      } catch (err: any) {
-        toast.warning(err?.message || "El proyecto se creó, pero no se pudo subir la carpeta")
+        const uploaded = await projectsService.uploadFiles(folderFiles, { owner, attachTo: project.id, signal })
+        if (current()) toast.success(t("filesAttached", { count: uploaded.length }))
+      } catch (err) {
+        if (current()) toast.warning(err instanceof ProjectUploadError ? t(err.key, err.values) : t("uploadFailed"))
+      } finally {
+        if (!signal.aborted) setUploading(false)
       }
     }
-    router.push(`/projects/${project.id}`)
-  }, [router])
+    if (current()) router.push(`/projects/${project.id}`)
+  }, [owner, router, t])
 
   return (
     <div className={styles.page}>
@@ -220,10 +250,11 @@ export default function ProjectsPage() {
             type="button"
             className="ml-auto"
             onClick={() => setCreateOpen(true)}
+            disabled={!owner || session.aborted || uploading}
             data-testid="projects-new-button"
           >
             <Plus className="h-4 w-4" strokeWidth={2} />
-            {t("newProject")}
+            {t(uploading ? "creating" : "newProject")}
           </Button>
         </header>
 

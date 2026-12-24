@@ -105,135 +105,7 @@ function artifactDirectoryEntries() {
   }
 }
 
-function installInMemoryPrisma() {
-  const files = new Map();
-  const versions = [];
-  const analyses = new Map();
-  const chunks = [];
-  const tables = [];
-  const restores = [];
-  let fileCounter = 0;
-  let versionCounter = 0;
-  let analysisCounter = 0;
-
-  const patch = (target, key, replacement) => {
-    const original = target[key];
-    target[key] = replacement;
-    restores.push(() => { target[key] = original; });
-  };
-  const matches = (row, where = {}) => {
-    if (where.id && typeof where.id === 'string' && row.id !== where.id) return false;
-    if (where.id?.in && !where.id.in.map(String).includes(String(row.id))) return false;
-    if (where.userId && String(row.userId) !== String(where.userId)) return false;
-    if (where.fileId && String(row.fileId) !== String(where.fileId)) return false;
-    if (where.validationPassed !== undefined && row.validationPassed !== where.validationPassed) return false;
-    return true;
-  };
-
-  patch(prisma.file, 'create', async ({ data }) => {
-    const now = new Date();
-    const row = { id: `http-upload-${++fileCounter}`, createdAt: now, updatedAt: now, ...data };
-    files.set(row.id, row);
-    return { ...row };
-  });
-  patch(prisma.file, 'update', async ({ where, data }) => {
-    const current = files.get(String(where.id));
-    if (!current) throw new Error('file not found');
-    const next = { ...current, ...data, updatedAt: new Date() };
-    files.set(next.id, next);
-    return { ...next };
-  });
-  patch(prisma.file, 'findMany', async ({ where = {} } = {}) => (
-    Array.from(files.values()).filter((row) => matches(row, where)).map((row) => ({ ...row }))
-  ));
-  patch(prisma.file, 'findFirst', async ({ where = {} } = {}) => {
-    const row = Array.from(files.values()).find((candidate) => matches(candidate, where));
-    return row ? { ...row } : null;
-  });
-  patch(prisma.file, 'findUnique', async ({ where = {} } = {}) => {
-    const row = files.get(String(where.id));
-    return row ? { ...row } : null;
-  });
-  patch(prisma.file, 'count', async ({ where = {} } = {}) => (
-    Array.from(files.values()).filter((row) => matches(row, where)).length
-  ));
-
-  patch(prisma.fileVersion, 'findFirst', async ({ where = {}, orderBy } = {}) => {
-    let found = versions.filter((row) => matches(row, where));
-    if (orderBy?.version === 'desc') found = found.sort((a, b) => b.version - a.version);
-    return found[0] ? { ...found[0] } : null;
-  });
-  patch(prisma.fileVersion, 'findMany', async ({ where = {}, orderBy } = {}) => {
-    let found = versions.filter((row) => matches(row, where));
-    if (orderBy?.version === 'desc') found = found.sort((a, b) => b.version - a.version);
-    return found.map((row) => ({ ...row }));
-  });
-  patch(prisma.fileVersion, 'create', async ({ data }) => {
-    const row = { id: `http-version-${++versionCounter}`, createdAt: new Date(), ...data };
-    versions.push(row);
-    return { ...row };
-  });
-
-  patch(prisma.documentAnalysis, 'findUnique', async ({ where = {} } = {}) => {
-    const row = analyses.get(String(where.fileId));
-    return row ? { ...row } : null;
-  });
-  patch(prisma.documentAnalysis, 'findFirst', async ({ where = {} } = {}) => {
-    const row = Array.from(analyses.values()).find((candidate) => matches(candidate, where));
-    return row ? { ...row } : null;
-  });
-  patch(prisma.documentAnalysis, 'upsert', async ({ where, create, update }) => {
-    const existing = analyses.get(String(where.fileId));
-    const row = existing
-      ? { ...existing, ...update, updatedAt: new Date() }
-      : { id: `http-analysis-${++analysisCounter}`, createdAt: new Date(), updatedAt: new Date(), ...create };
-    analyses.set(String(row.fileId), row);
-    return { ...row };
-  });
-
-  patch(prisma.documentChunk, 'deleteMany', async ({ where = {} } = {}) => {
-    for (let index = chunks.length - 1; index >= 0; index -= 1) {
-      if (!where.analysisId || chunks[index].analysisId === where.analysisId) chunks.splice(index, 1);
-    }
-    return { count: 0 };
-  });
-  patch(prisma.documentChunk, 'createMany', async ({ data = [] }) => {
-    chunks.push(...data.map((row, index) => ({ id: `http-chunk-${chunks.length + index + 1}`, ...row })));
-    return { count: data.length };
-  });
-  patch(prisma.documentChunk, 'findMany', async ({ where = {}, take } = {}) => (
-    chunks.filter((row) => !where.analysisId || row.analysisId === where.analysisId).slice(0, take || chunks.length)
-  ));
-  patch(prisma.documentTable, 'deleteMany', async ({ where = {} } = {}) => {
-    for (let index = tables.length - 1; index >= 0; index -= 1) {
-      if (!where.analysisId || tables[index].analysisId === where.analysisId) tables.splice(index, 1);
-    }
-    return { count: 0 };
-  });
-  patch(prisma.documentTable, 'createMany', async ({ data = [] }) => {
-    tables.push(...data.map((row, index) => ({ id: `http-table-${tables.length + index + 1}`, ...row })));
-    return { count: data.length };
-  });
-  patch(prisma.documentTable, 'findMany', async ({ where = {}, take } = {}) => (
-    tables.filter((row) => !where.analysisId || row.analysisId === where.analysisId).slice(0, take || tables.length)
-  ));
-  patch(prisma, '$transaction', async (operationsOrCallback) => (
-    typeof operationsOrCallback === 'function'
-      ? operationsOrCallback(prisma)
-      : Promise.all(operationsOrCallback)
-  ));
-
-  patch(prisma.generatedArtifact, 'findMany', async () => []);
-  patch(prisma.message, 'findMany', async () => []);
-
-  return {
-    files,
-    versions,
-    restore() {
-      for (const restore of restores.reverse()) restore();
-    },
-  };
-}
+const { installInMemoryPrisma } = require('./helpers/word-upload-store');
 
 test('real HTTP upload -> background edit -> authenticated download preserves two DOCX files', { timeout: 120_000 }, async (t) => {
   const openAiCalls = { files: 0, content: 0 };
@@ -252,7 +124,7 @@ test('real HTTP upload -> background edit -> authenticated download preserves tw
   FakeOpenAI.OpenAI = FakeOpenAI;
   FakeOpenAI.default = FakeOpenAI;
   const restoreOpenAI = mockResolvedModule(require.resolve('openai'), FakeOpenAI);
-  const database = installInMemoryPrisma();
+  const database = installInMemoryPrisma(prisma);
   const persistence = require('../src/services/agents/agent-task-persistence');
   const persistenceRestores = [];
   for (const name of ['upsertAgentTask', 'appendAgentTaskEvent', 'persistGeneratedArtifact']) {
@@ -268,6 +140,39 @@ test('real HTTP upload -> background edit -> authenticated download preserves tw
   operationalRag.normaliseDocs = () => [];
   persistenceRestores.push(() => { operationalRag.normaliseDocs = originalNormaliseDocs; });
   const auth = installAuthSessionMock({ id: 'document-http-user', email: 'document-http@example.com', plan: 'ENTERPRISE' });
+  // The worker checks the owner's memory settings, then the version writer
+  // locks each live upload inside the in-memory transaction. Never fall back
+  // to a real DB connection for either read.
+  const findUser = prisma.user.findUnique;
+  const queryRaw = prisma.$queryRaw;
+  const locked = [];
+  prisma.user.findUnique = async ({ where }) => where.id === auth.user.id
+    ? { settings: { capabilities: { memories: false } } } : null;
+  prisma.$queryRaw = async (parts, ...values) => {
+    const sql = parts.join('?');
+    if (sql.includes('LEFT JOIN file_versions')) {
+      const [lookup, fileId, userId] = values;
+      assert.equal(lookup, null);
+      assert.match(sql, /v\."fileId"=f\.id AND v\."userId"=f\."userId"/);
+      assert.match(sql, /f\."userId"=\? AND f\."deletedAt" IS NULL/);
+      const file = database.files.get(fileId);
+      if (!file || file.userId !== userId || file.deletedAt != null) return [];
+      // The join includes rejected versions. Filtering them is the job of
+      // the actual history route, not the test fixture.
+      const rows = database.versions.filter(row => row.fileId === fileId && row.userId === userId)
+        .sort((a, b) => b.version - a.version)
+        .map(({ id, version, filename, summary, validationPassed, createdAt, artifactId }) =>
+          ({ id, version, filename, summary, validationPassed, createdAt, artifactId, sourceVersionId: null }));
+      return rows.length ? rows : [{ id: null, version: null }];
+    }
+    const [id, owner] = values;
+    assert.match(sql, /FROM files\s+WHERE id = \? AND "userId" = \? AND "deletedAt" IS NULL FOR UPDATE/);
+    const file = database.files.get(id);
+    if (!file || file.userId !== owner || file.deletedAt != null) return [];
+    locked.push(id);
+    return [{ id, filename: file.filename, originalName: file.originalName, projectId: file.projectId ?? null }];
+  };
+  persistenceRestores.push(() => { prisma.$queryRaw = queryRaw; prisma.user.findUnique = findUser; });
 
   t.after(() => {
     auth.restore();
@@ -354,6 +259,13 @@ test('real HTTP upload -> background edit -> authenticated download preserves tw
       .parse(parseBinary);
     assert.equal(downloaded.status, 200);
     assert.match(downloaded.headers['content-disposition'] || '', /^attachment;/);
+    const version = database.versions.find(row => row.fileId === fileIds[index]);
+    assert.equal(version?.userId, auth.user.id);
+    assert.equal(version.version, 1);
+    assert.equal(version.artifactId, artifacts[index].id);
+    assert.equal(version.editPlan.type, 'document_edit');
+    assert.equal(version.editPlan.inputSha256, sourceHashes[index]);
+    assert.equal(version.editPlan.outputSha256, sha256(downloaded.body));
     const xml = new PizZip(downloaded.body).file('word/document.xml')?.asText() || '';
     assert.equal(xml.includes(sourceProofs[index].title.replace('2026', '2027')), true);
     assert.doesNotMatch(xml, /en mi mismo word|solo modifica ello/i);
@@ -368,6 +280,7 @@ test('real HTTP upload -> background edit -> authenticated download preserves tw
     assert.equal(sha256(fs.readFileSync(row.path)), sourceHashes[index], 'the uploaded original must remain byte-identical');
   });
   assert.equal(database.versions.length, 2);
+  assert.deepEqual(locked.slice().sort(), fileIds.slice().sort());
   assert.ok(database.versions.every((version) => version.validationPassed === true));
 
   database.versions.push({
@@ -385,6 +298,8 @@ test('real HTTP upload -> background edit -> authenticated download preserves tw
     .set('Authorization', auth.authHeader);
   assert.equal(versionHistory.status, 200);
   assert.equal(versionHistory.body.versions.length, 1);
+  assert.equal(versionHistory.body.versions[0].artifactId, artifacts[0].id);
+  assert.equal(versionHistory.body.versions[0].downloadUrl, '/api/agent/artifact/' + artifacts[0].id);
   assert.ok(versionHistory.body.versions.every((version) => version.validationPassed === true));
   assert.equal(versionHistory.text.includes('legacy-invalid-artifact'), false, 'invalid history must expose no download URL');
   const invalidRestore = await request(app)

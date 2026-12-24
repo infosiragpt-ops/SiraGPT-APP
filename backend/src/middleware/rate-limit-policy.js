@@ -213,8 +213,9 @@ function isAuthSessionMaintenancePath(path) {
 }
 
 /**
- * Durable task recovery and existing artifact downloads are reads, not new
- * generation work. Match only the known routes in agent-task.js: an unknown
+ * Looking up a launch after losing its first acknowledgement, reading a
+ * durable task and downloading its artifacts all use the general read quota.
+ * Match only the known routes in agent-task.js: an unknown
  * GET (especially artifact/:id/preview.pdf, which can run LibreOffice) keeps
  * its expensive admission limit. Authentication and ownership stay in the
  * route handlers; these requests must still consume the general API quota.
@@ -224,10 +225,61 @@ function isAuthSessionMaintenancePath(path) {
 function isAgentTaskReadRequest(req) {
   if (req?.method !== 'GET' && req?.method !== 'HEAD') return false;
   const pathname = String(req.originalUrl || '').split('?')[0];
-  return /^\/api\/agent\/(?:artifacts|artifact\/[a-f0-9]{1,40}|task\/[a-z0-9_-]+(?:\/events)?)\/?$/i.test(pathname);
+  return /^\/api\/agent\/(?:task-launch|artifacts|artifact\/[a-f0-9]{1,40}|task\/[a-z0-9_-]+(?:\/events)?)\/?$/i.test(pathname);
+}
+
+// GET replay only reads a prior chat stream. POST (including a legacy
+// resume), HEAD and all other /generate paths retain generation admission.
+function isGenerateReplayRead(req) {
+  if (req?.method !== 'GET' || typeof req.originalUrl !== 'string') return false;
+  return /^\/api\/ai\/generate\/replay\/?$/i.test(req.originalUrl.split('?', 1)[0]);
+}
+
+// A submitted document may need several status reads and a download
+// redirect. None of those operations can create or edit a document. Match
+// only the read routes of doc.js and doc-sandbox/api/router.ts. Express
+// receives the original path; encodeURIComponent escapes a key's colon.
+const DOCUMENT_RECOVERY_READS = [
+  /^\/api\/doc\/receipt\/?$/i,
+  /^\/api\/docs\/jobs\/by-key\/(?:[\w.:-]|%3a){1,200}\/?$/i,
+  /^\/api\/docs\/jobs\/[\w-]{1,128}(?:\/events|\/artifacts\/[\w-]{1,128}(?:\/download)?)?\/?$/i,
+];
+
+function isDocumentRecoveryRead(req) {
+  if (req?.method !== 'GET' && req?.method !== 'HEAD') return false;
+  if (typeof req.originalUrl !== 'string') return false;
+  const path = req.originalUrl.split('?', 1)[0];
+  return path.length <= 640 && DOCUMENT_RECOVERY_READS.some(pattern => pattern.test(path));
+}
+
+// These POSTs only request a running operation to stop. They must remain
+// reachable when generation and ordinary traffic have filled both buckets.
+// Do not match other actions (resume, approve, retry), arbitrary "cancel"
+// suffixes, billing changes or a query string describing another route.
+const RUN_STOPS = [
+  /^\/api\/docs\/jobs\/[\w-]{1,128}\/cancel\/?$/i,
+  /^\/api\/ai\/stop-stream\/?$/i,
+  /^\/api\/agent\/task\/[\w-]{1,200}\/cancel\/?$/i,
+  /^\/api\/chats\/[\w-]{1,200}\/run\/[\w-]{1,200}\/cancel\/?$/i,
+  /^\/api\/codex\/runs\/[\w-]{1,200}\/cancel(?:-family)?\/?$/i,
+  /^\/api\/codex\/projects\/[\w-]{1,200}\/(?:swarms\/[\w-]{1,200}\/cancel|preview\/stop)\/?$/i,
+  /^\/api\/agentes-coding\/sessions\/[\w-]{1,200}\/harness\/[\w-]{1,200}\/cancel\/?$/i,
+  /^\/api\/opencode\/(?:session\/[\w-]{1,200}\/abort|run\/stop)\/?$/i,
+  /^\/api\/code-runner\/[\w-]{1,200}\/stop\/?$/i,
+  /^\/api\/goals\/[\w-]{1,200}\/cancel\/?$/i,
+  /^\/api\/computer-use\/stop\/?$/i,
+];
+
+function isRunControlRequest(req) {
+  if (req?.method !== 'POST' || typeof req.originalUrl !== 'string') return false;
+  const path = req.originalUrl.split('?', 1)[0];
+  return path.length <= 500 && RUN_STOPS.some((pattern) => pattern.test(path));
 }
 
 module.exports = {
+  isRunControlRequest,
+  isDocumentRecoveryRead,
+  isGenerateReplayRead,
   isAgentTaskReadRequest,
   isAuthSessionMaintenancePath,
   resolveRateLimitConfig,

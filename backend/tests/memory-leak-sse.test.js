@@ -7,8 +7,7 @@
  * connects 100 clients, lets each receive a few frames, then disconnects.
  * Forces GC (requires `--expose-gc`) and asserts heap growth stays under 10 MB.
  *
- * TODO: if Node is launched without `--expose-gc`, this test logs a TODO and
- *   skips the assertion. To run for real:
+ * Without explicit GC the test is reported as skipped. To run it:
  *
  *     node --expose-gc --test backend/tests/memory-leak-sse.test.js
  */
@@ -48,9 +47,17 @@ function makeServer() {
 function connectAndDrain(port) {
   return new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, path: '/sse', method: 'GET' }, (res) => {
+      let body = '';
       res.setEncoding('utf8');
-      res.on('data', () => { /* discard */ });
-      res.on('end', resolve);
+      res.on('data', part => { body += part; });
+      res.on('end', () => {
+        try {
+          assert.equal(res.statusCode, 200);
+          const frames = body.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+          assert.deepEqual(frames, Array.from({ length: FRAMES_PER_CLIENT }, (_, i) => ({ i, payload: 'x'.repeat(64) })));
+          resolve();
+        } catch (err) { reject(err); }
+      });
       res.on('error', reject);
     });
     req.on('error', reject);
@@ -59,16 +66,20 @@ function connectAndDrain(port) {
 }
 
 describe('memory-leak-sse', () => {
-  it('does not grow heap beyond 10 MB after 100 connect/disconnect cycles', async () => {
+  it('does not grow heap beyond 10 MB after 100 connect/disconnect cycles', { timeout: 20000 }, async t => {
     const gcAvailable = forceGc();
     if (!gcAvailable) {
-      // eslint-disable-next-line no-console
-      console.log('[memory-leak-sse] TODO: --expose-gc not present; skipping heap assertion.');
-      return;
+      return t.skip('Requires --expose-gc');
     }
 
     const server = makeServer();
-    await new Promise((r) => server.listen(0, r));
+    t.after(() => {
+      if (server.listening) {
+        server.closeAllConnections();
+        server.close();
+      }
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const { port } = server.address();
 
     // Warm up to JIT + steady-state allocate the SSE writer / heartbeat
@@ -94,6 +105,7 @@ describe('memory-leak-sse', () => {
     await new Promise((r) => server.close(r));
 
     const growth = heapAfter - heapBefore;
+    t.diagnostic('Heap change, bytes ' + growth);
     assert.ok(
       growth < HEAP_GROWTH_LIMIT_BYTES,
       `heap grew ${growth} bytes (>${HEAP_GROWTH_LIMIT_BYTES}) across ${CLIENT_COUNT} SSE cycles`

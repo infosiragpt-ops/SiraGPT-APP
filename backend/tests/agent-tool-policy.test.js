@@ -28,10 +28,23 @@ test('agent tool policy: private document source wording disables external searc
 
   const tools = filterTaskTools([
     { name: 'web_search' },
+    { name: 'web_fetch' },
+    { name: 'browse_page' },
+    { name: 'computer_screenshot' },
+    { name: 'computer_navigate' },
+    { name: 'computer_type' },
+    { name: 'browser_click' },
     { name: 'rag_retrieve' },
     { name: 'python_exec' },
   ], options);
   assert.deepEqual(tools.map((tool) => tool.name), ['rag_retrieve', 'python_exec']);
+});
+
+test('a deliberate comparison with the current browser page keeps the browser available', () => {
+  const options = { fileIds: ['private-document'],
+    goal: 'Revisa la página abierta en el navegador y compárala con las cifras adjuntas.' };
+  assert.equal(isPrivateDocumentOnlyRequest(options), false);
+  assert.equal(buildForbiddenToolNames(options).has('computer_screenshot'), false);
 });
 
 test('agent tool policy: explicit external research keeps web search available', () => {

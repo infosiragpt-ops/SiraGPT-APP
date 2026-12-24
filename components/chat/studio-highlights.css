@@ -1,0 +1,75 @@
+.studio-pdf-preview .pdf-paper {
+  width: min(100%, (var(--pdf-height) - 1.3rem - 2px) * var(--pdf-ratio));
+  position: relative;
+  isolation: isolate;
+}
+.studio-pdf-preview[data-zoom=true] .pdf-paper { width: 100%; }
+.studio-pdf-preview .pdf-paper canvas { width: 100%; height: auto; }
+.studio-pdf-preview > button { z-index: 1; }
+.studio-pdf-preview .pdf-paper :is(.pdf-highlight, .pdf-draw-area) {
+  position: absolute;
+  border-radius: 0;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+}
+.studio-pdf-preview .pdf-paper .pdf-highlight,
+.studio-pdf-preview .pdf-paper .pdf-highlight:enabled:hover {
+  background: rgb(var(--pdf-ink) / .45);
+  opacity: 1;
+  mix-blend-mode: multiply;
+}
+.studio-pdf-preview .pdf-paper .pdf-highlight:is([aria-pressed=true], :hover) {
+  outline: 1px solid #364c73;
+}
+.studio-pdf-preview .pdf-paper .pdf-highlight:focus-visible { outline: 2px solid #1555f0; outline-offset: 2px; }
+.studio-pdf-preview .pdf-draw-area, .studio-pdf-preview .pdf-draw-area:enabled:hover {
+  inset: 0;
+  touch-action: none;
+  background: transparent;
+  cursor: crosshair;
+  user-select: none;
+  box-shadow: 0 0 0 2px var(--studio-blue);
+}
+.pdf-draw-area > span { pointer-events: none; }
+.pdf-mark-panel { display: grid; gap: .45rem; min-width: 0; grid-template-columns: minmax(0,1fr); }
+.pdf-mark-controls, .pdf-inks { display: flex; align-items: center; gap: .3rem; flex-wrap: wrap; }
+.studio-shell .pdf-mark-controls .pdf-paint { color: var(--studio-blue); background: #337bff0e; font-weight: 520; }
+.studio-shell .pdf-mark-controls select { flex: 1; min-width: min(6.5rem,100%); max-width: 8rem; font-size: .85rem; padding: .3rem .55rem; min-height: 2.15rem; }
+.pdf-mark-controls .pdf-inks { gap: .15rem; }
+.pdf-mark-controls .pdf-inks button { width: 2.2rem; padding: 0; }
+.pdf-mark-controls .pdf-inks button[aria-pressed=true] { background: var(--studio-tint); outline: 1px solid var(--studio-edge); }
+.pdf-mark-controls .pdf-inks button:focus-visible { outline: 2px solid var(--studio-blue); }
+.pdf-mark-controls .pdf-inks span {
+  height: 1.35rem;
+  width: 1.35rem;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  color: #132036;
+  background: rgb(var(--pdf-ink));
+}
+.studio-shell .studio-page .pdf-mark-panel textarea {
+  flex: none;
+  min-height: 3.9rem;
+  padding: .55rem .65rem;
+  resize: vertical;
+  line-height: 1.4;
+  font-size: .92rem;
+}
+.pdf-area-details { color: var(--studio-weak); font-size: .8rem; }
+.pdf-area-details summary { cursor: pointer; padding-block: .2rem; }
+.pdf-area-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(6rem,100%), 1fr)); gap: .45rem; margin: .2rem 0 .5rem; }
+.studio-shell .pdf-area-fields label input[type=number] {
+  display: block;
+  min-height: 2rem;
+  padding: .38rem;
+  margin-top: .2rem;
+  color: hsl(var(--foreground));
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 700px) {
+  .studio-shell .studio-page .pdf-mark-panel textarea, .studio-shell .pdf-area-fields label input[type=number] { font-size: 1rem; }
+  .studio-shell .pdf-mark-controls select { max-width: none; }
+}

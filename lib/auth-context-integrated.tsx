@@ -1,12 +1,18 @@
 "use client"
 
 import type React from "react"
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react"
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { apiClient } from "./api"
-import { clearAuthenticatedFetchCsrfCache } from "./authenticated-fetch"
-import { devLog } from "./dev-log"
+import {
+  announceCookieSession,
+  clearAuthenticatedFetchCsrfCache,
+  COOKIE_SESSION_NOTICE,
+  invalidateAuthSession,
+  isSessionStorageEvent,
+} from "./authenticated-fetch"
 import { clearAllChatDrafts } from "@/hooks/use-chat-draft"
 import { clearPersistedComposerQueues } from "@/lib/chat/composer-queue"
+import { clearComposerSessions } from "@/lib/chat/composer-session"
 
 interface User {
   id: string
@@ -88,6 +94,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      authEpochRef.current += 1
+      sessionHydrationRef.current = null
     }
   }, [])
 
@@ -97,6 +105,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (typeof window === 'undefined') return undefined
     const onExpired = () => {
+      authEpochRef.current += 1
+      sessionHydrationRef.current = null
+      setIsLoading(false)
+      clearComposerSessions()
       apiClient.setToken(null)
       setToken(null)
       setUser(null)
@@ -104,6 +116,47 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     window.addEventListener('siragpt:session-expired', onExpired)
     return () => window.removeEventListener('siragpt:session-expired', onExpired)
+  }, [])
+
+  // Storage already changed the transport's bearer. Do not keep the
+  // previous user's components alive while /auth/me identifies its owner,
+  // and never write an event payload back to storage from this tab.
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (!isSessionStorageEvent(event)) return
+      const epoch = ++authEpochRef.current
+      const current = () => mountedRef.current && epoch === authEpochRef.current
+      sessionHydrationRef.current = null
+      clearAuthenticatedFetchCsrfCache()
+      setUser(null)
+      setToken(null)
+      let saved: string | null = null
+      try { saved = localStorage.getItem('auth-token') } catch { /* cookie-only */ }
+      const loggedOut = !saved && (event.key === null || event.key === "auth-token" ||
+        (event.key === COOKIE_SESSION_NOTICE && event.newValue?.startsWith("logout:")))
+      if (loggedOut) {
+        clearComposerSessions()
+        setSessionStatus("unauthenticated")
+        setIsLoading(false)
+        return
+      }
+      setIsLoading(true)
+      setSessionStatus("loading")
+      void withAuthTimeout(apiClient.getCurrentUser(), "Session check timed out")
+        .then(response => {
+          if (!current()) return
+          if (!response?.user?.id) throw new Error("Missing session identity")
+          setUser(response.user)
+          setToken(saved)
+          setSessionStatus("authenticated")
+        })
+        .catch(error => {
+          if (current()) setSessionStatus(isUnauthorizedAuthError(error) ? "unauthenticated" : "error")
+        })
+        .finally(() => { if (current()) setIsLoading(false) })
+    }
+    window.addEventListener("storage", onStorage)
+    return () => window.removeEventListener("storage", onStorage)
   }, [])
 
   const hydrateSession = useCallback(async (): Promise<SessionHydrationResult> => {
@@ -173,7 +226,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false
 
     const checkAuth = async () => {
-      const savedToken = localStorage.getItem('auth-token')
+      let savedToken: string | null = null
+      try { savedToken = localStorage.getItem('auth-token') } catch { /* cookie-only */ }
       if (!savedToken) {
         await hydrateSession()
         return
@@ -196,7 +250,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (error) {
         if (!isCurrentCheck()) return
-        localStorage.removeItem('auth-token')
         apiClient.setToken(null)
         setToken(null)
         setUser(null)
@@ -278,12 +331,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setIsLoading(true);
     setSessionStatus("loading");
     try {
-      // Step 1: Token ko localStorage aur apiClient mein set karein
-      localStorage.setItem('auth-token', token);
       apiClient.setToken(token);
-      setToken(token); // Context ki state ko update karein
+      setToken(token);
+      setUser(null);
 
-      // Step 2: User ka data hasil karein
       const response = await apiClient.getCurrentUser();
 
       if (authEpochRef.current !== tokenLoginEpoch) return false;
@@ -291,13 +342,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // Step 3: User ki state ko update karein
       setUser(response.user);
       setSessionStatus("authenticated");
-      devLog("Auth context updated with token for user:", response.user.name);
       return true;
 
     } catch (error) {
+      if (authEpochRef.current !== tokenLoginEpoch) return false;
       console.error('Login with token failed:', error);
-      // Agar fail ho jaye to har jagah se token hata dein
-      localStorage.removeItem('auth-token');
       apiClient.setToken(null);
       setToken(null);
       setUser(null);
@@ -309,41 +358,73 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = async () => {
-    authEpochRef.current += 1
+    const logoutEpoch = ++authEpochRef.current
+    sessionHydrationRef.current = null
+    clearComposerSessions()
+    setUser(null)
+    setToken(null)
+    setSessionStatus("unauthenticated")
+    setIsLoading(false)
     try {
       await apiClient.logout()
     } catch (error) {
       console.error('Logout error:', error)
     } finally {
-      setUser(null)
-      setToken(null)
-      setSessionStatus("unauthenticated")
-      apiClient.setToken(null)
-      // Wipe any saved composer drafts so a different account on the
-      // same device cannot see the previous user's unsent chat text or tasks.
-      clearAllChatDrafts()
-      clearPersistedComposerQueues()
+      if (authEpochRef.current === logoutEpoch) {
+        apiClient.setToken(null)
+        if (!token) announceCookieSession("logout")
+        clearAllChatDrafts()
+        clearPersistedComposerQueues()
+      }
     }
   }
 
-  const refreshUser = useCallback(async () => {
-    if (!user) return
+  const ownerId = user?.id
+  const activeRefresh = useRef<{ run: () => Promise<void>; started: number; confirmed: number } | null>(null)
+  const refreshUser = useCallback(async function refresh() {
+    const view = activeRefresh.current
+    if (!ownerId || view?.run !== refresh) return
+    const epoch = authEpochRef.current
+    const request = ++view.started
+    const current = () => mountedRef.current && epoch === authEpochRef.current &&
+      activeRefresh.current === view && request > view.confirmed
 
     try {
       const latestUser = await apiClient.getCurrentUser()
-      devLog("Refreshing user in AuthContext:", latestUser)
+      const id = latestUser?.user?.id
+      // getCurrentUser also supports numeric IDs. Keep the comparison strict.
+      const validId = typeof id === 'string' ? id.length > 0 && id.trim() === id : Number.isSafeInteger(id) && id > 0
+      if (!current() || !validId) return
+      // A newer request still in flight is not proof of ownership. A newer
+      // confirmation supersedes older responses, including stale 401s.
+      view.confirmed = request
+      if (id !== ownerId) {
+        // A cookie-only switch may be visible here before any storage event.
+        // Retire pending profile reads and prepared writes before rendering it.
+        activeRefresh.current = null
+        authEpochRef.current += 1
+        invalidateAuthSession()
+      }
       setUser(latestUser.user)
     } catch (error) {
+      if (!current()) return
       console.error("Failed to refresh user:", error)
-      if ((error as any)?.status === 401 || (error as any)?.statusCode === 401) {
-        localStorage.removeItem('auth-token')
+      if (isUnauthorizedAuthError(error)) {
+        authEpochRef.current += 1
         apiClient.setToken(null)
         setToken(null)
         setUser(null)
         setSessionStatus("unauthenticated")
       }
     }
-  }, [user])
+  }, [ownerId])
+
+  // An action can retain its refresh callback across an await. Bind it
+  // to this visit, including when the user leaves A and later returns.
+  useLayoutEffect(() => {
+    activeRefresh.current = { run: refreshUser, started: 0, confirmed: 0 }
+    return () => { activeRefresh.current = null }
+  }, [refreshUser])
 
   return (
     <AuthContext.Provider value={{

@@ -11,7 +11,7 @@ describe("/agentes header · chat title menu (claude.ai style)", () => {
   const sidebar = source("components/app-sidebar.tsx")
 
   it("mounts the title menu top-left of the chat header", () => {
-    assert.match(chatInterface, /import \{ ChatTitleMenu \} from "@\/components\/chat\/chat-title-menu"/)
+    assert.match(chatInterface, /import \{ ChatTitleMenu, SKILL_CREATOR \} from "@\/components\/chat\/chat-title-menu"/)
     assert.match(chatInterface, /className="chat-header-left[^"]*"[\s\S]{0,1400}<ChatTitleMenu/)
     assert.match(menu, /NEW_CHAT_TITLE = "Nuevo chat"/)
   })
@@ -19,7 +19,8 @@ describe("/agentes header · chat title menu (claude.ai style)", () => {
   it("puts a claude.ai-style laptop before the title that opens this chat's computer", () => {
     const badge = source("components/chat/chat-computer-badge.tsx")
     assert.match(chatInterface, /import \{ ChatComputerBadge \} from "@\/components\/chat\/chat-computer-badge"/)
-    assert.match(chatInterface, /<ChatComputerBadge working=\{isStopButtonVisible\}[^>]*onOpen=\{toggleComputerPanel\} \/>\s*<ChatTitleMenu/)
+    // Foreground work only: a transcription running in the background is not the computer working.
+    assert.match(chatInterface, /<ChatComputerBadge working=\{isForegroundWorkRunning\}[^>]*onOpen=\{toggleComputerPanel\} \/>\s*<ChatTitleMenu/)
     assert.match(chatInterface, /const toggleComputerPanel = React\.useCallback\(\(\) => \{[\s\S]{0,160}openComputerPanel\(\)/)
     assert.match(badge, /<Laptop /)
     assert.match(badge, /data-testid="chat-computer-badge"/)
@@ -63,14 +64,18 @@ describe("/agentes header · chat title menu (claude.ai style)", () => {
     assert.match(menu, /requestChatAction\(\{ action: "schedule", chatId, title \}\)/)
     assert.match(menu, /requestChatAction\(\{ action: "archive", chatId, title \}\)/)
     assert.match(menu, /requestChatAction\(\{ action: "folder", chatId, title, folder \}\)/)
-    assert.match(menu, /setComposerPrefill\(skillFromChatPrompt\(title, chatId\)\)/)
-    assert.match(menu, /startChatWithSkill\(SKILL_CREATOR\)/)
+    assert.match(menu, /setComposerPrefill\(skillFromChatPrompt\(title, chatId\), \{ ownerId, sourceChatId: chatId, skill: "skill-creator" \}\)/)
+    assert.match(menu, /openSkillChat\(SKILL_CREATOR\)/)
+    assert.doesNotMatch(menu, /startChatWithSkill|requestTrySkill/)
+    assert.match(chatInterface, /if \(accepted\) selectSkill\(SKILL_CREATOR\)/)
     assert.match(menu, /copyTextSafe\(chatId\)/)
     assert.match(sidebar, /window\.addEventListener\(CHAT_ACTION_EVENT, onAction\)/)
     assert.match(sidebar, /if \(detail\.action === "schedule"\) current\.openScheduleDialog\(chat\)/)
     assert.match(sidebar, /else if \(detail\.action === "archive"\) void current\.archiveChat\(chat\)/)
     assert.match(sidebar, /else if \(detail\.action === "folder"\) current\.moveChatToFolder\(chat, detail\.folder \?\? null\)/)
-    assert.match(chatInterface, /window\.addEventListener\(COMPOSER_PREFILL_EVENT, onPrefill\)/)
+    assert.match(chatInterface, /currentChat && currentChat\.userId !== user\?\.id \? null : user\?\.id/)
+    assert.match(chatInterface, /useComposerPrefill\(\{\s*ownerId: prefillOwner, chatId: currentChatId/)
+    assert.match(source("hooks/use-composer-prefill.ts"), /window\.addEventListener\(COMPOSER_PREFILL_EVENT, onPrefill\)/)
   })
 
   it("single-key shortcuts only work while the menu is open, never globally", () => {

@@ -8,10 +8,8 @@ import {
 } from "../lib/chat/media-composer-config"
 import {
   assertMonochromeChipChrome,
-  chipChromeForImageSettings,
   chipChromeForVoiceSettings,
   forbiddenColorHits,
-  imageSettingCombos,
   isMediaPromptSendEnabled,
   mediaModeChipChrome,
   voiceSettingCombos,
@@ -28,29 +26,12 @@ const globalsCss = fs.readFileSync(
 )
 
 describe("media-mode chip chrome is black and white", () => {
-  for (const mode of ["image", "voice", "music", "video"] as MediaMode[]) {
+  for (const mode of ["voice", "music", "video"] as MediaMode[]) {
     it(`${mode} chip className/style has no purple/celeste tokens`, () => {
       const chrome = mediaModeChipChrome(mode)
       assertMonochromeChipChrome(chrome.className, chrome.style)
       assert.equal(chrome.style, undefined)
       assert.match(chrome.className, /media-mode-chip/)
-    })
-  }
-})
-
-describe("imagenes setting combos keep B&W chip and require a prompt", () => {
-  const combos = imageSettingCombos()
-  it("enumerates every aspect x quality x count", () => {
-    assert.equal(combos.length, 7 * 4 * 5)
-  })
-  for (const combo of combos) {
-    it(`imagenes ${combo.aspect} ${combo.quality} x${combo.count}`, () => {
-      const chrome = chipChromeForImageSettings(combo)
-      assert.equal(forbiddenColorHits(chrome.className, chrome.style).length, 0)
-      assert.equal(isMediaPromptSendEnabled(""), false)
-      assert.equal(isMediaPromptSendEnabled("   "), false)
-      assert.equal(isMediaPromptSendEnabled("un gato en la luna"), true)
-      assert.match(chrome.className, /image-liquid-chip/)
     })
   }
 })
@@ -72,40 +53,36 @@ describe("voz setting combos keep B&W chip and require a prompt", () => {
   }
 })
 
-describe("composer source contract for imagenes and voz chips", () => {
-  it("renders imagenes and voz chips from the shared B&W helper", () => {
-    assert.match(chatInterface, /data-testid="imagenes-mode-chip"/)
+describe("composer source contract for the media chips", () => {
+  it("renders the voz, video and música chips from the shared B&W helper", () => {
     assert.match(chatInterface, /data-testid="voz-mode-chip"/)
     assert.match(chatInterface, /data-testid="video-mode-chip"/)
     assert.match(chatInterface, /data-testid="musica-mode-chip"/)
-    assert.match(chatInterface, /mediaModeChipChrome\("image"\)/)
     assert.match(chatInterface, /mediaModeChipChrome\("voice"\)/)
     assert.match(chatInterface, /mediaModeChipChrome\("music"\)/)
     assert.match(chatInterface, /mediaModeChipChrome\("video"\)/)
   })
 
-  it("lets the imagenes and voz chips dismiss", () => {
-    assert.match(chatInterface, /onClick=\{handleImageGenerationClose\}/)
+  it("lets the voz chip dismiss", () => {
     assert.match(chatInterface, /onClick=\{handleVoiceGenerationClose\}/)
-    assert.match(chatInterface, /title=\{isGeneratingImage \? "La herramienta sigue activa durante la generación" : "Cerrar imágenes"\}/)
     assert.match(chatInterface, /title=\{isGeneratingVoice \? "La herramienta sigue activa durante la generación" : "Cerrar voz"\}/)
   })
 
   it("keeps empty-prompt send disabled in media modes", () => {
     assert.match(
       chatInterface,
-      /const requiresPromptBeforePrimarySend =\s*isImageGenerationActive \|\|\s*isVoiceGenerationActive/,
+      /const requiresPromptBeforePrimarySend =\s*isVoiceGenerationActive \|\|/,
     )
     const composerSurface = fs.readFileSync(
       path.join(process.cwd(), "components", "chat", "ChatComposerSurface.tsx"),
       "utf8",
     )
     assert.match(composerSurface, /const canSend = requiresPromptBeforePrimarySend \? hasText : \(hasText \|\| hasAttachment\)/)
-    assert.match(composerSurface, /disabled=\{\!canSend \|\| busy\}/)
+    assert.match(composerSurface, /const blocked = busy \|\| Boolean\(holdLabel\)/)
+    assert.match(composerSurface, /disabled=\{\!canSend \|\| blocked\}/)
   })
 
-  it("keeps the model picker next to imagenes and voz chips", () => {
-    assert.match(chatInterface, /renderMediaModelPicker\("image", selectedImageModel/)
+  it("keeps the model picker next to the voz chip", () => {
     assert.match(chatInterface, /renderMediaModelPicker\("voice", selectedVoiceModel/)
   })
 
@@ -114,12 +91,9 @@ describe("composer source contract for imagenes and voz chips", () => {
     assert.equal(VOICE_COMPOSER_PLACEHOLDER, "Escribe el texto que quieres convertir en voz")
   })
 
-  it("does not hardcode purple or celeste on the imagenes/voz chip markup", () => {
-    const imageBlockStart = chatInterface.indexOf('data-testid="imagenes-mode-chip"')
-    const imageBlock = chatInterface.slice(imageBlockStart, imageBlockStart + 1200)
+  it("does not hardcode purple or celeste on the voz chip markup", () => {
     const voiceBlockStart = chatInterface.indexOf('data-testid="voz-mode-chip"')
     const voiceBlock = chatInterface.slice(voiceBlockStart, voiceBlockStart + 1200)
-    assert.equal(forbiddenColorHits(imageBlock).length, 0, imageBlock)
     assert.equal(forbiddenColorHits(voiceBlock).length, 0, voiceBlock)
     assert.doesNotMatch(globalsCss, /--image-liquid-red:\s*#7C3AED/)
     assert.match(globalsCss, /--image-liquid-red:\s*#111111/)

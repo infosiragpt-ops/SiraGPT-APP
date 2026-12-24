@@ -340,9 +340,9 @@ const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
 const { redactPreviewUrl } = require('./src/utils/preview-url-redaction');
-const compression = require('compression');
+const { responseCompression } = require('./src/middleware/response-compression');
 const cookieParser = require('cookie-parser');
-const rateLimit = require('express-rate-limit');
+const { createApiAdmission } = require('./src/middleware/api-admission');
 const session = require('express-session');
 const fs = require('fs');
 const path = require('path');
@@ -486,6 +486,7 @@ const hostingRoutes = require('./src/routes/hosting');
 const xSearchRoutes = require('./src/routes/x-search');
 const chatSkillsRoutes = require('./src/routes/chat-skills');
 const automationsRoutes = require('./src/routes/automations');
+const mediaDeliveriesRoutes = require('./src/routes/media-deliveries');
 const accountingRoutes = require('./src/routes/accounting');
 const linkPreviewRoutes = require('./src/routes/link-preview');
 const adminSecurityRoutes = require('./src/routes/admin/security');
@@ -676,8 +677,6 @@ const idempotency = idempotencyMiddleware();
 // every paying customer into one quota.
 const {
     resolveRateLimitConfig,
-    isAuthSessionMaintenancePath,
-    isAgentTaskReadRequest,
     makeJwtAwareKeyGenerator,
     makeSuperAdminBypass,
 } = require('./src/middleware/rate-limit-policy');
@@ -727,50 +726,10 @@ function makeLimiterCommon(bucket) {
 }
 
 // Anti-bruteforce: login / register / password reset / OAuth callbacks.
-const authLimiter = rateLimit({
-    ...makeLimiterCommon('auth'),
-    windowMs: rateLimitCfg.windowMs,
-    max: rateLimitCfg.auth,
-    // Credential attempts only: /me, /csrf-token, /refresh, /logout and
-    // /sessions are routine browser traffic and ride the general API limiter.
-    skip: (req) => skipForSuperAdmin(req) || isAuthSessionMaintenancePath(req.path),
-    message: 'Too many auth attempts, please try again later.',
-});
-
-// Expensive endpoints — agent task creation, RAG indexing, document
-// generation. These spawn background workers and consume LLM tokens.
-const expensiveLimiter = rateLimit({
-    ...makeLimiterCommon('expensive'),
-    windowMs: rateLimitCfg.windowMs,
-    max: rateLimitCfg.expensive,
-    skip: (req) => skipForSuperAdmin(req) || isAgentTaskReadRequest(req),
-    message: 'Too many expensive operations, please slow down.',
-});
-
-// Default API limit — covers polling endpoints (model lists, plan
-// status, history) without giving abuse scripts a free ride.
-const apiLimiterSpecificPrefixes = [
-    '/api/auth',
-    '/api/agent',
-    '/api/rag',
-    '/api/document-ai',
-    '/api/doc/',
-    '/api/docs/jobs',
-    '/api/doc-agent',
-];
-const apiLimiter = rateLimit({
-    ...makeLimiterCommon('api'),
-    windowMs: rateLimitCfg.windowMs,
-    max: rateLimitCfg.api,
-    skip: (req) => {
-        if (skipForSuperAdmin(req)) return true;
-        // These known agent reads skip generation admission, but never skip
-        // rate limiting altogether. Preview conversion stays in the costly tier.
-        if (isAgentTaskReadRequest(req)) return false;
-        if (req.originalUrl.startsWith('/api/auth')) return !isAuthSessionMaintenancePath(req.originalUrl);
-        return apiLimiterSpecificPrefixes.some((prefix) => req.originalUrl.startsWith(prefix));
-    },
-    message: 'Too many requests, please try again later.',
+const { authLimiter, expensiveLimiter, controlLimiter, apiLimiter } = createApiAdmission({
+    config: rateLimitCfg,
+    common: makeLimiterCommon,
+    bypass: skipForSuperAdmin,
 });
 
 // CORS allowlist — resolved once at startup. See cors-policy.js for
@@ -779,7 +738,7 @@ const apiLimiter = rateLimit({
 // preflight requests receive Access-Control-* headers before any
 // auth-specific middleware can short-circuit the response.
 const {
-    createCredentialedCorsOptions,
+    createCredentialedCorsDelegate,
     resolveAllowedOrigins,
 } = require('./src/middleware/cors-policy');
 const {
@@ -788,7 +747,7 @@ const {
     createSamlAcsRateLimit,
 } = require('./src/middleware/saml-acs-ingress');
 const ALLOWED_ORIGINS = resolveAllowedOrigins(process.env);
-const credentialedCors = cors(createCredentialedCorsOptions(ALLOWED_ORIGINS));
+const credentialedCors = cors(createCredentialedCorsDelegate(ALLOWED_ORIGINS));
 const { isOpaqueCodexPreviewRequest } = require('./src/services/code/preview-proxy');
 const CODE_RUNNER_TOKEN_APP_PATH_RE = /^\/api\/code-runner\/[a-zA-Z0-9_-]+\/[a-fA-F0-9]+\/app(?:\/|$)/;
 const globalCors = (req, res, next) => {
@@ -824,6 +783,7 @@ app.use('/api/doc', expensiveLimiter);
 app.use('/api/docs/jobs', expensiveLimiter);
 app.use('/api/doc-agent', expensiveLimiter);
 app.use('/api/ai/generate', expensiveLimiter);
+app.use('/api/ai/document-edit', expensiveLimiter);
 // Autonomous research loop (planner→search→browser→vision LLM) and the
 // scientific-search fan-out (10-16 external APIs in parallel per call) are
 // per-request amplifiers — gate them at the stricter expensive tier so one
@@ -831,6 +791,8 @@ app.use('/api/ai/generate', expensiveLimiter);
 // indices (Crossref/OpenAlex/…).
 app.use('/api/research-agent', expensiveLimiter);
 app.use('/api/scientific-search', expensiveLimiter);
+app.use('/api/search/reader', expensiveLimiter);
+app.use('/api/', controlLimiter);
 app.use('/api/', apiLimiter);
 
 // Idempotency runs AFTER rate-limit (so a flood of replays still
@@ -883,17 +845,7 @@ app.use((req, res, next) => {
 });
 
 // Body parsing middleware
-app.use(compression({
-    filter: (req, res) => {
-        // Agar response 'text/event-stream' ya 'video/mp4' hai, to usse compress mat karo
-        const contentType = res.getHeader('Content-Type');
-        if (contentType === 'text/event-stream' || contentType === 'video/mp4') {
-            return false;
-        }
-        // Baaki sab responses ko compress karo
-        return compression.filter(req, res);
-    }
-}));
+app.use(responseCompression());
 // Payload-size enforcement — rejects oversized requests BEFORE body-parser
 // buffers the bytes. 1 MB JSON, 250 MB multipart (upload-heavy routes).
 // Mounted early so oversized spam never reaches downstream handlers.
@@ -990,6 +942,7 @@ app.use('/api/projects', requireCsrf);
 app.use('/api/skills', requireCsrf);
 // Automations (reminders, recurring jobs, heartbeat) are cookie-auth mutations too.
 app.use('/api/automations', requireCsrf);
+app.use('/api/media-deliveries', requireCsrf);
 app.use('/api/payments', createPaymentsCsrfMiddleware(requireCsrf));
 app.use('/api/bookmarks', requireCsrf);
 app.use('/api/orgs', requireCsrf);
@@ -1385,6 +1338,8 @@ app.use('/api/x-search', xSearchRoutes);
 app.use('/api/skills', chatSkillsRoutes);
 // Agent-created automations (reminders, recurring jobs, loops, heartbeat) — delivered into the originating chat.
 app.use('/api/automations', automationsRoutes);
+// «Detener» on a transcription handed off to the background (te aviso aquí cuando termine).
+app.use('/api/media-deliveries', mediaDeliveriesRoutes);
 app.use('/api/accounting', accountingRoutes);
 app.use('/api/link-preview', linkPreviewRoutes);
 app.use('/api/doc-agent', docAgentRoutes);
@@ -1605,6 +1560,16 @@ async function startServer() {
     try {
       require('./src/services/agent-harness/permission-manager').enablePermissionAudit();
     } catch (_) { /* permission audit is best-effort */ }
+
+    // Compile local chat schemas and vocabulary before serving the first turn.
+    // Keep CLI imports and standalone workers cold. No synthetic chat request.
+    try {
+        const { warmChatRuntime } = require('./src/services/chat-runtime-warmup');
+        const failures = warmChatRuntime(require('./src/services/usage-service'));
+        if (failures.length) logger.warn({ failures }, 'chat_runtime_warmup_incomplete');
+    } catch {
+        logger.warn('chat_runtime_warmup_unavailable');
+    }
 
     const server = app.listen(PORT, HOST, () => {
         // Warm the embedding client once: the first chat turn after every

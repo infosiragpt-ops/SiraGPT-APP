@@ -1,0 +1,91 @@
+.studio-shell .studio-add-fields {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: .6rem .85rem;
+  border: 1px solid var(--studio-edge);
+  border-radius: .75rem;
+  font-weight: 550;
+  color: var(--studio-blue);
+}
+.studio-form-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .75rem;
+  padding-bottom: .65rem;
+}
+.studio-form-fields label {
+  display: grid;
+  gap: .3rem;
+  color: var(--studio-weak);
+  font-size: .83rem;
+  font-weight: 520;
+}
+.studio-form-fields :is(label, select, input, .form-fields-panel) { min-width: 0; }
+.studio-shell .studio-form-fields label :is(select, input, textarea) { color: hsl(var(--foreground)); }
+.studio-form-fields :is(.form-intro, p, small) {
+  font-size: .82rem;
+  line-height: 1.5;
+  color: var(--studio-weak);
+  font-weight: 400;
+}
+.studio-form-fields summary { cursor: pointer; color: var(--studio-blue); }
+.studio-form-fields .form-intro p { margin: .45rem 0; }
+.studio-form-fields .form-fields-panel {
+  display: flex;
+  flex-direction: column;
+  gap: .85rem;
+  border: 1px solid var(--studio-edge);
+  border-radius: 1rem;
+  padding: 1rem;
+}
+.studio-form-fields .form-fields-head, .studio-form-fields .form-fields-nav,
+.studio-form-fields .form-kind, .studio-form-fields .form-issue {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+}
+.studio-form-fields .form-fields-head { flex-wrap: wrap; justify-content: space-between; }
+.studio-form-fields .form-fields-head strong { font-weight: 570; font-size: .98rem; }
+.studio-form-fields .form-fields-nav button { flex-shrink: 0; min-width: 2.45rem; min-height: 2.45rem; padding: .6rem; }
+.studio-form-fields .form-fields-head .form-add {
+  color: var(--studio-blue);
+  background: #3479ff12;
+  font-size: .85rem;
+  font-weight: 550;
+  padding: .58rem .85rem;
+}
+.studio-form-fields .form-kind { align-items: flex-end; flex-wrap: wrap; gap: .5rem 1rem; }
+.studio-form-fields .form-kind > label:first-child { flex: 1 1 13rem; }
+.studio-form-fields label.form-required {
+  min-height: 2.55rem;
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  color: inherit;
+  gap: .6rem;
+  cursor: pointer;
+}
+.studio-form-fields label.form-required input { width: 1rem; height: 1rem; accent-color: var(--studio-blue); }
+.studio-shell .studio-page .studio-form-fields textarea {
+  flex: none;
+  min-height: 5.4rem;
+  height: 5.9rem;
+  font-family: inherit;
+  font-size: .9rem;
+  resize: vertical;
+  padding: .65rem .75rem;
+  line-height: 1.45;
+}
+.studio-form-fields .form-issue { color: #a73b12; font-size: .86rem; flex-wrap: wrap; }
+.dark .studio-form-fields .form-issue { color: #ffbe90; }
+.studio-form-fields .form-issue button { text-decoration: underline; }
+.studio-tools .form-remove + .studio-refine { margin-inline-start: auto; }
+@media (max-width: 750px) {
+  .studio-form-fields .form-fields-panel { padding: .78rem; gap: .58rem; }
+  .studio-form-fields .form-fields-nav { flex-wrap: wrap; justify-content: flex-end; }
+  .studio-form-fields .form-fields-nav button { min-height: 2.6rem; min-width: 2.6rem; }
+  .studio-form-fields .form-kind { gap: .3rem .8rem; }
+  .studio-form-fields .form-kind > label:first-child { flex-basis: 9.8rem; }
+  .studio-shell .studio-page .studio-form-fields :is(select, input, textarea) { font-size: 1rem; }
+  .studio-form-fields .form-fields-head .form-add { padding-inline: .58rem; }
+}

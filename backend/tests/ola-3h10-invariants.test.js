@@ -98,7 +98,11 @@ test('3H10-BE-012 gateway events leftover attachSseIds', () => {
 test('3H10-BE-013 waitForRun leftover user scoping', () => {
   const src = read('src/services/agent-gateway/index.js');
   assert.match(src, /3H10 leftover: wait must not leak another user's in-flight generate/);
-  assert.match(src, /waitForRun\(params\.runId, params\.timeoutMs, conn\.userId \|\| params\.userId\)/);
+  // WAIT can use only the authenticated connection, never an identity
+  // supplied in a request if the connection has no owner.
+  assert.match(src, /waitForRun\(params\.runId, params\.timeoutMs, conn\.userId\)/);
+  assert.doesNotMatch(src, /waitForRun\(params\.runId,[^\n]*params\.userId/);
+  assert.match(src, /if \(!rec\.userId \|\| rec\.userId !== actor\) throw fail\('forbidden'/);
 });
 
 test('3H10-BE-014 HTTP wait leftover user_required', () => {

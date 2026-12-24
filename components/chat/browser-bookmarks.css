@@ -1,0 +1,70 @@
+.browser-bookmarks-backdrop[data-state] { z-index: 84; }
+.browser-bookmarks[role=dialog] {
+  z-index: 85;
+  display: flex;
+  flex-direction: column;
+  gap: .72rem;
+  width: min(31rem, calc(100vw - 1.5rem));
+  max-height: min(38rem, 82dvh);
+  padding: 1.1rem;
+  border-radius: 1.35rem;
+}
+.browser-bookmarks .bookmark-header, .browser-bookmarks label, .browser-bookmarks button {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+}
+.browser-bookmarks svg { flex: none; width: 1.12rem; height: 1.12rem; stroke-width: 1.8; }
+.browser-bookmarks .bookmark-header { gap: .25rem; }
+.browser-bookmarks .bookmark-header > svg { margin-inline: .3rem .35rem; color: #2465f8; }
+.browser-bookmarks .bookmark-header h2 { flex: 1; font-size: 1.1rem; line-height: 1.2; text-align: start; }
+.browser-bookmarks button {
+  min-height: 2.65rem;
+  min-width: 2.65rem;
+  padding: .62rem;
+  border-radius: .8rem;
+  justify-content: center;
+  text-align: start;
+}
+.browser-bookmarks button:hover { background: hsl(var(--foreground) / .055); }
+.browser-bookmarks button:focus-visible, .browser-bookmarks label:focus-within {
+  outline: 2px solid #3173fd;
+  outline-offset: -2px;
+}
+.browser-bookmarks label {
+  border-radius: .85rem;
+  padding: 0 .8rem;
+  border: 1px solid hsl(var(--border));
+  color: hsl(var(--muted-foreground));
+}
+.browser-bookmarks input {
+  width: 100%;
+  min-width: 0;
+  color: hsl(var(--foreground));
+  font-size: 1rem;
+  background: transparent;
+  outline: none;
+  height: 2.9rem;
+}
+.browser-bookmarks label input[type=search]:focus { box-shadow: none; outline: none; }
+.browser-bookmarks .bookmark-description, .browser-bookmarks .bookmark-links {
+  text-align: start;
+  font-size: .895rem;
+  line-height: 1.45;
+  color: hsl(var(--muted-foreground));
+}
+.browser-bookmarks .bookmark-links {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.browser-bookmarks .bookmark-links [role=status] { display: flex; align-items: center; gap: .5rem; padding: .4rem .22rem; }
+.browser-bookmarks .bookmark-links li + li { border-top: 1px solid hsl(var(--border) / .8); }
+.browser-bookmarks .bookmark-links button { width: 100%; justify-content: space-between; overflow-wrap: anywhere; }
+.browser-bookmarks .bookmark-links strong { font-weight: 550; color: hsl(var(--foreground)); font-size: .99rem; }
+.browser-bookmarks .bookmark-links bdi { display: block; margin-top: .2rem; font-size: .82rem; }
+.browser-bookmarks .bookmark-links [role=alert] button { color: #2465f8; width: auto; }
+@media (max-width: 480px) {
+  .browser-bookmarks[role=dialog] { padding: .85rem; }
+  .browser-bookmarks .bookmark-header button { min-width: 2.75rem; min-height: 2.75rem; }
+}

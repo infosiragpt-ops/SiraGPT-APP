@@ -497,6 +497,8 @@ module.exports = {
   SKIP_DIRS,
   MAX_FILE_BYTES,
   MAX_OUTPUT_BYTES,
+  mutationBytes,
+  withMutationLock,
   workspaceRootFor,
   jailPath,
   jailRealPath,

@@ -15,13 +15,36 @@
  *    already has (GET status) and sends only the missing ones;
  *  - the server session is deleted ONLY on a user cancel or a non-retriable
  *    4xx; auth, disk-full and long outages keep it for a later resume;
- *  - `{ uploadId }` is remembered in localStorage under a name+size+
- *    lastModified fingerprint, so re-attaching the same file after a reload
- *    resumes instead of restarting (every storage access is try/catch);
+ *  - a saved upload id uses a local key based on every block of the
+ *    selected file. Restoring it requires proof of the stored ranges and
+ *    verification at completion, including for legacy name-based records;
  *  - progress carries bytes, an EMA of bytes/s and an ETA.
  */
 
 import { chunkedUploadPercent, planChunks, type ChunkPlan } from "./chunked-upload"
+import { MAX_PROXIED_UPLOAD_BYTES } from "./upload-batching"
+import { checkUploadProof, identifyUpload, type ResumeContent } from "./upload-identity"
+import { createSlotLimiter, type SlotLimiter } from "./upload-scheduler"
+
+/**
+ * Chunk PUTs in flight across every upload of the tab. Two recordings at
+ * three parts each would take all six HTTP/1.1 sockets of the origin (local
+ * dev, proxies that downgrade to HTTP/1.1), and the chat, its stream and the
+ * status polls would wait behind large parts. On HTTP/2 the uplink, not the
+ * count, is the limit.
+ */
+export const CHUNKED_UPLOAD_TOTAL_PARTS = (() => {
+  const n = Math.floor(Number(process.env.NEXT_PUBLIC_CHUNKED_UPLOAD_TOTAL_PARTS))
+  return Number.isFinite(n) && n > 0 ? Math.min(12, n) : 4
+})()
+
+let sharedPartSlots: SlotLimiter | null = null
+
+/** The tab's part slots: every chunked upload takes one per PUT. */
+export function sharedChunkPartSlots(): SlotLimiter {
+  if (!sharedPartSlots) sharedPartSlots = createSlotLimiter(CHUNKED_UPLOAD_TOTAL_PARTS)
+  return sharedPartSlots
+}
 
 // ─── Types ─────────────────────────────────────────────────────────────
 
@@ -39,9 +62,12 @@ export type ChunkedUploadStatus = ChunkedUploadSession & {
   completed?: boolean
   fileId?: string | null
   expiresAt?: string
+  partSize?: number
+  receivedParts?: Record<string, number[]>
+  contentProof?: { version: number; ranges: { offset: number; length: number; sha256: string }[] }
 }
 
-export type ChunkedUploadPhase = "uploading" | "reconnecting" | "completing"
+export type ChunkedUploadPhase = "preparing" | "checking" | "uploading" | "reconnecting" | "completing"
 
 export type ChunkedUploadStats = {
   percent: number
@@ -52,6 +78,8 @@ export type ChunkedUploadStats = {
   /** Seconds left at the current rate; null when unknown. */
   etaSeconds: number | null
   phase: ChunkedUploadPhase
+  /** Local inspection only. Neither transferred nor confirmed by the server. */
+  preparedBytes?: number
   /** True when this upload continued a previous session (bytes already on the server). */
   resumed: boolean
   /** While reconnecting: delay before the next attempt. */
@@ -76,10 +104,10 @@ export type ChunkPutInput = {
 }
 
 export interface ResumableUploadTransport<TResult = unknown> {
-  init(input: { name: string; size: number; mimeType: string; chunkSize: number; sourceChannel?: string | null }, signal?: AbortSignal): Promise<ChunkedUploadSession>
-  status(uploadId: string, signal?: AbortSignal): Promise<ChunkedUploadStatus>
+  init(input: { name: string; size: number; mimeType: string; chunkSize: number; sourceChannel?: string | null; clientExtracted?: Record<string, unknown> | null }, signal?: AbortSignal): Promise<ChunkedUploadSession>
+  status(uploadId: string, signal?: AbortSignal, verifyContent?: boolean): Promise<ChunkedUploadStatus>
   putChunk(input: ChunkPutInput): Promise<void>
-  complete(uploadId: string, signal?: AbortSignal): Promise<TResult>
+  complete(uploadId: string, signal?: AbortSignal, expectedSha256?: string[]): Promise<TResult>
   /** Best-effort: must survive the caller's own signal being aborted. */
   abort(uploadId: string): Promise<void>
 }
@@ -90,6 +118,8 @@ export type ResumeRecord = {
   chunkSize: number
   totalChunks: number
   savedAt: number
+  /** The close might have committed even if its HTTP acknowledgement was lost. */
+  closePending?: boolean
 }
 
 export interface ResumeStore {
@@ -150,6 +180,17 @@ export class ChunkedUploadPausedError extends Error {
     super(message)
     this.name = "ChunkedUploadPausedError"
     this.status = status
+  }
+}
+
+/** A missing receipt after close is not evidence that the file was rejected.
+ * Only an explicit user decision should allow another upload of this selection. */
+export class ChunkedUploadUnconfirmedError extends ChunkedUploadPausedError {
+  readonly needsCopyConfirmation = true
+
+  constructor() {
+    super("No se pudo confirmar la entrega anterior. Revisa tus archivos antes de subir otra copia.", 404)
+    this.name = "ChunkedUploadUnconfirmedError"
   }
 }
 
@@ -224,6 +265,8 @@ export function formatEtaEs(seconds: number | null): string | null {
 }
 
 export function describeChunkedUploadProgress(stats: Omit<ChunkedUploadStats, "label">): string {
+  if (stats.phase === "preparing") return `Comprobando archivo · ${formatBytesEs(stats.preparedBytes ?? 0)} de ${formatBytesEs(stats.total)}`
+  if (stats.phase === "checking") return "Verificando la copia anterior…"
   if (stats.phase === "reconnecting") return "Conexión perdida — reanudando"
   if (stats.phase === "completing") return "Terminando la subida…"
   const parts = [`Subiendo ${formatBytesEs(stats.loaded)} de ${formatBytesEs(stats.total)}`]
@@ -386,8 +429,16 @@ export type RunResumableUploadOptions<TResult> = {
   signal?: AbortSignal
   onProgress?: ChunkedUploadProgressCallback
   sourceChannel?: string | null
+  /** The audio was extracted in the browser from this source (lib/media/client-audio-extract). */
+  clientExtracted?: Record<string, unknown> | null
   /** null disables resume across reloads (the in-call pause/resume still works). */
   resumeStore?: ResumeStore | null
+  /** Local-only selection scope, mixed into the opaque content key. */
+  resumeScope?: string
+  /** A user explicitly accepted the risk of a duplicate after a missing receipt. */
+  createAnotherCopy?: boolean
+  /** PUTs in flight across uploads (default: the tab's shared slots); null = only `parallel` bounds them. */
+  partSlots?: SlotLimiter | null
   timing?: Partial<ResumableTiming>
   now?: () => number
   wait?: (ms: number, signal?: AbortSignal) => Promise<unknown>
@@ -403,6 +454,15 @@ const MESSAGES = {
   missing: "El servidor no recibió todas las partes del archivo. Vuelve a adjuntarlo.",
 }
 
+// Without a resume store (audio re-extracted in the browser: a new encode
+// never joins an older session) attaching the file again starts over, so
+// the pause never promises «continuará donde quedó».
+const RESTART_MESSAGES = {
+  paused: "La conexión no volvió en 45 minutos. Vuelve a adjuntar el archivo para subirlo de nuevo.",
+  auth: "Tu sesión expiró durante la subida. Inicia sesión de nuevo y vuelve a adjuntar el archivo.",
+  server: "El servidor no pudo guardar una parte del archivo. Vuelve a adjuntarlo más tarde.",
+}
+
 function backoffMs(attempt: number, timing: ResumableTiming, retryAfterMs: number | null, random: () => number): number {
   const exp = Math.min(timing.retryMaxMs, timing.retryBaseMs * 2 ** Math.min(attempt, 16))
   const jittered = Math.round(exp * (0.8 + 0.4 * random()))
@@ -416,17 +476,101 @@ function asHttpError(err: unknown): ChunkedUploadHttpError {
   return new ChunkedUploadHttpError(0, message)
 }
 
+// Do not queue a second selection behind the first. A queued request
+// could find a consumed receipt and silently create a second file.
+const activeUploads = new Set<string>()
+
+async function whileExclusive<T>(name: string, signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
+  const busy = () => new ChunkedUploadPausedError(
+    "El mismo archivo ya se está subiendo. Revisa la subida en curso antes de volver a intentarlo.",
+  )
+  if (signal?.aborted) throw abortError()
+  if (activeUploads.has(name)) throw busy()
+  activeUploads.add(name)
+  try {
+    let locks: LockManager | undefined
+    try { locks = globalThis.navigator?.locks } catch { /* use the in-tab guard */ }
+    if (typeof locks?.request !== "function") return await run()
+    let entered = false
+    try {
+      return await locks.request(name, { mode: "exclusive", ifAvailable: true }, async lock => {
+        entered = true
+        if (signal?.aborted) throw abortError()
+        if (!lock) throw busy()
+        return run()
+      })
+    } catch (error) {
+      // A rejected transport must never fall through to another dispatch.
+      if (entered) throw error
+      if (signal?.aborted) throw abortError()
+      throw new ChunkedUploadPausedError("No se pudo reservar la subida. Revisa las otras pestañas e inténtalo de nuevo.")
+    }
+  } finally {
+    activeUploads.delete(name)
+  }
+}
+
 export async function runResumableUpload<TResult>(opts: RunResumableUploadOptions<TResult>): Promise<TResult> {
+  const { file, signal } = opts
+  const resumeStore = opts.resumeStore === undefined ? createLocalResumeStore() : opts.resumeStore
+  const legacy = fingerprintFile(file)
+  let lastRead = -1
+  const reportRead = (preparedBytes: number) => {
+    if (!opts.onProgress || signal?.aborted) return
+    const percentRead = Math.floor(preparedBytes * 100 / file.size)
+    if (percentRead === lastRead) return
+    lastRead = percentRead
+    const stats = {
+      phase: "preparing" as const, preparedBytes, total: file.size, loaded: 0, percent: 0,
+      bytesPerSec: null, etaSeconds: null, resumed: false,
+    }
+    opts.onProgress(0, 0, file.size, { ...stats, label: describeChunkedUploadProgress(stats) })
+  }
+  const content = legacy && resumeStore ? await identifyUpload(file, opts.resumeScope ?? "", signal, reportRead) : null
+  const start = () => {
+    const lookup = opts.createAnotherCopy ? null : resumeStore
+    const current = content && lookup ? lookup.get(content.key) : null
+    const older = !current && legacy && lookup ? lookup.get(legacy) : null
+    const dispatch = () => transfer(opts, { resumeStore, legacy, content, current, older })
+    // Legacy keys were shared across destinations. Two different selections
+    // that find one old session cannot write or cancel it concurrently.
+    return older ? whileExclusive("sira:upload:receipt:" + older.uploadId, signal, dispatch) : dispatch()
+  }
+  return content ? whileExclusive("sira:upload:" + content.key, signal, start) : start()
+}
+
+async function transfer<TResult>(
+  opts: RunResumableUploadOptions<TResult>,
+  { resumeStore, legacy, content, current, older }: {
+    resumeStore: ResumeStore | null
+    legacy: string | null
+    content: ResumeContent | null
+    current: ResumeRecord | null
+    older: ResumeRecord | null
+  },
+): Promise<TResult> {
   const { file, transport, signal, onProgress } = opts
   const timing: ResumableTiming = { ...DEFAULT_RESUMABLE_TIMING, ...(opts.timing || {}) }
   const now = opts.now ?? (() => Date.now())
   const wait = opts.wait ?? waitForWake
   const random = opts.random ?? Math.random
   const parallel = Math.max(1, Math.min(6, Math.floor(opts.parallel ?? 3)))
-  const resumeStore = opts.resumeStore === undefined ? createLocalResumeStore() : opts.resumeStore
+  const partSlots = opts.partSlots === undefined ? sharedChunkPartSlots() : opts.partSlots
   const total = file.size
-  const fingerprint = fingerprintFile(file)
-  const saved = fingerprint && resumeStore ? resumeStore.get(fingerprint) : null
+  const pauseCopy = content ? MESSAGES : { ...MESSAGES, ...RESTART_MESSAGES }
+  const saved = current || older
+  const savedKey = current ? content?.key : older ? legacy : null
+  let fingerprint = savedKey ?? content?.key
+  // A legacy record predates the close marker. After a 404 we cannot
+  // distinguish an expired partial upload from a response lost at close.
+  let legacyRecovery = !!older
+  let closePending = saved?.closePending === true
+  // Only sessions recovered from storage use a content-verified close.
+  // In-call retries continue to use the ordinary idempotent API.
+  let verifiedBlocks: string[] | undefined
+  const unverified = () => new ChunkedUploadPausedError(
+    "No se pudo verificar la copia anterior. Se conservó la subida. Comprueba el archivo antes de intentarlo de nuevo.",
+  )
 
   const throwIfAborted = () => {
     if (signal?.aborted) throw abortError()
@@ -488,18 +632,27 @@ export async function runResumableUpload<TResult>(opts: RunResumableUploadOption
     plans = planChunks(total, next.chunkSize)
     received = new Set(receivedIndexes.filter((i) => Number.isInteger(i) && i >= 0 && i < plans.length))
   }
-  const remember = () => {
-    if (!fingerprint || !resumeStore || !session) return
+  const remember = (initial = false) => {
+    if (!fingerprint || !resumeStore || !session || legacyRecovery) return
+    if (!initial) {
+      // Never overwrite a newer receipt from a second tab. A delayed
+      // response cannot refresh, close or remove the other selection.
+      const previous = resumeStore.get(fingerprint)
+      if (previous?.uploadId !== session.uploadId || previous.closePending) return
+    }
     resumeStore.set(fingerprint, {
       uploadId: session.uploadId,
       size: total,
       chunkSize: session.chunkSize,
       totalChunks: session.totalChunks,
       savedAt: now(),
+      ...(closePending && { closePending: true }),
     })
   }
   const forget = () => {
-    if (fingerprint && resumeStore) resumeStore.remove(fingerprint)
+    if (!fingerprint || !resumeStore) return
+    const id = session?.uploadId ?? saved?.uploadId
+    if (id && resumeStore.get(fingerprint)?.uploadId === id) resumeStore.remove(fingerprint)
   }
   const abortServerSession = async () => {
     if (!session) return
@@ -528,29 +681,43 @@ export async function runResumableUpload<TResult>(opts: RunResumableUploadOption
           failure = abortError()
           return
         }
-        const plan = pending[next]
-        next += 1
-        inflight.set(plan.index, 0)
+        let release: (() => void) | null = null
         try {
-          await transport.putChunk({
-            uploadId,
-            index: plan.index,
-            body: file.slice(plan.start, plan.end),
-            signal: run.signal,
-            onLoaded: (loaded) => {
-              if (!inflight.has(plan.index)) return
-              inflight.set(plan.index, Math.max(0, Math.min(plan.bytes, loaded)))
-              emit("uploading")
-            },
-          })
-          inflight.delete(plan.index)
-          received.add(plan.index)
-          progressed()
-          emit("uploading")
+          release = partSlots ? await partSlots.acquire(run.signal) : null
         } catch (err) {
-          inflight.delete(plan.index)
-          if (failure === null) failure = err
+          if (failure === null) failure = isAbortLike(err) && signal?.aborted ? abortError() : err
           return
+        }
+        try {
+          // Another part failed, or the last one was taken, while this waited.
+          if (failure !== null || next >= pending.length) return
+          const plan = pending[next]
+          next += 1
+          inflight.set(plan.index, 0)
+          try {
+            await transport.putChunk({
+              uploadId,
+              index: plan.index,
+              body: file.slice(plan.start, plan.end),
+              signal: run.signal,
+              onLoaded: (loaded) => {
+                if (!inflight.has(plan.index)) return
+                inflight.set(plan.index, Math.max(0, Math.min(plan.bytes, loaded)))
+                emit("uploading")
+              },
+            })
+            inflight.delete(plan.index)
+            received.add(plan.index)
+            remember()
+            progressed()
+            emit("uploading")
+          } catch (err) {
+            inflight.delete(plan.index)
+            if (failure === null) failure = err
+            return
+          }
+        } finally {
+          release?.()
         }
       }
     }
@@ -568,21 +735,31 @@ export async function runResumableUpload<TResult>(opts: RunResumableUploadOption
   let resyncs = 0
 
   throwIfAborted()
-  emit("uploading", { force: true })
+  if (!saved) emit("uploading", { force: true })
 
   for (;;) {
     try {
       throwIfAborted()
       if (step === "resume" && saved) {
-        const status = await transport.status(saved.uploadId, signal)
-        const sameFile = Number(status.size) === total
-          && Number(status.chunkSize) === saved.chunkSize
-          && (!status.name || String(status.name).trim() === String(file.name).trim())
-        if (!sameFile) {
-          forget()
+        emit("checking", { force: true })
+        throwIfAborted()
+        const status = await transport.status(saved.uploadId, signal, true)
+        if (!content || status.uploadId !== saved.uploadId || status.size !== total ||
+            status.chunkSize !== saved.chunkSize || status.totalChunks !== saved.totalChunks ||
+            (status.name && status.name.trim() !== file.name.trim())) throw unverified()
+        const evidence = await checkUploadProof(file, content, status, signal)
+        if (evidence === "unknown") throw unverified()
+        if (evidence === "different") {
+          // A v1 name/length/date collision belongs to a different upload.
+          // Leave its reference untouched and start this selection separately.
+          if (!older) throw unverified()
+          fingerprint = content.key
+          emit("uploading", { force: true })
           step = "init"
           continue
         }
+        verifiedBlocks = content.blocks
+        closePending ||= !!status.completed
         adopt({ uploadId: saved.uploadId, chunkSize: status.chunkSize, totalChunks: status.totalChunks }, status.received)
         resumed = received.size > 0 || Boolean(status.completed)
         progressed()
@@ -598,17 +775,30 @@ export async function runResumableUpload<TResult>(opts: RunResumableUploadOption
           mimeType: file.type || "application/octet-stream",
           chunkSize: opts.chunkBytes,
           sourceChannel: opts.sourceChannel ?? null,
+          ...(opts.clientExtracted ? { clientExtracted: opts.clientExtracted } : {}),
         }, signal)
+        fingerprint = content?.key
+        verifiedBlocks = undefined
+        legacyRecovery = false
+        closePending = false
         adopt(created)
-        remember()
+        remember(true)
         progressed()
         step = "upload"
         continue
       }
       if (step === "sync") {
         const status = await transport.status(activeUploadId(), signal)
+        const previousBytes = confirmedBytes()
         received = new Set((status.received || []).filter((i) => Number.isInteger(i) && i >= 0 && i < plans.length))
-        progressed()
+        // A healthy status endpoint does not mean the failed chunk advanced.
+        // Only newly confirmed bytes (including a lost PUT response) reset
+        // the pause/error budget, otherwise this retry loop can run forever.
+        closePending ||= !!status.completed
+        if (confirmedBytes() > previousBytes) {
+          remember()
+          progressed()
+        }
         meter.resetBaseline()
         emit("uploading", { force: true })
         step = status.completed ? "complete" : "upload"
@@ -621,23 +811,38 @@ export async function runResumableUpload<TResult>(opts: RunResumableUploadOption
       }
       // step === "complete"
       emit("completing", { force: true })
-      const result = await transport.complete(activeUploadId(), signal)
+      throwIfAborted()
+      // Persist intent before the request. A network failure, closing the
+      // page or cancelling after this point may still leave a stored file.
+      closePending = true
+      remember()
+      const result = await transport.complete(activeUploadId(), signal, verifiedBlocks)
+      // A late acknowledgement after navigation is not consumed by the
+      // composer. Keep its receipt available for the next deliberate visit.
+      throwIfAborted()
       forget()
       return result
     } catch (rawErr) {
       if (isAbortLike(rawErr) || signal?.aborted) {
+        if (step === "resume" || closePending) throw abortError()
         // User cancel: free the server bytes (keepalive DELETE) and forget.
         await abortServerSession()
         forget()
         throw abortError()
       }
+      if (rawErr instanceof ChunkedUploadPausedError) throw rawErr
       const err = asHttpError(rawErr)
       const kind = classifyChunkFailure(err.status, err.code)
+      if (kind === "gone" && (closePending || legacyRecovery)) throw new ChunkedUploadUnconfirmedError()
+      if ((step === "resume" || verifiedBlocks) && (
+        err.code === "upload_content_unavailable" || err.code === "upload_content_conflict" ||
+        err.code === "bad_content_proof" || kind === "fatal"
+      )) throw unverified()
       if (kind === "transient" || (kind === "server" && serverErrors < timing.serverErrorRetries)) {
         if (kind === "server") serverErrors += 1
         if (!outage) outage = { since: now(), attempt: 0 }
         if (now() - outage.since >= timing.maxPauseMs) {
-          throw new ChunkedUploadPausedError(MESSAGES.paused, err.status)
+          throw new ChunkedUploadPausedError(pauseCopy.paused, err.status)
         }
         const delay = backoffMs(outage.attempt, timing, err.retryAfterMs, random)
         outage.attempt += 1
@@ -646,8 +851,10 @@ export async function runResumableUpload<TResult>(opts: RunResumableUploadOption
           await wait(delay, signal)
         } catch (waitErr) {
           if (isAbortLike(waitErr) || signal?.aborted) {
-            await abortServerSession()
-            forget()
+            if (step !== "resume" && !closePending) {
+              await abortServerSession()
+              forget()
+            }
             throw abortError()
           }
         }
@@ -656,10 +863,11 @@ export async function runResumableUpload<TResult>(opts: RunResumableUploadOption
         if (step === "upload") step = "sync"
         continue
       }
-      if (kind === "server") throw new ChunkedUploadPausedError(MESSAGES.server, err.status)
-      if (kind === "auth") throw new ChunkedUploadPausedError(MESSAGES.auth, err.status)
+      if (kind === "server") throw new ChunkedUploadPausedError(pauseCopy.server, err.status)
+      if (kind === "auth") throw new ChunkedUploadPausedError(pauseCopy.auth, err.status)
       if (kind === "storage") throw new ChunkedUploadPausedError(err.message || MESSAGES.storage, err.status)
       if (kind === "completed") {
+        closePending = true
         step = "complete"
         continue
       }
@@ -671,6 +879,7 @@ export async function runResumableUpload<TResult>(opts: RunResumableUploadOption
       if (kind === "gone") {
         forget()
         if (step === "resume") {
+          emit("uploading", { force: true })
           step = "init"
           continue
         }
@@ -685,6 +894,7 @@ export async function runResumableUpload<TResult>(opts: RunResumableUploadOption
         }
         throw new ChunkedUploadHttpError(404, err.message || MESSAGES.gone, { code: err.code })
       }
+      if (closePending) throw unverified()
       // Non-retriable 4xx (bad chunk, size mismatch, policy, …): the session
       // is unusable, so its bytes are freed on the server.
       await abortServerSession()
@@ -825,6 +1035,46 @@ export function createHttpChunkTransport<TResult>(deps: HttpChunkTransportDeps):
     throw new ChunkedUploadHttpError(0, "Error de red durante la subida.")
   }
 
+  // The engine retains its original indices and byte offsets when an old
+  // session resumes. Only the transport can subdivide a single index, and
+  // only after an explicit capability from a status read for this upload.
+  let observed: ChunkedUploadStatus | null = null
+  const pause = (status = 0) => new ChunkedUploadPausedError(
+    "No se pudo confirmar una parte de la subida anterior. Se conservó el progreso. Vuelve a adjuntar el mismo archivo para continuar.",
+    status,
+  )
+
+  async function sendBinary({ uploadId, index, body, signal, onLoaded }: ChunkPutInput, part?: number) {
+    const url = `${base}/files/upload/chunked/${encodeURIComponent(uploadId)}/${index}` +
+      (part === undefined ? "" : "?part=" + part)
+    for (let attempt = 0; ; attempt += 1) {
+      const prepared = await deps.prepare(url, { method: "PUT", headers: { "Content-Type": "application/octet-stream" } })
+      const result = await sendXhr(createXhr, url, new Headers(prepared.headers), body, signal, onLoaded, stallMs)
+      if (result.status >= 200 && result.status < 300) return result.text
+      const fields = bodyFields(result.text)
+      if (attempt === 0 && result.status === 401) {
+        // Let the shared transport refresh the session on a status GET.
+        const probe = await deps.fetch(`/files/upload/chunked/${encodeURIComponent(uploadId)}`, { method: "GET", signal }).catch(network)
+        if (probe.ok) continue
+        throw await responseError(probe, fields.error || `HTTP ${probe.status}`)
+      }
+      if (attempt === 0 && result.status === 403 && (fields.error === "csrf_invalid" || fields.code === "csrf_invalid") && deps.refreshCsrf) {
+        await deps.refreshCsrf()
+        continue
+      }
+      // Older replicas may not understand the optional sub-part. Do not
+      // abandon the previously recorded bytes on a protocol disagreement.
+      if (fields.code === "chunk_part_conflict" || (part !== undefined &&
+          [400, 404, 405, 409, 413, 415, 422].includes(result.status) && fields.code !== "upload_completed")) {
+        throw pause(result.status)
+      }
+      throw new ChunkedUploadHttpError(result.status, fields.error || `HTTP ${result.status}`, {
+        code: fields.code ?? null,
+        retryAfterMs: parseRetryAfterHeader(result.retryAfter),
+      })
+    }
+  }
+
   return {
     async init(input, signal) {
       const res = await deps.fetch("/files/upload/chunked/init", {
@@ -836,44 +1086,63 @@ export function createHttpChunkTransport<TResult>(deps: HttpChunkTransportDeps):
       if (!res.ok) throw await responseError(res, `HTTP ${res.status}`)
       return await res.json() as ChunkedUploadSession
     },
-    async status(uploadId, signal) {
-      const res = await deps.fetch(`/files/upload/chunked/${encodeURIComponent(uploadId)}`, { method: "GET", signal }).catch(network)
+    async status(uploadId, signal, verifyContent) {
+      const path = `/files/upload/chunked/${encodeURIComponent(uploadId)}` + (verifyContent ? "?verifyContent=1" : "")
+      const res = await deps.fetch(path, { method: "GET", signal, cache: "no-store" }).catch(network)
       if (!res.ok) throw await responseError(res, `HTTP ${res.status}`)
-      return await res.json() as ChunkedUploadStatus
+      const state = await res.json() as ChunkedUploadStatus
+      if (state?.uploadId !== uploadId) throw pause()
+      observed = state
+      return state
     },
-    async putChunk({ uploadId, index, body, signal, onLoaded }) {
-      const url = `${base}/files/upload/chunked/${encodeURIComponent(uploadId)}/${index}`
-      for (let attempt = 0; ; attempt += 1) {
-        const prepared = await deps.prepare(url, { method: "PUT", headers: { "Content-Type": "application/octet-stream" } })
-        const result = await sendXhr(createXhr, url, new Headers(prepared.headers), body, signal, onLoaded, stallMs)
-        if (result.status >= 200 && result.status < 300) return
-        const fields = bodyFields(result.text)
-        if (attempt === 0 && result.status === 401) {
-          // Let the shared transport refresh the session (single-flight) on a
-          // cheap GET, then resend the chunk with the new credentials.
-          const probe = await deps.fetch(`/files/upload/chunked/${encodeURIComponent(uploadId)}`, { method: "GET", signal }).catch(network)
-          if (probe.ok) continue
-          throw await responseError(probe, fields.error || `HTTP ${probe.status}`)
-        }
-        if (attempt === 0 && result.status === 403 && (fields.error === "csrf_invalid" || fields.code === "csrf_invalid") && deps.refreshCsrf) {
-          await deps.refreshCsrf()
-          continue
-        }
-        throw new ChunkedUploadHttpError(result.status, fields.error || `HTTP ${result.status}`, {
-          code: fields.code ?? null,
-          retryAfterMs: parseRetryAfterHeader(result.retryAfter),
-        })
+    async putChunk(input) {
+      const { uploadId, index, body, onLoaded } = input
+      if (body.size <= MAX_PROXIED_UPLOAD_BYTES) {
+        await sendBinary(input)
+        return
       }
+      const state = observed
+      if (!state || state.uploadId !== uploadId || state.partSize !== MAX_PROXIED_UPLOAD_BYTES ||
+          body.size !== Math.min(state.chunkSize, state.size - index * state.chunkSize)) throw pause()
+      const limit = state.partSize
+      const count = Math.ceil(body.size / limit)
+      const done = state.receivedParts?.[String(index)] ?? []
+      if (!Array.isArray(done) || done.length >= count || new Set(done).size !== done.length ||
+          done.some(n => !Number.isInteger(n) || n < 0 || n >= count)) throw pause()
+      const confirmed = new Set(done)
+      let bytes = done.reduce((n, p) => n + Math.min(limit, body.size - p * limit), 0)
+      if (bytes) onLoaded(bytes)
+      for (let part = 0; part < count; part++) {
+        if (confirmed.has(part)) continue
+        const slice = body.slice(part * limit, (part + 1) * limit)
+        const base = bytes
+        const text = await sendBinary({ ...input, body: slice, onLoaded: n => onLoaded(base + n) }, part)
+        let reply
+        try { reply = JSON.parse(text) } catch { throw pause() }
+        if (reply?.uploadId !== uploadId || reply.index !== index || reply.part !== part ||
+            typeof reply.chunkComplete !== "boolean") throw pause()
+        if (reply.chunkComplete) {
+          onLoaded(body.size)
+          return
+        }
+        bytes += slice.size
+      }
+      // Never let "every sub-request was 2xx" stand in for a committed
+      // index. On resume a fresh status read determines what remains.
+      throw pause()
     },
-    async complete(uploadId, signal) {
-      const res = await deps.fetch(`/files/upload/chunked/${encodeURIComponent(uploadId)}/complete`, {
+    async complete(uploadId, signal, expectedSha256) {
+      const url = `/files/upload/chunked/${encodeURIComponent(uploadId)}/complete` + (expectedSha256 ? "-verified" : "")
+      const res = await deps.fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: "{}",
+        body: expectedSha256 ? JSON.stringify({ expectedSha256 }) : "{}",
         signal,
       }).catch(network)
       if (!res.ok) throw await responseError(res, `HTTP ${res.status}`)
-      return await res.json() as TResult
+      const result = await res.json()
+      if (expectedSha256 && result?.contentVerified !== true) throw pause()
+      return result as TResult
     },
     async abort(uploadId) {
       // keepalive: a cancel right before the tab closes still frees the bytes.

@@ -39,7 +39,10 @@ test.beforeEach(() => audioTranscriber.clearTranscriptionCooldowns());
 test.afterEach(() => audioTranscriber.clearTranscriptionCooldowns());
 
 test('Groq sits right after OpenAI and speaks the OpenAI audio surface', () => {
-  assert.deepEqual(audioTranscriber.providerOrder({ env: {} }), ['openai', 'groq', 'xai', 'meta', 'local']);
+  // The default order leads with the Spanish-accuracy leaders (ElevenLabs
+  // Scribe, AssemblyAI); only rungs WITH a key run, so openai → groq is the
+  // ladder of an installation with those two keys.
+  assert.deepEqual(audioTranscriber.providerOrder({ env: {} }), ['elevenlabs', 'assemblyai', 'openai', 'groq', 'deepgram', 'xai', 'meta', 'local']);
   const providers = audioTranscriber.cloudProviders({ env: { OPENAI_API_KEY: 'sk-proj-TESTKEY_l1', GROQ_API_KEY: 'gsk_test' } });
   assert.deepEqual(providers.map((p) => p.name), ['openai', 'groq']);
   const groq = providers[1];
@@ -92,6 +95,8 @@ test('OpenAI without credits → Groq transcribes; the next job skips OpenAI (30
   assert.equal(groqRequests[0].language, undefined, 'a short clip is auto-detected, never forced to WHISPER_LANGUAGE');
   assert.equal(openaiCalls, 1);
   assert.equal(audioTranscriber.providerInCooldown({ name: 'openai', key: 'sk-proj-TESTKEY_l2' }), true);
+  const billing = require('../src/services/ai/billing-failover');
+  assert.equal(billing.isOutOfCredit('openai', options.env), true, 'shared billing-failover memo also knows OpenAI has no credits');
 
   const second = await audioTranscriber.transcribe(tempAudio(t, 'otra.ogg'), 'audio/ogg', 'otra.ogg', options);
   assert.equal(second.method, 'whisper');

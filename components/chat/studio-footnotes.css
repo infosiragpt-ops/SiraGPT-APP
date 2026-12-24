@@ -1,0 +1,122 @@
+.studio-mark-tools:has([data-testid=add-footnote]) { flex-wrap: wrap; flex: none; }
+.studio-shell [data-testid=add-footnote] { font-size: .83rem; font-weight: 520; gap: .35rem; }
+.studio-footnotes { display: grid; gap: .55rem; flex: none; min-width: 0; }
+.studio-footnotes h4 { display: flex; align-items: center; gap: .45rem; font-size: .87rem; font-weight: 550; }
+.studio-footnotes > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: .08rem;
+  align-items: center;
+  border-radius: .8rem;
+  background: var(--studio-tint);
+  padding: .28rem;
+}
+.studio-footnotes > div button:first-child { color: var(--studio-blue); justify-content: flex-start; font-size: .85rem; }
+.studio-footnotes bdi { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.studio-footnotes p { padding: .08rem .62rem .42rem; grid-column: 1 / -1; overflow-wrap: anywhere; white-space: pre-wrap; font-size: .88rem; }
+.studio-reader-citation {
+  flex: none;
+  padding: .55rem .85rem;
+  border-radius: .7rem;
+  background: var(--studio-tint);
+  font-size: .88rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.studio-reader-citation summary { cursor: pointer; font-weight: 550; }
+.studio-reader-citation p { margin-top: .55rem; max-height: 7rem; overflow: auto; white-space: pre-wrap; }
+.studio-citation-choice { display: grid; grid-template-columns: minmax(0, 1fr); gap: .55rem; }
+.studio-citation-choice label { min-width: 0; }
+.studio-speaker .studio-citation-choice { margin-top: .85rem; padding-top: .7rem; border-top: 1px solid var(--studio-edge); }
+.studio-speaker .studio-citation-choice label { font-size: .88rem; font-weight: 520; }
+.studio-speaker .studio-use-citation { max-width: 100%; min-height: 2.75rem; white-space: normal; }
+.studio-shell .studio-citation-choice select {
+  display: block;
+  width: 100%;
+  min-height: 2.75rem;
+  margin-top: .35rem;
+  text-overflow: ellipsis;
+  font-size: 1rem;
+}
+.studio-citation-preview {
+  padding: .55rem .75rem;
+  max-height: min(20dvh, 8rem);
+  overflow: auto;
+  border-radius: .65rem;
+  background: var(--studio-tint);
+  font-size: .88rem;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.studio-citation-preview p + p { margin-top: .55rem; }
+.studio-citation-preview:focus-visible { outline: 2px solid var(--studio-blue); }
+.studio-shell .studio-use-citation { justify-self: start; background: var(--studio-tint); color: var(--studio-blue); }
+.studio-shell.studio-footnote-dialog { width: min(42rem, 94vw); height: auto; max-height: 90dvh; }
+.studio-footnote-dialog .studio-head h2 { margin-right: auto; }
+.studio-footnote-dialog .studio-bottom { justify-content: flex-end; }
+.studio-footnote-dialog .footnote-remove { margin-right: auto; color: hsl(var(--destructive)); }
+
+.footnote-editor {
+  padding: 1.1rem 1.5rem 1.4rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .9rem;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.footnote-editor blockquote {
+  padding: .85rem 1rem;
+  border-radius: .75rem;
+  background: var(--studio-tint);
+  overflow-wrap: anywhere;
+  max-height: min(24vh, 10rem);
+  overflow: auto;
+  line-height: 1.68;
+  white-space: pre-wrap;
+}
+.footnote-editor mark { background: #245df31e; color: inherit; border-radius: .12rem; box-shadow: 0 1px var(--studio-blue); }
+.footnote-editor sup { color: var(--studio-blue); font-size: .68rem; margin-inline: .12rem; }
+.footnote-editor label { font-weight: 520; font-size: .88rem; }
+.studio-footnote-dialog .footnote-editor textarea {
+  display: block;
+  width: 100%;
+  margin-top: .42rem;
+  padding: .8rem;
+  min-height: 6.3rem;
+  height: 8rem;
+  max-height: 40dvh;
+  font-size: 1rem;
+  font-weight: 400;
+  line-height: 1.55;
+  resize: vertical;
+}
+.footnote-editor textarea[aria-invalid=true] { border-color: hsl(var(--destructive)); }
+.footnote-editor .studio-meta { align-items: start; margin-top: -.5rem; }
+.footnote-editor .studio-meta span:last-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.footnote-findings { display: grid; grid-template-columns: minmax(0,1fr); gap: .6rem; }
+.studio-shell .footnote-findings button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  width: 100%;
+  padding: .83rem 1rem;
+  border-radius: .84rem;
+  text-align: start;
+  gap: .34rem 1.25rem;
+  border: 1px solid var(--studio-edge);
+  overflow-wrap: anywhere;
+}
+.footnote-findings span { color: var(--studio-blue); font-size: .83rem; font-weight: 500; }
+.footnote-findings button > bdi { grid-column: 1; font-size: .9rem; white-space: pre-wrap; line-height: 1.53; }
+.footnote-findings svg { grid-row: 1 / 3; grid-column: 2; color: var(--studio-weak); }
+@media (max-width: 680px) {
+  .studio-shell.studio-footnote-dialog { width: 100vw; height: auto; max-height: 100dvh; max-width: 100vw; border-radius: 1rem; }
+  .studio-shell .studio-footnotes button, .studio-shell [data-testid=add-footnote],
+  .studio-shell [data-testid=open-footnotes], .studio-shell.studio-footnote-dialog button { min-width: 44px; min-height: 44px; }
+  .studio-footnote-dialog .studio-head h2 { font-size: 1rem; }
+  .footnote-editor { padding: 1rem; gap: .76rem; }
+  .studio-footnote-dialog .studio-bottom { flex-wrap: nowrap; gap: .4rem; }
+  .studio-footnote-dialog .studio-bottom .footnote-remove { flex: none; width: 44px; }
+  .studio-footnote-dialog .studio-bottom .studio-primary { flex-grow: 1.36; }
+  .footnote-editor .studio-meta { gap: .7rem; }
+}

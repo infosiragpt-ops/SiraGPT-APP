@@ -4,6 +4,7 @@ import dynamic from "next/dynamic"
 import { useTranslations } from "next-intl"
 import { useBackgroundStreams } from "@/lib/background-streams-context"
 import {
+  MessageCircle,
   MessageSquare,
   Plus,
   Settings,
@@ -22,6 +23,7 @@ import {
   ChevronRight,
   Search,
   SlidersHorizontal,
+  ListChecks,
   Library,
   Images,
   LayoutGrid,
@@ -33,7 +35,6 @@ import {
   EyeOff,
   CalendarDays,
   FolderKanban,
-  PenSquare,
   Plug,
   Shield,
   Edit2,
@@ -109,18 +110,20 @@ import {
   type PinnedChatsChangedDetail,
 } from "@/lib/chat/pinned-chats"
 import { useRouter, usePathname } from "next/navigation"
-import { isAgentsHomePath, agentsHomeHref } from "@/lib/agents-home-path"
+import { isAgentsHomePath, agentsHomeHref, conversationIdFromLocation, markAgentsNewChatHistoryState, syncAgentsConversationUrl } from "@/lib/agents-home-path"
 import { cn, downloadBlob } from "@/lib/utils"
 import Link from "next/link"
 import UpgradeModal from "./UpgradeModal"
-import { ChatSearchDialog } from "./ChatSearchDialog"
+import { ChatSearchDialog, useChatSearchOpen } from "./ChatSearchDialog"
+import { ChatHistoryRetry } from "./chat/chat-history-retry"
 import type { SectionKey } from "@/components/settings/settings-panel"
 import { OPEN_SETTINGS_EVENT, type OpenSettingsDetail } from "@/lib/chat/open-settings"
 import { SKILL_NEW_CHAT_EVENT } from "@/lib/chat/skills-events"
 import { CHAT_ACTION_EVENT, NAVIGATE_EVENT, type ChatActionDetail } from "@/lib/chat/chat-actions"
 import { useCloudCodingProjects } from "@/hooks/use-chat-coding-workspace"
-import { SidebarFoldersDropdown } from "./sidebar/sidebar-folders-dropdown"
 import { SidebarMoreMedia } from "./sidebar/sidebar-more-media"
+import { CodingSidebar, CodingSidebarHeaderToggle } from "./sidebar/coding-sidebar"
+import { requestWorkspaceMode, useSyncedWorkspaceMode } from "@/lib/chat/workspace-mode-sync"
 import { announceMediaModeLaunch, storeMediaModeLaunch } from "@/lib/chat/media-mode-launch"
 import type { MediaMode } from "@/lib/chat/media-mode-chips"
 import { registerAgentCompanySlot } from "@/lib/agent-company-slot"
@@ -177,7 +180,13 @@ import {
 // The settings modal (~1.6k lines plus its cards) only opens from the user
 // menu / ⌘, — keep it out of the render-blocking root chunk.
 const loadSettingsDialog = () => import("@/components/settings/settings-dialog")
+const ChatWorkSummary = dynamic(() => import("@/components/chat/chat-work-summary"), { ssr: false })
 const SettingsDialog = dynamic(() => loadSettingsDialog().then((m) => m.SettingsDialog), { ssr: false })
+// The chat sidebar never mounts the optional Coding folder picker.
+const SidebarFoldersDropdown = dynamic(
+  () => import("./sidebar/sidebar-folders-dropdown").then(m => m.SidebarFoldersDropdown),
+  { ssr: false },
+)
 
 // Shared liquid-glass styles for the user menu dropdown. Keeping them
 // as module constants avoids allocating a new string on every render
@@ -192,26 +201,29 @@ const LG_SEP = "my-1 bg-border/60"
 
 const CHAT_ACTION_MENU = cn(
   "relative isolate w-[214px] overflow-y-auto overflow-x-hidden overscroll-contain rounded-[18px] p-1.5",
-  "border border-white/65 bg-white/72 text-zinc-800",
+  "border border-white/65 bg-white/[0.72] text-zinc-800",
   "shadow-[inset_0_1px_0_rgba(255,255,255,0.86),0_18px_50px_rgba(23,23,23,0.16)]",
-  "backdrop-blur-2xl backdrop-saturate-150 supports-[backdrop-filter]:bg-white/58",
+  "backdrop-blur-2xl backdrop-saturate-150 supports-[backdrop-filter]:bg-white/[0.58]",
   "dark:border-white/10 dark:bg-zinc-950/70 dark:text-zinc-100",
   "dark:shadow-[0_20px_54px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.08)]",
+  // Solid where the user asked the system for less transparency.
+  "[@media(prefers-reduced-transparency:reduce)]:bg-popover [@media(prefers-reduced-transparency:reduce)]:backdrop-blur-none",
 )
 const CHAT_ACTION_ITEM = cn(
   "h-8 cursor-pointer rounded-[10px] px-2 text-[13px] font-medium leading-none",
   "text-zinc-700 transition-all duration-150",
-  "focus:bg-white/72 focus:text-zinc-950 focus:shadow-[inset_0_1px_0_rgba(255,255,255,0.76),0_8px_18px_rgba(23,23,23,0.08)]",
-  "data-[highlighted]:bg-white/72 data-[highlighted]:text-zinc-950",
-  "dark:text-zinc-300 dark:focus:bg-white/12 dark:focus:text-white dark:data-[highlighted]:bg-white/12 dark:data-[highlighted]:text-white",
+  "focus:bg-white/[0.72] focus:text-zinc-950 focus:shadow-[inset_0_1px_0_rgba(255,255,255,0.76),0_8px_18px_rgba(23,23,23,0.08)]",
+  "data-[highlighted]:bg-white/[0.72] data-[highlighted]:text-zinc-950",
+  "dark:text-zinc-300 dark:focus:bg-white/[0.12] dark:focus:text-white dark:data-[highlighted]:bg-white/[0.12] dark:data-[highlighted]:text-white",
 )
 const CHAT_ACTION_ICON = "mr-2 h-3.5 w-3.5 shrink-0 stroke-[1.9]"
 const CHAT_ACTION_SEP = "mx-1 my-1 bg-zinc-950/[0.08] dark:bg-white/10"
 const CHAT_ACTION_SUBMENU = cn(
-  "w-[196px] rounded-[16px] border border-white/65 bg-white/72 p-1.5",
+  "w-[196px] rounded-[16px] border border-white/65 bg-white/[0.72] p-1.5",
   "shadow-[inset_0_1px_0_rgba(255,255,255,0.84),0_16px_42px_rgba(23,23,23,0.14)]",
-  "backdrop-blur-2xl backdrop-saturate-150 supports-[backdrop-filter]:bg-white/58",
-  "dark:border-white/10 dark:bg-zinc-950/72 dark:shadow-[0_18px_46px_rgba(0,0,0,0.38),inset_0_1px_0_rgba(255,255,255,0.08)]",
+  "backdrop-blur-2xl backdrop-saturate-150 supports-[backdrop-filter]:bg-white/[0.58]",
+  "dark:border-white/10 dark:bg-zinc-950/[0.72] dark:shadow-[0_18px_46px_rgba(0,0,0,0.38),inset_0_1px_0_rgba(255,255,255,0.08)]",
+  "[@media(prefers-reduced-transparency:reduce)]:bg-popover [@media(prefers-reduced-transparency:reduce)]:backdrop-blur-none",
 )
 
 const LEADING_CHAT_EMOJI_RE =
@@ -265,10 +277,10 @@ const getSidebarChatTitleParts = (value: unknown) => {
 
 /** Neutral nav chrome with fast visual feedback and no decorative color. */
 const NAV_ROW =
-  "group/nav flex h-9 w-full items-center justify-start gap-3 rounded-lg px-2.5 text-left text-[13px] font-normal leading-none text-muted-foreground transition-[background-color,color,transform] duration-150 hover:bg-foreground/[0.045] hover:text-foreground active:scale-[0.992] dark:hover:bg-white/[0.07]"
+  "group/nav sidebar-nav-row flex h-9 w-full items-center justify-start gap-3 rounded-lg px-2.5 text-left text-[13px] font-normal leading-none text-muted-foreground transition-[background-color,color,transform] duration-150 hover:bg-foreground/[0.045] hover:text-foreground active:scale-[0.992] dark:hover:bg-white/[0.07]"
 const NAV_ROW_ACTIVE =
   "bg-foreground/[0.055] text-foreground ring-1 ring-border/45 dark:bg-white/[0.08] dark:ring-white/10"
-const NAV_ICON = "h-5 w-5 shrink-0 stroke-[1.85]"
+const NAV_ICON = "sidebar-nav-icon h-5 w-5 shrink-0 stroke-[1.85]"
 // The header's collapse toggle: a real 32px hit target (Notion/Linear size)
 // with a 20px glyph, flush with the rail's right edge.
 const HEADER_TOGGLE_BTN =
@@ -358,7 +370,7 @@ function SidebarNavItem({
         >
           <Link
             href={href}
-            prefetch
+            prefetch={false}
             scroll={false}
             aria-current={active ? "page" : undefined}
             className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:ring-offset-0 dark:focus-visible:ring-sidebar-ring"
@@ -450,6 +462,7 @@ function AgentCompanyAppsSlot() {
 
 export function AppSidebar() {
   const t = useTranslations("sidebar")
+  const common = useTranslations("common")
   const bgStreams = useBackgroundStreams()
   const { user, logout } = useAuth()
   const cloudCodingProjects = useCloudCodingProjects(user?.id)
@@ -471,6 +484,7 @@ export function AppSidebar() {
     isLoadingMore,
     pagination,
     isLoadingChats,
+    retryChatList,
     getCurrentChatSnapshot,
     renameChat,
   } = useChatList()
@@ -482,36 +496,11 @@ export function AppSidebar() {
   // part of the same change.
   const pathname = usePathname()
 
-  // ────────────────────────────────────────────────────────────
-  // Perceived-latency fixes for sidebar navigation.
-  //
-  // Problem: clicking "GPTs" (or any other nav item that fires
-  // router.push synchronously) felt sluggish because Next needs to
-  // fetch the route's JS + RSC payload before the new page paints.
-  // Fix is 3-layer:
-  //   1. On mount, prefetch every top-level destination. By the time
-  //      the user clicks, the payload is already warm in memory.
-  //   2. onMouseEnter additionally prefetches (covers hot-reloaded
-  //      routes + lets React be opportunistic about data fetches
-  //      kicked off by the target's server components).
-  //   3. The target route is marked active optimistically before
-  //      router.push resolves. In dev, route compilation can take
-  //      seconds; the sidebar still acknowledges the click in-frame.
-  // ────────────────────────────────────────────────────────────
-  const SIDEBAR_ROUTES = React.useMemo(
-    () => [
-      '/', '/agentes', '/conexiones', '/gpts', '/parafraseo', '/projects', '/library',
-      '/billing', '/settings', '/profile',
-    ],
-    [],
-  )
+  // Keep the return to chat warm. Other destinations wait for pointer,
+  // keyboard focus or navigation so they don't compete with the first turn.
   React.useEffect(() => {
-    // Fire-and-forget. Next.js dedupes internally, so repeated
-    // prefetches from re-mounts are cheap.
-    for (const p of SIDEBAR_ROUTES) {
-      try { router.prefetch(p) } catch { /* ignore */ }
-    }
-  }, [router, SIDEBAR_ROUTES])
+    try { router.prefetch('/agentes') } catch { /* optional */ }
+  }, [router])
 
   const [selectedType, setSelectedType] = React.useState("Text Chat")
   const { state, toggleSidebar, isMobile, setOpenMobile } = useSidebar()
@@ -579,7 +568,13 @@ export function AppSidebar() {
     markNewChatIntent()
   }, [markNewChatIntent])
   const [upgradeOpen, setUpgradeOpen] = React.useState(false)
-  const [searchOpen, setSearchOpen] = React.useState(false)
+  const [searchOpen, setSearchOpen] = useChatSearchOpen(user?.id)
+  const [workOwner, setWorkOwner] = React.useState<string>()
+  const workTrigger = React.useRef<HTMLButtonElement>(null)
+  const dismissWork = React.useCallback(() => setWorkOwner(undefined), [])
+  React.useLayoutEffect(() => {
+    if (workOwner && workOwner !== user?.id) dismissWork()
+  }, [user?.id, workOwner, dismissWork])
   const [chatTypeFilter, setChatTypeFilter] = React.useState<RecentChatTypeFilter>("all")
   const [chatStatusFilter, setChatStatusFilter] = React.useState<RecentChatStatusFilter>("active")
   const [chatActivityFilter, setChatActivityFilter] = React.useState<RecentChatActivityFilter>("all")
@@ -619,7 +614,7 @@ export function AppSidebar() {
     }
     window.addEventListener("keydown", onKeyDown, true)
     return () => window.removeEventListener("keydown", onKeyDown, true)
-  }, [openSettings])
+  }, [openSettings, setSearchOpen])
 
   React.useEffect(() => {
     const onOpenSettings = (event: Event) => {
@@ -1123,9 +1118,16 @@ export function AppSidebar() {
     }, 0);
 
     const hasQuery = typeof window !== "undefined" && window.location.search.length > 0
+    const hasPathChatId = typeof window !== "undefined"
+      && Boolean(conversationIdFromLocation(window.location.pathname, window.location.search))
     if (!isAgentsHomePath(pathname) || hasQuery) {
-      startNavTransition(() => { router.replace('/agentes', { scroll: false }) })
+      startNavTransition(() => { router.push('/agentes', { scroll: false }) })
     } else {
+      // Push `/agentes` (rather than replacing `/agentes/<id>`) so browser Back
+      // returns to the previous conversation and Forward returns cleanly to
+      // this empty new chat entry.
+      if (hasPathChatId) syncAgentsConversationUrl(null)
+      else markAgentsNewChatHistoryState()
       window.setTimeout(clearNavigationIntent, 0)
     }
     if (isMobile) {
@@ -1276,10 +1278,13 @@ export function AppSidebar() {
   const handleChatClick = (chatId: string) => {
     markSharedNavigationIntent("/agentes", "Chat")
     selectChat(chatId)
-    // Navigate to agents home if not already there
+    // Navigate to agents home if not already there; when already on /agentes*,
+    // keep the browser URL synced to `/agentes/<chatId>` so reload and Back/Forward
+    // stay on the selected conversation without remounting active streams.
     if (!isAgentsHomePath(pathname)) {
-      startNavTransition(() => { router.push(agentsHomeHref(`id=${chatId}`), { scroll: false }) })
+      startNavTransition(() => { router.push(agentsHomeHref(null, null, chatId), { scroll: false }) })
     } else {
+      syncAgentsConversationUrl(chatId)
       window.setTimeout(clearNavigationIntent, 0)
     }
     if (isMobile) {
@@ -1289,7 +1294,7 @@ export function AppSidebar() {
 
   const handleSearchClick = React.useCallback(() => {
     setSearchOpen(true)
-  }, [])
+  }, [setSearchOpen])
 
 
 
@@ -1440,12 +1445,14 @@ export function AppSidebar() {
 
   // Check if we're on GPTs page
   const isOnChatPage = isAgentsHomePath(activePathname)
+  const syncedWorkspaceMode = useSyncedWorkspaceMode()
+  const isCodingSidebarActive = isOnChatPage && syncedWorkspaceMode === "coding"
   const isOnLibraryPage = activePathname.startsWith('/library')
   const isOnConnectAppsPage = activePathname === '/conexiones' || activePathname.startsWith('/conexiones/')
   const isOnGPTsPage = activePathname.startsWith('/gpts')
   const isOnProjectsPage = activePathname.startsWith('/projects')
   return (
-    <Sidebar className="w-[--sidebar-width] border-r border-border/40 bg-sidebar" collapsible="icon">
+    <Sidebar role="navigation" aria-label={common("sidebarMenu")} className="w-[--sidebar-width] border-r border-border/40 bg-sidebar" collapsible="icon">
       <SidebarHeader
         className={cn(
           "border-b border-border/40 bg-sidebar/95 transition-all",
@@ -1458,31 +1465,47 @@ export function AppSidebar() {
             state === "closed" && "hidden",
           )}
         >
-          {/* Brand lockup (Sira mark + «SiraGPT») on the left; the only
-              control on the right is the collapse toggle (Luis, 2026-10-01:
-              the bell and the new-chat disc left this strip — «Nuevo agente»
-              lives in the nav row below and ⌘N still works). */}
-          <div
-            className="sidebar-brand flex min-w-0 items-center gap-2 pl-0.5"
-            data-testid="sidebar-brand"
-          >
-            <SiraMark
-              size={22}
-              title="SiraGPT"
-              className="h-[22px] w-[22px] shrink-0 text-[color:var(--brand)]"
-            />
-            <span className="sidebar-brand__wordmark truncate text-[15px] leading-none">
-              SiraGPT
-            </span>
-          </div>
-          <SidebarChromeTooltip label="Contraer barra lateral ⌘B">
-            <SidebarTrigger
-              aria-label="Contraer barra lateral ⌘B"
-              className={HEADER_TOGGLE_BTN}
-            >
-              <SidebarOvalIcon className="h-5 w-5" />
-            </SidebarTrigger>
-          </SidebarChromeTooltip>
+          {isCodingSidebarActive ? (
+            <>
+              <SidebarChromeTooltip label="Contraer barra lateral ⌘B">
+                <SidebarTrigger
+                  aria-label="Contraer barra lateral ⌘B"
+                  className="h-8 w-8 shrink-0 rounded-lg text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground active:bg-muted focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <SidebarOvalIcon className="h-[18px] w-[18px]" />
+                </SidebarTrigger>
+              </SidebarChromeTooltip>
+              <CodingSidebarHeaderToggle />
+            </>
+          ) : (
+            <>
+              {/* Brand lockup (Sira mark + «SiraGPT») on the left; the only
+                  control on the right is the collapse toggle (Luis, 2026-10-01:
+                  the bell and the new-chat disc left this strip — «Nuevo agente»
+                  lives in the nav row below and ⌘N still works). */}
+              <div
+                className="sidebar-brand flex min-w-0 items-center gap-2 pl-0.5"
+                data-testid="sidebar-brand"
+              >
+                <SiraMark
+                  size={22}
+                  title="SiraGPT"
+                  className="h-[22px] w-[22px] shrink-0 text-[color:var(--brand)]"
+                />
+                <span className="sidebar-brand__wordmark truncate text-[15px] leading-none">
+                  SiraGPT
+                </span>
+              </div>
+              <SidebarChromeTooltip label="Contraer barra lateral ⌘B">
+                <SidebarTrigger
+                  aria-label="Contraer barra lateral ⌘B"
+                  className={HEADER_TOGGLE_BTN}
+                >
+                  <SidebarOvalIcon className="h-5 w-5" />
+                </SidebarTrigger>
+              </SidebarChromeTooltip>
+            </>
+          )}
         </div>
         {/* Collapsed state keeps a single, predictable affordance. */}
         <div className={cn("relative", state === "open" && "hidden")}>
@@ -1504,6 +1527,34 @@ export function AppSidebar() {
         </div>
       </SidebarHeader>
 
+      {/* Dedicated Coding Mode sidebar (sessions by workspace + pinned repos).
+          Chat agéntico keeps its exact standard layout below. */}
+      {isCodingSidebarActive ? (
+        <CodingSidebar
+          sidebarState={state}
+          isMobile={isMobile}
+          activePathname={activePathname}
+          currentChatId={currentChatId}
+          chats={sidebarVisibleChats}
+          cloudCodingProjects={cloudCodingProjects}
+          chatFolders={chatFolders}
+          namedChatFolders={namedChatFolders}
+          isChatPinned={isChatPinned}
+          isChatRunning={(chatId) => bgStreams.get(chatId)?.status === "streaming"}
+          onNewSession={() => {
+            startNewChat()
+            window.setTimeout(() => requestWorkspaceMode("coding"), 0)
+          }}
+          onOpenSearch={handleSearchClick}
+          onSelectChat={handleChatClick}
+          onNavigate={navigate}
+          onPrefetch={prefetchOnHover}
+          onMarkIntent={markNavigationIntent}
+          onCloseMobile={closeMobileSidebar}
+          onSelectMedia={startNewChat}
+        />
+      ) : (
+        <>
       {/* New Chat, Search, and Library buttons — chat mode only (the
           Code mode sidebar is the APPS workspace tree). */}
       <div
@@ -1521,13 +1572,14 @@ export function AppSidebar() {
                 onPointerDown={markNewChatIntentFromPointer}
                 onClick={handleNewChat}
                 data-sidebar="menu-button"
+                data-sidebar-new-agent="true"
                 className={cn(
                   NAV_ROW,
                   "font-medium text-foreground",
                   "group-data-[collapsible=icon]:!size-8 group-data-[collapsible=icon]:!p-2",
                 )}
               >
-                <PenSquare className={cn(NAV_ICON, "text-foreground")} />
+                <Plus className={cn(NAV_ICON, "workspace-new-chat rounded-full bg-foreground p-0.5 text-background")} />
                 <span className="group-data-[state=closed]:hidden truncate">{t("newChat")}</span>
               </button>
             </TooltipTrigger>
@@ -1571,11 +1623,19 @@ export function AppSidebar() {
             </div>
           )}
 
+          {state === "open" && (
+            <button type="button" data-testid="workspace-search-chats" aria-keyshortcuts="Control+k Meta+k" onClick={handleSearchClick} className={NAV_ROW}>
+              <Search className={NAV_ICON} />
+              {t("searchChats")}
+              <kbd aria-hidden="true" className="ml-auto rounded-md border border-border px-1.5 py-0.5 text-xs">⌘K</kbd>
+            </button>
+          )}
           {state === "closed" && (
             <SidebarChromeTooltip label="Buscar ⌘K" side="right">
               <button
                 type="button"
                 data-sidebar-collapsed-search="1"
+                aria-keyshortcuts="Control+k Meta+k"
                 onClick={handleSearchClick}
                 className={cn(NAV_ROW, "group-data-[collapsible=icon]:!size-8 group-data-[collapsible=icon]:!p-2")}
                 aria-label="Buscar ⌘K"
@@ -1881,7 +1941,9 @@ export function AppSidebar() {
                   )}
                   aria-hidden="true"
                 />
-                <span className="truncate">{selectedFolder || t("recentChats")}</span>
+                <span className={selectedFolder ? "truncate" : "min-w-0 whitespace-normal leading-tight"}>
+                  {selectedFolder || t("recentChats")}
+                </span>
                 {isLoadingChats || isLoadingMore ? (
                   <ThinkingIndicator
                     size="xs"
@@ -1890,17 +1952,12 @@ export function AppSidebar() {
                   />
                 ) : null}
               </button>
-              <SidebarChromeTooltip label="Buscar ⌘K">
-                <button
-                  type="button"
-                  data-sidebar-recent-search="1"
-                  onClick={handleSearchClick}
-                  className={RECENT_TOOLBAR_ICON}
-                  aria-label="Buscar ⌘K"
-                >
-                  <Search className="h-3.5 w-3.5" />
-                </button>
-              </SidebarChromeTooltip>
+              {user?.id && sidebarVisibleChats.length > 0 && chatStatusFilter !== "archived" &&
+                <button type="button" ref={workTrigger} className={RECENT_TOOLBAR_ICON} aria-haspopup="dialog"
+                  aria-label={t("chatTasks")} title={t("chatTasks")} data-testid="chat-work-open"
+                  onClick={() => setWorkOwner(user.id)}>
+                  <ListChecks className="h-4 w-4" aria-hidden />
+                </button>}
               <Popover
                 open={filterMenuOpen}
                 onOpenChange={(open) => {
@@ -2036,8 +2093,9 @@ export function AppSidebar() {
               id="sidebar-recent-chats-content"
               className={cn(state === "closed" && "hidden", recentChatsCollapsed && "hidden")}
             >
-              <SidebarMenu>
-                {chats.length === 0 && isLoadingChats ? (
+              <div className="flex w-full min-w-0 flex-col gap-1">
+                {retryChatList && <ChatHistoryRetry onRetry={retryChatList} />}
+                {chats.length === 0 && retryChatList ? null : chats.length === 0 && isLoadingChats ? (
                   // Pulido · skeleton placeholders mientras se carga el
                   // historial de chats. Antes mostrábamos directamente el
                   // empty state "no tienes chats", lo que parpadeaba y
@@ -2129,7 +2187,7 @@ export function AppSidebar() {
                         return (
                           <SidebarMenuItem key={chat.id} className="chat-history-item">
                             <div
-                              className="flex w-full items-center gap-0.5 group group/chat-row"
+                              className="relative flex w-full items-center gap-0.5 group group/chat-row"
                               draggable={!isEditing}
                               onDragStart={(event) => {
                                 event.dataTransfer.setData("text/plain", encodeChatFolderDragId(chat.id))
@@ -2189,6 +2247,11 @@ export function AppSidebar() {
                                         className={cn(
                                           "h-8 min-w-0 flex-1 justify-start py-0 pr-1 transition-all",
                                           "focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:ring-offset-1",
+                                          // On pointer devices «…» floats over this button's
+                                          // time slot: the row stays highlighted while the
+                                          // pointer is on it and while its menu is open.
+                                          "[@media(hover:hover)]:group-hover/chat-row:bg-sidebar-accent [@media(hover:hover)]:group-hover/chat-row:text-sidebar-accent-foreground",
+                                          "group-has-[[data-state=open]]/chat-row:bg-sidebar-accent group-has-[[data-state=open]]/chat-row:text-sidebar-accent-foreground",
                                         )}
                                       >
                                           <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -2226,11 +2289,11 @@ export function AppSidebar() {
                                                 />
                                               ) : null}
                                             </span>
-                                            ) : null}
+                                            ) : <MessageCircle aria-hidden className="workspace-chat-icon size-4 shrink-0" strokeWidth={1.7} />}
                                             <span className="text-sm flex-1 truncate">
                                               {displayTitle}
                                             </span>
-                                            <span className="flex shrink-0 items-center gap-1 text-muted-foreground/55">
+                                            <span className="flex shrink-0 items-center gap-1 text-muted-foreground/55 empty:hidden">
                                               {isChatPinned(chat) && (
                                                 <Pin className="h-3 w-3" aria-label="Chat fijado" />
                                               )}
@@ -2249,7 +2312,7 @@ export function AppSidebar() {
                                                 the native browser tooltip keeps it free of layout
                                                 cost and works on touch via long-press. */}
                                             <span
-                                              className="text-[11px] text-muted-foreground/60 shrink-0 tabular-nums transition-opacity duration-150 group-hover/chat-row:opacity-0 group-has-[:focus-visible]/chat-row:opacity-0 group-has-[[data-state=open]]/chat-row:opacity-0"
+                                              className="min-w-6 text-right text-[11px] text-muted-foreground/60 shrink-0 tabular-nums transition-opacity duration-150 group-hover/chat-row:opacity-0 group-has-[:focus-visible]/chat-row:opacity-0 group-has-[[data-state=open]]/chat-row:opacity-0"
                                               title={(() => {
                                                 try {
                                                   const d = new Date(chat.updatedAt)
@@ -2277,6 +2340,10 @@ export function AppSidebar() {
                                           // tablets always see it; keyboard focus inside the row and
                                           // an open menu keep it visible on hover devices too.
                                           "opacity-100 text-muted-foreground transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/chat-row:opacity-100 group-has-[:focus-visible]/chat-row:opacity-100 data-[state=open]:opacity-100",
+                                          // Pointer devices: float over the time slot (the time
+                                          // fades out when «…» appears) so the title gets the
+                                          // full row instead of a reserved, mostly empty slot.
+                                          "[@media(hover:hover)]:absolute [@media(hover:hover)]:right-0 [@media(hover:hover)]:top-0",
                                         )}
                                         aria-label="Acciones del chat"
                                         onClick={(e) => e.stopPropagation()}
@@ -2395,10 +2462,15 @@ export function AppSidebar() {
                       // Static date separators — they only label/count each
                       // bucket now. Collapsing happens once at the "Recent
                       // chats" header, so these are no longer interactive.
+                      // The label starts where the chat titles start (the row
+                      // button's 8px padding) and the count's right edge sits on
+                      // the times column: 4px from the row edge on pointer devices
+                      // (where «…» floats over the time), 38px on touch devices
+                      // (where «…» keeps its own 32px slot + 2px gap).
                       const renderChatGroupHeader = (label: string, count: number) => (
-                        <div className="flex w-full items-center gap-1 px-3 pt-4 pb-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-muted-foreground/50 select-none">
+                        <div className="flex w-full items-center gap-1 pl-2 pr-[38px] pt-4 pb-1 text-[11px] font-semibold uppercase tracking-[0.08em] text-neutral-600 dark:text-neutral-300 select-none [@media(hover:hover)]:pr-1">
                           <span className="truncate">{label}</span>
-                          <span className="ml-auto rounded-full bg-muted/70 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground/70">
+                          <span className="ml-auto rounded-full bg-muted/70 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-neutral-600 dark:text-neutral-300">
                             {count}
                           </span>
                         </div>
@@ -2444,16 +2516,16 @@ export function AppSidebar() {
                           {pinnedChats.length > 0 && (
                             <React.Fragment key="pinned">
                               {renderChatGroupHeader("Fijados", pinnedChats.length)}
-                              <div>
+                              <SidebarMenu role="list" className="gap-0" aria-label="Fijados">
                                 {pinnedChats.map(renderChatItem)}
-                              </div>
+                              </SidebarMenu>
                             </React.Fragment>
                           )}
                           {chatGroupBy === "none"
                             ? (
-                              <div>
+                              <SidebarMenu role="list" className="gap-0" aria-label={selectedFolder || t("recentChats")}>
                                 {validChats.map(renderChatItem)}
-                              </div>
+                              </SidebarMenu>
                             )
                             : groupDefs.map(([key, label]) => {
                               const items = buckets[key]
@@ -2461,9 +2533,9 @@ export function AppSidebar() {
                               return (
                                 <React.Fragment key={key}>
                                   {renderChatGroupHeader(label, items.length)}
-                                  <div>
+                                  <SidebarMenu role="list" className="gap-0" aria-label={label}>
                                     {items.map(renderChatItem)}
-                                  </div>
+                                  </SidebarMenu>
                                 </React.Fragment>
                               )
                             })}
@@ -2473,17 +2545,17 @@ export function AppSidebar() {
 
                     {/* Loading indicator at the bottom */}
                     {isLoadingMore && (
-                      <SidebarMenuItem>
+                      <div>
                         <div className="flex items-center justify-center py-3">
                           <ThinkingIndicator size="sm" className="mr-2" />
                           <span className="text-xs text-muted-foreground">{t("loadingMoreChats")}</span>
                         </div>
-                      </SidebarMenuItem>
+                      </div>
                     )}
 
                     {/* Load more button (manual trigger) */}
                     {hasMoreChats && !isLoadingMore && chats.length >= 20 && (
-                      <SidebarMenuItem>
+                      <div>
                         <Button
                           variant="ghost"
                           onClick={handleLoadMore}
@@ -2492,24 +2564,26 @@ export function AppSidebar() {
                           <ChevronDown className="h-3 w-3 mr-1" />
                           {t("loadMoreChats")}
                         </Button>
-                      </SidebarMenuItem>
+                      </div>
                     )}
 
                     {/* End of chats indicator */}
                     {!hasMoreChats && !isLoadingMore && chats.length >= 20 && (
-                      <SidebarMenuItem>
-                        <div className="text-center py-2 text-xs text-muted-foreground opacity-50">
+                      <div>
+                        <div className="text-center py-2 text-xs text-muted-foreground">
                           {t("allChatsLoaded")}
                         </div>
-                      </SidebarMenuItem>
+                      </div>
                     )}
                   </>
                 )}
-              </SidebarMenu>
+              </div>
             </SidebarGroupContent>
           </SidebarGroup>
         )}
       </SidebarContent>
+        </>
+      )}
 
       <SidebarFooter className="border-t border-border/40 p-2">
         {/* Guest preview (public home): the user menu makes no sense
@@ -2599,7 +2673,8 @@ export function AppSidebar() {
                   <DropdownMenuSeparator className={LG_SEP} />
                   <DropdownMenuItem
                     onClick={() => navigate("/profile")}
-                    onMouseEnter={() => prefetchOnHover("/profile")}
+                    onPointerEnter={() => prefetchOnHover("/profile")}
+                    onFocus={() => prefetchOnHover("/profile")}
                     className={LG_ITEM}
                   >
                     <User className="mr-2 h-4 w-4" />
@@ -2608,7 +2683,8 @@ export function AppSidebar() {
 
                   <DropdownMenuItem
                     onClick={() => navigate("/billing")}
-                    onMouseEnter={() => prefetchOnHover("/billing")}
+                    onPointerEnter={() => prefetchOnHover("/billing")}
+                    onFocus={() => prefetchOnHover("/billing")}
                     className={LG_ITEM}
                   >
                     <CreditCard className="mr-2 h-4 w-4" />
@@ -2713,6 +2789,12 @@ export function AppSidebar() {
         onOpenChange={setUpgradeOpen}
         user={user}
       />
+
+      {workOwner && workOwner === user?.id &&
+        <ChatWorkSummary owner={workOwner} threads={sidebarVisibleChats} close={dismissWork}
+          more={hasMoreChats && pagination && loadMoreChats
+            ? { busy: isLoadingChats || isLoadingMore, load: loadMoreChats } : undefined}
+          restoreFocus={() => workTrigger.current?.focus()} openChat={handleChatClick} />}
 
       {/* Chat Search Dialog */}
       <ChatSearchDialog

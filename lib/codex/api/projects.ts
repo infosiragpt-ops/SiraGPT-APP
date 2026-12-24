@@ -4,6 +4,8 @@
 import type {
   CodexChatBinding,
   CodexEditorFile,
+  CodexEditorMatches,
+  CodexEditorQuery,
   CodexWorkspaceFileWrite,
   CodexWorkspaceFileSaved,
   CodexCloneResult,
@@ -12,6 +14,27 @@ import type {
   CodexWorkspaceChanges,
 } from "./types"
 import { requestCodex as req } from "./core"
+import { authSessionSignal } from "../../authenticated-fetch"
+
+// The requested chat, envelope and project (when supplied on older rows)
+// must agree before the IDE may request any files.
+function verifiedBinding<T extends { chatId: string; project: CodexProject }>(chatId: string, data: T): T {
+  const project = data?.project
+  if (!chatId || data?.chatId !== chatId || !project || typeof project.id !== "string" || !/^[\w-]{1,128}$/.test(project.id)
+    || (project.chatId != null && project.chatId !== chatId)) {
+    throw new Error("No se pudo comprobar el proyecto de este chat.")
+  }
+  return data
+}
+
+async function listFilePage(id: string) {
+  const result = await req<{ files: string[]; truncated?: boolean }>(`/projects/${id}/files`)
+  if (!Array.isArray(result?.files) || result.files.some(path => typeof path !== "string") ||
+      (result.truncated !== undefined && typeof result.truncated !== "boolean")) {
+    throw new Error("La lista de archivos está incompleta. Vuelve a cargar el proyecto.")
+  }
+  return { files: result.files, truncated: result.truncated === true }
+}
 
 export const projectsCodexApi = {
   listProjects: () => req<{ projects: CodexProject[] }>("/projects").then((r) => r.projects),
@@ -33,24 +56,29 @@ export const projectsCodexApi = {
   cloneRepository: (input: { name: string; repoUrl: string; branch?: string; chatId?: string }) =>
     req<CodexCloneResult>("/projects/clone", {
       method: "POST",
+      singleDispatch: true,
+      signal: authSessionSignal(),
       body: JSON.stringify(input),
       timeoutMs: 180_000,
     }),
   // Vínculo chat↔proyecto (MVP programación web): un chat abre un proyecto
   // durable. 404 project_not_found ⇒ no hay proyecto vinculado todavía.
   getProjectByChat: (chatId: string) =>
-    req<{ project: CodexProject; chatId: string }>(`/projects/by-chat/${encodeURIComponent(chatId)}`).then((r) => r.project),
+    req<{ project: CodexProject; chatId: string }>(`/projects/by-chat/${encodeURIComponent(chatId)}`, {
+      cache: "no-store", preserveReadFailure: true,
+    }).then(r => verifiedBinding(chatId, r).project),
   ensureProjectForChat: (chatId: string, name?: string) =>
     req<CodexChatBinding>(`/projects/by-chat/${encodeURIComponent(chatId)}`, {
       method: "POST",
       body: JSON.stringify(name ? { name } : {}),
-    }),
+    }).then(r => verifiedBinding(chatId, r)),
   // Etapa 7: cambios del workspace frente a la rama base del repo vinculado y
   // «Crear PR». Sin `confirm` el backend responde 428 con el plan (sin mutar).
   getWorkspaceChanges: (id: string, signal?: AbortSignal) =>
     req<CodexWorkspaceChanges>(`/projects/${id}/changes`, { cache: "no-store", timeoutMs: 60_000, signal }),
-  publishWorkspace: (id: string, input: { title?: string; body?: string; confirm?: boolean }) =>
+  publishWorkspace: (id: string, input: { title?: string; body?: string; confirm?: boolean; revision?: string; approval?: string }) =>
     req<CodexPublishWorkspaceResult>(`/projects/${id}/github/publish-workspace`, {
+      singleDispatch: input.confirm === true,
       method: "POST",
       body: JSON.stringify(input),
       timeoutMs: 180_000,
@@ -64,7 +92,8 @@ export const projectsCodexApi = {
     req<any>(`/projects/${id}/preview/status`, { cache: "no-store", signal }),
   stopPreview: (id: string) => req<{ ok: boolean }>(`/projects/${id}/preview/stop`, { method: "POST" }),
   exportProject: (id: string) => req<{ ok: boolean; project: string; files: number; hostPath: string }>(`/projects/${id}/export`, { method: "POST" }),
-  listFiles: (id: string) => req<{ files: string[] }>(`/projects/${id}/files`).then((r) => r.files),
+  listFilePage,
+  listFiles: (id: string) => listFilePage(id).then((r) => r.files),
   execInProject: (id: string, cmd: string | string[], run?: string | null, timeoutMs?: number) => {
     const parts = Array.isArray(cmd)
       ? cmd.map((a) => String(a))
@@ -105,10 +134,14 @@ export const projectsCodexApi = {
   importFiles: (id: string, files: Array<{ path: string; content: string }>) =>
     req<{ ok: boolean; written: number }>(`/projects/${id}/files`, { method: "POST", body: JSON.stringify({ files }) }),
   readFileContent: (id: string, path: string) => req<{ ok: boolean; path: string; content: string }>(`/projects/${id}/file?path=${encodeURIComponent(path)}`),
-  readEditorFile: (id: string, path: string) => req<CodexEditorFile>(
-    `/projects/${id}/file?path=${encodeURIComponent(path)}&editor=true`, { cache: "no-store" },
+  readEditorFile: (id: string, path: string, signal?: AbortSignal) => req<CodexEditorFile>(
+    `/projects/${id}/file?path=${encodeURIComponent(path)}&editor=true`, { cache: "no-store", signal },
   ),
+  searchEditorFiles: (id: string, { query, filter, wholeWord, matchCase }: CodexEditorQuery, signal: AbortSignal) =>
+    req<CodexEditorMatches>(`/projects/${encodeURIComponent(id)}/editor/search`, {
+      method: "POST", cache: "no-store", signal, body: JSON.stringify({ query, filter, matchCase, wholeWord }),
+    }),
   saveWorkspaceFile: (id: string, input: CodexWorkspaceFileWrite) => req<CodexWorkspaceFileSaved>(
-    `/projects/${id}/file`, { method: "PUT", body: JSON.stringify(input) },
+    `/projects/${id}/file`, { method: "PUT", singleDispatch: true, signal: authSessionSignal(), body: JSON.stringify(input) },
   ),
 } as const

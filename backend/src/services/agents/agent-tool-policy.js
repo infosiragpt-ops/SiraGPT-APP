@@ -1,3 +1,6 @@
+const { WEB_TOOLS, interactiveBrowserRequest } = require('../computer/browser-policy');
+const { declinesWebSearch } = require('../computer/web-search-directive');
+
 const PRIVATE_ATTACHMENT_RE = /\b(adjunt[oa]s?|archivo(?:s)? cargad[oa]s?|documento(?:s)? cargad[oa]s?|segun (?:mis|el|los) archivo|segun (?:mis|el|los) documento|según (?:mis|el|los) archivo|según (?:mis|el|los) documento|este documento|esta tesis|pdf cargado|word cargado|docx cargado|mis archivos|mi proyecto)\b/i;
 
 const EXPLICIT_EXTERNAL_RESEARCH_RE = /\b(?:web|internet|online|extern[ao]s?|fuentes externas|buscar afuera|busca afuera|noticias?|actual(?:es)?|actualidad|reciente(?:s)?|hoy|ahora|latest|current|doi|scopus|web of science|wos|openalex|crossref|pubmed|doaj|scielo|semantic scholar|papers?|art[ií]culos?|cient[ií]fic[oa]s?|acad[eé]mic[oa]s?)\b/i;
@@ -17,7 +20,8 @@ function hasFiles(fileIds) {
 
 function wantsExternalResearch(goal) {
   const raw = String(goal || '');
-  return EXPLICIT_EXTERNAL_RESEARCH_RE.test(raw) || EXPLICIT_EXTERNAL_RESEARCH_RE.test(normalize(raw));
+  if (declinesWebSearch(raw)) return false;
+  return interactiveBrowserRequest(raw) || EXPLICIT_EXTERNAL_RESEARCH_RE.test(raw) || EXPLICIT_EXTERNAL_RESEARCH_RE.test(normalize(raw));
 }
 
 function isPrivateDocumentOnlyRequest({
@@ -56,17 +60,14 @@ function buildForbiddenToolNames({
     forbidden.add('verify_artifact');
     forbidden.add('create_document_when_not_requested');
   }
-  if (isPrivateDocumentOnlyRequest({
+  if (declinesWebSearch(goal) || isPrivateDocumentOnlyRequest({
     goal,
     fileIds,
     documentPolicy,
     executionProfile,
     universalTaskContract,
   })) {
-    forbidden.add('web_search');
-    forbidden.add('read_url');
-    forbidden.add('web_extract');
-    forbidden.add('scientific_search');
+    for (const name of WEB_TOOLS) forbidden.add(name);
   }
   return forbidden;
 }

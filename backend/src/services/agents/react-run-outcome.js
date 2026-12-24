@@ -21,10 +21,25 @@ const FAILED_STOP_REASONS = new Set([
   'control_plane_error',
   'run_failed',
   'cost_budget_exhausted',
+  'step_failed',
+  'synthesis_error',
+  'tool_circuit_open',
+  'tool_outcome_unknown',
+  'queue_outcome_unknown',
+  'tool_timeout',
+  'turn_deadline',
+  'loop_cut',
+  'budget_exceeded',
 ]);
 
 function reasonCode(reason) {
   return typeof reason === 'string' ? reason.split(':', 1)[0].trim() : '';
+}
+
+// New results require positive evidence. The task store also reads older
+// completed rows without a recorded reason, so keep its compatibility path.
+function isConfirmedAgentStopReason(reason) {
+  return typeof reason === 'string' && /^(?:completed|finalized|plain_text_finalize|done|final)$/.test(reason);
 }
 
 function isFailedAgentStopReason(reason) {
@@ -44,4 +59,4 @@ function canRecoverAgentStopReason(reason) {
     || ['model_error', 'tool_unavailable'].includes(reasonCode(reason));
 }
 
-module.exports = { isFailedAgentStopReason, statusForAgentStopReason, canRecoverAgentStopReason };
+module.exports = { isConfirmedAgentStopReason, isFailedAgentStopReason, statusForAgentStopReason, canRecoverAgentStopReason };

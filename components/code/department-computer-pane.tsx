@@ -2,8 +2,8 @@
 
 /**
  * Right-hand department / chat computer. Persistent Linux desktop.
- * Bind the session to conversationId when provided so chat A does
- * not reuse chat B's cached desktop. Human viewer is the live
+ * Recover the authenticated member's desktop from the server, scoped
+ * to conversationId when provided. Human viewer is the live
  * same-origin desktop (real mouse). PNG is agent-only.
  */
 
@@ -13,7 +13,7 @@ import { Folder, Globe, Maximize2, Monitor, TerminalSquare, X } from "lucide-rea
 
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
-import { authenticatedFetch } from "@/lib/authenticated-fetch"
+import { authenticatedFetch, authSessionSignal } from "@/lib/authenticated-fetch"
 import { getSameOriginApiBaseUrl } from "@/lib/api-base-url"
 import { ComputerViewer } from "@/components/code/ComputerViewer"
 import { PensandoBars } from "@/components/pensando-bars"
@@ -59,6 +59,7 @@ export type DepartmentComputerPaneProps = {
   preferAgentComputer?: boolean
   /** Opt-in clean navigator; never affects the separate desktop lease. */
   browserMode?: boolean
+  citationSession?: CitationSession
   onSessionReady?: (sessionId: string, conversationId: string | null) => void
 }
 
@@ -88,7 +89,31 @@ type AgentSession = {
   sessionKey?: string
 }
 
-const sessionCache = new Map<string, AgentSession>()
+// Sources and the reader can reopen a browser within one visit. Keep only
+// the identity confirmed by the server. A missing identity after a POST
+// means its outcome is unknown and requires an explicit manual retry.
+export type BrowserVisitSession = {
+  readonly started?: { auth: AbortSignal; chatId: string }
+  current: {
+    auth: AbortSignal
+    chatId: string
+    identity?: Pick<AgentSession, "sessionId" | "sessionKey" | "userId">
+  } | null
+}
+export type CitationSession = BrowserVisitSession
+
+function checkedSession(body: unknown, chatId: string | null, expected?: AgentSession): AgentSession {
+  const row = body as AgentSession | null
+  if (!row || typeof row.sessionId !== "string" || !row.sessionId.trim() ||
+      typeof row.userId !== "string" || !row.userId.trim() ||
+      typeof row.sessionKey !== "string" || !row.sessionKey.trim() ||
+      row.conversationId !== chatId || row.conversationBound !== Boolean(chatId) ||
+      (expected && (row.sessionId !== expected.sessionId || row.sessionKey !== expected.sessionKey ||
+        row.userId !== expected.userId))) {
+    throw Object.assign(new Error("No se pudo aislar la computadora de esta conversación."), { status: 409 })
+  }
+  return row
+}
 
 /**
  * Always-on computer policy.
@@ -96,8 +121,7 @@ const sessionCache = new Map<string, AgentSession>()
  * spinning "Preparando escritorio…" forever:
  * - session acquire retries a few times with backoff (transport/5xx only,
  *   never isolation/auth errors),
- * - a cached session is revalidated before use (a tab can outlive the
- *   server-side session record),
+ * - each issued session is verified before the viewer can use it,
  * - a heartbeat revalidates the live session every minute and silently
  *   rebuilds after consecutive misses,
  * - when everything fails the pane says so with a Reintentar button.
@@ -118,7 +142,7 @@ function sleep(ms: number): Promise<void> {
 
 function isRetriableComputerError(err: unknown): boolean {
   const status = Number((err as { status?: unknown })?.status)
-  if (status === 400 || status === 401 || status === 403 || status === 409) return false
+  if (status === 400 || status === 401 || status === 403 || status === 409 || status === 404) return false
   if ((err as { emptyChat?: unknown })?.emptyChat) return false
   const msg = String(
     (err as { message?: unknown })?.message
@@ -131,55 +155,55 @@ function isRetriableComputerError(err: unknown): boolean {
 
 async function acquireMemberDesktopWithRetry(
   conversationId: string | null,
+  signal: AbortSignal,
+  singleAcquisition = false,
 ): Promise<AgentSession> {
   let lastErr: unknown = null
+  let issued: AgentSession | undefined
   for (let attempt = 0; attempt < COMPUTER_ACQUIRE_ATTEMPTS; attempt += 1) {
     try {
-      return await ensureMemberDesktop(conversationId)
+      signal.throwIfAborted()
+      // The orchestrator resumes the desktop keyed by member and chat.
+      // Once issued, retry only the ownership check, never the acquisition.
+      issued ??= await ensureMemberDesktop(conversationId, signal)
+      signal.throwIfAborted()
+      return await validateAgentSession(issued, conversationId, signal)
     } catch (err) {
       lastErr = err
       const last = attempt >= COMPUTER_ACQUIRE_ATTEMPTS - 1
-      if (last || !isRetriableComputerError(err)) throw err
+      if (signal.aborted || (singleAcquisition && !issued) || last || !isRetriableComputerError(err)) throw err
       await sleep(COMPUTER_ACQUIRE_RETRY_DELAYS_MS[Math.min(attempt, COMPUTER_ACQUIRE_RETRY_DELAYS_MS.length - 1)])
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error("No se pudo abrir la computadora.")
 }
 
+async function readSession(path: string, signal: AbortSignal): Promise<unknown> {
+  const res = await authenticatedFetch(
+    computerApiBase() + path,
+    {
+      method: "GET", cache: "no-store", credentials: "include", headers: authHeaders(),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
+    },
+  )
+  if (!res.ok) throw Object.assign(new Error("No se pudo verificar la sesión."), { status: res.status })
+  return res.json().catch(() => null)
+}
+
 async function validateAgentSession(
-  sessionId: string,
+  expected: AgentSession,
   conversationId: string | null,
-): Promise<boolean> {
-  const id = String(sessionId || "").trim()
-  if (!id) return false
-  try {
-    const chatId = String(conversationId || "").trim()
-    const qs = chatId ? `?conversationId=${encodeURIComponent(chatId)}` : ""
-    const res = await authenticatedFetch(
-      `${computerApiBase()}/agent-computer/sessions/${encodeURIComponent(id)}${qs}`,
-      {
-        method: "GET",
-        credentials: "include",
-        headers: authHeaders(),
-        signal: AbortSignal.timeout(8_000),
-      },
-    )
-    if (!res.ok) return false
-    const body = (await res.json().catch(() => null)) as { sessionId?: string } | null
-    return Boolean(body && body.sessionId)
-  } catch {
-    return false
-  }
+  signal: AbortSignal,
+): Promise<AgentSession> {
+  const id = expected.sessionId
+  const qs = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : ""
+  const row = await readSession(`/agent-computer/sessions/${encodeURIComponent(id)}${qs}`, signal)
+  return checkedSession(row, conversationId, expected)
 }
 
 const GENERIC_DESKTOP_UNAVAILABLE =
   "No se pudo abrir la computadora. El escritorio no está disponible."
 const PREPARING_DESKTOP_ES = "Preparando escritorio…"
-
-function cacheKey(conversationId?: string | null) {
-  const id = String(conversationId || "").trim()
-  return id ? `chat:${id}` : "member"
-}
 
 type DesktopPoolHint = { poolWarm: number; enabled: boolean; starting: boolean }
 
@@ -210,6 +234,8 @@ function userFacingComputerError(
 
 type DesktopLease = {
   sessionId: string
+  userId: string
+  chatId: string | null
   wsUrl?: string
   viewerToken?: string
   provider?: string
@@ -217,6 +243,21 @@ type DesktopLease = {
   status?: string
   inputMode?: string
   fromPool?: boolean
+}
+
+function checkedLease(body: unknown, chatId: string, expected?: DesktopLease): DesktopLease {
+  const row = body as DesktopLease | null
+  if (!row || row.status !== "ready" || typeof row.sessionId !== "string" || !row.sessionId.trim() ||
+    typeof row.userId !== "string" || !row.userId.trim() || row.chatId !== (chatId || null) ||
+    (expected && (expected.sessionId !== row.sessionId || expected.userId !== row.userId))) {
+    throw Object.assign(new Error(GENERIC_DESKTOP_UNAVAILABLE), { status: 409 })
+  }
+  return row
+}
+
+async function validateLease(lease: DesktopLease, chatId: string, signal: AbortSignal): Promise<DesktopLease> {
+  const path = `/desktop/sessions/${encodeURIComponent(lease.sessionId)}`
+  return checkedLease(await readSession(path, signal), chatId, lease)
 }
 
 async function getDesktopStatus(): Promise<{ enabled: boolean; poolWarm: number } | null> {
@@ -238,13 +279,13 @@ async function getDesktopStatus(): Promise<{ enabled: boolean; poolWarm: number 
   }
 }
 
-async function acquireDesktopLease(chatId: string): Promise<DesktopLease> {
+async function acquireDesktopLease(chatId: string, signal: AbortSignal): Promise<DesktopLease> {
   const res = await authenticatedFetch(`${computerApiBase()}/desktop/sessions`, {
     method: "POST",
     credentials: "include",
     headers: authHeaders(),
     body: JSON.stringify(chatId ? { conversationId: chatId } : {}),
-    signal: AbortSignal.timeout(25_000),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]),
   })
   const body = await res.json().catch(() => ({})) as DesktopLease & { message?: string; error?: string; poolWarm?: number }
   if (!res.ok) {
@@ -253,7 +294,7 @@ async function acquireDesktopLease(chatId: string): Promise<DesktopLease> {
       { status: res.status, body, poolWarm: Number(body.poolWarm) || 0 },
     )
   }
-  return body
+  return checkedLease(body, chatId)
 }
 
 function embedFrom(session: AgentSession): string {
@@ -274,26 +315,22 @@ function rfbWsFromSession(session: AgentSession): string {
   return `/sessions/${id}/novnc/websockify`
 }
 
-async function postMemberDesktop(chatId: string, useQuery: boolean) {
-  const qs = chatId && useQuery ? `?conversationId=${encodeURIComponent(chatId)}` : ""
+async function postMemberDesktop(chatId: string, signal: AbortSignal) {
+  const qs = chatId ? `?conversationId=${encodeURIComponent(chatId)}` : ""
   const res = await authenticatedFetch(`${computerApiBase()}/agent-computer/sessions${qs}`, {
     method: "POST",
     credentials: "include",
     headers: authHeaders(),
     body: chatId ? JSON.stringify({ conversationId: chatId }) : undefined,
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
   })
   const body = await res.json().catch(() => ({}))
   return { res, body }
 }
 
-async function ensureMemberDesktop(conversationId?: string | null): Promise<AgentSession> {
-  const key = cacheKey(conversationId)
+async function ensureMemberDesktop(conversationId: string | null, signal: AbortSignal): Promise<AgentSession> {
   const chatId = String(conversationId || "").trim()
-  let { res, body } = await postMemberDesktop(chatId, Boolean(chatId))
-  if (res.status === 409) {
-    ({ res, body } = await postMemberDesktop(chatId, true))
-  }
+  const { res, body } = await postMemberDesktop(chatId, signal)
   if (!res.ok) {
     const isolation = res.status === 409 && (
       (body as { error?: string; message?: string }).error === "isolation_required"
@@ -311,20 +348,12 @@ async function ensureMemberDesktop(conversationId?: string | null): Promise<Agen
       { status: res.status, body },
     )
   }
-  const session = body as AgentSession
-  if (chatId && session.conversationBound === false) {
-    throw Object.assign(
-      new Error("No se pudo aislar la computadora de esta conversación."),
-      { status: 409, body, isolationRequired: true },
-    )
-  }
-  sessionCache.set(key, session)
-  return session
+  return checkedSession(body, chatId || null)
 }
 
 export function prewarmDepartmentDesktop(_departmentId = "ceo-office", conversationId?: string | null) {
   if (typeof window === "undefined") return
-  void ensureMemberDesktop(conversationId).catch(() => undefined)
+  void ensureMemberDesktop(conversationId || null, authSessionSignal()).catch(() => undefined)
 }
 
 async function focusDesktopApp(app: string, conversationId?: string | null) {
@@ -369,23 +398,30 @@ export function DepartmentComputerPane({
   onStatusChange,
   preferAgentComputer = false,
   browserMode = false,
+  citationSession,
   onSessionReady,
 }: DepartmentComputerPaneProps) {
   const chatId = String(conversationId || "").trim()
-  const initial = sessionCache.get(cacheKey(chatId || null)) ?? null
-  const [session, setSession] = React.useState<AgentSession | null>(initial)
+  // Replacing the signed-in account must not automatically issue a request
+  // for the previous chat. A new panel or a manual retry captures the new epoch.
+  const [auth, setAuth] = React.useState(authSessionSignal)
+  const [verified, setSession] = React.useState<AgentSession | null>(null)
+  const session = !auth.aborted && verified?.conversationId === (chatId || null) ? verified : null
   const [error, setError] = React.useState<string | null>(null)
-  const [loading, setLoading] = React.useState(!initial)
+  const [loading, setLoading] = React.useState(true)
   const [dock, setDock] = React.useState<DepartmentComputerDock>("screen")
   const [statusLine, setStatusLine] = React.useState(PREPARING_DESKTOP_ES)
   const [poolWarm, setPoolWarm] = React.useState(0)
-  const [desktopLease, setDesktopLease] = React.useState<DesktopLease | null>(null)
+  const [lease, setDesktopLease] = React.useState<DesktopLease | null>(null)
+  const desktopLease = !auth.aborted && lease?.chatId === (chatId || null) ? lease : null
   const [prepareProgress, setPrepareProgress] = React.useState(12)
   const [expanded, setExpanded] = React.useState(false)
   const [buildId, setBuildId] = React.useState(0)
   const [exhausted, setExhausted] = React.useState(false)
-  const buildIdRef = React.useRef(0)
-  const autoRebuiltRef = React.useRef<string | null>(null)
+  const viewer = desktopLease || session
+  const mountedViewerRef = React.useRef<typeof viewer>(null)
+  const connectedRef = React.useRef(false)
+  const autoRebuiltRef = React.useRef<{ session: AgentSession } | { lease: DesktopLease } | null>(null)
   const heartbeatMissesRef = React.useRef(0)
   const dept = String(departmentId || "").trim() || "ceo-office"
   const resolvedName = departmentName || (dept === "ceo-office" ? "CEO Office" : dept)
@@ -401,13 +437,18 @@ export function DepartmentComputerPane({
     }
   }, [preferAgentComputer, session?.sessionId, session?.conversationId, session?.conversationBound, chatId, onSessionReady])
 
-  const bumpBuild = React.useCallback(() => {
-    buildIdRef.current += 1
-    setBuildId(buildIdRef.current)
-  }, [])
+  React.useLayoutEffect(() => {
+    autoRebuiltRef.current = null
+    heartbeatMissesRef.current = 0
+  }, [auth, chatId, computerRunId, preferAgentComputer])
+
+  React.useLayoutEffect(() => {
+    mountedViewerRef.current = viewer
+    connectedRef.current = false
+    return () => { mountedViewerRef.current = null }
+  }, [viewer])
 
   const rebuildDesktop = React.useCallback(() => {
-    sessionCache.delete(cacheKey(chatId || null))
     setSession(null)
     setDesktopLease(null)
     setError(null)
@@ -416,45 +457,98 @@ export function DepartmentComputerPane({
     setStatusLine(PREPARING_DESKTOP_ES)
     setPrepareProgress(18)
     heartbeatMissesRef.current = 0
-    bumpBuild()
-  }, [chatId, bumpBuild])
-
-  const handleViewerConnectionError = React.useCallback(() => {
-    const stamp = `${chatId || "-"}:${buildIdRef.current}`
-    if (autoRebuiltRef.current === stamp) {
-      // A freshly rebuilt session died too: stop looping, say so honestly,
-      // and let the user retry on purpose.
-      setExhausted(true)
-      setLoading(false)
-      setError((prev) => prev || "La conexión con el escritorio se interrumpió.")
-      return
-    }
-    autoRebuiltRef.current = stamp
-    rebuildDesktop()
-  }, [chatId, rebuildDesktop])
+    setBuildId(id => id + 1)
+  }, [])
 
   const handleManualRetry = React.useCallback(() => {
+    if (citationSession) {
+      const held = citationSession.current
+      if (auth.aborted || auth !== authSessionSignal() || (held && (held.auth !== auth || held.chatId !== chatId))) return
+      citationSession.current = null
+    }
+    setAuth(authSessionSignal())
     autoRebuiltRef.current = null
     rebuildDesktop()
-  }, [rebuildDesktop])
+  }, [rebuildDesktop, citationSession, auth, chatId])
+
+  const retireSession = React.useCallback(() => {
+    mountedViewerRef.current = null
+    autoRebuiltRef.current = null
+    setSession(null)
+    setDesktopLease(null)
+    setError(GENERIC_DESKTOP_UNAVAILABLE)
+    setPoolWarm(0)
+    setExhausted(true)
+    setLoading(false)
+  }, [])
+
+  const handleConnected = React.useCallback(() => {
+    if (auth.aborted || !viewer || mountedViewerRef.current !== viewer) return
+    connectedRef.current = true
+    setStatusLine("En vivo")
+  }, [auth, viewer])
+
+  const handleViewerConnectionError = React.useCallback(() => {
+    if (auth.aborted || !viewer || mountedViewerRef.current !== viewer) return
+    // Ignore duplicate disconnects and callbacks from a retired channel, even
+    // if a replacement viewer is already using the same server session ID.
+    mountedViewerRef.current = null
+    if (autoRebuiltRef.current) { retireSession(); return }
+    if (desktopLease) autoRebuiltRef.current = { lease: desktopLease }
+    else if (session) autoRebuiltRef.current = { session }
+    rebuildDesktop()
+  }, [auth, viewer, desktopLease, session, retireSession, rebuildDesktop])
 
   React.useEffect(() => {
+    if (auth.aborted) { retireSession(); return }
     let cancelled = false
     setError(null)
     setExhausted(false)
     setDesktopLease(null)
-    const cached = sessionCache.get(cacheKey(chatId || null)) ?? null
-    if (!cached) {
-      setSession(null)
-      setLoading(true)
-      setStatusLine(PREPARING_DESKTOP_ES)
-      setPrepareProgress(18)
-    } else {
-      setSession(cached)
-      setLoading(false)
+    const controller = new AbortController()
+    const signal = AbortSignal.any([auth, controller.signal])
+    const invalidate = () => {
+      cancelled = true
+      retireSession()
     }
+    auth.addEventListener("abort", invalidate, { once: true })
+    setSession(null)
+    setLoading(true)
+    setStatusLine(PREPARING_DESKTOP_ES)
+    setPrepareProgress(18)
 
     void (async () => {
+      // Only a new pane or an explicit retry can acquire a new session. A
+      // dropped connection reattaches once, using its existing identity.
+      const started = citationSession?.started
+      if (started && (started.auth !== auth || started.chatId !== chatId)) {
+        retireSession()
+        return
+      }
+      const held = citationSession?.current
+      if (held && (held.auth !== auth || held.chatId !== chatId || !held.identity)) {
+        retireSession()
+        return
+      }
+      const recovery = autoRebuiltRef.current ?? (held?.identity ? { session: held.identity } : null)
+      if (recovery) {
+        try {
+          if ("session" in recovery) {
+            const row = await validateAgentSession(recovery.session, chatId || null, signal)
+            if (cancelled || signal.aborted) return
+            setSession(row)
+          } else {
+            const row = await validateLease(recovery.lease, chatId, signal)
+            if (cancelled || signal.aborted) return
+            setDesktopLease(row)
+          }
+          setStatusLine("En vivo")
+          setLoading(false)
+        } catch {
+          if (!cancelled) retireSession()
+        }
+        return
+      }
       const desk = await getDesktopStatus()
       if (cancelled) return
       const warm = desk?.poolWarm ?? 0
@@ -463,7 +557,7 @@ export function DepartmentComputerPane({
 
       if (desk?.enabled && !preferAgentComputer) {
         try {
-          const lease = await acquireDesktopLease(chatId)
+          const lease = await acquireDesktopLease(chatId, signal)
           if (cancelled) return
           setDesktopLease(lease)
           setPoolWarm(Math.max(warm, lease.fromPool ? 1 : warm))
@@ -473,6 +567,7 @@ export function DepartmentComputerPane({
           return
         } catch (deskErr: any) {
           if (cancelled) return
+          if (!isRetriableComputerError(deskErr)) { retireSession(); return }
           if (warm > 0) {
             setError(null)
             setStatusLine(userFacingComputerError(deskErr?.message, { poolWarm: warm, enabled: true, starting: true }))
@@ -485,51 +580,24 @@ export function DepartmentComputerPane({
         }
       }
 
-      // A cached session can outlive the server-side record (orchestrator
-      // restart, deploy, tab left open). Revalidate before trusting it; a
-      // stale id re-acquires instead of pointing the viewer at a ghost.
-      let row = sessionCache.get(cacheKey(chatId || null)) ?? null
-      if (row?.sessionId) {
-        const valid = await validateAgentSession(row.sessionId, chatId || null)
-        if (cancelled) return
-        if (!valid) {
-          sessionCache.delete(cacheKey(chatId || null))
-          row = null
-        }
-      }
-
-      if (row) {
-        if (cancelled) return
-        setSession(row)
-        setStatusLine("En vivo")
-        setLoading(false)
-        setError(null)
-        return
-      }
-
       try {
-        const fresh = await acquireMemberDesktopWithRetry(chatId || null)
-        if (cancelled) return
+        if (citationSession) citationSession.current = { auth, chatId }
+        const fresh = await acquireMemberDesktopWithRetry(chatId || null, signal, Boolean(citationSession))
+        if (cancelled || signal.aborted) return
+        if (citationSession) {
+          const { sessionId, userId, sessionKey } = fresh
+          citationSession.current = { auth, chatId, identity: { sessionId, userId, sessionKey } }
+        }
         setSession(fresh)
         setStatusLine("En vivo")
         setLoading(false)
       } catch (err: any) {
         if (cancelled) return
-        if (err?.emptyChat) {
-          setError(null)
-          setStatusLine(PREPARING_DESKTOP_ES)
-          setLoading(true)
-          return
-        }
-        if (preferAgentComputer) {
+        if (preferAgentComputer || !isRetriableComputerError(err)) {
           // The preferred session has exhausted its acquisition attempts.
           // Availability of the separate desktop pool cannot keep it pending.
           // Do not expose raw server diagnostics in the existing error card.
-          setPoolWarm(0)
-          setError(GENERIC_DESKTOP_UNAVAILABLE)
-          setStatusLine(GENERIC_DESKTOP_UNAVAILABLE)
-          setLoading(false)
-          setExhausted(true)
+          retireSession()
           return
         }
         const nextHint: DesktopPoolHint = {
@@ -551,23 +619,32 @@ export function DepartmentComputerPane({
     })()
     return () => {
       cancelled = true
+      auth.removeEventListener("abort", invalidate)
+      controller.abort()
     }
-  }, [computerRunId, chatId, buildId, preferAgentComputer])
+  }, [computerRunId, chatId, buildId, preferAgentComputer, auth, retireSession, citationSession])
 
   // Keepalive: while a desktop is live, revalidate the session every minute.
   // After consecutive misses the desktop is rebuilt silently once; if the
   // rebuild also fails the honest error card takes over (never a silent
   // freeze, never a retry storm).
   React.useEffect(() => {
-    const id = session?.sessionId || desktopLease?.sessionId
-    if (!id || loading || exhausted) return
-    let cancelled = false
+    if ((!session && !desktopLease) || loading || exhausted) return
+    const heartbeat = new AbortController()
+    const signal = AbortSignal.any([auth, heartbeat.signal])
     const timer = setInterval(() => {
       void (async () => {
-        const ok = await validateAgentSession(id, chatId || null)
-        if (cancelled || ok) {
-          if (ok) heartbeatMissesRef.current = 0
+        try {
+          if (session) await validateAgentSession(session, chatId || null, signal)
+          else if (desktopLease) await validateLease(desktopLease, chatId, signal)
+          if (signal.aborted || mountedViewerRef.current !== viewer) return
+          heartbeatMissesRef.current = 0
+          // A fresh GET alone cannot prove that the display channel works.
+          if (connectedRef.current) autoRebuiltRef.current = null
           return
+        } catch (error) {
+          if (signal.aborted || mountedViewerRef.current !== viewer) return
+          if (!isRetriableComputerError(error)) { retireSession(); return }
         }
         heartbeatMissesRef.current += 1
         if (heartbeatMissesRef.current >= COMPUTER_HEARTBEAT_MAX_MISSES) {
@@ -577,15 +654,15 @@ export function DepartmentComputerPane({
       })()
     }, COMPUTER_HEARTBEAT_INTERVAL_MS)
     return () => {
-      cancelled = true
+      heartbeat.abort()
       clearInterval(timer)
     }
-  }, [session?.sessionId, desktopLease?.sessionId, chatId, loading, exhausted, handleViewerConnectionError])
+  }, [viewer, session, desktopLease, auth, chatId, loading, exhausted, handleViewerConnectionError, retireSession])
 
   React.useEffect(() => {
-    if (!preferAgentComputer || !session?.sessionId || loading) return
+    if (!preferAgentComputer || browserMode || !session?.sessionId || loading) return
     void focusDesktopApp("chrome", chatId || null).catch(() => undefined)
-  }, [preferAgentComputer, session?.sessionId, loading, chatId])
+  }, [preferAgentComputer, browserMode, session?.sessionId, loading, chatId])
 
   const chooseDock = React.useCallback((next: DepartmentComputerDock) => {
     setDock(next)
@@ -702,7 +779,7 @@ export function DepartmentComputerPane({
               viewerToken={desktopLease.viewerToken}
               viewOnly={desktopLease.inputMode !== "human"}
               className="absolute inset-0 h-full w-full min-h-0"
-              onConnected={() => setStatusLine("En vivo")}
+              onConnected={handleConnected}
               onConnectionError={handleViewerConnectionError}
             />
           ) : orchRfbWs && session?.sessionId ? (
@@ -713,7 +790,7 @@ export function DepartmentComputerPane({
               neutralBackground={cleanBrowserViewport}
               viewOnly={false}
               className="absolute inset-0 h-full w-full min-h-0"
-              onConnected={() => setStatusLine("En vivo")}
+              onConnected={handleConnected}
               onConnectionError={handleViewerConnectionError}
             />
           ) : attachUrl ? (

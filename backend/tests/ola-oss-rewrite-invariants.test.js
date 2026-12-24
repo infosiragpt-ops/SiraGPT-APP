@@ -224,18 +224,20 @@ test('OSS-C-006 step telemetry flush uses persistAgentRun shape', async () => {
 test('OSS-A-008 live loop schema invalid is repaired locally then executes', async () => {
   const client = scripted([
     { toolCalls: [{ name: 'write_file', args: { path: '/t.txt', content: 'hola', extra: true } }] },
+    { toolCalls: [{ name: 'render_preview', args: { path: '/t.txt' } }] },
     { content: 'listo' },
   ]);
-  let called = 0;
+  let called = 0, executed, verified = false;
   const executors = {
+    render_preview: async () => { verified = true; return 'PREVIEW'; },
     write_file: async (args) => {
       called += 1;
-      assert.equal(args.extra, undefined);
-      assert.equal(args.content, 'hola');
+      executed = args;
       return 'WROTE';
     },
   };
   const tools = [{ type: 'function', function: { name: 'write_file', parameters: WRITE_SCHEMA } }];
+  tools.push({ type: 'function', function: { name: 'render_preview' } });
   const out = await runAgentLoop({
     client,
     model: 'deepseek-v4-flash',
@@ -244,7 +246,13 @@ test('OSS-A-008 live loop schema invalid is repaired locally then executes', asy
     executors,
     maxIterations: 4,
   });
+  // Assertions inside the executor become ordinary tool errors in a real
+  // loop. Check the values and receipt outside it, then require verification.
   assert.equal(called, 1);
+  assert.equal(executed.extra, undefined);
+  assert.equal(executed.content, 'hola');
+  assert.equal(out.steps[0].ok, true);
+  assert.equal(verified, true);
   assert.equal(out.stoppedReason, 'final');
 });
 
@@ -288,20 +296,22 @@ test('OSS-C-008 live loop records step telemetry', async () => {
   const store = [];
   const client = scripted([
     { toolCalls: [{ name: 'write_file', args: { path: '/t.txt', content: 'x' } }] },
+    { toolCalls: [{ name: 'render_preview', args: { path: '/t.txt' } }] },
     { content: 'ok' },
   ]);
   const out = await runAgentLoop({
     client,
     model: 'deepseek-v4-flash',
     messages: [{ role: 'user', content: 'escribe' }],
-    tools: [{ type: 'function', function: { name: 'write_file', parameters: WRITE_SCHEMA } }],
-    executors: { write_file: async () => 'WROTE' },
+    tools: [{ type: 'function', function: { name: 'write_file', parameters: WRITE_SCHEMA } }, { type: 'function', function: { name: 'render_preview' } }],
+    executors: { write_file: async () => 'WROTE', render_preview: async () => 'PREVIEW' },
     persistStep: (step) => store.push(step),
     maxIterations: 4,
   });
-  assert.ok(store.length >= 1);
+  assert.equal(store.length, 2);
   assert.equal(store[0].toolName, 'write_file');
-  assert.ok(['final', 'max_iterations'].includes(out.stoppedReason));
+  assert.equal(store[1].toolName, 'render_preview');
+  assert.equal(out.stoppedReason, 'final');
 });
 
 test('OSS-X-001 no openrouter in control or loop patches', () => {

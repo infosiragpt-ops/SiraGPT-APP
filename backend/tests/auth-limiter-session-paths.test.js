@@ -9,8 +9,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
+const { createApp } = require('./helpers/limiter-app');
 
 const { isAuthSessionMaintenancePath } = require('../src/middleware/rate-limit-policy');
 
@@ -26,8 +25,21 @@ test('credential endpoints stay under the strict bucket', () => {
   }
 });
 
-test('index.js: auth limiter skips maintenance paths and the api limiter picks them up', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8');
-  assert.match(src, /skip: \(req\) => skipForSuperAdmin\(req\) \|\| isAuthSessionMaintenancePath\(req\.path\),/);
-  assert.match(src, /if \(req\.originalUrl\.startsWith\('\/api\/auth'\)\) return !isAuthSessionMaintenancePath\(req\.originalUrl\);/);
+test('the auth limiter skips maintenance and the mounted API limiter picks it up', async () => {
+  const client = createApp({ api: 2, auth: 1 });
+  assert.equal((await client.get('/api/auth/me?view=short')).headers['ratelimit-remaining'], '1');
+  assert.equal((await client.post('/api/auth/refresh')).headers['ratelimit-remaining'], '0');
+  assert.equal((await client.get('/api/auth/sessions')).status, 429);
+  assert.equal((await client.post('/api/auth/login')).status, 200);
+  const response = await client.post('/api/auth/register');
+  assert.equal(response.status, 429);
+  assert.equal(response.text, 'Too many auth attempts, please try again later.');
+});
+
+test('ordinary maintenance stays available when the stricter auth bucket is full', async () => {
+  const client = createApp({ api: 1, auth: 1 });
+  assert.equal((await client.post('/api/auth/login')).status, 200);
+  assert.equal((await client.post('/api/auth/login')).status, 429);
+  assert.equal((await client.get('/api/auth/csrf-token')).status, 200);
+  assert.equal((await client.get('/api/chats')).status, 429);
 });

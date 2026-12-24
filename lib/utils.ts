@@ -1,5 +1,8 @@
 import { type ClassValue, clsx } from "clsx"
 import { twMerge } from "tailwind-merge"
+import { authSessionSignal, captureAuthSession, isAuthSessionCurrent } from "./authenticated-fetch"
+import { checkedVersionResponse, isVersionAsset } from "./documents/version-error"
+import { DocumentProblem } from "./documents/model"
 import { writeText as copyTextSafe } from "@/lib/native/clipboard"
 
 export function cn(...inputs: ClassValue[]) {
@@ -131,39 +134,29 @@ export function downloadHref(href: string, filename: string): void {
   document.body.removeChild(link)
 }
 
-export async function downloadUrlAsFile(href: string, filename: string, init?: RequestInit): Promise<void> {
+export async function downloadUrlAsFile(href: string, filename: string): Promise<void> {
+  const session = captureAuthSession()
   const { fetchWithPresignRetry } = await import("./attachment-url")
-  const res = await fetchWithPresignRetry(href, init)
-  if (!res.ok) throw new Error(`download_failed_${res.status}`)
-  const blob = await res.blob()
-  const objectUrl = URL.createObjectURL(blob)
-  const a = document.createElement("a")
-  a.href = objectUrl
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 1500)
-  return
-  /* original body kept below for non-presign callers that already built a blob URL */
-  if (/^data:/i.test(href)) {
-    downloadBlob(dataUrlToBlob(href), filename)
-    return
+  if (!isAuthSessionCurrent(session)) throw new DOMException("Session changed", "AbortError")
+  const signal = authSessionSignal()
+  const response = await checkedVersionResponse(await fetchWithPresignRetry(href), href, signal)
+  if (response.status !== 200 || response.headers.has("content-range")) {
+    void response.body?.cancel().catch(() => {})
+    throw new Error(`download_failed_${response.status}`)
   }
-
-  if (/^blob:/i.test(href)) {
-    const blob = await fetch(href).then((response) => response.blob())
-    downloadBlob(blob, filename)
-    return
+  const blob = await response.blob()
+  if (!isAuthSessionCurrent(session)) throw new DOMException("Session changed", "AbortError")
+  if (/\.(?:docx?|xlsx?|pptx?|od[pts]|epub|pdf|z?sav)$/i.test(filename) &&
+      isVersionAsset(href) && !/\/preview\.(?:pdf|data)$/i.test(href.split(/[?#]/, 1)[0])) {
+    // A compressed Content-Length describes the transfer, not the decoded blob.
+    const encoding = response.headers.get("content-encoding")?.trim().toLowerCase()
+    const length = response.headers.get("content-length")
+    const comparable = (!encoding || encoding === "identity") && !response.headers.has("transfer-encoding")
+    if (!blob.size || (comparable && length !== null && /^\d+$/.test(length) && Number(length) !== blob.size)) {
+      throw new DocumentProblem("versionInvalid")
+    }
   }
-
-  try {
-    const response = await fetch(href, init)
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    downloadBlob(await response.blob(), filename)
-  } catch (error) {
-    throw error
-  }
+  downloadBlob(blob, filename)
 }
 
 export function downloadFile(data: string, filename: string, type = "text/plain"): void {
