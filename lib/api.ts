@@ -1,6 +1,6 @@
 // Frontend API client for backend integration
 import { readGenerateReplay, replayPosition, type GenerateReplay } from "./generate-replay"
-import { fetchResumeHeaders, streamSseJson, freshGenerateHeaders, clampDeepSeekModel } from "./sse-client"
+import { fetchResumeHeaders, freshGenerateHeaders, clampDeepSeekModel } from "./sse-client"
 import {
   GENERATE_STREAM_CONNECT_MS,
   GENERATE_STREAM_IDLE_MS,
@@ -347,10 +347,13 @@ export type SkillDetail = ChatSkillSummary & { body: string; enabled?: boolean }
 
 /**
  * What a message wants with a picture: a new one, a change of the one in view,
- * both a picture and words, words about it, or nothing to do with it.
+ * both a picture and words, words about it, or nothing to do with it. Beside a
+ * chart, a plan or an app: a change of that one, or another.
  */
-export type PictureIntent = "draw" | "edit" | "both" | "about" | "words"
-export type PictureVerdict = { kind: PictureIntent; pictureId?: string | null }
+export type PictureIntent = "draw" | "edit" | "both" | "about" | "words" | "change" | "another"
+/** What the chat draws from data: a chart or diagram, a floor plan, a mini app. */
+export type PieceKind = "viz" | "plan" | "artifact"
+export type PictureVerdict = { kind: PictureIntent; pictureId?: string | null; piece?: PieceKind }
 
 export type GenerateStreamRequest = { provider: string; model: string; prompt: string; chatId?: string; files?: string[], streamId: string, regenerate?: boolean, regenerationAttempt?: number, codingWorkspace?: boolean, workspaceMode?: "chat" | "coding", disableAgentic?: boolean, disableWebSearch?: boolean, codeReviewProjectId?: string, readingExcerpts?: true, enableWebGrounding?: boolean, webGroundingQuery?: string, webSearchMode?: string, reasoningEffort?: string, permission?: string, idempotencyKey?: string, mentionedApps?: string[], pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; pictureIntent?: string; skills?: string[]; timeZone?: string }
 
@@ -3871,7 +3874,7 @@ class ApiClient {
   }
   /** What a message wants with a picture, read by the model the person picked. Null when it did not answer. */
   async pictureIntent(
-    data: { prompt: string; provider: string; model: string; chatId?: string; repliedId?: string; attachedIds?: string[] },
+    data: { prompt: string; provider: string; model: string; chatId?: string; repliedId?: string; attachedIds?: string[]; questionId?: string },
     signal?: AbortSignal,
   ): Promise<PictureVerdict | null> {
     try {
@@ -5045,48 +5048,35 @@ class ApiClient {
     });
   }
 
-  // Deterministic text-to-speech for the chat composer's Voice mode. Unlike the
-  // agentic path (which depended on a weak model choosing to call a tool), this
-  // always produces playable audio and persists it as a "Generation N" artifact.
+  // Text-to-speech for the chat composer's Voice mode. The server makes the
+  // audio as a task of the chat and answers at once with its receipt
+  // (lib/chat/cloud-task.ts), so it is ready even if this page is closed.
   async generateSpeechMessage(data: {
     text: string;
-    chatId?: string | null;
+    chatId: string;
     voiceId?: string;
-    modelId?: string;
     model?: string;
     language?: string;
     accent?: string;
     effect?: string;
     stability?: number;
     regenerate?: boolean;
+    /** With regenerate: the edited question, already in the chat. */
+    userMessageId?: string;
     voiceSettings?: {
       stability?: number;
       similarity_boost?: number;
       style?: number;
       use_speaker_boost?: boolean;
     };
-  }, options: { signal?: AbortSignal } = {}): Promise<{
-    ok: boolean;
-    artifact: { id: string; filename: string; mime: string; downloadUrl: string; sizeBytes: number; kind?: string; model?: string };
-    content: string;
-    state: any;
-    assistantMessageId: string | null;
-    chatId: string | null;
-    provider?: string;
-    model?: string;
-  }> {
+  }): Promise<{ content?: string }> {
     return this.request('/ai/generate-speech', {
       method: 'POST',
       headers: { ...freshGenerateHeaders() },
-      body: JSON.stringify(pinGenerateRequest(data)),
-      signal: options.signal,
-      // Long narrations can legitimately take longer than the generic 30s
-      // API ceiling. Keep the browser alive slightly longer than the
-      // provider-side timeout while still allowing immediate user aborts.
+      body: JSON.stringify({ ...pinGenerateRequest(data), background: true }),
       timeoutMs: 150000,
-      // Speech generation is billable. A transport retry could create a
-      // second audio file after the first provider call already succeeded.
-      maxRetries: 0,
+      // Repeating it is safe: the same key gets the same task.
+      maxRetries: 1,
     });
   }
 
@@ -5135,6 +5125,9 @@ class ApiClient {
     };
   }
 
+  // With `background` the server makes the song as a task of the chat and
+  // answers at once with its receipt. Without it, the finished song comes in
+  // the same request.
   async generateMusicMessage(data: {
     text: string;
     chatId?: string | null;
@@ -5144,26 +5137,21 @@ class ApiClient {
     effect?: string;
     influence?: number;
     model?: string;
-  }, options: { signal?: AbortSignal } = {}): Promise<{
-    ok: boolean;
-    provider?: string;
+    background?: boolean;
+  }): Promise<{
+    ok?: boolean;
     model?: string;
-    artifact: { id: string; filename: string; mime: string; downloadUrl: string; sizeBytes: number; kind?: string; model?: string };
-    content: string;
-    state: any;
-    assistantMessageId: string | null;
-    chatId: string | null;
+    artifact?: { id: string; filename: string; mime: string; downloadUrl: string; sizeBytes: number; kind?: string; model?: string };
+    content?: string;
   }> {
     return this.request('/ai/generate-music', {
       method: 'POST',
       headers: { ...freshGenerateHeaders() },
       body: JSON.stringify(pinGenerateRequest(data)),
-      signal: options.signal,
-      // Music generation runs synchronously inside the request and can take a
-      // while for long (3–4 min) tracks. Give it a generous ceiling and never
-      // retry — a retry would double-bill ElevenLabs credits.
+      // A finished song can take minutes. Only a task is safe to repeat: the
+      // same key gets the same one, never a second charge.
       timeoutMs: 300000,
-      maxRetries: 0,
+      maxRetries: data.background ? 1 : 0,
     });
   }
 
@@ -5472,57 +5460,6 @@ class ApiClient {
     return res.blob();
   }
 
-  async generateChart(
-    data: { prompt: string; displayPrompt?: string; chatId?: string, fileId?: string },
-    options: { signal?: AbortSignal } = {},
-  ) {
-    return this.request('/ai/generate-chart', {
-      method: 'POST',
-      headers: { ...freshGenerateHeaders() },
-      body: JSON.stringify(data),
-      signal: options.signal,
-    });
-  }
-
-  async generateFigmaFlowchart(
-    data: { prompt: string; displayPrompt?: string; chatId?: string; conversationHistory?: any[] },
-    options: { signal?: AbortSignal } = {},
-  ) {
-    return this.request('/figma/generate_flowchart', {
-      headers: { ...freshGenerateHeaders() },
-      method: 'POST',
-      body: JSON.stringify(data),
-      signal: options.signal,
-    });
-  }
-
-  async generatePlan(data: { prompt: string; chatId?: string; model?: string }) {
-    return this.request('/plan/generate', {
-      method: 'POST',
-      headers: { ...freshGenerateHeaders() },
-      body: JSON.stringify({ ...data, model: clampDeepSeekModel(data.model) || data.model, provider: 'DeepSeek' }),
-    });
-  }
-
-  // SSE streamer for the plan generator. The server emits progress events
-  // so the chat can render live feedback instead of a silent spinner.
-  // Events: { type: 'stage'|'tokens'|'final'|'error', ... }
-  async solveMathStream(
-    data: { prompt: string; displayPrompt?: string; chatId?: string; model?: string },
-    onEvent: (ev: any) => void,
-    opts: { signal?: AbortSignal } = {},
-  ): Promise<void> {
-    return this._sseStream('/math/solve', data, onEvent, opts);
-  }
-
-  async generateVizStream(
-    data: { prompt: string; displayPrompt?: string; chatId?: string; model?: string },
-    onEvent: (ev: any) => void,
-    opts: { signal?: AbortSignal } = {},
-  ): Promise<void> {
-    return this._sseStream('/viz/generate', data, onEvent, opts);
-  }
-
   async generateDocStream(
     data: {
       prompt: string;
@@ -5576,129 +5513,45 @@ class ApiClient {
     });
   }
 
-  async generateArtifactStream(
-    data: { prompt: string; displayPrompt?: string; chatId?: string; model?: string },
-    onEvent: (ev: any) => void,
-    opts: { signal?: AbortSignal } = {},
-  ): Promise<void> {
-    return this._sseStream('/artifact/generate', data, onEvent, opts);
-  }
-
-  async generatePlanStream(
-    data: { prompt: string; displayPrompt?: string; chatId?: string; model?: string },
-    onEvent: (ev: any) => void,
-    opts: { signal?: AbortSignal } = {},
-  ): Promise<void> {
-    return this._sseStream('/plan/generate', data, onEvent, opts);
-  }
-
-  // Shared SSE reader for POST-body → event-stream endpoints. Extracted
-  // so the plan + math streamers share one implementation and any new
-  // streaming route (compute, agent-step, etc.) can reuse it.
-  async _sseStream(
-    path: string,
-    data: any,
-    onEvent: (ev: any) => void,
-    opts: { signal?: AbortSignal } = {},
-  ): Promise<void> {
-    let retriedAfterRefresh = false;
-    let res: Response;
-
-    while (true) {
-      const config = await this.prepareMutatingFetch({
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...freshGenerateHeaders(),
-        },
-        body: JSON.stringify({
-          ...data,
-          model: clampDeepSeekModel(data?.model) || data?.model,
-          provider: data?.provider,
-        }),
-        signal: opts.signal,
-      });
-      res = await this.authenticatedFetch(`${this.baseURL}${path}`, config);
-
-      // A gateway error can follow a completed mutation. Never issue a
-      // fresh generation after an ambiguous acknowledgement.
-      if (res.ok) break;
-
-      if (res.status === 401 && !retriedAfterRefresh && !isCredentialHandshake(path, 'POST')) {
-        retriedAfterRefresh = true;
-        const refreshed = await this._tryRefresh();
-        if (refreshed) continue;
-      }
-
-      let msg = `HTTP ${res.status}`;
-      try { const j = await res.json(); msg = j.error || msg; } catch {}
-      throw new Error(msg);
-    }
-
-    if (!res.body) throw new Error('Stream body missing');
-    for await (const event of streamSseJson(res.body, {
-      signal: opts.signal, stopOnDoneMessage: true, flushAtEof: true, cancelOnReturn: true,
-      onMalformedMessage() { throw new Error("La respuesta llegó incompleta."); },
-    })) {
-      if (opts.signal?.aborted) break;
-      onEvent(event);
-    }
-  }
-
-  // Web Development Streaming endpoint
-  async generateWebDevStream(
-    data: {
-      prompt: string;
-      displayPrompt?: string;
-      chatId: string;
-      provider?: string;
-      model?: string;
-      files?: string[];
-      streamId: string;
-    },
-    onData: (chunk: string) => void,
-    onClose: () => void,
-    onError: (error: Error) => void,
-  ) {
-    const url = `${this.baseURL}/ai/generate-webdev`;
-    const config = await this.prepareMutatingFetch({
+  /**
+   * A chart or diagram, a calculation, a floor plan or a mini app: the server
+   * makes it as a task of the chat, with the conversation in view and the
+   * model the person chose, and answers at once with its receipt.
+   */
+  async makePiece(kind: PieceKind | "math", data: {
+    prompt: string;
+    chatId: string;
+    provider?: string;
+    model?: string;
+    regenerate?: boolean;
+    /** With regenerate: the question, already in the chat. */
+    userMessageId?: string;
+  }): Promise<{ content?: string }> {
+    return this.request(kind === 'math' ? '/math/solve' : `/${kind}/generate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...freshGenerateHeaders() },
-      body: JSON.stringify({ ...data, model: clampDeepSeekModel(data.model) || data.model, provider: 'DeepSeek' }),
+      headers: { ...freshGenerateHeaders() },
+      body: JSON.stringify({ ...pinGenerateRequest({ ...data, model: clampDeepSeekModel(data.model) || data.model }), background: true }),
+      // Repeating it is safe: the same key gets the same task.
+      maxRetries: 1,
     });
+  }
 
-    try {
-      const response = await this.authenticatedFetch(url, config);
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({ error: response.statusText }));
-        throw new Error(errorData.error || `HTTP ${response.status}: ${response.statusText}`);
-      }
-
-      if (!response.body) {
-        throw new Error('Response body is null');
-      }
-
-      for await (const event of streamSseJson<any>(response.body, {
-        stopOnDoneMessage: true,
-        onMalformedMessage: (_raw, parseError) => {
-          console.warn('Failed to parse SSE data:', parseError);
-        },
-      })) {
-        if (event.content) {
-          onData(event.content);
-        }
-        if (event.error) {
-          onError(new Error(event.error));
-          return;
-        }
-      }
-
-      onClose();
-    } catch (error) {
-      console.error('WebDev streaming error:', error);
-      onError(error instanceof Error ? error : new Error(String(error)));
-    }
+  // The server makes the page as a task of the chat, with the model the
+  // person chose, and answers at once with its receipt.
+  async generateWebPage(data: {
+    prompt: string;
+    displayPrompt?: string;
+    chatId: string;
+    provider?: string;
+    model?: string;
+    files?: string[];
+  }): Promise<{ content?: string }> {
+    return this.request('/ai/generate-webdev', {
+      method: 'POST',
+      headers: { ...freshGenerateHeaders() },
+      body: JSON.stringify({ ...pinGenerateRequest({ ...data, model: clampDeepSeekModel(data.model) || data.model }), background: true }),
+      maxRetries: 1,
+    });
   }
 
   // Vector PPT Generation endpoint (Gamma-style, pure vector graphics)

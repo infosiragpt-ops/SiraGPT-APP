@@ -235,11 +235,6 @@ describe("document recovery boundaries", () => {
     expect(frames).toEqual([])
   })
 
-  it("does not retry a related plan POST after an ambiguous gateway failure", async () => {
-    transport.mockResolvedValueOnce(new Response(null, { status: 504 }))
-    await expect(apiClient.generatePlanStream({ prompt: "Ordena mi lista" }, vi.fn())).rejects.toThrow(/504/)
-    expect(verbs()).toEqual(["POST"])
-  })
 })
 
 const set = ["docx", "xlsx"].map((format, i) => ({

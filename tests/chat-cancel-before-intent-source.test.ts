@@ -25,13 +25,7 @@ describe("chat cancellation before intent classification completes", () => {
     assert.match(addMessage, /controller\.signal\.aborted[\s\S]*?cancelled\.name = 'AbortError'/)
 
     const endpoints = [
-      "generateChart",
-      "generateFigmaFlowchart",
-      "generateArtifactStream",
       "generateDocStream",
-      "generateVizStream",
-      "solveMathStream",
-      "generatePlanStream",
       "generateAIStream",
     ]
     for (const endpoint of endpoints) {

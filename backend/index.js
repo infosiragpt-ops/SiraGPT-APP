@@ -458,7 +458,6 @@ const researchLibraryRoutes = require('./src/routes/research-library');
 const apiProxyRoutes = require('./src/routes/api');
 const gmailRoutes = require('./src/routes/gmail');
 const spotifyRoutes = require('./src/routes/spotify');
-const figmaRoutes = require('./src/routes/figma');
 const agentComputerRoutes = require('./src/routes/agent-computer');
 const desktopRoutes = require('./src/routes/desktop');
 const {
@@ -1316,7 +1315,6 @@ app.use('/api/research-library', researchLibraryRoutes);
 app.use('/api/proxy', apiProxyRoutes);
 app.use('/api/gmail', gmailRoutes);
 app.use('/api/spotify', spotifyRoutes);
-app.use('/api/figma', figmaRoutes);
 app.use('/api/computer-use', computerUseRoutes);
 app.use('/api/agent-computer', agentComputerRoutes);
 app.use('/api/desktop', desktopRoutes.router);
@@ -1943,6 +1941,14 @@ async function startServer() {
         // hook exists for symmetry + future write-behind/queue flush.
         await new Promise((r) => setTimeout(r, 250));
     }, 5000);
+
+    // A voice, a song or a web page still being made: let what is almost
+    // ready finish and tell the rest of the chats that the server restarted.
+    shutdownRegistry.register(
+        'direct_tasks_close',
+        () => require('./src/services/agents/direct-task').closeDirectTasks(),
+        6000,
+    );
 
     // Flush and stop the auth-owned write-behind cache, if it was used.
     shutdownRegistry.register(

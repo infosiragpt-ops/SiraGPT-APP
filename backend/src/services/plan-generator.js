@@ -39,50 +39,12 @@
  *   A-ANNO-IDEN   — title block, north, scale bar
  */
 
-const OpenAI = require('openai');
 const {
   DxfWriter, point3d, point2d,
   HatchPolylineBoundary, HatchBoundaryPaths, HatchPredefinedPatterns,
   pattern,
 } = require('@tarikjabiri/dxf');
-
-// ─── Provider routing ────────────────────────────────────────────────────
-
-function clientForModel(modelName) {
-  if (!modelName) {
-    return { provider: 'OpenAI', client: new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) };
-  }
-  const m = String(modelName);
-  if (/^deepseek-(v\d|chat|reasoner)/i.test(m.trim())) {
-    return {
-      provider: 'DeepSeek',
-      client: new OpenAI({
-        apiKey: process.env.DEEPSEEK_API_KEY,
-        baseURL: 'https://api.deepseek.com',
-      }),
-    };
-  }
-  if (/^(anthropic|x-ai|openrouter|meta-llama|deepseek|mistralai|qwen|z-ai|google|moonshotai)\//i.test(m)
-      || m.includes('/gpt-oss')) {
-    return {
-      provider: 'OpenRouter',
-      client: new OpenAI({
-        apiKey: process.env.OPENROUTER_API_KEY,
-        baseURL: 'https://openrouter.ai/api/v1',
-      }),
-    };
-  }
-  if (m.includes('gemini')) {
-    return {
-      provider: 'Gemini',
-      client: new OpenAI({
-        apiKey: process.env.GEMINI_API_KEY,
-        baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/',
-      }),
-    };
-  }
-  return { provider: 'OpenAI', client: new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) };
-}
+const { completeStructured } = require('./ai/structured-generation');
 
 // ─── System prompt — stricter, with an embedded example ──────────────────
 
@@ -921,249 +883,32 @@ function planToDxf(rawPlan) {
   return w.stringify();
 }
 
-// ─── LLM wrapper ─────────────────────────────────────────────────────────
+// ─── From the brief to the drawing ───────────────────────────────────────
 
-// Robust JSON extraction:
-//  1. Direct parse
-//  2. Strip ```json fences
-//  3. Slice from first `{` to last `}` (handles preface/epilogue prose)
-//  4. Attempt to close truncated JSON by counting brackets (common when
-//     the model hits max_tokens mid-object)
-function extractJson(raw) {
-  if (!raw) throw new Error('empty response');
-  const attempts = [];
-  attempts.push(raw);
-  const stripped = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
-  attempts.push(stripped);
-  const first = stripped.indexOf('{');
-  const last = stripped.lastIndexOf('}');
-  if (first >= 0 && last > first) attempts.push(stripped.slice(first, last + 1));
-  // Truncation recovery — close outstanding [ / { up to first parse success.
-  if (first >= 0) {
-    const slice = stripped.slice(first);
-    let depth = 0, bDepth = 0, inStr = false, esc = false, lastGood = -1;
-    for (let i = 0; i < slice.length; i++) {
-      const ch = slice[i];
-      if (inStr) {
-        if (esc) esc = false;
-        else if (ch === '\\') esc = true;
-        else if (ch === '"') inStr = false;
-        continue;
-      }
-      if (ch === '"') inStr = true;
-      else if (ch === '{') depth++;
-      else if (ch === '}') { depth--; if (depth === 0 && bDepth === 0) lastGood = i; }
-      else if (ch === '[') bDepth++;
-      else if (ch === ']') bDepth--;
-    }
-    if (lastGood > 0) attempts.push(slice.slice(0, lastGood + 1));
-    // Force-close: append missing ] and } and try.
-    if (depth > 0 || bDepth > 0) {
-      let patched = slice;
-      // Drop trailing comma / partial key.
-      patched = patched.replace(/,\s*"[^"]*"?\s*:?\s*$/, '').replace(/,\s*$/, '');
-      patched = patched + (']'.repeat(Math.max(0, bDepth))) + ('}'.repeat(Math.max(0, depth)));
-      attempts.push(patched);
-    }
-  }
-  let lastErr;
-  for (const candidate of attempts) {
-    try { return JSON.parse(candidate); }
-    catch (e) { lastErr = e; }
-  }
-  throw new Error(`JSON parse failed after ${attempts.length} attempts: ${lastErr?.message}`);
+/** The plan that a model answered, drawn; null when it has nothing to draw. */
+function drawPlan(raw) {
+  try {
+    const plan = sanitizePlan(raw);
+    const svg = plan.walls.length && plan.rooms.length ? planToSvg(plan) : '';
+    return svg && !/="[^"]*\b(?:NaN|undefined|Infinity)\b/.test(svg) ? { plan, svg } : null;
+  } catch { return null; }
 }
 
-async function generatePlanJson({ brief, model, signal }) {
-  const routed = clientForModel(model);
-  if (!routed.client) throw new Error(`plan-generator: no API key for "${model}"`);
-
-  const callModel = async (useJsonMode) => {
-    const params = {
-      model: model || 'gpt-4o',
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: brief },
-      ],
-      temperature: 0.2,
-      max_tokens: 8000,
-    };
-    // OpenAI + some OpenRouter-hosted models support response_format; Gemini
-    // via the OpenAI-compatible shim doesn't. Fall back gracefully.
-    if (useJsonMode && routed.provider !== 'Gemini') {
-      params.response_format = { type: 'json_object' };
-    }
-    return routed.client.chat.completions.create(params, { signal });
-  };
-
-  let resp;
-  try {
-    resp = await callModel(true);
-  } catch (err) {
-    // Provider rejected response_format — retry without it.
-    if (/response_format|json_object|invalid.*param/i.test(err?.message || '')) {
-      resp = await callModel(false);
-    } else {
-      throw err;
-    }
+async function generatePlan({ prompt, model, signal, clientOptions }) {
+  const { plan, svg } = drawPlan(await completeStructured({ prompt, model, signal, clientOptions,
+    systemPrompt: SYSTEM_PROMPT, temperature: 0.2, validate: (raw) => Boolean(drawPlan(raw)) }));
+  let dxf = null;
+  try { dxf = planToDxf(plan); } catch (err) {
+    // The drawing is there; only its CAD file is missing.
+    console.warn('[plan] the DXF could not be written:', err?.message);
   }
-
-  const raw = resp.choices?.[0]?.message?.content || '';
-  const finishReason = resp.choices?.[0]?.finish_reason;
-  try {
-    return extractJson(raw);
-  } catch (parseErr) {
-    // One retry: ask the model again with a shorter, firmer instruction.
-    // The most common cause is truncation on a weak/small model.
-    console.warn('[plan-generator] first parse failed, retrying. finish_reason=', finishReason);
-    const retry = await routed.client.chat.completions.create({
-      model: model || 'gpt-4o',
-      messages: [
-        { role: 'system', content: 'You output ONLY a valid JSON object. No prose, no fences. Keep it compact — every coordinate rounded to 100 mm, max 6 rooms, max 4 dimensions.' },
-        { role: 'user', content: `${brief}\n\nReturn a floor-plan JSON with keys: project, title, scale, site, grid, walls, rooms, doors, windows, fixtures, furniture, dimensions. All coordinates in millimetres.` },
-      ],
-      temperature: 0.15,
-      max_tokens: 4000,
-    }, { signal });
-    const raw2 = retry.choices?.[0]?.message?.content || '';
-    return extractJson(raw2);
-  }
+  const title = plan.title || plan.project.name || 'Plano';
+  const rooms = plan.rooms.length;
+  const content = [
+    `**${title}**: ${rooms} ambiente${rooms === 1 ? '' : 's'}, escala ${plan.scale}.`,
+    ...(dxf ? ['Puedes descargarlo en DXF para abrirlo en AutoCAD o en otro programa de planos.'] : []),
+  ].join(' ');
+  return { content, file: { type: 'plan', svg, dxf, plan, title } };
 }
 
-async function generatePlan({ brief, model, signal }) {
-  const plan = await generatePlanJson({ brief, model, signal });
-  const dxf = planToDxf(plan);
-  return { plan: sanitizePlan(plan), dxf };
-}
-
-// ─── Streaming variant — emits progress events ────────────────────────────
-//
-// Yields a sequence of events the HTTP layer can forward to the browser
-// as SSE frames. This is what the chat-integrated endpoint consumes so
-// the user sees "Analizando brief… · Consultando modelo (2.3k tokens)…
-// · Dibujando paredes…" in real time instead of a silent 30-60s wait.
-//
-// Event shapes:
-//   { type: 'stage', label: string, pct: 0..100 }
-//   { type: 'tokens', count: number, pct: 0..100 }
-//   { type: 'final', plan, dxf }
-//   { type: 'error', error: string }
-async function* streamPlan({ brief, model, signal }) {
-  yield { type: 'stage', label: 'Analizando el brief', pct: 3 };
-
-  const routed = clientForModel(model);
-  if (!routed.client) {
-    yield { type: 'error', error: `Sin API key para "${model}"` };
-    return;
-  }
-
-  yield { type: 'stage', label: `Consultando modelo (${routed.provider})`, pct: 10 };
-
-  // LLM streaming call.
-  let full = '';
-  let tokenCount = 0;
-  let finishReason = 'stop';
-
-  const callStream = async (useJsonMode) => {
-    const params = {
-      model: model || 'gpt-4o',
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: brief },
-      ],
-      temperature: 0.2,
-      max_tokens: 8000,
-      stream: true,
-    };
-    if (useJsonMode && routed.provider !== 'Gemini') {
-      params.response_format = { type: 'json_object' };
-    }
-    return routed.client.chat.completions.create(params, { signal });
-  };
-
-  let stream;
-  try {
-    stream = await callStream(true);
-  } catch (err) {
-    if (/response_format|json_object|invalid.*param/i.test(err?.message || '')) {
-      stream = await callStream(false);
-    } else {
-      yield { type: 'error', error: err?.message || 'LLM call failed' };
-      return;
-    }
-  }
-
-  try {
-    for await (const chunk of stream) {
-      const delta = chunk.choices?.[0]?.delta?.content || '';
-      if (delta) {
-        full += delta;
-        tokenCount += delta.length;
-        // 10% → 70% as the model emits tokens (approximate).
-        const pct = Math.min(70, 10 + Math.floor(tokenCount / 80));
-        if (tokenCount % 512 < delta.length) {
-          yield { type: 'tokens', count: tokenCount, pct };
-        }
-      }
-      const fr = chunk.choices?.[0]?.finish_reason;
-      if (fr) finishReason = fr;
-    }
-  } catch (err) {
-    if (err?.name === 'AbortError') {
-      yield { type: 'error', error: 'aborted' };
-      return;
-    }
-    yield { type: 'error', error: err?.message || 'stream failed' };
-    return;
-  }
-
-  yield { type: 'stage', label: 'Interpretando la geometría', pct: 75 };
-
-  let plan;
-  try {
-    plan = extractJson(full);
-  } catch (parseErr) {
-    yield { type: 'stage', label: 'Reintentando con instrucciones más firmes', pct: 78 };
-    try {
-      const retry = await routed.client.chat.completions.create({
-        model: model || 'gpt-4o',
-        messages: [
-          { role: 'system', content: 'You output ONLY a valid JSON object. No prose, no fences. Keep it compact — every coordinate rounded to 100 mm, max 6 rooms, max 4 dimensions.' },
-          { role: 'user', content: `${brief}\n\nReturn a floor-plan JSON with keys: project, title, scale, site, grid, walls, rooms, doors, windows, fixtures, furniture, dimensions. All coordinates in millimetres.` },
-        ],
-        temperature: 0.15,
-        max_tokens: 4000,
-      }, { signal });
-      plan = extractJson(retry.choices?.[0]?.message?.content || '');
-    } catch (retryErr) {
-      yield { type: 'error', error: `El modelo no devolvió JSON válido (finish=${finishReason}). Probá con un modelo más capaz (GPT-4o, Claude) o una descripción más corta.` };
-      return;
-    }
-  }
-
-  yield { type: 'stage', label: 'Dibujando muros, puertas y ventanas', pct: 85 };
-  const sanitised = sanitizePlan(plan);
-
-  yield { type: 'stage', label: 'Dibujando plano vectorial', pct: 93 };
-  let svg;
-  try {
-    svg = planToSvg(sanitised);
-  } catch (err) {
-    yield { type: 'error', error: `Error compilando SVG: ${err?.message}` };
-    return;
-  }
-
-  yield { type: 'stage', label: 'Exportando archivo DXF', pct: 97 };
-  let dxf;
-  try {
-    dxf = planToDxf(sanitised);
-  } catch (err) {
-    // DXF failure is non-fatal — SVG is enough for the chat artifact.
-    console.warn('[plan-generator] DXF compile warning:', err?.message);
-    dxf = null;
-  }
-
-  yield { type: 'final', plan: sanitised, svg, dxf };
-}
-
-module.exports = { generatePlan, streamPlan, planToDxf, planToSvg, generatePlanJson, sanitizePlan, clientForModel };
+module.exports = { generatePlan };

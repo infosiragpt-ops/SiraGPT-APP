@@ -23,7 +23,8 @@ fs.writeFileSync('viz-out.png', 'the figure');
 process.env.SANDBOX_PYTHON = python;
 after(() => fs.rmSync(folder, { recursive: true, force: true }));
 
-const { generateViz, streamViz } = require('../src/services/viz-generator');
+const { generateViz } = require('../src/services/viz-generator');
+const { publicGenerationError } = require('../src/services/ai/structured-generation');
 
 const script = `import matplotlib.pyplot as plt
 fig, ax = plt.subplots(figsize=(8, 5))
@@ -45,16 +46,15 @@ function model(...answers) {
     },
   } } };
 }
-const collect = async (events) => { const seen = []; for await (const event of events) seen.push(event); return seen; };
+// What the person is told when it fails.
+const toldFailure = (options) => generateViz(options).then(() => assert.fail('it did not fail'), (error) => publicGenerationError(error));
 
 test('the picture is the one the script saved', async () => {
   const { requests, options } = model(good);
-  const events = await collect(streamViz(options));
-  const { file, content } = events.at(-1);
+  const { file, content } = await generateViz(options);
   assert.equal(file.imageUrl, `data:image/png;base64,${Buffer.from('the figure').toString('base64')}`);
   assert.match(content, /\*\*Ventas\*\*/);
   assert.equal(requests.length, 1);
-  assert.deepEqual(events.filter((e) => e.type === 'stage').map((e) => e.label), ['Diseñando el gráfico', 'Dibujando el gráfico']);
 });
 
 test('a script that fails goes back to the same model with its error, once', async () => {
@@ -77,12 +77,11 @@ test('the corrected answer may use another kind of chart', async () => {
 
 test('a chart that could not be drawn is a clear failure, never a card without its picture', async () => {
   const { requests, options } = model(bad);
-  const events = await collect(streamViz(options));
+  const said = await toldFailure(options);
   assert.equal(requests.length, 2);
-  assert.equal(events.some((event) => event.type === 'final'), false);
-  assert.deepEqual([events.at(-1).type, events.at(-1).code], ['error', 'E_RENDER']);
-  assert.match(events.at(-1).error, /^No pude dibujar el gráfico/);
-  assert.doesNotMatch(JSON.stringify(events), /AttributeError|barra\(/);
+  assert.equal(said.code, 'E_RENDER');
+  assert.match(said.error, /^No pude dibujar el gráfico/);
+  assert.doesNotMatch(JSON.stringify(said), /AttributeError|barra\(/);
 });
 
 test('without the isolated computer the person is told, and the model is not blamed', async () => {
@@ -91,10 +90,9 @@ test('without the isolated computer the person is told, and the model is not bla
   Object.assign(process.env, { NODE_ENV: 'production', SIRAGPT_CODE_SANDBOX: 'isolated', SIRAGPT_CODE_SANDBOX_DRIVER: 'local' });
   try {
     const { requests, options } = model(good);
-    const events = await collect(streamViz(options));
+    const said = await toldFailure(options);
     assert.equal(requests.length, 1);
-    assert.deepEqual([events.at(-1).code, events.at(-1).error],
-      ['E_RENDER', 'Ahora mismo no puedo dibujar gráficos. Inténtalo de nuevo en unos minutos.']);
+    assert.deepEqual(said, { code: 'E_RENDER', error: 'Ahora mismo no puedo dibujar gráficos. Inténtalo de nuevo en unos minutos.' });
   } finally {
     for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }

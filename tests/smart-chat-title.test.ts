@@ -105,7 +105,8 @@ describe("smart chat titles & sidebar display normalization", () => {
     assert.match(chatUi, /deriveSmartChatTitle\(msg,\s*filesToSend,\s*"Nuevo chat"\)/)
 
     const backendAi = read("backend/src/routes/ai.js")
-    assert.match(backendAi, /function deriveChatTitleFromPrompt\(prompt,\s*attachedFiles\)/)
+    assert.match(read("backend/src/services/chat-title.js"), /function deriveChatTitleFromPrompt\(prompt,\s*attachedFiles\)/)
+    assert.match(backendAi, /deriveChatTitleFromPrompt\(prompt, userAttachedOnly\(processedFiles\)\)/)
     assert.match(backendAi, /shouldUpgradePersistedChatTitle\(chat\.title\)/)
 
     const decisionPanel = read("components/chat/decision-panel.tsx")

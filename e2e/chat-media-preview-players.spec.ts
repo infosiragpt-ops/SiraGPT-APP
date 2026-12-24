@@ -382,3 +382,225 @@ test("refreshed chat reuses its 50 uploaded audios for analysis and a second fai
   expect(uploadCalls).toBe(0)
   expect(inlineCalls).toBe(0)
 })
+
+// The server's side of a chat that makes things as tasks. The shapes are the
+// ones its routes answer (backend/tests/direct-task-http.test.js runs them).
+const MAKES: Record<string, string> = {
+  "/ai/generate-speech": "Generando audio", "/ai/generate-webdev": "Creando la página web", "/viz/generate": "Dibujando el gráfico",
+}
+async function mockCloudTasks(page: Page, messages: any[] = []) {
+  const works = new Map<string, { status: string; state: any; card: any }>()
+  const asked: any[] = []
+  const stops: string[] = []
+  const envelope = (state: unknown) => "```agent-task-state\n" + JSON.stringify(state) + "\n```"
+  const end = (taskId: string, status: string, change: object, reply?: string, files?: unknown[]) => {
+    const work = works.get(taskId)!
+    Object.assign(work, { status, state: { ...work.state, done: true, ...change } })
+    Object.assign(work.card, { content: reply || envelope(work.state), metadata: { ...work.card.metadata, status }, ...(files ? { files: JSON.stringify(files) } : {}) })
+  }
+  const done = (label: string) => ({ steps: [{ id: "direct", icon: "thought", status: "done", label, toolCalls: [] }], stoppedReason: "finalized" })
+  await mockMediaPreviewApi(page, { messages })
+  const cloud = async (route: Route) => {
+    const request = route.request()
+    const { pathname, search } = new URL(request.url())
+    const path = pathname.replace(/^\/api(?=\/|$)/, "")
+    if (path === "/ai/models" && search.includes("VOICE")) {
+      return fulfillJson(route, { models: [{ id: "voice", name: "sira-voz", displayName: "Sira Voz", provider: "Sira", type: "AUDIO", isActive: true }] })
+    }
+    if (MAKES[path]) {
+      const body = request.postDataJSON()
+      const question = body.displayPrompt || body.text || body.prompt
+      expect(body.background).toBe(true)
+      asked.push(body)
+      const taskId = `task-${asked.length}`
+      const state = {
+        steps: [{ id: "direct", icon: "thought", status: "running", label: MAKES[path], toolCalls: [] }],
+        artifacts: [], finalText: "", done: false, checkpoints: [], qualityGates: [], repairs: [], approvals: [],
+        meta: { taskId, goal: question, tools: [] },
+      }
+      const timestamp = new Date().toISOString()
+      const card = { id: `${taskId}-reply`, chatId: chat.id, role: "ASSISTANT", content: envelope(state), timestamp, metadata: { source: "agent-task", taskId, status: "running" } }
+      const questionId = body.userMessageId || `${taskId}-question`
+      if (!body.regenerate) messages.push({ id: questionId, chatId: chat.id, role: "USER", content: question, timestamp, metadata: { source: "agent-task-user", taskId } })
+      messages.push(card)
+      works.set(taskId, { status: "running", state, card })
+      return fulfillJson(route, { ok: true, taskId, chatId: chat.id, userMessageId: questionId, assistantMessageId: card.id, content: card.content }, 202)
+    }
+    // An edited question keeps its place; what came after it goes away.
+    const [, edited] = path.match(/^\/chats\/messages\/([^/]+)$/) || []
+    if (edited && request.method() === "PUT") {
+      const at = messages.findIndex(({ id }) => id === edited)
+      messages[at] = { ...messages[at], content: request.postDataJSON().content }
+      messages.splice(at + 1)
+      return fulfillJson(route, { message: messages[at] })
+    }
+    if (path === `/chats/${chat.id}/pending-stream`) {
+      const pointers = [...works].map(([taskId, { status }]) => ({ taskId, status }))
+      return fulfillJson(route, { ok: true, pending: null, documentEdit: null, activeTasks: pointers.filter(({ status }) => status === "running"), latestTask: pointers.at(-1) || null })
+    }
+    const [, taskId, action] = path.match(/^\/agent\/task\/([^/]+)\/(events|cancel)$/) || []
+    if (!taskId) return route.fallback()
+    if (action === "cancel") {
+      stops.push(taskId)
+      end(taskId, "cancelled", { error: "Tarea detenida por el usuario.", errorCode: "E_CANCELLED" })
+      return fulfillJson(route, { ok: true, taskId, status: "cancelled" })
+    }
+    const { status, state } = works.get(taskId)!
+    return fulfillJson(route, { ok: true, taskId, chatId: chat.id, status, events: [], streamState: state })
+  }
+  await page.route("**/api/**", cloud)
+  await page.route("http://localhost:5000/**", cloud)
+  return {
+    asked, stops, end, done,
+    question: (text: string) => page.locator(".chat-user-bubble-inner").filter({ hasText: text }),
+    stop: page.getByRole("button", { name: "Detener generación" }),
+    working: (label: string) => page.locator("span:not(.sr-only)").filter({ hasText: new RegExp(`^${label}`) }).first(),
+  }
+}
+
+test("a voice and a web page are made in their chat: a reload changes nothing and Stop ends them", async ({ page }, testInfo) => {
+  const errors: string[] = []
+  // This test's own start script also runs inside the page's preview, which has no storage.
+  page.on("pageerror", (error) => { if (!error.message.includes("sandboxed")) errors.push(error.message) })
+  const { asked, stops, end, done, question, stop, working } = await mockCloudTasks(page)
+  const speak = async (text: string) => {
+    const composer = await openChatComposer(page)
+    await composer.getByRole("button", { name: "Adjuntar archivos y herramientas" }).click()
+    await page.getByRole("menuitem", { name: /Texto a voz/ }).click()
+    await expect(page.getByText("Sira Voz").first()).toBeVisible()
+    await composer.locator("textarea").first().fill(text)
+    await composer.locator("button.composer-send-button").first().click()
+  }
+
+  await speak("Buenos días, equipo.")
+  await expect(question("Buenos días, equipo.")).toHaveCount(1)
+  await expect(working("Generando audio")).toBeVisible()
+  await expect(stop).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath("voice-working.png") })
+
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await expect(working("Generando audio")).toBeVisible({ timeout: 60_000 })
+  await expect(question("Buenos días, equipo.")).toHaveCount(1)
+  await expect(stop).toBeVisible()
+  // Nobody asks again: the chat brings the audio by itself.
+  end("task-1", "completed", { ...done("Audio generado"),
+    artifacts: [{ id: "speech-1", filename: "voz-1.wav", mime: "audio/wav", format: "wav", category: "audio", kind: "speech", sizeBytes: 46, downloadUrl: "/uploads/audio/voz-1.wav" }] })
+  await expect(page.locator("audio")).toHaveCount(1, { timeout: 15_000 })
+  await expect(stop).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath("voice-ready.png") })
+
+  await speak("Hasta mañana.")
+  await expect(working("Generando audio")).toBeVisible()
+  await stop.click()
+  await expect(page.getByText("Tarea detenida por el usuario.")).toBeVisible()
+  await expect(stop).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath("voice-stopped.png") })
+  expect(stops).toEqual(["task-2"])
+
+  // A web page is asked for in words, and its question is already on screen.
+  const composer = await openChatComposer(page)
+  await composer.locator("textarea").first().fill("Crea el html de una invitación")
+  await composer.locator("button.composer-send-button").first().click()
+  await expect(working("Creando la página web")).toBeVisible()
+  await expect(question("Crea el html de una invitación")).toHaveCount(1)
+  await page.screenshot({ path: testInfo.outputPath("page-working.png") })
+  end("task-3", "completed", done("Página web creada"), "```html\n<!doctype html><html><head><title>Invitación</title></head><body><h1>Estás invitado</h1></body></html>\n```")
+  await expect(stop).toHaveCount(0, { timeout: 15_000 })
+  await expect(working("Creando la página web")).toHaveCount(0)
+  await expect(question("Crea el html de una invitación")).toHaveCount(1)
+  await page.screenshot({ path: testInfo.outputPath("page-ready.png") })
+
+  expect(asked.map(({ text, displayPrompt }) => displayPrompt || text)).toEqual(["Buenos días, equipo.", "Hasta mañana.", "Crea el html de una invitación"])
+  expect(errors).toEqual([])
+})
+
+test("a chart is made in its chat; «cámbiale el color» changes it and a question about it is answered", async ({ page }, testInfo) => {
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  const said = (id: string, role: string, content: string) => ({ id, chatId: chat.id, role, content, timestamp: "2026-08-26T00:00:00.000Z" })
+  const { asked, end, done, question, stop, working } = await mockCloudTasks(page, [
+    said("sales", "USER", "En enero vendí 10, en febrero 20 y en marzo 15."), said("noted", "ASSISTANT", "Entendido, tengo tus ventas."),
+  ])
+  // The model of the chat, asked whether a message changes the chart in view.
+  const verdicts: Record<string, string> = { "cámbiale el color a rojo": "change", "cámbiale el color a verde": "change", "¿qué mes vendió más?": "words" }
+  const answers: any[] = []
+  const model = async (route: Route) => {
+    const path = new URL(route.request().url()).pathname.replace(/^\/api(?=\/|$)/, "")
+    const body = route.request().postDataJSON?.()
+    if (path === "/ai/intent/picture") return fulfillJson(route, { kind: verdicts[body.prompt] || null, pictureId: null, piece: "viz" })
+    if (path !== "/ai/generate") return route.fallback()
+    answers.push(body)
+    return route.fulfill({ status: 200, contentType: "text/event-stream", body: `data: ${JSON.stringify({ content: "Febrero, con 20." })}\n\ndata: [DONE]\n\n` })
+  }
+  await page.route("**/api/ai/**", model)
+  await page.route("http://localhost:5000/api/ai/**", model)
+  const sales = (color: string) => ({ type: "viz", format: "recharts", title: "Ventas", explanation: "Ventas por mes.", chart: {
+    type: "bar", xKey: "mes", series: [{ key: "ventas", name: "Ventas", color }], data: [{ mes: "Enero", ventas: 10 }, { mes: "Febrero", ventas: 20 }, { mes: "Marzo", ventas: 15 }],
+  } })
+  const composer = await openChatComposer(page)
+  const send = async (text: string) => {
+    await composer.locator("textarea").first().fill(text)
+    await composer.locator("button.composer-send-button").first().click()
+  }
+  // The card is there before its request reaches the server.
+  const drawing = async (number: number) => {
+    await expect(working("Dibujando el gráfico")).toBeVisible()
+    await expect.poll(() => asked.length).toBe(number)
+  }
+
+  await send("haz un gráfico con esos datos")
+  await expect(question("haz un gráfico con esos datos")).toHaveCount(1)
+  await drawing(1)
+  await expect(stop).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath("chart-working.png") })
+  // The page can be closed meanwhile.
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await expect(working("Dibujando el gráfico")).toBeVisible({ timeout: 60_000 })
+  end("task-1", "completed", done("Gráfico listo"), "**Ventas**\n\nVentas por mes.", [sales("#2563eb")])
+  await expect(page.locator('path.recharts-rectangle[fill="#2563eb"]')).toHaveCount(3, { timeout: 15_000 })
+  await expect(stop).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath("chart-ready.png") })
+
+  await send("cámbiale el color a rojo")
+  await drawing(2)
+  end("task-2", "completed", done("Gráfico listo"), "**Ventas**\n\nVentas por mes.", [sales("#dc2626")])
+  await expect(page.locator('path.recharts-rectangle[fill="#dc2626"]')).toHaveCount(3, { timeout: 15_000 })
+  await expect(page.locator('path.recharts-rectangle[fill="#2563eb"]')).toHaveCount(3)
+  // The new one is in front of the person, not under the composer.
+  await expect.poll(async () => {
+    const [bar, surface] = await Promise.all([page.locator('path.recharts-rectangle[fill="#dc2626"]').first().boundingBox(), composer.boundingBox()])
+    return Boolean(bar && surface && bar.y + bar.height < surface.y)
+  }).toBe(true)
+  await page.screenshot({ path: testInfo.outputPath("chart-red.png") })
+
+  // «Reintentar» makes the same change again, from its question.
+  await page.getByRole("button", { name: "Reintentar respuesta" }).last().click()
+  await drawing(3)
+  await expect(page.locator('path.recharts-rectangle[fill="#dc2626"]')).toHaveCount(0)
+  end("task-3", "completed", done("Gráfico listo"), "**Ventas**\n\nVentas por mes.", [sales("#991b1b")])
+  await expect(page.locator('path.recharts-rectangle[fill="#991b1b"]')).toHaveCount(3, { timeout: 15_000 })
+
+  // Its question, with other words, stays where it is.
+  await question("cámbiale el color a rojo").hover()
+  await page.getByRole("button", { name: "Editar" }).last().click()
+  await page.locator("textarea").filter({ hasText: "cámbiale el color a rojo" }).fill("cámbiale el color a verde")
+  await page.getByRole("button", { name: "Enviar", exact: true }).first().click()
+  await expect(question("cámbiale el color a verde")).toHaveCount(1)
+  await drawing(4)
+  end("task-4", "completed", done("Gráfico listo"), "**Ventas**\n\nVentas por mes.", [sales("#16a34a")])
+  await expect(page.locator('path.recharts-rectangle[fill="#16a34a"]')).toHaveCount(3, { timeout: 15_000 })
+  await expect(question("cámbiale el color a rojo")).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath("chart-green.png") })
+
+  await send("¿qué mes vendió más?")
+  await expect(page.getByText("Febrero, con 20.")).toBeVisible()
+  expect(answers).toHaveLength(1)
+  expect(answers[0].pictureIntent).toBe("words")
+
+  expect(asked.map(({ prompt, userMessageId = null }) => [prompt, userMessageId])).toEqual([
+    ["haz un gráfico con esos datos", null], ["cámbiale el color a rojo", null],
+    ["cámbiale el color a rojo", "task-2-question"], ["cámbiale el color a verde", "task-2-question"],
+  ])
+  for (const { model: picked, chatId } of asked) expect([picked, chatId]).toEqual([textModel.name, chat.id])
+  expect(errors).toEqual([])
+})

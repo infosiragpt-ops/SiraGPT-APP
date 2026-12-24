@@ -8,8 +8,9 @@
  * the owner of the chat.
  */
 
-const { _internal: { isImageEntry, fileList } } = require('./image-followup-context');
+const { _internal: { isImageEntry } } = require('./image-followup-context');
 const { askedPicture, namesExercise, linkedPictures, PICTURE_IN_VIEW } = require('./media-request');
+const { fileList, lastPiece } = require('../chat-pieces');
 
 const LONGEST_READ = 60;
 const MOST_PICTURES = 8;
@@ -55,12 +56,13 @@ function picturesOf(message, files) {
 
 /**
  * The latest messages of the person's own chat, newest first, each with its
- * files and pictures. An unknown chat, one of somebody else or a failed read is
- * empty.
+ * files and pictures, and the chart, plan or app it shows (chat-pieces.js);
+ * those `before` a question, when that question is answered again. An unknown
+ * chat, one of somebody else or a failed read is empty.
  *
- * @returns {Promise<Array<{ role: string, text: string, pictures: Array<{ id: string, drawn: boolean, figure?: boolean, about: string, text: string }>, fileIds: string[], fileNames: string[] }>>}
+ * @returns {Promise<Array<{ role: string, content: string, text: string, piece: object|null, pictures: Array<{ id: string, drawn: boolean, figure?: boolean, about: string, text: string }>, fileIds: string[], fileNames: string[] }>>}
  */
-async function readChat(prisma, { userId, chatId, take = LONGEST_READ } = {}) {
+async function readChat(prisma, { userId, chatId, before = null, take = LONGEST_READ } = {}) {
   if (!userId || !chatId || !prisma?.chat?.findFirst || !prisma.message?.findMany) return [];
   try {
     const chat = await prisma.chat.findFirst({ where: { id: String(chatId), userId, deletedAt: null }, select: { id: true } });
@@ -68,6 +70,7 @@ async function readChat(prisma, { userId, chatId, take = LONGEST_READ } = {}) {
     const rows = await prisma.message.findMany({
       where: { chatId: chat.id, deletedAt: null },
       orderBy: { timestamp: 'desc' },
+      ...(before ? { cursor: { id: String(before) }, skip: 1 } : {}),
       take: Math.min(LONGEST_READ, take),
       select: { role: true, content: true, files: true },
     });
@@ -75,7 +78,9 @@ async function readChat(prisma, { userId, chatId, take = LONGEST_READ } = {}) {
       const files = fileList(message);
       return {
         role: message.role,
+        content: message.content,
         text: readableText(message.content),
+        piece: lastPiece(message),
         pictures: picturesOf(message, files),
         fileIds: files.map(fileIdOf).filter(Boolean),
         fileNames: files.filter((file) => !isImageEntry(file)).map((file) => oneLine(file?.name || file?.originalName || file?.filename)).filter(Boolean),
@@ -84,9 +89,10 @@ async function readChat(prisma, { userId, chatId, take = LONGEST_READ } = {}) {
   } catch { return []; }
 }
 
-/** The latest pictures that are still in view, and how many messages back they are. */
+/** The latest pictures that are still in view, and how many messages back they are: a newer chart or plan takes their place. */
 function picturesInView(messages) {
-  const visible = messages.slice(0, PICTURE_IN_VIEW).map(({ pictures }) => pictures.filter(({ figure }) => !figure));
+  const newer = messages.findIndex(({ piece }) => piece);
+  const visible = messages.slice(0, newer < 0 ? PICTURE_IN_VIEW : Math.min(newer, PICTURE_IN_VIEW)).map(({ pictures }) => pictures.filter(({ figure }) => !figure));
   const back = visible.findIndex((pictures) => pictures.length);
   return { back, pictures: back < 0 ? [] : visible[back] };
 }

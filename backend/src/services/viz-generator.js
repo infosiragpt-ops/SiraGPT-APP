@@ -41,7 +41,7 @@
  */
 
 const { run } = require('./agents/code-sandbox');
-const { clientForModel, completeStructured, publicGenerationError } = require('./ai/structured-generation');
+const { completeStructured } = require('./ai/structured-generation');
 
 const SYSTEM_PROMPT = `You are a senior data visualisation engineer for the siraGPT assistant.
 
@@ -154,7 +154,7 @@ function validateViz(value) {
 
 async function callLlm({ prompt, model, signal, clientOptions }) {
   return completeStructured({ prompt, model, signal, clientOptions, systemPrompt: SYSTEM_PROMPT,
-    temperature: 0.25, maxTokens: 4000, validate: validateViz });
+    temperature: 0.25, validate: validateViz });
 }
 
 const FIGURE = 'viz-out.png';
@@ -227,23 +227,15 @@ function buildArtefact({ parsed, imageUrl }) {
     default:
       file = { ...base, payload };
   }
-  const contentLines = [
-    `**${title || 'Visualización'}**`,
-    '',
-    explanation || '',
-  ];
-  return { content: contentLines.filter(Boolean).join('\n'), file };
+  return { content: [`**${title || 'Visualización'}**`, explanation].filter(Boolean).join('\n\n'), file };
 }
 
-async function* makeViz({ prompt, model, signal, clientOptions }) {
-  yield { type: 'stage', label: 'Diseñando el gráfico', pct: 15 };
+async function generateViz({ prompt, model, signal, clientOptions }) {
   let parsed = await callLlm({ prompt, model, signal, clientOptions });
   let figure = {};
   if (parsed.format === 'matplotlib') {
-    yield { type: 'stage', label: 'Dibujando el gráfico', pct: 60 };
     figure = await drawFigure(parsed.payload.python, signal);
     if (figure.failure) {
-      yield { type: 'stage', label: 'Corrigiendo el gráfico', pct: 75 };
       parsed = await callLlm({ model, signal, clientOptions, prompt: [
         prompt,
         'Your previous answer failed when its script ran. Return the complete corrected JSON.',
@@ -260,21 +252,4 @@ async function* makeViz({ prompt, model, signal, clientOptions }) {
   return { parsed, ...buildArtefact({ parsed, imageUrl: figure.imageUrl }) };
 }
 
-async function generateViz(options) {
-  const steps = makeViz(options);
-  let step = await steps.next();
-  while (!step.done) step = await steps.next();
-  return step.value;
-}
-
-// Streaming variant for the SSE route.
-async function* streamViz(options) {
-  try {
-    const { parsed, content, file } = yield* makeViz(options);
-    yield { type: 'final', content, file, format: parsed.format };
-  } catch (err) {
-    yield { type: 'error', ...publicGenerationError(err, options.signal) };
-  }
-}
-
-module.exports = { generateViz, streamViz, clientForModel };
+module.exports = { generateViz };

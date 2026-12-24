@@ -98,13 +98,14 @@ test('webdev: a picked model that fails is reported (the buffered error frame), 
   assert.ok(start > 0);
   const block = route.slice(start, route.indexOf("'/generate-google-services'"));
   assert.match(block, /frame\.type === 'error' && frame\.recovered !== true\) webdevErrorFrame = frame;/);
-  // A Stop during the first pass returns first; then the picked model's
-  // failure is handled before any repair / template fallback.
-  const stopAt = block.indexOf('if (signal.aborted) return;');
+  // A Stop during the first pass ends it first; then the picked model's
+  // failure is handled before any correction / template fallback.
+  const stopAt = block.indexOf('signal.throwIfAborted();');
   const failAt = block.indexOf('if (webdevErrorFrame) {');
-  const repairAt = block.indexOf('if (!webdevProviderFailed) {');
-  assert.ok(stopAt > 0 && failAt > stopAt && repairAt > failAt, 'the failure is handled before any repair / template fallback');
-  assert.match(block.slice(failAt, repairAt), /closeGenerateSseWithError\(res, \{/);
+  const repairAt = block.indexOf('const corrected = ');
+  assert.ok(stopAt > 0 && failAt > stopAt && repairAt > failAt, 'the failure is handled before any correction / template fallback');
+  assert.match(block.slice(failAt, repairAt), /throw Object\.assign\(new Error\(modelReply\), \{ modelReply,/);
+  assert.match(block, /closeGenerateSseWithError\(res, \{ message: fullResponseContent/);
   // A failed webdev turn is persisted as the honest reply but never metered
   // (the quota counts ApiUsage rows, which saveChatAndTrackUsage now skips).
   assert.match(block, /skipUsageMetering: webdevProviderFailed/);

@@ -220,13 +220,8 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      /await apiClient\.generateMusicMessage\(\{[\s\S]{0,200}chatId: activeChat\.id/,
-      "handleMusicGeneration must call the deterministic /ai/generate-music endpoint"
-    )
-    assert.match(
-      source,
-      /toast\.success\(resp\?\.model \? `Música generada con \$\{resp\.model\}`/,
-      "the success toast should surface which engine generated the track (ElevenLabs / Lyria) so an auto-fallback is visible"
+      /label: 'Componiendo música',[\s\S]{0,60}launch: \(chatId\) => apiClient\.generateMusicMessage\(\{[\s\S]{0,400}background: true/,
+      "handleMusicGeneration must ask /ai/generate-music for a task of the chat; its player names the engine that made it"
     )
   })
 
@@ -348,25 +343,16 @@ describe("chat video auto-activation source contract", () => {
     )
   })
 
-  it("cancels Voice and Music transport instead of only clearing the spinner", () => {
-    assert.match(source, /const voiceAbortControllerRef = React\.useRef<AbortController \| null>\(null\)/)
-    assert.match(source, /const musicAbortControllerRef = React\.useRef<AbortController \| null>\(null\)/)
-    assert.match(
-      source,
-      /voiceAbortControllerRef\.current = controller;[\s\S]{0,220}markLocalJobBusy\(activeChat\.id, controller\)/,
-      "Voice generation must register its real request controller"
-    )
-    assert.match(
-      source,
-      /musicAbortControllerRef\.current = controller;[\s\S]{0,220}markLocalJobBusy\(activeChat\.id, controller\)/,
-      "Music generation must register its real request controller"
-    )
-    assert.match(source, /generateSpeechMessage\(\{[\s\S]{0,720}\}, \{ signal: controller\.signal \}\)/)
-    assert.match(source, /generateMusicMessage\(\{[\s\S]{0,420}\}, \{ signal: controller\.signal \}\)/)
-    assert.match(source, /error: 'aborted'/)
-    assert.match(apiSource, /generateSpeechMessage\([\s\S]{0,520}options: \{ signal\?: AbortSignal \}/)
-    assert.match(apiSource, /generateMusicMessage\([\s\S]{0,520}options: \{ signal\?: AbortSignal \}/)
-    assert.match(apiSource, /signal: options\.signal/)
+  // Behaviour (Stop on the way, another chat open, a refused request) is in
+  // tests/components/queued-generation-attachments.test.tsx.
+  it("makes voice, music and web pages in the cloud: no request stays open and nothing is paid twice", () => {
+    for (const name of ["generateSpeechMessage", "generateMusicMessage", "generateWebPage"]) {
+      const start = apiSource.indexOf(`async ${name}(`)
+      const method = apiSource.slice(start, apiSource.indexOf("\n  }\n", start))
+      assert.match(method, /background: true|data\.background \? 1 : 0/, name)
+      assert.doesNotMatch(method, /signal/, `${name}: Stop asks the server, it never cuts a request that may have started`)
+    }
+    assert.equal(source.match(/await makeInCloud\(|=> makeInCloud\(/g)?.length, 4)
   })
 
   it("uses the working Gemini TTS provider and sends professional voice controls", () => {
@@ -378,7 +364,7 @@ describe("chat video auto-activation source contract", () => {
     assert.match(source, /No hay modelos de voz activos\. Activa uno desde Administración/)
     assert.match(
       source,
-      /generateSpeechMessage\(\{[\s\S]{0,420}model: selectedVoiceModel,[\s\S]{0,260}language: selectedVoiceLanguage,[\s\S]{0,260}accent: selectedVoiceAccent/,
+      /generateSpeechMessage\(\{[\s\S]{0,220}model: selectedVoiceModel,[\s\S]{0,260}language: selectedVoiceLanguage,[\s\S]{0,260}accent: selectedVoiceAccent/,
     )
     assert.match(source, /voiceId: selectedVoiceModel === 'ElevenLabs'/)
     assert.match(apiSource, /model\?: string;/)

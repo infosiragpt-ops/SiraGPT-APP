@@ -3727,34 +3727,6 @@
         ]
       }
     },
-    "/api/ai/generate-chart": {
-      "post": {
-        "operationId": "post_api_ai_generate_chart",
-        "summary": "POST /api/ai/generate-chart",
-        "tags": [
-          "ai"
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful response"
-          },
-          "400": {
-            "description": "Bad request"
-          },
-          "401": {
-            "description": "Unauthorized"
-          },
-          "500": {
-            "description": "Server error"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
-      }
-    },
     "/api/ai/generate-excel": {
       "post": {
         "operationId": "post_api_ai_generate_excel",
@@ -17673,34 +17645,6 @@
         "summary": "POST /api/enterprise/web-builder/wcag/contrast",
         "tags": [
           "enterprise"
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful response"
-          },
-          "400": {
-            "description": "Bad request"
-          },
-          "401": {
-            "description": "Unauthorized"
-          },
-          "500": {
-            "description": "Server error"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
-      }
-    },
-    "/api/figma/generate_flowchart": {
-      "post": {
-        "operationId": "post_api_figma_generate_flowchart",
-        "summary": "POST /api/figma/generate Generate a flowchart/diagram using Figma/Mermaid",
-        "tags": [
-          "figma"
         ],
         "responses": {
           "200": {

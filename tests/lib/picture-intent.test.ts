@@ -1,12 +1,13 @@
 import { describe, expect, it, vi } from "vitest"
 import type { PictureVerdict } from "@/lib/api"
+import { answeredPiece, besidePiece } from "@/lib/chat/cloud-pieces"
 import { codeWordsMeanPicture, readPictureTurn } from "@/lib/chat/picture-intent"
 
 const drawn = { id: "a1", role: "ASSISTANT", content: "", files: [{ type: "image", fileId: "gato-1", url: "/uploads/gato.png" }] }
 const said = (content: string, role = "USER") => ({ id: content, role, content })
 
 /** `says` is what the picked model answers; null when it did not. */
-async function read(text: string, { messages = [], says = null, ...turn }: { messages?: any[]; says?: PictureVerdict | null; repliedId?: string; attachedIds?: string[] } = {}) {
+async function read(text: string, { messages = [], says = null, ...turn }: { messages?: any[]; says?: PictureVerdict | null; repliedId?: string; attachedIds?: string[]; withFiles?: boolean } = {}) {
   const ask = vi.fn(async () => says)
   const verdict = await readPictureTurn(text, { messages, attachedIds: [], ask, ...turn })
   return { verdict, asked: ask.mock.calls.length > 0 }
@@ -92,5 +93,65 @@ describe("words of programming beside a picture", () => {
       expect(beside(text), text).toBe(false)
       expect(beside(text, { files: [photo], messages: [] }), text).toBe(false)
     }
+  })
+})
+
+describe("a message beside a chart, a plan or a mini app", () => {
+  const chart = { id: "c1", role: "ASSISTANT", content: "**Ventas**", files: JSON.stringify([{ type: "viz", format: "mermaid", title: "Ventas", code: "graph TD" }]) }
+  const app = { id: "m1", role: "ASSISTANT", content: "**Notas**", files: [{ type: "artifact", title: "Notas", jsx: "const App = 1" }] }
+
+  it("follows the picked model", async () => {
+    const change: PictureVerdict = { kind: "change", pictureId: null, piece: "viz" }
+    expect(await read("cámbiale el color a rojo", { messages: [chart], says: change })).toEqual({ verdict: change, asked: true })
+    expect((await read("gracias", { messages: [chart] })).asked).toBe(false)
+  })
+
+  it("decides by the words when the model does not answer", async () => {
+    const verdict = async (text: string, turn: Parameters<typeof read>[1] = { messages: [chart] }) => (await read(text, turn)).verdict
+    for (const text of ["cámbiale el color a rojo", "agrega abril con 30", "ordénalo de mayor a menor", "ponle título en inglés", "más grande", "quita febrero", "hazlo circular", "quiero que las barras sean moradas", "¿puedes agregar abril con 30?", "conviértelo en líneas"]) {
+      expect(await verdict(text), text).toEqual({ kind: "change", piece: "viz" })
+    }
+    for (const text of ["¿cuál es el mes con más ventas?", "ahora explícame qué es un KPI", "¿por qué bajó en marzo?"]) {
+      expect(await verdict(text), text).toEqual({ kind: "words", piece: "viz" })
+    }
+    // Left to the ordinary way of a message.
+    for (const text of ["hazme un chiste", "ahora uno de los gastos", "haz un organigrama de la empresa"]) expect(await verdict(text), text).toBeNull()
+    expect(await verdict("dibuja un gato")).toEqual({ kind: "draw" })
+    expect((await verdict("agrega un botón para borrar", { messages: [app] }))?.piece).toBe("artifact")
+  })
+
+  it("the newest of the two is in view, and files are for a new one", async () => {
+    expect((await read("ahora en azul", { messages: [drawn, chart] })).verdict).toEqual({ kind: "change", piece: "viz" })
+    expect((await read("ahora en azul", { messages: [chart, drawn] })).verdict).toEqual({ kind: "edit", pictureId: "gato-1" })
+    expect((await read("ahora con estos datos", { messages: [chart], withFiles: true })).asked).toBe(false)
+  })
+
+  it("goes to whoever makes it", () => {
+    const beside = (kind: PictureVerdict["kind"]) => ({ kind, piece: "plan" as const })
+    expect(besidePiece("text", beside("change"))).toBe("plan")
+    expect(besidePiece("viz", beside("change"))).toBe("plan")
+    expect(besidePiece("text", beside("another"))).toBe("plan")
+    expect(besidePiece("viz", beside("another"))).toBe("viz")
+    expect(besidePiece("webdev", beside("another"))).toBe("webdev")
+    // «ahora explícame qué es un KPI» looks like one more chart; a calculation or a file are still what they are.
+    expect(besidePiece("viz", beside("words"))).toBe("text")
+    expect(besidePiece("math", beside("words"))).toBe("math")
+    expect(besidePiece("doc", beside("words"))).toBe("doc")
+    // Without one in view nothing changes.
+    expect(besidePiece("viz", { kind: "words" })).toBe("viz")
+    expect(besidePiece("viz", null)).toBe("viz")
+  })
+
+  it("knows what an answer was, also when it failed", () => {
+    expect(answeredPiece(chart)).toBe("viz")
+    expect(answeredPiece({ content: "GPT 6 Luna no pudo responder", metadata: { source: "agent-task", kind: "plan", status: "error" } })).toBe("plan")
+    expect(answeredPiece({ content: "$$4$$", metadata: JSON.stringify({ source: "agent-task", kind: "math" }) })).toBe("math")
+    for (const other of [drawn, undefined, { metadata: { kind: "clarification" } }, { metadata: { kind: "music" } }]) expect(answeredPiece(other)).toBeNull()
+  })
+
+  it("words of programming may be about the app in view", () => {
+    const beside = { replied: false, files: [], messages: [app], hasProject: false }
+    expect(codeWordsMeanPicture("cambia el nombre de la app", beside)).toBe(true)
+    expect(codeWordsMeanPicture("cambia el nombre de la app", { ...beside, messages: [] })).toBe(false)
   })
 })

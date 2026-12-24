@@ -61,7 +61,7 @@ function inferFamilyProvider(name?: string): string {
   if (m.startsWith("muse-") || m.startsWith("llama-4")) return "Meta"
   if (looksLikeLocalCustomModel(name)) return "Custom"
   if (/deepseek-v4/.test(m)) return "DeepSeek"
-  if ((m.startsWith("openai/") && !m.includes("gpt-oss")) || /^(gpt-[45]|o1\b|o3\b|o4-)/.test(m)) {
+  if ((m.startsWith("openai/") && !m.includes("gpt-oss")) || /^(gpt-[4-9]|o1\b|o3\b|o4-)/.test(m)) {
     return "OpenAI"
   }
   return ""

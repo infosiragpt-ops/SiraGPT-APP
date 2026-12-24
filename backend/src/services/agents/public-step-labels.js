@@ -57,6 +57,20 @@ const labels = new Map([
   ['Procesando solicitud...', 'start'],
   ['Transcripción de archivos', 'prepare'],
   ['Traducción', 'edit'],
+  ['Generando audio', 'create'],
+  ['Audio generado', 'create'],
+  ['Componiendo música', 'create'],
+  ['Música generada', 'create'],
+  ['Creando la página web', 'create'],
+  ['Página web creada', 'create'],
+  ['Dibujando el gráfico', 'create'],
+  ['Gráfico listo', 'create'],
+  ['Resolviendo el cálculo', 'analysis'],
+  ['Cálculo resuelto', 'analysis'],
+  ['Dibujando el plano', 'create'],
+  ['Plano listo', 'create'],
+  ['Creando la mini app', 'create'],
+  ['Mini app lista', 'create'],
 ]);
 
 /** @param {string} label */

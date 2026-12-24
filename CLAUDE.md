@@ -3969,3 +3969,48 @@ nuevo esperaba hasta 4 min y terminaba en una segunda entrega.
   `tests/lib/media-delivery-refresh.test.ts` (copias), `tests/chat-background-transcription-stop-source.test.ts`, casos nuevos en
   `backend/tests/media-batch.test.js` (rama del runner con la entrega abierta) y
   `tests/chat-composer-files.test.ts` (enrutado al lote pendiente).
+
+## Voz, música y página web siguen en la nube (added 2026-12-24)
+
+Pedido de Luis: «absolutamente todas las tareas se deben trabajar en la nube». Una voz, una canción o una página web solo
+existía mientras la página que la pidió seguía abierta: cerrarla o recargar la perdía (y podía cobrarse).
+- **`backend/src/services/agents/direct-task.js`** (`startDirectTask`): la pregunta y una tarjeta «Generando audio /
+  Componiendo música / Creando la página web» se guardan primero, la petición responde 202 con ese recibo y el trabajo
+  sigue en el servidor. Es una tarea normal (mismo almacén, eventos, Detener, límite de 3 por persona y mensajes) de un
+  solo paso, sin bucle del agente. La respuesta se guarda antes de anunciar el final; uso y título, una vez y solo tras un
+  éxito guardado. Tope de 20 min (`E_TIMEOUT`). Un reinicio deja terminar 3 s lo que casi está y cierra el resto con su
+  motivo (`E_SERVER_RESTART`, paso `direct_tasks_close` del apagado): no se retoma, porque sería pagar otra vez.
+- **Rutas** (`/generate-speech`, `/generate-music`, `/generate-webdev`): eso ocurre con `background: true`. Sin él
+  responden como antes, para una pestaña de una versión anterior. La misma petición repetida recibe la misma tarea.
+- **Página web**: la hace y la corrige el modelo elegido. El navegador mandaba siempre `provider: 'DeepSeek'`, así que un
+  GPT elegido se pedía a DeepSeek; `lib/chat/catalog-model.ts` tampoco reconocía GPT-6 como OpenAI. Si el modelo no puede
+  responder, sus propias palabras son la respuesta. Casi todo pedido de web o app («crea una app…», «hazme una
+  landing…») va antes al trabajo de código del chat (`detectCodingIntent`); aquí llega el resto («crea el html de…»).
+- **Navegador** (`makeInCloud`, `lib/chat/cloud-task.ts`): la pregunta y la tarjeta se ven al enviar; al llegar el recibo
+  toman los ids guardados y el chat sigue la tarea igual que tras recargar o en otro dispositivo. Detener nunca corta la
+  petición de salida: cancela la tarea que devuelve. Sin modelo de voz o de música activo, el texto vuelve al cuadro.
+- Tests: `backend/tests/direct-task-http.test.js`, `tests/lib/cloud-task.test.ts`,
+  `tests/components/queued-generation-attachments.test.tsx`, `e2e/chat-media-preview-players.spec.ts`.
+
+### Gráficos, cálculos, planos y mini apps (added 2026-12-24)
+
+Se hacían dentro de la petición de la página y solo con el texto del mensaje: «haz un gráfico con esos datos» salía con
+datos inventados y «cámbiale el color a rojo» no llegaba al gráfico.
+- **`agents/piece-task.js`** (`launchPiece('viz' | 'math' | 'plan' | 'artifact')`): una tarea del chat como las de arriba, en
+  `/api/viz/generate`, `/api/math/solve`, `/api/plan/generate` y `/api/artifact/generate`. Una pestaña anterior recibe 409
+  `page_outdated`. `/api/plan/generate` sin `chatId` sigue atendiendo a la página `/plan`.
+- **`chat-pieces.js`** (puro, también lo usa el navegador): el generador recibe la conversación (8 mensajes con sus
+  documentos, hasta 40.000 caracteres o un tercio de la ventana del modelo) y el JSON de lo que está a la vista. Un cambio
+  devuelve ese mismo JSON con solo lo pedido distinto. El chat también lee los datos de un gráfico cuando le preguntan por él.
+- **Qué quiere el mensaje**: lo decide el juez de imágenes (`POST /api/ai/intent/picture`). Junto a una pieza responde
+  también `change` o `another`; sin respuesta decide la regla (`ordersChange`). Una pregunta editada se lee con lo que había
+  antes de ella (`questionId` → `readChat({ before })`).
+- **«Reintentar»** hace la misma pieza y editar su pregunta la vuelve a leer: `metadata.kind` dice qué era, también si falló.
+- `completeStructured` ya no recibe `maxTokens`: 16.000, o el límite del modelo si es menor. Con 4.000, un modelo que piensa
+  dejaba el gráfico a medias.
+- La vista baja sola cuando llega lo hecho en la nube, salvo que la persona haya subido a leer.
+- Ya no existen `/api/ai/generate-chart` ni `/api/figma/*` (con `figma-service.js`): usaban siempre su propio modelo. Los
+  diagramas guardados con tipo `figma` se siguen viendo.
+- Tests: `backend/tests/{chat-pieces,direct-task-http,picture-judge,math-viz-generation}.test.js`,
+  `tests/lib/picture-intent.test.ts`, `tests/components/queued-generation-attachments.test.tsx`,
+  `e2e/chat-media-preview-players.spec.ts`.

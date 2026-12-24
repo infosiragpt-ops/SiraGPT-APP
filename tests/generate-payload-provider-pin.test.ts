@@ -69,6 +69,9 @@ describe("generate payload keeps the selected catalog model", () => {
     assert.match(apiSource, /\/ai\/generate-video/)
     assert.match(apiSource, /\/ai\/generate-speech/)
     assert.match(apiSource, /\/ai\/generate-music/)
+    // A web page used to go to DeepSeek whatever model was picked.
+    assert.match(apiSource, /'\/ai\/generate-webdev'[^]{0,160}pinGenerateRequest\(\{ \.\.\.data/)
+    assert.equal(pinGenerateRequest({ model: "gpt-6-luna", provider: "DeepSeek" }).provider, "OpenAI")
   })
 
   it("does not let a leftover Kimi provider steal Claude or Grok", () => {

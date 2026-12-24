@@ -41,6 +41,8 @@ const projectList = (list, keys) => array(list).map(item => fields(item, keys));
 
 function publicArtifact(item) {
   const result = fields(item, 'id filename mime format category kind durationSeconds sizeBytes downloadUrl sourceFileId');
+  // The player of a voice or a song names the engine the person chose.
+  if (item?.category === 'audio') Object.assign(result, fields(item, 'model'));
   if (item?.documentVersion) result.documentVersion = fields(item.documentVersion, 'id version sourceFileId');
   if (item?.validation) result.validation = fields(item.validation, 'ok passed status score pages rows sheets slides');
   return result;
@@ -52,7 +54,7 @@ function publicTaskMetadata(input) {
     try { row = JSON.parse(input); } catch { return input; }
   }
   if (row?.source !== 'agent-task') return input;
-  const result = fields(row, 'source taskId displayGoal status updatedAt errorCode pickedModelUnavailable ' +
+  const result = fields(row, 'source kind taskId displayGoal status updatedAt errorCode pickedModelUnavailable ' +
     'mediaDeliveryAmended mediaDeliveryHandoff mediaDeliveryCopy imageVision generatedPairEdit ' +
     'recentArtifactEdit sourcePreservingEdit clarification sourceWords usefulWords bibliographyRows');
   if (row.stoppedReason) result.stoppedReason = stopCode(row.stoppedReason);
@@ -101,6 +103,13 @@ const allowedErrors = {
   E_HISTORY_UNAVAILABLE: 'No se pudo leer el historial de la conversación.',
   E_TASK_CONTEXT_CHANGED: 'La conversación cambió. Revisa los últimos mensajes antes de volver a intentarlo.',
   E_MESSAGE_PERSISTENCE: 'No se pudo confirmar el guardado del mensaje.',
+  E_SERVER_RESTART: 'El servidor se reinició antes de terminar. Vuelve a enviarlo.',
+  E_VOICE: 'No se pudo generar el audio. Intenta de nuevo en unos segundos.',
+  E_VOICE_BUSY: 'Sira Voz está ocupado con otra generación. Intenta de nuevo en unos segundos.',
+  E_MUSIC: 'No se pudo generar la música. Intenta de nuevo en unos segundos.',
+  E_MUSIC_CREDITS: 'No hay créditos suficientes para una pista de esta duración. Prueba con una más corta.',
+  E_MUSIC_MODEL: 'El modelo de música elegido no está disponible. Elige otro y vuelve a intentarlo.',
+  E_WEB_PAGE: 'No se pudo crear la página web. Intenta de nuevo en unos segundos.',
 };
 
 function taskError(message, code) {

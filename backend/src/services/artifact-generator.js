@@ -20,23 +20,7 @@
  * artifact cannot reach the parent's cookies / localStorage / DOM).
  */
 
-const OpenAI = require('openai');
-
-function clientForModel(modelName) {
-  if (!modelName) return { provider: 'OpenAI', client: new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) };
-  const m = String(modelName);
-  if (/^deepseek-(v\d|chat|reasoner)/i.test(m.trim())) {
-    return { provider: 'DeepSeek', client: new OpenAI({ apiKey: process.env.DEEPSEEK_API_KEY, baseURL: 'https://api.deepseek.com' }) };
-  }
-  if (/^(anthropic|x-ai|openrouter|meta-llama|deepseek|mistralai|qwen|z-ai|google|moonshotai)\//i.test(m)
-      || m.includes('/gpt-oss')) {
-    return { provider: 'OpenRouter', client: new OpenAI({ apiKey: process.env.OPENROUTER_API_KEY, baseURL: 'https://openrouter.ai/api/v1' }) };
-  }
-  if (m.includes('gemini')) {
-    return { provider: 'Gemini', client: new OpenAI({ apiKey: process.env.GEMINI_API_KEY, baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/' }) };
-  }
-  return { provider: 'OpenAI', client: new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) };
-}
+const { completeStructured } = require('./ai/structured-generation');
 
 const SYSTEM_PROMPT = `You are a senior frontend engineer producing interactive React ARTIFACTS for the siraGPT chat.
 
@@ -96,79 +80,18 @@ Typical patterns for common asks:
 
 Return exactly ONE JSON object with the three fields. The jsx field must be a JSON-escaped string (newlines as \\n). Keep jsx under 250 lines.`;
 
-function extractJson(raw) {
-  if (!raw) throw new Error('empty');
-  const tries = [raw];
-  const stripped = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
-  tries.push(stripped);
-  const i = stripped.indexOf('{');
-  const j = stripped.lastIndexOf('}');
-  if (i >= 0 && j > i) tries.push(stripped.slice(i, j + 1));
-  let lastErr;
-  for (const t of tries) { try { return JSON.parse(t); } catch (e) { lastErr = e; } }
-  throw new Error(`JSON parse failed: ${lastErr?.message}`);
-}
+/** Something the page can open: it draws the component named App. */
+const validateArtifact = ({ title, explanation, jsx }) => typeof title === 'string' && Boolean(title.trim())
+  && (explanation === undefined || typeof explanation === 'string')
+  && typeof jsx === 'string' && /\b(?:const|let|var|function|class)\s+App\b/.test(jsx);
 
-async function callLlm({ prompt, model, signal }) {
-  const routed = clientForModel(model);
-  if (!routed.client) throw new Error(`artifact-generator: no API key for "${model}"`);
-  const callModel = async (useJsonMode) => {
-    const params = {
-      model: model || 'gpt-4o',
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: prompt },
-      ],
-      temperature: 0.3,
-      max_tokens: 6000,
-    };
-    if (useJsonMode && routed.provider !== 'Gemini') params.response_format = { type: 'json_object' };
-    return routed.client.chat.completions.create(params, { signal });
+async function generateArtifact({ prompt, model, signal, clientOptions }) {
+  const { title, explanation = '', jsx } = await completeStructured({ prompt, model, signal, clientOptions,
+    systemPrompt: SYSTEM_PROMPT, temperature: 0.3, validate: validateArtifact });
+  return {
+    content: [`**${title}**`, explanation].filter(Boolean).join('\n\n'),
+    file: { type: 'artifact', runtime: 'react', title, explanation, jsx },
   };
-  let resp;
-  try { resp = await callModel(true); }
-  catch (err) {
-    if (/response_format|json_object|invalid.*param/i.test(err?.message || '')) resp = await callModel(false);
-    else throw err;
-  }
-  return extractJson(resp.choices?.[0]?.message?.content || '');
 }
 
-function buildArtefact(parsed) {
-  const file = {
-    type: 'artifact',
-    runtime: 'react',
-    title: parsed.title || 'Artefacto interactivo',
-    explanation: parsed.explanation || '',
-    jsx: parsed.jsx || '',
-  };
-  const content = [
-    `**${parsed.title || 'Artefacto interactivo'}**`,
-    '',
-    parsed.explanation || '',
-  ].filter(Boolean).join('\n');
-  return { content, file };
-}
-
-async function generateArtifact({ prompt, model, signal }) {
-  const parsed = await callLlm({ prompt, model, signal });
-  return { parsed, ...buildArtefact(parsed) };
-}
-
-async function* streamArtifact({ prompt, model, signal }) {
-  yield { type: 'stage', label: 'Diseñando el componente', pct: 8 };
-  let parsed;
-  try {
-    yield { type: 'stage', label: 'Generando JSX', pct: 30 };
-    parsed = await callLlm({ prompt, model, signal });
-  } catch (err) {
-    if (err?.name === 'AbortError') { yield { type: 'error', error: 'aborted' }; return; }
-    yield { type: 'error', error: err?.message || 'LLM failed' };
-    return;
-  }
-  yield { type: 'stage', label: 'Empaquetando artefacto', pct: 88 };
-  const { content, file } = buildArtefact(parsed);
-  yield { type: 'final', content, file };
-}
-
-module.exports = { generateArtifact, streamArtifact, clientForModel };
+module.exports = { generateArtifact };

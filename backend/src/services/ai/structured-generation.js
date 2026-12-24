@@ -7,6 +7,12 @@ const { stripUnsupportedSampling } = require('./openai-sampling-params');
 const { stripCodeFence, sliceJsonSpan } = require('../ai-product-os/json-repair');
 const { failureCauseFor, buildFailureMessage } = require('./billing-failover');
 const { resolveAnthropicEffortControls } = require('../providers/anthropic-effort');
+const { getCompletionLimit } = require('../context-window');
+
+// Room for a model that thinks before it answers: its thoughts count too, and
+// with a smaller limit they ended in half a chart. A larger one makes the
+// Anthropic SDK demand a stream.
+const ANSWER_ROOM = 16_000;
 
 function outputError() {
   const error = new Error('El modelo devolvió una respuesta con formato inválido. Inténtalo de nuevo.');
@@ -14,7 +20,8 @@ function outputError() {
   return error;
 }
 
-function publicGenerationError(error, signal) {
+/** @param {string} [modelLabel] the name the person reads for the model they chose */
+function publicGenerationError(error, signal, modelLabel = '') {
   if (signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') {
     return { code: 'E_CANCELLED', error: 'Solicitud cancelada.' };
   }
@@ -23,7 +30,7 @@ function publicGenerationError(error, signal) {
   const reason = error?.code === 'PROVIDER_CONNECTION_UNAVAILABLE' ? 'unconfigured' : failureCauseFor(error);
   return {
     code: reason === 'billing' || reason === 'rate_limit' ? 'E_QUOTA' : 'E_PROVIDER',
-    error: buildFailureMessage({ reason }) || 'El modelo elegido no pudo responder. Inténtalo de nuevo o elige otro modelo.',
+    error: buildFailureMessage({ modelLabel, reason }) || `${modelLabel || 'El modelo elegido'} no pudo responder. Inténtalo de nuevo o elige otro modelo.`,
   };
 }
 
@@ -85,9 +92,10 @@ function parseStructuredObject(raw) {
   return value;
 }
 
-async function completeStructured({ model, prompt, systemPrompt, temperature, maxTokens, signal, validate, clientOptions }) {
+async function completeStructured({ model, prompt, systemPrompt, temperature, signal, validate, clientOptions }) {
   signal?.throwIfAborted();
   const routed = clientForModel(model, clientOptions);
+  const maxTokens = Math.min(ANSWER_ROOM, getCompletionLimit(routed.model));
   const params = {
     model: routed.model,
     messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
