@@ -700,3 +700,10 @@ test('round three: a question followed by an order keeps the order', () => {
   const about = brief('¿cómo agregar diapositivas en PowerPoint?', { recentTurns: deckTurns, priorArtifact: deck });
   assert.doesNotMatch(rb.buildRequestBriefPromptBlock(about), /Modifícalo/);
 });
+
+test('a picture brought back from the chat is never the base of a new one unless the message says so', () => {
+  const photo = { id: 'p1', originalName: 'gato.png', mimeType: 'image/png' };
+  const block = (attachment) => rb.buildRequestBriefPromptBlock(brief('escribe un cuento de un gato y dibuja al gato', { attachments: [attachment] }));
+  assert.match(block({ ...photo, fromChat: true }), /la imagen que ya está en este chat \(«gato\.png»\)\. Si el mensaje pide además una imagen NUEVA, no la hagas a partir de esa/);
+  assert.match(block(photo), /el archivo adjunto «gato\.png»/);
+});

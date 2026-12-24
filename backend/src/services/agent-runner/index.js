@@ -24,6 +24,8 @@ const { composeAbortSignals, throwIfAborted } = require('../../utils/abort-signa
 const { isReadOnlyDocumentReview } = require('../document-editing/review-intent');
 const { fileConversionTarget } = require('./conversion-intent');
 const { isNaturalCreateRequest, asksForDocumentPart, requestedCreateFormat } = require('./create-intent');
+const { WORK_RE, onlyTells, asksForWords, worksOnFile } = require('./file-work');
+const { meantWords } = require('../meant-words');
 const { buildAgentRunnerPrompt } = require('./prompt');
 const { conversationContextMessage } = require('./conversation-context');
 const { prepareTurnSources, readTurnContext, inputFailure } = require('./turn-sources');
@@ -319,10 +321,15 @@ const CREATE_DECK_PHRASE_RE = /\b(?:quiero|necesito|requiero|quisiera|me\s+gusta
 const SANDBOX_FILE_NOUN_RE = /(?<![\p{L}\d])(?:\.?(?:dxf|stl|epub|kmz|kml|gpx|midi|odt|ods|odp|rtf|ics|parquet|sqlite)|\.mid|autocad|plano(?:s)?\s+(?:en\s+)?(?:cad|dxf)|modelos?\s+3d|impresi[oó]n\s+3d|libros?\s+electr[oó]nicos?|e-?books?|c[oó]digos?\s+qr|qr\s+codes?|c[oó]digos?\s+de\s+barras|barcodes?)(?![\p{L}\d])/iu;
 const SANDBOX_FILE_VERB_RE = /\b(?:dame|exporta|exportalo|expórtalo|genera|generalo|genéralo|convierte|conviertelo|conviértelo|dibuja|dibujame|dibújame|modela|modelame|modélame|give\s+me|export|generate|draw)\b/i;
 
+/** Office formats the chat already has a file of: «hacer la ppt con fondo azul» changes that deck, and without one asks for a new deck. */
+function officeFormatsOf(files, priorFormat = null) {
+  return [...(Array.isArray(files) ? files : []).map((file) => officeFamily(file?.name || file?.originalName || file?.filename)), officeFamily(priorFormat)].filter(Boolean);
+}
+
 /** A new document asked for with the imperative list or in everyday words. */
-function asksForNewDocument(text) {
+function asksForNewDocument(text, existing = []) {
   const t = String(text || '');
-  return CREATE_DOC_RE.test(t) || isNaturalCreateRequest(t);
+  return CREATE_DOC_RE.test(t) || isNaturalCreateRequest(t, existing);
 }
 
 /**
@@ -331,10 +338,10 @@ function asksForNewDocument(text) {
  * «me haces un word con…», «ppt de la célula»), or a creation verb + a file
  * format only the sandbox produces («hazme un plano en DXF»).
  */
-function isCreateDocumentRequest(text) {
+function isCreateDocumentRequest(text, existing = []) {
   const t = String(text || '');
-  if (isNaturalCreateRequest(t)) return true;
-  if (CREATE_DOC_RE.test(t) && DOC_NOUN_RE.test(t)) return true;
+  if (isNaturalCreateRequest(t, existing)) return true;
+  if (CREATE_DOC_RE.test(t) && DOC_NOUN_RE.test(t) && !asksForWords(t)) return true;
   if (CREATE_DECK_VERB_RE.test(t) && DECK_NOUN_RE.test(t)) return true;
   if (isSandboxFileRequest(t)) return true;
   return CREATE_DECK_PHRASE_RE.test(t);
@@ -376,6 +383,7 @@ function previewRendered(preview) {
 }
 
 const STYLE_EDIT_RE = /\b(ponlas?|p[ií]ntalas?|colorea|uniformisa|uniformiza|c[aá]mbialas|cambia(?:rles)?|fondo|hex)\b/i;
+const COLOR_ORDER_RE = /\b(?:ponlas?|pintalas?|colorea|uniformi[sz]a|cambialas|cambia(?:r|rle|rles|le|s|r?la)?)\b/;
 // Any named color from the shared palette (naranja, turquesa, dorado, …),
 // the word "color", or a #hex — kept in sync with tools.NAMED_COLORS so a
 // style follow-up in ANY color routes into the runner.
@@ -383,7 +391,6 @@ const COLOR_WORD_RE = new RegExp(
   `\\b(color|${Object.keys(NAMED_COLORS).join('|')})\\b|#[0-9a-fA-F]{6}`,
   'i',
 );
-const WORK_RE = /\b(crea|creame|créame|genera|hazme|arma|diseña|make|create|edita|modifica|cambia|pon|ponle|ponme|coloca|ponlas|p[ií]ntalas|uniformi[sz]a|agrega|añade|anade|corrige|arregla|fondo|hex|inserta|reemplaza|borra|elimina)\b/i;
 // The deterministic paint fast path recolors EVERY slide background. It only
 // fits «ponlas todas rosadas» / «cambia el fondo a #1E3A8A»: «Mueve la nota
 // 2 mm a la derecha y ponla verde» painted all three slides green and never
@@ -391,6 +398,22 @@ const WORK_RE = /\b(crea|creame|créame|genera|hazme|arma|diseña|make|create|ed
 // goes to the loop, which edits that shape.
 const SLIDE_BACKGROUND_RE = /\b(fondos?|background|ponlas|p[ií]ntalas|c[aá]mbialas|col[oó]realas|uniformi[sz]a\w*|todas)\b/i;
 const SHAPE_TARGET_RE = /\b(notas?|cuadros?|recuadros?|t[ií]tulos?|subt[ií]tulos?|textos?|formas?|flechas?|celdas?|tablas?|im[aá]gen(?:es)?|logos?|letras?|fuentes?|bordes?|l[ií]neas?|[ií]conos?|gr[aá]fic[ao]s?|charts?|series?|barras?|columnas?|leyendas?|ejes?|botones|bot[oó]n|palabras?|frases?|mueve|mover|mu[eé]vela|desplaza\w*)\b|\d+(?:[.,]\d+)?\s*(?:mm|cm|pt|px)\b/i;
+// «con fondo azul», «quiero el fondo negro», «que el fondo sea blanco». «El
+// fondo del mar es azul» and «¿qué color de fondo uso?» only name one.
+const BACKGROUND_WISH_RE = new RegExp(
+  '^(?:(?:y|e|ahora|mejor|pero|ok|por favor|porfa\\w*|tambien|ya|dale|hola|oye|si|tod[oa]s?|las?|los|diapositivas?|laminas?|hojas?|paginas?)[\\s,]+)*'
+  + '(?:(?:quiero|quisiera|prefiero|necesito|me gustaria|hazl[ao]s?|ponl[aeo]s?|pon|poner|usa|aplica|dale|dejal[ao]s?|que|con|en|tenga|lleve|vaya)\\s+)*'
+  + '(?:(?:el|los|un|su|sus|mi)\\s+)?(?:color\\s+(?:de\\s+)?)?fondos?'
+  + '(?:\\s+(?:sean?|queden?|esten?|vaya|tenga|en|de|a|color|todo|mas|bien|un|otro|general)){0,5}\\s+(?!del?\\b)',
+);
+/** «ponlas todas rosadas», «con fondo azul»: another color for a file. */
+function isColorChange(text) {
+  const t = normalizeIntentText(text);
+  if (!COLOR_WORD_RE.test(t) || onlyTells(text)) return false;
+  if (COLOR_ORDER_RE.test(t)) return true;
+  const wish = BACKGROUND_WISH_RE.exec(t);
+  return Boolean(wish) && COLOR_WORD_RE.test(t.slice(wish[0].length).split(' ')[0]);
+}
 function isSlideBackgroundColorRequest(text) {
   const t = String(text || '');
   return SLIDE_BACKGROUND_RE.test(t) && !SHAPE_TARGET_RE.test(t);
@@ -500,9 +523,9 @@ function officeFamily(format) {
 
 // Which Office file the words of the request name. «libro» alone is a book:
 // only «libro de Excel / de cálculo» is a workbook.
-const DECK_REF_RE = /\b(ppt|pptx|ppts|powerpoint|power\s+point|presentacion(?:es)?|diapositivas?|laminas?|slides?|deck|presentation)\b|\S+\.(?:pptx?|pptm|potx)\b/;
-const SHEET_REF_RE = /\b(excel|xlsx|hoja\s+de\s+calculo|planilla|libro\s+de\s+(?:excel|calculo)|spreadsheet|workbook)\b|\S+\.(?:xlsx?|xlsm|xltx)\b/;
-const WORD_REF_RE = /\b(word|docx)\b|\S+\.(?:docx?|docm|dotx)\b/;
+const DECK_REF_RE = /\b(ppt|pptx|ppts|powerpoint|power\s+point|presentacion(?:es)?|diapositivas?|laminas?|slides?|deck|presentation)\b|\S\.(?:pptx?|pptm|potx)\b/;
+const SHEET_REF_RE = /\b(excel|xlsx|hoja\s+de\s+calculo|planilla|libro\s+de\s+(?:excel|calculo)|spreadsheet|workbook)\b|\S\.(?:xlsx?|xlsm|xltx)\b/;
+const WORD_REF_RE = /\b(word|docx)\b|\S\.(?:docx?|docm|dotx)\b/;
 const GENERIC_DOC_REF_RE = /\b(documento|informe|reporte|archivo|pdf|document|report|file)\b/;
 function officeFormatNamedIn(normalized) {
   const t = String(normalized || '');
@@ -628,7 +651,7 @@ const RESEARCH_DESIGN_RE = /\bdisen[oa]s?\s+(?:metodologic\w*|de\s+(?:la\s+)?inv
 const NON_DOC_OBJECT_RE = /\b(?:tu|su|la|esta|esa)\s+(?:respuesta|explicacion|mensaje|resumen|contestacion)\b/;
 // Code/web targets belong to the coding/software paths, not the office runner.
 const SOFTWARE_TARGET_RE = /\b(?:codigo|code|pagina\s+web|sitio\s+web|web|landing|app|aplicacion|componente|interfaz|frontend|backend|api|repo|repositorio|html|css|script|python)\b/;
-const OFFICE_DOC_REF_RE = /\b(ppt|pptx|ppts|powerpoint|presentacion(?:es)?|diapositivas?|laminas?|slides?|deck|word|docx|documento|informe|excel|xlsx|hoja\s+de\s+calculo|planilla|libro\s+de\s+(?:excel|calculo)|pdf|presentation|document|report|spreadsheet|workbook)\b|\S+\.(?:pptx?|docx?|xlsx?|pdf)\b/;
+const OFFICE_DOC_REF_RE = /\b(ppt|pptx|ppts|powerpoint|presentacion(?:es)?|diapositivas?|laminas?|slides?|deck|word|docx|documento|informe|excel|xlsx|hoja\s+de\s+calculo|planilla|libro\s+de\s+(?:excel|calculo)|pdf|presentation|document|report|spreadsheet|workbook)\b|\S\.(?:pptx?|docx?|xlsx?|pdf)\b/;
 const SAME_DOC_CUE_RE = /\b(?:la|el|esta|este|esa|ese|en\s+la|en\s+el)\s+mism[oa]s?\b|##\s*\S+\.(?:pptx?|docx?|xlsx?|pdf)\b/;
 const FOLLOWUP_EDIT_VERB_RE = /\b(agreg\w*|anad\w*|insert\w*|modific\w*|quit\w*|actualiz\w*|complet\w*|incorpor\w*|incluy\w*|incluir\w*|sac\w*le|sacal[ao]s?|elimin\w*|borr\w*|reemplaz\w*|sustitu\w*|corrig\w*|correg\w*|arregl\w*|edit\w*|ajust\w*)\b/;
 
@@ -728,7 +751,7 @@ function shouldRunAgentRunner({
   const documentFiles = (Array.isArray(files) ? files : []).filter((file) => !isImageFile(file));
   const hasFiles = documentFiles.length > 0
     || (Array.isArray(fileIds) && fileIds.length > 0);
-  const t = String(text || '');
+  const t = meantWords(text);
   // A request for software that converts documents still asks for code.
   // Reuse the chat's canonical classifier before looking at format nouns.
   if (require('../agents/software-build-intent').detectCodingIntent(t).active) return false;
@@ -750,7 +773,8 @@ function shouldRunAgentRunner({
   const designTarget = resolveDesignTarget(t, { priorArtifactFormat, files: documentFiles });
   const designClaim = (Boolean(designTarget) || hasFiles)
     && isDesignUpgradeRequest(t, { officeTarget: designTarget });
-  const work = WORK_RE.test(t)
+  const [officeFile = null] = officeFormatsOf(documentFiles, priorArtifactFormat);
+  const work = worksOnFile(t, { attached: hasFiles, format: officeFile })
     || isHighlightEdit(t)
     || isFollowupDocumentEdit(t)
     || (['pptx', 'xlsx'].includes(designTarget) && isChartDocumentEdit(t))
@@ -804,9 +828,9 @@ function isCreateOrStyleRunnerOnly(text, { imageTurn = false } = {}) {
     if (isSoftwareBuildRequest(t) && !isExplicitDocumentRequest(t)) return false;
   } catch (_) { /* classifier is local */ }
   if (isCreateDocumentRequest(t) || requestsSavExcelDelivery(t)) return true;
-  // Follow-ups like "ponlas todas de color rosado" with no new upload.
-  if (!imageTurn && STYLE_EDIT_RE.test(t) && COLOR_WORD_RE.test(t)) return true;
-  return false;
+  // Follow-ups like "ponlas todas de color rosado" with no new upload; never
+  // «¿por qué cambia de color el agua?».
+  return !imageTurn && isColorChange(t);
 }
 
 /**
@@ -1190,7 +1214,7 @@ async function collectValidOutputs(sandbox, onEvent = () => {}, editContext = {}
     // slides. Generation, redesign and ambiguous/multi-part edits stay strict.
     if (!audit.passed && editContext.isEdit
       && out.validation?.scope === 'requested_slide_title_and_unchanged_other_parts'
-      && !asksForNewDocument(editContext.instruction)
+      && !asksForNewDocument(editContext.instruction, officeFormatsOf(editContext.files))
       && !isDesignUpgradeRequest(editContext.instruction, { officeTarget: 'pptx' })) {
       const sources = (editContext.files || []).filter((file) => /\.pptx$/i.test(String(file.name || '')));
       const source = resolveOutputEditSource(out.name, sources);
@@ -1399,7 +1423,8 @@ async function runAgentRunner({
     }
     const verifying = verificationStart !== null;
     const reviewTargets = [];
-    const surgical = verifying || asksForNewDocument(task) ? null : trySurgicalPresentationFollowup({ instruction: task, files });
+    const existing = officeFormatsOf(files);
+    const surgical = verifying || asksForNewDocument(task, existing) ? null : trySurgicalPresentationFollowup({ instruction: task, files });
     if (surgical) return surgical;
     // This is an output-integrity gate, not the document-routing classifier:
     // same-format artifacts returned from an existing-file turn must contain
@@ -1417,7 +1442,7 @@ async function runAgentRunner({
     const editContext = { files, instruction: task,
       isEdit: !earlyTemplate.isTemplateFill
         && files.some((file) => Buffer.isBuffer(file?.buffer))
-        && (!asksForNewDocument(task) || SOURCE_COPY_RE.test(task) || changesAttached) };
+        && (!asksForNewDocument(task, existing) || SOURCE_COPY_RE.test(task) || changesAttached) };
     // Capacity queue progress (remote driver): one visible checkpoint when
     // the wait starts and another every ~10 s, so the user sees the turn is
     // alive instead of an instant «sandbox service 429» failure.
@@ -1551,7 +1576,7 @@ async function runAgentRunner({
       userId, chatId, instruction: task, prisma, memoryStore, mcpToolLoader, signal: abortScope.signal,
     });
     const pairEdit = require('../agents/generated-artifact-followup').isSavXlsxPairEditRequest(task);
-    const isCreateRequest = !pairEdit && !changesAttached && (isCreateDocumentRequest(task) || requestsSavExcelDelivery(task));
+    const isCreateRequest = !pairEdit && !changesAttached && (isCreateDocumentRequest(task, existing) || requestsSavExcelDelivery(task));
     let creatingNewFile = isCreateRequest && !SOURCE_COPY_RE.test(task);
     // ── Template fill: the attached .pptx/.potx/.docx/.dotx is the FORMAT ──
     // The deliverable is built ON it (prompt TEMPLATE WORKFLOW +
@@ -2113,7 +2138,7 @@ function prepareDelivery({ instruction, sourceFiles = [], run, completion, onEve
   if (!outputs.length || requestsSavExcelDelivery(instruction)) return { outputs };
   const sourceFormats = new Set(sourceFiles.filter(file => /\.(?:docx|xlsx|pptx)$/i.test(file.name)).map(file => officeFamily(file.name)));
   const editing = sourceFormats.size > 0 && (SOURCE_COPY_RE.test(instruction) ||
-    (!isCreateDocumentRequest(instruction) && (FOLLOWUP_EDIT_VERB_RE.test(normalizeIntentText(instruction))
+    (!isCreateDocumentRequest(instruction, [...sourceFormats]) && (FOLLOWUP_EDIT_VERB_RE.test(normalizeIntentText(instruction))
       || STYLE_EDIT_RE.test(instruction) || isDesignUpgradeRequest(instruction) || isScopedSlideMutation(instruction))));
   const selection = selectOfficeDelivery({
     instruction, sourceFiles, outputs, nodes: run.nodes,
@@ -2358,7 +2383,12 @@ function executeAgentRunnerTurn(params = {}) {
 }
 
 async function executeAgentRunnerTurnUnlocked(params = {}) {
-  const instruction = String(params.routingPrompt || params.instruction || '');
+  // «crea un excelente que…» asks for «un excel». The model reads the person's
+  // own words, and how a short request for a new file was understood.
+  const instruction = meantWords(params.routingPrompt || params.instruction);
+  const said = String(params.instruction || '');
+  const meant = said.length <= 600 && isCreateDocumentRequest(instruction) ? meantWords(said) : said;
+  params = { ...params, routingPrompt: instruction, instruction: meant === said ? params.instruction : `${said}\n\n(Probablemente quiso escribir: «${meant}»)` };
   // Without an LLM only the PAINT fast-path can deliver: a color plus a style
   // edit ("ponlas rosadas") or an attached/prior pptx to repaint. Creating a
   // NEW deck always requires the LLM (content must match the topic), so a

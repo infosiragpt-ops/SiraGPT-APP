@@ -132,11 +132,19 @@ test('everyday wordings of Word / Excel / PDF requests claim the runner with the
   }
 });
 
-test('a change of the deck in the chat, advice, code and a complaint are not requests for a new document', () => {
+test('the deck or the Word the chat already has is restyled; without one, the same words ask for a new one', () => {
+  for (const [phrase, format] of [
+    ['hacer las diapositivas con fondo azul', 'pptx'], ['puedes hacer la presentacion con fondo blanco', 'pptx'], ['hacer la ppt de la celula con fondo azul', 'pptx'], ['ppt de la celula ponle fondo azul', 'pptx'], ['ppt de la celula ponle imagenes', 'pptx'],
+    ['hacer la ppt con menos texto', 'pptx'], ['hacer el word con letra arial 12', 'docx'], ['hacer el word con normas apa 7', 'docx'],
+  ]) {
+    assert.equal(agentRunner.isCreateDocumentRequest(phrase, [format]), false, phrase);
+    assert.equal(agentRunner.isCreateDocumentRequest(phrase), true, `a new one: ${phrase}`);
+    assert.equal(agentRunner.isCreateDocumentRequest(phrase, [format === 'pptx' ? 'docx' : 'pptx']), true, `from the other file: ${phrase}`);
+  }
+});
+
+test('advice, code and a complaint are not requests for a new document', () => {
   for (const phrase of [
-    // the deck that exists, restyled or worked on
-    'hacer las diapositivas con fondo azul', 'puedes hacer la presentacion con fondo blanco', 'hacer la ppt de la celula con fondo azul', 'ppt de la celula ponle fondo azul', 'ppt de la celula ponle imagenes',
-    'hacer el word con letra arial 12', 'hacer el word con normas apa 7',
     'ppt de la celula no abre', 'ppt de la celula salio vacia', 'ppt de la celula donde esta',
     // an answer first
     'quiero hacer una ppt de la celula, dame ideas', 'necesito hacer una ppt sobre bullying, que temas pongo', 'quiero hacer una ppt pero antes dime que temas incluir', 'quiero hacer una ppt y no se por donde empezar',
