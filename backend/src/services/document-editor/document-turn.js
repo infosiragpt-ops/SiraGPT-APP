@@ -285,7 +285,35 @@ async function closeDocumentTurn(prisma, turn, code) {
   });
 }
 
+// The turns this process works on, by question: Stop and a restart reach them at once.
+const here = new Map();
+
+/** Keeps a claimed turn within reach. `abort(reason)` ends its work. Returns how to let it go. */
+function holdDocumentTurn(prisma, turn, abort) {
+  const held = { prisma, turn, abort };
+  here.set(turn.id, held);
+  return () => { if (here.get(turn.id) === held) here.delete(turn.id); };
+}
+
+/** Stop is already saved. End the work now instead of at its next progress write. */
+function abortDocumentTurn({ userId, chatId, streamId }) {
+  for (const { turn, abort } of here.values()) {
+    if (turn.userId === userId && turn.chatId === chatId && turn.streamId === streamId) abort('user');
+  }
+}
+
+/** A restart answers what it cuts, so nobody waits for the time limit. */
+async function closeDocumentTurns() {
+  const cut = [...here.values()];
+  await Promise.allSettled(cut.map(async ({ prisma, turn, abort }) => {
+    try { await closeDocumentTurn(prisma, turn, 'INTERRUPTED'); }
+    finally { abort('restart'); }
+  }));
+  return cut.length;
+}
+
 module.exports = {
   STOPPED_CREATION, requestFingerprint, documentWorkSignal, documentEditReceipt, completedDocumentRetry, claimDocumentTurn,
   commitDocumentReply, pendingDocumentEdit, updateDocumentTurn, closeDocumentTurn, readReply, displayFiles,
+  holdDocumentTurn, abortDocumentTurn, closeDocumentTurns,
 };

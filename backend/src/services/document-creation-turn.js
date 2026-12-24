@@ -14,9 +14,6 @@ const SYNC_MS = 2000;
 const SAVE_WAITS = [0, 250, 750, 2000, 5000];
 const TIMED_OUT = 'La creación tardó demasiado y la detuve. Vuelve a pedirlo o divide el pedido.';
 
-// Work of this process by question, so Stop and a restart reach it at once.
-const here = new Map();
-
 const submitted = body => ({ prompt: fingerprintBody(body) });
 
 /** What the chat already knows about this request, or null if it never started. */
@@ -80,7 +77,7 @@ function trackCreation(prisma, turn, { controller, trace }) {
   progress.unref?.();
   const wall = setTimeout(() => { timedOut = true; controller.abort(); }, BUDGET_MS);
   wall.unref?.();
-  here.set(turn.id, { prisma, turn, abort });
+  const letGo = turns.holdDocumentTurn(prisma, turn, abort);
 
   return {
     turn,
@@ -89,7 +86,7 @@ function trackCreation(prisma, turn, { controller, trace }) {
     release() {
       clearInterval(progress);
       clearTimeout(wall);
-      if (here.get(turn.id)?.turn === turn) here.delete(turn.id);
+      letGo();
     },
     /** Why the work was cut, in words for the chat. Null when it ran to its end. */
     cut() {
@@ -124,21 +121,4 @@ function trackCreation(prisma, turn, { controller, trace }) {
   };
 }
 
-/** Stop already answered in the chat. End the work now instead of at its next progress write. */
-function abortCreation({ userId, chatId, streamId }) {
-  for (const { turn, abort } of here.values()) {
-    if (turn.userId === userId && turn.chatId === chatId && turn.streamId === streamId) abort('user');
-  }
-}
-
-/** A restart answers what it cuts, so nobody waits for the time limit. */
-async function closeCreations() {
-  const cut = [...here.values()];
-  await Promise.allSettled(cut.map(async ({ prisma, turn, abort }) => {
-    try { await turns.closeDocumentTurn(prisma, turn, 'INTERRUPTED'); }
-    finally { abort('restart'); }
-  }));
-  return cut.length;
-}
-
-module.exports = { BUDGET_MS, readCreation, claimCreation, trackCreation, abortCreation, closeCreations };
+module.exports = { BUDGET_MS, readCreation, claimCreation, trackCreation };

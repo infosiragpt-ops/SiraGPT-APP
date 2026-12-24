@@ -226,6 +226,7 @@ async function runDubJob(ctx, input, options = {}) {
   }
   const srtPath = `${outputPath}.srt`;
   await fsPromises.writeFile(srtPath, srt || segmentsToSrt(dubSegments)).catch(() => {});
+  if (signal?.aborted) throw signal.reason; // stopped: its chat has been told
 
   const durationSeconds = segments.length ? Math.max(...segments.map((s) => Number(s.end) || 0)) : null;
   const voiceLabel = input.voiceLabel || (input.voiceProfileId ? 'tu voz clonada' : 'clonación automática de los hablantes originales');
@@ -343,6 +344,7 @@ async function runAudiobookJob(ctx, input, options = {}) {
   const filename = outputName('audiolibro', ext);
   const outputPath = path.join(audioDir, filename);
   await voiceStudio.downloadOutput(done.output, outputPath, { signal }, options);
+  if (signal?.aborted) throw signal.reason; // stopped: its chat has been told
   const stat = await fsPromises.stat(outputPath);
   const mime = format === 'mp3' ? 'audio/mpeg' : 'audio/mp4';
   const downloadUrl = `/api/elevenlabs/audio/${filename}`;

@@ -5,7 +5,7 @@ import JSZip from "jszip"
 import { fixture } from "./helpers/workspace-app"
 import { fixturePort } from "./helpers/fixture-listener"
 import { expect, test, type Page } from "@playwright/test"
-import { setup, open, bubble, json, chatId, ownerId, otherId, queueKey, model, audio, type Call, type StoredMessage } from "./helpers/followup-queue"
+import { setup, open, bubble, json, chatId, ownerId, otherId, queueKey, model, otherModel, audio, type Call, type StoredMessage } from "./helpers/followup-queue"
 
 // Stateful API doubles keep the first operation pending while the browser
 // accepts a second instruction. No account, provider call or stored user data
@@ -245,7 +245,9 @@ test("switching chats while a queued task finishes keeps the other chat's own pa
     await editor.fill(draft)
     state.releaseFirst()
     await expect.poll(() => state.calls.length, { timeout: 30000 }).toBe(2)
-    expect(state.calls[1].body).toMatchObject({ chatId, prompt: own, idempotencyKey: key })
+    // With the model it was written with, not the one of the chat on screen.
+    expect(state.calls[1].body).toMatchObject({ chatId, prompt: own, idempotencyKey: key, provider: model.provider, model: model.name })
+    await expect(page.locator(".chat-model-trigger").first()).toContainText(otherModel.displayName)
     await expect.poll(async () => (await queue()).length, { timeout: 30000 }).toBe(1)
     await expect(paused).toBeVisible()
     await expect(editor).toHaveValue(draft)

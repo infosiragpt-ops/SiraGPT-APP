@@ -844,6 +844,24 @@ describe('ChatProvider: one retry path per failed turn', () => {
       expect(pending.getTurn(CHAT.id, key, 'user-1')).toBeFalsy()
     })
 
+  it('a message that waited while another chat was open leaves with the model and effort it was written with', async () => {
+    const models = [{ name: 'deepseek-v4-flash', provider: 'DeepSeek', type: 'TEXT' }, { name: 'claude-opus-5', provider: 'Anthropic', type: 'TEXT' }]
+    apiClientMock.getAIModels = vi.fn(async () => ({ models }))
+    await mount()
+    const leave = async (written: object) => {
+      apiClientMock.generateAIStream.mockClear()
+      await act(async () => { await probe.ctx.addMessage('Resume el informe.', [], { ...CHAT }, false, undefined, { idempotencyKey: 'chat-send-waited', fromComposerQueue: true, ...written }) })
+      const { provider, model, reasoningEffort } = apiClientMock.generateAIStream.mock.calls[0][0]
+      return [provider, model, reasoningEffort]
+    }
+    const [, picked, effort] = await leave({})
+    expect(picked).toBe('deepseek-v4-flash')
+    expect(await leave({ model: 'claude-opus-5', effort: 'high' })).toEqual(['Anthropic', 'claude-opus-5', 'high'])
+    // The picker belongs to the chat on screen, and one that is no longer offered cannot answer.
+    expect(probe.ctx.selectedModel).toBe('deepseek-v4-flash')
+    expect(await leave({ model: 'retired', effort: 'high' })).toEqual(['DeepSeek', 'deepseek-v4-flash', effort])
+  })
+
   it.each(['exact', 'foreign-owner', 'foreign-chat', 'wrong-key', 'task', 'different-prompt', 'deleted', 'partial', 'failed', 'stopped', 'duplicate-answer'])(
     'only confirms a queued turn from its own persisted pair (%s)', async variant => {
       await mount()

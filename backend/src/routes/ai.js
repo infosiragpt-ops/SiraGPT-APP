@@ -10925,7 +10925,7 @@ router.post(
     // recent edit is now open or the working copy went away. This read
     // cannot authorize a new edit. The transaction below still decides
     // races, expiry, conflicts and all reservations.
-    const { claimDocumentTurn, updateDocumentTurn, readReply, displayFiles, completedDocumentRetry } =
+    const { claimDocumentTurn, updateDocumentTurn, holdDocumentTurn, readReply, displayFiles, completedDocumentRetry } =
       require('../services/document-editor/document-turn');
     const followLatest = req.body.followLatest === true;
     const request = { userId, chatId, idempotencyKey, streamId, prompt, fileIds: submittedIds,
@@ -11105,6 +11105,11 @@ router.post(
     const controllerKey = streamControlKey(userId, streamId, chatId, 'document');
     controller.__documentEdit = chatId;
     streamControllers.set(controllerKey, controller);
+    const abort = (reason) => {
+      controller.__siraStopReason = reason;
+      controller.abort();
+    };
+    const letGo = holdDocumentTurn(prisma, documentTurn, abort);
     // The edit answers — or fails with a clear message — well before the
     // turn tracker's «sin cierre» (10 min): a stalled provider never keeps
     // the turn open. Luis's UPN form takes ~2–4 min with DeepSeek V4 Pro.
@@ -11130,10 +11135,7 @@ router.post(
       changed = false;
       try {
         const status = await updateDocumentTurn(prisma, documentTurn, { trace: dirty ? editorTrace?.toMetadata() : null });
-        if (status !== 'active') {
-          controller.__siraStopReason = status === 'stop' ? 'user' : 'closed';
-          controller.abort();
-        }
+        if (status !== 'active') abort(status === 'stop' ? 'user' : 'closed');
       } catch { changed ||= dirty; } finally { syncing = false; }
     };
     // Bounded writes during work. A disconnected event stream never owns
@@ -11244,6 +11246,7 @@ router.post(
       clearTimeout(editBudgetTimer);
       clearInterval(heartbeat);
       clearInterval(progressTimer);
+      letGo();
       if (__docTurnTap) {
         turnFailures.finishTurn(__docTurnTap, {
           userStopped: Boolean(controller.signal.aborted && controller.__siraStopReason),
@@ -11372,9 +11375,9 @@ async function stopPersistedDocumentTurn(uid, chatId, streamId, controller) {
   if (!chatId || !uid || (controller && controller.__documentEdit !== chatId)) return false;
   try {
     const who = { userId: uid, chatId, streamId };
-    const stopped = await require('../services/document-editor/document-turn')
-      .updateDocumentTurn(prisma, who, { stop: true }) === 'stop';
-    if (stopped) require('../services/document-creation-turn').abortCreation(who);
+    const turns = require('../services/document-editor/document-turn');
+    const stopped = await turns.updateDocumentTurn(prisma, who, { stop: true }) === 'stop';
+    if (stopped) turns.abortDocumentTurn(who);
     return stopped;
   } catch {
     // The local controller still works when persistence is unavailable.

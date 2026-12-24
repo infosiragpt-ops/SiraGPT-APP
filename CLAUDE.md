@@ -3167,8 +3167,8 @@ se creaba un Word, Excel o PowerPoint cortaba el trabajo y el pedido se perdía.
   repetirse después con la misma clave.
 - **Detener** va por `/api/ai/stop-stream` con `scope: 'document'`, contesta y libera el chat al instante. La página lo
   repite si llegó antes que el pedido (`apiClient.stopDocument`).
-- **Reinicio del servidor**: `document_creations_close` escribe «Se interrumpió la creación…» en cada chat. El trabajo no se
-  retoma solo.
+- **Reinicio del servidor**: `document_turns_close` escribe «Se interrumpió la creación…» o «Se interrumpió la edición…» en
+  cada chat y lo deja libre. El trabajo no se retoma solo.
 - **La página** (`lib/document-stream.ts`): tras un corte lee `/api/doc/receipt` (202 con los pasos) sin volver a pedir;
   aguanta unos 12 min sin red contando lecturas, no el reloj. Tras recargar lo sigue `use-document-editor-chat` (`creates`).
 - `lib/message-preservation.ts`: una respuesta guardada con `documentResult` gana siempre al aviso local de conexión
@@ -4083,3 +4083,15 @@ Una búsqueda de artículos se cortaba al recargar o cerrar la página, y su inf
   milisegundo, al repetirla quedaba la tarjeta vieja.
 - Tests: `backend/tests/direct-task-http.test.js`, `tests/lib/academic-chat.test.ts`, `e2e/chat-followup-queue.spec.ts`
   (rutas reales en `backend/tests/helpers/academic-browser.cjs`).
+
+### Lo que un reinicio u otro chat abierto dejaban a medias (added 2026-12-24)
+
+- **Doblajes y audiolibros** (`voice-studio/jobs.js`): un trabajo cortado por un reinicio seguía «en curso» para siempre y su
+  dueño no podía pedir otro (`job_limit`). `recoverInterruptedJobs` se llama ahora al arrancar. Un trabajo terminado no cambia
+  más: gana su primer final. Si no entregó un archivo (falló, se cortó o se detuvo), lo dice en su chat.
+- **Edición de un documento**: `document-turn.js` guarda los turnos de este proceso (`holdDocumentTurn`), ediciones y
+  creaciones. Un reinicio contesta en el chat y lo deja libre; antes una edición lo tenía ocupado hasta su tope de 8 min.
+- **Mensajes en cola**: cada uno recuerda su modelo y su esfuerzo (`choices.model`, `choices.effort`). Con otro chat abierto,
+  el mensaje salía con el modelo de ese otro chat.
+- Tests: `backend/tests/{voice-studio-pipelines,document-edit-http-preservation}.test.js`,
+  `tests/lib/{composer-queue,chat-turn-single-retry-path}`, `e2e/chat-followup-queue.spec.ts`.

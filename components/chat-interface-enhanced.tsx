@@ -10407,6 +10407,8 @@ But first, you need to connect your Spotify account securely using the button be
     const foreground = activeComposerTools()
     const choices: QueuedTurnChoices = queuedSend ? (queuedSend.choices || {}) : {
       accessRevision: composerRevision(queueOwnerId),
+      model: selectedModel,
+      effort: selectedEffort,
       workspaceMode: workspaceChoice || undefined,
       webSearchMode: isWebSearchActive ? "dedicated" : undefined,
       workMode: isWorkModeActive || undefined,
@@ -12830,6 +12832,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         const delivered = await addMessage(bgNext.msg, files, targetChat, false, undefined, {
           fromComposerQueue: true,
           accessRevision: bgNext.choices?.accessRevision,
+          model: bgNext.choices?.model,
+          effort: bgNext.choices?.effort,
           workspaceMode: bgNext.choices?.workspaceMode,
           webSearchMode: bgNext.choices?.webSearchMode,
           skills: bgNext.choices?.skills,

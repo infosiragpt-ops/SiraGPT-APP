@@ -4,6 +4,8 @@ export const chatId = "followup-queue-chat"
 export const ownerId = "followup-queue-user"
 export const queueKey = `sira:chat-composer-queue:v1:${ownerId}`
 export const model = { id: "followup-text", name: "deepseek-v4-flash", displayName: "DeepSeek V4 Flash", provider: "DeepSeek", type: "TEXT", isActive: true }
+/** The one the other chat uses. */
+export const otherModel = { ...model, id: "followup-other", name: "gpt-6-luna", displayName: "GPT 6 Luna", provider: "OpenAI" }
 export const audio = { id: "followup-audio", name: "reunion.wav", type: "audio/wav", mimeType: "audio/wav", url: "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAESsAACJWAAACABAAZGF0YQAAAAA=", processingStage: "ready" }
 
 export type StoredMessage = { id: string; chatId: string; role: string; content: string; timestamp: string; files?: unknown[]; metadata?: string }
@@ -21,7 +23,7 @@ export async function setup(page: Page, mode: "agent" | "text", includeOther = f
     { id: "initial-assistant", chatId, role: "ASSISTANT", content: "Listo para ayudarte.", timestamp: "2026-10-24T16:00:01.000Z" },
   ]
   const chat = { id: chatId, userId: ownerId, title: "Seguimiento en el chat", model: model.name, messages, createdAt: "2026-10-24T16:00:00.000Z", updatedAt: "2026-10-24T16:00:01.000Z" }
-  const other: typeof chat = { ...chat, id: otherId, title: "Análisis de energía",
+  const other: typeof chat = { ...chat, id: otherId, title: "Análisis de energía", model: otherModel.name,
     messages: [{ ...messages[1], id: "other-answer", chatId: otherId, content: "Chat de energía listo." }] }
   const listing = includeOther ? [chat, other] : [chat]
   const calls: Call[] = []
@@ -44,7 +46,7 @@ export async function setup(page: Page, mode: "agent" | "text", includeOther = f
       { name: "xlsx", title: "Excel", description: "Hojas de cálculo", source: "builtin" },
       { name: "docx", title: "Word", description: "Documentos de texto", source: "builtin" },
     ] })
-    if (path === "/ai/models") return json(route, { models: [model] })
+    if (path === "/ai/models") return json(route, { models: includeOther ? [model, otherModel] : [model] })
     if (path === "/payments/subscription") return json(route, { plan: "PRO", status: "active", apiUsage: 0, monthlyLimit: 100000 })
     if (path === "/chats") return json(route, req.method() === "POST" ? { chat } : { chats: listing, pagination: { page: 1, total: listing.length, pages: 1 } })
     if (path === `/chats/${chatId}`) return json(route, { chat })

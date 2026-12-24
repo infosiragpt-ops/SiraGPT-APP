@@ -142,6 +142,9 @@ export interface PersistedReplyTarget {
 export interface QueuedTurnChoices {
   /** Equality check only. No persisted value can choose or elevate access. */
   accessRevision?: string
+  /** What it was written with. When it leaves, the picker may be that of another chat. */
+  model?: string
+  effort?: string
   workspaceMode?: "chat" | "coding"
   webSearchMode?: "dedicated"
   workMode?: true
@@ -153,6 +156,9 @@ export interface QueuedTurnChoices {
 function cleanChoices(input: QueuedTurnChoices): QueuedTurnChoices {
   const choices: QueuedTurnChoices = {}
   if (isComposerRevision(input.accessRevision)) choices.accessRevision = input.accessRevision
+  for (const name of ["model", "effort"] as const) {
+    if (typeof input[name] === "string" && input[name] && input[name].length <= 200) choices[name] = input[name]
+  }
   if (input.workspaceMode === "chat" || input.workspaceMode === "coding") choices.workspaceMode = input.workspaceMode
   if (input.webSearchMode === "dedicated") choices.webSearchMode = input.webSearchMode
   if (input.workMode === true) choices.workMode = true

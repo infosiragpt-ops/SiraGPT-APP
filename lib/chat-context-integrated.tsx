@@ -772,6 +772,9 @@ interface AddMessageOptions {
   preserveComposerAttachments?: boolean
   codingWorkspace?: boolean
   workspaceMode?: "chat" | "coding"
+  /** Those it was written with, when the picker is now that of another chat. */
+  model?: string
+  effort?: string
   imageModel?: string
   imageProvider?: string
   imageQuality?: string
@@ -1607,7 +1610,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       // Generate/persist the backend turn identity BEFORE the first attempt.
       // Offline/reload retries pass reusePending=true and reuse this exact key
       // instead of replacing the durable draft with a fresh stream identity.
-      const catalogModel = resolveCatalogModel(selectedModel, availableModels, selectProvider);
+      // One written with a model that is no longer active leaves with the picker's.
+      const written = options?.model && isActiveCatalogSelection(options.model, availableModels) ? options : null;
+      const catalogModel = resolveCatalogModel(written?.model || selectedModel, availableModels, selectProvider);
       const pickerBadge = resolvePickerBadgeSource(catalogModel.name, availableModels, catalogModel.provider);
       if (catalogModel.replaced) {
         setSelectedModel(catalogModel.name);
@@ -1639,7 +1644,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             ...(options?.imageModel ? { imageModel: options.imageModel } : {}),
             ...(options?.imageProvider ? { imageProvider: options.imageProvider } : {}),
             ...(options?.imageQuality ? { imageQuality: options.imageQuality } : {}),
-            reasoningEffort: selectedEffort,
+            reasoningEffort: written?.effort || selectedEffort,
             ...(folderFileMetadata.length ? { fileMetadata: folderFileMetadata } : {}),
             ...composerGenerateFlags(owner),
             ...(options?.workspaceMode ? { workspaceMode: options.workspaceMode } : {}),

@@ -682,6 +682,7 @@ describe("queued workspace choices", () => {
 
   it("keeps turn choices across reload without persisting permissions or arbitrary state", () => {
     const options = {
+      model: "claude-opus-5", effort: "high",
       workspaceMode: "chat" as const, webSearchMode: "dedicated" as const,
       skills: ["docx", "docx", "report-2026", "pptx", "xlsx"], pinnedAppIds: ["pin1", "pin2"],
       permission: "full", fabricated: "not-for-storage", connections: ["never"],
@@ -691,7 +692,7 @@ describe("queued workspace choices", () => {
     expect(writePersistedComposerQueue("user-a", [task])).toBe(true)
     const [again] = readPersistedComposerQueue("user-a")
     expect(again.choices).toEqual({
-      workspaceMode: "chat", webSearchMode: "dedicated", skills: ["docx", "report-2026", "pptx"], pinnedAppIds: ["pin1", "pin2"],
+      model: "claude-opus-5", effort: "high", workspaceMode: "chat", webSearchMode: "dedicated", skills: ["docx", "report-2026", "pptx"], pinnedAppIds: ["pin1", "pin2"],
     })
     expect(readPersistedComposerQueue("user-b")).toEqual([])
     expect(again.idempotencyKey).toBe("send-1")
@@ -726,7 +727,7 @@ describe("queued workspace choices", () => {
   it("drops malformed turn settings and rejects inline data as a skill or app id", () => {
     const item = queueItem({ choices: {
       workspaceMode: "other", webSearchMode: "anything", skills: ["../hidden", "https://example.test", 1, "a".repeat(129)],
-      workMode: "true", pinnedAppIds: [null, ""] } as any })
+      workMode: "true", pinnedAppIds: [null, ""], model: { name: "x" }, effort: "x".repeat(201) } as any })
     expect(item.choices).toEqual({})
   })
 

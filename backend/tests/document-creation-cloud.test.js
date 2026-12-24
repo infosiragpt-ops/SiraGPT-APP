@@ -127,9 +127,9 @@ test('Stop answers at once, ends the work and leaves the chat free for the next 
   const { signal } = await work.started;
   const target = who(request);
   assert.equal(await turns.updateDocumentTurn(db, target, { stop: true }), 'stop');
-  creation.abortCreation({ ...target, userId: 'somebody-else' });
+  turns.abortDocumentTurn({ ...target, userId: 'somebody-else' });
   assert.equal(signal.aborted, false, 'only the owner ends it');
-  creation.abortCreation(target);
+  turns.abortDocumentTurn(target);
   assert.equal(signal.aborted, true);
   assert.deepEqual(conversation().at(-1), ['ASSISTANT', 'Creación detenida. No se entregó ningún archivo.']);
 
@@ -183,13 +183,13 @@ test('a restart tells the chat and never leaves two replies', async () => {
   const work = hold();
   const sent = post();
   const { signal } = await work.started;
-  assert.equal(await creation.closeCreations(), 1);
+  assert.equal(await turns.closeDocumentTurns(), 1);
   assert.equal(signal.aborted, true);
   assert.deepEqual(conversation().at(-1), ['ASSISTANT', 'Se interrumpió la creación del documento antes de terminarlo. Vuelve a pedirlo.']);
   work.release();
   assert.match((await sent).last.message, /^Se interrumpió la creación/);
   assert.equal(store.rows.length, 2);
-  assert.equal(await creation.closeCreations(), 0);
+  assert.equal(await turns.closeDocumentTurns(), 0);
 });
 
 test('a document that takes too long says so in the chat', async t => {

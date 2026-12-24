@@ -1665,6 +1665,9 @@ async function startServer() {
     recoverAgentTasksAfterBoot({ logger });
     startAgentTaskRuntimeWatchdog({ logger });
     recoverGoalRunsAfterBoot({ logger });
+    // A dub or an audiobook cut by the restart: until it ends, its person
+    // cannot ask for another.
+    require('./src/services/voice-studio/jobs').getJobQueue().recoverInterruptedJobs();
     startGoalCleanup({ logger });
     startAgentTaskWorker();
     documentSandboxModule.start().catch(() => logger.error({ code: 'DOC_WORKER_START_FAILED' }, 'doc_sandbox'));
@@ -1932,10 +1935,10 @@ async function startServer() {
         onCut: (count) => logger.info({ step: 'http_server_close', cut: count }, 'http_server_close_cut_open_sockets'),
     }), 5000);
 
-    // A new document does not survive the process. With no new requests
-    // coming in, tell each chat instead of leaving it «en preparación».
-    shutdownRegistry.register('document_creations_close',
-        () => require('./src/services/document-creation-turn').closeCreations(), 5000);
+    // A new document or an edit does not survive the process. With no new
+    // requests coming in, tell each chat instead of leaving it busy.
+    shutdownRegistry.register('document_turns_close',
+        () => require('./src/services/document-editor/document-turn').closeDocumentTurns(), 5000);
 
     // Drain in-flight requests (best-effort, 5s budget per step;
     //    requests still in flight after the global 30s deadline are

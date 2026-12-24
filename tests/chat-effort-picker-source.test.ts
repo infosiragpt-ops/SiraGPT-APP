@@ -82,7 +82,7 @@ describe("composer effort (foot of the model menu) source contract", () => {
 
   it("keeps the effort choice flowing to the generate payload and migrates old values", () => {
     const context = read("lib", "chat-context-integrated.tsx")
-    const sends = context.match(/reasoningEffort: selectedEffort/g) || []
+    const sends = context.match(/reasoningEffort: (?:written\?\.effort \|\| )?selectedEffort/g) || []
     assert.ok(sends.length >= 3, "every generate call must carry reasoningEffort")
     assert.match(effortLib, /COMPOSER_EFFORT_STORAGE_KEY = "sira:composer:effort"/, "the choice must persist across reloads")
     assert.match(context, /migrateStoredComposerEffort\(saved, scale\)/)
