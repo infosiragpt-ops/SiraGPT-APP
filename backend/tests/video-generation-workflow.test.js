@@ -99,6 +99,7 @@ function aiHarness({ chatUserId = 'owner', chatDeleted = false, serviceError = n
     } : nativeRequire(name),
     process: { env: { PORT: '5000' } }, console: silentConsole, URL,
     modelSyncService: { ensureStaticCatalogModels: async () => {} }, prisma, checkPaidTokenCap,
+    videoOperations: require('../src/services/media/video-operations'),
     recordApiUsage: async (args) => { calls.usage.push(args); return {}; }, usagePayloadFor: () => ({}),
     turnFailures: { recordGenerationFailure: async (_req, failure) => { calls.failures.push(failure); } },
   }, { filename: aiFile });

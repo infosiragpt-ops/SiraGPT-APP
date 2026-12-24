@@ -934,7 +934,8 @@ describe('wiring contracts', () => {
       assert.match(ai, new RegExp(`turnFailures\\.recordGenerationFailure\\(req, \\{\\s*kind: '${kind}'`), kind);
     }
     assert.match(ai, /turnFailures\.recordBlankImagesIfAny\(req, imageResults/);
-    assert.match(ai, /resourceKey: `video:\$\{req\.params\.operationId\}`/);
+    // A render ends on the server, with or without a page asking.
+    assert.match(read('src/routes/video.js'), /resourceKey: `video:\$\{operation\.operationId\}`/);
   });
 
   it('generate route installs the tap before the mirror guard and finalizes in finally', () => {

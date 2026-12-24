@@ -17,24 +17,24 @@ function between(text: string, start: string, end: string): string {
 describe("Stop during a background transcription (source contract)", () => {
   it("keeps Stop visible while the chat waits on a handed-off transcription", () => {
     assert.match(source, /import \{ pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf \} from "@\/lib\/media-delivery-refresh"/)
-    const pending = between(source, "const hasPendingMediaDelivery = React.useMemo(", "const backgroundDeliveryStopRef")
+    const pending = between(source, "const hasPendingMediaDelivery = React.useMemo(", "const hasRunningVideo")
     // Not recomputed per frame while a stream runs; Stop shows then anyway.
     // Per chat: an old branch naming the same job never hides the original chat's Stop.
     assert.match(pending, /!isCurrentChatStreaming\s*&& pendingMediaDeliveries\(currentChat\?\.messages \|\| \[\]\)\.some\(\(delivery\) => !settledHandoffKeys\.has\(`\$\{currentChatId\}:\$\{handoffKeyOf\(delivery\)\}`\)\)/)
     assert.match(pending, /\[currentChatId, isCurrentChatStreaming, currentChat\?\.messages, settledHandoffKeys\]/)
     const visible = between(source, "const isStopButtonVisible = !isIdlePlaceholderComposer && (", "// Shared props bundle")
-    assert.match(visible, /isCurrentChatMediaBusy \|\|[\s\S]{0,260}hasPendingMediaDelivery\s*\);/)
+    assert.match(visible, /isCurrentChatMediaBusy \|\|[\s\S]{0,320}hasPendingMediaDelivery \|\|\s*hasRunningVideo\s*\);/)
     const foreground = between(visible, "const isForegroundWorkRunning = !isIdlePlaceholderComposer && (", ");")
-    assert.doesNotMatch(foreground, /hasPendingMediaDelivery/)
-    assert.match(visible, /backgroundDeliveryStopRef\.current = hasPendingMediaDelivery && !isForegroundWorkRunning;/)
+    assert.doesNotMatch(foreground, /hasPendingMediaDelivery|hasRunningVideo/)
+    assert.match(visible, /backgroundWorkStopRef\.current = \(hasPendingMediaDelivery \|\| hasRunningVideo\) && !isForegroundWorkRunning;/)
   })
 
   it("Stop cancels the background transcription when nothing else runs", () => {
     const stop = between(source, "const stopActiveGeneration = React.useCallback(() => {", "const scopedController = targetChatId")
     const sandbox = stop.indexOf("if (stopDocumentSandbox(targetChatId)) return;")
-    const background = stop.indexOf("if (targetChatId && backgroundDeliveryStopRef.current) {")
+    const background = stop.indexOf("if (targetChatId && backgroundWorkStopRef.current) {")
     assert.ok(sandbox > 0 && background > sandbox, "a running sandbox job is stopped first")
-    assert.match(stop, /void cancelPendingMediaDeliveries\(targetChatId\);\s*return;/)
+    assert.match(stop, /void cancelPendingMediaDeliveries\(targetChatId\);\s*void stopRunningVideos\(targetChatId\);\s*return;/)
     const cancel = between(source, "const cancelPendingMediaDeliveries = React.useCallback(async (chatId: string) => {", "const stopActiveGeneration = React.useCallback")
     assert.match(cancel, /pendingMediaDeliveries\(currentChatRef\.current\?\.messages \|\| \[\]\)/)
     assert.match(cancel, /await apiClient\.cancelMediaDeliveries\(chatId, deliveryIds, fileIds\)/)

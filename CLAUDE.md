@@ -3013,6 +3013,27 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
   `image-generation-workflow` e `image-chat-routing`, `tests/lib/{picture-intent,image-followup}.test.ts`,
   `tests/{direct-image-and-clarify,document-sandbox-client}.test.ts`.
 
+## Un video sigue en la nube (added 2026-12-24)
+
+Pedido de Luis: «absolutamente todas las tareas se deben trabajar en la nube». Un video se creaba y se cobraba, pero su
+chat solo se enteraba si alguien tenía la página abierta; un reinicio (cada publicación) lo perdía y la página lo
+cancelaba a los 8 minutos.
+- **`backend/src/services/media/video-operations.js`**: los videos que el servidor está haciendo y su línea en el chat.
+  `saveVideoLine` la pone al día (el pedido del proveedor mientras se hace, y cómo terminó) y puede llamarla cualquiera:
+  no hace nada si la línea aún no existe, ya dice lo mismo o ya terminó. El primer final es el que queda. Ningún texto
+  final es más corto que «Creando video: «…»»: la página conserva su copia de un chat si tiene más texto que la del
+  servidor.
+- **`routes/video.js`**: `endVideo` es el único que termina un video (listo, fallido, detenido) y lo escribe en el chat,
+  haya o no una página abierta. Tras un reinicio, `findOperation` lo recupera de su línea: si el archivo está, lo muestra;
+  si el proveedor lo tiene, `resumeVideo` sigue el MISMO pedido, sin pagar otro; si no, lo dice. Un video largo (varias
+  escenas) no se retoma. «Detener» pide también al proveedor que lo descarte. Un chat copiado muestra el video del
+  original cuando está listo; nunca lo sigue ni lo detiene.
+- `routes/ai.js` `/video-status` y `/video-cancel` solo preguntan al servicio de video (`?chatId=` para encontrarlo tras un
+  reinicio).
+- **Página** (`lib/chat/running-videos.ts`, `pollVideoStatus`): al volver a un chat se sigue su video; un corte de red o una
+  espera larga nunca lo marcan como fallido; el final no saca a la persona de otro chat, y «Detener» sigue disponible.
+- Tests: `backend/tests/video-ends-in-chat.test.js`, `tests/lib/chat-video-cloud.test.tsx`.
+
 ## Mensajes normales después de un archivo (added 2026-12-24)
 
 Tras generar un archivo, o con un documento adjunto, 78 de 79 mensajes normales («hazme un chiste», «crea una

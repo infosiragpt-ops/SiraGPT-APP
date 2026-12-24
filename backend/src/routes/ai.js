@@ -269,6 +269,7 @@ const VERIFIED_CHAT_IMAGE_MODEL_NAMES = DEFAULT_ACTIVE_IMAGE_MODEL_NAMES;
 const { isGrokImageModelName, isActiveGrokImageModel, normalizeCatalogModelType } = require('../services/model-output-type');
 const { resolveImageOperation } = require('../services/media/image-input-selection');
 const { prepareEditCanvas, finishEditCanvas } = require('../services/media/image-edit-canvas');
+const videoOperations = require('../services/media/video-operations');
 
 function isVerifiedChatImageModelName(name) {
   return VERIFIED_CHAT_IMAGE_MODEL_NAMES.has(String(name || '').trim());
@@ -13170,9 +13171,7 @@ router.post(
             data: {
               chatId,
               role: 'ASSISTANT',
-              content: processedImageUrl ?
-                `Generating video from image: "${prompt}"...` :
-                `Generating video: "${prompt}"...`,
+              content: videoOperations.startedText(prompt),
               tokens: 1000, // Fixed token count for video generation
               // Store video data in files field as JSON
               files: JSON.stringify([{
@@ -13200,6 +13199,13 @@ router.post(
               }])
             }
           });
+
+          // The render may have moved on, or even ended, before its line was there.
+          const operation = videoOperations.operations.get(videoResponse.data.operationId);
+          if (operation) {
+            await videoOperations.saveVideoLine({ prisma, operation })
+              .catch((error) => console.error('[video] line_not_saved:', error.message));
+          }
 
           // Update chat title and timestamp
           await prisma.chat.update({
@@ -13304,69 +13310,12 @@ router.post(
   }
 );
 
+// How a video ends is written in its chat by the video service itself
+// (services/media/video-operations.js): these two only ask it, as the person.
 router.post('/video-cancel/:operationId', authenticateToken, async (req, res) => {
   try {
-    const { operationId } = req.params;
     const axios = require('axios');
-    const internalBase = `http://127.0.0.1:${process.env.PORT || 5000}`;
-    const url = `${internalBase}/api/video/cancel/${operationId}`;
-
-    const cancelResponse = await axios.post(url, {}, {
-      headers: {
-        'Authorization': `Bearer ${req.token}`,
-        'User-Agent': req.headers['user-agent'] || 'siragpt-internal',
-        'X-Forwarded-For': req.ip,
-      },
-      timeout: 10000,
-    });
-
-    const candidates = await prisma.message.findMany({
-      where: {
-        role: 'ASSISTANT',
-        chat: { userId: req.user.id },
-      },
-      orderBy: { timestamp: 'desc' },
-      take: 200,
-      select: { id: true, files: true },
-    });
-
-    const target = candidates.find((message) => {
-      try {
-        const files = typeof message.files === 'string' ? JSON.parse(message.files) : message.files;
-        return Array.isArray(files) && files.some((file) => file && file.operationId === operationId);
-      } catch {
-        return false;
-      }
-    });
-
-    if (target) {
-      let files = [];
-      try {
-        files = typeof target.files === 'string' ? JSON.parse(target.files) : target.files;
-      } catch {
-        files = [];
-      }
-
-      const updatedFiles = Array.isArray(files)
-        ? files.map((file) => file && file.operationId === operationId
-          ? {
-            ...file,
-            status: 'cancelled',
-            error: 'Generación de video detenida por el usuario.',
-            cancelledAt: new Date().toISOString(),
-          }
-          : file)
-        : files;
-
-      await prisma.message.update({
-        where: { id: target.id },
-        data: {
-          content: 'Generación de video detenida por el usuario.',
-          files: JSON.stringify(updatedFiles),
-        },
-      });
-    }
-
+    const cancelResponse = await axios.post(videoServiceUrl(`cancel/${req.params.operationId}`), {}, videoServiceOptions(req));
     res.json({ success: true, ...cancelResponse.data });
   } catch (error) {
     console.error('🚨 Video cancel error:', error.response?.data || error.message);
@@ -13380,280 +13329,47 @@ router.post('/video-cancel/:operationId', authenticateToken, async (req, res) =>
   }
 });
 
-// ✅ Check video generation status (Fixed)
 router.get('/video-status/:operationId', authenticateToken, async (req, res) => {
   try {
-    const { operationId } = req.params;
-
-    console.log('📊 Checking video status for operation:', operationId);
-
-    // ✅ Make internal API call to video service
     const axios = require('axios');
-    // Loopback for the internal call — public BASE_URL would bounce through
-    // Cloudflare and 401 on the forwarded token (same bug as generate-video).
-    const internalBase = `http://127.0.0.1:${process.env.PORT || 5000}`;
-    let url = `${internalBase}/api/video/status/${operationId}`;
-
-    try {
-      const statusResponse = await axios.get(url, {
-        headers: {
-          'Authorization': `Bearer ${req.token}`,
-          // Forward original UA + IP so the loopback call's session
-          // fingerprint matches (see generate-video above) — otherwise
-          // polling status would revoke the user's session.
-          'User-Agent': req.headers['user-agent'] || 'siragpt-internal',
-          'X-Forwarded-For': req.ip,
-        },
-        timeout: 10000 // 10 second timeout
-      });
-
-      console.log('✅ Video status response:', statusResponse.data.status);
-
-      // If video is completed, update the message in the database
-      // ...inside router.get('/video-status/:operationId', authenticateToken, async (req, res) => { ... })
-      // After you parse statusResponse from the internal /api/video/status call:
-
-
-      // if (statusResponse.data.status === 'completed' && statusResponse.data.filename) {
-      //   try {
-      //     const { operationId } = req.params;
-
-      //     // Fetch recent assistant messages for this user (no JSON null filter in Prisma)
-      //     const candidates = await prisma.message.findMany({
-      //       where: {
-      //         role: 'ASSISTANT',
-      //         chat: { userId: req.user.id }
-      //       },
-      //       orderBy: { timestamp: 'desc' }, // If your schema uses createdAt, switch to { createdAt: 'desc' }
-      //       take: 200,
-      //       select: { id: true, content: true, files: true }
-      //     });
-
-      //     // Find the message whose files JSON contains this operationId
-      //     const target = candidates.find(m => {
-      //       try {
-      //         const files = typeof m.files === 'string' ? JSON.parse(m.files) : m.files;
-      //         return Array.isArray(files) && files.some(f => f && f.operationId === operationId);
-      //       } catch {
-      //         return false;
-      //       }
-      //     });
-
-      //     if (target) {
-      //       let files = [];
-      //       try {
-      //         files = typeof target.files === 'string' ? JSON.parse(target.files) : target.files;
-      //       } catch {
-      //         files = [];
-      //       }
-
-      //       // Update the matching video entry in files
-      //       const updatedFiles = Array.isArray(files)
-      //         ? files.map(f =>
-      //             f && f.operationId === operationId
-      //               ? { ...f, status: 'completed', filename: statusResponse.data.filename }
-      //               : f
-      //           )
-      //         : files;
-
-      //       await prisma.message.update({
-      //         where: { id: target.id },
-      //         data: {
-      //           content: `Video generated successfully: "${statusResponse.data.prompt || 'Video content'}"`,
-      //           files: JSON.stringify(updatedFiles)
-      //         }
-      //       });
-      //       console.log('💾 Message updated with completed video');
-      //     }
-      //   } catch (dbError) {
-      //     console.error('❌ Database update error:', dbError);
-      //   }
-      // }
-
-      // res.json(statusResponse.data);
-      // ...inside router.get('/video-status/:operationId', ...) after a successful statusResponse...
-
-      if (statusResponse.data.status === 'completed' && statusResponse.data.filename) {
-        try {
-          const { operationId } = req.params;
-
-          const candidates = await prisma.message.findMany({
-            where: {
-              role: 'ASSISTANT',
-              chat: { userId: req.user.id }
-            },
-            orderBy: { timestamp: 'desc' },
-            take: 200,
-            select: { id: true, content: true, files: true }
-          });
-
-          const target = candidates.find(m => {
-            try {
-              const files = typeof m.files === 'string' ? JSON.parse(m.files) : m.files;
-              return Array.isArray(files) && files.some(f => f && f.operationId === operationId);
-            } catch {
-              return false;
-            }
-          });
-
-          if (target) {
-            let files = [];
-            try {
-              files = typeof target.files === 'string' ? JSON.parse(target.files) : target.files;
-            } catch {
-              files = [];
-            }
-
-            const result = statusResponse.data.result || {};
-            const finalFilename = statusResponse.data.filename;
-            const video_url = result.video_url || `/video/watch/${finalFilename}`;
-            const download_url = result.download_url || `/video/download/${finalFilename}`;
-
-            const updatedFiles = Array.isArray(files)
-              ? files.map(f =>
-                f && f.operationId === operationId
-                  ? {
-                    ...f,
-                    status: 'completed',
-                    filename: finalFilename,
-                    // enrich with completion metadata
-                    video_url,
-                    download_url,
-                    duration: result.duration || statusResponse.data.duration,
-                    file_size: result.file_size,
-                    resolution: result.resolution,
-                    aspect_ratio: result.aspect_ratio || statusResponse.data.aspect_ratio,
-                    fal_video_url: result.fal_video_url,
-                    fal_request_id: result.fal_request_id,
-                    // Continuity anchors for the next clip in this chat.
-                    enhanced_prompt: result.enhanced_prompt || f.enhanced_prompt || null,
-                    continuityMode: result.continuityMode || f.continuityMode || null,
-                    audio: typeof result.audio === 'boolean' ? result.audio : f.audio,
-                    model: result.model || f.model || null,
-                    sourceImageUrl: result.sourceImageUrl || statusResponse.data.sourceImageUrl || f.sourceImageUrl,
-                    sourceImageUrls: result.sourceImageUrls || statusResponse.data.sourceImageUrls || f.sourceImageUrls,
-                    imageCount: result.imageCount || statusResponse.data.imageCount || f.imageCount,
-                    generationType: result.generationType || statusResponse.data.generationType || f.generationType
-                  }
-                  : f
-              )
-              : files;
-
-            await prisma.message.update({
-              where: { id: target.id },
-              data: {
-                content: `Video generated successfully: "${statusResponse.data.prompt || 'Video content'}"`,
-                files: JSON.stringify(updatedFiles)
-              }
-            });
-            console.log('💾 Message updated with completed video');
-          }
-        } catch (dbError) {
-          console.error('❌ Database update error:', dbError);
-        }
-      }
-
-      if (['failed', 'cancelled'].includes(String(statusResponse.data.status || '').toLowerCase())) {
-        if (String(statusResponse.data.status || '').toLowerCase() === 'failed') {
-          // One «Fallos de respuesta» row per failed operation (polls merge
-          // into it through the stable operation key).
-          turnFailures.recordGenerationFailure(req, {
-            kind: 'video',
-            code: statusResponse.data.code || 'video_failed',
-            message: statusResponse.data.error || statusResponse.data.message || 'No se pudo crear el video.',
-            provider: 'fal',
-            model: (statusResponse.data.result && statusResponse.data.result.model) || statusResponse.data.model || null,
-            prompt: statusResponse.data.prompt || '',
-            resourceKey: `video:${req.params.operationId}`,
-            userSaw: `No se pudo crear el video. ${statusResponse.data.error || statusResponse.data.message || ''}`.trim(),
-          }).catch(() => {});
-        }
-        try {
-          const { operationId } = req.params;
-          const finalStatus = String(statusResponse.data.status || '').toLowerCase();
-
-          const candidates = await prisma.message.findMany({
-            where: {
-              role: 'ASSISTANT',
-              chat: { userId: req.user.id }
-            },
-            orderBy: { timestamp: 'desc' },
-            take: 200,
-            select: { id: true, files: true }
-          });
-
-          const target = candidates.find(m => {
-            try {
-              const files = typeof m.files === 'string' ? JSON.parse(m.files) : m.files;
-              return Array.isArray(files) && files.some(f => f && f.operationId === operationId);
-            } catch {
-              return false;
-            }
-          });
-
-          if (target) {
-            let files = [];
-            try {
-              files = typeof target.files === 'string' ? JSON.parse(target.files) : target.files;
-            } catch {
-              files = [];
-            }
-
-            const messageError = finalStatus === 'cancelled'
-              ? 'Generación de video detenida por el usuario.'
-              : (statusResponse.data.error || statusResponse.data.message || 'No se pudo crear el video.');
-            const assistantContent = finalStatus === 'cancelled'
-              ? 'Generación de video detenida por el usuario.'
-              : `No se pudo crear el video. ${messageError}`;
-            const updatedFiles = Array.isArray(files)
-              ? files.map(f =>
-                f && f.operationId === operationId
-                  ? {
-                    ...f,
-                    status: finalStatus,
-                    error: messageError,
-                    errorDetails: statusResponse.data.errorDetails || statusResponse.data.details || f.errorDetails,
-                    cancelledAt: finalStatus === 'cancelled' ? (statusResponse.data.cancelledAt || new Date().toISOString()) : f.cancelledAt,
-                    failedAt: finalStatus === 'failed' ? (statusResponse.data.updatedAt || new Date().toISOString()) : f.failedAt,
-                  }
-                  : f
-              )
-              : files;
-
-            await prisma.message.update({
-              where: { id: target.id },
-              data: {
-                content: assistantContent,
-                files: JSON.stringify(updatedFiles)
-              }
-            });
-            console.log(`💾 Message updated with ${finalStatus} video state`);
-          }
-        } catch (dbError) {
-          console.error('❌ Database terminal-state update error:', dbError);
-        }
-      }
-
-      res.json(statusResponse.data);
-    } catch (videoServiceError) {
-      console.error('❌ Video status service error:', videoServiceError.response?.data || videoServiceError.message);
-
-      if (videoServiceError.code === 'ECONNREFUSED') {
-        return res.status(503).json({ error: 'Video status service is not available' });
-      }
-
-      if (videoServiceError.response?.status === 404) {
-        return res.status(404).json({ error: 'Video operation not found' });
-      } else {
-        return res.status(500).json({ error: 'Video status service temporarily unavailable' });
-      }
-    }
-
+    const statusResponse = await axios.get(videoServiceUrl(`status/${req.params.operationId}`), videoServiceOptions(req));
+    res.json(statusResponse.data);
   } catch (error) {
-    console.error('🚨 Video status check error:', error);
-    res.status(500).json({ error: error.message || 'Failed to check video status' });
+    console.error('❌ Video status service error:', error.response?.data || error.message);
+    if (error.code === 'ECONNREFUSED') {
+      return res.status(503).json({ error: 'Video status service is not available' });
+    }
+    if (error.response?.status === 404) {
+      return res.status(404).json({ error: 'Video operation not found' });
+    }
+    if (error.response?.status === 403) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+    res.status(500).json({ error: 'Video status service temporarily unavailable' });
   }
 });
+
+// Loopback for the internal call — public BASE_URL would bounce through
+// Cloudflare and 401 on the forwarded token (same bug as generate-video).
+function videoServiceUrl(path) {
+  return `http://127.0.0.1:${process.env.PORT || 5000}/api/video/${path}`;
+}
+
+function videoServiceOptions(req) {
+  return {
+    headers: {
+      'Authorization': `Bearer ${req.token}`,
+      // Forward original UA + IP so the loopback call's session
+      // fingerprint matches (see generate-video above) — otherwise
+      // polling status would revoke the user's session.
+      'User-Agent': req.headers['user-agent'] || 'siragpt-internal',
+      'X-Forwarded-For': req.ip,
+    },
+    params: { chatId: req.query?.chatId },
+    timeout: 10000,
+  };
+}
+
 // ADD helper (place above router.post('/generate', or near top)
 async function resolveAnonQuota(req, res) {
   const DEFAULT_LIMIT = parseInt(process.env.ANON_FREE_QUERIES || '2', 10);

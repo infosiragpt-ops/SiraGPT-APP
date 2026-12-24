@@ -24,7 +24,7 @@ describe("chat video generation lifecycle source contract", () => {
     )
     assert.match(
       chatContext,
-      /pollVideoStatus\(videoResponse\.operationId, messageId, activeChat\.id,[\s\S]{0,180}onSettled: options\?\.onGenerationSettled/,
+      /pollVideoStatus\(videoResponse\.operationId, activeChat\.id,[\s\S]{0,180}onSettled: options\?\.onGenerationSettled/,
       "addVideoMessage must wire polling completion back to the composer"
     )
     assert.match(
@@ -37,12 +37,12 @@ describe("chat video generation lifecycle source contract", () => {
   it("lets the stop button cancel the active video operation", () => {
     assert.match(
       apiClient,
-      /async cancelVideoGeneration\(operationId: string\)/,
+      /async cancelVideoGeneration\(operationId: string, chatId\?: string\)/,
       "api client must expose video operation cancellation"
     )
     assert.match(
       chatComponent,
-      /currentVideoOperationIdRef\.current[\s\S]{0,220}apiClient\.cancelVideoGeneration\(videoOperationId\)/,
+      /currentVideoOperationIdRef\.current[\s\S]{0,220}apiClient\.cancelVideoGeneration\(videoOperationId, targetChatId \|\| undefined\)/,
       "stopActiveGeneration must cancel the current video operation id"
     )
     assert.match(
@@ -63,25 +63,11 @@ describe("chat video generation lifecycle source contract", () => {
       /router\.post\('\/cancel\/:operationId'/,
       "video route must mark active operations cancelled"
     )
-    assert.match(
-      aiRoute,
-      /\['failed', 'cancelled'\]\.includes\(String\(statusResponse\.data\.status/,
-      "status route must persist failed and cancelled terminal states"
-    )
-    const pollingStart = chatContext.indexOf("const pollVideoStatus = useCallback")
-    const pollingEnd = chatContext.indexOf("const addVideoMessage = useCallback", pollingStart)
-    assert.ok(pollingStart >= 0 && pollingEnd > pollingStart, "video polling implementation must exist")
-    const pollingBlock = chatContext.slice(pollingStart, pollingEnd)
-    assert.match(
-      pollingBlock,
-      /Date\.now\(\) - startedAt > pollTimeoutMs[\s\S]{0,100}return \{ __pollTimeout: true \}/,
-      "serialized polling must convert the wall-clock deadline into a terminal marker"
-    )
-    assert.match(
-      pollingBlock,
-      /if \(statusResponse\?\.__pollTimeout\)[\s\S]{0,420}cancelVideoGeneration\(operationId\)[\s\S]{0,120}settle\('timeout'/,
-      "the timeout marker must cancel the provider operation and settle the composer"
-    )
+    // The server writes how a video ends (backend/tests/video-ends-in-chat.test.js):
+    // no page decides that it took too long, nor stops it for that.
+    const polling = chatContext.slice(chatContext.indexOf("const pollVideoStatus = useCallback"), chatContext.indexOf("const addVideoMessage = useCallback"))
+    assert.ok(polling.length > 0, "video polling implementation must exist")
+    assert.doesNotMatch(polling, /cancelVideoGeneration|Date\.now/)
   })
 
   it("passes uploaded image files and direct /api/files/:id results into video generation", () => {
