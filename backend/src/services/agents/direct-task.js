@@ -34,20 +34,27 @@ const database = () => require('../../config/database');
  * @param {[string, string]} spec.labels  while it works, and once it is done
  * @param {string} [spec.model]
  * @param {number} spec.maxRuntimeMs
+ * @param {object} [spec.metadata]   saved with the card and with the reply
+ * @param {string[]} [spec.asked]    what the request says besides the question, saved for the same to be made again
  * @param {() => Promise<{ refusal?: { status: number, body: object }, files?: object[], fileIds?: string[] }>} [spec.prepare]
- * @param {(signal: AbortSignal) => Promise<{ artifact?: object, reply?: string, files?: object[] }>} spec.work
+ * @param {(signal: AbortSignal) => Promise<{ artifact?: object, reply?: string, files?: object[], tokens?: number }>} spec.work
  *        artifact is shown in the card; files are drawn by the page with the reply
  * @param {(error: Error) => { code: string, reply?: string }} spec.explain
  * @param {(made: object, content: string) => Promise<void>} [spec.settle]  usage and chat title: once, only after a saved success
  */
-async function startDirectTask(req, res, spec, { db = database() } = {}) {
+async function startDirectTask(req, res, { asked, ...spec }, { db = database() } = {}) {
   const tasks = require('../../routes/agent-task').INTERNAL;
+  spec.metadata = {
+    ...spec.metadata, kind: spec.kind,
+    ...(asked ? { request: Object.fromEntries(asked.filter((key) => req.body[key] != null).map((key) => [key, req.body[key]])) } : {}),
+  };
   const userId = String(req.user.id);
   const send = ({ status, body }) => res.status(status).json(body);
   const receipt = (task) => ({ status: 202, body: {
     ok: true, taskId: task.taskId, chatId: spec.chatId,
     userMessageId: task.userMessageId || null, assistantMessageId: task.assistantMessageId || null,
     content: tasks.serializeAgentState(task.streamState || tasks.initialAgentState()),
+    metadata: spec.metadata,
   } });
   // The same request again (a double click, a lost connection) gets the same answer.
   req.replayDirectTask = async (taskId) => send(await answers.get(taskId)
@@ -84,7 +91,7 @@ async function startDirectTask(req, res, spec, { db = database() } = {}) {
       { type: 'step_start', id: STEP, label: spec.labels[0], icon: 'thought' },
     ].reduce(tasks.reduceAgentState, tasks.initialAgentState());
     const pair = await ensureTaskMessages(db, turn, {
-      files: prepared.files, content: tasks.serializeAgentState(state), assistantMetadata: { kind: spec.kind },
+      files: prepared.files, content: tasks.serializeAgentState(state), assistantMetadata: spec.metadata,
     });
     Object.assign(turn, { userMessageId: pair.user.id, assistantMessageId: pair.assistant.id });
     const controller = new AbortController();
@@ -107,12 +114,12 @@ async function work({ db, tasks, spec, turn, pair, task, controller }) {
   let state = task.streamState;
 
   // Null when the chat no longer takes the reply (deleted, or its question edited meanwhile).
-  const save = (status, card, { reply, files } = {}) => {
+  const save = (status, card, { reply, files, tokens } = {}) => {
     const content = reply || tasks.serializeAgentState(card);
     return saveTaskAnswer(db, turn, pair, {
-      content, tokens: Math.ceil(content.length / 4),
+      content, tokens: tokens ?? Math.ceil(content.length / 4),
       ...(files?.length ? { files: JSON.stringify(files) } : {}),
-      metadata: { source: 'agent-task', kind: spec.kind, taskId, status, displayGoal: turn.displayGoal, updatedAt: new Date().toISOString() },
+      metadata: { ...spec.metadata, source: 'agent-task', taskId, status, displayGoal: turn.displayGoal, updatedAt: new Date().toISOString() },
     }).then(() => content, (err) => {
       console.warn(`[direct-task] ${spec.kind} reply not saved:`, err?.message || err);
       return null;
@@ -195,20 +202,24 @@ async function closeDirectTasks({ graceMs = 3000 } = {}) {
   await ends();
 }
 
-/** What else a finished turn leaves behind, its messages being saved: the name and date of the chat, and the usage. */
-async function recordGeneratedTurn({ userId, chatId, prompt, content, model, files = [] }) {
+/** A chat still without a name takes it from its first request, and moves to the top of the list. */
+async function nameChat({ userId, chatId, prompt, files = [] }) {
   const { deriveChatTitleFromPrompt, shouldUpgradePersistedChatTitle } = require('../chat-title');
-  const usageService = require('../usage-service');
   const db = database();
   const chat = await db.chat.findFirst({ where: { id: chatId, userId, deletedAt: null }, select: { title: true } });
-  if (chat) {
-    await db.chat.update({ where: { id: chatId }, data: {
-      updatedAt: new Date(),
-      title: shouldUpgradePersistedChatTitle(chat.title) ? deriveChatTitleFromPrompt(prompt, files) : chat.title,
-    } });
-  }
+  if (!chat) return;
+  await db.chat.update({ where: { id: chatId }, data: {
+    updatedAt: new Date(),
+    title: shouldUpgradePersistedChatTitle(chat.title) ? deriveChatTitleFromPrompt(prompt, files) : chat.title,
+  } });
+}
+
+/** What else a finished turn leaves behind, its messages being saved: the name and date of the chat, and the usage. */
+async function recordGeneratedTurn({ userId, chatId, prompt, content, model, files = [] }) {
+  const usageService = require('../usage-service');
+  await nameChat({ userId, chatId, prompt, files });
   const tokens = usageService.calculateTextTokens(prompt, model) + usageService.calculateTextTokens(content, model);
   await usageService.recordUsage(userId, model, tokens, tokens * 0.001);
 }
 
-module.exports = { startDirectTask, closeDirectTasks, recordGeneratedTurn };
+module.exports = { startDirectTask, closeDirectTasks, recordGeneratedTurn, nameChat };

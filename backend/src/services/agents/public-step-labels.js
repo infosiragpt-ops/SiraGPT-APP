@@ -57,6 +57,8 @@ const labels = new Map([
   ['Procesando solicitud...', 'start'],
   ['Transcripción de archivos', 'prepare'],
   ['Traducción', 'edit'],
+  ['Creando la imagen', 'create'],
+  ['Imagen lista', 'create'],
   ['Generando audio', 'create'],
   ['Audio generado', 'create'],
   ['Componiendo música', 'create'],

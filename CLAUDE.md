@@ -2983,9 +2983,9 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
 - **Navegador**: `handleSend` lee el turno con `lib/chat/picture-intent.ts` (`POST /api/ai/intent/picture`; Detener ya
   funciona y se ve la señal de pensar). `draw`/`edit` → `/api/ai/generate-image`; `about`/`both`/`words` → `/generate`
   con `pictureIntent`. `Regenerar` y un mensaje en cola de un chat cerrado (`pictureIntent: 'ask'`) los pregunta el
-  servidor. Solo dibuja lo que se leyó ahí. Reintentar una imagen que falló repite el mismo pedido (`imageRequest`).
-  Detener corta también el dibujo en el servidor (`streamId`, `/stop-stream` con scope `image`), y un mensaje que no
-  llegó a salir vuelve al compositor. Una respuesta a una imagen en cola recuerda a cuál y espera a que se abra su chat.
+  servidor. Solo dibuja lo que se leyó ahí, como una tarea del chat (ver «Las imágenes, también en la nube»). Un mensaje
+  que no llegó a salir vuelve al compositor. Una respuesta a una imagen en cola recuerda a cuál y espera a que se abra
+  su chat.
 - **La imagen de la que se habla** (`media/chat-pictures.js`): la respondida, la adjunta o la última de los 6 mensajes
   anteriores, enviada o dibujada (también dentro de una respuesta: `artifact:<id>`), solo del dueño del chat. Viaja con
   el mensaje para que el modelo la vea y nunca se guarda como adjunto de la pregunta; a un modelo que no ve imágenes se
@@ -4040,7 +4040,10 @@ datos inventados y «cámbiale el color a rojo» no llegaba al gráfico.
 - **Qué quiere el mensaje**: lo decide el juez de imágenes (`POST /api/ai/intent/picture`). Junto a una pieza responde
   también `change` o `another`; sin respuesta decide la regla (`ordersChange`). Una pregunta editada se lee con lo que había
   antes de ella (`questionId` → `readChat({ before })`).
-- **«Reintentar»** hace la misma pieza y editar su pregunta la vuelve a leer: `metadata.kind` dice qué era, también si falló.
+- **Repetir**: `metadata.kind` dice qué era y `metadata.request` con qué se pidió (voz, duración, estilo). «Reintentar», y el
+  «Intentar de nuevo» de una tarjeta que falló o se detuvo (`TaskRetryHost.askAgain`), hacen lo mismo otra vez desde su
+  pregunta (`userMessageId`: no se escribe dos veces). Editar la pregunta la vuelve a leer; la de una voz o una canción es
+  su texto. En el navegador todo pasa por `makePiece` / `makePieceAgain`.
 - `completeStructured` ya no recibe `maxTokens`: 16.000, o el límite del modelo si es menor. Con 4.000, un modelo que piensa
   dejaba el gráfico a medias.
 - La vista baja sola cuando llega lo hecho en la nube, salvo que la persona haya subido a leer.
@@ -4049,3 +4052,17 @@ datos inventados y «cámbiale el color a rojo» no llegaba al gráfico.
 - Tests: `backend/tests/{chat-pieces,direct-task-http,picture-judge,math-viz-generation}.test.js`,
   `tests/lib/picture-intent.test.ts`, `tests/components/queued-generation-attachments.test.tsx`,
   `e2e/chat-media-preview-players.spec.ts`.
+
+### Las imágenes, también en la nube (added 2026-12-24)
+
+Una imagen solo existía mientras la página que la pidió seguía abierta: al recargar o volver a su chat no se veían ni el
+pedido ni la imagen en camino.
+- **Servidor** (`/api/ai/generate-image` con `asTask: true`; `background` ya significa el fondo de la imagen): la misma
+  tarea de arriba (`kind: 'image'`). La respuesta guardada es la de siempre, con sus archivos. Sin `asTask` responde como
+  antes, para una pestaña anterior y para quien llama a la API.
+- **`services/media/picture-card.js`**: lo que se guarda con la tarjeta (`metadata.picture`): proporción, cantidad, la imagen
+  de la que se parte y el pedido que la dibuja otra vez. De una zona marcada solo quedan sus límites, no lo pintado.
+- **Navegador** (`lib/chat/cloud-picture.ts`, `drawPicture` / `drawAgain`): la burbuja y la imagen tomando forma se ven al
+  enviar, tras recargar y al volver desde otro chat; se dibujan de `metadata.picture`, no de un texto especial.
+- Tests: `backend/tests/direct-task-http.test.js`, `tests/lib/cloud-picture.test.ts`,
+  `tests/components/{queued-generation-attachments,task-retry-controls}.test.tsx`, `e2e/chat-picture-editor.spec.ts`.

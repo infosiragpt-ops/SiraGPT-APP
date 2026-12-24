@@ -227,7 +227,6 @@ import {
 import { serializeBranchedMessageMetadata } from "@/lib/chat/branch-metadata"
 import { authenticatedFetch, authSessionSignal, captureAuthSession, isAuthSessionCurrent } from "@/lib/authenticated-fetch"
 import { planCommand, researchQueryIssue } from "@/lib/chat/composer-command"
-import { shouldRecoverImageGenerationViaPolling } from "@/lib/image-generation-recovery"
 import { track } from "@/lib/analytics"
 import { aiService, buildProfessionalCapabilityPrompt, classifyIntentFastPath, extractRequestedVideoAspectRatio, extractRequestedVideoAudio, extractRequestedVideoDurationSeconds, extractRequestedVideoResolution, isComputerRequestPrompt, isImageOnlyAttachmentTurn, isPictureRequest, PROFESSIONAL_CAPABILITY_CONTRACTS, shouldQueueAttachmentAgentTask, shouldAutoActivateVideoGeneration, shouldRouteTextPromptThroughAgenticRuntime, shouldRouteThroughAgenticRuntime, shouldRouteWorkModePromptThroughAgentTask, type ChatIntent } from "@/lib/ai-service"
 import { resolveImageAttachmentUrl } from "@/lib/attachment-url"
@@ -267,7 +266,7 @@ import { pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf } from "@/lib
 import { runningVideos } from "@/lib/chat/running-videos"
 import { asksAboutPicture } from '@/lib/chat/image-followup'
 import { codeWordsMeanPicture, readPictureTurn } from '@/lib/chat/picture-intent'
-import { answeredPiece, besidePiece, pieceFor, PIECE_LABELS, type CloudPiece } from '@/lib/chat/cloud-pieces'
+import { answeredPiece, askedWith, besidePiece, pieceFor, PIECE_LABELS, type CloudPiece } from '@/lib/chat/cloud-pieces'
 import { imageAssetsFromMessages, type PictureEdit, type PictureTarget, type WorkspaceImage } from '@/lib/image-workspace'
 import { takePictureEdit } from '@/lib/chat/pending-picture-edit'
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
@@ -514,7 +513,7 @@ import {
   type VoiceModel,
 } from "@/lib/chat/media-composer-config"
 import { composerBlocksTools, composerDisablesAgentic, composerRevision, readComposerPermission, sameComposerRevision, supportsBackgroundTask } from "@/lib/chat/composer-session"
-import { detectComposerAutoMode, imageSettingsFromText, type ComposerAutoMode } from "@/lib/chat/composer-auto-mode"
+import { detectComposerAutoMode, type ComposerAutoMode } from "@/lib/chat/composer-auto-mode"
 import { currentPageFind, declinesWebSearch } from "@/backend/src/services/computer/web-search-directive"
 import type { FindInReader } from "@/components/chat/workspace-browser"
 import {
@@ -528,6 +527,7 @@ import {
 } from "@/lib/chat/media-mode-chips"
 import { consumeMediaModeLaunch, isMediaMode, MEDIA_MODE_LAUNCH_EVENT } from "@/lib/chat/media-mode-launch"
 import { clampVideoDuration, resolveVideoDurationSpec, stepVideoDuration } from "@/lib/chat/video-duration"
+import { pictureCard, pictureFor, savedPicture, type PictureCard } from "@/lib/chat/cloud-picture"
 import { adoptCloudTask, cloudTaskReceipt, localTaskCard, type CloudTaskReceipt } from "@/lib/chat/cloud-task"
 // Never-throwing clipboard (Capacitor → navigator.clipboard → execCommand fallback).
 // Direct navigator.clipboard.writeText() throws NotAllowedError in restrictive
@@ -731,13 +731,6 @@ const repliedPictureFile = (target: ComposerImageReplyTarget | null) => target?.
   status: 'completed',
 } : null;
 
-/** The chat with these rows at the end, unless it has them. */
-const withRows = <T extends { messages?: any[] }>(chat: T, rows: any[]): T => {
-  const shown = new Set((chat.messages || []).map(message => message.id));
-  const missing = rows.filter(row => !shown.has(row.id));
-  return missing.length ? { ...chat, messages: [...(chat.messages || []), ...missing] } : chat;
-};
-
 /** The same picture for a message that waited in the queue. */
 const queuedReplyTarget = ({ replyTarget, files }: PersistedComposerQueueItem): ComposerImageReplyTarget | null => {
   const file = replyTarget && files.find((row: any) => String(row.fileId || row.id) === replyTarget.fileId);
@@ -870,7 +863,6 @@ const ActionsDropdown = ({
   isUploading,
   isWebSearching,
   isLoading,
-  isGeneratingImage,
   isGeneratingVideo,
   isGeneratingPPT,
   isProcessingGmail,
@@ -1020,11 +1012,10 @@ const ActionsDropdown = ({
   };
 
   const isMenuDisabled = isLoading || isUploading || isWebSearching || isProcessingGmail || isProcessingGoogleServices;
-  const isToolSwitchDisabled = isMenuDisabled || isGeneratingImage;
   // Premium tools are also marketing/configuration previews for FREE users.
   // Keep them selectable while a normal chat response is loading so users can
   // open the tool chip and inspect model/settings options without generating.
-  const isPremiumPreviewSwitchDisabled = isGeneratingImage || isUploading;
+  const isPremiumPreviewSwitchDisabled = isUploading;
 
   const handleDropdownOpenChange = (open: boolean) => {
     setIsOpen(open);
@@ -1114,7 +1105,7 @@ const ActionsDropdown = ({
       brand: "word",
       label: "Word",
       active: isWordConnectorActive,
-      disabled: isToolSwitchDisabled,
+      disabled: isMenuDisabled,
       dotClassName: "bg-blue-500",
       iconClassName: "bg-blue-100 dark:bg-blue-900/20",
       icon: <OfficeFileIcon kind="word" size={16} className="h-4 w-4" />,
@@ -1128,7 +1119,7 @@ const ActionsDropdown = ({
       brand: "excel",
       label: "Excel",
       active: isExcelConnectorActive,
-      disabled: isToolSwitchDisabled,
+      disabled: isMenuDisabled,
       dotClassName: "bg-blue-500",
       iconClassName: "bg-blue-100 dark:bg-blue-900/20",
       icon: <OfficeFileIcon kind="excel" size={16} className="h-4 w-4" />,
@@ -1242,7 +1233,7 @@ const ActionsDropdown = ({
           <DropdownMenuItem
             className="liquid-menu-item"
             onSelect={handleFileUpload}
-            disabled={isUploading || isGeneratingImage}
+            disabled={isUploading}
           >
             <div className="flex items-center gap-3 w-full">
               <div className="liquid-icon w-8 h-8 shrink-0 rounded-full bg-blue-100 dark:bg-blue-900/20 flex items-center justify-center">
@@ -1260,7 +1251,7 @@ const ActionsDropdown = ({
             className="liquid-menu-item"
             data-testid="composer-add-folder"
             onSelect={handleFolderUpload}
-            disabled={isUploading || isGeneratingImage}
+            disabled={isUploading}
           >
             <div className="flex items-center gap-3 w-full">
               <div className="liquid-icon w-8 h-8 shrink-0 rounded-full bg-blue-100 dark:bg-blue-900/20 flex items-center justify-center">
@@ -1311,7 +1302,7 @@ const ActionsDropdown = ({
           <DropdownMenuItem
             className="liquid-menu-item"
             onClick={handleWebSearchToggle}
-            disabled={isWebSearching || isGeneratingImage}
+            disabled={isWebSearching}
           >
             <div className="flex items-center gap-3 w-full">
               <div className="liquid-icon w-8 h-8 shrink-0 rounded-full bg-emerald-100 dark:bg-emerald-900/20 flex items-center justify-center">
@@ -4938,7 +4929,6 @@ function ChatInterfaceContent() {
     const saved = loadChatDraft()
     if (saved?.trim()) setInput(prev => prev.trim() ? prev : saved)
   }, [loadChatDraft])
-  const [isGeneratingImage, setIsGeneratingImage] = React.useState(false)
   const [isVoiceGenerationActive, setIsVoiceGenerationActive] = React.useState(false)
   const [isGeneratingVoice, setIsGeneratingVoice] = React.useState(false)
   // Voice settings persist per browser (like the effort picker): choosing
@@ -5018,13 +5008,9 @@ function ChatInterfaceContent() {
   const [selectedVideoDuration, setSelectedVideoDuration] = React.useState<VideoDuration>(DEFAULT_VIDEO_DURATION)
   const [selectedVideoAudio, setSelectedVideoAudio] = React.useState(true)
   const [selectedVideoModel, setSelectedVideoModel] = React.useState(DEFAULT_VIDEO_MODEL)
-  /** The pictures being drawn, one per chat, with the rows their chat shows meanwhile. */
-  const imageJobsRef = React.useRef(new Map<string, { controller: AbortController; streamId: string; rows: any[] }>())
-  // Dedicated cancel handle for video generation, mirroring the image path so
-  // every composer-driven media kind cancels through the same mechanism.
+  // Dedicated cancel handle for video generation.
   const videoAbortControllerRef = React.useRef<AbortController | null>(null)
   const currentVideoOperationIdRef = React.useRef<string | null>(null)
-  const isGeneratingImageRef = React.useRef(false)
   const isGeneratingVoiceRef = React.useRef(false)
   const isGeneratingMusicRef = React.useRef(false)
   const isGeneratingVideoRef = React.useRef(false)
@@ -6398,21 +6384,6 @@ function ChatInterfaceContent() {
     setComputerUseScreenshot(null);
   }, [setActiveSearchActivityId, closeAllToolsAndConnectors, setChatType, clearReasoning, setUploadedFiles, closeSources, loadChatDraft]);
 
-  const markImageGenerationStopped = React.useCallback((chatId: string) => {
-    setCurrentChat(prevChat => {
-      if (prevChat?.id !== chatId) return prevChat;
-      let changed = false;
-      const newMessages = (prevChat.messages || []).map((msg: any) => {
-        if (msg.content === '[GENERATING_IMAGE]') {
-          changed = true;
-          return { ...msg, content: '', error: 'Generación de imagen detenida.' };
-        }
-        return msg;
-      });
-      return changed ? { ...prevChat, messages: newMessages } : prevChat;
-    });
-  }, [setCurrentChat]);
-
   // «Detener» on the transcriptions this chat handed off: the server closes
   // their deliveries, stops the recordings and leaves one line that settles
   // the turn; the chat is re-read so the spinner stops at once.
@@ -6532,22 +6503,10 @@ function ChatInterfaceContent() {
       searchAbortControllerRef.current = null;
       setIsWebSearching(false);
     }
-    const imageJob = targetChatId ? imageJobsRef.current.get(targetChatId) : undefined;
-    if (targetChatId && imageJob) {
-      imageJob.controller.abort();
-      markImageGenerationStopped(targetChatId);
-      toast.info('Generación de imagen detenida');
-      // Closing the request does not stop the drawing, which is paid. One that
-      // was ready before the Stop is in the chat.
-      void apiClient.stopAIStream(imageJob.streamId, targetChatId, 'image').then((result: any) => {
-        if (result?.alreadyFinished && currentChatIdRef.current === targetChatId) void selectChat(targetChatId);
-      }).catch(() => undefined);
-    }
-    // Video now cancels through the same dedicated-AbortController mechanism as
-    // image: abort the kickoff request, then clear the long-running media
-    // indicators (video / slides) so the composer returns to idle. (The remote
-    // render is a POST→poll job, so server-side completion may still finish;
-    // this frees the UI and matches the image path.)
+    // Video cancels through its own AbortController: abort the kickoff request,
+    // then clear the long-running media indicators (video / slides) so the
+    // composer returns to idle. (The remote render is a POST→poll job, so
+    // server-side completion may still finish; this frees the UI.)
     const videoController = videoAbortControllerRef.current;
     const ownsVideoGeneration = Boolean(videoController && (!targetChatId || videoController === scopedController));
     if (videoController && ownsVideoGeneration) {
@@ -6576,7 +6535,7 @@ function ChatInterfaceContent() {
       setIsSending(false);
       setSendingChatId(null);
     }
-  }, [activeStreamingChatIds, currentChatId, user?.id, stopDocumentSandbox, cancelPendingMediaDeliveries, stopRunningVideos, markImageGenerationStopped, markLocalJobIdle, selectChat, sendingChatId, setChatType, stopStreaming]);
+  }, [activeStreamingChatIds, currentChatId, user?.id, stopDocumentSandbox, cancelPendingMediaDeliveries, stopRunningVideos, markLocalJobIdle, sendingChatId, setChatType, stopStreaming]);
 
   // Add reasoning steps to chat messages as they come in
   React.useEffect(() => {
@@ -8571,12 +8530,9 @@ But first, you need to connect your Spotify account securely using the button be
   // Replace the commented useEffect and add a new one for chat switching
   React.useEffect(() => {
     if (prevChatIdRef.current && prevChatIdRef.current !== currentChat?.id) {
-      // Reset generation modes when switching chats, except while an image
-      // request is actively using the current composer mode.
-      if (isGeneratingImageRef.current) {
-        // Automatic image generation stays non-sticky in normal chat mode.
-        setChatType('text');
-      } else if (isGeneratingVoiceRef.current) {
+      // Reset generation modes when switching chats, except while a request
+      // is actively using the current composer mode.
+      if (isGeneratingVoiceRef.current) {
         setIsVoiceGenerationActive(true);
         setChatType('text');
       } else if (isGeneratingMusicRef.current) {
@@ -8612,9 +8568,7 @@ But first, you need to connect your Spotify account securely using the button be
     const isCurrentHydration = () => !cancelled && currentChatRef.current?.id === hydrationChatId;
 
     // Close all connectors first when switching chats.
-    if (isGeneratingImageRef.current) {
-      setChatType('text');
-    } else if (isGeneratingVoiceRef.current) {
+    if (isGeneratingVoiceRef.current) {
       setIsVoiceGenerationActive(true);
       setChatType('text');
     } else if (isGeneratingMusicRef.current) {
@@ -9988,11 +9942,12 @@ But first, you need to connect your Spotify account securely using the button be
   // A retry is admitted by the server for one completed attempt. Reserve
   // its own chat synchronously while asking, then pass the receipt to the
   // existing background poll. A hidden chat can pick up that receipt later.
+  const againFromRef = React.useRef<(messageId?: string) => (() => void) | null>(() => null)
   const retryHost = React.useMemo<TaskRetryHost | null>(() => {
     const chatId = currentChatId
     const ownerId = queueOwnerId
     if (!chatId || !ownerId) return null
-    return { ownerId, chatId, reserve(taskId, messageId) {
+    return { ownerId, chatId, askAgain: messageId => againFromRef.current(messageId), reserve(taskId, messageId) {
       const chat = currentChatRef.current
       if (ownerId !== queueOwnerRef.current || chatId !== currentChatIdRef.current ||
           chat?.id !== chatId || isCurrentChatStreaming || sendInFlightChatsRef.current.has(chatId) ||
@@ -11612,18 +11567,22 @@ But first, you need to connect your Spotify account securely using the button be
       const drawsHere = picture?.kind === 'edit' || picture?.kind === 'draw';
       // One made from a recording goes to the media branch below.
       if (picture && drawsHere && !attachmentsBesideImagesAreMedia(filesToSend)) {
-        const { kind, pictureId } = picture;
-        // With pictures attached the words say which one is edited, and it can
-        // be one of the chat («ponle este logo a la imagen anterior»).
-        const target = kind === 'draw'
-          ? (filesToSend.length ? undefined : { operation: 'generate' as const })
-          : imageEditTarget || (imageIds.length ? { operation: 'edit' as const } : {
-            fileId: String(pictureId), operation: 'edit' as const, replyToImage: true,
-            aspectRatio: imageAssetsFromMessages(chatToUpdate?.messages || []).find(image => image.fileId === pictureId)?.aspectRatio,
-          });
-        const sources = kind === 'draw' ? [...imageIds, ...collectUploadFileIds(filesToSend)] : imageIds;
-        if (await handleImageGeneration(msg, sources, target, {
-          question: userMessage, temporaryChatId: isNewChat ? provisionalChatId : undefined, signal: intentController.signal, takeBack,
+        const drawing = pictureFor(msg, picture, {
+          messages: [...(chatToUpdate?.messages || []), userMessage], imageIds, fileIds: collectUploadFileIds(filesToSend), replied: imageEditTarget,
+        });
+        if (await drawPicture(drawing, {
+          question: userMessage,
+          placeholderId: assistantPlaceholder.id,
+          // Its chat takes the place of the one painted at Send, wherever the person is by then.
+          ...(isNewChat ? { first: {
+            open: async () => (await createNewChat('text', msg, undefined, {
+              skipInitialProcessing: true,
+              temporaryChatId: provisionalChatId,
+              onCreated: (id, background) => bindCreatedChat(id, provisionalChatId, background),
+            }))?.id,
+            signal: intentController.signal,
+            takeBack,
+          } } : {}),
         })) markQueuedSendSucceeded();
         return;
       }
@@ -11914,7 +11873,7 @@ But first, you need to connect your Spotify account securely using the button be
           }
           break;
         case 'webdev':
-          deliverySucceeded = await handleWebDevGeneration(msg, filesToSend, assistantPlaceholder.id);
+          deliverySucceeded = await makePiece('webdev', msg, { files: filesToSend }, assistantPlaceholder.id);
           break;
         case 'figma':
         case 'chart':
@@ -11934,7 +11893,7 @@ But first, you need to connect your Spotify account securely using the button be
           if (allowTaskWorker && shouldRouteTextPromptThroughAgenticRuntime(msg, filesToSend)) {
             await runClassifiedAgentTask();
           } else if (piece && !filesToSend.length && !pickedSkills.length) {
-            deliverySucceeded = await handlePieceGeneration(piece, msg, assistantPlaceholder.id);
+            deliverySucceeded = await makePiece(piece, msg, {}, assistantPlaceholder.id);
           } else {
             await runContextPipeline(intent);
           }
@@ -12326,237 +12285,27 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     }
   }
 
-  // The server picks the image model and reads the format and the amount from
-  // the words; what is read here only shapes the card shown meanwhile.
-  const handleImageGeneration = async (
-    prompt: string,
-    files?: string[],
-    target?: PictureTarget,
-    /** The message that asks for it, and how to give it back if its chat cannot be created. */
-    turn?: { question: any; words?: string; source?: WorkspaceImage; temporaryChatId?: string; signal?: AbortSignal; takeBack?: () => void },
-  ): Promise<boolean> => {
-    const { aspectRatio: targetAspectRatio, ...edit } = target ?? { aspectRatio: undefined };
-    const words = turn?.words || prompt;
-    const asked = imageSettingsFromText(words);
-
-    const controller = new AbortController();
-    isGeneratingImageRef.current = true;
-    setIsGeneratingImage(true);
-
-    let activeChat = currentChat as any;
-    let activeChatId = activeChat?.id as string | undefined;
-    try {
-      if (!activeChatId) {
-        const temporaryChatId = turn?.temporaryChatId;
-        const newChat = await createNewChat('text', prompt, undefined, {
-          skipInitialProcessing: true,
-          temporaryChatId,
-          onCreated: (id, background) => bindCreatedChat(id, temporaryChatId, background),
-        });
-        activeChat = newChat as any;
-        activeChatId = activeChat?.id;
-      }
-
-      if (!activeChatId) {
-        throw new Error('No se pudo crear el chat para generar la imagen.');
-      }
-      if (turn?.signal?.aborted) controller.abort();
-      markLocalJobBusy(activeChatId, controller);
-
-      const edited = turn?.source || (target?.fileId
-        ? imageAssetsFromMessages(activeChat?.messages || []).find(image => image.fileId === target.fileId)
-        : undefined);
-      const assistantPlaceholder = {
-        id: `msg-assistant-generating-${Date.now()}`,
-        chatId: activeChatId,
-        role: 'ASSISTANT' as const,
-        content: '[GENERATING_IMAGE]',
-        timestamp: new Date().toISOString(),
-        metadata: JSON.stringify({
-          aspectRatio: asked.imageAspectRatio || targetAspectRatio || edited?.aspectRatio
-            || (edited?.width && edited.height ? `${edited.width}:${edited.height}` : '1:1'),
-          imageCount: asked.imageCount || 1,
-          sourceUrl: edited?.url,
-          imageRequest: { prompt, files, target, words: turn?.words },
-        }),
-      };
-
-      const rows = turn ? [{ ...turn.question, chatId: activeChatId }, assistantPlaceholder] : [assistantPlaceholder];
-      const streamId = safeUUID();
-      imageJobsRef.current.set(activeChatId, { controller, streamId, rows });
-      setCurrentChat(prevChat => prevChat && prevChat.id === activeChatId ? withRows(prevChat, rows) : prevChat);
-
-      const chosen = resolveCatalogModel(selectedModel, availableModels, selectProvider);
-      const payload: Parameters<typeof apiClient.generateImage>[0] = {
-        prompt,
-        chatId: activeChatId,
-        streamId,
-        ...(words !== prompt ? { userText: words } : {}),
-        chatProvider: chosen.provider,
-        chatModel: chosen.name,
-        ...(asked.imageQuality ? { quality: asked.imageQuality } : {}),
-        ...(target?.operation === 'reframe' ? { aspectRatio: targetAspectRatio } : {}),
-      };
-
-      if (files && files[0]) {
-        payload.fileId = files[0];
-        payload.referenceFileIds = [...new Set(files)].slice(0, 8);
-      }
-      Object.assign(payload, edit);
-      // handleSend consumes its attachment snapshot; newer draft files belong to the composer.
-      const imageRequestStartedAt = Date.now();
-      try {
-        await apiClient.generateImage(payload, { signal: controller.signal });
-      } catch (genError: any) {
-        const userAborted = controller.signal.aborted || genError?.name === 'AbortError';
-        // Mobile Safari and edge proxies can drop a long image request without
-        // a usable response while the backend keeps generating and persists
-        // the result into the chat. Poll the conversation for the final
-        // image/error message on recoverable transport cuts. Functional HTTP
-        // errors and explicit user cancellation still go through the outer catch.
-        const connectionCut = shouldRecoverImageGenerationViaPolling(genError, imageRequestStartedAt, {
-          userAborted,
-        });
-        if (!connectionCut) {
-          throw genError;
-        }
-        const outcome = await apiClient.waitForGeneratedImage(activeChatId, imageRequestStartedAt, {
-          signal: controller.signal,
-        });
-        if (outcome === 'error') {
-          // El backend persistió el fallo como mensaje del chat: recargamos
-          // para mostrarlo y avisamos, sin pasar por el catch externo (el
-          // mensaje de error ya está en el hilo).
-          if (currentChatIdRef.current === activeChatId) {
-            await selectChat(activeChatId);
-          }
-          toast.error('No se pudo generar la imagen. Inténtalo de nuevo.');
-          return false;
-        }
-        if (outcome !== 'image') {
-          throw genError;
-        }
-      }
-
-      if (!controller.signal.aborted) {
-        // The saved rows replace the card.
-        imageJobsRef.current.delete(activeChatId);
-        if (currentChatIdRef.current === activeChatId) {
-          await selectChat(activeChatId);
-        }
-        toast.success('Imagen generada correctamente');
-        return true;
-      }
-      return false;
-    } catch (error: any) {
-      const wasAbort = controller.signal.aborted || error?.name === 'AbortError';
-      if (wasAbort && activeChatId) {
-        markImageGenerationStopped(activeChatId);
-        return false;
-      }
-
-      // One classification: only the user's own plan quota / credits opens
-      // the upgrade prompt; everything else is explained in Spanish (a
-      // provider's own message, e.g. «… no tiene saldo ahora», verbatim).
-      const imageFailure = describeGenerateFailure(error);
-      const errorMessage = friendlyGenerateError(error) || 'No se pudo generar la imagen. Inténtalo de nuevo.';
-
-      console.error('Image generation failed:', error)
-
-      // Plan quota / credits (402, quota_exceeded, monthly limit) only —
-      // never a bare 429 rate limit.
-      if (imageFailure.kind === 'quota') {
-
-        // Show upgrade modal for plan quota errors
-        setSubscribeOpen(true);
-        toast.error('Tu plan necesita una mejora para continuar.');
-
-        const updateChatWithLimitError = (prevChat: any) => {
-          if (prevChat?.id !== activeChatId) return prevChat;
-          const newMessages = prevChat.messages.map((msg: any) => {
-            if (msg.content === '[GENERATING_IMAGE]') {
-              return {
-                ...msg,
-                content: 'Tu plan necesita una mejora para continuar generando imágenes.',
-                error: 'Tu plan necesita una mejora para continuar generando imágenes.'
-              };
-            }
-            return msg;
-          });
-          return { ...prevChat, messages: newMessages };
-        };
-
-        setCurrentChat(updateChatWithLimitError);
-        return false;
-      }
-
-      toast.error(errorMessage);
-      if (!activeChatId) {
-        turn?.takeBack?.();
-        return false;
-      }
-
-      const updateChatWithError = (prevChat: any) => {
-        if (!prevChat) return prevChat;
-        if (prevChat.id !== activeChatId) return prevChat;
-        // Find the placeholder and update it with the error
-        const newMessages = prevChat.messages.map((msg: any) => {
-          if (msg.content === '[GENERATING_IMAGE]') {
-            return { ...msg, content: "", error: errorMessage };
-          }
-          return msg;
-        });
-        return { ...prevChat, messages: newMessages };
-      };
-
-      setCurrentChat(updateChatWithError);
-      return false;
-    } finally {
-      if (activeChatId && imageJobsRef.current.get(activeChatId)?.controller === controller) {
-        imageJobsRef.current.delete(activeChatId);
-      }
-      markLocalJobIdle(activeChatId, controller);
-      isGeneratingImageRef.current = imageJobsRef.current.size > 0;
-      setIsGeneratingImage(imageJobsRef.current.size > 0)
-    }
-  }
-
-  // A picture being drawn keeps its question and its card when its chat is opened again.
-  React.useEffect(() => {
-    const rows = currentChatId ? imageJobsRef.current.get(currentChatId)?.rows : undefined;
-    if (rows) setCurrentChat(chat => chat && chat.id === currentChatId ? withRows(chat, rows) : chat);
-  }, [currentChatId, currentChat?.messages, setCurrentChat]);
-
   const answerInProgress = (chatId: string): boolean => {
     const busy = isCurrentChatStreaming || isCurrentChatLocalJobBusy || sendInFlightChatsRef.current.has(chatId);
     if (busy) toast.info('Espera a que termine la respuesta en curso.');
     return busy;
   };
-  // A picture that failed or was stopped was never saved: the same request goes again.
-  const drawAgain = (messageId: string): boolean => {
-    const messages: any[] = currentChat?.messages || [];
-    const at = messages.findIndex(message => message.id === messageId && message.error);
-    const request = parseAgentTaskMessageMetadata(messages[at]?.metadata).imageRequest;
-    if (!currentChat || !request) return false;
-    if (answerInProgress(currentChat.id)) return true;
-    setCurrentChat(prevChat => prevChat && { ...prevChat, messages: prevChat.messages.filter(message => message.id !== messageId) });
-    const question = messages.slice(0, at).reverse().find(message => String(message.role).toUpperCase() === 'USER');
-    void handleImageGeneration(request.prompt, request.files, request.target, question && { question, words: request.words });
-    return true;
-  };
-  const chartAgain = (messageId: string): boolean => {
+  // What was made in the cloud is made again from its question, also when it failed.
+  const againFrom = (messageId?: string): (() => void) | null => {
     const messages = currentChat?.messages || [];
     const at = messages.findIndex(message => message.id === messageId);
+    const answer = messages[at];
     const question = messages[at - 1];
-    const piece = answeredPiece(messages[at]);
-    if (!currentChat || !piece || question?.role !== 'USER') return false;
-    if (answerInProgress(currentChat.id)) return true;
-    void makePieceAgain(piece, question, question.content);
-    return true;
+    const picture = savedPicture(answer);
+    const piece = answeredPiece(answer);
+    if (!currentChat || question?.role !== 'USER' || !(picture || piece)) return null;
+    return () => {
+      if (answerInProgress(currentChat.id)) return;
+      if (picture) void drawAgain(picture, question, question.content);
+      else if (piece) void makePieceAgain(piece, question, question.content, askedWith(answer));
+    };
   };
-  const askedAgain = (messageId: string): boolean => drawAgain(messageId) || chartAgain(messageId);
-  const askedAgainRef = React.useRef(askedAgain);
-  askedAgainRef.current = askedAgain;
+  againFromRef.current = againFrom;
 
   // An edit made with the image tools: the request and the new picture loading
   // are in the conversation at once. Returns why it cannot start.
@@ -12566,8 +12315,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       return 'Espera a que termine la respuesta en curso.';
     }
     closeImageWorkspace();
-    void handleImageGeneration(prompt, undefined, target, {
-      words, source,
+    void drawPicture(pictureCard(prompt, { target, words, source }), {
       question: { id: `msg-user-${Date.now()}`, role: 'USER', content: words, timestamp: new Date().toISOString() },
     });
     scrollToBottom();
@@ -12589,7 +12337,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   }, [currentChat?.id, currentChat?.messages, isCurrentChatStreaming, isCurrentChatLocalJobBusy]);
 
   const retryAnswer = React.useCallback(
-    (messageId: string) => askedAgainRef.current(messageId) ? undefined : regenerateMessage(messageId),
+    (messageId: string) => {
+      const again = againFromRef.current(messageId)
+      return again ? again() : regenerateMessage(messageId)
+    },
     [regenerateMessage],
   );
 
@@ -12721,30 +12472,42 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     setAgentTaskRecoveryHydrationNonce(value => value + 1);
   };
 
-  // A voice, a song or a web page is made by the server as a task of its chat.
-  // The question and a card appear at Send; then the chat follows the task as
-  // it does after a reload or on another device.
-  const makeInCloud = async (text: string, { label, files = [], asked = false, placeholderId, launch }: {
+  // A picture, a voice, a song or a web page is made by the server as a task of
+  // its chat. The question and a card appear at Send; then the chat follows the
+  // task as it does after a reload or on another device.
+  const makeInCloud = async (text: string, { label, files = [], asked = false, question, placeholderId, metadata, first, launch }: {
     label: string
     files?: any[]
     /** The question is already on screen. */
     asked?: boolean
+    /** The question as it was painted at Send, for the chat to show it once. */
+    question?: any
     /** The empty reply painted at Send, whose place the card takes. */
     placeholderId?: string
+    /** What the card is drawn from. */
+    metadata?: object
+    /** A first message, already on screen: its chat, a Stop meanwhile, and how to give it back. */
+    first?: { open: () => Promise<string | undefined>; signal: AbortSignal; takeBack: () => void }
     launch: (chatId: string) => Promise<{ content?: string }>
   }): Promise<boolean> => {
     let chatId = currentChat?.id || '';
     if (!chatId) {
       try {
-        const response = await apiClient.createChat({
-          title: deriveSmartChatTitle(text, files, "Nuevo chat"),
-          model: selectedModel,
-        });
-        chatId = response.chat.id;
-        await selectChat(chatId);
+        if (first) {
+          chatId = await first.open() || '';
+          if (!chatId) throw new Error('chat_unavailable');
+        } else {
+          const response = await apiClient.createChat({
+            title: deriveSmartChatTitle(text, files, "Nuevo chat"),
+            model: selectedModel,
+          });
+          chatId = response.chat.id;
+          await selectChat(chatId);
+        }
       } catch {
         toast.error('No se pudo crear el chat. Inténtalo de nuevo.');
-        if (!placeholderId) returnToComposer(text, files);
+        if (first) first.takeBack();
+        else if (!placeholderId) returnToComposer(text, files);
         return false;
       }
     }
@@ -12756,16 +12519,19 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     ));
     const show = (content: string) => edit(messages => messages.map(m => m.id === cardId ? { ...m, content } : m));
     let receipt: CloudTaskReceipt | null = null;
+    const row = asked ? null : {
+      id: `msg-user-${Date.now()}`, role: 'USER', content: text, timestamp,
+      files: snapshotComposerFilesForMessage(files), ...question, chatId,
+    };
+    if (first?.signal.aborted) controller.abort();
     markLocalJobBusy(chatId, controller);
     edit(messages => [
-      ...messages.filter(m => m.id !== cardId),
-      ...(asked ? [] : [{
-        id: `msg-user-${Date.now()}`, chatId, role: 'USER', content: text, timestamp,
-        files: snapshotComposerFilesForMessage(files),
-      }]),
-      { id: cardId, chatId, role: 'ASSISTANT', content: localTaskCard(label), timestamp },
+      ...messages.filter(m => m.id !== cardId && m.id !== row?.id),
+      ...(row ? [row] : []),
+      { id: cardId, chatId, role: 'ASSISTANT', content: localTaskCard(label), timestamp, ...(metadata ? { metadata: JSON.stringify(metadata) } : {}) },
     ]);
     try {
+      controller.signal.throwIfAborted();
       // Stop never cuts this request: the server may have started already.
       const response = await launch(chatId);
       receipt = cloudTaskReceipt(response);
@@ -12775,7 +12541,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       const stopped = controller.signal.aborted;
       const message = stopped ? 'aborted' : error?.message || 'No se pudo iniciar. Inténtalo de nuevo.';
       show(localTaskCard(label, message));
-      if (!stopped) toast.error(message);
+      if (!stopped) {
+        toast.error(message);
+        if (describeGenerateFailure(error).kind === 'quota') setSubscribeOpen(true);
+      }
       return false;
     } finally {
       markLocalJobIdle(chatId, controller);
@@ -12783,33 +12552,30 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     }
   };
 
-  const handleWebDevGeneration = (prompt: string, filesToSend: any[], placeholderId: string): Promise<boolean> => makeInCloud(prompt, {
-    label: 'Creando la página web',
-    files: filesToSend,
-    asked: Boolean(currentChat),
-    placeholderId,
-    launch: (chatId) => apiClient.generateWebPage({
-      prompt: buildProfessionalCapabilityPrompt('webdev', prompt),
-      displayPrompt: prompt,
-      chatId,
-      provider: selectProvider,
-      model: selectedModel,
-      // The sent snapshot, never files from a newer composer draft.
-      files: collectUploadFileIds(filesToSend),
-    }),
+  // A voice, a song, a web page, a chart, a calculation, a floor plan or a mini app.
+  type AskedPiece = { files?: any[]; request?: Record<string, unknown> }
+  const launchPiece = (piece: CloudPiece, text: string, { files = [], request }: AskedPiece, chatId: string, questionId?: string) => {
+    const turn = { chatId, ...(questionId ? { regenerate: true, userMessageId: questionId } : {}) };
+    if (piece === 'speech') return apiClient.generateSpeechMessage({ ...request, ...turn, text });
+    if (piece === 'music') return apiClient.generateMusicMessage({ ...request, ...turn, text, background: true });
+    const chosen = { ...turn, provider: selectProvider, model: selectedModel };
+    return piece === 'webdev'
+      ? apiClient.generateWebPage({
+        ...chosen, prompt: buildProfessionalCapabilityPrompt('webdev', text), displayPrompt: text,
+        // The sent snapshot, never files from a newer composer draft.
+        files: collectUploadFileIds(files),
+      })
+      : apiClient.makePiece(piece, { ...chosen, prompt: text });
+  };
+  const pieceCard = (piece: CloudPiece, { request }: AskedPiece) => ({
+    label: PIECE_LABELS[piece], metadata: { kind: piece, ...(request ? { request } : {}) },
   });
-
-  const launchPiece = (piece: CloudPiece, prompt: string, chatId: string, questionId?: string) => apiClient.makePiece(piece, {
-    prompt, chatId, provider: selectProvider, model: selectedModel,
-    ...(questionId ? { regenerate: true, userMessageId: questionId } : {}),
-  });
-
-  // A chart, a calculation, a floor plan or a mini app.
-  const handlePieceGeneration = (piece: CloudPiece, prompt: string, placeholderId: string): Promise<boolean> => makeInCloud(prompt, {
-    label: PIECE_LABELS[piece],
-    asked: Boolean(currentChat),
+  const makePiece = (piece: CloudPiece, text: string, asked: AskedPiece = {}, placeholderId?: string): Promise<boolean> => makeInCloud(text, {
+    ...pieceCard(piece, asked),
+    files: asked.files,
+    asked: Boolean(placeholderId && currentChat),
     placeholderId,
-    launch: (chatId) => launchPiece(piece, prompt, chatId),
+    launch: (chatId) => launchPiece(piece, text, asked, chatId),
   });
 
   // The same question again, or with other words: its answer, and what came
@@ -12821,35 +12587,72 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       return prev && at >= 0 ? { ...prev, messages: [...prev.messages.slice(0, at), { ...prev.messages[at], content: text }, ...answer] } : prev;
     });
   };
-  const askAgain = (question: { id: string }, text: string, { label, launch }: {
+  const askAgain = (question: { id: string }, text: string, { label, metadata, launch }: {
     label: string
-    launch: (chatId: string, questionId: string) => Promise<{ content?: string }>
+    metadata?: object
+    launch: (chatId: string, questionId?: string) => Promise<{ content?: string }>
   }): Promise<boolean> => {
+    // A request that was refused left nothing in the server: it is a new question there.
+    const questionId = question.id.startsWith('msg-') ? undefined : question.id;
     goBackTo(question, text);
     return makeInCloud(text, {
       label,
+      metadata,
       asked: true,
       launch: async (chatId) => {
-        await apiClient.editUserMessage(question.id, { content: text });
-        return launch(chatId, question.id);
+        if (questionId) await apiClient.editUserMessage(questionId, { content: text });
+        return launch(chatId, questionId);
       },
     });
   };
-  const makePieceAgain = (piece: CloudPiece, question: { id: string }, text: string) => askAgain(question, text, {
-    label: PIECE_LABELS[piece], launch: (chatId, questionId) => launchPiece(piece, text, chatId, questionId),
+  const makePieceAgain = (piece: CloudPiece, question: any, text: string, request?: Record<string, unknown>) => {
+    const asked = { files: parseMessageFilesForRender(question.files), request };
+    return askAgain(question, text, {
+      ...pieceCard(piece, asked), launch: (chatId, questionId) => launchPiece(piece, text, asked, chatId, questionId),
+    });
+  };
+  const launchPicture = ({ request }: PictureCard, chatId: string, questionId?: string) => {
+    const chosen = resolveCatalogModel(selectedModel, availableModels, selectProvider);
+    return apiClient.generateImage({
+      ...request, chatId, chatProvider: chosen.provider, chatModel: chosen.name,
+      ...(questionId ? { userMessageId: questionId } : {}),
+    });
+  };
+  const paintedAs = (picture: PictureCard) => ({ label: 'Creando la imagen', metadata: { kind: 'image', picture } });
+  const drawPicture = (picture: PictureCard, turn: Pick<Parameters<typeof makeInCloud>[1], 'question' | 'placeholderId' | 'first'>): Promise<boolean> =>
+    makeInCloud(turn.question.content, { ...paintedAs(picture), ...turn, launch: (chatId) => launchPicture(picture, chatId) });
+  const drawAgain = (picture: PictureCard, question: { id: string }, text: string) => askAgain(question, text, {
+    ...paintedAs(picture), launch: (chatId, questionId) => launchPicture(picture, chatId, questionId),
   });
-  // The question of a chart, edited, may ask for another thing: it is read as a
-  // new message is, with what came before it.
-  const resendPieceQuestion = async (question: { id: string }, text: string) => {
+
+  // The question of a picture or a chart, edited, may ask for another thing: it
+  // is read as a new message is, with what came before it.
+  const resendPieceQuestion = async (question: any, text: string) => {
     if (!currentChat) return;
     const { id: chatId, messages } = currentChat;
+    const at = messages.findIndex(m => m.id === question.id);
+    const answer = messages[at + 1];
+    const made = answeredPiece(answer);
+    // The question of a voice or a song is its text, not a message to read.
+    if (made === 'speech' || made === 'music') return void await makePieceAgain(made, question, text, askedWith(answer));
+    const files = parseMessageFilesForRender(question.files);
+    const imageIds = collectImageUploadFileIds(files);
+    // One that answered to a picture, or marked a zone of it, still does.
+    const { fileId, operation, selection } = savedPicture(answer)?.request || {};
+    const replied = fileId && operation !== 'generate' && !imageIds.includes(fileId)
+      ? { fileId, operation: 'edit' as const, replyToImage: true, ...(selection ? { selection } : {}) } : null;
     const reading = new AbortController();
     goBackTo(question, text, { id: `msg-ai-${Date.now()}`, chatId, role: 'ASSISTANT', content: localTaskCard('Leyendo tu mensaje'), timestamp: new Date().toISOString() });
     markLocalJobBusy(chatId, reading);
     const read = await readPictureTurn(text, {
-      messages: messages.slice(0, messages.findIndex(m => m.id === question.id)),
-      attachedIds: [],
-      ask: () => apiClient.pictureIntent({ prompt: text, provider: selectProvider, model: selectedModel, chatId, questionId: question.id }, reading.signal),
+      messages: messages.slice(0, at),
+      repliedId: replied?.fileId,
+      attachedIds: imageIds,
+      withFiles: files.length > 0,
+      ask: () => apiClient.pictureIntent({
+        prompt: text, provider: selectProvider, model: selectedModel, chatId, questionId: question.id,
+        repliedId: replied?.fileId, attachedIds: collectUploadFileIds(files),
+      }, reading.signal),
     });
     markLocalJobIdle(chatId, reading);
     if (reading.signal.aborted) {
@@ -12857,7 +12660,14 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       setCurrentChat(prev => prev?.id === chatId ? { ...prev, messages } : prev);
       return;
     }
-    const piece = pieceFor(besidePiece(classifyIntentFastPath(text) || 'text', read));
+    if (read?.kind === 'edit' || read?.kind === 'draw') {
+      await drawAgain(pictureFor(text, read, {
+        messages: messages.slice(0, at + 1), imageIds, fileIds: collectUploadFileIds(files), replied,
+      }), question, text);
+      return;
+    }
+    const intent = besidePiece(classifyIntentFastPath(text) || 'text', read);
+    const piece = intent === 'webdev' ? intent : pieceFor(intent);
     if (piece) await makePieceAgain(piece, question, text);
     else editAndRegenerate(question.id, text);
   };
@@ -13279,8 +13089,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   // clicked from chat B aborts chat A's job.
   const isCurrentChatMediaBusy =
     isCurrentChatLocalJobBusy &&
-    (isGeneratingImage || isGeneratingVoice || isGeneratingVideo || isGeneratingPPT || isGeneratingMusic);
-  const isIdlePlaceholderComposer = isInitial && !isCurrentChatStreaming && !isCurrentChatLocalJobBusy && !isGeneratingVideo && !isGeneratingImage && !isGeneratingVoice && !isGeneratingMusic && !isGeneratingPPT && !isSendingForCurrentChat && !isNewChatAdmissionPending;
+    (isGeneratingVoice || isGeneratingVideo || isGeneratingPPT || isGeneratingMusic);
+  const isIdlePlaceholderComposer = isInitial && !isCurrentChatStreaming && !isCurrentChatLocalJobBusy && !isGeneratingVideo && !isGeneratingVoice && !isGeneratingMusic && !isGeneratingPPT && !isSendingForCurrentChat && !isNewChatAdmissionPending;
   const isStopButtonVisible = !isIdlePlaceholderComposer && (
     isCurrentChatLoading ||
     isCurrentChatStreaming ||
@@ -13952,7 +13762,6 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     isUploading,
     isWebSearching: academicBusy || (isCurrentChatLocalJobBusy && isWebSearching),
     isLoading: isCurrentChatLoading,
-    isGeneratingImage: isCurrentChatLocalJobBusy && isGeneratingImage,
     isGeneratingVideo: isCurrentChatLocalJobBusy && isGeneratingVideo,
     isGeneratingPPT,
     isProcessingGmail: isCurrentChatLocalJobBusy && isProcessingGmail,
@@ -14085,17 +13894,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       return;
     }
 
-    await makeInCloud(narration, {
-      label: 'Generando audio',
-      files: filesToSend,
-      launch: (chatId) => launchSpeech(narration, chatId),
-    });
+    await makePiece('speech', narration, { files: filesToSend, request: chosenVoice() });
   };
 
-  const launchSpeech = (text: string, chatId: string, editedMessageId?: string) => apiClient.generateSpeechMessage({
-    text,
-    chatId,
-    ...(editedMessageId ? { regenerate: true, userMessageId: editedMessageId } : {}),
+  const chosenVoice = () => ({
     model: selectedVoiceModel,
     language: selectedVoiceLanguage,
     accent: selectedVoiceAccent,
@@ -14123,10 +13925,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       await handleVoiceGeneration(narration, []);
       return;
     }
-    await askAgain(question, narration, {
-      label: 'Generando audio',
-      launch: (chatId, questionId) => launchSpeech(narration, chatId, questionId),
-    });
+    await makePieceAgain('speech', question, narration, chosenVoice());
   };
 
   // Stable wrapper passed to the memoized MessageComponent. A ref keeps the
@@ -14187,7 +13986,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         void handleVoiceEditResend(messageId, newContent);
         return;
       }
-      const made = !files?.length && answeredPiece(chat.messages[chat.messages.indexOf(message) + 1]);
+      const answer = chat.messages[chat.messages.indexOf(message) + 1];
+      const made = !files?.length && (savedPicture(answer) || answeredPiece(answer));
       if (!made) editAndRegenerate(messageId, newContent, files);
       else if (answerInProgress(chat.id)) return "keep";
       else void resendPieceQuestion(message, prompt);
@@ -14209,20 +14009,16 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       return;
     }
 
-    await makeInCloud(description, {
-      label: 'Componiendo música',
+    await makePiece('music', description, {
       files: filesToSend,
-      launch: (chatId) => apiClient.generateMusicMessage({
-        text: description,
-        chatId,
+      request: {
         durationSeconds: selectedMusicDuration,
         style: selectedMusicStyle,
         mood: selectedMusicMood,
         effect: selectedMusicEffect,
         influence: selectedMusicInfluence,
         model: selectedMusicModel,
-        background: true,
-      }),
+      },
     });
   };
 

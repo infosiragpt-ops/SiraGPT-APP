@@ -7,51 +7,9 @@ import { createPortal } from "react-dom"
 import { ArrowUp, Check, ChevronDown, Download, Eraser, MessageSquarePlus, Mic, MoreHorizontal, Paintbrush, Pencil, RotateCcw, Scan, Share2, Square, Trash2, Undo2, X } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { getSpeechRecognitionCtor, resolveDictationLanguage } from "@/lib/chat/composer-dictation"
-import { annotationEditPrompt, clampImagePan, commentsEditPrompt, imageBrushMask, imageFitScale, imagePoint, imageSelection, imageSelectionMask, maskBoundingBox, rasterizeImageAnnotations, readImageViewerBlob, type ImageViewerComment, type ImageViewerPoint, type ImageViewerSelection, type ImageViewerStroke } from "@/lib/image-viewer"
+import { annotationEditPrompt, clampImagePan, commentsEditPrompt, imageBrushMask, imageFitScale, imagePoint, imageSelection, imageSelectionMask, maskBoundingBox, rasterizeImageAnnotations, readImageViewerBlob, type ImageViewerAsset, type ImageViewerComment, type ImageViewerEditRequest, type ImageViewerOperation, type ImageViewerPoint, type ImageViewerQuality, type ImageViewerSelection, type ImageViewerStroke } from "@/lib/image-viewer"
 
-export type { ImageViewerComment, ImageViewerSelection, ImageViewerStroke } from "@/lib/image-viewer"
-export type ImageViewerOperation = "edit" | "erase" | "remove-background" | "resize" | "annotate" | "comment"
-export type ImageViewerQuality = "1K" | "2K" | "4K"
-
-export interface ImageViewerAsset {
-  id: string
-  url: string
-  name: string
-  chatId?: string
-  messageId?: string
-  fileId?: string
-  width?: number
-  height?: number
-  parentFileId?: string
-  rootFileId?: string
-  model?: string
-  provider?: string
-  quality?: string
-  aspectRatio?: string
-  version?: number
-  comments?: ImageViewerComment[]
-}
-
-export interface ImageViewerEditRequest {
-  prompt: string
-  /** What the person asked for, without the coordinates or the fixed text of a tool. */
-  words?: string
-  operation?: ImageViewerOperation
-  aspectRatio?: string
-  quality?: ImageViewerQuality
-  width?: number
-  height?: number
-  /** Real proportions of the loaded picture, when the file has no stored size. */
-  sourceRatio?: number
-  selection?: ImageViewerSelection
-  /** PNG: transparent inside the edit selection, opaque outside. */
-  maskDataUrl?: string
-  /** Annotated original bytes. Persist as a new asset without AI regeneration. */
-  sourceImageDataUrl?: string
-  annotations?: ImageViewerStroke[]
-  /** Comments are metadata and must not invoke image generation. */
-  comments?: ImageViewerComment[]
-}
+export type { ImageViewerAsset, ImageViewerComment, ImageViewerEditRequest, ImageViewerOperation, ImageViewerQuality, ImageViewerSelection, ImageViewerStroke } from "@/lib/image-viewer"
 
 export interface ImageModalProps {
   isOpen: boolean

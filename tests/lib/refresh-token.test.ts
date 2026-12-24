@@ -107,17 +107,15 @@ describe('refresh token', () => {
         ok: true,
         status: 200,
         headers: new Headers(),
-        json: () => Promise.resolve({ imageUrl: 'https://api.siragpt.com/uploads/images/generated.png' }),
+        json: () => Promise.resolve({ taskId: 'task-1' }),
       })
 
     const result = await api.generateImage({
       prompt: 'Crea una imagen de un pollo',
-      provider: 'OpenRouter',
-      model: 'bytedance-seed/seedream-4.5',
-      aspectRatio: '1:1',
+      chatId: 'chat-1',
     })
 
-    expect(result).toEqual({ imageUrl: 'https://api.siragpt.com/uploads/images/generated.png' })
+    expect(result).toEqual({ taskId: 'task-1' })
     expect(mockFetch).toHaveBeenCalledTimes(5)
 
     const [, firstImageOptions] = mockFetch.mock.calls[0]

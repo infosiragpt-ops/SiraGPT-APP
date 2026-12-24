@@ -9,6 +9,9 @@ export const PIECE_LABELS = {
   plan: "Dibujando el plano",
   artifact: "Creando la mini app",
   math: "Resolviendo el cálculo",
+  speech: "Generando audio",
+  music: "Componiendo música",
+  webdev: "Creando la página web",
 } as const
 export type CloudPiece = keyof typeof PIECE_LABELS
 
@@ -25,6 +28,9 @@ export function answeredPiece(message: any): CloudPiece | null {
   const made = shownPiece(message) || turnMetadata(message?.metadata).kind
   return Object.hasOwn(PIECE_LABELS, String(made)) ? made as CloudPiece : null
 }
+
+/** The voice, the instrument, the length… it was asked with, besides its text. */
+export const askedWith = (message: any) => turnMetadata(turnMetadata(message?.metadata).request)
 
 /** Where a message goes, once it was read beside a chart, a plan or an app. */
 export function besidePiece(intent: ChatIntent, read: PictureVerdict | null): ChatIntent {

@@ -118,6 +118,7 @@ import { ReaderQuestionMessage } from "@/components/chat/reader-question-message
 import { quoteSource, splitQuoteMessage } from "@/lib/agentes-coding/quote-message"
 import { documentRevision, isDocumentReply, type RevisionDispatch } from "@/lib/document-revisions"
 import { contentWithoutHiddenImages, parseMessageFilesForRender } from "@/lib/chat/message-rendering"
+import { pictureInProgress } from "@/lib/chat/cloud-picture"
 import { imageAssetForRenderedFile, imageAssetsFromMessages, type WorkspaceImage } from "@/lib/image-workspace"
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
 import { getAudioMediaMeta, isAudioComposerFile, isVideoComposerFile, resolveComposerMediaSrc } from "@/lib/chat/composer-files"
@@ -1334,7 +1335,7 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
 
     const components = isStreaming ? streamingComponents : finalComponents;
 
-    if (role === 'ASSISTANT' && (content === '[GENERATING_IMAGE]' || content === '[PROCESSING_GMAIL]' || content === '[PROCESSING_CALENDAR_ACTION]' || content === '[PROCESSING_DRIVE_ACTION]' || content === '[GENERATING_PPT]' || content === '[GENERATING_VECTOR_PPT]' || content === '[THESIS_GENERATING]' || content.startsWith('[THESIS_GENERATING]'))) {
+    if (role === 'ASSISTANT' && (content === '[PROCESSING_GMAIL]' || content === '[PROCESSING_CALENDAR_ACTION]' || content === '[PROCESSING_DRIVE_ACTION]' || content === '[GENERATING_PPT]' || content === '[GENERATING_VECTOR_PPT]' || content === '[THESIS_GENERATING]' || content.startsWith('[THESIS_GENERATING]'))) {
         return null;
     }
     // Image-only / video messages skip markdown entirely: the caller
@@ -1415,7 +1416,7 @@ let speechEngineOwner: symbol | null = null;
 // their whole Markdown body behind the thesis card.
 const THESIS_MARKER_RE = /Initializing Thesis Generation|\*\*Searching Academic Sources\*\*|\*\*Generating Thesis Document\*\*|Thesis Generation Completed|\*\*Thesis Generation Error\*\*|Your comprehensive thesis has been generated/i;
 
-const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptId, readingPrompt, onReviewPrompt, onRevisionFocused, updateMessageInChat, isStreaming, readonlyQueued = false, cloudProgress, onToggleSplitView, isGeneratingImage, onDocumentPreview, onAttachmentPreview, onImagePreview, onOpenSources, onCreateDocument, children }: {
+const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptId, readingPrompt, onReviewPrompt, onRevisionFocused, updateMessageInChat, isStreaming, readonlyQueued = false, cloudProgress, onToggleSplitView, onDocumentPreview, onAttachmentPreview, onImagePreview, onOpenSources, onCreateDocument, children }: {
     message: any;
     user: any;
     onRegenerate: (messageId: string) => void;
@@ -1432,7 +1433,6 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
     readonlyQueued?: boolean;
     cloudProgress?: MediaDeliveryProgress;
     onToggleSplitView?: (content: any) => void;
-    isGeneratingImage?: boolean;
     onDocumentPreview?: (target: DocumentPreviewTarget) => void;
     onAttachmentPreview?: (attachment: AttachmentLike, siblings: AttachmentLike[], index: number) => void;
     onImagePreview?: (asset: WorkspaceImage) => void;
@@ -1704,6 +1704,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
         }
         return null;
     })();
+    const picture = isAssistant ? pictureInProgress(message) : null;
     const isThinking = isAssistant && !stopped && !message.error && !hasLiveReasoning && !message.content && (
       isStreaming || !!(message as any).progressStage
     );
@@ -2923,14 +2924,8 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
     }
     // File display logic - optimized for images
     const FileDisplay = () => {
-        if (message.role === 'ASSISTANT' && message.content === '[GENERATING_IMAGE]') {
-            let meta: any = {};
-            try {
-                meta = typeof message.metadata === "string" ? JSON.parse(message.metadata) : (message.metadata || {});
-            } catch {
-                meta = {};
-            }
-            return <ImageGenerationEffect aspectRatio={meta.aspectRatio || "1:1"} count={meta.imageCount || 1} sourceUrl={meta.sourceUrl} />;
+        if (picture) {
+            return <ImageGenerationEffect aspectRatio={picture.aspectRatio} count={picture.imageCount} sourceUrl={picture.sourceUrl} />;
         }
 
         if (message.role === 'ASSISTANT' && (message.content === '[GENERATING_PPT]' || message.content === '[GENERATING_VECTOR_PPT]')) {
@@ -3485,8 +3480,9 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                         // If the content carries an artifact block, render the
                                         // "before" prose, then the interactive viewer, then the
                                         // "after" prose. Otherwise fall back to plain text.
-                                        // Image-only / video messages don't render markdown.
-                                        if (isImageOnlyMessage() || isVideoMessage) return null;
+                                        // Image-only / video messages don't render markdown, nor does a
+                                        // picture being drawn: its card is the new picture taking shape.
+                                        if (picture || isImageOnlyMessage() || isVideoMessage) return null;
                                         const renderMarkdown = (content: string, slot = 0) => (
                                             <MessageMarkdown
                                                 key={JSON.stringify([user?.id, message.chatId, message.id, slot])}
@@ -3571,7 +3567,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                     content={emptyStop ? "" : stripNonCopyableArtifactBlocks(extractRenderableAgentTaskContent(message.content || ""))}
                                     hasError={!!message.error}
                                     regenerationAttempt={regenerationAttempt}
-                                    isStreaming={isStreaming || message.content === '[GENERATING_IMAGE]'}
+                                    isStreaming={isStreaming || Boolean(picture)}
                                     createdAt={message.createdAt}
                                     feedback={feedbackSent}
                                     isSpeaking={isSpeaking}

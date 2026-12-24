@@ -14,7 +14,7 @@ const modelsRoute = fs.readFileSync(
 
 describe("composer auto mode wiring (source contract)", () => {
   it("runs the deterministic media classifier on drafts and decides public search at send time", () => {
-    assert.match(chatInterface, /import \{ detectComposerAutoMode, imageSettingsFromText, type ComposerAutoMode \} from "@\/lib\/chat\/composer-auto-mode"/)
+    assert.match(chatInterface, /import \{ detectComposerAutoMode, type ComposerAutoMode \} from "@\/lib\/chat\/composer-auto-mode"/)
     assert.match(chatInterface, /const decision = detectComposerAutoMode\(draft, \{ attachments: uploadedFiles as any \}\)/)
     assert.match(
       chatInterface,

@@ -1,5 +1,5 @@
 import { normalizeBackendAssetUrl, resolveImageAttachmentUrl } from './attachment-url'
-import type { ImageViewerAsset, ImageViewerEditRequest } from '@/components/ui/image-modal'
+import type { ImageViewerAsset, ImageViewerEditRequest } from './image-viewer'
 
 export type WorkspaceImage = ImageViewerAsset & {
   model?: string

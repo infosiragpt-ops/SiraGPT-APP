@@ -385,8 +385,8 @@ test("refreshed chat reuses its 50 uploaded audios for analysis and a second fai
 
 // The server's side of a chat that makes things as tasks. The shapes are the
 // ones its routes answer (backend/tests/direct-task-http.test.js runs them).
-const MAKES: Record<string, string> = {
-  "/ai/generate-speech": "Generando audio", "/ai/generate-webdev": "Creando la página web", "/viz/generate": "Dibujando el gráfico",
+const MAKES: Record<string, [kind: string, label: string]> = {
+  "/ai/generate-speech": ["speech", "Generando audio"], "/ai/generate-webdev": ["webdev", "Creando la página web"], "/viz/generate": ["viz", "Dibujando el gráfico"],
 }
 async function mockCloudTasks(page: Page, messages: any[] = []) {
   const works = new Map<string, { status: string; state: any; card: any }>()
@@ -413,18 +413,21 @@ async function mockCloudTasks(page: Page, messages: any[] = []) {
       expect(body.background).toBe(true)
       asked.push(body)
       const taskId = `task-${asked.length}`
+      const [kind, label] = MAKES[path]
+      const { model, language, accent, effect, stability, voiceSettings } = body
+      const metadata = { kind, ...(kind === "speech" ? { request: { model, language, accent, effect, stability, voiceSettings } } : {}) }
       const state = {
-        steps: [{ id: "direct", icon: "thought", status: "running", label: MAKES[path], toolCalls: [] }],
+        steps: [{ id: "direct", icon: "thought", status: "running", label, toolCalls: [] }],
         artifacts: [], finalText: "", done: false, checkpoints: [], qualityGates: [], repairs: [], approvals: [],
         meta: { taskId, goal: question, tools: [] },
       }
       const timestamp = new Date().toISOString()
-      const card = { id: `${taskId}-reply`, chatId: chat.id, role: "ASSISTANT", content: envelope(state), timestamp, metadata: { source: "agent-task", taskId, status: "running" } }
+      const card = { id: `${taskId}-reply`, chatId: chat.id, role: "ASSISTANT", content: envelope(state), timestamp, metadata: { ...metadata, source: "agent-task", taskId, status: "running" } }
       const questionId = body.userMessageId || `${taskId}-question`
       if (!body.regenerate) messages.push({ id: questionId, chatId: chat.id, role: "USER", content: question, timestamp, metadata: { source: "agent-task-user", taskId } })
       messages.push(card)
       works.set(taskId, { status: "running", state, card })
-      return fulfillJson(route, { ok: true, taskId, chatId: chat.id, userMessageId: questionId, assistantMessageId: card.id, content: card.content }, 202)
+      return fulfillJson(route, { ok: true, taskId, chatId: chat.id, userMessageId: questionId, assistantMessageId: card.id, content: card.content, metadata }, 202)
     }
     // An edited question keeps its place; what came after it goes away.
     const [, edited] = path.match(/^\/chats\/messages\/([^/]+)$/) || []
@@ -497,6 +500,16 @@ test("a voice and a web page are made in their chat: a reload changes nothing an
   await page.screenshot({ path: testInfo.outputPath("voice-stopped.png") })
   expect(stops).toEqual(["task-2"])
 
+  // The same voice, from the card of the one that was stopped.
+  await page.getByRole("button", { name: /^(Intentar de nuevo|Try again)$/ }).click()
+  await expect(working("Generando audio")).toBeVisible()
+  await expect(page.getByText("Tarea detenida por el usuario.")).toHaveCount(0)
+  await expect.poll(() => asked.length).toBe(3)
+  expect(asked[2]).toEqual({ ...asked[1], regenerate: true, userMessageId: "task-2-question" })
+  end("task-3", "error", { error: "No se pudo generar el audio. Intenta de nuevo en unos segundos.", errorCode: "E_VOICE" })
+  await expect(page.getByText("No se pudo generar el audio.").first()).toBeVisible({ timeout: 15_000 })
+  await expect(question("Hasta mañana.")).toHaveCount(1)
+
   // A web page is asked for in words, and its question is already on screen.
   const composer = await openChatComposer(page)
   await composer.locator("textarea").first().fill("Crea el html de una invitación")
@@ -504,13 +517,13 @@ test("a voice and a web page are made in their chat: a reload changes nothing an
   await expect(working("Creando la página web")).toBeVisible()
   await expect(question("Crea el html de una invitación")).toHaveCount(1)
   await page.screenshot({ path: testInfo.outputPath("page-working.png") })
-  end("task-3", "completed", done("Página web creada"), "```html\n<!doctype html><html><head><title>Invitación</title></head><body><h1>Estás invitado</h1></body></html>\n```")
+  end("task-4", "completed", done("Página web creada"), "```html\n<!doctype html><html><head><title>Invitación</title></head><body><h1>Estás invitado</h1></body></html>\n```")
   await expect(stop).toHaveCount(0, { timeout: 15_000 })
   await expect(working("Creando la página web")).toHaveCount(0)
   await expect(question("Crea el html de una invitación")).toHaveCount(1)
   await page.screenshot({ path: testInfo.outputPath("page-ready.png") })
 
-  expect(asked.map(({ text, displayPrompt }) => displayPrompt || text)).toEqual(["Buenos días, equipo.", "Hasta mañana.", "Crea el html de una invitación"])
+  expect(asked.map(({ text, displayPrompt }) => displayPrompt || text)).toEqual(["Buenos días, equipo.", "Hasta mañana.", "Hasta mañana.", "Crea el html de una invitación"])
   expect(errors).toEqual([])
 })
 
@@ -582,7 +595,7 @@ test("a chart is made in its chat; «cámbiale el color» changes it and a quest
 
   // Its question, with other words, stays where it is.
   await question("cámbiale el color a rojo").hover()
-  await page.getByRole("button", { name: "Editar" }).last().click()
+  await page.getByRole("button", { name: /^(Editar|Edit)$/ }).last().click()
   await page.locator("textarea").filter({ hasText: "cámbiale el color a rojo" }).fill("cámbiale el color a verde")
   await page.getByRole("button", { name: "Enviar", exact: true }).first().click()
   await expect(question("cámbiale el color a verde")).toHaveCount(1)

@@ -3,6 +3,49 @@ export interface ImageViewerSelection extends ImageViewerPoint { width: number; 
 export interface ImageViewerStroke { points: ImageViewerPoint[]; color: string; width: number }
 export interface ImageViewerComment extends ImageViewerPoint { id: string; text: string }
 
+export type ImageViewerOperation = "edit" | "erase" | "remove-background" | "resize" | "annotate" | "comment"
+export type ImageViewerQuality = "1K" | "2K" | "4K"
+
+export interface ImageViewerAsset {
+  id: string
+  url: string
+  name: string
+  chatId?: string
+  messageId?: string
+  fileId?: string
+  width?: number
+  height?: number
+  parentFileId?: string
+  rootFileId?: string
+  model?: string
+  provider?: string
+  quality?: string
+  aspectRatio?: string
+  version?: number
+  comments?: ImageViewerComment[]
+}
+
+export interface ImageViewerEditRequest {
+  prompt: string
+  /** What the person asked for, without the coordinates or the fixed text of a tool. */
+  words?: string
+  operation?: ImageViewerOperation
+  aspectRatio?: string
+  quality?: ImageViewerQuality
+  width?: number
+  height?: number
+  /** Real proportions of the loaded picture, when the file has no stored size. */
+  sourceRatio?: number
+  selection?: ImageViewerSelection
+  /** PNG: transparent inside the edit selection, opaque outside. */
+  maskDataUrl?: string
+  /** Annotated original bytes. Persist as a new asset without AI regeneration. */
+  sourceImageDataUrl?: string
+  annotations?: ImageViewerStroke[]
+  /** Comments are metadata and must not invoke image generation. */
+  comments?: ImageViewerComment[]
+}
+
 /** Percent coordinates keep the edit target independent of viewport and zoom. */
 export function imagePoint(clientX: number, clientY: number, rect: { left: number; top: number; width: number; height: number }): ImageViewerPoint {
   const clamp = (value: number) => Math.max(0, Math.min(100, value))

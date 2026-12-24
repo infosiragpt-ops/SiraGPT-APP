@@ -146,7 +146,8 @@ describe("a message beside a chart, a plan or a mini app", () => {
     expect(answeredPiece(chart)).toBe("viz")
     expect(answeredPiece({ content: "GPT 6 Luna no pudo responder", metadata: { source: "agent-task", kind: "plan", status: "error" } })).toBe("plan")
     expect(answeredPiece({ content: "$$4$$", metadata: JSON.stringify({ source: "agent-task", kind: "math" }) })).toBe("math")
-    for (const other of [drawn, undefined, { metadata: { kind: "clarification" } }, { metadata: { kind: "music" } }]) expect(answeredPiece(other)).toBeNull()
+    expect(answeredPiece({ content: "", metadata: { source: "agent-task", kind: "music" } })).toBe("music")
+    for (const other of [drawn, undefined, { metadata: { kind: "clarification" } }, { metadata: { kind: "image" } }]) expect(answeredPiece(other)).toBeNull()
   })
 
   it("words of programming may be about the app in view", () => {

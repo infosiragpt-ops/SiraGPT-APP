@@ -1,17 +1,26 @@
 'use strict';
 
 /**
- * A voice, a song, a web page, a chart, a calculation, a floor plan or a mini
- * app belongs to its chat, not to the page that asked for it. The real routes
- * run here; the providers, the account and the database are local fixtures.
+ * A picture, a voice, a song, a web page, a chart, a calculation, a floor plan
+ * or a mini app belongs to its chat, not to the page that asked for it. The real
+ * routes run here; the providers, the account and the database are fixtures.
  */
 process.env.NODE_ENV = 'test';
 process.env.LOG_LEVEL = 'silent';
 console.log = console.info = console.warn = console.error = () => {};
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { isDeepStrictEqual } = require('node:util');
+const sharp = require('sharp');
+let charged;
+require('../src/services/plan-quota').recordApiUsage = async ({ userId, model, tokens }) => { charged.push([userId, model, tokens]); return {}; };
+const director = require('../src/services/media/image-rag-director');
+director.directImagePrompt = async ({ prompt }) => ({ prompt });
+director.directImageEditPrompt = async ({ editPrompt }) => ({ prompt: editPrompt });
 const { generateHttpApp } = require('./helpers/generate-http-app');
+const { publicTaskMetadata } = require('../src/services/agents/task-presentation');
 
 const PAGE = `<!doctype html><html lang="es"><head><meta name="viewport" content="width=device-width"><title>Café</title><style>body{color:#111;background:#fff}@media(max-width:600px){main{padding:8px}}</style></head><body><header><nav><a href="#menu">Menú</a></nav></header><main><h1>Café Luna</h1><section id="menu"><h2>Menú</h2><p>${'Café de altura. '.repeat(60)}</p><button>Reservar</button></section></main><footer aria-label="Lugar">Lima</footer><script>document.querySelector('button').addEventListener('click', () => alert('Listo'))</script></body></html>`;
 // What the model answers for each piece, in the shape its generator asks for.
@@ -35,7 +44,8 @@ async function until(read, what) {
   throw new Error(`never happened: ${what}`);
 }
 
-let h; let tasks; let direct; let store; let provider; let charged; let saves; let titles; let count = 0;
+let h; let tasks; let direct; let store; let provider; let saves; let titles; let count = 0;
+const drawnFiles = [];
 before(async () => {
   h = await generateHttpApp(undefined, {
     // The model that the person picked, asked by the generators of pieces.
@@ -112,6 +122,30 @@ before(async () => {
   Object.assign(ai('elevenlabs-music'), { isElevenLabsConfigured: () => true, generateMusicFile: engine('tema.mp3') });
   for (const [name, check] of [['suno-music', 'isSunoConfigured'], ['minimax-music', 'isMinimaxConfigured'],
     ['openrouter-music', 'isOpenRouterMusicConfigured'], ['lyria-music', 'isLyriaConfigured']]) ai(name)[check] = () => false;
+  // The engine of pictures answers a refusal instead of throwing it.
+  const images = require('../src/services/media/image-engine');
+  const pixels = (await sharp({ create: { width: 64, height: 64, channels: 3, background: 'green' } }).png().toBuffer()).toString('base64');
+  const drawn = engine('');
+  const draw = async (spec) => {
+    if (provider.says) return { ok: false, error: provider.says, code: 'PROVIDER_ERROR', attempts: [{ provider: 'openai', model: spec.model, error: provider.says }] };
+    try { await drawn(spec); } catch (error) {
+      spec.signal.throwIfAborted();
+      return { ok: false, error: error.message, code: error.code, attempts: [] };
+    }
+    return { ok: true, images: Array.from({ length: spec.n || 1 }, () => ({ b64: pixels })), provider: 'openai', model: spec.model, attempts: [] };
+  };
+  Object.assign(images, { generateImage: draw, editImage: draw, canEditImage: () => true });
+  Object.assign(require('../src/services/media/active-image-model'), {
+    imageModelForTurn: async () => ({ model: 'gpt-image-2', provider: 'OpenAI' }), nextImageModel: async () => null,
+  });
+  // The eyes lent to a model that does not see pictures.
+  require('../src/services/agent-runner').buildVisionLadderClient = () => ({ chat: { completions: { create: async ({ messages }) => {
+    provider.read.push(JSON.stringify(messages));
+    return { choices: [{ message: { content: provider.read.length % 2 ? 'Turn the shoes into a 3D render.' : 'DONE' } }] };
+  } } } });
+  require('../src/services/model-sync-service').ensureStaticCatalogModels = async () => [];
+  const { create } = h.prisma.file;
+  h.prisma.file.create = async (input) => { if (/uploads.images/.test(input.data.path)) drawnFiles.push(input.data.path); return create(input); };
   h.control.reply = async ({ signal, fail, ...input }) => {
     provider.asked.push(input);
     await new Promise((resolve, reject) => {
@@ -124,15 +158,20 @@ before(async () => {
     return `\`\`\`html\n${draft || PAGE}\n\`\`\``;
   };
 });
-after(async () => { await h.close(); });
+after(async () => {
+  await h.close();
+  for (const file of drawnFiles) fs.rmSync(file, { force: true });
+});
 beforeEach(async () => {
   await direct.closeDirectTasks({ graceMs: 0 });
   h.db.rows.length = 0;
   [charged, titles, saves] = [[], [], null];
-  provider = { asked: [], aborted: 0 };
+  provider = { asked: [], aborted: 0, read: [] };
 });
 
 const requests = {
+  // «background» already means the background of the picture there.
+  image: ['/api/ai/generate-image', (goal) => ({ prompt: goal, operation: 'generate', background: undefined, asTask: true })],
   speech: ['/api/ai/generate-speech', (goal) => ({ text: goal, language: 'Spanish' })],
   music: ['/api/ai/generate-music', (goal) => ({ text: goal, durationSeconds: 20 })],
   webdev: ['/api/ai/generate-webdev', (goal) => ({ prompt: goal, provider: 'DeepSeek', model: 'deepseek-v4-flash' })],
@@ -143,7 +182,7 @@ async function launch(kind, fields = {}, goal = 'Buenos días, equipo.') {
   const [url, body] = requests[kind];
   provider.piece ??= PIECES[kind];
   const res = await h.api(url, { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ ...body(goal), chatId: 'chat-1', background: true, idempotencyKey: `key-${count += 1}`, ...fields }) });
+    body: JSON.stringify({ chatId: 'chat-1', background: true, idempotencyKey: `key-${count += 1}`, ...body(goal), ...fields }) });
   return { status: res.status, body: await res.json() };
 }
 const card = ({ content }) => JSON.parse(content.split('\n')[1]);
@@ -155,6 +194,7 @@ const opened = async () => (await (await h.api('/api/chats/chat-1')).json()).cha
 const stop = async (id) => (await h.api(`/api/agent/task/${id}/cancel`, { method: 'POST' })).json();
 
 for (const [kind, running, finished] of [
+  ['image', 'Creando la imagen', 'Imagen lista'],
   ['speech', 'Generando audio', 'Audio generado'],
   ['music', 'Componiendo música', 'Música generada'],
   ['webdev', 'Creando la página web', 'Página web creada'],
@@ -189,7 +229,10 @@ for (const [kind, running, finished] of [
     const later = await opened();
     assert.equal(reply().metadata.kind, kind);
     const [file] = JSON.parse(later.files || '[]');
-    if (kind === 'webdev') assert.match(later.content, /^```html\n<!doctype html>[^]*Café Luna/);
+    if (kind === 'image') {
+      assert.equal(later.content, file.url);
+      assert.deepEqual([file.type, file.prompt, file.operation, file.version, file.width], ['image', 'Buenos días, equipo.', 'generate', 1, 64]);
+    } else if (kind === 'webdev') assert.match(later.content, /^```html\n<!doctype html>[^]*Café Luna/);
     else if (kind === 'math') assert.match(later.content, /Se suman los dos números\.[^]*\$\$\n?4/);
     else if (kind === 'viz') assert.deepEqual([later.content, file], ['**Ventas**\n\nVentas de enero y febrero.', { type: 'viz', format: 'chartjs', title: 'Ventas', explanation: BARS.explanation, config: BARS.payload.config }]);
     else if (kind === 'plan') {
@@ -250,7 +293,7 @@ test('a failure says what happened without naming a company, and is never charge
     ['music', 'PROMPT_REJECTED', /No se pudo generar la música/],
   ]) {
     h.db.rows.length = 0;
-    provider = { asked: [], aborted: 0 };
+    provider = { asked: [], aborted: 0, read: [] };
     const { body } = await launch(kind);
     await until(() => provider.fail, 'the engine at work');
     provider.fail(code);
@@ -269,6 +312,81 @@ test('web page: when the chosen model cannot answer, its own words are the reply
   assert.equal((await ended(body.taskId)).status, 'error');
   assert.equal((await opened()).content, provider.says);
   assert.equal(reply().metadata.status, 'error');
+  assert.deepEqual(charged, []);
+});
+
+// A picture that is already in the chat.
+async function shown(width = 82, height = 31) {
+  const file = path.join(h.root, 'generated-shoes.png');
+  fs.writeFileSync(file, await sharp({ create: { width, height, channels: 3, background: 'red' } }).png().toBuffer());
+  const { id } = await h.prisma.file.create({ data: { userId: 'owner', originalName: 'zapatillas', filename: 'generated-shoes.png', mimeType: 'image/png', size: 150, path: file, deletedAt: null } });
+  say('USER', 'dibuja unas zapatillas');
+  say('ASSISTANT', '/uploads/images/generated-shoes.png', [{ type: 'image', url: '/uploads/images/generated-shoes.png', fileId: id, prompt: 'unas zapatillas', operation: 'generate' }]);
+  return id;
+}
+
+test('image: a change shows the picture it starts from, and keeps the request that draws it again', async () => {
+  const fileId = await shown();
+  const edit = { fileId, operation: 'edit', replyToImage: true, chatProvider: 'DeepSeek', chatModel: 'deepseek-v4-flash' };
+  const { status, body } = await launch('image', edit, 'quiero que estas zapatillas estén en 3d');
+  assert.equal(status, 202);
+  const picture = { aspectRatio: '82:31', imageCount: 1, sourceUrl: '/uploads/images/generated-shoes.png',
+    request: { prompt: 'quiero que estas zapatillas estén en 3d', fileId, operation: 'edit', replyToImage: true } };
+  // A page that opens the chat meanwhile receives the same as the one that asked.
+  assert.deepEqual(body.metadata, { picture, kind: 'image' });
+  assert.deepEqual((await opened()).metadata.picture, picture);
+  assert.equal((await opened()).metadata.status, 'running');
+  await until(() => provider.finish, 'the engine at work');
+  // The model that words it reads what was said before, not the request twice.
+  assert.match(provider.read[0], /dibuja unas zapatillas/);
+  assert.equal(provider.read[0].split('quiero que estas zapatillas').length, 2);
+  assert.match(provider.asked[0].prompt, /3D render/);
+  provider.finish();
+  await ended(body.taskId);
+  const later = await opened();
+  const [file] = JSON.parse(later.files);
+  assert.deepEqual([file.parentFileId, file.version, file.operation], [fileId, 2, 'edit']);
+  assert.deepEqual(later.metadata.picture, picture);
+  await until(() => charged.length, 'the usage');
+  assert.deepEqual(charged, [['owner', 'gpt-image-2', 1000]]);
+});
+
+test('image: drawn again from its own question, without writing it twice', async () => {
+  const row = say('USER', 'un gato astronauta');
+  provider.instant = true;
+  const { body } = await launch('image', { userMessageId: row.id }, 'un gato astronauta');
+  assert.equal(body.userMessageId, row.id);
+  await ended(body.taskId);
+  assert.deepEqual(h.db.rows.map(({ id, role }) => [id, role]), [[row.id, 'USER'], [body.assistantMessageId, 'ASSISTANT']]);
+});
+
+test('image: what was painted over a zone is not kept, only where it is', async () => {
+  const fileId = await shown(80, 40);
+  const mask = await sharp({ create: { width: 80, height: 40, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 1 } } })
+    .composite([{ input: Buffer.from('<svg width="20" height="20"><rect width="20" height="20"/></svg>'), left: 40, top: 10, blend: 'dest-out' }]).png().toBuffer();
+  const { body } = await launch('image', { fileId, operation: 'edit', maskDataUrl: `data:image/png;base64,${mask.toString('base64')}`, userText: 'ponle un lazo' }, 'ponle un lazo. Solo en la zona marcada.');
+  const { request } = body.metadata.picture;
+  assert.equal(question().at(-1).content, 'ponle un lazo');
+  assert.equal(request.maskDataUrl, undefined);
+  assert.deepEqual([request.prompt, request.userText], ['ponle un lazo. Solo en la zona marcada.', 'ponle un lazo']);
+  assert.deepEqual(request.selection, { x: 50, y: 25, width: 25, height: 50 });
+  await stop(body.taskId);
+});
+
+test('image: a failure names the model and why, without the text of its provider', async () => {
+  for (const [message, content] of [
+    ['insufficient_quota: engine sk-secret-value said no', /no pudo generar la imagen: su proveedor no tiene saldo ahora/],
+    ['engine sk-secret-value said no', /No se pudo crear la imagen/],
+  ]) {
+    h.db.rows.length = 0;
+    provider = { asked: [], aborted: 0, read: [], says: message };
+    const { body } = await launch('image');
+    const end = await ended(body.taskId);
+    assert.equal(end.status, 'error');
+    assert.match(reply().content, content);
+    assert.equal(reply().metadata.picture.request.prompt, 'Buenos días, equipo.');
+    assert.doesNotMatch(JSON.stringify([end, reply()]), /sk-secret-value|said no/);
+  }
   assert.deepEqual(charged, []);
 });
 
@@ -335,7 +453,7 @@ test('a question that is sent again is answered with what came before it', async
 test('when the chosen model cannot make it, the reply names that model and why, and nothing is charged', async () => {
   for (const [kind, status, why] of [['viz', 402, /DeepSeek V4 Flash no pudo responder: .*saldo/], ['plan', 401, /DeepSeek V4 Flash no pudo responder/], ['math', 500, /DeepSeek V4 Flash no pudo responder/]]) {
     h.db.rows.length = 0;
-    provider = { asked: [], aborted: 0 };
+    provider = { asked: [], aborted: 0, read: [] };
     const { body } = await launch(kind);
     await until(() => provider.fail, 'the model at work');
     provider.fail(status);
@@ -402,7 +520,7 @@ test('a server that restarts closes the card instead of leaving it working for e
 
   // What is almost ready is let finish.
   h.db.rows.length = 0;
-  provider = { asked: [], aborted: 0 };
+  provider = { asked: [], aborted: 0, read: [] };
   const second = await launch('music');
   await until(() => provider.finish, 'the engine at work');
   setTimeout(() => provider.finish(), 30);
@@ -462,17 +580,23 @@ test('three at once for each person: the fourth waits its turn, and Stop frees a
   for (const id of [...three, again.body.taskId]) await stop(id);
 });
 
-test('an edited question stays where it is, with its new words', async () => {
+for (const [kind, chosen] of [
+  ['speech', { language: 'Spanish', voiceId: 'v-1', stability: 40, voiceSettings: { stability: 0.4 } }],
+  ['music', { durationSeconds: 20, style: 'Cumbia' }],
+  ['webdev'],
+]) test(`${kind}: a question already in the chat is asked again where it is, and the card keeps what was chosen`, async () => {
   h.db.rows.push({ id: 'asked', chatId: 'chat-1', role: 'USER', content: 'Buenas tardes, equipo.', deletedAt: null, files: null,
     metadata: { source: 'agent-task-user', taskId: 'an-old-task', fileIds: [] }, timestamp: new Date() });
   provider.instant = true;
-  const { status, body } = await launch('speech', { regenerate: true, userMessageId: 'asked' }, 'Buenas tardes, equipo.');
+  const { status, body } = await launch(kind, { ...chosen, regenerate: true, userMessageId: 'asked' }, 'Buenas tardes, equipo.');
   assert.equal(status, 202);
   assert.equal(body.userMessageId, 'asked');
+  assert.equal(body.metadata.kind, kind);
   await ended(body.taskId);
   assert.deepEqual(h.db.rows.map(({ id, role }) => [id, role]), [['asked', 'USER'], [body.assistantMessageId, 'ASSISTANT']]);
   assert.equal(question()[0].content, 'Buenas tardes, equipo.');
-  assert.equal(provider.asked[0].text, 'Buenas tardes, equipo.');
+  assert.match(JSON.stringify(provider.asked[0]), /Buenas tardes, equipo\./);
+  assert.deepEqual(publicTaskMetadata(h.db.rows[1].metadata).request, chosen);
 });
 
 test('the engine receives the whole text', async () => {

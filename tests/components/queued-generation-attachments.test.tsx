@@ -1,12 +1,15 @@
 import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
-import { imageSettingsFromText } from '@/lib/chat/composer-auto-mode'
 import { resolveCatalogModel } from '@/lib/chat/catalog-model'
 import { imageAssetsFromMessages } from '@/lib/image-workspace'
 import { classifyIntentFastPath } from '@/lib/ai-service'
-import { answeredPiece, besidePiece, pieceFor, PIECE_LABELS } from '@/lib/chat/cloud-pieces'
+import { answeredPiece, askedWith, besidePiece, pieceFor, PIECE_LABELS } from '@/lib/chat/cloud-pieces'
+import { pictureCard, pictureFor, pictureInProgress, savedPicture } from '@/lib/chat/cloud-picture'
 import { adoptCloudTask, cloudTaskReceipt, localTaskCard } from '@/lib/chat/cloud-task'
+import { collectImageUploadFileIds } from '@/lib/chat/image-references'
+import { parseMessageFilesForRender } from '@/lib/chat/message-rendering'
+import { describeGenerateFailure } from '@/lib/generate-retry-policy'
 import { readPictureTurn } from '@/lib/chat/picture-intent'
 
 // Exercise the actual async handlers while keeping unrelated UI/services out.
@@ -31,142 +34,51 @@ function fixture() {
   let files = [{ id: 'new-draft-file', name: 'pending.png' }]
   const host: Record<string, any> = {
     currentChat: { id: 'chat-a', messages: [] }, currentChatIdRef: { current: 'chat-a' },
-    selectedModel: 'text-a', selectProvider: 'provider-a', availableModels: [], resolveCatalogModel, imageSettingsFromText,
-    imageAssetsFromMessages,
-    imageJobsRef: { current: new Map() }, withRows: handler('withRows', {}), isGeneratingImageRef: { current: false },
-    setIsGeneratingImage: vi.fn(), setChatType: vi.fn(),
+    selectedModel: 'text-a', selectProvider: 'provider-a', availableModels: [], resolveCatalogModel,
+    imageAssetsFromMessages, pictureCard, pictureFor, savedPicture, collectImageUploadFileIds, parseMessageFilesForRender,
+    closeImageWorkspace: vi.fn(), scrollToBottom: vi.fn(), setSubscribeOpen: vi.fn(),
     setCurrentChat: vi.fn(), selectChat: vi.fn(), markLocalJobBusy: vi.fn(), markLocalJobIdle: vi.fn(),
     toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() },
     setUploadedFiles: vi.fn((next) => { files = next }), uploadedFiles: files,
     attachmentHashesRef: { current: new Set(['new-draft-hash']) },
     buildProfessionalCapabilityPrompt: (_kind: string, text: string) => text,
     collectUploadFileIds: (items: { id: string }[]) => items.map(item => item.id),
-    safeUUID: () => 'stream-id', devLog: vi.fn(),
-    shouldRecoverImageGenerationViaPolling: () => false,
-    describeGenerateFailure: () => ({ kind: 'provider' }), friendlyGenerateError: () => 'No disponible',
+    devLog: vi.fn(), describeGenerateFailure,
     apiClient: {
-      generateImage: vi.fn(async () => {}), generateWebPage: vi.fn(async (): Promise<any> => receipt),
-      makePiece: vi.fn(async (): Promise<any> => receipt), editUserMessage: vi.fn(async () => ({})), pictureIntent: vi.fn(async (): Promise<any> => null),
+      generateImage: vi.fn(async (): Promise<any> => receipt), generateWebPage: vi.fn(async (): Promise<any> => receipt),
+      makePiece: vi.fn(async (): Promise<any> => receipt), generateSpeechMessage: vi.fn(async (): Promise<any> => receipt),
+      generateMusicMessage: vi.fn(async (): Promise<any> => receipt), editUserMessage: vi.fn(async () => ({})), pictureIntent: vi.fn(async (): Promise<any> => null),
     },
     console: { error: vi.fn(), warn: vi.fn() },
     isCurrentChatStreaming: false, isCurrentChatLocalJobBusy: false, sendInFlightChatsRef: { current: new Set() },
-    editAndRegenerate: vi.fn(), classifyIntentFastPath, readPictureTurn, answeredPiece, besidePiece, pieceFor, PIECE_LABELS,
+    editAndRegenerate: vi.fn(), classifyIntentFastPath, readPictureTurn, answeredPiece, askedWith, besidePiece, pieceFor, PIECE_LABELS,
     // A voice, a song, a web page or a chart made by the server.
     adoptCloudTask, cloudTaskReceipt, localTaskCard, snapshotComposerFilesForMessage: (items: unknown[]) => items.length ? items : undefined,
     deriveSmartChatTitle: (text: string) => text, agentTaskService: { cancelTask: vi.fn(async () => ({ ok: true })) },
     localJobControllersRef: { current: new Map() }, agentTaskIdsByChatRef: { current: new Map() }, manualTaskTargetsRef: { current: new Map() },
     setAgentTaskRecoveryHydrationNonce: vi.fn(), returnToComposer: vi.fn(),
   }
-  for (const name of ['followCloudTask', 'makeInCloud', 'launchPiece', 'goBackTo', 'askAgain', 'makePieceAgain', 'resendPieceQuestion', 'answerInProgress']) {
+  for (const name of ['followCloudTask', 'makeInCloud', 'launchPiece', 'pieceCard', 'makePiece', 'goBackTo', 'askAgain', 'makePieceAgain', 'launchPicture', 'paintedAs', 'drawPicture', 'drawAgain', 'resendPieceQuestion', 'answerInProgress']) {
     host[name] = (...args: unknown[]) => handler(name, host)(...args)
   }
   return { host, files: () => files }
 }
 
-// It looks at the picture and words the change for the one that draws.
-const chatModel = { chatProvider: 'provider-a', chatModel: 'text-a' }
-
 describe('queued generation keeps the independent composer draft', () => {
-  it('keeps new attachments when the picture request completes after the send', async () => {
-    const f = fixture()
-    let resolve!: (value?: unknown) => void
-    f.host.apiClient.generateImage = vi.fn(() => new Promise(done => { resolve = done }))
-    const sent = handler('handleImageGeneration', f.host)('Edita la referencia', ['queued-reference'])
-    resolve()
-    expect(await sent).toBe(true)
-    expect(f.host.apiClient.generateImage).toHaveBeenCalledWith(expect.objectContaining({ fileId: 'queued-reference', referenceFileIds: ['queued-reference'] }), expect.anything())
-    expect(f.files()).toEqual([{ id: 'new-draft-file', name: 'pending.png' }])
-    expect(f.host.attachmentHashesRef.current.has('new-draft-hash')).toBe(true)
-    expect(f.host.setUploadedFiles).not.toHaveBeenCalled()
-  })
-
-  it('sends the words and the model of the conversation: no image model, format or amount picked on screen', async () => {
-    const f = fixture()
-    await handler('handleImageGeneration', f.host)('genera 3 fotos de un bosque en 4k, formato vertical', undefined)
-    // Only the quality is read here; the server reads the rest from the words.
-    expect(f.host.apiClient.generateImage.mock.lastCall[0]).toEqual({ prompt: 'genera 3 fotos de un bosque en 4k, formato vertical', chatId: 'chat-a', streamId: 'stream-id', ...chatModel, quality: '4K' })
-    const placeholder = f.host.setCurrentChat.mock.calls[0][0](f.host.currentChat).messages.at(-1)
-    expect(JSON.parse(placeholder.metadata)).toMatchObject({ aspectRatio: '9:16', imageCount: 3 })
-  })
-
-  it('edits the picture the user points at, in its own format', async () => {
-    const f = fixture()
-    await handler('handleImageGeneration', f.host)('ponle un sombrero', [], { fileId: 'cat', operation: 'edit', replyToImage: true, aspectRatio: '16:9' })
-    expect(f.host.apiClient.generateImage.mock.lastCall[0]).toEqual({ prompt: 'ponle un sombrero', chatId: 'chat-a', streamId: 'stream-id', ...chatModel, fileId: 'cat', operation: 'edit', replyToImage: true })
-    const placeholder = f.host.setCurrentChat.mock.calls[0][0](f.host.currentChat).messages.at(-1)
-    expect(JSON.parse(placeholder.metadata)).toMatchObject({ aspectRatio: '16:9', imageCount: 1 })
-  })
-
-  it('draws again what failed or was stopped, with the same picture and the same words', async () => {
-    const f = fixture()
-    const target = { fileId: 'cat', operation: 'edit', replyToImage: true }
-    await handler('handleImageGeneration', f.host)('ponle un sombrero', ['cat'], target)
-    const failed = { ...f.host.setCurrentChat.mock.calls[0][0](f.host.currentChat).messages.at(-1), id: 'failed', content: '', error: 'Generación de imagen detenida.' }
-    const question = { id: 'question', role: 'USER' }
-    const chat = { id: 'chat-a', messages: [question, failed, { id: 'answer', error: 'Sin respuesta', metadata: '{}' }] }
-    const host: Record<string, any> = {
-      ...f.host, currentChat: chat, setCurrentChat: vi.fn(), handleImageGeneration: vi.fn(), parseAgentTaskMessageMetadata: (value: string) => JSON.parse(value || '{}'),
-    }
-    const again = handler('drawAgain', host)
-    // Any other answer, and a picture that did not fail, take the usual way.
-    expect(again('answer')).toBe(false)
-    expect(again('question')).toBe(false)
-    expect(host.handleImageGeneration).not.toHaveBeenCalled()
-    expect(again('failed')).toBe(true)
-    // With its question, which goes back in place if the chat is loaded again.
-    expect(host.handleImageGeneration).toHaveBeenCalledWith('ponle un sombrero', ['cat'], target, { question })
-    expect(host.setCurrentChat.mock.calls[0][0](chat).messages.map((message: any) => message.id)).toEqual(['question', 'answer'])
-    // Never two at once in the same chat.
-    host.handleImageGeneration.mockClear()
-    f.host.isCurrentChatLocalJobBusy = true
-    expect(handler('drawAgain', host)('failed')).toBe(true)
-    expect(host.handleImageGeneration).not.toHaveBeenCalled()
-    expect(host.toast.info).toHaveBeenCalled()
-  })
-
-  it('opens a text conversation for a first picture and follows the person who left it', async () => {
-    const f = fixture()
-    f.host.currentChat = null
-    f.host.currentChatIdRef.current = 'chat-new'
-    f.host.bindCreatedChat = vi.fn()
-    f.host.createNewChat = vi.fn(async (_type, _text, _files, options) => { options.onCreated('chat-new', true); return { id: 'chat-new' } })
-    expect(await handler('handleImageGeneration', f.host)('crea un burro', undefined, undefined, { question: { id: 'q' }, temporaryChatId: 'temp-chat-1' })).toBe(true)
-    expect(f.host.createNewChat).toHaveBeenCalledWith('text', 'crea un burro', undefined, expect.objectContaining({ skipInitialProcessing: true, temporaryChatId: 'temp-chat-1' }))
-    // What was queued behind it goes to the created chat, wherever the person is.
-    expect(f.host.bindCreatedChat).toHaveBeenCalledWith('chat-new', 'temp-chat-1', true)
-  })
-
-  it('gives the message back when its chat cannot be created', async () => {
-    const f = fixture()
-    f.host.currentChat = null
-    f.host.createNewChat = vi.fn(async () => { throw new Error('Failed to fetch') })
-    const takeBack = vi.fn()
-    expect(await handler('handleImageGeneration', f.host)('crea un burro', undefined, undefined, { question: { id: 'q' }, temporaryChatId: 'temp-chat-1', takeBack })).toBe(false)
-    expect(takeBack).toHaveBeenCalledTimes(1)
-    expect(f.host.apiClient.generateImage).not.toHaveBeenCalled()
-  })
-
   it('uses web-development attachments captured with the queued prompt', async () => {
     const f = fixture()
-    const result = await handler('handleWebDevGeneration', f.host)('Mejora esta web', [{ id: 'queued-source', name: 'source.html' }])
+    const result = await handler('makePiece', f.host)('webdev', 'Mejora esta web', { files: [{ id: 'queued-source', name: 'source.html' }] }, 'msg-assistant')
     expect(result).toBe(true)
     expect(f.host.apiClient.generateWebPage).toHaveBeenCalledWith(expect.objectContaining({ files: ['queued-source'], model: 'text-a' }))
     expect(f.files()).toEqual([{ id: 'new-draft-file', name: 'pending.png' }])
     expect(f.host.attachmentHashesRef.current.has('new-draft-hash')).toBe(true)
   })
 
-  it('reports image failure so the pending prompt is retained', async () => {
-    const f = fixture()
-    f.host.apiClient.generateImage.mockRejectedValue(new Error('Provider unavailable'))
-    expect(await handler('handleImageGeneration', f.host)('Edita la referencia', ['queued-reference'])).toBe(false)
-    expect(f.host.toast.error).toHaveBeenCalled()
-  })
-
   it('reports a web page that could not start, with its card closed', async () => {
     const f = fixture()
     f.host.setCurrentChat = vi.fn((change) => { f.host.currentChat = change(f.host.currentChat) })
     f.host.apiClient.generateWebPage.mockRejectedValue(new Error('Ya tienes 3 tareas en curso'))
-    expect(await handler('handleWebDevGeneration', f.host)('Mejora esta web', [{ id: 'queued-source' }], 'msg-assistant')).toBe(false)
+    expect(await handler('makePiece', f.host)('webdev', 'Mejora esta web', { files: [{ id: 'queued-source' }] }, 'msg-assistant')).toBe(false)
     expect(f.host.toast.error).toHaveBeenCalledWith('Ya tienes 3 tareas en curso')
     expect(f.host.currentChat.messages).toHaveLength(1)
     expect(f.host.currentChat.messages[0].content).toBe(localTaskCard('Creando la página web', 'Ya tienes 3 tareas en curso'))
@@ -175,7 +87,7 @@ describe('queued generation keeps the independent composer draft', () => {
   })
 })
 
-describe('a voice, a song or a web page is made in its chat, not in this page', () => {
+describe('a picture, a voice, a song or a web page is made in its chat, not in this page', () => {
   // The chat as the page keeps it, with the bookkeeping of its running work.
   function open(messages: any[] = []) {
     const { host } = fixture()
@@ -260,13 +172,13 @@ describe('a voice, a song or a web page is made in its chat, not in this page', 
   const asked = { id: 'saved-question', role: 'USER', content: 'haz un gráfico de mis ventas' }
 
   it('a chart, a calculation, a plan or a mini app: made by the picked model in its chat', async () => {
-    for (const [kind, label] of Object.entries(PIECE_LABELS)) {
+    for (const kind of ['viz', 'math', 'plan', 'artifact'] as const) {
       const { host, ids } = open([{ id: 'msg-user', role: 'USER', content: 'hazlo' }, { id: 'msg-assistant', role: 'ASSISTANT', content: '' }])
       let card = ''
       host.apiClient.makePiece = vi.fn(async () => { card = host.currentChat.messages[1].content; return receipt })
-      expect(await handler('handlePieceGeneration', host)(kind, 'hazlo', 'msg-assistant')).toBe(true)
+      expect(await handler('makePiece', host)(kind, 'hazlo', {}, 'msg-assistant')).toBe(true)
       expect(host.apiClient.makePiece).toHaveBeenCalledWith(kind, { prompt: 'hazlo', chatId: 'chat-a', provider: 'provider-a', model: 'text-a' })
-      expect(card).toBe(localTaskCard(label))
+      expect(card).toBe(localTaskCard(PIECE_LABELS[kind]))
       expect(ids()).toEqual(['saved-question', 'saved-answer'])
     }
   })
@@ -278,7 +190,7 @@ describe('a voice, a song or a web page is made in its chat, not in this page', 
       const order: string[] = []
       host.apiClient.editUserMessage = vi.fn(async () => { order.push('question') })
       host.apiClient.makePiece = vi.fn(async () => { order.push('chart'); return receipt })
-      expect(handler('chartAgain', host)('chart')).toBe(true)
+      handler('againFrom', host)('chart')()
       expect(ids()[0]).toBe('saved-question') // and its new card, with nothing of what came after
       expect(ids()).toHaveLength(2)
       await vi.waitFor(() => expect(ids()).toEqual(['saved-question', 'saved-answer']))
@@ -287,11 +199,50 @@ describe('a voice, a song or a web page is made in its chat, not in this page', 
     }
     // Any other answer takes the usual way, and never two at once.
     const { host } = open([asked, { id: 'text', role: 'ASSISTANT', content: 'Hola' }, asked, chart])
-    expect(handler('chartAgain', host)('text')).toBe(false)
+    expect(handler('againFrom', host)('text')).toBeNull()
     host.isCurrentChatStreaming = true
-    expect(handler('chartAgain', host)('chart')).toBe(true)
+    handler('againFrom', host)('chart')()
     expect(host.toast.info).toHaveBeenCalled()
     expect(host.apiClient.makePiece).not.toHaveBeenCalled()
+  })
+
+  // Each is asked for with what the person had chosen, and with that it is made again.
+  const voice = { model: 'ElevenLabs', language: 'Español', stability: 40, voiceId: 'v-1', voiceSettings: { stability: 0.4 } }
+  const song = { model: 'Suno V4', durationSeconds: 60, style: 'Cumbia' }
+
+  it('a voice, a song or a web page that failed is made again as it was asked for', async () => {
+    const failed = (kind: string, request?: object) => ({ id: 'made', role: 'ASSISTANT', content: localTaskCard('…', 'No se pudo.'), metadata: { source: 'agent-task', kind, status: 'error', request } })
+    const cases = [
+      ['speech', voice, 'generateSpeechMessage', { ...voice, text: 'Buenos días' }],
+      ['music', song, 'generateMusicMessage', { ...song, text: 'Buenos días', background: true }],
+      ['webdev', undefined, 'generateWebPage', { prompt: 'Buenos días', displayPrompt: 'Buenos días', files: ['f'], provider: 'provider-a', model: 'text-a' }],
+    ] as const
+    for (const [kind, request, call, sent] of cases) {
+      const { host, ids } = open([{ id: 'saved-question', role: 'USER', content: 'Buenos días', files: [{ id: 'f', name: 'f.pdf' }] }, failed(kind, request)])
+      handler('againFrom', host)('made')()
+      expect(host.currentChat.messages[1].content).toBe(localTaskCard(PIECE_LABELS[kind]))
+      await vi.waitFor(() => expect(ids()).toEqual(['saved-question', 'saved-answer']))
+      expect(host.apiClient[call]).toHaveBeenCalledWith({ ...sent, chatId: 'chat-a', regenerate: true, userMessageId: 'saved-question' })
+    }
+  })
+
+  it('one that never left the page keeps its choices for the next try', async () => {
+    const { host, ids } = open()
+    host.apiClient.generateMusicMessage = vi.fn().mockRejectedValueOnce(new Error('Failed to fetch')).mockResolvedValue(receipt)
+    expect(await handler('makePiece', host)('music', 'algo alegre', { request: song })).toBe(false)
+    handler('againFrom', host)(ids()[1])()
+    await vi.waitFor(() => expect(ids()).toEqual(['saved-question', 'saved-answer']))
+    expect(host.apiClient.editUserMessage).not.toHaveBeenCalled()
+    expect(host.apiClient.generateMusicMessage.mock.lastCall[0]).toEqual({ ...song, chatId: 'chat-a', text: 'algo alegre', background: true })
+  })
+
+  it('the edited text of a voice or a song is said or sung, never read as a message', async () => {
+    for (const [kind, request, call] of [['speech', voice, 'generateSpeechMessage'], ['music', song, 'generateMusicMessage']] as const) {
+      const { host } = open([{ ...asked, content: 'Hola' }, { id: 'made', role: 'ASSISTANT', content: 'audio', metadata: { source: 'agent-task', kind, request } }])
+      await handler('resendPieceQuestion', host)(asked, 'dibuja un gato')
+      expect(host.apiClient.pictureIntent).not.toHaveBeenCalled()
+      expect(host.apiClient[call]).toHaveBeenCalledWith(expect.objectContaining({ ...request, text: 'dibuja un gato', userMessageId: 'saved-question' }))
+    }
   })
 
   it('the edited question of a chart is read again, with what came before it', async () => {
@@ -327,6 +278,125 @@ describe('a voice, a song or a web page is made in its chat, not in this page', 
     expect(host.currentChat.messages[1].content).toBe(asked.content)
     expect(host.apiClient.editUserMessage).not.toHaveBeenCalled()
     expect(host.editAndRegenerate).not.toHaveBeenCalled()
+  })
+
+  const shoes = { type: 'image', url: '/uploads/images/shoes.png', fileId: 'shoes', width: 820, height: 310 }
+  const shown = [{ id: 'q0', role: 'USER', content: 'dibuja unas zapatillas' }, { id: 'a0', role: 'ASSISTANT', content: shoes.url, files: [shoes] }]
+  const change = { id: 'saved-question', role: 'USER', content: 'ponlas en 3d' }
+  const picture = { aspectRatio: '820:310', imageCount: 1, sourceUrl: shoes.url, request: { prompt: 'ponlas en 3d', fileId: 'shoes', operation: 'edit', replyToImage: true } }
+  // It looks at the picture and words the change for the one that draws.
+  const chatModel = { chatProvider: 'provider-a', chatModel: 'text-a' }
+  const drawing = (host: any) => pictureInProgress(host.currentChat.messages.at(-1))
+
+  it('a picture takes shape in the chat from Send, over the one it changes, and stays there when it is saved', async () => {
+    const question = { id: 'msg-user', role: 'USER', content: 'ponlas en 3d', files: undefined }
+    const { host, ids } = open([...shown, question, { id: 'msg-assistant', role: 'ASSISTANT', content: '' }])
+    const card = pictureFor(question.content, { kind: 'edit', pictureId: 'shoes' }, { messages: host.currentChat.messages, imageIds: [], fileIds: [] })
+    let answer!: (value: unknown) => void
+    host.apiClient.generateImage = vi.fn(() => new Promise(done => { answer = done }))
+    const sent = handler('drawPicture', host)(card, { question, placeholderId: 'msg-assistant' })
+    expect(ids()).toEqual(['q0', 'a0', 'msg-user', 'msg-assistant'])
+    expect(drawing(host)).toMatchObject({ aspectRatio: '820:310', imageCount: 1, sourceUrl: expect.stringMatching(/\/uploads\/images\/shoes\.png$/) })
+    expect(host.apiClient.generateImage).toHaveBeenCalledWith({ ...picture.request, chatId: 'chat-a', ...chatModel })
+    answer({ ...receipt, content: localTaskCard('Creando la imagen'), metadata: { kind: 'image', picture } })
+    expect(await sent).toBe(true)
+    expect(ids()).toEqual(['q0', 'a0', 'saved-question', 'saved-answer'])
+    expect(drawing(host)).toMatchObject({ aspectRatio: '820:310', request: picture.request })
+    expect(host.manualTaskTargetsRef.current.get('chat-a').taskId).toBe('task-1')
+  })
+
+  it('a first picture opens a text conversation and follows the person who left it', async () => {
+    const { host } = open()
+    host.currentChat = null
+    host.setCurrentChat = vi.fn()
+    host.currentChatIdRef.current = 'another-chat'
+    const first = { open: vi.fn(async () => 'chat-a'), signal: new AbortController().signal, takeBack: vi.fn() }
+    const question = { id: 'msg-user', role: 'USER', content: 'crea un burro' }
+    expect(await handler('drawPicture', host)(pictureCard('crea un burro'), { question, first })).toBe(true)
+    expect(host.apiClient.generateImage).toHaveBeenCalledWith(expect.objectContaining({ prompt: 'crea un burro', chatId: 'chat-a' }))
+    expect(host.manualTaskTargetsRef.current.size).toBe(0)
+    // Without its chat nothing was sent: the message goes back where it was written.
+    for (const failed of [async () => undefined, async () => { throw new Error('Failed to fetch') }]) {
+      host.apiClient.generateImage.mockClear()
+      first.takeBack.mockClear()
+      expect(await handler('drawPicture', host)(pictureCard('crea un burro'), { question, first: { ...first, open: failed } })).toBe(false)
+      expect(first.takeBack).toHaveBeenCalledTimes(1)
+      expect(host.apiClient.generateImage).not.toHaveBeenCalled()
+    }
+  })
+
+  it('a Stop pressed while its chat was being created draws nothing, and the request can go again', async () => {
+    const { host, ids } = open()
+    const stop = new AbortController()
+    host.currentChat = null
+    const first = { open: async () => { host.currentChat = { id: 'chat-a', messages: [] }; stop.abort(); return 'chat-a' }, signal: stop.signal, takeBack: vi.fn() }
+    expect(await handler('drawPicture', host)(pictureCard('crea un burro'), { question: { id: 'msg-user', role: 'USER', content: 'crea un burro' }, first })).toBe(false)
+    expect(host.apiClient.generateImage).not.toHaveBeenCalled()
+    expect(host.toast.error).not.toHaveBeenCalled()
+    expect(host.currentChat.messages.map((m: any) => m.content)).toEqual(['crea un burro', localTaskCard('Creando la imagen', 'aborted')])
+    // Its question never reached the server: it goes as a new one.
+    handler('againFrom', host)(ids()[1])()
+    await vi.waitFor(() => expect(ids()).toEqual(['saved-question', 'saved-answer']))
+    expect(host.apiClient.editUserMessage).not.toHaveBeenCalled()
+    expect(host.apiClient.generateImage.mock.lastCall[0]).toEqual({ prompt: 'crea un burro', chatId: 'chat-a', ...chatModel })
+  })
+
+  it('a refusal says why in the chat, and only the plan opens the plans', async () => {
+    for (const [status, code, plans] of [[402, 'UPGRADE_REQUIRED', 1], [429, 'inflight_cap', 0]] as const) {
+      const { host } = open()
+      host.apiClient.generateImage = vi.fn(async () => { throw Object.assign(new Error('La respuesta del servidor.'), { status, code, errorData: { code } }) })
+      expect(await handler('drawPicture', host)(pictureCard('un gato'), { question: { id: 'msg-user', role: 'USER', content: 'un gato' } })).toBe(false)
+      expect(host.currentChat.messages.at(-1).content).toBe(localTaskCard('Creando la imagen', 'La respuesta del servidor.'))
+      expect(drawing(host)).toBeNull()
+      expect(host.toast.error).toHaveBeenCalledWith('La respuesta del servidor.')
+      expect(host.setSubscribeOpen).toHaveBeenCalledTimes(plans)
+    }
+  })
+
+  it('«Reintentar» draws the same picture again from its question, ready or failed', async () => {
+    for (const answer of [{ content: shoes.url, files: [shoes] }, { content: localTaskCard('Creando la imagen', 'No se pudo crear la imagen.') }]) {
+      const { host, ids } = open([...shown, change, { id: 'drawn', role: 'ASSISTANT', ...answer, metadata: JSON.stringify({ source: 'agent-task', kind: 'image', picture }) }, { id: 'later', role: 'USER', content: 'gracias' }])
+      handler('againFrom', host)('drawn')()
+      expect(drawing(host)).toMatchObject({ request: picture.request })
+      await vi.waitFor(() => expect(ids()).toEqual(['q0', 'a0', 'saved-question', 'saved-answer']))
+      expect(host.apiClient.editUserMessage).toHaveBeenCalledWith('saved-question', { content: 'ponlas en 3d' })
+      expect(host.apiClient.generateImage).toHaveBeenCalledWith({ ...picture.request, chatId: 'chat-a', ...chatModel, userMessageId: 'saved-question' })
+    }
+  })
+
+  it('a change made with the image tools: its words in the chat, its zone in the request', async () => {
+    const { host } = open(shown)
+    const edit = { words: 'ponle un lazo', prompt: 'ponle un lazo. Solo en la zona marcada.', source: { id: 'shoes', fileId: 'shoes', url: shoes.url, name: 'z', width: 820, height: 310 },
+      target: { fileId: 'shoes', operation: 'edit', maskDataUrl: 'data:image/png;base64,AA==' } }
+    expect(handler('drawEdit', host)(edit)).toBeUndefined()
+    expect(host.currentChat.messages.at(-2)).toMatchObject({ role: 'USER', content: 'ponle un lazo' })
+    expect(drawing(host)?.aspectRatio).toBe('820:310')
+    expect(host.closeImageWorkspace).toHaveBeenCalled()
+    expect(host.apiClient.generateImage).toHaveBeenCalledWith({ prompt: edit.prompt, userText: 'ponle un lazo', ...edit.target, chatId: 'chat-a', ...chatModel })
+    host.isCurrentChatLocalJobBusy = true
+    expect(handler('drawEdit', host)(edit)).toMatch(/Espera/)
+  })
+
+  it('the edited question of a picture is read again: the same picture, a new one or words', async () => {
+    const edit = async (text: string, said: any, files?: any[]) => {
+      const { host } = open([...shown, { ...change, files }, { id: 'drawn', role: 'ASSISTANT', content: shoes.url, files: [shoes], metadata: { kind: 'image', picture: { ...picture, request: { ...picture.request, selection: { x: 1, y: 2, width: 3, height: 4 } } } } }])
+      host.apiClient.pictureIntent = vi.fn(async () => said)
+      await handler('resendPieceQuestion', host)(host.currentChat.messages[2], text)
+      return host
+    }
+    const again = await edit('ponlas en 3d y doradas', { kind: 'edit', pictureId: 'shoes' })
+    expect(again.apiClient.pictureIntent).toHaveBeenCalledWith(expect.objectContaining({ repliedId: 'shoes', questionId: 'saved-question' }), expect.any(AbortSignal))
+    expect(again.apiClient.generateImage).toHaveBeenCalledWith({ prompt: 'ponlas en 3d y doradas', fileId: 'shoes', operation: 'edit', replyToImage: true,
+      selection: { x: 1, y: 2, width: 3, height: 4 }, chatId: 'chat-a', ...chatModel, userMessageId: 'saved-question' })
+    const other = await edit('dibuja un gato', { kind: 'draw' })
+    expect(other.apiClient.generateImage).toHaveBeenCalledWith({ prompt: 'dibuja un gato', operation: 'generate', chatId: 'chat-a', ...chatModel, userMessageId: 'saved-question' })
+    // What was sent with the question still goes with it.
+    const logo = { id: 'logo', name: 'logo.png', type: 'image/png' }
+    const withLogo = await edit('ponle este logo', { kind: 'edit', pictureId: 'shoes' }, [logo])
+    expect(withLogo.apiClient.generateImage).toHaveBeenCalledWith(expect.objectContaining({ fileId: 'shoes', referenceFileIds: ['logo'] }))
+    const words = await edit('¿de qué marca son?', { kind: 'about', pictureId: 'shoes' })
+    expect(words.apiClient.generateImage).not.toHaveBeenCalled()
+    expect(words.editAndRegenerate).toHaveBeenCalledWith('saved-question', '¿de qué marca son?')
   })
 
   it('gives the text back when no voice or music model is active', async () => {

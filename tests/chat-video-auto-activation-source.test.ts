@@ -220,7 +220,7 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      /label: 'Componiendo música',[\s\S]{0,60}launch: \(chatId\) => apiClient\.generateMusicMessage\(\{[\s\S]{0,400}background: true/,
+      /await makePiece\('music', description, \{[\s\S]{0,400}style: selectedMusicStyle/,
       "handleMusicGeneration must ask /ai/generate-music for a task of the chat; its player names the engine that made it"
     )
   })
@@ -352,7 +352,8 @@ describe("chat video auto-activation source contract", () => {
       assert.match(method, /background: true|data\.background \? 1 : 0/, name)
       assert.doesNotMatch(method, /signal/, `${name}: Stop asks the server, it never cuts a request that may have started`)
     }
-    assert.equal(source.match(/await makeInCloud\(|=> makeInCloud\(/g)?.length, 4)
+    // One way in for every piece, and one for asking again.
+    assert.equal(source.match(/\bmakeInCloud\(/g)?.length, 3)
   })
 
   it("uses the working Gemini TTS provider and sends professional voice controls", () => {
@@ -364,7 +365,7 @@ describe("chat video auto-activation source contract", () => {
     assert.match(source, /No hay modelos de voz activos\. Activa uno desde Administración/)
     assert.match(
       source,
-      /generateSpeechMessage\(\{[\s\S]{0,220}model: selectedVoiceModel,[\s\S]{0,260}language: selectedVoiceLanguage,[\s\S]{0,260}accent: selectedVoiceAccent/,
+      /chosenVoice = \(\) => \(\{[\s\S]{0,60}model: selectedVoiceModel,[\s\S]{0,260}language: selectedVoiceLanguage,[\s\S]{0,260}accent: selectedVoiceAccent/,
     )
     assert.match(source, /voiceId: selectedVoiceModel === 'ElevenLabs'/)
     assert.match(apiSource, /model\?: string;/)

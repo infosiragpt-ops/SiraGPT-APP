@@ -48,6 +48,21 @@ function publicArtifact(item) {
   return result;
 }
 
+// The card of a picture that is being drawn, and the request that draws it again.
+function publicPicture({ request, ...card }) {
+  const again = fields(request, 'prompt userText fileId operation background aspectRatio quality imageCount target replyToImage');
+  for (const key of ['referenceFileIds', 'documentFileIds']) if (request?.[key]) again[key] = strings(request[key]);
+  if (request?.selection) again.selection = fields(request.selection, 'x y width height');
+  return { ...fields(card, 'aspectRatio imageCount sourceUrl'), request: again };
+}
+
+// What a voice or a song was asked with, besides its text.
+function publicRequest(request) {
+  const again = fields(request, 'model modelId language accent effect stability voiceId durationSeconds style mood influence');
+  if (request?.voiceSettings) again.voiceSettings = fields(request.voiceSettings, 'stability similarity_boost style use_speaker_boost');
+  return again;
+}
+
 function publicTaskMetadata(input) {
   let row = input;
   if (typeof input === 'string') {
@@ -60,6 +75,8 @@ function publicTaskMetadata(input) {
   if (row.stoppedReason) result.stoppedReason = stopCode(row.stoppedReason);
   if (row.artifacts) result.artifacts = array(row.artifacts).map(publicArtifact);
   if (row.documentPolicy) result.documentPolicy = policy(row.documentPolicy);
+  if (row.picture) result.picture = publicPicture(row.picture);
+  if (row.request) result.request = publicRequest(row.request);
   if (row.workspaceDelivery) result.workspaceDelivery = fields(row.workspaceDelivery, 'status workspaceId imported');
   for (const key of ['transcriptionFileIds', 'sourceFileIds', 'companionFileIds', 'stoppedFileIds', 'mediaDeliveryChanges']) {
     if (Array.isArray(row[key])) result[key] = strings(row[key]);
@@ -104,6 +121,7 @@ const allowedErrors = {
   E_TASK_CONTEXT_CHANGED: 'La conversación cambió. Revisa los últimos mensajes antes de volver a intentarlo.',
   E_MESSAGE_PERSISTENCE: 'No se pudo confirmar el guardado del mensaje.',
   E_SERVER_RESTART: 'El servidor se reinició antes de terminar. Vuelve a enviarlo.',
+  E_IMAGE: 'No se pudo crear la imagen. Intenta de nuevo en unos segundos.',
   E_VOICE: 'No se pudo generar el audio. Intenta de nuevo en unos segundos.',
   E_VOICE_BUSY: 'Sira Voz está ocupado con otra generación. Intenta de nuevo en unos segundos.',
   E_MUSIC: 'No se pudo generar la música. Intenta de nuevo en unos segundos.',

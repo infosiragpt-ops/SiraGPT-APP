@@ -3,32 +3,48 @@ import { fixture } from "./helpers/workspace-app"
 
 /**
  * The image tools on the real screen, from the picture to the new version.
- * Only the image model is simulated: what counts here is what the person sees
- * from the moment an edit is sent, and what the server receives.
+ * Only the server is simulated, as it works: the request is saved with a card
+ * and answered at once, and the picture arrives later. What counts here is what
+ * the person sees from the moment an edit is sent, and what the server receives.
  */
 test.describe.configure({ timeout: 120_000 })
 test.use({ viewport: { width: 1440, height: 900 }, actionTimeout: 15_000 })
 
 const CHAT = "shoes-chat"
+const OTHER = "another-chat"
 const COLORS: Record<string, string> = { negras: "#27272a", nuevas: "#7c3aed" }
 const drawing = (color: string) => `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
   <rect width="800" height="600" fill="#f4f4f5"/><rect x="90" y="420" width="620" height="40" rx="20" fill="#d4d4d8"/>
   <path d="M100 420q10-120 60-190l90 50q60-20 90-60l120 100q70 50 210 60 40 10 40 40z" fill="${color}"/></svg>`
 
 async function openPicture(page: Page) {
-  const state = await fixture(page, "PRO", "workspace-owner", [{ id: CHAT, title: "Zapatillas" }])
+  const state = await fixture(page, "PRO", "workspace-owner", [{ id: CHAT, title: "Zapatillas" }, { id: OTHER, title: "Otra conversación" }])
   const picture = (name: string) => ({
     id: name, fileId: name, type: "image", mimeType: "image/png", name: `${name}.png`,
     url: `/uploads/images/${name}.png`, width: 800, height: 600, aspectRatio: "4:3", chatId: CHAT,
   })
-  const row = (id: string, role: string, content: string, files: unknown[] = []) =>
-    ({ id, role, content, chatId: CHAT, timestamp: new Date().toISOString(), files: JSON.stringify(files) })
+  const row = (id: string, role: string, content: string, files: unknown[] = [], metadata?: Record<string, unknown>) =>
+    ({ id, role, content, chatId: CHAT, timestamp: new Date().toISOString(), files: JSON.stringify(files), metadata })
   const messages = [
     row("q1", "USER", "crea unas zapatillas negras"),
     row("a1", "ASSISTANT", picture("negras").url, [picture("negras")]),
   ]
   const drawn: any[] = []
-  let answer!: (fail?: boolean) => void
+  // The task of the last picture asked for.
+  const task = { id: "", status: "", error: undefined as string | undefined }
+  const progress = () => ({
+    meta: { taskId: task.id }, steps: [{ id: "direct", label: "Creando la imagen", icon: "thought", status: task.status === "running" ? "running" : task.error ? "error" : "done", toolCalls: [] }],
+    artifacts: [], approvals: [], checkpoints: [], qualityGates: [], repairs: [], finalText: "", done: task.status !== "running", error: task.error,
+  })
+  const work = (status: string, error?: string) => {
+    Object.assign(task, { status, error })
+    const reply = messages.at(-1)!
+    Object.assign(reply, status === "completed"
+      ? { content: picture("nuevas").url, files: JSON.stringify([picture("nuevas")]) }
+      : { content: "```agent-task-state\n" + JSON.stringify(progress()) + "\n```" })
+    Object.assign(reply.metadata!, { status })
+  }
+  const answer = (fail = false) => fail ? work("error", "El modelo de imagen no respondió. Inténtalo de nuevo.") : work("completed")
   await page.route("**/uploads/images/*.png", route => route.fulfill({
     contentType: "image/svg+xml", body: drawing(COLORS[new URL(route.request().url()).pathname.match(/([a-z]+)\.png$/)![1]] ?? "#a1a1aa"),
   }))
@@ -42,11 +58,21 @@ async function openPicture(page: Page) {
   await page.route("**/api/ai/generate-image", async (route: Route) => {
     const body = route.request().postDataJSON()
     drawn.push(body)
-    const failed = await new Promise<boolean>(resolve => { answer = (fail = false) => resolve(fail) })
-    if (failed) return route.fulfill({ status: 502, json: { error: "El modelo de imagen no respondió. Inténtalo de nuevo.", code: "image_generation_failed" } })
-    messages.push(row(`q${messages.length}`, "USER", body.userText || body.prompt), row(`a${messages.length + 1}`, "ASSISTANT", picture("nuevas").url, [picture("nuevas")]))
-    return route.fulfill({ json: { files: [picture("nuevas")], messageId: messages.at(-1)!.id, chatId: CHAT } })
+    task.id = `picture-task-${drawn.length}`
+    const { userMessageId, userText, ...request } = body
+    if (userMessageId) messages.splice(messages.findIndex(({ id }) => id === userMessageId) + 1)
+    else messages.push(row(`q${task.id}`, "USER", userText || body.prompt))
+    const metadata = { source: "agent-task", kind: "image", taskId: task.id, picture: { aspectRatio: "800:600", imageCount: 1, sourceUrl: picture("negras").url, request: { ...request, userText } } }
+    messages.push(row(`a${task.id}`, "ASSISTANT", "", [], metadata))
+    work("running")
+    const reply = messages.at(-1)!
+    return route.fulfill({ status: 202, json: { ok: true, taskId: task.id, chatId: CHAT, userMessageId: messages.at(-2)!.id, assistantMessageId: reply.id, content: reply.content, metadata } })
   })
+  await page.route("**/api/agent/task/*/events?*", route => route.fulfill({ json: { ok: true, taskId: task.id, chatId: CHAT, status: task.status, events: [], streamState: progress() } }))
+  await page.route("**/api/agent/task/*/cancel", route => { work("cancelled", "aborted"); return route.fulfill({ json: { ok: true, taskId: task.id, status: "cancelled" } }) })
+  await page.route(`**/api/chats/${CHAT}/pending-stream`, route => route.fulfill({ json: {
+    ok: true, pending: null, activeTasks: task.status === "running" ? [{ taskId: task.id, status: "running" }] : [], latestTask: task.id ? { taskId: task.id, status: task.status } : null,
+  } }))
   await page.locator(`[data-chat-row-id="${CHAT}"]:visible`).first().click()
   await page.locator('img[src*="/uploads/images/negras.png"]').click()
   await page.getByRole("button", { name: "Editar imagen", exact: true }).click()
@@ -55,7 +81,7 @@ async function openPicture(page: Page) {
   await expect(words).toBeVisible()
   const card = page.getByTestId("image-generation-frame")
   return {
-    ...state, viewer, words, card, drawn, answer: (fail?: boolean) => answer(fail),
+    ...state, viewer, words, card, drawn, answer,
     /** The request and the picture on its way, both on screen, with nothing over them. */
     async asked(text: string) {
       await expect(viewer).toHaveCount(0)
@@ -89,6 +115,30 @@ test("an edit sent from the viewer shows the request and the new picture loading
   await expect(page.locator('img[src*="/uploads/images/nuevas.png"]')).toBeInViewport()
   await expect(page.locator(".msg--user").filter({ hasText: "color morado" })).toHaveCount(1)
   await page.screenshot({ path: info.outputPath("3-lista.png") })
+  expect(errors).toEqual([])
+})
+
+test("a picture goes on without its page: it is still taking shape after a reload or another chat, and is asked for once", async ({ page }, info) => {
+  const { viewer, words, card, drawn, answer, asked, errors } = await openPicture(page)
+  await words.fill("quiero que estas zapatillas estén en 3d")
+  await viewer.getByRole("button", { name: "Enviar edición" }).click()
+  await asked("estén en 3d")
+
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await expect(card).toHaveCount(1, { timeout: 60_000 })
+  await asked("estén en 3d")
+  await expect(card.locator("img")).toHaveAttribute("src", /\/uploads\/images\/negras\.png$/)
+  await page.screenshot({ path: info.outputPath("tras-recargar.png") })
+
+  await page.locator(`[data-chat-row-id="${OTHER}"]:visible`).first().click()
+  await expect(card).toHaveCount(0)
+  await page.locator(`[data-chat-row-id="${CHAT}"]:visible`).first().click()
+  await asked("estén en 3d")
+  answer()
+  await expect(page.locator('img[src*="/uploads/images/nuevas.png"]')).toBeInViewport()
+  await expect(card).toHaveCount(0)
+  await expect(page.locator(".msg--user").filter({ hasText: "estén en 3d" })).toHaveCount(1)
+  expect(drawn).toHaveLength(1)
   expect(errors).toEqual([])
 })
 
@@ -163,15 +213,18 @@ for (const { name, use, bubble, sent } of tools) test(`${name}: the request is i
   expect(editor.errors).toEqual([])
 })
 
-test("an edit that fails says so and goes again as it was; a stopped one leaves the chat free", async ({ page }) => {
+test("an edit that fails says so and goes again as it was; a stopped one leaves the chat free", async ({ page }, info) => {
   const { viewer, words, card, drawn, answer, asked } = await openPicture(page)
   await words.fill("con cordones dorados")
   await viewer.getByRole("button", { name: "Enviar edición" }).click()
   await asked("con cordones dorados")
   answer(true)
   await expect(card).toHaveCount(0)
-  const { streamId: _first, ...request } = drawn[0]
-  await page.getByRole("button", { name: /Reintentar/ }).last().click()
+  await expect(page.getByText("El modelo de imagen no respondió.").first()).toBeVisible()
+  await page.screenshot({ path: info.outputPath("fallo.png") })
+  const { userText: _words, ...request } = drawn[0]
+  const again = page.getByRole("button", { name: /^(Intentar de nuevo|Try again)$/ })
+  await again.click()
   await expect(card).toBeInViewport()
   await expect.poll(() => drawn.length).toBe(2)
   expect(drawn[1]).toMatchObject(request)
@@ -179,6 +232,9 @@ test("an edit that fails says so and goes again as it was; a stopped one leaves 
   await page.getByRole("button", { name: /Detener/ }).last().click()
   await expect(card).toHaveCount(0)
   await expect(page.locator(".msg--user").filter({ hasText: "cordones dorados" })).toHaveCount(1)
+  await expect(page.getByText("Tarea detenida por el usuario.").first()).toBeVisible()
+  await expect(again).toBeVisible()
+  await page.screenshot({ path: info.outputPath("detenida.png") })
 })
 
 test("an edit started in the library opens the chat of the picture and draws it there", async ({ page }) => {

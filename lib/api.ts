@@ -46,6 +46,7 @@ import { streamDocumentEdit, type DocumentEditStreamEvent, type PendingDocumentE
 export type { DocumentEditStreamEvent } from "./document-edit-stream"
 import { pinGenerateRequest } from "./chat/catalog-model"
 import { findPendingTurnMatch } from "./pending-messages"
+import type { PictureRequest } from "./chat/cloud-picture"
 import { confirmedTurnPair } from "./chat/turn-review"
 import {
   decideEmptyGenerateStreamAction,
@@ -2544,10 +2545,10 @@ class ApiClient {
   //   });
   // }
 
-  async stopAIStream(streamId: string, chatId?: string | null, scope?: 'chat' | 'document' | 'webdev' | 'image', idempotencyKey?: string) {
+  async stopAIStream(streamId: string, chatId?: string | null, scope?: 'chat' | 'document' | 'webdev', idempotencyKey?: string) {
     return this.request('/ai/stop-stream', {
       method: 'POST',
-      ...(scope === 'chat' || scope === 'image' ? { timeoutMs: 6500, maxRetries: 0, suppressFailureLog: true } : {}),
+      ...(scope === 'chat' ? { timeoutMs: 6500, maxRetries: 0, suppressFailureLog: true } : {}),
       body: JSON.stringify({ streamId, ...(chatId ? { chatId } : {}), ...(scope ? { scope } : {}),
         ...(scope === 'chat' && idempotencyKey ? { idempotencyKey } : {}) }),
     });
@@ -3898,158 +3899,23 @@ class ApiClient {
     }
   }
 
-  async generateImage(
-    // Without a model, the server picks an active one that can do the job.
-    // `userText` is what the conversation keeps when the prompt carries more (a marked zone).
-    // The model of the conversation looks at the picture and words the change.
-    data: { prompt: string; userText?: string; chatId?: string; streamId?: string; provider?: string; model?: string; chatProvider?: string; chatModel?: string; fileId?: string; referenceFileIds?: string[]; operation?: 'generate' | 'edit' | 'reframe'; background?: 'transparent'; aspectRatio?: string; quality?: string; imageCount?: number; selection?: { kind?: string; x: number; y: number; width: number; height: number }; maskDataUrl?: string; replyToImage?: boolean },
-    options: { signal?: AbortSignal } = {},
-  ) {
-    const timeoutMs = 210000;
-    const imageRequestStartedAt = Date.now();
-    const requestPromise = this.request('/ai/generate-image', {
+  // The server draws the picture as a task of the chat and answers at once with
+  // its receipt. The model of the conversation looks at the picture and words
+  // the change for the one that draws, which the server picks.
+  async generateImage(data: PictureRequest & {
+    chatId: string;
+    chatProvider?: string;
+    chatModel?: string;
+    /** The question of a picture that is drawn again: it is already in the chat. */
+    userMessageId?: string;
+  }): Promise<{ content?: string }> {
+    return this.request('/ai/generate-image', {
       method: 'POST',
-      body: JSON.stringify(data.model ? pinGenerateRequest(data) : data),
-      signal: options.signal,
-      // Image generation routinely takes 60-180s (gpt-image-2, Seedream,
-      // Imagen). The backend enforces its own 200s deadline and answers
-      // with a real result or error by then — waiting 210s (> 200s)
-      // guarantees that verdict arrives within a single attempt instead
-      // of the client aborting at 180s while the server is still working.
-      timeoutMs: 210000,
-      // Never auto-retry: a retried generation is a NEW paid generation
-      // (3x provider spend) and 3x the wait. On timeout the caller falls
-      // back to waitForGeneratedImage(), which picks up the image the
-      // backend persists to the chat.
-      maxRetries: 0,
-      suppressFailureLog: true,
+      headers: { ...freshGenerateHeaders() },
+      body: JSON.stringify({ ...data, asTask: true }),
+      // Repeating it is safe: the same key gets the same task.
+      maxRetries: 1,
     });
-    const response = await this.resolveImageRequestWithChatRecovery(requestPromise, {
-      chatId: data.chatId,
-      sinceMs: imageRequestStartedAt,
-      signal: options.signal,
-      timeoutMs,
-    });
-    // El backend ahora envía cabeceras 200 al inicio (para no morir
-    // en el proxy de 30 s) y, si la generación falla después, devuelve
-    // `{ error, code }` con status 200. Sin esta comprobación, la UI
-    // trataría el fallo como éxito.
-    if (response && typeof response === 'object' && (response as any).error) {
-      const err: any = new Error((response as any).error);
-      err.code = (response as any).code;
-      throw err;
-    }
-    return response;
-  }
-
-  private async resolveImageRequestWithChatRecovery(
-    requestPromise: Promise<any>,
-    options: { chatId?: string; sinceMs: number; signal?: AbortSignal; timeoutMs: number },
-  ): Promise<any> {
-    const chatId = String(options.chatId || '').trim();
-    if (!chatId) return requestPromise;
-
-    let requestSettled = false;
-    const trackedRequest = requestPromise.finally(() => {
-      requestSettled = true;
-    });
-
-    const edgeRecoveryDelayMs = Math.min(31_000, Math.max(0, options.timeoutMs - 1_000));
-    const recoveryPromise = (async () => {
-      await new Promise((resolve) => setTimeout(resolve, edgeRecoveryDelayMs));
-      if (requestSettled || options.signal?.aborted) return null;
-
-      const outcome = await this.waitForGeneratedImage(chatId, options.sinceMs, {
-        signal: options.signal,
-        timeoutMs: Math.max(1_000, options.timeoutMs - edgeRecoveryDelayMs),
-        intervalMs: 2000,
-      });
-
-      if (outcome === 'image') return { recoveredFromChat: true as const };
-      if (outcome === 'error') {
-        return {
-          error: 'No se pudo generar la imagen. Inténtalo de nuevo.',
-          code: 'image_generation_failed',
-        };
-      }
-      return null;
-    })();
-
-    try {
-      return await Promise.race([
-        trackedRequest,
-        recoveryPromise.then((recovered) => recovered ?? trackedRequest),
-      ]);
-    } catch (error: any) {
-      const status = Number(error?.status ?? error?.statusCode);
-      const message = String(error?.message || '');
-      const isTimeout = status === 408 || /timed out|timeout/i.test(message);
-      if (!isTimeout) throw error;
-
-      const finalOutcome = await this.waitForGeneratedImage(chatId, options.sinceMs, {
-        signal: options.signal,
-        timeoutMs: 15_000,
-        intervalMs: 2_000,
-      });
-      if (finalOutcome === 'image') return { recoveredFromChat: true as const };
-      if (finalOutcome === 'error') {
-        return {
-          error: 'No se pudo generar la imagen. Inténtalo de nuevo.',
-          code: 'image_generation_failed',
-        };
-      }
-
-      const friendly: any = new Error('La generación de imagen tardó demasiado. Inténtalo de nuevo o baja la calidad/cantidad.');
-      friendly.status = 408;
-      friendly.statusCode = 408;
-      friendly.code = 'image_generation_timeout';
-      throw friendly;
-    }
-  }
-
-  // El Load Balancer de la Reserved VM corta la petición a los ~30s, pero el
-  // backend sigue generando y persiste la imagen (o un mensaje de error) en el
-  // chat. Cuando el POST se corta, sondeamos el chat hasta que aparezca un
-  // mensaje del asistente con una imagen posterior a `sinceMs` (o se agote el
-  // tiempo). Devuelve 'image' si la imagen está lista, 'error' si el backend
-  // persistió un fallo, o 'timeout' si se agotó el tiempo / se canceló.
-  async waitForGeneratedImage(
-    chatId: string,
-    sinceMs: number,
-    options: { signal?: AbortSignal; timeoutMs?: number; intervalMs?: number } = {},
-  ): Promise<'image' | 'error' | 'timeout'> {
-    const timeoutMs = options.timeoutMs ?? 210000;
-    const intervalMs = options.intervalMs ?? 3000;
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (options.signal?.aborted) return 'timeout';
-      await new Promise((resolve) => setTimeout(resolve, intervalMs));
-      if (options.signal?.aborted) return 'timeout';
-      try {
-        const resp: any = await this.getChat(chatId);
-        const messages: any[] = resp?.chat?.messages || [];
-        for (const m of messages) {
-          if (String(m?.role || '').toUpperCase() !== 'ASSISTANT') continue;
-          const ts = m?.timestamp ? new Date(m.timestamp).getTime() : 0;
-          if (ts && ts < sinceMs - 5000) continue;
-          let files: any = m?.files;
-          if (typeof files === 'string') {
-            try { files = JSON.parse(files); } catch { files = []; }
-          }
-          const hasImage = Array.isArray(files)
-            && files.some((f: any) => f && f.type === 'image' && (f.url || f.fileId));
-          if (hasImage) return 'image';
-          // El backend persiste los fallos post-desconexión como un mensaje
-          // del asistente con este texto; lo detectamos para salir rápido en
-          // vez de esperar al timeout completo.
-          const content = typeof m?.content === 'string' ? m.content : '';
-          if (content.includes('No se pudo generar la imagen')) return 'error';
-        }
-      } catch {
-        /* transient network/auth hiccup — keep polling */
-      }
-    }
-    return 'timeout';
   }
 
   async generateGmailResponse(data: { prompt: string; chatId?: string; model: string; type: string }) {

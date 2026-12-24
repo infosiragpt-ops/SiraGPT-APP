@@ -65,7 +65,6 @@ describe("generate payload keeps the selected catalog model", () => {
 
     const apiSource = fs.readFileSync(path.join(process.cwd(), "lib", "api.ts"), "utf8")
     assert.match(apiSource, /pinGenerateRequest\(data\)/)
-    assert.match(apiSource, /\/ai\/generate-image/)
     assert.match(apiSource, /\/ai\/generate-video/)
     assert.match(apiSource, /\/ai\/generate-speech/)
     assert.match(apiSource, /\/ai\/generate-music/)

@@ -32,6 +32,38 @@ function fixture() {
 }
 afterEach(() => { cleanup(); vi.restoreAllMocks(); sessionStorage.clear() })
 
+describe("what has nothing to resume is asked for again", () => {
+  const draw = (askAgain: TaskRetryHost["askAgain"], taskId?: string) => render(
+    <NextIntlClientProvider locale="es" messages={es} timeZone="UTC">
+      <TaskRetryContext.Provider value={{ ownerId: "owner", chatId: "chat-1", reserve: vi.fn(), askAgain }}>
+        <TaskRetryControls taskId={taskId} messageId="msg-1" />
+      </TaskRetryContext.Provider>
+    </NextIntlClientProvider>)
+
+  it("with one click, also when it never reached the server", () => {
+    const get = vi.spyOn(agentTaskService, "getTaskEvents")
+    for (const taskId of ["task-1", undefined]) {
+      // What the click does is read then: the chat moves on after the card is drawn.
+      const first = vi.fn(), now = vi.fn()
+      const askAgain = vi.fn<NonNullable<TaskRetryHost["askAgain"]>>(() => now).mockReturnValueOnce(first)
+      draw(askAgain, taskId)
+      fireEvent.click(screen.getByRole("button", { name: "Intentar de nuevo" }))
+      expect(askAgain).toHaveBeenCalledWith("msg-1")
+      expect([first.mock.calls.length, now.mock.calls.length]).toEqual([0, 1])
+      cleanup()
+    }
+    expect(get).not.toHaveBeenCalled()
+  })
+
+  it("and a document task still asks the server first", () => {
+    draw(() => null, "task-1")
+    expect(check()).toBeInTheDocument()
+    cleanup()
+    draw(() => null)
+    expect(screen.queryByRole("button")).toBeNull()
+  })
+})
+
 describe("manual retries require fresh, scoped task receipts", () => {
   it.each([
     { taskId: "other" }, { chatId: "other" }, { chatId: null }, { ok: false },

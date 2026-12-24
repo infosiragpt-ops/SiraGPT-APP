@@ -1,5 +1,5 @@
 /**
- * A voice, a song or a web page is made by the server as a task of its chat.
+ * A picture, a voice, a song or a web page is made by the server as a task of its chat.
  * The request is answered at once with this receipt; closing the page, opening
  * another chat or reloading does not stop the work.
  */
@@ -10,6 +10,7 @@ export type CloudTaskReceipt = {
   assistantMessageId: string
   /** The card of the task, as it was saved in the chat. */
   content: string
+  metadata?: Record<string, unknown>
 }
 
 /** The card shown from Send until the server's arrives, or when the work could not start. */
@@ -43,7 +44,7 @@ export function adoptCloudTask<T extends Row>(messages: T[], receipt: CloudTaskR
   return messages.flatMap((message, index) => {
     if (index === question) return [{ ...message, id: receipt.userMessageId || message.id }]
     if (index === card) {
-      const metadata = JSON.stringify({ source: "agent-task", taskId: receipt.taskId, status: "running" })
+      const metadata = JSON.stringify({ ...receipt.metadata, source: "agent-task", taskId: receipt.taskId, status: "running" })
       return [{ ...message, id: receipt.assistantMessageId, content: receipt.content, metadata }]
     }
     return saved.includes(message.id) ? [] : [message]
