@@ -3024,6 +3024,25 @@ primera orden del mensaje:
   responden en el chat aunque salgan del documento. Un verbo contado («qué cambió», «quién crea») no es una orden.
 - Tests: `backend/tests/agent-runner-file-work.test.js`.
 
+### Un pedido sobre una imagen se cumple entero (added 2026-12-24)
+
+Captura de Luis: «quiero que estas zapatillas estén en 3d» devolvió casi la misma foto. El modelo de imagen recibía esas
+palabras solas.
+- **Quién redacta el cambio** (`media/picture-instruction.js`): el modelo del chat mira la imagen, el pedido, la zona
+  marcada, el formato nuevo y los pedidos anteriores, y escribe qué se tiene que ver. Una petición al modelo elegido (15 s,
+  sin razonar); si solo lee texto, mira otro que vea (`pictureReader` en `routes/ai.js`). El navegador manda ese modelo en
+  `chatProvider`/`chatModel`; el que dibuja sigue sin elegirse. Las palabras de la persona van siempre al final.
+- **Comprobación**: ese modelo compara el original con el resultado. Si el cambio no está, se dibuja una vez más desde el
+  original diciendo qué falta, solo si queda tiempo; si el segundo intento falla, se entrega el primero. No se comprueba
+  una zona marcada, varias imágenes a la vez ni un fondo transparente.
+- **Sin respuesta** deciden las reglas: `wholeLook` (`agents/image-directive.js`) describe un estilo pedido para toda la
+  imagen (3D, anime, acuarela, realista…), nunca una parte, lo que la imagen ya es ni lo que no se quiere.
+- **Formato y algo más** («hazla vertical y en 3d»): solo el formato solo (`detectFrameOnly`) protege cada píxel; con otro
+  cambio se dibuja de nuevo en el lienzo pedido. «Quita el fondo y ponlas en una playa» es otro fondo, no uno
+  transparente (`media/image-cutout.js`).
+- Tests: `backend/tests/picture-instruction.test.js`, casos en `image-generation-workflow`, `image-reframe`,
+  `image-cutout`, `image-directive`.
+
 ## Escribir sin demora en un chat largo (added 2026-12-24)
 
 Cada tecla volvía a calcular el estilo de toda la conversación: 9,3 s en el motor de Safari y 0,7 s en Chrome lento con

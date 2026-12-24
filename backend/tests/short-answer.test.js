@@ -72,3 +72,11 @@ test('an empty reply is no answer', async () => {
   for (const reply of ['', '   ', null, undefined]) assert.equal(await ask(client(says(reply))), null);
   assert.equal(_resting.size, 0);
 });
+
+test('a model that is late with a picture still answers words', async () => {
+  const slow = client(async () => { throw new Error('timeout'); });
+  assert.equal(await ask(slow, { user: [{ type: 'text', text: 'u' }, { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,AA==' } }] }), null);
+  const words = client(says('TEXT'));
+  assert.equal(await ask(words), 'TEXT');
+  assert.deepEqual(Array.isArray(slow.calls[0].payload.messages[1].content), true);
+});

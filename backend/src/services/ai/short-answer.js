@@ -27,11 +27,13 @@ function leastEffort(provider, model) {
 }
 
 /**
- * @param {{ client: object, provider: string, model: string, system: string, user: string, timeoutMs?: number, signal?: AbortSignal }} request
+ * @param {{ client: object, provider: string, model: string, system: string, user: string|object[], timeoutMs?: number, signal?: AbortSignal }} request
+ *   `user` can carry pictures, as the content parts of a message.
  * @returns {Promise<string|null>} null when the model did not answer in time or could not
  */
 async function shortAnswer({ client, provider, model, system, user, timeoutMs = 6000, signal, now = Date.now }) {
-  const key = `${provider}:${model}`;
+  // One that is slow to look at pictures still answers words at once.
+  const key = `${provider}:${model}${Array.isArray(user) ? ':pictures' : ''}`;
   if (resting.get(key) > now() || signal?.aborted) return null;
   resting.delete(key);
   const deadline = AbortSignal.timeout(timeoutMs);

@@ -646,7 +646,7 @@ const editImage = {
       // Scope the provider instruction to the spoken/explicit target and
       // selection so "cambia esto" / "solo los ojos" edits one part and
       // preserves everything else.
-      const reframe = imageDirective.detectImageReframe(cleanInstruction);
+      const reframe = imageDirective.detectFrameOnly(cleanInstruction);
       const editDirective = reframe
         ? imageDirective.resolveReframeDirective(cleanInstruction, aspectRatio)
         : imageDirective.resolveEditDirective(cleanInstruction, { target, selection });

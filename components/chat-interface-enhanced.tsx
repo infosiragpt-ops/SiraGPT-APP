@@ -12395,11 +12395,14 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       imageJobsRef.current.set(activeChatId, { controller, streamId, rows });
       setCurrentChat(prevChat => prevChat && prevChat.id === activeChatId ? withRows(prevChat, rows) : prevChat);
 
+      const chosen = resolveCatalogModel(selectedModel, availableModels, selectProvider);
       const payload: Parameters<typeof apiClient.generateImage>[0] = {
         prompt,
         chatId: activeChatId,
         streamId,
         ...(words !== prompt ? { userText: words } : {}),
+        chatProvider: chosen.provider,
+        chatModel: chosen.name,
         ...(asked.imageQuality ? { quality: asked.imageQuality } : {}),
         ...(target?.operation === 'reframe' ? { aspectRatio: targetAspectRatio } : {}),
       };

@@ -590,6 +590,28 @@ async function judgePictureForTurn(req, { prompt, chatId, provider, model, repli
   } catch (_) { return null; }
 }
 
+/**
+ * Who looks at a picture for the turn: the model the person picked, or another
+ * one that sees when theirs only reads text. Null when nobody can.
+ */
+async function pictureReader(req, { provider, model, signal }) {
+  const picked = await pickedModelRuntime(req, { provider, model });
+  if (picked && routeSupportsVision(picked.provider, picked.model)) {
+    return (question) => require('../services/ai/short-answer').shortAnswer({ ...picked, ...question, signal });
+  }
+  const others = require('../services/agent-runner').buildVisionLadderClient();
+  return others && (async ({ system, user, timeoutMs }) => {
+    const answer = await others.chat.completions.create({
+      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+      temperature: 0,
+      max_tokens: 1000,
+    }, { signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) }, {
+      accept: (response) => Boolean(response?.choices?.[0]?.message?.content),
+    });
+    return answer?.choices?.[0]?.message?.content || null;
+  });
+}
+
 // One-shot boot-time provider-key audit. Logs a single WARN for each
 // missing key so operators see at a glance which providers will 503.
 // Note: models from unconfigured providers are still listed by
@@ -11895,6 +11917,9 @@ router.post(
     // Nobody picks an image model on screen; API clients may still name one.
     body('provider').optional().isString().trim(),
     body('model').optional().isString().trim(),
+    // The model of the conversation: it looks at the picture and words the change.
+    body('chatProvider').optional().isString().trim().isLength({ max: 120 }),
+    body('chatModel').optional().isString().trim().isLength({ max: 200 }),
     body('aspectRatio').optional().isIn(Object.keys(IMAGE_ASPECT_RATIOS)).withMessage('Invalid image aspect ratio'),
     body('quality').optional().isIn(['512px', '1K', '2K', '4K']).withMessage('Invalid image quality'),
     body('imageCount').optional().isInt({ min: 1, max: 5 }).withMessage('Image count must be between 1 and 5'),
@@ -11906,6 +11931,7 @@ router.post(
   requirePaidPlan({ feature: 'image_generation' }),
   async (req, res) => {
     const __genStartedAt = Date.now();
+    const PICTURE_DEADLINE_MS = 200_000;
     const requestAbortController = new AbortController();
     let clientDisconnected = false;
     // Declarado FUERA del try para que el bloque catch pueda invocarlo
@@ -12330,8 +12356,31 @@ router.post(
           // (> this 200s) so this verdict always reaches them in-band.
           requestAbortController.abort();
           reject(new Error('Image generation timeout'));
-        }, 200000);
+        }, PICTURE_DEADLINE_MS);
       });
+
+      // «quiero que estén en 3d»: a model that sees the picture words the change
+      // for the one that draws. A new format alone and a cutout have their own
+      // instruction.
+      const { writePictureInstruction, missingFromPicture } = require('../services/media/picture-instruction');
+      const newFrame = adaptation || editWordedFrame;
+      let ask = null;
+      let written = null;
+      if (req.body.chatModel && sourceImage && operation === 'edit' && backgroundRequest !== 'cutout') {
+        try {
+          ask = await pictureReader(req, { provider: req.body.chatProvider, model: req.body.chatModel, signal: requestAbortController.signal });
+          const earlier = ask && await require('../services/media/chat-pictures').readChat(prisma, { userId, chatId, take: 8 });
+          written = ask && await writePictureInstruction({
+            ask,
+            request: prompt,
+            pictures: sourceImages.map((source) => source.buffer),
+            zone: Number.isFinite(editSelection?.width) ? editSelection : editCanvas?.maskBounds,
+            canvas: newFrame && turnIntent.canvasName(newFrame),
+            cutOut: background === 'transparent',
+            before: earlier.filter((message) => message.role === 'USER' && message.text).slice(0, 4).map((message) => message.text).reverse(),
+          });
+        } catch { /* the rules word it */ }
+      }
 
       let ragMeta = null;
       const generateSingleImage = async () => {
@@ -12347,7 +12396,20 @@ router.post(
               maskBounds: editCanvas?.maskBounds || null,
               isReplyToImage,
             }).prompt;
-          if (operation === 'edit' && adaptation && sourceImages.length === 1) {
+          if (written) {
+            editPrompt = [
+              written,
+              `In the person's own words: «${prompt}».`,
+              newFrame && turnIntent.newCanvas(newFrame),
+              background && 'Leave the background fully transparent: only the subject, with nothing behind it.',
+              imageDirective.zoneClause({
+                selection: imageDirective.normalizeImageSelection(editSelection).selection,
+                hasMask: Boolean(maskDataUrl),
+                maskBounds: editCanvas?.maskBounds,
+                language: 'en',
+              }).trim(),
+            ].filter(Boolean).join('\n\n');
+          } else if (operation === 'edit' && adaptation && sourceImages.length === 1) {
             editPrompt = turnIntent.adaptationPrompt(prompt, adaptation, { language: imageDirective.pickEditLanguage(prompt) });
           }
           // Several inputs whose roles are certain (viewer-chosen canvas,
@@ -12379,12 +12441,13 @@ router.post(
                 maskBounds: editCanvas?.maskBounds || null,
                 hasSelection: Boolean(editSelection),
                 isReplyToImage,
+                complete: Boolean(written),
               });
               if (ragEdit && ragEdit.prompt) editPrompt = ragEdit.prompt;
               ragMeta = ragEdit || null;
             } catch (_) { /* best-effort: keep base editPrompt */ }
           }
-          const result = await imageEngine.editImage({
+          const spec = {
             prompt: editPrompt,
             imageBuffer: editCanvas.imageBuffer,
             mimeType: editCanvas.mimeType,
@@ -12394,12 +12457,32 @@ router.post(
             failover: false,
             signal: requestAbortController.signal,
             timeoutMs: imageProviderAttemptTimeoutMs(),
-          });
+          };
+          const startedAt = Date.now();
+          let result = await imageEngine.editImage(spec);
           if (!result.ok || !result.images?.length) {
             const err = new Error(result.error || 'Image provider did not return any edited image data.');
             err.code = result.code || 'image_edit_failed';
             err.attempts = result.attempts || [];
             throw err;
+          }
+          // It looks at the result too. A change that is not there is asked for
+          // once more, when there is time for another picture.
+          if (written && result.images.length === 1 && !editCanvas.maskBuffer && !background) {
+            const took = Date.now() - startedAt;
+            const missing = await missingFromPicture({
+              ask, request: prompt, original: sourceImage.buffer, result: Buffer.from(result.images[0].b64, 'base64'),
+            }).catch(() => null);
+            const left = __genStartedAt + PICTURE_DEADLINE_MS - 10_000 - Date.now();
+            if (missing && left > took) {
+              console.log('[images] the change is not in the picture; drawing it once more');
+              const again = await imageEngine.editImage({
+                ...spec,
+                prompt: `${editPrompt}\n\nA first attempt left this undone: ${missing} This time it has to be plain to see.`,
+                timeoutMs: Math.min(spec.timeoutMs, left),
+              }).catch(() => null);
+              if (again?.ok && again.images?.length) result = again;
+            }
           }
           const actualProvider = fromImageEngineProvider(result.provider, provider);
           return result.images.map((img) => ({
