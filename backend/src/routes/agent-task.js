@@ -2449,7 +2449,9 @@ function replayLaunch(req, res, receipt) {
     return false;
   }
   res.set('X-Task-Replayed', '1');
-  streamTaskEvents(req, res, taskId, userId, { ...receipt, chatId });
+  // A direct task answers with its receipt instead of a stream of events.
+  if (req.replayDirectTask) req.replayDirectTask(taskId);
+  else streamTaskEvents(req, res, taskId, userId, { ...receipt, chatId });
   return false;
 }
 
@@ -3947,6 +3949,7 @@ function toSerializableAgentState(state = {}) {
 router.INTERNAL = {
   ACTIVE_AGENT_TASKS,
   TASK_EVENT_LIMIT,
+  admitLaunch,
   appendTaskEvent,
   buildAgentSystemPrompt,
   buildTaskEventsResumePayload,
@@ -3961,7 +3964,9 @@ router.INTERNAL = {
   looksLikeAttachmentRecoveryNeeded,
   normalizeDisplayGoal,
   normalizeSystemContract,
+  prepareLaunch,
   reduceAgentState,
+  releaseCapacity,
   resolveEventCursor,
   resolveResumeCursor,
   resolveTaskLastError,

@@ -382,3 +382,116 @@ test("refreshed chat reuses its 50 uploaded audios for analysis and a second fai
   expect(uploadCalls).toBe(0)
   expect(inlineCalls).toBe(0)
 })
+
+test("a voice and a web page are made in their chat: a reload changes nothing and Stop ends them", async ({ page }, testInfo) => {
+  const errors: string[] = []
+  // This test's own start script also runs inside the page's preview, which has no storage.
+  page.on("pageerror", (error) => { if (!error.message.includes("sandboxed")) errors.push(error.message) })
+  // The server's side of the chat. The shapes are the ones its routes answer
+  // (backend/tests/direct-task-http.test.js runs them).
+  const messages: any[] = []
+  const works = new Map<string, { status: string; state: any; card: any }>()
+  const asked: string[] = []
+  const stops: string[] = []
+  const envelope = (state: unknown) => "```agent-task-state\n" + JSON.stringify(state) + "\n```"
+  const end = (taskId: string, status: string, change: object, reply?: string) => {
+    const work = works.get(taskId)!
+    Object.assign(work, { status, state: { ...work.state, done: true, ...change } })
+    Object.assign(work.card, { content: reply || envelope(work.state), metadata: { ...work.card.metadata, status } })
+  }
+  const done = (label: string) => ({ steps: [{ id: "direct", icon: "thought", status: "done", label, toolCalls: [] }], stoppedReason: "finalized" })
+  await mockMediaPreviewApi(page, { messages })
+  const cloud = async (route: Route) => {
+    const request = route.request()
+    const { pathname, search } = new URL(request.url())
+    const path = pathname.replace(/^\/api(?=\/|$)/, "")
+    if (path === "/ai/models" && search.includes("VOICE")) {
+      return fulfillJson(route, { models: [{ id: "voice", name: "sira-voz", displayName: "Sira Voz", provider: "Sira", type: "AUDIO", isActive: true }] })
+    }
+    if (path === "/ai/generate-speech" || path === "/ai/generate-webdev") {
+      const body = request.postDataJSON()
+      const question = body.displayPrompt || body.text
+      expect(body.background).toBe(true)
+      asked.push(question)
+      const taskId = `task-${asked.length}`
+      const state = {
+        steps: [{ id: "direct", icon: "thought", status: "running", label: path.endsWith("speech") ? "Generando audio" : "Creando la página web", toolCalls: [] }],
+        artifacts: [], finalText: "", done: false, checkpoints: [], qualityGates: [], repairs: [], approvals: [],
+        meta: { taskId, goal: question, tools: [] },
+      }
+      const timestamp = new Date().toISOString()
+      const card = { id: `${taskId}-reply`, chatId: chat.id, role: "ASSISTANT", content: envelope(state), timestamp, metadata: { source: "agent-task", taskId, status: "running" } }
+      messages.push({ id: `${taskId}-question`, chatId: chat.id, role: "USER", content: question, timestamp, metadata: { source: "agent-task-user", taskId } }, card)
+      works.set(taskId, { status: "running", state, card })
+      return fulfillJson(route, { ok: true, taskId, chatId: chat.id, userMessageId: `${taskId}-question`, assistantMessageId: card.id, content: card.content }, 202)
+    }
+    if (path === `/chats/${chat.id}/pending-stream`) {
+      const pointers = [...works].map(([taskId, { status }]) => ({ taskId, status }))
+      return fulfillJson(route, { ok: true, pending: null, documentEdit: null, activeTasks: pointers.filter(({ status }) => status === "running"), latestTask: pointers.at(-1) || null })
+    }
+    const [, taskId, action] = path.match(/^\/agent\/task\/([^/]+)\/(events|cancel)$/) || []
+    if (!taskId) return route.fallback()
+    if (action === "cancel") {
+      stops.push(taskId)
+      end(taskId, "cancelled", { error: "Tarea detenida por el usuario.", errorCode: "E_CANCELLED" })
+      return fulfillJson(route, { ok: true, taskId, status: "cancelled" })
+    }
+    const { status, state } = works.get(taskId)!
+    return fulfillJson(route, { ok: true, taskId, chatId: chat.id, status, events: [], streamState: state })
+  }
+  await page.route("**/api/**", cloud)
+  await page.route("http://localhost:5000/**", cloud)
+
+  const question = (text: string) => page.locator(".chat-user-bubble-inner").filter({ hasText: text })
+  const stop = page.getByRole("button", { name: "Detener generación" })
+  const working = (label: string) => page.locator("span:not(.sr-only)").filter({ hasText: new RegExp(`^${label}`) }).first()
+  const speak = async (text: string) => {
+    const composer = await openChatComposer(page)
+    await composer.getByRole("button", { name: "Adjuntar archivos y herramientas" }).click()
+    await page.getByRole("menuitem", { name: /Texto a voz/ }).click()
+    await expect(page.getByText("Sira Voz").first()).toBeVisible()
+    await composer.locator("textarea").first().fill(text)
+    await composer.locator("button.composer-send-button").first().click()
+  }
+
+  await speak("Buenos días, equipo.")
+  await expect(question("Buenos días, equipo.")).toHaveCount(1)
+  await expect(working("Generando audio")).toBeVisible()
+  await expect(stop).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath("voice-working.png") })
+
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await expect(working("Generando audio")).toBeVisible({ timeout: 60_000 })
+  await expect(question("Buenos días, equipo.")).toHaveCount(1)
+  await expect(stop).toBeVisible()
+  // Nobody asks again: the chat brings the audio by itself.
+  end("task-1", "completed", { ...done("Audio generado"),
+    artifacts: [{ id: "speech-1", filename: "voz-1.wav", mime: "audio/wav", format: "wav", category: "audio", kind: "speech", sizeBytes: 46, downloadUrl: "/uploads/audio/voz-1.wav" }] })
+  await expect(page.locator("audio")).toHaveCount(1, { timeout: 15_000 })
+  await expect(stop).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath("voice-ready.png") })
+
+  await speak("Hasta mañana.")
+  await expect(working("Generando audio")).toBeVisible()
+  await stop.click()
+  await expect(page.getByText("Tarea detenida por el usuario.")).toBeVisible()
+  await expect(stop).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath("voice-stopped.png") })
+  expect(stops).toEqual(["task-2"])
+
+  // A web page is asked for in words, and its question is already on screen.
+  const composer = await openChatComposer(page)
+  await composer.locator("textarea").first().fill("Crea el html de una invitación")
+  await composer.locator("button.composer-send-button").first().click()
+  await expect(working("Creando la página web")).toBeVisible()
+  await expect(question("Crea el html de una invitación")).toHaveCount(1)
+  await page.screenshot({ path: testInfo.outputPath("page-working.png") })
+  end("task-3", "completed", done("Página web creada"), "```html\n<!doctype html><html><head><title>Invitación</title></head><body><h1>Estás invitado</h1></body></html>\n```")
+  await expect(stop).toHaveCount(0, { timeout: 15_000 })
+  await expect(working("Creando la página web")).toHaveCount(0)
+  await expect(question("Crea el html de una invitación")).toHaveCount(1)
+  await page.screenshot({ path: testInfo.outputPath("page-ready.png") })
+
+  expect(asked).toEqual(["Buenos días, equipo.", "Hasta mañana.", "Crea el html de una invitación"])
+  expect(errors).toEqual([])
+})

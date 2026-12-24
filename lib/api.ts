@@ -5047,48 +5047,35 @@ class ApiClient {
     });
   }
 
-  // Deterministic text-to-speech for the chat composer's Voice mode. Unlike the
-  // agentic path (which depended on a weak model choosing to call a tool), this
-  // always produces playable audio and persists it as a "Generation N" artifact.
+  // Text-to-speech for the chat composer's Voice mode. The server makes the
+  // audio as a task of the chat and answers at once with its receipt
+  // (lib/chat/cloud-task.ts), so it is ready even if this page is closed.
   async generateSpeechMessage(data: {
     text: string;
-    chatId?: string | null;
+    chatId: string;
     voiceId?: string;
-    modelId?: string;
     model?: string;
     language?: string;
     accent?: string;
     effect?: string;
     stability?: number;
     regenerate?: boolean;
+    /** With regenerate: the edited question, already in the chat. */
+    userMessageId?: string;
     voiceSettings?: {
       stability?: number;
       similarity_boost?: number;
       style?: number;
       use_speaker_boost?: boolean;
     };
-  }, options: { signal?: AbortSignal } = {}): Promise<{
-    ok: boolean;
-    artifact: { id: string; filename: string; mime: string; downloadUrl: string; sizeBytes: number; kind?: string; model?: string };
-    content: string;
-    state: any;
-    assistantMessageId: string | null;
-    chatId: string | null;
-    provider?: string;
-    model?: string;
-  }> {
+  }): Promise<{ content?: string }> {
     return this.request('/ai/generate-speech', {
       method: 'POST',
       headers: { ...freshGenerateHeaders() },
-      body: JSON.stringify(pinGenerateRequest(data)),
-      signal: options.signal,
-      // Long narrations can legitimately take longer than the generic 30s
-      // API ceiling. Keep the browser alive slightly longer than the
-      // provider-side timeout while still allowing immediate user aborts.
+      body: JSON.stringify({ ...pinGenerateRequest(data), background: true }),
       timeoutMs: 150000,
-      // Speech generation is billable. A transport retry could create a
-      // second audio file after the first provider call already succeeded.
-      maxRetries: 0,
+      // Repeating it is safe: the same key gets the same task.
+      maxRetries: 1,
     });
   }
 
@@ -5137,6 +5124,9 @@ class ApiClient {
     };
   }
 
+  // With `background` the server makes the song as a task of the chat and
+  // answers at once with its receipt. Without it, the finished song comes in
+  // the same request.
   async generateMusicMessage(data: {
     text: string;
     chatId?: string | null;
@@ -5146,26 +5136,21 @@ class ApiClient {
     effect?: string;
     influence?: number;
     model?: string;
-  }, options: { signal?: AbortSignal } = {}): Promise<{
-    ok: boolean;
-    provider?: string;
+    background?: boolean;
+  }): Promise<{
+    ok?: boolean;
     model?: string;
-    artifact: { id: string; filename: string; mime: string; downloadUrl: string; sizeBytes: number; kind?: string; model?: string };
-    content: string;
-    state: any;
-    assistantMessageId: string | null;
-    chatId: string | null;
+    artifact?: { id: string; filename: string; mime: string; downloadUrl: string; sizeBytes: number; kind?: string; model?: string };
+    content?: string;
   }> {
     return this.request('/ai/generate-music', {
       method: 'POST',
       headers: { ...freshGenerateHeaders() },
       body: JSON.stringify(pinGenerateRequest(data)),
-      signal: options.signal,
-      // Music generation runs synchronously inside the request and can take a
-      // while for long (3–4 min) tracks. Give it a generous ceiling and never
-      // retry — a retry would double-bill ElevenLabs credits.
+      // A finished song can take minutes. Only a task is safe to repeat: the
+      // same key gets the same one, never a second charge.
       timeoutMs: 300000,
-      maxRetries: 0,
+      maxRetries: data.background ? 1 : 0,
     });
   }
 
@@ -5645,60 +5630,22 @@ class ApiClient {
     }
   }
 
-  // Web Development Streaming endpoint
-  async generateWebDevStream(
-    data: {
-      prompt: string;
-      displayPrompt?: string;
-      chatId: string;
-      provider?: string;
-      model?: string;
-      files?: string[];
-      streamId: string;
-    },
-    onData: (chunk: string) => void,
-    onClose: () => void,
-    onError: (error: Error) => void,
-  ) {
-    const url = `${this.baseURL}/ai/generate-webdev`;
-    const config = await this.prepareMutatingFetch({
+  // The server makes the page as a task of the chat, with the model the
+  // person chose, and answers at once with its receipt.
+  async generateWebPage(data: {
+    prompt: string;
+    displayPrompt?: string;
+    chatId: string;
+    provider?: string;
+    model?: string;
+    files?: string[];
+  }): Promise<{ content?: string }> {
+    return this.request('/ai/generate-webdev', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...freshGenerateHeaders() },
-      body: JSON.stringify({ ...data, model: clampDeepSeekModel(data.model) || data.model, provider: 'DeepSeek' }),
+      headers: { ...freshGenerateHeaders() },
+      body: JSON.stringify({ ...pinGenerateRequest({ ...data, model: clampDeepSeekModel(data.model) || data.model }), background: true }),
+      maxRetries: 1,
     });
-
-    try {
-      const response = await this.authenticatedFetch(url, config);
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({ error: response.statusText }));
-        throw new Error(errorData.error || `HTTP ${response.status}: ${response.statusText}`);
-      }
-
-      if (!response.body) {
-        throw new Error('Response body is null');
-      }
-
-      for await (const event of streamSseJson<any>(response.body, {
-        stopOnDoneMessage: true,
-        onMalformedMessage: (_raw, parseError) => {
-          console.warn('Failed to parse SSE data:', parseError);
-        },
-      })) {
-        if (event.content) {
-          onData(event.content);
-        }
-        if (event.error) {
-          onError(new Error(event.error));
-          return;
-        }
-      }
-
-      onClose();
-    } catch (error) {
-      console.error('WebDev streaming error:', error);
-      onError(error instanceof Error ? error : new Error(String(error)));
-    }
   }
 
   // Vector PPT Generation endpoint (Gamma-style, pure vector graphics)

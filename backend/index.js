@@ -1946,6 +1946,14 @@ async function startServer() {
         await new Promise((r) => setTimeout(r, 250));
     }, 5000);
 
+    // A voice, a song or a web page still being made: let what is almost
+    // ready finish and tell the rest of the chats that the server restarted.
+    shutdownRegistry.register(
+        'direct_tasks_close',
+        () => require('./src/services/agents/direct-task').closeDirectTasks(),
+        6000,
+    );
+
     // Flush and stop the auth-owned write-behind cache, if it was used.
     shutdownRegistry.register(
         'write_behind_cache_flush',

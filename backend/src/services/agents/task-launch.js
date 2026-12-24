@@ -11,9 +11,10 @@ const { computeBodyHash } = require('../../middleware/idempotency');
 const DIGEST = /^[0-9a-f]{64}$/;
 const RECEIPT = /^([0-9a-f-]{36})\.receipt$/;
 const MIN_RETENTION_MS = 24 * 60 * 60 * 1000;
+const KINDS = new Set(['task', 'document-cycle', 'speech', 'music', 'webdev']);
 
 function identity({ userId, chatId, kind, keyHash, requestHash }) {
-  if (!userId || !['task', 'document-cycle'].includes(kind) ||
+  if (!userId || !KINDS.has(kind) ||
       typeof keyHash !== 'string' || !DIGEST.test(keyHash) ||
       typeof requestHash !== 'string' || !DIGEST.test(requestHash)) return null;
   const scope = computeBodyHash(['agent-launch-v1', String(userId), chatId || null, kind, keyHash]);

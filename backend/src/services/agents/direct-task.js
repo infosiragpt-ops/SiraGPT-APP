@@ -1,0 +1,193 @@
+'use strict';
+
+// A voice, a song or a web page belongs to its chat, not to the page that
+// asked for it. The question and a running card are saved first, the request
+// is answered at once and the work goes on here, so closing the page changes
+// nothing. It is an ordinary task (same store, events, Stop, per-person limit
+// and saved messages) with a single step and no agent loop.
+const crypto = require('node:crypto');
+const taskStore = require('./task-store');
+const { adoptQuestion, ensureTaskMessages, saveTaskAnswer } = require('./task-message-store');
+
+const STEP = 'direct';
+const PULSE_MS = 15_000; // the watchdog closes a task after two minutes of silence
+const ANSWER_MS = 60_000;
+const answers = new Map(); // taskId -> what its request was told, for the same request sent again
+const running = new Map(); // taskId -> { ended, interrupt(code) }
+
+// Why the server itself cuts a task short. Any other abort is the person's Stop.
+const CUTS = new Set(['E_TIMEOUT', 'E_SERVER_RESTART']);
+const interruption = (code) => Object.assign(new Error(code), { code });
+
+/**
+ * Save the question and its running card, answer 202 with the task and keep
+ * working. A refusal (another plan, another person's chat, too many tasks at
+ * once) answers its own status and leaves nothing in the chat.
+ *
+ * @param {object} spec
+ * @param {'speech'|'music'|'webdev'} spec.kind
+ * @param {string} spec.chatId
+ * @param {string} spec.goal         the question, saved as it was written
+ * @param {string} [spec.questionId] an edited question that is already in the chat
+ * @param {string} spec.tool
+ * @param {[string, string]} spec.labels  while it works, and once it is done
+ * @param {string} [spec.model]
+ * @param {number} spec.maxRuntimeMs
+ * @param {() => Promise<{ refusal?: { status: number, body: object }, files?: object[], fileIds?: string[] }>} [spec.prepare]
+ * @param {(signal: AbortSignal) => Promise<{ artifact?: object, reply?: string }>} spec.work
+ * @param {(error: Error) => { code: string, reply?: string }} spec.explain
+ * @param {(made: object, content: string) => Promise<void>} [spec.settle]  usage and chat title: once, only after a saved success
+ */
+async function startDirectTask(req, res, spec, { db = require('../../config/database') } = {}) {
+  const tasks = require('../../routes/agent-task').INTERNAL;
+  const userId = String(req.user.id);
+  const send = ({ status, body }) => res.status(status).json(body);
+  const receipt = (task) => ({ status: 202, body: {
+    ok: true, taskId: task.taskId, chatId: spec.chatId,
+    userMessageId: task.userMessageId || null, assistantMessageId: task.assistantMessageId || null,
+    content: tasks.serializeAgentState(task.streamState || tasks.initialAgentState()),
+  } });
+  // The same request again (a double click, a lost connection) gets the same answer.
+  req.replayDirectTask = async (taskId) => send(await answers.get(taskId)
+    || receipt(taskStore.getTaskSnapshotForUser(taskId, userId) || { taskId }));
+  if (!tasks.prepareLaunch(req, res, spec.kind) || !tasks.admitLaunch(req, res)) return;
+
+  const taskId = req.launchTaskId || req.taskCapacity?.taskId || crypto.randomUUID();
+  const answer = launch().catch((err) => {
+    tasks.releaseCapacity(req);
+    if (err?.code === 'E_TASK_CONTEXT_CHANGED') {
+      return { status: 404, body: { ok: false, code: err.code, error: 'Esta conversación ya no está disponible.' } };
+    }
+    console.warn(`[direct-task] ${spec.kind} could not start:`, err?.message || err);
+    return { status: 503, body: { ok: false, code: 'task_unavailable', error: 'No pude guardar tu pedido. Inténtalo de nuevo.' } };
+  });
+  answers.set(taskId, answer);
+  setTimeout(() => answers.delete(taskId), ANSWER_MS).unref();
+  send(await answer);
+
+  async function launch() {
+    const prepared = await spec.prepare?.() || {};
+    if (prepared.refusal) {
+      tasks.releaseCapacity(req);
+      return prepared.refusal;
+    }
+    if (req.taskCapacity && !req.taskCapacity.activate()) throw new Error('task_capacity_unavailable');
+    const turn = { taskId, userId, chatId: spec.chatId, displayGoal: spec.goal, fileIds: prepared.fileIds || [] };
+    if (spec.questionId) {
+      turn.fileIds = [];
+      turn.displayGoal = await adoptQuestion(db, turn, spec.questionId);
+    }
+    const state = [
+      { type: 'meta', taskId, goal: spec.goal.slice(0, 200), tools: [spec.tool] },
+      { type: 'step_start', id: STEP, label: spec.labels[0], icon: 'thought' },
+    ].reduce(tasks.reduceAgentState, tasks.initialAgentState());
+    const pair = await ensureTaskMessages(db, turn, { files: prepared.files, content: tasks.serializeAgentState(state) });
+    Object.assign(turn, { userMessageId: pair.user.id, assistantMessageId: pair.assistant.id });
+    const controller = new AbortController();
+    const task = tasks.createTaskRecord({
+      ...turn, controller, model: spec.model, modelPinned: true,
+      maxSteps: 1, maxRuntimeMs: spec.maxRuntimeMs, streamState: state,
+    });
+    const ended = work({ db, tasks, spec, turn, pair, task, controller })
+      .catch((err) => console.error(`[direct-task] ${spec.kind} could not close its task:`, err?.message || err))
+      .finally(() => running.delete(taskId));
+    running.set(taskId, { ended, interrupt: (code) => controller.abort(interruption(code)) });
+    return receipt(task);
+  }
+}
+
+async function work({ db, tasks, spec, turn, pair, task, controller }) {
+  const { taskId, userId } = turn;
+  const { signal } = controller;
+  const startedAt = Date.now();
+  let state = task.streamState;
+
+  // Null when the chat no longer takes the reply (deleted, or its question edited meanwhile).
+  const save = (status, card, reply) => {
+    const content = reply || tasks.serializeAgentState(card);
+    return saveTaskAnswer(db, turn, pair, {
+      content, tokens: Math.ceil(content.length / 4),
+      metadata: { source: 'agent-task', taskId, status, displayGoal: turn.displayGoal, updatedAt: new Date().toISOString() },
+    }).then(() => content, (err) => {
+      console.warn(`[direct-task] ${spec.kind} reply not saved:`, err?.message || err);
+      return null;
+    });
+  };
+  const finish = async (status, events, { reply, stats } = {}) => {
+    // The end is decided: a Stop that arrives while it is being saved changes nothing.
+    task.cancelClaimed = true;
+    // Saved before it is announced. A page that reads the chat as soon as the
+    // task ends must find the reply there.
+    const content = await save(status, events.reduce(tasks.reduceAgentState, state), reply);
+    for (const event of events) {
+      state = tasks.reduceAgentState(state, event);
+      tasks.appendTaskEvent(task, event, state);
+    }
+    task.status = status;
+    taskStore.markTaskStatus(task, status, { streamState: state, stats: { durationMs: Date.now() - startedAt, ...stats } });
+    return content;
+  };
+
+  // A Stop asked to another process reaches this one through the shared store.
+  const pulse = setInterval(() => {
+    if (taskStore.touchTaskHeartbeat(taskId, userId)?.status === 'cancelled') controller.abort();
+  }, PULSE_MS);
+  const limit = setTimeout(() => controller.abort(interruption('E_TIMEOUT')), spec.maxRuntimeMs);
+  pulse.unref();
+  limit.unref();
+  let made = null;
+  let failure = null;
+  try {
+    const doing = Promise.resolve().then(() => spec.work(signal));
+    doing.catch(() => {}); // it may settle after a Stop, when nobody waits for it
+    made = await Promise.race([doing, new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    })]);
+  } catch (err) {
+    failure = err || new Error('failed');
+  } finally {
+    clearInterval(pulse);
+    clearTimeout(limit);
+  }
+
+  if (!failure) {
+    const content = await finish('completed', [
+      { type: 'step.updated', id: STEP, label: spec.labels[1] },
+      { type: 'step_done', id: STEP, ok: true },
+      ...(made.artifact ? [{ type: 'file_artifact', artifact: made.artifact }] : []),
+      { type: 'done', stoppedReason: 'finalized' },
+    ], made);
+    if (content !== null) await spec.settle?.(made, content);
+    return;
+  }
+  const cut = signal.aborted && CUTS.has(signal.reason?.code) ? signal.reason.code : null;
+  if (signal.aborted && !cut) {
+    // Stop has already written the end of the task; its chat still says «working».
+    task.status = 'cancelled';
+    await save('cancelled', taskStore.getTaskSnapshotForUser(taskId, userId)?.streamState || task.streamState);
+    return;
+  }
+  const { code, reply } = cut ? { code: cut } : spec.explain(failure);
+  const cause = String(failure.message || failure).slice(0, 300);
+  console.error(`[direct-task] ${spec.kind} failed (${code}):`, cause);
+  // The card and the events show the text of the code; the cause stays in the log.
+  await finish('error', [
+    { type: 'step_done', id: STEP, ok: false },
+    { type: 'error', code, message: cause },
+  ], { reply, stats: { error: cause } });
+}
+
+/**
+ * A restart lets what is almost ready finish, and closes the rest with a card
+ * that says so instead of leaving it «working» for ever.
+ */
+async function closeDirectTasks({ graceMs = 3000 } = {}) {
+  const ends = () => Promise.allSettled([...running.values()].map((task) => task.ended));
+  let timer;
+  await Promise.race([ends(), new Promise((resolve) => { timer = setTimeout(resolve, graceMs); })]);
+  clearTimeout(timer);
+  for (const task of running.values()) task.interrupt('E_SERVER_RESTART');
+  await ends();
+}
+
+module.exports = { startDirectTask, closeDirectTasks };

@@ -3879,3 +3879,25 @@ nuevo esperaba hasta 4 min y terminaba en una segunda entrega.
   `tests/lib/media-delivery-refresh.test.ts` (copias), `tests/chat-background-transcription-stop-source.test.ts`, casos nuevos en
   `backend/tests/media-batch.test.js` (rama del runner con la entrega abierta) y
   `tests/chat-composer-files.test.ts` (enrutado al lote pendiente).
+
+## Voz, música y página web siguen en la nube (added 2026-12-24)
+
+Pedido de Luis: «absolutamente todas las tareas se deben trabajar en la nube». Una voz, una canción o una página web solo
+existía mientras la página que la pidió seguía abierta: cerrarla o recargar la perdía (y podía cobrarse).
+- **`backend/src/services/agents/direct-task.js`** (`startDirectTask`): la pregunta y una tarjeta «Generando audio /
+  Componiendo música / Creando la página web» se guardan primero, la petición responde 202 con ese recibo y el trabajo
+  sigue en el servidor. Es una tarea normal (mismo almacén, eventos, Detener, límite de 3 por persona y mensajes) de un
+  solo paso, sin bucle del agente. La respuesta se guarda antes de anunciar el final; uso y título, una vez y solo tras un
+  éxito guardado. Tope de 20 min (`E_TIMEOUT`). Un reinicio deja terminar 3 s lo que casi está y cierra el resto con su
+  motivo (`E_SERVER_RESTART`, paso `direct_tasks_close` del apagado): no se retoma, porque sería pagar otra vez.
+- **Rutas** (`/generate-speech`, `/generate-music`, `/generate-webdev`): eso ocurre con `background: true`. Sin él
+  responden como antes, para una pestaña de una versión anterior. La misma petición repetida recibe la misma tarea.
+- **Página web**: la hace y la corrige el modelo elegido. El navegador mandaba siempre `provider: 'DeepSeek'`, así que un
+  GPT elegido se pedía a DeepSeek; `lib/chat/catalog-model.ts` tampoco reconocía GPT-6 como OpenAI. Si el modelo no puede
+  responder, sus propias palabras son la respuesta. Casi todo pedido de web o app («crea una app…», «hazme una
+  landing…») va antes al trabajo de código del chat (`detectCodingIntent`); aquí llega el resto («crea el html de…»).
+- **Navegador** (`makeInCloud`, `lib/chat/cloud-task.ts`): la pregunta y la tarjeta se ven al enviar; al llegar el recibo
+  toman los ids guardados y el chat sigue la tarea igual que tras recargar o en otro dispositivo. Detener nunca corta la
+  petición de salida: cancela la tarea que devuelve. Sin modelo de voz o de música activo, el texto vuelve al cuadro.
+- Tests: `backend/tests/direct-task-http.test.js`, `tests/lib/cloud-task.test.ts`,
+  `tests/components/queued-generation-attachments.test.tsx`, `e2e/chat-media-preview-players.spec.ts`.

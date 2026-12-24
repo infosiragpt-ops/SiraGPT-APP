@@ -92,6 +92,7 @@ const agentFilters = require('../services/agents/filters');
 const OpenAI = require('openai');
 const { wrapOpenAIChatClient } = require('../services/ai/openai-sampling-params');
 const usageService = require("../services/usage-service");
+const { startDirectTask } = require('../services/agents/direct-task');
 const contextWindow = require("../services/context-window");
 const conversationCompactor = require('../services/conversation-compactor');
 const { optionalAuth } = require('../middleware/optionalAuth');
@@ -123,7 +124,7 @@ const memoryErasure = require('../services/memory/erasure');
 const { automaticMemoryAllowed, memoryWriteCheck, readAutomaticMemory } = require('../services/memory/automatic');
 const artifactGenerator = require('../services/artifacts/artifact-generator');
 const {
-  streamGeneration: streamDesignGeneration,
+  buildRepairPrompt: designRepairPrompt,
   extractHtml: extractDesignHtml,
   qualityReportForHtml: qualityReportForDesignHtml,
   shouldRepairDesign,
@@ -1947,6 +1948,21 @@ function shouldUpgradePersistedChatTitle(currentTitle) {
     .trim();
   const mapped = CHAT_TITLE_ACTION_TYPOS[fixed] || fixed;
   return Boolean(CHAT_TITLE_BARE_VERBS[mapped]);
+}
+
+// A voice, a song or a web page made as a task of its chat. Its messages are
+// already saved; this is what else a finished turn leaves behind.
+const DIRECT_TASK_MAX_MS = 20 * 60 * 1000;
+async function recordGeneratedTurn({ userId, chatId, prompt, content, model, files = [] }) {
+  const chat = await prisma.chat.findFirst({ where: { id: chatId, userId, deletedAt: null }, select: { title: true } });
+  if (chat) {
+    await prisma.chat.update({ where: { id: chatId }, data: {
+      updatedAt: new Date(),
+      title: shouldUpgradePersistedChatTitle(chat.title) ? deriveChatTitleFromPrompt(prompt, userAttachedOnly(files)) : chat.title,
+    } });
+  }
+  const tokens = usageService.calculateTextTokens(prompt, model) + usageService.calculateTextTokens(content, model);
+  await usageService.recordUsage(userId, model, tokens, tokens * 0.001);
 }
 
 async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent, tokens, model, processedFiles, assistantFiles = [], regenerate = false, extraMetadata = null, userPlan = null, reasoningPayload = null, agentRun = null, _attempt = 0, { observabilityLog = generatePersistenceLog, skipUsageMetering = false, documentTurn = null, rlhfFeedback = null, activityTrace = null } = {}) {
@@ -10482,6 +10498,8 @@ router.post(
     body('chatId').optional({ nullable: true }).isString(),
     body('voiceSettings').optional().isObject(),
     body('regenerate').optional().isBoolean(),
+    body('userMessageId').optional().isString().trim().isLength({ max: 120 }),
+    body('background').optional().isBoolean(),
   ],
   authenticateToken,
   // Sira Voz (VoiceStudio, 100 % local) is free on every plan; the cloud
@@ -10522,9 +10540,7 @@ router.post(
     const voiceSettings = req.body.voiceSettings && typeof req.body.voiceSettings === 'object'
       ? req.body.voiceSettings
       : undefined;
-    const requestAbort = bindRequestAbort(req, res);
-
-    try {
+    const makeSpeech = async (signal) => {
       // Sira Voz voices are the user's own cloned profiles (voice_profiles);
       // resolve the VoiceStudio profile id only for rows this user owns.
       let siraVoice = 'default';
@@ -10549,7 +10565,7 @@ router.post(
               text,
               voice: siraVoice,
               language,
-              signal: requestAbort.signal,
+              signal,
             })
             : provider === 'gemini'
               ? await geminiTts.generateGeminiSpeechFile({
@@ -10558,20 +10574,20 @@ router.post(
                 accent,
                 effect,
                 stability,
-                signal: requestAbort.signal,
+                signal,
               })
               : await elevenLabsTts.generateSpeechFile({
                 text,
                 voiceId,
                 modelId,
                 voiceSettings,
-                signal: requestAbort.signal,
+                signal,
               });
           usedProvider = provider;
           break;
         } catch (providerError) {
           lastError = providerError;
-          if (requestAbort.signal.aborted || isAbortError(providerError)) break;
+          if (signal.aborted || isAbortError(providerError)) break;
           console.warn(
             `[ai/generate-speech] ${provider} failed (${providerError?.code || providerError?.status || 'ERR'}): ${providerError?.message || providerError}`,
           );
@@ -10580,10 +10596,8 @@ router.post(
       }
 
       if (!result) throw lastError || new Error('No speech provider is available');
-      if (requestAbort.signal.aborted) {
-        await fs.unlink(result.audioPath).catch(() => {});
-        return;
-      }
+      if (signal.aborted) await fs.unlink(result.audioPath).catch(() => {});
+      signal.throwIfAborted();
       if (Number.isFinite(Number(result.sizeBytes)) && Number(result.sizeBytes) === 0) {
         turnFailures.recordGenerationFailure(req, {
           kind: 'speech',
@@ -10614,7 +10628,40 @@ router.post(
         downloadUrl: result.audioUrl,
         prompt: text.slice(0, 280),
       };
+      return {
+        artifact,
+        provider: usedProvider,
+        model: modelLabel,
+        voiceId: result.voiceId,
+        modelId: result.modelId,
+        usageModel: usedProvider === 'gemini' ? 'gemini-tts' : usedProvider === 'voicestudio' ? 'sira-voz-tts' : 'elevenlabs-tts',
+      };
+    };
 
+    // The chat owns the audio: it is made here even if the page closes.
+    const editedQuestion = regenerate ? String(req.body.userMessageId || '').trim() : '';
+    if (req.body.background === true && chatId && (editedQuestion || !regenerate)) {
+      return startDirectTask(req, res, {
+        kind: 'speech',
+        chatId,
+        goal: text,
+        questionId: editedQuestion || undefined,
+        tool: 'generate_speech',
+        labels: ['Generando audio', 'Audio generado'],
+        model: selectedModel,
+        maxRuntimeMs: DIRECT_TASK_MAX_MS,
+        work: makeSpeech,
+        explain: (error) => ({
+          code: ['VOICESTUDIO_BUSY', 'VOICESTUDIO_TIMEOUT'].includes(error?.code) ? 'E_VOICE_BUSY' : 'E_VOICE',
+        }),
+        settle: (made, content) => recordGeneratedTurn({ userId: req.user.id, chatId, prompt: text, content, model: made.usageModel }),
+      });
+    }
+
+    const requestAbort = bindRequestAbort(req, res);
+    try {
+      const { artifact, provider: usedProvider, model: modelLabel, usageModel, voiceId: usedVoiceId, modelId: usedModelId } =
+        await makeSpeech(requestAbort.signal);
       const state = buildSpeechAgentState({ displayText: text, artifact, model: modelLabel });
       const content = '```agent-task-state\n' + JSON.stringify(state) + '\n```';
 
@@ -10629,7 +10676,7 @@ router.post(
             text,
             content,
             text.length,
-            usedProvider === 'gemini' ? 'gemini-tts' : usedProvider === 'voicestudio' ? 'sira-voz-tts' : 'elevenlabs-tts',
+            usageModel,
             [],
             [],
             regenerate,
@@ -10651,8 +10698,8 @@ router.post(
         chatId,
         provider: usedProvider,
         model: modelLabel,
-        voiceId: result.voiceId,
-        modelId: result.modelId,
+        voiceId: usedVoiceId,
+        modelId: usedModelId,
       });
     } catch (error) {
       if (requestAbort.signal.aborted || isAbortError(error)) {
@@ -10696,6 +10743,7 @@ router.post(
     body('effect').optional().isString().trim().isLength({ max: 60 }),
     body('influence').optional().isFloat({ min: 0, max: 1 }),
     body('model').optional().isString().trim().isLength({ max: 60 }),
+    body('background').optional().isBoolean(),
   ],
   authenticateToken,
   requirePaidPlan({ feature: 'music_generation' }),
@@ -10720,7 +10768,6 @@ router.post(
     const honoredMusic = honorPickerModel(req.body.model, { provider: req.body.provider });
     const selectedModel = String(honoredMusic.model || req.body.model || 'Suno V4').trim() || 'Suno V4';
     const resolved = musicRegistry.resolveMusicModel(selectedModel);
-    const requestAbort = bindRequestAbort(req, res);
 
     // Fold the composer's visible settings into the prompt so Style / Mood /
     // Effect / Prompt-influence actually shape the track (displayed prompt = text).
@@ -10760,57 +10807,105 @@ router.post(
       if (openRouterReady) order.push({ provider: 'lyria' });
     }
 
-    let result = null;
-    let usedProvider = null;
-    let usedModelLabel = resolved.label;
-    let lastErr = null;
-    for (const step of order) {
-      try {
-        if (step.provider === 'suno') {
-          result = await sunoMusic.generateSunoMusicFile({
-            prompt: finalPrompt,
-            durationSeconds,
-            model: step.model,
-            style: req.body.style,
-            mood: req.body.mood,
-            influence: req.body.influence,
-            signal: requestAbort.signal,
-          });
-          usedModelLabel = result.modelLabel || resolved.label;
-        } else if (step.provider === 'minimax') {
-          result = await minimaxMusic.generateMinimaxMusicFile({
-            prompt: finalPrompt,
-            durationSeconds,
-            model: step.model,
-            signal: requestAbort.signal,
-          });
-          usedModelLabel = result.modelLabel || resolved.label;
-        } else if (step.provider === 'lyria') {
-          result = await lyriaMusic.generateLyriaMusicFile({ prompt: finalPrompt, durationSeconds, signal: requestAbort.signal });
-          usedModelLabel = 'Lyria 3 Pro';
-        } else if (step.provider === 'openrouter') {
-          result = await openRouterMusic.generateOpenRouterMusicFile({ prompt: finalPrompt, durationSeconds, model: step.model, signal: requestAbort.signal });
-          usedModelLabel = result.modelLabel || resolved.label;
-        } else {
-          result = await elevenLabsMusic.generateMusicFile({ prompt: finalPrompt, durationSeconds, signal: requestAbort.signal });
-          usedModelLabel = 'ElevenLabs Music';
+    const makeMusic = async (signal) => {
+      let result = null;
+      let usedProvider = null;
+      let usedModelLabel = resolved.label;
+      let lastErr = null;
+      for (const step of order) {
+        try {
+          if (step.provider === 'suno') {
+            result = await sunoMusic.generateSunoMusicFile({
+              prompt: finalPrompt,
+              durationSeconds,
+              model: step.model,
+              style: req.body.style,
+              mood: req.body.mood,
+              influence: req.body.influence,
+              signal,
+            });
+            usedModelLabel = result.modelLabel || resolved.label;
+          } else if (step.provider === 'minimax') {
+            result = await minimaxMusic.generateMinimaxMusicFile({
+              prompt: finalPrompt,
+              durationSeconds,
+              model: step.model,
+              signal,
+            });
+            usedModelLabel = result.modelLabel || resolved.label;
+          } else if (step.provider === 'lyria') {
+            result = await lyriaMusic.generateLyriaMusicFile({ prompt: finalPrompt, durationSeconds, signal });
+            usedModelLabel = 'Lyria 3 Pro';
+          } else if (step.provider === 'openrouter') {
+            result = await openRouterMusic.generateOpenRouterMusicFile({ prompt: finalPrompt, durationSeconds, model: step.model, signal });
+            usedModelLabel = result.modelLabel || resolved.label;
+          } else {
+            result = await elevenLabsMusic.generateMusicFile({ prompt: finalPrompt, durationSeconds, signal });
+            usedModelLabel = 'ElevenLabs Music';
+          }
+          usedProvider = step.provider === 'openrouter' || step.provider === 'suno'
+            ? (result.modelKey || step.provider)
+            : step.provider;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (signal.aborted || isAbortError(err)) break;
+          console.warn(`[ai/generate-music] ${step.provider}${step.model ? `:${step.model}` : ''} failed (${err?.code || 'ERR'}): ${err?.message || err}`);
+          // Fall through on transient/quota/slug failures; hard input errors stop here.
+          if (err?.code !== 'INSUFFICIENT_CREDITS' && err?.code !== 'RATE_LIMITED'
+            && err?.code !== 'MODEL_NOT_FOUND' && err?.code !== 'EMPTY_AUDIO'
+            && err?.code !== 'API_ERROR' && err?.code !== 'TIMEOUT') break;
         }
-        usedProvider = step.provider === 'openrouter' || step.provider === 'suno'
-          ? (result.modelKey || step.provider)
-          : step.provider;
-        break;
-      } catch (err) {
-        lastErr = err;
-        if (requestAbort.signal.aborted || isAbortError(err)) break;
-        console.warn(`[ai/generate-music] ${step.provider}${step.model ? `:${step.model}` : ''} failed (${err?.code || 'ERR'}): ${err?.message || err}`);
-        // Fall through on transient/quota/slug failures; hard input errors stop here.
-        if (err?.code !== 'INSUFFICIENT_CREDITS' && err?.code !== 'RATE_LIMITED'
-          && err?.code !== 'MODEL_NOT_FOUND' && err?.code !== 'EMPTY_AUDIO'
-          && err?.code !== 'API_ERROR' && err?.code !== 'TIMEOUT') break;
       }
+      if (!result) throw lastErr || new Error('No music provider is available');
+      if (signal.aborted) await fs.unlink(result.audioPath).catch(() => {});
+      signal.throwIfAborted();
+
+      const modelLabel = usedModelLabel || 'Suno V4';
+      const usageModel = usedProvider === 'lyria' ? 'lyria-music'
+        : usedProvider === 'elevenlabs' ? 'elevenlabs-music'
+          : usedProvider === 'minimax' ? 'minimax-music'
+            : usedProvider === 'sunoV4' || usedProvider === 'sunoV35' ? `suno-music-${usedProvider}`
+              : `openrouter-music-${usedProvider || 'custom'}`;
+      const artifact = {
+        id: `music-${result.filename}`,
+        filename: `musica-${Date.now()}.mp3`,
+        mime: result.mime,
+        format: 'mp3',
+        kind: 'music',
+        category: 'audio',
+        model: modelLabel,
+        sizeBytes: result.sizeBytes,
+        downloadUrl: result.audioUrl,
+        prompt: text.slice(0, 280),
+      };
+      return { artifact, provider: usedProvider, model: modelLabel, usageModel, durationSeconds: result.durationSeconds };
+    };
+
+    // The chat owns the song: it is made here even if the page closes.
+    if (req.body.background === true && chatId) {
+      return startDirectTask(req, res, {
+        kind: 'music',
+        chatId,
+        goal: text,
+        tool: 'generate_music',
+        labels: ['Componiendo música', 'Música generada'],
+        model: selectedModel,
+        maxRuntimeMs: DIRECT_TASK_MAX_MS,
+        work: makeMusic,
+        explain: (error) => ({
+          code: ['INSUFFICIENT_CREDITS', 'RATE_LIMITED'].includes(error?.code) ? 'E_MUSIC_CREDITS'
+            : error?.code === 'MODEL_NOT_FOUND' ? 'E_MUSIC_MODEL' : 'E_MUSIC',
+        }),
+        settle: (made, content) => recordGeneratedTurn({ userId: req.user.id, chatId, prompt: text, content, model: made.usageModel }),
+      });
     }
 
-    if (!result) {
+    const requestAbort = bindRequestAbort(req, res);
+    let made;
+    try {
+      made = await makeMusic(requestAbort.signal);
+    } catch (lastErr) {
       if (requestAbort.signal.aborted || isAbortError(lastErr)) {
         console.info('[ai/generate-music] cancelled by client');
         requestAbort.cleanup();
@@ -10845,31 +10940,7 @@ router.post(
       });
     }
 
-    if (requestAbort.signal.aborted) {
-      await fs.unlink(result.audioPath).catch(() => {});
-      requestAbort.cleanup();
-      return;
-    }
-
-    const modelLabel = usedModelLabel || 'Suno V4';
-    const usageModel = usedProvider === 'lyria' ? 'lyria-music'
-      : usedProvider === 'elevenlabs' ? 'elevenlabs-music'
-        : usedProvider === 'minimax' ? 'minimax-music'
-          : usedProvider === 'sunoV4' || usedProvider === 'sunoV35' ? `suno-music-${usedProvider}`
-            : `openrouter-music-${usedProvider || 'custom'}`;
-    const artifact = {
-      id: `music-${result.filename}`,
-      filename: `musica-${Date.now()}.mp3`,
-      mime: result.mime,
-      format: 'mp3',
-      kind: 'music',
-      category: 'audio',
-      model: modelLabel,
-      sizeBytes: result.sizeBytes,
-      downloadUrl: result.audioUrl,
-      prompt: text.slice(0, 280),
-    };
-
+    const { artifact, provider: usedProvider, model: modelLabel, usageModel } = made;
     const state = buildMusicAgentState({ displayText: text, artifact, model: modelLabel });
     const content = '```agent-task-state\n' + JSON.stringify(state) + '\n```';
 
@@ -10901,7 +10972,7 @@ router.post(
       state,
       assistantMessageId,
       chatId,
-      durationSeconds: result.durationSeconds,
+      durationSeconds: made.durationSeconds,
     });
     requestAbort.cleanup();
     return response;
@@ -14388,58 +14459,35 @@ router.post(
     body('provider').optional().isString(),
     body('model').optional().isString(),
     body('files').optional().isArray(),
+    body('background').optional().isBoolean(),
     turnIdentifier('streamId'),
   ],
   authenticateToken,
   rejectInvalidTurn,
   async (req, res) => {
-    const controller = new AbortController();
-    const signal = controller.signal;
-    const { streamId } = req.body;
-    const controllerKey = streamControlKey(req.user.id, streamId, req.body.chatId, 'webdev');
-    if (controllerKey && !claimStreamController(streamControllers, controllerKey, controller)) {
-      return res.status(409).json({ error: 'stream_in_progress' });
-    }
+    const { prompt, chatId, provider = 'OpenAI', model = 'gpt-4o', files } = req.body;
+    const displayPrompt = (req.body.displayPrompt || prompt).trim();
+    const userId = req.user.id;
+    let processedFiles = [];
 
-    // Handle client disconnection. Use response close, not request
-    // close, otherwise Node may abort after the body is read while the
-    // SSE response is still valid.
-    res.on('close', () => {
-      if (!res.writableEnded) {
-        console.log(`Client response closed for web dev chat: ${req.body.chatId}. Aborting generation.`);
-        controller.abort();
-      }
-    });
-    req.on('aborted', () => {
-      console.log(`Client request aborted for web dev chat: ${req.body.chatId}. Aborting generation.`);
-      controller.abort();
-    });
-
-    try {
-      const { prompt, chatId, provider = 'OpenAI', model = 'gpt-4o', files } = req.body;
-      const displayPrompt = (req.body.displayPrompt || prompt).trim();
-      const userId = req.user.id;
-
-      console.log('🌐 Web development streaming request:', { prompt, chatId, provider, model, hasFiles: !!files?.length });
-
-      // Check monthly limit
+    // What has to hold before a page is made: the plan, the chat and its files.
+    const preparePage = async () => {
       const quota = await tryConsumePlanQuota({ userId, prisma, user: req.user });
-      if (!quota.ok) return res.status(quota.status).json(quota.body);
-
-      // Verify chat exists and belongs to user
+      if (!quota.ok) return { refusal: { status: quota.status, body: quota.body } };
       const chat = await prisma.chat.findUnique({ where: { id: chatId } });
       if (!chat || chat.userId !== userId) {
-        return res.status(404).json({ error: 'Chat not found or access denied.' });
+        return { refusal: { status: 404, body: { error: 'Chat not found or access denied.' } } };
       }
+      processedFiles = (await Promise.all((files || []).map((fileRef) => loadUserFile(fileRef, userId)))).filter(Boolean);
+      return {
+        files: processedFiles.length ? JSON.stringify(userAttachedOnly(processedFiles)) : null,
+        fileIds: processedFiles.map((file) => String(file.id)),
+      };
+    };
 
-      // Process attached files
-      let processedFiles = [];
-      if (files && files.length > 0) {
-        processedFiles = await Promise.all(
-          files.map((fileRef) => loadUserFile(fileRef, userId))
-        ).then(results => results.filter(Boolean));
-      }
-
+    // A complete page that has passed its checks. When the picked model could
+    // not answer, throws its own words (`modelReply`): a page is never made without it.
+    const makePage = async (signal) => {
       // Prepare web development system message
       const getWebDevSystemMessage = (provider) => {
         const baseContent = `You are an elite UI/UX designer and front-end architect, specializing in creating award-winning, visually stunning websites. Your work rivals the best designs on Dribbble, Behance, and Awwwards. Create websites that are both beautiful and highly functional.
@@ -14580,6 +14628,142 @@ Every element should feel intentionally designed, polished, and premium. The use
         });
       }
 
+      // The model's own terminal error frame (ai-service's honest «<modelo>
+      // no pudo responder: <causa>…» copy), caught from the buffer.
+      let webdevErrorFrame = null;
+      const bufferedRes = {
+        write(payload) {
+          // Intentionally buffer provider output instead of streaming raw HTML.
+          // The chat should only receive a validated, renderable artifact.
+          if (typeof payload === 'string' && payload.startsWith('data: {') && payload.includes('"type":"error"')) {
+            try {
+              const frame = JSON.parse(payload.slice(6).trim());
+              if (frame && frame.type === 'error' && frame.recovered !== true) webdevErrorFrame = frame;
+            } catch (_) { /* not a JSON frame */ }
+          }
+          return typeof payload === 'string';
+        }
+      };
+
+      const ask = (request) => aiService.generateStream({
+        provider,
+        model,
+        messages: request,
+        res: bufferedRes,
+        signal,
+        files: processedFiles,
+        userPrompt: displayPrompt,
+        qualityGuard: false,
+        // A getter: resolved only on failure, off the first-byte path.
+        modelLabel: () => require('../services/ai/picked-model-label').resolvePickedModelLabel({ model, provider, prisma }),
+      });
+      const firstPass = await ask(messages);
+
+      // The user stopped (or closed the tab) during the first pass: there
+      // is nothing to correct and nobody to answer.
+      signal.throwIfAborted();
+      if (webdevErrorFrame) {
+        const modelReply = String(webdevErrorFrame.message || webdevErrorFrame.error || '').trim();
+        throw Object.assign(new Error(modelReply), { modelReply, code: webdevErrorFrame.code || 'E_PROVIDER' });
+      }
+
+      const design = { kind: 'other', fidelity: 'high' };
+      let candidateHtml = extractDesignHtml(firstPass);
+      let quality = qualityReportForDesignHtml(candidateHtml, design);
+      if (!candidateHtml || shouldRepairDesign(quality, 'balanced')) {
+        // The model that wrote the page corrects it. Without a better
+        // version, the first one stays.
+        const corrected = extractDesignHtml(await ask([webDevSystemMessage, { role: 'user', content: designRepairPrompt({
+          ...design, instruction: displayPrompt, currentHtml: candidateHtml || firstPass, report: quality,
+        }) }]));
+        signal.throwIfAborted();
+        const report = qualityReportForDesignHtml(corrected, design);
+        if (corrected && (!candidateHtml || report.score >= quality.score)) {
+          candidateHtml = corrected;
+          quality = report;
+        }
+      }
+
+      if (!candidateHtml || !quality.passed) {
+        try {
+          const { ensureRenderableHtml } = require('../services/construir-mvp/webdev-hook');
+          const fallback = ensureRenderableHtml(candidateHtml, displayPrompt);
+          if (fallback && fallback.html) {
+            candidateHtml = fallback.html;
+          } else {
+            const failed = quality.issues.map(issue => issue.id).join(', ') || 'empty_artifact';
+            throw new Error(`Web artifact validation failed before delivery: ${failed}`);
+          }
+        } catch (fallbackErr) {
+          if (fallbackErr && /Web artifact validation failed/.test(fallbackErr.message)) throw fallbackErr;
+          const failed = quality.issues.map(issue => issue.id).join(', ') || 'empty_artifact';
+          throw new Error(`Web artifact validation failed before delivery: ${failed}`);
+        }
+      }
+
+      let reply = `\`\`\`html\n${candidateHtml}\n\`\`\``;
+      try {
+        const { attachConstruirDeliverable } = require('../services/construir-mvp/webdev-hook');
+        const attached = await attachConstruirDeliverable({
+          prompt: displayPrompt,
+          html: candidateHtml,
+          userId,
+          chatId,
+          modelAlias: model,
+          requireSoftwareAsk: false,
+        });
+        if (attached && attached.delivery && attached.delivery.footer) {
+          reply += `\n\n${attached.delivery.footer}`;
+        }
+      } catch (construirErr) {
+        console.warn('[construir-mvp] webdev attach skipped:', construirErr && construirErr.message);
+      }
+      return reply;
+    };
+
+    // The chat owns the page: it is made here even if the browser closes.
+    if (req.body.background === true) {
+      return startDirectTask(req, res, {
+        kind: 'webdev',
+        chatId,
+        goal: displayPrompt,
+        tool: 'generate_webdev',
+        labels: ['Creando la página web', 'Página web creada'],
+        model,
+        maxRuntimeMs: DIRECT_TASK_MAX_MS,
+        prepare: preparePage,
+        work: async (signal) => ({ reply: await makePage(signal) }),
+        explain: (error) => (error?.modelReply ? { code: 'E_PROVIDER', reply: error.modelReply } : { code: 'E_WEB_PAGE' }),
+        settle: (_made, content) => recordGeneratedTurn({ userId, chatId, prompt: displayPrompt, content, model, files: processedFiles }),
+      });
+    }
+
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const { streamId } = req.body;
+    const controllerKey = streamControlKey(req.user.id, streamId, req.body.chatId, 'webdev');
+    if (controllerKey && !claimStreamController(streamControllers, controllerKey, controller)) {
+      return res.status(409).json({ error: 'stream_in_progress' });
+    }
+
+    // Handle client disconnection. Use response close, not request
+    // close, otherwise Node may abort after the body is read while the
+    // SSE response is still valid.
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        console.log(`Client response closed for web dev chat: ${req.body.chatId}. Aborting generation.`);
+        controller.abort();
+      }
+    });
+    req.on('aborted', () => {
+      console.log(`Client request aborted for web dev chat: ${req.body.chatId}. Aborting generation.`);
+      controller.abort();
+    });
+
+    try {
+      const { refusal } = await preparePage();
+      if (refusal) return res.status(refusal.status).json(refusal.body);
+
       // Set up streaming headers
       setSseHeaders(res);
       res.flushHeaders();
@@ -14595,117 +14779,9 @@ Every element should feel intentionally designed, polished, and premium. The use
 
       let webdevProviderFailed = false;
       try {
-        // The model's own terminal error frame (ai-service's honest «<modelo>
-        // no pudo responder: <causa>…» copy), caught from the buffer.
-        let webdevErrorFrame = null;
-        const bufferedRes = {
-          write(payload) {
-            // Intentionally buffer provider output instead of streaming raw HTML.
-            // The chat should only receive a validated, renderable artifact.
-            if (typeof payload === 'string' && payload.startsWith('data: {') && payload.includes('"type":"error"')) {
-              try {
-                const frame = JSON.parse(payload.slice(6).trim());
-                if (frame && frame.type === 'error' && frame.recovered !== true) webdevErrorFrame = frame;
-              } catch (_) { /* not a JSON frame */ }
-            }
-            return typeof payload === 'string';
-          }
-        };
-
-        const firstPass = await aiService.generateStream({
-          provider,
-          model,
-          messages,
-          res: bufferedRes,
-          signal,
-          files: processedFiles,
-          userPrompt: displayPrompt,
-          qualityGuard: false,
-          // A getter: resolved only on failure, off the first-byte path.
-          modelLabel: () => require('../services/ai/picked-model-label').resolvePickedModelLabel({ model, provider, prisma }),
-        });
-
-        // The user stopped (or closed the tab) during the first pass: there
-        // is nothing to repair and nobody to answer. The design fallback
-        // would only die with an abort of its own, logged as a generation
-        // error («APIUserAbortError: Request was aborted»).
-        if (signal.aborted) return;
-
-        // The picked model could not answer: tell the user exactly which
-        // model and why (the buffered frame never reached them), and never
-        // build a site without it (no repair pass, no template fallback).
-        if (webdevErrorFrame) {
-          webdevProviderFailed = true;
-          fullResponseContent = String(webdevErrorFrame.message || webdevErrorFrame.error || '').trim();
-          closeGenerateSseWithError(res, {
-            message: fullResponseContent,
-            code: webdevErrorFrame.code || 'E_PROVIDER',
-            recovered: false,
-          });
-        }
-        if (!webdevProviderFailed) {
-          let candidateHtml = extractDesignHtml(firstPass);
-          let quality = qualityReportForDesignHtml(candidateHtml, { kind: 'other', fidelity: 'high' });
-
-          if (!candidateHtml || shouldRepairDesign(quality, 'balanced')) {
-            const fileContext = processedFiles.length
-              ? `\n\nReference files provided by the user:\n${processedFiles.map(file => `- ${file.name || 'file'} (${file.mimeType || 'unknown'})`).join('\n')}`
-              : '';
-            const designInstruction = `${displayPrompt}${fileContext}\n\nBuild a complete, visible, premium, responsive single-file website. The final answer must be a full HTML document with meaningful visible content, semantic sections, headings, responsive layout, and working vanilla-JS interactions.`;
-
-            for await (const event of streamDesignGeneration(null, {
-              instruction: designInstruction,
-              kind: 'other',
-              fidelity: 'high',
-              effort: 'thorough',
-              model,
-              signal,
-            })) {
-              if (event.final) {
-                candidateHtml = event.full;
-                quality = event.quality || qualityReportForDesignHtml(candidateHtml, { kind: 'other', fidelity: 'high' });
-              }
-            }
-          }
-
-          const finalQuality = quality || qualityReportForDesignHtml(candidateHtml, { kind: 'other', fidelity: 'high' });
-          if (!candidateHtml || !finalQuality.passed) {
-            try {
-              const { ensureRenderableHtml } = require('../services/construir-mvp/webdev-hook');
-              const fallback = ensureRenderableHtml(candidateHtml, displayPrompt);
-              if (fallback && fallback.html) {
-                candidateHtml = fallback.html;
-              } else {
-                const failed = finalQuality?.issues?.map(issue => issue.id).join(', ') || 'empty_artifact';
-                throw new Error(`Web artifact validation failed before delivery: ${failed}`);
-              }
-            } catch (fallbackErr) {
-              if (fallbackErr && /Web artifact validation failed/.test(fallbackErr.message)) throw fallbackErr;
-              const failed = finalQuality?.issues?.map(issue => issue.id).join(', ') || 'empty_artifact';
-              throw new Error(`Web artifact validation failed before delivery: ${failed}`);
-            }
-          }
-
-          fullResponseContent = `\`\`\`html\n${candidateHtml}\n\`\`\``;
-          try {
-            const { attachConstruirDeliverable } = require('../services/construir-mvp/webdev-hook');
-            const attached = await attachConstruirDeliverable({
-              prompt: displayPrompt,
-              html: candidateHtml,
-              userId,
-              chatId,
-              modelAlias: model,
-              requireSoftwareAsk: false,
-            });
-            if (attached && attached.delivery && attached.delivery.footer) {
-              fullResponseContent += `\n\n${attached.delivery.footer}`;
-            }
-          } catch (construirErr) {
-            console.warn('[construir-mvp] webdev attach skipped:', construirErr && construirErr.message);
-          }
-          res.write(`data: ${JSON.stringify({ content: fullResponseContent })}\n\n`);
-          res.write(`data: [DONE]\n\n`);
-        }
+        fullResponseContent = await makePage(signal);
+        res.write(`data: ${JSON.stringify({ content: fullResponseContent })}\n\n`);
+        res.write(`data: [DONE]\n\n`);
       } catch (apiError) {
         // A client abort surfaces as the SDK's APIUserAbortError (OpenAI /
         // xAI / DeepSeek) or a plain AbortError; either way the request is
@@ -14716,8 +14792,14 @@ Every element should feel intentionally designed, polished, and premium. The use
           console.warn('Web Dev AI Service stream aborted by client in route.');
           return;
         }
-        console.error('Web Dev AI Service stream failed in route:', apiError.message);
-        throw apiError;
+        if (!apiError.modelReply) {
+          console.error('Web Dev AI Service stream failed in route:', apiError.message);
+          throw apiError;
+        }
+        // Tell the user which model could not answer and why.
+        webdevProviderFailed = true;
+        fullResponseContent = apiError.modelReply;
+        closeGenerateSseWithError(res, { message: fullResponseContent, code: apiError.code, recovered: false });
       } finally {
         clearInterval(keepAlive);
       }

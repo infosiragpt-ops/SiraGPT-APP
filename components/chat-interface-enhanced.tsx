@@ -528,6 +528,7 @@ import {
 } from "@/lib/chat/media-mode-chips"
 import { consumeMediaModeLaunch, isMediaMode, MEDIA_MODE_LAUNCH_EVENT } from "@/lib/chat/media-mode-launch"
 import { clampVideoDuration, resolveVideoDurationSpec, stepVideoDuration } from "@/lib/chat/video-duration"
+import { adoptCloudTask, cloudTaskReceipt, localTaskCard, type CloudTaskReceipt } from "@/lib/chat/cloud-task"
 // Never-throwing clipboard (Capacitor → navigator.clipboard → execCommand fallback).
 // Direct navigator.clipboard.writeText() throws NotAllowedError in restrictive
 // contexts (preview iframes, denied permission, insecure origin) and, when not
@@ -5068,8 +5069,6 @@ function ChatInterfaceContent() {
   const [selectedVideoModel, setSelectedVideoModel] = React.useState(DEFAULT_VIDEO_MODEL)
   /** The pictures being drawn, one per chat, with the rows their chat shows meanwhile. */
   const imageJobsRef = React.useRef(new Map<string, { controller: AbortController; streamId: string; rows: any[] }>())
-  const voiceAbortControllerRef = React.useRef<AbortController | null>(null)
-  const musicAbortControllerRef = React.useRef<AbortController | null>(null)
   // Dedicated cancel handle for video generation, mirroring the image path so
   // every composer-driven media kind cancels through the same mechanism.
   const videoAbortControllerRef = React.useRef<AbortController | null>(null)
@@ -6581,36 +6580,6 @@ function ChatInterfaceContent() {
       void apiClient.stopAIStream(imageJob.streamId, targetChatId, 'image').then((result: any) => {
         if (result?.alreadyFinished && currentChatIdRef.current === targetChatId) void selectChat(targetChatId);
       }).catch(() => undefined);
-    }
-    const voiceController = voiceAbortControllerRef.current;
-    const ownsVoiceGeneration = Boolean(voiceController && (!targetChatId || voiceController === scopedController));
-    if (voiceController && ownsVoiceGeneration) {
-      const controller = voiceAbortControllerRef.current;
-      voiceAbortControllerRef.current = null;
-      if (controller && !controller.signal.aborted) {
-        controller.abort();
-      }
-      toast.info('Generación de voz detenida');
-    }
-    const musicController = musicAbortControllerRef.current;
-    const ownsMusicGeneration = Boolean(musicController && (!targetChatId || musicController === scopedController));
-    if (musicController && ownsMusicGeneration) {
-      const controller = musicAbortControllerRef.current;
-      musicAbortControllerRef.current = null;
-      if (controller && !controller.signal.aborted) {
-        controller.abort();
-      }
-      toast.info('Generación de música detenida');
-    }
-    if (ownsVoiceGeneration && isGeneratingVoiceRef.current) {
-      isGeneratingVoiceRef.current = false;
-      setIsGeneratingVoice(false);
-      setIsVoiceGenerationActive(true);
-    }
-    if (ownsMusicGeneration && isGeneratingMusicRef.current) {
-      isGeneratingMusicRef.current = false;
-      setIsGeneratingMusic(false);
-      setIsMusicGenerationActive(true);
     }
     // Video now cancels through the same dedicated-AbortController mechanism as
     // image: abort the kickoff request, then clear the long-running media
@@ -11980,7 +11949,7 @@ But first, you need to connect your Spotify account securely using the button be
           }
           break;
         case 'webdev':
-          deliverySucceeded = await handleWebDevGeneration(msg, filesToSend);
+          deliverySucceeded = await handleWebDevGeneration(msg, filesToSend, assistantPlaceholder.id);
           break;
         case 'figma':
           // Figma flowchart generation is handled in addMessage; pass the
@@ -12718,114 +12687,99 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     }
   }
 
-  const handleWebDevGeneration = async (prompt: string, filesToSend: any[] = []): Promise<boolean> => {
-    // Use dedicated webdev streaming API endpoint
-    const professionalPrompt = buildProfessionalCapabilityPrompt('webdev', prompt);
-    // Use the sent snapshot without consuming files from a newer composer draft.
-    let streamFailed = false;
+  const followCloudTask = (receipt: CloudTaskReceipt, cardId: string, stopped: boolean) => {
+    const { chatId, taskId, assistantMessageId } = receipt;
+    setCurrentChat(prev => (
+      prev?.id === chatId ? { ...prev, messages: adoptCloudTask(prev.messages || [], receipt, cardId) } : prev
+    ));
+    // Stop was pressed while the request was on its way.
+    if (stopped) void agentTaskService.cancelTask(taskId).catch(() => undefined);
+    // With another chat open, or the next message already running here, the
+    // task is picked up when its chat is read again.
+    if (currentChatIdRef.current !== chatId || localJobControllersRef.current.has(chatId)) return;
+    manualTaskTargetsRef.current.set(chatId, { taskId, after: 0, messageId: assistantMessageId });
+    agentTaskIdsByChatRef.current.set(chatId, taskId);
+    markLocalJobBusy(chatId);
+    setAgentTaskRecoveryHydrationNonce(value => value + 1);
+  };
 
-    try {
-      let newChat = currentChat;
-      let aiMessagePlaceholder: any;
-      if (!currentChat) {
+  // A voice, a song or a web page is made by the server as a task of its chat.
+  // The question and a card appear at Send; then the chat follows the task as
+  // it does after a reload or on another device.
+  const makeInCloud = async (text: string, { label, files = [], asked = false, placeholderId, launch }: {
+    label: string
+    files?: any[]
+    /** The question is already on screen. */
+    asked?: boolean
+    /** The empty reply painted at Send, whose place the card takes. */
+    placeholderId?: string
+    launch: (chatId: string) => Promise<{ content?: string }>
+  }): Promise<boolean> => {
+    let chatId = currentChat?.id || '';
+    if (!chatId) {
+      try {
         const response = await apiClient.createChat({
-          title: deriveSmartChatTitle(prompt, filesToSend, "Nuevo chat"),
+          title: deriveSmartChatTitle(text, files, "Nuevo chat"),
           model: selectedModel,
         });
-        newChat = response.chat;
-        await selectChat(newChat?.id ?? "");
-
-        const userMessage = {
-          id: `msg-user-${Date.now()}`,
-          chatId: newChat?.id || '',
-          role: 'USER' as const,
-          content: prompt,
-          timestamp: new Date().toISOString(),
-          files: filesToSend?.length ? collectUploadFileIds(filesToSend) : undefined,
-        };
-        // Add placeholder for AI response
-        aiMessagePlaceholder = {
-          id: `msg-ai-${Date.now()}`,
-          chatId: newChat?.id || '',
-          role: 'ASSISTANT' as const,
-          content: '',
-          timestamp: new Date().toISOString(),
-        };
-
-        setCurrentChat(prevChat => {
-          if (!prevChat) return prevChat;
-          const updatedMessages = [...(prevChat.messages || []), userMessage, aiMessagePlaceholder];
-          return { ...prevChat, messages: updatedMessages };
-        });
+        chatId = response.chat.id;
+        await selectChat(chatId);
+      } catch {
+        toast.error('No se pudo crear el chat. Inténtalo de nuevo.');
+        if (!placeholderId) returnToComposer(text, files);
+        return false;
       }
-
-      else {
-        // Add user message to UI immediately
-
-
-        // Add placeholder for AI response
-        aiMessagePlaceholder = {
-          id: `msg-ai-${Date.now()}`,
-          chatId: newChat?.id || '',
-          role: 'ASSISTANT' as const,
-          content: '',
-          timestamp: new Date().toISOString(),
-        };
-
-        setCurrentChat(prevChat => {
-          if (!prevChat) return prevChat;
-          const updatedMessages = [...(prevChat.messages || []), aiMessagePlaceholder];
-          return { ...prevChat, messages: updatedMessages };
-        });
-      }
-
-      // Call dedicated webdev streaming endpoint
-      const streamId = safeUUID();
-      const payload = {
-        prompt: professionalPrompt,
-        displayPrompt: prompt,
-        chatId: newChat?.id || '',
-        provider: selectProvider,
-        model: selectedModel,
-        files: collectUploadFileIds(filesToSend),
-        streamId: streamId
-      };
-
-      // Use streaming webdev API
-      await apiClient.generateWebDevStream(
-        payload,
-        (chunk) => {
-          // Update AI message content with streaming chunks
-          setCurrentChat((prevChat) => {
-            if (!prevChat) return prevChat;
-            const newMessages = prevChat.messages.map((msg) => {
-              if (msg.id === aiMessagePlaceholder.id) {
-                return { ...msg, content: msg.content + chunk };
-              }
-              return msg;
-            });
-            return { ...prevChat, messages: newMessages };
-          });
-        },
-        () => {
-          // Stream completed
-          devLog('Web development generation completed');
-        },
-        (error) => {
-          streamFailed = true;
-          console.error('Web development generation error:', error);
-          toast.error(error.message || 'Web development generation failed');
-        }
-      );
-      return !streamFailed;
+    }
+    const controller = new AbortController();
+    const cardId = placeholderId || `msg-ai-${Date.now() + 1}`;
+    const timestamp = new Date().toISOString();
+    const edit = (change: (messages: any[]) => any[]) => setCurrentChat(prev => (
+      prev?.id === chatId ? { ...prev, messages: change(prev.messages || []) } : prev
+    ));
+    const show = (content: string) => edit(messages => messages.map(m => m.id === cardId ? { ...m, content } : m));
+    let receipt: CloudTaskReceipt | null = null;
+    markLocalJobBusy(chatId, controller);
+    edit(messages => [
+      ...messages.filter(m => m.id !== cardId),
+      ...(asked ? [] : [{
+        id: `msg-user-${Date.now()}`, chatId, role: 'USER', content: text, timestamp,
+        files: snapshotComposerFilesForMessage(files),
+      }]),
+      { id: cardId, chatId, role: 'ASSISTANT', content: localTaskCard(label), timestamp },
+    ]);
+    try {
+      // Stop never cuts this request: the server may have started already.
+      const response = await launch(chatId);
+      receipt = cloudTaskReceipt(response);
+      if (!receipt) show(response?.content || localTaskCard(label, 'No llegó el resultado. Vuelve a abrir el chat.'));
+      return true;
     } catch (error: any) {
-      console.error('Web development generation error:', error);
-      toast.error(error.message || 'Web development generation failed');
+      const stopped = controller.signal.aborted;
+      const message = stopped ? 'aborted' : error?.message || 'No se pudo iniciar. Inténtalo de nuevo.';
+      show(localTaskCard(label, message));
+      if (!stopped) toast.error(message);
       return false;
+    } finally {
+      markLocalJobIdle(chatId, controller);
+      if (receipt) followCloudTask(receipt, cardId, controller.signal.aborted);
     }
   };
 
-
+  const handleWebDevGeneration = (prompt: string, filesToSend: any[], placeholderId: string): Promise<boolean> => makeInCloud(prompt, {
+    label: 'Creando la página web',
+    files: filesToSend,
+    asked: Boolean(currentChat),
+    placeholderId,
+    launch: (chatId) => apiClient.generateWebPage({
+      prompt: buildProfessionalCapabilityPrompt('webdev', prompt),
+      displayPrompt: prompt,
+      chatId,
+      provider: selectProvider,
+      model: selectedModel,
+      // The sent snapshot, never files from a newer composer draft.
+      files: collectUploadFileIds(filesToSend),
+    }),
+  });
 
   // Keep a ref to the latest handleSend so the queue-drain effect below
   // can invoke the closure that sees current state — React declarations
@@ -14024,128 +13978,29 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     }
     if (!selectedVoiceModel || !voiceCatalogModels.some((model: any) => model?.name === selectedVoiceModel && model?.isActive === true)) {
       toast.error('No hay modelos de voz activos. Activa uno desde Administración e inténtalo de nuevo.');
+      returnToComposer(msg, filesToSend);
       return;
     }
 
-    let activeChat = currentChat;
-    if (!activeChat) {
-      try {
-        const response = await apiClient.createChat({
-          title: deriveSmartChatTitle(narration, filesToSend, "Nuevo chat"),
-          model: selectedModel,
-        });
-        activeChat = response.chat;
-        await selectChat(activeChat?.id ?? "");
-        if (!activeChat?.id) {
-          toast.error('No se pudo crear el chat para la voz');
-          return;
-        }
-      } catch {
-        toast.error('No se pudo crear el chat para la voz');
-        return;
-      }
-    }
-
-    voiceAbortControllerRef.current?.abort();
-    const controller = new AbortController();
-    voiceAbortControllerRef.current = controller;
-    markLocalJobBusy(activeChat.id, controller);
-
-    const userMessage = {
-      id: `msg-user-${Date.now()}`,
-      chatId: activeChat.id,
-      role: 'USER' as const,
-      content: narration,
-      timestamp: new Date().toISOString(),
-      files: snapshotComposerFilesForMessage(filesToSend),
-    };
-    setCurrentChat(prev => {
-      if (!prev || prev.id !== activeChat!.id) return prev;
-      return { ...prev, messages: [...(prev.messages || []), userMessage] };
+    await makeInCloud(narration, {
+      label: 'Generando audio',
+      files: filesToSend,
+      launch: (chatId) => launchSpeech(narration, chatId),
     });
-
-    const runningState = {
-      meta: { goal: narration.slice(0, 200), model: selectedVoiceModel, tools: ['generate_speech'] },
-      steps: [{
-        id: 'speech-bootstrap',
-        label: 'Generando audio',
-        icon: 'thought',
-        reasoning: `Convirtiendo el texto a voz con ${selectedVoiceModel}.`,
-        status: 'running',
-        toolCalls: [],
-      }],
-      artifacts: [],
-      approvals: [],
-      checkpoints: [],
-      qualityGates: [],
-      repairs: [],
-      finalText: '',
-      done: false,
-    };
-    const aiMessage = {
-      id: `msg-ai-${Date.now() + 1}`,
-      chatId: activeChat.id,
-      role: 'ASSISTANT' as const,
-      content: '```agent-task-state\n' + JSON.stringify(runningState) + '\n```',
-      timestamp: new Date().toISOString(),
-    };
-    setCurrentChat(prev => {
-      if (!prev || prev.id !== activeChat!.id) return prev;
-      return { ...prev, messages: [...(prev.messages || []), aiMessage] };
-    });
-    const setBubble = (content: string) => {
-      setCurrentChat(prev => {
-        if (!prev || prev.id !== activeChat!.id) return prev;
-        return { ...prev, messages: prev.messages.map(m => m.id === aiMessage.id ? { ...m, content } : m) };
-      });
-    };
-
-    try {
-      const resp = await apiClient.generateSpeechMessage({
-        text: narration,
-        chatId: activeChat.id,
-        model: selectedVoiceModel,
-        language: selectedVoiceLanguage,
-        accent: selectedVoiceAccent,
-        effect: selectedVoiceEffect,
-        stability: selectedVoiceStability,
-        voiceId: selectedVoiceModel === 'ElevenLabs' ? (selectedVoiceId || undefined) : isSiraVozModel(selectedVoiceModel) ? (selectedSiraVoiceId || undefined) : undefined,
-        voiceSettings: { stability: Math.min(1, Math.max(0, selectedVoiceStability / 100)) },
-      }, { signal: controller.signal });
-      if (resp?.content) {
-        setBubble(resp.content);
-      } else {
-        throw new Error('El servicio de voz no devolvió audio.');
-      }
-      toast.success(resp?.model ? `Audio generado con ${resp.model}` : 'Audio generado');
-      if (activeChat?.id) selectChat(activeChat.id);
-    } catch (err: any) {
-      if (controller.signal.aborted || err?.name === 'AbortError') {
-        const cancelledState = {
-          ...runningState,
-          done: true,
-          error: 'aborted',
-          steps: runningState.steps.map(s => ({ ...s, label: 'Generación detenida', status: 'error' })),
-        };
-        setBubble('```agent-task-state\n' + JSON.stringify(cancelledState) + '\n```');
-        return;
-      }
-      const friendly = err?.message || 'No se pudo generar el audio. Intenta de nuevo.';
-      const errorState = {
-        ...runningState,
-        done: true,
-        error: friendly,
-        steps: runningState.steps.map(s => ({ ...s, status: 'error' })),
-      };
-      setBubble('```agent-task-state\n' + JSON.stringify(errorState) + '\n```');
-      toast.error(friendly);
-    } finally {
-      if (voiceAbortControllerRef.current === controller) {
-        voiceAbortControllerRef.current = null;
-      }
-      markLocalJobIdle(activeChat.id, controller);
-    }
   };
+
+  const launchSpeech = (text: string, chatId: string, editedMessageId?: string) => apiClient.generateSpeechMessage({
+    text,
+    chatId,
+    ...(editedMessageId ? { regenerate: true, userMessageId: editedMessageId } : {}),
+    model: selectedVoiceModel,
+    language: selectedVoiceLanguage,
+    accent: selectedVoiceAccent,
+    effect: selectedVoiceEffect,
+    stability: selectedVoiceStability,
+    voiceId: selectedVoiceModel === 'ElevenLabs' ? (selectedVoiceId || undefined) : isSiraVozModel(selectedVoiceModel) ? (selectedSiraVoiceId || undefined) : undefined,
+    voiceSettings: { stability: Math.min(1, Math.max(0, selectedVoiceStability / 100)) },
+  });
 
   // Edit-and-resend while Voice mode is active: regenerate the audio in place
   // with the modified text instead of falling through to normal chat. Reuses
@@ -14168,98 +14023,18 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     }
     const messagesUpToEdit = currentChat.messages.slice(0, idx);
     const updatedUserMessage = { ...currentChat.messages[idx], content: narration };
-    const runningState = {
-      meta: { goal: narration.slice(0, 200), model: selectedVoiceModel, tools: ['generate_speech'] },
-      steps: [{
-        id: 'speech-bootstrap',
-        label: 'Regenerando audio',
-        icon: 'thought',
-        reasoning: `Convirtiendo el texto editado a voz con ${selectedVoiceModel}.`,
-        status: 'running',
-        toolCalls: [],
-      }],
-      artifacts: [],
-      approvals: [],
-      checkpoints: [],
-      qualityGates: [],
-      repairs: [],
-      finalText: '',
-      done: false,
-    };
-    const aiMessage = {
-      id: `msg-ai-voice-regen-${Date.now()}`,
-      chatId,
-      role: 'ASSISTANT' as const,
-      content: '```agent-task-state\n' + JSON.stringify(runningState) + '\n```',
-      timestamp: new Date().toISOString(),
-    };
-    setCurrentChat(prev => {
-      if (!prev || prev.id !== chatId) return prev;
-      return { ...prev, messages: [...messagesUpToEdit, updatedUserMessage, aiMessage] };
+    setCurrentChat(prev => (
+      prev?.id === chatId ? { ...prev, messages: [...messagesUpToEdit, updatedUserMessage] } : prev
+    ));
+    await makeInCloud(narration, {
+      label: 'Generando audio',
+      asked: true,
+      launch: async () => {
+        // Persist the edit + delete the stale subsequent messages server-side.
+        await apiClient.editUserMessage(messageId, { content: narration });
+        return launchSpeech(narration, chatId, messageId);
+      },
     });
-    const setBubble = (content: string) => {
-      setCurrentChat(prev => {
-        if (!prev || prev.id !== chatId) return prev;
-        return { ...prev, messages: prev.messages.map(m => m.id === aiMessage.id ? { ...m, content } : m) };
-      });
-    };
-
-    voiceAbortControllerRef.current?.abort();
-    const controller = new AbortController();
-    voiceAbortControllerRef.current = controller;
-    markLocalJobBusy(chatId, controller);
-    isGeneratingVoiceRef.current = true;
-    setIsGeneratingVoice(true);
-    try {
-      // Persist the edit + delete the stale subsequent messages server-side.
-      await apiClient.editUserMessage(messageId, { content: narration });
-      const resp = await apiClient.generateSpeechMessage({
-        text: narration,
-        chatId,
-        regenerate: true,
-        model: selectedVoiceModel,
-        language: selectedVoiceLanguage,
-        accent: selectedVoiceAccent,
-        effect: selectedVoiceEffect,
-        stability: selectedVoiceStability,
-        voiceId: selectedVoiceModel === 'ElevenLabs' ? (selectedVoiceId || undefined) : isSiraVozModel(selectedVoiceModel) ? (selectedSiraVoiceId || undefined) : undefined,
-        voiceSettings: { stability: Math.min(1, Math.max(0, selectedVoiceStability / 100)) },
-      }, { signal: controller.signal });
-      if (resp?.content) {
-        setBubble(resp.content);
-      } else {
-        throw new Error('El servicio de voz no devolvió audio.');
-      }
-      toast.success(resp?.model ? `Audio regenerado con ${resp.model}` : 'Audio regenerado');
-      if (chatId) selectChat(chatId);
-    } catch (err: any) {
-      if (controller.signal.aborted || err?.name === 'AbortError') {
-        const cancelledState = {
-          ...runningState,
-          done: true,
-          error: 'aborted',
-          steps: runningState.steps.map(s => ({ ...s, label: 'Generación detenida', status: 'error' })),
-        };
-        setBubble('```agent-task-state\n' + JSON.stringify(cancelledState) + '\n```');
-        return;
-      }
-      const friendly = err?.message || 'No se pudo regenerar el audio. Intenta de nuevo.';
-      const errorState = {
-        ...runningState,
-        done: true,
-        error: friendly,
-        steps: runningState.steps.map(s => ({ ...s, status: 'error' })),
-      };
-      setBubble('```agent-task-state\n' + JSON.stringify(errorState) + '\n```');
-      toast.error(friendly);
-    } finally {
-      if (voiceAbortControllerRef.current === controller) {
-        voiceAbortControllerRef.current = null;
-      }
-      isGeneratingVoiceRef.current = false;
-      setIsGeneratingVoice(false);
-      markLocalJobIdle(chatId, controller);
-    }
   };
 
   // Stable wrapper passed to the memoized MessageComponent. A ref keeps the
@@ -14335,126 +14110,25 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     }
     if (!selectedMusicModel || !musicCatalogModels.some((model: any) => model?.name === selectedMusicModel && model?.isActive === true)) {
       toast.error('No hay modelos de música activos. Activa uno desde Administración e inténtalo de nuevo.');
+      returnToComposer(msg, filesToSend);
       return;
     }
 
-    let activeChat = currentChat;
-    if (!activeChat) {
-      try {
-        const response = await apiClient.createChat({
-          title: deriveSmartChatTitle(description, filesToSend, "Nuevo chat"),
-          model: selectedModel,
-        });
-        activeChat = response.chat;
-        await selectChat(activeChat?.id ?? "");
-        if (!activeChat?.id) {
-          toast.error('No se pudo crear el chat para la música');
-          return;
-        }
-      } catch {
-        toast.error('No se pudo crear el chat para la música');
-        return;
-      }
-    }
-
-    musicAbortControllerRef.current?.abort();
-    const controller = new AbortController();
-    musicAbortControllerRef.current = controller;
-    markLocalJobBusy(activeChat.id, controller);
-
-    const userMessage = {
-      id: `msg-user-${Date.now()}`,
-      chatId: activeChat.id,
-      role: 'USER' as const,
-      content: description,
-      timestamp: new Date().toISOString(),
-      files: snapshotComposerFilesForMessage(filesToSend),
-    };
-    setCurrentChat(prev => {
-      if (!prev || prev.id !== activeChat!.id) return prev;
-      return { ...prev, messages: [...(prev.messages || []), userMessage] };
-    });
-
-    const runningState = {
-      meta: { goal: description.slice(0, 200), model: selectedMusicModel, tools: ['generate_music'] },
-      steps: [{
-        id: 'music-bootstrap',
-        label: 'Componiendo música',
-        icon: 'thought',
-        reasoning: `Generando una pista original con ${selectedMusicModel} (${selectedMusicStyle} / ${selectedMusicMood} / ${selectedMusicEffect} / ${selectedMusicDuration}s).`,
-        status: 'running',
-        toolCalls: [],
-      }],
-      artifacts: [],
-      approvals: [],
-      checkpoints: [],
-      qualityGates: [],
-      repairs: [],
-      finalText: '',
-      done: false,
-    };
-    const aiMessage = {
-      id: `msg-ai-${Date.now() + 1}`,
-      chatId: activeChat.id,
-      role: 'ASSISTANT' as const,
-      content: '```agent-task-state\n' + JSON.stringify(runningState) + '\n```',
-      timestamp: new Date().toISOString(),
-    };
-    setCurrentChat(prev => {
-      if (!prev || prev.id !== activeChat!.id) return prev;
-      return { ...prev, messages: [...(prev.messages || []), aiMessage] };
-    });
-    const setBubble = (content: string) => {
-      setCurrentChat(prev => {
-        if (!prev || prev.id !== activeChat!.id) return prev;
-        return { ...prev, messages: prev.messages.map(m => m.id === aiMessage.id ? { ...m, content } : m) };
-      });
-    };
-
-    try {
-      const resp = await apiClient.generateMusicMessage({
+    await makeInCloud(description, {
+      label: 'Componiendo música',
+      files: filesToSend,
+      launch: (chatId) => apiClient.generateMusicMessage({
         text: description,
-        chatId: activeChat.id,
+        chatId,
         durationSeconds: selectedMusicDuration,
         style: selectedMusicStyle,
         mood: selectedMusicMood,
         effect: selectedMusicEffect,
         influence: selectedMusicInfluence,
         model: selectedMusicModel,
-      }, { signal: controller.signal });
-      if (resp?.content) {
-        setBubble(resp.content);
-      } else {
-        throw new Error('El servicio de música no devolvió audio.');
-      }
-      toast.success(resp?.model ? `Música generada con ${resp.model}` : 'Música generada');
-      if (activeChat?.id) selectChat(activeChat.id);
-    } catch (err: any) {
-      if (controller.signal.aborted || err?.name === 'AbortError') {
-        const cancelledState = {
-          ...runningState,
-          done: true,
-          error: 'aborted',
-          steps: runningState.steps.map(s => ({ ...s, label: 'Generación detenida', status: 'error' })),
-        };
-        setBubble('```agent-task-state\n' + JSON.stringify(cancelledState) + '\n```');
-        return;
-      }
-      const friendly = err?.message || 'No se pudo generar la música. Intenta de nuevo.';
-      const errorState = {
-        ...runningState,
-        done: true,
-        error: friendly,
-        steps: runningState.steps.map(s => ({ ...s, status: 'error' })),
-      };
-      setBubble('```agent-task-state\n' + JSON.stringify(errorState) + '\n```');
-      toast.error(friendly);
-    } finally {
-      if (musicAbortControllerRef.current === controller) {
-        musicAbortControllerRef.current = null;
-      }
-      markLocalJobIdle(activeChat.id, controller);
-    }
+        background: true,
+      }),
+    });
   };
 
   // ─── Agent task (Claude-style step cards) ────────────────────────────
