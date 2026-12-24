@@ -658,7 +658,7 @@ describe('chat turn idempotency', () => {
     const activeEnd = aiSource.indexOf('// ─── Prompt-injection preflight', activeStart);
     const activeSource = aiSource.slice(activeStart, activeEnd);
     const lookupStart = aiSource.indexOf('async function findExistingGenerateTurn');
-    const lookupEnd = aiSource.indexOf('// Título estilo Claude', lookupStart);
+    const lookupEnd = aiSource.indexOf('\n}\n', lookupStart);
     const lookupSource = aiSource.slice(lookupStart, lookupEnd);
 
     assert.ok(activeStart >= 0 && activeEnd > activeStart);
