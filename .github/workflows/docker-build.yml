@@ -1,233 +1,29 @@
-name: Docker build images
-
-on:
+name: Diag sandbox threads
+'on':
   push:
-    branches: [main, production-main]
-    paths:
-      - Dockerfile
-      - .dockerignore
-      - backend/Dockerfile
-      - services/sandbox/runner/**
-      - package.json
-      - package-lock.json
-      - backend/package.json
-      - backend/package-lock.json
-      - next.config.mjs
-      - docker-compose*.yml
-      - .github/workflows/docker-build.yml
-  pull_request:
-    branches: [production-main]
-    paths:
-      - backend/Dockerfile
-      - backend/scripts/install-spss-runtime.sh
-      - backend/scripts/verify-spss-runtime.cjs
-      - backend/scripts/verify-spss-artifacts.cjs
-      - services/sandbox/runner/**
-      - .github/workflows/docker-build.yml
-  workflow_dispatch:
-
-env:
-  NODE_VERSION: '24'
-
+    branches:
+    - claude/diag-sandbox-threads
+permissions:
+  contents: read
 jobs:
-  docker:
-    name: Docker · build images
+  diag:
+    name: diag
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build backend image (no push)
-        uses: docker/build-push-action@v7
-        with:
-          context: backend
-          file: backend/Dockerfile
-          tags: siragpt-api:ci
-          load: true
-          # Speed up: skip healthcheck validation during CI (no DB/Redis).
-          build-args: BUILDKIT_CONTEXT_KEEP_GIT_DIR=1
-
-      - name: Build frontend image (no push)
-        if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: Dockerfile
-          tags: siragpt-frontend:ci
-          load: true
-
-  sandbox-runner:
-    name: Docker · document sandbox SPSS
-    runs-on: ubuntu-latest
-    # The image installs ~260 Python libraries, TeX Live and LibreOffice and
-    # then runs its own functional suite; a cold build takes about 20 minutes.
     timeout-minutes: 50
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build the actual AgentRunner sandbox image
-        uses: docker/build-push-action@v7
-        with:
-          context: services/sandbox/runner
-          file: services/sandbox/runner/Dockerfile
-          tags: siragpt-doc-sandbox:ci
-          load: true
-
-      - name: Reopen a 20 by 20 SAV and Excel in the isolated image
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker run --rm -i --network none --entrypoint python3 siragpt-doc-sandbox:ci - <<'PY'
-          import os, tempfile
-          import pandas as pd
-          import pyreadstat
-          from openpyxl import Workbook, load_workbook
-
-          columns = [f"P{i:02d}" for i in range(1, 21)]
-          values = [[row * 100 + col for col in range(20)] for row in range(20)]
-          frame = pd.DataFrame(values, columns=columns)
-          with tempfile.TemporaryDirectory(dir="/workspace") as directory:
-              sav = os.path.join(directory, "muestra.sav")
-              xlsx = os.path.join(directory, "muestra.xlsx")
-              pyreadstat.write_sav(frame, sav, column_labels={name: f"Pregunta {i}" for i, name in enumerate(columns, 1)})
-              workbook = Workbook()
-              sheet = workbook.active
-              sheet.append(columns)
-              for row in values:
-                  sheet.append(row)
-              workbook.save(xlsx)
-              restored, metadata = pyreadstat.read_sav(sav)
-              excel = load_workbook(xlsx, read_only=True, data_only=True)
-              rows = list(excel.active.values)
-              assert restored.shape == (20, 20)
-              assert list(restored.columns) == columns
-              assert sum(bool(label) for label in (metadata.column_labels or [])) == 20
-              assert rows[0] == tuple(columns)
-              assert all(tuple(restored.iloc[index]) == tuple(rows[index + 1]) for index in range(20))
-          print("SPSS_SANDBOX_IMAGE_OK")
-          PY
-
-      - name: Every advertised library, tool, data set and file format works offline
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The build already ran both checks as the sandbox user; this repeats
-          # them in the isolation production uses (no network, no root, no
-          # capabilities, read-only root filesystem) and keeps the per-test
-          # log in the job output.
-          # verify_env.py also runs inside a live production session at publish
-          # time, so give it exactly those limits (1 GB, 1 CPU, 100 processes):
-          # an import that only works on a bigger machine must fail here.
-          time docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
-            --memory 1g --memory-swap 1g --cpus 1 --pids-limit 100 \
-            --read-only --tmpfs /tmp --tmpfs /workspace:uid=10001,gid=10001 \
-            --entrypoint python3 siragpt-doc-sandbox:ci -E -s /opt/sira/verify_env.py
-          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
-            --read-only --tmpfs /tmp --tmpfs /workspace:uid=10001,gid=10001 \
-            -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python3 siragpt-doc-sandbox:ci \
-            -m pytest -q -p no:cacheprovider --basetemp=/tmp/sira-tests --durations=25 /opt/sira/tests
-          # Docker copies /workspace into every new conversation volume.
-          seed_mb=$(docker run --rm --network none --entrypoint du siragpt-doc-sandbox:ci -sm /workspace | cut -f1)
-          echo "workspace seed: ${seed_mb} MB, image: $(docker image inspect siragpt-doc-sandbox:ci --format '{{.Size}}') bytes"
-          test "$seed_mb" -le 25
-          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
-            --read-only --tmpfs /tmp --tmpfs /workspace:uid=10001,gid=10001 \
-            --entrypoint python3 siragpt-doc-sandbox:ci /opt/sira/smoke_formats.py /tmp/formats
-
-      - name: Precision toolkit works in the isolated Linux image
-        shell: bash
-        run: |
-          set -euo pipefail
-          proof_dir="$RUNNER_TEMP/sandbox-precision-proof"
-          mkdir -p "$proof_dir"
-          # Exercise the exact startup contract against the actual image, not
-          # mocked metadata or the CI host's Python environment.
-          node - <<'JS' > "$proof_dir/runtime-probe.py"
-          process.stdout.write(require('./backend/src/services/agent-runner/runtime-verification').buildRuntimeProbe());
-          JS
-          docker run --rm -i --network none --cap-drop ALL --security-opt no-new-privileges \
-            --read-only --user 10001:10001 --memory 1g --cpus 1 --pids-limit 256 \
-            --entrypoint /usr/bin/python3 siragpt-doc-sandbox:ci -I -s - \
-            < "$proof_dir/runtime-probe.py" > "$proof_dir/runtime-contract.txt"
-          node - "$proof_dir/runtime-contract.txt" <<'JS'
-          const fs = require('node:fs');
-          const { parseRuntimeReport } = require('./backend/src/services/agent-runner/runtime-verification');
-          console.log(JSON.stringify(parseRuntimeReport({ exitCode: 0, stdout: fs.readFileSync(process.argv[2], 'utf8') })));
-          JS
-          docker image inspect siragpt-doc-sandbox:ci \
-            --format 'image_id={{.Id}} os={{.Os}} arch={{.Architecture}}' \
-            | tee "$proof_dir/image.txt"
-          # Use the built image, not packages installed on the CI host. Both
-          # writable directories are bounded tmpfs owned by the runtime user.
-          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
-            --read-only --user 10001:10001 --memory 1g --memory-swap 1g --cpus 1 --pids-limit 100 \
-            --tmpfs /tmp:rw,exec,size=256m,uid=10001,gid=10001,mode=1777 \
-            --tmpfs /workspace:rw,exec,size=512m,uid=10001,gid=10001,mode=700 \
-            --entrypoint python3 siragpt-doc-sandbox:ci \
-            /opt/sira/smoke_precision.py /workspace/precision \
-            | tee "$proof_dir/results.jsonl"
-
-      - name: The live checks also pass on a many-core server
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Libraries size their thread pools to the host's cores and the
-          # production host has far more than a CI runner. Report 32 cores to
-          # the container and repeat what the publish runs in a live session.
-          work="$RUNNER_TEMP/many-cores"
-          mkdir -p "$work"
-          cat > "$work/cores.c" <<'C'
-          #define _GNU_SOURCE
-          #include <dlfcn.h>
-          #include <pthread.h>
-          #include <sched.h>
-          #include <string.h>
-          #include <unistd.h>
-          #define CORES 32
-          static int fill(size_t size, cpu_set_t *set) {
-            memset(set, 0, size);
-            for (int cpu = 0; cpu < CORES; cpu++) CPU_SET_S(cpu, size, set);
-            return 0;
-          }
-          int get_nprocs(void) { return CORES; }
-          int get_nprocs_conf(void) { return CORES; }
-          int sched_getaffinity(pid_t pid, size_t size, cpu_set_t *set) { (void)pid; return fill(size, set); }
-          int pthread_getaffinity_np(pthread_t thread, size_t size, cpu_set_t *set) { (void)thread; return fill(size, set); }
-          long sysconf(int name) {
-            static long (*real)(int);
-            if (name == _SC_NPROCESSORS_ONLN || name == _SC_NPROCESSORS_CONF) return CORES;
-            if (!real) real = (long (*)(int))dlsym(RTLD_NEXT, "sysconf");
-            return real(name);
-          }
-          C
-          gcc -shared -fPIC -O1 -o "$work/cores.so" "$work/cores.c" -ldl
-          node -e "process.stdout.write(require('./backend/scripts/verify-agent-sandbox-runtime.cjs').fieldsSource)" > "$work/fields.py"
-          live() {
-            docker run --rm --network none --security-opt no-new-privileges \
-              --memory 1g --memory-swap 1g --cpus 1 --pids-limit 100 \
-              -v "$work:/many-cores:ro" -e LD_PRELOAD=/many-cores/cores.so \
-              --entrypoint python3 siragpt-doc-sandbox:ci -E -s "$@"
-          }
-          test "$(live -c 'import os; print(os.cpu_count())')" = 32
-          live /opt/sira/verify_env.py
-          live /opt/sira/smoke_precision.py /workspace/tmp/release-proof --catalog /opt/sira/capabilities.json
-          live /many-cores/fields.py | tee "$work/fields.txt"
-          grep -q '^SIRA_FIELDS ' "$work/fields.txt"
-          test "$(grep -o '"ok"' "$work/fields.txt" | wc -l)" = 6
-
-      - name: Upload precision proof from the built image
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: sandbox-precision-proof
-          path: ${{ runner.temp }}/sandbox-precision-proof/
-          if-no-files-found: ignore
-          retention-days: 7
+    - name: Checkout
+      uses: actions/checkout@v5
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v4
+    - name: Build the actual AgentRunner sandbox image
+      uses: docker/build-push-action@v7
+      with:
+        context: services/sandbox/runner
+        file: services/sandbox/runner/Dockerfile
+        tags: siragpt-doc-sandbox:ci
+        load: true
+    - name: Thread pools by host cores
+      shell: bash
+      run: "set -euo pipefail\n# Libraries size their thread pools to the host's cores and the\n# production host has far more than a CI runner. Report 32 cores to\n# the container and repeat what the publish runs in a live session.\nwork=\"$RUNNER_TEMP/many-cores\"\nmkdir -p \"$work\"\ncat > \"$work/cores.c\" <<'C'\n#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <pthread.h>\n#include <sched.h>\n#include <string.h>\n#include <unistd.h>\n#define CORES 32\nstatic int fill(size_t size, cpu_set_t *set) {\n  memset(set, 0, size);\n  for (int cpu = 0; cpu < CORES; cpu++) CPU_SET_S(cpu, size, set);\n  return 0;\n}\nint get_nprocs(void) { return CORES; }\nint get_nprocs_conf(void) { return CORES; }\nint sched_getaffinity(pid_t pid, size_t size, cpu_set_t *set) { (void)pid; return fill(size, set); }\nint pthread_getaffinity_np(pthread_t thread, size_t size, cpu_set_t *set) { (void)thread; return fill(size, set); }\nlong sysconf(int name) {\n  static long (*real)(int);\n  if (name == _SC_NPROCESSORS_ONLN\
+        \ || name == _SC_NPROCESSORS_CONF) return CORES;\n  if (!real) real = (long (*)(int))dlsym(RTLD_NEXT, \"sysconf\");\n  return real(name);\n}\nC\ngcc -shared -fPIC -O1 -o \"$work/cores.so\" \"$work/cores.c\" -ldl\n\nUN=\"-u OMP_NUM_THREADS -u OPENBLAS_NUM_THREADS -u MKL_NUM_THREADS -u NUMEXPR_NUM_THREADS -u NUMEXPR_MAX_THREADS -u NUMBA_NUM_THREADS -u RAYON_NUM_THREADS -u POLARS_MAX_THREADS -u BLOSC_NTHREADS -u ARROW_IO_THREADS -u TOKIO_WORKER_THREADS -u LOKY_MAX_CPU_COUNT\"\nset +e\nfor cores in 8 12 16 20 24 32; do\n  sed \"s/#define CORES 32/#define CORES $cores/\" \"$work/cores.c\" > \"$work/c$cores.c\"\n  gcc -shared -fPIC -O1 -o \"$work/c$cores.so\" \"$work/c$cores.c\" -ldl\n  for mode in uncapped capped; do\n    if [ $mode = uncapped ]; then pre=\"$UN\"; else pre=\"\"; fi\n    echo \"=== cores=$cores $mode\"\n    docker run --rm --network none --security-opt no-new-privileges --memory 1g --memory-swap 1g --cpus 1 --pids-limit 100 \\\n      -v \"$work:/m:ro\" --entrypoint env\
+        \ siragpt-doc-sandbox:ci $pre LD_PRELOAD=/m/c$cores.so \\\n      python3 -E -s /opt/sira/smoke_precision.py /workspace/tmp/p --catalog /opt/sira/capabilities.json > out.txt 2> err.txt\n    echo \"exit=$?\"; python3 -c \"\nimport json\ntry:\n    r=json.load(open('out.txt')); print('ok',r['ok'],[(p['id'],p.get('error','')[:160]) for p in r['proofs'] if not p['ok']])\nexcept Exception as e: print('no report',repr(e))\"\n    tail -4 err.txt | cut -c1-300\n  done\ndone\n"
