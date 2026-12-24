@@ -36,6 +36,16 @@ test('detectImageFrame: stories / logos map to their frames', () => {
   assert.equal(directive.detectImageFrame('un logo cuadrado').frame, '1:1');
 });
 
+test('detectImageFrame: a wallpaper takes the shape of its screen', () => {
+  for (const text of ['hazme un wallpaper para celular de goku', 'crea un fondo de pantalla para mi teléfono', 'una imagen para el móvil']) {
+    assert.equal(directive.detectImageFrame(text).frame, '9:16', text);
+  }
+  for (const text of ['crea un wallpaper de escritorio de un bosque', 'un fondo de pantalla para mi laptop']) {
+    assert.equal(directive.detectImageFrame(text).frame, '16:9', text);
+  }
+  assert.equal(directive.detectImageFrame('crea una imagen de una persona usando su celular'), null);
+});
+
 test('detectImageFrame: no shape described → null', () => {
   assert.equal(directive.detectImageFrame('creame una imagen de un perro'), null);
   assert.equal(directive.detectImageFrame(''), null);
@@ -55,6 +65,8 @@ test('detectImageCount covers digits, words, pairs and "varias"', () => {
   assert.equal(directive.detectImageCount('un par de imágenes'), 2);
   assert.equal(directive.detectImageCount('hazme varias imágenes de gatos'), 3);
   assert.equal(directive.detectImageCount('créame una imagen de un gato'), null);
+  assert.equal(directive.detectImageCount('crea una imagen de varias personas en la playa'), null);
+  assert.equal(directive.detectImageCount('crea 12 imágenes de un gato'), 5, 'what the route makes at once');
 });
 
 test('detectImageStyle + detectImageType', () => {

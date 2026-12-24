@@ -4,6 +4,7 @@ const ocrEngine = require('./ocr-engine');
 const outputFormat = require('./output-format-contract');
 const { cleanExtractedDocumentText } = require('./document-report-scaffolding');
 const { queryFocusedExcerpt } = require('./rag/document-retrieval');
+const { wantsPicture } = require('./media/media-request');
 const {
   MAX_SIMULTANEOUS_DOCUMENTS,
 } = require('../config/document-batch-limits');
@@ -875,12 +876,13 @@ function looksLikeDocumentFollowupQuestion(text) {
 }
 
 // Earlier IMAGES are only re-used when the message is actually about them
-// («la imagen», «la foto», «el ejercicio de arriba», «resuélvelo»).
+// («la imagen», «la foto», «el ejercicio de arriba», «resuélvelo»), not when
+// it asks for one («crea un afiche con una foto de un volcán»).
 const IMAGE_REFERENCE_RE = /\b(imagen(es)?|foto(s|graf[ií]a)?|captura|screenshot|pantallazo|dibujo|gr[aá]fico|diagrama|ejercicio|problema|ecuaci[oó]n|f[oó]rmula|la de arriba|el de arriba|anterior)\b|\bresu[eé]lve(lo|la|los|las)\b|\b(image|photo|picture)\b/i;
 
 function looksLikeImageFollowupQuestion(text) {
   const raw = String(text || '').trim().toLowerCase();
-  if (!raw || raw.length > 400) return false;
+  if (!raw || raw.length > 400 || wantsPicture(raw)) return false;
   return IMAGE_REFERENCE_RE.test(raw);
 }
 
@@ -1157,6 +1159,9 @@ async function buildUploadedFileContext(prisma, {
   // pass 0 (the pixels go to the vision model); agent paths keep the bounded
   // default instead of re-running OCR themselves.
   imageTextWaitMs,
+  // Called with { complete }: true only when the string holds, for EVERY id,
+  // the file's whole text or the passages retrieved for this question.
+  onCoverage = null,
 } = {}) {
   const ids = uniqueFileIds(Array.isArray(fileIds) ? fileIds : []);
   if (ids.length === 0) return '';
@@ -1189,6 +1194,7 @@ async function buildUploadedFileContext(prisma, {
     ].join('\n');
   }
 
+  let complete = withText.length === ids.length;
   const bulkBatch = withText.length >= BULK_CONTEXT_THRESHOLD;
   const bibliographyRequest = isBibliographyRequest(query);
   // Account for every file header and separator before assigning excerpts.
@@ -1248,6 +1254,7 @@ async function buildUploadedFileContext(prisma, {
     // retrieval errors keep the existing fallback path.
     if (retrieval.searched && !evidence.length && !synthesisRequest
       && !bibliographyRequest && !isExactDocumentExtractionQuestion(query)) {
+      complete = false;
       const note = '[No se encontró evidencia para esta pregunta en los fragmentos disponibles del archivo. No atribuyas una respuesta a este archivo.]';
       return `${headers[index]}\n${note.slice(0, perFileBudget)}`;
     }
@@ -1295,6 +1302,7 @@ async function buildUploadedFileContext(prisma, {
         : perFileBudget < 160
           ? queryFocusedExcerpt(effectiveDocumentText, query, perFileBudget)
           : buildBalancedExcerpt(effectiveDocumentText, perFileBudget, query);
+    if (!effectiveEvidence.length && effectiveDocumentText.length > selectedText.length) complete = false;
     const clipped = effectiveEvidence.length
       ? evidenceNote
       : effectiveDocumentText.length > selectedText.length
@@ -1332,6 +1340,7 @@ async function buildUploadedFileContext(prisma, {
     return `${headers[index]}\n${body}`;
   });
 
+  if (typeof onCoverage === 'function') onCoverage({ complete });
   const folderTreeBlock = hasFolderHierarchy
     ? [
       `Estructura completa de la carpeta adjunta (${enrichedRows.length} archivos, incluyendo subcarpetas y campos):`,

@@ -6,7 +6,7 @@ import path from "node:path"
 const source = (rel: string) => fs.readFileSync(path.join(process.cwd(), rel), "utf8")
 
 /**
- * Sidebar «··· Más» under Empresas opens Video / Voz / Imagen / Música; picking
+ * Sidebar «··· Más» under Empresas opens Video / Voz / Música; picking
  * one starts a fresh chat with that composer mode selected.
  */
 describe("sidebar «Más» media launcher", () => {
@@ -33,7 +33,7 @@ describe("sidebar «Más» media launcher", () => {
     const apply = chat.indexOf("if (!pendingMediaLaunch) return;")
     assert.ok(reset > 0 && apply > reset, "apply effect declared after the reset listener")
     const body = chat.slice(apply, apply + 900)
-    for (const setter of ["setIsImageGenerationActive(true)", "setIsVideoGenerationActive(true)", "setIsVoiceGenerationActive(true)", "setIsMusicGenerationActive(true)"]) {
+    for (const setter of ["setIsVideoGenerationActive(true)", "setIsVoiceGenerationActive(true)", "setIsMusicGenerationActive(true)"]) {
       assert.ok(body.includes(setter), setter)
     }
   })

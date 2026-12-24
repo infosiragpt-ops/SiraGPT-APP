@@ -5,6 +5,18 @@ import * as ScrollAreaPrimitive from "@radix-ui/react-scroll-area"
 
 import { cn } from "@/lib/utils"
 
+/**
+ * Radix's Viewport carries a <style> tag, and React writes that tag again each
+ * time the Viewport renders. A written <style> makes the browser restyle the
+ * WHOLE page: in Safari, a chat with formulas froze for seconds on every key
+ * typed in the composer. So the Viewport renders once, and the children reach
+ * the page through a context instead of through the Viewport's props.
+ */
+const ScrollAreaChildren = React.createContext<React.ReactNode>(null)
+const ScrollAreaContent = () => <>{React.useContext(ScrollAreaChildren)}</>
+const scrollAreaContent = <ScrollAreaContent />
+const StableViewport = React.memo(ScrollAreaPrimitive.Viewport)
+
 const ScrollArea = React.forwardRef<
   React.ElementRef<typeof ScrollAreaPrimitive.Root>,
   React.ComponentPropsWithoutRef<typeof ScrollAreaPrimitive.Root> & {
@@ -12,7 +24,9 @@ const ScrollArea = React.forwardRef<
   }
 >(({ className, children, viewportRef, ...props }, ref) => (
   <ScrollAreaPrimitive.Root ref={ref} className={cn("relative w-full overflow-hidden", className)} {...props}>
-    <ScrollAreaPrimitive.Viewport ref={viewportRef} className="h-full w-full rounded-[inherit]">{children}</ScrollAreaPrimitive.Viewport>
+    <ScrollAreaChildren.Provider value={children}>
+      <StableViewport ref={viewportRef} className="h-full w-full rounded-[inherit]">{scrollAreaContent}</StableViewport>
+    </ScrollAreaChildren.Provider>
     <ScrollBar />
     <ScrollAreaPrimitive.Corner />
   </ScrollAreaPrimitive.Root>

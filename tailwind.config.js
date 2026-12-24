@@ -16,6 +16,30 @@ const monochromePalettes = Object.fromEntries(
   MONOCHROME_PALETTES.map((name) => [name, tailwindColors.neutral]),
 )
 
+// The typography plugin excludes `.not-prose` in each of its rules, with
+// `:not(:where([class~="not-prose"],[class~="not-prose"] *))`. The app never
+// uses that class, and to check it Safari walks up from every element of an
+// answer for every rule: with formulas on the page, one restyle took 8-10 s
+// instead of 1-2 s. The rules are the same without it (its specificity is 0).
+const proseTypography = require("@tailwindcss/typography")()
+const NOT_PROSE_EXCLUSION = /:not\(:where\(\[class~="not-prose"\],\s*\[class~="not-prose"\] \*\)\)/g
+const withoutNotProse = (rules) => {
+  if (typeof rules === "string") return rules.replace(NOT_PROSE_EXCLUSION, "")
+  if (Array.isArray(rules)) return rules.map(withoutNotProse)
+  if (!rules || typeof rules !== "object") return rules
+  return Object.fromEntries(Object.entries(rules).map(
+    ([selector, value]) => [withoutNotProse(selector), withoutNotProse(value)],
+  ))
+}
+const typography = {
+  ...proseTypography,
+  handler: (api) => proseTypography.handler({
+    ...api,
+    addComponents: (rules, options) => api.addComponents(withoutNotProse(rules), options),
+    addVariant: (name, selector) => api.addVariant(name, withoutNotProse(selector)),
+  }),
+}
+
 module.exports = {
   darkMode: ["class"],
   content: [
@@ -218,7 +242,7 @@ module.exports = {
     },
   },
   plugins: [require("tailwindcss-animate"),
-  require('@tailwindcss/typography'),
+  typography,
   require('tailwind-scrollbar'),
   ],
 }

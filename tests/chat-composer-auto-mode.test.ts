@@ -46,6 +46,17 @@ describe("composer auto mode — deterministic intent → tool chip", () => {
     assert.equal(voice.cleanedPrompt, "Había una vez un reino lejano.")
   })
 
+  it("takes a picture with music or a podcast in it for a picture, and homework about them for text", () => {
+    for (const prompt of ["crea una imagen de un gato cantando una cancion", "crea una imagen de una banda tocando musica", "hazme un logo para mi podcast"]) {
+      assert.equal(mode(prompt), "image", prompt)
+    }
+    for (const prompt of [
+      "dame un resumen del audio", "hazme un speech de ventas", "crea un guion para mi podcast", "crea una app de musica",
+      "crea una animacion en css", "quiero ver un video de como sumar fracciones", "quiero aprender musica", "haz una lista de canciones de los 80",
+    ]) assert.equal(mode(prompt), null, prompt)
+    assert.ok(!["music", "voice"].includes(String(mode("haz un ensayo sobre la musica criolla"))))
+  })
+
   it("keeps lyrics, opinions and advice on plain chat", () => {
     assert.equal(mode("escribe la letra de una canción sobre el mar"), null)
     assert.equal(mode("dame tu voz sobre este tema"), null)
@@ -108,7 +119,7 @@ describe("composer auto mode — deterministic intent → tool chip", () => {
 
   it("exposes the settings extractors", () => {
     assert.equal(__test.extractImageCount("dame cuatro versiones"), 4)
-    assert.equal(__test.extractImageCount("dame 12 imagenes"), 4, "clamped to the picker maximum")
+    assert.equal(__test.extractImageCount("dame 12 imagenes"), 5, "what the server makes at once")
     assert.equal(__test.extractMusicDuration("una pista de 45 segundos"), 45)
     assert.equal(__test.cleanVoicePrompt("Lee este texto: buenas noches a todos"), "buenas noches a todos")
   })

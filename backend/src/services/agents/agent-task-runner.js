@@ -158,18 +158,20 @@ const ATTACHMENT_READING_TOOLS = Object.freeze(['docintel_analyze', 'docintel_re
  * pude verificar que se haya completado lo solicitado». Every other gate (web
  * sources, files to deliver, tests) keeps blocking.
  */
-function createFinalizeGuard({ validate = validateAgentTaskFinalize, attachedText = '', ...gates }) {
-  const hasAttachedText = countUsefulWords(attachedText) >= DEFAULT_THIN_THRESHOLD;
+function createFinalizeGuard({ validate = validateAgentTaskFinalize, attachmentsInPrompt = false, ...gates }) {
   let sentBackToRead = false;
   return ({ steps, unavailableTools = [] }) => {
     const guard = validate({ ...gates, steps, unavailableTools });
-    if (guard?.ok === true || !hasAttachedText) return guard;
+    if (guard?.ok === true) return guard;
     const missing = Array.isArray(guard?.missingTools) ? guard.missingTools : [];
     if (!missing.length || !missing.every((tool) => ATTACHMENT_READING_TOOLS.includes(tool))) return guard;
     if (!sentBackToRead) {
       sentBackToRead = true;
       return guard;
     }
+    const looked = steps.some((step) => (step?.actions || []).some((action) => ATTACHMENT_READING_TOOLS.includes(action?.tool)
+      && action.observation && !action.observation.error && action.observation.ok !== false));
+    if (attachmentsInPrompt !== true && !looked) return guard;
     return validate({ ...gates, steps, unavailableTools: [...unavailableTools, ...ATTACHMENT_READING_TOOLS] });
   };
 }
@@ -2877,7 +2879,9 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
     }
     task.companionAttachments = companionAttachments;
   }
+  let attachmentsInPrompt = false;
   const loadAttachmentContext = () => buildUploadedFileContext(prisma, {
+    onCoverage: ({ complete }) => { attachmentsInPrompt = complete === true; },
     userId: user.id,
     fileIds: files,
     fileMetadata,
@@ -5223,7 +5227,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
         finalizeProfile,
         openclawRuntimeProfile,
         taskPlan,
-        attachedText: hasAttachedFiles ? uploadedFileContext : '',
+        attachmentsInPrompt: hasAttachedFiles && attachmentsInPrompt,
       }),
       onCompact: ({ step, removedMessages, chars }) => {
         try { console.log(`[agent-task-runner] trace compacted at step ${step}: -${removedMessages} msgs, ${chars} chars (task ${taskId})`); } catch (_) {}

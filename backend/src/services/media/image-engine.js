@@ -623,7 +623,7 @@ async function generateImage(spec = {}) {
     }
   }
 
-  return { ok: false, code: 'E_PROVIDER', error: 'No se pudo generar con el modelo seleccionado. Reintenta o elige otro modelo.', attempts };
+  return { ok: false, code: 'E_PROVIDER', error: 'No se pudo crear la imagen. Reintenta o descríbela de otra manera.', attempts };
 }
 
 // ── Edit adapters ─────────────────────────────────────────────────────────
@@ -801,8 +801,8 @@ async function editImage(spec = {}) {
 
   const route = resolveEditRoute(spec);
   if (!route) return { ok: false, code: 'NO_PROVIDER', error: 'No hay un modelo de edición disponible.', attempts: [] };
-  if (spec.background === 'transparent' && !canEditImage(spec)) return { ok: false, code: 'E_PARAMS', error: 'El modelo seleccionado no admite transparencia real. Elige un modelo de edición compatible.', attempts: [] };
-  if (!canEditImage(spec)) return { ok: false, code: 'image_edit_unsupported', error: 'El modelo seleccionado no permite esta edición. Elige un modelo compatible.', attempts: [] };
+  if (spec.background === 'transparent' && !canEditImage(spec)) return { ok: false, code: 'E_PARAMS', error: 'El modelo de imagen disponible ahora no admite transparencia real.', attempts: [] };
+  if (!canEditImage(spec)) return { ok: false, code: 'image_edit_unsupported', error: 'El modelo de imagen disponible ahora no permite esta edición.', attempts: [] };
   const plan = [route];
   const n = Math.min(Math.max(Number.parseInt(spec.n, 10) || 1, 1), MAX_IMAGES_PER_REQUEST);
 
@@ -859,11 +859,11 @@ async function editImage(spec = {}) {
     return {
       ok: false,
       code: 'NO_PROVIDER',
-      error: 'El modelo seleccionado no está disponible. Reintenta o elige otro modelo.',
+      error: 'El modelo de edición de imágenes no está disponible ahora. Inténtalo más tarde.',
       attempts,
     };
   }
-  return { ok: false, code: 'E_PROVIDER', error: 'No se pudo editar con el modelo seleccionado. Reintenta o elige otro modelo.', attempts };
+  return { ok: false, code: 'E_PROVIDER', error: 'No se pudo editar la imagen. Reintenta o describe el cambio de otra manera.', attempts };
 }
 
 // Every generation/edit leaves one structured line in Admin → Logs →

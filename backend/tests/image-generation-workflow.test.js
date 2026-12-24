@@ -18,6 +18,7 @@ const { resolveImageSource } = require('../src/services/media/image-source');
 const { prepareEditCanvas, finishEditCanvas } = require('../src/services/media/image-edit-canvas');
 const { classifyImageGenError } = require('../src/services/image-error-classifier');
 const { checkPaidTokenCap } = require('../src/services/plan-quota');
+const { streamControlKey } = require('../src/services/ai/stream-control');
 const routeFile = path.resolve(__dirname, '../src/routes/ai.js');
 const routeSource = fsSync.readFileSync(routeFile, 'utf8');
 const routeStart = routeSource.indexOf("router.post(\n  '/generate-image',");
@@ -26,7 +27,7 @@ const fixtureDir = fs.mkdtemp(path.join(os.tmpdir(), 'image-handler-'));
 after(async () => fs.rm(await fixtureDir, { recursive: true, force: true }));
 const image = (color, width = 8, height = 4) => sharp({ create: { width, height, channels: 4, background: color } }).png().toBuffer();
 
-async function harness({ source = true, chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null } = {}) {
+async function harness({ source = true, catalog = [], chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null, refuse = {} } = {}) {
   const sourceBytes = await image('#de2070'); const outputBytes = await image('#1040fa');
   const dir = await fixtureDir;
   const sourcePath = path.join(dir, 'source.png'); await fs.writeFile(sourcePath, sourceBytes);
@@ -64,19 +65,22 @@ async function harness({ source = true, chatOwned = true, editable = true, state
         return { id: `message-${calls.messages.length}` };
       },
     },
-    aiModel: { findUnique: async ({ where } = {}) => ({ name: where?.name || 'gpt-image-2', provider: editable ? 'OpenAI' : 'Fal', isActive: true, type: 'IMAGE' }) },
+    aiModel: { findMany: async () => catalog, findUnique: async ({ where } = {}) => ({ name: where?.name || 'gpt-image-2', provider: editable ? 'OpenAI' : 'Fal', isActive: true, type: 'IMAGE' }) },
   };
   let handler;
+  const streamControllers = new Map();
   const chain = new Proxy(() => {}, { get: () => () => chain });
   const context = {
     router: { post: (_path, ...args) => { handler = args.at(-1); } },
     body: () => chain, authenticateToken: () => {}, requirePaidPlan: () => () => {},
     validationResult: () => ({ isEmpty: () => true }),
+    streamControllers, streamControlKey,
     require: createRequire(routeFile), Buffer, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     console: { log() {}, warn() {}, error() {} },
     honorPickerModel: (model, { provider }) => ({ model, provider }), isGrokImageModelName: () => false,
     normalizeImageAspectRatio: (ratio) => ratio || '1:1', normalizeImageQuality: (quality) => quality || '2K', normalizeImageCount: (count) => Number(count) || 1,
     promptWithImageAspectRatio: (prompt) => prompt, imageGenerationSizeFor: () => '1024x1024',
+    modelSyncService: { ensureStaticCatalogModels: async () => [], STATIC_CATALOG_MEMO_MS: 0 },
     checkPaidTokenCap, prisma, resolveImageOperation, resolveImageSource, prepareEditCanvas, finishEditCanvas,
     ADMIN_MANAGED_IMAGE_MODEL_NAMES: new Set(), isActiveGrokImageModel: () => false,
     isVerifiedChatImageModelName: () => true, normalizeCatalogModelType: () => ({ type: 'IMAGE' }),
@@ -87,11 +91,13 @@ async function harness({ source = true, chatOwned = true, editable = true, state
       canEditImage: (spec) => editable && (!spec.background || spec.provider === 'openai'),
       generateImage: async (spec) => {
         calls.generate.push(spec);
+        if (refuse[spec.model]) return { ok: false, error: refuse[spec.model], code: 'PROVIDER_ERROR', attempts: [{ provider: spec.provider, model: spec.model, error: refuse[spec.model] }] };
         const bytes = await sizedBytesFor(spec.aspectRatio, '#92400e');
         return { ok: true, images: [{ b64: bytes.toString('base64') }], model: spec.model, provider: spec.provider || 'openai' };
       },
       editImage: async (spec) => {
         calls.edit.push(spec);
+        if (refuse[spec.model]) return { ok: false, error: refuse[spec.model], code: 'PROVIDER_ERROR', attempts: [{ provider: spec.provider, model: spec.model, error: refuse[spec.model] }] };
         const bytes = await sizedBytesFor(spec.aspectRatio, '#38bdf8');
         return { ok: true, images: Array.from({ length: spec.n }, () => ({ b64: bytes.toString('base64') })), model: spec.model, provider: spec.provider || 'openai' };
       },
@@ -108,6 +114,7 @@ async function harness({ source = true, chatOwned = true, editable = true, state
       return { imageUrl: `/uploads/images/${fileId}.png`, fileId, width, height };
     },
     recordApiUsage: async () => ({}), usagePayloadFor: () => ({}), classifyImageGenError,
+    isImageAuthFailure: () => false, imageAuthFallbackEnabled: () => false,
     // «Fallos de respuesta» hooks (turn-failures) — advisory, stubbed here.
     turnFailures: { recordGenerationFailure: async () => ({}), recordBlankImagesIfAny: async () => false },
     IMAGE_ASPECT_RATIOS: { '1:1': {}, '3:4': {}, '16:9': {}, '9:16': {} },
@@ -123,7 +130,7 @@ async function harness({ source = true, chatOwned = true, editable = true, state
     await handler({ body: { prompt: 'edit', chatId: 'chat', provider: 'OpenAI', model: 'gpt-image-2', ...body }, user: { id: 'owner', ...user } }, res);
     return res;
   }
-  return { request, calls, sourceBytes };
+  return { request, calls, sourceBytes, streamControllers };
 }
 
 test('canonical route uses the same beach for vertical follow-up and stores linked versions', async () => {
@@ -138,6 +145,110 @@ test('canonical route uses the same beach for vertical follow-up and stores link
   const kept = await sharp(calls.saves[0].buffer).extract({ left: Math.floor((file.width - 8) / 2), top: Math.floor((file.height - 4) / 2), width: 8, height: 4 }).raw().toBuffer();
   assert.deepEqual(kept, await sharp(sourceBytes).raw().toBuffer());
   assert.equal(JSON.parse(calls.messages[1].files)[0].parentFileId, 'beach');
+});
+
+// Nobody picks an image model on screen: the browser sends the words alone.
+test('a request without a model is drawn by the active one, and an edit by one that edits', async () => {
+  const catalog = [
+    { id: 'a', name: 'fal-ai/flux-pro/v1.1', provider: 'Fal', type: 'IMAGE', isActive: true },
+    { id: 'b', name: 'gpt-image-2', provider: 'OpenAI', type: 'IMAGE', isActive: true },
+  ];
+  const saved = { FAL_KEY: process.env.FAL_KEY, OPENAI_API_KEY: process.env.OPENAI_API_KEY };
+  Object.assign(process.env, { FAL_KEY: 'test-fal-key', OPENAI_API_KEY: 'sk-test' });
+  try {
+    const { request, calls } = await harness({ catalog });
+    const words = { provider: undefined, model: undefined };
+    const drawn = await request({ ...words, prompt: 'crea una imagen de un dragón' });
+    assert.ok(!drawn.body.error, drawn.body.error);
+    assert.equal(calls.generate.at(-1).model, 'fal-ai/flux-pro/v1.1');
+    assert.equal(JSON.parse(calls.messages.at(-1).files)[0].model, 'fal-ai/flux-pro/v1.1');
+    const edited = await request({ ...words, prompt: 'ponle un sombrero' });
+    assert.ok(!edited.body.error, edited.body.error);
+    assert.equal(calls.edit.at(-1).model, 'gpt-image-2');
+  } finally {
+    for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+});
+
+// Luis, 2026-12-23: without a selector on screen, a provider out of credit
+// must not leave the person without the picture.
+test('the next active model draws when the first one has no credit; a named model never changes', async (t) => {
+  const billing = require('../src/services/ai/billing-failover');
+  const { _resting } = require('../src/services/media/active-image-model');
+  const saved = { FAL_KEY: process.env.FAL_KEY, OPENAI_API_KEY: process.env.OPENAI_API_KEY };
+  const forget = () => { billing.__resetForTests(); _resting.clear(); };
+  Object.assign(process.env, { FAL_KEY: 'test-fal-key', OPENAI_API_KEY: 'sk-test' });
+  t.after(() => {
+    forget();
+    for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  });
+  const catalog = [
+    { id: 'a', name: 'fal-ai/flux-pro/v1.1', provider: 'Fal', type: 'IMAGE', isActive: true },
+    { id: 'b', name: 'gpt-image-2', provider: 'OpenAI', type: 'IMAGE', isActive: true },
+  ];
+  const refuse = { 'fal-ai/flux-pro/v1.1': '403 User is locked. Reason: Exhausted balance.' };
+  const draw = { provider: undefined, model: undefined, prompt: 'crea una imagen de un dragón' };
+
+  const { request, calls } = await harness({ catalog, refuse });
+  const drawn = await request(draw);
+  assert.ok(!drawn.body.error, drawn.body.error);
+  assert.deepEqual(calls.generate.map(({ model }) => model), ['fal-ai/flux-pro/v1.1', 'gpt-image-2']);
+  assert.equal(drawn.body.files[0].model, 'gpt-image-2', 'the picture names the model that drew it');
+  assert.equal(JSON.parse(calls.messages.at(-1).files)[0].model, 'gpt-image-2');
+  assert.equal(calls.saves.length, 1);
+
+  forget();
+  const named = await harness({ catalog, refuse });
+  const failed = await named.request({ provider: 'Fal', model: 'fal-ai/flux-pro/v1.1', prompt: draw.prompt });
+  assert.ok(failed.body.error);
+  assert.deepEqual(named.calls.generate.map(({ model }) => model), ['fal-ai/flux-pro/v1.1']);
+
+  // The words of the person were refused: another provider is not asked to draw them.
+  forget();
+  const unsafe = await harness({ catalog, refuse: { 'fal-ai/flux-pro/v1.1': '400 Your request was rejected by the safety system' } });
+  assert.ok((await unsafe.request(draw)).body.error);
+  assert.equal(unsafe.calls.generate.length, 1);
+
+  // Nobody left: the message explains it without asking to pick another model.
+  forget();
+  const nobody = await harness({ catalog, refuse: { ...refuse, 'gpt-image-2': '429 insufficient_quota: You exceeded your current quota' } });
+  const { body } = await nobody.request(draw);
+  assert.ok(body.error);
+  assert.doesNotMatch(body.error, /elige otro|selector/i);
+  assert.equal(nobody.calls.generate.length, 2);
+});
+
+test('without an active image model the request says so and charges nothing', async () => {
+  const { request, calls } = await harness();
+  const res = await request({ provider: undefined, model: undefined, prompt: 'crea una imagen de un dragón' });
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, 'image_model_unavailable');
+  assert.equal(calls.generate.length + calls.edit.length + calls.messages.length, 0);
+});
+
+test('a picture the chat drew inside an answer is changed by its artifact id, only by its owner', async (t) => {
+  const id = 'abcdef123456'; const drawn = await image('#22aa44', 12, 12);
+  const previous = process.env.AGENT_ARTIFACT_DIR;
+  const dir = process.env.AGENT_ARTIFACT_DIR = path.join(await fixtureDir, 'drawn');
+  t.after(() => { if (previous === undefined) delete process.env.AGENT_ARTIFACT_DIR; else process.env.AGENT_ARTIFACT_DIR = previous; });
+  const ownedBy = async (ownerUserId) => {
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, `${id}-image_abcdef12.png`), drawn);
+    await fs.writeFile(path.join(dir, `${id}.json`), JSON.stringify({ id, ownerUserId, filename: 'image_abcdef12.png', mime: 'image/png', storedRelPath: `${id}-image_abcdef12.png` }));
+  };
+  const change = { operation: 'edit', fileId: `artifact:${id}`, prompt: 'ahora en azul' };
+  await ownedBy('owner');
+  const mine = await harness({ history: [{ role: 'ASSISTANT', content: `![Un sol](/api/agent/artifact/${id}?name=image_abcdef12.png)`, files: null }] });
+  const res = await mine.request(change);
+  assert.equal(res.statusCode, 200); assert.ok(!res.body.error, res.body.error);
+  assert.equal(mine.calls.generate.length, 0); assert.equal(mine.calls.edit.length, 1);
+  assert.deepEqual(mine.calls.edit[0].imageBuffer, drawn);
+  assert.equal(res.body.files[0].parentFileId, `artifact:${id}`);
+  await ownedBy('somebody');
+  const theirs = await harness({ history: [] });
+  const refused = await theirs.request(change);
+  assert.equal(refused.body.code, 'image_source_required');
+  assert.equal(theirs.calls.edit.length + theirs.calls.generate.length, 0, 'nor is another picture changed in its place');
 });
 
 test('canonical new generation does not inherit an image from history', async () => {
@@ -256,6 +367,60 @@ test('a previous-image cue makes the chat image the canvas and the attachment a 
   assert.equal(res.body.files[0].parentFileId, 'beach');
 });
 
+// What the composer sends once the model has read «edit»: the upload, by its
+// order, with the operation. The words still say which picture is edited.
+test('composer: an edit of the previous picture with a logo attached works on that picture, and one of the photo on the photo', async () => {
+  for (const [prompt, canvas, references] of [
+    ['integra este logo en la imagen anterior', 'beach', 1], ['coloca este logo en la imagen que generaste', 'beach', 1],
+    ['la imagen anterior pero con este logo', 'beach', 1], ['cambia el logo de la imagen anterior por este', 'beach', 1],
+    ['ponle a esta foto un sombrero al gato', 'logo', 0], ['ponle este logo a la camiseta', 'logo', 0],
+    ['ponle a esta foto el fondo de la imagen anterior', 'logo', 0], ['hazla en blanco y negro', 'logo', 0],
+  ]) {
+    const { request, calls } = await harness({ references: ['logo'] });
+    const res = await request({ prompt, operation: 'edit', fileId: 'logo', referenceFileIds: ['logo'] });
+    assert.ok(!res.body.error, `${prompt}: ${res.body.error}`);
+    assert.equal(res.body.files[0].parentFileId, canvas, prompt);
+    assert.equal(calls.edit[0].referenceImages.length, references, prompt);
+  }
+  // A reply names its picture: nothing in the words moves it.
+  const { request } = await harness({ references: ['logo'] });
+  const res = await request({ prompt: 'integra el logo de la imagen anterior', operation: 'edit', fileId: 'logo', referenceFileIds: ['logo'], replyToImage: true });
+  assert.equal(res.body.files[0].parentFileId, 'logo');
+});
+
+test('composer: two pictures attached with «edit» are still arranged by the words', async () => {
+  const { request } = await harness({ source: false, references: ['logo', 'foto'] });
+  const res = await request({ prompt: 'ponle este logo a la foto', operation: 'edit', fileId: 'logo', referenceFileIds: ['logo', 'foto'] });
+  assert.equal(res.body.files[0].parentFileId, 'foto');
+});
+
+test('without an editing model the person\'s own photo is never replaced by an invented one', async () => {
+  const own = await harness({ source: false, references: ['yo'], editable: false });
+  const res = await own.request({ prompt: 'ponle un sombrero', operation: 'edit', fileId: 'yo', replyToImage: true });
+  assert.equal(res.body.code, 'image_edit_unsupported');
+  assert.equal(own.calls.generate.length + own.calls.edit.length, 0); assert.equal(own.calls.messages.filter(({ role }) => role === 'ASSISTANT').length, own.calls.saves.length);
+  // What was drawn here can be drawn again from its description.
+  const drawn = await harness({ editable: false });
+  const again = await drawn.request({ prompt: 'ponle un sombrero', operation: 'edit', fileId: 'beach', replyToImage: true });
+  assert.ok(!again.body.error, again.body.error); assert.equal(drawn.calls.generate.length, 1);
+});
+
+test('Stop ends the drawing on the server: nothing is saved, and a later Stop finds nothing to end', async () => {
+  const { request, calls, streamControllers } = await harness({ catalog: [] });
+  const key = streamControlKey('owner', 'drawing-1', 'chat', 'image');
+  const original = Map.prototype.set;
+  streamControllers.set = function set(name, controller) {
+    original.call(this, name, controller);
+    controller.__siraStopReason = 'user_stop';
+    controller.abort();
+    return this;
+  };
+  const res = await request({ prompt: 'dibuja un gato', operation: 'generate', streamId: 'drawing-1' });
+  assert.equal(res.writableEnded, true);
+  assert.equal(calls.generate.length, 0); assert.equal(calls.saves.length, 0); assert.equal(calls.messages.length, 0);
+  assert.equal(streamControllers.has(key), false);
+});
+
 test('an upload without a stored aspect ratio keeps its own frame instead of the picker default', async () => {
   const { request, calls } = await harness({ sourceAspect: null });
   const res = await request({ operation: 'edit', fileId: 'beach', prompt: 'cambia el fondo a azul' });
@@ -365,6 +530,24 @@ test('composer Image RAG: PDF attached with Imágenes chip grounds generation in
   assert.equal(res.body.files[0].ragGrounded, true);
   assert.equal(res.body.files[0].ragArchetype, 'commercial_product_studio');
   assert.deepEqual(JSON.parse(calls.messages[0].files).map((f) => f.id), ['brand-pdf']);
+});
+
+test('a new picture about a document is drawn from it, also when the model of the turn already said «draw»', async () => {
+  const documents = { 'brand-pdf': { originalName: 'manual-marca.pdf', extractedText: 'Perfume Solaris: frasco octogonal en vidrio esmerilado, paleta corporativa #0F172A y #38BDF8.' } };
+  for (const operation of ['generate', undefined]) {
+    // The chat has an earlier picture: with a document sent, it is not the one to change.
+    const { request, calls } = await harness({ documents });
+    const res = await request({ operation, prompt: 'haz una imagen de portada con los colores del documento', fileId: 'brand-pdf', referenceFileIds: ['brand-pdf'] });
+    assert.ok(!res.body.error, res.body.error);
+    assert.deepEqual([calls.generate.length, calls.edit.length], [1, 0], String(operation));
+    assert.match(calls.generate[0].prompt, /#0F172A, #38BDF8/);
+  }
+  // Unless the words name the earlier picture.
+  const { request, calls } = await harness({ documents });
+  const res = await request({ prompt: 'ponle a la imagen anterior los colores del documento', fileId: 'brand-pdf', referenceFileIds: ['brand-pdf'] });
+  assert.ok(!res.body.error, res.body.error);
+  assert.deepEqual([calls.generate.length, calls.edit.length], [0, 1]);
+  assert.equal(res.body.files[0].parentFileId, 'beach');
 });
 
 test('composer Image RAG: PDF + photo attached together edits the photo grounded with the PDF brand palette', async () => {

@@ -132,11 +132,51 @@ test('everyday wordings of Word / Excel / PDF requests claim the runner with the
   }
 });
 
+test('the deck or the Word the chat already has is restyled; without one, the same words ask for a new one', () => {
+  for (const [phrase, format] of [
+    ['hacer las diapositivas con fondo azul', 'pptx'], ['puedes hacer la presentacion con fondo blanco', 'pptx'], ['hacer la ppt de la celula con fondo azul', 'pptx'], ['ppt de la celula ponle fondo azul', 'pptx'], ['ppt de la celula ponle imagenes', 'pptx'],
+    ['hacer la ppt con menos texto', 'pptx'], ['hacer el word con letra arial 12', 'docx'], ['hacer el word con normas apa 7', 'docx'],
+  ]) {
+    assert.equal(agentRunner.isCreateDocumentRequest(phrase, [format]), false, phrase);
+    assert.equal(agentRunner.isCreateDocumentRequest(phrase), true, `a new one: ${phrase}`);
+    assert.equal(agentRunner.isCreateDocumentRequest(phrase, [format === 'pptx' ? 'docx' : 'pptx']), true, `from the other file: ${phrase}`);
+  }
+});
+
+test('advice, code and a complaint are not requests for a new document', () => {
+  for (const phrase of [
+    'ppt de la celula no abre', 'ppt de la celula salio vacia', 'ppt de la celula donde esta',
+    // an answer first
+    'quiero hacer una ppt de la celula, dame ideas', 'necesito hacer una ppt sobre bullying, que temas pongo', 'quiero hacer una ppt pero antes dime que temas incluir', 'quiero hacer una ppt y no se por donde empezar',
+    'hacer una presentacion oral de 5 minutos', 'i need to create a presentation, what topics should i choose',
+    // a program that uses the file
+    'crear un programa en python que lea datos en excel', 'crear un script que lea datos en excel', 'necesito hacer un codigo en r para analizar datos en excel',
+  ]) assert.equal(agentRunner.isCreateDocumentRequest(phrase), false, phrase);
+  for (const phrase of ['hacer una ppt de la celula con fondo azul', 'crear una ppt de la celula sin crear graficos', 'me haces una ppt de la celula, por favor no me hagas preguntas', 'nesecito una ppt de la celula', 'hasme una ppt de la celula',
+    'quiero q me hagas una ppt de la celula', 'hacer un programa de actividades en word', 'hacer un codigo de etica en word', 'crear un sistema de inventario en excel', 'crear una ppt que explique paso a paso la fotosintesis']) {
+    assert.equal(agentRunner.isCreateDocumentRequest(phrase), true, phrase);
+  }
+});
+
+test('the format expected is that of the document asked for, not of another one the message mentions', () => {
+  const { requestedOfficeFormat } = require('../src/services/agent-runner/format-intent');
+  const expected = {
+    docx: ['hacer una carta en word para solicitar fecha de presentacion de tesis', 'hacer una carta de presentacion en word', 'crea una carta de presentacion en word', 'hazme un word con el discurso para mi presentacion',
+      'crea un informe en word sobre como usar excel', 'crear una presentación en Word de mi empresa', 'necesito hacer un word con las preguntas que me pueden hacer en mi presentacion'],
+    xlsx: ['hacer un excel con el cronograma de mi presentacion', 'crea una tabla en excel para mi ppt'],
+    pptx: ['hazme una ppt con los datos del excel', 'crea una ppt a partir de este word', 'crear una ppt de la célula'],
+    null: ['hacer un pdf con el guion de mi presentacion', 'crea una presentacion en pdf'],
+  };
+  for (const [format, phrases] of Object.entries(expected)) for (const phrase of phrases) assert.equal(String(requestedOfficeFormat(phrase)), format, phrase);
+});
+
 test('the wording rules stay linear on very long messages', () => {
-  const { isNaturalCreateRequest } = require('../src/services/agent-runner/create-intent');
+  const { isNaturalCreateRequest, requestedCreateFormat, asksForDocumentPart } = require('../src/services/agent-runner/create-intent');
   const started = process.hrtime.bigint();
-  for (const text of ['hola '.repeat(30000), 'quiero '.repeat(30000), `crear un informe ${'en '.repeat(30000)}`, `ppt de ${'la mejora '.repeat(20000)}`, `crear una ${'nuevo '.repeat(20000)}`]) {
+  for (const text of ['hola '.repeat(30000), 'quiero '.repeat(30000), `crear un informe ${'en '.repeat(30000)}`, `ppt de ${'la mejora '.repeat(20000)}`, `crear una ${'nuevo '.repeat(20000)}`, `hacer la ${'ppt con '.repeat(20000)}`]) {
     isNaturalCreateRequest(text);
+    requestedCreateFormat(text);
+    asksForDocumentPart(text);
   }
   const ms = Number(process.hrtime.bigint() - started) / 1e6;
   assert.ok(ms < 2000, `${ms} ms`);

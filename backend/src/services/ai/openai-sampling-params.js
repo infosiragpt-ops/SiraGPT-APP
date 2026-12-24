@@ -134,6 +134,11 @@ function isToolEffortRejection(err) {
 /** Copy of the payload without anything this model is known to reject. */
 function acceptedPayload(payload) {
   const next = stripUnsupportedSampling(payload.model, { ...payload });
+  // The same families take the output cap only as max_completion_tokens.
+  if (isDefaultTemperatureOnlyModel(next.model) && next.max_tokens !== undefined) {
+    if (next.max_completion_tokens === undefined) next.max_completion_tokens = next.max_tokens;
+    delete next.max_tokens;
+  }
   if (carriesFunctionTools(next) && toolsNeedEffortNone(next.model)) next.reasoning_effort = 'none';
   return next;
 }

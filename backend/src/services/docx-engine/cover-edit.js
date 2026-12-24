@@ -8,7 +8,8 @@ const { createDocxSession } = require('./session');
 const { coverRequest } = require('./cover-request');
 
 const PART = 'word/document.xml';
-const compact = (s) => String(s || '').normalize('NFC').replace(/[\s\u00ad]/gu, '');
+// In lower case: «Todo en mayúsculas» prints capitals that the file does not have.
+const compact = (s) => String(s || '').normalize('NFC').toLowerCase().replace(/[\s\u00ad]/gu, '').replace(/\u0627\u0644/g, '\u0644\u0627');
 const BODY_HEADING = /^(?:(?:[ivxlcdm]+|\d+)[.)-]?\s+)?(?:introducci[oó]n|resumen|[ií]ndice|planteamiento del problema|cap[ií]tulo\s+(?:i|1))[.:]?$/iu;
 const noBoundary = 'No pude separar la portada del resto sin arriesgar el contenido. ¿Con qué título empieza la página que debo conservar?';
 const protectedCover = 'La portada contiene elementos protegidos o vinculados a otras páginas. Adjunta una copia editable sin esos vínculos para hacer el cambio.';

@@ -629,3 +629,42 @@ test('natural definite-article and deliverable follow-ups capture recent chat im
     'edit'
   );
 });
+
+test('what the model of the turn read in the message wins over the words', () => {
+  const { isImageMediaRequest } = require('../src/services/agents/media-intent');
+  const kinds = (text, options) => detectMediaIntents(text, options).map(({ tool, confidence }) => `${tool}:${confidence}`);
+  // No word of these names a picture, a draw verb or a change.
+  assert.deepEqual(kinds('cuéntame la leyenda del sol y cómo se vería', { picture: 'both' }), ['generate_image:high']);
+  assert.deepEqual(kinds('escribe feliz día mamá arriba', { picture: 'edit' }), ['edit_image:high']);
+  assert.deepEqual(kinds('hazla vertical', { picture: 'edit', hasRecentImage: true }), ['edit_image:high']);
+  assert.deepEqual(kinds('un perro manejando un taxi', { picture: 'draw' }), ['generate_image:high']);
+  // And these do, but an answer in words was wanted.
+  for (const text of ['mejora la foto de mi perfil, ¿qué me recomiendas?', 'cambia el color del logo', 'crea una imagen de un gato']) {
+    for (const picture of ['about', 'words']) assert.deepEqual(kinds(text, { picture, hasImageAttachment: true }), [], `${picture}: ${text}`);
+  }
+  assert.equal(isImageMediaRequest('¿qué te parece?', { picture: 'edit' }), true);
+  assert.equal(isImageMediaRequest('hazla vertical', { picture: 'about' }), false);
+  // Without a verdict, a question about a picture of the chat makes none.
+  for (const text of ['de la imagen qie te di cual es la respuesta correcta?', 'resuelve el ejercicio de la imagen', '¿qué dice la foto?']) {
+    assert.deepEqual(kinds(text, { hasRecentImage: true }), [], text);
+  }
+  // The verdict is only about pictures.
+  assert.deepEqual(kinds('crea un video de un gato', { picture: 'words' }), ['generate_video:high']);
+});
+
+test('the hint of a picture never replaces the words that were also asked for', () => {
+  const [picture] = detectMediaIntents('explícame qué es un volcán con una imagen', { picture: 'both' });
+  assert.match(buildMediaIntentHint(picture), /también pide algo escrito .* escríbelo completo/);
+});
+
+test('a new picture starts from the one in view only when the words say so', () => {
+  const { startsFromPicture } = require('../src/services/agents/media-intent');
+  for (const text of ['escribe un cuento de un gato y dibuja al gato', 'resuelve el ejercicio y haz una imagen de portada', 'crea un poema del mar y una imagen del mar']) {
+    assert.equal(startsFromPicture(text, 'both'), false, text);
+  }
+  for (const text of ['escribe un post y haz un banner con este logo', 'dime un título y ponle un marco a la foto', 'hazme una portada con esta foto y escribe el texto']) {
+    assert.equal(startsFromPicture(text, 'both'), true, text);
+  }
+  // Without a verdict that asks for a new one, the attached picture is worked on as always.
+  assert.equal(startsFromPicture('dibuja un gato', undefined), true);
+});

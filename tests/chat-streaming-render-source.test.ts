@@ -14,7 +14,7 @@ describe("chat streaming render source contract", () => {
 
     assert.match(
       source,
-      /const lastMessage = messages\[messages\.length - 1\][\s\S]{0,180}const streamingCandidate = isStreaming && isAssistantMessage\(lastMessage\)[\s\S]{0,80}\? lastMessage\s*: null/,
+      /const lastMessage = messages\[messages\.length - 1\][\s\S]{0,260}const streamingCandidate = \(isStreaming \|\| unread\) && isAssistantMessage\(lastMessage\)[\s\S]{0,80}\? lastMessage\s*: null/,
       "only an assistant message may be removed from stable rendering as the streaming candidate"
     )
 

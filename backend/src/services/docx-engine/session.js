@@ -18,29 +18,12 @@ const PART_ORDER = (name) => {
   return 3;
 };
 
-function countStoryParagraphs(xml) {
-  const root = X.scan(xml);
-  let paragraphs = 0;
-  let populated = 0;
-  X.walk(root, (node) => {
-    if (node.name === 'w:p') {
-      paragraphs += 1;
-      if (X.descendants(node, 'w:t').some((t) => X.innerXml(xml, t).trim())) populated += 1;
-    }
-    return true;
-  });
-  return { paragraphs, populated };
-}
-
-const DELETION_OPS = new Set(['delete', 'set_cell', 'set_cells', 'replace_text', 'fill_content_control']);
-
 function createDocxSession(buffer, { filename = 'documento.docx' } = {}) {
   const pkg = openDocxPackage(buffer);
   const models = new Map();
   const changes = [];
   const identities = new Map();
   const counters = new Map();
-  const deletions = new Map();
   let operationCount = 0;
   for (const name of pkg.parts.keys()) identities.set(name, new Map());
   const partNames = [...pkg.parts.keys()].sort((a, b) => PART_ORDER(a) - PART_ORDER(b) || a.localeCompare(b));
@@ -123,7 +106,6 @@ function createDocxSession(buffer, { filename = 'documento.docx' } = {}) {
     parts: new Map([...pkg.parts.values()].map((p) => [p.name, p.xml])),
     identities: new Map([...identities].map(([name, entries]) => [name, new Map([...entries].map(([key, value]) => [key, { ...value }]))])),
     counters: new Map(counters), changes: [...changes],
-    deletions: new Map([...deletions].map(([name, value]) => [name, { ...value }])),
     });
   };
   const restore = (saved) => {
@@ -134,8 +116,6 @@ function createDocxSession(buffer, { filename = 'documento.docx' } = {}) {
     // closed instead of editing a different newly inserted paragraph.
     for (const [key, value] of saved.counters) counters.set(key, Math.max(counters.get(key) || 0, value));
     changes.splice(0, changes.length, ...saved.changes);
-    deletions.clear();
-    for (const [name, value] of saved.deletions || []) deletions.set(name, { ...value });
     models.clear();
   };
 
@@ -307,37 +287,14 @@ function createDocxSession(buffer, { filename = 'documento.docx' } = {}) {
       const saved = snapshot();
       try {
         const recorded = op(session, args || {});
-        const modifiedParts = [...pkg.parts.values()].filter((p) => p.xml !== saved.parts.get(p.name));
-        if (!modifiedParts.length) throw new DocxOpError('La operación no cambió el documento.', 'DOCX_ENGINE_NO_CHANGE');
-        if (DELETION_OPS.has(opName)) {
-          for (const part of modifiedParts) {
-            const beforeCounts = countStoryParagraphs(saved.parts.get(part.name));
-            const afterCounts = countStoryParagraphs(part.xml);
-            const removedParas = Math.max(0, beforeCounts.paragraphs - afterCounts.paragraphs);
-            const removedPopulated = Math.max(0, beforeCounts.populated - afterCounts.populated);
-            if (removedParas > 0 || removedPopulated > 0) {
-              const prev = deletions.get(part.name) || { paragraphs: 0, populated: 0, allowRemovedMarkers: false };
-              deletions.set(part.name, {
-                paragraphs: prev.paragraphs + removedParas,
-                populated: prev.populated + removedPopulated,
-                allowRemovedMarkers: prev.allowRemovedMarkers || opName === 'delete' || removedParas > 0,
-              });
-            }
-          }
-        }
+        const modified = [...pkg.parts.values()].some((p) => p.xml !== saved.parts.get(p.name));
+        if (!modified) throw new DocxOpError('La operación no cambió el documento.', 'DOCX_ENGINE_NO_CHANGE');
         changes.push(...recorded);
         return recorded;
       } catch (error) {
         restore(saved);
         throw error;
       }
-    },
-
-    deletionBudget() {
-      if (!deletions.size) return null;
-      const out = {};
-      for (const [name, value] of deletions) out[name] = { ...value };
-      return out;
     },
 
     changedParts() {

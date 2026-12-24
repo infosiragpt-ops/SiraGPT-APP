@@ -113,7 +113,7 @@ function parseDocxPrecisionRequest(instruction = '') {
   if (paragraph.value) edit.paragraph = paragraph.value;
   if (occurrence.value) edit.occurrence = occurrence.value;
   for (const clause of [...paragraph.clauses, ...occurrence.clauses]) remaining = remaining.replace(clause, ' ');
-  const allClause = /\b(?:todas (?:las )?(?:coincidencias|apariciones|ocurrencias|menciones|veces)|cada coincidencia|replace all)\b/;
+  const allClause = /\b(?:todas (?:las )?(?:coincidencias|apariciones|ocurrencias|menciones|veces)(?: que (?:dice|aparece|salga|sale))?|cada coincidencia|replace all|en (?:todo(?: (?:el|mi|este))?(?: (?:documento|word|docx|archivo|trabajo|informe|texto))?|toda(?: (?:la|mi|esta))? tesis|todas partes|todos lados))\b/;
   if (allClause.test(remaining)) edit.all = true;
   remaining = remaining.replace(allClause, ' ');
   // A single "última aparición" without section scope is a location the

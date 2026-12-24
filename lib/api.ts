@@ -345,7 +345,14 @@ export type SkillsDiscoverResponse = {
 
 export type SkillDetail = ChatSkillSummary & { body: string; enabled?: boolean }
 
-export type GenerateStreamRequest = { provider: string; model: string; prompt: string; chatId?: string; files?: string[], streamId: string, regenerate?: boolean, regenerationAttempt?: number, codingWorkspace?: boolean, workspaceMode?: "chat" | "coding", disableAgentic?: boolean, disableWebSearch?: boolean, codeReviewProjectId?: string, readingExcerpts?: true, enableWebGrounding?: boolean, webGroundingQuery?: string, webSearchMode?: string, reasoningEffort?: string, permission?: string, idempotencyKey?: string, mentionedApps?: string[], pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; skills?: string[]; timeZone?: string }
+/**
+ * What a message wants with a picture: a new one, a change of the one in view,
+ * both a picture and words, words about it, or nothing to do with it.
+ */
+export type PictureIntent = "draw" | "edit" | "both" | "about" | "words"
+export type PictureVerdict = { kind: PictureIntent; pictureId?: string | null }
+
+export type GenerateStreamRequest = { provider: string; model: string; prompt: string; chatId?: string; files?: string[], streamId: string, regenerate?: boolean, regenerationAttempt?: number, codingWorkspace?: boolean, workspaceMode?: "chat" | "coding", disableAgentic?: boolean, disableWebSearch?: boolean, codeReviewProjectId?: string, readingExcerpts?: true, enableWebGrounding?: boolean, webGroundingQuery?: string, webSearchMode?: string, reasoningEffort?: string, permission?: string, idempotencyKey?: string, mentionedApps?: string[], pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; pictureIntent?: string; skills?: string[]; timeZone?: string }
 
 /**
  * The browser's IANA time zone, or undefined when Intl cannot tell (some
@@ -2534,10 +2541,10 @@ class ApiClient {
   //   });
   // }
 
-  async stopAIStream(streamId: string, chatId?: string | null, scope?: 'chat' | 'document' | 'webdev', idempotencyKey?: string) {
+  async stopAIStream(streamId: string, chatId?: string | null, scope?: 'chat' | 'document' | 'webdev' | 'image', idempotencyKey?: string) {
     return this.request('/ai/stop-stream', {
       method: 'POST',
-      ...(scope === 'chat' ? { timeoutMs: 6500, maxRetries: 0, suppressFailureLog: true } : {}),
+      ...(scope === 'chat' || scope === 'image' ? { timeoutMs: 6500, maxRetries: 0, suppressFailureLog: true } : {}),
       body: JSON.stringify({ streamId, ...(chatId ? { chatId } : {}), ...(scope ? { scope } : {}),
         ...(scope === 'chat' && idempotencyKey ? { idempotencyKey } : {}) }),
     });
@@ -3862,15 +3869,31 @@ class ApiClient {
       deliverStreamError(withGenerateFailure(lastError));
     }
   }
+  /** What a message wants with a picture, read by the model the person picked. Null when it did not answer. */
+  async pictureIntent(
+    data: { prompt: string; provider: string; model: string; chatId?: string; repliedId?: string; attachedIds?: string[] },
+    signal?: AbortSignal,
+  ): Promise<PictureVerdict | null> {
+    try {
+      const said = await this.request('/ai/intent/picture', {
+        method: 'POST', body: JSON.stringify(data), signal, timeoutMs: 8000, maxRetries: 0, suppressFailureLog: true,
+      });
+      return said?.kind ? said : null;
+    } catch {
+      return null;
+    }
+  }
+
   async generateImage(
-    data: { prompt: string; chatId?: string; provider: string; model: string; fileId?: string; referenceFileIds?: string[]; operation?: 'generate' | 'edit' | 'reframe'; background?: 'transparent'; aspectRatio?: string; quality?: string; imageCount?: number; selection?: { kind?: string; x: number; y: number; width: number; height: number }; maskDataUrl?: string; replyToImage?: boolean },
+    // Without a model, the server picks an active one that can do the job.
+    data: { prompt: string; chatId?: string; streamId?: string; provider?: string; model?: string; fileId?: string; referenceFileIds?: string[]; operation?: 'generate' | 'edit' | 'reframe'; background?: 'transparent'; aspectRatio?: string; quality?: string; imageCount?: number; selection?: { kind?: string; x: number; y: number; width: number; height: number }; maskDataUrl?: string; replyToImage?: boolean },
     options: { signal?: AbortSignal } = {},
   ) {
     const timeoutMs = 210000;
     const imageRequestStartedAt = Date.now();
     const requestPromise = this.request('/ai/generate-image', {
       method: 'POST',
-      body: JSON.stringify(pinGenerateRequest(data)),
+      body: JSON.stringify(data.model ? pinGenerateRequest(data) : data),
       signal: options.signal,
       // Image generation routinely takes 60-180s (gpt-image-2, Seedream,
       // Imagen). The backend enforces its own 200s deadline and answers

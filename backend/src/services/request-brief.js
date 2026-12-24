@@ -30,6 +30,8 @@
  * free tier is configured); SIRAGPT_REQUEST_BRIEF_LLM_TIMEOUT_MS (900).
  */
 
+const { pictureRequest, asksForWords } = require('./media/media-request');
+const { meantWords } = require('./meant-words');
 const { resolveMediaLinkContext, mediaLinkContextBlock } = require('./media-link-context');
 const { readerIntentText, readerSelection } = require('../orchestration/web-address');
 
@@ -131,7 +133,11 @@ const PREVIOUS_ANSWER_RE = /\b(?:tu (?:respuesta|explicacion|texto|resumen|propu
 // References to a file the assistant produced earlier in the chat.
 const GENERATED_ARTIFACT_RE = /\b(?:(?:el|la|ese|esa|este|esta|al|del|dicho|dicha|mi|tu|su)\s+(?:word|docx|documento|archivo|ppt|pptx|presentacion|deck|excel|xlsx|hoja|planilla|pdf|informe|reporte|tabla de excel|libro)|(?:documento|archivo|presentacion|ppt|excel|word|pdf|informe|reporte)\s+(?:que|anterior|previo|previa|generad\w*|cread\w*|entregad\w*)|que (?:me )?(?:generaste|creaste|hiciste|entregaste|diste|armaste|preparaste|exportaste)|(?:generad|cread|entregad)[oa]s?\b|la misma (?:ppt|presentacion|hoja|tabla)|el mismo (?:documento|archivo|word|excel|informe))\b/;
 // Edits of appearance: belong to the file, never to a text answer.
-const STYLE_RE = /\b(?:color(?:es)?|azul(?:es)?|roj[oa]s?|verdes?|amarill[oa]s?|naranjas?|morad[oa]s?|violetas?|rosa(?:d[oa]s?)?|negr[oa]s?|blanc[oa]s?|gris(?:es)?|celestes?|turquesas?|dorad[oa]s?|platead[oa]s?|fondo|tipografia|fuente|letra|tamano|mas grande|mas pequeno|negrita|cursiva|diseno|estilo|plantilla|tema|portada|logo|margenes?|interlineado|alineacion|centrado|encabezado|pie de pagina|slide|diapositiva|lamina|celda|columna|fila|hoja|pestana|grafico|imagen de fondo|iconos?|bonit[oa]|elegante|profesional|moderno|minimalista|corporativo)\b/;
+const STYLE_RE = /\b(?:color(?:es)?|azul(?:es)?|roj[oa]s?|verdes?|amarill[oa]s?|naranjas?|morad[oa]s?|violetas?|rosa(?:d[oa]s?)?|negr[oa]s?|blanc[oa]s?|gris(?:es)?|celestes?|turquesas?|dorad[oa]s?|platead[oa]s?|fondo|tipografia|fuente|letra|tamano|mas grande|mas pequeno|negrita|cursiva|diseno|estilo|plantilla|(?<!\bde )tema|portada|logo|margenes?|interlineado|alineacion|centrado|encabezado|pie de pagina|slide|diapositiva|lamina|celda|columna|fila|hoja|pestana|grafico|imagen de fondo|iconos?|bonit[oa]|elegante|profesional|moderno|minimalista|corporativo)\b/;
+// «el fondo del mar es azul», «mi casa tiene las paredes blancas», «en css cómo
+// pongo el fondo negro»: about something else, never the look of a file.
+const FILE_PARTS = '(?:colou?r(?:es)?|fondos?(?!\\s+(?:del?|de\\s+la)\\s+(?:mar|pantalla|web|pagina\\s+web|sitio|escritorio|celular|cuarto|oceano|lago|foto|video)\\b)|letras?|fuentes?|tipografia|textos?|titulos?|subtitulos?|parrafos?|tablas?|cuadros?|graficos?|graficas?|imagen(?:es)?|logos?|iconos?|portadas?|caratula|encabezados?|pies?|margen(?:es)?|celdas?|columnas?|filas?|hojas?|paginas?|diapositivas?|laminas?|slides?|diseno|estilo|formato|plantilla|documento|archivo|word|excel|ppt|pptx|presentacion|informe|resultado|introduccion|conclusion(?:es)?|indice|bibliografia|version|tamano|interlineado)';
+const TELLS_OF_OTHER_RE = new RegExp(`^(?:[¿¡]\\s*)?(?:(?:pero|y|oye|hola|sabias\\s+que|creo\\s+que|resulta\\s+que)[\\s,]+)*(?:(?:el|la|los|las|mis?|tus?|un[oa]?|est[ea])\\s+(?!${FILE_PARTS}\\b)\\S+(?:\\s+\\S+){0,6}?\\s+(?:es|son|era|fue|tienen?|va|van|lleva[ns]?|estan?|usa[ns]?)\\s|en\\s+(?:css|html|react|javascript|python|canva|photoshop|figma|wordpress|android|ios|windows)\\b)`);
 // Pronominal / anchored follow-ups («ponlo», «ahora», «también», «lo mismo»).
 const CLITIC_RE = /\b(?:ponlo|ponla|ponlos|ponlas|ponle|ponles|hazlo|hazla|hazlos|hazlas|cambialo|cambiala|cambialos|cambialas|cambiale|agregalo|agregala|agregale|anadelo|anadela|anadele|quitalo|quitala|quitale|traducelo|traducela|traducemelo|resumelo|resumela|resumemelo|explicalo|explicala|explicamelo|mejoralo|mejorala|corrigelo|corrigela|amplialo|ampliala|acortalo|acortala|reescribelo|reescribela|conviertelo|conviertela|exportalo|exportala|pasalo|pasala|pasamelo|dejalo|dejala|insertalo|insertala|incluyelo|incluyela|muevelo|muevela|arreglalo|arreglala|ajustalo|ajustala|actualizalo|actualizala|guardalo|guardala|enviamelo|mandamelo|descargalo|repitelo|detallalo|desarrollalo|simplificalo|formatealo|numeralo|ordenalo|revisalo|revisala|completalo|completala|redactalo|redactala)\b/;
 const FOLLOWUP_ANSWER_RE = /\b(?:el punto \d+|la parte \d+|la seccion \d+|el paso \d+|la opcion \d+|el (?:primero|segundo|tercero|ultimo) punto|con mas detalle|mas detalle|mas a fondo|profundiza\w*|amplia\w*|desarrolla (?:mas|eso|esto)|(?:de|sobre|en) (?:eso|esto|lo anterior|lo que dijiste)|que opinas|y (?:eso|esto)\b)/;
@@ -209,7 +215,9 @@ function escapeRe(s) {
 function detectDeliverables(text) {
   const kinds = [];
   for (const [kind, re] of DELIVERABLE_RES) if (re.test(text)) kinds.push(kind);
-  return kinds;
+  // «dame la respuesta de la imagen» names the picture the answer is about:
+  // only a request for one, or an edit of one, delivers a picture.
+  return pictureRequest(text).asks || (EDIT_RE.test(text) && !asksForWords(text)) ? kinds : kinds.filter((kind) => kind !== 'image');
 }
 
 function detectFormats(text) {
@@ -245,7 +253,7 @@ function pickAction(text, { deliverables, hasAttachments, hasPrevAssistant, isQu
   // of an attribute of what exists (the previous answer or the generated
   // file) — an edit, never a fresh deliverable.
   const verbless = !hasEdit && !hasCreate && !TRANSFORM_RE.test(text) && !ANALYZE_RE.test(text)
-    && !VISUALIZE_RE.test(text) && !SEARCH_RE.test(text) && !CODE_RE.test(text) && !isQuestion;
+    && !VISUALIZE_RE.test(text) && !SEARCH_RE.test(text) && !CODE_RE.test(text) && !isQuestion && !TELLS_OF_OTHER_RE.test(text);
   if (verbless && (hasPrevAssistant || priorArtifact) && words <= 12
     && (constraints.length > 0 || STYLE_RE.test(text) || ANCHOR_RE.test(text))) {
     return 'edit';
@@ -375,6 +383,7 @@ function resolveTarget(text, ctx) {
       format: extOf(attachmentName(named[0])) || formatFromMime(named[0].mimeType || named[0].type),
       count: named.length,
       source: 'named',
+      ...(named.every(({ fromChat }) => fromChat) ? { fromChat: true } : {}),
     };
   }
   const docAttachments = attachments.filter((f) => !isImageAttachment(f));
@@ -401,6 +410,7 @@ function resolveTarget(text, ctx) {
       format: attachments.length === 1 ? (extOf(attachmentName(first)) || formatFromMime(first.mimeType || first.type)) : null,
       count: attachments.length,
       source: 'attached',
+      ...(attachments.every(({ fromChat }) => fromChat) ? { fromChat: true } : {}),
     };
   }
   const artifactFormat = priorArtifact ? (priorArtifact.format || extOf(priorArtifact.filename) || formatFromMime(priorArtifact.mime)) : null;
@@ -1298,7 +1308,7 @@ function buildRequestBrief(input = {}) {
   // not a claim that each page passed validation, the read cap or retrieval.
   const reader = !attachments.length && typeof input.readerPrompt === 'string' && input.readerPrompt
     ? readerSelection(input.readerPrompt) : null;
-  const raw = reader ? readerIntentText(input.readerPrompt) : String(input.prompt == null ? '' : input.prompt);
+  const raw = reader ? readerIntentText(input.readerPrompt) : meantWords(input.prompt);
   // The verbs, objects and constraints live in the first lines; a pasted
   // 20k-char text is material, not instructions — cap the classified span.
   const text = fold(raw.slice(0, 4000));
@@ -1360,6 +1370,7 @@ function buildRequestBrief(input = {}) {
       format: target.format || null,
       ...(target.id ? { id: String(target.id) } : {}),
       ...(target.count ? { count: target.count } : {}),
+      ...(target.fromChat ? { fromChat: true } : {}),
       source: target.source || 'none',
       ...(target.assumed ? { assumed: true } : {}),
     },
@@ -1431,6 +1442,12 @@ function buildRequestBriefPromptBlock(brief) {
   switch (brief.target.kind) {
     case 'attachment':
       if (templateConstraint && (!brief.target.name || brief.target.name === templateConstraint.file)) break; // the PLANTILLA line below says it
+      if (brief.target.fromChat) {
+        // A picture of an earlier message, brought back to answer this one.
+        const [them, those] = brief.target.count > 1 ? ['las imágenes que ya están', 'esas'] : ['la imagen que ya está', 'esa'];
+        lines.push(`- Objeto: ${them} en este chat${brief.target.name ? ` («${brief.target.name}»)` : ''}. Si el mensaje pide además una imagen NUEVA, no la hagas a partir de ${those} salvo que lo diga.`);
+        break;
+      }
       lines.push(`- Objeto: ${brief.target.name ? `el archivo adjunto «${brief.target.name}»` : `los ${brief.target.count || ''} archivos adjuntos`.replace(/\s+/g, ' ')}. Trabaja sobre SU contenido real.`);
       break;
     case 'generated_artifact':

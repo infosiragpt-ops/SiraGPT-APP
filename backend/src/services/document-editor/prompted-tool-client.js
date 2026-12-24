@@ -105,18 +105,36 @@ function parseArguments(raw) {
   return parseCallJson(raw || '{}') || {};
 }
 
-/** A decision answered as a plain JSON object: accept it when it is complete. */
-function decisionFromJson(content, tool) {
-  const required = Array.isArray(tool.parameters?.required) ? tool.parameters.required : [];
-  if (!required.length) return null;
-  for (const candidate of extractBareJsonObjects(content)) {
-    const args = parseCallJson(candidate);
-    if (args && !Array.isArray(args) && required.every((key) => Object.hasOwn(args, key))) {
-      return { id: `call_prompted_0_${tool.name}`, type: 'function', function: { name: tool.name, arguments: JSON.stringify(args) } };
-    }
-  }
-  return null;
+const TYPE_OF = { boolean: (v) => typeof v === 'boolean', array: Array.isArray, string: (v) => typeof v === 'string' };
+
+/** The arguments of a complete decision, or null: every required key, with its type. */
+function completeDecision(args, tool) {
+  const { required = [], properties = {} } = tool.parameters || {};
+  if (!args || typeof args !== 'object' || Array.isArray(args) || !required.length) return null;
+  return required.every((key) => Object.hasOwn(args, key) && (TYPE_OF[properties[key]?.type] || (() => true))(args[key])) ? args : null;
 }
+
+/** The ONE decision in the reply. Two that differ are not a decision: an example of an approval must not outvote the verdict. */
+function readDecision(content, calls, tool) {
+  const candidates = calls.length ? calls.filter((call) => call.function.name === tool.name).map((call) => parseArguments(call.function.arguments))
+    : extractBareJsonObjects(content).map((raw) => parseCallJson(raw));
+  const found = new Map(candidates.map((args) => completeDecision(args, tool)).filter(Boolean).map((args) => [JSON.stringify(args), args]));
+  if (found.size !== 1) return [];
+  return [{ id: `call_prompted_0_${tool.name}`, type: 'function', function: { name: tool.name, arguments: [...found.keys()][0] } }];
+}
+
+/** Blocks of a loop that cannot run (broken JSON, a tool that does not exist), so that the loop answers each with its error. */
+function unreadableCalls(content, names) {
+  const out = [];
+  for (const [, body] of String(content).matchAll(/```tool_call\s*([\s\S]*?)(?:```|$)/gi)) {
+    if (parsePromptedToolCalls('```tool_call\n' + body + '\n```', names).toolCalls.length) continue;
+    const name = /"(?:tool|name)"\s*:\s*"([\w.-]{1,40})"/.exec(body)?.[1] || 'tool_call';
+    if (name !== CLOSING_TOOL && name !== 'finalize') out.push({ id: `call_prompted_x${out.length}_${name}`.slice(0, 60), type: 'function', function: { name, arguments: body.trim().slice(0, 4000) || '{' } });
+  }
+  return out;
+}
+
+const withoutBlocks = (text) => String(text || '').replace(/```(?:tool_call|json)\b[\s\S]*?(?:```|$)/gi, ' ').replace(/[ \t]+/g, ' ').trim();
 
 /** The model's text as the assistant message the loop expects, or null when no call could be read. */
 function readReply(content, protocol) {
@@ -124,16 +142,17 @@ function readReply(content, protocol) {
   const { toolCalls, cleanedContent } = parsePromptedToolCalls(content, names);
   const finalize = toolCalls.find((call) => call.function.name === 'finalize');
   let calls = toolCalls.filter((call) => call.function.name !== 'finalize');
-  if (protocol.kind === 'decision' && !calls.length) {
-    const read = decisionFromJson(content, protocol.tool);
-    if (read) calls = [read];
-  }
+  if (protocol.kind === 'decision') calls = readDecision(content, calls, protocol.tool);
   if (protocol.kind === 'loop' && finalize && !calls.some((call) => call.function.name === CLOSING_TOOL)) {
     // Habit from other prompts: in this loop the goodbye is `finish`.
     calls.push({ ...finalize, id: `${finalize.id}_${CLOSING_TOOL}`.slice(0, 60), function: { name: CLOSING_TOOL,
       arguments: JSON.stringify({ status: 'done', summary: String(parseArguments(finalize.function.arguments).answer || cleanedContent || '') }) } });
   }
-  if (calls.length) return { role: 'assistant', content: cleanedContent || null, tool_calls: calls };
+  if (protocol.kind === 'loop' && calls.length) {
+    const lost = unreadableCalls(content, names);
+    if (lost.length) calls = [...calls.filter((call) => call.function.name !== CLOSING_TOOL), ...lost, ...calls.filter((call) => call.function.name === CLOSING_TOOL)];
+  }
+  if (calls.length) return { role: 'assistant', content: withoutBlocks(cleanedContent) || null, tool_calls: calls };
   if (finalize) {
     return { role: 'assistant', content: String(parseArguments(finalize.function.arguments).answer || cleanedContent || '') };
   }
@@ -167,7 +186,7 @@ function createPromptedToolClient(client) {
             content = String(choice.message?.content || '');
             message = readReply(content, protocol);
           }
-          if (!message) message = { role: 'assistant', content: parsePromptedToolCalls(content, new Set()).cleanedContent };
+          if (!message) message = { role: 'assistant', content: withoutBlocks(content) };
           return { ...response, choices: [{ ...choice, message }] };
         },
       },

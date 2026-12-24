@@ -161,7 +161,7 @@ test('changed regions: format-only changes, table rows with their headings, inse
   assert.equal(regions(p('Dos') + table('Pendiente') + p('Tres')).length, 1);
 });
 
-test('authorized paragraph deletion, row deletion, and cell clearing pass verification while undo resets deletion budget', async () => {
+test('authorized paragraph deletion, row deletion, and cell clearing pass verification, and nothing else may go with them', async () => {
   const { createDocxSession } = require('../src/services/docx-engine/session');
   const { verifyEditedDocx } = require('../src/services/docx-engine/verify');
   const cell = (text) => `<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>${p(text)}</w:tc>`;
@@ -187,17 +187,11 @@ test('authorized paragraph deletion, row deletion, and cell clearing pass verifi
   assert.equal(cleared.ok, true, cleared.message);
   assert.equal(createDocxSession(cleared.buffer).model('word/document.xml').byId.get('t0.r1.c1').cell.paragraphs.map((id) => createDocxSession(cleared.buffer).model('word/document.xml').byId.get(id).paragraph.text).join(''), '');
 
-  // 4) Undoing a delete resets deletionBudget, and silent extra paragraph loss without budget is still rejected.
-  const s = createDocxSession(srcParas);
-  const snap = s.snapshot();
-  s.apply('delete', { target: 'p1' });
-  assert.equal(s.deletionBudget()['word/document.xml'].paragraphs, 1);
-  s.restore(snap);
-  assert.equal(s.deletionBudget(), null);
-  const truncated = word(p('Uno'));
-  const rejected = await verifyEditedDocx({ originalBuffer: srcParas, editedBuffer: truncated, changedParts: ['word/document.xml'], allowedDeletions: { 'word/document.xml': { paragraphs: 1, populated: 1, allowRemovedMarkers: true } } });
-  assert.equal(rejected.ok, false);
-  assert.equal(rejected.report.preservationError, 'paragraph_loss');
+  // 4) Only what the edit removed may be missing: one paragraph more is still a loss.
+  const removals = new Map([['word/document.xml', xml(word(p('Uno') + p('Tres')))]]);
+  const check = (edited) => verifyEditedDocx({ originalBuffer: srcParas, editedBuffer: edited, changedParts: ['word/document.xml'], removals });
+  assert.equal((await check(word(p('Uno') + p('Tres')))).ok, true);
+  assert.equal((await check(word(p('Uno')))).report.preservationError, 'paragraph_loss');
 });
 
 test('vision-ladder translates max_tokens to max_completion_tokens for first-party OpenAI models', async () => {

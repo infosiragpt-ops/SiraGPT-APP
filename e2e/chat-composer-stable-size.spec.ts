@@ -517,6 +517,52 @@ test("conversation content rail aligns with the composer on desktop, narrow pane
   await expectConversationAlignedWithComposer(page)
 })
 
+// In a long chat with formulas every key restyled the whole page: 0.5-1 s per
+// key in Chrome on a slow computer and up to 9 s in Safari.
+test("typing restyles the composer, not the conversation", async ({ page, browser }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await mockChatApi(page, { hasConversation: true })
+  await page.goto("/agentes?id=composer-size-chat", { waitUntil: "domcontentloaded", timeout: 120_000 })
+
+  const textarea = page.locator('[data-testid="chat-composer-surface"]:visible textarea').last()
+  await expect(textarea).toBeVisible({ timeout: 120_000 })
+  await expect(page.locator(".chat-message-scroll-content")).toContainText("Párrafo 28.")
+  await textarea.click()
+  await page.keyboard.type("hola ")
+  await page.waitForTimeout(500)
+  await page.evaluate(() => {
+    const page = window as typeof window & { styleTagWrites: number }
+    page.styleTagWrites = 0
+    new MutationObserver((records) => {
+      page.styleTagWrites += records.filter(({ target }) => target.nodeName === "STYLE").length
+    }).observe(document, { subtree: true, childList: true, characterData: true })
+  })
+
+  const restyledBy = async (key: string) => {
+    await browser.startTracing(page, { categories: ["devtools.timeline"] })
+    await page.keyboard.press(key)
+    await page.waitForTimeout(250)
+    const trace = JSON.parse((await browser.stopTracing()).toString()) as {
+      traceEvents: Array<{ name: string; args?: { elementCount?: number } }>
+    }
+    return trace.traceEvents
+      .filter((event) => event.name === "UpdateLayoutTree")
+      .reduce((total, event) => total + (event.args?.elementCount ?? 0), 0)
+  }
+
+  const letters: number[] = []
+  for (const key of "bueno") letters.push(await restyledBy(key))
+  const newLine = await restyledBy("Shift+Enter")
+  await expect(textarea).toHaveValue("hola bueno\n")
+
+  const median = [...letters].sort((a, b) => a - b)[2]
+  expect.soft(median, `elements restyled by each letter: ${letters.join(", ")}`).toBeLessThan(100)
+  expect.soft(newLine, "elements restyled by a new line").toBeLessThan(200)
+  // Chrome compares the rules and forgives this one; Safari restyles the page.
+  const styleTagWrites = await page.evaluate(() => (window as typeof window & { styleTagWrites: number }).styleTagWrites)
+  expect.soft(styleTagWrites, "<style> tags written while typing").toBe(0)
+})
+
 test("conversation reaches the composer edge and the return pill reserves no row", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const state = { hasConversation: true }

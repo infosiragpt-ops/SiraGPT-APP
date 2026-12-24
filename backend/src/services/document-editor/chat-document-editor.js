@@ -768,11 +768,15 @@ function withTransientRetry(client, { retries = 2, baseDelayMs = 1500, sleep } =
     chat: {
       completions: {
         async create(payload, requestOptions) {
+          // maxRetries 0 (the review) forbids repeating a slow attempt, not a refusal that came at once.
+          const quickOnly = requestOptions?.maxRetries === 0;
           for (let attempt = 0; ; attempt += 1) {
+            const startedAt = Date.now();
             try {
               return await client.chat.completions.create(payload, requestOptions);
             } catch (err) {
-              if (requestOptions?.maxRetries === 0 || attempt >= retries || requestOptions?.signal?.aborted || !isTransientProviderError(err)) throw err;
+              if (attempt >= (quickOnly ? 1 : retries) || (quickOnly && Date.now() - startedAt > 10_000)
+                || requestOptions?.signal?.aborted || !isTransientProviderError(err)) throw err;
               await wait(baseDelayMs * (attempt + 1));
             }
           }
@@ -1145,6 +1149,7 @@ async function runResolvedDocumentEdit({
     // visual review) checks nothing else moved — instead of asking the user
     // for a paragraph number.
     if (precision?.error?.code === 'DOCX_EDIT_UNSUPPORTED_LOCATION' && !precisionOnly) precision = null;
+    let dataSources = [];
     let selected = sources.length === 1 ? sources[0] : null;
     if (precision?.sourceFilename) {
       // Only the parser's filename OUTSIDE the quoted edit is authoritative.
@@ -1184,7 +1189,15 @@ async function runResolvedDocumentEdit({
       };
       // A plural request that names only one member still includes the other
       // documents. Two or more explicit names can scope "ambos" to that set.
+      const candidates = sources;
       if (named.length && (!batchRequested || named.length > 1)) sources = named;
+      // «agrega la portada a tesis.docx con los datos de datos.docx»: what is
+      // named as the origin of the data is read for the cover, never edited.
+      const from = request.search(/\b(?:con (?:los|la) (?:datos|informaci[oó]n)|seg[uú]n|usando|a partir de|tomando)\b/);
+      if (from >= 0 && require('../docx-engine/cover-request').coverAddRequest(instruction)) {
+        const targets = named.filter((source) => sourceNames(source).some((name) => request.slice(0, from).includes(name.normalize('NFC').toLowerCase())));
+        if (targets.length) { sources = targets; dataSources = candidates.filter((source) => !targets.includes(source) && /\.docx$/i.test(source.name)); }
+      }
     }
     const batchCounts = explicitBatchCounts(instruction);
     const batchSize = resolved?.batchNames?.length || sources.length;
@@ -1322,6 +1335,8 @@ async function runResolvedDocumentEdit({
       const extraContext = directCover || contextual ? '' : [
         sourceVersion === 'attached' ? '' : await loadRecentUserText({ prisma, userId, chatId, instruction }),
         batchContext,
+        ...(dataSources.length ? await loadSourceFiles(dataSources, deps) : []).map((file) => `Datos de «${file.name}»:\n${
+          require('../docx-engine/session').createDocxSession(file.buffer).model('word/document.xml').paragraphs.map((p) => p.text.trim()).filter(Boolean).join('\n').slice(0, 4000)}`),
       ].filter(Boolean).join('\n');
       let edited;
       try {

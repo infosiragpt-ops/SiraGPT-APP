@@ -34,8 +34,9 @@ describe("/agentes premium finish", () => {
     assert.match(message, /className="msg-user-actions mt-1\.5 flex items-center gap-0\.5 opacity-100 \[@media\(hover:hover\)\]:opacity-0/)
   })
 
-  it("a picture clicked in the chat opens a plain lightbox; the edit toolbar belongs to the image tool", () => {
-    assert.match(chatInterface, /<ImageWorkspace[\s\S]{0,900}viewOnly=\{!isImageGenerationActive\}/)
+  it("a picture clicked in the chat opens a plain lightbox; its Editar button brings the edit toolbar", () => {
+    assert.match(chatInterface, /<ImageWorkspace[\s\S]{0,900}viewOnly=\{!imageWorkspaceLaunchOptions\?\.editing\}/)
+    assert.match(chatInterface, /onStartEditing=\{[^\n]*setImageWorkspaceLaunchOptions\(previous => \(\{ \.\.\.previous, editing: true \}\)\)/)
     const workspace = source("components/images/ImageWorkspace.tsx")
     assert.match(workspace, /viewOnly\?: boolean/)
     assert.match(workspace, /viewOnly=\{viewOnly\}/)

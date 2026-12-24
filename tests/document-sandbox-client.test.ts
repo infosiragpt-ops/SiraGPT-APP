@@ -651,6 +651,16 @@ test("every way of asking for a cover edits the Word the user has, and only thos
   for (const text of ["¿cómo agrego una portada?", "crea una portada de facebook para mi negocio", "¿qué debe llevar la portada?", "dame un resumen en un solo párrafo"]) {
     assert.equal(resolveDocumentSandboxAdmission(text, { attachments: word }).route, null, text)
   }
+  // Only a Word can receive one, and with the Word further up in the chat the
+  // sentence must point at that file: «crea una portada para mi tesis» may be a new one.
+  for (const name of ["notas.xlsx", "informe.pdf", "avance.pptx"]) {
+    for (const text of ["crea una portada para este trabajo", "necesito una carátula"]) {
+      assert.notEqual(resolveDocumentSandboxAdmission(text, { attachments: [{ id: "cmfile000000000000000002", name }] }).route, "edit", `${text} · ${name}`)
+      assert.equal(resolveDocumentSandboxAdmission(text, { historyAttachments: [{ id: "cmfile000000000000000002", name }] }).route, null, `${text} · ${name}`)
+    }
+  }
+  assert.equal(resolveDocumentSandboxAdmission("crea una portada para una monografía sobre el agua", { historyAttachments: word }).route, null)
+  assert.equal(resolveDocumentSandboxAdmission("crea una portada para una monografía sobre el agua", { attachments: word }).route, "edit")
 })
 
 test("follow-up author/advisor edits and location-first edit clauses route to document edit", () => {
@@ -684,4 +694,27 @@ test("follow-up author/advisor edits and location-first edit clauses route to do
     assert.equal(looksLikeExplicitDocumentEdit(prompt), false, prompt)
     assert.equal(resolveDocumentSandboxAdmission(prompt, { historyAttachments: word }).route, null, prompt)
   }
+})
+
+test("a change goes to the picture just sent or drawn, unless the message names the document or puts the picture in it", () => {
+  const word = { id: "cmfile000000000000000002", name: "tesis.docx" }
+  const photo = { id: "cmfile000000000000000003", name: "foto.png", type: "image/png" }
+  const beside = { attachments: [photo], historyAttachments: [word] }
+  const drawnAfter = { historyAttachments: [word, photo] }
+  for (const prompt of ['cambia el título por "Gran venta"', "quita la firma de esta foto", "cambia el color del título a rojo", "agrega un título arriba", "cambia la portada"]) {
+    for (const options of [beside, drawnAfter]) assert.deepEqual(resolveDocumentSandboxAdmission(prompt, options), { route: null, attachments: [] }, prompt)
+    // The document is the newest file of the chat.
+    assert.equal(resolveDocumentSandboxAdmission(prompt, { historyAttachments: [photo, word] }).route, "edit", prompt)
+  }
+  for (const prompt of ["cambia el título del word", "corrige el párrafo 3", "agrega una fila a la tabla", "agrega esta foto al informe", "pon mi logo en el encabezado", "inserta esta imagen en la página 3", "cambia la foto de la portada por esta", "agrega la portada en este docuemto word porfavor"]) {
+    for (const options of [beside, drawnAfter]) assert.equal(resolveDocumentSandboxAdmission(prompt, options).route, "edit", prompt)
+  }
+  // With the document in the composer nothing changes.
+  assert.equal(resolveDocumentSandboxAdmission('cambia el título por "Gran venta"', { attachments: [word] }).route, "edit")
+})
+
+test("a pasted word of any length does not freeze the screen", () => {
+  const started = performance.now()
+  resolveDocumentSandboxAdmission("a".repeat(60_000), { attachments: [{ id: "cmfile000000000000000002", name: "tesis.docx" }] })
+  assert.ok(performance.now() - started < 1500, `${Math.round(performance.now() - started)} ms`)
 })

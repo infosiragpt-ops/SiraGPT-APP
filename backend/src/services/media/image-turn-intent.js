@@ -12,6 +12,7 @@
  */
 
 const directive = require('../agents/image-directive');
+const { pictureRequest } = require('./media-request');
 
 const norm = (text) => directive.canonicalizeImageTypos(directive.normalizeImageText(text))
   .replace(/[¡!¿?"«»“”]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -80,8 +81,9 @@ const PICTURE = '(?:imagen(?:es)?|fotos?|fotografias?|ilustracion(?:es)?|dibujos
 const PART = '(?:fondos?|colores|color|tonos?|bordes?|marcos?|sombras?|degradados?|brillo|contraste|luz|iluminacion|textos?|titulos?|subtitulos?|letras?|fuentes?|tipografias?|estilos?|version(?:es)?|variacion(?:es)?|variantes?|opcion(?:es)?|propuestas?|alternativas?|toques?|detalles?|efectos?|boton(?:es)?|lineas?|espacios?|margen(?:es)?|tamanos?|formatos?|angulos?|posicion|frases?|eslogan|slogan|numeros?|telefonos?|correos?|iconos?|background|colou?rs?|borders?|shadows?|texts?|titles?|fonts?|styles?|versions?|variations?|sizes?)';
 
 const PART_OBJECT_RE = new RegExp(`\\b(?:${ARTICLE}|${NEW_QUALIFIER})\\s+(?:${NEW_QUALIFIER}\\s+)?(?:pequen[oa]s?\\s+|gran(?:de)?\\s+|buen[oa]?\\s+)?${PART}\\b`);
-// The current picture named as the material or the thing being changed.
-const CURRENT_RE = /\b(?:est[aeo]s?|es[aeo]s?|la misma|el mismo|lo mismo|la imagen|el diseno|la anterior|el anterior|this|that|the same|it)\b/;
+// The current picture named as the material or the thing being changed; «la
+// imagen de un perro» names a new one.
+const CURRENT_RE = /\b(?:est[aeo]s?|es[aeo]s?|la misma|el mismo|lo mismo|(?:la imagen|el diseno)(?!\s+de\s+(?:un|una|unos|unas)\b)|la anterior|el anterior|this|that|the same|it)\b/;
 const NEW_CREATION_RE = new RegExp(`\\b${CREATE}\\s+(?:me\\s+)?(?:${ARTICLE}|${NEW_QUALIFIER})\\s+[a-z]|\\b${CREATE}\\s+(?:${PICTURE})\\b|\\b${WANT}\\s+(?:${ARTICLE}|${NEW_QUALIFIER})\\s+[a-z]|\\b${NEW_QUALIFIER}\\s+${PICTURE}\\b|\\b(?:desde cero|from scratch|empecemos de nuevo)\\b`);
 // «ahora un perro en la playa», «un gato astronauta».
 const BARE_SCENE_RE = new RegExp(`^(?:(?:ahora|y|mejor|ok|vale|now)\\s+)?${ARTICLE}\\s+[a-z]`);
@@ -99,8 +101,11 @@ function continuesRecentImage(text) {
   // «dibuja un rectángulo rojo alrededor del logo» names a place in it.
   if (/\b(?:alrededor de|encima de|debajo de|al lado de|junto a|detras de|around|behind|next to)\s*l?\s*(?:el|la|los|las|the)?\s*(?:logo|texto|titulo|imagen|diseno|marca)\b/.test(value)) return true;
   const currentNamed = CURRENT_RE.test(value);
+  // «un icono para una app de comida», «un fondo de pantalla de montañas»: a
+  // word for a part, in a picture that is described by itself.
+  const ownPicture = !currentNamed && pictureRequest(text).direct;
   if (NEW_CREATION_RE.test(value)) {
-    if (currentNamed || PART_OBJECT_RE.test(value)) return true;
+    if (currentNamed || (PART_OBJECT_RE.test(value) && !ownPicture)) return true;
     // «hazme un banner para Facebook»: a format with no subject of its own is
     // the format for this design; «un banner de zapatos» is another picture.
     const rest = value
@@ -109,6 +114,7 @@ function continuesRecentImage(text) {
       .trim();
     return !rest && !new RegExp(`\\b${NEW_QUALIFIER}\\s+${PICTURE}\\b`).test(value) && Boolean(detectPlatformCanvas(value) || directive.detectImageFrame(value));
   }
+  if (ownPicture) return false;
   if (currentNamed || PART_OBJECT_RE.test(value)) return true;
   if (BARE_SCENE_RE.test(value)) return false;
   if (CHANGE_RE.test(value) || DEFINITE_LEAD_RE.test(value) || detectAdaptationFrame(value)) return true;
@@ -119,4 +125,7 @@ function continuesRecentImage(text) {
   return STATE_RE.test(value.split(' ').slice(0, 3).join(' '));
 }
 
-module.exports = { detectPlatformCanvas, detectAdaptationFrame, adaptationPrompt, continuesRecentImage };
+/** True for a picture described by itself, whatever picture the chat shows. */
+const describesNewPicture = (text) => pictureRequest(text).direct && !continuesRecentImage(text);
+
+module.exports = { detectPlatformCanvas, detectAdaptationFrame, adaptationPrompt, continuesRecentImage, describesNewPicture };

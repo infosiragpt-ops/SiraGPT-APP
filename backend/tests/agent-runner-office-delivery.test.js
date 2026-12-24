@@ -59,6 +59,9 @@ test('only requested formats reach delivery, including explicitly requested note
   assert.match(select('Genera un informe Word y un Excel.', [docx, md]).failure.summary, /\.xlsx/);
   assert.deepEqual(select('Analiza este Excel y dame un Word, sin PowerPoint.', all, [xlsx]).outputs, [docx]);
   assert.deepEqual(select('Genera un informe.', [md]).outputs, [md]);
+  // «presentación» names no deck here: the finished letter used to be refused.
+  for (const text of ['Crear una carta de presentación en word para una empresa', 'Crea una carta de presentación en word', 'Hazme un word con el discurso para mi presentación']) assert.deepEqual(select(text, [docx, md]).outputs, [docx], text);
+  assert.match(select('Crear un word y una ppt de la célula', [docx]).failure.summary, /\.pptx/);
   assert.deepEqual(select('Investiga y luego crea un resumen en Markdown.', [md]).outputs, [md]);
 });
 
@@ -116,7 +119,7 @@ function markdown(name) {
   ];
 }
 
-function useOrchestrator(t, orchestrated) {
+function stubOrchestrator(t, orchestrated) {
   const previous = process.env.SIRAGPT_AGENT_ORCHESTRATOR;
   process.env.SIRAGPT_AGENT_ORCHESTRATOR = orchestrated ? '1' : '0';
   t.after(() => {
@@ -143,7 +146,7 @@ function scriptedClient(editorSteps, observe = () => {}) {
 // Actual local sandboxes, tools and orchestration. Only the planner/model
 // and final storage sink are scripted. Never contact a service or a database.
 async function runTurn(t, instruction, editorSteps, orchestrated = true) {
-  useOrchestrator(t, orchestrated);
+  stubOrchestrator(t, orchestrated);
   const saved = [], events = [];
   const client = scriptedClient(editorSteps);
   const budget = { maxIterations: 10, maxTokens: 20000 };
@@ -226,7 +229,7 @@ test('executeAgentRunnerTurn delivers the requested DOCX, keeping research notes
 });
 
 test('a document request with research guidance still asks for one Word file', officeTest, async t => {
-  useOrchestrator(t, false);
+  stubOrchestrator(t, false);
   const { appendResearchGroundingInstructions } = require('../src/services/document-pipeline/research-artifact-input');
   const routingPrompt = 'Crea un documento Word de inventario.';
   const prompt = appendResearchGroundingInstructions(routingPrompt, [{ label: 'S1' }]);
@@ -265,7 +268,7 @@ test('the queue payload retains the original request separately from grounded in
 });
 
 test('an uploaded DOCX with the exact client policy is edited in a separate, verified Word file', officeTest, async t => {
-  useOrchestrator(t, false);
+  stubOrchestrator(t, false);
   const { docx } = await officeSamples();
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'sira-edit-copy-'));
   t.after(() => fs.rm(tmp, { recursive: true, force: true }));

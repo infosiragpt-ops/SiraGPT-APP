@@ -78,7 +78,7 @@ test('no balance is terminal for the client: retryable:false + failureReason', (
 });
 
 test('the picked image model is named with the exact cause: rejected key, forbidden, no connection, not responding', () => {
-  const TAIL = 'No cambié de modelo; elige otro en Imágenes o inténtalo más tarde.';
+  const TAIL = 'No cambié de modelo; inténtalo más tarde.';
   const auth = classifyImageGenError(
     { code: 'E_PROVIDER', message: 'No se pudo generar', attempts: [{ ok: false, error: '401 Incorrect API key provided: sk-abc' }] },
     { modelLabel: 'GPT Image 2' },
@@ -114,7 +114,7 @@ test('a per-minute limit names the model and the wait when known; the unnamed co
   assert.match(r.message, /^Grok Imagine no pudo generar la imagen: su proveedor alcanzó su límite de cuota por minuto\./);
   assert.match(r.message, /No cambié de modelo\.$/);
   const unnamed = classifyImageGenError({ status: 429, message: 'whatever' });
-  assert.equal(unnamed.message, 'El modelo de imágenes alcanzó su límite de cuota. Intenta de nuevo en un momento o elige otro modelo.');
+  assert.equal(unnamed.message, 'El modelo de imágenes alcanzó su límite de cuota. Intenta de nuevo en un momento.');
 });
 
 test('a mix of causes across attempts is not one cause', () => {
@@ -125,5 +125,5 @@ test('a mix of causes across attempts is not one cause', () => {
   }, { modelLabel: 'GPT Image 2' });
   assert.equal(mixed.code, 'E_PROVIDER');
   assert.equal(mixed.httpStatus, 502);
-  assert.equal(mixed.message, 'GPT Image 2 no pudo generar la imagen. Reintenta o elige otro modelo.');
+  assert.equal(mixed.message, 'GPT Image 2 no pudo generar la imagen. Reintenta o descríbela de otra manera.');
 });

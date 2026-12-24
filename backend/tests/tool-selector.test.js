@@ -111,6 +111,21 @@ describe('scoreTool / categoriesFor', () => {
   });
 });
 
+describe('selectTools — the picture tools survive when a picture is wanted', () => {
+  const tools = [...ALL, { name: 'edit_image', schema: {}, handler: () => {} }];
+  const pick = (userQuery, signals = {}) => names(sel.selectTools({ tools, userQuery, intent: 'research_question', signals: { needsResearch: true, ...signals } }, deps));
+
+  test('«explícame qué es un volcán con una imagen» keeps both, whatever the intent is', () => {
+    const kept = pick('explícame qué es un volcán con una imagen');
+    assert.ok(kept.includes('generate_image') && kept.includes('edit_image'));
+  });
+
+  test('so does a message where only the model of the turn read it', () => {
+    assert.ok(pick('investiga la leyenda del sol y muéstramela', { picture: true }).includes('generate_image'));
+    assert.equal(pick('investiga la leyenda del sol').includes('edit_image'), false);
+  });
+});
+
 describe('selectTools — document_edit survives on attachment turns', () => {
   const withEdit = [...BASE, { name: 'document_edit', schema: {}, handler: () => {} }];
 

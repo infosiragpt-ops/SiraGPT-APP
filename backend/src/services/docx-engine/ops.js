@@ -693,12 +693,31 @@ function formatTextSplices(xml, para, text, runProps) {
   return splices;
 }
 
+/**
+ * A paragraph style by its id or by the name Word shows. A Spanish Word calls
+ * «Título 1» what the file stores as id="Ttulo1", name="heading 1"; an id that
+ * does not exist changes nothing on the page.
+ */
+function paragraphStyleId(session, wanted) {
+  const xml = session.pkg.zip?.file('word/styles.xml')?.asText() || '';
+  const key = (v) => looseKey(X.decodeEntities(String(v || ''))).replace(/^(?:titulo|heading)\s*(?=\d$)/, 'heading ').replace(/^titulo$/, 'title').replace(/^subtitulo$/, 'subtitle');
+  const styles = [...xml.matchAll(/<w:style\b[^>]*>[\s\S]*?<\/w:style>/g)].map(([block]) => ({
+    paragraph: /^<w:style\b[^>]*w:type="paragraph"/.test(block), id: /^<w:style\b[^>]*w:styleId="([^"]*)"/.exec(block)?.[1], name: /<w:name\b[^>]*w:val="([^"]*)"/.exec(block)?.[1] || '' }))
+    .filter((style) => style.paragraph && style.id);
+  const hit = styles.find((style) => style.id === wanted) || styles.find((style) => key(style.name) === key(wanted)) || styles.find((style) => key(style.id) === key(wanted));
+  if (hit) return hit.id;
+  throw new DocxOpError(`El documento no tiene el estilo «${describe(wanted, 40)}». Estilos disponibles: ${styles.slice(0, 40).map((style) => `${style.id} («${style.name}»)`).join(', ') || 'ninguno'}. Usa uno de esos o da el formato con bold/size_pt/align.`, 'DOCX_ENGINE_BAD_ARGS');
+}
+
 /** set_format: bold/italic/size/color/highlight/font/alignment on a paragraph, cell, row or table. */
 function opSetFormat(session, { target, text = null, bold, italic, underline, size_pt, color, highlight, font, align, style } = {}) {
   const hit = session.resolve(target);
   if (!hit) throw new DocxOpError(`No existe "${target}".`, 'DOCX_ENGINE_BAD_TARGET');
   const { model, partName } = hit;
   const paras = session.paragraphsOf(hit);
+  if (style) style = paragraphStyleId(session, String(style));
+  if (color && !R.isColor(color)) throw new DocxOpError(`El color «${describe(color, 30)}» no es válido: usa hexadecimal, por ejemplo FF0000 para rojo.`, 'DOCX_ENGINE_BAD_ARGS');
+  if (highlight && !R.isHighlight(highlight)) throw new DocxOpError(`El resaltado «${describe(highlight, 30)}» no es válido: usa ${R.HIGHLIGHT_NAMES.join(', ')}.`, 'DOCX_ENGINE_BAD_ARGS');
   const runProps = { bold, italic, underline, sizePt: size_pt, color, highlight, font };
   const hasRun = Object.values(runProps).some((v) => v !== undefined && v !== null);
   const splices = [];

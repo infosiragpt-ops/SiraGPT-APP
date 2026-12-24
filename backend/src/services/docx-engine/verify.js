@@ -28,7 +28,9 @@ function normalizeText(text) {
   return String(text || '')
     .toLocaleLowerCase('es')
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-    .replace(/[\s\u00ad]+/g, '');
+    .replace(/[\s\u00ad]+/g, '')
+    // The lam-alef ligature is read back from a PDF in the other order.
+    .replace(/\u0627\u0644/g, '\u0644\u0627');
 }
 
 // Tracked page-layout changes may contain a nested w:sectPr. Only a
@@ -39,6 +41,24 @@ function bodySectPr(xml) {
   const section = body && X.child(body, 'w:sectPr');
   return section ? X.outerXml(xml, section) : '';
 }
+
+/** The text of every paragraph of a story, in order, without what a tracked change removed. */
+function storyLines(xml) {
+  const lines = [];
+  for (const p of X.descendants(X.scan(xml), 'w:p')) {
+    const text = [];
+    X.walk(p, node => {
+      if (['w:p', 'w:del', 'w:moveFrom'].includes(node.name)) return false;
+      if (node.name === 'w:t') text.push(X.decodeEntities(X.innerXml(xml, node)));
+      return true;
+    });
+    if (text.length) lines.push(text.join(''));
+  }
+  return lines;
+}
+
+// Letters of the body: a running header or a page number is on every page and explains none.
+const bodyLength = zip => normalizeText(storyLines(zip.file('word/document.xml').asText()).join('\n')).length;
 
 async function verifyEditedDocx({
   originalBuffer,
@@ -51,7 +71,8 @@ async function verifyEditedDocx({
   structuralPlan = null,
   contextPlan = null,
   allowAddedMarkers = false,
-  allowedDeletions = null,
+  // Part → the original with only the session's own removals applied.
+  removals = null,
   render = null,
   originalRender = null,
   // The user asked for margins / orientation / page size: the section may change.
@@ -129,9 +150,9 @@ async function verifyEditedDocx({
       // Removing or adding the whole cover: the plan attests every other byte.
       const coverProof = name === 'word/document.xml' && ['cover', 'add'].includes(coverPlan?.kind) &&
         coverPlan.check(require('./session').createDocxSession(editedBuffer).model(name));
-      const { diff, reason } = compareStories(before, after, { name, allowSectionChange,
-        exactProof: coverProof || authorizedStructure, allowAddedMarkers,
-        allowedDeletions: allowedDeletions && typeof allowedDeletions === 'object' ? allowedDeletions[name] || null : null });
+      const rules = { name, allowSectionChange, exactProof: coverProof || authorizedStructure, allowAddedMarkers };
+      const { diff, reason: strict } = compareStories(before, after, rules);
+      const reason = strict && removals?.has(name) ? compareStories(removals.get(name), after, rules).reason : strict;
       report.diff[name] = diff;
       if (reason) {
         report.preservationError = reason;
@@ -154,17 +175,7 @@ async function verifyEditedDocx({
   try {
     for (const name of Object.keys(edited.files)) {
       if (!/^word\/(?:document|header\d*|footer\d*|footnotes|endnotes)\.xml$/.test(name)) continue;
-      const xml = edited.file(name).asText();
-      const root = X.scan(xml);
-      for (const p of X.descendants(root, 'w:p')) {
-        const text = [];
-        X.walk(p, node => {
-          if (['w:p', 'w:del', 'w:moveFrom'].includes(node.name)) return false;
-          if (node.name === 'w:t') text.push(X.decodeEntities(X.innerXml(xml, node)));
-          return true;
-        });
-        if (text.length) lines.push(text.join(''));
-      }
+      lines.push(...storyLines(edited.file(name).asText()));
     }
   } catch {
     report.preservationError = 'incomplete_diff';
@@ -221,6 +232,7 @@ async function verifyEditedDocx({
       const rendered = normalizeText(after.text);
       report.visibleAfter = rendered.length;
       if (before) report.visibleBefore = normalizeText(before.text).length;
+      report.bodyChange = bodyLength(edited) - bodyLength(original);
       // pdftotext interleaves table columns line by line, so a value written
       // into a narrow cell ("Coherente con las variables de estudio.") rarely
       // survives as one contiguous string. When the value IS in the story XML,

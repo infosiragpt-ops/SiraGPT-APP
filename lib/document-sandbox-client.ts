@@ -1,6 +1,5 @@
 import { parseHighlightRequest } from "../backend/src/modules/doc-sandbox/shared/pdf-highlight-intent"
 import { isReviewOnlyRequest } from "../backend/src/services/document-editing/review-intent"
-import { coverAddRequest } from "../backend/src/services/docx-engine/cover-request"
 import { isSectionReplacement } from "../backend/src/services/docx-engine/section-request"
 import { authenticatedFetch } from "./authenticated-fetch"
 import { getNormalizedApiBaseUrl } from "./api-base-url"
@@ -150,9 +149,6 @@ export function looksLikeExplicitDocumentEdit(prompt: string): boolean {
   const text = prompt.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim()
   if (isGeneratedArtifactReadRequest(prompt) || isReviewOnlyRequest(prompt)) return false
   if (isNewDocumentCreationRequest(prompt)) return false
-  // «crea una portada para este documento», «hazle una carátula a mi tesis»:
-  // the same rule the Word engine uses to add it to the user's file.
-  if (coverAddRequest(prompt)) return true
   if (/^no (?:cambies|cambiar|modifiques) nada\b/.test(text)) return true
   // The same parser supplies the server's exact occurrence. A question or
   // negation around a quoted phrase must never be permission to highlight it.
@@ -183,7 +179,7 @@ export function looksLikeExplicitDocumentEdit(prompt: string): boolean {
     .replace(QUOTED_EDIT_TEXT_RE, " ")
     .replace(/\\_/g, "_")
     .replace(/#+\s*/g, " ")
-    .replace(/\S+\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, " ")
+    .replace(/\S{1,200}\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, " ")
   if (cleaned
     .split(/[\n.;]+/)
     .map((clause) => clause.replace(/^\s*(?:(?:el|la|mi|este|esta)\s+)?(?:docx|word|excel|xlsx|pptx|powerpoint|pdf|documento|archivo)\b\s*[,:]?\s*/, "").trim())
@@ -242,7 +238,7 @@ export function fuzzyLooksLikeDocumentEdit(prompt: string): boolean {
   const text = raw
     .replace(/"[^"\n]*"|'[^'\n]*'|“[^”\n]*”|«[^»\n]*»/g, " ")
     .replace(/\\_/g, "_").replace(/#+\s*/g, " ")
-    .replace(/\S+\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, " ")
+    .replace(/\S{1,200}\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, " ")
     .replace(/[^a-z0-9ñ\s]/g, " ").replace(/\s+/g, " ").trim()
   if (!text || FUZZY_READ_ONLY_RE.test(text)) return false
   if (FUZZY_NEW_DOC_RE.test(text)) return false

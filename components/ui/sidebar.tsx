@@ -122,7 +122,10 @@ const SidebarProvider = React.forwardRef<
               ...style,
             } as React.CSSProperties
           }
-          className={cn("group/sidebar-wrapper  min-h-svh w-full has-[[data-variant=inset]]:bg-sidebar", className)}
+          // Without shadcn's `has-[[data-variant=inset]]:bg-sidebar`: no sidebar
+          // here is inset, and a :has() on this wrapper made the browser search
+          // the whole page for one on each key typed in the composer.
+          className={cn("group/sidebar-wrapper  min-h-svh w-full", className)}
           ref={ref}
           {...props}
         >

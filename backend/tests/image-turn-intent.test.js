@@ -38,6 +38,18 @@ test('a new subject is a new picture', () => {
   }
 });
 
+test('a picture described by itself is new even next to another one', () => {
+  for (const prompt of ['crea un icono para una app de comida', 'en estilo anime dibuja un gato', 'crea la imagen de un perro en la nieve',
+    'hazme un logo minimalista para una cafetería', 'dibuja la torre Eiffel de noche', 'crea un cartel que diga "Se vende"', 'imagen de un perro en la playa',
+    'crea la imagen de un colegio al amanecer', 'para mi cafetería necesito un logo minimalista']) {
+    assert.equal(resolveImageOperation({ prompt, hasRecentImage: true, imageComposer: true }), 'generate', prompt);
+  }
+  // The picture that is already there still takes the changes.
+  for (const prompt of ['ponle un sombrero', 'haz la imagen más grande', 'cambia el color del logo', 'mejora la foto', 'la misma imagen pero de noche']) {
+    assert.equal(resolveImageOperation({ prompt, hasRecentImage: true, imageComposer: true }), 'edit', prompt);
+  }
+});
+
 test('a rectangle is a format only when it describes the picture', () => {
   assert.equal(intent.detectAdaptationFrame('hazlo rectangular').frame, '16:9');
   assert.equal(intent.detectAdaptationFrame('para historia de instagram').frame, '9:16');

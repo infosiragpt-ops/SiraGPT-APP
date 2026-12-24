@@ -233,7 +233,7 @@ describe("user-facing copy", () => {
     assert.equal(friendlyGenerateError({ status: 401, message: "Tu token no es válido." }), SESSION_EXPIRED_MESSAGE)
     assert.equal(friendlyGenerateError({ status: 403, error: "Invalid token" }), SESSION_EXPIRED_MESSAGE)
     // A 403 about something else keeps its own Spanish copy.
-    const inactive = "El modelo seleccionado ya no está activo. Elige otro modelo en Imágenes y vuelve a enviar."
+    const inactive = "Este modelo de imagen no está activo."
     assert.equal(friendlyGenerateError({ status: 403, error: "image_model_inactive", message: inactive }), inactive)
   })
 

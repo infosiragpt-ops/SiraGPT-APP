@@ -6,6 +6,7 @@ const { detectTemplateIntent } = require('../document-template-intent');
 const { assertBoundedOfficePackage } = require('../document-editing/edit-output-proof');
 const { isReadOnlyDocumentReview } = require('../document-editing/review-intent');
 const { fileConversionTarget } = require('./conversion-intent');
+const { requestedCreateFormat } = require('./create-intent');
 
 const OFFICE = new Map([
   ['docx', ['word/document.xml', 'wordprocessingml.document', 'document']],
@@ -69,6 +70,9 @@ function selectOfficeDelivery({ instruction, sourceFiles = [], outputs, nodes, e
   }
   const conversion = fileConversionTarget(rawUserRequest);
   const wanted = new Set(analysis.requested_formats.map(f => f.extension.slice(1)));
+  // «una carta de PRESENTACIÓN en word»: the word names no deck.
+  const named = requestedCreateFormat(rawUserRequest);
+  if (named && named !== 'pptx' && !/\b(?:pptx?|power\s*point|diapositivas?|slides?)\b/i.test(rawUserRequest)) wanted.delete('pptx');
   if (!wanted.size && conversion) wanted.add(conversion);
   const template = detectTemplateIntent({
     prompt: rawUserRequest,

@@ -86,6 +86,7 @@ const minimaxMusic = require('../services/ai/minimax-music');
 const sunoMusic = require('../services/ai/suno-music');
 const musicRegistry = require('../services/ai/music-model-registry');
 const { bindRequestAbort, isAbortError } = require('../utils/abort-signal');
+const { SlidingWindowRateLimiter } = require('../utils/sliding-window-rate-limiter');
 const { classifyImageGenError } = require('../services/image-error-classifier');
 const agentFilters = require('../services/agents/filters');
 const OpenAI = require('openai');
@@ -553,6 +554,40 @@ function buildCompactionCompletion(runtime, req) {
     });
     return response?.choices?.[0]?.message?.content || '';
   };
+}
+
+/** Where the model that the person picked runs, or null when it cannot take a short question now. */
+async function pickedModelRuntime(req, { provider, model }) {
+  const picked = honorPickerModel(model, { provider });
+  const name = picked.model || String(model || '').trim();
+  const { isCustom } = await resolveCustomConnectionForTurn({ provider: picked.provider || provider, model: name, prisma });
+  const runsOn = resolveGenerateProvider(picked.provider || provider, name);
+  if (isCustom || isSiraMiniAlias(name) || /^typesafe$/i.test(runsOn) || !providerConnectionReady(runsOn)) return null;
+  const entry = modelRouter.getModel(name);
+  if (entry && !modelRouter.isPlanEligible(entry.plans, req.user.plan || 'FREE')) return null;
+  return { client: createProviderClientForRequest(runsOn, req, { model: name }).client, provider: runsOn, model: name };
+}
+
+/**
+ * What the person wants with a picture (media/picture-judge.js), read by the
+ * model they picked. Null when nothing has to be asked or it did not answer:
+ * the rule of media/media-request.js decides.
+ */
+async function judgePictureForTurn(req, { prompt, chatId, provider, model, repliedId, attachedIds, signal }) {
+  try {
+    return await require('../services/media/picture-judge').judgePicture({
+      prisma,
+      userId: req.user.id,
+      chatId,
+      prompt,
+      repliedId,
+      attachedIds,
+      ask: async (question) => {
+        const runtime = await pickedModelRuntime(req, { provider, model });
+        return runtime && require('../services/ai/short-answer').shortAnswer({ ...runtime, ...question, signal });
+      },
+    });
+  } catch (_) { return null; }
 }
 
 // One-shot boot-time provider-key audit. Logs a single WARN for each
@@ -1042,6 +1077,30 @@ router.get('/models', optionalAuth, responseCache({ ttlMs: 5 * 60_000, namespace
   }
 });
 
+const pictureIntentLimiter = new SlidingWindowRateLimiter({ windowMs: 60_000, maxRequests: 60 });
+
+// Does the message ask to draw, to change the picture in view, or for words?
+// The composer asks before it sends the message; `kind: null` leaves the
+// answer to the rule that both sides share (media/media-request.js).
+router.post('/intent/picture', authenticateToken, async (req, res) => {
+  const { prompt, chatId, provider, model, repliedId, attachedIds } = req.body || {};
+  if (![prompt, provider, model].every((value) => typeof value === 'string' && value.trim())) {
+    return res.status(400).json({ error: 'E_PARAMS' });
+  }
+  const { allowed } = await pictureIntentLimiter.check(String(req.user.id));
+  const { signal } = bindRequestAbort(req, res);
+  const verdict = allowed && await judgePictureForTurn(req, {
+    prompt: prompt.trim(),
+    chatId: typeof chatId === 'string' ? chatId : null,
+    provider,
+    model,
+    repliedId: typeof repliedId === 'string' ? repliedId : null,
+    attachedIds: Array.isArray(attachedIds) ? attachedIds.map(resolveFileId).filter(Boolean).slice(0, 20) : [],
+    signal,
+  });
+  return res.json({ kind: verdict?.kind || null, pictureId: verdict?.pictureId || null });
+});
+
 router.post('/intent/semantic', optionalAuth, async (req, res) => {
   try {
     const rawUserRequest = String(req.body?.prompt || req.body?.message || '').trim();
@@ -1375,6 +1434,7 @@ function buildCiraRuntimePromptBlock(bundle) {
 async function loadUserFile(fileRef, userId, clientMetadata = null) {
   const id = resolveFileId(fileRef);
   if (!id || !userId) return null;
+  if (/^artifact:/.test(id)) return require('../services/media/chat-pictures').drawnPictureFile(id, userId);
   const file = await prisma.file.findFirst({
     where: { id, userId, deletedAt: null }
   });
@@ -2286,6 +2346,19 @@ function historyRowsWithInlineImages(rows, isImageAttachment) {
   return keep;
 }
 
+/**
+ * What an earlier message says of the pictures sent with it that the model does
+ * not get there. «An image is attached» with no image made it answer about a
+ * picture that it could not see.
+ */
+function nameSentImages(files, recovered, seen) {
+  const broughtBack = seen ? 'va de nuevo con el último mensaje' : 'lo que se ve en ella va con el último mensaje';
+  return files.length ? `\n\n[${files.map((file) => {
+    const name = String(file.name || file.originalName || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    return `Imagen enviada${name ? ` «${name}»` : ''}: ${recovered?.has(resolveFileId(file)) ? broughtBack : 'aquí solo queda su nombre'}`;
+  }).join('. ')}.]` : '';
+}
+
 function stopGenerateSseHeartbeat(handle) {
   try {
     const { sseCancelClearsHeartbeat } = require('../services/agent-runner/engine-adapter');
@@ -2690,6 +2763,10 @@ router.post(
     // Agent Skills picked in the composer («+ → Skills»): up to 3 names.
     body('skills').optional().isArray({ max: 3 }),
     body('skills.*').optional().isString().isLength({ min: 1, max: 64 }),
+    // What the message wants with a picture, when the composer asked the picked
+    // model (POST /intent/picture). To draw or to change goes to /generate-image.
+    // «ask»: the composer could not (a message queued in a chat nobody has open).
+    body('pictureIntent').optional().isIn(['ask', 'both', 'about', 'words']),
     // Client IANA time zone (lib/api.ts sends Intl's): «mañana a las 9» in the
     // automations tool means 09:00 where the user is. Validated downstream.
     body('timeZone').optional({ nullable: true }).isString().isLength({ max: 64 }),
@@ -3946,16 +4023,34 @@ router.post(
       // attachments of the new user message (prod 2026-09-27: «cuando es 2+2?»
       // was saved and shown with the chat's earlier (a+b)² screenshot).
       let __recoveredFileRefs = null;
-      if (!excerptReview && isAuth && userId && canPersist && (!Array.isArray(files) || files.length === 0)
-        && messageAttachments.looksLikeDocumentFollowupQuestion(prompt)) {
+      // What the message wants with a picture of the chat. The composer already
+      // asked the picked model; an answer made again asks it here.
+      const __askPicture = req.body.pictureIntent === 'ask' || (regenerate && !req.body.pictureIntent);
+      let pictureIntent = __askPicture ? null : req.body.pictureIntent || null;
+      // «De la imagen que te di, ¿cuál es la respuesta correcta?»: that picture
+      // and nothing else. Without one in the chat, «explica la foto» can still
+      // be about a picture inside a document.
+      let __chatPictures = [];
+      if (!excerptReview && isAuth && userId && canPersist) {
+        const sentFiles = (Array.isArray(files) ? files : []).map(resolveFileId).filter(Boolean);
         try {
-          const __reattachedDocs = await messageAttachments.resolveChatDocumentFileIds(prisma, {
-            userId,
-            chatId,
-            providedFileIds: [],
+          if (__askPicture && !verifiedCodingWorkspace && !__publicWebReadonly) {
+            pictureIntent = (await judgePictureForTurn(req, { prompt, chatId, provider, model, attachedIds: sentFiles, signal }))?.kind || null;
+          }
+          __chatPictures = await require('../services/media/chat-pictures').picturesForTurn(prisma, {
+            userId, chatId, prompt, intent: pictureIntent, sent: sentFiles,
           });
+          let __reattachedDocs = __chatPictures;
+          if (!__reattachedDocs.length && !sentFiles.length && messageAttachments.looksLikeDocumentFollowupQuestion(prompt)) {
+            __reattachedDocs = await messageAttachments.resolveChatDocumentFileIds(prisma, {
+              userId,
+              chatId,
+              providedFileIds: [],
+            });
+          }
           if (Array.isArray(__reattachedDocs) && __reattachedDocs.length > 0) {
-            files = __reattachedDocs;
+            // «¿Qué cláusula del contrato incumple el muro de la foto?» needs both.
+            files = [...files || [], ...__reattachedDocs];
             __recoveredFileRefs = new Set(__reattachedDocs.map((ref) => String(
               ref && typeof ref === 'object' ? (ref.id || ref.fileId || '') : ref,
             )).filter(Boolean));
@@ -3991,7 +4086,8 @@ router.post(
 
         let __skippedRecoveredImages = 0;
         if (__recoveredFileRefs && __recoveredFileRefs.size > 0) {
-          const imageRelevant = messageAttachments.looksLikeImageFollowupQuestion(prompt);
+          const imageRelevant = __chatPictures.length > 0
+            || (pictureIntent !== 'words' && messageAttachments.looksLikeImageFollowupQuestion(prompt));
           const __beforeImageFilter = processedFiles.length;
           processedFiles = processedFiles
             .filter((pf) => {
@@ -4703,7 +4799,7 @@ router.post(
           __requestBrief = requestBrief.buildRequestBrief({
             prompt,
             recentTurns: __pr3RecentTurns || [],
-            attachments: processedFiles,
+            attachments: processedFiles.map((file) => (__chatPictures.includes(file?.id) ? { ...file, fromChat: true } : file)),
             priorArtifact: __priorArtifact,
             coreference: __pr3CorefResult,
             repairDetection: __pr6RepairDetection,
@@ -5759,6 +5855,7 @@ router.post(
                 chatId: canPersist ? chatId : null,
                 text: planningPrompt,
                 signature: req._rlcdSignature || null,
+                picture: pictureIntent,
                 hasImageAttachment: (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles))
                   ? processedFiles.some((file) => file && isImageMime(file.mimeType || file.type))
                   : false,
@@ -5767,7 +5864,8 @@ router.post(
               // TypeSafe Jev (when configured) re-decides the uncertain band with a
               // model trained for calibrated probabilities. Fail-open, ≤1.5 s.
               try {
-                const __refined = await rlcd.refineMediaIntentWithJev(req._rlcdMedia, {
+                // The picked model already read what the message wants with a picture.
+                const __refined = !pictureIntent && await rlcd.refineMediaIntentWithJev(req._rlcdMedia, {
                   chatId: canPersist ? chatId : null,
                   text: planningPrompt,
                   hasImageAttachment: (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles))
@@ -5788,7 +5886,7 @@ router.post(
               try {
                 __documentEditTurn = (typeof processedFiles !== 'undefined' && Array.isArray(processedFiles))
                   && processedFiles.some((file) => file && !isImageMime(file.mimeType || file.type))
-                  && require('../services/agents/agentic-trigger').isDocumentEditRequest(prompt);
+                  && require('../services/agents/agentic-trigger').isDocumentEditRequest(prompt, processedFiles);
               } catch (_) { __documentEditTurn = false; }
               if (__documentEditTurn && req._rlcdMedia.ask) {
                 generateLog.info('rlcd.media_ask_skipped', { reason: 'document_edit_turn' });
@@ -6828,11 +6926,12 @@ router.post(
       // turn (no document/spreadsheet/PDF attached) through a vision model
       // if one is reachable — so "transcribe this screenshot" works even on
       // the free text model. Document-centric turns keep the user's model
-      // and drop loose images, preserving the existing document focus.
+      // and drop loose images, preserving the existing document focus, unless
+      // the message is about a picture that was brought back for it.
       const nativeVisionForTurn = routeSupportsVision(actualProvider, actualModel);
       const keepImagesForVision = processedFiles.some(f => isImageFileRecord(f))
         && (nativeVisionForTurn
-          || (!currentTurnHasNonImageFiles && routeCanReachVision(actualProvider, actualModel)));
+          || ((!currentTurnHasNonImageFiles || __chatPictures.length > 0) && routeCanReachVision(actualProvider, actualModel)));
       let messages = [systemInstruction];
       // «está en inglés», «los nombres son…» said while recordings of this
       // turn or of earlier turns are still in the queue reach their jobs
@@ -6883,20 +6982,25 @@ router.post(
           // intentionally omitted so a "dame un resumen" request cannot
           // drift into a previous weather/image-generation context.
           const historicalImageFiles = parsedFiles.filter(isHistoryImageAttachment);
-          // Older image rows keep a named stub instead of their pixels.
-          const imagesInlineForRow = inlineImageRows.has(historyIndex);
-          const imageFiles = currentTurnHasNonImageFiles || !imagesInlineForRow ? [] : historicalImageFiles;
+          // Only a picture that can be opened here travels with its message.
+          // A question about an earlier one brings it back with the last
+          // message; the others are just named.
+          const canVision = routeSupportsVision(actualProvider, actualModel);
+          const imageFiles = canVision && !currentTurnHasNonImageFiles && inlineImageRows.has(historyIndex)
+            ? historicalImageFiles.filter((f) => f.path && fsSync.existsSync(f.path) && !__recoveredFileRefs?.has(resolveFileId(f)))
+            : [];
 
           const nonImageFiles = parsedFiles.filter(f =>
             !(isImageMime(f.mimeType) || isImageMime(f.type) || f?.type === 'image')
           );
 
-          const canVision = routeSupportsVision(actualProvider, actualModel);
+          const namedImages = m.role === 'USER'
+            ? nameSentImages(historicalImageFiles.filter((f) => !imageFiles.includes(f)), keepImagesForVision ? __recoveredFileRefs : null, nativeVisionForTurn) : '';
 
-          if (imageFiles.length > 0 && canVision) {
-            let textContent = m.content;
+          if (imageFiles.length > 0) {
+            let textContent = m.content + namedImages;
 
-            if (m.role === 'USER' && imageFiles.length > 0) {
+            if (m.role === 'USER') {
               // Task-first: the user's text is the task, the image is its
               // content. The old "please transcribe" wording hijacked terse
               // instructions into bare transcriptions.
@@ -6909,25 +7013,20 @@ router.post(
 
             for (const imgFile of imageFiles) {
               try {
-                const imagePath = imgFile.path;
-                if (imagePath && fsSync.existsSync(imagePath)) {
-                  // Async read: a multi-MB image read with readFileSync blocks
-                  // the event loop and stalls every concurrent SSE stream.
-                  const imageData = await fs.readFile(imagePath);
-                  const base64Image = imageData.toString('base64');
-                  const mimeType = imgFile.mimeType || imgFile.type || 'image/png';
+                // Async read: a multi-MB image read with readFileSync blocks
+                // the event loop and stalls every concurrent SSE stream.
+                const imageData = await fs.readFile(imgFile.path);
+                const base64Image = imageData.toString('base64');
+                const mimeType = imgFile.mimeType || imgFile.type || 'image/png';
 
-                  contentArray.push({
-                    type: 'image_url',
-                    image_url: {
-                      url: `data:${mimeType};base64,${base64Image}`,
-                      detail: 'high'
-                    }
-                  });
-                  generateLog.info('history.image_added', { imageCount: 1 });
-                } else {
-                  generateLog.warn('history.image_missing', { imageCount: 1 });
-                }
+                contentArray.push({
+                  type: 'image_url',
+                  image_url: {
+                    url: `data:${mimeType};base64,${base64Image}`,
+                    detail: 'high'
+                  }
+                });
+                generateLog.info('history.image_added', { imageCount: 1 });
               } catch (imgError) {
                 generateLog.warnError('history.image_processing_failed', imgError);
               }
@@ -6955,17 +7054,7 @@ router.post(
               content: contentArray
             });
           } else {
-            let messageContent = m.content;
-
-            if (imageFiles.length > 0 && !canVision) {
-              const imageNames = imageFiles.map(f => f.name || f.originalName || 'imagen').join(', ');
-              messageContent += `\n\n[${imageFiles.length} imagen(es) adjunta(s): ${imageNames}. Este modelo no soporta entrada de imagen; las imágenes no se pudieron procesar visualmente.]`;
-            } else if (currentTurnHasNonImageFiles && historicalImageFiles.length > 0) {
-              messageContent += `\n\n[${historicalImageFiles.length} previous image attachment(s) omitted because the current user turn has document attachments. Do not use those previous visuals unless explicitly requested.]`;
-            } else if (!imagesInlineForRow && historicalImageFiles.length > 0) {
-              const imageNames = historicalImageFiles.map(f => f.name || f.originalName || 'imagen').join(', ');
-              messageContent += `\n\n[${historicalImageFiles.length} imagen(es) adjunta(s) anteriormente: ${imageNames}. Solo las imágenes más recientes viajan en cada turno; si el usuario pide volver a esta, pídele que la reenvíe.]`;
-            }
+            let messageContent = m.content + namedImages;
 
             if (nonImageFiles.length > 0) {
               const fileContext = nonImageFiles.map(f => {
@@ -7120,7 +7209,7 @@ router.post(
             'Greek $\\alpha, \\beta, \\pi$, sub/superscripts $x_1, y^2$, matrices $\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$.';
         }
 
-        const documentTurnGuard = currentTurnHasNonImageFiles
+        const documentTurnGuard = currentTurnHasNonImageFiles && !__chatPictures.length
           ? [
             'CURRENT TURN DOCUMENT LOCK:',
             '- The attached document/spreadsheet/PDF files below are the active source for this user request.',
@@ -7893,6 +7982,7 @@ router.post(
             // Warm it now: resolved (usually without a DB read) by the time a
             // failure needs it, so the lookup never delays the first byte.
             void __turnModelLabel();
+            let __drawnPictures = '';
             // Set true once the agentic loop has streamed a sentinel to the
             // client; if we then fall back to the plain stream we must wipe
             // that sentinel first (aiService.generateStream only appends).
@@ -7916,7 +8006,7 @@ router.post(
               const hasImages = (processedFiles || []).some((f) => f && isImageMime(f.mimeType || f.type));
               const __imageMediaTurn = hasImages && (() => {
                 try {
-                  return require('../services/agents/media-intent').isImageMediaRequest(prompt);
+                  return require('../services/agents/media-intent').isImageMediaRequest(prompt, { picture: pictureIntent });
                 } catch (_) { return false; }
               })();
               const priorHistory = Array.isArray(messages) ? messages.slice(0, -1) : [];
@@ -7925,8 +8015,9 @@ router.post(
               // this gate, not the vision subset.
               let documentEditRequested = false;
               try {
-                documentEditRequested = require('../services/agents/agentic-trigger')
-                  .isDocumentEditRequest(prompt);
+                // A turn about a picture is never an edit of a document.
+                documentEditRequested = (!pictureIntent || pictureIntent === 'words')
+                  && require('../services/agents/agentic-trigger').isDocumentEditRequest(prompt, processedFiles || []);
               } catch (_) { documentEditRequested = false; }
               // «agrega 2 ejemplos más a tu explicación»: the brief resolved
               // the target to the previous ANSWER — the edit verb must not
@@ -7951,6 +8042,7 @@ router.post(
                 prompt,
                 history: priorHistory,
                 files: processedFiles || [],
+                pictureIntent,
                 customGptCapabilities: customGpt ? (customGpt.capabilities || null) : null,
                 chip: req.body && (req.body.chip || req.body.modality || req.body.generationLane || req.body.lane),
               });
@@ -7980,7 +8072,7 @@ router.post(
                     }
                   } catch (_) { /* gate decides with what was read */ }
                 }
-                createDocRequested = __agentRunner.shouldRunAgentRunner({
+                createDocRequested = (!pictureIntent || pictureIntent === 'words') && __agentRunner.shouldRunAgentRunner({
                   files: processedFiles || [],
                   hasPriorArtifacts,
                   priorArtifactFormat,
@@ -8184,6 +8276,30 @@ router.post(
                 try {
                   agenticCustomGptPersona = customGpt ? (masterPrompt.buildCustomGptPromptBlock(customGpt) || '') : '';
                 } catch (_) { agenticCustomGptPersona = ''; }
+                // The loop's model sees the pictures of the turn, as the plain
+                // stream does. Four are enough to answer and to change one.
+                const turnPictures = processedFiles.filter(isImageFileRecord).slice(0, 4);
+                let agenticImages = [];
+                if (turnPictures.length && nativeVisionForTurn) {
+                  agenticImages = (await Promise.all(turnPictures
+                    .map((file) => aiService.prepareImageForVision(file.path, imageAttachmentVision.imageMimeFor(file))))).filter(Boolean);
+                } else if (turnPictures.length && !['draw', 'edit'].includes(pictureIntent) && !directWordCover) {
+                  // One that does not see them gets them read, and the person
+                  // is told by whom. Failing that, the text that was found in
+                  // them when they were uploaded.
+                  const tell = turnProgress.modelSink({ modelId: actualModel, modelLabel: await __turnModelLabel() });
+                  tell({ type: 'vision_prep', files: turnPictures.length, name: turnPictures[0].originalName || turnPictures[0].name });
+                  const read = await aiService.answerImagesWithVision(turnPictures, imageAttachmentVision.buildPictureReadingRequest(prompt), {
+                    provider: actualProvider, model: actualModel, signal, detailed: true,
+                  });
+                  if (read.text) tell({ type: 'vision_switch', from: actualModel, to: read.model });
+                  const seen = read.text || turnPictures.map((file) => String(file.extractedText || '').trim()).filter(Boolean).join('\n\n');
+                  agenticAttachedDocuments = [
+                    agenticAttachedDocuments,
+                    `--- ${turnPictures.length > 1 ? 'Imágenes' : 'Imagen'}: ${turnPictures.map((file) => file.originalName || file.name || 'imagen').join(', ')} ---\n${seen
+                      || 'No se pudo leer. Dilo así, sin suponer lo que muestra.'}`,
+                  ].filter(Boolean).join('\n\n');
+                }
                 __agenticDidStream = true;
                 // Hand-off: the pipeline rows are settled; the loop reports
                 // its own model calls as `agent_model` rows.
@@ -8240,6 +8356,8 @@ router.post(
                       ? (customGpt.actions || null)
                       : null,
                   userQuery: prompt,
+                  images: agenticImages,
+                  pictureIntent,
                   history: priorHistory,
                   res,
                   signal,
@@ -8290,6 +8408,11 @@ router.post(
                     imageModel: typeof req.body?.imageModel === 'string' ? req.body.imageModel : undefined,
                     imageProvider: typeof req.body?.imageProvider === 'string' ? toImageEngineProvider(req.body.imageProvider) : undefined,
                     imageQuality: req.body?.imageQuality,
+                    // Pictures drawn from the chat follow the rules of
+                    // /generate-image: the same plans and the same price.
+                    paidMedia: requirePaidPlan.hasPaidAccess(req.user),
+                    userPlan: req.user?.plan,
+                    chargePictures: ({ model: imageModel, count }) => recordApiUsage({ prisma, userId, model: imageModel, tokens: 1000 * count }),
                     permission: chatPermission,
                     // IANA zone from the client (automations tool: «mañana a las 9» is
                     // the user's 09:00); UTC when absent or invalid. Inline on purpose:
@@ -8321,6 +8444,11 @@ router.post(
                       ? Math.max(0.01, Number(req.body.coworkBudget.maxCostUsd))
                       : null,
                     fileIds: agenticFileIds,
+                    // Files of earlier messages: a new picture is not made
+                    // from them, and a change works on the one asked about.
+                    recoveredFileIds: [...(__recoveredFileRefs || [])],
+                    chatPictureIds: __chatPictures,
+                    pictureIntent,
                     generatedArtifactRefs: __chatGeneratedRefs,
                     fileMetadata: (processedFiles || []).map((file) => ({
                       id: file && (file.id || file.fileId || file.uploadId || file.databaseId),
@@ -8331,7 +8459,7 @@ router.post(
                     // Lets media-intent treat edit phrasings ("mejora la
                     // calidad", "recorta la imagen") as img2img edits.
                     hasImageAttachment: (processedFiles || []).some(
-                      (file) => file && isImageMime(file.mimeType || file.type)
+                      (file) => file && isImageMime(file.mimeType || file.type) && !__chatPictures.includes(file.id)
                     ),
                   },
                 });
@@ -8384,6 +8512,10 @@ router.post(
                 // them as success so the route delivers it instead of discarding
                 // it and re-generating via the plain stream.
                 const __agenticOk = agenticStream.isHandledAgenticChatResult(agenticResult);
+                // Pictures already drawn, and charged, stay with the answer
+                // whoever ends up writing it.
+                __drawnPictures = __agenticOk ? '' : agenticStream.drawnPicturesCard?.(agenticResult) || '';
+                req._agentDrawnPictures = __drawnPictures;
                 let __degrade = null;
                 if (!__agenticOk && agenticResult && agenticResult.stoppedReason) {
                   // One decision for every degraded run (agentic-degrade-policy):
@@ -8436,7 +8568,7 @@ router.post(
                       // honest close appends its own copy, so the user read
                       // both glued together. Clear the buffer first.
                       if (__agenticDidStream) {
-                        try { res.write(`data: ${JSON.stringify({ replace: true, content: '' })}\n\n`); } catch (_) { /* socket gone */ }
+                        try { res.write(`data: ${JSON.stringify({ replace: true, content: __drawnPictures })}\n\n`); } catch (_) { /* socket gone */ }
                       }
                       closeGenerateSseWithError(res, {
                         message: __degrade.message,
@@ -8512,7 +8644,7 @@ router.post(
             // does NOT emit a leading replace, so without this the plain answer
             // would render glued onto the discarded agent-task-state sentinel.
             if (__agenticDidStream && !res.writableEnded) {
-              try { res.write(`data: ${JSON.stringify({ replace: true, content: '' })}\n\n`); } catch (_) { /* socket gone */ }
+              try { res.write(`data: ${JSON.stringify({ replace: true, content: __drawnPictures })}\n\n`); } catch (_) { /* socket gone */ }
             }
 
             } // End conversational tool routing.
@@ -8628,6 +8760,10 @@ router.post(
             });
             turnStop.checkpoint();
             if (memoryContextChanged) return '';
+            // A retry or a correction of this answer clears the screen.
+            if (__drawnPictures && !res.writableEnded) {
+              try { res.write(`data: ${JSON.stringify({ replace: true, content: `${__drawnPictures}${out || ''}` })}\n\n`); } catch (_) { /* socket gone */ }
+            }
             // Annotate the span with tokensIn / tokensOut now that we
             // have a final completion. Best-effort: failures don't
             // surface to the caller.
@@ -9502,6 +9638,8 @@ router.post(
         // cannot downgrade real deliverables to plain filenames.
         if (typeof req._agentPersistedContent === 'string' && req._agentPersistedContent.trim()) {
           finalContent = req._agentPersistedContent;
+        } else if (req._agentDrawnPictures) {
+          finalContent = `${req._agentDrawnPictures}${finalContent}`;
         }
 
         // RLCD: score confidence, optionally defer, attach metadata.
@@ -11736,6 +11874,8 @@ router.post(
   [
     body('prompt').trim().notEmpty().withMessage('Prompt is required'),
     body('chatId').optional().isString(),
+    // Stop names the drawing with it.
+    body('streamId').optional().isString().isLength({ min: 1, max: 160 }),
     body('fileId').optional().isString().isLength({ min: 1, max: 160 }),
     body('referenceFileIds').optional().isArray({ max: 8 }),
     body('referenceFileIds.*').isString().isLength({ min: 1, max: 160 }),
@@ -11744,8 +11884,9 @@ router.post(
     body('operation').optional().isIn(['generate', 'edit', 'reframe']),
     body('background').optional().isIn(['transparent']),
     body('maskDataUrl').optional().isString().isLength({ max: 8 * 1024 * 1024 + 32 }),
-    body('provider').trim().notEmpty().withMessage('Provider is required'),
-    body('model').trim().notEmpty().withMessage('Model is required'),
+    // Nobody picks an image model on screen; API clients may still name one.
+    body('provider').optional().isString().trim(),
+    body('model').optional().isString().trim(),
     body('aspectRatio').optional().isIn(Object.keys(IMAGE_ASPECT_RATIOS)).withMessage('Invalid image aspect ratio'),
     body('quality').optional().isIn(['512px', '1K', '2K', '4K']).withMessage('Invalid image quality'),
     body('imageCount').optional().isInt({ min: 1, max: 5 }).withMessage('Image count must be between 1 and 5'),
@@ -11773,6 +11914,13 @@ router.post(
     // resultado en el chat, y el frontend lo recupera por polling.
     let detachOnDisconnect = false;
     let persistChatId = null;
+    // Closing the page lets it finish; Stop (POST /stop-stream) ends it here.
+    const stopKey = streamControlKey(req.user.id, req.body.streamId, req.body.chatId, 'image');
+    if (stopKey) streamControllers.set(stopKey, requestAbortController);
+    const stopped = () => Boolean(requestAbortController.__siraStopReason);
+    const closeToStop = () => {
+      if (streamControllers.get(stopKey) === requestAbortController) streamControllers.delete(stopKey);
+    };
     res.on('close', () => {
       if (!res.writableEnded) {
         clientDisconnected = true;
@@ -11789,15 +11937,18 @@ router.post(
       stopKeepAlive();
     });
 
-    // The picked image model's display name for the honest failure copy
-    // («<modelo> no pudo generar la imagen: <causa>…»). Never a raw id.
+    // The image model's display name for the honest failure copy («<modelo> no
+    // pudo generar la imagen: <causa>…»), never a raw id, and whether the
+    // request named that model: only the catalog's own choice may change.
     let imageModelLabel = '';
+    let imageModelNamed = false;
     try {
       const errors = validationResult(req);
       if (!errors.isEmpty()) {
         return res.status(400).json({ errors: errors.array() });
       }
       let { prompt, chatId, provider, model, fileId, referenceFileIds, documentFileIds, aspectRatio, quality, imageCount: rawImageCount, target: editTarget, selection: editSelection, operation: requestedOperation, maskDataUrl, background, replyToImage } = req.body;
+      imageModelNamed = Boolean(model);
       const isReplyToImage = replyToImage === true;
       const originalAttachmentOrder = [fileId, ...(Array.isArray(referenceFileIds) ? referenceFileIds : [])].filter(Boolean).map(String);
       let attachedDocRecords = [];
@@ -11805,7 +11956,7 @@ router.post(
       // fileId + referenceFileIds. Partition owned non-image documents into
       // documentFileIds so PDF+Imágenes grounds generation/editing via RAG
       // instead of failing image-source validation.
-      if (!requestedOperation && originalAttachmentOrder.length > 0 && req.user?.id) {
+      if ((!requestedOperation || requestedOperation === 'generate') && originalAttachmentOrder.length > 0 && req.user?.id) {
         try {
           const uniqueCandidateIds = [...new Set(originalAttachmentOrder)];
           let fetchedRecords = [];
@@ -11846,6 +11997,8 @@ router.post(
         && !editSelection
         && !maskDataUrl
         && !background
+        // A document sent with the message is what the picture is about.
+        && (!documentFileIds?.length || require('../services/agents/image-directive').detectPreviousImageCue(prompt, { strict: true }))
       );
       if (isImplicitHistoryFollowup && chatId) {
         try {
@@ -11861,6 +12014,13 @@ router.post(
       }
       if (background && (operation !== 'edit' || editSelection || maskDataUrl)) {
         return res.status(400).json({ error: 'Quitar el fondo requiere editar la imagen completa.', code: 'E_PARAMS' });
+      }
+      const imageModels = require('../services/media/active-image-model');
+      const imageModelNeeds = { prisma, editing: operation !== 'generate', background, plan: req.user.plan };
+      if (!model) {
+        const active = await imageModels.imageModelForTurn(imageModelNeeds);
+        if (!active) return res.status(503).json(imageModels.NO_MODEL);
+        ({ model, provider } = active);
       }
       const honoredImagePick = honorPickerModel(model, { provider });
       if (honoredImagePick.model) {
@@ -11945,17 +12105,22 @@ router.post(
       // the explicit words («la imagen anterior») reach back into the history.
       // API clients that send referenceFileIds alone keep the old contract
       // (first reference = canvas, clitic cue honoured).
-      const composerUploads = Boolean(fileId) && Array.isArray(referenceFileIds) && referenceFileIds.length >= 2
-        && String(referenceFileIds[0]) === String(fileId);
-      const previousImageCue = (() => { try { return require('../services/agents/image-directive').detectPreviousImageCue(prompt, { strict: composerUploads }); } catch (_) { return false; } })();
-      const primaryFromHistory = Boolean(previousImageCue) && !requestedOperation
+      const uploadOrder = Boolean(fileId) && Array.isArray(referenceFileIds) && String(referenceFileIds[0]) === String(fileId);
+      const composerUploads = uploadOrder && referenceFileIds.length >= 2;
+      // The composer says «edit» after reading the message with the model; the
+      // words still say which picture. «Ponle este logo a la imagen anterior»
+      // works on the chat's; a reply, a marked zone and the viewer pin theirs.
+      const composerEdit = uploadOrder && requestedOperation === 'edit' && !isReplyToImage && !editSelection && !maskDataUrl && !background;
+      const previousImageCue = (() => { try { return require('../services/agents/image-directive').detectPreviousImageCue(prompt, { strict: composerUploads || composerEdit }); } catch (_) { return false; } })();
+      const primaryFromHistory = Boolean(previousImageCue) && (!requestedOperation || composerEdit)
         && (!fileId || (Array.isArray(referenceFileIds) && referenceFileIds.map(String).includes(String(fileId))));
       // With the composer's upload order the pictures and the words pick the
       // canvas («ponle este logo a la foto» → the photo), never the first
       // file by accident. A history canvas, when the cue finds one, still
       // wins inside the resolver.
-      const arrangeByIntent = (!requestedOperation && composerUploads) ? prompt : null;
-      let sourceImages = operation === 'generate' ? [] : await require('../services/media/image-source').resolveImageSources({ fileId, referenceFileIds, primaryFromHistory, arrangeByIntent }, {
+      const arrangeByIntent = ((!requestedOperation || composerEdit) && composerUploads) ? prompt : null;
+      const { resolveImageSources, drawnHere } = require('../services/media/image-source');
+      let sourceImages = operation === 'generate' ? [] : await resolveImageSources({ fileId, referenceFileIds, primaryFromHistory, arrangeByIntent }, {
         prisma, userId, chatId, signal: requestAbortController.signal, requireChatOwnership: true,
       });
       // A follow-up promoted to an edit by the history pre-check, but the
@@ -11969,14 +12134,16 @@ router.post(
       // keep the user's selected model (AGENTS.md §13) and pivot implicit edit/reframe
       // to Visual-DNA + Cumulative-State locked generation instead of 400!
       // Explicit edit inputs (viewer «Editar», fileId, referenceFileIds, mask,
-      // selection, transparent background) still validate and reject below.
+      // selection, transparent background) still validate and reject below,
+      // and so does a photo the person sent: only what was drawn here has a
+      // description to draw it again from.
       let historyAnchorSource = null;
       const modelSupportsPixelEdit = !grokImageRequested
         && imageEngine.canEditImage({ model, provider: engineProviderForPick(grokImageRequested ? 'xAI' : provider, model) });
       const canPivotToVisualDnaReply = Boolean(
         isReplyToImage && !maskDataUrl && !editSelection && !background
       );
-      if (sourceImages.length > 0 && !modelSupportsPixelEdit && (isImplicitHistoryFollowup || canPivotToVisualDnaReply)) {
+      if (drawnHere(sourceImages[0]) && !modelSupportsPixelEdit && (isImplicitHistoryFollowup || canPivotToVisualDnaReply)) {
         historyAnchorSource = sourceImages[0];
         if (!explicitPromptAspect && !editWordedFrame && historyAnchorSource?.metadata?.aspectRatio) {
           aspectRatio = normalizeImageAspectRatio(historyAnchorSource.metadata.aspectRatio);
@@ -11998,7 +12165,7 @@ router.post(
         ? originalAttachmentOrder
         : [fileId, ...(Array.isArray(referenceFileIds) ? referenceFileIds : [])].filter(Boolean).map(String);
       const uploadedReferences = [
-        ...sourceImages.filter((source) => source.record && !source.metadata?.operation && !/^(?:generated-|image-)/.test(source.record.filename || '')),
+        ...sourceImages.filter((source) => source.record && !drawnHere(source)),
         ...attachedDocRecords.map((rec) => ({ fileId: rec.id, record: rec })),
       ]
         .slice()
@@ -12050,7 +12217,7 @@ router.post(
       if (grokImageRequested) {
         if (!activeGrokImage) {
           return res.status(403).json({
-            error: 'Este modelo de imagen no está activo. Elige un modelo disponible en la herramienta Imágenes.',
+            error: 'Este modelo de imagen no está activo.',
             code: 'image_model_inactive',
           });
         }
@@ -12059,7 +12226,7 @@ router.post(
         provider = 'xAI';
         if (sourceImage) {
           return res.status(400).json({
-            error: 'Este modelo permite crear imágenes nuevas. La edición de imágenes con este modelo aún no está disponible.',
+            error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.',
             code: 'image_edit_unsupported',
           });
         }
@@ -12069,28 +12236,28 @@ router.post(
       if (activeGrokImage) IMAGE_CAPABLE_PROVIDERS.add('xAI');
       if (!IMAGE_CAPABLE_PROVIDERS.has(provider)) {
         return res.status(400).json({
-          error: 'El modelo seleccionado no admite esta operación. Elige un modelo disponible en Imágenes.',
+          error: 'Este modelo no puede crear ni editar imágenes.',
           code: 'image_provider_unsupported',
         });
       }
       if (!isVerifiedChatImageModelName(model) && !activeGrokImage && !isActiveRoutableImageModel(adminModel, model)) {
         return res.status(400).json({
-          error: 'El modelo seleccionado no está disponible para generar imágenes. Elige uno de los modelos de Imágenes.',
+          error: 'Este modelo no está disponible para generar imágenes.',
           code: 'image_model_unverified',
         });
       }
       if (adminModel && normalizeCatalogModelType(adminModel).type === 'IMAGE' && !adminModel.isActive) {
         return res.status(403).json({
-          error: 'El modelo seleccionado no está activo. Elige un modelo disponible en Imágenes.',
+          error: 'Este modelo de imagen no está activo.',
           code: 'image_model_inactive',
         });
       }
 
       if (background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background })) {
-        return res.status(400).json({ error: 'El modelo seleccionado no admite quitar el fondo con transparencia real. Elige un modelo de edición compatible.', code: 'E_PARAMS' });
+        return res.status(400).json({ error: 'El modelo de imagen disponible ahora no puede dejar el fondo transparente.', code: 'E_PARAMS' });
       }
       if (sourceImage && !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) {
-        return res.status(400).json({ error: 'El modelo seleccionado no permite esta edición. Elige un modelo compatible.', code: 'image_edit_unsupported' });
+        return res.status(400).json({ error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.', code: 'image_edit_unsupported' });
       }
 
       // Con un chat válido podemos persistir el resultado, así que a partir
@@ -12252,7 +12419,7 @@ router.post(
         } catch (_) { /* best-effort: keep base imagePrompt */ }
         let result = await imageEngine.generateImage({
           prompt: directedImagePrompt,
-          model: grokImageRequested ? model.replace(/^(?:x-ai|xai)\//i, '') : model,
+          model: isGrokImageModelName(model) ? model.replace(/^(?:x-ai|xai)\//i, '') : model,
           provider: engineProviderForPick(),
           aspectRatio,
           canvas: targetCanvas,
@@ -12300,14 +12467,35 @@ router.post(
         return result.images.map((img) => ({
           b64: img.b64,
           provider: actualProvider,
-          model: substitutedFrom ? model : (grokImageRequested ? model : result.model || model),
+          model: substitutedFrom ? model : (isGrokImageModelName(model) ? model : result.model || model),
           substitutedFrom,
           attempts: result.attempts || [],
         }));
       };
 
+      // An account without credit or a rejected key ends that model's turn, not
+      // the person's: nobody chose it, so the next active one draws.
+      const generateWithActiveModel = async () => {
+        for (;;) {
+          try { return await generateSingleImage(); } catch (error) {
+            const next = !imageModelNamed && !requestAbortController.signal.aborted
+              && await imageModels.nextImageModel({ model, provider }, error, { ...imageModelNeeds, editing: Boolean(sourceImage) });
+            if (!next) throw error;
+            console.warn(`[images] ${provider}/${model} cannot draw now; next: ${next.provider}/${next.model}`);
+            ({ model, provider } = next);
+            if (isGrokImageModelName(model)) provider = 'xAI';
+            imageModelLabel = await require('../services/ai/picked-model-label').resolvePickedModelLabel({ model, provider, prisma }).catch(() => '');
+          }
+        }
+      };
+
+      if (stopped()) {
+        clearTimeout(imageTimeoutTimer);
+        if (!res.writableEnded) res.end();
+        return;
+      }
       imageResults = await Promise.race([
-        generateSingleImage(),
+        generateWithActiveModel(),
         timeoutPromise,
       ]).finally(() => { clearTimeout(imageTimeoutTimer); });
       imageResults = imageResults.flat().filter((item) => item && (item.b64 || typeof item === 'string'));
@@ -12330,14 +12518,18 @@ router.post(
       // Si el usuario canceló de verdad (abort explícito) no persistimos.
       // Pero un simple cierre de conexión con chat válido (detachOnDisconnect)
       // NO debe descartar la imagen: seguimos para guardarla en el chat.
-      if (requestAbortController.signal.aborted && !clientDisconnected) {
+      if (stopped() || (requestAbortController.signal.aborted && !clientDisconnected)) {
         console.log('Image generation cancelled by client before persistence.');
+        if (!res.writableEnded) res.end();
         return;
       }
       if (clientDisconnected && !detachOnDisconnect) {
         console.log('Image generation cancelled by client before persistence.');
         return;
       }
+
+      // It is saved from here on: a later Stop has nothing to stop.
+      closeToStop();
 
       const lineageSource = sourceImage || historyAnchorSource || null;
       const shouldFinishCanvas = Boolean(
@@ -12455,10 +12647,10 @@ router.post(
     } catch (error) {
       stopKeepAlive();
       // Cancelación REAL del usuario (abort explícito): no persistimos nada.
-      const wasRealAbort =
+      const wasRealAbort = stopped() || (
         !clientDisconnected &&
         requestAbortController.signal.aborted &&
-        error?.name === 'AbortError';
+        error?.name === 'AbortError');
       if (wasRealAbort) {
         console.log('Image generation request aborted by client.');
         if (!res.writableEnded) res.end();
@@ -12467,7 +12659,7 @@ router.post(
       // Classify into a clean, client-safe shape: maps provider quota/429
       // (e.g. Gemini RESOURCE_EXHAUSTED) to HTTP 429 and never echoes the raw
       // multi-KB provider JSON to the client or into a persisted chat message.
-      const classified = classifyImageGenError(error, { modelLabel: imageModelLabel });
+      const classified = classifyImageGenError(error, { modelLabel: imageModelLabel, picked: imageModelNamed });
       console.error('Image generation error:', classified.code, error?.status || '', classified.message);
       turnFailures.recordGenerationFailure(req, {
         kind: 'image',
@@ -12515,6 +12707,9 @@ router.post(
         // Mandamos el error en el cuerpo JSON para que el cliente lo vea.
         res.end(JSON.stringify(imageErrorBody));
       }
+    } finally {
+      closeToStop();
+      stopKeepAlive();
     }
   }
 );

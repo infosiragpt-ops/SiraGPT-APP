@@ -344,6 +344,17 @@ async function answerImageTurnWithVision({
 }
 
 /**
+ * What to ask a vision model about the pictures of a message that another
+ * model, one that does not see them, is going to answer.
+ */
+function buildPictureReadingRequest(prompt) {
+  return [
+    'Otro modelo que no ve imágenes va a responder el mensaje de abajo solo con lo que tú escribas. Describe cada imagen con todo lo que haga falta para responderlo: qué se ve, dónde está, colores, cantidades y relaciones. Copia todo el texto visible tal cual y escribe las fórmulas en LaTeX. No respondas el mensaje ni lo comentes.',
+    `Mensaje: «${String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 1500)}»`,
+  ].join('\n\n');
+}
+
+/**
  * Honest notice when no vision runtime could read the image. Deliberately
  * different from the document copy: it never tells the user the picture had
  * "no text" nor asks for OCR — the problem is the vision service, not the file.
@@ -372,6 +383,7 @@ module.exports = {
   describeOcrProvenance,
   labelUploadedOcrContext,
   buildImageTranscriptionProtocol,
+  buildPictureReadingRequest,
   isImageAttachment,
   imageMimeFor,
   imageAttachments,

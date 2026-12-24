@@ -356,3 +356,25 @@ test('validateFinalize credits the tool that actually ran when a call was delega
   const failed = [{ actions: [{ tool: 'generate_image', observation: { ok: false, executedTool: 'edit_image', error: 'x' } }] }];
   assert.equal(successfulToolCalls(failed).get('edit_image'), undefined);
 });
+
+test('a picture tool that cannot draw is not asked for again, so the words are delivered', () => {
+  const refusedWith = (tool, code) => [{ actions: [{ tool, observation: { ok: false, code, error: 'x' } }] }];
+  const profile = buildExecutionProfile({ goal: 'cuéntame la leyenda del sol y cómo se vería', picture: 'both' });
+  assert.deepEqual(profile.requiredTools, ['generate_image']);
+  for (const code of ['image_model_unavailable', 'UPGRADE_REQUIRED', 'image_edit_unsupported', 'PROVIDER_ERROR', 'insufficient_credit']) {
+    assert.equal(validateFinalize(profile, refusedWith('generate_image', code)).ok, true, code);
+  }
+  // A mistake in the call can be corrected.
+  assert.equal(validateFinalize(profile, refusedWith('generate_image', 'E_PARAMS')).ok, false);
+  assert.equal(validateFinalize(profile, []).ok, false);
+  // An edit is a picture of the turn too; the opposite would lose the attached logo.
+  const edited = [{ actions: [{ tool: 'edit_image', observation: { ok: true, url: '/a.png' } }] }];
+  assert.equal(validateFinalize(profile, edited).ok, true);
+});
+
+test('one call of the picture tool is enough: a second one would draw and charge them again', () => {
+  const profile = buildExecutionProfile({ goal: 'escribe un cuento y haz tres imágenes de la historia', picture: 'both' });
+  assert.equal(profile.minimumToolCalls.generate_image, 1);
+  const once = [{ actions: [{ tool: 'generate_image', observation: { ok: true, count: 3 } }] }];
+  assert.equal(validateFinalize(profile, once).ok, true);
+});

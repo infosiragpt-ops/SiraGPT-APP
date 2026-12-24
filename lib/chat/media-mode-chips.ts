@@ -1,29 +1,17 @@
 /**
  * Shared black-and-white chrome for composer media-mode chips
- * (Imágenes, Voz, Música, Video). Settings never change chip color.
+ * (Voz, Música, Video). Settings never change chip color.
  */
 import {
-  IMAGE_ASPECT_RATIO_OPTIONS,
-  IMAGE_COUNT_OPTIONS,
-  IMAGE_QUALITY_OPTIONS,
   VOICE_ACCENT_OPTIONS,
   VOICE_EFFECT_OPTIONS,
   VOICE_LANGUAGE_OPTIONS,
-  type ImageAspectRatio,
-  type ImageGenerationCount,
-  type ImageQuality,
   type VoiceAccent,
   type VoiceEffect,
   type VoiceLanguage,
 } from "./media-composer-config"
 
-export type MediaMode = "image" | "voice" | "music" | "video"
-
-export type ImageChipSettings = {
-  aspect: ImageAspectRatio
-  quality: ImageQuality
-  count: ImageGenerationCount
-}
+export type MediaMode = "voice" | "music" | "video"
 
 export type VoiceChipSettings = {
   language: VoiceLanguage
@@ -56,7 +44,6 @@ export const VOICE_STABILITY_GRID: readonly number[] = Object.freeze(
 )
 
 const MODE_CHIP_CLASS: Record<MediaMode, string> = {
-  image: `media-mode-chip image-liquid-chip group/image-liquid ${MEDIA_MODE_CHIP_LAYOUT_CLASS}`,
   voice: `media-mode-chip voice-mode-chip group/voice-liquid ${MEDIA_MODE_CHIP_LAYOUT_CLASS}`,
   music: `media-mode-chip music-mode-chip group/music-liquid ${MEDIA_MODE_CHIP_LAYOUT_CLASS}`,
   video: `media-mode-chip video-mode-chip group/video-liquid ${MEDIA_MODE_CHIP_LAYOUT_CLASS}`,
@@ -71,28 +58,12 @@ export function mediaModeChipChrome(
   }
 }
 
-export function chipChromeForImageSettings(_settings: ImageChipSettings) {
-  return mediaModeChipChrome("image")
-}
-
 export function chipChromeForVoiceSettings(_settings: VoiceChipSettings) {
   return mediaModeChipChrome("voice")
 }
 
 export function isMediaPromptSendEnabled(prompt: string): boolean {
   return prompt.trim().length > 0
-}
-
-export function imageSettingCombos(): ImageChipSettings[] {
-  const combos: ImageChipSettings[] = []
-  for (const aspect of IMAGE_ASPECT_RATIO_OPTIONS) {
-    for (const quality of IMAGE_QUALITY_OPTIONS) {
-      for (const count of IMAGE_COUNT_OPTIONS) {
-        combos.push({ aspect: aspect.value, quality, count })
-      }
-    }
-  }
-  return combos
 }
 
 export function voiceSettingCombos(): VoiceChipSettings[] {

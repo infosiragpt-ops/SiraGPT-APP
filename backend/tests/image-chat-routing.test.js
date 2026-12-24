@@ -352,3 +352,57 @@ test('stream: «crea una ppt con esta imagen de fondo» with only a picture atta
     restore();
   }
 });
+
+// ── (5) What the model of the turn read (media/picture-judge.js) ─────────
+
+const PIXELS = [{ type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=', detail: 'high' } }];
+
+async function runWithVerdict(prompt, { pictureIntent, script = [], tools = imageTools(), images = [], files = [] }) {
+  const { fresh, spies, restore } = loadStream();
+  const requests = [];
+  const openai = scriptedClient(script);
+  const { create } = openai.chat.completions;
+  openai.chat.completions.create = async (request) => { requests.push(request); return create(request); };
+  try {
+    const { res } = fakeRes();
+    const result = await fresh.runAgenticChat({
+      openai, model: 'gpt-4o-mini', userQuery: prompt, history: [], res, maxSteps: 5, pictureIntent, images,
+      toolContext: { ...IMAGE_TOOL_CONTEXT(), fileIds: files.map(({ id }) => id), fileMetadata: files, hasImageAttachment: files.length > 0 },
+      toolsOverride: tools.tools,
+    });
+    return { result, requests, calls: tools.calls, claimed: spies.runnerCalls.length };
+  } finally { restore(); }
+}
+const systemOf = (request) => request.messages.filter(({ role }) => role === 'system').map(({ content }) => content).join('\n');
+
+test('stream: a message that asks for words and a picture gets the tool and is told to write both', async () => {
+  const { result, requests, calls, claimed } = await runWithVerdict('cuéntame la leyenda del sol y cómo se vería', {
+    pictureIntent: 'both', script: [{ name: 'generate_image', args: { prompt: 'el sol de la leyenda' } }],
+  });
+  assert.equal(claimed, 0);
+  assert.ok(requests[0].tools.some((tool) => tool.function.name === 'generate_image'));
+  assert.match(systemOf(requests[0]), /`generate_image`[\s\S]*escríbelo completo en la respuesta/);
+  assert.equal(calls.generate.length, 1);
+  assert.equal(result.stoppedReason, 'finalized');
+});
+
+test('stream: a message about a picture brings its pixels, and neither draws nor reaches the document agent', async () => {
+  const { requests, claimed } = await runWithVerdict('corrige el ejercicio y hazme una tabla en word con las respuestas', {
+    pictureIntent: 'about', images: PIXELS, files: IMAGE_FILES,
+  });
+  assert.equal(claimed, 0);
+  const question = requests[0].messages.find(({ role }) => role === 'user');
+  assert.deepEqual(question.content.map(({ type }) => type), ['text', 'image_url']);
+  assert.match(question.content[0].text, /corrige el ejercicio/);
+  assert.doesNotMatch(systemOf(requests[0]), /quiere que GENERES/);
+});
+
+test('stream: without credit for the picture, the words are still delivered', async () => {
+  const { result, calls } = await runWithVerdict('cuéntame la leyenda del sol y cómo se vería', {
+    pictureIntent: 'both',
+    tools: imageTools({ generate: async () => ({ ok: false, code: 'image_model_unavailable', error: 'No hay un modelo de imagen activo en este momento.' }) }),
+    script: [{ name: 'generate_image', args: { prompt: 'el sol' } }],
+  });
+  assert.equal(calls.generate.length, 1);
+  assert.equal(result.stoppedReason, 'finalized');
+});

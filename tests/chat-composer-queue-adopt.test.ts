@@ -119,7 +119,7 @@ describe("composer queue new-chat adoption", () => {
     const background = source.slice(bgStart, bgEnd)
     assert.match(background, /if \(item\.ownerId !== queueOwnerId \|\| !item\.chatId \|\| isUnboundComposerQueueChatId\(item\.chatId\)\) return false;/)
     assert.match(background, /if \(isComposerQueueChatPaused\(pendingMsgQueueRef\.current, item\.chatId\)\) return false;/)
-    assert.match(background, /if \(item\.documentEditTarget\) return false;/)
+    assert.match(background, /if \(item\.documentEditTarget \|\| item\.replyTarget\) return false;/)
     // Navigating/reloading to an existing chat must not trigger blind null->real adoption.
     const navigation = source.slice(source.indexOf("const previousQueueScope ="), source.indexOf("function bindCreatedChat("))
     assert.match(navigation, /if \(previous\.owner !== queueOwnerId \|\| \(previous\.chat !== null && currentChatId === null\)\) \{\s*rotateUnboundComposerChatId\(\)/)

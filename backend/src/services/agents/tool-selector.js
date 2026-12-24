@@ -31,6 +31,7 @@ let defaultSkillAdapter = null;
 try { defaultSkillAdapter = require('../skill-tool-adapter'); } catch (_) { defaultSkillAdapter = null; }
 const { browserPins } = require('../computer/browser-policy');
 const { mentionsAutomation } = require('../automations/cues');
+const { wantsPicture } = require('../media/media-request');
 // A turn about a moment / stretch / speaker of a recording (transcript tools).
 const TRANSCRIPT_FOLLOWUP_RE = /\b(?:minutos?|min\.?\s*\d|hora\s+\d|transcri\w*|trascri\w*|hablantes?|speakers?|grabaci[oó]n|audios?|v[ií]deos?|se\s+(?:escuch|oy|entend)\w*\s+mal|no\s+se\s+(?:entiende|escucha|oye))\b|\b\d{1,2}:\d{2}\b/i;
 
@@ -169,6 +170,7 @@ function selectTools(rawInput, deps = {}) {
   // Core set (present ones) — always kept.
   const coreSet = new Set();
   const live = browserPins(input.userQuery);
+  const picture = signals.picture || wantsPicture(input.userQuery);
   for (const t of tools) {
     const n = toName(t).toLowerCase();
     if (live.includes(n)) coreSet.add(toName(t));
@@ -179,6 +181,9 @@ function selectTools(rawInput, deps = {}) {
     // specific-intent turn even though the user attached a file to edit it.
     if (signals.hasFiles && /(rag_retrieve|docintel|deep_analyze|document_edit)/.test(n)) coreSet.add(toName(t));
     if ((signals.hasMedia || /media|image|chart/.test(it)) && /(create_document|generate_image|create_chart)/.test(n)) coreSet.add(toName(t));
+    // «explícame qué es un volcán con una imagen»: the intent is the text, and
+    // the picture needs its tool.
+    if (picture && /^(?:generate_image|edit_image)$/.test(n)) coreSet.add(toName(t));
     // A link + «transcribe / subtítulos / qué dicen en el minuto…»: the
     // transcription tool must survive the cap whatever the intent label.
     if (n === 'transcribe_url' && (signals.transcribeUrl || /transcri|subtit|minuto|timestamp/.test(String(input.userQuery || '').toLowerCase()))) coreSet.add(toName(t));

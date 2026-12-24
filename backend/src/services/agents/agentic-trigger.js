@@ -27,6 +27,8 @@
  *   an action verb ("hazme una tabla", "escribe un informe").
  */
 
+const { namesAFile } = require('../media/media-request');
+
 // Spanish + English creation / transformation / analysis verbs (stems).
 const ACTION_VERBS = new RegExp(
   '\\b(' +
@@ -200,11 +202,15 @@ const EDIT_VERBS = new RegExp(`${STRONG_EDIT_VERBS.source}|${WEAK_EDIT_VERBS.sou
  * Examples that MUST NOT: "¿qué dice?", "resume esto", "explica el documento".
  *
  * @param {string} text user message (any case)
+ * @param {Array<object>} [files] of the message. With nothing but pictures there
+ *   is no document to edit («corrige el ejercicio de la foto»), unless the words
+ *   name one («pon esta imagen en la portada del word»).
  * @returns {boolean}
  */
-function isDocumentEditRequest(text) {
+function isDocumentEditRequest(text, files = []) {
   const t = String(text == null ? '' : text);
   if (!t.trim()) return false;
+  if (files.length && files.every(require('./media-intent').isImageAttachment) && !namesAFile(t)) return false;
   // Keep localized Word commands in the editor even with no generic
   // document noun. Explanations and quoted instructions aren't commands.
   const isolated = t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
@@ -256,7 +262,8 @@ function fuzzyEditVerb(word) {
   // The noun «colores» is one edit from the stem «coloc». It is not an
   // instruction to modify an attachment (e.g. «identifica sus colores»).
   // Actual color/place verbs still match their exact stems below.
-  if (word === 'colores') return false;
+  // «¿cuál es la respuesta correcta?» asks; it corrects nothing.
+  if (word === 'colores' || /^correct(?:[oa]s?|amente)$/.test(word)) return false;
   return FUZZY_EDIT_STEMS.some((stem) => word.startsWith(stem)
     || (word.length >= 6 && stem.length >= 5 && editDistanceAtMostOne(word.slice(0, stem.length), stem)));
 }
@@ -267,7 +274,7 @@ const FUZZY_NEW_DOC_RE = /\b(?:gener\w*|cre\w*|elabor\w*|produc\w*|haz(?:me)?|ha
 function isFuzzyDocumentEditRequest(text) {
   const t = String(text == null ? '' : text).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .replace(/\\_/g, '_').replace(/#+\s*/g, ' ')
-    .replace(/\S+\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, ' ')
+    .replace(/\S{1,200}\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, ' ')
     .replace(/[^a-z0-9ñ\s]/g, ' ').replace(/\s+/g, ' ').trim();
   if (!t || FUZZY_READ_ONLY_RE.test(t) || !FUZZY_DOC_TARGET_RE.test(t)) return false;
   if (FUZZY_NEW_DOC_RE.test(t) && !STRONG_EDIT_VERBS.test(t)) return false;

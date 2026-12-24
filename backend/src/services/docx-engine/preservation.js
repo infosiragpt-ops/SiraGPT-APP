@@ -88,9 +88,7 @@ function reordered(before, after, diff) {
 
 // An insertion cannot move an unchanged unique paragraph backwards or
 // by more than the growth. Compare stable anchors, not their absolute IDs.
-// When explicit tool-authorized deletions occurred, surviving unique anchors
-// must still stay in strict document order and shift left by at most maxDeletions.
-function displaced(before, after, maxDeletions = 0) {
+function displaced(before, after) {
   const positions = list => {
     const map = new Map();
     list.forEach((p, i) => map.set(p, map.has(p) ? null : i));
@@ -98,18 +96,11 @@ function displaced(before, after, maxDeletions = 0) {
   };
   const original = positions(before), current = positions(after);
   let delta = 0;
-  let prevJ = -1;
-  const maxShift = Math.max(0, after.length - before.length + maxDeletions);
   for (const [p, i] of original) {
     const j = current.get(p);
     if (i == null || j == null) continue;
-    if (maxDeletions > 0) {
-      if (j <= prevJ || j - i < -maxDeletions || j - i > maxShift) return true;
-      prevJ = j;
-    } else {
-      if (j - i < delta || j - i > after.length - before.length) return true;
-      delta = j - i;
-    }
+    if (j - i < delta || j - i > after.length - before.length) return true;
+    delta = j - i;
   }
   return false;
 }
@@ -153,7 +144,7 @@ function inspect(xml, main) {
 }
 
 function compareStories(before, after, { name = MAIN, allowSectionChange = false, exactProof = false,
-  allowAddedMarkers = false, allowedDeletions = null } = {}) {
+  allowAddedMarkers = false } = {}) {
   const a = inspect(before, name === MAIN);
   const b = inspect(after, name === MAIN);
   const diff = diffCount(a.signatures, b.signatures);
@@ -165,50 +156,23 @@ function compareStories(before, after, { name = MAIN, allowSectionChange = false
   if (a.sections.length !== b.sections.length ||
       (!allowSectionChange && a.sections.some((section, i) => section !== b.sections[i])))
     return result('section_changed');
-  const delParas = Math.max(0, Number(allowedDeletions?.paragraphs) || 0);
-  const delPopulated = Math.max(0, Number(allowedDeletions?.populated) || 0);
-  const allowRemovedMarkers = Boolean(allowedDeletions?.allowRemovedMarkers);
-  if (delParas === 0 && delPopulated === 0) {
-    if ((b.paragraphs < a.paragraphs || b.populated < a.populated ||
-      a.counts.some((count, i) => count > b.counts[i]))) return result('paragraph_loss');
-  } else {
-    const paraLoss = Math.max(0, a.paragraphs - b.paragraphs);
-    const popLoss = Math.max(0, a.populated - b.populated);
-    const sectionLoss = a.counts.reduce((sum, count, i) => sum + Math.max(0, count - (b.counts[i] ?? 0)), 0);
-    if (b.paragraphs === 0 || paraLoss > delParas || popLoss > delPopulated || sectionLoss > delParas) {
-      return result('paragraph_loss');
-    }
-  }
-  if ((reordered(a.signatures, b.signatures, diff) || displaced(a.signatures, b.signatures, delParas))) return result('paragraph_order');
+  if ((b.paragraphs < a.paragraphs || b.populated < a.populated ||
+    a.counts.some((count, i) => count > b.counts[i]))) return result('paragraph_loss');
+  if ((reordered(a.signatures, b.signatures, diff) || displaced(a.signatures, b.signatures))) return result('paragraph_order');
   // A new paragraph may shift a list, field or image. Preserve its identity,
   // order and relative position within the number of inserted paragraphs.
   {
     let k = 0;
     const growth = b.paragraphs - a.paragraphs;
     let shift = 0;
-    const maxRightShift = Math.max(0, growth + delParas);
     for (const marker of a.markers) {
-      if (allowRemovedMarkers) {
-        let found = -1;
-        for (let j = k; j < b.markers.length; j += 1) {
-          if (b.markers[j].xml === marker.xml &&
-              b.markers[j].offset >= marker.offset - delParas &&
-              b.markers[j].offset <= marker.offset + maxRightShift) {
-            found = j;
-            break;
-          }
-        }
-        if (found === -1) continue;
-        k = found + 1;
-        continue;
-      }
       if (allowAddedMarkers) while (k < b.markers.length && b.markers[k].xml !== marker.xml) k++;
       const next = b.markers[k++];
       if (!next || marker.xml !== next.xml || next.offset < marker.offset + shift ||
           next.offset > marker.offset + growth) return result('structure_changed');
       shift = next.offset - marker.offset;
     }
-    if (!allowAddedMarkers && !allowRemovedMarkers && k !== b.markers.length) return result('structure_changed');
+    if (!allowAddedMarkers && k !== b.markers.length) return result('structure_changed');
   }
   return result(null);
 }

@@ -12,6 +12,8 @@ const path = require('node:path');
 
 const {
   buildAgentRunnerFailureMessage,
+  createRunnerLlmClient,
+  runAgentRunner,
   runnerModelLabel,
 } = require('../src/services/agent-runner');
 
@@ -51,11 +53,20 @@ test('runnerModelLabel names the picker model, never a raw id', () => {
   assert.equal(runnerModelLabel(''), null);
 });
 
-test('both runAgentLoop calls pass the model\'s display name to the loop', () => {
+test('a failure names the model that was picked, also the ones only the admin names', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'agent-runner', 'index.js'), 'utf8');
   const calls = source.split('await runAgentLoop({').slice(1);
   assert.ok(calls.length >= 2);
-  for (const call of calls) {
-    assert.match(call.slice(0, 400), /modelLabel: runnerModelLabel\(pickedModel \|\| resolvedModel\),/);
+  for (const call of calls) assert.match(call.slice(0, 400), /modelLabel,/);
+  // GPT 6 Luna used to have no name here, so nobody knew which model failed.
+  const row = { name: 'gpt-6-luna', displayName: 'GPT 6 Luna', provider: 'OpenAI', description: null };
+  const prisma = { aiModel: { findFirst: async ({ where }) => (where.name === row.name ? row : null) } };
+  for (const [status, cause] of [[402, /no tiene saldo/], [503, /no está respondiendo/]]) {
+    const down = { chat: { completions: { create: async () => { throw Object.assign(new Error(`${status} status code (no body)`), { status }); } } } };
+    const client = createRunnerLlmClient({ pickedModel: 'OpenAI:gpt-6-luna', env: { OPENAI_API_KEY: 'sk-prueba' }, createClient: () => down });
+    const result = await runAgentRunner({ files: [], instruction: 'crear una ppt de la célula', client, pickedModel: 'OpenAI:gpt-6-luna', driver: 'local', maxIterations: 2, prisma });
+    assert.equal(result.stoppedReason, 'E_PROVIDER');
+    assert.match(result.errorMessage, /modelo seleccionado \(GPT 6 Luna\)/);
+    assert.match(result.errorMessage, cause);
   }
 });

@@ -41,6 +41,12 @@ function subscriptionAllowsPaidAccess(user) {
   return Number.isFinite(periodEnd) && periodEnd > Date.now();
 }
 
+/** Whether the plan of this person includes the paid features (pictures, video, voice). */
+function hasPaidAccess(user) {
+  return Boolean(user && (user.isSuperAdmin
+    || (DEFAULT_PAID_PLANS.includes(normalizePlan(user.plan)) && subscriptionAllowsPaidAccess(user))));
+}
+
 // What the feature is, in the user's words, for the Spanish 402 copy.
 const FEATURE_LABELS_ES = Object.freeze({
   image_generation: 'La generación de imágenes',
@@ -125,6 +131,7 @@ module.exports.normalizePlan = normalizePlan;
 module.exports.normalizeSubscriptionStatus = normalizeSubscriptionStatus;
 module.exports.hasSubscriptionFields = hasSubscriptionFields;
 module.exports.subscriptionAllowsPaidAccess = subscriptionAllowsPaidAccess;
+module.exports.hasPaidAccess = hasPaidAccess;
 module.exports.DEFAULT_PAID_PLANS = DEFAULT_PAID_PLANS;
 module.exports.FEATURE_LABELS_ES = FEATURE_LABELS_ES;
 module.exports.UPGRADE_URL = UPGRADE_URL;

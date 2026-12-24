@@ -66,14 +66,6 @@ export function imageAssetForRenderedFile(file: any, assets: WorkspaceImage[], c
   return assets.find(asset => asset.id === source.id) || (source.url ? source : null)
 }
 
-/** Model identity is binding; a missing/inactive choice never picks a replacement. */
-export function resolveImageWorkspaceModel(asset: WorkspaceImage, selected?: { name: string; provider: string }) {
-  const name = String(selected ? selected.name : asset.model || '').trim()
-  const provider = String(selected ? selected.provider : asset.provider || '').trim()
-  if (!name || !provider) throw new Error('Selecciona un modelo en Imágenes dentro del chat original para editar esta imagen.')
-  return { model: name, provider }
-}
-
 export function imageOriginalChatHref(asset: Pick<WorkspaceImage, 'chatId' | 'messageId'>) {
   if (!asset.chatId) return null
   const params = new URLSearchParams({ id: asset.chatId })
