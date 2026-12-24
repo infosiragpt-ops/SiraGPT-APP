@@ -9,9 +9,9 @@ const CATALOG_MARKER = 'SIRA_RELEASE_CATALOG ';
 const ENV_TIMEOUT_MS = 300000;
 
 class ReleaseVerificationError extends Error {
-  constructor(code) { super(code); this.code = code; }
+  constructor(code, detail = '') { super(code); this.code = code; if (detail) this.detail = detail; }
 }
-const fail = (code) => { throw new ReleaseVerificationError(code); };
+const fail = (code, detail) => { throw new ReleaseVerificationError(code, detail); };
 const count = (value, max = 512) => Number.isInteger(value) && value >= 0 && value <= max;
 const shellQuote = (value) => `'${String(value).replace(/'/g, `'\\''`)}'`;
 
@@ -54,6 +54,24 @@ function parseCatalog(result, digest) {
     || value.proofs.some((id) => typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id))
     || new Set(value.proofs).size !== value.proofs.length) fail('catalog_check_failed');
   return value;
+}
+
+/**
+ * Which proofs failed and with what error class, for the release log. Only
+ * catalog-style ids and exception class names leave the sandbox, never messages.
+ */
+function proofFailureDetail(result) {
+  if (result?.timedOut) return 'timeout';
+  const exit = `exit=${Number.isInteger(result?.exitCode) ? result.exitCode : 'none'}`;
+  let report;
+  try { report = JSON.parse(String(result?.stdout || '')); } catch { return `${exit} no_report`; }
+  const failed = (Array.isArray(report?.proofs) ? report.proofs : []).filter((proof) => proof && proof.ok !== true)
+    .slice(0, 32).map((proof) => {
+      const id = /^[a-z0-9][a-z0-9-]{0,63}$/.test(proof.id) ? proof.id : 'unknown';
+      const kind = String(proof.error || '').match(/^([A-Za-z_]{1,60}):/);
+      return `${id}:${kind ? kind[1] : 'failed'}`;
+    });
+  return failed.length ? `${exit} ${failed.join(',')}` : `${exit} report_mismatch`;
 }
 
 function parseProofs(result, catalog) {
@@ -109,7 +127,8 @@ async function verifySandboxRelease(expectedDigest, { createSandbox } = {}) {
     const spss = await sandbox.exec(`/usr/bin/python3 -I -s -c ${shellQuote(spssSource)}`, { timeoutMs: 30000 });
     if (checkedOutput(spss, 1024, 'spss_check_failed') !== 'SPSS_RUNTIME_OK') fail('spss_check_failed');
     const result = await sandbox.exec('/usr/bin/python3 -E -s /opt/sira/smoke_precision.py /workspace/tmp/release-proof --catalog /opt/sira/capabilities.json', { timeoutMs: 180000 });
-    const verified = parseProofs(result, catalog);
+    let verified;
+    try { verified = parseProofs(result, catalog); } catch (error) { fail(error.code, proofFailureDetail(result)); }
     return { ok: true, driver: sandbox.driver, catalog: expectedDigest,
       python: catalog.python, libraries: catalog.libraries, ...verified };
   } catch (error) {
@@ -131,7 +150,8 @@ async function main(args = process.argv.slice(2)) {
   } catch (error) {
     // Never replay raw process output, endpoint, keys or session details.
     const code = error instanceof ReleaseVerificationError ? error.code : 'verification_failed';
-    process.stderr.write(`SIRA_SANDBOX_RELEASE_FAILED ${code}\n`);
+    const detail = error instanceof ReleaseVerificationError && error.detail ? ` (${error.detail})` : '';
+    process.stderr.write(`SIRA_SANDBOX_RELEASE_FAILED ${code}${detail}\n`);
     process.exitCode = 1;
   }
 }
@@ -316,5 +336,5 @@ async function verifyProfessionalFields({ createSandbox } = {}) {
 
 if (require.main === module || module.id === '[stdin]') main();
 module.exports = {
-  verifySandboxRelease, verifyIsolatedCodeRunner, verifyWorkspaceComputer, verifyDocumentRuntime, verifyProfessionalFields, fieldsSource, buildCatalogProbe, parseCatalog, parseProofs, CATALOG_MARKER,
+  verifySandboxRelease, verifyIsolatedCodeRunner, verifyWorkspaceComputer, verifyDocumentRuntime, verifyProfessionalFields, fieldsSource, buildCatalogProbe, parseCatalog, parseProofs, proofFailureDetail, CATALOG_MARKER,
 };

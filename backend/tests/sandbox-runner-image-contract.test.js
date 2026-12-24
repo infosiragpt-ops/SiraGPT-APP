@@ -58,6 +58,10 @@ test('runner image has the renderer, rasterizer and metric fonts the engine need
     assert.ok(pips.includes(pip), `pip ${pip} missing from the runner image`);
   }
   assert.match(dockerfile, /USER sandbox/, 'the runner must stay non-root');
+  // The session's process limit counts threads: no pool may follow the host's cores.
+  for (const name of ['OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_MAX_THREADS', 'NUMBA_NUM_THREADS', 'RAYON_NUM_THREADS', 'POLARS_MAX_THREADS']) {
+    assert.match(dockerfile, new RegExp(`\\b${name}=2\\b`), `${name} must be capped in the image`);
+  }
 });
 
 test('the image and backend use the identical preservation verifier', () => {
@@ -83,7 +87,7 @@ test('Linux CI runs real precision proofs in a non-root, read-only, offline imag
   for (const flag of [
     '--network none', '--cap-drop ALL', '--security-opt no-new-privileges',
     '--read-only', '--user 10001:10001', '--memory 1g', '--memory-swap 1g',
-    '--cpus 1', '--pids-limit 256',
+    '--cpus 1', '--pids-limit 100',
   ]) {
     assert.ok(proof.run.includes(flag), `precision image execution lost ${flag}`);
   }
@@ -91,6 +95,11 @@ test('Linux CI runs real precision proofs in a non-root, read-only, offline imag
   assert.match(proof.run, /--tmpfs \/workspace:rw,[^\n]*size=512m[^\n]*uid=10001[^\n]*gid=10001/);
   assert.match(proof.run, /--entrypoint python3 siragpt-doc-sandbox:ci/);
   assert.match(proof.run, /\/opt\/sira\/smoke_precision\.py \/workspace\/precision/);
+  const manyCores = job.steps.find((step) => step.run?.includes('LD_PRELOAD=/many-cores/cores.so'));
+  assert.ok(manyCores, 'the live checks must also run as if the host had many cores');
+  assert.match(manyCores.run, /--memory 1g --memory-swap 1g --cpus 1 --pids-limit 100/);
+  assert.match(manyCores.run, /live \/opt\/sira\/verify_env\.py/);
+  assert.match(manyCores.run, /live \/opt\/sira\/smoke_precision\.py/);
   const evidence = job.steps.find((step) => step.uses?.startsWith('actions/upload-artifact@')
     && step.with?.name === 'sandbox-precision-proof');
   assert.ok(evidence, 'keep proof output tied to the built image for review');
