@@ -1492,13 +1492,6 @@ function stableStringify(value) {
   return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(',')}}`;
 }
 
-/** Ends an agent run whose own answer was discarded: fine only if another one replaced it. */
-function closeAgentRun(req, answered = false) {
-  const close = req._closeAgentRun;
-  req._closeAgentRun = null;
-  close?.(answered);
-}
-
 function parseMessageMetadata(metadata) {
   if (!metadata) return {};
   if (typeof metadata === 'string') {
@@ -7947,6 +7940,14 @@ router.post(
         // SECURITY: trace span tag must only reflect verified org context.
         const __spanOrgId = (req.orgContext && req.orgContext.orgId) || null;
         const __spanPlanTier = (req.user && req.user.plan) || null;
+        // Ends an agent run whose own answer was discarded: fine only if
+        // another one replaced it.
+        let __closeRun = null;
+        const closeAgentRun = (answered = false) => {
+          const close = __closeRun;
+          __closeRun = null;
+          close?.(answered);
+        };
         fullResponseContent = await withAIGenerateSpan(
           {
             model: actualModel,
@@ -8484,7 +8485,7 @@ router.post(
                 // assistant message gets agent_steps + agent_metadata.
                 req._agentRun = agenticResult?.agentRun || null;
                 // Discarded answer: whoever writes the reply closes the run.
-                req._closeAgentRun = agenticResult?.closeRun || null;
+                __closeRun = agenticResult?.closeRun || null;
                 // AgentRunner turns: the stage timeline persisted with the
                 // assistant row (messages.agent_metadata.activityTrace).
                 req._agentActivityTrace = agenticResult?.agentActivityTrace || null;
@@ -8576,7 +8577,7 @@ router.post(
                     if (__turnTap && __degrade.failureReason) {
                       try { __turnTap.set({ failureReason: __degrade.failureReason }); } catch (_) { /* advisory */ }
                     }
-                    closeAgentRun(req);
+                    closeAgentRun();
                     if (!res.writableEnded && !res._siraGenerateSseClosed) {
                       // The loop already streamed its generic apology («Hubo un
                       // problema temporal con el modelo…») as the answer; the
@@ -8723,7 +8724,7 @@ router.post(
               // outcome for this (intent, difficulty, model) in routing-feedback
               // and a sira_rlhf_implicit_* counter. Fail-open.
               onProviderFailure: (info) => {
-                closeAgentRun(req); // Final, and before its error frame.
+                closeAgentRun(); // Final, and before its error frame.
                 try {
                   const code = __ttfbAbortedAt != null ? 'ttfb_abort' : (info && info.code);
                   const bridge = require('../services/rlhf/routing-bridge');
@@ -8776,7 +8777,7 @@ router.post(
             });
             turnStop.checkpoint();
             if (memoryContextChanged) return '';
-            closeAgentRun(req, Boolean(String(out || '').trim()));
+            closeAgentRun(Boolean(String(out || '').trim()));
             // A retry or a correction of this answer clears the screen.
             if (__drawnPictures && !res.writableEnded) {
               try { res.write(`data: ${JSON.stringify({ replace: true, content: `${__drawnPictures}${out || ''}` })}\n\n`); } catch (_) { /* socket gone */ }
@@ -8832,7 +8833,7 @@ router.post(
           },
         );
 
-        closeAgentRun(req); // The turn ended without another answer.
+        closeAgentRun(); // The turn ended without another answer.
         turnStop.checkpoint();
         if (memoryContextChanged) {
           // Neither document repair, fallback generation, learning nor the
