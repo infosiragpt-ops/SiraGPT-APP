@@ -25,7 +25,7 @@
 const e2b    = require('./e2b-sandbox');
 const local  = require('./local-sandbox');
 const remote = require('./remote-driver');
-const { resolveCodeExecutionMode } = require('../agents/isolated-code-runner');
+const { resolveCodeExecutionMode } = require('../agents/code-execution-mode');
 
 // `local` is a child of the API process: never in production.
 const localEnabled = (env) => local.resolveLocalConfig(env).enabled && resolveCodeExecutionMode(env) !== 'isolated';

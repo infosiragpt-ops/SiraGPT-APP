@@ -29,7 +29,7 @@ const {
 } = require('../composer-permission');
 
 const { requiresReview } = require('../agent-harness/interactive-controls');
-const { resolveCodeExecutionMode } = require('./isolated-code-runner');
+const { resolveCodeExecutionMode } = require('./code-execution-mode');
 
 const HIGH_RISK_TOOLS = new Set([
   'host_bash',

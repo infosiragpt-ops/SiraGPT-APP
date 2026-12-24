@@ -14,7 +14,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const { buildUntrustedChildEnv } = require('../../utils/untrusted-child-env');
-const { resolveCodeExecutionMode } = require('../agents/isolated-code-runner');
+const { resolveCodeExecutionMode } = require('../agents/code-execution-mode');
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_BYTES = 256 * 1024;

@@ -12,7 +12,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { scrubbedBuildEnv, assertSafeBuildCommand, assertSafeRelPath } = require('./safety');
-const { resolveCodeExecutionMode } = require('../agents/isolated-code-runner');
+const { resolveCodeExecutionMode } = require('../agents/code-execution-mode');
 
 const IS_WIN = process.platform === 'win32';
 const BUILD_TIMEOUT_MS = 10 * 60 * 1000; // 10 min — install + build

@@ -86,8 +86,9 @@ test('a chart that could not be drawn is a clear failure, never a card without i
 });
 
 test('without the isolated computer the person is told, and the model is not blamed', async () => {
-  const saved = { NODE_ENV: process.env.NODE_ENV, SIRAGPT_CODE_SANDBOX_DRIVER: process.env.SIRAGPT_CODE_SANDBOX_DRIVER };
-  Object.assign(process.env, { NODE_ENV: 'production', SIRAGPT_CODE_SANDBOX_DRIVER: 'local' });
+  const { NODE_ENV, SIRAGPT_CODE_SANDBOX, SIRAGPT_CODE_SANDBOX_DRIVER } = process.env;
+  const saved = { NODE_ENV, SIRAGPT_CODE_SANDBOX, SIRAGPT_CODE_SANDBOX_DRIVER };
+  Object.assign(process.env, { NODE_ENV: 'production', SIRAGPT_CODE_SANDBOX: 'isolated', SIRAGPT_CODE_SANDBOX_DRIVER: 'local' });
   try {
     const { requests, options } = model(good);
     const events = await collect(streamViz(options));

@@ -61,6 +61,7 @@
 const crypto = require('crypto');
 const path = require('path');
 const { Semaphore } = require('../../utils/async-semaphore');
+const { resolveCodeExecutionMode } = require('./code-execution-mode');
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_TIMEOUT_MS = 120_000;
@@ -160,13 +161,6 @@ function isServiceUnavailableError(err) {
 
 function isAtCapacityError(err) {
   return Boolean(err) && (err.code === 'sandbox_at_capacity' || err.category === 'capacity' || Number(err.status) === 429);
-}
-
-function resolveCodeExecutionMode(env = process.env) {
-  const raw = String(env.SIRAGPT_CODE_SANDBOX || 'auto').trim().toLowerCase();
-  if (raw === 'isolated' || raw === 'container') return 'isolated';
-  if (raw === 'host') return 'host';
-  return String(env.NODE_ENV || '').trim().toLowerCase() === 'production' ? 'isolated' : 'host';
 }
 
 function positiveInt(value, fallback) {
