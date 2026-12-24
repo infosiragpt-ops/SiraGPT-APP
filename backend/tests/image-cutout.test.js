@@ -69,6 +69,8 @@ test('backgroundIntent distinguishes pure cutouts from replacements, compound ed
     assert.equal(backgroundIntent(text), 'transparent-edit', text);
   }
   assert.equal(backgroundIntent('quítale el fondo y déjalo en png'), 'cutout');
+  assert.equal(backgroundIntent('que el fondo sea transparente y estén en 3d'), 'alpha');
+  assert.equal(backgroundIntent('¿qué fondo le queda mejor?'), 'discuss');
   assert.equal(backgroundIntent('¿cómo quito el fondo de una imagen?'), 'discuss');
   assert.equal(backgroundIntent('no le quites el fondo'), 'discuss');
   assert.equal(backgroundIntent('cambia el cielo a rojo'), null);

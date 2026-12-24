@@ -24,7 +24,7 @@ const REPLACE = new RegExp([
   `\\b(?:(?:pon|coloca|deja|ubica)(?:er|r)?l[oa]s?|(?:put|place|set|leave) (?:it|them|him|her)|(?:esten?|aparezcan?|se vean?)) (?:\\w+ )?(?:en|sobre|in|on|at) (?:${COLOUR}\\b|(?:un[ao]?|el|la|los|las|a|an|the) (?!(?:png|archivo|imagen|foto|file|image)\\b))`,
   '\\b(?:fondo|background) (?:por|con|para poner|with|to) (?!transparen)\\S+',
 ].join('|'));
-const ASK = /^(?:por favor |please )?(?:como (?!portada|banner|cover|miniatura|historia|foto de perfil)|how |explica(?:me)? |ensena(?:me)? |dime como |que (?!sea|tenga|este|quede)|what |why |por que |tutorial |consejos |pasos |instrucciones |show me how |explain |describe )|\b(?:prompt para|prompt for|tutorial|pasos para|codigo para|script para|instructions for|ideas para|ayuda para aprender)\b/;
+const ASK = /^(?:por favor |please )?(?:como (?!portada|banner|cover|miniatura|historia|foto de perfil)|how |explica(?:me)? |ensena(?:me)? |dime como |que (?!(?:(?:el|la|los|las|su) \w+ )?(?:sean?|tengan?|este|esten|queden?)\b)|what |why |por que |tutorial |consejos |pasos |instrucciones |show me how |explain |describe )|\b(?:prompt para|prompt for|tutorial|pasos para|codigo para|script para|instructions for|ideas para|ayuda para aprender)\b/;
 const LEARN_OR_DESCRIBE = /\b(?:explicame|me expliques|ensename|me ensenes|dime como|quiero saber|me puedes decir|describe|describeme|puedo aprender|tell me how|explain how)\b|\b(?:dame|haz(?:me)?|genera|quiero|escribe|write|give me) (?:una? |la |el |a |the )?(?:prompt|descripcion|tutorial|texto alternativo|description|alt text|caption|analisis|resumen|ideas?)\b/;
 const DECLINE = /^(?:por favor |please )?(?:no (?:me |quiero que )?(?:generes|crees|hagas|edites|dibujes)|(?:don't|do not|never) (?:create|generate|draw|edit))\b/;
 
