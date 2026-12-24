@@ -107,6 +107,13 @@ test('what the user asked to remove is removed, and only that', async () => {
     assert.equal(out.ok, true, `${instruction}: ${out.message}`);
     assert.deepEqual(texts(out.buffer).filter(Boolean), expected, instruction);
   }
+  // A field of the form with two paragraphs, emptied or filled with one line.
+  const control = (inner) => `<w:sdt><w:sdtPr><w:alias w:val="Observaciones"/></w:sdtPr><w:sdtContent>${inner}</w:sdtContent></w:sdt>`;
+  for (const text of ['', 'Sin observaciones.']) {
+    const out = await edit(word(p('Ficha') + control(p('Primera línea.') + p('Segunda línea.')) + p('Fin.')), 'deja las observaciones como te digo', textModel([`${block('fill_content_control', { control: 'Observaciones', text })}\n${FINISH()}`]));
+    assert.equal(out.ok, true, `«${text}»: ${out.message}`);
+    assert.deepEqual(texts(out.buffer).filter(Boolean), ['Ficha', ...(text ? [text] : []), 'Fin.']);
+  }
   // A removal nobody made still blocks the file.
   const { verifyEditedDocx } = require('../src/services/docx-engine/verify');
   const lost = await verifyEditedDocx({ originalBuffer: word(body), editedBuffer: word(body.replace(p('Este párrafo sobra.'), '')), changedParts: ['word/document.xml'], expectedValues: [] });

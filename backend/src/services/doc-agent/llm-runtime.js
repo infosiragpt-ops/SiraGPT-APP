@@ -229,7 +229,7 @@ function payloadForCandidate(payload, candidate) {
   // "none". The document runner uses this API for its tool loop; preserve an
   // explicitly requested effort instead of silently replacing it.
   if (provider === 'openai'
-    && /^gpt-6-(?:sol|luna)(?:-|$)/i.test(String(candidate.model || ''))
+    && /^gpt-6(?:\.\d+)?-(?:sol|luna|astra)(?:$|[-_.])/i.test(String(candidate.model || '').replace(/^openai\//i, ''))
     && Array.isArray(request.tools) && request.tools.length > 0
     && !Object.prototype.hasOwnProperty.call(request, 'reasoning_effort')) {
     request.reasoning_effort = 'none';

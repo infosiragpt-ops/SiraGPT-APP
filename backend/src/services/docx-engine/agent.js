@@ -212,7 +212,7 @@ function originalWithRemovals(buffer, session) {
   const parts = new Map();
   for (const { op, target, after } of session.changes) {
     const cut = /^delete_(?:paragraph|row|table)$/.test(op);
-    if (!cut && !/^(?:clear_paragraph|set_cell|set_checkbox)$/.test(op) && !(after === '' && /^(?:replace|delete)_text$/.test(op))) continue;
+    if (!cut && !/^(?:clear_paragraph|set_cell|set_checkbox|fill_content_control)$/.test(op) && !(after === '' && /^(?:replace|delete)_text$/.test(op))) continue;
     let was = source.resolve(target);
     if (was?.entry.type === 'checkbox') was = source.resolve(was.entry.checkbox.paragraph);
     if (!was) continue;

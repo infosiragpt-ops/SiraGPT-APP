@@ -6,7 +6,7 @@ const { prepareContextRequest, change, only, fold } = require('./section-request
 const { looseKey } = require('./ops');
 
 const roles = [
-  ['autor', 'autora', 'autores', 'autoras', 'coautor', 'coautora', 'coautores', 'coautoras', 'autoria', 'presentado por', 'elaborado por'],
+  ['autor', 'autora', 'autores', 'autoras', 'coautor', 'coautora', 'coautores', 'coautoras', 'autoria', 'presentado por', 'elaborado por', 'tesista', 'tesistas', 'bachiller', 'bachilleres'],
   ['asesor', 'asesora', 'asesores', 'asesoras'], ['tutor', 'tutora', 'tutores', 'tutoras'],
   ['integrante', 'integrantes', 'miembro', 'miembros'], ['participante', 'participantes'],
   ['responsable', 'responsables'], ['coordinador', 'coordinadora', 'coordinadores', 'coordinadoras'],
@@ -15,7 +15,10 @@ const roles = [
   ['director', 'directora', 'directores', 'directoras'], ['colaborador', 'colaboradora', 'colaboradores', 'colaboradoras'],
 ];
 const roleIndex = new Map(roles.flatMap(group => group.map(label => [label, group[0]])));
-const roleOf = (text) => roleIndex.get(looseKey(text));
+const roleOf = (text) => {
+  const key = looseKey(text);
+  return roleIndex.get(key) || roleIndex.get(key.replace(/\s*\(\s*(?:e?s|as?|os?)\s*\)/g, '').replace(/\s+/g, ' ').trim());
+};
 const monthNames = 'enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre'.split(' ');
 const datePart = '(\\d{1,2})(?: de (' + monthNames.join('|') + '|setiembre)(?: (?:de |del )?(\\d{4}))?)?';
 const datePair = new RegExp('^(?:la )?fecha(?: (de [a-z]+|del parrafo|en el parrafo|del punto \\d+(?: de la lista(?: numerada)?)?))? (?:de[l]? |del dia )?' + datePart + ' (?:a|al|por) (?:el )?' + datePart + '$', 'd');
@@ -56,7 +59,8 @@ function parseClause(raw, values) {
   if (style) return { kind: 'format', text: read(style, 2), context: read(style, 3) || null,
     property: { negrita: 'bold', cursiva: 'italic', subrayado: 'underline' }[style[1]], enable: !text.startsWith('quita') };
 
-  const insert = new RegExp('^' + add + ' ' + only + '(.+)$', 'd').exec(text);
+  const docPrefix = '(?:(?:al|en (?:el|este|mi)) (?:(?:docum[e]?n?to|archivo) (?:de )?)?(?:word|docx|documento|archivo)(?: adjunto)?,? )?';
+  const insert = new RegExp('^' + add + ' ' + docPrefix + only + '(.+)$', 'd').exec(text);
   if (insert) {
     const body = insert[1];
     const piece = (re) => {

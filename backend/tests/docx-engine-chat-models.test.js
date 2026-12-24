@@ -160,3 +160,52 @@ test('changed regions: format-only changes, table rows with their headings, inse
   assert.deepEqual([added.original.filter((unit) => !unit.unchanged).length, added.edited.filter((unit) => !unit.unchanged).map((unit) => unit.paragraph.text)], [0, ['Nuevo']]);
   assert.equal(regions(p('Dos') + table('Pendiente') + p('Tres')).length, 1);
 });
+
+test('authorized paragraph deletion, row deletion, and cell clearing pass verification, and nothing else may go with them', async () => {
+  const { createDocxSession } = require('../src/services/docx-engine/session');
+  const { verifyEditedDocx } = require('../src/services/docx-engine/verify');
+  const cell = (text) => `<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>${p(text)}</w:tc>`;
+  const table = `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>`
+    + `<w:tr>${cell('Etapa')}${cell('Estado')}</w:tr>`
+    + `<w:tr>${cell('Diagnóstico')}${cell('Pendiente')}</w:tr>`
+    + `<w:tr>${cell('Cierre')}${cell('Borrador')}</w:tr></w:tbl>`;
+
+  // 1) Paragraph deletion via delete tool succeeds when the model asks for it and review approves.
+  const srcParas = word(p('Uno') + p('Dos a eliminar') + p('Tres'));
+  const delPara = await edit(srcParas, 'elimina el párrafo que habla del punto dos', chatModel(`${block('delete', { target: 'p1' })}\n${FINISH()}`));
+  assert.equal(delPara.ok, true, delPara.message);
+  assert.deepEqual(createDocxSession(delPara.buffer).model('word/document.xml').paragraphs.map((item) => item.text), ['Uno', 'Tres']);
+
+  // 2) Row deletion via delete tool succeeds.
+  const srcTable = word(table);
+  const delRow = await edit(srcTable, 'elimina la última fila de la tabla', chatModel(`${block('delete', { target: 't0.r2' })}\n${FINISH()}`));
+  assert.equal(delRow.ok, true, delRow.message);
+  assert.equal(createDocxSession(delRow.buffer).model('word/document.xml').tables[0].rows.length, 2);
+
+  // 3) Clearing a cell with set_cell(text="") succeeds.
+  const cleared = await edit(srcTable, 'borra el estado de Diagnóstico dejándolo vacío', chatModel(`${block('set_cell', { cell: 't0.r1.c1', text: '' })}\n${FINISH()}`));
+  assert.equal(cleared.ok, true, cleared.message);
+  assert.equal(createDocxSession(cleared.buffer).model('word/document.xml').byId.get('t0.r1.c1').cell.paragraphs.map((id) => createDocxSession(cleared.buffer).model('word/document.xml').byId.get(id).paragraph.text).join(''), '');
+
+  // 4) Only what the edit removed may be missing: one paragraph more is still a loss.
+  const removals = new Map([['word/document.xml', xml(word(p('Uno') + p('Tres')))]]);
+  const check = (edited) => verifyEditedDocx({ originalBuffer: srcParas, editedBuffer: edited, changedParts: ['word/document.xml'], removals });
+  assert.equal((await check(word(p('Uno') + p('Tres')))).ok, true);
+  assert.equal((await check(word(p('Uno')))).report.preservationError, 'paragraph_loss');
+});
+
+test('vision-ladder translates max_tokens to max_completion_tokens for first-party OpenAI models', async () => {
+  const { createVisionClient } = require('../src/services/agent-runner/multimodal/vision-ladder');
+  const seen = [];
+  const client = createVisionClient([{ provider: 'OpenAI', model: 'gpt-6-luna', apiKey: 'test', baseURL: 'https://api.openai.com/v1' }], {
+    createClient: () => ({ chat: { completions: { create: async (payload) => {
+      seen.push(payload);
+      return { choices: [{ message: { content: '{"veredicto":"ok","items":[],"problemas":[]}' } }] };
+    } } } }),
+  });
+  await client.chat.completions.create({ model: 'ignored', messages: [], max_tokens: 4000, temperature: 0 });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].model, 'gpt-6-luna');
+  assert.equal(seen[0].max_completion_tokens, 4000);
+  assert.equal('max_tokens' in seen[0], false);
+});

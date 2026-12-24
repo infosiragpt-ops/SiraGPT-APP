@@ -197,7 +197,7 @@ const FUZZY_EDIT_STEMS = [
   "llen", "rellen", "marc", "coment", "edit", "modif", "modific", "corrig", "correg", "cambi", "reempl", "sustitu",
   "actualiz", "quit", "borr", "elimin", "mejor", "arregl", "ajust", "renombr", "reescrib", "traduc", "parafrase", "numer",
 ]
-const FUZZY_DOC_TARGET_RE = /\b(?:documento|archivo|word|docx|excel|xlsx|hoja|celda|fila|columna|tabla|powerpoint|pptx|presentacion|diapositiva|slide|pdf|titulo|subtitulo|parrafo|seccion|capitulo|pagina|portada|anexo|informe|tesis|introduccion|conclusion(?:es)?|bibliografia|referencias|indice|encabezado|pie de pagina|vinetas?|grafico|observacion(?:es)?|comentarios?|campos?|casillas?|firma|formulario|matriz|ficha|items?|preguntas?|respuestas?|filas|columnas|celdas|notas?|texto)\b/
+const FUZZY_DOC_TARGET_RE = /\b(?:documento|archivo|word|docx|excel|xlsx|hoja|celda|fila|columna|tabla|powerpoint|pptx|presentacion|diapositiva|slide|pdf|titulo|subtitulo|parrafo|seccion|capitulo|pagina|portada|caratula|anexo|informe|tesis|introduccion|conclusion(?:es)?|bibliografia|referencias|indice|encabezado|pie de pagina|vinetas?|grafico|observacion(?:es)?|comentarios?|campos?|casillas?|firma|formulario|matriz|ficha|items?|preguntas?|respuestas?|filas|columnas|celdas|notas?|texto|autor(?:a|es|as)?|coautor(?:a|es|as)?|asesor(?:a|es|as)?|tesistas?|bachiller(?:es)?|jurados?)\b/
 const FUZZY_READ_ONLY_RE = /^\s*(?:explica|explicame|describe|resume|resumeme|analiza|revisa|que|como|por que|dime|cual|cuales|cuanto|traduceme lo que|no (?:edites|modifiques|reescribas|cambies))\b/
 
 function editDistanceAtMostOne(a: string, b: string): boolean {
@@ -253,7 +253,7 @@ function clauseLooksLikeEdit(text: string): boolean {
   const polite = /^(?:puedes|podrias|podras|me puedes|me podrias)\s+/.test(command)
   command = command.replace(EDIT_COURTESY_RE, "")
   // A location before the verb is still a direct instruction, not an inferred edit.
-  command = command.replace(/^(?:en|sobre)\s+(?:el|la|los|las|mi|este|esta)\s+(?:mismo\s+)?(?:titulo|portada|documento|word|archivo|informe|tabla|celda|hoja|diapositiva|pdf)\b[^,;.!?\n]{0,100}?(?=\s+(?:cambi|edit|modific|corrig|correg|reempla|sustitu|mejor|actualiz|pon|coloc))\s*[, :]?\s*/, "")
+  command = command.replace(/^(?:en|sobre)\s+(?:el|la|los|las|mi|este|esta)\s+(?:mismo\s+)?(?:titulo|portada|caratula|documento|word|archivo|informe|tabla|celda|hoja|diapositiva|pdf)\b[^,;.!?\n]{0,100}?(?=\s+(?:cambi|edit|modific|corrig|correg|reempla|sustitu|mejor|actualiz|pon|coloc|agreg|anad|insert|incorpor|inclu|borr|elimin|quit|complet|llen|rellen|reescrib|traduc|parafrase|marc|numer))\s*[, :]?\s*/, "")
   const action = /^(?:cambia(?:r|me|lo|la)?|cambies|edita(?:r|lo|la)?|edites|modifica(?:r|lo|la)?|modifiques|corrige(?:lo|la)?|corrijas|corregir|mejora(?:r|lo|la)?|mejores|reemplaza(?:r)?|reemplaces|sustituye|sustituyas|sustituir|renombra(?:r)?|renombres|borra(?:r)?|borres|elimina(?:r)?|elimines|quita(?:r)?|quites|agrega(?:r|lo|la|los|las)?|agregues|anade(?:lo|la|los|las)?|anadas|anadir|inserta(?:r|lo|la|los|las)?|insertes|reescribe|reescribas|reescribir|actualiza(?:r)?|actualices|traduce|traduzcas|traducir|parafrasea(?:r)?|parafrasees|une|unas|unir|fusiona(?:r)?|fusiones|numera(?:r)?|numeres|rota(?:r)?|rotes|pon|poner|coloca(?:r)?|completa(?:r|lo|la|me)?|completes|llena(?:r|lo|la)?|llenes|rellena(?:r|lo|la)?|rellenes|marca(?:r|lo|la)?|marques|incorpora(?:r)?|incorpores|incluye|incluyas|replace|edit|modify|rewrite|rename|remove|merge|rotate|fill)\b/
   const match = command.match(action)
   if (!match) return false

@@ -390,13 +390,17 @@ test('GPT-6 tool compatibility does not alter explicit effort, plain chat, or ot
   });
   const tools = [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: {} } } }];
   await candidate('OpenAI', 'gpt-6-luna').chat.completions.create({ messages: [], tools });
+  await candidate('OpenAI', 'gpt-6-astra').chat.completions.create({ messages: [], tools });
+  await candidate('OpenAI', 'gpt-6.1-sol').chat.completions.create({ messages: [], tools });
   await candidate('OpenAI', 'gpt-6-sol').chat.completions.create({ messages: [], tools, reasoning_effort: 'high' });
   await candidate('OpenAI', 'gpt-6-sol').chat.completions.create({ messages: [] });
   await candidate('OpenAI', 'gpt-5.6-sol').chat.completions.create({ messages: [], tools });
   await candidate('OpenRouter', 'openai/gpt-6-sol').chat.completions.create({ messages: [], tools });
   assert.equal(seen[0].reasoning_effort, 'none');
-  assert.equal(seen[1].reasoning_effort, 'high');
-  for (const request of seen.slice(2)) assert.equal('reasoning_effort' in request, false);
+  assert.equal(seen[1].reasoning_effort, 'none');
+  assert.equal(seen[2].reasoning_effort, 'none');
+  assert.equal(seen[3].reasoning_effort, 'high');
+  for (const request of seen.slice(4)) assert.equal('reasoning_effort' in request, false);
 });
 
 test('AgentRunner preserves a user abort instead of reporting E_PROVIDER', async () => {

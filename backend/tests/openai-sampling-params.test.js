@@ -163,16 +163,20 @@ test('function tools: GPT-6 Sol / Luna go out at effort "none", nothing else cha
   // The API refuses any other effort with tools: the composer's level cannot apply here.
   await client.chat.completions.create({ model: 'gpt-6-sol-2026-11-20', messages: [], tools: TOOLS, reasoning_effort: 'high' });
   assert.equal(calls[1].params.reasoning_effort, 'none');
+  await client.chat.completions.create({ model: 'gpt-6-astra', messages: [], tools: TOOLS });
+  assert.equal(calls[2].params.reasoning_effort, 'none');
+  await client.chat.completions.create({ model: 'gpt-6.1-sol', messages: [], tools: TOOLS });
+  assert.equal(calls[3].params.reasoning_effort, 'none');
   // Without tools the model keeps its reasoning.
   await client.chat.completions.create({ model: 'gpt-6-luna', messages: [], reasoning_effort: 'high' });
-  assert.equal(calls[2].params.reasoning_effort, 'high');
+  assert.equal(calls[4].params.reasoning_effort, 'high');
   await client.chat.completions.create({ model: 'gpt-6-luna', messages: [], tools: [] });
-  assert.equal('reasoning_effort' in calls[3].params, false);
+  assert.equal('reasoning_effort' in calls[5].params, false);
   for (const model of ['gpt-4o', 'gpt-5.1', 'gpt-6-mini', 'o4-mini']) {
     await client.chat.completions.create({ model, messages: [], tools: TOOLS });
     assert.equal('reasoning_effort' in calls.at(-1).params, false, model);
   }
-  assert.equal(calls.length, 8, 'no retries');
+  assert.equal(calls.length, 10, 'no retries');
 });
 
 test('function tools: an unknown model that rejects them is repaired once, remembered, and never retried for another cause', async () => {

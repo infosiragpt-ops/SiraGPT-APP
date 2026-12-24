@@ -662,3 +662,36 @@ test("every way of asking for a cover edits the Word the user has, and only thos
   assert.equal(resolveDocumentSandboxAdmission("crea una portada para una monografía sobre el agua", { historyAttachments: word }).route, null)
   assert.equal(resolveDocumentSandboxAdmission("crea una portada para una monografía sobre el agua", { attachments: word }).route, "edit")
 })
+
+test("follow-up author/advisor edits and location-first edit clauses route to document edit", () => {
+  const word = [{ id: "cmfile000000000000000002", name: "tesis-investigacion.docx" }]
+  for (const prompt of [
+    "Agrega un autor más: Luis Carrera",
+    "Agrega al word un autor más: Luis Carrera",
+    "Agrega al asesor Dr. Pérez",
+    "Añade una tesista: Ana Torres",
+    "en el word agrega un autor más: Luis Carrera",
+    "en la tabla elimina la fila 3",
+    "en la portada quita el año 2024",
+  ]) {
+    assert.equal(looksLikeExplicitDocumentEdit(prompt), true, prompt)
+    assert.deepEqual(
+      resolveDocumentSandboxAdmission(prompt, { attachments: word }),
+      { route: "edit", attachments: word },
+      prompt,
+    )
+    assert.equal(
+      resolveDocumentSandboxAdmission(prompt, { historyAttachments: word }).route,
+      "edit",
+      prompt,
+    )
+  }
+  for (const prompt of [
+    "¿quién es el autor del documento?",
+    "dime quién es el asesor en esta tesis",
+    "¿cuántos tesistas aparecen en la portada?",
+  ]) {
+    assert.equal(looksLikeExplicitDocumentEdit(prompt), false, prompt)
+    assert.equal(resolveDocumentSandboxAdmission(prompt, { historyAttachments: word }).route, null, prompt)
+  }
+})

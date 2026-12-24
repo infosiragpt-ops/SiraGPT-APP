@@ -348,3 +348,20 @@ test('paragraphs inserted on either side of a heading inherit its body, not emph
     }
   }
 });
+
+test('table-based author/tesista rows accept new authors while preserving all other cells and formatting', async () => {
+  for (const label of ['Tesista', 'Autor(es):']) {
+    const src = F.word(F.table([['Campo', 'Valor'], [label, 'Rosa Quispe Mamani'], ['Asesor', 'Mg. Luis Huamán']]));
+    const hash = F.digest(src);
+    const out = await edit(src, 'Agrega al word un autor más: Luis Carrera');
+    assert.equal(out.ok, true, out.message);
+    const after = F.preserved(src, out.buffer, hash);
+    const valueCell = after.nodes('tc', after.nodes('tr', after.nodes('tbl')[0])[1])[1];
+    assert.deepEqual(after.nodes('p', valueCell).map(after.text), ['Rosa Quispe Mamani', 'Luis Carrera']);
+    assert.match(after.xml, /<w:color w:val="314058"\/><\/w:rPr><w:t[^>]*>Luis Carrera/);
+    assert.equal(after.tables[0][2][1], 'Mg. Luis Huamán');
+    const again = await edit(out.buffer, 'Agrega un autor más: Luis Carrera');
+    assert.equal(again.status, 'no_changes_needed');
+    assert.equal(again.buffer, undefined);
+  }
+});

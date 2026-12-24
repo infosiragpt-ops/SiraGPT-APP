@@ -218,8 +218,11 @@ test('LibreOffice shows one new page and the same numbers on the rest', async (t
   const pages = (await real(out.buffer)).pageTexts;
   assert.equal(pages.length, 3);
   assert.doesNotMatch(pages[0], /Página/);
-  assert.match(pages[1], /LEVANTAMIENTO DE OBSERVACIONES[\s\S]*Página\s*1/);
-  assert.match(pages[2], /Introducción[\s\S]*Página\s*2/);
+  assert.match(pages[1], /LEVANTAMIENTO DE OBSERVACIONES/);
+  assert.match(pages[1], /Página\s*1\b/);
+  assert.doesNotMatch(pages[1], /Página\s*2\b/);
+  assert.match(pages[2], /Introducción/);
+  assert.match(pages[2], /Página\s*2\b/);
   const thesis = fs.readFileSync(path.join(__dirname, 'fixtures/office/tesis_larga_demo.docx'));
   assert.match((await edit(thesis, ASK, chatModel(() => ''), { render: real })).message, /ya empieza con una portada/);
 });
