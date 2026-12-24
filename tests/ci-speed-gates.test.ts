@@ -19,6 +19,7 @@ const CRITICAL_SPECS = [
   "e2e/chat.spec.ts",
   "e2e/chat-upload.spec.ts",
   "e2e/chat-composer-stable-size.spec.ts",
+  "e2e/chat-failure-dot.spec.ts",
   "e2e/document-artifact-consistency.spec.ts",
   "e2e/document-task-error-recovery.spec.ts",
   "e2e/chat-integrated-browser.spec.ts",

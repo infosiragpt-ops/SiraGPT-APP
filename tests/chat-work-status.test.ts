@@ -203,6 +203,16 @@ describe("foreground outcome and explicit permission scope", () => {
     }
   })
 
+  it("does not call a failure the work that goes on in the background, nor connecting GitHub", () => {
+    for (const stoppedReason of ["media_delivery_handoff", "github_connection_required"]) {
+      // Older replies were saved as failed.
+      const lastAssistant = { agentMetadata: { version: 1, status: "failed", stoppedReason, steps: [] } }
+      assert.equal(resolveChatWorkStatus({ lastAssistant }), "idle")
+      assert.equal(resolveChatWorkStatus({ streamStatus: "done", lastAssistant }), "done")
+    }
+    assert.equal(resolveChatWorkStatus({ lastAssistant: { agentMetadata: { version: 1, status: "failed", stoppedReason: "max_steps", steps: [] } } }), "error")
+  })
+
   it("offers reusable permission only for eligible reads with a server grant", () => {
     for (const name of ["host_bash", "web_fetch", "web_search", "git_workflow", "mcp__local__change"]) {
       for (const allowChatScope of [true, false, undefined]) {

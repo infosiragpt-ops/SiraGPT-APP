@@ -254,8 +254,9 @@ async function attachHarness(opts = {}) {
      * Close the run and return the persistence-ready record
      * ({steps, toolCallCount, durationMs, tokensEstimate, …}).
      */
-    finish: ({ stoppedReason = null, interrupted = false, finalAnswer = '' } = {}) =>
-      events.finish({ stoppedReason, interrupted, finalAnswer }),
+    finish: ({ stoppedReason = null, interrupted = false, finalAnswer = '', announce = true } = {}) =>
+      events.finish({ stoppedReason, interrupted, finalAnswer, announce }),
+    close: events.close,
   };
 }
 

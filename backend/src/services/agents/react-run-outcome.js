@@ -36,6 +36,14 @@ function reasonCode(reason) {
   return typeof reason === 'string' ? reason.split(':', 1)[0].trim() : '';
 }
 
+// The turn did its part: the work goes on in the background, or the next step
+// (connecting GitHub) belongs to the user.
+const HANDED_OFF = new Set(['media_delivery_handoff', 'github_connection_required']);
+
+function isHandedOffAgentStopReason(reason) {
+  return HANDED_OFF.has(reason);
+}
+
 // New results require positive evidence. The task store also reads older
 // completed rows without a recorded reason, so keep its compatibility path.
 function isConfirmedAgentStopReason(reason) {
@@ -59,4 +67,6 @@ function canRecoverAgentStopReason(reason) {
     || ['model_error', 'tool_unavailable'].includes(reasonCode(reason));
 }
 
-module.exports = { isConfirmedAgentStopReason, isFailedAgentStopReason, statusForAgentStopReason, canRecoverAgentStopReason };
+module.exports = {
+  isConfirmedAgentStopReason, isHandedOffAgentStopReason, isFailedAgentStopReason, statusForAgentStopReason, canRecoverAgentStopReason,
+};

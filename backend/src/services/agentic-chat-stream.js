@@ -3660,13 +3660,19 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     // (steps, duration, token/cost estimate, interrupted flag) AFTER the
     // final answer streamed — the UI collapses the trace on this frame —
     // and returns the persistence-ready record for agent_steps.
+    // A degraded answer is discarded by the route, which writes another one:
+    // the turn has not failed yet, so the route closes the run (closeRun).
+    const discarded = skipDoneSentinel && !memoryChanged && !signal?.aborted
+      && !isHandledAgenticChatResult({ stoppedReason, finalAnswer });
     let agentRun = null;
+    let coworkFinished = null;
     if (__harness) {
       try {
         agentRun = __harness.finish({
           stoppedReason,
           interrupted: memoryChanged || Boolean(signal && signal.aborted),
           finalAnswer,
+          announce: !discarded,
         });
       } catch (finishErr) {
         console.warn('[agent-harness] finish failed:', finishErr && finishErr.message);
@@ -3685,21 +3691,25 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         tokensEstimate: agentRun?.tokensEstimate ?? null,
       }).catch(() => null);
       if (completedRun) {
-        writeSse(res, {
-          type: 'cowork_run_finished',
-          run: {
-            id: completedRun.id,
-            workspaceId: completedRun.workspaceId,
-            status: completedRun.status,
-            currentStep: completedRun.currentStep,
-            maxSteps: completedRun.maxSteps,
-            costUsd: completedRun.costUsd,
-            tokensEstimate: completedRun.tokensEstimate,
-            lastEvent: completedRun.lastEvent,
-          },
-        });
+        coworkFinished = {
+          id: completedRun.id,
+          workspaceId: completedRun.workspaceId,
+          status: completedRun.status,
+          currentStep: completedRun.currentStep,
+          maxSteps: completedRun.maxSteps,
+          costUsd: completedRun.costUsd,
+          tokensEstimate: completedRun.tokensEstimate,
+          lastEvent: completedRun.lastEvent,
+        };
       }
     }
+    const closeRun = (answered = false) => {
+      if (discarded) __harness?.close({ answered });
+      if (coworkFinished) {
+        writeSse(res, { type: 'cowork_run_finished', run: { ...coworkFinished, ...(answered ? { status: 'completed' } : {}) } });
+      }
+    };
+    if (!discarded) closeRun();
 
     if (!skipDoneSentinel) {
       if (!res.writableEnded) {
@@ -3719,6 +3729,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       steps: result?.steps || [],
       artifacts: state.artifacts,
       agentRun,
+      ...(discarded ? { closeRun } : {}),
       // The provider error that ended the loop ({status, code, message,
       // reason}): the route closes a dry / rejected provider honestly with
       // the model's name and the cause (agentic-degrade-policy).
