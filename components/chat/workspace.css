@@ -611,23 +611,23 @@ body[data-sira-workspace] .workspace-new-chat { width: 1.3rem; height: 1.3rem; }
   height: 0.92rem;
 }
 /* Compact desktop sidebar scale when Coding mode is active */
-body:has(.sira-workspace[data-mode=coding]) [data-sidebar=sidebar] {
+body[data-sira-workspace=coding] [data-sidebar=sidebar] {
   background: #f7f7f5;
 }
-.dark body:has(.sira-workspace[data-mode=coding]) [data-sidebar=sidebar] {
+.dark body[data-sira-workspace=coding] [data-sidebar=sidebar] {
   background: hsl(var(--sidebar-background));
 }
-body:has(.sira-workspace[data-mode=coding]) [data-state=open] [data-sidebar=header] {
+body[data-sira-workspace=coding] [data-state=open] [data-sidebar=header] {
   padding: 0.65rem 0.65rem 0.4rem !important;
 }
-body:has(.sira-workspace[data-mode=coding]) [data-state=open] [data-sidebar=footer] {
+body[data-sira-workspace=coding] [data-state=open] [data-sidebar=footer] {
   padding: 0.45rem 0.65rem 0.65rem !important;
 }
-body:has(.sira-workspace[data-mode=coding]) [data-state=open] [data-sidebar=footer] span.text-sm {
+body[data-sira-workspace=coding] [data-state=open] [data-sidebar=footer] span.text-sm {
   font-size: 0.85rem !important;
 }
 @media (min-width: 1280px) {
-  body:has(.sira-workspace[data-mode=coding]) [class~="group/sidebar-wrapper"] {
+  body[data-sira-workspace=coding] [class~="group/sidebar-wrapper"] {
     --sidebar-width: 16.5rem !important;
   }
 }

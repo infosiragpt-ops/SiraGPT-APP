@@ -124,13 +124,13 @@ test('generate_image without model lets the engine pick the provider', async () 
   assert.equal(engineCalls.generate[0].model, undefined);
 });
 
-test('generate_image surfaces engine failure with attempts', async () => {
+test('generate_image surfaces the engine failure, without the raw errors of its attempts', async () => {
   engineGenerateResult = { ok: false, error: 'todo caído', attempts: [{ provider: 'openai', ok: false, error: 'x' }] };
   const ctx = fakeCtx();
   const r = await tool('generate_image').execute({ prompt: 'x' }, ctx);
   assert.equal(r.ok, false);
   assert.match(r.error, /todo caído/);
-  assert.ok(Array.isArray(r.attempts));
+  assert.equal(r.attempts, undefined);
   const fail = ctx._events.find((e) => e.type === 'tool_output' && e.ok === false);
   assert.ok(fail, 'should emit a failing tool_output event');
 });
@@ -552,7 +552,6 @@ test('edit_image failure envelope carries the engine code and names the selected
   assert.doesNotMatch(r.error, /grok-2-image|gpt-image-1|gemini-2\.5|\//);
   assert.match(r.error, /El modelo de imagen seleccionado no permite editar imágenes/);
   assert.match(r.error, /Hace falta un modelo de edición de imágenes activo, como GPT Image o Gemini Flash Image/);
-  assert.deepEqual(r.attempts, []);
   engineEditResult = { ok: false, code: 'E_PROVIDER', error: 'fallo del proveedor', attempts: [{ ok: false }] };
   const r2 = await tool('edit_image').execute({ instruction: 'quita el fondo', imageUrl: dataUrl }, fakeCtx());
   assert.equal(r2.code, 'E_PROVIDER');

@@ -68,6 +68,17 @@ function attemptError(attempt) {
   };
 }
 
+// A safety filter refused the words or the picture. Some providers answer it
+// with a 403, which says nothing about the key or the model.
+const SAFETY_RE = /\bmoderation\b|\bflagged\b|safety[_ ]?(?:check|system|filter|setting|violation)|\bcontent[_ ]?polic|usage (?:guidelines|polic)|\bnsfw\b|prohibited[_ ]content/i;
+const failureSays = (error, pattern) => [error, ...(Array.isArray(error?.attempts) ? error.attempts : [])]
+  .some((failed) => [failed?.message, failed?.error].some((text) => typeof text === 'string' && pattern.test(text)));
+const isImageSafetyRefusal = (error) => failureSays(error, SAFETY_RE);
+
+// The provider no longer has this model.
+const GONE_RE = /\bmodel\b[^.]{0,120}\b(?:does not exist|not found|no longer (?:available|supported|exists)|(?:has been |is |was )?(?:deprecated|retired|decommissioned|removed|shut ?down))|\b(?:deprecated|retired|decommissioned) model\b|\bmodel_not_found\b|\bno endpoints found\b|\bnot a valid model\b|\bunknown model\b|\binvalid model\b/i;
+const isImageModelGone = (error) => !isImageSafetyRefusal(error) && failureSays(error, GONE_RE);
+
 /**
  * Why the image model's provider could not render: 'billing' | 'auth' |
  * 'forbidden' | 'unconfigured' | 'unavailable' | 'breaker' | 'rate_limit' |
@@ -77,9 +88,11 @@ function attemptError(attempt) {
 function imageFailureCause(error) {
   let bf;
   try { bf = require('./ai/billing-failover'); } catch (_) { return null; }
+  if (isImageSafetyRefusal(error)) return null;
   const causeOf = (err) => {
     if (/\bapi key missing\b/i.test(String((err && err.message) || ''))) return 'unconfigured';
-    try { return bf.failureCauseFor(err) || null; } catch (_) { return null; }
+    // What is left in the account does not pay for a picture.
+    try { return bf.failureCauseFor(err) || (bf.isReservationSizeError(err) ? 'billing' : null); } catch (_) { return null; }
   };
   if (isImageBillingError(error)) return 'billing';
   const attempts = (Array.isArray(error?.attempts) ? error.attempts : [])
@@ -122,7 +135,19 @@ function isImageBillingError(error) {
   }));
 }
 
-function classifyImageGenError(error, { modelLabel = '' } = {}) {
+/**
+ * @param {{ modelLabel?: string, picked?: boolean }} [turn] picked: the request
+ *   named the model. Otherwise there is no choice of theirs to have kept.
+ */
+function classifyImageGenError(error, { modelLabel = '', picked = true } = {}) {
+  const classified = classifyFailure(error, modelLabel);
+  return picked ? classified : {
+    ...classified,
+    message: classified.message.replace('modelo de imágenes elegido', 'modelo de imágenes').replace(/ No cambié de modelo(?:; inténtalo más tarde)?\.$/, (tail) => (/inténtalo/.test(tail) ? ' Inténtalo más tarde.' : '')),
+  };
+}
+
+function classifyFailure(error, modelLabel) {
   const upstreamStatus = Number(error?.status || error?.statusCode) || null;
   const raw = String(error?.message || 'error desconocido');
   const cause = imageFailureCause(error);
@@ -159,10 +184,17 @@ function classifyImageGenError(error, { modelLabel = '' } = {}) {
       code: 'image_quota_exceeded',
       message: named
         ? imageRateLimitMessage(modelLabel, retryAfterSeconds)
-        : 'El modelo de imágenes alcanzó su límite de cuota. Intenta de nuevo en un momento o elige otro modelo.',
+        : 'El modelo de imágenes alcanzó su límite de cuota. Intenta de nuevo en un momento.',
       isQuota: true,
       failureReason: 'rate_limit',
       ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
+    };
+  }
+
+  if (isImageSafetyRefusal(error)) {
+    return {
+      httpStatus: 502, code: 'E_PROVIDER', isQuota: false, retryable: false,
+      message: `${imageSubject(modelLabel)}: sus reglas de contenido no permiten esta imagen. Descríbela de otra manera.`,
     };
   }
 
@@ -171,7 +203,7 @@ function classifyImageGenError(error, { modelLabel = '' } = {}) {
       httpStatus: error.code === 'E_PROVIDER' ? 502 : (upstreamStatus || 400),
       code: error.code,
       message: error.code === 'E_PROVIDER'
-        ? `${imageSubject(modelLabel)}. Reintenta o elige otro modelo.`
+        ? `${imageSubject(modelLabel)}. Reintenta o descríbela de otra manera.`
         : raw.slice(0, MAX_MESSAGE_CHARS),
       isQuota: false,
     };
@@ -190,6 +222,7 @@ module.exports = {
   classifyImageGenError,
   isImageBillingError,
   imageFailureCause,
+  isImageModelGone,
   imageCauseMessage,
   imageRateLimitMessage,
   imageNoCreditMessage,

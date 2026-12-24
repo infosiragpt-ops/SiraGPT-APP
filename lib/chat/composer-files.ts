@@ -197,7 +197,7 @@ export function isMediaUnderstandingTurn(prompt: string, files: readonly unknown
 
 const IMAGE_ATTACHMENT_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|heic|heif|avif|tiff?)$/i
 
-function isImageAttachment(file: unknown): boolean {
+export function isImageAttachment(file: unknown): boolean {
   const candidate = asComposerFile(file)
   if (!candidate) return false
   return attachmentMime(candidate).startsWith("image/")

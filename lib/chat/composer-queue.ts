@@ -129,6 +129,14 @@ export interface PersistedDocumentEditTarget {
   attachmentIds: string[]
 }
 
+/** The picture a waiting message answers. Its file travels with the message. */
+export interface PersistedReplyTarget {
+  fileId: string
+  intent: "edit" | "video"
+  aspectRatio?: string
+  videoDurationSeconds?: number
+}
+
 // Replay intent only, never permission grants. Access is re-checked at send.
 // IDs are bounded, not app tokens, file contents or arbitrary tool arguments.
 export interface QueuedTurnChoices {
@@ -174,6 +182,7 @@ export interface PersistedComposerQueueItem {
   // null is an invalid marker. Never fall back to a plain message receipt.
   launch?: QueuedLaunch | null
   documentEditTarget?: PersistedDocumentEditTarget
+  replyTarget?: PersistedReplyTarget
 }
 
 const SAFE_DOC_REF_RE = /^(?:artifact:[a-f0-9]{6,40}|[A-Za-z0-9_-]{1,200})$/i
@@ -199,6 +208,17 @@ function sanitizeDocumentEditTarget(value: unknown): PersistedDocumentEditTarget
   const followLatest = raw.followLatest === true
   if (!fileIds.length && !attachmentIds.length && !followLatest) return undefined
   return { fileIds, followLatest, attachmentIds }
+}
+
+function sanitizeReplyTarget(value: unknown, files: readonly PersistedComposerFile[]): PersistedReplyTarget | undefined {
+  const { fileId, intent, aspectRatio, videoDurationSeconds: seconds } = (value || {}) as Partial<PersistedReplyTarget>
+  if (typeof fileId !== "string" || !SAFE_DOC_REF_RE.test(fileId) || (intent !== "edit" && intent !== "video") ||
+      !files.some(file => resolveUploadFileId(file) === fileId)) return undefined
+  return {
+    fileId, intent,
+    ...(typeof aspectRatio === "string" && /^\d{1,2}:\d{1,2}$/.test(aspectRatio) ? { aspectRatio } : {}),
+    ...(typeof seconds === "number" && seconds >= 1 && seconds <= 300 ? { videoDurationSeconds: seconds } : {}),
+  }
 }
 
 /** Display-only rows. Never append these to the conversation sent to a model. */
@@ -459,6 +479,7 @@ export function createPersistedComposerQueueItem(input: {
   createdAt?: string
   paused?: true
   documentEditTarget?: PersistedDocumentEditTarget
+  replyTarget?: PersistedReplyTarget
   choices?: QueuedTurnChoices
 }): PersistedComposerQueueItem {
   const files = serializeComposerQueueFiles(input.files)
@@ -470,7 +491,9 @@ export function createPersistedComposerQueueItem(input: {
     !Array.isArray(input.documentEditTarget.fileIds) || input.documentEditTarget.fileIds.length !== documentEditTarget.fileIds.length ||
     !Array.isArray(input.documentEditTarget.attachmentIds) || input.documentEditTarget.attachmentIds.length !== documentEditTarget.attachmentIds.length
   )
-  const incomplete = partialTarget || input.msg.length > MAX_CHAT_INPUT_CHARS || files.length !== input.files.length
+  const replyTarget = sanitizeReplyTarget(input.replyTarget, files)
+  const incomplete = partialTarget || (input.replyTarget !== undefined && !replyTarget) ||
+    input.msg.length > MAX_CHAT_INPUT_CHARS || files.length !== input.files.length
   return {
     id: input.id,
     ownerId: input.ownerId.trim(),
@@ -480,6 +503,7 @@ export function createPersistedComposerQueueItem(input: {
     idempotencyKey: input.idempotencyKey,
     createdAt: input.createdAt || new Date().toISOString(),
     ...(documentEditTarget ? { documentEditTarget } : {}),
+    ...(replyTarget ? { replyTarget } : {}),
     ...(input.choices ? { choices: cleanChoices(input.choices) } : {}),
     ...(input.paused === true || incomplete || (input.choices?.accessRevision !== undefined && !isComposerRevision(input.choices.accessRevision))
       ? { paused: true as const } : {}),
@@ -518,6 +542,7 @@ function sanitizePersistedQueueItem(
     choices: value.choices,
     ...(value.paused === true ? { paused: true as const } : {}),
     documentEditTarget: value.documentEditTarget,
+    replyTarget: value.replyTarget,
   })
   if (value.tabLease != null) {
     if (typeof value.tabLease === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value.tabLease)) item.tabLease = value.tabLease

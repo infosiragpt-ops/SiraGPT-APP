@@ -245,8 +245,9 @@ function withToolBudget(tools, names, limit, exhaustedMessage) {
  */
 function withImageEditGuard(tools) {
   let refusal = null;
+  let failure = '';
   const refused = new Set();
-  const guard = { refusedTools: () => Array.from(refused) };
+  const guard = { refusedTools: () => Array.from(refused), failure: () => failure };
   const wrapped = (Array.isArray(tools) ? tools : []).map((tool) => {
     if (!tool || !['edit_image', 'generate_image'].includes(tool.name) || typeof tool.execute !== 'function') return tool;
     const inner = tool.execute;
@@ -257,6 +258,7 @@ function withImageEditGuard(tools) {
           return { ok: false, code: refusal.code, error: refusal.error, refusedAfterEdit: true };
         }
         const result = await inner(args, ctx);
+        if (result?.ok === false) failure = String(result.error || '');
         if (tool.name === 'edit_image' && result && result.ok === false) {
           if (result.code === 'image_edit_unsupported' || result.code === 'NO_PROVIDER') {
             refusal = { code: result.code, error: result.error };
@@ -855,9 +857,11 @@ function isHandledAgenticChatResult(result) {
  *     into the prompt; the loop adds latency without adding capability).
  * Operators can restore agent-first behavior with SIRAGPT_AGENT_FIRST=1.
  */
-function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapabilities = null, hasPriorArtifacts = false, chip = null } = {}) {
+function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapabilities = null, hasPriorArtifacts = false, chip = null, pictureIntent = null } = {}) {
   const text = String(prompt || '').trim();
   if (!text) return false;
+  // The model of the turn read an order for a picture: only the loop has its tools.
+  if (['draw', 'edit', 'both'].includes(pictureIntent)) return true;
   try {
     const { routeTurn } = require('./turn-router');
     const decision = routeTurn({ text: prompt, attachments: files, chip });
@@ -911,11 +915,11 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     const { isImageAttachment, isImageMediaRequest } = require('./agents/media-intent');
     if (files.some(isImageAttachment)) {
       try {
-        if (isImageMediaRequest(text)) return true;
+        if (isImageMediaRequest(text, { picture: pictureIntent })) return true;
       } catch (_) { /* detector is best-effort */ }
     }
     return isArtifactDeliverableRequest(text)
-      || isDocumentEditRequest(text)
+      || isDocumentEditRequest(text, files)
       || customGptPolicy.requiresSkill;
   }
   if (browserPolicy.interactiveBrowserRequest(text) && !browserPolicy.webBlocked(customGptCapabilities)) return true;
@@ -984,6 +988,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     fileMetadata = [],
     hasImageAttachment = false,
     hasRecentImage = false,
+    picture = null,
     availableToolNames = new Set(),
     artifactDeliveryContract = null,
   } = {}) {
@@ -996,7 +1001,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       : (imageOnlyFallback
         ? fileIds.map((id) => ({ id, mimeType: 'image/*' }))
         : []);
-    const profile = buildExecutionProfile({ goal: userQuery, fileIds, fileMetadata: effectiveMetadata, hasImageAttachment, hasRecentImage });
+    const profile = buildExecutionProfile({ goal: userQuery, fileIds, fileMetadata: effectiveMetadata, hasImageAttachment, hasRecentImage, picture });
     if (SIMPLE_CHAT_PROMPT.test(String(userQuery || '').trim())) {
       return {
         ...profile,
@@ -1093,6 +1098,18 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       done: true,
     };
     return `${serializeSentinel(persistedState)}\n\n${answer}`;
+  }
+
+  /**
+   * The card of the pictures that an unfinished run already drew (and charged),
+   * for whatever answers in its place. Empty when there are none.
+   */
+  function drawnPicturesCard({ persistedContent } = {}) {
+    const [, stored] = /^```agent-task-state\n([\s\S]*?)\n```/.exec(String(persistedContent || '')) || [];
+    if (!stored) return '';
+    const state = JSON.parse(stored);
+    const artifacts = state.artifacts.filter(({ mime }) => /^image\//i.test(String(mime || '')));
+    return artifacts.length ? `${serializeSentinel({ ...state, artifacts, finalText: '' })}\n\n` : '';
   }
 
   async function writeSse(res, payload) {
@@ -1253,7 +1270,13 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       // aimed at the generated Office file always does.
       requestBrief = null,
       requestBriefBlock = '',
+      // What the model of the turn read about a picture (media/picture-judge.js),
+      // and the pictures of the turn as image_url parts when that model sees them.
+      pictureIntent = null,
+      images = [],
     } = opts || {};
+    // A picture to draw, change or talk about is never a job for the document editors.
+    const pictureTurn = Boolean(pictureIntent) && pictureIntent !== 'words';
     const briefTargetsPreviousAnswer = Boolean(requestBrief && requestBrief.target && requestBrief.target.kind === 'previous_answer'
       && ['edit', 'transform', 'continue', 'analyze'].includes(requestBrief.action))
       // «traduce al inglés: <texto>» after an answer: the text pasted in the
@@ -1273,11 +1296,15 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     }
     const { historyHasRecentImage } = require('./media/image-followup-context');
     const { isImageAttachment } = require('./agents/media-intent');
+    // A picture that the route brought back from an earlier message is a recent
+    // one, not an attachment of this message.
+    const broughtBack = new Set((toolContext.recoveredFileIds || []).map(String));
     const imageAttached = toolContext.hasImageAttachment === true
-      || (Array.isArray(toolContext.fileMetadata) && toolContext.fileMetadata.some(isImageAttachment));
+      || (Array.isArray(toolContext.fileMetadata)
+        && toolContext.fileMetadata.some((file) => isImageAttachment(file) && !broughtBack.has(String(file.id))));
     // Only the last few turns count, and a document delivered after the
     // picture ends the image context («hazlo más grande» then means the doc).
-    const recentImage = !imageAttached && historyHasRecentImage(history, { limit: 6 });
+    const recentImage = !imageAttached && (Boolean(toolContext.chatPictureIds?.length) || historyHasRecentImage(history, { limit: 6 }));
     // Decided below, once the chat's latest artifact format is known: an
     // image edit turn (the runner's own predicate) skips the document runner.
     let imageEditTurn = false;
@@ -1682,7 +1709,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         const imageIds = new Set(uploadedFileRefs
           .filter((f) => f && isImageAttachment(f))
           .map((f) => String(f.id)));
-        const runnerClaim = !codingWorkspace && !briefTargetsPreviousAnswer && (shouldRunAgentRunner({
+        const runnerClaim = !codingWorkspace && !briefTargetsPreviousAnswer && !pictureTurn && (shouldRunAgentRunner({
           files: uploadedFileRefs,
           fileIds: preloopFileIds.filter((id) => !imageIds.has(String(id))),
           hasPriorArtifacts: prior,
@@ -1719,7 +1746,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     try {
       const { isDesignUpgradeRequest, resolveDesignTarget } = require('./agent-runner');
       designTarget = resolveDesignTarget(userQuery, { priorArtifactFormat, files: uploadedFileRefs });
-      designUpgradeTurn = Boolean(designTarget) && isDesignUpgradeRequest(userQuery, { officeTarget: designTarget });
+      designUpgradeTurn = Boolean(designTarget) && !pictureTurn && isDesignUpgradeRequest(userQuery, { officeTarget: designTarget });
     } catch (_) { designUpgradeTurn = false; }
     // A request that ALSO reads as a professional rewrite of the text («hazlo
     // más bonito y profesional el word») keeps the quick editor's
@@ -1734,10 +1761,10 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       } catch (_) { /* keep the skip */ }
     }
     // A file-less follow-up can still refer to an earlier attachment.
-    const canEditDocument = directChanges && !codingWorkspace && (preloopFileIds.length > 0 || Boolean(toolContext.chatId))
+    const canEditDocument = directChanges && !codingWorkspace && !pictureTurn && (preloopFileIds.length > 0 || Boolean(toolContext.chatId))
       && toolContext.prisma && toolContext.userId && customGptCapabilities?.documents !== false;
     const generalDocumentEdit = canEditDocument && !directWordCover
-      && isDocumentEditRequest(userQuery)
+      && isDocumentEditRequest(userQuery, uploadedFileRefs)
       // «agrega 2 ejemplos más a tu explicación»: an edit of the answer, not
       // of a file — the surgical editor must not claim it.
       && !briefTargetsPreviousAnswer;
@@ -2068,6 +2095,19 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         userId: toolContext.userId, chatId: toolContext.chatId, signal, prompt: userQuery,
         initial: opts.preparedWebSources, dedicated: opts.dedicatedSearch,
       }) : null;
+    // Bilingual media-intent detection: when the user asks to create an
+    // image / video / audio / music in the chat bar, this pre-extracts the
+    // specs (duration, aspect ratio, count, style/genre) and lets us inject a
+    // directive so the agent reliably calls the matching tool with them.
+    // Multi-intent: "crea un video y una foto" yields BOTH intents — the
+    // primary (intents[0]) drives the forced first tool call, and the hint
+    // instructs the model to call every requested tool before finalizing.
+    const mediaIntents = detectMediaIntents(userQuery, {
+      hasImageAttachment: Boolean(toolContext && toolContext.hasImageAttachment) || imageAttached,
+      hasRecentImage: recentImage,
+      picture: pictureIntent,
+    });
+    const mediaIntent = mediaIntents[0] || null;
     // Establish the final Coding allowlist BEFORE wrapping tools. Replacing
     // wrapped definitions afterwards loses human approval, scoped execution,
     // timeout handling and the trusted result events.
@@ -2077,9 +2117,14 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       userQuery,
       pageFind: opts.pageFind,
       searchSources,
-      selection: generatedArtifactRefs.length && selection
-        ? { ...selection, signals: { ...(selection.signals || {}), hasCode: true } }
-        : selection,
+      selection: selection && {
+        ...selection,
+        signals: {
+          ...(selection.signals || {}),
+          ...(generatedArtifactRefs.length ? { hasCode: true } : {}),
+          picture: mediaIntents.some(({ kind, confidence }) => /^image/.test(kind) && confidence === 'high'),
+        },
+      },
       clearance: toolContext && toolContext.clearance,
       capabilities: customGptCapabilities,
       toolContext,
@@ -2143,19 +2188,6 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         console.warn('[agentic-chat] plugin lifecycle unavailable (continuing without plugins):', pluginBootError?.message || pluginBootError);
       }
     }
-    // Bilingual media-intent detection: when the user asks to create an
-    // image / video / audio / music in the chat bar, this pre-extracts the
-    // specs (duration, aspect ratio, count, style/genre) and lets us inject a
-    // directive so the agent reliably calls the matching tool with them.
-    // Multi-intent: "crea un video y una foto" yields BOTH intents — the
-    // primary (intents[0]) drives the forced first tool call, and the hint
-    // instructs the model to call every requested tool before finalizing.
-    const mediaIntents = detectMediaIntents(userQuery, {
-      hasImageAttachment: Boolean(toolContext && toolContext.hasImageAttachment) || imageAttached,
-      hasRecentImage: recentImage,
-    });
-    const mediaIntent = mediaIntents[0] || null;
-
     // Cowork control plane. A persisted chat gets one workspace and each
     // agentic turn gets a durable run before tools are assembled. Fail-open
     // during staged rollouts: a missing pre-migration model must not make the
@@ -2436,7 +2468,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       && availableToolNames.has('document_edit')
     ) {
       try {
-        if (isDocumentEditRequest(userQuery)) {
+        if (isDocumentEditRequest(userQuery, toolContext.fileMetadata || [])) {
           documentEditIntent = true;
           initialToolChoice = 'document_edit';
         }
@@ -2543,6 +2575,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       fileMetadata: Array.isArray(toolContext.fileMetadata) ? toolContext.fileMetadata : [],
       hasImageAttachment: toolContext.hasImageAttachment === true || imageAttached,
       hasRecentImage: recentImage,
+      picture: pictureIntent,
       availableToolNames,
       artifactDeliveryContract,
     });
@@ -2723,7 +2756,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       buildArtifactDeliveryPrompt(artifactDeliveryContract),
       'Responde en español con tono profesional y cercano, salvo que el contexto del usuario o su pedido indiquen otro idioma o tono. No uses emojis salvo que el usuario los pida.',
       'En tareas con 2 o más pasos llama `update_plan` PRIMERO con el plan completo (3-7 pasos cortos) y vuelve a llamarlo al completar cada paso o si el plan cambia — el usuario lo ve actualizarse en vivo. Para tareas de una sola acción no hace falta plan.',
-      initialToolChoice ? buildMediaIntentsHint(mediaIntents) : '',
+      buildMediaIntentsHint(mediaIntents.filter((intent) => intent.confidence === 'high' && availableToolNames.has(intent.tool))),
       documentMergeIntent
         ? 'El usuario quiere FUSIONAR sus documentos adjuntos en UN solo archivo. Llama `document_edit` UNA vez con una instrucción completa tipo "fusiona todos los documentos adjuntos en un solo .docx, en el orden adjuntado, conservando el contenido y formato de cada uno" (más cualquier ajuste que pidió el usuario). La herramienta devuelve el archivo fusionado como tarjeta de descarga: menciónalo brevemente y finaliza. NO pegues el contenido de los documentos en tu respuesta.'
         : '',
@@ -2972,11 +3005,21 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       try { console.log(`[agentic-chat] tool-defer ON: ${coreTools.length} core, ${deferredAgentTools.length} deferred`); } catch (_) { /* noop */ }
     }
 
+    // «Crea un cuento y dibújalo»: the tale is not lost with the drawing. When
+    // the model is asked once more and still does not draw, it goes out alone.
+    let drawingAskedAgain = false;
     const composedFinalizeGuard = planVerify.composeFinalizeGuards([
       executionProfile.requiredTools.length
-        ? ({ steps, unavailableTools }) => validateFinalize(executionProfile, steps, {
-          unavailableTools: [...(Array.isArray(unavailableTools) ? unavailableTools : []), ...imageGuard.refusedTools()],
-        })
+        ? ({ steps, unavailableTools }) => {
+          const verdict = validateFinalize(executionProfile, steps, {
+            unavailableTools: [...(Array.isArray(unavailableTools) ? unavailableTools : []), ...imageGuard.refusedTools()],
+          });
+          const onlyTheDrawing = pictureIntent === 'both' && !verdict.ok
+            && verdict.missingTools.every((name) => /^(?:generate|edit)_image$/.test(name));
+          if (onlyTheDrawing && drawingAskedAgain) return { ...verdict, ok: true };
+          drawingAskedAgain ||= onlyTheDrawing;
+          return verdict;
+        }
         : null,
       artifactDeliveryContract.active
         ? async ({ steps, unavailableTools }) => {
@@ -3249,6 +3292,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     try {
       result = await reactAgent.run(openai, {
         query: userQuery,
+        images,
         searchSources,
         tools: coreTools,
         deferredTools: deferredAgentTools,
@@ -3541,6 +3585,11 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     if (notice) {
       finalAnswer = notice;
       stoppedReason = result.stoppedReason;
+    }
+    if (pictureIntent === 'both' && !notice && isHandledAgenticChatResult({ stoppedReason, finalAnswer })
+      && !state.artifacts.some(({ mime }) => /^image\//i.test(String(mime || '')))
+      && !/\bno (?:pude|puedo|fue posible|se pudo|logr|llegu|he podido)|\bplan(?:es)? de pago\b|\b(?:couldn['’]t|could not|unable to)\b/i.test(finalAnswer)) {
+      finalAnswer = `${finalAnswer}\n\n${imageGuard.failure() || 'No pude crear la imagen esta vez.'}`;
     }
     try {
       finalAnswer = require('./computer/login-handoff').filterModelPasswordPaste(finalAnswer);
@@ -4267,6 +4316,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     isEnabled,
     shouldUseAgenticChat,
     isHandledAgenticChatResult,
+    drawnPicturesCard,
     modelSupportsFunctionCalling,
     resolveToolCallMode,
     promptedToolsEnabled,

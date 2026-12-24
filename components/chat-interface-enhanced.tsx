@@ -223,6 +223,7 @@ import {
   isTerminalAgentTaskRecoveryHttpStatus,
   resolveChatAgentTaskForRecovery,
   shouldDetachAgentTaskRecovery,
+  type PictureVerdict,
 } from "@/lib/api"
 import { serializeBranchedMessageMetadata } from "@/lib/chat/branch-metadata"
 import { authenticatedFetch, authSessionSignal, captureAuthSession, isAuthSessionCurrent } from "@/lib/authenticated-fetch"
@@ -264,7 +265,8 @@ import {
 import MessageComponent from "./message-component"
 import { useMediaDeliveryProgress } from "@/hooks/use-media-delivery-progress"
 import { pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf } from "@/lib/media-delivery-refresh"
-import { asksAboutPicture, isAttachedImageEditPrompt, isImageEditFollowup, latestAnswerImage } from '@/lib/chat/image-followup'
+import { asksAboutPicture } from '@/lib/chat/image-followup'
+import { readPictureTurn } from '@/lib/chat/picture-intent'
 import { imageAssetsFromMessages, type WorkspaceImage } from '@/lib/image-workspace'
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
 import { ErrorBoundary } from "./error-boundary"
@@ -305,7 +307,7 @@ import { parseDocumentJobPointer, DocumentSandboxClientError, collectDocumentEdi
 import { isQuoteTurn } from "@/lib/agentes-coding/quote-message"
 import { readingPromptLinks } from "@/lib/chat/citation-review"
 import { documentPromptLinks, documentRevision, type RevisionDispatch } from "@/lib/document-revisions"
-import { isActiveCatalogSelection } from "@/lib/chat/catalog-model"
+import { isActiveCatalogSelection, resolveCatalogModel } from "@/lib/chat/catalog-model"
 import { historyDocumentAttachments, resolveDocumentSandboxAdmission } from "@/lib/document-sandbox-routing"
 import { useDocumentEditorChat } from "@/lib/use-document-editor-chat"
 import { resolveUpdatedWordPreviewTarget } from "@/lib/word-preview-transition"
@@ -711,6 +713,35 @@ const normalizeMediaPromptText = (value: string) =>
 
 const shouldUseLatestImageForVideo = (prompt: string) =>
   IMAGE_TO_VIDEO_REFERENCE_RE.test(normalizeMediaPromptText(prompt))
+
+/** Working on a picture leaves the video tool, whose next message is a paid video. */
+const withoutVideo = <T,>(type: T) => type === 'video' ? 'text' : type;
+
+/** The picture being answered, as the file that travels with the message. */
+const repliedPictureFile = (target: ComposerImageReplyTarget | null) => target?.fileId ? {
+  id: String(target.fileId),
+  fileId: String(target.fileId),
+  name: target.name || 'Imagen.png',
+  originalName: target.name || 'Imagen.png',
+  type: 'image/png',
+  mimeType: 'image/png',
+  url: target.url,
+  preview: target.url,
+  status: 'completed',
+} : null;
+
+/** The chat with these rows at the end, unless it has them. */
+const withRows = <T extends { messages?: any[] }>(chat: T, rows: any[]): T => {
+  const shown = new Set((chat.messages || []).map(message => message.id));
+  const missing = rows.filter(row => !shown.has(row.id));
+  return missing.length ? { ...chat, messages: [...(chat.messages || []), ...missing] } : chat;
+};
+
+/** The same picture for a message that waited in the queue. */
+const queuedReplyTarget = ({ replyTarget, files }: PersistedComposerQueueItem): ComposerImageReplyTarget | null => {
+  const file = replyTarget && files.find((row: any) => String(row.fileId || row.id) === replyTarget.fileId);
+  return replyTarget && file ? { ...replyTarget, id: replyTarget.fileId, url: String(file.url || ''), name: String(file.name || '') } : null;
+};
 
 const collectLatestGeneratedImageUrls = (messages: any[] = []) =>
   collectLatestVideoReferenceUrls(messages, (file: any) => resolveImageAttachmentUrl(file, process.env.NEXT_PUBLIC_IMAGE_URL))
@@ -4502,6 +4533,8 @@ type ChatMessageListProps = {
   researchCards: ReadonlyMap<string, ResearchBadge>
   onOpenResearch: (id: string) => void
   isStreaming: boolean
+  /** Sent, and what it asks for is still being read. */
+  waiting: boolean
   radixViewport: HTMLElement | null
   user: any
   onRegenerate: (messageId: string) => void | Promise<void>
@@ -4528,6 +4561,7 @@ const ChatMessageList = React.memo(function ChatMessageList({
   onOpenResearch,
   pendingMessages,
   isStreaming,
+  waiting,
   radixViewport,
   user,
   onRegenerate,
@@ -4549,7 +4583,9 @@ const ChatMessageList = React.memo(function ChatMessageList({
     const messages = dedupeMessages(rawMessages)
     const visible = (message: any) => Boolean(message.academic) || shouldRenderChatMessage(message)
     const lastMessage = messages[messages.length - 1]
-    const streamingCandidate = isStreaming && isAssistantMessage(lastMessage)
+    // The empty answer of a message still being read shows the thinking sign.
+    const unread = waiting && !lastMessage?.content && !lastMessage?.files?.length && !lastMessage?.error
+    const streamingCandidate = (isStreaming || unread) && isAssistantMessage(lastMessage)
       ? lastMessage
       : null
     const stable = dedupeMessages(
@@ -4562,7 +4598,7 @@ const ChatMessageList = React.memo(function ChatMessageList({
       : null
 
     return { stableMessages: stable, streamingMessage: streaming }
-  }, [isStreaming, rawMessages])
+  }, [isStreaming, rawMessages, waiting])
   // The live answer is appended to the SAME keyed list as the settled
   // messages, so when the stream ends it keeps its fiber (no remount, no
   // flash, no iframe/image reload, no lost trace/fold state). The Virtuoso
@@ -4725,15 +4761,17 @@ let mountedWorkspaces = 0
  * workspace.css. The rules used `body:has(.sira-workspace)`, and with that
  * selector the browser restyled every element of the page on each key.
  */
-function WorkspaceBodyMark() {
+function WorkspaceBodyMark({ mode }: { mode: "chat" | "coding" }) {
   React.useLayoutEffect(() => {
     mountedWorkspaces += 1
-    document.body.dataset.siraWorkspace = ""
     return () => {
       mountedWorkspaces -= 1
       if (mountedWorkspaces === 0) delete document.body.dataset.siraWorkspace
     }
   }, [])
+  React.useLayoutEffect(() => {
+    document.body.dataset.siraWorkspace = mode
+  }, [mode])
   return null
 }
 
@@ -5028,7 +5066,8 @@ function ChatInterfaceContent() {
   const [selectedVideoDuration, setSelectedVideoDuration] = React.useState<VideoDuration>(DEFAULT_VIDEO_DURATION)
   const [selectedVideoAudio, setSelectedVideoAudio] = React.useState(true)
   const [selectedVideoModel, setSelectedVideoModel] = React.useState(DEFAULT_VIDEO_MODEL)
-  const imageAbortControllerRef = React.useRef<AbortController | null>(null)
+  /** The pictures being drawn, one per chat, with the rows their chat shows meanwhile. */
+  const imageJobsRef = React.useRef(new Map<string, { controller: AbortController; streamId: string; rows: any[] }>())
   const voiceAbortControllerRef = React.useRef<AbortController | null>(null)
   const musicAbortControllerRef = React.useRef<AbortController | null>(null)
   // Dedicated cancel handle for video generation, mirroring the image path so
@@ -5318,6 +5357,7 @@ function ChatInterfaceContent() {
       const detail = (event as CustomEvent<ChatImageActionPayload>).detail;
       if (!detail?.url) return;
       setIsVideoGenerationActive(false);
+      setChatType(withoutVideo);
       setTargetVideoDurationSeconds(null);
       setReplyImageTarget({ ...detail, intent: "edit" });
       toast.success("Respondiendo a esta imagen. Describe qué deseas cambiar o crear.");
@@ -5328,6 +5368,7 @@ function ChatInterfaceContent() {
       const detail = (event as CustomEvent<ChatImageActionPayload>).detail;
       if (!detail?.url) return;
       setIsVideoGenerationActive(false);
+      setChatType(withoutVideo);
       setImageWorkspaceLaunchOptions({ initialMode: "erase", initialEraseTool: "brush", editing: true });
       setImageWorkspaceTarget({
         id: detail.id || detail.fileId || detail.url,
@@ -6410,9 +6451,9 @@ function ChatInterfaceContent() {
     setComputerUseScreenshot(null);
   }, [setActiveSearchActivityId, closeAllToolsAndConnectors, setChatType, clearReasoning, setUploadedFiles, closeSources, loadChatDraft]);
 
-  const markImageGenerationStopped = React.useCallback(() => {
+  const markImageGenerationStopped = React.useCallback((chatId: string) => {
     setCurrentChat(prevChat => {
-      if (!prevChat) return prevChat;
+      if (prevChat?.id !== chatId) return prevChat;
       let changed = false;
       const newMessages = (prevChat.messages || []).map((msg: any) => {
         if (msg.content === '[GENERATING_IMAGE]') {
@@ -6530,18 +6571,16 @@ function ChatInterfaceContent() {
       searchAbortControllerRef.current = null;
       setIsWebSearching(false);
     }
-    const imageController = imageAbortControllerRef.current;
-    const ownsImageGeneration = Boolean(imageController && (!targetChatId || imageController === scopedController));
-    if (imageController && ownsImageGeneration) {
-      imageController.abort();
-      imageAbortControllerRef.current = null;
-      isGeneratingImageRef.current = false;
-      setIsGeneratingImage(false);
-      if (targetChatId) {
-        markLocalJobIdle(targetChatId, imageController);
-      }
-      markImageGenerationStopped();
+    const imageJob = targetChatId ? imageJobsRef.current.get(targetChatId) : undefined;
+    if (targetChatId && imageJob) {
+      imageJob.controller.abort();
+      markImageGenerationStopped(targetChatId);
       toast.info('Generación de imagen detenida');
+      // Closing the request does not stop the drawing, which is paid. One that
+      // was ready before the Stop is in the chat.
+      void apiClient.stopAIStream(imageJob.streamId, targetChatId, 'image').then((result: any) => {
+        if (result?.alreadyFinished && currentChatIdRef.current === targetChatId) void selectChat(targetChatId);
+      }).catch(() => undefined);
     }
     const voiceController = voiceAbortControllerRef.current;
     const ownsVoiceGeneration = Boolean(voiceController && (!targetChatId || voiceController === scopedController));
@@ -6606,7 +6645,7 @@ function ChatInterfaceContent() {
       setIsSending(false);
       setSendingChatId(null);
     }
-  }, [activeStreamingChatIds, currentChatId, user?.id, stopDocumentSandbox, cancelPendingMediaDeliveries, markImageGenerationStopped, markLocalJobIdle, sendingChatId, setChatType, stopStreaming]);
+  }, [activeStreamingChatIds, currentChatId, user?.id, stopDocumentSandbox, cancelPendingMediaDeliveries, markImageGenerationStopped, markLocalJobIdle, selectChat, sendingChatId, setChatType, stopStreaming]);
 
   // Add reasoning steps to chat messages as they come in
   React.useEffect(() => {
@@ -8327,6 +8366,7 @@ But first, you need to connect your Spotify account securely using the button be
               items={pinnedChatImages}
               onReply={(item) => {
                 setIsVideoGenerationActive(false);
+                setChatType(withoutVideo);
                 setTargetVideoDurationSeconds(null);
                 setReplyImageTarget({
                   id: item.id,
@@ -8359,6 +8399,7 @@ But first, you need to connect your Spotify account securely using the button be
               onPrecisionEdit={() => {
                 const target = replyImageTarget;
                 setIsVideoGenerationActive(false);
+                setChatType(withoutVideo);
                 setImageWorkspaceLaunchOptions({ initialMode: "erase", initialEraseTool: "brush", editing: true });
                 setImageWorkspaceTarget({
                   id: target.id || target.fileId || target.url,
@@ -8811,6 +8852,7 @@ But first, you need to connect your Spotify account securely using the button be
         } catch { /* navigation state is also held in the chat provider */ }
       }
       setIsVideoGenerationActive(false)
+      setChatType(withoutVideo)
       setTargetVideoDurationSeconds(null)
       setReplyImageTarget({ ...image, intent: "edit" })
       textareaRef.current?.focus()
@@ -10214,6 +10256,37 @@ But first, you need to connect your Spotify account securely using the button be
     })
   }
 
+  /** What comes back to the composer goes first; what is being written there, after it. */
+  const returnToComposer = React.useCallback((text: string, files: any[]) => {
+    const draft = inputRef.current ?? "";
+    const nextInput = text && draft.trim() ? `${text}\n\n${draft}` : text || draft;
+    inputRef.current = nextInput;
+    setInput(nextInput);
+    chatDraft.save(nextInput);
+    const seenFileIds = new Set<string>();
+    const mergedFiles = [...files, ...(uploadedFilesRef.current || [])].filter((file: any) => {
+      const id = resolveUploadFileId(file);
+      if (!id) return true;
+      if (seenFileIds.has(id)) return false;
+      seenFileIds.add(id);
+      return true;
+    });
+    uploadedFilesRef.current = mergedFiles;
+    setUploadedFiles(mergedFiles);
+    window.setTimeout(() => textareaRef.current?.focus(), 0);
+  }, [chatDraft, setUploadedFiles]);
+
+  // A first message that never left closes its temporary chat. The home
+  // composer has reset itself by now, so the message goes in last.
+  const unsentFirstMessage = React.useRef<{ text: string; files: any[]; skills: typeof skillCatalog } | null>(null);
+  React.useLayoutEffect(() => {
+    const unsent = unsentFirstMessage.current;
+    if (!unsent || currentChatId) return;
+    unsentFirstMessage.current = null;
+    returnToComposer(unsent.text, unsent.files);
+    unsent.skills.forEach(selectSkill);
+  }, [currentChatId, returnToComposer, selectSkill]);
+
   const restoreLastQueuedMessage = React.useCallback(() => {
     const chatId = reviewQueueChatId;
     const index = editableQueueIndex(pendingMsgQueueRef.current, queueOwnerRef.current, chatId, queueDrainClaimsRef.current);
@@ -10229,26 +10302,10 @@ But first, you need to connect your Spotify account securely using the button be
     persistComposerQueue();
     syncQueuedCount();
     setQueueHydrationVersion((version) => version + 1);
-    // Merge with what the user is composing right now instead of overwriting
-    // it: the queued message goes first, the in-progress draft after it.
-    const currentDraft = inputRef.current ?? "";
-    const nextInput = currentDraft.trim() ? `${item.msg}\n\n${currentDraft}` : item.msg;
-    inputRef.current = nextInput;
-    setInput(nextInput);
-    chatDraft.save(nextInput);
-    const currentFiles = uploadedFilesRef.current || [];
-    const seenFileIds = new Set<string>();
-    const mergedFiles = [...(item.files || []), ...currentFiles].filter((file: any) => {
-      const id = resolveUploadFileId(file);
-      if (!id) return true;
-      if (seenFileIds.has(id)) return false;
-      seenFileIds.add(id);
-      return true;
-    });
-    uploadedFilesRef.current = mergedFiles;
-    setUploadedFiles(mergedFiles);
-    window.setTimeout(() => textareaRef.current?.focus(), 0);
-  }, [chatDraft, reviewQueueChatId, persistComposerQueue, setUploadedFiles, syncQueuedCount]);
+    const reply = queuedReplyTarget(item);
+    if (reply) setReplyImageTarget(reply);
+    returnToComposer(item.msg, (item.files || []).filter((file: any) => String(file.fileId || file.id) !== reply?.fileId));
+  }, [returnToComposer, reviewQueueChatId, persistComposerQueue, syncQueuedCount]);
 
   const removeLastQueuedMessage = React.useCallback(() => {
     const chatId = reviewQueueChatId;
@@ -10481,6 +10538,8 @@ But first, you need to connect your Spotify account securely using the button be
       : uploadedFilesRef.current.length > 0
         ? [...uploadedFilesRef.current]
         : [...uploadedFiles];
+    // The picture being answered: a queued message brings its own.
+    const replyTarget = queuedSend ? queuedReplyTarget(queuedSend) : replyImageTarget;
     // Normalize before trim so zero-width chars don't sneak past the
     // "is it empty?" check, and so we can warn on catastrophic pastes.
     const normalized = normalizeChatInput(queuedSend?.msg ?? inputRef.current);
@@ -10560,7 +10619,7 @@ But first, you need to connect your Spotify account securely using the button be
     const webDeclined = declinesWebSearch(rawMsg)
     if (webDeclined && !queuedSend && !selectedReaderTurn) choices.webSearchMode = undefined
     if (selectedReaderTurn) {
-      if (composerFiles.length || foreground || chatType === "computer-use" || (!queuedSend && replyImageTarget)) {
+      if (composerFiles.length || foreground || chatType === "computer-use" || replyTarget) {
         toast.error(tComposer("sourceConflict"))
         return
       }
@@ -10611,7 +10670,7 @@ But first, you need to connect your Spotify account securely using the button be
     const command = slash ? planCommand(slash, {
       attachments: composerFiles.length,
       custom: Boolean(currentChat?.customGptId || currentChat?.customGpt?.id),
-      otherTool: !!foreground || chatType === "computer-use" || selectedReaderTurn || (!queuedSend && !!replyImageTarget),
+      otherTool: !!foreground || chatType === "computer-use" || selectedReaderTurn || !!replyTarget,
       coding: choices.workspaceMode === "coding",
       selectedSkills: pickedSkills.length > 0,
       hasAnswer: Boolean(currentChat?.messages?.some(row => row.role === "ASSISTANT" && row.content?.trim())),
@@ -10673,6 +10732,7 @@ But first, you need to connect your Spotify account securely using the button be
     // Capture the visible document before a busy chat queues this turn. New
     // attachments win; Word/Excel connectors keep their own open document.
     const sandboxDecision = researchCommand || summarizing || codingWorkspace || isWordConnectorActive || isExcelConnectorActive || selectedReaderTurn
+      || replyTarget
       ? { route: null, attachments: [] }
       : resolveDocumentSandboxAdmission(msg, {
         attachments: composerFiles,
@@ -10770,6 +10830,9 @@ But first, you need to connect your Spotify account securely using the button be
       let queueFiles: unknown[]
       try {
         queueFiles = composerFiles.length ? composerFiles : snapshotDocumentEditTargets(sandboxDecision.attachments)
+        // The picture being answered waits with its message.
+        const replied = repliedPictureFile(replyTarget)
+        if (replied) queueFiles = [replied, ...composerFiles]
         if (sandboxDecision.route === "edit") {
           queuedDocEditTarget = {
             fileIds: collectDocumentEditReferences(sandboxDecision.attachments),
@@ -10793,6 +10856,7 @@ But first, you need to connect your Spotify account securely using the button be
         idempotencyKey,
         choices,
         documentEditTarget: queuedDocEditTarget,
+        replyTarget: replyTarget?.fileId ? { ...replyTarget, fileId: String(replyTarget.fileId) } : undefined,
       });
       // Never submit a partial instruction or quietly drop an attachment.
       if (queuedItem.paused || queuedItem.files.length !== queueFiles.length || queuedItem.msg !== (slash ? rawMsg : msg)) {
@@ -10814,6 +10878,7 @@ But first, you need to connect your Spotify account securely using the button be
       if (!queuedSend) uploadedFilesRef.current = [];
       if (!queuedSend) setUploadedFiles([]);
       if (!queuedSend) attachmentHashesRef.current.clear();
+      if (!queuedSend) { setReplyImageTarget(null); setTargetVideoDurationSeconds(null); }
       const now = Date.now();
       queueBurstTimestampsRef.current = queueBurstTimestampsRef.current.filter(t => now - t < 5000);
       queueBurstTimestampsRef.current.push(now);
@@ -10984,37 +11049,26 @@ But first, you need to connect your Spotify account securely using the button be
         } catch { /* client OCR is best-effort before the model answers */ }
       }
     }
-    const replyTargetSnapshot = queuedSend ? null : replyImageTarget;
-    const targetVideoDurationSnapshot = targetVideoDurationSeconds;
+    const targetVideoDurationSnapshot = queuedSend ? null : targetVideoDurationSeconds;
     const markedImage = filesToSend.find((file: any) => file?.editRegion);
     const imageEditTarget = markedImage ? {
       fileId: String(markedImage.fileId || markedImage.id),
       operation: 'edit' as const,
       selection: { kind: 'box', ...markedImage.editRegion },
-      ...(replyTargetSnapshot ? { replyToImage: true } : {}),
+      ...(replyTarget ? { replyToImage: true } : {}),
       aspectRatio: markedImage.aspectRatio,
-    } : (replyTargetSnapshot?.intent === 'edit' && replyTargetSnapshot.fileId ? {
-      fileId: String(replyTargetSnapshot.fileId),
+    } : (replyTarget?.intent === 'edit' && replyTarget.fileId ? {
+      fileId: String(replyTarget.fileId),
       operation: 'edit' as const,
       replyToImage: true,
-      aspectRatio: replyTargetSnapshot.aspectRatio,
+      aspectRatio: replyTarget.aspectRatio,
     } : undefined);
-    if (replyTargetSnapshot && replyTargetSnapshot.fileId && !filesToSend.some((file: any) => String(file?.fileId || file?.id || '') === String(replyTargetSnapshot.fileId))) {
-      filesToSend = [
-        {
-          id: replyTargetSnapshot.fileId,
-          fileId: replyTargetSnapshot.fileId,
-          name: replyTargetSnapshot.name || 'Imagen.png',
-          originalName: replyTargetSnapshot.name || 'Imagen.png',
-          type: 'image/png',
-          mimeType: 'image/png',
-          url: replyTargetSnapshot.url,
-          preview: replyTargetSnapshot.url,
-          status: 'completed',
-        },
-        ...filesToSend,
-      ];
+    const repliedFile = repliedPictureFile(replyTarget);
+    if (repliedFile && !filesToSend.some((file: any) => String(file?.fileId || file?.id || '') === repliedFile.id)) {
+      filesToSend = [repliedFile, ...filesToSend];
     }
+    // Asked for by name or by replying to one: no tool left on takes it.
+    const pictureTurn = Boolean(imageEditTarget) || isPictureRequest(msg);
     // Consume the admitted turn's chips with its text, before slow intent
     // routing. A queued replay carries its own snapshot, never live picks.
     if (!queuedSend && pickedSkills.length) composerSkills.consume()
@@ -11288,14 +11342,14 @@ But first, you need to connect your Spotify account securely using the button be
 
     // A sticky Video / Voz / Música chip never claims a media turn: it goes
     // to handleAgentTask below (shouldStartAgenticLoopImmediately).
-    if ((isVideoGenerationActive || chatType === 'video') && !mediaUnderstandingTurn) {
+    if ((isVideoGenerationActive || chatType === 'video') && !mediaUnderstandingTurn && !pictureTurn) {
       isGeneratingVideoRef.current = true;
       isVideoGenerationActiveRef.current = true;
       setIsVideoGenerationActive(true);
       setChatType('video');
     }
 
-    if (isVoiceGenerationActive && !mediaUnderstandingTurn) {
+    if (isVoiceGenerationActive && !mediaUnderstandingTurn && !pictureTurn) {
       isGeneratingVoiceRef.current = true;
       setIsGeneratingVoice(true);
       setIsVoiceGenerationActive(true);
@@ -11311,7 +11365,7 @@ But first, you need to connect your Spotify account securely using the button be
       return;
     }
 
-    if (isMusicGenerationActive && !mediaUnderstandingTurn) {
+    if (isMusicGenerationActive && !mediaUnderstandingTurn && !pictureTurn) {
       isGeneratingMusicRef.current = true;
       setIsGeneratingMusic(true);
       setIsMusicGenerationActive(true);
@@ -11528,6 +11582,36 @@ But first, you need to connect your Spotify account securely using the button be
 
 
     const intentController = new AbortController();
+    let reading = false;
+    // Nothing left this page (stopped while it was being read, or the chat
+    // could not be created): the message goes back to the composer.
+    const takeBack = () => {
+      if (turnSession.aborted || queueOwnerRef.current !== queueOwnerId || currentChatIdRef.current !== userMessage.chatId) return;
+      if (isNewChat) {
+        const since = inputRef.current.trim();
+        unsentFirstMessage.current = {
+          text: since ? `${msg}\n\n${since}` : msg,
+          files: [...filesToSend, ...uploadedFilesRef.current.filter((file: any) => file?.status !== 'uploading')],
+          skills: skillCatalog.filter(skill => pickedSkills.includes(skill.name)),
+        };
+        // What was waiting behind it is offered for review there.
+        pendingMsgQueueRef.current = pendingMsgQueueRef.current.map(item =>
+          item.chatId === userMessage.chatId ? { ...item, chatId: null, paused: true as const } : item);
+        void persistComposerQueue();
+        syncQueuedCount();
+        setCurrentChat(null);
+        return;
+      }
+      setCurrentChat(prevChat => prevChat?.id === userMessage.chatId ? {
+        ...prevChat,
+        messages: prevChat.messages.filter(row => row.id !== userMessage.id && row.id !== assistantPlaceholder.id),
+      } : prevChat);
+      // A queued one is still in its queue.
+      if (queuedSend) return;
+      returnToComposer(msg, composerFiles);
+      skillCatalog.filter(skill => pickedSkills.includes(skill.name)).forEach(selectSkill);
+      if (replyTarget) { setReplyImageTarget(replyTarget); setTargetVideoDurationSeconds(targetVideoDurationSnapshot); }
+    };
     try {
       // After optimistic update, run the logic.
       // For existing chats, we pass `true` to `addMessage` to skip re-adding the user message.
@@ -11548,7 +11632,7 @@ But first, you need to connect your Spotify account securely using the button be
         markQueuedSendSucceeded();
         return;
       }
-      if (replyTargetSnapshot?.intent === 'video') {
+      if (replyTarget?.intent === 'video') {
         isGeneratingVideoRef.current = true;
         isVideoGenerationActiveRef.current = true;
         setIsVideoGenerationActive(true);
@@ -11558,8 +11642,8 @@ But first, you need to connect your Spotify account securely using the button be
             msg,
             collectUploadFileIds(filesToSend),
             filesToSend,
-            targetVideoDurationSnapshot ?? replyTargetSnapshot.videoDurationSeconds ?? null,
-            replyTargetSnapshot.url ? [replyTargetSnapshot.url] : undefined,
+            targetVideoDurationSnapshot ?? replyTarget.videoDurationSeconds ?? null,
+            replyTarget.url ? [replyTarget.url] : undefined,
           );
           markQueuedSendSucceeded();
         } finally {
@@ -11569,14 +11653,60 @@ But first, you need to connect your Spotify account securely using the button be
         }
         return;
       }
-      // The picture the user replied to, or the zone marked on it: the text
-      // says the change. A question about it goes to the chat, which sees it.
-      if ((imageEditTarget || replyTargetSnapshot?.intent === 'edit') && !asksAboutPicture(msg)) {
-        if (await handleImageGeneration(msg, collectImageUploadFileIds(filesToSend), imageEditTarget)) markQueuedSendSucceeded();
+      // Everything about pictures is said in words: the plain part is read
+      // here, and the model the user picked settles the rest.
+      const videoTool = isVideoGenerationActive || chatType === 'video';
+      const imageIds = collectImageUploadFileIds(filesToSend);
+      let picture: PictureVerdict | null = null;
+      if (markedImage) {
+        // A zone was marked on it: the text says the change.
+        picture = { kind: asksAboutPicture(msg) ? 'about' : 'edit' };
+      } else if (videoTool && !imageEditTarget) {
+        if (pictureTurn) picture = { kind: 'draw' };
+      } else if (!codingWorkspace && !githubConnectionRequest && !summarizing && !(turnWebSearch && !filesToSend.length)
+        && chatType !== 'thesis' && !isComputerUseActive && chatType !== 'computer-use') {
+        const chosen = resolveCatalogModel(selectedModel, availableModels, selectProvider);
+        reading = true;
+        picture = await readPictureTurn(msg, {
+          messages: chatToUpdate?.messages || [],
+          repliedId: imageEditTarget?.fileId,
+          attachedIds: imageIds,
+          ask: () => {
+            // Stop works from here on.
+            setSendingChatId(chatToUpdate?.id || userMessage.chatId || null);
+            setIsSending(true);
+            intentAbortControllerRef.current = intentController;
+            return apiClient.pictureIntent({
+              prompt: msg, provider: chosen.provider, model: chosen.name, repliedId: imageEditTarget?.fileId,
+              ...(isNewChat ? {} : { chatId: chatToUpdate?.id }),
+              attachedIds: collectUploadFileIds(filesToSend),
+            }, intentController.signal);
+          },
+        });
+        if (turnSession.aborted) return;
+        if (intentController.signal.aborted) { takeBack(); return; }
+        reading = false;
+      }
+      const drawsHere = picture?.kind === 'edit' || picture?.kind === 'draw';
+      // One made from a recording goes to the media branch below.
+      if (picture && drawsHere && !attachmentsBesideImagesAreMedia(filesToSend)) {
+        const { kind, pictureId } = picture;
+        // With pictures attached the words say which one is edited, and it can
+        // be one of the chat («ponle este logo a la imagen anterior»).
+        const target = kind === 'draw'
+          ? (filesToSend.length ? undefined : { operation: 'generate' as const })
+          : imageEditTarget || (imageIds.length ? { operation: 'edit' as const } : {
+            fileId: String(pictureId), operation: 'edit' as const, replyToImage: true,
+            aspectRatio: imageAssetsFromMessages(chatToUpdate?.messages || []).find(image => image.fileId === pictureId)?.aspectRatio,
+          });
+        const sources = kind === 'draw' ? [...imageIds, ...collectUploadFileIds(filesToSend)] : imageIds;
+        if (await handleImageGeneration(msg, sources, target, {
+          question: userMessage, temporaryChatId: isNewChat ? provisionalChatId : undefined, signal: intentController.signal, takeBack,
+        })) markQueuedSendSucceeded();
         return;
       }
       targetVideoDurationRef.current = targetVideoDurationSnapshot;
-      if (isVideoGenerationActive || chatType === 'video') {
+      if (videoTool && !picture) {
         isGeneratingVideoRef.current = true;
         isVideoGenerationActiveRef.current = true;
         setIsVideoGenerationActive(true);
@@ -11706,39 +11836,6 @@ But first, you need to connect your Spotify account securely using the button be
 
 
 
-      // No tool picked, and the last answer is a picture: «quiero que sea
-      // rectángulo para portada de Facebook» or «ponle sombrero» edits THAT picture.
-      const followupImage = !isFreePlan && !codingWorkspace && !githubConnectionRequest && !filesToSend.length
-        && isImageEditFollowup(msg)
-        ? latestAnswerImage(chatToUpdate?.messages || [], chatToUpdate?.id) : null;
-      if (followupImage?.fileId) {
-        const delivered = await handleImageGeneration(msg, [], {
-          fileId: followupImage.fileId, operation: 'edit', replyToImage: true, aspectRatio: followupImage.aspectRatio,
-        });
-        if (delivered) markQueuedSendSucceeded();
-        return;
-      }
-
-      // No tool picked, and the user attached image(s) with an edit request:
-      // edit directly from chat without selecting any manual tool.
-      const attachedImageIds = !isFreePlan && !codingWorkspace && !githubConnectionRequest
-        && filesToSend.length > 0
-        && isImageOnlyAttachmentTurn(filesToSend)
-        && isAttachedImageEditPrompt(msg)
-        ? collectImageUploadFileIds(filesToSend)
-        : [];
-      if (attachedImageIds.length > 0) {
-        // With several pictures the words say which one is edited («ponle
-        // este logo a la foto»), never the first upload.
-        const delivered = await handleImageGeneration(
-          msg,
-          attachedImageIds,
-          attachedImageIds.length === 1 ? { fileId: attachedImageIds[0], operation: 'edit' } : undefined,
-        );
-        if (delivered) markQueuedSendSucceeded();
-        return;
-      }
-
       // Mark that we started handling the message so Stop button can appear immediately
       setSendingChatId(chatToUpdate?.id || userMessage.chatId || null);
       setIsSending(true);
@@ -11749,13 +11846,21 @@ But first, you need to connect your Spotify account securely using the button be
       const routingMessages = existingRoutingMessages.some((message: any) => message?.id === userMessage.id)
         ? existingRoutingMessages
         : [...existingRoutingMessages, userMessage];
-      const intent = codingWorkspace || githubConnectionRequest || summarizing || (turnWebSearch && !filesToSend.length) ? 'text' : await aiService.classifyIntent(
+      // Words about a picture, with or without another picture: the chat sees
+      // it, and it has the tool to draw.
+      const chatWithPicture = picture?.kind === 'about' || picture?.kind === 'both';
+      reading = true;
+      const classified = codingWorkspace || githubConnectionRequest || summarizing || (turnWebSearch && !filesToSend.length) || chatWithPicture ? 'text' : drawsHere ? 'image' : await aiService.classifyIntent(
         msg,
         routingMessages,
         intentController.signal
       );
+      // Only what was read above draws; the chat has the tool for the rest.
+      const intent = classified === 'image' && !drawsHere ? 'text' : classified;
 
-      if (turnSession.aborted || intentController.signal.aborted) return
+      if (turnSession.aborted) return
+      if (intentController.signal.aborted) { takeBack(); return }
+      reading = false
 
       if (intent === 'image' || intent === 'video') {
         const hasNonImageFiles = filesToSend.some(
@@ -11774,14 +11879,10 @@ But first, you need to connect your Spotify account securely using the button be
             })) markQueuedSendSucceeded();
             return;
           }
-          // A document is the subject of a picture («crea una infografía de
-          // este informe»): the server reads it. A video only takes images.
-          if (intent === 'video') {
-            toast.error("Solo se permiten archivos de imagen para esta tarea.");
-            // Note: The optimistic message is already shown. This is a trade-off.
-            // A more complex implementation could remove the optimistic message on validation failure.
-            return;
-          }
+          toast.error("Solo se permiten archivos de imagen para esta tarea.");
+          // Note: The optimistic message is already shown. This is a trade-off.
+          // A more complex implementation could remove the optimistic message on validation failure.
+          return;
         }
       }
 
@@ -11791,6 +11892,7 @@ But first, you need to connect your Spotify account securely using the button be
         const pins = choices.pinnedAppIds || []
         const webSearchSettings = turnWebSearch ? { webSearchMode: 'dedicated' as const } : {}
         const skillSettings = pickedSkills.length ? { skills: pickedSkills } : {}
+        const pictureSettings = picture ? { pictureIntent: picture.kind } : {}
         if (isNewChat) {
           const created = await createNewChat('text', msg, filesToSend, {
             fromComposerQueue: Boolean(tracked),
@@ -11803,6 +11905,7 @@ But first, you need to connect your Spotify account securely using the button be
             answerOnly: summarizing,
             ...webSearchSettings,
             ...skillSettings,
+            ...pictureSettings,
             idempotencyKey,
             pinnedAppIds: pins,
             onChatCreated: (chatId) => {
@@ -11810,6 +11913,7 @@ But first, you need to connect your Spotify account securely using the button be
               sendInFlightChatsRef.current.add(chatId);
             },
           });
+          if (!created && !createdRealChatId && !turnSession.aborted) throw new Error('No se pudo crear el chat. Inténtalo de nuevo.')
           if (queuedSend) deliverySucceeded = Boolean(created)
         } else {
           deliverySucceeded = await addMessage(msg, filesToSend, chatToUpdate, true, pipelineIntent, {
@@ -11818,6 +11922,7 @@ But first, you need to connect your Spotify account securely using the button be
             preserveComposerAttachments: Boolean(queuedSend),
             ...webSearchSettings,
             ...skillSettings,
+            ...pictureSettings,
             idempotencyKey,
             mentionedApps: mentionPayload.mentionedApps,
             accessRevision: turnRevision,
@@ -11842,13 +11947,6 @@ But first, you need to connect your Spotify account securely using the button be
       };
 
       switch (intent) {
-        case 'image':
-          // Only a message that asks for this picture and nothing else gets
-          // here (lib/ai-service pictureRequest); the rest is a chat turn.
-          deliverySucceeded = await handleImageGeneration(msg, [
-            ...collectImageUploadFileIds(filesToSend), ...collectUploadFileIds(filesToSend),
-          ]);
-          break;
         case 'video':
           isGeneratingVideoRef.current = true;
           isVideoGenerationActiveRef.current = true;
@@ -11912,7 +12010,7 @@ But first, you need to connect your Spotify account securely using the button be
           await runContextPipeline('ambiguous');
           break;
         case 'text':
-          if (allowTaskWorker && shouldRouteTextPromptThroughAgenticRuntime(msg, filesToSend)) {
+          if (!chatWithPicture && allowTaskWorker && shouldRouteTextPromptThroughAgenticRuntime(msg, filesToSend)) {
             await runClassifiedAgentTask();
           } else {
             await runContextPipeline(intent);
@@ -11941,8 +12039,11 @@ But first, you need to connect your Spotify account securely using the button be
         fullError: err
       });
 
+      // The message never left when it was still being read, or its chat could not be created.
+      const neverLeft = reading || (isNewChat && !createdRealChatId);
       // If intent / send was aborted by user (via Stop), just exit silently.
       if (err?.name === 'AbortError') {
+        if (neverLeft) takeBack();
         return;
       }
 
@@ -11987,7 +12088,8 @@ But first, you need to connect your Spotify account securely using the button be
           error: `Tu plan necesita una mejora para continuar.${usageInfo} Elige el plan Pro o escríbenos por WhatsApp para un plan a medida.`,
         };
 
-        setCurrentChat(prevChat => {
+        if (neverLeft) takeBack();
+        else setCurrentChat(prevChat => {
           if (!prevChat || prevChat.id !== (chatToUpdate?.id || userMessage.chatId)) return prevChat;
           const updatedMessages = [...(prevChat.messages || []), errorMessage];
           return { ...prevChat, messages: updatedMessages };
@@ -12001,6 +12103,7 @@ But first, you need to connect your Spotify account securely using the button be
       // server message, e.g. a provider failure, stays verbatim).
       const failureText = friendlyGenerateError(err) || 'Ocurrió un error. Vuelve a intentarlo.';
       toast.error(failureText);
+      if (neverLeft) { takeBack(); return; }
 
       // Add error message to chat
       const errorMessage = {
@@ -12285,13 +12388,17 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
 
   // The server picks the image model and reads the format and the amount from
   // the words; what is read here only shapes the card shown meanwhile.
-  const handleImageGeneration = async (prompt: string, files?: string[], editTarget?: { fileId: string; operation: 'edit'; selection?: { kind: string; x: number; y: number; width: number; height: number }; replyToImage?: boolean; aspectRatio?: string }): Promise<boolean> => {
-    const { aspectRatio: sourceAspectRatio, ...edit } = editTarget ?? { aspectRatio: undefined };
+  const handleImageGeneration = async (
+    prompt: string,
+    files?: string[],
+    target?: { fileId?: string; operation: 'generate' | 'edit'; selection?: { kind: string; x: number; y: number; width: number; height: number }; replyToImage?: boolean; aspectRatio?: string },
+    /** The message that asks for it, and how to give it back if its chat cannot be created. */
+    turn?: { question: any; temporaryChatId?: string; signal?: AbortSignal; takeBack?: () => void },
+  ): Promise<boolean> => {
+    const { aspectRatio: sourceAspectRatio, ...edit } = target ?? { aspectRatio: undefined };
     const asked = imageSettingsFromText(prompt);
 
-    imageAbortControllerRef.current?.abort();
     const controller = new AbortController();
-    imageAbortControllerRef.current = controller;
     isGeneratingImageRef.current = true;
     setIsGeneratingImage(true);
 
@@ -12299,9 +12406,12 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     let activeChatId = activeChat?.id as string | undefined;
     try {
       if (!activeChatId) {
+        const temporaryChatId = turn?.temporaryChatId;
         const newChat = await createNewChat('text', prompt, undefined, {
           skipInitialProcessing: true,
-        } as any);
+          temporaryChatId,
+          onCreated: (id, background) => bindCreatedChat(id, temporaryChatId, background),
+        });
         activeChat = newChat as any;
         activeChatId = activeChat?.id;
       }
@@ -12309,6 +12419,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       if (!activeChatId) {
         throw new Error('No se pudo crear el chat para generar la imagen.');
       }
+      if (turn?.signal?.aborted) controller.abort();
       markLocalJobBusy(activeChatId, controller);
 
       const assistantPlaceholder = {
@@ -12320,38 +12431,19 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         metadata: JSON.stringify({
           aspectRatio: asked.imageAspectRatio || sourceAspectRatio || '1:1',
           imageCount: asked.imageCount || 1,
+          imageRequest: { prompt, files, target },
         }),
       };
 
-      const userMessage = !currentChat ? {
-        id: `msg-user-image-${Date.now()}`,
-        chatId: activeChatId,
-        role: 'USER' as const,
-        content: prompt,
-        timestamp: new Date().toISOString(),
-        files: files || [],
-      } : null;
-
-      setCurrentChat(prevChat => {
-        const isTemporaryChat = typeof prevChat?.id === 'string' && prevChat.id.startsWith('temp-chat-');
-        if (prevChat && prevChat.id !== activeChatId && !isTemporaryChat) return prevChat;
-        const baseChat = prevChat?.id === activeChatId
-          ? prevChat
-          : activeChat
-            ? { ...activeChat, messages: [] }
-            : prevChat;
-
-        if (!baseChat) return prevChat;
-        const existingMessages = baseChat.messages || [];
-        const updatedMessages = userMessage
-          ? [...existingMessages, userMessage, assistantPlaceholder]
-          : [...existingMessages, assistantPlaceholder];
-        return { ...baseChat, messages: updatedMessages };
-      });
+      const rows = turn ? [{ ...turn.question, chatId: activeChatId }, assistantPlaceholder] : [assistantPlaceholder];
+      const streamId = safeUUID();
+      imageJobsRef.current.set(activeChatId, { controller, streamId, rows });
+      setCurrentChat(prevChat => prevChat && prevChat.id === activeChatId ? withRows(prevChat, rows) : prevChat);
 
       const payload: Parameters<typeof apiClient.generateImage>[0] = {
         prompt,
         chatId: activeChatId,
+        streamId,
         ...(asked.imageQuality ? { quality: asked.imageQuality } : {}),
       };
 
@@ -12396,6 +12488,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       }
 
       if (!controller.signal.aborted) {
+        // The saved rows replace the card.
+        imageJobsRef.current.delete(activeChatId);
         if (currentChatIdRef.current === activeChatId) {
           await selectChat(activeChatId);
         }
@@ -12405,8 +12499,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       return false;
     } catch (error: any) {
       const wasAbort = controller.signal.aborted || error?.name === 'AbortError';
-      if (wasAbort) {
-        markImageGenerationStopped();
+      if (wasAbort && activeChatId) {
+        markImageGenerationStopped(activeChatId);
         return false;
       }
 
@@ -12427,7 +12521,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         toast.error('Tu plan necesita una mejora para continuar.');
 
         const updateChatWithLimitError = (prevChat: any) => {
-          if (!prevChat) return prevChat;
+          if (prevChat?.id !== activeChatId) return prevChat;
           const newMessages = prevChat.messages.map((msg: any) => {
             if (msg.content === '[GENERATING_IMAGE]') {
               return {
@@ -12446,6 +12540,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       }
 
       toast.error(errorMessage);
+      if (!activeChatId) {
+        turn?.takeBack?.();
+        return false;
+      }
 
       const updateChatWithError = (prevChat: any) => {
         if (!prevChat) return prevChat;
@@ -12463,14 +12561,42 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       setCurrentChat(updateChatWithError);
       return false;
     } finally {
-      if (imageAbortControllerRef.current === controller) {
-        imageAbortControllerRef.current = null;
+      if (activeChatId && imageJobsRef.current.get(activeChatId)?.controller === controller) {
+        imageJobsRef.current.delete(activeChatId);
       }
       markLocalJobIdle(activeChatId, controller);
-      isGeneratingImageRef.current = false;
-      setIsGeneratingImage(false)
+      isGeneratingImageRef.current = imageJobsRef.current.size > 0;
+      setIsGeneratingImage(imageJobsRef.current.size > 0)
     }
   }
+
+  // A picture being drawn keeps its question and its card when its chat is opened again.
+  React.useEffect(() => {
+    const rows = currentChatId ? imageJobsRef.current.get(currentChatId)?.rows : undefined;
+    if (rows) setCurrentChat(chat => chat && chat.id === currentChatId ? withRows(chat, rows) : chat);
+  }, [currentChatId, currentChat?.messages, setCurrentChat]);
+
+  // A picture that failed or was stopped was never saved: the same request goes again.
+  const drawAgain = (messageId: string): boolean => {
+    const messages: any[] = currentChat?.messages || [];
+    const at = messages.findIndex(message => message.id === messageId && message.error);
+    const request = parseAgentTaskMessageMetadata(messages[at]?.metadata).imageRequest;
+    if (!currentChat || !request) return false;
+    if (isCurrentChatStreaming || isCurrentChatLocalJobBusy || sendInFlightChatsRef.current.has(currentChat.id)) {
+      toast.info('Espera a que termine la respuesta en curso.');
+      return true;
+    }
+    setCurrentChat(prevChat => prevChat && { ...prevChat, messages: prevChat.messages.filter(message => message.id !== messageId) });
+    const question = messages.slice(0, at).reverse().find(message => String(message.role).toUpperCase() === 'USER');
+    void handleImageGeneration(request.prompt, request.files, request.target, question && { question });
+    return true;
+  };
+  const drawAgainRef = React.useRef(drawAgain);
+  drawAgainRef.current = drawAgain;
+  const retryAnswer = React.useCallback(
+    (messageId: string) => drawAgainRef.current(messageId) ? undefined : regenerateMessage(messageId),
+    [regenerateMessage],
+  );
 
   const handleVideoGeneration = async (prompt: string, files?: string[], sourceFiles: any[] = [], explicitTargetDurationSeconds?: number | null, explicitSourceImageUrls?: string[]) => {
     const activeVideoModel = selectedVideoModel.trim() || videoModelsForComposer[0]?.name || "";
@@ -12827,7 +12953,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       if (parseSlashPrefix(item.msg) || shouldUseDedicatedAcademicSearch(item.msg, { attachmentCount: item.files?.length })) return false;
       // Original-file editing needs the canonical admission path. Keep these
       // queued turns until their chat is opened; never bypass it via addMessage.
-      if (item.documentEditTarget) return false;
+      // So does a reply to a picture, or a change to it would only be answered.
+      if (item.documentEditTarget || item.replyTarget) return false;
       if (resolveDocumentSandboxAdmission(item.msg, { attachments: item.files || [] }).route) return false;
       // Media follow-ups need the opened chat's full attachment history and
       // durable agent-task path, not the background inline generate shortcut.
@@ -12883,6 +13010,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
           webSearchMode: bgNext.choices?.webSearchMode,
           skills: bgNext.choices?.skills,
           pinnedAppIds: bgNext.choices?.pinnedAppIds,
+          // Nobody read this one here: the server asks the picked model.
+          pictureIntent: "ask",
           preserveComposerAttachments: true,
           idempotencyKey: bgNext.idempotencyKey,
         });
@@ -14662,7 +14791,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       onDragLeave={handleDragOut}
       onDrop={handleDrop}
     >
-      <WorkspaceBodyMark />
+      <WorkspaceBodyMark mode={codingView ? "coding" : "chat"} />
       {useWorkspaceHeading && <h1 className="sr-only">{tComposer("workspace")}</h1>}
       {studio && (typeof studio === "string" || studio.scope === workspaceScope) && (
         <DocumentStudio key={workspaceScope} start={typeof studio === "string" ? studio : studio.source ? "edit" : "new"}
@@ -15049,9 +15178,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                     onOpenResearch={setActiveSearchActivityId}
                     pendingMessages={queuedDisplayMessages}
                     isStreaming={isCurrentChatStreaming}
+                    waiting={isSendingForCurrentChat}
                     radixViewport={radixViewport}
                     user={user}
-                    onRegenerate={regenerateMessage}
+                    onRegenerate={retryAnswer}
                     onBranch={branchMessage}
                     updateMessageInChat={editAndRegenerateRouter}
                     onToggleSplitView={handleToggleSplitView}
@@ -15485,7 +15615,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
             // A picture clicked in the conversation opens as a plain
             // lightbox; its Editar button brings the edit toolbar.
             viewOnly={!imageWorkspaceLaunchOptions?.editing}
-            onStartEditing={() => { setIsVideoGenerationActive(false); setImageWorkspaceLaunchOptions(previous => ({ ...previous, editing: true })); }}
+            onStartEditing={() => { setIsVideoGenerationActive(false); setChatType(withoutVideo); setImageWorkspaceLaunchOptions(previous => ({ ...previous, editing: true })); }}
             onClose={() => {
               setImageWorkspaceTarget(null);
               setImageWorkspaceLaunchOptions(null);

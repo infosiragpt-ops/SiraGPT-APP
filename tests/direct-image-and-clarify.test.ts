@@ -40,6 +40,20 @@ describe("automatic direct image creation and editing from chat", () => {
     assert.notEqual(classifyIntentFastPath("¿qué ves en esta foto?"), "image")
   })
 
+  it("reads what the phone's corrector changed: «excel» and «gastos»", () => {
+    const prompt = "crea un excelente que pueda medir mis ingresos y gatos"
+    assert.equal(classifyIntentFastPath(prompt), "doc")
+    assert.equal(isPictureRequest(prompt), false)
+    assert.equal(detectComposerAutoMode(prompt)?.mode === "image", false)
+    assert.notEqual(classifyIntentFastPath("haz un excelente resumen de la clase"), "doc")
+  })
+
+  it("takes a framing word for a picture, not for a house plan", () => {
+    assert.equal(classifyIntentFastPath("crea una foto de mi producto en primer plano con fondo blanco"), "image")
+    assert.notEqual(classifyIntentFastPath("ahora en primer plano"), "plan")
+    assert.equal(classifyIntentFastPath("hazme el plano de una casa de dos pisos"), "plan")
+  })
+
   // The whole list lives in backend/tests/media-request.test.js: the browser
   // reads the same rule.
   it("never draws when nobody asks for a picture", () => {

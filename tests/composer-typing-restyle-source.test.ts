@@ -42,10 +42,10 @@ describe("typing in the composer does not restyle the conversation", () => {
 
     // The chat sets the mark exactly while workspace.css has rules that read it.
     const rulesReadMark = /^(?:\.dark )?body\[data-sira-workspace\] /m.test(workspace)
-    assert.equal(chat.includes("<WorkspaceBodyMark />"), rulesReadMark, "remove WorkspaceBodyMark when no rule reads it")
+    assert.equal(chat.includes("<WorkspaceBodyMark mode="), rulesReadMark, "remove WorkspaceBodyMark when no rule reads it")
     if (!rulesReadMark) return
-    const mark = chat.slice(chat.indexOf("function WorkspaceBodyMark()"), chat.indexOf("export default function ChatInterface()"))
-    assert.match(mark, /React\.useLayoutEffect\(\(\) => \{\s*mountedWorkspaces \+= 1\s*document\.body\.dataset\.siraWorkspace = ""/)
+    const mark = chat.slice(chat.indexOf("function WorkspaceBodyMark("), chat.indexOf("export default function ChatInterface()"))
+    assert.match(mark, /React\.useLayoutEffect\(\(\) => \{\s*document\.body\.dataset\.siraWorkspace = mode\s*\}, \[mode\]\)/)
     assert.match(mark, /mountedWorkspaces -= 1\s*if \(mountedWorkspaces === 0\) delete document\.body\.dataset\.siraWorkspace/)
   })
 

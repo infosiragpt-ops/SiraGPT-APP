@@ -73,7 +73,7 @@ function classifyAttachmentKinds(fileMetadata = []) {
   return { imageCount, documentCount, total: imageCount + documentCount };
 }
 
-function buildExecutionProfile({ goal, fileIds = [], fileMetadata = [], hasImageAttachment = false, hasRecentImage = false } = {}) {
+function buildExecutionProfile({ goal, fileIds = [], fileMetadata = [], hasImageAttachment = false, hasRecentImage = false, picture = null } = {}) {
   const rawGoal = String(goal || '');
   const normalized = normalize(rawGoal);
   const hasFiles = Array.isArray(fileIds) && fileIds.length > 0;
@@ -89,6 +89,7 @@ function buildExecutionProfile({ goal, fileIds = [], fileMetadata = [], hasImage
   const mediaIntent = (detectMediaIntents(rawGoal, {
     hasImageAttachment: Boolean(hasImageAttachment) || onlyImageAttachments,
     hasRecentImage: Boolean(hasRecentImage),
+    picture,
   }) || [])[0] || null;
   const cognitiveImprovements = buildCognitiveImprovementBundle({ goal: rawGoal });
   const universalAgents = buildUniversalAgentFabric({ goal: rawGoal });
@@ -166,8 +167,9 @@ function buildExecutionProfile({ goal, fileIds = [], fileMetadata = [], hasImage
   }
   if (capabilities.needsMedia) {
     requiredTools.push(mediaIntent?.tool);
-    const count = mediaIntent?.kind === 'image' ? Number(mediaIntent?.specs?.count || 1) : 1;
-    minimumToolCalls[mediaIntent?.tool] = Math.max(1, Number.isFinite(count) ? Math.round(count) : 1);
+    // Once: a call makes as many pictures as it is asked for, and every extra
+    // call draws, and charges, them all again.
+    minimumToolCalls[mediaIntent?.tool] = 1;
     qualityGates.push(`Use the media generation tool ${mediaIntent?.tool} before claiming the ${mediaIntent?.kind} was created.`);
     if (mediaIntent?.kind === 'audio') {
       qualityGates.push('Deliver a real downloadable MP3/WAV via generate_speech. Never invent an HTML page that uses speechSynthesis or the Web Speech API.');
@@ -228,6 +230,21 @@ function successfulToolCalls(steps = []) {
   return counts;
 }
 
+// generate_image hands the turn over to edit_image when it finds a picture to
+// start from, and only the tool that ran is credited. Not the other way round:
+// a new banner without the attached logo is not the one that was asked for.
+const timesDone = (counts, tool) => (counts.get(tool) || 0)
+  + (tool === 'generate_image' ? counts.get('edit_image') || 0 : 0);
+
+// Without credit, a connection, a model or a plan that includes it, calling the
+// media tool again cannot help, and the words the person also asked for must
+// not be lost with it.
+const PICTURE_TOOLS = ['generate_image', 'edit_image'];
+const CANNOT_MAKE_RE = /provider|credit|quota|unavailable|unsupported|upgrade/i;
+const mediaToolRefused = (steps, tool) => (Array.isArray(steps) ? steps : []).some((step) => (step?.actions || [])
+  .some(({ tool: called, observation }) => (called === tool || [called, tool].every((name) => PICTURE_TOOLS.includes(name)))
+    && observation?.ok === false && CANNOT_MAKE_RE.test(String(observation.code || ''))));
+
 function validateFinalize(profile, steps = [], options = {}) {
   const counts = successfulToolCalls(steps);
   // Tools the agent loop has declared unavailable (they exhausted their
@@ -242,8 +259,8 @@ function validateFinalize(profile, steps = [], options = {}) {
   const waivedTools = [];
   for (const tool of profile.requiredTools || []) {
     const min = profile.minimumToolCalls?.[tool] || 1;
-    if ((counts.get(tool) || 0) < min) {
-      if (unavailableTools.has(tool)) waivedTools.push(tool);
+    if (timesDone(counts, tool) < min) {
+      if (unavailableTools.has(tool) || (tool === profile.capabilities?.mediaTool && mediaToolRefused(steps, tool))) waivedTools.push(tool);
       else missingTools.push(tool);
     }
   }

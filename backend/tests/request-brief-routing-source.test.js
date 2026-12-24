@@ -19,7 +19,7 @@ test('the route computes the brief once after the understanding phase and closes
   const block = ai.slice(start, start + 4000);
   assert.match(block, /needsPriorArtifactLookup\(prompt\)/);
   assert.match(block, /getLatestConversationArtifact\(prisma, \{ userId, chatId, instruction: prompt \}\)/);
-  assert.match(block, /buildRequestBrief\(\{\s*prompt,\s*recentTurns: __pr3RecentTurns \|\| \[\],\s*attachments: processedFiles,\s*priorArtifact: __priorArtifact,\s*coreference: __pr3CorefResult,\s*repairDetection: __pr6RepairDetection,/);
+  assert.match(block, /buildRequestBrief\(\{\s*prompt,\s*recentTurns: __pr3RecentTurns \|\| \[\],\s*attachments: processedFiles\.map\(\(file\) => \(__chatPictures\.includes\(file\?\.id\) \? \{ \.\.\.file, fromChat: true \} : file\)\),\s*priorArtifact: __priorArtifact,\s*coreference: __pr3CorefResult,\s*repairDetection: __pr6RepairDetection,/);
   assert.match(block, /shouldRefineWithLlm\(__requestBrief/);
   assert.match(block, /__understandingHandle\.done\(__briefRow\.label, \{ detail: __briefRow\.detail \}\)/);
   assert.match(block, /type: 'request_brief', brief: __requestBriefPublic/);
@@ -55,13 +55,13 @@ test('the routing gate consumes the brief: answer edits never reach the editors,
 });
 
 test('the agentic loop honours the brief in its own runner / editor claims and prompt', () => {
-  assert.match(loop, /requestBrief = null,\s*requestBriefBlock = '',\s*\} = opts \|\| \{\};/);
+  assert.match(loop, /requestBrief = null,\s*requestBriefBlock = '',/);
   assert.match(loop, /const briefTargetsPreviousAnswer = Boolean\(requestBrief && requestBrief\.target && requestBrief\.target\.kind === 'previous_answer'/);
   // Text pasted in the message after an answer is chat text: same veto.
   assert.match(loop, /\|\| Boolean\(requestBrief && requestBrief\.target && requestBrief\.target\.kind === 'none' && requestBrief\.target\.source === 'inline'/);
   assert.match(loop, /const briefTargetsGeneratedOffice = Boolean\(requestBrief && requestBrief\.target && requestBrief\.target\.kind === 'generated_artifact'/);
-  assert.match(loop, /const runnerClaim = !codingWorkspace && !briefTargetsPreviousAnswer && \(shouldRunAgentRunner\(\{[\s\S]*?\}\) \|\| \(briefTargetsGeneratedOffice && prior && uploadedFileRefs\.length === 0\)\);/);
-  assert.match(loop, /&& isDocumentEditRequest\(userQuery\)\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*&& !briefTargetsPreviousAnswer/);
+  assert.match(loop, /const runnerClaim = !codingWorkspace && !briefTargetsPreviousAnswer && !pictureTurn && \(shouldRunAgentRunner\(\{[\s\S]*?\}\) \|\| \(briefTargetsGeneratedOffice && prior && uploadedFileRefs\.length === 0\)\);/);
+  assert.match(loop, /&& isDocumentEditRequest\(userQuery, uploadedFileRefs\)\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*&& !briefTargetsPreviousAnswer/);
   // Persona, then the brief, then the user's own context (profile, custom
   // instructions, learned preferences), then plugins and generic rules.
   assert.match(loop, /customGptPersona \|\| '',\s*requestBriefBlock \|\| '',\s*userContextBlock\s*\?\s*`=== CONTEXTO DEL USUARIO[\s\S]*?: '',\s*pluginPromptBlock,/);

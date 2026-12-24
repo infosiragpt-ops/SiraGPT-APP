@@ -65,8 +65,11 @@ test("fractions in a matrix do not touch the row below", () => {
   const integers = String.raw`$$\begin{bmatrix}1 & 2\\ 3 & 4\end{bmatrix}$$`
   assert.ok(strut(integers) < 2.5, `${strut(integers)}em for two rows of numbers`)
   assert.ok(strut(fractions) > 3.3, `${strut(fractions)}em for two rows of fractions`)
+  const fullSize = String.raw`$$\left[\begin{array}{c|c}-\dfrac{17}{2} & 3\\ -\dfrac{11}{2} & 1\end{array}\right]$$`
+  assert.ok(strut(fullSize) > 4.8, `${strut(fullSize)}em for two rows of full-size fractions`)
   // Neither the source kept for copying nor a formula with an error shows the setting.
   assert.doesNotMatch(renderMarkdown(fractions), /arraystretch/)
+  assert.doesNotMatch(renderMarkdown(fullSize), /arraystretch/)
   assert.doesNotMatch(renderMarkdown(String.raw`$$\begin{bmatrix}\frac{1}{2}\\ \nope{3}\end{bmatrix`), /arraystretch/)
   // A row height chosen by the model stays.
   assert.ok(strut(String.raw`$$\def\arraystretch{1}\begin{bmatrix}\frac{1}{2}\\ \frac{3}{4}\end{bmatrix}$$`) < 2.5)

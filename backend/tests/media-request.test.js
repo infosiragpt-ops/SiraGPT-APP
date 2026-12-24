@@ -6,7 +6,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 
-const { pictureRequest, recordingRequest, asksForWords, turnsIntoText, askedPicture } = require('../src/services/media/media-request')
+const { pictureRequest, pictureDoubt, pictureCount, recordingRequest, asksForWords, turnsIntoText, askedPicture } = require('../src/services/media/media-request')
 
 const list = (text) => text.split('|').map((phrase) => phrase.trim()).filter(Boolean)
 const each = (text, check) => assert.deepEqual(list(text).filter((phrase) => !check(phrase)), [])
@@ -58,6 +58,24 @@ test('a picture described by itself is drawn at once', () => {
   crea un icono para una app de comida | crea imagen de un delfín saltando |
   hazme una imagen con fondo verde de un niño saludando | sorprendeme con una imagen de un paisaje
   `, (phrase) => pictureRequest(phrase).direct)
+})
+
+test('what the scene shows, the framing and a misspelt verb do not hide the request', () => {
+  each(`
+  crea una foto de mi producto en primer plano con fondo blanco | crea una imagen real de un leon |
+  crea un logo con letras doradas para mi tienda | crea una imagen con letras rojas que diga feliz dia |
+  crea una imagen completa del cuerpo humano | crea una imagen de un hombre escribiendo codigo |
+  crea una imagen de una oficina con graficos en la pantalla | create an image of a mermaid |
+  crea una imagen de un profesor explicando una ecuacion | crea una imagen de un mapa del tesoro |
+  has un logo para mi tienda | haceme una imagen de un perro | nesecito una imagen de un perro |
+  kiero una imagen de un perro | ase una imagen de un gato | mostrame una imagen de un perro |
+  necezito un afiche para mi negocio
+  `, (phrase) => pictureRequest(phrase).direct)
+  each(`
+  crea una imagen de un grafico de barras con mis ventas | crea una imagen con un diagrama de flujo |
+  crea un codigo qr | has visto la imagen que te mande | hace una semana te mande una foto | has un chiste |
+  kiero un resumen | crea una imagen clara de la situacion del mercado
+  `, (phrase) => !pictureRequest(phrase).direct)
 })
 
 test('a picture that needs the conversation, or comes with other work, is asked for but not drawn at once', () => {
@@ -175,8 +193,40 @@ test('video, voice and music have to be asked for too', () => {
   qué canción es esta | hazme un chiste | escribe la letra de una canción | crea una app de música |
   crea una lista de canciones | no quiero un video | quita el audio del video | traduce el audio al inglés |
   haz la minuta de la grabación | edita el video | el video dura 10 minutos, dame los puntos clave |
-  crea una presentación sobre la música criolla | crea un plan para mi canal de videos
+  crea una presentación sobre la música criolla | crea un plan para mi canal de videos |
+  haz un ensayo sobre la musica criolla | hazme un speech de ventas | crea una animacion en css |
+  quiero ver un video de como sumar fracciones | crea un guion para mi podcast | quiero aprender musica
   `, (phrase) => !recordingRequest(phrase))
+})
+
+test('the amount counts pictures, never what is in them', () => {
+  const counts = {
+    'crea tres imagenes de un perro': 3, 'un par de imágenes': 2, 'hazme varias imágenes de gatos': 3, 'seis imagenes de gatos': 6,
+    'dame cuatro versiones': 4, 'de esta imagen hazme 3 versiones': 3, 'quiero 3 logos para mi cafeteria': 3, 'tres hermosas imágenes': 3,
+    'créame 2 imágenes, una de un perro y otra de un gato': 2, 'hazme un video de 15 segundos 9:16 y tres imágenes estilo anime': 3,
+    'créame una imagen de un gato': null, 'una imagen de varias personas': null, 'crea una foto de familia con distintas personas': null,
+    'crea una imagen de una pareja bailando': null, 'crea una foto de un par de zapatos': null, 'agrega varios pajaros a la foto': null,
+    'ponle a la foto un par de lentes': null, 'pon flores de diferentes colores en la imagen': null, 'un afiche con 3 logos': null,
+    'une las 3 fotos en una': null, 'imagen 4k de una casa': null, '3 ideas para un logo': null,
+  }
+  assert.deepEqual(Object.fromEntries(Object.keys(counts).map((phrase) => [phrase, pictureCount(phrase)])), counts)
+})
+
+test('beside a picture, a remark needs no answer about it and an order is always looked at', () => {
+  const doubt = (phrase) => pictureDoubt(phrase, { inView: true })
+  each('gracias | gracias, me encanta | esta muy bonito | no me gusta | perfecto | jajaja | ok | te quedó genial | no, gracias', (phrase) => doubt(phrase) === null)
+  each('perfecto, ahora en azul | gracias, ahora ponle un sombrero | no me gusta el fondo | jajaja ponle un sombrero | donde esta el perro pon un gato | hazlo por mi', (phrase) => doubt(phrase) === 'any')
+  each('cuantos gatos hay | ¿qué dice aquí? | cual es la respuesta correcta', (phrase) => doubt(phrase) === 'answer')
+  // Without a picture none of these has anything to do with one.
+  each('cuantos gatos hay | hazlo por mi | ahora en azul | hazme un chiste', (phrase) => pictureDoubt(phrase, { inView: false }) === null)
+})
+
+test('a long laugh or a pasted page is read at once', () => {
+  const started = Date.now()
+  for (const text of ['ja'.repeat(300), 'jaja'.repeat(200) + ' ponle un sombrero', 'no '.repeat(2000), 'hi'.repeat(200) + 'z', 'crea una imagen de '.repeat(3000)]) {
+    pictureDoubt(text, { inView: true }); pictureRequest(text); pictureCount(text); recordingRequest(text); askedPicture(text)
+  }
+  assert.ok(Date.now() - started < 1500, `${Date.now() - started} ms`)
 })
 
 test('a message about a picture that wants words is told from one that changes it', () => {

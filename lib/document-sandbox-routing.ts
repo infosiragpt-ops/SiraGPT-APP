@@ -2,7 +2,7 @@ import { parseHighlightRequest } from "../backend/src/modules/doc-sandbox/shared
 import { mention } from "../backend/src/services/document-editing/occurrence-notation"
 import { coverAddRequest } from "../backend/src/services/docx-engine/cover-request"
 import { shouldEditExistingDocument } from "./ai-service"
-import { parseMessageFiles } from "./chat/composer-files"
+import { isImageAttachment, parseMessageFiles } from "./chat/composer-files"
 import { documentAttachment, documentEditReference, looksLikeExplicitDocumentEdit, isExplicitDocumentEdit, isNewDocumentCreationRequest } from "./document-sandbox-client"
 import { isSavXlsxPairEditRequest } from "./generated-artifact-read-intent"
 import { fileConversionTarget } from "./file-conversion-intent"
@@ -36,6 +36,17 @@ const RECENT_HISTORY_MESSAGES = 8
 // something that lives in a document ("cambia el título", "agrega una fila"),
 // never a conversational tweak like "cambia el tono de tu respuesta".
 const DOCUMENT_TARGET_RE = /\b(?:documento|archivo|word|docx|excel|xlsx|hoja|celda|fila|columna|tabla|powerpoint|pptx|presentacion|diapositiva|slide|pdf|titulo|subtitulo|parrafo|seccion|capitulo|pagina|portada|caratula|anexo|informe|tesis|introduccion|conclusion(?:es)?|bibliografia|referencias|indice|encabezado|pie de pagina|vinetas?|grafico|observaciones?|comentarios?|campos?|casillas?|firma|formulario|matriz|ficha|items?|preguntas?|diapositivas|celdas|filas|columnas|autor(?:a|es|as)?|coautor(?:a|es|as)?|asesor(?:a|es|as)?|tesistas?|bachiller(?:es)?|jurados?)\b/
+
+// «Quita la firma», «cambia el título»: a picture has those too. Over one, a
+// change is for the document when the message names it or a part only it has…
+const NAMES_THE_DOCUMENT_RE = /\b(?:documento|archivo|word|docx|excel|xlsx|powerpoint|pptx?|pdf|hojas?|celdas?|filas?|columnas?|presentacion|diapositivas?|laminas?|slides?|parrafos?|seccion|capitulo|paginas?|caratula|anexos?|informe|reporte|tesis|tesina|monografia|ensayo|trabajo|contrato|carta|acta|solicitud|curriculum|cv|libro|introduccion|conclusion(?:es)?|bibliografia|referencias|indice|vinetas?|observaciones?|casillas?|formulario|matriz|ficha|coautor(?:a|es|as)?|asesor(?:a|es|as)?|tesistas?|bachiller(?:es)?|jurados?)\b/
+// …or when the picture goes into it: «pon mi logo en el encabezado», «cambia la foto de la portada».
+const PICTURE_IN_A_PART_RE = /\b(?:imagen|foto\w*|logo\w*|firma|sello|escudo|captura|figura|grafico)\b[^.;\n]{0,40}?\b(?:en|de|del|al?|sobre|bajo)\s+(?:(?:el|la|los|las|mi|cada)\s+)?(?:portada|encabezado|pie|titulo|subtitulo|tabla|grafico|autor(?:a|es|as)?)\b/
+
+function isForTheDocument(prompt: string): boolean {
+  const text = prompt.replace(/"[^"\n]*"|“[^”\n]*”|«[^»\n]*»/g, " ").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+  return NAMES_THE_DOCUMENT_RE.test(text) || PICTURE_IN_A_PART_RE.test(text)
+}
 
 export function mentionsDocumentTarget(prompt: string): boolean {
   return DOCUMENT_TARGET_RE.test(prompt.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, ""))
@@ -100,6 +111,9 @@ export function resolveDocumentSandboxAdmission(
     if (shouldEditExistingDocument(prompt, composer)) return { route: "clarify", attachments: composer }
     return { route: null, attachments: [] }
   }
+  // A picture attached now, or newer than the document, is what «cambia el título» is about.
+  const newest = options.attachments?.length ? options.attachments : (options.historyAttachments || []).slice(-1)
+  if (!preview && newest.some(isImageAttachment) && !cover?.named && !isForTheDocument(prompt)) return { route: null, attachments: [] }
   const mark = explicit ? parseHighlightRequest(prompt) : null
   const coverHere = Boolean(cover && (cover.named || cover.replace || cover.thisFile)) && (preview ? isWord(preview) : history.some(isWord))
   if (coverHere || (explicit && (mentionsDocumentTarget(prompt) || hasLiteralDocumentReplacement(prompt) ||

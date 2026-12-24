@@ -30,7 +30,7 @@
  *   wins over the generic "audio" noun so "audio de una canción" is a song.
  */
 
-const { pictureRequest, recordingRequest, asksForWords, turnsIntoText } = require('../media/media-request');
+const { pictureRequest, pictureCount, recordingRequest, asksForWords, turnsIntoText, onlyAsksPicture } = require('../media/media-request');
 
 // ── Text normalisation (accent + case insensitive) ───────────────────────
 
@@ -226,17 +226,6 @@ const ORIENTATION_TO_VIDEO = { vertical: '9:16', horizontal: '16:9', square: '1:
 const DEFAULT_VIDEO_DURATION_SECONDS = 8;
 const DEFAULT_VIDEO_ASPECT_RATIO = '16:9';
 const DEFAULT_VIDEO_MODEL = 'veo-fast';
-
-/** Count of images requested ("5 imágenes", "tres fotos"). 1..10 or null. */
-function detectImageCount(normText) {
-  const re = new RegExp('(' + NUM_TOKEN + ')\\s*(?:imagen(?:es)?|imagenes|fotos?|fotografias?|ilustraciones?|images?|pictures?|variaciones?|versiones?)\\b', 'g');
-  let best = null;
-  for (const m of normText.matchAll(re)) {
-    const n = tokenToNumber(m[1]);
-    if (n != null && n >= 1) best = Math.min(Math.round(n), 10);
-  }
-  return best;
-}
 
 /** High-quality / HD hint. */
 function detectHighQuality(normText) {
@@ -534,8 +523,8 @@ function buildSpecsForKind(kind, norm, rawText) {
   if (kind === 'image' || kind === 'image-edit') {
     if (orientation) specs.aspectRatio = ORIENTATION_TO_IMAGE[orientation] || 'square';
     if (hd) specs.quality = 'hd';
-    const count = detectImageCount(norm);
-    if (count && count > 1) specs.count = count;
+    const count = pictureCount(norm);
+    if (count) specs.count = Math.min(10, count);
     if (style) specs.style = style;
     const quotedText = extractQuotedImageText(rawText, norm);
     if (quotedText) specs.quotedText = quotedText;
@@ -660,6 +649,7 @@ function isImageAttachment(file) {
 function isImageMediaRequest(text, opts = {}) {
   const raw = String(text == null ? '' : text);
   if (!raw.trim()) return false;
+  if (opts.picture) return MAKES_PICTURE.has(opts.picture);
   let intents = [];
   try { intents = detectMediaIntents(raw, { hasImageAttachment: true, ...opts }); } catch { return false; }
   if (intents.some((i) => i && i.kind === 'image-edit')) return true;
@@ -705,6 +695,24 @@ function classifyImageRequest(text, opts = {}) {
 }
 
 /**
+ * What the turn does with a picture. `opts.picture` is what the model of the
+ * turn read in the message (media/picture-judge.js); without it the words
+ * decide, and a question about a picture of the chat never makes another one.
+ */
+function pictureOperation(raw, opts) {
+  const read = classifyImageRequest(raw, opts);
+  switch (opts.picture) {
+    case 'about': case 'words': return { ...read, operation: null };
+    case 'draw': return { ...read, operation: 'generate' };
+    case 'edit': return { ...read, operation: read.operation === 'reframe' ? 'reframe' : 'edit' };
+    case 'both': return { ...read, operation: read.operation || 'generate' };
+    default: return onlyAsksPicture(raw) ? { ...read, operation: null } : read;
+  }
+}
+
+const MAKES_PICTURE = new Set(['draw', 'edit', 'both']);
+
+/**
  * Multi-intent variant of detectMediaIntent: detects EVERY media kind the
  * user asked for in a single message, so "crea un video y una foto de un
  * perro" activates BOTH generate_video and generate_image instead of only
@@ -717,7 +725,7 @@ function classifyImageRequest(text, opts = {}) {
  * with kind 'image-edit' / tool 'edit_image'.
  *
  * @param {string} text raw user message
- * @param {{hasImageAttachment?: boolean}} [opts]
+ * @param {{hasImageAttachment?: boolean, hasRecentImage?: boolean, picture?: 'draw'|'edit'|'both'|'about'|'words'|null}} [opts]
  * @returns {Array<{kind: string, tool: string, confidence: string, hasCreateVerb: boolean, specs: object, reason: string}>}
  */
 function detectMediaIntents(text, opts = {}) {
@@ -733,7 +741,7 @@ function detectMediaIntents(text, opts = {}) {
   // The generic "audio" noun loses to music ("audio de una canción" is a song).
   if (!kinds.includes('music') && AUDIO_NOUNS.test(made)) kinds.push('audio');
 
-  const image = classifyImageRequest(raw, opts);
+  const image = pictureOperation(raw, opts);
   if (image.operation === 'edit' || image.operation === 'reframe') kinds.push('image-edit');
   else if (image.operation === 'generate') kinds.push('image');
 
@@ -750,6 +758,7 @@ function detectMediaIntents(text, opts = {}) {
     || (!/[?¿]/.test(raw) && FOLLOWUP_DELIVERABLE_ADAPT_RE.test(norm))
   );
   const confidenceOf = (kind) => {
+    if (/^image/.test(kind) && MAKES_PICTURE.has(opts.picture)) return 'high';
     if (kind === 'image') return pictureConfidence(raw, norm);
     if (kind !== 'image-edit') return recordingConfidence(raw, norm);
     return (QUESTION_START.test(norm) && !questionWaived) || MEDIA_IDEATION_OR_LEARNING.test(norm) ? 'low' : 'high';
@@ -765,8 +774,25 @@ function detectMediaIntents(text, opts = {}) {
       ? (image.referenceGuided ? 'reference-guided' : (followupEdit && !EDIT_VERB.test(norm) ? 'followup-edit' : 'edit-verb+image-ref'))
       : (hasCreateVerb ? 'create-verb+noun' : 'noun-only'),
     ...(kind === 'image-edit' ? { referenceGuided: image.referenceGuided } : {}),
+    // Words and a picture, with one already in view: only the model that reads
+    // them can say whether the new one is made from it.
+    ...(kind === 'image' && opts.picture === 'both' && (opts.hasImageAttachment || opts.hasRecentImage) ? { mayStartFromPicture: true } : {}),
     repaired: norm !== normalize(raw).replace(/\s+/g, ' ').trim(),
   }));
+}
+
+/** What one call of generate_image can make. */
+const MOST_PER_CALL = 5;
+/**
+ * With a picture in view and a message that wants a new one (`picture` is
+ * 'draw' or 'both'): whether the words still work on that picture («…y ponle un
+ * marco») or make the new one with it («una portada con ese logo»). Read clause
+ * by clause: «escribe el texto» in the next one says nothing about the picture.
+ */
+function startsFromPicture(text, picture) {
+  if (!['draw', 'both'].includes(picture)) return true;
+  return detectMediaIntents(text, { hasRecentImage: true, picture }).some(({ kind }) => kind === 'image-edit')
+    || String(text || '').split(/[.,;:\n]|\s(?:y|e|and|luego|then)\s/i).some(detectReferenceCue);
 }
 
 const KIND_LABEL_ES = {
@@ -776,6 +802,9 @@ const KIND_LABEL_ES = {
   audio: 'un audio (voz / narración)',
   music: 'música (una canción)',
 };
+
+// «explícame qué es un volcán con una imagen»: the picture never replaces the words.
+const ALSO_WORDS_ES = 'Si el mensaje también pide algo escrito (una explicación, un resumen, una carta, un texto para publicar), escríbelo completo en la respuesta; si solo pide el recurso, basta una breve descripción de lo que creaste.';
 
 /**
  * Render an explicit Spanish directive for the agent's system prompt so the
@@ -787,7 +816,7 @@ function buildMediaIntentHint(intent) {
   const lines = [];
   lines.push('[Activación automática de herramienta multimedia]');
   lines.push(`El usuario quiere que GENERES ${KIND_LABEL_ES[intent.kind]}.`);
-  lines.push(`DEBES usar la herramienta \`${intent.tool}\` en este turno —sin pedir confirmación— y NO responder solo con texto.`);
+  lines.push(`DEBES usar la herramienta \`${intent.tool}\`${intent.mayStartFromPicture ? ' (o `edit_image`, según se explica abajo)' : ''} en este turno —sin pedir confirmación— y NO responder solo con texto.`);
   lines.push('Usa el contenido del mensaje del usuario como base del prompt/contenido y respeta estos parámetros detectados (a menos que el usuario indique algo distinto):');
 
   const s = intent.specs || {};
@@ -809,12 +838,19 @@ function buildMediaIntentHint(intent) {
       params.push('- anclaje documental/marca detectado: conserva en `instruction` la referencia al manual/documento, nombres propios y colores HEX (#RRGGBB) o materiales indicados.');
     }
   } else if (intent.kind === 'image') {
+    if (intent.mayStartFromPicture) {
+      params.push('- En el chat ya hay una imagen. Si pide otra versión de ESA imagen, o una hecha con ella (con su estilo, su logo o su personaje), llama a `edit_image`: la recibe sola. Si pide una imagen distinta, llama a `generate_image` y descríbela entera: esa herramienta no recibe la imagen del chat.');
+    }
     if (s.aspectRatio) params.push(`- aspectRatio: "${s.aspectRatio}"`);
     if (s.frame) params.push(`- frame exacto: "${s.frame}" (inclúyelo en el prompt como requisito de encuadre).`);
     if (s.quality) params.push(`- quality: "${s.quality}"`);
     if (s.style) params.push(`- style: "${s.style}"`);
     if (s.imageType) params.push(`- tipo de visual: "${s.imageType}" (conserva ese formato en el prompt).`);
-    if (s.count) params.push(`- el usuario pidió ${s.count} imágenes: pasa \`count: ${s.count}\` a \`generate_image\` en UNA sola llamada (devuelve las ${s.count} como artefactos).`);
+    if (s.count > MOST_PER_CALL) {
+      params.push(`- el usuario pidió ${s.count} imágenes: \`generate_image\` hace hasta ${MOST_PER_CALL} por llamada. Llámala con \`count: ${MOST_PER_CALL}\` y otra vez solo con las que falten.`);
+    } else if (s.count) {
+      params.push(`- el usuario pidió ${s.count} imágenes: pasa \`count: ${s.count}\` a \`generate_image\` en UNA sola llamada (devuelve las ${s.count} como artefactos).`);
+    }
     if (Array.isArray(s.quotedText) && s.quotedText.length) {
       params.push(`- texto literal en la imagen: incluye exactamente ${s.quotedText.map((q) => `"${q}"`).join(', ')} entre comillas dentro de \`prompt\` sin traducirlo ni abreviarlo.`);
     }
@@ -840,7 +876,7 @@ function buildMediaIntentHint(intent) {
   if (params.length) lines.push(...params);
   else lines.push('- (sin parámetros explícitos: infiere valores razonables del mensaje).');
 
-  lines.push('Tras generar el recurso, finaliza con una breve descripción en español de lo que creaste.');
+  lines.push(`Tras generar el recurso, finaliza en español. ${ALSO_WORDS_ES}`);
   return lines.join('\n');
 }
 
@@ -869,7 +905,7 @@ function buildMediaIntentsHint(intents) {
     lines.push(`• \`${intent.tool}\` → ${KIND_LABEL_ES[intent.kind]}.`);
     if (body) lines.push(body);
   }
-  lines.push('Tras generar TODOS los recursos, finaliza con una breve descripción en español de cada uno.');
+  lines.push(`Tras generar TODOS los recursos, finaliza en español. ${ALSO_WORDS_ES}`);
   return lines.join('\n');
 }
 
@@ -881,6 +917,7 @@ module.exports = {
   isImageFollowupCandidate,
   isImageMediaRequest,
   isImageAttachment,
+  startsFromPicture,
   buildMediaIntentHint,
   buildMediaIntentsHint,
   resolveImageAspectRatio,
@@ -890,7 +927,6 @@ module.exports = {
     normalize,
     parseDurationSeconds,
     detectOrientation,
-    detectImageCount,
     detectStyle,
     detectHighQuality,
     DEFAULT_VIDEO_DURATION_SECONDS,

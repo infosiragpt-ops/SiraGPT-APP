@@ -172,7 +172,7 @@ function rawMediaConfidence(intent) {
  * decisions (tool success/failure, thumbs, regenerate), so a detector that
  * over-fires on some phrasing loses its force over time — and vice versa.
  */
-function decideMediaIntent({ chatId, text, intent = null, hasImageAttachment = false, signature = null, env = process.env } = {}) {
+function decideMediaIntent({ chatId, text, intent = null, hasImageAttachment = false, picture = null, signature = null, env = process.env } = {}) {
   const out = { kind: null, tool: null, action: 'none', force: false, ask: false, question: null, raw: null, calibrated: null, decisionId: null, repaired: false };
   if (!isEnabled(env)) return out;
   try {
@@ -180,7 +180,7 @@ function decideMediaIntent({ chatId, text, intent = null, hasImageAttachment = f
     if (!detected) {
       // eslint-disable-next-line global-require
       const { detectMediaIntents } = require('../agents/media-intent');
-      detected = (detectMediaIntents(String(text || ''), { hasImageAttachment: Boolean(hasImageAttachment) }) || [])[0] || null;
+      detected = (detectMediaIntents(String(text || ''), { hasImageAttachment: Boolean(hasImageAttachment), picture }) || [])[0] || null;
     }
     // A message that only names a picture or a video is about that one, not a
     // request for another: there is nothing to force and nothing to ask.
@@ -193,7 +193,8 @@ function decideMediaIntent({ chatId, text, intent = null, hasImageAttachment = f
     out.calibrated = cal.calibrated;
     out.repaired = Boolean(detected.repaired);
     if (isMediaSteeringEnabled(env)) {
-      if (cal.calibrated >= mediaForceThreshold(env)) {
+      // `picture`: the model of the turn already read the message; nothing to ask.
+      if (cal.calibrated >= mediaForceThreshold(env) || (picture && /^image/.test(detected.kind))) {
         out.action = 'force';
         out.force = true;
       } else if (cal.calibrated >= mediaAskThreshold(env)) {

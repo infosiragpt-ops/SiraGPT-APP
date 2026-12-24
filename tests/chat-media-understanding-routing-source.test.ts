@@ -32,9 +32,9 @@ describe("media-understanding routing (source contract)", () => {
     assert.match(send, /const mediaUnderstandingTurn = !researchCommand && !codingWorkspace\s*&& \(mediaFollowupFiles\.length > 0 \|\| isMediaUnderstandingTurn\(msg, composerFiles\)\);/)
 
     const freePreview = send.indexOf("const activeFreePreviewTool = isFreePlan && !mediaUnderstandingTurn")
-    const videoSticky = send.indexOf("if ((isVideoGenerationActive || chatType === 'video') && !mediaUnderstandingTurn) {")
-    const voice = send.indexOf("if (isVoiceGenerationActive && !mediaUnderstandingTurn) {")
-    const music = send.indexOf("if (isMusicGenerationActive && !mediaUnderstandingTurn) {")
+    const videoSticky = send.indexOf("if ((isVideoGenerationActive || chatType === 'video') && !mediaUnderstandingTurn && !pictureTurn) {")
+    const voice = send.indexOf("if (isVoiceGenerationActive && !mediaUnderstandingTurn && !pictureTurn) {")
+    const music = send.indexOf("if (isMusicGenerationActive && !mediaUnderstandingTurn && !pictureTurn) {")
     const agentLoop = send.indexOf("|| mediaUnderstandingTurn")
     const earlyAgentTask = send.indexOf("await handleAgentTask(msg, filesToSend, { userMessageAlreadyAdded: false, idempotencyKey, queuedSkills, turnRevision, onLaunchReceipt })", agentLoop)
     const classify = send.indexOf("await aiService.classifyIntent(")

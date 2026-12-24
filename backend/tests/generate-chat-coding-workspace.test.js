@@ -154,6 +154,7 @@ async function fixture(testContext, options = {}) {
     createGenerateLogger: () => logger, summarizeGenerateRequest: () => ({}),
     turnFailures: { beginTurn: () => null },
     prisma, streamControllers,
+    requirePaidPlan: require('../src/middleware/require-paid-plan'),
     loadConversationContext: require('../src/services/ai/conversation-context').loadConversationContext,
     ...streamControl,
     ...require('../src/middleware/turn-identity'),

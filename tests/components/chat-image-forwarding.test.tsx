@@ -30,7 +30,10 @@ function compile(code: string) {
 }
 const options = compile("const value = " + between("const imageForward = useImageForward(", "\n  })") + "}")
 const clearBanner = compile("const value = () => {" + between("<ImageReplyBanner\n              target={replyImageTarget}\n              onClear={() => {", "\n              }}") + "}")
-const attachments = compile("const replyTargetSnapshot =" + between("const replyTargetSnapshot =", "// Consume the admitted turn") + "; const value = {filesToSend, imageEditTarget}")
+const repliedPictureFile = compile("const value =" + between("const repliedPictureFile =", "\n} : null;") + "\n} : null")({})
+const queuedReplyTarget = compile("const value =" + between("const queuedReplyTarget =", "\n};") + "\n}")({})
+const attachments = compile("const replyTarget = queuedSend" + between("const replyTarget = queuedSend", ";") +
+  "; const targetVideoDurationSnapshot =" + between("const targetVideoDurationSnapshot =", "// Asked for by name") + "; const value = {filesToSend, imageEditTarget}")
 
 const photo = { id: "picture", fileId: "sun", name: "Sol.png", url: "/synthetic.png", messageId: "msg", chatId: "A" }
 const owner = "owner"
@@ -49,7 +52,7 @@ function setup(streaming: string[] = []) {
   const api = { clearChat: vi.fn(), createNewChat: vi.fn(), addMessage: vi.fn() }
   const resetAllToolsAndConnectors = vi.fn()
   const setUploadedFiles = vi.fn()
-  let snapshot: (queued?: boolean) => any
+  let snapshot: (queued?: object) => any
   let open: (target: string | null) => void
   let complete: () => void
   let switchProfile: () => void
@@ -70,7 +73,7 @@ function setup(streaming: string[] = []) {
     const host = {
       currentChat: chat, currentChatId: id, user, chats: [...chats, foreign], uploadedFiles: files,
       setReplyImageTarget: setReply, replyImageTarget: reply, setTargetVideoDurationSeconds: vi.fn(),
-      setIsVideoGenerationActive: vi.fn(), textareaRef, pendingUrlChatIdRef, consumedUrlChatIdRef,
+      setIsVideoGenerationActive: vi.fn(), setChatType: vi.fn(), withoutVideo: vi.fn(), textareaRef, pendingUrlChatIdRef, consumedUrlChatIdRef,
       agentsHomeHref, conversationIdFromLocation, getUploadSignal: navigation.signal,
       isUploading: false, resetAllToolsAndConnectors, ...api, clearCurrentChat: api.clearChat,
       setUploadedFiles, activeStreamingChatIds: streaming,
@@ -87,7 +90,7 @@ function setup(streaming: string[] = []) {
     }
     busy = () => setFiles([{ id: "other-file" }])
     switchProfile = () => setUser({ id: "peer" })
-    snapshot = (queued = false) => attachments({ queuedSend: queued, replyImageTarget: reply, targetVideoDurationSeconds: null, filesToSend: files })
+    snapshot = (queued?: object) => attachments({ repliedPictureFile, queuedReplyTarget, queuedSend: queued, replyImageTarget: reply, targetVideoDurationSeconds: null, filesToSend: files })
     const control = useImageForward(options(host))
     return <>
       <textarea ref={textareaRef} aria-label="draft" value={text} onChange={e => { setText(e.target.value); draft.save(e.target.value) }} />
@@ -102,7 +105,7 @@ function setup(streaming: string[] = []) {
     switchProfile: () => act(() => switchProfile()), busy: () => act(() => busy()),
     id: () => screen.getByTestId("destination").textContent,
     banner: () => screen.queryByTestId("composer-image-reply-banner"),
-    files: (queued = false) => snapshot(queued), unmount,
+    files: (queued?: object) => snapshot(queued), unmount,
     untouched: () => {
       expect(api.clearChat).not.toHaveBeenCalled()
       expect(api.addMessage).not.toHaveBeenCalled()
@@ -129,7 +132,11 @@ it.each(["new-chat", "pick-chat"] as const)("stages one removable image without 
   expect(ui.banner()).toBeTruthy()
   expect(ui.files().filesToSend.map((file: any) => file.id)).toEqual(["sun"])
   expect(ui.files().imageEditTarget.fileId).toBe("sun")
-  expect(ui.files(true)).toEqual({ filesToSend: [], imageEditTarget: undefined })
+  // A queued message carries its own reply, never the one now on screen.
+  expect(ui.files({ files: [] })).toEqual({ filesToSend: [], imageEditTarget: undefined })
+  const waited = ui.files({ files: [{ id: "moon", url: "/moon.png", name: "Luna.png" }], replyTarget: { fileId: "moon", intent: "edit" } })
+  expect(waited.imageEditTarget).toMatchObject({ fileId: "moon", replyToImage: true })
+  expect(waited.filesToSend.map((file: any) => file.id)).toEqual(["moon"])
   fireEvent.click(screen.getByRole("button", { name: "Cancelar respuesta a imagen" }))
   expect(ui.banner()).toBeNull()
   expect(ui.files()).toEqual({ filesToSend: [], imageEditTarget: undefined })

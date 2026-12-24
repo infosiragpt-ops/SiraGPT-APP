@@ -179,7 +179,7 @@ export function looksLikeExplicitDocumentEdit(prompt: string): boolean {
     .replace(QUOTED_EDIT_TEXT_RE, " ")
     .replace(/\\_/g, "_")
     .replace(/#+\s*/g, " ")
-    .replace(/\S+\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, " ")
+    .replace(/\S{1,200}\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, " ")
   if (cleaned
     .split(/[\n.;]+/)
     .map((clause) => clause.replace(/^\s*(?:(?:el|la|mi|este|esta)\s+)?(?:docx|word|excel|xlsx|pptx|powerpoint|pdf|documento|archivo)\b\s*[,:]?\s*/, "").trim())
@@ -238,7 +238,7 @@ export function fuzzyLooksLikeDocumentEdit(prompt: string): boolean {
   const text = raw
     .replace(/"[^"\n]*"|'[^'\n]*'|“[^”\n]*”|«[^»\n]*»/g, " ")
     .replace(/\\_/g, "_").replace(/#+\s*/g, " ")
-    .replace(/\S+\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, " ")
+    .replace(/\S{1,200}\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, " ")
     .replace(/[^a-z0-9ñ\s]/g, " ").replace(/\s+/g, " ").trim()
   if (!text || FUZZY_READ_ONLY_RE.test(text)) return false
   if (FUZZY_NEW_DOC_RE.test(text)) return false

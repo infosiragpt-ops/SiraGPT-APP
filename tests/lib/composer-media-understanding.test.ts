@@ -96,7 +96,7 @@ describe("isMediaUnderstandingTurn — phrasing × attachment", () => {
       expect(route(phrase, [VIDEO])).toBe("media_task")
     }
     // «dame … audio» used to flip Voz and read the prompt aloud.
-    expect(detectComposerAutoMode("dame la transcripción del audio")?.mode).toBe("voice")
+    expect(detectComposerAutoMode("dame la transcripción del audio")?.mode).not.toBe("voice")
     expect(route("dame la transcripción del audio", [AUDIO])).toBe("media_task")
   })
 

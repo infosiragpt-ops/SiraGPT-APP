@@ -2961,24 +2961,66 @@ Reporte de Luis: «quiero que sea rectángulo par aportada de Facebook» tras un
 
 ## Imágenes solo por texto (added 2026-12-24)
 
-Pedido de Luis tras «de la imagen qie te di cual es la respuesta correcta?», que creó otra imagen: sin selector de
-herramienta de imagen, todo por texto.
-- **Una sola regla** (`backend/src/services/media/media-request.js`, pura; el navegador importa el mismo archivo):
-  `pictureRequest` solo dice que sí cuando el mensaje PIDE una imagen («dibuja…», «crea un gato…», «una foto de…»).
-  «hazme un chiste», «genera una contraseña», «haz una suma» o «resuelve el ejercicio de la imagen» son texto.
-  `recordingRequest` hace lo mismo con video y audio. La usan el compositor, `ai-service`, `media-intent`,
-  `semantic-intent-router`, `universal-task-contract`, el brief y RLCD.
-- **Preguntas sobre una imagen ya mostrada** (`askedPicture` → `message-attachments.resolveChatPictureFileIds`): el
-  modelo elegido la ve otra vez. «mi foto / el ejercicio» prefiere la del usuario; «que creaste», la del asistente.
-- **Sin selector**: el modo «Imágenes» del compositor no existe. Formato, cantidad y calidad salen del texto. El
-  navegador no manda modelo: `active-image-model.js` toma el primer modelo de imagen activo en Admin → Modelos que
-  esté conectado, con saldo y, para editar, que sepa editar. Sin ninguno: 503 `image_model_unavailable`.
-- **Una imagen descrita por sí misma es nueva** aunque el chat ya tenga otra (`image-turn-intent.describesNewPicture`).
+Pedido de Luis tras «de la imagen qie te di cual es la respuesta correcta?» y «crea un excelente que pueda medir mis
+ingresos y gatos», que crearon una imagen: sin selector de herramienta de imagen, todo por texto.
+- **Quién decide**: `media/media-request.js` (pura; el navegador importa el mismo archivo) resuelve lo obvio y
+  `pictureDoubt` dice cuándo hay duda. En la duda se pregunta al modelo que el usuario eligió, con una palabra
+  (`media/picture-judge.js` + `ai/short-answer.js`: un intento, sin razonar, 6 s): `draw | edit | both | about | words`.
+  Sin respuesta decide la regla, y un modelo que falló o tardó descansa 10 min. Un «no» nunca dibuja: dibujar cuesta.
+- **Navegador**: `handleSend` lee el turno con `lib/chat/picture-intent.ts` (`POST /api/ai/intent/picture`; Detener ya
+  funciona y se ve la señal de pensar). `draw`/`edit` → `/api/ai/generate-image`; `about`/`both`/`words` → `/generate`
+  con `pictureIntent`. `Regenerar` y un mensaje en cola de un chat cerrado (`pictureIntent: 'ask'`) los pregunta el
+  servidor. Solo dibuja lo que se leyó ahí. Reintentar una imagen que falló repite el mismo pedido (`imageRequest`).
+  Detener corta también el dibujo en el servidor (`streamId`, `/stop-stream` con scope `image`), y un mensaje que no
+  llegó a salir vuelve al compositor. Una respuesta a una imagen en cola recuerda a cuál y espera a que se abra su chat.
+- **La imagen de la que se habla** (`media/chat-pictures.js`): la respondida, la adjunta o la última de los 6 mensajes
+  anteriores, enviada o dibujada (también dentro de una respuesta: `artifact:<id>`), solo del dueño del chat. Viaja con
+  el mensaje para que el modelo la vea y nunca se guarda como adjunto de la pregunta; a un modelo que no ve imágenes se
+  la lee otro. «¿El muro de la foto cumple este contrato?» lleva la foto y el documento.
+- **¿Cambia la foto o el Word?** (`lib/document-sandbox-routing.ts`): con una foto adjunta o más nueva que el documento
+  del chat, el cambio va a la foto, salvo que el mensaje nombre el documento («el título del word», «el párrafo 3») o
+  la ponga dentro («pon mi logo en el encabezado»).
+- **En el chat**: «crea un cuento y dibújalo» lo hace la herramienta de imagen del bucle (`agents/image-directive.js`),
+  una vez por turno y solo con plan de pago. Dibuja una NUEVA salvo que el mensaje parta de la que hay a la vista
+  (`startsFromPicture`). Si no sale, el texto se entrega con el motivo en palabras (`pictureFailure`; el error del
+  proveedor queda en el log). Un gráfico hecho con código se puede preguntar, no editar con la IA.
+- **Modelo de imagen**: nadie lo elige. `active-image-model.js` toma el primero activo en Admin → Modelos que esté
+  conectado, con saldo y, para editar, que sepa editar; sin saldo, sin saldo para una imagen o retirado por su
+  proveedor, sigue el siguiente. Un modelo nombrado no cambia, y una negativa por contenido no pasa a otro.
+  Sin ninguno: 503 `image_model_unavailable`. Plan gratuito: 402 `UPGRADE_REQUIRED` → `/planes`.
+- **Palabras mal escritas** (`services/meant-words.js`): «crea un excelente que mida mis gastos» es un Excel; una
+  palabra bien usada no se toca. La cantidad («3 logos») se lee en un solo sitio (`pictureCount`).
 - **Matrices con fracciones** (`lib/markdown/roomy-matrices.ts`): KaTeX no deja espacio entre filas; esas matrices
-  usan filas más altas.
-- Tests: `backend/tests/{media-request,active-image-model,chat-earlier-picture-http}.test.js`, casos en
-  `image-turn-intent`, `image-generation-workflow`, `doc-followup-recovery`, `tests/direct-image-and-clarify.test.ts`,
-  `tests/lib/image-followup.test.ts` y `tests/markdown-sanitize.test.ts`.
+  usan filas más altas, y más aún con `\dfrac`.
+- Tests: `backend/tests/{media-request,picture-judge,short-answer,chat-pictures,chat-picture-tools,active-image-model,
+  chat-earlier-picture-http,chat-picture-in-answer-http,react-agent-turn-pictures,meant-words}.test.js`, casos en
+  `image-generation-workflow` e `image-chat-routing`, `tests/lib/{picture-intent,image-followup}.test.ts`,
+  `tests/{direct-image-and-clarify,document-sandbox-client}.test.ts`.
+
+## Mensajes normales después de un archivo (added 2026-12-24)
+
+Tras generar un archivo, o con un documento adjunto, 78 de 79 mensajes normales («hazme un chiste», «crea una
+contraseña segura», «qué cambió en la ley») los tomaba el agente de documentos. `agent-runner/file-work.js` lee la
+primera orden del mensaje:
+- Un cambio («corrige», «agrega», «quita») trabaja sobre el archivo; con un archivo solo generado antes, no si habla
+  de una cuenta, una reunión o la memoria.
+- Algo nuevo es para el archivo solo si es parte de él, otro igual o va dentro. Un resumen, preguntas o ideas se
+  responden en el chat aunque salgan del documento. Un verbo contado («qué cambió», «quién crea») no es una orden.
+- Tests: `backend/tests/agent-runner-file-work.test.js`.
+
+## Escribir sin demora en un chat largo (added 2026-12-24)
+
+Cada tecla volvía a calcular el estilo de toda la conversación: 9,3 s en el motor de Safari y 0,7 s en Chrome lento con
+159 fórmulas; ahora 29 y 94 ms. Las causas, para no repetirlas al tocar `/agentes`:
+- `body:has(…)` o `:has()` en un contenedor de la conversación: `WorkspaceBodyMark` marca el `<body>` en su lugar.
+- `:not(:where(.not-prose *))` busca hacia arriba desde cada elemento de una respuesta. La app no usa `not-prose`;
+  `tailwind.config.js` genera la tipografía sin esa búsqueda.
+- Una variable heredada que cambia al escribir. `--chat-composer-height` se escribe en su único lector y se declara con
+  `@property … inherits: false`.
+- Volver a renderizar el área de mensajes: Radix reescribe su `<style>` y eso recalcula la página. `ChatTranscript` y
+  `ScrollArea` reciben props estables, y un menú cerrado no fija estado en cada tecla.
+- Tests: `tests/composer-typing-restyle-source.test.ts`, `tests/components/{scroll-area-stable-viewport,
+  syncfusion-banner-remover}.test.tsx`.
 
 ## Documentos con GPT 6 Luna y portada en un Word (added 2026-12-23)
 

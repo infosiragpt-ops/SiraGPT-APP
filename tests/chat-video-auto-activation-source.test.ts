@@ -59,7 +59,7 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      /isVideoGenerationActive \|\| chatType === 'video'[\s\S]{0,220}handleVideoGeneration\(msg, collectUploadFileIds\(filesToSend\), filesToSend\)/,
+      /const videoTool = isVideoGenerationActive \|\| chatType === 'video';[\s\S]*?if \(videoTool && !picture\) \{[\s\S]{0,220}handleVideoGeneration\(msg, collectUploadFileIds\(filesToSend\), filesToSend\)/,
       "explicit video mode sends must preserve original attachment objects for image-to-video context"
     )
     assert.match(
@@ -200,9 +200,9 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      // A turn about an attached/last recording is the only exception
-      // (tests/chat-media-understanding-routing-source.test.ts).
-      /if \(isVoiceGenerationActive && !mediaUnderstandingTurn\) \{[\s\S]{0,420}await handleVoiceGeneration\(msg, filesToSend\)/,
+      // Only a turn about a recording (tests/chat-media-understanding-routing-source.test.ts)
+      // or one that asks for a picture goes elsewhere.
+      /if \(isVoiceGenerationActive && !mediaUnderstandingTurn && !pictureTurn\) \{[\s\S]{0,420}await handleVoiceGeneration\(msg, filesToSend\)/,
       "Voice mode sends should bypass normal chat classification and call the deterministic speech artifact path"
     )
   })
@@ -210,7 +210,7 @@ describe("chat video auto-activation source contract", () => {
   it("routes active Music mode to the deterministic music generation path", () => {
     assert.match(
       source,
-      /if \(isMusicGenerationActive && !mediaUnderstandingTurn\) \{[\s\S]{0,420}await handleMusicGeneration\(msg, filesToSend\)/,
+      /if \(isMusicGenerationActive && !mediaUnderstandingTurn && !pictureTurn\) \{[\s\S]{0,420}await handleMusicGeneration\(msg, filesToSend\)/,
       "Music mode sends should bypass normal chat classification and call the deterministic music artifact path"
     )
     assert.doesNotMatch(
@@ -408,12 +408,12 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      /if \(isVideoGenerationActive \|\| chatType === 'video'\) \{[\s\S]{0,220}isGeneratingVideoRef\.current = true;[\s\S]{0,220}isVideoGenerationActiveRef\.current = true;/,
+      /if \(\(isVideoGenerationActive \|\| chatType === 'video'\) && !mediaUnderstandingTurn && !pictureTurn\) \{[\s\S]{0,220}isGeneratingVideoRef\.current = true;[\s\S]{0,220}isVideoGenerationActiveRef\.current = true;/,
       "video mode must be stamped before optimistic setCurrentChat / createNewChat",
     )
     assert.doesNotMatch(
       source,
-      /if \(isVideoGenerationActive \|\| chatType === 'video'\) \{[\s\S]{0,180}setIsVideoGenerationActive\(false\)/,
+      /if \((?:\(isVideoGenerationActive \|\| chatType === 'video'\) && !mediaUnderstandingTurn && !pictureTurn|videoTool && !picture)\) \{[\s\S]{0,180}setIsVideoGenerationActive\(false\)/,
       "the explicit video send path must not clear videoMode",
     )
     assert.match(

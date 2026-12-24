@@ -18,6 +18,8 @@
  * default; it never invents visual content.
  */
 
+const { pictureCount } = require('../media/media-request');
+
 // ── Normalisation (accent + case insensitive, typo-tolerant) ─────────────
 
 function normalizeImageText(text) {
@@ -198,12 +200,13 @@ const REFERENCE_IMAGE_NOUN = '(?:logo|logotipo|foto|fotos|fotografia|imagen|imag
 // into a variation («como esta pero…»); «cómo está vestida» is a question.
 const REFERENCE_CUE_RE = new RegExp([
   `\\bcomo est[ae]s?(?:\\s+${REFERENCE_IMAGE_NOUN})?(?=\\s*(?:$|[,.;:!?]|\\b(?:pero|con|sin|en|y|para|solo|solamente)\\b))`,
-  '\\bigual (?:a|que) est[ae]s?\\b', '\\bparecid[ao]s? a est[ae]s?\\b',
+  `\\bcomo es[ae]s?\\s+${REFERENCE_IMAGE_NOUN}\\b`, `\\bcon (?:es[ae]s?|esos|el mismo|la misma|los mismos|las mismas) ${REFERENCE_IMAGE_NOUN}\\b`,
+  '\\bigual (?:a|que) est?[ae]s?\\b', '\\bparecid[ao]s? a est?[ae]s?\\b',
   `\\b(?:est[ae]s?|es[ae]s?|la|el|mi|mis)\\s+(?:${REFERENCE_IMAGE_NOUN}\\s+)?(?:de|como) referencia\\b`, '\\badjunt[ao]s? (?:de|como) referencia\\b',
   '\\bbasad[ao]s? en (?:est[ae]s?|es[ae]s?|mi|mis)\\b', '\\ba partir de (?:est[ae]s?|es[ae]s?|mi|mis)\\b',
   `\\bcon (?:este|esta|estos|estas|mi|mis) ${REFERENCE_IMAGE_NOUN}\\b`,
-  `\\busando (?:esta|este|la|el|mi)\\b.{0,24}\\b${REFERENCE_IMAGE_NOUN}\\b`,
-  `\\b(?:crea(?:me)?|genera(?:me)?|haz(?:me)?|hag(?:a|ame)|dibuja(?:me)?|disena(?:me)?|elabora(?:me)?|make|create|generate|draw|design)\\b[^.]{0,60}\\b(?:de|con|sobre|desde) (?:este|esta|mi) ${REFERENCE_IMAGE_NOUN}\\b`,
+  `\\busando (?:est?[ae]|la|el|mi)\\b.{0,24}\\b${REFERENCE_IMAGE_NOUN}\\b`,
+  `\\b(?:crea(?:me)?|genera(?:me)?|haz(?:me)?|hag(?:a|ame)|dibuja(?:me)?|disena(?:me)?|elabora(?:me)?|make|create|generate|draw|design)\\b[^.]{0,60}\\b(?:de|con|sobre|desde) (?:est?[ae]|mi) ${REFERENCE_IMAGE_NOUN}\\b`,
   '\\blike this(?:\\s+(?:one|photo|image|picture|logo))?(?=\\s*(?:$|[,.;:!?]|\\b(?:but|with|without|in|and)\\b))', '\\bbased on (?:this|that|the|my)\\b', '\\bas (?:a )?reference\\b',
   '\\bfrom (?:this|my) (?:photo|image|picture|logo)\\b', '\\bwith (?:this|my) (?:logo|photo|image|picture|drawing)\\b',
   '\\b(?:make|create|generate|draw|design)\\b[^.]{0,60}\\b(?:this|my) (?:logo|photo|image|picture|drawing)\\b',
@@ -281,6 +284,11 @@ const PREVIOUS_IMAGE_CLITIC_RE = new RegExp([
 ].join('|'));
 const PREVIOUS_IMAGE_CUE_RE = new RegExp(`${PREVIOUS_IMAGE_EXPLICIT_RE.source}|${PREVIOUS_IMAGE_CLITIC_RE.source}`);
 
+// «el fondo de la imagen anterior», «como la imagen anterior», «con los colores
+// de la que generaste»: it lends something; the picture just sent is the canvas.
+const BORROWS_FROM_PREVIOUS_RE = /\b(?:(?:el |la |los |las )?(?:mism[oa]s? )?(?:fondo|estilo|color(?:es)?|paleta|tipografia|letras?|marco|diseno|formato|luz|iluminacion|pose|ropa|logo|texto|tamano) (?:de|que(?: hay| esta)? en)|como|igual (?:que|a)|parecid[oa]s? a|similar(?:es)? a|al estilo de|(?:in the )?style of|like) (?:la|el|the) (?:(?:ultima|previous|last|earlier) )?(?:(?:imagen|foto|fotografia|ilustracion|dibujo|resultado|image|picture|photo)\b|(?:anterior|de antes|de arriba|que (?:generaste|hiciste|creaste|editaste))\b)/;
+const CHANGES_ITS_PART_RE = /\b(?:cambi|reempla[zc]|quit|sustitu|borr|elimin|corrig|edit|modific|mejor|arregl|change|replace|remove)\w* (?:el |la |los |las |the )?\w+ (?:de|of|in|en) (?:la|el|the) /;
+
 // «la primera imagen», «the second photo»: a specific OTHER image the user
 // selects, never the previous one.
 const ORDINAL_IMAGE_SELECTOR_RE = new RegExp(`\\b(?:la|el|a la|al|en la|de la) (?:primer[ao]|segund[ao]|tercer[ao]|cuart[ao]|quint[ao]|penultim[ao]|otr[ao]) (?:${REFERENCE_IMAGE_NOUN})\\b|\\bthe (?:first|second|third|other) (?:image|picture|photo)\\b`);
@@ -293,7 +301,14 @@ const ORDINAL_IMAGE_SELECTOR_RE = new RegExp(`\\b(?:la|el|a la|al|en la|de la) (
 function detectPreviousImageCue(text, { strict = false } = {}) {
   const norm = canonicalText(text);
   if (!norm || ORDINAL_IMAGE_SELECTOR_RE.test(norm)) return false;
-  return strict ? PREVIOUS_IMAGE_EXPLICIT_RE.test(norm) : PREVIOUS_IMAGE_CUE_RE.test(norm);
+  // With an upload beside it («strict»), «ponle a esta foto el fondo de la
+  // imagen anterior» works on the upload.
+  if (strict) {
+    // «cambia el fondo de la imagen anterior por esta foto» does work on it.
+    const borrowed = CHANGES_ITS_PART_RE.test(norm) ? norm : norm.replace(BORROWS_FROM_PREVIOUS_RE, ' ');
+    return PREVIOUS_IMAGE_EXPLICIT_RE.test(borrowed);
+  }
+  return PREVIOUS_IMAGE_CUE_RE.test(norm);
 }
 
 /**
@@ -412,8 +427,11 @@ function detectImageFrame(text) {
   }
 
   // Full-screen vertical surfaces → tall 9:16.
-  if (/\b(histori(?:a|as)|story|stories|reels?|tiktok|status|shorts?|para movil|formato movil)\b/.test(norm)) {
+  if (/\b(histori(?:a|as)|story|stories|reels?|tiktok|status|shorts?|(?:para|de) (?:el |mi )?(?:movil|celular|telefono)|formato movil)\b/.test(norm)) {
     return { frame: '9:16', orientation: 'portrait' };
+  }
+  if (/\b(?:fondos? de (?:pantalla|escritorio)|wallpapers?)\b/.test(norm) && /\b(?:escritorio|pc|computadora|laptop|monitor|desktop)\b/.test(norm)) {
+    return { frame: '16:9', orientation: 'landscape' };
   }
   // Generic vertical / portrait → 3:4.
   if (/\b(vertical|retrato|portrait|mas alto que ancho)\b/.test(norm)) {
@@ -449,40 +467,10 @@ function toolQualityFor(appQuality) {
 
 // ── Count ─────────────────────────────────────────────────────────────────
 
-const COUNT_WORDS = {
-  un: 1, uno: 1, una: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5,
-  one: 1, two: 2, three: 3, four: 4, five: 5,
-};
-
-function wordToCount(token) {
-  if (token == null) return null;
-  const t = String(token).trim();
-  if (/^\d+$/.test(t)) return parseInt(t, 10);
-  return Object.prototype.hasOwnProperty.call(COUNT_WORDS, t) ? COUNT_WORDS[t] : null;
-}
-
-/**
- * How many images the user asked for (2..5), or null when unspecified or
- * singular ("una imagen" states no plurality).
- * Understands "3 imágenes", "tres fotos", "un par de imágenes" (=2) and
- * "varias imágenes" (=3).
- */
+/** How many images the user asked for (2..5), or null when unspecified or singular. */
 function detectImageCount(text) {
-  const norm = canonicalText(text);
-  if (!norm) return null;
-  const hasImageNoun = /\b(imagen(?:es)?|fotos?|fotografias?|ilustraciones?|images?|pictures?|versiones?|variaciones?|opciones?)\b/.test(norm);
-  if (!hasImageNoun) return null;
-
-  const explicit = norm.match(/\b(\d+|un|uno|una|dos|tres|cuatro|cinco|one|two|three|four|five)\s*(?:imagen(?:es)?|fotos?|fotografias?|ilustraciones?|images?|pictures?|versiones?|variaciones?|opciones?)\b/);
-  if (explicit) {
-    const n = wordToCount(explicit[1]);
-    // A singular ("una imagen") states no plurality — only counts above 1
-    // drive multi-image behaviour.
-    if (n != null && n > 1) return Math.min(5, Math.max(2, Math.round(n)));
-  }
-  if (/\b(un par|una pareja)(?: de)?\b/.test(norm)) return 2;
-  if (/\b(varias|varios|algunas|algunos|diferentes|distintas|distintos|multiples)\b/.test(norm)) return 3;
-  return null;
+  const count = pictureCount(fixKnownTypos(text));
+  return count && Math.min(5, count);
 }
 
 // ── Style + image type ────────────────────────────────────────────────────

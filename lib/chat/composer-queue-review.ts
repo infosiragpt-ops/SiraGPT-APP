@@ -6,7 +6,7 @@ export function revision(row: Item) {
   // selected version is part of the intent, even with no visible attachment.
   return JSON.stringify([row.ownerId, row.id, row.chatId, row.idempotencyKey, row.msg, row.files, row.choices,
     row.tabLease, row.createdAt, row.paused, row.dispatching, row.launch !== undefined, row.launch,
-    ...(row.documentEditTarget ? [row.documentEditTarget] : [])])
+    ...(row.documentEditTarget || row.replyTarget ? [row.documentEditTarget] : []), ...(row.replyTarget ? [row.replyTarget] : [])])
 }
 
 const digest = (version: string) => sha256(new TextEncoder().encode(version).buffer)

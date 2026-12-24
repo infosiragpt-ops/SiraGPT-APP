@@ -11,9 +11,8 @@ import { createContext, useContext, useState, useCallback, useEffect, useMemo, u
 import { useAuth } from "./auth-context-integrated"
 import { createUploadNavigation, type UploadSignal } from "@/hooks/use-composer-uploads"
 import { authSessionSignal } from "./authenticated-fetch"
-import { apiClient, type AIUsagePayload, type ClarifyOptionsPayload, type PersistedTurnRead, type RequestBriefPayload } from "./api"
+import { apiClient, type AIUsagePayload, type ClarifyOptionsPayload, type PersistedTurnRead, type PictureIntent, type RequestBriefPayload } from "./api"
 import { resolveVideoReferenceUrls } from "./chat/video-references"
-import { shouldRecoverImageGenerationViaPolling } from "./image-generation-recovery"
 import { pollPersistedAssistantTurn, shouldRecoverPersistedGenerate } from "./recover-persisted-turn"
 import { appendActivity, finalizeActivity, type ActivityEvent, type ActivityStep } from "./chat/activity-log"
 import { shouldPollPersistedTurnOnStreamClose } from "./generate-stream-complete"
@@ -793,11 +792,13 @@ interface AddMessageOptions {
   /** «Búsqueda web» chip on a non-academic ask: the turn searches the web
       before answering, whatever the wording. */
   webSearchMode?: 'dedicated'
+  /** What the picked model said the message wants with a picture (lib/chat/picture-intent). */
+  pictureIntent?: PictureIntent | "ask"
   /** Agent Skills picked in the composer («+ → Skills») for this turn. */
   skills?: string[]
 }
 interface NewChatOptions extends Pick<AddMessageOptions, "answerOnly" | "accessRevision" | "codingWorkspace" | "workspaceMode" | "idempotencyKey" | "fromComposerQueue" |
-  "pinnedAppIds" | "imageModel" | "imageProvider" | "imageQuality" | "webSearchMode" | "skills"> {
+  "pinnedAppIds" | "imageModel" | "imageProvider" | "imageQuality" | "webSearchMode" | "pictureIntent" | "skills"> {
   skipInitialProcessing?: boolean
   /** Background creation must not navigate away from a different chat. */
   shouldSelect?: () => boolean
@@ -1652,6 +1653,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               ? { pinnedAppIds: options.pinnedAppIds.slice(0, 4) }
               : {}),
             ...(options?.webSearchMode === 'dedicated' ? { webSearchMode: 'dedicated' } : {}),
+            ...(options?.pictureIntent ? { pictureIntent: options.pictureIntent } : {}),
             ...(Array.isArray(options?.skills) && options.skills.length
               ? { skills: options.skills.slice(0, 3) }
               : {}),
@@ -3065,8 +3067,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       if (options?.skipInitialProcessing && options.shouldSelect && !options.shouldSelect()) return newChat;
       // A first turn still belongs to its original chat after navigation.
       // Only the exact temporary conversation can take over the composer.
-      const optimistic = type === 'text' && !options?.skipInitialProcessing &&
-        Boolean(options?.temporaryChatId?.startsWith('temp-chat-'))
+      const optimistic = type === 'text' && Boolean(options?.temporaryChatId?.startsWith('temp-chat-'))
       const background = optimistic && latestSelectedChatIdRef.current !== options?.temporaryChatId
       if (background) {
         options?.onCreated?.(newChat.id, true)
@@ -3080,39 +3081,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       if (initialContent && !options?.skipInitialProcessing) {
         try {
           switch (type) {
-            case 'image':
-              await handleNewChatWithPlaceholder(newChat, initialContent, '[GENERATING_IMAGE]', uploadedFiles);
-
-              const imageGenerationPayload = { prompt: initialContent, chatId: newChat.id };
-              if (initialFiles && initialFiles.length > 0) {
-                (imageGenerationPayload as any).fileId = resolveAttachmentId(initialFiles[0]);
-              }
-              {
-                const imageRequestStartedAt = Date.now();
-                try {
-                  await apiClient.generateImage(imageGenerationPayload);
-                } catch (genError: any) {
-                  const elapsed = Date.now() - imageRequestStartedAt;
-                  // El edge proxy de la Reserved VM corta la conexión a los
-                  // ~30s mientras el backend sigue generando y persiste la
-                  // imagen en el chat; en ese caso sondeamos hasta que aparezca
-                  // y recargamos el chat. Cualquier otro error se propaga.
-                  const connectionCut = shouldRecoverImageGenerationViaPolling(genError, imageRequestStartedAt, {
-                    nowMs: imageRequestStartedAt + elapsed,
-                  });
-                  if (!connectionCut) {
-                    throw genError;
-                  }
-                  const outcome = await apiClient.waitForGeneratedImage(newChat.id, imageRequestStartedAt);
-                  if (outcome === 'timeout') {
-                    throw genError;
-                  }
-                  // 'image' o 'error' ya quedaron persistidos en el chat;
-                  // recargamos para que el usuario vea la imagen o el aviso.
-                  await selectChat(newChat.id);
-                }
-              }
-              break;
             case 'video':
               await addVideoMessage(initialContent, [], newChat);
               break;
@@ -3186,7 +3154,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                 preserveComposerAttachments: optimistic,
                 answerOnly: options?.answerOnly, accessRevision: options?.accessRevision, workspaceMode: options?.workspaceMode,
                 codingWorkspace: options?.codingWorkspace, pinnedAppIds: options?.pinnedAppIds, idempotencyKey: options?.idempotencyKey,
-                fromComposerQueue: options?.fromComposerQueue, imageModel: options?.imageModel, imageProvider: options?.imageProvider,
+                fromComposerQueue: options?.fromComposerQueue, pictureIntent: options?.pictureIntent, imageModel: options?.imageModel, imageProvider: options?.imageProvider,
                 imageQuality: options?.imageQuality, webSearchMode: options?.webSearchMode, skills: options?.skills,
               });
               if (options?.fromComposerQueue && !delivered) return

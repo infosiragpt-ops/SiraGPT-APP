@@ -207,7 +207,6 @@ const ALLOWED_EVENTS = new Set([
   'filters.pre_hook_failed',
   'history.files_parse_failed',
   'history.image_added',
-  'history.image_missing',
   'history.image_processing_failed',
   'history.load_failed',
   'idempotency.active_turn_replayed',

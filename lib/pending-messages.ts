@@ -92,6 +92,7 @@ export interface PendingAIRequestEnvelope {
   enableWebGrounding?: boolean
   webGroundingQuery?: string
   webSearchMode?: string
+  pictureIntent?: string
   mentionedApps?: string[]
   /** Persistent app pins — replayed on every turn of the conversation. */
   pinnedAppIds?: string[]

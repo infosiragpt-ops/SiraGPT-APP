@@ -39,7 +39,8 @@ function restore(item: Item, review: boolean): Item {
 function sameSelection(a: Item, b: Item) {
   return JSON.stringify(a.files) === JSON.stringify(b.files) &&
     JSON.stringify(a.choices) === JSON.stringify(b.choices) &&
-    JSON.stringify(a.documentEditTarget) === JSON.stringify(b.documentEditTarget)
+    JSON.stringify(a.documentEditTarget) === JSON.stringify(b.documentEditTarget) &&
+    JSON.stringify(a.replyTarget) === JSON.stringify(b.replyTarget)
 }
 
 // Older lists can reuse a display ID. A Map keyed by that ID would hide

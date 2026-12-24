@@ -38,7 +38,9 @@ describe("chat composer input robustness", () => {
   })
 
   it("merges 'Editar última' with the in-progress draft instead of overwriting it", () => {
-    assert.match(source, /const nextInput = currentDraft\.trim\(\) \? `\$\{item\.msg\}\\n\\n\$\{currentDraft\}` : item\.msg;/)
+    assert.match(source, /const nextInput = text && draft\.trim\(\) \? `\$\{text\}\\n\\n\$\{draft\}` : text \|\| draft;/)
+    // A reply to a picture goes back as a reply, not as one more attachment.
+    assert.match(source, /if \(reply\) setReplyImageTarget\(reply\);\s*returnToComposer\(item\.msg, \(item\.files \|\| \[\]\)\.filter\(/)
   })
 
   it("treats an Office cell rendition as a text paste and does not echo copied file names", () => {

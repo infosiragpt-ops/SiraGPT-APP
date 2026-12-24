@@ -525,9 +525,11 @@ function isReportedToolFailure(result) {
 function estimateMessagesChars(messages) {
   if (!Array.isArray(messages)) return 0;
   let total = 0;
+  // A picture costs the model a fixed amount, not the length of its base64.
+  const withoutPixels = (key, value) => (key === 'image_url' ? undefined : value);
   for (const m of messages) {
     try {
-      total += JSON.stringify(m).length;
+      total += JSON.stringify(m, withoutPixels).length;
     } catch {
       total += String(m && m.content ? m.content : '').length;
     }
@@ -977,6 +979,8 @@ function sanitizeFinalAnswerDiagnostics(answer) {
 async function run(openai, opts) {
   const {
     query,
+    // image_url parts of the pictures the question is about, for a model that sees them.
+    images = [],
     tools,
     maxSteps = DEFAULT_MAX_STEPS,
     maxRuntimeMs = DEFAULT_MAX_RUNTIME_MS,
@@ -1174,7 +1178,8 @@ async function run(openai, opts) {
         + (extraSystem ? `\n\n${extraSystem}` : '')
         + (promptedBlock ? `\n\n${promptedBlock}` : ''),
     },
-    { role: 'user',   content: query },
+    // The pictures of the turn, when the model sees them.
+    { role: 'user', content: images.length ? [{ type: 'text', text: query }, ...images] : query },
   ];
 
   const steps = [];
@@ -1331,7 +1336,8 @@ async function run(openai, opts) {
     v: 2,
     stepsCompleted,
     savedAt: new Date().toISOString(),
-    messages: messages.filter((m) => m && m.role !== 'system'),
+    messages: messages.filter((m) => m && m.role !== 'system')
+      .map((m) => (images.length && m.role === 'user' && Array.isArray(m.content) ? { ...m, content: query } : m)),
     steps: steps.map((s) => ({
       step: s.step,
       thought: typeof s.thought === 'string' ? s.thought.slice(0, 500) : '',

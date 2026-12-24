@@ -1303,6 +1303,34 @@ describe('ChatProvider: one retry path per failed turn', () => {
     },
   )
 
+  it.each(['live', 'other', 'home'] as const)(
+    'the chat of a first picture never drags the person along, and takes what was queued for it (%s)', async scenario => {
+      await mount()
+      const temporaryChatId = 'temp-chat-picture'
+      const request = Promise.withResolvers<any>()
+      const onCreated = vi.fn()
+      const created = { ...CHAT, id: 'real-picture' }
+      apiClientMock.createChat = vi.fn(() => request.promise)
+      await act(async () => { probe.ctx.setCurrentChat({ ...CHAT, id: temporaryChatId }) })
+      let first!: Promise<any>
+      await act(async () => {
+        first = probe.ctx.createNewChat('text', 'dibuja un gato', undefined, { skipInitialProcessing: true, temporaryChatId, onCreated })
+      })
+      const next = scenario === 'home' ? null : 'another'
+      const file = { id: 'draft-file', name: 'próximo.xlsx' }
+      await act(async () => {
+        if (scenario !== 'live') probe.ctx.setCurrentChat(next ? { ...CHAT, id: next } : null)
+        probe.ctx.setUploadedFiles([file])
+      })
+      await act(async () => { request.resolve({ chat: created }); await first })
+      expect((await first).id).toBe(created.id)
+      expect(probe.ctx.currentChat?.id ?? null).toBe(scenario === 'live' ? created.id : next)
+      expect(probe.ctx.uploadedFiles).toEqual([file])
+      expect(onCreated.mock.calls).toEqual([scenario === 'live' ? [created.id] : [created.id, true]])
+      expect(streamCalls).toHaveLength(0)
+    },
+  )
+
   it.each(['empty', 'partial', 'full-store', 'stop', '401'] as const)(
     'an accepted ordinary stream is read-only before any tool event (%s)', async mode => {
       const view = await mount()

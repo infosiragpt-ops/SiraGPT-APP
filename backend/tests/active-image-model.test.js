@@ -5,7 +5,7 @@
 const { test, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { activeImageModel } = require('../src/services/media/active-image-model');
+const { activeImageModel, imageModelForTurn, nextImageModel, _resting } = require('../src/services/media/active-image-model');
 const billing = require('../src/services/ai/billing-failover');
 
 const KEYS = { OpenAI: 'OPENAI_API_KEY', Fal: 'FAL_KEY', OpenRouter: 'OPENROUTER_API_KEY', xAI: 'XAI_API_KEY' };
@@ -19,7 +19,7 @@ const ROWS = [
 ].map((row, index) => ({ id: `m${index}`, isActive: true, ...row }));
 
 const saved = {};
-beforeEach(() => { for (const key of CLEARED) { saved[key] = process.env[key]; delete process.env[key]; } });
+beforeEach(() => { _resting.clear(); for (const key of CLEARED) { saved[key] = process.env[key]; delete process.env[key]; } });
 afterEach(() => { for (const key of CLEARED) { if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key]; } });
 
 const connect = (...providers) => { for (const provider of providers) process.env[KEYS[provider]] = `test-${provider}-key-000000000000`; };
@@ -61,4 +61,51 @@ test('a catalog without image models has no answer', async () => {
   connect('OpenAI');
   assert.equal(await pick({}, []), null);
   assert.equal(await pick({}, ROWS.slice(0, 1)), null);
+});
+
+const refused = (error) => ({ ok: false, error, attempts: [{ error }] });
+const options = (rest = {}) => ({ prisma: { aiModel: { findMany: async () => ROWS } }, ...rest });
+const SCHNELL = { model: 'fal-ai/flux/schnell', provider: 'Fal' };
+
+test('the provider without credit, key or permission gives way to the next one, and rests', async () => {
+  connect('Fal', 'OpenAI', 'OpenRouter');
+  try {
+    assert.equal((await nextImageModel(SCHNELL, refused('403 User is locked. Reason: Exhausted balance.'), options())).model, 'gpt-image-2');
+    assert.equal(await pick(), 'gpt-image-2');
+    assert.equal((await nextImageModel({ model: 'gpt-image-2', provider: 'OpenAI' }, refused('401 Incorrect API key provided'), options({ editing: true }))).model, 'google/gemini-3.1-flash-image-preview');
+    assert.equal(await nextImageModel({ model: 'google/gemini-3.1-flash-image-preview', provider: 'OpenRouter' }, refused('402 Insufficient credits'), options()), null, 'nobody is left');
+  } finally { billing.__resetForTests(); }
+});
+
+test('another model does not cure a slow provider or a refusal of the words', async () => {
+  connect('Fal', 'OpenAI');
+  for (const error of ['The operation was aborted due to timeout', '400 rejected by the safety system', '403 The input was flagged by moderation', '500 Internal error', '429 Too many requests']) {
+    assert.equal(await nextImageModel(SCHNELL, refused(error), options()), null, error);
+  }
+  assert.equal(await pick(), 'fal-ai/flux/schnell');
+});
+
+test('a model that its provider retired gives way to the next one', async () => {
+  for (const error of ['404 The model `flux/schnell` does not exist', '400 This model has been deprecated and is no longer available', '404 No endpoints found for this model']) {
+    _resting.clear();
+    connect('Fal', 'OpenAI');
+    assert.equal((await nextImageModel(SCHNELL, refused(error), options())).model, 'gpt-image-2', error);
+    assert.equal(await pick(), 'gpt-image-2', 'the next picture goes straight to it');
+  }
+});
+
+test('a balance too small for a picture gives way to the next model, and the chat keeps its provider', async () => {
+  connect('OpenRouter', 'OpenAI');
+  const low = refused('402 This request requires more credits, or fewer max_tokens. You requested up to 32768 tokens, but can only afford 3200.');
+  assert.equal((await nextImageModel({ model: 'google/gemini-3.1-flash-image-preview', provider: 'OpenRouter' }, low, options())).model, 'gpt-image-2');
+  assert.equal(billing.isOutOfCredit('openrouter'), false);
+});
+
+test('an unreachable catalog has no model instead of an error', async () => {
+  const sync = require('../src/services/model-sync-service');
+  const { ensureStaticCatalogModels } = sync;
+  sync.ensureStaticCatalogModels = async () => { throw new Error('db'); };
+  try {
+    assert.equal(await imageModelForTurn({ prisma: { aiModel: { findMany: async () => [] } } }), null);
+  } finally { sync.ensureStaticCatalogModels = ensureStaticCatalogModels; }
 });

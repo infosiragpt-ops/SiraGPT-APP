@@ -34,7 +34,7 @@ describe("chat agent-task concurrency contract", () => {
     assert.doesNotMatch(stopHandler, /const taskId = scopedTaskId \|\| fallbackTaskId/)
     assert.match(stopHandler, /if \(scopedTaskId && targetChatId && scopedController\)/)
     assert.match(stopHandler, /else if \(!targetChatId && searchAbortControllerRef\.current\)/)
-    assert.match(stopHandler, /imageController === scopedController/)
+    assert.match(stopHandler, /const imageJob = targetChatId \? imageJobsRef\.current\.get\(targetChatId\) : undefined;/)
     assert.match(stopHandler, /voiceController === scopedController/)
     assert.match(stopHandler, /musicController === scopedController/)
     assert.match(stopHandler, /videoController === scopedController/)

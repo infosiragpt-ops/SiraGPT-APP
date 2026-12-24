@@ -3,7 +3,7 @@
 // These are process-local handles. The separately signed replay cursor and
 // the durable turn identity never grant access to an abort controller.
 const { normalizeTurnIdentifier } = require('../../utils/turn-identifier');
-const STREAM_SCOPES = Object.freeze(['chat', 'document', 'webdev']);
+const STREAM_SCOPES = Object.freeze(['chat', 'document', 'webdev', 'image']);
 
 function streamControlKey(userId, streamId, chatId, scope = 'chat') {
   const stream = normalizeTurnIdentifier(streamId);

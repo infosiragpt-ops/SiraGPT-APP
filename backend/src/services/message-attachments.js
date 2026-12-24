@@ -4,6 +4,7 @@ const ocrEngine = require('./ocr-engine');
 const outputFormat = require('./output-format-contract');
 const { cleanExtractedDocumentText } = require('./document-report-scaffolding');
 const { queryFocusedExcerpt } = require('./rag/document-retrieval');
+const { wantsPicture } = require('./media/media-request');
 const {
   MAX_SIMULTANEOUS_DOCUMENTS,
 } = require('../config/document-batch-limits');
@@ -875,12 +876,13 @@ function looksLikeDocumentFollowupQuestion(text) {
 }
 
 // Earlier IMAGES are only re-used when the message is actually about them
-// («la imagen», «la foto», «el ejercicio de arriba», «resuélvelo»).
+// («la imagen», «la foto», «el ejercicio de arriba», «resuélvelo»), not when
+// it asks for one («crea un afiche con una foto de un volcán»).
 const IMAGE_REFERENCE_RE = /\b(imagen(es)?|foto(s|graf[ií]a)?|captura|screenshot|pantallazo|dibujo|gr[aá]fico|diagrama|ejercicio|problema|ecuaci[oó]n|f[oó]rmula|la de arriba|el de arriba|anterior)\b|\bresu[eé]lve(lo|la|los|las)\b|\b(image|photo|picture)\b/i;
 
 function looksLikeImageFollowupQuestion(text) {
   const raw = String(text || '').trim().toLowerCase();
-  if (!raw || raw.length > 400) return false;
+  if (!raw || raw.length > 400 || wantsPicture(raw)) return false;
   return IMAGE_REFERENCE_RE.test(raw);
 }
 
@@ -928,35 +930,6 @@ async function resolveChatDocumentFileIds(prisma, {
   const allowed = new Set(rows.filter(isReadableFileCandidate).map((row) => row.id));
   // Preserve recency order (messages are newest-first, so `unique` is too).
   return unique.filter((id) => allowed.has(id)).slice(0, MAX_SIMULTANEOUS_DOCUMENTS);
-}
-
-/**
- * The pictures a question is about (media-request `askedPicture`): those of the
- * latest message that carries any, of the last three when it means several.
- * `from` looks at the user's or at the ones drawn here first: «de la imagen que
- * te di» is not about the picture the chat drew in between. «Explica la imagen 3»
- * after a newer document is about that document: none here.
- */
-async function resolveChatPictureFileIds(prisma, { userId, chatId, from = null, several = false } = {}) {
-  if (!userId || !chatId || !prisma?.chat?.findFirst || !prisma.message?.findMany) return [];
-  const { isImageEntry, fileList } = require('./media/image-followup-context')._internal;
-  try {
-    const chat = await prisma.chat.findFirst({ where: { id: String(chatId), userId }, select: { id: true } });
-    if (!chat) return [];
-    const messages = await prisma.message.findMany({
-      where: { chatId: chat.id, deletedAt: null },
-      orderBy: { timestamp: 'desc' },
-      take: 60,
-      select: { role: true, files: true },
-    });
-    const carriers = messages
-      .map((message) => ({ role: message.role, files: fileList(message), ids: extractFileIdsFromMessageFiles(fileList(message).filter(isImageEntry)) }))
-      .filter(({ role, files, ids }) => ids.length || (role === 'USER' && files.length));
-    if (!from && !carriers[0]?.ids.length) return [];
-    const shown = carriers.filter(({ ids }) => ids.length);
-    const named = shown.filter(({ role }) => role === from);
-    return uniqueFileIds((named.length ? named : shown).slice(0, several ? 3 : 1).flatMap(({ ids }) => ids));
-  } catch { return []; }
 }
 
 // Only the columns serializeAttachmentRows reads: the chat-history snapshot
@@ -1651,7 +1624,6 @@ module.exports = {
   looksLikeImageFollowupQuestion,
   requestedParagraphCount,
   resolveChatDocumentFileIds,
-  resolveChatPictureFileIds,
   resolveStoredFilePath,
   resolveTranscriptionFileIds,
   serializeMessageAttachments,

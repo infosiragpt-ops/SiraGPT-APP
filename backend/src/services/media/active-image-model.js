@@ -17,6 +17,15 @@ const ACTIVE_ROWS = {
   select: { id: true, name: true, provider: true, type: true, isActive: true },
   orderBy: { createdAt: 'asc' },
 };
+const NO_MODEL = {
+  code: 'image_model_unavailable',
+  error: 'No hay un modelo de imagen activo en este momento. Inténtalo más tarde.',
+};
+const REST_MS = 10 * 60_000;
+// Another try cannot cure these; a provider that is slow or refuses the
+// words of one picture is not one of them.
+const REFUSALS = new Set(['billing', 'auth', 'forbidden', 'unconfigured']);
+const resting = new Map();
 
 /** The active image rows of the catalog, in its order. */
 async function activeImageRows(prisma, plan) {
@@ -33,29 +42,69 @@ async function activeImageRows(prisma, plan) {
   });
 }
 
+/** Where a catalog row runs: a slug of the catalog runs on OpenRouter, whatever family it belongs to. */
+function runsOn({ provider, name }) {
+  const { resolveGenerateProvider } = require('../ai/provider-inference');
+  return require('./image-model-capabilities').engineProviderForModel(resolveGenerateProvider(provider, name), name);
+}
+
+async function imageModels({ prisma, editing = false, background, plan } = {}) {
+  const { imageModelCapabilities } = require('./image-model-capabilities');
+  const { isOutOfCredit } = require('../ai/billing-failover');
+  const engine = require('./image-engine');
+  const rows = (await activeImageRows(prisma, plan)).map((row) => {
+    const provider = runsOn(row);
+    return {
+      model: row.name,
+      provider: row.provider,
+      able: !editing || (imageModelCapabilities(row)?.imageEdit === true
+        && (!background || engine.canEditImage({ model: row.name, provider, background }))),
+      ready: engine.isProviderConfigured(provider) && !isOutOfCredit(provider) && !(resting.get(row.name) > Date.now()),
+    };
+  });
+  const rank = ({ able, ready }) => (ready ? 0 : 2) + (able ? 0 : 1);
+  return rows.sort((a, b) => rank(a) - rank(b));
+}
+
 /**
  * @param {{ prisma: object, editing?: boolean, background?: 'transparent', plan?: string }} options
  * @returns {Promise<{ model: string, provider: string } | null>} null without an active image model
  */
-async function activeImageModel({ prisma, editing = false, background, plan } = {}) {
-  const { imageModelCapabilities, engineProviderForModel } = require('./image-model-capabilities');
-  const { resolveGenerateProvider } = require('../ai/provider-inference');
-  const { isOutOfCredit } = require('../ai/billing-failover');
-  const engine = require('./image-engine');
-  const rows = (await activeImageRows(prisma, plan)).map((row) => {
-    const provider = resolveGenerateProvider(row.provider, row.name);
-    const runsOn = engineProviderForModel(provider, row.name);
-    return {
-      model: row.name,
-      provider: row.provider,
-      edits: imageModelCapabilities(row)?.imageEdit === true
-        && (!background || engine.canEditImage({ model: row.name, provider: runsOn, background })),
-      ready: engine.isProviderConfigured(runsOn) && !isOutOfCredit(provider),
-    };
-  });
-  const able = editing ? rows.filter((row) => row.edits) : rows;
-  const choice = able.find((row) => row.ready) || rows.find((row) => row.ready) || able[0] || rows[0];
+async function activeImageModel(options) {
+  const [choice] = await imageModels(options);
   return choice ? { model: choice.model, provider: choice.provider } : null;
 }
 
-module.exports = { activeImageModel };
+/** The same, for a new installation too: its catalog has no rows until somebody lists them. */
+async function imageModelForTurn(options) {
+  const active = await activeImageModel(options);
+  if (active) return active;
+  const sync = require('../model-sync-service');
+  await sync.ensureStaticCatalogModels({ types: ['IMAGE'], maxAgeMs: sync.STATIC_CATALOG_MEMO_MS }).catch(() => null);
+  return activeImageModel(options);
+}
+
+/**
+ * The model that takes over when the provider of another one has no credit,
+ * rejects the key, forbids the model or no longer has it: nobody chose that
+ * model, so the picture does not depend on it. It rests meanwhile.
+ *
+ * @param {{ model: string, provider: string }} failed
+ * @param {{ attempts?: object[], message?: string }} failure what the image engine returned or threw
+ * @returns {Promise<{ model: string, provider: string } | null>} null when another model would not help, or none is left
+ */
+async function nextImageModel(failed, failure, options) {
+  const { imageFailureCause, isImageBillingError, isImageModelGone } = require('../image-error-classifier');
+  const cause = imageFailureCause(failure);
+  const gone = isImageModelGone(failure);
+  if (!REFUSALS.has(cause) && !gone) return null;
+  if (gone) console.warn(`[images] ${failed.provider}/${failed.model} no longer exists at its provider: turn it off in Admin → Modelos`);
+  resting.set(failed.model, Date.now() + REST_MS);
+  // The credit is the account's: every model of that provider is out of it.
+  // (With a little left, a text answer can still be paid.)
+  if (isImageBillingError(failure)) require('../ai/billing-failover').markOutOfCredit(runsOn({ provider: failed.provider, name: failed.model }), failure);
+  const next = (await imageModels(options)).find(({ model, able, ready }) => able && ready && model !== failed.model);
+  return next ? { model: next.model, provider: next.provider } : null;
+}
+
+module.exports = { activeImageModel, imageModelForTurn, nextImageModel, NO_MODEL, _resting: resting };

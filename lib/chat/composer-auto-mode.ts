@@ -26,6 +26,7 @@ import {
 import { isAudioComposerFile, isMediaUnderstandingTurn, isVideoComposerFile } from "@/lib/chat/composer-files"
 import { detectDocumentChatFormat } from "@/lib/document-chat-request"
 import { currentPageFind, permittedWebInstruction } from "../../backend/src/services/computer/web-search-directive"
+import { pictureCount, recordingRequest } from "../../backend/src/services/media/media-request"
 
 export type ComposerAutoMode = "image" | "video" | "music" | "voice" | "web_search" | "docx" | "xlsx" | "pptx"
 
@@ -81,16 +82,9 @@ const DOC_CREATE_RE =
 const DOC_FORMAT_QUESTION_RE =
   /\b(?:que dice|cual es|cuantas? (?:paginas?|filas?|columnas?|hojas?|diapositivas?)|resume\w*|explica\w*|analiza\w*|revisa\w*|corrige\w*|traduce\w*|lee\w*)\b[^.?!]{0,40}\b(?:el|la|este|esta|mi|del|de la)\b[^.?!]{0,20}\b(?:word|docx?|excel|xlsx?|ppt|pptx|presentaci[oó]n|documento|archivo|adjunto)\b/i
 
-const IMAGE_COUNT_RE = /\b(\d{1,2}|dos|tres|cuatro|cinco|seis)\s+(?:imagenes|imágenes|fotos|ilustraciones|versiones|variantes|variaciones|opciones|images|pictures|versions)\b/i
-const NUMBER_WORDS: Record<string, number> = { dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6 }
-
-function extractImageCount(normalized: string): number | null {
-  const m = normalized.match(IMAGE_COUNT_RE)
-  if (!m) return null
-  const raw = m[1]
-  const n = NUMBER_WORDS[raw] || Number(raw)
-  if (!Number.isFinite(n) || n < 1) return null
-  return Math.min(4, Math.max(1, n))
+function extractImageCount(text: string): number | null {
+  const count = pictureCount(text)
+  return count && Math.min(5, count)
 }
 
 function extractImageAspectRatio(normalized: string): string | null {
@@ -112,7 +106,7 @@ function extractImageQuality(normalized: string): string | null {
 /** What the words say about a picture; the server decides what they leave out. */
 export function imageSettingsFromText(text: string): Pick<ComposerAutoSettings, "imageAspectRatio" | "imageCount" | "imageQuality"> {
   const normalized = normalize(text)
-  const imageCount = extractImageCount(normalized)
+  const imageCount = extractImageCount(text)
   const imageAspectRatio = extractImageAspectRatio(normalized)
   const imageQuality = extractImageQuality(normalized)
   return {
@@ -175,6 +169,19 @@ export function detectComposerAutoMode(input: string, ctx: ComposerAutoContext =
   // video is never their input, so it never switches them on.
   const attachedMedia = hasMediaAttachment(ctx)
 
+  // Image: a picture is asked for and nothing else ("crea un burro", "una foto
+  // de una banda tocando música"). Nothing switches on: the send makes it.
+  if (isPictureRequest(raw)) {
+    // An attached document + "crea una imagen" usually means "based on this" — still image.
+    return {
+      mode: "image",
+      confidence: attachedImage ? "medium" : "high",
+      settings: imageSettingsFromText(raw),
+      cleanedPrompt: raw.trim(),
+      reason: attachedImage ? "image-edit-or-create" : "image-create",
+    }
+  }
+
   // Video (existing contract: same helper the typing effect already uses).
   if (shouldAutoActivateVideoGeneration(raw) && !MUSIC_FALSE_POSITIVE_RE.test(normalized) && !attachedMedia) {
     const settings: ComposerAutoSettings = {}
@@ -189,8 +196,10 @@ export function detectComposerAutoMode(input: string, ctx: ComposerAutoContext =
     return { mode: "video", confidence: "high", settings, cleanedPrompt: raw.trim(), reason: "video-create" }
   }
 
+  // «crea una app de música», «un resumen del audio»: neither asks for one.
+  const recording = recordingRequest(raw)
   // Music before voice: "una canción con voz" is a song.
-  if (ROUTING_PATTERNS.musicGeneration.test(normalized) && !MUSIC_FALSE_POSITIVE_RE.test(normalized)) {
+  if (recording && ROUTING_PATTERNS.musicGeneration.test(normalized) && !MUSIC_FALSE_POSITIVE_RE.test(normalized)) {
     const settings: ComposerAutoSettings = {}
     const duration = extractMusicDuration(normalized)
     if (duration) settings.musicDurationSeconds = duration
@@ -201,26 +210,13 @@ export function detectComposerAutoMode(input: string, ctx: ComposerAutoContext =
   // the instruction; the media pattern needs a second voice noun to fire.
   const VOICE_PREFIX_RE = /^\s*(?:por favor\s+)?(?:narra(?:me|r|lo|la)?|lee(?:me|lo|la)?|leeme|dilo en voz alta|convierte(?:lo)? (?:a|en) (?:audio|voz)|pon(?:le)? voz a|genera(?:me)? (?:un )?audio (?:de|con)|haz(?:me)? (?:un )?audio (?:de|con)|read(?: this)?(?: aloud)?|narrate|say)\b/i
   if (
-    (ROUTING_PATTERNS.voiceGeneration.test(normalized) || VOICE_PREFIX_RE.test(normalized))
+    ((recording && ROUTING_PATTERNS.voiceGeneration.test(normalized)) || VOICE_PREFIX_RE.test(normalized))
     && !VOICE_FALSE_POSITIVE_RE.test(normalized)
     && !isImageAnalysisPrompt(raw)
     && !attachedDoc
     && !attachedMedia
   ) {
     return { mode: "voice", confidence: "medium", settings: {}, cleanedPrompt: cleanVoicePrompt(raw), reason: "voice-create" }
-  }
-
-  // Image: a picture is asked for and nothing else ("crea un burro", "dibuja
-  // un león"). Nothing switches on: the send makes it.
-  if (isPictureRequest(raw)) {
-    // An attached document + "crea una imagen" usually means "based on this" — still image.
-    return {
-      mode: "image",
-      confidence: attachedImage ? "medium" : "high",
-      settings: imageSettingsFromText(raw),
-      cleanedPrompt: raw.trim(),
-      reason: attachedImage ? "image-edit-or-create" : "image-create",
-    }
   }
 
   // Documents: explicit "create/export a Word/PPT/Excel…" — never questions
