@@ -1,0 +1,43 @@
+'use strict';
+// Which door does a typed sentence take? Real functions of the browser, transpiled in memory.
+const fs = require('node:fs');
+const path = require('node:path');
+const root = '/home/user/SiraGPT-APP';
+const ts = require(root + '/node_modules/typescript');
+const cache = new Map();
+function load(file) {
+  if (cache.has(file)) return cache.get(file).exports;
+  const m = { exports: {} };
+  cache.set(file, m);
+  const out = ts.transpileModule(fs.readFileSync(file, 'utf8'), { compilerOptions: { module: 'CommonJS', target: 'ES2022', jsx: 'react-jsx', esModuleInterop: true } }).outputText;
+  const req = (name) => {
+    let target = null;
+    if (name.startsWith('@/')) target = path.join(root, name.slice(2));
+    else if (name.startsWith('.')) target = path.resolve(path.dirname(file), name);
+    if (target) {
+      for (const ext of ['', '.ts', '.tsx', '.js', '.cjs', '/index.ts', '/index.js']) {
+        const f = target + ext;
+        if (fs.existsSync(f) && fs.statSync(f).isFile()) return /\.tsx?$/.test(f) ? load(f) : require(f);
+      }
+      throw new Error('not found ' + name);
+    }
+    return require(require.resolve(name, { paths: [root] }));
+  };
+  new Function('require', 'exports', 'module', out)(req, m.exports, m);
+  return m.exports;
+}
+const auto = load(root + '/lib/chat/composer-auto-mode.ts');
+const service = load(root + '/lib/ai-service.ts');
+const research = load(root + '/lib/academic-search-intent.ts');
+const video = Object.values(service).find((f) => typeof f === 'function' && f.name === 'shouldAutoActivateVideoGeneration') || service.shouldAutoActivateVideoGeneration;
+for (const text of [
+  'compón una canción alegre para mi mamá', 'crea una canción de cumpleaños', 'narra este texto: Bienvenidos a la clase', 'convierte este texto en audio: hola a todos',
+  'necesito un audio con este mensaje: hola', 'hazme un jingle para mi panadería', 'crea un video de un perro en la playa',
+  'crea un sitio web para mi panadería', 'hazme una landing', 'busca papers sobre inteligencia artificial en salud', 'necesito el estado del arte de energía solar',
+]) {
+  let chip = '-';
+  try { if (video && video(text)) chip = 'video'; else chip = auto.detectComposerAutoMode(text, { attachments: [] })?.mode || '-'; } catch (e) { chip = 'error ' + e.message; }
+  let academic = '-';
+  try { academic = research.shouldUseDedicatedAcademicSearch(text) ? 'academic search' : '-'; } catch (e) { academic = 'error ' + e.message; }
+  console.log(`${text.padEnd(58)} chip: ${String(chip).padEnd(6)} academic: ${academic.padEnd(16)} otherwise: ${service.classifyIntentFastPath ? service.classifyIntentFastPath(text) : '?'}`);
+}

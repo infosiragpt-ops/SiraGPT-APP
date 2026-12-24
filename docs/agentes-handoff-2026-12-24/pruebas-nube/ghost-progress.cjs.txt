@@ -1,0 +1,31 @@
+'use strict';
+// While the picked model is still answering, what does the chat's live snapshot say?
+const REPO = '/home/user/SiraGPT-APP/backend';
+const path = require('node:path');
+process.env.NODE_ENV = 'test'; delete process.env.REDIS_URL;
+process.env.PATH = path.join(__dirname, 'bin') + ':' + process.env.PATH;
+const { generateHttpApp, turn } = require(REPO + '/tests/helpers/generate-http-app');
+for (const k of ['log', 'info', 'warn', 'error', 'debug']) console[k] = () => {};
+(async () => {
+  const out = []; let release; const gate = new Promise(r => { release = r; }); let reached; const at = new Promise(r => { reached = r; });
+  const h = await generateHttpApp(() => {}, { completion: async body => {
+    const names = (body.tools || []).map(t => t.function.name);
+    if (await require(REPO + '/src/services/stream-cache').resume('owner', 'chat-1')) { reached(true); await gate; }
+    return { choices: [{ finish_reason: names.includes('finalize') ? 'tool_calls' : 'stop', message: names.includes('finalize')
+      ? { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'finalize', arguments: JSON.stringify({ answer: 'La casa es azul y grande.' }) } }] }
+      : { role: 'assistant', content: 'La casa es azul y grande.' } }] };
+  } });
+  h.control.reply = async ({ send }) => { reached(true); await gate; send('Aquí tienes la carta.'); return 'Aquí tienes la carta.'; };
+  try {
+    const cache = require(REPO + '/src/services/stream-cache');
+    const p = h.generate(turn('ghost-progress', { prompt: 'corrige la ortografía de este párrafo: la casa es asul y grande', webSearchMode: 'auto', workspaceMode: 'chat' })).then(r => r.text());
+    const held = await Promise.race([at, new Promise(r => setTimeout(() => r(false), 15000))]);
+    await new Promise(r => setTimeout(r, 400));
+    const s = await cache.resume('owner', 'chat-1');
+    out.push('model call held: ' + held + ' · rows saved: ' + h.db.rows.length);
+    out.push('live snapshot while it still works: status ' + s?.status + ' · agentPhase ' + s?.agentPhase + ' · agentPercent ' + s?.agentPercent);
+    release(); await p;
+    out.push('after it ended · rows ' + h.db.rows.length);
+  } catch (e) { out.push(e.stack); }
+  finally { release(); await h.close().catch(e => out.push('close ' + e.message)); process.stdout.write('\n#### RESULT\n' + out.join('\n') + '\n'); process.exit(0); }
+})();

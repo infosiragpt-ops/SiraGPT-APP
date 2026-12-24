@@ -1,0 +1,37 @@
+'use strict';
+// Proof on the real /generate route: what a Chat agéntico message starts
+// besides its answer. `git` is a fake that only writes its arguments.
+const REPO = '/home/user/SiraGPT-APP/backend';
+const path = require('node:path'); const fs = require('node:fs');
+process.env.NODE_ENV = 'test'; delete process.env.REDIS_URL;
+process.env.PATH = path.join(__dirname, 'bin') + ':' + process.env.PATH;
+const { generateHttpApp, turn } = require(REPO + '/tests/helpers/generate-http-app');
+for (const k of ['log', 'info', 'warn', 'error', 'debug']) console[k] = () => {};
+(async () => {
+  const out = [];
+  const h = await generateHttpApp(() => {}, { completion: async body => {
+    const names = (body.tools || []).map(t => t.function.name);
+    return { choices: [{ finish_reason: names.includes('finalize') ? 'tool_calls' : 'stop', message: names.includes('finalize')
+      ? { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'finalize', arguments: JSON.stringify({ answer: 'Listo.' }) } }] }
+      : { role: 'assistant', content: 'Listo.' } }] };
+  } });
+  process.env.SIRAGPT_PROJECTS_DIR = path.join(__dirname, 'fake-projects-dir');
+  try {
+    const asks = ['corrige la ortografía de este párrafo: la casa es asul y grande', 'mejora el tono de mi carta de renuncia', 'prueba con otro título para mi tesis', 'descarga https://github.com/acme/app y explícame qué hace'];
+    let n = 0;
+    for (const prompt of asks) {
+      n += 1;
+      const res = await h.generate(turn('ghost-' + n, { prompt, webSearchMode: 'auto', workspaceMode: 'chat' }));
+      const text = await res.text();
+      const frames = text.split('\n').filter(l => l.startsWith('data: {')).map(l => { try { return JSON.parse(l.slice(6)); } catch { return {}; } });
+      const run = frames.find(f => f.type === 'codex_run_started');
+      const note = text.match(/Tarea de código[^"\\]*/)?.[0];
+      let stored = null;
+      if (run) { await new Promise(r => setTimeout(r, 400)); stored = require(REPO + '/src/services/codex/codex-run-store').readRun(run.runId); }
+      out.push('\n«' + prompt + '»\n   status ' + res.status + ' · codex_run_started: ' + Boolean(run) + ' · line shown: ' + JSON.stringify(note || null));
+      if (stored) out.push('   run: ' + stored.status + ' · events ' + (stored.events || []).map(e => e.type + (e.reason ? '(' + e.reason + ')' : '')).join(', ') + (stored.error ? ' · ' + String(stored.error).slice(0, 90) : ''));
+    }
+    out.push('\ngit commands started in the backend, with no card: ' + (fs.existsSync(__dirname + '/git-calls.log') ? fs.readFileSync(__dirname + '/git-calls.log', 'utf8').trim() : 'none'));
+  } catch (e) { out.push(e.stack); }
+  finally { await h.close().catch(e => out.push('close ' + e.message)); fs.rmSync(path.join(__dirname, 'fake-projects-dir'), { recursive: true, force: true }); process.stdout.write('\n#### RESULT\n' + out.join('\n') + '\n'); process.exit(0); }
+})();

@@ -1,0 +1,50 @@
+'use strict';
+// Real /api/search/agentic router; the search engine, account and database are
+// the fixtures of backend/tests/helpers/academic-http-app.cjs. The page closes
+// its socket while the report is being written: what is left in the chat?
+process.env.NODE_ENV = 'test';
+delete process.env.REDIS_URL;
+const http = require('node:http');
+const { once } = require('node:events');
+const repo = '/home/user/SiraGPT-APP/backend';
+process.chdir(__dirname + '/tmp');
+const { researchApp } = require(repo + '/tests/helpers/academic-http-app.cjs');
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+(async () => {
+  const stopped = [];
+  const { app, rows, runs, control } = researchApp((e) => { if (e.stopped) stopped.push(e.stopped); });
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address();
+  const post = (body, { closeAfterMs = 0 } = {}) => new Promise((resolve) => {
+    const data = JSON.stringify(body);
+    const req = http.request({ host: '127.0.0.1', port, path: '/api/search/agentic', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } }, (res) => {
+      let text = '';
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => resolve({ status: res.statusCode, text }));
+      res.on('error', () => resolve({ status: res.statusCode, closedByPage: true }));
+      if (closeAfterMs) setTimeout(() => { req.destroy(); resolve({ status: res.statusCode, closedByPage: true }); }, closeAfterMs);
+    });
+    req.on('error', () => resolve({ closedByPage: true }));
+    req.end(data);
+  });
+  const ask = { chatId: 'alpha', query: 'busca papers sobre energía solar', target: 50, topK: 2, batchSize: 5 };
+
+  control.beforeSummary = () => wait(700);
+  const open = await post({ ...ask, idempotencyKey: 'page-open-0001' });
+  console.log('A. page open   -> status', open.status, '| rows saved:', rows.map((r) => r.role).join(',') || '(none)');
+  rows.length = 0;
+
+  const closed = await post({ ...ask, idempotencyKey: 'page-closed-0002' }, { closeAfterMs: 200 });
+  await wait(1500);
+  console.log('B. page closed -> status', closed.status, '| closedByPage', closed.closedByPage === true, '| engine aborted:', stopped.length > 0, '| rows saved:', rows.map((r) => r.role).join(',') || '(none)');
+
+  // The same turn sent again when the person returns: the whole search runs again.
+  const before = runs.length;
+  const again = await post({ ...ask, idempotencyKey: 'page-closed-0002' });
+  console.log('C. same key later -> status', again.status, '| runs of the engine for one request:', runs.length - before + 1, '| rows saved:', rows.map((r) => r.role).join(','));
+  server.closeAllConnections();
+  server.close();
+  setTimeout(() => process.exit(0), 200).unref();
+})().catch((err) => { console.error(err); process.exit(1); });

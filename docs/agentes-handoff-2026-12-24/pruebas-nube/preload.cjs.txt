@@ -1,0 +1,28 @@
+'use strict';
+// Compile the two patched files when the tests require them (repo untouched).
+const Module = require('module');
+const path = require('path');
+const fs = require('fs');
+const { patched, edits, BACKEND, HELPER } = require('./patch.cjs');
+const files = new Map(Object.keys(edits).map(rel => [path.join(BACKEND, rel), rel]));
+const helperFile = path.join(BACKEND, HELPER);
+const resolve = Module._resolveFilename;
+Module._resolveFilename = function (request, ...rest) {
+  return request.endsWith('document-editor/chat-turn') ? helperFile : resolve.call(this, request, ...rest);
+};
+const plain = Module._extensions['.js'];
+Module._extensions['.js'] = function (mod, filename) {
+  if (filename === helperFile) return mod._compile(fs.readFileSync(path.join(__dirname, 'chat-turn.js'), 'utf8'), filename);
+  const rel = files.get(filename);
+  return rel ? mod._compile(text.get(filename), filename) : plain(mod, filename);
+};
+
+// Tests that pin the source text read the patched text as well.
+const text = new Map([...files].map(([file, rel]) => [file, patched(rel).source]));
+const read = fs.readFileSync;
+fs.readFileSync = function (file, options) {
+  const key = typeof file === 'string' ? path.resolve(file) : file instanceof URL ? require('url').fileURLToPath(file) : null;
+  if (!key || !text.has(key)) return read.apply(this, arguments);
+  const encoding = typeof options === 'string' ? options : options?.encoding;
+  return encoding ? text.get(key) : Buffer.from(text.get(key));
+};

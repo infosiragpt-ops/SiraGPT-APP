@@ -1,0 +1,38 @@
+'use strict';
+// A task is queued and no worker takes it (both slots busy, or the worker is
+// down). With the page open the route takes it over after AGENT_TASK_QUEUE_HANDOFF_MS.
+// What if the page is closed right after sending?
+process.env.NODE_ENV = 'test';
+process.env.OPENAI_API_KEY ||= 'offline-fixture';
+const http = require('http');
+const path = require('path');
+const BACKEND = '/home/user/SiraGPT-APP/backend';
+const log = console.log.bind(console);
+console.log = console.warn = console.info = console.error = () => {};
+const { createLaunchFixture } = require(path.join(BACKEND, 'tests/helpers/agent-launch.cjs'));
+const f = createLaunchFixture({ actor: 'alice' });
+process.env.AGENT_TASK_QUEUE_HANDOFF = '1';
+process.env.AGENT_TASK_QUEUE_HANDOFF_MS = '3000';
+f.control.enqueue = async (payload, opts) => ({ id: String(opts?.jobId || payload.taskId), data: payload, remove: async () => {} });
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const server = f.app.listen(0, '127.0.0.1', async () => {
+  const send = (chat, key) => {
+    const data = JSON.stringify({ goal: 'Investiga el mercado solar y crea un informe', chatId: 'alice-' + chat, model: 'deepseek-v4-flash', idempotencyKey: key, launchId: key });
+    const req = http.request({ host: '127.0.0.1', port: server.address().port, path: '/api/agent/task', method: 'POST',
+      headers: { 'content-type': 'application/json', 'idempotency-key': key, 'content-length': Buffer.byteLength(data) } });
+    const state = { status: 0, text: '' };
+    req.on('error', () => {}); req.on('response', res => { state.status = res.statusCode; res.on('data', c => { state.text += c; }); res.on('error', () => {}); });
+    req.end(data); state.close = () => req.destroy(); return state;
+  };
+  for (const [name, closes] of [['page stays open', false], ['page closed after 0.6 s', true]]) {
+    const before = f.executions.length;
+    const s = send(closes ? 'c2' : 'c1', 'launch-' + (closes ? 'b' : 'a') + '-' + Date.now());
+    await wait(600);
+    if (closes) s.close();
+    await wait(4400);
+    const task = f.store.getLatestTaskForChat('alice-' + (closes ? 'c2' : 'c1'), 'alice');
+    log(name.padEnd(24), '| HTTP', s.status, '| taken over after 3 s:', f.executions.length > before, '| task status:', task?.status, s.status >= 400 ? s.text.slice(0, 160) : '');
+    if (!closes) s.close();
+  }
+  server.closeAllConnections(); server.close(); f.close(); process.exit(0);
+});

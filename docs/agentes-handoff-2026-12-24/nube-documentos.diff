@@ -1,0 +1,293 @@
+--- a/backend/src/services/document-editor/document-turn.js
++++ b/backend/src/services/document-editor/document-turn.js
+@@ -16,6 +16,12 @@
+ const missing = () => reject(404, 'chat_not_found', 'La conversación no está disponible.');
+ const history = () => reject(409, 'DOCUMENT_EDIT_INTERRUPTED', 'No hay una copia confirmada para este pedido. Revisa la conversación antes de enviar una nueva edición.');
+ 
++// Turns whose question row is the reservation: they belong to the chat, not to a socket.
++const SOURCES = new Set(['document-editor', 'doc.generate']);
++const creates = source => source === 'doc.generate';
++const stoppedCopy = source => creates(source) ? 'Creación detenida. No se entregó ningún archivo.'
++  : 'Edición detenida. No se entregó una copia.';
++
+ function displayFiles(files) {
+   return files.map(({ id, name, originalName, type, mimeType, attachmentKind, size }) => ({
+     id, name, originalName, type, mimeType, attachmentKind, size,
+@@ -51,9 +57,12 @@
+   const code = stopped ? 'CANCELLED' : 'INTERRUPTED';
+   await tx.message.create({ data: {
+     id: replyId(row.id), chatId: who.chatId, role: 'ASSISTANT',
+-    content: stopped ? 'Edición detenida. No se confirmó ninguna copia.'
++    content: creates(row.metadata.source)
++      ? (stopped ? stoppedCopy('doc.generate') : 'Se interrumpió la creación del documento antes de terminarlo. Vuelve a pedirlo.')
++      : stopped ? 'Edición detenida. No se confirmó ninguna copia.'
+       : 'Se interrumpió la edición antes de confirmar la copia. El documento original se conserva.',
+-    metadata: { idempotencyKey: row.metadata.idempotencyKey, source: 'document-editor',
++    metadata: { idempotencyKey: row.metadata.idempotencyKey, source: row.metadata.source,
++      ...(creates(row.metadata.source) ? { questionId: row.id, outcome: 'error' } : {}),
+       streamId: row.metadata.streamId, documentResult: { code, ok: false } },
+     ...(info.trace ? { agentMetadata: { ...info.trace, terminal: code } } : {}),
+   } });
+@@ -65,7 +74,7 @@
+   const saved = await db.message.findFirst({ where: { ...scope(who), id: replyId(id), role: 'ASSISTANT' },
+     select: { id: true, files: true, metadata: true, content: true, ...(receiptStream ? { agentMetadata: true } : {}) } });
+   if (!saved?.metadata?.documentResult) return null;
+-  if (receiptStream && (saved.id !== replyId(id) || saved.metadata.source !== 'document-editor'
++  if (receiptStream && (saved.id !== replyId(id) || !SOURCES.has(saved.metadata.source)
+     || saved.metadata.streamId !== receiptStream || saved.metadata.idempotencyKey !== who.idempotencyKey
+     || typeof saved.metadata.documentResult.ok !== 'boolean')) return null;
+   const files = typeof saved.files === 'string' ? JSON.parse(saved.files) : (saved.files || []);
+@@ -90,7 +99,7 @@
+     select: { id: true, metadata: true } });
+   const meta = row?.metadata;
+   const edit = meta?.documentEdit;
+-  if (row?.id !== id || !edit || meta.source !== 'document-editor' || !meta.streamId
++  if (row?.id !== id || !edit || !SOURCES.has(meta.source) || !meta.streamId
+     || meta.idempotencyKey !== who.idempotencyKey) {
+     return { status: 404, body: { code: 'DOCUMENT_EDIT_UNCONFIRMED' } };
+   }
+@@ -171,14 +180,14 @@
+     const files = displayFiles(processedFiles);
+     await tx.message.create({ data: { id, role: 'USER', chatId, content: prompt,
+       files: files.length ? JSON.stringify(files) : null,
+-      metadata: { source: 'document-editor', idempotencyKey, streamId, documentEdit } } });
++      metadata: { source: request.source || 'document-editor', idempotencyKey, streamId, documentEdit } } });
+     await tx.chat.update({ where: { id: chatId }, data: { updatedAt: new Date() } });
+     return { turn: { id, userId, chatId, idempotencyKey, streamId, startedAt, budgetMs,
+       ...(copy ? { copyNumber: copy.copyNumber } : {}) } };
+   });
+ }
+ 
+-async function commitDocumentReply(prisma, turn, data) {
++async function commitDocumentReply(prisma, turn, data, question) {
+   const saved = await prisma.$transaction(async tx => {
+     if (!await lockChat(tx, turn)) throw new Error('DOCUMENT_CHAT_MISSING');
+     const active = await running(tx, turn);
+@@ -186,12 +195,12 @@
+     const info = active.metadata.documentEdit;
+     if (Date.now() > info.expiresAt) throw new Error('DOCUMENT_TURN_EXPIRED');
+     if (info.cancelRequested && data.metadata?.documentResult?.code !== 'CANCELLED') {
+-      data = { ...data, files: null, content: 'Edición detenida. No se entregó una copia.',
++      data = { ...data, files: null, content: stoppedCopy(active.metadata.source),
+         metadata: { ...data.metadata, documentResult: { ok: false, code: 'CANCELLED' } },
+         ...(data.agentMetadata ? { agentMetadata: { ...data.agentMetadata, terminal: 'CANCELLED' } } : {}) };
+     }
+     const reply = await tx.message.create({ data: { ...data, id: replyId(turn.id) } });
+-    await tx.message.update({ where: { id: turn.id }, data: { metadata: closed(active, 'closed') } });
++    await tx.message.update({ where: { id: turn.id }, data: { metadata: { ...closed(active, 'closed'), ...question } } });
+     return reply;
+   });
+   if (saved?.files) {
+@@ -206,7 +215,7 @@
+ function documentWorkSignal(row, who, now = Date.now()) {
+   const key = row?.metadata?.idempotencyKey;
+   const edit = row?.metadata?.documentEdit;
+-  if (row?.metadata?.source !== 'document-editor' || edit?.state !== 'active' ||
++  if (!SOURCES.has(row?.metadata?.source) || edit?.state !== 'active' ||
+       typeof key !== 'string' || !key || row.id !== requestId({ ...who, idempotencyKey: key }) ||
+       !Number.isSafeInteger(edit.startedAt) || !Number.isSafeInteger(edit.expiresAt) ||
+       edit.startedAt > now || edit.expiresAt <= edit.startedAt) return null;
+@@ -254,4 +263,7 @@
+   });
+ }
+ 
+-module.exports = { documentWorkSignal, documentEditReceipt, completedDocumentRetry, claimDocumentTurn, commitDocumentReply, pendingDocumentEdit, updateDocumentTurn, readReply, displayFiles };
++const turnRequest = body => ({ prompt: require('../document-operation-idempotency').fingerprintBody(body) });
++const turnFingerprint = body => requestFingerprint(turnRequest(body));
++
++module.exports = { turnRequest, turnFingerprint, documentWorkSignal, documentEditReceipt, completedDocumentRetry, claimDocumentTurn, commitDocumentReply, pendingDocumentEdit, updateDocumentTurn, readReply, displayFiles };
+--- a/backend/src/routes/doc.js
++++ b/backend/src/routes/doc.js
+@@ -36,6 +36,27 @@
+ } = require('../services/document-operation-idempotency');
+ const { researchConversationContext } = require('../services/agent-runner/conversation-context');
+ const { documentChatTurn } = require('../services/document-chat-turn');
++const { normalizeTurnIdentifier } = require('../utils/turn-identifier');
++const { fingerprintBody } = require('../services/document-operation-idempotency');
++const reservation = () => require('../services/document-editor/document-turn');
++
++// A creation reserved as a chat turn: its own pair answers replays and receipts.
++async function reservedTurn(who, body) {
++  if (!who.chatId || !who.idempotencyKey) return null;
++  const { status, body: saved } = await reservation().documentEditReceipt(prisma, who,
++    body && reservation().turnFingerprint(body));
++  if (status === 202) return { outcome: 'in_progress' };
++  if (status === 409 && saved.code === 'DOCUMENT_EDIT_CONFLICT') return { outcome: 'conflict' };
++  if (status === 409) return { outcome: 'unconfirmed' };
++  if (status !== 200) return null;
++  const row = await prisma.message.findFirst({ where: { id: saved.assistantMessageId, chatId: who.chatId } });
++  if (row?.metadata?.source !== 'doc.generate') return { outcome: 'conflict' };
++  const assistantMessage = { id: row.id, chatId: row.chatId, role: row.role, timestamp: row.timestamp, content: row.content,
++    files: saved.files, metadata: row.metadata, ...(row.agentMetadata ? { agentMetadata: row.agentMetadata } : {}) };
++  return { outcome: saved.files.length ? 'replay' : 'replay_error', key: who.idempotencyKey,
++    result: { chatId: who.chatId, content: saved.content, file: saved.files[0] || null, format: row.metadata.format,
++      ...(saved.files.length > 1 ? { files: saved.files } : {}), assistantMessage } };
++}
+ const { documentArtifactSet } = require('../services/document-artifact-reference');
+ const { buildPublicStreamError } = require('../services/observability/public-stream-error');
+ const { createActivityTraceCollector, createArtifactThumbSaver } = require('../services/agent-runner/activity-trace');
+@@ -252,7 +273,8 @@
+     if (operation?.outcome === 'acquired') await operation.fail().catch(() => {});
+   };
+   try {
+-    const saved = await turn.inspect();
++    const who = { userId: req.user.id, chatId: req.body.chatId, idempotencyKey: key };
++    const saved = await reservedTurn(who, req.body) || await turn.inspect();
+     if (res.destroyed) return;
+     if (saved) return respondDocumentOperationOutcome(req, res, saved);
+     const research = normalizeResearchArtifactInput(req.body);
+@@ -273,7 +295,7 @@
+     if (key && req.body.chatId && (operation.outcome === 'acquired' || operation.outcome === 'replay')) {
+       // An earlier writer may have completed between the DB read and the
+       // claim. Never reconstruct a removed message from a stale cache entry.
+-      const concurrent = await turn.inspect();
++      const concurrent = await reservedTurn(who, req.body) || await turn.inspect();
+       if (res.destroyed) return release();
+       if (concurrent || operation.outcome === 'replay') {
+         await release();
+@@ -306,8 +328,9 @@
+   if (!chatId || chatId.length > 200 || !key) return res.status(400).json({ code: 'INVALID_DOCUMENT_RECEIPT' });
+   try {
+     const reader = documentChatTurn({ prisma, userId: req.user.id, key, body: { chatId }, lookup: true });
+-    const receipt = await reader.inspect();
++    const receipt = await reservedTurn({ userId: req.user.id, chatId, idempotencyKey: key }) || await reader.inspect();
+     if (res.destroyed) return;
++    if (receipt?.outcome === 'in_progress') return res.status(202).json({ code: 'DOCUMENT_RECEIPT_UNCONFIRMED' });
+     if (!receipt) return res.status(202).json({ code: 'DOCUMENT_RECEIPT_UNCONFIRMED' });
+     if (receipt.outcome === 'unavailable') return res.status(404).json({ code: 'CHAT_NOT_FOUND' });
+     if (!['replay', 'replay_error'].includes(receipt.outcome)) {
+@@ -366,6 +389,28 @@
+     const prompt = req.body.prompt.trim();
+     const displayPrompt = (req.body.displayPrompt || prompt).trim();
+     const { chatId } = req.body;
++    // An older tab sends no streamId and keeps the page-bound behaviour until it reloads.
++    const streamId = normalizeTurnIdentifier(req.body.streamId);
++    const budgetMs = 10 * 60_000;
++    let chatTurn = null;
++    if (chatId && operation.key && streamId) {
++      let claim;
++      try {
++        claim = await reservation().claimDocumentTurn(prisma, { source: 'doc.generate', userId: req.user.id, chatId,
++          idempotencyKey: operation.key, streamId, prompt: displayPrompt, fileIds: [], processedFiles: [], budgetMs,
++          submitted: reservation().turnRequest(req.body) }, async () => ({ ok: true }));
++      } catch {
++        await req.releaseDocumentAdmission();
++        return res.status(503).json({ code: 'DOCUMENT_RESERVATION_FAILED', retryable: false });
++      }
++      if (!claim.turn) {
++        await req.releaseDocumentAdmission();
++        if (claim.replay) return respondDocumentOperationOutcome(req, res,
++          await reservedTurn({ userId: req.user.id, chatId, idempotencyKey: operation.key }) || { outcome: 'conflict' });
++        return res.status(claim.status).json(claim.body);
++      }
++      chatTurn = claim.turn;
++    }
+     // Turn failure tracker (Admin → Logs → «Fallos de respuesta»).
+     const __docGenTurnTap = require('../services/observability/turn-failures').beginTurn(req, res, {
+       route: 'doc-generate',
+@@ -383,7 +428,7 @@
+     const controller = new AbortController();
+     const send = (obj) => {
+       if (res.destroyed || res.writableEnded) return;
+-      try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch { controller.abort(); }
++      try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch { if (!chatTurn) controller.abort(); }
+     };
+     // One timeline per turn (edición milimétrica): the runner's stage v2 rows
+     // (callId, phrase, detail, thumbnails) reach the chat and are stored with
+@@ -394,14 +439,47 @@
+     let clientGone = false;
+     res.on('close', () => {
+       if (!res.writableEnded) {
+-        clientGone = true;
+         clearInterval(heartbeat);
++        // A saved question keeps working and is answered in the chat. Only Stop ends it.
++        if (chatTurn) return;
++        clientGone = true;
+         controller.abort();
+       }
+     });
+     const heartbeat = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 15_000);
+     heartbeat.unref?.();
+ 
++    // At most one row: the commit runs under the chat lock and a lost acknowledgement is read back.
++    const saveReservedReply = async ({ content: text, files, format: kind, partial, code, agentMetadata, documentInput: input }) => {
++      const T = reservation();
++      const metadata = { source: 'doc.generate', idempotencyKey: operation.key, streamId, questionId: chatTurn.id, documentInput: input,
++        outcome: files.length ? 'final' : 'error', format: kind || files[0]?.format || null, ...(partial ? { partial: true } : {}),
++        documentResult: { ok: files.length > 0 && !partial, ...(code ? { code } : {}) } };
++      for (let attempt = 0; attempt < 3; attempt++) {
++        try {
++          await T.commitDocumentReply(prisma, chatTurn, { chatId, role: 'ASSISTANT', content: text,
++            files: files.length ? JSON.stringify(files) : null, metadata, ...(agentMetadata ? { agentMetadata } : {}) }, { documentInput: input });
++        } catch { /* Read the pair below: the transaction may have committed. */ }
++        const saved = await reservedTurn({ userId: req.user.id, chatId, idempotencyKey: operation.key }).catch(() => null);
++        if (saved?.result) return saved.result.assistantMessage;
++      }
++      throw new Error('document reply not confirmed');
++    };
++    let timedOut = false, changed = false, syncing = false;
++    const syncProgress = async () => {
++      if (syncing || controller.signal.aborted) return;
++      syncing = true;
++      const dirty = changed;
++      changed = false;
++      try {
++        const status = await reservation().updateDocumentTurn(prisma, chatTurn, { trace: dirty ? docTrace.toMetadata() : null });
++        if (status !== 'active') { controller.__siraStopReason = status === 'stop' ? 'user' : 'closed'; controller.abort(); }
++      } catch { changed ||= dirty; } finally { syncing = false; }
++    };
++    const progressTimer = chatTurn && setInterval(syncProgress, 2000);
++    const wall = chatTurn && setTimeout(() => { timedOut = true; controller.abort(); }, budgetMs);
++    wall?.unref?.();
++    if (chatTurn) send({ type: 'start', streamId, userMessageId: chatTurn.id, startedAt: chatTurn.startedAt, budgetMs });
+     send({ type: 'stage', label: 'Preparando generador', pct: 1 });
+ 
+     let content = null, file = null, format = null, errorMsg = null, publicError = null;
+@@ -512,6 +590,7 @@
+             onStage: (ev) => {
+               const frame = { ...ev, type: 'stage', label: ev.label || 'Agente trabajando' };
+               docTrace.push(frame);
++              changed = true;
+               send(frame);
+             },
+           });
+@@ -663,24 +742,35 @@
+     }
+ 
+     clearInterval(heartbeat);
++    clearInterval(progressTimer);
++    clearTimeout(wall);
+ 
+     try {
+-      if (controller.signal.aborted || res.destroyed) return;
++      if (!chatTurn && (controller.signal.aborted || res.destroyed)) return;
++      if (chatTurn && controller.signal.aborted) {
++        file = null; content = null; delivery = {};
++        errorMsg = timedOut ? 'La creación tardó demasiado y la detuve. Vuelve a pedirlo o divide el pedido.' : 'Creación detenida.';
++        publicError = { code: timedOut ? 'E_TIMEOUT' : 'E_CANCELLED', message: errorMsg, error: errorMsg, retryable: false };
++      }
+       const success = Boolean(content && file && (file.url || file.dataUrl || file.downloadUrl));
+       if (success) send({ type: 'stage', label: 'Guardando en la conversación', pct: 98 });
+       const reason = errorMsg || 'resultado vacío';
+-      const body = success ? content : 'No pude generar el documento. ' + reason;
++      const body = success ? content : chatTurn && controller.signal.aborted ? reason : 'No pude generar el documento. ' + reason;
+       let assistantMessage = null;
+       let persistenceError = null;
+       if (chatId) {
+         try {
+-          assistantMessage = await req.documentTurn.persist({
++          assistantMessage = chatTurn ? await saveReservedReply({
++            content: body, files: success ? (delivery.files || [file]) : [], format, partial: delivery.partial === true,
++            code: success ? null : timedOut ? 'TIMEOUT' : controller.signal.aborted ? 'CANCELLED' : 'FAILED',
++            agentMetadata: docTrace.toMetadata(), documentInput,
++          }) : await req.documentTurn.persist({
+             content: body, file: success ? file : null, format,
+             signal: controller.signal, agentMetadata: docTrace.toMetadata(), documentInput,
+             ...(success ? delivery : {}),
+           });
+         } catch (error) {
+-          if (controller.signal.aborted || res.destroyed) return;
++          if (!chatTurn && (controller.signal.aborted || res.destroyed)) return;
+           if (error?.documentOutcome) {
+             const prior = error.documentOutcome;
+             if (prior.outcome === 'replay' || prior.outcome === 'replay_error') send(replayFrame(prior));

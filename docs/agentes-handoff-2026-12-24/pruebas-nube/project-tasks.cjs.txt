@@ -1,0 +1,21 @@
+'use strict';
+// Proof: «Programado» of a project only writes this browser's localStorage.
+const REPO = '/home/user/SiraGPT-APP';
+const ts = require(REPO + '/node_modules/typescript');
+const fs = require('node:fs'); const vm = require('node:vm');
+const js = ts.transpileModule(fs.readFileSync(REPO + '/lib/project-scheduled-tasks.ts', 'utf8'), { compilerOptions: { module: 'commonjs', target: 'es2020' } }).outputText;
+function browser(name) {
+  const store = new Map(); const requests = [];
+  const localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k) };
+  const box = { module: { exports: {} }, exports: {}, require: () => ({}), window: { localStorage }, localStorage, crypto: globalThis.crypto, fetch: (...a) => { requests.push(a[0]); throw new Error('network'); }, setTimeout: (_f, ms) => { requests.push('timer ' + ms); }, setInterval: (_f, ms) => { requests.push('interval ' + ms); }, console };
+  box.module.exports = box.exports; vm.runInNewContext(js, box);
+  return { name, api: box.exports, store, requests };
+}
+const phone = browser('phone'); const laptop = browser('laptop');
+console.log('exports:', Object.keys(phone.api).join(', '));
+const input = { name: 'Informe diario', instructions: 'Resume las ventas de ayer', frequency: 'daily', permission: 'manual', requiresComputer: false };
+const create = phone.api.createProjectScheduledTask || phone.api.buildProjectScheduledTask;
+const task = create ? create(input) : { id: 't1', ...input };
+phone.api.writeProjectScheduledTasks('project-1', [task]);
+console.log('phone after «Tarea programada»:', phone.api.readProjectScheduledTasks('project-1').map(t => t.name + ' · ' + t.frequency), '· requests or timers started:', phone.requests.length);
+console.log('laptop, same account, same project:', laptop.api.readProjectScheduledTasks('project-1'));

@@ -1,0 +1,23 @@
+import { startEngine, toolResults } from '/home/user/SiraGPT-APP/backend/engines/opencode/test/harness.mjs'
+const steps = [
+  { calls: [['read', { path: 'a.js' }]] },
+  { text: 'Lo corrijo.', calls: [['edit', { path: 'a.js', oldString: 'a - b', newString: 'a + b' }]] },
+  { calls: [['shell', { command: 'node -e "console.log(require(\'./a.js\')(1,2))"' }], ['grep', { pattern: 'module' }]] },
+  { text: 'Listo.' },
+]
+const t0 = Date.now()
+const e = await startEngine({ files: { 'a.js': 'module.exports = (a, b) => a - b\n', 'CLAUDE.md': 'REGLA-DEL-REPO' }, answer: (body, n) => steps[n] ?? { text: 'fin' } })
+console.log('boot', Date.now() - t0)
+try {
+  const r = await e.prompt({ text: 'arregla la suma' })
+  console.log('turn', Date.now() - t0, r.outcome, r.sessionID, r.error)
+  console.log(e.read('a.js'))
+  console.log(e.gates.map((g) => [g.name, JSON.stringify(g.input), g.agent].join(' ')))
+  console.log(r.events.map((x) => x.type).join(' '))
+  console.log(toolResults(e.requests.at(-1)))
+  console.log('SYSTEM', e.requests[0].messages[0].content)
+  console.log('TOOLS', e.requests[0].tools.map((t) => t.function.name).join(' '), Object.keys(e.requests[0]))
+  console.log(JSON.stringify(r.events.filter((x) => /tool\.(success|failed)/.test(x.type)).map((x) => x.data), null, 1).slice(0, 3500))
+} catch (error) { console.log('ERR', error, e.output().slice(0, 1500)) }
+console.log('LOG', e.log.slice(0, 10))
+await e.close()

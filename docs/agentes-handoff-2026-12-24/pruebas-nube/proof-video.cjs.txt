@@ -1,0 +1,83 @@
+'use strict';
+// Real /api/ai/generate-video + /api/ai/video-status (routes/ai.js) and the real
+// /api/video router (routes/video.js) in one Express app; only fal and the
+// database are fakes. Nobody polls: what does the chat say when the paid video
+// is ready? And after the backend restarts?
+process.env.NODE_ENV = 'test';
+delete process.env.REDIS_URL;
+const http = require('node:http');
+const repo = '/home/user/SiraGPT-APP/backend';
+const say = console.log.bind(console);
+for (const k of ['log', 'info', 'warn', 'debug', 'error']) console[k] = () => {};
+const { generateHttpApp } = require(repo + '/tests/helpers/generate-http-app');
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+(async () => {
+  const h = await generateHttpApp();
+  const { port } = new URL(h.origin);
+  Object.assign(process.env, { PORT: String(port), FAL_KEY: 'test-fal-key' });
+  let usage = 0; let renders = 0;
+  h.prisma.apiUsage = { aggregate: async () => ({ _sum: { tokens: 0 } }), create: async () => { usage += 1; return {}; } };
+  h.prisma.user.update = async () => ({ id: 'owner', plan: 'ENTERPRISE', apiUsage: 0 });
+  h.prisma.aiModel.findUnique = async () => ({ name: 'veo-fast', displayName: 'Veo Fast', isActive: true, type: 'VIDEO' });
+  h.prisma.aiModel.findMany = async () => [];
+  h.prisma.chat.update = async () => ({});
+  require(repo + '/src/services/model-sync-service').ensureStaticCatalogModels = async () => [];
+  const clip = Buffer.alloc(2048, 7);
+  h.app.get('/clip.mp4', (_req, res) => res.type('video/mp4').send(clip));
+  const { fal } = require(repo + '/node_modules/@fal-ai/client');
+  let failNext = false;
+  fal.subscribe = async () => {
+    renders += 1; await wait(900);
+    if (failNext) { const e = new Error('content policy'); e.status = 422; e.body = { detail: 'content policy' }; throw e; }
+    return { requestId: 'fal-req-1', data: { video: { url: `http://127.0.0.1:${port}/clip.mp4`, width: 1280, height: 720 } } };
+  };
+  const mount = () => { const file = require.resolve(repo + '/src/routes/video'); delete require.cache[file]; return require(file); };
+  let video = mount();
+  h.app.use('/api/video', (req, res, next) => video(req, res, next));
+  const post = (url, body, closeAfterMs = 0) => new Promise((resolve) => {
+    const data = JSON.stringify(body); let done = false; const end = (v) => { if (!done) { done = true; resolve(v); } };
+    const req = http.request({ host: '127.0.0.1', port, path: url, method: 'POST', headers: { authorization: h.auth.authHeader, 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } }, (res) => {
+      let text = ''; res.on('data', (c) => { text += c; }); res.on('end', () => end({ status: res.statusCode, text })); res.on('error', () => end({ closed: true }));
+    });
+    req.on('error', () => end({ closed: true })); req.end(data);
+    if (closeAfterMs) setTimeout(() => { req.destroy(); end({ closed: true }); }, closeAfterMs);
+  });
+  const get = async (url) => { const r = await h.api(url, {}); return { status: r.status, body: await r.json().catch(() => null) }; };
+  const row = () => h.db.rows.findLast?.((r) => r.role === 'ASSISTANT') || h.db.rows.filter((r) => r.role === 'ASSISTANT').at(-1);
+  const state = () => { const m = row(); if (!m) return '(no row)'; const f = JSON.parse(m.files)[0]; return `status=${f.status} content=${JSON.stringify(m.content)}`; };
+  const body = { prompt: 'un gato corriendo en la playa', chatId: 'chat-1', model: 'veo-fast', duration: 8 };
+
+  const started = await post('/api/ai/generate-video', body);
+  const op = JSON.parse(started.text).operationId;
+  say('kickoff HTTP', started.status, '| rows:', h.db.rows.map((r) => r.role).join(','), '| usage rows at kickoff:', usage);
+  await wait(2000); // the page is closed: nobody asks for /video-status
+  const inner = await get(`/api/video/status/${op}`);
+  say('2 s later: provider job =', inner.body?.status, '| renders paid:', renders, '| chat row ->', state());
+  const polled = await get(`/api/ai/video-status/${op}`);
+  say('first poll  -> HTTP', polled.status, '| chat row ->', state());
+
+  // The page closes while the kickoff is in flight.
+  h.db.rows.length = 0;
+  await post('/api/ai/generate-video', body, 5);
+  await wait(600);
+  say('page closed at 5 ms -> rows:', h.db.rows.map((r) => r.role).join(',') || '(none)', '| chat row ->', state());
+  await wait(1200);
+
+  // Backend restarted while it was rendering (every publish does it).
+  h.db.rows.length = 0;
+  const again = JSON.parse((await post('/api/ai/generate-video', body)).text).operationId;
+  video = mount();
+  await wait(1600);
+  const lost = await get(`/api/ai/video-status/${again}`);
+  say('after a restart: poll HTTP', lost.status, JSON.stringify(lost.body), '| chat row ->', state());
+
+  // A failed render that nobody polls.
+  h.db.rows.length = 0; failNext = true;
+  const bad = JSON.parse((await post('/api/ai/generate-video', body)).text).operationId;
+  await wait(1600);
+  const badInner = await get(`/api/video/status/${bad}`);
+  say('failed render: provider job =', badInner.body?.status, '| chat row ->', state(), '| usage rows:', usage);
+  await h.close();
+  process.exit(0);
+})().catch((err) => { say('FAILED', err); process.exit(1); });

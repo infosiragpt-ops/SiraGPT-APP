@@ -1,0 +1,112 @@
+'use strict';
+// A turn started on the phone, seen from the laptop. Real /generate,
+// /generate/replay, /stop-stream and /chats routes; only the model, the account
+// and the database are fixtures.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const REPO = '/home/user/SiraGPT-APP/backend';
+const { generateHttpApp, turn, parseStream } = require(REPO + '/tests/helpers/generate-http-app');
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const until = async (check, ms = 8000) => {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > end) throw new Error('timeout: ' + check);
+    await wait(25);
+  }
+};
+const gate = () => { let open; const promise = new Promise((resolve) => { open = resolve; }); return { promise, open }; };
+const say = (key, prompt, extra) => turn(key, { prompt, webSearchMode: 'auto', ...extra });
+
+// The phone sends, reads the first words and goes to sleep.
+async function phoneSends(h, body) {
+  const leaving = new AbortController();
+  const response = await h.generate(body, undefined, leaving.signal);
+  const reader = response.body.getReader();
+  await until(async () => new TextDecoder().decode((await reader.read()).value || new Uint8Array()).includes('Primera mitad'));
+  leaving.abort();
+  await wait(120);
+  return response.headers;
+}
+const post = (h, path, body) => h.api(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+test('1. the laptop: what it gets today, and what it would get with the cursor of the running turn', async (t) => {
+  const h = await generateHttpApp();
+  t.after(() => h.close());
+  const hold = gate();
+  h.control.reply = async ({ send }) => { send('Primera mitad. '); await hold.promise; send('Segunda mitad.'); return 'Primera mitad. Segunda mitad.'; };
+  const headers = await phoneSends(h, say('a', 'cuéntame algo sobre el sol'));
+
+  const pending = await (await h.api('/api/chats/chat-1/pending-stream')).json();
+  console.log('T1 today, keys of .pending  :', JSON.stringify(Object.keys(pending.pending)));
+  const none = await post(h, '/api/ai/stop-stream', { chatId: 'chat-1', scope: 'chat' });
+  console.log('T1 Stop without its streamId:', none.status, JSON.stringify(await none.json()));
+
+  // The two values the server already has and does not give.
+  const cursor = headers.get('x-stream-id') + ':0';
+  const follower = h.replay('chat-1', cursor).then((r) => r.text().then((text) => ({ status: r.status, ...parseStream(text) })));
+  await wait(150);
+  hold.open();
+  const seen = await follower;
+  console.log('T1 with its cursor          :', seen.status, JSON.stringify(seen.text), 'frames', JSON.stringify([...new Set(seen.frames.map((f) => f.type || 'content'))]), 'last', seen.lines.at(-1));
+  await until(() => h.db.rows.length === 2);
+  console.log('T1 generations              :', h.generations.length, '· rows', h.db.rows.length);
+  assert.equal(none.status, 400);
+  assert.ok(!('prompt' in pending.pending) && !('streamId' in pending.pending) && !('cursor' in pending.pending));
+  assert.equal(seen.text, 'Primera mitad. Segunda mitad.');
+  assert.equal(h.generations.length, 1);
+});
+
+test('2. the laptop stops the turn of the phone when it knows its streamId', async (t) => {
+  const h = await generateHttpApp();
+  t.after(() => h.close());
+  h.control.reply = ({ send, signal }) => new Promise((resolve, reject) => {
+    send('Primera mitad. ');
+    signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+  });
+  const body = say('b', 'cuéntame algo sobre la luna');
+  await phoneSends(h, body);
+  const stop = await post(h, '/api/ai/stop-stream', { chatId: 'chat-1', scope: 'chat', streamId: body.streamId, idempotencyKey: body.idempotencyKey });
+  console.log('T2 Stop with its streamId   :', stop.status, JSON.stringify(await stop.json()));
+  await until(() => h.db.rows.length === 2);
+  console.log('T2 saved                    :', JSON.stringify(h.db.rows.map(({ role, content }) => role[0] + ':' + content)));
+  assert.equal(h.db.rows[1].content.startsWith('Primera mitad.'), true);
+});
+
+test('3. a Coding turn cannot be followed by the read-only replay: the snapshot is all there is', async (t) => {
+  const h = await generateHttpApp();
+  t.after(() => h.close());
+  const hold = gate();
+  h.control.reply = async ({ send }) => { send('Primera mitad. '); await hold.promise; return 'Primera mitad. '; };
+  let headers;
+  try { headers = await phoneSends(h, say('c', 'explica qué es un puntero en C', { workspaceMode: 'coding' })); } catch (error) { console.log('T3 the harness did not start a Coding turn:', error.message); hold.open(); return; }
+  console.log('T3 X-Stream-Replay          :', headers.get('x-stream-replay'));
+  const r = await h.replay('chat-1', headers.get('x-stream-id') + ':0');
+  console.log('T3 GET replay               :', r.status, (await r.text()).slice(0, 80));
+  const pending = await (await h.api('/api/chats/chat-1/pending-stream')).json();
+  console.log('T3 snapshot                 :', JSON.stringify({ status: pending.pending?.status, content: pending.pending?.content }), JSON.stringify(pending).slice(0, 300), 'generations', h.generations.length, 'rows', h.db.rows.length);
+  hold.open();
+  await wait(200);
+});
+
+test('4. after a Stop, the next turn of the same chat still has its snapshot', async (t) => {
+  const h = await generateHttpApp();
+  t.after(() => h.close());
+  let hold = null;
+  h.control.reply = ({ send, signal }) => new Promise((resolve, reject) => {
+    send('Primera mitad. ');
+    signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+    hold = () => resolve('Primera mitad. ');
+  });
+  const one = say('d1', 'cuéntame algo sobre marte');
+  await phoneSends(h, one);
+  await post(h, '/api/ai/stop-stream', { chatId: 'chat-1', scope: 'chat', streamId: one.streamId, idempotencyKey: one.idempotencyKey });
+  await until(() => h.db.rows.length === 2);
+  await phoneSends(h, say('d2', 'cuéntame algo sobre venus'));
+  const pending = await (await h.api('/api/chats/chat-1/pending-stream')).json();
+  console.log('T4 snapshot after a Stop    :', JSON.stringify({ status: pending.pending?.status, content: pending.pending?.content, title: pending.pending?.title }));
+  hold();
+  await until(() => h.db.rows.length === 4);
+});

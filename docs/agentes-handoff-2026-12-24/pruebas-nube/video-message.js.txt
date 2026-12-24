@@ -1,0 +1,103 @@
+'use strict';
+
+/**
+ * media/video-message — the line of a video in its chat.
+ *
+ * A render ends on the server with or without a page open, so the server
+ * writes how it ended. The page that asks, and the person who stops it, end up
+ * here too: the first end is the one that stays.
+ */
+
+const FINAL = new Set(['completed', 'failed', 'cancelled']);
+const STOPPED = 'Generación de video detenida por el usuario.';
+const LOST = 'El servidor se reinició mientras se creaba el video. Pídelo otra vez.';
+
+const isFinal = (value) => FINAL.has(String(value?.status || '').toLowerCase());
+
+function filesOf(row) {
+  try {
+    const files = typeof row.files === 'string' ? JSON.parse(row.files) : row.files;
+    return Array.isArray(files) ? files : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The person's message that holds this render, and its entry in `files`. */
+async function findVideoMessage({ prisma, userId, chatId, operationId }) {
+  const rows = await prisma.message.findMany({
+    where: { role: 'ASSISTANT', chat: { userId, ...(chatId ? { id: chatId } : {}) } },
+    orderBy: { timestamp: 'desc' },
+    take: 200,
+    select: { id: true, files: true },
+  });
+  for (const row of rows) {
+    const entry = filesOf(row).find((file) => file && file.operationId === operationId);
+    if (entry) return { row, entry };
+  }
+  return null;
+}
+
+function finished(entry, operation) {
+  const result = operation.result || {};
+  const filename = operation.filename || entry.filename;
+  return {
+    status: 'completed',
+    filename,
+    video_url: result.video_url || `/video/watch/${filename}`,
+    download_url: result.download_url || `/video/download/${filename}`,
+    duration: result.duration || operation.duration || entry.duration,
+    file_size: result.file_size,
+    resolution: result.resolution || entry.resolution,
+    aspect_ratio: result.aspect_ratio || operation.aspect_ratio || entry.aspect_ratio,
+    fal_video_url: result.fal_video_url,
+    // What the next clip of this chat continues from.
+    enhanced_prompt: result.enhanced_prompt || entry.enhanced_prompt || null,
+    continuityMode: result.continuityMode || entry.continuityMode || null,
+    audio: typeof result.audio === 'boolean' ? result.audio : entry.audio,
+    model: result.model || entry.model || null,
+    sourceImageUrl: result.sourceImageUrl || operation.sourceImageUrl || entry.sourceImageUrl,
+    sourceImageUrls: result.sourceImageUrls || operation.sourceImageUrls || entry.sourceImageUrls,
+    imageCount: result.imageCount || operation.imageCount || entry.imageCount,
+    generationType: result.generationType || operation.generationType || entry.generationType,
+  };
+}
+
+function ending(entry, operation) {
+  const status = String(operation.status).toLowerCase();
+  if (status === 'completed') return { changes: finished(entry, operation), content: `Video listo: «${entry.originalPrompt || entry.prompt || 'video'}»` };
+  const at = operation.updatedAt || new Date().toISOString();
+  if (status === 'cancelled') return { changes: { status, error: STOPPED, cancelledAt: operation.cancelledAt || at }, content: STOPPED };
+  const error = operation.error || 'No se pudo crear el video.';
+  return { changes: { status, error, errorDetails: operation.errorDetails, failedAt: at }, content: `No se pudo crear el video. ${error}` };
+}
+
+/** Writes the end of a render in its chat. Does nothing while it runs, or when the end is already there. */
+async function settleVideoMessage({ prisma, userId, chatId, operation, found }) {
+  if (!isFinal(operation)) return null;
+  const message = found || await findVideoMessage({ prisma, userId, chatId, operationId: operation.operationId });
+  if (!message || isFinal(message.entry)) return message?.entry || null;
+  const { changes, content } = ending(message.entry, operation);
+  const files = filesOf(message.row).map((file) => (file && file.operationId === operation.operationId ? { ...file, ...changes } : file));
+  await prisma.message.update({ where: { id: message.row.id }, data: { content, files: JSON.stringify(files) } });
+  return { ...message.entry, ...changes };
+}
+
+/**
+ * The server no longer knows this render: it restarted, or it was long ago.
+ * The chat still knows its file.
+ *
+ * @param {(filename: string) => Promise<boolean>} options.exists
+ */
+async function recoverVideoOperation({ prisma, userId, operationId, exists }) {
+  const found = await findVideoMessage({ prisma, userId, operationId });
+  if (!found) return null;
+  if (isFinal(found.entry)) return found.entry;
+  const { filename } = found.entry;
+  const operation = filename && await exists(filename)
+    ? { operationId, status: 'completed', filename }
+    : { operationId, status: 'failed', error: LOST };
+  return settleVideoMessage({ prisma, userId, operation, found });
+}
+
+module.exports = { settleVideoMessage, recoverVideoOperation, isFinal };
