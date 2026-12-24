@@ -106,7 +106,9 @@ RUN python3 /opt/sira/build_manifests.py /tmp/sira-build \
     # from the directory (omw-1.4) and others only from the zip (vader_lexicon),
     # so keep both: extract every zip in place (read-only rootfs at run time).
     && find /usr/share/nltk_data -name '*.zip' -execdir unzip -oq '{}' \; \
-    && chmod -R a+rX /usr/share/nltk_data \
+    # NLTK refuses data another account could rewrite, and some corpora are
+    # zipped with group/world-writable modes.
+    && chmod -R a+rX,go-w /usr/share/nltk_data \
     && python3 -m ipykernel install --name python3 --prefix /usr/local \
     && rm -rf /tmp/sira-build /workspace/.cache /workspace/.local
 
