@@ -4680,6 +4680,63 @@ const ChatMessageList = React.memo(function ChatMessageList({
 
 ChatMessageList.displayName = "ChatMessageList"
 
+type ChatTranscriptProps = ChatMessageListProps & {
+  scrollAreaRef: React.Ref<HTMLDivElement>
+  viewportRef: React.Ref<HTMLDivElement>
+  logRef: React.Ref<HTMLDivElement>
+  logEndRef: React.Ref<HTMLDivElement>
+}
+
+// The scroll area and the log around the messages stay out of typing as well,
+// not only the messages: when a scroll area renders, React attaches its refs
+// again and searches every element of the conversation for context readers.
+const ChatTranscript = React.memo(function ChatTranscript({
+  scrollAreaRef,
+  viewportRef,
+  logRef,
+  logEndRef,
+  ...list
+}: ChatTranscriptProps) {
+  return (
+    <ScrollArea className="chat-message-scroll flex-1 min-h-0 w-full" ref={scrollAreaRef} viewportRef={viewportRef}>
+      <div
+        ref={logRef}
+        role="log"
+        aria-live="polite"
+        aria-relevant="additions"
+        aria-busy={list.isStreaming}
+        className="chat-log chat-message-scroll-content chat-conversation-column space-y-2 mx-auto w-full"
+      >
+        <ChatMessageList {...list} />
+        <div
+          ref={logEndRef}
+          className="chat-log-end sr-only"
+          tabIndex={-1}
+        />
+      </div>
+    </ScrollArea>
+  )
+})
+
+let mountedWorkspaces = 0
+
+/**
+ * Marks <body> while the workspace is on the page, for the sidebar rules of
+ * workspace.css. The rules used `body:has(.sira-workspace)`, and with that
+ * selector the browser restyled every element of the page on each key.
+ */
+function WorkspaceBodyMark() {
+  React.useLayoutEffect(() => {
+    mountedWorkspaces += 1
+    document.body.dataset.siraWorkspace = ""
+    return () => {
+      mountedWorkspaces -= 1
+      if (mountedWorkspaces === 0) delete document.body.dataset.siraWorkspace
+    }
+  }, [])
+  return null
+}
+
 export default function ChatInterface() {
   return <ChatInterfaceContent />
 }
@@ -7174,6 +7231,7 @@ But first, you need to connect your Spotify account securely using the button be
   const chatViewportRef = React.useRef<HTMLDivElement>(null);
   const chatHeaderRef = React.useRef<HTMLDivElement>(null);
   const chatComposerDockRef = React.useRef<HTMLDivElement>(null);
+  const chatLogRef = React.useRef<HTMLDivElement>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement>(null);
   const [composerExpanded, setComposerExpanded] = React.useState(false)
   const expandComposer = React.useCallback(() => {
@@ -7197,6 +7255,7 @@ But first, you need to connect your Spotify account securely using the button be
     }
   }, [])
   const [composerTextOverflows, setComposerTextOverflows] = React.useState(false)
+  const composerTextOverflowsRef = React.useRef(false)
   const composerShowExpand = composerExpanded || composerTextOverflows
   const chatLayoutVarsRef = React.useRef<Record<string, number>>({});
   const composerResizeFrameRef = React.useRef<number | null>(null);
@@ -7213,6 +7272,8 @@ But first, you need to connect your Spotify account securely using the button be
   const [mentionSearchQuery, setMentionSearchQuery] = React.useState("");
   const mentionSearchQueryRef = React.useRef("");
   mentionSearchQueryRef.current = mentionSearchQuery;
+  const openComposerMenusRef = React.useRef({ slash: false, mention: false });
+  openComposerMenusRef.current = { slash: slashMenuOpen, mention: mentionMenuOpen || mentionTrigger !== null };
   const [mentionHealthById, setMentionHealthById] = React.useState<Record<string, string>>({});
   const [mentionRegistryIds, setMentionRegistryIds] = React.useState<readonly string[]>(REGISTRY_APP_IDS);
   const [selectedMentionIds, setSelectedMentionIds] = React.useState<string[]>([]);
@@ -7263,11 +7324,12 @@ But first, you need to connect your Spotify account securely using the button be
   // Sync the slash menu's open state + filter with the live input value so
   // that pasting "/goal" or deleting the leading "/" toggles the menu
   // immediately (not only via handleTextareaChange, which can miss
-  // programmatic setInput updates).
+  // programmatic setInput updates). Only an open menu is closed: for a state
+  // set to the value it already has, React runs this whole component again.
   React.useEffect(() => {
     const filter = detectSlashFilter(input);
     if (filter === null) {
-      setSlashMenuOpen(false);
+      if (openComposerMenusRef.current.slash) setSlashMenuOpen(false);
     } else {
       setSlashMenuOpen(true);
       setSlashMenuFilter(filter);
@@ -7280,7 +7342,7 @@ But first, you need to connect your Spotify account securely using the button be
       setMentionMenuOpen(true);
       setMentionTrigger(mention);
       if (mentionSearchQueryRef.current) setMentionSearchQuery("");
-    } else if (!mention) {
+    } else if (!mention && openComposerMenusRef.current.mention) {
       setMentionMenuOpen(false);
       setMentionTrigger(null);
     }
@@ -7460,8 +7522,15 @@ But first, you need to connect your Spotify account securely using the button be
     };
 
     setPx("--chat-header-height", chatHeaderRef.current?.getBoundingClientRect().height || 64);
-    setPx("--chat-composer-height", chatComposerDockRef.current?.getBoundingClientRect().height || 96);
-    setPx("--chat-textarea-max-height", textareaRef.current?.clientHeight || 36);
+
+    // Written on the message list, its only reader, and not inherited (see
+    // @property in globals.css). On the root it restyled the whole
+    // conversation each time the draft grew a line.
+    const chatLog = chatLogRef.current;
+    const dockHeight = `${Math.ceil(chatComposerDockRef.current?.getBoundingClientRect().height || 96)}px`;
+    if (chatLog && chatLog.style.getPropertyValue("--chat-composer-height") !== dockHeight) {
+      chatLog.style.setProperty("--chat-composer-height", dockHeight);
+    }
   }, []);
 
   const setComposerInputFocused = React.useCallback((focused: boolean) => {
@@ -7565,7 +7634,10 @@ But first, you need to connect your Spotify account securely using the button be
       minHeight: COMPOSER_TEXTAREA_MIN_PX,
       value: textarea.value,
     });
-    setComposerTextOverflows((prev) => (prev === nextOverflow ? prev : nextOverflow));
+    if (composerTextOverflowsRef.current !== nextOverflow) {
+      composerTextOverflowsRef.current = nextOverflow;
+      setComposerTextOverflows(nextOverflow);
+    }
 
     syncChatLayoutVars();
   }, [applyComposerTextareaMetrics, syncChatLayoutVars]);
@@ -8238,7 +8310,7 @@ But first, you need to connect your Spotify account securely using the button be
           apps={mentionPickerApps}
           enableSearchField
           pinnedAppIds={appPins.pinnedAppIds}
-          onSearchChange={(query) => setMentionSearchQuery(query)}
+          onSearchChange={setMentionSearchQuery}
           onPick={(app) => { void handleAppsMentionPick(app); }}
           onClose={() => {
             setMentionMenuOpen(false);
@@ -14590,6 +14662,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       onDragLeave={handleDragOut}
       onDrop={handleDrop}
     >
+      <WorkspaceBodyMark />
       {useWorkspaceHeading && <h1 className="sr-only">{tComposer("workspace")}</h1>}
       {studio && (typeof studio === "string" || studio.scope === workspaceScope) && (
         <DocumentStudio key={workspaceScope} start={typeof studio === "string" ? studio : studio.source ? "edit" : "new"}
@@ -14965,41 +15038,30 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                       the message list and push the composer dock off a short
                       (mobile) viewport — the "la barra de chat desaparece"
                       bug after the 2nd message. */}
-                  <ScrollArea className="chat-message-scroll flex-1 min-h-0 w-full" ref={scrollAreaRef} viewportRef={setRadixViewport}>
-                    <div
-                      role="log"
-                      aria-live="polite"
-                      aria-relevant="additions"
-                      aria-busy={isCurrentChatStreaming}
-                      className="chat-log chat-message-scroll-content chat-conversation-column space-y-2 mx-auto w-full"
-                    >
-                      <ChatMessageList
-                        chatId={currentChat?.id ?? null}
-                        messages={currentChat?.messages ?? EMPTY_CHAT_MESSAGES}
-                        researchCards={researchCards}
-                        onOpenResearch={setActiveSearchActivityId}
-                        pendingMessages={queuedDisplayMessages}
-                        isStreaming={isCurrentChatStreaming}
-                        radixViewport={radixViewport}
-                        user={user}
-                        onRegenerate={regenerateMessage}
-                        onBranch={branchMessage}
-                        updateMessageInChat={editAndRegenerateRouter}
-                        onToggleSplitView={handleToggleSplitView}
-                        onDocumentPreview={handleDocumentPreview}
-                        onAttachmentPreview={handleAttachmentPreview}
-                        onImagePreview={openImageWorkspace}
-                        focusImageMessage={imageMessageFocus}
-                        onOpenSources={handleOpenSources}
-                        onCreateDocument={openAnswerDocument}
-                      />
-                      <div
-                        ref={chatLogEndRef}
-                        className="chat-log-end sr-only"
-                        tabIndex={-1}
-                      />
-                    </div>
-                  </ScrollArea>
+                  <ChatTranscript
+                    scrollAreaRef={scrollAreaRef}
+                    viewportRef={setRadixViewport}
+                    logRef={chatLogRef}
+                    logEndRef={chatLogEndRef}
+                    chatId={currentChat?.id ?? null}
+                    messages={currentChat?.messages ?? EMPTY_CHAT_MESSAGES}
+                    researchCards={researchCards}
+                    onOpenResearch={setActiveSearchActivityId}
+                    pendingMessages={queuedDisplayMessages}
+                    isStreaming={isCurrentChatStreaming}
+                    radixViewport={radixViewport}
+                    user={user}
+                    onRegenerate={regenerateMessage}
+                    onBranch={branchMessage}
+                    updateMessageInChat={editAndRegenerateRouter}
+                    onToggleSplitView={handleToggleSplitView}
+                    onDocumentPreview={handleDocumentPreview}
+                    onAttachmentPreview={handleAttachmentPreview}
+                    onImagePreview={openImageWorkspace}
+                    focusImageMessage={imageMessageFocus}
+                    onOpenSources={handleOpenSources}
+                    onCreateDocument={openAnswerDocument}
+                  />
 
                   {/* Input & Actions */}
 
