@@ -168,12 +168,60 @@ jobs:
           # Use the built image, not packages installed on the CI host. Both
           # writable directories are bounded tmpfs owned by the runtime user.
           docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
-            --read-only --user 10001:10001 --memory 1g --memory-swap 1g --cpus 1 --pids-limit 256 \
+            --read-only --user 10001:10001 --memory 1g --memory-swap 1g --cpus 1 --pids-limit 100 \
             --tmpfs /tmp:rw,exec,size=256m,uid=10001,gid=10001,mode=1777 \
             --tmpfs /workspace:rw,exec,size=512m,uid=10001,gid=10001,mode=700 \
             --entrypoint python3 siragpt-doc-sandbox:ci \
             /opt/sira/smoke_precision.py /workspace/precision \
             | tee "$proof_dir/results.jsonl"
+
+      - name: The live checks also pass on a many-core server
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Libraries size their thread pools to the host's cores and the
+          # production host has far more than a CI runner. Report 32 cores to
+          # the container and repeat what the publish runs in a live session.
+          work="$RUNNER_TEMP/many-cores"
+          mkdir -p "$work"
+          cat > "$work/cores.c" <<'C'
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <pthread.h>
+          #include <sched.h>
+          #include <string.h>
+          #include <unistd.h>
+          #define CORES 32
+          static int fill(size_t size, cpu_set_t *set) {
+            memset(set, 0, size);
+            for (int cpu = 0; cpu < CORES; cpu++) CPU_SET_S(cpu, size, set);
+            return 0;
+          }
+          int get_nprocs(void) { return CORES; }
+          int get_nprocs_conf(void) { return CORES; }
+          int sched_getaffinity(pid_t pid, size_t size, cpu_set_t *set) { (void)pid; return fill(size, set); }
+          int pthread_getaffinity_np(pthread_t thread, size_t size, cpu_set_t *set) { (void)thread; return fill(size, set); }
+          long sysconf(int name) {
+            static long (*real)(int);
+            if (name == _SC_NPROCESSORS_ONLN || name == _SC_NPROCESSORS_CONF) return CORES;
+            if (!real) real = (long (*)(int))dlsym(RTLD_NEXT, "sysconf");
+            return real(name);
+          }
+          C
+          gcc -shared -fPIC -O1 -o "$work/cores.so" "$work/cores.c" -ldl
+          node -e "process.stdout.write(require('./backend/scripts/verify-agent-sandbox-runtime.cjs').fieldsSource)" > "$work/fields.py"
+          live() {
+            docker run --rm --network none --security-opt no-new-privileges \
+              --memory 1g --memory-swap 1g --cpus 1 --pids-limit 100 \
+              -v "$work:/many-cores:ro" -e LD_PRELOAD=/many-cores/cores.so \
+              --entrypoint python3 siragpt-doc-sandbox:ci -E -s "$@"
+          }
+          test "$(live -c 'import os; print(os.cpu_count())')" = 32
+          live /opt/sira/verify_env.py
+          live /opt/sira/smoke_precision.py /workspace/tmp/release-proof --catalog /opt/sira/capabilities.json
+          live /many-cores/fields.py | tee "$work/fields.txt"
+          grep -q '^SIRA_FIELDS ' "$work/fields.txt"
+          test "$(grep -o '"ok"' "$work/fields.txt" | wc -l)" = 6
 
       - name: Upload precision proof from the built image
         if: always()
