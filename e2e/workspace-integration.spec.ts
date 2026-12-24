@@ -1,5 +1,5 @@
 import { expect } from "@playwright/test"
-import { source } from "./helpers/workspace-app"
+import { source, openMemory } from "./helpers/workspace-app"
 import { test, workspace } from "./helpers/workspace-http"
 
 test.describe.configure({ timeout: 100_000 })
@@ -72,8 +72,7 @@ test("search, confirmed memory and two concurrent tool approvals cross the local
   expect(count("agent/permission")).toBe(4)
   expect(executions()).toEqual(["write_file"])
 
-  await page.getByTestId("workspace-memory").click()
-  const dialog = page.getByRole("dialog")
+  const dialog = await openMemory(page)
   await expect(dialog.getByText(source.url, { exact: true })).toBeVisible()
   page.once("dialog", d => d.accept())
   await dialog.getByLabel("Borrar recuerdo").click()
@@ -120,8 +119,7 @@ test("the memory dialog consolidates, preserves a newer entry on undo and clears
   }
   const history = async (headers = {}) => (await (await request.get(api + "/memory/consolidation", { headers })).json()).reports
   await request.post(api + "/memory", { headers: other, data: { text: "Otra cuenta" } })
-  await page.getByTestId("workspace-memory").click()
-  const dialog = page.getByRole("dialog")
+  const dialog = await openMemory(page)
   const input = dialog.getByLabel("Nuevo recuerdo")
   const add = async (text: string) => {
     await input.fill(text)
@@ -174,8 +172,7 @@ test("a changed entry blocks a stale undo across two local clients", async ({ pa
   for (const text of ["Usar tablas del mes", "Tablas sencillas"]) {
     expect((await request.post(api + "/memory", { data: { text } })).ok()).toBe(true)
   }
-  await page.getByTestId("workspace-memory").click()
-  const dialog = page.getByRole("dialog")
+  const dialog = await openMemory(page)
   await dialog.getByRole("button", { name: "Consolidar ahora" }).click()
   const undo = dialog.getByRole("button", { name: "Deshacer" })
   await expect(undo).toBeEnabled()
@@ -197,8 +194,7 @@ test("reviewed memory changes require an explicit choice after a competing edit,
   const target = path + "/" + original.id
   const edits = () => events.filter(e => e.method === "PATCH" && e.request === "/api/memory/" + original.id).length
   const load = async () => (await (await request.get(path)).json()).entries
-  await page.getByTestId("workspace-memory").click()
-  const dialog = page.getByRole("dialog")
+  const dialog = await openMemory(page)
   await expect(dialog.getByTestId("memory-active-pill")).toHaveText("Memoria activa")
   await dialog.getByLabel("Editar recuerdo").click()
   const draft = dialog.getByLabel("Texto del recuerdo")
@@ -249,8 +245,7 @@ test("a deleted memory stays deleted until an explicit new save, and an empty li
   const posts = () => events.filter(e => e.method === "POST" && e.request === "/api/memory").length
   const clears = () => events.filter(e => e.method === "DELETE" && e.request === "/api/memory").length
   const original = (await (await request.post(path, { data: { text: "Formato semanal" } })).json()).entry
-  await page.getByTestId("workspace-memory").click()
-  const dialog = page.getByRole("dialog")
+  const dialog = await openMemory(page)
   await dialog.getByLabel("Editar recuerdo").click()
   await dialog.getByLabel("Texto del recuerdo").fill("Formato mensual")
   expect((await request.delete(path + "/" + original.id)).ok()).toBe(true)
@@ -289,8 +284,7 @@ test("English memory controls edit only the selected category and keep text inta
   const { api, events } = local
   const { errors } = await workspace(page, api)
   const path = api + "/memory"
-  await page.getByTestId("workspace-memory").click()
-  const dialog = page.getByRole("dialog")
+  const dialog = await openMemory(page)
   const category = dialog.getByRole("combobox", { name: "Memory category" })
   await expect(category).toHaveValue("personal")
   await expect(category.locator("option:checked")).toHaveText("Personal details")

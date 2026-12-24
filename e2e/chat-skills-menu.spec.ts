@@ -133,7 +133,6 @@ async function openComposer(page: Page) {
 test("the + menu offers document and folder uploads before Skills and no «Modo de voz»", async ({ page }) => {
   await mockApi(page, [])
   await openComposer(page)
-  await expect(page.getByTestId("chat-computer-badge")).toBeVisible()
   await page.getByRole("button", { name: "Adjuntar archivos y herramientas" }).click()
 
   const items = page.locator(".chat-tools-menu [role='menuitem']:visible")

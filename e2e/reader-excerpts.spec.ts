@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test"
 import { withGeneration } from "./helpers/generate-browser"
-import { source } from "./helpers/workspace-app"
+import { source, openReader } from "./helpers/workspace-app"
 import { parseReadingQuestion } from "../lib/chat/reader-excerpts"
 
 const prompt = "¿Qué variación se registró?"
@@ -86,7 +86,7 @@ for (const width of [1518, 390, 320]) {
       await page.screenshot({ path: info.outputPath("citation-" + width + ".png"), animations: "disabled" })
       expect(state.sent("/chats")).toHaveLength(1)
       expect(JSON.stringify(state.sent("/chats"))).not.toContain(excerpt)
-      await page.getByTestId("workspace-open-reader").click()
+      await openReader(page)
       await page.getByTestId("reader-compare").click()
       await compare.getByTestId("open-reading-notes").click()
       await expect(compare.getByLabel("Nota de la cita 1")).toHaveValue(privateComment)
