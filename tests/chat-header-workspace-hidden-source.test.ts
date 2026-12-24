@@ -14,8 +14,8 @@ describe("/agentes header", () => {
     assert.doesNotMatch(chatInterface, /aria-pressed=\{coworkPanelOpen\}[\s\S]{0,180}<BriefcaseBusiness/)
   })
 
-  it("keeps the computer and share actions", () => {
-    assert.match(chatInterface, /data-testid="chat-computer-button"/)
+  it("keeps the browser and share actions", () => {
+    assert.match(chatInterface, /data-testid="chat-browser-button"/)
     assert.match(chatInterface, /title="Compartir conversación completa"/)
   })
 })

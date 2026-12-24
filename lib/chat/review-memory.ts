@@ -1,15 +1,9 @@
-import { apiClient } from "@/lib/api"
+import type { apiClient } from "@/lib/api"
 import { publicLink } from "./browser-reader"
-import { refreshMemoryStatus } from "./use-memory-status"
 
-/** Keep manual facts in the same units and normalization as the vault. Never slice. */
-export const MEMORY_NOTE_LIMIT = 400
-export function noteText(value: string): string {
+/** The vault keeps a fact on one line, with single spaces. */
+function noteText(value: string): string {
   return value.replace(/\s+/g, " ").trim()
-}
-
-export function withinNoteLimit(value: string): boolean {
-  return value.length >= 3 && value.length <= MEMORY_NOTE_LIMIT
 }
 
 // Duplicate prose can retain the original case and accents. URL paths are exact.
@@ -37,12 +31,4 @@ export function reviewedSaveOutcome(value: string, topic: string, receipt: Await
     throw new Error("invalid_receipt")
   }
   return created === false ? "alreadySaved" : "added"
-}
-
-export async function saveReviewedNote(owner: string, value: string, topic: string): Promise<NoteSaveOutcome> {
-  const text = noteText(value)
-  if (!owner || !withinNoteLimit(text)) throw new Error("invalid_note")
-  const outcome = reviewedSaveOutcome(text, topic, await apiClient.addMemoryEntry(text, topic, owner))
-  void refreshMemoryStatus(owner, { invalidate: true })
-  return outcome
 }

@@ -8,8 +8,7 @@ import { invalidateAuthSession } from "@/lib/authenticated-fetch"
 const { read, write, check, notices } = vi.hoisted(() => ({
   read: vi.fn(), write: vi.fn(), check: vi.fn(), notices: vi.fn(),
 }))
-vi.mock("@/lib/api", () => ({ apiClient: { getMemoryLinks: read, addMemoryEntry: write,
-  getMemoryStatus: vi.fn(async () => ({ stats: { total: 1 } })) } }))
+vi.mock("@/lib/api", () => ({ apiClient: { getMemoryLinks: read, addMemoryEntry: write } }))
 vi.mock("@/lib/computer-navigate-client", () => ({ confirmBrowserSource: check }))
 vi.mock("sonner", () => ({ toast: { success: notices, error: notices } }))
 vi.mock("next-intl", () => ({ useTranslations: () => (key: string) => key }))

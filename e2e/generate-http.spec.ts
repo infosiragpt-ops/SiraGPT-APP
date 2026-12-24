@@ -1,7 +1,7 @@
 import { test, expect, type Page } from "@playwright/test"
 import { readFile } from "node:fs/promises"
 import JSZip from "jszip"
-import { source } from "./helpers/workspace-app"
+import { source, openMemory, openReader } from "./helpers/workspace-app"
 import { withGeneration } from "./helpers/generate-browser"
 
 const answer = "El atlas confirma el valor de 71."
@@ -33,8 +33,7 @@ async function reopenedHistory(page: Page) {
 }
 
 async function ask(page: Page, editor: ReturnType<Page["locator"]>) {
-  await page.getByTestId("workspace-memory").click()
-  const dialog = page.getByRole("dialog")
+  const dialog = await openMemory(page)
   const input = dialog.getByLabel("Nuevo recuerdo")
   await input.fill(preference)
   await input.press("Enter")
@@ -49,8 +48,7 @@ async function prepareAtlas(page: Page, editor: ReturnType<Page["locator"]>) {
   const prompt = atlasPrompt
   await editor.fill(prompt)
   await expect(editor).toBeFocused()
-  const mobile = page.viewportSize()!.width < 768
-  await page.getByTestId(mobile ? "workspace-open-reader" : "workspace-search").click()
+  await openReader(page)
   const reader = page.getByTestId("workspace-reader")
   const box = reader.getByRole("textbox")
   await box.fill("atlas solar")

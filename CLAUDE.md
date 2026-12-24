@@ -3012,7 +3012,7 @@ primera orden del mensaje:
 
 Cada tecla volvía a calcular el estilo de toda la conversación: 9,3 s en el motor de Safari y 0,7 s en Chrome lento con
 159 fórmulas; ahora 29 y 94 ms. Las causas, para no repetirlas al tocar `/agentes`:
-- `body:has(…)` o `:has()` en un contenedor de la conversación: `WorkspaceBodyMark` marca el `<body>` en su lugar.
+- `body:has(…)` o `:has()` en un contenedor de la conversación: la barra lateral lleva sus propias clases.
 - `:not(:where(.not-prose *))` busca hacia arriba desde cada elemento de una respuesta. La app no usa `not-prose`;
   `tailwind.config.js` genera la tipografía sin esa búsqueda.
 - Una variable heredada que cambia al escribir. `--chat-composer-height` se escribe en su único lector y se declara con
@@ -3058,6 +3058,22 @@ documento con el modelo seleccionado…».
 - Tests: `backend/tests/{agent-task-gpt6-tools,docx-engine-cover-add,docx-engine-cover-review,docx-engine-text-tools-review,docx-engine-chat-models}.test.js`,
   casos en `openai-sampling-params`, `agent-runner-create-routing`, `agent-runner-office-delivery` y
   `tests/document-sandbox-client.test.ts`.
+
+## Pantalla de /agentes más minimalista (added 2026-12-24)
+
+Pedido de Luis: «Chat agéntico | Coding» arriba a la izquierda, al lado de «Contraer barra lateral», sin memoria en la
+interfaz y con un solo navegador. Sustituye al lockup «SiraGPT» del sidebar (2026-10-01), a la memoria del «+»
+(2026-09-30) y al botón de la computadora.
+- **Modo** (`components/chat/workspace-modes.tsx`, `lib/chat/workspace-mode-sync.ts`): el par vive en la cabecera
+  del sidebar; la del chat solo lo muestra con el sidebar cerrado. En otra página ninguno está marcado y un clic pide el
+  modo y vuelve a la conversación abierta o a un chat nuevo.
+- **Un navegador** (`components/chat/browser-views.tsx`): el globo (`chat-browser-button`) lo abre y lo cierra. Un solo
+  selector con las vistas del proyecto, de lectura e interactiva (`BrowserView = "project" | "reader" | "interactive"`).
+  El escritorio, los archivos y la terminal de la nube siguen en su menú ⋮.
+- **Memoria**: fuera del chat (cerebro de la cabecera, «+ → Memoria», «Recordar»). Sigue en Ajustes → Memoria, en las
+  aprobaciones y en el panel de fuentes; para guardar algo se escribe en el chat.
+- `components/chat/workspace.css` es monocromo y mucho más corto. Nada de `:has()` sobre un contenedor de la
+  conversación (ver «Escribir sin demora en un chat largo»).
 
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP

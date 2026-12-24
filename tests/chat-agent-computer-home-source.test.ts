@@ -17,19 +17,13 @@ const bootEs = "Arranca" + "ndo"
 const runEs = "Ejecu" + "tar"
 
 describe("chat agent computer home", () => {
-  it("places the computer button and navigator globe before share", () => {
+  it("places the one browser button before share", () => {
     const chat = source("components/chat-interface-enhanced.tsx")
-    const buttonIdx = chat.indexOf('data-testid="chat-computer-button"')
-    const shareIdx = chat.indexOf('title="Compartir conversación completa"')
     const browserIdx = chat.indexOf('data-testid="chat-browser-button"')
-    assert.ok(buttonIdx > 0, "missing chat-computer-button")
-    assert.ok(browserIdx > buttonIdx, "navigator globe must sit after the computer")
-    assert.ok(shareIdx > browserIdx, "computer and navigator must sit before share")
-    assert.ok(browserIdx - buttonIdx < 900, "navigator must sit immediately beside the computer")
-    assert.match(chat, /title="Computadora"/)
-    assert.match(chat, /aria-label="Computadora"/)
+    const shareIdx = chat.indexOf('title="Compartir conversación completa"')
+    assert.ok(browserIdx > 0, "missing chat-browser-button")
+    assert.ok(shareIdx > browserIdx, "the browser must sit before share")
     assert.match(chat, /title="Navegador"/)
-    assert.match(chat, /<Monitor className="h-\[18px\] w-\[18px\]" \/>/)
     assert.match(chat, /<ChatAgentComputerPanel/)
   })
 
@@ -85,13 +79,13 @@ describe("chat agent computer home", () => {
     const pane = source("components/code/department-computer-pane.tsx")
     const shell = source("components/code/agent-computer-shell.tsx")
     const chat = source("components/chat-interface-enhanced.tsx")
-    const buttonIdx = chat.indexOf('data-testid="chat-computer-button"')
+    const buttonIdx = chat.indexOf('data-testid="chat-browser-button"')
     const chromeSnippet = chat.slice(Math.max(0, buttonIdx - 400), buttonIdx + 900)
     for (const [name, src] of [
       ["panel", panel],
       ["pane", pane],
       ["shell", shell],
-      ["chat-computer-button", chromeSnippet],
+      ["chat-browser-button", chromeSnippet],
     ] as const) {
       assert.doesNotMatch(src, new RegExp(bootEs, "i"), `${name} must not contain ${bootEs}`)
       assert.doesNotMatch(src, new RegExp(runEs, "i"), `${name} must not contain ${runEs}`)

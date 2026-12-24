@@ -3,7 +3,7 @@ import { once } from "node:events"
 import { writeFile } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, expect, test } from "@playwright/test"
-import { fixture } from "./helpers/workspace-app"
+import { fixture, browserView, openReader } from "./helpers/workspace-app"
 import { fixturePort } from "./helpers/fixture-listener"
 
 type Agent = {
@@ -244,8 +244,7 @@ for (const [width, operation] of cases) test("live panel " + operation + " at " 
       const visit = reader.getByRole("button", { name: "Interactivo", exact: true })
       const menu = page.getByRole("button", { name: "Más opciones del navegador" })
       const back = async () => {
-        await menu.click()
-        await page.getByRole("menuitem", { name: "Volver al lector" }).click()
+        await browserView(page, "Lectura").click()
         await expect(box).toBeFocused()
         await expect(host).toHaveCount(0)
         await expect.poll(() => actions.at(-1)).toBe("browser_restore")
@@ -262,7 +261,7 @@ for (const [width, operation] of cases) test("live panel " + operation + " at " 
       const typed = "Solo artículos recientes"
       const search = "https://www.google.com/search?q=" + encodeURIComponent(query)
       await editor.fill("Conservar este borrador")
-      await page.locator('[data-testid="workspace-open-reader"]:visible, [data-testid="workspace-search"]:visible').first().click()
+      await openReader(page)
       await box.fill(typed)
       await reader.getByTestId("reader-filters").click()
       await reader.getByLabel("Sitio y subdominios").fill("docs.example.org")

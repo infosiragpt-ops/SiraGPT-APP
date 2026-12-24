@@ -16,7 +16,6 @@ import {
 
 import { cn } from "@/lib/utils"
 import { SidebarMoreMedia } from "@/components/sidebar/sidebar-more-media"
-import { requestWorkspaceMode } from "@/lib/chat/workspace-mode-sync"
 import type { MediaLaunchMode } from "@/lib/chat/media-mode-launch"
 
 export interface CodingSidebarProject {
@@ -66,40 +65,6 @@ const COMPACT_ICON = "h-4 w-4 shrink-0 text-muted-foreground group-hover/coding-
 function formatTitle(title: unknown): string {
   const clean = typeof title === "string" ? title.trim() : ""
   return clean || "Sesión sin título"
-}
-
-export function CodingSidebarHeaderToggle() {
-  return (
-    <div
-      className="inline-flex items-center rounded-lg bg-foreground/[0.06] p-0.5 dark:bg-white/[0.08]"
-      role="group"
-      aria-label="Cambiar modo del espacio"
-      data-testid="coding-sidebar-mode-toggle"
-    >
-      <button
-        type="button"
-        data-testid="sidebar-mode-chat"
-        aria-label="Chat agéntico"
-        title="Chat agéntico"
-        aria-pressed={false}
-        onClick={() => requestWorkspaceMode("chat")}
-        className="flex h-6 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground"
-      >
-        <MessageCircle className="h-3.5 w-3.5" aria-hidden="true" />
-      </button>
-      <button
-        type="button"
-        data-testid="sidebar-mode-coding"
-        aria-label="Coding"
-        title="Coding"
-        aria-pressed={true}
-        onClick={() => requestWorkspaceMode("coding")}
-        className="flex h-6 w-7 items-center justify-center rounded-md bg-background text-foreground shadow-sm"
-      >
-        <Code2 className="h-3.5 w-3.5" aria-hidden="true" />
-      </button>
-    </div>
-  )
 }
 
 export function CodingSidebar({
@@ -192,15 +157,6 @@ export function CodingSidebar({
           className="flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground"
         >
           <Search className="h-4 w-4" />
-        </button>
-        <button
-          type="button"
-          onClick={() => requestWorkspaceMode("chat")}
-          aria-label="Cambiar a Chat agéntico"
-          title="Chat agéntico"
-          className="flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground"
-        >
-          <MessageCircle className="h-4 w-4" />
         </button>
       </div>
     )

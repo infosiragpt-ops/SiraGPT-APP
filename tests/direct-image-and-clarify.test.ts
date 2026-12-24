@@ -108,18 +108,11 @@ describe("clarification on unclear and ambiguous prompts", () => {
 
 describe("Coding view redesign and removal of manual Imágenes menu item (source contract)", () => {
   const chatInterface = fs.readFileSync(path.join(process.cwd(), "components", "chat-interface-enhanced.tsx"), "utf8")
-  const workspaceControls = fs.readFileSync(path.join(process.cwd(), "components", "chat", "workspace-controls.tsx"), "utf8")
   const appSidebar = fs.readFileSync(path.join(process.cwd(), "components", "app-sidebar.tsx"), "utf8")
-
-  it("omits SiraWave in Coding mode while keeping it in Chat agéntico", () => {
-    assert.match(workspaceControls, /\{!coding && <SiraWave coding=\{false\} \/>\}/)
-  })
 
   it("wires CodingControlBar into Coding landing and CodingSidebar into AppSidebar", () => {
     assert.match(chatInterface, /<CodingControlBar/)
-    assert.match(chatInterface, /data-testid="coding-new-session-title"/)
     assert.match(appSidebar, /<CodingSidebar/)
-    assert.match(appSidebar, /<CodingSidebarHeaderToggle/)
   })
 
   it("removes the manual Imágenes option from the composer '+' menu", () => {

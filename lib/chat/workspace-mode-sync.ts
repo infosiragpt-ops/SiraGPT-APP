@@ -1,68 +1,40 @@
 "use client"
 
-import * as React from "react"
+import { useSyncExternalStore } from "react"
 import type { WorkspaceMode } from "./use-workspace-mode"
 
-export const WORKSPACE_MODE_SYNC_EVENT = "sira:workspace-mode-sync"
-export const WORKSPACE_MODE_REQUEST_EVENT = "sira:workspace-mode-request"
-
-let currentSyncedMode: WorkspaceMode = "chat"
+// The chat page owns the mode of each conversation. The sidebar shows it and
+// asks for another one. A request made from another page waits for the chat.
+let shown: WorkspaceMode = "chat"
+let waiting: WorkspaceMode | null = null
+let page: ((mode: WorkspaceMode) => void) | null = null
 const listeners = new Set<() => void>()
 
-function notifyListeners() {
-  for (const listener of listeners) {
-    try {
-      listener()
-    } catch {
-      // Never let one subscriber break others.
-    }
-  }
-}
-
 export function publishWorkspaceMode(mode: WorkspaceMode) {
-  if (currentSyncedMode === mode) return
-  currentSyncedMode = mode
-  notifyListeners()
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent<WorkspaceMode>(WORKSPACE_MODE_SYNC_EVENT, { detail: mode }))
-  }
+  if (shown === mode) return
+  shown = mode
+  for (const notify of listeners) notify()
 }
 
 export function requestWorkspaceMode(mode: WorkspaceMode) {
-  publishWorkspaceMode(mode)
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent<WorkspaceMode>(WORKSPACE_MODE_REQUEST_EVENT, { detail: mode }))
-  }
+  if (page) page(mode)
+  else waiting = mode
 }
 
-export function getSyncedWorkspaceMode(): WorkspaceMode {
-  return currentSyncedMode
+/** The open chat page. It receives at once a request that was waiting for it. */
+export function onWorkspaceModeRequest(select: (mode: WorkspaceMode) => void) {
+  page = select
+  const mode = waiting
+  waiting = null
+  if (mode) select(mode)
+  return () => { if (page === select) page = null }
 }
 
-function subscribe(callback: () => void) {
-  listeners.add(callback)
-  const onSync = (event: Event) => {
-    const next = (event as CustomEvent<WorkspaceMode>).detail
-    if (next === "chat" || next === "coding") {
-      currentSyncedMode = next
-      callback()
-    }
-  }
-  if (typeof window !== "undefined") {
-    window.addEventListener(WORKSPACE_MODE_SYNC_EVENT, onSync)
-  }
-  return () => {
-    listeners.delete(callback)
-    if (typeof window !== "undefined") {
-      window.removeEventListener(WORKSPACE_MODE_SYNC_EVENT, onSync)
-    }
-  }
+function subscribe(notify: () => void) {
+  listeners.add(notify)
+  return () => { listeners.delete(notify) }
 }
 
 export function useSyncedWorkspaceMode(): WorkspaceMode {
-  return React.useSyncExternalStore(
-    subscribe,
-    getSyncedWorkspaceMode,
-    () => "chat" as const,
-  )
+  return useSyncExternalStore(subscribe, () => shown, () => "chat")
 }

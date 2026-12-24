@@ -87,18 +87,18 @@ describe("client navigator URL gate", () => {
 })
 
 describe("integrated browser chrome source contract", () => {
-  it("places the globe navigator immediately beside the computer", () => {
+  it("has one browser, opened by one button, with its views inside", () => {
     const chat = source("components/chat-interface-enhanced.tsx")
-    const computerIdx = chat.indexOf('data-testid="chat-computer-button"')
     const browserIdx = chat.indexOf('data-testid="chat-browser-button"')
     const shareIdx = chat.indexOf('title="Compartir conversación completa"')
-    assert.ok(computerIdx > 0, "missing computer button")
-    assert.ok(browserIdx > computerIdx, "globe must sit after the computer")
+    assert.ok(browserIdx > 0, "missing browser button")
     assert.ok(shareIdx > browserIdx, "share stays after the navigator")
-    assert.ok(browserIdx - computerIdx < 900, "globe must sit immediately beside the computer")
+    for (const file of ["chat/workspace-browser", "chat/integrated-browser-bar", "agentes/coding-preview-pane"]) {
+      assert.match(source(`components/${file}.tsx`), /<BrowserViews /, file)
+    }
     assert.match(chat, /title="Navegador"/)
     assert.match(chat, /aria-label="Navegador"/)
-    assert.match(chat, /openComputerPanel\(\{ browser: true/)
+    assert.match(chat, /onSelectView=\{showBrowser\}/)
     // Opening the clean browser preserves the current tab instead of forcing
     // a search home page. Explicit prompts still use browserUrlFromPrompt.
     assert.doesNotMatch(chat, /url: DEFAULT_BROWSER_HOME/)
