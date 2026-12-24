@@ -26,6 +26,22 @@ function hasInlineSource(prompt, intent) {
   return false;
 }
 
+// Words of programming with no repository, no code and nothing to build:
+// «revisa la web», «cambia el nombre de la app».
+function namesNoSource(prompt) {
+  const intent = require('../agents/software-build-intent').detectCodingIntent(prompt);
+  return intent.kind !== 'create' && !intent.repositoryUrl && !hasInlineSource(prompt, intent);
+}
+
+const NOTHING_TO_CHANGE = new Set(['coding_forbidden', 'coding_source_required', 'coding_repository_url_required']);
+
+// A refusal to program is for software. In a chat without a project, beside a
+// picture, those words are about what it shows: any other message is answered.
+async function isAboutPicture(access, { prompt, pictureIntent, user, chatId, db, sent }) {
+  if (access.ok || !NOTHING_TO_CHANGE.has(access.error) || pictureIntent === 'words' || !namesNoSource(prompt)) return false;
+  return require('../media/chat-pictures').besidePicture(db, { userId: user?.id, chatId, sent });
+}
+
 // A review is an answer about a client-side excerpt, not a request to
 // infer, create, repair, import, start or open any project. The supplied
 // project ID only narrows the existing binding of this authenticated chat.
@@ -197,4 +213,4 @@ function codingTools({ researchTools = [] } = {}) {
     changes.projectChangesTool, changes.projectOpenPullRequestTool, changes.projectPullRequestChecksTool,
     ...researchTools.filter((tool) => tool && ['web_search', 'read_url'].includes(tool.name) && tool.readOnly === true)];
 }
-module.exports = { authorizeChatCoding, authorizeCodeReview, buildCodeReviewPrompt, prepareChatCodingWorkspace, codingWorkspaceEvent, WORKSPACE_POLICY, codingTools };
+module.exports = { authorizeChatCoding, authorizeCodeReview, buildCodeReviewPrompt, prepareChatCodingWorkspace, namesNoSource, isAboutPicture, codingWorkspaceEvent, WORKSPACE_POLICY, codingTools };

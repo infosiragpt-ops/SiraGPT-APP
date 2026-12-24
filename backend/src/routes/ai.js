@@ -3176,15 +3176,20 @@ router.post(
       const codingWorkspaceInput = {
         user: req.user, chatId, db: prisma, prompt,
         hasAttachments: Array.isArray(files) && files.length > 0,
-        modality: req.body.chip || req.body.modality || req.body.generationLane || req.body.lane || null,
+        // The picked model read «revisa si la web se lee bien» as a question about a picture.
+        modality: req.body.chip || req.body.modality || req.body.generationLane || req.body.lane
+          || (['about', 'both'].includes(req.body.pictureIntent) && codingWorkspaceService.namesNoSource(prompt) ? 'image' : null),
         disableAgentic: req.body.disableAgentic === true,
         signal,
       };
       // Text is authoritative; a client flag cannot grant access or create a
       // project. Authorization has no side effects until preflight passes.
-      const codingAccess = __publicWebReadonly || webSearchMode === 'dedicated' || workspaceMode === 'chat'
+      let codingAccess = __publicWebReadonly || webSearchMode === 'dedicated' || workspaceMode === 'chat'
         ? { ok: true, active: false }
         : await codingWorkspaceService.prepareChatCodingWorkspace({ ...codingWorkspaceInput, provision: false });
+      if (await codingWorkspaceService.isAboutPicture(codingAccess, {
+        ...codingWorkspaceInput, pictureIntent: req.body.pictureIntent, sent: (Array.isArray(files) ? files : []).map(resolveFileId).filter(Boolean),
+      })) codingAccess = { ok: true, active: false };
       if (!codingAccess.ok) return res.status(codingAccess.status).json({ error: codingAccess.error, message: codingAccess.message });
       let verifiedCodingWorkspace = codingAccess.active ? { projectId: codingAccess.projectId } : null;
       if (verifiedCodingWorkspace && !__hasResumeRequest && !require('../services/agent-harness/run-agent-turn').harnessEnabled()) {

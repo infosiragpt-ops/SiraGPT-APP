@@ -91,6 +91,16 @@ function picturesInView(messages) {
   return { back, pictures: back < 0 ? [] : visible[back] };
 }
 
+/** Whether a picture came with the message or is still in view in the chat. */
+async function besidePicture(prisma, { userId, chatId, sent = [] }) {
+  if (picturesInView(await readChat(prisma, { userId, chatId, take: PICTURE_IN_VIEW })).pictures.length) return true;
+  if (!userId || !sent.length) return false;
+  try {
+    const files = await prisma.file.findMany({ where: { id: { in: sent.map(String) }, userId }, select: { originalName: true, mimeType: true } });
+    return files.some(isImageEntry);
+  } catch { return false; }
+}
+
 const wordsIn = (text) => String(text).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').match(/[a-z0-9]{4,}/g) || [];
 /** «qué significa el logo de adidas» is not about the cat that the chat drew. */
 const mayShow = ({ drawn, about }, shows) => !drawn || !about || !shows
@@ -169,4 +179,4 @@ function drawnPictureFile(id, userId) {
   };
 }
 
-module.exports = { readChat, picturesInView, picturesForTurn, drawnPictureFile };
+module.exports = { readChat, picturesInView, besidePicture, picturesForTurn, drawnPictureFile };
