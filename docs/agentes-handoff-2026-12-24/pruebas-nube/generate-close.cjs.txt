@@ -1,0 +1,65 @@
+'use strict';
+// Proof: what happens to a Coding turn when the page is closed in the middle.
+// Real /api/ai/generate, real chats router, real project tools and files on
+// disk; the model, the account and the database are the repo's own fakes.
+const REPO = '/home/user/SiraGPT-APP/backend';
+process.env.NODE_ENV = 'test';
+delete process.env.REDIS_URL;
+const fs = require('node:fs');
+const { codingHttpApp, codingBody } = require(REPO + '/tests/helpers/coding-http-app');
+
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const quiet = fn => { const saved = {}; for (const k of ['log', 'info', 'warn', 'error', 'debug']) { saved[k] = console[k]; console[k] = () => {}; }
+  return () => { for (const k of Object.keys(saved)) console[k] = saved[k]; }; };
+
+(async () => {
+  const restore = quiet();
+  const out = [];
+  const say = (label, value) => out.push(label + ': ' + (typeof value === 'string' ? value : JSON.stringify(value)));
+  const h = await codingHttpApp();
+  try {
+    let release;
+    const gate = new Promise(r => { release = r; });
+    let reached;
+    const atExec = new Promise(r => { reached = r; });
+    h.script.beforeCall = async name => { if (name === 'project_exec') { reached(); await gate; } };
+
+    const page = new AbortController();
+    const response = await h.generate(codingBody('close-page'), undefined, page.signal);
+    say('1. status of the turn', String(response.status));
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let raw = '';
+    (async () => { try { for (;;) { const p = await reader.read(); if (p.done) break; raw += decoder.decode(p.value, { stream: true }); } } catch {} })();
+    await atExec;                       // the agent already wrote the file, now runs the command
+    say('2. file already changed on the server', fs.readFileSync(h.file, 'utf8').trim());
+    say('2. rows saved in the chat while it works (page open)', h.db.rows.length);
+    page.abort();                       // the person closes the page
+    await wait(200);
+    const pending = await h.api('/api/chats/chat-1/pending-stream');
+    const body = await pending.json().catch(() => null);
+    say('3. page closed · GET pending-stream', { status: pending.status, body });
+    const chat = await h.api('/api/chats/chat-1');
+    const chatBody = await chat.json().catch(() => null);
+    say('3. page closed · GET chat', { status: chat.status, messages: (chatBody?.chat?.messages || chatBody?.messages || []).map(m => [m.role, String(m.content).slice(0, 60)]) });
+    say('3. rows saved while the page is closed and it works', h.db.rows.length);
+    // Another device wants to stop it: it only knows the chat.
+    const stop = await h.post('/api/ai/stop-stream', { chatId: 'chat-1', scope: 'chat' });
+    say('4. other device · Stop with the chat id only', { status: stop.status, body: await stop.json().catch(() => null) });
+    release();
+    for (let i = 0; i < 100 && h.db.rows.length < 2; i++) await wait(100);
+    say('5. rows after the turn ended with the page closed', h.db.rows.map(r => [r.role, String(r.content).slice(0, 80)]));
+    say('5. work done', { effects: h.effects.map(e => e.action), quota: h.counts.quota, usage: h.counts.usage });
+    const after = await h.api('/api/chats/chat-1/pending-stream');
+    say('6. GET pending-stream after it ended', await after.json().catch(() => null));
+    say('failures', { unexpected: h.unexpected, failures: h.failures });
+  } catch (err) {
+    say('ERROR', err.stack);
+  } finally {
+    h.script.beforeCall = null;
+    await h.close().catch(e => say('close', e.message));
+    restore();
+    console.log(out.join('\n'));
+    process.exit(0);
+  }
+})();

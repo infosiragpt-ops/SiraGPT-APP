@@ -1,0 +1,195 @@
+'use strict';
+// Does the store of agent tasks, as it is today, already give a spoken text the
+// whole path the owner asked for? Only functions of the repository are used:
+//   routes/agent-task.js INTERNAL (createTaskRecord, appendTaskEvent, reduceAgentState, serializeAgentState)
+//   services/agents/task-message-store.js (ensureTaskMessages, saveTaskAnswer)
+//   services/agents/task-store.js (markTaskStatus, touchTaskHeartbeat)
+//   GET /api/chats/:id/pending-stream, GET /api/agent/task/:id/events, POST /api/agent/task/:id/cancel
+//   services/agents/agent-task-boot-recovery.js, services/chat-work-summary.js
+//   lib/api.ts resolveChatAgentTaskForRecovery (the browser's own choice)
+// The provider and the Prisma boundary are fakes.
+process.env.NODE_ENV = 'test';
+delete process.env.REDIS_URL;
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const repo = '/home/user/SiraGPT-APP/backend';
+const say = console.log.bind(console);
+if (!process.env.LOUD) for (const k of ['log', 'info', 'warn', 'debug', 'error']) console[k] = () => {};
+const { generateHttpApp } = require(repo + '/tests/helpers/generate-http-app');
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const slow = (ms, signal) => new Promise((resolve, reject) => {
+  const stop = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+  if (signal.aborted) return stop();
+  const t = setTimeout(resolve, ms);
+  signal.addEventListener('abort', () => { clearTimeout(t); stop(); }, { once: true });
+});
+
+// The browser's own rule, taken from its source.
+const ts = require('/home/user/SiraGPT-APP/node_modules/typescript');
+const api = fs.readFileSync('/home/user/SiraGPT-APP/lib/api.ts', 'utf8');
+const from = api.indexOf('const RECOVERABLE_AGENT_TASK_STATUSES');
+const start = api.indexOf('export function resolveChatAgentTaskForRecovery');
+const end = api.indexOf('\n}\n', start) + 3;
+const source = api.slice(from, api.indexOf('])', from) + 2) + '\n' + api.slice(start, end);
+const browser = { exports: {} };
+new Function('exports', 'module', ts.transpileModule(source, { compilerOptions: { module: 'CommonJS', target: 'ES2022' } }).outputText)(browser.exports, browser);
+const { resolveChatAgentTaskForRecovery } = browser.exports;
+
+(async () => {
+  const h = await generateHttpApp();
+  const { INTERNAL } = require(repo + '/src/routes/agent-task');
+  const messages = require(repo + '/src/services/agents/task-message-store');
+  const taskStore = require(repo + '/src/services/agents/task-store');
+  const recovery = require(repo + '/src/services/agents/agent-task-boot-recovery');
+  const { readChatWork } = require(repo + '/src/services/chat-work-summary');
+  let provider = { calls: 0, aborted: 0 };
+
+  // Prisma boundary for the two message functions.
+  const tx = {
+    chat: { findFirst: async ({ where }) => (where.id === 'chat-1' && where.userId === 'owner' ? { id: 'chat-1' } : null) },
+    message: {
+      findMany: async ({ where, take }) => h.db.rows.filter((r) => r.chatId === where.chatId && where.role.in.includes(r.role)
+        && r.metadata?.[where.metadata.path[0]] === where.metadata.equals).slice(0, take),
+      create: ({ data }) => h.db.message.create({ data }),
+      update: async ({ where, data }) => { const row = h.db.rows.find((r) => r.id === where.id); Object.assign(row, structuredClone(data)); return { id: row.id }; },
+      findFirst: async ({ where }) => h.db.rows.find((r) => r.id === where.id) || null,
+    },
+    $queryRaw: async () => [{ id: 'chat-1' }],
+  };
+  tx.$transaction = (fn) => fn(tx);
+
+  // The whole server side of the design: about forty lines over what exists.
+  async function runDirectTask({ taskId, userId, chatId, goal, step, model, maxRuntimeMs, work }) {
+    const controller = new AbortController();
+    let state = INTERNAL.initialAgentState();
+    const task = INTERNAL.createTaskRecord({ taskId, userId, chatId, displayGoal: goal, model, modelPinned: true, controller, maxSteps: 1, maxRuntimeMs, streamState: state });
+    const emit = (event) => { state = INTERNAL.reduceAgentState(state, event); INTERNAL.appendTaskEvent(task, event, state); };
+    emit({ type: 'step_start', id: step.id, label: step.label, icon: step.icon });
+    const turn = { taskId, userId, chatId, displayGoal: goal, fileIds: [] };
+    const pair = await messages.ensureTaskMessages(tx, turn, { content: INTERNAL.serializeAgentState(state) });
+    Object.assign(task, { userMessageId: pair.user.id, assistantMessageId: pair.assistant.id });
+    Object.assign(turn, { userMessageId: pair.user.id, assistantMessageId: pair.assistant.id });
+    const pulse = setInterval(() => taskStore.touchTaskHeartbeat(taskId, userId), 15_000);
+    pulse.unref();
+    try {
+      const artifact = await work(controller.signal);
+      emit({ type: 'step_done', id: step.id, ok: true });
+      emit({ type: 'file_artifact', artifact });
+      emit({ type: 'done', stoppedReason: 'finalized' });
+      task.status = 'completed';
+    } catch (err) {
+      // Stop already wrote its own terminal event.
+      if (task.status === 'cancelled') state = task.streamState;
+      else { emit({ type: 'step_done', id: step.id, ok: false }); emit({ type: 'error', code: 'E_PROVIDER', message: err.message }); task.status = 'error'; }
+    } finally { clearInterval(pulse); }
+    taskStore.markTaskStatus(task, task.status, { streamState: state });
+    await messages.saveTaskAnswer(tx, turn, pair, { content: INTERNAL.serializeAgentState(state), tokens: 0,
+      metadata: { source: 'agent-task', taskId, status: task.status, displayGoal: goal, artifacts: state.artifacts } });
+    return state;
+  }
+
+  let serial = 0; let hang = false;
+  h.app.post('/scratch/generate-speech', async (req, res) => {
+    const state = await runDirectTask({
+      taskId: req.body.taskId, userId: 'owner', chatId: req.body.chatId, goal: req.body.text, model: 'ElevenLabs', maxRuntimeMs: 150_000,
+      step: { id: 'speech', label: 'Generando el audio', icon: 'audio' },
+      work: async (signal) => {
+        provider.calls += 1;
+        try { await (hang ? new Promise(() => {}) : slow(900, signal)); } catch (err) { provider.aborted += 1; throw err; }
+        return { id: `aud${++serial}`, filename: 'Generacion 1.mp3', mime: 'audio/mpeg', format: 'mp3', kind: 'audio', sizeBytes: 14, downloadUrl: `/api/agent/artifact/aud${serial}` };
+      },
+    });
+    if (!res.destroyed) res.json({ ok: true, state });
+  });
+
+  const { port } = new URL(h.origin);
+  const call = (method, url, body, closeAfterMs = 0) => new Promise((resolve) => {
+    const data = body ? JSON.stringify(body) : '';
+    let done = false; const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    const req = http.request({ host: '127.0.0.1', port, path: url, method, headers: { authorization: h.auth.authHeader, 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } }, (res) => {
+      let text = ''; res.on('data', (c) => { text += c; }); res.on('end', () => { let json = null; try { json = JSON.parse(text); } catch {} finish({ status: res.statusCode, text, json }); }); res.on('error', () => finish({ closed: true }));
+    });
+    req.on('error', () => finish({ closed: true }));
+    req.end(data);
+    if (closeAfterMs) setTimeout(() => { req.destroy(); finish({ closed: true }); }, closeAfterMs);
+  });
+  const chat = () => h.db.rows.map((r) => `${r.role}${r.metadata?.status ? '(' + r.metadata.status + ')' : ''}`).join(',') || '(none)';
+  const bubble = () => { const a = h.db.rows.filter((r) => r.role === 'ASSISTANT').at(-1); return a ? JSON.parse(a.content.match(/```agent-task-state\n(.*)\n```/s)[1]) : null; };
+  const look = async (label) => {
+    const p = await call('GET', '/api/chats/chat-1/pending-stream');
+    const state = bubble();
+    const chosen = resolveChatAgentTaskForRecovery(p.json, null, Boolean(state && !state.done));
+    const work = await readChatWork({ chat: { findMany: async () => [{ id: 'chat-1', userId: 'owner', deletedAt: null, projectId: null, isArchived: false, runs: [], messages: [] }] } }, 'owner', ['chat-1']);
+    say(`   ${label}: chat ${chat()} | pending-stream active: ${JSON.stringify((p.json.activeTasks || []).map((t) => t.status))} latest: ${p.json.latestTask?.status || '-'} | the browser follows: ${chosen ? chosen.taskId + ' (' + chosen.status + ')' : 'nothing'} | sidebar: ${work.items.map((i) => i.kind + ' ' + i.phase).join(',') || '-'}`);
+    return chosen;
+  };
+  const clear = () => { h.db.rows.length = 0; provider = { calls: 0, aborted: 0 }; INTERNAL.ACTIVE_AGENT_TASKS.clear(); fs.rmSync(taskStore.getTaskStoreDir(), { recursive: true, force: true }); };
+
+  say('1. The page closes 250 ms after asking');
+  clear();
+  await call('POST', '/scratch/generate-speech', { taskId: 'speech-one', chatId: 'chat-1', text: 'Bienvenidos a la clase' }, 250);
+  await wait(150);
+  const followed = await look('while it runs');
+  const events = await call('GET', `/api/agent/task/${followed.taskId}/events?after=0`);
+  say(`   events for the returning page: HTTP ${events.status} status ${events.json.status} step «${events.json.streamState.steps[0].label}» ${events.json.streamState.steps[0].status}`);
+  await wait(900);
+  await look('when it ends');
+  say(`   provider calls ${provider.calls}, aborted ${provider.aborted} | card: done ${bubble().done}, audio ${bubble().artifacts.map((a) => a.filename).join()}`);
+
+  say('2. Stop, asked from another device with the first page closed');
+  clear();
+  await call('POST', '/scratch/generate-speech', { taskId: 'speech-two', chatId: 'chat-1', text: 'Bienvenidos a la clase' }, 200);
+  await wait(100);
+  const stop = await call('POST', '/api/agent/task/speech-two/cancel', {});
+  await wait(200);
+  say(`   cancel: HTTP ${stop.status} ${stop.text.slice(0, 160)}`);
+  await look('after Stop');
+  say(`   provider calls ${provider.calls}, aborted ${provider.aborted} | card: done ${bubble().done}, message «${bubble().error}»`);
+
+  say('3. The process that was working disappears (deploy, crash)');
+  clear();
+  hang = true;
+  void call('POST', '/scratch/generate-speech', { taskId: 'speech-three', chatId: 'chat-1', text: 'Bienvenidos a la clase' }, 200);
+  await wait(300);
+  INTERNAL.ACTIVE_AGENT_TASKS.clear(); // a new process has an empty map; the disk and the chat keep the running task
+  await look('the page comes back before anyone notices');
+  // Same function the runtime watchdog calls every 30 s; its 120 s of silence shortened to 1 ms.
+  const watchdog = require(repo + '/src/services/agents/agent-task-runtime-watchdog');
+  const reaped = taskStore.recoverStaleRunningTasks({ staleAfterMs: 1, skipJobBacked: false, reason: watchdog.WORKER_STALLED_REASON || 'worker_stalled', errorMessage: watchdog.WORKER_STALLED_MESSAGE || 'stalled' });
+  const lost = await look('after the watchdog');
+  const told = await call('GET', `/api/agent/task/${lost.taskId}/events?after=0`);
+  say(`   closed ${reaped.count} | what the returning page is told: status ${told.json.status}, «${told.json.streamState.error}», retry offered: ${JSON.stringify(told.json.retry)}`);
+  hang = false;
+
+  say('4. The same request sent twice (double click, two tabs with the same key)');
+  const launch = require(repo + '/src/services/agents/task-launch');
+  const body = { chatId: 'chat-1', text: 'Bienvenidos', idempotencyKey: 'key-1' };
+  const id = launch.requestIdentity({ userId: 'owner', body, kind: 'task' });
+  const dir = taskStore.getTaskStoreDir(); fs.mkdirSync(dir, { recursive: true });
+  const first = launch.claim(dir, id); const second = launch.claim(dir, id);
+  say(`   first ${first.outcome}, second ${second.outcome}, same task: ${first.taskId === second.taskId}`);
+
+  say('5. A web page or a search whose saved reply is not a card: the browser merge after the task ends');
+  const load = (file, deps = {}) => {
+    const m = { exports: {} };
+    const out = ts.transpileModule(fs.readFileSync(file, 'utf8'), { compilerOptions: { module: 'CommonJS', target: 'ES2022' } }).outputText;
+    new Function('require', 'exports', 'module', out)((name) => { if (deps[name]) return deps[name]; throw new Error('unexpected import ' + name + ' in ' + file); }, m.exports, m);
+    return m.exports;
+  };
+  const lib = '/home/user/SiraGPT-APP/lib/';
+  const files = new Proxy({}, { get: (_t, k) => (k === '__esModule' ? true : k === 'parseMessageFiles' ? (v) => (Array.isArray(v) ? v : []) : k === 'mergeMessageFileLists' ? (a) => a : () => null) });
+  const { mergeChatPreservingUserMessages } = load(lib + 'message-preservation.ts', { './chat/composer-files': files });
+  const card = (state) => '```agent-task-state\n' + JSON.stringify(state) + '\n```';
+  const local = { id: 'chat-1', messages: [
+    { id: 'u0', role: 'USER', content: 'hola' }, { id: 'a0', role: 'ASSISTANT', content: 'Hola, ¿en qué te ayudo?' },
+    { id: 'q1', role: 'USER', content: 'busca papers sobre IA', metadata: { idempotencyKey: 'k1' } },
+    { id: 'msg-ai-recovery-t1', role: 'ASSISTANT', content: card({ steps: [{ id: 's', label: 'Búsqueda', status: 'done', toolCalls: [] }], artifacts: [], done: true, stoppedReason: 'finalized', meta: { taskId: 't1' } }), metadata: JSON.stringify({ source: 'agent-task', taskId: 't1', status: 'completed' }) },
+  ] };
+  const saved = { id: 'chat-1', messages: [local.messages[0], local.messages[1], local.messages[2],
+    { id: 'research-a-1', role: 'ASSISTANT', content: 'Encontré 12 artículos sobre inteligencia artificial.', metadata: { source: 'agentic-search', idempotencyKey: 'k1' } }] };
+  const merged = mergeChatPreservingUserMessages(saved, local);
+  say('   rows on screen: ' + merged.messages.map((m) => m.id).join(', ') + ' | last reply: «' + merged.messages.at(-1).content.slice(0, 52) + '»');
+  await h.close();
+  process.exit(0);
+})().catch((err) => { say('FAILED', err); process.exit(1); });

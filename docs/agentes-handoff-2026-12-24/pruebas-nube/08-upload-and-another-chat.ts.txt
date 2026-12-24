@@ -1,0 +1,63 @@
+// A recording is being uploaded in chat A. What the server keeps when the
+// person (1) opens another chat, (2) closes the page. The real upload engine
+// (lib/composer/resumable-upload.ts) and the real navigation signal
+// (hooks/use-composer-uploads.ts); only the server is an in-memory fake.
+import { createUploadNavigation } from "/home/user/SiraGPT-APP/hooks/use-composer-uploads"
+import { runResumableUpload } from "/home/user/SiraGPT-APP/lib/composer/resumable-upload"
+
+const PART = 1024 * 1024
+const PARTS = 10
+
+function server() {
+  const sessions = new Map<string, Set<number>>()
+  const log = { puts: 0, deleted: 0, completed: 0 }
+  let stall: ((index: number) => boolean) = () => false
+  let reached = () => {}
+  const transport: any = {
+    async init(file: any) {
+      const uploadId = "u" + (sessions.size + 1)
+      sessions.set(uploadId, new Set())
+      return { uploadId, chunkSize: PART, totalChunks: PARTS, size: file.size ?? PART * PARTS }
+    },
+    async putChunk({ uploadId, index, signal }: any) {
+      if (stall(index)) {
+        reached()
+        await new Promise((_, reject) => signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true }))
+      }
+      log.puts += 1
+      sessions.get(uploadId)!.add(index)
+    },
+    async status(uploadId: string) {
+      const received = sessions.get(uploadId)
+      if (!received) throw Object.assign(new Error("gone"), { status: 404 })
+      return { uploadId, chunkSize: PART, totalChunks: PARTS, size: PART * PARTS, received: [...received] }
+    },
+    async complete(uploadId: string) { log.completed += 1; return { files: [{ id: "file-" + uploadId }] } },
+    async abort(uploadId: string) { log.deleted += 1; sessions.delete(uploadId) },
+  }
+  return { sessions, log, transport, stallAt(from: number) { stall = (i) => i >= from; return new Promise<void>((resolve) => { reached = resolve }) }, flow() { stall = () => false } }
+}
+const memoryStore = () => { const map = new Map<string, any>(); return { map, get: (k: string) => map.get(k) ?? null, set: (k: string, v: any) => { map.set(k, v) }, remove: (k: string) => { map.delete(k) } } }
+const recording = () => new File([new Uint8Array(PART * PARTS)], "clase.mp4", { type: "video/mp4", lastModified: 1 })
+
+async function main() {
+  const s = server()
+  const store = memoryStore()
+  const navigation = createUploadNavigation(() => null)
+  const seven = s.stallAt(7)
+  const upload = runResumableUpload({ file: recording() as any, transport: s.transport, chunkBytes: PART, parallel: 1, signal: navigation.signal("chat-a")!, resumeStore: store as any, partSlots: null })
+    .then(() => "finished", (error: Error) => error.name)
+  await seven
+  console.log("uploading in chat A                 : parts on the server", [...s.sessions.values()][0].size, "of", PARTS, "· can be resumed:", store.map.size > 0)
+  navigation.cancel() // selectChat / «Nuevo agente», lib/chat-context-integrated.tsx:3197 and :896
+  console.log("the person opens chat B             :", await upload, "· parts on the server", [...s.sessions.values()][0]?.size ?? 0, "· DELETE sent", s.log.deleted, "· can be resumed:", store.map.size > 0)
+
+  const s2 = server()
+  const store2 = memoryStore()
+  const again = s2.stallAt(7)
+  // The page is closed: nobody aborts anything, it just stops existing.
+  void runResumableUpload({ file: recording() as any, transport: s2.transport, chunkBytes: PART, parallel: 1, resumeStore: store2 as any, partSlots: null }).catch(() => {})
+  await again
+  console.log("the same, but the page is closed    : parts on the server", [...s2.sessions.values()][0].size, "· DELETE sent", s2.log.deleted, "· can be resumed:", store2.map.size > 0)
+}
+void main().then(() => process.exit(0), (error) => { console.error(error); process.exit(1) })

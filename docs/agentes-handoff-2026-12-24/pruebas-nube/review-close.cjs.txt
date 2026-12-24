@@ -1,0 +1,39 @@
+'use strict';
+// Proof: a Coding turn that waits for «Permitir» when the page is closed.
+// Real /generate, real permission route, real chats router. The time to live of
+// the review is shortened by the documented env, nothing in the repo is touched.
+const REPO = '/home/user/SiraGPT-APP/backend';
+process.env.NODE_ENV = 'test'; delete process.env.REDIS_URL;
+const { codingHttpApp, codingBody } = require(REPO + '/tests/helpers/coding-http-app');
+const wait = ms => new Promise(r => setTimeout(r, ms));
+for (const k of ['log', 'info', 'warn', 'error', 'debug']) console[k] = () => {};
+(async () => {
+  const out = [];
+  const h = await codingHttpApp();
+  // Only in this process: a private project review lives min(exported limit, 5 min).
+  const manager = require(REPO + '/src/services/agent-harness/permission-manager');
+  out.push('0. real life of a project review: ' + Math.min(manager.PERMISSION_TTL_MS, 300000) / 1000 + ' s');
+  manager.PERMISSION_TTL_MS = 4000;
+  try {
+    const page = new AbortController();
+    const res = await h.generate(codingBody('review-close', { permission: 'protected' }), undefined, page.signal);
+    const reader = res.body.getReader(); const dec = new TextDecoder(); let raw = '';
+    (async () => { try { for (;;) { const p = await reader.read(); if (p.done) break; raw += dec.decode(p.value, { stream: true }); } } catch {} })();
+    let frame;
+    for (let i = 0; i < 100 && !frame; i++) { await wait(50); const l = raw.split('\n').find(x => x.startsWith('data: {') && x.includes('"permission_request"')); if (l) { try { frame = JSON.parse(l.slice(6)); } catch {} } }
+    out.push('1. card shown: ' + Boolean(frame) + ' · tool ' + frame?.name + ' · expires in ' + (frame?.expiresAt ? Math.round((new Date(frame.expiresAt) - Date.now()) / 1000) + ' s' : ((frame?.expiresInMs || 0) / 1000) + ' s (shortened by the test)'));
+    page.abort(); await wait(200);
+    const pending = await (await h.api('/api/chats/chat-1/pending-stream')).json();
+    const text = JSON.stringify(pending);
+    out.push('2. page closed · pending.status: ' + pending.pending?.status + ' · has the permissionId: ' + text.includes(frame.permissionId) + ' · mentions a permission: ' + /permission|aprob|permit/i.test(text));
+    out.push('   GET chat · messages: ' + ((await (await h.api('/api/chats/chat-1')).json())?.chat?.messages || []).length);
+    // Would the server still accept the decision? Yes, for its owner: only the id is missing.
+    const review = await h.api('/api/agent/permission/' + frame.permissionId + '/project-review?chatId=chat-1');
+    out.push('3. the review itself is still readable by its owner with the id: ' + review.status);
+    const t0 = Date.now();
+    for (let i = 0; i < 400 && h.db.rows.length < 2; i++) await wait(100);
+    out.push('4. nobody answered · turn ended after ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s · rows ' + JSON.stringify(h.db.rows.map(r => [r.role, String(r.content).slice(0, 160)])));
+    out.push('   file changed: ' + (require('node:fs').readFileSync(h.file, 'utf8').includes('= 2')) + ' · effects ' + JSON.stringify(h.effects.map(e => e.action)));
+  } catch (e) { out.push(e.stack); }
+  finally { await h.close().catch(e => out.push('close ' + e.message)); process.stdout.write('\n#### RESULT\n' + out.join('\n') + '\n'); process.exit(0); }
+})();

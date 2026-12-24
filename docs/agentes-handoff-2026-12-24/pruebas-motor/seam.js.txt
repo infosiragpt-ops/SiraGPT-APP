@@ -1,0 +1,84 @@
+'use strict';
+// Replace ONLY react-agent.run with a stub engine and drive the real route.
+// variant: identity | cloned | nohooks | parallel | throws | unwrapped | aborted-return
+const path = require('node:path');
+const fs = require('node:fs');
+const REPO = path.join(__dirname, 'repo', 'backend');
+const variant = process.argv[2] || 'identity';
+const clone = v => JSON.parse(JSON.stringify(v));
+
+(async () => {
+  const helper = require(path.join(REPO, 'tests/helpers/coding-http-app'));
+  const h = await helper.codingHttpApp();
+  const react = require(path.join(REPO, 'src/services/react-agent'));
+  const log = { guard: [], observations: [] };
+
+  if (variant === 'parallel') {
+    // The REAL lock primitive of the runner sidecar around the fake runner.
+    const { createWorkspaceMutationGuard } = require(path.join(__dirname, 'repo/scripts/code-runner-utils.js'));
+    const guard = createWorkspaceMutationGuard();
+    const { RunnerError } = require(path.join(REPO, 'src/services/codex/runner-client'));
+    for (const fn of ['readEditorFile', 'saveEditorFile', 'exec']) {
+      const real = h.runner[fn].bind(h.runner);
+      h.runner[fn] = async (...a) => {
+        try { return await guard.run('/workspace/p', async () => { await new Promise(r => setTimeout(r, 25)); return real(...a); }); }
+        catch (e) {
+          if (e.code === 'file_busy') throw new RunnerError('file_busy', { status: 409, body: { ok: false, error: 'file_busy' } });
+          throw e;
+        }
+      };
+    }
+  }
+
+  react.run = async function stubEngine(openai, opts) {
+    if (variant === 'throws') throw new Error('engine could not start');
+    const byName = new Map(opts.tools.map(t => [t.name, t]));
+    const steps = [];
+    const call = async (name, args) => {
+      const observation = await byName.get(name).execute(args, opts.ctx, opts.ctx.signal);
+      return { tool: name, args: JSON.stringify(args), observation };
+    };
+    const step = async (thought, calls) => {
+      const rec = { step: steps.length, thought, actions: calls.map(([tool, args]) => ({ tool, args: JSON.stringify(args) })) };
+      if (variant !== 'nohooks') await opts.onStepStart?.(rec);
+      const done = [];
+      if (variant === 'parallel' && calls.length > 1) done.push(...await Promise.all(calls.map(([n, a]) => call(n, a))));
+      else for (const [n, a] of calls) done.push(await call(n, a));
+      rec.actions = variant === 'cloned' ? clone(done) : done;
+      log.observations.push(...done.map(d => [d.tool, d.observation?.ok, d.observation?.code]));
+      steps.push(rec);
+      if (variant !== 'nohooks') await opts.onStepDone?.(rec);
+    };
+    if (variant === 'parallel') await step('lee dos archivos', [['project_read', { path: 'app.js' }], ['project_read', { path: 'app.test.js' }]]);
+    const file = process.argv[3] || 'small';
+    const script = file === 'edit' ? helper.editSteps
+      : file === 'long' ? helper.steps.map(([n, a]) => [n, n === 'project_write' ? { ...a, content: helper.longUpdate } : a]) : helper.steps;
+    for (const [name, args] of script.slice(0, -1)) await step('', [[name, args]]);
+    const verdict = await opts.finalizeGuard({ answer: helper.answer, steps, ctx: opts.ctx, onCheckStart() {}, unavailableTools: [] });
+    log.guard.push(verdict);
+    if (!verdict.ok) return { finalAnswer: 'NO VERIFICADO: ' + verdict.code, steps, stoppedReason: 'finalized_guard_breaker', exhaustedTools: [], unverifiedDraft: true, modelError: null };
+    return { finalAnswer: helper.answer, steps, stoppedReason: 'finalized', exhaustedTools: [], unverifiedDraft: false, modelError: null };
+  };
+
+  if (variant === 'parallel') {
+    // app.test.js is outside the fixture's allowed read target.
+    const real = h.runner.readEditorFile;
+    h.runner.readEditorFile = async (id, rel) => rel === 'app.test.js' ? real(id, 'app.js') : real(id, rel);
+  }
+  const res = await h.generate(helper.codingBody('seam-' + variant, { progressProtocol: 2 }));
+  const raw = await res.text();
+  const frames = raw.split('\n').filter(l => l.startsWith('data: {')).map(l => JSON.parse(l.slice(6)));
+  const text = frames.reduce((all, f) => f.replace ? f.content : all + (f.content || ''), '');
+  const row = h.db.rows.at(-1);
+  console.log(JSON.stringify({
+    variant: variant + ':' + (process.argv[3] || 'small'), status: res.status, guard: log.guard, observations: log.observations,
+    toolFrames: frames.filter(f => /^(tool_|permission_|agent_done)/.test(f.type || '')).map(f => [f.type, f.id, f.name || f.status, f.seq, f.isError].filter(v => v !== undefined).join(':')),
+    errorFrames: frames.filter(f => f.type === 'error' || f.error).map(f => [f.type, f.code, f.message || f.error]),
+    visible: text.split('\n').at(-1).slice(0, 180), sentinelKept: text.startsWith('```agent-task-state'),
+    savedContent: row.content.slice(0, 120), savedRole: row.role, savedStatus: row.agentMetadata?.status, savedStop: row.agentMetadata?.stoppedReason,
+    savedSteps: row.agentMetadata?.steps?.map(s => `${s.toolName}:${s.status}`), traceRows: h.trace.length,
+    disk: fs.readFileSync(h.file, 'utf8').trim(), modelCallsMade: h.calls.length, counts: h.counts,
+  }, null, 1));
+  await h.close();
+  process.exit(0);
+})().catch(e => { console.error('FAILED', e); process.exit(1); });

@@ -1,0 +1,73 @@
+'use strict';
+const http = require('http');
+const path = require('path');
+const { install, installHelper, BACKEND } = require('./patch.cjs');
+const log = console.log.bind(console);
+console.log = console.warn = console.info = console.error = () => {};
+const at = rel => path.join(BACKEND, rel);
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const until = async (check, ms = 6000) => { for (const end = Date.now() + ms; Date.now() < end; await wait(25)) { const v = await check(); if (v) return v; } throw new Error('timeout'); };
+(async () => {
+  install('src/services/document-editor/document-turn.js');
+  const h = await require(at('tests/helpers/word-http-app.js')).wordHttpApp();
+  process.env.PROTO_TICK_MS = '150';
+  const prisma = require(at('src/config/database'));
+  prisma.$queryRaw = (...a) => h.db.$queryRaw(...a);
+  prisma.$transaction = fn => h.db.$transaction(fn);
+  prisma.chat.findFirst ||= async ({ where }) => h.db.chats.has(where.id) ? { id: where.id } : null;
+  installHelper();
+  const runs = [];
+  const work = final => async function* ({ signal }) {
+    const run = { signal }; runs.push(run);
+    yield { type: 'stage', label: 'Trabajando', pct: 20 };
+    await new Promise(resolve => { run.done = resolve; signal.addEventListener('abort', resolve); });
+    if (signal.aborted) return;
+    yield { type: 'final', ...final };
+  };
+  const stub = (rel, exports) => { const f = require.resolve(at(rel)); require.cache[f] = { id: f, filename: f, loaded: true, exports }; };
+  stub('src/services/viz-generator.js', { streamViz: work({ content: 'Tu gráfico de ventas', file: { type: 'viz', format: 'recharts', data: [1] }, format: 'recharts' }) });
+  stub('src/services/math-solver.js', { streamSolve: work({ content: 'x = 5', topic: 'algebra', usedPython: false }) });
+  stub('src/services/artifact-generator.js', { streamArtifact: work({ content: 'Tu calculadora', file: { type: 'artifact', html: '<main/>' } }) });
+  stub('src/services/plan-generator.js', { streamPlan: work({ plan: { title: 'Casa' }, svg: '<svg/>', dxf: null }) });
+  const send = (url, payload) => {
+    const u = new URL(h.origin), data = JSON.stringify(payload), out = { status: 0, text: '' };
+    const req = http.request({ host: u.hostname, port: u.port, path: url, method: 'POST', headers: { authorization: h.auth.authHeader, 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } });
+    out.finished = new Promise(resolve => { req.on('error', () => resolve(out)); req.on('response', res => { out.status = res.statusCode; res.on('error', () => resolve(out)); res.on('data', c => { out.text += c; }); res.on('close', () => resolve(out)); }); });
+    req.end(data); out.close = () => req.destroy();
+    out.last = () => JSON.parse(out.text.split('\n').filter(l => l.startsWith('data: ')).at(-1).slice(6));
+    return out;
+  };
+  const pending = async () => (await (await h.api('/api/chats/chat-1/pending-stream')).json()).documentEdit;
+  for (const [name, url] of [['viz', '/generate'], ['math', '/solve'], ['artifact', '/generate'], ['plan', '/generate']]) {
+    h.app.use('/api/' + name, install('src/routes/' + name + '.js'));
+    const body = (key, extra) => ({ prompt: 'pedido de prueba', chatId: 'chat-1', idempotencyKey: name + '-' + key, streamId: 's-' + name + '-' + key, ...extra });
+    let base = h.db.rows.length, n = runs.length;
+    // 1. closed page
+    const a = send('/api/' + name + url, body('a'));
+    await until(() => runs[n]?.done);
+    const during = h.db.rows.length - base;
+    a.close(); await wait(350);
+    const seen = await pending();
+    runs[n].done();
+    await until(() => h.db.rows.length === base + 2);
+    const receipt = await (await h.api('/api/chats/chat-1/document-edit/receipt', { headers: { 'Idempotency-Key': seen.idempotencyKey } })).json();
+    const saved = h.db.rows.at(-1);
+    // 2. Stop from another device
+    const b = send('/api/' + name + url, body('b'));
+    await until(() => runs[n + 1]?.done);
+    b.close();
+    const p = await until(pending);
+    await h.post('/api/ai/stop-stream', { streamId: p.streamId, chatId: 'chat-1', scope: 'document' });
+    await until(() => h.db.rows.length === base + 4);
+    const stopped = h.db.rows.at(-1);
+    // 3. the page stays open; and an older tab without key
+    const c = send('/api/' + name + url, body('c'));
+    await until(() => runs[n + 2]?.done); runs[n + 2].done(); await c.finished;
+    const old = send('/api/' + name + url, { prompt: 'pedido de prueba', chatId: 'chat-1' });
+    await until(() => runs[n + 3]?.done); old.close(); await wait(200);
+    log(name.padEnd(8), '| closed page → working rows', during, ', other device sees it', Boolean(seen), ', saved «' + saved.content.slice(0, 44) + '» files', saved.files ? JSON.parse(saved.files).length : 0, ', receipt', receipt.type, 'ok=' + receipt.ok,
+      '| Stop elsewhere → «' + stopped.content + '» aborted', runs[n + 1].signal.aborted, '| open page → last frame', c.last().type, 'with saved id', c.last().assistantMessage?.id === h.db.rows.at(-1).id, '| old tab aborted', runs[n + 3].signal.aborted);
+  }
+  await h.close().catch(() => {});
+  process.exit(0);
+})().catch(err => { log('FAILED', err?.stack?.split('\n').slice(0, 7).join('\n')); process.exit(1); });

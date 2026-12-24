@@ -1,0 +1,51 @@
+'use strict';
+// Real /api/doc router (backend/tests/helpers/document-chat-http.cjs doubles only db, auth, quota and model).
+// Closes the socket in the middle of a generation, as a closed tab does, and looks at what was saved.
+const ROOT = '/home/user/SiraGPT-APP/backend';
+process.env.NODE_ENV = 'test';
+delete process.env.REDIS_URL;
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { once } = require('node:events');
+const { randomUUID } = require('node:crypto');
+const { setTimeout: sleep } = require('node:timers/promises');
+const { documentApp } = require(ROOT + '/tests/helpers/document-chat-http.cjs');
+const { app, rows, executions, pipeline, quota, control } = documentApp();
+
+let server;
+before(async () => { server = app.listen(0, '127.0.0.1'); await once(server, 'listening'); });
+after(() => new Promise(r => { server.closeAllConnections?.(); server.close(r); }));
+const base = () => 'http://127.0.0.1:' + server.address().port;
+
+test('closing the page in the middle of POST /api/doc/generate', async () => {
+  const key = 'chat-send-' + randomUUID();
+  const body = { prompt: 'Crea un documento Word sobre energía solar', format: 'docx', chatId: 'alpha', idempotencyKey: key };
+  const started = Promise.withResolvers();
+  const finishWork = Promise.withResolvers();
+  let modelFinished = false;
+  control.block = async () => { started.resolve(); await finishWork.promise; modelFinished = true; };
+  const page = new AbortController();
+  const sent = fetch(base() + '/api/doc/generate', { method: 'POST', signal: page.signal,
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(r => r.text());
+  sent.catch(() => {});
+  await started.promise;
+  console.log('while it is being created: rows in the chat =', rows.length, '| signal aborted =', executions[0].signal.aborted);
+  page.abort();                       // the person closes the tab / locks the phone
+  await sleep(150);
+  console.log('after closing the page:   signal aborted =', executions[0].signal.aborted);
+  finishWork.resolve();               // even if the model finishes its document anyway
+  await sleep(300);
+  console.log('after the work finished:  modelFinished =', modelFinished, '| rows in the chat =', rows.length, '| admissions =', quota.length);
+
+  const receipt = await fetch(base() + '/api/doc/receipt?chatId=alpha', { headers: { 'idempotency-key': key } });
+  console.log('GET /receipt (same tab key):', receipt.status, await receipt.text());
+  const other = await fetch(base() + '/api/doc/receipt?chatId=alpha');
+  console.log('GET /receipt (other device, no key):', other.status, await other.text());
+  const again = await fetch(base() + '/api/doc/generate', { method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  console.log('POST again with the same key:', again.status, await again.text());
+  assert.equal(executions[0].signal.aborted, true);
+  assert.equal(rows.length, 0);
+  assert.equal(executions.length, 1);
+  assert.equal(pipeline.length, 0);
+});

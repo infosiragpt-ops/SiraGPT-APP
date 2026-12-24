@@ -1,0 +1,42 @@
+'use strict';
+// Proof: «trabaja en segundo plano…» creates a goal whose report never reaches the chat.
+// Real /generate decides and enqueues; the real worker function runs; the
+// research agent, the queue and the database are fakes.
+const REPO = '/home/user/SiraGPT-APP/backend';
+process.env.NODE_ENV = 'test'; delete process.env.REDIS_URL;
+const { generateHttpApp, turn } = require(REPO + '/tests/helpers/generate-http-app');
+for (const k of ['log', 'info', 'warn', 'error', 'debug']) console[k] = () => {};
+(async () => {
+  const out = [];
+  const stub = (name, exports) => { const f = require.resolve(REPO + name); require.cache[f] = { id: f, filename: f, loaded: true, exports }; };
+  const queued = [];
+  stub('/src/services/goal-queue.js', { enqueueGoalRun: async data => { queued.push(data.goalRunId); }, closeGoalQueue: async () => {}, getQueueName: () => 'g', createRedisConnection: () => ({}), getBullMQRuntimeOptions: () => ({}), requireRedisUrl: () => {} });
+  stub('/src/services/goal-events.js', { appendEvent: async () => {}, listEvents: async () => [] });
+  stub('/src/services/research-agent.js', { run: async ({ onEvent }) => { onEvent({ type: 'report', report: { report: 'INFORME: 12 fuentes verificadas sobre el tema.' } }); return {}; } });
+  const h = await generateHttpApp(() => {}, { completion: async body => {
+    const names = (body.tools || []).map(t => t.function.name);
+    return { choices: [{ finish_reason: names.includes('finalize') ? 'tool_calls' : 'stop', message: names.includes('finalize')
+      ? { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'finalize', arguments: JSON.stringify({ answer: 'Voy a investigarlo.' }) } }] }
+      : { role: 'assistant', content: 'Voy a investigarlo.' } }] };
+  } });
+  const goals = [];
+  h.prisma.goalRun = {
+    create: async ({ data }) => { const row = { id: 'goal-1', startedAt: null, jobId: null, ...data }; goals.push(row); return { ...row }; },
+    findUnique: async ({ where }) => goals.find(r => r.id === where.id) || null,
+    update: async ({ where, data }) => Object.assign(goals.find(r => r.id === where.id), data),
+  };
+  try {
+    const prompt = 'investiga a fondo la contaminación del río Rímac y trabaja en segundo plano aunque cierre la página, con fuentes reales';
+    const res = await h.generate(turn('goal', { prompt, webSearchMode: 'auto', workspaceMode: 'chat' }));
+    const text = await res.text();
+    out.push('line shown: ' + (text.match(/Tarea larga[^"\\]*/)?.[0] || 'none') + ' · goal created: ' + goals.length + ' · queued: ' + queued.length);
+    const before = h.db.rows.length;
+    out.push('messages after the turn: ' + JSON.stringify(h.db.rows.map(r => [r.role, String(r.content).slice(0, 60)])));
+    const worker = require(REPO + '/src/services/goal-worker');
+    const result = await worker.processGoalJob({ id: 'job-1', data: { goalRunId: 'goal-1' } });
+    await new Promise(r => setTimeout(r, 300));
+    out.push('worker finished: ' + JSON.stringify(result) + ' · row: ' + goals[0].status + ' · finalReport: ' + goals[0].finalReport);
+    out.push('messages added to the chat by the finished work: ' + (h.db.rows.length - before));
+  } catch (e) { out.push(e.stack); }
+  finally { await h.close().catch(e => out.push('close ' + e.message)); process.stdout.write('\n#### RESULT\n' + out.join('\n') + '\n'); process.exit(0); }
+})();

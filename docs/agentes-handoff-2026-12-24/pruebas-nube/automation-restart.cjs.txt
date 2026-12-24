@@ -1,0 +1,60 @@
+'use strict';
+// Proof: an automation whose server restarts while it runs is never delivered.
+// Real schedule parser, real automations service, real scheduler (claim, detach,
+// settle). Only the database and the agent are fakes. Nothing is written outside.
+const REPO = '/home/user/SiraGPT-APP/backend';
+process.env.NODE_ENV = 'test';
+delete process.env.REDIS_URL;
+const path = require('node:path');
+const Module = require('node:module');
+const load = Module._load;
+Module._load = function (request, parent, ...rest) {
+  if (parent?.filename?.endsWith(path.join('cowork', 'scheduler.js')) || parent?.filename?.endsWith(path.join('automations', 'index.js'))) {
+    if (/control-plane$/.test(request)) return { loadUserLimits: async () => ({ plan: 'PRO_MAX', concurrency: 1, maxSteps: 12, maxCostUsd: 1 }),
+      createRun: async (_p, input) => ({ id: 'run-1', ...input }), finishRun: async () => ({}) };
+    if (/notify$/.test(request)) return { notify: async () => { sent += 1; }, notifyRunState: async () => null };
+  }
+  return load.call(this, request, parent, ...rest);
+};
+let sent = 0;
+const scheduler = require(REPO + '/src/services/cowork/scheduler');
+const automations = require(REPO + '/src/services/automations');
+
+function fakeDb() {
+  const tasks = []; const messages = [];
+  const matches = (row, where) => (where.id === undefined || row.id === where.id) && (where.enabled === undefined || row.enabled === where.enabled)
+    && (!where.nextRunAt || new Date(row.nextRunAt) <= where.nextRunAt.lte)
+    && (!where.OR || where.OR.some(o => o.lockedUntil === null ? !row.lockedUntil : row.lockedUntil && new Date(row.lockedUntil) < o.lockedUntil.lt));
+  return { tasks, messages,
+    scheduledAgentTask: {
+      count: async () => tasks.length,
+      create: async ({ data }) => { const row = { id: 'task-' + (tasks.length + 1), enabled: true, lastStatus: null, lastRunAt: null, lockedBy: null, lockedUntil: null, ...data }; tasks.push(row); return { ...row }; },
+      findMany: async ({ where }) => tasks.filter(r => matches(r, where)).map(r => ({ ...r })),
+      updateMany: async ({ where, data }) => { const hit = tasks.filter(r => matches(r, where)); hit.forEach(r => Object.assign(r, data)); return { count: hit.length }; },
+      update: async ({ where, data }) => Object.assign(tasks.find(r => r.id === where.id), data),
+      deleteMany: async ({ where }) => { const i = tasks.findIndex(r => r.id === where.id); if (i >= 0) tasks.splice(i, 1); return { count: i >= 0 ? 1 : 0 }; },
+    },
+    chat: { findFirst: async () => ({ id: 'chat-1', title: 'Pagos' }), update: async () => ({}), create: async () => ({ id: 'chat-9' }) },
+    message: { create: async ({ data }) => { messages.push(data); return data; } } };
+}
+const iso = d => new Date(d).toISOString();
+(async () => {
+  for (const [label, words] of [['one reminder', 'en 20 minutos'], ['every day', 'todos los días a las 9']]) {
+    const db = fakeDb();
+    const created = new Date('2026-12-24T12:00:00.000Z');
+    await automations.createAutomation(db, { userId: 'u1', chatId: 'chat-1', prompt: 'Recuérdame pagar la luz', schedule: words, tz: 'America/Lima', now: created });
+    const row = db.tasks[0];
+    const due = new Date(row.nextRunAt);
+    console.log('\n== ' + label + ' («' + words + '») cron ' + row.cronExpr + ' · due ' + iso(due));
+    const tick = await scheduler.runDueTasks(db, { now: due, detached: true, runAgentImpl: () => new Promise(() => {}) });
+    await new Promise(r => setTimeout(r, 30));   // the agent is working…
+    console.log('tick at the due time: claimed', tick.claimed, '· row while it works:', { lastStatus: row.lastStatus, nextRunAt: iso(row.nextRunAt) });
+    console.log('-- the server restarts here (a publish). Later ticks of the new process:');
+    for (const [name, ms] of [['+1 min', 6e4], ['+30 min (lock over)', 18e5], ['+20 h', 72e6]]) {
+      const later = await scheduler.runDueTasks(db, { now: new Date(due.getTime() + ms), detached: true, runAgentImpl: () => new Promise(() => {}) });
+      console.log('  ', name, 'claimed', later.claimed);
+    }
+    console.log('messages in the chat:', db.messages.length, '· notifications:', sent, '· row now:', { enabled: row.enabled, lastStatus: row.lastStatus, nextRunAt: iso(row.nextRunAt) });
+  }
+  process.exit(0);
+})().catch(e => { console.error(e); process.exit(1); });

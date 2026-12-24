@@ -1,0 +1,68 @@
+'use strict';
+// Mounts the REAL routers with fakes, closes the socket in the middle of the
+// work and prints what was saved in the chat. Nothing in the repo is written.
+const path = require('path');
+const http = require('http');
+const Module = require('module');
+const BACKEND = '/home/user/SiraGPT-APP/backend';
+process.env.NODE_ENV = 'test';
+const requireBackend = Module.createRequire(BACKEND + '/package.json');
+const express = requireBackend('express');
+
+const rows = [];
+const prisma = {
+  chat: { findFirst: async () => ({ id: 'chat-1' }), update: async () => ({}) },
+  message: { create: async ({ data }) => { rows.push(data); return { id: 'm' + rows.length, ...data }; } },
+};
+let release, started, sawAbort;
+function stub(file, exports) {
+  const full = require.resolve(path.join(BACKEND, file));
+  require.cache[full] = { id: full, filename: full, loaded: true, exports };
+}
+stub('src/middleware/auth.js', { authenticateToken: (req, _res, next) => { req.user = { id: 'u1' }; next(); } });
+stub('src/config/database.js', prisma);
+// A generator that keeps working and only finishes when it is released, like a
+// provider that already received the request; it stops only if it is aborted.
+const generator = final => async function* ({ signal }) {
+  started();
+  yield { type: 'stage', label: 'Trabajando', pct: 20 };
+  await new Promise(resolve => { release = resolve; signal.addEventListener('abort', () => { sawAbort = true; resolve(); }); });
+  if (signal.aborted) return;
+  yield { type: 'final', ...final };
+};
+stub('src/services/viz-generator.js', { streamViz: generator({ content: 'grafica', file: { type: 'viz' }, format: 'recharts' }) });
+stub('src/services/math-solver.js', { streamSolve: generator({ content: 'x = 5', topic: 'algebra' }) });
+stub('src/services/artifact-generator.js', { streamArtifact: generator({ content: 'app', file: { type: 'artifact' } }) });
+stub('src/services/plan-generator.js', { streamPlan: generator({ plan: { title: 'Casa' }, svg: '<svg/>', dxf: null }) });
+console.error = () => {};
+
+async function run(name, mount, url) {
+  rows.length = 0; sawAbort = false;
+  const app = express();
+  app.use(express.json());
+  app.use(mount, require(path.join(BACKEND, 'src/routes', name + '.js')));
+  const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  const begun = new Promise(resolve => { started = resolve; });
+  const body = JSON.stringify({ prompt: 'pedido de prueba', chatId: 'chat-1' });
+  const req = http.request({ host: '127.0.0.1', port: server.address().port, path: url, method: 'POST',
+    headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } });
+  req.on('error', () => {});
+  req.end(body);
+  await begun;
+  const during = rows.length;
+  req.destroy();                                    // the person closes the page
+  await new Promise(resolve => setTimeout(resolve, 150));
+  release?.();
+  await new Promise(resolve => setTimeout(resolve, 150));
+  console.log(name.padEnd(9), '| rows while working:', during, '| work aborted by the closed page:', sawAbort,
+    '| saved afterwards:', JSON.stringify(rows.map(r => r.role + ': ' + r.content)));
+  server.closeAllConnections?.();
+  await new Promise(resolve => server.close(resolve));
+}
+(async () => {
+  await run('viz', '/api/viz', '/api/viz/generate');
+  await run('math', '/api/math', '/api/math/solve');
+  await run('artifact', '/api/artifact', '/api/artifact/generate');
+  await run('plan', '/api/plan', '/api/plan/generate');
+  process.exit(0);
+})();

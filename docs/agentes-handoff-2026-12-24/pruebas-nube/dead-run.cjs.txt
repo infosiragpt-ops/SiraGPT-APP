@@ -1,0 +1,28 @@
+'use strict';
+// The API process dies (deploy, crash) with a document edit running. What does
+// the person see on return, and when can the chat be used again?
+process.env.NODE_ENV = 'test';
+const path = require('path');
+const BACKEND = '/home/user/SiraGPT-APP/backend';
+const { turnStore } = require(path.join(BACKEND, 'tests/helpers/document-turn-store.js'));
+const T = require(path.join(BACKEND, 'src/services/document-editor/document-turn.js'));
+(async () => {
+  const db = turnStore('chat-1', 'owner');
+  const who = { userId: 'owner', chatId: 'chat-1' };
+  const request = key => ({ ...who, idempotencyKey: key, streamId: 's-' + key, prompt: 'Cambia el título', fileIds: ['f1'],
+    model: 'm', provider: 'p', permission: 'default', processedFiles: [], budgetMs: 8 * 60_000 });
+  const real = Date.now, t0 = real();
+  let shift = 0; Date.now = () => t0 + shift;
+  await T.claimDocumentTurn(db, request('a'), async () => ({ ok: true }));
+  // From here nobody runs: the process is gone and no tick is written.
+  for (const minutes of [1, 5, 8.4, 8.6]) {
+    shift = minutes * 60_000;
+    const busy = await T.claimDocumentTurn(db, request('b' + minutes), async () => ({ ok: false, status: 418, body: {} }));
+    const pending = await T.pendingDocumentEdit(db, who);
+    const reply = db.rows.find(r => r.role === 'ASSISTANT');
+    console.log(String(minutes).padStart(4), 'min after the process died | shown as in progress:', Boolean(pending),
+      '| a new edit:', busy.body?.code || (busy.status === 418 ? 'admitted' : busy.status), '| message in the chat:', reply?.content || '-');
+  }
+  Date.now = real;
+  process.exit(0);
+})().catch(e => { console.log(e.stack); process.exit(1); });

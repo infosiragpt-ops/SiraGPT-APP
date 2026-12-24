@@ -1,0 +1,82 @@
+'use strict';
+// Real /api/voice-studio router + real jobs.js queue + real pipelines.js. The
+// voice engine, the account and the database are fakes.
+process.env.NODE_ENV = 'test';
+delete process.env.REDIS_URL;
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const { once } = require('node:events');
+const repo = '/home/user/SiraGPT-APP/backend';
+const tmp = fs.mkdtempSync(path.join(__dirname, 'tmp', 'voz-'));
+process.chdir(tmp);
+process.env.UPLOAD_DIR = tmp;
+process.env.VOICESTUDIO_URL = 'http://voicestudio.test:3900';
+const say = console.log.bind(console);
+for (const k of ['log', 'info', 'warn', 'debug', 'error']) console[k] = () => {};
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const stub = (rel, exports) => { const f = require.resolve(path.join(repo, 'src', rel)); require.cache[f] = { id: f, filename: f, loaded: true, exports }; };
+const user = { id: 'owner', plan: 'FREE' };
+const jobs = []; const rows = [];
+const inStatus = (row, where) => (!where.status || where.status.in.includes(row.status)) && (!where.userId || row.userId === where.userId) && (!where.id || row.id === where.id);
+const db = {
+  voiceProfile: { findFirst: async () => null, findMany: async () => [], count: async () => 0 },
+  chat: { findFirst: async ({ where }) => (where.id === 'chat-1' ? { id: 'chat-1' } : null), update: async () => ({}) },
+  message: { create: async ({ data }) => { const r = { id: 'm' + (rows.length + 1), ...data }; rows.push(r); return r; } },
+  file: { findFirst: async () => null },
+  voiceStudioJob: {
+    count: async ({ where }) => jobs.filter((r) => inStatus(r, where)).length,
+    findFirst: async ({ where }) => jobs.find((r) => inStatus(r, where)) || null,
+    findMany: async ({ where }) => jobs.filter((r) => inStatus(r, where)),
+    create: async ({ data }) => { const r = { id: 'job' + (jobs.length + 1), createdAt: new Date(), ...data }; jobs.push(r); return { ...r }; },
+    update: async ({ where, data }) => Object.assign(jobs.find((r) => r.id === where.id), data),
+    updateMany: async ({ where, data }) => { const hit = jobs.filter((r) => inStatus(r, where)); hit.forEach((r) => Object.assign(r, data)); return { count: hit.length }; },
+  },
+};
+stub('middleware/auth', { authenticateToken: (req, _res, next) => { req.user = user; next(); } });
+stub('config/database', db);
+const engine = require(path.join(repo, 'src/services/ai/voicestudio-client'));
+let transcribed = 0;
+stub('services/ai/voicestudio-client', { ...engine,
+  isConfigured: () => true,
+  audiobookRender: async () => { await wait(200); throw new Error('El motor de voz se quedó sin memoria'); },
+  transcribe: async () => { await wait(700); transcribed += 1; return { text: 'texto de una clase de dos horas', language: 'es', duration: 7200, segments: [{ start: 0, end: 5, text: 'texto' }] }; },
+});
+const express = require(path.join(repo, 'node_modules/express'));
+const app = express(); app.use(express.json()); app.use('/api/voice-studio', require(path.join(repo, 'src/routes/voice-studio')));
+
+(async () => {
+  const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}/api/voice-studio`;
+  const post = async (url, body = {}) => { const r = await fetch(base + url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); return { status: r.status, body: await r.json() }; };
+
+  // 1. What a publish leaves: a row of the previous process still «running».
+  jobs.push({ id: 'old', userId: 'owner', chatId: 'chat-1', kind: 'dub', status: 'running', stage: 'generando', progress: 40, createdAt: new Date(Date.now() - 86400000) });
+  const book = { text: 'Había una vez un sol. '.repeat(5), title: 'El sol', chatId: 'chat-1' };
+  const first = await post('/jobs/audiobook', book);
+  say('1. new job one day after a restart -> HTTP', first.status, first.body.code);
+  const cancel = await post('/jobs/old/cancel');
+  say('   cancel of the dead job -> HTTP', cancel.status, 'answer says', cancel.body.job.status, '| database row:', jobs[0].status);
+  say('   new job after cancelling -> HTTP', (await post('/jobs/audiobook', book)).status);
+  const { getJobQueue } = require(path.join(repo, 'src/services/voice-studio/jobs'));
+  await getJobQueue().recoverInterruptedJobs();
+  say('   after recoverInterruptedJobs() (never called at boot) -> row', jobs[0].status);
+
+  // 2. A job that fails while nobody is looking.
+  const started = await post('/jobs/audiobook', book);
+  await wait(900);
+  const job = jobs.find((r) => r.id === started.body.job.id);
+  say('2. failed job -> job row:', job.status, `«${job.error}»`, '| chat rows:', rows.map((r) => `${r.role}`).join(','));
+
+  // 3. Transcription with the page closed.
+  rows.length = 0;
+  const fd = Buffer.from('--x\r\nContent-Disposition: form-data; name="media"; filename="clase.mp3"\r\nContent-Type: audio/mpeg\r\n\r\nID3\r\n--x--\r\n');
+  await new Promise((resolve) => {
+    const req = http.request(base + '/transcriptions', { method: 'POST', headers: { 'content-type': 'multipart/form-data; boundary=x', 'content-length': fd.length } });
+    req.on('error', () => resolve()); req.end(fd); setTimeout(() => { req.destroy(); resolve(); }, 250);
+  });
+  await wait(1200);
+  say('3. transcription with the page closed -> engine finished:', transcribed === 1, '| saved in the chat:', rows.length, '| job rows for it:', jobs.filter((r) => r.kind === 'transcription').length);
+  server.closeAllConnections(); server.close();
+  process.exit(0);
+})().catch((err) => { say('FAILED', err); process.exit(1); });

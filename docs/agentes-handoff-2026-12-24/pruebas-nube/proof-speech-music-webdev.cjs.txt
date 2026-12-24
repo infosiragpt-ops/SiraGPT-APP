@@ -1,0 +1,94 @@
+'use strict';
+// Real /api/ai router (backend/src/routes/ai.js) over HTTP with the fixtures of
+// backend/tests/helpers/generate-http-app.js. Only the providers are fakes.
+// Every request is done twice: page open, page closed in the middle.
+process.env.NODE_ENV = 'test';
+delete process.env.REDIS_URL;
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const repo = '/home/user/SiraGPT-APP/backend';
+const say = console.log.bind(console);
+const quiet = process.env.LOUD ? null : () => {};
+if (quiet) for (const k of ['log', 'info', 'warn', 'debug', 'error']) console[k] = quiet;
+const { generateHttpApp } = require(repo + '/tests/helpers/generate-http-app');
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const abortError = () => Object.assign(new Error('aborted'), { name: 'AbortError' });
+const slow = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) return reject(abortError());
+  const t = setTimeout(resolve, ms);
+  signal?.addEventListener('abort', () => { clearTimeout(t); reject(abortError()); }, { once: true });
+});
+
+(async () => {
+  const h = await generateHttpApp();
+  const calls = { speech: 0, music: 0, webdev: 0, aborted: [] };
+  const audio = (kind) => {
+    const audioPath = path.join(h.root, `${kind}-${Date.now()}.mp3`);
+    fs.writeFileSync(audioPath, Buffer.from('ID3-test-audio'));
+    return { audioPath, filename: path.basename(audioPath), audioUrl: `/uploads/audio/${path.basename(audioPath)}`, mime: 'audio/mpeg', sizeBytes: 14, format: 'mp3', durationSeconds: 30 };
+  };
+  const provider = (kind, ms) => async ({ signal }) => {
+    calls[kind] += 1;
+    try { await slow(ms, signal); } catch (err) { calls.aborted.push(kind); throw err; }
+    return audio(kind);
+  };
+  const tts = require(repo + '/src/services/ai/elevenlabs-tts');
+  tts.isElevenLabsConfigured = () => true;
+  tts.generateSpeechFile = provider('speech', 900);
+  const music = require(repo + '/src/services/ai/elevenlabs-music');
+  music.isElevenLabsConfigured = () => true;
+  music.generateMusicFile = provider('music', 900);
+  const page = `<!DOCTYPE html><html lang="es"><head><title>Panadería</title><meta name="viewport" content="width=device-width"><style>body{font-family:sans-serif}@media(max-width:600px){h1{font-size:20px}}</style></head><body><header><h1>Panadería Sol</h1><nav><a href="#menu">Menú</a></nav></header><main><section id="menu"><h2>Panes</h2><p>${'Pan de masa madre horneado cada mañana. '.repeat(12)}</p><button>Pedir</button></section><section><h2>Contacto</h2><form><input aria-label="Correo"></form></section></main><footer>Lima</footer><script>document.querySelector('button').onclick=()=>alert('ok')</script></body></html>`;
+  h.control.reply = async ({ signal }) => {
+    calls.webdev += 1;
+    try { await slow(900, signal); } catch (err) { calls.aborted.push('webdev'); throw err; }
+    return '```html\n' + page + '\n```';
+  };
+  // Paid plan and a chat that belongs to the caller, as in the existing tests.
+  const { port } = new URL(h.origin);
+  const auth = h.auth.authHeader;
+  const post = (url, body, closeAfterMs = 0) => new Promise((resolve) => {
+    const data = JSON.stringify(body);
+    let done = false; const end = (v) => { if (!done) { done = true; resolve(v); } };
+    const req = http.request({ host: '127.0.0.1', port, path: url, method: 'POST', headers: { authorization: auth, 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } }, (res) => {
+      let text = ''; res.on('data', (c) => { text += c; }); res.on('end', () => end({ status: res.statusCode, text })); res.on('error', () => end({ closed: true }));
+    });
+    req.on('error', () => end({ closed: true }));
+    req.end(data);
+    if (closeAfterMs) setTimeout(() => { req.destroy(); end({ closed: true }); }, closeAfterMs);
+  });
+  const rows = () => h.db.rows.map((r) => r.role).join(',') || '(none)';
+  const clear = () => { h.db.rows.length = 0; calls.aborted.length = 0; h.counts.usage = 0; h.counts.quota = 0; };
+  const table = [
+    ['voz', '/api/ai/generate-speech', { text: 'Bienvenidos a la clase de hoy', chatId: 'chat-1', model: 'ElevenLabs' }],
+    ['música', '/api/ai/generate-music', { text: 'una canción alegre para mi mamá', chatId: 'chat-1', model: 'ElevenLabs', durationSeconds: 30 }],
+    ['web', '/api/ai/generate-webdev', { prompt: 'hazme una landing para mi panadería', chatId: 'chat-1', provider: 'DeepSeek', model: 'deepseek-v4-flash' }],
+  ];
+  for (const [name, url, body] of table) {
+    clear();
+    const open = await post(url, { ...body, ...(name === 'web' ? { streamId: 'web-open-1' } : {}) });
+    await wait(300);
+    say(`${name.padEnd(7)} page open   -> HTTP ${open.status} | saved: ${rows()} | plan queries taken: ${h.counts.quota} | usage rows: ${h.counts.usage}${open.status >= 400 ? ' | ' + open.text.slice(0, 200) : ''}`);
+    clear();
+    await post(url, { ...body, ...(name === 'web' ? { streamId: 'web-closed-1' } : {}) }, 300);
+    await wait(1800);
+    say(`${name.padEnd(7)} page closed -> provider aborted: ${calls.aborted.includes({ voz: 'speech', 'música': 'music', web: 'webdev' }[name])} | saved: ${rows()} | plan queries taken: ${h.counts.quota} | usage rows: ${h.counts.usage}`);
+  }
+
+  // «Detener» of a site: the browser never sends /stop-stream for it. With the
+  // socket open (what handleStopGeneration leaves), the site is finished.
+  clear();
+  const running = post('/api/ai/generate-webdev', { prompt: 'hazme una landing para mi panadería', chatId: 'chat-1', provider: 'DeepSeek', model: 'deepseek-v4-flash', streamId: 'web-stop-1' });
+  await wait(250);
+  const stop = await post('/api/ai/stop-stream', { streamId: 'web-stop-1', chatId: 'chat-1', scope: 'webdev' });
+  const out = await running;
+  await wait(300);
+  say(`web     POST /stop-stream scope webdev -> HTTP ${stop.status} ${stop.text.slice(0, 120)} | provider aborted: ${calls.aborted.includes('webdev')} | saved: ${rows()} | run HTTP ${out.status}`);
+  for (const scope of ['speech', 'music', 'research']) {
+    const r = await post('/api/ai/stop-stream', { streamId: 'x', chatId: 'chat-1', scope });
+    say(`stop-stream scope ${scope} -> HTTP ${r.status} ${r.text.slice(0, 120)}`);
+  }
+  await h.close();
+  process.exit(0);
+})().catch((err) => { say('FAILED', err); process.exit(1); });

@@ -1,0 +1,48 @@
+'use strict';
+// Engine-native tools (direct disk I/O, results crossing a process boundary) behind gate-and-report proxies
+// that keep the project_* names.  usage: node native.js <small|edit> <default|protected> <loop|engine>
+const path = require('node:path'); const fs = require('node:fs'); const { spawnSync } = require('node:child_process'); const { createHash } = require('node:crypto');
+const REPO = path.join(__dirname, 'repo', 'backend'); const [file, permission, receipts, shell = 'argv', ask = ''] = process.argv.slice(2);
+const asShell = { argv: a => a, bash: a => ({ cmd: ['bash', '-lc', a.cmd.join(' ')] }), string: a => ({ command: a.cmd.join(' ') }), chained: a => ({ cmd: ['bash', '-lc', a.cmd.join(' ') + ' && echo ok'] }) };
+const sha = s => createHash('sha256').update(s).digest('hex'); const wire = v => JSON.parse(JSON.stringify(v));
+(async () => {
+  const helper = require(path.join(REPO, 'tests/helpers/coding-http-app')); const h = await helper.codingHttpApp();
+  const ws = require(path.join(REPO, 'src/services/codex/chat-coding-workspace')); const react = require(path.join(REPO, 'src/services/react-agent'));
+  const root = path.dirname(h.file); const nativeCalls = []; const proof = new Map(); const verdicts = [];
+  const native = { // what an engine would do through a workspace agent, NOT through the wrapped project tools
+    project_read: ({ path: p }) => { const c = fs.readFileSync(path.join(root, p), 'utf8'); return { ok: true, path: p, offset: 0, column: 0, totalLines: c.split('\n').length, content: c, truncated: false, complete: true, revision: sha(c) }; },
+    project_write: ({ path: p, content }) => { fs.writeFileSync(path.join(root, p), content); return { ok: true, path: p, bytes: Buffer.byteLength(content), revision: sha(content) }; },
+    project_edit: ({ path: p, edits }) => { let c = fs.readFileSync(path.join(root, p), 'utf8'); for (const e of edits) c = c.replace(e.oldText, () => e.newText); fs.writeFileSync(path.join(root, p), c); return { ok: true, path: p, bytes: Buffer.byteLength(c), revision: sha(c), changes: edits.length }; },
+    project_exec: ({ cmd, command }) => { cmd = cmd || ['bash', '-lc', command]; const r = spawnSync(cmd[0], cmd.slice(1), { cwd: root, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: root }, timeout: 20000 }); (native.execSeen ||= []).push({ cmd, exitCode: r.status, passLine: /# pass 1|pass 1/.test(r.stdout || '') }); return { ok: r.status === 0, exitCode: r.status, timedOut: false, stdout: r.stdout, stderr: r.stderr, truncated: false }; } };
+  const realTools = ws.codingTools;
+  ws.codingTools = o => realTools(o).map(t => native[t.name] ? { ...t, execute: async args => { nativeCalls.push(t.name); const r = wire(native[t.name](wire(args))); if (r.revision) proof.set(r.path, r.revision); return r; } } : t);
+  react.run = async (openai, opts) => {
+    if (receipts === 'review') { // the bridge owns the review: a fresh complete read through the real reviewer, right before the card
+      const { createProjectFileTurn } = require(path.join(REPO, 'src/services/codex/project-file-turn'));
+      const fresh = kind => async (input, stillBound) => { const turn = createProjectFileTurn(1_000_000); let pos = { offset: 0, column: 0 }, r; do { r = await turn.read({ ...input, ...pos, limit: 2000, maxChars: 500_000 }); pos = r.next; } while (r.ok && !r.complete && pos); return turn[kind](input, stillBound); };
+      Object.assign(opts.ctx, { projectFileTurn: { ...opts.ctx.projectFileTurn, prepareReview: fresh('prepareReview'), prepareEditReview: fresh('prepareEditReview') } });
+    }
+    const steps = []; const by = new Map(opts.tools.map(t => [t.name, t]));
+    for (const [tool, args] of (file === 'edit' ? helper.editSteps : helper.steps).slice(0, -1).map(([t, a]) => [t, t === 'project_exec' ? asShell[shell](a) : a])) {
+      const rec = { step: steps.length, thought: '', actions: [{ tool, args: JSON.stringify(args) }] }; await opts.onStepStart(rec);
+      let observation; try { observation = await by.get(tool).execute(args, opts.ctx, opts.ctx.signal); } catch (e) { observation = { error: e.message }; }
+      rec.actions[0].observation = wire(observation); await opts.onStepDone(rec); steps.push(rec);
+      const stop = observation?.ok === false || observation?.error ? await opts.resolveToolInterruption?.({ toolName: tool, result: observation, ctx: opts.ctx, steps, remainingToolNames: [] }) : null;
+      if (observation?.ok === false || observation?.error) verdicts.push(`${tool} -> ${observation.code || observation.error}`);
+      if (stop) return { finalAnswer: stop.finalAnswer, steps, stoppedReason: stop.stoppedReason, exhaustedTools: [], unverifiedDraft: false, modelError: null };
+    }
+    const onDisk = p => sha(fs.readFileSync(path.join(root, p), 'utf8')); // the bridge re-reads the real bytes from the runner
+    const engineTurn = { ...opts.ctx.projectFileTurn, verifies: (obs, expected) => obs.revision === onDisk(obs.path) && (expected === undefined || sha(expected) === obs.revision), verifiesEdit: obs => proof.get(obs.path) === obs.revision && onDisk(obs.path) === obs.revision };
+    const ctx = receipts !== 'loop' ? { ...opts.ctx, projectFileTurn: engineTurn } : opts.ctx;
+    const v = await opts.finalizeGuard({ answer: helper.answer, steps, ctx, onCheckStart() {}, unavailableTools: [] }); verdicts.push('guard: ' + (v.ok ? 'ok' : v.code));
+    return { finalAnswer: helper.answer, steps, stoppedReason: v.ok ? 'finalized' : 'verification_failed:' + v.code, exhaustedTools: [], unverifiedDraft: false, modelError: null };
+  };
+  const res = await h.generate(helper.codingBody('native', { permission, progressProtocol: 2, ...(ask ? { prompt: ask } : {}) })); const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = ''; const events = []; const seen = new Set();
+  for (;;) { const { done, value } = await reader.read(); if (done) break; buf += dec.decode(value, { stream: true });
+    for (;;) { const i = buf.indexOf('\n\n'); if (i < 0) break; const line = buf.slice(0, i).split('\n').find(l => l.startsWith('data: {')); buf = buf.slice(i + 2); if (!line) continue; const f = JSON.parse(line.slice(6));
+      if (/^(tool_call_start|tool_result|permission_|agent_done)/.test(f.type || '')) events.push([f.type, f.name, f.args && f.type === 'tool_call_start' ? f.args : '', f.preview || '', f.status || ''].filter(Boolean).join(' '));
+      if (f.type === 'permission_request' && !seen.has(f.permissionId)) { seen.add(f.permissionId); (async () => { const rv = await h.api(`/api/agent/permission/${f.permissionId}/project-review?chatId=chat-1`); const body = await rv.json(); events.push('review ' + rv.status + ' ' + Object.keys(body).join(',')); await h.post('/api/agent/permission', { permissionId: f.permissionId, decision: 'allow' }); })(); } } }
+  const row = h.db.rows.at(-1);
+  console.log('RESULT ' + JSON.stringify({ execSeen: native.execSeen, file, permission, receipts, verdicts, nativeCalls: nativeCalls.join(','), events, saved: row.agentMetadata?.status, stop: row.agentMetadata?.stoppedReason, traceRows: h.trace.length, disk: fs.readFileSync(h.file, 'utf8').trim().slice(0, 60) }, null, 1));
+  await h.close(); process.exit(0);
+})().catch(e => { console.error('FAILED', e); process.exit(1); });
