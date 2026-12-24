@@ -100,6 +100,34 @@ describe('resolveChatDocumentFileIds — recover prior document on a follow-up',
   });
 });
 
+describe('resolveChatPictureFileIds — the pictures a question is about', () => {
+  const { resolveChatPictureFileIds } = require('../src/services/message-attachments');
+  // Newest first, as the query returns them.
+  const messages = [
+    { role: 'ASSISTANT', files: JSON.stringify([{ type: 'image', url: '/uploads/images/gato.png', fileId: 'drawn-2' }]) },
+    { role: 'USER', files: JSON.stringify([{ id: 'notes', type: 'document', mimeType: 'application/pdf', name: 'notas.pdf' }]) },
+    { role: 'USER', files: JSON.stringify([{ id: 'mine-a', type: 'image', mimeType: 'image/png' }, { id: 'mine-b', type: 'image', mimeType: 'image/jpeg' }]) },
+    { role: 'ASSISTANT', files: JSON.stringify([{ type: 'image', url: '/uploads/images/sol.png', fileId: 'drawn-1' }]) },
+  ];
+  const find = (options, chat) => resolveChatPictureFileIds(mockPrisma({ messages, ...chat }), { userId: 'u1', chatId: 'c1', ...options });
+
+  test('the latest message with pictures, first of the side the words name', async () => {
+    assert.deepEqual(await find({}), ['drawn-2']);
+    assert.deepEqual(await find({ from: 'USER' }), ['mine-a', 'mine-b']);
+    assert.deepEqual(await find({ from: 'ASSISTANT' }), ['drawn-2']);
+    assert.deepEqual(await find({ several: true }), ['drawn-2', 'mine-a', 'mine-b', 'drawn-1']);
+  });
+
+  test('the other side when that one has none, and nothing in a chat of someone else', async () => {
+    const onlyMine = { messages: messages.filter((message) => message.role === 'USER') };
+    assert.deepEqual(await find({ from: 'ASSISTANT' }, onlyMine), ['mine-a', 'mine-b']);
+    // «explica la imagen 3» after a newer document is about the document.
+    assert.deepEqual(await find({}, onlyMine), []);
+    assert.deepEqual(await find({}, { chat: null }), []);
+    assert.deepEqual(await find({}, { messages: [{ role: 'USER', files: 'no es json' }, { role: 'USER', files: null }] }), []);
+  });
+});
+
 describe('looksLikeDocumentFollowupQuestion — when to reattach', () => {
   test('THE reported case + common doc questions → true', () => {
     for (const q of [

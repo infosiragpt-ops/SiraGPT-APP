@@ -58,3 +58,16 @@ test("markdown sanitizer keeps code language and math rendering", () => {
   assert.match(html, /class="language-ts"/)
   assert.match(html, /katex/)
 })
+
+test("fractions in a matrix do not touch the row below", () => {
+  const strut = (markdown: string) => Number(renderMarkdown(markdown).match(/class="strut" style="height:([\d.]+)em/)?.[1])
+  const fractions = String.raw`$$\begin{bmatrix}-\frac{17}{2} & \frac{5}{2}\\ -\frac{11}{2} & \frac{7}{2}\end{bmatrix}$$`
+  const integers = String.raw`$$\begin{bmatrix}1 & 2\\ 3 & 4\end{bmatrix}$$`
+  assert.ok(strut(integers) < 2.5, `${strut(integers)}em for two rows of numbers`)
+  assert.ok(strut(fractions) > 3.3, `${strut(fractions)}em for two rows of fractions`)
+  // Neither the source kept for copying nor a formula with an error shows the setting.
+  assert.doesNotMatch(renderMarkdown(fractions), /arraystretch/)
+  assert.doesNotMatch(renderMarkdown(String.raw`$$\begin{bmatrix}\frac{1}{2}\\ \nope{3}\end{bmatrix`), /arraystretch/)
+  // A row height chosen by the model stays.
+  assert.ok(strut(String.raw`$$\def\arraystretch{1}\begin{bmatrix}\frac{1}{2}\\ \frac{3}{4}\end{bmatrix}$$`) < 2.5)
+})

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { isAttachedImageEditPrompt, isImageEditFollowup, latestAnswerImage } from "@/lib/chat/image-followup"
+import { asksAboutPicture, isAttachedImageEditPrompt, isImageEditFollowup, latestAnswerImage } from "@/lib/chat/image-followup"
 
 describe("image follow-up without a tool", () => {
   it("edits the picture on clear edit wording", () => {
@@ -21,6 +21,16 @@ describe("image follow-up without a tool", () => {
     for (const text of ["gracias", "¿qué color tiene el fondo?", "que es un logo", "crea un logo de una cafetería", "hazme un excel con los colores", "ponlo en un word", "cambia de tema", "describe la imagen", "escribe un texto para mi portada en un correo", "explícame la fotosíntesis"]) {
       expect(isImageEditFollowup(text), text).toBe(false)
     }
+  })
+
+  it("answers a question about the picture in words", () => {
+    for (const text of ["de la imagen qie te di cual es la respuesta correcta?", "resuelve el ejercicio de la imagen", "dame la respuesta de la imagen", "en la imagen esta el problema, resuelvelo",
+      "pasa la imagen a texto", "convierte la foto en una tabla", "Edita solo la zona marcada (izquierda 10 %, arriba 20 %): ¿qué dice aquí?"]) {
+      expect(asksAboutPicture(text), text).toBe(true)
+      expect(isImageEditFollowup(text), text).toBe(false)
+      expect(isAttachedImageEditPrompt(text), text).toBe(false)
+    }
+    expect(asksAboutPicture("Edita solo la zona marcada (izquierda 10 %, arriba 20 %): cambia el color a azul")).toBe(false)
   })
 
   it("takes the image of the last answer only", () => {

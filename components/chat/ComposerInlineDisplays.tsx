@@ -4,7 +4,6 @@
  * Small presentational components used by the canonical chat composer.
  *
  * Components included:
- *   - ImageAspectRatioMark — small visual chip showing 1:1 / 16:9 / …
  *   - SelectedTextDisplay  — "AI Rewrite" callout above the composer
  *   - ComposerDocumentRow — compact document name, state, and actions
  */
@@ -179,35 +178,6 @@ export function ComposerDocumentRow({
         </span>
       )}
     </div>
-  )
-}
-
-export type ImageAspectRatio = "1:1" | "2:3" | "3:2" | "3:4" | "9:16" | "4:3" | "16:9"
-
-export function ImageAspectRatioMark({
-  ratio,
-  selected = false,
-  className,
-}: {
-  ratio: ImageAspectRatio
-  selected?: boolean
-  className?: string
-}) {
-  const [width, height] = ratio.split(":").map(Number)
-  const landscape = width > height
-  const portrait = height > width
-
-  return (
-    <span
-      aria-hidden="true"
-      className={cn(
-        "relative inline-flex shrink-0 items-center justify-center rounded-[4px] border border-current/75 bg-background/70",
-        landscape ? "h-3 w-5" : portrait ? "h-5 w-3" : "h-4 w-4",
-        className
-      )}
-    >
-      <span className={cn("h-1.5 w-1.5 rounded-full", selected ? "bg-current" : "bg-current/60")} />
-    </span>
   )
 }
 

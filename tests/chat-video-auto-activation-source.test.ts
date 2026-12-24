@@ -115,7 +115,7 @@ describe("chat video auto-activation source contract", () => {
       source,
       // Web search joined the inline set in 318c1f274 (keep web search
       // active after send) — the contract accepts media-only or media+web.
-      /const isMediaToolActive = isImageGenerationActive \|\| isVoiceGenerationActive \|\| isMusicGenerationActive \|\| isVideoGenerationActive;[\s\S]{0,80}const shouldInlineActiveTools = isMediaToolActive( \|\| isWebSearchActive)?;/,
+      /const isMediaToolActive = isVoiceGenerationActive \|\| isMusicGenerationActive \|\| isVideoGenerationActive;[\s\S]{0,80}const shouldInlineActiveTools = isMediaToolActive( \|\| isWebSearchActive)?;/,
       "active media modes should opt into inline composer controls"
     )
     assert.match(

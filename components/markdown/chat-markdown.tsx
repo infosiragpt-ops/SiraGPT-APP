@@ -5,6 +5,7 @@ import ReactMarkdown, { type Options } from "react-markdown"
 import type { Root } from "hast"
 import { visit } from "unist-util-visit"
 import { buildMarkdownRehypePlugins } from "@/lib/markdown-plugins"
+import { withRoomyMatrices } from "@/lib/markdown/roomy-matrices"
 
 export { markdownRemarkPlugins } from "@/lib/markdown-plugins"
 
@@ -36,7 +37,7 @@ let loading: Promise<Plugins> | undefined
 
 function loadMath() {
   return loading ??= import("rehype-katex").then(({ default: katex }) => {
-    ready = buildMarkdownRehypePlugins(katex)
+    ready = buildMarkdownRehypePlugins(withRoomyMatrices(katex))
     return ready
   }).catch(error => {
     loading = undefined

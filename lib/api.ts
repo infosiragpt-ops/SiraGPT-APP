@@ -3863,14 +3863,15 @@ class ApiClient {
     }
   }
   async generateImage(
-    data: { prompt: string; chatId?: string; provider: string; model: string; fileId?: string; referenceFileIds?: string[]; operation?: 'generate' | 'edit' | 'reframe'; background?: 'transparent'; aspectRatio?: string; quality?: string; imageCount?: number; selection?: { kind?: string; x: number; y: number; width: number; height: number }; maskDataUrl?: string; replyToImage?: boolean },
+    // Without a model, the server picks an active one that can do the job.
+    data: { prompt: string; chatId?: string; provider?: string; model?: string; fileId?: string; referenceFileIds?: string[]; operation?: 'generate' | 'edit' | 'reframe'; background?: 'transparent'; aspectRatio?: string; quality?: string; imageCount?: number; selection?: { kind?: string; x: number; y: number; width: number; height: number }; maskDataUrl?: string; replyToImage?: boolean },
     options: { signal?: AbortSignal } = {},
   ) {
     const timeoutMs = 210000;
     const imageRequestStartedAt = Date.now();
     const requestPromise = this.request('/ai/generate-image', {
       method: 'POST',
-      body: JSON.stringify(pinGenerateRequest(data)),
+      body: JSON.stringify(data.model ? pinGenerateRequest(data) : data),
       signal: options.signal,
       // Image generation routinely takes 60-180s (gpt-image-2, Seedream,
       // Imagen). The backend enforces its own 200s deadline and answers

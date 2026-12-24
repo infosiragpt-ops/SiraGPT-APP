@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
+import { imageSettingsFromText } from '@/lib/chat/composer-auto-mode'
 
 // Exercise the actual async handlers while keeping unrelated UI/services out.
 const source = readFileSync('components/chat-interface-enhanced.tsx', 'utf8')
@@ -21,12 +22,9 @@ function fixture() {
   let files = [{ id: 'new-draft-file', name: 'pending.png' }]
   const host: Record<string, any> = {
     currentChat: { id: 'chat-a', messages: [] }, currentChatIdRef: { current: 'chat-a' },
-    selectedImageModel: 'image-a', selectedModel: 'text-a', selectProvider: 'provider-a',
-    selectedImageAspectRatio: '1:1', selectedImageQuality: 'medium', selectedImageCount: 1,
+    selectedModel: 'text-a', selectProvider: 'provider-a', imageSettingsFromText,
     imageAbortControllerRef: { current: null }, isGeneratingImageRef: { current: false },
-    resolveFreshActiveImageModel: vi.fn(async () => ({ name: 'image-a', provider: 'image-provider' })),
-    providerForSelectedImageModel: vi.fn(), setSelectedImageModel: vi.fn(),
-    setIsGeneratingImage: vi.fn(), setIsImageGenerationActive: vi.fn(), setChatType: vi.fn(),
+    setIsGeneratingImage: vi.fn(), setChatType: vi.fn(),
     setCurrentChat: vi.fn(), selectChat: vi.fn(), markLocalJobBusy: vi.fn(), markLocalJobIdle: vi.fn(),
     toast: { error: vi.fn(), success: vi.fn() },
     setUploadedFiles: vi.fn((next) => { files = next }), uploadedFiles: files,
@@ -43,17 +41,43 @@ function fixture() {
 }
 
 describe('queued generation keeps the independent composer draft', () => {
-  it('keeps new attachments when image catalog resolution completes after the send', async () => {
+  it('keeps new attachments when the picture request completes after the send', async () => {
     const f = fixture()
-    let resolve!: (value: unknown) => void
-    f.host.resolveFreshActiveImageModel = () => new Promise(done => { resolve = done })
+    let resolve!: (value?: unknown) => void
+    f.host.apiClient.generateImage = vi.fn(() => new Promise(done => { resolve = done }))
     const sent = handler('handleImageGeneration', f.host)('Edita la referencia', ['queued-reference'])
-    resolve({ name: 'image-a', provider: 'image-provider' })
+    resolve()
     expect(await sent).toBe(true)
     expect(f.host.apiClient.generateImage).toHaveBeenCalledWith(expect.objectContaining({ fileId: 'queued-reference', referenceFileIds: ['queued-reference'] }), expect.anything())
     expect(f.files()).toEqual([{ id: 'new-draft-file', name: 'pending.png' }])
     expect(f.host.attachmentHashesRef.current.has('new-draft-hash')).toBe(true)
     expect(f.host.setUploadedFiles).not.toHaveBeenCalled()
+  })
+
+  it('sends the words alone: no model, format or amount picked on screen', async () => {
+    const f = fixture()
+    await handler('handleImageGeneration', f.host)('genera 3 fotos de un bosque en 4k, formato vertical', undefined)
+    // Only the quality is read here; the server reads the rest from the words.
+    expect(f.host.apiClient.generateImage.mock.lastCall[0]).toEqual({ prompt: 'genera 3 fotos de un bosque en 4k, formato vertical', chatId: 'chat-a', quality: '4K' })
+    const placeholder = f.host.setCurrentChat.mock.calls[0][0](f.host.currentChat).messages.at(-1)
+    expect(JSON.parse(placeholder.metadata)).toEqual({ aspectRatio: '9:16', imageCount: 3 })
+  })
+
+  it('edits the picture the user points at, in its own format', async () => {
+    const f = fixture()
+    await handler('handleImageGeneration', f.host)('ponle un sombrero', [], { fileId: 'cat', operation: 'edit', replyToImage: true, aspectRatio: '16:9' })
+    expect(f.host.apiClient.generateImage.mock.lastCall[0]).toEqual({ prompt: 'ponle un sombrero', chatId: 'chat-a', fileId: 'cat', operation: 'edit', replyToImage: true })
+    const placeholder = f.host.setCurrentChat.mock.calls[0][0](f.host.currentChat).messages.at(-1)
+    expect(JSON.parse(placeholder.metadata)).toEqual({ aspectRatio: '16:9', imageCount: 1 })
+  })
+
+  it('keeps the picked chat model in a new conversation', async () => {
+    const f = fixture()
+    f.host.currentChat = null
+    f.host.currentChatIdRef.current = 'chat-new'
+    f.host.createNewChat = vi.fn(async () => ({ id: 'chat-new' }))
+    expect(await handler('handleImageGeneration', f.host)('crea un burro')).toBe(true)
+    expect(f.host.createNewChat).toHaveBeenCalledWith('text', 'crea un burro', undefined, { skipInitialProcessing: true })
   })
 
   it('uses web-development attachments captured with the queued prompt', async () => {

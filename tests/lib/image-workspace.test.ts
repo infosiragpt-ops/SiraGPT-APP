@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { imageAssetForRenderedFile, imageAssetFromFile, imageAssetsFromMessages, imageOriginalChatHref, resolveImageWorkspaceModel } from '@/lib/image-workspace'
+import { imageAssetForRenderedFile, imageAssetFromFile, imageAssetsFromMessages, imageOriginalChatHref } from '@/lib/image-workspace'
 
 describe('image workspace source identity', () => {
   it('keeps the source, version and original message when opening multiple images', () => {
@@ -21,15 +21,6 @@ describe('image workspace source identity', () => {
 
   it('retains an agent artifact source instead of a display-only URL', () => {
     expect(imageAssetFromFile({ type: 'image', url: '/api/agent/artifact/abcdef012345' }, 'chat', 'm').fileId).toBe('artifact:abcdef012345')
-  })
-
-  it('honors a current selection and never replaces missing model information', () => {
-    const asset = imageAssetFromFile({ fileId: 'source', url: '/source.png', model: 'original', provider: 'OpenAI' })
-    expect(resolveImageWorkspaceModel(asset, { name: 'selected', provider: 'OpenRouter' })).toEqual({ model: 'selected', provider: 'OpenRouter' })
-    expect(resolveImageWorkspaceModel(asset)).toEqual({ model: 'original', provider: 'OpenAI' })
-    expect(() => resolveImageWorkspaceModel({ id: 'lost', url: '/lost.png', name: 'Lost' })).toThrow(/Selecciona un modelo/)
-    expect(() => resolveImageWorkspaceModel(asset, { name: '', provider: 'OpenRouter' })).toThrow(/Selecciona un modelo/)
-    expect(() => resolveImageWorkspaceModel(asset, { name: 'picked', provider: '' })).toThrow(/Selecciona un modelo/)
   })
 
   it('preserves library identity and uses its original bytes instead of its thumbnail', () => {

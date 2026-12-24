@@ -26,7 +26,7 @@ const fixtureDir = fs.mkdtemp(path.join(os.tmpdir(), 'image-handler-'));
 after(async () => fs.rm(await fixtureDir, { recursive: true, force: true }));
 const image = (color, width = 8, height = 4) => sharp({ create: { width, height, channels: 4, background: color } }).png().toBuffer();
 
-async function harness({ source = true, chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null } = {}) {
+async function harness({ source = true, catalog = [], chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null } = {}) {
   const sourceBytes = await image('#de2070'); const outputBytes = await image('#1040fa');
   const dir = await fixtureDir;
   const sourcePath = path.join(dir, 'source.png'); await fs.writeFile(sourcePath, sourceBytes);
@@ -64,7 +64,7 @@ async function harness({ source = true, chatOwned = true, editable = true, state
         return { id: `message-${calls.messages.length}` };
       },
     },
-    aiModel: { findUnique: async ({ where } = {}) => ({ name: where?.name || 'gpt-image-2', provider: editable ? 'OpenAI' : 'Fal', isActive: true, type: 'IMAGE' }) },
+    aiModel: { findMany: async () => catalog, findUnique: async ({ where } = {}) => ({ name: where?.name || 'gpt-image-2', provider: editable ? 'OpenAI' : 'Fal', isActive: true, type: 'IMAGE' }) },
   };
   let handler;
   const chain = new Proxy(() => {}, { get: () => () => chain });
@@ -77,6 +77,7 @@ async function harness({ source = true, chatOwned = true, editable = true, state
     honorPickerModel: (model, { provider }) => ({ model, provider }), isGrokImageModelName: () => false,
     normalizeImageAspectRatio: (ratio) => ratio || '1:1', normalizeImageQuality: (quality) => quality || '2K', normalizeImageCount: (count) => Number(count) || 1,
     promptWithImageAspectRatio: (prompt) => prompt, imageGenerationSizeFor: () => '1024x1024',
+    modelSyncService: { ensureStaticCatalogModels: async () => [], STATIC_CATALOG_MEMO_MS: 0 },
     checkPaidTokenCap, prisma, resolveImageOperation, resolveImageSource, prepareEditCanvas, finishEditCanvas,
     ADMIN_MANAGED_IMAGE_MODEL_NAMES: new Set(), isActiveGrokImageModel: () => false,
     isVerifiedChatImageModelName: () => true, normalizeCatalogModelType: () => ({ type: 'IMAGE' }),
@@ -138,6 +139,37 @@ test('canonical route uses the same beach for vertical follow-up and stores link
   const kept = await sharp(calls.saves[0].buffer).extract({ left: Math.floor((file.width - 8) / 2), top: Math.floor((file.height - 4) / 2), width: 8, height: 4 }).raw().toBuffer();
   assert.deepEqual(kept, await sharp(sourceBytes).raw().toBuffer());
   assert.equal(JSON.parse(calls.messages[1].files)[0].parentFileId, 'beach');
+});
+
+// Nobody picks an image model on screen: the browser sends the words alone.
+test('a request without a model is drawn by the active one, and an edit by one that edits', async () => {
+  const catalog = [
+    { id: 'a', name: 'fal-ai/flux-pro/v1.1', provider: 'Fal', type: 'IMAGE', isActive: true },
+    { id: 'b', name: 'gpt-image-2', provider: 'OpenAI', type: 'IMAGE', isActive: true },
+  ];
+  const saved = { FAL_KEY: process.env.FAL_KEY, OPENAI_API_KEY: process.env.OPENAI_API_KEY };
+  Object.assign(process.env, { FAL_KEY: 'test-fal-key', OPENAI_API_KEY: 'sk-test' });
+  try {
+    const { request, calls } = await harness({ catalog });
+    const words = { provider: undefined, model: undefined };
+    const drawn = await request({ ...words, prompt: 'crea una imagen de un dragón' });
+    assert.ok(!drawn.body.error, drawn.body.error);
+    assert.equal(calls.generate.at(-1).model, 'fal-ai/flux-pro/v1.1');
+    assert.equal(JSON.parse(calls.messages.at(-1).files)[0].model, 'fal-ai/flux-pro/v1.1');
+    const edited = await request({ ...words, prompt: 'ponle un sombrero' });
+    assert.ok(!edited.body.error, edited.body.error);
+    assert.equal(calls.edit.at(-1).model, 'gpt-image-2');
+  } finally {
+    for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+});
+
+test('without an active image model the request says so and charges nothing', async () => {
+  const { request, calls } = await harness();
+  const res = await request({ provider: undefined, model: undefined, prompt: 'crea una imagen de un dragón' });
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, 'image_model_unavailable');
+  assert.equal(calls.generate.length + calls.edit.length + calls.messages.length, 0);
 });
 
 test('canonical new generation does not inherit an image from history', async () => {

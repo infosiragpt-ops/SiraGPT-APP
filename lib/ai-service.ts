@@ -5,6 +5,7 @@ import { authenticatedFetch } from "./authenticated-fetch"
 import { devLog } from "./dev-log"
 import { isLiveComputerUsePrompt } from "./computer-login-handoff"
 import { declinesWebSearch, permittedWebInstruction } from "../backend/src/services/computer/web-search-directive"
+import { pictureRequest, recordingRequest } from "../backend/src/services/media/media-request"
 import { isSoftwareBuildRequest } from "./software-build-intent"
 import { isGeneratedArtifactReadRequest, isSavXlsxPairEditRequest } from "./generated-artifact-read-intent"
 import { isReadOnlyDocumentReview, isReadingConfirmation, isReviewOnlyRequest, wordReviewScope } from "../backend/src/services/document-editing/review-intent"
@@ -597,16 +598,12 @@ export const ROUTING_PATTERNS = {
 }
 
 export function shouldAutoActivateVideoGeneration(prompt: string): boolean {
-  const normalized = normalizePrompt(prompt)
-  return !!normalized && ROUTING_PATTERNS.video.test(normalized)
+  return isVideoRequest(prompt)
 }
 
 // Analysis/understanding questions ABOUT an image ("describe esta imagen",
-// "¿qué ves?", "transcribe la foto", "what does it say"). These mention image
-// words, so the bare `image` routing pattern misreads them as image
-// GENERATION — which hijacked "describir que ves en esta imagen" + an attached
-// photo into the image generator instead of the vision chat path. Inputs are
-// matched after normalizePrompt (lowercase, accents stripped).
+// "¿qué ves?", "transcribe la foto", "what does it say"). Inputs are matched
+// after normalizePrompt (lowercase, accents stripped).
 const IMAGE_ANALYSIS_PROMPT_RE = new RegExp(
   '(' + [
     // Spanish analysis verbs / question shapes
@@ -644,95 +641,23 @@ export function isImageAnalysisPrompt(prompt: string): boolean {
   return IMAGE_ANALYSIS_PROMPT_RE.test(normalized)
 }
 
-// Direct visual-art creation requests without saying the word "imagen",
-// e.g. "crea un burro", "dibuja un gato espacial", "hazme un dragón rojo",
-// "pinta un atardecer en la playa". Strictly excludes documents, code/apps,
-// web/software, audio/video, diagrams/charts, writing/copy, and abstract or
-// ambiguous nouns so those stay on their proper pipelines or ask clarification.
-const IMPLICIT_IMAGE_DRAW_VERB_RE =
-  /^(?:por favor\s+)?(?:dibuja(?:me|r)?|pinta(?:me|r)?|ilustra(?:me|r)?|boceta(?:me|r)?|caricaturiza(?:me|r)?|renderiza(?:me|r)?|draw|paint|sketch|illustrate)\b/i
+/**
+ * The message asks for a new picture and describes it: the image model can draw
+ * it at once. Anything that only mentions a picture («de la imagen que te di,
+ * cuál es la respuesta») belongs to the chat.
+ */
+export const isPictureRequest = (prompt: string): boolean => pictureRequest(prompt).direct
 
-const IMPLICIT_IMAGE_CREATE_VERB_RE =
-  /^(?:por favor\s+)?(?:crea(?:me|r)?|genera(?:me|r)?|haz(?:me)?|dise[nñ]a(?:me|r)?|create|generate|make\s+me)\s+(?:un|una|unos|unas|a|an)\s+[a-z0-9]/i
+/** «crea una imagen de lo que dijiste»: the chat reads the conversation, then draws. */
+const pictureIntent = (prompt: string): ChatIntent | null => {
+  const picture = pictureRequest(prompt)
+  return picture.direct ? 'image' : picture.asks ? 'text' : null
+}
 
-const IMPLICIT_IMAGE_NON_VISUAL_EXCLUSION_RE = new RegExp(
-  '\\b(?:' + [
-    // Documents & text deliverables
-    'documento', 'archivo', 'word', 'docx?', 'pdf', 'excel', 'xlsx?', 'csv', 'ppt', 'pptx?',
-    'powerpoint', 'presentacion(?:es)?', 'diapositiva(?:s)?', 'slides?', 'deck',
-    'informe(?:s)?', 'reporte(?:s)?', 'ensayo(?:s)?', 'tesis', 'monografia(?:s)?',
-    'resumen(?:es)?', 'carta(?:s)?', 'oficio(?:s)?', 'correo(?:s)?', 'e-?mail(?:s)?',
-    'mensaje(?:s)?', 'nota(?:s)?', 'articulo(?:s)?', 'post(?:s)?', 'publicacion(?:es)?',
-    'copy', 'guion(?:es)?', 'historia(?:s)?', 'cuento(?:s)?', 'fabula(?:s)?', 'novela(?:s)?',
-    'poema(?:s)?', 'poesia', 'contrato(?:s)?', 'acta(?:s)?', 'curriculum', 'cv', 'hoja de vida',
-    'lista(?:s)?', 'tabla(?:s)?', 'matriz', 'cuadro(?:s)?', 'esquema(?:s)?', 'indice(?:s)?',
-    'bibliografia', 'referencia(?:s)?', 'cita(?:s)?', 'plan(?:es)?', 'roadmap(?:s)?',
-    'cronograma(?:s)?', 'horario(?:s)?', 'calendario(?:s)?', 'presupuesto(?:s)?',
-    'cotizacion(?:es)?', 'factura(?:s)?', 'recibo(?:s)?', 'propuesta(?:s)?',
-    'estrategia(?:s)?', 'campana(?:s)?', 'manual(?:es)?', 'guia(?:s)?', 'tutorial(?:es)?',
-    'curso(?:s)?', 'clase(?:s)?', 'examen(?:es)?', 'prueba(?:s)?', 'cuestionario(?:s)?',
-    'encuesta(?:s)?', 'rubrica(?:s)?', 'ejercicio(?:s)?', 'problema(?:s)?',
-    'pregunta(?:s)?', 'respuesta(?:s)?', 'ejemplo(?:s)?', 'explicacion(?:es)?',
-    'comparacion(?:es)?', 'analisis', 'diagnostico(?:s)?', 'evaluacion(?:es)?',
-    'auditoria(?:s)?', 'foda', 'dafo', 'canvas', 'pitch', 'discurso(?:s)?',
-    'receta(?:s)?', 'menu(?:s)?', 'dieta(?:s)?', 'rutina(?:s)?', 'entrenamiento(?:s)?',
-    'nombre(?:s)?', 'titulo(?:s)?', 'slogan(?:s)?', 'eslogan(?:es)?', 'frase(?:s)?',
-    'hashtag(?:s)?', 'bio', 'prompt(?:s)?', 'regla(?:s)?', 'politica(?:s)?',
-    'texto(?:s)?', 'parrafo(?:s)?', 'dialogo(?:s)?', 'entrevista(?:s)?', 'carta',
-    // Code, software, web, games, technical specs
-    'app(?:s)?', 'aplicacion(?:es)?', 'web', 'website', 'webpage', 'pagina(?:s)?',
-    'sitio(?:s)?', 'landing', 'tienda', 'ecommerce', 'e-commerce', 'juego(?:s)?',
-    'videojuego(?:s)?', 'bot(?:s)?', 'chatbot(?:s)?', 'agente(?:s)?', 'api(?:s)?',
-    'backend', 'frontend', 'codigo', 'code', 'script(?:s)?', 'programa(?:s)?',
-    'software', 'sistema(?:s)?', 'plataforma(?:s)?', 'crm', 'erp', 'cms',
-    'dashboard(?:s)?', 'panel(?:es)?', 'calculadora(?:s)?', 'formulario(?:s)?',
-    'componente(?:s)?', 'funcion(?:es)?', 'clase(?:s)?', 'metodo(?:s)?', 'modulo(?:s)?',
-    'libreria(?:s)?', 'paquete(?:s)?', 'plugin(?:s)?', 'extension(?:es)?',
-    'base de datos', 'db', 'sql', 'servidor(?:es)?', 'docker', 'repo(?:sitorio)?',
-    'branch', 'rama', 'commit', 'test(?:s)?', 'algoritmo(?:s)?', 'regex',
-    'html', 'css', 'javascript', 'typescript', 'python', 'react', 'next\\.?js', 'node',
-    'json', 'yaml', 'xml', 'svg', 'mermaid',
-    // Audio, video, music, charts, architectural plans
-    'video(?:s)?', 'clip(?:s)?', 'reel(?:s)?', 'short(?:s)?', 'animacion(?:es)?',
-    'pelicula(?:s)?', 'corto(?:s)?', 'audio(?:s)?', 'voz', 'narracion(?:es)?',
-    'podcast(?:s)?', 'cancion(?:es)?', 'musica', 'pista(?:s)?', 'melodia(?:s)?',
-    'ritmo(?:s)?', 'letra(?:s)?', 'sonido(?:s)?', 'grafic[ao]s?', 'chart(?:s)?',
-    'plot', 'histograma(?:s)?', 'diagrama(?:s)?', 'flujo', 'flowchart', 'organigrama',
-    'mapa conceptual', 'mapa mental', 'gantt', 'sankey', 'plano(?:s)?', 'wireframe',
-    'prototipo(?:s)?', 'figma', 'ecuacion(?:es)?', 'integral(?:es)?', 'derivada(?:s)?',
-    // Abstract / vague / underspecified nouns (must ask or chat, never generate random images)
-    'algo', 'cosa(?:s)?', 'uno', 'una cosa', 'esto', 'eso', 'aquello',
-    'proyecto(?:s)?', 'negocio(?:s)?', 'empresa(?:s)?', 'emprendimiento(?:s)?',
-    'startup(?:s)?', 'marca(?:s)?', 'producto(?:s)?', 'servicio(?:s)?',
-    'idea(?:s)?', 'solucion(?:es)?', 'concepto(?:s)?', 'oportunidad(?:es)?',
-    'cuenta(?:s)?', 'usuario(?:s)?', 'perfil(?:es)?', 'grupo(?:s)?', 'equipo(?:s)?',
-    'carpeta(?:s)?', 'tarea(?:s)?', 'recordatorio(?:s)?', 'evento(?:s)?',
-    'reunion(?:es)?', 'objetivo(?:s)?', 'meta(?:s)?', 'kpi(?:s)?', 'metrica(?:s)?',
-    'escenario(?:s)?', 'caso(?:s)?', 'simulacion(?:es)?', 'experimento(?:s)?',
-    'actividad(?:es)?', 'dinamica(?:s)?', 'taller(?:es)?', 'charla(?:s)?',
-    'oferta(?:s)?', 'descuento(?:s)?', 'promocion(?:es)?', 'anuncio(?:s)?',
-    'material(?:es)?', 'contenido(?:s)?', 'recurso(?:s)?',
-  ].join('|') + ')\\b',
-  'i',
-)
-
-const IMAGE_FIGURATIVE_FALSE_POSITIVE_RE =
-  /\b(?:imagen\s+(?:corporativa|mental|de\s+marca|publica|personal|profesional|institucional)|buena\s+imagen|mala\s+imagen)\b/i
-
-export function isImplicitImageCreationPrompt(prompt: string): boolean {
+// «dame el resumen del video» names a recording; «crea un video de…» asks for one.
+const isVideoRequest = (prompt: string): boolean => {
   const normalized = normalizePrompt(prompt)
-  if (!normalized || normalized.length < 7) return false
-  if (/[?¿]/.test(normalized)) return false
-  if (IMAGE_ANALYSIS_PROMPT_RE.test(normalized) || IMAGE_FIGURATIVE_FALSE_POSITIVE_RE.test(normalized)) return false
-  const words = normalized.split(/\s+/).filter(Boolean)
-  if (words.length < 2 || words.length > 22) return false
-  if (IMPLICIT_IMAGE_NON_VISUAL_EXCLUSION_RE.test(normalized)) return false
-  if (IMPLICIT_IMAGE_DRAW_VERB_RE.test(normalized)) return true
-  if (IMPLICIT_IMAGE_CREATE_VERB_RE.test(normalized)) {
-    // Require at least 3 words ("crea un burro") so bare "crea uno" stays ambiguous.
-    return words.length >= 3
-  }
-  return false
+  return !!normalized && ROUTING_PATTERNS.video.test(normalized) && recordingRequest(prompt)
 }
 
 const CONTEXT_FOLLOWUP_RE =
@@ -771,6 +696,8 @@ const signalIntentFromText = (text: string): ChatIntent | null => {
   if (!normalized) return null
   if (fileConversionTarget(text)) return 'agent_task'
   if (GOAL_COMMAND_RE.test(text)) return 'agent_task'
+  // «una imagen de un mercado», «el logo de mi app»: what the picture shows is not a search or an app.
+  if (isPictureRequest(text)) return 'image'
 
   const asksForUrlReference = ROUTING_PATTERNS.urlReference.test(normalized)
   const asksForExternalResearch = ROUTING_PATTERNS.externalResearch.test(normalized)
@@ -805,20 +732,9 @@ const signalIntentFromText = (text: string): ChatIntent | null => {
     return 'webdev'
   }
   if (ROUTING_PATTERNS.doc.test(normalized) || OUTPUT_FORMAT_REQUEST_RE.test(normalized)) return 'doc'
-  if (ROUTING_PATTERNS.video.test(normalized)) return 'video'
+  if (isVideoRequest(text)) return 'video'
   if (ROUTING_PATTERNS.musicGeneration.test(normalized) || ROUTING_PATTERNS.voiceGeneration.test(normalized)) return 'agent_task'
-  // "describe esta imagen / ¿qué ves? / transcribe la foto" is image
-  // ANALYSIS (vision chat), not generation — don't let the bare image-word
-  // pattern hijack it into the image generator.
-  if (
-    (
-      (ROUTING_PATTERNS.image.test(normalized) && !IMAGE_FIGURATIVE_FALSE_POSITIVE_RE.test(normalized))
-      || isImplicitImageCreationPrompt(normalized)
-    )
-    && !IMAGE_ANALYSIS_PROMPT_RE.test(normalized)
-  ) return 'image'
-  if (ROUTING_PATTERNS.figma.test(normalized)) return 'figma'
-  return null
+  return pictureIntent(text) || (ROUTING_PATTERNS.figma.test(normalized) ? 'figma' : null)
 }
 
 const latestUserContextIntent = (conversationHistory: any[] = []): ChatIntent | null => {
@@ -830,6 +746,8 @@ const latestUserContextIntent = (conversationHistory: any[] = []): ChatIntent | 
     const role = String(message?.role || '').toLowerCase()
     if (role && role !== 'user') continue
     const intent = signalIntentFromText(getMessageText(message))
+    // «¿y eso qué significa?» after a picture is a question, not another picture.
+    if (intent === 'image' || intent === 'video') return null
     if (intent && intent !== 'ambiguous') return normalizeRoutingIntent(intent)
   }
 
@@ -1041,7 +959,7 @@ export function isLightweightConversationalPrompt(prompt: string): boolean {
       ROUTING_PATTERNS.video,
       ROUTING_PATTERNS.musicGeneration,
       ROUTING_PATTERNS.voiceGeneration,
-    ].some((pattern) => pattern.test(normalized)) || isImplicitImageCreationPrompt(normalized)
+    ].some((pattern) => pattern.test(normalized)) || pictureRequest(prompt).asks
     return !hasWorkIntent
   }
 
@@ -1184,13 +1102,12 @@ export function shouldUseFastTextRoute(prompt: string): boolean {
     ROUTING_PATTERNS.math,
     ROUTING_PATTERNS.doc,
     ROUTING_PATTERNS.viz,
-    ROUTING_PATTERNS.image,
     ROUTING_PATTERNS.video,
     ROUTING_PATTERNS.musicGeneration,
     ROUTING_PATTERNS.voiceGeneration,
     ROUTING_PATTERNS.webdev,
     ROUTING_PATTERNS.figma,
-  ].some((pattern) => pattern.test(normalized)) || isImplicitImageCreationPrompt(normalized)
+  ].some((pattern) => pattern.test(normalized)) || pictureRequest(prompt).asks
 
   if (hasExplicitWorkIntent) return false
 
@@ -1300,6 +1217,8 @@ export function classifyIntentFastPath(prompt: string, options: { hasContext?: b
   // through to the lightweight chat path below.
   if (isAmbiguousPrompt(prompt, options)) return 'ambiguous'
 
+  if (isPictureRequest(prompt)) return 'image'
+
   // Live computer / overlay browser (shop, book, DMV, "abre tu computadora").
   // Must beat lightweight chat, google_services ("agenda") and web_search cop-outs.
   if (isLiveComputerUsePrompt(prompt)) return 'agent_task'
@@ -1349,19 +1268,8 @@ export function classifyIntentFastPath(prompt: string, options: { hasContext?: b
     return 'webdev'
   }
   if (ROUTING_PATTERNS.doc.test(lc) || OUTPUT_FORMAT_REQUEST_RE.test(lc)) return 'doc'
-  if (ROUTING_PATTERNS.video.test(lc)) return 'video'
-  // Image ANALYSIS questions ("describe esta imagen") are vision chat, not
-  // generation — same gate as signalIntentFromText.
-  if (
-    (
-      (ROUTING_PATTERNS.image.test(lc) && !IMAGE_FIGURATIVE_FALSE_POSITIVE_RE.test(lc))
-      || isImplicitImageCreationPrompt(lc)
-    )
-    && !IMAGE_ANALYSIS_PROMPT_RE.test(lc)
-  ) return 'image'
-  if (ROUTING_PATTERNS.figma.test(lc)) return 'figma'
-
-  return null
+  if (isVideoRequest(prompt)) return 'video'
+  return pictureIntent(prompt) || (ROUTING_PATTERNS.figma.test(lc) ? 'figma' : null)
 }
 
 // Enhanced AI Service
@@ -1484,7 +1392,9 @@ export class AIService {
       if (semanticIntent === 'doc' && shouldAnswerFromExistingDocument(prompt, conversationHistory)) {
         return 'agent_task';
       }
-      return normalizeRoutingIntent(semanticIntent);
+      // The rule above already sent every request for a picture; what is left
+      // only mentions one, and the chat still has its image tool.
+      return semanticIntent === 'image' ? 'text' : normalizeRoutingIntent(semanticIntent);
     }
 
     // The deterministic classifier already handles explicit tools and files,

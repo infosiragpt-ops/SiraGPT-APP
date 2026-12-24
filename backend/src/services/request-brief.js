@@ -30,6 +30,7 @@
  * free tier is configured); SIRAGPT_REQUEST_BRIEF_LLM_TIMEOUT_MS (900).
  */
 
+const { pictureRequest, asksForWords } = require('./media/media-request');
 const { resolveMediaLinkContext, mediaLinkContextBlock } = require('./media-link-context');
 const { readerIntentText, readerSelection } = require('../orchestration/web-address');
 
@@ -209,7 +210,9 @@ function escapeRe(s) {
 function detectDeliverables(text) {
   const kinds = [];
   for (const [kind, re] of DELIVERABLE_RES) if (re.test(text)) kinds.push(kind);
-  return kinds;
+  // «dame la respuesta de la imagen» names the picture the answer is about:
+  // only a request for one, or an edit of one, delivers a picture.
+  return pictureRequest(text).asks || (EDIT_RE.test(text) && !asksForWords(text)) ? kinds : kinds.filter((kind) => kind !== 'image');
 }
 
 function detectFormats(text) {

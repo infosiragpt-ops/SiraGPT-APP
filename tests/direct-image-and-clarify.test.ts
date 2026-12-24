@@ -6,8 +6,8 @@ import path from "node:path"
 import {
   classifyIntentFastPath,
   isAmbiguousPrompt,
-  isImplicitImageCreationPrompt,
   isLightweightConversationalPrompt,
+  isPictureRequest,
 } from "../lib/ai-service"
 import { detectComposerAutoMode } from "../lib/chat/composer-auto-mode"
 
@@ -21,7 +21,7 @@ describe("automatic direct image creation and editing from chat", () => {
       "pinta un atardecer en la playa",
       "genera un dragón dorado",
     ]) {
-      assert.equal(isImplicitImageCreationPrompt(prompt), true, `implicit image: ${prompt}`)
+      assert.equal(isPictureRequest(prompt), true, `picture: ${prompt}`)
       assert.equal(isLightweightConversationalPrompt(prompt), false, `not lightweight text: ${prompt}`)
       assert.equal(classifyIntentFastPath(prompt), "image", `fast path: ${prompt}`)
       assert.equal(detectComposerAutoMode(prompt)?.mode, "image", `composer auto mode: ${prompt}`)
@@ -34,10 +34,31 @@ describe("automatic direct image creation and editing from chat", () => {
     assert.notEqual(classifyIntentFastPath("crea un juego de aventuras"), "image")
     assert.equal(classifyIntentFastPath("crea un video de un burro corriendo"), "video")
     assert.equal(classifyIntentFastPath("crea una canción sobre un burro"), "agent_task")
-    assert.equal(isImplicitImageCreationPrompt("crea un cuento sobre un burro"), false)
-    assert.equal(isImplicitImageCreationPrompt("crea una estrategia para mejorar la imagen corporativa"), false)
+    assert.equal(isPictureRequest("crea un cuento sobre un burro"), false)
+    assert.equal(isPictureRequest("crea una estrategia para mejorar la imagen corporativa"), false)
     assert.notEqual(classifyIntentFastPath("describe esta imagen"), "image")
     assert.notEqual(classifyIntentFastPath("¿qué ves en esta foto?"), "image")
+  })
+
+  // The whole list lives in backend/tests/media-request.test.js: the browser
+  // reads the same rule.
+  it("never draws when nobody asks for a picture", () => {
+    for (const prompt of [
+      "de la imagen qie te di cual es la respuesta correcta?",
+      "resuelve el ejercicio de la imagen",
+      "convierte la imagen a texto",
+      "hazme un chiste",
+      "genera una contraseña segura",
+      "haz una suma de 3 y 5",
+      "haz una oración con la palabra perro",
+      "dame un resumen com si fuera un antecedente de tesis",
+      "crea un informe sobre volcanes con una imagen de un volcán",
+      "no me hagas una imagen, solo responde",
+    ]) {
+      assert.equal(isPictureRequest(prompt), false, prompt)
+      assert.notEqual(classifyIntentFastPath(prompt), "image", `fast path: ${prompt}`)
+      assert.notEqual(detectComposerAutoMode(prompt)?.mode, "image", `composer: ${prompt}`)
+    }
   })
 })
 
@@ -90,6 +111,10 @@ describe("Coding view redesign and removal of manual Imágenes menu item (source
   it("removes the manual Imágenes option from the composer '+' menu", () => {
     assert.doesNotMatch(chatInterface, /Genera imágenes con IA/)
     assert.doesNotMatch(chatInterface, /handleImageGenerationToggle/)
+  })
+
+  it("has no image tool left to select: pictures, their format and their number are asked for in words", () => {
+    assert.doesNotMatch(chatInterface, /isImageGenerationActive|imagenes-mode-chip|selectedImageModel|setSelectedImage(?:AspectRatio|Count|Quality)/)
   })
 
   it("routes ambiguous intents explicitly to the clarifying pipeline", () => {

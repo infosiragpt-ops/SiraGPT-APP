@@ -22,7 +22,6 @@ export const MEDIA_LAUNCH_MODES: readonly MediaMode[] = Object.freeze(["video", 
 export const MEDIA_LAUNCH_LABELS: Readonly<Record<MediaMode, string>> = Object.freeze({
   video: "Video",
   voice: "Voz",
-  image: "Imagen",
   music: "Música",
 })
 

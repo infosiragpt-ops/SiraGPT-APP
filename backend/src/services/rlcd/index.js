@@ -11,6 +11,7 @@
  * Fail-open. A telemetry problem must never change a reply. No GPU PPO.
  */
 
+const { asksForWords } = require('../media/media-request');
 const ledger = require('./decision-ledger');
 const flags = require('./flags');
 const confidence = require('./confidence');
@@ -181,7 +182,9 @@ function decideMediaIntent({ chatId, text, intent = null, hasImageAttachment = f
       const { detectMediaIntents } = require('../agents/media-intent');
       detected = (detectMediaIntents(String(text || ''), { hasImageAttachment: Boolean(hasImageAttachment) }) || [])[0] || null;
     }
-    if (!detected || !detected.kind) return out;
+    // A message that only names a picture or a video is about that one, not a
+    // request for another: there is nothing to force and nothing to ask.
+    if (!detected || !detected.kind || detected.confidence === 'low') return out;
     const raw = rawMediaConfidence(detected);
     const cal = ledger.calibrated('media_intent', raw);
     out.kind = detected.kind;
@@ -244,6 +247,9 @@ async function refineMediaIntentWithJev(base, { chatId, text, history = [], hasI
       steering: isMediaSteeringEnabled(env),
       text: msg,
     });
+    // The judge may settle a doubt; it never turns words about a picture (or a
+    // video) into a new one.
+    if (merged.action !== 'none' && (merged.kind === 'image' ? base.kind !== 'image' : asksForWords(msg))) return base;
     const id = ledger.recordDecision({
       kind: 'media_intent',
       choice: merged.action === 'none' ? 'chat' : `${merged.action}:${merged.kind}`,

@@ -2959,6 +2959,27 @@ Reporte de Luis: «quiero que sea rectángulo par aportada de Facebook» tras un
 - **Chat sin herramienta** (`lib/chat/image-followup.ts`): un pedido claro de edición justo después de una respuesta con imagen va a esa imagen; lo demás sigue en el chat.
 - Tests: `backend/tests/image-turn-intent.test.js`, `image-generation-workflow.test.js` (la frase literal por las tres vías), `tests/lib/image-followup.test.ts`, `tests/components/image-{viewer,workspace}.test.tsx`.
 
+## Imágenes solo por texto (added 2026-12-24)
+
+Pedido de Luis tras «de la imagen qie te di cual es la respuesta correcta?», que creó otra imagen: sin selector de
+herramienta de imagen, todo por texto.
+- **Una sola regla** (`backend/src/services/media/media-request.js`, pura; el navegador importa el mismo archivo):
+  `pictureRequest` solo dice que sí cuando el mensaje PIDE una imagen («dibuja…», «crea un gato…», «una foto de…»).
+  «hazme un chiste», «genera una contraseña», «haz una suma» o «resuelve el ejercicio de la imagen» son texto.
+  `recordingRequest` hace lo mismo con video y audio. La usan el compositor, `ai-service`, `media-intent`,
+  `semantic-intent-router`, `universal-task-contract`, el brief y RLCD.
+- **Preguntas sobre una imagen ya mostrada** (`askedPicture` → `message-attachments.resolveChatPictureFileIds`): el
+  modelo elegido la ve otra vez. «mi foto / el ejercicio» prefiere la del usuario; «que creaste», la del asistente.
+- **Sin selector**: el modo «Imágenes» del compositor no existe. Formato, cantidad y calidad salen del texto. El
+  navegador no manda modelo: `active-image-model.js` toma el primer modelo de imagen activo en Admin → Modelos que
+  esté conectado, con saldo y, para editar, que sepa editar. Sin ninguno: 503 `image_model_unavailable`.
+- **Una imagen descrita por sí misma es nueva** aunque el chat ya tenga otra (`image-turn-intent.describesNewPicture`).
+- **Matrices con fracciones** (`lib/markdown/roomy-matrices.ts`): KaTeX no deja espacio entre filas; esas matrices
+  usan filas más altas.
+- Tests: `backend/tests/{media-request,active-image-model,chat-earlier-picture-http}.test.js`, casos en
+  `image-turn-intent`, `image-generation-workflow`, `doc-followup-recovery`, `tests/direct-image-and-clarify.test.ts`,
+  `tests/lib/image-followup.test.ts` y `tests/markdown-sanitize.test.ts`.
+
 ## Documentos con GPT 6 Luna y portada en un Word (added 2026-12-23)
 
 Capturas de Luis: con GPT 6 Luna y un Word adjunto, «dame un resumen…» daba «El modelo elegido no pudo

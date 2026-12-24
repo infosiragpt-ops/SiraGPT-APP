@@ -243,7 +243,17 @@ async function unsupportedEditMessage(ctx = {}, model) {
   const subject = label
     ? `${label} no permite editar imágenes`
     : (picked ? 'El modelo de imagen seleccionado no permite editar imágenes' : 'El modelo de imagen de este turno no permite editar imágenes');
-  return `${subject}. Elige un modelo de edición de imágenes (GPT Image o Gemini Flash Image) en el selector para conservar tu imagen.`;
+  return `${subject}. Hace falta un modelo de edición de imágenes activo, como GPT Image o Gemini Flash Image.`;
+}
+
+// Pictures are asked for in words: a call that names no model uses the active
+// one of the catalog that can do the job.
+async function withActiveImageModel(ctx, { model, ...job }) {
+  if (ctx.imageModel || model || typeof ctx.prisma?.aiModel?.findMany !== 'function') return ctx;
+  try {
+    const active = await require('../media/active-image-model').activeImageModel({ prisma: ctx.prisma, ...job });
+    return active ? { ...ctx, imageModel: active.model } : ctx;
+  } catch (_) { return ctx; }
 }
 
 const { isImageAttachment } = require('./media-intent');
@@ -327,6 +337,7 @@ const generateImage = {
       // marker lets the finalize gate credit the edit that actually ran.
       return edited && typeof edited === 'object' ? { ...edited, executedTool: 'edit_image' } : edited;
     }
+    ctx = await withActiveImageModel(ctx, { model });
     // Spoken context fills the gaps: "dame una imagen vertical",
     // "una imagen orisontal para la portada", "3 imágenes estilo anime".
     // Explicit tool arguments always win over the parsed request.
@@ -592,6 +603,9 @@ const editImage = {
       const wordedFrame = spokenFrame || deliverableFrame;
       const ratio = reframe ? (aspectRatio || reframe.frame) : (wordedFrame ? (aspectRatio || wordedFrame.frame) : null);
 
+      ctx = await withActiveImageModel(ctx, {
+        model, editing: true, background: editDirective.operation === 'remove-background' ? 'transparent' : undefined,
+      });
       const selectedModel = ctx.imageModel || model || undefined;
       const hasCanEditHook = Object.prototype.hasOwnProperty.call(engine, 'canEditImage')
         && typeof engine.canEditImage === 'function';

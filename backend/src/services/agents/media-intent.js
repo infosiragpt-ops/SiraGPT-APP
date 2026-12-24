@@ -30,6 +30,8 @@
  *   wins over the generic "audio" noun so "audio de una canción" is a song.
  */
 
+const { pictureRequest, recordingRequest, asksForWords, turnsIntoText } = require('../media/media-request');
+
 // ── Text normalisation (accent + case insensitive) ───────────────────────
 
 function normalize(text) {
@@ -52,6 +54,30 @@ function getImageDirective() {
 function canonicalNorm(text) {
   return getImageDirective().canonicalizeImageTypos(normalize(text));
 }
+
+/**
+ * The message asks for a new picture. A message that only names one («cuál es
+ * la respuesta de la imagen») is about a picture that exists.
+ */
+const asksForPicture = (raw, norm) => pictureRequest(raw).asks || pictureRequest(norm).asks;
+/** «una imagen», and nothing else, is worth a question. */
+const pictureConfidence = (raw, norm) => (asksForPicture(raw, norm) ? 'high' : pictureRequest(norm).bare ? 'medium' : 'low');
+
+/**
+ * high: the order is for a recording («hazme un video de…»); low: it is for
+ * something else («dame el resumen del video», «un ensayo sobre la música») or
+ * a question; medium: only the noun, or «narra este texto».
+ */
+function recordingConfidence(raw, norm) {
+  if (QUESTION_START.test(norm) || MEDIA_IDEATION_OR_LEARNING.test(norm)) return 'low';
+  if (recordingRequest(raw) || recordingRequest(norm)) return 'high';
+  if (/\b(?:en voz alta|out loud|aloud)\b/.test(norm)) return 'medium';
+  return CREATE_VERB.test(norm) || asksForWords(raw) ? 'low' : 'medium';
+}
+
+// «una miniatura para mi video», «una imagen de una banda de música»: what the
+// picture is for or shows, not another recording to make.
+const RECORDING_COMPLEMENT_RE = /\b(?:de|del|para|con|en|sobre|of|for|with|about)\s+(?:(?:un|una|el|la|mi|tu|su|the|my|a|an)\s+)?(?:[a-z]+\s+){0,2}(?:videos?|videoclips?|clips?|reels?|cancion(?:es)?|musica|music|songs?|podcasts?|audios?)\b/g;
 
 // ── Media-kind lexicons (matched against the normalised text) ────────────
 // Word-boundary anchored so "video" does not fire on "videojuego" and
@@ -450,6 +476,9 @@ function detectImageEditIntent(text, opts = {}) {
   // picture sits in the chat («cambia el fondo de la diapositiva a azul»).
   if (documentDeliverableVeto(norm)) return false;
   if (LOOK_REQUEST_RE.test(norm)) return false;
+  // «convierte la imagen a texto», «en la imagen, cuál es la correcta»: the
+  // user wants words about the picture, not another picture.
+  if (turnsIntoText(text) || (!EDIT_VERB.test(norm) && asksForWords(text))) return false;
   const explicitImageRef = ANY_IMAGE_REF.test(norm);
   if (FOLLOWUP_EXCLUDE_RE.test(norm) && !explicitImageRef) return false;
   // "genera una imagen como esta", "crea un banner con este logo": the
@@ -575,12 +604,14 @@ function detectMediaIntent(text) {
   if (!raw.trim()) return empty;
 
   const norm = canonicalNorm(raw);
+  const wantsPicture = asksForPicture(raw, norm);
+  const made = wantsPicture ? norm.replace(RECORDING_COMPLEMENT_RE, ' ') : norm;
 
   let kind = null;
-  if (VIDEO_NOUNS.test(norm)) kind = 'video';
-  else if (MUSIC_NOUNS.test(norm)) kind = 'music';
-  else if (AUDIO_NOUNS.test(norm)) kind = 'audio';
-  else if (IMAGE_NOUNS.test(norm)) kind = 'image';
+  if (VIDEO_NOUNS.test(made)) kind = 'video';
+  else if (MUSIC_NOUNS.test(made)) kind = 'music';
+  else if (AUDIO_NOUNS.test(made)) kind = 'audio';
+  else if (wantsPicture || IMAGE_NOUNS.test(norm)) kind = 'image';
   // "dibújame un gato" / "píntame un paisaje": a drawing verb alone is an
   // image request even without a media noun.
   else if (DRAW_VERB_ONLY.test(norm) && !QUESTION_START.test(norm)) kind = 'image';
@@ -590,16 +621,10 @@ function detectMediaIntent(text) {
   const hasCreateVerb = CREATE_VERB.test(norm);
   const specs = buildSpecsForKind(kind, norm, raw);
 
-  // Confidence: an explicit create verb next to a media noun is a clear
-  // "do it" request; a bare media noun is weaker (could be conversational).
-  let confidence = 'medium';
-  if (QUESTION_START.test(norm) || MEDIA_IDEATION_OR_LEARNING.test(norm)) confidence = 'low';
-  else if (hasCreateVerb) confidence = 'high';
-
   return {
     kind,
     tool: KIND_TO_TOOL[kind],
-    confidence,
+    confidence: kind === 'image' ? pictureConfidence(raw, norm) : recordingConfidence(raw, norm),
     hasCreateVerb,
     specs,
     reason: hasCreateVerb ? 'create-verb+noun' : 'noun-only',
@@ -673,7 +698,7 @@ function classifyImageRequest(text, opts = {}) {
   if (editIntent && (referenceGuided || historyReference || contextualContinuation || !(hasImageNoun && STRICT_CREATE_VERB.test(norm) && !EXISTING_IMAGE_REF.test(norm)))) {
     return { operation: 'edit', referenceGuided, reason: referenceGuided ? 'reference-guided' : 'edit' };
   }
-  if (hasImageNoun || (DRAW_VERB_ONLY.test(norm) && !QUESTION_START.test(norm))) {
+  if (hasImageNoun || asksForPicture(raw, norm) || (DRAW_VERB_ONLY.test(norm) && !QUESTION_START.test(norm))) {
     return { operation: 'generate', referenceGuided: false, reason: 'image-noun' };
   }
   return { operation: null, referenceGuided: false, reason: 'no-image-intent' };
@@ -700,11 +725,13 @@ function detectMediaIntents(text, opts = {}) {
   if (!raw.trim()) return [];
   const norm = canonicalNorm(raw);
 
+  const wantsPicture = asksForPicture(raw, norm);
+  const made = wantsPicture ? norm.replace(RECORDING_COMPLEMENT_RE, ' ') : norm;
   const kinds = [];
-  if (VIDEO_NOUNS.test(norm)) kinds.push('video');
-  if (MUSIC_NOUNS.test(norm)) kinds.push('music');
+  if (VIDEO_NOUNS.test(made)) kinds.push('video');
+  if (MUSIC_NOUNS.test(made)) kinds.push('music');
   // The generic "audio" noun loses to music ("audio de una canción" is a song).
-  if (!kinds.includes('music') && AUDIO_NOUNS.test(norm)) kinds.push('audio');
+  if (!kinds.includes('music') && AUDIO_NOUNS.test(made)) kinds.push('audio');
 
   const image = classifyImageRequest(raw, opts);
   if (image.operation === 'edit' || image.operation === 'reframe') kinds.push('image-edit');
@@ -722,14 +749,16 @@ function detectMediaIntents(text, opts = {}) {
     /^[\s¿?]*(?:ahora|y|pero|mejor|ok|vale|si|now|and|but)?[\s,]*que (?:sea|tenga|este|quede)\b/.test(norm)
     || (!/[?¿]/.test(raw) && FOLLOWUP_DELIVERABLE_ADAPT_RE.test(norm))
   );
-  let confidence = 'medium';
-  if ((QUESTION_START.test(norm) && !questionWaived) || MEDIA_IDEATION_OR_LEARNING.test(norm)) confidence = 'low';
-  else if (hasCreateVerb || kinds.includes('image-edit')) confidence = 'high';
+  const confidenceOf = (kind) => {
+    if (kind === 'image') return pictureConfidence(raw, norm);
+    if (kind !== 'image-edit') return recordingConfidence(raw, norm);
+    return (QUESTION_START.test(norm) && !questionWaived) || MEDIA_IDEATION_OR_LEARNING.test(norm) ? 'low' : 'high';
+  };
 
   return kinds.map((kind) => ({
     kind,
     tool: KIND_TO_TOOL[kind],
-    confidence,
+    confidence: confidenceOf(kind),
     hasCreateVerb,
     specs: buildSpecsForKind(kind, norm, raw),
     reason: kind === 'image-edit'

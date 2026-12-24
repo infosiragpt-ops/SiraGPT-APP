@@ -3083,13 +3083,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             case 'image':
               await handleNewChatWithPlaceholder(newChat, initialContent, '[GENERATING_IMAGE]', uploadedFiles);
 
-              const imageCatalog = resolveCatalogModel(chatModel, availableModels, selectProvider);
-              const imageGenerationPayload = {
-                prompt: initialContent,
-                chatId: newChat.id,
-                provider: imageCatalog.provider,
-                model: imageCatalog.name,
-              };
+              const imageGenerationPayload = { prompt: initialContent, chatId: newChat.id };
               if (initialFiles && initialFiles.length > 0) {
                 (imageGenerationPayload as any).fileId = resolveAttachmentId(initialFiles[0]);
               }

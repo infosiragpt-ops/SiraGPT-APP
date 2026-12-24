@@ -78,7 +78,7 @@ test('no balance is terminal for the client: retryable:false + failureReason', (
 });
 
 test('the picked image model is named with the exact cause: rejected key, forbidden, no connection, not responding', () => {
-  const TAIL = 'No cambié de modelo; elige otro en Imágenes o inténtalo más tarde.';
+  const TAIL = 'No cambié de modelo; inténtalo más tarde.';
   const auth = classifyImageGenError(
     { code: 'E_PROVIDER', message: 'No se pudo generar', attempts: [{ ok: false, error: '401 Incorrect API key provided: sk-abc' }] },
     { modelLabel: 'GPT Image 2' },

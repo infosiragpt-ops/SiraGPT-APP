@@ -20,7 +20,7 @@ import {
   extractRequestedVideoDurationSeconds,
   extractRequestedVideoResolution,
   isImageAnalysisPrompt,
-  isImplicitImageCreationPrompt,
+  isPictureRequest,
   shouldAutoActivateVideoGeneration,
 } from "@/lib/ai-service"
 import { isAudioComposerFile, isMediaUnderstandingTurn, isVideoComposerFile } from "@/lib/chat/composer-files"
@@ -62,22 +62,6 @@ function normalize(text: string): string {
     .replace(/\s+/g, " ")
     .trim()
 }
-
-// Verbs that mean "produce it", shared by every mode.
-const CREATE_VERB =
-  "(?:cr(?:ea|eame|ear|eas)|gener(?:a|ame|ar|as|ate)|haz(?:me|melo|lo|la)?|hace(?:r|me)|dame|quiero|necesito|produc(?:e|eme|ir)|dise[nñ](?:a|ame|ar)|dibuj(?:a|ame|ar)|pint(?:a|ame|ar)|ilustr(?:a|ame|ar)|render(?:iza|izar)?|make|create|generate|draw|design|render|produce)"
-
-const IMAGE_NOUN =
-  "(?:imagen(?:es)?|image|foto(?:s|grafia|grafias)?|photo|picture|ilustraci(?:on|ones)|illustration|dibujo(?:s)?|drawing|logo(?:tipo|s)?|render(?:s)?|poster(?:s)?|afiche(?:s)?|banner(?:s)?|portada(?:s)?|wallpaper|thumbnail|miniatura|icono(?:s)?|icon|sticker(?:s)?|retrato(?:s)?|caricatura(?:s)?|infograf(?:ia|ias)|arte digital|pixel art)"
-
-const IMAGE_CREATE_RE = new RegExp(
-  `\\b${CREATE_VERB}\\b[^.?!]{0,90}\\b${IMAGE_NOUN}\\b|\\b${IMAGE_NOUN}\\b[^.?!]{0,60}\\b${CREATE_VERB}\\b`,
-  "i",
-)
-
-// "imagen corporativa/mental/de marca" and similar are not pictures.
-const IMAGE_FALSE_POSITIVE_RE =
-  /\b(?:imagen (?:corporativa|mental|de marca|publica|personal|profesional|institucional)|imagen que (?:proyect|d[ae]|transmit)|buena imagen|mala imagen|foto(?:s)? de perfil (?:que|donde)|logo(?:tipo)?s? (?:existentes?|actual(?:es)?) (?:que|y))\b/i
 
 const MUSIC_FALSE_POSITIVE_RE =
   /\b(?:letra(?:s)? (?:de|para) (?:una |la )?canci[oó]n|escrib\w* (?:la |una )?(?:letra|canci[oó]n)|analiza\w* (?:la |esta )?canci[oó]n|acordes|partitura|tablatura|historia de la m[uú]sica|teor[ií]a musical)\b/i
@@ -123,6 +107,19 @@ function extractImageQuality(normalized: string): string | null {
   if (/\b(?:4k|ultra hd|uhd|maxima calidad|alta resolucion|resolucion alta|hiperrealista\w*|fotorrealista\w*|ultra detallad[oa]s?)\b/.test(normalized)) return "4K"
   if (/\b(?:borrador|boceto|rapid[oa]|baja resolucion|sketch|draft|low res)\b/.test(normalized)) return "1K"
   return null
+}
+
+/** What the words say about a picture; the server decides what they leave out. */
+export function imageSettingsFromText(text: string): Pick<ComposerAutoSettings, "imageAspectRatio" | "imageCount" | "imageQuality"> {
+  const normalized = normalize(text)
+  const imageCount = extractImageCount(normalized)
+  const imageAspectRatio = extractImageAspectRatio(normalized)
+  const imageQuality = extractImageQuality(normalized)
+  return {
+    ...(imageCount ? { imageCount } : {}),
+    ...(imageAspectRatio ? { imageAspectRatio } : {}),
+    ...(imageQuality ? { imageQuality } : {}),
+  }
 }
 
 function extractMusicDuration(normalized: string): number | null {
@@ -213,25 +210,14 @@ export function detectComposerAutoMode(input: string, ctx: ComposerAutoContext =
     return { mode: "voice", confidence: "medium", settings: {}, cleanedPrompt: cleanVoicePrompt(raw), reason: "voice-create" }
   }
 
-  // Image: explicit image creation OR direct visual-subject creation
-  // ("crea un burro", "dibuja un león"). Analysis prompts stay on vision chat.
-  if (
-    (IMAGE_CREATE_RE.test(normalized) || isImplicitImageCreationPrompt(raw))
-    && !IMAGE_FALSE_POSITIVE_RE.test(normalized)
-    && !isImageAnalysisPrompt(raw)
-  ) {
+  // Image: a picture is asked for and nothing else ("crea un burro", "dibuja
+  // un león"). Nothing switches on: the send makes it.
+  if (isPictureRequest(raw)) {
     // An attached document + "crea una imagen" usually means "based on this" — still image.
-    const settings: ComposerAutoSettings = {}
-    const count = extractImageCount(normalized)
-    if (count) settings.imageCount = count
-    const aspect = extractImageAspectRatio(normalized)
-    if (aspect) settings.imageAspectRatio = aspect
-    const quality = extractImageQuality(normalized)
-    if (quality) settings.imageQuality = quality
     return {
       mode: "image",
       confidence: attachedImage ? "medium" : "high",
-      settings,
+      settings: imageSettingsFromText(raw),
       cleanedPrompt: raw.trim(),
       reason: attachedImage ? "image-edit-or-create" : "image-create",
     }

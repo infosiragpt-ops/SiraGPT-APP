@@ -35,6 +35,7 @@ const productSkillSystem = require('../ai-product-os/skill-system');
 const productPlanner = require('../ai-product-os/planner-agent');
 const productIntentRouter = require('../ai-product-os/semantic-intent-router');
 const { analyzeRequestTokens } = require('./request-token-intelligence');
+const { pictureRequest } = require('../media/media-request');
 const { buildUserIntentAttributionGraph } = require('./user-intent-attribution-graph');
 
 const VALID_CHAT_INTENTS = new Set([
@@ -441,11 +442,7 @@ function isSpreadsheetDeliverableRequest(raw) {
 }
 
 function isImageDeliverableRequest(raw) {
-  const n = normalizeText(raw);
-  return matchAny(n, [
-    /\b(crea|crear|genera|haz|dise[nñ]a|disena)\b.*\b(imagen|foto|ilustracion|ilustración|logo|render|wallpaper)\b/i,
-    /\blogo\b.*\b(minimalista|marca|branding|cafeteria|cafetería|empresa)\b/i,
-  ]);
+  return pictureRequest(raw).asks;
 }
 
 function isVisualizationDeliverableRequest(raw) {

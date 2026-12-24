@@ -6,23 +6,22 @@ import { ImageModal, type ImageViewerEditRequest, type ImageViewerOperation } fr
 import { apiClient } from '@/lib/api'
 import { authenticatedFetch } from '@/lib/authenticated-fetch'
 import { downloadBlob } from '@/lib/utils'
-import { imageAssetsFromMessages, imageOriginalChatHref, resolveImageWorkspaceModel, type WorkspaceImage } from '@/lib/image-workspace'
+import { imageAssetsFromMessages, imageOriginalChatHref, type WorkspaceImage } from '@/lib/image-workspace'
 
 interface ImageWorkspaceProps {
   assets: WorkspaceImage[]
   initialAssetId: string
-  selectedModel?: { name: string; provider: string }
   onClose: () => void
   onChanged?: () => void | Promise<void>
   onViewChat?: (asset: WorkspaceImage) => void
   /**
    * Plain lightbox (claude.ai style): the image on a dark backdrop with
    * close/zoom/download only. The edit toolbar (Anotar, Comentar, Quitar
-   * fondo, Borrar, Tamaño) belongs to the image tool, not to a click on a
-   * picture in the conversation.
+   * fondo, Borrar, Tamaño) comes with its Editar button, not with a click on
+   * a picture in the conversation.
    */
   viewOnly?: boolean
-  /** From the lightbox to the edit tools (the host turns the image tool on). */
+  /** From the lightbox to the edit tools (the host lifts `viewOnly`). */
   onStartEditing?: () => void
   initialMode?: ImageViewerOperation
   initialEraseTool?: 'box' | 'brush'
@@ -37,7 +36,7 @@ function sameProportions(ratio: string | undefined, asset: WorkspaceImage, edit:
 }
 
 /** Both entry points use the same source-bound requests and persisted versions. */
-export default function ImageWorkspace({ assets, initialAssetId, selectedModel, onClose, onChanged, onViewChat, viewOnly = false, onStartEditing, initialMode, initialEraseTool }: ImageWorkspaceProps) {
+export default function ImageWorkspace({ assets, initialAssetId, onClose, onChanged, onViewChat, viewOnly = false, onStartEditing, initialMode, initialEraseTool }: ImageWorkspaceProps) {
   const router = useRouter()
   const [images, setImages] = useState(assets)
   const [activeId, setActiveId] = useState(initialAssetId)
@@ -73,9 +72,8 @@ export default function ImageWorkspace({ assets, initialAssetId, selectedModel, 
           width: edit.width, height: edit.height,
         })
       } else {
-        const choice = resolveImageWorkspaceModel(asset, selectedModel)
         response = await apiClient.generateImage({
-          ...choice, chatId: asset.chatId, fileId: asset.fileId,
+          chatId: asset.chatId, fileId: asset.fileId,
           operation: edit.operation === 'resize' ? 'reframe' : 'edit',
           prompt: edit.prompt,
           aspectRatio: edit.aspectRatio || (isImageFormat(asset.aspectRatio) ? asset.aspectRatio : undefined),

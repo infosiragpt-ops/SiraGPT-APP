@@ -13,6 +13,7 @@ const Ajv = require('ajv');
 const addFormats = require('ajv-formats');
 const { analyzeRequestTokens, hasTextOnlyRequest: hasTextOnlyDirective } = require('./request-token-intelligence');
 const { hasNoSearchDirective } = require('../computer/web-search-directive');
+const { pictureRequest, asksForWords } = require('../media/media-request');
 
 const CONTRACT_VERSION = 'universal-task-contract-2026-04';
 
@@ -721,7 +722,7 @@ function inferIntentAndPipeline({ raw, fileIds = [], tokenAnalysis = null }) {
   const research = extractSourceRequirements(raw, tokenAnalysis, { hasFiles }).required;
   const action = matchAny(raw, [/\b(envia|enviar|correo|email|gmail|calendario|calendar|reserva|reservar|whatsapp|telegram|navegador|browser|agenda|programa una reunion)\b/i]);
   const editImage = matchAny(raw, [/\b(edita|editar|modifica|retoca|inpaint|pincel|mascara|mask)\b/i]) && matchAny(raw, [/\b(imagen|foto|png|jpg|jpeg|webp)\b/i]);
-  const image = !editImage && matchAny(raw, [/\b(genera una imagen|crear imagen|imagen de|foto de|png|jpg|jpeg|webp)\b/i]);
+  const image = !editImage && (pictureRequest(raw).asks || (matchAny(raw, [/\b(png|jpg|jpeg|webp)\b/i]) && !asksForWords(raw)));
   const code = matchAny(raw, [
     /\b(codigo|código|programa|script|funcion|función|api|backend|frontend|react|next\.?js|python|javascript|typescript|debug|bug|test|lint|build)\b/i,
     /\b(?:github\.com\/[\w.-]+\/[\w.-]+|git\s+clone|clona(?:r|me)?|clone(?:ar)?|fork|pull\s+request|pr\b|commit|push|sube(?:r)?\s+(?:a\s+)?(?:github|main)|repositorio|repo|checkout|branch|rama|main|ci\s+(?:verde|green)|actions?)\b/i,

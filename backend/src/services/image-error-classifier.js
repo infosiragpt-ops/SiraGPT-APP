@@ -23,7 +23,7 @@ const IMAGE_NO_CREDIT_CODE = 'image_provider_no_credit';
 function imageNoCreditMessage(modelLabel) {
   const label = String(modelLabel || '').trim();
   const who = label ? `${label} no pudo generar la imagen` : 'El modelo de imágenes elegido no pudo generar la imagen';
-  return `${who}: su proveedor no tiene saldo ahora. No cambié de modelo; elige otro en Imágenes o inténtalo más tarde.`;
+  return `${who}: su proveedor no tiene saldo ahora. No cambié de modelo; inténtalo más tarde.`;
 }
 
 // The picked image model's provider could not render, for a cause the user
@@ -38,7 +38,7 @@ const IMAGE_CAUSE_COPY = Object.freeze({
   unavailable: 'su proveedor no está respondiendo ahora',
   breaker: 'su proveedor no está respondiendo ahora',
 });
-const IMAGE_TAIL = 'No cambié de modelo; elige otro en Imágenes o inténtalo más tarde.';
+const IMAGE_TAIL = 'No cambié de modelo; inténtalo más tarde.';
 
 function imageSubject(modelLabel) {
   const label = String(modelLabel || '').trim();

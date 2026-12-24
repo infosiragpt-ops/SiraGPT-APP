@@ -10,11 +10,13 @@ const beach = { id: 'beach', fileId: 'beach', url: '/beach.png', name: 'Playa.pn
 beforeEach(() => vi.clearAllMocks())
 
 describe('image workspace integration', () => {
-  it('edits the selected source with the selected model and opens the saved version', async () => {
+  it('edits the selected source, names no model, and opens the saved version', async () => {
     mocks.generate.mockResolvedValue({ chatId: 'chat', messageId: 'm2', files: [{ type: 'image', fileId: 'portrait', parentFileId: 'beach', url: '/portrait.png' }] })
-    render(<ImageWorkspace assets={[beach]} initialAssetId="beach" selectedModel={{ name: 'picked', provider: 'OpenRouter' }} onClose={vi.fn()} />)
+    render(<ImageWorkspace assets={[beach]} initialAssetId="beach" onClose={vi.fn()} />)
     await act(() => mocks.props.onEdit(beach, { operation: 'resize', prompt: 'La misma playa vertical', aspectRatio: '3:4', quality: '2K' }))
-    expect(mocks.generate).toHaveBeenCalledWith(expect.objectContaining({ fileId: 'beach', operation: 'reframe', model: 'picked', provider: 'OpenRouter', aspectRatio: '3:4' }))
+    expect(mocks.generate).toHaveBeenCalledWith(expect.objectContaining({ fileId: 'beach', operation: 'reframe', aspectRatio: '3:4' }))
+    // The server picks a model that can edit; the one that drew it may not.
+    expect(mocks.generate.mock.lastCall![0]).not.toHaveProperty('model')
     expect(mocks.props.images[mocks.props.selectedIndex]).toMatchObject({ fileId: 'portrait', parentFileId: 'beach', messageId: 'm2' })
     expect(mocks.props.images[0].fileId).toBe('beach')
   })

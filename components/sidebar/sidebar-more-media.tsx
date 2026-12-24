@@ -1,7 +1,7 @@
 "use client"
 
 import * as React from "react"
-import { ImageIcon, Mic, MoreHorizontal, Music, Video } from "lucide-react"
+import { Mic, MoreHorizontal, Music, Video } from "lucide-react"
 
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { MEDIA_LAUNCH_LABELS, MEDIA_LAUNCH_MODES } from "@/lib/chat/media-mode-launch"
@@ -11,21 +11,19 @@ import { cn } from "@/lib/utils"
 const MEDIA_ICONS: Record<MediaMode, React.ComponentType<{ className?: string }>> = {
   video: Video,
   voice: Mic,
-  image: ImageIcon,
   music: Music,
 }
 
 const MEDIA_HINTS: Record<MediaMode, string> = {
   video: "Genera un video a partir de texto",
   voice: "Convierte texto en voz",
-  image: "Crea o edita imágenes",
   music: "Compón una canción o pista",
 }
 
 /**
  * «··· Más» row under Empresas: a flyout with the media modes (Video, Voz,
- * Imagen, Música). Picking one starts a fresh chat with that mode selected in
- * the composer; the sidebar owns the new-chat flow (`onSelect`).
+ * Música). Picking one starts a fresh chat with that mode selected in the
+ * composer; the sidebar owns the new-chat flow (`onSelect`).
  *
  * Keyboard (WAI-ARIA menu button): ↓ / ↑ on the trigger open the menu on the
  * first / last option; inside it ↓ ↑ move (wrapping), Inicio / Fin jump to

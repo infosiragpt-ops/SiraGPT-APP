@@ -102,7 +102,7 @@ async function generateHttpApp(report = () => {}, { completion, admission, trace
   };
   require('../../src/services/ai-service').generateStream = async args => {
     const context = JSON.stringify([args.messages, args.systemBlocks]);
-    const details = { chatId: args.chatId, context, tools: args.toolChoice, deferredClose: args.skipDoneSentinel };
+    const details = { chatId: args.chatId, context, tools: args.toolChoice, deferredClose: args.skipDoneSentinel, files: (args.files || []).map(file => file.name) };
     generations.push(details);
     report({ generation: args.chatId, atlas: context.includes('ficticio de 71'), memory: context.includes('Nimbo') });
     const send = content => args.res.write('data: ' + JSON.stringify({ content }) + '\n\n');

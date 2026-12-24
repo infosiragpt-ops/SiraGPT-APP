@@ -930,6 +930,35 @@ async function resolveChatDocumentFileIds(prisma, {
   return unique.filter((id) => allowed.has(id)).slice(0, MAX_SIMULTANEOUS_DOCUMENTS);
 }
 
+/**
+ * The pictures a question is about (media-request `askedPicture`): those of the
+ * latest message that carries any, of the last three when it means several.
+ * `from` looks at the user's or at the ones drawn here first: «de la imagen que
+ * te di» is not about the picture the chat drew in between. «Explica la imagen 3»
+ * after a newer document is about that document: none here.
+ */
+async function resolveChatPictureFileIds(prisma, { userId, chatId, from = null, several = false } = {}) {
+  if (!userId || !chatId || !prisma?.chat?.findFirst || !prisma.message?.findMany) return [];
+  const { isImageEntry, fileList } = require('./media/image-followup-context')._internal;
+  try {
+    const chat = await prisma.chat.findFirst({ where: { id: String(chatId), userId }, select: { id: true } });
+    if (!chat) return [];
+    const messages = await prisma.message.findMany({
+      where: { chatId: chat.id, deletedAt: null },
+      orderBy: { timestamp: 'desc' },
+      take: 60,
+      select: { role: true, files: true },
+    });
+    const carriers = messages
+      .map((message) => ({ role: message.role, files: fileList(message), ids: extractFileIdsFromMessageFiles(fileList(message).filter(isImageEntry)) }))
+      .filter(({ role, files, ids }) => ids.length || (role === 'USER' && files.length));
+    if (!from && !carriers[0]?.ids.length) return [];
+    const shown = carriers.filter(({ ids }) => ids.length);
+    const named = shown.filter(({ role }) => role === from);
+    return uniqueFileIds((named.length ? named : shown).slice(0, several ? 3 : 1).flatMap(({ ids }) => ids));
+  } catch { return []; }
+}
+
 // Only the columns serializeAttachmentRows reads: the chat-history snapshot
 // never uses documentAnalysis/chunks/tables, which loadFileRows pulls (and
 // Prisma resolves as extra relation queries per call).
@@ -1615,6 +1644,7 @@ module.exports = {
   looksLikeImageFollowupQuestion,
   requestedParagraphCount,
   resolveChatDocumentFileIds,
+  resolveChatPictureFileIds,
   resolveStoredFilePath,
   resolveTranscriptionFileIds,
   serializeMessageAttachments,

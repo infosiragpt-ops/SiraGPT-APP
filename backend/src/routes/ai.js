@@ -3946,14 +3946,26 @@ router.post(
       // attachments of the new user message (prod 2026-09-27: «cuando es 2+2?»
       // was saved and shown with the chat's earlier (a+b)² screenshot).
       let __recoveredFileRefs = null;
-      if (!excerptReview && isAuth && userId && canPersist && (!Array.isArray(files) || files.length === 0)
-        && messageAttachments.looksLikeDocumentFollowupQuestion(prompt)) {
+      // «De la imagen que te di, ¿cuál es la respuesta correcta?»: that picture
+      // and nothing else. Without one in the chat, «explica la foto» can still
+      // be about a picture inside a document.
+      let __askedPicture = null;
+      if (!excerptReview && isAuth && userId && canPersist && (!Array.isArray(files) || files.length === 0)) {
         try {
-          const __reattachedDocs = await messageAttachments.resolveChatDocumentFileIds(prisma, {
-            userId,
-            chatId,
-            providedFileIds: [],
-          });
+          __askedPicture = require('../services/media/media-request').askedPicture(prompt);
+          let __reattachedDocs = __askedPicture
+            ? await messageAttachments.resolveChatPictureFileIds(prisma, { userId, chatId, ...__askedPicture })
+            : [];
+          if (!__reattachedDocs.length) {
+            __askedPicture = null;
+            if (messageAttachments.looksLikeDocumentFollowupQuestion(prompt)) {
+              __reattachedDocs = await messageAttachments.resolveChatDocumentFileIds(prisma, {
+                userId,
+                chatId,
+                providedFileIds: [],
+              });
+            }
+          }
           if (Array.isArray(__reattachedDocs) && __reattachedDocs.length > 0) {
             files = __reattachedDocs;
             __recoveredFileRefs = new Set(__reattachedDocs.map((ref) => String(
@@ -3991,7 +4003,7 @@ router.post(
 
         let __skippedRecoveredImages = 0;
         if (__recoveredFileRefs && __recoveredFileRefs.size > 0) {
-          const imageRelevant = messageAttachments.looksLikeImageFollowupQuestion(prompt);
+          const imageRelevant = Boolean(__askedPicture) || messageAttachments.looksLikeImageFollowupQuestion(prompt);
           const __beforeImageFilter = processedFiles.length;
           processedFiles = processedFiles
             .filter((pf) => {
@@ -11744,8 +11756,9 @@ router.post(
     body('operation').optional().isIn(['generate', 'edit', 'reframe']),
     body('background').optional().isIn(['transparent']),
     body('maskDataUrl').optional().isString().isLength({ max: 8 * 1024 * 1024 + 32 }),
-    body('provider').trim().notEmpty().withMessage('Provider is required'),
-    body('model').trim().notEmpty().withMessage('Model is required'),
+    // Nobody picks an image model on screen; API clients may still name one.
+    body('provider').optional().isString().trim(),
+    body('model').optional().isString().trim(),
     body('aspectRatio').optional().isIn(Object.keys(IMAGE_ASPECT_RATIOS)).withMessage('Invalid image aspect ratio'),
     body('quality').optional().isIn(['512px', '1K', '2K', '4K']).withMessage('Invalid image quality'),
     body('imageCount').optional().isInt({ min: 1, max: 5 }).withMessage('Image count must be between 1 and 5'),
@@ -11861,6 +11874,21 @@ router.post(
       }
       if (background && (operation !== 'edit' || editSelection || maskDataUrl)) {
         return res.status(400).json({ error: 'Quitar el fondo requiere editar la imagen completa.', code: 'E_PARAMS' });
+      }
+      if (!model) {
+        const pick = () => require('../services/media/active-image-model').activeImageModel({
+          prisma, editing: operation !== 'generate', background, plan: req.user.plan,
+        });
+        let active = await pick();
+        if (!active) {
+          // A new installation has no catalog rows yet.
+          await modelSyncService.ensureStaticCatalogModels({ types: ['IMAGE'], maxAgeMs: modelSyncService.STATIC_CATALOG_MEMO_MS });
+          active = await pick();
+        }
+        if (!active) {
+          return res.status(503).json({ error: 'No hay un modelo de imagen activo en este momento. Inténtalo más tarde.', code: 'image_model_unavailable' });
+        }
+        ({ model, provider } = active);
       }
       const honoredImagePick = honorPickerModel(model, { provider });
       if (honoredImagePick.model) {
@@ -12050,7 +12078,7 @@ router.post(
       if (grokImageRequested) {
         if (!activeGrokImage) {
           return res.status(403).json({
-            error: 'Este modelo de imagen no está activo. Elige un modelo disponible en la herramienta Imágenes.',
+            error: 'Este modelo de imagen no está activo.',
             code: 'image_model_inactive',
           });
         }
@@ -12059,7 +12087,7 @@ router.post(
         provider = 'xAI';
         if (sourceImage) {
           return res.status(400).json({
-            error: 'Este modelo permite crear imágenes nuevas. La edición de imágenes con este modelo aún no está disponible.',
+            error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.',
             code: 'image_edit_unsupported',
           });
         }
@@ -12069,28 +12097,28 @@ router.post(
       if (activeGrokImage) IMAGE_CAPABLE_PROVIDERS.add('xAI');
       if (!IMAGE_CAPABLE_PROVIDERS.has(provider)) {
         return res.status(400).json({
-          error: 'El modelo seleccionado no admite esta operación. Elige un modelo disponible en Imágenes.',
+          error: 'Este modelo no puede crear ni editar imágenes.',
           code: 'image_provider_unsupported',
         });
       }
       if (!isVerifiedChatImageModelName(model) && !activeGrokImage && !isActiveRoutableImageModel(adminModel, model)) {
         return res.status(400).json({
-          error: 'El modelo seleccionado no está disponible para generar imágenes. Elige uno de los modelos de Imágenes.',
+          error: 'Este modelo no está disponible para generar imágenes.',
           code: 'image_model_unverified',
         });
       }
       if (adminModel && normalizeCatalogModelType(adminModel).type === 'IMAGE' && !adminModel.isActive) {
         return res.status(403).json({
-          error: 'El modelo seleccionado no está activo. Elige un modelo disponible en Imágenes.',
+          error: 'Este modelo de imagen no está activo.',
           code: 'image_model_inactive',
         });
       }
 
       if (background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background })) {
-        return res.status(400).json({ error: 'El modelo seleccionado no admite quitar el fondo con transparencia real. Elige un modelo de edición compatible.', code: 'E_PARAMS' });
+        return res.status(400).json({ error: 'El modelo de imagen disponible ahora no puede dejar el fondo transparente.', code: 'E_PARAMS' });
       }
       if (sourceImage && !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) {
-        return res.status(400).json({ error: 'El modelo seleccionado no permite esta edición. Elige un modelo compatible.', code: 'image_edit_unsupported' });
+        return res.status(400).json({ error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.', code: 'image_edit_unsupported' });
       }
 
       // Con un chat válido podemos persistir el resultado, así que a partir

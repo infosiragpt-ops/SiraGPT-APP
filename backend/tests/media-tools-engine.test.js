@@ -551,7 +551,7 @@ test('edit_image failure envelope carries the engine code and names the selected
   assert.equal(r.code, 'image_edit_unsupported');
   assert.doesNotMatch(r.error, /grok-2-image|gpt-image-1|gemini-2\.5|\//);
   assert.match(r.error, /El modelo de imagen seleccionado no permite editar imágenes/);
-  assert.match(r.error, /Elige un modelo de edición de imágenes \(GPT Image o Gemini Flash Image\)/);
+  assert.match(r.error, /Hace falta un modelo de edición de imágenes activo, como GPT Image o Gemini Flash Image/);
   assert.deepEqual(r.attempts, []);
   engineEditResult = { ok: false, code: 'E_PROVIDER', error: 'fallo del proveedor', attempts: [{ ok: false }] };
   const r2 = await tool('edit_image').execute({ instruction: 'quita el fondo', imageUrl: dataUrl }, fakeCtx());

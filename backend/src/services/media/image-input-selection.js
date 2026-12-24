@@ -38,10 +38,13 @@ function resolveImageOperation({ operation, prompt, fileId, referenceFileIds, se
     hasRecentImage: Boolean(hasRecentImage),
   });
   if (classified.operation === 'reframe') return 'reframe';
-  if (hasInputs || classified.operation === 'edit') return 'edit';
-  // In the image composer a message works on the picture being created unless
-  // it clearly describes another one.
-  if (imageComposer && hasRecentImage && require('./image-turn-intent').continuesRecentImage(prompt)) return 'edit';
+  if (hasInputs) return 'edit';
+  // A picture described by itself is a new one («en estilo anime dibuja un
+  // gato»); any other message works on the picture the chat already has.
+  const turn = require('./image-turn-intent');
+  if (imageComposer && hasRecentImage && turn.describesNewPicture(prompt)) return 'generate';
+  if (classified.operation === 'edit') return 'edit';
+  if (imageComposer && hasRecentImage && turn.continuesRecentImage(prompt)) return 'edit';
   // New requests never inherit a historical image merely because the chosen
   // model supports editing. History is consulted only for edit/reframe.
   return 'generate';
