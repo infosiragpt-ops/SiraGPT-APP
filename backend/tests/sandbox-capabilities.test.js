@@ -303,7 +303,7 @@ test('the agent prompt advertises exactly the catalog and tells the model to bui
   assert.match(prompt, /NLTK data already installed/);
   assert.match(prompt, /spaCy models already installed: es_core_news_sm, en_core_web_sm/);
   assert.match(prompt, /NO internet: never download/);
-  assert.match(prompt, /install_sandbox_package, when that tool is offered/);
+  assert.match(prompt, /when an import fails, follow the recovery rules above/);
   assert.match(prompt, /sira_layout/, 'the precision guidance stays');
   assert.doesNotMatch(prompt, /run Python 3 \(python-pptx, python-docx, openpyxl, lxml, Pillow, zipfile\)/, 'stale six-library tool line');
 });

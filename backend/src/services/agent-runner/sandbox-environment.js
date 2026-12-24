@@ -76,7 +76,7 @@ function buildSandboxEnvironmentBlock(capabilities = CAPABILITIES) {
     `- Command-line tools: ${cliLine(capabilities)}. LibreOffice converts between office formats and PDF: soffice --headless --convert-to <ext> --outdir outputs <file>.`,
     `- Node.js modules: ${capabilities.node.join(', ')}.`,
     ...dataLines(capabilities),
-    '- If the user asks for a format this list covers (plans, CAD, charts, PDFs, LaTeX, e-books, 3D models, maps/GIS, audio/video/speech, QR codes, calendars, databases, notebooks, statistics/ML reports, optimization models, signed/encrypted files…), BUILD the real file. Never answer that you cannot produce a format listed here, and never substitute a description or a different format for the file requested. Your scripts have NO internet: never download data, models or packages from them; everything above is already local (a missing library goes through install_sandbox_package, when that tool is offered).',
+    '- If the user asks for a format this list covers (plans, CAD, charts, PDFs, LaTeX, e-books, 3D models, maps/GIS, audio/video/speech, QR codes, calendars, databases, notebooks, statistics/ML reports, optimization models, signed/encrypted files…), BUILD the real file. Never answer that you cannot produce a format listed here, and never substitute a description or a different format for the file requested. Your scripts have NO internet: never download data, models or packages from them; everything above is already local (when an import fails, follow the recovery rules above).',
     '- Recipes:',
     ...capabilities.recipes.map((recipe) => `  ${recipe.ext}: ${recipe.how}`),
     ...(capabilities.python.some((entry) => entry.area === 'precision') ? [
