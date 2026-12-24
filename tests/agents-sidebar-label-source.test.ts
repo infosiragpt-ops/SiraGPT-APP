@@ -10,9 +10,9 @@ describe("agentes sidebar chrome", () => {
     const sidebar = source("components/app-sidebar.tsx")
     assert.doesNotMatch(sidebar, /Modo de la barra lateral/)
     assert.doesNotMatch(sidebar, /role="tablist"/)
-    // The header opens with the brand lockup (Sira mark + «SiraGPT»); the browser
-    // history buttons left the strip on 2026-10-01 to make room for the wordmark.
-    assert.match(sidebar, /data-testid="sidebar-brand"/)
+    // «Contraer» and the two modes, nothing else (2026-12-24).
+    assert.match(sidebar, /<WorkspaceModes /)
+    assert.doesNotMatch(sidebar, /data-testid="sidebar-brand"/)
     assert.doesNotMatch(sidebar, /aria-label="Atrás"/)
     assert.doesNotMatch(sidebar, /aria-label="Adelante"/)
     // The header's «Nuevo agente» disc and the bell left on 2026-10-01 (second

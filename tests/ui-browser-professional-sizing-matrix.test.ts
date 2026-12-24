@@ -40,7 +40,7 @@ describe("UI & Integrated Browser professional sizing and navigation matrix (1,0
     )
   })
 
-  it("defines responsive desktop sizing for the integrated browser toolbar, sidebar, header, and split pane", () => {
+  it("defines responsive desktop sizing for the integrated browser toolbar, header, and split pane", () => {
     assert.match(
       globalsCss,
       /@media \(min-width: 640px\) and \(pointer: fine\) \{[\s\S]{0,1200}\.sira-browser-tab-row \{\s*height: 40px;/,
@@ -52,10 +52,6 @@ describe("UI & Integrated Browser professional sizing and navigation matrix (1,0
     assert.match(
       globalsCss,
       /@media \(min-width: 640px\) and \(pointer: fine\) \{[\s\S]{0,1600}input\.sira-browser-address \{\s*height: 31px;/,
-    )
-    assert.match(
-      globalsCss,
-      /@media \(min-width: 1024px\) and \(pointer: fine\) \{[\s\S]{0,500}\.sidebar-nav-row \{[\s\S]{0,160}height: 2\.3125rem;/,
     )
     assert.match(
       globalsCss,

@@ -3854,6 +3854,37 @@ summary:focus-visible,
 .sira-browser-button[aria-label="Anotar página"][aria-pressed="true"] { color: #0284c7; background-color: #e0f2fe; }
 .sira-browser-button.sira-browser-tab-close { width: 22px; height: 22px; margin-right: 2px; border-radius: 5px; }
 .sira-browser-tab-close > svg { width: 12px; height: 12px; }
+/* The views of the one browser. A narrow panel names only the open one. */
+.sira-browser-toolbar { container-type: inline-size; }
+.sira-browser-views { display: inline-flex; align-items: center; gap: 1px; flex-shrink: 0; }
+.sira-browser-views button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  line-height: 1;
+  white-space: nowrap;
+  color: hsl(var(--muted-foreground));
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.sira-browser-views button:enabled:hover { color: hsl(var(--foreground)); }
+.sira-browser-views button:disabled { opacity: 0.38; }
+.sira-browser-views button[aria-pressed="true"] { background: hsl(var(--foreground) / 0.07); color: hsl(var(--foreground)); font-weight: 500; }
+.sira-browser-views svg { display: none; width: 15px; height: 15px; stroke-width: 1.75; }
+@container (max-width: 520px) {
+  .sira-browser-views button[aria-pressed="false"] { width: 28px; padding: 0; }
+  .sira-browser-views button[aria-pressed="false"] svg { display: block; }
+  .sira-browser-views button[aria-pressed="false"] span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
 .sira-browser-navigation { display: flex; align-items: center; gap: 1px; height: 36px; padding: 3px 6px 5px; min-width: 0; background: #ffffff; }
 .sira-browser-navigation > .sira-browser-button { width: 27px; height: 27px; }
 .sira-browser-address-wrap { position: relative; min-width: 0; flex: 1; margin: 0 6px; }
@@ -3971,6 +4002,8 @@ input.sira-browser-address-display { color: transparent; }
 @media (pointer: coarse) {
   .sira-browser-tab-row, .sira-browser-navigation { height: 44px; }
   .sira-browser-button, .sira-browser-navigation > .sira-browser-button { width: 36px; height: 36px; }
+  .sira-browser-views button { height: 34px; }
+  .sira-browser-views button[aria-pressed="false"] { min-width: 36px; }
   .sira-browser-tab, .sira-browser-tab-label { height: 34px; }
   input.sira-browser-address { height: 34px; font-size: 16px; }
   .sira-browser-address-label { line-height: 34px; font-size: 16px; }
@@ -4048,12 +4081,6 @@ input.sira-browser-address-display { color: transparent; }
   }
 }
 @media (min-width: 1024px) and (pointer: fine) {
-  .sidebar-nav-row {
-    height: 2.3125rem;
-    padding-inline: 0.6875rem;
-    font-size: 13.5px;
-    gap: 0.75rem;
-  }
   .chat-mobile-header {
     padding: 0.875rem 1.375rem 0;
   }
@@ -4099,7 +4126,7 @@ input.sira-browser-address:focus {
    above) or the gap between icon + label. */
 @media (max-width: 480px) {
   [data-sidebar="menu-button"] {
-    padding-left: 0.5rem !important;
+    padding-left: 0.625rem !important;
     padding-right: 0.25rem !important;
   }
   [data-sidebar="group-label"] {
@@ -9630,14 +9657,7 @@ body:has(.admin-sidebar-drawer[data-state="open"]) [data-radix-dialog-overlay] {
   --success-green: 142 66% 48%;
 }
 
-/* Sidebar brand lockup: Sira mark + «SiraGPT» wordmark (2026-10-01; eight-arm mark since 2026-10-09). */
-.sidebar-brand__wordmark {
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  color: hsl(var(--foreground));
-}
-
-/* Futuristic gyroscopic hover rotation on sidebar navigation icons & brand mark (Luis, 2026-10-22). */
+/* Futuristic gyroscopic hover rotation on sidebar navigation icons (Luis, 2026-10-22). */
 @keyframes sira-futuristic-orbit {
   0% {
     transform: perspective(180px) rotateY(0deg) rotateZ(0deg) scale(1);
@@ -9653,23 +9673,20 @@ body:has(.admin-sidebar-drawer[data-state="open"]) [data-radix-dialog-overlay] {
   }
 }
 
-.sidebar-nav-icon,
-.sidebar-brand svg {
+.sidebar-nav-icon {
   transform-origin: center;
   will-change: transform;
   transition: color 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .sidebar-nav-row:hover .sidebar-nav-icon,
-.sidebar-nav-row:focus-visible .sidebar-nav-icon,
-.sidebar-brand:hover svg {
+.sidebar-nav-row:focus-visible .sidebar-nav-icon {
   animation: sira-futuristic-orbit 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .sidebar-nav-row:hover .sidebar-nav-icon,
-  .sidebar-nav-row:focus-visible .sidebar-nav-icon,
-  .sidebar-brand:hover svg {
+  .sidebar-nav-row:focus-visible .sidebar-nav-icon {
     animation: none;
     transform: none;
   }

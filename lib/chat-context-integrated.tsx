@@ -80,7 +80,6 @@ import { devLog } from "./dev-log"
 import { emitComputerNavigate } from "./computer-navigate"
 import { createAgentTraceHandlers, settledTrace } from "./chat/agent-trace-events"
 import { liveProjectPermission, resumeProjectPermission, type LiveProjectPermission } from "./chat/live-project-permission"
-import { refreshMemoryStatus } from "./chat/use-memory-status"
 import { createStreamBuffer, type StreamBuffer } from "./stream-buffer"
 import { safeUUID } from "./safe-uuid"
 import { hydrateTrailingAssistant } from "./hydrate-streaming-chat"
@@ -1049,11 +1048,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       },
     }
   }, [setCurrentChat, user?.id])
-
-  const refreshOwnMemory = useCallback(() => {
-    const owner = user?.id ? String(user.id) : null
-    if (owner && owner === currentUserIdRef.current) void refreshMemoryStatus(owner, { invalidate: true })
-  }, [user?.id])
 
   useEffect(() => {
     // React StrictMode intentionally runs setup → cleanup → setup in dev, so
@@ -2641,7 +2635,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                 markTurnTerminal(activeChat.id, turnIdempotencyKey, pendingVersion, "agent_started");
               },
               ...createAgentTraceHandlers({
-                onNavigate: emitComputerNavigate, onMemoryChange: refreshOwnMemory,
+                onNavigate: emitComputerNavigate,
                 ...trace,
                 onTerminal(status) {
                   awaitingAgent = false
@@ -3965,7 +3959,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           ...createReasoningHandlers(trace),
           ...createActivityHandlers(trace),
           ...createAgentTraceHandlers({
-            onNavigate: emitComputerNavigate, onMemoryChange: refreshOwnMemory,
+            onNavigate: emitComputerNavigate,
             ...trace,
           }),
           onTurnStopped: () => markStreamStopped(currentChat.id, aiMessagePlaceholder.id, regenBuffer),
@@ -4216,7 +4210,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           ...createReasoningHandlers(trace),
           ...createActivityHandlers(trace),
           ...createAgentTraceHandlers({
-            onNavigate: emitComputerNavigate, onMemoryChange: refreshOwnMemory,
+            onNavigate: emitComputerNavigate,
             ...trace,
           }),
           onTurnStopped: () => markStreamStopped(currentChat.id, aiMessagePlaceholder.id, editBuffer),

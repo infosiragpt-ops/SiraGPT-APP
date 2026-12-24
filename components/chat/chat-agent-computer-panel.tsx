@@ -23,6 +23,7 @@ import type { BrowserReview } from "@/components/code/browser-action-review"
 import { AgentComputerShell } from "@/components/code/agent-computer-shell"
 import { DepartmentComputerPane, type BrowserVisitSession, type CitationSession } from "@/components/code/department-computer-pane"
 import { IntegratedBrowserBar } from "@/components/chat/integrated-browser-bar"
+import type { BrowserView } from "@/components/chat/browser-views"
 import type { BrowserWorkspace } from "@/lib/chat/use-browser-source"
 import { CodingPreviewPane } from "@/components/agentes/coding-preview-pane"
 import { ComputerLoginHandoffBanner } from "@/components/chat/computer-login-handoff-banner"
@@ -52,7 +53,9 @@ export type ChatAgentComputerPanelProps = {
   navigateUrl?: string
   citationSession?: CitationSession
   readerSession?: BrowserVisitSession
-  onReturnToReader?: () => void
+  readerVisit?: boolean
+  onSelectView?: (view: BrowserView) => void
+  hasProject?: boolean
   agentNavigating?: boolean
   projectPreview?: { projectId: string; projectName: string; revision?: number }
 }
@@ -100,7 +103,7 @@ export default function ChatAgentComputerPanel(props: ChatAgentComputerPanelProp
       key={`${props.conversationId}:${props.projectPreview.projectId}`}
       projectId={props.projectPreview.projectId}
       previewRevision={props.projectPreview.revision}
-      browser={{ projectName: props.projectPreview.projectName, onClose: props.onClose }}
+      browser={{ projectName: props.projectPreview.projectName, onClose: props.onClose, onSelectView: props.onSelectView }}
     />
   }
   return <RemoteChatComputerPanel {...props} />
@@ -119,12 +122,14 @@ function RemoteChatComputerPanel({
   navigateUrl = "",
   citationSession,
   readerSession,
-  onReturnToReader,
+  readerVisit = false,
+  onSelectView,
+  hasProject = false,
   agentNavigating = false,
 }: ChatAgentComputerPanelProps) {
   const chatId = String(conversationId || "").trim()
   const sourceVisit = Boolean(citationSession)
-  const tabVisit = sourceVisit || Boolean(onReturnToReader)
+  const tabVisit = sourceVisit || readerVisit
   const [liveStatus, setLiveStatus] = React.useState<LiveStatus>("starting")
   const [expanded, setExpanded] = React.useState(Boolean(startExpanded || loginHandoff || initialDock === "browser"))
   const [maximized, setMaximized] = React.useState(false)
@@ -439,7 +444,8 @@ function RemoteChatComputerPanel({
             initialDock={initialDock}
             navigateUrl={navigateUrl}
             sourceVisit={sourceVisit}
-            onReturnToReader={onReturnToReader}
+            readerVisit={readerVisit}
+            views={onSelectView && { view: "interactive", project: hasProject, onSelect: onSelectView }}
             autoNavigate={!agentNavigating && (!tabVisit || (!handoffActive && !loginHandoff && !browserReview)) && lastManualNavigation.current !== `${chatId}:${navigateUrl}`}
             onAutoNavigationAttempt={() => { lastManualNavigation.current = `${chatId}:${navigateUrl}` }}
           >

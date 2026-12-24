@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { ComputerBrowserState } from "@/lib/computer-navigate-client"
 const { action, read, navigate, notify, focus } = vi.hoisted(() => ({ action: vi.fn(), read: vi.fn(), navigate: vi.fn(), notify: vi.fn(), focus: vi.fn() }))
@@ -10,7 +10,7 @@ vi.mock("next-intl", async () => {
   const { reader } = (await import("@/messages/es.json")).default
   const t = (key: string) => key === "checkBrowser" || key === "checkAction" || key === "checkFailed" ||
     key === "interactiveNewTab" || key === "interactiveTabLimit" ||
-    key === "returnToReader" || key === "readerTabFailed" || key === "returnToSources" || key === "sourceTabFailed" ? reader[key] : key
+    key === "readerTabFailed" || key === "returnToSources" || key === "sourceTabFailed" ? reader[key] : key
   return { useTranslations: () => t }
 })
 vi.mock("@/lib/code-workspace-context", () => ({ CODE_PREVIEW_STATE_EVENT: "preview-test", CODE_ACTIVE_DEPARTMENT_SELECTION_EVENT: "department-test", getActiveDepartmentSelection: () => null }))
@@ -54,7 +54,7 @@ describe("browser session lifecycle", () => {
   const citation = { ...props, sourceVisit: true, allowFind: true, navigateUrl: "https://example.com/final" }
   const freshTab = { id: "new", title: "", url: "about:blank" }
   const created = { ...browser, activeTabId: freshTab.id, tabs: [...browser.tabs, freshTab] }
-  const fromReader = { ...props, allowFind: true, onReturnToReader: () => {} }
+  const fromReader = { ...props, allowFind: true, readerVisit: true, views: { view: "interactive" as const, onSelect: () => {} } }
   const checkButton = () => screen.getByRole("button", { name: "Comprobar estado" })
   it.each<[string, string, ComputerBrowserState]>([
     ["Nueva pestaña", "browser_tab_create", created],
@@ -171,33 +171,30 @@ describe("browser session lifecycle", () => {
     expect(navigate).not.toHaveBeenCalled()
   })
   it.each(["", browser.tabs[0].url, browser.tabs[1].url])("preserves all tabs without a navigation POST on reader handoff to %s", async navigateUrl => {
-    const close = vi.fn(), back = vi.fn()
+    const close = vi.fn(), show = vi.fn()
     action.mockResolvedValueOnce({ ...browser, canCreateTab: false }).mockResolvedValueOnce({ ...browser, activeTabId: "b" })
-    render(<AgentComputerShell {...fromReader} onClose={close} onReturnToReader={back} navigateUrl={navigateUrl}><div /></AgentComputerShell>)
+    render(<AgentComputerShell {...fromReader} onClose={close} views={{ view: "interactive", project: true, onSelect: show }} navigateUrl={navigateUrl}><div /></AgentComputerShell>)
     await flush()
     const select = navigateUrl === browser.tabs[1].url
     expect(action.mock.calls.map(call => call[2].type)).toEqual(select ? ["browser_present", "browser_tab_select"] : ["browser_present"])
     if (select) expect(action).toHaveBeenLastCalledWith("qa", "owned", { type: "browser_tab_select", tabId: "b" })
     expect(screen.getByTestId("integrated-browser-url")).toHaveValue(browser.tabs[select ? 1 : 0].url)
     expect(screen.getByRole("button", { name: "Cerrar navegador" })).toBeVisible()
-    await openBrowserMenu()
-    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
-    const item = screen.getByRole("menuitem", { name: "Volver al lector" })
-    expect(item).toHaveFocus()
-    fireEvent.keyDown(item, { key: "Enter" })
-    await flush()
-    expect(back).toHaveBeenCalledTimes(1)
+    const views = within(screen.getByRole("group", { name: "views" }))
+    expect(views.getByRole("button", { name: "interactive" })).toHaveAttribute("aria-pressed", "true")
+    fireEvent.click(views.getByRole("button", { name: "reader" }))
+    fireEvent.click(views.getByRole("button", { name: "project" }))
+    expect(show.mock.calls).toEqual([["reader"], ["project"]])
     expect(close).not.toHaveBeenCalled()
     expect(navigate).not.toHaveBeenCalled()
   })
-  it.each(["global", "source", "handoff"])("omits the reader return in the %s browser", async mode => {
+  it.each(["global", "source", "handoff"])("keeps the live page in sight in the %s browser", async mode => {
     const visit = mode === "source" ? { ...citation, navigateUrl: "" } :
       mode === "handoff" ? { ...fromReader, allowFind: false, autoNavigate: false } : { ...props, allowFind: true }
     render(<AgentComputerShell {...visit} onClose={vi.fn()}><div /></AgentComputerShell>)
     await flush()
-    await openBrowserMenu()
-    expect(screen.getByRole("menu")).toBeVisible()
-    expect(screen.queryByRole("menuitem", { name: "Volver al lector" })).toBeNull()
+    if (mode === "handoff") expect(screen.getByRole("button", { name: "reader" })).toBeDisabled()
+    else expect(screen.queryByRole("group", { name: "views" })).toBeNull()
     expect(navigate).not.toHaveBeenCalled()
   })
   it.each(["source", "reader"])("confirms the final redirect in the %s tab, including its query and fragment", async kind => {
@@ -307,7 +304,7 @@ describe("browser session lifecycle", () => {
     read.mockResolvedValue({ ...created, tabs: [...browser.tabs, { ...freshTab, url }] })
     const view = render(<AgentComputerShell {...fromReader} navigateUrl={url}><div /></AgentComputerShell>)
     await flush()
-    view.rerender(<AgentComputerShell {...fromReader} navigateUrl={url} onReturnToReader={vi.fn()}><div /></AgentComputerShell>)
+    view.rerender(<AgentComputerShell {...fromReader} navigateUrl={url} views={{ view: "interactive", onSelect: vi.fn() }}><div /></AgentComputerShell>)
     await flush()
     expect(action.mock.calls.map(call => call[2].type)).toEqual(["browser_present", "browser_tab_create"])
     expect(navigate).toHaveBeenCalledExactlyOnceWith("qa", url, "new", "owned")

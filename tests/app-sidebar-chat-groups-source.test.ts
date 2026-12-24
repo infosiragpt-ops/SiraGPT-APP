@@ -60,7 +60,8 @@ describe("app sidebar recent-chats toolbar source contract", () => {
     assert.match(folders, /aria-label="Nueva carpeta"/)
     assert.match(folders, /<Plus className="h-3\.5 w-3\.5"/)
     assert.match(folders, /FOLDER_ADD_ICON/)
-    assert.match(folders, /flex h-8 min-w-0 flex-1 items-center/)
+    assert.match(folders, /FOLDER_ROW/)
+    assert.match(source, /const FOLDER_ROW =\s*"flex h-8 min-w-0 flex-1 items-center/)
     assert.match(source, /const CHAT_ROW_SLOT =[\s\S]*flex h-8 w-8/)
     assert.match(source, /const FOLDER_ADD_ICON =[\s\S]*CHAT_ROW_SLOT/)
     assert.match(source, /CHAT_ROW_SLOT[\s\S]*aria-label="Acciones del chat"/)
@@ -115,11 +116,7 @@ describe("app sidebar recent-chats toolbar source contract", () => {
   it("keeps Spanish collapse tooltips and the Claude-style header strip", () => {
     assert.match(source, /Contraer barra lateral ⌘B/)
     assert.match(source, /Expandir barra lateral ⌘B/)
-    // The header opens with the brand lockup (Sira mark + «SiraGPT») and keeps the
-    // new-chat disc after the Empresas mode row is removed; the browser
-    // history buttons left the strip on 2026-10-01 to make room for the wordmark.
     assert.doesNotMatch(source, /Modo de la barra lateral/)
-    assert.match(source, /data-testid="sidebar-brand"/)
     assert.doesNotMatch(source, /aria-label="Atrás"/)
     assert.doesNotMatch(source, /aria-label="Adelante"/)
     assert.doesNotMatch(source, /aria-label="Nuevo agente ⌘N"/)
