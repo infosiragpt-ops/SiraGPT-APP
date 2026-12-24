@@ -63,14 +63,6 @@ test('3H7-BE-007 paraphrase charged path is DeepSeek', () => {
   assert.doesNotMatch(src, /provider: 'OpenAI'/);
 });
 
-test('3H7-BE-008 figma mermaid generate is DeepSeek', () => {
-  const src = read('src/services/figma-service.js');
-  assert.match(src, /createNativeDeepSeekClient/);
-  assert.match(src, /model: FLASH/);
-  assert.doesNotMatch(src, /new OpenAI\(\{/);
-  assert.doesNotMatch(src, /model: 'gpt-4o'/);
-});
-
 test('3H7-BE-009 google-mcp live completions are DeepSeek', () => {
   const src = read('src/services/google-mcp.js');
   assert.match(src, /createNativeDeepSeekClient/);

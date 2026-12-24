@@ -92,7 +92,8 @@ const agentFilters = require('../services/agents/filters');
 const OpenAI = require('openai');
 const { wrapOpenAIChatClient } = require('../services/ai/openai-sampling-params');
 const usageService = require("../services/usage-service");
-const { startDirectTask } = require('../services/agents/direct-task');
+const { startDirectTask, recordGeneratedTurn } = require('../services/agents/direct-task');
+const { deriveChatTitleFromPrompt, shouldUpgradePersistedChatTitle } = require('../services/chat-title');
 const contextWindow = require("../services/context-window");
 const conversationCompactor = require('../services/conversation-compactor');
 const { optionalAuth } = require('../middleware/optionalAuth');
@@ -574,7 +575,7 @@ async function pickedModelRuntime(req, { provider, model }) {
  * model they picked. Null when nothing has to be asked or it did not answer:
  * the rule of media/media-request.js decides.
  */
-async function judgePictureForTurn(req, { prompt, chatId, provider, model, repliedId, attachedIds, signal }) {
+async function judgePictureForTurn(req, { prompt, chatId, provider, model, repliedId, attachedIds, questionId, signal }) {
   try {
     return await require('../services/media/picture-judge').judgePicture({
       prisma,
@@ -583,6 +584,7 @@ async function judgePictureForTurn(req, { prompt, chatId, provider, model, repli
       prompt,
       repliedId,
       attachedIds,
+      questionId,
       ask: async (question) => {
         const runtime = await pickedModelRuntime(req, { provider, model });
         return runtime && require('../services/ai/short-answer').shortAnswer({ ...runtime, ...question, signal });
@@ -1080,11 +1082,11 @@ router.get('/models', optionalAuth, responseCache({ ttlMs: 5 * 60_000, namespace
 
 const pictureIntentLimiter = new SlidingWindowRateLimiter({ windowMs: 60_000, maxRequests: 60 });
 
-// Does the message ask to draw, to change the picture in view, or for words?
+// Does the message ask to draw, to change the picture or the chart in view, or for words?
 // The composer asks before it sends the message; `kind: null` leaves the
 // answer to the rule that both sides share (media/media-request.js).
 router.post('/intent/picture', authenticateToken, async (req, res) => {
-  const { prompt, chatId, provider, model, repliedId, attachedIds } = req.body || {};
+  const { prompt, chatId, provider, model, repliedId, attachedIds, questionId } = req.body || {};
   if (![prompt, provider, model].every((value) => typeof value === 'string' && value.trim())) {
     return res.status(400).json({ error: 'E_PARAMS' });
   }
@@ -1097,9 +1099,10 @@ router.post('/intent/picture', authenticateToken, async (req, res) => {
     model,
     repliedId: typeof repliedId === 'string' ? repliedId : null,
     attachedIds: Array.isArray(attachedIds) ? attachedIds.map(resolveFileId).filter(Boolean).slice(0, 20) : [],
+    questionId: typeof questionId === 'string' ? questionId : null,
     signal,
   });
-  return res.json({ kind: verdict?.kind || null, pictureId: verdict?.pictureId || null });
+  return res.json({ kind: null, pictureId: null, ...verdict });
 });
 
 router.post('/intent/semantic', optionalAuth, async (req, res) => {
@@ -1778,192 +1781,7 @@ async function findExistingGenerateTurn({
   return { ...pair, idempotencyConflict };
 }
 
-const CHAT_TITLE_ACTION_TYPOS = {
-  transcirbir: 'transcribir',
-  transcibrir: 'transcribir',
-  trascribir: 'transcribir',
-  trancribir: 'transcribir',
-  transcribri: 'transcribir',
-  transcribr: 'transcribir',
-  transcrbir: 'transcribir',
-  transcripcion: 'transcripción',
-  resumri: 'resumir',
-  resmuir: 'resumir',
-  reusmir: 'resumir',
-  traducri: 'traducir',
-  tradcir: 'traducir',
-  tradusir: 'traducir',
-  analisrar: 'analizar',
-  analisar: 'analizar',
-  anlizar: 'analizar',
-  explicra: 'explicar',
-  expicar: 'explicar',
-  correjir: 'corregir',
-  coregir: 'corregir',
-  redcatar: 'redactar',
-  redactra: 'redactar',
-  sintetisar: 'sintetizar',
-  parafraser: 'parafrasear',
-};
-
-const CHAT_TITLE_BARE_VERBS = {
-  transcribir: 'Transcribir',
-  transcribe: 'Transcribir',
-  'transcripción': 'Transcripción',
-  resumir: 'Resumir',
-  resume: 'Resumir',
-  resumen: 'Resumen',
-  traducir: 'Traducir',
-  traduce: 'Traducir',
-  analizar: 'Analizar',
-  analiza: 'Analizar',
-  explicar: 'Explicar',
-  explica: 'Explicar',
-  corregir: 'Corregir',
-  corrige: 'Corregir',
-  redactar: 'Redactar',
-  redacta: 'Redactar',
-  sintetizar: 'Sintetizar',
-  sintetiza: 'Sintetizar',
-  parafrasear: 'Parafrasear',
-  parafrasea: 'Parafrasear',
-  mejorar: 'Mejorar',
-  mejora: 'Mejorar',
-  revisar: 'Revisar',
-  revisa: 'Revisar',
-  extraer: 'Extraer',
-  extrae: 'Extraer',
-  convertir: 'Convertir',
-  convierte: 'Convertir',
-  comparar: 'Comparar',
-  compara: 'Comparar',
-  organizar: 'Organizar',
-  organiza: 'Organizar',
-  planificar: 'Planificar',
-  planifica: 'Planificar',
-  construir: 'Construir',
-  construye: 'Construir',
-  generar: 'Generar',
-  genera: 'Generar',
-  crear: 'Crear',
-  crea: 'Crear',
-};
-
-function extractTitleFileSubject(attachedFiles) {
-  if (!Array.isArray(attachedFiles) || attachedFiles.length === 0) return null;
-  for (const item of attachedFiles) {
-    if (!item) continue;
-    const rawName = typeof item === 'string'
-      ? item
-      : String(item.originalName || item.name || item.filename || item.fileName || '');
-    const clean = rawName
-      .trim()
-      .replace(/^.*[\\/]/, '')
-      .replace(/^\d{10,14}[-_]+/, '')
-      .trim();
-    if (!clean) continue;
-    const base = (clean.replace(/\.[a-z0-9]{1,5}$/i, '').trim() || clean)
-      .replace(/[_-]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (!base) continue;
-    const shortBase = base.length > 32 ? `${base.slice(0, 32).trimEnd()}…` : base;
-    return attachedFiles.length > 1 ? `${shortBase} (+${attachedFiles.length - 1})` : shortBase;
-  }
-  return null;
-}
-
-function extractTitleUrlSubject(rawText) {
-  const match = String(rawText || '').match(/https?:\/\/[^\s<>)"']+/i);
-  if (!match || !match[0]) return null;
-  try {
-    const parsed = new URL(match[0]);
-    const host = parsed.hostname.replace(/^www\./i, '');
-    if (host === 'youtu.be') {
-      const id = parsed.pathname.replace(/^\/+/, '').split('/')[0];
-      return id ? `youtu.be/${id.slice(0, 14)}` : 'YouTube';
-    }
-    if (host.endsWith('youtube.com')) {
-      const v = parsed.searchParams.get('v');
-      if (v) return `YouTube · ${v.slice(0, 11)}`;
-      return 'YouTube';
-    }
-    return host;
-  } catch {
-    return null;
-  }
-}
-
-// Título estilo Claude a partir del primer mensaje: primera línea con
-// contenido, sin URLs ni ruido de markdown, normalizado y cortado en límite de palabra.
-function deriveChatTitleFromPrompt(prompt, attachedFiles) {
-  const raw = String(prompt || '').trim();
-  const fileSubject = extractTitleFileSubject(attachedFiles);
-  if (!raw) return fileSubject || 'New Chat';
-  const firstLine = raw.split(/\r?\n/).find((l) => l.trim().length > 0) || raw;
-  const urlSubject = extractTitleUrlSubject(firstLine) || extractTitleUrlSubject(raw);
-  const cleaned = firstLine
-    .replace(/https?:\/\/\S+/g, '')
-    .replace(/[#*`>_~]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!cleaned) {
-    if (fileSubject) return fileSubject;
-    if (urlSubject) return `Enlace · ${urlSubject}`;
-    return raw.slice(0, 50);
-  }
-  const typoFixed = cleaned.replace(/[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+/g, (word) => {
-    const rep = CHAT_TITLE_ACTION_TYPOS[word.toLowerCase()];
-    if (!rep) return word;
-    return word[0] === word[0].toUpperCase() && word[0] !== word[0].toLowerCase()
-      ? rep.charAt(0).toUpperCase() + rep.slice(1)
-      : rep;
-  });
-  const strippedFiller = typoFixed
-    .replace(/(?:[,.;:!¡¿?\s]+(?:por\s*favor|porfa(?:vor)?|pf|please|plz|gracias|thanks|urgente))+[!?.…\s]*$/i, '')
-    .trim() || typoFixed;
-  const bareKey = strippedFiller.replace(/^[¡¿"«'(\s]+|[!?"»')\s.…:;]+$/g, '').toLowerCase();
-  if (CHAT_TITLE_BARE_VERBS[bareKey]) {
-    const canonicalVerb = CHAT_TITLE_BARE_VERBS[bareKey];
-    const subject = fileSubject || urlSubject;
-    const enriched = subject ? `${canonicalVerb} · ${subject}` : canonicalVerb;
-    return enriched.length <= 60 ? enriched : `${enriched.slice(0, 59).trimEnd()}…`;
-  }
-  const normalized = (!/^[/\\@]/.test(strippedFiller) && strippedFiller.charAt(0) === strippedFiller.charAt(0).toLowerCase() && strippedFiller.charAt(0) !== strippedFiller.charAt(0).toUpperCase())
-    ? strippedFiller.charAt(0).toUpperCase() + strippedFiller.slice(1)
-    : strippedFiller;
-  if (normalized.length <= 60) return normalized;
-  const cut = normalized.slice(0, 60);
-  const lastSpace = cut.lastIndexOf(' ');
-  return (lastSpace > 30 ? cut.slice(0, lastSpace) : cut).trimEnd() + '…';
-}
-
-function shouldUpgradePersistedChatTitle(currentTitle) {
-  const raw = String(currentTitle || '').trim();
-  if (!raw) return true;
-  const lower = raw.toLowerCase();
-  if (lower === 'new chat' || lower === 'nuevo chat') return true;
-  const fixed = lower
-    .replace(/(?:[,.;:!¡¿?\s]+(?:por\s*favor|porfa(?:vor)?|pf|please|plz|gracias|thanks|urgente))+[!?.…\s]*$/i, '')
-    .trim();
-  const mapped = CHAT_TITLE_ACTION_TYPOS[fixed] || fixed;
-  return Boolean(CHAT_TITLE_BARE_VERBS[mapped]);
-}
-
-// A voice, a song or a web page made as a task of its chat. Its messages are
-// already saved; this is what else a finished turn leaves behind.
 const DIRECT_TASK_MAX_MS = 20 * 60 * 1000;
-async function recordGeneratedTurn({ userId, chatId, prompt, content, model, files = [] }) {
-  const chat = await prisma.chat.findFirst({ where: { id: chatId, userId, deletedAt: null }, select: { title: true } });
-  if (chat) {
-    await prisma.chat.update({ where: { id: chatId }, data: {
-      updatedAt: new Date(),
-      title: shouldUpgradePersistedChatTitle(chat.title) ? deriveChatTitleFromPrompt(prompt, userAttachedOnly(files)) : chat.title,
-    } });
-  }
-  const tokens = usageService.calculateTextTokens(prompt, model) + usageService.calculateTextTokens(content, model);
-  await usageService.recordUsage(userId, model, tokens, tokens * 0.001);
-}
 
 async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent, tokens, model, processedFiles, assistantFiles = [], regenerate = false, extraMetadata = null, userPlan = null, reasoningPayload = null, agentRun = null, _attempt = 0, { observabilityLog = generatePersistenceLog, skipUsageMetering = false, documentTurn = null, rlhfFeedback = null, activityTrace = null } = {}) {
   const persistenceLog = observabilityLog && typeof observabilityLog.info === 'function'
@@ -4056,7 +3874,9 @@ router.post(
         const sentFiles = (Array.isArray(files) ? files : []).map(resolveFileId).filter(Boolean);
         try {
           if (__askPicture && !verifiedCodingWorkspace && !__publicWebReadonly) {
-            pictureIntent = (await judgePictureForTurn(req, { prompt, chatId, provider, model, attachedIds: sentFiles, signal }))?.kind || null;
+            const said = await judgePictureForTurn(req, { prompt, chatId, provider, model, attachedIds: sentFiles, signal });
+            // A chart, a plan or an app is made with the tools of the chat.
+            pictureIntent = ['change', 'another'].includes(said?.kind) ? 'words' : said?.kind || null;
           }
           __chatPictures = await require('../services/media/chat-pictures').picturesForTurn(prisma, {
             userId, chatId, prompt, intent: pictureIntent, sent: sentFiles,
@@ -6976,6 +6796,7 @@ router.post(
           userId: req.user?.id, messages: historyMessages, query: prompt,
         }).catch(() => new Map());
         const inlineImageRows = historyRowsWithInlineImages(historyMessages, isHistoryImageAttachment);
+        const { readablePiece } = require('../services/chat-pieces');
         for (const [historyIndex, m] of historyMessages.entries()) {
           const messageRole = m.role === 'USER' ? 'user' : 'assistant';
 
@@ -6997,6 +6818,7 @@ router.post(
               ? { ...f, extractedText: historyMediaTranscripts.get(f.id), __mediaTranscript: true,
                 ...(historyMediaTranscripts.windows && historyMediaTranscripts.windows.has(f.id) ? { __mediaWindow: true } : {}) } : f));
           }
+          parsedFiles = parsedFiles.map(readablePiece);
 
           // ✅ Check if message contains images. When the current turn
           // carries a document/spreadsheet/PDF, historical images are
@@ -14734,7 +14556,7 @@ Every element should feel intentionally designed, polished, and premium. The use
         prepare: preparePage,
         work: async (signal) => ({ reply: await makePage(signal) }),
         explain: (error) => (error?.modelReply ? { code: 'E_PROVIDER', reply: error.modelReply } : { code: 'E_WEB_PAGE' }),
-        settle: (_made, content) => recordGeneratedTurn({ userId, chatId, prompt: displayPrompt, content, model, files: processedFiles }),
+        settle: (_made, content) => recordGeneratedTurn({ userId, chatId, prompt: displayPrompt, content, model, files: userAttachedOnly(processedFiles) }),
       });
     }
 
@@ -15088,134 +14910,6 @@ But first, you need to connect your Google Calendar & Drive account securely usi
     }
   }
 );
-
-router.post(
-  '/generate-chart',
-  [
-    body('prompt').trim().notEmpty().withMessage('Prompt is required'),
-    body('displayPrompt').optional().isString().trim(),
-    body('chatId').isString().withMessage('chatId is required'),
-    body('fileId').optional().isString(),
-  ],
-  authenticateToken,
-  async (req, res) => {
-    try {
-      const errors = validationResult(req);
-      if (!errors.isEmpty()) {
-        return res.status(400).json({ errors: errors.array() });
-      }
-
-      let { prompt, chatId, fileId } = req.body;
-      const displayPrompt = (req.body.displayPrompt || prompt).trim();
-      const userId = req.user.id;
-
-      // If fileId is not provided in the request, try to find one from the recent chat history
-      if (!fileId) {
-        const lastMessageWithFile = await prisma.message.findFirst({
-          where: {
-            chatId: chatId,
-            role: 'USER',
-            files: {
-              not: null,
-              not: '[]'
-            }
-          },
-          orderBy: {
-            timestamp: 'desc'
-          }
-        });
-
-        if (lastMessageWithFile && lastMessageWithFile.files) {
-          try {
-            const files = typeof lastMessageWithFile.files === 'string' ? JSON.parse(lastMessageWithFile.files) : (lastMessageWithFile.files || []);
-            // Find the first file that is not an image, or take any file if that's all there is
-            const dataFile = files.find(f => f.type && !f.type.startsWith('image/')) || files[0];
-            if (dataFile && dataFile.id) {
-              fileId = dataFile.id;
-              console.log(`Chart generation: No fileId provided, using file ${fileId} from recent history.`);
-            }
-          } catch (e) {
-            console.error("Chart generation: Error parsing files from history message:", e);
-          }
-        }
-      }
-
-      // Fetch chat history from the database
-      const historyMessages = await prisma.message.findMany({
-        where: { chatId, chat: { userId } },
-        orderBy: { timestamp: 'asc' },
-        select: { role: true, content: true }
-      });
-
-      // Format messages for the AI service
-      const messages = historyMessages.map(m => ({
-        role: m.role.toLowerCase(),
-        content: m.content
-      }));
-
-      // Add the new user prompt, including file content if available
-      let finalPrompt = prompt;
-      if (fileId) {
-        const file = await prisma.file.findFirst({
-          where: { id: fileId, userId: userId }
-        });
-
-        if (file && file.extractedText) {
-          const fileContext = `\n\n--- Attached File Data: ${file.originalName} ---\n${file.extractedText}\n--- End of File Data ---`;
-          finalPrompt += fileContext;
-          console.log(`Chart generation: Appended content from file ${file.originalName} to the prompt.`);
-        } else {
-          console.warn(`Chart generation: fileId ${fileId} was provided, but no file or extractedText was found.`);
-        }
-      }
-      messages.push({ role: 'user', content: finalPrompt });
-
-      const { imageUrl, pythonCode, response } = await aiService.generateChartWithCodeInterpreter(messages, fileId);
-
-      // Save user's prompt to the database
-      await prisma.message.create({
-        data: {
-          chatId,
-          role: 'USER',
-          content: displayPrompt,
-        }
-      });
-
-      // Determine the content for the assistant's message
-      let assistantContent = `Generated chart for: "${displayPrompt}"`;
-      if (!imageUrl && response && response.length > 0 && response[0].content && response[0].content.length > 0 && response[0].content[0].text) {
-        assistantContent = response[0].content[0].text;
-      }
-
-      // Save assistant's response to the database
-      const assistantMessage = await prisma.message.create({
-        data: {
-          chatId,
-          role: 'ASSISTANT',
-          content: assistantContent,
-          files: JSON.stringify([{
-            type: 'chart',
-            imageUrl: imageUrl,
-            pythonCode: pythonCode,
-          }])
-        }
-      });
-
-      res.json({
-        message: "Chart generation process completed.",
-        imageUrl,
-        pythonCode,
-        fullResponse: response,
-        assistantMessage,
-      });
-
-    } catch (error) {
-      console.error('Chart generation error:', error);
-      res.status(500).json({ error: error.message || 'Chart generation failed' });
-    }
-  }
-);
-
 
 // ✅ Generate Excel Workbook Content - Specialized endpoint for Excel Connector
 router.post(

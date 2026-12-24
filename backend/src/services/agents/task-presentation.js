@@ -54,7 +54,7 @@ function publicTaskMetadata(input) {
     try { row = JSON.parse(input); } catch { return input; }
   }
   if (row?.source !== 'agent-task') return input;
-  const result = fields(row, 'source taskId displayGoal status updatedAt errorCode pickedModelUnavailable ' +
+  const result = fields(row, 'source kind taskId displayGoal status updatedAt errorCode pickedModelUnavailable ' +
     'mediaDeliveryAmended mediaDeliveryHandoff mediaDeliveryCopy imageVision generatedPairEdit ' +
     'recentArtifactEdit sourcePreservingEdit clarification sourceWords usefulWords bibliographyRows');
   if (row.stoppedReason) result.stoppedReason = stopCode(row.stoppedReason);

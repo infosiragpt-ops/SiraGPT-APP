@@ -3,11 +3,8 @@
 const OpenAI = require('openai');
 const { toFile } = require('openai');
 const fs = require('fs');
-const prisma = require('../config/database');
 const { GoogleGenAI, Modality } = require("@google/genai");
 const path = require('path');
-const axios = require('axios');
-const FormData = require('form-data');
 const PptxGenJS = require('pptxgenjs');
 const vectorPPTService = require('./vector-ppt-service');
 const { fitMessagesToContext, getCompletionLimit } = require('./context-window');
@@ -82,13 +79,9 @@ const {
 
 const HEARTBEAT_INTERVAL_MS = 15000;
 
-// Bounded timeout (ms) for the direct OpenAI REST calls made through axios
-// (container file upload + code-interpreter image download). The OpenAI SDK
-// client has its own timeout, but these two raw axios calls did not — a
-// stalled TCP connection or an unresponsive endpoint would hang the whole
-// request indefinitely, tying up the handler. Configurable via
-// SIRAGPT_OPENAI_HTTP_TIMEOUT_MS, clamped to [1s, 10min]; default 2min to
-// accommodate large file transfers.
+// Bounded timeout (ms) for the clients of the providers: an unresponsive
+// endpoint would hang the whole request. Configurable via
+// SIRAGPT_OPENAI_HTTP_TIMEOUT_MS, clamped to [1s, 10min]; default 2min.
 const OPENAI_HTTP_TIMEOUT_MS = (() => {
     const raw = Number(process.env.SIRAGPT_OPENAI_HTTP_TIMEOUT_MS);
     if (Number.isFinite(raw) && raw >= 1_000 && raw <= 600_000) return Math.floor(raw);
@@ -2044,28 +2037,6 @@ class AIService {
         }
     }
 
-    // Helper: Upload file to OpenAI
-    async uploadFileToContainer(filepath, containerId) {
-        const form = new FormData();
-        form.append('file', fs.createReadStream(filepath));
-
-        const response = await axios.post(
-            `https://api.openai.com/v1/containers/${containerId}/files`,
-            form,
-            {
-                headers: {
-                    ...form.getHeaders(),
-                    Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-                },
-                maxContentLength: Infinity,
-                maxBodyLength: Infinity,
-                timeout: OPENAI_HTTP_TIMEOUT_MS,
-            }
-        );
-
-        return response.data;
-    }
-
     /**
      * Generate a PowerPoint presentation using AI
      * @param {string} prompt - User's request for PPT content
@@ -2364,97 +2335,6 @@ Only respond with the JSON object, no additional text.`
             console.error('❌ Error generating PPT:', error);
             throw error;
         }
-    }
-
-    async generateChartWithCodeInterpreter(messages, fileId) {
-        const client = this.getClient("OpenAI");
-
-        // Combine messages into a single string prompt for the 'input' field
-        const prompt = messages.map(m => `${m.role}: ${m.content}`).join('\\n\\n');
-        let instructions = `
-You are a data visualization expert. Based on the conversation history, when asked to create a chart or graph,
-write and run Python code to generate the visualization.
-You must save the output as an image file and provide a reference to it.
-You are a professional developer; I will give you a scenario, you understand that and create a chart accordingly. Whenever a chart or graph is discussed, you write and run code using the python tool to answer the question.
-`;
-
-        let containerId = null;
-        let tempContainer = null;
-
-        if (fileId) {
-            const fileRecord = await prisma.file.findUnique({ where: { id: fileId } });
-            if (!fileRecord || !fs.existsSync(fileRecord.path)) {
-                throw new Error("File not found or path is invalid for chart generation.");
-            }
-
-            tempContainer = await client.containers.create({
-                name: `chart-gen-container-${Date.now()}`,
-            });
-            containerId = tempContainer.id;
-
-            await this.uploadFileToContainer(fileRecord.path, containerId);
-            console.log(`File ${fileRecord.originalName} uploaded to container ${containerId} for chart generation.`);
-
-            instructions += `\n\nA file named '${fileRecord.originalName}' has been uploaded and is available in your environment. Please use this file to generate the requested chart.`;
-        }
-
-        const resp = await client.responses.create({
-            model: "gpt-4.1",
-            tools: [
-                {
-                    type: "code_interpreter",
-                    container: containerId ? containerId : { type: "auto" },
-                },
-            ],
-            instructions,
-            input: prompt,
-        });
-
-        let pythonCode = null;
-        let imageUrl = null;
-
-        // Find the code and the file citation from the response
-        for (const output of resp.output) {
-            if (output.type === 'code_interpreter_call') {
-                pythonCode = output.code;
-            }
-            if (output.type === 'message' && output.content) {
-                for (const contentItem of output.content) {
-                    if (contentItem.annotations) {
-                        for (const annotation of contentItem.annotations) {
-                            if (annotation.type === 'container_file_citation') {
-                                const { file_id, container_id } = annotation;
-                                if (file_id && container_id) {
-                                    console.log(`Found file citation: container_id=${container_id}, file_id=${file_id}`);
-
-                                    const downloadUrl = `https://api.openai.com/v1/containers/${container_id}/files/${file_id}/content`;
-                                    const imageResponse = await axios.get(downloadUrl, {
-                                        headers: { 'Authorization': `Bearer ${process.env.OPENAI_API_KEY}` },
-                                        responseType: 'arraybuffer',
-                                        timeout: OPENAI_HTTP_TIMEOUT_MS,
-                                    });
-
-                                    const uploadsDir = path.join(__dirname, '../../uploads/images');
-                                    await fs.promises.mkdir(uploadsDir, { recursive: true });
-
-                                    const timestamp = Date.now();
-                                    const filename = `chart-${timestamp}.png`;
-                                    const filepath = path.join(uploadsDir, filename);
-
-                                    await fs.promises.writeFile(filepath, imageResponse.data);
-
-                                    const baseUrl = process.env.BASE_URL || `http://localhost:${process.env.PORT || 5000}`;
-                                    imageUrl = `${baseUrl}/uploads/images/${filename}`;
-                                    console.log(`Image saved successfully at: ${imageUrl}`);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        return { imageUrl, pythonCode, response: resp.output };
     }
 }
 

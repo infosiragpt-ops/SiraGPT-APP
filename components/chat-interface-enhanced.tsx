@@ -267,6 +267,7 @@ import { useMediaDeliveryProgress } from "@/hooks/use-media-delivery-progress"
 import { pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf } from "@/lib/media-delivery-refresh"
 import { asksAboutPicture } from '@/lib/chat/image-followup'
 import { codeWordsMeanPicture, readPictureTurn } from '@/lib/chat/picture-intent'
+import { answeredPiece, besidePiece, pieceFor, PIECE_LABELS, type CloudPiece } from '@/lib/chat/cloud-pieces'
 import { imageAssetsFromMessages, type WorkspaceImage } from '@/lib/image-workspace'
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
 import { ErrorBoundary } from "./error-boundary"
@@ -6334,6 +6335,13 @@ function ChatInterfaceContent() {
   const [isExcelConnectorActive, setIsExcelConnectorActive] = React.useState(false);
   const [isGeneratingExcel, setIsGeneratingExcel] = React.useState(false);
   const isCurrentChatLocalJobBusy = Boolean(currentChatId && activeLocalJobChatIds.includes(currentChatId));
+  // An answer made in the cloud arrives whole, and its chart, page or player
+  // takes its height a moment later: the view follows it like one that streams.
+  React.useEffect(() => {
+    if (!isCurrentChatLocalJobBusy) return;
+    followUntilRef.current = Number.POSITIVE_INFINITY;
+    return () => { followUntilRef.current = Date.now() + 5000; };
+  }, [isCurrentChatLocalJobBusy]);
   const githubChatConnect = useChatGithubConnect({
     userId: user?.id,
     chatId: currentChatId,
@@ -10684,7 +10692,7 @@ But first, you need to connect your Spotify account securely using the button be
       && !slash && !selectedReaderTurn && isExplicitGithubConnectRequest(msg);
     const wantsCode = !researchCommand && !summarizing && (!goalCommand || choices.workspaceMode === "coding") && choices.workspaceMode !== "chat" && !turnWebSearch && !githubConnectionRequest && codingIntent.active && !isWordConnectorActive && !isExcelConnectorActive
       && !isGmailActive && !isGoogleCalendarActive && !isGoogleDriveActive && !isSpotifyActive && !isComputerUseActive;
-    // Beside a picture, «agrega la web abajo» is read first by the picked model.
+    // Beside a picture or an app, «agrega la web abajo» is read first by the picked model.
     const codingWorkspace = wantsCode && !codeWordsMeanPicture(msg, {
       replied: Boolean(replyTarget), files: composerFiles, messages: currentChat?.messages || [],
       hasProject: Boolean(codeWorkspace) || choices.workspaceMode === 'coding',
@@ -11628,6 +11636,7 @@ But first, you need to connect your Spotify account securely using the button be
           messages: chatToUpdate?.messages || [],
           repliedId: imageEditTarget?.fileId,
           attachedIds: imageIds,
+          withFiles: filesToSend.length > 0,
           ask: () => {
             // Stop works from here on.
             setSendingChatId(chatToUpdate?.id || userMessage.chatId || null);
@@ -11815,7 +11824,7 @@ But first, you need to connect your Spotify account securely using the button be
         intentController.signal
       );
       // Only what was read above draws; the chat has the tool for the rest.
-      const intent = classified === 'image' && !drawsHere ? 'text' : classified;
+      const intent = besidePiece(classified === 'image' && !drawsHere ? 'text' : classified, picture);
 
       if (turnSession.aborted) return
       if (intentController.signal.aborted) { takeBack(); return }
@@ -11869,7 +11878,7 @@ But first, you need to connect your Spotify account securely using the button be
         const pins = choices.pinnedAppIds || []
         const webSearchSettings = turnWebSearch ? { webSearchMode: 'dedicated' as const } : {}
         const skillSettings = pickedSkills.length ? { skills: pickedSkills } : {}
-        const pictureSettings = picture ? { pictureIntent: picture.kind } : {}
+        const pictureSettings = picture ? { pictureIntent: picture.kind === 'change' || picture.kind === 'another' ? 'words' as const : picture.kind } : {}
         if (isNewChat) {
           const created = await createNewChat('text', msg, filesToSend, {
             fromComposerQueue: Boolean(tracked),
@@ -11952,27 +11961,29 @@ But first, you need to connect your Spotify account securely using the button be
           deliverySucceeded = await handleWebDevGeneration(msg, filesToSend, assistantPlaceholder.id);
           break;
         case 'figma':
-          // Figma flowchart generation is handled in addMessage; pass the
-          // already-classified intent so the chat bar does not spend a second
-          // classifying the same prompt twice.
-          await runContextPipeline(intent);
-          break;
         case 'chart':
-        case 'math':
         case 'viz':
+        case 'math':
+        case 'plan':
+        case 'artifact':
         case 'web_search':
-        case 'agent_task':
-          // Same gate as 'text': no-file analytical turns ("ejecuta la
-          // fórmula", "haz un gráfico de esto", quick web lookups) run on
-          // the RELIABLE inline /generate agentic loop. Uploaded-document
-          // work, including source-preserving edits, runs on the durable
-          // agent-task path so file artifacts and validation are persisted.
+        case 'agent_task': {
+          // Same gate as 'text': quick web lookups and other no-file turns
+          // run on the RELIABLE inline /generate agentic loop. Uploaded-
+          // document work, including source-preserving edits, runs on the
+          // durable agent-task path so file artifacts and validation are
+          // persisted. The chat also has the tools to make a chart from a
+          // file or with a skill; from the conversation, the server makes it.
+          const piece = pieceFor(intent);
           if (allowTaskWorker && shouldRouteTextPromptThroughAgenticRuntime(msg, filesToSend)) {
             await runClassifiedAgentTask();
+          } else if (piece && !filesToSend.length && !pickedSkills.length) {
+            deliverySucceeded = await handlePieceGeneration(piece, msg, assistantPlaceholder.id);
           } else {
             await runContextPipeline(intent);
           }
           break;
+        }
         case 'doc':
           // A photo + "resolver" classified as 'doc' used to queue the
           // text-only agent task, whose OCR found ~nothing and answered
@@ -11992,10 +12003,6 @@ But first, you need to connect your Spotify account securely using the button be
           } else {
             await runContextPipeline(intent);
           }
-          break;
-        case 'plan':
-        case 'artifact':
-          await runContextPipeline(intent);
           break;
         default:
           if (shouldRouteThroughAgenticRuntime(intent) && !isImageOnlyAttachmentTurn(filesToSend)) {
@@ -12553,25 +12560,38 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     if (rows) setCurrentChat(chat => chat && chat.id === currentChatId ? withRows(chat, rows) : chat);
   }, [currentChatId, currentChat?.messages, setCurrentChat]);
 
+  const answerInProgress = (chatId: string): boolean => {
+    const busy = isCurrentChatStreaming || isCurrentChatLocalJobBusy || sendInFlightChatsRef.current.has(chatId);
+    if (busy) toast.info('Espera a que termine la respuesta en curso.');
+    return busy;
+  };
   // A picture that failed or was stopped was never saved: the same request goes again.
   const drawAgain = (messageId: string): boolean => {
     const messages: any[] = currentChat?.messages || [];
     const at = messages.findIndex(message => message.id === messageId && message.error);
     const request = parseAgentTaskMessageMetadata(messages[at]?.metadata).imageRequest;
     if (!currentChat || !request) return false;
-    if (isCurrentChatStreaming || isCurrentChatLocalJobBusy || sendInFlightChatsRef.current.has(currentChat.id)) {
-      toast.info('Espera a que termine la respuesta en curso.');
-      return true;
-    }
+    if (answerInProgress(currentChat.id)) return true;
     setCurrentChat(prevChat => prevChat && { ...prevChat, messages: prevChat.messages.filter(message => message.id !== messageId) });
     const question = messages.slice(0, at).reverse().find(message => String(message.role).toUpperCase() === 'USER');
     void handleImageGeneration(request.prompt, request.files, request.target, question && { question });
     return true;
   };
-  const drawAgainRef = React.useRef(drawAgain);
-  drawAgainRef.current = drawAgain;
+  const chartAgain = (messageId: string): boolean => {
+    const messages = currentChat?.messages || [];
+    const at = messages.findIndex(message => message.id === messageId);
+    const question = messages[at - 1];
+    const piece = answeredPiece(messages[at]);
+    if (!currentChat || !piece || question?.role !== 'USER') return false;
+    if (answerInProgress(currentChat.id)) return true;
+    void makePieceAgain(piece, question, question.content);
+    return true;
+  };
+  const askedAgain = (messageId: string): boolean => drawAgain(messageId) || chartAgain(messageId);
+  const askedAgainRef = React.useRef(askedAgain);
+  askedAgainRef.current = askedAgain;
   const retryAnswer = React.useCallback(
-    (messageId: string) => drawAgainRef.current(messageId) ? undefined : regenerateMessage(messageId),
+    (messageId: string) => askedAgainRef.current(messageId) ? undefined : regenerateMessage(messageId),
     [regenerateMessage],
   );
 
@@ -12780,6 +12800,69 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       files: collectUploadFileIds(filesToSend),
     }),
   });
+
+  const launchPiece = (piece: CloudPiece, prompt: string, chatId: string, questionId?: string) => apiClient.makePiece(piece, {
+    prompt, chatId, provider: selectProvider, model: selectedModel,
+    ...(questionId ? { regenerate: true, userMessageId: questionId } : {}),
+  });
+
+  // A chart, a calculation, a floor plan or a mini app.
+  const handlePieceGeneration = (piece: CloudPiece, prompt: string, placeholderId: string): Promise<boolean> => makeInCloud(prompt, {
+    label: PIECE_LABELS[piece],
+    asked: Boolean(currentChat),
+    placeholderId,
+    launch: (chatId) => launchPiece(piece, prompt, chatId),
+  });
+
+  // The same question again, or with other words: its answer, and what came
+  // after it, give way to the new one.
+  const goBackTo = (question: { id: string }, text: string, ...answer: any[]) => {
+    const chatId = currentChat?.id;
+    setCurrentChat(prev => {
+      const at = prev && prev.id === chatId ? prev.messages.findIndex(m => m.id === question.id) : -1;
+      return prev && at >= 0 ? { ...prev, messages: [...prev.messages.slice(0, at), { ...prev.messages[at], content: text }, ...answer] } : prev;
+    });
+  };
+  const askAgain = (question: { id: string }, text: string, { label, launch }: {
+    label: string
+    launch: (chatId: string, questionId: string) => Promise<{ content?: string }>
+  }): Promise<boolean> => {
+    goBackTo(question, text);
+    return makeInCloud(text, {
+      label,
+      asked: true,
+      launch: async (chatId) => {
+        await apiClient.editUserMessage(question.id, { content: text });
+        return launch(chatId, question.id);
+      },
+    });
+  };
+  const makePieceAgain = (piece: CloudPiece, question: { id: string }, text: string) => askAgain(question, text, {
+    label: PIECE_LABELS[piece], launch: (chatId, questionId) => launchPiece(piece, text, chatId, questionId),
+  });
+  // The question of a chart, edited, may ask for another thing: it is read as a
+  // new message is, with what came before it.
+  const resendPieceQuestion = async (question: { id: string }, text: string) => {
+    if (!currentChat) return;
+    const { id: chatId, messages } = currentChat;
+    const reading = new AbortController();
+    goBackTo(question, text, { id: `msg-ai-${Date.now()}`, chatId, role: 'ASSISTANT', content: localTaskCard('Leyendo tu mensaje'), timestamp: new Date().toISOString() });
+    markLocalJobBusy(chatId, reading);
+    const read = await readPictureTurn(text, {
+      messages: messages.slice(0, messages.findIndex(m => m.id === question.id)),
+      attachedIds: [],
+      ask: () => apiClient.pictureIntent({ prompt: text, provider: selectProvider, model: selectedModel, chatId, questionId: question.id }, reading.signal),
+    });
+    markLocalJobIdle(chatId, reading);
+    if (reading.signal.aborted) {
+      // Nothing was sent: the chat is as it was.
+      setCurrentChat(prev => prev?.id === chatId ? { ...prev, messages } : prev);
+      return;
+    }
+    const piece = pieceFor(besidePiece(classifyIntentFastPath(text) || 'text', read));
+    if (piece) await makePieceAgain(piece, question, text);
+    else editAndRegenerate(question.id, text);
+  };
 
   // Keep a ref to the latest handleSend so the queue-drain effect below
   // can invoke the closure that sees current state — React declarations
@@ -14014,26 +14097,15 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       toast.error('Escribe el texto que quieres convertir en voz');
       return;
     }
-    const chatId = currentChat.id;
-    const idx = currentChat.messages.findIndex(m => m.id === messageId);
-    if (idx === -1) {
+    const question = currentChat.messages.find(m => m.id === messageId);
+    if (!question) {
       // The edited message vanished — fall back to a fresh voice turn.
       await handleVoiceGeneration(narration, []);
       return;
     }
-    const messagesUpToEdit = currentChat.messages.slice(0, idx);
-    const updatedUserMessage = { ...currentChat.messages[idx], content: narration };
-    setCurrentChat(prev => (
-      prev?.id === chatId ? { ...prev, messages: [...messagesUpToEdit, updatedUserMessage] } : prev
-    ));
-    await makeInCloud(narration, {
+    await askAgain(question, narration, {
       label: 'Generando audio',
-      asked: true,
-      launch: async () => {
-        // Persist the edit + delete the stale subsequent messages server-side.
-        await apiClient.editUserMessage(messageId, { content: narration });
-        return launchSpeech(narration, chatId, messageId);
-      },
+      launch: (chatId, questionId) => launchSpeech(narration, chatId, questionId),
     });
   };
 
@@ -14095,7 +14167,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         void handleVoiceEditResend(messageId, newContent);
         return;
       }
-      editAndRegenerate(messageId, newContent, files);
+      const made = !files?.length && answeredPiece(chat.messages[chat.messages.indexOf(message) + 1]);
+      if (!made) editAndRegenerate(messageId, newContent, files);
+      else if (answerInProgress(chat.id)) return "keep";
+      else void resendPieceQuestion(message, prompt);
     };
   });
   const editAndRegenerateRouter = React.useCallback((messageId: string, newContent: string, files?: any[]) => {

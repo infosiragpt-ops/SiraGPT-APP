@@ -38,7 +38,7 @@
  */
 
 const { run } = require('./agents/code-sandbox');
-const { clientForModel, completeStructured, publicGenerationError } = require('./ai/structured-generation');
+const { completeStructured } = require('./ai/structured-generation');
 
 const SYSTEM_PROMPT = `You are a senior mathematics / science tutor for the siraGPT assistant.
 
@@ -85,7 +85,7 @@ function validateMath(value) {
 
 async function solveMath({ prompt, model, signal, clientOptions }) {
   const parsed = await completeStructured({ prompt, model, signal, clientOptions,
-    systemPrompt: SYSTEM_PROMPT, temperature: 0.1, maxTokens: 3000, validate: validateMath });
+    systemPrompt: SYSTEM_PROMPT, temperature: 0.1, validate: validateMath });
 
   let usedPython = false;
   let runtimeMs = 0;
@@ -169,25 +169,4 @@ async function solveMath({ prompt, model, signal, clientOptions }) {
   };
 }
 
-// Streaming variant — yields progress events for the SSE route so the
-// chat can render live stages instead of a silent 15 s spinner.
-async function* streamSolve({ prompt, model, signal, clientOptions }) {
-  yield { type: 'stage', label: 'Analizando el problema', pct: 5 };
-  yield { type: 'stage', label: 'Consultando el modelo elegido', pct: 15 };
-
-  let result;
-  try {
-    result = await solveMath({ prompt, model, signal, clientOptions });
-  } catch (err) {
-    yield { type: 'error', ...publicGenerationError(err, signal) };
-    return;
-  }
-
-  if (result.usedPython) {
-    yield { type: 'stage', label: `Ejecutado Python en ${result.runtimeMs} ms`, pct: 85 };
-  }
-  yield { type: 'stage', label: 'Formateando respuesta con LaTeX', pct: 95 };
-  yield { type: 'final', content: result.content, topic: result.topic, usedPython: result.usedPython };
-}
-
-module.exports = { solveMath, streamSolve, clientForModel };
+module.exports = { solveMath };

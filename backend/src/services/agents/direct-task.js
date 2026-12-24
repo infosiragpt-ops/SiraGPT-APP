@@ -1,9 +1,9 @@
 'use strict';
 
-// A voice, a song or a web page belongs to its chat, not to the page that
-// asked for it. The question and a running card are saved first, the request
-// is answered at once and the work goes on here, so closing the page changes
-// nothing. It is an ordinary task (same store, events, Stop, per-person limit
+// A voice, a song, a web page, a chart… belongs to its chat, not to the page
+// that asked for it. The question and a running card are saved first, the
+// request is answered at once and the work goes on here, so closing the page
+// changes nothing. It is an ordinary task (same store, events, Stop, per-person limit
 // and saved messages) with a single step and no agent loop.
 const crypto = require('node:crypto');
 const taskStore = require('./task-store');
@@ -18,6 +18,7 @@ const running = new Map(); // taskId -> { ended, interrupt(code) }
 // Why the server itself cuts a task short. Any other abort is the person's Stop.
 const CUTS = new Set(['E_TIMEOUT', 'E_SERVER_RESTART']);
 const interruption = (code) => Object.assign(new Error(code), { code });
+const database = () => require('../../config/database');
 
 /**
  * Save the question and its running card, answer 202 with the task and keep
@@ -25,7 +26,7 @@ const interruption = (code) => Object.assign(new Error(code), { code });
  * once) answers its own status and leaves nothing in the chat.
  *
  * @param {object} spec
- * @param {'speech'|'music'|'webdev'} spec.kind
+ * @param {string} spec.kind         one of the kinds of task-launch.js
  * @param {string} spec.chatId
  * @param {string} spec.goal         the question, saved as it was written
  * @param {string} [spec.questionId] an edited question that is already in the chat
@@ -34,11 +35,12 @@ const interruption = (code) => Object.assign(new Error(code), { code });
  * @param {string} [spec.model]
  * @param {number} spec.maxRuntimeMs
  * @param {() => Promise<{ refusal?: { status: number, body: object }, files?: object[], fileIds?: string[] }>} [spec.prepare]
- * @param {(signal: AbortSignal) => Promise<{ artifact?: object, reply?: string }>} spec.work
+ * @param {(signal: AbortSignal) => Promise<{ artifact?: object, reply?: string, files?: object[] }>} spec.work
+ *        artifact is shown in the card; files are drawn by the page with the reply
  * @param {(error: Error) => { code: string, reply?: string }} spec.explain
  * @param {(made: object, content: string) => Promise<void>} [spec.settle]  usage and chat title: once, only after a saved success
  */
-async function startDirectTask(req, res, spec, { db = require('../../config/database') } = {}) {
+async function startDirectTask(req, res, spec, { db = database() } = {}) {
   const tasks = require('../../routes/agent-task').INTERNAL;
   const userId = String(req.user.id);
   const send = ({ status, body }) => res.status(status).json(body);
@@ -81,7 +83,9 @@ async function startDirectTask(req, res, spec, { db = require('../../config/data
       { type: 'meta', taskId, goal: spec.goal.slice(0, 200), tools: [spec.tool] },
       { type: 'step_start', id: STEP, label: spec.labels[0], icon: 'thought' },
     ].reduce(tasks.reduceAgentState, tasks.initialAgentState());
-    const pair = await ensureTaskMessages(db, turn, { files: prepared.files, content: tasks.serializeAgentState(state) });
+    const pair = await ensureTaskMessages(db, turn, {
+      files: prepared.files, content: tasks.serializeAgentState(state), assistantMetadata: { kind: spec.kind },
+    });
     Object.assign(turn, { userMessageId: pair.user.id, assistantMessageId: pair.assistant.id });
     const controller = new AbortController();
     const task = tasks.createTaskRecord({
@@ -103,22 +107,23 @@ async function work({ db, tasks, spec, turn, pair, task, controller }) {
   let state = task.streamState;
 
   // Null when the chat no longer takes the reply (deleted, or its question edited meanwhile).
-  const save = (status, card, reply) => {
+  const save = (status, card, { reply, files } = {}) => {
     const content = reply || tasks.serializeAgentState(card);
     return saveTaskAnswer(db, turn, pair, {
       content, tokens: Math.ceil(content.length / 4),
-      metadata: { source: 'agent-task', taskId, status, displayGoal: turn.displayGoal, updatedAt: new Date().toISOString() },
+      ...(files?.length ? { files: JSON.stringify(files) } : {}),
+      metadata: { source: 'agent-task', kind: spec.kind, taskId, status, displayGoal: turn.displayGoal, updatedAt: new Date().toISOString() },
     }).then(() => content, (err) => {
       console.warn(`[direct-task] ${spec.kind} reply not saved:`, err?.message || err);
       return null;
     });
   };
-  const finish = async (status, events, { reply, stats } = {}) => {
+  const finish = async (status, events, { stats, ...answer } = {}) => {
     // The end is decided: a Stop that arrives while it is being saved changes nothing.
     task.cancelClaimed = true;
     // Saved before it is announced. A page that reads the chat as soon as the
     // task ends must find the reply there.
-    const content = await save(status, events.reduce(tasks.reduceAgentState, state), reply);
+    const content = await save(status, events.reduce(tasks.reduceAgentState, state), answer);
     for (const event of events) {
       state = tasks.reduceAgentState(state, event);
       tasks.appendTaskEvent(task, event, state);
@@ -190,4 +195,20 @@ async function closeDirectTasks({ graceMs = 3000 } = {}) {
   await ends();
 }
 
-module.exports = { startDirectTask, closeDirectTasks };
+/** What else a finished turn leaves behind, its messages being saved: the name and date of the chat, and the usage. */
+async function recordGeneratedTurn({ userId, chatId, prompt, content, model, files = [] }) {
+  const { deriveChatTitleFromPrompt, shouldUpgradePersistedChatTitle } = require('../chat-title');
+  const usageService = require('../usage-service');
+  const db = database();
+  const chat = await db.chat.findFirst({ where: { id: chatId, userId, deletedAt: null }, select: { title: true } });
+  if (chat) {
+    await db.chat.update({ where: { id: chatId }, data: {
+      updatedAt: new Date(),
+      title: shouldUpgradePersistedChatTitle(chat.title) ? deriveChatTitleFromPrompt(prompt, files) : chat.title,
+    } });
+  }
+  const tokens = usageService.calculateTextTokens(prompt, model) + usageService.calculateTextTokens(content, model);
+  await usageService.recordUsage(userId, model, tokens, tokens * 0.001);
+}
+
+module.exports = { startDirectTask, closeDirectTasks, recordGeneratedTurn };

@@ -41,7 +41,7 @@
  */
 
 const { run } = require('./agents/code-sandbox');
-const { clientForModel, completeStructured, publicGenerationError } = require('./ai/structured-generation');
+const { completeStructured } = require('./ai/structured-generation');
 
 const SYSTEM_PROMPT = `You are a senior data visualisation engineer for the siraGPT assistant.
 
@@ -154,7 +154,7 @@ function validateViz(value) {
 
 async function callLlm({ prompt, model, signal, clientOptions }) {
   return completeStructured({ prompt, model, signal, clientOptions, systemPrompt: SYSTEM_PROMPT,
-    temperature: 0.25, maxTokens: 4000, validate: validateViz });
+    temperature: 0.25, validate: validateViz });
 }
 
 // Minimal Python prelude — imports are the snippet's responsibility.
@@ -254,15 +254,11 @@ function buildArtefact({ parsed, renderedPng, renderStderr }) {
     default:
       file = { ...base, payload };
   }
-  const contentLines = [
-    `**${title || 'Visualización'}**`,
-    '',
-    explanation || '',
-  ];
+  const contentLines = [`**${title || 'Visualización'}**`, explanation];
   if (renderStderr && format === 'matplotlib' && !renderedPng) {
-    contentLines.push('', '_⚠ No fue posible renderizar la figura — ver detalles._');
+    contentLines.push('_⚠ No fue posible renderizar la figura — ver detalles._');
   }
-  return { content: contentLines.filter(Boolean).join('\n'), file };
+  return { content: contentLines.filter(Boolean).join('\n\n'), file };
 }
 
 async function generateViz({ prompt, model, signal, clientOptions }) {
@@ -281,33 +277,4 @@ async function generateViz({ prompt, model, signal, clientOptions }) {
   return { parsed, content, file, renderStderr };
 }
 
-// Streaming variant for the SSE route.
-async function* streamViz({ prompt, model, signal, clientOptions }) {
-  yield { type: 'stage', label: 'Analizando la solicitud', pct: 5 };
-  let parsed;
-  try {
-    yield { type: 'stage', label: 'Eligiendo renderizador', pct: 15 };
-    parsed = await callLlm({ prompt, model, signal, clientOptions });
-  } catch (err) {
-    yield { type: 'error', ...publicGenerationError(err, signal) };
-    return;
-  }
-  yield { type: 'stage', label: `Formato: ${parsed.format}`, pct: 40 };
-
-  let renderedPng = null;
-  let renderStderr = null;
-  if (parsed.format === 'matplotlib') {
-    yield { type: 'stage', label: 'Renderizando con matplotlib', pct: 60 };
-    const python = parsed.payload?.python;
-    if (python && python.trim()) {
-      const r = await renderMatplotlib(python);
-      if (r.ok) renderedPng = r.imageDataUrl;
-      else renderStderr = r.error || r.stderr;
-    }
-  }
-  yield { type: 'stage', label: 'Compilando artefacto', pct: 92 };
-  const { content, file } = buildArtefact({ parsed, renderedPng, renderStderr });
-  yield { type: 'final', content, file, format: parsed.format };
-}
-
-module.exports = { generateViz, streamViz, clientForModel };
+module.exports = { generateViz };

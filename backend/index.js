@@ -458,7 +458,6 @@ const researchLibraryRoutes = require('./src/routes/research-library');
 const apiProxyRoutes = require('./src/routes/api');
 const gmailRoutes = require('./src/routes/gmail');
 const spotifyRoutes = require('./src/routes/spotify');
-const figmaRoutes = require('./src/routes/figma');
 const agentComputerRoutes = require('./src/routes/agent-computer');
 const desktopRoutes = require('./src/routes/desktop');
 const {
@@ -1317,7 +1316,6 @@ app.use('/api/research-library', researchLibraryRoutes);
 app.use('/api/proxy', apiProxyRoutes);
 app.use('/api/gmail', gmailRoutes);
 app.use('/api/spotify', spotifyRoutes);
-app.use('/api/figma', figmaRoutes);
 app.use('/api/computer-use', computerUseRoutes);
 app.use('/api/agent-computer', agentComputerRoutes);
 app.use('/api/desktop', desktopRoutes.router);

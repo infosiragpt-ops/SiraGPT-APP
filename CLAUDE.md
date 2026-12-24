@@ -3901,3 +3901,26 @@ existía mientras la página que la pidió seguía abierta: cerrarla o recargar 
   petición de salida: cancela la tarea que devuelve. Sin modelo de voz o de música activo, el texto vuelve al cuadro.
 - Tests: `backend/tests/direct-task-http.test.js`, `tests/lib/cloud-task.test.ts`,
   `tests/components/queued-generation-attachments.test.tsx`, `e2e/chat-media-preview-players.spec.ts`.
+
+### Gráficos, cálculos, planos y mini apps (added 2026-12-24)
+
+Se hacían dentro de la petición de la página y solo con el texto del mensaje: «haz un gráfico con esos datos» salía con
+datos inventados y «cámbiale el color a rojo» no llegaba al gráfico.
+- **`agents/piece-task.js`** (`launchPiece('viz' | 'math' | 'plan' | 'artifact')`): una tarea del chat como las de arriba, en
+  `/api/viz/generate`, `/api/math/solve`, `/api/plan/generate` y `/api/artifact/generate`. Una pestaña anterior recibe 409
+  `page_outdated`. `/api/plan/generate` sin `chatId` sigue atendiendo a la página `/plan`.
+- **`chat-pieces.js`** (puro, también lo usa el navegador): el generador recibe la conversación (8 mensajes con sus
+  documentos, hasta 40.000 caracteres o un tercio de la ventana del modelo) y el JSON de lo que está a la vista. Un cambio
+  devuelve ese mismo JSON con solo lo pedido distinto. El chat también lee los datos de un gráfico cuando le preguntan por él.
+- **Qué quiere el mensaje**: lo decide el juez de imágenes (`POST /api/ai/intent/picture`). Junto a una pieza responde
+  también `change` o `another`; sin respuesta decide la regla (`ordersChange`). Una pregunta editada se lee con lo que había
+  antes de ella (`questionId` → `readChat({ before })`).
+- **«Reintentar»** hace la misma pieza y editar su pregunta la vuelve a leer: `metadata.kind` dice qué era, también si falló.
+- `completeStructured` ya no recibe `maxTokens`: 16.000, o el límite del modelo si es menor. Con 4.000, un modelo que piensa
+  dejaba el gráfico a medias.
+- La vista baja sola cuando llega lo hecho en la nube, salvo que la persona haya subido a leer.
+- Ya no existen `/api/ai/generate-chart` ni `/api/figma/*` (con `figma-service.js`): usaban siempre su propio modelo. Los
+  diagramas guardados con tipo `figma` se siguen viendo.
+- Tests: `backend/tests/{chat-pieces,direct-task-http,picture-judge,math-viz-generation}.test.js`,
+  `tests/lib/picture-intent.test.ts`, `tests/components/queued-generation-attachments.test.tsx`,
+  `e2e/chat-media-preview-players.spec.ts`.

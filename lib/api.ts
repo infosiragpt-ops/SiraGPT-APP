@@ -1,6 +1,6 @@
 // Frontend API client for backend integration
 import { readGenerateReplay, replayPosition, type GenerateReplay } from "./generate-replay"
-import { fetchResumeHeaders, streamSseJson, freshGenerateHeaders, clampDeepSeekModel } from "./sse-client"
+import { fetchResumeHeaders, freshGenerateHeaders, clampDeepSeekModel } from "./sse-client"
 import {
   GENERATE_STREAM_CONNECT_MS,
   GENERATE_STREAM_IDLE_MS,
@@ -347,10 +347,13 @@ export type SkillDetail = ChatSkillSummary & { body: string; enabled?: boolean }
 
 /**
  * What a message wants with a picture: a new one, a change of the one in view,
- * both a picture and words, words about it, or nothing to do with it.
+ * both a picture and words, words about it, or nothing to do with it. Beside a
+ * chart, a plan or an app: a change of that one, or another.
  */
-export type PictureIntent = "draw" | "edit" | "both" | "about" | "words"
-export type PictureVerdict = { kind: PictureIntent; pictureId?: string | null }
+export type PictureIntent = "draw" | "edit" | "both" | "about" | "words" | "change" | "another"
+/** What the chat draws from data: a chart or diagram, a floor plan, a mini app. */
+export type PieceKind = "viz" | "plan" | "artifact"
+export type PictureVerdict = { kind: PictureIntent; pictureId?: string | null; piece?: PieceKind }
 
 export type GenerateStreamRequest = { provider: string; model: string; prompt: string; chatId?: string; files?: string[], streamId: string, regenerate?: boolean, regenerationAttempt?: number, codingWorkspace?: boolean, workspaceMode?: "chat" | "coding", disableAgentic?: boolean, disableWebSearch?: boolean, codeReviewProjectId?: string, readingExcerpts?: true, enableWebGrounding?: boolean, webGroundingQuery?: string, webSearchMode?: string, reasoningEffort?: string, permission?: string, idempotencyKey?: string, mentionedApps?: string[], pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; pictureIntent?: string; skills?: string[]; timeZone?: string }
 
@@ -3871,7 +3874,7 @@ class ApiClient {
   }
   /** What a message wants with a picture, read by the model the person picked. Null when it did not answer. */
   async pictureIntent(
-    data: { prompt: string; provider: string; model: string; chatId?: string; repliedId?: string; attachedIds?: string[] },
+    data: { prompt: string; provider: string; model: string; chatId?: string; repliedId?: string; attachedIds?: string[]; questionId?: string },
     signal?: AbortSignal,
   ): Promise<PictureVerdict | null> {
     try {
@@ -5457,57 +5460,6 @@ class ApiClient {
     return res.blob();
   }
 
-  async generateChart(
-    data: { prompt: string; displayPrompt?: string; chatId?: string, fileId?: string },
-    options: { signal?: AbortSignal } = {},
-  ) {
-    return this.request('/ai/generate-chart', {
-      method: 'POST',
-      headers: { ...freshGenerateHeaders() },
-      body: JSON.stringify(data),
-      signal: options.signal,
-    });
-  }
-
-  async generateFigmaFlowchart(
-    data: { prompt: string; displayPrompt?: string; chatId?: string; conversationHistory?: any[] },
-    options: { signal?: AbortSignal } = {},
-  ) {
-    return this.request('/figma/generate_flowchart', {
-      headers: { ...freshGenerateHeaders() },
-      method: 'POST',
-      body: JSON.stringify(data),
-      signal: options.signal,
-    });
-  }
-
-  async generatePlan(data: { prompt: string; chatId?: string; model?: string }) {
-    return this.request('/plan/generate', {
-      method: 'POST',
-      headers: { ...freshGenerateHeaders() },
-      body: JSON.stringify({ ...data, model: clampDeepSeekModel(data.model) || data.model, provider: 'DeepSeek' }),
-    });
-  }
-
-  // SSE streamer for the plan generator. The server emits progress events
-  // so the chat can render live feedback instead of a silent spinner.
-  // Events: { type: 'stage'|'tokens'|'final'|'error', ... }
-  async solveMathStream(
-    data: { prompt: string; displayPrompt?: string; chatId?: string; model?: string },
-    onEvent: (ev: any) => void,
-    opts: { signal?: AbortSignal } = {},
-  ): Promise<void> {
-    return this._sseStream('/math/solve', data, onEvent, opts);
-  }
-
-  async generateVizStream(
-    data: { prompt: string; displayPrompt?: string; chatId?: string; model?: string },
-    onEvent: (ev: any) => void,
-    opts: { signal?: AbortSignal } = {},
-  ): Promise<void> {
-    return this._sseStream('/viz/generate', data, onEvent, opts);
-  }
-
   async generateDocStream(
     data: {
       prompt: string;
@@ -5561,73 +5513,27 @@ class ApiClient {
     });
   }
 
-  async generateArtifactStream(
-    data: { prompt: string; displayPrompt?: string; chatId?: string; model?: string },
-    onEvent: (ev: any) => void,
-    opts: { signal?: AbortSignal } = {},
-  ): Promise<void> {
-    return this._sseStream('/artifact/generate', data, onEvent, opts);
-  }
-
-  async generatePlanStream(
-    data: { prompt: string; displayPrompt?: string; chatId?: string; model?: string },
-    onEvent: (ev: any) => void,
-    opts: { signal?: AbortSignal } = {},
-  ): Promise<void> {
-    return this._sseStream('/plan/generate', data, onEvent, opts);
-  }
-
-  // Shared SSE reader for POST-body → event-stream endpoints. Extracted
-  // so the plan + math streamers share one implementation and any new
-  // streaming route (compute, agent-step, etc.) can reuse it.
-  async _sseStream(
-    path: string,
-    data: any,
-    onEvent: (ev: any) => void,
-    opts: { signal?: AbortSignal } = {},
-  ): Promise<void> {
-    let retriedAfterRefresh = false;
-    let res: Response;
-
-    while (true) {
-      const config = await this.prepareMutatingFetch({
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...freshGenerateHeaders(),
-        },
-        body: JSON.stringify({
-          ...data,
-          model: clampDeepSeekModel(data?.model) || data?.model,
-          provider: data?.provider,
-        }),
-        signal: opts.signal,
-      });
-      res = await this.authenticatedFetch(`${this.baseURL}${path}`, config);
-
-      // A gateway error can follow a completed mutation. Never issue a
-      // fresh generation after an ambiguous acknowledgement.
-      if (res.ok) break;
-
-      if (res.status === 401 && !retriedAfterRefresh && !isCredentialHandshake(path, 'POST')) {
-        retriedAfterRefresh = true;
-        const refreshed = await this._tryRefresh();
-        if (refreshed) continue;
-      }
-
-      let msg = `HTTP ${res.status}`;
-      try { const j = await res.json(); msg = j.error || msg; } catch {}
-      throw new Error(msg);
-    }
-
-    if (!res.body) throw new Error('Stream body missing');
-    for await (const event of streamSseJson(res.body, {
-      signal: opts.signal, stopOnDoneMessage: true, flushAtEof: true, cancelOnReturn: true,
-      onMalformedMessage() { throw new Error("La respuesta llegó incompleta."); },
-    })) {
-      if (opts.signal?.aborted) break;
-      onEvent(event);
-    }
+  /**
+   * A chart or diagram, a calculation, a floor plan or a mini app: the server
+   * makes it as a task of the chat, with the conversation in view and the
+   * model the person chose, and answers at once with its receipt.
+   */
+  async makePiece(kind: PieceKind | "math", data: {
+    prompt: string;
+    chatId: string;
+    provider?: string;
+    model?: string;
+    regenerate?: boolean;
+    /** With regenerate: the question, already in the chat. */
+    userMessageId?: string;
+  }): Promise<{ content?: string }> {
+    return this.request(kind === 'math' ? '/math/solve' : `/${kind}/generate`, {
+      method: 'POST',
+      headers: { ...freshGenerateHeaders() },
+      body: JSON.stringify({ ...pinGenerateRequest({ ...data, model: clampDeepSeekModel(data.model) || data.model }), background: true }),
+      // Repeating it is safe: the same key gets the same task.
+      maxRetries: 1,
+    });
   }
 
   // The server makes the page as a task of the chat, with the model the

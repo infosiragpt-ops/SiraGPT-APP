@@ -2,9 +2,9 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { solveMath, streamSolve } = require('../src/services/math-solver');
-const { generateViz, streamViz } = require('../src/services/viz-generator');
-const { parseStructuredObject, clientForModel } = require('../src/services/ai/structured-generation');
+const { solveMath } = require('../src/services/math-solver');
+const { generateViz } = require('../src/services/viz-generator');
+const { parseStructuredObject, clientForModel, publicGenerationError } = require('../src/services/ai/structured-generation');
 
 const math = { topic: 'algebra', explanation: 'Sumamos 2 y 3.', python: '', answer_latex: '5' };
 const viz = { format: 'chartjs', title: 'Datos proporcionados', explanation: 'Valores originales.', payload: {
@@ -76,6 +76,9 @@ test('math and viz stop when the selected connection is absent even if another k
   }
 });
 
+// What the person is told when it fails.
+const toldFailure = (run, request) => run(request).then(() => assert.fail('it did not fail'), (error) => publicGenerationError(error, request.signal));
+
 test('balanced extraction preserves escaped strings and data with trailing prose/braces', async () => {
   const expected = { ...viz, explanation: 'Texto con llave } y comilla " sin alterar valores.' };
   const mock = wire('```json\n' + JSON.stringify(expected) + '\n```\nNota adicional: {usar datos originales}.');
@@ -87,14 +90,12 @@ test('balanced extraction preserves escaped strings and data with trailing prose
 test('invalid Chart.js callback remains data, is never evaluated or retried, and yields a safe error', async () => {
   const malformed = '{"format":"chartjs","title":"Ventas","explanation":"Datos","payload":{"config":{"options":{"plugins":{"tooltip":{"callbacks":{"label":function(co){globalThis.__vizExecuted=true;return co;}}}}}}}}';
   const mock = wire(malformed);
-  const events = [];
-  for await (const event of streamViz({ prompt: 'Gráfica', model: 'grok-4.7', clientOptions: mock.clientOptions })) events.push(event);
+  const said = await toldFailure(generateViz, { prompt: 'Gráfica', model: 'grok-4.7', clientOptions: mock.clientOptions });
   assert.equal(mock.requests.length, 1);
   assert.equal(globalThis.__vizExecuted, undefined);
-  assert.equal(events.at(-1).code, 'E_CONTENT');
-  assert.match(events.at(-1).error, /formato inválido.*Inténtalo/);
-  assert.doesNotMatch(JSON.stringify(events), /function\(co|grok|api\.x\.ai|JSON parse/);
-  assert.equal(events.some((event) => event.type === 'final'), false);
+  assert.equal(said.code, 'E_CONTENT');
+  assert.match(said.error, /formato inválido.*Inténtalo/);
+  assert.doesNotMatch(JSON.stringify(said), /function\(co|grok|api\.x\.ai|JSON parse/);
   assert.match(mock.requests[0].body.messages[0].content, /Never include JavaScript functions/);
 });
 
@@ -107,16 +108,14 @@ test('incomplete JSON and invalid artifact shapes never produce a success', asyn
   assert.throws(() => parseStructuredObject('{"data":[1,2]'), (e) => e.code === 'E_CONTENT');
 });
 
-test('provider failures are not retried or exposed verbatim in math/viz events', async () => {
-  for (const stream of [streamSolve, streamViz]) {
+test('provider failures are not retried or exposed verbatim', async () => {
+  for (const run of [solveMath, generateViz]) {
     for (const status of [400, 402, 404, 429, 500]) {
       const mock = wire('raw provider detail sk-secret-not-real Bearer sensitive', { status });
-      const events = [];
-      for await (const event of stream({ prompt: 'Ejemplo', model: 'grok-4.7', clientOptions: mock.clientOptions })) events.push(event);
+      const said = await toldFailure(run, { prompt: 'Ejemplo', model: 'grok-4.7', clientOptions: mock.clientOptions });
       assert.equal(mock.requests.length, 1, `status ${status}`);
-      assert.equal(events.at(-1).type, 'error');
-      assert.ok(['E_PROVIDER', 'E_QUOTA'].includes(events.at(-1).code));
-      assert.doesNotMatch(JSON.stringify(events), /raw provider|sk-secret|Bearer|grok|OpenAI|xAI/);
+      assert.ok(['E_PROVIDER', 'E_QUOTA'].includes(said.code));
+      assert.doesNotMatch(JSON.stringify(said), /raw provider|sk-secret|Bearer|grok|OpenAI|xAI/);
     }
   }
 });
@@ -165,10 +164,9 @@ test('cancellation and token truncation never deliver a partial chart or start a
   const controller = new AbortController();
   controller.abort();
   const mock = wire(JSON.stringify(viz));
-  const events = [];
-  for await (const event of streamViz({ prompt: 'Gráfica', model: 'grok-4.7', signal: controller.signal, clientOptions: mock.clientOptions })) events.push(event);
+  const said = await toldFailure(generateViz, { prompt: 'Gráfica', model: 'grok-4.7', signal: controller.signal, clientOptions: mock.clientOptions });
   assert.equal(mock.requests.length, 0);
-  assert.equal(events.at(-1).code, 'E_CANCELLED');
+  assert.equal(said.code, 'E_CANCELLED');
   const truncated = wire(JSON.stringify(viz), { finishReason: 'length' });
   await assert.rejects(generateViz({ prompt: 'Gráfica', model: 'grok-4.7', clientOptions: truncated.clientOptions }), (e) => e.code === 'E_CONTENT');
   assert.equal(truncated.requests.length, 1);

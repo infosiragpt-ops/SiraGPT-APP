@@ -93,3 +93,39 @@ test('no answer, a sentence or two words leave the decision to the rule', async 
     assert.equal(readWord(reply, all), word, reply);
   }
 });
+
+const CHART = { role: 'ASSISTANT', content: '**Ventas**', files: json([{ type: 'viz', format: 'mermaid', title: 'Ventas por mes', code: 'graph TD' }]) };
+
+test('beside a chart the model says whether to change it, make another, or answer', async () => {
+  for (const [reply, kind] of [['CHANGE', 'change'], ['ANOTHER', 'another'], ['DRAW', 'draw'], ['TEXT', 'words']]) {
+    const { verdict, asked } = await turn('cámbiale el color a rojo', { messages: [CHART], reply });
+    assert.deepEqual(verdict, { kind, pictureId: null, piece: 'viz' });
+    assert.match(asked.user, /In view, in the last message: a chart or diagram «Ventas por mes», made by the assistant/);
+    assert.match(asked.user, /Assistant: \[a chart or diagram «Ventas por mes»\]/);
+    assert.match(asked.user, /One word \(CHANGE, ANOTHER, DRAW, BOTH, TEXT\):$/);
+    // The two rules never say opposite things about a chart.
+    assert.match(asked.system, /floor plan are not pictures either: they are CHANGE or ANOTHER\./);
+  }
+  assert.equal((await turn('cámbiale el color a rojo', { messages: [CHART], reply: 'EDIT' })).verdict, null);
+  // A question is never an order to draw.
+  const question = await turn('¿qué mes vendió más?', { messages: [CHART], reply: 'TEXT' });
+  assert.match(question.asked.user, /One word \(CHANGE, ANOTHER, TEXT\):$/);
+  assert.equal((await turn('gracias', { messages: [CHART] })).asked, null);
+});
+
+test('the newest of the two is in view: the picture or the chart', async () => {
+  assert.equal((await turn('ahora en azul', { messages: [DREW, CHART], reply: 'EDIT' })).verdict.pictureId, 'poster');
+  assert.equal((await turn('ahora en azul', { messages: [CHART, DREW], reply: 'CHANGE' })).verdict.piece, 'viz');
+  // A picture attached, or replied to, is what the message is about; so is a new document.
+  assert.doesNotMatch((await turn('ahora en azul', { messages: [CHART], attachedIds: ['exercise'] })).asked.user, /CHANGE/);
+  assert.doesNotMatch((await turn('ahora en azul', { messages: [CHART, DREW], repliedId: 'poster' })).asked.user, /CHANGE/);
+  assert.equal((await turn('ahora con estos', { messages: [CHART], attachedIds: ['report'], reply: 'CHANGE' })).verdict, null);
+});
+
+test('an edited question is read with what came before it', async () => {
+  const query = [];
+  const prisma = { chat: { findFirst: async () => ({ id: 'c1' }) }, message: { findMany: async (given) => { query.push(given); return []; } }, file: { findMany: async () => [] } };
+  await judgePicture({ prisma, userId: 'u1', chatId: 'c1', prompt: 'dibuja algo', questionId: 'm7', ask: async () => 'TEXT' });
+  await judgePicture({ prisma, userId: 'u1', chatId: 'c1', prompt: 'dibuja algo', ask: async () => 'TEXT' });
+  assert.deepEqual(query.map(({ cursor, skip }) => [cursor, skip]), [[{ id: 'm7' }, 1], [undefined, undefined]]);
+});
