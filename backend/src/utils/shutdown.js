@@ -49,6 +49,7 @@ const PRODUCTION_SHUTDOWN_ORDER = Object.freeze([
   'realtime_ws_close',
   'computer_use_ws_close',
   'http_server_close',
+  'document_creations_close',
   'drain_inflight_requests',
   'write_behind_cache_flush',
   'bullmq_workers_close',

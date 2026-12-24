@@ -12,13 +12,13 @@ export const receipt = "/api/chats/workspace-chat/document-edit/receipt"
 export const halt = "/api/ai/stop-stream"
 export const mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 type Event = { port?: number; source?: string; editing?: boolean; path?: string; status?: number; snapshot?: boolean
-  localFormula?: boolean; localSlideText?: boolean; modelClient?: boolean
+  localFormula?: boolean; localSlideText?: boolean; modelClient?: boolean; creating?: boolean; aborted?: boolean
   counts?: Record<string, number>; rows?: Record<string, unknown>[]; fileIds?: string[] }
 type Call = { path: string; method: string; key?: string; body?: Record<string, unknown> }
 
 export const pdf = require("../../backend/tests/helpers/synthetic-pdf.cjs") as { prompt: string; assertMarked: (bytes: Buffer) => Promise<void> }
 
-export async function connect(page: Page, info: TestInfo, format: "docx" | "pdf" | "xlsx" | "pptx" | "repeated-word" = "docx", instruction = prompt) {
+export async function connect(page: Page, info: TestInfo, format: "docx" | "pdf" | "xlsx" | "pptx" | "repeated-word" | "create" = "docx", instruction = prompt) {
   const uploadName = format === "pptx" ? "Ciudades.pptx" : format === "xlsx" ? "Ventas.xlsx" : format === "pdf" ? "Ventas.pdf" : filename
   const uploadType = format === "xlsx" ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     : format === "pptx" ? "application/vnd.openxmlformats-officedocument.presentationml.presentation"
@@ -47,7 +47,7 @@ export async function connect(page: Page, info: TestInfo, format: "docx" | "pdf"
     expect(ready.port).toBeGreaterThan(1)
     const original = Buffer.from(ready.source, "base64")
     const host = "http://127.0.0.1:" + ready.port
-    const local = /\/(?:api\/(?:files\/(?:upload|processing-status|[\w-]+\/(?:original|processing-status|render))|agent\/artifact\/[a-f0-9]{16}|ai\/(?:document-edit|stop-stream)|chats\/workspace-chat(?:\/(?:pending-stream|document-edit\/receipt))?)|(?:api\/)?uploads\/owner\/[\w-]+\.(?:docx|pdf|xlsx|pptx))(?:\?.*)?$/
+    const local = /\/(?:api\/(?:files\/(?:upload|processing-status|[\w-]+\/(?:original|processing-status|render))|agent\/artifact\/[a-f0-9]{16}|ai\/(?:document-edit|stop-stream)|doc\/(?:generate|receipt)|chats\/workspace-chat(?:\/(?:pending-stream|document-edit\/receipt))?)|(?:api\/)?uploads\/owner\/[\w-]+\.(?:docx|pdf|xlsx|pptx))(?:\?.*)?$/
     // Delay only the progress responses. The real multipart upload, parser and
     // status handlers still run on loopback, including the batch fallback.
     let releaseStatus!: () => void
@@ -56,7 +56,7 @@ export async function connect(page: Page, info: TestInfo, format: "docx" | "pdf"
       const req = route.request()
       const { hostname, pathname, search } = new URL(req.url())
       if (!["127.0.0.1","localhost"].includes(hostname)) return route.abort()
-      const body = req.method() === "POST" && pathname.startsWith("/api/ai/") ? req.postDataJSON() : undefined
+      const body = req.method() === "POST" && /^\/api\/(?:ai|doc)\//.test(pathname) ? req.postDataJSON() : undefined
       calls.push({ path: pathname, method: req.method(), key: req.headers()["idempotency-key"], body })
       if (format === "pdf" && pathname.endsWith("/processing-status")) await statusGate
       return route.continue({ url: host + pathname + search, headers: { ...req.headers(), "x-sira-fixture": "loopback" } })

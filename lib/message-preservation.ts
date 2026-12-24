@@ -179,6 +179,10 @@ const shouldPreserveLocalAssistantContent = (incomingContent: unknown, localCont
   return !hasText(incomingText) || localText.length > incomingText.length;
 };
 
+// A document reply is saved whole and once. A longer local notice about a
+// lost connection is never the better copy.
+const isSavedDocument = (message: ChatMessageLike) => parseTurnMetadata(message.metadata).documentResult != null;
+
 const hasFiles = (value: unknown) => {
   if (Array.isArray(value)) return value.length > 0;
   if (typeof value !== 'string') return false;
@@ -322,7 +326,7 @@ export function mergeMessagesPreservingUserContent<TMessage extends ChatMessageL
       const next: TMessage = { ...incoming };
       const incomingText = asText(next.content);
       const localText = asText(localMatch.content);
-      if (shouldPreserveLocalAssistantContent(incomingText, localText)) {
+      if (!isSavedDocument(next) && shouldPreserveLocalAssistantContent(incomingText, localText)) {
         next.content = localText as TMessage['content'];
       }
       if (!(next as { model?: unknown }).model && (localMatch as { model?: unknown }).model) {
@@ -872,7 +876,7 @@ export function preserveOrphanAssistantMessages<TMessage extends ChatMessageLike
       const incomingText = asText(m.content);
       const localText = asText(localVersion.content);
       // If the local version has substantially more content, use it.
-      if (shouldPreserveLocalAssistantContent(incomingText, localText)) {
+      if (!isSavedDocument(m) && shouldPreserveLocalAssistantContent(incomingText, localText)) {
         patched = true;
         return { ...m, content: localText as TMessage['content'] };
       }

@@ -9,6 +9,7 @@ export interface DocumentEditStep {
 }
 
 export const DOCUMENT_EDIT_STOPPED = "Edición detenida. El documento original no se modificó."
+export const DOCUMENT_CREATION_STOPPED = "Creación detenida. No se entregó ningún archivo."
 
 export function documentEditTaskState(steps: DocumentEditStep[], done: boolean, error?: string): string {
   return "```agent-task-state\n" + JSON.stringify({

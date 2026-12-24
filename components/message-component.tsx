@@ -3414,6 +3414,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                 budgetMs={documentEditMeta?.budgetMs ?? null}
                                 stopping={Boolean(documentEditMeta?.stopping)}
                                 recovered={Boolean(documentEditMeta?.recovered)}
+                                creates={Boolean(documentEditMeta?.creates)}
                                 omittedCount={activityOmittedCount}
                                 samplesMs={documentEditMeta?.samplesMs}
                             />
@@ -3452,6 +3453,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                 budgetMs={documentEditMeta?.budgetMs ?? null}
                                 stopping={Boolean(documentEditMeta?.stopping)}
                                 recovered={Boolean(documentEditMeta?.recovered)}
+                                creates={Boolean(documentEditMeta?.creates)}
                                 omittedCount={activityOmittedCount}
                                 samplesMs={documentEditMeta?.samplesMs}
                             />

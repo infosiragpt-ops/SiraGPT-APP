@@ -3,6 +3,7 @@
 // Real Express routes over HTTP, no provider, user account or database access.
 // The store double models atomic commit/rollback, not PostgreSQL isolation.
 const express = require('express');
+const { matchesMessage } = require('./document-turn-store');
 const path = require('node:path');
 const src = path.join(__dirname, '..', '..', 'src');
 const article = { title: 'Investigación solar de prueba', source: 'índice', year: 2025, url: 'https://papers.example.org/solar' };
@@ -32,13 +33,22 @@ function researchApp(report = () => {}) {
     async updateMany({ where }) {
       return { count: Number(Boolean(await chat.findFirst({ where }))) };
     },
+    async update() { return {}; },
   };
+  const owns = (id, userId) => {
+    const row = chats.get(id);
+    return Boolean(row) && !row.deletedAt && (!userId || row.userId === userId);
+  };
+  const $queryRaw = async (sql, id, userId) => (owns(id, userId) ? [{ id }] : []);
   function message(store) {
+    const found = where => store.filter(row => matchesMessage(row, where, owns));
     return {
-      async findFirst({ where }) { return store.find(row => match(row, where)) || null; },
-      async findUnique({ where }) { return store.find(row => match(row, where)) || null; },
-      async findMany({ where }) {
-        return store.filter(row => where.id.in.includes(row.id) && row.chatId === where.chatId).reverse();
+      async findFirst({ where }) { return found(where)[0] || null; },
+      async findUnique({ where }) { return found(where)[0] || null; },
+      async findMany({ where }) { return found(where).reverse(); },
+      async update({ where, data }) {
+        const at = store.indexOf(found(where)[0]);
+        return store[at] = { ...store[at], ...data };
       },
       async create({ data }) {
         if (control.failAssistant && data.role === 'ASSISTANT') throw new Error('private-rollback-error');
@@ -50,11 +60,12 @@ function researchApp(report = () => {}) {
     };
   }
   const db = {
-    message: message(rows), chat,
+    message: message(rows), chat, $queryRaw,
     async $transaction(callback) {
       const pending = rows.slice();
-      const response = await callback({ message: message(pending), chat });
-      if (control.beforeCommit) await control.beforeCommit();
+      const response = await callback({ message: message(pending), chat, $queryRaw });
+      // Hold the reply, never the question that a new document saves first.
+      if (control.beforeCommit && pending.length > rows.length && pending.at(-1).role === 'ASSISTANT') await control.beforeCommit();
       rows.splice(0, rows.length, ...pending);
       report({ committed: rows.map(({ role, chatId, content, id, metadata, timestamp, files, agentMetadata }) => ({
         id, role, chatId, content, timestamp, metadata,

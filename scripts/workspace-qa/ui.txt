@@ -39,6 +39,7 @@ document-atlassian.spec.ts
 document-attachment-copy.spec.ts
 document-background-edit.spec.ts
 document-choices.spec.ts
+document-creation-cloud.spec.ts
 document-edit-aggregates.spec.ts
 document-edit-comments.spec.ts
 document-edit-notes.spec.ts

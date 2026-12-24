@@ -36,6 +36,8 @@ const {
 } = require('../services/document-operation-idempotency');
 const { researchConversationContext } = require('../services/agent-runner/conversation-context');
 const { documentChatTurn } = require('../services/document-chat-turn');
+const { readCreation, claimCreation, trackCreation } = require('../services/document-creation-turn');
+const { normalizeTurnIdentifier } = require('../utils/turn-identifier');
 const { documentArtifactSet } = require('../services/document-artifact-reference');
 const { buildPublicStreamError } = require('../services/observability/public-stream-error');
 const { createActivityTraceCollector, createArtifactThumbSaver } = require('../services/agent-runner/activity-trace');
@@ -81,6 +83,15 @@ async function loadReferenceFiles(fileIds, userId) {
     filename: file.filename,
     path: file.path,
     extractedText: String(file.extractedText || '').slice(0, 12_000),
+  }));
+}
+
+// The question keeps only the files sent with it, never those of an earlier turn.
+async function questionFiles(req) {
+  const own = new Set(Array.isArray(req.body.attachmentIds) ? req.body.attachmentIds : []);
+  const ids = normalizeRequestedFileIds(req.body).filter(id => own.has(id));
+  return (await loadReferenceFiles(ids, req.user.id)).map(({ id, originalName, mimeType, size }) => ({
+    id, name: originalName, originalName, type: mimeType, mimeType, size,
   }));
 }
 
@@ -176,6 +187,13 @@ function resolveDocumentIdempotencyKey(req) {
   return { bodyKey, headerKey, key: bodyKey || headerKey || null };
 }
 
+// A page that names its stream can come back for the document, so its request
+// outlives the socket. An older tab sends no streamId and keeps the page-bound
+// turn until it reloads.
+function namedStream(req) {
+  return req.body?.chatId && resolveDocumentIdempotencyKey(req).key ? normalizeTurnIdentifier(req.body.streamId) : null;
+}
+
 function replayFrame(operation) {
   if (operation.outcome === 'replay_error') {
     const message = operation.result.content;
@@ -251,9 +269,11 @@ async function prepareDocumentReplay(req, res, next) {
   const release = async () => {
     if (operation?.outcome === 'acquired') await operation.fail().catch(() => {});
   };
+  const who = { userId: req.user.id, chatId: req.body.chatId, idempotencyKey: key };
+  const gone = () => res.destroyed && !namedStream(req);
   try {
-    const saved = await turn.inspect();
-    if (res.destroyed) return;
+    const saved = await readCreation(prisma, who, req.body) || await turn.inspect();
+    if (gone()) return;
     if (saved) return respondDocumentOperationOutcome(req, res, saved);
     const research = normalizeResearchArtifactInput(req.body);
     const structured = req.body.researchExport !== undefined;
@@ -269,12 +289,12 @@ async function prepareDocumentReplay(req, res, next) {
     operation = await beginDocumentOperation({
       userId: req.user.id, route: 'doc.generate', key, body: req.body,
     });
-    if (res.destroyed) return release();
+    if (gone()) return release();
     if (key && req.body.chatId && (operation.outcome === 'acquired' || operation.outcome === 'replay')) {
       // An earlier writer may have completed between the DB read and the
       // claim. Never reconstruct a removed message from a stale cache entry.
-      const concurrent = await turn.inspect();
-      if (res.destroyed) return release();
+      const concurrent = await readCreation(prisma, who, req.body) || await turn.inspect();
+      if (gone()) return release();
       if (concurrent || operation.outcome === 'replay') {
         await release();
         return respondDocumentOperationOutcome(req, res, concurrent || { outcome: 'conflict' });
@@ -306,8 +326,12 @@ router.get('/receipt', async (req, res, next) => {
   if (!chatId || chatId.length > 200 || !key) return res.status(400).json({ code: 'INVALID_DOCUMENT_RECEIPT' });
   try {
     const reader = documentChatTurn({ prisma, userId: req.user.id, key, body: { chatId }, lookup: true });
-    const receipt = await reader.inspect();
+    const receipt = await readCreation(prisma, { userId: req.user.id, chatId, idempotencyKey: key }) || await reader.inspect();
     if (res.destroyed) return;
+    // Still being made: the page keeps waiting and shows the same steps.
+    if (receipt?.outcome === 'in_progress') {
+      return res.status(202).json({ code: 'DOCUMENT_RECEIPT_UNCONFIRMED', ...receipt.progress });
+    }
     if (!receipt) return res.status(202).json({ code: 'DOCUMENT_RECEIPT_UNCONFIRMED' });
     if (receipt.outcome === 'unavailable') return res.status(404).json({ code: 'CHAT_NOT_FOUND' });
     if (!['replay', 'replay_error'].includes(receipt.outcome)) {
@@ -343,7 +367,10 @@ router.post(
     body('researchSources.*.title').isString().trim().isLength({ min: 1, max: 320 }),
     body('researchSources.*.abstract').optional({ nullable: true }).isString().isLength({ max: 6000 }),
     body('researchSources.*.doi').optional({ nullable: true }).isString().isLength({ max: 220 }),
+    body('attachmentIds').optional().isArray({ max: MAX_SIMULTANEOUS_DOCUMENTS }),
+    body('attachmentIds.*').optional().isString().trim().isLength({ min: 1, max: 120 }),
     body('idempotencyKey').optional().isString().trim().isLength({ min: 1, max: 200 }),
+    body('streamId').optional().isString().trim().isLength({ min: 1, max: 200 }),
     // Agent Skills picked in the composer («+ → Skills»): up to 3 names.
     body('skills').optional().isArray({ max: 3 }),
     body('skills.*').optional().isString().isLength({ min: 1, max: 64 }),
@@ -353,8 +380,27 @@ router.post(
   async (req, res) => {
     const operation = req.documentOperation;
     res.off('close', req.releaseDocumentAdmission);
-    if (res.destroyed || res.writableEnded) return req.releaseDocumentAdmission();
-    if (req.body.chatId && operation.outcome === 'acquired') {
+    const { chatId } = req.body;
+    const prompt = req.body.prompt.trim();
+    const displayPrompt = (req.body.displayPrompt || prompt).trim();
+    const streamId = namedStream(req);
+    if (!streamId && (res.destroyed || res.writableEnded)) return req.releaseDocumentAdmission();
+    let question = null;
+    if (streamId) {
+      // The question enters the chat before the work starts. From here the
+      // document belongs to the chat: closing the page does not end it.
+      const claim = await claimCreation(prisma, {
+        userId: req.user.id, chatId, idempotencyKey: operation.key, streamId, body: req.body, question: displayPrompt,
+        attachments: await questionFiles(req).catch(() => []),
+      }).catch(() => ({ status: 503, body: { code: 'DOCUMENT_RESERVATION_FAILED', retryable: false } }));
+      if (!claim.turn) {
+        await req.releaseDocumentAdmission();
+        if (claim.status) return res.status(claim.status).json(claim.body);
+        return respondDocumentOperationOutcome(req, res, await readCreation(prisma,
+          { userId: req.user.id, chatId, idempotencyKey: operation.key }) || { outcome: 'conflict' });
+      }
+      question = claim.turn;
+    } else if (chatId && operation.outcome === 'acquired') {
       const ready = await operation.sealForDispatch().catch(() => false);
       if (!ready || res.destroyed || res.writableEnded) {
         await req.releaseDocumentAdmission();
@@ -363,9 +409,6 @@ router.post(
       }
     }
 
-    const prompt = req.body.prompt.trim();
-    const displayPrompt = (req.body.displayPrompt || prompt).trim();
-    const { chatId } = req.body;
     // Turn failure tracker (Admin → Logs → «Fallos de respuesta»).
     const __docGenTurnTap = require('../services/observability/turn-failures').beginTurn(req, res, {
       route: 'doc-generate',
@@ -382,8 +425,12 @@ router.post(
     res.flushHeaders();
     const controller = new AbortController();
     const send = (obj) => {
-      if (res.destroyed || res.writableEnded) return;
-      try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch { controller.abort(); }
+      if (res.destroyed || res.writableEnded) {
+        // Nobody reads it here, but Admin → Logs still counts how the turn ended.
+        if (creation) __docGenTurnTap?.observeFrame(obj);
+        return;
+      }
+      try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch { if (!creation) controller.abort(); }
     };
     // One timeline per turn (edición milimétrica): the runner's stage v2 rows
     // (callId, phrase, detail, thumbnails) reach the chat and are stored with
@@ -391,17 +438,21 @@ router.post(
     const docTrace = createActivityTraceCollector({
       saveThumb: createArtifactThumbSaver({ userId: req.user.id }),
     });
+    const creation = question && trackCreation(prisma, question, { controller, trace: docTrace });
     let clientGone = false;
     res.on('close', () => {
       if (!res.writableEnded) {
-        clientGone = true;
         clearInterval(heartbeat);
+        // The question is in the chat: the work goes on and is answered there.
+        if (creation) return;
+        clientGone = true;
         controller.abort();
       }
     });
     const heartbeat = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 15_000);
     heartbeat.unref?.();
 
+    if (creation) send(creation.start);
     send({ type: 'stage', label: 'Preparando generador', pct: 1 });
 
     let content = null, file = null, format = null, errorMsg = null, publicError = null;
@@ -512,6 +563,7 @@ router.post(
             onStage: (ev) => {
               const frame = { ...ev, type: 'stage', label: ev.label || 'Agente trabajando' };
               docTrace.push(frame);
+              creation?.advanced();
               send(frame);
             },
           });
@@ -651,7 +703,7 @@ router.post(
               errorMsg = publicError.message;
               continue;
             }
-            if (ev.type === 'stage' && ev.stageId) docTrace.push(ev);
+            if (ev.type === 'stage' && ev.stageId) { docTrace.push(ev); creation?.advanced(); }
             send(ev);
           }
         }
@@ -665,22 +717,38 @@ router.post(
     clearInterval(heartbeat);
 
     try {
-      if (controller.signal.aborted || res.destroyed) return;
+      if (!creation && (controller.signal.aborted || res.destroyed)) return;
+      const cut = creation?.cut();
+      if (cut) {
+        content = null; file = null;
+        errorMsg = cut.message;
+        publicError = { code: 'document_generation_failed', reason: cut.code, message: cut.message, error: cut.message, retryable: false };
+      }
       const success = Boolean(content && file && (file.url || file.dataUrl || file.downloadUrl));
       if (success) send({ type: 'stage', label: 'Guardando en la conversación', pct: 98 });
       const reason = errorMsg || 'resultado vacío';
-      const body = success ? content : 'No pude generar el documento. ' + reason;
+      const body = success ? content : cut ? reason : 'No pude generar el documento. ' + reason;
       let assistantMessage = null;
       let persistenceError = null;
       if (chatId) {
         try {
-          assistantMessage = await req.documentTurn.persist({
-            content: body, file: success ? file : null, format,
-            signal: controller.signal, agentMetadata: docTrace.toMetadata(), documentInput,
-            ...(success ? delivery : {}),
-          });
+          if (creation) {
+            const saved = await creation.save({
+              content: body, files: success ? delivery.files || [file] : [], format, partial: success && delivery.partial === true,
+              code: success ? null : cut?.code || 'FAILED', agentMetadata: docTrace.toMetadata(), documentInput,
+            });
+            // Stop, another process or a restart can answer first. Show the reply the chat has.
+            if (saved.result.content !== body) return send(replayFrame(saved));
+            assistantMessage = saved.result.assistantMessage;
+          } else {
+            assistantMessage = await req.documentTurn.persist({
+              content: body, file: success ? file : null, format,
+              signal: controller.signal, agentMetadata: docTrace.toMetadata(), documentInput,
+              ...(success ? delivery : {}),
+            });
+          }
         } catch (error) {
-          if (controller.signal.aborted || res.destroyed) return;
+          if (!creation && (controller.signal.aborted || res.destroyed)) return;
           if (error?.documentOutcome) {
             const prior = error.documentOutcome;
             if (prior.outcome === 'replay' || prior.outcome === 'replay_error') send(replayFrame(prior));
@@ -712,6 +780,7 @@ router.post(
     } finally {
       // Completed claims are already settled. A rolled-back or aborted
       // chat producer keeps only a marker, never a fabricated receipt.
+      creation?.release();
       await req.releaseDocumentAdmission();
       if (__docGenTurnTap) {
         require('../services/observability/turn-failures').finishTurn(__docGenTurnTap, {

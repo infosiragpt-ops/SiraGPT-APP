@@ -1,11 +1,13 @@
 import { authSessionSignal } from "./authenticated-fetch"
-import { hasDocumentDownload, interruptible } from "./document-stream"
+import { OUTAGE_READS, hasDocumentDownload, interruptible } from "./document-stream"
 import { freshGenerateHeaders, streamSseJson } from "./sse-client"
 
 export type EditIdentity = { chatId: string; streamId: string; idempotencyKey: string }
 type Pair = { chatId: string; streamId: string; userMessageId: string; assistantMessageId: string }
 type Trace = { activityTrace: unknown[] }
-type Active = Pair & { type: "active"; stopping: boolean; startedAt: number; elapsedMs: number; budgetMs: number; trace?: Trace }
+type Active = Pair & { type: "active"; stopping: boolean; startedAt: number; elapsedMs: number; budgetMs: number; trace?: Trace
+  /** A new document, not an edit of an existing one. */
+  creates?: boolean }
 export type PendingDocumentEdit = Active & EditIdentity
 type Completed = {
   type: "done"; chatId: string; ok: boolean; code?: string; content: string; files: unknown[]
@@ -30,8 +32,9 @@ const token = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z
 const questionId = (id: unknown): id is string => typeof id === "string" && /^deu[a-f0-9]{64}$/.test(id)
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
 const cancelled = () => new DOMException("Cancelado", "AbortError")
-function unknownResult() {
-  return Object.assign(new Error("No pude confirmar la edición. Revisa el historial antes de volver a enviarla."), {
+function unknownResult(creates?: boolean) {
+  return Object.assign(new Error(creates ? "No pude confirmar el documento. Revisa el historial antes de volver a pedirlo."
+    : "No pude confirmar la edición. Revisa el historial antes de volver a enviarla."), {
     code: "DOCUMENT_EDIT_UNCONFIRMED", retryable: false,
   })
 }
@@ -101,7 +104,8 @@ export async function streamDocumentEdit(target: EditIdentity, emit: (event: Doc
   check()
   const { chatId, idempotencyKey, streamId } = target
   if (!chatId || !token(streamId) || !token(idempotencyKey)) throw io.refusal(400, {})
-  let question = pendingDocumentEdit(target, chatId)?.userMessageId
+  const known = pendingDocumentEdit(target, chatId)
+  let question = known?.userMessageId
   if (!io.open && !question) throw unknownResult()
   const identity = JSON.stringify([chatId, idempotencyKey])
   const locks = pending.get(session) ?? new Set()
@@ -155,11 +159,10 @@ export async function streamDocumentEdit(target: EditIdentity, emit: (event: Doc
         if (refused || consumerError) throw error
       }
     }
-    const maxTime = Date.now() + 30 * 60_000
-    let deadline = maxTime
+    let deadline = Date.now() + 30 * 60_000
     let delay = 0
     let failures = 0
-    while (Date.now() <= deadline) {
+    for (;;) {
       check()
       if (delay) await bounded(parents, delay + 8000, signal => new Promise<void>(resolve => {
         const timer = setTimeout(resolve, delay)
@@ -184,6 +187,8 @@ export async function streamDocumentEdit(target: EditIdentity, emit: (event: Doc
       }
       if (status === 202 && active(frame) && frame.chatId === chatId && frame.streamId === streamId
         && (!question || question === frame.userMessageId)) {
+        // Read once more after the limit: a laptop can wake up long after it.
+        if (Date.now() > deadline) break
         question = frame.userMessageId
         failures = 0
         deadline = Math.min(deadline, Date.now() + frame.budgetMs - frame.elapsedMs + 35_000)
@@ -194,10 +199,10 @@ export async function streamDocumentEdit(target: EditIdentity, emit: (event: Doc
       // A POST can disappear before its reservation becomes visible. Never use
       // another turn, wait forever for an absent row or override a refusal.
       const transient = !status || status === 408 || status === 429 || status >= 500 || (!question && status === 404)
-      if (!transient || ++failures >= 4) break
-      delay = 350 * 2 ** (failures - 1)
+      if (!transient || ++failures >= (question ? OUTAGE_READS : 4)) break
+      delay = Math.min(5000, 350 * 2 ** (failures - 1))
     }
-    throw unknownResult()
+    throw unknownResult(known?.creates)
   } finally {
     locks.delete(identity)
   }

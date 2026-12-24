@@ -291,3 +291,20 @@ test('does not borrow content or files from another identified turn when its ass
   assert.equal(merged[0].content, 'Respuesta nueva.');
   assert.deepEqual(merged[0].files ?? [], []);
 });
+
+test('a saved document reply replaces a longer local notice about a lost connection', () => {
+  const turn = { idempotencyKey: 'chat-send-document', source: 'doc.generate' };
+  type Row = { id: string; role: string; content: string; metadata: object; files?: unknown[] };
+  const local: { id: string; messages: Row[] } = { id: 'chat', messages: [
+    { id: 'msg-user-1', role: 'USER', content: 'Crea un Excel', metadata: turn },
+    { id: 'ai-1', role: 'ASSISTANT', content: 'Se perdió la conexión. El documento queda guardado en este chat: ábrelo de nuevo cuando vuelva.', metadata: turn },
+  ] };
+  const file = { type: 'doc', url: '/api/agent/artifact/aaaabbbb', filename: 'Gastos.xlsx' };
+  const server: typeof local = { id: 'chat', messages: [
+    { id: 'deu1', role: 'USER', content: 'Crea un Excel', metadata: turn },
+    { id: 'dea1', role: 'ASSISTANT', content: 'Tu Excel está listo.', files: [file], metadata: { ...turn, documentResult: { ok: true } } },
+  ] };
+  const { messages } = mergeChatPreservingUserMessages(server, local);
+  assert.deepEqual(messages.map((row) => [row.id, row.content]), [['deu1', 'Crea un Excel'], ['dea1', 'Tu Excel está listo.']]);
+  assert.equal(messages[1].files?.length, 1);
+});

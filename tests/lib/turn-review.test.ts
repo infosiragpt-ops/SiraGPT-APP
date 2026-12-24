@@ -63,6 +63,16 @@ describe("read-only history check for an unconfirmed turn", () => {
     expect(recoverReviewedTurn(ticket, owner, chat, { ...loaded, messages: [...loaded.messages] })).toBeUndefined()
   })
 
+  it("accepts a new document once its question closed with a reply, never while it is made or after a stop", () => {
+    const pair = (state: string, result = {}) => ({ ...server, messages: [
+      { ...question, metadata: { ...question.metadata, source: "doc.generate", documentEdit: { state } } },
+      { ...answer, metadata: { ...question.metadata, source: "doc.generate", outcome: "final", documentResult: { ok: true, ...result } } },
+    ] })
+    expect(recoverReviewedTurn(ticket, owner, chat, pair("closed"))?.messages[1].content).toBe(answer.content)
+    expect(recoverReviewedTurn(ticket, owner, chat, pair("active"))).toBeUndefined()
+    expect(recoverReviewedTurn(ticket, owner, chat, pair("interrupted", { ok: false, code: "CANCELLED" }))).toBeUndefined()
+  })
+
   it("does not overwrite an unrelated message id", () => {
     const before = { ...question, id: answer.id, metadata: { idempotencyKey: "before" } }
     expect(recoverReviewedTurn(ticket, owner, { ...chat, messages: [before, ...chat.messages] }, server)).toBeUndefined()

@@ -11436,8 +11436,11 @@ router.post('/stop-stream', authenticateToken, async (req, res) => {
 async function stopPersistedDocumentTurn(uid, chatId, streamId, controller) {
   if (!chatId || !uid || (controller && controller.__documentEdit !== chatId)) return false;
   try {
-    return await require('../services/document-editor/document-turn')
-      .updateDocumentTurn(prisma, { userId: uid, chatId, streamId }, { stop: true }) === 'stop';
+    const who = { userId: uid, chatId, streamId };
+    const stopped = await require('../services/document-editor/document-turn')
+      .updateDocumentTurn(prisma, who, { stop: true }) === 'stop';
+    if (stopped) require('../services/document-creation-turn').abortCreation(who);
+    return stopped;
   } catch {
     // The local controller still works when persistence is unavailable.
     return false;
