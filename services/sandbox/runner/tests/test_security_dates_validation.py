@@ -151,7 +151,7 @@ def test_pyotp_totp_and_hotp_with_fixed_times():
     assert not totp.verify(code, for_time=90)  # three windows later
     assert totp.at(0) != totp.at(60) or totp.at(0) != totp.at(120)
     hotp = pyotp.HOTP(secret)
-    assert hotp.verify(hotp.at(5), 5) and not hotp.verify(hotp.at(5), 6)
+    assert hotp.verify(hotp.at(5), counter=5) and not hotp.verify(hotp.at(5), counter=6)
     # The reference vector from RFC 6238 (SHA1, 8 digits, time 59 -> 94287082).
     ref = pyotp.TOTP(pyotp.utils.strings_to_base32("12345678901234567890") if hasattr(pyotp, "utils") and
                      hasattr(pyotp.utils, "strings_to_base32") else "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
@@ -473,7 +473,8 @@ def test_schwifty_parses_iban_and_bic():
     assert iban.country_code == "DE"
     assert iban.bank_code == "37040044" and iban.account_code == "0532013000"
     assert iban.formatted == "DE89 3704 0044 0532 0130 00"
-    assert iban.bic is not None and str(iban.bic) == "COBADEFFXXX"
+    # The 8-character form and the one ending in XXX both name the head office.
+    assert iban.bic is not None and str(iban.bic).removesuffix("XXX") == "COBADEFF"
     spanish = IBAN("ES91 2100 0418 4502 0005 1332")
     assert spanish.country_code == "ES" and spanish.checksum_digits == "91"
     with pytest.raises(SchwiftyException):

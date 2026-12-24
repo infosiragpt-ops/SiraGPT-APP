@@ -276,7 +276,7 @@ def test_imageio_ffmpeg_exposes_binary_and_reads_frames(out, check):
     import imageio_ffmpeg
     exe = imageio_ffmpeg.get_ffmpeg_exe()
     assert exe and os.path.exists(exe), exe
-    assert imageio_ffmpeg.get_ffmpeg_version()[0].isdigit()
+    assert imageio_ffmpeg.get_ffmpeg_version().lstrip("n")[0].isdigit()  # git-tag builds report "n7.1"
     # Make a short video with its writer, then read the frames back.
     import numpy as np
     mp4 = out / "ruido.mp4"
