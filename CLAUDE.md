@@ -4066,3 +4066,20 @@ pedido ni la imagen en camino.
   enviar, tras recargar y al volver desde otro chat; se dibujan de `metadata.picture`, no de un texto especial.
 - Tests: `backend/tests/direct-task-http.test.js`, `tests/lib/cloud-picture.test.ts`,
   `tests/components/{queued-generation-attachments,task-retry-controls}.test.tsx`, `e2e/chat-picture-editor.spec.ts`.
+
+### La búsqueda académica, también en la nube (added 2026-12-24)
+
+Una búsqueda de artículos se cortaba al recargar o cerrar la página, y su informe se perdía.
+- **Servidor** (`POST /api/search/agentic` con `background: true` y `chatId` → `searchBrain/chat-task.js`): la misma tarea de
+  arriba (`kind: 'research'`, tope de 6 min). `work(signal, report)` cuenta cada paso como un evento `research` de la tarea,
+  con cinco fuentes a lo sumo y sin el informe. El informe es la respuesta y guarda todas sus fuentes
+  (`metadata.selectedSources`, `metadata.stats`). Sin `background` responde en SSE, como antes.
+- **Navegador**: `makePiece('research')`, con el envío, Detener, «Intentar de nuevo» y edición de las demás piezas. La
+  tarjeta se dibuja de los eventos de su tarea (`followSearch` en `lib/chat/academic-search.ts`, cada uno una sola vez),
+  también tras recargar o en otro dispositivo. `lib/chat/academic-history.ts` dice qué tarjeta lleva cada respuesta,
+  incluidas las búsquedas guardadas antes. Una pregunta editada que pide artículos es otra búsqueda.
+- **Para toda tarea del chat**: una respuesta que no se pudo guardar termina en `E_MESSAGE_PERSISTENCE` y se puede pedir otra
+  vez; antes decía «completada» y no había nada. La tarjeta se guarda con una hora posterior a su pregunta: en el mismo
+  milisegundo, al repetirla quedaba la tarjeta vieja.
+- Tests: `backend/tests/direct-task-http.test.js`, `tests/lib/academic-chat.test.ts`, `e2e/chat-followup-queue.spec.ts`
+  (rutas reales en `backend/tests/helpers/academic-browser.cjs`).

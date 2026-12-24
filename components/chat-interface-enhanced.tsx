@@ -292,6 +292,7 @@ const VoiceStudioModal = dynamic(
   () => import("./voice/voice-studio-modal"),
   { ssr: false, loading: () => null },
 )
+import { academicSearchSize } from "@/lib/chat/academic-search"
 import { useAcademicSearch } from "@/lib/chat/use-academic-search"
 import type { ResearchBadge, ResearchDetail } from "@/lib/chat/academic-history"
 import { ResearchProgress } from "@/components/chat/research-progress"
@@ -589,6 +590,8 @@ const normalizePlanName = (plan?: string | null): string =>
 
 const isFreePlanName = (plan?: string | null): boolean =>
   normalizePlanName(plan) === "FREE"
+
+const SEARCH_NOT_ALLOWED = "Los ajustes de este turno no permiten búsquedas externas."
 
 const AGENT_TASK_STATE_FENCE = /```agent-task-state\s*\n?([\s\S]*?)\n?```/i
 
@@ -4541,7 +4544,7 @@ const ChatMessageList = React.memo(function ChatMessageList({
     // the second catches duplicates that become adjacent after hidden tool and
     // metadata messages are removed.
     const messages = dedupeMessages(rawMessages)
-    const visible = (message: any) => Boolean(message.academic) || shouldRenderChatMessage(message)
+    const visible = (message: any) => shouldRenderChatMessage(message)
     const lastMessage = messages[messages.length - 1]
     // The empty answer of a message still being read shows the thinking sign.
     const unread = waiting && !lastMessage?.content && !lastMessage?.files?.length && !lastMessage?.error
@@ -4627,10 +4630,8 @@ const ChatMessageList = React.memo(function ChatMessageList({
         aria-label={live ? "Respuesta del asistente en progreso" : undefined}
       >
         <ErrorBoundary label={`message:${message.id}`}>
-          {research ? <ResearchProgress badge={research} onOpen={onOpenResearch} /> : message.academic?.warning && (
-            <p role="status" className="my-3 text-sm text-muted-foreground">{message.academic.warning}</p>
-          )}
-          {(!message.academic || message.content) && <MessageComponent
+          {research && <ResearchProgress badge={research} onOpen={onOpenResearch} />}
+          {research?.status !== "running" && <MessageComponent
             message={message}
             user={user}
             onRegenerate={message.queued ? () => {} : onRegenerate}
@@ -4857,8 +4858,8 @@ function ChatInterfaceContent() {
   const dictationWantListeningRef = React.useRef(false)
   const dictationNativeFallbackStartedRef = React.useRef(false)
   const dictationShouldTranscribeRecordingRef = React.useRef(false)
-  const { cards: researchCards, active: activeSearchActivity, setActive: setActiveSearchActivityId, run: runAcademicSearch, busy: academicBusy } =
-    useAcademicSearch(String(user?.id || ""), currentChat, setCurrentChat)
+  const { cards: researchCards, active: activeSearchActivity, setActive: setActiveSearchActivityId, follow: followSearchTask } =
+    useAcademicSearch(String(user?.id || ""), currentChat)
 
   // Current project launches use the normal per-account draft. Only a
   // matching legacy project chat can import a previous session handoff.
@@ -5974,6 +5975,7 @@ function ChatInterfaceContent() {
 
           failedPolls = 0;
           const events = Array.isArray(payload.events) ? payload.events : [];
+          followSearchTask(taskId, events);
           const cursorBeforeBatch = cursor;
           for (const event of events) {
             const seq = Number((event as any)?.seq);
@@ -6098,7 +6100,7 @@ function ChatInterfaceContent() {
         recoveryControllers.delete(chatId);
       }
     };
-  }, [agentTaskRecoveryHydrationNonce, currentChatId, user?.id, followDocumentSandbox, pauseUnverifiedDocumentEdits, markLocalJobBusy, markLocalJobIdle, setCurrentChat]);
+  }, [agentTaskRecoveryHydrationNonce, currentChatId, user?.id, followDocumentSandbox, followSearchTask, pauseUnverifiedDocumentEdits, markLocalJobBusy, markLocalJobIdle, setCurrentChat]);
 
   // Recovery polls are browser-only. Teardown may stop the poll, but it
   // must NEVER cancel the server job (Word/doc outlives the SSE socket).
@@ -10525,7 +10527,7 @@ But first, you need to connect your Spotify account securely using the button be
     const turnPermission = readComposerPermission(queueOwnerId)
     const publicSearchAllowed = !webDeclined && turnPermission !== "workspace" && !composerDisablesAgentic(turnPermission, queueOwnerId)
     if (!slash && choices.webSearchMode === "dedicated" && !publicSearchAllowed) {
-      toast.info("Los ajustes de este turno no permiten búsquedas externas.")
+      toast.info(SEARCH_NOT_ALLOWED)
       return
     }
     const turnWebSearch = choices.webSearchMode === "dedicated" && !wantsDesktop && !slash
@@ -10640,7 +10642,7 @@ But first, you need to connect your Spotify account securely using the button be
         customGpt: currentChat?.customGpt,
       }))
     if (shouldUseAcademicSearch) {
-      const issue = publicSearchAllowed ? researchQueryIssue(msg) : "Los ajustes de este turno no permiten búsquedas externas."
+      const issue = publicSearchAllowed ? researchQueryIssue(msg) : SEARCH_NOT_ALLOWED
       if (issue) { toast.info(issue); return }
     }
     const fileKey = (composerFiles.length ? composerFiles : sandboxDecision.attachments)
@@ -11365,56 +11367,6 @@ But first, you need to connect your Spotify account securely using the button be
     sendInFlightChatsRef.current.add(sendLatchKey);
     let createdRealChatId: string | null = null;
 
-    // Research owns one question/answer pair from the first frame through
-    // the final save receipt. Avoid creating a second assistant placeholder.
-    if (shouldUseAcademicSearch) {
-      const controller = new AbortController()
-      const allowed = () => queueOwnerRef.current === queueOwnerId && !!queueOwnerId &&
-        sameComposerRevision(queueOwnerId, turnRevision) && !controller.signal.aborted
-      let target = currentChatId
-      let started = false
-      const releaseCreation = () => {
-        if (intentAbortControllerRef.current === controller) {
-          intentAbortControllerRef.current = null
-          setIsSending(false)
-          setSendingChatId(null)
-        }
-      }
-      try {
-        if (!allowed()) return
-        if (!target) {
-          intentAbortControllerRef.current = controller
-          setSendingChatId(null)
-          setIsSending(true)
-          const created = await createNewChat("text", msg, [], {
-            idempotencyKey, skipInitialProcessing: true,
-            shouldSelect: () => allowed() && currentChatIdRef.current === currentChatId,
-            onCreated: id => bindCreatedChat(id), pinnedAppIds: choices.pinnedAppIds || [],
-          })
-          releaseCreation()
-          if (!allowed()) return
-          target = created?.id || null
-          if (!target) throw new Error("chat_unavailable")
-        }
-        if (localJobControllersRef.current.has(target)) return
-        started = true
-        markLocalJobBusy(target, controller)
-        if (await runAcademicSearch({ chatId: target, query: msg, turn: idempotencyKey, controller, catalog: researchCommand })) {
-          markQueuedSendSucceeded()
-        }
-      } catch {
-        if (allowed()) toast.error("No se pudo iniciar la búsqueda. Revisa tu conexión.")
-      } finally {
-        releaseCreation()
-        if (target && started) markLocalJobIdle(target, controller)
-        if (!started && !queuedSend && !controller.signal.aborted && currentChatIdRef.current === currentChatId &&
-            queueOwnerRef.current === queueOwnerId) setInput(previous => previous || rawMsg)
-        sendInFlightChatsRef.current.delete(sendLatchKey)
-        inFlightSendKeysRef.current.delete(sendKey)
-      }
-      return
-    }
-
     // Optimistically add the user message to the UI immediately.
     const userMessage = {
       id: `msg-user-${Date.now()}`,
@@ -11461,12 +11413,13 @@ But first, you need to connect your Spotify account securely using the button be
     let reading = false;
     // Nothing left this page (stopped while it was being read, or the chat
     // could not be created): the message goes back to the composer.
+    const written = slash ? rawMsg : msg;
     const takeBack = () => {
       if (turnSession.aborted || queueOwnerRef.current !== queueOwnerId || currentChatIdRef.current !== userMessage.chatId) return;
       if (isNewChat) {
         const since = inputRef.current.trim();
         unsentFirstMessage.current = {
-          text: since ? `${msg}\n\n${since}` : msg,
+          text: since ? `${written}\n\n${since}` : written,
           files: [...filesToSend, ...uploadedFilesRef.current.filter((file: any) => file?.status !== 'uploading')],
           skills: skillCatalog.filter(skill => pickedSkills.includes(skill.name)),
         };
@@ -11484,11 +11437,42 @@ But first, you need to connect your Spotify account securely using the button be
       } : prevChat);
       // A queued one is still in its queue.
       if (queuedSend) return;
-      returnToComposer(msg, composerFiles);
+      returnToComposer(written, composerFiles);
       skillCatalog.filter(skill => pickedSkills.includes(skill.name)).forEach(selectSkill);
       if (replyTarget) { setReplyImageTarget(replyTarget); setTargetVideoDurationSeconds(targetVideoDurationSnapshot); }
     };
+    // Stop works from here on.
+    const waitForStop = () => {
+      setSendingChatId(chatToUpdate?.id || userMessage.chatId || null);
+      setIsSending(true);
+      intentAbortControllerRef.current = intentController;
+    };
+    // What the server makes as a task of the chat takes the place of what was painted at Send.
+    const cloudTurn: CloudTurn = {
+      question: userMessage,
+      placeholderId: assistantPlaceholder.id,
+      // Its chat takes the place of the one painted at Send, wherever the person is by then.
+      ...(isNewChat ? { first: {
+        open: async () => {
+          waitForStop();
+          return (await createNewChat('text', msg, undefined, {
+            skipInitialProcessing: true,
+            idempotencyKey,
+            temporaryChatId: provisionalChatId,
+            onCreated: (id, background) => bindCreatedChat(id, provisionalChatId, background),
+            pinnedAppIds: choices.pinnedAppIds,
+          }))?.id;
+        },
+        signal: intentController.signal,
+        takeBack,
+      } } : {}),
+    };
     try {
+      if (shouldUseAcademicSearch) {
+        const request = academicSearchSize(msg, researchCommand ? 25 : undefined);
+        if (await makePiece('research', msg, { request, idempotencyKey }, cloudTurn)) markQueuedSendSucceeded();
+        return;
+      }
       // After optimistic update, run the logic.
       // For existing chats, we pass `true` to `addMessage` to skip re-adding the user message.
       // For new chats, `createNewChat` will handle creating the chat, and the context will replace the temp chat.
@@ -11549,10 +11533,7 @@ But first, you need to connect your Spotify account securely using the button be
           attachedIds: imageIds,
           withFiles: filesToSend.length > 0,
           ask: () => {
-            // Stop works from here on.
-            setSendingChatId(chatToUpdate?.id || userMessage.chatId || null);
-            setIsSending(true);
-            intentAbortControllerRef.current = intentController;
+            waitForStop();
             return apiClient.pictureIntent({
               prompt: msg, provider: chosen.provider, model: chosen.name, repliedId: imageEditTarget?.fileId,
               ...(isNewChat ? {} : { chatId: chatToUpdate?.id }),
@@ -11570,20 +11551,7 @@ But first, you need to connect your Spotify account securely using the button be
         const drawing = pictureFor(msg, picture, {
           messages: [...(chatToUpdate?.messages || []), userMessage], imageIds, fileIds: collectUploadFileIds(filesToSend), replied: imageEditTarget,
         });
-        if (await drawPicture(drawing, {
-          question: userMessage,
-          placeholderId: assistantPlaceholder.id,
-          // Its chat takes the place of the one painted at Send, wherever the person is by then.
-          ...(isNewChat ? { first: {
-            open: async () => (await createNewChat('text', msg, undefined, {
-              skipInitialProcessing: true,
-              temporaryChatId: provisionalChatId,
-              onCreated: (id, background) => bindCreatedChat(id, provisionalChatId, background),
-            }))?.id,
-            signal: intentController.signal,
-            takeBack,
-          } } : {}),
-        })) markQueuedSendSucceeded();
+        if (await drawPicture(drawing, cloudTurn)) markQueuedSendSucceeded();
         return;
       }
       targetVideoDurationRef.current = targetVideoDurationSnapshot;
@@ -11873,7 +11841,7 @@ But first, you need to connect your Spotify account securely using the button be
           }
           break;
         case 'webdev':
-          deliverySucceeded = await makePiece('webdev', msg, { files: filesToSend }, assistantPlaceholder.id);
+          deliverySucceeded = await makePiece('webdev', msg, { files: filesToSend }, cloudTurn);
           break;
         case 'figma':
         case 'chart':
@@ -11893,7 +11861,7 @@ But first, you need to connect your Spotify account securely using the button be
           if (allowTaskWorker && shouldRouteTextPromptThroughAgenticRuntime(msg, filesToSend)) {
             await runClassifiedAgentTask();
           } else if (piece && !filesToSend.length && !pickedSkills.length) {
-            deliverySucceeded = await makePiece(piece, msg, {}, assistantPlaceholder.id);
+            deliverySucceeded = await makePiece(piece, msg, {}, cloudTurn);
           } else {
             await runContextPipeline(intent);
           }
@@ -12290,6 +12258,13 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     if (busy) toast.info('Espera a que termine la respuesta en curso.');
     return busy;
   };
+  // The question of a search goes to public indexes.
+  const maySearch = (question: string): boolean => {
+    const permission = readComposerPermission(queueOwnerId);
+    const issue = permission === 'workspace' || composerDisablesAgentic(permission, queueOwnerId) ? SEARCH_NOT_ALLOWED : researchQueryIssue(question);
+    if (issue) toast.info(issue);
+    return !issue;
+  };
   // What was made in the cloud is made again from its question, also when it failed.
   const againFrom = (messageId?: string): (() => void) | null => {
     const messages = currentChat?.messages || [];
@@ -12300,7 +12275,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     const piece = answeredPiece(answer);
     if (!currentChat || question?.role !== 'USER' || !(picture || piece)) return null;
     return () => {
-      if (answerInProgress(currentChat.id)) return;
+      if (answerInProgress(currentChat.id) || (piece === 'research' && !maySearch(question.content))) return;
       if (picture) void drawAgain(picture, question, question.content);
       else if (piece) void makePieceAgain(piece, question, question.content, askedWith(answer));
     };
@@ -12507,7 +12482,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       } catch {
         toast.error('No se pudo crear el chat. Inténtalo de nuevo.');
         if (first) first.takeBack();
-        else if (!placeholderId) returnToComposer(text, files);
+        else returnToComposer(text, files);
         return false;
       }
     }
@@ -12552,12 +12527,16 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     }
   };
 
-  // A voice, a song, a web page, a chart, a calculation, a floor plan or a mini app.
-  type AskedPiece = { files?: any[]; request?: Record<string, unknown> }
-  const launchPiece = (piece: CloudPiece, text: string, { files = [], request }: AskedPiece, chatId: string, questionId?: string) => {
+  /** The question and the empty reply painted at Send, and the chat that a first message still has to open. */
+  type CloudTurn = Pick<Parameters<typeof makeInCloud>[1], 'question' | 'placeholderId' | 'first'>
+
+  // A voice, a song, a web page, a chart, a calculation, a floor plan, a mini app or an academic search.
+  type AskedPiece = { files?: any[]; request?: Record<string, unknown>; idempotencyKey?: string }
+  const launchPiece = (piece: CloudPiece, text: string, { files = [], request, idempotencyKey }: AskedPiece, chatId: string, questionId?: string) => {
     const turn = { chatId, ...(questionId ? { regenerate: true, userMessageId: questionId } : {}) };
     if (piece === 'speech') return apiClient.generateSpeechMessage({ ...request, ...turn, text });
     if (piece === 'music') return apiClient.generateMusicMessage({ ...request, ...turn, text, background: true });
+    if (piece === 'research') return apiClient.searchAcademicSources({ ...request, ...turn, query: text, idempotencyKey });
     const chosen = { ...turn, provider: selectProvider, model: selectedModel };
     return piece === 'webdev'
       ? apiClient.generateWebPage({
@@ -12570,13 +12549,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   const pieceCard = (piece: CloudPiece, { request }: AskedPiece) => ({
     label: PIECE_LABELS[piece], metadata: { kind: piece, ...(request ? { request } : {}) },
   });
-  const makePiece = (piece: CloudPiece, text: string, asked: AskedPiece = {}, placeholderId?: string): Promise<boolean> => makeInCloud(text, {
-    ...pieceCard(piece, asked),
-    files: asked.files,
-    asked: Boolean(placeholderId && currentChat),
-    placeholderId,
-    launch: (chatId) => launchPiece(piece, text, asked, chatId),
-  });
+  const makePiece = (piece: CloudPiece, text: string, asked: AskedPiece = {}, turn?: CloudTurn): Promise<boolean> =>
+    makeInCloud(text, { ...pieceCard(piece, asked), files: asked.files, ...turn, launch: (chatId) => launchPiece(piece, text, asked, chatId) });
 
   // The same question again, or with other words: its answer, and what came
   // after it, give way to the new one.
@@ -12619,7 +12593,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     });
   };
   const paintedAs = (picture: PictureCard) => ({ label: 'Creando la imagen', metadata: { kind: 'image', picture } });
-  const drawPicture = (picture: PictureCard, turn: Pick<Parameters<typeof makeInCloud>[1], 'question' | 'placeholderId' | 'first'>): Promise<boolean> =>
+  const drawPicture = (picture: PictureCard, turn: CloudTurn): Promise<boolean> =>
     makeInCloud(turn.question.content, { ...paintedAs(picture), ...turn, launch: (chatId) => launchPicture(picture, chatId) });
   const drawAgain = (picture: PictureCard, question: { id: string }, text: string) => askAgain(question, text, {
     ...paintedAs(picture), launch: (chatId, questionId) => launchPicture(picture, chatId, questionId),
@@ -12632,9 +12606,6 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     const { id: chatId, messages } = currentChat;
     const at = messages.findIndex(m => m.id === question.id);
     const answer = messages[at + 1];
-    const made = answeredPiece(answer);
-    // The question of a voice or a song is its text, not a message to read.
-    if (made === 'speech' || made === 'music') return void await makePieceAgain(made, question, text, askedWith(answer));
     const files = parseMessageFilesForRender(question.files);
     const imageIds = collectImageUploadFileIds(files);
     // One that answered to a picture, or marked a zone of it, still does.
@@ -12802,7 +12773,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       if (!(chats || []).some((c: any) => c?.id === item.chatId)) return false;
       if (agentTaskRecoveryControllersRef.current.has(item.chatId)) return false;
       // Commands need their original chat context. Research needs the
-      // public query check and its own one-pair transaction, never addMessage.
+      // public query check and its own task, never addMessage.
       if (parseSlashPrefix(item.msg) || shouldUseDedicatedAcademicSearch(item.msg, { attachmentCount: item.files?.length })) return false;
       // Original-file editing needs the canonical admission path. Keep these
       // queued turns until their chat is opened; never bypass it via addMessage.
@@ -13760,7 +13731,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     uploadVisit,
     openStudio: setStudio,
     isUploading,
-    isWebSearching: academicBusy || (isCurrentChatLocalJobBusy && isWebSearching),
+    isWebSearching: isCurrentChatLocalJobBusy && isWebSearching,
     isLoading: isCurrentChatLoading,
     isGeneratingVideo: isCurrentChatLocalJobBusy && isGeneratingVideo,
     isGeneratingPPT,
@@ -13987,9 +13958,20 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         return;
       }
       const answer = chat.messages[chat.messages.indexOf(message) + 1];
-      const made = !files?.length && (savedPicture(answer) || answeredPiece(answer));
+      const piece = answeredPiece(answer);
+      const made = !files?.length && (savedPicture(answer) || piece);
+      const asksForArticles = (text: string) => shouldUseDedicatedAcademicSearch(text, {
+        attachmentCount: parseMessageFilesForRender(message.files).length, customGptId: chat.customGptId, customGpt: chat.customGpt,
+      });
       if (!made) editAndRegenerate(messageId, newContent, files);
       else if (answerInProgress(chat.id)) return "keep";
+      // The question of a voice or a song is its text, not a message to read.
+      else if (piece === "speech" || piece === "music") void makePieceAgain(piece, message, prompt, askedWith(answer));
+      // One sent with /research is a search whatever its words say.
+      else if (asksForArticles(prompt) || (piece === "research" && !asksForArticles(message.content))) {
+        if (!maySearch(prompt)) return "keep";
+        void makePieceAgain("research", message, prompt, academicSearchSize(prompt, Number(askedWith(answer).topK) || undefined));
+      }
       else void resendPieceQuestion(message, prompt);
     };
   });

@@ -1,6 +1,6 @@
 'use strict';
 
-// Loopback browser fixture. Real search and optional document routes,
+// Loopback browser fixture. Real search, task and optional document routes,
 // isolated identity, transactional store double, no cloud storage.
 const http = require('node:http');
 const path = require('node:path');
@@ -8,7 +8,8 @@ const os = require('node:os');
 const fs = require('node:fs');
 const report = event => { if (process.connected) process.send(event); };
 const isExport = process.argv.includes('--documents');
-const dir = isExport && fs.mkdtempSync(path.join(os.tmpdir(), 'sira-doc-ui-'));
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sira-search-ui-'));
+process.env.AGENT_TASK_STORE_DIR = path.join(dir, 'tasks');
 const fixture = isExport
   ? require('./research-render.cjs').renderApp(dir, report)
   : require('./academic-http-app.cjs').researchApp(report);
@@ -55,16 +56,18 @@ if (isExport) {
     res.type('application/octet-stream').send(Buffer.from(record.base64, 'base64'));
   });
 }
+// What a page reads to follow a task or to find it again, its Stop, and a question edited or asked again.
+app.use('/api/agent', require('../../src/routes/agent-task'));
+app.use('/api/chats', require('../../src/routes/chats'));
 const releases = new Map();
-let interrupted;
 const commit = Promise.withResolvers();
 control.beforeSummary = ({ query, signal }) => new Promise(resolve => {
-  releases.set(query, resolve);
+  releases.set(query, failed => { control.failProvider = failed; resolve(); });
   signal.addEventListener('abort', resolve, { once: true });
 });
-control.failAssistant = process.argv.includes('--rollback');
+control.failReply = process.argv.includes('--rollback');
 if (process.argv.includes('--hold-commit')) {
-  control.beforeCommit = async () => {
+  control.beforeReply = async () => {
     report({ saving: true });
     await commit.promise;
   };
@@ -84,13 +87,14 @@ const server = http.createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Access-Control-Allow-Headers', req.headers['access-control-request-headers'] || 'content-type');
-    res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, GET, PUT, OPTIONS');
   }
   if (req.method === 'OPTIONS') return res.writeHead(204).end();
   const doc = isExport && req.method === 'POST' && req.url === '/api/doc/generate';
   const read = isExport && req.method === 'GET' && /^\/api\/(?:doc\/receipt\?|agent\/artifact\/[a-f0-9]{16}(?:\?|$))/.test(req.url);
   const search = req.url === '/api/search/agentic' && req.method === 'POST';
-  if ((!doc && !read && !search) || req.headers['x-sira-fixture'] !== 'loopback') {
+  const task = /^\/api\/(?:agent\/task\/[\w-]+\/(?:events|cancel)|chats\/(?:[\w-]+\/pending-stream|messages\/[\w-]+))(?:\?|$)/.test(req.url);
+  if ((!doc && !read && !search && !task) || req.headers['x-sira-fixture'] !== 'loopback') {
     return res.writeHead(404).end();
   }
   delete req.headers.cookie;
@@ -117,22 +121,19 @@ const server = http.createServer((req, res) => {
       return write(raw, ...args);
     };
   }
-  if (!read) interrupted = res;
-  res.once('finish', () => report({ finished: res.statusCode }));
   app(req, res);
 });
 server.listen(0, '127.0.0.1', () => report({ port: server.address().port }));
 process.on('message', msg => {
-  if (msg === 'disconnect-stream') interrupted?.destroy();
-  else if (msg === 'stop-doc') void stopDocument();
+  if (msg === 'stop-doc') void stopDocument();
   else if (msg === 'release-doc') unblock.resolve();
   else if (msg === 'persist') commit.resolve();
-  else releases.get(msg)?.();
+  else releases.get(msg.fail || msg)?.(Boolean(msg.fail));
 });
 process.once('disconnect', () => {
   for (const release of releases.values()) release();
   commit.resolve();
   server.closeAllConnections();
   unblock.resolve();
-  server.close(() => { if (dir) fs.rmSync(dir, { recursive: true, force: true }); });
+  server.close(() => fs.rmSync(dir, { recursive: true, force: true }));
 });

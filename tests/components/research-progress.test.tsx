@@ -56,9 +56,6 @@ const mockSources = [
 function makeActivity(overrides: Partial<SearchActivityState> = {}): SearchActivityState {
   const now = Date.now()
   return {
-    ownerId: "user-1",
-    chatId: "chat-1",
-    turn: "turn-1",
     messageId: "msg-ai-1",
     query: "búscame 2 artículos científicos de gestión administrativa",
     queries: ["gestion administrativa", "administrative management"],
@@ -113,8 +110,8 @@ function makeActivity(overrides: Partial<SearchActivityState> = {}): SearchActiv
     totalCollected: 18,
     selectedCount: undefined,
     selectedSources: undefined,
-    report: "",
     count: 1,
+    seq: 1,
     entries: [
       { id: "0", title: "openalex · lote 1", body: "12 fuentes nuevas", at: now, status: "complete", sources: [mockSources[0]] },
     ],

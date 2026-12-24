@@ -138,6 +138,9 @@ for (const type of ['complete', 'message']) {
     const copy = copies.get(saved.body.chatId);
     assert.deepEqual(copy.messages[1].metadata, metadata);
     assert.doesNotMatch(JSON.stringify(copy), /HIDDEN|selectedSources/);
+    // A search made as a task of its chat shares the same.
+    assistant.metadata = { ...assistant.metadata, source: 'agent-task', kind: 'research', taskId: 'HIDDEN_TASK', displayGoal: 'HIDDEN_GOAL' };
+    assert.deepEqual(rows((await read().expect(200)).body)[1].metadata, metadata);
   });
 
   test(type + ' shares visible text, attachment labels and citations only, including on save', async t => {

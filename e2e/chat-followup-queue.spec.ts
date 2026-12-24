@@ -473,24 +473,35 @@ const secondAcademic = "Busca tres artículos científicos sobre energía eólic
 
 async function academicSession(page: Page, args: string[], fresh = false) {
   const initial = fresh ? await fixture(page, "ENTERPRISE", "owner") : null
-  const state = initial ? { calls: [] as Call[], messages: [] as StoredMessage[], releaseFirst: () => {} } :
+  const state = initial ? { calls: [] as Call[], messages: [] as StoredMessage[], releaseFirst: () => {}, other: null } :
     await setup(page, "text", true)
+  const chats: Record<string, StoredMessage[]> = { [initial ? "workspace-chat" : chatId]: state.messages,
+    ...(state.other ? { [otherId]: state.other.messages } : {}) }
   const child = fork(resolve("backend/tests/helpers/academic-browser.cjs"), args, {
     env: { NODE_ENV: "test", LANG: "C.UTF-8", PATH: process.env.PATH }, execArgv: ["--require", resolve("scripts/workspace-qa/loopback.cjs")],
   })
   const events: Record<string, any>[] = []
   const requests: Record<string, any>[] = []
   const errors: string[] = []
+  const committed = new Set<string>()
+  let offline = false
   page.on("pageerror", error => errors.push(error.message))
   child.on("message", (event: Record<string, any>) => {
     if (!("port" in event)) events.push(event)
-    for (const row of event.committed || []) {
-      if (row.chatId !== chatId) continue
-      // A new document saves its question first and closes it with the reply.
-      const saved = { ...row, metadata: JSON.stringify(row.metadata) }
-      const at = state.messages.findIndex(m => m.id === row.id)
-      if (at < 0) state.messages.push(saved)
-      else state.messages[at] = saved
+    if (!event.committed) return
+    for (const [id, messages] of Object.entries(chats)) {
+      const rows: StoredMessage[] = event.committed.filter((row: StoredMessage) => row.chatId === id)
+      // A question that is asked again drops what came after it.
+      const kept = messages.filter(m => !committed.has(m.id) || rows.some(row => row.id === m.id))
+      messages.splice(0, messages.length, ...kept)
+      for (const row of rows) {
+        committed.add(row.id)
+        // The question and its card are saved first, and the card becomes the reply.
+        const saved = { ...row, metadata: JSON.stringify(row.metadata) }
+        const at = messages.findIndex(m => m.id === row.id)
+        if (at < 0) messages.push(saved)
+        else messages[at] = saved
+      }
     }
   })
   function close() {
@@ -508,6 +519,16 @@ async function academicSession(page: Page, args: string[], fresh = false) {
         headers: { ...request.headers(), "x-sira-fixture": "loopback" },
       })
     })
+    // Its task: how it goes, its Stop, where the chat finds it again, and its question edited.
+    await page.route(/\/api\/(agent\/task\/[\w-]+\/(events|cancel)|chats\/([\w-]+\/pending-stream|messages\/[\w-]+))(\?.*)?$/, route => {
+      if (offline) return route.abort()
+      const { pathname, search } = new URL(route.request().url())
+      return route.continue({ url: "http://127.0.0.1:" + port + pathname + search,
+        headers: { ...route.request().headers(), "x-sira-fixture": "loopback" } })
+    })
+    if (initial) await page.route("**/api/chats/workspace-chat", route => json(route, { chat: {
+      id: "workspace-chat", userId: "owner", title: "Energía solar", model: model.name, messages: state.messages,
+    } }))
     const documents: { path: string; method: string; body?: Record<string, any>; key?: string }[] = []
     if (args.includes("--documents")) {
       await page.route(/\/api\/(doc\/(generate|receipt)|agent\/artifact\/[a-f0-9]{16})(\?.*)?$/, route => {
@@ -534,11 +555,13 @@ async function academicSession(page: Page, args: string[], fresh = false) {
       await expect(stop).toBeVisible()
     }
     const enqueue = composer.getByRole("button", { name: /Enviar mensaje · se procesa en orden/ })
-    return { ...state, initial, events, requests, documents, child, input, stop, send, enqueue, close, errors }
+    return { ...state, initial, events, requests, documents, child, input, stop, send, enqueue, close, errors,
+      disconnect: (value: boolean) => { offline = value },
+      reply: () => state.messages.at(-1)?.content }
   } catch (error) { close(); throw error }
 }
 
-test("academic search keeps a second chat selected and stopping it cancels only its pending HTTP request", async ({ page }) => {
+test("academic search keeps a second chat selected and stopping it ends only its own task", async ({ page }) => {
   const s = await academicSession(page, [])
   try {
     await s.send()
@@ -547,8 +570,7 @@ test("academic search keeps a second chat selected and stopping it cancels only 
     await s.send(secondAcademic)
     await s.input.fill("Mi borrador eólico")
     s.child.send(academicPrompt)
-    await expect.poll(() => s.events.filter(e => e.finished).length).toBe(1)
-    await expect.poll(() => s.messages.length).toBe(4)
+    await expect.poll(s.reply).toBe("Resultado solar de prueba.")
     await expect(s.input).toHaveValue("Mi borrador eólico")
     await expect(s.stop).toBeVisible()
     await s.stop.click()
@@ -560,6 +582,7 @@ test("academic search keeps a second chat selected and stopping it cancels only 
     await page.locator('[data-chat-row-id="' + chatId + '"]:visible').first().click()
     await expect(page.getByText("Resultado solar de prueba.", { exact: true })).toBeVisible()
     await expect(bubble(page, academicPrompt)).toHaveCount(1)
+    expect(s.messages).toHaveLength(4)
     expect(s.requests.map(r => r.chatId)).toEqual([chatId, otherId])
     expect(s.requests.map(r => r.topK)).toEqual([2, 3])
     expect(s.requests.every(r => typeof r.idempotencyKey === "string" && r.idempotencyKey.length > 5)).toBe(true)
@@ -571,37 +594,108 @@ test("academic search keeps a second chat selected and stopping it cancels only 
 for (const scenario of ["rollback", "hold-commit", "lost-connection"] as const) {
   test("academic search settles the visible turn on " + scenario, async ({ page }, info) => {
     const s = await academicSession(page, ["--" + scenario])
+    const report = page.getByText("Resultado solar de prueba.", { exact: true })
     try {
       await s.send()
       const badge = page.locator("[data-search-activity-id]").last()
       await expect(badge).toContainText("Recopilando")
+      s.disconnect(scenario === "lost-connection")
+      s.child.send(academicPrompt)
       if (scenario === "lost-connection") {
-        s.child.send("disconnect-stream")
-        await expect(page.getByText(/Se interrumpió la búsqueda/).first()).toBeVisible()
-      } else {
-        s.child.send(academicPrompt)
-        if (scenario === "hold-commit") {
-          await expect.poll(() => s.events.some(e => e.saving)).toBe(true)
-          await expect(page.getByText("Resultado solar de prueba.", { exact: true })).toBeVisible()
-          await expect(s.stop).toBeVisible()
-          expect(s.messages).toHaveLength(2)
-          s.child.send("persist")
-        }
-        await expect(page.getByText("Resultado solar de prueba.", { exact: true })).toBeVisible()
-        if (scenario === "rollback") {
-          await expect(page.getByText(/no se guardó en el historial/i).first()).toBeVisible()
-          expect(s.events.filter(e => e.committed)).toEqual([])
-        }
+        // The search went on, and the page reads it when it is back.
+        await expect.poll(s.reply).toBe("Resultado solar de prueba.")
+        await expect(badge).toContainText("Recopilando")
+        await expect(s.stop).toBeVisible()
+        s.disconnect(false)
       }
+      if (scenario === "hold-commit") {
+        await expect.poll(() => s.events.some(e => e.saving)).toBe(true)
+        await expect(badge).toContainText("Guardando el informe")
+        await expect(s.stop).toBeVisible()
+        await expect(report).toHaveCount(0)
+        s.child.send("persist")
+      }
+      if (scenario === "rollback") {
+        await expect(page.getByText(/No se pudo confirmar el guardado/).first()).toBeVisible()
+        await expect(page.getByRole("button", { name: "Intentar de nuevo" })).toBeVisible()
+        await expect(report).toHaveCount(0)
+      } else await expect(report).toBeVisible({ timeout: 15_000 })
       await expect(s.stop).toHaveCount(0)
       await expect(bubble(page, academicPrompt)).toHaveCount(1)
       await page.screenshot({ path: info.outputPath("academic-" + scenario + ".png") })
       expect(s.requests).toHaveLength(1)
+      expect(s.messages).toHaveLength(4)
       expect(s.calls).toEqual([])
       expect(s.errors).toEqual([])
     } finally { s.close() }
   })
 }
+
+test("academic search goes on without its page: a reload finds how far it is and, later, its report", async ({ page }, info) => {
+  const s = await academicSession(page, [])
+  try {
+    await s.send()
+    const badge = page.locator("[data-search-activity-id]")
+    await expect(badge).toContainText("Recopilando")
+    await page.reload({ waitUntil: "domcontentloaded" })
+    await expect(bubble(page, academicPrompt)).toHaveCount(1, { timeout: 30_000 })
+    await expect(badge).toContainText("Recopilando")
+    await expect(s.stop).toBeVisible()
+    await badge.click()
+    await expect(page.getByRole("link", { name: "Investigación solar de prueba" })).toBeVisible()
+    await page.screenshot({ path: info.outputPath("academic-reloaded.png"), animations: "disabled" })
+
+    // Nobody has the chat open while it ends.
+    await page.goto("/icon.svg")
+    s.child.send(academicPrompt)
+    await expect.poll(s.reply).toBe("Resultado solar de prueba.")
+    await open(page)
+    await expect(page.getByText("Resultado solar de prueba.", { exact: true })).toBeVisible()
+    await expect(badge).toContainText("Investigación guardada")
+    await expect(s.stop).toHaveCount(0)
+    expect(s.events.filter(e => e.stopped)).toEqual([])
+    expect(s.requests).toHaveLength(1)
+    expect(s.errors).toEqual([])
+  } finally { s.close() }
+})
+
+test("academic search that fails says so and is made again in its place, also with other words", async ({ page }, info) => {
+  const s = await academicSession(page, [])
+  try {
+    await s.send()
+    s.child.send({ fail: academicPrompt })
+    await expect(page.getByText(/No se pudo completar la búsqueda académica/).first()).toBeVisible()
+    await expect(s.stop).toHaveCount(0)
+    await expect(page.locator("[data-search-activity-id]")).toHaveCount(0)
+    await page.screenshot({ path: info.outputPath("academic-failed.png"), animations: "disabled" })
+    await page.getByRole("button", { name: "Intentar de nuevo" }).click()
+    await expect.poll(() => s.events.filter(e => e.run).length).toBe(2)
+    await expect(page.locator("[data-search-activity-id]")).toContainText("Recopilando")
+    s.child.send(academicPrompt)
+    await expect(page.getByText("Resultado solar de prueba.", { exact: true })).toBeVisible()
+    await expect(bubble(page, academicPrompt)).toHaveCount(1)
+    expect(s.messages).toHaveLength(4)
+
+    const row = page.getByRole("article", { name: "Mensaje del usuario" }).last()
+    await row.hover()
+    await row.getByRole("button", { name: "Editar", exact: true }).click()
+    await row.getByRole("textbox", { name: "Editar instrucción" }).fill(secondAcademic)
+    await row.getByRole("button", { name: "Enviar", exact: true }).click()
+    await expect.poll(() => s.events.filter(e => e.run).at(-1)?.run).toBe(secondAcademic)
+    await expect(page.locator("[data-search-activity-id]")).toContainText("Recopilando")
+    await expect(page.getByText("Resultado solar de prueba.", { exact: true })).toHaveCount(0)
+    s.child.send(secondAcademic)
+    await expect(page.getByText("Resumen eólico de prueba.", { exact: true })).toBeVisible()
+    await expect(bubble(page, academicPrompt)).toHaveCount(0)
+    await expect(bubble(page, secondAcademic)).toHaveCount(1)
+    expect(s.messages.map(m => m.content).slice(2)).toEqual([secondAcademic, "Resumen eólico de prueba."])
+    expect(s.requests.map(r => [r.query, r.topK])).toEqual([[academicPrompt, 2], [academicPrompt, 2], [secondAcademic, 3]])
+    expect(s.requests[0].userMessageId).toBeUndefined()
+    expect(s.requests.slice(1).map(r => r.userMessageId)).toEqual([s.messages[2].id, s.messages[2].id])
+    expect(s.calls).toEqual([])
+    expect(s.errors).toEqual([])
+  } finally { s.close() }
+})
 
 test("academic search can be revisited while still collecting, with a single launch and a usable source panel", async ({ page }, info) => {
   const s = await academicSession(page, [])
@@ -626,7 +720,7 @@ test("academic search can be revisited while still collecting, with a single lau
     await page.getByRole("button", { name: "Cerrar actividad" }).click()
     await expect(badge).toContainText("Investigación completada")
     expect(s.requests).toHaveLength(1)
-    expect(s.events.filter(e => e.committed)).toHaveLength(1)
+    expect(s.messages).toHaveLength(4)
     expect(s.errors).toEqual([])
   } finally { s.close() }
 })
@@ -702,7 +796,7 @@ test("academic search opens archived results after reload without repeating the 
     await s.send()
     s.child.send(academicPrompt)
     await expect(page.locator("[data-search-activity-id]")).toContainText("Investigación completada")
-    await expect.poll(() => s.messages.length).toBe(4)
+    expect(s.messages).toHaveLength(4)
     await page.reload({ waitUntil: "domcontentloaded" })
     await expect(page.getByText("Resultado solar de prueba.", { exact: true })).toBeVisible()
     const badge = page.locator("[data-search-activity-id]")
@@ -789,8 +883,7 @@ test("command turn runs /research with only the public question, a stable receip
     await expect(page.locator("[data-search-activity-id]")).toContainText("Investigación completada")
     await expect(bubble(page, query)).toHaveCount(1)
     expect(posts).toEqual(["/search/agentic"])
-    expect(s.messages.map(row => row.content).slice(-2)).toEqual([query, "Resultado solar de prueba."])
-    expect(s.events.filter(e => e.committed)).toHaveLength(1)
+    expect(s.messages.map(row => row.content).slice(2)).toEqual([query, "Resultado solar de prueba."])
     expect(s.errors).toEqual([])
   } finally { s.close() }
 })
@@ -857,7 +950,7 @@ test("command turn stays in its own queue when another chat is opened and uses t
     await expect.poll(async () => (await queue()).length).toBe(0)
     await expect(page.locator("[data-search-activity-id]")).toContainText("Investigación completada")
     expect(posts).toEqual(["/ai/generate", "/search/agentic"])
-    expect(s.events.filter(e => e.committed)).toHaveLength(1)
+    expect(s.messages).toHaveLength(6)
     expect(s.errors).toEqual([])
   } finally { s.close() }
 })

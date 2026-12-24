@@ -1,4 +1,5 @@
 import { normalizeBackendAssetUrl } from "@/lib/attachment-url"
+import { cardInProgress } from "@/lib/chat/cloud-task"
 import { imageSettingsFromText } from "@/lib/chat/composer-auto-mode"
 import { turnMetadata } from "@/lib/chat/linked-prompts"
 import { imageAssetsFromMessages, type PictureTarget, type WorkspaceImage } from "@/lib/image-workspace"
@@ -73,11 +74,6 @@ export function savedPicture(message?: { metadata?: unknown }): PictureCard | nu
 
 /** The picture that a card is waiting for: null once it arrived, failed or was stopped. */
 export function pictureInProgress(message: { content?: string; metadata?: unknown }): PictureCard | null {
-  const card = /^```agent-task-state\n([\s\S]*?)\n```/.exec(message.content || "")
-  const picture = card && savedPicture(message)
-  if (!picture) return null
-  try {
-    if (JSON.parse(card[1]).error) return null
-  } catch { return null }
-  return { ...picture, sourceUrl: normalizeBackendAssetUrl(picture.sourceUrl) || undefined }
+  const picture = cardInProgress(message.content) && savedPicture(message)
+  return picture ? { ...picture, sourceUrl: normalizeBackendAssetUrl(picture.sourceUrl) || undefined } : null
 }

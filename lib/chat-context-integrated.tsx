@@ -239,8 +239,6 @@ const collectRecentDocumentContextIds = (messages: any[] = []) => {
 };
 
 export interface Message {
-  /** Ephemeral research progress stays outside the message body. */
-  academic?: import("./chat/academic-history").ResearchBadge
   id: string
   chatId: string
   role: "USER" | "ASSISTANT"

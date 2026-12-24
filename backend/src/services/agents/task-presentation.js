@@ -56,9 +56,9 @@ function publicPicture({ request, ...card }) {
   return { ...fields(card, 'aspectRatio imageCount sourceUrl'), request: again };
 }
 
-// What a voice or a song was asked with, besides its text.
+// What a voice, a song or a search was asked with, besides its text.
 function publicRequest(request) {
-  const again = fields(request, 'model modelId language accent effect stability voiceId durationSeconds style mood influence');
+  const again = fields(request, 'model modelId language accent effect stability voiceId durationSeconds style mood influence topK target batchSize');
   if (request?.voiceSettings) again.voiceSettings = fields(request.voiceSettings, 'stability similarity_boost style use_speaker_boost');
   return again;
 }
@@ -77,6 +77,8 @@ function publicTaskMetadata(input) {
   if (row.documentPolicy) result.documentPolicy = policy(row.documentPolicy);
   if (row.picture) result.picture = publicPicture(row.picture);
   if (row.request) result.request = publicRequest(row.request);
+  // What an academic search found is shown with its report, as the search made it.
+  if (row.kind === 'research' && row.selectedSources) Object.assign(result, { selectedSources: row.selectedSources, stats: row.stats });
   if (row.workspaceDelivery) result.workspaceDelivery = fields(row.workspaceDelivery, 'status workspaceId imported');
   for (const key of ['transcriptionFileIds', 'sourceFileIds', 'companionFileIds', 'stoppedFileIds', 'mediaDeliveryChanges']) {
     if (Array.isArray(row[key])) result[key] = strings(row[key]);
@@ -128,6 +130,7 @@ const allowedErrors = {
   E_MUSIC_CREDITS: 'No hay créditos suficientes para una pista de esta duración. Prueba con una más corta.',
   E_MUSIC_MODEL: 'El modelo de música elegido no está disponible. Elige otro y vuelve a intentarlo.',
   E_WEB_PAGE: 'No se pudo crear la página web. Intenta de nuevo en unos segundos.',
+  E_RESEARCH: 'No se pudo completar la búsqueda académica. Intenta de nuevo en unos segundos.',
 };
 
 function taskError(message, code) {
@@ -211,6 +214,9 @@ function publicTaskEvent(event) {
       return { ...result, ...publicToolOutput(result.tool, event) };
     case 'file_artifact':
       if (event.artifact) result.artifact = publicArtifact(event.artifact);
+      break;
+    case 'research':
+      result.step = event.step; // already only what its card draws (chat-task.js)
       break;
     case 'cowork_file_changed':
       result.file = fields(event.file, 'id path version mime size artifactId');

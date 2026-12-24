@@ -2,6 +2,9 @@
  * search-agentic — SSE endpoint that streams the agentic batched
  * academic search.
  *
+ * With `background: true` and a chat, the search is a task of that chat instead:
+ * 202 with its receipt, and it goes on with the page closed (chat-task.js).
+ *
  *   POST /api/search/agentic
  *     body: {
  *       query:     string,                    // required, ≥ 2 chars
@@ -33,6 +36,7 @@ const prisma = (() => {
   try { return require("../config/database"); } catch { return null; }
 })();
 const { streamResearch } = require("../services/searchBrain/chat-stream");
+const { searchInCloud } = require("../services/searchBrain/chat-task");
 
 const router = express.Router();
 const VALID_PROVIDERS = new Set(Object.keys(REGISTRY));
@@ -64,6 +68,9 @@ router.post(
     body("discipline").optional().isIn(DISCIPLINE_IDS),
     body("mailto").optional().isString(),
     body("resolveDois").optional().isBoolean().toBoolean(),
+    body("background").optional().isBoolean(),
+    // The question of a search that is made again, already in the chat.
+    body("userMessageId").optional().isString().trim().isLength({ max: 200 }),
   ],
   authenticateToken,
   async (req, res) => {
@@ -71,7 +78,8 @@ router.post(
     if (!errors.isEmpty()) return res.status(400).json({ error: "invalid_query" });
 
     const body = req.body;
-    return streamResearch(req, res, { prisma, runAgenticBatch, options: {
+    const answer = body.background === true && body.chatId ? searchInCloud : streamResearch;
+    return answer(req, res, { prisma, runAgenticBatch, options: {
       query: body.query,
       target: body.target,
       batchSize: body.batchSize,

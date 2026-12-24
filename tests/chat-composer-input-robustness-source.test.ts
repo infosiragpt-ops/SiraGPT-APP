@@ -71,7 +71,9 @@ describe("chat composer input robustness", () => {
     assert.match(source, /msg: slash \? rawMsg : msg,/)
     assert.match(source, /if \(parseSlashPrefix\(item\.msg\) \|\| shouldUseDedicatedAcademicSearch/)
     assert.doesNotMatch(source, /runSlashCommand|research-agent\/stream|copyTextSafe\(lastReport/)
-    assert.match(source, /setInput\(previous => previous \|\| rawMsg\)/)
+    // One that never left goes back with its command.
+    assert.match(source, /const written = slash \? rawMsg : msg;/)
+    assert.match(source, /returnToComposer\(written, composerFiles\)/)
   })
 
   it("opens every right-pane tenant full screen on phones", () => {

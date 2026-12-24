@@ -79,7 +79,7 @@ describe("research citations and labels", () => {
 
 describe("adaptive academic search state telemetry", () => {
   it("uses an adaptive candidate target for small counts and tracks live pipeline state", () => {
-    let state = newAcademicSearch("u1", "c1", "t1", "m1", "búscame 2 artículos científicos de gestión administrativa")
+    let state = newAcademicSearch("búscame 2 artículos científicos de gestión administrativa")
     expect(state.topK).toBe(2)
     expect(state.target).toBe(24)
     expect(state.stage).toBe("preparing")

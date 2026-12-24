@@ -22,6 +22,14 @@ export function localTaskCard(label: string, error?: string): string {
   }) + "\n```"
 }
 
+/** Whether a message is still the card of its task: false once its result arrived, or it failed or was stopped. */
+export function cardInProgress(content = ""): boolean {
+  const card = /^```agent-task-state\n([\s\S]*?)\n```/.exec(content)
+  try {
+    return Boolean(card && !JSON.parse(card[1]).error)
+  } catch { return false }
+}
+
 type Row = { id: string; role: string; content: string; metadata?: unknown }
 
 /** Null when the answer came in the request itself. */

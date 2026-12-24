@@ -4,13 +4,16 @@ import { describe, expect, it, vi } from 'vitest'
 import { resolveCatalogModel } from '@/lib/chat/catalog-model'
 import { imageAssetsFromMessages } from '@/lib/image-workspace'
 import { classifyIntentFastPath } from '@/lib/ai-service'
+import { academicSearchSize } from '@/lib/chat/academic-search'
 import { answeredPiece, askedWith, besidePiece, pieceFor, PIECE_LABELS } from '@/lib/chat/cloud-pieces'
 import { pictureCard, pictureFor, pictureInProgress, savedPicture } from '@/lib/chat/cloud-picture'
 import { adoptCloudTask, cloudTaskReceipt, localTaskCard } from '@/lib/chat/cloud-task'
 import { collectImageUploadFileIds } from '@/lib/chat/image-references'
+import { researchQueryIssue } from '@/lib/chat/composer-command'
 import { parseMessageFilesForRender } from '@/lib/chat/message-rendering'
 import { describeGenerateFailure } from '@/lib/generate-retry-policy'
 import { readPictureTurn } from '@/lib/chat/picture-intent'
+import { shouldUseDedicatedAcademicSearch } from '@/lib/academic-search-intent'
 
 // Exercise the actual async handlers while keeping unrelated UI/services out.
 const source = readFileSync('components/chat-interface-enhanced.tsx', 'utf8')
@@ -18,6 +21,8 @@ const tree = ts.createSourceFile('chat.tsx', source, ts.ScriptTarget.Latest, tru
 const declared = new Map<string, ts.Expression>()
 const visit = (node: ts.Node) => {
   if (ts.isVariableDeclaration(node) && node.initializer) declared.set(node.name.getText(tree), node.initializer)
+  // What an edited message does.
+  if (ts.isBinaryExpression(node) && node.left.getText(tree) === 'editRegenRef.current') declared.set('editMessage', node.right)
   ts.forEachChild(node, visit)
 }
 visit(tree)
@@ -47,7 +52,7 @@ function fixture() {
     apiClient: {
       generateImage: vi.fn(async (): Promise<any> => receipt), generateWebPage: vi.fn(async (): Promise<any> => receipt),
       makePiece: vi.fn(async (): Promise<any> => receipt), generateSpeechMessage: vi.fn(async (): Promise<any> => receipt),
-      generateMusicMessage: vi.fn(async (): Promise<any> => receipt), editUserMessage: vi.fn(async () => ({})), pictureIntent: vi.fn(async (): Promise<any> => null),
+      generateMusicMessage: vi.fn(async (): Promise<any> => receipt), searchAcademicSources: vi.fn(async (): Promise<any> => receipt), editUserMessage: vi.fn(async () => ({})), pictureIntent: vi.fn(async (): Promise<any> => null),
     },
     console: { error: vi.fn(), warn: vi.fn() },
     isCurrentChatStreaming: false, isCurrentChatLocalJobBusy: false, sendInFlightChatsRef: { current: new Set() },
@@ -57,8 +62,12 @@ function fixture() {
     deriveSmartChatTitle: (text: string) => text, agentTaskService: { cancelTask: vi.fn(async () => ({ ok: true })) },
     localJobControllersRef: { current: new Map() }, agentTaskIdsByChatRef: { current: new Map() }, manualTaskTargetsRef: { current: new Map() },
     setAgentTaskRecoveryHydrationNonce: vi.fn(), returnToComposer: vi.fn(),
+    // An edited message, and what it takes to search.
+    queueOwnerId: 'person', currentChatId: 'chat-a', isQuoteTurn: () => false, documentRevision: () => null, isVoiceGenerationActive: false,
+    academicSearchSize, shouldUseDedicatedAcademicSearch, researchQueryIssue, SEARCH_NOT_ALLOWED: 'not allowed',
+    readComposerPermission: () => 'auto', composerDisablesAgentic: (permission: string) => permission === 'read',
   }
-  for (const name of ['followCloudTask', 'makeInCloud', 'launchPiece', 'pieceCard', 'makePiece', 'goBackTo', 'askAgain', 'makePieceAgain', 'launchPicture', 'paintedAs', 'drawPicture', 'drawAgain', 'resendPieceQuestion', 'answerInProgress']) {
+  for (const name of ['followCloudTask', 'makeInCloud', 'launchPiece', 'pieceCard', 'makePiece', 'goBackTo', 'askAgain', 'makePieceAgain', 'launchPicture', 'paintedAs', 'drawPicture', 'drawAgain', 'resendPieceQuestion', 'answerInProgress', 'maySearch']) {
     host[name] = (...args: unknown[]) => handler(name, host)(...args)
   }
   return { host, files: () => files }
@@ -67,7 +76,7 @@ function fixture() {
 describe('queued generation keeps the independent composer draft', () => {
   it('uses web-development attachments captured with the queued prompt', async () => {
     const f = fixture()
-    const result = await handler('makePiece', f.host)('webdev', 'Mejora esta web', { files: [{ id: 'queued-source', name: 'source.html' }] }, 'msg-assistant')
+    const result = await handler('makePiece', f.host)('webdev', 'Mejora esta web', { files: [{ id: 'queued-source', name: 'source.html' }] })
     expect(result).toBe(true)
     expect(f.host.apiClient.generateWebPage).toHaveBeenCalledWith(expect.objectContaining({ files: ['queued-source'], model: 'text-a' }))
     expect(f.files()).toEqual([{ id: 'new-draft-file', name: 'pending.png' }])
@@ -76,12 +85,14 @@ describe('queued generation keeps the independent composer draft', () => {
 
   it('reports a web page that could not start, with its card closed', async () => {
     const f = fixture()
+    const question = { id: 'msg-user', role: 'USER', content: 'Mejora esta web' }
+    f.host.currentChat.messages = [question, { id: 'msg-assistant', role: 'ASSISTANT', content: '' }]
     f.host.setCurrentChat = vi.fn((change) => { f.host.currentChat = change(f.host.currentChat) })
     f.host.apiClient.generateWebPage.mockRejectedValue(new Error('Ya tienes 3 tareas en curso'))
-    expect(await handler('makePiece', f.host)('webdev', 'Mejora esta web', { files: [{ id: 'queued-source' }] }, 'msg-assistant')).toBe(false)
+    expect(await handler('makePiece', f.host)('webdev', 'Mejora esta web', { files: [{ id: 'queued-source' }] }, { question, placeholderId: 'msg-assistant' })).toBe(false)
     expect(f.host.toast.error).toHaveBeenCalledWith('Ya tienes 3 tareas en curso')
-    expect(f.host.currentChat.messages).toHaveLength(1)
-    expect(f.host.currentChat.messages[0].content).toBe(localTaskCard('Creando la página web', 'Ya tienes 3 tareas en curso'))
+    expect(f.host.currentChat.messages).toHaveLength(2)
+    expect(f.host.currentChat.messages[1].content).toBe(localTaskCard('Creando la página web', 'Ya tienes 3 tareas en curso'))
     expect(f.host.markLocalJobIdle).toHaveBeenCalled()
     expect(f.host.manualTaskTargetsRef.current.size).toBe(0)
   })
@@ -173,10 +184,11 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
 
   it('a chart, a calculation, a plan or a mini app: made by the picked model in its chat', async () => {
     for (const kind of ['viz', 'math', 'plan', 'artifact'] as const) {
-      const { host, ids } = open([{ id: 'msg-user', role: 'USER', content: 'hazlo' }, { id: 'msg-assistant', role: 'ASSISTANT', content: '' }])
+      const question = { id: 'msg-user', role: 'USER', content: 'hazlo' }
+      const { host, ids } = open([question, { id: 'msg-assistant', role: 'ASSISTANT', content: '' }])
       let card = ''
       host.apiClient.makePiece = vi.fn(async () => { card = host.currentChat.messages[1].content; return receipt })
-      expect(await handler('makePiece', host)(kind, 'hazlo', {}, 'msg-assistant')).toBe(true)
+      expect(await handler('makePiece', host)(kind, 'hazlo', {}, { question, placeholderId: 'msg-assistant' })).toBe(true)
       expect(host.apiClient.makePiece).toHaveBeenCalledWith(kind, { prompt: 'hazlo', chatId: 'chat-a', provider: 'provider-a', model: 'text-a' })
       expect(card).toBe(localTaskCard(PIECE_LABELS[kind]))
       expect(ids()).toEqual(['saved-question', 'saved-answer'])
@@ -209,12 +221,14 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
   // Each is asked for with what the person had chosen, and with that it is made again.
   const voice = { model: 'ElevenLabs', language: 'Español', stability: 40, voiceId: 'v-1', voiceSettings: { stability: 0.4 } }
   const song = { model: 'Suno V4', durationSeconds: 60, style: 'Cumbia' }
+  const articles = { topK: 25, target: 300, batchSize: 20 }
 
-  it('a voice, a song or a web page that failed is made again as it was asked for', async () => {
+  it('a voice, a song, a web page or a search that failed is made again as it was asked for', async () => {
     const failed = (kind: string, request?: object) => ({ id: 'made', role: 'ASSISTANT', content: localTaskCard('…', 'No se pudo.'), metadata: { source: 'agent-task', kind, status: 'error', request } })
     const cases = [
       ['speech', voice, 'generateSpeechMessage', { ...voice, text: 'Buenos días' }],
       ['music', song, 'generateMusicMessage', { ...song, text: 'Buenos días', background: true }],
+      ['research', articles, 'searchAcademicSources', { ...articles, query: 'Buenos días' }],
       ['webdev', undefined, 'generateWebPage', { prompt: 'Buenos días', displayPrompt: 'Buenos días', files: ['f'], provider: 'provider-a', model: 'text-a' }],
     ] as const
     for (const [kind, request, call, sent] of cases) {
@@ -223,8 +237,15 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
       expect(host.currentChat.messages[1].content).toBe(localTaskCard(PIECE_LABELS[kind]))
       await vi.waitFor(() => expect(ids()).toEqual(['saved-question', 'saved-answer']))
       expect(host.apiClient[call]).toHaveBeenCalledWith({ ...sent, chatId: 'chat-a', regenerate: true, userMessageId: 'saved-question' })
+      expect(host.apiClient.editUserMessage).toHaveBeenCalledWith('saved-question', { content: 'Buenos días' })
     }
   })
+
+  const edited = (host: any, text: string) => {
+    for (const message of host.currentChat.messages) message.chatId = 'chat-a'
+    host.currentChatRef = { current: host.currentChat }
+    return handler('editMessage', host)('saved-question', text)
+  }
 
   it('one that never left the page keeps its choices for the next try', async () => {
     const { host, ids } = open()
@@ -239,10 +260,44 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
   it('the edited text of a voice or a song is said or sung, never read as a message', async () => {
     for (const [kind, request, call] of [['speech', voice, 'generateSpeechMessage'], ['music', song, 'generateMusicMessage']] as const) {
       const { host } = open([{ ...asked, content: 'Hola' }, { id: 'made', role: 'ASSISTANT', content: 'audio', metadata: { source: 'agent-task', kind, request } }])
-      await handler('resendPieceQuestion', host)(asked, 'dibuja un gato')
+      edited(host, 'dibuja un gato')
+      await vi.waitFor(() => expect(host.apiClient[call]).toHaveBeenCalledWith(expect.objectContaining({ ...request, text: 'dibuja un gato', userMessageId: 'saved-question' })))
       expect(host.apiClient.pictureIntent).not.toHaveBeenCalled()
-      expect(host.apiClient[call]).toHaveBeenCalledWith(expect.objectContaining({ ...request, text: 'dibuja un gato', userMessageId: 'saved-question' }))
     }
+  })
+
+  it('an edited question that asks for articles is another search, if searching is allowed', async () => {
+    const research = { id: 'made', role: 'ASSISTANT', content: 'Informe', metadata: { source: 'agent-task', kind: 'research', request: articles } }
+    const search = async (content: string, answer: object, text: string, permission = 'auto') => {
+      const { host } = open([{ ...asked, content }, answer])
+      host.readComposerPermission = () => permission
+      const done = edited(host, text)
+      if (done !== 'keep') await vi.waitFor(() => expect(host.manualTaskTargetsRef.current.size).toBe(1))
+      return host
+    }
+    const sent = (query: string, topK: number) => ({ ...academicSearchSize(query, 25), topK, query, chatId: 'chat-a', regenerate: true, userMessageId: 'saved-question' })
+    // One sent with /research keeps how many it asked for unless its words say another number.
+    for (const [from, answer, text, topK] of [
+      ['Energía solar', research, 'Energía eólica', 25],
+      ['Energía solar', research, 'tres estudios de energía eólica', 3],
+      ['Busca dos artículos científicos sobre sueño', research, 'Busca cinco artículos científicos sobre memoria', 5],
+      ['haz un gráfico de mis ventas', chart, 'Busca dos artículos científicos sobre ventas', 2],
+    ] as const) {
+      const host = await search(from, answer, text)
+      expect(host.apiClient.searchAcademicSources).toHaveBeenCalledWith(sent(text, topK))
+      expect(host.apiClient.pictureIntent).not.toHaveBeenCalled()
+    }
+    // The text stays open when it may not leave: a private address, or a turn without searches.
+    for (const [text, permission] of [['estudios de persona@correo.example', 'auto'], ['Energía eólica', 'read'], ['Energía eólica', 'workspace']]) {
+      const host = await search('Energía solar', research, text, permission)
+      expect(host.toast.info).toHaveBeenCalledTimes(1)
+      expect([host.apiClient.searchAcademicSources.mock.calls, host.apiClient.editUserMessage.mock.calls]).toEqual([[], []])
+    }
+    // One that no longer asks for articles is read as a new message is.
+    const { host } = open([{ ...asked, content: 'Busca dos artículos científicos sobre sueño' }, research])
+    edited(host, 'explícame qué es el sueño')
+    await vi.waitFor(() => expect(host.editAndRegenerate).toHaveBeenCalledWith('saved-question', 'explícame qué es el sueño'))
+    expect(host.apiClient.searchAcademicSources).not.toHaveBeenCalled()
   })
 
   it('the edited question of a chart is read again, with what came before it', async () => {

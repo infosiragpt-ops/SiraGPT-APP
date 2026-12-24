@@ -12,6 +12,7 @@ export const PIECE_LABELS = {
   speech: "Generando audio",
   music: "Componiendo música",
   webdev: "Creando la página web",
+  research: "Buscando en índices académicos",
 } as const
 export type CloudPiece = keyof typeof PIECE_LABELS
 

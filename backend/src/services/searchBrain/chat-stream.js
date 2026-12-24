@@ -41,6 +41,25 @@ function publicMessage(row) {
     metadata: { source, idempotencyKey, questionId, selectedSources, stats } });
 }
 
+/** The report of a search, telling each step on the way. Null when it has none: its end was told too. */
+async function runSearch({ runAgenticBatch, options, signal, tell }) {
+  let markdown = '';
+  let selectedSources = [];
+  for await (const event of runAgenticBatch({ ...options, mailto: serviceContact(), signal })) {
+    if (signal.aborted) return null;
+    if (event.type === 'done') {
+      if (event.stats && markdown.trim()) return { markdown, selectedSources, stats: event.stats };
+      break;
+    }
+    if (event.type === 'summary' && typeof event.markdown === 'string') markdown = event.markdown;
+    if (event.type === 'selected' && Array.isArray(event.sources)) selectedSources = event.sources;
+    tell(safeEvent(event));
+    if (event.type === 'error' || event.type === 'aborted') return null;
+  }
+  if (!signal.aborted) tell(safeEvent({ type: 'error' }));
+  return null;
+}
+
 /** Shared lifecycle for the current event protocol and the legacy text
  * adapter. The adapter can translate progress, never authorize a turn or
  * decide whether it was saved. */
@@ -66,11 +85,7 @@ async function streamResearch(req, res, { prisma, runAgenticBatch, options, lega
     try { res.write(text); } catch { controller.abort(); }
   };
   const send = obj => write('data: ' + JSON.stringify(obj) + '\n\n');
-  const progress = evt => {
-    const event = safeEvent(evt);
-    if (legacy) legacy(event, send);
-    else send(event);
-  };
+  const progress = event => (legacy ? legacy(event, send) : send(event));
   res.setHeader('Cache-Control', 'private, no-store, no-transform');
   try {
     const prior = await turn.begin();
@@ -86,40 +101,22 @@ async function streamResearch(req, res, { prisma, runAgenticBatch, options, lega
     heartbeat.unref?.();
 
     let response = prior.response;
-    let markdown = '';
-    let selectedSources = [];
-    let stats = null;
+    let found = response?.metadata;
     let persisted = true;
     if (response) {
-      ({ selectedSources, stats } = response.metadata);
+      const { selectedSources, stats } = found;
       progress({ type: 'selected', topK: selectedSources.length, sources: selectedSources, rerankerWasUsed: !!stats.rerankerWasUsed });
       progress({ type: 'summary', markdown: response.content });
     } else {
-      for await (const event of runAgenticBatch({ ...options, mailto: serviceContact(), signal })) {
-        if (signal.aborted) return;
-        if (event.type === 'done') {
-          stats = event.stats;
-          break;
-        }
-        if (event.type === 'error' || event.type === 'aborted') {
-          progress(event);
-          return;
-        }
-        if (event.type === 'summary' && typeof event.markdown === 'string') markdown = event.markdown;
-        if (event.type === 'selected' && Array.isArray(event.sources)) selectedSources = event.sources;
-        progress(event);
-      }
-      if (signal.aborted) return;
-      if (!stats || !markdown.trim()) {
-        progress({ type: 'error' });
-        return;
-      }
+      found = await runSearch({ runAgenticBatch, options, signal, tell: progress });
+      if (!found) return;
       try {
-        response = await turn.commit({ markdown, selectedSources, stats, signal });
+        response = await turn.commit({ ...found, signal });
       } catch {
         persisted = false;
       }
     }
+    const { selectedSources, stats } = found;
     if (signal.aborted) return;
     const dbMessage = publicMessage(response);
     if (!legacy) send({ type: 'done', stats });
@@ -129,7 +126,7 @@ async function streamResearch(req, res, { prisma, runAgenticBatch, options, lega
   } catch {
     if (signal.aborted || res.destroyed) return;
     if (!res.headersSent) return res.status(503).json({ error: 'chat_unavailable' });
-    progress({ type: 'error' });
+    progress(safeEvent({ type: 'error' }));
   } finally {
     turn.release();
     clearInterval(heartbeat);
@@ -138,4 +135,4 @@ async function streamResearch(req, res, { prisma, runAgenticBatch, options, lega
   }
 }
 
-module.exports = { streamResearch };
+module.exports = { streamResearch, runSearch, publicTopic };

@@ -65,7 +65,7 @@ function resumableSearch(chat: Conversation, owner: string, reply: Message, data
   if (question?.role !== "USER" || !turn?.trim() || turnOf(question) !== turn) return
   for (const row of [question, reply]) {
     const meta = researchMetadata(row)
-    if (row.chatId !== chat.id || !isStableMessage(row) || row.error || row.academic || row.files?.length ||
+    if (row.chatId !== chat.id || !isStableMessage(row) || row.error || row.files?.length ||
         meta.source || meta.stoppedByUser || meta.stopUnconfirmed || meta.error || meta.regenerated) return
   }
   const { webSearchMeta, webSources } = researchMetadata(reply)

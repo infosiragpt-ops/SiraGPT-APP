@@ -146,8 +146,10 @@ async function ensureTaskMessages(db, task, { requireUser, files, content, docum
       }, select: { id: true } });
     }
     if (!pair.assistant) {
+      // Later than its question, also within its millisecond: asked again, the
+      // question drops what came after it.
       pair.assistant = await tx.message.create({ data: {
-        id: messageId(task, 'ASSISTANT'), chatId, role: 'ASSISTANT', content, timestamp: new Date(),
+        id: messageId(task, 'ASSISTANT'), chatId, role: 'ASSISTANT', content, timestamp: new Date(Date.now() + 1),
         metadata: publicTaskMetadata({ ...assistantMetadata, source: 'agent-task', taskId, displayGoal, status: 'running', documentPolicy }),
       }, select: { id: true } });
       pair.assistant = { id: pair.assistant?.id, status: 'running' };

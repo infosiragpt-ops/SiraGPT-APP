@@ -5417,6 +5417,27 @@ class ApiClient {
     });
   }
 
+  /** The academic indexes, searched as a task of the chat. Its report is the answer. */
+  async searchAcademicSources(data: {
+    query: string;
+    chatId: string;
+    topK?: number;
+    target?: number;
+    batchSize?: number;
+    /** The question, already in the chat. */
+    userMessageId?: string;
+    /** The one of its message: sent twice by the queue, it is one search. */
+    idempotencyKey?: string;
+  }): Promise<{ content?: string }> {
+    return this.request('/search/agentic', {
+      method: 'POST',
+      headers: { ...freshGenerateHeaders() },
+      body: JSON.stringify({ ...data, background: true }),
+      // Repeating it is safe: the same key gets the same task.
+      maxRetries: 1,
+    });
+  }
+
   // The server makes the page as a task of the chat, with the model the
   // person chose, and answers at once with its receipt.
   async generateWebPage(data: {

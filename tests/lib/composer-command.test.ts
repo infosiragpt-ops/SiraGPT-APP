@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest"
 import { parseSlashPrefix, planCommand, researchQueryIssue } from "@/lib/chat/composer-command"
-import { newAcademicSearch } from "@/lib/chat/academic-search"
 
 const base = {
   attachments: 0, coding: false, custom: false, otherTool: false, selectedSkills: false,
@@ -53,8 +52,5 @@ describe("command routing before a turn is consumed", () => {
     const topic = "Compara 10.1234/ABC(9) con\nhttps://doi.org/10.4567/a.b-10"
     expect(plan("/research " + topic)).toEqual({ prompt: topic })
     expect(plan("/research 太阳能")).toEqual({ prompt: "太阳能" })
-    expect(newAcademicSearch("a", "b", "c", "d", "tema", true).topK).toBe(25)
-    expect(newAcademicSearch("a", "b", "c", "d", "tema").topK).toBe(10)
-    expect(newAcademicSearch("a", "b", "c", "d", "tres estudios", true).topK).toBe(3)
   })
 })

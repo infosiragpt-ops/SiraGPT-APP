@@ -95,6 +95,7 @@ export type AgentTaskEvent =
   | { type: "cycle_stage"; taskId?: string; stage: string; status: "start" | "done" | string; label?: string; note?: string; ts?: string; seq?: number }
   | { type: "meta"; taskId?: string; goal: string; model: string; runtimeModel?: string; runtimeProvider?: string; tools: string[]; executionProfile?: Record<string, unknown>; intentAlignmentProfile?: Record<string, unknown>; taskPlan?: Record<string, unknown>; frameworks?: AgentFrameworkStatus; assistantMessageId?: string }
   | { type: "activity"; text: string; tool?: string; ts?: string; seq?: number }
+  | { type: "research"; step: import("./agentic-search").AgenticEvent; seq?: number }
   | { type: "step_start"; id: string; label: string; icon?: AgenticIcon; reasoning?: string }
   | { type: "step.started"; id: string; label: string; icon?: AgenticIcon; reasoning?: string }
   | { type: "step.updated"; id?: string; stepId?: string; label?: string; reasoning?: string }

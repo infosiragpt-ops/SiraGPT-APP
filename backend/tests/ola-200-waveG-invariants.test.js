@@ -122,7 +122,6 @@ describe("ola-200 wave G invariants", () => {
     assert.match(rr("lib/composer-layout.ts"), /memoizedMeasureComposerTextarea/);
     assert.match(rr("lib/codex-workspace-identity.ts"), /claimWorkspaceTabLock/);
     assert.match(rr("lib/agent-task-presentation.ts"), /followUpPresentationPayload/);
-    assert.match(rr("lib/agentic-search-service.ts"), /agenticSearchFetchInit/);
     assert.match(rr("lib/chat-input-normalize.ts"), /normalizeChatInputPayload/);
     assert.match(rr("lib/chat/message-rendering.ts"), /memoizedParseMarkdown/);
     assert.match(rr("lib/code-chat-sessions.ts"), /reusePersistedSessionOnRefresh/);

@@ -73,6 +73,8 @@ const labels = new Map([
   ['Plano listo', 'create'],
   ['Creando la mini app', 'create'],
   ['Mini app lista', 'create'],
+  ['Buscando en índices académicos', 'search'],
+  ['Investigación completada', 'search'],
 ]);
 
 /** @param {string} label */

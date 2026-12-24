@@ -1,9 +1,10 @@
 'use strict';
 
 /**
- * A picture, a voice, a song, a web page, a chart, a calculation, a floor plan
- * or a mini app belongs to its chat, not to the page that asked for it. The real
- * routes run here; the providers, the account and the database are fixtures.
+ * A picture, a voice, a song, a web page, a chart, a calculation, a floor plan,
+ * a mini app or an academic search belongs to its chat, not to the page that asked
+ * for it. The real routes run here; the providers, the account and the database are
+ * fixtures.
  */
 process.env.NODE_ENV = 'test';
 process.env.LOG_LEVEL = 'silent';
@@ -19,6 +20,25 @@ require('../src/services/plan-quota').recordApiUsage = async ({ userId, model, t
 const director = require('../src/services/media/image-rag-director');
 director.directImagePrompt = async ({ prompt }) => ({ prompt });
 director.directImageEditPrompt = async ({ editPrompt }) => ({ prompt: editPrompt });
+// The indexes: one batch, then what the test decides.
+const SOURCE = { title: 'Energía solar rural', source: 'openalex', year: 2025, journal: 'Solar', doi: '10.1000/solar', url: 'https://papers.example.org/solar', abstract: 'Resumen largo.' };
+const STATS = { totalCollected: 4, dedupedCount: 3, selectedCount: 1, elapsedMs: 1200 };
+require('../src/services/searchBrain/agenticBatch').runAgenticBatch = async function* search({ signal, ...options }) {
+  provider.asked.push(options);
+  yield { type: 'start', query: options.query, providers: ['openalex'], topK: options.topK, target: options.target, batchSize: options.batchSize };
+  yield { type: 'batch', provider: 'openalex', batchN: 1, unique: 4, received: 4, duplicates: 0, totalCollected: 4, target: options.target, sources: Array(8).fill(SOURCE) };
+  yield { type: 'batch_error', provider: 'crossref', batchN: 2, totalCollected: 4, error: 'engine sk-secret-value said no' };
+  await new Promise((resolve, reject) => {
+    provider.finish = resolve;
+    provider.fail = () => reject(new Error('engine sk-secret-value said no'));
+    signal.addEventListener('abort', () => { provider.aborted += 1; reject(signal.reason); }, { once: true });
+    if (provider.instant) resolve();
+  });
+  yield { type: 'systematic_review', certainty: { level: 'low' }, screeningDecisions: Array(400).fill(SOURCE) };
+  yield { type: 'selected', topK: 1, rerankerWasUsed: true, sources: [SOURCE] };
+  yield { type: 'summary', markdown: provider.report ?? '## Energía solar\n\nUn estudio.' };
+  yield { type: 'done', stats: STATS };
+};
 const { generateHttpApp } = require('./helpers/generate-http-app');
 const { publicTaskMetadata } = require('../src/services/agents/task-presentation');
 
@@ -175,6 +195,7 @@ const requests = {
   speech: ['/api/ai/generate-speech', (goal) => ({ text: goal, language: 'Spanish' })],
   music: ['/api/ai/generate-music', (goal) => ({ text: goal, durationSeconds: 20 })],
   webdev: ['/api/ai/generate-webdev', (goal) => ({ prompt: goal, provider: 'DeepSeek', model: 'deepseek-v4-flash' })],
+  research: ['/api/search/agentic', (goal) => ({ query: goal, topK: 2, target: 24, batchSize: 8 })],
   ...Object.fromEntries(Object.keys(PIECES).map((kind) => [kind, [kind === 'math' ? '/api/math/solve' : `/api/${kind}/generate`,
     (goal) => ({ prompt: goal, provider: 'DeepSeek', model: 'deepseek-v4-flash' })]])),
 };
@@ -202,6 +223,7 @@ for (const [kind, running, finished] of [
   ['math', 'Resolviendo el cálculo', 'Cálculo resuelto'],
   ['plan', 'Dibujando el plano', 'Plano listo'],
   ['artifact', 'Creando la mini app', 'Mini app lista'],
+  ['research', 'Buscando en índices académicos', 'Investigación completada'],
 ]) {
   test(`${kind}: the answer is made in the chat while nobody waits for it`, async () => {
     const { status, body } = await launch(kind);
@@ -240,13 +262,15 @@ for (const [kind, running, finished] of [
       assert.match(file.svg, /<svg[^]*Sala/);
       assert.match(file.dxf, /EOF/);
     } else if (kind === 'artifact') assert.deepEqual(file, { type: 'artifact', runtime: 'react', ...PIECES.artifact });
+    else if (kind === 'research') assert.equal(later.content, '## Energía solar\n\nUn estudio.');
     else {
       const [artifact] = card(later).artifacts;
       assert.deepEqual([artifact.kind, artifact.category, artifact.format], [kind, 'audio', 'mp3']);
       assert.match(artifact.model, /ElevenLabs/); // the engine the person chose is named in its player
     }
-    await until(() => charged.length, 'the usage');
-    assert.equal(charged.length, 1);
+    // A search asks no model of the person: it leaves no usage.
+    await until(() => (kind === 'research' ? titles : charged).length, 'the usage');
+    assert.equal(charged.length, kind === 'research' ? 0 : 1);
     assert.equal(titles.length, 1);
     assert.equal(h.db.rows.length, 2);
   });
@@ -388,6 +412,71 @@ test('image: a failure names the model and why, without the text of its provider
     assert.doesNotMatch(JSON.stringify([end, reply()]), /sk-secret-value|said no/);
   }
   assert.deepEqual(charged, []);
+});
+
+test('research: whoever opens the chat sees how far it is, and later its report with every source', async () => {
+  const { body } = await launch('research', {}, 'dame 2 artículos sobre energía solar');
+  await until(() => provider.finish, 'the indexes at work');
+  assert.deepEqual(provider.asked[0], { query: 'dame 2 artículos sobre energía solar', topK: 2, target: 24, batchSize: 8,
+    providers: undefined, language: undefined, discipline: undefined, resolveDois: undefined, mailto: undefined });
+  const steps = async (since) => (await (await h.api(`/api/agent/task/${body.taskId}/events?sinceSeq=${since}`)).json())
+    .events.filter(({ type }) => type === 'research').map(({ seq, step }) => ({ seq, ...step }));
+  const [start, batch, failed, ...rest] = await steps(0);
+  assert.deepEqual(rest, []);
+  assert.deepEqual([start.type, start.query, start.topK], ['start', 'dame 2 artículos sobre energía solar', 2]);
+  assert.deepEqual([batch.provider, batch.totalCollected, batch.sources.length], ['openalex', 4, 5]);
+  const { abstract, ...shownSource } = SOURCE;
+  assert.deepEqual(batch.sources[0], shownSource);
+  assert.deepEqual([failed.provider, failed.error], ['crossref', 'No se pudo completar esta etapa.']);
+  provider.finish();
+  await ended(body.taskId);
+  // Only what came after what was already read.
+  const after = await steps(failed.seq);
+  assert.deepEqual(after.map(({ type }) => type), ['systematic_review', 'selected', 'summary']);
+  assert.deepEqual([after[0].certainty.level, after[0].screeningDecisions, after[2].markdown], ['low', undefined, undefined]);
+  const { metadata } = await opened();
+  assert.deepEqual([metadata.kind, metadata.displayGoal, metadata.request], ['research', 'dame 2 artículos sobre energía solar', { topK: 2, target: 24, batchSize: 8 }]);
+  assert.deepEqual([metadata.selectedSources, metadata.stats], [[SOURCE], STATS]);
+});
+
+test('research: without a report there is no answer, and nobody reads the cause', async () => {
+  for (const end of [() => provider.fail(), () => { provider.report = ' '; provider.finish(); }]) {
+    h.db.rows.length = 0;
+    provider = { asked: [], aborted: 0, read: [] };
+    const { body } = await launch('research');
+    await until(() => provider.finish, 'the indexes at work');
+    end();
+    const closed = await ended(body.taskId);
+    assert.deepEqual([closed.status, closed.streamState.errorCode], ['error', 'E_RESEARCH']);
+    assert.match(card(reply()).error, /No se pudo completar la búsqueda académica/);
+    assert.deepEqual([reply().metadata.request, reply().metadata.selectedSources], [{ topK: 2, target: 24, batchSize: 8 }, undefined]);
+    assert.doesNotMatch(JSON.stringify([closed, reply()]), /sk-secret-value|said no/);
+  }
+});
+
+test('a reply that its chat could not keep is never called finished', async () => {
+  for (const kind of ['research', 'image']) {
+    h.db.rows.length = 0;
+    provider = { asked: [], aborted: 0, read: [] };
+    let refused = 0;
+    saves = (row, data) => { if (data.metadata.status === 'completed') { refused += 1; throw new Error('database sk-secret-value'); } };
+    const { body } = await launch(kind);
+    await until(() => provider.finish, 'the work');
+    provider.finish();
+    const closed = await ended(body.taskId);
+    assert.deepEqual([refused, closed.status, closed.streamState.errorCode], [1, 'error', 'E_MESSAGE_PERSISTENCE']);
+    assert.match(card(reply()).error, /No se pudo confirmar el guardado/);
+    assert.ok(reply().metadata.request || reply().metadata.picture, 'it can be asked for again');
+    assert.deepEqual([charged, titles], [[], []]);
+    assert.doesNotMatch(JSON.stringify([closed, reply()]), /sk-secret-value/);
+  }
+});
+
+test('research: a private address never reaches an index', async () => {
+  const { status, body } = await launch('research', {}, 'artículos de persona@correo.example');
+  assert.equal(status, 400);
+  assert.match(body.error, /Quita direcciones, enlaces y datos privados/);
+  assert.equal(h.db.rows.length + provider.asked.length, 0);
 });
 
 // A message that is already in the chat.

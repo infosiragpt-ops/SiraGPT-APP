@@ -18,7 +18,7 @@ describe("chat streaming render source contract", () => {
       "only an assistant message may be removed from stable rendering as the streaming candidate"
     )
 
-    assert.match(source, /const visible = \(message: any\) => Boolean\(message\.academic\) \|\| shouldRenderChatMessage\(message\)/)
+    assert.match(source, /const visible = \(message: any\) => shouldRenderChatMessage\(message\)/)
     assert.match(
       source,
       /streamingCandidate\s*\?\s*messages\.slice\(0, -1\)\.filter\(visible\)\s*:\s*messages\.filter\(visible\)/,

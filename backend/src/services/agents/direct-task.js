@@ -1,6 +1,6 @@
 'use strict';
 
-// A voice, a song, a web page, a chart… belongs to its chat, not to the page
+// A voice, a web page, a chart, a search… belongs to its chat, not to the page
 // that asked for it. The question and a running card are saved first, the
 // request is answered at once and the work goes on here, so closing the page
 // changes nothing. It is an ordinary task (same store, events, Stop, per-person limit
@@ -37,8 +37,9 @@ const database = () => require('../../config/database');
  * @param {object} [spec.metadata]   saved with the card and with the reply
  * @param {string[]} [spec.asked]    what the request says besides the question, saved for the same to be made again
  * @param {() => Promise<{ refusal?: { status: number, body: object }, files?: object[], fileIds?: string[] }>} [spec.prepare]
- * @param {(signal: AbortSignal) => Promise<{ artifact?: object, reply?: string, files?: object[], tokens?: number }>} spec.work
- *        artifact is shown in the card; files are drawn by the page with the reply
+ * @param {(signal: AbortSignal, report: (event: object) => void) => Promise<{ artifact?: object, reply?: string, files?: object[], tokens?: number, metadata?: object }>} spec.work
+ *        artifact is shown in the card; files are drawn by the page with the reply;
+ *        report tells how it goes, for a card that draws more than its single step
  * @param {(error: Error) => { code: string, reply?: string }} spec.explain
  * @param {(made: object, content: string) => Promise<void>} [spec.settle]  usage and chat title: once, only after a saved success
  */
@@ -113,13 +114,13 @@ async function work({ db, tasks, spec, turn, pair, task, controller }) {
   const startedAt = Date.now();
   let state = task.streamState;
 
-  // Null when the chat no longer takes the reply (deleted, or its question edited meanwhile).
-  const save = (status, card, { reply, files, tokens } = {}) => {
+  // Null when the chat does not take the reply: deleted, its question edited meanwhile, or no database.
+  const save = (status, card, { reply, files, tokens, metadata } = {}) => {
     const content = reply || tasks.serializeAgentState(card);
     return saveTaskAnswer(db, turn, pair, {
       content, tokens: tokens ?? Math.ceil(content.length / 4),
       ...(files?.length ? { files: JSON.stringify(files) } : {}),
-      metadata: { ...spec.metadata, source: 'agent-task', taskId, status, displayGoal: turn.displayGoal, updatedAt: new Date().toISOString() },
+      metadata: { ...spec.metadata, ...metadata, source: 'agent-task', taskId, status, displayGoal: turn.displayGoal, updatedAt: new Date().toISOString() },
     }).then(() => content, (err) => {
       console.warn(`[direct-task] ${spec.kind} reply not saved:`, err?.message || err);
       return null;
@@ -131,6 +132,8 @@ async function work({ db, tasks, spec, turn, pair, task, controller }) {
     // Saved before it is announced. A page that reads the chat as soon as the
     // task ends must find the reply there.
     const content = await save(status, events.reduce(tasks.reduceAgentState, state), answer);
+    // A reply is nowhere but in its chat. Not saved, the task did not end well.
+    if (content === null && status === 'completed' && !answer.artifact) return null;
     for (const event of events) {
       state = tasks.reduceAgentState(state, event);
       tasks.appendTaskEvent(task, event, state);
@@ -147,10 +150,11 @@ async function work({ db, tasks, spec, turn, pair, task, controller }) {
   const limit = setTimeout(() => controller.abort(interruption('E_TIMEOUT')), spec.maxRuntimeMs);
   pulse.unref();
   limit.unref();
+  const report = (event) => { if (!signal.aborted) tasks.appendTaskEvent(task, event, state); };
   let made = null;
   let failure = null;
   try {
-    const doing = Promise.resolve().then(() => spec.work(signal));
+    const doing = Promise.resolve().then(() => spec.work(signal, report));
     doing.catch(() => {}); // it may settle after a Stop, when nobody waits for it
     made = await Promise.race([doing, new Promise((_, reject) => {
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });
@@ -169,21 +173,21 @@ async function work({ db, tasks, spec, turn, pair, task, controller }) {
       ...(made.artifact ? [{ type: 'file_artifact', artifact: made.artifact }] : []),
       { type: 'done', stoppedReason: 'finalized' },
     ], made);
-    if (content !== null) await spec.settle?.(made, content);
-    return;
+    if (content !== null) return spec.settle?.(made, content);
+    if (made.artifact) return undefined;
+    failure = interruption('E_MESSAGE_PERSISTENCE');
   }
   const cut = signal.aborted && CUTS.has(signal.reason?.code) ? signal.reason.code : null;
   if (signal.aborted && !cut) {
     // Stop has already written the end of the task; its chat still says «working».
     task.status = 'cancelled';
-    await save('cancelled', taskStore.getTaskSnapshotForUser(taskId, userId)?.streamState || task.streamState);
-    return;
+    return save('cancelled', taskStore.getTaskSnapshotForUser(taskId, userId)?.streamState || task.streamState);
   }
-  const { code, reply } = cut ? { code: cut } : spec.explain(failure);
+  const { code, reply } = cut ? { code: cut } : failure.code === 'E_MESSAGE_PERSISTENCE' ? failure : spec.explain(failure);
   const cause = String(failure.message || failure).slice(0, 300);
   console.error(`[direct-task] ${spec.kind} failed (${code}):`, cause);
   // The card and the events show the text of the code; the cause stays in the log.
-  await finish('error', [
+  return finish('error', [
     { type: 'step_done', id: STEP, ok: false },
     { type: 'error', code, message: cause },
   ], { reply, stats: { error: cause } });

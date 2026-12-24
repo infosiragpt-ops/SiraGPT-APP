@@ -4,18 +4,22 @@
 // this store. Tests exercise the production claim/commit functions, not
 // PostgreSQL isolation, indexing, constraints or crash recovery.
 const assert = require('node:assert/strict');
+const { isDeepStrictEqual } = require('node:util');
 
-/** One message filter, as the production queries write them. `owns(chatId, userId)` knows the live chats. */
-function matchesMessage(row, where, owns) {
-  if (!owns(row.chatId, where.chat?.userId)) return false;
-  if (where.chatId && row.chatId !== where.chatId) return false;
-  if (where.role && where.role !== row.role) return false;
-  if (where.id?.startsWith && typeof where.id !== 'string' && !row.id.startsWith(where.id.startsWith)) return false;
-  if (typeof where.id === 'string' && where.id !== row.id) return false;
-  if (Array.isArray(where.id?.in) && !where.id.in.includes(row.id)) return false;
-  if (where.metadata?.path && where.metadata.path.reduce((v, k) => v?.[k], row.metadata) !== where.metadata.equals) return false;
-  if (where.deletedAt === null && row.deletedAt) return false;
-  return true;
+/** One message filter, as the production queries write them. `owns(chatId, userId)` knows the live chats, `rows` holds their messages. */
+function matchesMessage(row, { chat, metadata, AND = [], ...columns }, owns, rows = []) {
+  if (!owns(row.chatId, chat?.userId)) return false;
+  if (chat?.messages && !rows.some(other => other.chatId === row.chatId && matchesMessage(other, chat.messages.some, owns, rows))) return false;
+  if (metadata && 'equals' in metadata &&
+      !isDeepStrictEqual((metadata.path || []).reduce((value, key) => value?.[key], row.metadata), metadata.equals)) return false;
+  if (!AND.every(filter => matchesMessage(row, filter, owns, rows))) return false;
+  return Object.entries(columns).every(([key, value]) => {
+    if (value === undefined) return true;
+    if (value === null || typeof value !== 'object') return (row[key] ?? null) === value;
+    if (Array.isArray(value.in)) return value.in.includes(row[key]);
+    if (value.gt) return row[key] > value.gt;
+    return !value.startsWith || row[key].startsWith(value.startsWith);
+  });
 }
 
 function turnStore(chatId = 'chat-1', owner = 'owner') {
