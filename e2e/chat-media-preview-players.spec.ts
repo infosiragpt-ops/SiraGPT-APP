@@ -582,7 +582,7 @@ test("a chart is made in its chat; «cámbiale el color» changes it and a quest
 
   // Its question, with other words, stays where it is.
   await question("cámbiale el color a rojo").hover()
-  await page.getByRole("button", { name: "Editar" }).last().click()
+  await page.getByRole("button", { name: /^(Editar|Edit)$/ }).last().click()
   await page.locator("textarea").filter({ hasText: "cámbiale el color a rojo" }).fill("cámbiale el color a verde")
   await page.getByRole("button", { name: "Enviar", exact: true }).first().click()
   await expect(question("cámbiale el color a verde")).toHaveCount(1)

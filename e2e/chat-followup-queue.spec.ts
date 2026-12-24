@@ -259,7 +259,8 @@ test("switching chats while a queued task finishes keeps the other chat's own pa
     await expect(paused).toHaveCount(0)
     await expect(bubble(page, waiting)).toHaveCount(0)
     await expect(editor).toHaveValue(draft)
-    expect(await queue()).toEqual([])
+    // Saved a moment after it leaves the screen.
+    await expect.poll(queue).toEqual([])
     expect(state.calls).toHaveLength(2)
   } finally { state.releaseFirst() }
 })
