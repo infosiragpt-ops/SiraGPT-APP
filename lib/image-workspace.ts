@@ -1,5 +1,5 @@
 import { normalizeBackendAssetUrl, resolveImageAttachmentUrl } from './attachment-url'
-import type { ImageViewerAsset } from '@/components/ui/image-modal'
+import type { ImageViewerAsset, ImageViewerEditRequest } from '@/components/ui/image-modal'
 
 export type WorkspaceImage = ImageViewerAsset & {
   model?: string
@@ -9,6 +9,50 @@ export type WorkspaceImage = ImageViewerAsset & {
   version?: number
   rootFileId?: string
   comments?: Array<{ id: string; text: string; x: number; y: number }>
+}
+
+/** The picture a request works on, as the server receives it. */
+export interface PictureTarget {
+  fileId?: string
+  operation: 'generate' | 'edit' | 'reframe'
+  aspectRatio?: string
+  quality?: string
+  background?: 'transparent'
+  selection?: { kind?: string; x: number; y: number; width: number; height: number }
+  maskDataUrl?: string
+  replyToImage?: boolean
+}
+
+/** A change made with the image tools. */
+export interface PictureEdit {
+  chatId: string
+  /** What the person asked for, as the conversation shows it. */
+  words: string
+  /** What the image model is told: the words, plus the marked zone. */
+  prompt: string
+  target: PictureTarget
+  source: WorkspaceImage
+}
+
+export const isImageFormat = (ratio?: string) => /^(1:1|2:3|3:2|3:4|4:3|9:16|16:9)$/.test(ratio || '')
+
+export function pictureEdit(asset: WorkspaceImage, edit: ImageViewerEditRequest): PictureEdit {
+  if (!asset.fileId || !asset.chatId) throw new Error('Abre el chat original para recuperar la referencia de esta imagen.')
+  return {
+    chatId: asset.chatId,
+    words: edit.words?.trim() || edit.prompt,
+    prompt: edit.prompt,
+    target: {
+      fileId: asset.fileId,
+      operation: edit.operation === 'resize' ? 'reframe' : 'edit',
+      aspectRatio: edit.aspectRatio || (isImageFormat(asset.aspectRatio) ? asset.aspectRatio : undefined),
+      quality: edit.quality || asset.quality,
+      ...(edit.operation === 'remove-background' ? { background: 'transparent' as const } : {}),
+      ...(edit.selection ? { selection: edit.selection } : {}),
+      ...(edit.maskDataUrl ? { maskDataUrl: edit.maskDataUrl } : {}),
+    },
+    source: asset,
+  }
 }
 
 export function imageAssetsFromMessages(messages: any[], chatId?: string): WorkspaceImage[] {

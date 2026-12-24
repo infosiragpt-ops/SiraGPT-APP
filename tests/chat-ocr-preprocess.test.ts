@@ -536,7 +536,7 @@ describe("chat OCR preprocess helpers", () => {
       "utf8",
     )
     const fnStart = chat.indexOf("const handleImageGeneration = async (")
-    const fnSlice = chat.slice(fnStart, fnStart + 2200)
+    const fnSlice = chat.slice(fnStart, fnStart + 3000)
     assert.match(fnSlice, /const rows = turn \? \[\{ \.\.\.turn\.question, chatId: activeChatId \}, assistantPlaceholder\] : \[assistantPlaceholder\]/)
   })
 })

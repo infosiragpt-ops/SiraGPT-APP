@@ -3886,7 +3886,8 @@ class ApiClient {
 
   async generateImage(
     // Without a model, the server picks an active one that can do the job.
-    data: { prompt: string; chatId?: string; streamId?: string; provider?: string; model?: string; fileId?: string; referenceFileIds?: string[]; operation?: 'generate' | 'edit' | 'reframe'; background?: 'transparent'; aspectRatio?: string; quality?: string; imageCount?: number; selection?: { kind?: string; x: number; y: number; width: number; height: number }; maskDataUrl?: string; replyToImage?: boolean },
+    // `userText` is what the conversation keeps when the prompt carries more (a marked zone).
+    data: { prompt: string; userText?: string; chatId?: string; streamId?: string; provider?: string; model?: string; fileId?: string; referenceFileIds?: string[]; operation?: 'generate' | 'edit' | 'reframe'; background?: 'transparent'; aspectRatio?: string; quality?: string; imageCount?: number; selection?: { kind?: string; x: number; y: number; width: number; height: number }; maskDataUrl?: string; replyToImage?: boolean },
     options: { signal?: AbortSignal } = {},
   ) {
     const timeoutMs = 210000;

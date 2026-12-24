@@ -11878,6 +11878,9 @@ router.post(
   '/generate-image',
   [
     body('prompt').trim().notEmpty().withMessage('Prompt is required'),
+    // What the conversation keeps when the prompt says more than the person
+    // wrote (the zone marked in the viewer).
+    body('userText').optional().isString().trim().isLength({ max: 4000 }),
     body('chatId').optional().isString(),
     // Stop names the drawing with it.
     body('streamId').optional().isString().isLength({ min: 1, max: 160 }),
@@ -12607,11 +12610,12 @@ router.post(
 
       let messageId = null;
       if (chatId && preValidatedChat) {
+        const asked = req.body.userText || prompt;
         await prisma.message.create({
           data: {
             chatId,
             role: 'USER',
-            content: prompt,
+            content: asked,
             // Only attach files if they are real user uploads (not generated images)
             files: userMessageFiles
           }
@@ -12633,7 +12637,7 @@ router.post(
           data: {
             updatedAt: new Date(),
             title: preValidatedChat.title === 'New Chat'
-              ? `Imagen: ${prompt.slice(0, 30)}${prompt.length > 30 ? '...' : ''}`
+              ? `Imagen: ${asked.slice(0, 30)}${asked.length > 30 ? '...' : ''}`
               : preValidatedChat.title
           }
         });

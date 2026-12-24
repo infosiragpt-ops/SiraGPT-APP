@@ -2930,7 +2930,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
             } catch {
                 meta = {};
             }
-            return <ImageGenerationEffect aspectRatio={meta.aspectRatio || "1:1"} count={meta.imageCount || 1} />;
+            return <ImageGenerationEffect aspectRatio={meta.aspectRatio || "1:1"} count={meta.imageCount || 1} sourceUrl={meta.sourceUrl} />;
         }
 
         if (message.role === 'ASSISTANT' && (message.content === '[GENERATING_PPT]' || message.content === '[GENERATING_VECTOR_PPT]')) {
@@ -3569,7 +3569,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                     content={emptyStop ? "" : stripNonCopyableArtifactBlocks(extractRenderableAgentTaskContent(message.content || ""))}
                                     hasError={!!message.error}
                                     regenerationAttempt={regenerationAttempt}
-                                    isStreaming={isStreaming}
+                                    isStreaming={isStreaming || message.content === '[GENERATING_IMAGE]'}
                                     createdAt={message.createdAt}
                                     feedback={feedbackSent}
                                     isSpeaking={isSpeaking}

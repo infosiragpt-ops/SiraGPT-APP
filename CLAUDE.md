@@ -2961,6 +2961,17 @@ Reporte de Luis: «quiero que sea rectángulo par aportada de Facebook» tras un
 - **Chat sin herramienta** (`lib/chat/image-followup.ts`): un pedido claro de edición justo después de una respuesta con imagen va a esa imagen; lo demás sigue en el chat.
 - Tests: `backend/tests/image-turn-intent.test.js`, `image-generation-workflow.test.js` (la frase literal por las tres vías), `tests/lib/image-followup.test.ts`, `tests/components/image-{viewer,workspace}.test.tsx`.
 
+### Una edición del visor se ve en el chat al instante (added 2026-12-24)
+Reporte de Luis: envió «las zapatillas de color morado» desde el visor y nada mostró su pedido ni la imagen en camino.
+- El visor no genera: `ImageWorkspace` entrega un `PictureEdit` a `onDraw`, y el chat (`drawEdit`) cierra el visor y
+  muestra al instante el pedido y la tarjeta «Editando» sobre la imagen de origen, con Detener y reintento. Solo
+  comentar, anotar sin texto y cambiar píxeles exactos se guardan dentro del visor.
+- `words` es lo que la persona pidió («Quita el fondo», «Aplica mi comentario: «…».»); el prompt lleva además la zona
+  marcada. Viaja como `userText`, y es lo que queda guardado en el chat.
+- Desde la Biblioteca se abre el chat de la imagen y la edición empieza cuando ya se ven sus mensajes
+  (`lib/chat/pending-picture-edit.ts`); antes quedaría en medio de la conversación.
+- Test de navegador en el gate, con todas las herramientas: `e2e/chat-picture-editor.spec.ts`.
+
 ## Imágenes solo por texto (added 2026-12-24)
 
 Pedido de Luis tras «de la imagen qie te di cual es la respuesta correcta?» y «crea un excelente que pueda medir mis

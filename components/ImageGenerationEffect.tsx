@@ -4,33 +4,37 @@ import React from "react";
 import { motion } from "framer-motion";
 import { Sparkles } from "lucide-react";
 
-type ImageAspectRatio = "1:1" | "2:3" | "3:2" | "3:4" | "9:16" | "4:3" | "16:9";
-
 const DESKTOP_IMAGE_MAX_HEIGHT = 400;
 const MOBILE_IMAGE_MAX_HEIGHT = 250;
 
-const imageFrameSizes: Record<ImageAspectRatio, { ratio: string; desktopWidth: number; mobileWidth: number }> = {
-    "1:1": { ratio: "1 / 1", desktopWidth: 400, mobileWidth: 250 },
-    "2:3": { ratio: "2 / 3", desktopWidth: 267, mobileWidth: 167 },
-    "3:2": { ratio: "3 / 2", desktopWidth: 600, mobileWidth: 375 },
-    "3:4": { ratio: "3 / 4", desktopWidth: 300, mobileWidth: 188 },
-    "4:3": { ratio: "4 / 3", desktopWidth: 533, mobileWidth: 333 },
-    "9:16": { ratio: "9 / 16", desktopWidth: 225, mobileWidth: 141 },
-    "16:9": { ratio: "16 / 9", desktopWidth: 711, mobileWidth: 444 },
+/** «16:9», or the pixels of the picture being edited («820:312»). */
+const imageFrame = (aspectRatio: string) => {
+    const [w, h] = aspectRatio.split(":").map(Number);
+    const wide = w > 0 && h > 0 ? Math.min(3, Math.max(1 / 3, w / h)) : 1;
+    return {
+        ratio: wide === w / h ? `${w} / ${h}` : String(wide),
+        desktopWidth: Math.round(DESKTOP_IMAGE_MAX_HEIGHT * wide),
+        mobileWidth: Math.round(MOBILE_IMAGE_MAX_HEIGHT * wide),
+    };
 };
 
 const ImageGenerationEffect = ({
     aspectRatio = "1:1",
     count = 1,
+    sourceUrl,
 }: {
-    aspectRatio?: ImageAspectRatio;
+    aspectRatio?: string;
     count?: number;
+    /** The picture being edited: the new one takes shape over it. */
+    sourceUrl?: string;
 }) => {
     const safeCount = Math.min(5, Math.max(1, Number(count) || 1));
-    const frame = imageFrameSizes[aspectRatio] || imageFrameSizes["1:1"];
+    const frame = imageFrame(aspectRatio);
+    const format = /^\d{1,2}:\d{1,2}$/.test(aspectRatio) ? aspectRatio : "";
+    const doing = sourceUrl ? "Editando" : "Generando";
 
     return (
-        <div className="mt-3 flex w-full flex-wrap items-start gap-3" aria-label="Generando imagen">
+        <div className="mt-3 flex w-full flex-wrap items-start gap-3" aria-label={`${doing} imagen`}>
             {Array.from({ length: safeCount }).map((_, frameIndex) => (
                 <div
                     key={frameIndex}
@@ -52,6 +56,10 @@ const ImageGenerationEffect = ({
                         }}
                         aria-hidden="true"
                     />
+                    {sourceUrl && (
+                        // eslint-disable-next-line @next/next/no-img-element -- the same file the conversation already shows
+                        <img src={sourceUrl} alt="" className="absolute inset-0 h-full w-full scale-110 object-cover opacity-60 blur-xl" />
+                    )}
                     <div className="absolute inset-0 bg-[linear-gradient(90deg,transparent,rgba(255,255,255,0.76),transparent)] opacity-70 dark:bg-[linear-gradient(90deg,transparent,rgba(255,255,255,0.16),transparent)]" aria-hidden="true" />
                     <motion.div
                         className="absolute inset-y-0 -left-1/2 w-1/2 bg-gradient-to-r from-transparent via-white/80 to-transparent dark:via-white/10"
@@ -69,13 +77,15 @@ const ImageGenerationEffect = ({
                             >
                                 <Sparkles className="h-3.5 w-3.5" />
                             </motion.span>
-                            <span>Generando</span>
-                            <span className="text-zinc-400 dark:text-zinc-500" aria-hidden="true">·</span>
-                            <span className="text-zinc-500 dark:text-zinc-300">{aspectRatio}</span>
+                            <span>{doing}</span>
+                            {format && <>
+                                <span className="text-zinc-400 dark:text-zinc-500" aria-hidden="true">·</span>
+                                <span className="text-zinc-500 dark:text-zinc-300">{format}</span>
+                            </>}
                         </div>
                     </div>
                     <span className="sr-only">
-                        Generando imagen {frameIndex + 1} de {safeCount}, formato {aspectRatio}.
+                        {doing} imagen {frameIndex + 1} de {safeCount}{format && `, formato ${format}`}.
                     </span>
                 </div>
             ))}
