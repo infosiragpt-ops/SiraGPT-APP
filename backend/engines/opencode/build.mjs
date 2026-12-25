@@ -1,5 +1,5 @@
 // Bundles the engine's process (src/main.mjs) with the pinned @opencode/sdk into dist/engine.mjs, one ESM file for
-// Node 22, with its wasm asset, its third-party notices and the offline smoke test.
+// Node 22, with its wasm asset and its third-party notices.
 //   node build.mjs [--libc=glibc|musl]   (default: the libc of this Node)
 import { build } from 'esbuild'
 import { builtinModules } from 'node:module'
@@ -71,5 +71,4 @@ const rule = '='.repeat(78)
 fs.writeFileSync(path.join(outdir, 'THIRD_PARTY_NOTICES.txt'),
   `Third-party software inside engine.mjs and photon_rs_bg.wasm\n\n${[...texts].map(([body, names]) => `${rule}\n${names.join('\n')}\n${rule}\n\n${body}\n`).join('\n')}`)
 fs.copyFileSync(path.join(here, 'node_modules/@silvia-odwyer/photon-node/photon_rs_bg.wasm'), path.join(outdir, 'photon_rs_bg.wasm'))
-fs.copyFileSync(path.join(here, 'smoke.mjs'), path.join(outdir, 'smoke.mjs'))
 console.log(JSON.stringify({ libc, bytes: output.bytes, packages: packages.size, noticeBytes: fs.statSync(path.join(outdir, 'THIRD_PARTY_NOTICES.txt')).size, withoutLicenceFile: missing }))

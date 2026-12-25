@@ -43,6 +43,8 @@ const MAX_FRAME_BYTES = Math.ceil(MAX_FILE_BYTES / 3) * 4 + 64 * 1024;
 /** Output a process may have in flight before it is paused. */
 const OUTPUT_WINDOW_BYTES = 1024 * 1024;
 const MAX_PROCESSES = 64;
+/** File requests served at once: each may hold MAX_FILE_BYTES in memory. */
+const MAX_REQUESTS = 2;
 const MAX_LIST_ENTRIES = 20_000;
 /** A finished process whose pipes are still held by something it left behind. */
 const DRAIN_QUIET_MS = 400;
@@ -100,13 +102,28 @@ async function which(name, searchPath = process.env.PATH || '') {
  * @param {object} options
  * @param {string} options.root       project directory
  * @param {string} options.home       private directory of the engine for this project
- * @param {(frame: object) => void} options.send
+ * @param {(frame: object) => (void|Promise<void>)} options.send  a promise while its reader is slow
  */
 function createWorkspaceAgent({ root, home, send, env = process.env }) {
   const processes = new Map();
   /** Process groups that outlived their leader (`server &`). */
   const leftovers = new Set();
+  const waiting = [];
+  let serving = 0;
   let closing = null;
+
+  /** One file request, from its first byte until its answer has left. */
+  async function serve(id, request) {
+    if (serving >= MAX_REQUESTS) await new Promise((turn) => waiting.push(turn));
+    else serving += 1;
+    try {
+      const result = await request();
+      await send({ id, ok: true, result });
+    } finally {
+      if (waiting.length) waiting.shift()();
+      else serving -= 1;
+    }
+  }
 
   function resolvePath(value, { write = false } = {}) {
     if (typeof value !== 'string' || !value.startsWith('/') || value.includes('\0')) {
@@ -343,7 +360,7 @@ function createWorkspaceAgent({ root, home, send, env = process.env }) {
         return undefined;
       }
       if (!Object.hasOwn(requests, op)) throw new AgentError('unknown_operation', `unknown operation: ${String(op).slice(0, 40)}`);
-      send({ id, ok: true, result: await requests[op](frame) });
+      await serve(id, () => requests[op](frame));
     } catch (error) {
       const { code, message, detail } = toAgentError(error, frame.path);
       send({ id, ok: false, error: { code, message, ...detail } });
@@ -406,7 +423,9 @@ async function main() {
     root,
     home,
     env,
-    send: (frame) => { process.stdout.write(`${JSON.stringify(frame)}\n`); },
+    send: (frame) => (process.stdout.write(`${JSON.stringify(frame)}\n`)
+      ? undefined
+      : new Promise((drained) => process.stdout.once('drain', drained))),
   });
   const shutdown = async () => {
     await agent.close();

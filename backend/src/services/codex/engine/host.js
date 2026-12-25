@@ -132,6 +132,7 @@ function createEngineHost({ bundle = BUNDLE, forkProcess = fork, openLink = open
         const { project } = turn.handlers;
         let link;
         try {
+          await project.authorize();
           link = await openLink({
             projectId: project.id,
             authorize: project.authorize,

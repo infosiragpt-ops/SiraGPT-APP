@@ -105,6 +105,7 @@ describe('system-cron', () => {
         'rlhf-phase3',
         'scrub-deleted-user-content',
         'stale-run-watchdog',
+        'sweep-coding-engine-memory',
         'sweep-expired-announcements',
         'sweep-expired-api-keys',
         'sweep-expired-partial-sessions',

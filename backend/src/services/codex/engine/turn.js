@@ -229,6 +229,7 @@ async function runCodingTurn(client, loop, { history = [], context = '', guidanc
       const verdict = check(answer());
       loop.onGuard?.({ phase: verdict.ok ? 'pass' : 'repair', category: verdict.category, ...at });
       if (verdict.ok) return verdict.answer ? { finalAnswer: verdict.answer, stoppedReason: 'finalized' } : interrupted('no_answer');
+      answers.length = 0;
       message = { sessionID: told.sessionID, text: verdict.message };
     }
   }

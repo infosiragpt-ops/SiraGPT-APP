@@ -628,8 +628,97 @@ function createWorkspaceMutationGuard() {
   };
 }
 
+const SOCKET_SLICE_BYTES = 64 * 1024;
+
+/**
+ * Coding-engine connections: one authenticated WebSocket per open project,
+ * piped byte for byte to that project's workspace agent
+ * (code-runner-workspace-agent.js). The bridge reads nothing: the agent and
+ * the backend own the protocol, and the agent's uid is the boundary.
+ *
+ * `startAgent(project)` returns { stdout, write(data), end(), kill(signal), exited }.
+ */
+function createEngineBridge({
+  startAgent,
+  onActivity = () => {},
+  maxConnections = 20,
+  maxPerProject = 4,
+  closeGraceMs = 5_000,
+} = {}) {
+  const connections = new Set();
+
+  /** Why a new connection cannot be opened, or null. */
+  function refusal(project) {
+    let own = 0;
+    for (const connection of connections) if (connection.project === project) own++;
+    return connections.size >= maxConnections || own >= maxPerProject ? 'engine_connections_exhausted' : null;
+  }
+
+  function finish(connection) {
+    if (!connection || connection.finished) return;
+    connection.finished = true;
+    connections.delete(connection);
+    connection.drained?.();
+    const { agent } = connection;
+    if (!agent) return;
+    // Closing its input tells the agent to end every process it started. Only
+    // an agent that does not answer is killed.
+    try { agent.end(); } catch { agent.kill('SIGTERM'); }
+    const timer = setTimeout(() => agent.kill('SIGKILL'), closeGraceMs);
+    timer.unref?.();
+    Promise.resolve(agent.exited).finally(() => clearTimeout(timer));
+  }
+
+  async function pump(ws, connection) {
+    try {
+      for await (const chunk of connection.agent.stdout) {
+        if (connection.finished) break;
+        // -1: queued behind a slow reader. Wait, so the agent's pipe fills up
+        // and the agent waits too, instead of this process holding the bytes.
+        for (let at = 0; at < chunk.length && !connection.finished; at += SOCKET_SLICE_BYTES) {
+          if (ws.send(chunk.subarray(at, at + SOCKET_SLICE_BYTES)) !== -1 || connection.finished) continue;
+          await new Promise((resolve) => { connection.drained = resolve; });
+          connection.drained = null;
+        }
+      }
+    } catch { /* the pipe closed with the agent */ }
+    if (!connection.finished) ws.close(1011, 'agent_exited');
+  }
+
+  return {
+    refusal,
+    size: () => connections.size,
+    websocket: {
+      open(ws) {
+        const connection = { project: ws.data.project, agent: null, drained: null, finished: false };
+        ws.data.connection = connection;
+        connections.add(connection);
+        try {
+          connection.agent = startAgent(connection.project);
+        } catch (error) {
+          finish(connection);
+          ws.close(1011, String(error?.code || 'agent_unavailable').slice(0, 60));
+          return;
+        }
+        void pump(ws, connection);
+      },
+      message(ws, data) {
+        const { connection } = ws.data;
+        if (!connection || connection.finished) return;
+        onActivity(connection.project);
+        try { connection.agent.write(data); } catch { ws.close(1011, 'agent_exited'); }
+      },
+      // Not from inside the callback: Bun never reports the next drain of a
+      // socket that was written to there, and the connection stops for good.
+      drain(ws) { setImmediate(() => ws.data.connection?.drained?.()); },
+      close(ws) { finish(ws.data.connection); },
+    },
+  };
+}
+
 module.exports = {
   createWorkspaceMutationGuard,
+  createEngineBridge,
   pickInstallPlan,
   sanitizeDevEnv,
   sanitizePinnedPort,

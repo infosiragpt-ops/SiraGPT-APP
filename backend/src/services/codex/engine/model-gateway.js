@@ -189,6 +189,7 @@ function createModelGateway({
   /** `main`: the agent of the chat, not one it started. */
   async function respond({ body, main = true }, { signal, progress }) {
     const control = await beforeCall({ main });
+    signal.throwIfAborted();
     const step = main ? answered : null;
     const stop = new AbortController();
     const giveUp = (message) => stop.abort(failure('model_timeout', message, 504));

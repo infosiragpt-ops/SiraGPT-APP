@@ -23,6 +23,7 @@ const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..');
 const BACKEND = path.join(ROOT, 'backend');
+const CODING_ENGINE = path.join(BACKEND, 'engines', 'opencode');
 const OUTPUT = path.join(ROOT, 'THIRD_PARTY_LICENSES.md');
 
 const { FORBIDDEN_PATTERNS } = require('./oss-license-policy');
@@ -160,7 +161,7 @@ function assertTreeIsFresh(workspace, cwd, installedNames) {
 function collect() {
   const all = new Map();
   let platformBinariesSkipped = 0;
-  for (const [workspace, cwd] of [['frontend (root)', ROOT], ['backend', BACKEND]]) {
+  for (const [workspace, cwd] of [['frontend (root)', ROOT], ['backend', BACKEND], ['coding engine', CODING_ENGINE]]) {
     let entries;
     try {
       entries = runChecker(cwd);

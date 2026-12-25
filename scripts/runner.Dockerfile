@@ -6,7 +6,7 @@ FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf100
 
 COPY --from=node-runtime /usr/local/ /usr/local/
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates git procps tini util-linux \
+  && apt-get install -y --no-install-recommends ca-certificates git procps ripgrep tini util-linux \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /workspace/projects /runner-cache /runner-home /runner-tmp \
   && chmod 0711 /workspace/projects /runner-cache /runner-home /runner-tmp
@@ -20,11 +20,12 @@ ENV RUNNER_CACHE_ROOT=/runner-cache \
 # runner workspace the image-level default as well as the Compose default.
 WORKDIR /workspace
 
-# Unlike the bind-mounted control script, this helper is baked into the image,
-# root-owned and non-writable. Generated code only reaches it after setpriv has
-# dropped to that project's uid.
-COPY --chown=0:0 code-runner-fs-helper.js /opt/code-runner/code-runner-fs-helper.js
-RUN chmod 0555 /opt/code-runner/code-runner-fs-helper.js
+# Unlike the bind-mounted control script, these helpers are baked into the
+# image, root-owned and non-writable. Generated code only reaches them after
+# setpriv has dropped to that project's uid. The workspace agent is the coding
+# engine's access to one project; ripgrep serves its file search.
+COPY --chown=0:0 code-runner-fs-helper.js code-runner-workspace-agent.js /opt/code-runner/
+RUN chmod 0555 /opt/code-runner/code-runner-fs-helper.js /opt/code-runner/code-runner-workspace-agent.js
 
 # Tini reaps any orphaned grandchildren left by package-manager/dev-server
 # trees. The runner itself still creates and terminates a process group per
