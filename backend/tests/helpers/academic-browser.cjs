@@ -77,8 +77,8 @@ if (process.argv.includes('--hold-commit')) {
 async function stopDocument() {
   const { metadata, chatId } = fixture.rows.find(row => row.metadata?.documentEdit?.state === 'active');
   const who = { userId: 'owner', chatId, streamId: metadata.streamId };
-  await require('../../src/services/document-editor/document-turn').updateDocumentTurn(fixture.db, who, { stop: true });
-  require('../../src/services/document-creation-turn').abortCreation(who);
+  const turns = require('../../src/services/document-editor/document-turn');
+  if (await turns.updateDocumentTurn(fixture.db, who, { stop: true }) === 'stop') turns.abortDocumentTurn(who);
 }
 
 const server = http.createServer((req, res) => {
