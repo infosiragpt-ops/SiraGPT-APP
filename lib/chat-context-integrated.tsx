@@ -519,6 +519,9 @@ function createActivityHandlers(opts: {
       if (isCancelled()) return
       patchPlaceholder((msg: any) => ({ ...msg, requestBrief: brief }))
     },
+    onAnswerPictures: (files: object[]) => {
+      if (!isCancelled()) patchPlaceholder((msg: any) => ({ ...msg, files }))
+    },
     // The turn ended with a clarifying question: the decision panel above
     // the composer reads `metadata.kind === "clarification"` (lib/chat-work-
     // status), the same shape the backend persists for a reload.

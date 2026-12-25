@@ -283,3 +283,15 @@ test('any other question leaves the pictures of the chat alone', () => {
   quiero otra imagen | ponle un sombrero a la imagen | quita el fondo de la foto
   `, (phrase) => askedPicture(phrase) === null)
 })
+
+test('a picture from before is looked at when something is made with it, and just shown when that is all', () => {
+  for (const inView of [false, 'picture']) {
+    for (const text of ['usa el logo que te pasé en una tarjeta', 'ponle mi logo', 'mejora la foto que te mandé', 'crea un afiche con mi logo', 'ponle un marco al dibujo que hicimos ayer', 'busca la foto que te mandé ayer y ponle un marco', 'muéstrame el logo que te pasé y ponlo en azul', 'abre la imagen del gato y quítale el fondo', 'dame el afiche que hicimos sin el texto']) {
+      assert.equal(pictureDoubt(text, { inView }), 'any', text);
+    }
+    for (const text of ['muéstrame el logo que te pasé', '¿dónde están los dibujos que hicimos?', 'pásame otra vez la foto de mi perro', '¿te acuerdas de la foto de mi perro?', '¿qué imágenes hicimos la semana pasada?']) assert.equal(pictureDoubt(text, { inView }), null, text);
+  }
+  // A document that carries the logo is a document.
+  for (const text of ['crea una presentación con mi logo', 'pon mi logo en el encabezado del word', 'agrega mi logo a la portada del informe', 'mi mascota está enferma']) assert.equal(pictureDoubt(text), null, text);
+  assert.equal(pictureDoubt('¿qué decía la pizarra que te mandé el lunes?'), null, 'a question is answered in the chat');
+});

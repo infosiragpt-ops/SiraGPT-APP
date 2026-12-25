@@ -559,3 +559,19 @@ test('an exhausted generation bucket does not consume or suppress a document rec
   assert.equal((await lookup('alpha')).status, 429);
   assert.deepEqual(counts(), [1, 0, 2, 1]);
 });
+
+test('«con mi logo» brings the logo of another chat to the document', async (t) => {
+  const memory = require('../src/services/media/picture-memory');
+  const { picturesForDocument } = memory;
+  t.after(() => { memory.picturesForDocument = picturesForDocument; });
+  const asked = [];
+  memory.picturesForDocument = async (turn) => { asked.push(turn); return ['logo']; };
+  const result = await post({ ...request, prompt: 'Crea una presentación con mi logo', format: 'pptx' });
+  assert.equal(result.last.type, 'final', result.text);
+  assert.deepEqual([asked[0].userId, asked[0].chatId, asked[0].prompt], ['owner', 'alpha', 'Crea una presentación con mi logo']);
+  assert.deepEqual(executions[0].fileIds, ['logo']);
+  assert.ok(result.events.some(({ label }) => label === 'Usando tu imagen de otro chat'));
+  // A search that fails never costs them the document.
+  memory.picturesForDocument = async () => { throw new Error('down'); };
+  assert.equal((await post({ ...request, prompt: 'Crea un Word con mi logo', idempotencyKey: 'chat-send-' + randomUUID() })).last.type, 'final');
+});

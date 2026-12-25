@@ -54,4 +54,22 @@ async function shortAnswer({ client, provider, model, system, user, timeoutMs = 
   }
 }
 
-module.exports = { shortAnswer, leastEffort, _resting: resting };
+/**
+ * Puts a question with pictures to a model that sees, when the one of the turn does not.
+ * @returns {((question: { system: string, user: object[], timeoutMs: number }) => Promise<string|null>)|null} null without one.
+ */
+function visionReader(signal) {
+  const eyes = require('../agent-runner').buildVisionLadderClient();
+  return eyes && (async ({ system, user, timeoutMs }) => {
+    const answer = await eyes.chat.completions.create({
+      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+      temperature: 0,
+      max_tokens: MAX_TOKENS,
+    }, { signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)].filter(Boolean)) }, {
+      accept: (response) => Boolean(response?.choices?.[0]?.message?.content),
+    });
+    return answer?.choices?.[0]?.message?.content || null;
+  });
+}
+
+module.exports = { shortAnswer, leastEffort, visionReader, _resting: resting };

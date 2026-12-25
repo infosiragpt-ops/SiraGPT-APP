@@ -69,8 +69,9 @@ export function pictureFor(text: string, { kind, pictureId }: PictureVerdict, { 
   }
   // With pictures attached the words say which one is edited, and it can be one
   // of the chat («ponle este logo a la imagen anterior»).
-  const target = replied || (imageIds.length ? { operation: "edit" as const } : { fileId: String(pictureId), operation: "edit" as const, replyToImage: true })
-  const edited = target.fileId || imageIds[0]
+  // Without a picture here, the message names one from before: the server finds it.
+  const target = replied || (imageIds.length ? { operation: "edit" as const } : pictureId ? { fileId: String(pictureId), operation: "edit" as const, replyToImage: true } : undefined)
+  const edited = target?.fileId || imageIds[0]
   return pictureCard(text, { files: imageIds, target, source: imageAssetsFromMessages(messages).find(({ fileId }) => fileId === edited) })
 }
 

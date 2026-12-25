@@ -439,7 +439,9 @@ const generateImage = {
     // «Resuelve el ejercicio de la foto y haz un dibujo que lo explique»: the
     // words are about the photo and the drawing is a new one.
     const wantsNew = ['draw', 'both'].includes(ctx.pictureIntent);
-    if ((hasFreshImage || (wantsNew && picturesInView(ctx).length)) && startsFromPicture(ctx.userQuery, ctx.pictureIntent)) {
+    // «Escribe un post y haz una imagen con el logo que te pasé» is made with it.
+    const withOneFromBefore = ctx.picturesFromBefore === true && picturesInView(ctx).length > 0;
+    if ((hasFreshImage || (wantsNew && picturesInView(ctx).length)) && (withOneFromBefore || startsFromPicture(ctx.userQuery, ctx.pictureIntent))) {
       const engine = getImageEngine();
       const editable = typeof engine.canEditImage !== 'function'
         || engine.canEditImage({ model: ctx.imageModel || model || undefined, provider: ctx.imageProvider || undefined });
@@ -673,7 +675,7 @@ const editImage = {
       // A history canvas, when the cue finds one, still wins inside the resolver.
       const arrangeByIntent = (!canvasId && !imageUrl) ? String(ctx.userQuery || cleanInstruction) : null;
       const { resolveImageSources, drawnHere } = require('../media/image-source');
-      const sources = await resolveImageSources({ imageUrl, fileId: canvasId, referenceFileIds, primaryFromHistory, arrangeByIntent }, { ...ctx, prisma, artifactDir: ARTIFACT_DIR });
+      const sources = await resolveImageSources({ imageUrl, fileId: canvasId, referenceFileIds, primaryFromHistory, arrangeByIntent }, { ...ctx, prisma, artifactDir: ARTIFACT_DIR, anyChat: aboutInView });
       const [source] = sources;
       if (!source) {
         const msg = 'No encontré la imagen que quieres editar. Selecciónala o adjúntala para continuar.';

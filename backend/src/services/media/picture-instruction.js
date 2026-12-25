@@ -77,14 +77,15 @@ const quoted = (request) => `<request>\n${request}\n</request>`;
 /**
  * @param {{ ask: (question: { system: string, user: object[], timeoutMs: number }) => Promise<string|null>,
  *   request: string, pictures: Buffer[], zone?: { x: number, y: number, width: number, height: number }|null,
- *   canvas?: string|null, cutOut?: boolean, before?: string[], mayReshape?: boolean }} edit
+ *   canvas?: string|null, cutOut?: boolean, before?: string[], mayReshape?: boolean, note?: string }} edit
  *   `canvas`: the new format, by name. `cutOut`: the result has no background.
  *   `before`: what the person asked for earlier in the chat, oldest first.
  *   `mayReshape`: the model may name the size of a place that the rules do not know.
+ *   `note`: where a picture comes from and what it is for (picture-memory.js).
  * @returns {Promise<{ instruction: string|null, canvas: object|null }>}
  *   no instruction when only the format changes or nobody could write it: the rules do.
  */
-async function writePictureInstruction({ ask, request, pictures, zone = null, canvas = null, cutOut = false, before = [], mayReshape = false }) {
+async function writePictureInstruction({ ask, request, pictures, zone = null, canvas = null, cutOut = false, before = [], mayReshape = false, note = '' }) {
   const images = await Promise.all(pictures.slice(0, MOST_PICTURES).map(smallCopy));
   const reply = takeCanvas(withoutThoughts(await ask({
     system: mayReshape && !canvas ? `${WRITE}\n\n${RESHAPE}` : WRITE,
@@ -95,6 +96,7 @@ async function writePictureInstruction({ ask, request, pictures, zone = null, ca
         zone && `The person marked a zone of the first image: it starts at ${zone.x} % from the left and ${zone.y} % from the top, and is ${zone.width} % wide and ${zone.height} % high. The change happens only there.`,
         canvas && `The picture is drawn on a new canvas: ${canvas}.`,
         cutOut && 'The picture is delivered without a background: only the subject, with nothing behind it.',
+        note,
         quoted(request),
       ].filter(Boolean).join('\n\n'),
     }, ...images],

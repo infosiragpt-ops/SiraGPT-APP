@@ -3088,6 +3088,27 @@ las instrucciones nada más podamos generar imágenes muy buenas».
 - Tests: `backend/tests/{picture-format,picture-file,picture-prompt,image-engine-shapes}.test.js`, casos en
   `image-generation-workflow` y `visual-media-tools`, `tests/lib/cloud-picture.test.ts`.
 
+### El chat recuerda las imágenes de la persona (added 2026-12-25)
+
+Luis: «sería como skill de imágenes o memoria, algo así». Funciona solo, sin botón ni ajuste nuevo: «ponle mi logo a la
+foto que te mandé ayer», «muéstrame las zapatillas que hicimos», «¿qué decía la pizarra del lunes?», «crea una
+presentación con mi logo».
+- **Leer** (`media/picture-recall.js`, puro; el navegador importa el mismo archivo): qué imágenes de antes nombra un
+  mensaje, hasta tres, y para qué es cada una: la que cambia, una parte (`part`) o el estilo (`look`). `show` es solo
+  volver a verlas; «busca la foto que te mandé y ponle un marco» es un cambio (`more`). «dame el afiche» puede ser uno por
+  hacer (`known: false`): lo decide el modelo elegido, que lee la conversación, y nunca sale uno de otro chat.
+- **Encontrar** (`media/picture-memory.js`): no se guarda nada aparte. Lo que se dijo donde se mandó o se dibujó, y las
+  fechas, dan hasta 10 candidatas; un modelo que ve dice cuál es. Sin él solo vale una coincidencia clara. Con la memoria
+  apagada en Ajustes busca solo en el chat abierto. Los días son los del reloj de la persona (`timeZone`).
+- **Usar**: en la respuesta (`picturesForAnswer`: evento SSE `answer_pictures`, y se guardan con ella), en la imagen
+  (`placeInPicture`, en `/generate-image`) y en el documento (`picturesForDocument`, en `/api/doc/generate` y en las
+  tareas). Un logo es material: la imagen se pinta a partir de él, nunca de una descripción. Si falta algo imprescindible
+  se pide adjuntarlo en vez de inventarlo.
+- La imagen propia de otro chat se puede seguir cambiando en este (`anyChat` en `image-source.js`): el dueño siempre se
+  comprueba.
+- Tests: `backend/tests/{picture-recall,picture-memory,picture-memory-http}.test.js`, casos en `image-generation-workflow`,
+  `media-request`, `picture-judge` y `document-chat-http`, y `e2e/chat-picture-editor.spec.ts`.
+
 ### Acabado del chat: menú de la imagen, tablas, título y apertura (added 2026-12-25)
 
 Capturas de Luis en su iPhone: el menú de la imagen salía cortado y transparente, y el chat seguía llamándose «Hola».

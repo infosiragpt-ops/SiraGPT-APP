@@ -29,7 +29,7 @@ const fixtureDir = fs.mkdtemp(path.join(os.tmpdir(), 'image-handler-'));
 after(async () => fs.rm(await fixtureDir, { recursive: true, force: true }));
 const image = (color, width = 8, height = 4) => sharp({ create: { width, height, channels: 4, background: color } }).png().toBuffer();
 
-async function harness({ source = true, catalog = [], chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null, refuse = {}, reader = null, writer = null } = {}) {
+async function harness({ source = true, catalog = [], chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null, refuse = {}, reader = null, writer = null, before = null, remembers = true } = {}) {
   const sourceBytes = await image('#de2070'); const outputBytes = await image('#1040fa');
   const dir = await fixtureDir;
   const sourcePath = path.join(dir, 'source.png'); await fs.writeFile(sourcePath, sourceBytes);
@@ -53,13 +53,23 @@ async function harness({ source = true, catalog = [], chatOwned = true, editable
     if (aspectRatio === '3:4') return image(color, 18, 24);
     return image(color, 16, 16);
   };
+  // Another chat of the person, where a picture was sent (picture-memory.js).
+  if (before) {
+    const logoPath = path.join(dir, 'logo.png'); await fs.writeFile(logoPath, await image(before.color));
+    records.logo = { id: 'logo', filename: 'logo.png', originalName: 'logo.png', mimeType: 'image/png', path: logoPath };
+  }
   const prisma = {
-    chat: { findFirst: async () => chatOwned ? { id: 'chat', title: 'Image' } : null, update: async () => ({}) },
+    $queryRawUnsafe: async (_sql, _userId, chats) => (before && chats.includes('shop') ? [{
+      chatId: 'shop', chatTitle: 'Tienda', role: 'USER', content: 'este es mi logo', timestamp: new Date(Date.now() - 86_400_000),
+      files: JSON.stringify([{ id: 'logo', name: 'logo.png', type: 'image/png', url: '/uploads/owner/logo.png' }]),
+    }] : []),
+    chat: { findFirst: async () => chatOwned ? { id: 'chat', title: 'Image' } : null, findMany: async () => [{ id: 'chat' }, { id: 'shop' }], update: async () => ({}) },
     file: {
       findFirst: async ({ where }) => records[where.id] || null,
       findMany: async ({ where }) => where.id.in.map((id) => records[id]).filter(Boolean),
     },
     message: {
+      findFirst: async () => null,
       findMany: async () => { calls.reads++; if (stateful) return liveHistory; if (history) return history; return source ? [
         { files: [{ type: 'application/pdf', id: 'document' }] },
         { files: [{ type: 'image/png', fileId: 'beach', version: 2, ...(sourceAspect ? { aspectRatio: sourceAspect } : {}), rootFileId: 'original' }] },
@@ -93,6 +103,7 @@ async function harness({ source = true, catalog = [], chatOwned = true, editable
     toImageEngineProvider: (provider) => provider.toLowerCase(), fromImageEngineProvider: (_actual, requested) => requested,
     imageProviderAttemptTimeoutMs: () => 1000,
     pictureReader: async () => reader,
+    readAutomaticMemory: async () => remembers,
     pickedModelRuntime: async () => writer,
     imageEngine: {
       paintedShape,
@@ -254,7 +265,7 @@ test('a picture the chat drew inside an answer is changed by its artifact id, on
   const ownedBy = async (ownerUserId) => {
     await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(path.join(dir, `${id}-image_abcdef12.png`), drawn);
-    await fs.writeFile(path.join(dir, `${id}.json`), JSON.stringify({ id, ownerUserId, filename: 'image_abcdef12.png', mime: 'image/png', storedRelPath: `${id}-image_abcdef12.png` }));
+    await fs.writeFile(path.join(dir, `${id}.json`), JSON.stringify({ id, ownerUserId, chatId: 'the one it was drawn in', filename: 'image_abcdef12.png', mime: 'image/png', storedRelPath: `${id}-image_abcdef12.png` }));
   };
   const change = { operation: 'edit', fileId: `artifact:${id}`, prompt: 'ahora en azul' };
   await ownedBy('owner');
@@ -1080,4 +1091,74 @@ test('the document they sent is the subject of the picture', async () => {
   const { request } = await harness({ source: false, writer, documents: { informe: { originalName: 'informe.docx', extractedText: 'Ventas de café en Cusco durante 2026.' } } });
   await request({ prompt: 'crea una portada para este informe', fileId: 'informe', referenceFileIds: ['informe'], ...chatModel });
   assert.match(questions[0][1].content, /«informe\.docx» that they sent says:\nVentas de café en Cusco/);
+});
+
+// Luis, 2026-12-25: the chat has to remember the pictures of a person and use them.
+test('a logo of another chat is what the new picture is made with', async () => {
+  const seen = [];
+  const reader = async (question) => {
+    seen.push(question);
+    if (/Say which ones they mean/.test(question.system)) return '1';
+    return seen.length === 2 ? BRIEF : 'YES';
+  };
+  const { request, calls } = await harness({ source: false, before: { color: '#c0392b' }, reader, writer: writes('the model that writes without seeing').writer });
+  const res = await request({ prompt: 'crea una tarjeta de presentación con mi logo', operation: 'generate', ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  assert.deepEqual([calls.generate.length, calls.edit.length], [0, 1], 'the image model gets the logo itself');
+  const [spec] = calls.edit;
+  assert.deepEqual(await sharp(spec.imageBuffer).raw().toBuffer(), await sharp(await image('#c0392b')).raw().toBuffer());
+  assert.ok(spec.prompt.startsWith(BRIEF), spec.prompt.slice(0, 120));
+  assert.match(spec.prompt, /The supplied picture\. The picture «logo\.png» comes from an earlier chat of the person and is material: its shapes, colours and lettering stay exactly as they are/);
+  assert.equal(spec.maskBuffer ?? null, null);
+  // Whoever writes the art direction sees it too.
+  assert.ok(JSON.stringify(seen[1].user).includes('data:image/'), 'the art director sees the logo');
+
+  const [file] = res.body.files;
+  assert.match(file.formatLabel, /con tu imagen del \d{1,2} [a-z]{3}$/);
+  assert.equal(file.parentFileId ?? null, null, 'it is a new picture, not a version of the logo');
+  assert.equal(calls.messages[0].files ?? null, null, 'nobody attached the logo to this message');
+});
+
+test('it goes on the picture of the chat, or is the one that changes', async () => {
+  const seen = async (question) => (/Say which ones they mean/.test(question.system) ? '1' : 'YES');
+  const onto = await harness({ before: { color: '#c0392b' }, reader: seen });
+  const placed = await onto.request({ prompt: 'ponle el logo que te pasé ayer', ...chatModel });
+  assert.ok(!placed.body.error, placed.body.error);
+  const [spec] = onto.calls.edit;
+  assert.deepEqual(await sharp(spec.imageBuffer).raw().toBuffer(), await sharp(onto.sourceBytes).raw().toBuffer(), 'the beach is the canvas');
+  assert.equal(spec.referenceImages.length, 1);
+  assert.match(spec.prompt, /The picture «logo\.png» comes from an earlier chat/);
+  assert.equal(placed.body.files[0].parentFileId, 'beach');
+  assert.equal(onto.calls.messages[0].files ?? null, null);
+
+  const alone = await harness({ source: false, before: { color: '#c0392b' }, reader: seen });
+  const changed = await alone.request({ prompt: 'mejora el logo que te mandé ayer', operation: 'edit', ...chatModel });
+  assert.ok(!changed.body.error, changed.body.error);
+  assert.deepEqual([alone.calls.edit.length, changed.body.files[0].parentFileId], [1, 'logo']);
+
+  // Nothing in this chat to put it on.
+  const nowhere = await harness({ source: false, before: { color: '#c0392b' }, reader: seen });
+  const refused = await nowhere.request({ prompt: 'ponle el logo que te pasé ayer', ...chatModel });
+  assert.match(refused.body.error, /No encontré la imagen/);
+  assert.deepEqual([nowhere.calls.edit.length, nowhere.calls.generate.length], [0, 0]);
+});
+
+test('a picture from before that is not found is said, never replaced by another', async () => {
+  const none = await harness({ source: false });
+  const res = await none.request({ prompt: 'usa el logo que te pasé en una tarjeta', operation: 'generate', ...chatModel });
+  assert.deepEqual([res.statusCode, res.body.code, res.body.error], [400, 'image_source_required', 'No encontré esa imagen en tus chats. Adjúntala aquí y la uso.']);
+  assert.deepEqual([none.calls.edit.length, none.calls.generate.length], [0, 0]);
+  // «mi logo» may never have been sent: the card is made, and it is said.
+  const card = await none.request({ prompt: 'crea una tarjeta con mi logo', operation: 'generate', ...chatModel });
+  assert.ok(!card.body.error, card.body.error);
+  assert.match(card.body.files[0].formatLabel, / · no encontré tu logo: adjúntalo y lo pongo tal cual$/);
+  // With their memory off, no other chat is opened.
+  const forgetful = await harness({ source: false, before: { color: '#c0392b' }, remembers: false });
+  assert.equal((await forgetful.request({ prompt: 'usa el logo que te pasé en una tarjeta', operation: 'generate', ...chatModel })).statusCode, 400);
+});
+
+test('a model that only draws from words does not pretend to use the logo', async () => {
+  const { request, calls } = await harness({ source: false, before: { color: '#c0392b' }, editable: false });
+  const res = await request({ prompt: 'crea una tarjeta con mi logo', operation: 'generate', provider: 'Fal', model: 'fal-ai/flux-pro/v1.1' });
+  assert.deepEqual([res.statusCode, res.body.code, calls.generate.length], [400, 'image_edit_unsupported', 0]);
 });

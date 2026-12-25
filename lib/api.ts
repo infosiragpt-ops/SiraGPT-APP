@@ -1241,6 +1241,8 @@ type AIStreamOptions = {
   isTurnAccepted?: () => boolean
   // What the backend understood from this message (request-brief frame).
   onRequestBrief?: (brief: RequestBriefPayload) => void
+  /** Pictures of the person's chats that the answer shows («muéstrame el logo que te pasé»). */
+  onAnswerPictures?: (files: object[]) => void
   // The turn ended with a clarifying question: its option chips.
   onClarifyOptions?: (payload: ClarifyOptionsPayload) => void
   onGithubConnectionRequired?: (payload: GithubConnectionPayload) => void
@@ -3696,6 +3698,9 @@ class ApiClient {
                 const brief = parseRequestBriefPayload(jsonData.brief)
                 if (brief && options.onRequestBrief) options.onRequestBrief(brief)
                 lastProcessTime = Date.now();
+              } else if (jsonData.type === 'answer_pictures' && Array.isArray(jsonData.files)) {
+                options.onAnswerPictures?.(jsonData.files)
+                lastProcessTime = Date.now();
               } else if (jsonData.type === 'intent.clarify_options' && typeof jsonData.question === 'string') {
                 if (options.onClarifyOptions) {
                   const clarifyOptions = Array.isArray(jsonData.options)
@@ -3970,7 +3975,13 @@ class ApiClient {
     return this.request('/ai/generate-image', {
       method: 'POST',
       headers: { ...freshGenerateHeaders() },
-      body: JSON.stringify({ ...data, asTask: true }),
+      body: JSON.stringify({
+        ...data,
+        // «el logo que te pasé ayer»: their yesterday, and only if they let it be remembered.
+        ...(automaticMemoryRestricted(authSessionSignal()) ? { disableMemory: true } : {}),
+        timeZone: resolveClientTimeZone(),
+        asTask: true,
+      }),
       // Repeating it is safe: the same key gets the same task.
       maxRetries: 1,
     });

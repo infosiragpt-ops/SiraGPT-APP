@@ -339,3 +339,46 @@ for (const { name, width, height } of [{ name: "computer", width: 1024, height: 
     expect(errors).toEqual([])
   })
 }
+
+test("a picture of another chat is shown with the answer, live and after a reload, and can be changed from there", async ({ page }, info) => {
+  const state = await fixture(page, "PRO", "workspace-owner", [{ id: CHAT, title: "Zapatillas" }])
+  const logo = { type: "image", id: "logo", fileId: "logo", url: "/uploads/images/logo.png", name: "logo.png", width: 800, height: 600, formatLabel: "13 dic · Tienda" }
+  const row = (id: string, role: string, content: string, files: unknown[] = []) => ({ id, role, content, chatId: CHAT, timestamp: new Date().toISOString(), files: JSON.stringify(files) })
+  const messages = [row("q0", "USER", "hola"), row("a0", "ASSISTANT", "¡Hola!")]
+  const [asked, drawn]: any[][] = [[], []]
+  await page.route("**/uploads/images/*.png", route => route.fulfill({ contentType: "image/svg+xml", body: drawing("#b91c1c") }))
+  await page.route(`**/api/chats/${CHAT}`, route => route.request().method() === "GET"
+    ? route.fulfill({ json: { chat: { id: CHAT, title: "Zapatillas", userId: "workspace-owner", messages } } }) : route.fallback())
+  await page.route("**/api/ai/intent/picture", route => route.fulfill({ json: { kind: "edit", pictureId: "logo" } }))
+  await page.route("**/api/ai/generate-image", route => { drawn.push(route.request().postDataJSON()); return route.fulfill({ status: 400, json: { error: "Fin de la prueba." } }) })
+  await page.route("**/api/ai/generate", route => {
+    const { prompt } = route.request().postDataJSON()
+    asked.push(prompt)
+    const reply = "Este es el logo que me pasaste el 13 de diciembre."
+    messages.push(row("q1", "USER", prompt), row("a1", "ASSISTANT", reply, [logo]))
+    const frames = [{ type: "answer_pictures", files: [logo] }, { content: reply }]
+    return route.fulfill({ contentType: "text/event-stream", body: `${frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("")}data: [DONE]\n\n` })
+  })
+  await page.locator(`[data-chat-row-id="${CHAT}"]:visible`).first().click()
+  const box = page.locator('[data-testid="chat-composer-surface"]:visible textarea').last()
+  const send = async (text: string) => { await box.fill(text); await box.press("Enter") }
+  const shown = page.locator(".chat-assistant-message").last()
+  const see = async () => {
+    await expect(shown.locator('img[src*="/uploads/images/logo.png"]')).toBeInViewport({ timeout: 30_000 })
+    await expect(shown).toContainText("Este es el logo que me pasaste el 13 de diciembre.")
+    await expect(shown).toContainText("13 dic · Tienda")
+    await expect(shown.locator("img[src*='logo.png']")).toHaveCount(1)
+  }
+
+  await send("muéstrame el logo que te pasé")
+  await see()
+  await page.screenshot({ path: info.outputPath("logo-en-la-respuesta.png") })
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await see()
+  expect([asked, drawn]).toEqual([["muéstrame el logo que te pasé"], []])
+
+  // It is the picture in view now.
+  await send("ponlo en azul")
+  await expect.poll(() => drawn).toEqual([expect.objectContaining({ prompt: "ponlo en azul", fileId: "logo", operation: "edit" })])
+  expect(state.errors).toEqual([])
+})

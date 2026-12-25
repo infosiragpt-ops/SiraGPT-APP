@@ -5,6 +5,7 @@ import { asksAboutPicture, isAttachedImageEditPrompt, isImageEditFollowup, lates
 import { collectImageUploadFileIds } from "@/lib/chat/image-references"
 import { detectCodingIntent } from "@/lib/software-build-intent"
 import { linkedPictures, pictureDoubt, pictureRequest, PICTURE_IN_VIEW } from "../../backend/src/services/media/media-request"
+import { recalledPictures } from "../../backend/src/services/media/picture-recall"
 
 export interface PictureTurn {
   messages: any[]
@@ -70,9 +71,12 @@ export async function readPictureTurn(text: string, turn: PictureTurn): Promise<
     const kind = ordersChange(text) ? "change" : doubt === "answer" ? "words" : null
     if (kind) return { kind, piece }
   }
-  const pictureId = said?.pictureId || repliedId || attachedIds[0] || latestAnswerPicture(messages, text)
+  // «la foto que te mandé ayer» is found by the server, also with another one in view.
+  const recalled = shown === "picture" && (repliedId || attachedIds.length) ? null : recalledPictures(text)
+  const fromBefore = Boolean(recalled?.elsewhere || recalled?.pictures.some(({ role, days }) => !role && days))
+  const pictureId = fromBefore ? null : said?.pictureId || repliedId || attachedIds[0] || latestAnswerPicture(messages, text)
   // A change needs the picture it changes.
-  if (said && (said.kind !== "edit" || pictureId)) return { ...said, pictureId }
+  if (said && (said.kind !== "edit" || pictureId || recalled)) return { ...said, pictureId }
   if (repliedId) return { kind: asksAboutPicture(text) ? "about" : "edit", pictureId }
   if (pictureId && (attachedIds.length ? isAttachedImageEditPrompt(text) : isImageEditFollowup(text))) return { kind: "edit", pictureId }
   // «hazme una caricatura» says it all with the photo beside it.

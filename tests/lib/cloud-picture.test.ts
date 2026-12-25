@@ -41,6 +41,11 @@ describe("the picture that a message asks for", () => {
     expect(inView).toMatchObject({ aspectRatio: "16:9", sourceUrl: expect.stringMatching(/drawn\.png$/) })
     expect(inView.request).toEqual({ prompt: "ponle un sombrero", fileId: "drawn", operation: "edit", replyToImage: true })
 
+    // «mejora la foto que te mandé ayer», in a new chat: the server finds it.
+    const before = pictureFor("mejora la foto que te mandé ayer", { kind: "edit", pictureId: null }, nothingSent)
+    expect(before.request).toEqual({ prompt: "mejora la foto que te mandé ayer" })
+    expect(before.sourceUrl).toBeUndefined()
+
     const replied = { fileId: "photo", operation: "edit" as const, replyToImage: true, aspectRatio: "3:2" }
     expect(pictureFor("más clara", { kind: "edit", pictureId: "drawn" }, { ...nothingSent, replied })).toMatchObject({
       aspectRatio: "3:2", request: { fileId: "photo", replyToImage: true },

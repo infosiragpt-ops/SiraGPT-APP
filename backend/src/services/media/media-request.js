@@ -21,6 +21,7 @@
 
 const { meantWords } = require('../meant-words');
 const { asksOnlyForFormat } = require('./picture-format');
+const { recalledPictures } = require('./picture-recall');
 
 const LONGEST = 4000;
 // Lower case, no accents, chat shorthand spelled out, and what a picture must
@@ -475,15 +476,18 @@ function pictureDoubt(text, { inView = false } = {}) {
   // tools that make files. «cambia el título por Asesoría de Tesis» over a
   // poster only names one.
   if (!raw || String(text).length > LONGEST || worksOnAFile(raw)) return null;
+  const recalled = recalledPictures(text);
+  // «muéstrame otra vez el logo»: the chat finds it and shows it.
+  if (recalled?.show) return null;
   const { asks, bare } = pictureRequest(text);
   if (asks) return 'any';
   if (!inView && namesAFile(raw)) return null;
   if (WITH_A_PICTURE_RE.test(raw)) return 'any';
-  if (!inView) return !bare && mayBeVisual(raw) ? 'any' : null;
+  if (!inView && !recalled) return !bare && mayBeVisual(raw) ? 'any' : null;
   const clauses = clausesOf(raw);
   if (!clauses.length || isSmallTalk(clauses.join(' '))) return null;
   if (HOW_IT_LOOKS_RE.test(raw) || SUGGESTED_RE.test(raw)) return 'any';
-  return clauses.map(withoutLead).every((clause) => (QUESTION_RE.test(clause) || ANSWERS_RE.test(clause)) && !THEN_ORDER_RE.test(clause)) ? 'answer' : 'any';
+  return clauses.map(withoutLead).every((clause) => (QUESTION_RE.test(clause) || ANSWERS_RE.test(clause)) && !THEN_ORDER_RE.test(clause)) ? (inView ? 'answer' : null) : 'any';
 }
 
 const ORDINALS = { primer: 0, segund: 1, tercer: 2, cuart: 3, quint: 4, sext: 5, first: 0, second: 1, third: 2, fourth: 3, '1ra': 0, '1era': 0, '2da': 1, '3ra': 2, '3era': 2, '4ta': 3, '5ta': 4 };

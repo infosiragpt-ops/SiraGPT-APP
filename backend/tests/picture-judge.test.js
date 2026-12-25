@@ -129,3 +129,16 @@ test('an edited question is read with what came before it', async () => {
   await judgePicture({ prisma, userId: 'u1', chatId: 'c1', prompt: 'dibuja algo', ask: async () => 'TEXT' });
   assert.deepEqual(query.map(({ cursor, skip }) => [cursor, skip]), [[{ id: 'm7' }, 1], [undefined, undefined]]);
 });
+
+// Luis, 2026-12-25: «usa el logo que te pasé», in a chat without pictures.
+test('a picture from before can be changed or used without having it in view', async () => {
+  const { verdict, asked } = await turn('mejora la foto que te mandé ayer', { reply: 'EDIT' });
+  assert.deepEqual(verdict, { kind: 'edit', pictureId: null });
+  assert.match(asked.user, /One word \(DRAW, EDIT, BOTH, ABOUT, TEXT\):$/);
+  assert.match(asked.system, /names a picture from before, that the app can find in the chats of the person/);
+  assert.equal((await turn('crea una tarjeta con mi logo', { reply: 'DRAW' })).verdict.kind, 'draw');
+  // Nothing is said of it in any other turn.
+  assert.doesNotMatch((await turn('ponle un sombrero', { messages: [DREW], reply: 'EDIT' })).asked.system, /from before/);
+  // To see one again there is nothing to ask.
+  assert.equal((await turn('muéstrame el logo que te pasé', { messages: [DREW], reply: 'DRAW' })).asked, null);
+});

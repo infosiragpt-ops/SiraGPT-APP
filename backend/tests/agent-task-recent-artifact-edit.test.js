@@ -348,3 +348,29 @@ test('a prior html page is not an Office edit target: the existing fresh-documen
     assert.equal(runnerCalls, 0);
   });
 });
+
+test('a logo of another chat reaches the runner with the request', async (t) => {
+  const memory = require('../src/services/media/picture-memory');
+  const { picturesForDocument } = memory;
+  t.after(() => { memory.picturesForDocument = picturesForDocument; });
+  memory.picturesForDocument = async ({ prompt, userId }) => (prompt === GOAL && userId === 'user-task-p14-logo-1' ? ['logo'] : []);
+  const runnerCalls = [];
+  await withRecentArtifactEnv({
+    label: 'runner-logo',
+    quickEdit: async () => null,
+    reactRun: async () => ({ finalAnswer: 'no debería correr', steps: [], stoppedReason: 'completed' }),
+    runnerOverrides: {
+      hasConversationArtifacts: async () => true,
+      getConversationArtifactFormat: async () => 'pptx',
+      shouldRunAgentRunner: () => false,
+      executeAgentRunnerTurn: async (params) => {
+        runnerCalls.push(params);
+        params.onEvent({ type: 'file_artifact', artifact: DECK });
+        return { ok: true, summary: 'Listo.', artifacts: [DECK], steps: [], stoppedReason: 'agent_runner' };
+      },
+    },
+  }, async ({ runAgentTaskJob }) => {
+    assert.equal((await runAgentTaskJob(payload('task-p14-logo-1'))).status, 'completed');
+    assert.deepEqual(runnerCalls[0].fileIds, ['logo']);
+  });
+});

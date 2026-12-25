@@ -48,4 +48,4 @@ function pictureCard({ body, canvases, count, source, zone, userId }) {
   };
 }
 
-module.exports = { pictureCard };
+module.exports = { pictureCard, shownAt };

@@ -51,7 +51,7 @@ async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}) 
     if (!materialized.ok) return null;
     try {
       if (materialized.metadata?.deletedAt || metadata?.deletedAt || !imageMime(materialized.metadata?.mime)) return null;
-      if (chatId && materialized.metadata?.chatId && String(materialized.metadata.chatId) !== String(chatId)) return null;
+      if (chatId && !ctx.anyChat && materialized.metadata?.chatId && String(materialized.metadata.chatId) !== String(chatId)) return null;
       const stat = await fs.stat(materialized.sourcePath);
       if (stat.size > MAX_IMAGE_BYTES) return null;
       const buffer = await fs.readFile(materialized.sourcePath);
