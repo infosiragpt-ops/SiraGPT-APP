@@ -171,7 +171,7 @@ function createActions({ loop, project, directory, onEnding, clock }) {
     if (gone.has(id)) return answer({ allow: false, message: 'Ya no hace falta.' });
     const wanted = Object.hasOwn(TOOLS, name) ? TOOLS[name](input) : { refuse: `Aquí no existe la herramienta ${name}.` };
     const file = wanted.args?.path;
-    if (file && protectedEditorPath(file)) wanted.refuse = 'Ese archivo guarda secretos o es interno: no se lee ni se cambia desde el chat. Trabaja solo con los nombres de las variables.';
+    if (file ? protectedEditorPath(file) : wanted.reading?.keys) wanted.refuse = 'Ese archivo guarda secretos o es interno: no se lee ni se cambia desde el chat. Trabaja solo con los nombres de las variables.';
     if (wanted.refuse) return answer({ allow: false, message: wanted.refuse });
 
     async function perform(_tool, args, runCtx) {

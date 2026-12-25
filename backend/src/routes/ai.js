@@ -3037,7 +3037,8 @@ router.post(
         // The picked model read «revisa si la web se lee bien» as a question about a picture.
         modality: req.body.chip || req.body.modality || req.body.generationLane || req.body.lane
           || (['about', 'both'].includes(req.body.pictureIntent) && codingWorkspaceService.namesNoSource(prompt) ? 'image' : null),
-        coding: workspaceMode === 'coding',
+        // «Solo lectura» and the fast mode answer without tools: only a clear order for the project says so.
+        coding: workspaceMode === 'coding' && req.body.disableAgentic !== true,
         disableAgentic: req.body.disableAgentic === true,
         signal,
       };

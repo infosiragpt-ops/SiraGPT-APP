@@ -336,3 +336,68 @@ test('a Coding lookup after inspecting app.js keeps the requested site and resto
     search.clearCache();
   }
 });
+
+test('in Coding a message without programming words is for the project, and a question of the engine becomes buttons that stay', async () => {
+  const engine = require('../src/services/codex/engine/turn');
+  const { runCodingTurn } = engine;
+  const asked = [];
+  const host = { async run({ turn }) {
+    asked.push(turn.text);
+    return { outcome: 'question', sessionID: 's1', question: { fields: [{ title: 'Color', description: '¿Qué color prefieres?', options: [{ label: 'Azul' }, { label: 'Rojo' }] }] } };
+  } };
+  const memoryOf = () => ({ database: '/unused', read: async () => null, write: async () => {}, remove: async () => {} });
+  engine.runCodingTurn = (client, loop, context) => runCodingTurn(client, loop, context, { host, memoryOf });
+  const start = { calls: h.calls.length, effects: h.effects.length };
+  const expected = { question: '¿Qué color prefieres?', options: [{ label: 'Azul' }, { label: 'Rojo' }] };
+  try {
+    const response = await h.generate(codingBody('engine-question', { prompt: 'hazlo más alegre' }));
+    assert.equal(response.status, 200);
+    const { frames } = parse(await response.text());
+    assert.equal(asked.length, 1);
+    assert.match(asked[0], /hazlo más alegre$/);
+    const { type, source, ...shown } = frames.find(frame => frame.type === 'intent.clarify_options');
+    assert.deepEqual([shown, source], [expected, 'coding']);
+    const reopened = await h.api('/api/chats/chat-1');
+    const { content, metadata } = (await reopened.json()).chat.messages.at(-1);
+    const { kind, question, options } = typeof metadata === 'string' ? JSON.parse(metadata) : metadata;
+    assert.deepEqual([kind, { question, options }], ['clarification', expected]);
+    assert.match(content, /¿Qué color prefieres\?/);
+    assert.deepEqual([h.calls.length, h.effects.length], [start.calls, start.effects]);
+  } finally { engine.runCodingTurn = runCodingTurn; }
+});
+
+test('in Coding «sí» answers the engine, and courtesy or «Solo lectura» is answered without tools', async () => {
+  const engine = require('../src/services/codex/engine/turn');
+  const { runCodingTurn } = engine;
+  const asked = [];
+  const host = { async run({ turn }) {
+    asked.push(turn.text);
+    return { outcome: 'question', sessionID: 's1', question: { fields: [{ title: 'Color', description: '¿Qué color prefieres?', options: [{ label: 'Azul' }] }] } };
+  } };
+  const memoryOf = () => ({ database: '/unused', read: async () => null, write: async () => {}, remove: async () => {} });
+  engine.runCodingTurn = (client, loop, context) => runCodingTurn(client, loop, context, { host, memoryOf });
+  const effects = h.effects.length;
+  const generations = h.generations.length;
+  const { reply } = h.control;
+  h.control.reply = async ({ send }) => { send('Aquí estoy.'); return 'Aquí estoy.'; };
+  try {
+    for (const [index, prompt] of ['sí', '¡Dale!'].entries()) {
+      const response = await h.generate(codingBody('engine-answer-' + index, { prompt }));
+      assert.equal(response.status, 200, prompt);
+      await response.text();
+      assert.ok(asked.at(-1)?.endsWith(prompt), prompt);
+    }
+    assert.equal(asked.length, 2);
+    const direct = [['¿Cómo estás?'], ['ok, gracias'], ['explícame qué es un módulo', { permission: 'read' }], ['sí', { permission: 'read' }]];
+    for (const [index, [prompt, fields]] of direct.entries()) {
+      const response = await h.generate(codingBody('engine-direct-' + index, { prompt, ...fields }));
+      assert.equal(response.status, 200, prompt);
+      assert.equal(parse(await response.text()).text, 'Aquí estoy.', prompt);
+    }
+    assert.equal(asked.length, 2);
+    assert.equal(h.generations.length, generations + direct.length);
+    const order = await h.generate(codingBody('engine-read-only-order', { prompt: 'cambia app.js para que exporte 3', permission: 'read' }));
+    assert.deepEqual([order.status, (await order.json()).error], [409, 'coding_tools_disabled']);
+    assert.equal(h.effects.length, effects);
+  } finally { engine.runCodingTurn = runCodingTurn; h.control.reply = reply; }
+});

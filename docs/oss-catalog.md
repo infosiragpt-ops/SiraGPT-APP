@@ -40,6 +40,7 @@ No monorepo dump.
 | GitHub slug | License | Pinned purpose | What we take | Target module | Status |
 |---|---|---|---|---|---|
 | `anomalyco/opencode` | MIT | Session/prompt loop, permissioned tools, plan→build, file/search/shell contracts | pattern (native SiraCode rewrite; ~0% copy). Historical sidecar only at `vendor/opencode/` | `backend/src/services/sira-code/` | already fused |
+| `anomalyco/opencode` (engine) | MIT | The coding agent of `/agentes` › Coding, asked for by Luis (2026-12) | code, as the pinned npm package `@opencode/sdk` 2.6.7 bundled in the backend image; no source copied. See `docs/operations/CODING_ENGINE.md` | `backend/engines/opencode/`, `backend/src/services/codex/engine/` | already fused |
 | `sst/opencode` | MIT | Tool-catalog / permission-evaluate / clone+publish contracts (Codex harness) | pattern (CommonJS port of contracts, not Effect runtime) | `backend/src/services/codex/opencode-harness.js` | already fused |
 | `openclaw/openclaw` | MIT | Channel pairing, cancel/heartbeat, 429 backoff, overlap lease, session isolation | pattern (native CommonJS rewrites). Snapshot under `src/upstream/openclaw/` is reference only | `backend/src/services/agents/`, `backend/src/services/scheduler/`, `backend/src/services/business-channels/` | already fused |
 | `NousResearch/hermes-agent` | MIT | PR production loop, skill curator/hygiene, memory bounds, Biblioteca deposit | pattern (native skills + CommonJS). Snapshot under `.agents/hermes-upstream/` | `.agents/skills/`, `backend/src/services/agents/hermes-*.js` | already fused |

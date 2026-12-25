@@ -44,6 +44,13 @@ test('installing and checking may take long; looking changes nothing', () => {
   for (const command of ['echo a > b', 'git commit -m x', 'sed -i s/a/b/ a.js', 'npm install', 'npx eslint --fix .', 'node script.js']) assert.equal(readCommand(command).mayChange, true, command);
 });
 
+test('a command that would show or write the keys of the project is told apart', () => {
+  for (const command of ['cat .env', 'cat ./config/.env.local', 'export $(cat .env | xargs)', 'x=$(grep A= .env); echo $x', 'wc -l < .env', 'echo A=1 >> .env',
+    'cp .env.example .env', 'source .env && node app.js', 'head -c 9 certs/server.key', 'cat .env*', 'git add .env', 'echo `cat .env`', 'echo "a $(cat a; cat .env) b"']) assert.equal(readCommand(command).keys, true, command);
+  for (const command of ['cat .env.example', 'echo .env >> .gitignore', 'ls -la .env*', 'node --env-file=.env app.js', "find . -path ./.git -prune -o -name '*.js'", 'rm -rf .git/hooks',
+    `node -p "require('./a.json').key"`, 'cat app.js', "cat > README.md <<'EOF'\nCopia .env.example a .env\nEOF", 'test -f .env && echo si', `git commit -m "usa .env"`]) assert.equal(readCommand(command).keys, false, command);
+});
+
 // ── Files ──
 
 test('an edit is exact, keeps the line endings and never guesses', () => {
@@ -112,7 +119,7 @@ test('the session goes on from what it heard, and only from there', () => {
 test('what is remembered of a project stays in its own folder and is forgotten when nobody needs it', async (t) => {
   const env = { UPLOAD_DIR: temporary(t) };
   const now = Date.now();
-  for (const id of ['used', 'gone', 'old']) {
+  for (const id of ['used', 'gone', 'deleted', 'old']) {
     const store = projectStore(id, { env });
     assert.equal(await store.read(), null);
     await store.write({ sessionID: `s-${id}`, history: chat('uno', 'A'), text: ' dos\n' });
@@ -120,8 +127,9 @@ test('what is remembered of a project stays in its own folder and is forgotten w
   }
   const old = path.join(rootOf(env), 'old', 'state.json');
   fs.writeFileSync(old, JSON.stringify({ ...JSON.parse(fs.readFileSync(old, 'utf8')), usedAt: now - 40 * 86_400_000 }));
-  const db = { codexProject: { findMany: async ({ where }) => where.id.in.filter((id) => id !== 'gone').map((id) => ({ id })) } };
-  assert.equal(await forgetUnused(db, { env, now }), 2);
+  const rows = [{ id: 'used', deletedAt: null }, { id: 'old', deletedAt: null }, { id: 'deleted', deletedAt: new Date(now) }];
+  const db = { codexProject: { findMany: async ({ where }) => rows.filter((row) => where.id.in.includes(row.id) && row.deletedAt === where.deletedAt) } };
+  assert.equal(await forgetUnused(db, { env, now }), 3);
   assert.deepEqual(fs.readdirSync(rootOf(env)), ['used']);
   assert.match(path.basename(rootOf(env)), /^\./, 'a dot directory is never served');
   assert.throws(() => projectStore('../otro', { env }), { code: 'invalid_project' });

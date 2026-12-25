@@ -227,6 +227,26 @@ do not add entries there by hand; the licenses CI gate regenerates it.)
   Zero Effect-TS/Bun runtime, credentials, telemetry or UI files were
   copied or altered.
 
+- **OpenCode engine** (https://github.com/anomalyco/opencode, MIT License,
+  Copyright (c) 2025 opencode) — the Coding mode of `/agentes` runs this
+  engine itself, not a rewrite: the npm package `@opencode/sdk` 2.6.7, built
+  by its publisher from commit `2bf34b3e01552db6e50f062dc81a93ec2baca3f5`
+  (npm provenance) and pinned with its integrity hashes in
+  `backend/engines/opencode/package-lock.json`. No upstream source file is
+  copied into this repository. `backend/engines/opencode/build.mjs` bundles
+  the package while the backend image is built, and stops if any package in
+  the bundle has a licence that was not reviewed; the bundle carries all
+  their notices in `dist/THIRD_PARTY_NOTICES.txt`. The optional Claude Agent
+  SDK peer (proprietary) is replaced by a stub and never bundled.
+  What SiraGPT adds is its own: `backend/engines/opencode/src/`,
+  `backend/src/services/codex/engine/`, the runner's
+  `scripts/code-runner-workspace-agent.js` and `createEngineBridge` in
+  `scripts/code-runner-utils.js`. Sharing, updates, telemetry, remote
+  plugins, model catalogues and web search of the engine are off
+  (`src/settings.mjs`), and its process receives no credential. Operation and
+  how to change the version: `docs/operations/CODING_ENGINE.md`.
+  SiraGPT is **not affiliated with** OpenCode or Anomaly.
+
 - **Simple Icons** (https://simpleicons.org/, CC0 1.0) — brand-colored SVGs
   under `public/conexiones-logos/` used as official marks on `/conexiones`
   and `/gpts` app cards.

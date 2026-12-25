@@ -732,5 +732,85 @@
     "text": "¿por qué falla al guardar?",
     "options": { "hasWorkspace": true },
     "kind": null
+  },
+  {
+    "text": "¡Hola!",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": null
+  },
+  {
+    "text": "¡gracias!",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": null
+  },
+  {
+    "text": "ok, gracias",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": null
+  },
+  {
+    "text": "¿Cómo estás?",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": null
+  },
+  {
+    "text": "sí",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "Dale!",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "ok",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "no",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "sí, gracias",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "Azul",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "2",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "```js\nexport const total = 2;\n```",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "sí",
+    "options": { "hasWorkspace": true },
+    "kind": null
+  },
+  {
+    "text": "sí",
+    "options": { "coding": true },
+    "kind": null
+  },
+  {
+    "text": "ok, gracias",
+    "options": { "hasWorkspace": true },
+    "kind": null
+  },
+  {
+    "text": "¡Hola!",
+    "options": {},
+    "kind": null
   }
 ]

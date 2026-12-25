@@ -283,5 +283,8 @@ test('the agentic route forwards the composer effort to the loop', () => {
   const route = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'ai.js'), 'utf8');
   assert.match(route, /agenticStream\.runAgenticChat\(\{[\s\S]{0,4000}thinkingLevel: req\._thinkingLevel \|\| null/);
   const stream = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'agentic-chat-stream.js'), 'utf8');
-  assert.match(stream, /reactAgent\.run\(openai, \{[\s\S]{0,600}thinkingLevel,\s+thinkingLevelExplicit,/);
+  // The same options go to the engine of Coding and to the loop.
+  assert.match(stream, /const loop = \{[\s\S]{0,600}thinkingLevel,\s+thinkingLevelExplicit,/);
+  assert.match(stream, /runCodingTurn\(openai, loop,/);
+  assert.match(stream, /reactAgent\.run\(openai, loop\)/);
 });

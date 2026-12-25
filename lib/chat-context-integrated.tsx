@@ -1649,7 +1649,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             ...composerGenerateFlags(owner),
             ...(options?.workspaceMode ? { workspaceMode: options.workspaceMode } : {}),
             ...(options?.codingWorkspace ? { codingWorkspace: true } : {}),
-            ...((options?.answerOnly || (lightweightTurn && !options?.codingWorkspace && options?.webSearchMode !== "dedicated") || composerGenerateFlags(owner).disableAgentic) ? { disableAgentic: true } : {}),
+            ...((options?.answerOnly || (lightweightTurn && !options?.codingWorkspace && options?.workspaceMode !== "coding" && options?.webSearchMode !== "dedicated") || composerGenerateFlags(owner).disableAgentic) ? { disableAgentic: true } : {}),
             ...(options?.codeReviewProjectId || options?.readingExcerpts ? {
               ...(options.readingExcerpts ? { readingExcerpts: true as const } : { codeReviewProjectId: options.codeReviewProjectId }),
               disableWebSearch: true, disableAgentic: true,

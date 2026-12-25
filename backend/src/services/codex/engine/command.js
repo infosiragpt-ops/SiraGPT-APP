@@ -7,6 +7,7 @@
  */
 
 const { commandKind } = require('../coding-finalize-guard');
+const { protectedEditorPath } = require('../editor-file-contract');
 
 const OPERATORS = ['&&', '||', ';;', '|&', ';', '|', '&', '\n'];
 const ASSIGNMENT = /^[A-Za-z_]\w*=/;
@@ -26,8 +27,12 @@ function afterHeredocs(command, index, tags) {
   return at;
 }
 
-/** Up to the bracket that closes the one at `index`. */
-function skipSubstitution(command, index) {
+/** Where the command inside this one ends: `$(…)` or a pair of backticks. */
+function endOfSubstitution(command, index) {
+  if (command[index] === '`') {
+    const end = command.indexOf('`', index + 1);
+    return end === -1 ? command.length : end;
+  }
   let depth = 0;
   for (let at = index; at < command.length; at++) {
     if (command[at] === '\\') at++;
@@ -39,27 +44,38 @@ function skipSubstitution(command, index) {
 }
 
 /**
- * The commands of a line and the operator after each one.
- * @returns {{ words: string[], writes: boolean, then: string|null }[]}
+ * The commands of a line and the operator after each one. `files`: the ones it redirects from or to.
+ * `inner`: the commands whose output it takes.
+ * @returns {{ words: string[], files: string[], inner: string[], writes: boolean, then: string|null }[]}
  */
 function partsOf(command) {
   const parts = [];
   const heredocs = [];
-  let part = { words: [], writes: false, then: null };
+  const nothing = () => ({ words: [], files: [], inner: [], writes: false, then: null });
+  let part = nothing();
   let word = null;
   let redirect = null;
   const endWord = () => {
     if (word === null) return;
     if (redirect === 'heredoc') heredocs.push(word);
-    else if (redirect === 'write') part.writes ||= !/^(?:&\d|\/dev\/\w+)$/.test(word);
-    else if (!redirect) part.words.push(word);
+    else {
+      if (redirect === 'write') part.writes ||= !/^(?:&\d|\/dev\/\w+)$/.test(word);
+      (redirect ? part.files : part.words).push(word);
+    }
     word = null;
     redirect = null;
   };
   const endPart = (then) => {
     endWord();
-    if (part.words.length || part.writes) parts.push({ ...part, then });
-    part = { words: [], writes: false, then: null };
+    if (part.words.length || part.files.length) parts.push({ ...part, then });
+    part = nothing();
+  };
+  const opensSubstitution = (at) => command[at] === '`' || command.startsWith('$(', at);
+  const takeSubstitution = (at) => {
+    const end = endOfSubstitution(command, at);
+    word = (word ?? '') + command.slice(at, end + 1);
+    part.inner.push(command.slice(at + (command[at] === '`' ? 1 : 2), end));
+    return end;
   };
   for (let at = 0; at < command.length; at++) {
     const char = command[at];
@@ -70,13 +86,15 @@ function partsOf(command) {
     } else if (char === "'" || char === '"') {
       word ??= '';
       for (at++; at < command.length && command[at] !== char; at++) {
+        if (char === '"' && opensSubstitution(at)) {
+          at = takeSubstitution(at);
+          continue;
+        }
         if (char === '"' && command[at] === '\\') at++;
         word += command[at] ?? '';
       }
-    } else if (char === '$' && command[at + 1] === '(') {
-      const end = skipSubstitution(command, at + 1);
-      word = (word ?? '') + command.slice(at, end + 1);
-      at = end;
+    } else if (opensSubstitution(at)) {
+      at = takeSubstitution(at);
     } else if (char === '#' && word === null) {
       while (at + 1 < command.length && command[at + 1] !== '\n') at++;
     } else if (rest.startsWith('<<') && rest !== '<<<') {
@@ -164,9 +182,27 @@ function mayChangeFiles({ words, writes }) {
   return !READ_ONLY.has(program);
 }
 
+/** They name a file without showing what is in it. */
+const NAME_ONLY = new Set(['echo', 'printf', 'ls', 'test', '[', 'stat', 'find']);
+
+function holdsKeys(word) {
+  const name = word.split('/').at(-1).replace(/[*?]+$/, '');
+  return /^[\w.-]+$/.test(name) && name !== '.git' && protectedEditorPath(name);
+}
+
 /**
- * @returns {{ checks: { kind: string, masked: boolean }[], endless: boolean, long: boolean, mayChange: boolean }}
+ * The line reads or writes a file of keys (`cat .env`). Giving it to the app (`--env-file=.env`) does not.
+ * It stops what is plain to see, like the same rule for reading a file: a program can still open anything.
+ */
+function touchesKeys({ words, files, inner }) {
+  return files.some(holdsKeys) || (!NAME_ONLY.has(programOf(words)[0]) && words.some(holdsKeys))
+    || inner.some((line) => partsOf(line).some(touchesKeys));
+}
+
+/**
+ * @returns {{ checks: { kind: string, masked: boolean }[], endless: boolean, long: boolean, mayChange: boolean, keys: boolean }}
  *   `masked`: the exit code of the line says nothing about that check. `long`: worth waiting for, however long it takes.
+ *   `keys`: it reads or writes a file that holds secrets.
  */
 function readCommand(command) {
   const parts = partsOf(String(command ?? ''));
@@ -181,6 +217,7 @@ function readCommand(command) {
     endless: programs.some((argv, index) => neverEnds(argv) && (parts[index].then !== '&' || index === parts.length - 1)),
     long: checks.length > 0 || programs.some(installs),
     mayChange: parts.some(mayChangeFiles),
+    keys: parts.some(touchesKeys),
   };
 }
 

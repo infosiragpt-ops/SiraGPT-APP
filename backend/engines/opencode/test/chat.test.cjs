@@ -77,7 +77,7 @@ test('Solo lectura changes nothing, and the next message can', { timeout: 60_000
 test('keys of the project and what is outside it stay out of reach', { timeout: 60_000 }, async () => {
   const c = await open({ files: { ...FILES, '.env': 'CLAVE=muy-secreta\n' } });
   const { requests } = await c.say('Lee el .env', script(
-    { calls: [['read', { path: '.env' }], ['write', { path: '.env.local', content: 'A=1' }], ['read', { path: '../otro/x.js' }], ['read', { path: '/etc/passwd' }]] }, { text: 'No puedo leer ese archivo.' },
+    { calls: [['read', { path: '.env' }], ['write', { path: '.env.local', content: 'A=1' }], ['read', { path: '../otro/x.js' }], ['read', { path: '/etc/passwd' }], ['shell', { command: 'cat .env' }]] }, { text: 'No puedo leer ese archivo.' },
   ));
   assert.doesNotMatch(JSON.stringify(requests), /muy-secreta|root:x:/);
   assert.equal(fs.existsSync(path.join(c.project, '.env.local')), false);

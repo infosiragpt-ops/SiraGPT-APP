@@ -71,12 +71,12 @@ function projectStore(projectId, { env = process.env } = {}) {
   };
 }
 
-/** Forgets the projects that no longer exist, and the ones nobody has used for a month. */
+/** Forgets the projects that were deleted, and the ones nobody has used for a month. */
 async function forgetUnused(db, { env = process.env, now = Date.now() } = {}) {
   const root = rootOf(env);
   const ids = (await fs.readdir(root).catch(() => [])).filter((name) => SAFE_ID.test(name));
   if (!ids.length) return 0;
-  const alive = new Set((await db.codexProject.findMany({ where: { id: { in: ids } }, select: { id: true } })).map(({ id }) => id));
+  const alive = new Set((await db.codexProject.findMany({ where: { id: { in: ids }, deletedAt: null }, select: { id: true } })).map(({ id }) => id));
   let removed = 0;
   for (const id of ids) {
     const store = projectStore(id, { env });

@@ -3189,6 +3189,33 @@ agéntico se había detenido sin respuesta, la escribió el stream normal, y el 
 - Tests: `backend/tests/agent-run-outcome-http.test.js` (ruta real), `tests/chat-work-status.test.ts`,
   `e2e/chat-failure-dot.spec.ts` (en la puerta de CI).
 
+## Coding trabaja con el motor de opencode (added 2026-12-25)
+
+Pedido de Luis: «todo el motor de codigo de https://github.com/anomalyco/opencode colocalo en https://siragpt.com/agentes».
+En Coding, cada turno de un chat con proyecto lo hace el motor de opencode (MIT, `@opencode/sdk` 2.6.7 fijado) con el modelo
+que eligió el usuario. No se copió su código fuente ni su interfaz. Guía completa: `docs/operations/CODING_ENGINE.md`.
+- **Tres piezas**: el motor es UN proceso hijo del backend, sin credenciales, puertos ni disco
+  (`backend/engines/opencode/`, empaquetado al construir la imagen); `backend/src/services/codex/engine/` le da el modelo,
+  los permisos y la conexión; `scripts/code-runner-workspace-agent.js` es su mano en el ejecutor, con el uid del proyecto.
+- **Entrada**: `agentic-chat-stream` llama a `runCodingTurn` (`engine/turn.js`) en vez de `reactAgent.run`; recibe y responde
+  lo mismo. `null` = no se pudo usar y no se hizo nada: sigue el bucle de antes (modelo sin herramientas nativas, contexto
+  menor de 60k, imagen sin el paquete, ejecutor viejo). Cuando ya empezó, nunca se vuelve a empezar: se dice qué pasó.
+- **Permisos**: el motor pregunta antes de cada herramienta y `engine/actions.js` lo convierte en la herramienta del chat
+  (`project_read`, `project_edit`, `project_exec`…), una a la vez, con su permiso y su fila. En Protegido se escribe
+  exactamente lo que el usuario leyó. Los secretos del proyecto no se leen ni se escriben.
+- **Respuesta honesta** (`engine/finish-check.js`): lo que la respuesta afirma (pruebas, build, cambios, PR) debe constar en
+  una acción posterior al último cambio; si no, vuelve al motor. Una pregunta suya sale como opciones del chat.
+- **Memoria**: `<UPLOAD_DIR>/.coding-engine/<proyecto>/`; la borra un trabajo diario cuando el proyecto ya no existe o pasó un
+  mes sin uso. Si el usuario edita o repite un mensaje, empieza otra sesión.
+- **En Coding todo mensaje es para el proyecto** (`agents/software-build-intent.js` y su gemelo `lib/software-build-intent.ts`,
+  opción `coding`), salvo saludos, crear imagen/video/audio, un documento propio o el trabajo sobre un archivo adjunto.
+  «sí», «dale» u «ok» contestan lo que preguntó el motor (`isAnswer`), no son un saludo. En «Solo lectura» o ⚡ se responde
+  sin herramientas, y una orden clara sobre el proyecto avisa (409 `coding_tools_disabled`).
+- **Cambiar la versión**: siempre exacta (`src/sdk.mjs` importa dos archivos internos del paquete) y revisar
+  `src/settings.mjs`, que es una lista de permitidos.
+- Tests: `backend/tests/coding-engine-{parts,gateway,process,turn}.test.js` (sin el paquete) y
+  `backend/engines/opencode/test/` (el motor real, trabajo «Coding engine» de CI).
+
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP
 - Remoto: `origin`

@@ -6,7 +6,8 @@
  * No provider, no runner, no database.
  */
 
-const { spawn } = require('node:child_process');
+const assert = require('node:assert/strict');
+const { fork, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -57,8 +58,12 @@ async function openChat({ files = {}, workMs } = {}) {
     return { send: (data) => agent.stdin.write(data), close() { closed = true; agent.stdin.end(); } };
   }
   let engine = null;
-  const { fork } = require('node:child_process');
-  const host = createEngineHost({ bundle: BUNDLE, openLink, forkProcess: (...args) => (engine = fork(...args)), log: { warn() {}, error: console.error } });
+  const forbidden = [];
+  const host = createEngineHost({
+    bundle: BUNDLE, openLink,
+    forkProcess: (bundle, args, options) => (engine = fork(bundle, args, { ...options, execArgv: [...options.execArgv, '--require', path.join(__dirname, 'sealed.cjs')] })),
+    log: { warn(line) { if (line.includes('FORBIDDEN')) forbidden.push(line); }, error: console.error },
+  });
   const deps = { host, projects: directory('projects'), memoryOf: (id) => projectStore(id, { env: { UPLOAD_DIR: directory('uploads') } }), ...(workMs ? { workMs } : {}) };
 
   const runner = {
@@ -120,6 +125,7 @@ async function openChat({ files = {}, workMs } = {}) {
       await gone;
       for (const agent of agents) agent.kill('SIGKILL');
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+      assert.deepEqual(forbidden, []);
     },
   };
 }

@@ -81,6 +81,21 @@ const FILE_WORK_RE = /\b(?:resum|transcri|traduc|subtitul|summar|translat)\w*/;
 const OFFICE_FILE_RE = /\b(?:word|docx|excel|xlsx|powerpoint|pptx?|pdf|documento|presentacion|diapositivas?)\b/;
 const BUILDS_FROM_RE = /\b(?:implementa|crea|haz|programa|construye|desarrolla|maqueta|usa|integra|aplica|sigu|segun|basa|como)\w*/;
 
+// «hola», «ok, gracias», «¿cómo estás?» are courtesy, never work. With Coding open on a project, «sí», «dale», «no» or
+// «ok» answer what the assistant has just asked.
+const COURTESY_RE = /^(?:(?:hola+|holi|hi|hey|hello|buenas(?: tardes| noches)?|buenos dias|(?:(?:muchas|mil) )?gracias|thanks|ty|adios|bye|chao|chau|hasta luego|saludos|de nada|np|que tal|como (?:estas|vas|andas)|quien eres|ok(?:ay|ey|a)?|vale|perfecto|listo|genial|entendido|si|sip|yes|yeah|no|nop|dale|claro|de acuerdo)(?: |$))+$/;
+const ANSWER_RE = /^(?:ok(?:ay|ey|a)?|vale|perfecto|listo|genial|entendido| )+$|\b(?:si|sip|yes|yeah|no|nop|dale|claro|de acuerdo)\b/;
+
+function words(text: string): string {
+  return normalize(text).replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+/** «sí», «dale», «no», «ok»: nothing but an answer. */
+export function isAnswer(text: string): boolean {
+  const said = words(text);
+  return COURTESY_RE.test(said) && ANSWER_RE.test(said);
+}
+
 function stripFencedCode(text: string): string {
   return text.replace(/(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:\1|$)/g, ' ');
 }
@@ -120,13 +135,13 @@ export function detectCodingIntent(text: string, options: { hasWorkspace?: boole
   // Source-code comments and strings are task data, never routing instructions.
   const normalizedPrompt = normalize(stripFencedCode(raw));
   const n = options.hasWorkspace ? normalizedPrompt.replace(WORKSPACE_REUSE_CONSTRAINT_RE, ' ').trim() : normalizedPrompt;
-  if (!n || options.modality) return none;
-  // Greetings, instructions about documents and explicit educational asks
-  // never create a cloud project, including inside an existing coding chat.
-  if (/^(?:hola|hi|hey|hello|buenas(?: tardes| noches)?|buenos dias|ok(?:ay|ey)?|vale|gracias|thanks|si|no|adios|bye|chao|perfecto|dale|listo|de nada|yes|yeah)[\s.!?¡¿,;:👍🙏😊]*$/.test(n)) return none;
-  if (/\b(?:api[ _-]?key|clave de api|token de acceso|contrasena)\b/.test(n) && !/\b(?:app|aplicacion|software|web|backend|frontend|codigo|repositorio|script)\b/.test(n) && !options.hasWorkspace) return none;
   // Coding is open on a project: what the words alone do not tell is about it too.
   const inProject = options.coding === true && options.hasWorkspace === true;
+  if ((!n && !(inProject && raw.trim())) || options.modality) return none;
+  // Greetings, instructions about documents and explicit educational asks
+  // never create a cloud project, including inside an existing coding chat.
+  if (COURTESY_RE.test(words(n)) && !(inProject && isAnswer(n))) return none;
+  if (/\b(?:api[ _-]?key|clave de api|token de acceso|contrasena)\b/.test(n) && !/\b(?:app|aplicacion|software|web|backend|frontend|codigo|repositorio|script)\b/.test(n) && !options.hasWorkspace) return none;
   if (!inProject && (EXPLANATION_ONLY_RE.test(n) || NEGATED_CODE_RE.test(n) || NON_SOFTWARE_CODE_RE.test(n))) return none;
   const buildsDocumentSoftware = /\b(?:app|aplicacion|software|web)\s+(?:para|que)\b/.test(n) && CODE_ACTION_RE.test(n);
   const targetsSoftware = /\b(?:app|aplicacion|software|sofware|backend|frontend|web|script|codigo|repositorio|api)\b/.test(n) && CODE_ACTION_RE.test(n);

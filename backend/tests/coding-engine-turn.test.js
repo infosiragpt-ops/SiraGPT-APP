@@ -130,11 +130,12 @@ test('what the engine does are actions of the chat, one at a time and in order',
 test('secrets, other folders and commands without an end are refused before anything runs', async () => {
   const { told, steps } = await turn(async (e) => {
     await e.model();
-    for (const [name, input] of [['read', { path: '.env' }], ['write', { path: '../otro/a.js', content: 'x' }], ['shell', { command: 'npm run dev' }], ['execute', { code: '1' }]]) await e.use(name, input);
+    for (const [name, input] of [['read', { path: '.env' }], ['write', { path: '../otro/a.js', content: 'x' }], ['shell', { command: 'npm run dev' }], ['execute', { code: '1' }], ['shell', { command: 'cat .env' }]]) await e.use(name, input);
     e.say('No se puede.');
   });
-  assert.deepEqual(told.map(([, { allow }]) => allow), [false, false, false, false]);
+  assert.deepEqual(told.map(([, { allow }]) => allow), [false, false, false, false, false]);
   assert.match(told[2][1].message, /project_preview_start/);
+  assert.equal(told[4][1].message, told[0][1].message);
   assert.equal(steps.filter(({ actions }) => actions.length).length, 0);
 });
 
