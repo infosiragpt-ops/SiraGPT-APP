@@ -143,6 +143,72 @@ test("another device that opens the chat shows the answer as it is written", asy
   })
 })
 
+const next = "¿Qué limitaciones tiene ese estudio?"
+const queue = history + "/queue"
+
+test("a message that waits leaves with its page closed, once the answer before it ends", async ({ page, browser }, info) => {
+  test.setTimeout(135_000)
+  await withGeneration(page, ["--interrupt"], async ({ state, child, events, join }) => {
+    const launches = () => events.filter(e => e.method === "POST" && e.request === "/api/ai/generate")
+    await state.editor.fill(prompt)
+    await state.editor.press("Enter")
+    await expect(page.getByText("Primera parte.", { exact: true }).first()).toBeVisible({ timeout: 30_000 })
+    await state.editor.fill(next)
+    await state.editor.press("Enter")
+    await expect.poll(() => events.some(e => e.finished === queue && e.status === 200), { timeout: 15_000 }).toBe(true)
+    await page.close()
+    expect(launches()).toHaveLength(1)
+    child.send("finish")
+    await expect.poll(() => events.findLast(e => e.finished === "/api/ai/generate")?.rows, { timeout: 45_000 })
+      .toEqual(["USER", "ASSISTANT", "USER", "ASSISTANT"])
+    const elsewhere = await browser.newContext({ viewport: { width: 390, height: 844 } })
+    try {
+      const phone = await elsewhere.newPage()
+      const { editor, errors } = await join(phone)
+      await phone.goto("/agentes?id=" + chatId, { waitUntil: "domcontentloaded" })
+      await expect(editor).toBeVisible({ timeout: 45_000 })
+      await expect(phone.locator(".chat-user-bubble-inner")).toHaveText([prompt, next], { timeout: 20_000 })
+      await expect(phone.getByRole("button", { name: "Detener generación" })).toHaveCount(0)
+      await phone.screenshot({ path: info.outputPath("answered.png"), animations: "disabled" })
+      expect(errors).toEqual([])
+    } finally {
+      await elsewhere.close()
+    }
+    expect(launches()).toHaveLength(2)
+    expect(events.filter(e => e.failure)).toEqual([])
+  })
+})
+
+test("after a reload the messages that waited go on by themselves, once each", async ({ page }, info) => {
+  test.setTimeout(135_000)
+  await withGeneration(page, ["--interrupt"], async ({ state, child, events }) => {
+    const { editor, errors } = state
+    const launches = () => events.filter(e => e.method === "POST" && e.request === "/api/ai/generate")
+    const asked = page.locator(".chat-user-bubble-inner")
+    await editor.fill(prompt)
+    await editor.press("Enter")
+    await expect(page.getByText("Primera parte.", { exact: true }).first()).toBeVisible({ timeout: 30_000 })
+    await editor.fill(next)
+    await editor.press("Enter")
+    await expect.poll(() => events.some(e => e.finished === queue && e.status === 200), { timeout: 15_000 }).toBe(true)
+    await page.reload({ waitUntil: "domcontentloaded" })
+    await expect(page.getByRole("button", { name: "Detener generación" })).toBeVisible({ timeout: 45_000 })
+    await expect(page.getByText("Primera parte.", { exact: true }).first()).toBeVisible({ timeout: 20_000 })
+    await expect(asked.filter({ hasText: next })).toHaveCount(1)
+    await page.screenshot({ path: info.outputPath("waiting.png"), animations: "disabled" })
+    child.send("finish")
+    await expect.poll(launches, { timeout: 12_000 }).toHaveLength(2)
+    await expect(page.getByText("Primera parte. " + final, { exact: true })).toHaveCount(2, { timeout: 30_000 })
+    await expect(asked).toHaveText([prompt, next])
+    await expect(page.getByRole("button", { name: "Detener generación" })).toHaveCount(0)
+    // Nobody else sends it later.
+    await page.waitForTimeout(20_000)
+    expect(launches()).toHaveLength(2)
+    expect(events.filter(e => e.failure)).toEqual([])
+    expect(errors).toEqual([])
+  })
+})
+
 test("a live atlas reply paints while heartbeat history and persistence are held", async ({ page }, info) => {
   test.setTimeout(125_000)
   await page.setViewportSize({ width: 1280, height: 844 })

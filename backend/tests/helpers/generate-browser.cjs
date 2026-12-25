@@ -127,12 +127,13 @@ async function main() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Headers', req.headers['access-control-request-headers'] || 'content-type');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
       res.setHeader('Access-Control-Expose-Headers', 'X-Stream-Cursor, X-Stream-Id, X-Stream-Replay');
     }
     if (req.method === 'OPTIONS') return res.writeHead(204).end();
     const url = req.url.split('?')[0];
     const allowed = req.method === 'POST' && ['/api/ai/generate', '/api/memory', '/api/search/reader'].includes(url) ||
+      req.method === 'PUT' && url === '/api/chats/workspace-chat/queue' ||
       req.method === 'GET' && ['/api/ai/generate/replay', '/api/chats/workspace-chat', '/api/memory', '/api/memory/status'].includes(url);
     if (!allowed || req.headers['x-sira-fixture'] !== 'loopback') return res.writeHead(404).end();
     req.headers.authorization = h.auth.authHeader;

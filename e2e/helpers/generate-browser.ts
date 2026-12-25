@@ -8,11 +8,11 @@ type Report = Record<string, unknown>
 
 async function connect(page: Page, port: number) {
   const state = await fixture(page, "ENTERPRISE", "owner")
-  await page.route(/\/api\/(?:ai\/generate(?:\/replay)?|memory(?:\/status)?|search\/reader|chats\/workspace-chat)(?:\?.*)?$/, route => {
+  await page.route(/\/api\/(?:ai\/generate(?:\/replay)?|memory(?:\/status)?|search\/reader|chats\/workspace-chat(?:\/queue)?)(?:\?.*)?$/, route => {
     const request = route.request()
     const { hostname, pathname, search } = new URL(request.url())
     if (!["127.0.0.1", "localhost"].includes(hostname)) return route.abort()
-    if (pathname.includes("/chats/") && request.method() !== "GET") return route.fallback()
+    if (pathname.endsWith("/workspace-chat") && request.method() !== "GET") return route.fallback()
     return route.continue({
       url: "http://127.0.0.1:" + port + pathname + search,
       headers: { ...request.headers(), "x-sira-fixture": "loopback" },

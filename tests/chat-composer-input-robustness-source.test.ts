@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import fs from "node:fs"
 import path from "node:path"
+import { leavesOnItsOwn } from "../lib/chat/cloud-queue"
+import { createPersistedComposerQueueItem } from "../lib/chat/composer-queue"
 
 // Source-pinned guards for composer input robustness in the chat surface:
 // caret-preserving autosize, cancellable uploads, in-place chip swap, paste /
@@ -69,7 +71,10 @@ describe("chat composer input robustness", () => {
     assert.match(source.slice(validation, queue), /toast\.info\(command\.problem\)\s*return/)
     assert.doesNotMatch(source.slice(plan, queue), /setInput\(""\)|chatDraft\.clear\(\)/)
     assert.match(source, /msg: slash \? rawMsg : msg,/)
-    assert.match(source, /if \(parseSlashPrefix\(item\.msg\) \|\| shouldUseDedicatedAcademicSearch/)
+    assert.match(source, /return leavesOnItsOwn\(item\);/)
+    assert.equal(leavesOnItsOwn(createPersistedComposerQueueItem({
+      id: "queued-1", ownerId: "person", chatId: "chat", msg: "/research energía solar", files: [], idempotencyKey: "turn-1",
+    })), false)
     assert.doesNotMatch(source, /runSlashCommand|research-agent\/stream|copyTextSafe\(lastReport/)
     // One that never left goes back with its command.
     assert.match(source, /const written = slash \? rawMsg : msg;/)

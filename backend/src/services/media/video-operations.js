@@ -110,6 +110,10 @@ function lineOf(operation, entry) {
   }
 }
 
+/** Is the server making a video for this chat now? */
+const isMakingVideo = (userId, chatId) => [...operations.values()]
+  .some((operation) => operation.chatId === chatId && operation.userId === userId && !isFinal(operation));
+
 /** The part of a render worth writing: its end, or the provider's request while it runs. */
 const stateOf = (operation) => (isFinal(operation) ? operation.status : operation.renderRequest?.id || null);
 
@@ -153,4 +157,4 @@ async function restoreVideoOperation({ prisma, userId, chatId, operationId }) {
   };
 }
 
-module.exports = { operations, saveVideoLine, restoreVideoOperation, startedText, isFinal, STOPPED, LOST };
+module.exports = { operations, saveVideoLine, restoreVideoOperation, isMakingVideo, startedText, isFinal, STOPPED, LOST };

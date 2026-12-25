@@ -7,6 +7,7 @@ import { describe, it } from "node:test"
 // batch search (arXiv, Crossref…), which died at 136 s with «Búsqueda fallida».
 const chatInterface = readFileSync("components/chat-interface-enhanced.tsx", "utf8")
 const chatContext = readFileSync("lib/chat-context-integrated.tsx", "utf8")
+const turnRequest = readFileSync("lib/chat/turn-request.ts", "utf8")
 
 describe("«Búsqueda web» chip routing", () => {
   it("sends only scholarly asks to the academic batch search", () => {
@@ -25,7 +26,7 @@ describe("«Búsqueda web» chip routing", () => {
   it("answers every other ask in the chat with a forced web search", () => {
     assert.match(chatInterface, /const webSearchSettings = turnWebSearch \? \{ webSearchMode: 'dedicated' as const \} : \{\}/)
     assert.equal((chatInterface.match(/\.\.\.webSearchSettings,/g) || []).length, 2, "a new chat and a follow-up both carry it")
-    assert.match(chatContext, /\.\.\.\(options\?\.webSearchMode === 'dedicated' \? \{ webSearchMode: 'dedicated' \} : \{\}\),/)
+    assert.match(turnRequest, /\.\.\.\(choices\.webSearchMode === "dedicated" \? \{ webSearchMode: "dedicated" \} : \{\}\),/)
     const firstTurn = chatContext.slice(chatContext.indexOf("const delivered = await addMessage(initialContent"))
     assert.match(firstTurn, /fromComposerQueue: options\?\.fromComposerQueue,[^}]*imageQuality: options\?\.imageQuality, webSearchMode: options\?\.webSearchMode, skills: options\?\.skills,?\s*\}\);/)
     assert.match(firstTurn, /if \(options\?\.fromComposerQueue && !delivered\) return/)

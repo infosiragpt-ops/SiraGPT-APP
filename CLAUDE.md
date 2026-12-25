@@ -3230,6 +3230,28 @@ La respuesta ya seguía sin la página; al recargar o abrir el chat en otro apar
 - Tests: `backend/tests/ai-generate-live-http.test.js`, `e2e/chat-direct-receipt.spec.ts` (en el CI),
   `tests/lib/api-ai-stream-retry-policy.test.ts`.
 
+## Los mensajes en cola salen con la página cerrada (added 2026-12-25)
+
+Un mensaje escrito mientras el chat trabaja esperaba en la página: al cerrarla no salía, y al recargar quedaba en pausa.
+- **`lib/chat/turn-request.ts`**: una sola forma de armar la petición de un mensaje (`composeTurn`), para el que sale ahora, el
+  de la cola y el que espera en la nube (`waitingTurn`). `sealGenerateRequest` (`lib/api.ts`) añade lo mismo a los tres.
+- **`PUT /api/chats/:id/queue`** (`services/chat-queue.js`): el navegador (`holder`) entrega TODOS los que tiene esperando
+  (`turns`); los que ya no están en la lista no salen. Con `sending` toma uno para enviarlo él, y con `keys` solo pregunta.
+  Responde `held` (saldrán de aquí), `left` (`running | done | failed`) y `busy` (algo trabaja en el chat, también desde otro
+  aparato).
+- **Quién envía**: la página abierta, en cuanto el chat queda libre. Sin página, el servidor tras 15 s libre, en orden y de uno
+  en uno, con una petición a su propia ruta (`/api/ai/generate` o `/api/doc/generate`) con las cabeceras de quien lo escribió:
+  misma sesión, mismos permisos, mismos límites. La clave de cada mensaje impide que salga dos veces.
+- **Si uno falla**, los siguientes esperan a la persona. También si cambió sus permisos después de escribirlo.
+- **Página** (`lib/chat/cloud-queue.ts`, `use-cloud-queue.ts`): tras recargar pregunta qué pasó con los suyos y la cola sigue
+  sola. Un mensaje nuevo nunca se adelanta a los que esperan.
+- **`leavesOnItsOwn`** dice cuáles pueden salir sin la página de su chat. No: comandos, búsquedas académicas, cambios a un
+  documento, respuestas a una imagen, grabaciones y herramientas del navegador. Esos esperan a que se abra su chat, como antes.
+- Esperan en memoria: un reinicio del servidor los deja solo en el navegador que los escribió. Topes: 20 por chat, 50 por
+  persona, un día. Dos pestañas con mensajes en el MISMO chat: la nube guarda los de la última que avisó.
+- Tests: `backend/tests/chat-queue{,-http}.test.js`, `tests/lib/{cloud-queue,turn-request}.test.ts`,
+  `e2e/chat-direct-receipt.spec.ts` (página cerrada y recarga, con la ruta real).
+
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP
 - Remoto: `origin`

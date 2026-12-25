@@ -1823,6 +1823,36 @@ router.put('/:id/excel-content', authenticateToken, createOfficeDraftHandler({
   prisma, kind: 'excel', dbNull: require('@prisma/client').Prisma.DbNull,
 }));
 
+// ─── PUT /api/chats/:id/queue ───────────────────────────────────────
+// Messages written while the chat was still working. The page tells which ones
+// it has waiting (`turns`, all of them), which one it sends itself now
+// (`sending`), or only asks what became of some (`keys`).
+const { connectChatQueue, asItsPage, ROUTES, MAX_PER_CHAT, MAX_WAITING } = require('../services/chat-queue');
+const chatQueue = connectChatQueue(prisma);
+router.put('/:id/queue', authenticateToken, async (req, res) => {
+  const chatId = req.params.id;
+  const { holder, turns, sending, keys = [] } = req.body || {};
+  const isKey = (value) => typeof value === 'string' && normalizeTurnIdentifier(value) === value;
+  const areKeys = (list) => Array.isArray(list) && list.length <= MAX_PER_CHAT
+    && list.every(isKey) && new Set(list).size === list.length;
+  if (!isKey(holder) || !areKeys(keys) || (sending !== undefined && !isKey(sending))
+    || (turns !== undefined && !(Array.isArray(turns)
+      && turns.every((turn) => Object.hasOwn(ROUTES, turn?.to) && turn.request?.chatId === chatId)
+      && areKeys(turns.map((turn) => turn.request.idempotencyKey))
+      && JSON.stringify(turns).length <= MAX_WAITING))) {
+    return res.status(400).json({ error: 'INVALID_QUEUE' });
+  }
+  try {
+    const chat = await prisma.chat.findFirst({ where: { id: chatId, userId: req.user.id, deletedAt: null }, select: { id: true } });
+    if (!chat) return res.status(404).json({ error: 'Chat not found' });
+    const who = { userId: req.user.id, chatId, holder };
+    if (turns) await chatQueue.sync({ ...who, turns, sending, send: asItsPage(req) });
+    return res.json(await chatQueue.look({ ...who, keys: sending ? [...keys, sending] : keys }));
+  } catch {
+    return res.status(503).json({ error: 'CHAT_QUEUE_UNAVAILABLE' });
+  }
+});
+
 // ─── POST /api/chats/:id/share-to-org ───────────────────────────────
 // Share a chat into an organization workspace. Caller must own the
 // chat AND be at least MEMBER of the target organization. Lazy-load
@@ -1886,4 +1916,5 @@ router.post('/:id/share-to-org', authenticateToken, async (req, res) => {
   }
 });
 
+router.chatQueue = chatQueue; // for its tests
 module.exports = router;

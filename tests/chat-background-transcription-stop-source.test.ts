@@ -2,9 +2,14 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import fs from "node:fs"
 import path from "node:path"
+import { leavesOnItsOwn } from "../lib/chat/cloud-queue"
+import { createPersistedComposerQueueItem } from "../lib/chat/composer-queue"
 
 const source = fs.readFileSync(path.join(process.cwd(), "components", "chat-interface-enhanced.tsx"), "utf8")
 const api = fs.readFileSync(path.join(process.cwd(), "lib", "api.ts"), "utf8")
+const waitingRow = (msg: string) => createPersistedComposerQueueItem({
+  id: "queued-1", ownerId: "person", chatId: "chat", msg, files: [], idempotencyKey: "turn-1",
+})
 
 function between(text: string, start: string, end: string): string {
   const startIndex = text.indexOf(start)
@@ -59,7 +64,7 @@ describe("Stop during a background transcription (source contract)", () => {
   })
 
   it("a follow-up is sent at once: a background transcription never parks the composer", () => {
-    const busy = between(source, "const isBusy = isCurrentChatStreaming", ";")
+    const busy = between(source, "const isBusy = goesBehind || isCurrentChatStreaming", ";")
     assert.doesNotMatch(busy, /hasPendingMediaDelivery|backgroundDeliveryStop/)
   })
 
@@ -91,7 +96,11 @@ describe("Stop during a background transcription (source contract)", () => {
     const drain = between(source, "// 2) Background drain for any other idle chat with queued work.", "if (bgIndex < 0) return;")
     // Never decided from the chat-list row a reload leaves (one message, no files).
     assert.doesNotMatch(drain, /resolveMediaFollowupFiles\(item\.msg/)
-    assert.match(drain, /if \(!\(item\.files \|\| \[\]\)\.length && mayReachMediaBatch\(item\.msg\)\) return false;/)
+    assert.match(drain, /return leavesOnItsOwn\(item\);/)
+    for (const msg of ["en Word", "retómala", "está en inglés"]) {
+      assert.equal(leavesOnItsOwn(waitingRow(msg)), false, msg)
+    }
+    assert.equal(leavesOnItsOwn(waitingRow("¿Cuál es la capital de Francia?")), true)
     // FIFO per chat: only the first queued item of each chat may drain.
     assert.match(drain, /if \(seenQueueChats\.has\(item\.chatId\)\) return false;\s*seenQueueChats\.add\(item\.chatId\);/)
   })

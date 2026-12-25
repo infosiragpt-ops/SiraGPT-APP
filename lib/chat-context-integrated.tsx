@@ -11,13 +11,13 @@ import { createContext, useContext, useState, useCallback, useEffect, useMemo, u
 import { useAuth } from "./auth-context-integrated"
 import { createUploadNavigation, type UploadSignal } from "@/hooks/use-composer-uploads"
 import { authSessionSignal } from "./authenticated-fetch"
-import { apiClient, type AIUsagePayload, type ClarifyOptionsPayload, type LiveTurn, type PersistedTurnRead, type PictureIntent, type RequestBriefPayload } from "./api"
+import { apiClient, type AIUsagePayload, type ClarifyOptionsPayload, type LiveTurn, type PersistedTurnRead, type RequestBriefPayload } from "./api"
 import { resolveVideoReferenceUrls } from "./chat/video-references"
 import { pollPersistedAssistantTurn, shouldRecoverPersistedGenerate } from "./recover-persisted-turn"
 import { appendActivity, finalizeActivity, type ActivityEvent, type ActivityStep } from "./chat/activity-log"
 import { shouldPollPersistedTurnOnStreamClose } from "./generate-stream-complete"
 import { resolvePickerBadgeSource } from "./chat/reply-badge-model"
-import { aiService, isLightweightConversationalPrompt, shouldUseExistingDocumentFileContext, type ChatIntent } from "./ai-service"
+import { aiService, type ChatIntent } from "./ai-service"
 import { buildDocumentChatRequest } from "./document-chat-request"
 import { deliverDocumentTurn, documentDelivery } from "./document-delivery"
 import { editProgress } from "./document-edit-messages"
@@ -25,9 +25,10 @@ import { buildResearchExport, type ResearchArtifactRequest } from "./research-ar
 import { looksLikeExplicitDocumentEdit } from "./document-sandbox-client"
 import { isQuoteTurn } from "./agentes-coding/quote-message"
 import { documentRevision, isDocumentReply } from "./document-revisions"
-import { buildAgentFileMetadata, collectMessageFileIds, snapshotComposerFilesForMessage } from "./chat/composer-files"
+import { collectMessageFileIds } from "./chat/composer-files"
 import { deriveSmartChatTitle } from "./chat/smart-chat-title"
 import { filterTextCatalogModels, isActiveCatalogSelection, pickPreferredCatalogModel, resolveCatalogModel } from "./chat/catalog-model"
+import { collectRecentDocumentContextIds, composeTurn, normalizeMessageAttachment, parseMessageFiles, type TurnChoices } from "./chat/turn-request"
 import { canReplayComposerRequest, composerGenerateFlags, composerRevision, sameComposerRevision } from "./chat/composer-session"
 import { emitGithubConnectionRequired, GITHUB_CONNECTION_TURN_SETTLED_EVENT } from "./chat/github-connect-handoff"
 import { emitCodingWorkspaceReady } from "./chat/coding-workspace-event"
@@ -180,62 +181,6 @@ const triggerUpgradeModal = (errorMessage: string, errorData?: any) => {
     window.dispatchEvent(new CustomEvent('open-upgrade-modal'));
     toast.error(planQuotaMessage(errorData));
   }
-};
-
-const resolveAttachmentId = (file: any): string | null => {
-  if (!file) return null;
-  if (typeof file === 'string') return file;
-  return file.id || file.fileId || file.attachmentId || null;
-};
-
-const normalizeMessageAttachment = (file: any) => {
-  if (!file || typeof file === 'string') return file;
-  const [snapshot] = snapshotComposerFilesForMessage([file]);
-  return snapshot || file;
-
-};
-
-const DOCUMENT_CONTEXT_EXT_RE = /\.(?:docx?|pdf|xlsx?|csv|pptx?|txt|md)$/i;
-const DOCUMENT_CONTEXT_MIME_RE =
-  /(?:application\/(?:pdf|msword|vnd\.openxmlformats-officedocument|vnd\.ms-|vnd\.oasis\.opendocument)|text\/(?:plain|markdown|csv)|application\/csv)/i;
-
-const parseMessageFiles = (files: any): any[] => {
-  if (!files) return [];
-  if (Array.isArray(files)) return files;
-  if (typeof files === 'string') {
-    try {
-      const parsed = JSON.parse(files);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-  return [];
-};
-
-const isDocumentContextAttachment = (file: any) => {
-  if (!file) return false;
-  if (typeof file === 'string') return DOCUMENT_CONTEXT_EXT_RE.test(file);
-  const mimeType = String(file.mimeType || file.type || file.contentType || '');
-  const name = String(file.name || file.originalName || file.filename || file.path || '');
-  if (mimeType.startsWith('image/') || file.type === 'image') return false;
-  return DOCUMENT_CONTEXT_EXT_RE.test(name) || DOCUMENT_CONTEXT_MIME_RE.test(mimeType);
-};
-
-const collectRecentDocumentContextIds = (messages: any[] = []) => {
-  const ids: string[] = [];
-  const seen = new Set<string>();
-  for (const message of [...messages].reverse()) {
-    for (const file of parseMessageFiles(message?.files)) {
-      if (!isDocumentContextAttachment(file)) continue;
-      const id = resolveAttachmentId(file);
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      ids.push(id);
-      if (ids.length >= 4) return ids;
-    }
-  }
-  return ids;
 };
 
 export interface Message {
@@ -756,28 +701,15 @@ interface PaginationInfo {
   total: number
   pages: number
 }
-interface AddMessageOptions {
+interface AddMessageOptions extends TurnChoices {
   /** Explicit selection from the active conversation's research dialog. */
   researchArtifact?: ResearchArtifactRequest
   /** Standalone regeneration never borrows another attachment from history. */
   documentRevision?: boolean
-  /** Summaries must not start a tool action based on the supplied text. */
-  answerOnly?: boolean
-  /** A pasted excerpt for a text-only review of an already bound project. */
-  codeReviewProjectId?: string
-  readingExcerpts?: true
   /** Opaque local equality check. Never transmitted as a grant. */
   accessRevision?: string
   /** Automatic account handoffs must not consume files from a new unsent draft. */
   preserveComposerAttachments?: boolean
-  codingWorkspace?: boolean
-  workspaceMode?: "chat" | "coding"
-  /** Those it was written with, when the picker is now that of another chat. */
-  model?: string
-  effort?: string
-  imageModel?: string
-  imageProvider?: string
-  imageQuality?: string
   idempotencyKey?: string
   /** The durable composer queue owns replay and manual review for this turn. */
   fromComposerQueue?: boolean
@@ -788,18 +720,6 @@ interface AddMessageOptions {
   /** UI-only IDs for the pair already displayed by this composer. */
   optimisticTurn?: OptimisticTurn
   requestEnvelope?: PendingAIRequestEnvelope
-  mentionedApps?: string[]
-  /** Persistent app pins — included in the turn payload so the agentic
-      loop loads those apps' tools on every message, not just when the
-      user types an explicit @mention. */
-  pinnedAppIds?: string[]
-  /** «Búsqueda web» chip on a non-academic ask: the turn searches the web
-      before answering, whatever the wording. */
-  webSearchMode?: 'dedicated'
-  /** What the picked model said the message wants with a picture (lib/chat/picture-intent). */
-  pictureIntent?: PictureIntent | "ask"
-  /** Agent Skills picked in the composer («+ → Skills») for this turn. */
-  skills?: string[]
 }
 interface NewChatOptions extends Pick<AddMessageOptions, "answerOnly" | "accessRevision" | "codingWorkspace" | "workspaceMode" | "idempotencyKey" | "fromComposerQueue" |
   "pinnedAppIds" | "imageModel" | "imageProvider" | "imageQuality" | "webSearchMode" | "pictureIntent" | "skills"> {
@@ -1595,34 +1515,23 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         toast.error('No hay modelos activos. Activa uno desde Administración e inténtalo de nuevo.');
         return false;
       }
-      const displayFiles = Array.isArray(fileIds)
-        ? fileIds.filter(Boolean).map(normalizeMessageAttachment)
-        : [];
-      const normalizedFileIds = displayFiles
-        .map(resolveAttachmentId)
-        .filter((id): id is string => Boolean(id));
       const conversationForRouting = activeChat.messages || [];
-      const historicalDocumentFileIds = !follow && !options?.reusePending && !options?.documentRevision && !options?.researchArtifact && !options?.answerOnly && !options?.codingWorkspace && normalizedFileIds.length === 0 && shouldUseExistingDocumentFileContext(content, conversationForRouting)
-        ? collectRecentDocumentContextIds(conversationForRouting)
-        : [];
-      const requestFileIds = normalizedFileIds.length > 0 ? normalizedFileIds : historicalDocumentFileIds;
-      const folderFileMetadata = buildAgentFileMetadata(displayFiles).flatMap((file) => (
-        file.relativePath ? [{ id: file.id, relativePath: file.relativePath }] : []
-      ));
-
-      // Generate/persist the backend turn identity BEFORE the first attempt.
-      // Offline/reload retries pass reusePending=true and reuse this exact key
-      // instead of replacing the durable draft with a fresh stream identity.
-      // One written with a model that is no longer active leaves with the picker's.
-      const written = options?.model && isActiveCatalogSelection(options.model, availableModels) ? options : null;
-      const catalogModel = follow ? { name: follow.request.model, provider: follow.request.provider, replaced: false }
-        : resolveCatalogModel(written?.model || selectedModel, availableModels, selectProvider);
+      const turn = composeTurn({
+        content, files: fileIds, messages: conversationForRouting, owner, choices: options,
+        picker: { model: selectedModel, provider: selectProvider, effort: selectedEffort, catalog: availableModels },
+        ownFilesOnly: Boolean(follow || options?.reusePending || options?.documentRevision || options?.researchArtifact),
+      })
+      const { displayFiles, attachedIds: normalizedFileIds, fileIds: requestFileIds } = turn
+      const catalogModel = follow ? { name: follow.request.model, provider: follow.request.provider, replaced: false } : turn.model
       const pickerBadge = resolvePickerBadgeSource(catalogModel.name, availableModels, catalogModel.provider);
       if (catalogModel.replaced) {
         setSelectedModel(catalogModel.name);
         if (catalogModel.provider) setSelectedProivder(catalogModel.provider);
       }
 
+      // Generate/persist the backend turn identity BEFORE the first attempt.
+      // Offline/reload retries pass reusePending=true and reuse this exact key
+      // instead of replacing the durable draft with a fresh stream identity.
       const requestedIdempotencyKey = typeof options?.idempotencyKey === 'string'
         ? options.idempotencyKey.trim()
         : '';
@@ -1640,34 +1549,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       const requestedStreamId = typeof options?.streamId === 'string' && options.streamId.trim()
         ? options.streamId.trim()
         : safeUUID();
-      const lightweightTurn = isLightweightConversationalPrompt(content)
-      const requestEnvelope: PendingAIRequestEnvelope = follow ? follow.request : options?.requestEnvelope
-        ? { ...options.requestEnvelope }
-        : {
-            provider: catalogModel.provider,
-            model: catalogModel.name,
-            ...(options?.imageModel ? { imageModel: options.imageModel } : {}),
-            ...(options?.imageProvider ? { imageProvider: options.imageProvider } : {}),
-            ...(options?.imageQuality ? { imageQuality: options.imageQuality } : {}),
-            reasoningEffort: written?.effort || selectedEffort,
-            ...(folderFileMetadata.length ? { fileMetadata: folderFileMetadata } : {}),
-            ...composerGenerateFlags(owner),
-            ...(options?.workspaceMode ? { workspaceMode: options.workspaceMode } : {}),
-            ...(options?.codingWorkspace ? { codingWorkspace: true } : {}),
-            ...((options?.answerOnly || (lightweightTurn && !options?.codingWorkspace && options?.workspaceMode !== "coding" && options?.webSearchMode !== "dedicated") || composerGenerateFlags(owner).disableAgentic) ? { disableAgentic: true } : {}),
-            ...(options?.codeReviewProjectId || options?.readingExcerpts ? {
-              ...(options.readingExcerpts ? { readingExcerpts: true as const } : { codeReviewProjectId: options.codeReviewProjectId }),
-              disableWebSearch: true, disableAgentic: true,
-            } : mentionPayloadForGenerate(content, options?.mentionedApps || [])),
-            ...(Array.isArray(options?.pinnedAppIds) && options.pinnedAppIds.length
-              ? { pinnedAppIds: options.pinnedAppIds.slice(0, 4) }
-              : {}),
-            ...(options?.webSearchMode === 'dedicated' ? { webSearchMode: 'dedicated' } : {}),
-            ...(options?.pictureIntent ? { pictureIntent: options.pictureIntent } : {}),
-            ...(Array.isArray(options?.skills) && options.skills.length
-              ? { skills: options.skills.slice(0, 3) }
-              : {}),
-          };
+      const requestEnvelope: PendingAIRequestEnvelope = follow ? follow.request
+        : options?.requestEnvelope ? { ...options.requestEnvelope } : turn.envelope
       // A queued send already has its own durable owner. A second pending
       // draft could be replayed by another tab after this tab's lease expires.
       const pendingMessage = options?.reusePending || fromComposerQueue

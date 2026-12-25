@@ -9,6 +9,7 @@ import {
   createUnboundComposerQueueChatId,
   isUnboundComposerQueueChatId,
 } from "../lib/chat/composer-queue"
+import { leavesOnItsOwn } from "../lib/chat/cloud-queue"
 
 const componentPath = path.join(process.cwd(), "components", "chat-interface-enhanced.tsx")
 const source = fs.readFileSync(componentPath, "utf8")
@@ -119,7 +120,14 @@ describe("composer queue new-chat adoption", () => {
     const background = source.slice(bgStart, bgEnd)
     assert.match(background, /if \(item\.ownerId !== queueOwnerId \|\| !item\.chatId \|\| isUnboundComposerQueueChatId\(item\.chatId\)\) return false;/)
     assert.match(background, /if \(isComposerQueueChatPaused\(pendingMsgQueueRef\.current, item\.chatId\)\) return false;/)
-    assert.match(background, /if \(item\.documentEditTarget \|\| item\.replyTarget\) return false;/)
+    assert.match(background, /return leavesOnItsOwn\(item\);/)
+    const row = createPersistedComposerQueueItem({
+      id: "queued-1", ownerId: "person", chatId: "chat", msg: "Cambia el título", files: [], idempotencyKey: "turn-1",
+    })
+    const target = { fileIds: ["file-1"], followLatest: false, attachmentIds: [] }
+    assert.equal(leavesOnItsOwn(row), true)
+    assert.equal(leavesOnItsOwn({ ...row, documentEditTarget: target }), false)
+    assert.equal(leavesOnItsOwn({ ...row, replyTarget: { fileId: "file-1", intent: "edit" } }), false)
     // Navigating/reloading to an existing chat must not trigger blind null->real adoption.
     const navigation = source.slice(source.indexOf("const previousQueueScope ="), source.indexOf("function bindCreatedChat("))
     assert.match(navigation, /if \(previous\.owner !== queueOwnerId \|\| \(previous\.chat !== null && currentChatId === null\)\) \{\s*rotateUnboundComposerChatId\(\)/)

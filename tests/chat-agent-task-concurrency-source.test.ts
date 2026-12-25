@@ -45,7 +45,7 @@ describe("chat agent-task concurrency contract", () => {
     )
     assert.match(queueDrain, /activeStreamingChatIds,\s+activeLocalJobChatIds,/)
     // Admission can change while the tab acquires the delivery lease.
-    const afterLease = sliceBetween(queueDrain, "await session?.begin(bgNext)", "bgNext.dispatching = true")
+    const afterLease = sliceBetween(queueDrain, "await session.begin(bgNext)", "bgNext.dispatching = true")
     assert.match(afterLease, /activeStreamIdsRef\.current\.includes\(bgNext\.chatId\)/)
     assert.match(afterLease, /activeLocalJobChatIdsRef\.current\.has\(bgNext\.chatId\)/)
     assert.match(afterLease, /agentTaskRecoveryControllersRef\.current\.has\(bgNext\.chatId\)/)

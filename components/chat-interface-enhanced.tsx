@@ -450,11 +450,9 @@ import {
   composerFileHold,
   collectProcessingFileIds,
   isVideoComposerFile,
-  isMediaFollowupPrompt,
   isMediaUnderstandingTurn,
   resolveComposerMediaSrc,
   resolveMediaFollowupFiles,
-  mayReachMediaBatch,
   resolveUploadFileId,
   shouldCreateLocalMediaPreview,
   snapshotComposerFilesForMessage,
@@ -477,6 +475,9 @@ import { QueueConfirmation } from "@/components/chat/queue-confirmation"
 import { installQueueDelivery, type Delivery } from "@/lib/chat/queue-confirmation"
 import type { SaveQueuedLaunch } from "@/lib/chat/queued-launch"
 import { openComposerQueueSession, type ComposerQueueSession } from "@/lib/chat/composer-queue-session"
+import { leavesOnItsOwn } from "@/lib/chat/cloud-queue"
+import { useCloudQueue } from "@/lib/chat/use-cloud-queue"
+import { waitingChoices, waitingTurn } from "@/lib/chat/turn-request"
 import { extractChatDecisionRequestFromMessages } from "@/lib/chat-work-status"
 import { ChatDecisionPanel } from "@/components/chat/decision-panel"
 import {
@@ -9941,6 +9942,48 @@ But first, you need to connect your Spotify account securely using the button be
     setQueueHydrationVersion(version => version + 1);
   }, [persistComposerQueue, syncQueuedCount]);
 
+  /** These left from the cloud, or from another page. They no longer wait. */
+  const dropQueuedMessages = React.useCallback(async (chatId: string, rows: readonly PersistedComposerQueueItem[]) => {
+    // First the history that has them, with the answer that may be on its way.
+    if (currentChatIdRef.current === chatId) await selectChat(chatId)
+    pendingMsgQueueRef.current = pendingMsgQueueRef.current.filter(item => !rows.includes(item))
+    void persistComposerQueue()
+    syncQueuedCount()
+    setQueueHydrationVersion(version => version + 1)
+  }, [persistComposerQueue, selectChat, syncQueuedCount])
+  const cloudQueue = useCloudQueue(queueOwnerId, queueSnapshot, activeStreamingChatIds, {
+    rows: () => pendingMsgQueueRef.current.filter(item => item.ownerId === queueOwnerId),
+    async turnOf(item) {
+      const chat = currentChatRef.current?.id === item.chatId ? currentChatRef.current
+        : (chats || []).find((row: any) => row?.id === item.chatId)
+      if (!chat || !isActiveCatalogSelection(selectedModel, availableModels)) return undefined
+      return waitingTurn(item, chat.messages || [], {
+        model: selectedModel, provider: selectProvider, effort: selectedEffort, catalog: availableModels,
+      })
+    },
+    call: (chatId, ask) => apiClient.syncChatQueue(chatId, ask),
+    onLeft: (chatId, rows) => { void dropQueuedMessages(chatId, rows) },
+    onFailed: rows => rows.forEach(row => pauseQueuedMessage(row.id)),
+    async onMoving(chatId, held) {
+      const session = queueSessionRef.current
+      const rows = pendingMsgQueueRef.current.filter(item => item.chatId === chatId && item.paused &&
+        item.launch === undefined && (!item.dispatching || held.has(item.idempotencyKey)))
+      if (!session || !rows.length) return
+      for (const row of rows) {
+        // It waits there, so it never left from here.
+        if (row.dispatching) await session.defer(row.id)
+        delete row.dispatching
+        delete row.paused
+      }
+      // Without a reservation between tabs they wait for the person, as always.
+      if (!await persistComposerQueue()) for (const row of rows) row.paused = true
+      syncQueuedCount()
+      setQueueHydrationVersion(version => version + 1)
+    },
+    onFree: () => setQueueHydrationVersion(version => version + 1),
+    follows: chatId => activeStreamIdsRef.current.includes(chatId),
+  })
+
   // A retry is admitted by the server for one completed attempt. Reserve
   // its own chat synchronously while asking, then pass the receipt to the
   // existing background poll. A hidden chat can pick up that receipt later.
@@ -10115,6 +10158,9 @@ But first, you need to connect your Spotify account securely using the button be
         if (queueSessionRef.current !== session || queueOwnerRef.current !== queueOwnerId) return
         const byId = new Map([...items, ...pendingMsgQueueRef.current].map(item => [item.id, item]))
         pendingMsgQueueRef.current = Array.from(byId.values())
+        for (const chatId of new Set(items.map(item => item.chatId))) {
+          if (chatId && !isUnboundComposerQueueChatId(chatId)) cloudQueue.current?.ask(chatId)
+        }
         syncQueuedCount()
         setQueueHydrationVersion((version) => version + 1)
       },
@@ -10124,7 +10170,7 @@ But first, you need to connect your Spotify account securely using the button be
       session.close()
       if (queueSessionRef.current === session) queueSessionRef.current = null
     }
-  }, [queueOwnerId, syncQueuedCount, syncActiveLocalJobs]);
+  }, [queueOwnerId, syncQueuedCount, syncActiveLocalJobs, cloudQueue]);
 
   async function confirmDelivery(item: PersistedComposerQueueItem, result: Delivery, signal: AbortSignal) {
     const session = queueSessionRef.current
@@ -10553,7 +10599,11 @@ But first, you need to connect your Spotify account securely using the button be
     // Reusing a sentinel here would park the first message of a second chat
     // behind a different chat's stream, before a server ID could be created.
     const sendLatchKey = currentChat?.id ?? unboundComposerChatId;
-    const isBusy = isCurrentChatStreaming
+    // Nothing goes ahead of the messages that are about to leave.
+    const goesBehind = !queuedSend && !isUnboundComposerQueueChatId(activeQueueChatId)
+      && !isComposerQueueChatPaused(pendingMsgQueueRef.current, activeQueueChatId)
+      && pendingMsgQueueRef.current.some(item => item.ownerId === queueOwnerId && item.chatId === activeQueueChatId);
+    const isBusy = goesBehind || isCurrentChatStreaming
       || currentChat?.id?.startsWith("temp-chat-")
       || isCurrentChatLocalJobBusy
       || isUploading
@@ -12693,7 +12743,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       || (queueChatId && agentTaskRecoveryControllersRef.current.has(queueChatId))
       || pendingMsgQueueRef.current.some(item => item.chatId === queueChatId && queueDrainClaims.has(item.id))
       || isCurrentChatStreaming || isCurrentChatLocalJobBusy || isDocumentEditRecoveryChecking || isUploading
-      || sendInFlightChatsRef.current.has(queueChatId);
+      || sendInFlightChatsRef.current.has(queueChatId) || cloudQueue.current?.isBusy(queueChatId);
 
     // 1) Prefer draining the chat the user is looking at (composer path).
     if (!currentBusy && !isComposerQueueChatPaused(pendingMsgQueueRef.current, queueChatId)) {
@@ -12713,9 +12763,16 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
             return;
           }
           const session = queueSessionRef.current
+          const cloud = cloudQueue.current
           try {
-            const reserved = await session?.begin(claimed)
+            const turn = await cloud?.take(claimed)
             if (!session || queueSessionRef.current !== session || queueOwnerRef.current !== claimed.ownerId) return
+            if (turn === "left") await dropQueuedMessages(String(claimed.chatId), [claimed])
+            // Something answers in this chat, and not from here: show it.
+            else if (turn === "busy" && claimed.chatId && claimed.chatId === currentChatIdRef.current) void selectChat(claimed.chatId)
+            if (turn === "left" || turn === "busy") return
+            const reserved = await session.begin(claimed)
+            if (queueSessionRef.current !== session || queueOwnerRef.current !== claimed.ownerId) return
             if (!reserved) {
               pauseQueuedMessage(claimed.id)
               return
@@ -12749,6 +12806,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
             const settled = queuedSendSucceededRef.current.has(claimed.id);
             queuedSendSucceededRef.current.delete(claimed.id);
             queueDrainClaims.delete(claimed.id);
+            cloud?.release(claimed);
             if (settled) setQueueHydrationVersion((version) => version + 1);
           }
         }, 0);
@@ -12768,31 +12826,13 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       if (seenQueueChats.has(item.chatId)) return false;
       seenQueueChats.add(item.chatId);
       if (isComposerQueueChatPaused(pendingMsgQueueRef.current, item.chatId)) return false;
-      if (item.chatId === queueChatId || item.choices?.workMode || item.choices?.foreground) return false;
+      if (item.chatId === queueChatId || cloudQueue.current?.isBusy(item.chatId)) return false;
       if (queueDrainClaims.has(item.id)) return false;
       if (activeStreamingChatIds.includes(item.chatId) || sendInFlightChatsRef.current.has(item.chatId)) return false;
       if (activeLocalJobChatIdsRef.current.has(item.chatId)) return false;
-      if (!item.msg?.trim()) return false;
       if (!(chats || []).some((c: any) => c?.id === item.chatId)) return false;
       if (agentTaskRecoveryControllersRef.current.has(item.chatId)) return false;
-      // Commands need their original chat context. Research needs the
-      // public query check and its own task, never addMessage.
-      if (parseSlashPrefix(item.msg) || shouldUseDedicatedAcademicSearch(item.msg, { attachmentCount: item.files?.length })) return false;
-      // Original-file editing needs the canonical admission path. Keep these
-      // queued turns until their chat is opened; never bypass it via addMessage.
-      // So does a reply to a picture, or a change to it would only be answered.
-      if (item.documentEditTarget || item.replyTarget) return false;
-      if (resolveDocumentSandboxAdmission(item.msg, { attachments: item.files || [] }).route) return false;
-      // Media follow-ups need the opened chat's full attachment history and
-      // durable agent-task path, not the background inline generate shortcut.
-      if (!(item.files || []).length && isMediaFollowupPrompt(item.msg)) return false;
-      // So do a resume after «Detuve…» and a short instruction for a batch
-      // still transcribing: drained here they would reach the plain chat
-      // with no recordings. The background never has that chat's whole
-      // history (a chat-list row keeps one message): any that could wait.
-      if (!(item.files || []).length && mayReachMediaBatch(item.msg)) return false;
-      if (isMediaUnderstandingTurn(item.msg, item.files || [])) return false;
-      return true;
+      return leavesOnItsOwn(item);
     });
     if (bgIndex < 0) return;
     const bgNext = pendingMsgQueueRef.current[bgIndex];
@@ -12805,6 +12845,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       return;
     }
     const files = Array.isArray(bgNext.files) ? bgNext.files : [];
+    const cloud = cloudQueue.current
     queueDrainClaims.add(bgNext.id);
     let started = false;
     const t = setTimeout(async () => {
@@ -12816,8 +12857,12 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
           return
         }
         const session = queueSessionRef.current
-        const reserved = await session?.begin(bgNext)
+        const turn = await cloud?.take(bgNext)
         if (!session || queueSessionRef.current !== session || bgNext.ownerId !== queueOwnerRef.current) return
+        if (turn === "left") await dropQueuedMessages(targetChat.id, [bgNext])
+        if (turn === "left" || turn === "busy") return
+        const reserved = await session.begin(bgNext)
+        if (queueSessionRef.current !== session || bgNext.ownerId !== queueOwnerRef.current) return
         if (!reserved || !sameComposerRevision(bgNext.ownerId, bgNext.choices?.accessRevision)) {
           pauseQueuedMessage(bgNext.id)
           return
@@ -12831,16 +12876,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         }
         bgNext.dispatching = true
         const delivered = await addMessage(bgNext.msg, files, targetChat, false, undefined, {
+          ...waitingChoices(bgNext),
           fromComposerQueue: true,
           accessRevision: bgNext.choices?.accessRevision,
-          model: bgNext.choices?.model,
-          effort: bgNext.choices?.effort,
-          workspaceMode: bgNext.choices?.workspaceMode,
-          webSearchMode: bgNext.choices?.webSearchMode,
-          skills: bgNext.choices?.skills,
-          pinnedAppIds: bgNext.choices?.pinnedAppIds,
-          // Nobody read this one here: the server asks the picked model.
-          pictureIntent: "ask",
           preserveComposerAttachments: true,
           idempotencyKey: bgNext.idempotencyKey,
         });
@@ -12862,6 +12900,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         console.error("No se pudo procesar la tarea en cola; se conservará para reintentar.", error);
       } finally {
         queueDrainClaims.delete(bgNext.id);
+        cloud?.release(bgNext);
         setQueueHydrationVersion((version) => version + 1);
       }
     }, 0);
@@ -12883,6 +12922,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     addMessage,
     persistComposerQueue,
     pauseQueuedMessage,
+    cloudQueue,
+    dropQueuedMessages,
+    selectChat,
     queueOwnerId,
     setUploadedFiles,
     syncQueuedCount,

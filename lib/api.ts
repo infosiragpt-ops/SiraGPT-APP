@@ -45,6 +45,7 @@ import { streamDocument } from "./document-stream"
 import { streamDocumentEdit, type DocumentEditStreamEvent, type PendingDocumentEdit } from "./document-edit-stream"
 export type { DocumentEditStreamEvent } from "./document-edit-stream"
 import { pinGenerateRequest } from "./chat/catalog-model"
+import type { WaitingTurn } from "./chat/turn-request"
 import { findPendingTurnMatch } from "./pending-messages"
 import type { PictureRequest } from "./chat/cloud-picture"
 import { confirmedTurnPair } from "./chat/turn-review"
@@ -369,6 +370,23 @@ export function resolveClientTimeZone(): string | undefined {
     return typeof tz === 'string' && tz.length > 0 && tz.length <= 64 ? tz : undefined
   } catch {
     return undefined
+  }
+}
+
+/** What a turn sends, whoever makes the request: this page now, or the cloud once its chat is free. */
+function sealGenerateRequest(data: GenerateStreamRequest, session: AbortSignal) {
+  const locked = pinGenerateRequest({ model: data.model, provider: data.provider })
+  return {
+    ...data,
+    ...(automaticMemoryRestricted(session) ? { disableMemory: true } : {}),
+    provider: locked.provider,
+    model: clampDeepSeekModel(locked.model) || locked.model,
+    idempotencyKey: data.idempotencyKey?.trim() || safeUUID(),
+    // progressProtocol 2: this client renders stage progress / result
+    // frames (stageId, detail, elapsedMs); older clients get begin-only frames.
+    progressProtocol: 2,
+    // The user's local zone for scheduling tools (automations).
+    timeZone: data.timeZone ?? resolveClientTimeZone(),
   }
 }
 
@@ -1198,6 +1216,16 @@ export type LiveTurn = {
   cursor: string
   replay: "get" | "post"
   elapsedMs: number
+}
+
+/** The messages that wait for a chat, as the cloud has them. */
+export type ChatQueueState = {
+  /** Those of this browser that will leave from there. */
+  held: string[]
+  /** What became of those that left, from there or from any page. */
+  left: Record<string, "running" | "done" | "failed">
+  /** Something is working in the chat, on this device or on another. */
+  busy: boolean
 }
 
 type AIStreamOptions = {
@@ -2149,6 +2177,27 @@ class ApiClient {
   }
 
   /**
+   * Tells the cloud which messages of this browser (`holder`) wait for a chat.
+   * With no page open they leave from there. `turns` are all of them, `sending`
+   * is one that leaves from here now, `keys` only ask what became of some.
+   */
+  async syncChatQueue(chatId: string, { turns, ...ask }: {
+    holder: string; turns?: WaitingTurn[]; sending?: string; keys?: string[]
+  }): Promise<ChatQueueState> {
+    const session = authSessionSignal()
+    const body = JSON.stringify({ ...ask, ...(turns ? { turns: turns.map((turn) => (
+      turn.to === "answer" ? { ...turn, request: sealGenerateRequest(turn.request, session) } : turn
+    )) } : {}) })
+    const state = await this.request(`/chats/${encodeURIComponent(chatId)}/queue`, {
+      method: "PUT", body, signal: session, cache: "no-store", redirect: "error",
+      // Written and closed at once: the message still gets there. Browsers allow it up to 64 KB.
+      keepalive: new TextEncoder().encode(body).length < 60_000,
+      timeoutMs: 8_000, timeoutThroughJson: true, maxRetries: 0, suppressFailureLog: true,
+    })
+    return { held: state?.held ?? [], left: state?.left ?? {}, busy: state?.busy === true }
+  }
+
+  /**
    * Durable work associated with a chat. In addition to ordinary streamed
    * completions, the endpoint exposes queued/running agent tasks so /chat can
    * reconnect its UI after a reload without restarting or cancelling work.
@@ -2712,18 +2761,10 @@ class ApiClient {
     signal?: AbortSignal,
     options: AIStreamOptions = {}
   ) {
-    const locked = pinGenerateRequest({ model: data.model, provider: data.provider });
-    const turnKey = typeof data.idempotencyKey === 'string' && data.idempotencyKey.trim()
-      ? data.idempotencyKey.trim()
-      : safeUUID();
     const session = authSessionSignal()
-    data = {
-      ...data,
-      ...(automaticMemoryRestricted(session) ? { disableMemory: true } : {}),
-      provider: locked.provider,
-      model: clampDeepSeekModel(locked.model) || locked.model,
-      idempotencyKey: turnKey,
-    };
+    const sealed = sealGenerateRequest(data, session)
+    const turnKey = sealed.idempotencyKey
+    data = sealed
     const flightKey = generateFlightKey(turnKey, data.chatId)
     const caller = signal
     const linked = new AbortController()
@@ -2879,10 +2920,7 @@ class ApiClient {
       headers: {
         'Content-Type': 'application/json',
       },
-      // progressProtocol 2: this client renders stage progress / result
-      // frames (stageId, detail, elapsedMs); older clients get begin-only frames.
-      // timeZone: the user's local zone for scheduling tools (automations).
-      body: JSON.stringify({ ...data, progressProtocol: 2, timeZone: data.timeZone ?? resolveClientTimeZone() }),
+      body: JSON.stringify(data),
       ...(signal && { signal }),
     };
 
