@@ -92,9 +92,18 @@ async function prepareEditCanvas({ imageBuffer, operation = 'edit', aspectRatio,
   return { imageBuffer: original, mimeType: 'image/png', maskBuffer: protectedMask, maskBounds, width, height, sourceWidth, sourceHeight, operation };
 }
 
+/** A change of the whole picture keeps its proportions, at the size of the larger of the two. */
+async function finishWhole(resultBuffer, { width, height }) {
+  const painted = await read(resultBuffer).metadata();
+  const scale = Math.max(1, Math.min(painted.width / width, painted.height / height));
+  // A hair of another shape is stretched; more than that would deform what it shows.
+  const off = Math.abs(Math.log((painted.width / painted.height) / (width / height)));
+  return read(resultBuffer).resize(Math.round(width * scale), Math.round(height * scale), { fit: off < 0.04 ? 'fill' : 'cover' }).png().toBuffer();
+}
+
 /** Restore every protected pixel from the source, independent of the model. */
 async function finishEditCanvas(resultBuffer, canvas) {
-  if (!canvas.maskBuffer) return read(resultBuffer).resize(canvas.width, canvas.height, { fit: 'fill' }).png().toBuffer();
+  if (!canvas.maskBuffer) return finishWhole(resultBuffer, canvas);
   const edited = await read(resultBuffer).resize(canvas.width, canvas.height, { fit: 'fill' }).ensureAlpha().raw().toBuffer();
   const original = await read(canvas.imageBuffer).ensureAlpha().raw().toBuffer();
   const mask = await read(canvas.maskBuffer).ensureAlpha().raw().toBuffer();

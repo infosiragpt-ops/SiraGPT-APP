@@ -933,7 +933,8 @@ describe('wiring contracts', () => {
     for (const kind of ['image', 'speech', 'music', 'video']) {
       assert.match(ai, new RegExp(`turnFailures\\.recordGenerationFailure\\(req, \\{\\s*kind: '${kind}'`), kind);
     }
-    assert.match(ai, /turnFailures\.recordBlankImagesIfAny\(req, imageResults/);
+    // Only what a model painted: a file that was converted here is no answer of a provider.
+    assert.match(ai, /const drawn = imageResults\.filter\(\(\{ processing \}\) => !processing\);\s*if \(drawn\.length\) turnFailures\.recordBlankImagesIfAny\(req, drawn,/);
     // A render ends on the server, with or without a page asking.
     assert.match(read('src/routes/video.js'), /resourceKey: `video:\$\{operation\.operationId\}`/);
   });

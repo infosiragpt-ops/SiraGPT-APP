@@ -1,6 +1,6 @@
 # Third-Party Licenses
 
-Generated automatically by `scripts/generate-third-party-licenses.js`. Total third-party packages: **1651**.
+Generated automatically by `scripts/generate-third-party-licenses.js`. Total third-party packages: **1652**.
 
 > Re-run with `npm run licenses:report` after every dependency change. CI enforces that no GPL/AGPL/LGPL/CDDL/EPL/MPL-1.1/NPOSL family appears via `npm run licenses:check`.
 
@@ -518,7 +518,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `yargs-parser` | 21.1.1, 22.0.0 | ISC | [link](https://github.com/yargs/yargs-parser) |
 | `zod-to-json-schema` | 3.25.2 | ISC | [link](https://github.com/StefanTerdell/zod-to-json-schema) |
 
-## MIT (1187)
+## MIT (1188)
 
 | Package | Version(s) | License | Source |
 |---|---|---|---|
@@ -606,6 +606,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@monaco-editor/react` | 4.7.0 | MIT | [link](https://github.com/suren-atoyan/monaco-react) |
 | `@napi-rs/canvas` | 0.1.100, 1.0.8 | MIT | [link](https://github.com/Brooooooklyn/canvas) |
 | `@neondatabase/serverless` | 1.1.0 | MIT | [link](https://github.com/neondatabase/serverless) |
+| `@neplex/vectorizer` | 0.1.0 | MIT | [link](https://github.com/neplextech/vectorizer) |
 | `@next/env` | 15.5.28 | MIT | [link](https://github.com/vercel/next.js) |
 | `@noble/hashes` | 1.8.0 | MIT | [link](https://github.com/paulmillr/noble-hashes) |
 | `@nodable/entities` | 2.1.0 | MIT | [link](https://github.com/nodable/val-parsers) |
@@ -955,7 +956,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `combined-stream` | 1.0.8 | MIT | [link](https://github.com/felixge/node-combined-stream) |
 | `comma-separated-tokens` | 2.0.3 | MIT | [link](https://github.com/wooorm/comma-separated-tokens) |
 | `command-exists` | 1.2.9 | MIT | [link](https://github.com/mathisonian/command-exists) |
-| `commander` | 4.1.1, 7.2.0, 8.3.0 | MIT | [link](https://github.com/tj/commander.js) |
+| `commander` | 14.0.3, 4.1.1, 7.2.0, 8.3.0 | MIT | [link](https://github.com/tj/commander.js) |
 | `compare-versions` | 6.1.1 | MIT | [link](https://github.com/omichelsen/compare-versions) |
 | `component-emitter` | 1.3.1 | MIT | [link](https://github.com/sindresorhus/component-emitter) |
 | `compress-commons` | 4.1.2 | MIT | [link](https://github.com/archiverjs/node-compress-commons) |

@@ -14,8 +14,9 @@ const { createRequire } = require('node:module');
 const { EventEmitter } = require('node:events');
 const sharp = require('sharp');
 const { resolveImageOperation } = require('../src/services/media/image-input-selection');
-const { resolveImageSource } = require('../src/services/media/image-source');
 const { prepareEditCanvas, finishEditCanvas } = require('../src/services/media/image-edit-canvas');
+const { paintedShape } = require('../src/services/media/image-engine');
+const pictureFormats = require('../src/services/media/picture-format');
 const { classifyImageGenError } = require('../src/services/image-error-classifier');
 const { checkPaidTokenCap } = require('../src/services/plan-quota');
 const { streamControlKey } = require('../src/services/ai/stream-control');
@@ -27,7 +28,7 @@ const fixtureDir = fs.mkdtemp(path.join(os.tmpdir(), 'image-handler-'));
 after(async () => fs.rm(await fixtureDir, { recursive: true, force: true }));
 const image = (color, width = 8, height = 4) => sharp({ create: { width, height, channels: 4, background: color } }).png().toBuffer();
 
-async function harness({ source = true, catalog = [], chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null, refuse = {}, reader = null } = {}) {
+async function harness({ source = true, catalog = [], chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null, refuse = {}, reader = null, writer = null } = {}) {
   const sourceBytes = await image('#de2070'); const outputBytes = await image('#1040fa');
   const dir = await fixtureDir;
   const sourcePath = path.join(dir, 'source.png'); await fs.writeFile(sourcePath, sourceBytes);
@@ -53,7 +54,10 @@ async function harness({ source = true, catalog = [], chatOwned = true, editable
   };
   const prisma = {
     chat: { findFirst: async () => chatOwned ? { id: 'chat', title: 'Image' } : null, update: async () => ({}) },
-    file: { findFirst: async ({ where }) => records[where.id] || null },
+    file: {
+      findFirst: async ({ where }) => records[where.id] || null,
+      findMany: async ({ where }) => where.id.in.map((id) => records[id]).filter(Boolean),
+    },
     message: {
       findMany: async () => { calls.reads++; if (stateful) return liveHistory; if (history) return history; return source ? [
         { files: [{ type: 'application/pdf', id: 'document' }] },
@@ -75,20 +79,22 @@ async function harness({ source = true, catalog = [], chatOwned = true, editable
     body: () => chain, authenticateToken: () => {}, requirePaidPlan: () => () => {},
     validationResult: () => ({ isEmpty: () => true }),
     streamControllers, streamControlKey,
-    require: createRequire(routeFile), Buffer, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
+    require: createRequire(routeFile), sharp, pictureFormats, Buffer, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     console: { log() {}, warn() {}, error() {} },
     honorPickerModel: (model, { provider }) => ({ model, provider }), isGrokImageModelName: () => false,
     normalizeImageAspectRatio: (ratio) => ratio || '1:1', normalizeImageQuality: (quality) => quality || '2K', normalizeImageCount: (count) => Number(count) || 1,
-    promptWithImageAspectRatio: (prompt) => prompt, imageGenerationSizeFor: () => '1024x1024',
+    promptWithImageAspectRatio: (prompt) => prompt,
     modelSyncService: { ensureStaticCatalogModels: async () => [], STATIC_CATALOG_MEMO_MS: 0 },
-    checkPaidTokenCap, prisma, resolveImageOperation, resolveImageSource, prepareEditCanvas, finishEditCanvas,
+    checkPaidTokenCap, prisma, resolveImageOperation, prepareEditCanvas, finishEditCanvas,
     ADMIN_MANAGED_IMAGE_MODEL_NAMES: new Set(), isActiveGrokImageModel: () => false,
     isVerifiedChatImageModelName: () => true, normalizeCatalogModelType: () => ({ type: 'IMAGE' }),
     VERIFIED_CHAT_IMAGE_MODEL_NAMES: new Set(['gpt-image-2', 'fal-ai/flux-pro/v1.1']), publicUploadUrl: (url) => url,
     toImageEngineProvider: (provider) => provider.toLowerCase(), fromImageEngineProvider: (_actual, requested) => requested,
     imageProviderAttemptTimeoutMs: () => 1000,
     pictureReader: async () => reader,
+    pickedModelRuntime: async () => writer,
     imageEngine: {
+      paintedShape,
       canEditImage: (spec) => editable && (!spec.background || spec.provider === 'openai'),
       generateImage: async (spec) => {
         calls.generate.push(spec);
@@ -118,8 +124,12 @@ async function harness({ source = true, catalog = [], chatOwned = true, editable
     isImageAuthFailure: () => false, imageAuthFallbackEnabled: () => false,
     // «Fallos de respuesta» hooks (turn-failures) — advisory, stubbed here.
     turnFailures: { recordGenerationFailure: async () => ({}), recordBlankImagesIfAny: async () => false },
-    IMAGE_ASPECT_RATIOS: { '1:1': {}, '3:4': {}, '16:9': {}, '9:16': {} },
+    IMAGE_ASPECT_RATIOS: { '1:1': { width: 1, height: 1 }, '3:4': { width: 3, height: 4 }, '16:9': { width: 16, height: 9 }, '9:16': { width: 9, height: 16 } },
   };
+  // The slice runs with these names; the file must declare each of them itself.
+  const undeclared = Object.keys(context).filter((name) => !(name in globalThis) && name !== 'require'
+    && !new RegExp(`\\b(?:const|let|function)\\s+${name}\\b|\\b(?:const|let)\\s*\\{[^}]*\\b${name}\\b[^}]*\\}`).test(routeSource));
+  assert.deepEqual(undeclared, [], 'names that only this harness declares');
   vm.runInNewContext(routeSource.slice(routeStart, routeEnd), context, { filename: routeFile });
   async function request(body) {
     const res = new EventEmitter(); res.statusCode = 200; res.writableEnded = false;
@@ -727,7 +737,7 @@ test('universal context continuity (FLUX 1.1 Pro / generation-only): 3-turn cat 
   assert.equal(turn3.body.aspectRatio, '16:9');
   assert.match(calls.generate[2].prompt, /#7DD3FC/, 'Turn 3 retains Turn 2 sky-blue cumulative state');
   assert.match(calls.generate[2].prompt, /gato/i, 'Turn 3 retains Turn 1 cat subject');
-  assert.match(calls.generate[2].prompt, /16:9 \(portada de facebook\)/i);
+  assert.deepEqual([calls.generate[2].canvas.width, calls.generate[2].canvas.height], [1640, 624]);
   assert.equal(turn3.body.files[0].parentFileId, 'result-2');
   assert.equal(turn3.body.files[0].rootFileId, 'result-1');
   assert.equal(turn3.body.files[0].version, 3);
@@ -830,11 +840,11 @@ for (const [via, body] of [
     assert.equal(calls.generate.length, 0); assert.equal(calls.edit.length, 1);
     const spec = calls.edit[0];
     assert.equal(spec.aspectRatio, '16:9');
-    assert.equal(spec.canvas.width, 820); assert.equal(spec.canvas.height, 312);
+    assert.deepEqual([spec.canvas.width, spec.canvas.height], [1640, 624]);
     assert.ok(!spec.maskBuffer);
-    assert.match(spec.prompt, /MISMO diseño/); assert.match(spec.prompt, /textos palabra por palabra/);
+    assert.match(spec.prompt, /THIS SAME design/); assert.match(spec.prompt, /every text word for word/);
     assert.equal(calls.saves[0].options.preservePixels, false); // not squeezed back into the source square
-    assert.equal(calls.saves[0].options.canvas.width, 820);
+    assert.equal(calls.saves[0].options.format.width, 1640);
     assert.equal(res.body.files[0].parentFileId, 'beach');
   });
 }
@@ -932,7 +942,7 @@ test('a request with several parts is drawn whole: a new format, a look and anot
 
   // The new format alone keeps its own instruction, and every pixel when it can.
   const cover = await ask('adáptala para portada de Facebook', 'FORMAT');
-  assert.match(cover.spec.prompt, /Adapta ESTE MISMO diseño a un lienzo horizontal 820:312/);
+  assert.match(cover.spec.prompt, /THIS SAME design to a new canvas[\s\S]*horizontal 2\.63:1 \(portada de Facebook\)/);
   assert.equal(cover.checks, 0);
   const upright = await ask('hazla vertical');
   assert.deepEqual([Boolean(upright.spec.maskBuffer), upright.wrote.length], [true, 0]);
@@ -943,4 +953,130 @@ test('a request with several parts is drawn whole: a new format, a look and anot
   assert.equal(cut.spec.background, 'transparent');
   assert.match(cut.wrote[0], /delivered without a background/);
   assert.match(cut.spec.prompt, /background fully transparent/);
+});
+
+// Luis, 2026-12-24: «le pedí en miniatura y no me dio, debería darme en todos
+// los formatos que le pido». A square came back.
+const canvasesOf = (specs) => specs.map(({ canvas }) => `${canvas.width}x${canvas.height}`);
+const BRIEF = `Photorealistic wide shot of a red sports car on a coastal road, ${Array.from({ length: 50 }, (_, index) => `detail${index}`).join(' ')}.`;
+/** The model the person chose, writing the art direction of the picture. */
+function writes(reply = BRIEF) {
+  const questions = [];
+  const create = async ({ messages }) => { questions.push(messages); return { choices: [{ message: { content: reply } }] }; };
+  return { questions, writer: { provider: 'OpenAI', model: 'gpt-6-luna', client: { chat: { completions: { create } } } } };
+}
+
+test('the reported thumbnail is the same design in 1280 × 720', async () => {
+  for (const reader of [null, sees().reader]) {
+    const { request, calls } = await harness({ sourceAspect: '1:1', reader });
+    const res = await request({ prompt: 'Está perfecto esta última ahora quiero que sea una miniatura para youtube', aspectRatio: '1:1', ...chatModel });
+    assert.ok(!res.body.error, res.body.error);
+    assert.deepEqual([calls.generate.length, canvasesOf(calls.edit)], [0, ['1280x720']]);
+    assert.match(calls.edit[0].prompt, /miniatura de YouTube/);
+    assert.match(calls.edit[0].prompt, /bottom-right corner has no words/);
+    const [{ options }] = calls.saves;
+    assert.deepEqual([options.format.width, options.format.height, options.preservePixels], [1280, 720, false]);
+    assert.equal(res.body.files[0].formatLabel, 'miniatura de YouTube · 1280 × 720');
+    assert.equal(res.body.files[0].aspectRatio, '16:9');
+  }
+});
+
+test('every format of the message is delivered, from the picture of the chat', async () => {
+  const { request, calls } = await harness();
+  const res = await request({ prompt: 'dámela en historia, post y portada de Facebook' });
+  assert.ok(!res.body.error, res.body.error);
+  assert.deepEqual(canvasesOf(calls.edit), ['1080x1920', '1080x1350', '1640x624']);
+  assert.ok(calls.edit.every(({ n, imageBuffer }) => n === 1 && imageBuffer === calls.edit[0].imageBuffer));
+  assert.deepEqual(res.body.files.map(({ formatLabel }) => formatLabel), ['historia · 1080 × 1920', 'publicación · 1080 × 1350', 'portada de Facebook · 1640 × 624']);
+  assert.deepEqual([res.body.imageUrls.length, res.body.tokens], [3, 3000]);
+  assert.equal(JSON.parse(calls.messages.at(-1).files).length, 3);
+});
+
+test('a new design in several formats is one design', async () => {
+  const { request, calls } = await harness({ source: false, stateful: true });
+  const res = await request({ prompt: 'crea un afiche para mi cafetería en historia y portada de Facebook' });
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(calls.generate.length, 1);
+  const { data } = await sharp(calls.edit[0].imageBuffer).raw().toBuffer({ resolveWithObject: true });
+  assert.deepEqual([...data.subarray(0, 3)], [0x92, 0x40, 0x0e], 'the others start from the first');
+  assert.equal(calls.generate.length + calls.edit.length, res.body.files.length);
+  assert.ok(calls.edit.every(({ prompt }) => /THIS SAME design/.test(prompt)));
+
+  // A logo and a card share the identity, not the layout.
+  const pieces = await harness({ source: false });
+  await pieces.request({ prompt: 'crea un logo y una tarjeta de presentación para mi cafetería' });
+  assert.deepEqual([pieces.calls.generate.length, pieces.calls.edit.length], [1, 1]);
+  assert.doesNotMatch(pieces.calls.edit[0].prompt, /THIS SAME design/);
+  assert.match(pieces.calls.edit[0].prompt, /tarjeta de presentación/);
+});
+
+test('a format that cannot be made does not take away the others', async () => {
+  // This model draws and does not edit: each format is drawn from the words.
+  const { request, calls } = await harness({ source: false, editable: false });
+  const res = await request({ prompt: 'crea un banner en 16:9 y en 1:1 para mi tienda', provider: 'Fal', model: 'fal-ai/flux-pro/v1.1' });
+  assert.ok(!res.body.error, res.body.error);
+  assert.deepEqual([calls.generate.length, res.body.files.length], [2, 2]);
+
+  const refuse = {};
+  const half = await harness({ source: false, refuse });
+  half.calls.generate.push = function push(spec) { refuse['gpt-image-2'] = 'busy'; return Array.prototype.push.call(this, spec); };
+  const failed = await half.request({ prompt: 'crea un banner en 16:9 y en 1:1 para mi tienda' });
+  assert.ok(failed.body.error, 'nothing could be drawn');
+});
+
+test('another file or size of the same picture is made here: no model, no charge, no pixel changed', async () => {
+  for (const [prompt, types] of [['pásala a jpg', ['jpg']], ['dámela en pdf', ['pdf']], ['¿me la das en png y pdf?', ['png', 'pdf']], ['vectorízalo', ['svg']], ['en 2:1', []]]) {
+    const { request, calls, sourceBytes } = await harness({ editable: false });
+    const res = await request({ prompt, provider: 'Fal', model: 'fal-ai/flux-pro/v1.1' });
+    assert.ok(!res.body.error, `${prompt}: ${res.body.error}`);
+    assert.deepEqual([calls.generate.length, calls.edit.length, res.body.tokens], [0, 0, 0], prompt);
+    assert.deepEqual(calls.saves[0].options.types, types, prompt);
+    assert.deepEqual(await sharp(calls.saves[0].buffer).raw().toBuffer(), await sharp(sourceBytes).raw().toBuffer(), prompt);
+    assert.equal(res.body.files[0].model, undefined);
+  }
+});
+
+test('a few words reach the image model as the art direction of a studio', async () => {
+  const { questions, writer } = writes();
+  const { request, calls } = await harness({ source: false, writer });
+  const res = await request({ prompt: 'crea una imagen de un carro para mi banner', ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(questions.length, 1);
+  assert.ok(calls.generate[0].prompt.startsWith(BRIEF), calls.generate[0].prompt.slice(0, 200));
+  assert.match(calls.generate[0].prompt, /«crea una imagen de un carro para mi banner»/);
+  assert.match(calls.generate[0].prompt, /Canvas: /);
+
+  // Three logos are three ideas, each drawn by itself.
+  const ideas = ['Flat vector mark', 'Monogram', 'Badge'].map((idea) => `${idea}, ${Array.from({ length: 45 }, (_, index) => `word${index}`).join(' ')}.`);
+  const several = await harness({ source: false, writer: writes(ideas.join('\n---\n')).writer });
+  await several.request({ prompt: 'crea 3 logos para mi cafetería', imageCount: 3, ...chatModel });
+  assert.deepEqual(several.calls.generate.map(({ prompt, n }) => [prompt.split(',')[0], n]), [['Flat vector mark', 1], ['Monogram', 1], ['Badge', 1]]);
+  assert.equal(several.calls.saves.length, 3);
+});
+
+test('the model picks the canvas when nobody named one, and the person when they did', async () => {
+  const picks = () => writes(`CANVAS 1500x600\n${BRIEF}`).writer;
+  const { request, calls } = await harness({ source: false, writer: picks() });
+  await request({ prompt: 'crea una imagen de un carro en la costa', ...chatModel });
+  assert.deepEqual(canvasesOf(calls.generate), ['1500x600']);
+  const named = await harness({ source: false, writer: picks() });
+  await named.request({ prompt: 'crea una historia de Instagram de un carro en la costa', ...chatModel });
+  assert.deepEqual(canvasesOf(named.calls.generate), ['1080x1920']);
+});
+
+test('a new picture is looked at before it is delivered, and drawn again when a word is wrong', async () => {
+  const seen = [];
+  const reader = async (question) => { seen.push(question); return 'NO: the word «Cafetería» is misspelled.'; };
+  const { request, calls } = await harness({ source: false, writer: writes().writer, reader });
+  const res = await request({ prompt: 'crea un afiche que diga Cafetería', ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  assert.deepEqual([seen.length, calls.generate.length, calls.saves.length], [1, 2, 1]);
+  assert.match(calls.generate[1].prompt, /the word «Cafetería» is misspelled\./);
+});
+
+test('the document they sent is the subject of the picture', async () => {
+  const { questions, writer } = writes();
+  const { request } = await harness({ source: false, writer, documents: { informe: { originalName: 'informe.docx', extractedText: 'Ventas de café en Cusco durante 2026.' } } });
+  await request({ prompt: 'crea una portada para este informe', fileId: 'informe', referenceFileIds: ['informe'], ...chatModel });
+  assert.match(questions[0][1].content, /«informe\.docx» that they sent says:\nVentas de café en Cusco/);
 });

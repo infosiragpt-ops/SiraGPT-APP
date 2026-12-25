@@ -69,7 +69,7 @@ describe("message render stability · source contracts", () => {
   it("reveals image/chart/user actions on keyboard focus and on touch, scoped to their own group", () => {
     assert.match(message, /relative inline-block w-full group\/chart/)
     assert.match(message, /\[@media\(hover:hover\)\]:group-hover\/chart:opacity-100 focus-within:opacity-100/)
-    assert.match(message, /relative inline-block group\/img/)
+    assert.match(message, /relative group\/img/)
     assert.match(message, /\[@media\(hover:hover\)\]:group-hover\/img:opacity-100 focus-visible:opacity-100/)
     assert.match(message, /aria-label="Descargar imagen"/)
     assert.doesNotMatch(message, /title="Download image"/)

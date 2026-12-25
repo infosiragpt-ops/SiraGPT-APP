@@ -2954,8 +2954,7 @@ Pedido de Jorge: «la transcripción nunca debe fallar… cualquier tipo de audi
 
 Reporte de Luis: «quiero que sea rectángulo par aportada de Facebook» tras una imagen creó un anuncio de autos ajeno y, al responder o usar el visor, devolvió dos veces el mismo cuadrado.
 - **Continuación o imagen nueva** (`backend/src/services/media/image-turn-intent.js`, puro): `continuesRecentImage` invierte el criterio del compositor de Imágenes (`resolveImageOperation({ imageComposer: true })`): con una imagen en el chat, el mensaje la EDITA salvo que describa otra («crea un logo de una cafetería», «un gato astronauta»). Los demás llamadores conservan el criterio anterior.
-- **Formato pedido**: `detectAdaptationFrame` lee «rectángulo» solo como formato (no «dibuja un rectángulo rojo»), portadas y banners; tolera «par aportada». El formato dicho gana al del origen por las tres vías (compositor, responder, visor) y en `edit_image`. `adaptationPrompt` pide recomponer el MISMO diseño con todos sus textos. Portada de Facebook 820×312 y encabezado de X 1500×500 (`canvas`).
-- **Tamaños** (`image-engine.js` `openAIImageSizeFor`): `gpt-image-2+` recibe el tamaño exacto (múltiplos de 16, ≤ 3:1); antes 16:9 salía 3:2 y se recortaba cortando texto. `gpt-image-1*` sigue con tres tamaños; un proveedor sin tamaños libres entrega 16:9.
+- **Formato pedido**: ver «Imágenes en todos los formatos». El formato dicho gana al del origen por las tres vías (compositor, responder, visor) y en `edit_image`; `adaptationPrompt` pide recomponer el MISMO diseño con todos sus textos.
 - **Quitar fondo** (`image-background-key.js`): si la API rechaza `background: transparent` (400), el MISMO modelo pinta un fondo plano y el color se vuelve alfa aquí. Un resultado opaco nunca se entrega.
 - **Visor**: Tamaño con formato predefinido completa la imagen con IA (`reframe`); con píxeles exactos sigue local. «Portada de Facebook» en un clic. Anotar con texto edita lo marcado; sin texto guarda los trazos. Comentar → «Aplicar comentarios». El lightbox plano sigue (decisión del 2026-09-30) y suma «Editar».
 - **Chat sin herramienta** (`lib/chat/image-followup.ts`): un pedido claro de edición justo después de una respuesta con imagen va a esa imagen; lo demás sigue en el chat.
@@ -3063,6 +3062,31 @@ palabras solas.
   transparente (`media/image-cutout.js`).
 - Tests: `backend/tests/picture-instruction.test.js`, casos en `image-generation-workflow`, `image-reframe`,
   `image-cutout`, `image-directive`.
+
+### Imágenes en todos los formatos y con dirección de arte (added 2026-12-25)
+
+Luis: «le pedí en miniatura y no me dio, debería darme en todos los formatos que le pido» (llegó un cuadrado) y «que con
+las instrucciones nada más podamos generar imágenes muy buenas».
+- **Un lector para todos** (`media/picture-format.js`, puro; el navegador importa el mismo archivo): redes, papel con sus
+  píxeles a 300 ppp, medidas (px y cm), proporciones, «vertical», «en 4K», varios a la vez («historia, post y portada de
+  Facebook», «todos los formatos») y tipos de archivo. Un formato es `{ name, width, height, exact, dpi?, note?,
+  redesign? }`; `note` dice al modelo lo propio del lugar (la hora de YouTube tapa la esquina). «Ponle un banner atrás»
+  o «una chica con un afiche» son la escena, no el formato. Para un lugar nuevo, se añade una fila ahí y nada más.
+- **Lo que se entrega** (`media/picture-file.js`): los píxeles exactos del formato, con nombre propio, y además PDF, TIFF,
+  ICO o SVG cuando se piden. El SVG se traza de verdad (`@neplex/vectorizer`, MIT); `fileNote` pide un diseño de colores
+  planos. AI, EPS y PSD no se hacen aquí: va el que abren esos programas y el pie de la imagen lo dice.
+- **Cada proveedor recibe su forma más cercana** (`image-engine.js` `paintedShape`); si no puede pintar esa proporción,
+  `keepInside` le dice qué franja se entrega. Lo que sobra se recorta, nunca se aplasta.
+- **La ruta trabaja por lienzos** (`canvases` en `/generate-image`): uno por formato. De una imagen, cada formato sale de
+  ella; de cero, el primero es el diseño y los demás se hacen desde él. El mismo dibujo en otro archivo o tamaño
+  (`onlyConverts`) se hace aquí, sin modelo ni cobro.
+- **Dirección de arte** (`media/picture-prompt.js`): el modelo que eligió la persona escribe el encargo como lo haría un
+  estudio (tema, luz, cámara, materiales, textos), con la conversación y el documento de los que habla. Varias imágenes son
+  varias ideas. Si nadie dijo el formato, lo elige él (`CANVAS w:h`). Antes de entregar mira el resultado (`flawInPicture`)
+  y dibuja otra vez lo que salió mal, si queda tiempo. Sin respuesta, lo redactan las reglas de siempre.
+- **En el chat**: la tarjeta de carga ya tiene la forma y el nombre de cada formato, y la imagen ocupa ese mismo lugar.
+- Tests: `backend/tests/{picture-format,picture-file,picture-prompt,image-engine-shapes}.test.js`, casos en
+  `image-generation-workflow` y `visual-media-tools`, `tests/lib/cloud-picture.test.ts`.
 
 ## Escribir sin demora en un chat largo (added 2026-12-24)
 

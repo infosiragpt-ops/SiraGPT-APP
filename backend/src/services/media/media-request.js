@@ -20,6 +20,7 @@
  */
 
 const { meantWords } = require('../meant-words');
+const { asksOnlyForFormat } = require('./picture-format');
 
 const LONGEST = 4000;
 // Lower case, no accents, chat shorthand spelled out, and what a picture must
@@ -114,7 +115,7 @@ const NOT_A_PICTURE_RE = /\bdibujos? (?:tecnicos?|animados?)\b|\b(?:la|foto o la
 // How it has to be made, never what it shows: «un hombre escribiendo código» and
 // «letras doradas» are pictures.
 const CODE_RE = new RegExp(`\\b${all(
-  'html', 'css', 'svg', 'javascript', 'typescript', 'react', 'p5', 'three ?js', 'ascii', 'latex', 'tikz', 'matplotlib', 'figma', 'autocad', 'dxf', 'docker', 'excalidraw', 'en texto', 'con caracteres',
+  'html', 'css', '(?:codigo|code|animated|inline|etiqueta|tag) (?:de |del |en )?svg', 'svg (?:animad[oa]|animated|code|codigo|inline)', 'javascript', 'typescript', 'react', 'p5', 'three ?js', 'ascii', 'latex', 'tikz', 'matplotlib', 'figma', 'autocad', 'dxf', 'docker', 'excalidraw', 'en texto', 'con caracteres',
   '(?:en|in|con|with|using|usando|como|as) (?:un |a |codigo )?(?:python|java|codigo|code|script|canvas|scratch|unity|mermaid)', '(?:codigo|code|script) (?:de|del|para|for|of|en|in|python|java)',
   'codigos? qr', 'qr(?: codes?)?', 'bar ?codes?', 'mermaid (?:diagrams?|charts?|graphs?|flowcharts?|code)', '(?:con|with) (?:letras|letters|emojis)$')}(?!\\w)`);
 const INTO_A_FILE_RE = /\b(?:en|al|a|dentro de|into|in|to)\s+(?:el|la|un|una|mi|este|esta|the|my|this)?\s*(?:word|docx?|excel|xlsx|power ?point|pptx?|presentacion|diapositivas?|laminas?|documento|informe|tesis|pdf|hoja de calculo)\b/;
@@ -460,11 +461,15 @@ function mayBeVisual(raw) {
  * Do these words leave open whether the person wants a picture? Then the model
  * of the turn is asked (picture-judge.js); plain text never waits for it.
  *
- * @param {{ inView?: boolean }} chat inView: the message answers, attaches or follows a picture
+ * @param {string} text
+ * @param {{ inView?: 'picture'|boolean }} [chat] inView: the message answers, attaches or follows
+ *   a picture, or (true) a chart, a plan or an app
  * @returns {'any'|'answer'|null} answer: a question with a picture in view, about it or about
  *   something else, and never an order to draw.
  */
 function pictureDoubt(text, { inView = false } = {}) {
+  // «dámela en PDF», «en A4»: the picture itself in another format.
+  if (inView === 'picture' && asksOnlyForFormat(text)) return 'any';
   const raw = fold(text);
   // A Word or a presentation, with or without the picture in it, goes to the
   // tools that make files. «cambia el título por Asesoría de Tesis» over a
@@ -502,7 +507,7 @@ function pictureOrdinal(text, count) {
 /** Three exchanges: what a person can still mean without naming it. */
 const PICTURE_IN_VIEW = 6;
 const PICTURE_LINK_RE = /\/api\/agent\/artifact\/([a-f0-9]{6,64})\?name=([^"\s)\\]+\.(?:png|jpe?g|webp|gif|avif))\b/gi;
-const DRAWN_NAME_RE = /^(?:image|imagen_editada)_[0-9a-f]{8}(?:_\d+)?\.png$/i;
+const DRAWN_NAME_RE = /^(?:image|imagen_editada)_[0-9a-f]{8}(?:_\d+)?\.(?:png|jpe?g|webp|gif|avif)$/i;
 
 /**
  * The tools of the chat leave their pictures as links in the text. `figure` is

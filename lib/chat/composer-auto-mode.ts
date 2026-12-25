@@ -26,14 +26,11 @@ import {
 import { isAudioComposerFile, isMediaUnderstandingTurn, isVideoComposerFile } from "@/lib/chat/composer-files"
 import { detectDocumentChatFormat } from "@/lib/document-chat-request"
 import { currentPageFind, permittedWebInstruction } from "../../backend/src/services/computer/web-search-directive"
-import { pictureCount, recordingRequest } from "../../backend/src/services/media/media-request"
+import { recordingRequest } from "../../backend/src/services/media/media-request"
 
 export type ComposerAutoMode = "image" | "video" | "music" | "voice" | "web_search" | "docx" | "xlsx" | "pptx"
 
 export type ComposerAutoSettings = {
-  imageAspectRatio?: string
-  imageCount?: number
-  imageQuality?: string
   videoDuration?: number
   videoAspectRatio?: string
   videoResolution?: string
@@ -81,40 +78,6 @@ const DOC_CREATE_RE =
 
 const DOC_FORMAT_QUESTION_RE =
   /\b(?:que dice|cual es|cuantas? (?:paginas?|filas?|columnas?|hojas?|diapositivas?)|resume\w*|explica\w*|analiza\w*|revisa\w*|corrige\w*|traduce\w*|lee\w*)\b[^.?!]{0,40}\b(?:el|la|este|esta|mi|del|de la)\b[^.?!]{0,20}\b(?:word|docx?|excel|xlsx?|ppt|pptx|presentaci[oó]n|documento|archivo|adjunto)\b/i
-
-function extractImageCount(text: string): number | null {
-  const count = pictureCount(text)
-  return count && Math.min(5, count)
-}
-
-function extractImageAspectRatio(normalized: string): string | null {
-  const ratio = normalized.match(/\b(16:9|9:16|1:1|4:3|3:4|21:9|4:5|3:2|2:3)\b/)
-  if (ratio) return ratio[1]
-  if (/\b(?:cuadrad[oa]s?|square|post de instagram|feed de instagram)\b/.test(normalized)) return "1:1"
-  if (/\b(?:vertical(?:es)?|retrato|portrait|tiktok|reels?|historias?|story|stories|shorts?|para movil|para celular|fondo de pantalla de (?:celular|movil))\b/.test(normalized)) return "9:16"
-  if (/\b(?:horizontal(?:es)?|apaisad[oa]s?|panoramic[oa]s?|landscape|widescreen|youtube|banner|portada de (?:facebook|linkedin|youtube)|cabecera|cover|wallpaper de escritorio|fondo de pantalla de (?:pc|escritorio|computadora))\b/.test(normalized)) return "16:9"
-  if (/\b(?:cinema(?:tico|tografico)?|ultrawide|panavision)\b/.test(normalized)) return "21:9"
-  return null
-}
-
-function extractImageQuality(normalized: string): string | null {
-  if (/\b(?:4k|ultra hd|uhd|maxima calidad|alta resolucion|resolucion alta|hiperrealista\w*|fotorrealista\w*|ultra detallad[oa]s?)\b/.test(normalized)) return "4K"
-  if (/\b(?:borrador|boceto|rapid[oa]|baja resolucion|sketch|draft|low res)\b/.test(normalized)) return "1K"
-  return null
-}
-
-/** What the words say about a picture; the server decides what they leave out. */
-export function imageSettingsFromText(text: string): Pick<ComposerAutoSettings, "imageAspectRatio" | "imageCount" | "imageQuality"> {
-  const normalized = normalize(text)
-  const imageCount = extractImageCount(text)
-  const imageAspectRatio = extractImageAspectRatio(normalized)
-  const imageQuality = extractImageQuality(normalized)
-  return {
-    ...(imageCount ? { imageCount } : {}),
-    ...(imageAspectRatio ? { imageAspectRatio } : {}),
-    ...(imageQuality ? { imageQuality } : {}),
-  }
-}
 
 function extractMusicDuration(normalized: string): number | null {
   const m = normalized.match(/\b(\d{1,3})\s*(?:s|seg(?:undo)?s?|sec(?:ond)?s?)\b/) || normalized.match(/\b(\d{1,2})\s*(?:min(?:uto)?s?|minutes?)\b/)
@@ -176,7 +139,7 @@ export function detectComposerAutoMode(input: string, ctx: ComposerAutoContext =
     return {
       mode: "image",
       confidence: attachedImage ? "medium" : "high",
-      settings: imageSettingsFromText(raw),
+      settings: {},
       cleanedPrompt: raw.trim(),
       reason: attachedImage ? "image-edit-or-create" : "image-create",
     }
@@ -244,9 +207,6 @@ export function detectComposerAutoMode(input: string, ctx: ComposerAutoContext =
 }
 
 export const __test = {
-  extractImageCount,
-  extractImageAspectRatio,
-  extractImageQuality,
   extractMusicDuration,
   cleanVoicePrompt,
 }

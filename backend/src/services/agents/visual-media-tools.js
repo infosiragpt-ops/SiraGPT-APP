@@ -320,6 +320,51 @@ async function pictureFailure(ctx, tool, result, named) {
   return { ok: false, error, code: failure.code === 'image_generation_failed' ? result.code : failure.code };
 }
 
+const pictureFormats = require('../media/picture-format');
+const { fitPicture, keepInside, pictureFiles, shapeOf } = require('../media/picture-file');
+
+const HINTED_SHAPES = { square: [1, 1], wide: [16, 9], landscape: [16, 9], portrait: [3, 4] };
+/**
+ * The canvas that the person's words name. The model's own argument tells which
+ * one when they name several («una para historia y otra para portada»), and
+ * gives the size of a place that the rules do not know. It also wins over the
+ * prompt that the model wrote itself.
+ */
+function canvasAsked([person, prompt], hint, read) {
+  const formatsOf = (text) => pictureFormats.readFormats(String(text || ''), read);
+  const said = formatsOf(person);
+  const named = said.length ? said : formatsOf(prompt);
+  const [width, height] = HINTED_SHAPES[String(hint || '').trim().toLowerCase()] || [];
+  const asked = width ? { name: '', width, height, exact: false } : pictureFormats.readFormat(hint);
+  if (said.length === 1 || !named.length || !asked) return named[0] || asked;
+  const { sameShape, orientationOf } = pictureFormats;
+  return named.find((format) => sameShape(format, asked)) || named.find((format) => orientationOf(format) === orientationOf(asked)) || asked;
+}
+const upright = (buffer) => require('sharp')(buffer).rotate().png().toBuffer();
+const sizeOf = (format) => (format ? { width: format.width, height: format.height } : undefined);
+/** What the model that paints has to know of the canvas. */
+function canvasNotes(ctx, engine, format, imageModel) {
+  const fileNote = pictureFormats.fileNote(pictureFormats.readFileTypes(ctx.userQuery));
+  if (!format) return fileNote;
+  const painted = engine.paintedShape?.({ provider: ctx.imageProvider, model: imageModel, canvas: sizeOf(format) });
+  return [`Canvas: ${pictureFormats.canvasName(format)}.`, format.note, painted && keepInside(format, painted), fileNote].filter(Boolean).join(' ');
+}
+/** Saves every file of a picture; the chat gets a card for each. */
+async function deliverPicture(ctx, { buffer, format, name, metadata, card }) {
+  const label = [pictureFormats.formatLabel(format), pictureFormats.replacedFiles(ctx.userQuery)].filter(Boolean).join(' · ');
+  const files = await pictureFiles(buffer, { format, types: pictureFormats.readFileTypes(ctx.userQuery) });
+  return files.map((file, index) => {
+    const artifact = finalizeArtifact({ filename: `${name}.${file.type}`, buffer: file.buffer, mime: file.mimeType, ctx, imageMetadata: index ? undefined : metadata });
+    emitEvent(ctx, 'file_artifact', {
+      artifact: {
+        id: artifact.id, filename: artifact.filename, format: file.type, mime: file.mimeType, sizeBytes: artifact.sizeBytes, downloadUrl: artifact.downloadUrl,
+        ...(index ? {} : { fileId: `artifact:${artifact.id}`, width: file.width, height: file.height, ...(label && file.width ? { formatLabel: label } : {}), ...card }),
+      },
+    });
+    return { id: artifact.id, filename: artifact.filename, sizeBytes: artifact.sizeBytes, downloadUrl: artifact.downloadUrl, width: file.width, height: file.height, mime: file.mimeType };
+  });
+}
+
 const { isImageAttachment, startsFromPicture } = require('./media-intent');
 const { pictureOrdinal } = require('../media/media-request');
 // Two attempts of the image engine (120 s each): when it gives up, the answer
@@ -357,9 +402,9 @@ const generateImage = {
   parameters: {
     type: 'object',
     properties: {
-      prompt: { type: 'string', description: 'Detailed description of the image to generate. More detail = better results.' },
+      prompt: { type: 'string', description: 'The picture, in English, as the art director of a studio would brief it (80 to 200 words): the medium and what it is for; the subject with everything the person said (what, how many, where, colours, action); composition and angle; light; three to five colours; finish. Words that appear in it go in quotes, in the language of the person and well spelled, with their place and lettering. Never make up dates, prices, telephones, addresses or names, and do not praise («stunning», «8k»).' },
       style: { type: 'string', description: 'Optional style hint: "realistic", "vivid", "natural", "photographic", "digital-art", "anime", "oil-painting", "line-art". Default: "vivid".' },
-      aspectRatio: { type: 'string', enum: ['square', 'wide', 'portrait'], description: 'Aspect ratio hint. Default: "square". wide → landscape, portrait → vertical.' },
+      aspectRatio: { type: 'string', description: 'The canvas: a ratio («3:2», «4:5») that suits the picture, or the exact size in pixels («1280x720») of the place or piece the person names (a YouTube thumbnail, an Instagram story, an A4 sheet, the banner of any site). For several formats, one call for each.' },
       quality: { type: 'string', enum: ['standard', 'hd'], description: 'Quality level. Default: "standard".' },
       model: { type: 'string', description: 'Optional image model id, e.g. "gpt-image-2", "imagen-4.0-generate-001", "fal-ai/flux/schnell", "google/gemini-2.5-flash-image", "grok-2-image". Only pass it when the user asked for a specific model; omit to use the best configured provider.' },
       count: { type: 'integer', minimum: 1, maximum: 5, description: 'Optional number of image variants to generate (1..5). Defaults to the count stated in the prompt, or 1.' },
@@ -423,10 +468,13 @@ const generateImage = {
       aspectRatio: ratioArg,
       quality: qualityArg,
     });
-    const prompt = directive.prompt;
+    const format = canvasAsked([ctx.userQuery, rawPrompt], ratioArg, pictureFormats.readFormat);
+    // A brief of the model's own is already the art direction; a few words need it.
+    const briefed = String(rawPrompt || '').trim().split(/\s+/).length >= 40;
+    const prompt = briefed ? String(rawPrompt).trim() : directive.prompt;
     const style = directive.style;
-    const aspectRatio = directive.aspectRatio;
-    const quality = directive.quality;
+    const aspectRatio = format ? pictureFormats.nearestRatio(format) : directive.aspectRatio;
+    const quality = pictureFormats.readQuality(ctx.userQuery) || directive.quality;
     // Explicit count wins; otherwise the spoken count; always 1..5.
     const parsedCount = Number.parseInt(countArg, 10);
     const count = Number.isFinite(parsedCount)
@@ -449,13 +497,13 @@ const generateImage = {
       };
       const styleDesc = styleHints[style] || 'Vivid colors, striking composition.';
       const baseStyledPrompt = `${styleDesc} ${prompt}`;
-      const { directImagePrompt } = require('../media/image-rag-director');
-      const ragDirection = await directImagePrompt({
+      const { directImagePrompt, neutralizeNamedArtistImitation } = require('../media/image-rag-director');
+      const ragDirection = briefed ? { prompt: neutralizeNamedArtistImitation(prompt).prompt } : await directImagePrompt({
         prompt: baseStyledPrompt,
         rawUserPrompt: `${ctx.userQuery || ''} ${rawPrompt}`.trim(),
         style,
         imageType: directive.imageType,
-        aspectRatio: directive.frame || aspectRatio,
+        aspectRatio,
         quality: ctx.imageQuality || directive.qualityApp || quality,
         model: ctx.imageModel || model || undefined,
         count,
@@ -475,11 +523,12 @@ const generateImage = {
 
       const engine = getImageEngine();
       const result = await drawWithActiveModel(ctx, { model }, (imageModel) => engine.generateImage({
-        prompt: enhancedPrompt,
+        prompt: [enhancedPrompt, canvasNotes(ctx, engine, format, imageModel)].filter(Boolean).join('\n\n'),
         model: imageModel,
         provider: ctx.imageProvider || undefined,
         failover: false,
         aspectRatio,
+        canvas: sizeOf(format),
         quality: ctx.imageQuality || quality,
         n: count,
         signal: ctx.callSignal || ctx.signal,
@@ -490,6 +539,7 @@ const generateImage = {
       // Every image becomes its own downloadable artifact (back-compat: the
       // first artifact is also exposed at the top level).
       const artifacts = [];
+      const documents = []; // «en PDF»: beside the picture that the chat shows
       for (let index = 0; index < result.images.length; index += 1) {
         const buffer = Buffer.from(result.images[index].b64, 'base64');
         // A flat-colour picture is a failed generation for the user →
@@ -498,35 +548,24 @@ const generateImage = {
         await require('../observability/turn-failures').noteBlankImage(buffer, {
           tool: 'generate_image', provider: result.provider, model: result.model,
         });
-        const filename = `image_${crypto.randomBytes(4).toString('hex')}${result.images.length > 1 ? `_${index + 1}` : ''}.png`;
-        const artifact = finalizeArtifact({ filename, buffer, mime: 'image/png', ctx, imageMetadata: {
-          model: result.model, provider: result.provider, aspectRatio, quality: ctx.imageQuality || quality,
-          ragArchetype: ragDirection.archetype || null,
-          ragFacets: ragDirection.facets || [],
-          continuityMode: ragDirection.continuityMode || 'none',
-          visualAnchor: ragDirection.visualAnchor || null,
-          visualDna: ragDirection.visualDna || null,
-          activeOverrides: Array.isArray(ragDirection.activeOverrides) ? ragDirection.activeOverrides : [],
-          ragGrounded: Boolean(ragDirection.grounded),
-        } });
-        artifacts.push({
-          id: artifact.id,
-          filename: artifact.filename,
-          sizeBytes: artifact.sizeBytes,
-          downloadUrl: artifact.downloadUrl,
-        });
-        emitEvent(ctx, 'file_artifact', {
-          artifact: {
-            id: artifact.id,
-            filename: artifact.filename,
-            format: 'png',
-            mime: 'image/png',
-            sizeBytes: artifact.sizeBytes,
-            downloadUrl: artifact.downloadUrl,
-            fileId: `artifact:${artifact.id}`, model: result.model, provider: result.provider, aspectRatio,
-            prompt,
+        // eslint-disable-next-line no-await-in-loop
+        const [artifact, ...others] = await deliverPicture(ctx, {
+          buffer, format,
+          name: `image_${crypto.randomBytes(4).toString('hex')}${result.images.length > 1 ? `_${index + 1}` : ''}`,
+          metadata: {
+            model: result.model, provider: result.provider, aspectRatio, quality: ctx.imageQuality || quality,
+            ragArchetype: ragDirection.archetype || null,
+            ragFacets: ragDirection.facets || [],
+            continuityMode: ragDirection.continuityMode || 'none',
+            visualAnchor: ragDirection.visualAnchor || null,
+            visualDna: ragDirection.visualDna || null,
+            activeOverrides: Array.isArray(ragDirection.activeOverrides) ? ragDirection.activeOverrides : [],
+            ragGrounded: Boolean(ragDirection.grounded),
           },
+          card: { model: result.model, provider: result.provider, aspectRatio, prompt },
         });
+        artifacts.push(artifact);
+        documents.push(...others);
       }
 
       await chargePictures(ctx, result.model, artifacts.length);
@@ -546,11 +585,13 @@ const generateImage = {
         filename: first.filename,
         sizeBytes: first.sizeBytes,
         downloadUrl: first.downloadUrl,
-        mime: 'image/png',
+        mime: first.mime,
         prompt: enhancedPrompt,
         provider: result.provider,
         model: result.model,
-        frame: directive.frame,
+        frame: format ? aspectRatio : directive.frame,
+        ...(format ? { format: pictureFormats.formatLabel(format) } : {}),
+        ...(documents.length ? { files: documents } : {}),
         requestedImages: count,
         deliveredImages: artifacts.length,
         images: artifacts,
@@ -588,7 +629,7 @@ const editImage = {
       model: { type: 'string', description: 'Optional edit model override (e.g. "gemini-2.5-flash-image", "gpt-image-1"). Omit to use the best configured provider.' },
       target: { type: 'string', description: 'Optional explicit edit target ("el cielo", "los ojos"). Wins over the spoken target; the rest of the image is preserved.' },
       selection: { type: 'object', description: 'Optional rectangular selection: { x, y, width, height } in 0..100 (fractions 0..1 also accepted). Pixels outside it are protected. Invalid selections return an error.' },
-      aspectRatio: { type: 'string', description: 'Optional output frame, only honoured for reframes or when the instruction itself names a frame (square|wide|portrait or 1:1|3:4|16:9|9:16); otherwise the source frame is kept.' },
+      aspectRatio: { type: 'string', description: 'Optional new canvas: a ratio («4:5»), or the exact size in pixels («1280x720») of the place or piece the person names. Omit it to keep the canvas of the picture. For several formats, one call for each.' },
       quality: { type: 'string', enum: ['standard', 'hd', '512px', '1K', '2K', '4K'], description: 'Requested rendering quality; supported output dimensions depend on the selected model.' },
       count: { type: 'integer', minimum: 1, maximum: 5, description: 'Number of variants to edit from the same source (1 to 5).' },
     },
@@ -645,9 +686,16 @@ const editImage = {
       // Scope the provider instruction to the spoken/explicit target and
       // selection so "cambia esto" / "solo los ojos" edits one part and
       // preserves everything else.
-      const reframe = imageDirective.detectFrameOnly(cleanInstruction);
+      const shape = await shapeOf(source.buffer);
+      // The words of the person win: the model may paraphrase them. A canvas that
+      // nobody named only counts as an exact size, for a place the rules do not know.
+      const exactSize = /^\s*\d{2,5}\s*[x×]\s*\d{2,5}\s*$/i.test(String(aspectRatio || '')) ? aspectRatio : null;
+      const format = selection ? null
+        : canvasAsked([ctx.userQuery, cleanInstruction], exactSize, (text) => pictureFormats.readNewFormat(text, shape));
+      const reshapes = Boolean(format && !(shape && pictureFormats.sameShape(format, shape)));
+      const reframe = format && reshapes && !format.redesign ? imageDirective.detectFrameOnly(cleanInstruction) : null;
       const editDirective = reframe
-        ? imageDirective.resolveReframeDirective(cleanInstruction, aspectRatio)
+        ? imageDirective.resolveReframeDirective(cleanInstruction, pictureFormats.nearestRatio(format), format)
         : imageDirective.resolveEditDirective(cleanInstruction, { target, selection });
       // Several inputs whose roles are certain (pinned, history canvas, or
       // ranked on evidence): tell the editor which one is the canvas and
@@ -664,10 +712,6 @@ const editImage = {
         const { _internal: { displayNameOf } } = require('../media/image-canvas-selection');
         emitEvent(ctx, 'tool_output', { tool: 'edit_image', preview: `Lienzo: ${displayNameOf(sources[0], 0)}; material: ${sources.slice(1).map((s, i) => displayNameOf(s, i + 1)).join(', ')}`, partial: true });
       }
-      // A plain edit keeps the source frame: the model's aspectRatio only
-      // counts for reframes, when the user's own words name an orientation,
-      // or when the attachment/history image is adapted into a framed deliverable
-      // («crea un banner con este logo» → 16:9, «quiero el gato como portada de Facebook» → 16:9).
       const isImplicitHistoryContinuation = Boolean(
         sources.length === 1
         && !imageUrl
@@ -677,18 +721,12 @@ const editImage = {
         && freshImageIds === 0
         && editDirective.operation !== 'remove-background'
       );
-      const turnIntent = require('../media/image-turn-intent');
-      // The model may paraphrase the tool instruction: the user's words win.
-      const adaptation = (isImplicitHistoryContinuation && !reframe)
-        ? (turnIntent.detectAdaptationFrame(cleanInstruction) || turnIntent.detectAdaptationFrame(String(ctx.userQuery || ''))) : null;
-      if (adaptation) editDirective.prompt = turnIntent.adaptationPrompt(cleanInstruction, adaptation, { language: imageDirective.pickEditLanguage(cleanInstruction) });
-      const spokenFrame = reframe ? null : imageDirective.detectSpokenImageFrame(cleanInstruction);
-      const deliverableFrame = (reframe || spokenFrame)
-        ? null
-        : (imageDirective.detectReferenceDeliverableFrame(cleanInstruction)
-          || (isImplicitHistoryContinuation ? (adaptation || imageDirective.detectFollowupDeliverableFrame(cleanInstruction)) : null));
-      const wordedFrame = spokenFrame || deliverableFrame;
-      const ratio = reframe ? (aspectRatio || reframe.frame) : (wordedFrame ? (aspectRatio || wordedFrame.frame) : null);
+      // A finished picture on another canvas is composed again; one that only
+      // lends its logo or its subject is material for the new piece.
+      const adapts = reshapes && !reframe && isImplicitHistoryContinuation;
+      if (adapts) editDirective.prompt = require('../media/image-turn-intent').adaptationPrompt(cleanInstruction, format);
+      const size = sizeOf(format) || shape || undefined;
+      const ratio = size ? pictureFormats.nearestRatio(size) : null;
 
       const hasCanEditHook = Object.prototype.hasOwnProperty.call(engine, 'canEditImage')
         && typeof engine.canEditImage === 'function';
@@ -710,7 +748,7 @@ const editImage = {
       // (AGENTS.md §13) and lock continuity via Multimodal Visual DNA + Cumulative State.
       const redraw = async (imageModel) => {
         const { directImagePrompt } = require('../media/image-rag-director');
-        const effectiveRatio = ratio || source.metadata?.aspectRatio || '1:1';
+        const effectiveRatio = format ? ratio : source.metadata?.aspectRatio || ratio;
         const lockedRag = await directImagePrompt({
           prompt: cleanInstruction,
           rawUserPrompt: `${ctx.userQuery || ''} ${cleanInstruction}`.trim(),
@@ -732,11 +770,12 @@ const editImage = {
         });
         ragEditMeta = lockedRag;
         return engine.generateImage({
-          prompt: lockedRag.prompt || cleanInstruction,
+          prompt: [lockedRag.prompt || cleanInstruction, canvasNotes(ctx, engine, format, imageModel)].filter(Boolean).join('\n\n'),
           model: imageModel,
           provider: ctx.imageProvider || undefined,
           failover: false,
           aspectRatio: effectiveRatio,
+          canvas: sizeOf(format),
           quality: ctx.imageQuality || quality || 'hd',
           n: count || 1,
           signal: ctx.callSignal || ctx.signal,
@@ -769,13 +808,13 @@ const editImage = {
         }
         canvas = (reframe || selection) ? await prepareEditCanvas({
           imageBuffer: source.buffer, operation: reframe ? 'reframe' : 'edit',
-          aspectRatio: ratio, selection,
+          aspectRatio: format ? pictureFormats.wholeRatio(format) : ratio, selection,
         }) : null;
       };
       const edit = async (imageModel) => {
         if (!prepared) await prepare();
         return engine.editImage({
-          prompt: editDirective.prompt,
+          prompt: [editDirective.prompt, reshapes && canvasNotes(ctx, engine, format, imageModel)].filter(Boolean).join('\n\n'),
           imageBuffer: canvas?.imageBuffer || source.buffer,
           mimeType: canvas?.mimeType || source.mimeType,
           referenceImages: sources.slice(1).map((image) => ({ buffer: image.buffer, mimeType: image.mimeType })),
@@ -787,17 +826,18 @@ const editImage = {
           n: count || 1,
           failover: false,
           aspectRatio: ratio,
-          canvas: adaptation?.canvas || (canvas ? { width: canvas.width, height: canvas.height } : undefined),
+          canvas: format || !canvas ? size : { width: canvas.width, height: canvas.height },
           signal: ctx.callSignal || ctx.signal,
         });
       };
-      const cutout = cutoutEligible({
+      const converts = sources.length === 1 && !selection && pictureFormats.onlyConverts(ctx.userQuery || cleanInstruction, format, shape);
+      const cutout = !converts && cutoutEligible({
         intent: bgRequest, target, sourceCount: sources.length, count, selection, operation: reframe ? 'reframe' : 'edit',
       })
         ? await cutoutBackground(source.buffer, { signal: ctx.callSignal || ctx.signal })
         : null;
-      const result = cutout
-        ? { ok: true, images: [{ b64: cutout.toString('base64') }] }
+      const result = cutout || converts
+        ? { ok: true, images: [{ b64: (cutout || await upright(source.buffer)).toString('base64') }] }
         : await drawWithActiveModel(ctx, { model, editing: true, background }, (imageModel) => (
           isImplicitHistoryContinuation && drawnHere(source) && !canPixelEdit(imageModel) ? redraw(imageModel) : edit(imageModel)));
 
@@ -811,22 +851,17 @@ const editImage = {
         return { ok: false, error: msg, code: result.code };
       }
 
-      const lineageRatio = ratio || (await require('../media/image-followup-context').aspectRatioFromBuffer(source.buffer)) || null;
+      const lineageRatio = ratio;
       const artifacts = [];
+      const documents = [];
       for (const image of result.images) {
         const raw = Buffer.from(image.b64, 'base64');
-        const buffer = canvas ? await finishEditCanvas(raw, canvas) : raw;
-        const filename = `imagen_editada_${crypto.randomBytes(4).toString('hex')}.png`;
-        const artifact = finalizeArtifact({ filename, buffer, mime: 'image/png', ctx, imageMetadata: {
+        // Without a new format, an edit keeps the canvas of its picture.
+        const buffer = canvas ? await finishEditCanvas(raw, canvas)
+          : format || cutout || converts || !shape ? raw : await fitPicture(raw, { ...shape, exact: false });
+        const lineage = {
           parentFileId: source.fileId || null,
-          referenceFileIds: sources.map((image) => image.fileId).filter(Boolean),
-          rootFileId: source.metadata?.rootFileId || source.fileId,
           version: (Number(source.metadata?.version) || 1) + 1,
-          ...(cutout ? { processing: 'local-cutout', background: 'transparent' } : { model: result.model, provider: result.provider }),
-          aspectRatio: lineageRatio, quality: ctx.imageQuality || quality,
-          ...((ragEditMeta?.visualAnchor || source.metadata?.visualAnchor)
-            ? { visualAnchor: ragEditMeta?.visualAnchor || source.metadata?.visualAnchor }
-            : {}),
           ...((ragEditMeta?.visualDna || source.metadata?.visualDna)
             ? { visualDna: ragEditMeta?.visualDna || source.metadata?.visualDna }
             : {}),
@@ -835,24 +870,28 @@ const editImage = {
             : (Array.isArray(source.metadata?.activeOverrides) && source.metadata.activeOverrides.length
               ? { activeOverrides: source.metadata.activeOverrides }
               : {})),
-        } });
-        artifacts.push(artifact);
-        emitEvent(ctx, 'file_artifact', {
-          artifact: { id: artifact.id, fileId: `artifact:${artifact.id}`, filename: artifact.filename, format: 'png', mime: 'image/png', sizeBytes: artifact.sizeBytes,
-            downloadUrl: artifact.downloadUrl, parentFileId: source.fileId || null, version: (Number(source.metadata?.version) || 1) + 1,
-            model: result.model, provider: result.provider, aspectRatio: lineageRatio, prompt: cleanInstruction,
-            ...((ragEditMeta?.visualDna || source.metadata?.visualDna)
-              ? { visualDna: ragEditMeta?.visualDna || source.metadata?.visualDna }
+          ...(cutout ? { processing: 'local-cutout' } : converts ? { processing: 'local-format' } : { model: result.model, provider: result.provider }),
+          aspectRatio: lineageRatio,
+        };
+        const [artifact, ...others] = await deliverPicture(ctx, {
+          buffer, format,
+          name: `imagen_editada_${crypto.randomBytes(4).toString('hex')}`,
+          metadata: {
+            ...lineage,
+            referenceFileIds: sources.map((image) => image.fileId).filter(Boolean),
+            rootFileId: source.metadata?.rootFileId || source.fileId,
+            ...(cutout ? { background: 'transparent' } : {}),
+            quality: ctx.imageQuality || quality,
+            ...((ragEditMeta?.visualAnchor || source.metadata?.visualAnchor)
+              ? { visualAnchor: ragEditMeta?.visualAnchor || source.metadata?.visualAnchor }
               : {}),
-            ...((Array.isArray(ragEditMeta?.activeOverrides) && ragEditMeta.activeOverrides.length)
-              ? { activeOverrides: ragEditMeta.activeOverrides }
-              : (Array.isArray(source.metadata?.activeOverrides) && source.metadata.activeOverrides.length
-                ? { activeOverrides: source.metadata.activeOverrides }
-                : {})),
           },
+          card: { ...lineage, prompt: cleanInstruction },
         });
+        artifacts.push(artifact);
+        documents.push(...others);
       }
-      if (!cutout) await chargePictures(ctx, result.model, artifacts.length);
+      if (!cutout && !converts) await chargePictures(ctx, result.model, artifacts.length);
       const artifact = artifacts[0];
 
       emitEvent(ctx, 'tool_output', {
@@ -867,7 +906,9 @@ const editImage = {
         filename: artifact.filename,
         sizeBytes: artifact.sizeBytes,
         downloadUrl: artifact.downloadUrl,
-        mime: 'image/png',
+        mime: artifact.mime,
+        ...(format ? { format: pictureFormats.formatLabel(format) } : {}),
+        ...(documents.length ? { files: documents } : {}),
         instruction: cleanInstruction,
         sourceImage: source.source,
         referenceFileIds: sources.map((image) => image.fileId).filter(Boolean),

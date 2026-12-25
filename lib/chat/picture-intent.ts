@@ -63,7 +63,7 @@ export async function readPictureTurn(text: string, turn: PictureTurn): Promise<
   const { messages, repliedId, attachedIds, withFiles } = turn
   const shown = repliedId || attachedIds.length ? "picture" : inView(messages)
   const piece = shown === "picture" || withFiles ? null : shown
-  const doubt = pictureDoubt(text, { inView: shown === "picture" || Boolean(piece) })
+  const doubt = pictureDoubt(text, { inView: shown === "picture" ? "picture" : Boolean(piece) })
   if (!doubt) return null
   const said = await turn.ask()
   if (piece && !said) {

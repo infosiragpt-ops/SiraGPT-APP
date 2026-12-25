@@ -251,7 +251,7 @@ test("an edit started in the library opens the chat of the picture and draws it 
   expect(new URL(page.url()).pathname).toMatch(/^\/agentes/)
   // At the end of the conversation it belongs to, not in the middle of it.
   const top = async (selector: string, hasText?: string) => (await page.locator(selector).filter({ hasText }).first().boundingBox())!.y
-  const order = [await top(".msg--user", "crea unas"), await top("img[alt^=Generated]"), await top(".msg--user", "color morado"), await top("[data-testid=image-generation-frame]")]
+  const order = [await top(".msg--user", "crea unas"), await top('img[src*="/uploads/images/negras.png"]'), await top(".msg--user", "color morado"), await top("[data-testid=image-generation-frame]")]
   expect(order).toEqual([...order].sort((a, b) => a - b))
   expect(drawn).toEqual([expect.objectContaining({ prompt: "las zapatillas de color morado", chatId: CHAT, fileId: "negras", operation: "edit" })])
   answer()

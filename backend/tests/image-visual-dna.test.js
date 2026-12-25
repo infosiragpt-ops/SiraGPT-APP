@@ -184,7 +184,7 @@ test('compileCumulativeVisualState preserves subject + chromatic overrides acros
   });
   assert.equal(turn3.hasNonNaturalSubjectColor, true);
   assert.match(turn3.frontLockPrefix, /#7DD3FC/);
-  assert.match(turn3.frontLockPrefix, /16:9 \(portada de facebook\)/i);
+  assert.match(turn3.frontLockPrefix, /Compose as a clean \(portada de facebook\) layout/i);
   assert.match(turn3.identityLockClause, /mackerel tabby cat/);
 
   // Turn 4: "ahora el gato de color verde esmeralda con gafas" -> replaces sky_blue with emerald_green (#10B981)!

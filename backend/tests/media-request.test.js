@@ -56,7 +56,8 @@ test('a picture described by itself is drawn at once', () => {
   pintame un cuadro al oleo de un barco en tormenta | crea un cartel de se busca con un gato |
   una imagen de una familia feliz en el parque | foto de un auto deportivo rojo en la ciudad |
   crea un icono para una app de comida | crea imagen de un delfín saltando |
-  hazme una imagen con fondo verde de un niño saludando | sorprendeme con una imagen de un paisaje
+  hazme una imagen con fondo verde de un niño saludando | sorprendeme con una imagen de un paisaje |
+  crea un logo en svg | hazme un dibujo de un gato en svg
   `, (phrase) => pictureRequest(phrase).direct)
 })
 
@@ -124,7 +125,7 @@ test('nothing else asks for a picture', () => {
   resuelve el ejercicio, no generes otra imagen | me creaste una imagen que no pedí |
   por qué me diste una imagen | dibuja la curva de oferta y demanda | dibuja un diagrama de flujo |
   dibuja un triángulo rectángulo con catetos 3 y 4 | dibújalo | pinta la celda A1 de amarillo |
-  crea un gato en html y css | crea un logo en svg | crea una imagen en el word |
+  crea un gato en html y css | dame el código svg de un icono | crea un icono svg animado | crea una imagen en el word |
   crea un perro con plastilina paso a paso | haz una copia de la foto | crea un editor de fotos |
   quiero un perro | necesito un carro | haz la imagen más grande | mejora la foto |
   quita el fondo de la imagen | cambia el color del logo | create a dog breed list |
@@ -219,6 +220,15 @@ test('beside a picture, a remark needs no answer about it and an order is always
   each('cuantos gatos hay | ¿qué dice aquí? | cual es la respuesta correcta', (phrase) => doubt(phrase) === 'answer')
   // Without a picture none of these has anything to do with one.
   each('cuantos gatos hay | hazlo por mi | ahora en azul | hazme un chiste', (phrase) => pictureDoubt(phrase, { inView: false }) === null)
+})
+
+test('a format alone is about the picture in view, and says nothing without one', () => {
+  const phrases = 'en 4:5 | en A4 | en 4K | dámela en pdf | ahora vertical | para portada de facebook'.split(' | ')
+  for (const phrase of phrases) {
+    assert.equal(pictureDoubt(phrase, { inView: 'picture' }), 'any', phrase)
+    assert.equal(pictureDoubt(phrase, { inView: false }), null, phrase)
+  }
+  each('dame el informe en pdf | pásalo a word | hazme un resumen en pdf', (phrase) => pictureDoubt(phrase, { inView: 'picture' }) !== 'format')
 })
 
 test('a long laugh or a pasted page is read at once', () => {

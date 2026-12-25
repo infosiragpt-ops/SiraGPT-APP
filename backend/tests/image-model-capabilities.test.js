@@ -72,7 +72,7 @@ test('the picker, the admin listing and the composer share the model-aware provi
   // Every engine call of the composer handler goes through it.
   assert.match(ai, /canEditImage\(\{ model, provider: engineProviderForPick\(\), background \}\)/);
   assert.match(ai, /canEditImage\(\{ model, provider: engineProviderForPick\(\) \}\)/);
-  assert.match(ai, /model, provider: engineProviderForPick\(\), aspectRatio, quality, n: imageCount, background,/);
+  assert.match(ai, /model, provider: engineProviderForPick\(\), aspectRatio: canvas\.aspectRatio, quality, n: [^,]+, background, canvas: canvas\.size,/);
   const admin = fs.readFileSync(path.join(__dirname, '../src/routes/admin.js'), 'utf8');
   assert.match(admin, /const \{ withImageCapabilities \} = require\('\.\.\/services\/media\/image-model-capabilities'\);\s*res\.json\(\{ models: models\.map\(/);
 });

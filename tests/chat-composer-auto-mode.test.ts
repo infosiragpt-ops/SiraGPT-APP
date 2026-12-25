@@ -16,13 +16,10 @@ describe("composer auto mode — deterministic intent → tool chip", () => {
     ]) assert.equal(mode(prompt), "web_search", prompt)
   })
 
-  it("switches on Imágenes for create requests and extracts settings", () => {
+  it("switches on Imágenes for create requests", () => {
     assert.equal(mode("crea una imagen de un gato astronauta"), "image")
     assert.equal(mode("hazme un logo minimalista para una cafetería"), "image")
     assert.equal(mode("genera 3 fotos hiperrealistas de un bosque, formato vertical"), "image")
-    const decision = detectComposerAutoMode("genera 3 fotos hiperrealistas de un bosque, formato vertical")!
-    assert.deepEqual(decision.settings, { imageCount: 3, imageAspectRatio: "9:16", imageQuality: "4K" })
-    assert.equal(detectComposerAutoMode("dibuja un poster horizontal en 4k de una ciudad")!.settings.imageAspectRatio, "16:9")
     assert.equal(mode("make an illustration of a dragon"), "image")
   })
 
@@ -118,8 +115,6 @@ describe("composer auto mode — deterministic intent → tool chip", () => {
   })
 
   it("exposes the settings extractors", () => {
-    assert.equal(__test.extractImageCount("dame cuatro versiones"), 4)
-    assert.equal(__test.extractImageCount("dame 12 imagenes"), 5, "what the server makes at once")
     assert.equal(__test.extractMusicDuration("una pista de 45 segundos"), 45)
     assert.equal(__test.cleanVoicePrompt("Lee este texto: buenas noches a todos"), "buenas noches a todos")
   })

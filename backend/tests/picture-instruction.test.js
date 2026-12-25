@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const sharp = require('sharp');
-const { writePictureInstruction, missingFromPicture } = require('../src/services/media/picture-instruction');
+const { writePictureInstruction, missingFromPicture, takeCanvas } = require('../src/services/media/picture-instruction');
 
 const picture = (width = 2000, height = 1000, color = '#111111') =>
   sharp({ create: { width, height, channels: 3, background: color } }).png().toBuffer();
@@ -21,7 +21,7 @@ const RENDER = 'Rebuild the same black sneakers as a polished 3D render, a solid
 test('the change is worded by a model that sees the picture', async () => {
   const model = says(`Instruction: ${RENDER}\n`);
   const written = await writePictureInstruction({ ask: model.ask, request: 'quiero que estas zapatillas estén en 3d', pictures: [await picture()] });
-  assert.equal(written, RENDER);
+  assert.deepEqual(written, { instruction: RENDER, canvas: null });
   const { text, images } = parts(model.questions[0]);
   assert.equal(text, '<request>\nquiero que estas zapatillas estén en 3d\n</request>');
   assert.deepEqual(await sizeOf(images[0]), { width: 1024, height: 512, format: 'jpeg' });
@@ -51,7 +51,18 @@ test('it knows the new format and that nothing goes behind the subject', async (
   assert.match(text, /drawn on a new canvas: vertical 9:16 \(historia\)\./);
   assert.match(text, /delivered without a background/);
   // Nothing but the format was asked: its own instruction says it.
-  assert.equal(await writePictureInstruction({ ...edit, ask: async () => 'FORMAT.' }), null);
+  assert.equal((await writePictureInstruction({ ...edit, ask: async () => 'FORMAT.' })).instruction, null);
+});
+
+test('the model gives the size of a place that the rules do not know, only when it may', async () => {
+  const edit = { request: 'para la portada de mi Behance', pictures: [await picture(10, 10)], ask: async () => `CANVAS 1400x788\n${RENDER}` };
+  assert.deepEqual(await writePictureInstruction({ ...edit, mayReshape: true }), {
+    instruction: RENDER, canvas: { name: '', width: 1400, height: 788, exact: true },
+  });
+  assert.deepEqual(await writePictureInstruction(edit), { instruction: RENDER, canvas: null });
+
+  assert.deepEqual(takeCanvas('**CANVAS 3:2**\nA photo').canvas, { name: '', width: 3, height: 2, exact: false });
+  for (const reply of ['A photo of a canvas on an easel', 'CANVAS 40x1', 'CANVAS 90000x90000', '', null]) assert.equal(takeCanvas(reply).canvas, null, String(reply));
 });
 
 test('a photo of a phone is looked at the right way up', async () => {
@@ -69,16 +80,16 @@ test('Claude gets the picture in its own format', async () => {
   const create = async (body) => { sent = body; return { content: [{ type: 'text', text: RENDER }] }; };
   const client = createAnthropicStreamingClient({ apiKey: 'key', sdkClient: { messages: { create } } });
   const ask = (question) => shortAnswer({ client, provider: 'Anthropic', model: 'claude', ...question });
-  assert.equal(await writePictureInstruction({ ask, request: 'en 3d', pictures: [await picture(10, 10)] }), RENDER);
+  assert.equal((await writePictureInstruction({ ask, request: 'en 3d', pictures: [await picture(10, 10)] })).instruction, RENDER);
   assert.deepEqual(sent.messages[0].content.map(({ type }) => type), ['text', 'image']);
 });
 
 test('without an answer that can be drawn, nobody words it', async () => {
   const pictures = [await picture(10, 10)];
   for (const reply of [null, '', 'NO', 'No.', 'Claro, aquí está.', '<think>the person wants a render of the same sneakers in the studio']) {
-    assert.equal(await writePictureInstruction({ ask: async () => reply, request: 'en 3d', pictures }), null, String(reply));
+    assert.equal((await writePictureInstruction({ ask: async () => reply, request: 'en 3d', pictures })).instruction, null, String(reply));
   }
-  assert.equal(await writePictureInstruction({ ask: async () => `<think>a render</think>\n${RENDER}`, request: 'en 3d', pictures }), RENDER);
+  assert.equal((await writePictureInstruction({ ask: async () => `<think>a render</think>\n${RENDER}`, request: 'en 3d', pictures })).instruction, RENDER);
 });
 
 test('the result is compared with the original', async () => {

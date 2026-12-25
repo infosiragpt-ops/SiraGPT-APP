@@ -255,7 +255,7 @@ test('resolveEditDirective binds a single reference to its subject on creation p
   assert.match(banner.prompt, /Usa la imagen adjunta como material/);
   assert.match(banner.prompt, /banner \(16:9\)/);
   assert.doesNotMatch(banner.prompt, /conserva su sujeto, identidad, composición y estilo/);
-  assert.match(directive.resolveEditDirective('make a poster like this').prompt, /Use the attached image as material[\s\S]*poster composition \(16:9\)/);
+  assert.match(directive.resolveEditDirective('make a poster like this').prompt, /Use the attached image as material[\s\S]*poster composition \(3:4\)/);
   assert.match(directive.resolveEditDirective('haz una historia con esta foto').prompt, /historia \(9:16\)/);
   // Scoped edits keep their own clause and never get the reference one.
   const scoped = directive.resolveEditDirective('cambia solo los ojos a color verde');
@@ -299,7 +299,7 @@ test('detectReferenceDeliverableFrame: banner / historia / avatar frames, nothin
   assert.deepEqual(directive.detectReferenceDeliverableFrame('crea un banner con este logo'), { frame: '16:9', orientation: 'landscape', deliverable: 'banner' });
   assert.equal(directive.detectReferenceDeliverableFrame('haz una historia con esta foto').frame, '9:16');
   assert.equal(directive.detectReferenceDeliverableFrame('crea un avatar con esta foto').frame, '1:1');
-  assert.equal(directive.detectReferenceDeliverableFrame('make a poster like this').frame, '16:9');
+  assert.equal(directive.detectReferenceDeliverableFrame('make a poster like this').frame, '3:4');
   assert.equal(directive.detectReferenceDeliverableFrame('genera una imagen como esta pero con fondo azul'), null);
   assert.equal(directive.detectReferenceDeliverableFrame('quítale el fondo'), null);
   assert.equal(directive.detectReferenceDeliverableFrame('crea un banner horizontal con este logo').frame, '16:9');

@@ -73,7 +73,7 @@ import { streamingMarkdownBlocks } from '@/lib/markdown-block-split'
 import { repairStreamingTail } from '@/lib/markdown/repair-streaming-tail'
 import { DownloadButtons } from './download-buttons';
 import TableControls from './TableControls';
-import ImageGenerationEffect from './ImageGenerationEffect';
+import ImageGenerationEffect, { IMAGE_FRAME_WIDTH, imageFrame } from './ImageGenerationEffect';
 // import CodePreview from './code-preview';
 import { parseCodeFromContent, hasWebDevelopmentCode, combineWebCode, detectCodeType } from '@/lib/code-detection';
 const ChartComponent = dynamic(() => import('./chart-component'), {
@@ -876,6 +876,7 @@ const GeneratedImageCard = ({
     const [selection, setSelection] = React.useState<{ x: number; y: number; width: number; height: number } | null>(null);
     const artifact = src.match(/\/api\/agent\/artifact\/([a-f0-9]{6,64})(?:[/?#]|$)/i)?.[1];
     const resolvedFileId = file.fileId || (artifact ? `artifact:${artifact}` : file.id);
+    const sized = file.width > 0 && file.height > 0;
 
     const pointFromEvent = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
         const rect = frameRef.current?.getBoundingClientRect();
@@ -952,7 +953,8 @@ const GeneratedImageCard = ({
         <div
             ref={frameRef}
             className={cn(
-                "group/image relative inline-block rounded-xl bg-muted/30 shadow-sm",
+                "group/image relative rounded-xl bg-muted/30 shadow-sm",
+                sized ? "block" : "inline-block",
                 editMode && "cursor-crosshair touch-none ring-2 ring-sky-500/70"
             )}
             onPointerDown={beginSelection}
@@ -961,11 +963,12 @@ const GeneratedImageCard = ({
             onPointerCancel={() => setDragStart(null)}
         >
             <div className="relative overflow-hidden rounded-xl">
-                <NextImage unoptimized width={1024} height={1024}
+                <NextImage unoptimized width={file.width || 1024} height={file.height || 1024}
                     src={src}
-                    alt={`Generated image ${index + 1}`}
+                    alt={file.formatLabel || `Imagen ${index + 1}`}
                     className={cn(
-                        "block w-auto max-w-full h-auto max-h-[250px] sm:max-h-[400px] object-contain transition duration-200",
+                        "block h-auto transition duration-200",
+                        sized ? "w-full" : "w-auto max-w-full max-h-[250px] sm:max-h-[400px] object-contain",
                         editMode ? "select-none opacity-90" : "cursor-pointer hover:opacity-95"
                     )}
                     loading="lazy"
@@ -2925,7 +2928,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
     // File display logic - optimized for images
     const FileDisplay = () => {
         if (picture) {
-            return <ImageGenerationEffect aspectRatio={picture.aspectRatio} count={picture.imageCount} sourceUrl={picture.sourceUrl} />;
+            return <ImageGenerationEffect aspectRatio={picture.aspectRatio} label={picture.label} formats={picture.formats} count={picture.imageCount} sourceUrl={picture.sourceUrl} />;
         }
 
         if (message.role === 'ASSISTANT' && (message.content === '[GENERATING_PPT]' || message.content === '[GENERATING_VECTOR_PPT]')) {
@@ -2954,9 +2957,8 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
         }
 
 
-        return (
-            <>
-                {Array.isArray(parsedFiles) && parsedFiles.length > 0 && message.role === "ASSISTANT" && 
+        const documentCards = (
+                Array.isArray(parsedFiles) && parsedFiles.length > 0 && message.role === "ASSISTANT" &&
                     parsedFiles.some(f => f.type === 'document' && !(f.name && f.name.match(/Thesis_\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.docx/))) && (
                     <div className="mt-3 space-y-3">
                         {parsedFiles
@@ -3003,7 +3005,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                     if (fileNameLower.endsWith('.pdf')) return 'PDF';
                                     if (fileNameLower.endsWith('.docx') || fileNameLower.endsWith('.doc')) return 'Word';
                                     if (isPowerPoint) return 'PowerPoint';
-                                    return 'Documento';
+                                    return sentDocumentKindLabel(fileName, file.mimeType);
                                 };
 
                                 const formatFileSize = (bytes: number) => {
@@ -3086,14 +3088,13 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                             })
                         }
                     </div>
-                )}
-                {/* Image gallery - ASSISTANT-only. USER messages render
-                    their image attachments via the dedicated block below
-                    (which already handles file.path -> backend URL). Running
-                    BOTH for USER caused a duplicate render that surfaced
-                    "Failed to load image" because this branch did not have
-                    the file.path fallback. */}
-                {((message.role === "ASSISTANT" && Array.isArray(parsedFiles) && parsedFiles.length > 0 && parsedFiles.some(isRenderableImageAttachment)) ||
+                )
+        );
+        // Image gallery - ASSISTANT-only. USER messages render their image
+        // attachments via the dedicated block below (which already handles
+        // file.path -> backend URL).
+        const pictures = (
+                ((message.role === "ASSISTANT" && Array.isArray(parsedFiles) && parsedFiles.length > 0 && parsedFiles.some(isRenderableImageAttachment)) ||
                     (message.role === "ASSISTANT" && visibleMessageContent.startsWith('http') &&
                         (visibleMessageContent.includes('oaidalleapiprodscus') || visibleMessageContent.includes('dalle') || visibleMessageContent.includes('/api/images/')))) && (
                         <div className="mt-4 flex flex-wrap items-start gap-3">
@@ -3112,8 +3113,10 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                     }
                                 };
 
+                                const sized = file.width > 0 && file.height > 0;
                                 return (
-                                    <div key={index} className="relative inline-block group/img">
+                                    <figure key={index} className={sized ? IMAGE_FRAME_WIDTH : "max-w-full"} style={sized ? imageFrame(file, file.width) : undefined}>
+                                    <div className="relative group/img">
                                         {imageLoading[`file-${index}`] && (
                                             <div className="absolute inset-0 flex items-center justify-center bg-gray-100 dark:bg-gray-800 rounded-lg">
                                                 <ThinkingStatusLoader state="generando-imagen" hideLabel compact density="glyph" announce={false} />
@@ -3121,7 +3124,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                         )}
                                         {imageError[`file-${index}`] ? (
                                             <div className="bg-gray-100 dark:bg-gray-800 rounded-lg p-4 text-center">
-                                                <p className="text-sm text-gray-500">Failed to load image</p>
+                                                <p className="text-sm text-gray-500">No se pudo cargar la imagen</p>
                                             </div>
                                         ) : (
                                             <>
@@ -3156,6 +3159,8 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                             </>
                                         )}
                                     </div>
+                                    {file.formatLabel && <figcaption className="mt-1.5 truncate px-0.5 text-xs text-muted-foreground">{file.formatLabel}</figcaption>}
+                                    </figure>
                                 );
                             })}
                             {/* Handle direct image URLs in content - don't show base64 or long URLs */}
@@ -3169,7 +3174,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                         )}
                                         {imageError['content-image'] ? (
                                             <div className="bg-gray-100 dark:bg-gray-800 rounded-lg p-4 text-center">
-                                                <p className="text-sm text-gray-500">Failed to load image</p>
+                                                <p className="text-sm text-gray-500">No se pudo cargar la imagen</p>
                                             </div>
                                         ) : (
                                             <NextImage unoptimized width={1024} height={1024}
@@ -3187,7 +3192,15 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                     </div>
                                 )}
                         </div>
-                    )}
+                    )
+        );
+
+        return (
+            <>
+                {/* The PDF of a picture comes after the picture. */}
+                {Array.isArray(parsedFiles) && parsedFiles[0] && isRenderableImageAttachment(parsedFiles[0])
+                    ? <>{pictures}{documentCards}</>
+                    : <>{documentCards}{pictures}</>}
                 {/*
                   * USER-side attachment rendering.
                   *   Images  → rendered inline here (they are visual content,

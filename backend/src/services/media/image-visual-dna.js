@@ -968,7 +968,7 @@ function compileCumulativeVisualState({
   // Deliverable framing adaptation cue (e.g. "como portada de Facebook" -> 16:9 cover banner).
   const deliverableMatch = normalizePlain(currentPrompt).match(FRAMED_DELIVERABLE_ADAPT_RE);
   const deliverableClause = deliverableMatch
-    ? `Compose as a clean ${aspectRatio} (${deliverableMatch[1]}) layout with balanced breathing room around the subject and zero unintended text or UI chrome.`
+    ? `Compose as a clean (${deliverableMatch[1]}) layout with balanced breathing room around the subject and zero unintended text or UI chrome.`
     : '';
 
   let frontLockPrefix = '';

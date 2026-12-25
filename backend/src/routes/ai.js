@@ -76,6 +76,7 @@ const prisma = require('../config/database');
 const { tryConsumePlanQuota, checkPaidTokenCap, recordApiUsage } = require('../services/plan-quota');
 const aiService = require('../services/ai-service');
 const imageEngine = require('../services/media/image-engine');
+const pictureFormats = require('../services/media/picture-format');
 const elevenLabsTts = require('../services/ai/elevenlabs-tts');
 const geminiTts = require('../services/ai/gemini-tts');
 const voiceStudio = require('../services/ai/voicestudio-client');
@@ -11619,15 +11620,6 @@ function normalizeImageAspectRatio(value) {
   return Object.prototype.hasOwnProperty.call(IMAGE_ASPECT_RATIOS, value) ? value : '1:1';
 }
 
-function imageGenerationSizeFor(provider, aspectRatio) {
-  if (provider === "Gemini") return "1024x1024";
-  if (provider === "OpenRouter") return "1024x1024";
-  if (provider === "Fal") return "1024x1024"; // fal.ai uses image_size enum; px size unused
-  if (aspectRatio === '2:3' || aspectRatio === '3:4' || aspectRatio === '9:16') return "1024x1792";
-  if (aspectRatio === '3:2' || aspectRatio === '4:3' || aspectRatio === '16:9') return "1792x1024";
-  return "1024x1024";
-}
-
 function normalizeImageCount(value) {
   const parsed = Number.parseInt(value, 10);
   if (!Number.isFinite(parsed)) return 1;
@@ -11716,7 +11708,8 @@ async function pickImageAuthFallback({ prismaClient, failedProvider, excludeMode
   return candidates[0] || null;
 }
 
-function imageProviderAttemptTimeoutMs() {
+function imageProviderAttemptTimeoutMs(quality) {
+  if (quality === '4K') return 180000;
   const raw = Number(process.env.CHAT_IMAGE_PROVIDER_TIMEOUT_MS || process.env.IMAGE_GEN_PROVIDER_TIMEOUT_MS || 120000);
   if (!Number.isFinite(raw)) return 120000;
   return Math.min(180000, Math.max(5000, raw));
@@ -11731,9 +11724,11 @@ function stripImageDataUrl(value) {
 }
 
 
-function promptWithImageAspectRatio(prompt, aspectRatio, quality = '2K') {
-  const descriptor = IMAGE_ASPECT_RATIOS[aspectRatio]?.prompt || IMAGE_ASPECT_RATIOS['1:1'].prompt;
-  return `${prompt}\n\nImage framing requirement: ${descriptor}. Quality target: ${quality}, crisp professional detail. Keep the main subject safely inside the frame.`;
+function promptWithImageAspectRatio(prompt, aspectRatio, quality = '2K', format = null) {
+  const descriptor = format
+    ? `${pictureFormats.canvasName(format)} composition`
+    : IMAGE_ASPECT_RATIOS[aspectRatio]?.prompt || IMAGE_ASPECT_RATIOS['1:1'].prompt;
+  return `${prompt}\n\nImage framing requirement: ${descriptor}. Quality target: ${quality}, crisp professional detail. Keep the main subject safely inside the frame.${format?.note ? ` ${format.note}` : ''}`;
 }
 
 function publicUploadUrl(pathname) {
@@ -11748,87 +11743,49 @@ function publicUploadUrl(pathname) {
   return publicBase ? `${publicBase}${relative}` : relative;
 }
 
-async function cropImageToAspectRatio(imageBuffer, aspectRatio, canvas = null) {
-  const ratioConfig = IMAGE_ASPECT_RATIOS[normalizeImageAspectRatio(aspectRatio)];
-  const metadata = await sharp(imageBuffer).metadata();
-  const width = metadata.width || 0;
-  const height = metadata.height || 0;
+// Above it, a provider answered something that is not a picture for a chat.
+const LARGEST_PICTURE_BASE64 = 48 * 1024 * 1024;
 
-  if (!width || !height) return imageBuffer;
-
-  const currentRatio = width / height;
-  // A platform canvas («portada de Facebook») only when the model painted it;
-  // a provider limited to 16:9 keeps 16:9 instead of losing a third of the
-  // design to a crop.
-  const canvasRatio = canvas ? canvas.width / canvas.height : 0;
-  const targetRatio = canvasRatio && Math.abs(Math.log(currentRatio / canvasRatio)) < 0.06
-    ? canvasRatio : ratioConfig.width / ratioConfig.height;
-
-  if (Math.abs(currentRatio - targetRatio) < 0.01) {
-    return sharp(imageBuffer).png().toBuffer();
-  }
-
-  let extractWidth = width;
-  let extractHeight = height;
-
-  if (currentRatio > targetRatio) {
-    extractWidth = Math.max(1, Math.round(height * targetRatio));
-  } else {
-    extractHeight = Math.max(1, Math.round(width / targetRatio));
-  }
-
-  const left = Math.max(0, Math.floor((width - extractWidth) / 2));
-  const top = Math.max(0, Math.floor((height - extractHeight) / 2));
-
-  return sharp(imageBuffer)
-    .extract({ left, top, width: extractWidth, height: extractHeight })
-    .png()
-    .toBuffer();
-}
-
-// Helper function to save a base64 encoded image to the filesystem
-async function saveBase64Image(base64Data, userId, prompt, aspectRatio = '1:1', { preservePixels = false, canvas = null } = {}) {
+/**
+ * Save a picture as a file of the person.
+ * @param {string} base64Data
+ * @param {string} aspectRatio  its shape when no format was asked for
+ * @param {{ preservePixels?: boolean, format?: object|null, types?: string[], index?: number }} [as]
+ *   `format`: its exact size (picture-format.js); `types`: the types of file asked for. The chat
+ *   shows the first one that browsers draw; the others, such as a PDF, come beside it as documents.
+ */
+async function saveBase64Image(base64Data, userId, prompt, aspectRatio = '1:1', { preservePixels = false, format = null, types = [], index = 0 } = {}) {
   if (!base64Data) {
     throw new Error('No base64 data provided to save.');
   }
-
-
-  if (base64Data.length > 10 * 1024 * 1024) {
+  if (base64Data.length > LARGEST_PICTURE_BASE64) {
     throw new Error('Generated image is too large');
   }
 
+  const { fitPicture, pictureFiles, pictureName } = require('../services/media/picture-file');
+  const painted = Buffer.from(stripImageDataUrl(base64Data), 'base64');
+  const picture = preservePixels || format
+    ? await sharp(painted).png().toBuffer()
+    : await fitPicture(painted, IMAGE_ASPECT_RATIOS[normalizeImageAspectRatio(aspectRatio)]);
 
   const uploadsDir = path.join(__dirname, '../../uploads/images');
   await fs.mkdir(uploadsDir, { recursive: true });
-
-
-  const timestamp = Date.now();
-  const filename = `generated-${timestamp}-${Math.random().toString(36).substr(2, 9)}.png`;
-  const filepath = path.join(uploadsDir, filename);
-
-
-  const rawImageBuffer = Buffer.from(stripImageDataUrl(base64Data), 'base64');
-  const imageBuffer = preservePixels ? await sharp(rawImageBuffer).png().toBuffer() : await cropImageToAspectRatio(rawImageBuffer, aspectRatio, canvas);
-  const { width, height } = await sharp(imageBuffer).metadata();
-  await fs.writeFile(filepath, imageBuffer);
-
-
-  const imageUrl = publicUploadUrl(`/uploads/images/${filename}`);
-  // Create a file record in the database
-  const newFile = await prisma.file.create({
-    data: {
-      userId: userId,
-      filename: filename,
-      originalName: prompt.substring(0, 100), // Use the prompt as the original name
-      mimeType: 'image/png',
-      size: imageBuffer.length,
-      path: filepath,
-    },
-  });
-
-  console.log("Image saved locally and record created. URL:", imageUrl);
-  return { imageUrl, fileId: newFile.id, width, height };
-
+  const saved = [];
+  for (const file of await pictureFiles(picture, { format, types })) {
+    const name = pictureName({ format, width: file.width, height: file.height, type: file.type, index });
+    const filename = `generated-${Date.now()}-${Math.random().toString(36).slice(2, 11)}.${file.type}`;
+    const filepath = path.join(uploadsDir, filename);
+    await fs.writeFile(filepath, file.buffer);
+    const { id: fileId } = await prisma.file.create({
+      data: {
+        userId, filename, path: filepath, mimeType: file.mimeType, size: file.buffer.length,
+        originalName: saved.length ? name : prompt.substring(0, 100), // the prompt is what a picture is called in the library
+      },
+    });
+    saved.push({ url: publicUploadUrl(`/uploads/images/${filename}`), fileId, name, mimeType: file.mimeType, size: file.buffer.length, width: file.width, height: file.height });
+  }
+  const [shown, ...others] = saved;
+  return { imageUrl: shown.url, ...shown, documents: others.map((file) => ({ type: 'document', ...file })) };
 }
 
 router.post(
@@ -12034,7 +11991,7 @@ router.post(
       };
       const grokImageRequested = isGrokImageModelName(model);
       aspectRatio = normalizeImageAspectRatio(aspectRatio);
-      quality = normalizeImageQuality(quality);
+      quality = normalizeImageQuality(pictureFormats.readQuality(prompt) || quality);
       // Spoken image count ("dame 3 imágenes", "varias fotos") fills the gap
       // only when the caller did not send an explicit imageCount — the
       // picker's explicit value always wins.
@@ -12051,35 +12008,6 @@ router.post(
       const imageCount = rawImageCount === undefined || rawImageCount === null || rawImageCount === ''
         ? normalizeImageCount(spokenImageCount || 1)
         : normalizeImageCount(rawImageCount);
-      // Sync the frame to what the user described in the prompt itself
-      // ("rectangular", "vertical", "para facebook", "9:16"…), overriding the
-      // picker default so the generated image matches the request.
-      // With a picture attached as material, the framed deliverable the words
-      // name («un banner con este logo» → 16:9) beats the visual-type guess
-      // («logo» → 1:1) and the picker default.
-      let editWordedFrame = null;
-      let explicitPromptAspect = null;
-      // A finished design moved to another format («quiero que sea rectángulo
-      // para portada de Facebook»). Never for a marked zone (the canvas is
-      // fixed) or a transparent cut-out.
-      const turnIntent = require('../services/media/image-turn-intent');
-      const adaptation = (operation === 'edit' && !editSelection && !maskDataUrl && !background)
-        ? turnIntent.detectAdaptationFrame(prompt) : null;
-      try {
-        const imageDirective = require('../services/agents/image-directive');
-        const deliverable = (fileId || referenceFileIds?.length)
-          ? imageDirective.detectReferenceDeliverableFrame(prompt)
-          : (hasRecentImage ? imageDirective.detectFollowupDeliverableFrame(prompt) : null);
-        editWordedFrame = (editSelection || maskDataUrl) ? null : (imageDirective.detectSpokenImageFrame(prompt) || deliverable || adaptation);
-        const viewerFrame = requestedOperation === 'reframe' && req.body.aspectRatio;
-        const promptAspect = viewerFrame ? null : (deliverable && deliverable.frame) || (adaptation && adaptation.frame) || require('../services/agents/media-intent').resolveImageAspectRatio(prompt);
-        if (promptAspect) {
-          explicitPromptAspect = normalizeImageAspectRatio(promptAspect);
-          aspectRatio = explicitPromptAspect;
-        }
-      } catch (_) { /* best-effort: keep the picker aspect ratio */ }
-      let imagePrompt = promptWithImageAspectRatio(providerPromptBase, aspectRatio, quality);
-      const requestedImageSize = imageGenerationSizeFor(provider, aspectRatio);
       const userId = req.user.id;
       console.log('userId', userId);
 
@@ -12127,6 +12055,20 @@ router.post(
         operation = 'generate';
         sourceImages = [];
       }
+      // The formats the words ask for: a network, a sheet of paper, pixels, a
+      // ratio («una miniatura para YouTube», «tamaño A4», «en 4:5», «en historia
+      // y portada»). They win over the shape of the picture that is edited. A
+      // marked zone and a cut-out stay on their canvas; the viewer sends its own.
+      const { shapeOf, keepInside } = require('../services/media/picture-file');
+      const currentShape = sourceImages.length ? await shapeOf(sourceImages[0].buffer) : null;
+      const keepsCanvas = Boolean(editSelection || maskDataUrl || background || (requestedOperation === 'reframe' && req.body.aspectRatio));
+      const formats = keepsCanvas ? []
+        : pictureFormats.readFormats(prompt, operation === 'generate' ? pictureFormats.readFormat : (part) => pictureFormats.readNewFormat(part, currentShape));
+      const fileTypes = pictureFormats.readFileTypes(prompt);
+      const fileNote = pictureFormats.fileNote(fileTypes);
+      if (formats.length > 1 && operation === 'reframe') operation = 'edit';
+      const reshapes = (format) => Boolean(format && !(currentShape && pictureFormats.sameShape(format, currentShape)));
+      const converts = (format) => operation !== 'generate' && sourceImages.length === 1 && !keepsCanvas && pictureFormats.onlyConverts(prompt, format, currentShape);
       // Conversational history follow-up on a text-to-image-only model
       // (e.g. FLUX 1.1 Pro, Flux Schnell, Imagen 4, Grok 2 Image, DALL-E 3):
       // keep the user's selected model (AGENTS.md §13) and pivot implicit edit/reframe
@@ -12141,11 +12083,10 @@ router.post(
       const canPivotToVisualDnaReply = Boolean(
         isReplyToImage && !maskDataUrl && !editSelection && !background
       );
-      if (drawnHere(sourceImages[0]) && !modelSupportsPixelEdit && (isImplicitHistoryFollowup || canPivotToVisualDnaReply)) {
+      if (drawnHere(sourceImages[0]) && !(formats.length ? formats : [null]).every(converts) && !modelSupportsPixelEdit && (isImplicitHistoryFollowup || canPivotToVisualDnaReply)) {
         historyAnchorSource = sourceImages[0];
-        if (!explicitPromptAspect && !editWordedFrame && historyAnchorSource?.metadata?.aspectRatio) {
+        if (!formats.length && historyAnchorSource.metadata?.aspectRatio) {
           aspectRatio = normalizeImageAspectRatio(historyAnchorSource.metadata.aspectRatio);
-          imagePrompt = promptWithImageAspectRatio(providerPromptBase, aspectRatio, quality);
         }
         sourceImages = [];
         operation = 'generate';
@@ -12175,31 +12116,25 @@ router.post(
         id: input.id, fileId: input.id, name: input.originalName, filename: input.filename,
         type: input.mimeType, url: publicUploadUrl(`/uploads/${userId}/${input.filename}`),
       }))) : undefined;
-      // Existing composition is the default for an edit. Reframes alone change
-      // the canvas, and the user's own words («hazla vertical», «un banner
-      // con esta foto») override that default.
-      if (operation === 'edit' && sourceImage?.metadata?.aspectRatio && !editWordedFrame) aspectRatio = normalizeImageAspectRatio(sourceImage.metadata.aspectRatio);
       const editCanvas = sourceImage ? await prepareEditCanvas({
-        imageBuffer: sourceImage.buffer, operation, aspectRatio, selection: editSelection, maskDataUrl,
+        imageBuffer: sourceImage.buffer, operation, selection: editSelection, maskDataUrl,
+        aspectRatio: formats.length ? pictureFormats.wholeRatio(formats[0]) : aspectRatio,
       }) : null;
-      // An upload has no stored ratio: the picker default '1:1' used to reach
-      // the editor and finishEditCanvas stretched the square result back.
-      if (operation === 'edit' && !sourceImage?.metadata?.aspectRatio && !editWordedFrame && editCanvas?.sourceWidth && editCanvas?.sourceHeight) {
-        try {
-          const derived = require('../services/media/image-followup-context').nearestAspectRatio(editCanvas.sourceWidth, editCanvas.sourceHeight, Object.keys(IMAGE_ASPECT_RATIOS));
-          if (derived) aspectRatio = normalizeImageAspectRatio(derived);
-        } catch (_) { /* keep the picker ratio */ }
-      }
-
-      // Exact proportions of the result, for models that accept free sizes:
-      // the platform's canvas, the new frame, or the source picture itself.
-      const [ratioWidth, ratioHeight] = String(aspectRatio).split(':').map(Number);
-      const platformCanvas = adaptation?.canvas || (operation === 'generate' ? turnIntent.detectPlatformCanvas(prompt) : null);
-      const targetCanvas = platformCanvas
-        ? { width: platformCanvas.width, height: platformCanvas.height }
-        : (editCanvas && !editWordedFrame
-          ? { width: editCanvas.width, height: editCanvas.height }
-          : { width: ratioWidth || 1, height: ratioHeight || 1 });
+      // What is drawn: one canvas for each format. Without a new one, an edit
+      // keeps the canvas of its picture. `size` has the proportions of the
+      // result, for models that take any; `aspectRatio` is the nearest common one.
+      const canvasFor = (format) => {
+        const size = format || (editCanvas && { width: editCanvas.width, height: editCanvas.height }) || IMAGE_ASPECT_RATIOS[aspectRatio];
+        return {
+          format,
+          reshapes: reshapes(format),
+          size: { width: size.width, height: size.height },
+          aspectRatio: format || (operation === 'edit' && editCanvas) ? pictureFormats.nearestRatio(size) : aspectRatio,
+        };
+      };
+      let canvases = (formats.length ? formats : [null]).map(canvasFor);
+      // What a model that cannot paint those proportions has to know.
+      const safeArea = ({ size }) => keepInside(size, imageEngine.paintedShape({ provider: engineProviderForPick(), model, canvas: size }));
 
       if (ADMIN_MANAGED_IMAGE_MODEL_NAMES.has(model)) {
         await modelSyncService.ensureStaticCatalogModels({ types: ['IMAGE'], maxAgeMs: modelSyncService.STATIC_CATALOG_MEMO_MS });
@@ -12251,168 +12186,255 @@ router.post(
         });
       }
 
+      // What this server makes by itself, without an image model.
       const cutout = (sourceImage && cutoutEligible({
         intent: backgroundRequest, target: editTarget, sourceCount: sourceImages.length, count: imageCount,
         selection: editSelection, mask: maskDataUrl, operation,
       }))
         ? await cutoutBackground(sourceImage.buffer, { signal: requestAbortController.signal })
         : null;
-      if (!cutout && background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background })) {
+      const converted = canvases.some(({ format }) => converts(format)) ? await sharp(sourceImage.buffer).rotate().png().toBuffer() : null;
+      const madeHere = (canvas) => (cutout ? { buffer: cutout, processing: 'local-cutout' }
+        : converts(canvas.format) ? { buffer: converted, processing: 'local-format' } : null);
+      const needsModel = canvases.some((canvas) => !madeHere(canvas));
+      if (needsModel && background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background })) {
         return res.status(400).json({ error: 'El modelo de imagen disponible ahora no puede dejar el fondo transparente.', code: 'E_PARAMS' });
       }
-      if (!cutout && sourceImage && !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) {
+      if (needsModel && sourceImage && !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) {
         return res.status(400).json({ error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.', code: 'image_edit_unsupported' });
       }
 
-      // «quiero que estén en 3d»: a model that sees the picture words the change
-      // for the one that draws. A new format alone and a cutout have their own
-      // instruction.
+      // People ask in a few words. The model they chose words the picture as a
+      // studio would, or the change, looking at what is changed; one that sees
+      // looks at the result before they do. The rules word it without that model.
       const { writePictureInstruction, missingFromPicture } = require('../services/media/picture-instruction');
-      const newFrame = adaptation || editWordedFrame;
-      const rewords = Boolean(req.body.chatModel && sourceImage && operation === 'edit' && backgroundRequest !== 'cutout');
+      const { writePicturePrompts, flawInPicture } = require('../services/media/picture-prompt');
+      const rewords = Boolean(req.body.chatModel && operation !== 'reframe' && needsModel && !historyAnchorSource && backgroundRequest !== 'cutout');
       // Read before a task saves its question, which is not part of what came before it.
       const earlier = rewords
         ? await require('../services/media/chat-pictures').readChat(prisma, { userId, chatId, before: req.body.userMessageId, take: 8 })
         : [];
       let ask = null;
       let written = null;
-      const wordTheChange = async () => {
+      let briefs = [];
+      const wordThePicture = async () => {
+        const chosen = { provider: req.body.chatProvider, model: req.body.chatModel };
         try {
-          ask = await pictureReader(req, { provider: req.body.chatProvider, model: req.body.chatModel, signal: requestAbortController.signal });
-          written = ask && await writePictureInstruction({
-            ask,
+          ask = await pictureReader(req, { ...chosen, signal: requestAbortController.signal });
+          if (sourceImage) {
+            const change = ask && await writePictureInstruction({
+              ask,
+              request: prompt,
+              pictures: sourceImages.map((source) => source.buffer),
+              zone: Number.isFinite(editSelection?.width) ? editSelection : editCanvas?.maskBounds,
+              canvas: canvases.filter((canvas) => canvas.reshapes).map(({ format }) => pictureFormats.canvasName(format)).join('; and also on ') || null,
+              cutOut: background === 'transparent',
+              before: earlier.filter((message) => message.role === 'USER' && message.text).slice(0, 4).map((message) => message.text).reverse(),
+              mayReshape: !formats.length && !keepsCanvas,
+            });
+            written = change?.instruction || null;
+            if (change?.canvas) canvases = [canvasFor(change.canvas)];
+            return;
+          }
+          const writer = await pickedModelRuntime(req, chosen);
+          if (!writer) return;
+          const directed = await writePicturePrompts({
+            ask: (question) => require('../services/ai/short-answer').shortAnswer({ ...writer, ...question, signal: requestAbortController.signal }),
             request: prompt,
-            pictures: sourceImages.map((source) => source.buffer),
-            zone: Number.isFinite(editSelection?.width) ? editSelection : editCanvas?.maskBounds,
-            canvas: newFrame && turnIntent.canvasName(newFrame),
-            cutOut: background === 'transparent',
-            before: earlier.filter((message) => message.role === 'USER' && message.text).slice(0, 4).map((message) => message.text).reverse(),
+            count: canvases.length > 1 ? 1 : imageCount,
+            canvas: formats.length ? pictureFormats.canvasName(formats[0]) : null,
+            note: [formats[0]?.note, fileNote].filter(Boolean).join(' '),
+            before: earlier.filter((message) => message.text).slice(0, 6).reverse(),
+            documents: await documentsForPicture().catch(() => []),
           });
+          briefs = directed.prompts;
+          if (directed.canvas) canvases = [canvasFor(directed.canvas)];
         } catch { /* the rules word it */ }
+      };
+      // «una portada para este informe»: what the document says is the subject.
+      const documentsForPicture = async () => {
+        const ids = documentFileIds?.length ? documentFileIds
+          : require('../services/media/image-rag-director').detectDocumentGroundingCue(prompt) && earlier.find(({ fileNames }) => fileNames.length)?.fileIds;
+        if (!ids) return [];
+        const rows = await prisma.file.findMany({
+          where: { id: { in: ids.slice(0, 3).map(String) }, userId }, select: { originalName: true, extractedText: true },
+        });
+        return rows.filter(({ extractedText }) => extractedText).map(({ originalName, extractedText }) => ({ name: originalName, text: extractedText }));
+      };
+
+      // What is wrong in a picture is drawn once more, when there is time for it.
+      const drawChecked = async ({ draw, instruction, check }) => {
+        const startedAt = Date.now();
+        const result = await draw(instruction, imageProviderAttemptTimeoutMs(quality));
+        if (!check || result.images.length !== 1) return result;
+        const took = Date.now() - startedAt;
+        const wrong = await check(Buffer.from(result.images[0].b64, 'base64')).catch(() => null);
+        const left = __genStartedAt + PICTURE_DEADLINE_MS - 10_000 - Date.now();
+        if (!wrong || left <= took) return result;
+        console.log('[images] the picture is not what was asked for; drawing it once more');
+        return await draw(`${instruction}\n\nA first attempt was not right: ${wrong} This time it has to be plain to see.`, Math.min(imageProviderAttemptTimeoutMs(quality), left))
+          .catch(() => null) || result;
+      };
+      const failed = (result, fallback) => {
+        const err = new Error(result.error || fallback.message);
+        err.code = result.code || fallback.code;
+        err.attempts = result.attempts || [];
+        return err;
       };
 
       let ragMeta = null;
-      const generateSingleImage = async () => {
-        if (cutout) return [{ b64: cutout.toString('base64') }];
-        if (sourceImage) {
-          const imageDirective = require('../services/agents/image-directive');
-          let editPrompt = operation === 'reframe'
-            ? imageDirective.resolveReframeDirective(prompt, aspectRatio).prompt
-            : imageDirective.resolveEditDirective(prompt, {
-              target: typeof editTarget === 'string' ? editTarget : undefined,
-              selection: editSelection,
+      const picturesOf = (canvas, { images, provider: drawnBy, model: drawnWith, substitutedFrom = null, attempts }) => images.map(({ b64 }) => ({
+        b64, canvas, provider: drawnBy, model: drawnWith, substitutedFrom, attempts: attempts || [],
+      }));
+      const changePicture = async (spec) => {
+        const result = await imageEngine.editImage({ ...spec, failover: false, signal: requestAbortController.signal });
+        if (!result.ok || !result.images?.length) throw failed(result, { message: 'Image provider did not return any edited image data.', code: 'image_edit_failed' });
+        return { ...result, provider: fromImageEngineProvider(result.provider, provider), model: result.model || model };
+      };
+      const drawChange = async (canvas) => {
+        const imageDirective = require('../services/agents/image-directive');
+        const turnIntent = require('../services/media/image-turn-intent');
+        const newCanvas = canvas.reshapes ? turnIntent.newCanvas(canvas.format, safeArea(canvas)) : safeArea(canvas);
+        let editPrompt = operation === 'reframe'
+          ? imageDirective.resolveReframeDirective(prompt, canvas.aspectRatio, canvas.format).prompt
+          : imageDirective.resolveEditDirective(prompt, {
+            target: typeof editTarget === 'string' ? editTarget : undefined,
+            selection: editSelection,
+            hasMask: Boolean(maskDataUrl),
+            maskBounds: editCanvas?.maskBounds || null,
+            isReplyToImage,
+          }).prompt;
+        if (written) {
+          editPrompt = [
+            written,
+            `In the person's own words: «${prompt}».`,
+            newCanvas,
+            background && 'Leave the background fully transparent: only the subject, with nothing behind it.',
+            imageDirective.zoneClause({
+              selection: imageDirective.normalizeImageSelection(editSelection).selection,
+              hasMask: Boolean(maskDataUrl),
+              maskBounds: editCanvas?.maskBounds,
+              language: 'en',
+            }).trim(),
+          ].filter(Boolean).join('\n\n');
+        } else if (operation === 'edit' && canvas.reshapes && sourceImages.length === 1) {
+          editPrompt = turnIntent.adaptationPrompt(prompt, canvas.format, safeArea(canvas));
+        } else if (operation === 'edit' && !editCanvas.maskBuffer) {
+          editPrompt = [editPrompt, newCanvas].filter(Boolean).join('\n\n');
+        }
+        // Several inputs whose roles are certain (viewer-chosen canvas,
+        // history canvas, ranked on evidence): name the canvas and the
+        // material for the editor. A coin toss or a composition gets none.
+        if (operation !== 'reframe' && sourceImages.length >= 2) {
+          const { describeInputRoles, isCompositionRequest } = require('../services/media/image-canvas-selection');
+          const origin = sourceImages.canvasOrigin || (requestedOperation && fileId ? 'pinned' : 'upload-order');
+          if (origin !== 'upload-order' && origin !== 'explicit' && !isCompositionRequest(prompt)) {
+            editPrompt = `${editPrompt}${describeInputRoles(sourceImages, { language: imageDirective.pickEditLanguage(prompt) })}`.trim();
+          }
+        }
+        if (operation !== 'reframe') {
+          try {
+            const { directImageEditPrompt } = require('../services/media/image-rag-director');
+            const ragEdit = await directImageEditPrompt({
+              editPrompt,
+              rawInstruction: prompt,
+              sourceImage,
+              aspectRatio: canvas.aspectRatio,
+              userId,
+              chatId,
+              projectId: preValidatedChat?.projectId || undefined,
+              gptId: preValidatedChat?.customGptId || preValidatedChat?.gptId || undefined,
+              prisma,
+              documentFileIds,
+              chatPreValidated: Boolean(preValidatedChat),
               hasMask: Boolean(maskDataUrl),
               maskBounds: editCanvas?.maskBounds || null,
+              hasSelection: Boolean(editSelection),
               isReplyToImage,
-            }).prompt;
-          if (written) {
-            editPrompt = [
-              written,
-              `In the person's own words: «${prompt}».`,
-              newFrame && turnIntent.newCanvas(newFrame),
-              background && 'Leave the background fully transparent: only the subject, with nothing behind it.',
-              imageDirective.zoneClause({
-                selection: imageDirective.normalizeImageSelection(editSelection).selection,
-                hasMask: Boolean(maskDataUrl),
-                maskBounds: editCanvas?.maskBounds,
-                language: 'en',
-              }).trim(),
-            ].filter(Boolean).join('\n\n');
-          } else if (operation === 'edit' && adaptation && sourceImages.length === 1) {
-            editPrompt = turnIntent.adaptationPrompt(prompt, adaptation, { language: imageDirective.pickEditLanguage(prompt) });
-          }
-          // Several inputs whose roles are certain (viewer-chosen canvas,
-          // history canvas, ranked on evidence): name the canvas and the
-          // material for the editor. A coin toss or a composition gets none.
-          if (operation !== 'reframe' && sourceImages.length >= 2) {
-            const { describeInputRoles, isCompositionRequest } = require('../services/media/image-canvas-selection');
-            const origin = sourceImages.canvasOrigin || (requestedOperation && fileId ? 'pinned' : 'upload-order');
-            if (origin !== 'upload-order' && origin !== 'explicit' && !isCompositionRequest(prompt)) {
-              editPrompt = `${editPrompt}${describeInputRoles(sourceImages, { language: imageDirective.pickEditLanguage(prompt) })}`.trim();
-            }
-          }
-          if (operation !== 'reframe') {
-            try {
-              const { directImageEditPrompt } = require('../services/media/image-rag-director');
-              const ragEdit = await directImageEditPrompt({
-                editPrompt,
-                rawInstruction: prompt,
-                sourceImage,
-                aspectRatio,
-                userId,
-                chatId,
-                projectId: preValidatedChat?.projectId || undefined,
-                gptId: preValidatedChat?.customGptId || preValidatedChat?.gptId || undefined,
-                prisma,
-                documentFileIds,
-                chatPreValidated: Boolean(preValidatedChat),
-                hasMask: Boolean(maskDataUrl),
-                maskBounds: editCanvas?.maskBounds || null,
-                hasSelection: Boolean(editSelection),
-                isReplyToImage,
-                complete: Boolean(written),
-              });
-              if (ragEdit && ragEdit.prompt) editPrompt = ragEdit.prompt;
-              ragMeta = ragEdit || null;
-            } catch (_) { /* best-effort: keep base editPrompt */ }
-          }
-          const spec = {
-            prompt: editPrompt,
+              complete: Boolean(written),
+            });
+            if (ragEdit && ragEdit.prompt) editPrompt = ragEdit.prompt;
+            ragMeta = ragEdit || null;
+          } catch (_) { /* best-effort: keep base editPrompt */ }
+        }
+        return picturesOf(canvas, await drawChecked({
+          instruction: editPrompt,
+          draw: (instruction, timeoutMs) => changePicture({
+            prompt: instruction,
             imageBuffer: editCanvas.imageBuffer,
             mimeType: editCanvas.mimeType,
             referenceImages: sourceImages.slice(1).map((source) => ({ buffer: source.buffer, mimeType: source.mimeType })),
             maskBuffer: editCanvas.maskBuffer,
-            model, provider: engineProviderForPick(), aspectRatio, quality, n: imageCount, background, canvas: targetCanvas,
-            failover: false,
-            signal: requestAbortController.signal,
-            timeoutMs: imageProviderAttemptTimeoutMs(),
-          };
-          const startedAt = Date.now();
-          let result = await imageEngine.editImage(spec);
-          if (!result.ok || !result.images?.length) {
-            const err = new Error(result.error || 'Image provider did not return any edited image data.');
-            err.code = result.code || 'image_edit_failed';
-            err.attempts = result.attempts || [];
-            throw err;
-          }
-          // It looks at the result too. A change that is not there is asked for
-          // once more, when there is time for another picture.
-          if (written && result.images.length === 1 && !editCanvas.maskBuffer && !background) {
-            const took = Date.now() - startedAt;
-            const missing = await missingFromPicture({
-              ask, request: prompt, original: sourceImage.buffer, result: Buffer.from(result.images[0].b64, 'base64'),
-            }).catch(() => null);
-            const left = __genStartedAt + PICTURE_DEADLINE_MS - 10_000 - Date.now();
-            if (missing && left > took) {
-              console.log('[images] the change is not in the picture; drawing it once more');
-              const again = await imageEngine.editImage({
-                ...spec,
-                prompt: `${editPrompt}\n\nA first attempt left this undone: ${missing} This time it has to be plain to see.`,
-                timeoutMs: Math.min(spec.timeoutMs, left),
-              }).catch(() => null);
-              if (again?.ok && again.images?.length) result = again;
-            }
-          }
-          const actualProvider = fromImageEngineProvider(result.provider, provider);
-          return result.images.map((img) => ({
-            b64: img.b64,
-            provider: actualProvider,
-            model: result.model || model,
-            attempts: result.attempts || [],
-          }));
+            model, provider: engineProviderForPick(), aspectRatio: canvas.aspectRatio, quality, n: canvases.length > 1 ? 1 : imageCount, background, canvas: canvas.size,
+            timeoutMs,
+          }),
+          check: written && !editCanvas.maskBuffer && !background
+            ? (drawn) => missingFromPicture({ ask, request: prompt, original: sourceImage.buffer, result: drawn }) : null,
+        }));
+      };
+
+      const paint = async (canvas, instruction, n, timeoutMs) => {
+        const spec = {
+          prompt: instruction, aspectRatio: canvas.aspectRatio, canvas: canvas.size, quality, n,
+          signal: requestAbortController.signal, timeoutMs, failover: false,
+        };
+        const result = await imageEngine.generateImage({
+          ...spec, provider: engineProviderForPick(),
+          model: isGrokImageModelName(model) ? model.replace(/^(?:x-ai|xai)\//i, '') : model,
+        });
+        if (result.ok && result.images?.length) {
+          return { ...result, provider: fromImageEngineProvider(result.provider, provider), model: isGrokImageModelName(model) ? model : result.model || model };
         }
-        let directedImagePrompt = imagePrompt;
+        if (isImageAuthFailure(result) && imageAuthFallbackEnabled() && !requestAbortController.signal.aborted) {
+          try {
+            const alt = await pickImageAuthFallback({ prismaClient: prisma, failedProvider: engineProviderForPick(), excludeModel: model });
+            const retry = alt && await imageEngine.generateImage({ ...spec, model: alt.engineModel, provider: alt.engineProvider });
+            if (alt) console.warn(`[images] auth failure on ${provider}/${model}; ${retry.ok ? 'rendered with' : 'fallback also failed on'} ${alt.provider}/${alt.name}`);
+            if (retry?.ok && retry.images?.length) {
+              return {
+                ...retry, provider: fromImageEngineProvider(retry.provider, alt.provider), model: alt.name, substitutedFrom: { model, provider },
+                attempts: [...(result.attempts || []), ...(retry.attempts || [])],
+              };
+            }
+          } catch (fallbackErr) {
+            console.warn('[images] auth fallback failed:', fallbackErr && fallbackErr.message);
+          }
+        }
+        throw failed(result, { message: 'Image provider did not return any image data.', code: 'image_generation_failed' });
+      };
+      const allThatWork = async (jobs) => {
+        const settled = await Promise.allSettled(jobs);
+        const made = settled.flatMap(({ value }) => value || []);
+        if (made.length) return made;
+        throw settled[0].reason;
+      };
+      const drawNew = async (canvas) => {
+        if (briefs.length) {
+          const { neutralizeNamedArtistImitation } = require('../services/media/image-rag-director');
+          const ideas = Array.from({ length: canvases.length > 1 ? 1 : imageCount }, (_, index) => briefs[index % briefs.length]);
+          return allThatWork(ideas.map(async (brief) => picturesOf(canvas, await drawChecked({
+            instruction: neutralizeNamedArtistImitation([
+              brief,
+              `What the person asked for, to be fulfilled and not written in the picture: «${prompt}».`,
+              [`Canvas: ${pictureFormats.canvasName(canvas.format || canvas.size)}.`, canvas.format?.note, safeArea(canvas), fileNote].filter(Boolean).join(' '),
+            ].join('\n\n')).prompt,
+            draw: (instruction, timeoutMs) => paint(canvas, instruction, 1, timeoutMs),
+            check: ask && ((result) => flawInPicture({ ask, request: prompt, result })),
+          }))));
+        }
+        const framedPrompt = [promptWithImageAspectRatio(providerPromptBase, canvas.aspectRatio, quality, canvas.format), safeArea(canvas), fileNote].filter(Boolean).join(' ');
+        let directedImagePrompt = framedPrompt;
         try {
           const imageDirective = require('../services/agents/image-directive');
           const { directImagePrompt } = require('../services/media/image-rag-director');
           const detectedType = imageDirective.detectImageType(prompt);
           const detectedStyle = imageDirective.detectImageStyle(prompt);
           const ragResult = await directImagePrompt({
-            prompt: imagePrompt,
+            prompt: framedPrompt,
             rawUserPrompt: prompt,
             style: detectedStyle || undefined,
             imageType: detectedType ? detectedType.type : undefined,
-            aspectRatio,
+            aspectRatio: canvas.aspectRatio,
             quality,
             model,
             count: imageCount,
@@ -12428,68 +12450,41 @@ router.post(
           });
           if (ragResult && ragResult.prompt) directedImagePrompt = ragResult.prompt;
           ragMeta = ragResult || null;
-        } catch (_) { /* best-effort: keep base imagePrompt */ }
-        let result = await imageEngine.generateImage({
-          prompt: directedImagePrompt,
-          model: isGrokImageModelName(model) ? model.replace(/^(?:x-ai|xai)\//i, '') : model,
-          provider: engineProviderForPick(),
-          aspectRatio,
-          canvas: targetCanvas,
-          quality,
-          n: imageCount,
-          signal: requestAbortController.signal,
-          timeoutMs: imageProviderAttemptTimeoutMs(),
-          failover: false,
-        });
-        let substitutedFrom = null;
-        if ((!result.ok || !result.images?.length) && isImageAuthFailure(result) && imageAuthFallbackEnabled() && !requestAbortController.signal.aborted) {
+        } catch (_) { /* best-effort: keep the plain prompt */ }
+        return picturesOf(canvas, await paint(canvas, directedImagePrompt, canvases.length > 1 ? 1 : imageCount, imageProviderAttemptTimeoutMs(quality)));
+      };
+
+      const drawOn = async (canvas) => {
+        const here = madeHere(canvas);
+        if (here) return [{ b64: here.buffer.toString('base64'), canvas, processing: here.processing }];
+        return sourceImage ? drawChange(canvas) : drawNew(canvas);
+      };
+      const drawEveryFormat = async () => {
+        const [first, ...others] = canvases;
+        if (!others.length) return drawOn(first);
+        if (sourceImage || !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) return allThatWork(canvases.map(drawOn));
+        // One design in several formats: the others are made from the first.
+        const [master] = await drawOn(first);
+        const { adaptationPrompt, companionPrompt } = require('../services/media/image-turn-intent');
+        const made = await Promise.all(others.map(async (canvas) => {
+          const wording = canvas.format.redesign && canvas.format.name !== first.format.name ? companionPrompt : adaptationPrompt;
           try {
-            const alt = await pickImageAuthFallback({ prismaClient: prisma, failedProvider: engineProviderForPick(), excludeModel: model });
-            if (alt) {
-              const retry = await imageEngine.generateImage({
-                prompt: directedImagePrompt,
-                model: alt.engineModel,
-                provider: alt.engineProvider,
-                aspectRatio,
-                quality,
-                n: imageCount,
-                signal: requestAbortController.signal,
-                timeoutMs: imageProviderAttemptTimeoutMs(),
-                failover: false,
-              });
-              console.warn(`[images] auth failure on ${provider}/${model}; ${retry.ok ? 'rendered with' : 'fallback also failed on'} ${alt.provider}/${alt.name}`);
-              if (retry.ok && retry.images?.length) {
-                substitutedFrom = { model, provider };
-                result = { ...retry, attempts: [...(result.attempts || []), ...(retry.attempts || [])] };
-                model = alt.name;
-                provider = alt.provider;
-              }
-            }
-          } catch (fallbackErr) {
-            console.warn('[images] auth fallback failed:', fallbackErr && fallbackErr.message);
-          }
-        }
-        if (!result.ok || !result.images?.length) {
-          const err = new Error(result.error || 'Image provider did not return any image data.');
-          err.code = result.code || 'image_generation_failed';
-          err.attempts = result.attempts || [];
-          throw err;
-        }
-        const actualProvider = fromImageEngineProvider(result.provider, provider);
-        return result.images.map((img) => ({
-          b64: img.b64,
-          provider: actualProvider,
-          model: substitutedFrom ? model : (isGrokImageModelName(model) ? model : result.model || model),
-          substitutedFrom,
-          attempts: result.attempts || [],
+            return picturesOf(canvas, await changePicture({
+              prompt: wording(prompt, canvas.format, safeArea(canvas)),
+              imageBuffer: Buffer.from(master.b64, 'base64'), mimeType: 'image/png',
+              model, provider: engineProviderForPick(), aspectRatio: canvas.aspectRatio, quality, n: 1, canvas: canvas.size,
+              timeoutMs: imageProviderAttemptTimeoutMs(quality),
+            }));
+          } catch { return drawOn(canvas).catch(() => []); }
         }));
+        return [master, ...made.flat()];
       };
 
       // An account without credit or a rejected key ends that model's turn, not
       // the person's: nobody chose it, so the next active one draws.
       const generateWithActiveModel = async () => {
         for (;;) {
-          try { return await generateSingleImage(); } catch (error) {
+          try { return await drawEveryFormat(); } catch (error) {
             const next = !imageModelNamed && !requestAbortController.signal.aborted
               && await imageModels.nextImageModel({ model, provider }, error, { ...imageModelNeeds, editing: Boolean(sourceImage) });
             if (!next) throw error;
@@ -12502,17 +12497,18 @@ router.post(
       };
 
       const makeImages = async () => {
-        if (rewords) await wordTheChange();
-        const imageResults = (await generateWithActiveModel()).flat().filter((item) => item && (item.b64 || typeof item === 'string'));
+        if (rewords) await wordThePicture();
+        const imageResults = (await generateWithActiveModel()).filter(({ b64 }) => b64);
         if (!imageResults.length) {
           throw new Error('Image provider did not return any image data.');
         }
         // A blank picture is a failed generation for the user even though the
         // provider answered: «Fallos de respuesta» records it off the response
         // path (never delays or changes what the user receives).
-        if (!cutout) turnFailures.recordBlankImagesIfAny(req, imageResults, {
-          provider: imageResults[0].provider || provider,
-          model: imageResults[0].model || model,
+        const drawn = imageResults.filter(({ processing }) => !processing);
+        if (drawn.length) turnFailures.recordBlankImagesIfAny(req, drawn, {
+          provider: drawn[0].provider || provider,
+          model: drawn[0].model || model,
           prompt,
           chatId,
           startedAt: __genStartedAt,
@@ -12522,21 +12518,30 @@ router.post(
 
       const saveImages = async (imageResults) => {
         const lineageSource = sourceImage || historyAnchorSource || null;
-        const shouldFinishCanvas = Boolean(
-          editCanvas && (operation === 'reframe' || editSelection || maskDataUrl || !editWordedFrame)
-        );
         const generatedFiles = [];
+        const documents = [];
         for (let index = 0; index < imageResults.length; index += 1) {
-          const imageResult = typeof imageResults[index] === 'string'
-            ? { b64: imageResults[index], provider, model }
-            : imageResults[index];
-          const persistedB64 = shouldFinishCanvas && !cutout
+          const imageResult = imageResults[index];
+          const { canvas, processing } = imageResult;
+          const { format } = canvas;
+          const label = [pictureFormats.formatLabel(format), pictureFormats.replacedFiles(prompt)].filter(Boolean).join(' · ');
+          const shouldFinishCanvas = Boolean(
+            editCanvas && !processing && (operation === 'reframe' || editSelection || maskDataUrl || !format)
+          );
+          const persistedB64 = shouldFinishCanvas
             ? (await finishEditCanvas(Buffer.from(imageResult.b64, 'base64'), editCanvas)).toString('base64')
             : imageResult.b64;
-          const { imageUrl, fileId: newFileId, width, height } = await saveBase64Image(persistedB64, userId, prompt, aspectRatio, { preservePixels: Boolean(cutout) || shouldFinishCanvas, canvas: platformCanvas ? targetCanvas : null });
+          const saved = await saveBase64Image(persistedB64, userId, prompt, canvas.aspectRatio, {
+            preservePixels: Boolean(processing) || shouldFinishCanvas, format, types: fileTypes, index: canvases.length > 1 ? 0 : index,
+          });
+          const { imageUrl, fileId: newFileId, width, height } = saved;
+          documents.push(...(saved.documents || []));
           generatedFiles.push({
             type: 'image',
             url: imageUrl,
+            name: saved.name,
+            mimeType: saved.mimeType,
+            ...(label ? { formatLabel: label } : {}),
             prompt,
             fileId: newFileId,
             parentFileId: lineageSource?.fileId || null,
@@ -12546,11 +12551,11 @@ router.post(
             rootFileId: lineageSource?.metadata?.rootFileId || lineageSource?.fileId || newFileId,
             version: lineageSource ? (Number(lineageSource.metadata?.version) || 1) + 1 : 1,
             operation, width, height,
-            aspectRatio,
+            aspectRatio: canvas.aspectRatio,
             index: index + 1,
             count: imageResults.length,
             substitutedFrom: imageResult.substitutedFrom || null,
-            ...(cutout ? { processing: 'local-cutout' } : {
+            ...(processing ? { processing } : {
               model: imageResult.model || model,
               provider: imageResult.provider || provider,
             }),
@@ -12574,9 +12579,10 @@ router.post(
             ...(ragMeta?.grounded ? { ragGrounded: true } : {}),
           });
         }
-        return generatedFiles;
+        return [...generatedFiles, ...documents];
       };
 
+      const pictureTokens = (files) => 1000 * files.filter(({ type, processing }) => type === 'image' && !processing).length;
       const asked = req.body.userText || prompt;
       if (asTask) {
         return await startDirectTask(req, res, {
@@ -12589,7 +12595,7 @@ router.post(
           model,
           maxRuntimeMs: PICTURE_DEADLINE_MS,
           metadata: { picture: pictureCard({
-            body: req.body, canvas: targetCanvas, count: imageCount, source: sourceImage, userId,
+            body: req.body, canvases, count: imageCount, source: sourceImage, userId,
             zone: editSelection || (maskDataUrl && editCanvas.maskBounds),
           }) },
           prepare: async () => ({ files: userMessageFiles, fileIds: uploadedReferences.map((source) => String(source.fileId)) }),
@@ -12600,7 +12606,7 @@ router.post(
             const made = await makeImages();
             signal.throwIfAborted();
             const files = await saveImages(made);
-            return { reply: files[0].url, files, tokens: cutout ? 0 : 1000 * files.length };
+            return { reply: files[0].url, files, tokens: pictureTokens(files) };
           },
           explain: (error) => {
             const { code, message } = failureOf(error);
@@ -12695,7 +12701,7 @@ router.post(
 
       const generatedFiles = await saveImages(imageResults);
       const primaryImageUrl = generatedFiles[0].url;
-      const imageTokens = cutout ? 0 : 1000 * generatedFiles.length;
+      const imageTokens = pictureTokens(generatedFiles);
 
       let messageId = null;
       if (chatId && preValidatedChat) {
@@ -12733,7 +12739,7 @@ router.post(
 
       // ✅ Track usage (single source of truth: plan-quota.js)
       const usageModel = generatedFiles[0]?.model || model;
-      const updatedUser = cutout ? req.user : await recordApiUsage({ prisma, userId, model: usageModel, tokens: imageTokens });
+      const updatedUser = !imageTokens ? req.user : await recordApiUsage({ prisma, userId, model: usageModel, tokens: imageTokens });
 
       // Headers ya enviados arriba para sobrevivir al proxy; cerramos
       // con el payload JSON real (los espacios de heartbeat al inicio
@@ -12747,10 +12753,10 @@ router.post(
         res.end(JSON.stringify({
           imageUrl: primaryImageUrl,
           files: generatedFiles, messageId, chatId,
-          imageUrls: generatedFiles.map((file) => file.url),
-          aspectRatio,
+          imageUrls: generatedFiles.filter(({ type }) => type === 'image').map((file) => file.url),
+          aspectRatio: canvases[0].aspectRatio,
           quality,
-          imageCount: generatedFiles.length,
+          imageCount: generatedFiles.filter(({ type }) => type === 'image').length,
           tokens: imageTokens,
           usage: usagePayloadFor(updatedUser)
         }));

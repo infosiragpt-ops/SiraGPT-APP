@@ -15,6 +15,12 @@ const os = require('os');
 const SERVICE_DIR = path.resolve(__dirname, '../src/services');
 const AGENTS_DIR = path.resolve(__dirname, '../src/services/agents');
 
+// A real 8 × 8 picture of one colour, as a provider returns it.
+const PICTURES = {
+  drawn: 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEklEQVQImWM4Y8yAFWEXHbQSABw/P8HH6Go5AAAAAElFTkSuQmCC',
+  edited: 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWNgcDmDHQ0tCQBfTkQBxDJHvwAAAABJRU5ErkJggg==',
+};
+
 // Stub openai first
 require.cache[require.resolve('openai')] = {
   exports: class FakeOpenAI {
@@ -38,14 +44,14 @@ require.cache[require.resolve(path.join(SERVICE_DIR, 'media/image-engine'))] = {
   exports: {
     generateImage: async () => ({
       ok: true,
-      images: [{ b64: Buffer.from('fake-image-bytes').toString('base64'), mime: 'image/png' }],
+      images: [{ b64: PICTURES.drawn, mime: 'image/png' }],
       provider: 'openai',
       model: 'gpt-image-2',
       attempts: [{ provider: 'openai', model: 'gpt-image-2', ok: true }],
     }),
     editImage: async () => ({
       ok: true,
-      images: [{ b64: Buffer.from('fake-edited-bytes').toString('base64'), mime: 'image/png' }],
+      images: [{ b64: PICTURES.edited, mime: 'image/png' }],
       provider: 'gemini',
       model: 'gemini-2.5-flash-image',
       attempts: [{ provider: 'gemini', model: 'gemini-2.5-flash-image', ok: true }],
@@ -4263,9 +4269,11 @@ test('edit_image: all explicit references reach the pinned editor and stay in ar
   const originalEdit = engine.editImage;
   const captured = [];
   const records = {};
-  for (const id of ['subject', 'palette', 'logo']) {
+  const pixels = {};
+  for (const [id, color] of [['subject', '#cc3300'], ['palette', '#22aa55'], ['logo', '#0044cc']]) {
     const filePath = path.join(ARTIFACT_DIR, `ref-${id}.png`);
-    fs.writeFileSync(filePath, `pixels-${id}`);
+    pixels[id] = await require('sharp')({ create: { width: 12, height: 8, channels: 3, background: color } }).png().toBuffer();
+    fs.writeFileSync(filePath, pixels[id]);
     records[id] = { id, path: filePath, filename: `${id}.png`, mimeType: 'image/png' };
   }
   const prisma = {
@@ -4281,8 +4289,11 @@ test('edit_image: all explicit references reach the pinned editor and stay in ar
     }, fakeCtx({ prisma, imageModel: 'selected-model', imageProvider: 'selected-provider' }));
     assert.equal(result.ok, true, result.error);
     assert.equal(captured.length, 1);
-    assert.equal(captured[0].imageBuffer.toString(), 'pixels-subject');
-    assert.deepEqual(captured[0].referenceImages.map((image) => image.buffer.toString()), ['pixels-palette', 'pixels-logo']);
+    assert.deepEqual(captured[0].imageBuffer, pixels.subject);
+    assert.deepEqual(captured[0].referenceImages.map((image) => image.buffer), [pixels.palette, pixels.logo]);
+    // Without a new format, the result keeps the canvas of the picture.
+    assert.deepEqual(captured[0].canvas, { width: 12, height: 8 });
+    assert.deepEqual([result.images[0].width, result.images[0].height], [8, 5]);
     assert.equal(captured[0].model, 'selected-model');
     assert.equal(captured[0].provider, 'selected-provider');
     assert.deepEqual(result.referenceFileIds, ['subject', 'palette', 'logo']);
@@ -4293,4 +4304,67 @@ test('edit_image: all explicit references reach the pinned editor and stay in ar
     assert.equal(missing.code, 'image_source_required');
     assert.equal(captured.length, 1);
   } finally { engine.editImage = originalEdit; }
+});
+
+/** The tool over a picture of the chat, with what each engine call was asked for. */
+async function drawing(name, args, { ctx = {}, size = [1024, 1024] } = {}) {
+  const engine = require(path.join(SERVICE_DIR, 'media/image-engine'));
+  const saved = { ...engine };
+  const calls = { generate: [], edit: [] };
+  const [width, height] = size;
+  const file = path.join(ARTIFACT_DIR, `source-${width}x${height}.png`);
+  fs.writeFileSync(file, await require('sharp')({ create: { width, height, channels: 3, background: '#cc3300' } }).png().toBuffer());
+  const prisma = {
+    chat: { findFirst: async () => ({ id: 'test-chat' }) },
+    message: { findMany: async () => [] },
+    file: { findFirst: async () => ({ id: 'photo', path: file, filename: 'photo.png', mimeType: 'image/png' }) },
+  };
+  engine.generateImage = async (spec) => { calls.generate.push(spec); return saved.generateImage(spec); };
+  engine.editImage = async (spec) => { calls.edit.push(spec); return saved.editImage(spec); };
+  const context = fakeCtx({ prisma, ...ctx });
+  try {
+    const result = await tool(name).execute(args, context);
+    const files = context._events.filter(({ type }) => type === 'file_artifact').map(({ artifact }) => artifact);
+    return { result, calls, files };
+  } finally { Object.assign(engine, saved); }
+}
+
+test('generate_image: the format is the one that the person named, with its files', async () => {
+  const { result, calls, files } = await drawing('generate_image', { prompt: 'a cat on a sofa', aspectRatio: '1:1' }, {
+    ctx: { userQuery: 'escribe un guion y crea la miniatura para YouTube de un gato, en jpg y pdf' },
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(calls.generate[0].canvas, { width: 1280, height: 720 });
+  assert.match(calls.generate[0].prompt, /bottom-right corner has no words/);
+  assert.deepEqual(files.map(({ format, width, height, formatLabel }) => [format, width, height, formatLabel]), [
+    ['jpg', 1280, 720, 'miniatura de YouTube · 1280 × 720'], ['pdf', undefined, undefined, undefined],
+  ]);
+});
+
+test('generate_image: with several formats, each call draws the one that the model names', async () => {
+  const userQuery = 'crea un cuento y su imagen para historia y para portada de Facebook';
+  for (const [aspectRatio, canvas] of [['9:16', { width: 1080, height: 1920 }], ['16:9', { width: 1640, height: 624 }]]) {
+    const { calls } = await drawing('generate_image', { prompt: 'a fox in the snow', aspectRatio }, { ctx: { userQuery } });
+    assert.deepEqual(calls.generate[0].canvas, canvas, aspectRatio);
+  }
+});
+
+test('generate_image: a brief of the model is painted as it wrote it', async () => {
+  const brief = `Photorealistic portrait of a fox in the snow, ${Array.from({ length: 45 }, (_, index) => `detail${index}`).join(' ')}.`;
+  const { calls } = await drawing('generate_image', { prompt: brief }, { ctx: { userQuery: 'ilustra el cuento' } });
+  assert.ok(calls.generate[0].prompt.startsWith(brief), calls.generate[0].prompt.slice(0, 120));
+});
+
+test('edit_image: another file of the same picture is made without a model', async () => {
+  const { result, calls, files } = await drawing('edit_image', { instruction: 'dámela en pdf', fileId: 'photo' }, { ctx: { userQuery: 'dámela en pdf' } });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual([calls.generate.length, calls.edit.length], [0, 0]);
+  assert.deepEqual(files.map(({ format }) => format), ['png', 'pdf']);
+});
+
+test('edit_image: a new format reaches the editor and is delivered with its pixels', async () => {
+  const { result, calls, files } = await drawing('edit_image', { instruction: 'que sea una historia de Instagram', fileId: 'photo' }, { ctx: { userQuery: 'que sea una historia de Instagram' } });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(calls.edit[0].canvas, { width: 1080, height: 1920 });
+  assert.deepEqual([files[0].width, files[0].height, files[0].formatLabel], [1080, 1920, 'historia de Instagram · 1080 × 1920']);
 });

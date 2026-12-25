@@ -1,21 +1,8 @@
 import React from 'react'
 import { render, screen } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import ImageGenerationEffect from '@/components/ImageGenerationEffect'
-
-vi.mock('framer-motion', () => ({
-  motion: new Proxy({}, {
-    get: (_target, tag: string) => {
-      return ({ children, animate: _animate, transition: _transition, ...props }: any) =>
-        React.createElement(tag, props, children)
-    },
-  }),
-}))
-
-vi.mock('lucide-react', () => ({
-  Sparkles: (props: any) => <svg data-testid="sparkles-icon" {...props} />,
-}))
 
 describe('ImageGenerationEffect', () => {
   it.each([
@@ -33,7 +20,7 @@ describe('ImageGenerationEffect', () => {
     expect(frame).toHaveStyle({ aspectRatio: cssRatio })
     expect(frame.style.getPropertyValue('--image-loader-width')).toBe(desktopWidth)
     expect(frame.style.getPropertyValue('--image-loader-width-mobile')).toBe(mobileWidth)
-    expect(frame).toHaveTextContent(`Generando·${aspectRatio}`)
+    expect(frame).toHaveTextContent(/^Creandoimagen 1 de 1$/)
   })
 
   it('takes the shape of the picture being edited and grows over it', () => {
@@ -50,5 +37,16 @@ describe('ImageGenerationEffect', () => {
     render(<ImageGenerationEffect aspectRatio="1:1" count={3} />)
 
     expect(screen.getAllByTestId('image-generation-frame')).toHaveLength(3)
+  })
+
+  it('shows every format of a request with its own shape and name', () => {
+    render(<ImageGenerationEffect
+      aspectRatio="1080:1920"
+      count={2}
+      formats={[{ aspectRatio: '1080:1920', label: 'historia · 1080 × 1920' }, { aspectRatio: '1280:720', label: 'miniatura de YouTube · 1280 × 720' }]}
+    />)
+    const frames = screen.getAllByTestId('image-generation-frame')
+    expect(frames.map((frame) => frame.style.aspectRatio)).toEqual(['1080 / 1920', '1280 / 720'])
+    expect(frames[1]).toHaveTextContent('Creando · miniatura de YouTube · 1280 × 720')
   })
 })

@@ -1,9 +1,10 @@
 import { normalizeBackendAssetUrl } from "@/lib/attachment-url"
 import { cardInProgress } from "@/lib/chat/cloud-task"
-import { imageSettingsFromText } from "@/lib/chat/composer-auto-mode"
 import { turnMetadata } from "@/lib/chat/linked-prompts"
 import { imageAssetsFromMessages, type PictureTarget, type WorkspaceImage } from "@/lib/image-workspace"
 import type { PictureVerdict } from "@/lib/api"
+import { pictureCount } from "../../backend/src/services/media/media-request"
+import { formatLabel, readFormat, readFormats, readNewFormat } from "../../backend/src/services/media/picture-format"
 
 /** What the server needs to draw: it picks the image model and reads the format and the amount from the words. */
 export type PictureRequest = Partial<PictureTarget> & {
@@ -13,10 +14,14 @@ export type PictureRequest = Partial<PictureTarget> & {
   referenceFileIds?: string[]
 }
 
+/** «16:9» or its pixels, and what the person calls it: «miniatura de YouTube · 1280 × 720». */
+export type PictureFormat = { aspectRatio: string; label?: string }
+
 /** A picture being drawn: what its card shows meanwhile, and the request that draws it again. */
-export type PictureCard = {
-  aspectRatio: string
+export type PictureCard = PictureFormat & {
   imageCount: number
+  /** «en historia, post y portada»: each with its own shape. */
+  formats?: PictureFormat[]
   /** The picture being changed: the new one takes shape over it. */
   sourceUrl?: string
   request: PictureRequest
@@ -28,17 +33,20 @@ export function pictureCard(prompt: string, { files = [], target, words = prompt
   words?: string
   source?: WorkspaceImage
 } = {}): PictureCard {
-  const { aspectRatio, ...edit } = target ?? { aspectRatio: undefined }
-  const asked = imageSettingsFromText(words)
+  const { aspectRatio, ...edit }: Partial<PictureTarget> = target ?? {}
+  const shape = source?.width && source.height ? { width: source.width, height: source.height } : undefined
+  // As the server reads it: a marked zone, a cut-out and the format picked in the viewer stay on their canvas.
+  const keepsCanvas = edit.selection || edit.maskDataUrl || edit.background || (edit.operation === "reframe" && aspectRatio)
+  const formats: PictureFormat[] = (keepsCanvas ? [] : readFormats(words, source ? (part: string) => readNewFormat(part, shape) : readFormat))
+    .map((format) => ({ aspectRatio: `${format.width}:${format.height}`, ...(formatLabel(format) ? { label: formatLabel(format) } : {}) }))
   return {
-    aspectRatio: asked.imageAspectRatio || aspectRatio || source?.aspectRatio
-      || (source?.width && source.height ? `${source.width}:${source.height}` : "1:1"),
-    imageCount: asked.imageCount || 1,
+    ...(formats[0] ?? { aspectRatio: aspectRatio || source?.aspectRatio || (shape ? `${shape.width}:${shape.height}` : "1:1") }),
+    imageCount: formats.length > 1 ? formats.length : Math.min(5, pictureCount(words) || 1),
+    ...(formats.length > 1 ? { formats } : {}),
     sourceUrl: source?.url,
     request: {
       prompt,
       ...(words !== prompt ? { userText: words } : {}),
-      ...(asked.imageQuality ? { quality: asked.imageQuality } : {}),
       ...(target?.operation === "reframe" ? { aspectRatio } : {}),
       ...(files[0] ? { fileId: files[0], referenceFileIds: [...new Set(files)].slice(0, 8) } : {}),
       ...edit,

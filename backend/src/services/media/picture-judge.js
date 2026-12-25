@@ -26,7 +26,7 @@ const WORDS = Object.keys(WANTS).join('|');
 
 const MEANINGS = {
   DRAW: 'the person wants a new picture and the message says what it shows; it may carry words or labels. «dibuja un gato», «crea una princesa inca», «un logo para mi cafetería», «afiche de se busca empleado», «un flyer para una pollada este sábado», «la célula animal con sus partes», «una infografía del dengue», «portada para mi libro de poemas», «quiero ver a un perro manejando un taxi».',
-  EDIT: 'the picture in view has to change, or be made again in another way. «ahora en azul», «ponle un sombrero», «escribe Feliz Día arriba», «que el perro sea negro», «lo mismo pero de noche», «no me gusta el fondo», «más grande», «para portada de Facebook», or «tradúcelo al inglés» over a poster drawn here.',
+  EDIT: 'the picture in view has to change, or be made again in another way. «ahora en azul», «ponle un sombrero», «escribe Feliz Día arriba», «que el perro sea negro», «lo mismo pero de noche», «no me gusta el fondo», «más grande», or «tradúcelo al inglés» over a poster drawn here. So is the same picture for another place, or in another size or type of file: «para portada de Facebook», «ahora en A4», «en 4K», «dámela en PDF».',
   CHANGE: 'the chart, diagram, plan or app in view has to change, be corrected or be made again in another way: its data, colours, titles, language, type, size, order or parts. «cámbiale el color a rojo», «agrega abril con 30», «ponlo en líneas», «en inglés», «ordénalo de mayor a menor», «está mal, son 45», «haz la sala más grande», «que también calcule el IGV».',
   ANOTHER: 'the person wants another chart of data, flow chart, organization chart, concept map, floor plan or small app, and not a change of the one in view. «ahora uno de los gastos», «haz un organigrama de la empresa», «una calculadora con esos datos».',
   BOTH: 'the person wants a picture and also something in words, or a picture of something that is explained only in the conversation. «resume la clase y haz una imagen de portada», «haz una imagen de lo que me explicaste», «ilustra el cuento».',
@@ -133,7 +133,7 @@ async function judgePicture({ prisma, userId, chatId, prompt, repliedId = null, 
   const known = new Set(conversation.flatMap(({ fileIds }) => fileIds));
   const sent = await ownFiles(prisma, userId, attachedIds.filter((id) => !known.has(String(id))));
   const view = await inView({ prisma, userId, conversation, repliedId, attached: sent.pictures, sentFiles: attachedIds.length > 0 });
-  const doubt = pictureDoubt(prompt, { inView: view.pictures.length > 0 || Boolean(view.piece) });
+  const doubt = pictureDoubt(prompt, { inView: view.pictures.length ? 'picture' : Boolean(view.piece) });
   if (!doubt) return null;
   // Who replies to a picture may change it with any words («qué oscuro quedó el cielo»).
   const offered = view.piece ? ['CHANGE', 'ANOTHER', ...(doubt === 'answer' ? [] : ['DRAW', 'BOTH']), 'TEXT']
