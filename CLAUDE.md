@@ -4080,11 +4080,16 @@ enviar, aunque su texto sí se conservaba.
 - **Qué detiene una subida**: quitar su archivo, borrar el chat, cerrar sesión o cambiar el proyecto para el que se eligió.
   Cerrar la página también, porque el archivo está en el dispositivo: el navegador pregunta antes, con cualquier chat
   abierto. Uno de 8 MB o más sigue donde quedó al adjuntarlo otra vez.
+- **Al recargar**, lo ya subido sigue en su mensaje, junto al texto sin enviar (`savedFiles` en
+  `hooks/use-composer-uploads.ts`: por cuenta y chat, en el navegador; cerrar sesión lo borra). Dos pestañas en el mismo chat
+  conservan los archivos de ambas. Un texto pegado de más de 8.192 caracteres vuelve como archivo, sin «Restaurar»: traer
+  solo una parte perdería el resto (tampoco en un mensaje en cola).
 - **`move(from, to)`**: un chat nuevo recibe su id y sus archivos van con él; un primer mensaje que no salió los devuelve a la
   portada. `useChat()` expone `attachedFiles()` (lo adjunto ahora mismo, para lo que dura más que un render) y `draftFiles`.
 - Enviar un mensaje solo quita los archivos de ese mensaje, y lo hace el compositor. `addMessage` ya no toca el borrador:
   por eso no existe `preserveComposerAttachments`.
-- Tests: `tests/components/{composer-upload-visit,draft-files}.test.tsx`, `e2e/{chat-upload,workspace-upload-receipt}.spec.ts`.
+- Tests: `tests/components/{composer-upload-visit,draft-files}.test.tsx`,
+  `e2e/{chat-upload,workspace-upload-receipt,workspace-attachment-boundary,workspace-session-boundary}.spec.ts`.
 
 ## Voz, música y página web siguen en la nube (added 2026-12-24)
 

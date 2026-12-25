@@ -1992,7 +1992,7 @@ const ActiveOptionsDisplay = React.memo(function ActiveOptionsDisplay({
                         >
                           {expandedSnippetId === chipKey ? "Contraer ▴" : "Expandir ▾"}
                         </button>
-                        <button
+                        {longPasteMeta.text && <button
                           type="button"
                           className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 underline-offset-2 hover:bg-muted/60 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
                           onClick={(e) => {
@@ -2003,7 +2003,7 @@ const ActiveOptionsDisplay = React.memo(function ActiveOptionsDisplay({
                           title="Restaurar al campo de texto"
                         >
                           Restaurar ↩
-                        </button>
+                        </button>}
                       </div>
                     )}
                     {longPasteMeta && expandedSnippetId === chipKey && (

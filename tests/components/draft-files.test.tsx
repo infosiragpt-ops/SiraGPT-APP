@@ -1,11 +1,12 @@
 import * as React from "react"
 import { act, cleanup, renderHook } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest"
+import { clearAllChatDrafts } from "@/hooks/use-chat-draft"
 import { useDraftFiles } from "@/hooks/use-composer-uploads"
 import { invalidateAuthSession } from "@/lib/authenticated-fetch"
 
-const setup = () => {
-  const openChat: { current: string | null } = { current: "A" }
+const setup = (chatId: string | null = "A") => {
+  const openChat: { current: string | null } = { current: chatId }
   const hook = renderHook((at: { owner: string }) => useDraftFiles(at.owner, openChat), { initialProps: { owner: "reader" } })
   return {
     hook,
@@ -24,7 +25,7 @@ const leaving = () => {
   window.dispatchEvent(event)
   return event.defaultPrevented
 }
-afterEach(cleanup)
+afterEach(() => { cleanup(); localStorage.clear() })
 
 it("each chat keeps the files of its unsent message", () => {
   const f = setup()
@@ -71,18 +72,72 @@ it("a file that is processed is up to date in every chat that has it", () => {
   expect(f.files()).toEqual([{ id: "a", status: "ready" }])
 })
 
-it.each(["account", "session"])("a change of %s leaves nothing behind", async kind => {
+it("another account sees none of them, and each one finds its own uploaded files", () => {
   const f = setup()
-  f.attach({ id: "a" })
-  f.open("B")
-  f.attach({ id: "b" })
-  if (kind === "session") act(() => invalidateAuthSession())
-  else f.open("B", "other")
+  f.attach({ id: "a" }, { tempId: "half", status: "uploading" })
+  f.open("A", "other")
   expect(f.files()).toEqual([])
   f.attach({ id: "next" })
-  f.open("B", kind === "session" ? "reader" : "other")
-  expect(f.files()).toEqual([{ id: "next" }])
   f.open("A", "reader")
+  expect(f.files()).toEqual([{ id: "a" }])
+  f.open("A", "other")
+  expect(f.files()).toEqual([{ id: "next" }])
+  act(() => invalidateAuthSession())
+  expect(f.files()).toEqual([{ id: "next" }])
+  // Signing out removes the unsent messages of this device.
+  clearAllChatDrafts()
+  f.open("A", "reader")
+  expect(f.files()).toEqual([])
+})
+
+it("uploaded files are still in their chat after the page is reloaded", () => {
+  const f = setup()
+  const picture = { id: "p", name: "zapatillas.png", type: "image/png", size: 7, status: "ready", url: "/uploads/images/p.png" }
+  f.attach({ ...picture, tempId: "t", file: new File(["x"], "zapatillas.png"), preview: "blob:x" },
+    { tempId: "half", status: "uploading" }, { id: "b" })
+  f.open(null)
+  f.attach({ id: "home" })
+  f.hook.unmount()
+
+  const back = setup()
+  expect(back.files()).toEqual([picture, { id: "b" }])
+  back.attach({ id: "b" })
+  back.open(null)
+  expect(back.files()).toEqual([{ id: "home" }])
+  // The new chat took what was attached to its first message.
+  act(() => back.hook.result.current.draftFiles.move(null, "new"))
+  back.hook.unmount()
+
+  const again = setup("new")
+  expect(again.files()).toEqual([{ id: "home" }])
+  again.attach()
+  again.open(null)
+  expect(again.files()).toEqual([])
+  again.open("A")
+  act(() => again.hook.result.current.draftFiles.forget("A"))
+  again.hook.unmount()
+  expect(setup().files()).toEqual([])
+  expect(Object.keys(localStorage)).toEqual([])
+})
+
+it("two tabs with the same chat keep the files of both, and sending one message only takes its own", () => {
+  const one = setup(), two = setup()
+  one.attach({ id: "one" })
+  two.attach({ id: "two" })
+  expect(one.files()).toEqual([{ id: "one" }])
+  one.attach()
+  const later = setup()
+  expect(later.files()).toEqual([{ id: "two" }])
+})
+
+it("a full or blocked storage changes nothing on screen", () => {
+  const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("full") })
+  const f = setup()
+  f.attach({ id: "a" })
+  expect(f.files()).toEqual([{ id: "a" }])
+  full.mockRestore()
+  localStorage.setItem("sira:chat-draft:reader:B:files", "{not json")
+  f.open("B")
   expect(f.files()).toEqual([])
 })
 

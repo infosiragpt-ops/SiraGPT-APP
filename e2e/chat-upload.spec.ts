@@ -77,7 +77,7 @@ test("a file keeps uploading in its chat while other chats and pages are open", 
     await route.fulfill({ status: 202, json: { files: [{ index: 0, success: true, id: "id-" + name, name,
       originalName: name, size: 24, type: "text/plain", processingStage: "ready" }] } })
   })
-  await page.route("**/api/projects", route => route.fulfill({ json: { projects: [] } }))
+  await page.route(/\/api\/projects(?:\?.*)?$/, route => route.fulfill({ json: { projects: [] } }))
   const row = (index: number) => page.locator('[data-chat-row-id="' + chats[index].id + '"]:visible').first()
   const open = async (index: number) => {
     await row(index).click()
@@ -113,8 +113,16 @@ test("a file keeps uploading in its chat while other chats and pages are open", 
   await expect(rail).not.toContainText("vuelos.txt")
   expect(lost).toEqual([])
   slow.resolve()
+  const send = page.locator(".composer-send-button")
+  await expect(send).toBeEnabled()
 
-  await expect(page.locator(".composer-send-button")).toBeEnabled()
+  // Both files are in the cloud already: a reload keeps each in its message.
+  await page.reload()
+  await open(0)
+  await expect(editor).toHaveValue("Resume el informe")
+  await expect(rail).toContainText("informe.txt")
+  await expect(rail).not.toContainText("vuelos.txt")
+  await expect(send).toBeEnabled()
   await editor.press("Enter")
   const turns = () => [...sent("/agent/task"), ...sent("/ai/generate")].map(call => JSON.stringify(call.body))
   await expect.poll(() => turns().length).toBe(1)

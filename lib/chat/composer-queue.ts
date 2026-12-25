@@ -327,6 +327,10 @@ export function serializeComposerQueueFiles(files: unknown[]): PersistedComposer
       const value = truncateStrings(cloneJsonValue(source[field]))
       if (value !== undefined) persisted[field] = value
     }
+    // «Restaurar» puts a pasted text back in the message and removes its
+    // file. Part of the text would lose the rest.
+    const pasted = persisted.longPasteMeta as { text?: unknown } | undefined
+    if (pasted?.text !== undefined && pasted.text !== (source.longPasteMeta as { text?: unknown }).text) pasted.text = ""
     const safeUrl = sanitizePersistedAttachmentUrl(source.url)
     if (safeUrl) persisted.url = safeUrl
     const relativePath = getAttachmentRelativePath(source)

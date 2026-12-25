@@ -59,6 +59,16 @@ describe("durable composer queue", () => {
     expect(serialized[0]).not.toHaveProperty("ignoredSecret")
   })
 
+  it("never keeps only a part of a pasted text, which «Restaurar» would put back without the rest", () => {
+    const pasted = (text: string) => ({ id: "p", name: "texto.txt", longPasteMeta: {
+      kind: "long_paste_document", title: "Texto", preview: text.slice(0, 20), originalCharCount: text.length, text } })
+    const short = pasted("corto ".repeat(100)), long = pasted("largo ".repeat(4000))
+    expect(serializeComposerQueueFiles([short])[0].longPasteMeta).toEqual(short.longPasteMeta)
+    const [saved] = serializeComposerQueueFiles([long])
+    expect(saved.longPasteMeta).toEqual({ ...long.longPasteMeta, text: "" })
+    expect(serializeComposerQueueFiles([saved])).toEqual([saved])
+  })
+
   it("bounds the number of durable attachments per queued task", () => {
     const serialized = serializeComposerQueueFiles(
       Array.from({ length: 60 }, (_, index) => ({ fileId: `upload-${index}`, name: `file-${index}.txt` })),

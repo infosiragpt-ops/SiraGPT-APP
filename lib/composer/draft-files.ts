@@ -6,6 +6,8 @@ type Files = any[]
 type Progress = Record<string, number>
 type Change<T> = T | ((before: T) => T)
 type Draft = { rows: Files; progress: Progress }
+/** Where uploaded files wait for a reload. */
+export type SavedFiles = { read: (chatId: ChatId) => Files; write: (chatId: ChatId, before: Files, after: Files) => void }
 export type Destination = { owner: string; chatId: ChatId; projectId: string | null; workspaceId: string | null }
 
 /** The composer on screen. `free` says that its chat is the one the person
@@ -40,7 +42,7 @@ const resolve = <T>(change: Change<T>, before: T) =>
  * lives above the pages: opening another chat or another page neither drops
  * them nor stops the ones being uploaded.
  */
-export function createDraftFiles(owner: string) {
+export function createDraftFiles(owner: string, saved?: SavedFiles) {
   const drafts = new Map<ChatId, Draft>()
   const uploads = new Set<DraftUploads>()
   const requests = new Map<AbortController, { from: DraftUploads; tempIds: string[] }>()
@@ -48,14 +50,23 @@ export function createDraftFiles(owner: string) {
   // What a new chat is still called on screen after it got its id.
   const renamed = new Map<ChatId, ChatId>()
   let screen: Screen | null = null
+  let closing = false
 
   const named = (chatId: ChatId): ChatId => renamed.has(chatId) ? named(renamed.get(chatId)!) : chatId
-  const read = (chatId: ChatId) => drafts.get(named(chatId)) ?? EMPTY
+  function read(chatId: ChatId): Draft {
+    const name = named(chatId)
+    if (saved && !closing && !drafts.has(name)) {
+      const rows = saved.read(name)
+      drafts.set(name, rows.length ? { ...EMPTY, rows } : EMPTY)
+    }
+    return drafts.get(name) ?? EMPTY
+  }
   const notify = () => { for (const listener of [...listeners]) listener() }
   function write(chatId: ChatId, change: Partial<Draft>) {
     const name = named(chatId), before = read(name), next = { ...before, ...change }
     if (next.rows === before.rows && next.progress === before.progress) return
     drafts.set(name, next)
+    if (!closing && next.rows !== before.rows) saved?.write(name, before.rows, next.rows)
     for (const [request, { from, tempIds }] of requests) {
       if (from.destination.chatId === name && !tempIds.some(from.has)) request.abort()
     }
@@ -124,12 +135,15 @@ export function createDraftFiles(owner: string) {
     move(from: ChatId, to: ChatId) {
       const name = named(from)
       if (name === to) return
-      const moved = read(name), there = drafts.get(to) ?? EMPTY
+      const moved = read(name), there = read(to)
       for (const visit of uploadsOf(name)) visit.destination = { ...visit.destination, chatId: to }
       renamed.delete(to)
       renamed.set(name, to)
+      const rows = [...moved.rows, ...there.rows]
       drafts.delete(name)
-      drafts.set(to, { rows: [...moved.rows, ...there.rows], progress: { ...there.progress, ...moved.progress } })
+      drafts.set(to, { rows, progress: { ...there.progress, ...moved.progress } })
+      saved?.write(name, moved.rows, EMPTY.rows)
+      saved?.write(to, there.rows, rows)
       notify()
     },
     /** What the composer on screen belongs to, on every render. */
@@ -161,10 +175,13 @@ export function createDraftFiles(owner: string) {
       for (const visit of uploadsOf(chatId)) visit.close()
       setRows(chatId, EMPTY.rows)
     },
-    /** The session ended. */
+    /** The session ended. What was saved waits for the same account. */
     close() {
+      closing = true
       for (const visit of [...uploads]) visit.close()
-      for (const chatId of [...drafts.keys()]) setRows(chatId, EMPTY.rows)
+      drafts.clear()
+      closing = false
+      notify()
     },
   }
 }
