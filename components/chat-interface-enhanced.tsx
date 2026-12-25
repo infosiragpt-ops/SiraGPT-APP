@@ -10591,6 +10591,7 @@ But first, you need to connect your Spotify account securely using the button be
     const msg = command?.prompt || rawMsg || buildFileOnlyPrompt(composerFiles);
     const codingIntent = detectCodingIntent(msg, {
       hasWorkspace: Boolean(codeWorkspace),
+      coding: choices.workspaceMode === 'coding',
       hasAttachments: composerFiles.length > 0,
       // «crea un logo para mi app» asks for a picture, not for a software project.
       modality: choices.workspaceMode !== 'coding' && isPictureRequest(msg) ? 'image'

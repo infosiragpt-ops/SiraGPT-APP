@@ -288,7 +288,7 @@ function createAnthropicStreamingClient({
       }
       const iterator = stream[Symbol.asyncIterator]();
       const first = await iterator.next();
-      return { iterator, first };
+      return { stream, iterator, first };
     };
     let opened;
     try {
@@ -330,7 +330,14 @@ function createAnthropicStreamingClient({
         }
         step = await opened.iterator.next();
       }
-      yield toolCallChunk(resolvedModel, null, mapStopReason(stopReason, callIndex > 0));
+      const last = toolCallChunk(resolvedModel, null, mapStopReason(stopReason, callIndex > 0));
+      // Whoever sends this answer back needs its native blocks, as without streaming.
+      const whole = typeof opened.stream.finalMessage === 'function' ? await opened.stream.finalMessage() : null;
+      if (whole) {
+        last.usage = toOpenAICompletion(whole, resolvedModel).usage;
+        rememberNativeContent(last, whole.content, resolvedModel);
+      }
+      yield last;
     }());
   }
 

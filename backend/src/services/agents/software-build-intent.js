@@ -102,6 +102,11 @@ const WORKSPACE_APPEARANCE_RE = /^(?:(?:por favor|ahora)\s+)*(?:(?:quiero|necesi
 const EXPLANATION_ONLY_RE = /^(?:(?:por favor|quiero saber|necesito saber|dime)\s+)*(?:explica(?:me)?|ensena(?:me)?|que es|que significa|como (?:se |puedo |puede |funciona|crear|programar)|how (?:to|does)|what (?:is|does)|tutorial|pasos para)\b/;
 const NEGATED_CODE_RE = /\b(?:no\s+(?:(?:quiero|necesito)\s+que\s+)?(?:crees|hagas|edites|modifiques|cambies|programes|construyas|pongas|conectes|integres|anadas|agregues)|(?:do not|don't)\s+(?:create|build|edit|modify|change))\b/;
 const WORKSPACE_REUSE_CONSTRAINT_RE = /\b(?:no\s+(?:(?:quiero|necesito)\s+que\s+)?(?:crees|hagas|construyas)\s+(?:otro|un\s+nuevo)\s+proyecto|(?:do not|don't)\s+(?:create|build)\s+(?:another|a\s+new)\s+project)\b/g;
+// In a project with Coding open, «un botón para exportar a PDF» is a feature and «hazme un Excel» is still a document.
+const OWN_DOCUMENT_RE = /^(?:(?:por favor|ahora|oye)\s+)*(?:crea|genera|haz|prepara|redacta|elabora|exporta|convierte|pasa|pon|dame|quiero|necesito)(?:r|me|lo|la|melo|mela)?\s+(?:(?:esto|eso|todo|un|una|el|la|en|a|nuevo|nueva)\s+)*(?:(?:archivo|documento|hoja|reporte|informe|tabla)\s+(?:(?:de|en)\s+)?)?(?:word|docx|pdf|excel|xlsx|pptx?|powerpoint|presentacion|diapositivas?|informe|documento)\b/;
+const FILE_WORK_RE = /\b(?:resum|transcri|traduc|subtitul|summar|translat)\w*/;
+const OFFICE_FILE_RE = /\b(?:word|docx|excel|xlsx|powerpoint|pptx?|pdf|documento|presentacion|diapositivas?)\b/;
+const BUILDS_FROM_RE = /\b(?:implementa|crea|haz|programa|construye|desarrolla|maqueta|usa|integra|aplica|sigu|segun|basa|como)\w*/;
 
 function stripFencedCode(text) {
   return text.replace(/(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:\1|$)/g, ' ');
@@ -148,11 +153,18 @@ function detectCodingIntent(text, options = {}) {
   // never create a cloud project, including inside an existing coding chat.
   if (/^(?:hola|hi|hey|hello|buenas(?: tardes| noches)?|buenos dias|ok(?:ay|ey)?|vale|gracias|thanks|si|no|adios|bye|chao|perfecto|dale|listo|de nada|yes|yeah)[\s.!?¡¿,;:👍🙏😊]*$/.test(n)) return none;
   if (/\b(?:api[ _-]?key|clave de api|token de acceso|contrasena)\b/.test(n) && !/\b(?:app|aplicacion|software|web|backend|frontend|codigo|repositorio|script)\b/.test(n) && !options.hasWorkspace) return none;
-  if (EXPLANATION_ONLY_RE.test(n) || NEGATED_CODE_RE.test(n) || NON_SOFTWARE_CODE_RE.test(n)) return none;
+  // Coding is open on a project: what the words alone do not tell is about it too.
+  const inProject = options.coding === true && options.hasWorkspace === true;
+  if (!inProject && (EXPLANATION_ONLY_RE.test(n) || NEGATED_CODE_RE.test(n) || NON_SOFTWARE_CODE_RE.test(n))) return none;
   const buildsDocumentSoftware = /\b(?:app|aplicacion|software|web)\s+(?:para|que)\b/.test(n) && CODE_ACTION_RE.test(n);
   const targetsSoftware = /\b(?:app|aplicacion|software|sofware|backend|frontend|web|script|codigo|repositorio|api)\b/.test(n) && CODE_ACTION_RE.test(n);
-  if ((isExplicitDocumentRequest(n) && !buildsDocumentSoftware) || (DIAGRAM_RE.test(n) && !targetsSoftware) || isCopyOrDataAsk(n)) return none;
-  if (DOCUMENT_NOUN_RE.test(n) && !targetsSoftware) return none;
+  if (inProject) {
+    if (OWN_DOCUMENT_RE.test(n) && !buildsDocumentSoftware) return none;
+    if (options.hasAttachments && (FILE_WORK_RE.test(n) || (OFFICE_FILE_RE.test(n) && !BUILDS_FROM_RE.test(n)))) return none;
+  } else {
+    if ((isExplicitDocumentRequest(n) && !buildsDocumentSoftware) || (DIAGRAM_RE.test(n) && !targetsSoftware) || isCopyOrDataAsk(n)) return none;
+    if (DOCUMENT_NOUN_RE.test(n) && !targetsSoftware) return none;
+  }
   if (/\b(?:crea|genera|hazme)\b\s+(?:(?:una?|la|el)\s+)?(?:imagen|video|musica|cancion|audio|voz)\b/.test(n)) return none;
   const repositoryUrl = chatGithubRepository(text);
   const action = CODE_ACTION_RE.test(n);
@@ -165,6 +177,7 @@ function detectCodingIntent(text, options = {}) {
   else if (options.hasWorkspace && !options.hasAttachments && (CODE_FOLLOWUP_RE.test(n)
     || (WORKSPACE_EDIT_ACTION_RE.test(n) && WORKSPACE_EDIT_TARGET_RE.test(n))
     || WORKSPACE_APPEARANCE_RE.test(n))) kind = 'followup';
+  else if (inProject) kind = 'followup';
   if (!kind) return none;
   return { active: true, kind, projectName: codingProjectName(text, repositoryUrl), repositoryUrl };
 }

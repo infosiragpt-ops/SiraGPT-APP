@@ -39,6 +39,8 @@ const EXEC_DEFAULT_TIMEOUT_MS = 30000;
 const EXEC_MIN_TIMEOUT_MS = 1000;
 const EXEC_MAX_TIMEOUT_MS = 120000;
 const OUTPUT_MAX_CHARS = 20000;
+/** The engine waits up to 10 minutes for an installation or a test suite. */
+const ENGINE_COMMAND_MS = 11 * 60_000;
 
 function truncateText(value, maxChars = OUTPUT_MAX_CHARS) {
   const s = String(value || '');
@@ -361,13 +363,22 @@ const projectExecTool = {
   },
 };
 
+/**
+ * A turn of the coding engine uses these same tools: they ask for the same
+ * permissions and leave the same record, and the engine does the work inside.
+ */
+const forEngine = (tool) => ({
+  ...tool,
+  execute: (args, ctx) => (ctx?.codingEngine ? ctx.codingEngine.perform(tool.name, args || {}, ctx) : tool.execute(args, ctx)),
+});
+
 module.exports = {
   prepareProjectReview,
-  projectListTool,
-  projectReadTool,
-  projectWriteTool,
-  projectEditTool,
-  projectExecTool,
+  projectListTool: forEngine(projectListTool),
+  projectReadTool: forEngine(projectReadTool),
+  projectWriteTool: forEngine(projectWriteTool),
+  projectEditTool: forEngine(projectEditTool),
+  projectExecTool: forEngine({ ...projectExecTool, timeoutMs: ENGINE_COMMAND_MS }),
   MAX_PATH_CHARS,
   READ_DEFAULT_LINES,
   READ_MAX_LINES,
@@ -386,6 +397,7 @@ module.exports = {
     truncateText,
     normalizeExecCmd,
     resolveBoundProject,
+    depsFromCtx,
     projectRead,
     projectWrite,
     projectExec,

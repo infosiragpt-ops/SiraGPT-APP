@@ -3037,6 +3037,7 @@ router.post(
         // The picked model read «revisa si la web se lee bien» as a question about a picture.
         modality: req.body.chip || req.body.modality || req.body.generationLane || req.body.lane
           || (['about', 'both'].includes(req.body.pictureIntent) && codingWorkspaceService.namesNoSource(prompt) ? 'image' : null),
+        coding: workspaceMode === 'coding',
         disableAgentic: req.body.disableAgentic === true,
         signal,
       };
@@ -8463,6 +8464,14 @@ router.post(
                   }
                 }
                 if (__agenticOk) {
+                  // The agent left a question: the page shows its options as
+                  // buttons above the composer, now and after a reload.
+                  if (agenticResult.clarification) {
+                    req._clarificationMetadata = { kind: 'clarification', ...agenticResult.clarification };
+                    try {
+                      res.write(`data: ${JSON.stringify({ type: 'intent.clarify_options', ...agenticResult.clarification, source: 'coding' })}\n\n`);
+                    } catch { /* the saved message says the same */ }
+                  }
                   // Only the accepted turn may update the references. Send
                   // the whole selection because clients replace the SSE list.
                   const selection = agenticResult.searchSelection;
@@ -9581,6 +9590,7 @@ router.post(
           ...(codexMeta || {}),
           ...(excerptReview ? { source: reviewSource } : {}),
           ...(req._mediaDeliveryMetadata || {}),
+          ...(req._clarificationMetadata || {}),
           ...(normalizedRegenerationAttempt ? { regeneration: { attempt: normalizedRegenerationAttempt } } : {}),
           ...(idempotencyKey ? { idempotencyKey } : {}),
           ...(streamId ? { streamId } : {}),

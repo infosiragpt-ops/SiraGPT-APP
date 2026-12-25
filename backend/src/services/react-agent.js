@@ -81,6 +81,18 @@ function responseUsage(resp, { model, provider } = {}) {
   };
 }
 
+/** The provider error that ended a run, for whoever tells the user why. */
+function describeModelError(error) {
+  let reason = null;
+  try { reason = require('./ai/billing-failover').failoverReasonFor(error); } catch { /* advisory */ }
+  return {
+    status: Number(error.status || error.statusCode || (error.response && error.response.status)) || null,
+    code: error.code != null ? String(error.code).slice(0, 60) : null,
+    message: String(error.message || '').slice(0, 200),
+    reason,
+  };
+}
+
 // ── Trace compaction ────────────────────────────────────────────────────
 // The running `messages` array grows by one assistant message + one tool
 // message per tool call, every step. On long autonomous runs (maxSteps
@@ -2284,24 +2296,15 @@ async function run(openai, opts) {
 
   finalAnswer = sanitizeFinalAnswerDiagnostics(finalAnswer);
 
-  let modelError = null;
-  if (lastModelError) {
-    let reason = null;
-    try { reason = require('./ai/billing-failover').failoverReasonFor(lastModelError); } catch { reason = null; }
-    modelError = {
-      status: Number(lastModelError.status || lastModelError.statusCode || (lastModelError.response && lastModelError.response.status)) || null,
-      code: lastModelError.code != null ? String(lastModelError.code).slice(0, 60) : null,
-      message: String(lastModelError.message || '').slice(0, 200),
-      reason,
-    };
-  }
-
-  return { finalAnswer, steps, stoppedReason, exhaustedTools: Array.from(exhaustedTools), unverifiedDraft, modelError,
+  return { finalAnswer, steps, stoppedReason, exhaustedTools: Array.from(exhaustedTools), unverifiedDraft,
+    modelError: lastModelError ? describeModelError(lastModelError) : null,
     ...(completionMetadata ? { completionMetadata } : {}) };
 }
 
 module.exports = {
   run,
+  describeModelError,
+  responseUsage,
   buildCurrentDateLine,
   buildUnverifiedDraftAnswer,
   UNVERIFIED_DRAFT_CAVEAT,

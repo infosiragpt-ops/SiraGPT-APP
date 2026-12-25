@@ -70,6 +70,7 @@ const AGENTS = Object.freeze([
   'agent_runner',
   'agent_task',
   'react_agent',
+  'coding_engine',
   'se_agent',
 ]);
 

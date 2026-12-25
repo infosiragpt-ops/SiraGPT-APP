@@ -612,5 +612,125 @@
     "text": "Continue in this project. Don't create another project.",
     "options": { "hasWorkspace": true },
     "kind": "followup"
+  },
+  {
+    "text": "¿por qué falla al guardar?",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "explica cómo funciona el carrito",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "¿qué hace este archivo?",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "más grande",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "ahora en azul",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "no me gusta el menú",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "agrega un botón para exportar a PDF",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "que las ventas se descarguen en Excel",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "añade un gráfico de barras al panel",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "no hagas cambios, solo dime qué falta",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": "followup"
+  },
+  {
+    "text": "usa este logo en la cabecera",
+    "options": { "hasWorkspace": true, "coding": true, "hasAttachments": true },
+    "kind": "followup"
+  },
+  {
+    "text": "haz la página como esta captura",
+    "options": { "hasWorkspace": true, "coding": true, "hasAttachments": true },
+    "kind": "followup"
+  },
+  {
+    "text": "implementa lo que dice este PDF",
+    "options": { "hasWorkspace": true, "coding": true, "hasAttachments": true },
+    "kind": "followup"
+  },
+  {
+    "text": "hola",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": null
+  },
+  {
+    "text": "gracias",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": null
+  },
+  {
+    "text": "genera una imagen de un gato",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": null
+  },
+  {
+    "text": "hazme un Excel de ventas",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": null
+  },
+  {
+    "text": "por favor prepara un informe en Word",
+    "options": { "hasWorkspace": true, "coding": true },
+    "kind": null
+  },
+  {
+    "text": "resume este documento",
+    "options": { "hasWorkspace": true, "coding": true, "hasAttachments": true },
+    "kind": null
+  },
+  {
+    "text": "corrige la ortografía de este Word",
+    "options": { "hasWorkspace": true, "coding": true, "hasAttachments": true },
+    "kind": null
+  },
+  {
+    "text": "transcribe este audio",
+    "options": { "hasWorkspace": true, "coding": true, "hasAttachments": true },
+    "kind": null
+  },
+  {
+    "text": "¿por qué falla al guardar?",
+    "options": { "coding": true },
+    "kind": null
+  },
+  {
+    "text": "ahora en azul",
+    "options": { "coding": true },
+    "kind": null
+  },
+  {
+    "text": "¿por qué falla al guardar?",
+    "options": { "hasWorkspace": true },
+    "kind": null
   }
 ]
