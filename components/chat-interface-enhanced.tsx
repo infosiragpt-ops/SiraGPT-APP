@@ -427,6 +427,7 @@ import { hasUserTurnForGoal } from "@/lib/chat/agent-task-turn"
 import { buildReaderDraft, readSourceLines, READER_SELECTION_MAX } from "@/lib/chat/reader-sources"
 import { publicLink } from "@/lib/chat/browser-reader"
 import { useVisualViewportCssVars } from "@/hooks/use-visual-viewport-css-vars"
+import type { DraftUploads } from "@/lib/composer/draft-files"
 import { buildComposerUploadChunks, COMPOSER_UPLOAD_BATCH_LIMITS } from "@/lib/composer/upload-batching"
 import { DEFAULT_PARALLEL_UPLOADS, runUploadQueue, uploadConcurrencyFor } from "@/lib/composer/upload-scheduler"
 import { EXTRACTION_PROGRESS_SHARE, prepareMediaForUpload } from "@/lib/media/prepare-upload-media"
@@ -447,6 +448,7 @@ import {
   getAudioMediaMeta,
   getFileProcessingStage,
   isAudioComposerFile,
+  isComposerFileUploadPending,
   composerFileHold,
   collectProcessingFileIds,
   isVideoComposerFile,
@@ -719,6 +721,9 @@ const normalizeMediaPromptText = (value: string) =>
 const shouldUseLatestImageForVideo = (prompt: string) =>
   IMAGE_TO_VIDEO_REFERENCE_RE.test(normalizeMediaPromptText(prompt))
 
+/** What each attached file holds, to tell a second copy of it. */
+const contentHashes = new WeakMap<File, string>();
+
 /** Working on a picture leaves the video tool, whose next message is a paid video. */
 const withoutVideo = <T,>(type: T) => type === 'video' ? 'text' : type;
 
@@ -862,7 +867,7 @@ const ActionsDropdown = ({
   setAudioTab,
   composerSkills,
   handleAndUploadFiles,
-  uploadVisit,
+  draftFiles,
   openStudio,
   isUploading,
   isWebSearching,
@@ -886,7 +891,8 @@ const ActionsDropdown = ({
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const tStudio = useTranslations("studio")
   const folderInputRef = React.useRef<HTMLInputElement | null>(null);
-  const pendingPick = React.useRef<{ current: () => boolean } | null>(null)
+  // The files go to the chat the picker was opened in.
+  const pendingPick = React.useRef<DraftUploads>()
   const [isOpen, setIsOpen] = React.useState(false);
   const [appsOpen, setAppsOpen] = React.useState(false);
   const [mobileAppsOpen, setMobileAppsOpen] = React.useState(false);
@@ -897,15 +903,14 @@ const ActionsDropdown = ({
 
   const handleFileUpload = (event?: Event | React.SyntheticEvent) => {
     event?.preventDefault?.();
-    pendingPick.current = uploadVisit.capture() ?? null
+    pendingPick.current = draftFiles.capture()
     if (!pendingPick.current) return
     fileInputRef.current?.click();
   };
 
   const handleFilesSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const opened = pendingPick.current
-    pendingPick.current = null
-    if (opened && !opened.current()) { e.target.value = ""; return }
+    const visit = pendingPick.current
+    pendingPick.current = undefined
     if (e.target.files) {
       // Per-batch funnel event (not per-file) — captures the user's
       // intent to attach with non-PII shape (count + total bytes).
@@ -917,7 +922,7 @@ const ActionsDropdown = ({
         count: files.length,
         total_bytes: files.reduce((acc, f) => acc + (f.size || 0), 0),
       });
-      handleAndUploadFiles(e.target.files);
+      handleAndUploadFiles(e.target.files, 'picker', false, visit);
       // Clear the input to allow re-uploading the same file
       e.target.value = '';
       setIsOpen(false);
@@ -926,15 +931,14 @@ const ActionsDropdown = ({
 
   const handleFolderUpload = (event?: Event | React.SyntheticEvent) => {
     event?.preventDefault?.();
-    pendingPick.current = uploadVisit.capture() ?? null
+    pendingPick.current = draftFiles.capture()
     if (!pendingPick.current) return
     folderInputRef.current?.click();
   };
 
   const handleFolderSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const opened = pendingPick.current
-    pendingPick.current = null
-    if (opened && !opened.current()) { e.target.value = ""; return }
+    const visit = pendingPick.current
+    pendingPick.current = undefined
     const selection = prepareFolderSelection(Array.from(e.target.files || []));
     e.target.value = '';
     if (selection.skipped > 0) {
@@ -945,7 +949,7 @@ const ActionsDropdown = ({
         count: selection.files.length,
         total_bytes: selection.files.reduce((sum, file) => sum + file.size, 0),
       });
-      handleAndUploadFiles(filesToFileList(selection.files), 'folder-picker');
+      handleAndUploadFiles(filesToFileList(selection.files), 'folder-picker', false, visit);
       setIsOpen(false);
     }
   };
@@ -4748,6 +4752,8 @@ function ChatInterfaceContent() {
     uploadedFiles,
     selectChat,
     setUploadedFiles,
+    attachedFiles,
+    draftFiles,
     getUploadSignal,
     chatType, setChatType,
     availableModels, regenerateMessage,
@@ -5100,31 +5106,14 @@ function ChatInterfaceContent() {
   const chatCreationInitiated = React.useRef(false);
   const prevChatIdRef = React.useRef<string | undefined>();
   const composerHighlightOverlayRef = React.useRef<HTMLDivElement>(null);
-  // Mirror of `uploadedFiles` for use inside async/event handlers that
-  // outlive the render closure (paste listener, drop handler, etc.) —
-  // reading from state directly would capture stale values.
-  const uploadedFilesRef = React.useRef<any[]>([]);
-  React.useEffect(() => { uploadedFilesRef.current = uploadedFiles; }, [uploadedFiles]);
   const inFlightSendKeysRef = React.useRef<Map<string, { startedAt: number; idempotencyKey: string }>>(new Map());
-  // Universal-ingest bookkeeping: chips cancelled mid-upload (their XHR
-  // result must not resurrect them) + content-hash dedup of attachments.
-  const cancelledTempIdsRef = React.useRef<Set<string>>(new Set());
-  // In-flight upload requests keyed by chip tempId, so removing the chip
-  // ("Cancelar subida") actually aborts the transfer instead of hiding it.
-  const uploadAbortByTempRef = React.useRef(new Map<string, { controller: AbortController; tempIds: string[] }>());
-  const attachmentHashesRef = React.useRef<Set<string>>(new Set());
-  const attachmentHashByIdRef = React.useRef<Map<string, string>>(new Map());
 
   const updateUploadedFileById = React.useCallback((
     fileId: string,
     updater: (file: any) => any,
   ) => {
-    setUploadedFiles((cur: any[]) => {
-      const next = cur.map((file: any) => resolveUploadFileId(file) === fileId ? updater(file) : file);
-      uploadedFilesRef.current = next;
-      return next;
-    });
-  }, [setUploadedFiles]);
+    draftFiles.update(file => resolveUploadFileId(file) === fileId ? updater(file) : file);
+  }, [draftFiles]);
 
   const hydrateUploadedFileFromBackend = React.useCallback(async (fileId: string) => {
     try {
@@ -5202,23 +5191,18 @@ function ChatInterfaceContent() {
           if (cancelled) return;
           const rows = Array.isArray(body?.files) ? body.files : Array.isArray(body?.statuses) ? body.statuses : [];
           const byId = new Map<string, any>(rows.map((row: any) => [String(row.id || row.fileId), row]));
-          setUploadedFiles((current: any[]) => {
-            const next = current.map((file: any) => {
-              const row = byId.get(resolveUploadFileId(file) || "");
-              const stage = row?.processingStage || row?.stage;
-              if (!stage || file.status === "uploading") return file;
-              const error = row.processingError ?? row.error ?? null;
-              const status = stage === "ready" ? "ready" : stage === "failed" ? "failed" : "processing";
-              // Long recordings report live progress (%, ETA) from the media job.
-              const processingProgress = status === "processing" ? (row.processingProgress ?? null) : null;
-              const progressKey = processingProgress ? `${processingProgress.stage}:${processingProgress.percent}:${processingProgress.etaSeconds}` : "";
-              const currentProgressKey = file.processingProgress ? `${file.processingProgress.stage}:${file.processingProgress.percent}:${file.processingProgress.etaSeconds}` : "";
-              if (file.processingStage === stage && (file.processingError ?? null) === error && file.status === status && progressKey === currentProgressKey) return file;
-              return { ...file, processingStage: stage, processingError: error, status, processingProgress };
-            });
-            if (next.every((file: any, index: number) => file === current[index])) return current;
-            uploadedFilesRef.current = next;
-            return next;
+          draftFiles.update(file => {
+            const row = byId.get(resolveUploadFileId(file) || "");
+            const stage = row?.processingStage || row?.stage;
+            if (!stage || file.status === "uploading") return file;
+            const error = row.processingError ?? row.error ?? null;
+            const status = stage === "ready" ? "ready" : stage === "failed" ? "failed" : "processing";
+            // Long recordings report live progress (%, ETA) from the media job.
+            const processingProgress = status === "processing" ? (row.processingProgress ?? null) : null;
+            const progressKey = processingProgress ? `${processingProgress.stage}:${processingProgress.percent}:${processingProgress.etaSeconds}` : "";
+            const currentProgressKey = file.processingProgress ? `${file.processingProgress.stage}:${file.processingProgress.percent}:${file.processingProgress.etaSeconds}` : "";
+            if (file.processingStage === stage && (file.processingError ?? null) === error && file.status === status && progressKey === currentProgressKey) return file;
+            return { ...file, processingStage: stage, processingError: error, status, processingProgress };
           });
         }
       } catch { /* A disconnected tab resumes polling without failing uploads. */ }
@@ -5226,7 +5210,7 @@ function ChatInterfaceContent() {
     };
     timer = setTimeout(tick, 1000);
     return () => { cancelled = true; if (timer) clearTimeout(timer); };
-  }, [processingWatchKey, setUploadedFiles]);
+  }, [processingWatchKey, draftFiles]);
 
   const handlePasteCaptureActionRef = React.useRef<
     (action: PasteCaptureAction, result: PasteCaptureResult, source?: "text/plain") => void
@@ -5367,7 +5351,7 @@ function ChatInterfaceContent() {
     const onReuse = (ev: Event) => {
       const detail = (ev as CustomEvent).detail || {};
       if (!detail.id) return;
-      const already = uploadedFilesRef.current.some((f: any) => (f.id || f.tempId) === detail.id);
+      const already = attachedFiles().some((f: any) => (f.id || f.tempId) === detail.id);
       if (already) {
         if (String(detail.mimeType || '').startsWith('image/')) {
           setUploadedFiles((cur: any[]) => [
@@ -5394,7 +5378,7 @@ function ChatInterfaceContent() {
     };
     window.addEventListener('sira:reuse-attachment', onReuse);
     return () => window.removeEventListener('sira:reuse-attachment', onReuse);
-  }, [setUploadedFiles]);
+  }, [attachedFiles, setUploadedFiles]);
   // True while the IME is composing a multi-keystroke character (CJK,
   // Spanish accents, dead keys). Paste handler must NOT intercept paste
   // during composition or it scrambles the in-flight character.
@@ -5570,25 +5554,8 @@ function ChatInterfaceContent() {
     wasStreamingRef.current = isCurrentChatStreaming
   }, [isCurrentChatStreaming]);
 
-  const [isUploading, setIsUploading] = React.useState(false);
-  // Drops, pastes and retries upload concurrently; isUploading stays true
-  // until the last one in flight ends, not the first.
-  const activeUploadsRef = React.useRef(0);
+  const isUploading = uploadedFiles.some(isComposerFileUploadPending);
   const [isDragging, setIsDragging] = React.useState(false);
-  const [uploadProgress, setUploadProgress] = React.useState<{ [key: string]: number }>({});
-  // Leaving the page mid-upload (a multi-GB recording) asks first: the
-  // browser's own confirmation, no in-app UI. A resumable upload can be
-  // picked up again by re-selecting the same file, but closing the tab
-  // stops it.
-  React.useEffect(() => {
-    if (!isUploading || typeof window === 'undefined') return undefined;
-    const warn = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-      event.returnValue = '';
-    };
-    window.addEventListener('beforeunload', warn);
-    return () => window.removeEventListener('beforeunload', warn);
-  }, [isUploading]);
 
   // Local sending / intent state so Stop button appears immediately on Enter
   const [isSending, setIsSending] = React.useState(false);
@@ -6148,32 +6115,17 @@ function ChatInterfaceContent() {
   const readyCodePreview = useChatCodingPreview(codeWorkspace);
   const codingQuote = useCodingQuote(codeWorkspace, user?.id, currentChatId)
   const [copyChoice, setCopyChoice] = React.useState<UploadCopyChoice | null>(null)
-  const releaseUploads = React.useCallback((files: WeakSet<object>, unmounted: boolean) => {
-    activeUploadsRef.current = 0
-    uploadAbortByTempRef.current.clear()
-    cancelledTempIdsRef.current.clear()
-    // A new visit starts with a separate dedupe index. A delayed reader
-    // of the old set must never see hashes from the new draft.
-    attachmentHashesRef.current = new Set()
-    attachmentHashByIdRef.current = new Map()
-    setUploadedFiles((rows: any[]) => {
-      const kept = rows.filter(row => !files.has(row?.file) || (unmounted && row.status !== "uploading" && !row.uploadCheck))
-      if (kept.length === rows.length) return rows
-      uploadedFilesRef.current = kept
-      return kept
-    })
-    if (!unmounted) {
-      setCopyChoice(null)
-      setUploadProgress({})
-      setIsUploading(false)
-    }
-  }, [setUploadedFiles])
-  const uploadVisit = useComposerUploads({
-    owner: currentChat?.userId && currentChat.userId !== user?.id ? "" : user?.id || "",
+  // What was open about a file of the chat being left.
+  const closeFileViews = React.useCallback(() => {
+    setCopyChoice(null)
+    setComposerPreviewIndex(null)
+  }, [])
+  const uploadProgress = useComposerUploads({
+    owner: currentChat?.userId && currentChat.userId !== user?.id ? "" : String(user?.id || ""),
     chatId: currentChatId,
     projectId: currentChat?.projectId ?? currentChat?.project?.id ?? null,
     workspaceId: codeWorkspace?.projectId ?? null,
-  }, getUploadSignal, releaseUploads)
+  }, draftFiles, getUploadSignal, closeFileViews)
   React.useEffect(() => {
     setCodePanelOpen(false);
   }, [user?.id, currentChat?.id]);
@@ -6284,7 +6236,6 @@ function ChatInterfaceContent() {
       // Continue through the existing stream without modifying the user's draft or attachments.
       const resumed = await addMessage(GITHUB_RESUME_TEXT, [], targetChat, false, 'text', {
         idempotencyKey: `github-handoff-${detail.handoffId}`,
-        preserveComposerAttachments: true,
         codingWorkspace: Boolean(codeWorkspace && codeWorkspace.chatId === detail.chatId),
       });
       if (!resumed) throw new Error("github_resume_not_started");
@@ -6373,10 +6324,6 @@ function ChatInterfaceContent() {
     setSplitViewContent(null);
     setComposerPreviewIndex(null);
     setSelectedWordText(null);
-    uploadedFilesRef.current = [];
-    setUploadedFiles([]);
-    attachmentHashesRef.current.clear();
-    setUploadProgress({});
     if (!currentChatIdRef.current) setInput(homeDraft || "");
     setSelectedVideoModel(DEFAULT_VIDEO_MODEL);
 
@@ -6385,7 +6332,7 @@ function ChatInterfaceContent() {
     setComputerUseStatus('idle');
     setComputerUseAppMode(null);
     setComputerUseScreenshot(null);
-  }, [setActiveSearchActivityId, closeAllToolsAndConnectors, setChatType, clearReasoning, setUploadedFiles, closeSources, loadChatDraft]);
+  }, [setActiveSearchActivityId, closeAllToolsAndConnectors, setChatType, clearReasoning, closeSources, loadChatDraft]);
 
   // «Detener» on the transcriptions this chat handed off: the server closes
   // their deliveries, stops the recordings and leaves one line that settles
@@ -8633,7 +8580,6 @@ But first, you need to connect your Spotify account securely using the button be
   // Listen for "Nuevo chat" button click to reset all states
   React.useEffect(() => {
     const handleResetChatState = () => {
-      uploadVisit.reset()
       devLog('🔄 Resetting all chat states (New Chat clicked)');
       autoVideoActivationRef.current = false;
       resetAllToolsAndConnectors();
@@ -8646,7 +8592,7 @@ But first, you need to connect your Spotify account securely using the button be
     return () => {
       window.removeEventListener('resetChatState', handleResetChatState);
     };
-  }, [resetAllToolsAndConnectors, uploadVisit]);
+  }, [resetAllToolsAndConnectors]);
 
   // Sidebar «··· Más» → Video / Voz / Imagen / Música opens a fresh chat with
   // that mode selected. The launch is picked up on mount (navigation from
@@ -8723,7 +8669,8 @@ But first, you need to connect your Spotify account securely using the button be
     chatId: currentChatId,
     chats,
     getUploadSignal,
-    occupied: Boolean(isUploading || uploadedFiles.length || replyImageTarget),
+    occupied: Boolean(uploadedFiles.length || replyImageTarget),
+    replying: Boolean(replyImageTarget),
     streaming: activeStreamingChatIds,
     selectChat,
     openDraft: () => {
@@ -8961,23 +8908,27 @@ But first, you need to connect your Spotify account securely using the button be
   }, [currentChat?.id, selectChat]);
 
   // File upload logic with instant preview, REAL progress, retry, and
-  // source-channel telemetry. All state writes use functional updates
-  // so concurrent drops/pastes can't clobber each other.
+  // source-channel telemetry. The files belong to the chat they were chosen
+  // in: opening another chat or another page does not stop them.
   const handleAndUploadFiles = React.useCallback(async (
     files: FileList,
     sourceChannel: string = 'picker',
     createAnotherCopy = false,
+    visit = draftFiles.capture(),
   ) => {
     if (files.length === 0) return;
-    const visit = uploadVisit.capture()
-    if (!visit) return false
+    if (!visit?.alive()) return false
+    // Away from its chat, what went wrong is told by the chip on return.
+    const say = (kind: 'error' | 'info' | 'success', message: string) => {
+      if (visit.current()) toast[kind](message);
+    };
 
     let filesToUpload = Array.from(files);
 
     if (chatType === 'video') {
       const imageFiles = filesToUpload.filter(file => file.type.startsWith('image/'));
       if (imageFiles.length === 0) {
-        toast.error("Solo se permiten imágenes en este modo.");
+        say('error', "Solo se permiten imágenes en este modo.");
         return;
       }
       filesToUpload = imageFiles;
@@ -8988,8 +8939,8 @@ But first, you need to connect your Spotify account securely using the button be
     // preflight so known-bad files (for example Office ~$ lock files) are
     // explained immediately and never become failed retry chips.
     const { accepted, rejected } = validateBatch(filesToUpload, {
-      existingCount: uploadedFilesRef.current.length,
-      existingMediaCount: uploadedFilesRef.current.filter(isMediaUpload).length,
+      existingCount: visit.rows().length,
+      existingMediaCount: visit.rows().filter(isMediaUpload).length,
     });
     if (rejected.length > 0) {
       const grouped = rejected.reduce<Record<string, number>>((acc, r) => {
@@ -8997,41 +8948,35 @@ But first, you need to connect your Spotify account securely using the button be
         return acc;
       }, {});
       Object.entries(grouped).forEach(([reason, n]) => {
-        toast.error(n > 1 ? `${reason} (${n} archivos)` : reason);
+        say('error', n > 1 ? `${reason} (${n} archivos)` : reason);
       });
     }
     if (accepted.length === 0) return;
     filesToUpload = accepted;
 
-    // Content-hash dedup — the same bytes can't be attached twice in a
-    // conversation. Hashing must never block an upload, so any failure
+    // Content-hash dedup — the same bytes can't be attached twice to a
+    // message. Hashing must never block an upload, so any failure
     // falls through to "no dedup" silently.
-    let batchHashes: Map<File, string> | null = null;
     try {
-      const { unique, duplicates, hashes } = await dedupeFiles(filesToUpload, attachmentHashesRef.current);
-      if (!visit.current()) return false
+      const { unique, duplicates, hashes } = await dedupeFiles(
+        filesToUpload, visit.rows().flatMap(row => contentHashes.get(row?.file) ?? []));
+      if (!visit.alive()) return false
+      hashes.forEach((hash, file) => contentHashes.set(file, hash));
       if (duplicates.length > 0) {
-        toast.info(duplicates.length === 1
+        say('info', duplicates.length === 1
           ? `"${duplicates[0].name}" ya está adjunto — duplicado omitido.`
           : `${duplicates.length} archivos duplicados omitidos.`);
       }
       if (unique.length === 0) return;
       filesToUpload = unique;
-      batchHashes = hashes;
     } catch { /* hash dedup is best-effort */ }
-    if (!visit.current()) return false
+    if (!visit.alive()) return false
 
     // Build temp objects with stable IDs we can map to per-file progress.
     const tempFiles = filesToUpload.map((file) => {
-      visit.files.add(file)
       const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const preview = shouldCreateLocalMediaPreview(file) ? URL.createObjectURL(file) : null;
       const longPasteMeta = getLongPasteMetadata(file);
-      const contentHash = batchHashes?.get(file) || null;
-      if (contentHash) {
-        attachmentHashesRef.current.add(contentHash);
-        attachmentHashByIdRef.current.set(tempId, contentHash);
-      }
       return {
         tempId,
         name: file.name,
@@ -9048,12 +8993,7 @@ But first, you need to connect your Spotify account securely using the button be
       };
     });
 
-    setUploadedFiles((cur: any[]) => {
-      if (!visit.current()) return cur
-      const next = [...cur, ...tempFiles];
-      uploadedFilesRef.current = next;
-      return next;
-    });
+    visit.setRows(cur => [...cur, ...tempFiles]);
 
     // Best-effort media metadata: mini-waveform + duration for audio,
     // thumbnail + duration badge for video. Fire-and-forget; the chip
@@ -9061,14 +9001,9 @@ But first, you need to connect your Spotify account securely using the button be
     tempFiles.forEach((tf) => {
       const mime = tf.type || '';
       const applyMediaMeta = (meta: { durationSeconds?: number; peaks?: number[]; thumbnailDataUrl?: string | null } | null) => {
-        if (!meta || !visit.current()) return;
+        if (!meta) return;
         tf.mediaMeta = { ...(tf.mediaMeta || {}), ...meta };
-        setUploadedFiles((cur: any[]) => {
-          if (!visit.current()) return cur
-          const next = cur.map(f => (f.tempId === tf.tempId ? { ...f, mediaMeta: tf.mediaMeta } : f));
-          uploadedFilesRef.current = next;
-          return next;
-        });
+        visit.setRows(cur => cur.map(f => (f.tempId === tf.tempId ? { ...f, mediaMeta: tf.mediaMeta } : f)));
       };
       const chipHint = { name: tf.name, type: mime };
       if (isAudioComposerFile(chipHint) || mime.startsWith('audio/')) {
@@ -9081,14 +9016,11 @@ But first, you need to connect your Spotify account securely using the button be
     });
 
     // Initialize per-temp progress at 0.
-    setUploadProgress(prev => {
+    visit.setProgress(prev => {
       const next = { ...prev };
       tempFiles.forEach(tf => { next[tf.tempId] = 0; });
       return next;
     });
-
-    activeUploadsRef.current += 1;
-    setIsUploading(true);
 
     try {
       // Large media (≥ 80 MB) never fits one proxied request: it is isolated
@@ -9105,18 +9037,18 @@ But first, you need to connect your Spotify account securely using the button be
       // parallel queue below: 100 recordings no longer wait for each other
       // one by one, and each one still keeps its own cancel and progress.
       const processChunk = async (chunk: (typeof uploadChunks)[number], chunkIndex: number, queueSignal?: AbortSignal) => {
-        if (!visit.current()) return
+        if (!visit.alive()) return
         const chunkTemps = chunk.temps;
         const chunkTempIds = new Set(chunkTemps.map(tf => tf.tempId));
-        // Every chip of this sub-batch was removed before it started: skip it.
-        if (chunkTemps.length > 0 && chunkTemps.every(tf => cancelledTempIdsRef.current.has(tf.tempId))) return;
+        // Every chip of this sub-batch was removed ("Cancelar subida").
+        const removed = () => chunkTemps.length > 0 && !chunkTemps.some(tf => visit.has(tf.tempId));
+        if (removed()) return;
         const chunkAbort = new AbortController();
         if (queueSignal) {
           if (queueSignal.aborted) return;
           queueSignal.addEventListener('abort', () => chunkAbort.abort(), { once: true });
         }
-        const chunkAbortEntry = { controller: chunkAbort, tempIds: chunkTemps.map(tf => tf.tempId) };
-        chunkTemps.forEach(tf => uploadAbortByTempRef.current.set(tf.tempId, chunkAbortEntry));
+        const untrack = visit.track(chunkAbort, [...chunkTempIds]);
 
         try {
           // Recordings worth it travel as audio extracted in the browser
@@ -9133,16 +9065,15 @@ But first, you need to connect your Spotify account securely using the button be
           const prepared = await prepareMediaForUpload(chunk.files, {
             signal: chunkAbort.signal,
             onProgress: (index, fraction) => {
-              if (!visit.current()) return
               const tf = chunkTemps[index];
               if (!tf) return;
               const pct = Math.round(fraction * EXTRACTION_PROGRESS_SHARE);
               if (pct <= (extractionPct.get(index) ?? -1)) return;
               extractionPct.set(index, pct);
-              setUploadProgress(prev => (pct > (prev[tf.tempId] || 0) ? { ...prev, [tf.tempId]: pct } : prev));
+              visit.setProgress(prev => (pct > (prev[tf.tempId] || 0) ? { ...prev, [tf.tempId]: pct } : prev));
             },
           });
-          if (!visit.current()) return
+          if (!visit.alive()) return
           const files = prepared.files;
           const isExtracted = (file: File) => prepared.clientExtracted.has(file);
           // A file whose extraction ran but came back empty-handed uploads the
@@ -9156,8 +9087,7 @@ But first, you need to connect your Spotify account securely using the button be
           // recording already spent its first share on the extraction.
           let lastUploadStage = ""
           const reportChunkProgress = (pct: number) => {
-            if (!visit.current()) return
-            setUploadProgress(prev => {
+            visit.setProgress(prev => {
               const next = { ...prev };
               chunkTemps.forEach((tf, idx) => {
                 const shifted = spentExtraction(idx) ? Math.round(EXTRACTION_PROGRESS_SHARE + (pct * (100 - EXTRACTION_PROGRESS_SHARE)) / 100) : pct;
@@ -9172,18 +9102,13 @@ But first, you need to connect your Spotify account securely using the button be
           const accept = (response: any) => {
             if (!response.files) {
               failedChunkCount += 1;
-              setUploadedFiles((cur: any[]) => {
-                if (!visit.current()) return cur
-                const next = cur.map(f => chunkTempIds.has(f.tempId) ? { ...f, status: 'failed', uploadError: 'Respuesta sin archivos' } : f);
-                uploadedFilesRef.current = next;
-                return next;
-              });
-              toast.error('La subida falló. Toca el ícono de reintento en el archivo.');
+              visit.setRows(cur => cur.map(f => chunkTempIds.has(f.tempId) ? { ...f, status: 'failed', uploadError: 'Respuesta sin archivos' } : f));
+              say('error', 'La subida falló. Toca el ícono de reintento en el archivo.');
               return;
             }
 
             // Snap this sub-batch to 100% and swap temps for server entries.
-            setUploadProgress(prev => {
+            visit.setProgress(prev => {
               const next = { ...prev };
               chunkTemps.forEach(tf => { next[tf.tempId] = 100; });
               return next;
@@ -9204,7 +9129,7 @@ But first, you need to connect your Spotify account securely using the button be
                 grouped[reason] = (grouped[reason] || 0) + 1;
               });
               Object.entries(grouped).forEach(([reason, n]) => {
-                toast.error(n > 1 ? `${reason} (${n} archivos)` : reason);
+                say('error', n > 1 ? `${reason} (${n} archivos)` : reason);
               });
             }
             const merged = response.files.map((f: any, idx: number) => {
@@ -9219,8 +9144,8 @@ But first, you need to connect your Spotify account securely using the button be
                   size: chunkTemps[idx]?.size ?? f.size,
                   type: chunkTemps[idx]?.type || f.type || f.mimeType,
                 } : {}),
-                // Keep the tempId so chip identity (animations, hash bookkeeping,
-                // cancel tracking) survives the temp → server swap.
+                // Keep the tempId so chip identity (animations, cancel
+                // tracking) survives the temp → server swap.
                 tempId: chunkTemps[idx]?.tempId ?? f.tempId,
                 file: chunkTemps[idx]?.file ?? f.file,
                 preview: chunkTemps[idx]?.preview ?? f.preview,
@@ -9239,10 +9164,9 @@ But first, you need to connect your Spotify account securely using the button be
               };
             // A chip removed while its upload was in flight acts as CANCEL —
             // do not resurrect it when the XHR completes.
-            }).filter((m: any, idx: number) => !cancelledTempIdsRef.current.has(chunkTemps[idx]?.tempId));
+            }).filter((_: any, idx: number) => !chunkTemps[idx] || visit.has(chunkTemps[idx].tempId));
             acceptedUploads += merged.filter((m: any) => m.status !== 'failed' && resolveUploadFileId(m)).length;
-            setUploadedFiles((cur: any[]) => {
-              if (!visit.current()) return cur
+            visit.setRows(cur => {
               const byTemp = new Map(merged.map((m: any) => [m.tempId, m]));
               // Swap each temp chip in place and only if it is still in the
               // composer, so drop order and manual reordering are kept, and a
@@ -9260,40 +9184,33 @@ But first, you need to connect your Spotify account securely using the button be
               if (keptChunkTemp) {
                 merged.forEach((m: any) => { if (!chunkTempIds.has(m.tempId)) next.push(m); });
               }
-              uploadedFilesRef.current = next;
               return next;
             });
             chunkTemps.forEach(tf => {
               const mergedFile = merged.find((file: any) => file.tempId === tf.tempId);
               if (!mergedFile || !(tf.file instanceof File) || !String(tf.type || "").startsWith("image/")) return;
               void recognizeImageWithRetry(tf.file, { timeoutMs: 4500 }).then((ocr) => {
-                if (!ocr.text || !visit.current()) return;
-                setUploadedFiles((cur: any[]) => {
-                  if (!visit.current()) return cur
-                  const next = cur.map((f: any) =>
-                    f.tempId === tf.tempId
-                      ? {
-                          ...f,
-                          extractedText: ocr.text,
-                          ocr: {
-                            ...(f.ocr || {}),
-                            confidence: ocr.confidence,
-                            provider: "tesseract.js",
-                            clientPreprocess: true,
-                            retries: ocr.retries,
-                          },
-                        }
-                      : f
-                  );
-                  uploadedFilesRef.current = next;
-                  return next;
-                });
+                if (!ocr.text) return;
+                visit.setRows(cur => cur.map((f: any) =>
+                  f.tempId === tf.tempId
+                    ? {
+                        ...f,
+                        extractedText: ocr.text,
+                        ocr: {
+                          ...(f.ocr || {}),
+                          confidence: ocr.confidence,
+                          provider: "tesseract.js",
+                          clientPreprocess: true,
+                          retries: ocr.retries,
+                        },
+                      }
+                    : f
+                ));
               }).catch(() => {});
             });
 
             setTimeout(() => {
-              if (!visit.current()) return
-              setUploadProgress(prev => {
+              visit.setProgress(prev => {
                 const next = { ...prev };
                 chunkTemps.forEach(tf => { delete next[tf.tempId]; });
                 return next;
@@ -9310,7 +9227,7 @@ But first, you need to connect your Spotify account securely using the button be
                 visit.destination.owner, visit.destination.workspaceId, visit.destination.projectId, visit.destination.chatId,
               ]),
               onProgress: (percent, _loaded, total, stats) => {
-                if (!visit.current() || chunkAbort.signal.aborted) return
+                if (!visit.alive() || chunkAbort.signal.aborted) return
                 const phase = stats?.phase || "uploading"
                 // Reading bytes for local verification is not network progress.
                 const preparedPercent = phase === "preparing" && total > 0
@@ -9319,20 +9236,15 @@ But first, you need to connect your Spotify account securely using the button be
                 const stage = phase + ":" + preparedPercent
                 if (stage === lastUploadStage) return
                 lastUploadStage = stage
-                setUploadedFiles((cur: any[]) => {
-                  if (!visit.current()) return cur
-                  const next = cur.map(f => f.status === "uploading" && chunkTempIds.has(f.tempId)
-                    ? { ...f, uploadPhase: phase, preparedPercent } : f)
-                  uploadedFilesRef.current = next
-                  return next
-                })
+                visit.setRows(cur => cur.map(f => f.status === "uploading" && chunkTempIds.has(f.tempId)
+                  ? { ...f, uploadPhase: phase, preparedPercent } : f))
               },
               clientExtracted: prepared.clientExtracted.get(files[0]) ?? null,
               // A re-extraction is a different encode (new Ogg serials) of the
               // same size and date: never join it to an older session's parts.
               ...(isExtracted(files[0]) ? { resume: false } : {}),
             })
-            if (visit.current()) accept(response)
+            if (visit.alive()) accept(response)
             return
           }
 
@@ -9341,8 +9253,7 @@ But first, you need to connect your Spotify account securely using the button be
           await visit.receipts.submit({
             ids: chunkTemps.map(tf => tf.tempId), index: chunkIndex,
             chatId: visit.destination.chatId, signal: visit.signal,
-            current: () => visit.current() && !chunkAbort.signal.aborted &&
-              chunkTemps.some(tf => !cancelledTempIdsRef.current.has(tf.tempId)),
+            current: () => visit.alive() && !chunkAbort.signal.aborted && !removed(),
             send: ({ key, chatId }) => apiClient.uploadFiles(filesToFileList(files), {
               sourceChannel,
               idempotencyKey: key, uploadReceipt: { chatId },
@@ -9354,37 +9265,25 @@ But first, you need to connect your Spotify account securely using the button be
             read: (intent, signal) => apiClient.getUploadReceipt(intent, signal),
             accept,
             hold: (message, checking) => {
-              setUploadedFiles((cur: any[]) => {
-                if (!visit.current()) return cur
-                const next = cur.map(f => chunkTempIds.has(f.tempId)
-                  ? { ...f, status: 'failed', uploadError: message, uploadCheck: true, checkingUpload: checking } : f)
-                uploadedFilesRef.current = next
-                return next
-              })
+              visit.setRows(cur => cur.map(f => chunkTempIds.has(f.tempId)
+                ? { ...f, status: 'failed', uploadError: message, uploadCheck: true, checkingUpload: checking } : f))
               if (!checking) {
                 failedChunkCount += 1
-                toast.info(message)
+                say('info', message)
               }
             },
           })
         } catch (chunkError: any) {
-          if (!visit.current()) return
-          // Cancelled by the user (every chip removed): no failure toast, the
-          // chips are already gone.
-          if (chunkError?.name === 'AbortError' && chunkTemps.every(tf => cancelledTempIdsRef.current.has(tf.tempId))) return;
+          // Cancelled by the user (every chip removed): nothing to report.
+          if (!visit.alive() || removed()) return
           failedChunkCount += 1;
           console.error('File upload chunk failed:', chunkError);
           const reason = chunkError?.message || 'Error de subida';
-          setUploadedFiles((cur: any[]) => {
-            if (!visit.current()) return cur
-            const next = cur.map(f => chunkTempIds.has(f.tempId)
-              ? { ...f, status: 'failed', uploadError: reason, needsCopyConfirmation: chunkError?.needsCopyConfirmation === true } : f);
-            uploadedFilesRef.current = next;
-            return next;
-          });
-          toast.error(reason);
+          visit.setRows(cur => cur.map(f => chunkTempIds.has(f.tempId)
+            ? { ...f, status: 'failed', uploadError: reason, needsCopyConfirmation: chunkError?.needsCopyConfirmation === true } : f));
+          say('error', reason);
         } finally {
-          if (visit.current()) chunkTemps.forEach(tf => uploadAbortByTempRef.current.delete(tf.tempId));
+          untrack();
         }
       };
 
@@ -9395,51 +9294,42 @@ But first, you need to connect your Spotify account securely using the button be
         uploadChunks.map((chunk, chunkIndex) => ({ id: String(chunkIndex), run: (signal: AbortSignal) => processChunk(chunk, chunkIndex, signal) })),
         { concurrency: uploadConcurrencyFor(uploadChunks.length, DEFAULT_PARALLEL_UPLOADS), signal: visit.signal },
       ).done;
-      if (!visit.current()) return false
+      if (!visit.alive()) return false
 
       if (filesToUpload.length >= 25 && failedChunkCount === 0) {
-        toast.success(`${filesToUpload.length} archivos recibidos. SiraGPT los analizará en segundo plano.`);
+        say('success', `${filesToUpload.length} archivos recibidos. SiraGPT los analizará en segundo plano.`);
       }
       return failedChunkCount === 0 && acceptedUploads === filesToUpload.length;
     } catch (error: any) {
-      if (!visit.current()) return false
+      if (!visit.alive()) return false
       console.error('File upload failed:', error);
       const reason = error?.message || 'Error de subida';
-      toast.error(reason);
+      say('error', reason);
       // Mark as failed (don't remove) so the user can retry without
       // re-dragging the file.
       const tempIds = new Set(tempFiles.map(tf => tf.tempId));
-      setUploadedFiles((cur: any[]) => {
-        if (!visit.current()) return cur
-        const next = cur.map(f => tempIds.has(f.tempId) ? { ...f, status: 'failed', uploadError: reason } : f);
-        uploadedFilesRef.current = next;
-        return next;
-      });
+      visit.setRows(cur => cur.map(f => tempIds.has(f.tempId) ? { ...f, status: 'failed', uploadError: reason } : f));
       // Previews are intentionally KEPT alive on failure so the chip
       // can render its thumbnail next to the retry button.
     } finally {
-      if (visit.current()) {
-        activeUploadsRef.current = Math.max(0, activeUploadsRef.current - 1);
-        setIsUploading(activeUploadsRef.current > 0);
-        setUploadProgress(prev => {
-          const next = { ...prev };
-          tempFiles.forEach(tf => { delete next[tf.tempId]; });
-          return next;
-        });
-      }
+      visit.setProgress(prev => {
+        const next = { ...prev };
+        tempFiles.forEach(tf => { delete next[tf.tempId]; });
+        return next;
+      });
     }
-  }, [chatType, setUploadedFiles, uploadVisit]);
+  }, [chatType, draftFiles]);
 
   /**
    * Retry an upload that previously failed. Reuses the in-memory File
    * object stored on the chip — no need for the user to re-drop.
    */
   const retryUpload = React.useCallback(async (failedFile: any) => {
+    const visit = draftFiles.capture()
     if (failedFile.uploadCheck) {
       // Checking a lost receipt has no path to handleAndUploadFiles, even
       // after a 404, a late callback, or a change of account.
-      const visit = uploadVisit.capture()
-      if (visit?.current() && visit.files.has(failedFile.file)) await visit.receipts.check(failedFile.tempId)
+      await visit?.receipts.check(failedFile.tempId)
       return
     }
     const durableId = resolveUploadFileId(failedFile);
@@ -9457,33 +9347,25 @@ But first, you need to connect your Spotify account securely using the button be
       toast.error('No se puede reintentar — el archivo se perdió. Vuelve a arrastrarlo.');
       return;
     }
-    const hashKey = failedFile.tempId || failedFile.id;
+    if (!visit) return
+    const chipKey = failedFile.tempId || failedFile.id;
     const send = async (anotherCopy: boolean) => {
-      const failedHash = attachmentHashByIdRef.current.get(hashKey);
-      if (failedHash) attachmentHashesRef.current.delete(failedHash);
-      attachmentHashByIdRef.current.delete(hashKey);
-      setUploadedFiles((cur: any[]) => {
-        const next = cur.filter(f => (f.tempId || f.id) !== hashKey);
-        uploadedFilesRef.current = next;
-        return next;
-      });
-      await handleAndUploadFiles(filesToFileList([localFile]), failedFile.sourceChannel || 'retry', anotherCopy);
+      visit.setRows(cur => cur.filter(f => (f.tempId || f.id) !== chipKey));
+      await handleAndUploadFiles(filesToFileList([localFile]), failedFile.sourceChannel || 'retry', anotherCopy, visit);
     }
     if (!failedFile.needsCopyConfirmation) return send(false)
-    const visit = uploadVisit.capture()
-    if (!visit?.current() || !visit.files.has(localFile)) return
     let accepted = false
     setCopyChoice({
       name: localFile.name,
       accept() {
-        if (accepted || !visit.current() || !uploadedFilesRef.current.some(
+        if (accepted || !visit.current() || !visit.rows().some(
           f => f.tempId === failedFile.tempId && f.file === localFile && f.needsCopyConfirmation,
         )) return
         accepted = true
         void send(true)
       },
     })
-  }, [handleAndUploadFiles, setUploadedFiles, updateUploadedFileById, uploadVisit]);
+  }, [handleAndUploadFiles, updateUploadedFileById, draftFiles]);
 
   React.useEffect(() => {
     handlePasteCaptureActionRef.current = (action, result, source) => {
@@ -9491,8 +9373,8 @@ But first, you need to connect your Spotify account securely using the button be
         // Never replace sanitized Markdown with the clipboard's plain mirror.
         const documentFile = createLongPasteDocumentFile(source === "text/plain" ? result.rawText : result.normalizedText);
         const { accepted, rejected } = validateBatch([documentFile], {
-          existingCount: uploadedFilesRef.current.length,
-          existingMediaCount: uploadedFilesRef.current.filter(isMediaUpload).length,
+          existingCount: attachedFiles().length,
+          existingMediaCount: attachedFiles().filter(isMediaUpload).length,
         });
         if (rejected.length > 0) {
           rejected.forEach(r => toast.error(r.reason));
@@ -9563,13 +9445,14 @@ But first, you need to connect your Spotify account securely using the button be
     dragCounter.current = 0;
     // Traverse dropped directories + subfolders synchronously captured from DataTransfer
     // before awaiting, or fall back to flat file extraction.
-    const visit = uploadVisit.capture()
+    // They go to the chat they were dropped in.
+    const visit = draftFiles.capture()
     if (!visit) return
     const all = await extractFilesFromDataTransferAsync(e.dataTransfer);
-    if (!visit.current() || all.length === 0) return;
+    if (!visit.alive() || all.length === 0) return;
     const { accepted, rejected } = validateBatch(all, {
-      existingCount: uploadedFilesRef.current.length,
-      existingMediaCount: uploadedFilesRef.current.filter(isMediaUpload).length,
+      existingCount: visit.rows().length,
+      existingMediaCount: visit.rows().filter(isMediaUpload).length,
     });
     if (rejected.length > 0) {
       // Group identical reasons into a single toast so 8 rejected files
@@ -9590,7 +9473,7 @@ But first, you need to connect your Spotify account securely using the button be
         rejected_count: rejected.length,
         rejected_codes: rejected.map(r => r.code),
       });
-      handleAndUploadFiles(filesToFileList(accepted), 'drop');
+      handleAndUploadFiles(filesToFileList(accepted), 'drop', false, visit);
     }
   };
 
@@ -9640,13 +9523,13 @@ But first, you need to connect your Spotify account securely using the button be
       e.preventDefault();
       setIsDragging(false);
       dragCounter.current = 0;
-      const visit = uploadVisit.capture()
+      const visit = draftFiles.capture()
       if (!visit) return
       const all = await extractFilesFromDataTransferAsync(e.dataTransfer);
-      if (!visit.current() || all.length === 0) return;
+      if (!visit.alive() || all.length === 0) return;
       const { accepted, rejected } = validateBatch(all, {
-        existingCount: uploadedFilesRef.current.length,
-        existingMediaCount: uploadedFilesRef.current.filter(isMediaUpload).length,
+        existingCount: visit.rows().length,
+        existingMediaCount: visit.rows().filter(isMediaUpload).length,
       });
       if (rejected.length > 0) {
         const grouped = rejected.reduce<Record<string, number>>((acc, r) => {
@@ -9665,7 +9548,7 @@ But first, you need to connect your Spotify account securely using the button be
           rejected_count: rejected.length,
           rejected_codes: rejected.map(r => r.code),
         });
-        handleAndUploadFiles(filesToFileList(accepted), 'drop');
+        handleAndUploadFiles(filesToFileList(accepted), 'drop', false, visit);
       }
     };
     window.addEventListener('dragenter', onDragEnter);
@@ -9679,7 +9562,7 @@ But first, you need to connect your Spotify account securely using the button be
       window.removeEventListener('drop', onDrop);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [studio, uploadVisit, handleAndUploadFiles]);
+  }, [studio, draftFiles, handleAndUploadFiles]);
 
   // Hand-off from GlobalDropRedirector — when a file is dropped on a
   // non-/chat page the redirector navigates here and stashes the
@@ -9692,8 +9575,8 @@ But first, you need to connect your Spotify account securely using the button be
     if (!pending || pending.length === 0) return;
     delete w.__siraPendingFiles;
     const { accepted, rejected } = validateBatch(pending, {
-      existingCount: uploadedFilesRef.current.length,
-      existingMediaCount: uploadedFilesRef.current.filter(isMediaUpload).length,
+      existingCount: attachedFiles().length,
+      existingMediaCount: attachedFiles().filter(isMediaUpload).length,
     });
     if (rejected.length > 0) {
       const grouped = rejected.reduce<Record<string, number>>((acc, r) => {
@@ -9820,8 +9703,8 @@ But first, you need to connect your Spotify account securely using the button be
 
     // ─── Files present — ingest ─────────────────────────────────────
     const { accepted, rejected } = validateBatch(files, {
-      existingCount: uploadedFilesRef.current.length,
-      existingMediaCount: uploadedFilesRef.current.filter(isMediaUpload).length,
+      existingCount: attachedFiles().length,
+      existingMediaCount: attachedFiles().filter(isMediaUpload).length,
     });
     if (rejected.length > 0) {
       const grouped = rejected.reduce<Record<string, number>>((acc, r) => {
@@ -9857,7 +9740,7 @@ But first, you need to connect your Spotify account securely using the button be
       if (text && !echoesNames) insertTextAtCaret(text);
       handleAndUploadFiles(filesToFileList(accepted), channel);
     }
-  }, [handleAndUploadFiles, insertTextAtCaret]);
+  }, [attachedFiles, handleAndUploadFiles, insertTextAtCaret]);
 
   const handleTextareaPaste = React.useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     handleClipboardPaste(e);
@@ -10056,7 +9939,7 @@ But first, you need to connect your Spotify account securely using the button be
         latch.add(chat.id)
         setActiveSearchActivityId(null)
         void addMessage(researchArtifactLabel(request), [], chat, false, "doc", {
-          researchArtifact: request, preserveComposerAttachments: true, idempotencyKey: safeUUID(),
+          researchArtifact: request, idempotencyKey: safeUUID(),
         }).then(started => {
           if (!started && inConversation()) toast.error("Revisa la conversación antes de crear el archivo.")
         }).catch(() => {
@@ -10094,10 +9977,12 @@ But first, you need to connect your Spotify account securely using the button be
 
   function bindCreatedChat(id: string, temporaryId: string | null = null, background = false) {
     if (!queueOwnerId || queueOwnerRef.current !== queueOwnerId || !isUnboundComposerQueueChatId(currentChatId)) return
+    // What was attached meanwhile is for that chat, wherever the person is.
+    if (temporaryId) draftFiles.move(temporaryId, id)
     if (!background) {
       bindChat(id, temporaryId)
       if (chatDraft.adoptTemporary(temporaryId || null, id)) {
-        uploadVisit.adopt(temporaryId || null, id)
+        if (!temporaryId) draftFiles.move(null, id)
         composerSkills.bind(id, temporaryId || null)
         if (temporaryId && currentChatIdRef.current === temporaryId) returningReader.confirmTemporary(temporaryId, id)
       }
@@ -10200,17 +10085,16 @@ But first, you need to connect your Spotify account securely using the button be
     setInput(nextInput);
     chatDraft.save(nextInput);
     const seenFileIds = new Set<string>();
-    const mergedFiles = [...files, ...(uploadedFilesRef.current || [])].filter((file: any) => {
+    const mergedFiles = [...files, ...attachedFiles()].filter((file: any) => {
       const id = resolveUploadFileId(file);
       if (!id) return true;
       if (seenFileIds.has(id)) return false;
       seenFileIds.add(id);
       return true;
     });
-    uploadedFilesRef.current = mergedFiles;
     setUploadedFiles(mergedFiles);
     window.setTimeout(() => textareaRef.current?.focus(), 0);
-  }, [chatDraft, setUploadedFiles]);
+  }, [chatDraft, attachedFiles, setUploadedFiles]);
 
   // A first message that never left closes its temporary chat. The home
   // composer has reset itself by now, so the message goes in last.
@@ -10471,11 +10355,7 @@ But first, you need to connect your Spotify account securely using the button be
     const markQueuedSendSucceeded = () => {
       if (tracked) queuedSendSucceededRef.current.set(tracked.id, true)
     };
-    let composerFiles = queuedSend
-      ? [...queuedSend.files]
-      : uploadedFilesRef.current.length > 0
-        ? [...uploadedFilesRef.current]
-        : [...uploadedFiles];
+    let composerFiles = [...(queuedSend ? queuedSend.files : attachedFiles())];
     // The picture being answered: a queued message brings its own.
     const replyTarget = queuedSend ? queuedReplyTarget(queuedSend) : replyImageTarget;
     // Normalize before trim so zero-width chars don't sneak past the
@@ -10631,7 +10511,7 @@ But first, you need to connect your Spotify account securely using the button be
       toast.message(MENTION_COPY.unavailableDetail(mentionPayload.unavailable[0].name))
     }
 
-    const fileHold = composerFileHold(composerFiles, !queuedSend && isUploading);
+    const fileHold = composerFileHold(composerFiles);
     if (fileHold) {
       if (fileHold === "failedAttachments" || fileHold === "missingAttachments") toast.error(tComposer(fileHold));
       else toast.info(tComposer(fileHold), { duration: 2600 });
@@ -10823,9 +10703,7 @@ But first, you need to connect your Spotify account securely using the button be
       syncQueuedCount();
       if (!queuedSend) { inputRef.current = ""; setInput(""); }
       if (!queuedSend) chatDraft.clear();
-      if (!queuedSend) uploadedFilesRef.current = [];
       if (!queuedSend) setUploadedFiles([]);
-      if (!queuedSend) attachmentHashesRef.current.clear();
       if (!queuedSend) { setReplyImageTarget(null); setTargetVideoDurationSeconds(null); }
       const now = Date.now();
       queueBurstTimestampsRef.current = queueBurstTimestampsRef.current.filter(t => now - t < 5000);
@@ -10848,9 +10726,7 @@ But first, you need to connect your Spotify account securely using the button be
       setMentionTrigger(null);
       setMentionSearchQuery("");
       if (!queuedSend) chatDraft.clear();
-      if (!queuedSend) uploadedFilesRef.current = [];
       if (!queuedSend) setUploadedFiles([]);
-      if (!queuedSend) attachmentHashesRef.current.clear();
       const documentPreflight = new AbortController();
       let documentChatId = currentChat?.id || null;
       let createdDocumentChatId: string | null = null;
@@ -10907,10 +10783,7 @@ But first, you need to connect your Spotify account securely using the button be
         }
         if (!queuedSend && !turnSession.aborted && queueOwnerRef.current === queueOwnerId &&
             (currentChatIdRef.current ?? unboundComposerChatIdRef.current) === (documentChatId ?? sendLatchKey)) {
-          inputRef.current = msg;
-          setInput(msg);
-          uploadedFilesRef.current = composerFiles;
-          setUploadedFiles(composerFiles);
+          returnToComposer(msg, composerFiles);
         }
       } finally {
         inFlightSendKeysRef.current.delete(sendKey);
@@ -11013,9 +10886,7 @@ But first, you need to connect your Spotify account securely using the button be
     // visit to this chat starts with a clean composer instead of
     // re-showing the text the user just sent.
     if (!queuedSend) chatDraft.clear();
-    if (!queuedSend) uploadedFilesRef.current = [];
     if (!queuedSend) setUploadedFiles([]);
-    if (!queuedSend) attachmentHashesRef.current.clear();
 
     const isNewChat = !currentChat;
     let chatToUpdate = currentChat;
@@ -11361,10 +11232,7 @@ But first, you need to connect your Spotify account securely using the button be
         // Preserve the user's draft when preflight rejects a model, permission or input.
         if (!queuedSend && !turnSession.aborted && queueOwnerRef.current === queueOwnerId &&
             (currentChatIdRef.current ?? unboundComposerChatIdRef.current) === (documentChatId ?? sendLatchKey)) {
-          inputRef.current = msg;
-          setInput(msg);
-          uploadedFilesRef.current = filesToSend;
-          setUploadedFiles(filesToSend);
+          returnToComposer(msg, filesToSend);
         }
       } finally {
         inFlightSendKeysRef.current.delete(sendKey);
@@ -11450,7 +11318,7 @@ But first, you need to connect your Spotify account securely using the button be
       chatDraft.startTemporary(tempChat.id)
       if (!queuedSend && inlineWebLookup && selectedReaderTurn && currentChatIdRef.current === null &&
           queueOwnerRef.current === queueOwnerId) returningReader.startTemporary(tempChat.id, readerLinks)
-      uploadVisit.adopt(null, tempChat.id)
+      draftFiles.move(null, tempChat.id)
       setCurrentChat(tempChat as any);
       chatToUpdate = tempChat as any;
     } else {
@@ -11473,7 +11341,7 @@ But first, you need to connect your Spotify account securely using the button be
         const since = inputRef.current.trim();
         unsentFirstMessage.current = {
           text: since ? `${written}\n\n${since}` : written,
-          files: [...filesToSend, ...uploadedFilesRef.current.filter((file: any) => file?.status !== 'uploading')],
+          files: filesToSend,
           skills: skillCatalog.filter(skill => pickedSkills.includes(skill.name)),
         };
         // What was waiting behind it is offered for review there.
@@ -11481,6 +11349,7 @@ But first, you need to connect your Spotify account securely using the button be
           item.chatId === userMessage.chatId ? { ...item, chatId: null, paused: true as const } : item);
         void persistComposerQueue();
         syncQueuedCount();
+        draftFiles.move(userMessage.chatId, null);
         setCurrentChat(null);
         return;
       }
@@ -11841,7 +11710,6 @@ But first, you need to connect your Spotify account securely using the button be
           deliverySucceeded = await addMessage(msg, filesToSend, chatToUpdate, true, pipelineIntent, {
             optimisticTurn: { userMessageId: userMessage.id, assistantMessageId: assistantPlaceholder.id },
             fromComposerQueue: Boolean(tracked),
-            preserveComposerAttachments: Boolean(queuedSend),
             ...webSearchSettings,
             ...skillSettings,
             ...pictureSettings,
@@ -12879,7 +12747,6 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
           ...waitingChoices(bgNext),
           fromComposerQueue: true,
           accessRevision: bgNext.choices?.accessRevision,
-          preserveComposerAttachments: true,
           idempotencyKey: bgNext.idempotencyKey,
         });
         if (bgNext.ownerId !== queueOwnerRef.current) return
@@ -12996,32 +12863,14 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   }
 
   const removeFile = React.useCallback((index: number) => {
-    setUploadedFiles((cur: any[]) => {
-      const removed = cur[index];
-      // Removing a chip mid-upload acts as CANCEL: remember the tempId so
-      // the XHR completion merge doesn't resurrect the chip, and free its
-      // dedup hash so the user can re-attach the same file later.
-      if (removed?.tempId) cancelledTempIdsRef.current.add(removed.tempId);
-      if (removed?.tempId) uploadVisit.remove(removed.tempId)
-      // Abort the transfer once every chip sharing its request is removed
-      // (large media always travels alone, so it aborts at once).
-      const inflight = removed?.tempId ? uploadAbortByTempRef.current.get(removed.tempId) : undefined;
-      if (inflight && inflight.tempIds.every(id => cancelledTempIdsRef.current.has(id))) inflight.controller.abort();
-      const removedHash = removed ? attachmentHashByIdRef.current.get(removed.tempId || removed.id) : null;
-      if (removedHash) {
-        attachmentHashesRef.current.delete(removedHash);
-        attachmentHashByIdRef.current.delete(removed.tempId || removed.id);
-      }
-      const next = cur.filter((_, i) => i !== index);
-      uploadedFilesRef.current = next;
-      return next;
-    });
+    // Removing a chip mid-upload cancels it (see DraftUploads.track).
+    setUploadedFiles((cur: any[]) => cur.filter((_, i) => i !== index));
     setComposerPreviewIndex((current) => {
       if (current === null) return null;
       if (current === index) return null;
       return index < current ? current - 1 : current;
     });
-  }, [setUploadedFiles, uploadVisit])
+  }, [setUploadedFiles])
 
   // Keyboard reordering of attachment chips (Alt+←/→ on a focused chip).
   // Preserves every other invariant: send order == visual order.
@@ -13032,7 +12881,6 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       const next = [...cur];
       const [moved] = next.splice(index, 1);
       next.splice(target, 0, moved);
-      uploadedFilesRef.current = next;
       return next;
     });
     setComposerPreviewIndex((current) => {
@@ -13085,7 +12933,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   );
   const isMediaToolActive = isVoiceGenerationActive || isMusicGenerationActive || isVideoGenerationActive;
   const shouldInlineActiveTools = isMediaToolActive || isWebSearchActive;
-  const attachmentHold = composerFileHold(uploadedFiles, isUploading);
+  const attachmentHold = composerFileHold(uploadedFiles);
   const requiresPromptBeforePrimarySend =
     isVoiceGenerationActive ||
     isVideoGenerationActive ||
@@ -13460,7 +13308,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       (item.chatId === activeQueueChatId || (!currentChatId && item.chatId === null && item.paused)))
     if (isCurrentChatStreaming || isCurrentChatLocalJobBusy || (isSending && sendingChatId === currentChatId) ||
         pending() || sending.has(activeQueueChatId)) return tReading("busy")
-    const draft = () => Boolean(inputRef.current.trim() || textareaRef.current?.value?.trim() || uploadedFilesRef.current.length)
+    const draft = () => Boolean(inputRef.current.trim() || textareaRef.current?.value?.trim() || attachedFiles().length)
     if (draft() || activeComposerTools() || chatType !== "text" || codingQuote.quote || isUploading ||
         isWorkModeActive || isWebSearchActive || selectedMentionIds.length || composerSkills.selectedNames.length ||
         replyImageTarget || currentChat?.customGptId || currentChat?.customGpt?.id) return tReading("other")
@@ -13515,7 +13363,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     if (visit === null || visit?.aborted) return
     const editor = textareaRef.current
     if (!editor || editor.disabled || editor.readOnly || editor.value || input || inputRef.current ||
-        uploadedFiles.length || uploadedFilesRef.current.length || isUploading || isRecording || isDictationTranscribing ||
+        attachedFiles().length || isRecording || isDictationTranscribing ||
         codingView || codingQuote.quote || replyImageTarget || studio || chatDecisionRequest || sourcesSwitch.current.blocked ||
         activeComposerTools() || chatType !== "text" || isWorkModeActive || selectedMentionIds.length ||
         composerSkills.selectedNames.length || appPins.pinnedAppIds.length || isSendingForCurrentChat ||
@@ -13775,7 +13623,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     closeAllToolsAndConnectors,
     setAudioTab,
     handleAndUploadFiles,
-    uploadVisit,
+    draftFiles,
     openStudio: setStudio,
     isUploading,
     isWebSearching: isCurrentChatLocalJobBusy && isWebSearching,
@@ -13961,7 +13809,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       const revision = documentRevision(message, prompt)
       if (revision) {
         if (revision.kind === "draft") {
-          if (inputRef.current.trim() || textareaRef.current?.value?.trim() || uploadedFilesRef.current.length) {
+          if (inputRef.current.trim() || textareaRef.current?.value?.trim() || attachedFiles().length) {
             toast.info("Hay un borrador en el chat. Guárdalo antes de mover esta instrucción.")
             return "keep"
           }
@@ -13991,7 +13839,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         const request = revision.kind === "attached"
           ? startDocumentSandbox(prompt, revision.attachments, key, undefined, undefined, "attached")
           : addMessage(prompt, [], chat, false, "doc", {
-            preserveComposerAttachments: true, idempotencyKey: key, documentRevision: true,
+            idempotencyKey: key, documentRevision: true,
           })
         void request.catch(error => {
           if (currentChatIdRef.current === chat.id && currentChatRef.current?.userId === queueOwnerId) {

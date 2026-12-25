@@ -45,7 +45,6 @@ function fixture() {
     setCurrentChat: vi.fn(), selectChat: vi.fn(), markLocalJobBusy: vi.fn(), markLocalJobIdle: vi.fn(),
     toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() },
     setUploadedFiles: vi.fn((next) => { files = next }), uploadedFiles: files,
-    attachmentHashesRef: { current: new Set(['new-draft-hash']) },
     buildProfessionalCapabilityPrompt: (_kind: string, text: string) => text,
     collectUploadFileIds: (items: { id: string }[]) => items.map(item => item.id),
     devLog: vi.fn(), describeGenerateFailure,
@@ -80,7 +79,6 @@ describe('queued generation keeps the independent composer draft', () => {
     expect(result).toBe(true)
     expect(f.host.apiClient.generateWebPage).toHaveBeenCalledWith(expect.objectContaining({ files: ['queued-source'], model: 'text-a' }))
     expect(f.files()).toEqual([{ id: 'new-draft-file', name: 'pending.png' }])
-    expect(f.host.attachmentHashesRef.current.has('new-draft-hash')).toBe(true)
   })
 
   it('reports a web page that could not start, with its card closed', async () => {

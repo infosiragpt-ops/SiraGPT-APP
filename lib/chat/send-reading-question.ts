@@ -55,7 +55,7 @@ export async function sendReadingQuestion({
         (selected !== original && (!acquired || selected !== acquired))) return "cancelled"
     const ok = await addMessage(request.prompt, [], target, false, "text", {
       answerOnly: true, readingExcerpts: true, workspaceMode: "chat",
-      idempotencyKey: key, accessRevision: revision, preserveComposerAttachments: true,
+      idempotencyKey: key, accessRevision: revision,
     })
     return ok ? "sent" : "failed"
   } finally {

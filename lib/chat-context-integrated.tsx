@@ -9,7 +9,8 @@ import React from "react"
 import { stoppedEmpty } from "./chat/stopped-reply"
 import { createContext, useContext, useState, useCallback, useEffect, useMemo, useRef } from "react"
 import { useAuth } from "./auth-context-integrated"
-import { createUploadNavigation, type UploadSignal } from "@/hooks/use-composer-uploads"
+import { createUploadNavigation, useDraftFiles, type UploadSignal } from "@/hooks/use-composer-uploads"
+import type { DraftFiles } from "@/lib/composer/draft-files"
 import { authSessionSignal } from "./authenticated-fetch"
 import { apiClient, type AIUsagePayload, type ClarifyOptionsPayload, type LiveTurn, type PersistedTurnRead, type RequestBriefPayload } from "./api"
 import { resolveVideoReferenceUrls } from "./chat/video-references"
@@ -708,8 +709,6 @@ interface AddMessageOptions extends TurnChoices {
   documentRevision?: boolean
   /** Opaque local equality check. Never transmitted as a grant. */
   accessRevision?: string
-  /** Automatic account handoffs must not consume files from a new unsent draft. */
-  preserveComposerAttachments?: boolean
   idempotencyKey?: string
   /** The durable composer queue owns replay and manual review for this turn. */
   fromComposerQueue?: boolean
@@ -770,6 +769,9 @@ interface ChatContextType {
   uploadedFiles: any[]
   setChatType: React.Dispatch<React.SetStateAction<'text' | 'image' | 'video' | 'webdev' | 'gmail' | 'google_services' | 'spotify' | 'computer-use' | 'thesis'>>
   setUploadedFiles: React.Dispatch<React.SetStateAction<any[]>>
+  /** What is attached right now, for handlers that outlive a render. */
+  attachedFiles: () => any[]
+  draftFiles: DraftFiles
   getUploadSignal?: UploadSignal
   regenerateLastMessage: () => void
   regenerateMessage: (messageId?: string) => void
@@ -814,7 +816,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   }, [user?.id, isAuthenticated, currentChat?.id])
   // A direct replacement (including "Nuevo agente") ends the previous visit.
   // In-place stream/draft updates must not invalidate a history read.
+  const openChatIdRef = useRef<string | null>(null)
+  openChatIdRef.current = currentChat?.id ?? null
   const setCurrentChat = useCallback<React.Dispatch<React.SetStateAction<Chat | null>>>(action => {
+    if (typeof action !== "function") openChatIdRef.current = action?.id ?? null
     if (action === null) {
       latestSelectedChatIdRef.current = null
       uploadNavigation.cancel()
@@ -858,7 +863,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const [selectProvider, setSelectedProivder] = useState("")
   const [availableModels, setAvailableModels] = useState<any[]>([])
   const [isMediaLoading, setMediaLoading] = useState(false)
-  const [uploadedFiles, setUploadedFiles] = useState<any[]>([])
+  const { draftFiles, uploadedFiles, setUploadedFiles, attachedFiles } =
+    useDraftFiles(isAuthenticated && user?.id ? String(user.id) : "", openChatIdRef)
   const [hasInitialized, setHasInitialized] = useState(false)
   const [chatType, setChatType] = useState<'text' | 'image' | 'video' | 'webdev' | 'gmail' | 'google_services' | 'spotify' | 'computer-use' | 'thesis'>('text')
   const pollingRegistryRef = useRef<PollingRegistry | null>(null)
@@ -1725,7 +1731,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       setCurrentChat(prev => prev ? beginReply(prev) : prev)
       setChats(prev => prev.filter(c => c && c.id).map(beginReply))
 
-      if (!options?.preserveComposerAttachments) setUploadedFiles([]);
       const controller = new AbortController();
       const traceSession = authSessionSignal()
       markChatStreaming(activeChat.id, streamId, controller, turnIdempotencyKey);
@@ -2639,7 +2644,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         try { localStorage.setItem('currentChatId', newChat.id) } catch { /* storage blocked/full */ }
         options?.onCreated?.(newChat.id)
         setCurrentChat(newChat)
-        if (!optimistic) setUploadedFiles([])
       }
 
       if (initialContent && !options?.skipInitialProcessing) {
@@ -2715,7 +2719,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               break;
             default: {
               const delivered = await addMessage(initialContent, initialFiles, newChat, false, options?.initialIntent, {
-                preserveComposerAttachments: optimistic,
                 answerOnly: options?.answerOnly, accessRevision: options?.accessRevision, workspaceMode: options?.workspaceMode,
                 codingWorkspace: options?.codingWorkspace, pinnedAppIds: options?.pinnedAppIds, idempotencyKey: options?.idempotencyKey,
                 fromComposerQueue: options?.fromComposerQueue, pictureIntent: options?.pictureIntent, imageModel: options?.imageModel, imageProvider: options?.imageProvider,
@@ -2757,11 +2760,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const selectChat = useCallback(
     async (chatId: string, onReady?: ChatVisitReady) => {
       deliveryNotice.current?.close()
-      const isChangingChat = currentChatRef.current?.id !== chatId;
-      if (isChangingChat || latestSelectedChatIdRef.current !== chatId) uploadNavigation.cancel()
-      // Clear once at navigation start, never when an async refresh completes:
-      // new attachments may already belong to the visible conversation's draft.
-      if (isChangingChat) setUploadedFiles([]);
+      if (currentChatRef.current?.id !== chatId || latestSelectedChatIdRef.current !== chatId) uploadNavigation.cancel()
       // A → New → A can have two reads for the same id in flight. An older
       // read for a *different* chat can still populate that chat's cache.
       const owner = currentUserIdRef.current
@@ -3007,7 +3006,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           setCurrentChat(prev => prev?.id === chatId ? shown : prev)
           void addMessageRef.current(live.request.prompt, parseMessageFiles(live.files), shown,
             again || findPendingTurnMatch(shown.messages, { idempotencyKey: liveKey }).userIndex >= 0, "text",
-            { follow: live, idempotencyKey: liveKey, streamId: live.request.streamId, preserveComposerAttachments: true })
+            { follow: live, idempotencyKey: liveKey, streamId: live.request.streamId })
         }
       } catch (error) {
         if (reads.get(chatId) !== visit || !focused()) return
@@ -3122,12 +3121,12 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           activeVisitRef.current = null
           latestSelectedChatIdRef.current = null
         }
+        draftFiles.forget(chatId)
         setChats((prev) => prev.filter((chat) => chat.id !== chatId))
         setCurrentChat(prev => (prev?.id === chatId ? null : prev))
         if (wasCurrentChat && currentChatRef.current?.id === chatId && !latestSelectedChatIdRef.current) {
           uploadNavigation.cancel()
           try { localStorage.removeItem('currentChatId') } catch { /* ignore storage failures */ }
-          setUploadedFiles([])
         } else {
           try {
             if (localStorage.getItem('currentChatId') === chatId) {
@@ -3144,7 +3143,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         if (current()) retryPendingDiscard(chatId, owner)
       }
     },
-    [discardActiveStreamForChat, isAuthenticated, uploadNavigation, setCurrentChat],
+    [discardActiveStreamForChat, isAuthenticated, uploadNavigation, setCurrentChat, draftFiles],
   )
 
   const reviewingTurns = useRef(new Set<TurnReview>())
@@ -3245,7 +3244,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         // This retry always enters the original /ai/generate path. Never
         // route to a document or media endpoint based on a stored intent.
         await addMessage(draft.content, original.fileIds, currentChat, true, "text", {
-          reusePending: true, preserveComposerAttachments: true,
+          reusePending: true,
           accessRevision: original.revision, requestEnvelope: original.envelope,
           streamId: original.streamId, idempotencyKey: ticket.key,
         })
@@ -4005,7 +4004,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       throw error;
     } finally {
       setMediaLoading(false);
-      setUploadedFiles([]); // Clear uploaded files after processing
     }
     // Auth transport intentionally omitted — apiClient reads the latest
     // bearer state or browser cookie at call time, so transport changes do
@@ -4383,10 +4381,12 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     refreshModels,
     uploadedFiles,
     setUploadedFiles,
+    attachedFiles,
+    draftFiles,
     getUploadSignal: uploadNavigation.signal,
   }), [
     selectedModel, setSelectedModel, selectedEffort, setSelectedEffort, selectProvider, setSelectedProivder,
-    availableModels, refreshModels, uploadedFiles, setUploadedFiles, uploadNavigation,
+    availableModels, refreshModels, uploadedFiles, setUploadedFiles, attachedFiles, draftFiles, uploadNavigation,
   ])
 
   return (
@@ -4464,6 +4464,9 @@ interface ModelsFilesContextType {
   refreshModels: () => void | Promise<void>
   uploadedFiles: any[]
   setUploadedFiles: React.Dispatch<React.SetStateAction<any[]>>
+  /** What is attached right now, for handlers that outlive a render. */
+  attachedFiles: () => any[]
+  draftFiles: DraftFiles
   getUploadSignal?: UploadSignal
 }
 
@@ -4536,6 +4539,8 @@ export function useChat(): ChatContextType {
     setChatType: current.setChatType,
     uploadedFiles: mf.uploadedFiles,
     setUploadedFiles: mf.setUploadedFiles,
+    attachedFiles: mf.attachedFiles,
+    draftFiles: mf.draftFiles,
     getUploadSignal: mf.getUploadSignal,
     regenerateLastMessage: current.regenerateLastMessage,
     regenerateMessage: current.regenerateMessage,

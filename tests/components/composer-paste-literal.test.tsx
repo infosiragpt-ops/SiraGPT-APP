@@ -37,7 +37,7 @@ function paste(input: Record<string, string>) {
     LONG_PASTE_CHIP_THRESHOLD: 1500,
     extractFromClipboardEvent, routePaste, htmlToMarkdown, analyzePastedContent,
     createLongPasteDocumentFile, isMediaUpload, validateBatch,
-    uploadedFilesRef: { current: [] }, isComposingRef: { current: false },
+    attachedFiles: () => [], isComposingRef: { current: false },
     handleAndUploadFiles: vi.fn<(files: File[], source: string) => void>(),
     filesToFileList: (files: File[]) => files,
     logIngest: vi.fn(), insertTextAtCaret: vi.fn(), setInput: vi.fn(),

@@ -2923,7 +2923,7 @@ Pedido de Jorge: «la transcripción debe ser profesional y muy avanzada… vide
     - El aparcado por despliegue conserva la marca de reintento.
     - La recuperación de 60 s no espera al barrido de entregas (`createRecoveryTick`), y el barrido salta las entregas en curso.
 - **Pendiente (decisión de Luis)**: financiar un STT de nube de formato largo (ElevenLabs Scribe v2 —clave ya en prod— / Groq / xAI) y aprobar el envío de audio; presupuesto de CPU/RAM y egress a HuggingFace para el modelo turbo local; confirmar que el compose vivo usa `env_file`; mostrar velocidad/ETA de subida en el chip (UI lock).
-- Tests (registrados): `media-transcription-partial`, `media-followup-context`, `transcribe-url-durable`, `media-delivery-store`, `media-delivery`, `media-delivery-integration`, `media-transcript-format`, `media-transcript-store`, `media-transcript-cleanup`, `media-transcript-artifacts`, `local-whisper-args`, `audio-transcriber-{language,segmentation,segment-ladder,rate-limit}`, `xai-audio-multipart`, más casos en `media-batch`, `chunked-upload-store`, `files-chunked-upload-route`, `upload-static-access`; frontend `tests/lib/composer-media-understanding.test.ts`, `chunked-upload-resumable`, `file-processing-status-media`, `chat-media-understanding-routing-source`, `chat-upload-leave-guard-source`. Envs en `docs/ENV_VARIABLES.md`.
+- Tests (registrados): `media-transcription-partial`, `media-followup-context`, `transcribe-url-durable`, `media-delivery-store`, `media-delivery`, `media-delivery-integration`, `media-transcript-format`, `media-transcript-store`, `media-transcript-cleanup`, `media-transcript-artifacts`, `local-whisper-args`, `audio-transcriber-{language,segmentation,segment-ladder,rate-limit}`, `xai-audio-multipart`, más casos en `media-batch`, `chunked-upload-store`, `files-chunked-upload-route`, `upload-static-access`; frontend `tests/lib/composer-media-understanding.test.ts`, `chunked-upload-resumable`, `file-processing-status-media`, `chat-media-understanding-routing-source`, `draft-files`. Envs en `docs/ENV_VARIABLES.md`.
 
 ## Transcripción que nunca falla — audio, video y texto borroso (added 2026-10-16)
 
@@ -4067,6 +4067,24 @@ nuevo esperaba hasta 4 min y terminaba en una segunda entrega.
   `tests/lib/media-delivery-refresh.test.ts` (copias), `tests/chat-background-transcription-stop-source.test.ts`, casos nuevos en
   `backend/tests/media-batch.test.js` (rama del runner con la entrega abierta) y
   `tests/chat-composer-files.test.ts` (enrutado al lote pendiente).
+
+## Cada chat guarda sus archivos y una subida no se corta (added 2026-12-25)
+
+Abrir otro chat, «Nuevo agente» u otra página cortaba lo que se estaba subiendo y quitaba los archivos del mensaje sin
+enviar, aunque su texto sí se conservaba.
+- **`lib/composer/draft-files.ts`** (`createDraftFiles`, uno por cuenta, en `ChatProvider`, por encima de las páginas): los
+  archivos y el progreso del mensaje sin enviar de cada chat (`null` es el de la portada). `capture()` da las subidas del
+  chat en pantalla (`DraftUploads`), y todo lo que tarda (leer una carpeta, extraer el audio, subir) escribe en ellas:
+  termina en su chat aunque se vea otro. `current()` dice si ese chat está en pantalla; solo entonces hay avisos, y lo
+  demás lo cuenta el propio archivo al volver.
+- **Qué detiene una subida**: quitar su archivo, borrar el chat, cerrar sesión o cambiar el proyecto para el que se eligió.
+  Cerrar la página también, porque el archivo está en el dispositivo: el navegador pregunta antes, con cualquier chat
+  abierto. Uno de 8 MB o más sigue donde quedó al adjuntarlo otra vez.
+- **`move(from, to)`**: un chat nuevo recibe su id y sus archivos van con él; un primer mensaje que no salió los devuelve a la
+  portada. `useChat()` expone `attachedFiles()` (lo adjunto ahora mismo, para lo que dura más que un render) y `draftFiles`.
+- Enviar un mensaje solo quita los archivos de ese mensaje, y lo hace el compositor. `addMessage` ya no toca el borrador:
+  por eso no existe `preserveComposerAttachments`.
+- Tests: `tests/components/{composer-upload-visit,draft-files}.test.tsx`, `e2e/{chat-upload,workspace-upload-receipt}.spec.ts`.
 
 ## Voz, música y página web siguen en la nube (added 2026-12-24)
 

@@ -75,7 +75,7 @@ describe("chat agentic loop routing source contract", () => {
     assert.match(handler, /const turnSkills = options\.queuedSkills \?\? composerSkills\.selectedNames/)
     assert.match(source, /const composerSkills = useComposerSkills\(user\?\.id, currentChatId\)/)
     const adopted = sliceBetween("if (chatDraft.adoptTemporary(temporaryId || null, id)) {", "bindSourcesChat(id,")
-    assert.match(adopted, /uploadVisit\.adopt\(temporaryId \|\| null, id\)\s*composerSkills\.bind\(id, temporaryId \|\| null\)/)
+    assert.match(adopted, /if \(!temporaryId\) draftFiles\.move\(null, id\)\s*composerSkills\.bind\(id, temporaryId \|\| null\)/)
     assert.match(adopted, /if \(temporaryId && currentChatIdRef\.current === temporaryId\) returningReader\.confirmTemporary\(temporaryId, id\)\s*\}\s*$/)
     const sent = source.indexOf("if (!queuedSend && pickedSkills.length) composerSkills.consume()")
     const classify = source.indexOf("await aiService.classifyIntent(", sent)

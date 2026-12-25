@@ -21,20 +21,6 @@ describe("chat composer input robustness", () => {
     assert.doesNotMatch(source, /if \(measured\.overflowY === "auto" && document\.activeElement === textarea\) \{\s*textarea\.scrollTop = textarea\.scrollHeight;/)
   })
 
-  it("aborts an in-flight upload when its chip is removed", () => {
-    assert.match(source, /uploadAbortByTempRef = React\.useRef\(new Map/)
-    // The sub-batch uploads what the browser prepared (`files`, the extracted audio when there is one).
-    assert.match(source, /uploadFileChunked\(files\[0\], \{\s*sourceChannel,\s*signal: chunkAbort\.signal,/)
-    assert.match(source, /asyncProcessing: true,\s*signal: chunkAbort\.signal,/)
-    assert.match(source, /inflight\.tempIds\.every\(id => cancelledTempIdsRef\.current\.has\(id\)\)\) inflight\.controller\.abort\(\)/)
-    assert.match(source, /chunkError\?\.name === 'AbortError' && chunkTemps\.every/)
-  })
-
-  it("swaps finished uploads in place and never resurrects a removed chip", () => {
-    assert.match(source, /const byTemp = new Map\(merged\.map/)
-    assert.doesNotMatch(source, /\.\.\.cur\.filter\(\(f: any\) => !chunkTempIds\.has\(f\.tempId\)\),\s*\.\.\.merged,/)
-  })
-
   it("re-measures the textarea when its width changes from outside", () => {
     assert.match(source, /if \(stacked === lastStacked\) scheduleComposerTextareaResize\(\);/)
   })

@@ -11,7 +11,10 @@ type Port = {
   chatId: Target
   chats: Destination[]
   getUploadSignal?: UploadSignal
+  /** The message being written has files or answers a picture. */
   occupied: boolean
+  /** It answers a picture. Its files wait in its chat; this does not. */
+  replying: boolean
   streaming: readonly string[]
   selectChat: (chatId: string, onReady: (stillSelected: () => boolean) => void) => void
   openDraft: () => void
@@ -48,8 +51,8 @@ export function useImageForward(port: Port) {
     const p = live.current
     if (!p || !validSource(p, selection)) return
     close()
-    if (p.occupied) {
-      toast.warning("El borrador actual tiene adjuntos. Termina de revisarlos antes de cambiar de chat.")
+    if (p.replying) {
+      toast.warning("Estás respondiendo a otra imagen. Envía o quita esa respuesta antes de cambiar de chat.")
       return
     }
     if (destination && (destination === p.chatId || !p.chats.some(row =>

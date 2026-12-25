@@ -37,7 +37,7 @@ describe("reader question dispatch", () => {
     }))
     expect(send).toHaveBeenCalledExactlyOnceWith("body + evidence", [], chat, false, "text", {
       answerOnly: true, readingExcerpts: true, workspaceMode: "chat", accessRevision: "access",
-      preserveComposerAttachments: true, idempotencyKey: "key",
+      idempotencyKey: "key",
     })
     expect(options.sending.size).toBe(0)
     expect(done).toHaveBeenCalledOnce()

@@ -27,7 +27,6 @@ describe("chat composer files", () => {
     const pdf = { id: "report", name: "resultados.pdf" }
     const ready = { ...pdf, processingStage: "ready" }
     assert.equal(composerFileHold([]), null)
-    assert.equal(composerFileHold([ready], true), "uploadingAttachments")
     assert.equal(composerFileHold([ready, { status: "uploading" }]), "uploadingAttachments")
     assert.equal(composerFileHold([ready, { name: "sin-id.txt" }]), "missingAttachments")
     assert.equal(composerFileHold([ready, { ...pdf, processingStage: "validating" }]), "readingAttachments")

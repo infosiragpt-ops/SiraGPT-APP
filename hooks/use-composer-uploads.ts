@@ -1,9 +1,8 @@
-import { useLayoutEffect, useMemo, useRef } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useSyncExternalStore, type RefObject } from "react"
 import { authSessionSignal } from "@/lib/authenticated-fetch"
-import { UploadReceipts } from "@/lib/composer/upload-receipts"
+import { createDraftFiles, type Destination, type DraftFiles } from "@/lib/composer/draft-files"
 
 type ChatId = string | null
-type Destination = { owner: string; chatId: ChatId; projectId: string | null; workspaceId: string | null }
 export type UploadSignal = (chatId: ChatId) => AbortSignal | null
 
 // A sidebar selection can precede the next visible chat by a slow GET.
@@ -24,89 +23,54 @@ export function createUploadNavigation(pendingDestination: () => ChatId) {
   }
 }
 
-type Visit = {
-  destination: Destination
-  adopting?: string
-  signal: AbortSignal
-  receipts: UploadReceipts
-  files: WeakSet<object>
-  current: () => boolean
-  close: () => void
+/** The files attached to each chat, for the provider that outlives the pages. */
+export function useDraftFiles(owner: string, openChat: RefObject<ChatId>) {
+  const draftFiles = useMemo(() => createDraftFiles(owner), [owner])
+  useEffect(() => draftFiles.close, [draftFiles])
+  const session = authSessionSignal()
+  useEffect(() => {
+    session.addEventListener("abort", draftFiles.close)
+    return () => session.removeEventListener("abort", draftFiles.close)
+  }, [draftFiles, session])
+
+  // What is attached right now, for handlers that outlive a render.
+  const attachedFiles = useCallback(() => draftFiles.rows(openChat.current), [draftFiles, openChat])
+  const uploadedFiles = useSyncExternalStore(draftFiles.subscribe, attachedFiles, attachedFiles)
+  const setUploadedFiles = useCallback((change: any[] | ((before: any[]) => any[])) => {
+    draftFiles.setRows(openChat.current, change)
+  }, [draftFiles, openChat])
+
+  // Closing the page stops the uploads of every chat: the browser asks first.
+  const uploading = useSyncExternalStore(draftFiles.subscribe, draftFiles.uploading, draftFiles.uploading)
+  useEffect(() => {
+    if (!uploading) return
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ""
+    }
+    window.addEventListener("beforeunload", warn)
+    return () => window.removeEventListener("beforeunload", warn)
+  }, [uploading])
+
+  return { draftFiles, uploadedFiles, setUploadedFiles, attachedFiles }
 }
 
-/** An upload belongs to one visit, even if the user returns to the same
- * chat. Changing the view between Chat and Coding is not a new destination. */
+/** Ties the composer on screen to its chat's files. Changing the view
+ * between Chat and Coding is not a new destination. */
 export function useComposerUploads(
-  destination: Destination,
+  { owner, chatId, projectId, workspaceId }: Destination,
+  draftFiles: DraftFiles,
   navigation: UploadSignal | undefined,
-  release: (files: WeakSet<object>, unmounted: boolean) => void,
+  onClose: () => void,
 ) {
-  const live = useRef<Destination | null>(null)
-  const visit = useRef<Visit | null>(null)
-  const session = useMemo(authSessionSignal, [destination.owner])
-
   useLayoutEffect(() => {
-    live.current = destination
-    const active = visit.current
-    if (!active) return
-    const before = active.destination
-    // Resolving an initially unknown binding is allowed. A known project
-    // being replaced or removed requires a new file selection.
-    if (before.owner !== destination.owner ||
-        (before.chatId !== destination.chatId && active.adopting !== destination.chatId) ||
-        (before.projectId && before.projectId !== destination.projectId) ||
-        (before.workspaceId && before.workspaceId !== destination.workspaceId)) {
-      active.close()
-    } else {
-      active.destination = destination
-      if (active.adopting === destination.chatId) active.adopting = undefined
-    }
-  })
-  useLayoutEffect(() => () => {
-    live.current = null
-    visit.current?.close()
-  }, [])
-
-  return useMemo(() => ({
-    capture() {
-      const origin = live.current
-      if (!origin?.owner || session.aborted) return
-      const active = visit.current
-      if (active) return active.current() ? active : undefined
-      const route = navigation?.(origin.chatId)
-      if (navigation && (!route || route.aborted)) return
-      const controller = new AbortController()
-      const next: Visit = {
-        destination: origin,
-        signal: controller.signal,
-        files: new WeakSet(),
-        receipts: new UploadReceipts(),
-        current: () => visit.current === next && !session.aborted && !controller.signal.aborted &&
-          (!navigation || navigation(next.destination.chatId) === route ||
-            (!!next.adopting && navigation(next.adopting) === route)),
-        close() {
-          if (visit.current !== next) return
-          visit.current = null
-          session.removeEventListener("abort", next.close)
-          route?.removeEventListener("abort", next.close)
-          controller.abort()
-          next.receipts.clear()
-          release(next.files, !live.current)
-        },
-      }
-      visit.current = next
-      session.addEventListener("abort", next.close, { once: true })
-      route?.addEventListener("abort", next.close, { once: true })
-      return next
-    },
-    // Called only by the first-turn path that creates the temporary ID or
-    // explicitly accepts its draft for the new chat.
-    adopt(from: ChatId, to: string) {
-      const active = visit.current
-      if (active?.current() && to && (from === null || from.startsWith("temp-chat-")) &&
-          (active.adopting ?? active.destination.chatId) === from) active.adopting = to
-    },
-    remove(tempId: string) { visit.current?.receipts.forget(tempId) },
-    reset() { visit.current?.close() },
-  }), [session, navigation, release])
+    draftFiles.show({
+      destination: { owner, chatId, projectId, workspaceId },
+      free: id => !navigation || Boolean(navigation(id)),
+      onClose,
+    })
+  }, [draftFiles, owner, chatId, projectId, workspaceId, navigation, onClose])
+  useLayoutEffect(() => () => draftFiles.show(null), [draftFiles])
+  const progress = () => draftFiles.progress(chatId)
+  return useSyncExternalStore(draftFiles.subscribe, progress, progress)
 }

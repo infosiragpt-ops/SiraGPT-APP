@@ -88,6 +88,11 @@ for (const mode of ["confirm", "remove", "navigate", "malformed", "partial"] as 
     if (mode === "navigate") {
       await expect(rail).toHaveCount(0)
       await expect(editor).toHaveValue("Otra consulta")
+      // The answer reached the chat that was waiting for it.
+      await row(0).click()
+      await expect(open(one)).toBeVisible()
+      await expect(open(two)).toBeVisible()
+      await expect(editor).toHaveValue(draft)
     } else {
       await expect(open(two)).toBeVisible()
       if (mode === "remove") await expect(open(one)).toHaveCount(0)
