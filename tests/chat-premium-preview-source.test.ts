@@ -15,7 +15,7 @@ describe("premium tool preview source contract", () => {
     )
     assert.match(
       source,
-      /const isPremiumPreviewSwitchDisabled = isGeneratingImage \|\| isUploading;/,
+      /const isPremiumPreviewSwitchDisabled = isUploading;/,
       "premium preview tools must use a narrow disabled guard so video config remains selectable during assistant loading and video rendering"
     )
 

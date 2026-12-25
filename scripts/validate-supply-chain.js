@@ -125,6 +125,7 @@ function main() {
 
   generateSbom('frontend', ROOT, 'frontend.cdx.json');
   generateSbom('backend', BACKEND, 'backend.cdx.json');
+  generateSbom('coding-engine', path.join(BACKEND, 'engines', 'opencode'), 'coding-engine.cdx.json');
 
   console.log('\n[supply-chain] Validation complete');
 }

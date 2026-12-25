@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import fs from "node:fs"
 import path from "node:path"
+import { leavesOnItsOwn } from "../lib/chat/cloud-queue"
+import { createPersistedComposerQueueItem } from "../lib/chat/composer-queue"
 
 const source = fs.readFileSync(path.join(process.cwd(), "components", "chat-interface-enhanced.tsx"), "utf8")
 
@@ -81,6 +83,10 @@ describe("media-understanding routing (source contract)", () => {
 
   it("keeps queued media turns for the opened chat's durable agent task", () => {
     const drain = between("const bgIndex = pendingMsgQueueRef.current.findIndex", "if (bgIndex < 0) return")
-    assert.match(drain, /if \(isMediaUnderstandingTurn\(item\.msg, item\.files \|\| \[\]\)\) return false;/)
+    assert.match(drain, /return leavesOnItsOwn\(item\);/)
+    assert.equal(leavesOnItsOwn(createPersistedComposerQueueItem({
+      id: "queued-1", ownerId: "person", chatId: "chat", msg: "Transcribe este audio", idempotencyKey: "turn-1",
+      files: [{ id: "file-1", name: "clase.mp3", type: "audio/mpeg" }],
+    })), false)
   })
 })

@@ -305,6 +305,7 @@ tests/document-background-edit-http-integration.test.js
 tests/document-batch-limits.test.js
 tests/document-batch-policy.test.js
 tests/document-chat-http.test.js
+tests/document-creation-cloud.test.js
 tests/document-chat-render-http.test.js
 tests/document-delivery-policy.test.js
 tests/document-draft.test.js
@@ -636,3 +637,6 @@ tests/xlsx-safe-workbook.test.js
 tests/xlsx-surgical-edit.test.js
 tests/xlsx-workbook-validator.test.js
 tests/zod4-migration.test.js
+tests/server-runs-no-foreign-code.test.js
+tests/viz-figure.test.js
+tests/agent-run-outcome-http.test.js

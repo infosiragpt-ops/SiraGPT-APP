@@ -1,9 +1,7 @@
 "use client"
 
 import * as React from "react"
-import { RememberAnswer } from "@/components/chat/remember-answer"
 import {
-  BrainCircuit,
   Check,
   Copy,
   FilePlus2,
@@ -35,7 +33,7 @@ import { cn } from "@/lib/utils"
 
 import { ThinkingIndicator } from "@/components/ui/thinking-indicator"
 type FeedbackKind = "liked" | "disliked"
-type ActionKind = "copy" | "speak" | "like" | "dislike" | "regenerate" | "share" | "branch" | "remember" | "document" | "review"
+type ActionKind = "copy" | "speak" | "like" | "dislike" | "regenerate" | "share" | "branch" | "document" | "review"
 
 export interface MessageActionRailProps {
   /** Message identity — passed straight through to telemetry. */
@@ -76,8 +74,6 @@ export interface MessageActionRailProps {
    *  but the button only renders when an `onBranch` handler is supplied —
    *  this keeps it opt-in for call sites that don't yet support forking. */
   canBranch?: boolean
-  /** Offer explicit review for settled assistant answers. */
-  canRemember?: boolean
 
   /** TTS state owned by the parent (so multiple messages share one
    *  audio context). */
@@ -98,7 +94,6 @@ export interface MessageActionRailProps {
   /** Fork the conversation from this message into a new branch. When
    *  omitted the Branch button is hidden entirely. */
   onBranch?: () => Promise<void> | void
-  remember?: { owner: string; label: string }
   createDocument?: { label: string; open: (content: string) => void }
 
   /** Telemetry hook — fires after every action with timing + outcome.
@@ -252,9 +247,7 @@ export function MessageActionRail({
   reviewDocument,
   onShare,
   onBranch,
-  remember,
   createDocument,
-  canRemember = true,
   onTelemetry = DEFAULT_TELEMETRY,
 }: MessageActionRailProps) {
   // ── Local UI state ───────────────────────────────────────────────
@@ -263,11 +256,6 @@ export function MessageActionRail({
   const [isCopying, setIsCopying] = React.useState(false)
   const [isSharing, setIsSharing] = React.useState(false)
   const [isBranching, setIsBranching] = React.useState(false)
-  const [review, setReview] = React.useState<{
-    owner: string; messageId: string; chatId: string; content: string
-  } | null>(null)
-  const openingReview = React.useRef<typeof review>(null)
-  const actionsTrigger = React.useRef<HTMLButtonElement>(null)
   const [isSubmittingFeedback, setIsSubmittingFeedback] = React.useState<FeedbackKind | null>(null)
   const [localFeedback, setLocalFeedback] = React.useState<FeedbackKind | null>(feedback)
 
@@ -295,12 +283,6 @@ export function MessageActionRail({
   // wired an `onBranch` handler (forking the conversation tree).
   const showBranch = canBranch && !!onBranch && hasText && !hasError && !isLive
   const showDocument = !!createDocument && hasText && !hasError && !isLive
-  const showRemember = canRemember && !!remember?.owner && hasText && !hasError && !isLive
-  const reviewing = showRemember && review && review.owner === remember?.owner &&
-    review.chatId === chatId && review.messageId === messageId && review.content === content
-  React.useEffect(() => {
-    if (review && !reviewing) setReview(null)
-  }, [review, reviewing])
   const regenerationBadge = Number.isFinite(regenerationAttempt) && regenerationAttempt > 0
     ? (regenerationAttempt > 99 ? "99+" : String(Math.floor(regenerationAttempt)))
     : null
@@ -324,7 +306,7 @@ export function MessageActionRail({
 
   // Nothing to render? Don't render the container either — keeps the
   // bubble visually clean for messages that genuinely have no actions.
-  if (!showCopy && !showSpeak && !showFeedback && !showRegenerate && !showReview && !showShare && !showBranch && !showRemember && !showDocument && !showModelBadge) {
+  if (!showCopy && !showSpeak && !showFeedback && !showRegenerate && !showReview && !showShare && !showBranch && !showDocument && !showModelBadge) {
     return null
   }
 
@@ -359,7 +341,7 @@ export function MessageActionRail({
         model,
         latency_ms: Math.round(performance.now() - t0),
         success: false,
-        error_code: kind === "remember" ? "memory_save_failed" : err?.code || err?.message || "unknown",
+        error_code: err?.code || err?.message || "unknown",
       })
       if (pulseSetter) {
         pulseSetter("error")
@@ -524,12 +506,11 @@ export function MessageActionRail({
               }
             />
           )}
-          {(showShare || showBranch || showRemember || showDocument) && (
+          {(showShare || showBranch || showDocument) && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <button
                   type="button"
-                  ref={actionsTrigger}
                   aria-label="Más acciones"
                   title="Más acciones"
                   disabled={allDisabled}
@@ -538,16 +519,7 @@ export function MessageActionRail({
                   <MoreHorizontal className="h-[18px] w-[18px]" strokeWidth={1.75} />
                 </button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="min-w-[12rem]" onCloseAutoFocus={event => {
-                // Let the menu release the page before the dialog takes focus.
-                // A quick Escape must never leave the chat unclickable.
-                const next = openingReview.current
-                openingReview.current = null
-                if (next) {
-                  event.preventDefault()
-                  setReview(next)
-                }
-              }}>
+              <DropdownMenuContent align="start" className="min-w-[12rem]">
                 {showDocument && (
                   <DropdownMenuItem
                     disabled={allDisabled}
@@ -581,19 +553,6 @@ export function MessageActionRail({
                   >
                     <GitBranch className="h-4 w-4" />
                     Bifurcar conversación
-                  </DropdownMenuItem>
-                )}
-                {showRemember && remember && (
-                  <DropdownMenuItem
-                    disabled={allDisabled}
-                    onSelect={() => {
-                      openingReview.current = { owner: remember.owner, chatId, messageId, content }
-                    }}
-                    className="gap-2.5"
-                    aria-haspopup="dialog"
-                  >
-                    <BrainCircuit aria-hidden className="h-4 w-4" />
-                    {remember.label}
                   </DropdownMenuItem>
                 )}
               </DropdownMenuContent>
@@ -634,15 +593,6 @@ export function MessageActionRail({
           </time>
         )}
       </div>
-      {reviewing && review && (
-        <RememberAnswer
-          content={review.content}
-          owner={review.owner}
-          dismiss={() => setReview(null)}
-          returnFocus={() => actionsTrigger.current?.focus({ preventScroll: true })}
-          track={save => fire("remember", save)}
-        />
-      )}
     </TooltipProvider>
   )
 }

@@ -8,11 +8,11 @@ type Report = Record<string, unknown>
 
 async function connect(page: Page, port: number) {
   const state = await fixture(page, "ENTERPRISE", "owner")
-  await page.route(/\/api\/(?:ai\/generate(?:\/replay)?|memory(?:\/status)?|search\/reader|chats\/workspace-chat)(?:\?.*)?$/, route => {
+  await page.route(/\/api\/(?:ai\/generate(?:\/replay)?|memory(?:\/status)?|search\/reader|chats\/workspace-chat(?:\/queue)?)(?:\?.*)?$/, route => {
     const request = route.request()
     const { hostname, pathname, search } = new URL(request.url())
     if (!["127.0.0.1", "localhost"].includes(hostname)) return route.abort()
-    if (pathname.includes("/chats/") && request.method() !== "GET") return route.fallback()
+    if (pathname.endsWith("/workspace-chat") && request.method() !== "GET") return route.fallback()
     return route.continue({
       url: "http://127.0.0.1:" + port + pathname + search,
       headers: { ...request.headers(), "x-sira-fixture": "loopback" },
@@ -25,6 +25,8 @@ export async function withGeneration(page: Page, argv: string[], run: (h: {
   state: Awaited<ReturnType<typeof connect>>
   events: Report[]
   child: ChildProcess
+  /** Another page of the same person, in another browser. */
+  join: (other: Page) => ReturnType<typeof connect>
 }) => Promise<void>) {
   const events: Report[] = []
   const child = fork(resolve("backend/tests/helpers/generate-browser.cjs"), argv, {
@@ -36,7 +38,7 @@ export async function withGeneration(page: Page, argv: string[], run: (h: {
   })
   try {
     const port = await fixturePort(child)
-    await run({ state: await connect(page, port), events, child })
+    await run({ state: await connect(page, port), events, child, join: other => connect(other, port) })
   } catch (error) {
     console.error("Local fixture events", JSON.stringify(events.slice(-16)))
     throw error

@@ -3,6 +3,7 @@
 // Real Express routes over HTTP, no provider, user account or database access.
 // The store double models atomic commit/rollback, not PostgreSQL isolation.
 const express = require('express');
+const { matchesMessage } = require('./document-turn-store');
 const path = require('node:path');
 const src = path.join(__dirname, '..', '..', 'src');
 const article = { title: 'Investigación solar de prueba', source: 'índice', year: 2025, url: 'https://papers.example.org/solar' };
@@ -16,7 +17,7 @@ function stub(rel, exports) {
 }
 
 function researchApp(report = () => {}) {
-  const control = { beforeSummary: null, beforeCommit: null, failAssistant: false, failRead: false, stop: false };
+  const control = { beforeSummary: null, beforeReply: null, failAssistant: false, failReply: false, failRead: false, stop: false };
   const rows = [];
   const runs = [];
   const chats = new Map(['workspace-chat', 'followup-queue-chat', 'followup-other-chat', 'alpha', 'beta'].map(id =>
@@ -32,13 +33,33 @@ function researchApp(report = () => {}) {
     async updateMany({ where }) {
       return { count: Number(Boolean(await chat.findFirst({ where }))) };
     },
+    async update() { return {}; },
   };
+  const owns = (id, userId) => {
+    const row = chats.get(id);
+    return Boolean(row) && !row.deletedAt && (!userId || row.userId === userId);
+  };
+  // A chat locked by itself, or with the pair of messages of its task.
+  const $queryRaw = async (sql, ...ids) => (owns(...ids.slice(-2)) ? [{ id: ids[0] }] : []);
   function message(store) {
+    const found = where => store.filter(row => matchesMessage(row, where, owns, store));
     return {
-      async findFirst({ where }) { return store.find(row => match(row, where)) || null; },
-      async findUnique({ where }) { return store.find(row => match(row, where)) || null; },
-      async findMany({ where }) {
-        return store.filter(row => where.id.in.includes(row.id) && row.chatId === where.chatId).reverse();
+      async findFirst({ where }) { return found(where)[0] || null; },
+      async findUnique({ where }) { return found(where)[0] || null; },
+      async findMany({ where }) { return found(where).reverse(); },
+      async update({ where, data }) {
+        const at = store.indexOf(found(where)[0]);
+        if (at < 0) throw new Error('record-not-found');
+        if (data.metadata?.status === 'completed') {
+          await control.beforeReply?.();
+          if (control.failReply) throw new Error('private-rollback-error');
+        }
+        return store[at] = { ...store[at], ...data };
+      },
+      async deleteMany({ where }) {
+        const gone = found(where);
+        for (const row of gone) store.splice(store.indexOf(row), 1);
+        return { count: gone.length };
       },
       async create({ data }) {
         if (control.failAssistant && data.role === 'ASSISTANT') throw new Error('private-rollback-error');
@@ -50,11 +71,10 @@ function researchApp(report = () => {}) {
     };
   }
   const db = {
-    message: message(rows), chat,
+    message: message(rows), chat, $queryRaw,
     async $transaction(callback) {
       const pending = rows.slice();
-      const response = await callback({ message: message(pending), chat });
-      if (control.beforeCommit) await control.beforeCommit();
+      const response = await callback({ message: message(pending), chat, $queryRaw });
       rows.splice(0, rows.length, ...pending);
       report({ committed: rows.map(({ role, chatId, content, id, metadata, timestamp, files, agentMetadata }) => ({
         id, role, chatId, content, timestamp, metadata,
@@ -76,8 +96,8 @@ function researchApp(report = () => {}) {
       runs.push(args);
       report({ run: query, target, topK, mailto: args.mailto });
       signal.addEventListener('abort', () => report({ stopped: query }), { once: true });
-      yield { type: 'start', query, providers: ['openalex'], target, topK, batchSize: 5, startedAt: 30 };
-      yield { type: 'batch', provider: 'openalex', totalCollected: 4, target, unique: 4, batchN: 1, sources: [article] };
+      yield { type: 'start', query, providers: ['openalex'], target, topK, batchSize: 5, startedAt: Date.now() };
+      yield { type: 'batch', provider: 'openalex', totalCollected: 4, target, received: 4, unique: 4, duplicates: 0, batchN: 1, sources: [article] };
       if (control.beforeSummary) await control.beforeSummary(args);
       if (control.failProvider) throw new Error('private-provider-error');
       if (signal.aborted || control.stop) { yield { type: 'aborted', reason: 'client_disconnect' }; return; }

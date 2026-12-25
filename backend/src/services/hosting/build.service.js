@@ -12,6 +12,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { scrubbedBuildEnv, assertSafeBuildCommand, assertSafeRelPath } = require('./safety');
+const { resolveCodeExecutionMode } = require('../agents/code-execution-mode');
 
 const IS_WIN = process.platform === 'win32';
 const BUILD_TIMEOUT_MS = 10 * 60 * 1000; // 10 min — install + build
@@ -95,6 +96,13 @@ function runBuild(localPath, { buildCommand, onLog = () => {}, signal, env: extr
     if (!buildCommand) {
       onLog('[build] static project — no build step');
       return resolve({ skipped: true });
+    }
+    // The install and build scripts of a repository are its owner's code: in
+    // production they never run inside the API container.
+    if (resolveCodeExecutionMode() === 'isolated') {
+      const message = 'Este servidor publica sitios ya compilados. Compila el proyecto y vuelve a publicarlo.';
+      onLog(`[build] ${message}`);
+      return reject(Object.assign(new Error(message), { code: 'build_unavailable' }));
     }
     // SECURITY: buildCommand is user-supplied and runs through a shell on the
     // PLATFORM host — reject shell metacharacters so it can't break out of the

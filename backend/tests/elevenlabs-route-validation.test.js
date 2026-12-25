@@ -98,25 +98,27 @@ test('pvc routes proxy the official ElevenLabs PVC API behind auth + paid plan',
 
 test('chat speech and music routes propagate client disconnect cancellation', () => {
   assert.match(aiRouteSource, /const requestAbort = bindRequestAbort\(req, res\)/);
+  assert.match(aiRouteSource, /await makeSpeech\(requestAbort\.signal\)/);
+  assert.match(aiRouteSource, /await makeMusic\(requestAbort\.signal\)/);
   assert.match(
     aiRouteSource,
-    /generateSpeechFile\(\{[\s\S]{0,240}signal: requestAbort\.signal/,
-    'speech generation must receive the request abort signal'
+    /generateSpeechFile\(\{[\s\S]{0,240}signal,/,
+    'speech generation must receive the abort signal'
   );
   assert.match(
     aiRouteSource,
-    /generateGeminiSpeechFile\(\{[\s\S]{0,300}signal: requestAbort\.signal/,
-    'Gemini speech generation must receive the request abort signal'
+    /generateGeminiSpeechFile\(\{[\s\S]{0,300}signal,/,
+    'Gemini speech generation must receive the abort signal'
   );
   assert.match(
     aiRouteSource,
-    /generateLyriaMusicFile\(\{[^}]*signal: requestAbort\.signal[^}]*\}\)/,
-    'Lyria generation must receive the request abort signal'
+    /generateLyriaMusicFile\(\{[^}]*\bsignal \}\)/,
+    'Lyria generation must receive the abort signal'
   );
   assert.match(
     aiRouteSource,
-    /generateMusicFile\(\{[^}]*signal: requestAbort\.signal[^}]*\}\)/,
-    'ElevenLabs music generation must receive the request abort signal'
+    /generateMusicFile\(\{[^}]*\bsignal \}\)/,
+    'ElevenLabs music generation must receive the abort signal'
   );
   assert.match(aiRouteSource, /cancelled by client/);
 });

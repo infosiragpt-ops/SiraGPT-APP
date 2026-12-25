@@ -24,6 +24,7 @@ const agentTools = require('./agent-tools');
 const { cloneProjectTool } = require('./clone-project-tool');
 const { hostBashTool } = require('./host-bash-tool');
 const { hostFileTool } = require('./host-file-tool');
+const { offeredTools } = require('./chat-tool-policy');
 const { checkCiStatusTool, monitorCiTool } = require('./github-actions-tool');
 
 // ── Observability ──────────────────────────────────────────────
@@ -188,7 +189,7 @@ function buildAllTools(thinking = 'low', opts = {}) {
 
   // Deduplicate by name
   const seen = new Set();
-  return tools.filter(t => {
+  return offeredTools(tools, { clearance: opts.clearance }).filter(t => {
     if (!t || !t.name || seen.has(t.name)) return false;
     if (allowedNames && !allowedNames.has(t.name)) return false;
     seen.add(t.name);

@@ -18,4 +18,6 @@ ios
 android
 mobile-www
 backend/node_modules
+backend/engines/*/node_modules
+backend/engines/*/dist
 backend/.env

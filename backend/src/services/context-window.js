@@ -211,6 +211,7 @@ const CONTEXT_FAMILY_RULES = [
   [/gemini/i, 1000000, 8192],
   [/claude-?(sonnet|opus|haiku|fable)-?5/i, 1000000, 64000],
   [/claude/i, 200000, 32000],
+  [/gpt-?6/i, 1050000, 128000],
   [/gpt-?5/i, 400000, 128000],
   [/gpt-?4\.1/i, 1000000, 32768],
   [/gpt-?4/i, 128000, 16384],

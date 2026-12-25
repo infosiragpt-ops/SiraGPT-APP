@@ -2,10 +2,10 @@
 
 /**
  * /api/ai/generate-webdev — a Stop (or a closed tab) during the first pass
- * used to fall into the design fallback, which died at once with the SDK's
+ * used to go on to the correction, which died at once with the SDK's
  * APIUserAbortError and was logged as «❌ Web development generation
- * error». Source contract: the route returns as soon as the signal is
- * aborted, and treats APIUserAbortError like AbortError.
+ * error». Source contract: the page stops as soon as the signal is aborted,
+ * and the route treats APIUserAbortError like AbortError.
  */
 
 const test = require('node:test');
@@ -24,12 +24,11 @@ test('a closed webdev stream aborts its controller and only releases its own reg
   assert.match(handler, /finally \{\s*if \(controllerKey && streamControllers\.get\(controllerKey\) === controller\) \{\s*streamControllers\.delete\(controllerKey\);/);
 });
 
-test('a Stop during the first pass returns before the design fallback runs', () => {
-  const firstPass = handler.indexOf('const firstPass = await aiService.generateStream({');
-  const earlyReturn = handler.indexOf('if (signal.aborted) return;', firstPass);
-  const fallback = handler.indexOf('streamDesignGeneration(null, {', firstPass);
-  assert.ok(firstPass > 0 && earlyReturn > firstPass && fallback > earlyReturn,
-    'signal.aborted is checked after the first pass and before streamDesignGeneration');
+test('a Stop during the first pass ends the page before it is corrected', () => {
+  const firstPass = handler.indexOf('const firstPass = await ask(messages);');
+  const stopped = handler.indexOf('signal.throwIfAborted();', firstPass);
+  const correction = handler.indexOf('const corrected = ', firstPass);
+  assert.ok(firstPass > 0 && stopped > firstPass && correction > stopped);
 });
 
 test('APIUserAbortError (OpenAI / xAI / DeepSeek SDK) counts as a client abort in the route catch', () => {

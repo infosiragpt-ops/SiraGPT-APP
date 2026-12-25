@@ -9,7 +9,7 @@ export function extractWebSources(message: Message) {
   const metadata = researchMetadata(message)
   let sources = Array.isArray(message.sources) ? message.sources : []
   if (!sources.length && Array.isArray(metadata.webSources)) sources = metadata.webSources
-  if (!sources.length && metadata.source === "agentic-search") sources = researchReferences(metadata.selectedSources)
+  if (!sources.length && (metadata.kind === "research" || metadata.source === "agentic-search")) sources = researchReferences(metadata.selectedSources)
   const activity = message.searchActivity || metadata.webSearchMeta as ChipActivity || null
   return { sources, activity }
 }

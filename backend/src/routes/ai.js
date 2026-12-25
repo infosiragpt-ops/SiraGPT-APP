@@ -92,6 +92,9 @@ const agentFilters = require('../services/agents/filters');
 const OpenAI = require('openai');
 const { wrapOpenAIChatClient } = require('../services/ai/openai-sampling-params');
 const usageService = require("../services/usage-service");
+const { startDirectTask, recordGeneratedTurn, nameChat } = require('../services/agents/direct-task');
+const { pictureCard } = require('../services/media/picture-card');
+const { deriveChatTitleFromPrompt, shouldUpgradePersistedChatTitle } = require('../services/chat-title');
 const contextWindow = require("../services/context-window");
 const conversationCompactor = require('../services/conversation-compactor');
 const { optionalAuth } = require('../middleware/optionalAuth');
@@ -114,6 +117,7 @@ const {
 } = require('../services/visible-model-catalog');
 const { sortFalVideoModels } = require('../services/fal-video-model-catalog');
 const streamResume = require('../services/ai/stream-resume');
+const { openLiveTurn } = require('../services/ai/live-turns');
 const { createTurnStop, STOPPED_FRAME } = require('../services/ai/turn-stop');
 const promptInjectionDetector = require('../services/ai/prompt-injection-detector');
 const { publicWebTurnDedupe } = require('../services/ai/public-web-turn-dedupe');
@@ -123,7 +127,7 @@ const memoryErasure = require('../services/memory/erasure');
 const { automaticMemoryAllowed, memoryWriteCheck, readAutomaticMemory } = require('../services/memory/automatic');
 const artifactGenerator = require('../services/artifacts/artifact-generator');
 const {
-  streamGeneration: streamDesignGeneration,
+  buildRepairPrompt: designRepairPrompt,
   extractHtml: extractDesignHtml,
   qualityReportForHtml: qualityReportForDesignHtml,
   shouldRepairDesign,
@@ -269,6 +273,7 @@ const VERIFIED_CHAT_IMAGE_MODEL_NAMES = DEFAULT_ACTIVE_IMAGE_MODEL_NAMES;
 const { isGrokImageModelName, isActiveGrokImageModel, normalizeCatalogModelType } = require('../services/model-output-type');
 const { resolveImageOperation } = require('../services/media/image-input-selection');
 const { prepareEditCanvas, finishEditCanvas } = require('../services/media/image-edit-canvas');
+const videoOperations = require('../services/media/video-operations');
 
 function isVerifiedChatImageModelName(name) {
   return VERIFIED_CHAT_IMAGE_MODEL_NAMES.has(String(name || '').trim());
@@ -573,7 +578,7 @@ async function pickedModelRuntime(req, { provider, model }) {
  * model they picked. Null when nothing has to be asked or it did not answer:
  * the rule of media/media-request.js decides.
  */
-async function judgePictureForTurn(req, { prompt, chatId, provider, model, repliedId, attachedIds, signal }) {
+async function judgePictureForTurn(req, { prompt, chatId, provider, model, repliedId, attachedIds, questionId, signal }) {
   try {
     return await require('../services/media/picture-judge').judgePicture({
       prisma,
@@ -582,12 +587,35 @@ async function judgePictureForTurn(req, { prompt, chatId, provider, model, repli
       prompt,
       repliedId,
       attachedIds,
+      questionId,
       ask: async (question) => {
         const runtime = await pickedModelRuntime(req, { provider, model });
         return runtime && require('../services/ai/short-answer').shortAnswer({ ...runtime, ...question, signal });
       },
     });
   } catch (_) { return null; }
+}
+
+/**
+ * Who looks at a picture for the turn: the model the person picked, or another
+ * one that sees when theirs only reads text. Null when nobody can.
+ */
+async function pictureReader(req, { provider, model, signal }) {
+  const picked = await pickedModelRuntime(req, { provider, model });
+  if (picked && routeSupportsVision(picked.provider, picked.model)) {
+    return (question) => require('../services/ai/short-answer').shortAnswer({ ...picked, ...question, signal });
+  }
+  const others = require('../services/agent-runner').buildVisionLadderClient();
+  return others && (async ({ system, user, timeoutMs }) => {
+    const answer = await others.chat.completions.create({
+      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+      temperature: 0,
+      max_tokens: 1000,
+    }, { signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) }, {
+      accept: (response) => Boolean(response?.choices?.[0]?.message?.content),
+    });
+    return answer?.choices?.[0]?.message?.content || null;
+  });
 }
 
 // One-shot boot-time provider-key audit. Logs a single WARN for each
@@ -1079,11 +1107,11 @@ router.get('/models', optionalAuth, responseCache({ ttlMs: 5 * 60_000, namespace
 
 const pictureIntentLimiter = new SlidingWindowRateLimiter({ windowMs: 60_000, maxRequests: 60 });
 
-// Does the message ask to draw, to change the picture in view, or for words?
+// Does the message ask to draw, to change the picture or the chart in view, or for words?
 // The composer asks before it sends the message; `kind: null` leaves the
 // answer to the rule that both sides share (media/media-request.js).
 router.post('/intent/picture', authenticateToken, async (req, res) => {
-  const { prompt, chatId, provider, model, repliedId, attachedIds } = req.body || {};
+  const { prompt, chatId, provider, model, repliedId, attachedIds, questionId } = req.body || {};
   if (![prompt, provider, model].every((value) => typeof value === 'string' && value.trim())) {
     return res.status(400).json({ error: 'E_PARAMS' });
   }
@@ -1096,9 +1124,10 @@ router.post('/intent/picture', authenticateToken, async (req, res) => {
     model,
     repliedId: typeof repliedId === 'string' ? repliedId : null,
     attachedIds: Array.isArray(attachedIds) ? attachedIds.map(resolveFileId).filter(Boolean).slice(0, 20) : [],
+    questionId: typeof questionId === 'string' ? questionId : null,
     signal,
   });
-  return res.json({ kind: verdict?.kind || null, pictureId: verdict?.pictureId || null });
+  return res.json({ kind: null, pictureId: null, ...verdict });
 });
 
 router.post('/intent/semantic', optionalAuth, async (req, res) => {
@@ -1777,177 +1806,7 @@ async function findExistingGenerateTurn({
   return { ...pair, idempotencyConflict };
 }
 
-const CHAT_TITLE_ACTION_TYPOS = {
-  transcirbir: 'transcribir',
-  transcibrir: 'transcribir',
-  trascribir: 'transcribir',
-  trancribir: 'transcribir',
-  transcribri: 'transcribir',
-  transcribr: 'transcribir',
-  transcrbir: 'transcribir',
-  transcripcion: 'transcripción',
-  resumri: 'resumir',
-  resmuir: 'resumir',
-  reusmir: 'resumir',
-  traducri: 'traducir',
-  tradcir: 'traducir',
-  tradusir: 'traducir',
-  analisrar: 'analizar',
-  analisar: 'analizar',
-  anlizar: 'analizar',
-  explicra: 'explicar',
-  expicar: 'explicar',
-  correjir: 'corregir',
-  coregir: 'corregir',
-  redcatar: 'redactar',
-  redactra: 'redactar',
-  sintetisar: 'sintetizar',
-  parafraser: 'parafrasear',
-};
-
-const CHAT_TITLE_BARE_VERBS = {
-  transcribir: 'Transcribir',
-  transcribe: 'Transcribir',
-  'transcripción': 'Transcripción',
-  resumir: 'Resumir',
-  resume: 'Resumir',
-  resumen: 'Resumen',
-  traducir: 'Traducir',
-  traduce: 'Traducir',
-  analizar: 'Analizar',
-  analiza: 'Analizar',
-  explicar: 'Explicar',
-  explica: 'Explicar',
-  corregir: 'Corregir',
-  corrige: 'Corregir',
-  redactar: 'Redactar',
-  redacta: 'Redactar',
-  sintetizar: 'Sintetizar',
-  sintetiza: 'Sintetizar',
-  parafrasear: 'Parafrasear',
-  parafrasea: 'Parafrasear',
-  mejorar: 'Mejorar',
-  mejora: 'Mejorar',
-  revisar: 'Revisar',
-  revisa: 'Revisar',
-  extraer: 'Extraer',
-  extrae: 'Extraer',
-  convertir: 'Convertir',
-  convierte: 'Convertir',
-  comparar: 'Comparar',
-  compara: 'Comparar',
-  organizar: 'Organizar',
-  organiza: 'Organizar',
-  planificar: 'Planificar',
-  planifica: 'Planificar',
-  construir: 'Construir',
-  construye: 'Construir',
-  generar: 'Generar',
-  genera: 'Generar',
-  crear: 'Crear',
-  crea: 'Crear',
-};
-
-function extractTitleFileSubject(attachedFiles) {
-  if (!Array.isArray(attachedFiles) || attachedFiles.length === 0) return null;
-  for (const item of attachedFiles) {
-    if (!item) continue;
-    const rawName = typeof item === 'string'
-      ? item
-      : String(item.originalName || item.name || item.filename || item.fileName || '');
-    const clean = rawName
-      .trim()
-      .replace(/^.*[\\/]/, '')
-      .replace(/^\d{10,14}[-_]+/, '')
-      .trim();
-    if (!clean) continue;
-    const base = (clean.replace(/\.[a-z0-9]{1,5}$/i, '').trim() || clean)
-      .replace(/[_-]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (!base) continue;
-    const shortBase = base.length > 32 ? `${base.slice(0, 32).trimEnd()}…` : base;
-    return attachedFiles.length > 1 ? `${shortBase} (+${attachedFiles.length - 1})` : shortBase;
-  }
-  return null;
-}
-
-function extractTitleUrlSubject(rawText) {
-  const match = String(rawText || '').match(/https?:\/\/[^\s<>)"']+/i);
-  if (!match || !match[0]) return null;
-  try {
-    const parsed = new URL(match[0]);
-    const host = parsed.hostname.replace(/^www\./i, '');
-    if (host === 'youtu.be') {
-      const id = parsed.pathname.replace(/^\/+/, '').split('/')[0];
-      return id ? `youtu.be/${id.slice(0, 14)}` : 'YouTube';
-    }
-    if (host.endsWith('youtube.com')) {
-      const v = parsed.searchParams.get('v');
-      if (v) return `YouTube · ${v.slice(0, 11)}`;
-      return 'YouTube';
-    }
-    return host;
-  } catch {
-    return null;
-  }
-}
-
-// Título estilo Claude a partir del primer mensaje: primera línea con
-// contenido, sin URLs ni ruido de markdown, normalizado y cortado en límite de palabra.
-function deriveChatTitleFromPrompt(prompt, attachedFiles) {
-  const raw = String(prompt || '').trim();
-  const fileSubject = extractTitleFileSubject(attachedFiles);
-  if (!raw) return fileSubject || 'New Chat';
-  const firstLine = raw.split(/\r?\n/).find((l) => l.trim().length > 0) || raw;
-  const urlSubject = extractTitleUrlSubject(firstLine) || extractTitleUrlSubject(raw);
-  const cleaned = firstLine
-    .replace(/https?:\/\/\S+/g, '')
-    .replace(/[#*`>_~]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!cleaned) {
-    if (fileSubject) return fileSubject;
-    if (urlSubject) return `Enlace · ${urlSubject}`;
-    return raw.slice(0, 50);
-  }
-  const typoFixed = cleaned.replace(/[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+/g, (word) => {
-    const rep = CHAT_TITLE_ACTION_TYPOS[word.toLowerCase()];
-    if (!rep) return word;
-    return word[0] === word[0].toUpperCase() && word[0] !== word[0].toLowerCase()
-      ? rep.charAt(0).toUpperCase() + rep.slice(1)
-      : rep;
-  });
-  const strippedFiller = typoFixed
-    .replace(/(?:[,.;:!¡¿?\s]+(?:por\s*favor|porfa(?:vor)?|pf|please|plz|gracias|thanks|urgente))+[!?.…\s]*$/i, '')
-    .trim() || typoFixed;
-  const bareKey = strippedFiller.replace(/^[¡¿"«'(\s]+|[!?"»')\s.…:;]+$/g, '').toLowerCase();
-  if (CHAT_TITLE_BARE_VERBS[bareKey]) {
-    const canonicalVerb = CHAT_TITLE_BARE_VERBS[bareKey];
-    const subject = fileSubject || urlSubject;
-    const enriched = subject ? `${canonicalVerb} · ${subject}` : canonicalVerb;
-    return enriched.length <= 60 ? enriched : `${enriched.slice(0, 59).trimEnd()}…`;
-  }
-  const normalized = (!/^[/\\@]/.test(strippedFiller) && strippedFiller.charAt(0) === strippedFiller.charAt(0).toLowerCase() && strippedFiller.charAt(0) !== strippedFiller.charAt(0).toUpperCase())
-    ? strippedFiller.charAt(0).toUpperCase() + strippedFiller.slice(1)
-    : strippedFiller;
-  if (normalized.length <= 60) return normalized;
-  const cut = normalized.slice(0, 60);
-  const lastSpace = cut.lastIndexOf(' ');
-  return (lastSpace > 30 ? cut.slice(0, lastSpace) : cut).trimEnd() + '…';
-}
-
-function shouldUpgradePersistedChatTitle(currentTitle) {
-  const raw = String(currentTitle || '').trim();
-  if (!raw) return true;
-  const lower = raw.toLowerCase();
-  if (lower === 'new chat' || lower === 'nuevo chat') return true;
-  const fixed = lower
-    .replace(/(?:[,.;:!¡¿?\s]+(?:por\s*favor|porfa(?:vor)?|pf|please|plz|gracias|thanks|urgente))+[!?.…\s]*$/i, '')
-    .trim();
-  const mapped = CHAT_TITLE_ACTION_TYPOS[fixed] || fixed;
-  return Boolean(CHAT_TITLE_BARE_VERBS[mapped]);
-}
+const DIRECT_TASK_MAX_MS = 20 * 60 * 1000;
 
 async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent, tokens, model, processedFiles, assistantFiles = [], regenerate = false, extraMetadata = null, userPlan = null, reasoningPayload = null, agentRun = null, _attempt = 0, { observabilityLog = generatePersistenceLog, skipUsageMetering = false, documentTurn = null, rlhfFeedback = null, activityTrace = null } = {}) {
   const persistenceLog = observabilityLog && typeof observabilityLog.info === 'function'
@@ -2593,8 +2452,9 @@ function setPostResumeHeaders(res, resumeSession) {
 
 // Both protocols subscribe to an existing owner or read its terminal snapshot.
 // There must be no await between reading the live tail and attaching the socket.
+// `arrives`: a page that opens the chat now, with nothing of this answer yet.
 function attachResumeFollower(res, resumeSession, resumeReplayPosition, {
-  chatId, codingWorkspaceService, codingAccess, getReplay = false,
+  chatId, codingWorkspaceService, codingAccess, getReplay = false, arrives = false,
 }) {
   const activeResume = activeResumeStreams.get(resumeSession.streamId);
   const record = resumeSession.record || { chunks: [], complete: false, error: null };
@@ -2614,6 +2474,18 @@ function attachResumeFollower(res, resumeSession, resumeReplayPosition, {
   }
   setSseHeaders(res);
   if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  const subscribe = () => {
+    activeResume.subscribers.add(res);
+    // The pings of the first page end with it. A silent tool must not look
+    // like a cut to the pages that are still here.
+    const pings = startGenerateSseHeartbeat(res, { intervalMs: 5000 });
+    res.once('close', () => { activeResume.subscribers.delete(res); pings.stop(); });
+  };
+  if (arrives && activeResume?.live) {
+    res.write(activeResume.live.story(`${resumeSession.streamId}:${activeResume.nextPosition}`));
+    subscribe();
+    return;
+  }
   // A lost tail could contain a correction. Never send the stale
   // prefix, attach late, or present it as a completed answer.
   if (streamResume.isReplayDegraded(record, activeResume)) {
@@ -2657,8 +2529,7 @@ function attachResumeFollower(res, resumeSession, resumeReplayPosition, {
   }
 
   if (activeResume) {
-    activeResume.subscribers.add(res);
-    res.once('close', () => activeResume.subscribers.delete(res));
+    subscribe();
   } else if (record.error) {
     res.write(`data: ${JSON.stringify({ type: 'error', error: record.error, code: record.errorCode })}\n\n`);
     res.write('event: close\ndata: end\n\n');
@@ -2725,7 +2596,7 @@ router.get(
       if (session.record.getReplayCreatedAt !== context) {
         return res.status(403).json({ error: 'stream_resume_forbidden' });
       }
-      return attachResumeFollower(res, session, parsed.position, { chatId, getReplay: true });
+      return attachResumeFollower(res, session, parsed.position, { chatId, getReplay: true, arrives: req.get('X-Stream-View') === 'arrive' });
     } catch {
       if (res.headersSent) return res.end();
       return res.status(503).json({ error: 'stream_resume_unavailable' });
@@ -2787,6 +2658,7 @@ router.post(
     controller.__requestKey = typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : '';
     const generateLog = createGenerateLogger({ logger: req.log });
     const { streamId } = req.body;
+    const sentRequest = { ...req.body }; // the guards below change the body
     const __lastEventIdHeader = req.get && req.get('Last-Event-ID');
     let __lastEventIdCookie = null;
     try {
@@ -3179,6 +3051,8 @@ router.post(
         // The picked model read «revisa si la web se lee bien» as a question about a picture.
         modality: req.body.chip || req.body.modality || req.body.generationLane || req.body.lane
           || (['about', 'both'].includes(req.body.pictureIntent) && codingWorkspaceService.namesNoSource(prompt) ? 'image' : null),
+        // «Solo lectura» and the fast mode answer without tools: only a clear order for the project says so.
+        coding: workspaceMode === 'coding' && req.body.disableAgentic !== true,
         disableAgentic: req.body.disableAgentic === true,
         signal,
       };
@@ -3779,7 +3653,7 @@ router.post(
           if (shouldAttachToExisting) {
             setPostResumeHeaders(res, resumeSession);
             return attachResumeFollower(res, resumeSession, resumeReplayPosition, {
-              chatId, codingWorkspaceService, codingAccess,
+              chatId, codingWorkspaceService, codingAccess, arrives: req.get('X-Stream-View') === 'arrive',
             });
           }
         }
@@ -3925,12 +3799,32 @@ router.post(
 
           // Register before enrichment/model dispatch so a reconnect that
           // arrives during the slow pre-token phase attaches to this run.
-          activeResumeStreams.set(resumeSession.streamId, {
+          const activeResume = {
             subscribers: new Set(),
             frames: [],
             resumeDegraded: false,
             nextPosition: resumeSession.record.chunks.length,
-          });
+            live: canPersist ? openLiveTurn({
+              userId, chatId, request: sentRequest, cursor: `${resumeSession.streamId}:0`,
+              replay: resumeSession.record.getReplayCreatedAt ? 'get' : 'post',
+            }) : null,
+          };
+          activeResumeStreams.set(resumeSession.streamId, activeResume);
+          // Every page that shows this answer gets each frame, from the first.
+          const writeToItsPage = res.write.bind(res);
+          res.write = (payload, ...rest) => {
+            activeResume.live?.record(payload);
+            if (payload === STOPPED_FRAME) activeResume.stopSent = true;
+            if (payload === 'data: [DONE]\n\n') activeResume.doneSent = true;
+            for (const subscriber of activeResume.subscribers) {
+              try {
+                if (!subscriber.writableEnded) subscriber.write(payload);
+              } catch {
+                activeResume.subscribers.delete(subscriber);
+              }
+            }
+            return writeToItsPage(payload, ...rest);
+          };
         }
       } catch (resumeErr) {
         generateLog.warnError('resume.open_failed', resumeErr);
@@ -3960,7 +3854,7 @@ router.post(
       // client folds the sequence into the thinking timeline (done rows +
       // the active row with its elapsed time) instead of a bare "Pensando…".
       const emitStage = (label, extra = {}) => {
-        if (!label || clientGone || res.writableEnded) return;
+        if (!label || res.writableEnded) return;
         try { res.write(`data: ${JSON.stringify({ type: 'stage', label, ...extra })}\n\n`); } catch (_) { /* socket gone */ }
       };
       // Live progress of the turn (services/turn-progress): only the phases
@@ -4040,7 +3934,9 @@ router.post(
         const sentFiles = (Array.isArray(files) ? files : []).map(resolveFileId).filter(Boolean);
         try {
           if (__askPicture && !verifiedCodingWorkspace && !__publicWebReadonly) {
-            pictureIntent = (await judgePictureForTurn(req, { prompt, chatId, provider, model, attachedIds: sentFiles, signal }))?.kind || null;
+            const said = await judgePictureForTurn(req, { prompt, chatId, provider, model, attachedIds: sentFiles, signal });
+            // A chart, a plan or an app is made with the tools of the chat.
+            pictureIntent = ['change', 'another'].includes(said?.kind) ? 'words' : said?.kind || null;
           }
           __chatPictures = await require('../services/media/chat-pictures').picturesForTurn(prisma, {
             userId, chatId, prompt, intent: pictureIntent, sent: sentFiles,
@@ -4417,7 +4313,7 @@ router.post(
               },
               req.user?.plan || null,
               null,
-              req._agentRun || null,
+              req._agentRun ? { ...req._agentRun, interrupted: true } : null,
               0,
               {
                 observabilityLog: generateLog, skipUsageMetering, rlhfFeedback,
@@ -6960,6 +6856,7 @@ router.post(
           userId: req.user?.id, messages: historyMessages, query: prompt,
         }).catch(() => new Map());
         const inlineImageRows = historyRowsWithInlineImages(historyMessages, isHistoryImageAttachment);
+        const { readablePiece } = require('../services/chat-pieces');
         for (const [historyIndex, m] of historyMessages.entries()) {
           const messageRole = m.role === 'USER' ? 'user' : 'assistant';
 
@@ -6981,6 +6878,7 @@ router.post(
               ? { ...f, extractedText: historyMediaTranscripts.get(f.id), __mediaTranscript: true,
                 ...(historyMediaTranscripts.windows && historyMediaTranscripts.windows.has(f.id) ? { __mediaWindow: true } : {}) } : f));
           }
+          parsedFiles = parsedFiles.map(readablePiece);
 
           // ✅ Check if message contains images. When the current turn
           // carries a document/spreadsheet/PDF, historical images are
@@ -7433,12 +7331,7 @@ router.post(
         const readyEvent = codingWorkspaceService.codingWorkspaceEvent(chatId, prepared);
         res.write(`data: ${JSON.stringify(readyEvent)}\n\n`);
         const active = resumeSession?.streamId && activeResumeStreams.get(resumeSession.streamId);
-        if (active) {
-          active.codingWorkspaceEvent = readyEvent;
-          for (const subscriber of active.subscribers) {
-            try { if (!subscriber.writableEnded) subscriber.write(`data: ${JSON.stringify(readyEvent)}\n\n`); } catch { active.subscribers.delete(subscriber); }
-          }
-        }
+        if (active) active.codingWorkspaceEvent = readyEvent;
         if (signal.aborted) return;
       }
 
@@ -7549,22 +7442,7 @@ router.post(
       // sees the missing tail of the prior stream before new tokens.
       if (resumeSession && resumeSession.streamId) {
         const sid = resumeSession.streamId;
-        const activeResume = activeResumeStreams.get(sid) || {
-          subscribers: new Set(),
-          frames: [],
-          resumeDegraded: false,
-          nextPosition: resumeSession.record.chunks.length,
-        };
-        activeResumeStreams.set(sid, activeResume);
-        const broadcast = (payload) => {
-          for (const subscriber of activeResume.subscribers) {
-            try {
-              if (!subscriber.writableEnded) subscriber.write(payload);
-            } catch {
-              activeResume.subscribers.delete(subscriber);
-            }
-          }
-        };
+        const activeResume = activeResumeStreams.get(sid);
         // Replay missing chunks
         try {
           const replayStart = inclusiveReplayStartFromRing(resumeSession.record.chunks, resumeReplayPosition, {
@@ -7684,21 +7562,13 @@ router.post(
                       type: 'stream_resume_degraded',
                       reason: 'chunk_cap',
                     })}\n\n`;
-                    broadcast(degradationFrame);
                     prevWrite(degradationFrame);
                   }
                 }
               }
             } catch { /* non-JSON SSE frame — ignore */ }
           }
-          if (contentFrameId) {
-            const idFrame = `id: ${contentFrameId}\n`;
-            broadcast(idFrame);
-            prevWrite(idFrame);
-          }
-          broadcast(payload);
-          if (stoppedTurn && payload === STOPPED_FRAME) activeResume.stopSent = true;
-          if (payload === 'data: [DONE]\n\n') activeResume.doneSent = true;
+          if (contentFrameId) prevWrite(`id: ${contentFrameId}\n`);
           return prevWrite(payload, ...rest);
         };
       }
@@ -7940,6 +7810,14 @@ router.post(
         // SECURITY: trace span tag must only reflect verified org context.
         const __spanOrgId = (req.orgContext && req.orgContext.orgId) || null;
         const __spanPlanTier = (req.user && req.user.plan) || null;
+        // Ends an agent run whose own answer was discarded: fine only if
+        // another one replaced it.
+        let __closeRun = null;
+        const closeAgentRun = (answered = false) => {
+          const close = __closeRun;
+          __closeRun = null;
+          close?.(answered);
+        };
         fullResponseContent = await withAIGenerateSpan(
           {
             model: actualModel,
@@ -8476,6 +8354,8 @@ router.post(
                 // Carry the harness trace to the persistence layer so the
                 // assistant message gets agent_steps + agent_metadata.
                 req._agentRun = agenticResult?.agentRun || null;
+                // Discarded answer: whoever writes the reply closes the run.
+                __closeRun = agenticResult?.closeRun || null;
                 // AgentRunner turns: the stage timeline persisted with the
                 // assistant row (messages.agent_metadata.activityTrace).
                 req._agentActivityTrace = agenticResult?.agentActivityTrace || null;
@@ -8567,6 +8447,7 @@ router.post(
                     if (__turnTap && __degrade.failureReason) {
                       try { __turnTap.set({ failureReason: __degrade.failureReason }); } catch (_) { /* advisory */ }
                     }
+                    closeAgentRun();
                     if (!res.writableEnded && !res._siraGenerateSseClosed) {
                       // The loop already streamed its generic apology («Hubo un
                       // problema temporal con el modelo…») as the answer; the
@@ -8590,6 +8471,14 @@ router.post(
                   }
                 }
                 if (__agenticOk) {
+                  // The agent left a question: the page shows its options as
+                  // buttons above the composer, now and after a reload.
+                  if (agenticResult.clarification) {
+                    req._clarificationMetadata = { kind: 'clarification', ...agenticResult.clarification };
+                    try {
+                      res.write(`data: ${JSON.stringify({ type: 'intent.clarify_options', ...agenticResult.clarification, source: 'coding' })}\n\n`);
+                    } catch { /* the saved message says the same */ }
+                  }
                   // Only the accepted turn may update the references. Send
                   // the whole selection because clients replace the SSE list.
                   const selection = agenticResult.searchSelection;
@@ -8713,6 +8602,7 @@ router.post(
               // outcome for this (intent, difficulty, model) in routing-feedback
               // and a sira_rlhf_implicit_* counter. Fail-open.
               onProviderFailure: (info) => {
+                closeAgentRun(); // Final, and before its error frame.
                 try {
                   const code = __ttfbAbortedAt != null ? 'ttfb_abort' : (info && info.code);
                   const bridge = require('../services/rlhf/routing-bridge');
@@ -8765,6 +8655,7 @@ router.post(
             });
             turnStop.checkpoint();
             if (memoryContextChanged) return '';
+            closeAgentRun(Boolean(String(out || '').trim()));
             // A retry or a correction of this answer clears the screen.
             if (__drawnPictures && !res.writableEnded) {
               try { res.write(`data: ${JSON.stringify({ replace: true, content: `${__drawnPictures}${out || ''}` })}\n\n`); } catch (_) { /* socket gone */ }
@@ -8820,6 +8711,7 @@ router.post(
           },
         );
 
+        closeAgentRun(); // The turn ended without another answer.
         turnStop.checkpoint();
         if (memoryContextChanged) {
           // Neither document repair, fallback generation, learning nor the
@@ -9705,6 +9597,7 @@ router.post(
           ...(codexMeta || {}),
           ...(excerptReview ? { source: reviewSource } : {}),
           ...(req._mediaDeliveryMetadata || {}),
+          ...(req._clarificationMetadata || {}),
           ...(normalizedRegenerationAttempt ? { regeneration: { attempt: normalizedRegenerationAttempt } } : {}),
           ...(idempotencyKey ? { idempotencyKey } : {}),
           ...(streamId ? { streamId } : {}),
@@ -10165,9 +10058,8 @@ router.post(
             if (gone && gone.abortWrite && gone.frame && !res.writableEnded && !clientGone) {
               try { res.write(gone.frame); } catch (_) { /* socket gone */ }
             }
-            if (gone && gone.close && !res.writableEnded) {
-              try { res.end(); } catch (_) { /* already closed */ }
-            }
+            // Not gone.close: it counts from the request, so every answer of more
+            // than 30 s lost its last mark. The stream ends once, below.
           }
         } catch (_) { /* 3H64 finally fail-open */ }
         const shouldSettle = Boolean(signal && signal.aborted) || Boolean(streamFailureMessage);
@@ -10351,10 +10243,10 @@ router.post(
       }
       if (activeResume) {
         activeResumeStreams.delete(resumeSession.streamId);
+        activeResume.live?.close();
         for (const subscriber of activeResume.subscribers) {
           try {
-            // The client can attach by header during preparation, before
-            // the token writer exists, or after the original socket closed.
+            // The first response can end before these pages have the last frames.
             if (!subscriber.writableEnded && terminalError) closeGenerateSseWithError(subscriber, terminalError);
             if (!subscriber.writableEnded && stoppedTurn && !activeResume.stopSent) subscriber.write(STOPPED_FRAME);
             if (!subscriber.writableEnded && stoppedTurn && !activeResume.doneSent) subscriber.write('data: [DONE]\n\n');
@@ -10482,6 +10374,8 @@ router.post(
     body('chatId').optional({ nullable: true }).isString(),
     body('voiceSettings').optional().isObject(),
     body('regenerate').optional().isBoolean(),
+    body('userMessageId').optional().isString().trim().isLength({ max: 120 }),
+    body('background').optional().isBoolean(),
   ],
   authenticateToken,
   // Sira Voz (VoiceStudio, 100 % local) is free on every plan; the cloud
@@ -10522,9 +10416,7 @@ router.post(
     const voiceSettings = req.body.voiceSettings && typeof req.body.voiceSettings === 'object'
       ? req.body.voiceSettings
       : undefined;
-    const requestAbort = bindRequestAbort(req, res);
-
-    try {
+    const makeSpeech = async (signal) => {
       // Sira Voz voices are the user's own cloned profiles (voice_profiles);
       // resolve the VoiceStudio profile id only for rows this user owns.
       let siraVoice = 'default';
@@ -10549,7 +10441,7 @@ router.post(
               text,
               voice: siraVoice,
               language,
-              signal: requestAbort.signal,
+              signal,
             })
             : provider === 'gemini'
               ? await geminiTts.generateGeminiSpeechFile({
@@ -10558,20 +10450,20 @@ router.post(
                 accent,
                 effect,
                 stability,
-                signal: requestAbort.signal,
+                signal,
               })
               : await elevenLabsTts.generateSpeechFile({
                 text,
                 voiceId,
                 modelId,
                 voiceSettings,
-                signal: requestAbort.signal,
+                signal,
               });
           usedProvider = provider;
           break;
         } catch (providerError) {
           lastError = providerError;
-          if (requestAbort.signal.aborted || isAbortError(providerError)) break;
+          if (signal.aborted || isAbortError(providerError)) break;
           console.warn(
             `[ai/generate-speech] ${provider} failed (${providerError?.code || providerError?.status || 'ERR'}): ${providerError?.message || providerError}`,
           );
@@ -10580,10 +10472,8 @@ router.post(
       }
 
       if (!result) throw lastError || new Error('No speech provider is available');
-      if (requestAbort.signal.aborted) {
-        await fs.unlink(result.audioPath).catch(() => {});
-        return;
-      }
+      if (signal.aborted) await fs.unlink(result.audioPath).catch(() => {});
+      signal.throwIfAborted();
       if (Number.isFinite(Number(result.sizeBytes)) && Number(result.sizeBytes) === 0) {
         turnFailures.recordGenerationFailure(req, {
           kind: 'speech',
@@ -10614,7 +10504,41 @@ router.post(
         downloadUrl: result.audioUrl,
         prompt: text.slice(0, 280),
       };
+      return {
+        artifact,
+        provider: usedProvider,
+        model: modelLabel,
+        voiceId: result.voiceId,
+        modelId: result.modelId,
+        usageModel: usedProvider === 'gemini' ? 'gemini-tts' : usedProvider === 'voicestudio' ? 'sira-voz-tts' : 'elevenlabs-tts',
+      };
+    };
 
+    // The chat owns the audio: it is made here even if the page closes.
+    const editedQuestion = regenerate ? String(req.body.userMessageId || '').trim() : '';
+    if (req.body.background === true && chatId && (editedQuestion || !regenerate)) {
+      return startDirectTask(req, res, {
+        kind: 'speech',
+        asked: ['model', 'modelId', 'language', 'accent', 'effect', 'stability', 'voiceId', 'voiceSettings'],
+        chatId,
+        goal: text,
+        questionId: editedQuestion || undefined,
+        tool: 'generate_speech',
+        labels: ['Generando audio', 'Audio generado'],
+        model: selectedModel,
+        maxRuntimeMs: DIRECT_TASK_MAX_MS,
+        work: makeSpeech,
+        explain: (error) => ({
+          code: ['VOICESTUDIO_BUSY', 'VOICESTUDIO_TIMEOUT'].includes(error?.code) ? 'E_VOICE_BUSY' : 'E_VOICE',
+        }),
+        settle: (made, content) => recordGeneratedTurn({ userId: req.user.id, chatId, prompt: text, content, model: made.usageModel }),
+      });
+    }
+
+    const requestAbort = bindRequestAbort(req, res);
+    try {
+      const { artifact, provider: usedProvider, model: modelLabel, usageModel, voiceId: usedVoiceId, modelId: usedModelId } =
+        await makeSpeech(requestAbort.signal);
       const state = buildSpeechAgentState({ displayText: text, artifact, model: modelLabel });
       const content = '```agent-task-state\n' + JSON.stringify(state) + '\n```';
 
@@ -10629,7 +10553,7 @@ router.post(
             text,
             content,
             text.length,
-            usedProvider === 'gemini' ? 'gemini-tts' : usedProvider === 'voicestudio' ? 'sira-voz-tts' : 'elevenlabs-tts',
+            usageModel,
             [],
             [],
             regenerate,
@@ -10651,8 +10575,8 @@ router.post(
         chatId,
         provider: usedProvider,
         model: modelLabel,
-        voiceId: result.voiceId,
-        modelId: result.modelId,
+        voiceId: usedVoiceId,
+        modelId: usedModelId,
       });
     } catch (error) {
       if (requestAbort.signal.aborted || isAbortError(error)) {
@@ -10696,6 +10620,8 @@ router.post(
     body('effect').optional().isString().trim().isLength({ max: 60 }),
     body('influence').optional().isFloat({ min: 0, max: 1 }),
     body('model').optional().isString().trim().isLength({ max: 60 }),
+    body('userMessageId').optional().isString().trim().isLength({ max: 120 }),
+    body('background').optional().isBoolean(),
   ],
   authenticateToken,
   requirePaidPlan({ feature: 'music_generation' }),
@@ -10720,7 +10646,6 @@ router.post(
     const honoredMusic = honorPickerModel(req.body.model, { provider: req.body.provider });
     const selectedModel = String(honoredMusic.model || req.body.model || 'Suno V4').trim() || 'Suno V4';
     const resolved = musicRegistry.resolveMusicModel(selectedModel);
-    const requestAbort = bindRequestAbort(req, res);
 
     // Fold the composer's visible settings into the prompt so Style / Mood /
     // Effect / Prompt-influence actually shape the track (displayed prompt = text).
@@ -10760,57 +10685,107 @@ router.post(
       if (openRouterReady) order.push({ provider: 'lyria' });
     }
 
-    let result = null;
-    let usedProvider = null;
-    let usedModelLabel = resolved.label;
-    let lastErr = null;
-    for (const step of order) {
-      try {
-        if (step.provider === 'suno') {
-          result = await sunoMusic.generateSunoMusicFile({
-            prompt: finalPrompt,
-            durationSeconds,
-            model: step.model,
-            style: req.body.style,
-            mood: req.body.mood,
-            influence: req.body.influence,
-            signal: requestAbort.signal,
-          });
-          usedModelLabel = result.modelLabel || resolved.label;
-        } else if (step.provider === 'minimax') {
-          result = await minimaxMusic.generateMinimaxMusicFile({
-            prompt: finalPrompt,
-            durationSeconds,
-            model: step.model,
-            signal: requestAbort.signal,
-          });
-          usedModelLabel = result.modelLabel || resolved.label;
-        } else if (step.provider === 'lyria') {
-          result = await lyriaMusic.generateLyriaMusicFile({ prompt: finalPrompt, durationSeconds, signal: requestAbort.signal });
-          usedModelLabel = 'Lyria 3 Pro';
-        } else if (step.provider === 'openrouter') {
-          result = await openRouterMusic.generateOpenRouterMusicFile({ prompt: finalPrompt, durationSeconds, model: step.model, signal: requestAbort.signal });
-          usedModelLabel = result.modelLabel || resolved.label;
-        } else {
-          result = await elevenLabsMusic.generateMusicFile({ prompt: finalPrompt, durationSeconds, signal: requestAbort.signal });
-          usedModelLabel = 'ElevenLabs Music';
+    const makeMusic = async (signal) => {
+      let result = null;
+      let usedProvider = null;
+      let usedModelLabel = resolved.label;
+      let lastErr = null;
+      for (const step of order) {
+        try {
+          if (step.provider === 'suno') {
+            result = await sunoMusic.generateSunoMusicFile({
+              prompt: finalPrompt,
+              durationSeconds,
+              model: step.model,
+              style: req.body.style,
+              mood: req.body.mood,
+              influence: req.body.influence,
+              signal,
+            });
+            usedModelLabel = result.modelLabel || resolved.label;
+          } else if (step.provider === 'minimax') {
+            result = await minimaxMusic.generateMinimaxMusicFile({
+              prompt: finalPrompt,
+              durationSeconds,
+              model: step.model,
+              signal,
+            });
+            usedModelLabel = result.modelLabel || resolved.label;
+          } else if (step.provider === 'lyria') {
+            result = await lyriaMusic.generateLyriaMusicFile({ prompt: finalPrompt, durationSeconds, signal });
+            usedModelLabel = 'Lyria 3 Pro';
+          } else if (step.provider === 'openrouter') {
+            result = await openRouterMusic.generateOpenRouterMusicFile({ prompt: finalPrompt, durationSeconds, model: step.model, signal });
+            usedModelLabel = result.modelLabel || resolved.label;
+          } else {
+            result = await elevenLabsMusic.generateMusicFile({ prompt: finalPrompt, durationSeconds, signal });
+            usedModelLabel = 'ElevenLabs Music';
+          }
+          usedProvider = step.provider === 'openrouter' || step.provider === 'suno'
+            ? (result.modelKey || step.provider)
+            : step.provider;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (signal.aborted || isAbortError(err)) break;
+          console.warn(`[ai/generate-music] ${step.provider}${step.model ? `:${step.model}` : ''} failed (${err?.code || 'ERR'}): ${err?.message || err}`);
+          // Fall through on transient/quota/slug failures; hard input errors stop here.
+          if (err?.code !== 'INSUFFICIENT_CREDITS' && err?.code !== 'RATE_LIMITED'
+            && err?.code !== 'MODEL_NOT_FOUND' && err?.code !== 'EMPTY_AUDIO'
+            && err?.code !== 'API_ERROR' && err?.code !== 'TIMEOUT') break;
         }
-        usedProvider = step.provider === 'openrouter' || step.provider === 'suno'
-          ? (result.modelKey || step.provider)
-          : step.provider;
-        break;
-      } catch (err) {
-        lastErr = err;
-        if (requestAbort.signal.aborted || isAbortError(err)) break;
-        console.warn(`[ai/generate-music] ${step.provider}${step.model ? `:${step.model}` : ''} failed (${err?.code || 'ERR'}): ${err?.message || err}`);
-        // Fall through on transient/quota/slug failures; hard input errors stop here.
-        if (err?.code !== 'INSUFFICIENT_CREDITS' && err?.code !== 'RATE_LIMITED'
-          && err?.code !== 'MODEL_NOT_FOUND' && err?.code !== 'EMPTY_AUDIO'
-          && err?.code !== 'API_ERROR' && err?.code !== 'TIMEOUT') break;
       }
+      if (!result) throw lastErr || new Error('No music provider is available');
+      if (signal.aborted) await fs.unlink(result.audioPath).catch(() => {});
+      signal.throwIfAborted();
+
+      const modelLabel = usedModelLabel || 'Suno V4';
+      const usageModel = usedProvider === 'lyria' ? 'lyria-music'
+        : usedProvider === 'elevenlabs' ? 'elevenlabs-music'
+          : usedProvider === 'minimax' ? 'minimax-music'
+            : usedProvider === 'sunoV4' || usedProvider === 'sunoV35' ? `suno-music-${usedProvider}`
+              : `openrouter-music-${usedProvider || 'custom'}`;
+      const artifact = {
+        id: `music-${result.filename}`,
+        filename: `musica-${Date.now()}.mp3`,
+        mime: result.mime,
+        format: 'mp3',
+        kind: 'music',
+        category: 'audio',
+        model: modelLabel,
+        sizeBytes: result.sizeBytes,
+        downloadUrl: result.audioUrl,
+        prompt: text.slice(0, 280),
+      };
+      return { artifact, provider: usedProvider, model: modelLabel, usageModel, durationSeconds: result.durationSeconds };
+    };
+
+    // The chat owns the song: it is made here even if the page closes.
+    if (req.body.background === true && chatId) {
+      return startDirectTask(req, res, {
+        kind: 'music',
+        asked: ['model', 'durationSeconds', 'style', 'mood', 'effect', 'influence'],
+        chatId,
+        goal: text,
+        questionId: String(req.body.userMessageId || '').trim() || undefined,
+        tool: 'generate_music',
+        labels: ['Componiendo música', 'Música generada'],
+        model: selectedModel,
+        maxRuntimeMs: DIRECT_TASK_MAX_MS,
+        work: makeMusic,
+        explain: (error) => ({
+          code: ['INSUFFICIENT_CREDITS', 'RATE_LIMITED'].includes(error?.code) ? 'E_MUSIC_CREDITS'
+            : error?.code === 'MODEL_NOT_FOUND' ? 'E_MUSIC_MODEL' : 'E_MUSIC',
+        }),
+        settle: (made, content) => recordGeneratedTurn({ userId: req.user.id, chatId, prompt: text, content, model: made.usageModel }),
+      });
     }
 
-    if (!result) {
+    const requestAbort = bindRequestAbort(req, res);
+    let made;
+    try {
+      made = await makeMusic(requestAbort.signal);
+    } catch (lastErr) {
       if (requestAbort.signal.aborted || isAbortError(lastErr)) {
         console.info('[ai/generate-music] cancelled by client');
         requestAbort.cleanup();
@@ -10845,31 +10820,7 @@ router.post(
       });
     }
 
-    if (requestAbort.signal.aborted) {
-      await fs.unlink(result.audioPath).catch(() => {});
-      requestAbort.cleanup();
-      return;
-    }
-
-    const modelLabel = usedModelLabel || 'Suno V4';
-    const usageModel = usedProvider === 'lyria' ? 'lyria-music'
-      : usedProvider === 'elevenlabs' ? 'elevenlabs-music'
-        : usedProvider === 'minimax' ? 'minimax-music'
-          : usedProvider === 'sunoV4' || usedProvider === 'sunoV35' ? `suno-music-${usedProvider}`
-            : `openrouter-music-${usedProvider || 'custom'}`;
-    const artifact = {
-      id: `music-${result.filename}`,
-      filename: `musica-${Date.now()}.mp3`,
-      mime: result.mime,
-      format: 'mp3',
-      kind: 'music',
-      category: 'audio',
-      model: modelLabel,
-      sizeBytes: result.sizeBytes,
-      downloadUrl: result.audioUrl,
-      prompt: text.slice(0, 280),
-    };
-
+    const { artifact, provider: usedProvider, model: modelLabel, usageModel } = made;
     const state = buildMusicAgentState({ displayText: text, artifact, model: modelLabel });
     const content = '```agent-task-state\n' + JSON.stringify(state) + '\n```';
 
@@ -10901,7 +10852,7 @@ router.post(
       state,
       assistantMessageId,
       chatId,
-      durationSeconds: result.durationSeconds,
+      durationSeconds: made.durationSeconds,
     });
     requestAbort.cleanup();
     return response;
@@ -10990,7 +10941,7 @@ router.post(
     // recent edit is now open or the working copy went away. This read
     // cannot authorize a new edit. The transaction below still decides
     // races, expiry, conflicts and all reservations.
-    const { claimDocumentTurn, updateDocumentTurn, readReply, displayFiles, completedDocumentRetry } =
+    const { claimDocumentTurn, updateDocumentTurn, holdDocumentTurn, readReply, displayFiles, completedDocumentRetry } =
       require('../services/document-editor/document-turn');
     const followLatest = req.body.followLatest === true;
     const request = { userId, chatId, idempotencyKey, streamId, prompt, fileIds: submittedIds,
@@ -11170,6 +11121,11 @@ router.post(
     const controllerKey = streamControlKey(userId, streamId, chatId, 'document');
     controller.__documentEdit = chatId;
     streamControllers.set(controllerKey, controller);
+    const abort = (reason) => {
+      controller.__siraStopReason = reason;
+      controller.abort();
+    };
+    const letGo = holdDocumentTurn(prisma, documentTurn, abort);
     // The edit answers — or fails with a clear message — well before the
     // turn tracker's «sin cierre» (10 min): a stalled provider never keeps
     // the turn open. Luis's UPN form takes ~2–4 min with DeepSeek V4 Pro.
@@ -11195,10 +11151,7 @@ router.post(
       changed = false;
       try {
         const status = await updateDocumentTurn(prisma, documentTurn, { trace: dirty ? editorTrace?.toMetadata() : null });
-        if (status !== 'active') {
-          controller.__siraStopReason = status === 'stop' ? 'user' : 'closed';
-          controller.abort();
-        }
+        if (status !== 'active') abort(status === 'stop' ? 'user' : 'closed');
       } catch { changed ||= dirty; } finally { syncing = false; }
     };
     // Bounded writes during work. A disconnected event stream never owns
@@ -11309,6 +11262,7 @@ router.post(
       clearTimeout(editBudgetTimer);
       clearInterval(heartbeat);
       clearInterval(progressTimer);
+      letGo();
       if (__docTurnTap) {
         turnFailures.finishTurn(__docTurnTap, {
           userStopped: Boolean(controller.signal.aborted && controller.__siraStopReason),
@@ -11436,8 +11390,11 @@ router.post('/stop-stream', authenticateToken, async (req, res) => {
 async function stopPersistedDocumentTurn(uid, chatId, streamId, controller) {
   if (!chatId || !uid || (controller && controller.__documentEdit !== chatId)) return false;
   try {
-    return await require('../services/document-editor/document-turn')
-      .updateDocumentTurn(prisma, { userId: uid, chatId, streamId }, { stop: true }) === 'stop';
+    const who = { userId: uid, chatId, streamId };
+    const turns = require('../services/document-editor/document-turn');
+    const stopped = await turns.updateDocumentTurn(prisma, who, { stop: true }) === 'stop';
+    if (stopped) turns.abortDocumentTurn(who);
+    return stopped;
   } catch {
     // The local controller still works when persistence is unavailable.
     return false;
@@ -11878,6 +11835,9 @@ router.post(
   '/generate-image',
   [
     body('prompt').trim().notEmpty().withMessage('Prompt is required'),
+    // What the conversation keeps when the prompt says more than the person
+    // wrote (the zone marked in the viewer).
+    body('userText').optional().isString().trim().isLength({ max: 4000 }),
     body('chatId').optional().isString(),
     // Stop names the drawing with it.
     body('streamId').optional().isString().isLength({ min: 1, max: 160 }),
@@ -11892,17 +11852,29 @@ router.post(
     // Nobody picks an image model on screen; API clients may still name one.
     body('provider').optional().isString().trim(),
     body('model').optional().isString().trim(),
+    // The model of the conversation: it looks at the picture and words the change.
+    body('chatProvider').optional().isString().trim().isLength({ max: 120 }),
+    body('chatModel').optional().isString().trim().isLength({ max: 200 }),
     body('aspectRatio').optional().isIn(Object.keys(IMAGE_ASPECT_RATIOS)).withMessage('Invalid image aspect ratio'),
     body('quality').optional().isIn(['512px', '1K', '2K', '4K']).withMessage('Invalid image quality'),
     body('imageCount').optional().isInt({ min: 1, max: 5 }).withMessage('Image count must be between 1 and 5'),
     body('target').optional().isString().isLength({ max: 120 }).withMessage('Edit target must be a short string'),
     body('selection').optional().custom((v) => v === null || typeof v === 'object').withMessage('Selection must be an object'),
     body('replyToImage').optional().isBoolean().withMessage('replyToImage must be a boolean'),
+    // The picture is a task of its chat: the question and a card are saved at
+    // once. Without it, the request waits for the picture (a page opened before
+    // this version, API clients).
+    body('asTask').optional().isBoolean(),
+    // The question of a picture that is drawn again is already in the chat.
+    body('userMessageId').optional().isString().isLength({ min: 1, max: 160 }),
   ],
   authenticateToken,
   requirePaidPlan({ feature: 'image_generation' }),
   async (req, res) => {
     const __genStartedAt = Date.now();
+    const asTask = req.body.asTask === true && Boolean(req.body.chatId);
+    // A page that waits hears within 210 s; a task has time for a second drawing.
+    const PICTURE_DEADLINE_MS = asTask ? 6 * 60_000 : 200_000;
     const requestAbortController = new AbortController();
     let clientDisconnected = false;
     // Declarado FUERA del try para que el bloque catch pueda invocarlo
@@ -11917,10 +11889,10 @@ router.post(
     // del tiempo total de respuesta que los heartbeats NO resetean. En ese
     // caso NO abortamos al proveedor: dejamos que termine y guarde el
     // resultado en el chat, y el frontend lo recupera por polling.
-    let detachOnDisconnect = false;
+    let detachOnDisconnect = asTask;
     let persistChatId = null;
     // Closing the page lets it finish; Stop (POST /stop-stream) ends it here.
-    const stopKey = streamControlKey(req.user.id, req.body.streamId, req.body.chatId, 'image');
+    const stopKey = asTask ? null : streamControlKey(req.user.id, req.body.streamId, req.body.chatId, 'image');
     if (stopKey) streamControllers.set(stopKey, requestAbortController);
     const stopped = () => Boolean(requestAbortController.__siraStopReason);
     const closeToStop = () => {
@@ -11947,6 +11919,22 @@ router.post(
     // request named that model: only the catalog's own choice may change.
     let imageModelLabel = '';
     let imageModelNamed = false;
+    // Classify into a clean, client-safe shape: maps provider quota/429
+    // (e.g. Gemini RESOURCE_EXHAUSTED) to HTTP 429 and never echoes the raw
+    // multi-KB provider JSON to the client or into a persisted chat message.
+    const failureOf = (error) => {
+      const classified = classifyImageGenError(error, { modelLabel: imageModelLabel, picked: imageModelNamed });
+      console.error('Image generation error:', classified.code, error?.status || '', classified.message);
+      turnFailures.recordGenerationFailure(req, {
+        kind: 'image',
+        code: classified.code,
+        message: classified.message,
+        status: classified.httpStatus,
+        startedAt: __genStartedAt,
+        userSaw: `No se pudo generar la imagen: ${classified.message}`,
+      }).catch(() => {});
+      return classified;
+    };
     try {
       const errors = validationResult(req);
       if (!errors.isEmpty()) {
@@ -12276,59 +12264,32 @@ router.post(
         return res.status(400).json({ error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.', code: 'image_edit_unsupported' });
       }
 
-      // Con un chat válido podemos persistir el resultado, así que a partir
-      // de aquí la generación continúa aunque el cliente (o el edge proxy a
-      // los ~30s) cierre la conexión. persistChatId se usa en el catch
-      // (donde `chatId` del try no está en scope) para registrar un error.
-      detachOnDisconnect = Boolean(chatId && preValidatedChat);
-      if (detachOnDisconnect) persistChatId = chatId;
-
-      // --- Keep-alive del proxy de ingreso ---------------------------------
-      // El edge de Replit Autoscale corta cualquier petición que no haya
-      // empezado a enviar headers de respuesta en ~30 s. La generación de
-      // imagen puede tardar 60-180 s, así que el cliente recibía
-      // "socket hang up / ECONNRESET" aunque el backend siguiera trabajando
-      // y la imagen se persistiera huérfana.
-      //
-      // Truco: enviamos cabeceras 200 + Content-Type JSON inmediatamente y
-      // escribimos un espacio cada 15 s mientras se genera. JSON.parse()
-      // ignora whitespace al inicio del cuerpo, así que el payload final
-      // sigue siendo válido para el cliente. Cualquier error funcional
-      // (proveedor no soportado, timeout, etc.) ya no puede ir como 4xx/5xx
-      // — debe viajar dentro del cuerpo JSON con un campo `error` y código.
-      res.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
-        // Desactiva el buffering en proxies estilo nginx para que los
-        // heartbeats lleguen al edge en cuanto los escribimos.
-        'X-Accel-Buffering': 'no',
-      });
-      if (typeof res.flushHeaders === 'function') res.flushHeaders();
-      let keepAliveTimer = setInterval(() => {
-        if (res.writableEnded || clientDisconnected) return;
-        try { res.write(' '); } catch (_e) { /* socket already closed */ }
-      }, 5_000);
-      keepAliveTimer.unref?.();
-      stopKeepAlive = () => {
-        if (keepAliveTimer) {
-          clearInterval(keepAliveTimer);
-          keepAliveTimer = null;
-        }
+      // «quiero que estén en 3d»: a model that sees the picture words the change
+      // for the one that draws. A new format alone and a cutout have their own
+      // instruction.
+      const { writePictureInstruction, missingFromPicture } = require('../services/media/picture-instruction');
+      const newFrame = adaptation || editWordedFrame;
+      const rewords = Boolean(req.body.chatModel && sourceImage && operation === 'edit' && backgroundRequest !== 'cutout');
+      // Read before a task saves its question, which is not part of what came before it.
+      const earlier = rewords
+        ? await require('../services/media/chat-pictures').readChat(prisma, { userId, chatId, before: req.body.userMessageId, take: 8 })
+        : [];
+      let ask = null;
+      let written = null;
+      const wordTheChange = async () => {
+        try {
+          ask = await pictureReader(req, { provider: req.body.chatProvider, model: req.body.chatModel, signal: requestAbortController.signal });
+          written = ask && await writePictureInstruction({
+            ask,
+            request: prompt,
+            pictures: sourceImages.map((source) => source.buffer),
+            zone: Number.isFinite(editSelection?.width) ? editSelection : editCanvas?.maskBounds,
+            canvas: newFrame && turnIntent.canvasName(newFrame),
+            cutOut: background === 'transparent',
+            before: earlier.filter((message) => message.role === 'USER' && message.text).slice(0, 4).map((message) => message.text).reverse(),
+          });
+        } catch { /* the rules word it */ }
       };
-
-      let imageResults;
-      let imageTimeoutTimer;
-      const timeoutPromise = new Promise((_, reject) => {
-        imageTimeoutTimer = setTimeout(() => {
-          // Deadline reached: the response below becomes an error either
-          // way, so cancel the in-flight provider call too — otherwise the
-          // SDK keeps generating (default timeout up to 600s) burning paid
-          // quota for a result nobody will consume. Clients wait 210s
-          // (> this 200s) so this verdict always reaches them in-band.
-          requestAbortController.abort();
-          reject(new Error('Image generation timeout'));
-        }, 200000);
-      });
 
       let ragMeta = null;
       const generateSingleImage = async () => {
@@ -12344,7 +12305,20 @@ router.post(
               maskBounds: editCanvas?.maskBounds || null,
               isReplyToImage,
             }).prompt;
-          if (operation === 'edit' && adaptation && sourceImages.length === 1) {
+          if (written) {
+            editPrompt = [
+              written,
+              `In the person's own words: «${prompt}».`,
+              newFrame && turnIntent.newCanvas(newFrame),
+              background && 'Leave the background fully transparent: only the subject, with nothing behind it.',
+              imageDirective.zoneClause({
+                selection: imageDirective.normalizeImageSelection(editSelection).selection,
+                hasMask: Boolean(maskDataUrl),
+                maskBounds: editCanvas?.maskBounds,
+                language: 'en',
+              }).trim(),
+            ].filter(Boolean).join('\n\n');
+          } else if (operation === 'edit' && adaptation && sourceImages.length === 1) {
             editPrompt = turnIntent.adaptationPrompt(prompt, adaptation, { language: imageDirective.pickEditLanguage(prompt) });
           }
           // Several inputs whose roles are certain (viewer-chosen canvas,
@@ -12376,12 +12350,13 @@ router.post(
                 maskBounds: editCanvas?.maskBounds || null,
                 hasSelection: Boolean(editSelection),
                 isReplyToImage,
+                complete: Boolean(written),
               });
               if (ragEdit && ragEdit.prompt) editPrompt = ragEdit.prompt;
               ragMeta = ragEdit || null;
             } catch (_) { /* best-effort: keep base editPrompt */ }
           }
-          const result = await imageEngine.editImage({
+          const spec = {
             prompt: editPrompt,
             imageBuffer: editCanvas.imageBuffer,
             mimeType: editCanvas.mimeType,
@@ -12391,12 +12366,32 @@ router.post(
             failover: false,
             signal: requestAbortController.signal,
             timeoutMs: imageProviderAttemptTimeoutMs(),
-          });
+          };
+          const startedAt = Date.now();
+          let result = await imageEngine.editImage(spec);
           if (!result.ok || !result.images?.length) {
             const err = new Error(result.error || 'Image provider did not return any edited image data.');
             err.code = result.code || 'image_edit_failed';
             err.attempts = result.attempts || [];
             throw err;
+          }
+          // It looks at the result too. A change that is not there is asked for
+          // once more, when there is time for another picture.
+          if (written && result.images.length === 1 && !editCanvas.maskBuffer && !background) {
+            const took = Date.now() - startedAt;
+            const missing = await missingFromPicture({
+              ask, request: prompt, original: sourceImage.buffer, result: Buffer.from(result.images[0].b64, 'base64'),
+            }).catch(() => null);
+            const left = __genStartedAt + PICTURE_DEADLINE_MS - 10_000 - Date.now();
+            if (missing && left > took) {
+              console.log('[images] the change is not in the picture; drawing it once more');
+              const again = await imageEngine.editImage({
+                ...spec,
+                prompt: `${editPrompt}\n\nA first attempt left this undone: ${missing} This time it has to be plain to see.`,
+                timeoutMs: Math.min(spec.timeoutMs, left),
+              }).catch(() => null);
+              if (again?.ok && again.images?.length) result = again;
+            }
           }
           const actualProvider = fromImageEngineProvider(result.provider, provider);
           return result.images.map((img) => ({
@@ -12506,31 +12501,181 @@ router.post(
         }
       };
 
+      const makeImages = async () => {
+        if (rewords) await wordTheChange();
+        const imageResults = (await generateWithActiveModel()).flat().filter((item) => item && (item.b64 || typeof item === 'string'));
+        if (!imageResults.length) {
+          throw new Error('Image provider did not return any image data.');
+        }
+        // A blank picture is a failed generation for the user even though the
+        // provider answered: «Fallos de respuesta» records it off the response
+        // path (never delays or changes what the user receives).
+        if (!cutout) turnFailures.recordBlankImagesIfAny(req, imageResults, {
+          provider: imageResults[0].provider || provider,
+          model: imageResults[0].model || model,
+          prompt,
+          chatId,
+          startedAt: __genStartedAt,
+        });
+        return imageResults;
+      };
+
+      const saveImages = async (imageResults) => {
+        const lineageSource = sourceImage || historyAnchorSource || null;
+        const shouldFinishCanvas = Boolean(
+          editCanvas && (operation === 'reframe' || editSelection || maskDataUrl || !editWordedFrame)
+        );
+        const generatedFiles = [];
+        for (let index = 0; index < imageResults.length; index += 1) {
+          const imageResult = typeof imageResults[index] === 'string'
+            ? { b64: imageResults[index], provider, model }
+            : imageResults[index];
+          const persistedB64 = shouldFinishCanvas && !cutout
+            ? (await finishEditCanvas(Buffer.from(imageResult.b64, 'base64'), editCanvas)).toString('base64')
+            : imageResult.b64;
+          const { imageUrl, fileId: newFileId, width, height } = await saveBase64Image(persistedB64, userId, prompt, aspectRatio, { preservePixels: Boolean(cutout) || shouldFinishCanvas, canvas: platformCanvas ? targetCanvas : null });
+          generatedFiles.push({
+            type: 'image',
+            url: imageUrl,
+            prompt,
+            fileId: newFileId,
+            parentFileId: lineageSource?.fileId || null,
+            referenceFileIds: sourceImages.length
+              ? sourceImages.map((source) => source.fileId).filter(Boolean)
+              : (historyAnchorSource?.fileId ? [historyAnchorSource.fileId] : []),
+            rootFileId: lineageSource?.metadata?.rootFileId || lineageSource?.fileId || newFileId,
+            version: lineageSource ? (Number(lineageSource.metadata?.version) || 1) + 1 : 1,
+            operation, width, height,
+            aspectRatio,
+            index: index + 1,
+            count: imageResults.length,
+            substitutedFrom: imageResult.substitutedFrom || null,
+            ...(cutout ? { processing: 'local-cutout' } : {
+              model: imageResult.model || model,
+              provider: imageResult.provider || provider,
+            }),
+            quality,
+            requestedQuality: quality,
+            ...(background ? { background } : {}),
+            ...(ragMeta?.archetype ? { ragArchetype: ragMeta.archetype } : {}),
+            ...(Array.isArray(ragMeta?.facets) && ragMeta.facets.length ? { ragFacets: ragMeta.facets } : {}),
+            ...(ragMeta?.continuityMode && ragMeta.continuityMode !== 'none' ? { continuityMode: ragMeta.continuityMode } : {}),
+            ...((ragMeta?.visualAnchor || lineageSource?.metadata?.visualAnchor)
+              ? { visualAnchor: ragMeta?.visualAnchor || lineageSource?.metadata?.visualAnchor }
+              : {}),
+            ...((ragMeta?.visualDna || lineageSource?.metadata?.visualDna)
+              ? { visualDna: ragMeta?.visualDna || lineageSource?.metadata?.visualDna }
+              : {}),
+            ...((Array.isArray(ragMeta?.activeOverrides) && ragMeta.activeOverrides.length)
+              ? { activeOverrides: ragMeta.activeOverrides }
+              : (Array.isArray(lineageSource?.metadata?.activeOverrides) && lineageSource.metadata.activeOverrides.length
+                ? { activeOverrides: lineageSource.metadata.activeOverrides }
+                : {})),
+            ...(ragMeta?.grounded ? { ragGrounded: true } : {}),
+          });
+        }
+        return generatedFiles;
+      };
+
+      const asked = req.body.userText || prompt;
+      if (asTask) {
+        return await startDirectTask(req, res, {
+          kind: 'image',
+          chatId,
+          goal: asked,
+          questionId: req.body.userMessageId,
+          tool: operation === 'generate' ? 'generate_image' : 'edit_image',
+          labels: ['Creando la imagen', 'Imagen lista'],
+          model,
+          maxRuntimeMs: PICTURE_DEADLINE_MS,
+          metadata: { picture: pictureCard({
+            body: req.body, canvas: targetCanvas, count: imageCount, source: sourceImage, userId,
+            zone: editSelection || (maskDataUrl && editCanvas.maskBounds),
+          }) },
+          prepare: async () => ({ files: userMessageFiles, fileIds: uploadedReferences.map((source) => String(source.fileId)) }),
+          work: async (signal) => {
+            const end = () => requestAbortController.abort(signal.reason);
+            if (signal.aborted) end();
+            else signal.addEventListener('abort', end, { once: true });
+            const made = await makeImages();
+            signal.throwIfAborted();
+            const files = await saveImages(made);
+            return { reply: files[0].url, files, tokens: cutout ? 0 : 1000 * files.length };
+          },
+          explain: (error) => {
+            const { code, message } = failureOf(error);
+            // A cause that was not recognized is the provider's own text: only for the log.
+            return { code: 'E_IMAGE', reply: code === 'image_generation_failed' ? undefined : message };
+          },
+          settle: async ({ files, tokens }) => {
+            if (tokens) await recordApiUsage({ prisma, userId, model: files[0].model || model, tokens });
+            await nameChat({ userId, chatId, prompt: asked });
+          },
+        });
+      }
+
+      // Con un chat válido podemos persistir el resultado, así que a partir
+      // de aquí la generación continúa aunque el cliente (o el edge proxy a
+      // los ~30s) cierre la conexión. persistChatId se usa en el catch
+      // (donde `chatId` del try no está en scope) para registrar un error.
+      detachOnDisconnect = Boolean(chatId && preValidatedChat);
+      if (detachOnDisconnect) persistChatId = chatId;
+
+      // --- Keep-alive del proxy de ingreso ---------------------------------
+      // El edge de Replit Autoscale corta cualquier petición que no haya
+      // empezado a enviar headers de respuesta en ~30 s. La generación de
+      // imagen puede tardar 60-180 s, así que el cliente recibía
+      // "socket hang up / ECONNRESET" aunque el backend siguiera trabajando
+      // y la imagen se persistiera huérfana.
+      //
+      // Truco: enviamos cabeceras 200 + Content-Type JSON inmediatamente y
+      // escribimos un espacio cada 15 s mientras se genera. JSON.parse()
+      // ignora whitespace al inicio del cuerpo, así que el payload final
+      // sigue siendo válido para el cliente. Cualquier error funcional
+      // (proveedor no soportado, timeout, etc.) ya no puede ir como 4xx/5xx
+      // — debe viajar dentro del cuerpo JSON con un campo `error` y código.
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        // Desactiva el buffering en proxies estilo nginx para que los
+        // heartbeats lleguen al edge en cuanto los escribimos.
+        'X-Accel-Buffering': 'no',
+      });
+      if (typeof res.flushHeaders === 'function') res.flushHeaders();
+      let keepAliveTimer = setInterval(() => {
+        if (res.writableEnded || clientDisconnected) return;
+        try { res.write(' '); } catch (_e) { /* socket already closed */ }
+      }, 5_000);
+      keepAliveTimer.unref?.();
+      stopKeepAlive = () => {
+        if (keepAliveTimer) {
+          clearInterval(keepAliveTimer);
+          keepAliveTimer = null;
+        }
+      };
+
+      let imageTimeoutTimer;
+      const timeoutPromise = new Promise((_, reject) => {
+        imageTimeoutTimer = setTimeout(() => {
+          // Deadline reached: the response below becomes an error either
+          // way, so cancel the in-flight provider call too — otherwise the
+          // SDK keeps generating (default timeout up to 600s) burning paid
+          // quota for a result nobody will consume. Clients wait 210s
+          // (> this 200s) so this verdict always reaches them in-band.
+          requestAbortController.abort();
+          reject(new Error('Image generation timeout'));
+        }, PICTURE_DEADLINE_MS);
+      });
+
       if (stopped()) {
         clearTimeout(imageTimeoutTimer);
         if (!res.writableEnded) res.end();
         return;
       }
-      imageResults = await Promise.race([
-        generateWithActiveModel(),
+      const imageResults = await Promise.race([
+        makeImages(),
         timeoutPromise,
       ]).finally(() => { clearTimeout(imageTimeoutTimer); });
-      imageResults = imageResults.flat().filter((item) => item && (item.b64 || typeof item === 'string'));
-
-      if (!imageResults.length) {
-        throw new Error('Image provider did not return any image data.');
-      }
-
-      // A blank picture is a failed generation for the user even though the
-      // provider answered: «Fallos de respuesta» records it off the response
-      // path (never delays or changes what the user receives).
-      if (!cutout) turnFailures.recordBlankImagesIfAny(req, imageResults, {
-        provider: (imageResults[0] && imageResults[0].provider) || provider,
-        model: (imageResults[0] && imageResults[0].model) || model,
-        prompt,
-        chatId,
-        startedAt: __genStartedAt,
-      });
 
       // Si el usuario canceló de verdad (abort explícito) no persistimos.
       // Pero un simple cierre de conexión con chat válido (detachOnDisconnect)
@@ -12548,60 +12693,7 @@ router.post(
       // It is saved from here on: a later Stop has nothing to stop.
       closeToStop();
 
-      const lineageSource = sourceImage || historyAnchorSource || null;
-      const shouldFinishCanvas = Boolean(
-        editCanvas && (operation === 'reframe' || editSelection || maskDataUrl || !editWordedFrame)
-      );
-      const generatedFiles = [];
-      for (let index = 0; index < imageResults.length; index += 1) {
-        const imageResult = typeof imageResults[index] === 'string'
-          ? { b64: imageResults[index], provider, model }
-          : imageResults[index];
-        const persistedB64 = shouldFinishCanvas && !cutout
-          ? (await finishEditCanvas(Buffer.from(imageResult.b64, 'base64'), editCanvas)).toString('base64')
-          : imageResult.b64;
-        const { imageUrl, fileId: newFileId, width, height } = await saveBase64Image(persistedB64, userId, prompt, aspectRatio, { preservePixels: Boolean(cutout) || shouldFinishCanvas, canvas: platformCanvas ? targetCanvas : null });
-        generatedFiles.push({
-          type: 'image',
-          url: imageUrl,
-          prompt,
-          fileId: newFileId,
-          parentFileId: lineageSource?.fileId || null,
-          referenceFileIds: sourceImages.length
-            ? sourceImages.map((source) => source.fileId).filter(Boolean)
-            : (historyAnchorSource?.fileId ? [historyAnchorSource.fileId] : []),
-          rootFileId: lineageSource?.metadata?.rootFileId || lineageSource?.fileId || newFileId,
-          version: lineageSource ? (Number(lineageSource.metadata?.version) || 1) + 1 : 1,
-          operation, width, height,
-          aspectRatio,
-          index: index + 1,
-          count: imageResults.length,
-          substitutedFrom: imageResult.substitutedFrom || null,
-          ...(cutout ? { processing: 'local-cutout' } : {
-            model: imageResult.model || model,
-            provider: imageResult.provider || provider,
-          }),
-          quality,
-          requestedQuality: quality,
-          ...(background ? { background } : {}),
-          ...(ragMeta?.archetype ? { ragArchetype: ragMeta.archetype } : {}),
-          ...(Array.isArray(ragMeta?.facets) && ragMeta.facets.length ? { ragFacets: ragMeta.facets } : {}),
-          ...(ragMeta?.continuityMode && ragMeta.continuityMode !== 'none' ? { continuityMode: ragMeta.continuityMode } : {}),
-          ...((ragMeta?.visualAnchor || lineageSource?.metadata?.visualAnchor)
-            ? { visualAnchor: ragMeta?.visualAnchor || lineageSource?.metadata?.visualAnchor }
-            : {}),
-          ...((ragMeta?.visualDna || lineageSource?.metadata?.visualDna)
-            ? { visualDna: ragMeta?.visualDna || lineageSource?.metadata?.visualDna }
-            : {}),
-          ...((Array.isArray(ragMeta?.activeOverrides) && ragMeta.activeOverrides.length)
-            ? { activeOverrides: ragMeta.activeOverrides }
-            : (Array.isArray(lineageSource?.metadata?.activeOverrides) && lineageSource.metadata.activeOverrides.length
-              ? { activeOverrides: lineageSource.metadata.activeOverrides }
-              : {})),
-          ...(ragMeta?.grounded ? { ragGrounded: true } : {}),
-        });
-      }
-
+      const generatedFiles = await saveImages(imageResults);
       const primaryImageUrl = generatedFiles[0].url;
       const imageTokens = cutout ? 0 : 1000 * generatedFiles.length;
 
@@ -12611,7 +12703,7 @@ router.post(
           data: {
             chatId,
             role: 'USER',
-            content: prompt,
+            content: asked,
             // Only attach files if they are real user uploads (not generated images)
             files: userMessageFiles
           }
@@ -12633,7 +12725,7 @@ router.post(
           data: {
             updatedAt: new Date(),
             title: preValidatedChat.title === 'New Chat'
-              ? `Imagen: ${prompt.slice(0, 30)}${prompt.length > 30 ? '...' : ''}`
+              ? `Imagen: ${asked.slice(0, 30)}${asked.length > 30 ? '...' : ''}`
               : preValidatedChat.title
           }
         });
@@ -12676,19 +12768,7 @@ router.post(
         if (!res.writableEnded) res.end();
         return;
       }
-      // Classify into a clean, client-safe shape: maps provider quota/429
-      // (e.g. Gemini RESOURCE_EXHAUSTED) to HTTP 429 and never echoes the raw
-      // multi-KB provider JSON to the client or into a persisted chat message.
-      const classified = classifyImageGenError(error, { modelLabel: imageModelLabel, picked: imageModelNamed });
-      console.error('Image generation error:', classified.code, error?.status || '', classified.message);
-      turnFailures.recordGenerationFailure(req, {
-        kind: 'image',
-        code: classified.code,
-        message: classified.message,
-        status: classified.httpStatus,
-        startedAt: __genStartedAt,
-        userSaw: `No se pudo generar la imagen: ${classified.message}`,
-      }).catch(() => {});
+      const classified = failureOf(error);
       // El cliente se fue (corte del edge proxy) pero teníamos un chat para
       // persistir: dejamos constancia del fallo como mensaje del asistente
       // para que el polling del frontend lo muestre en vez de colgarse.
@@ -13083,9 +13163,7 @@ router.post(
             data: {
               chatId,
               role: 'ASSISTANT',
-              content: processedImageUrl ?
-                `Generating video from image: "${prompt}"...` :
-                `Generating video: "${prompt}"...`,
+              content: videoOperations.startedText(prompt),
               tokens: 1000, // Fixed token count for video generation
               // Store video data in files field as JSON
               files: JSON.stringify([{
@@ -13113,6 +13191,13 @@ router.post(
               }])
             }
           });
+
+          // The render may have moved on, or even ended, before its line was there.
+          const operation = videoOperations.operations.get(videoResponse.data.operationId);
+          if (operation) {
+            await videoOperations.saveVideoLine({ prisma, operation })
+              .catch((error) => console.error('[video] line_not_saved:', error.message));
+          }
 
           // Update chat title and timestamp
           await prisma.chat.update({
@@ -13217,69 +13302,12 @@ router.post(
   }
 );
 
+// How a video ends is written in its chat by the video service itself
+// (services/media/video-operations.js): these two only ask it, as the person.
 router.post('/video-cancel/:operationId', authenticateToken, async (req, res) => {
   try {
-    const { operationId } = req.params;
     const axios = require('axios');
-    const internalBase = `http://127.0.0.1:${process.env.PORT || 5000}`;
-    const url = `${internalBase}/api/video/cancel/${operationId}`;
-
-    const cancelResponse = await axios.post(url, {}, {
-      headers: {
-        'Authorization': `Bearer ${req.token}`,
-        'User-Agent': req.headers['user-agent'] || 'siragpt-internal',
-        'X-Forwarded-For': req.ip,
-      },
-      timeout: 10000,
-    });
-
-    const candidates = await prisma.message.findMany({
-      where: {
-        role: 'ASSISTANT',
-        chat: { userId: req.user.id },
-      },
-      orderBy: { timestamp: 'desc' },
-      take: 200,
-      select: { id: true, files: true },
-    });
-
-    const target = candidates.find((message) => {
-      try {
-        const files = typeof message.files === 'string' ? JSON.parse(message.files) : message.files;
-        return Array.isArray(files) && files.some((file) => file && file.operationId === operationId);
-      } catch {
-        return false;
-      }
-    });
-
-    if (target) {
-      let files = [];
-      try {
-        files = typeof target.files === 'string' ? JSON.parse(target.files) : target.files;
-      } catch {
-        files = [];
-      }
-
-      const updatedFiles = Array.isArray(files)
-        ? files.map((file) => file && file.operationId === operationId
-          ? {
-            ...file,
-            status: 'cancelled',
-            error: 'Generación de video detenida por el usuario.',
-            cancelledAt: new Date().toISOString(),
-          }
-          : file)
-        : files;
-
-      await prisma.message.update({
-        where: { id: target.id },
-        data: {
-          content: 'Generación de video detenida por el usuario.',
-          files: JSON.stringify(updatedFiles),
-        },
-      });
-    }
-
+    const cancelResponse = await axios.post(videoServiceUrl(`cancel/${req.params.operationId}`), {}, videoServiceOptions(req));
     res.json({ success: true, ...cancelResponse.data });
   } catch (error) {
     console.error('🚨 Video cancel error:', error.response?.data || error.message);
@@ -13293,280 +13321,47 @@ router.post('/video-cancel/:operationId', authenticateToken, async (req, res) =>
   }
 });
 
-// ✅ Check video generation status (Fixed)
 router.get('/video-status/:operationId', authenticateToken, async (req, res) => {
   try {
-    const { operationId } = req.params;
-
-    console.log('📊 Checking video status for operation:', operationId);
-
-    // ✅ Make internal API call to video service
     const axios = require('axios');
-    // Loopback for the internal call — public BASE_URL would bounce through
-    // Cloudflare and 401 on the forwarded token (same bug as generate-video).
-    const internalBase = `http://127.0.0.1:${process.env.PORT || 5000}`;
-    let url = `${internalBase}/api/video/status/${operationId}`;
-
-    try {
-      const statusResponse = await axios.get(url, {
-        headers: {
-          'Authorization': `Bearer ${req.token}`,
-          // Forward original UA + IP so the loopback call's session
-          // fingerprint matches (see generate-video above) — otherwise
-          // polling status would revoke the user's session.
-          'User-Agent': req.headers['user-agent'] || 'siragpt-internal',
-          'X-Forwarded-For': req.ip,
-        },
-        timeout: 10000 // 10 second timeout
-      });
-
-      console.log('✅ Video status response:', statusResponse.data.status);
-
-      // If video is completed, update the message in the database
-      // ...inside router.get('/video-status/:operationId', authenticateToken, async (req, res) => { ... })
-      // After you parse statusResponse from the internal /api/video/status call:
-
-
-      // if (statusResponse.data.status === 'completed' && statusResponse.data.filename) {
-      //   try {
-      //     const { operationId } = req.params;
-
-      //     // Fetch recent assistant messages for this user (no JSON null filter in Prisma)
-      //     const candidates = await prisma.message.findMany({
-      //       where: {
-      //         role: 'ASSISTANT',
-      //         chat: { userId: req.user.id }
-      //       },
-      //       orderBy: { timestamp: 'desc' }, // If your schema uses createdAt, switch to { createdAt: 'desc' }
-      //       take: 200,
-      //       select: { id: true, content: true, files: true }
-      //     });
-
-      //     // Find the message whose files JSON contains this operationId
-      //     const target = candidates.find(m => {
-      //       try {
-      //         const files = typeof m.files === 'string' ? JSON.parse(m.files) : m.files;
-      //         return Array.isArray(files) && files.some(f => f && f.operationId === operationId);
-      //       } catch {
-      //         return false;
-      //       }
-      //     });
-
-      //     if (target) {
-      //       let files = [];
-      //       try {
-      //         files = typeof target.files === 'string' ? JSON.parse(target.files) : target.files;
-      //       } catch {
-      //         files = [];
-      //       }
-
-      //       // Update the matching video entry in files
-      //       const updatedFiles = Array.isArray(files)
-      //         ? files.map(f =>
-      //             f && f.operationId === operationId
-      //               ? { ...f, status: 'completed', filename: statusResponse.data.filename }
-      //               : f
-      //           )
-      //         : files;
-
-      //       await prisma.message.update({
-      //         where: { id: target.id },
-      //         data: {
-      //           content: `Video generated successfully: "${statusResponse.data.prompt || 'Video content'}"`,
-      //           files: JSON.stringify(updatedFiles)
-      //         }
-      //       });
-      //       console.log('💾 Message updated with completed video');
-      //     }
-      //   } catch (dbError) {
-      //     console.error('❌ Database update error:', dbError);
-      //   }
-      // }
-
-      // res.json(statusResponse.data);
-      // ...inside router.get('/video-status/:operationId', ...) after a successful statusResponse...
-
-      if (statusResponse.data.status === 'completed' && statusResponse.data.filename) {
-        try {
-          const { operationId } = req.params;
-
-          const candidates = await prisma.message.findMany({
-            where: {
-              role: 'ASSISTANT',
-              chat: { userId: req.user.id }
-            },
-            orderBy: { timestamp: 'desc' },
-            take: 200,
-            select: { id: true, content: true, files: true }
-          });
-
-          const target = candidates.find(m => {
-            try {
-              const files = typeof m.files === 'string' ? JSON.parse(m.files) : m.files;
-              return Array.isArray(files) && files.some(f => f && f.operationId === operationId);
-            } catch {
-              return false;
-            }
-          });
-
-          if (target) {
-            let files = [];
-            try {
-              files = typeof target.files === 'string' ? JSON.parse(target.files) : target.files;
-            } catch {
-              files = [];
-            }
-
-            const result = statusResponse.data.result || {};
-            const finalFilename = statusResponse.data.filename;
-            const video_url = result.video_url || `/video/watch/${finalFilename}`;
-            const download_url = result.download_url || `/video/download/${finalFilename}`;
-
-            const updatedFiles = Array.isArray(files)
-              ? files.map(f =>
-                f && f.operationId === operationId
-                  ? {
-                    ...f,
-                    status: 'completed',
-                    filename: finalFilename,
-                    // enrich with completion metadata
-                    video_url,
-                    download_url,
-                    duration: result.duration || statusResponse.data.duration,
-                    file_size: result.file_size,
-                    resolution: result.resolution,
-                    aspect_ratio: result.aspect_ratio || statusResponse.data.aspect_ratio,
-                    fal_video_url: result.fal_video_url,
-                    fal_request_id: result.fal_request_id,
-                    // Continuity anchors for the next clip in this chat.
-                    enhanced_prompt: result.enhanced_prompt || f.enhanced_prompt || null,
-                    continuityMode: result.continuityMode || f.continuityMode || null,
-                    audio: typeof result.audio === 'boolean' ? result.audio : f.audio,
-                    model: result.model || f.model || null,
-                    sourceImageUrl: result.sourceImageUrl || statusResponse.data.sourceImageUrl || f.sourceImageUrl,
-                    sourceImageUrls: result.sourceImageUrls || statusResponse.data.sourceImageUrls || f.sourceImageUrls,
-                    imageCount: result.imageCount || statusResponse.data.imageCount || f.imageCount,
-                    generationType: result.generationType || statusResponse.data.generationType || f.generationType
-                  }
-                  : f
-              )
-              : files;
-
-            await prisma.message.update({
-              where: { id: target.id },
-              data: {
-                content: `Video generated successfully: "${statusResponse.data.prompt || 'Video content'}"`,
-                files: JSON.stringify(updatedFiles)
-              }
-            });
-            console.log('💾 Message updated with completed video');
-          }
-        } catch (dbError) {
-          console.error('❌ Database update error:', dbError);
-        }
-      }
-
-      if (['failed', 'cancelled'].includes(String(statusResponse.data.status || '').toLowerCase())) {
-        if (String(statusResponse.data.status || '').toLowerCase() === 'failed') {
-          // One «Fallos de respuesta» row per failed operation (polls merge
-          // into it through the stable operation key).
-          turnFailures.recordGenerationFailure(req, {
-            kind: 'video',
-            code: statusResponse.data.code || 'video_failed',
-            message: statusResponse.data.error || statusResponse.data.message || 'No se pudo crear el video.',
-            provider: 'fal',
-            model: (statusResponse.data.result && statusResponse.data.result.model) || statusResponse.data.model || null,
-            prompt: statusResponse.data.prompt || '',
-            resourceKey: `video:${req.params.operationId}`,
-            userSaw: `No se pudo crear el video. ${statusResponse.data.error || statusResponse.data.message || ''}`.trim(),
-          }).catch(() => {});
-        }
-        try {
-          const { operationId } = req.params;
-          const finalStatus = String(statusResponse.data.status || '').toLowerCase();
-
-          const candidates = await prisma.message.findMany({
-            where: {
-              role: 'ASSISTANT',
-              chat: { userId: req.user.id }
-            },
-            orderBy: { timestamp: 'desc' },
-            take: 200,
-            select: { id: true, files: true }
-          });
-
-          const target = candidates.find(m => {
-            try {
-              const files = typeof m.files === 'string' ? JSON.parse(m.files) : m.files;
-              return Array.isArray(files) && files.some(f => f && f.operationId === operationId);
-            } catch {
-              return false;
-            }
-          });
-
-          if (target) {
-            let files = [];
-            try {
-              files = typeof target.files === 'string' ? JSON.parse(target.files) : target.files;
-            } catch {
-              files = [];
-            }
-
-            const messageError = finalStatus === 'cancelled'
-              ? 'Generación de video detenida por el usuario.'
-              : (statusResponse.data.error || statusResponse.data.message || 'No se pudo crear el video.');
-            const assistantContent = finalStatus === 'cancelled'
-              ? 'Generación de video detenida por el usuario.'
-              : `No se pudo crear el video. ${messageError}`;
-            const updatedFiles = Array.isArray(files)
-              ? files.map(f =>
-                f && f.operationId === operationId
-                  ? {
-                    ...f,
-                    status: finalStatus,
-                    error: messageError,
-                    errorDetails: statusResponse.data.errorDetails || statusResponse.data.details || f.errorDetails,
-                    cancelledAt: finalStatus === 'cancelled' ? (statusResponse.data.cancelledAt || new Date().toISOString()) : f.cancelledAt,
-                    failedAt: finalStatus === 'failed' ? (statusResponse.data.updatedAt || new Date().toISOString()) : f.failedAt,
-                  }
-                  : f
-              )
-              : files;
-
-            await prisma.message.update({
-              where: { id: target.id },
-              data: {
-                content: assistantContent,
-                files: JSON.stringify(updatedFiles)
-              }
-            });
-            console.log(`💾 Message updated with ${finalStatus} video state`);
-          }
-        } catch (dbError) {
-          console.error('❌ Database terminal-state update error:', dbError);
-        }
-      }
-
-      res.json(statusResponse.data);
-    } catch (videoServiceError) {
-      console.error('❌ Video status service error:', videoServiceError.response?.data || videoServiceError.message);
-
-      if (videoServiceError.code === 'ECONNREFUSED') {
-        return res.status(503).json({ error: 'Video status service is not available' });
-      }
-
-      if (videoServiceError.response?.status === 404) {
-        return res.status(404).json({ error: 'Video operation not found' });
-      } else {
-        return res.status(500).json({ error: 'Video status service temporarily unavailable' });
-      }
-    }
-
+    const statusResponse = await axios.get(videoServiceUrl(`status/${req.params.operationId}`), videoServiceOptions(req));
+    res.json(statusResponse.data);
   } catch (error) {
-    console.error('🚨 Video status check error:', error);
-    res.status(500).json({ error: error.message || 'Failed to check video status' });
+    console.error('❌ Video status service error:', error.response?.data || error.message);
+    if (error.code === 'ECONNREFUSED') {
+      return res.status(503).json({ error: 'Video status service is not available' });
+    }
+    if (error.response?.status === 404) {
+      return res.status(404).json({ error: 'Video operation not found' });
+    }
+    if (error.response?.status === 403) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+    res.status(500).json({ error: 'Video status service temporarily unavailable' });
   }
 });
+
+// Loopback for the internal call — public BASE_URL would bounce through
+// Cloudflare and 401 on the forwarded token (same bug as generate-video).
+function videoServiceUrl(path) {
+  return `http://127.0.0.1:${process.env.PORT || 5000}/api/video/${path}`;
+}
+
+function videoServiceOptions(req) {
+  return {
+    headers: {
+      'Authorization': `Bearer ${req.token}`,
+      // Forward original UA + IP so the loopback call's session
+      // fingerprint matches (see generate-video above) — otherwise
+      // polling status would revoke the user's session.
+      'User-Agent': req.headers['user-agent'] || 'siragpt-internal',
+      'X-Forwarded-For': req.ip,
+    },
+    params: { chatId: req.query?.chatId },
+    timeout: 10000,
+  };
+}
+
 // ADD helper (place above router.post('/generate', or near top)
 async function resolveAnonQuota(req, res) {
   const DEFAULT_LIMIT = parseInt(process.env.ANON_FREE_QUERIES || '2', 10);
@@ -14388,58 +14183,36 @@ router.post(
     body('provider').optional().isString(),
     body('model').optional().isString(),
     body('files').optional().isArray(),
+    body('userMessageId').optional().isString().trim().isLength({ max: 120 }),
+    body('background').optional().isBoolean(),
     turnIdentifier('streamId'),
   ],
   authenticateToken,
   rejectInvalidTurn,
   async (req, res) => {
-    const controller = new AbortController();
-    const signal = controller.signal;
-    const { streamId } = req.body;
-    const controllerKey = streamControlKey(req.user.id, streamId, req.body.chatId, 'webdev');
-    if (controllerKey && !claimStreamController(streamControllers, controllerKey, controller)) {
-      return res.status(409).json({ error: 'stream_in_progress' });
-    }
+    const { prompt, chatId, provider = 'OpenAI', model = 'gpt-4o', files } = req.body;
+    const displayPrompt = (req.body.displayPrompt || prompt).trim();
+    const userId = req.user.id;
+    let processedFiles = [];
 
-    // Handle client disconnection. Use response close, not request
-    // close, otherwise Node may abort after the body is read while the
-    // SSE response is still valid.
-    res.on('close', () => {
-      if (!res.writableEnded) {
-        console.log(`Client response closed for web dev chat: ${req.body.chatId}. Aborting generation.`);
-        controller.abort();
-      }
-    });
-    req.on('aborted', () => {
-      console.log(`Client request aborted for web dev chat: ${req.body.chatId}. Aborting generation.`);
-      controller.abort();
-    });
-
-    try {
-      const { prompt, chatId, provider = 'OpenAI', model = 'gpt-4o', files } = req.body;
-      const displayPrompt = (req.body.displayPrompt || prompt).trim();
-      const userId = req.user.id;
-
-      console.log('🌐 Web development streaming request:', { prompt, chatId, provider, model, hasFiles: !!files?.length });
-
-      // Check monthly limit
+    // What has to hold before a page is made: the plan, the chat and its files.
+    const preparePage = async () => {
       const quota = await tryConsumePlanQuota({ userId, prisma, user: req.user });
-      if (!quota.ok) return res.status(quota.status).json(quota.body);
-
-      // Verify chat exists and belongs to user
+      if (!quota.ok) return { refusal: { status: quota.status, body: quota.body } };
       const chat = await prisma.chat.findUnique({ where: { id: chatId } });
       if (!chat || chat.userId !== userId) {
-        return res.status(404).json({ error: 'Chat not found or access denied.' });
+        return { refusal: { status: 404, body: { error: 'Chat not found or access denied.' } } };
       }
+      processedFiles = (await Promise.all((files || []).map((fileRef) => loadUserFile(fileRef, userId)))).filter(Boolean);
+      return {
+        files: processedFiles.length ? JSON.stringify(userAttachedOnly(processedFiles)) : null,
+        fileIds: processedFiles.map((file) => String(file.id)),
+      };
+    };
 
-      // Process attached files
-      let processedFiles = [];
-      if (files && files.length > 0) {
-        processedFiles = await Promise.all(
-          files.map((fileRef) => loadUserFile(fileRef, userId))
-        ).then(results => results.filter(Boolean));
-      }
-
+    // A complete page that has passed its checks. When the picked model could
+    // not answer, throws its own words (`modelReply`): a page is never made without it.
+    const makePage = async (signal) => {
       // Prepare web development system message
       const getWebDevSystemMessage = (provider) => {
         const baseContent = `You are an elite UI/UX designer and front-end architect, specializing in creating award-winning, visually stunning websites. Your work rivals the best designs on Dribbble, Behance, and Awwwards. Create websites that are both beautiful and highly functional.
@@ -14580,6 +14353,143 @@ Every element should feel intentionally designed, polished, and premium. The use
         });
       }
 
+      // The model's own terminal error frame (ai-service's honest «<modelo>
+      // no pudo responder: <causa>…» copy), caught from the buffer.
+      let webdevErrorFrame = null;
+      const bufferedRes = {
+        write(payload) {
+          // Intentionally buffer provider output instead of streaming raw HTML.
+          // The chat should only receive a validated, renderable artifact.
+          if (typeof payload === 'string' && payload.startsWith('data: {') && payload.includes('"type":"error"')) {
+            try {
+              const frame = JSON.parse(payload.slice(6).trim());
+              if (frame && frame.type === 'error' && frame.recovered !== true) webdevErrorFrame = frame;
+            } catch (_) { /* not a JSON frame */ }
+          }
+          return typeof payload === 'string';
+        }
+      };
+
+      const ask = (request) => aiService.generateStream({
+        provider,
+        model,
+        messages: request,
+        res: bufferedRes,
+        signal,
+        files: processedFiles,
+        userPrompt: displayPrompt,
+        qualityGuard: false,
+        // A getter: resolved only on failure, off the first-byte path.
+        modelLabel: () => require('../services/ai/picked-model-label').resolvePickedModelLabel({ model, provider, prisma }),
+      });
+      const firstPass = await ask(messages);
+
+      // The user stopped (or closed the tab) during the first pass: there
+      // is nothing to correct and nobody to answer.
+      signal.throwIfAborted();
+      if (webdevErrorFrame) {
+        const modelReply = String(webdevErrorFrame.message || webdevErrorFrame.error || '').trim();
+        throw Object.assign(new Error(modelReply), { modelReply, code: webdevErrorFrame.code || 'E_PROVIDER' });
+      }
+
+      const design = { kind: 'other', fidelity: 'high' };
+      let candidateHtml = extractDesignHtml(firstPass);
+      let quality = qualityReportForDesignHtml(candidateHtml, design);
+      if (!candidateHtml || shouldRepairDesign(quality, 'balanced')) {
+        // The model that wrote the page corrects it. Without a better
+        // version, the first one stays.
+        const corrected = extractDesignHtml(await ask([webDevSystemMessage, { role: 'user', content: designRepairPrompt({
+          ...design, instruction: displayPrompt, currentHtml: candidateHtml || firstPass, report: quality,
+        }) }]));
+        signal.throwIfAborted();
+        const report = qualityReportForDesignHtml(corrected, design);
+        if (corrected && (!candidateHtml || report.score >= quality.score)) {
+          candidateHtml = corrected;
+          quality = report;
+        }
+      }
+
+      if (!candidateHtml || !quality.passed) {
+        try {
+          const { ensureRenderableHtml } = require('../services/construir-mvp/webdev-hook');
+          const fallback = ensureRenderableHtml(candidateHtml, displayPrompt);
+          if (fallback && fallback.html) {
+            candidateHtml = fallback.html;
+          } else {
+            const failed = quality.issues.map(issue => issue.id).join(', ') || 'empty_artifact';
+            throw new Error(`Web artifact validation failed before delivery: ${failed}`);
+          }
+        } catch (fallbackErr) {
+          if (fallbackErr && /Web artifact validation failed/.test(fallbackErr.message)) throw fallbackErr;
+          const failed = quality.issues.map(issue => issue.id).join(', ') || 'empty_artifact';
+          throw new Error(`Web artifact validation failed before delivery: ${failed}`);
+        }
+      }
+
+      let reply = `\`\`\`html\n${candidateHtml}\n\`\`\``;
+      try {
+        const { attachConstruirDeliverable } = require('../services/construir-mvp/webdev-hook');
+        const attached = await attachConstruirDeliverable({
+          prompt: displayPrompt,
+          html: candidateHtml,
+          userId,
+          chatId,
+          modelAlias: model,
+          requireSoftwareAsk: false,
+        });
+        if (attached && attached.delivery && attached.delivery.footer) {
+          reply += `\n\n${attached.delivery.footer}`;
+        }
+      } catch (construirErr) {
+        console.warn('[construir-mvp] webdev attach skipped:', construirErr && construirErr.message);
+      }
+      return reply;
+    };
+
+    // The chat owns the page: it is made here even if the browser closes.
+    if (req.body.background === true) {
+      return startDirectTask(req, res, {
+        kind: 'webdev',
+        chatId,
+        goal: displayPrompt,
+        questionId: String(req.body.userMessageId || '').trim() || undefined,
+        tool: 'generate_webdev',
+        labels: ['Creando la página web', 'Página web creada'],
+        model,
+        maxRuntimeMs: DIRECT_TASK_MAX_MS,
+        prepare: preparePage,
+        work: async (signal) => ({ reply: await makePage(signal) }),
+        explain: (error) => (error?.modelReply ? { code: 'E_PROVIDER', reply: error.modelReply } : { code: 'E_WEB_PAGE' }),
+        settle: (_made, content) => recordGeneratedTurn({ userId, chatId, prompt: displayPrompt, content, model, files: userAttachedOnly(processedFiles) }),
+      });
+    }
+
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const { streamId } = req.body;
+    const controllerKey = streamControlKey(req.user.id, streamId, req.body.chatId, 'webdev');
+    if (controllerKey && !claimStreamController(streamControllers, controllerKey, controller)) {
+      return res.status(409).json({ error: 'stream_in_progress' });
+    }
+
+    // Handle client disconnection. Use response close, not request
+    // close, otherwise Node may abort after the body is read while the
+    // SSE response is still valid.
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        console.log(`Client response closed for web dev chat: ${req.body.chatId}. Aborting generation.`);
+        controller.abort();
+      }
+    });
+    req.on('aborted', () => {
+      console.log(`Client request aborted for web dev chat: ${req.body.chatId}. Aborting generation.`);
+      controller.abort();
+    });
+
+    try {
+      const { refusal } = await preparePage();
+      if (refusal) return res.status(refusal.status).json(refusal.body);
+
       // Set up streaming headers
       setSseHeaders(res);
       res.flushHeaders();
@@ -14595,117 +14505,9 @@ Every element should feel intentionally designed, polished, and premium. The use
 
       let webdevProviderFailed = false;
       try {
-        // The model's own terminal error frame (ai-service's honest «<modelo>
-        // no pudo responder: <causa>…» copy), caught from the buffer.
-        let webdevErrorFrame = null;
-        const bufferedRes = {
-          write(payload) {
-            // Intentionally buffer provider output instead of streaming raw HTML.
-            // The chat should only receive a validated, renderable artifact.
-            if (typeof payload === 'string' && payload.startsWith('data: {') && payload.includes('"type":"error"')) {
-              try {
-                const frame = JSON.parse(payload.slice(6).trim());
-                if (frame && frame.type === 'error' && frame.recovered !== true) webdevErrorFrame = frame;
-              } catch (_) { /* not a JSON frame */ }
-            }
-            return typeof payload === 'string';
-          }
-        };
-
-        const firstPass = await aiService.generateStream({
-          provider,
-          model,
-          messages,
-          res: bufferedRes,
-          signal,
-          files: processedFiles,
-          userPrompt: displayPrompt,
-          qualityGuard: false,
-          // A getter: resolved only on failure, off the first-byte path.
-          modelLabel: () => require('../services/ai/picked-model-label').resolvePickedModelLabel({ model, provider, prisma }),
-        });
-
-        // The user stopped (or closed the tab) during the first pass: there
-        // is nothing to repair and nobody to answer. The design fallback
-        // would only die with an abort of its own, logged as a generation
-        // error («APIUserAbortError: Request was aborted»).
-        if (signal.aborted) return;
-
-        // The picked model could not answer: tell the user exactly which
-        // model and why (the buffered frame never reached them), and never
-        // build a site without it (no repair pass, no template fallback).
-        if (webdevErrorFrame) {
-          webdevProviderFailed = true;
-          fullResponseContent = String(webdevErrorFrame.message || webdevErrorFrame.error || '').trim();
-          closeGenerateSseWithError(res, {
-            message: fullResponseContent,
-            code: webdevErrorFrame.code || 'E_PROVIDER',
-            recovered: false,
-          });
-        }
-        if (!webdevProviderFailed) {
-          let candidateHtml = extractDesignHtml(firstPass);
-          let quality = qualityReportForDesignHtml(candidateHtml, { kind: 'other', fidelity: 'high' });
-
-          if (!candidateHtml || shouldRepairDesign(quality, 'balanced')) {
-            const fileContext = processedFiles.length
-              ? `\n\nReference files provided by the user:\n${processedFiles.map(file => `- ${file.name || 'file'} (${file.mimeType || 'unknown'})`).join('\n')}`
-              : '';
-            const designInstruction = `${displayPrompt}${fileContext}\n\nBuild a complete, visible, premium, responsive single-file website. The final answer must be a full HTML document with meaningful visible content, semantic sections, headings, responsive layout, and working vanilla-JS interactions.`;
-
-            for await (const event of streamDesignGeneration(null, {
-              instruction: designInstruction,
-              kind: 'other',
-              fidelity: 'high',
-              effort: 'thorough',
-              model,
-              signal,
-            })) {
-              if (event.final) {
-                candidateHtml = event.full;
-                quality = event.quality || qualityReportForDesignHtml(candidateHtml, { kind: 'other', fidelity: 'high' });
-              }
-            }
-          }
-
-          const finalQuality = quality || qualityReportForDesignHtml(candidateHtml, { kind: 'other', fidelity: 'high' });
-          if (!candidateHtml || !finalQuality.passed) {
-            try {
-              const { ensureRenderableHtml } = require('../services/construir-mvp/webdev-hook');
-              const fallback = ensureRenderableHtml(candidateHtml, displayPrompt);
-              if (fallback && fallback.html) {
-                candidateHtml = fallback.html;
-              } else {
-                const failed = finalQuality?.issues?.map(issue => issue.id).join(', ') || 'empty_artifact';
-                throw new Error(`Web artifact validation failed before delivery: ${failed}`);
-              }
-            } catch (fallbackErr) {
-              if (fallbackErr && /Web artifact validation failed/.test(fallbackErr.message)) throw fallbackErr;
-              const failed = finalQuality?.issues?.map(issue => issue.id).join(', ') || 'empty_artifact';
-              throw new Error(`Web artifact validation failed before delivery: ${failed}`);
-            }
-          }
-
-          fullResponseContent = `\`\`\`html\n${candidateHtml}\n\`\`\``;
-          try {
-            const { attachConstruirDeliverable } = require('../services/construir-mvp/webdev-hook');
-            const attached = await attachConstruirDeliverable({
-              prompt: displayPrompt,
-              html: candidateHtml,
-              userId,
-              chatId,
-              modelAlias: model,
-              requireSoftwareAsk: false,
-            });
-            if (attached && attached.delivery && attached.delivery.footer) {
-              fullResponseContent += `\n\n${attached.delivery.footer}`;
-            }
-          } catch (construirErr) {
-            console.warn('[construir-mvp] webdev attach skipped:', construirErr && construirErr.message);
-          }
-          res.write(`data: ${JSON.stringify({ content: fullResponseContent })}\n\n`);
-          res.write(`data: [DONE]\n\n`);
-        }
+        fullResponseContent = await makePage(signal);
+        res.write(`data: ${JSON.stringify({ content: fullResponseContent })}\n\n`);
+        res.write(`data: [DONE]\n\n`);
       } catch (apiError) {
         // A client abort surfaces as the SDK's APIUserAbortError (OpenAI /
         // xAI / DeepSeek) or a plain AbortError; either way the request is
@@ -14716,8 +14518,14 @@ Every element should feel intentionally designed, polished, and premium. The use
           console.warn('Web Dev AI Service stream aborted by client in route.');
           return;
         }
-        console.error('Web Dev AI Service stream failed in route:', apiError.message);
-        throw apiError;
+        if (!apiError.modelReply) {
+          console.error('Web Dev AI Service stream failed in route:', apiError.message);
+          throw apiError;
+        }
+        // Tell the user which model could not answer and why.
+        webdevProviderFailed = true;
+        fullResponseContent = apiError.modelReply;
+        closeGenerateSseWithError(res, { message: fullResponseContent, code: apiError.code, recovered: false });
       } finally {
         clearInterval(keepAlive);
       }
@@ -15006,134 +14814,6 @@ But first, you need to connect your Google Calendar & Drive account securely usi
     }
   }
 );
-
-router.post(
-  '/generate-chart',
-  [
-    body('prompt').trim().notEmpty().withMessage('Prompt is required'),
-    body('displayPrompt').optional().isString().trim(),
-    body('chatId').isString().withMessage('chatId is required'),
-    body('fileId').optional().isString(),
-  ],
-  authenticateToken,
-  async (req, res) => {
-    try {
-      const errors = validationResult(req);
-      if (!errors.isEmpty()) {
-        return res.status(400).json({ errors: errors.array() });
-      }
-
-      let { prompt, chatId, fileId } = req.body;
-      const displayPrompt = (req.body.displayPrompt || prompt).trim();
-      const userId = req.user.id;
-
-      // If fileId is not provided in the request, try to find one from the recent chat history
-      if (!fileId) {
-        const lastMessageWithFile = await prisma.message.findFirst({
-          where: {
-            chatId: chatId,
-            role: 'USER',
-            files: {
-              not: null,
-              not: '[]'
-            }
-          },
-          orderBy: {
-            timestamp: 'desc'
-          }
-        });
-
-        if (lastMessageWithFile && lastMessageWithFile.files) {
-          try {
-            const files = typeof lastMessageWithFile.files === 'string' ? JSON.parse(lastMessageWithFile.files) : (lastMessageWithFile.files || []);
-            // Find the first file that is not an image, or take any file if that's all there is
-            const dataFile = files.find(f => f.type && !f.type.startsWith('image/')) || files[0];
-            if (dataFile && dataFile.id) {
-              fileId = dataFile.id;
-              console.log(`Chart generation: No fileId provided, using file ${fileId} from recent history.`);
-            }
-          } catch (e) {
-            console.error("Chart generation: Error parsing files from history message:", e);
-          }
-        }
-      }
-
-      // Fetch chat history from the database
-      const historyMessages = await prisma.message.findMany({
-        where: { chatId, chat: { userId } },
-        orderBy: { timestamp: 'asc' },
-        select: { role: true, content: true }
-      });
-
-      // Format messages for the AI service
-      const messages = historyMessages.map(m => ({
-        role: m.role.toLowerCase(),
-        content: m.content
-      }));
-
-      // Add the new user prompt, including file content if available
-      let finalPrompt = prompt;
-      if (fileId) {
-        const file = await prisma.file.findFirst({
-          where: { id: fileId, userId: userId }
-        });
-
-        if (file && file.extractedText) {
-          const fileContext = `\n\n--- Attached File Data: ${file.originalName} ---\n${file.extractedText}\n--- End of File Data ---`;
-          finalPrompt += fileContext;
-          console.log(`Chart generation: Appended content from file ${file.originalName} to the prompt.`);
-        } else {
-          console.warn(`Chart generation: fileId ${fileId} was provided, but no file or extractedText was found.`);
-        }
-      }
-      messages.push({ role: 'user', content: finalPrompt });
-
-      const { imageUrl, pythonCode, response } = await aiService.generateChartWithCodeInterpreter(messages, fileId);
-
-      // Save user's prompt to the database
-      await prisma.message.create({
-        data: {
-          chatId,
-          role: 'USER',
-          content: displayPrompt,
-        }
-      });
-
-      // Determine the content for the assistant's message
-      let assistantContent = `Generated chart for: "${displayPrompt}"`;
-      if (!imageUrl && response && response.length > 0 && response[0].content && response[0].content.length > 0 && response[0].content[0].text) {
-        assistantContent = response[0].content[0].text;
-      }
-
-      // Save assistant's response to the database
-      const assistantMessage = await prisma.message.create({
-        data: {
-          chatId,
-          role: 'ASSISTANT',
-          content: assistantContent,
-          files: JSON.stringify([{
-            type: 'chart',
-            imageUrl: imageUrl,
-            pythonCode: pythonCode,
-          }])
-        }
-      });
-
-      res.json({
-        message: "Chart generation process completed.",
-        imageUrl,
-        pythonCode,
-        fullResponse: response,
-        assistantMessage,
-      });
-
-    } catch (error) {
-      console.error('Chart generation error:', error);
-      res.status(500).json({ error: error.message || 'Chart generation failed' });
-    }
-  }
-);
-
 
 // ✅ Generate Excel Workbook Content - Specialized endpoint for Excel Connector
 router.post(

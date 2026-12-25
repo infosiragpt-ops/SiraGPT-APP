@@ -95,14 +95,14 @@ describe("generate stream persist-then-poll recovery", () => {
     const start = generateSource.lastIndexOf("streamCompleted = true;", end)
     assert.ok(start > 0 && end > start)
     const block = generateSource.slice(start, end)
-    // The broadcast writes once. A subscriber that attached before the
-    // writer existed still needs a guarded terminal on a stopped turn.
+    // Every page gets each frame once. One that attached after the first
+    // response ended still needs a guarded terminal on a stopped turn.
     // ai-generate-workspace-http tests count actual frames on both sockets.
     const terminals = block.split("\n").filter(line => line.includes("data: [DONE]")).map(line => line.trim())
     assert.equal(terminals.length, 2)
     assert.match(terminals[0], /turnStop\.writeTerminal\(res, 'data: \[DONE\]\\n\\n'\)/)
     assert.match(terminals[1], /if \(!subscriber\.writableEnded && stoppedTurn && !activeResume\.doneSent\) subscriber\.write\('data: \[DONE\]\\n\\n'\)/)
-    assert.match(generateSource, /broadcast\(payload\);[\s\S]{0,170}if \(payload === 'data: \[DONE\]\\n\\n'\) activeResume\.doneSent = true;/)
+    assert.match(generateSource, /if \(payload === 'data: \[DONE\]\\n\\n'\) activeResume\.doneSent = true;\s*for \(const subscriber of activeResume\.subscribers\)/)
     assert.ok(block.indexOf("await agentFilters.runPost") > 0)
     assert.ok(block.indexOf("await agentFilters.runPost") < block.indexOf("data: [DONE]"))
     assert.ok(block.indexOf("await streamResume.complete") > 0)

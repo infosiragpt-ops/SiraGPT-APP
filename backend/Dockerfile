@@ -61,6 +61,20 @@ COPY --chmod=0644 ggml-base.bin /whisper-seed/ggml-base.bin
 
 FROM whisper-seed-${BUNDLE_WHISPER_MODEL} AS whisper-seed
 
+# ─── Coding engine: its own lockfile, bundled into one file ──
+FROM node:22-alpine AS coding-engine
+WORKDIR /app/engines/opencode
+COPY engines/opencode/package.json engines/opencode/package-lock.json ./
+RUN for attempt in 1 2 3; do \
+      npm ci --ignore-scripts --prefer-offline --no-audit --no-fund && break; \
+      status=$?; \
+      if [ "$attempt" = "3" ]; then exit "$status"; fi; \
+      sleep $((attempt * 10)); \
+    done
+COPY engines/opencode/ ./
+COPY src/services/codex/engine/rpc.js /app/src/services/codex/engine/rpc.js
+RUN node build.mjs
+
 # ─── Stage 3: Production runner ─────────────────────────────
 FROM node:22-alpine AS runner
 WORKDIR /app
@@ -216,6 +230,7 @@ COPY --from=build --chown=appuser:appgroup /app/dist ./dist
 COPY --from=build --chown=appuser:appgroup /app/prisma ./prisma
 COPY --from=build --chown=appuser:appgroup /app/scripts ./scripts
 COPY --from=build --chown=appuser:appgroup /app/docs ./docs
+COPY --from=coding-engine --chown=appuser:appgroup /app/engines/opencode/dist ./engines/opencode/dist
 
 # Verify the actual runtime tree, not only the build-stage dependency manifest.
 RUN node scripts/image-size-security-patch.cjs --verify && node scripts/selector-dom-adapter.cjs --verify
@@ -237,6 +252,9 @@ RUN /bin/bash -lc 'set -euo pipefail; test -n "${BASH_VERSION}"'
 # a real 20-case/20-variable SAV and the matching Excel workbook.
 RUN node scripts/verify-spss-runtime.cjs
 RUN node scripts/verify-spss-artifacts.cjs
+
+# The coding engine must start and finish one turn here, with a scripted model.
+RUN node scripts/verify-coding-engine.cjs
 
 # Immutable release provenance is declared after expensive runtime layers so a
 # new commit does not invalidate the document-toolchain installation cache.

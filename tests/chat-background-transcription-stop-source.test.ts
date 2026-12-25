@@ -2,9 +2,14 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import fs from "node:fs"
 import path from "node:path"
+import { leavesOnItsOwn } from "../lib/chat/cloud-queue"
+import { createPersistedComposerQueueItem } from "../lib/chat/composer-queue"
 
 const source = fs.readFileSync(path.join(process.cwd(), "components", "chat-interface-enhanced.tsx"), "utf8")
 const api = fs.readFileSync(path.join(process.cwd(), "lib", "api.ts"), "utf8")
+const waitingRow = (msg: string) => createPersistedComposerQueueItem({
+  id: "queued-1", ownerId: "person", chatId: "chat", msg, files: [], idempotencyKey: "turn-1",
+})
 
 function between(text: string, start: string, end: string): string {
   const startIndex = text.indexOf(start)
@@ -17,26 +22,24 @@ function between(text: string, start: string, end: string): string {
 describe("Stop during a background transcription (source contract)", () => {
   it("keeps Stop visible while the chat waits on a handed-off transcription", () => {
     assert.match(source, /import \{ pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf \} from "@\/lib\/media-delivery-refresh"/)
-    const pending = between(source, "const hasPendingMediaDelivery = React.useMemo(", "const backgroundDeliveryStopRef")
+    const pending = between(source, "const hasPendingMediaDelivery = React.useMemo(", "const hasRunningVideo")
     // Not recomputed per frame while a stream runs; Stop shows then anyway.
     // Per chat: an old branch naming the same job never hides the original chat's Stop.
     assert.match(pending, /!isCurrentChatStreaming\s*&& pendingMediaDeliveries\(currentChat\?\.messages \|\| \[\]\)\.some\(\(delivery\) => !settledHandoffKeys\.has\(`\$\{currentChatId\}:\$\{handoffKeyOf\(delivery\)\}`\)\)/)
     assert.match(pending, /\[currentChatId, isCurrentChatStreaming, currentChat\?\.messages, settledHandoffKeys\]/)
     const visible = between(source, "const isStopButtonVisible = !isIdlePlaceholderComposer && (", "// Shared props bundle")
-    assert.match(visible, /isCurrentChatMediaBusy \|\|[\s\S]{0,260}hasPendingMediaDelivery\s*\);/)
+    assert.match(visible, /isCurrentChatMediaBusy \|\|[\s\S]{0,320}hasPendingMediaDelivery \|\|\s*hasRunningVideo\s*\);/)
     const foreground = between(visible, "const isForegroundWorkRunning = !isIdlePlaceholderComposer && (", ");")
-    assert.doesNotMatch(foreground, /hasPendingMediaDelivery/)
-    assert.match(visible, /backgroundDeliveryStopRef\.current = hasPendingMediaDelivery && !isForegroundWorkRunning;/)
-    // The computer badge still means foreground work only.
-    assert.match(source, /<ChatComputerBadge working=\{isForegroundWorkRunning\}/)
+    assert.doesNotMatch(foreground, /hasPendingMediaDelivery|hasRunningVideo/)
+    assert.match(visible, /backgroundWorkStopRef\.current = \(hasPendingMediaDelivery \|\| hasRunningVideo\) && !isForegroundWorkRunning;/)
   })
 
   it("Stop cancels the background transcription when nothing else runs", () => {
     const stop = between(source, "const stopActiveGeneration = React.useCallback(() => {", "const scopedController = targetChatId")
     const sandbox = stop.indexOf("if (stopDocumentSandbox(targetChatId)) return;")
-    const background = stop.indexOf("if (targetChatId && backgroundDeliveryStopRef.current) {")
+    const background = stop.indexOf("if (targetChatId && backgroundWorkStopRef.current) {")
     assert.ok(sandbox > 0 && background > sandbox, "a running sandbox job is stopped first")
-    assert.match(stop, /void cancelPendingMediaDeliveries\(targetChatId\);\s*return;/)
+    assert.match(stop, /void cancelPendingMediaDeliveries\(targetChatId\);\s*void stopRunningVideos\(targetChatId\);\s*return;/)
     const cancel = between(source, "const cancelPendingMediaDeliveries = React.useCallback(async (chatId: string) => {", "const stopActiveGeneration = React.useCallback")
     assert.match(cancel, /pendingMediaDeliveries\(currentChatRef\.current\?\.messages \|\| \[\]\)/)
     assert.match(cancel, /await apiClient\.cancelMediaDeliveries\(chatId, deliveryIds, fileIds\)/)
@@ -61,7 +64,7 @@ describe("Stop during a background transcription (source contract)", () => {
   })
 
   it("a follow-up is sent at once: a background transcription never parks the composer", () => {
-    const busy = between(source, "const isBusy = isCurrentChatStreaming", ";")
+    const busy = between(source, "const isBusy = goesBehind || isCurrentChatStreaming", ";")
     assert.doesNotMatch(busy, /hasPendingMediaDelivery|backgroundDeliveryStop/)
   })
 
@@ -93,7 +96,11 @@ describe("Stop during a background transcription (source contract)", () => {
     const drain = between(source, "// 2) Background drain for any other idle chat with queued work.", "if (bgIndex < 0) return;")
     // Never decided from the chat-list row a reload leaves (one message, no files).
     assert.doesNotMatch(drain, /resolveMediaFollowupFiles\(item\.msg/)
-    assert.match(drain, /if \(!\(item\.files \|\| \[\]\)\.length && mayReachMediaBatch\(item\.msg\)\) return false;/)
+    assert.match(drain, /return leavesOnItsOwn\(item\);/)
+    for (const msg of ["en Word", "retómala", "está en inglés"]) {
+      assert.equal(leavesOnItsOwn(waitingRow(msg)), false, msg)
+    }
+    assert.equal(leavesOnItsOwn(waitingRow("¿Cuál es la capital de Francia?")), true)
     // FIFO per chat: only the first queued item of each chat may drain.
     assert.match(drain, /if \(seenQueueChats\.has\(item\.chatId\)\) return false;\s*seenQueueChats\.add\(item\.chatId\);/)
   })

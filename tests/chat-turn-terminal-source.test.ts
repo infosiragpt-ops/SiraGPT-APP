@@ -122,7 +122,7 @@ describe("chat turn terminal contract", () => {
   it("gives each failed turn ONE retry path (no second answer to the same prompt)", () => {
     // A new send supersedes the chat's older drafts (never answered after it).
     const addMessage = sliceBetween("const addMessage = useCallback(", "  const retryPendingMessage = useCallback")
-    assert.match(addMessage, /if \(!options\?\.reusePending\) \{\s*supersedeOtherTurns\(activeChat\.id, turnIdempotencyKey, pendingOwnerId\);/)
+    assert.match(addMessage, /if \(!options\?\.reusePending && !follow\) \{\s*supersedeOtherTurns\(activeChat\.id, turnIdempotencyKey, pendingOwnerId\);/)
 
     // «Reintentar» (regenerate) and edit drop the drafts of the turns they replace.
     const regenerate = sliceBetween("const regenerateMessageImpl = async", "// STEP 1: Delete messages from backend first")

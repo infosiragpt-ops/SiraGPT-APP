@@ -12,10 +12,12 @@
  *
  * Jobs that were `queued`/`running` when the process died are marked
  * `failed` on the next boot (`recoverInterruptedJobs`) — VoiceStudio keeps its
- * own job dirs, so the user simply retries.
+ * own job dirs, so the user simply retries. The chat that asked for the work
+ * always gets an answer: the file, or that it failed, was cut or was stopped.
  */
 
 const prisma = require('../../config/database');
+const chatPersistence = require('./chat-persistence');
 
 const JOB_STATUS = Object.freeze({
   QUEUED: 'queued',
@@ -26,6 +28,7 @@ const JOB_STATUS = Object.freeze({
 });
 
 const ACTIVE_STATUSES = Object.freeze([JOB_STATUS.QUEUED, JOB_STATUS.RUNNING]);
+const WORKS = Object.freeze({ dub: 'El doblaje', audiobook: 'El audiolibro' });
 
 function concurrencyLimit(env = process.env) {
   const n = Number(env.VOICESTUDIO_JOB_CONCURRENCY);
@@ -33,9 +36,8 @@ function concurrencyLimit(env = process.env) {
 }
 
 function createJobQueue({ client = prisma, env = process.env, logger = console } = {}) {
-  const runners = new Map();
+  const jobs = new Map(); // of this process: { row, runner, controller } by id
   const pending = [];
-  const controllers = new Map();
   let active = 0;
 
   function publicJob(row) {
@@ -68,38 +70,46 @@ function createJobQueue({ client = prisma, env = process.env, logger = console }
     return rest;
   }
 
-  async function update(jobId, data) {
+  // A job that ended never changes again: its first end is the one that stays.
+  async function write(jobId, data) {
     try {
-      return await client.voiceStudioJob.update({ where: { id: jobId }, data });
+      const { count } = await client.voiceStudioJob.updateMany({ where: { id: jobId, status: { in: ACTIVE_STATUSES } }, data });
+      return count > 0;
     } catch (err) {
       logger.warn?.(`[voice-studio/jobs] update failed for ${jobId}: ${err?.message || err}`);
-      return null;
+      return false;
     }
   }
 
-  async function pump() {
+  /** Ends a job. `said` is what its chat reads when no file came out of it. */
+  async function end(row, status, { said, ...data }) {
+    if (!await write(row.id, { error: null, ...data, status, finishedAt: new Date() }) || !said || !row.chatId) return;
+    const { id, kind, userId, chatId } = row;
+    try {
+      await chatPersistence.persistAssistantTurn({
+        userId, chatId, content: `${WORKS[kind] || 'El trabajo'} ${said}`, metadata: { voiceStudioJobId: id, kind },
+      }, client);
+    } catch (err) {
+      logger.warn?.(`[voice-studio/jobs] chat of ${id} not told: ${err?.message || err}`);
+    }
+  }
+
+  function pump() {
     while (active < concurrencyLimit(env) && pending.length) {
-      const jobId = pending.shift();
-      const runner = runners.get(jobId);
-      if (!runner) continue;
+      const job = jobs.get(pending.shift());
+      if (!job) continue;
       active += 1;
-      runOne(jobId, runner).finally(() => {
+      runOne(job).finally(() => {
         active -= 1;
-        runners.delete(jobId);
-        controllers.delete(jobId);
+        jobs.delete(job.row.id);
         pump();
       });
     }
   }
 
-  async function runOne(jobId, runner) {
-    const controller = controllers.get(jobId) || new AbortController();
-    controllers.set(jobId, controller);
-    if (controller.signal.aborted) {
-      await update(jobId, { status: JOB_STATUS.CANCELLED, finishedAt: new Date(), stage: 'cancelado' });
-      return;
-    }
-    await update(jobId, { status: JOB_STATUS.RUNNING, stage: 'iniciando', progress: 1 });
+  async function runOne({ row, runner, controller }) {
+    const jobId = row.id;
+    await write(jobId, { status: JOB_STATUS.RUNNING, stage: 'iniciando', progress: 1 });
     let lastWrite = 0;
     const ctx = {
       jobId,
@@ -113,33 +123,16 @@ function createJobQueue({ client = prisma, env = process.env, logger = console }
         const now = Date.now();
         if (!stage && now - lastWrite < 1500) return;
         lastWrite = now;
-        await update(jobId, data);
+        await write(jobId, data);
       },
     };
     try {
       const result = await runner(ctx);
-      if (controller.signal.aborted) {
-        await update(jobId, { status: JOB_STATUS.CANCELLED, finishedAt: new Date(), stage: 'cancelado' });
-        return;
-      }
-      await update(jobId, {
-        status: JOB_STATUS.DONE,
-        stage: 'listo',
-        progress: 100,
-        result: result && typeof result === 'object' ? result : {},
-        finishedAt: new Date(),
-        error: null,
-      });
+      await end(row, JOB_STATUS.DONE, { stage: 'listo', progress: 100, result: result && typeof result === 'object' ? result : {} });
     } catch (err) {
-      const aborted = controller.signal.aborted || err?.name === 'AbortError';
-      const message = aborted ? 'Cancelado por el usuario' : String(err?.message || err || 'Error desconocido').slice(0, 500);
-      if (!aborted) logger.error?.(`[voice-studio/jobs] ${jobId} failed: ${message}`);
-      await update(jobId, {
-        status: aborted ? JOB_STATUS.CANCELLED : JOB_STATUS.FAILED,
-        stage: aborted ? 'cancelado' : 'error',
-        error: message,
-        finishedAt: new Date(),
-      });
+      const message = String(err?.message || err || 'Error desconocido').slice(0, 500);
+      if (!controller.signal.aborted) logger.error?.(`[voice-studio/jobs] ${jobId} failed: ${message}`);
+      await end(row, JOB_STATUS.FAILED, { stage: 'error', error: message, said: 'no se pudo terminar. Vuelve a pedirlo desde Voz.' });
     }
   }
 
@@ -173,8 +166,7 @@ function createJobQueue({ client = prisma, env = process.env, logger = console }
       // Snapshot BEFORE the pump: the runner may already be flipping the row
       // to `running` and the caller wants the state it was created in.
       const snapshot = publicJob(row);
-      runners.set(row.id, runner);
-      controllers.set(row.id, new AbortController());
+      jobs.set(row.id, { row, runner, controller: new AbortController() });
       pending.push(row.id);
       pump();
       return snapshot;
@@ -203,35 +195,34 @@ function createJobQueue({ client = prisma, env = process.env, logger = console }
       const row = await client.voiceStudioJob.findFirst({ where: { id: jobId, userId } });
       if (!row) return null;
       if (!ACTIVE_STATUSES.includes(row.status)) return publicJob(row);
-      const controller = controllers.get(jobId);
-      if (controller) controller.abort(new Error('cancelled by user'));
-      const idx = pending.indexOf(jobId);
-      if (idx >= 0) {
-        pending.splice(idx, 1);
-        runners.delete(jobId);
-        controllers.delete(jobId);
-        const updated = await update(jobId, { status: JOB_STATUS.CANCELLED, stage: 'cancelado', finishedAt: new Date() });
-        return publicJob(updated || { ...row, status: JOB_STATUS.CANCELLED });
+      jobs.get(jobId)?.controller.abort(new Error('cancelled by user'));
+      const waiting = pending.indexOf(jobId);
+      if (waiting >= 0) {
+        pending.splice(waiting, 1);
+        jobs.delete(jobId);
       }
-      return publicJob({ ...row, status: JOB_STATUS.CANCELLED, stage: 'cancelando' });
+      await end(row, JOB_STATUS.CANCELLED, {
+        stage: 'cancelado', error: 'Cancelado por el usuario', said: 'se detuvo. No se entregó ningún archivo.',
+      });
+      return publicJob(await client.voiceStudioJob.findFirst({ where: { id: jobId, userId } }));
     },
 
-    /** Mark rows left active by a previous process as failed. */
+    /** Ends what a previous process left half done. */
     async recoverInterruptedJobs() {
       try {
-        const res = await client.voiceStudioJob.updateMany({
-          where: { status: { in: ACTIVE_STATUSES } },
-          data: { status: JOB_STATUS.FAILED, stage: 'interrumpido', error: 'El servidor se reinició durante el trabajo. Vuelve a intentarlo.', finishedAt: new Date() },
-        });
-        return res?.count || 0;
+        const rows = (await client.voiceStudioJob.findMany({ where: { status: { in: ACTIVE_STATUSES } } })).filter((row) => !jobs.has(row.id));
+        for (const row of rows) {
+          await end(row, JOB_STATUS.FAILED, {
+            stage: 'interrumpido', error: 'El servidor se reinició durante el trabajo. Vuelve a intentarlo.',
+            said: 'se cortó porque el servidor se reinició. Vuelve a pedirlo desde Voz.',
+          });
+        }
+        return rows.length;
       } catch (err) {
         logger.warn?.(`[voice-studio/jobs] recovery skipped: ${err?.message || err}`);
         return 0;
       }
     },
-
-    /** Test seam. */
-    _internals: { pending, runners, controllers, get active() { return active; } },
   };
 }
 

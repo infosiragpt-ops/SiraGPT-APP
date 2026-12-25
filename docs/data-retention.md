@@ -14,6 +14,7 @@ ships in `main` and what privacy / GDPR responses should cite.
 | `Session`  | Until `expiresAt`         | n/a (expired = removed)  | Sweep job              | `SIRAGPT_SESSION_TTL_DAYS`                  |
 | `ApiUsage` | 90 days row-level         | Aggregated thereafter    | Detailed rows pruned   | `SIRAGPT_APIUSAGE_RAW_DAYS`                 |
 | `File`     | Tied to owning user       | Inherits user tombstone  | Cascade on hard-delete | n/a (lifecycle bound to `User`)             |
+| Coding engine memory (files) | Tied to the Coding project | n/a | Nightly, once its project is deleted or it has not been used for 30 days | n/a |
 
 ## Per-model detail
 
@@ -65,6 +66,15 @@ ships in `main` and what privacy / GDPR responses should cite.
   removes the file blobs from object storage.
 - Files attached to a soft-deleted chat are scrubbed by the
   `scrub-deleted-user-content` job.
+
+### Coding engine memory
+- In Coding, the engine remembers its own sessions of each project (messages,
+  files it read, commands it ran) in `<UPLOAD_DIR>/.coding-engine/<project>/`.
+  It is a dot directory: it is never served over HTTP.
+- The `sweep-coding-engine-memory` job (03:20 UTC) deletes the memory of
+  deleted projects and of those without a turn in 30 days. The
+  chat and the files of the project are not touched: the next turn starts from
+  the conversation saved in the chat.
 
 ## Privacy notes
 

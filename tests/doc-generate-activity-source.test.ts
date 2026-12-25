@@ -11,7 +11,7 @@ const source = fs.readFileSync(path.join(process.cwd(), "lib", "chat-context-int
 
 test("doc generation keeps the runner rows on the placeholder and the delivered message", () => {
   const start = source.indexOf("} else if (intent === 'doc' || intent === 'ppt') {")
-  const end = source.indexOf("} else if (intent === 'viz') {", start)
+  const end = source.indexOf("waitsForDefaultStreamTerminal = true", start)
   assert.ok(start >= 0 && end > start)
   const branch = source.slice(start, end)
   assert.match(branch, /let docActivity: ActivityStep\[\] = \[\]/)

@@ -9,7 +9,7 @@ const SAVE_DEBOUNCE_MS = 350
 export const MAX_DRAFT_CHARS = 64 * 1024
 const discardPending = new Set<() => void>()
 
-function storageKey(
+export function storageKey(
   userId: string | null | undefined,
   chatId: string | null | undefined,
 ): string | null {

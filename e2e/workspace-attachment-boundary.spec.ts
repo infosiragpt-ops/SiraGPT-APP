@@ -43,7 +43,7 @@ async function pick(page: Page, name: string) {
 const release = (page: Page) => page.evaluate(() => (window as DeferredRead).testRead!.release())
 
 for (const mode of ["same", "switch", "loading", "return"] as const) {
-  test("a pending file belongs to the original chat visit · " + mode, async ({ page }, info) => {
+  test("a pending file belongs to the chat it was chosen in · " + mode, async ({ page }, info) => {
     test.setTimeout(90_000)
     await page.setViewportSize({ width: 1440, height: 920 })
     const { errors, sent, uploads, editor } = await fixture(page, "PRO", "workspace-owner", chats)
@@ -90,10 +90,16 @@ for (const mode of ["same", "switch", "loading", "return"] as const) {
       if (mode !== "loading") await release(page)
       await editor.press("End")
       await expect(editor).toHaveValue("Revisar solo el adjunto actual")
-      await page.screenshot({ path: info.outputPath("visit-" + mode + ".png"), animations: "disabled" })
+      await expect.poll(() => uploads.map(body => /filename="([^"]+)"/.exec(body)?.[1]).sort()).toEqual([source, target])
       await expect(rail).toContainText(target)
-      expect(uploads.map(body => /filename="([^"]+)"/.exec(body)?.[1])).toEqual([target])
-      await expect(rail).not.toContainText(source)
+      await page.screenshot({ path: info.outputPath("visit-" + mode + ".png"), animations: "disabled" })
+      if (mode !== "return") {
+        await expect(rail).not.toContainText(source)
+        await row(0).click()
+        await active(0)
+        await expect(rail).not.toContainText(target)
+      }
+      await expect(rail).toContainText(source)
     }
     expect(sent("/ai/generate")).toEqual([])
     expect(sent("/agent/task")).toEqual([])

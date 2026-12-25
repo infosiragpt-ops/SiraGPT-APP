@@ -44,14 +44,16 @@ describe("composer session policy", () => {
 
   it("wires permission into generate and SiraCode payloads", () => {
     const context = fs.readFileSync(path.join(process.cwd(), "lib", "chat-context-integrated.tsx"), "utf8")
+    const turn = fs.readFileSync(path.join(process.cwd(), "lib", "chat", "turn-request.ts"), "utf8")
     const api = fs.readFileSync(path.join(process.cwd(), "lib", "api.ts"), "utf8")
     const session = fs.readFileSync(path.join(process.cwd(), "lib", "chat", "composer-session.ts"), "utf8")
     const generateRoute = fs.readFileSync(path.join(process.cwd(), "backend", "src", "routes", "ai.js"), "utf8")
     assert.match(session, /permission: ComposerPermissionId/)
     assert.ok(
-      (context.match(/\.\.\.composerGenerateFlags\((?:owner|user\?\.id)\)/g) || []).length >= 3,
+      (context.match(/\.\.\.composerGenerateFlags\((?:owner|user\?\.id)\)/g) || []).length >= 2,
       "every generate envelope must include composerGenerateFlags (permission)",
     )
+    assert.match(turn, /const flags = composerGenerateFlags\(owner\)[\s\S]*?\n    \.\.\.flags,/)
     assert.match(api, /permission\?: string/)
     assert.match(
       generateRoute,

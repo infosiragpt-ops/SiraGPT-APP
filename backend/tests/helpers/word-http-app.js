@@ -77,6 +77,8 @@ async function wordHttpApp({ admission, sharedArtifacts, renderUploadPreview } =
   app.use(express.json({ limit: '2mb' }));
   app.use('/api/files', filesRouter);
   app.use('/api/ai', require('../../src/routes/ai'));
+  for (const kind of ['viz', 'math', 'plan', 'artifact']) app.use(`/api/${kind}`, require(`../../src/routes/${kind}`));
+  app.use('/api/search', require('../../src/routes/search-agentic'));
   app.use('/api/agent', require('../../src/routes/agent-task'));
   app.use('/api/chats', require('../../src/routes/chats'));
   const server = await new Promise((resolve, reject) => {

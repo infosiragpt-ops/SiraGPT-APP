@@ -829,8 +829,8 @@ aplica a `host_bash`, `clone_project`, `install_skill`, `save_skill` ni
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `SIRAGPT_HOST_TOOLS_DISABLED` | — | `1` niega `host_bash` / `host_file` / `clone_project` para todos (kill switch) |
-| `SIRAGPT_HOST_TOOLS_REQUIRE_CLEARANCE` | — | Lista de clearances; solo usuarios con alguna de ellas pueden usar las herramientas de host |
+| `SIRAGPT_HOST_TOOLS_DISABLED` | `1` en producción | `1` niega `host_bash` / `host_file` / `clone_project` / `list_dir` / `glob_files` / `code_grep` para todos. En producción ya están negadas (el host es el contenedor del backend, con las claves y los archivos de todos); `0` las permite |
+| `SIRAGPT_HOST_TOOLS_REQUIRE_CLEARANCE` | — | Lista de clearances; solo usuarios con alguna de ellas pueden usar las herramientas de host (también en producción) |
 | `SIRAGPT_HOST_BASH_TIMEOUT_MS` | `120000` | Tope por comando |
 | `SIRAGPT_HOST_BASH_ENV_EXTRA` | — | Nombres de variables adicionales que el hijo puede ver (las que parecen secretos se rechazan igual) |
 | `SIRAGPT_ALLOW_SELF_MODIFY` | — | `1` permite operaciones git de escritura sobre el propio código de SiraGPT (nunca en producción) |
@@ -851,7 +851,7 @@ cae al host en silencio. `verify_artifact` (script propio, no del modelo) sigue 
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `SIRAGPT_CODE_SANDBOX` | `auto` | `auto` = aislado en `NODE_ENV=production`, host en dev/CI; `isolated` siempre contenedor; `host` vuelve al runner del host (interruptor de reversión) |
+| `SIRAGPT_CODE_SANDBOX` | `auto` | `auto` = aislado en `NODE_ENV=production`, host en dev/CI; `isolated` siempre contenedor; `host` vuelve al runner del host (interruptor de reversión). Gobierna TODO código escrito por una persona o un modelo: herramientas del chat, gráficas, cálculos, tests, builds de proyectos y el shell de sira-code |
 | `SIRAGPT_CODE_SANDBOX_DRIVER` | — (auto) | Driver de `createSandbox` para estas ejecuciones (`docker`, `remote`, `local`); vacío = misma resolución que el agente de documentos |
 | `SIRAGPT_CODE_SANDBOX_MAX_CONCURRENT` | `4` | Contenedores simultáneos para estas herramientas por proceso (máx. 32); el resto espera en cola FIFO |
 | `SIRAGPT_CODE_SANDBOX_MAX_OUTPUT_BYTES` | `65536` | Tope de stdout/stderr devuelto al modelo por ejecución |

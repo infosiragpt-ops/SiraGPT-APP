@@ -11,7 +11,7 @@ import { authSessionSignal, captureAuthSession, isAuthSessionCurrent } from "./a
 import type { SaveQueuedLaunch } from "./chat/queued-launch"
 import { editProgress, patchEditMessages, type EditMessages } from "./document-edit-messages"
 import { safeUUID } from "./safe-uuid"
-import { DOCUMENT_EDIT_STOPPED } from "./document-editor-progress"
+import { DOCUMENT_CREATION_STOPPED, DOCUMENT_EDIT_STOPPED } from "./document-editor-progress"
 import {
   appendActivity,
   finalizeActivity,
@@ -33,6 +33,8 @@ export interface DocumentEditUiMeta {
   budgetMs?: number | null
   stopping?: boolean
   recovered?: boolean
+  /** A new document followed after a reload, not an edit. */
+  creates?: boolean
   omitted?: number
   operationClass?: DocumentEditOperationClass
   samplesMs?: number[]
@@ -172,12 +174,13 @@ export function useDocumentEditorChat(options: Options) {
   const read = useCallback(async (messages: EditMessages, streamId: string, activity: ActivityStep[], consume: Consume,
     recovering?: PendingDocumentEdit, queued = false, legacy = false) => {
     const { chatId } = messages
+    const creates = recovering?.creates === true
     if (runs.current.has(chatId)) throw new Error("Ya hay una edición de documento en curso en esta conversación.")
     const controller = new AbortController()
     const session = authSessionSignal()
     const run: Run = { chatId, streamId, owner: latest.current.userId, controller, started: !!recovering,
       stopping: !!recovering?.stopping, showStop: () => {
-        activity = appendActivity(activity, { label: "Deteniendo la edición", tool: "document_edit" })
+        activity = appendActivity(activity, { label: creates ? "Deteniendo la creación" : "Deteniendo la edición", tool: "document_edit" })
         render()
       }, showRunning: () => {
         activity = appendActivity(activity, { label: "Comprobando el resultado", tool: "document_edit" })
@@ -194,14 +197,14 @@ export function useDocumentEditorChat(options: Options) {
     let startedAt = recovering?.startedAt ?? Date.now()
     let budgetMs: number | null = recovering?.budgetMs ?? null
     let operationClass: DocumentEditOperationClass = "model_word"
-    let samplesMs = readDocumentEditDurations(run.owner, operationClass)
+    let samplesMs = creates ? [] : readDocumentEditDurations(run.owner, operationClass)
     let omitted = 0
 
     function render(patch: Partial<Message> = {}, terminal?: Pick<DocumentEditUiMeta, "code" | "preservedOriginal">) {
       if (!owns()) return
       const turn = messages
       const meta: DocumentEditUiMeta = { startedAt, budgetMs, operationClass, samplesMs,
-        stopping: !finished && run.stopping, recovered, omitted, ...terminal }
+        stopping: !finished && run.stopping, recovered, omitted, ...(creates ? { creates } : {}), ...terminal }
       const update = { activityLog: activity, documentEditStreamId: streamId, documentEditMeta: meta, ...patch }
       latest.current.setCurrentChat(current => {
         if (!current || current.id !== chatId || latest.current.userId !== run.owner || session.aborted) return current
@@ -230,7 +233,7 @@ export function useDocumentEditorChat(options: Options) {
     }
     function classify() {
       const kind = classifyOperationClass(activity)
-      if (kind === operationClass) return
+      if (creates || kind === operationClass) return
       operationClass = kind
       samplesMs = readDocumentEditDurations(run.owner, kind)
     }
@@ -264,6 +267,8 @@ export function useDocumentEditorChat(options: Options) {
           if (elapsed !== null) recordDocumentEditDuration(run.owner, operationClass, elapsed)
         }
         settle(event.content, event.files, failed, event.code)
+        // A new document has no earlier version open beside the chat, and its reply already says why it failed.
+        if (creates) return
         if (delivered && visible()) latest.current.onDocumentDelivered?.(chatId, event.files)
         if (failed && visible()) latest.current.notify(event.content)
         return
@@ -290,7 +295,7 @@ export function useDocumentEditorChat(options: Options) {
       if ((persisted || legacy) && visible()) {
         if (recovered) {
           await latest.current.selectChat(chatId)
-          if (visible()) latest.current.onRecoveryCompleted?.(chatId)
+          if (!creates && visible()) latest.current.onRecoveryCompleted?.(chatId)
         } else {
           void latest.current.selectChat(chatId)
         }
@@ -298,7 +303,7 @@ export function useDocumentEditorChat(options: Options) {
     } catch (error) {
       if (!owns()) return false
       if (controller.signal.aborted) {
-        if (!finished && run.stopping) settle(DOCUMENT_EDIT_STOPPED, undefined, false, "CANCELLED")
+        if (!finished && run.stopping) settle(creates ? DOCUMENT_CREATION_STOPPED : DOCUMENT_EDIT_STOPPED, undefined, false, "CANCELLED")
       } else if (!finished) {
         const code = errorCodeOf(error)
         if (code === "DOCUMENT_EDIT_BUSY" && queued && !run.started) {

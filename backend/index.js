@@ -458,7 +458,6 @@ const researchLibraryRoutes = require('./src/routes/research-library');
 const apiProxyRoutes = require('./src/routes/api');
 const gmailRoutes = require('./src/routes/gmail');
 const spotifyRoutes = require('./src/routes/spotify');
-const figmaRoutes = require('./src/routes/figma');
 const agentComputerRoutes = require('./src/routes/agent-computer');
 const desktopRoutes = require('./src/routes/desktop');
 const {
@@ -528,7 +527,6 @@ const marcoTeoricoRoutes = require('./src/routes/marco-teorico');
 const projectDocumentsRoutes = require('./src/routes/project-documents');
 const designRoutes = require('./src/routes/design');
 const planRoutes = require('./src/routes/plan');
-const computeRoutes = require('./src/routes/compute');
 const mathRoutes = require('./src/routes/math');
 const vizRoutes = require('./src/routes/viz');
 const docRoutes = require('./src/routes/doc');
@@ -1317,7 +1315,6 @@ app.use('/api/research-library', researchLibraryRoutes);
 app.use('/api/proxy', apiProxyRoutes);
 app.use('/api/gmail', gmailRoutes);
 app.use('/api/spotify', spotifyRoutes);
-app.use('/api/figma', figmaRoutes);
 app.use('/api/computer-use', computerUseRoutes);
 app.use('/api/agent-computer', agentComputerRoutes);
 app.use('/api/desktop', desktopRoutes.router);
@@ -1382,7 +1379,6 @@ app.use('/api/projects/:projectId/marco-teorico', marcoTeoricoRoutes);
 app.use('/api/projects/:projectId/documents', projectDocumentsRoutes);
 app.use('/api/design', designRoutes);
 app.use('/api/plan', planRoutes);
-app.use('/api/compute', computeRoutes);
 app.use('/api/math', mathRoutes);
 app.use('/api/viz', vizRoutes);
 app.use('/api/doc', docRoutes);
@@ -1669,6 +1665,9 @@ async function startServer() {
     recoverAgentTasksAfterBoot({ logger });
     startAgentTaskRuntimeWatchdog({ logger });
     recoverGoalRunsAfterBoot({ logger });
+    // A dub or an audiobook cut by the restart: until it ends, its person
+    // cannot ask for another.
+    require('./src/services/voice-studio/jobs').getJobQueue().recoverInterruptedJobs();
     startGoalCleanup({ logger });
     startAgentTaskWorker();
     documentSandboxModule.start().catch(() => logger.error({ code: 'DOC_WORKER_START_FAILED' }, 'doc_sandbox'));
@@ -1936,6 +1935,11 @@ async function startServer() {
         onCut: (count) => logger.info({ step: 'http_server_close', cut: count }, 'http_server_close_cut_open_sockets'),
     }), 5000);
 
+    // A new document or an edit does not survive the process. With no new
+    // requests coming in, tell each chat instead of leaving it busy.
+    shutdownRegistry.register('document_turns_close',
+        () => require('./src/services/document-editor/document-turn').closeDocumentTurns(), 5000);
+
     // Drain in-flight requests (best-effort, 5s budget per step;
     //    requests still in flight after the global 30s deadline are
     //    abandoned by the parent timeout).
@@ -1945,6 +1949,14 @@ async function startServer() {
         // hook exists for symmetry + future write-behind/queue flush.
         await new Promise((r) => setTimeout(r, 250));
     }, 5000);
+
+    // A voice, a song or a web page still being made: let what is almost
+    // ready finish and tell the rest of the chats that the server restarted.
+    shutdownRegistry.register(
+        'direct_tasks_close',
+        () => require('./src/services/agents/direct-task').closeDirectTasks(),
+        6000,
+    );
 
     // Flush and stop the auth-owned write-behind cache, if it was used.
     shutdownRegistry.register(

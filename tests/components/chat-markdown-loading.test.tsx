@@ -77,6 +77,7 @@ it("shows safe TeX, retains the message and unrelated nodes, then matches the sy
     await act(async () => { math.gate.resolve() })
   }
   await waitFor(() => expect(rendered.container.querySelectorAll(".katex")).toHaveLength(4))
+  await waitFor(() => expect(stable.container.querySelector("annotation")).toHaveTextContent("c_3"))
   expect(math.requested).toHaveBeenCalledOnce()
   const canonical = await import("@/lib/markdown-sanitize")
   const expected = render(<ReactMarkdown remarkPlugins={canonical.markdownRemarkPlugins}
@@ -85,7 +86,6 @@ it("shows safe TeX, retains the message and unrelated nodes, then matches the sy
   expect(rendered.container.querySelector("a")).toBe(link)
   expect(stable.container.querySelector("article")).toBe(article)
   expect(stable.container.querySelector("p")).toBe(paragraph)
-  expect(stable.container.querySelector("annotation")).toHaveTextContent("c_3")
   expect(changed.container).toHaveTextContent("Nueva conversación")
   expect(changed.container.querySelector(".katex")).toBeNull()
   expect(math.requested).toHaveBeenCalledOnce()

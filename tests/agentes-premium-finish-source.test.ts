@@ -7,8 +7,8 @@ const source = (rel: string) => fs.readFileSync(path.join(process.cwd(), rel), "
 
 /**
  * Premium finish of /agentes (2026-09-30): liquid «Ir al final», breathing
- * room under each answer, a plain lightbox for pictures in the chat, the
- * light-blue «Memoria activa» check, «Más apps» at the foot of the apps
+ * room under each answer, a plain lightbox for pictures in the chat, memory
+ * kept in Ajustes, «Más apps» at the foot of the apps
  * list and the green connected button in Apps.
  */
 describe("/agentes premium finish", () => {
@@ -48,19 +48,14 @@ describe("/agentes premium finish", () => {
     assert.match(css, /\.image-lightbox \{\s*background: hsl\(0 0% 4% \/ 0\.92\) !important;/)
   })
 
-  it("«Memoria» shows a light-blue check when the user's memory is active (composer menu + Ajustes → Memoria)", () => {
-    assert.match(chatInterface, /const memoryStatus = useMemoryStatus\(isOpen, memoryOwner\?\.id \?\? null\);/)
-    assert.match(chatInterface, /data-testid="composer-memory-active"[\s\S]{0,200}Activa/)
-    assert.match(chatInterface, /sira-status-pill--celeste/)
+  it("memory lives in Ajustes only: no button, menu item or dialog in the chat", () => {
+    for (const file of ["components/chat-interface-enhanced.tsx", "components/MessageActionRail.tsx", "components/message-component.tsx"]) {
+      assert.doesNotMatch(source(file), /WorkspaceMemory|useMemoryStatus|composer-memory-active|RememberAnswer|tMessageActions\("remember"\)/, file)
+    }
     const card = source("components/settings/MemorySettingsCard.tsx")
-    assert.match(card, /useTranslations\("memorySettings"\)/)
     assert.match(card, /data-testid="memory-active-pill"[\s\S]{0,200}t\("active"\)/)
     assert.equal(JSON.parse(source("messages/es.json")).memorySettings.active, "Memoria activa")
     assert.equal(JSON.parse(source("messages/en.json")).memorySettings.active, "Memory active")
-    assert.match(card, /setMemoryStatusCount\(data\.stats\?\.total \?\? list\.length, owner\)/)
-    const hook = source("lib/chat/use-memory-status.ts")
-    assert.match(hook, /apiClient\.getMemoryStatus\(owner\)/)
-    assert.doesNotMatch(hook, /apiClient\.getMemoryStatus\(\)/)
     assert.match(css, /\.sira-status-pill--celeste \{[\s\S]{0,400}color: hsl\(var\(--celeste\)\);/)
   })
 

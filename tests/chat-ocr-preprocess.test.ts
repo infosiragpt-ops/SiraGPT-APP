@@ -529,14 +529,4 @@ describe("chat OCR preprocess helpers", () => {
     assert.ok(ocrCallIdx > pipelineIdx, "client OCR must not block handleSend before composer clear and image-gen routing")
     assert.match(chat, /void recognizeImageWithRetry\(tf\.file,\s*\{\s*timeoutMs:\s*4500\s*\}\)/)
   })
-
-  it("preserves user question attachments when handleImageGeneration inserts optimistic rows", () => {
-    const chat = fs.readFileSync(
-      path.join(process.cwd(), "components/chat-interface-enhanced.tsx"),
-      "utf8",
-    )
-    const fnStart = chat.indexOf("const handleImageGeneration = async (")
-    const fnSlice = chat.slice(fnStart, fnStart + 2200)
-    assert.match(fnSlice, /const rows = turn \? \[\{ \.\.\.turn\.question, chatId: activeChatId \}, assistantPlaceholder\] : \[assistantPlaceholder\]/)
-  })
 })

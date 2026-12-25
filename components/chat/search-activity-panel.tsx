@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { cn } from "@/lib/utils"
 import apiClient from "@/lib/api"
-import type { AgenticSource } from "@/lib/agentic-search-service"
+import type { AgenticSource } from "@/lib/agentic-search"
 import { formatActivityDuration } from "@/lib/chat/academic-search"
 import type { ResearchDetail } from "@/lib/chat/academic-history"
 import { researchLink } from "@/lib/chat/research-links"
@@ -304,13 +304,7 @@ export default function SearchActivityPanel({ activity, onClose, onSave }: { act
     activity.status === "complete" && activity.selectedSources?.length ? "results" : "process",
   )
   const elapsed = activity.elapsedMs ?? (activity.archived ? null : activity.updatedAt - activity.startedAt)
-  const statusLabel = activity.status === "complete"
-    ? "Completado"
-    : activity.status === "aborted"
-      ? "Detenido"
-      : activity.status === "error"
-        ? "Error"
-        : "En curso"
+  const statusLabel = activity.status === "complete" ? "Completado" : "En curso"
 
   const providerCoverage = React.useMemo(() => {
     if (activity.archived || !activity.providerProgress) return []
@@ -426,11 +420,10 @@ export default function SearchActivityPanel({ activity, onClose, onSave }: { act
               <div key={entry.id} className="relative pl-6">
                 <span className={cn(
                   "absolute left-0 top-1.5 h-2.5 w-2.5 rounded-full ring-4 ring-background",
-                  // Monochrome: status reads from fill/shape, color only for errors.
+                  // Monochrome: status reads from fill/shape.
                   entry.status === "complete" && "bg-foreground",
                   entry.status === "running" && "bg-foreground/40 motion-safe:animate-pulse",
                   entry.status === "warning" && "border-2 border-foreground bg-background",
-                  entry.status === "error" && "bg-destructive",
                 )} />
                 {entryIndex < activity.entries.length - 1 && (
                   <span className="absolute left-[4px] top-5 h-[calc(100%+0.75rem)] w-px bg-border/60" />

@@ -34,9 +34,6 @@ describe("chat agent-task concurrency contract", () => {
     assert.doesNotMatch(stopHandler, /const taskId = scopedTaskId \|\| fallbackTaskId/)
     assert.match(stopHandler, /if \(scopedTaskId && targetChatId && scopedController\)/)
     assert.match(stopHandler, /else if \(!targetChatId && searchAbortControllerRef\.current\)/)
-    assert.match(stopHandler, /const imageJob = targetChatId \? imageJobsRef\.current\.get\(targetChatId\) : undefined;/)
-    assert.match(stopHandler, /voiceController === scopedController/)
-    assert.match(stopHandler, /musicController === scopedController/)
     assert.match(stopHandler, /videoController === scopedController/)
     assert.match(stopHandler, /activeStreamingChatIds\.includes\(targetChatId\)/)
   })
@@ -48,7 +45,7 @@ describe("chat agent-task concurrency contract", () => {
     )
     assert.match(queueDrain, /activeStreamingChatIds,\s+activeLocalJobChatIds,/)
     // Admission can change while the tab acquires the delivery lease.
-    const afterLease = sliceBetween(queueDrain, "await session?.begin(bgNext)", "bgNext.dispatching = true")
+    const afterLease = sliceBetween(queueDrain, "await session.begin(bgNext)", "bgNext.dispatching = true")
     assert.match(afterLease, /activeStreamIdsRef\.current\.includes\(bgNext\.chatId\)/)
     assert.match(afterLease, /activeLocalJobChatIdsRef\.current\.has\(bgNext\.chatId\)/)
     assert.match(afterLease, /agentTaskRecoveryControllersRef\.current\.has\(bgNext\.chatId\)/)

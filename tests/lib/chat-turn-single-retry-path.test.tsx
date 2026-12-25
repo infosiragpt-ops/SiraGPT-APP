@@ -606,25 +606,16 @@ describe('ChatProvider: one retry path per failed turn', () => {
     },
   )
 
-  it('keeps a newly attached draft file when GitHub resumes automatically', async () => {
+  it('a message that is sent takes only its own files, never those of the next one', async () => {
     await mount()
     const draft = { id: 'draft-upload', name: 'borrador.xlsx', uploading: true }
     await act(async () => { probe.ctx.setUploadedFiles([draft]) })
     await act(async () => {
-      await probe.ctx.addMessage('GitHub conectado. Retoma la tarea pendiente.', [], { ...CHAT }, false, 'text', {
-        idempotencyKey: 'github-handoff-resume', preserveComposerAttachments: true,
-      })
+      await probe.ctx.addMessage('GitHub conectado. Retoma la tarea pendiente.', [], { ...CHAT }, false, 'text')
     })
     expect(probe.ctx.uploadedFiles).toEqual([draft])
     expect(streamCalls).toHaveLength(1)
     expect(JSON.stringify(streamCalls[0].data)).not.toContain('draft-upload')
-  })
-
-  it('still clears submitted composer files for an ordinary user message', async () => {
-    await mount()
-    await act(async () => { probe.ctx.setUploadedFiles([{ id: 'draft-upload', name: 'borrador.xlsx' }]) })
-    await act(async () => { await probe.ctx.addMessage('Hola', [], { ...CHAT }, false, 'text') })
-    expect(probe.ctx.uploadedFiles).toEqual([])
   })
 
   it('protects an active tool turn against lease expiry before any token or transport error', async () => {
@@ -843,6 +834,24 @@ describe('ChatProvider: one retry path per failed turn', () => {
       expect(apiClientMock.generateAIStream).toHaveBeenCalledOnce()
       expect(pending.getTurn(CHAT.id, key, 'user-1')).toBeFalsy()
     })
+
+  it('a message that waited while another chat was open leaves with the model and effort it was written with', async () => {
+    const models = [{ name: 'deepseek-v4-flash', provider: 'DeepSeek', type: 'TEXT' }, { name: 'claude-opus-5', provider: 'Anthropic', type: 'TEXT' }]
+    apiClientMock.getAIModels = vi.fn(async () => ({ models }))
+    await mount()
+    const leave = async (written: object) => {
+      apiClientMock.generateAIStream.mockClear()
+      await act(async () => { await probe.ctx.addMessage('Resume el informe.', [], { ...CHAT }, false, undefined, { idempotencyKey: 'chat-send-waited', fromComposerQueue: true, ...written }) })
+      const { provider, model, reasoningEffort } = apiClientMock.generateAIStream.mock.calls[0][0]
+      return [provider, model, reasoningEffort]
+    }
+    const [, picked, effort] = await leave({})
+    expect(picked).toBe('deepseek-v4-flash')
+    expect(await leave({ model: 'claude-opus-5', effort: 'high' })).toEqual(['Anthropic', 'claude-opus-5', 'high'])
+    // The picker belongs to the chat on screen, and one that is no longer offered cannot answer.
+    expect(probe.ctx.selectedModel).toBe('deepseek-v4-flash')
+    expect(await leave({ model: 'retired', effort: 'high' })).toEqual(['DeepSeek', 'deepseek-v4-flash', effort])
+  })
 
   it.each(['exact', 'foreign-owner', 'foreign-chat', 'wrong-key', 'task', 'different-prompt', 'deleted', 'partial', 'failed', 'stopped', 'duplicate-answer'])(
     'only confirms a queued turn from its own persisted pair (%s)', async variant => {
@@ -1156,7 +1165,7 @@ describe('ChatProvider: one retry path per failed turn', () => {
       sendInFlightChatsRef: { current: new Set() }, pendingMsgQueueRef: { current: [] },
       activeQueueChatId: currentChat?.id ?? "temp-chat-reader", unboundComposerChatId: "temp-chat-reader", sendingChatId: null,
       isCurrentChatStreaming: false, isCurrentChatLocalJobBusy: false, isSending: false, isUploading: false,
-      activeComposerTools: () => false, textareaRef: { current: null }, inputRef: { current: "" }, uploadedFilesRef: { current: [] },
+      activeComposerTools: () => false, textareaRef: { current: null }, inputRef: { current: "" }, attachedFiles: () => [],
       codingQuote: { quote: null }, isWorkModeActive: false, isWebSearchActive: false, selectedMentionIds: [],
       composerSkills: { selectedNames: [] }, replyImageTarget: null, composerRevision, sameComposerRevision,
       captureAuthSession, isAuthSessionCurrent, setComputerTarget: vi.fn(), setSendingChatId: vi.fn(), setIsSending: vi.fn(),
@@ -1244,7 +1253,7 @@ describe('ChatProvider: one retry path per failed turn', () => {
       const key = 'chat-send-first'
       const request = Promise.withResolvers<any>()
       const pins = Promise.withResolvers<void>()
-      const onCreated = vi.fn()
+      const onCreated = vi.fn((id: string, _background?: boolean) => probe.ctx.draftFiles.move(temporaryChatId, id))
       const coding = scenario === 'coding'
       const created = { ...CHAT, id: 'real', userId: scenario === 'foreign-owner' ? 'user-2' : CHAT.userId }
       apiClientMock.createChat = vi.fn(() => request.promise)
@@ -1308,7 +1317,7 @@ describe('ChatProvider: one retry path per failed turn', () => {
       await mount()
       const temporaryChatId = 'temp-chat-picture'
       const request = Promise.withResolvers<any>()
-      const onCreated = vi.fn()
+      const onCreated = vi.fn((id: string, _background?: boolean) => probe.ctx.draftFiles.move(temporaryChatId, id))
       const created = { ...CHAT, id: 'real-picture' }
       apiClientMock.createChat = vi.fn(() => request.promise)
       await act(async () => { probe.ctx.setCurrentChat({ ...CHAT, id: temporaryChatId }) })

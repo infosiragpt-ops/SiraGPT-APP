@@ -58,15 +58,23 @@ function detectAdaptationFrame(text) {
   return null;
 }
 
+/** «vertical 9:16 (historia)» */
+function canvasName(target, language = 'en') {
+  const size = target.canvas ? `${target.canvas.width}:${target.canvas.height}` : target.frame;
+  const shape = { portrait: 'vertical', square: language === 'en' ? 'square' : 'cuadrado' }[target.orientation] || 'horizontal';
+  return `${shape} ${size}${target.deliverable ? ` (${target.deliverable})` : ''}`;
+}
+
+const FILLS_THE_CANVAS = 'Redistribute and resize the elements so the composition fills the whole new canvas naturally; do not stretch, crop or frame the original or leave side bars. Keep all text and logos at least 8% away from every edge.';
+
+/** What a change drawn on a new frame adds to its instruction. */
+const newCanvas = (target) => `Draw it on a ${canvasName(target)} canvas. ${FILLS_THE_CANVAS}`;
+
 /** Provider instruction for moving a finished design to another frame. */
 function adaptationPrompt(instruction, target, { language = 'es' } = {}) {
-  const size = target.canvas ? `${target.canvas.width}:${target.canvas.height}` : target.frame;
-  const en = language === 'en';
-  const shape = { portrait: 'vertical', square: en ? 'square' : 'cuadrado' }[target.orientation] || 'horizontal';
-  const what = target.deliverable ? ` (${target.deliverable})` : '';
-  return en
-    ? `${instruction}\n\nAdapt THIS SAME design to a ${shape} ${size} canvas${what}. It is the same piece: keep the brand, logo, every text word for word, products, objects, colors and style. Do not change the subject, invent content or remove elements. Redistribute and resize the elements so the composition fills the whole new canvas naturally; do not stretch, crop or frame the original or leave side bars. Keep all text and logos at least 8% away from every edge.`
-    : `${instruction}\n\nAdapta ESTE MISMO diseño a un lienzo ${shape} ${size}${what}. Es la misma pieza: conserva la marca, el logo, todos los textos palabra por palabra, los productos, objetos, colores y estilo. No cambies de tema, no inventes contenido ni quites elementos. Redistribuye y reescala los elementos para que la composición ocupe todo el lienzo nuevo con naturalidad; no estires, recortes ni enmarques el original, ni dejes franjas laterales. Mantén todos los textos y logos al menos a un 8% de cada borde.`;
+  return language === 'en'
+    ? `${instruction}\n\nAdapt THIS SAME design to a new canvas: ${canvasName(target)}. It is the same piece: except for what the request changes, keep the brand, logo, every text word for word, products, objects, colors and style. Do not change the subject, invent content or remove elements. ${FILLS_THE_CANVAS}`
+    : `${instruction}\n\nAdapta ESTE MISMO diseño a un lienzo ${canvasName(target, language)}. Es la misma pieza: salvo lo que el pedido cambia, conserva la marca, el logo, todos los textos palabra por palabra, los productos, objetos, colores y estilo. No cambies de tema, no inventes contenido ni quites elementos. Redistribuye y reescala los elementos para que la composición ocupe todo el lienzo nuevo con naturalidad; no estires, recortes ni enmarques el original, ni dejes franjas laterales. Mantén todos los textos y logos al menos a un 8% de cada borde.`;
 }
 
 // ── Continuation or new picture ───────────────────────────────────────────
@@ -128,4 +136,4 @@ function continuesRecentImage(text) {
 /** True for a picture described by itself, whatever picture the chat shows. */
 const describesNewPicture = (text) => pictureRequest(text).direct && !continuesRecentImage(text);
 
-module.exports = { detectPlatformCanvas, detectAdaptationFrame, adaptationPrompt, continuesRecentImage, describesNewPicture };
+module.exports = { detectPlatformCanvas, detectAdaptationFrame, adaptationPrompt, canvasName, newCanvas, continuesRecentImage, describesNewPicture };

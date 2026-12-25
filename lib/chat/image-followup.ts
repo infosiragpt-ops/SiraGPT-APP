@@ -72,6 +72,21 @@ export function asksAboutPicture(text: string): boolean {
   return !WRITES_ON_IT_RE.test(value) && (isImageAnalysisPrompt(text) || asksForWords(text) || turnsIntoText(text))
 }
 
+// «ordénalo de mayor a menor», «solo tres meses», «haz la sala más grande», «enero está mal: son 15», «que las barras sean moradas»
+const PIECE_CHANGE_RE = new RegExp([
+  "^(?:(?:ahora|pero|y|mejor|tambien)[\\s,]+)*(?:(?:ordena|muestra|separa|agrupa|filtra|invierte|agranda|achica|actualiza|renombra)(?:l[oae]s?)?|(?:traduce|suma|deja)l[oae]s?|(?:pon|deja) (?:el|la|los|las|solo)|solo|en(?! (?:que|cual|cuanto)))\\b",
+  "^haz (?:el|la|los|las) .*\\b(?:mas|menos|en|con|sin)\\b",
+  "\\bestan? mal\\b",
+  "^(?:(?:ahora|pero|y|quiero|quisiera|prefiero|necesito)\\s+)*que (?!me\\b|nos\\b).{0,40}?\\b(?:sea|tenga|diga|lleve|este|salga|muestre|aparezca|sume|calcule|incluya|guarde|quede)n?\\b",
+].join("|"))
+
+/** «cámbiale el color», «agrega abril con 30»: a change of the chart, plan or app in view. */
+export function ordersChange(text: string): boolean {
+  const value = plainOrder(normalize(text))
+  return !asks(value, text) && !OTHER_DELIVERABLE_RE.test(value) && !NEW_THING_RE.test(value)
+    && (EDIT_LEAD_RE.test(value) || PIECE_CHANGE_RE.test(value) || saysHowItShouldBe(text))
+}
+
 export function isImageEditFollowup(text: string): boolean {
   const value = plainOrder(normalize(text))
   if (!value || value.split(" ").length > 40) return false

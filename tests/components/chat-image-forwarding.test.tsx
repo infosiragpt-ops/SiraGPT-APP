@@ -8,7 +8,7 @@ import { ImageReplyBanner, type ComposerImageReplyTarget } from "@/components/ch
 import { dispatchImageForward, type ImageForwardEventDetail } from "@/lib/chat/image-actions"
 import { agentsHomeHref, conversationIdFromLocation } from "@/lib/agents-home-path"
 import { invalidateAuthSession } from "@/lib/authenticated-fetch"
-import { createUploadNavigation } from "@/hooks/use-composer-uploads"
+import { createUploadNavigation, useDraftFiles } from "@/hooks/use-composer-uploads"
 import { useChatDraft } from "@/hooks/use-chat-draft"
 import { useImageForward } from "@/hooks/use-image-forward"
 
@@ -57,11 +57,14 @@ function setup(streaming: string[] = []) {
   let complete: () => void
   let switchProfile: () => void
   let busy: () => void
+  let answer: () => void
   function Workbench() {
     const [user, setUser] = React.useState({ id: owner })
     const [chat, setChat] = React.useState<typeof chats[number] | null>(chats[0])
     const [reply, setReply] = React.useState<ComposerImageReplyTarget | null>(null)
-    const [files, setFiles] = React.useState<any[]>([])
+    const openChat = React.useRef<string | null>(null)
+    openChat.current = chat?.id ?? null
+    const { uploadedFiles: files, setUploadedFiles: attach } = useDraftFiles(user.id, openChat)
     const textareaRef = React.useRef<HTMLTextAreaElement>(null)
     const consumedUrlChatIdRef = React.useRef<string | null>("A")
     const pendingUrlChatIdRef = React.useRef<string | null>(null)
@@ -88,7 +91,8 @@ function setup(streaming: string[] = []) {
       navigation.cancel()
       setChat(chats.find(row => row.id === dest) ?? null)
     }
-    busy = () => setFiles([{ id: "other-file" }])
+    busy = () => attach([{ id: "other-file" }])
+    answer = () => setReply({ fileId: "other", url: "/other.png", name: "Otra.png", intent: "edit" } as ComposerImageReplyTarget)
     switchProfile = () => setUser({ id: "peer" })
     snapshot = (queued?: object) => attachments({ repliedPictureFile, queuedReplyTarget, queuedSend: queued, replyImageTarget: reply, targetVideoDurationSeconds: null, filesToSend: files })
     const control = useImageForward(options(host))
@@ -103,6 +107,7 @@ function setup(streaming: string[] = []) {
   return {
     open: (id: string) => act(() => open(id)), confirm: () => act(() => complete()),
     switchProfile: () => act(() => switchProfile()), busy: () => act(() => busy()),
+    answer: () => act(() => answer()),
     id: () => screen.getByTestId("destination").textContent,
     banner: () => screen.queryByTestId("composer-image-reply-banner"),
     files: (queued?: object) => snapshot(queued), unmount,
@@ -175,7 +180,7 @@ it.each(["different chat", "return to B", "session", "profile", "unmount", "new 
   },
 )
 
-it("dismisses stale pickers and refuses to discard existing selections", () => {
+it("dismisses stale pickers and never discards what the message being written has", () => {
   const ui = setup()
   call("pick-chat")
   expect(screen.getByRole("dialog")).toBeTruthy()
@@ -185,9 +190,16 @@ it("dismisses stale pickers and refuses to discard existing selections", () => {
   call("new-chat", { chatId: "C" })
   call("new-chat", { fileId: undefined })
   ui.busy()
+  ui.answer()
   call("new-chat")
   expect(ui.id()).toBe("A")
-  expect(ui.banner()).toBeNull()
+  expect(ui.files().imageEditTarget.fileId).toBe("other")
+  fireEvent.click(screen.getByRole("button", { name: "Cancelar respuesta a imagen" }))
+  // Its files wait in their chat.
+  call("new-chat")
+  expect(ui.id()).toBe("new")
+  expect(ui.files().filesToSend.map((f: any) => f.id)).toEqual(["sun"])
+  ui.open("A")
   expect(ui.files().filesToSend.map((f: any) => f.id)).toEqual(["other-file"])
   ui.untouched()
 })

@@ -37,6 +37,8 @@
  *   GET  /workspace/file?project&path          → read a text file (cap 200k)
  *   GET  /workspace/file-binary?project&path   → read binary as base64 (cap 6MB)
  *   POST /workspace/exec  { project, cmd[], timeoutMs } → allowlisted exec
+ *   GET  /workspace/engine?project             → WebSocket to the project's
+ *                   workspace agent (files and processes for the coding engine).
  *   POST /workspace/export { project }                  → mirror source to
  *                   EXPORT_DIR/<project> (host bind-mount) — hybrid "to disk".
  * The dev server itself is reachable on DEV_PORT (published in compose).
@@ -64,6 +66,7 @@ const {
   sanitizeProjectId,
   editorSearchPlan,
   createWorkspaceMutationGuard,
+  createEngineBridge,
   sanitizeRunId,
   resolveProjectRelPath,
   migrateLegacyViteProxyConfig,
@@ -103,6 +106,7 @@ const WORKTREES_DIR = process.env.RUNNER_WORKTREES_DIR || `${WORKDIR}/worktrees`
 const EXPORT_DIR = process.env.EXPORT_DIR || "/export";
 const CONTROL_TOKEN = controlTokenForEnv(process.env);
 const FS_HELPER_PATH = process.env.CODE_RUNNER_FS_HELPER_PATH || "/opt/code-runner/code-runner-fs-helper.js";
+const WORKSPACE_AGENT_PATH = process.env.CODE_RUNNER_WORKSPACE_AGENT_PATH || "/opt/code-runner/code-runner-workspace-agent.js";
 const TRUSTED_CANARY_RUN_RE = /^canary-[A-Za-z0-9_-]{1,72}-(?:a|b)$/;
 
 function envEnabled(value) {
@@ -196,15 +200,17 @@ for (const tool of REQUIRED_SANDBOX_TOOLS) {
 if (typeof fsConstants.O_NOFOLLOW !== "number") {
   throw new Error("code-runner requires filesystem O_NOFOLLOW support");
 }
-const fsHelperStat = lstatSync(FS_HELPER_PATH);
-if (
-  !fsHelperStat.isFile()
-  || fsHelperStat.isSymbolicLink()
-  || fsHelperStat.uid !== 0
-  || (fsHelperStat.mode & 0o022) !== 0
-) {
+function isTrustedScript(path) {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  return Boolean(st) && st.isFile() && !st.isSymbolicLink() && st.uid === 0 && (st.mode & 0o022) === 0;
+}
+if (!isTrustedScript(FS_HELPER_PATH)) {
   throw new Error("code-runner filesystem helper must be a root-owned, non-writable regular file");
 }
+// This script is bind-mounted, the agent is baked into the image. With an
+// older image the runner keeps working and only refuses engine connections.
+const WORKSPACE_AGENT_READY = isTrustedScript(WORKSPACE_AGENT_PATH);
+if (!WORKSPACE_AGENT_READY) console.warn(`[code-runner] coding engine unavailable: no trusted agent at ${WORKSPACE_AGENT_PATH}`);
 const { migrateOwnershipTree, sealWorkspaceRoot } = require(FS_HELPER_PATH);
 if (typeof migrateOwnershipTree !== "function" || typeof sealWorkspaceRoot !== "function") {
   throw new Error("code-runner filesystem helper is missing ownership safeguards");
@@ -621,8 +627,8 @@ async function callFilesystemHelperUnserialized(
   const stderrPromise = collectOutput(proc.stderr, 2_000);
   if (input != null) {
     try {
-      proc.stdin.write(input);
-      proc.stdin.end();
+      settle(proc.stdin.write(input));
+      settle(proc.stdin.end());
     } catch {
       killGroup(proc);
     }
@@ -1260,10 +1266,50 @@ setInterval(() => {
   }
 }, 60_000);
 
+// A write to a process that has just ended rejects with EPIPE, and an unhandled
+// rejection would end this server and every preview with it.
+function settle(result) {
+  if (result && typeof result.then === "function") result.then(undefined, () => {});
+}
+
+function startWorkspaceAgent(id) {
+  const { dir, identity } = ensureProjectDirectory(id);
+  // Engine files (command output, plans) live in the project's cache volume:
+  // the runner's home is a small tmpfs shared by every project.
+  const home = `${runtimePathsFor(id, identity).cache}/engine`;
+  ensureOwnedDir(home, identity);
+  const proc = spawnSandboxed(id, ["node", WORKSPACE_AGENT_PATH], {
+    cwd: dir,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "inherit",
+    env: { CODE_RUNNER_ENGINE_HOME: home },
+  });
+  return {
+    stdout: proc.stdout,
+    exited: proc.exited,
+    write(data) {
+      settle(proc.stdin.write(data));
+      settle(proc.stdin.flush());
+    },
+    end: () => settle(proc.stdin.end()),
+    kill(signal) {
+      try { process.kill(-proc.pid, signal); } catch { /* already gone */ }
+    },
+  };
+}
+
+const engineBridge = createEngineBridge({
+  startAgent: startWorkspaceAgent,
+  // An open coding session is activity: its preview must not be reaped.
+  onActivity: (id) => devPool.touch(devKeyOf(id)),
+});
+
 Bun.serve({
   port: CTRL_PORT,
   hostname: "0.0.0.0",
-  async fetch(req) {
+  websocket: { ...engineBridge.websocket, maxPayloadLength: 32 * 1024 * 1024 },
+  async fetch(req, server) {
     const url = new URL(req.url);
 
     if (url.pathname === "/health") {
@@ -1568,6 +1614,17 @@ Bun.serve({
       } catch (error) {
         return Response.json({ ok: false, error: error.code || "filesystem_operation_failed" }, { status: error.code === "file_busy" ? 409 : 500 });
       }
+    }
+
+    if (url.pathname === "/workspace/engine" && req.method === "GET") {
+      const id = sanitizeProjectId(url.searchParams.get("project"));
+      if (!id) return Response.json({ ok: false, error: "invalid_project" }, { status: 400 });
+      if (!WORKSPACE_AGENT_READY) return Response.json({ ok: false, error: "engine_unavailable" }, { status: 404 });
+      if (!existsSync(projectDirOf(id))) return Response.json({ ok: false, error: "project_not_found" }, { status: 404 });
+      const refusal = engineBridge.refusal(id);
+      if (refusal) return Response.json({ ok: false, error: refusal }, { status: 429 });
+      if (server.upgrade(req, { data: { project: id } })) return undefined;
+      return Response.json({ ok: false, error: "upgrade_required" }, { status: 426 });
     }
 
     if (url.pathname === "/workspace/export" && req.method === "POST") {

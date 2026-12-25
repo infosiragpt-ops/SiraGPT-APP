@@ -38,7 +38,7 @@ function fixture(kind: 'word' | 'excel' = 'word') {
     wordHydrationChatRef: { current: null }, wordHydrationRef: { current: null },
     isWordConnectorActive: true,
     setShowAudioPanel: vi.fn(), setDocumentPreviewUrl: vi.fn(), setSplitViewContent: vi.fn(), setSelectedWordText: vi.fn(),
-    isGeneratingImageRef: { current: false }, isGeneratingVoiceRef: { current: false }, isGeneratingMusicRef: { current: false },
+    isGeneratingVoiceRef: { current: false }, isGeneratingMusicRef: { current: false },
     isGeneratingVideoRef: { current: false }, isVideoGenerationActiveRef: { current: false }, isWebSearchActiveRef: { current: false },
     closeAllToolsAndConnectors: vi.fn(), setIsWordConnectorActive: vi.fn(), setIsExcelConnectorActive: vi.fn(), devLog: vi.fn(),
     setTimeout, clearTimeout,

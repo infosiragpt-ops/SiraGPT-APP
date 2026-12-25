@@ -2923,7 +2923,7 @@ Pedido de Jorge: «la transcripción debe ser profesional y muy avanzada… vide
     - El aparcado por despliegue conserva la marca de reintento.
     - La recuperación de 60 s no espera al barrido de entregas (`createRecoveryTick`), y el barrido salta las entregas en curso.
 - **Pendiente (decisión de Luis)**: financiar un STT de nube de formato largo (ElevenLabs Scribe v2 —clave ya en prod— / Groq / xAI) y aprobar el envío de audio; presupuesto de CPU/RAM y egress a HuggingFace para el modelo turbo local; confirmar que el compose vivo usa `env_file`; mostrar velocidad/ETA de subida en el chip (UI lock).
-- Tests (registrados): `media-transcription-partial`, `media-followup-context`, `transcribe-url-durable`, `media-delivery-store`, `media-delivery`, `media-delivery-integration`, `media-transcript-format`, `media-transcript-store`, `media-transcript-cleanup`, `media-transcript-artifacts`, `local-whisper-args`, `audio-transcriber-{language,segmentation,segment-ladder,rate-limit}`, `xai-audio-multipart`, más casos en `media-batch`, `chunked-upload-store`, `files-chunked-upload-route`, `upload-static-access`; frontend `tests/lib/composer-media-understanding.test.ts`, `chunked-upload-resumable`, `file-processing-status-media`, `chat-media-understanding-routing-source`, `chat-upload-leave-guard-source`. Envs en `docs/ENV_VARIABLES.md`.
+- Tests (registrados): `media-transcription-partial`, `media-followup-context`, `transcribe-url-durable`, `media-delivery-store`, `media-delivery`, `media-delivery-integration`, `media-transcript-format`, `media-transcript-store`, `media-transcript-cleanup`, `media-transcript-artifacts`, `local-whisper-args`, `audio-transcriber-{language,segmentation,segment-ladder,rate-limit}`, `xai-audio-multipart`, más casos en `media-batch`, `chunked-upload-store`, `files-chunked-upload-route`, `upload-static-access`; frontend `tests/lib/composer-media-understanding.test.ts`, `chunked-upload-resumable`, `file-processing-status-media`, `chat-media-understanding-routing-source`, `draft-files`. Envs en `docs/ENV_VARIABLES.md`.
 
 ## Transcripción que nunca falla — audio, video y texto borroso (added 2026-10-16)
 
@@ -2961,6 +2961,17 @@ Reporte de Luis: «quiero que sea rectángulo par aportada de Facebook» tras un
 - **Chat sin herramienta** (`lib/chat/image-followup.ts`): un pedido claro de edición justo después de una respuesta con imagen va a esa imagen; lo demás sigue en el chat.
 - Tests: `backend/tests/image-turn-intent.test.js`, `image-generation-workflow.test.js` (la frase literal por las tres vías), `tests/lib/image-followup.test.ts`, `tests/components/image-{viewer,workspace}.test.tsx`.
 
+### Una edición del visor se ve en el chat al instante (added 2026-12-24)
+Reporte de Luis: envió «las zapatillas de color morado» desde el visor y nada mostró su pedido ni la imagen en camino.
+- El visor no genera: `ImageWorkspace` entrega un `PictureEdit` a `onDraw`, y el chat (`drawEdit`) cierra el visor y
+  muestra al instante el pedido y la tarjeta «Editando» sobre la imagen de origen, con Detener y reintento. Solo
+  comentar, anotar sin texto y cambiar píxeles exactos se guardan dentro del visor.
+- `words` es lo que la persona pidió («Quita el fondo», «Aplica mi comentario: «…».»); el prompt lleva además la zona
+  marcada. Viaja como `userText`, y es lo que queda guardado en el chat.
+- Desde la Biblioteca se abre el chat de la imagen y la edición empieza cuando ya se ven sus mensajes
+  (`lib/chat/pending-picture-edit.ts`); antes quedaría en medio de la conversación.
+- Test de navegador en el gate, con todas las herramientas: `e2e/chat-picture-editor.spec.ts`.
+
 ## Imágenes solo por texto (added 2026-12-24)
 
 Pedido de Luis tras «de la imagen qie te di cual es la respuesta correcta?» y «crea un excelente que pueda medir mis
@@ -2972,9 +2983,9 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
 - **Navegador**: `handleSend` lee el turno con `lib/chat/picture-intent.ts` (`POST /api/ai/intent/picture`; Detener ya
   funciona y se ve la señal de pensar). `draw`/`edit` → `/api/ai/generate-image`; `about`/`both`/`words` → `/generate`
   con `pictureIntent`. `Regenerar` y un mensaje en cola de un chat cerrado (`pictureIntent: 'ask'`) los pregunta el
-  servidor. Solo dibuja lo que se leyó ahí. Reintentar una imagen que falló repite el mismo pedido (`imageRequest`).
-  Detener corta también el dibujo en el servidor (`streamId`, `/stop-stream` con scope `image`), y un mensaje que no
-  llegó a salir vuelve al compositor. Una respuesta a una imagen en cola recuerda a cuál y espera a que se abra su chat.
+  servidor. Solo dibuja lo que se leyó ahí, como una tarea del chat (ver «Las imágenes, también en la nube»). Un mensaje
+  que no llegó a salir vuelve al compositor. Una respuesta a una imagen en cola recuerda a cuál y espera a que se abra
+  su chat.
 - **La imagen de la que se habla** (`media/chat-pictures.js`): la respondida, la adjunta o la última de los 6 mensajes
   anteriores, enviada o dibujada (también dentro de una respuesta: `artifact:<id>`), solo del dueño del chat. Viaja con
   el mensaje para que el modelo la vea y nunca se guarda como adjunto de la pregunta; a un modelo que no ve imágenes se
@@ -3002,6 +3013,27 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
   `image-generation-workflow` e `image-chat-routing`, `tests/lib/{picture-intent,image-followup}.test.ts`,
   `tests/{direct-image-and-clarify,document-sandbox-client}.test.ts`.
 
+## Un video sigue en la nube (added 2026-12-24)
+
+Pedido de Luis: «absolutamente todas las tareas se deben trabajar en la nube». Un video se creaba y se cobraba, pero su
+chat solo se enteraba si alguien tenía la página abierta; un reinicio (cada publicación) lo perdía y la página lo
+cancelaba a los 8 minutos.
+- **`backend/src/services/media/video-operations.js`**: los videos que el servidor está haciendo y su línea en el chat.
+  `saveVideoLine` la pone al día (el pedido del proveedor mientras se hace, y cómo terminó) y puede llamarla cualquiera:
+  no hace nada si la línea aún no existe, ya dice lo mismo o ya terminó. El primer final es el que queda. Ningún texto
+  final es más corto que «Creando video: «…»»: la página conserva su copia de un chat si tiene más texto que la del
+  servidor.
+- **`routes/video.js`**: `endVideo` es el único que termina un video (listo, fallido, detenido) y lo escribe en el chat,
+  haya o no una página abierta. Tras un reinicio, `findOperation` lo recupera de su línea: si el archivo está, lo muestra;
+  si el proveedor lo tiene, `resumeVideo` sigue el MISMO pedido, sin pagar otro; si no, lo dice. Un video largo (varias
+  escenas) no se retoma. «Detener» pide también al proveedor que lo descarte. Un chat copiado muestra el video del
+  original cuando está listo; nunca lo sigue ni lo detiene.
+- `routes/ai.js` `/video-status` y `/video-cancel` solo preguntan al servicio de video (`?chatId=` para encontrarlo tras un
+  reinicio).
+- **Página** (`lib/chat/running-videos.ts`, `pollVideoStatus`): al volver a un chat se sigue su video; un corte de red o una
+  espera larga nunca lo marcan como fallido; el final no saca a la persona de otro chat, y «Detener» sigue disponible.
+- Tests: `backend/tests/video-ends-in-chat.test.js`, `tests/lib/chat-video-cloud.test.tsx`.
+
 ## Mensajes normales después de un archivo (added 2026-12-24)
 
 Tras generar un archivo, o con un documento adjunto, 78 de 79 mensajes normales («hazme un chiste», «crea una
@@ -3013,11 +3045,30 @@ primera orden del mensaje:
   responden en el chat aunque salgan del documento. Un verbo contado («qué cambió», «quién crea») no es una orden.
 - Tests: `backend/tests/agent-runner-file-work.test.js`.
 
+### Un pedido sobre una imagen se cumple entero (added 2026-12-24)
+
+Captura de Luis: «quiero que estas zapatillas estén en 3d» devolvió casi la misma foto. El modelo de imagen recibía esas
+palabras solas.
+- **Quién redacta el cambio** (`media/picture-instruction.js`): el modelo del chat mira la imagen, el pedido, la zona
+  marcada, el formato nuevo y los pedidos anteriores, y escribe qué se tiene que ver. Una petición al modelo elegido (15 s,
+  sin razonar); si solo lee texto, mira otro que vea (`pictureReader` en `routes/ai.js`). El navegador manda ese modelo en
+  `chatProvider`/`chatModel`; el que dibuja sigue sin elegirse. Las palabras de la persona van siempre al final.
+- **Comprobación**: ese modelo compara el original con el resultado. Si el cambio no está, se dibuja una vez más desde el
+  original diciendo qué falta, solo si queda tiempo; si el segundo intento falla, se entrega el primero. No se comprueba
+  una zona marcada, varias imágenes a la vez ni un fondo transparente.
+- **Sin respuesta** deciden las reglas: `wholeLook` (`agents/image-directive.js`) describe un estilo pedido para toda la
+  imagen (3D, anime, acuarela, realista…), nunca una parte, lo que la imagen ya es ni lo que no se quiere.
+- **Formato y algo más** («hazla vertical y en 3d»): solo el formato solo (`detectFrameOnly`) protege cada píxel; con otro
+  cambio se dibuja de nuevo en el lienzo pedido. «Quita el fondo y ponlas en una playa» es otro fondo, no uno
+  transparente (`media/image-cutout.js`).
+- Tests: `backend/tests/picture-instruction.test.js`, casos en `image-generation-workflow`, `image-reframe`,
+  `image-cutout`, `image-directive`.
+
 ## Escribir sin demora en un chat largo (added 2026-12-24)
 
 Cada tecla volvía a calcular el estilo de toda la conversación: 9,3 s en el motor de Safari y 0,7 s en Chrome lento con
 159 fórmulas; ahora 29 y 94 ms. Las causas, para no repetirlas al tocar `/agentes`:
-- `body:has(…)` o `:has()` en un contenedor de la conversación: `WorkspaceBodyMark` marca el `<body>` en su lugar.
+- `body:has(…)` o `:has()` en un contenedor de la conversación: la barra lateral lleva sus propias clases.
 - `:not(:where(.not-prose *))` busca hacia arriba desde cada elemento de una respuesta. La app no usa `not-prose`;
   `tailwind.config.js` genera la tipografía sin esa búsqueda.
 - Una variable heredada que cambia al escribir. `--chat-composer-height` se escribe en su único lector y se declara con
@@ -3063,6 +3114,143 @@ documento con el modelo seleccionado…».
 - Tests: `backend/tests/{agent-task-gpt6-tools,docx-engine-cover-add,docx-engine-cover-review,docx-engine-text-tools-review,docx-engine-chat-models}.test.js`,
   casos en `openai-sampling-params`, `agent-runner-create-routing`, `agent-runner-office-delivery` y
   `tests/document-sandbox-client.test.ts`.
+
+## Ningún código ajeno corre en el servidor (added 2026-12-24)
+
+El contenedor de la API guarda las claves de los proveedores, la base de datos y los archivos de todos. El código que
+escribe una persona o un modelo corre en el sandbox aislado o no corre:
+- `agents/code-sandbox.js` `run()` es la única puerta (gráficas, cálculos, tests, agentes de código): en producción va a
+  `runIsolated`; el runner del host queda para desarrollo. Mismo interruptor de siempre (`SIRAGPT_CODE_SANDBOX`). No
+  lanzar `python`/`node`/`bash` con código ajeno por otra vía.
+- `host_bash`, `host_file`, `clone_project`, `list_dir`, `glob_files` y `code_grep` no se ofrecen en producción a nadie
+  (chat, subagentes, tareas programadas): `chat-tool-policy.offeredTools`. Un repositorio se trabaja con `project_*`.
+- La compilación de un proyecto (`hosting/build.service.js`), el shell de `sira-code` y el backend `local` del router de
+  sandbox responden con un error claro en producción. `/api/compute`, que nadie usaba, se retiró.
+- **Gráficas con Python** (`viz-generator.js`): la figura se lee del archivo que guardó el script. Si falla, el mismo
+  modelo lo corrige una vez con el error; si vuelve a fallar, el turno lo dice (`E_RENDER`), nunca una tarjeta vacía.
+- Tests: `backend/tests/{server-runs-no-foreign-code,viz-figure}.test.js`.
+
+## Pantalla de /agentes minimalista y uniforme (added 2026-12-24)
+
+Pedidos de Luis: «Chat agéntico | Coding» arriba a la izquierda, en la fila de «Contraer barra lateral»; nada en el centro
+de la página; sin memoria en la interfaz; un solo navegador; «deja todo uniforme» entre los dos modos, con el aspecto de
+la portada de Coding como referencia. Sustituye al lockup «SiraGPT» del sidebar (2026-10-01), a la memoria del «+»
+(2026-09-30), al botón de la computadora y al menú propio de Coding.
+- **Modo** (`components/chat/workspace-modes.tsx`, `lib/chat/workspace-mode-sync.ts`): dos íconos a la derecha de
+  «Contraer». La cabecera del chat los muestra a la izquierda solo con el sidebar cerrado: un único par en la página. En
+  otra página ninguno está marcado y un clic pide el modo y vuelve a la conversación abierta o a un chat nuevo. «Nuevo
+  agente» conserva el modo abierto.
+- **Un menú** para los dos modos (`app-sidebar.tsx`): filas de 32 px a 13 px, encabezados de 11,5 px, chats sin ícono ni
+  hora (la fecha va en el `title`), estado al final de la fila, herramientas de sección al pasar el mouse (siempre visibles
+  al tocar). Los proyectos de Coding salen en «Carpetas».
+- **Una portada**: mismo título, cuadro y fila de botones, en la misma posición. En Coding el primer botón es el proyecto
+  (`components/chat/coding-project-picker.tsx`). La fila reserva su alto en paneles angostos para que nada se mueva al
+  cambiar de modo; lo mide `e2e/chat-composer-stable-size.spec.ts`.
+- **Un navegador** (`components/chat/browser-views.tsx`): el globo (`chat-browser-button`) lo abre y lo cierra. Un solo
+  selector con las vistas del proyecto, de lectura e interactiva (`BrowserView = "project" | "reader" | "interactive"`).
+  El escritorio, los archivos y la terminal de la nube siguen en su menú ⋮.
+- **Memoria**: fuera del chat (cerebro de la cabecera, «+ → Memoria», «Recordar»). Sigue en Ajustes → Memoria, en las
+  aprobaciones y en el panel de fuentes; para guardar algo se escribe en el chat.
+- `components/chat/workspace.css` es monocromo y mucho más corto. Nada de `:has()` sobre un contenedor de la
+  conversación (ver «Escribir sin demora en un chat largo»).
+
+## Documentos nuevos en la nube (added 2026-12-24)
+
+Pedido de Luis: «absolutamente todas las tareas se deben trabajar en la nube». Antes, cerrar o recargar la página mientras
+se creaba un Word, Excel o PowerPoint cortaba el trabajo y el pedido se perdía.
+- **El pedido se guarda primero** (`backend/src/services/document-creation-turn.js`): `POST /api/doc/generate` con
+  `streamId` reserva el chat con la misma reserva que una edición (`document-editor/document-turn.js`, origen
+  `doc.generate`; fila de la pregunta `deu…`, respuesta `dea…`). Cerrar el socket ya no corta nada: solo lo cortan
+  «Detener», el límite de 10 min o un reinicio, y siempre queda UNA respuesta en el chat. Un pedido sin `streamId` (una
+  pestaña vieja) sigue atado a su página.
+- **Un documento a la vez por chat**: otro pedido recibe 409 `DOCUMENT_EDIT_BUSY` con el motivo en palabras y puede
+  repetirse después con la misma clave.
+- **Detener** va por `/api/ai/stop-stream` con `scope: 'document'`, contesta y libera el chat al instante. La página lo
+  repite si llegó antes que el pedido (`apiClient.stopDocument`).
+- **Reinicio del servidor**: `document_turns_close` escribe «Se interrumpió la creación…» o «Se interrumpió la edición…» en
+  cada chat y lo deja libre. El trabajo no se retoma solo.
+- **La página** (`lib/document-stream.ts`): tras un corte lee `/api/doc/receipt` (202 con los pasos) sin volver a pedir;
+  aguanta unos 12 min sin red contando lecturas, no el reloj. Tras recargar lo sigue `use-document-editor-chat` (`creates`).
+- `lib/message-preservation.ts`: una respuesta guardada con `documentResult` gana siempre al aviso local de conexión
+  perdida, aunque el aviso sea más largo.
+- Tests: `backend/tests/document-creation-cloud.test.js`, `e2e/document-creation-cloud.spec.ts` (recarga, corte y Detener en
+  un navegador real, en la puerta de CI) y casos nuevos en `tests/lib/document-stream.test.ts`,
+  `document-edit-stream.test.ts` y `turn-review.test.ts`.
+
+## Punto rojo solo cuando la tarea falló (added 2026-12-24)
+
+Los chats «Hola» y «Crea una interfaz…» tenían el punto rojo de «Tarea con error» con su respuesta ya escrita: el bucle
+agéntico se había detenido sin respuesta, la escribió el stream normal, y el mensaje conservaba el fallo del primer intento.
+- `agentic-chat-stream` no anuncia el final de un turno cuya respuesta se descarta: devuelve `closeRun(answered)` y la ruta
+  (`closeAgentRun` en `routes/ai.js`) lo cierra una vez, como completado si otra respuesta lo reemplazó y como fallo si no.
+- Una transcripción en segundo plano o la conexión de GitHub no son un fallo (`isHandedOffAgentStopReason`,
+  `lib/chat/agent-outcome.ts`, también para mensajes ya guardados). Un motivo desconocido sigue siendo un fallo.
+- Abrir el chat quita su punto rojo y no vuelve al recargar (`sira:read-failures`).
+- Tests: `backend/tests/agent-run-outcome-http.test.js` (ruta real), `tests/chat-work-status.test.ts`,
+  `e2e/chat-failure-dot.spec.ts` (en la puerta de CI).
+
+## Coding trabaja con el motor de opencode (added 2026-12-25)
+
+Pedido de Luis: «todo el motor de codigo de https://github.com/anomalyco/opencode colocalo en https://siragpt.com/agentes».
+En Coding, cada turno de un chat con proyecto lo hace el motor de opencode (MIT, `@opencode/sdk` 2.6.7 fijado) con el modelo
+que eligió el usuario. No se copió su código fuente ni su interfaz. Guía completa: `docs/operations/CODING_ENGINE.md`.
+- **Tres piezas**: el motor es UN proceso hijo del backend, sin credenciales, puertos ni disco
+  (`backend/engines/opencode/`, empaquetado al construir la imagen); `backend/src/services/codex/engine/` le da el modelo,
+  los permisos y la conexión; `scripts/code-runner-workspace-agent.js` es su mano en el ejecutor, con el uid del proyecto.
+- **Entrada**: `agentic-chat-stream` llama a `runCodingTurn` (`engine/turn.js`) en vez de `reactAgent.run`; recibe y responde
+  lo mismo. `null` = no se pudo usar y no se hizo nada: sigue el bucle de antes (modelo sin herramientas nativas, contexto
+  menor de 60k, imagen sin el paquete, ejecutor viejo). Cuando ya empezó, nunca se vuelve a empezar: se dice qué pasó.
+- **Permisos**: el motor pregunta antes de cada herramienta y `engine/actions.js` lo convierte en la herramienta del chat
+  (`project_read`, `project_edit`, `project_exec`…), una a la vez, con su permiso y su fila. En Protegido se escribe
+  exactamente lo que el usuario leyó. Los secretos del proyecto no se leen ni se escriben.
+- **Respuesta honesta** (`engine/finish-check.js`): lo que la respuesta afirma (pruebas, build, cambios, PR) debe constar en
+  una acción posterior al último cambio; si no, vuelve al motor. Una pregunta suya sale como opciones del chat.
+- **Memoria**: `<UPLOAD_DIR>/.coding-engine/<proyecto>/`; la borra un trabajo diario cuando el proyecto ya no existe o pasó un
+  mes sin uso. Si el usuario edita o repite un mensaje, empieza otra sesión.
+- **En Coding todo mensaje es para el proyecto** (`agents/software-build-intent.js` y su gemelo `lib/software-build-intent.ts`,
+  opción `coding`), salvo saludos, crear imagen/video/audio, un documento propio o el trabajo sobre un archivo adjunto.
+  «sí», «dale» u «ok» contestan lo que preguntó el motor (`isAnswer`), no son un saludo. En «Solo lectura» o ⚡ se responde
+  sin herramientas, y una orden clara sobre el proyecto avisa (409 `coding_tools_disabled`).
+- **Cambiar la versión**: siempre exacta (`src/sdk.mjs` importa dos archivos internos del paquete) y revisar
+  `src/settings.mjs`, que es una lista de permitidos.
+- Tests: `backend/tests/coding-engine-{parts,gateway,process,turn}.test.js` (sin el paquete) y
+  `backend/engines/opencode/test/` (el motor real, trabajo «Coding engine» de CI).
+
+## Una respuesta en marcha se ve desde cualquier página (added 2026-12-25)
+
+La respuesta ya seguía sin la página; al recargar o abrir el chat en otro aparato solo se veía un aviso.
+- **Servidor**: `ai/live-turns.js` guarda en memoria, por persona y chat, el pedido, los pasos y el texto de cada respuesta
+  en curso (`openLiveTurn` / `findLiveTurn`); `res.write` de `/generate` lo anota aunque su página se haya ido.
+  `GET /api/chats/:id` la devuelve en `live`, con los archivos de la pregunta.
+- **Página**: `selectChat` la muestra con `addMessage({ follow: live })`: sigue el stream desde el principio
+  (`X-Stream-View: arrive` en `GET /generate/replay`, o en el POST con cursor en Coding), con Detener, y nunca vuelve a pedirla.
+- **Respuestas de más de 30 s**: el stream se cerraba sin `[DONE]` y la página se reconectaba. El cierre va una sola vez, al final.
+- Los diálogos del menú (Ajustes, búsqueda, carpetas) están fuera de `<Sidebar>`: en un teléfono con el menú cerrado no se abrían.
+- Un reinicio del servidor pierde la respuesta en marcha.
+- Tests: `backend/tests/ai-generate-live-http.test.js`, `e2e/chat-direct-receipt.spec.ts` (en el CI),
+  `tests/lib/api-ai-stream-retry-policy.test.ts`.
+
+## Los mensajes en cola salen con la página cerrada (added 2026-12-25)
+
+Un mensaje escrito mientras el chat trabaja esperaba en la página: al cerrarla no salía, y al recargar quedaba en pausa.
+- **`lib/chat/turn-request.ts`**: una sola forma de armar la petición de un mensaje (`composeTurn`), para el que sale ahora, el
+  de la cola y el que espera en la nube (`waitingTurn`). `sealGenerateRequest` (`lib/api.ts`) añade lo mismo a los tres.
+- **`PUT /api/chats/:id/queue`** (`services/chat-queue.js`): el navegador (`holder`) entrega TODOS los que tiene esperando
+  (`turns`); los que ya no están en la lista no salen. Con `sending` toma uno para enviarlo él, y con `keys` solo pregunta.
+  Responde `held` (saldrán de aquí), `left` (`running | done | failed`) y `busy` (algo trabaja en el chat, también desde otro
+  aparato).
+- **Quién envía**: la página abierta, en cuanto el chat queda libre. Sin página, el servidor tras 15 s libre, en orden y de uno
+  en uno, con una petición a su propia ruta (`/api/ai/generate` o `/api/doc/generate`) con las cabeceras de quien lo escribió:
+  misma sesión, mismos permisos, mismos límites. La clave de cada mensaje impide que salga dos veces.
+- **Si uno falla**, los siguientes esperan a la persona. También si cambió sus permisos después de escribirlo.
+- **Página** (`lib/chat/cloud-queue.ts`, `use-cloud-queue.ts`): tras recargar pregunta qué pasó con los suyos y la cola sigue
+  sola. Un mensaje nuevo nunca se adelanta a los que esperan.
+- **`leavesOnItsOwn`** dice cuáles pueden salir sin la página de su chat. No: comandos, búsquedas académicas, cambios a un
+  documento, respuestas a una imagen, grabaciones y herramientas del navegador. Esos esperan a que se abra su chat, como antes.
+- Esperan en memoria: un reinicio del servidor los deja solo en el navegador que los escribió. Topes: 20 por chat, 50 por
+  persona, un día. Dos pestañas con mensajes en el MISMO chat: la nube guarda los de la última que avisó.
+- Tests: `backend/tests/chat-queue{,-http}.test.js`, `tests/lib/{cloud-queue,turn-request}.test.ts`,
+  `e2e/chat-direct-receipt.spec.ts` (página cerrada y recarga, con la ruta real).
 
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP
@@ -3879,3 +4067,117 @@ nuevo esperaba hasta 4 min y terminaba en una segunda entrega.
   `tests/lib/media-delivery-refresh.test.ts` (copias), `tests/chat-background-transcription-stop-source.test.ts`, casos nuevos en
   `backend/tests/media-batch.test.js` (rama del runner con la entrega abierta) y
   `tests/chat-composer-files.test.ts` (enrutado al lote pendiente).
+
+## Cada chat guarda sus archivos y una subida no se corta (added 2026-12-25)
+
+Abrir otro chat, «Nuevo agente» u otra página cortaba lo que se estaba subiendo y quitaba los archivos del mensaje sin
+enviar, aunque su texto sí se conservaba.
+- **`lib/composer/draft-files.ts`** (`createDraftFiles`, uno por cuenta, en `ChatProvider`, por encima de las páginas): los
+  archivos y el progreso del mensaje sin enviar de cada chat (`null` es el de la portada). `capture()` da las subidas del
+  chat en pantalla (`DraftUploads`), y todo lo que tarda (leer una carpeta, extraer el audio, subir) escribe en ellas:
+  termina en su chat aunque se vea otro. `current()` dice si ese chat está en pantalla; solo entonces hay avisos, y lo
+  demás lo cuenta el propio archivo al volver.
+- **Qué detiene una subida**: quitar su archivo, borrar el chat, cerrar sesión o cambiar el proyecto para el que se eligió.
+  Cerrar la página también, porque el archivo está en el dispositivo: el navegador pregunta antes, con cualquier chat
+  abierto. Uno de 8 MB o más sigue donde quedó al adjuntarlo otra vez.
+- **Al recargar**, lo ya subido sigue en su mensaje, junto al texto sin enviar (`savedFiles` en
+  `hooks/use-composer-uploads.ts`: por cuenta y chat, en el navegador; cerrar sesión lo borra). Dos pestañas en el mismo chat
+  conservan los archivos de ambas. Un texto pegado de más de 8.192 caracteres vuelve como archivo, sin «Restaurar»: traer
+  solo una parte perdería el resto (tampoco en un mensaje en cola).
+- **`move(from, to)`**: un chat nuevo recibe su id y sus archivos van con él; un primer mensaje que no salió los devuelve a la
+  portada. `useChat()` expone `attachedFiles()` (lo adjunto ahora mismo, para lo que dura más que un render) y `draftFiles`.
+- Enviar un mensaje solo quita los archivos de ese mensaje, y lo hace el compositor. `addMessage` ya no toca el borrador:
+  por eso no existe `preserveComposerAttachments`.
+- Tests: `tests/components/{composer-upload-visit,draft-files}.test.tsx`,
+  `e2e/{chat-upload,workspace-upload-receipt,workspace-attachment-boundary,workspace-session-boundary}.spec.ts`.
+
+## Voz, música y página web siguen en la nube (added 2026-12-24)
+
+Pedido de Luis: «absolutamente todas las tareas se deben trabajar en la nube». Una voz, una canción o una página web solo
+existía mientras la página que la pidió seguía abierta: cerrarla o recargar la perdía (y podía cobrarse).
+- **`backend/src/services/agents/direct-task.js`** (`startDirectTask`): la pregunta y una tarjeta «Generando audio /
+  Componiendo música / Creando la página web» se guardan primero, la petición responde 202 con ese recibo y el trabajo
+  sigue en el servidor. Es una tarea normal (mismo almacén, eventos, Detener, límite de 3 por persona y mensajes) de un
+  solo paso, sin bucle del agente. La respuesta se guarda antes de anunciar el final; uso y título, una vez y solo tras un
+  éxito guardado. Tope de 20 min (`E_TIMEOUT`). Un reinicio deja terminar 3 s lo que casi está y cierra el resto con su
+  motivo (`E_SERVER_RESTART`, paso `direct_tasks_close` del apagado): no se retoma, porque sería pagar otra vez.
+- **Rutas** (`/generate-speech`, `/generate-music`, `/generate-webdev`): eso ocurre con `background: true`. Sin él
+  responden como antes, para una pestaña de una versión anterior. La misma petición repetida recibe la misma tarea.
+- **Página web**: la hace y la corrige el modelo elegido. El navegador mandaba siempre `provider: 'DeepSeek'`, así que un
+  GPT elegido se pedía a DeepSeek; `lib/chat/catalog-model.ts` tampoco reconocía GPT-6 como OpenAI. Si el modelo no puede
+  responder, sus propias palabras son la respuesta. Casi todo pedido de web o app («crea una app…», «hazme una
+  landing…») va antes al trabajo de código del chat (`detectCodingIntent`); aquí llega el resto («crea el html de…»).
+- **Navegador** (`makeInCloud`, `lib/chat/cloud-task.ts`): la pregunta y la tarjeta se ven al enviar; al llegar el recibo
+  toman los ids guardados y el chat sigue la tarea igual que tras recargar o en otro dispositivo. Detener nunca corta la
+  petición de salida: cancela la tarea que devuelve. Sin modelo de voz o de música activo, el texto vuelve al cuadro.
+- Tests: `backend/tests/direct-task-http.test.js`, `tests/lib/cloud-task.test.ts`,
+  `tests/components/queued-generation-attachments.test.tsx`, `e2e/chat-media-preview-players.spec.ts`.
+
+### Gráficos, cálculos, planos y mini apps (added 2026-12-24)
+
+Se hacían dentro de la petición de la página y solo con el texto del mensaje: «haz un gráfico con esos datos» salía con
+datos inventados y «cámbiale el color a rojo» no llegaba al gráfico.
+- **`agents/piece-task.js`** (`launchPiece('viz' | 'math' | 'plan' | 'artifact')`): una tarea del chat como las de arriba, en
+  `/api/viz/generate`, `/api/math/solve`, `/api/plan/generate` y `/api/artifact/generate`. Una pestaña anterior recibe 409
+  `page_outdated`. `/api/plan/generate` sin `chatId` sigue atendiendo a la página `/plan`.
+- **`chat-pieces.js`** (puro, también lo usa el navegador): el generador recibe la conversación (8 mensajes con sus
+  documentos, hasta 40.000 caracteres o un tercio de la ventana del modelo) y el JSON de lo que está a la vista. Un cambio
+  devuelve ese mismo JSON con solo lo pedido distinto. El chat también lee los datos de un gráfico cuando le preguntan por él.
+- **Qué quiere el mensaje**: lo decide el juez de imágenes (`POST /api/ai/intent/picture`). Junto a una pieza responde
+  también `change` o `another`; sin respuesta decide la regla (`ordersChange`). Una pregunta editada se lee con lo que había
+  antes de ella (`questionId` → `readChat({ before })`).
+- **Repetir**: `metadata.kind` dice qué era y `metadata.request` con qué se pidió (voz, duración, estilo). «Reintentar», y el
+  «Intentar de nuevo» de una tarjeta que falló o se detuvo (`TaskRetryHost.askAgain`), hacen lo mismo otra vez desde su
+  pregunta (`userMessageId`: no se escribe dos veces). Editar la pregunta la vuelve a leer; la de una voz o una canción es
+  su texto. En el navegador todo pasa por `makePiece` / `makePieceAgain`.
+- `completeStructured` ya no recibe `maxTokens`: 16.000, o el límite del modelo si es menor. Con 4.000, un modelo que piensa
+  dejaba el gráfico a medias.
+- La vista baja sola cuando llega lo hecho en la nube, salvo que la persona haya subido a leer.
+- Ya no existen `/api/ai/generate-chart` ni `/api/figma/*` (con `figma-service.js`): usaban siempre su propio modelo. Los
+  diagramas guardados con tipo `figma` se siguen viendo.
+- Tests: `backend/tests/{chat-pieces,direct-task-http,picture-judge,math-viz-generation}.test.js`,
+  `tests/lib/picture-intent.test.ts`, `tests/components/queued-generation-attachments.test.tsx`,
+  `e2e/chat-media-preview-players.spec.ts`.
+
+### Las imágenes, también en la nube (added 2026-12-24)
+
+Una imagen solo existía mientras la página que la pidió seguía abierta: al recargar o volver a su chat no se veían ni el
+pedido ni la imagen en camino.
+- **Servidor** (`/api/ai/generate-image` con `asTask: true`; `background` ya significa el fondo de la imagen): la misma
+  tarea de arriba (`kind: 'image'`). La respuesta guardada es la de siempre, con sus archivos. Sin `asTask` responde como
+  antes, para una pestaña anterior y para quien llama a la API.
+- **`services/media/picture-card.js`**: lo que se guarda con la tarjeta (`metadata.picture`): proporción, cantidad, la imagen
+  de la que se parte y el pedido que la dibuja otra vez. De una zona marcada solo quedan sus límites, no lo pintado.
+- **Navegador** (`lib/chat/cloud-picture.ts`, `drawPicture` / `drawAgain`): la burbuja y la imagen tomando forma se ven al
+  enviar, tras recargar y al volver desde otro chat; se dibujan de `metadata.picture`, no de un texto especial.
+- Tests: `backend/tests/direct-task-http.test.js`, `tests/lib/cloud-picture.test.ts`,
+  `tests/components/{queued-generation-attachments,task-retry-controls}.test.tsx`, `e2e/chat-picture-editor.spec.ts`.
+
+### La búsqueda académica, también en la nube (added 2026-12-24)
+
+Una búsqueda de artículos se cortaba al recargar o cerrar la página, y su informe se perdía.
+- **Servidor** (`POST /api/search/agentic` con `background: true` y `chatId` → `searchBrain/chat-task.js`): la misma tarea de
+  arriba (`kind: 'research'`, tope de 6 min). `work(signal, report)` cuenta cada paso como un evento `research` de la tarea,
+  con cinco fuentes a lo sumo y sin el informe. El informe es la respuesta y guarda todas sus fuentes
+  (`metadata.selectedSources`, `metadata.stats`). Sin `background` responde en SSE, como antes.
+- **Navegador**: `makePiece('research')`, con el envío, Detener, «Intentar de nuevo» y edición de las demás piezas. La
+  tarjeta se dibuja de los eventos de su tarea (`followSearch` en `lib/chat/academic-search.ts`, cada uno una sola vez),
+  también tras recargar o en otro dispositivo. `lib/chat/academic-history.ts` dice qué tarjeta lleva cada respuesta,
+  incluidas las búsquedas guardadas antes. Una pregunta editada que pide artículos es otra búsqueda.
+- **Para toda tarea del chat**: una respuesta que no se pudo guardar termina en `E_MESSAGE_PERSISTENCE` y se puede pedir otra
+  vez; antes decía «completada» y no había nada. La tarjeta se guarda con una hora posterior a su pregunta: en el mismo
+  milisegundo, al repetirla quedaba la tarjeta vieja.
+- Tests: `backend/tests/direct-task-http.test.js`, `tests/lib/academic-chat.test.ts`, `e2e/chat-followup-queue.spec.ts`
+  (rutas reales en `backend/tests/helpers/academic-browser.cjs`).
+
+### Lo que un reinicio u otro chat abierto dejaban a medias (added 2026-12-24)
+
+- **Doblajes y audiolibros** (`voice-studio/jobs.js`): un trabajo cortado por un reinicio seguía «en curso» para siempre y su
+  dueño no podía pedir otro (`job_limit`). `recoverInterruptedJobs` se llama ahora al arrancar. Un trabajo terminado no cambia
+  más: gana su primer final. Si no entregó un archivo (falló, se cortó o se detuvo), lo dice en su chat.
+- **Edición de un documento**: `document-turn.js` guarda los turnos de este proceso (`holdDocumentTurn`), ediciones y
+  creaciones. Un reinicio contesta en el chat y lo deja libre; antes una edición lo tenía ocupado hasta su tope de 8 min.
+- **Mensajes en cola**: cada uno recuerda su modelo y su esfuerzo (`choices.model`, `choices.effort`). Con otro chat abierto,
+  el mensaje salía con el modelo de ese otro chat.
+- Tests: `backend/tests/{voice-studio-pipelines,document-edit-http-preservation}.test.js`,
+  `tests/lib/{composer-queue,chat-turn-single-retry-path}`, `e2e/chat-followup-queue.spec.ts`.

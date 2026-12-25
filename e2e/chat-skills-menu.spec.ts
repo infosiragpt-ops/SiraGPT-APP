@@ -133,7 +133,6 @@ async function openComposer(page: Page) {
 test("the + menu offers document and folder uploads before Skills and no «Modo de voz»", async ({ page }) => {
   await mockApi(page, [])
   await openComposer(page)
-  await expect(page.getByTestId("chat-computer-badge")).toBeVisible()
   await page.getByRole("button", { name: "Adjuntar archivos y herramientas" }).click()
 
   const items = page.locator(".chat-tools-menu [role='menuitem']:visible")
@@ -219,6 +218,16 @@ test("«Explorar habilidades» opens Ajustes → Skills · Descubrir and «Proba
   await expect(page.getByTestId("skills-settings")).toHaveCount(0)
   await expect(page.getByTestId("chat-skill-chip-citas-apa")).toBeVisible()
   await expect.poll(() => page.evaluate(() => Object.keys(sessionStorage).filter(k => k.startsWith("sira:try-skill")))).toEqual([])
+})
+
+test("on a phone, with its menu closed, «Gestionar habilidades» opens Ajustes too", async ({ page }) => {
+  await mockApi(page, [])
+  await openComposer(page)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByRole("button", { name: "Adjuntar archivos y herramientas" }).press("Enter")
+  await page.getByTestId("chat-skills-mobile-trigger").click()
+  await page.getByTestId("chat-skills-manage").click()
+  await expect(page.getByTestId("skill-row-informe-ucv")).toBeVisible()
 })
 
 test("«/» lists skills and «/xlsx » turns into a chip", async ({ page }) => {

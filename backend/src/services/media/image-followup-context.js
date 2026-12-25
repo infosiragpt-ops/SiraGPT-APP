@@ -4,6 +4,8 @@
 // Pure scan over message rows (files JSON + agent-task-state sentinel) plus
 // a lazy DB variant for the composer route, which has no history in memory.
 
+const { fileList } = require('../chat-pieces');
+
 const IMAGE_FILE_RE = /^image\/(?:png|jpeg|jpg|webp|gif|avif)$/i;
 const IMAGE_URL_RE = /\.(?:png|jpe?g|webp|gif|avif)(?:[?#]|$)/i;
 // Agentic sentinel cards, artifact links and upload URLs (the composer stores
@@ -16,13 +18,6 @@ const SENTINEL_IMAGE_RE = /"(?:mime|mimeType|type)"\s*:\s*"image\/(?:png|jpeg|jp
 const DOC_EXT = 'pdf|docx?|pptx?|xlsx?|csv|txt|md|html?|zip';
 const DOC_MIME_RE = /^(?:application\/(?:pdf|msword|vnd\.openxmlformats-officedocument\.[a-z.]+|vnd\.ms-[a-z.]+|zip|json|octet-stream)|text\/)/i;
 const SENTINEL_DOC_RE = new RegExp(`"(?:mime|mimeType)"\\s*:\\s*"(?:application\\/(?:pdf|msword|vnd\\.openxmlformats-officedocument\\.[a-z.]+|vnd\\.ms-[a-z.]+)|text\\/[a-z-]+)"|\\/api\\/agent\\/artifact\\/[a-f0-9]{6,64}\\?name=[^"\\s]*\\.(?:${DOC_EXT})\\b|\\/uploads\\/[^\\s)"'<>]*\\.(?:${DOC_EXT})\\b`, 'i');
-
-function fileList(message) {
-  try {
-    const files = typeof message?.files === 'string' ? JSON.parse(message.files) : message?.files;
-    return Array.isArray(files) ? files : [];
-  } catch { return []; }
-}
 
 function isImageEntry(file) {
   if (!file || typeof file !== 'object' || file.deletedAt) return false;
@@ -134,5 +129,5 @@ module.exports = {
   nearestAspectRatio,
   aspectRatioFromBuffer,
   KNOWN_RATIOS,
-  _internal: { isImageEntry, isDocumentEntry, fileList },
+  _internal: { isImageEntry, isDocumentEntry },
 };

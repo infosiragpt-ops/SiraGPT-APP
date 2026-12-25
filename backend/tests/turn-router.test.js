@@ -233,3 +233,18 @@ test('generate path still applies trivial guards and logs plane/rule_id', () => 
   const loopSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'sira-code', 'loop.js'), 'utf8');
   assert.match(loopSrc, /\[turn-router\] plane=\$\{turnDecision\.plane\} rule_id=\$\{turnDecision\.rule_id\}/);
 });
+
+test('with Coding open an answer is work for the project, and courtesy still is not', () => {
+  const trivial = (prompt, body) => {
+    const req = { body: { prompt, ...body } };
+    applyTrivialTurnGuards(req, prompt);
+    return [req._trivialTurn, req.body.disableAgentic === true];
+  };
+  for (const prompt of ['sí', '¡Dale!', 'ok', 'no', 'de acuerdo', 'sí, gracias']) {
+    assert.deepEqual(trivial(prompt, { workspaceMode: 'coding' }), [false, false], prompt);
+    assert.deepEqual(trivial(prompt, { workspaceMode: 'chat' }), [true, true], prompt);
+    // A search is not an answer to the project.
+    assert.deepEqual(trivial(prompt, { workspaceMode: 'coding', webSearchMode: 'dedicated' }), [true, true], prompt);
+  }
+  for (const prompt of ['¡Hola!', 'ok, gracias', '¿Cómo estás?']) assert.deepEqual(trivial(prompt, { workspaceMode: 'coding' }), [true, true], prompt);
+});

@@ -825,8 +825,8 @@ export function isComposerFileSendBlockedByFailure(file: unknown): boolean {
 
 /** One decision for pointer, keyboard and queued sends. Recordings with a
  * durable id can be transcribed after submission. Never auto-send on ready. */
-export function composerFileHold(files: readonly unknown[], uploading = false) {
-  if (uploading || files.some(isComposerFileUploadPending)) return "uploadingAttachments"
+export function composerFileHold(files: readonly unknown[]) {
+  if (files.some(isComposerFileUploadPending)) return "uploadingAttachments"
   if (files.some(isComposerFileSendBlockedByFailure)) return "failedAttachments"
   if (files.some(file => !resolveUploadFileId(file))) return "missingAttachments"
   if (files.some(isComposerFileProcessingPending)) return "readingAttachments"

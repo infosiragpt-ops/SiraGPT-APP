@@ -112,6 +112,18 @@ async function inMessageTransaction(db, operation) {
   }
 }
 
+// An edited question that is sent again is already in the chat. It becomes
+// this task's question as it is, so it is never written twice.
+async function adoptQuestion(db, { userId, chatId, taskId }, questionId) {
+  const where = { id: questionId, chatId, role: 'USER', deletedAt: null, chat: { userId, deletedAt: null } };
+  const row = await db.message.findFirst({ where, select: { id: true, content: true, metadata: true } });
+  if (!row) throw contextChanged();
+  await db.message.update({ where: { id: row.id }, data: {
+    metadata: { ...row.metadata, source: 'agent-task-user', taskId, fileIds: [] },
+  } });
+  return row.content;
+}
+
 async function ensureTaskMessages(db, task, { requireUser, files, content, documentPolicy, assistantMetadata, canStart }) {
   const { userId, chatId, taskId, displayGoal, fileIds = [] } = task;
   const prepare = async tx => {
@@ -134,8 +146,10 @@ async function ensureTaskMessages(db, task, { requireUser, files, content, docum
       }, select: { id: true } });
     }
     if (!pair.assistant) {
+      // Later than its question, also within its millisecond: asked again, the
+      // question drops what came after it.
       pair.assistant = await tx.message.create({ data: {
-        id: messageId(task, 'ASSISTANT'), chatId, role: 'ASSISTANT', content, timestamp: new Date(),
+        id: messageId(task, 'ASSISTANT'), chatId, role: 'ASSISTANT', content, timestamp: new Date(Date.now() + 1),
         metadata: publicTaskMetadata({ ...assistantMetadata, source: 'agent-task', taskId, displayGoal, status: 'running', documentPolicy }),
       }, select: { id: true } });
       pair.assistant = { id: pair.assistant?.id, status: 'running' };
@@ -224,4 +238,4 @@ async function saveTaskAnswer(db, task, pair, data) {
   throw failure();
 }
 
-module.exports = { readTaskMessages, ensureTaskMessages, saveTaskAnswer, contextChanged };
+module.exports = { readTaskMessages, adoptQuestion, ensureTaskMessages, saveTaskAnswer, contextChanged };

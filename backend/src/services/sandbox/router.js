@@ -25,6 +25,10 @@
 const e2b    = require('./e2b-sandbox');
 const local  = require('./local-sandbox');
 const remote = require('./remote-driver');
+const { resolveCodeExecutionMode } = require('../agents/code-execution-mode');
+
+// `local` is a child of the API process: never in production.
+const localEnabled = (env) => local.resolveLocalConfig(env).enabled && resolveCodeExecutionMode(env) !== 'isolated';
 
 // Priority: remote (Docker/Lenovo) > e2b > local
 const DEFAULT_PREFERENCE = ['remote', 'e2b', 'local'];
@@ -43,7 +47,7 @@ function describeBackends(env = process.env) {
   return {
     remote: { available: remoteCfg.enabled, url: remoteCfg.url || null },
     e2b:    { available: e2bCfg.enabled, configured: e2bCfg.configured },
-    local:  { available: local.resolveLocalConfig(env).enabled },
+    local:  { available: localEnabled(env) },
     preference: readPreference(env),
   };
 }
@@ -57,7 +61,7 @@ function describeBackends(env = process.env) {
  * Backend priority (highest isolation first):
  *   remote — Lenovo Docker sandbox via HTTPS (SANDBOX_SERVICE_URL + SANDBOX_API_KEY)
  *   e2b    — Firecracker cloud sandbox (E2B_API_KEY)
- *   local  — child_process with timeout/output cap (always available)
+ *   local  — child_process with timeout/output cap (development only)
  */
 async function executeCode(args = {}, env = process.env, opts = {}) {
   const preference = readPreference(env);
@@ -78,8 +82,7 @@ async function executeCode(args = {}, env = process.env, opts = {}) {
       return { ...out, backend: 'e2b' };
     }
     if (backend === 'local') {
-      const cfg = local.resolveLocalConfig(env);
-      if (!cfg.enabled) continue;
+      if (!localEnabled(env)) continue;
       const out = await local.executeLocal(args, env, opts);
       return { ...out, backend: 'local' };
     }

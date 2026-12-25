@@ -62,6 +62,12 @@ function isMonochromeCssColor(color: string): boolean {
   return Math.max(...channels) - Math.min(...channels) <= 16
 }
 
+// The picture is made by the server as a task of its chat.
+const pictureTask = {
+  ok: true, taskId: "picture-task", chatId: chat.id, content: "",
+  userMessageId: "media-chips-user-message", assistantMessageId: "media-chips-assistant-message",
+}
+
 async function mockMediaChatApi(page: Page) {
   await page.addInitScript(() => {
     localStorage.setItem("auth-token", "media-chips-token")
@@ -93,7 +99,7 @@ async function mockMediaChatApi(page: Page) {
       })
     }
     if (path === "/chats" && request.method() === "POST") {
-      return fulfillJson(route, { ...chat, messages: [] })
+      return fulfillJson(route, { chat: { ...chat, messages: [] } })
     }
     if (path === `/chats/${chat.id}`) {
       return fulfillJson(route, {
@@ -119,11 +125,7 @@ async function mockMediaChatApi(page: Page) {
       })
     }
     if (path === "/ai/generate-image") {
-      return fulfillJson(route, {
-        ok: true,
-        imageUrl: "/uploads/images/mock.png",
-        chatId: chat.id,
-      })
+      return fulfillJson(route, pictureTask)
     }
     if (path === "/ai/generate-speech") {
       return fulfillJson(route, {
@@ -185,12 +187,9 @@ test("imagenes flow: direct automatic generation from chat without manual select
   await page.route("**/api/ai/generate-image", async (route) => {
     try { imageReqBody = route.request().postDataJSON() } catch { imageReqBody = {} }
     await route.fulfill({
-      status: 200,
+      status: 202,
       contentType: "application/json",
-      body: JSON.stringify({
-        ok: true,
-        images: [{ url: "/uploads/mock-burro.png", fileId: "mock-burro" }],
-      }),
+      body: JSON.stringify(pictureTask),
     })
   })
   const composer = await openChatComposer(page)

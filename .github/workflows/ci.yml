@@ -716,7 +716,8 @@ jobs:
           fi
           if git diff --quiet HEAD^1 HEAD -- package.json package-lock.json backend/package.json backend/package-lock.json \
               scripts/audit-production-allowlist.js scripts/audit-production-allowlist.json scripts/audit-backend-production.cjs \
-              scripts/lib/npm-audit-retry.cjs backend/scripts/image-size-security-patch.cjs scripts/audit-backend-exceptions.json; then
+              scripts/lib/npm-audit-retry.cjs backend/scripts/image-size-security-patch.cjs scripts/audit-backend-exceptions.json \
+              backend/engines/opencode/package.json backend/engines/opencode/package-lock.json scripts/audit-engine-production.cjs; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "::notice::No dependency or audit-policy change in this PR — npm audit runs on production-main pushes and nightly."
           else
@@ -752,6 +753,9 @@ jobs:
       - name: Backend · audit high/critical with verified patch provenance
         if: steps.deps.outputs.changed == 'true'
         run: node scripts/audit-backend-production.cjs
+      - name: Coding engine · audit high/critical
+        if: steps.deps.outputs.changed == 'true'
+        run: node scripts/audit-engine-production.cjs
 
       - name: Generate CycloneDX SBOMs
         run: npm run sbom:generate
@@ -792,6 +796,9 @@ jobs:
       - name: Install backend dependencies
         working-directory: backend
         run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: Install the coding engine dependencies
+        run: npm ci --prefix backend/engines/opencode --ignore-scripts --prefer-offline --no-audit --no-fund
 
       - name: Verify no forbidden licenses in either workspace
         run: npm run licenses:check
@@ -993,6 +1000,52 @@ jobs:
       - name: Run gitleaks
         run: gitleaks detect --source . --config .gitleaks.toml --redact --no-git --no-banner --verbose --exit-code 1
 
+  # ───────────────────────────────────────────────────────────────────
+  # CODING ENGINE — the bundle of backend/engines/opencode and whole turns
+  # of the chat with it, on production's Node
+  # ───────────────────────────────────────────────────────────────────
+  coding-engine:
+    name: Coding engine · bundle + whole turns
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # Production runs node:22-alpine, not the Node of the other jobs.
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            backend/package-lock.json
+            backend/engines/opencode/package-lock.json
+
+      - name: Install the pinned engine
+        run: npm ci --prefix backend/engines/opencode --ignore-scripts --prefer-offline --no-audit --no-fund
+
+      - name: Install the backend
+        working-directory: backend
+        run: |
+          npm ci --include=dev --prefer-offline --no-audit --no-fund
+          npx prisma generate
+
+      - name: Engine and chat, with a scripted model
+        working-directory: backend/engines/opencode
+        env:
+          NODE_ENV: test
+        run: |
+          node build.mjs
+          npm test
+
+      - name: One turn on the libc of the production image
+        working-directory: backend
+        run: |
+          node engines/opencode/build.mjs --libc=musl
+          docker run --rm --network none --mount type=bind,source="$PWD",target=/app,readonly \
+            --workdir /app node:22-alpine node scripts/verify-coding-engine.cjs
+
   dependency-audit:
     name: Dependency audit · npm audit production
     runs-on: ubuntu-latest
@@ -1031,7 +1084,8 @@ jobs:
           fi
           if git diff --quiet HEAD^1 HEAD -- package.json package-lock.json backend/package.json backend/package-lock.json \
               scripts/audit-production-allowlist.js scripts/audit-production-allowlist.json scripts/audit-backend-production.cjs \
-              scripts/lib/npm-audit-retry.cjs backend/scripts/image-size-security-patch.cjs scripts/audit-backend-exceptions.json; then
+              scripts/lib/npm-audit-retry.cjs backend/scripts/image-size-security-patch.cjs scripts/audit-backend-exceptions.json \
+              backend/engines/opencode/package.json backend/engines/opencode/package-lock.json scripts/audit-engine-production.cjs; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "::notice::No dependency or audit-policy change in this PR — npm audit runs on production-main pushes and nightly."
           else
@@ -1048,6 +1102,10 @@ jobs:
           npm ci --prefix backend --omit=dev --ignore-scripts --no-audit --no-fund
           node backend/scripts/image-size-security-patch.cjs
           node scripts/audit-backend-production.cjs
+
+      - name: Audit coding engine dependencies
+        if: steps.deps.outputs.changed == 'true'
+        run: node scripts/audit-engine-production.cjs
 
   drizzle-migrations-dry-run:
     name: Drizzle migrations · dry run
@@ -1102,13 +1160,13 @@ jobs:
           # runners. The integrated reader and OAuth UI use page fixtures.
           - shard: 1
             desktop_gate: true
-            specs: e2e/chat-browser-live-progress.spec.ts e2e/chat-code-workspace.spec.ts e2e/codex-preview-cors.spec.ts e2e/chat.spec.ts e2e/chat-upload.spec.ts
+            specs: e2e/chat-browser-live-progress.spec.ts e2e/chat-code-workspace.spec.ts e2e/codex-preview-cors.spec.ts e2e/chat.spec.ts e2e/chat-upload.spec.ts e2e/document-creation-cloud.spec.ts
           - shard: 2
             desktop_gate: false
-            specs: e2e/chat-github-connect.spec.ts e2e/chat-integrated-browser.spec.ts e2e/document-task-error-recovery.spec.ts e2e/chat-composer-stable-size.spec.ts e2e/document-artifact-consistency.spec.ts
+            specs: e2e/chat-github-connect.spec.ts e2e/chat-integrated-browser.spec.ts e2e/document-task-error-recovery.spec.ts e2e/chat-composer-stable-size.spec.ts e2e/chat-failure-dot.spec.ts e2e/document-artifact-consistency.spec.ts
           - shard: 3
             desktop_gate: false
-            specs: e2e/voice-reference-layout.spec.ts e2e/chat-media-preview-players.spec.ts e2e/chat-computer-login-handoff.spec.ts e2e/chat-followup-queue.spec.ts e2e/chat-media-cloud-reload.spec.ts
+            specs: e2e/voice-reference-layout.spec.ts e2e/chat-media-preview-players.spec.ts e2e/chat-computer-login-handoff.spec.ts e2e/chat-followup-queue.spec.ts e2e/chat-media-cloud-reload.spec.ts e2e/chat-picture-editor.spec.ts e2e/chat-direct-receipt.spec.ts
     env:
       # Baked into the client bundles by `next build` (dev mode used to read
       # them at runtime) — same values the dev-server gate used.
@@ -1398,7 +1456,7 @@ jobs:
   # touching the protection rule.
   ci:
     name: CI · required checks passed
-    needs: [frontend, frontend-tests, backend, desktop-f70, desktop-f71, desktop-f72, desktop-f73, licenses, security-audit, ui-lock-verify, visual-regression-check, secret-scan, dependency-audit, drizzle-migrations-dry-run, e2e-critical]
+    needs: [frontend, frontend-tests, backend, desktop-f70, desktop-f71, desktop-f72, desktop-f73, licenses, security-audit, ui-lock-verify, visual-regression-check, secret-scan, dependency-audit, drizzle-migrations-dry-run, e2e-critical, coding-engine]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -1464,6 +1522,10 @@ jobs:
             echo "✗ e2e-critical: ${{ needs.e2e-critical.result }}"
             exit 1
           fi
+          if [[ "${{ needs.coding-engine.result }}" != "success" ]]; then
+            echo "✗ coding-engine: ${{ needs.coding-engine.result }}"
+            exit 1
+          fi
           echo "✓ all required checks passed"
 
   # ───────────────────────────────────────────────────────────────────
@@ -1477,7 +1539,7 @@ jobs:
   # block merges. Runs only when an upstream job failed.
   notify-on-failure:
     name: Notify · Slack on failure
-    needs: [frontend, frontend-tests, backend, licenses, security-audit, ui-lock-verify, secret-scan, visual-regression-check, dependency-audit, drizzle-migrations-dry-run, e2e]
+    needs: [frontend, frontend-tests, backend, licenses, security-audit, ui-lock-verify, secret-scan, visual-regression-check, dependency-audit, drizzle-migrations-dry-run, e2e, coding-engine]
     runs-on: ubuntu-latest
     if: failure()
     timeout-minutes: 3

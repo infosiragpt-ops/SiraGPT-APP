@@ -1,16 +1,14 @@
+import type { AgentTaskEvent } from "../agent-task-service"
 import type {
   AgenticDiscipline,
   AgenticEvent,
   AgenticSource,
   AgenticSynthesis,
-  AgenticSystematicReview,
-  SavedResearch,
-  AcademicSearchError,
-} from "../agentic-search-service"
+} from "../agentic-search"
 
-type SearchActivityStatus = "running" | "complete" | "error" | "aborted"
-type SearchActivityEntryStatus = "running" | "complete" | "warning" | "error"
-export type SearchPipelineStage = "preparing" | "collecting" | "ranking" | "validating" | "synthesizing" | "saving" | "complete" | "aborted" | "error"
+type SearchActivityStatus = "running" | "complete"
+type SearchActivityEntryStatus = "running" | "complete" | "warning"
+export type SearchPipelineStage = "preparing" | "collecting" | "ranking" | "validating" | "synthesizing" | "saving" | "complete"
 
 export type ProviderProgressState = {
   state: "active" | "done" | "error"
@@ -39,15 +37,9 @@ type SearchActivityEntry = {
 
 export type SearchActivityState = {
   archived?: false
-  ownerId: string
-  chatId: string
-  turn: string
   label: string
   percent: number
   stage: SearchPipelineStage
-  warning?: string
-  report: string
-  receipt?: SavedResearch
   messageId: string
   query: string
   queries?: string[]
@@ -61,18 +53,17 @@ export type SearchActivityState = {
   corroboratedCount: number
   doiSummary?: DoiValidationSummary
   synthesis?: AgenticSynthesis
-  systematicReview?: AgenticSystematicReview
-  rerankerWasUsed?: boolean
   startedAt: number
   updatedAt: number
   status: SearchActivityStatus
   totalCollected: number
-  dedupedCount?: number
   selectedCount?: number
   selectedSources?: AgenticSource[]
   elapsedMs?: number
   count: number
   entries: SearchActivityEntry[]
+  /** The last event of its task that was read. */
+  seq: number
 }
 
 const SEARCH_ACTIVITY_MAX_ENTRIES = 140
@@ -264,73 +255,32 @@ function buildSearchActivityEntry(evt: AgenticEvent, index: number, at: number):
       return {
         id: `${evt.type}-${at}`,
         title: "Guardando el informe",
-        body: "El texto ya está disponible.",
-        at,
-        status: "running",
-      }
-    case "done":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Búsqueda lista",
-        body: `${evt.stats.selectedCount} fuentes seleccionadas de ${evt.stats.dedupedCount} únicas.`,
-        meta: evt.stats.elapsedMs ? formatActivityDuration(evt.stats.elapsedMs) : undefined,
         at,
         status: "complete",
-      }
-    case "saved":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Resultado guardado en el chat",
-        body: "El informe ya está en el historial.",
-        at,
-        status: "complete",
-      }
-    case "persist_error":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "No se pudo guardar el resultado",
-        body: evt.error,
-        at,
-        status: "warning",
-      }
-    case "aborted":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Búsqueda detenida",
-        body: evt.reason,
-        meta: evt.provider ? `${evt.provider}${evt.round ? ` · ronda ${evt.round}` : ""}` : undefined,
-        at,
-        status: "warning",
-      }
-    case "error":
-      return {
-        id: `${evt.type}-${at}`,
-        title: "Error en la búsqueda",
-        body: evt.message,
-        at,
-        status: "error",
       }
     default:
       return null
   }
 }
 
-export function newAcademicSearch(ownerId: string, chatId: string, turn: string, messageId: string, query: string, catalog = false): SearchActivityState {
-  const topK = inferAcademicSearchCount(query, catalog ? 25 : ACADEMIC_DEFAULT_TOP_K)
-  const now = Date.now()
+/** How much a question asks for: «dame 5 artículos», or the usual when it does not say. */
+export function academicSearchSize(query: string, usual?: number) {
+  const topK = inferAcademicSearchCount(query, usual)
+  return { topK, target: targetForAcademicSearch(topK), batchSize: Math.min(20, Math.max(8, topK * 3)) }
+}
+
+/** A search that has not told anything yet. */
+export function newAcademicSearch(query = "", startedAt = Date.now()): SearchActivityState {
   return {
-    ownerId, chatId, turn, messageId, query, topK, target: targetForAcademicSearch(topK),
-    batchSize: Math.min(20, Math.max(8, topK * 3)), startedAt: now, updatedAt: now,
+    messageId: "", query, ...academicSearchSize(query), startedAt, updatedAt: startedAt,
     providers: [], providerProgress: {}, recentDiscoveries: [], corroboratedCount: 0,
-    entries: [], count: 0, totalCollected: 0, report: "", status: "running",
+    entries: [], count: 0, totalCollected: 0, status: "running", seq: 0,
     stage: "preparing", label: "Preparando la búsqueda", percent: 5,
   }
 }
 
-/** One immutable snapshot per event. Only a verified save receipt marks a
- * chat-bound search as complete. Terminal states ignore late stream frames. */
+/** One immutable snapshot per step. The task says how it ended, and its report when it is complete. */
 export function advanceSearch(current: SearchActivityState, event: AgenticEvent): SearchActivityState {
-  if (current.status !== "running") return current
   const at = Date.now()
   const entry = buildSearchActivityEntry(event, current.count, at)
   const next: SearchActivityState = { ...current, updatedAt: at }
@@ -345,6 +295,7 @@ export function advanceSearch(current: SearchActivityState, event: AgenticEvent)
   }
   switch (event.type) {
     case "start": {
+      next.startedAt = Math.min(at, event.startedAt || at)
       next.providers = event.providers
       next.queries = event.queries
       next.discipline = event.discipline
@@ -406,7 +357,6 @@ export function advanceSearch(current: SearchActivityState, event: AgenticEvent)
     }
     case "collection_done": {
       next.totalCollected = event.totalCollected
-      next.dedupedCount = event.deduped
       if (event.discipline) next.discipline = event.discipline
       if (event.queries) next.queries = event.queries
       const finalized: Record<string, ProviderProgressState> = { ...current.providerProgress }
@@ -438,13 +388,10 @@ export function advanceSearch(current: SearchActivityState, event: AgenticEvent)
       phase("Comprobación de DOI parcial", 86, "validating")
       break
     case "systematic_review":
-      next.systematicReview = event
       phase("Revisando criterios de selección", 87, "synthesizing")
       break
     case "selected":
-      next.selectedSources = event.sources.slice(0, 100)
-      next.selectedCount = next.selectedSources.length
-      next.rerankerWasUsed = event.rerankerWasUsed
+      next.selectedCount = event.topK
       phase("Preparando el informe", 90, "synthesizing")
       break
     case "synthesis":
@@ -452,64 +399,15 @@ export function advanceSearch(current: SearchActivityState, event: AgenticEvent)
       phase("Sintetizando evidencia científica", 93, "synthesizing")
       break
     case "summary":
-      next.report = event.markdown
       phase("Guardando el informe", 95, "saving")
-      break
-    case "done":
-      next.totalCollected = event.stats.totalCollected
-      next.dedupedCount = event.stats.dedupedCount
-      next.selectedCount = event.stats.selectedCount
-      next.elapsedMs = event.stats.elapsedMs
-      if (event.stats.discipline) next.discipline = event.stats.discipline
-      if (event.stats.synthesis) next.synthesis = event.stats.synthesis
-      if (typeof event.stats.resolvedDoiCount === "number") {
-        next.doiSummary = {
-          candidates: current.doiSummary?.candidates ?? event.stats.validDoiCount,
-          resolved: event.stats.resolvedDoiCount,
-          notFound: current.doiSummary?.notFound ?? 0,
-          unavailable: current.doiSummary?.unavailable ?? (event.stats.unresolvedDoiCount || 0),
-        }
-      }
-      phase("Confirmando el guardado", 98, "saving")
-      break
-    case "saved":
-      if (!event.dbMessage) return failSearch(current, "save")
-      next.receipt = event.dbMessage
-      next.status = "complete"
-      phase("Investigación completada", 100, "complete")
-      break
-    case "aborted":
-      next.status = "aborted"
-      next.stage = "aborted"
-      next.label = "Búsqueda detenida"
-      break
-    case "error":
-    case "persist_error":
-      next.status = "error"
-      next.stage = "error"
-      next.label = next.report ? "Informe disponible" : "Búsqueda incompleta"
       break
   }
   return next
 }
 
-const problems: Record<AcademicSearchError["code"], string> = {
-  cancelled: "Búsqueda detenida.",
-  unconfirmed: "No se pudo confirmar el guardado. Revisa el historial antes de repetir esta búsqueda.",
-  save: "El informe no se guardó en el historial. Puedes copiarlo o descargarlo desde este chat.",
-  invalid: "Usa una consulta de entre 2 y 500 caracteres.",
-  rejected: "No se pudo completar la búsqueda. Revisa el chat y vuelve a intentarlo.",
-  interrupted: "Se interrumpió la búsqueda. Revisa el historial antes de volver a enviarla.",
-  timeout: "La búsqueda tardó demasiado. Revisa el historial antes de volver a enviarla.",
-  quota: "Tu plan alcanzó el límite de búsquedas.",
-  conflict: "Esta búsqueda ya se inició. Revisa el historial de este chat.",
-}
+export type SearchStep = Extract<AgentTaskEvent, { type: "research" }>
 
-export function failSearch(current: SearchActivityState, code: AcademicSearchError["code"]): SearchActivityState {
-  if (current.status !== "running") return current
-  const note = problems[code]
-  const next = advanceSearch(current, code === "cancelled" ? { type: "aborted", reason: note } :
-    code === "save" ? { type: "persist_error", error: note } : { type: "error", message: note })
-  next.warning = note + (current.report && code !== "save" && code !== "unconfirmed" ? " No se confirmó el guardado del informe." : "")
-  return next
-}
+/** A search after these steps of its task. Those already read change nothing: a chat that is opened again reads them all. */
+export const followSearch = (known: SearchActivityState | undefined, steps: readonly SearchStep[]) =>
+  steps.reduce((search, { step, seq = search.seq + 1 }) =>
+    seq > search.seq ? { ...advanceSearch(search, step), seq } : search, known ?? newAcademicSearch())

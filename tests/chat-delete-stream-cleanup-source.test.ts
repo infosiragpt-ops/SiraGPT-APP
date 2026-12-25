@@ -46,6 +46,7 @@ describe("chat deletion streaming cleanup source contract", () => {
       /apiClient\.stopAIStream\(streamIdToStop,\s*chatId, "chat", tracked\?\.idempotencyKey\)/,
       "cleanup must notify the backend with both stream and chat ids so the persisted Cowork run is cancelled",
     )
+    assert.match(cleanup, /inCloud \? apiClient\.stopDocument\(streamIdToStop, chatId\)/, "a new document goes on without its page")
   })
 
   it("deleteChat invokes cleanup before deletion and clears stale current-chat selection", () => {

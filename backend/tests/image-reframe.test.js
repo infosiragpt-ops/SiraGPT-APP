@@ -73,3 +73,18 @@ test('reframe prompt forbids inventing a new subject', () => {
   assert.match(prompt, /Do not invent/);
   assert.match(prompt, /source image/i);
 });
+
+test('only a request for the frame alone keeps every pixel', () => {
+  const { resolveImageOperation } = require('../src/services/media/image-input-selection');
+  const operation = (prompt) => resolveImageOperation({ operation: 'edit', prompt, fileId: 'photo' });
+  for (const phrase of [...REFRAME_TO_EDIT, 'hazla vertical para mi celular', 'hazla vertical sin cortar nada',
+    'la misma foto pero cuadrada para instagram, gracias', 'hazla horizontal y extiende el fondo', 'hazla vertical manteniendo todo igual', 'hazla vertical y conserva el fondo']) {
+    assert.equal(operation(phrase), 'reframe', phrase);
+  }
+  // It still works on the same picture, drawn again with the change.
+  for (const phrase of ['hazla vertical y en 3d', 'cambia el color a morado y ponla vertical', 'hazla vertical y más luminosa',
+    'la misma imagen pero vertical y sin la persona', 'la misma imagen en vertical y cambia el fondo', 'la misma imagen en vertical con fondo azul', 'the same image but vertical and at night']) {
+    assert.equal(operation(phrase), 'edit', phrase);
+    assert.equal(detectImageEditIntent(phrase), true, phrase);
+  }
+});

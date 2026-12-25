@@ -1,6 +1,6 @@
 # Third-Party Licenses
 
-Generated automatically by `scripts/generate-third-party-licenses.js`. Total third-party packages: **1500**.
+Generated automatically by `scripts/generate-third-party-licenses.js`. Total third-party packages: **1651**.
 
 > Re-run with `npm run licenses:report` after every dependency change. CI enforces that no GPL/AGPL/LGPL/CDDL/EPL/MPL-1.1/NPOSL family appears via `npm run licenses:check`.
 
@@ -16,7 +16,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 
 | Package | Version(s) | License | Source |
 |---|---|---|---|
-| `tslib` | 1.14.1, 2.8.1 | 0BSD | [link](https://github.com/Microsoft/tslib) |
+| `tslib` | 1.14.1, 2.8.1, 2.9.1 | 0BSD | [link](https://github.com/Microsoft/tslib) |
 
 ## AFL-2.1 OR BSD-3-Clause (1)
 
@@ -24,15 +24,15 @@ Each entry below carries a non-permissive declared license but is permitted with
 |---|---|---|---|
 | `json-schema` | 0.4.0 | AFL-2.1 OR BSD-3-Clause | [link](https://github.com/kriszyp/json-schema) |
 
-## Apache-2.0 (208)
+## Apache-2.0 (226)
 
 | Package | Version(s) | License | Source |
 |---|---|---|---|
 | `@ai-sdk/gateway` | 3.0.104 | Apache-2.0 | [link](https://github.com/vercel/ai) |
 | `@ai-sdk/langchain` | 2.0.174 | Apache-2.0 | [link](https://github.com/vercel/ai) |
 | `@ai-sdk/openai` | 3.0.53 | Apache-2.0 | [link](https://github.com/vercel/ai) |
-| `@ai-sdk/provider` | 3.0.8 | Apache-2.0 | [link](https://github.com/vercel/ai) |
-| `@ai-sdk/provider-utils` | 4.0.23 | Apache-2.0 | [link](https://github.com/vercel/ai) |
+| `@ai-sdk/provider` | 3.0.19, 3.0.8, 4.0.43 | Apache-2.0 | [link](https://github.com/vercel/ai) |
+| `@ai-sdk/provider-utils` | 4.0.23, 5.0.99 | Apache-2.0 | [link](https://github.com/vercel/ai) |
 | `@ai-sdk/react` | 3.0.170 | Apache-2.0 | [link](https://github.com/vercel/ai) |
 | `@apm-js-collab/code-transformer` | 0.15.0 | Apache-2.0 | [link](https://github.com/nodejs/orchestrion-js) |
 | `@apm-js-collab/tracing-hooks` | 0.10.1 | Apache-2.0 | [link](https://github.com/apm-js-collab/tracing-hooks) |
@@ -43,31 +43,34 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@aws-crypto/sha256-js` | 5.2.0 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-crypto-helpers) |
 | `@aws-crypto/supports-web-crypto` | 5.2.0 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-crypto-helpers) |
 | `@aws-crypto/util` | 5.2.0 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-crypto-helpers) |
+| `@aws-sdk/client-cognito-identity` | 3.1057.0 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
 | `@aws-sdk/client-s3` | 3.1050.0 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/core` | 3.974.12 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/core` | 3.974.12, 3.982.2 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
 | `@aws-sdk/crc64-nvme` | 3.972.8 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/credential-provider-env` | 3.972.38 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/credential-provider-http` | 3.972.40 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/credential-provider-ini` | 3.972.42 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/credential-provider-login` | 3.972.42 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/credential-provider-node` | 3.972.43 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/credential-provider-process` | 3.972.38 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/credential-provider-sso` | 3.972.42 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/credential-provider-web-identity` | 3.972.42 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/credential-provider-cognito-identity` | 3.973.2 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/credential-provider-env` | 3.972.38, 3.972.91 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/credential-provider-http` | 3.972.40, 3.973.2 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/credential-provider-ini` | 3.972.42, 3.974.2 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/credential-provider-login` | 3.972.42, 3.973.2 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/credential-provider-node` | 3.972.43, 3.973.2 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/credential-provider-process` | 3.972.38, 3.972.91 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/credential-provider-sso` | 3.972.42, 3.974.2 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/credential-provider-web-identity` | 3.972.42, 3.973.2 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/credential-providers` | 3.1057.0 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
 | `@aws-sdk/middleware-bucket-endpoint` | 3.972.14 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
 | `@aws-sdk/middleware-expect-continue` | 3.972.12 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
 | `@aws-sdk/middleware-flexible-checksums` | 3.974.20 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
 | `@aws-sdk/middleware-location-constraint` | 3.972.10 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
 | `@aws-sdk/middleware-sdk-s3` | 3.972.41 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
 | `@aws-sdk/middleware-ssec` | 3.972.10 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/nested-clients` | 3.997.10 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/nested-clients` | 3.997.10, 3.998.10 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
 | `@aws-sdk/s3-request-presigner` | 3.1050.0 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/signature-v4-multi-region` | 3.996.27 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/token-providers` | 3.1049.0 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/types` | 3.973.8 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/util-locate-window` | 3.965.5 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws-sdk/xml-builder` | 3.972.24 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
-| `@aws/lambda-invoke-store` | 0.2.4 | Apache-2.0 | [link](https://github.com/awslabs/aws-lambda-invoke-store) |
+| `@aws-sdk/signature-v4-multi-region` | 3.996.27, 3.996.53 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/token-providers` | 3.1049.0, 3.1197.0 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/types` | 3.973.8, 3.975.2 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/util-locate-window` | 3.965.10, 3.965.5 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws-sdk/xml-builder` | 3.972.24, 3.972.45 | Apache-2.0 | [link](https://github.com/aws/aws-sdk-js-v3) |
+| `@aws/lambda-invoke-store` | 0.2.4, 0.3.0 | Apache-2.0 | [link](https://github.com/awslabs/aws-lambda-invoke-store) |
 | `@bufbuild/protobuf` | 2.12.0 | Apache-2.0 AND BSD-3-Clause | [link](https://github.com/bufbuild/protobuf-es) |
 | `@chevrotain/types` | 11.1.2 | Apache-2.0 | [link](https://github.com/Chevrotain/chevrotain) |
 | `@connectrpc/connect` | 2.0.0-rc.3 | Apache-2.0 | [link](https://github.com/connectrpc/connect-es) |
@@ -79,6 +82,9 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@grpc/proto-loader` | 0.8.1 | Apache-2.0 | [link](https://github.com/grpc/grpc-node) |
 | `@huggingface/tokenizers` | 0.1.3 | Apache-2.0 | [link](https://github.com/huggingface/tokenizers.js) |
 | `@huggingface/transformers` | 4.2.0 | Apache-2.0 | [link](https://github.com/huggingface/transformers.js) |
+| `@modelcontextprotocol/client` | 2.4.0 | Apache-2.0 | [link](https://github.com/modelcontextprotocol/typescript-sdk) |
+| `@modelcontextprotocol/core` | 2.4.0 | Apache-2.0 | [link](https://github.com/modelcontextprotocol/typescript-sdk) |
+| `@modelcontextprotocol/server` | 2.4.0 | Apache-2.0 | [link](https://github.com/modelcontextprotocol/typescript-sdk) |
 | `@mozilla/readability` | 0.6.0 | Apache-2.0 | [link](https://github.com/mozilla/readability) |
 | `@opentelemetry/api` | 1.9.0, 1.9.1 | Apache-2.0 | [link](https://github.com/open-telemetry/opentelemetry-js) |
 | `@opentelemetry/api-logs` | 0.214.0, 0.220.0 | Apache-2.0 | [link](https://github.com/open-telemetry/opentelemetry-js) |
@@ -171,20 +177,30 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@profoundlogic/hogan` | 3.0.4 | Apache-2.0 | [link](https://github.com/ProfoundLogic/hogan.js-ProfoundLogic) |
 | `@puppeteer/browsers` | 3.2.6 | Apache-2.0 | [link](https://github.com/puppeteer/puppeteer.git#main) |
 | `@scarf/scarf` | 1.4.0 | Apache-2.0 | [link](https://github.com/scarf-sh/scarf-js) |
-| `@smithy/core` | 3.24.3 | Apache-2.0 | [link](https://github.com/smithy-lang/smithy-typescript) |
-| `@smithy/credential-provider-imds` | 4.3.3 | Apache-2.0 | [link](https://github.com/smithy-lang/smithy-typescript) |
-| `@smithy/fetch-http-handler` | 5.4.3 | Apache-2.0 | [link](https://github.com/smithy-lang/smithy-typescript) |
+| `@sigstore/bundle` | 4.0.0 | Apache-2.0 | [link](https://github.com/sigstore/sigstore-js) |
+| `@sigstore/core` | 3.2.1 | Apache-2.0 | [link](https://github.com/sigstore/sigstore-js) |
+| `@sigstore/protobuf-specs` | 0.5.2 | Apache-2.0 | [link](https://github.com/sigstore/protobuf-specs) |
+| `@sigstore/sign` | 4.1.1 | Apache-2.0 | [link](https://github.com/sigstore/sigstore-js) |
+| `@sigstore/tuf` | 4.0.2 | Apache-2.0 | [link](https://github.com/sigstore/sigstore-js) |
+| `@sigstore/verify` | 3.1.1 | Apache-2.0 | [link](https://github.com/sigstore/sigstore-js) |
+| `@silvia-odwyer/photon-node` | 0.3.4 | Apache-2.0 | [link](https://github.com/silvia-odwyer/photon) |
+| `@smithy/core` | 3.24.3, 3.43.3 | Apache-2.0 | [link](https://github.com/smithy-lang/smithy-typescript) |
+| `@smithy/credential-provider-imds` | 4.3.3, 4.6.0 | Apache-2.0 | [link](https://github.com/smithy-lang/smithy-typescript) |
+| `@smithy/eventstream-codec` | 4.2.14 | Apache-2.0 | [link](https://github.com/smithy-lang/smithy-typescript) |
+| `@smithy/fetch-http-handler` | 5.4.3, 5.8.1 | Apache-2.0 | [link](https://github.com/smithy-lang/smithy-typescript) |
 | `@smithy/is-array-buffer` | 2.2.0 | Apache-2.0 | [link](https://github.com/awslabs/smithy-typescript) |
-| `@smithy/node-http-handler` | 4.7.3 | Apache-2.0 | [link](https://github.com/smithy-lang/smithy-typescript) |
-| `@smithy/signature-v4` | 5.4.3 | Apache-2.0 | [link](https://github.com/smithy-lang/smithy-typescript) |
-| `@smithy/types` | 4.14.2 | Apache-2.0 | [link](https://github.com/smithy-lang/smithy-typescript) |
-| `@smithy/util-buffer-from` | 2.2.0 | Apache-2.0 | [link](https://github.com/awslabs/smithy-typescript) |
-| `@smithy/util-utf8` | 2.3.0 | Apache-2.0 | [link](https://github.com/awslabs/smithy-typescript) |
+| `@smithy/node-http-handler` | 4.14.2, 4.7.3 | Apache-2.0 | [link](https://github.com/smithy-lang/smithy-typescript) |
+| `@smithy/signature-v4` | 5.4.3, 5.7.6 | Apache-2.0 | [link](https://github.com/smithy-lang/smithy-typescript) |
+| `@smithy/types` | 4.14.2, 4.21.0 | Apache-2.0 | [link](https://github.com/smithy-lang/smithy-typescript) |
+| `@smithy/util-buffer-from` | 2.2.0, 4.5.2 | Apache-2.0 | [link](https://github.com/awslabs/smithy-typescript) |
+| `@smithy/util-hex-encoding` | 4.5.2 | Apache-2.0 | [link](https://github.com/smithy-lang/smithy-typescript) |
+| `@smithy/util-utf8` | 2.3.0, 4.2.2 | Apache-2.0 | [link](https://github.com/awslabs/smithy-typescript) |
 | `@swc/core` | 1.15.30 | Apache-2.0 | [link](https://github.com/swc-project/swc) |
 | `@swc/counter` | 0.1.3 | Apache-2.0 | [link](https://github.com/swc-project/pkgs) |
 | `@swc/helpers` | 0.5.15, 0.5.17 | Apache-2.0 | [link](https://github.com/swc-project/swc) |
 | `@swc/types` | 0.1.26 | Apache-2.0 | [link](https://github.com/swc-project/swc) |
 | `@vercel/oidc` | 3.2.0 | Apache-2.0 | [link](https://github.com/vercel/vercel) |
+| `@workflow/serde` | 4.1.0 | Apache-2.0 | [link](https://github.com/vercel/workflow) |
 | `ai` | 6.0.168 | Apache-2.0 | [link](https://github.com/vercel/ai) |
 | `baseline-browser-mapping` | 2.11.20 | Apache-2.0 | [link](https://github.com/web-platform-dx/baseline-browser-mapping) |
 | `before-after-hook` | 4.0.0 | Apache-2.0 | [link](https://github.com/gr2m/before-after-hook) |
@@ -193,26 +209,27 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `cluster-key-slot` | 1.1.2 | Apache-2.0 | [link](https://github.com/Salakar/cluster-key-slot) |
 | `crc-32` | 1.2.2 | Apache-2.0 | [link](https://github.com/SheetJS/js-crc32) |
 | `denque` | 2.1.0 | Apache-2.0 | [link](https://github.com/invertase/denque) |
-| `detect-libc` | 2.1.2 | Apache-2.0 | [link](https://github.com/lovell/detect-libc) |
+| `detect-libc` | 1.0.3, 2.1.2 | Apache-2.0 | [link](https://github.com/lovell/detect-libc) |
 | `didyoumean` | 1.2.2 | Apache-2.0 | [link](https://github.com/dcporter/didyoumean.js) |
 | `docx-preview` | 0.3.7 | Apache-2.0 | [link](https://github.com/VolodymyrBaydalka/docxjs) |
 | `dompurify` | 3.5.1 | MPL-2.0 OR Apache-2.0 | [link](https://github.com/cure53/DOMPurify) |
-| `drizzle-orm` | 0.45.2 | Apache-2.0 | [link](https://github.com/drizzle-team/drizzle-orm) |
+| `drizzle-orm` | 0.45.2, 1.0.0-rc.5-169397b | Apache-2.0 | [link](https://github.com/drizzle-team/drizzle-orm) |
 | `ecdsa-sig-formatter` | 1.0.11 | Apache-2.0 | [link](https://github.com/Brightspace/node-ecdsa-sig-formatter) |
 | `ejs` | 3.1.10 | Apache-2.0 | [link](https://github.com/mde/ejs) |
+| `exponential-backoff` | 3.1.3 | Apache-2.0 | [link](https://github.com/coveooss/exponential-backoff) |
 | `filelist` | 1.0.6 | Apache-2.0 | [link](https://github.com/mde/filelist) |
 | `flatbuffers` | 25.9.23 | Apache-2.0 | [link](https://github.com/google/flatbuffers) |
-| `gaxios` | 7.1.3 | Apache-2.0 | [link](https://github.com/googleapis/google-cloud-node-core) |
+| `gaxios` | 7.1.3, 7.3.1 | Apache-2.0 | [link](https://github.com/googleapis/google-cloud-node-core) |
 | `gcp-metadata` | 8.1.2 | Apache-2.0 | [link](https://github.com/googleapis/google-cloud-node-core) |
-| `google-auth-library` | 10.5.0 | Apache-2.0 | [link](https://github.com/googleapis/google-auth-library-nodejs) |
-| `google-logging-utils` | 1.1.2 | Apache-2.0 | [link](https://github.com/googleapis/gax-nodejs) |
+| `google-auth-library` | 10.5.0, 10.9.1 | Apache-2.0 | [link](https://github.com/googleapis/google-auth-library-nodejs) |
+| `google-logging-utils` | 1.1.2, 1.1.3 | Apache-2.0 | [link](https://github.com/googleapis/gax-nodejs) |
 | `googleapis` | 164.1.0 | Apache-2.0 | [link](https://github.com/googleapis/google-api-nodejs-client) |
 | `googleapis-common` | 8.0.0 | Apache-2.0 | [link](https://github.com/googleapis/nodejs-googleapis-common) |
 | `idb-keyval` | 6.2.2 | Apache-2.0 | [link](https://github.com/jakearchibald/idb-keyval) |
 | `import-in-the-middle` | 3.0.1 | Apache-2.0 | [link](https://github.com/nodejs/import-in-the-middle) |
 | `jake` | 10.9.4 | Apache-2.0 | [link](https://github.com/jakejs/jake) |
 | `long` | 5.3.2 | Apache-2.0 | [link](https://github.com/dcodeIO/long.js) |
-| `openai` | 5.23.2, 6.34.0 | Apache-2.0 | [link](https://github.com/openai/openai-node) |
+| `openai` | 5.23.2, 6.34.0, 6.49.0 | Apache-2.0 | [link](https://github.com/openai/openai-node) |
 | `opossum` | 9.0.0 | Apache-2.0 | [link](https://github.com/nodeshift/opossum) |
 | `pdfjs-dist` | 4.8.69, 5.4.296, 6.2.108 | Apache-2.0 | [link](https://github.com/mozilla/pdf.js) |
 | `playwright` | 1.60.0 | Apache-2.0 | [link](https://github.com/microsoft/playwright) |
@@ -223,6 +240,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `readdir-glob` | 1.1.3 | Apache-2.0 | [link](https://github.com/Yqnn/node-readdir-glob) |
 | `semifies` | 1.0.0 | Apache-2.0 | [link](https://github.com/holepunchto/semifies) |
 | `sharp` | 0.35.5 | Apache-2.0 | [link](https://github.com/lovell/sharp) |
+| `sigstore` | 4.1.1 | Apache-2.0 | [link](https://github.com/sigstore/sigstore-js) |
 | `spdx-correct` | 3.2.0 | Apache-2.0 | [link](https://github.com/jslicense/spdx-correct.js) |
 | `ssh2-sftp-client` | 11.0.0 | Apache-2.0 | [link](https://github.com/theophilusx/ssh2-sftp-client) |
 | `swagger-ui-dist` | 5.32.5 | Apache-2.0 | [link](https://github.com/swagger-api/swagger-ui) |
@@ -237,7 +255,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `webdriver-bidi-protocol` | 1.0.1 | Apache-2.0 | [link](https://github.com/GoogleChromeLabs/webdriver-bidi-protocol) |
 | `xml-name-validator` | 5.0.0 | Apache-2.0 | [link](https://github.com/jsdom/xml-name-validator) |
 
-## BSD (59)
+## BSD (62)
 
 | Package | Version(s) | License | Source |
 |---|---|---|---|
@@ -265,7 +283,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `d3-shape` | 1.3.7, 3.2.0 | BSD-3-Clause | [link](https://github.com/d3/d3-shape) |
 | `deepmerge-ts` | 8.0.2 | BSD-3-Clause | [link](https://github.com/RebeccaStevens/deepmerge-ts) |
 | `devtools-protocol` | 0.0.1704951 | BSD-3-Clause | [link](https://github.com/ChromeDevTools/devtools-protocol) |
-| `diff` | 8.0.4 | BSD-3-Clause | [link](https://github.com/kpdecker/jsdiff) |
+| `diff` | 8.0.4, 9.0.0 | BSD-3-Clause | [link](https://github.com/kpdecker/jsdiff) |
 | `dingbat-to-unicode` | 1.0.1 | BSD-2-Clause | [link](https://github.com/mwilliamson/dingbat-to-unicode) |
 | `domelementtype` | 2.3.0, 3.0.0 | BSD-2-Clause | [link](https://github.com/fb55/domelementtype) |
 | `domhandler` | 5.0.3, 6.0.1 | BSD-2-Clause | [link](https://github.com/fb55/domhandler) |
@@ -274,11 +292,13 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `duck` | 0.1.12 | BSD | [link](https://github.com/mwilliamson/duck.js) |
 | `duplexer2` | 0.1.4 | BSD-3-Clause | [link](https://github.com/deoxxa/duplexer2) |
 | `entities` | 2.2.0, 4.5.0, 7.0.1, 9.0.0 | BSD-2-Clause | [link](https://github.com/fb55/entities) |
+| `esprima` | 4.0.1 | BSD-2-Clause | [link](https://github.com/jquery/esprima) |
 | `esquery` | 1.7.0 | BSD-3-Clause | [link](https://github.com/estools/esquery) |
 | `estraverse` | 5.3.0 | BSD-2-Clause | [link](https://github.com/estools/estraverse) |
 | `fast-uri` | 3.1.7 | BSD-3-Clause | [link](https://github.com/fastify/fast-uri) |
 | `global-agent` | 3.0.0 | BSD-3-Clause | [link](https://github.com/gajus/global-agent) |
 | `highlight.js` | 10.7.3, 11.11.1 | BSD-3-Clause | [link](https://github.com/highlightjs/highlight.js) |
+| `http-cache-semantics` | 4.3.0 | BSD-2-Clause | [link](https://github.com/kornelski/http-cache-semantics) |
 | `ieee754` | 1.2.1 | BSD-3-Clause | [link](https://github.com/feross/ieee754) |
 | `intl-messageformat` | 11.2.6 | BSD-3-Clause | [link](https://github.com/formatjs/formatjs) |
 | `json-schema-typed` | 8.0.2 | BSD-2-Clause | [link](https://github.com/RemyRylan/json-schema-typed) |
@@ -286,6 +306,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `lop` | 0.4.2 | BSD-2-Clause | [link](https://github.com/mwilliamson/lop) |
 | `mammoth` | 1.13.1 | BSD-2-Clause | [link](https://github.com/mwilliamson/mammoth.js) |
 | `normalize-package-data` | 5.0.0 | BSD-2-Clause | [link](https://github.com/npm/normalize-package-data) |
+| `npm-install-checks` | 8.0.0 | BSD-2-Clause | [link](https://github.com/npm/npm-install-checks) |
 | `nth-check` | 2.1.1 | BSD-2-Clause | [link](https://github.com/fb55/nth-check) |
 | `option` | 0.2.4 | BSD-2-Clause | [link](https://github.com/mwilliamson/node-options) |
 | `protobufjs` | 7.6.5 | BSD-3-Clause | [link](https://github.com/protobufjs/protobuf.js) |
@@ -295,21 +316,24 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `rw` | 1.3.3 | BSD-3-Clause | [link](https://github.com/mbostock/rw) |
 | `source-map` | 0.6.1 | BSD-3-Clause | [link](https://github.com/mozilla/source-map) |
 | `source-map-js` | 1.2.2 | BSD-3-Clause | [link](https://github.com/7rulnik/source-map-js) |
-| `sprintf-js` | 1.1.3 | BSD-3-Clause | [link](https://github.com/alexei/sprintf.js) |
+| `sprintf-js` | 1.0.3, 1.1.3 | BSD-3-Clause | [link](https://github.com/alexei/sprintf.js) |
 | `tough-cookie` | 5.1.2 | BSD-3-Clause | [link](https://github.com/salesforce/tough-cookie) |
 | `url-template` | 2.0.8 | BSD | [link](https://github.com/bramstein/url-template) |
 | `user-agents` | 2.1.42 | BSD-2-Clause | [link](https://github.com/intoli/user-agents) |
 | `webidl-conversions` | 3.0.1, 7.0.0 | BSD-2-Clause | [link](https://github.com/jsdom/webidl-conversions) |
 
-## BlueOak-1.0.0 (5)
+## BlueOak-1.0.0 (8)
 
 | Package | Version(s) | License | Source |
 |---|---|---|---|
+| `common-ancestor-path` | 2.0.0 | BlueOak-1.0.0 | [link](https://github.com/isaacs/common-ancestor-path) |
 | `jackspeak` | 3.4.3 | BlueOak-1.0.0 | [link](https://github.com/isaacs/jackspeak) |
-| `minipass` | 7.1.3 | BlueOak-1.0.0 | [link](https://github.com/isaacs/minipass) |
+| `minipass` | 3.3.6, 7.1.3 | BlueOak-1.0.0 | [link](https://github.com/isaacs/minipass) |
+| `minipass-flush` | 1.0.7 | BlueOak-1.0.0 | [link](https://github.com/isaacs/minipass-flush) |
 | `package-json-from-dist` | 1.0.1 | BlueOak-1.0.0 | [link](https://github.com/isaacs/package-json-from-dist) |
-| `path-scurry` | 1.11.1 | BlueOak-1.0.0 | [link](https://github.com/isaacs/path-scurry) |
+| `path-scurry` | 1.11.1, 2.0.2 | BlueOak-1.0.0 | [link](https://github.com/isaacs/path-scurry) |
 | `sax` | 1.4.1, 1.6.0 | BlueOak-1.0.0 | [link](https://github.com/isaacs/sax-js) |
+| `tar` | 8.2.0 | BlueOak-1.0.0 | [link](https://github.com/isaacs/node-tar) |
 
 ## CC-BY (2)
 
@@ -322,7 +346,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 
 | Package | Version(s) | License | Source |
 |---|---|---|---|
-| `spdx-license-ids` | 3.0.23 | CC0-1.0 | [link](https://github.com/jslicense/spdx-license-ids) |
+| `spdx-license-ids` | 3.0.23, 3.0.24 | CC0-1.0 | [link](https://github.com/jslicense/spdx-license-ids) |
 
 ## Custom: LICENSE (1)
 
@@ -358,20 +382,38 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@syncfusion/ej2-spreadsheet` | 32.2.9 | Custom: license | [link](https://github.com/syncfusion/ej2-javascript-ui-controls.git#master) |
 | `@syncfusion/ej2-svg-base` | 32.2.3 | Custom: license | [link](https://github.com/syncfusion/ej2-javascript-ui-controls) |
 
-## ISC (89)
+## ISC (131)
 
 | Package | Version(s) | License | Source |
 |---|---|---|---|
 | `@finom/zod-to-json-schema` | 3.24.11 | ISC | [link](https://github.com/StefanTerdell/zod-to-json-schema) |
 | `@isaacs/cliui` | 8.0.2 | ISC | [link](https://github.com/yargs/cliui) |
+| `@isaacs/string-locale-compare` | 1.1.0 | ISC | [link](https://github.com/isaacs/string-locale-compare) |
 | `@msgpack/msgpack` | 3.1.2 | ISC | [link](https://github.com/msgpack/msgpack-javascript) |
-| `@npmcli/fs` | 3.1.1 | ISC | [link](https://github.com/npm/fs) |
+| `@npmcli/agent` | 4.0.2 | ISC | [link](https://github.com/npm/agent) |
+| `@npmcli/arborist` | 9.4.0 | ISC | [link](https://github.com/npm/cli) |
+| `@npmcli/config` | 10.8.1 | ISC | [link](https://github.com/npm/cli) |
+| `@npmcli/fs` | 3.1.1, 5.0.0 | ISC | [link](https://github.com/npm/fs) |
+| `@npmcli/git` | 7.0.2 | ISC | [link](https://github.com/npm/git) |
+| `@npmcli/installed-package-contents` | 4.0.0 | ISC | [link](https://github.com/npm/installed-package-contents) |
+| `@npmcli/map-workspaces` | 5.0.3 | ISC | [link](https://github.com/npm/map-workspaces) |
+| `@npmcli/metavuln-calculator` | 9.0.3 | ISC | [link](https://github.com/npm/metavuln-calculator) |
+| `@npmcli/name-from-folder` | 4.0.0 | ISC | [link](https://github.com/npm/name-from-folder) |
+| `@npmcli/node-gyp` | 5.0.0 | ISC | [link](https://github.com/npm/node-gyp) |
+| `@npmcli/package-json` | 7.0.5 | ISC | [link](https://github.com/npm/package-json) |
+| `@npmcli/promise-spawn` | 9.0.3 | ISC | [link](https://github.com/npm/promise-spawn) |
+| `@npmcli/query` | 5.0.0 | ISC | [link](https://github.com/npm/query) |
+| `@npmcli/redact` | 4.0.0 | ISC | [link](https://github.com/npm/redact) |
+| `@npmcli/run-script` | 10.0.4 | ISC | [link](https://github.com/npm/run-script) |
 | `@ungap/structured-clone` | 1.3.0 | ISC | [link](https://github.com/ungap/structured-clone) |
-| `abbrev` | 1.1.1, 2.0.0 | ISC | [link](https://github.com/isaacs/abbrev-js) |
+| `abbrev` | 1.1.1, 2.0.0, 4.0.0 | ISC | [link](https://github.com/isaacs/abbrev-js) |
 | `anymatch` | 3.1.3 | ISC | [link](https://github.com/micromatch/anymatch) |
+| `bin-links` | 6.0.3 | ISC | [link](https://github.com/npm/bin-links) |
 | `boolbase` | 1.0.0 | ISC | [link](https://github.com/fb55/boolbase) |
+| `cacache` | 20.0.4 | ISC | [link](https://github.com/npm/cacache) |
 | `chownr` | 1.1.4 | ISC | [link](https://github.com/isaacs/chownr) |
 | `cliui` | 8.0.1, 9.0.1 | ISC | [link](https://github.com/yargs/cliui) |
+| `cmd-shim` | 8.0.0 | ISC | [link](https://github.com/npm/cmd-shim) |
 | `d3` | 7.9.0 | ISC | [link](https://github.com/d3/d3) |
 | `d3-axis` | 3.0.0 | ISC | [link](https://github.com/d3/d3-axis) |
 | `d3-brush` | 3.0.0 | ISC | [link](https://github.com/d3/d3-brush) |
@@ -406,62 +448,87 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `express-async-errors` | 3.1.1 | ISC | [link](https://github.com/davidbanham/express-async-errors) |
 | `fastq` | 1.20.1 | ISC | [link](https://github.com/mcollina/fastq) |
 | `foreground-child` | 3.3.1 | ISC | [link](https://github.com/tapjs/foreground-child) |
+| `fs-minipass` | 3.0.3 | ISC | [link](https://github.com/npm/fs-minipass) |
 | `fs.realpath` | 1.0.0 | ISC | [link](https://github.com/isaacs/fs.realpath) |
 | `get-caller-file` | 2.0.5 | ISC | [link](https://github.com/stefanpenner/get-caller-file) |
 | `github-slugger` | 2.0.0 | ISC | [link](https://github.com/Flet/github-slugger) |
-| `glob` | 10.5.0, 7.2.3 | ISC | [link](https://github.com/isaacs/node-glob) |
+| `glob` | 10.5.0, 13.0.5, 7.2.3 | ISC | [link](https://github.com/isaacs/node-glob) |
 | `glob-parent` | 5.1.2, 6.0.2 | ISC | [link](https://github.com/gulpjs/glob-parent) |
-| `graceful-fs` | 4.2.11 | ISC | [link](https://github.com/isaacs/node-graceful-fs) |
+| `graceful-fs` | 4.2.11, 4.2.12 | ISC | [link](https://github.com/isaacs/node-graceful-fs) |
 | `guid-typescript` | 1.0.9 | ISC | [link](https://github.com/NicolasDeveloper/guid-typescript) |
 | `hast-util-from-dom` | 5.0.1 | ISC | [link](https://github.com/syntax-tree/hast-util-from-dom) |
-| `hosted-git-info` | 6.1.3 | ISC | [link](https://github.com/npm/hosted-git-info) |
+| `hosted-git-info` | 6.1.3, 9.0.3 | ISC | [link](https://github.com/npm/hosted-git-info) |
 | `https` | 1.0.0 | ISC |  |
+| `ignore-walk` | 8.0.0 | ISC | [link](https://github.com/npm/ignore-walk) |
 | `inflight` | 1.0.6 | ISC | [link](https://github.com/npm/inflight) |
 | `inherits` | 2.0.4 | ISC | [link](https://github.com/isaacs/inherits) |
-| `ini` | 1.3.8 | ISC | [link](https://github.com/isaacs/ini) |
+| `ini` | 1.3.8, 6.0.0 | ISC | [link](https://github.com/isaacs/ini) |
 | `internmap` | 1.0.1, 2.0.3 | ISC | [link](https://github.com/mbostock/internmap) |
-| `isexe` | 2.0.0 | ISC | [link](https://github.com/isaacs/isexe) |
+| `isexe` | 2.0.0, 4.0.0 | ISC | [link](https://github.com/isaacs/isexe) |
+| `json-stringify-nice` | 1.1.4 | ISC | [link](https://github.com/isaacs/json-stringify-nice) |
 | `json-stringify-safe` | 5.0.1 | ISC | [link](https://github.com/isaacs/json-stringify-safe) |
-| `lru-cache` | 10.4.3, 6.0.0, 7.18.3 | ISC | [link](https://github.com/isaacs/node-lru-cache) |
+| `lru-cache` | 10.4.3, 11.6.6, 6.0.0, 7.18.3 | ISC | [link](https://github.com/isaacs/node-lru-cache) |
 | `lucide-react` | 0.454.0 | ISC | [link](https://github.com/lucide-icons/lucide) |
+| `make-fetch-happen` | 15.0.6 | ISC | [link](https://github.com/npm/make-fetch-happen) |
 | `meriyah` | 6.1.4 | ISC | [link](https://github.com/meriyah/meriyah) |
 | `minimalistic-assert` | 1.0.1 | ISC | [link](https://github.com/calvinmetcalf/minimalistic-assert) |
-| `minimatch` | 3.1.5, 5.1.9, 9.0.9 | ISC | [link](https://github.com/isaacs/minimatch) |
+| `minimatch` | 10.2.5, 3.1.5, 5.1.9, 9.0.9 | ISC | [link](https://github.com/isaacs/minimatch) |
+| `minipass-collect` | 2.0.1 | ISC | [link](https://github.com/isaacs/minipass-collect) |
+| `minipass-pipeline` | 1.2.4 | ISC |  |
+| `minipass-sized` | 2.0.0 | ISC | [link](https://github.com/isaacs/minipass-sized) |
 | `next-auth` | 4.24.15 | ISC | [link](https://github.com/nextauthjs/next-auth) |
 | `node-cron` | 3.0.3 | ISC | [link](https://github.com/merencia/node-cron) |
-| `npm-normalize-package-bin` | 3.0.0 | ISC | [link](https://github.com/npm/npm-normalize-package-bin) |
+| `npm-bundled` | 5.0.0 | ISC | [link](https://github.com/npm/npm-bundled) |
+| `npm-normalize-package-bin` | 3.0.0, 5.0.0 | ISC | [link](https://github.com/npm/npm-normalize-package-bin) |
+| `npm-package-arg` | 13.0.2 | ISC | [link](https://github.com/npm/npm-package-arg) |
+| `npm-packlist` | 10.0.4 | ISC | [link](https://github.com/npm/npm-packlist) |
+| `npm-pick-manifest` | 11.0.3 | ISC | [link](https://github.com/npm/npm-pick-manifest) |
+| `npm-registry-fetch` | 19.1.1 | ISC | [link](https://github.com/npm/npm-registry-fetch) |
 | `once` | 1.4.0 | ISC | [link](https://github.com/isaacs/once) |
+| `pacote` | 21.5.1 | ISC | [link](https://github.com/npm/pacote) |
+| `parse-conflict-json` | 5.0.1 | ISC | [link](https://github.com/npm/parse-conflict-json) |
 | `pg-int8` | 1.0.1 | ISC | [link](https://github.com/charmander/pg-int8) |
 | `picocolors` | 1.1.1 | ISC | [link](https://github.com/alexeyraspopov/picocolors) |
+| `proc-log` | 6.1.0 | ISC | [link](https://github.com/npm/proc-log) |
+| `proggy` | 4.0.0 | ISC | [link](https://github.com/npm/proggy) |
+| `promise-all-reject-late` | 1.0.1 | ISC |  |
+| `promise-call-limit` | 3.0.2 | ISC | [link](https://github.com/isaacs/promise-call-limit) |
+| `read-cmd-shim` | 6.0.0 | ISC | [link](https://github.com/npm/read-cmd-shim) |
 | `read-installed-packages` | 2.0.1 | ISC | [link](https://github.com/Semigradsky/read-installed) |
 | `read-package-json` | 6.0.4 | ISC | [link](https://github.com/npm/read-package-json) |
 | `rimraf` | 5.0.10 | ISC | [link](https://github.com/isaacs/rimraf) |
 | `saxes` | 5.0.1, 6.0.0 | ISC | [link](https://github.com/lddubeau/saxes) |
-| `semver` | 7.7.4, 7.8.0, 7.8.5 | ISC | [link](https://github.com/npm/node-semver) |
+| `semver` | 7.7.4, 7.8.0, 7.8.5, 7.8.6 | ISC | [link](https://github.com/npm/node-semver) |
 | `setprototypeof` | 1.2.0 | ISC | [link](https://github.com/wesleytodd/setprototypeof) |
-| `signal-exit` | 4.1.0 | ISC | [link](https://github.com/tapjs/signal-exit) |
+| `signal-exit` | 3.0.7, 4.1.0 | ISC | [link](https://github.com/tapjs/signal-exit) |
 | `slide` | 1.1.6 | ISC | [link](https://github.com/isaacs/slide-flow-control) |
 | `split2` | 4.2.0 | ISC | [link](https://github.com/mcollina/split2) |
+| `ssri` | 13.0.1 | ISC | [link](https://github.com/npm/ssri) |
 | `string-similarity` | 4.0.4 | ISC | [link](https://github.com/aceakash/string-similarity) |
+| `treeverse` | 3.0.0 | ISC | [link](https://github.com/npm/treeverse) |
 | `universal-user-agent` | 7.0.3 | ISC | [link](https://github.com/gr2m/universal-user-agent) |
-| `which` | 2.0.2 | ISC | [link](https://github.com/isaacs/node-which) |
+| `validate-npm-package-name` | 7.0.2 | ISC | [link](https://github.com/npm/validate-npm-package-name) |
+| `walk-up-path` | 4.0.0 | ISC | [link](https://github.com/isaacs/walk-up-path) |
+| `which` | 2.0.2, 6.0.1 | ISC | [link](https://github.com/isaacs/node-which) |
 | `wrappy` | 1.0.2 | ISC | [link](https://github.com/npm/wrappy) |
+| `write-file-atomic` | 7.0.1 | ISC | [link](https://github.com/npm/write-file-atomic) |
 | `y18n` | 5.0.8 | ISC | [link](https://github.com/yargs/y18n) |
 | `yallist` | 4.0.0 | ISC | [link](https://github.com/isaacs/yallist) |
 | `yaml` | 2.8.3, 2.9.0 | ISC | [link](https://github.com/eemeli/yaml) |
 | `yargs-parser` | 21.1.1, 22.0.0 | ISC | [link](https://github.com/yargs/yargs-parser) |
 | `zod-to-json-schema` | 3.25.2 | ISC | [link](https://github.com/StefanTerdell/zod-to-json-schema) |
 
-## MIT (1102)
+## MIT (1187)
 
 | Package | Version(s) | License | Source |
 |---|---|---|---|
 | `@alloc/quick-lru` | 5.2.0 | MIT | [link](https://github.com/sindresorhus/quick-lru) |
 | `@antfu/install-pkg` | 1.1.0 | MIT | [link](https://github.com/antfu/install-pkg) |
-| `@anthropic-ai/sdk` | 0.92.0 | MIT | [link](https://github.com/anthropics/anthropic-sdk-typescript) |
+| `@anthropic-ai/sdk` | 0.71.2, 0.92.0 | MIT | [link](https://github.com/anthropics/anthropic-sdk-typescript) |
+| `@anycable/core` | 0.9.2 | MIT | [link](https://github.com/anycable/anycable-client) |
 | `@apm-js-collab/code-transformer-bundler-plugins` | 0.5.0 | MIT | [link](https://github.com/apm-js-collab/code-transformer-bundler-plugins) |
 | `@asamuzakjp/css-color` | 3.2.0 | MIT | [link](https://github.com/asamuzaK/cssColor) |
-| `@babel/runtime` | 7.29.2 | MIT | [link](https://github.com/babel/babel) |
+| `@babel/runtime` | 7.29.2, 7.29.20 | MIT | [link](https://github.com/babel/babel) |
 | `@borewit/text-codec` | 0.2.2 | MIT | [link](https://github.com/Borewit/text-codec) |
 | `@braintree/sanitize-url` | 7.1.2 | MIT | [link](https://github.com/braintree/sanitize-url) |
 | `@bull-board/api` | 6.12.0 | MIT | [link](https://github.com/felixmosh/bull-board) |
@@ -477,10 +544,16 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@csstools/css-parser-algorithms` | 3.0.5 | MIT | [link](https://github.com/csstools/postcss-plugins) |
 | `@csstools/css-tokenizer` | 3.0.4 | MIT | [link](https://github.com/csstools/postcss-plugins) |
 | `@e2b/code-interpreter` | 1.5.1 | MIT | [link](https://github.com/e2b-dev/code-interpreter) |
+| `@effect/platform-node` | 4.1.0 | MIT | [link](https://github.com/Effect-TS/effect) |
+| `@effect/platform-node-shared` | 4.1.0 | MIT | [link](https://github.com/Effect-TS/effect) |
+| `@effect/sql-sqlite-bun` | 4.1.0 | MIT | [link](https://github.com/Effect-TS/effect) |
+| `@effect/sql-sqlite-node` | 4.1.0 | MIT | [link](https://github.com/Effect-TS/effect) |
 | `@elevenlabs/elevenlabs-js` | 2.49.1 | MIT | [link](https://github.com/elevenlabs/elevenlabs-js) |
 | `@fal-ai/client` | 1.7.0 | MIT | [link](https://github.com/fal-ai/fal-js) |
 | `@fast-csv/format` | 4.3.5 | MIT | [link](https://github.com/C2FO/fast-csv) |
 | `@fast-csv/parse` | 4.3.6 | MIT | [link](https://github.com/C2FO/fast-csv) |
+| `@ff-labs/fff-bun` | 0.10.5 | MIT | [link](https://github.com/dmtrKovalenko/fff) |
+| `@ff-labs/fff-node` | 0.10.5 | MIT | [link](https://github.com/dmtrKovalenko/fff) |
 | `@floating-ui/core` | 1.7.5 | MIT | [link](https://github.com/floating-ui/floating-ui) |
 | `@floating-ui/dom` | 1.7.6 | MIT | [link](https://github.com/floating-ui/floating-ui) |
 | `@floating-ui/react-dom` | 2.1.8 | MIT | [link](https://github.com/floating-ui/floating-ui) |
@@ -489,6 +562,8 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@formatjs/icu-messageformat-parser` | 3.5.9 | MIT | [link](https://github.com/formatjs/formatjs) |
 | `@formatjs/icu-skeleton-parser` | 2.1.9 | MIT | [link](https://github.com/formatjs/formatjs) |
 | `@formatjs/intl-localematcher` | 0.8.3 | MIT | [link](https://github.com/formatjs/formatjs) |
+| `@gar/promise-retry` | 1.0.3 | MIT | [link](https://github.com/wraithgar/node-promise-retry) |
+| `@graphql-typed-document-node/core` | 3.3.0 | MIT | [link](https://github.com/dotansimha/graphql-typed-document-node) |
 | `@hexagon/base64` | 1.1.28 | MIT | [link](https://github.com/hexagon/base64) |
 | `@hono/node-server` | 1.19.17 | MIT | [link](https://github.com/honojs/node-server) |
 | `@huggingface/jinja` | 0.5.9 | MIT | [link](https://github.com/huggingface/huggingface.js) |
@@ -524,6 +599,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@llamaindex/openai` | 0.4.23 | MIT | [link](https://github.com/run-llama/LlamaIndexTS) |
 | `@llamaindex/workflow` | 1.1.24, 1.1.25 | MIT | [link](https://github.com/run-llama/LlamaIndexTS) |
 | `@llamaindex/workflow-core` | 1.3.4 | MIT | [link](https://github.com/run-llama/workflows-ts) |
+| `@lydell/node-pty` | 1.2.0-beta.12 | MIT | [link](https://github.com/lydell/node-pty) |
 | `@mermaid-js/parser` | 1.2.0 | MIT | [link](https://github.com/mermaid-js/mermaid) |
 | `@modelcontextprotocol/sdk` | 1.32.1 | MIT | [link](https://github.com/modelcontextprotocol/typescript-sdk) |
 | `@monaco-editor/loader` | 1.7.0 | MIT | [link](https://github.com/suren-atoyan/monaco-loader) |
@@ -537,6 +613,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@nodelib/fs.scandir` | 2.1.5 | MIT | [link](https://github.com/nodelib/nodelib.git#master) |
 | `@nodelib/fs.stat` | 2.0.5 | MIT | [link](https://github.com/nodelib/nodelib.git#master) |
 | `@nodelib/fs.walk` | 1.2.8 | MIT | [link](https://github.com/nodelib/nodelib.git#master) |
+| `@number0/iroh` | 1.2.0 | MIT OR Apache-2.0 | [link](https://github.com/n0-computer/iroh-ffi) |
 | `@octokit/app` | 16.1.2 | MIT | [link](https://github.com/octokit/app.js) |
 | `@octokit/auth-app` | 8.2.0 | MIT | [link](https://github.com/octokit/auth-app.js) |
 | `@octokit/auth-oauth-app` | 9.0.3 | MIT | [link](https://github.com/octokit/auth-oauth-app.js) |
@@ -562,9 +639,23 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@octokit/types` | 16.0.0 | MIT | [link](https://github.com/octokit/types.ts) |
 | `@octokit/webhooks` | 14.2.0 | MIT | [link](https://github.com/octokit/webhooks.js) |
 | `@octokit/webhooks-methods` | 6.0.0 | MIT | [link](https://github.com/octokit/webhooks-methods.js) |
+| `@opencode/ai` | 2.6.7 | MIT | [link](https://github.com/anomalyco/opencode) |
+| `@opencode/client` | 2.6.7 | MIT | [link](https://github.com/anomalyco/opencode) |
+| `@opencode/codemode` | 2.6.7 | MIT | [link](https://github.com/anomalyco/opencode) |
+| `@opencode/core` | 2.6.7 | MIT | [link](https://github.com/anomalyco/opencode) |
+| `@opencode/plugin` | 2.6.7 | MIT | [link](https://github.com/anomalyco/opencode) |
+| `@opencode/plugin-browser` | 2.6.7 | MIT | [link](https://github.com/anomalyco/opencode) |
+| `@opencode/protocol` | 2.6.7 | MIT | [link](https://github.com/anomalyco/opencode) |
+| `@opencode/pty` | 0.6.1 | MIT | [link](https://github.com/anomalyco/opencode) |
+| `@opencode/schema` | 2.6.7 | MIT | [link](https://github.com/anomalyco/opencode) |
+| `@opencode/sdk` | 2.6.7 | MIT | [link](https://github.com/anomalyco/opencode) |
+| `@opencode/server` | 2.6.7 | MIT | [link](https://github.com/anomalyco/opencode) |
+| `@opencode/simulation` | 2.6.7 | MIT | [link](https://github.com/anomalyco/opencode) |
+| `@opencode/util` | 2.6.7 | MIT | [link](https://github.com/anomalyco/opencode) |
+| `@opentui/core` | 0.9.18 | MIT | [link](https://github.com/anomalyco/opentui) |
 | `@panva/hkdf` | 1.2.1 | MIT | [link](https://github.com/panva/hkdf) |
 | `@paralleldrive/cuid2` | 2.3.1 | MIT | [link](https://github.com/ericelliott/cuid2) |
-| `@parcel/watcher` | 2.5.6 | MIT | [link](https://github.com/parcel-bundler/watcher) |
+| `@parcel/watcher` | 2.5.1, 2.5.6 | MIT | [link](https://github.com/parcel-bundler/watcher) |
 | `@pdf-lib/standard-fonts` | 1.0.0 | MIT | [link](https://github.com/Hopding/standard-fonts) |
 | `@pdf-lib/upng` | 1.0.1 | MIT | [link](https://github.com/Hopding/upng) |
 | `@peculiar/asn1-android` | 2.7.0 | MIT | [link](https://github.com/PeculiarVentures/asn1-schema) |
@@ -621,6 +712,11 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@radix-ui/react-use-size` | 1.1.0, 1.1.1 | MIT | [link](https://github.com/radix-ui/primitives) |
 | `@radix-ui/react-visually-hidden` | 1.1.1, 1.2.3 | MIT | [link](https://github.com/radix-ui/primitives) |
 | `@radix-ui/rect` | 1.1.0, 1.1.1 | MIT | [link](https://github.com/radix-ui/primitives) |
+| `@redis/bloom` | 6.4.0 | MIT | [link](https://github.com/redis/node-redis) |
+| `@redis/client` | 6.4.0 | MIT | [link](https://github.com/redis/node-redis) |
+| `@redis/json` | 6.4.0 | MIT | [link](https://github.com/redis/node-redis) |
+| `@redis/search` | 6.4.0 | MIT | [link](https://github.com/redis/node-redis) |
+| `@redis/time-series` | 6.4.0 | MIT | [link](https://github.com/redis/node-redis) |
 | `@reduxjs/toolkit` | 2.11.2 | MIT | [link](https://github.com/reduxjs/redux-toolkit) |
 | `@schummar/icu-type-parser` | 1.21.5 | MIT | [link](https://github.com/schummar/schummar-translate) |
 | `@selderee/plugin-htmlparser2` | 0.11.0 | MIT | [link](https://github.com/mxxii/selderee) |
@@ -648,6 +744,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@simple-git/argv-parser` | 2.0.1 | MIT | [link](https://github.com/steveukx/git-js) |
 | `@simplewebauthn/server` | 11.0.0 | MIT | [link](https://github.com/MasterKale/SimpleWebAuthn) |
 | `@simplewebauthn/types` | 11.0.0 | MIT | [link](https://github.com/MasterKale/SimpleWebAuthn) |
+| `@socket.io/component-emitter` | 3.1.2 | MIT | [link](https://github.com/socketio/emitter) |
 | `@standard-schema/spec` | 1.1.0 | MIT | [link](https://github.com/standard-schema/standard-schema) |
 | `@standard-schema/utils` | 0.3.0 | MIT | [link](https://github.com/standard-schema/standard-schema) |
 | `@tarikjabiri/dxf` | 2.8.9 | MIT | [link](https://github.com/dxfjs/writer) |
@@ -696,6 +793,8 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@tiptap/starter-kit` | 3.31.3 | MIT | [link](https://github.com/ueberdosis/tiptap) |
 | `@tokenizer/inflate` | 0.4.1 | MIT | [link](https://github.com/Borewit/tokenizer-inflate) |
 | `@tokenizer/token` | 0.3.0 | MIT | [link](https://github.com/Borewit/tokenizer-token) |
+| `@tufjs/canonical-json` | 2.0.0 | MIT | [link](https://github.com/theupdateframework/tuf-js) |
+| `@tufjs/models` | 4.1.0 | MIT | [link](https://github.com/theupdateframework/tuf-js) |
 | `@types/aws-lambda` | 8.10.161 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
 | `@types/bcryptjs` | 2.4.6 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
 | `@types/body-parser` | 1.19.6 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
@@ -751,7 +850,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@types/ms` | 2.1.0 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
 | `@types/multer` | 2.1.0 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
 | `@types/mysql` | 2.15.27 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
-| `@types/node` | 14.18.63, 20.19.41, 22.19.19, 24.12.4 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
+| `@types/node` | 14.18.63, 20.19.41, 22.19.19, 24.12.4, 26.6.12 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
 | `@types/nodemailer` | 6.4.23 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
 | `@types/oracledb` | 6.5.2 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
 | `@types/pg` | 8.15.6 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
@@ -767,19 +866,20 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@types/trusted-types` | 2.0.7 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
 | `@types/unist` | 2.0.11, 3.0.3 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
 | `@types/use-sync-external-store` | 0.0.6 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
+| `@types/ws` | 8.18.2 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
 | `@types/xml-encryption` | 1.2.4 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
 | `@types/xml2js` | 0.4.14 | MIT | [link](https://github.com/DefinitelyTyped/DefinitelyTyped) |
 | `@upsetjs/venn.js` | 2.0.0 | MIT | [link](https://github.com/upsetjs/venn.js) |
 | `@xmldom/is-dom-node` | 1.0.1 | MIT | [link](https://github.com/xmldom/is-dom-node) |
 | `@xmldom/xmldom` | 0.8.15, 0.9.12 | MIT | [link](https://github.com/xmldom/xmldom) |
 | `accepts` | 1.3.8, 2.0.0 | MIT | [link](https://github.com/jshttp/accepts) |
-| `acorn` | 8.16.0 | MIT | [link](https://github.com/acornjs/acorn) |
+| `acorn` | 8.15.0, 8.16.0 | MIT | [link](https://github.com/acornjs/acorn) |
 | `acorn-import-attributes` | 1.9.5 | MIT | [link](https://github.com/xtuc/acorn-import-attributes) |
 | `adm-zip` | 0.6.1 | MIT | [link](https://github.com/cthackers/adm-zip) |
 | `agent-base` | 6.0.2, 7.1.4 | MIT | [link](https://github.com/TooTallNate/node-agent-base) |
 | `ajv` | 8.20.0 | MIT | [link](https://github.com/ajv-validator/ajv) |
 | `ajv-formats` | 3.0.1 | MIT | [link](https://github.com/ajv-validator/ajv-formats) |
-| `ansi-regex` | 5.0.1, 6.2.2 | MIT | [link](https://github.com/chalk/ansi-regex) |
+| `ansi-regex` | 5.0.1, 6.2.2, 6.6.0 | MIT | [link](https://github.com/chalk/ansi-regex) |
 | `ansi-styles` | 4.3.0, 5.2.0, 6.2.3 | MIT | [link](https://github.com/chalk/ansi-styles) |
 | `any-promise` | 1.3.0 | MIT | [link](https://github.com/kevinbeaty/any-promise) |
 | `append-field` | 1.0.0 | MIT | [link](https://github.com/LinusU/node-append-field) |
@@ -796,9 +896,10 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `asynckit` | 0.4.0 | MIT | [link](https://github.com/alexindigo/asynckit) |
 | `atomic-sleep` | 1.0.0 | MIT | [link](https://github.com/davidmarkclements/atomic-sleep) |
 | `autoprefixer` | 10.5.0 | MIT | [link](https://github.com/postcss/autoprefixer) |
+| `aws4fetch` | 1.0.20 | MIT | [link](https://github.com/mhart/aws4fetch) |
 | `axios` | 1.23.0 | MIT | [link](https://github.com/axios/axios) |
 | `bail` | 2.0.2 | MIT | [link](https://github.com/wooorm/bail) |
-| `balanced-match` | 1.0.2 | MIT | [link](https://github.com/juliangruber/balanced-match) |
+| `balanced-match` | 1.0.2, 4.0.4 | MIT | [link](https://github.com/juliangruber/balanced-match) |
 | `base64-js` | 0.0.8, 1.5.1 | MIT | [link](https://github.com/beatgammit/base64-js) |
 | `base64url` | 3.0.1 | MIT | [link](https://github.com/brianloveswords/base64url) |
 | `basic-auth` | 2.0.1 | MIT | [link](https://github.com/jshttp/basic-auth) |
@@ -811,8 +912,8 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `body-parser` | 1.20.9, 2.4.0 | MIT | [link](https://github.com/expressjs/body-parser) |
 | `boolean` | 3.2.0 | MIT | [link](https://github.com/thenativeweb/boolean) |
 | `bottleneck` | 2.19.5 | MIT | [link](https://github.com/SGrondin/bottleneck) |
-| `bowser` | 2.14.1 | MIT | [link](https://github.com/bowser-js/bowser) |
-| `brace-expansion` | 1.1.21, 2.1.7 | MIT | [link](https://github.com/juliangruber/brace-expansion) |
+| `bowser` | 2.14.1, 2.15.1 | MIT | [link](https://github.com/bowser-js/bowser) |
+| `brace-expansion` | 1.1.21, 2.1.7, 5.1.6 | MIT | [link](https://github.com/juliangruber/brace-expansion) |
 | `braces` | 3.0.3 | MIT | [link](https://github.com/micromatch/braces) |
 | `brotli` | 1.3.3 | MIT | [link](https://github.com/devongovett/brotli.js) |
 | `browserslist` | 4.28.8 | MIT | [link](https://github.com/browserslist/browserslist) |
@@ -821,6 +922,9 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `buffer-from` | 1.1.2 | MIT | [link](https://github.com/LinusU/buffer-from) |
 | `buildcheck` | 0.0.7 | MIT | [link](https://github.com/mscdex/buildcheck) |
 | `bullmq` | 5.76.10 | MIT | [link](https://github.com/taskforcesh/bullmq) |
+| `bun-ffi-structs` | 0.3.1 | MIT | [link](https://github.com/anomalyco/bun-ffi-structs) |
+| `bun-pty` | 0.4.11 | MIT | [link](https://github.com/sursaone/bun-pty) |
+| `bundle-name` | 4.1.1 | MIT | [link](https://github.com/sindresorhus/bundle-name) |
 | `busboy` | 1.6.0 | MIT | [link](https://github.com/mscdex/busboy) |
 | `bytes` | 3.1.2 | MIT | [link](https://github.com/visionmedia/bytes.js) |
 | `c12` | 3.1.0 | MIT | [link](https://github.com/unjs/c12) |
@@ -838,6 +942,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `chart.js` | 4.5.1 | MIT | [link](https://github.com/chartjs/Chart.js) |
 | `cheerio` | 1.2.0 | MIT | [link](https://github.com/cheeriojs/cheerio) |
 | `chokidar` | 3.6.0, 4.0.3 | MIT | [link](https://github.com/paulmillr/chokidar) |
+| `ci-info` | 4.5.0 | MIT | [link](https://github.com/watson/ci-info) |
 | `citty` | 0.1.6, 0.2.2 | MIT | [link](https://github.com/unjs/citty) |
 | `cjs-module-lexer` | 2.2.0 | MIT | [link](https://github.com/nodejs/cjs-module-lexer) |
 | `client-only` | 0.0.1 | MIT |  |
@@ -874,7 +979,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `cpu-features` | 0.0.10 | MIT | [link](https://github.com/mscdex/cpu-features) |
 | `crc32-stream` | 4.0.3 | MIT | [link](https://github.com/archiverjs/node-crc32-stream) |
 | `cron-parser` | 4.9.0 | MIT | [link](https://github.com/harrisiirak/cron-parser) |
-| `cross-fetch` | 4.1.0 | MIT | [link](https://github.com/lquixada/cross-fetch) |
+| `cross-fetch` | 3.2.0, 4.1.0 | MIT | [link](https://github.com/lquixada/cross-fetch) |
 | `cross-spawn` | 7.1.2 | MIT | [link](https://github.com/moxystudio/node-cross-spawn) |
 | `crypto-js` | 4.2.0 | MIT | [link](https://github.com/brix/crypto-js) |
 | `cssesc` | 3.0.0 | MIT | [link](https://github.com/mathiasbynens/cssesc) |
@@ -896,7 +1001,10 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `decompress-response` | 6.0.0 | MIT | [link](https://github.com/sindresorhus/decompress-response) |
 | `deep-extend` | 0.6.0 | MIT | [link](https://github.com/unclechu/node-deep-extend) |
 | `deepmerge` | 4.3.1 | MIT | [link](https://github.com/TehShrike/deepmerge) |
+| `default-browser` | 5.5.1 | MIT | [link](https://github.com/sindresorhus/default-browser) |
+| `default-browser-id` | 5.0.1 | MIT | [link](https://github.com/sindresorhus/default-browser-id) |
 | `define-data-property` | 1.1.4 | MIT | [link](https://github.com/ljharb/define-data-property) |
+| `define-lazy-prop` | 3.0.0 | MIT | [link](https://github.com/sindresorhus/define-lazy-prop) |
 | `define-properties` | 1.2.1 | MIT | [link](https://github.com/ljharb/define-properties) |
 | `defu` | 6.1.7 | MIT | [link](https://github.com/unjs/defu) |
 | `delayed-stream` | 1.0.0 | MIT | [link](https://github.com/felixge/node-delayed-stream) |
@@ -918,13 +1026,16 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `e2b` | 1.13.2 | MIT | [link](https://github.com/e2b-dev/e2b) |
 | `eastasianwidth` | 0.2.0 | MIT | [link](https://github.com/komagata/eastasianwidth) |
 | `ee-first` | 1.1.1 | MIT | [link](https://github.com/jonathanong/ee-first) |
-| `effect` | 3.22.5 | MIT | [link](https://github.com/Effect-TS/effect) |
+| `effect` | 3.22.5, 4.1.0 | MIT | [link](https://github.com/Effect-TS/effect) |
 | `emoji-regex` | 10.6.0, 8.0.0, 9.2.2 | MIT | [link](https://github.com/mathiasbynens/emoji-regex) |
 | `emoji-regex-xs` | 1.0.0 | MIT | [link](https://github.com/slevithan/emoji-regex-xs) |
 | `empathic` | 2.0.0 | MIT | [link](https://github.com/lukeed/empathic) |
 | `encodeurl` | 1.0.2, 2.0.0 | MIT | [link](https://github.com/pillarjs/encodeurl) |
 | `encoding-sniffer` | 0.2.1 | MIT | [link](https://github.com/fb55/encoding-sniffer) |
 | `end-of-stream` | 1.4.5 | MIT | [link](https://github.com/mafintosh/end-of-stream) |
+| `engine.io-client` | 6.6.9 | MIT | [link](https://github.com/socketio/socket.io) |
+| `engine.io-parser` | 5.2.3 | MIT | [link](https://github.com/socketio/socket.io) |
+| `env-paths` | 2.2.1 | MIT | [link](https://github.com/sindresorhus/env-paths) |
 | `err-code` | 2.0.3 | MIT | [link](https://github.com/IndigoUnited/js-err-code) |
 | `es-define-property` | 1.0.1 | MIT | [link](https://github.com/ljharb/es-define-property) |
 | `es-errors` | 1.3.0 | MIT | [link](https://github.com/ljharb/es-errors) |
@@ -941,7 +1052,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `etag` | 1.8.1 | MIT | [link](https://github.com/jshttp/etag) |
 | `eventemitter3` | 4.0.7, 5.0.4 | MIT | [link](https://github.com/primus/eventemitter3) |
 | `eventsource` | 3.0.7 | MIT | [link](git://git@github.com/EventSource/eventsource) |
-| `eventsource-parser` | 1.1.2, 3.0.8 | MIT | [link](https://github.com/rexxars/eventsource-parser) |
+| `eventsource-parser` | 1.1.2, 3.0.8, 3.1.1 | MIT | [link](https://github.com/rexxars/eventsource-parser) |
 | `exceljs` | 4.4.0 | MIT | [link](https://github.com/exceljs/exceljs) |
 | `expand-template` | 2.0.3 | MIT OR WTFPL | [link](https://github.com/ralphtheninja/expand-template) |
 | `express` | 4.22.1, 5.2.1 | MIT | [link](https://github.com/expressjs/express) |
@@ -950,6 +1061,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `express-validator` | 7.3.0 | MIT | [link](https://github.com/express-validator/express-validator) |
 | `exsolve` | 1.0.8 | MIT | [link](https://github.com/unjs/exsolve) |
 | `extend` | 3.0.2 | MIT | [link](https://github.com/justmoon/node-extend) |
+| `extend-shallow` | 2.0.1 | MIT | [link](https://github.com/jonschlinkert/extend-shallow) |
 | `fast-check` | 3.23.2 | MIT | [link](https://github.com/dubzzz/fast-check) |
 | `fast-content-type-parse` | 3.0.0 | MIT | [link](https://github.com/fastify/fast-content-type-parse) |
 | `fast-csv` | 4.3.6 | MIT | [link](https://github.com/C2FO/fast-csv) |
@@ -962,6 +1074,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `fault` | 1.0.4 | MIT | [link](https://github.com/wooorm/fault) |
 | `fdir` | 6.5.0 | MIT | [link](https://github.com/thecodrr/fdir) |
 | `fetch-blob` | 3.2.0 | MIT | [link](https://github.com/node-fetch/fetch-blob) |
+| `ffi-rs` | 1.3.7 | MIT | [link](https://github.com/zhangyuang/node-ffi-rs) |
 | `fflate` | 0.4.8, 0.8.2 | MIT | [link](https://github.com/101arrowz/fflate) |
 | `file-saver` | 2.0.5 | MIT | [link](https://github.com/eligrey/FileSaver.js) |
 | `file-type` | 22.0.1 | MIT | [link](https://github.com/sindresorhus/file-type) |
@@ -982,6 +1095,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `fs-constants` | 1.0.0 | MIT | [link](https://github.com/mafintosh/fs-constants) |
 | `fs-extra` | 11.3.1 | MIT | [link](https://github.com/jprichardson/node-fs-extra) |
 | `function-bind` | 1.1.2 | MIT | [link](https://github.com/Raynos/function-bind) |
+| `fuzzysort` | 3.1.0 | MIT | [link](https://github.com/farzher/fuzzysort) |
 | `geist` | 1.7.0 | MIT | [link](https://github.com/vercel/geist-font) |
 | `get-east-asian-width` | 1.7.0 | MIT | [link](https://github.com/sindresorhus/get-east-asian-width) |
 | `get-intrinsic` | 1.3.0 | MIT | [link](https://github.com/ljharb/get-intrinsic) |
@@ -989,8 +1103,12 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `get-proto` | 1.0.1 | MIT | [link](https://github.com/ljharb/get-proto) |
 | `giget` | 2.0.0 | MIT | [link](https://github.com/unjs/giget) |
 | `github-from-package` | 0.0.0 | MIT | [link](https://github.com/substack/github-from-package) |
+| `gitlab-ai-provider` | 6.25.1 | MIT | [link](git+https://gitlab.com/vglafirov/gitlab-ai-provider) |
 | `globalthis` | 1.0.4 | MIT | [link](https://github.com/ljharb/System.global) |
 | `gopd` | 1.2.0 | MIT | [link](https://github.com/ljharb/gopd) |
+| `graphql` | 16.15.0 | MIT | [link](https://github.com/graphql/graphql-js) |
+| `graphql-request` | 6.1.0 | MIT | [link](https://github.com/jasonkuhrt/graphql-request) |
+| `gray-matter` | 4.0.3 | MIT | [link](https://github.com/jonschlinkert/gray-matter) |
 | `gtoken` | 8.0.0 | MIT | [link](https://github.com/google/node-gtoken) |
 | `hachure-fill` | 0.5.2 | MIT | [link](https://github.com/pshihn/hachure-fill) |
 | `has-flag` | 4.0.0 | MIT | [link](https://github.com/sindresorhus/has-flag) |
@@ -1032,44 +1150,55 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `immer` | 10.2.0, 11.1.4 | MIT | [link](https://github.com/immerjs/immer) |
 | `inline-style-parser` | 0.2.7 | MIT | [link](https://github.com/remarkablemark/inline-style-parser) |
 | `ioredis` | 5.10.1 | MIT | [link](https://github.com/luin/ioredis) |
-| `ip-address` | 10.5.0 | MIT | [link](https://github.com/beaugunderson/ip-address) |
+| `ip-address` | 10.5.0, 10.7.8 | MIT | [link](https://github.com/beaugunderson/ip-address) |
 | `ipaddr.js` | 1.9.1 | MIT | [link](https://github.com/whitequark/ipaddr.js) |
 | `is-alphabetical` | 2.0.1 | MIT | [link](https://github.com/wooorm/is-alphabetical) |
 | `is-alphanumerical` | 2.0.1 | MIT | [link](https://github.com/wooorm/is-alphanumerical) |
 | `is-binary-path` | 2.1.0 | MIT | [link](https://github.com/sindresorhus/is-binary-path) |
 | `is-core-module` | 2.16.1 | MIT | [link](https://github.com/inspect-js/is-core-module) |
 | `is-decimal` | 2.0.1 | MIT | [link](https://github.com/wooorm/is-decimal) |
+| `is-docker` | 3.0.0 | MIT | [link](https://github.com/sindresorhus/is-docker) |
 | `is-electron` | 2.2.2 | MIT | [link](https://github.com/cheton/is-electron) |
+| `is-extendable` | 0.1.1 | MIT | [link](https://github.com/jonschlinkert/is-extendable) |
 | `is-extglob` | 2.1.1 | MIT | [link](https://github.com/jonschlinkert/is-extglob) |
 | `is-fullwidth-code-point` | 3.0.0 | MIT | [link](https://github.com/sindresorhus/is-fullwidth-code-point) |
 | `is-glob` | 4.0.3 | MIT | [link](https://github.com/micromatch/is-glob) |
 | `is-hexadecimal` | 2.0.1 | MIT | [link](https://github.com/wooorm/is-hexadecimal) |
+| `is-in-ssh` | 1.0.0 | MIT | [link](https://github.com/sindresorhus/is-in-ssh) |
+| `is-inside-container` | 1.0.0 | MIT | [link](https://github.com/sindresorhus/is-inside-container) |
 | `is-network-error` | 1.3.1 | MIT | [link](https://github.com/sindresorhus/is-network-error) |
 | `is-number` | 7.0.0 | MIT | [link](https://github.com/jonschlinkert/is-number) |
 | `is-plain-obj` | 4.1.0 | MIT | [link](https://github.com/sindresorhus/is-plain-obj) |
 | `is-potential-custom-element-name` | 1.0.1 | MIT | [link](https://github.com/mathiasbynens/is-potential-custom-element-name) |
 | `is-promise` | 4.0.0 | MIT | [link](https://github.com/then/is-promise) |
 | `is-url` | 1.2.4 | MIT | [link](https://github.com/segmentio/is-url) |
+| `is-wsl` | 3.1.1 | MIT | [link](https://github.com/sindresorhus/is-wsl) |
 | `isarray` | 1.0.0 | MIT | [link](https://github.com/juliangruber/isarray) |
+| `isomorphic-ws` | 5.0.0 | MIT | [link](https://github.com/heineiuo/isomorphic-ws) |
 | `jiti` | 1.21.7, 2.6.1 | MIT | [link](https://github.com/unjs/jiti) |
-| `jose` | 4.15.9, 6.2.3 | MIT | [link](https://github.com/panva/jose) |
+| `jose` | 4.15.9, 6.0.11, 6.2.3, 6.3.1 | MIT | [link](https://github.com/panva/jose) |
 | `jpeg-exif` | 1.1.4 | MIT | [link](https://github.com/zhso/jpeg-exif) |
 | `js-tiktoken` | 1.0.21 | MIT | [link](https://github.com/dqbd/tiktoken) |
 | `js-tokens` | 4.0.0 | MIT | [link](https://github.com/lydell/js-tokens) |
-| `js-yaml` | 4.3.2 | MIT | [link](https://github.com/nodeca/js-yaml) |
+| `js-yaml` | 3.15.3, 4.3.2 | MIT | [link](https://github.com/nodeca/js-yaml) |
 | `jsdom` | 25.0.1 | MIT | [link](https://github.com/jsdom/jsdom) |
 | `json-bigint` | 1.0.0 | MIT | [link](https://github.com/sidorares/json-bigint) |
-| `json-parse-even-better-errors` | 3.0.2 | MIT | [link](https://github.com/npm/json-parse-even-better-errors) |
+| `json-parse-even-better-errors` | 3.0.2, 5.0.0 | MIT | [link](https://github.com/npm/json-parse-even-better-errors) |
 | `json-schema-to-ts` | 3.1.1 | MIT | [link](https://github.com/ThomasAribart/json-schema-to-ts) |
 | `json-schema-traverse` | 1.0.0 | MIT | [link](https://github.com/epoberezkin/json-schema-traverse) |
 | `json-with-bigint` | 3.5.8 | MIT | [link](https://github.com/Ivan-Korolenko/json-with-bigint) |
+| `jsonc-parser` | 3.3.1 | MIT | [link](https://github.com/microsoft/node-jsonc-parser) |
 | `jsonfile` | 6.2.1 | MIT | [link](https://github.com/jprichardson/node-jsonfile) |
+| `jsonparse` | 1.3.1 | MIT | [link](https://github.com/creationix/jsonparse) |
 | `jsonwebtoken` | 9.0.2, 9.0.3 | MIT | [link](https://github.com/auth0/node-jsonwebtoken) |
 | `jszip` | 3.10.1 | MIT OR GPL-3.0-or-later | [link](https://github.com/Stuk/jszip) |
-| `jwa` | 1.4.2, 2.0.1 | MIT | [link](https://github.com/brianloveswords/node-jwa) |
+| `just-diff` | 6.0.2 | MIT | [link](https://github.com/angus-c/just) |
+| `just-diff-apply` | 5.5.0 | MIT | [link](https://github.com/angus-c/just) |
+| `jwa` | 1.4.2, 2.0.1, 2.0.2 | MIT | [link](https://github.com/brianloveswords/node-jwa) |
 | `jws` | 3.2.3, 4.0.1 | MIT | [link](https://github.com/brianloveswords/node-jws) |
 | `katex` | 0.16.45 | MIT | [link](https://github.com/KaTeX/KaTeX) |
 | `khroma` | 2.1.0 | MIT | [link](https://github.com/fabiospampinato/khroma) |
+| `kind-of` | 6.0.3 | MIT | [link](https://github.com/jonschlinkert/kind-of) |
 | `langchain` | 1.3.4 | MIT | [link](https://github.com/langchain-ai/langchainjs) |
 | `langfuse` | 3.38.20 | MIT | [link](https://github.com/langfuse/langfuse-js) |
 | `langfuse-core` | 3.38.20 | MIT | [link](https://github.com/langfuse/langfuse-js) |
@@ -1179,6 +1308,8 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `mime-types` | 2.1.35, 3.0.2 | MIT | [link](https://github.com/jshttp/mime-types) |
 | `mimic-response` | 3.1.0 | MIT | [link](https://github.com/sindresorhus/mimic-response) |
 | `minimist` | 1.2.8 | MIT | [link](https://github.com/minimistjs/minimist) |
+| `minipass-fetch` | 5.0.2 | MIT | [link](https://github.com/npm/minipass-fetch) |
+| `minizlib` | 3.1.0 | MIT | [link](https://github.com/isaacs/minizlib) |
 | `mitt` | 3.0.1 | MIT | [link](https://github.com/developit/mitt) |
 | `mkdirp` | 1.0.4 | MIT | [link](https://github.com/isaacs/node-mkdirp) |
 | `mkdirp-classic` | 0.5.3 | MIT | [link](https://github.com/mafintosh/mkdirp-classic) |
@@ -1197,9 +1328,10 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `mz` | 2.7.0 | MIT | [link](https://github.com/normalize/mz) |
 | `n-gram` | 2.0.2 | MIT | [link](https://github.com/words/n-gram) |
 | `nan` | 2.27.0 | MIT | [link](https://github.com/nodejs/nan) |
+| `nanoevents` | 7.0.1 | MIT | [link](https://github.com/ai/nanoevents) |
 | `nanoid` | 3.3.18, 5.1.16 | MIT | [link](https://github.com/ai/nanoid) |
 | `napi-build-utils` | 2.0.0 | MIT | [link](https://github.com/inspiredware/napi-build-utils) |
-| `negotiator` | 0.6.3, 0.6.4, 1.0.0 | MIT | [link](https://github.com/jshttp/negotiator) |
+| `negotiator` | 0.6.3, 0.6.4, 1.0.0, 1.1.0 | MIT | [link](https://github.com/jshttp/negotiator) |
 | `next` | 15.5.28 | MIT | [link](https://github.com/vercel/next.js) |
 | `next-intl` | 4.12.0 | MIT | [link](https://github.com/amannn/next-intl) |
 | `next-intl-swc-plugin-extractor` | 4.12.0 | MIT | [link](https://github.com/amannn/next-intl) |
@@ -1211,13 +1343,14 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `node-ensure` | 0.0.0 | MIT | [link](https://github.com/bauerca/node-ensure) |
 | `node-fetch` | 2.7.0, 3.3.2 | MIT | [link](https://github.com/bitinn/node-fetch) |
 | `node-fetch-native` | 1.6.7 | MIT | [link](https://github.com/unjs/node-fetch-native) |
+| `node-gyp` | 12.4.0 | MIT | [link](https://github.com/nodejs/node-gyp) |
 | `node-gyp-build` | 4.8.4 | MIT | [link](https://github.com/prebuild/node-gyp-build) |
 | `node-gyp-build-optional-packages` | 5.2.2 | MIT | [link](https://github.com/prebuild/node-gyp-build) |
 | `node-int64` | 0.4.0 | MIT | [link](https://github.com/broofa/node-int64) |
 | `node-pandoc` | 0.3.0 | MIT | [link](https://github.com/eshinn/node-pandoc) |
 | `node-releases` | 2.0.54 | MIT | [link](https://github.com/chicoxyzzy/node-releases) |
 | `nodemailer` | 10.0.13 | MIT-0 | [link](https://github.com/nodemailer/nodemailer) |
-| `nopt` | 1.0.10, 7.2.1 | MIT | [link](https://github.com/isaacs/nopt) |
+| `nopt` | 1.0.10, 7.2.1, 9.0.0 | MIT | [link](https://github.com/isaacs/nopt) |
 | `normalize-path` | 3.0.0 | MIT | [link](https://github.com/jonschlinkert/normalize-path) |
 | `nwsapi` | 2.2.23 | MIT | [link](https://github.com/dperini/nwsapi) |
 | `nypm` | 0.6.6 | MIT | [link](https://github.com/unjs/nypm) |
@@ -1237,6 +1370,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `onnxruntime-common` | 1.24.0-dev.20251116-b39e144322, 1.24.3 | MIT | [link](https://github.com/Microsoft/onnxruntime) |
 | `onnxruntime-node` | 1.24.3 | MIT | [link](https://github.com/Microsoft/onnxruntime) |
 | `onnxruntime-web` | 1.26.0-dev.20260416-b7804b056c | MIT | [link](https://github.com/Microsoft/onnxruntime) |
+| `open` | 11.0.4 | MIT | [link](https://github.com/sindresorhus/open) |
 | `openapi-fetch` | 0.9.8 | MIT | [link](https://github.com/openapi-ts/openapi-typescript) |
 | `openapi-typescript-helpers` | 0.0.8 | MIT | [link](https://github.com/drwpow/openapi-typescript) |
 | `opencollective-postinstall` | 2.0.3 | MIT | [link](https://github.com/opencollective/opencollective-postinstall) |
@@ -1245,6 +1379,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `orderedmap` | 2.1.1 | MIT | [link](https://github.com/marijnh/orderedmap) |
 | `p-finally` | 1.0.0 | MIT | [link](https://github.com/sindresorhus/p-finally) |
 | `p-limit` | 7.3.0 | MIT | [link](https://github.com/sindresorhus/p-limit) |
+| `p-map` | 7.1.2 | MIT | [link](https://github.com/sindresorhus/p-map) |
 | `p-queue` | 6.6.2, 9.2.0 | MIT | [link](https://github.com/sindresorhus/p-queue) |
 | `p-retry` | 7.1.1 | MIT | [link](https://github.com/sindresorhus/p-retry) |
 | `p-timeout` | 3.2.0, 7.0.1 | MIT | [link](https://github.com/sindresorhus/p-timeout) |
@@ -1283,7 +1418,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `pg-protocol` | 1.14.0 | MIT | [link](https://github.com/brianc/node-postgres) |
 | `pg-types` | 2.2.0 | MIT | [link](https://github.com/brianc/node-pg-types) |
 | `pgpass` | 1.0.5 | MIT | [link](https://github.com/hoegaarden/pgpass) |
-| `picomatch` | 2.3.2, 4.0.4 | MIT | [link](https://github.com/micromatch/picomatch) |
+| `picomatch` | 2.3.2, 4.0.4, 4.0.7 | MIT | [link](https://github.com/micromatch/picomatch) |
 | `pify` | 2.3.0 | MIT | [link](https://github.com/sindresorhus/pify) |
 | `pino` | 10.3.1 | MIT | [link](https://github.com/pinojs/pino) |
 | `pino-abstract-transport` | 3.0.0 | MIT | [link](https://github.com/pinojs/pino-abstract-transport) |
@@ -1291,7 +1426,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `pino-std-serializers` | 7.1.0 | MIT | [link](https://github.com/pinojs/pino-std-serializers) |
 | `pirates` | 4.0.7 | MIT | [link](https://github.com/danez/pirates) |
 | `pizzip` | 3.2.0 | MIT OR GPL-3.0 | [link](https://github.com/open-xml-templating/pizzip) |
-| `pkce-challenge` | 5.0.1 | MIT | [link](https://github.com/crouchcd/pkce-challenge) |
+| `pkce-challenge` | 5.0.1, 5.0.2 | MIT | [link](https://github.com/crouchcd/pkce-challenge) |
 | `pkg-types` | 1.3.1, 2.3.1 | MIT | [link](https://github.com/unjs/pkg-types) |
 | `platform` | 1.3.6 | MIT | [link](https://github.com/bestiejs/platform.js) |
 | `plotly.js-basic-dist-min` | 3.5.0 | MIT | [link](https://github.com/plotly/plotly.js) |
@@ -1304,13 +1439,14 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `postcss-js` | 4.1.0 | MIT | [link](https://github.com/postcss/postcss-js) |
 | `postcss-load-config` | 6.0.1 | MIT | [link](https://github.com/postcss/postcss-load-config) |
 | `postcss-nested` | 6.2.0 | MIT | [link](https://github.com/postcss/postcss-nested) |
-| `postcss-selector-parser` | 6.1.2 | MIT | [link](https://github.com/postcss/postcss-selector-parser) |
+| `postcss-selector-parser` | 6.1.2, 7.2.1 | MIT | [link](https://github.com/postcss/postcss-selector-parser) |
 | `postcss-value-parser` | 4.2.0 | MIT | [link](https://github.com/TrySound/postcss-value-parser) |
 | `postgres-array` | 2.0.0 | MIT | [link](https://github.com/bendrucker/postgres-array) |
 | `postgres-bytea` | 1.0.1 | MIT | [link](https://github.com/bendrucker/postgres-bytea) |
 | `postgres-date` | 1.0.7 | MIT | [link](https://github.com/bendrucker/postgres-date) |
 | `postgres-interval` | 1.2.0 | MIT | [link](https://github.com/bendrucker/postgres-interval) |
 | `posthog-node` | 4.18.0 | MIT | [link](https://github.com/PostHog/posthog-js-lite) |
+| `powershell-utils` | 0.2.1 | MIT | [link](https://github.com/sindresorhus/powershell-utils) |
 | `pptxgenjs` | 4.0.1 | MIT | [link](https://github.com/gitbrent/PptxGenJS) |
 | `preact` | 10.29.1 | MIT | [link](https://github.com/preactjs/preact) |
 | `preact-render-to-string` | 5.2.6 | MIT | [link](https://github.com/developit/preact-render-to-string) |
@@ -1320,6 +1456,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `process-warning` | 5.0.0 | MIT | [link](https://github.com/fastify/process-warning) |
 | `promise-retry` | 2.0.1 | MIT | [link](https://github.com/IndigoUnited/node-promise-retry) |
 | `prop-types` | 15.8.1 | MIT | [link](https://github.com/facebook/prop-types) |
+| `proper-lockfile` | 4.1.2 | MIT | [link](https://github.com/moxystudio/node-proper-lockfile) |
 | `property-information` | 7.1.0 | MIT | [link](https://github.com/wooorm/property-information) |
 | `prosemirror-changeset` | 2.4.1 | MIT | [link](git+https://code.haverbeke.berlin/prosemirror/prosemirror-changeset) |
 | `prosemirror-commands` | 1.7.1 | MIT | [link](https://github.com/prosemirror/prosemirror-commands) |
@@ -1335,6 +1472,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `prosemirror-transform` | 1.12.0 | MIT | [link](https://github.com/prosemirror/prosemirror-transform) |
 | `prosemirror-view` | 1.42.3 | MIT | [link](git+https://code.haverbeke.berlin/prosemirror/prosemirror-view) |
 | `proxy-addr` | 2.0.8 | MIT | [link](https://github.com/jshttp/proxy-addr) |
+| `psychoscript` | 0.20.0 | MIT | [link](https://github.com/anomalyco/psychoscript) |
 | `pump` | 3.0.4 | MIT | [link](https://github.com/mafintosh/pump) |
 | `punycode` | 2.3.1 | MIT | [link](https://github.com/mathiasbynens/punycode.js) |
 | `pure-rand` | 6.1.0 | MIT | [link](https://github.com/dubzzz/pure-rand) |
@@ -1370,6 +1508,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `readdirp` | 3.6.0, 4.1.2 | MIT | [link](https://github.com/paulmillr/readdirp) |
 | `real-require` | 0.2.0 | MIT | [link](https://github.com/pinojs/real-require) |
 | `recharts` | 3.8.1 | MIT | [link](https://github.com/recharts/recharts) |
+| `redis` | 6.4.0 | MIT | [link](https://github.com/redis/node-redis) |
 | `redis-errors` | 1.2.0 | MIT | [link](https://github.com/NodeRedis/redis-errors) |
 | `redis-info` | 3.1.0 | MIT | [link](https://github.com/FGRibreau/node-redis-info) |
 | `redis-parser` | 3.0.0 | MIT | [link](https://github.com/NodeRedis/node-redis-parser) |
@@ -1403,11 +1542,13 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `router` | 2.2.0 | MIT | [link](https://github.com/pillarjs/router) |
 | `rrweb-cssom` | 0.7.1, 0.8.0 | MIT | [link](https://github.com/rrweb-io/CSSOM) |
 | `rss-parser` | 3.13.0 | MIT | [link](https://github.com/bobby-brennan/rss-parser) |
+| `run-applescript` | 7.1.0 | MIT | [link](https://github.com/sindresorhus/run-applescript) |
 | `run-parallel` | 1.2.0 | MIT | [link](https://github.com/feross/run-parallel) |
 | `safe-buffer` | 5.1.2, 5.2.1 | MIT | [link](https://github.com/feross/safe-buffer) |
 | `safe-stable-stringify` | 2.5.0 | MIT | [link](https://github.com/BridgeAR/safe-stable-stringify) |
 | `safer-buffer` | 2.1.2 | MIT | [link](https://github.com/ChALkeR/safer-buffer) |
 | `scheduler` | 0.23.2 | MIT | [link](https://github.com/facebook/react) |
+| `section-matter` | 1.0.0 | MIT | [link](https://github.com/jonschlinkert/section-matter) |
 | `selderee` | 0.11.0 | MIT | [link](https://github.com/mxxii/selderee) |
 | `semver-compare` | 1.0.0 | MIT | [link](https://github.com/substack/semver-compare) |
 | `send` | 0.19.0, 1.2.1 | MIT | [link](https://github.com/pillarjs/send) |
@@ -1424,11 +1565,16 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `simple-concat` | 1.0.1 | MIT | [link](https://github.com/feross/simple-concat) |
 | `simple-get` | 4.0.1 | MIT | [link](https://github.com/feross/simple-get) |
 | `simple-git` | 4.0.2 | MIT | [link](https://github.com/steveukx/git-js) |
+| `smart-buffer` | 4.2.0 | MIT | [link](https://github.com/JoshGlazebrook/smart-buffer) |
+| `socket.io-client` | 4.8.4 | MIT | [link](https://github.com/socketio/socket.io) |
+| `socket.io-parser` | 4.2.8 | MIT | [link](https://github.com/socketio/socket.io) |
+| `socks` | 2.8.11 | MIT | [link](https://github.com/JoshGlazebrook/socks) |
+| `socks-proxy-agent` | 8.0.5 | MIT | [link](https://github.com/TooTallNate/proxy-agents) |
 | `sonic-boom` | 4.2.1 | MIT | [link](https://github.com/pinojs/sonic-boom) |
 | `sonner` | 2.0.7 | MIT | [link](https://github.com/emilkowalski/sonner) |
 | `space-separated-tokens` | 2.0.2 | MIT | [link](https://github.com/wooorm/space-separated-tokens) |
 | `spdx-compare` | 1.0.0 | MIT | [link](https://github.com/kemitchell/spdx-compare.js) |
-| `spdx-expression-parse` | 3.0.1 | MIT | [link](https://github.com/jslicense/spdx-expression-parse.js) |
+| `spdx-expression-parse` | 3.0.1, 4.0.0 | MIT | [link](https://github.com/jslicense/spdx-expression-parse.js) |
 | `spdx-ranges` | 2.1.1 | MIT AND CC-BY-3.0 | [link](https://github.com/kemitchell/spdx-ranges.js) |
 | `spdx-satisfies` | 5.0.1 | MIT | [link](https://github.com/kemitchell/spdx-satisfies.js) |
 | `spotify-web-api-node` | 5.0.2 | MIT | [link](https://github.com/thelinmichael/spotify-web-api-node) |
@@ -1442,6 +1588,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `string.prototype.codepointat` | 0.2.1 | MIT | [link](https://github.com/mathiasbynens/String.prototype.codePointAt) |
 | `stringify-entities` | 4.0.4 | MIT | [link](https://github.com/wooorm/stringify-entities) |
 | `strip-ansi` | 6.0.1, 7.1.2, 7.2.0 | MIT | [link](https://github.com/chalk/strip-ansi) |
+| `strip-bom-string` | 1.0.0 | MIT | [link](https://github.com/jonschlinkert/strip-bom-string) |
 | `strip-json-comments` | 2.0.1 | MIT | [link](https://github.com/sindresorhus/strip-json-comments) |
 | `stripe` | 18.5.0 | MIT | [link](https://github.com/stripe/stripe-node) |
 | `strnum` | 2.2.3 | MIT | [link](https://github.com/NaturalIntelligence/strnum) |
@@ -1491,6 +1638,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `ts-algebra` | 2.0.0 | MIT | [link](https://github.com/ThomasAribart/ts-algebra) |
 | `ts-dedent` | 2.2.0 | MIT | [link](https://github.com/tamino-martinius/node-ts-dedent) |
 | `tsx` | 4.22.3 | MIT | [link](https://github.com/privatenumber/tsx) |
+| `tuf-js` | 4.1.0 | MIT | [link](https://github.com/theupdateframework/tuf-js) |
 | `turndown` | 7.2.4 | MIT | [link](https://github.com/mixmark-io/turndown) |
 | `type-fest` | 0.13.1 | MIT OR CC0-1.0 | [link](https://github.com/sindresorhus/type-fest) |
 | `type-is` | 1.6.18, 2.1.0 | MIT | [link](https://github.com/jshttp/type-is) |
@@ -1501,8 +1649,8 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `uid2` | 0.0.4 | MIT | [link](https://github.com/coreh/uid2) |
 | `uint8array-extras` | 1.5.0 | MIT | [link](https://github.com/sindresorhus/uint8array-extras) |
 | `underscore` | 1.13.8 | MIT | [link](https://github.com/jashkenas/underscore) |
-| `undici` | 7.30.1 | MIT | [link](https://github.com/nodejs/undici) |
-| `undici-types` | 6.21.0, 7.16.0 | MIT | [link](https://github.com/nodejs/undici) |
+| `undici` | 6.29.2, 7.30.1, 8.12.3 | MIT | [link](https://github.com/nodejs/undici) |
+| `undici-types` | 6.21.0, 7.16.0, 8.9.0 | MIT | [link](https://github.com/nodejs/undici) |
 | `unicode-properties` | 1.4.1 | MIT | [link](https://github.com/devongovett/unicode-properties) |
 | `unicode-trie` | 2.0.0 | MIT | [link](https://github.com/devongovett/unicode-trie) |
 | `unified` | 11.0.5 | MIT | [link](https://github.com/unifiedjs/unified) |
@@ -1531,17 +1679,19 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `vfile-location` | 5.0.3 | MIT | [link](https://github.com/vfile/vfile-location) |
 | `vfile-message` | 4.0.3 | MIT | [link](https://github.com/vfile/vfile-message) |
 | `victory-vendor` | 37.3.6 | MIT AND ISC | [link](https://github.com/FormidableLabs/victory) |
+| `vscode-jsonrpc` | 8.2.1 | MIT | [link](https://github.com/Microsoft/vscode-languageserver-node) |
 | `w3c-keyname` | 2.2.8 | MIT | [link](https://github.com/marijnh/w3c-keyname) |
 | `w3c-xmlserializer` | 5.0.0 | MIT | [link](https://github.com/jsdom/w3c-xmlserializer) |
 | `warning` | 4.0.3 | MIT | [link](https://github.com/BerkeleyTrue/warning) |
 | `web-namespaces` | 2.0.1 | MIT | [link](https://github.com/wooorm/web-namespaces) |
 | `web-streams-polyfill` | 3.3.3 | MIT | [link](https://github.com/MattiasBuelens/web-streams-polyfill) |
-| `web-tree-sitter` | 0.24.7 | MIT | [link](https://github.com/tree-sitter/tree-sitter) |
+| `web-tree-sitter` | 0.24.7, 0.25.10 | MIT | [link](https://github.com/tree-sitter/tree-sitter) |
 | `whatwg-encoding` | 3.1.1 | MIT | [link](https://github.com/jsdom/whatwg-encoding) |
 | `whatwg-mimetype` | 4.0.0 | MIT | [link](https://github.com/jsdom/whatwg-mimetype) |
 | `whatwg-url` | 14.2.0, 5.0.0 | MIT | [link](https://github.com/jsdom/whatwg-url) |
 | `wrap-ansi` | 7.0.0, 8.1.0, 9.0.2 | MIT | [link](https://github.com/chalk/wrap-ansi) |
 | `ws` | 8.23.4 | MIT | [link](https://github.com/websockets/ws) |
+| `wsl-utils` | 1.0.1 | MIT | [link](https://github.com/sindresorhus/wsl-utils) |
 | `xml` | 1.0.1 | MIT | [link](https://github.com/dylang/node-xml) |
 | `xml-crypto` | 6.1.2 | MIT | [link](https://github.com/node-saml/xml-crypto) |
 | `xml-encryption` | 3.1.0 | MIT | [link](https://github.com/auth0/node-xml-encryption) |
@@ -1550,6 +1700,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `xml2js` | 0.5.0, 0.6.2 | MIT | [link](https://github.com/Leonidas-from-XIV/node-xml2js) |
 | `xmlbuilder` | 10.1.1, 11.0.1, 15.1.1 | MIT | [link](https://github.com/oozcitak/xmlbuilder-js) |
 | `xmlchars` | 2.2.0 | MIT | [link](https://github.com/lddubeau/xmlchars) |
+| `xmlhttprequest-ssl` | 2.1.3 | MIT | [link](https://github.com/mjwwit/node-XMLHttpRequest) |
 | `xpath` | 0.0.32, 0.0.33, 0.0.34 | MIT | [link](https://github.com/goto100/xpath) |
 | `xtend` | 4.0.2 | MIT | [link](https://github.com/Raynos/xtend) |
 | `yargs` | 17.7.2, 18.2.0 | MIT | [link](https://github.com/yargs/yargs) |
@@ -1571,7 +1722,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 
 | Package | Version(s) | License | Source |
 |---|---|---|---|
-| `argparse` | 2.0.1, 3.0.5 | PSF-2.0 | [link](https://github.com/nodeca/argparse) |
+| `argparse` | 1.0.10, 2.0.1, 3.0.5 | PSF-2.0 | [link](https://github.com/nodeca/argparse) |
 
 ## Public Domain (3)
 

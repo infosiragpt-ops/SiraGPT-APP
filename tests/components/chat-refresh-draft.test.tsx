@@ -23,7 +23,6 @@ function fixture(currentId = 'chat-a') {
   type Request = { resolve: (response: unknown) => void; reject: (error: unknown) => void }
   const reads: Request[] = []
   const session = new AbortController()
-  let draftFiles = ['draft.docx']
   const host: Record<string, any> = {
     authSessionSignal: () => session.signal, currentUserIdRef: { current: "owner" },
     deliveryNotice: { current: null }, getAllPending: () => [],
@@ -32,7 +31,6 @@ function fixture(currentId = 'chat-a') {
     currentChatRef: { current: { ...target, id: currentId } }, latestSelectedChatIdRef: { current: currentId },
     streamControllersRef: { current: new Map() }, bg: { get: () => undefined }, chatsRef: { current: [target] },
     setCurrentChat: vi.fn(), setChats: vi.fn(), applyChatModelSelection: vi.fn(),
-    setUploadedFiles: vi.fn((files) => { draftFiles = files }),
     apiClient: { getChat: vi.fn(() => new Promise((resolve, reject) => { reads.push({ resolve, reject }) })) },
     localStorage: window.localStorage,
   }
@@ -42,7 +40,7 @@ function fixture(currentId = 'chat-a') {
   })
   host.uploadNavigation = uploadNavigation
   const select = new Function(...Object.keys(host), `${selectCode}; return callback`)(...Object.values(host))
-  return { host, target, select, session, reads, uploadNavigation, finish: () => reads[0].resolve({ chat: target }), files: () => draftFiles, attach: (files: string[]) => { draftFiles = files } }
+  return { host, target, select, session, reads, uploadNavigation, finish: () => reads[0].resolve({ chat: target }) }
 }
 
 describe('chat refresh preserves a follow-up draft', () => {
@@ -85,31 +83,25 @@ describe('chat refresh preserves a follow-up draft', () => {
     },
   )
 
-  it('keeps attachments during the same-chat completion refresh', async () => {
+  it('files can still be chosen during the same-chat completion refresh', async () => {
     const f = fixture()
     const upload = f.uploadNavigation.signal('chat-a')
     const load = f.select('chat-a')
     f.finish()
     await load
-    expect(f.files()).toEqual(['draft.docx'])
-    expect(f.host.setUploadedFiles).not.toHaveBeenCalled()
     expect(upload?.aborted).toBe(false)
     expect(f.uploadNavigation.signal('chat-a')).toBe(upload)
   })
 
-  it('clears on navigation once and keeps attachments added while loading the new chat', async () => {
+  it('opening another chat lets files be chosen for it, even before its history arrives', async () => {
     const f = fixture('chat-b')
     const upload = f.uploadNavigation.signal('chat-b')
     const load = f.select('chat-a')
     expect(upload?.aborted).toBe(true)
     expect(f.uploadNavigation.signal('chat-b')).toBeNull()
     const next = f.uploadNavigation.signal('chat-a')
-    expect(f.files()).toEqual([])
-    f.attach(['new-chat-draft.xlsx'])
     f.finish()
     await load
-    expect(f.files()).toEqual(['new-chat-draft.xlsx'])
-    expect(f.host.setUploadedFiles).toHaveBeenCalledTimes(1)
     expect(next?.aborted).toBe(false)
     expect(f.uploadNavigation.signal('chat-a')).toBe(next)
   })
@@ -123,7 +115,6 @@ describe('chat refresh preserves a follow-up draft', () => {
     expect(f.uploadNavigation.signal('chat-a')).toBeNull()
     f.reads[0].reject(new Error('temporary failure'))
     await load
-    expect(f.files()).toEqual([])
     expect(f.uploadNavigation.signal('chat-a')?.aborted).toBe(false)
     expect(upload?.aborted).toBe(true)
   })
@@ -237,19 +228,16 @@ describe('explicit clearing never clears an unsent draft or adopts a different v
       if (cause === 'account') h.currentUserIdRef.current = 'other'
       if (cause === 'session') f.session.abort()
       if (cause === 'new messages') h.currentChatRef.current = { ...currentChat, messages: [...currentChat.messages, { id: 'second' }] }
-      f.attach(['new.xlsx'])
       if (cause === 'failed clear') ack.reject(new Error('failed'))
       else ack.resolve({ message: 'ok' })
       await wait
       expect(h.setCurrentChat).not.toHaveBeenCalled()
       expect(h.setChats).not.toHaveBeenCalled()
-      expect(f.files()).toEqual(['new.xlsx'])
     },
   )
-  it('clears only the confirmed chat while preserving the next attachment', async () => {
-    const { h, f, clear, ack, currentChat } = clearing()
+  it('clears only the confirmed chat', async () => {
+    const { h, clear, ack, currentChat } = clearing()
     const wait = clear()
-    f.attach(['new.xlsx'])
     ack.resolve({ message: 'ok' })
     await wait
     const other = { ...currentChat, id: 'different' }
@@ -258,6 +246,5 @@ describe('explicit clearing never clears an unsent draft or adopts a different v
     const update = h.setChats.mock.calls[0][0]
     expect(update([currentChat, other])[0].messages).toEqual([])
     expect(update([currentChat, other])[1]).toBe(other)
-    expect(f.files()).toEqual(['new.xlsx'])
   })
 })

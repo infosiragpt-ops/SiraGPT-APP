@@ -14,8 +14,17 @@ const LITERAL = /"([^"\n]+)"|«([^»\n]+)»|“([^”\n]+)”|‘([^’\n]+)’|
 const REMOVE = /\b(?:(?:quita(?:le|rle|r|me|s)?|quites|elimina(?:le|rle|r|me|s)?|elimines|borra(?:le|r|me)?|borres|remueve(?:le)?|retira(?:le|r)?|saca(?:le|r)?) (?:solo |unicamente )?(?:(?:el|su|este) )?fondo|(?:remove|erase|delete|strip) (?:(?:the|this|its|image|photo) ){0,2}background|background removal)\b/;
 const ALPHA = /\b(?:sin (?:el )?fondo|fondo (?:(?:sea|quede) )?(?:totalmente )?transparente|transparente (?:el |su )?fondo|transparent background|background transparent|without (?:a |the )?background|no background)\b/;
 const KEEP = /\b(?:no (?:le |me )?(?:quit\w*|elimin\w*|borr\w*|remuev\w*|quiero|hagas|dejes)|sin (?:quitar|eliminar|borrar)|(?:don't|do not|never|without) (?:remov\w*|eras\w*|delet\w*))\b[^.,;]{0,28}\b(?:fondo|background)\b/;
-const REPLACE = /\b(?:sustitu\w*|reemplaz\w*|replace|swap)\b|\b(?:cambia\w*|change|pon(?:le|lo|la)?|coloca(?:lo|la)?|agrega|anade|add|use|set|put)\b[^.,;]{0,35}\b(?:otro|uno|fondo|background|paisaje|escena|blanco|negro|azul|white|black|blue|new|en|in|on)\b|\b(?:fondo|background) (?:por|con|para poner|with|to) (?!transparen)\S+/;
-const ASK = /^(?:por favor |please )?(?:como (?!portada|banner|cover|miniatura|historia|foto de perfil)|how |explica(?:me)? |ensena(?:me)? |dime como |que (?!sea|tenga|este|quede)|what |why |por que |tutorial |consejos |pasos |instrucciones |show me how |explain |describe )|\b(?:prompt para|prompt for|tutorial|pasos para|codigo para|script para|instructions for|ideas para|ayuda para aprender)\b/;
+// Another background, not none: «quita el fondo y pon un paisaje», «cambia el
+// fondo por uno azul», «quita el fondo y ponlas en una playa».
+const PLACE = '(?:paisaje|escena|playa|bosque|ciudad|montanas?|estudio|calle|cielo|mar|desierto|nieve|jardin|parque|selva|espacio|degradado)';
+const COLOUR = '(?:blanco|negro|azul|white|black|blue)';
+const REPLACE = new RegExp([
+  '\\b(?:sustitu\\w*|reemplaz\\w*|replace|swap)\\b',
+  `\\b(?:cambia\\w*|change|(?:pon|coloca|agrega|anade)(?:les?|los?|las?)?|(?:poner|colocar|agregar|anadir)(?:les?|los?|las?)?|add|use|set|put)\\b[^.,;]{0,35}\\b(?:otro|uno|fondo|background|new|${PLACE}|${COLOUR})\\b`,
+  `\\b(?:(?:pon|coloca|deja|ubica)(?:er|r)?l[oa]s?|(?:put|place|set|leave) (?:it|them|him|her)|(?:esten?|aparezcan?|se vean?)) (?:\\w+ )?(?:en|sobre|in|on|at) (?:${COLOUR}\\b|(?:un[ao]?|el|la|los|las|a|an|the) (?!(?:png|archivo|imagen|foto|file|image)\\b))`,
+  '\\b(?:fondo|background) (?:por|con|para poner|with|to) (?!transparen)\\S+',
+].join('|'));
+const ASK = /^(?:por favor |please )?(?:como (?!portada|banner|cover|miniatura|historia|foto de perfil)|how |explica(?:me)? |ensena(?:me)? |dime como |que (?!(?:(?:el|la|los|las|su) \w+ )?(?:sean?|tengan?|este|esten|queden?)\b)|what |why |por que |tutorial |consejos |pasos |instrucciones |show me how |explain |describe )|\b(?:prompt para|prompt for|tutorial|pasos para|codigo para|script para|instructions for|ideas para|ayuda para aprender)\b/;
 const LEARN_OR_DESCRIBE = /\b(?:explicame|me expliques|ensename|me ensenes|dime como|quiero saber|me puedes decir|describe|describeme|puedo aprender|tell me how|explain how)\b|\b(?:dame|haz(?:me)?|genera|quiero|escribe|write|give me) (?:una? |la |el |a |the )?(?:prompt|descripcion|tutorial|texto alternativo|description|alt text|caption|analisis|resumen|ideas?)\b/;
 const DECLINE = /^(?:por favor |please )?(?:no (?:me |quiero que )?(?:generes|crees|hagas|edites|dibujes)|(?:don't|do not|never) (?:create|generate|draw|edit))\b/;
 

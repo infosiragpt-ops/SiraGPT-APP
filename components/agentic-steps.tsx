@@ -1024,7 +1024,7 @@ export function AgenticStepsRenderer({ state: rawState, className, chatId, onDoc
   }, [runningTimelineStep?.phase, summary.status])
   const taskId = state.meta?.taskId
   const canCancel = Boolean(taskId && !state.done && !state.error)
-  const canCheck = Boolean(taskId && messageId && (state.error || summary.status === "cancelled"))
+  const canCheck = Boolean(messageId && (state.error || summary.status === "cancelled"))
   const hasDeliverable = (state.artifacts?.length || 0) > 0
   const latestCheckpoint = state.checkpoints?.[state.checkpoints.length - 1]
 

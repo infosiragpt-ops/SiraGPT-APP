@@ -151,7 +151,7 @@ test("switching profiles detaches an accepted turn while normal chat navigation 
       await sibling.evaluate(() => localStorage.setItem("auth-token", "synthetic-owner-return"))
       await select(b)
       await expect(editor).toHaveValue(draft)
-      await expect(attachment).toHaveCount(0)
+      await expect(attachment).toHaveCount(1)
       await page.evaluate(() => window.dispatchEvent(new Event("online")))
       expect(await flight()).toEqual({ ...accepted, cancelled: 1 })
       expect(uploads).toHaveLength(1)

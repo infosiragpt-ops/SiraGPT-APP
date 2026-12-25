@@ -41,9 +41,26 @@ const projectList = (list, keys) => array(list).map(item => fields(item, keys));
 
 function publicArtifact(item) {
   const result = fields(item, 'id filename mime format category kind durationSeconds sizeBytes downloadUrl sourceFileId');
+  // The player of a voice or a song names the engine the person chose.
+  if (item?.category === 'audio') Object.assign(result, fields(item, 'model'));
   if (item?.documentVersion) result.documentVersion = fields(item.documentVersion, 'id version sourceFileId');
   if (item?.validation) result.validation = fields(item.validation, 'ok passed status score pages rows sheets slides');
   return result;
+}
+
+// The card of a picture that is being drawn, and the request that draws it again.
+function publicPicture({ request, ...card }) {
+  const again = fields(request, 'prompt userText fileId operation background aspectRatio quality imageCount target replyToImage');
+  for (const key of ['referenceFileIds', 'documentFileIds']) if (request?.[key]) again[key] = strings(request[key]);
+  if (request?.selection) again.selection = fields(request.selection, 'x y width height');
+  return { ...fields(card, 'aspectRatio imageCount sourceUrl'), request: again };
+}
+
+// What a voice, a song or a search was asked with, besides its text.
+function publicRequest(request) {
+  const again = fields(request, 'model modelId language accent effect stability voiceId durationSeconds style mood influence topK target batchSize');
+  if (request?.voiceSettings) again.voiceSettings = fields(request.voiceSettings, 'stability similarity_boost style use_speaker_boost');
+  return again;
 }
 
 function publicTaskMetadata(input) {
@@ -52,12 +69,16 @@ function publicTaskMetadata(input) {
     try { row = JSON.parse(input); } catch { return input; }
   }
   if (row?.source !== 'agent-task') return input;
-  const result = fields(row, 'source taskId displayGoal status updatedAt errorCode pickedModelUnavailable ' +
+  const result = fields(row, 'source kind taskId displayGoal status updatedAt errorCode pickedModelUnavailable ' +
     'mediaDeliveryAmended mediaDeliveryHandoff mediaDeliveryCopy imageVision generatedPairEdit ' +
     'recentArtifactEdit sourcePreservingEdit clarification sourceWords usefulWords bibliographyRows');
   if (row.stoppedReason) result.stoppedReason = stopCode(row.stoppedReason);
   if (row.artifacts) result.artifacts = array(row.artifacts).map(publicArtifact);
   if (row.documentPolicy) result.documentPolicy = policy(row.documentPolicy);
+  if (row.picture) result.picture = publicPicture(row.picture);
+  if (row.request) result.request = publicRequest(row.request);
+  // What an academic search found is shown with its report, as the search made it.
+  if (row.kind === 'research' && row.selectedSources) Object.assign(result, { selectedSources: row.selectedSources, stats: row.stats });
   if (row.workspaceDelivery) result.workspaceDelivery = fields(row.workspaceDelivery, 'status workspaceId imported');
   for (const key of ['transcriptionFileIds', 'sourceFileIds', 'companionFileIds', 'stoppedFileIds', 'mediaDeliveryChanges']) {
     if (Array.isArray(row[key])) result[key] = strings(row[key]);
@@ -101,6 +122,15 @@ const allowedErrors = {
   E_HISTORY_UNAVAILABLE: 'No se pudo leer el historial de la conversación.',
   E_TASK_CONTEXT_CHANGED: 'La conversación cambió. Revisa los últimos mensajes antes de volver a intentarlo.',
   E_MESSAGE_PERSISTENCE: 'No se pudo confirmar el guardado del mensaje.',
+  E_SERVER_RESTART: 'El servidor se reinició antes de terminar. Vuelve a enviarlo.',
+  E_IMAGE: 'No se pudo crear la imagen. Intenta de nuevo en unos segundos.',
+  E_VOICE: 'No se pudo generar el audio. Intenta de nuevo en unos segundos.',
+  E_VOICE_BUSY: 'Sira Voz está ocupado con otra generación. Intenta de nuevo en unos segundos.',
+  E_MUSIC: 'No se pudo generar la música. Intenta de nuevo en unos segundos.',
+  E_MUSIC_CREDITS: 'No hay créditos suficientes para una pista de esta duración. Prueba con una más corta.',
+  E_MUSIC_MODEL: 'El modelo de música elegido no está disponible. Elige otro y vuelve a intentarlo.',
+  E_WEB_PAGE: 'No se pudo crear la página web. Intenta de nuevo en unos segundos.',
+  E_RESEARCH: 'No se pudo completar la búsqueda académica. Intenta de nuevo en unos segundos.',
 };
 
 function taskError(message, code) {
@@ -184,6 +214,9 @@ function publicTaskEvent(event) {
       return { ...result, ...publicToolOutput(result.tool, event) };
     case 'file_artifact':
       if (event.artifact) result.artifact = publicArtifact(event.artifact);
+      break;
+    case 'research':
+      result.step = event.step; // already only what its card draws (chat-task.js)
       break;
     case 'cowork_file_changed':
       result.file = fields(event.file, 'id path version mime size artifactId');

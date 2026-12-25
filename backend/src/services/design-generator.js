@@ -474,6 +474,7 @@ async function* streamGeneration(openaiIgnored, args) {
 
 module.exports = {
   streamGeneration,
+  buildRepairPrompt,
   extractHtml,
   systemPromptFor,
   clientForModel,

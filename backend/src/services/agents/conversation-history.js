@@ -36,11 +36,12 @@ const HISTORY_SUMMARY_MAX_CHARS = Math.floor(AGENT_HISTORY_MAX_CHARS / 3);
 // The canonical route appends this block to its leading system message.
 // Protect only that server-supplied summary, never headings in user/tool data.
 // It remains quoted historical evidence, not a new system instruction.
+const SUMMARY_MARKER = /(?:^|\n)## Memoria del hilo \(contexto comprimido\)\r?\n/;
 function separateRollingSummary(history) {
   const first = history[0];
   if (String(first?.role || '').toLowerCase() !== 'system') return { history, summary: '' };
   const content = textFromMessageContent(first.content);
-  const marker = /(?:^|\n)## Memoria del hilo \(contexto comprimido\)\r?\n/.exec(content);
+  const marker = SUMMARY_MARKER.exec(content);
   if (!marker) return { history, summary: '' };
   let summary = content.slice(marker.index).trim();
   const maxChars = HISTORY_SUMMARY_MAX_CHARS - HISTORY_SUMMARY_HEADER.length - 1;
@@ -149,5 +150,14 @@ function buildAgentHistoryBlock(history, currentWeb = '') {
     + selected.reverse().join('\n') + HISTORY_FOOTER + evidence;
 }
 
+// For a reader with its own instructions: what was said and the summary of
+// what no longer fits, without the platform's instructions for this chat.
+function conversationOnly(history) {
+  const [first, ...rest] = history;
+  if (String(first?.role || '').toLowerCase() !== 'system') return history;
+  const content = textFromMessageContent(first.content);
+  const at = content.search(SUMMARY_MARKER);
+  return at === -1 ? rest : [{ ...first, content: content.slice(at).trim() }, ...rest];
+}
 
-module.exports = { buildAgentHistoryBlock, textFromMessageContent, AGENT_HISTORY_MAX_CHARS };
+module.exports = { buildAgentHistoryBlock, conversationOnly, textFromMessageContent, AGENT_HISTORY_MAX_CHARS };

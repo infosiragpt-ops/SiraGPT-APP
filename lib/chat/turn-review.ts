@@ -81,6 +81,13 @@ export function attachOptimisticReply<T extends History>(
   return { ...chat, messages: [...chat.messages, question, answer] }
 }
 
+// A new document is answered when its question closes with it. A stop or a
+// restart also leaves a line in the chat, but closes nothing.
+function foreignDocument(meta: Record<string, unknown>) {
+  if (meta.source !== "doc.generate") return Boolean(meta.documentEdit || meta.documentResult)
+  return meta.documentEdit != null && record(meta.documentEdit)?.state !== "closed"
+}
+
 // Both a successful run and a failed run can end in HTTP 200, text and
 // [DONE]. A terminal pair in authenticated history is the receipt. A task,
 // stop marker, partial stream or mismatched envelope is not such a pair.
@@ -93,7 +100,7 @@ export function confirmedTurnPair(history: History, receipt: Receipt) {
     const meta = record(row.metadata)
     if (!meta || meta.stoppedByUser || meta.error || meta.modelError ||
         meta.source === "agent-task" || meta.source === "agent-task-user" ||
-        meta.source === "document-editor" || meta.documentEdit || meta.documentResult) return
+        meta.source === "document-editor" || foreignDocument(meta)) return
     if (row.agentMetadata != null) {
       const run = record(row.agentMetadata)
       if (!run || (run.status != null && run.status !== "completed") ||

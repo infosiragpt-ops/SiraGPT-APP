@@ -19,6 +19,7 @@ const CRITICAL_SPECS = [
   "e2e/chat.spec.ts",
   "e2e/chat-upload.spec.ts",
   "e2e/chat-composer-stable-size.spec.ts",
+  "e2e/chat-failure-dot.spec.ts",
   "e2e/document-artifact-consistency.spec.ts",
   "e2e/document-task-error-recovery.spec.ts",
   "e2e/chat-integrated-browser.spec.ts",
@@ -30,7 +31,10 @@ const CRITICAL_SPECS = [
   "e2e/codex-preview-cors.spec.ts",
   "e2e/chat-media-preview-players.spec.ts",
   "e2e/chat-followup-queue.spec.ts",
+  "e2e/chat-direct-receipt.spec.ts",
   "e2e/chat-media-cloud-reload.spec.ts",
+  "e2e/chat-picture-editor.spec.ts",
+  "e2e/document-creation-cloud.spec.ts",
 ]
 
 describe("fast CI layout", () => {

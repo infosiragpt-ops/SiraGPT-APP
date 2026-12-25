@@ -14,6 +14,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const { buildUntrustedChildEnv } = require('../../utils/untrusted-child-env');
+const { resolveCodeExecutionMode } = require('../agents/code-execution-mode');
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_BYTES = 256 * 1024;
@@ -408,10 +409,13 @@ function stripEnv() {
 
 function execInWorkspace(root, command, { timeoutMs = DEFAULT_TIMEOUT_MS, signal, allowNetwork = false } = {}) {
   const cwd = path.resolve(root);
-  if (!fsSync.existsSync(cwd)) {
+  // This shell is a child of the API process: development only.
+  const missing = resolveCodeExecutionMode() === 'isolated' ? 'el shell no está disponible en este servidor'
+    : (fsSync.existsSync(cwd) ? '' : 'falta el workspace');
+  if (missing) {
     return Promise.resolve({
       stdout: '',
-      stderr: 'falta el workspace',
+      stderr: missing,
       exitCode: 1,
       timedOut: false,
       aborted: false,

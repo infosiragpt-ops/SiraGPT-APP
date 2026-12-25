@@ -120,7 +120,8 @@ function sharedMetadata(value) {
     if (typeof row.stoppedEmpty === 'boolean') result.stoppedEmpty = row.stoppedEmpty;
   }
   if (Array.isArray(row.webSources)) result.webSources = row.webSources.slice(0, 100).map(sharedSource);
-  if (!result.webSources?.length && row.source === 'agentic-search' && Array.isArray(row.selectedSources)) {
+  const isResearch = row.kind === 'research' || row.source === 'agentic-search';
+  if (!result.webSources?.length && isResearch && Array.isArray(row.selectedSources)) {
     result.webSources = sharedResearchReferences(row.selectedSources);
   }
   const coverage = row.webSearchMeta?.readerCoverage;

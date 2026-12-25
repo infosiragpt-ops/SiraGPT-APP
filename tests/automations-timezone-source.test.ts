@@ -14,7 +14,10 @@ test("lib/api.ts sends the client time zone on every /ai/generate turn, guarded 
   const api = read("lib/api.ts")
   assert.match(api, /skills\?: string\[\]; timeZone\?: string \}/)
   assert.match(api, /export function resolveClientTimeZone\(\): string \| undefined \{\s*try \{\s*const tz = Intl\.DateTimeFormat\(\)\.resolvedOptions\(\)\.timeZone/)
-  assert.match(api, /body: JSON\.stringify\(\{ \.\.\.data, progressProtocol: 2, timeZone: data\.timeZone \?\? resolveClientTimeZone\(\) \}\)/)
+  const seal = api.slice(api.indexOf("function sealGenerateRequest("), api.indexOf("export type GenerateStreamError"))
+  assert.match(seal, /timeZone: data\.timeZone \?\? resolveClientTimeZone\(\),/)
+  // A turn that leaves now and one that waits in the cloud are sealed alike.
+  assert.equal(api.split("sealGenerateRequest(").length, 4)
 })
 
 // Follow the actual call. A nearby field on a different object cannot supply

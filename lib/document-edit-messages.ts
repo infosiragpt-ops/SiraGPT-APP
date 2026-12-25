@@ -3,9 +3,10 @@ import type { DocumentEditStreamEvent } from "./document-edit-stream"
 import { appendActivity, finalizeActivity, type ActivityStep } from "./chat/activity-log"
 
 type Progress = Extract<DocumentEditStreamEvent, { type: "active" | "done" }>
+type Live = Pick<Extract<Progress, { type: "active" }>, "type" | "elapsedMs" | "stopping" | "trace" | "creates">
 
 /** Persisted offsets are relative to this turn. Don't finalize a live call while reconnecting. */
-export function editProgress(frame: Progress, previous: ActivityStep[], now = Date.now()): ActivityStep[] {
+export function editProgress(frame: Live | Extract<Progress, { type: "done" }>, previous: ActivityStep[], now = Date.now()): ActivityStep[] {
   const events = frame.trace?.activityTrace
   let steps = previous
   if (Array.isArray(events) && events.length) {
@@ -22,8 +23,9 @@ export function editProgress(frame: Progress, previous: ActivityStep[], now = Da
   // A dropped initial stream can leave just its optimistic «Preparando»
   // label. The receipt confirms admission even before the first stage.
   if (frame.stopping || !steps.some(s => s.status === "active" && s.tool !== "document_edit")) {
-    steps = appendActivity(steps, { label: frame.stopping ? "Deteniendo la edición" : "Esperando la confirmación de la edición",
-      tool: "document_edit" }, now)
+    const label = frame.creates ? frame.stopping ? "Deteniendo la creación" : "Preparando el documento"
+      : frame.stopping ? "Deteniendo la edición" : "Esperando la confirmación de la edición"
+    steps = appendActivity(steps, { label, tool: "document_edit" }, now)
   }
   return steps
 }

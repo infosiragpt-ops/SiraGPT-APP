@@ -89,9 +89,11 @@ async function authorizeCodeReview({ user, chatId, db, body, signal, env = proce
  * performs authorization only, before quota/provider preflight. Provisioning
  * happens after the canonical SSE stream opens, with the very same resolver.
  * A client codingWorkspace hint can never create a project by itself.
+ * `coding`: the user has Coding open, so in its project every message that is
+ * not a greeting, a picture or a document is about the code.
  */
 async function prepareChatCodingWorkspace({
-  user, chatId, db, prompt, hasAttachments = false, modality = null,
+  user, chatId, db, prompt, hasAttachments = false, modality = null, coding = false,
   disableAgentic = false, provision = true, env = process.env, signal, expectedProjectId = null,
 }, deps = {}) {
   throwIfAborted(signal);
@@ -104,8 +106,8 @@ async function prepareChatCodingWorkspace({
   const canUse = deps.canUse || require('./access-control').canUseCodexAgent;
   const binding = deps.binding || require('./project-chat-binding');
   const idle = { ok: true, active: false };
-  const preliminary = detect(prompt, { hasWorkspace: false, hasAttachments, modality });
-  if (!preliminary.active && !detect(prompt, { hasWorkspace: true, hasAttachments, modality }).active) return idle;
+  const preliminary = detect(prompt, { hasWorkspace: false, hasAttachments, modality, coding });
+  if (!preliminary.active && !detect(prompt, { hasWorkspace: true, hasAttachments, modality, coding }).active) return idle;
   if (!enabled(env) || !canUse(user, env)) {
     return preliminary.active
       ? codingFailure(403, 'coding_forbidden', 'La programación no está habilitada para esta cuenta.')
@@ -128,7 +130,7 @@ async function prepareChatCodingWorkspace({
     })) {
       return codingFailure(409, 'coding_project_changed', 'El proyecto cambió durante este turno. Comprueba el proyecto de este chat antes de continuar.');
     }
-    const intent = detect(prompt, { hasWorkspace: Boolean(project?.id), hasAttachments, modality });
+    const intent = detect(prompt, { hasWorkspace: Boolean(project?.id), hasAttachments, modality, coding });
     if (!intent.active) return idle;
     if (disableAgentic) return codingFailure(409, 'coding_tools_disabled', 'Activa las herramientas del chat para programar en el proyecto.');
     if (!project?.id && !intent.repositoryUrl && intent.kind !== 'create' && !hasInlineSource(prompt, intent)) {

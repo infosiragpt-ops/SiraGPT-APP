@@ -37,7 +37,7 @@ describe("fast upload wiring (composer + transport + server)", () => {
   it("remembers a video only once its extracted audio uploaded, so attaching it again uploads it whole", () => {
     assert.match(chatInterface, /import \{ extractedSourceMemory \} from "@\/lib\/media\/extracted-source-memory"/)
     const success = chatInterface.indexOf("const failedServerFiles = response.files.filter((f: any) => f?.success === false);")
-    const failed = chatInterface.indexOf("toast.error('La subida falló. Toca el ícono de reintento en el archivo.');")
+    const failed = chatInterface.indexOf("say('error', 'La subida falló. Toca el ícono de reintento en el archivo.');")
     const remember = chatInterface.indexOf("extractedSourceMemory().remember(chunk.files[idx]);")
     assert.ok(failed > 0 && success > failed && remember > success, "after the server answered with files, never before the upload")
     assert.match(chatInterface, /if \(isExtracted\(file\) && response\.files\[idx\]\?\.success !== false && mediaKindOf\(chunk\.files\[idx\]\) === 'video'\) \{/)
@@ -48,7 +48,7 @@ describe("fast upload wiring (composer + transport + server)", () => {
     assert.match(chatInterface, /await runUploadQueue\(\s*\n\s*uploadChunks\.map\(\(chunk, chunkIndex\) => \(\{ id: String\(chunkIndex\), run: \(signal: AbortSignal\) => processChunk\(chunk, chunkIndex, signal\) \}\)\),\s*\n\s*\{ concurrency: uploadConcurrencyFor\(uploadChunks\.length, DEFAULT_PARALLEL_UPLOADS\), signal: visit\.signal \},\s*\n\s*\)\.done;/)
     assert.doesNotMatch(chatInterface, /for \(let chunkIndex = 0; chunkIndex < uploadChunks\.length; chunkIndex \+= 1\)/)
     // Every early exit of the former loop body is a return of processChunk now.
-    assert.match(chatInterface, /toast\.error\('La subida falló\. Toca el ícono de reintento en el archivo\.'\);\s*\n\s*return;/)
+    assert.match(chatInterface, /say\('error', 'La subida falló\. Toca el ícono de reintento en el archivo\.'\);\s*\n\s*return;/)
   })
 
   it("accepts 100 recordings per message, aligned with the backend batch cap", () => {

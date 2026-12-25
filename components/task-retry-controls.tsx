@@ -12,6 +12,8 @@ export type TaskRetryHost = {
   chatId: string
   ownerId: string
   reserve(taskId: string, messageId: string): Lease | null
+  /** A picture, a voice, a chart… has nothing to resume: its question is asked again. */
+  askAgain?(messageId: string): (() => void) | null
 }
 export const TaskRetryContext = React.createContext<TaskRetryHost | null>(null)
 
@@ -42,9 +44,24 @@ function inspect(receipt: Receipt, chatId: string, taskId: string, submitted?: s
   return { state: "offer", option: { mode: option.mode, attemptId: option.attemptId } } as const
 }
 
+const button = "inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-border/70 px-3 font-sans font-medium transition-colors hover:bg-muted/60 disabled:opacity-60"
+
 export function TaskRetryControls({ taskId, messageId }: { taskId?: string; messageId?: string }) {
   const host = React.useContext(TaskRetryContext)
-  if (!host || !taskId || !messageId) return null
+  const t = useTranslations("common")
+  if (!host || !messageId) return null
+  if (host.askAgain?.(messageId)) {
+    return (
+      <div className="mt-2 text-xs">
+        {/* Read again on the click: the chat may have moved on since this was drawn. */}
+        <button type="button" onClick={() => host.askAgain?.(messageId)?.()} className={button}>
+          <RefreshCcw className="h-3.5 w-3.5" aria-hidden />
+          {t("tryAgain")}
+        </button>
+      </div>
+    )
+  }
+  if (!taskId) return null
   return <Controls key={JSON.stringify([host.ownerId, host.chatId, taskId, messageId])}
     host={host} taskId={taskId} messageId={messageId} />
 }
@@ -120,8 +137,7 @@ function Controls({ host, taskId, messageId }: { host: TaskRetryHost; taskId: st
     <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
       <span role="status" className="text-muted-foreground empty:hidden">{caption && t(caption)}</span>
       {decision.state !== "waiting" && (
-        <button type="button" disabled={busy} onClick={act}
-          className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-border/70 px-3 font-medium transition-colors hover:bg-muted/60 disabled:opacity-60">
+        <button type="button" disabled={busy} onClick={act} className={button}>
           <RefreshCcw className={busy ? "h-3.5 w-3.5 animate-spin motion-reduce:animate-none" : "h-3.5 w-3.5"} aria-hidden />
           {t(label)}
         </button>

@@ -79,12 +79,11 @@ describe("chat message list: streaming continuity, scroll follow and focus", () 
     }
   })
 
-  it("keeps the search activity timeline monochrome with color only for errors", () => {
+  it("keeps the search activity timeline monochrome", () => {
     const activity = fs.readFileSync(path.join(process.cwd(), "components/chat/search-activity-panel.tsx"), "utf8")
     assert.match(source, /const SearchActivityPanel = dynamic\(/)
     assert.match(source, /<SearchActivityPanel\s/)
     assert.match(activity, /entry\.status === "complete" && "bg-foreground"/)
-    assert.match(activity, /entry\.status === "error" && "bg-destructive"/)
-    assert.doesNotMatch(activity, /entry\.status === "running" && "bg-sky-500"/)
+    assert.doesNotMatch(activity, /entry\.status === "\w+" && "[^"]*bg-(?!foreground|background)/)
   })
 })

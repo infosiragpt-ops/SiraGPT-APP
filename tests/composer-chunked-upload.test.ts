@@ -134,7 +134,7 @@ describe("chunked upload wiring (source contract)", () => {
     assert.match(composer, /if \(chunk\.isolated && files\.length === 1 && shouldUseChunkedUpload\(files\[0\]\)\) \{\s*const response = await apiClient\.uploadFileChunked\(files\[0\], \{/)
     // A chunked completion shares the same acceptance callback, then exits
     // before the ordinary multipart upload and its receipt can run.
-    assert.match(composer, /if \(visit\.current\(\)\) accept\(response\)\s*return\s*\}\s*(?:\/\/[^\n]+\s*)*await visit\.receipts\.submit\(\{/)
+    assert.match(composer, /if \(visit\.alive\(\)\) accept\(response\)\s*return\s*\}\s*(?:\/\/[^\n]+\s*)*await visit\.receipts\.submit\(\{/)
     assert.match(composer, /read: \(intent, signal\) => apiClient\.getUploadReceipt\(intent, signal\),\s*accept,/)
     assert.match(composer, /Hasta 1 GB por documento; audio y video hasta 10 GB \(unas 10 horas por archivo\)\./)
   })

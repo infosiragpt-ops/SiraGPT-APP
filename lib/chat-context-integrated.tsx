@@ -9,24 +9,27 @@ import React from "react"
 import { stoppedEmpty } from "./chat/stopped-reply"
 import { createContext, useContext, useState, useCallback, useEffect, useMemo, useRef } from "react"
 import { useAuth } from "./auth-context-integrated"
-import { createUploadNavigation, type UploadSignal } from "@/hooks/use-composer-uploads"
+import { createUploadNavigation, useDraftFiles, type UploadSignal } from "@/hooks/use-composer-uploads"
+import type { DraftFiles } from "@/lib/composer/draft-files"
 import { authSessionSignal } from "./authenticated-fetch"
-import { apiClient, type AIUsagePayload, type ClarifyOptionsPayload, type PersistedTurnRead, type PictureIntent, type RequestBriefPayload } from "./api"
+import { apiClient, type AIUsagePayload, type ClarifyOptionsPayload, type LiveTurn, type PersistedTurnRead, type RequestBriefPayload } from "./api"
 import { resolveVideoReferenceUrls } from "./chat/video-references"
 import { pollPersistedAssistantTurn, shouldRecoverPersistedGenerate } from "./recover-persisted-turn"
 import { appendActivity, finalizeActivity, type ActivityEvent, type ActivityStep } from "./chat/activity-log"
 import { shouldPollPersistedTurnOnStreamClose } from "./generate-stream-complete"
 import { resolvePickerBadgeSource } from "./chat/reply-badge-model"
-import { aiService, buildProfessionalCapabilityPrompt, isLightweightConversationalPrompt, shouldUseExistingDocumentFileContext, type ChatIntent } from "./ai-service"
+import { aiService, type ChatIntent } from "./ai-service"
 import { buildDocumentChatRequest } from "./document-chat-request"
 import { deliverDocumentTurn, documentDelivery } from "./document-delivery"
+import { editProgress } from "./document-edit-messages"
 import { buildResearchExport, type ResearchArtifactRequest } from "./research-artifacts"
 import { looksLikeExplicitDocumentEdit } from "./document-sandbox-client"
 import { isQuoteTurn } from "./agentes-coding/quote-message"
 import { documentRevision, isDocumentReply } from "./document-revisions"
-import { buildAgentFileMetadata, collectMessageFileIds, snapshotComposerFilesForMessage } from "./chat/composer-files"
+import { collectMessageFileIds } from "./chat/composer-files"
 import { deriveSmartChatTitle } from "./chat/smart-chat-title"
 import { filterTextCatalogModels, isActiveCatalogSelection, pickPreferredCatalogModel, resolveCatalogModel } from "./chat/catalog-model"
+import { collectRecentDocumentContextIds, composeTurn, normalizeMessageAttachment, parseMessageFiles, type TurnChoices } from "./chat/turn-request"
 import { canReplayComposerRequest, composerGenerateFlags, composerRevision, sameComposerRevision } from "./chat/composer-session"
 import { emitGithubConnectionRequired, GITHUB_CONNECTION_TURN_SETTLED_EVENT } from "./chat/github-connect-handoff"
 import { emitCodingWorkspaceReady } from "./chat/coding-workspace-event"
@@ -80,12 +83,12 @@ import { devLog } from "./dev-log"
 import { emitComputerNavigate } from "./computer-navigate"
 import { createAgentTraceHandlers, settledTrace } from "./chat/agent-trace-events"
 import { liveProjectPermission, resumeProjectPermission, type LiveProjectPermission } from "./chat/live-project-permission"
-import { refreshMemoryStatus } from "./chat/use-memory-status"
 import { createStreamBuffer, type StreamBuffer } from "./stream-buffer"
 import { safeUUID } from "./safe-uuid"
 import { hydrateTrailingAssistant } from "./hydrate-streaming-chat"
 import { createPollingRegistry, type PollingRegistry } from "./polling-registry"
-import { startSerializedPreviewPoll, type SerializedPreviewPollController } from "./code-preview-poll"
+import { isFatalPreviewPollStatus, previewPollStatusOf, startSerializedPreviewPoll, type SerializedPreviewPollController } from "./code-preview-poll"
+import { runningVideos, withVideoEnd } from "./chat/running-videos"
 import { pendingMediaDeliveries, pendingMediaDeliveryRefreshKey } from "./media-delivery-refresh"
 import { awaitCancellableChatStep } from "./chat/turn-cancellation"
 import { mentionPayloadForGenerate } from "./apps-mentions"
@@ -181,65 +184,7 @@ const triggerUpgradeModal = (errorMessage: string, errorData?: any) => {
   }
 };
 
-const resolveAttachmentId = (file: any): string | null => {
-  if (!file) return null;
-  if (typeof file === 'string') return file;
-  return file.id || file.fileId || file.attachmentId || null;
-};
-
-const normalizeMessageAttachment = (file: any) => {
-  if (!file || typeof file === 'string') return file;
-  const [snapshot] = snapshotComposerFilesForMessage([file]);
-  return snapshot || file;
-
-};
-
-const DOCUMENT_CONTEXT_EXT_RE = /\.(?:docx?|pdf|xlsx?|csv|pptx?|txt|md)$/i;
-const DOCUMENT_CONTEXT_MIME_RE =
-  /(?:application\/(?:pdf|msword|vnd\.openxmlformats-officedocument|vnd\.ms-|vnd\.oasis\.opendocument)|text\/(?:plain|markdown|csv)|application\/csv)/i;
-
-const parseMessageFiles = (files: any): any[] => {
-  if (!files) return [];
-  if (Array.isArray(files)) return files;
-  if (typeof files === 'string') {
-    try {
-      const parsed = JSON.parse(files);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-  return [];
-};
-
-const isDocumentContextAttachment = (file: any) => {
-  if (!file) return false;
-  if (typeof file === 'string') return DOCUMENT_CONTEXT_EXT_RE.test(file);
-  const mimeType = String(file.mimeType || file.type || file.contentType || '');
-  const name = String(file.name || file.originalName || file.filename || file.path || '');
-  if (mimeType.startsWith('image/') || file.type === 'image') return false;
-  return DOCUMENT_CONTEXT_EXT_RE.test(name) || DOCUMENT_CONTEXT_MIME_RE.test(mimeType);
-};
-
-const collectRecentDocumentContextIds = (messages: any[] = []) => {
-  const ids: string[] = [];
-  const seen = new Set<string>();
-  for (const message of [...messages].reverse()) {
-    for (const file of parseMessageFiles(message?.files)) {
-      if (!isDocumentContextAttachment(file)) continue;
-      const id = resolveAttachmentId(file);
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      ids.push(id);
-      if (ids.length >= 4) return ids;
-    }
-  }
-  return ids;
-};
-
 export interface Message {
-  /** Ephemeral research progress stays outside the message body. */
-  academic?: import("./chat/academic-history").ResearchBadge
   id: string
   chatId: string
   role: "USER" | "ASSISTANT"
@@ -651,7 +596,7 @@ function getRegenerationAttempt(message?: Message | null): number {
   return Number.isFinite(value) && value > 0 ? Math.min(999, Math.floor(value)) : 0
 }
 
-type VideoGenerationTerminalStatus = 'completed' | 'failed' | 'cancelled' | 'timeout' | 'error'
+type VideoGenerationTerminalStatus = 'completed' | 'failed' | 'cancelled' | 'error'
 
 type VideoGenerationOptions = {
   resolution?: '480p' | '720p'
@@ -757,45 +702,23 @@ interface PaginationInfo {
   total: number
   pages: number
 }
-interface AddMessageOptions {
+interface AddMessageOptions extends TurnChoices {
   /** Explicit selection from the active conversation's research dialog. */
   researchArtifact?: ResearchArtifactRequest
   /** Standalone regeneration never borrows another attachment from history. */
   documentRevision?: boolean
-  /** Summaries must not start a tool action based on the supplied text. */
-  answerOnly?: boolean
-  /** A pasted excerpt for a text-only review of an already bound project. */
-  codeReviewProjectId?: string
-  readingExcerpts?: true
   /** Opaque local equality check. Never transmitted as a grant. */
   accessRevision?: string
-  /** Automatic account handoffs must not consume files from a new unsent draft. */
-  preserveComposerAttachments?: boolean
-  codingWorkspace?: boolean
-  workspaceMode?: "chat" | "coding"
-  imageModel?: string
-  imageProvider?: string
-  imageQuality?: string
   idempotencyKey?: string
   /** The durable composer queue owns replay and manual review for this turn. */
   fromComposerQueue?: boolean
+  /** Its answer is already being written: show it from the start. Nothing is sent. */
+  follow?: LiveTurn
   streamId?: string
   reusePending?: boolean
   /** UI-only IDs for the pair already displayed by this composer. */
   optimisticTurn?: OptimisticTurn
   requestEnvelope?: PendingAIRequestEnvelope
-  mentionedApps?: string[]
-  /** Persistent app pins — included in the turn payload so the agentic
-      loop loads those apps' tools on every message, not just when the
-      user types an explicit @mention. */
-  pinnedAppIds?: string[]
-  /** «Búsqueda web» chip on a non-academic ask: the turn searches the web
-      before answering, whatever the wording. */
-  webSearchMode?: 'dedicated'
-  /** What the picked model said the message wants with a picture (lib/chat/picture-intent). */
-  pictureIntent?: PictureIntent | "ask"
-  /** Agent Skills picked in the composer («+ → Skills») for this turn. */
-  skills?: string[]
 }
 interface NewChatOptions extends Pick<AddMessageOptions, "answerOnly" | "accessRevision" | "codingWorkspace" | "workspaceMode" | "idempotencyKey" | "fromComposerQueue" |
   "pinnedAppIds" | "imageModel" | "imageProvider" | "imageQuality" | "webSearchMode" | "pictureIntent" | "skills"> {
@@ -846,12 +769,15 @@ interface ChatContextType {
   uploadedFiles: any[]
   setChatType: React.Dispatch<React.SetStateAction<'text' | 'image' | 'video' | 'webdev' | 'gmail' | 'google_services' | 'spotify' | 'computer-use' | 'thesis'>>
   setUploadedFiles: React.Dispatch<React.SetStateAction<any[]>>
+  /** What is attached right now, for handlers that outlive a render. */
+  attachedFiles: () => any[]
+  draftFiles: DraftFiles
   getUploadSignal?: UploadSignal
   regenerateLastMessage: () => void
   regenerateMessage: (messageId?: string) => void
   editAndRegenerate: (messageId: string, newContent: string, files?: any[]) => void
   updateMessageInChat: (messageId: string, newContent: string) => void
-  pollVideoStatus: (operationId: string, messageId: string) => void,
+  pollVideoStatus: (operationId: string, chatId: string) => void,
 
   isStreaming: boolean;
   activeStreamingChatIds: string[];
@@ -890,7 +816,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   }, [user?.id, isAuthenticated, currentChat?.id])
   // A direct replacement (including "Nuevo agente") ends the previous visit.
   // In-place stream/draft updates must not invalidate a history read.
+  const openChatIdRef = useRef<string | null>(null)
+  openChatIdRef.current = currentChat?.id ?? null
   const setCurrentChat = useCallback<React.Dispatch<React.SetStateAction<Chat | null>>>(action => {
+    if (typeof action !== "function") openChatIdRef.current = action?.id ?? null
     if (action === null) {
       latestSelectedChatIdRef.current = null
       uploadNavigation.cancel()
@@ -934,7 +863,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const [selectProvider, setSelectedProivder] = useState("")
   const [availableModels, setAvailableModels] = useState<any[]>([])
   const [isMediaLoading, setMediaLoading] = useState(false)
-  const [uploadedFiles, setUploadedFiles] = useState<any[]>([])
+  const { draftFiles, uploadedFiles, setUploadedFiles, attachedFiles } =
+    useDraftFiles(isAuthenticated && user?.id ? String(user.id) : "", openChatIdRef)
   const [hasInitialized, setHasInitialized] = useState(false)
   const [chatType, setChatType] = useState<'text' | 'image' | 'video' | 'webdev' | 'gmail' | 'google_services' | 'spotify' | 'computer-use' | 'thesis'>('text')
   const pollingRegistryRef = useRef<PollingRegistry | null>(null)
@@ -955,9 +885,11 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const [hasMoreChats, setHasMoreChats] = useState(true)
   // One controller per conversation, including classification, attachments,
   // regenerations and edits. Derive both indicators from the same snapshot.
-  // Only /ai/generate has a server-side chat controller. Documents,
-  // plans and other dedicated endpoints cancel with their own signal.
+  // Only /ai/generate has a server-side chat controller. Plans and other
+  // dedicated endpoints cancel with their own signal.
   const chatRequests = useRef(new WeakSet<AbortController>())
+  // A new document goes on in the cloud after its page: Stop must tell the server.
+  const documentRequests = useRef(new WeakSet<AbortController>())
   const detachedStreams = useRef(new WeakSet<AbortController>())
   const streamControllersRef = useRef(new Map<string, {
     streamId: string; controller: AbortController; idempotencyKey?: string; projectPermission?: LiveProjectPermission
@@ -1049,11 +981,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       },
     }
   }, [setCurrentChat, user?.id])
-
-  const refreshOwnMemory = useCallback(() => {
-    const owner = user?.id ? String(user.id) : null
-    if (owner && owner === currentUserIdRef.current) void refreshMemoryStatus(owner, { invalidate: true })
-  }, [user?.id])
 
   useEffect(() => {
     // React StrictMode intentionally runs setup → cleanup → setup in dev, so
@@ -1215,8 +1142,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
       syncActiveStreamingState()
 
-      if (options.notifyBackend && streamIdToStop && tracked && chatRequests.current.has(tracked.controller)) {
-        apiClient.stopAIStream(streamIdToStop, chatId, "chat", tracked?.idempotencyKey)
+      const inCloud = tracked && documentRequests.current.has(tracked.controller)
+      if (options.notifyBackend && streamIdToStop && tracked && (inCloud || chatRequests.current.has(tracked.controller))) {
+        (inCloud ? apiClient.stopDocument(streamIdToStop, chatId)
+          : apiClient.stopAIStream(streamIdToStop, chatId, "chat", tracked?.idempotencyKey))
           .catch((error) => {
             console.error("Failed to stop deleted chat stream:", error)
           })
@@ -1547,7 +1476,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     setCurrentChat(prevChat => prevChat && settleStop(prevChat))
     setChats(prev => prev.map(chat => chat ? settleStop(chat) : chat))
 
-    if (!chatRequests.current.has(controller)) {
+    const inCloud = documentRequests.current.has(controller)
+    if (!inCloud && !chatRequests.current.has(controller)) {
       releasePendingStop(targetChatId, controller)
       return
     }
@@ -1566,7 +1496,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       setCurrentChat(prev => prev && mark(prev))
       setChats(prev => prev.map(chat => chat ? mark(chat) : chat))
     }
-    void apiClient.stopAIStream(streamIdToStop, targetChatId, "chat", target.idempotencyKey)
+    void (inCloud ? apiClient.stopDocument(streamIdToStop, targetChatId)
+      : apiClient.stopAIStream(streamIdToStop, targetChatId, "chat", target.idempotencyKey))
       .then(result => { if ((result as { stopped?: boolean })?.stopped !== true) unconfirmed() })
       .catch(unconfirmed)
       .finally(() => releasePendingStop(targetChatId, controller))
@@ -1585,39 +1516,33 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         (options?.requestEnvelope && !canReplayComposerRequest(owner, options.requestEnvelope))) {
         throw new Error("Cambiaron los permisos o el modo rápido. Revisa el mensaje antes de volver a enviarlo.")
       }
-      if (chatType === 'text' && !isActiveCatalogSelection(selectedModel, availableModels)) {
+      const follow = options?.follow
+      if (!follow && chatType === 'text' && !isActiveCatalogSelection(selectedModel, availableModels)) {
         toast.error('No hay modelos activos. Activa uno desde Administración e inténtalo de nuevo.');
         return false;
       }
-      const displayFiles = Array.isArray(fileIds)
-        ? fileIds.filter(Boolean).map(normalizeMessageAttachment)
-        : [];
-      const normalizedFileIds = displayFiles
-        .map(resolveAttachmentId)
-        .filter((id): id is string => Boolean(id));
       const conversationForRouting = activeChat.messages || [];
-      const historicalDocumentFileIds = !options?.reusePending && !options?.documentRevision && !options?.researchArtifact && !options?.answerOnly && !options?.codingWorkspace && normalizedFileIds.length === 0 && shouldUseExistingDocumentFileContext(content, conversationForRouting)
-        ? collectRecentDocumentContextIds(conversationForRouting)
-        : [];
-      const requestFileIds = normalizedFileIds.length > 0 ? normalizedFileIds : historicalDocumentFileIds;
-      const folderFileMetadata = buildAgentFileMetadata(displayFiles).flatMap((file) => (
-        file.relativePath ? [{ id: file.id, relativePath: file.relativePath }] : []
-      ));
-
-      // Generate/persist the backend turn identity BEFORE the first attempt.
-      // Offline/reload retries pass reusePending=true and reuse this exact key
-      // instead of replacing the durable draft with a fresh stream identity.
-      const catalogModel = resolveCatalogModel(selectedModel, availableModels, selectProvider);
+      const turn = composeTurn({
+        content, files: fileIds, messages: conversationForRouting, owner, choices: options,
+        picker: { model: selectedModel, provider: selectProvider, effort: selectedEffort, catalog: availableModels },
+        ownFilesOnly: Boolean(follow || options?.reusePending || options?.documentRevision || options?.researchArtifact),
+      })
+      const { displayFiles, attachedIds: normalizedFileIds, fileIds: requestFileIds } = turn
+      const catalogModel = follow ? { name: follow.request.model, provider: follow.request.provider, replaced: false } : turn.model
       const pickerBadge = resolvePickerBadgeSource(catalogModel.name, availableModels, catalogModel.provider);
       if (catalogModel.replaced) {
         setSelectedModel(catalogModel.name);
         if (catalogModel.provider) setSelectedProivder(catalogModel.provider);
       }
 
+      // Generate/persist the backend turn identity BEFORE the first attempt.
+      // Offline/reload retries pass reusePending=true and reuse this exact key
+      // instead of replacing the durable draft with a fresh stream identity.
       const requestedIdempotencyKey = typeof options?.idempotencyKey === 'string'
         ? options.idempotencyKey.trim()
         : '';
-      const fromComposerQueue = options?.fromComposerQueue === true
+      // An answer that is followed was sent too: it only reconnects or reads the history.
+      const fromComposerQueue = options?.fromComposerQueue === true || Boolean(follow)
       if (fromComposerQueue && !requestedIdempotencyKey) return false
       const optimisticTurn = options?.optimisticTurn
       if (optimisticTurn && (!skipUserMessage || options?.reusePending || !requestedIdempotencyKey ||
@@ -1630,34 +1555,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       const requestedStreamId = typeof options?.streamId === 'string' && options.streamId.trim()
         ? options.streamId.trim()
         : safeUUID();
-      const lightweightTurn = isLightweightConversationalPrompt(content)
-      const requestEnvelope: PendingAIRequestEnvelope = options?.requestEnvelope
-        ? { ...options.requestEnvelope }
-        : {
-            provider: catalogModel.provider,
-            model: catalogModel.name,
-            ...(options?.imageModel ? { imageModel: options.imageModel } : {}),
-            ...(options?.imageProvider ? { imageProvider: options.imageProvider } : {}),
-            ...(options?.imageQuality ? { imageQuality: options.imageQuality } : {}),
-            reasoningEffort: selectedEffort,
-            ...(folderFileMetadata.length ? { fileMetadata: folderFileMetadata } : {}),
-            ...composerGenerateFlags(owner),
-            ...(options?.workspaceMode ? { workspaceMode: options.workspaceMode } : {}),
-            ...(options?.codingWorkspace ? { codingWorkspace: true } : {}),
-            ...((options?.answerOnly || (lightweightTurn && !options?.codingWorkspace && options?.webSearchMode !== "dedicated") || composerGenerateFlags(owner).disableAgentic) ? { disableAgentic: true } : {}),
-            ...(options?.codeReviewProjectId || options?.readingExcerpts ? {
-              ...(options.readingExcerpts ? { readingExcerpts: true as const } : { codeReviewProjectId: options.codeReviewProjectId }),
-              disableWebSearch: true, disableAgentic: true,
-            } : mentionPayloadForGenerate(content, options?.mentionedApps || [])),
-            ...(Array.isArray(options?.pinnedAppIds) && options.pinnedAppIds.length
-              ? { pinnedAppIds: options.pinnedAppIds.slice(0, 4) }
-              : {}),
-            ...(options?.webSearchMode === 'dedicated' ? { webSearchMode: 'dedicated' } : {}),
-            ...(options?.pictureIntent ? { pictureIntent: options.pictureIntent } : {}),
-            ...(Array.isArray(options?.skills) && options.skills.length
-              ? { skills: options.skills.slice(0, 3) }
-              : {}),
-          };
+      const requestEnvelope: PendingAIRequestEnvelope = follow ? follow.request
+        : options?.requestEnvelope ? { ...options.requestEnvelope } : turn.envelope
       // A queued send already has its own durable owner. A second pending
       // draft could be replayed by another tab after this tab's lease expires.
       const pendingMessage = options?.reusePending || fromComposerQueue
@@ -1731,8 +1630,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         // draft. It must remain available for an explicit history check.
         markTurnTerminal(activeChat.id, turnIdempotencyKey, pendingVersion, 'turn_accepted')
       }
-      // Remove a second draft left by an older tab, never the queue entry.
-      if (fromComposerQueue) clearThisPendingTurn()
+      // Remove a second draft left by an older tab, never the queue entry. That
+      // of a followed answer stays until the answer is here.
+      if (fromComposerQueue && !follow) clearThisPendingTurn()
       const turnMetadata = JSON.stringify({
         ...(requestEnvelope.codeReviewProjectId ? { source: "coding.quote" } : {}),
         ...(requestEnvelope.readingExcerpts ? { source: "reader.quotes" } : {}),
@@ -1746,9 +1646,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       // A new turn in this chat: older drafts of the chat are never replayed
       // after it (that would answer an old prompt out of order). Replays of
       // this very turn (reusePending) keep the others as they are.
-      if (!options?.reusePending) {
+      if (!options?.reusePending && !follow) {
         supersedeOtherTurns(activeChat.id, turnIdempotencyKey, pendingOwnerId);
       }
+      const startedAt = Date.now() - (follow?.elapsedMs ?? 0)
 
       // STEP 1: User ka message UI mein dikhayein (agar already nahi dikhaya gaya)
       if (!skipUserMessage) {
@@ -1757,7 +1658,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           chatId: activeChat.id,
           role: 'USER',
           content,
-          timestamp: new Date().toISOString(),
+          timestamp: new Date(startedAt).toISOString(),
           files: displayFiles.length ? displayFiles : undefined,
           metadata: turnMetadata,
         };
@@ -1777,7 +1678,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       // chats start in the same millisecond (e.g. a queue-drain burst), and the
       // reasoning/agent-trace SSE handlers patch by message id — a collision
       // rendered chat A's thinking trace + tool timeline inside chat B.
-      const existingTurn = options?.reusePending
+      const existingTurn = options?.reusePending || follow
         ? findPendingTurnMatch(activeChat.messages || [], {
             idempotencyKey: turnIdempotencyKey,
           })
@@ -1800,11 +1701,11 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             chatId: activeChat.id,
             role: 'ASSISTANT',
             content: '',
-            timestamp: new Date().toISOString(),
+            timestamp: new Date(startedAt).toISOString(),
             metadata: turnMetadata,
             model: pickerBadge,
             activityLog: [],
-            thinkingStartedAt: Date.now(),
+            thinkingStartedAt: startedAt,
           };
       const reuseAssistantPlaceholder = Boolean(existingPlaceholder);
       // Match the placeholder that the composer already painted, including
@@ -1830,7 +1731,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       setCurrentChat(prev => prev ? beginReply(prev) : prev)
       setChats(prev => prev.filter(c => c && c.id).map(beginReply))
 
-      if (!options?.preserveComposerAttachments) setUploadedFiles([]);
       const controller = new AbortController();
       const traceSession = authSessionSignal()
       markChatStreaming(activeChat.id, streamId, controller, turnIdempotencyKey);
@@ -1852,121 +1752,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           markTurnTerminal(activeChat.id, turnIdempotencyKey, pendingVersion, "preferences_changed")
           throw new Error("Cambiaron los permisos o el modo rápido. Revisa el mensaje antes de volver a enviarlo.")
         }
-        const professionalPrompt = buildProfessionalCapabilityPrompt(intent, content);
         devLog('intent', intent);
 
-        if (intent === 'chart') {
-          const fileId = normalizedFileIds.length > 0 ? normalizedFileIds[0] : undefined;
-          throwIfTurnCancelled();
-          const chartResponse = await apiClient.generateChart({
-            prompt: professionalPrompt,
-            displayPrompt: content,
-            chatId: activeChat.id,
-            fileId,
-          }, { signal: controller.signal });
-          throwIfTurnCancelled();
-
-          const { assistantMessage } = chartResponse;
-
-          setCurrentChat((prevChat) => {
-            if (!prevChat) return prevChat;
-            const newMessages = prevChat.messages.map((msg) =>
-              msg.id === aiMessagePlaceholder.id ? assistantMessage : msg
-            );
-            return { ...prevChat, messages: newMessages };
-          });
-
-        } else if (intent === 'figma') {
-          // Handle Figma flowchart generation
-          throwIfTurnCancelled();
-          const figmaResponse = await apiClient.generateFigmaFlowchart({
-            prompt: professionalPrompt,
-            displayPrompt: content,
-            chatId: activeChat.id,
-            conversationHistory: activeChat.messages || [],
-          }, { signal: controller.signal });
-          throwIfTurnCancelled();
-
-          const { assistantMessage } = figmaResponse;
-
-          setCurrentChat((prevChat) => {
-            if (!prevChat) return prevChat;
-            const newMessages = prevChat.messages.map((msg) =>
-              msg.id === aiMessagePlaceholder.id ? assistantMessage : msg
-            );
-            return { ...prevChat, messages: newMessages };
-          });
-
-        } else if (intent === 'artifact') {
-          // Interactive React artefact — calculators, simulators,
-          // quizzes, dashboards with inputs. Server emits JSX; front
-          // mounts it in a sandboxed iframe with React + Babel +
-          // curated CDN libs.
-          bg.register(activeChat.id, activeChat.title || 'Nuevo chat', controller);
-          let finalMsg: any = null;
-          let lastStage = 'Diseñando el artefacto';
-          let lastPct = 0;
-          const renderProgress = () => {
-            setCurrentChat((prev) => {
-              if (!prev) return prev;
-              const msgs = prev.messages.map((m: any) =>
-                m.id === aiMessagePlaceholder.id
-                  ? { ...m, content: '', progressStage: lastStage, progressPct: lastPct }
-                  : m
-              );
-              return { ...prev, messages: msgs };
-            });
-          };
-          try {
-            throwIfTurnCancelled();
-            await apiClient.generateArtifactStream(
-              { prompt: professionalPrompt, displayPrompt: content, chatId: activeChat.id, model: catalogModel.name },
-              (ev: any) => {
-                if (controller.signal.aborted) return;
-                if (ev.type === 'stage') {
-                  lastStage = ev.label || lastStage;
-                  lastPct = typeof ev.pct === 'number' ? ev.pct : lastPct;
-                  renderProgress();
-                } else if (ev.type === 'final') {
-                  finalMsg = ev.assistantMessage || {
-                    id: aiMessagePlaceholder.id,
-                    role: 'ASSISTANT',
-                    content: ev.content || 'Listo.',
-                    files: ev.file ? [ev.file] : [],
-                  };
-                } else if (ev.type === 'error') {
-                  finalMsg = ev.assistantMessage || {
-                    id: aiMessagePlaceholder.id,
-                    role: 'ASSISTANT',
-                    content: `No pude generar el artefacto: ${ev.error || 'error desconocido'}.`,
-                    files: [],
-                  };
-                }
-              },
-              { signal: controller.signal },
-            );
-          } catch (err: any) {
-            if (err?.name !== 'AbortError') {
-              finalMsg = finalMsg || {
-                id: aiMessagePlaceholder.id,
-                role: 'ASSISTANT',
-                content: `No pude generar el artefacto: ${err?.message || 'error de red'}.`,
-                files: [],
-              };
-            }
-          }
-          throwIfTurnCancelled();
-          if (finalMsg) {
-            setCurrentChat((prev) => {
-              if (!prev) return prev;
-              const msgs = prev.messages.map((m: any) =>
-                m.id === aiMessagePlaceholder.id ? finalMsg : m
-              );
-              return { ...prev, messages: msgs };
-            });
-          }
-
-        } else if ((intent === 'doc' || intent === 'ppt') && !options?.researchArtifact && looksLikeExplicitDocumentEdit(content)) {
+        if ((intent === 'doc' || intent === 'ppt') && !options?.researchArtifact && looksLikeExplicitDocumentEdit(content)) {
           // Verified edits must go through F1 /api/docs/jobs. Never recreate
           // the file on the legacy /api/doc/generate path.
           const blocked = {
@@ -2015,13 +1803,22 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               ...payload, chatId: activeChat.id, model: catalogModel.name, idempotencyKey: turnIdempotencyKey,
               ...(options?.documentRevision ? { inputScope: "standalone" as const } : {}),
               ...(!options?.researchArtifact && options?.skills?.length ? { skills: options.skills.slice(0, 3) } : {}),
+              ...(!options?.researchArtifact && normalizedFileIds.length ? { attachmentIds: normalizedFileIds } : {}),
+              streamId,
             };
             throwIfTurnCancelled();
+            documentRequests.current.add(controller)
             await apiClient.generateDocStream(
               docRequest,
               (ev: any) => {
                 if (controller.signal.aborted) return;
-                if (ev.type === 'stage') {
+                // The question is saved: a reload must follow this document, not offer to send it again.
+                if (ev.type === 'start' || ev.type === 'active') rememberAcceptance();
+                if (ev.type === 'active') {
+                  docActivity = editProgress(ev, docActivity);
+                  lastStage = docActivity.at(-1)?.label || lastStage;
+                  renderProgress();
+                } else if (ev.type === 'stage') {
                   lastStage = ev.label || lastStage;
                   lastPct = typeof ev.pct === 'number' ? ev.pct : lastPct;
                   if (ev.tool || ev.callId) docActivity = appendActivity(docActivity, ev);
@@ -2045,238 +1842,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               ? { ...finalMsg, activityLog: finalizeActivity(docActivity), thinkingStartedAt: aiMessagePlaceholder.thinkingStartedAt, thinkingEndedAt: Date.now() }
               : finalMsg;
             updateDocument(chat => deliverDocumentTurn(chat, aiMessagePlaceholder.id, delivered));
-          }
-
-        } else if (intent === 'viz') {
-          // Data-visualisation dispatch. The server picks the best
-          // renderer (matplotlib PNG for static reports, Plotly for
-          // interactive, Chart.js / Recharts for dashboards, D3 for
-          // custom visuals, Mermaid for diagrams) and emits an
-          // assistant message with a single `viz`-typed file. Inline
-          // rendering is handled by <VizArtifactDisplay/>.
-          bg.register(activeChat.id, activeChat.title || 'Nuevo chat', controller);
-          let finalMsg: any = null;
-          let lastStage = 'Generando visualización';
-          let lastPct = 0;
-          const renderProgress = () => {
-            setCurrentChat((prev) => {
-              if (!prev) return prev;
-              const msgs = prev.messages.map((m: any) =>
-                m.id === aiMessagePlaceholder.id
-                  ? { ...m, content: '', progressStage: lastStage, progressPct: lastPct }
-                  : m
-              );
-              return { ...prev, messages: msgs };
-            });
-          };
-          try {
-            throwIfTurnCancelled();
-            await apiClient.generateVizStream(
-              { prompt: professionalPrompt, displayPrompt: content, chatId: activeChat.id, model: catalogModel.name },
-              (ev: any) => {
-                if (controller.signal.aborted) return;
-                if (ev.type === 'stage') {
-                  lastStage = ev.label || lastStage;
-                  lastPct = typeof ev.pct === 'number' ? ev.pct : lastPct;
-                  renderProgress();
-                } else if (ev.type === 'final') {
-                  finalMsg = ev.assistantMessage || {
-                    id: aiMessagePlaceholder.id,
-                    role: 'ASSISTANT',
-                    content: ev.content || 'Listo.',
-                    files: ev.file ? [ev.file] : [],
-                  };
-                } else if (ev.type === 'error') {
-                  finalMsg = ev.assistantMessage || {
-                    id: aiMessagePlaceholder.id,
-                    role: 'ASSISTANT',
-                    content: `No pude generar la visualización: ${ev.error || 'error desconocido'}.`,
-                    files: [],
-                  };
-                }
-              },
-              { signal: controller.signal },
-            );
-          } catch (err: any) {
-            if (err?.name !== 'AbortError') {
-              finalMsg = finalMsg || {
-                id: aiMessagePlaceholder.id,
-                role: 'ASSISTANT',
-                content: `No pude generar la visualización: ${err?.message || 'error de red'}.`,
-                files: [],
-              };
-            }
-          }
-          throwIfTurnCancelled();
-          if (finalMsg) {
-            setCurrentChat((prev) => {
-              if (!prev) return prev;
-              const msgs = prev.messages.map((m: any) =>
-                m.id === aiMessagePlaceholder.id ? finalMsg : m
-              );
-              return { ...prev, messages: msgs };
-            });
-          }
-
-        } else if (intent === 'math') {
-          // Math / science solver via SSE. The backend streams staging
-          // events ("Analizando el problema → Consultando modelo →
-          // Ejecutado Python en 340 ms → Formateando respuesta con
-          // LaTeX") then emits the final markdown string, which the
-          // existing ReactMarkdown + remark-math + rehype-katex
-          // pipeline renders with KaTeX automatically.
-          bg.register(activeChat.id, activeChat.title || 'Nuevo chat', controller);
-
-          let finalMsg: any = null;
-          let lastStage = 'Resolviendo';
-          let lastPct = 0;
-
-          const renderProgress = () => {
-            setCurrentChat((prev) => {
-              if (!prev) return prev;
-              const msgs = prev.messages.map((m: any) =>
-                m.id === aiMessagePlaceholder.id
-                  ? { ...m, content: '', progressStage: lastStage, progressPct: lastPct }
-                  : m
-              );
-              return { ...prev, messages: msgs };
-            });
-          };
-
-          try {
-            throwIfTurnCancelled();
-            await apiClient.solveMathStream(
-              { prompt: professionalPrompt, displayPrompt: content, chatId: activeChat.id, model: catalogModel.name },
-              (ev: any) => {
-                if (controller.signal.aborted) return;
-                if (ev.type === 'stage') {
-                  lastStage = ev.label || lastStage;
-                  lastPct = typeof ev.pct === 'number' ? ev.pct : lastPct;
-                  renderProgress();
-                } else if (ev.type === 'final') {
-                  finalMsg = ev.assistantMessage || {
-                    id: aiMessagePlaceholder.id,
-                    role: 'ASSISTANT',
-                    content: ev.content || 'Listo.',
-                    files: [],
-                  };
-                } else if (ev.type === 'error') {
-                  finalMsg = ev.assistantMessage || {
-                    id: aiMessagePlaceholder.id,
-                    role: 'ASSISTANT',
-                    content: `No pude resolver el problema: ${ev.error || 'error desconocido'}.`,
-                    files: [],
-                  };
-                }
-              },
-              { signal: controller.signal },
-            );
-          } catch (err: any) {
-            if (err?.name !== 'AbortError') {
-              finalMsg = finalMsg || {
-                id: aiMessagePlaceholder.id,
-                role: 'ASSISTANT',
-                content: `No pude resolver el problema: ${err?.message || 'error de red'}.`,
-                files: [],
-              };
-            }
-          }
-
-          throwIfTurnCancelled();
-          if (finalMsg) {
-            setCurrentChat((prev) => {
-              if (!prev) return prev;
-              const msgs = prev.messages.map((m: any) =>
-                m.id === aiMessagePlaceholder.id ? finalMsg : m
-              );
-              return { ...prev, messages: msgs };
-            });
-          }
-
-        } else if (intent === 'plan') {
-          // Architectural floor-plan DXF generation via SSE. The server
-          // emits progress events (stage / tokens) so the user sees
-          // "Consultando modelo · 2.3k tokens · 45%" instead of a silent
-          // spinner for 30-60s. On `final`/`error` we swap the
-          // placeholder for the assistant message returned by the
-          // backend (which is already persisted in the DB).
-          bg.register(activeChat.id, activeChat.title || 'Nuevo chat', controller);
-
-          let finalMsg: any = null;
-          let lastStage = 'Generando plano';
-          let lastPct = 0;
-          let tokenCount = 0;
-
-          const renderProgress = () => {
-            // When the LLM is streaming tokens, append a compact
-            // counter to the stage so the user sees motion even
-            // while pct hovers in one band.
-            const stageLabel = tokenCount
-              ? `${lastStage} · ${(tokenCount / 1000).toFixed(1)}k tokens`
-              : lastStage;
-            setCurrentChat((prev) => {
-              if (!prev) return prev;
-              const msgs = prev.messages.map((m: any) =>
-                m.id === aiMessagePlaceholder.id
-                  ? { ...m, content: '', progressStage: stageLabel, progressPct: lastPct }
-                  : m
-              );
-              return { ...prev, messages: msgs };
-            });
-          };
-
-          try {
-            throwIfTurnCancelled();
-            await apiClient.generatePlanStream(
-              { prompt: professionalPrompt, displayPrompt: content, chatId: activeChat.id, model: catalogModel.name },
-              (ev: any) => {
-                if (controller.signal.aborted) return;
-                if (ev.type === 'stage') {
-                  lastStage = ev.label || lastStage;
-                  lastPct = typeof ev.pct === 'number' ? ev.pct : lastPct;
-                  renderProgress();
-                } else if (ev.type === 'tokens') {
-                  tokenCount = ev.count || tokenCount;
-                  lastPct = typeof ev.pct === 'number' ? ev.pct : lastPct;
-                  renderProgress();
-                } else if (ev.type === 'final') {
-                  finalMsg = ev.assistantMessage || {
-                    id: aiMessagePlaceholder.id,
-                    role: 'ASSISTANT',
-                    content: 'Plano generado.',
-                    files: [{ type: 'plan', dxf: ev.dxf, plan: ev.plan }],
-                  };
-                } else if (ev.type === 'error') {
-                  finalMsg = ev.assistantMessage || {
-                    id: aiMessagePlaceholder.id,
-                    role: 'ASSISTANT',
-                    content: `No pude generar el plano: ${ev.error || 'error desconocido'}.`,
-                    files: [],
-                  };
-                }
-              },
-              { signal: controller.signal },
-            );
-          } catch (err: any) {
-            if (err?.name !== 'AbortError') {
-              finalMsg = finalMsg || {
-                id: aiMessagePlaceholder.id,
-                role: 'ASSISTANT',
-                content: `No pude generar el plano: ${err?.message || 'error de red'}.`,
-                files: [],
-              };
-            }
-          }
-
-          throwIfTurnCancelled();
-          if (finalMsg) {
-            setCurrentChat((prev) => {
-              if (!prev) return prev;
-              const msgs = prev.messages.map((m: any) =>
-                m.id === aiMessagePlaceholder.id ? finalMsg : m
-              );
-              return { ...prev, messages: msgs };
-            });
           }
 
         } else {
@@ -2411,7 +1976,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           throwIfTurnCancelled();
           chatRequests.current.add(controller)
           await apiClient.generateAIStream(
-            buildPendingGeneratePayload({
+            follow ? follow.request : buildPendingGeneratePayload({
               pending: retryablePending,
               fallbackEnvelope: activeRequestEnvelope,
               prompt: content,
@@ -2463,7 +2028,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                   turnReview: reviewForFailure('unconfirmed', undefined, receipt) })
                 return
               }
-              clearThisPendingTurn();
+              if (terminalSucceeded || !follow) clearThisPendingTurn();
               if (terminalSucceeded) bg.complete(activeChat.id, controller);
               // Fold final partial into chats list so a background-finished
               // chat is fully readable when the user re-opens it.
@@ -2607,6 +2172,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             },
             controller.signal, // Pass the abort signal
             {
+              follow,
               fromComposerQueue,
               queuedOwnerId: fromComposerQueue ? pendingOwnerId : undefined,
               onTurnAccepted: rememberAcceptance,
@@ -2641,7 +2207,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                 markTurnTerminal(activeChat.id, turnIdempotencyKey, pendingVersion, "agent_started");
               },
               ...createAgentTraceHandlers({
-                onNavigate: emitComputerNavigate, onMemoryChange: refreshOwnMemory,
+                onNavigate: emitComputerNavigate,
                 ...trace,
                 onTerminal(status) {
                   awaitingAgent = false
@@ -2850,6 +2416,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [currentChat, user, isAuthenticated, selectedModel, selectedEffort, selectProvider, availableModels, uploadedFiles, chatType, markChatStreaming, markChatIdle, markStreamStopped, replaceStreamContent, syncCompletedTurn, traceTarget]
   );
+
+  const addMessageRef = useRef(addMessage)
+  addMessageRef.current = addMessage
 
   const retrySignalRef = useRef<AbortSignal | null>(null)
   const retryPendingMessage = useCallback(async (msg: PendingMessage): Promise<PendingRetryResult> => {
@@ -3075,7 +2644,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         try { localStorage.setItem('currentChatId', newChat.id) } catch { /* storage blocked/full */ }
         options?.onCreated?.(newChat.id)
         setCurrentChat(newChat)
-        if (!optimistic) setUploadedFiles([])
       }
 
       if (initialContent && !options?.skipInitialProcessing) {
@@ -3151,7 +2719,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               break;
             default: {
               const delivered = await addMessage(initialContent, initialFiles, newChat, false, options?.initialIntent, {
-                preserveComposerAttachments: optimistic,
                 answerOnly: options?.answerOnly, accessRevision: options?.accessRevision, workspaceMode: options?.workspaceMode,
                 codingWorkspace: options?.codingWorkspace, pinnedAppIds: options?.pinnedAppIds, idempotencyKey: options?.idempotencyKey,
                 fromComposerQueue: options?.fromComposerQueue, pictureIntent: options?.pictureIntent, imageModel: options?.imageModel, imageProvider: options?.imageProvider,
@@ -3193,11 +2760,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const selectChat = useCallback(
     async (chatId: string, onReady?: ChatVisitReady) => {
       deliveryNotice.current?.close()
-      const isChangingChat = currentChatRef.current?.id !== chatId;
-      if (isChangingChat || latestSelectedChatIdRef.current !== chatId) uploadNavigation.cancel()
-      // Clear once at navigation start, never when an async refresh completes:
-      // new attachments may already belong to the visible conversation's draft.
-      if (isChangingChat) setUploadedFiles([]);
+      if (currentChatRef.current?.id !== chatId || latestSelectedChatIdRef.current !== chatId) uploadNavigation.cancel()
       // A → New → A can have two reads for the same id in flight. An older
       // read for a *different* chat can still populate that chat's cache.
       const owner = currentUserIdRef.current
@@ -3333,15 +2896,26 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           const pending = getPendingTurn(chatId, row.idempotencyKey, owner)
           return !!pending && canCheckPendingTurn(pending, owner, chatId) && samePendingSubmission(pending, row)
         }
+        // The server took this document with its question: it always answers here.
+        const inCloud = (row: PendingMessage) => {
+          const question = (chat.messages || [])[findPendingTurnMatch(chat.messages, row).userIndex]
+          return Boolean(parseMessageMetadata(question?.metadata).documentEdit)
+        }
         const unresolved = checks.filter(row => {
           if (!stillPending(row)) return false
-          if (!confirmedTurnPair(chat, receiptFor(row))) return true
+          if (!inCloud(row) && !confirmedTurnPair(chat, receiptFor(row))) return true
           clearAccepted(row)
           return false
         })
         const draft = unresolved.find(row => row.idempotencyKey === parseMessageMetadata(last?.metadata).idempotencyKey)
           ?? unresolved.at(-1)
-        if (draft && owner) {
+        // An answer that began in another page, or before this one was reloaded,
+        // is still being written: show it, with its question.
+        const live = response.live as LiveTurn | undefined
+        const liveKey = live?.request.idempotencyKey
+        const follows = !!live && !!liveKey && focused() && chat.userId === owner && !streamControllersRef.current.has(chatId) &&
+          !msgs.some((row: Message) => row.role === "ASSISTANT" && parseMessageMetadata(row.metadata).idempotencyKey === liveKey)
+        if (draft && owner && !follows) {
           // A closing toast can still receive a click. Bind both actions
           // and dismissal to one visit, even across A → B → A navigation.
           const id = `pending-reply-${JSON.stringify([owner, chatId])}-${++noticeSerial.current}`
@@ -3379,7 +2953,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             } },
           })
         }
-        if (lastIsLonelyUser) {
+        if (lastIsLonelyUser && !follows) {
           const accepted = draft && receiptFor(draft)
           const pollBg = async (attempt = 1) => {
             if (!focused() || currentChatRef.current?.id !== chatId) return
@@ -3422,6 +2996,17 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         }
         if (onReady && chat.userId === owner && !chat.deletedAt && focused() && latestSelectedChatIdRef.current === chatId) {
           onReady(() => focused() && latestSelectedChatIdRef.current === chatId)
+        }
+        if (follows) {
+          const local = currentChatRef.current?.id === chatId ? currentChatRef.current
+            : chatsRef.current.find(item => item?.id === chatId)
+          // Regenerating removed the old answer and kept the question.
+          const again = live.request.regenerate === true
+          const shown: Chat = again || !local ? chat : mergeChatPreservingUserMessages(chat, local)
+          setCurrentChat(prev => prev?.id === chatId ? shown : prev)
+          void addMessageRef.current(live.request.prompt, parseMessageFiles(live.files), shown,
+            again || findPendingTurnMatch(shown.messages, { idempotencyKey: liveKey }).userIndex >= 0, "text",
+            { follow: live, idempotencyKey: liveKey, streamId: live.request.streamId })
         }
       } catch (error) {
         if (reads.get(chatId) !== visit || !focused()) return
@@ -3536,12 +3121,12 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           activeVisitRef.current = null
           latestSelectedChatIdRef.current = null
         }
+        draftFiles.forget(chatId)
         setChats((prev) => prev.filter((chat) => chat.id !== chatId))
         setCurrentChat(prev => (prev?.id === chatId ? null : prev))
         if (wasCurrentChat && currentChatRef.current?.id === chatId && !latestSelectedChatIdRef.current) {
           uploadNavigation.cancel()
           try { localStorage.removeItem('currentChatId') } catch { /* ignore storage failures */ }
-          setUploadedFiles([])
         } else {
           try {
             if (localStorage.getItem('currentChatId') === chatId) {
@@ -3558,7 +3143,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         if (current()) retryPendingDiscard(chatId, owner)
       }
     },
-    [discardActiveStreamForChat, isAuthenticated, uploadNavigation, setCurrentChat],
+    [discardActiveStreamForChat, isAuthenticated, uploadNavigation, setCurrentChat, draftFiles],
   )
 
   const reviewingTurns = useRef(new Set<TurnReview>())
@@ -3659,7 +3244,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         // This retry always enters the original /ai/generate path. Never
         // route to a document or media endpoint based on a stored intent.
         await addMessage(draft.content, original.fileIds, currentChat, true, "text", {
-          reusePending: true, preserveComposerAttachments: true,
+          reusePending: true,
           accessRevision: original.revision, requestEnvelope: original.envelope,
           streamId: original.streamId, idempotencyKey: ticket.key,
         })
@@ -3965,7 +3550,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           ...createReasoningHandlers(trace),
           ...createActivityHandlers(trace),
           ...createAgentTraceHandlers({
-            onNavigate: emitComputerNavigate, onMemoryChange: refreshOwnMemory,
+            onNavigate: emitComputerNavigate,
             ...trace,
           }),
           onTurnStopped: () => markStreamStopped(currentChat.id, aiMessagePlaceholder.id, regenBuffer),
@@ -4216,7 +3801,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           ...createReasoningHandlers(trace),
           ...createActivityHandlers(trace),
           ...createAgentTraceHandlers({
-            onNavigate: emitComputerNavigate, onMemoryChange: refreshOwnMemory,
+            onNavigate: emitComputerNavigate,
             ...trace,
           }),
           onTurnStopped: () => markStreamStopped(currentChat.id, aiMessagePlaceholder.id, editBuffer),
@@ -4251,158 +3836,95 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentChat, user, isLoading, selectProvider, selectedModel, availableModels, selectChat, setCurrentChat, markChatStreaming, markChatIdle, markStreamStopped, replaceStreamContent, syncCompletedTurn, traceTarget]);
 
+  // Videos this page is following now: each has one poll.
+  const followedVideosRef = useRef(new Set<string>())
+
+  // The render goes on in the server, which writes in the chat how it ends:
+  // the page only shows it, and a lost connection is never the video's failure.
   const pollVideoStatus = useCallback((
     operationId: string,
-    messageId: string,
-    chatId?: string,
+    chatId: string,
     options?: {
       signal?: AbortSignal
       onSettled?: (status: VideoGenerationTerminalStatus, payload?: any) => void
     }
   ) => {
-    devLog('🔄 Starting polling for:', operationId);
+    followedVideosRef.current.add(operationId)
+    let settled = false
+    let pollController: SerializedPreviewPollController | null = null
+    let onAbort = () => {}
 
-    const targetChatId = chatId || currentChat?.id;
-    const startedAt = Date.now();
-    const pollTimeoutMs = 8 * 60 * 1000;
-    let consecutivePollErrors = 0;
-    let settled = false;
-    let pollController: SerializedPreviewPollController | null = null;
-    let onAbort = () => {};
-
-    const updateVideoMessageStatus = (status: 'failed' | 'cancelled', payload: any = {}) => {
-      setCurrentChat(prev => {
-        if (!prev || (targetChatId && prev.id !== targetChatId)) return prev;
-        let changed = false;
-        const messages = prev.messages.map((message: any) => {
-          let parsedFiles: any[] | null = null;
-          try {
-            parsedFiles = typeof message.files === 'string' ? JSON.parse(message.files) : message.files;
-          } catch {
-            parsedFiles = null;
-          }
-          if (!Array.isArray(parsedFiles)) return message;
-          const hasOperation = parsedFiles.some((file: any) => file?.type === 'video' && file?.operationId === operationId);
-          if (message.id !== messageId && !hasOperation) return message;
-
-          changed = true;
-          const nextFiles = parsedFiles.map((file: any) => {
-            if (file?.type !== 'video' || file?.operationId !== operationId) return file;
-            return {
-              ...file,
-              status,
-              error: payload?.error || payload?.message || file.error,
-              errorDetails: payload?.errorDetails || payload?.details || file.errorDetails,
-              cancelledAt: status === 'cancelled' ? new Date().toISOString() : file.cancelledAt,
-              failedAt: status === 'failed' ? new Date().toISOString() : file.failedAt,
-            };
-          });
-
-          return {
-            ...message,
-            content: status === 'cancelled'
-              ? 'Generación de video detenida por el usuario.'
-              : 'No se pudo crear el video.',
-            files: typeof message.files === 'string' ? JSON.stringify(nextFiles) : nextFiles,
-          };
-        });
-        return changed ? { ...prev, messages } : prev;
-      });
-    };
+    const show = (end: any) => setCurrentChat(prev => prev?.id === chatId
+      ? { ...prev, messages: prev.messages.map((message: any) => withVideoEnd(message, operationId, end)) }
+      : prev)
 
     const settle = (status: VideoGenerationTerminalStatus, payload?: any) => {
-      if (settled) return;
-      settled = true;
-      pollController?.stop();
-      pollingRegistry.clear(operationId);
-      options?.signal?.removeEventListener('abort', onAbort);
-      setMediaLoading(false);
-      options?.onSettled?.(status, payload);
-    };
+      if (settled) return
+      settled = true
+      pollController?.stop()
+      pollingRegistry.clear(operationId)
+      followedVideosRef.current.delete(operationId)
+      options?.signal?.removeEventListener('abort', onAbort)
+      options?.onSettled?.(status, payload)
+    }
 
     onAbort = () => {
-      updateVideoMessageStatus('cancelled', { error: 'Generación de video detenida por el usuario.' });
-      settle('cancelled');
-    };
+      show({ status: 'cancelled', error: 'Generación de video detenida por el usuario.' })
+      settle('cancelled')
+    }
 
     if (options?.signal?.aborted) {
-      onAbort();
-      return;
+      onAbort()
+      return
     }
-    options?.signal?.addEventListener('abort', onAbort, { once: true });
+    options?.signal?.addEventListener('abort', onAbort, { once: true })
 
     pollController = startSerializedPreviewPoll<any, ReturnType<typeof setTimeout>>({
-      read: async () => {
-        if (options?.signal?.aborted) {
-          const aborted = new Error('Request aborted');
-          aborted.name = 'AbortError';
-          throw aborted;
-        }
-        if (Date.now() - startedAt > pollTimeoutMs) {
-          return { __pollTimeout: true };
-        }
-        return apiClient.getVideoStatus(operationId);
-      },
+      read: () => apiClient.getVideoStatus(operationId, chatId),
       intervalMs: 5000,
       isCurrent: () => providerMountedRef.current && !settled && !options?.signal?.aborted,
-      onValue: async (statusResponse) => {
-        if (statusResponse?.__pollTimeout) {
-          const timeoutPayload = {
-            error: 'El video tardó demasiado en responder. Intenta de nuevo o cambia de modelo.',
-          };
-          updateVideoMessageStatus('failed', timeoutPayload);
-          void apiClient.cancelVideoGeneration(operationId).catch(() => null);
-          settle('timeout', timeoutPayload);
-          return false;
+      onValue: async (operation) => {
+        const status = String(operation.status || '').toLowerCase()
+        if (status !== 'completed' && status !== 'failed' && status !== 'cancelled') return true
+        const end = { ...operation, status }
+        show(end)
+        // Another chat may be on screen by now: the person stays in it.
+        if (currentChatRef.current?.id === chatId) {
+          await selectChat(chatId)
+          show(end) // the copy it read may be older than this end
         }
-
-        devLog('📊 Video status response:', statusResponse);
-        consecutivePollErrors = 0;
-
-        const status = String(statusResponse.status || '').toLowerCase();
-        if (status === 'completed' || status === 'failed' || status === 'cancelled') {
-          devLog(' Video processing finished:', status);
-          if (targetChatId) {
-            devLog('🔄 Refreshing chat to show final video state');
-            await selectChat(targetChatId);
-          }
-          if (settled || options?.signal?.aborted) return false;
-          if (status === 'failed' || status === 'cancelled') {
-            updateVideoMessageStatus(status, statusResponse);
-          }
-          settle(status as VideoGenerationTerminalStatus, statusResponse);
-          return false;
-        }
-
-        devLog(' Video still processing:', status);
-        return true;
+        settle(status, operation)
+        return false
       },
-      onError: (error: any) => {
-        if (options?.signal?.aborted || error?.name === 'AbortError') {
-          onAbort();
-          return false;
-        }
-
-        consecutivePollErrors += 1;
-        console.error(' Error polling video status:', error);
-        if (consecutivePollErrors < 3) return true;
-
-        const failurePayload = {
-          error: error?.message || 'No se pudo consultar el estado del video.',
-        };
-        updateVideoMessageStatus('failed', failurePayload);
-        settle('error', failurePayload);
-        return false;
+      onError: (error) => {
+        const code = previewPollStatusOf(error)
+        // A copied chat keeps the line of a render that belongs to the first one.
+        const gone = code === 403 || code === 404
+        if (!gone && !isFatalPreviewPollStatus(code)) return true
+        if (gone) show({ status: 'failed', error: 'Este video ya no está disponible en este chat.' })
+        settle('error', error)
+        return false
       },
       schedule: (callback, delayMs) => {
-        const timer = setTimeout(callback, delayMs);
-        pollingRegistry.register(operationId, timer);
-        return timer;
+        const timer = setTimeout(callback, delayMs)
+        pollingRegistry.register(operationId, timer)
+        return timer
       },
       clear: (timer) => clearTimeout(timer),
-    });
-    if (settled) pollController.stop();
-  }, [currentChat?.id, pollingRegistry, selectChat, setCurrentChat]);
+    })
+  }, [pollingRegistry, selectChat, setCurrentChat])
+
+  // Coming back to a chat whose video is still being made: it goes on from here.
+  const openChatId = currentChat?.id
+  const openChatMessages = currentChat?.messages
+  useEffect(() => {
+    if (!openChatId) return
+    for (const { operationId } of runningVideos(openChatMessages)) {
+      if (!followedVideosRef.current.has(operationId)) pollVideoStatus(operationId, openChatId)
+    }
+    // A streamed answer changes the array on every frame, but not the videos in it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openChatId, openChatMessages?.length, pollVideoStatus])
 
   const addVideoMessage = useCallback(async (prompt: string, fileIds?: string[], chat?: any, options?: VideoGenerationOptions) => {
     const activeChat = chat || currentChat; // Use provided chat or fallback to currentChat
@@ -4468,49 +3990,20 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
       devLog(' Video generation response:', videoResponse);
 
-      //  Refresh chat to get the updated messages from backend
-      await selectChat(activeChat.id);
-
-      const findAssistantByOperation = (chat: any, opId: string) => {
-        if (!chat?.messages) return null;
-        for (const m of chat.messages) {
-          if (m.role !== 'ASSISTANT' || !m.files) continue;
-          try {
-            const files = typeof m.files === 'string' ? JSON.parse(m.files) : m.files;
-            if (Array.isArray(files) && files.some((f: any) => f?.type === 'video' && f?.operationId === opId)) {
-              return m;
-            }
-          } catch {
-            // ignore bad JSON
-          }
-        }
-        return null;
-      };
-
-      //  Get the updated chat after refresh
-      const freshChat = await apiClient.getChat(activeChat.id);
-      let targetMessage = findAssistantByOperation(freshChat.chat, videoResponse.operationId);
-
-      if (!targetMessage) {
-        console.warn('Could not find assistant message for operation:', videoResponse.operationId);
-        // Use operationId as fallback
-        targetMessage = { id: videoResponse.operationId };
-      }
-
-      const messageId = targetMessage?.id || videoResponse.operationId;
-      devLog('🎯 Starting polling for operation:', videoResponse.operationId, 'message:', messageId);
       options?.onOperationStarted?.(videoResponse.operationId);
-      pollVideoStatus(videoResponse.operationId, messageId, activeChat.id, {
+      pollVideoStatus(videoResponse.operationId, activeChat.id, {
         signal: options?.signal,
         onSettled: options?.onGenerationSettled,
       });
+
+      //  Refresh chat to get the updated messages from backend
+      await selectChat(activeChat.id);
 
     } catch (error) {
       console.error("❌ Failed to generate video:", error);
       throw error;
     } finally {
       setMediaLoading(false);
-      setUploadedFiles([]); // Clear uploaded files after processing
     }
     // Auth transport intentionally omitted — apiClient reads the latest
     // bearer state or browser cookie at call time, so transport changes do
@@ -4888,10 +4381,12 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     refreshModels,
     uploadedFiles,
     setUploadedFiles,
+    attachedFiles,
+    draftFiles,
     getUploadSignal: uploadNavigation.signal,
   }), [
     selectedModel, setSelectedModel, selectedEffort, setSelectedEffort, selectProvider, setSelectedProivder,
-    availableModels, refreshModels, uploadedFiles, setUploadedFiles, uploadNavigation,
+    availableModels, refreshModels, uploadedFiles, setUploadedFiles, attachedFiles, draftFiles, uploadNavigation,
   ])
 
   return (
@@ -4944,7 +4439,7 @@ interface CurrentChatContextType {
   clearCurrentChat: () => void
   addVideoMessage: (prompt: string, fileIds?: string[], chat?: any, options?: VideoGenerationOptions) => Promise<void>
   addThesisMessage: (topics: string[]) => Promise<void>
-  pollVideoStatus: (operationId: string, messageId: string) => void
+  pollVideoStatus: (operationId: string, chatId: string) => void
   chatType: ChatContextType["chatType"]
   setChatType: ChatContextType["setChatType"]
 }
@@ -4969,6 +4464,9 @@ interface ModelsFilesContextType {
   refreshModels: () => void | Promise<void>
   uploadedFiles: any[]
   setUploadedFiles: React.Dispatch<React.SetStateAction<any[]>>
+  /** What is attached right now, for handlers that outlive a render. */
+  attachedFiles: () => any[]
+  draftFiles: DraftFiles
   getUploadSignal?: UploadSignal
 }
 
@@ -5041,6 +4539,8 @@ export function useChat(): ChatContextType {
     setChatType: current.setChatType,
     uploadedFiles: mf.uploadedFiles,
     setUploadedFiles: mf.setUploadedFiles,
+    attachedFiles: mf.attachedFiles,
+    draftFiles: mf.draftFiles,
     getUploadSignal: mf.getUploadSignal,
     regenerateLastMessage: current.regenerateLastMessage,
     regenerateMessage: current.regenerateMessage,

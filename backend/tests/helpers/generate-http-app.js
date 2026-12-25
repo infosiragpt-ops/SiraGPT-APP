@@ -105,10 +105,14 @@ async function generateHttpApp(report = () => {}, { completion, admission, trace
     const details = { chatId: args.chatId, context, tools: args.toolChoice, deferredClose: args.skipDoneSentinel, files: (args.files || []).map(file => file.name) };
     generations.push(details);
     report({ generation: args.chatId, atlas: context.includes('ficticio de 71'), memory: context.includes('Nimbo') });
-    const send = content => args.res.write('data: ' + JSON.stringify({ content }) + '\n\n');
-    const replace = content => args.res.write('data: ' + JSON.stringify({ replace: true, content }) + '\n\n');
-    const fail = options => require('../../src/services/ai/generate-sse-close').closeGenerateSseWithError(args.res, options);
-    return control.reply({ ...details, send, replace, fail, signal: args.signal, progress: args.onProgress });
+    const frame = value => args.res.write('data: ' + JSON.stringify(value) + '\n\n');
+    const send = content => frame({ content });
+    const replace = content => frame({ replace: true, content });
+    const fail = options => {
+      args.onProviderFailure?.({ code: 'provider_failure' });
+      return require('../../src/services/ai/generate-sse-close').closeGenerateSseWithError(args.res, options);
+    };
+    return control.reply({ ...details, frame, send, replace, fail, signal: args.signal, progress: args.onProgress });
   };
   const generate = (body, cursor, signal) => h.api('/api/ai/generate', {
     method: 'POST', headers: { 'content-type': 'application/json', ...(cursor ? { 'last-event-id': cursor } : {}) },

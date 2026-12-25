@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test"
-import { fixture, source } from "./helpers/workspace-app"
+import { fixture, source, openMemory, openReader } from "./helpers/workspace-app"
 
 // Real Next UI in Chromium. All APIs are stateful test doubles. No live sites,
 // model credentials, external sessions, uploads or real memory are required.
@@ -185,10 +185,8 @@ test("late searches, cancellation and closing the panel cannot overwrite another
 
 test("memory distinguishes an outage, confirms deletion and supports the full manual editing loop", async ({ page }) => {
   const state = await fixture(page)
-  const open = page.getByTestId("workspace-memory")
   state.failMemory(true)
-  await open.click()
-  const dialog = page.getByRole("dialog")
+  const dialog = await openMemory(page)
   await expect(dialog.getByRole("alert")).toContainText("No se pudo leer")
   state.failMemory(false)
   await dialog.getByText("Reintentar").click()
@@ -204,7 +202,7 @@ test("memory distinguishes an outage, confirms deletion and supports the full ma
   await dialog.getByLabel("Guardar recuerdo").click()
   await expect(dialog.getByText("Responde en español", { exact: true })).toBeVisible()
   await page.keyboard.press("Escape")
-  await open.click()
+  await openMemory(page)
   const remove = dialog.getByLabel("Borrar recuerdo")
   page.once("dialog", d => d.dismiss())
   await remove.click()
@@ -493,7 +491,7 @@ for (const width of [320, 390, 430]) {
     await expect(title).toHaveText("¿En qué trabajamos?")
     await expect(page.locator(".workspace-welcome")).toHaveCSS("position", "absolute")
     await expect(page.locator(".workspace-welcome")).toHaveCSS("width", "1px")
-    const trigger = page.getByTestId("workspace-open-reader")
+    const trigger = page.getByTestId("chat-browser-button")
     await expect(trigger).toBeVisible()
     await expect(trigger).toBeInViewport({ ratio: 1 })
     expect(await page.evaluate(() => [...document.querySelectorAll(".chat-header-row button")].every(el => {
@@ -501,7 +499,7 @@ for (const width of [320, 390, 430]) {
       return !box.width || box.left >= -0.5 && box.right <= innerWidth + 0.5
     }))).toBe(true)
     await page.screenshot({ animations: "disabled", path: info.outputPath("draft-search-" + width + ".png") })
-    await trigger.click()
+    await openReader(page)
     await page.getByTestId("workspace-reader").getByLabel("Cerrar navegador").click()
     await expect(editor).toHaveValue(draft)
     expect(sent("/ai/generate")).toEqual([])

@@ -141,6 +141,9 @@ const RESEARCH_ALERT_SCHEDULE = process.env.SYSTEM_CRON_RESEARCH_ALERT_SCHEDULE 
 // minute for AgentTask/CodexRun rows stuck non-terminal past the stall
 // threshold; per-run cooldown inside the job keeps channel noise bounded.
 const STALE_RUN_WATCHDOG_SCHEDULE = process.env.SYSTEM_CRON_STALE_RUN_WATCHDOG_SCHEDULE || '* * * * *';
+// The coding engine's memory of the projects that are gone. After the hard
+// delete (03:00), so an account that was removed leaves nothing for a day.
+const CODING_ENGINE_SWEEP_SCHEDULE = '20 3 * * *';
 
 let _state = null;
 
@@ -725,6 +728,32 @@ function start(opts = {}) {
     schedule: TURN_FAILURE_SWEEP_SCHEDULE,
     task: turnFailureSweepTask,
     meta: turnFailureSweepMeta,
+  });
+
+  const codingEngineSweepMeta = {};
+  const codingEngineSweepTask = cron.schedule(
+    CODING_ENGINE_SWEEP_SCHEDULE,
+    async () => {
+      const finish = recordRun(codingEngineSweepMeta, 'sweep-coding-engine-memory');
+      let runErr = null;
+      try {
+        // eslint-disable-next-line global-require
+        const removed = await require('../services/codex/engine/store').forgetUnused(require('../config/database'));
+        logger.info?.(`[system-cron] sweep-coding-engine-memory done: ${compactLogJson({ removed })}`);
+      } catch (err) {
+        runErr = err;
+        logger.error?.(`[system-cron] sweep-coding-engine-memory failed: ${err && err.message}`);
+      } finally {
+        finish(runErr);
+      }
+    },
+    { scheduled: false, timezone: 'UTC' },
+  );
+  tasks.push({
+    name: 'sweep-coding-engine-memory',
+    schedule: CODING_ENGINE_SWEEP_SCHEDULE,
+    task: codingEngineSweepTask,
+    meta: codingEngineSweepMeta,
   });
 
   // Ratchet 45 — failed-email retry queue drain (06:00 UTC).

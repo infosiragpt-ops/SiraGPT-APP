@@ -1,6 +1,6 @@
 .reader-review .read-trigger {
   width: 100%; min-height: 2.85rem; display: flex; align-items: center; gap: .55rem;
-  padding: .6rem .9rem; border-radius: .8rem; background: #317bff12; color: var(--workspace-accent);
+  padding: .6rem .9rem; border-radius: .8rem; background: hsl(var(--foreground) / .06); color: var(--workspace-accent);
   border: 1px solid #3278ff2b; font-size: .95rem; font-weight: 550;
 }
 .reader-review .read-trigger:hover { background: #317bff22; }

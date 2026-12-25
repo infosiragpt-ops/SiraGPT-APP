@@ -29,6 +29,7 @@ import { sanitizeNavigateUrl } from "@/lib/computer-navigate"
 import { PensandoBars } from "@/components/pensando-bars"
 import { imagePoint, type ImageViewerStroke } from "@/lib/image-viewer"
 import { IntegratedBrowserBar } from "@/components/chat/integrated-browser-bar"
+import type { BrowserViewsProps } from "@/components/chat/browser-views"
 import { BrowserTextFinder, type FindHandle } from "./browser-text-finder"
 import { BrowserActionReview, type BrowserReview } from "./browser-action-review"
 import { useBrowserSource, type BrowserWorkspace } from "@/lib/chat/use-browser-source"
@@ -87,7 +88,9 @@ export type AgentComputerShellProps = {
   initialDock?: DockApp
   navigateUrl?: string
   sourceVisit?: boolean
-  onReturnToReader?: () => void
+  /** The page came from reading, so it opens in a tab of its own. */
+  readerVisit?: boolean
+  views?: BrowserViewsProps
   autoNavigate?: boolean
   onAutoNavigationAttempt?: () => void
   cleanBrowser?: boolean
@@ -109,7 +112,8 @@ export function AgentComputerShell({
   initialDock = "browser",
   navigateUrl = "",
   sourceVisit = false,
-  onReturnToReader,
+  readerVisit = false,
+  views,
   autoNavigate = true,
   onAutoNavigationAttempt,
   cleanBrowser = false,
@@ -369,7 +373,7 @@ export function AgentComputerShell({
   }, [conversationId, browserSessionId, queueBrowser, resetAnnotations])
   // A temporary handoff invalidates the previous intent even if the same
   // chat and tab become available again before the server responds.
-  const tabVisit = sourceVisit ? "source" : onReturnToReader ? "reader" : null
+  const tabVisit = sourceVisit ? "source" : readerVisit ? "reader" : null
   const visitScope = React.useRef<object | null>(null)
   React.useLayoutEffect(() => {
     if (!tabVisit || !browserVisible || browserReview || !allowFind || !browserSessionId) return
@@ -667,7 +671,7 @@ export function AgentComputerShell({
           if (repair === retryBrowserAction.current && !browserAuth.aborted) await browserAction(repair, repair.type === "browser_present")
         } : undefined,
         onNavigate: browserNavigate, onClose, returnToSources: sourceVisit, onToggleMaximize, maximized,
-        onReturnToReader: allowFind && !browserReview && !sourceVisit ? onReturnToReader : undefined,
+        views: views && !sourceVisit ? { ...views, onSelect: allowFind && !browserReview ? views.onSelect : undefined } : undefined,
         annotationMode, annotationAvailable, hasAnnotations: annotationStrokes.length > 0,
         onAnnotationModeChange: (mode) => { stopAnnotationStroke(); setAnnotationMode(mode === "draw" && annotationAvailable ? "draw" : "interact") },
         onClearAnnotations: clearAnnotations,

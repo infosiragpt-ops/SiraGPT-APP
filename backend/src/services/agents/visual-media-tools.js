@@ -23,7 +23,6 @@
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const sandbox = require('./code-sandbox');
 const { saveArtifact, EXTENSION_TO_MIME, INTERNAL, ARTIFACT_DIR } = require('./task-tools');
 
 const { previewText, validateAgentArtifactBuffer } = INTERNAL;
@@ -646,7 +645,7 @@ const editImage = {
       // Scope the provider instruction to the spoken/explicit target and
       // selection so "cambia esto" / "solo los ojos" edits one part and
       // preserves everything else.
-      const reframe = imageDirective.detectImageReframe(cleanInstruction);
+      const reframe = imageDirective.detectFrameOnly(cleanInstruction);
       const editDirective = reframe
         ? imageDirective.resolveReframeDirective(cleanInstruction, aspectRatio)
         : imageDirective.resolveEditDirective(cleanInstruction, { target, selection });
@@ -1703,57 +1702,13 @@ const createMermaidDiagram = {
         mermaidSource = `${diagramType}\n${definition}`;
       }
 
-      // Use the sandbox to render via the mermaid CLI (if available) or generate
-      // an SVG that embeds the mermaid source for client-side rendering.
-      // The sandbox approach calls npx @mermaid-js/mermaid-cli which may not
-      // be installed; fall back to an SVG container with the source embedded.
-      let svg;
-      try {
-        emitEvent(ctx, 'tool_output', { tool: 'create_mermaid_diagram', preview: 'Renderizando diagrama Mermaid…', partial: true });
+      // A self-contained HTML file with client-side Mermaid rendering via CDN.
+      // Much more useful than raw source SVG.
+      const safeMermaidSource = String(mermaidSource)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
 
-        const script = [
-          `import { execSync } from 'child_process';`,
-          `import { writeFileSync, readFileSync, existsSync, mkdirSync } from 'fs';`,
-          `import { join } from 'path';`,
-          `const tmpDir = join(process.cwd(), '.mermaid-tmp');`,
-          `if (!existsSync(tmpDir)) mkdirSync(tmpDir, { recursive: true });`,
-          `const mmdFile = join(tmpDir, 'diagram.mmd');`,
-          `const svgFile = join(tmpDir, 'diagram.svg');`,
-          `writeFileSync(mmdFile, ${JSON.stringify(mermaidSource)});`,
-          `try {`,
-          `  execSync(\`npx -y @mermaid-js/mermaid-cli mmdc -i \${mmdFile} -o \${svgFile} -b transparent -s 2\`, { timeout: 30000, stdio: 'pipe' });`,
-          `  const data = readFileSync(svgFile, 'utf-8');`,
-          `  console.log(JSON.stringify({ ok: true, svg: data }));`,
-          `} catch (e) {`,
-          `  console.log(JSON.stringify({ ok: false, error: String(e.message || e).split('\\n')[0] }));`,
-          `}`,
-        ].join('\n');
-
-        const r = await sandbox.run({
-          language: 'javascript',
-          source: script,
-          timeoutMs: 40000,
-          signal: ctx.signal,
-        });
-
-        if (r.ok && r.stdout) {
-          try {
-            const parsed = JSON.parse(r.stdout.trim().split('\n').pop() || '{}');
-            if (parsed.ok && parsed.svg) {
-              svg = parsed.svg;
-            }
-          } catch { /* fall through */ }
-        }
-      } catch { /* fall through */ }
-
-      if (!svg) {
-        // Fallback: generate a self-contained HTML file with client-side
-        // Mermaid rendering via CDN. Much more useful than raw source SVG.
-        const safeMermaidSource = String(mermaidSource)
-          .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
-
-        const mermaidHtml = `<!DOCTYPE html>
+      const mermaidHtml = `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -1856,43 +1811,42 @@ ${safeMermaidSource}
 </body>
 </html>`;
 
-        const htmlBuf = Buffer.from(mermaidHtml, 'utf8');
-        const htmlArtifact = finalizeArtifact({
-          filename: `diagram_${crypto.randomBytes(4).toString('hex')}.html`,
-          buffer: htmlBuf,
-          mime: 'text/html',
-          ctx,
-        });
+      const htmlBuf = Buffer.from(mermaidHtml, 'utf8');
+      const htmlArtifact = finalizeArtifact({
+        filename: `diagram_${crypto.randomBytes(4).toString('hex')}.html`,
+        buffer: htmlBuf,
+        mime: 'text/html',
+        ctx,
+      });
 
-        // Also save the SVG placeholder for preview
-        const lines = mermaidSource.split('\n');
-        const svgH = Math.max(400, lines.length * 18 + 100);
-        const svgW = Math.max(500, Math.max(...lines.map(l => l.length)) * 9 + 40);
-        svg = svgDocument({
-          width: svgW,
-          height: svgH,
-          title: xmlEscape(safeTitle),
-          description: `Mermaid ${diagramType} diagram`,
-          body: `
+      // Also save the SVG placeholder for preview
+      const lines = mermaidSource.split('\n');
+      const svgH = Math.max(400, lines.length * 18 + 100);
+      const svgW = Math.max(500, Math.max(...lines.map(l => l.length)) * 9 + 40);
+      const svg = svgDocument({
+        width: svgW,
+        height: svgH,
+        title: xmlEscape(safeTitle),
+        description: `Mermaid ${diagramType} diagram`,
+        body: `
   <rect width="${svgW}" height="${svgH}" fill="#FAFBFC" rx="12"/>
   <rect x="10" y="10" width="${svgW - 20}" height="36" rx="6" fill="#E8F0FE"/>
   <text x="${svgW / 2}" y="34" text-anchor="middle" font-family="Arial" font-size="14" font-weight="bold" fill="#1a1a2e">Mermaid ${diagramType}: ${xmlEscape(safeTitle)}</text>
   <text x="${svgW / 2}" y="${svgH - 16}" text-anchor="middle" font-family="Arial" font-size="11" fill="#10B981">✅ Abre el archivo .html adjunto para ver el diagrama interactivo</text>
   `,
-        });
+      });
 
-        // Emit both artifacts
-        emitEvent(ctx, 'file_artifact', {
-          artifact: {
-            id: htmlArtifact.id,
-            filename: htmlArtifact.filename,
-            format: 'html',
-            mime: 'text/html',
-            sizeBytes: htmlArtifact.sizeBytes,
-            downloadUrl: htmlArtifact.downloadUrl,
-          },
-        });
-      }
+      // Emit both artifacts
+      emitEvent(ctx, 'file_artifact', {
+        artifact: {
+          id: htmlArtifact.id,
+          filename: htmlArtifact.filename,
+          format: 'html',
+          mime: 'text/html',
+          sizeBytes: htmlArtifact.sizeBytes,
+          downloadUrl: htmlArtifact.downloadUrl,
+        },
+      });
 
       const buffer = Buffer.from(svg, 'utf8');
       const filename = `diagram_${crypto.randomBytes(4).toString('hex')}.svg`;

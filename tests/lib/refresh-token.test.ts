@@ -107,17 +107,15 @@ describe('refresh token', () => {
         ok: true,
         status: 200,
         headers: new Headers(),
-        json: () => Promise.resolve({ imageUrl: 'https://api.siragpt.com/uploads/images/generated.png' }),
+        json: () => Promise.resolve({ taskId: 'task-1' }),
       })
 
     const result = await api.generateImage({
       prompt: 'Crea una imagen de un pollo',
-      provider: 'OpenRouter',
-      model: 'bytedance-seed/seedream-4.5',
-      aspectRatio: '1:1',
+      chatId: 'chat-1',
     })
 
-    expect(result).toEqual({ imageUrl: 'https://api.siragpt.com/uploads/images/generated.png' })
+    expect(result).toEqual({ taskId: 'task-1' })
     expect(mockFetch).toHaveBeenCalledTimes(5)
 
     const [, firstImageOptions] = mockFetch.mock.calls[0]
@@ -211,7 +209,7 @@ describe('refresh token', () => {
         headers: new Headers(),
         json: () => Promise.resolve({ error: 'Access token required' }),
       })
-      // Only ApiClient._tryRefresh mints the clean JWT for _sseStream.
+      // Only ApiClient._tryRefresh mints the clean JWT for the document stream.
       .mockResolvedValueOnce({
         ok: true,
         status: 200,
@@ -240,7 +238,7 @@ describe('refresh token', () => {
     expect(String(mockFetch.mock.calls[1][0])).toContain('/auth/refresh')
     expect(new Headers(mockFetch.mock.calls[1][1].headers).has('Authorization')).toBe(false)
     // Its replay still has no token and 401s again; only then does
-    // ApiClient._tryRefresh mint the JWT that _sseStream re-enters with.
+    // ApiClient._tryRefresh mint the JWT that the document stream re-enters with.
     expect(String(mockFetch.mock.calls[2][0])).toContain('/doc/generate')
     expect(new Headers(mockFetch.mock.calls[2][1].headers).has('Authorization')).toBe(false)
     expect(String(mockFetch.mock.calls[3][0])).toContain('/auth/refresh')

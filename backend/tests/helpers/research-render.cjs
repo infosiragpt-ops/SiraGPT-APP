@@ -20,6 +20,7 @@ function renderApp(directory, report = () => {}) {
       saved.set(id, file);
       return { id, downloadUrl: '/api/agent/artifact/' + id };
     },
+    INTERNAL: {}, // read when the task routes are loaded
   });
   replace('document-pipeline/content/parse-document-request', { parseDocumentRequest: async () => null });
   replace('document-pipeline/content', {

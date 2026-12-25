@@ -26,7 +26,12 @@ export function readGenerateReplay(
       !/^text\/event-stream(?:\s*;|$)/i.test(response.headers.get("Content-Type") ?? "") ||
       replayPosition(owner, cursor) == null) return null
   if (expected) return expected.owner === owner ? expected : null
-  // Build the destination locally. Never follow a server-provided URL
-  // or encode a prompt, file, key or cursor in the query string.
+  return generateReplay(endpoint, chatId, owner)
+}
+
+// Build the destination locally. Never follow a server-provided URL
+// or encode a prompt, file, key or cursor in the query string.
+export function generateReplay(endpoint: string, chatId: string | undefined, owner: string): GenerateReplay | null {
+  if (!chatId || !CHAT.test(chatId) || !STREAM_ID.test(owner)) return null
   return { owner, url: endpoint + "/replay?chatId=" + encodeURIComponent(chatId) }
 }

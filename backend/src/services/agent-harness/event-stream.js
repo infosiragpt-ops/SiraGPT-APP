@@ -636,10 +636,11 @@ function createAgentEventStream(opts = {}) {
   }
 
   /**
-   * Close the run: settle dangling calls, emit agent_done, return the
-   * persistence-ready record.
+   * Stop the run: settle dangling calls, emit agent_done, return the
+   * persistence-ready record. With `announce: false` close() emits agent_done
+   * later: this answer was discarded and another one is being written.
    */
-  function finish({ stoppedReason = null, interrupted = false, finalAnswer = '' } = {}) {
+  function finish({ stoppedReason = null, interrupted = false, finalAnswer = '', announce = true } = {}) {
     if (closed || lifetime.signal.aborted) return run;
     lifetime.abort();
     planned.clear();
@@ -659,6 +660,15 @@ function createAgentEventStream(opts = {}) {
     // chars/4 is the repo-standard dependency-free token over-estimate.
     run.tokensEstimate = Math.ceil(run.charCount / 4);
     run.costUsdEstimate = estimateCostUsd(provider, run.tokensEstimate);
+    calls.clear();
+    if (announce) close();
+    return run;
+  }
+
+  /** The last word about the run, once. `answered`: another answer replaced its own. */
+  function close({ answered = false } = {}) {
+    if (closed) return;
+    if (answered) run.stoppedReason = 'completed';
     emit('agent_done', {
       blockIndex,
       steps: run.steps.length,
@@ -672,8 +682,6 @@ function createAgentEventStream(opts = {}) {
       interrupted: run.interrupted,
     });
     closed = true;
-    calls.clear();
-    return run;
   }
 
   return {
@@ -682,6 +690,7 @@ function createAgentEventStream(opts = {}) {
     onStepDone,
     wrapTools,
     finish,
+    close,
     get run() { return run; },
   };
 }

@@ -75,7 +75,7 @@ function stageIndex(stage?: SearchPipelineStage, percent = 0): number {
 }
 
 /** Kept outside Markdown. Report text, copy, narration and exported
- * documents never include the live progress controls or save warnings. */
+ * documents never include the live progress controls. */
 export function ResearchProgress({ badge, onOpen }: { badge: ResearchBadge; onOpen: (id: string) => void }) {
   const running = badge.status === "running"
   const complete = badge.status === "complete"
@@ -397,7 +397,6 @@ export function ResearchProgress({ badge, onOpen }: { badge: ResearchBadge; onOp
           </div>
         )}
       </div>
-      {badge.warning && <p role="status" className="mt-2 text-sm text-muted-foreground">{badge.warning}</p>}
     </div>
   )
 }

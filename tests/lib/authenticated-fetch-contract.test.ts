@@ -9,7 +9,6 @@ const FETCH_SCAN_ROOTS = ["app", "components", "hooks", "lib"] as const
 const AUTHENTICATED_SIRA_TRANSPORTS = [
   "lib/admin/live-logs-service.ts",
   "lib/agent-task-service.ts",
-  "lib/agentic-search-service.ts",
   "lib/ai-service.ts",
   "lib/api.ts",
   "lib/auth/mfa-totp.ts",

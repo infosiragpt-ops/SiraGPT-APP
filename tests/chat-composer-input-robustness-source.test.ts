@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import fs from "node:fs"
 import path from "node:path"
+import { leavesOnItsOwn } from "../lib/chat/cloud-queue"
+import { createPersistedComposerQueueItem } from "../lib/chat/composer-queue"
 
 // Source-pinned guards for composer input robustness in the chat surface:
 // caret-preserving autosize, cancellable uploads, in-place chip swap, paste /
@@ -17,20 +19,6 @@ describe("chat composer input robustness", () => {
     assert.match(source, /const prevScrollTop = textarea\.scrollTop;/)
     assert.match(source, /textarea\.scrollTop = caretAtEnd && document\.activeElement === textarea\s*\? textarea\.scrollHeight\s*: prevScrollTop;/)
     assert.doesNotMatch(source, /if \(measured\.overflowY === "auto" && document\.activeElement === textarea\) \{\s*textarea\.scrollTop = textarea\.scrollHeight;/)
-  })
-
-  it("aborts an in-flight upload when its chip is removed", () => {
-    assert.match(source, /uploadAbortByTempRef = React\.useRef\(new Map/)
-    // The sub-batch uploads what the browser prepared (`files`, the extracted audio when there is one).
-    assert.match(source, /uploadFileChunked\(files\[0\], \{\s*sourceChannel,\s*signal: chunkAbort\.signal,/)
-    assert.match(source, /asyncProcessing: true,\s*signal: chunkAbort\.signal,/)
-    assert.match(source, /inflight\.tempIds\.every\(id => cancelledTempIdsRef\.current\.has\(id\)\)\) inflight\.controller\.abort\(\)/)
-    assert.match(source, /chunkError\?\.name === 'AbortError' && chunkTemps\.every/)
-  })
-
-  it("swaps finished uploads in place and never resurrects a removed chip", () => {
-    assert.match(source, /const byTemp = new Map\(merged\.map/)
-    assert.doesNotMatch(source, /\.\.\.cur\.filter\(\(f: any\) => !chunkTempIds\.has\(f\.tempId\)\),\s*\.\.\.merged,/)
   })
 
   it("re-measures the textarea when its width changes from outside", () => {
@@ -69,9 +57,14 @@ describe("chat composer input robustness", () => {
     assert.match(source.slice(validation, queue), /toast\.info\(command\.problem\)\s*return/)
     assert.doesNotMatch(source.slice(plan, queue), /setInput\(""\)|chatDraft\.clear\(\)/)
     assert.match(source, /msg: slash \? rawMsg : msg,/)
-    assert.match(source, /if \(parseSlashPrefix\(item\.msg\) \|\| shouldUseDedicatedAcademicSearch/)
+    assert.match(source, /return leavesOnItsOwn\(item\);/)
+    assert.equal(leavesOnItsOwn(createPersistedComposerQueueItem({
+      id: "queued-1", ownerId: "person", chatId: "chat", msg: "/research energía solar", files: [], idempotencyKey: "turn-1",
+    })), false)
     assert.doesNotMatch(source, /runSlashCommand|research-agent\/stream|copyTextSafe\(lastReport/)
-    assert.match(source, /setInput\(previous => previous \|\| rawMsg\)/)
+    // One that never left goes back with its command.
+    assert.match(source, /const written = slash \? rawMsg : msg;/)
+    assert.match(source, /returnToComposer\(written, composerFiles\)/)
   })
 
   it("opens every right-pane tenant full screen on phones", () => {

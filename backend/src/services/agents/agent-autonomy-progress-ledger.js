@@ -212,8 +212,8 @@ function buildNextActions({ active, phaseProgress, nonFinalizeTools, unavailable
 
   const missingCritical = phaseProgress.filter((phase) => phase.status === 'missing' && phase.critical);
   const fallbackTools = openclawActive
-    ? ['run_tests', 'host_file']
-    : ['run_tests', 'verify_artifact', 'host_file'];
+    ? ['run_tests', 'bash_exec']
+    : ['run_tests', 'verify_artifact', 'bash_exec'];
 
   if (nonFinalizeTools.length === 0 && unavailable.size === 0) {
     const phase = missingCritical[0] || null;

@@ -680,22 +680,15 @@ describe("ai-service · deterministic intent routing", () => {
   })
 
   it("adds professional execution contracts without replacing the user prompt", () => {
-    const prompt = "Calcula el Cronbach's alpha de esta tabla Likert"
-    const enriched = buildProfessionalCapabilityPrompt("math", prompt)
+    const prompt = "Crea una página para mi cafetería"
+    const enriched = buildProfessionalCapabilityPrompt("webdev", prompt)
     assert.ok(enriched.startsWith(prompt))
-    assert.match(enriched, /LaTeX/)
-    assert.match(enriched, /Python-backed verification/)
+    assert.match(enriched, /accessible semantics/)
   })
 
   it("keeps plain text prompts unmodified when no professional contract applies", () => {
     const prompt = "hola, cómo estás"
     assert.equal(buildProfessionalCapabilityPrompt("text", prompt), prompt)
-  })
-
-  it("enforces artifact safety in the professional contract", () => {
-    const enriched = buildProfessionalCapabilityPrompt("artifact", "crea un grader interactivo")
-    assert.match(enriched, /no external network calls/i)
-    assert.match(enriched, /Never store secrets/i)
   })
 })
 

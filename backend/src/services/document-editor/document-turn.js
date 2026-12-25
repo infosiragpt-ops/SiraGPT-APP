@@ -11,10 +11,16 @@ const requestId = ({ userId, chatId, idempotencyKey }) => 'deu' + digest([userId
 const replyId = id => 'dea' + id.slice(3);
 const scope = ({ userId, chatId }) => ({ chatId, deletedAt: null, chat: { userId, deletedAt: null } });
 const reject = (status, error, message) => ({ status, body: { error, code: error, message, retryable: false } });
-const busy = () => reject(409, 'DOCUMENT_EDIT_BUSY', 'Hay una edición en curso en este chat. Espera a que termine para continuar.');
+const busy = source => reject(409, 'DOCUMENT_EDIT_BUSY', (creates(source) ? 'Hay un documento en preparación' : 'Hay una edición en curso')
+  + ' en este chat. Espera a que termine para continuar.');
 const conflict = () => reject(409, 'DOCUMENT_EDIT_CONFLICT', 'El identificador ya corresponde a otra solicitud. Revisa el historial antes de enviar otra edición.');
 const missing = () => reject(404, 'chat_not_found', 'La conversación no está disponible.');
 const history = () => reject(409, 'DOCUMENT_EDIT_INTERRUPTED', 'No hay una copia confirmada para este pedido. Revisa la conversación antes de enviar una nueva edición.');
+
+// Work whose question row is its reservation: an edit, or a new document.
+const SOURCES = new Set(['document-editor', 'doc.generate']);
+const creates = source => source === 'doc.generate';
+const STOPPED_CREATION = 'Creación detenida. No se entregó ningún archivo.';
 
 function displayFiles(files) {
   return files.map(({ id, name, originalName, type, mimeType, attachmentKind, size }) => ({
@@ -44,20 +50,27 @@ function closed(row, state) {
   return { ...row.metadata, documentEdit: { ...info, state, finishedAt: Date.now() } };
 }
 
+// Answers a reservation nobody will finish: stopped, out of time or cut by a restart.
+async function answerLocked(tx, who, row, code) {
+  const { source, idempotencyKey, streamId, documentEdit: { trace } } = row.metadata;
+  const stopped = code === 'CANCELLED';
+  await tx.message.create({ data: {
+    id: replyId(row.id), chatId: who.chatId, role: 'ASSISTANT',
+    content: creates(source)
+      ? stopped ? STOPPED_CREATION : 'Se interrumpió la creación del documento antes de terminarlo. Vuelve a pedirlo.'
+      : stopped ? 'Edición detenida. No se confirmó ninguna copia.'
+        : 'Se interrumpió la edición antes de confirmar la copia. El documento original se conserva.',
+    metadata: { idempotencyKey, source, ...(creates(source) ? { questionId: row.id, outcome: 'error' } : {}),
+      streamId, documentResult: { code, ok: false } },
+    ...(trace ? { agentMetadata: { ...trace, terminal: code } } : {}),
+  } });
+  await tx.message.update({ where: { id: row.id }, data: { metadata: closed(row, 'interrupted') } });
+}
+
 async function expireLocked(tx, who, row) {
   const info = row.metadata.documentEdit;
   if (!(Date.now() > info.expiresAt)) return false;
-  const stopped = Boolean(info.cancelRequested);
-  const code = stopped ? 'CANCELLED' : 'INTERRUPTED';
-  await tx.message.create({ data: {
-    id: replyId(row.id), chatId: who.chatId, role: 'ASSISTANT',
-    content: stopped ? 'Edición detenida. No se confirmó ninguna copia.'
-      : 'Se interrumpió la edición antes de confirmar la copia. El documento original se conserva.',
-    metadata: { idempotencyKey: row.metadata.idempotencyKey, source: 'document-editor',
-      streamId: row.metadata.streamId, documentResult: { code, ok: false } },
-    ...(info.trace ? { agentMetadata: { ...info.trace, terminal: code } } : {}),
-  } });
-  await tx.message.update({ where: { id: row.id }, data: { metadata: closed(row, 'interrupted') } });
+  await answerLocked(tx, who, row, info.cancelRequested ? 'CANCELLED' : 'INTERRUPTED');
   return true;
 }
 
@@ -65,7 +78,7 @@ async function readReply(db, who, id, { receiptStream } = {}) {
   const saved = await db.message.findFirst({ where: { ...scope(who), id: replyId(id), role: 'ASSISTANT' },
     select: { id: true, files: true, metadata: true, content: true, ...(receiptStream ? { agentMetadata: true } : {}) } });
   if (!saved?.metadata?.documentResult) return null;
-  if (receiptStream && (saved.id !== replyId(id) || saved.metadata.source !== 'document-editor'
+  if (receiptStream && (saved.id !== replyId(id) || !SOURCES.has(saved.metadata.source)
     || saved.metadata.streamId !== receiptStream || saved.metadata.idempotencyKey !== who.idempotencyKey
     || typeof saved.metadata.documentResult.ok !== 'boolean')) return null;
   const files = typeof saved.files === 'string' ? JSON.parse(saved.files) : (saved.files || []);
@@ -90,7 +103,7 @@ async function documentEditReceipt(db, who, expectedFingerprint) {
     select: { id: true, metadata: true } });
   const meta = row?.metadata;
   const edit = meta?.documentEdit;
-  if (row?.id !== id || !edit || meta.source !== 'document-editor' || !meta.streamId
+  if (row?.id !== id || !edit || !SOURCES.has(meta.source) || !meta.streamId
     || meta.idempotencyKey !== who.idempotencyKey) {
     return { status: 404, body: { code: 'DOCUMENT_EDIT_UNCONFIRMED' } };
   }
@@ -151,7 +164,7 @@ async function claimDocumentTurn(prisma, request, admit) {
     const active = await running(tx, request);
     if (active && !await expireLocked(tx, request, active)) {
       if (active.id === id && active.metadata.documentEdit.fingerprint !== fingerprint) return conflict();
-      return busy();
+      return busy(active.metadata.source);
     }
     const prior = await tx.message.findFirst({ where: { chatId, id }, select: { metadata: true, deletedAt: true } });
     if (prior) {
@@ -171,14 +184,14 @@ async function claimDocumentTurn(prisma, request, admit) {
     const files = displayFiles(processedFiles);
     await tx.message.create({ data: { id, role: 'USER', chatId, content: prompt,
       files: files.length ? JSON.stringify(files) : null,
-      metadata: { source: 'document-editor', idempotencyKey, streamId, documentEdit } } });
+      metadata: { source: request.source || 'document-editor', idempotencyKey, streamId, documentEdit } } });
     await tx.chat.update({ where: { id: chatId }, data: { updatedAt: new Date() } });
     return { turn: { id, userId, chatId, idempotencyKey, streamId, startedAt, budgetMs,
       ...(copy ? { copyNumber: copy.copyNumber } : {}) } };
   });
 }
 
-async function commitDocumentReply(prisma, turn, data) {
+async function commitDocumentReply(prisma, turn, data, question) {
   const saved = await prisma.$transaction(async tx => {
     if (!await lockChat(tx, turn)) throw new Error('DOCUMENT_CHAT_MISSING');
     const active = await running(tx, turn);
@@ -191,7 +204,7 @@ async function commitDocumentReply(prisma, turn, data) {
         ...(data.agentMetadata ? { agentMetadata: { ...data.agentMetadata, terminal: 'CANCELLED' } } : {}) };
     }
     const reply = await tx.message.create({ data: { ...data, id: replyId(turn.id) } });
-    await tx.message.update({ where: { id: turn.id }, data: { metadata: closed(active, 'closed') } });
+    await tx.message.update({ where: { id: turn.id }, data: { metadata: { ...closed(active, 'closed'), ...question } } });
     return reply;
   });
   if (saved?.files) {
@@ -206,7 +219,7 @@ async function commitDocumentReply(prisma, turn, data) {
 function documentWorkSignal(row, who, now = Date.now()) {
   const key = row?.metadata?.idempotencyKey;
   const edit = row?.metadata?.documentEdit;
-  if (row?.metadata?.source !== 'document-editor' || edit?.state !== 'active' ||
+  if (!SOURCES.has(row?.metadata?.source) || edit?.state !== 'active' ||
       typeof key !== 'string' || !key || row.id !== requestId({ ...who, idempotencyKey: key }) ||
       !Number.isSafeInteger(edit.startedAt) || !Number.isSafeInteger(edit.expiresAt) ||
       edit.startedAt > now || edit.expiresAt <= edit.startedAt) return null;
@@ -234,6 +247,7 @@ async function pendingDocumentEdit(prisma, who) {
 function progress(row, includeKey) {
   const { trace, startedAt, budgetMs, cancelRequested } = row.metadata.documentEdit;
   return { userMessageId: row.id, assistantMessageId: replyId(row.id), streamId: row.metadata.streamId,
+    ...(creates(row.metadata.source) ? { creates: true } : {}),
     ...(includeKey ? { idempotencyKey: row.metadata.idempotencyKey } : {}),
     startedAt, budgetMs, elapsedMs: Math.max(0, Date.now() - startedAt), stopping: Boolean(cancelRequested),
     trace: traceForReceipt(trace) };
@@ -246,6 +260,12 @@ async function updateDocumentTurn(prisma, who, { stop = false, trace } = {}) {
     if (!await lockChat(tx, who)) return null;
     const row = await running(tx, who);
     if (!row || row.metadata.streamId !== who.streamId || (who.id && row.id !== who.id)) return null;
+    // Nothing to protect in a document that does not exist yet: Stop answers
+    // now, and the next request in this chat does not wait for the old work.
+    if (stop && creates(row.metadata.source)) {
+      await answerLocked(tx, who, row, 'CANCELLED');
+      return 'stop';
+    }
     const documentEdit = { ...row.metadata.documentEdit };
     if (trace) documentEdit.trace = trace;
     if (stop) documentEdit.cancelRequested = true;
@@ -254,4 +274,46 @@ async function updateDocumentTurn(prisma, who, { stop = false, trace } = {}) {
   });
 }
 
-module.exports = { documentWorkSignal, documentEditReceipt, completedDocumentRetry, claimDocumentTurn, commitDocumentReply, pendingDocumentEdit, updateDocumentTurn, readReply, displayFiles };
+/** Answers work this process will not finish. False when it already has its reply. */
+async function closeDocumentTurn(prisma, turn, code) {
+  return prisma.$transaction(async tx => {
+    if (!await lockChat(tx, turn)) return false;
+    const row = await running(tx, turn);
+    if (row?.id !== turn.id || row.metadata.streamId !== turn.streamId) return false;
+    await answerLocked(tx, turn, row, code);
+    return true;
+  });
+}
+
+// The turns this process works on, by question: Stop and a restart reach them at once.
+const here = new Map();
+
+/** Keeps a claimed turn within reach. `abort(reason)` ends its work. Returns how to let it go. */
+function holdDocumentTurn(prisma, turn, abort) {
+  const held = { prisma, turn, abort };
+  here.set(turn.id, held);
+  return () => { if (here.get(turn.id) === held) here.delete(turn.id); };
+}
+
+/** Stop is already saved. End the work now instead of at its next progress write. */
+function abortDocumentTurn({ userId, chatId, streamId }) {
+  for (const { turn, abort } of here.values()) {
+    if (turn.userId === userId && turn.chatId === chatId && turn.streamId === streamId) abort('user');
+  }
+}
+
+/** A restart answers what it cuts, so nobody waits for the time limit. */
+async function closeDocumentTurns() {
+  const cut = [...here.values()];
+  await Promise.allSettled(cut.map(async ({ prisma, turn, abort }) => {
+    try { await closeDocumentTurn(prisma, turn, 'INTERRUPTED'); }
+    finally { abort('restart'); }
+  }));
+  return cut.length;
+}
+
+module.exports = {
+  STOPPED_CREATION, requestFingerprint, documentWorkSignal, documentEditReceipt, completedDocumentRetry, claimDocumentTurn,
+  commitDocumentReply, pendingDocumentEdit, updateDocumentTurn, closeDocumentTurn, readReply, displayFiles,
+  holdDocumentTurn, abortDocumentTurn, closeDocumentTurns,
+};

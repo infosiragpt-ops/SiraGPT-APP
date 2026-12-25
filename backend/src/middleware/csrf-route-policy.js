@@ -48,7 +48,6 @@ const EXPENSIVE_GENERATION_MOUNTS = Object.freeze([
   '/api/orchestration',
   '/api/design',
   '/api/plan',
-  '/api/compute',
   '/api/math',
   '/api/viz',
   '/api/doc',

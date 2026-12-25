@@ -199,6 +199,8 @@ export type ActivityRailProps = {
   budgetMs?: number | null
   stopping?: boolean
   recovered?: boolean
+  /** A new document, not an edit of an existing one. */
+  creates?: boolean
   /** Number of earlier trace entries omitted by server-side trace compaction. */
   omittedCount?: number
   /** Empirical completed durations (ms) for this account & operation class; ETA renders only when grounded. */
@@ -214,6 +216,7 @@ export function ActivityRail({
   budgetMs = null,
   stopping = false,
   recovered = false,
+  creates = false,
   omittedCount = 0,
   samplesMs,
   className,
@@ -260,9 +263,9 @@ export function ActivityRail({
   const showLiveHeader = live && (liveElapsedMs !== null || stopping || recovered)
   const activeStep = [...rows].reverse().find((step) => step.status === "active") || rows[rows.length - 1]
   const liveHeadline = stopping
-    ? "Deteniendo edición…"
+    ? creates ? "Deteniendo la creación…" : "Deteniendo edición…"
     : recovered && !rows.some((step) => step.callId)
-      ? "Recuperando edición en curso"
+      ? creates ? "Creando el documento" : "Recuperando edición en curso"
       : activeStep?.label || "Procesando documento"
   const safeOmitted = typeof omittedCount === "number" && Number.isFinite(omittedCount) && omittedCount > 0
     ? Math.floor(omittedCount)

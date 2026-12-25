@@ -247,13 +247,13 @@ test("desktop composer keeps the approved width across text, attachment, tool, a
   await page.locator('[data-permission-level="full"]').click()
   await expect(access).toHaveAttribute("data-level", "full")
   const approved = await composerMetrics(page)
-  // Wide workspaces share 69.5vw (up to 65rem) between the transcript and the composer.
-  expect(approved.width).toBeGreaterThan(999)
-  expect(approved.width).toBeLessThan(1002)
-  expect(approved.height).toBeGreaterThan(184)
-  expect(approved.height).toBeLessThan(188)
+  // The transcript and the composer share one readable column (--content-max, 48rem).
+  expect(approved.width).toBeGreaterThan(767)
+  expect(approved.width).toBeLessThan(769)
+  expect(approved.height).toBeGreaterThan(98)
+  expect(approved.height).toBeLessThan(104)
   expect(approved.borderTopWidth).toBe("1px")
-  expect(approved.borderRadius).toBe("32px")
+  expect(approved.borderRadius).toBe("20px")
   expect(approved.backgroundColor).toBe("rgb(255, 255, 255)")
   expect(approved.backdropFilter).toBe("none")
   expect(approved.beforeContent).toBe("none")
@@ -314,9 +314,9 @@ test("desktop composer keeps the approved width across text, attachment, tool, a
   expect(multiline.height).toBeGreaterThan(approved.height)
   expect(multiline.stacked).toBe(true)
   expect(multiline.modelBelowText).toBe(true)
-  // The larger send target centers the model label 21 px above the border.
-  expect(multiline.modelBottomGap).toBeGreaterThanOrEqual(19)
-  expect(multiline.modelBottomGap).toBeLessThanOrEqual(23)
+  // The send button centers the model label 11 px above the border.
+  expect(multiline.modelBottomGap).toBeGreaterThanOrEqual(9)
+  expect(multiline.modelBottomGap).toBeLessThanOrEqual(13)
 
   await page.evaluate(() => {
     window.dispatchEvent(new CustomEvent("sira:reuse-attachment", {
@@ -347,7 +347,7 @@ test("desktop composer keeps the approved width across text, attachment, tool, a
   })
   await page.goto("/agentes?id=composer-size-chat", { waitUntil: "domcontentloaded", timeout: 120_000 })
   await expect(page.getByTestId("chat-composer-surface")).toBeVisible({ timeout: 120_000 })
-  await expect.poll(async () => (await composerMetrics(page)).width).toBeGreaterThan(999)
+  await expect.poll(async () => (await composerMetrics(page)).width).toBeGreaterThan(767)
   const inConversation = await composerMetrics(page)
   expectSameComposerWidth(inConversation, approved)
 })
@@ -496,6 +496,56 @@ test("composer popovers remain inside a mobile viewport", async ({ page }) => {
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
 })
 
+test("a phone keeps the header of a conversation in one row, with room for its title", async ({ browser }, info) => {
+  const context = await browser.newContext({ baseURL: info.project.use.baseURL, viewport: { width: 360, height: 740 }, hasTouch: true, isMobile: true })
+  const page = await context.newPage()
+  await mockChatApi(page, { hasConversation: true })
+  await page.goto("/agentes?id=composer-size-chat", { waitUntil: "domcontentloaded", timeout: 120_000 })
+  const title = page.locator(".chat-title-text")
+  await expect(title).toBeVisible({ timeout: 120_000 })
+  await expect(page.locator(".chat-share-action")).toBeVisible()
+  const buttons = await page.locator(".chat-header-row button:visible").evaluateAll(items => items.map(item => {
+    const box = item.getBoundingClientRect()
+    return { left: box.left, right: box.right, middle: Math.round(box.top + box.height / 2) }
+  }))
+  const middles = buttons.map(button => button.middle)
+  expect(Math.max(...middles) - Math.min(...middles)).toBeLessThanOrEqual(4)
+  expect(Math.max(...buttons.map(button => button.right))).toBeLessThanOrEqual(360)
+  expect((await title.boundingBox())!.width).toBeGreaterThan(64)
+
+  // One pair of modes at a time: with the menu open it is the menu's.
+  await expect(page.getByTestId("workspace-coding")).toHaveCount(1)
+  await page.getByTestId("chat-mobile-sidebar-open").click()
+  await expect(page.getByTestId("workspace-coding")).toHaveCount(1)
+  await expect(page.getByTestId("workspace-chat")).toHaveAttribute("aria-pressed", "true")
+  await context.close()
+})
+
+test("Chat agéntico and Coding share one menu and one home: changing the mode moves nothing", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await mockChatApi(page, { hasConversation: false })
+  await page.goto("/agentes", { waitUntil: "domcontentloaded", timeout: 120_000 })
+  await expect(page.getByTestId("chat-composer-surface")).toBeVisible({ timeout: 120_000 })
+  const places = () => page.evaluate(() => [".workspace-welcome h1", "[data-testid=chat-composer-surface]", ".workspace-actions", "[data-sidebar-new-agent]", "[data-testid=workspace-search-chats]", "#sidebar-chat-folders-toolbar", "#sidebar-recent-chats-toolbar"].map(selector => {
+    const box = document.querySelector(selector)!.getBoundingClientRect()
+    return [selector, Math.round(box.x), Math.round(box.y), Math.round(box.width), Math.round(box.height)]
+  }))
+  const chat = await places()
+  await page.getByTestId("workspace-coding").click()
+  await expect(page.getByTestId("coding-repo-trigger")).toBeVisible()
+  expect(await places()).toEqual(chat)
+
+  // A new conversation stays in the mode that is open.
+  await page.getByRole("button", { name: "Nuevo agente", exact: true }).click()
+  await expect(page.getByTestId("workspace-coding")).toHaveAttribute("aria-pressed", "true")
+  await expect(page.getByTestId("coding-repo-trigger")).toBeVisible()
+
+  // Nothing in the centre: with the menu closed the pair goes beside its button.
+  await page.getByRole("button", { name: /Contraer barra lateral/ }).first().click()
+  await expect(page.getByTestId("workspace-coding")).toHaveCount(1)
+  await expect.poll(async () => (await page.getByTestId("workspace-coding").boundingBox())!.x).toBeLessThan(200)
+})
+
 test("conversation content rail aligns with the composer on desktop, narrow panes, and mobile", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const state = { hasConversation: true }
@@ -505,8 +555,8 @@ test("conversation content rail aligns with the composer on desktop, narrow pane
   await expect(page.getByTestId("chat-composer-surface")).toBeVisible({ timeout: 120_000 })
 
   const desktop = await conversationAlignmentMetrics(page)
-  expect(desktop.composerWidth).toBeGreaterThan(999)
-  expect(desktop.composerWidth).toBeLessThan(1002)
+  expect(desktop.composerWidth).toBeGreaterThan(767)
+  expect(desktop.composerWidth).toBeLessThan(769)
   await expectConversationAlignedWithComposer(page)
 
   // Sidebar/panel width changes must recenter the shared rail in its pane.
@@ -619,11 +669,12 @@ for (const viewport of [
     await page.getByRole("button", { name: "Adjuntar archivos y herramientas" }).press("Enter")
 
     const toolsMenu = page.getByRole("menu", { name: "Adjuntar archivos y herramientas" })
-    for (const label of ["Subir documento", "Voz", "Video", "Música", "Memoria"]) {
+    for (const label of ["Subir documento", "Voz", "Video", "Música"]) {
       await expect(toolsMenu.getByText(label, { exact: true })).toBeVisible()
     }
     for (const retiredLabel of [
       "Imágenes",
+      "Memoria",
       "Trabajo",
       "Trabajo activo",
       "Planifica, ejecuta y entrega archivos",

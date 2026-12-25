@@ -10,6 +10,7 @@ const { serializeChat, serializeBigIntFields } = require('../utils/bigint-serial
 const { hydrateChatMessageAttachments } = require('../services/message-attachments');
 const { grantShare, saveSharedTranscript } = require('../services/shared-transcript');
 const streamCache = require('../services/stream-cache');
+const { findLiveTurn } = require('../services/ai/live-turns');
 const taskStore = require('../services/agents/task-store');
 const { buildChatListWhere, parseBoolean, parsePositiveInt } = require('../services/chat-scope');
 const feedbackLedger = require('../services/agents/feedback-ledger');
@@ -700,7 +701,7 @@ router.get('/:id', authenticateToken, async (req, res) => {
     // or title changes. Let Express validate the complete serialized body
     // after authorization and attachment hydration, in a single detail read.
     res.setHeader('Cache-Control', 'private, no-cache');
-    const chat = await prisma.chat.findFirst({
+    const read = () => prisma.chat.findFirst({
       where: {
         id: req.params.id,
         userId: req.user.id,
@@ -746,6 +747,10 @@ router.get('/:id', authenticateToken, async (req, res) => {
         project: { select: projectChatSelect },
       }
     });
+    const writing = findLiveTurn(req.user.id, req.params.id);
+    let chat = await read();
+    // An answer that ended during the read may be missing from it.
+    if (writing && findLiveTurn(req.user.id, req.params.id) !== writing) chat = await read();
 
     if (!chat) {
       return res.status(404).json({ error: 'Chat not found' });
@@ -760,12 +765,22 @@ router.get('/:id', authenticateToken, async (req, res) => {
       for (const message of serializedChat.messages) {
         if (message && typeof message === 'object' && 'reasoningDetails' in message) delete message.reasoningDetails;
       }
-      serializedChat.messages = await hydrateChatMessageAttachments(prisma, {
-        userId: req.user.id,
-        messages: serializedChat.messages,
-      });
     }
-    res.json({ chat: serializedChat });
+    // The answer being written now, with its question (saved when it ends), so
+    // that this page can show both.
+    const live = findLiveTurn(req.user.id, req.params.id);
+    const messages = await hydrateChatMessageAttachments(prisma, {
+      userId: req.user.id,
+      messages: [...(serializedChat.messages || []), ...(live ? [{ files: live.request.files }] : [])],
+    });
+    const question = live && messages.pop();
+    res.json({
+      chat: { ...serializedChat, messages },
+      ...(live && { live: {
+        request: live.request, files: question.files, cursor: live.cursor, replay: live.replay,
+        elapsedMs: Date.now() - live.startedAt,
+      } }),
+    });
   } catch (error) {
     console.error('Get chat error:', error);
     res.status(500).json({ error: 'Failed to fetch chat' });
@@ -1808,6 +1823,36 @@ router.put('/:id/excel-content', authenticateToken, createOfficeDraftHandler({
   prisma, kind: 'excel', dbNull: require('@prisma/client').Prisma.DbNull,
 }));
 
+// ─── PUT /api/chats/:id/queue ───────────────────────────────────────
+// Messages written while the chat was still working. The page tells which ones
+// it has waiting (`turns`, all of them), which one it sends itself now
+// (`sending`), or only asks what became of some (`keys`).
+const { connectChatQueue, asItsPage, ROUTES, MAX_PER_CHAT, MAX_WAITING } = require('../services/chat-queue');
+const chatQueue = connectChatQueue(prisma);
+router.put('/:id/queue', authenticateToken, async (req, res) => {
+  const chatId = req.params.id;
+  const { holder, turns, sending, keys = [] } = req.body || {};
+  const isKey = (value) => typeof value === 'string' && normalizeTurnIdentifier(value) === value;
+  const areKeys = (list) => Array.isArray(list) && list.length <= MAX_PER_CHAT
+    && list.every(isKey) && new Set(list).size === list.length;
+  if (!isKey(holder) || !areKeys(keys) || (sending !== undefined && !isKey(sending))
+    || (turns !== undefined && !(Array.isArray(turns)
+      && turns.every((turn) => Object.hasOwn(ROUTES, turn?.to) && turn.request?.chatId === chatId)
+      && areKeys(turns.map((turn) => turn.request.idempotencyKey))
+      && JSON.stringify(turns).length <= MAX_WAITING))) {
+    return res.status(400).json({ error: 'INVALID_QUEUE' });
+  }
+  try {
+    const chat = await prisma.chat.findFirst({ where: { id: chatId, userId: req.user.id, deletedAt: null }, select: { id: true } });
+    if (!chat) return res.status(404).json({ error: 'Chat not found' });
+    const who = { userId: req.user.id, chatId, holder };
+    if (turns) await chatQueue.sync({ ...who, turns, sending, send: asItsPage(req) });
+    return res.json(await chatQueue.look({ ...who, keys: sending ? [...keys, sending] : keys }));
+  } catch {
+    return res.status(503).json({ error: 'CHAT_QUEUE_UNAVAILABLE' });
+  }
+});
+
 // ─── POST /api/chats/:id/share-to-org ───────────────────────────────
 // Share a chat into an organization workspace. Caller must own the
 // chat AND be at least MEMBER of the target organization. Lazy-load
@@ -1871,4 +1916,5 @@ router.post('/:id/share-to-org', authenticateToken, async (req, res) => {
   }
 });
 
+router.chatQueue = chatQueue; // for its tests
 module.exports = router;

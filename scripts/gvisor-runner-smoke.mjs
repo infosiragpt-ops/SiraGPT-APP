@@ -214,6 +214,60 @@ assert.equal(written.written, 3);
 const readback = await response(`/workspace/file?project=${project}&path=README.md`);
 assert.equal(readback.content, '# gVisor runner smoke\n');
 
+// The coding engine's connection: one agent per project, as that project's uid.
+function openEngine(id, headers = { authorization: `Bearer ${token}` }) {
+  const socket = new WebSocket(`${origin.replace('http', 'ws')}/workspace/engine?project=${id}`, { headers });
+  const answers = new Map();
+  let pending = '';
+  let next = 0;
+  socket.binaryType = 'arraybuffer';
+  socket.onmessage = ({ data }) => {
+    const lines = (pending + (typeof data === 'string' ? data : Buffer.from(data).toString('utf8'))).split('\n');
+    pending = lines.pop();
+    for (const line of lines) {
+      const frame = JSON.parse(line);
+      answers.get(frame.id)?.(frame);
+    }
+  };
+  const send = (frame, onFrame) => {
+    next += 1;
+    answers.set(next, onFrame);
+    socket.send(`${JSON.stringify({ id: next, ...frame })}\n`);
+  };
+  return {
+    opened: new Promise((resolve) => { socket.onopen = () => resolve(true); socket.onclose = () => resolve(false); }),
+    ask: (frame) => new Promise((resolve) => { send(frame, resolve); }),
+    run: (command) => new Promise((resolve) => {
+      let output = '';
+      send({ op: 'exec', command: '/bin/sh', args: ['-c', command] }, (frame) => {
+        if (frame.event === 'stdout') output += Buffer.from(frame.data, 'base64').toString('utf8');
+        else if (frame.event === 'exit' || frame.ok === false) resolve({ code: frame.code, output, error: frame.error });
+      });
+    }),
+    close: () => socket.close(1000),
+  };
+}
+
+assert.equal(await openEngine(project, {}).opened, false, 'the engine connection needs the control token');
+assert.equal(await openEngine('no-such-project').opened, false, 'the engine connection needs a project that exists');
+const engine = openEngine(project);
+assert.equal(await engine.opened, true);
+const { result: greeting } = await engine.ask({ op: 'hello' });
+assert.equal(greeting.root, `/workspace/projects/${project}`);
+assert.match(greeting.rg, /\/rg$/, 'ripgrep serves the search of the engine');
+assert.equal((await engine.ask({ op: 'write', path: `${greeting.root}/engine.txt`, data: Buffer.from('desde el motor\n').toString('base64') })).ok, true);
+const seenByTheChat = await response(`/workspace/file?project=${project}&path=engine.txt`);
+assert.equal(seenByTheChat.content, 'desde el motor\n');
+assert.equal((await engine.ask({ op: 'read', path: '/etc/passwd' })).error.code, 'not_found');
+const inside = await engine.run('id -u; rg -l motor .; cat /proc/1/environ 2>&1 | tr "\\0" "\\n" | grep -c TOKEN; nohup sleep 300 >/dev/null 2>&1 & echo listo');
+assert.equal(inside.code, 0, JSON.stringify(inside));
+const [engineUid, found, tokens, done] = inside.output.trim().split('\n');
+assert.ok(Number(engineUid) > 0, 'the engine never works as root');
+assert.deepEqual([found, tokens, done], ['./engine.txt', '0', 'listo']);
+assert.equal((await engine.ask({ op: 'remove', path: `${greeting.root}/engine.txt` })).ok, true);
+engine.close();
+await waitForProjectProcessesStopped(Number(engineUid));
+
 for (const cmd of [
   ['git', 'add', '-A'],
   [

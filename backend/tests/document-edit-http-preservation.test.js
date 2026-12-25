@@ -214,6 +214,31 @@ test('upload, admission, edit, ordered persistence and authenticated download', 
     } finally { h.db.message.create = create; }
   });
 
+  await t.test('a restart answers the edit it cuts, and the chat takes the next one at once', async () => {
+    const { closeDocumentTurns } = require('../src/services/document-editor/document-turn');
+    const ask = key => h.edit('Pon en cursiva “Validar los hitos”.', [], key);
+    const before = h.db.rows.length;
+    let release;
+    const hold = new Promise(resolve => { release = resolve; });
+    h.control.beforeEdit = async () => hold;
+    try {
+      const cut = await ask('cut');
+      assert.equal(await closeDocumentTurns(), 1);
+      const reply = h.db.rows.at(-1);
+      assert.deepEqual([reply.role, reply.content],
+        ['ASSISTANT', 'Se interrumpió la edición antes de confirmar la copia. El documento original se conserva.']);
+      const saved = await receipt('cut');
+      assert.equal(saved.status, 200, 'nobody waits for the time limit');
+      assert.equal((await saved.json()).code, 'INTERRUPTED');
+      release();
+      const terminal = (await frames(cut)).at(-1);
+      assert.deepEqual([terminal.code, terminal.files, terminal.assistantMessageId], ['INTERRUPTED', [], reply.id]);
+    } finally { release(); h.control.beforeEdit = null; }
+    assert.equal(h.db.rows.length, before + 2, 'one reply, not two');
+    assert.equal((await frames(await ask('again'))).at(-1).ok, true);
+    assert.equal(await closeDocumentTurns(), 0, 'an edit that ended is no longer held');
+  });
+
   await t.test('editing an earlier instruction creates a separate turn from the exact uploaded bytes', async () => {
     const before = structuredClone(h.db.rows);
     const used = { ...h.counts };

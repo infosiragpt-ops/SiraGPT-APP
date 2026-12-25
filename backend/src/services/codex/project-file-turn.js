@@ -239,4 +239,4 @@ function interruption({ toolName, result }) {
     ? { finalAnswer: messages[result.code], stoppedReason: 'coding_interrupted' } : null;
 }
 
-module.exports = { createProjectFileTurn, digest, interruption };
+module.exports = { cancelled, conflict, createProjectFileTurn, digest, editorError, interruption };

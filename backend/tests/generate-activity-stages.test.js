@@ -16,7 +16,8 @@ test('generate route defines emitStage after the SSE headers are flushed', () =>
   const helperAt = src.indexOf('const emitStage = (label, extra = {}) => {');
   assert.ok(flushAt > 0, 'start frame must exist');
   assert.ok(helperAt > flushAt, 'emitStage must be declared after the start frame (headers flushed)');
-  assert.match(src, /if \(!label \|\| clientGone \|\| res\.writableEnded\) return;/);
+  // Also with its page gone: another page may be showing this answer.
+  assert.match(src, /if \(!label \|\| res\.writableEnded\) return;/);
   assert.match(src, /type: 'stage', label, \.\.\.extra/);
 });
 

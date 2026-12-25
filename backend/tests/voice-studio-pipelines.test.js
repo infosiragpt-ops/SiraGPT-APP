@@ -117,24 +117,36 @@ test('chat persistence builders produce renderable artifacts and video snapshots
   assert.equal(snapshot.mediaMeta.durationSeconds, 12);
 });
 
-test('job queue runs one job at a time, persists progress and hides private paths', async () => {
-  const rows = new Map();
-  let seq = 0;
+/** The jobs of a studio, and what their chats (one per person: «chat-u1») were told. */
+function studio(saved = []) {
+  const rows = new Map(saved.map((row) => [row.id, { ...row }]));
+  const said = [];
+  const matching = ({ id, userId, status }) => [...rows.values()].filter((row) => (!id || row.id === id) &&
+    (!userId || row.userId === userId) && (!status || status.in.includes(row.status)));
   const client = {
     voiceStudioJob: {
-      async create({ data }) { const row = { id: `j${++seq}`, ...data, createdAt: new Date(), updatedAt: new Date() }; rows.set(row.id, row); return row; },
-      async update({ where, data }) { const row = rows.get(where.id); Object.assign(row, data, { updatedAt: new Date() }); return row; },
-      async findFirst({ where }) { const row = rows.get(where.id); return row && row.userId === where.userId ? row : null; },
-      async findMany({ where }) { return [...rows.values()].filter((r) => r.userId === where.userId); },
-      async count({ where }) { return [...rows.values()].filter((r) => r.userId === where.userId && where.status.in.includes(r.status)).length; },
-      async updateMany() { return { count: 0 }; },
+      async create({ data }) { const row = { id: `j${rows.size + 1}`, ...data, createdAt: new Date(), updatedAt: new Date() }; rows.set(row.id, row); return { ...row }; },
+      async findFirst({ where }) { const [row] = matching(where); return row ? { ...row } : null; },
+      async findMany({ where }) { return matching(where).map((row) => ({ ...row })); },
+      async count({ where }) { return matching(where).length; },
+      async updateMany({ where, data }) { const found = matching(where); for (const row of found) Object.assign(row, data); return { count: found.length }; },
     },
+    chat: {
+      async findFirst({ where }) { return where.id === `chat-${where.userId}` ? { id: where.id } : null; },
+      async update() {},
+    },
+    message: { async create({ data }) { said.push(data); return { id: `m${said.length}` }; } },
   };
-  const queue = createJobQueue({ client, env: { VOICESTUDIO_JOB_CONCURRENCY: '1' }, logger: { warn() {}, error() {} } });
+  return { client, said, queue: createJobQueue({ client, env: { VOICESTUDIO_JOB_CONCURRENCY: '1' }, logger: { warn() {}, error() {} } }) };
+}
+const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+test('job queue runs one job at a time, persists progress and hides private paths', async () => {
+  const { queue, said } = studio();
   const order = [];
   let releaseFirst;
   const first = queue.enqueue({
-    userId: 'u1', kind: 'dub', title: 'a',
+    userId: 'u1', chatId: 'chat-u1', kind: 'dub', title: 'a',
     runner: async (ctx) => {
       order.push('first-start');
       await ctx.progress({ stage: 'transcribiendo', progress: 30 });
@@ -164,32 +176,66 @@ test('job queue runs one job at a time, persists progress and hides private path
   assert.deepEqual(order, ['first-start', 'second-start']);
   assert.equal((await queue.get('u1', j2.id)).status, JOB_STATUS.DONE);
   assert.equal(await queue.get('u2', j1.id), null, 'other users cannot read the job');
+  assert.deepEqual(said, [], 'the work itself delivers its file to the chat');
 });
 
 test('job queue marks a failing runner as failed and cancels queued jobs', async () => {
-  const rows = new Map();
-  let seq = 0;
-  const client = {
-    voiceStudioJob: {
-      async create({ data }) { const row = { id: `k${++seq}`, ...data, createdAt: new Date(), updatedAt: new Date() }; rows.set(row.id, row); return row; },
-      async update({ where, data }) { const row = rows.get(where.id); Object.assign(row, data); return row; },
-      async findFirst({ where }) { const row = rows.get(where.id); return row && row.userId === where.userId ? row : null; },
-      async findMany() { return [...rows.values()]; },
-      async count() { return 0; },
-    },
-  };
-  const queue = createJobQueue({ client, env: { VOICESTUDIO_JOB_CONCURRENCY: '1' }, logger: { warn() {}, error() {} } });
+  const { queue, said } = studio();
   let release;
   const blocker = await queue.enqueue({ userId: 'u', kind: 'dub', runner: () => new Promise((resolve) => { release = resolve; }) });
-  const failing = await queue.enqueue({ userId: 'u', kind: 'dub', runner: async () => { throw new Error('boom'); } });
-  const cancelled = await queue.enqueue({ userId: 'u', kind: 'dub', runner: async () => ({}) });
+  const failing = await queue.enqueue({ userId: 'u', chatId: 'chat-u', kind: 'dub', runner: async () => { throw new Error('boom'); } });
+  const cancelled = await queue.enqueue({ userId: 'u', chatId: 'chat-u', kind: 'audiobook', runner: async () => assert.fail('it never starts') });
   const c = await queue.cancel('u', cancelled.id);
   assert.equal(c.status, JOB_STATUS.CANCELLED);
   release({});
-  await new Promise((r) => setTimeout(r, 30));
+  await settled();
   assert.equal((await queue.get('u', blocker.id)).status, JOB_STATUS.DONE);
   const f = await queue.get('u', failing.id);
   assert.equal(f.status, JOB_STATUS.FAILED);
   assert.equal(f.error, 'boom');
   assert.equal((await queue.get('u', cancelled.id)).status, JOB_STATUS.CANCELLED);
+  assert.deepEqual(said.map(({ chatId, role, content }) => [chatId, role, content]), [
+    ['chat-u', 'ASSISTANT', 'El audiolibro se detuvo. No se entregó ningún archivo.'],
+    ['chat-u', 'ASSISTANT', 'El doblaje no se pudo terminar. Vuelve a pedirlo desde Voz.'],
+  ], 'the cause of a failure is not for the chat');
+});
+
+test('Stop ends a running job at once, and what it still does changes nothing', async () => {
+  const { queue, said } = studio();
+  let job;
+  const { id } = await queue.enqueue({ userId: 'u', chatId: 'chat-u', kind: 'dub', runner: (ctx) => new Promise((resolve) => { job = { ...ctx, resolve }; }) });
+  await settled();
+  assert.equal((await queue.cancel('u', id)).status, JOB_STATUS.CANCELLED);
+  assert.equal(job.signal.aborted, true);
+  assert.equal(await queue.activeCount('u'), 0, 'another one can be asked for');
+  await job.progress({ stage: 'exportando', progress: 92 });
+  job.resolve({ filename: 'late.mp4' });
+  await settled();
+  const { status, stage, result } = await queue.get('u', id);
+  assert.deepEqual([status, stage, result], [JOB_STATUS.CANCELLED, 'cancelado', null]);
+  assert.equal(said.length, 1);
+  assert.equal((await queue.cancel('u', id)).status, JOB_STATUS.CANCELLED);
+  assert.equal(said.length, 1, 'a second Stop says nothing new');
+});
+
+test('a job cut by a restart ends, tells its chat and lets its person ask again', async () => {
+  const left = (id, userId, kind, status) => ({ id, userId, chatId: `chat-${userId}`, kind, status });
+  const { queue, said } = studio([left('a', 'ana', 'dub', 'running'), left('b', 'leo', 'audiobook', 'queued'), left('c', 'ana', 'dub', 'done')]);
+  const mine = await queue.enqueue({ userId: 'eva', chatId: 'chat-eva', kind: 'dub', runner: () => new Promise(() => {}) });
+  assert.equal(await queue.recoverInterruptedJobs(), 2);
+  assert.equal(await queue.activeCount('ana'), 0);
+  const job = await queue.get('leo', 'b');
+  assert.deepEqual([job.status, job.stage], [JOB_STATUS.FAILED, 'interrumpido']);
+  assert.equal((await queue.get('ana', 'c')).status, JOB_STATUS.DONE);
+  assert.equal(await queue.activeCount('eva'), 1, 'one of this process goes on');
+  assert.deepEqual(said.map(({ chatId, content, metadata }) => [chatId, content, metadata.voiceStudioJobId]), [
+    ['chat-ana', 'El doblaje se cortó porque el servidor se reinició. Vuelve a pedirlo desde Voz.', 'a'],
+    ['chat-leo', 'El audiolibro se cortó porque el servidor se reinició. Vuelve a pedirlo desde Voz.', 'b'],
+  ]);
+  assert.equal(await queue.recoverInterruptedJobs(), 0);
+  // One left by a process that nobody closed can still be stopped.
+  const orphan = studio([left('d', 'ana', 'dub', 'running')]);
+  assert.equal((await orphan.queue.cancel('ana', 'd')).status, JOB_STATUS.CANCELLED);
+  assert.equal(orphan.said.length, 1);
+  assert.ok(mine.id);
 });
