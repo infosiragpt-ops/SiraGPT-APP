@@ -3104,6 +3104,27 @@ Capturas de Luis en su iPhone: el menú de la imagen salía cortado y transparen
 - Un documento (`type: 'document'`) nunca se trata como imagen. El nombre del modelo se escribe igual en la respuesta y
   en el selector («GPT 6 Luna»).
 
+## Corrector de escritura en el cuadro de mensaje (added 2026-12-25)
+
+Pedido de Luis («corrector de escritura también automático», tras escribir «peor agrégale una Pepsi parada»): corrige la
+palabra recién terminada, como el teclado de un teléfono, en español e inglés y sin salir del navegador.
+- **Motor** (`lib/writing/correct.ts`, puro, ~0,2 ms por palabra): erratas de teclado, letras que suenan igual, acentos,
+  palabras pegadas y las que se confunden según lo que las rodea (pero/peor, esta/está, hecho/echo, your/you're). Cambia
+  solo lo que está claro. No toca nombres, enlaces, archivos, código, comillas, texto pegado, otro idioma, el voseo ni las
+  palabras que ya usa la conversación. Las reglas de cada confusión están en `misplaced`; los errores de siempre, en
+  `common-mistakes.ts`.
+- **En el cuadro** (`lib/writing/live-corrector.ts`): corrige al terminar la palabra, y la última al enviar. Lo dice en la
+  línea de abajo («Corregí «cuabdo» → «cuando» · Deshacer»). Deshacer, Retroceso justo después o Ctrl+Z devuelven lo
+  escrito, y esa palabra no se vuelve a corregir. Se apaga en Ajustes → General → «Corrector automático» (`autocorrect`).
+- **Diccionario** (`lib/writing/lexicon.bin`, 0,9 MB): se baja al tocar el cuadro, no con la página, y se carga por
+  partes para no frenar la escritura. Lo construye `scripts/writing/build-lexicon.mjs` con frases CC0 de Common Voice,
+  formas verbales y listas propias (`vocabulary.*.txt`, `accented-e.es.txt`: esas frases no traen ninguna «é»). Una
+  palabra que falte se añade a esas listas y se vuelve a construir.
+- **Medir** antes de cambiar umbrales: `node scripts/writing/measure.mjs <common-voice>/server/data` usa frases que el
+  motor no leyó. Hoy: un cambio indebido cada 200 a 4.000 palabras limpias (casi todos corrigen errores del propio
+  texto), 80 a 88 % de las erratas corregidas y 94 a 98 % de precisión.
+- Tests: `tests/lib/writing-corrector.test.ts` (115 frases reales) y `e2e/chat-writing-corrector.spec.ts`.
+
 ## Escribir sin demora en un chat largo (added 2026-12-24)
 
 Cada tecla volvía a calcular el estilo de toda la conversación: 9,3 s en el motor de Safari y 0,7 s en Chrome lento con

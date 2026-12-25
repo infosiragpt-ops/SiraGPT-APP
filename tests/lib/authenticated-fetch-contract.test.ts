@@ -305,6 +305,12 @@ const RAW_FETCH_ALLOWLIST: RawFetchAllowance[] = [
     reason: "Public HEAD readiness probe.",
     accepts: (text) => text.includes("/health/ready") && isNonMutatingFetchCall(text),
   },
+  {
+    file: "lib/writing/live-corrector.ts",
+    reason: "Public static asset of the page: the word list of the writing corrector.",
+    accepts: (text) => text === 'fetch(new URL("./lexicon.bin", import.meta.url))',
+    required: true,
+  },
 ]
 
 function sourceFiles(root: string): string[] {

@@ -248,7 +248,9 @@
     "imageGeneration": "Generar imagen",
     "videoGeneration": "Generar video",
     "connectorActive": "Conector activo",
-    "showSidebar": "Mostrar sidebar"
+    "showSidebar": "Mostrar sidebar",
+    "corrected": "Corregí «{from}» → «{to}»",
+    "undoCorrection": "Deshacer"
   },
   "settings": {
     "conflict": "Los ajustes cambiaron en otra sesión. Recarga y revísalos antes de guardar.",

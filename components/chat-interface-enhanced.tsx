@@ -315,6 +315,8 @@ import { useDocumentEditorChat } from "@/lib/use-document-editor-chat"
 import { resolveUpdatedWordPreviewTarget } from "@/lib/word-preview-transition"
 import { devLog } from "@/lib/dev-log"
 import { MAX_CHAT_INPUT_CHARS, normalizeChatInput, shouldWarnUser } from "@/lib/chat-input-normalize"
+import { WritingNotice } from "@/components/chat/writing-notice"
+import { writingCorrector } from "@/lib/writing/live-corrector"
 import {
   agentsHomeHref,
   conversationIdFromLocation,
@@ -4779,6 +4781,11 @@ function ChatInterfaceContent() {
   // memoized MessageComponent ignores callback prop changes.
   const currentChatRef = React.useRef<any>(currentChat)
   currentChatRef.current = currentChat
+  // What the answers and the files here call things: the corrector leaves those words alone.
+  const conversationTerms = React.useCallback(() => ((currentChatRef.current?.messages || []) as any[]).slice(-24).flatMap((message) => [
+    ...(message.role === "USER" ? [] : [String(message.content || "").slice(0, 20_000)]),
+    ...(Array.isArray(message.files) ? message.files.map((file: any) => String(file?.name || file?.originalName || "")) : []),
+  ]), [])
   const [unboundComposerChatId, setUnboundComposerChatId] = React.useState<string>(() => createUnboundComposerQueueChatId())
   const unboundComposerChatIdRef = React.useRef<string>(unboundComposerChatId)
   unboundComposerChatIdRef.current = unboundComposerChatId
@@ -7560,6 +7567,7 @@ But first, you need to connect your Spotify account securely using the button be
     setInput(value);
     // Persist the in-progress draft per chat (debounced inside the hook).
     chatDraft.save(value);
+    writingCorrector.typed(e.target, (e.nativeEvent as InputEvent).inputType);
   };
 
   // Insert text at the textarea caret (replacing any selection), keeping
@@ -7588,6 +7596,7 @@ But first, you need to connect your Spotify account securely using the button be
   }, [chatDraft, resizeComposerTextarea]);
 
   const handleTextareaFocus = React.useCallback(() => {
+    if (textareaRef.current) writingCorrector.prepare(textareaRef.current);
     setComposerInputFocused(true);
     resizeComposerTextarea();
     window.requestAnimationFrame(() => {
@@ -10370,7 +10379,7 @@ But first, you need to connect your Spotify account securely using the button be
     const replyTarget = queuedSend ? queuedReplyTarget(queuedSend) : replyImageTarget;
     // Normalize before trim so zero-width chars don't sneak past the
     // "is it empty?" check, and so we can warn on catastrophic pastes.
-    const normalized = normalizeChatInput(queuedSend?.msg ?? inputRef.current);
+    const normalized = normalizeChatInput(queuedSend?.msg ?? writingCorrector.finish(inputRef.current));
     if (shouldWarnUser(normalized)) {
       toast.error(tComposer("inputTooLong", { limit: MAX_CHAT_INPUT_CHARS }), { duration: 4500 })
       return
@@ -14522,7 +14531,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
             <div className="canvas-ambient chat-initial-stage flex flex-1 items-center justify-center">
               <div className="chat-composer-frame workspace-home">
                 {!useWorkspaceHeading && <WorkspaceWelcome coding={codingView} />}
-                <div className="space-y-3">
+                <div className="relative space-y-3">
+                  <p className="absolute inset-x-0 bottom-full mb-2 text-center text-xs leading-4">
+                    <WritingNotice box={textareaRef} conversation={conversationTerms} />
+                  </p>
                   <CredentialWarning text={input} />
                   {renderChatComposer()}
                 </div>
@@ -14692,7 +14704,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                       <CredentialWarning text={input} />
                       {renderChatComposer()}
                       <p className="chat-composer-disclaimer -mt-1 text-center text-[11.5px] leading-4 text-muted-foreground/60 select-none">
-                        {tChat("disclaimer")}
+                        <WritingNotice box={textareaRef} conversation={conversationTerms}>{tChat("disclaimer")}</WritingNotice>
                       </p>
                     </div>
                   </div>

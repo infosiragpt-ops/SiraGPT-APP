@@ -36,6 +36,8 @@ export type SettingsShape = {
   // GENERAL — language & region
   interfaceLanguage: string
   spokenLanguage: string
+  /** Corrects what the person types in the message box. */
+  autocorrect: boolean
   dateFormat: string
   timeZone: string
   timeFormat: "12h" | "24h"
@@ -117,6 +119,7 @@ export const DEFAULT_SETTINGS: SettingsShape = {
   density: "comfortable",
   interfaceLanguage: "es",
   spokenLanguage: "auto",
+  autocorrect: true,
   dateFormat: "DD/MM/YYYY",
   timeZone: typeof Intl !== "undefined" ? Intl.DateTimeFormat().resolvedOptions().timeZone : "UTC",
   timeFormat: "24h",
