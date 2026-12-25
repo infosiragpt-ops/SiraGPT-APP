@@ -1098,7 +1098,7 @@ test('a logo of another chat is what the new picture is made with', async () => 
   const seen = [];
   const reader = async (question) => {
     seen.push(question);
-    if (/Say which ones they mean/.test(question.system)) return '1';
+    if (/Say which ones the words you are given mean/.test(question.system)) return '1';
     return seen.length === 2 ? BRIEF : 'YES';
   };
   const { request, calls } = await harness({ source: false, before: { color: '#c0392b' }, reader, writer: writes('the model that writes without seeing').writer });
@@ -1120,7 +1120,7 @@ test('a logo of another chat is what the new picture is made with', async () => 
 });
 
 test('it goes on the picture of the chat, or is the one that changes', async () => {
-  const seen = async (question) => (/Say which ones they mean/.test(question.system) ? '1' : 'YES');
+  const seen = async (question) => (/Say which ones the words you are given mean/.test(question.system) ? '1' : 'YES');
   const onto = await harness({ before: { color: '#c0392b' }, reader: seen });
   const placed = await onto.request({ prompt: 'ponle el logo que te pasé ayer', ...chatModel });
   assert.ok(!placed.body.error, placed.body.error);
@@ -1141,6 +1141,25 @@ test('it goes on the picture of the chat, or is the one that changes', async () 
   const refused = await nowhere.request({ prompt: 'ponle el logo que te pasé ayer', ...chatModel });
   assert.match(refused.body.error, /No encontré la imagen/);
   assert.deepEqual([nowhere.calls.edit.length, nowhere.calls.generate.length], [0, 0]);
+});
+
+test('finding one and changing it works on that one, and one that has to be made is made', async () => {
+  const seen = async (question) => (/Say which ones the words you are given mean/.test(question.system) ? '1' : 'YES');
+  // The beach is in view, and the page says so.
+  const other = await harness({ before: { color: '#c0392b' }, reader: seen });
+  const turned = await other.request({ prompt: 'muéstrame el logo que te pasé y ponlo en azul', fileId: 'beach', operation: 'edit', replyToImage: true, ...chatModel });
+  assert.ok(!turned.body.error, turned.body.error);
+  assert.deepEqual(await sharp(other.calls.edit[0].imageBuffer).raw().toBuffer(), await sharp(await image('#c0392b')).raw().toBuffer());
+  assert.equal(turned.body.files[0].parentFileId, 'logo');
+  // Nowhere to be found: it is not drawn anew.
+  const none = await harness({ source: false });
+  const refused = await none.request({ prompt: 'abre la imagen del gato y quítale el sombrero', operation: 'edit', ...chatModel });
+  assert.deepEqual([refused.statusCode, refused.body.code, none.calls.generate.length], [400, 'image_source_required', 0]);
+  // «dame el logo» after talking about the one that they want.
+  const made = await harness({ source: false, before: { color: '#c0392b' }, reader: seen });
+  const fresh = await made.request({ prompt: 'dame el logo', operation: 'generate', ...chatModel });
+  assert.ok(!fresh.body.error, fresh.body.error);
+  assert.deepEqual([made.calls.generate.length, made.calls.edit.length], [1, 0]);
 });
 
 test('a picture from before that is not found is said, never replaced by another', async () => {

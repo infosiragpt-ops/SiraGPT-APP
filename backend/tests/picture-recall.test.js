@@ -58,7 +58,7 @@ test('a message says which pictures from before it speaks of, and what each one 
 test('seeing one again is not making another', () => {
   for (const text of [
     'muéstrame las imágenes de zapatillas que hicimos', 'muéstrame las zapatillas que hicimos', 'pásame otra vez el logo', 'búscame la foto de la pizarra', '¿dónde están los dibujos que hicimos?',
-    'quiero ver la foto de mi perro de la otra vez', 'pásame el logo de nuevo', 'show me the drawings we made last week',
+    'quiero ver la foto de mi perro de la otra vez', 'pásame el logo de nuevo', '¿me puedes mandar otra vez la foto de la pizarra?', 'vuelve a enviar el afiche', 'show me the drawings we made last week',
     'te acuerdas de la foto de mi perro?', '¿recuerdas el logo que hicimos?', '¿tienes el logo que te pasé?', '¿cuál fue el dibujo que hicimos primero?', 'vuelve a mostrarme la imagen',
     '¿qué imágenes hicimos la semana pasada?', '¿qué logo hicimos?', '¿qué fotos tengo guardadas?', 'what photos did I send you yesterday?', 'muéstrame el logo que te pasé y dime qué colores tiene',
   ]) assert.equal(read(text)?.show, true, text);
@@ -77,6 +77,8 @@ test('seeing one again is not making another', () => {
     'recuerdas la foto que te mandé ayer? ponla en azul': 'find | base! sent 0-2d',
     'abre la imagen del gato y quítale el fondo': 'may find | base gato',
     'dame el afiche en azul': 'may find | base afiche',
+    'pásame el logo que te mandé a vectores': 'find | base! sent logo',
+    'me pasas la foto que te mandé a dibujo': 'find | base! sent',
     'dame la foto que te mandé sin fondo': 'find | base! sent',
     'dame el afiche que hicimos con otro título': 'find | base! drawn afiche',
     'mándame el logo que hicimos en vertical': 'find | base! drawn logo,vertical',
@@ -110,7 +112,7 @@ test('any other message is left alone', () => {
     'crea un logo para mi empresa', 'diseña mi logo', 'haz un logo con la descripción que te pasé', 'dame ideas para mi logo nuevo', 'qué significa el logo de adidas',
     'muéstrame una imagen de un gato', 'muéstrame la imagen de un gato', 'búscame imágenes de gatos', 'quiero ver la imagen más grande', 'dame la imagen en PNG', 'quiero la imagen en vertical',
     'crea la portada del informe de ayer', '¿qué hicimos ayer?', 'resume el documento que te pasé', 'ahora en azul', 'explica la foto', 'necesito el afiche para el viernes',
-    'mándame la imagen por correo', 'dame la invitación en Word', '¿cuál es la imagen correcta?', '¿tienes el logo de adidas?', '¿qué dibujo me recomiendas?', '¿qué fotos tengo que llevar para el pasaporte?', 'dame la imagen sin fondo', 'mi mascota está enferma', 'mi personaje favorito es Batman', 'cuéntame un chiste del lunes', '', 'el que te mandé ayer',
+    'mándame la imagen por correo', 'dame la invitación en Word', '¿cuál es la imagen correcta?', '¿tienes el logo de adidas?', '¿qué dibujo me recomiendas?', '¿qué fotos tengo que llevar para el pasaporte?', 'dame la imagen sin fondo', 'pasa esta caricatura a foto real', 'pasa la foto a blanco y negro', 'manda la imagen a mi correo', 'pásame esta foto a dibujo', 'mi mascota está enferma', 'mi personaje favorito es Batman', 'cuéntame un chiste del lunes', '', 'el que te mandé ayer',
     'explica el algoritmo que hicimos', 'muéstrame el informe de zapatillas que hicimos', 'mejora el ensayo que hicimos', 'cambia el título del informe que te pasé', 'dame el resumen que hiciste',
     'la imagen quedó bien, la hicimos ayer',
   ]) assert.equal(read(text), null, text);

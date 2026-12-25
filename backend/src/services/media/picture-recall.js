@@ -101,9 +101,11 @@ const THE_PICTURE_RE = all(THE_PICTURE);
 // «crea la portada del informe de ayer» makes one.
 const CREATES_IT_RE = new RegExp(`\\b(?:(?:cre|gener|disen|dibuj|elabor|prepar)(?:a|ar|es|ame)|ha(?:z|zme|cer|gas)|make|create|generate|design|draw)(?: me| us)? ${THE} (?:[a-z]+ )?${PICTURE}\\b`);
 const LEAD = '(?:(?:hola|oye|por favor|porfa(?:vor)?|ahora|ya|y|sira|please|hey|can you|could you|me|puedes|podrias|quiero que|necesito que|vuelve(?:me)? a|volver a|vuelvas a) )*';
-const SHOW = '(?:(?:muestr|mostr|ensen|pas|mand|envi|reenvi|recuper)(?:a|ar|as|es)(?:me|nos)?|dame|danos|tra(?:e|er|igas)(?:me|nos)?|bus(?:ca|car|ques)(?:me|nos)?|enc(?:ue|o)ntr(?:a|ar|es)(?:me|nos)?|abr(?:e|ir|as)(?:me|nos)?|(?:quiero|necesito|quisiera) (?:volver a )?ver|donde (?:esta|estan|quedo|quedaron)|te ac(?:ue|o)rdas de|rec(?:ue|o)rdas|(?:show|send|get) me|find(?: me)?|open|where (?:is|are)|bring back|(?:do you )?remember)';
+// «pásame la foto», «me pasas la foto»; «pasa la foto a blanco y negro» turns it into something.
+const SHOW = '(?:(?:muestr|mostr|ensen|reenvi|recuper)(?:a|ar|as|es)(?:me|nos)?|(?:pas|mand|envi)(?:a|ar|as|es)(?:me|nos)|(?<=\\b(?:me|nos|a) (?:puedes |podrias )?)(?:pas|mand|envi)(?:a|ar|as|es)|dame|danos|tra(?:e|er|igas)(?:me|nos)?|bus(?:ca|car|ques)(?:me|nos)?|enc(?:ue|o)ntr(?:a|ar|es)(?:me|nos)?|abr(?:e|ir|as)(?:me|nos)?|(?:quiero|necesito|quisiera) (?:volver a )?ver|donde (?:esta|estan|quedo|quedaron)|te ac(?:ue|o)rdas de|rec(?:ue|o)rdas|(?:show|send|get) me|find(?: me)?|open|where (?:is|are)|bring back|(?:do you )?remember)';
 const SHOW_RE = new RegExp(`^${LEAD}${SHOW}(?: (?:otra vez|de nuevo|todas|todos|again|all))* (?=${THE} )`);
-const OPENS_PICTURE_RE = new RegExp(`^${THE_ONE.slice(2)}`);
+// «esta foto» is in view.
+const OPENS_PICTURE_RE = new RegExp(`^(?!(?:est[aeo]s?|this|these) )${THE_ONE.slice(2)}`);
 // «dame el afiche» may be the one they are still talking about making; «busca el afiche» or «pásame otra vez el afiche» is not.
 const FROM_BEFORE_RE = /\b(?:otra vez|de nuevo|nuevamente|again|vuelve(?:me)? a|volver a|vuelvas a|reenvi[a-z]*|recuper[a-z]*|bus(?:ca|que)[a-z]*|enc(?:ue|o)ntr[a-z]*|donde|ac(?:ue|o)rdas|rec(?:ue|o)rdas|find|where|bring back|remember)\b/;
 // «¿cuál era el logo que te pasé?», «¿tienes la foto que te mandé?»; not «¿cuál es la imagen correcta?».
@@ -223,7 +225,8 @@ function recalledPictures(text, now = new Date()) {
   const opens = shows && !first && !formatted && said.slice(wanted).match(OPENS_PICTURE_RE);
   const finds = Boolean(first || (opens && (found.length || !NEW_ONE_RE.test(said.slice(wanted)))));
   const known = finds && (found.length > 0 || said !== asked || FROM_BEFORE_RE.test(said));
-  const more = finds && (formatted || MORE_RE.test(said.slice(first ? first.end : wanted + opens[0].length)));
+  const then = finds ? said.slice(first ? first.end : wanted + opens[0].length) : '';
+  const more = finds && (formatted || /^ (?:a|to|into) /.test(then) || MORE_RE.test(then));
   if (!creates) {
     add(MINE_RE, { own: true });
     add(NAMED_RE, { own: true });

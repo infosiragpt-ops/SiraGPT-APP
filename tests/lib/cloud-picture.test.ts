@@ -43,7 +43,7 @@ describe("the picture that a message asks for", () => {
 
     // «mejora la foto que te mandé ayer», in a new chat: the server finds it.
     const before = pictureFor("mejora la foto que te mandé ayer", { kind: "edit", pictureId: null }, nothingSent)
-    expect(before.request).toEqual({ prompt: "mejora la foto que te mandé ayer" })
+    expect(before.request).toEqual({ prompt: "mejora la foto que te mandé ayer", operation: "edit" })
     expect(before.sourceUrl).toBeUndefined()
 
     const replied = { fileId: "photo", operation: "edit" as const, replyToImage: true, aspectRatio: "3:2" }
