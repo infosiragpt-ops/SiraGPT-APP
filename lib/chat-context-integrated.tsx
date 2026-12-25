@@ -11,7 +11,7 @@ import { createContext, useContext, useState, useCallback, useEffect, useMemo, u
 import { useAuth } from "./auth-context-integrated"
 import { createUploadNavigation, type UploadSignal } from "@/hooks/use-composer-uploads"
 import { authSessionSignal } from "./authenticated-fetch"
-import { apiClient, type AIUsagePayload, type ClarifyOptionsPayload, type PersistedTurnRead, type PictureIntent, type RequestBriefPayload } from "./api"
+import { apiClient, type AIUsagePayload, type ClarifyOptionsPayload, type LiveTurn, type PersistedTurnRead, type PictureIntent, type RequestBriefPayload } from "./api"
 import { resolveVideoReferenceUrls } from "./chat/video-references"
 import { pollPersistedAssistantTurn, shouldRecoverPersistedGenerate } from "./recover-persisted-turn"
 import { appendActivity, finalizeActivity, type ActivityEvent, type ActivityStep } from "./chat/activity-log"
@@ -781,6 +781,8 @@ interface AddMessageOptions {
   idempotencyKey?: string
   /** The durable composer queue owns replay and manual review for this turn. */
   fromComposerQueue?: boolean
+  /** Its answer is already being written: show it from the start. Nothing is sent. */
+  follow?: LiveTurn
   streamId?: string
   reusePending?: boolean
   /** UI-only IDs for the pair already displayed by this composer. */
@@ -1588,7 +1590,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         (options?.requestEnvelope && !canReplayComposerRequest(owner, options.requestEnvelope))) {
         throw new Error("Cambiaron los permisos o el modo rápido. Revisa el mensaje antes de volver a enviarlo.")
       }
-      if (chatType === 'text' && !isActiveCatalogSelection(selectedModel, availableModels)) {
+      const follow = options?.follow
+      if (!follow && chatType === 'text' && !isActiveCatalogSelection(selectedModel, availableModels)) {
         toast.error('No hay modelos activos. Activa uno desde Administración e inténtalo de nuevo.');
         return false;
       }
@@ -1599,7 +1602,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         .map(resolveAttachmentId)
         .filter((id): id is string => Boolean(id));
       const conversationForRouting = activeChat.messages || [];
-      const historicalDocumentFileIds = !options?.reusePending && !options?.documentRevision && !options?.researchArtifact && !options?.answerOnly && !options?.codingWorkspace && normalizedFileIds.length === 0 && shouldUseExistingDocumentFileContext(content, conversationForRouting)
+      const historicalDocumentFileIds = !follow && !options?.reusePending && !options?.documentRevision && !options?.researchArtifact && !options?.answerOnly && !options?.codingWorkspace && normalizedFileIds.length === 0 && shouldUseExistingDocumentFileContext(content, conversationForRouting)
         ? collectRecentDocumentContextIds(conversationForRouting)
         : [];
       const requestFileIds = normalizedFileIds.length > 0 ? normalizedFileIds : historicalDocumentFileIds;
@@ -1612,7 +1615,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       // instead of replacing the durable draft with a fresh stream identity.
       // One written with a model that is no longer active leaves with the picker's.
       const written = options?.model && isActiveCatalogSelection(options.model, availableModels) ? options : null;
-      const catalogModel = resolveCatalogModel(written?.model || selectedModel, availableModels, selectProvider);
+      const catalogModel = follow ? { name: follow.request.model, provider: follow.request.provider, replaced: false }
+        : resolveCatalogModel(written?.model || selectedModel, availableModels, selectProvider);
       const pickerBadge = resolvePickerBadgeSource(catalogModel.name, availableModels, catalogModel.provider);
       if (catalogModel.replaced) {
         setSelectedModel(catalogModel.name);
@@ -1622,7 +1626,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       const requestedIdempotencyKey = typeof options?.idempotencyKey === 'string'
         ? options.idempotencyKey.trim()
         : '';
-      const fromComposerQueue = options?.fromComposerQueue === true
+      // An answer that is followed was sent too: it only reconnects or reads the history.
+      const fromComposerQueue = options?.fromComposerQueue === true || Boolean(follow)
       if (fromComposerQueue && !requestedIdempotencyKey) return false
       const optimisticTurn = options?.optimisticTurn
       if (optimisticTurn && (!skipUserMessage || options?.reusePending || !requestedIdempotencyKey ||
@@ -1636,7 +1641,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         ? options.streamId.trim()
         : safeUUID();
       const lightweightTurn = isLightweightConversationalPrompt(content)
-      const requestEnvelope: PendingAIRequestEnvelope = options?.requestEnvelope
+      const requestEnvelope: PendingAIRequestEnvelope = follow ? follow.request : options?.requestEnvelope
         ? { ...options.requestEnvelope }
         : {
             provider: catalogModel.provider,
@@ -1736,8 +1741,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         // draft. It must remain available for an explicit history check.
         markTurnTerminal(activeChat.id, turnIdempotencyKey, pendingVersion, 'turn_accepted')
       }
-      // Remove a second draft left by an older tab, never the queue entry.
-      if (fromComposerQueue) clearThisPendingTurn()
+      // Remove a second draft left by an older tab, never the queue entry. That
+      // of a followed answer stays until the answer is here.
+      if (fromComposerQueue && !follow) clearThisPendingTurn()
       const turnMetadata = JSON.stringify({
         ...(requestEnvelope.codeReviewProjectId ? { source: "coding.quote" } : {}),
         ...(requestEnvelope.readingExcerpts ? { source: "reader.quotes" } : {}),
@@ -1751,9 +1757,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       // A new turn in this chat: older drafts of the chat are never replayed
       // after it (that would answer an old prompt out of order). Replays of
       // this very turn (reusePending) keep the others as they are.
-      if (!options?.reusePending) {
+      if (!options?.reusePending && !follow) {
         supersedeOtherTurns(activeChat.id, turnIdempotencyKey, pendingOwnerId);
       }
+      const startedAt = Date.now() - (follow?.elapsedMs ?? 0)
 
       // STEP 1: User ka message UI mein dikhayein (agar already nahi dikhaya gaya)
       if (!skipUserMessage) {
@@ -1762,7 +1769,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           chatId: activeChat.id,
           role: 'USER',
           content,
-          timestamp: new Date().toISOString(),
+          timestamp: new Date(startedAt).toISOString(),
           files: displayFiles.length ? displayFiles : undefined,
           metadata: turnMetadata,
         };
@@ -1782,7 +1789,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       // chats start in the same millisecond (e.g. a queue-drain burst), and the
       // reasoning/agent-trace SSE handlers patch by message id — a collision
       // rendered chat A's thinking trace + tool timeline inside chat B.
-      const existingTurn = options?.reusePending
+      const existingTurn = options?.reusePending || follow
         ? findPendingTurnMatch(activeChat.messages || [], {
             idempotencyKey: turnIdempotencyKey,
           })
@@ -1805,11 +1812,11 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             chatId: activeChat.id,
             role: 'ASSISTANT',
             content: '',
-            timestamp: new Date().toISOString(),
+            timestamp: new Date(startedAt).toISOString(),
             metadata: turnMetadata,
             model: pickerBadge,
             activityLog: [],
-            thinkingStartedAt: Date.now(),
+            thinkingStartedAt: startedAt,
           };
       const reuseAssistantPlaceholder = Boolean(existingPlaceholder);
       // Match the placeholder that the composer already painted, including
@@ -2081,7 +2088,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           throwIfTurnCancelled();
           chatRequests.current.add(controller)
           await apiClient.generateAIStream(
-            buildPendingGeneratePayload({
+            follow ? follow.request : buildPendingGeneratePayload({
               pending: retryablePending,
               fallbackEnvelope: activeRequestEnvelope,
               prompt: content,
@@ -2133,7 +2140,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                   turnReview: reviewForFailure('unconfirmed', undefined, receipt) })
                 return
               }
-              clearThisPendingTurn();
+              if (terminalSucceeded || !follow) clearThisPendingTurn();
               if (terminalSucceeded) bg.complete(activeChat.id, controller);
               // Fold final partial into chats list so a background-finished
               // chat is fully readable when the user re-opens it.
@@ -2277,6 +2284,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             },
             controller.signal, // Pass the abort signal
             {
+              follow,
               fromComposerQueue,
               queuedOwnerId: fromComposerQueue ? pendingOwnerId : undefined,
               onTurnAccepted: rememberAcceptance,
@@ -2520,6 +2528,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [currentChat, user, isAuthenticated, selectedModel, selectedEffort, selectProvider, availableModels, uploadedFiles, chatType, markChatStreaming, markChatIdle, markStreamStopped, replaceStreamContent, syncCompletedTurn, traceTarget]
   );
+
+  const addMessageRef = useRef(addMessage)
+  addMessageRef.current = addMessage
 
   const retrySignalRef = useRef<AbortSignal | null>(null)
   const retryPendingMessage = useCallback(async (msg: PendingMessage): Promise<PendingRetryResult> => {
@@ -3016,7 +3027,13 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         })
         const draft = unresolved.find(row => row.idempotencyKey === parseMessageMetadata(last?.metadata).idempotencyKey)
           ?? unresolved.at(-1)
-        if (draft && owner) {
+        // An answer that began in another page, or before this one was reloaded,
+        // is still being written: show it, with its question.
+        const live = response.live as LiveTurn | undefined
+        const liveKey = live?.request.idempotencyKey
+        const follows = !!live && !!liveKey && focused() && chat.userId === owner && !streamControllersRef.current.has(chatId) &&
+          !msgs.some((row: Message) => row.role === "ASSISTANT" && parseMessageMetadata(row.metadata).idempotencyKey === liveKey)
+        if (draft && owner && !follows) {
           // A closing toast can still receive a click. Bind both actions
           // and dismissal to one visit, even across A → B → A navigation.
           const id = `pending-reply-${JSON.stringify([owner, chatId])}-${++noticeSerial.current}`
@@ -3054,7 +3071,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             } },
           })
         }
-        if (lastIsLonelyUser) {
+        if (lastIsLonelyUser && !follows) {
           const accepted = draft && receiptFor(draft)
           const pollBg = async (attempt = 1) => {
             if (!focused() || currentChatRef.current?.id !== chatId) return
@@ -3097,6 +3114,17 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         }
         if (onReady && chat.userId === owner && !chat.deletedAt && focused() && latestSelectedChatIdRef.current === chatId) {
           onReady(() => focused() && latestSelectedChatIdRef.current === chatId)
+        }
+        if (follows) {
+          const local = currentChatRef.current?.id === chatId ? currentChatRef.current
+            : chatsRef.current.find(item => item?.id === chatId)
+          // Regenerating removed the old answer and kept the question.
+          const again = live.request.regenerate === true
+          const shown: Chat = again || !local ? chat : mergeChatPreservingUserMessages(chat, local)
+          setCurrentChat(prev => prev?.id === chatId ? shown : prev)
+          void addMessageRef.current(live.request.prompt, parseMessageFiles(live.files), shown,
+            again || findPendingTurnMatch(shown.messages, { idempotencyKey: liveKey }).userIndex >= 0, "text",
+            { follow: live, idempotencyKey: liveKey, streamId: live.request.streamId, preserveComposerAttachments: true })
         }
       } catch (error) {
         if (reads.get(chatId) !== visit || !focused()) return

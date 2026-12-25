@@ -98,14 +98,14 @@ test('explicit resume is fail-closed when the record is absent or the store fail
 test('active high-water frames replay before follower subscription without advancing durable cursor', () => {
   const captureStart = source.indexOf('// ─── SSE resume capture + replay');
   const capture = source.slice(captureStart);
-  assert.match(capture, /frames: \[\]/);
+  assert.match(source, /frames: \[\]/);
   assert.match(capture, /activeResume\.frames\.push\(\{[\s\S]*position:/);
   assert.match(capture, /nextPosition <= streamResume\.DEFAULT_MAX_CHUNKS/);
   assert.match(capture, /type: 'stream_resume_degraded'/);
   assert.match(source, /activeResume && Array\.isArray\(activeResume\.frames\)/);
   assert.ok(
     source.indexOf('activeResume && Array.isArray(activeResume.frames)')
-      < source.indexOf('activeResume.subscribers.add(res)'),
+      < source.lastIndexOf('    subscribe();'),
   );
   assert.match(source, /X-Stream-Cursor', `\$\{resumeSession\.streamId\}:\$\{resumeSession\.record\.chunks\.length\}`/);
 });
@@ -120,8 +120,8 @@ test('an intact socket keeps its live tail, but a reconnect never receives a sup
     return source.slice(from, to);
   };
   const wrap = compileFunction(section('// Wrap res.write to capture future content frames', '\n      }\n\n      turnStop.guard(res);'),
-    ['res', 'streamResume', 'sid', 'activeResume', 'broadcast', 'stoppedTurn', 'require']);
-  const attach = compileFunction('const getReplay = false;\n' +
+    ['res', 'streamResume', 'sid', 'activeResume', 'stoppedTurn', 'require']);
+  const attach = compileFunction('const getReplay = false, arrives = false;\n' +
     section('const activeResume = activeResumeStreams.get(resumeSession.streamId);', '\n}\n\n// A read never enters generate admission'),
     ['streamResume', 'res', 'resumeSession', 'activeResumeStreams', 'setSseHeaders', 'codingWorkspaceService',
       'chatId', 'codingAccess', 'inclusiveReplayStartFromRing', 'resumeReplayPosition']);
@@ -134,7 +134,7 @@ test('an intact socket keeps its live tail, but a reconnect never receives a sup
   const output = [];
   const socket = { write: frame => output.push(frame) };
   const active = { nextPosition: cap - 1, frames: [], subscribers: new Set(), resumeDegraded: false };
-  wrap(socket, streamResume, sid, active, () => {}, false, () => ({}));
+  wrap(socket, streamResume, sid, active, false, () => ({}));
   const reconnect = (record, owner) => {
     const frames = [];
     const res = { write: frame => frames.push(frame), end: () => {}, once: () => {} };

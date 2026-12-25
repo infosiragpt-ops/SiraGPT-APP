@@ -1465,6 +1465,7 @@ export function AppSidebar() {
   const isOnGPTsPage = activePathname.startsWith('/gpts')
   const isOnProjectsPage = activePathname.startsWith('/projects')
   return (
+    <>
     <Sidebar role="navigation" aria-label={common("sidebarMenu")} className="w-[--sidebar-width] border-r border-border/40 bg-sidebar" collapsible="icon">
       <SidebarHeader
         className={cn(
@@ -2688,7 +2689,10 @@ export function AppSidebar() {
           more={hasMoreChats && pagination && loadMoreChats
             ? { busy: isLoadingChats || isLoadingMore, load: loadMoreChats } : undefined}
           restoreFocus={() => workTrigger.current?.focus()} openChat={handleChatClick} />}
+    </Sidebar>
 
+      {/* Outside the menu, which a phone draws only while it is open: the chat
+          opens these too («+ → Skills», the menu of its title). */}
       {/* Chat Search Dialog */}
       <ChatSearchDialog
         open={searchOpen}
@@ -2906,6 +2910,6 @@ export function AppSidebar() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </Sidebar>
+    </>
   )
 }

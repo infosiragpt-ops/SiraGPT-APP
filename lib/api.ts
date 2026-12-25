@@ -1,5 +1,5 @@
 // Frontend API client for backend integration
-import { readGenerateReplay, replayPosition, type GenerateReplay } from "./generate-replay"
+import { generateReplay, readGenerateReplay, replayPosition, type GenerateReplay } from "./generate-replay"
 import { fetchResumeHeaders, freshGenerateHeaders, clampDeepSeekModel } from "./sse-client"
 import {
   GENERATE_STREAM_CONNECT_MS,
@@ -1188,7 +1188,21 @@ export type PersistedTurnRead = {
   defer?: (commit: () => boolean) => void
 }
 
+/** An answer that the server is writing now, as GET /chats/:id tells it to a page that was not there. */
+export type LiveTurn = {
+  /** What its page asked for, word for word. */
+  request: GenerateStreamRequest & { idempotencyKey: string; chatId: string }
+  /** The files of its question. */
+  files?: unknown
+  /** The start of its stream. */
+  cursor: string
+  replay: "get" | "post"
+  elapsedMs: number
+}
+
 type AIStreamOptions = {
+  /** Show an answer that is already being written, from its start. Nothing is asked again. */
+  follow?: Pick<LiveTurn, "cursor" | "replay">
   /** The composer owns this send. Only its authenticated cursor may reconnect. */
   fromComposerQueue?: boolean
   /** Local-only scope for an authenticated degraded-stream history read. */
@@ -2893,8 +2907,12 @@ class ApiClient {
     const MAX_CONNECT_ATTEMPTS = 5;
     let hasDeliveredAnyContent = false;
     let hasAgentActivity = false;
-    let resumeOnly = false;
-    let replay: GenerateReplay | null = null;
+    const follow = options.follow;
+    let resumeOnly = Boolean(follow);
+    let replay: GenerateReplay | null = follow?.replay === 'get'
+      ? generateReplay(url, data.chatId, generateCursorOwner(follow.cursor) ?? '') : null;
+    // Until its server answers once, this page has none of the steps so far.
+    let arriving = Boolean(follow);
     let liveTailOnly = false;
     const requireExistingStream = () => {
       if (resumeOnly) return;
@@ -2906,7 +2924,7 @@ class ApiClient {
     // turn's stream on a reconnect replays only its [DONE] and closes this
     // turn contentless. This turn's cursor comes from the response headers
     // and `id:` frames below.
-    let lastEventId: string | null = null;
+    let lastEventId: string | null = follow?.cursor ?? null;
     // The server deliberately replays the last received position inclusively.
     // Count positions within this turn, never words. Equal adjacent tokens are
     // valid and the server stops assigning ids beyond its bounded replay ring.
@@ -3185,7 +3203,7 @@ class ApiClient {
         // No fresh POST after the first tool/permission frame, even on
         // "free" retries that did not consume the first attempt.
         if ((hasAgentActivity && !extraHeaders['Last-Event-ID']) || (resumeOnly && !resumeOwner)
-          || (replayRequest && replayPosition(replayRequest.owner, lastEventId) == null)) {
+          || (replayRequest ? replayPosition(replayRequest.owner, lastEventId) == null : follow?.replay === 'get')) {
           deliverStreamError(generateError('transport'));
           return;
         }
@@ -3193,6 +3211,7 @@ class ApiClient {
         // or follow this exact stream. Even a free retry must carry its cursor.
         if (options.fromComposerQueue) resumeOnly = true;
         for (const [key, value] of Object.entries(extraHeaders)) requestHeaders.set(key, value);
+        if (arriving) requestHeaders.set('X-Stream-View', 'arrive');
         const connectStartedAt = Date.now();
         let response: Response;
         try {
@@ -3248,6 +3267,7 @@ class ApiClient {
         }
 
         if (signal?.aborted) throw new Error('Request aborted');
+        arriving = false;
 
         // Surface a silent paid→free model fallback (header set by the
         // backend chargeCredits middleware) before we start streaming tokens.

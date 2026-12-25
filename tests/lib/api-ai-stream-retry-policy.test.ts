@@ -705,6 +705,73 @@ describe('generateAIStream retry policy', () => {
       expectReplayOnly([])
     })
 
+    // A page that opens the chat while its answer is being written.
+    const sent = { ...turn, prompt: 'hola', streamId: 'stream-policy' }
+    const story = (text: string, position: number) => 'data: {"type":"tool_call_start","seq":1,"id":"one","blockIndex":1,"name":"web_search"}\n\n' +
+      'id: ' + owner + ':' + position + '\ndata: ' + JSON.stringify({ replace: true, content: text }) + '\n\n'
+    const views = () => generateCalls().map(([, init]) => {
+      const headers = new Headers(init.headers)
+      return [init.method, headers.get('X-Stream-View'), headers.get('Last-Event-ID')]
+    })
+
+    it('arrives at an answer in progress from its start and asks nothing again', async () => {
+      const onAgentEvent = vi.fn()
+      const onReplace = vi.fn()
+      mockFetch.mockResolvedValueOnce(replay(story('haha', 2), 2))
+        .mockResolvedValueOnce(replay(token(3) + done, 3))
+      const { chunks, onClose, onError } = await run({
+        follow: { cursor: owner + ':0', replay: 'get' }, onAgentEvent, onReplace,
+      }, sent)
+      expect(onAgentEvent).toHaveBeenCalledOnce()
+      expect(onReplace.mock.calls.map(([text]) => text)).toEqual(['haha'])
+      expect(chunks.join('')).toBe('ha')
+      expect(onError).not.toHaveBeenCalled()
+      expect(onClose).toHaveBeenCalledOnce()
+      // Only the first read asks for everything so far.
+      expect(views()).toEqual([['GET', 'arrive', owner + ':0'], ['GET', null, owner + ':2']])
+      for (const [url, init] of generateCalls()) {
+        expect(String(url)).toMatch(/\/ai\/generate\/replay\?chatId=chat_0-9$/)
+        expect(init.body).toBeUndefined()
+      }
+    })
+
+    it('asks for everything again while no answer has come from the server', async () => {
+      mockFetch.mockRejectedValueOnce(new TypeError('socket closed'))
+        .mockResolvedValueOnce(replay(story('haha', 2) + done, 2))
+      const { onClose, onError } = await run({ follow: { cursor: owner + ':0', replay: 'get' }, onReplace: vi.fn() }, sent)
+      expect(onError).not.toHaveBeenCalled()
+      expect(onClose).toHaveBeenCalledOnce()
+      expect(views()).toEqual([['GET', 'arrive', owner + ':0'], ['GET', 'arrive', owner + ':0']])
+    })
+
+    it('arrives at an answer of Coding with the request of its own page', async () => {
+      const request = { ...sent, codexProjectId: 'project-a' }
+      const body = story('haha', 2)
+      mockFetch.mockResolvedValueOnce({ ...replay(body + done, 2), headers: new Headers({
+        'Content-Type': 'text/event-stream', 'X-Stream-Id': owner, 'X-Stream-Cursor': owner + ':2',
+      }) })
+      const { onClose, onError } = await run({ follow: { cursor: owner + ':0', replay: 'post' }, onReplace: vi.fn() }, request)
+      expect(onError).not.toHaveBeenCalled()
+      expect(onClose).toHaveBeenCalledOnce()
+      expect(views()).toEqual([['POST', 'arrive', owner + ':0']])
+      expect(JSON.parse(generateCalls()[0][1].body)).toMatchObject(request)
+    })
+
+    it.each([
+      ['its server no longer knows it', { cursor: owner + ':0', replay: 'get' }, 1],
+      ['its server no longer knows it in Coding', { cursor: owner + ':0', replay: 'post' }, 1],
+      ['the start of the stream is not readable', { cursor: 'other:0', replay: 'get' }, 0],
+      ['the start of the stream is missing', { cursor: '', replay: 'post' }, 0],
+    ])('never sends the question when %s', async (_name, follow, requests) => {
+      mockFetch.mockResolvedValueOnce(jsonError(404, {})).mockResolvedValue(sseResponse('duplicada'))
+      const { chunks, onClose, onError } = await run({ follow }, sent)
+      expect(chunks).toEqual([])
+      expect(onClose).not.toHaveBeenCalled()
+      expect(onError).toHaveBeenCalledOnce()
+      expect(generateCalls()).toHaveLength(requests)
+      for (const [, , cursor] of views()) expect(cursor).toBe(owner + ':0')
+    })
+
     it('never carries a replay into another account', async () => {
       mockFetch.mockResolvedValueOnce(replay('')).mockResolvedValue(replay(token(1) + done, 1))
       const paint = vi.fn()

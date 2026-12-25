@@ -3216,6 +3216,20 @@ que eligió el usuario. No se copió su código fuente ni su interfaz. Guía com
 - Tests: `backend/tests/coding-engine-{parts,gateway,process,turn}.test.js` (sin el paquete) y
   `backend/engines/opencode/test/` (el motor real, trabajo «Coding engine» de CI).
 
+## Una respuesta en marcha se ve desde cualquier página (added 2026-12-25)
+
+La respuesta ya seguía sin la página; al recargar o abrir el chat en otro aparato solo se veía un aviso.
+- **Servidor**: `ai/live-turns.js` guarda en memoria, por persona y chat, el pedido, los pasos y el texto de cada respuesta
+  en curso (`openLiveTurn` / `findLiveTurn`); `res.write` de `/generate` lo anota aunque su página se haya ido.
+  `GET /api/chats/:id` la devuelve en `live`, con los archivos de la pregunta.
+- **Página**: `selectChat` la muestra con `addMessage({ follow: live })`: sigue el stream desde el principio
+  (`X-Stream-View: arrive` en `GET /generate/replay`, o en el POST con cursor en Coding), con Detener, y nunca vuelve a pedirla.
+- **Respuestas de más de 30 s**: el stream se cerraba sin `[DONE]` y la página se reconectaba. El cierre va una sola vez, al final.
+- Los diálogos del menú (Ajustes, búsqueda, carpetas) están fuera de `<Sidebar>`: en un teléfono con el menú cerrado no se abrían.
+- Un reinicio del servidor pierde la respuesta en marcha.
+- Tests: `backend/tests/ai-generate-live-http.test.js`, `e2e/chat-direct-receipt.spec.ts` (en el CI),
+  `tests/lib/api-ai-stream-retry-policy.test.ts`.
+
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP
 - Remoto: `origin`

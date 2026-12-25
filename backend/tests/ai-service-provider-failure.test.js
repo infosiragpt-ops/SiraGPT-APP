@@ -77,6 +77,7 @@ async function runGenerate({
   modelLabel = undefined,
   files = undefined,
   signal = undefined,
+  gone = false,
 }) {
   const service = require('../src/services/ai-service');
   const originalGetClient = service.getClient;
@@ -108,7 +109,8 @@ async function runGenerate({
       model,
       client: primary,
       messages: [{ role: 'user', content: '¿Cuánto es 2 + 2?' }],
-      res: { write: (chunk) => { frames.push(String(chunk)); return true; } },
+      // The chat route ignores a socket that is gone and keeps its writer.
+      res: { write: (chunk) => { frames.push(String(chunk)); return true; }, ...(gone && { destroyed: true, _siraRawWrite() {} }) },
       qualityGuard: false,
       skipDoneSentinel: true,
       onModelFailover: (info) => failovers.push(info),
@@ -717,4 +719,11 @@ test('internal request behind an OPEN breaker fails over saying the provider is 
   assert.equal(r.failovers[0].reason, 'breaker');
   assert.equal(billing.isOutOfCredit('xAI'), false);
   assert.equal(keyHealth.isRejected('xai', 'xai-test-key'), false);
+});
+
+test('an answer whose page is gone goes on being written, for the pages that show it', async () => {
+  const r = await runGenerate({ gone: true, primaryCreate: async () => streamOf('2 + 2 = 4.') });
+  assert.equal(r.out, '2 + 2 = 4.');
+  const written = [...r.frames.matchAll(/^data: (\{.*\})$/gm)].map(([, frame]) => JSON.parse(frame));
+  assert.equal(written.map(frame => frame.type === 'text_delta' ? frame.content : '').join(''), '2 + 2 = 4.');
 });

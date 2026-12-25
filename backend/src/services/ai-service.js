@@ -98,7 +98,9 @@ const OPENAI_HTTP_TIMEOUT_MS = (() => {
  * large HTML artifacts, etc.) and trade latency for memory.
  */
 function writeWithBackpressure(res, frame) {
-    if (!res || res.writableEnded || res.destroyed) return Promise.resolve(false);
+    // With its own page gone an answer still writes (its route ignores that
+    // socket): other pages may be showing it.
+    if (!res || res.writableEnded || (res.destroyed && !res._siraRawWrite)) return Promise.resolve(false);
     let ok;
     try { ok = res.write(frame); }
     catch { return Promise.resolve(false); }

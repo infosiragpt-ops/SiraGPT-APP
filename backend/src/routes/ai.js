@@ -117,6 +117,7 @@ const {
 } = require('../services/visible-model-catalog');
 const { sortFalVideoModels } = require('../services/fal-video-model-catalog');
 const streamResume = require('../services/ai/stream-resume');
+const { openLiveTurn } = require('../services/ai/live-turns');
 const { createTurnStop, STOPPED_FRAME } = require('../services/ai/turn-stop');
 const promptInjectionDetector = require('../services/ai/prompt-injection-detector');
 const { publicWebTurnDedupe } = require('../services/ai/public-web-turn-dedupe');
@@ -2451,8 +2452,9 @@ function setPostResumeHeaders(res, resumeSession) {
 
 // Both protocols subscribe to an existing owner or read its terminal snapshot.
 // There must be no await between reading the live tail and attaching the socket.
+// `arrives`: a page that opens the chat now, with nothing of this answer yet.
 function attachResumeFollower(res, resumeSession, resumeReplayPosition, {
-  chatId, codingWorkspaceService, codingAccess, getReplay = false,
+  chatId, codingWorkspaceService, codingAccess, getReplay = false, arrives = false,
 }) {
   const activeResume = activeResumeStreams.get(resumeSession.streamId);
   const record = resumeSession.record || { chunks: [], complete: false, error: null };
@@ -2472,6 +2474,18 @@ function attachResumeFollower(res, resumeSession, resumeReplayPosition, {
   }
   setSseHeaders(res);
   if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  const subscribe = () => {
+    activeResume.subscribers.add(res);
+    // The pings of the first page end with it. A silent tool must not look
+    // like a cut to the pages that are still here.
+    const pings = startGenerateSseHeartbeat(res, { intervalMs: 5000 });
+    res.once('close', () => { activeResume.subscribers.delete(res); pings.stop(); });
+  };
+  if (arrives && activeResume?.live) {
+    res.write(activeResume.live.story(`${resumeSession.streamId}:${activeResume.nextPosition}`));
+    subscribe();
+    return;
+  }
   // A lost tail could contain a correction. Never send the stale
   // prefix, attach late, or present it as a completed answer.
   if (streamResume.isReplayDegraded(record, activeResume)) {
@@ -2515,8 +2529,7 @@ function attachResumeFollower(res, resumeSession, resumeReplayPosition, {
   }
 
   if (activeResume) {
-    activeResume.subscribers.add(res);
-    res.once('close', () => activeResume.subscribers.delete(res));
+    subscribe();
   } else if (record.error) {
     res.write(`data: ${JSON.stringify({ type: 'error', error: record.error, code: record.errorCode })}\n\n`);
     res.write('event: close\ndata: end\n\n');
@@ -2583,7 +2596,7 @@ router.get(
       if (session.record.getReplayCreatedAt !== context) {
         return res.status(403).json({ error: 'stream_resume_forbidden' });
       }
-      return attachResumeFollower(res, session, parsed.position, { chatId, getReplay: true });
+      return attachResumeFollower(res, session, parsed.position, { chatId, getReplay: true, arrives: req.get('X-Stream-View') === 'arrive' });
     } catch {
       if (res.headersSent) return res.end();
       return res.status(503).json({ error: 'stream_resume_unavailable' });
@@ -2645,6 +2658,7 @@ router.post(
     controller.__requestKey = typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : '';
     const generateLog = createGenerateLogger({ logger: req.log });
     const { streamId } = req.body;
+    const sentRequest = { ...req.body }; // the guards below change the body
     const __lastEventIdHeader = req.get && req.get('Last-Event-ID');
     let __lastEventIdCookie = null;
     try {
@@ -3639,7 +3653,7 @@ router.post(
           if (shouldAttachToExisting) {
             setPostResumeHeaders(res, resumeSession);
             return attachResumeFollower(res, resumeSession, resumeReplayPosition, {
-              chatId, codingWorkspaceService, codingAccess,
+              chatId, codingWorkspaceService, codingAccess, arrives: req.get('X-Stream-View') === 'arrive',
             });
           }
         }
@@ -3785,12 +3799,32 @@ router.post(
 
           // Register before enrichment/model dispatch so a reconnect that
           // arrives during the slow pre-token phase attaches to this run.
-          activeResumeStreams.set(resumeSession.streamId, {
+          const activeResume = {
             subscribers: new Set(),
             frames: [],
             resumeDegraded: false,
             nextPosition: resumeSession.record.chunks.length,
-          });
+            live: canPersist ? openLiveTurn({
+              userId, chatId, request: sentRequest, cursor: `${resumeSession.streamId}:0`,
+              replay: resumeSession.record.getReplayCreatedAt ? 'get' : 'post',
+            }) : null,
+          };
+          activeResumeStreams.set(resumeSession.streamId, activeResume);
+          // Every page that shows this answer gets each frame, from the first.
+          const writeToItsPage = res.write.bind(res);
+          res.write = (payload, ...rest) => {
+            activeResume.live?.record(payload);
+            if (payload === STOPPED_FRAME) activeResume.stopSent = true;
+            if (payload === 'data: [DONE]\n\n') activeResume.doneSent = true;
+            for (const subscriber of activeResume.subscribers) {
+              try {
+                if (!subscriber.writableEnded) subscriber.write(payload);
+              } catch {
+                activeResume.subscribers.delete(subscriber);
+              }
+            }
+            return writeToItsPage(payload, ...rest);
+          };
         }
       } catch (resumeErr) {
         generateLog.warnError('resume.open_failed', resumeErr);
@@ -3820,7 +3854,7 @@ router.post(
       // client folds the sequence into the thinking timeline (done rows +
       // the active row with its elapsed time) instead of a bare "Pensando…".
       const emitStage = (label, extra = {}) => {
-        if (!label || clientGone || res.writableEnded) return;
+        if (!label || res.writableEnded) return;
         try { res.write(`data: ${JSON.stringify({ type: 'stage', label, ...extra })}\n\n`); } catch (_) { /* socket gone */ }
       };
       // Live progress of the turn (services/turn-progress): only the phases
@@ -7297,12 +7331,7 @@ router.post(
         const readyEvent = codingWorkspaceService.codingWorkspaceEvent(chatId, prepared);
         res.write(`data: ${JSON.stringify(readyEvent)}\n\n`);
         const active = resumeSession?.streamId && activeResumeStreams.get(resumeSession.streamId);
-        if (active) {
-          active.codingWorkspaceEvent = readyEvent;
-          for (const subscriber of active.subscribers) {
-            try { if (!subscriber.writableEnded) subscriber.write(`data: ${JSON.stringify(readyEvent)}\n\n`); } catch { active.subscribers.delete(subscriber); }
-          }
-        }
+        if (active) active.codingWorkspaceEvent = readyEvent;
         if (signal.aborted) return;
       }
 
@@ -7413,22 +7442,7 @@ router.post(
       // sees the missing tail of the prior stream before new tokens.
       if (resumeSession && resumeSession.streamId) {
         const sid = resumeSession.streamId;
-        const activeResume = activeResumeStreams.get(sid) || {
-          subscribers: new Set(),
-          frames: [],
-          resumeDegraded: false,
-          nextPosition: resumeSession.record.chunks.length,
-        };
-        activeResumeStreams.set(sid, activeResume);
-        const broadcast = (payload) => {
-          for (const subscriber of activeResume.subscribers) {
-            try {
-              if (!subscriber.writableEnded) subscriber.write(payload);
-            } catch {
-              activeResume.subscribers.delete(subscriber);
-            }
-          }
-        };
+        const activeResume = activeResumeStreams.get(sid);
         // Replay missing chunks
         try {
           const replayStart = inclusiveReplayStartFromRing(resumeSession.record.chunks, resumeReplayPosition, {
@@ -7548,21 +7562,13 @@ router.post(
                       type: 'stream_resume_degraded',
                       reason: 'chunk_cap',
                     })}\n\n`;
-                    broadcast(degradationFrame);
                     prevWrite(degradationFrame);
                   }
                 }
               }
             } catch { /* non-JSON SSE frame — ignore */ }
           }
-          if (contentFrameId) {
-            const idFrame = `id: ${contentFrameId}\n`;
-            broadcast(idFrame);
-            prevWrite(idFrame);
-          }
-          broadcast(payload);
-          if (stoppedTurn && payload === STOPPED_FRAME) activeResume.stopSent = true;
-          if (payload === 'data: [DONE]\n\n') activeResume.doneSent = true;
+          if (contentFrameId) prevWrite(`id: ${contentFrameId}\n`);
           return prevWrite(payload, ...rest);
         };
       }
@@ -10052,9 +10058,8 @@ router.post(
             if (gone && gone.abortWrite && gone.frame && !res.writableEnded && !clientGone) {
               try { res.write(gone.frame); } catch (_) { /* socket gone */ }
             }
-            if (gone && gone.close && !res.writableEnded) {
-              try { res.end(); } catch (_) { /* already closed */ }
-            }
+            // Not gone.close: it counts from the request, so every answer of more
+            // than 30 s lost its last mark. The stream ends once, below.
           }
         } catch (_) { /* 3H64 finally fail-open */ }
         const shouldSettle = Boolean(signal && signal.aborted) || Boolean(streamFailureMessage);
@@ -10238,10 +10243,10 @@ router.post(
       }
       if (activeResume) {
         activeResumeStreams.delete(resumeSession.streamId);
+        activeResume.live?.close();
         for (const subscriber of activeResume.subscribers) {
           try {
-            // The client can attach by header during preparation, before
-            // the token writer exists, or after the original socket closed.
+            // The first response can end before these pages have the last frames.
             if (!subscriber.writableEnded && terminalError) closeGenerateSseWithError(subscriber, terminalError);
             if (!subscriber.writableEnded && stoppedTurn && !activeResume.stopSent) subscriber.write(STOPPED_FRAME);
             if (!subscriber.writableEnded && stoppedTurn && !activeResume.doneSent) subscriber.write('data: [DONE]\n\n');

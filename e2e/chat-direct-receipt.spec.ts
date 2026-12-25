@@ -40,8 +40,7 @@ test("an unacknowledged turn with empty history offers just the draft after the 
     await page.clock.setFixedTime(new Date(Date.now() + 265_000))
     await page.evaluate(() => window.dispatchEvent(new Event("online")))
     await expect(editor).toHaveValue("")
-    const recents = page.locator('#sidebar-recent-chats-toolbar [aria-controls="sidebar-recent-chats-content"]')
-      .getByText("Chats recientes", { exact: true })
+    const recents = page.locator('#sidebar-recent-chats-toolbar [aria-controls="sidebar-recent-chats-content"] > span').first()
     await expect(recents).toBeVisible()
     expect(await recents.evaluate(e => e.scrollWidth <= e.clientWidth + 1)).toBe(true)
     await page.screenshot({ path: info.outputPath("recover.png"), animations: "disabled" })
@@ -54,74 +53,93 @@ test("an unacknowledged turn with empty history offers just the draft after the 
   })
 })
 
-test("an accepted direct turn survives reload before its first token without another POST", async ({ page }, info) => {
+test("a reload in the middle of an answer shows it again, with its question, and asks nothing twice", async ({ page }, info) => {
   test.setTimeout(135_000)
   await page.setViewportSize({ width: 320, height: 740 })
   await withGeneration(page, ["--before-text"], async ({ state, child, events }) => {
     const { editor, errors } = state
     const launches = () => events.filter(e => e.method === "POST" && e.request === "/api/ai/generate")
-    const reads = () => events.filter(e => e.method === "GET" && e.request === history)
+    const follows = () => events.filter(e => e.method === "GET" && e.request === "/api/ai/generate/replay")
+    const question = page.locator(".chat-user-bubble-inner").filter({ hasText: prompt })
+    const answer = page.getByText(final, { exact: true }).first()
+    const stop = page.getByRole("button", { name: "Detener generación" })
     const ack = page.waitForResponse(r => new URL(r.url()).pathname === "/api/ai/generate")
     await editor.fill(prompt)
     await editor.press("Enter")
     expect((await ack).headers()["x-stream-replay"]).toBe("get")
     await expect.poll(() => events.some(e => e.held === "before-text")).toBe(true)
-    const firstReceipt = await receipt(page)
-    expect(launches()).toHaveLength(1)
-    const first = reads().length
+    expect(await receipt(page)).toEqual([{ kind: "turn_accepted", policy: "manual" }])
     // Expire the first tab's 150 s lease without rewriting its entry.
     await page.clock.setFixedTime(new Date(Date.now() + 180_000))
     await page.goto("/agentes?id=" + chatId, { waitUntil: "domcontentloaded" })
     await expect(editor).toBeVisible({ timeout: 45_000 })
-    await expect.poll(() => reads().length).toBeGreaterThan(first)
-    const stateOnReload = await receipt(page)
-    // Advance past any retry backoff too. Keeping Date.now fixed during
-    // the entire test masks the previous client's delayed automatic POST.
+    await expect(question).toHaveCount(1, { timeout: 20_000 })
+    await expect(question).toBeVisible()
+    await expect(stop).toBeVisible()
+    await expect.poll(follows).toHaveLength(1)
+    expect(follows()[0]).toMatchObject({ resumed: true, position: 0 })
+    // Neither the lost page's draft nor a reconnection may ask again. Advance
+    // past any retry backoff: a fixed Date.now would mask a delayed POST.
     await page.clock.setFixedTime(new Date(Date.now() + 265_000))
     await page.evaluate(() => window.dispatchEvent(new Event("online")))
-    const check = page.getByRole("button", { name: "Comprobar entrega", exact: true })
-    const recover = page.getByRole("button", { name: "Recuperar borrador", exact: true })
-    // A retry on reconnect could relaunch this turn after a reload.
-    // Watch the wire as well as the database. A provider could deduplicate.
-    await expect.poll(async () => await check.isVisible() || launches().length > 1, { timeout: 20_000 }).toBe(true)
-    expect(launches()).toHaveLength(1)
-    await expect(check).toBeVisible()
-    expect(firstReceipt).toEqual([{ kind: "turn_accepted", policy: "manual" }])
-    expect(stateOnReload).toEqual(firstReceipt)
-    await expect(recover).toBeVisible()
-    for (const button of [check, recover]) {
-      // Sonner animates the whole notice. Wait until the hit target is
-      // entirely on screen and check its rendered size, not just its CSS.
-      await expect.poll(() => button.evaluate(b => {
-        const box = b.getBoundingClientRect()
-        return {
-          inside: box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight,
-          height: box.height >= 44 && b.clientHeight >= 44,
-          fits: b.scrollWidth <= b.clientWidth + 1 && b.scrollHeight <= b.clientHeight + 1,
-        }
-      })).toEqual({ inside: true, height: true, fits: true })
-    }
-    await page.screenshot({ path: info.outputPath("delivery.png"), animations: "disabled" })
+    await expect(page.getByRole("button", { name: "Comprobar entrega", exact: true })).toHaveCount(0)
     const draft = "Trabaja ahora sobre el segundo párrafo."
     await editor.fill(draft)
+    await page.screenshot({ path: info.outputPath("live.png"), animations: "disabled" })
     child.send("finish")
-    await expect.poll(() => {
-      child.send("inspect")
-      return events.filter(e => e.snapshot).at(-1)
-    }).toMatchObject({ snapshot: ["USER", "ASSISTANT"], models: 1 })
-    const before = reads().length
-    await check.click()
-    await expect.poll(() => reads().length).toBeGreaterThan(before)
-    await expect(editor).toHaveValue(draft)
-    expect(launches()).toHaveLength(1)
-    await expect(page.getByText(final, { exact: true }).first()).toBeVisible({ timeout: 30_000 })
+    await expect(answer).toBeVisible({ timeout: 30_000 })
+    await expect(stop).toHaveCount(0)
     await expect.poll(() => receipt(page)).toEqual([])
-    await expect(check).toHaveCount(0)
+    await expect(question).toHaveCount(1)
     await expect(editor).toHaveValue(draft)
-    expect(events.filter(e => e.generation === chatId)).toHaveLength(1)
+    await expect.poll(() => events.findLast(e => e.finished === "/api/ai/generate/replay"))
+      .toMatchObject({ status: 200, models: 1, rows: ["USER", "ASSISTANT"] })
+    // Saved: another reload shows the same pair, with nothing left to follow.
+    await page.reload({ waitUntil: "domcontentloaded" })
+    await expect(answer).toBeVisible({ timeout: 45_000 })
+    await expect(question).toHaveCount(1)
+    await expect(stop).toHaveCount(0)
+    expect(follows()).toHaveLength(1)
     expect(launches()).toHaveLength(1)
+    expect(events.filter(e => e.generation === chatId)).toHaveLength(1)
     expect(events.filter(e => e.failure)).toEqual([])
     expect(errors).toEqual([])
+  })
+})
+
+test("another device that opens the chat shows the answer as it is written", async ({ page, browser }) => {
+  test.setTimeout(135_000)
+  await withGeneration(page, ["--interrupt"], async ({ state, child, events, join }) => {
+    const first = page.getByText("Primera parte.", { exact: true }).first()
+    const whole = "Primera parte. " + final
+    await state.editor.fill(prompt)
+    await state.editor.press("Enter")
+    await expect(first).toBeVisible({ timeout: 30_000 })
+    const elsewhere = await browser.newContext({ viewport: { width: 390, height: 844 } })
+    try {
+      const phone = await elsewhere.newPage()
+      const { editor, errors } = await join(phone)
+      await phone.goto("/agentes?id=" + chatId, { waitUntil: "domcontentloaded" })
+      await expect(editor).toBeVisible({ timeout: 45_000 })
+      const question = phone.locator(".chat-user-bubble-inner").filter({ hasText: prompt })
+      await expect(question).toHaveCount(1, { timeout: 20_000 })
+      await expect(phone.getByText("Primera parte.", { exact: true }).first()).toBeVisible()
+      await expect(phone.getByRole("button", { name: "Detener generación" })).toBeVisible()
+      child.send("finish")
+      for (const seen of [page, phone]) {
+        await expect(seen.getByText(whole, { exact: true }).first()).toBeVisible({ timeout: 30_000 })
+        await expect(seen.getByRole("button", { name: "Detener generación" })).toHaveCount(0)
+      }
+      await expect(question).toHaveCount(1)
+      expect(errors).toEqual([])
+    } finally {
+      await elsewhere.close()
+    }
+    expect(events.filter(e => e.method === "POST" && e.request === "/api/ai/generate")).toHaveLength(1)
+    expect(events.filter(e => e.method === "GET" && e.request === "/api/ai/generate/replay")).toHaveLength(1)
+    expect(events.filter(e => e.generation === chatId)).toHaveLength(1)
+    expect(events.filter(e => e.failure)).toEqual([])
+    expect(state.errors).toEqual([])
   })
 })
 

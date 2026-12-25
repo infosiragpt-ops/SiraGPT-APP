@@ -10,6 +10,7 @@ const { serializeChat, serializeBigIntFields } = require('../utils/bigint-serial
 const { hydrateChatMessageAttachments } = require('../services/message-attachments');
 const { grantShare, saveSharedTranscript } = require('../services/shared-transcript');
 const streamCache = require('../services/stream-cache');
+const { findLiveTurn } = require('../services/ai/live-turns');
 const taskStore = require('../services/agents/task-store');
 const { buildChatListWhere, parseBoolean, parsePositiveInt } = require('../services/chat-scope');
 const feedbackLedger = require('../services/agents/feedback-ledger');
@@ -700,7 +701,7 @@ router.get('/:id', authenticateToken, async (req, res) => {
     // or title changes. Let Express validate the complete serialized body
     // after authorization and attachment hydration, in a single detail read.
     res.setHeader('Cache-Control', 'private, no-cache');
-    const chat = await prisma.chat.findFirst({
+    const read = () => prisma.chat.findFirst({
       where: {
         id: req.params.id,
         userId: req.user.id,
@@ -746,6 +747,10 @@ router.get('/:id', authenticateToken, async (req, res) => {
         project: { select: projectChatSelect },
       }
     });
+    const writing = findLiveTurn(req.user.id, req.params.id);
+    let chat = await read();
+    // An answer that ended during the read may be missing from it.
+    if (writing && findLiveTurn(req.user.id, req.params.id) !== writing) chat = await read();
 
     if (!chat) {
       return res.status(404).json({ error: 'Chat not found' });
@@ -760,12 +765,22 @@ router.get('/:id', authenticateToken, async (req, res) => {
       for (const message of serializedChat.messages) {
         if (message && typeof message === 'object' && 'reasoningDetails' in message) delete message.reasoningDetails;
       }
-      serializedChat.messages = await hydrateChatMessageAttachments(prisma, {
-        userId: req.user.id,
-        messages: serializedChat.messages,
-      });
     }
-    res.json({ chat: serializedChat });
+    // The answer being written now, with its question (saved when it ends), so
+    // that this page can show both.
+    const live = findLiveTurn(req.user.id, req.params.id);
+    const messages = await hydrateChatMessageAttachments(prisma, {
+      userId: req.user.id,
+      messages: [...(serializedChat.messages || []), ...(live ? [{ files: live.request.files }] : [])],
+    });
+    const question = live && messages.pop();
+    res.json({
+      chat: { ...serializedChat, messages },
+      ...(live && { live: {
+        request: live.request, files: question.files, cursor: live.cursor, replay: live.replay,
+        elapsedMs: Date.now() - live.startedAt,
+      } }),
+    });
   } catch (error) {
     console.error('Get chat error:', error);
     res.status(500).json({ error: 'Failed to fetch chat' });

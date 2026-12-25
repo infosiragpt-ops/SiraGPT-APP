@@ -25,6 +25,8 @@ export async function withGeneration(page: Page, argv: string[], run: (h: {
   state: Awaited<ReturnType<typeof connect>>
   events: Report[]
   child: ChildProcess
+  /** Another page of the same person, in another browser. */
+  join: (other: Page) => ReturnType<typeof connect>
 }) => Promise<void>) {
   const events: Report[] = []
   const child = fork(resolve("backend/tests/helpers/generate-browser.cjs"), argv, {
@@ -36,7 +38,7 @@ export async function withGeneration(page: Page, argv: string[], run: (h: {
   })
   try {
     const port = await fixturePort(child)
-    await run({ state: await connect(page, port), events, child })
+    await run({ state: await connect(page, port), events, child, join: other => connect(other, port) })
   } catch (error) {
     console.error("Local fixture events", JSON.stringify(events.slice(-16)))
     throw error

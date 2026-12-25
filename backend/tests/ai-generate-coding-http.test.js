@@ -3,7 +3,7 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { codingHttpApp, codingBody, projectId, projectName, steps, answer, update } = require('./helpers/coding-http-app');
+const { codingHttpApp, codingBody, projectId, projectName, steps, answer, initial, update } = require('./helpers/coding-http-app');
 
 let h;
 before(async () => { h = await codingHttpApp(); });
@@ -249,6 +249,43 @@ for (const mode of ['allow', 'deny', 'conflict', 'deny-command', 'allow-edit']) 
     } finally { await reader.cancel().catch(() => {}); }
   });
 }
+
+test('another page follows a Coding answer with its own request: its steps once, its work done once', { timeout: 30000 }, async () => {
+  const gate = Promise.withResolvers();
+  const working = Promise.withResolvers();
+  const start = h.calls.length;
+  Object.assign(h.script, { index: 0, steps, beforeCall: async (name) => {
+    if (name !== 'project_exec') return;
+    working.resolve();
+    await gate.promise;
+  } });
+  fs.writeFileSync(h.file, initial);
+  try {
+    const body = codingBody('late-coding');
+    const own = await h.generate(body);
+    await working.promise;
+    const { live } = await (await h.api('/api/chats/chat-1')).json();
+    assert.equal(live.replay, 'post');
+    assert.deepEqual(live.request, body);
+    const late = await h.api('/api/ai/generate', {
+      method: 'POST', body: JSON.stringify(live.request), signal: AbortSignal.timeout(20_000),
+      headers: { 'content-type': 'application/json', 'last-event-id': live.cursor, 'x-stream-view': 'arrive' },
+    });
+    assert.equal(late.status, 200);
+    gate.resolve();
+    const [first, second] = (await Promise.all([own.text(), late.text()])).map(parse);
+    assert.equal(second.text, first.text);
+    assert.ok(second.text.endsWith(answer));
+    const begun = output => output.frames.filter(frame => frame.type === 'tool_call_start').map(frame => frame.tool || frame.name);
+    assert.deepEqual(begun(second), begun(first));
+    assert.ok(begun(second).length >= 4, begun(second).join());
+    assert.equal(second.frames.filter(frame => frame.type === 'coding_workspace').length, 1);
+    assert.deepEqual(h.calls.slice(start).map(call => call.name), steps.map(([name]) => name));
+  } finally {
+    gate.resolve();
+    h.script.beforeCall = null;
+  }
+});
 
 test('the Coding reply retains safe activity if trace storage fails and replay has no new effects', { timeout: 30000 }, async () => {
   const { initial } = require('./helpers/coding-http-app');
