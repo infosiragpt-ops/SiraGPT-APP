@@ -95,7 +95,7 @@ const { wrapOpenAIChatClient } = require('../services/ai/openai-sampling-params'
 const usageService = require("../services/usage-service");
 const { startDirectTask, recordGeneratedTurn, nameChat } = require('../services/agents/direct-task');
 const { pictureCard } = require('../services/media/picture-card');
-const { deriveChatTitleFromPrompt, shouldUpgradePersistedChatTitle } = require('../services/chat-title');
+const { chatTitleAfter } = require('../services/chat-title');
 const contextWindow = require("../services/context-window");
 const conversationCompactor = require('../services/conversation-compactor');
 const { optionalAuth } = require('../middleware/optionalAuth');
@@ -1975,9 +1975,7 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
           where: { id: chatId },
           data: {
             updatedAt: new Date(),
-            title: shouldUpgradePersistedChatTitle(chat.title)
-              ? deriveChatTitleFromPrompt(prompt, userAttachedOnly(processedFiles))
-              : chat.title
+            title: chatTitleAfter(chat.title, prompt, userAttachedOnly(processedFiles)),
           }
         });
       }
@@ -7671,9 +7669,7 @@ router.post(
                 where: { id: chatId },
                 data: {
                   updatedAt: new Date(),
-                  title: __chat.title === 'New Chat'
-                    ? prompt.slice(0, 50) + (prompt.length > 50 ? '...' : '')
-                    : __chat.title,
+                  title: chatTitleAfter(__chat.title, prompt),
                 },
               });
             }
@@ -11582,9 +11578,7 @@ router.post(
           where: { id: chatId },
           data: {
             updatedAt: new Date(),
-            title: chat.title === 'New Chat'
-              ? `Image: ${prompt.slice(0, 30)}${prompt.length > 30 ? '...' : ''}`
-              : chat.title
+            title: chatTitleAfter(chat.title, prompt),
           }
         });
       }
@@ -12730,9 +12724,7 @@ router.post(
           where: { id: chatId },
           data: {
             updatedAt: new Date(),
-            title: preValidatedChat.title === 'New Chat'
-              ? `Imagen: ${asked.slice(0, 30)}${asked.length > 30 ? '...' : ''}`
-              : preValidatedChat.title
+            title: chatTitleAfter(preValidatedChat.title, asked),
           }
         });
       }
@@ -13210,9 +13202,7 @@ router.post(
             where: { id: chatId },
             data: {
               updatedAt: new Date(),
-              title: chat.title === 'New Chat'
-                ? `Video: ${prompt.slice(0, 30)}${prompt.length > 30 ? '...' : ''}`
-                : chat.title
+              title: chatTitleAfter(chat.title, prompt),
             }
           });
 

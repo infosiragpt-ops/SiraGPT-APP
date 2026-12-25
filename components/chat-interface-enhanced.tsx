@@ -4513,6 +4513,7 @@ type ChatMessageListProps = {
   onAttachmentPreview: (attachment: AttachmentLike, siblings: AttachmentLike[], index: number) => void
   onImagePreview: (asset: WorkspaceImage) => void
   focusImageMessage?: { id: string; request: number } | null
+  onImageMessageFocused?: () => void
   onCreateDocument: (answer: AnswerSource) => void
   onOpenSources: (payload: { sources: any[]; activity: any; memory?: any[]; memoryMeta?: any; messageId?: string }) => void
 }
@@ -4540,6 +4541,7 @@ const ChatMessageList = React.memo(function ChatMessageList({
   onAttachmentPreview,
   onImagePreview,
   focusImageMessage,
+  onImageMessageFocused,
   onOpenSources,
   onCreateDocument,
 }: ChatMessageListProps) {
@@ -4599,25 +4601,20 @@ const ChatMessageList = React.memo(function ChatMessageList({
   // is handled once per `request`; otherwise it would re-center the old image
   // and steal focus from the composer on every streaming frame.
   const handledImageFocusRef = React.useRef<number | null>(null)
-  const imageFocusFrameRef = React.useRef<number | null>(null)
-  React.useEffect(() => () => {
-    if (imageFocusFrameRef.current !== null) cancelAnimationFrame(imageFocusFrameRef.current)
-  }, [])
   React.useEffect(() => {
     if (!focusImageMessage || handledImageFocusRef.current === focusImageMessage.request) return
     const index = renderItems.findIndex(message => message.id === focusImageMessage.id)
     if (index < 0) return
-    handledImageFocusRef.current = focusImageMessage.request
     imageMessageScrollRef.current?.scrollToIndex({ index, align: 'center', behavior: 'auto' })
-    const targetId = focusImageMessage.id
-    if (imageFocusFrameRef.current !== null) cancelAnimationFrame(imageFocusFrameRef.current)
-    imageFocusFrameRef.current = requestAnimationFrame(() => {
-      imageFocusFrameRef.current = null
-      const element = Array.from(document.querySelectorAll<HTMLElement>('[data-message-id]')).find(node => node.dataset.messageId === targetId)
+    const frame = requestAnimationFrame(() => {
+      handledImageFocusRef.current = focusImageMessage.request
+      const element = Array.from(document.querySelectorAll<HTMLElement>('[data-message-id]')).find(node => node.dataset.messageId === focusImageMessage.id)
       element?.scrollIntoView({ block: 'center', behavior: 'auto' })
       element?.focus({ preventScroll: true })
+      onImageMessageFocused?.()
     })
-  }, [focusImageMessage, renderItems])
+    return () => cancelAnimationFrame(frame)
+  }, [focusImageMessage, onImageMessageFocused, renderItems])
 
   const renderItem = (message: any) => {
     const live = message.id === liveMessageId
@@ -5395,6 +5392,9 @@ function ChatInterfaceContent() {
   // While streaming (Infinity) and ~1.5 s after it ends, content that grows
   // without a scroll event (final renderers, images, Shiki) stays pinned.
   const followUntilRef = React.useRef(0);
+  // The same while a chat opens: its messages arrive after it was chosen, and
+  // its pictures after them. The first touch on the conversation ends it.
+  const openingUntilRef = React.useRef(0);
 
   // Auto-scroll to bottom function
   const scrollToBottom = React.useCallback(() => {
@@ -5411,14 +5411,24 @@ function ChatInterfaceContent() {
     }
   }, []);
 
-  // Scroll to bottom only when the chat is changed
+  /** The person, or a link, went to read above: the end no longer pulls the view. */
+  const stopFollowing = React.useCallback(() => {
+    followRef.current = false;
+    lastDetachAtRef.current = Date.now();
+  }, []);
+  /** The composer or the keyboard took room: the end stays in view, unless somebody reads above. */
+  const keepEndInView = React.useCallback(() => {
+    if (followRef.current) scrollToBottom();
+  }, [scrollToBottom]);
+
+  // A chat opens at its end, or at the message of the link that opened it.
   React.useEffect(() => {
-    scrollToBottom();
-    // scrollToBottom is a stable ref that scrolls the Virtuoso viewport;
-    // intentionally scoped to fire on chat-id change only, not on
-    // function-identity change (would re-scroll on every render).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentChat?.id]);
+    const link = new URLSearchParams(window.location.search);
+    const opensAtMessage = Boolean(link.get('message')) && link.get('id') === currentChat?.id;
+    openingUntilRef.current = currentChat?.id && !opensAtMessage ? Date.now() + 30_000 : 0;
+    if (opensAtMessage) stopFollowing();
+    else scrollToBottom();
+  }, [currentChat?.id, scrollToBottom, stopFollowing]);
 
   // Virtualization: hand Virtuoso the existing Radix scroll viewport so
   // the custom scrollbar + scrollToBottom helper above keep working
@@ -5442,10 +5452,7 @@ function ChatInterfaceContent() {
   const [isAtBottom, setIsAtBottom] = React.useState(true);
   React.useEffect(() => {
     if (!radixViewport) return;
-    const detach = () => {
-      followRef.current = false;
-      lastDetachAtRef.current = Date.now();
-    };
+    const detach = stopFollowing;
     let lastTop = radixViewport.scrollTop;
     let lastHeight = radixViewport.scrollHeight;
     const onScroll = () => {
@@ -5466,12 +5473,13 @@ function ChatInterfaceContent() {
       // Content grew or shrank without a scroll event: keep following while
       // streaming or just after it, and refresh isAtBottom so the pill shows
       // when the end of the answer is out of view.
-      if (followRef.current && Date.now() < followUntilRef.current) {
+      if (followRef.current && Date.now() < Math.max(followUntilRef.current, openingUntilRef.current)) {
         radixViewport.scrollTop = radixViewport.scrollHeight;
       }
       onScroll();
     };
     const onWheel = (e: WheelEvent) => { if (e.deltaY < 0) detach(); };
+    const onPointerDown = () => { openingUntilRef.current = 0; };
     let touchStartY: number | null = null;
     const onTouchStart = (e: TouchEvent) => { touchStartY = e.touches[0]?.clientY ?? null; };
     const onTouchMove = (e: TouchEvent) => {
@@ -5488,6 +5496,7 @@ function ChatInterfaceContent() {
     onScroll();
     radixViewport.addEventListener('scroll', onScroll, { passive: true });
     radixViewport.addEventListener('wheel', onWheel, { passive: true });
+    radixViewport.addEventListener('pointerdown', onPointerDown, { passive: true });
     radixViewport.addEventListener('touchstart', onTouchStart, { passive: true });
     radixViewport.addEventListener('touchmove', onTouchMove, { passive: true });
     radixViewport.addEventListener('keydown', onKey);
@@ -5500,12 +5509,13 @@ function ChatInterfaceContent() {
     return () => {
       radixViewport.removeEventListener('scroll', onScroll);
       radixViewport.removeEventListener('wheel', onWheel);
+      radixViewport.removeEventListener('pointerdown', onPointerDown);
       radixViewport.removeEventListener('touchstart', onTouchStart);
       radixViewport.removeEventListener('touchmove', onTouchMove);
       radixViewport.removeEventListener('keydown', onKey);
       ro?.disconnect();
     };
-  }, [radixViewport]);
+  }, [radixViewport, stopFollowing]);
 
   // Lote D · #26 — Smart auto-scroll durante streaming.
   // Si el usuario YA está al final cuando llegan tokens nuevos, lo
@@ -7582,13 +7592,13 @@ But first, you need to connect your Spotify account securely using the button be
     resizeComposerTextarea();
     window.requestAnimationFrame(() => {
       syncChatLayoutVars();
-      scrollToBottom();
+      keepEndInView();
     });
     window.setTimeout(() => {
       syncChatLayoutVars();
-      scrollToBottom();
+      keepEndInView();
     }, 120);
-  }, [resizeComposerTextarea, scrollToBottom, setComposerInputFocused, syncChatLayoutVars]);
+  }, [keepEndInView, resizeComposerTextarea, setComposerInputFocused, syncChatLayoutVars]);
 
   const handleTextareaBlur = React.useCallback(() => {
     window.setTimeout(() => {
@@ -13636,17 +13646,15 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   React.useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
       resizeComposerTextarea();
-      if (currentChat?.id) {
-        scrollToBottom();
-      }
+      if (currentChat?.id) keepEndInView();
     });
     return () => window.cancelAnimationFrame(frame);
   }, [
     currentChat?.id,
     detectedLinks.length,
     hasActiveTools,
+    keepEndInView,
     resizeComposerTextarea,
-    scrollToBottom,
     selectedWordText,
     uploadedFiles.length,
   ]);
@@ -14571,6 +14579,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                     onAttachmentPreview={handleAttachmentPreview}
                     onImagePreview={openImageWorkspace}
                     focusImageMessage={imageMessageFocus}
+                    onImageMessageFocused={stopFollowing}
                     onOpenSources={handleOpenSources}
                     onCreateDocument={openAnswerDocument}
                   />

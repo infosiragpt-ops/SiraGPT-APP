@@ -139,7 +139,8 @@ function hideForbiddenVendorLabel(label: string): string {
 function cleanCatalogLabel(label: string): string {
   const withoutSuffix = label.replace(/\s*\((?:free|gratis|beta)\)\s*$/i, "").trim()
   const prefixed = withoutSuffix.match(/^[^:/]{2,40}:\s+(.+)$/)
-  const cleaned = (prefixed ? prefixed[1] : withoutSuffix).trim()
+  // Answers saved before the server wrote acronyms say «Gpt 6 Luna».
+  const cleaned = (prefixed ? prefixed[1] : withoutSuffix).trim().replace(/\bGpt\b/g, "GPT")
   return cleaned || label
 }
 

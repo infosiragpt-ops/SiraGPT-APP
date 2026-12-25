@@ -5,6 +5,7 @@ import { describe, it } from "node:test"
 import {
   deriveSmartChatTitle,
   isUpgradeableChatTitle,
+  titleFromFirstRequest,
   normalizeDisplayChatTitle,
 } from "../lib/chat/smart-chat-title"
 
@@ -71,6 +72,17 @@ describe("smart chat titles & sidebar display normalization", () => {
     assert.ok(derived.startsWith("Diseña una arquitectura de microservicios resiliente"))
   })
 
+  it("names a chat that opened with a greeting after its first real request", () => {
+    const user = (content: string) => ({ role: "USER", content })
+    const reply = { role: "ASSISTANT", content: "¡Hola! ¿En qué te ayudo?" }
+    assert.equal(titleFromFirstRequest("Hola", [user("Hola"), reply, user("ok, gracias"), user("quiero unas zapatillas negras")]), "Quiero unas zapatillas negras")
+    assert.equal(titleFromFirstRequest("Hola", [user("Hola"), reply]), "")
+    assert.equal(titleFromFirstRequest("Zapatillas", [user("Hola"), user("hazme un logo")]), "", "a chat with its own name keeps it")
+    for (const title of ["Buenas prácticas de cocina", "Hola mundo en Python", "Noche buena"]) {
+      assert.equal(isUpgradeableChatTitle(title), false, title)
+    }
+  })
+
   it("identifies placeholder and bare-verb titles as upgradeable", () => {
     assert.equal(isUpgradeableChatTitle("New Chat"), true)
     assert.equal(isUpgradeableChatTitle("Nuevo chat"), true)
@@ -106,8 +118,7 @@ describe("smart chat titles & sidebar display normalization", () => {
 
     const backendAi = read("backend/src/routes/ai.js")
     assert.match(read("backend/src/services/chat-title.js"), /function deriveChatTitleFromPrompt\(prompt,\s*attachedFiles\)/)
-    assert.match(backendAi, /deriveChatTitleFromPrompt\(prompt, userAttachedOnly\(processedFiles\)\)/)
-    assert.match(backendAi, /shouldUpgradePersistedChatTitle\(chat\.title\)/)
+    assert.match(backendAi, /chatTitleAfter\(chat\.title, prompt, userAttachedOnly\(processedFiles\)\)/)
 
     const decisionPanel = read("components/chat/decision-panel.tsx")
     assert.match(decisionPanel, /data-decision-kind=\{request\.kind\}/)

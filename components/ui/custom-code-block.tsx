@@ -120,7 +120,7 @@ export const CustomCodeBlock = ({ className, children, canPreview, onPreview }: 
                 <span className="text-[11px] font-medium uppercase tracking-[0.12em] font-sans" style={{ color: "color-mix(in srgb, var(--code-fg) 72%, transparent)" }}>
                     {language}
                 </span>
-                <div className="flex items-center gap-1.5 opacity-70 transition-opacity duration-200 group-hover/code:opacity-100">
+                <div className="flex items-center gap-1.5 font-sans opacity-70 transition-opacity duration-200 group-hover/code:opacity-100">
                     {/* Lote E · #36 — line numbers toggle. */}
                     <button
                         type="button"

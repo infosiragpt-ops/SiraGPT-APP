@@ -19,6 +19,14 @@ describe('image workspace source identity', () => {
     ] }]).map(image => image.id)).toEqual(['kept'])
   })
 
+  it('a PDF, an SVG or a JPG delivered with a picture is a file, not another picture', () => {
+    expect(imageAssetsFromMessages([{ id: 'm', files: [
+      { type: 'image', fileId: 'thumbnail', mimeType: 'image/png', url: '/thumbnail.png' },
+      { type: 'document', fileId: 'vector', mimeType: 'image/svg+xml', url: '/thumbnail.svg' },
+      { type: 'document', fileId: 'photo', mimeType: 'image/jpeg', url: '/thumbnail.jpg' },
+    ] }]).map(image => image.id)).toEqual(['thumbnail'])
+  })
+
   it('retains an agent artifact source instead of a display-only URL', () => {
     expect(imageAssetFromFile({ type: 'image', url: '/api/agent/artifact/abcdef012345' }, 'chat', 'm').fileId).toBe('artifact:abcdef012345')
   })

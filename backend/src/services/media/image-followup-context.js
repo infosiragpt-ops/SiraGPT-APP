@@ -22,6 +22,7 @@ const SENTINEL_DOC_RE = new RegExp(`"(?:mime|mimeType)"\\s*:\\s*"(?:application\
 function isImageEntry(file) {
   if (!file || typeof file !== 'object' || file.deletedAt) return false;
   if (file.type === 'image' || file.attachmentKind === 'image') return true;
+  if (file.type === 'document') return false; // the JPG or the PDF delivered next to a picture
   if (IMAGE_FILE_RE.test(String(file.mimeType || file.mime || file.type || ''))) return true;
   const url = String(file.url || file.downloadUrl || file.path || '');
   return Boolean(url) && IMAGE_URL_RE.test(url) && !/\.(?:pdf|docx?|pptx?|xlsx?)/i.test(url);

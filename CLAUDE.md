@@ -3088,6 +3088,22 @@ las instrucciones nada más podamos generar imágenes muy buenas».
 - Tests: `backend/tests/{picture-format,picture-file,picture-prompt,image-engine-shapes}.test.js`, casos en
   `image-generation-workflow` y `visual-media-tools`, `tests/lib/cloud-picture.test.ts`.
 
+### Acabado del chat: menú de la imagen, tablas, título y apertura (added 2026-12-25)
+
+Capturas de Luis en su iPhone: el menú de la imagen salía cortado y transparente, y el chat seguía llamándose «Hola».
+- **Menú de la imagen** (`components/chat/image-action-menu.tsx`): ventana en computadora y hoja inferior en el teléfono,
+  siempre opaca y dentro de la pantalla. La tarjeta de carga es una figura con pie, sin franjas.
+- **Opacidades** (`tailwind.config.js`): existe cada paso de 0 a 100. Antes `bg-white/72` y otras 111 clases no pintaban
+  nada; de ahí salían los menús transparentes.
+- **Tablas** (`AnswerTable` en `message-component.tsx`): hasta tres columnas caben en el teléfono; con más, se desliza y
+  lo dice.
+- **Título** (`backend/src/services/chat-title.js`, que también usa el navegador): un chat que empezó con un saludo toma
+  el nombre del primer pedido (`chatTitleAfter`, `titleFromFirstRequest`).
+- **Abrir un chat**: queda al final aunque sus imágenes carguen después, y un enlace `&message=` abre en ese mensaje.
+  Enfocar o agrandar el cuadro no mueve a quien lee más arriba.
+- Un documento (`type: 'document'`) nunca se trata como imagen. El nombre del modelo se escribe igual en la respuesta y
+  en el selector («GPT 6 Luna»).
+
 ## Escribir sin demora en un chat largo (added 2026-12-24)
 
 Cada tecla volvía a calcular el estilo de toda la conversación: 9,3 s en el motor de Safari y 0,7 s en Chrome lento con

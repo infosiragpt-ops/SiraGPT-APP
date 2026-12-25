@@ -18,8 +18,8 @@ describe('ImageGenerationEffect', () => {
 
     const frame = screen.getByTestId('image-generation-frame')
     expect(frame).toHaveStyle({ aspectRatio: cssRatio })
-    expect(frame.style.getPropertyValue('--image-loader-width')).toBe(desktopWidth)
-    expect(frame.style.getPropertyValue('--image-loader-width-mobile')).toBe(mobileWidth)
+    expect(frame.parentElement!.style.getPropertyValue('--image-loader-width')).toBe(desktopWidth)
+    expect(frame.parentElement!.style.getPropertyValue('--image-loader-width-mobile')).toBe(mobileWidth)
     expect(frame).toHaveTextContent(/^Creandoimagen 1 de 1$/)
   })
 
@@ -27,9 +27,9 @@ describe('ImageGenerationEffect', () => {
     const { container } = render(<ImageGenerationEffect aspectRatio="820:410" sourceUrl="/zapatillas.png" />)
     const frame = screen.getByTestId('image-generation-frame')
     expect(frame).toHaveStyle({ aspectRatio: '820 / 410' })
-    expect(frame.style.getPropertyValue('--image-loader-width')).toBe('800px')
+    expect(frame.parentElement!.style.getPropertyValue('--image-loader-width')).toBe('800px')
     expect(frame).toHaveTextContent('Editando')
-    expect(frame).not.toHaveTextContent('820')
+    expect(container.querySelector('figcaption')).toBeNull()
     expect(container.querySelector('img')).toHaveAttribute('src', '/zapatillas.png')
   })
 
@@ -39,14 +39,14 @@ describe('ImageGenerationEffect', () => {
     expect(screen.getAllByTestId('image-generation-frame')).toHaveLength(3)
   })
 
-  it('shows every format of a request with its own shape and name', () => {
-    render(<ImageGenerationEffect
+  it('shows every format of a request with its own shape, and its name below as the picture will have it', () => {
+    const { container } = render(<ImageGenerationEffect
       aspectRatio="1080:1920"
       count={2}
       formats={[{ aspectRatio: '1080:1920', label: 'historia · 1080 × 1920' }, { aspectRatio: '1280:720', label: 'miniatura de YouTube · 1280 × 720' }]}
     />)
     const frames = screen.getAllByTestId('image-generation-frame')
     expect(frames.map((frame) => frame.style.aspectRatio)).toEqual(['1080 / 1920', '1280 / 720'])
-    expect(frames[1]).toHaveTextContent('Creando · miniatura de YouTube · 1280 × 720')
+    expect([...container.querySelectorAll('figcaption')].map((caption) => caption.textContent)).toEqual(['historia · 1080 × 1920', 'miniatura de YouTube · 1280 × 720'])
   })
 })

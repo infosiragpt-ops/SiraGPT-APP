@@ -4,13 +4,15 @@ import React from "react";
 import { ClaudeAsterisk } from "@/components/claude-asterisk";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { PictureFormat } from "@/lib/chat/cloud-picture";
-import { cn } from "@/lib/utils";
 
 const DESKTOP_IMAGE_MAX_HEIGHT = 400;
 const MOBILE_IMAGE_MAX_HEIGHT = 250;
 
 /** Goes with `imageFrame`: a picture takes the place that its loading card had. */
 export const IMAGE_FRAME_WIDTH = "w-[min(100%,var(--image-loader-width-mobile))] sm:w-[min(100%,var(--image-loader-width))]";
+
+/** «Miniatura de YouTube · 1280 × 720», under the card and later under the picture. */
+export const IMAGE_CAPTION_CLASS = "mt-1.5 truncate px-0.5 text-xs text-muted-foreground first-letter:uppercase";
 
 export function imageFrame({ width, height }: { width: number; height: number }, widest = Infinity) {
     const wide = (tallest: number) => `${Math.round(Math.min(widest, tallest * width / height))}px`;
@@ -43,23 +45,25 @@ export default function ImageGenerationEffect({ aspectRatio = "1:1", label, coun
             {frames.map((frame, index) => {
                 const shape = shapeOf(frame.aspectRatio);
                 return (
-                <div
-                    key={index}
-                    data-testid="image-generation-frame"
-                    className={cn("relative isolate overflow-hidden rounded-xl bg-muted ring-1 ring-inset ring-foreground/10", IMAGE_FRAME_WIDTH)}
-                    style={{ ...imageFrame(shape), aspectRatio: `${shape.width} / ${shape.height}` }}
-                >
-                    {sourceUrl && (
-                        // eslint-disable-next-line @next/next/no-img-element -- the same file the conversation already shows
-                        <img src={sourceUrl} alt="" className="absolute inset-0 h-full w-full scale-110 object-cover blur-lg" />
-                    )}
-                    <Skeleton className={sourceUrl ? "absolute inset-0 opacity-70" : "absolute inset-0"} />
-                    <span className="absolute bottom-2 left-2 inline-flex max-w-[calc(100%-1rem)] items-center gap-1.5 rounded-full bg-background px-2.5 py-1 text-xs text-muted-foreground shadow-sm">
-                        <ClaudeAsterisk size={13} color="hsl(var(--foreground))" className="shrink-0" />
-                        <span className="truncate"><span className="font-medium text-foreground">{doing}</span>{frame.label && ` · ${frame.label}`}</span>
-                    </span>
-                    <span className="sr-only">imagen {index + 1} de {frames.length}</span>
-                </div>
+                    <figure key={index} className={IMAGE_FRAME_WIDTH} style={imageFrame(shape)}>
+                        <div
+                            data-testid="image-generation-frame"
+                            className="relative isolate overflow-hidden rounded-xl bg-muted ring-1 ring-inset ring-foreground/10"
+                            style={{ aspectRatio: `${shape.width} / ${shape.height}` }}
+                        >
+                            {sourceUrl && (
+                                // eslint-disable-next-line @next/next/no-img-element -- the same file the conversation already shows
+                                <img src={sourceUrl} alt="" className="absolute inset-0 h-full w-full scale-110 object-cover blur-lg" />
+                            )}
+                            <Skeleton className={sourceUrl ? "absolute inset-0 opacity-70" : "absolute inset-0"} />
+                            <span className="absolute bottom-2 left-2 inline-flex items-center gap-1.5 rounded-full bg-background px-2.5 py-1 text-xs font-medium shadow-sm">
+                                <ClaudeAsterisk size={13} color="hsl(var(--foreground))" className="shrink-0" />
+                                {doing}
+                            </span>
+                            <span className="sr-only">imagen {index + 1} de {frames.length}</span>
+                        </div>
+                        {frame.label && <figcaption className={IMAGE_CAPTION_CLASS}>{frame.label}</figcaption>}
+                    </figure>
                 );
             })}
         </div>

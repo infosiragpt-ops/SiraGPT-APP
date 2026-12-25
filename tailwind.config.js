@@ -59,6 +59,10 @@ module.exports = {
       },
     },
     extend: {
+      // Every step exists. Tailwind only knows multiples of 5, and a class such
+      // as `bg-white/72` made no style at all: menus and cards with no
+      // background, text without its colour.
+      opacity: Object.fromEntries(Array.from({ length: 101 }, (_, step) => [step, String(step / 100)])),
       colors: {
         ...monochromePalettes,
         border: "hsl(var(--border))",

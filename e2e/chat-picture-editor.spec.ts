@@ -13,7 +13,7 @@ test.use({ viewport: { width: 1440, height: 900 }, actionTimeout: 15_000 })
 const CHAT = "shoes-chat"
 const OTHER = "another-chat"
 const COLORS: Record<string, string> = { negras: "#27272a", nuevas: "#7c3aed" }
-const drawing = (color: string) => `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+const drawing = (color: string, [width, height] = [800, 600]) => `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 800 600" preserveAspectRatio="xMidYMid slice">
   <rect width="800" height="600" fill="#f4f4f5"/><rect x="90" y="420" width="620" height="40" rx="20" fill="#d4d4d8"/>
   <path d="M100 420q10-120 60-190l90 50q60-20 90-60l120 100q70 50 210 60 40 10 40 40z" fill="${color}"/></svg>`
 
@@ -258,3 +258,84 @@ test("an edit started in the library opens the chat of the picture and draws it 
   await expect(card).toHaveCount(0)
   await expect(page.locator('img[src*="/uploads/images/nuevas.png"]')).toBeInViewport()
 })
+
+/** A chat with a picture in three formats, and the PDF and the SVG that were asked for with them. */
+async function openFormats(page: Page, link = "") {
+  const state = await fixture(page, "PRO", "workspace-owner", [{ id: CHAT, title: "Zapatillas" }])
+  const sizes: Record<string, [number, number]> = {}
+  const picture = (name: string, width: number, height: number, label?: string) => {
+    sizes[`${name}.png`] = [width, height]
+    return { id: name, fileId: name, type: "image", mimeType: "image/png", name: `${name}.png`, url: `/uploads/images/${name}.png`, width, height, prompt: "zapatillas", formatLabel: label }
+  }
+  const file = (id: string, mimeType: string) => ({ id, fileId: id, type: "document", mimeType, name: `miniatura.${id}`, url: `/uploads/images/miniatura.${id}`, size: 120_000 })
+  const answers = [
+    [picture("negras", 1024, 1024)],
+    [picture("miniatura", 1280, 720, "miniatura de YouTube · 1280 × 720"), picture("historia", 1080, 1920, "historia · 1080 × 1920"),
+      picture("portada", 1640, 624, "portada de Facebook · 1640 × 624"), file("pdf", "application/pdf"), file("svg", "image/svg+xml")],
+  ]
+  const messages = answers.flatMap((files, index) => ["USER", "ASSISTANT"].map((role) => ({
+    id: `${role}-${index}`, role, chatId: CHAT, timestamp: new Date().toISOString(),
+    content: role === "USER" ? ["crea unas zapatillas", "ahora en miniatura para YouTube, historia y portada, y en pdf y svg"][index] : "",
+    files: JSON.stringify(role === "USER" ? [] : files),
+  })))
+  await page.route("**/uploads/images/*", async route => {
+    await new Promise(resolve => setTimeout(resolve, 300)) // the pictures arrive after the text
+    return route.fulfill({ contentType: "image/svg+xml", body: drawing("#7c3aed", sizes[new URL(route.request().url()).pathname.split("/").pop()!]) })
+  })
+  await page.route(`**/api/chats/${CHAT}`, route => route.request().method() === "GET"
+    ? route.fulfill({ json: { chat: { id: CHAT, title: "Zapatillas", userId: "workspace-owner", messages } } })
+    : route.fallback())
+  await page.goto(`/agentes?id=${CHAT}${link}`)
+  return state
+}
+
+test("a chat opens at its end with every format in its shape, and a link opens it at a picture", async ({ page }, info) => {
+  const { errors } = await openFormats(page)
+  await expect(page.getByRole("group", { name: "Archivo: miniatura.svg" })).toBeInViewport({ timeout: 60_000 })
+  await expect(page.getByRole("group", { name: "Archivo: miniatura.pdf" })).toHaveCount(1)
+  // The SVG is a file to download, not one more picture.
+  await expect(page.getByTestId("image-action-chevron")).toHaveCount(4)
+  for (const [name, shape] of [["miniatura de YouTube", 1280 / 720], ["historia", 1080 / 1920], ["portada de Facebook", 1640 / 624]] as const) {
+    const box = (await page.locator("figure").filter({ hasText: name }).locator("img").boundingBox())!
+    expect(box.width / box.height).toBeCloseTo(shape, 1)
+  }
+  await page.screenshot({ path: info.outputPath("formatos.png") })
+
+  await page.goto(`/agentes?id=${CHAT}&message=ASSISTANT-0`)
+  await expect(page.locator('img[src*="/uploads/images/negras.png"]')).toBeInViewport({ timeout: 60_000 })
+  await expect(page.getByRole("group", { name: "Archivo: miniatura.svg" })).not.toBeInViewport()
+  expect(errors).toEqual([])
+})
+
+for (const { name, width, height } of [{ name: "computer", width: 1024, height: 640 }, { name: "phone", width: 390, height: 844 }]) {
+  test(`the menu of a picture is readable and stays on the screen: ${name}`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height })
+    const { errors, editor } = await openFormats(page)
+    const arrows = page.getByTestId("image-action-chevron")
+    await expect(arrows).toHaveCount(4, { timeout: 60_000 })
+    // The story is narrow and next to the edge: its menu used to go off the screen.
+    for (const index of [2, 3]) {
+      await arrows.nth(index).scrollIntoViewIfNeeded()
+      await arrows.nth(index).click()
+      const menu = page.getByTestId("image-action-menu")
+      await expect(menu).toBeVisible()
+      await expect.poll(async () => {
+        const box = (await menu.boundingBox())!
+        return box.x >= 0 && box.y >= 0 && box.x + box.width <= width && box.y + box.height <= height + 1
+      }).toBe(true)
+      await expect(menu).toHaveCSS("background-color", /^rgb\(/) // no transparency
+      const last = menu.getByRole("menuitem", { name: "Descargar" })
+      await expect.poll(() => last.evaluate((item) => {
+        const { x, y, width: w, height: h } = item.getBoundingClientRect()
+        return item.contains(document.elementFromPoint(x + w / 2, y + h / 2)) // nothing over it, neither the message box
+      })).toBe(true)
+      if (index === 2) await page.screenshot({ path: info.outputPath("menu.png") })
+      if (index === 2) await page.keyboard.press("Escape")
+      else await menu.getByRole("menuitem", { name: "Responder a esta imagen" }).click()
+      await expect(menu).toHaveCount(0)
+    }
+    await expect(page.getByTestId("composer-image-reply-banner")).toBeVisible()
+    await expect(editor).toBeFocused()
+    expect(errors).toEqual([])
+  })
+}

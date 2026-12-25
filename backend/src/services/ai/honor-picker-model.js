@@ -56,7 +56,12 @@ function prettyFallbackLabel(model) {
   return stripped
     .split(/[-_]+/)
     .filter(Boolean)
-    .map((token) => (/^\d/.test(token) ? token : token.charAt(0).toUpperCase() + token.slice(1)))
+    .map((token) => {
+      if (/^\d/.test(token)) return token;
+      // «GPT 6 Luna» under an answer, exactly as the picker writes it.
+      if (/^(?:gpt|oss|llm|glm)$/i.test(token)) return token.toUpperCase();
+      return token.charAt(0).toUpperCase() + token.slice(1);
+    })
     .join(' ');
 }
 

@@ -18,6 +18,7 @@ const { prepareEditCanvas, finishEditCanvas } = require('../src/services/media/i
 const { paintedShape } = require('../src/services/media/image-engine');
 const pictureFormats = require('../src/services/media/picture-format');
 const { classifyImageGenError } = require('../src/services/image-error-classifier');
+const { chatTitleAfter } = require('../src/services/chat-title');
 const { checkPaidTokenCap } = require('../src/services/plan-quota');
 const { streamControlKey } = require('../src/services/ai/stream-control');
 const routeFile = path.resolve(__dirname, '../src/routes/ai.js');
@@ -78,7 +79,7 @@ async function harness({ source = true, catalog = [], chatOwned = true, editable
     router: { post: (_path, ...args) => { handler = args.at(-1); } },
     body: () => chain, authenticateToken: () => {}, requirePaidPlan: () => () => {},
     validationResult: () => ({ isEmpty: () => true }),
-    streamControllers, streamControlKey,
+    chatTitleAfter, streamControllers, streamControlKey,
     require: createRequire(routeFile), sharp, pictureFormats, Buffer, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     console: { log() {}, warn() {}, error() {} },
     honorPickerModel: (model, { provider }) => ({ model, provider }), isGrokImageModelName: () => false,
