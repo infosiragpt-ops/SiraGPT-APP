@@ -11,7 +11,28 @@ const path = require('path');
 
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const MAX_BODY = 16_000;
-const DEFAULT_ROOT = process.env.SIRAGPT_USER_SKILLS_DIR || '/app/data/user-skills';
+const ROOT_BEFORE = '/app/data/user-skills';
+const BROUGHT = '.brought';
+const looked = new Set();
+
+/** The skills of everyone, on the disk of the uploads: it outlives the server that each publication replaces. */
+function skillsRoot(env = process.env) {
+  if (env.SIRAGPT_USER_SKILLS_DIR) return env.SIRAGPT_USER_SKILLS_DIR;
+  const root = path.join(env.UPLOAD_DIR || path.join(process.cwd(), 'uploads'), '.user-skills');
+  if (!looked.has(root)) { looked.add(root); bringFrom(ROOT_BEFORE, root); }
+  return root;
+}
+
+/** What people had in the folder of before, once: what they erase afterwards does not come back. */
+function bringFrom(before, root) {
+  try {
+    if (!fs.existsSync(before) || fs.existsSync(path.join(root, BROUGHT))) return;
+    fs.cpSync(before, root, { recursive: true, force: false, errorOnExist: false });
+    fs.writeFileSync(path.join(root, BROUGHT), new Date().toISOString());
+  } catch (error) {
+    console.warn('[skills] could not bring the ones of the folder before:', error?.code || error?.message);
+  }
+}
 
 function assertSkillName(name) {
   const clean = String(name || '').trim().toLowerCase();
@@ -23,7 +44,7 @@ function assertSkillName(name) {
   return clean;
 }
 
-function userRoot(userId, root = DEFAULT_ROOT) {
+function userRoot(userId, root = skillsRoot()) {
   const uid = String(userId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
   if (!uid) {
     const err = new Error('userId required');
@@ -44,7 +65,7 @@ function assertInsideRoot(file, root) {
   return resolved;
 }
 
-function persistUserSkill({ userId, name, description = '', body = '', root = DEFAULT_ROOT } = {}) {
+function persistUserSkill({ userId, name, description = '', body = '', root = skillsRoot() } = {}) {
   if (!String(userId || '').trim()) throw Object.assign(new Error('userId es obligatorio'), { code: 'user_required' });
   const clean = assertSkillName(name);
   const dir = path.join(userRoot(userId, root), clean);
@@ -64,7 +85,7 @@ function persistUserSkill({ userId, name, description = '', body = '', root = DE
   return { ok: true, name: clean, persisted: true, userId: String(userId) };
 }
 
-function listPersistedSkills({ userId, root = DEFAULT_ROOT } = {}) {
+function listPersistedSkills({ userId, root = skillsRoot() } = {}) {
   if (!String(userId || '').trim()) return [];
   const dir = userRoot(userId, root);
   let entries = [];
@@ -79,7 +100,7 @@ function listPersistedSkills({ userId, root = DEFAULT_ROOT } = {}) {
   return out;
 }
 
-function loadPersistedSkill({ userId, name, root = DEFAULT_ROOT } = {}) {
+function loadPersistedSkill({ userId, name, root = skillsRoot() } = {}) {
   if (!String(userId || '').trim()) return null;
   const clean = assertSkillName(name);
   const file = path.join(userRoot(userId, root), clean, 'SKILL.md');
@@ -92,19 +113,24 @@ function loadPersistedSkill({ userId, name, root = DEFAULT_ROOT } = {}) {
   }
 }
 
-function deletePersistedSkill({ userId, name, root = DEFAULT_ROOT } = {}) {
+/** What is erased goes from the folder of before too. */
+function deletePersistedSkill({ userId, name, root = skillsRoot(), before = ROOT_BEFORE } = {}) {
   if (!String(userId || '').trim()) return { deleted: false, error: 'user_required' };
   const clean = assertSkillName(name);
   const dir = path.join(userRoot(userId, root), clean);
   assertInsideRoot(dir, userRoot(userId, root));
   try {
-    fs.rmSync(dir, { recursive: true, force: true });
+    for (const folder of [dir, path.join(userRoot(userId, before), clean)]) fs.rmSync(folder, { recursive: true, force: true });
     return { ok: true, name: clean, deleted: true, userId: String(userId) };
   } catch {
     return { ok: false, error: 'skill_delete_failed', name: clean };
   }
 }
 
+/** Everything that an account kept here, when it is erased. */
+function eraseUserSkills({ userId, root = skillsRoot(), before = ROOT_BEFORE } = {}) {
+  for (const folder of [root, before]) fs.rmSync(userRoot(userId, folder), { recursive: true, force: true });
+}
 
 // Per-user skills state (claude.ai «Ajustes → Skills»): which catalog skills
 // are installed, which skills are switched off, and which default-installed
@@ -167,7 +193,7 @@ function cleanImports(value) {
   return out;
 }
 
-function readSkillState({ userId, root = DEFAULT_ROOT } = {}) {
+function readSkillState({ userId, root = skillsRoot() } = {}) {
   if (!String(userId || '').trim()) return normalizeSkillState(null);
   const file = path.join(userRoot(userId, root), STATE_FILE);
   assertInsideRoot(file, userRoot(userId, root));
@@ -178,7 +204,7 @@ function readSkillState({ userId, root = DEFAULT_ROOT } = {}) {
   }
 }
 
-function writeSkillState({ userId, state, root = DEFAULT_ROOT } = {}) {
+function writeSkillState({ userId, state, root = skillsRoot() } = {}) {
   if (!String(userId || '').trim()) throw Object.assign(new Error('userId es obligatorio'), { code: 'user_required' });
   const dir = userRoot(userId, root);
   const file = path.join(dir, STATE_FILE);
@@ -192,7 +218,7 @@ function writeSkillState({ userId, state, root = DEFAULT_ROOT } = {}) {
   return clean;
 }
 
-function searchPersistedSkills({ userId, query, limit = 8, root = DEFAULT_ROOT } = {}) {
+function searchPersistedSkills({ userId, query, limit = 8, root = skillsRoot() } = {}) {
   const uid = String(userId || '').trim();
   if (!uid) return [];
   const q = String(query || '').trim().toLowerCase().slice(0, 200);
@@ -225,6 +251,9 @@ module.exports = {
   listPersistedSkills,
   loadPersistedSkill,
   deletePersistedSkill,
+  eraseUserSkills,
+  skillsRoot,
+  bringFrom,
   assertSkillName,
   assertInsideRoot,
 };

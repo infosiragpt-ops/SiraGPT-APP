@@ -273,3 +273,38 @@ test('route segments are reserved skill names and disk failures are server error
     (e) => e.status === 500 && e.code === 'persist_failed',
   );
 });
+
+test('skills live on the disk of the uploads, which outlives the server of each publication', () => {
+  assert.equal(persist.skillsRoot({ UPLOAD_DIR: '/data/up' }), path.join('/data/up', '.user-skills'));
+  assert.equal(persist.skillsRoot({ UPLOAD_DIR: '/data/up', SIRAGPT_USER_SKILLS_DIR: '/data/mine' }), '/data/mine');
+  const { classifyUploadPath } = require('../src/middleware/upload-static-access');
+  assert.equal(classifyUploadPath('.user-skills/u1/acta/SKILL.md').kind, 'blocked', 'nobody opens them by their address');
+});
+
+test('the skills of the folder of before come once: what a person erases does not come back', () => {
+  const before = tmpDir('sira-skills-before-');
+  const root = path.join(tmpDir('sira-skills-now-'), '.user-skills');
+  persist.persistUserSkill({ userId: 'u1', name: 'acta', description: 'De antes', body: '# Antes', root: before });
+  persist.persistUserSkill({ userId: 'u1', name: 'carta', description: 'De antes', body: '# Antes', root: before });
+  persist.persistUserSkill({ userId: 'u1', name: 'carta', description: 'De ahora', body: '# Ahora', root });
+  persist.bringFrom(before, root);
+  assert.deepEqual(persist.listPersistedSkills({ userId: 'u1', root }).map((s) => s.name).sort(), ['acta', 'carta']);
+  assert.match(persist.loadPersistedSkill({ userId: 'u1', name: 'carta', root }).body, /De ahora/, 'the newer one stays');
+  persist.bringFrom(before, root);
+  persist.deletePersistedSkill({ userId: 'u1', name: 'acta', root, before });
+  persist.bringFrom(before, root);
+  for (const folder of [root, before]) assert.deepEqual(persist.listPersistedSkills({ userId: 'u1', root: folder }).map((s) => s.name), ['carta'], 'erased is erased everywhere');
+  persist.bringFrom(path.join(before, 'no-existe'), path.join(root, 'otra'));
+  assert.equal(fs.existsSync(path.join(root, 'otra')), false);
+});
+
+test('an account that is erased takes its skills with it, and only its own', () => {
+  const root = tmpDir('sira-skills-erase-');
+  const before = tmpDir('sira-skills-erase-before-');
+  const folders = [root, before];
+  for (const folder of folders) for (const userId of ['u1', 'u2']) persist.persistUserSkill({ userId, name: 'acta', body: '# Acta', root: folder });
+  persist.eraseUserSkills({ userId: 'u1', root, before });
+  assert.deepEqual(folders.map((folder) => persist.listPersistedSkills({ userId: 'u1', root: folder }).length), [0, 0], 'also the copy of the folder of before');
+  assert.deepEqual(folders.map((folder) => persist.listPersistedSkills({ userId: 'u2', root: folder }).length), [1, 1]);
+  assert.throws(() => persist.eraseUserSkills({ userId: '../', root }), /userId required/);
+});
