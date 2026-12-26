@@ -3,7 +3,6 @@
 // Shared with the chat admission check. No ZIP, filesystem or model access.
 const { documentOutputIntent } = require('../document-editing/document-output-intent');
 const { mention, indicator, numberedMention } = require('../document-editing/occurrence-notation');
-const { calmText } = require('../../utils/calm-text');
 const fold = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 const change = '(?:cambia(?:r|me)?|sustituye|reemplaza(?:r)?|modifica(?:r)?|actualiza(?:r)?|corrige)';
 const only = '(?:(?:solo|unicamente|solamente) )?';
@@ -115,7 +114,7 @@ function sectionChanges(prepared) {
 }
 
 function prepareContextRequest(request) {
-  const input = calmText(request);
+  const input = String(request || '');
   if (input.length > 6000 || /[§\uE000\uE001]/u.test(input)) return null;
   const { sourceInstruction } = documentOutputIntent(input);
   const values = [];
