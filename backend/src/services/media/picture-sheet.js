@@ -127,7 +127,7 @@ async function placeTogether(pictures, { layout = 'grid', title = '', labels = [
 
 /** How long each one stays: «cada una 2 segundos», or «un gif de 10 segundos» shared among them. */
 function secondsEach(request, count) {
-  const said = Number(/(\d+(?:[.,]\d+)?)\s*(?:s|seg|segs|segundos?|sec|secs|seconds?)\b/i.exec(request)?.[1]?.replace(',', '.'));
+  const said = Number(/(\d{1,4}(?:[.,]\d{1,3})?) ?(?:s|seg|segs|segundos?|sec|secs|seconds?)\b/i.exec(request)?.[1]?.replace(',', '.'));
   if (!said) return 1;
   return Math.min(10, Math.max(0.1, /\b(?:cada|each|per)\b/i.test(request) ? said : said / count));
 }

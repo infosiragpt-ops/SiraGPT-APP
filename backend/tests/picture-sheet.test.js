@@ -59,6 +59,9 @@ test('several go one after another in a GIF, each one whole and as long as it wa
   const square = await sharp(await slideShow(photos, { format: { width: 1080, height: 1080 } }), { animated: true }).metadata();
   assert.deepEqual([square.width, square.pageHeight, square.delay[0]], [640, 640, 1000]);
 
+  const start = performance.now();
+  assert.equal(secondsEach(`un gif ${'1'.repeat(200_000)}`, 5), 1);
+  assert.ok(performance.now() - start < 500);
   for (const [request, seconds] of [['haz un gif con estas fotos', 1], ['un gif, cada una 2 segundos', 2], ['un gif de 10 segundos', 2], ['0,5 s each', 0.5], ['un gif de 900 segundos', 10]]) assert.equal(secondsEach(request, 5), seconds, request);
 });
 

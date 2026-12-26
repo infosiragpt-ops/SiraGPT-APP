@@ -402,6 +402,19 @@ test('«haz un gif de este video» is made from the file of the person, and then
   assert.equal(await color(await until(() => line().originalPrompt?.startsWith('mejor') && line().type === 'image' && line(), 'the other part')), 'blue');
   assert.equal(h.db.rows.filter(({ role }) => role === 'USER').at(-1).files, undefined, 'the video was not sent again');
 
+  // It needs no model, and a clip that has to be made does.
+  const { findUnique } = h.prisma.aiModel;
+  h.prisma.aiModel.findUnique = async () => null;
+  for (const [model, status] of [[undefined, 400], ['veo-fast', 403]]) {
+    await ask({ prompt: 'haz un gif del segundo 0 al 1 de este video', files: ['own-video'], model });
+    assert.equal(await color(await until(() => line().originalPrompt?.includes('segundo 0') && line().type === 'image' && line(), 'the GIF without a model')), 'red');
+    h.db.rows.length = 0;
+    for (const prompt of ['un gif de un gato que salta', 'haz un gif de este video', 'mejor del 5 al 8']) {
+      assert.equal((await post('/api/ai/generate-video', { prompt, model, chatId: 'chat-1' })).status, status, prompt);
+    }
+  }
+  h.prisma.aiModel.findUnique = findUnique;
+
   await ask({ prompt: 'un gif del segundo 30 al 35', files: ['own-video'] });
   assert.equal((await lineIs('failed')).error, 'El video dura 3 s. Di qué parte quieres en GIF.');
   await ask({ prompt: 'pásalo a gif', files: ['only-sound'] });

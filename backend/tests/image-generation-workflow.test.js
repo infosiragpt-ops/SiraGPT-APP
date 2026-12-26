@@ -374,6 +374,19 @@ test('canonical edit preserves every reference and records source lineage with t
   assert.deepEqual(JSON.parse(calls.messages[0].files).map((file) => file.fileId), ['palette', 'logo']);
 });
 
+test('more pictures than a model takes at once are never left out in silence', async () => {
+  const ten = Array.from({ length: 10 }, (_, index) => `photo-${index}`);
+  const { request, calls } = await harness({ references: ten });
+  const refused = await request({ referenceFileIds: ten, prompt: 'Diseña un anuncio profesional con estas referencias' });
+  assert.deepEqual([refused.body.code, refused.body.error], ['E_PARAMS', 'Una imagen nueva puede salir de hasta 8 a la vez, y son 10. Di cuáles usar, o pide un collage: ahí caben todas.']);
+  assert.equal(calls.edit.length + calls.generate.length, 0);
+  const sheet = await request({ referenceFileIds: ten, operation: 'edit', prompt: 'haz un collage con todas' });
+  assert.deepEqual([sheet.body.error, sheet.body.files?.[0].processing], [undefined, 'local-sheet']);
+  const eight = await harness({ references: ten.slice(0, 8) });
+  assert.ok(!(await eight.request({ referenceFileIds: ten.slice(0, 8), prompt: 'Diseña un anuncio profesional con estas referencias' })).body.error);
+  assert.equal(eight.calls.edit[0].referenceImages.length, 7);
+});
+
 test('references without an explicit fileId select the first reference, never a historical source', async () => {
   const { request, calls } = await harness({ references: ['logo', 'palette'] });
   const res = await request({ referenceFileIds: ['logo', 'palette'], prompt: 'Diseña un anuncio profesional con estas referencias' });

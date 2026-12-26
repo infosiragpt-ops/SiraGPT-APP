@@ -63,7 +63,11 @@ const PICTURES = nouns(
   'images?', 'photos?', 'photographs?', 'pictures?', 'drawings?', 'illustrations?', 'paintings?', 'artworks?', 'portraits?', 'sketch(?:es)?', 'cartoons?', 'icons?', 'clip ?arts?',
   `${SOCIAL} (?:covers?|banners?|posts?)`, 'album covers?', 'coloring pages?',
 );
-const NUMBER = '(?:\\d{1,2}|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|two|three|four|five|six|seven|eight|nine|ten)';
+const NUMBERS = {
+  dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10, once: 11, doce: 12,
+  two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
+};
+const NUMBER = `(?:\\d{1,2}|${Object.keys(NUMBERS).join('|')})`;
 const SOME = `(?:(?:un|una|unos|unas|otr[oa]s?|algun|algun[oa]s?|vari[oa]s|much[oa]s|mas|nuev[oa]s?|a|an|another|some|more|one|new|${NUMBER}|un[ao]? (?:par|serie|coleccion|juego|set) de|a (?:couple|series|set) of)\\s+)`;
 const GLUE = 'de|del|la|el|lo|los|las|con|para|por|en|a|al|sobre|que|y|e|o|u|sin|mi|mis|tu|tus|su|sus|este|esta|estos|estas|esto|ese|esa|esos|esas|eso|como|segun|hacia|desde|entre|contra|cada|of|the|with|for|about|from|to|into|in|on|that|this|my|your|his|her|its|and|or|un|una|is|are|es|son';
 // Up to three plain words between «una» and «imagen»: «una hermosa imagen».
@@ -282,7 +286,7 @@ function pictureRequest(text) {
 }
 
 const COUNTS = {
-  'un par de': 2, 'a couple of': 2, dos: 2, two: 2, tres: 3, three: 3, cuatro: 4, four: 4, cinco: 5, five: 5, seis: 6, six: 6, siete: 7, seven: 7, ocho: 8, eight: 8, nueve: 9, nine: 9, diez: 10, ten: 10,
+  'un par de': 2, 'a couple of': 2, ...NUMBERS,
   varias: 3, varios: 3, algunas: 3, algunos: 3, multiples: 3, diferentes: 3, distintas: 3, distintos: 3, several: 3, multiple: 3, different: 3,
 };
 const COUNT = `\\d{1,2}|${Object.keys(COUNTS).join('|')}`;
@@ -512,10 +516,14 @@ function pictureDoubt(text, { inView = false } = {}) {
   return clauses.map(withoutLead).every((clause) => (QUESTION_RE.test(clause) || ANSWERS_RE.test(clause)) && !THEN_ORDER_RE.test(clause)) ? (inView ? 'answer' : null) : 'any';
 }
 
-const ORDINALS = { primer: 0, segund: 1, tercer: 2, cuart: 3, quint: 4, sext: 5, first: 0, second: 1, third: 2, fourth: 3, '1ra': 0, '1era': 0, '2da': 1, '3ra': 2, '3era': 2, '4ta': 3, '5ta': 4 };
+const ORDINALS = { primer: 0, segund: 1, tercer: 2, cuart: 3, quint: 4, sext: 5, septim: 6, octav: 7, noven: 8, decim: 9, undecim: 10, duodecim: 11,
+  first: 0, second: 1, third: 2, fourth: 3, fifth: 4, sixth: 5, seventh: 6, eighth: 7, ninth: 8, tenth: 9, eleventh: 10, twelfth: 11, '1ra': 0, '1era': 0, '2da': 1, '3ra': 2, '3era': 2, '4ta': 3, '5ta': 4 };
 const NOTHING_ELSE = `(?=$| (?:${GLUE}|pero|mas|menos|que|one|opcion|version|propuesta|option|me|pon(?:le)?|quita(?:le)?|cambia(?:le)?|agrega(?:le)?|escribe)\\b| ${NOUN})`;
-const ORDINAL_RE = new RegExp(`(?:^|\\s)(?:(primer|segund|tercer|cuart|quint|sext)[oa]?|(first|second|third|fourth|1ra|1era|2da|3ra|3era|4ta|5ta)|(ultim[oa]|last)|(del medio|de en medio|middle)|(?:${NOUN}|la|el|opcion|numero|nro|version|propuesta|option|number) (?:numero )?(\\d))${NOTHING_ELSE}`, 'g');
-const A_DATE_RE = /\b(?:la|el) \d (?:de|del) (?:la |el )?(?:manana|tarde|noche|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)\b/g;
+const ORDINAL_RE = new RegExp(`(?:^|\\s)(?:(primer|segund|tercer|cuart|quint|sext|septim|octav|noven|decim|undecim|duodecim)[oa]?|(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|1ra|1era|2da|3ra|3era|4ta|5ta)|(ultim[oa]|last)|(del medio|de en medio|middle)|(?:${NOUN}|la|el|opcion|numero|nro|version|propuesta|option|number) (?:numero )?(${NUMBER}))${NOTHING_ELSE}`, 'g');
+// «la 3, 5 y 8», «las 3 y 10»: more places after the first one.
+const ONE_MORE_RE = new RegExp(`^(\\d{1,2})(?=$| (?:${GLUE}|juntas|juntos|together)\\b| (?:mas|menos) [a-z])`);
+const FIRST_OF_SOME_RE = /(?:^|\s)l[ao]s (\d{1,2})$/;
+const A_DATE_RE = new RegExp(`\\b(?:la|el) ${NUMBER} (?:de|del) (?:la |el )?(?:manana|tarde|noche|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)\\b`, 'g');
 // «las dos primeras», «los 3 últimos», «the last two»
 const ENDS_RE = new RegExp(`\\b(?:(${NUMBER}) (primer|ultim)[ao]s|(primer|ultim)[ao]s (${NUMBER})|(first|last) (${NUMBER}))${NOTHING_ELSE}`);
 // «todas», «ambas», «cada una», «las tres»; «quita todas las letras» and «a las 3» are something else.
@@ -531,18 +539,26 @@ const BUT_RE = /\b(?:menos|excepto|salvo|except|but)\b/;
  */
 function picturesMeant(text, count) {
   if (!(count > 1)) return null;
-  const clauses = clausesOf(fold(text)).map((clause) => marked(clause.replace(A_DATE_RE, ' '), PICTURES));
+  const clauses = clausesOf(fold(text).replace(/(\d),(?=\d)/g, '$1, ')).map((clause) => marked(clause.replace(A_DATE_RE, ' '), PICTURES));
   const places = [...Array(count).keys()];
-  const numbered = (clause) => [...clause.matchAll(ORDINAL_RE)].map(([, word, short, last, middle, digit]) => (
-    last ? count - 1 : middle ? (count === 3 ? 1 : -1) : digit ? Number(digit) - 1 : ORDINALS[word || short]
-  )).filter((place) => place >= 0 && place < count);
+  const numbered = (list) => {
+    let named = false;
+    return list.flatMap((clause, at) => {
+      const more = (named && ONE_MORE_RE.exec(clause)) || (ONE_MORE_RE.test(list[at + 1] || '') && FIRST_OF_SOME_RE.exec(clause));
+      const said = more ? [more[1] - 1] : [...clause.matchAll(ORDINAL_RE)].map(([, word, short, last, middle, number]) => (
+        last ? count - 1 : middle ? (count === 3 ? 1 : -1) : number ? (NUMBERS[number] || Number(number)) - 1 : ORDINALS[word || short]
+      ));
+      named = said.length > 0;
+      return said;
+    }).filter((place) => place >= 0 && place < count);
+  };
   const every = clauses.findIndex((clause) => {
     const said = EVERY_ONE_RE.exec(clause);
     return said && (!said[1] || (COUNTS[said[1]] || Number(said[1])) === count);
   });
   if (every >= 0) {
     const rest = [clauses[every].split(BUT_RE).slice(1).join(' '), ...clauses.slice(every + 1)];
-    const without = BUT_RE.test(clauses[every]) ? rest.flatMap(numbered) : [];
+    const without = BUT_RE.test(clauses[every]) ? numbered(rest) : [];
     return places.filter((place) => !without.includes(place));
   }
   for (const clause of clauses) {
@@ -550,7 +566,7 @@ function picturesMeant(text, count) {
     const many = COUNTS[before || after || englishCount] || Number(before || after || englishCount);
     if (many > 0) return /^(?:primer|first)/.test(end || endFirst || english) ? places.slice(0, many) : places.slice(-many);
   }
-  const named = [...new Set(clauses.flatMap(numbered))];
+  const named = [...new Set(numbered(clauses))];
   return named.length ? named : null;
 }
 

@@ -12054,7 +12054,7 @@ router.post(
         ({ fileId, referenceFileIds } = fromBefore);
         requestedOperation = 'edit';
       }
-      const { resolveImageSources, drawnHere } = require('../services/media/image-source');
+      const { resolveImageSources, drawnHere, MAX_REFERENCE_IMAGES } = require('../services/media/image-source');
       const { shapeOf, keepInside, pagesOf, pictureName } = require('../services/media/picture-file');
       const sourceAccess = {
         prisma, userId: req.user.id, chatId, signal: requestAbortController.signal, requireChatOwnership: true, most: pictureSheet.MOST_ON_SHEET,
@@ -12582,7 +12582,7 @@ router.post(
             prompt: instruction,
             imageBuffer: its.editCanvas.imageBuffer,
             mimeType: its.editCanvas.mimeType,
-            referenceImages: sources.slice(1, 8).map(({ buffer, mimeType }) => ({ buffer, mimeType })),
+            referenceImages: sources.slice(1).map(({ buffer, mimeType }) => ({ buffer, mimeType })),
             maskBuffer: its.editCanvas.maskBuffer,
             aspectRatio: canvas.aspectRatio, background, canvas: canvas.size, timeoutMs,
           }),
@@ -12842,6 +12842,10 @@ router.post(
         if (rewords) await wordThePicture();
         if (!written && !pieces.length) sheet ||= askedSheet;
         if (sheet || split) return arrange();
+        const together = Math.max(sourceImages.length, material.length);
+        if (together > MAX_REFERENCE_IMAGES) {
+          throw Object.assign(new Error(`Una imagen nueva puede salir de hasta ${MAX_REFERENCE_IMAGES} a la vez, y son ${together}. Di cuáles usar, o pide un collage: ahí caben todas.`), { code: 'E_PARAMS' });
+        }
         planJobs();
         const show = () => report(jobs.map(frameOf));
         show();
@@ -13148,25 +13152,27 @@ router.post(
         if (saidRatio) effectiveAspectRatio = saidRatio;
       } catch (_) { /* best-effort: keep the selected video aspect ratio */ }
       const requestedVideoModel = String(model || '').trim();
-      if (!requestedVideoModel) {
-        return res.status(400).json({
-          error: 'Selecciona un modelo de video activo en Admin > AI Models antes de generar video.',
-          code: 'video_model_required',
+      let adminModel = null;
+      if (requestedVideoModel) {
+        await modelSyncService.ensureStaticCatalogModels({ types: ['VIDEO'], maxAgeMs: modelSyncService.STATIC_CATALOG_MEMO_MS });
+        adminModel = await prisma.aiModel.findUnique({
+          where: { name: requestedVideoModel },
+          select: { displayName: true, isActive: true, type: true },
         });
       }
-
-      await modelSyncService.ensureStaticCatalogModels({ types: ['VIDEO'], maxAgeMs: modelSyncService.STATIC_CATALOG_MEMO_MS });
-      const adminModel = await prisma.aiModel.findUnique({
-        where: { name: requestedVideoModel },
-        select: { displayName: true, isActive: true, type: true },
-      });
-      if (!adminModel || adminModel.type !== 'VIDEO' || !adminModel.isActive) {
-        return res.status(403).json({
-          error: `El modelo de video "${adminModel?.displayName || requestedVideoModel}" no esta activo. Activalo en Admin > AI Models antes de usarlo.`,
-          code: 'video_model_inactive',
-          model: requestedVideoModel,
-        });
-      }
+      const withoutModel = () => (requestedVideoModel ? res.status(403).json({
+        error: `El modelo de video "${adminModel?.displayName || requestedVideoModel}" no esta activo. Activalo en Admin > AI Models antes de usarlo.`,
+        code: 'video_model_inactive',
+        model: requestedVideoModel,
+      }) : res.status(400).json({
+        error: 'Selecciona un modelo de video activo en Admin > AI Models antes de generar video.',
+        code: 'video_model_required',
+      }));
+      const hasModel = Boolean(adminModel?.isActive && adminModel.type === 'VIDEO');
+      // A video that is already there becomes a GIF here, without one.
+      const gifRequest = require('../services/media/gif-request');
+      const mayBeHere = gifRequest.gifOfVideo(prompt) || gifRequest.anotherPart(prompt);
+      if (!hasModel && !mayBeHere) return withoutModel();
 
       const requestedDuration = Number(duration);
       const modelName = requestedVideoModel.toLowerCase();
@@ -13225,13 +13231,11 @@ router.post(
       addProcessedImageUrl(image_url);
 
       console.log('Initial image URLs:', processedImageUrls.length);
+      const recent = mayBeHere && chat && !files?.length && !processedImageUrls.length ? (await prisma.message.findMany({
+        where: { chatId, deletedAt: null }, orderBy: { timestamp: 'desc' }, take: 12, select: { content: true, files: true },
+      })).reverse() : [];
       // «haz un gif de este video»: the person's own one, made here from its file.
-      const gifRequest = require('../services/media/gif-request');
-      let ownVideo = null;
-      if (!files?.length && !processedImageUrls.length && chat && gifRequest.anotherPart(prompt)) {
-        const recent = await prisma.message.findMany({ where: { chatId, deletedAt: null }, orderBy: { timestamp: 'desc' }, take: 12, select: { files: true } });
-        ownVideo = gifRequest.ownVideoInView(recent.reverse());
-      }
+      let ownVideo = gifRequest.anotherPart(prompt) ? gifRequest.ownVideoInView(recent) : null;
       if (files && files.length > 0) {
         try {
           const artifactFiles = files.filter((id) => /^(?:artifact:)?[a-f0-9]{6,64}$/i.test(String(id)) && (
@@ -13265,6 +13269,7 @@ router.post(
           return res.status(422).json({ code: 'E_PARAMS', error: 'No se pudieron recuperar los archivos de referencia. Vuelve a adjuntarlos antes de generar el vídeo.' });
         }
       }
+      if (!hasModel && !ownVideo && !(gifRequest.onlyAsksGif(prompt) && gifRequest.videoInView(recent))) return withoutModel();
       const withPicture = processedImageUrls.length > 0;
       const requested = ownVideo
         ? { text: prompt, again: false, last: null, read: true }
@@ -13381,7 +13386,7 @@ router.post(
           : processedImageUrls.length > 1 ? 'reference-to-video' : processedImageUrl ? 'image-to-video' : 'text-to-video';
         const madeBy = ownVideo ? { ownVideo } : {
           model: videoResponse.data.model || requestedVideoModel,
-          modelDisplayName: videoResponse.data.modelDisplayName || adminModel.displayName || requestedVideoModel,
+          modelDisplayName: videoResponse.data.modelDisplayName || adminModel?.displayName || requestedVideoModel,
         };
 
         // ✅ Save user message with complete file information if chatId provided

@@ -324,6 +324,11 @@ test('which of the pictures in view the words mean', () => {
     ['quita el gato de la segunda y ponlo en la primera', 2, [1, 0]],
     // Two of three, another thing that is counted, an hour, a date.
     ['une las dos', 3, null], ['quita todas las letras', 3, null], ['los dos perros más grandes', 2, null], ['nos vemos a las 3 de la tarde', 3, null], ['el 2 de mayo', 3, null],
+    // A set has up to twelve.
+    ['anima la imagen 10', 12, [9]], ['la 11 con fondo azul', 12, [10]], ['la duodécima en negro', 12, [11]], ['the tenth one', 12, [9]], ['la imagen siete', 12, [6]], ['la foto 13', 12, null],
+    ['pon las doce en blanco y negro', 12, [...Array(12).keys()]], ['todas menos la 10', 11, [0, 1, 2, 3, 4, 5, 6, 7, 8, 10]],
+    ['las imágenes 3, 5 y 10', 12, [2, 4, 9]], ['la 3,5 y 8 en azul', 12, [2, 4, 7]], ['las 2 y 4 más oscuras', 12, [1, 3]], ['las 3 y 10', 12, [2, 9]], ['la primera y la décima', 12, [0, 9]],
+    ['el 10 de mayo', 12, null], ['el dos de mayo', 12, null], ['a las 10', 12, null], ['ponle 3 estrellas y 5 lunas', 12, null], ['la primera con 10 velas y 5 globos', 12, [0]],
     ['la segunda línea', 3, null], ['ahora en azul', 3, null], ['ponle un sombrero a la segunda', 1, null], ['la quinta', 3, null],
   ]) assert.deepEqual(picturesMeant(text, count), places, text);
 });

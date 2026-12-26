@@ -12356,10 +12356,13 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
    * what is asked next is read again and not taken for another video.
    */
   const handleVideoGeneration = async (prompt: string, files?: string[], sourceFiles: any[] = [], explicitTargetDurationSeconds?: number | null, explicitSourceImageUrls?: string[]): Promise<boolean> => {
+    // «pásalo a gif» after a video: that same one, unless a picture goes with it. It is made without a model.
+    const sameVideo = Boolean(ownVideoForGif(prompt, sourceFiles, currentChat?.messages || []))
+      || (!files?.length && !explicitSourceImageUrls?.length && onlyAsksGif(prompt) && Boolean(videoInView(currentChat?.messages || [])));
     // Asked for in words, with the video tool off: its models are not here yet.
-    const videoModels = videoModelsForComposer.length ? videoModelsForComposer : await refreshVideoModels().catch((): any[] => []);
+    const videoModels = videoModelsForComposer.length || sameVideo ? videoModelsForComposer : await refreshVideoModels().catch((): any[] => []);
     const activeVideoModel = selectedVideoModel.trim() || videoModels[0]?.name || "";
-    if (!activeVideoModel) {
+    if (!activeVideoModel && !sameVideo) {
       toast.error('Activa un modelo VIDEO en Admin > AI Models antes de generar video.');
       isGeneratingVideoRef.current = false;
       return false;
@@ -12401,9 +12404,6 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     const promptResolution = extractRequestedVideoResolution(prompt);
     // A GIF is silent: its sound would only cost more.
     const promptAudio = wantsGif(prompt) ? false : extractRequestedVideoAudio(prompt);
-    // «pásalo a gif» after a video: that same one, unless a picture goes with it.
-    const sameVideo = Boolean(ownVideoForGif(prompt, sourceFiles, currentChat?.messages || []))
-      || (!files?.length && !explicitSourceImageUrls?.length && onlyAsksGif(prompt) && Boolean(videoInView(currentChat?.messages || [])));
     const sourceImageUrls = explicitSourceImageUrls
       ?? ((!files?.length && !sameVideo && shouldUseLatestImageForVideo(prompt))
         ? collectLatestVideoReferenceUrls(currentChat?.messages || [])
