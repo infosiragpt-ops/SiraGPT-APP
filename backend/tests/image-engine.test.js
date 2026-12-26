@@ -537,6 +537,34 @@ test('editImage sends count, quality and the real PNG mask to the pinned OpenAI 
   } finally { restoreEnv(); }
 });
 
+test('the photo of a phone is sent at a size that the models take, and its mask with it', async () => {
+  const sharp = require('sharp');
+  const [width, height] = [4032, 3024];
+  const canvas = (channels) => sharp({ create: { width, height, channels, background: '#80808000', noise: { type: 'gaussian', mean: 128, sigma: 12 } } });
+  // The canvas of an edit is a PNG: twelve megapixels weigh more than the 20 MB of an image.
+  const photo = await canvas(3).png({ compressionLevel: 1 }).toBuffer();
+  assert.ok(photo.length > 20 * 1024 * 1024, `${photo.length}`);
+  const mask = await sharp({ create: { width, height, channels: 4, background: '#ffffffff' } }).png().toBuffer();
+  setEnv({ OPENAI_API_KEY: 'sk-x' });
+  const calls = [];
+  _internal.setOpenAIFactory(fakeOpenAIFactory({ onEdit: async (payload) => { calls.push(payload); return { data: [{ b64_json: 'ONE' }] }; } }));
+  try {
+    const sent = async (more) => {
+      const result = await engine.editImage({ model: 'gpt-image-2', prompt: 'ponle un gorro', imageBuffer: photo, mimeType: 'image/png', canvas: { width, height }, ...more });
+      assert.equal(result.ok, true, result.error);
+      const read = async (file) => { const bytes = Buffer.from(await file.arrayBuffer()); const { width: w, height: h, format } = await sharp(bytes).metadata(); return { w, h, format, type: file.type, megabytes: bytes.length / 1048576 }; };
+      const { image, mask: sentMask } = calls.at(-1);
+      return [await read(image), sentMask && await read(sentMask)];
+    };
+    const [whole] = await sent();
+    assert.deepEqual([whole.w, whole.h, whole.format, whole.type], [3840, 2880, 'jpeg', 'image/jpeg']);
+    assert.ok(whole.megabytes < 15, `${whole.megabytes}`);
+    const [picture, zone] = await sent({ maskBuffer: mask });
+    assert.deepEqual([picture.w, picture.h, picture.type], [2560, 1920, 'image/png']);
+    assert.deepEqual([zone.w, zone.h, zone.type], [2560, 1920, 'image/png']);
+  } finally { restoreEnv(); }
+});
+
 test('OpenRouter edit uses its own API, preserves model and transmits original image bytes', async () => {
   setEnv({ OPENROUTER_API_KEY: 'or-x', OPENAI_API_KEY: 'sk-x', GEMINI_API_KEY: 'g-x' });
   const calls = [];

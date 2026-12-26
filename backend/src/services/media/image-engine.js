@@ -832,6 +832,22 @@ function canEditImage(spec = {}) {
   return route.provider !== 'openrouter' || !model || OPENROUTER_IMAGE_INPUT_RE.test(model);
 }
 
+// The photo of a phone is larger than anything a model paints and, as the PNG of a canvas, weighs more than they take.
+const HEAVY_BYTES = 8 * 1024 * 1024;
+const MASKED_SIDE = 2560;
+
+/** What is sent to be edited, at a size that the model can use. A mask has the type and the size of its picture. */
+async function sentPicture({ imageBuffer, mimeType, maskBuffer }) {
+  if (imageBuffer.length <= HEAVY_BYTES) return { imageBuffer, mimeType, maskBuffer };
+  const open = (buffer) => require('sharp')(buffer, { limitInputPixels: 80 * 1024 * 1024 });
+  const side = maskBuffer ? MASKED_SIDE : LONGEST_EDGE;
+  const fitted = (buffer, kernel = 'lanczos3') => open(buffer).resize({ width: side, height: side, fit: 'inside', withoutEnlargement: true, kernel });
+  if (maskBuffer) return { imageBuffer: await fitted(imageBuffer).png().toBuffer(), mimeType: 'image/png', maskBuffer: await fitted(maskBuffer, 'nearest').png().toBuffer() };
+  return (await open(imageBuffer).stats()).isOpaque
+    ? { imageBuffer: await fitted(imageBuffer).flatten().jpeg({ quality: 95, chromaSubsampling: '4:4:4' }).toBuffer(), mimeType: 'image/jpeg' }
+    : { imageBuffer: await fitted(imageBuffer).webp({ quality: 95 }).toBuffer(), mimeType: 'image/webp' };
+}
+
 /**
  * Edit an existing image with a natural-language instruction (img2img).
  * Uses the selected provider only. With no selection, chooses one configured
@@ -853,11 +869,13 @@ async function editImage(spec = {}) {
   }
   const referenceImages = spec.referenceImages ?? [];
   const { MAX_REFERENCE_IMAGES, MAX_REFERENCE_BYTES, MAX_IMAGE_BYTES } = require('./image-source');
+  // One that cannot be opened here is sent as it came: the provider says what is wrong with it.
+  const { imageBuffer, mimeType, maskBuffer } = await sentPicture(spec).catch(() => spec);
   if (!Array.isArray(referenceImages) || referenceImages.length >= MAX_REFERENCE_IMAGES
     || referenceImages.some((image) => !Buffer.isBuffer(image?.buffer) || !image.buffer.length
       || image.buffer.length > MAX_IMAGE_BYTES || !/^image\/(png|jpeg|webp|gif|avif)$/i.test(image.mimeType || 'image/png'))
-    || spec.imageBuffer.length > MAX_IMAGE_BYTES
-    || spec.imageBuffer.length + referenceImages.reduce((total, image) => total + image.buffer.length, 0) > MAX_REFERENCE_BYTES) {
+    || imageBuffer.length > MAX_IMAGE_BYTES
+    || imageBuffer.length + referenceImages.reduce((total, image) => total + image.buffer.length, 0) > MAX_REFERENCE_BYTES) {
     return { ok: false, code: 'E_PARAMS', error: 'Usa hasta 8 imágenes válidas, de hasta 20 MB cada una y 40 MB en total.', attempts: [] };
   }
   const referencePrompt = referenceImages.length
@@ -878,9 +896,9 @@ async function editImage(spec = {}) {
     while (b64s.length < n) {
       if (signal.aborted) throw signal.reason || new Error('aborted');
       const batch = await EDITORS[provider]({
-        model, prompt: referencePrompt, imageBuffer: spec.imageBuffer, mimeType: spec.mimeType, referenceImages,
+        model, prompt: referencePrompt, imageBuffer, mimeType, referenceImages,
         signal, timeoutMs, aspectRatio: spec.aspectRatio,
-        quality: spec.quality, maskBuffer: spec.maskBuffer, background: spec.background, canvas: spec.canvas,
+        quality: spec.quality, maskBuffer, background: spec.background, canvas: spec.canvas,
         n: provider === 'openai' ? n - b64s.length : 1,
       });
       if (!batch?.length) throw new Error('No se recibió una imagen editada.');

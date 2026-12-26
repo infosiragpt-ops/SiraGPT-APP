@@ -1,0 +1,151 @@
+'use strict';
+
+/**
+ * A change by words alone that touches nothing else.
+ *
+ * An image model paints the whole picture again to change one thing, and a face,
+ * a text or a texture that nobody mentioned comes back a little different and
+ * softer. Here the person's picture stays as it is and only what changed is
+ * taken from the new one (workers/exact-edit.worker.js). A small part of a large
+ * picture is painted by itself, close up, so that it has all its detail.
+ */
+
+const sharp = require('sharp');
+const { Semaphore } = require('../../utils/async-semaphore');
+const { inThread } = require('../../utils/in-thread');
+
+const WORKER = require.resolve('../../workers/exact-edit.worker.js');
+const LIMIT_MS = 45_000;
+const MAX_PIXELS = 40 * 1024 * 1024;
+const LEAST_PIXELS = 640 * 480; // a smaller picture gains more from being painted again, larger
+const LOOSEST_SEAM = 10; // how different both may be just outside the change, in levels of 255
+const AROUND = 0.6; // of a part, on each side: what the model sees around it
+const LEAST_SIDE = 256;
+const SEEN_SIDE = 1024; // the model sees a close up at least this large
+const LARGEST_PART = 0.4; // of the picture; from there on, it is painted whole
+const REST_MS = 60 * 60_000;
+const threads = new Semaphore(2);
+// Close ups in a row that did not fit. After three, the whole picture is painted at once for a while: nobody pays for two.
+const closeUps = { missed: 0, restUntil: 0 };
+
+const open = (buffer) => sharp(buffer, { limitInputPixels: MAX_PIXELS, failOn: 'none' });
+
+async function pixelsOf(buffer) {
+  const { data, info } = await open(buffer).rotate().toColourspace('srgb').removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  return { data: new Uint8Array(data), width: info.width, height: info.height };
+}
+
+/** The part of a picture where the change is, with what is around it, or null when it is most of it. */
+function closeUp(only, { width, height }) {
+  if (!only?.length) return null;
+  const ends = (from, long, size) => {
+    const [start, end] = [Math.min(...only.map((box) => box[from])), Math.max(...only.map((box) => box[from] + box[long]))].map((value) => (value * size) / 100);
+    const around = Math.max((end - start) * AROUND, size * 0.06, (LEAST_SIDE - (end - start)) / 2);
+    return [Math.max(0, Math.floor(start - around)), Math.min(size, Math.ceil(end + around))];
+  };
+  // No model paints a strip well: its short side grows.
+  const grown = ([from, to], size, least) => {
+    const long = Math.min(size, Math.max(to - from, least));
+    const start = Math.max(0, Math.min(size - long, Math.round((from + to - long) / 2)));
+    return [start, start + long];
+  };
+  const across = ends('x', 'width', width);
+  const down = ends('y', 'height', height);
+  const [left, right] = grown(across, width, Math.ceil((down[1] - down[0]) / 2));
+  const [top, bottom] = grown(down, height, Math.ceil((right - left) / 2));
+  const part = { left, top, width: right - left, height: bottom - top };
+  return part.width * part.height <= width * height * LARGEST_PART ? part : null;
+}
+
+/** What is added at the sides, as a mirror, so that a picture has proportions that the model paints. */
+function marginsFor({ width, height }, shape) {
+  const wanted = shape.width / shape.height;
+  const missing = [Math.max(0, Math.round(height * wanted) - width), Math.max(0, Math.round(width / wanted) - height)];
+  const [x, y] = Math.abs(Math.log(width / height / wanted)) < 0.02 ? [0, 0] : missing;
+  return { left: x >> 1, right: x - (x >> 1), top: y >> 1, bottom: y - (y >> 1) };
+}
+
+const percent = (value, size) => Math.round((value * 100) / size);
+const closeUpNote = (part, { width, height }) => `The first image is a part of a larger picture, seen close up: it goes from ${percent(part.left, width)} % to ${percent(part.left + part.width, width)} % of its width and from ${percent(part.top, height)} % to ${percent(part.top + part.height, height)} % of its height. A place that the instruction mentions is a place of the larger picture. Keep the framing, the scale, the light and everything that touches the edges exactly as they are, because it goes back to its place.`;
+
+/**
+ * Takes from `painted` only what changed.
+ * @param {{ original: Picture, painted: Buffer, only?: Box[], stays?: Box[], trust?: boolean, cutAt?: object, signal?: AbortSignal }} edit
+ *   `trust`: what is in the zone is taken as it came, with whatever else changed. `cutAt`: the sides where the picture goes on beyond `original`.
+ * @returns {Promise<{ data: Uint8Array, width: number, height: number, taken: number }|null>}  null when both do not fit
+ */
+async function takeChange({ original, painted, signal, ...edit }) {
+  const { width, height } = original;
+  const seen = await pixelsOf(painted);
+  if (Math.abs(Math.log((seen.width / seen.height) / (width / height))) >= 0.04) return null;
+  const copy = { width, height, data: Uint8Array.from(original.data) };
+  const found = await threads.run(() => inThread(WORKER, { original: copy, painted: seen, seam: LOOSEST_SEAM, ...edit }, {
+    signal, limitMs: LIMIT_MS, transferList: [copy.data.buffer, seen.data.buffer],
+  }), { signal });
+  const fits = Boolean(found?.data);
+  console.log(`[images] exact edit: ${fits ? 'fits' : 'does not fit'}, ${found ? `${(found.taken * 100).toFixed(1)} % is new, seam ${found.seam}` : 'nothing is the same'}${Object.values(edit.cutAt || {}).some(Boolean) ? ', close up' : ''}`);
+  return fits ? { data: found.data, width, height, taken: found.taken } : null;
+}
+
+/**
+ * Paints a change and puts it on the picture.
+ *
+ * @param {{ picture: Buffer, part: { only?: Box[], stays?: Box[] }, shapeFor: (canvas: Size) => Size,
+ *   paint: (view: { imageBuffer: Buffer, canvas?: Size, note: string }) => Promise<{ images: Array<{ b64: string }> }>,
+ *   trust?: boolean, mayRepeat?: boolean, signal?: AbortSignal }} edit
+ *   `part`: what changes, or who stays when the rest does; without boxes, it is found by comparing. `shapeFor`: the
+ *   proportions that the model paints for a canvas. `paint`: draws the change on what it is given. `trust`: it is the
+ *   second time that this is asked for. `mayRepeat`: there is time to paint the whole picture if the close up does not fit.
+ * @returns the result of `paint` with the exact picture in it, `exact: true`; as it was painted when it cannot be put on the other
+ */
+async function editExactly({ picture, part, shapeFor, paint, trust = false, mayRepeat = true, signal }) {
+  // Who was meant to stay may be what was not right («más pequeño», «de espaldas»): the second time it comes as it is painted.
+  const possible = !(trust && part.stays) && (await open(picture).stats()).isOpaque;
+  const whole = possible ? await pixelsOf(picture) : null;
+  if (!whole || whole.width * whole.height < LEAST_PIXELS) return paint({ imageBuffer: picture, note: '' });
+  const size = { width: whole.width, height: whole.height };
+  const image = ({ data, width, height }) => sharp(data, { raw: { width, height, channels: 3 } });
+
+  /** Paints a view of the picture. Gives back what was painted and, when it fits, that view with the change in it. */
+  const change = async (view, note) => {
+    const margins = marginsFor(view, shapeFor({ width: view.width, height: view.height }));
+    const canvas = { width: view.width + margins.left + margins.right, height: view.height + margins.top + margins.bottom };
+    const all = view.width === size.width && view.height === size.height;
+    const framed = canvas.width > view.width || canvas.height > view.height;
+    const seen = all && !framed ? whole.data
+      : new Uint8Array(await image(whole).extract(view).extend({ ...margins, extendWith: 'mirror' }).raw().toBuffer());
+    const larger = Math.max(1, SEEN_SIDE / Math.max(canvas.width, canvas.height));
+    const shown = all && !framed ? picture
+      : await image({ ...canvas, data: seen }).resize(Math.round(canvas.width * larger), Math.round(canvas.height * larger), { fit: 'fill', kernel: 'lanczos3' }).png().toBuffer();
+    const result = await paint({ imageBuffer: shown, canvas, note });
+    const boxes = (list) => list?.map((box) => ({
+      x: (((box.x * size.width) / 100 - view.left + margins.left) * 100) / canvas.width,
+      y: (((box.y * size.height) / 100 - view.top + margins.top) * 100) / canvas.height,
+      width: (box.width * size.width) / canvas.width, height: (box.height * size.height) / canvas.height,
+    }));
+    const stays = part.stays && (part.stays.length ? part.stays : [{ x: 0, y: 0, width: 100, height: 100 }]);
+    const changed = await takeChange({
+      original: { ...canvas, data: seen }, painted: Buffer.from(result.images[0].b64, 'base64'), trust, signal,
+      ...(stays ? { stays: boxes(stays) } : { only: part.only?.length ? boxes(part.only) : null }),
+      cutAt: { left: view.left > 0, top: view.top > 0, right: view.left + view.width < size.width, bottom: view.top + view.height < size.height },
+    }).catch((error) => {
+      signal?.throwIfAborted();
+      console.warn('[images] exact edit failed:', error?.message || error);
+      return null;
+    });
+    return { result, changed: changed && (framed ? image(changed).extract({ left: margins.left, top: margins.top, width: view.width, height: view.height }) : image(changed)) };
+  };
+  const deliver = async (result, exact) => ({ ...result, exact: true, images: [{ ...result.images[0], b64: (await exact.png().toBuffer()).toString('base64') }] });
+
+  const near = mayRepeat && !trust && Date.now() >= closeUps.restUntil ? closeUp(part.only, size) : null;
+  if (near) {
+    const { result, changed } = await change(near, closeUpNote(near, size));
+    closeUps.missed = changed ? 0 : closeUps.missed + 1;
+    if (closeUps.missed >= 3) Object.assign(closeUps, { missed: 0, restUntil: Date.now() + REST_MS });
+    if (changed) return deliver(result, image(whole).composite([{ input: await changed.png().toBuffer(), left: near.left, top: near.top }]));
+  }
+  const { result, changed } = await change({ left: 0, top: 0, ...size }, '');
+  return changed ? deliver(result, changed) : result;
+}
+
+module.exports = { editExactly, takeChange, closeUp, marginsFor, _closeUps: closeUps };

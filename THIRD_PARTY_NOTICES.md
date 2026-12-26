@@ -26,6 +26,19 @@ Attributions for third-party ARCHITECTURE adapted into this codebase.
   agent, no tree-sitter dump, no vendored Aider tree. See
   `docs/agentes-coding-repomap.md` and `docs/oss-catalog.md`.
 
+- **ComfyUI-jvXimage-editor**
+  (https://github.com/javawock7618/comfyui-jvximage-editor, MIT, © 2026
+  javawock7618, commit `011d3cd926cb44071d3865b3351ea026d44efdcd`) — the
+  exact edit of a picture (`backend/src/workers/exact-edit.worker.js`,
+  `backend/src/services/media/exact-edit.js`) adapts `core/align.py` and
+  `core/layout.py`: laying the repainted picture over the original by what did
+  not change, a difference that forgives a shift of a few pixels, reading the
+  light around the change and letting it grow only from its own zone. Written
+  again in JavaScript; the original files and the MIT license are kept at
+  `.agents/comfyui-jvximage-editor-upstream/`. It runs on **OpenCV**
+  (`@techstark/opencv-js`, the official build of OpenCV for JavaScript,
+  Apache-2.0), an npm dependency.
+
 - **Monaco Editor** (`monaco-editor` / `@monaco-editor/react`, MIT) — Phase 3a
   reuses the existing npm wrapper already in `package.json` for the
   flag-gated `/agentes` IDE (`components/agentes/coding-ide-shell.tsx`,

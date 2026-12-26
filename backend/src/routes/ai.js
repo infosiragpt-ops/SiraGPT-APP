@@ -11637,8 +11637,8 @@ function promptWithImageAspectRatio(prompt, aspectRatio, quality = '2K', format 
   return `${prompt}\n\nImage framing requirement: ${descriptor}. Quality target: ${quality}, crisp professional detail. Keep the main subject safely inside the frame.${format?.note ? ` ${format.note}` : ''}`;
 }
 
-// Above it, a provider answered something that is not a picture for a chat.
-const LARGEST_PICTURE_BASE64 = 48 * 1024 * 1024;
+// Above it, what came is not a picture for a chat. The photo of a phone with its own pixels weighs more than a painted one.
+const LARGEST_PICTURE_BASE64 = 96 * 1024 * 1024;
 
 /**
  * Save a picture as a file of the person.
@@ -12164,6 +12164,8 @@ router.post(
         : [];
       let ask = null;
       let written = null;
+      // What changes, or who stays: the rest of the picture keeps every pixel (exact-edit.js).
+      let part = null;
       // One for each picture of a set (picture-set.js), with its name; none when the rules word it.
       let pieces = [];
       let alike = false;
@@ -12189,6 +12191,7 @@ router.post(
               note: fromBefore?.note,
             });
             written = change?.instruction || null;
+            part = change?.part || null;
             pieces = change?.pieces || [];
             sheet = change?.place;
             split = change?.split;
@@ -12260,7 +12263,7 @@ router.post(
       // they will ask of it next.
       const drawChecked = async ({ draw, instruction, request, original = null, looks }) => {
         const startedAt = Date.now();
-        const attempt = (words) => inTurn(() => draw(words, drawingTime()));
+        const attempt = (words, again) => inTurn(() => draw(words, drawingTime(), again));
         const result = await attempt(instruction);
         if (!looks) return result;
         const took = Date.now() - startedAt;
@@ -12268,7 +12271,7 @@ router.post(
         const rounds = 1 + Math.ceil(jobs.filter(({ made }) => !made).length / pictureSet.LANES);
         if (!wrong || timeLeft() <= took * rounds) return { ...result, next };
         console.log('[images] the picture is not what was asked for; drawing it once more');
-        const again = await attempt(`${instruction}\n\nA first attempt was not right: ${wrong} This time it has to be plain to see.`).catch(() => null);
+        const again = await attempt(`${instruction}\n\nA first attempt was not right: ${wrong} This time it has to be plain to see.`, true).catch(() => null);
         return { ...(again || result), next };
       };
       const failed = (result, fallback) => {
@@ -12357,16 +12360,22 @@ router.post(
             ragMeta = ragEdit || null;
           } catch (_) { /* best-effort: keep base editPrompt */ }
         }
+        const paintOn = (view, instruction, timeoutMs) => changePicture({
+          prompt: [view.note, instruction].filter(Boolean).join('\n\n'),
+          imageBuffer: view.imageBuffer,
+          mimeType: its.editCanvas.mimeType,
+          referenceImages: sources.slice(1).map(({ buffer, mimeType }) => ({ buffer, mimeType })),
+          maskBuffer: its.editCanvas.maskBuffer,
+          aspectRatio: view.canvas ? pictureFormats.nearestRatio(view.canvas) : canvas.aspectRatio, background, canvas: view.canvas || canvas.size, timeoutMs,
+        });
+        const exactly = part && instructed && operation === 'edit' && !canvas.reshapes && !its.editCanvas.maskBuffer;
         return drawChecked({
           instruction: editPrompt,
-          draw: (instruction, timeoutMs) => changePicture({
-            prompt: instruction,
-            imageBuffer: its.editCanvas.imageBuffer,
-            mimeType: its.editCanvas.mimeType,
-            referenceImages: sources.slice(1).map(({ buffer, mimeType }) => ({ buffer, mimeType })),
-            maskBuffer: its.editCanvas.maskBuffer,
-            aspectRatio: canvas.aspectRatio, background, canvas: canvas.size, timeoutMs,
-          }),
+          draw: (instruction, timeoutMs, again) => (exactly ? require('../services/media/exact-edit').editExactly({
+            picture: its.editCanvas.imageBuffer, part, trust: again, mayRepeat: timeLeft() > 2 * timeoutMs, signal: requestAbortController.signal,
+            shapeFor: (view) => imageEngine.paintedShape({ provider: engineProviderForPick(), model, canvas: view, pinned: imageModelNamed }),
+            paint: (view) => paintOn(view, instruction, Math.min(timeoutMs, timeLeft())),
+          }) : paintOn({ imageBuffer: its.editCanvas.imageBuffer }, instruction, timeoutMs)),
           looks: Boolean(instructed && !its.editCanvas.maskBuffer && !background),
           request: piece ? `${piece.name}: ${piece.text}` : prompt,
           original: source.buffer,
@@ -12505,14 +12514,14 @@ router.post(
           fromBefore?.caption,
         ].filter(Boolean).join(' · ');
         const shouldFinishCanvas = Boolean(
-          its.editCanvas && !processing && (operation === 'reframe' || editSelection || maskDataUrl || !format)
+          its.editCanvas && !processing && !result.exact && (operation === 'reframe' || editSelection || maskDataUrl || !format)
         );
         const picture = shouldFinishCanvas
           ? await finishEditCanvas(Buffer.from(result.b64, 'base64'), its.editCanvas)
           : Buffer.from(result.b64, 'base64');
         job.picture = job.leads || bound() ? picture : null;
         const { imageUrl, fileId: newFileId, width, height, documents: others = [], ...saved } = await saveBase64Image(picture.toString('base64'), userId, prompt, canvas.aspectRatio, {
-          preservePixels: Boolean(processing) || shouldFinishCanvas, format, title,
+          preservePixels: Boolean(processing || result.exact) || shouldFinishCanvas, format, title,
           types: bound() ? fileTypes.filter((type) => type !== 'pdf') : fileTypes,
           index: target.canvases.length > 1 ? 0 : jobs.indexOf(job),
         });
