@@ -794,11 +794,12 @@ const editImage = {
       let prepared = false;
       const pictureChange = require('../media/picture-change');
       const timeLeft = () => startedAt + PICTURE_TIMEOUT_MS - 20_000 - Date.now();
+      const asked = imageDirective.askedOf(cleanInstruction, target);
       const prepare = async () => {
         prepared = true;
         ask = reframe ? null : await Promise.resolve(ctx.pictureReader?.()).catch(() => null);
         change = ask && await pictureChange.readChange({
-          ask, request: cleanInstruction, sources, sentIds: ctx.fileIds,
+          ask, request: asked, sources, sentIds: ctx.fileIds,
           sure: sources.length < 2 || Boolean(selection) || sources.canvasOrigin === 'history',
           zone: selection && Number.isFinite(selection.width) ? selection : null,
           canvas: reshapes ? pictureFormats.canvasName(format) : null, cutOut: background === 'transparent',
@@ -811,7 +812,7 @@ const editImage = {
           ratio = size ? pictureFormats.nearestRatio(size) : null;
           editDirective.prompt = [
             change.instruction,
-            `What was asked for${change.given ? ', which may count the pictures in another order' : ''}: «${cleanInstruction}».`,
+            `What was asked for${change.given ? ', which may count the pictures in another order' : ''}: «${asked}».`,
             background && 'Leave the background fully transparent: only the subject, with nothing behind it.',
             imageDirective.zoneClause({ selection: imageDirective.normalizeImageSelection(selection).selection, language: 'en' }).trim(),
           ].filter(Boolean).join('\n\n');
@@ -849,7 +850,7 @@ const editImage = {
         const prompt = [editDirective.prompt, reshapes && canvasNotes(ctx, engine, format, imageModel, pinned)].filter(Boolean).join('\n\n');
         if (canvas?.maskBuffer || change) {
           const paintOne = () => pictureChange.paintChange({
-            canvas, change, ask, request: cleanInstruction, prompt, material,
+            canvas, change, ask, request: asked, prompt, material,
             keepsShape: !reshapes, cutOut: Boolean(background), signal: ctx.callSignal || ctx.signal,
             shapeFor: (view) => engine.paintedShape?.({ ...route, canvas: view }) || view,
             timeLeft,

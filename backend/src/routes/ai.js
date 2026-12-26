@@ -12174,6 +12174,7 @@ router.post(
       // One for each picture of a set (picture-set.js), with its name; none when the rules word it.
       let pieces = [];
       let alike = false;
+      const asks = require('../services/agents/image-directive').askedOf(prompt, typeof editTarget === 'string' ? editTarget : '');
       const wordThePicture = async () => {
         const chosen = { provider: req.body.chatProvider, model: req.body.chatModel };
         const count = target.canvases.length > 1 ? 1 : imageCount;
@@ -12183,7 +12184,7 @@ router.post(
             const each = targets.length > 1;
             const change = ask && await writePictureInstruction({
               ask,
-              request: prompt,
+              request: asks,
               pictures: (each ? targets.map(({ source }) => source) : inOrder).map(({ buffer }) => buffer),
               names: each ? [] : inOrder.map(nameOf),
               base: inOrder.indexOf(sourceImage) + 1,
@@ -12328,7 +12329,7 @@ router.post(
       };
       const ofSeveral = () => `It is one of ${jobs.length} results of the same request («${prompt}»): only this one is made here.`;
       // «ponle a la segunda el sombrero de la primera»: what is sent goes in the order of its material.
-      const inTheirWords = ({ given }) => `In the person's own words${given ? ', which may count the pictures in another order' : ''}: «${prompt}».`;
+      const inTheirWords = ({ given }) => `In the person's own words${given ? ', which may count the pictures in another order' : ''}: «${asks}».`;
       /** What goes with the one that changes: what was said that each of the others gives or, when nobody said it, all of them whole. */
       const materialFor = (job) => {
         const { target: its, piece } = job;
@@ -12462,7 +12463,7 @@ router.post(
             }) : paintOn({ imageBuffer, maskBuffer }, instruction, timeoutMs);
           },
           looks: Boolean(instructed && !its.editCanvas.maskBuffer && !background),
-          request: piece ? `${piece.name}: ${piece.text}` : prompt,
+          request: piece ? `${piece.name}: ${piece.text}` : asks,
           original: source.buffer,
           given: its.given ? gathered.given : [],
         });

@@ -1126,6 +1126,8 @@ test('the marked zone reaches the model that writes and closes the instruction',
   await request({ operation: 'edit', prompt: 'ponle cordones blancos', selection: { kind: 'box', x: 10, y: 20, width: 30, height: 40 }, ...chatModel });
   assert.match(asked.writes[0].user[0].text, /starts at 10 % from the left and 20 % from the top/);
   assert.match(calls.edit[0].prompt, /ONLY inside the selected region at x=10, y=20, width=30, height=40/);
+  await request({ operation: 'edit', prompt: 'que sean blancos', target: 'los cordones', ...chatModel });
+  for (const text of [asked.writes[1].user[0].text, calls.edit[1].prompt]) assert.match(text, /los cordones: que sean blancos/, 'and so does the part that is said apart');
 });
 
 test('without an answer the rules say what a look is made of', async () => {

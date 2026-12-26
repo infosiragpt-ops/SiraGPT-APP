@@ -243,6 +243,16 @@ test('a change made inside an answer takes only what changed, and the rest is th
   assert.match(JSON.stringify(questions[0].user), /escríbeme un poema/, 'with what the whole message asks for');
 });
 
+test('the part that was said apart is known to who words the change, to who paints it and to who looks at it', async () => {
+  const { questions, pictureReader } = seenBy('ONLY 44,26,14,8\nThe eyes are now bright blue; everything else stays exactly as it is.');
+  const specs = paints(repainted(await photo));
+  await run('edit_image', { instruction: 'ponlos azules', target: 'los ojos', imageUrl: await urlOf(photo) }, context({ pictureReader }));
+  for (const text of [questions[0].user[0].text, specs[0].prompt, questions[1].user[0].text]) assert.match(text, /los ojos: ponlos azules/);
+  const named = seenBy(HAT_ON);
+  await run('edit_image', { instruction: 'pon azules los ojos', target: 'Los ojos', imageUrl: await urlOf(photo) }, context({ pictureReader: named.pictureReader }));
+  assert.match(named.questions[0].user[0].text, /<request>\npon azules los ojos\n/, 'once is enough');
+});
+
 test('what is not there the first time is painted once more, and with nobody who sees them it is painted as always', async () => {
   const twice = seenBy(HAT_ON, 'NO: the hat is missing.');
   const specs = paints(repainted(await photo), repainted(await withHat));

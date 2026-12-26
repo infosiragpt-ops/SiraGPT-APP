@@ -884,6 +884,12 @@ function resolveGenerationDirective(text, overrides = {}) {
   };
 }
 
+/** What is asked for, with the part that changes when it was said apart: «los ojos: ponlos azules». */
+function askedOf(instruction, target) {
+  const part = String(target || '').trim().slice(0, 120);
+  return part && !canonicalText(instruction).includes(canonicalText(part)) ? `${part}: ${instruction}` : instruction;
+}
+
 /**
  * Resolve a free-text edit into a provider-safe instruction that keeps the
  * change scoped (explicit target / selection wins, spoken target otherwise).
@@ -989,6 +995,7 @@ module.exports = {
   wholeLook,
   resolveGenerationDirective,
   resolveEditDirective,
+  askedOf,
   detectImageReframe,
   detectFrameOnly,
   resolveReframeDirective,
