@@ -1119,6 +1119,15 @@ test('a logo of another chat is what the new picture is made with', async () => 
   assert.equal(calls.messages[0].files ?? null, null, 'nobody attached the logo to this message');
 });
 
+test('a logo that is in view is material of the card, and not what changes', async () => {
+  const seen = async (question) => (/Say which ones the words you are given mean/.test(question.system) ? '1' : 'YES');
+  const { request, calls } = await harness({ source: false, before: { color: '#c0392b' }, reader: seen });
+  const res = await request({ prompt: 'crea una tarjeta con el logo que te pasé', fileId: 'logo', referenceFileIds: [], ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  assert.deepEqual([calls.generate.length, calls.edit.length, res.body.files[0].parentFileId ?? null], [0, 1, null]);
+  assert.deepEqual(await sharp(calls.edit[0].imageBuffer).raw().toBuffer(), await sharp(await image('#c0392b')).raw().toBuffer());
+});
+
 test('it goes on the picture of the chat, or is the one that changes', async () => {
   const seen = async (question) => (/Say which ones the words you are given mean/.test(question.system) ? '1' : 'YES');
   const onto = await harness({ before: { color: '#c0392b' }, reader: seen });

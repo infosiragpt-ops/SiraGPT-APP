@@ -75,6 +75,18 @@ test('without a model that sees, only a plain match is given', async () => {
   assert.deepEqual((await find('muéstrame la foto que te mandé hace 4 días', LIFE)).ids, ['board']);
 });
 
+test('a picture that an answer showed again is still the one the person sent', async () => {
+  const again = { type: 'image', fileId: 'logo', url: '/uploads/owner/logo.png', name: 'IMG_2031.png', formatLabel: '13 dic · Tienda' };
+  const shown = [...LIFE, ['new', 'ASSISTANT', 0.1, 'Este es el logo que me pasaste.', [again], 'Otro chat']];
+  for (const prompt of ['usa el logo que te pasé', 'ponle el logo que te mandé hace 12 días']) {
+    const { ids, found } = await find(prompt, shown);
+    assert.deepEqual([ids, found[0]?.drawn, found[0]?.name, found[0]?.chatTitle], [['logo'], false, 'IMG_2031.png', 'Tienda'], prompt);
+  }
+  // Also when what it was sent with is too far back to be read.
+  const { ids, found } = await find('usa el logo que te pasé', [['new', 'ASSISTANT', 0.1, 'Este es el logo que me pasaste.', [{ ...again, sent: true }]]]);
+  assert.deepEqual([ids, found[0]?.drawn, found[0]?.name], [['logo'], false, 'IMG_2031.png']);
+});
+
 test('it is found by what was said near it, and never invented', async () => {
   const rows = [['trip', 'USER', 30, '', sent('sea', 'IMG_1.png')], ['trip', 'USER', 9, '', sent('sand', 'IMG_2.png')]];
   const hits = [{ chatId: 'trip', timestamp: daysBefore(30) }];

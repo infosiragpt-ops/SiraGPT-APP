@@ -41,6 +41,37 @@ async function sourceDeck() {
   return deck.write('nodebuffer');
 }
 
+test('what asks for more than one colour or a thanks slide is made by the model, with everything it says', async () => {
+  for (const instruction of ['gracias, ahora agrega una lámina de costos', 'muchas gracias, pon una diapositiva de conclusiones', 'agrega una lámina de gracias y otra de costos', 'ponlas rosadas y agrega la teoría', 'pon el fondo blanco y las figuras rosadas']) {
+    let asked = '';
+    renderResult = { ok: false, error: 'forced render failure' };
+    renderCalls = 0;
+    await runAgentRunnerForChat({
+      attachedFiles: [{ name: 'origen.pptx', buffer: await sourceDeck() }],
+      instruction,
+      client: { chat: { completions: { create: async ({ messages }) => { asked = JSON.stringify(messages); throw new Error('no answer'); } } } },
+      driver: 'local',
+      saveArtifact: () => { throw new Error('nothing was made'); },
+    }).catch(() => null);
+    assert.ok(asked.includes(instruction), instruction);
+    assert.equal(renderCalls, 0, instruction);
+  }
+});
+
+test('the colour that is painted is the new one', async () => {
+  renderResult = { ok: false, error: 'forced render failure' };
+  const painted = [];
+  await runAgentRunnerForChat({
+    attachedFiles: [{ name: 'origen.pptx', buffer: await sourceDeck() }],
+    instruction: 'cambia el fondo rosado por azul',
+    client: { chat: { completions: { create: async () => { throw new Error('unexpected model call'); } } } },
+    driver: 'local',
+    onEvent: (event) => { if (event.type === 'tool_call' && event.tool === 'set_slide_background') painted.push(event.preview); },
+    saveArtifact: () => { throw new Error('its preview failed'); },
+  });
+  assert.deepEqual(painted, ['1E3A8A']);
+});
+
 for (const { instruction, failure } of [
   { instruction: 'ponlas todas de color azul', failure: { ok: false, error: 'forced render failure' } },
   { instruction: 'agrega una diapositiva de gracias', failure: { ok: true, skipped: true, reason: 'renderer_unavailable' } },
