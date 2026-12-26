@@ -44,6 +44,7 @@ const { calmText } = require('../../utils/calm-text');
 const { checkFormatCompliance, reflowIntoParagraphs } = require('../format-compliance');
 const { stripReportScaffolding } = require('../document-report-scaffolding');
 const { getQueueName } = require('./agent-task-queue');
+const { waitTimes } = require('../wait-times');
 const {
   createHonestProgressTracker,
   enrichAgentTaskEvent,
@@ -4153,6 +4154,8 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
       const runnerText = agentRunnerText;
       const seenRunnerArtifactIds = new Set();
       let ran;
+      let likeThis;
+      let startedAt;
       try {
         const agentRunner = require('../agent-runner');
         stepIdCounter += 1;
@@ -4161,6 +4164,11 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
         const runnerMemory = await prepareRead(() => memory.runnerOptions());
         const beforeDocuments = await confirmActive();
         if (beforeDocuments) return await stopPreparing(beforeDocuments);
+        // The page tells how long it takes, learned from the last ones like it.
+        likeThis = ['document', agentRunner.isCreateDocumentRequest(runnerText) ? 'create' : 'edit',
+          require('../agent-runner/format-intent').requestedOfficeFormat(runnerText), runtimeModelProfile?.runtimeModel];
+        startedAt = Date.now();
+        emit({ type: 'wait', wait: { startedAt, expectedMs: waitTimes.expected(likeThis) } });
         ran = await agentRunner.executeAgentRunnerTurn({
           ...runnerMemory,
           prisma,
@@ -4215,6 +4223,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
         ran = { ok: false, stoppedReason: 'exception', retryable: false };
       }
       if (ran && ran.ok && Array.isArray(ran.artifacts) && ran.artifacts.length) {
+        waitTimes.measured(likeThis, Date.now() - startedAt);
         // persistOutputs already emitted file_artifact for each output;
         // merge defensively so the delivery list never misses one.
         for (const artifact of ran.artifacts) {

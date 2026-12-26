@@ -61,6 +61,8 @@ import { ThinkingStatusLoader } from "@/components/thinking-status-loader"
 import { TraceRail, TraceRailRow } from "@/components/trace-rail"
 import { loaderLabel, mapEventToLoaderState, type LoaderState } from "@/lib/thinking-loaders"
 import { formatStepDuration, isGenericThinkingLabel } from "@/lib/chat/live-progress"
+import { readWait } from "@/lib/chat/time-left"
+import { ProgressBar, TimeLeft } from "@/components/chat/time-left"
 import { CLAUDE_TIMELINE_VISIBLE_TRAIL } from "@/components/claude-thinking-timeline"
 interface Props {
   state: AgentTaskState
@@ -1222,6 +1224,7 @@ export function AgenticStepsRenderer({ state: rawState, className, chatId, onDoc
     const hiddenEarlier = liveShowAll ? 0 : Math.max(0, railSteps.length - CLAUDE_TIMELINE_VISIBLE_TRAIL)
     const visibleSteps = hiddenEarlier ? railSteps.slice(hiddenEarlier) : railSteps
     if (headerNote) headerNoteSeenRef.current = true
+    const wait = readWait(state.wait)
     return (
       <div
         role="status"
@@ -1241,7 +1244,7 @@ export function AgenticStepsRenderer({ state: rawState, className, chatId, onDoc
               as="span"
               state={headerState}
               label={headerLiveLabel}
-              elapsedSec={headerLiveLabel ? stepElapsedSec : elapsedSec >= 3 ? elapsedSec : null}
+              elapsedSec={wait ? null : headerLiveLabel ? stepElapsedSec : elapsedSec >= 3 ? elapsedSec : null}
               announce={false}
             />
             {liveExpanded ? (
@@ -1263,6 +1266,12 @@ export function AgenticStepsRenderer({ state: rawState, className, chatId, onDoc
             </button>
           )}
         </div>
+        {wait && (
+          <div className="flex items-center gap-3 pb-1 pl-9 pr-8 font-sans text-xs text-muted-foreground">
+            <ProgressBar wait={wait} className="w-40 shrink-0" />
+            <TimeLeft wait={wait} className="truncate" />
+          </div>
+        )}
         {headerNote ? (
           <p data-step-note="1" aria-hidden="true" className="truncate pl-9 pr-8 font-sans text-[12px] leading-4 text-[var(--think-dim)]">
             {headerNote}

@@ -189,7 +189,7 @@ describe("credentialed browser contract", () => {
       assert.equal(accepted.headers["access-control-allow-origin"], trusted);
       assert.equal(accepted.headers["access-control-allow-credentials"], "true");
       const exposed = (accepted.headers["access-control-expose-headers"] || "").split(",").map(h => h.trim()).sort();
-      assert.deepEqual(exposed, ["X-Stream-Cursor", "X-Stream-Id", "X-Stream-Replay"]);
+      assert.deepEqual(exposed, ["Date", "X-Stream-Cursor", "X-Stream-Id", "X-Stream-Replay"]);
       const rejected = await request(app)[method](path).set("Origin", foreign).expect(403);
       assert.equal(rejected.headers["access-control-allow-origin"], undefined);
       assert.equal(rejected.headers["access-control-allow-credentials"], undefined);
@@ -197,20 +197,20 @@ describe("credentialed browser contract", () => {
     }
     assert.equal(calls, 2);
     const direct = await request(app).get("/api/ai/generate/replay").expect(200);
-    assert.equal(direct.headers["access-control-expose-headers"], undefined);
+    assert.equal(direct.headers["access-control-expose-headers"], "Date");
     const preflight = await request(app).options("/api/ai/generate/replay")
       .set("Origin", trusted)
       .set("Access-Control-Request-Method", "GET")
       .set("Access-Control-Request-Headers", "last-event-id")
       .expect(200);
-    assert.equal(preflight.headers["access-control-expose-headers"], undefined);
+    assert.equal(preflight.headers["access-control-expose-headers"], "Date");
     assert.equal(preflight.headers["access-control-allow-headers"], "last-event-id");
     assert.equal(preflight.headers["access-control-allow-methods"], "GET,HEAD,PUT,PATCH,POST,DELETE");
     assert.equal(calls, 3);
     for (const [method, path] of [["get", "/api/ai/generate"], ["post", "/api/ai/generate/replay"],
       ["get", "/api/ai/generate/replay/extra"], ["get", "/api/chats/demo"]]) {
       const other = await request(app)[method](path).set("Origin", trusted).expect(200);
-      assert.equal(other.headers["access-control-expose-headers"], undefined);
+      assert.equal(other.headers["access-control-expose-headers"], "Date");
     }
   });
 

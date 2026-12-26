@@ -47,6 +47,19 @@ describe("AgenticStepsRenderer · artifact cards", () => {
     expect(screen.queryByText("Documento Word")).toBeNull()
   })
 
+  it("says how far a job is and what is left, instead of the seconds that went by", () => {
+    const working: AgentTaskState = {
+      ...completedState([]), done: false, lastEventAt: new Date().toISOString(),
+      steps: [{ id: "direct", label: "Componiendo música", icon: "thought", status: "running", toolCalls: [], startedAt: Date.now() - 20_000 }],
+      wait: { startedAt: Date.now() - 20_000, expectedMs: 50_000 },
+    }
+    render(<AgenticStepsRenderer state={working} />)
+    const card = screen.getByRole("status", { name: "Agente trabajando" })
+    expect(card).toHaveTextContent("36 % · faltan 30 s")
+    expect(card).not.toHaveTextContent("20 s")
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "36")
+  })
+
   it("names each document action with its artifact filename", () => {
     render(<AgenticStepsRenderer state={completedState([
       artifact({ id: "artifact-1", sourceFileId: "source-1" }),
