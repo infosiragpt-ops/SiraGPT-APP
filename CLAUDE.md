@@ -3005,7 +3005,8 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
     vez). La tarjeta las muestra según salen (`state.pictures` de la tarea) y «Detener» conserva las listas. «todas en
     blanco y negro» cambia cada una (`eachFileIds`).
   - **Juntar y partir** (`media/picture-sheet.js`): lado a lado, collage, antes y después y PDF se componen aquí, sin
-    modelo ni costo; también cortar una imagen en partes.
+    modelo ni costo; también cortar una imagen en partes. Se hacen aunque no haya un modelo de imagen activo o solo haya
+    uno que crea: `whyNotPaint` (`routes/ai.js`) se dice únicamente cuando hay que pintar.
   - **Volver a una anterior** (`operation: 'again'`): se muestra tal cual, sin dibujar ni cobrar.
   - **«anímala»**: un video desde esa imagen, con su forma, y su tarjeta en el chat desde el envío. Si no puede empezar,
     el mensaje y su foto vuelven al compositor. La herramienta de video queda como estaba: lo que se pide después se lee

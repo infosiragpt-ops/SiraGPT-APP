@@ -108,12 +108,12 @@ async function harness({ source = true, catalog = [], chatOwned = true, editable
     chatTitleAfter, streamControllers, streamControlKey,
     require: createRequire(routeFile), sharp, pictureFormats, pictureSet, pictureSheet, pictureFrame, Buffer, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     console: { log() {}, warn() {}, error() {} },
-    honorPickerModel: (model, { provider }) => ({ model, provider }), isGrokImageModelName: () => false,
+    honorPickerModel: (model, { provider }) => ({ model, provider }), isGrokImageModelName: (model) => /^grok-/.test(model || ''),
     normalizeImageAspectRatio: (ratio) => ratio || '1:1', normalizeImageQuality: (quality) => quality || '2K', normalizeImageCount: (count) => Number(count) || 1,
     promptWithImageAspectRatio: (prompt) => prompt,
     modelSyncService: { ensureStaticCatalogModels: async () => [], STATIC_CATALOG_MEMO_MS: 0 },
     checkPaidTokenCap, prisma, resolveImageOperation, prepareEditCanvas, finishEditCanvas,
-    ADMIN_MANAGED_IMAGE_MODEL_NAMES: new Set(), isActiveGrokImageModel: () => false,
+    ADMIN_MANAGED_IMAGE_MODEL_NAMES: new Set(), isActiveGrokImageModel: ({ name }) => /^grok-/.test(name),
     isVerifiedChatImageModelName: () => true, normalizeCatalogModelType: () => ({ type: 'IMAGE' }),
     VERIFIED_CHAT_IMAGE_MODEL_NAMES: new Set(['gpt-image-2', 'fal-ai/flux-pro/v1.1']), publicUploadUrl: (url) => url,
     toImageEngineProvider: (provider) => provider.toLowerCase(), fromImageEngineProvider: (_actual, requested) => requested,
@@ -1354,6 +1354,40 @@ test('a collage, the parts of a picture and a document of several are made here,
   assert.equal((await sharp(moving.buffer).metadata()).pages, 3);
   const pages = await made('ponlas todas en un pdf', three);
   assert.deepEqual([pages.files.map(({ type, name }) => [type, name]), pages.said], [[['document', 'imagenes.pdf']], 'Listo: 3 imágenes en un PDF, una en cada página.']);
+});
+
+test('what is made here needs no image model: without one, or with one that only creates, it is made the same', async () => {
+  const three = { fileId: 'one', referenceFileIds: ['one', 'two', 'three'] };
+  const none = { provider: undefined, model: undefined };
+  for (const model of [none, { provider: 'Fal', model: 'fal-ai/flux-pro/v1.1' }, { provider: 'xAI', model: 'grok-2-image' }]) {
+    for (const [prompt, body, processing, count] of [
+      ['haz un collage con estas fotos', three, 'local-sheet', 1],
+      ['haz un gif con estas fotos', three, 'local-slides', 1],
+      ['ponlas todas en un pdf', three, undefined, 1],
+      ['divídela en 3 para un carrusel', { fileId: 'one' }, 'local-split', 3],
+      ['pásala a jpg', { fileId: 'one' }, 'local-format', 1],
+      // Drawn here: it is cut, not drawn again from its description.
+      ['córtala en 9 cuadros', { fileId: 'beach', replyToImage: true }, 'local-split', 9],
+    ]) {
+      const { request, calls } = await harness({ references: ['one', 'two', 'three'], editable: false });
+      const res = await request({ prompt, operation: 'edit', ...model, ...body });
+      assert.deepEqual([res.body.error, res.body.tokens], [undefined, 0], prompt);
+      assert.deepEqual(res.body.files.map((file) => file.processing), Array(count).fill(processing), prompt);
+      assert.equal(calls.edit.length + calls.generate.length, 0, prompt);
+    }
+    // What has to be painted still says why it cannot be, before anything is saved.
+    const { request, calls } = await harness({ references: ['one', 'two', 'three'], editable: false });
+    const code = model === none ? 'image_model_unavailable' : 'image_edit_unsupported';
+    for (const body of [{ prompt: 'ponle un sombrero', fileId: 'one' }, { prompt: 'usa las tres para un afiche', ...three }]) {
+      assert.equal((await request({ operation: 'edit', ...model, ...body })).body.code, code, body.prompt);
+    }
+    assert.equal(calls.messages.length + calls.edit.length + calls.generate.length, 0);
+    // And so does a collage that the model of the conversation understands as a design to paint.
+    const design = await harness({ references: ['one', 'two', 'three'], editable: false, reader: async (question) => (question.system.startsWith('You write') ? RENDER : 'YES') });
+    const painted = await design.request({ prompt: 'haz un collage con las tres, como una acuarela', operation: 'edit', ...model, ...three, ...chatModel });
+    assert.equal(painted.body.code, code);
+    assert.equal(design.calls.edit.length + design.calls.generate.length, 0);
+  }
 });
 
 test('a design made with several photos is still painted', async () => {

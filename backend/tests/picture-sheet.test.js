@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const sharp = require('sharp');
-const { askedSheet, placeTogether, slideShow, secondsEach, cutInParts } = require('../src/services/media/picture-sheet');
+const { askedSheet, askedParts, placeTogether, slideShow, secondsEach, cutInParts } = require('../src/services/media/picture-sheet');
 const { pagesOf } = require('../src/services/media/picture-file');
 
 const RED = [200, 40, 40]; const BLUE = [40, 40, 200]; const GREEN = [40, 160, 80];
@@ -88,4 +88,16 @@ test('the words say how they go together when no model reads them', () => {
   ]) assert.equal(askedSheet(request)?.layout, layout, request);
   for (const request of ['ponle un sombrero a la segunda', 'todas en 3d', 'usa las dos fotos para un afiche']) assert.equal(askedSheet(request), null, request);
   assert.deepEqual(askedSheet('haz un antes y después').labels, ['Antes', 'Después']);
+});
+
+test('a picture to cut in equal parts is known by the words', () => {
+  for (const [request, columns, rows] of [
+    ['divídela en 3 para un carrusel', 3, 1], ['córtala en nueve cuadros', 3, 3], ['corta esta foto en 9 partes para mi perfil', 3, 3],
+    ['pártela por la mitad', 2, 1], ['divide la imagen en 4', 2, 2], ['divídela en 4 slides', 4, 1], ['recórtala en una cuadrícula de 3x2', 3, 2],
+    ['córtala en 3 x 3', 3, 3], ['divídela en 2 filas', 1, 2], ['parte la foto en doce pedazos', 4, 3], ['split it into 5 squares', 5, 1], ['cut it in half', 2, 1],
+  ]) assert.deepEqual(askedParts(request), { columns, rows }, request);
+  for (const request of [
+    'recorta la foto en 4:5', 'corta la foto en 3x4', 'ponle un sombrero', 'pinta la parte de arriba en 2 colores', 'haz 3 partes iguales de pastel', 'córtale el pelo',
+    'córtala en 40 partes', 'recórtala en 16 x 9', 'divide las tareas de la casa', 'corta el fondo', 'pon en esta parte 2 globos',
+  ]) assert.equal(askedParts(request), null, request);
 });

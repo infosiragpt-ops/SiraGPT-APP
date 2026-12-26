@@ -12120,11 +12120,8 @@ router.post(
       }
       const imageModels = require('../services/media/active-image-model');
       const imageModelNeeds = { prisma, editing: operation !== 'generate' || material.length > 0, background, plan: req.user.plan };
-      if (!model) {
-        const active = await imageModels.imageModelForTurn(imageModelNeeds);
-        if (!active) return res.status(503).json(imageModels.NO_MODEL);
-        ({ model, provider } = active);
-      }
+      // Without one, what is made here (a collage, a PDF, another format) is still made.
+      if (!model) ({ model, provider } = await imageModels.imageModelForTurn(imageModelNeeds) || {});
       const honoredImagePick = honorPickerModel(model, { provider });
       if (honoredImagePick.model) {
         model = honoredImagePick.model;
@@ -12217,6 +12214,11 @@ router.post(
       const fileNote = pictureFormats.fileNote(fileTypes);
       if (formats.length > 1 && operation === 'reframe') operation = 'edit';
       const converts = (format, shape = currentShape) => operation !== 'generate' && sourceImages.length === 1 && !keepsCanvas && pictureFormats.onlyConverts(prompt, format, shape);
+      // Several pictures on one sheet or in one document, or one cut in parts:
+      // the photos stay as they are, so nothing is painted and no model is needed.
+      const askedSheet = sourceImages.length > 1 && !eachFileIds.length ? pictureSheet.askedSheet(prompt) : null;
+      const askedParts = sourceImages.length === 1 && !eachFileIds.length && !keepsCanvas ? pictureSheet.askedParts(prompt) : null;
+      const arranges = Boolean(askedSheet || askedParts);
       // Conversational history follow-up on a text-to-image-only model
       // (e.g. FLUX 1.1 Pro, Flux Schnell, Imagen 4, Grok 2 Image, DALL-E 3):
       // keep the user's selected model (AGENTS.md §13) and pivot implicit edit/reframe
@@ -12226,12 +12228,12 @@ router.post(
       // and so does a photo the person sent: only what was drawn here has a
       // description to draw it again from.
       let historyAnchorSource = null;
-      const modelSupportsPixelEdit = !grokImageRequested
+      const modelSupportsPixelEdit = Boolean(model) && !grokImageRequested
         && imageEngine.canEditImage({ model, provider: engineProviderForPick(grokImageRequested ? 'xAI' : provider, model) });
       const canPivotToVisualDnaReply = Boolean(
         isReplyToImage && !maskDataUrl && !editSelection && !background
       );
-      if (drawnHere(sourceImages[0]) && !(formats.length ? formats : [null]).every((format) => converts(format)) && !modelSupportsPixelEdit && (isImplicitHistoryFollowup || canPivotToVisualDnaReply)) {
+      if (!arranges && drawnHere(sourceImages[0]) && !(formats.length ? formats : [null]).every((format) => converts(format)) && !modelSupportsPixelEdit && (isImplicitHistoryFollowup || canPivotToVisualDnaReply)) {
         historyAnchorSource = sourceImages[0];
         if (!formats.length && historyAnchorSource.metadata?.aspectRatio) {
           aspectRatio = normalizeImageAspectRatio(historyAnchorSource.metadata.aspectRatio);
@@ -12298,52 +12300,39 @@ router.post(
       if (ADMIN_MANAGED_IMAGE_MODEL_NAMES.has(model)) {
         await modelSyncService.ensureStaticCatalogModels({ types: ['IMAGE'], maxAgeMs: modelSyncService.STATIC_CATALOG_MEMO_MS });
       }
-      const adminModel = await prisma.aiModel.findUnique({
+      const adminModel = model ? await prisma.aiModel.findUnique({
         where: { name: model },
         select: { id: true, name: true, provider: true, displayName: true, isActive: true, type: true },
-      });
+      }) : null;
       const activeGrokImage = adminModel && isActiveGrokImageModel(adminModel);
       imageModelLabel = await require('../services/ai/picked-model-label').resolvePickedModelLabel({
         model, provider, catalogRow: adminModel || null,
       }).catch(() => '');
-      if (grokImageRequested) {
-        if (!activeGrokImage) {
-          return res.status(403).json({
-            error: 'Este modelo de imagen no está activo.',
-            code: 'image_model_inactive',
-          });
-        }
-        // Grok images use their own xAI API. A catalog discovery prefix is
-        // not permission to route this selection through another provider.
-        provider = 'xAI';
-        if (sourceImage || material.length) {
-          return res.status(400).json({
-            error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.',
-            code: 'image_edit_unsupported',
-          });
-        }
-      }
-
+      // Grok images use their own xAI API. A catalog discovery prefix is
+      // not permission to route this selection through another provider.
+      if (grokImageRequested) provider = 'xAI';
       const IMAGE_CAPABLE_PROVIDERS = new Set(['OpenAI', 'Gemini', 'OpenRouter', 'Fal']);
       if (activeGrokImage) IMAGE_CAPABLE_PROVIDERS.add('xAI');
-      if (!IMAGE_CAPABLE_PROVIDERS.has(provider)) {
-        return res.status(400).json({
-          error: 'Este modelo no puede crear ni editar imágenes.',
-          code: 'image_provider_unsupported',
-        });
-      }
-      if (!isVerifiedChatImageModelName(model) && !activeGrokImage && !isActiveRoutableImageModel(adminModel, model)) {
-        return res.status(400).json({
-          error: 'Este modelo no está disponible para generar imágenes.',
-          code: 'image_model_unverified',
-        });
-      }
-      if (adminModel && normalizeCatalogModelType(adminModel).type === 'IMAGE' && !adminModel.isActive) {
-        return res.status(403).json({
-          error: 'Este modelo de imagen no está activo.',
-          code: 'image_model_inactive',
-        });
-      }
+      const INACTIVE = { status: 403, error: 'Este modelo de imagen no está activo.', code: 'image_model_inactive' };
+      /** Why the image model cannot paint this, or null. */
+      const whyNotPaint = () => {
+        if (!model) return { status: 503, ...imageModels.NO_MODEL };
+        if (grokImageRequested && !activeGrokImage) return INACTIVE;
+        if (!IMAGE_CAPABLE_PROVIDERS.has(provider)) {
+          return { status: 400, error: 'Este modelo no puede crear ni editar imágenes.', code: 'image_provider_unsupported' };
+        }
+        if (!isVerifiedChatImageModelName(model) && !activeGrokImage && !isActiveRoutableImageModel(adminModel, model)) {
+          return { status: 400, error: 'Este modelo no está disponible para generar imágenes.', code: 'image_model_unverified' };
+        }
+        if (adminModel && normalizeCatalogModelType(adminModel).type === 'IMAGE' && !adminModel.isActive) return INACTIVE;
+        if (background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background })) {
+          return { status: 400, error: 'El modelo de imagen disponible ahora no puede dejar el fondo transparente.', code: 'E_PARAMS' };
+        }
+        if ((sourceImage || material.length) && !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) {
+          return { status: 400, error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.', code: 'image_edit_unsupported' };
+        }
+        return null;
+      };
 
       // What this server makes by itself, without an image model.
       const madeHere = async (canvas, { source, shape }) => {
@@ -12355,19 +12344,11 @@ router.post(
         return source && converts(canvas.format, shape) ? { buffer: await sharp(source.buffer).rotate().png().toBuffer(), processing: 'local-format' } : null;
       };
       for (const canvas of target.canvases) canvas.here = await madeHere(canvas, target);
-      // Several pictures on one sheet or in one document, or one cut in parts:
-      // the photos stay as they are, so nothing is painted.
       let sheet = null;
       let split = null;
-      const askedSheet = sourceImages.length > 1 && !eachFileIds.length ? pictureSheet.askedSheet(prompt) : null;
       const needsModel = target.canvases.some(({ here }) => !here);
-      const paints = needsModel && !askedSheet;
-      if (paints && background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background })) {
-        return res.status(400).json({ error: 'El modelo de imagen disponible ahora no puede dejar el fondo transparente.', code: 'E_PARAMS' });
-      }
-      if (paints && (sourceImage || material.length) && !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) {
-        return res.status(400).json({ error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.', code: 'image_edit_unsupported' });
-      }
+      const refusal = whyNotPaint();
+      if (refusal && needsModel && !arranges) return res.status(refusal.status).json({ error: refusal.error, code: refusal.code });
 
       // People ask in a few words. The model they chose words the picture as a
       // studio would, or the change, looking at what is changed; one that sees
@@ -12693,6 +12674,7 @@ router.post(
         const { canvas, target: its } = job;
         const here = canvas.here === undefined ? await madeHere(canvas, its) : canvas.here;
         if (here) return { b64: here.buffer.toString('base64'), processing: here.processing };
+        if (refusal) throw Object.assign(new Error(refusal.error), { code: refusal.code });
         const first = await job.from?.made?.catch(() => null);
         requestAbortController.signal.throwIfAborted();
         if (timeLeft() < 20_000) throw new Error('Image generation timeout');
@@ -12839,7 +12821,10 @@ router.post(
       /** @param {(pictures: object[]) => void} [report] told of every picture as soon as it is known, and again when it is ready */
       const makePictures = async (report = () => {}) => {
         if (rewords) await wordThePicture();
-        if (!written && !pieces.length) sheet ||= askedSheet;
+        if (!written && !pieces.length) {
+          sheet ||= askedSheet;
+          split ||= askedParts;
+        }
         if (sheet || split) return arrange();
         const together = Math.max(sourceImages.length, material.length);
         if (together > MAX_REFERENCE_IMAGES) {

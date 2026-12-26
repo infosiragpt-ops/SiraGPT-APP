@@ -7,8 +7,10 @@
  */
 
 const sharp = require('sharp');
+const { inDigits } = require('./gif-request');
 
 const MOST_ON_SHEET = 24;
+const MOST_PARTS = 12;
 const SHEET_WIDTH = 2400;
 const LONGEST_SHEET = 6000;
 const SLIDE_SIDE = 640; // twelve photos of this side are a GIF that still travels by chat
@@ -36,6 +38,32 @@ function askedSheet(request) {
   const labels = /\bantes y despues\b/.test(words) ? ['Antes', 'Después'] : /\bbefore and after\b/.test(words) ? ['Before', 'After'] : [];
   return { layout, title: '', labels };
 }
+
+// «córtala en 9 cuadros», «divídela en 3 para un carrusel», «pártela por la mitad»
+const CUT = /\b(?:(?:re)?cort[ae]\w*|divid\w*|separ[ae]\w*|partir\w*|cut|split|slice)\b|(?<!\b(?:la|una|otra|esa|esta|cada|de) )\bparte(?:la|lo)?\b/;
+const PIECES = '(?:partes?|pedazos?|trozos?|piezas?|cuadros?|cuadritos?|cuadrados?|recuadros?|secciones|tiras|franjas|columnas|filas|slides?|laminas|posts?|publicaciones|imagenes|fotos|parts?|pieces?|squares?|tiles?|strips?|columns|rows|images|pictures)';
+const HOW_MANY = new RegExp(`\\b(\\d{1,2}) ${PIECES}\\b|\\b(?:en|into|in) (\\d{1,2})(?= ?(?:$|[,.;!?]|(?:para|iguales|for|equal)\\b))`);
+const AS_GRID = /\b(\d) ?(?:x|por|by) ?(\d)\b/;
+const GRIDS = { 4: [2, 2], 6: [3, 2], 8: [4, 2], 9: [3, 3], 12: [4, 3] };
+
+/**
+ * One picture that is cut into equal parts, by the words.
+ * @returns {{ columns: number, rows: number }|null}
+ */
+function askedParts(request) {
+  const words = inDigits(request);
+  if (!CUT.test(words)) return null;
+  const [, across, down] = AS_GRID.exec(words) || [];
+  // «en 3x4» is also the size of a photo.
+  if (across && (across === down || new RegExp(`\\b(?:${PIECES}|cuadricula|grid)\\b`).test(words))) return inParts(Number(across), Number(down));
+  const said = HOW_MANY.exec(words);
+  const count = said ? Number(said[1] || said[2]) : /\b(?:por la mitad|in half)\b/.test(words) ? 2 : 0;
+  if (/\b(?:filas|franjas|rows|horizontales)\b/.test(words)) return inParts(1, count);
+  const inARow = !GRIDS[count] || /\b(?:carrusel|carousel|slides?|laminas|columnas|columns|tiras|strips?|verticales|panoramica)\b/.test(words);
+  return inARow ? inParts(count, 1) : inParts(...GRIDS[count]);
+}
+
+const inParts = (columns, rows) => (columns * rows > 1 && columns * rows <= MOST_PARTS ? { columns, rows } : null);
 
 const read = (buffer) => sharp(buffer, { limitInputPixels: 80 * 1024 * 1024 });
 const upright = (buffer) => read(buffer).rotate().png().toBuffer({ resolveWithObject: true });
@@ -158,4 +186,4 @@ async function cutInParts(picture, { columns, rows }) {
     .extract({ left: (index % columns) * width, top: Math.floor(index / columns) * height, width, height }).png().toBuffer()));
 }
 
-module.exports = { MOST_ON_SHEET, askedSheet, placeTogether, slideShow, secondsEach, cutInParts };
+module.exports = { MOST_ON_SHEET, askedSheet, askedParts, placeTogether, slideShow, secondsEach, cutInParts };

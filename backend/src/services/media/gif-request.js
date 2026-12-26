@@ -24,8 +24,8 @@ const PLAIN = new Set(('el la lo los las un una este esta ese esa eso esto mismo
   + 'convert turn make give send download save change export want need can could you i would like it this that the to into an as of too now file format same animated').split(' '));
 
 const NUMBERS = new Map(Object.entries({
-  dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10, quince: 15, veinte: 20, treinta: 30,
-  two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, fifteen: 15, twenty: 20, thirty: 30,
+  dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10, doce: 12, quince: 15, veinte: 20, treinta: 30,
+  two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, twelve: 12, fifteen: 15, twenty: 20, thirty: 30,
 }));
 /** What is said, with its numbers in digits: a dictated message says «cinco». */
 const inDigits = (text) => fold(text).replace(/[a-z]+/g, (word) => NUMBERS.get(word) || word);
