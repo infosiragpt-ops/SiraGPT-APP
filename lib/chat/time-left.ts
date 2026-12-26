@@ -7,6 +7,8 @@ export type Wait = { startedAt: number; expectedMs: number }
 const USUAL = 0.9
 /** Past this many times the usual, the person is told that it is not usual. */
 const TOO_LONG = 1.8
+/** The pictures of a set that are drawn at the same time (LANES in backend/src/services/media/picture-set.js). */
+const AT_ONCE = 4
 
 /** «faltan 18 s», «faltan unos 2 min»: whole steps, a number to read and not to chase. */
 function inWords(ms: number) {
@@ -20,18 +22,19 @@ function inWords(ms: number) {
 /**
  * How far a job is and what is left. It goes evenly up to its usual time and
  * then slower and slower: 100 % is only the result itself.
- * @param made of a set, the ones that are ready: they are not guessed.
+ * @param made of a set, the ones that are ready: they are not guessed. With the
+ * first ones the server says again how long the whole takes.
  */
 export function howFar({ startedAt, expectedMs }: Wait, { now = serverNow(), made }: { now?: number; made?: { ready: number; count: number } } = {}) {
   const spent = Math.max(0, now - startedAt)
   const part = spent / expectedMs
   const share = part < 1 ? part * USUAL : USUAL + (0.99 - USUAL) * (1 - Math.exp(1.5 * (1 - part)))
   const done = made ? made.ready / made.count : 0
-  // Past its time, a set says what is left at the pace of the ones that came out.
-  const late = done > 0 ? spent * (1 / done - 1) : 0
+  // Until the first ones are ready, no more than what they are of the whole.
+  const turns = made && !made.ready ? Math.ceil(made.count / AT_ONCE) : 1
   return {
-    percent: Math.floor(Math.min(0.99, Math.max(done, late ? Math.min(share, done + (1 - done) / 2) : share)) * 100),
-    left: part < 1 ? inWords(expectedMs - spent) : late ? inWords(late) : part < TOO_LONG ? "casi listo" : "tarda más de lo normal",
+    percent: Math.floor(Math.min(0.99, Math.max(done, turns > 1 ? Math.min(share, USUAL / turns) : share)) * 100),
+    left: part < 1 ? inWords(expectedMs - spent) : part < TOO_LONG && turns === 1 ? "casi listo" : "tarda más de lo normal",
   }
 }
 

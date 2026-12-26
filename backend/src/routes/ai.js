@@ -10511,9 +10511,10 @@ router.post(
       readRequest = await requestInChat(req, { kind: 'speech', prompt: text, chatId, questionId: editedQuestion || null });
       return {};
     };
-    const makeSpeech = async (signal) => {
+    const makeSpeech = async (signal, report = () => {}) => {
       const { text: spoken } = await readRequest(signal);
       signal.throwIfAborted();
+      report({ type: 'wait', units: Math.ceil(spoken.length / 1000) });
       // Sira Voz voices are the user's own cloned profiles (voice_profiles);
       // resolve the VoiceStudio profile id only for rows this user owns.
       let siraVoice = 'default';
@@ -12838,8 +12839,13 @@ router.post(
           throw Object.assign(new Error(`Una imagen nueva puede salir de hasta ${MAX_REFERENCE_IMAGES} a la vez, y son ${together}. Di cuáles usar, o pide un collage: ahí caben todas.`), { code: 'E_PARAMS' });
         }
         planJobs();
-        expect(likeThis, pictureSet.turnsOf(jobs));
-        const show = () => report(jobs.map(frameOf));
+        const turns = pictureSet.turnsOf(jobs);
+        expect(likeThis, turns);
+        const show = () => {
+          report(jobs.map(frameOf));
+          const done = pictureSet.turnsOf(jobs.filter(({ file }) => file));
+          if (done && done < turns) expect(likeThis, turns, done);
+        };
         show();
         await drawAll(show);
         if (bound()) await saveBound(jobs.filter(({ picture }) => picture).map(({ picture }) => picture), target.canvases[0].format?.dpi);
@@ -12885,7 +12891,7 @@ router.post(
             const end = () => requestAbortController.abort(signal.reason);
             if (signal.aborted) end();
             else signal.addEventListener('abort', end, { once: true });
-            await makePictures((pictures) => report({ type: 'pictures', pictures }), (names, units = 1) => report({ type: 'wait', names, units }));
+            await makePictures((pictures) => report({ type: 'pictures', pictures }), (names, units = 1, done) => report({ type: 'wait', names, units, done }));
             return delivery();
           },
           // Stopped or out of time: the pictures of the set that are ready are the person's.

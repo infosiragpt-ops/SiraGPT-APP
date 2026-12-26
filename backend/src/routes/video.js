@@ -1399,6 +1399,8 @@ async function generateVideoAsync(operationId, prompt, aspectRatio, duration, ne
           throw new Error('No se pudo generar ninguna escena del video.');
         }
         achievedSegments = segmentBuffers.length;
+        // A part of it says nothing of what the whole takes.
+        if (achievedSegments < segmentPlan.segmentCount) operation.took = null;
         videoBytes = segmentBuffers.length > 1
           ? await videoDurationPlanner.concatVideoBuffers(segmentBuffers)
           : segmentBuffers[0];

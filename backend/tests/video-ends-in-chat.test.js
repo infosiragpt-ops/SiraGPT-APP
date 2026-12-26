@@ -162,6 +162,17 @@ test('the line of a video says when it began and what the last ones like it took
   await lineIs('failed');
   provider.render = later();
   h.db.rows.length = 0;
+  provider.inputs = [];
+  await ask({ target_duration: 24 });
+  await until(() => provider.inputs.length === 1, 'the first scene');
+  const first = provider.render;
+  provider.render = later();
+  first.done();
+  await until(() => provider.inputs.length === 2, 'the second scene');
+  provider.render.fail(new Error('no more scenes'));
+  assert.equal((await lineIs('completed')).duration, '8s');
+  provider.render = later();
+  h.db.rows.length = 0;
   await ask({ duration: 4 });
   provider.render.done();
   await lineIs('completed');

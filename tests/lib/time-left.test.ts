@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { howFar, readWait } from "@/lib/chat/time-left"
 import { noteServerTime, serverNow } from "@/lib/server-clock"
+import { LANES } from "@/backend/src/services/media/picture-set"
 
 const at = (seconds: number, made?: { ready: number; count: number }, expectedMs = 40_000) =>
   Object.values(howFar({ startedAt: 1_000, expectedMs }, { now: 1_000 + seconds * 1000, made })).join(" · ")
@@ -18,10 +19,18 @@ describe("howFar", () => {
     expect(howFar({ startedAt: 5_000, expectedMs: 40_000 }, { now: 1_000 })).toEqual({ percent: 0, left: "faltan 40 s" })
   })
 
-  it("counts the pictures of a set that are ready, and past its time follows their pace", () => {
+  it("counts the pictures of a set that are ready, and before the first ones no more than their part", () => {
     expect(at(10, { ready: 6, count: 12 })).toBe("50 · faltan 30 s")
-    expect(at(60, { ready: 6, count: 12 })).toBe("75 · faltan 60 s")
-    expect(at(60, { ready: 0, count: 12 })).toBe("94 · casi listo")
+    expect(at(38, { ready: 0, count: 12 })).toBe("30 · faltan 2 s")
+    expect(at(41, { ready: 0, count: 12 })).toBe("30 · tarda más de lo normal")
+    expect(at(41, { ready: 0, count: 4 })).toBe("90 · casi listo")
+  })
+
+  it("never goes back when the first ones of a set say that the whole takes longer", () => {
+    expect(at(41, { ready: 0, count: 12 })).toMatch(/^30 /)
+    expect(at(41, { ready: 1, count: 12 }, 41_000 * 3)).toBe("30 · faltan 85 s")
+    expect(at(43, { ready: 4, count: 12 }, 43_000 * 3)).toBe("33 · faltan 90 s")
+    expect(LANES).toBe(4)
   })
 
   it("reads only a time that can be counted", () => {

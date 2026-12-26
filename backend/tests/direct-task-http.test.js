@@ -315,6 +315,24 @@ test('the card says from the start when it began and how long the last ones like
   await ended(body.taskId);
   assert.deepEqual(learned.mock.calls.map((call) => call.arguments[2]), [3]);
 
+  // The first ones that come out say how long the whole takes.
+  h.db.rows.length = 0;
+  provider = { asked: [], aborted: 0, read: [], each: [], questions: [] };
+  const nine = await launch('image', { imageCount: 9 }, 'nueve logos de una cafetería');
+  await until(() => provider.each.length === 4, 'the first four at work');
+  const { wait: guessed } = (await task(nine.body.taskId)).streamState;
+  assert.equal(guessed.expectedMs % 3000, 0);
+  await wait(50);
+  provider.each[0]();
+  const told = await until(async () => {
+    const { wait: now } = (await task(nine.body.taskId)).streamState;
+    return now.expectedMs !== guessed.expectedMs && now;
+  }, 'the time that the first one says');
+  assert.equal(told.startedAt, guessed.startedAt);
+  assert.ok(told.expectedMs >= 150 && told.expectedMs < guessed.expectedMs, `${told.expectedMs}`);
+  await stop(nine.body.taskId);
+  await ended(nine.body.taskId);
+
   // One that fails, is stopped or comes out in part teaches nothing.
   learned.mock.resetCalls();
   h.db.rows.length = 0;
@@ -845,7 +863,8 @@ test('a change of a song is made from all that was asked for it, and each one re
   assert.equal(provider.questions[2].includes('mucho más alegre'), true);
 });
 
-test('a voice says what it is told to say, never the order', async () => {
+test('a voice says what it is told to say, never the order, and takes as long as that', async (t) => {
+  const learned = t.mock.method(require('../src/services/wait-times').waitTimes, 'measured');
   provider.instant = true;
   const hears = async (goal, fields = {}) => {
     const { body } = await launch('speech', fields, goal);
@@ -860,6 +879,9 @@ test('a voice says what it is told to say, never the order', async () => {
   // A text to be read is read as it is, and nobody is asked about it.
   assert.equal(await hears('Hola, bienvenidos a mi canal.', model), 'Hola, bienvenidos a mi canal.');
   assert.equal(provider.questions.length, 1);
+  provider.whole = `AGAIN\n${'Había una vez un faro. '.repeat(110)}`;
+  await hears('ahora en francés', model);
+  assert.deepEqual(learned.mock.calls.map((call) => call.arguments[2]), [1, 1, 1, 3]);
 });
 
 test('Stop while the request is being read asks no engine for it', async () => {

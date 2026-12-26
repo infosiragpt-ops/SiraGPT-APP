@@ -115,9 +115,10 @@ async function startDirectTask(req, res, { asked, ...spec }, { db = database() }
   }
 }
 
-/** When it began and what the last ones like it took: the page counts from there. */
-const waitEvent = ({ kind, wait: { names, units } }, startedAt) => (
-  { type: 'wait', wait: { startedAt, expectedMs: waitTimes.expected([kind, ...names], units) } });
+/** When it began and what the last ones like it took, or what the units that are `done` took: the page counts from there. */
+const waitEvent = ({ kind, wait: { names, units } }, startedAt, done) => ({ type: 'wait', wait: {
+  startedAt, expectedMs: done ? Math.round((Date.now() - startedAt) * units / done) : waitTimes.expected([kind, ...names], units),
+} });
 
 async function work({ db, tasks, spec, turn, pair, task, controller, startedAt }) {
   const { taskId, userId } = turn;
@@ -163,9 +164,9 @@ async function work({ db, tasks, spec, turn, pair, task, controller, startedAt }
   const report = (event) => {
     if (signal.aborted) return;
     if (event.type === 'wait') {
-      const { names, units } = event;
+      const { names, units, done } = event;
       spec.wait = { ...spec.wait, ...(names ? { names } : {}), ...(units ? { units } : {}) };
-      event = waitEvent(spec, startedAt);
+      event = waitEvent(spec, startedAt, done);
     }
     state = tasks.reduceAgentState(state, event);
     tasks.appendTaskEvent(task, event, state);

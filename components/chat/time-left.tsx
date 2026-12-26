@@ -13,7 +13,11 @@ function useHowFar({ wait, made }: Props) {
     const timer = setInterval(tell, 500)
     return () => clearInterval(timer)
   }, [])
-  return howFar(wait, { made })
+  // A turn that takes longer moves the end away: the bar waits there, it does not go back.
+  const furthest = React.useRef({ job: 0, percent: 0 })
+  const { percent, left } = howFar(wait, { made })
+  if (furthest.current.job !== wait.startedAt || percent > furthest.current.percent) furthest.current = { job: wait.startedAt, percent }
+  return { percent: furthest.current.percent, left }
 }
 
 /** «42 % · faltan 18 s» */
