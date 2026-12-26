@@ -4320,10 +4320,11 @@ documento ni siquiera sabía que había una PPT, y los modelos leían el JSON de
 Buscar algo en un mensaje, una respuesta o un documento tarda lo mismo que leerlo, sea cual sea el texto.
 - **Patrones**: el que lee lo que escribe una persona o un modelo no lleva una repetición dentro de otra, ni dos
   alternativas que digan lo mismo («por favor» y «porfa» + «vor»), ni `\s*,?\s*` dentro de un grupo repetido
-  (`\s*(?:,\s*)?`). Lo que mira el final de una línea la recibe ya recortada.
+  (`\s*(?:,\s*)?`). Lo que mira el final de una línea la recibe ya recortada. Dos palabras en orden (`una.*otra`) se
+  buscan con `inOrder`, sin tope de letras entre ellas.
 - **Documentos** (`backend/src/utils/calm-text.js`): los analizadores buscan en una copia sin huecos de miles de
-  espacios, líneas o celdas, y sin palabras sin fin (una imagen dentro del texto). Lo que leen el modelo y la persona
-  no cambia. Mientras analizan uno largo, el servidor atiende a los demás cada 40 ms
+  espacios, líneas o celdas, y sin palabras sin fin (una imagen dentro del texto). La sangría de un código y las columnas
+  de una tabla quedan iguales, porque algunos citan lo que encuentran. Lo que leen el modelo y la persona no cambia. Mientras analizan uno largo, el servidor atiende a los demás cada 40 ms
   (`document-professional-analyzer.js`).
 - **Una vez por mensaje**: lo que varias reglas miran (el texto sin acentos, una palabra mal escrita) se calcula una vez.
 - Test: `backend/tests/long-texts-are-read-at-once.test.js`.

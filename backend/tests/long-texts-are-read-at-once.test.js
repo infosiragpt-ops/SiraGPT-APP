@@ -3,7 +3,7 @@
 /** A text that a person can send is read at once, however long or repetitive it is. */
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { calmText, calmFile, LONGEST_WORD } = require('../src/utils/calm-text');
+const { calmText, calmFile, inOrder, LONGEST_WORD } = require('../src/utils/calm-text');
 const { deriveChatTitleFromPrompt, shouldUpgradePersistedChatTitle } = require('../src/services/chat-title');
 const { stripCreationWrapper } = require('../src/services/media/image-prompt-fidelity');
 const { extractFilePaths } = require('../src/services/document-file-paths');
@@ -20,6 +20,8 @@ const { redactUrlsWithCredentials } = require('../src/services/agent-runner/engi
 const { canonicalizeImageTypos } = require('../src/services/agents/image-directive');
 const { isStructuredContent } = require('../src/services/auto-file-bridge');
 const { chatGithubRepository } = require('../src/services/agents/software-build-intent');
+const { buildUniversalTaskContract } = require('../src/services/agents/universal-task-contract');
+const { parseContextRequest } = require('../src/services/docx-engine/context-request');
 
 /** What it gives, and never in more than a moment. */
 async function atOnce(read, most = 1000) {
@@ -118,10 +120,34 @@ test('while a long document is analysed, the server attends to the rest', async 
 test('an ordinary text is searched as it is', () => {
   const text = `# Título\n\n\n${PROSE}\n  - uno\t\tdos\n\n| a | b |\n|---|---|\nhttps://siragpt.com/${'a'.repeat(1500)}\n`;
   assert.equal(calmText(text), text);
-  assert.equal(calmText(`a${' '.repeat(500)}b${'\n'.repeat(500)}c`), `a${' '.repeat(24)}b\n\nc`);
+  assert.equal(calmText(`a${' '.repeat(500)}b${'\n'.repeat(500)}c`), `a${' '.repeat(80)}b${'\n'.repeat(5)}c`);
   assert.equal(calmText('x'.repeat(LONGEST_WORD + 1)), `${'x'.repeat(LONGEST_WORD)}…`);
   assert.deepEqual([calmText(null), calmText(undefined), calmText(7)], ['', '', '7']);
   const broken = { id: 'x', get extractedText() { throw new Error('gone'); } };
   assert.equal(calmFile(broken), broken);
   assert.equal(calmFile(null), null);
+});
+
+test('the code of a document is quoted with its own lines and indentation', async () => {
+  const code = `def main():\n    if ready:\n${' '.repeat(24)}run()\n\n\n${' '.repeat(40)}wait()`;
+  const { codeBlocksBlock } = await buildEnrichedFileContext({ processedFiles: [
+    { id: 'code', originalName: 'guia.md', mimeType: 'text/markdown', extractedText: `# Guía\n\n\`\`\`python\n${code}\n\`\`\`\n${'\n'.repeat(900)}Fin.` },
+  ] });
+  for (const line of code.split('\n').filter(Boolean)) assert.ok(codeBlocksBlock.split('\n').some((quoted) => quoted.endsWith(line)), JSON.stringify(line));
+});
+
+test('two words of a question are related whatever is said between them', async () => {
+  const between = 'para una empresa pequeña con diez empleados, facturación mensual, almacenamiento compartido, '.repeat(4);
+  const contract = (rawUserRequest) => buildUniversalTaskContract({ rawUserRequest });
+  for (const text of [`¿Cuál es el precio de Slack ${between} hoy?`, `Hoy, ${between} ¿qué precio tiene?`]) assert.equal(contract(text).pipeline, 'ResearchGroundingPipeline', text);
+  assert.equal(inOrder(/\bcrea\b/i, /\bweb\b/i).test(`Crea ${between}una web`), true);
+  assert.deepEqual(['web y crea', 'crea\nweb', 'recrea web', '', null].map((text) => inOrder(/\bcrea\b/i, /\bweb\b/i).test(text)), [false, false, false, false, false]);
+  assert.equal(await atOnce(() => inOrder(/\bcrea\b/i, /\bweb\b/i).test('crea '.repeat(100_000))), false);
+});
+
+test('a change to a Word asked for among thousands of empty lines is read at once', async () => {
+  const change = `reemplaza «uno${' '.repeat(40)}dos» por «tres»`;
+  const read = await atOnce(() => parseContextRequest(`${change}${'\n'.repeat(4000)}`));
+  assert.deepEqual(read, parseContextRequest(change));
+  await atOnce(() => parseContextRequest(`${PROSE}${'\n'.repeat(4000)}${PROSE}`));
 });

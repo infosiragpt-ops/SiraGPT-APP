@@ -121,7 +121,8 @@ function prepareContextRequest(request) {
   let raw = sourceInstruction.replace(/"([^"\r\n]*)"|“([^”\r\n]*)”|«([^»\r\n]*)»|‘([^’\r\n]*)’|'([^'\r\n]*)'/gu, (_, ...items) => {
     values.push(items.slice(0, 5).find(s => typeof s === 'string'));
     return '§' + (values.length - 1) + '§';
-  }).normalize('NFC').replace(/[ \t]+/g, ' ').trim().replace(/[.!]+$/, '');
+  }).normalize('NFC').replace(/[ \t]+/g, ' ')
+    .replace(/\s{9,}/g, (blank) => (blank.includes('\n') ? '\n\n' : ' ')).trim().replace(/[.!]+$/, '');
   if (/["“”«»?¿]/u.test(raw) || fold(raw).length !== raw.length) return null;
   const lead = /^(?:(?:por favor|please),? )?(?:(?:quiero que |necesito que |puedes |podrias )?)(?:en (?:el|este|mi) (?:(?:docum[e]?n?to|archivo) (?:de )?)?(?:word|docx|documento|archivo)(?: adjunto)?,? )?/.exec(fold(raw));
   raw = raw.slice(lead[0].length);
