@@ -1212,6 +1212,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, isAuthenticated])
 
+  // The video tool has its own model. The conversation keeps the one the person
+  // picked: it reads what comes after the video, and answers it.
+  const catalogType = chatType === 'video' ? 'text' : chatType
+
   const initializeChat = async () => {
     if (hasInitialized) return
 
@@ -1222,12 +1226,12 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
     try {
       const modelsResponse = await apiClient.getAIModels(
-        chatType.toString().toUpperCase() as 'TEXT' | 'IMAGE' | 'VIDEO'
+        catalogType.toUpperCase() as 'TEXT' | 'IMAGE'
       )
       devLog("modelsResponse", modelsResponse);
 
       const catalogModels = Array.isArray(modelsResponse?.models) ? modelsResponse.models : []
-      const activeModels = chatType === 'text' ? filterTextCatalogModels(catalogModels) : catalogModels
+      const activeModels = catalogType === 'text' ? filterTextCatalogModels(catalogModels) : catalogModels
       setAvailableModels(activeModels)
 
       const preferred = pickPreferredCatalogModel(activeModels, {
@@ -1246,7 +1250,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     } catch (error) {
       // Transient catalog failure (deploy, 5xx, network blip): initialization
       // still completes so refreshModels (focus / picker open / online) and
-      // the chatType effect can retry the catalog later.
+      // the catalogType effect can retry the catalog later.
       console.error("Failed to initialize chat models:", error)
     }
 
@@ -1259,15 +1263,15 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       // Skip until the initial setup is complete.
       if (!hasInitialized) return;
 
-      devLog(`chat type changed, fetching models for: ${chatType.toUpperCase()}`);
+      devLog(`chat type changed, fetching models for: ${catalogType.toUpperCase()}`);
 
       try {
         const modelsResponse = await apiClient.getAIModels(
-          chatType.toString().toUpperCase() as 'TEXT' | 'IMAGE' | 'VIDEO'
+          catalogType.toUpperCase() as 'TEXT' | 'IMAGE'
         );
 
         const catalogModels = Array.isArray(modelsResponse?.models) ? modelsResponse.models : [];
-        const activeModels = chatType === 'text' ? filterTextCatalogModels(catalogModels) : catalogModels;
+        const activeModels = catalogType === 'text' ? filterTextCatalogModels(catalogModels) : catalogModels;
         setAvailableModels(activeModels);
         const preferred = pickPreferredCatalogModel(activeModels, {
           current: selectedModelRef.current,
@@ -1281,15 +1285,15 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         } else {
           setSelectedModel("");
           setSelectedProivder("");
-          console.warn(`>>> Is type (${chatType}) ke liye koi models nahi mile.`);
+          console.warn(`>>> Is type (${catalogType}) ke liye koi models nahi mile.`);
         }
       } catch (e) {
-        console.error(">>> Models load karte waqt error:", chatType, e);
+        console.error(">>> Models load karte waqt error:", catalogType, e);
       }
     };
 
     loadModelsForType();
-  }, [chatType, hasInitialized]);
+  }, [catalogType, hasInitialized]);
 
   // Re-fetch the available models on demand (used when the picker opens and
   // when the tab regains focus) so admin changes show up WITHOUT a full page
@@ -1299,10 +1303,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     if (!hasInitialized) return;
     try {
       const r = await apiClient.getAIModels(
-        chatType.toString().toUpperCase() as 'TEXT' | 'IMAGE' | 'VIDEO'
+        catalogType.toUpperCase() as 'TEXT' | 'IMAGE'
       );
       if (Array.isArray(r?.models)) {
-        const activeModels = chatType === 'text' ? filterTextCatalogModels(r.models) : r.models;
+        const activeModels = catalogType === 'text' ? filterTextCatalogModels(r.models) : r.models;
         setAvailableModels(activeModels);
         const preferred = pickPreferredCatalogModel(activeModels, {
           current: selectedModelRef.current,
@@ -1316,7 +1320,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       /* best-effort: keep the existing list on a transient failure */
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatType, hasInitialized]);
+  }, [catalogType, hasInitialized]);
 
   // Pick up admin model changes when the user tabs back to the app.
   useEffect(() => {

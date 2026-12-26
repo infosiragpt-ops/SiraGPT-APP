@@ -3016,6 +3016,11 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
     render ni costo. Hasta 15 s y 480 px por lado. «crea un gif de un perro corriendo», desde cero, es un video que termina
     en GIF (`media-request.videoRequest`, también en la herramienta `generate_video`). «haz un gif con estas fotos» las pone
     una tras otra, gratis (`picture-sheet.slideShow`): `picture-which.oneByOne` gana aunque el modelo diga MOVE.
+- **Con el modo Video encendido deciden las palabras** (`picture-intent.readVideoTurn`, `judgePicture({ videoTool })`): cada
+  video se paga, y «gracias» o «¿qué raza es?» tras uno pedían otro. `videoRequest` o una foto adjunta es un video; lo que no
+  puede serlo («gracias», «crea un Word…») se responde; lo dudoso («más lento», «hazme un chiste») lo lee el modelo elegido.
+  La conversación conserva SU modelo mientras el modo está encendido (`catalogType` en `chat-context-integrated`): el video
+  tiene el suyo. Adjuntar un documento apaga el modo.
 - **Cualquier tipo de foto** (`media/picture-for-model.js`): los modelos leen PNG, JPEG y WebP. Un GIF, AVIF, HEIC, BMP,
   TIFF o SVG les llega como copia en uno de ellos (una animación, como su primer cuadro), tanto para mirarla
   (`ai-service.prepareImageForVision`) como para editarla o usarla de referencia (`image-source.js`).

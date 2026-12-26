@@ -589,7 +589,7 @@ const askPickedModel = (req, { provider, model, signal }) => async (question) =>
  * model they picked. Null when nothing has to be asked or it did not answer:
  * the rule of media/media-request.js decides.
  */
-async function judgePictureForTurn(req, { prompt, chatId, provider, model, repliedId, attachedIds, questionId, signal }) {
+async function judgePictureForTurn(req, { prompt, chatId, provider, model, repliedId, attachedIds, questionId, videoTool, signal }) {
   try {
     return await require('../services/media/picture-judge').judgePicture({
       prisma,
@@ -599,6 +599,7 @@ async function judgePictureForTurn(req, { prompt, chatId, provider, model, repli
       repliedId,
       attachedIds,
       questionId,
+      videoTool,
       ask: askPickedModel(req, { provider, model, signal }),
     });
   } catch (_) { return null; }
@@ -1107,7 +1108,7 @@ const pictureIntentLimiter = new SlidingWindowRateLimiter({ windowMs: 60_000, ma
 // The composer asks before it sends the message; `kind: null` leaves the
 // answer to the rule that both sides share (media/media-request.js).
 router.post('/intent/picture', authenticateToken, async (req, res) => {
-  const { prompt, chatId, provider, model, repliedId, attachedIds, questionId } = req.body || {};
+  const { prompt, chatId, provider, model, repliedId, attachedIds, questionId, videoTool } = req.body || {};
   if (![prompt, provider, model].every((value) => typeof value === 'string' && value.trim())) {
     return res.status(400).json({ error: 'E_PARAMS' });
   }
@@ -1121,6 +1122,7 @@ router.post('/intent/picture', authenticateToken, async (req, res) => {
     repliedId: typeof repliedId === 'string' ? repliedId : null,
     attachedIds: Array.isArray(attachedIds) ? attachedIds.map(resolveFileId).filter(Boolean).slice(0, 20) : [],
     questionId: typeof questionId === 'string' ? questionId : null,
+    videoTool: videoTool === true,
     signal,
   });
   return res.json({ kind: null, pictureId: null, ...verdict });

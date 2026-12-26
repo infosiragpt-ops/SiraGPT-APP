@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import type { PictureVerdict } from "@/lib/api"
 import { answeredPiece, besidePiece } from "@/lib/chat/cloud-pieces"
-import { codeWordsMeanPicture, readPictureTurn } from "@/lib/chat/picture-intent"
+import { codeWordsMeanPicture, readPictureTurn, readVideoTurn } from "@/lib/chat/picture-intent"
 
 const drawn = { id: "a1", role: "ASSISTANT", content: "", files: [{ type: "image", fileId: "gato-1", url: "/uploads/gato.png" }] }
 const said = (content: string, role = "USER") => ({ id: content, role, content })
@@ -12,6 +12,27 @@ async function read(text: string, { messages = [], says = null, ...turn }: { mes
   const verdict = await readPictureTurn(text, { messages, attachedIds: [], ask, ...turn })
   return { verdict, asked: ask.mock.calls.length > 0 }
 }
+
+// Luis, 2026-12-25: «no está captando la idea del usuario». Each video is paid for.
+describe("what a message wants with the video tool on", () => {
+  const withVideo = async (text: string, says: PictureVerdict | null = null) => {
+    const ask = vi.fn(async () => says)
+    return { kind: (await readVideoTurn(text, ask))?.kind ?? "video", asked: ask.mock.calls.length > 0 }
+  }
+
+  it("does not ask what is plain", async () => {
+    for (const text of ["crea un video de un perro", "hazme un reel de comida", "me haces un gif de un gato"]) expect(await withVideo(text), text).toEqual({ kind: "video", asked: false })
+    for (const text of ["gracias", "me encantó", "ok perfecto", "crea un word con un informe de ventas"]) expect(await withVideo(text), text).toEqual({ kind: "words", asked: false })
+  })
+
+  it("follows the picked model, and without its answer only a question is words", async () => {
+    expect(await withVideo("más lento", { kind: "move" })).toEqual({ kind: "video", asked: true })
+    expect(await withVideo("hazme un chiste", { kind: "words" })).toEqual({ kind: "words", asked: true })
+    expect(await withVideo("una portada para el video", { kind: "draw" })).toEqual({ kind: "draw", asked: true })
+    for (const text of ["más lento", "un gato bailando en la playa", "otra toma desde arriba"]) expect(await withVideo(text), text).toEqual({ kind: "video", asked: true })
+    expect(await withVideo("¿qué raza es?")).toEqual({ kind: "words", asked: true })
+  })
+})
 
 describe("what a message wants with a picture", () => {
   it("does not wait for anyone when the message has nothing to do with a picture", async () => {

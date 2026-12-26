@@ -572,6 +572,65 @@ test("a GIF of the pictures of the chat puts them together: no video is paid for
   expect(errors).toEqual([])
 })
 
+test("after a video the words decide: thanks are answered, «más lento» is another one, and a PDF is welcome", async ({ page }, info) => {
+  await fixture(page, "PRO", "workspace-owner", [])
+  const chat = { id: "video-chat", title: "Perro", userId: "workspace-owner" }
+  const saved: any[] = []
+  const videos: string[] = []
+  const answered: string[] = []
+  const models = new Set<string>()
+  const turn = (id: string, prompt: string, content: string, files: object[] = []) => saved.push(
+    { id: `q-${id}`, role: "USER", chatId: chat.id, content: prompt, timestamp: new Date().toISOString() },
+    { id: `a-${id}`, role: "ASSISTANT", chatId: chat.id, content, timestamp: new Date().toISOString(), files: JSON.stringify(files) },
+  )
+  await page.route("**/api/ai/models?type=VIDEO", route => route.fulfill({ json: { models: [{ id: "v1", name: "bytedance/seedance-2.0", displayName: "Seedance 2.0", provider: "Fal", type: "VIDEO", isActive: true }] } }))
+  await page.route("**/api/chats", route => route.request().method() === "POST" ? route.fulfill({ json: { chat } }) : route.fallback())
+  await page.route("**/api/chats/video-chat", route => route.request().method() === "GET" ? route.fulfill({ json: { chat: { ...chat, messages: saved } } }) : route.fallback())
+  await page.route("**/api/ai/intent/picture", route => {
+    const { prompt, model, videoTool } = route.request().postDataJSON()
+    models.add(model)
+    return route.fulfill({ json: { kind: videoTool && prompt === "más lento" ? "move" : "words" } })
+  })
+  await page.route("**/api/ai/video-status/**", route => route.fulfill({ json: { operationId: "op", status: "completed", filename: "v.mp4", result: {} } }))
+  await page.route("**/api/ai/generate-video", route => {
+    const { prompt } = route.request().postDataJSON()
+    videos.push(prompt)
+    turn(`v${videos.length}`, prompt, `Video terminado: «${prompt}»`, [{ type: "video", operationId: "op", status: "completed", filename: "v.mp4", prompt }])
+    return route.fulfill({ json: { success: true, operationId: "op", filename: "v.mp4", status: "processing" } })
+  })
+  await page.route("**/api/ai/generate", route => {
+    const { prompt, model } = route.request().postDataJSON()
+    answered.push(prompt)
+    models.add(model)
+    turn(`t${answered.length}`, prompt, `Respuesta ${answered.length}`)
+    return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ content: `Respuesta ${answered.length}` })}\n\ndata: [DONE]\n\n` })
+  })
+  await page.route("**/api/files/upload", route => route.fulfill({ json: { files: [{ id: "pdf", fileId: "pdf", name: "informe.pdf", originalName: "informe.pdf", mimeType: "application/pdf", type: "application/pdf", size: 900, url: "/uploads/workspace-owner/informe.pdf" }] } }))
+  await page.goto("/agentes")
+  const composer = page.locator("textarea:visible").last()
+  const send = async (text: string) => { await composer.pressSequentially(text); await composer.press("Enter") }
+  await send("crea un video de un perro corriendo")
+  await expect(page.locator("video")).toHaveCount(1, { timeout: 20_000 })
+  await send("gracias")
+  await expect(page.getByText("Respuesta 1")).toBeVisible({ timeout: 20_000 })
+  await send("¿qué raza es?")
+  await expect(page.getByText("Respuesta 2")).toBeVisible({ timeout: 20_000 })
+  expect([videos, answered]).toEqual([["crea un video de un perro corriendo"], ["gracias", "¿qué raza es?"]])
+  await send("más lento")
+  await expect(page.locator("video")).toHaveCount(2, { timeout: 20_000 })
+  expect([videos.at(-1), answered.length]).toEqual(["más lento", 2])
+  // The model that the person picked reads and answers, not the one of the videos.
+  expect([...models]).toEqual(["deepseek-v4-flash"])
+  // The video tool is still on; a document is for the chat.
+  await expect(composer).toHaveAttribute("placeholder", /video/i)
+  await page.getByRole("button", { name: "Adjuntar archivos y herramientas" }).click()
+  await page.locator('input[data-accepts-any-format="true"]').first().setInputFiles({ name: "informe.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4") })
+  await page.keyboard.press("Escape")
+  await expect(page.getByTestId("chat-composer-surface").getByText("informe.pdf")).toBeVisible()
+  await expect(composer).toHaveAttribute("placeholder", /^(?:Escribe un mensaje|Type a message)/)
+  await page.screenshot({ path: info.outputPath("tras-el-video.png") })
+})
+
 const DOT = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 for (const [ends, how] of Object.entries({
   starts: "its video is there from Send, and then becomes a GIF",

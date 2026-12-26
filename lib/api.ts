@@ -3956,7 +3956,7 @@ class ApiClient {
   }
   /** What a message wants with a picture, read by the model the person picked. Null when it did not answer. */
   async pictureIntent(
-    data: { prompt: string; provider: string; model: string; chatId?: string; repliedId?: string; attachedIds?: string[]; questionId?: string },
+    data: { prompt: string; provider: string; model: string; chatId?: string; repliedId?: string; attachedIds?: string[]; questionId?: string; videoTool?: boolean },
     signal?: AbortSignal,
   ): Promise<PictureVerdict | null> {
     try {

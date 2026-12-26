@@ -122,6 +122,19 @@ test('the newest of the two is in view: the picture or the chart', async () => {
   assert.equal((await turn('ahora con estos', { messages: [CHART], attachedIds: ['report'], reply: 'CHANGE' })).verdict, null);
 });
 
+// «gracias» after a video was one more video, and it was paid for.
+test('with the video tool on, the model says whether the words ask for a video, a picture or neither', async () => {
+  const CLIP = { role: 'ASSISTANT', content: 'Video terminado: «un perro corriendo»', files: json([{ type: 'video', status: 'completed', prompt: 'un perro corriendo' }]) };
+  for (const [prompt, reply, kind] of [['más lento', 'MOVE', 'move'], ['una portada para el video', 'DRAW', 'draw'], ['¿qué raza es?', 'TEXT', 'words']]) {
+    const { verdict, asked } = await turn(prompt, { messages: [CLIP, DREW], reply, videoTool: true });
+    assert.deepEqual(verdict, { kind, pictureId: null });
+    assert.match(asked.user, /Assistant: .*Video terminado: «un perro corriendo»/);
+    assert.match(asked.user, /One word \(MOVE, DRAW, TEXT\):$/);
+    assert.match(asked.system, /The video tool is on, so a scene that is only described is a video too/);
+  }
+  assert.equal((await turn('más lento', { messages: [CLIP], reply: 'EDIT', videoTool: true })).verdict, null);
+});
+
 test('an edited question is read with what came before it', async () => {
   const query = [];
   const prisma = { chat: { findFirst: async () => ({ id: 'c1' }) }, message: { findMany: async (given) => { query.push(given); return []; } }, file: { findMany: async () => [] } };

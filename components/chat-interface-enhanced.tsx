@@ -265,7 +265,7 @@ import { useMediaDeliveryProgress } from "@/hooks/use-media-delivery-progress"
 import { pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf } from "@/lib/media-delivery-refresh"
 import { runningVideos } from "@/lib/chat/running-videos"
 import { asksAboutPicture, plainPictureOrder } from '@/lib/chat/image-followup'
-import { codeWordsMeanPicture, readPictureTurn } from '@/lib/chat/picture-intent'
+import { codeWordsMeanPicture, readPictureTurn, readVideoTurn } from '@/lib/chat/picture-intent'
 import { pictureAct } from '@/backend/src/services/media/picture-which'
 import { onlyAsksGif, videoInView, wantsGif } from '@/backend/src/services/media/gif-request'
 import { answeredPiece, askedWith, besidePiece, pieceFor, PIECE_LABELS, type CloudPiece } from '@/lib/chat/cloud-pieces'
@@ -8956,13 +8956,11 @@ But first, you need to connect your Spotify account securely using the button be
 
     let filesToUpload = Array.from(files);
 
-    if (chatType === 'video') {
-      const imageFiles = filesToUpload.filter(file => file.type.startsWith('image/'));
-      if (imageFiles.length === 0) {
-        say('error', "Solo se permiten imágenes en este modo.");
-        return;
-      }
-      filesToUpload = imageFiles;
+    // A video is made from pictures. A document is for the chat, so the video tool steps aside.
+    if (chatType === 'video' && filesToUpload.some(file => !file.type.startsWith('image/'))) {
+      autoVideoActivationRef.current = false;
+      closeAllToolsAndConnectors();
+      setChatType('text');
     }
 
     // Picker selections used to bypass the same client-side gate that
@@ -11473,6 +11471,15 @@ But first, you need to connect your Spotify account securely using the button be
       // here, and the model the user picked settles the rest.
       const videoTool = isVideoGenerationActive || chatType === 'video';
       const imageIds = collectImageUploadFileIds(filesToSend);
+      const chosen = resolveCatalogModel(selectedModel, availableModels, selectProvider);
+      const ask = (videoTool?: boolean) => {
+        waitForStop();
+        return apiClient.pictureIntent({
+          prompt: msg, provider: chosen.provider, model: chosen.name, repliedId: imageEditTarget?.fileId, videoTool,
+          ...(isNewChat ? {} : { chatId: chatToUpdate?.id }),
+          attachedIds: collectUploadFileIds(filesToSend),
+        }, intentController.signal);
+      };
       let picture: PictureVerdict | null = null;
       if (markedImage) {
         // A zone was marked on it: the text says the change.
@@ -11483,23 +11490,23 @@ But first, you need to connect your Spotify account securely using the button be
         if (pictureTurn) picture = { kind: 'draw' };
         else if (act === 'join' && wantsGif(msg)) picture = plainPictureOrder(msg, history, imageIds);
         else if (act === 'move' && !imageIds.length) picture = plainPictureOrder(msg, history, []);
+        else if (!imageIds.length) {
+          reading = true;
+          picture = await readVideoTurn(msg, () => ask(true));
+          if (turnSession.aborted) return;
+          if (intentController.signal.aborted) { takeBack(); return; }
+          reading = false;
+          if (picture) isGeneratingVideoRef.current = false;
+        }
       } else if (!codingWorkspace && !githubConnectionRequest && !summarizing && !(turnWebSearch && !filesToSend.length)
         && chatType !== 'thesis' && !isComputerUseActive && chatType !== 'computer-use') {
-        const chosen = resolveCatalogModel(selectedModel, availableModels, selectProvider);
         reading = true;
         picture = await readPictureTurn(msg, {
           messages: chatToUpdate?.messages || [],
           repliedId: imageEditTarget?.fileId,
           attachedIds: imageIds,
           withFiles: filesToSend.length > 0,
-          ask: () => {
-            waitForStop();
-            return apiClient.pictureIntent({
-              prompt: msg, provider: chosen.provider, model: chosen.name, repliedId: imageEditTarget?.fileId,
-              ...(isNewChat ? {} : { chatId: chatToUpdate?.id }),
-              attachedIds: collectUploadFileIds(filesToSend),
-            }, intentController.signal);
-          },
+          ask,
         });
         if (turnSession.aborted) return;
         if (intentController.signal.aborted) { takeBack(); return; }
@@ -11529,9 +11536,9 @@ But first, you need to connect your Spotify account securely using the button be
         return;
       }
       targetVideoDurationRef.current = targetVideoDurationSnapshot;
+      // The video tool stays for what is said next about the video.
+      if (videoTool) autoVideoActivationRef.current = false;
       if (videoTool && !picture) {
-        // It stays for what is said next about the video.
-        autoVideoActivationRef.current = false;
         isGeneratingVideoRef.current = true;
         isVideoGenerationActiveRef.current = true;
         setIsVideoGenerationActive(true);
@@ -11682,8 +11689,8 @@ But first, you need to connect your Spotify account securely using the button be
         routingMessages,
         intentController.signal
       );
-      // Only what was read above draws; the chat has the tool for the rest.
-      const intent = besidePiece(classified === 'image' && !drawsHere ? 'text' : classified, picture);
+      // Only what was read above draws or, with the video tool on, makes a video; the chat has the tool for the rest.
+      const intent = besidePiece((classified === 'image' && !drawsHere) || (classified === 'video' && videoTool) ? 'text' : classified, picture);
 
       if (turnSession.aborted) return
       if (intentController.signal.aborted) { takeBack(); return }
@@ -12411,7 +12418,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       if (!currentChat) {
         const newChat = await createNewChat(isVideoGenerationActiveRef.current ? 'video' : 'text', prompt, undefined, {
           skipInitialProcessing: true,
-          model: activeVideoModel || selectedModel,
+          model: selectedModel || activeVideoModel,
           temporaryChatId: sentIn?.id,
           onCreated: (id: string, background?: boolean) => bindCreatedChat(id, sentIn?.id || null, background),
         } as any)
