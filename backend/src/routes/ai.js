@@ -12310,7 +12310,7 @@ router.post(
         const startedAt = Date.now();
         const attempt = async (words, again) => {
           const result = await inTurn(() => draw(words, drawingTime(), again));
-          return whole ? withExactColours(result, instruction, { signal: requestAbortController.signal }) : result;
+          return whole ? withExactColours(result, instruction, { not: colours?.not, signal: requestAbortController.signal }) : result;
         };
         const result = await attempt(instruction);
         if (!looks && !colours) return result;

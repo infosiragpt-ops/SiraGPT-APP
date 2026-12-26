@@ -11,6 +11,7 @@
 
 const sharp = require('sharp');
 const { inThread } = require('../../utils/in-thread');
+const { foldRequest, negatedRanges } = require('../request-negation');
 
 const SIDE = 128; // enough to count what each colour covers
 const MOST = 6;
@@ -200,39 +201,61 @@ async function check(buffer, { only, not }) {
 
 // ── Exactly those ───────────────────────────────────────────────────────────
 
-const CODE_RE = /#[0-9a-f]{6}\b/gi;
+const CODE_RE = /#[0-9a-f]{6}\b/g;
+// «evita el #E4002B», «#14234B en vez de #E4002B»
+const AVOIDED_RE = /\b(?:evit\w*|avoid\w*|excepto|salvo|except|en (?:vez|lugar) de|instead of|rather than)\b[^.,;:!?#]{0,40}$/;
+const ALSO_RE = /^[\s,/]*(?:(?:y|o|ni|and|or|nor)\s+)?$/;
+
+/** The codes that the words ask for, without the ones that they rule out («sin #E4002B ni #F5C542»). */
+function codesIn(words) {
+  const text = foldRequest(words);
+  const refused = negatedRanges(text);
+  const asked = new Set();
+  let after = -1; // where the last one ends, when it was ruled out
+  for (const { 0: code, index } of text.matchAll(CODE_RE)) {
+    const out = refused.some(({ start, end }) => index >= start && index < end)
+      || AVOIDED_RE.test(text.slice(Math.max(0, index - 60), index)) || (after >= 0 && ALSO_RE.test(text.slice(after, index)));
+    after = out ? index + code.length : -1;
+    if (!out) asked.add(code.toUpperCase());
+  }
+  return [...asked];
+}
+
 const NEARLY = 0.13; // farther than this from a code, it was painted as another colour
 const FLAT = 0.7; // of what looks like that colour: an even one, not the light and the shade of a thing
 const LEAST_FLAT = 0.004;
 
-/** What each code was painted as. A photograph has none: it keeps its light. */
+/** What each code was painted as, also the ones that are right: they hold what is theirs. A photograph has none: it keeps its light. */
 async function movesFor(buffer, codes) {
-  const cells = await cellsOf(buffer);
-  const near = (at, far) => cells.filter((cell) => apart(cell.at, at) < far);
-  const total = (some) => some.reduce((sum, { share }) => sum + share, 0);
-  const found = new Map();
-  for (const code of codes) {
-    const to = rgbOf(code);
-    const [most] = near(lab(...to), NEARLY); // they go from the one that covers most
-    if (!most) continue;
-    const even = near(most.at, 0.03);
-    const share = total(even);
-    const far = apart(most.at, lab(...to));
-    if (share < LEAST_FLAT || share < total(near(most.at, 0.09)) * FLAT || far >= (found.get(most)?.far ?? Infinity)) continue;
-    const from = [0, 1, 2].map((k) => even.reduce((sum, cell) => sum + cell.rgb[k] * cell.share, 0) / share);
-    found.set(most, { from, to, far });
+  const targets = codes.map((code) => ({ to: rgbOf(code), at: lab(...rgbOf(code)), cells: [] }));
+  // What was painted is of the code that it looks like most.
+  for (const cell of await cellsOf(buffer)) {
+    targets.reduce((best, one) => (apart(cell.at, one.at) < apart(cell.at, best.at) ? one : best)).cells.push(cell);
   }
-  return [...found.values()].filter(({ from, to }) => to.some((value, k) => Math.abs(value - from[k]) > 1));
+  const total = (some) => some.reduce((sum, { share }) => sum + share, 0);
+  const right = (rgb, to) => to.every((value, k) => Math.abs(value - rgb[k]) <= 1);
+  const found = targets.flatMap(({ to, at, cells }) => {
+    const [most] = cells.filter((cell) => apart(cell.at, at) < NEARLY); // they go from the one that covers most
+    if (!most) return [];
+    if (right(most.rgb, to)) return [{ from: to, to }];
+    const near = (far) => cells.filter((cell) => apart(cell.at, most.at) < far);
+    const even = near(0.03);
+    const share = total(even);
+    if (share < LEAST_FLAT || share < total(near(0.09)) * FLAT) return [];
+    return [{ from: [0, 1, 2].map((k) => even.reduce((sum, cell) => sum + cell.rgb[k] * cell.share, 0) / share), to }];
+  });
+  return found.every(({ from, to }) => right(from, to)) ? [] : found;
 }
 
 /**
  * A design with the exact colours that its words give by their code («#E4002B»).
  * @param {Buffer} buffer
  * @param {string} words  what was painted, with the codes in it
+ * @param {{ not?: Array<{ hex: string|null }>, signal?: AbortSignal }} [options]  `not`: the ones that must not be there (takeColours)
  * @returns {Promise<Buffer|null>}  null when it has them already, or nothing flat has them
  */
-async function inExactColours(buffer, words, { signal } = {}) {
-  const codes = [...new Set((String(words || '').match(CODE_RE) || []).map((code) => code.toUpperCase()))].slice(0, 12);
+async function inExactColours(buffer, words, { not = [], signal } = {}) {
+  const codes = codesIn(words).filter((code) => !not.some(({ hex }) => hex === code)).slice(0, 12);
   const moves = codes.length ? await movesFor(buffer, codes) : [];
   if (!moves.length) return null;
   const { data: seen, info: { width, height, channels } } = await open(buffer).rotate().toColourspace('srgb').raw().toBuffer({ resolveWithObject: true });
@@ -243,9 +266,9 @@ async function inExactColours(buffer, words, { signal } = {}) {
 }
 
 /** What an image model answered, with the exact colours in its pictures. One stays as it was painted when that fails. */
-async function withExactColours(result, words, { signal } = {}) {
+async function withExactColours(result, words, { not, signal } = {}) {
   const images = await Promise.all(result.images.map(async (image) => {
-    const exact = await inExactColours(Buffer.from(image.b64, 'base64'), words, { signal }).catch((error) => {
+    const exact = await inExactColours(Buffer.from(image.b64, 'base64'), words, { not, signal }).catch((error) => {
       signal?.throwIfAborted();
       console.warn('[images] exact colours failed:', error?.message || error);
     });
