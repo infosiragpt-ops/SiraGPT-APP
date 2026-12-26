@@ -1,7 +1,7 @@
 import type { PieceKind, PictureVerdict } from "@/lib/api"
 import { imageAssetsFromMessages } from "@/lib/image-workspace"
 import { shownPiece } from "@/lib/chat/cloud-pieces"
-import { asksAboutPicture, isAttachedImageEditPrompt, isImageEditFollowup, latestAnswerPicture, ordersChange } from "@/lib/chat/image-followup"
+import { asksAboutPicture, isAttachedImageEditPrompt, isImageEditFollowup, latestAnswerPicture, ordersChange, plainPictureOrder } from "@/lib/chat/image-followup"
 import { collectImageUploadFileIds } from "@/lib/chat/image-references"
 import { detectCodingIntent } from "@/lib/software-build-intent"
 import { linkedPictures, pictureDoubt, pictureRequest, PICTURE_IN_VIEW } from "../../backend/src/services/media/media-request"
@@ -21,6 +21,10 @@ export interface PictureTurn {
 
 const hasPicture = (message: any): boolean =>
   imageAssetsFromMessages([message]).length > 0 || linkedPictures(message?.content).some(({ figure }) => !figure)
+
+const ON_A_PICTURE = new Set<PictureVerdict["kind"]>(["edit", "join", "again", "move"])
+/** What a message does with a picture that is not in this chat. */
+const FROM_BEFORE: Partial<Record<PictureVerdict["kind"], PictureVerdict["kind"]>> = { join: "edit", again: "about", move: "about" }
 
 /** What the chat shows last, and a message may be about without naming it: a chart, plan or app, or a picture. */
 function inView(messages: any[]): PieceKind | "picture" | null {
@@ -75,10 +79,14 @@ export async function readPictureTurn(text: string, turn: PictureTurn): Promise<
   const recalled = shown === "picture" && (repliedId || attachedIds.length) ? null : recalledPictures(text)
   const fromBefore = Boolean(recalled?.elsewhere || recalled?.pictures.some(({ role, days }) => !role && days))
   const pictureId = fromBefore ? null : said?.pictureId || repliedId || attachedIds[0] || latestAnswerPicture(messages, text)
-  // A change needs the picture it changes.
-  if (said && (said.kind !== "edit" || pictureId || recalled)) return { ...said, pictureId }
+  // «junta esta con la foto que te mandé ayer»: the server finds the other one, or shows it.
+  if (said && fromBefore) return { kind: FROM_BEFORE[said.kind] || said.kind, ...(said.piece ? { piece: said.piece } : {}), pictureId }
+  // What is changed, joined or animated has to be here.
+  if (said && (!ON_A_PICTURE.has(said.kind) || pictureId || (said.kind === "edit" && recalled))) return { ...said, pictureId }
+  const plain = doubt === "any" && !recalled ? plainPictureOrder(text, messages, repliedId ? [repliedId] : attachedIds) : null
+  if (plain && plain.kind !== "edit") return { ...plain, pictureId: plain.pictureIds[0] }
   if (repliedId) return { kind: asksAboutPicture(text) ? "about" : "edit", pictureId }
-  if (pictureId && (attachedIds.length ? isAttachedImageEditPrompt(text) : isImageEditFollowup(text))) return { kind: "edit", pictureId }
+  if (pictureId && (attachedIds.length ? isAttachedImageEditPrompt(text) : isImageEditFollowup(text))) return { kind: "edit", pictureId, ...plain }
   // «hazme una caricatura» says it all with the photo beside it.
   const { asks, direct } = pictureRequest(text)
   return direct || (asks && attachedIds.length) ? { kind: "draw" } : null

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { normalizeBackendAssetUrl } from "@/lib/attachment-url"
-import { pictureCard, pictureFor, pictureInProgress, savedPicture } from "@/lib/chat/cloud-picture"
+import { isDrawn, pictureCard, pictureFor, pictureInProgress, savedPicture } from "@/lib/chat/cloud-picture"
 import { localTaskCard } from "@/lib/chat/cloud-task"
 
 const photo = { type: "image/png", id: "photo", url: "/uploads/me/photo.png", width: 1200, height: 800 }
@@ -14,10 +14,12 @@ const nothingSent = { messages, imageIds: [], fileIds: [] }
 describe("the picture that a message asks for", () => {
   it("sends the words; the format and the amount in them only shape its card", () => {
     const picture = pictureFor("genera 3 fotos de un bosque, formato vertical", { kind: "draw" }, nothingSent)
-    expect(picture).toMatchObject({ aspectRatio: "3:4", imageCount: 3, sourceUrl: undefined })
+    expect(picture).toMatchObject({ aspectRatio: "3:4", imageCount: 3 })
+    expect(picture.sourceUrl).toBeUndefined()
     // The server reads the format and the amount from the words.
     expect(picture.request).toEqual({ prompt: "genera 3 fotos de un bosque, formato vertical", operation: "generate" })
-    expect(pictureCard("dame 12 imágenes de gatos").imageCount).toBe(5) // what the server makes at once
+    expect(pictureCard("dame 12 imágenes de gatos").imageCount).toBe(12)
+    expect(pictureCard("dame 30 imágenes de gatos").imageCount).toBe(12) // what the server makes for one message
   })
 
   // Luis, 2026-12-24: «le pedí en miniatura y no me dio, debería darme en todos los formatos que le pido».
@@ -59,10 +61,56 @@ describe("the picture that a message asks for", () => {
   it("a new one takes what was sent as reference, and a format is only sent to reframe", () => {
     const ids = Array.from({ length: 10 }, (_, index) => `file-${index}`)
     const { request } = pictureFor("un afiche con estas fotos", { kind: "draw" }, { ...nothingSent, imageIds: ids.slice(0, 2), fileIds: ids })
-    expect(request).toEqual({ prompt: "un afiche con estas fotos", fileId: "file-0", referenceFileIds: ids.slice(0, 8) })
+    expect(request).toEqual({ prompt: "un afiche con estas fotos", fileId: "file-0", referenceFileIds: ids })
     expect(pictureCard("Formato 1:1", { target: { fileId: "drawn", operation: "reframe", aspectRatio: "1:1" } }).request).toMatchObject({ aspectRatio: "1:1" })
     expect(pictureCard("más clara", { target: { fileId: "drawn", operation: "edit", aspectRatio: "1:1" } }).request).not.toHaveProperty("aspectRatio")
     expect(pictureCard("ponle un lazo. Solo en la zona marcada.", { words: "ponle un lazo" }).request).toMatchObject({ userText: "ponle un lazo" })
+  })
+})
+
+// Luis, 2026-12-25: «debemos predecir todo lo que el usuario le pedirá».
+describe("the pictures that a message names", () => {
+  const set = ["aries", "tauro", "leo"].map((name) => ({ type: "image", fileId: name, url: `/uploads/images/${name}.png`, width: 1080, height: 1350 }))
+  const chat = { messages: [{ role: "ASSISTANT", files: [drawn] }, { role: "ASSISTANT", files: set }], imageIds: [], fileIds: [] }
+  const from = (name: string) => expect.stringMatching(new RegExp(`${name}\\.png$`))
+
+  it("the same change to each one has a place for each, over the picture it changes", () => {
+    const every = pictureFor("todas en blanco y negro", { kind: "edit", pictureId: "aries", pictureIds: ["aries", "tauro", "leo"] }, chat)
+    expect(every.request).toEqual({ prompt: "todas en blanco y negro", operation: "edit", eachFileIds: ["aries", "tauro", "leo"] })
+    expect(every).toMatchObject({ imageCount: 3, formats: [
+      { aspectRatio: "1080:1350", sourceUrl: from("aries") }, { aspectRatio: "1080:1350", sourceUrl: from("tauro") }, { aspectRatio: "1080:1350", sourceUrl: from("leo") },
+    ] })
+    // «ponle este logo a todas»: the logo is what goes into them.
+    const logo = pictureFor("ponle este logo a todas", { kind: "edit", pictureId: "aries", pictureIds: ["aries", "leo"] }, { ...chat, imageIds: ["photo"], fileIds: ["photo"] })
+    expect(logo.request).toEqual({ prompt: "ponle este logo a todas", operation: "edit", eachFileIds: ["aries", "leo"], referenceFileIds: ["photo"] })
+  })
+
+  it("one of the chat is changed with what was sent", () => {
+    const one = pictureFor("ponle este logo a la segunda", { kind: "edit", pictureId: "tauro", pictureIds: ["tauro"] }, { ...chat, imageIds: ["photo"], fileIds: ["photo"] })
+    expect(one).toMatchObject({ imageCount: 1, sourceUrl: from("tauro"), request: { fileId: "tauro", operation: "edit", referenceFileIds: ["photo"] } })
+    const alone = pictureFor("la segunda en azul", { kind: "edit", pictureId: "tauro", pictureIds: ["tauro"] }, chat)
+    expect(alone).toMatchObject({ sourceUrl: from("tauro"), request: { fileId: "tauro", replyToImage: true } })
+  })
+
+  it("several become one, the first being the base", () => {
+    const joined = pictureFor("júntalas en una sola imagen", { kind: "join", pictureId: "tauro", pictureIds: ["tauro", "aries", "leo"] }, chat)
+    expect(joined.request).toEqual({ prompt: "júntalas en una sola imagen", operation: "edit", fileId: "tauro", referenceFileIds: ["aries", "leo"] })
+    expect(joined).toMatchObject({ imageCount: 1, sourceUrl: from("tauro") })
+  })
+
+  it("an earlier one is shown at once: nothing is drawn", () => {
+    const back = pictureFor("vuelve a la primera", { kind: "again", pictureId: "drawn" }, chat)
+    expect(back.request).toEqual({ prompt: "vuelve a la primera", operation: "again", fileId: "drawn" })
+    expect(back).toMatchObject({ imageCount: 1, aspectRatio: "16:9", url: from("drawn") })
+    expect(back.sourceUrl).toBeUndefined()
+    expect(pictureFor("muéstrame otra vez las dos primeras", { kind: "again", pictureId: "aries", pictureIds: ["aries", "tauro"] }, chat))
+      .toMatchObject({ imageCount: 2, formats: [{ url: from("aries") }, { url: from("tauro") }], request: { operation: "again", eachFileIds: ["aries", "tauro"] } })
+  })
+
+  it("knows what the server makes as a picture", () => {
+    for (const kind of ["draw", "edit", "join", "again"] as const) expect(isDrawn({ kind }), kind).toBe(true)
+    for (const kind of ["move", "about", "both", "words", "change", "another"] as const) expect(isDrawn({ kind }), kind).toBe(false)
+    expect(isDrawn(null)).toBe(false)
   })
 })
 
@@ -77,6 +125,16 @@ describe("the card of a picture", () => {
     expect(working?.sourceUrl).toBe(normalizeBackendAssetUrl("/uploads/images/drawn.png"))
     expect(pictureInProgress(card(localTaskCard("Creando la imagen", "aborted")))).toBeNull()
     expect(pictureInProgress(card("/uploads/images/drawn.png"))).toBeNull()
+  })
+
+  it("shows the ones of a set that are ready, as the task tells them", () => {
+    const drawing = (pictures: unknown) => "```agent-task-state\n" + JSON.stringify({ steps: [], pictures }) + "\n```"
+    const formats = [{ aspectRatio: "1:1" }, { aspectRatio: "1:1" }]
+    const set = { kind: "image", picture: { ...pictureCard("dos gatos"), formats } }
+    expect(pictureInProgress(card(drawing(undefined), set))?.formats).toMatchObject(formats)
+    const told = pictureInProgress(card(drawing([{ aspectRatio: "1:1", label: "Aries", url: "http://interno:5050/uploads/images/aries.png" }, { aspectRatio: "1:1", label: "Tauro" }]), set))
+    expect(told?.formats).toMatchObject([{ label: "Aries", url: normalizeBackendAssetUrl("/uploads/images/aries.png") }, { label: "Tauro" }])
+    expect(told?.formats?.[1].url).toBeUndefined()
   })
 
   it("keeps the request once it ended, and is of no other task", () => {

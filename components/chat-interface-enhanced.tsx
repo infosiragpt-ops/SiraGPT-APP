@@ -1,6 +1,6 @@
 "use client"
 
-import { collectLatestVideoReferenceUrls } from "@/lib/chat/video-references"
+import { collectLatestVideoReferenceUrls, pictureAddresses, sizeOfPicture, videoShapeOf } from "@/lib/chat/video-references"
 import { deriveSmartChatTitle } from "@/lib/chat/smart-chat-title"
 import { detectCodingIntent } from "@/lib/software-build-intent"
 import { useChatGithubConnect } from "@/hooks/use-chat-github-connect"
@@ -264,8 +264,9 @@ import MessageComponent from "./message-component"
 import { useMediaDeliveryProgress } from "@/hooks/use-media-delivery-progress"
 import { pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf } from "@/lib/media-delivery-refresh"
 import { runningVideos } from "@/lib/chat/running-videos"
-import { asksAboutPicture } from '@/lib/chat/image-followup'
+import { asksAboutPicture, plainPictureOrder } from '@/lib/chat/image-followup'
 import { codeWordsMeanPicture, readPictureTurn } from '@/lib/chat/picture-intent'
+import { pictureAct } from '@/backend/src/services/media/picture-which'
 import { answeredPiece, askedWith, besidePiece, pieceFor, PIECE_LABELS, type CloudPiece } from '@/lib/chat/cloud-pieces'
 import { imageAssetsFromMessages, pictureEdit, type PictureEdit, type PictureTarget, type WorkspaceImage } from '@/lib/image-workspace'
 import { takePictureEdit } from '@/lib/chat/pending-picture-edit'
@@ -533,7 +534,7 @@ import {
 } from "@/lib/chat/media-mode-chips"
 import { consumeMediaModeLaunch, isMediaMode, MEDIA_MODE_LAUNCH_EVENT } from "@/lib/chat/media-mode-launch"
 import { clampVideoDuration, resolveVideoDurationSpec, stepVideoDuration } from "@/lib/chat/video-duration"
-import { pictureCard, pictureFor, savedPicture, type PictureCard } from "@/lib/chat/cloud-picture"
+import { isDrawn, pictureCard, pictureFor, savedPicture, type PictureCard } from "@/lib/chat/cloud-picture"
 import { adoptCloudTask, cloudTaskReceipt, localTaskCard, type CloudTaskReceipt } from "@/lib/chat/cloud-task"
 // Never-throwing clipboard (Capacitor → navigator.clipboard → execCommand fallback).
 // Direct navigator.clipboard.writeText() throws NotAllowedError in restrictive
@@ -721,7 +722,7 @@ const normalizeMediaPromptText = (value: string) =>
     .trim()
 
 const shouldUseLatestImageForVideo = (prompt: string) =>
-  IMAGE_TO_VIDEO_REFERENCE_RE.test(normalizeMediaPromptText(prompt))
+  IMAGE_TO_VIDEO_REFERENCE_RE.test(normalizeMediaPromptText(prompt)) || pictureAct(prompt) === 'move'
 
 /** What each attached file holds, to tell a second copy of it. */
 const contentHashes = new WeakMap<File, string>();
@@ -4517,7 +4518,7 @@ type ChatMessageListProps = {
   focusImageMessage?: { id: string; request: number } | null
   onImageMessageFocused?: () => void
   onCreateDocument: (answer: AnswerSource) => void
-  onPictureRequest: (request: string, picture: WorkspaceImage) => void
+  onPictureRequest: (request: string, pictures: WorkspaceImage[]) => void
   onOpenSources: (payload: { sources: any[]; activity: any; memory?: any[]; memoryMeta?: any; messageId?: string }) => void
 }
 
@@ -5021,6 +5022,11 @@ function ChatInterfaceContent() {
   const [selectedMusicEffect, setSelectedMusicEffect] = React.useState<MusicEffect>("Studio Master")
   const [selectedVideoResolution, setSelectedVideoResolution] = React.useState<VideoResolution>("720p")
   const [selectedVideoAspectRatio, setSelectedVideoAspectRatio] = React.useState<VideoAspectRatio>("9:16")
+  const videoShapePickedRef = React.useRef(false)
+  const pickVideoShape = React.useCallback((shape: VideoAspectRatio) => {
+    videoShapePickedRef.current = true
+    setSelectedVideoAspectRatio(shape)
+  }, [])
   const [selectedVideoDuration, setSelectedVideoDuration] = React.useState<VideoDuration>(DEFAULT_VIDEO_DURATION)
   const [selectedVideoAudio, setSelectedVideoAudio] = React.useState(true)
   const [selectedVideoModel, setSelectedVideoModel] = React.useState(DEFAULT_VIDEO_MODEL)
@@ -6495,9 +6501,6 @@ function ChatInterfaceContent() {
       isGeneratingVideoRef.current = false;
       setIsGeneratingVideo(false);
       setIsGeneratingPPT(false);
-      isVideoGenerationActiveRef.current = true;
-      setIsVideoGenerationActive(true);
-      setChatType('video');
     }
     if (!targetChatId || activeStreamingChatIds.includes(targetChatId)) {
       stopStreaming();
@@ -11359,8 +11362,11 @@ But first, you need to connect your Spotify account securely using the button be
     // could not be created): the message goes back to the composer.
     const written = slash ? rawMsg : msg;
     const takeBack = () => {
-      if (turnSession.aborted || queueOwnerRef.current !== queueOwnerId || currentChatIdRef.current !== userMessage.chatId) return;
-      if (isNewChat) {
+      if (turnSession.aborted || queueOwnerRef.current !== queueOwnerId) return;
+      const here = currentChatRef.current;
+      // Still where it was sent, or in the chat that was opened for it.
+      if (!here || (here.id !== userMessage.chatId && !here.messages?.some((row: any) => row.id === userMessage.id))) return;
+      if (isNewChat && here.id === provisionalChatId) {
         const since = inputRef.current.trim();
         unsentFirstMessage.current = {
           text: since ? `${written}\n\n${since}` : written,
@@ -11376,7 +11382,7 @@ But first, you need to connect your Spotify account securely using the button be
         setCurrentChat(null);
         return;
       }
-      setCurrentChat(prevChat => prevChat?.id === userMessage.chatId ? {
+      setCurrentChat(prevChat => prevChat && prevChat.id === here.id ? {
         ...prevChat,
         messages: prevChat.messages.filter(row => row.id !== userMessage.id && row.id !== assistantPlaceholder.id),
       } : prevChat);
@@ -11443,14 +11449,14 @@ But first, you need to connect your Spotify account securely using the button be
         setIsVideoGenerationActive(true);
         setChatType('video');
         try {
-          await handleVideoGeneration(
+          if (await handleVideoGeneration(
             msg,
             collectUploadFileIds(filesToSend),
             filesToSend,
             targetVideoDurationSnapshot ?? replyTarget.videoDurationSeconds ?? null,
             replyTarget.url ? [replyTarget.url] : undefined,
-          );
-          markQueuedSendSucceeded();
+          )) markQueuedSendSucceeded();
+          else takeBack();
         } finally {
           isVideoGenerationActiveRef.current = true;
           setIsVideoGenerationActive(true);
@@ -11467,7 +11473,9 @@ But first, you need to connect your Spotify account securely using the button be
         // A zone was marked on it: the text says the change.
         picture = { kind: asksAboutPicture(msg) ? 'about' : 'edit' };
       } else if (videoTool && !imageEditTarget) {
-        if (pictureTurn) picture = { kind: 'draw' };
+        // «haz un video de la segunda»: the words say which one moves.
+        picture = pictureTurn ? { kind: 'draw' } : imageIds.length || pictureAct(msg) !== 'move' ? null
+          : plainPictureOrder(msg, chatToUpdate?.messages || [], []);
       } else if (!codingWorkspace && !githubConnectionRequest && !summarizing && !(turnWebSearch && !filesToSend.length)
         && chatType !== 'thesis' && !isComputerUseActive && chatType !== 'computer-use') {
         const chosen = resolveCatalogModel(selectedModel, availableModels, selectProvider);
@@ -11490,13 +11498,27 @@ But first, you need to connect your Spotify account securely using the button be
         if (intentController.signal.aborted) { takeBack(); return; }
         reading = false;
       }
-      const drawsHere = picture?.kind === 'edit' || picture?.kind === 'draw';
       // One made from a recording goes to the media branch below.
-      if (picture && drawsHere && !attachmentsBesideImagesAreMedia(filesToSend)) {
+      const besideRecording = attachmentsBesideImagesAreMedia(filesToSend);
+      const drawsHere = isDrawn(picture);
+      if (picture && drawsHere && !besideRecording) {
         const drawing = pictureFor(msg, picture, {
           messages: [...(chatToUpdate?.messages || []), userMessage], imageIds, fileIds: collectUploadFileIds(filesToSend), replied: imageEditTarget,
         });
         if (await drawPicture(drawing, cloudTurn)) markQueuedSendSucceeded();
+        return;
+      }
+      if (picture?.kind === 'move' && !besideRecording) {
+        const ids = picture.pictureIds || (imageIds.length ? imageIds : [String(picture.pictureId)]);
+        const sent = filesToSend.filter((file: any) => ids.includes(String(file.fileId || file.id)));
+        const urls = pictureAddresses(ids.filter((id) => !imageIds.includes(id)), chatToUpdate?.messages || []);
+        // Never a video of something else.
+        if (sent.length + urls.length < ids.length) toast.error('No encontré esa imagen en este chat. Adjúntala y pídelo otra vez.');
+        else if (await handleVideoGeneration(msg, collectUploadFileIds(sent), sent, targetVideoDurationSnapshot, urls)) {
+          markQueuedSendSucceeded();
+          return;
+        }
+        takeBack();
         return;
       }
       targetVideoDurationRef.current = targetVideoDurationSnapshot;
@@ -11506,8 +11528,8 @@ But first, you need to connect your Spotify account securely using the button be
         setIsVideoGenerationActive(true);
         setChatType('video');
         try {
-          await handleVideoGeneration(msg, collectUploadFileIds(filesToSend), filesToSend);
-          markQueuedSendSucceeded();
+          if (await handleVideoGeneration(msg, collectUploadFileIds(filesToSend), filesToSend)) markQueuedSendSucceeded();
+          else takeBack();
         } finally {
           targetVideoDurationRef.current = null;
           isVideoGenerationActiveRef.current = true;
@@ -11706,7 +11728,7 @@ But first, you need to connect your Spotify account securely using the button be
         const pins = choices.pinnedAppIds || []
         const webSearchSettings = turnWebSearch ? { webSearchMode: 'dedicated' as const } : {}
         const skillSettings = pickedSkills.length ? { skills: pickedSkills } : {}
-        const pictureSettings = picture ? { pictureIntent: picture.kind === 'change' || picture.kind === 'another' ? 'words' as const : picture.kind } : {}
+        const pictureSettings = picture ? { pictureIntent: picture.kind === 'both' || picture.kind === 'about' ? picture.kind : 'words' as const } : {}
         if (isNewChat) {
           const created = await createNewChat('text', msg, filesToSend, {
             fromComposerQueue: Boolean(tracked),
@@ -11765,7 +11787,8 @@ But first, you need to connect your Spotify account securely using the button be
           isVideoGenerationActiveRef.current = true;
           setIsVideoGenerationActive(true);
           setChatType('video');
-          await handleVideoGeneration(msg, collectUploadFileIds(filesToSend), filesToSend);
+          deliverySucceeded = await handleVideoGeneration(msg, collectUploadFileIds(filesToSend), filesToSend);
+          if (!deliverySucceeded) takeBack();
           isVideoGenerationActiveRef.current = true;
           setIsVideoGenerationActive(true);
           setChatType('video');
@@ -12226,24 +12249,32 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   };
   againFromRef.current = againFrom;
 
-  // An edit made with the image tools: the request and the new picture loading
-  // are in the conversation at once. Returns why it cannot start.
-  const drawEdit = ({ words, prompt, target, source }: PictureEdit): string | void => {
+  // Asked beside a picture of the chat, not in the composer: the request and the
+  // new picture loading are in the conversation at once. Returns why it cannot start.
+  const drawHere = (picture: PictureCard, words: string): string | void => {
     if (!currentChat) return 'Abre el chat de esta imagen para editarla.';
     if (isCurrentChatStreaming || isCurrentChatLocalJobBusy || sendInFlightChatsRef.current.has(currentChat.id)) {
       return 'Espera a que termine la respuesta en curso.';
     }
     closeImageWorkspace();
-    void drawPicture(pictureCard(prompt, { target, words, source }), {
+    void drawPicture(picture, {
       question: { id: `msg-user-${Date.now()}`, role: 'USER', content: words, timestamp: new Date().toISOString() },
     });
     scrollToBottom();
   };
+  const drawEdit = ({ words, prompt, target, source }: PictureEdit) => drawHere(pictureCard(prompt, { target, words, source }), words);
   const drawEditRef = React.useRef(drawEdit);
   drawEditRef.current = drawEdit;
-  // One of the requests foreseen for a picture: what is being written stays.
-  const askNextPicture = React.useCallback((request: string, picture: WorkspaceImage) => {
-    const wait = drawEditRef.current(pictureEdit(picture, { operation: 'edit', prompt: request }));
+  // One of the requests foreseen for a picture, or for all of a set: what is being written stays.
+  const nextPicture = (request: string, pictures: WorkspaceImage[]) => (pictures.length > 1
+    ? drawHere(pictureFor(request, { kind: 'join', pictureIds: pictures.map(({ fileId }) => String(fileId)) }, {
+      messages: currentChat?.messages || [], imageIds: [], fileIds: [],
+    }), request)
+    : drawEdit(pictureEdit(pictures[0], { operation: 'edit', prompt: request })));
+  const nextPictureRef = React.useRef(nextPicture);
+  nextPictureRef.current = nextPicture;
+  const askNextPicture = React.useCallback((request: string, pictures: WorkspaceImage[]) => {
+    const wait = nextPictureRef.current(request, pictures);
     if (wait) toast.info(wait);
   }, []);
   // One sent from the library starts here, once its chat shows its messages and is free.
@@ -12268,11 +12299,19 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     [regenerateMessage],
   );
 
-  const handleVideoGeneration = async (prompt: string, files?: string[], sourceFiles: any[] = [], explicitTargetDurationSeconds?: number | null, explicitSourceImageUrls?: string[]) => {
-    const activeVideoModel = selectedVideoModel.trim() || videoModelsForComposer[0]?.name || "";
+  /**
+   * Whether the video is on its way: when it is not, the person has been told why.
+   * The video tool stays as it was: a picture animated in words leaves it off, so
+   * what is asked next is read again and not taken for another video.
+   */
+  const handleVideoGeneration = async (prompt: string, files?: string[], sourceFiles: any[] = [], explicitTargetDurationSeconds?: number | null, explicitSourceImageUrls?: string[]): Promise<boolean> => {
+    // Asked for in words, with the video tool off: its models are not here yet.
+    const videoModels = videoModelsForComposer.length ? videoModelsForComposer : await refreshVideoModels().catch((): any[] => []);
+    const activeVideoModel = selectedVideoModel.trim() || videoModels[0]?.name || "";
     if (!activeVideoModel) {
       toast.error('Activa un modelo VIDEO en Admin > AI Models antes de generar video.');
-      return;
+      isGeneratingVideoRef.current = false;
+      return false;
     }
 
     let activeChatId = currentChat?.id || null;
@@ -12300,16 +12339,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         isGeneratingVideoRef.current = false;
         setIsGeneratingVideo(false);
       }
-      isVideoGenerationActiveRef.current = true;
-      setIsVideoGenerationActive(true);
-      setChatType('video');
     };
 
-    isGeneratingVideoRef.current = true;
-    isVideoGenerationActiveRef.current = true;
+    isGeneratingVideoRef.current = isVideoGenerationActiveRef.current;
     setIsGeneratingVideo(true)
-    setIsVideoGenerationActive(true);
-    setChatType('video');
     videoAbortControllerRef.current = videoController;
     if (activeChatId) markLocalJobBusy(activeChatId, videoController);
     const promptAspectRatio = extractRequestedVideoAspectRatio(prompt);
@@ -12320,11 +12353,17 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       : ((!files?.length && shouldUseLatestImageForVideo(prompt))
         ? collectLatestGeneratedImageUrls(currentChat?.messages || [])
         : []);
-    const clampedClipDuration = clampVideoDuration(selectedVideoDuration, resolveVideoDurationSpec(activeVideoModel || selectedVideoModel, (availableModels || []).find((model: any) => model?.name === (activeVideoModel || selectedVideoModel))?.apiData?.fal)) ?? selectedVideoDuration;
+    const chosenModel = [...videoModels, ...(availableModels || [])].find((model: any) => model?.name === activeVideoModel);
+    const falModel = chosenModel?.apiData?.fal;
+    // A picture that moves keeps its shape, unless the person chose another.
+    const moving = sourceImageUrls[0] || imageAssetsFromMessages([{ files: sourceFiles }])[0]?.url;
+    const pictureShape = moving && !promptAspectRatio && !videoShapePickedRef.current
+      ? videoShapeOf(await sizeOfPicture(moving), activeVideoModel, falModel?.aspectRatioEnum) : null;
+    const clampedClipDuration = clampVideoDuration(extractRequestedVideoDurationSeconds(prompt) ?? selectedVideoDuration, resolveVideoDurationSpec(activeVideoModel, falModel)) ?? selectedVideoDuration;
     const resolvedExtendedDuration = explicitTargetDurationSeconds ?? targetVideoDurationRef.current;
     const videoOptions = {
       resolution: promptResolution || selectedVideoResolution,
-      aspectRatio: promptAspectRatio || selectedVideoAspectRatio,
+      aspectRatio: promptAspectRatio || pictureShape || selectedVideoAspectRatio,
       duration: clampedClipDuration,
       ...(resolvedExtendedDuration && resolvedExtendedDuration > clampedClipDuration ? { targetDuration: resolvedExtendedDuration } : {}),
       audio: promptAudio ?? selectedVideoAudio,
@@ -12342,19 +12381,39 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         settleLocalVideoState();
       },
     };
+    // Its card is in the chat from Send, as the server will save it.
+    const card = {
+      content: `Creando video: «${prompt}»`,
+      files: JSON.stringify([{
+        type: 'video', status: 'processing', prompt, model: activeVideoModel, modelDisplayName: chosenModel?.displayName,
+        aspect_ratio: videoOptions.aspectRatio, resolution: videoOptions.resolution, duration: clampedClipDuration,
+        generationType: moving ? 'image-to-video' : 'text-to-video',
+      }]),
+    };
+    const withCard = (rows: any[]) => rows.map((row, index) => (
+      index === rows.length - 1 && /^msg-assistant-processing-/.test(String(row.id)) ? { ...row, ...card } : row
+    ));
+    // The chat of a first message is still the one painted at Send.
+    const sentIn = currentChatRef.current;
+    setCurrentChat(prev => (prev && prev.id === sentIn?.id ? { ...prev, messages: withCard(prev.messages || []) } : prev));
     try {
       if (!currentChat) {
-        const newChat = await createNewChat('video', prompt, undefined, {
+        const newChat = await createNewChat(isVideoGenerationActiveRef.current ? 'video' : 'text', prompt, undefined, {
           skipInitialProcessing: true,
           model: activeVideoModel || selectedModel,
+          temporaryChatId: sentIn?.id,
+          onCreated: (id: string, background?: boolean) => bindCreatedChat(id, sentIn?.id || null, background),
         } as any)
         activeChatId = newChat?.id || activeChatId;
         if (activeChatId) markLocalJobBusy(activeChatId, videoController);
+        setCurrentChat(prev => (prev?.id === activeChatId && !prev.messages?.length
+          ? { ...prev, messages: withCard(sentIn?.messages || []).map(row => ({ ...row, chatId: activeChatId })) } : prev));
         await addVideoMessage(prompt, files, newChat, videoOptions as any)
       } else {
         await addVideoMessage(prompt, files, undefined, videoOptions as any)
       }
       toast.success('Estoy creando el video: suele tardar de 2 a 5 minutos. Puedes cerrar la página, aparecerá en este chat.')
+      return true;
     } catch (error: any) {
       console.error('Video generation failed:', error)
       const errorMessage = friendlyGenerateError(error) || 'No se pudo generar el video. Inténtalo de nuevo.';
@@ -12368,10 +12427,11 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         // Show upgrade modal for API limit errors
         setSubscribeOpen(true);
         toast.error('Tu plan necesita una mejora para continuar.');
-        return;
+        return false;
       }
 
       toast.error(errorMessage)
+      return false;
     } finally {
       if (!pollingStarted) {
         settleLocalVideoState();
@@ -12557,9 +12617,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     const answer = messages[at + 1];
     const files = parseMessageFilesForRender(question.files);
     const imageIds = collectImageUploadFileIds(files);
-    // One that answered to a picture, or marked a zone of it, still does.
-    const { fileId, operation, selection } = savedPicture(answer)?.request || {};
-    const replied = fileId && operation !== 'generate' && !imageIds.includes(fileId)
+    // One that answered to a picture, or marked a zone of it, still does. One that named several names them again.
+    const { fileId, operation, selection, replyToImage, referenceFileIds } = savedPicture(answer)?.request || {};
+    const replied = fileId && (replyToImage || !referenceFileIds) && operation !== 'generate' && operation !== 'again'
       ? { fileId, operation: 'edit' as const, replyToImage: true, ...(selection ? { selection } : {}) } : null;
     const reading = new AbortController();
     goBackTo(question, text, { id: `msg-ai-${Date.now()}`, chatId, role: 'ASSISTANT', content: localTaskCard('Leyendo tu mensaje'), timestamp: new Date().toISOString() });
@@ -12580,7 +12640,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       setCurrentChat(prev => prev?.id === chatId ? { ...prev, messages } : prev);
       return;
     }
-    if (read?.kind === 'edit' || read?.kind === 'draw') {
+    if (isDrawn(read)) {
       await drawAgain(pictureFor(text, read, {
         messages: messages.slice(0, at + 1), imageIds, fileIds: collectUploadFileIds(files), replied,
       }), question, text);
@@ -13039,7 +13099,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     setShowAudioPanel, setAudioTab,
     isVideoGenerationActive, setIsVideoGenerationActive,
     selectedVideoResolution, setSelectedVideoResolution,
-    selectedVideoAspectRatio, setSelectedVideoAspectRatio,
+    selectedVideoAspectRatio, setSelectedVideoAspectRatio: pickVideoShape,
     selectedVideoDuration, setSelectedVideoDuration,
     selectedVideoAudio, setSelectedVideoAudio,
     selectedVideoModel, setSelectedVideoModel,

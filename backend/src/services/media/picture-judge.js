@@ -17,6 +17,7 @@
 
 const { isImageAttachment } = require('../image-attachment-vision');
 const { pictureDoubt, picturesMeant, PICTURE_IN_VIEW } = require('./media-request');
+const { placesOf } = require('./picture-which');
 const { readChat, picturesInView } = require('./chat-pictures');
 const { recalledPictures } = require('./picture-recall');
 const { describePiece } = require('../chat-pieces');
@@ -37,7 +38,7 @@ const MEANINGS = {
   EDIT: 'the picture in view has to change, or be made again in another way. «ahora en azul», «ponle un sombrero», «escribe Feliz Día arriba», «que el perro sea negro», «lo mismo pero de noche», «no me gusta el fondo», «más grande», or «tradúcelo al inglés» over a poster drawn here. So is the same picture for another place, or in another size or type of file: «para portada de Facebook», «ahora en A4», «en 4K», «dámela en PDF».',
   JOIN: 'several pictures become one result: something of one goes into another, or they go side by side, in a collage, in a before and after or in one PDF. «haz un collage con todas», «júntalas», «une las dos», «pon el logo de la primera en la segunda», «ponlas todas en un PDF».',
   AGAIN: 'the person goes back to a picture that is already here, as it is, or keeps one of several. «vuelve a la anterior», «deshaz el cambio», «me gustaba más la primera», «me quedo con la segunda». With a change to it, it is EDIT.',
-  MOVE: 'a picture that is here has to move: a video, an animation or an animated GIF made from it. «anímala», «dale movimiento», «haz que se mueva», «conviértela en video». Another pose in a still picture is EDIT.',
+  MOVE: 'a picture that is here has to move: a video, an animation or an animated GIF made from it, or that video made again in another way. «anímala», «dale movimiento», «haz que se mueva», «conviértela en video»; after its video, «más lento», «que también sonría». Another pose in a still picture is EDIT.',
   CHANGE: 'the chart, diagram, plan or app in view has to change, be corrected or be made again in another way: its data, colours, titles, language, type, size, order or parts. «cámbiale el color a rojo», «agrega abril con 30», «ponlo en líneas», «en inglés», «ordénalo de mayor a menor», «está mal, son 45», «haz la sala más grande», «que también calcule el IGV».',
   ANOTHER: 'the person wants another chart of data, flow chart, organization chart, concept map, floor plan or small app, and not a change of the one in view. «ahora uno de los gastos», «haz un organigrama de la empresa», «una calculadora con esos datos».',
   BOTH: 'the person wants a picture and also something in words, or a picture of something that is explained only in the conversation. «resume la clase y haz una imagen de portada», «haz una imagen de lo que me explicaste», «ilustra el cuento».',
@@ -96,7 +97,7 @@ function inViewLines({ pictures, earlier, piece, where }) {
   ];
 }
 
-function question({ prompt, conversation, view, sentNames = [], offered }) {
+function question({ prompt, conversation, view, sentNames = [], offered, numbered = false }) {
   const all = [...view.pictures, ...view.earlier];
   const numbers = new Map(all.length > 1 ? all.map(({ id }, index) => [id, index + 1]) : []);
   return [
@@ -107,7 +108,7 @@ function question({ prompt, conversation, view, sentNames = [], offered }) {
     prompt,
     '</message>',
     '',
-    `One word (${offered.join(', ')})${numbers.size ? ' and its numbers' : ''}:`,
+    `One word (${offered.join(', ')})${numbered ? ' and its numbers' : ''}:`,
   ].join('\n');
 }
 
@@ -127,23 +128,6 @@ function readNumbers(reply, word, { inView, total }) {
   if (!after) return [];
   const places = /^\d/.test(after) ? after.match(/\d+/g).map((number) => Number(number) - 1) : [...Array(inView).keys()];
   return [...new Set(places)].filter((place) => place >= 0 && place < total);
-}
-
-/**
- * The pictures of the message, by their places in the list. The words of the
- * message complete a model that only said the word, and correct one that named
- * another than «la segunda».
- */
-function placesOf(word, said, prompt, { inView, total }) {
-  const meant = picturesMeant(prompt, inView);
-  if (word === 'JOIN') {
-    const [first = 0, ...others] = said.length ? said : meant || [];
-    return others.length ? [first, ...others] : [first, ...Array(Math.max(2, inView)).keys()].filter((place, at, list) => place < total && list.indexOf(place) === at);
-  }
-  const corrects = said.length === 1 && said[0] < inView && meant?.length === 1;
-  if (said.length && !corrects) return said;
-  // «vuelve a la anterior»: the newest of the older ones.
-  return meant || [word === 'AGAIN' && total > inView ? inView : 0];
 }
 
 /** The person's own files with these ids: the pictures, and the names of the others. */
@@ -212,16 +196,17 @@ async function judgePicture({ prisma, userId, chatId, prompt, repliedId = null, 
     : doubt === 'answer' ? [...(repliedId && view.pictures.length ? ['EDIT'] : []), 'ABOUT', 'TEXT']
     : pictures.length || fromBefore ? ['DRAW', 'EDIT', ...(several ? ['JOIN', 'AGAIN'] : []), ...(pictures.length ? ['MOVE'] : []), 'BOTH', 'ABOUT', 'TEXT']
       : ['DRAW', 'BOTH', 'TEXT'];
+  const numbered = several && offered.includes('JOIN');
   const reply = await ask({
-    system: instructions(offered, { fromBefore, numbered: several && offered.includes('JOIN') }),
-    user: question({ prompt, conversation: conversation.slice(0, PICTURE_IN_VIEW).reverse(), view, sentNames: sent.names, offered }),
+    system: instructions(offered, { fromBefore, numbered }),
+    user: question({ prompt, conversation: conversation.slice(0, PICTURE_IN_VIEW).reverse(), view, sentNames: sent.names, offered, numbered }),
   });
   const word = readWord(reply, offered);
   if (!word) return null;
   const among = { inView: view.pictures.length, total: pictures.length };
   const said = readNumbers(reply, word, among);
   const named = several && NUMBERED.includes(word) && (said.length || word === 'JOIN' || word === 'AGAIN' || picturesMeant(prompt, among.inView))
-    ? placesOf(word, said, prompt, among).map((place) => pictures[place].id) : null;
+    ? placesOf(WANTS[word], said, prompt, among).map((place) => pictures[place].id) : null;
   return {
     kind: WANTS[word],
     // «¿qué dice la segunda?»: one of the three of the answer.

@@ -46,6 +46,19 @@ describe("what a message wants with a picture", () => {
     expect((await read("mejora la foto que te mandé ayer", { repliedId: "foto-1", says: edit })).verdict).toEqual({ kind: "edit", pictureId: "foto-1" })
   })
 
+  it("carries every picture that the message names", async () => {
+    for (const says of [
+      { kind: "edit", pictureId: "gato-1", pictureIds: ["gato-1", "gato-2"] }, { kind: "join", pictureId: "gato-2", pictureIds: ["gato-2", "gato-1"] },
+      { kind: "again", pictureId: "gato-2" }, { kind: "move", pictureId: "gato-1" },
+    ] satisfies PictureVerdict[]) {
+      expect((await read("ponlas todas igual", { messages: [drawn], says })).verdict).toEqual(says)
+    }
+    // Not in this chat: the server finds it, and one that has to move or come back is shown first.
+    const before = async (text: string, kind: PictureVerdict["kind"]) => (await read(text, { says: { kind, pictureId: "gato-1" } })).verdict
+    expect(await before("anima la foto que te mandé ayer", "move")).toEqual({ kind: "about", pictureId: null })
+    expect(await before("junta la foto de mi perro que te mandé ayer con la de mi gato", "join")).toEqual({ kind: "edit", pictureId: null })
+  })
+
   it("seeing a picture again is answered in the chat, without waiting", async () => {
     for (const text of ["muéstrame el logo que te pasé", "pásame otra vez la foto de mi perro", "¿dónde están los dibujos que hicimos?"]) {
       expect(await read(text, { says: { kind: "draw" } }), text).toEqual({ verdict: null, asked: false })
@@ -65,6 +78,11 @@ describe("what a message wants with a picture", () => {
     expect(await verdict("hazme una caricatura", { attachedIds: ["foto-1"] })).toEqual({ kind: "draw" })
     expect(await verdict("ponle un sombrero", { repliedId: "gato-1" })).toEqual({ kind: "edit", pictureId: "gato-1" })
     expect(await verdict("¿cuántos gatos hay?", { repliedId: "gato-1" })).toEqual({ kind: "about", pictureId: "gato-1" })
+    const older = { ...drawn, id: "a0", files: [{ type: "image", fileId: "gato-0", url: "/uploads/gato-0.png" }] }
+    expect(await verdict("vuelve a la anterior", { messages: [older, drawn] })).toEqual({ kind: "again", pictureId: "gato-0", pictureIds: ["gato-0"] })
+    expect(await verdict("júntalas", { messages: [older, drawn] })).toEqual({ kind: "join", pictureId: "gato-1", pictureIds: ["gato-1", "gato-0"] })
+    expect(await verdict("anímala", { messages: [older, drawn] })).toEqual({ kind: "move", pictureId: "gato-1", pictureIds: ["gato-1"] })
+    expect(await verdict("quítales el fondo a todas", { attachedIds: ["foto-1", "foto-2"] })).toEqual({ kind: "edit", pictureId: "foto-1", pictureIds: ["foto-1", "foto-2"] })
     // Not plain enough to spend a picture on it: the chat answers, and it can draw.
     expect(await verdict("hazme una caricatura")).toBeNull()
     expect(await verdict("hazlo por mi", { messages: [drawn] })).toBeNull()

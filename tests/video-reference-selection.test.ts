@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { collectLatestVideoReferenceUrls, resolveVideoReferenceUrls } from '../lib/chat/video-references';
+import { collectLatestVideoReferenceUrls, pictureAddresses, resolveVideoReferenceUrls, videoShapeOf } from '../lib/chat/video-references';
 const base = { backendBaseUrl: 'https://api.example.com', getFile: async () => { throw new Error('not found'); } };
 test('video references retain data images and reply artifact URLs', async () => {
   const data = 'data:image/png;base64,aGVsbG8=';
@@ -42,4 +42,25 @@ test('removed image cannot be resurrected from the legacy text URL', () => {
     { type: 'image/png', url: 'https://example.com/hidden.png', deletedAt: 'today' },
   ] }], (file) => (file as { url: string }).url);
   assert.deepEqual(urls, []);
+});
+test('a picture that moves keeps its shape, among the ones its model takes', () => {
+  const strict = ['16:9', '9:16'];
+  assert.equal(videoShapeOf({ width: 1536, height: 1024 }, 'fal-ai/kling-video/v3'), '16:9');
+  assert.equal(videoShapeOf({ width: 1080, height: 1350 }, 'fal-ai/kling-video/v3'), '9:16');
+  assert.equal(videoShapeOf({ width: 1024, height: 1024 }, 'bytedance/seedance-2.0'), '1:1');
+  assert.equal(videoShapeOf({ width: 1024, height: 1024 }, 'fal-ai/veo3.1/fast'), 'auto');
+  assert.equal(videoShapeOf({ width: 1024, height: 1024 }, 'google/gemini-omni-flash/v1.1', strict), '16:9');
+  assert.equal(videoShapeOf({ width: 1000, height: 1024 }, 'google/gemini-omni-flash/v1.1', strict), '9:16');
+  // One that did not load leaves the shape that the person has.
+  assert.equal(videoShapeOf(null, 'bytedance/seedance-2.0'), null);
+  assert.equal(videoShapeOf({}, 'bytedance/seedance-2.0'), null);
+});
+
+test('the pictures that have to move are read where they are: a file, or the link of one drawn inside an answer', () => {
+  const messages = [{ role: 'ASSISTANT', content: '/uploads/images/cat.png', files: [{ type: 'image', fileId: 'cat', url: '/uploads/images/cat.png' }] }];
+  const [cat, story] = pictureAddresses(['cat', 'artifact:a1b2c3d4e5'], messages);
+  assert.match(cat, /\/uploads\/images\/cat\.png$/);
+  assert.equal(story, '/api/agent/artifact/a1b2c3d4e5');
+  // One that is not here has no address: nothing else moves in its place.
+  assert.deepEqual(pictureAddresses(['lost'], messages), []);
 });

@@ -12003,7 +12003,7 @@ router.post(
           tool: 'edit_image',
           labels: ['Buscando la imagen', 'Imagen lista'],
           maxRuntimeMs: 60_000,
-          metadata: { picture: pictureCard({ body: req.body, pictures: shown, count: 1, userId: req.user.id }) },
+          metadata: { picture: pictureCard({ body: req.body, pictures: shown.map(({ size, file }) => ({ size, title: file.title, url: file.url })), count: 1, userId: req.user.id }) },
           work: async () => ({
             reply: shown.length > 1 ? 'Aquí están otra vez. Lo que pidas ahora será sobre estas imágenes.' : 'Aquí está otra vez. Lo que pidas ahora será sobre esta imagen.',
             files: shown.map(({ file }) => file),
@@ -12302,7 +12302,7 @@ router.post(
       // looks at the result before they do. The rules word it without that model.
       const { writePictureInstruction } = require('../services/media/picture-instruction');
       const { writePicturePrompts } = require('../services/media/picture-prompt');
-      const { reviewPicture, usuallyNext } = require('../services/media/picture-review');
+      const { reviewPicture, usuallyNext, usuallyNextOfSeveral } = require('../services/media/picture-review');
       const rewords = Boolean(req.body.chatModel && operation !== 'reframe' && needsModel && !historyAnchorSource && backgroundRequest !== 'cutout');
       // Read before a task saves its question, which is not part of what came before it.
       const earlier = rewords
@@ -12636,8 +12636,9 @@ router.post(
         return result;
       };
 
-      // A set in PDF is one document with a page for each picture.
-      const bound = () => fileTypes.includes('pdf') && jobs.length > target.canvases.length;
+      // Different pictures, not one in several formats. In PDF they are one document, with a page for each.
+      const isSet = () => jobs.length > target.canvases.length;
+      const bound = () => isSet() && fileTypes.includes('pdf');
       const documents = [];
       const saveJob = async (job, result) => {
         const { canvas, target: its } = job;
@@ -12776,7 +12777,10 @@ router.post(
       /** What there is to give, also when it was cut before the last one. */
       const delivery = () => {
         const ready = jobs.filter((job) => job.file);
-        const pictures = ready.map(({ file }, index) => ({ ...file, index: index + 1, count: ready.length }));
+        const pictures = ready.map(({ file }, index) => ({
+          ...file, index: index + 1, count: ready.length,
+          ...(!index && !split && isSet() && ready.length > 1 && !bound() ? { next: usuallyNextOfSeveral(prompt) } : {}),
+        }));
         const files = [...pictures, ...documents];
         return {
           files,

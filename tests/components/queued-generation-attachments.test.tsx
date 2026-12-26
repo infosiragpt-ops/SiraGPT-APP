@@ -2,11 +2,11 @@ import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import { resolveCatalogModel } from '@/lib/chat/catalog-model'
-import { imageAssetsFromMessages } from '@/lib/image-workspace'
+import { imageAssetsFromMessages, pictureEdit } from '@/lib/image-workspace'
 import { classifyIntentFastPath } from '@/lib/ai-service'
 import { academicSearchSize } from '@/lib/chat/academic-search'
 import { answeredPiece, askedWith, besidePiece, pieceFor, PIECE_LABELS } from '@/lib/chat/cloud-pieces'
-import { pictureCard, pictureFor, pictureInProgress, savedPicture } from '@/lib/chat/cloud-picture'
+import { isDrawn, pictureCard, pictureFor, pictureInProgress, savedPicture } from '@/lib/chat/cloud-picture'
 import { adoptCloudTask, cloudTaskReceipt, localTaskCard } from '@/lib/chat/cloud-task'
 import { collectImageUploadFileIds } from '@/lib/chat/image-references'
 import { researchQueryIssue } from '@/lib/chat/composer-command'
@@ -40,7 +40,7 @@ function fixture() {
   const host: Record<string, any> = {
     currentChat: { id: 'chat-a', messages: [] }, currentChatIdRef: { current: 'chat-a' },
     selectedModel: 'text-a', selectProvider: 'provider-a', availableModels: [], resolveCatalogModel,
-    imageAssetsFromMessages, pictureCard, pictureFor, savedPicture, collectImageUploadFileIds, parseMessageFilesForRender,
+    imageAssetsFromMessages, isDrawn, pictureCard, pictureEdit, pictureFor, savedPicture, collectImageUploadFileIds, parseMessageFilesForRender,
     closeImageWorkspace: vi.fn(), scrollToBottom: vi.fn(), setSubscribeOpen: vi.fn(),
     setCurrentChat: vi.fn(), selectChat: vi.fn(), markLocalJobBusy: vi.fn(), markLocalJobIdle: vi.fn(),
     toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() },
@@ -66,7 +66,7 @@ function fixture() {
     academicSearchSize, shouldUseDedicatedAcademicSearch, researchQueryIssue, SEARCH_NOT_ALLOWED: 'not allowed',
     readComposerPermission: () => 'auto', composerDisablesAgentic: (permission: string) => permission === 'read',
   }
-  for (const name of ['followCloudTask', 'makeInCloud', 'launchPiece', 'pieceCard', 'makePiece', 'goBackTo', 'askAgain', 'makePieceAgain', 'launchPicture', 'paintedAs', 'drawPicture', 'drawAgain', 'resendPieceQuestion', 'answerInProgress', 'maySearch']) {
+  for (const name of ['followCloudTask', 'makeInCloud', 'launchPiece', 'pieceCard', 'makePiece', 'goBackTo', 'askAgain', 'makePieceAgain', 'launchPicture', 'paintedAs', 'drawPicture', 'drawAgain', 'drawHere', 'drawEdit', 'resendPieceQuestion', 'answerInProgress', 'maySearch']) {
     host[name] = (...args: unknown[]) => handler(name, host)(...args)
   }
   return { host, files: () => files }
@@ -428,6 +428,33 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
     expect(host.apiClient.generateImage).toHaveBeenCalledWith({ prompt: edit.prompt, userText: 'ponle un lazo', ...edit.target, chatId: 'chat-a', ...chatModel })
     host.isCurrentChatLocalJobBusy = true
     expect(handler('drawEdit', host)(edit)).toMatch(/Espera/)
+  })
+
+  it('what was foreseen for a set is asked of all its pictures, and for one picture, of that one', async () => {
+    const boots = { ...shoes, fileId: 'boots', url: '/uploads/images/boots.png' }
+    const set = [shown[0], { ...shown[1], files: [shoes, boots] }]
+    const asked = async (request: string, ...names: string[]) => {
+      const { host } = open(set)
+      const pictures = imageAssetsFromMessages(set, 'chat-a').filter(({ fileId }) => names.includes(String(fileId)))
+      expect(handler('nextPicture', host)(request, pictures)).toBeUndefined()
+      expect(host.currentChat.messages.at(-2)).toMatchObject({ role: 'USER', content: request })
+      return host.apiClient.generateImage.mock.lastCall[0]
+    }
+    expect(await asked('Júntalas en una sola imagen', 'shoes', 'boots')).toEqual({
+      prompt: 'Júntalas en una sola imagen', operation: 'edit', fileId: 'shoes', referenceFileIds: ['boots'], chatId: 'chat-a', ...chatModel,
+    })
+    expect(await asked('Quita el texto', 'boots')).toMatchObject({ prompt: 'Quita el texto', operation: 'edit', fileId: 'boots' })
+  })
+
+  it('the edited question of several pictures names them again', async () => {
+    const boots = { ...shoes, fileId: 'boots', url: '/uploads/images/boots.png' }
+    const request = { prompt: 'júntalas', fileId: 'shoes', referenceFileIds: ['boots'], operation: 'edit' }
+    const { host } = open([shown[0], { ...shown[1], files: [shoes, boots] }, { ...change, content: 'júntalas' },
+      { id: 'drawn', role: 'ASSISTANT', content: shoes.url, files: [shoes], metadata: { kind: 'image', picture: { ...picture, request } } }])
+    host.apiClient.pictureIntent = vi.fn(async () => ({ kind: 'edit', pictureId: 'shoes', pictureIds: ['shoes', 'boots'] }))
+    await handler('resendPieceQuestion', host)(host.currentChat.messages[2], 'ponlas en azul')
+    expect(host.apiClient.pictureIntent).toHaveBeenCalledWith(expect.objectContaining({ repliedId: undefined }), expect.any(AbortSignal))
+    expect(host.apiClient.generateImage).toHaveBeenCalledWith({ prompt: 'ponlas en azul', operation: 'edit', eachFileIds: ['shoes', 'boots'], chatId: 'chat-a', ...chatModel, userMessageId: 'saved-question' })
   })
 
   it('the edited question of a picture is read again: the same picture, a new one or words', async () => {

@@ -33,15 +33,19 @@ describe("the actions of a created picture", () => {
     const onPictureRequest = vi.fn()
     show(answer([picture("nina", { next })]), { onPictureRequest })
     await userEvent.click(screen.getByRole("button", { name: "Hazla para estado de WhatsApp" }))
-    expect(onPictureRequest).toHaveBeenCalledExactlyOnceWith("Hazla para estado de WhatsApp", expect.objectContaining({ fileId: "nina", chatId: "c1", width: 1024 }))
+    expect(onPictureRequest).toHaveBeenCalledExactlyOnceWith("Hazla para estado de WhatsApp", [expect.objectContaining({ fileId: "nina", chatId: "c1", width: 1024 })])
   })
 
-  it("foresees only below the last answer, and never between several pictures", () => {
-    const { unmount } = show(answer([picture("nina", { next })]))
+  it("foresees only below the last answer", () => {
+    show(answer([picture("nina", { next })]))
     expect(screen.queryByRole("button", { name: next[0] })).toBeNull()
-    unmount()
-    show(answer([picture("nina", { next }), picture("nino")]), { onPictureRequest: vi.fn() })
-    expect(screen.queryByRole("button", { name: next[0] })).toBeNull()
+  })
+
+  it("asks what was foreseen for a set of all its pictures", async () => {
+    const onPictureRequest = vi.fn()
+    show(answer([picture("nina", { next: ["Ponlas todas en un PDF"] }), picture("nino")]), { onPictureRequest })
+    await userEvent.click(screen.getByRole("button", { name: "Ponlas todas en un PDF" }))
+    expect(onPictureRequest.mock.calls).toEqual([["Ponlas todas en un PDF", [expect.objectContaining({ fileId: "nina" }), expect.objectContaining({ fileId: "nino" })]]])
   })
 
   it("is drawn again when it stops being the last answer", () => {

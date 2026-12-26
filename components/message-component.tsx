@@ -1448,7 +1448,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
     onImagePreview?: (asset: WorkspaceImage) => void;
     onCreateDocument?: (answer: AnswerSource) => void;
     /** What to ask next of the picture above; only the last answer has it. */
-    onPictureRequest?: (request: string, picture: WorkspaceImage) => void;
+    onPictureRequest?: (request: string, pictures: WorkspaceImage[]) => void;
     onOpenSources?: (payload: { sources: any[]; activity: any; memory?: any[]; memoryMeta?: any; messageId?: string }) => void;
     children?: React.ReactNode;
 }) => {
@@ -1988,7 +1988,8 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
     }
     // A picture alone has no words to copy, read aloud or turn into a document.
     const picturesOnly = isImageOnlyMessageForRender({ ...message, content: visibleMessageContent }, parsedFiles)
-    const nextRequests: string[] = (onPictureRequest && viewerImages.length === 1 && parsedFiles.find(isRenderableImageAttachment)?.next) || []
+    // Of the picture, or of all of them at once.
+    const nextRequests: string[] = (onPictureRequest && viewerImages.length > 0 && parsedFiles.find(isRenderableImageAttachment)?.next) || []
 
     const hasRenderableUserFiles = useMemo(() => {
         return Array.isArray(parsedFiles) && parsedFiles.some(isRenderableImageAttachment);
@@ -2939,7 +2940,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
     // File display logic - optimized for images
     const FileDisplay = () => {
         if (picture) {
-            return <ImageGenerationEffect aspectRatio={picture.aspectRatio} label={picture.label} formats={picture.formats} count={picture.imageCount} sourceUrl={picture.sourceUrl} />;
+            return <ImageGenerationEffect aspectRatio={picture.aspectRatio} label={picture.label} formats={picture.formats} count={picture.imageCount} sourceUrl={picture.sourceUrl} url={picture.url} />;
         }
 
         if (message.role === 'ASSISTANT' && (message.content === '[GENERATING_PPT]' || message.content === '[GENERATING_VECTOR_PPT]')) {
@@ -3076,7 +3077,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                 const src = resolveImageAttachmentUrl(file, process.env.NEXT_PUBLIC_IMAGE_URL);
                                 const sized = file.width > 0 && file.height > 0;
                                 return (
-                                    <figure key={index} className={sized ? IMAGE_FRAME_WIDTH : "max-w-full"} style={sized ? imageFrame(file, { widest: file.width, several: all.length > 1 }) : undefined}>
+                                    <figure key={index} className={sized ? IMAGE_FRAME_WIDTH : "max-w-full"} style={sized ? imageFrame(file, { widest: file.width, count: all.length }) : undefined}>
                                     <div className="relative group/img">
                                         {imageLoading[`file-${index}`] && (
                                             <div className="absolute inset-0 flex items-center justify-center bg-gray-100 dark:bg-gray-800 rounded-lg">
@@ -3575,7 +3576,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                     <button
                                         key={request}
                                         type="button"
-                                        onClick={() => onPictureRequest?.(request, viewerImages[0])}
+                                        onClick={() => onPictureRequest?.(request, viewerImages)}
                                         className="rounded-full border border-border/70 px-3.5 py-2 text-left text-[13px] leading-snug text-foreground/80 transition-colors hover:border-border hover:bg-accent hover:text-foreground"
                                     >
                                         {request}

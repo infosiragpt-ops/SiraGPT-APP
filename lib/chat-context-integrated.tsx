@@ -3999,8 +3999,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         onSettled: options?.onGenerationSettled,
       });
 
-      //  Refresh chat to get the updated messages from backend
-      await selectChat(activeChat.id);
+      //  Refresh chat to get the updated messages from backend, unless the person went to another one
+      if (currentChatRef.current?.id === activeChat.id) await selectChat(activeChat.id);
 
     } catch (error) {
       console.error("❌ Failed to generate video:", error);

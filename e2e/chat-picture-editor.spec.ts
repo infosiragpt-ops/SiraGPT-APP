@@ -403,3 +403,200 @@ test("a picture of another chat is shown with the answer, live and after a reloa
   await expect.poll(() => drawn).toEqual([expect.objectContaining({ prompt: "ponlo en azul", fileId: "logo", operation: "edit" })])
   expect(state.errors).toEqual([])
 })
+
+// Luis, 2026-12-25: «debemos predecir todo lo que el usuario le pedirá».
+const SIGNS = ["Aries", "Tauro", "Géminis", "Cáncer", "Leo", "Virgo", "Libra", "Escorpio", "Sagitario", "Capricornio", "Acuario", "Piscis"]
+
+/** A chat whose words are already read: what each message asks for, and the pictures that the server makes for it. */
+async function openSet(page: Page) {
+  const state = await fixture(page, "PRO", "workspace-owner", [{ id: CHAT, title: "Zodiaco" }])
+  const said: Record<string, object> = {}
+  const messages: any[] = []
+  const asked: any[] = []
+  const videos: any[] = []
+  const drawing = { id: "", status: "", pictures: [] as object[], files: [] as object[] }
+  const file = (id: string, title: string, more = {}) => ({
+    id, fileId: id, title, formatLabel: title, type: "image", mimeType: "image/png", name: `${title}.png`, url: `/uploads/images/${id}.png`, width: 1024, height: 1280, aspectRatio: "4:5", ...more,
+  })
+  const frame = ({ title, url, aspectRatio }: ReturnType<typeof file>, ready: boolean) => ({ aspectRatio, label: title, ...(ready ? { url } : {}) })
+  const card = () => ({
+    meta: { taskId: drawing.id }, steps: [{ id: "direct", label: "Creando la imagen", icon: "thought", status: drawing.status, toolCalls: [] }],
+    artifacts: [], approvals: [], checkpoints: [], qualityGates: [], repairs: [], finalText: "", done: drawing.status !== "running", pictures: drawing.pictures,
+  })
+  const save = () => {
+    const reply = messages.at(-1)!
+    const [first] = drawing.files as Array<{ url: string }>
+    Object.assign(reply, drawing.status === "completed" ? { content: first.url, files: JSON.stringify(drawing.files) } : { content: "```agent-task-state\n" + JSON.stringify(card()) + "\n```" })
+    reply.metadata.status = drawing.status
+  }
+  await page.route("**/uploads/images/*.png", route => {
+    const [, id] = new URL(route.request().url()).pathname.match(/([^/]+)\.png$/)!
+    const hue = [...id].reduce((sum, letter) => sum * 31 + letter.charCodeAt(0), 7) % 360
+    return route.fulfill({ contentType: "image/svg+xml", body: `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1280"><rect width="1024" height="1280" fill="hsl(${hue} 45% 88%)"/><circle cx="512" cy="600" r="300" fill="hsl(${hue} 55% 45%)"/></svg>` })
+  })
+  await page.route(`**/api/chats/${CHAT}`, route => route.request().method() === "GET"
+    ? route.fulfill({ json: { chat: { id: CHAT, title: "Zodiaco", userId: "workspace-owner", messages } } }) : route.fallback())
+  await page.route("**/api/ai/intent/picture", route => route.fulfill({ json: said[route.request().postDataJSON().prompt] ?? { kind: null } }))
+  await page.route("**/api/ai/models?type=VIDEO", route => route.fulfill({ json: { models: [{ id: "v1", name: "bytedance/seedance-2.0", displayName: "Seedance 2.0", provider: "Fal", type: "VIDEO", isActive: true }] } }))
+  await page.route("**/api/ai/generate-video", route => { videos.push(route.request().postDataJSON()); return route.fulfill({ status: 422, json: { error: "El modelo de video no tomó la imagen." } }) })
+  await page.route("**/api/ai/generate-image", route => {
+    const { userMessageId: _question, ...request } = route.request().postDataJSON()
+    asked.push(request)
+    Object.assign(drawing, { id: `set-${asked.length}`, status: "running", pictures: [], files: [] })
+    const stamp = new Date().toISOString()
+    const metadata = { source: "agent-task", kind: "image", taskId: drawing.id, picture: { aspectRatio: "1:1", imageCount: 1, ...(request.operation === "again" ? { url: `/uploads/images/${request.fileId}.png` } : {}), request } }
+    messages.push({ id: `q-${drawing.id}`, role: "USER", chatId: CHAT, content: request.prompt, files: "[]", timestamp: stamp }, { id: `a-${drawing.id}`, role: "ASSISTANT", chatId: CHAT, files: "[]", timestamp: stamp, metadata })
+    save()
+    return route.fulfill({ status: 202, json: { ok: true, taskId: drawing.id, chatId: CHAT, userMessageId: `q-${drawing.id}`, assistantMessageId: `a-${drawing.id}`, content: messages.at(-1)!.content, metadata } })
+  })
+  await page.route("**/api/agent/task/*/events?*", route => route.fulfill({ json: { ok: true, taskId: drawing.id, chatId: CHAT, status: drawing.status, events: [], streamState: card() } }))
+  await page.route(`**/api/chats/${CHAT}/pending-stream`, route => route.fulfill({ json: {
+    ok: true, pending: null, activeTasks: drawing.status === "running" ? [{ taskId: drawing.id, status: "running" }] : [], latestTask: drawing.id ? { taskId: drawing.id, status: drawing.status } : null,
+  } }))
+  await page.goto(`/agentes?id=${CHAT}`)
+  return {
+    ...state, asked, videos, file,
+    async send(text: string, verdict: object) {
+      said[text] = verdict
+      const composer = page.locator("textarea:visible").last()
+      await composer.fill(text)
+      await composer.press("Enter")
+    },
+    progress(files: ReturnType<typeof file>[], ready: number) { drawing.pictures = files.map((one, index) => frame(one, index < ready)); save() },
+    finish(files: object[]) { Object.assign(drawing, { status: "completed", files }); save() },
+  }
+}
+
+test("a set: each picture takes its place when it is ready; then all change, one comes back and one moves", async ({ page }, info) => {
+  const { asked, videos, file, send, progress, finish, errors } = await openSet(page)
+  const signs = SIGNS.map((sign, index) => file(`signo-${index + 1}`, sign))
+  const card = page.getByTestId("image-generation-frame")
+  const shown = page.locator("figure img")
+
+  await send("dibuja los 12 signos del zodiaco", { kind: "draw" })
+  await expect(card).toHaveCount(1)
+  progress(signs, 5)
+  await expect(card).toHaveCount(12)
+  await expect(card.locator("img")).toHaveCount(5)
+  await expect(card.nth(4).getByRole("img", { name: "Leo" })).toBeVisible()
+  await expect(page.getByText("5 de 12 listas")).toBeInViewport()
+  await page.screenshot({ path: info.outputPath("1-naciendo.png") })
+  finish(signs.map((sign, index) => ({ ...sign, index: index + 1, count: 12, ...(index ? {} : { next: ["Júntalas en una sola imagen", "Ponlas todas en un PDF"] }) })))
+  await expect(card).toHaveCount(0)
+  await expect(shown).toHaveCount(12)
+  // In rows of three, the same place that each had while it was drawn.
+  const places = await Promise.all([0, 1, 2, 3].map(async (index) => (await shown.nth(index).boundingBox())!))
+  expect(places[1].y).toBeCloseTo(places[0].y, 0)
+  expect(places[2].y).toBeCloseTo(places[0].y, 0)
+  expect(places[3].y).toBeGreaterThan(places[0].y + places[0].height)
+  await page.screenshot({ path: info.outputPath("2-lista.png"), fullPage: true })
+
+  // Every one of them, over the one it changes.
+  const ids = signs.map(({ id }) => id)
+  await send("todas en blanco y negro", { kind: "edit", pictureId: ids[0], pictureIds: ids })
+  await expect(card).toHaveCount(12)
+  await expect(card.first().locator("img")).toHaveAttribute("src", /signo-1\.png$/)
+  expect(asked.at(-1)).toMatchObject({ prompt: "todas en blanco y negro", operation: "edit", eachFileIds: ids })
+  const grey = signs.map((sign, index) => file(`gris-${index + 1}`, sign.title))
+  finish(grey)
+  await expect(shown).toHaveCount(24)
+
+  // One of before is here at once, with nothing being drawn.
+  await send("vuelve a Leo a color", { kind: "again", pictureId: "signo-5" })
+  await expect(card.getByRole("img")).toHaveAttribute("src", /signo-5\.png$/)
+  await expect(card).not.toContainText(/Creando|Editando/)
+  expect(asked.at(-1)).toMatchObject({ operation: "again", fileId: "signo-5" })
+  finish([file("signo-5", "Leo")])
+  await expect(card).toHaveCount(0)
+  await expect(shown).toHaveCount(25)
+
+  // A video keeps the picture and its shape. One that cannot start gives the message back.
+  await send("anímala", { kind: "move", pictureId: "signo-5" })
+  await expect.poll(() => videos.length).toBe(1)
+  expect(videos[0]).toMatchObject({ prompt: "anímala", aspect_ratio: "9:16", image_urls: [expect.stringMatching(/signo-5\.png$/)] })
+  await expect(page.getByText("El modelo de video no tomó la imagen.")).toBeVisible()
+  await expect(page.locator("textarea:visible").last()).toHaveValue("anímala")
+  await expect(page.locator(".msg--user").filter({ hasText: "anímala" })).toHaveCount(0)
+  // The next words are read again: the video tool was not left on.
+  await expect(page.getByPlaceholder(/^Escribe un mensaje/)).toBeVisible()
+  expect(asked).toHaveLength(3)
+  expect(errors).toEqual([])
+})
+
+test("a set on the phone: two in a row, and what was foreseen is asked of all of them", async ({ page }, info) => {
+  await page.setViewportSize({ width: 402, height: 874 })
+  const { asked, file, send, finish, errors } = await openSet(page)
+  const logos = ["Moderno", "Clásico", "Minimalista"].map((name, index) => file(`logo-${index + 1}`, name, { width: 1024, height: 1024, aspectRatio: "1:1" }))
+  await send("dame 3 logos para mi cafetería", { kind: "draw" })
+  await expect(page.getByTestId("image-generation-frame")).toHaveCount(3)
+  finish(logos.map((logo, index) => ({ ...logo, ...(index ? {} : { next: ["Júntalas en una sola imagen", "Ponlas todas en un PDF"] }) })))
+  const shown = page.locator("figure img")
+  await expect(shown).toHaveCount(3)
+  const [first, second] = await Promise.all([0, 1].map(async (index) => (await shown.nth(index).boundingBox())!))
+  expect(second.y).toBeCloseTo(first.y, 0)
+  expect(second.x + second.width).toBeLessThanOrEqual(402)
+  await page.getByRole("button", { name: "Ponlas todas en un PDF" }).scrollIntoViewIfNeeded()
+  await page.screenshot({ path: info.outputPath("telefono.png") })
+  await page.getByRole("button", { name: "Ponlas todas en un PDF" }).click()
+  await expect.poll(() => asked.length).toBe(2)
+  expect(asked[1]).toMatchObject({ prompt: "Ponlas todas en un PDF", operation: "edit", fileId: "logo-1", referenceFileIds: ["logo-2", "logo-3"] })
+  expect(errors).toEqual([])
+})
+
+const DOT = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+for (const starts of [true, false]) {
+  test(`a new photo that has to move, first message of a chat: ${starts ? "its video is there from Send" : "it cannot start, and nothing is lost"}`, async ({ page }) => {
+    await fixture(page, "PRO", "workspace-owner", [])
+    const chat = { id: "photo-chat", title: "Foto", userId: "workspace-owner" }
+    const photo = { id: "photo", fileId: "photo", name: "foto.png", originalName: "foto.png", filename: "foto.png", mimeType: "image/png", type: "image/png", size: 900, url: "/uploads/workspace-owner/foto.png", userId: "workspace-owner" }
+    const saved: object[] = []
+    let answer!: () => void
+    const answered = new Promise<void>(done => { answer = done })
+    await page.route("**/uploads/**", route => route.fulfill({ contentType: "image/svg+xml", body: drawing("#5b34b0", [900, 1200]) }))
+    await page.route("**/api/files/upload", route => route.fulfill({ json: { files: [photo] } }))
+    await page.route("**/api/ai/intent/picture", route => route.fulfill({ json: { kind: "move", pictureId: "photo" } }))
+    await page.route("**/api/ai/models?type=VIDEO", route => route.fulfill({ json: { models: [{ id: "v1", name: "bytedance/seedance-2.0", displayName: "Seedance 2.0", provider: "Fal", type: "VIDEO", isActive: true }] } }))
+    await page.route("**/api/chats", route => route.request().method() === "POST" ? route.fulfill({ json: { chat } }) : route.fallback())
+    await page.route("**/api/chats/photo-chat", route => route.request().method() === "GET" ? route.fulfill({ json: { chat: { ...chat, messages: saved } } }) : route.fallback())
+    await page.route("**/api/ai/video-status/**", route => route.fulfill({ json: { operationId: "op", status: "processing" } }))
+    await page.route("**/api/ai/generate-video", async route => {
+      await answered
+      if (!starts) return route.fulfill({ status: 422, json: { error: "El modelo de video no tomó la foto." } })
+      const { prompt, files, aspect_ratio } = route.request().postDataJSON()
+      expect({ prompt, files, aspect_ratio }).toEqual({ prompt: "anímala", files: ["photo"], aspect_ratio: "9:16" })
+      const timestamp = new Date().toISOString()
+      saved.push({ id: "q", role: "USER", chatId: chat.id, content: prompt, timestamp, files: JSON.stringify([photo]) },
+        { id: "a", role: "ASSISTANT", chatId: chat.id, content: `Creando video: «${prompt}»`, timestamp, files: JSON.stringify([{ type: "video", operationId: "op", status: "processing", filename: "v.mp4", prompt, aspect_ratio }]) })
+      return route.fulfill({ json: { success: true, operationId: "op", filename: "v.mp4", status: "processing" } })
+    })
+    await page.goto("/agentes")
+    await page.getByRole("button", { name: "Adjuntar archivos y herramientas" }).click()
+    await page.locator('input[data-accepts-any-format="true"]').first().setInputFiles({ name: "foto.png", mimeType: "image/png", buffer: Buffer.from(DOT, "base64") })
+    await page.keyboard.press("Escape")
+    const composer = page.getByTestId("chat-composer-surface")
+    const attached = composer.getByRole("img", { name: "foto.png" })
+    await expect(attached).toBeVisible()
+    await composer.locator("textarea").fill("anímala")
+    await composer.locator("textarea").press("Enter")
+
+    // The server has not answered yet.
+    const question = page.locator(".msg--user").filter({ hasText: "anímala" })
+    const video = page.getByText("Creando video", { exact: true })
+    await expect(video).toBeVisible()
+    await expect(question).toHaveCount(1)
+    await expect(question.locator("img")).toHaveCount(1)
+    answer()
+    if (starts) {
+      await expect.poll(() => saved.length).toBe(2)
+      await expect(page.getByText(/Estoy creando el video/)).toBeVisible()
+      await expect(video).toHaveCount(1)
+      await expect(question).toHaveCount(1)
+    } else {
+      await expect(page.getByText("El modelo de video no tomó la foto.")).toBeVisible()
+      await expect(composer.locator("textarea")).toHaveValue("anímala")
+      await expect.poll(() => attached.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0)
+      await expect(question).toHaveCount(0)
+      await expect(video).toHaveCount(0)
+    }
+  })
+}

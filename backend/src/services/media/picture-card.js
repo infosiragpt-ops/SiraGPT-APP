@@ -83,6 +83,7 @@ function pictureAgain(source, { size, prompt, userId }) {
 async function picturesAgain(ids, { access, prompt }) {
   const { resolveImageSources } = require('./image-source');
   const { shapeOf } = require('./picture-file');
+  const { usuallyNextOfSeveral } = require('./picture-review');
   const shown = [];
   for (const id of ids) {
     const [source] = await resolveImageSources({ fileId: id }, access);
@@ -90,7 +91,8 @@ async function picturesAgain(ids, { access, prompt }) {
     const size = await shapeOf(source.buffer);
     shown.push({ source, size, file: pictureAgain(source, { size, prompt, userId: access.userId }) });
   }
-  return shown.map((picture, index) => ({ ...picture, file: { ...picture.file, index: index + 1, count: shown.length } }));
+  const ofAll = shown.length > 1 ? { next: usuallyNextOfSeveral(prompt) } : {};
+  return shown.map((picture, index) => ({ ...picture, file: { ...picture.file, index: index + 1, count: shown.length, ...ofAll } }));
 }
 
 module.exports = { pictureCard, pictureFrame, picturesAgain, shownAt };

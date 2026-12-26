@@ -464,6 +464,11 @@ function mayBeVisual(raw) {
   });
 }
 
+/** «ponlas todas en un PDF». */
+const bindsPictures = (text) => clausesOf(fold(text)).some((clause) => BOUND_RE.test(clause));
+/** What a message orders, one by one and without its courtesy. */
+const ordersIn = (text) => clausesOf(fold(text)).map(withoutLead);
+
 /**
  * Do these words leave open whether the person wants a picture? Then the model
  * of the turn is asked (picture-judge.js); plain text never waits for it.
@@ -478,7 +483,7 @@ function pictureDoubt(text, { inView = false } = {}) {
   // «dámela en PDF», «en A4»: the picture itself in another format.
   if (inView === 'picture' && asksOnlyForFormat(text)) return 'any';
   const raw = fold(text);
-  if (inView === 'picture' && clausesOf(raw).some((clause) => BOUND_RE.test(clause))) return 'any';
+  if (inView === 'picture' && bindsPictures(text)) return 'any';
   // A Word or a presentation, with or without the picture in it, goes to the
   // tools that make files. «cambia el título por Asesoría de Tesis» over a
   // poster only names one.
@@ -558,4 +563,4 @@ const DRAWN_NAME_RE = /^(?:image|imagen_editada)_[0-9a-f]{8}(?:_\d+)?\.(?:png|jp
 const linkedPictures = (content) => [...String(content || '').matchAll(PICTURE_LINK_RE)]
   .map(([, id, name]) => ({ id: `artifact:${id}`, name, figure: !DRAWN_NAME_RE.test(name) }));
 
-module.exports = { PICTURE_IN_VIEW, linkedPictures, pictureCount, pictureRequest, recordingRequest, asksForWords, turnsIntoText, askedPicture, onlyAsksPicture, namesExercise, wantsPicture, namesAFile: (text) => namesAFile(fold(text)), pictureDoubt, picturesMeant, pictureOrdinal, saysHowItShouldBe };
+module.exports = { PICTURE_IN_VIEW, linkedPictures, pictureCount, pictureRequest, recordingRequest, asksForWords, turnsIntoText, askedPicture, onlyAsksPicture, namesExercise, wantsPicture, namesAFile: (text) => namesAFile(fold(text)), pictureDoubt, picturesMeant, pictureOrdinal, bindsPictures, ordersIn, saysHowItShouldBe };

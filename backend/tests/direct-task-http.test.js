@@ -403,6 +403,8 @@ test('image: an earlier one comes back as it was, without drawing or charging', 
   say('ASSISTANT', '/uploads/images/blue.png', [{ type: 'image', url: '/uploads/images/blue.png', fileId: 'blue', prompt: 'en azul', operation: 'edit' }]);
   const { status, body } = await launch('image', { fileId, operation: 'again' }, 'vuelve a la anterior');
   assert.equal(status, 202);
+  // Its card is the picture, not a place where one is being drawn.
+  assert.deepEqual([body.metadata.picture.url, body.metadata.picture.sourceUrl], ['/uploads/images/generated-shoes.png', undefined]);
   assert.equal((await ended(body.taskId)).status, 'completed');
   const later = await opened();
   const [file] = JSON.parse(later.files);

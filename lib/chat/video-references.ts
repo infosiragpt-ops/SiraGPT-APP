@@ -1,4 +1,6 @@
+import { imageAssetsFromMessages } from "@/lib/image-workspace";
 import { parseMessageFiles } from "./composer-files";
+import type { VideoAspectRatio } from "./media-composer-config";
 
 type ImageFile = { id?: string; fileId?: string; url?: string; imageUrl?: string; filename?: string; name?: string; userId?: string; mimeType?: string; type?: string };
 
@@ -67,6 +69,39 @@ export async function resolveVideoReferenceUrls(options: {
   // relative to references that already had persisted URLs.
   const orderedIds = selectedIds.size ? [...selectedIds] : candidates.map((file) => file.id || file.fileId || '');
   return [...new Set([...explicitUrls, ...orderedIds.map((id) => urlsById.get(id)).filter((url): url is string => Boolean(url)), ...urls])];
+}
+
+/** Where the server reads each of these pictures of a chat: one drawn inside an answer in words is known by its link. */
+export function pictureAddresses(ids: string[], messages: any[]): string[] {
+  const inChat = imageAssetsFromMessages(messages);
+  return ids.map((id) => inChat.find(({ fileId }) => fileId === id)?.url
+    || (/^artifact:[a-f0-9]{6,64}$/i.test(id) ? `/api/agent/artifact/${id.slice("artifact:".length)}` : "")).filter(Boolean);
+}
+
+type Size = { width?: number; height?: number };
+
+/** The size of a picture that the page shows. Null when it does not load. */
+export const sizeOfPicture = (url: string, waitMs = 1500) => new Promise<Size | null>((resolve) => {
+  const picture = new Image();
+  const timer = setTimeout(() => resolve(null), waitMs);
+  const done = (size: Size | null) => { clearTimeout(timer); resolve(size); };
+  picture.onload = () => done({ width: picture.naturalWidth, height: picture.naturalHeight });
+  picture.onerror = () => done(null);
+  picture.src = url;
+});
+
+/**
+ * The shape of a video made from a picture, which is the picture's own. Every
+ * model takes the wide one and the tall one; the square one, only some.
+ * @param taken  the shapes that the model says it takes, when it says so
+ */
+export function videoShapeOf(picture: Size | null, model: string, taken?: string[]): VideoAspectRatio | null {
+  const ratio = Number(picture?.width) / Number(picture?.height);
+  if (!(ratio > 0)) return null;
+  const nearest = ratio < 1 ? "9:16" : "16:9";
+  if (ratio < 0.87 || ratio > 1.15) return nearest;
+  const square = /veo|sora|ltx/i.test(model) ? "auto" : "1:1";
+  return !taken?.length || taken.includes(square) ? square : nearest;
 }
 
 // Reuse the latest visible image-bearing turn (uploaded or generated), keeping

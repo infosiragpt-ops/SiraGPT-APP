@@ -349,13 +349,20 @@ export type SkillDetail = ChatSkillSummary & { body: string; enabled?: boolean }
 
 /**
  * What a message wants with a picture: a new one, a change of the one in view,
- * both a picture and words, words about it, or nothing to do with it. Beside a
- * chart, a plan or an app: a change of that one, or another.
+ * several made into one, an earlier one again, one that moves, both a picture
+ * and words, words about it, or nothing to do with it. Beside a chart, a plan
+ * or an app: a change of that one, or another.
  */
-export type PictureIntent = "draw" | "edit" | "both" | "about" | "words" | "change" | "another"
+export type PictureIntent = "draw" | "edit" | "join" | "again" | "move" | "both" | "about" | "words" | "change" | "another"
 /** What the chat draws from data: a chart or diagram, a floor plan, a mini app. */
 export type PieceKind = "viz" | "plan" | "artifact"
-export type PictureVerdict = { kind: PictureIntent; pictureId?: string | null; piece?: PieceKind }
+export type PictureVerdict = {
+  kind: PictureIntent
+  pictureId?: string | null
+  /** The ones that the message names («todas», «la segunda»), when there are several. To join them, the first one is the base. */
+  pictureIds?: string[]
+  piece?: PieceKind
+}
 
 export type GenerateStreamRequest = { provider: string; model: string; prompt: string; chatId?: string; files?: string[], streamId: string, regenerate?: boolean, regenerationAttempt?: number, codingWorkspace?: boolean, workspaceMode?: "chat" | "coding", disableAgentic?: boolean, disableWebSearch?: boolean, codeReviewProjectId?: string, readingExcerpts?: true, enableWebGrounding?: boolean, webGroundingQuery?: string, webSearchMode?: string, reasoningEffort?: string, permission?: string, idempotencyKey?: string, mentionedApps?: string[], pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; pictureIntent?: string; skills?: string[]; timeZone?: string }
 

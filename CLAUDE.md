@@ -2999,6 +2999,17 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
   una vez por turno y solo con plan de pago. Dibuja una NUEVA salvo que el mensaje parta de la que hay a la vista
   (`startsFromPicture`). Si no sale, el texto se entrega con el motivo en palabras (`pictureFailure`; el error del
   proveedor queda en el log). Un gráfico hecho con código se puede preguntar, no editar con la IA.
+- **Todas las formas de pedir** (2026-12-26): el juez dice además `join`, `again` y `move`, y cuáles («EDIT ALL», «JOIN 2 1»).
+  `media/picture-which.js` (pura, la usa también el navegador) lo lee de las palabras cuando ningún modelo respondió.
+  - **Series**: «los 12 signos del zodiaco» son doce imágenes con su nombre (`media/picture-set.js`, 12 por mensaje, 4 a la
+    vez). La tarjeta las muestra según salen (`state.pictures` de la tarea) y «Detener» conserva las listas. «todas en
+    blanco y negro» cambia cada una (`eachFileIds`).
+  - **Juntar y partir** (`media/picture-sheet.js`): lado a lado, collage, antes y después y PDF se componen aquí, sin
+    modelo ni costo; también cortar una imagen en partes.
+  - **Volver a una anterior** (`operation: 'again'`): se muestra tal cual, sin dibujar ni cobrar.
+  - **«anímala»**: un video desde esa imagen, con su forma, y su tarjeta en el chat desde el envío. Si no puede empezar,
+    el mensaje y su foto vuelven al compositor. La herramienta de video queda como estaba: lo que se pide después se lee
+    otra vez. Un GIF animado aún sale como video MP4.
 - **Modelo de imagen**: nadie lo elige. `active-image-model.js` toma el primero activo en Admin → Modelos que esté
   conectado, con saldo y, para editar, que sepa editar; sin saldo, sin saldo para una imagen o retirado por su
   proveedor, sigue el siguiente. Un modelo nombrado no cambia, y una negativa por contenido no pasa a otro.
@@ -3007,8 +3018,8 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
   palabra bien usada no se toca. La cantidad («3 logos») se lee en un solo sitio (`pictureCount`).
 - **Matrices con fracciones** (`lib/markdown/roomy-matrices.ts`): KaTeX no deja espacio entre filas; esas matrices
   usan filas más altas, y más aún con `\dfrac`.
-- Tests: `backend/tests/{media-request,picture-judge,short-answer,chat-pictures,chat-picture-tools,active-image-model,
-  chat-earlier-picture-http,chat-picture-in-answer-http,react-agent-turn-pictures,meant-words}.test.js`, casos en
+- Tests: `backend/tests/{media-request,picture-judge,picture-which,picture-set,picture-sheet,short-answer,chat-pictures,
+  chat-picture-tools,active-image-model,chat-earlier-picture-http,chat-picture-in-answer-http,react-agent-turn-pictures,meant-words}.test.js`, casos en
   `image-generation-workflow` e `image-chat-routing`, `tests/lib/{picture-intent,image-followup}.test.ts`,
   `tests/{direct-image-and-clarify,document-sandbox-client}.test.ts`.
 
@@ -3115,7 +3126,8 @@ Luis: «debemos predecir todo lo que el usuario le pedirá» y, con el menú abi
 - **Siguientes pedidos** (`media/picture-review.js`): quien mira la imagen antes de entregarla dice, en la misma respuesta,
   si está bien y los tres pedidos que vendrán («Quita el texto», «Hazla para estado de WhatsApp»). Sin nadie que la mire,
   los habituales de su tipo (`usuallyNext`). Van en `files[0].next` y salen bajo la última imagen; un toque los envía como
-  un cambio de esa imagen, por el mismo camino que el visor (`drawEdit`), sin tocar lo que se está escribiendo.
+  un cambio de esa imagen, por el mismo camino que el visor (`drawEdit`), sin tocar lo que se está escribiendo. Los de una
+  serie («Júntalas en una sola imagen», `usuallyNextOfSeveral`) van a todas.
 - **Teléfono**: la imagen creada llega a 440 px de alto y las de un conjunto van de dos en dos (`imageFrame`). Nada la tapa
   salvo su flecha: «Descargar» está en la fila de acciones, donde una respuesta que es solo imagen no ofrece copiar, leer
   ni crear documento.

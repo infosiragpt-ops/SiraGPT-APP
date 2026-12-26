@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { asksAboutPicture, isAttachedImageEditPrompt, isImageEditFollowup, latestAnswerPicture } from "@/lib/chat/image-followup"
+import { asksAboutPicture, isAttachedImageEditPrompt, isImageEditFollowup, latestAnswerPicture, plainPictureOrder } from "@/lib/chat/image-followup"
 
 describe("image follow-up without a tool", () => {
   it("edits the picture on clear edit wording", () => {
@@ -68,5 +68,21 @@ describe("image follow-up without a tool", () => {
     expect(latestAnswerPicture([picture, linked("image_1a2b3c4d.png"), user])).toBe("artifact:abcdef123456")
     // A chart made with code is not for the image model.
     expect(latestAnswerPicture([picture, linked("ventas_2026.png"), user])).toBeNull()
+  })
+
+  it("reads what the words alone order of the pictures of the chat, and of which ones", () => {
+    const answer = (id: string, ...names: string[]) => ({ id, role: "ASSISTANT", content: "", files: names.map((name) => ({ type: "image", fileId: name, url: `/uploads/images/${name}.png` })) })
+    const chat = [answer("a1", "gato"), answer("a2", "aries", "tauro", "leo")]
+    expect(plainPictureOrder("todas en blanco y negro", chat, [])).toEqual({ kind: "edit", pictureIds: ["aries", "tauro", "leo"] })
+    expect(plainPictureOrder("la segunda en azul", chat, [])).toEqual({ kind: "edit", pictureIds: ["tauro"] })
+    expect(plainPictureOrder("júntalas", chat, [])).toEqual({ kind: "join", pictureIds: ["aries", "tauro", "leo"] })
+    expect(plainPictureOrder("vuelve a la original", chat, [])).toEqual({ kind: "again", pictureIds: ["gato"] })
+    expect(plainPictureOrder("anima la última", chat, [])).toEqual({ kind: "move", pictureIds: ["leo"] })
+    // The ones sent or replied to come first.
+    expect(plainPictureOrder("júntalas", chat, ["foto-1", "foto-2"])).toEqual({ kind: "join", pictureIds: ["foto-1", "foto-2"] })
+    // One picture alone has nothing to be joined with or to go back to.
+    for (const text of ["júntalas", "vuelve a la anterior"]) expect(plainPictureOrder(text, [answer("a1", "gato")], []), text).toBeNull()
+    for (const text of ["ahora en azul", "gracias"]) expect(plainPictureOrder(text, chat, []), text).toBeNull()
+    expect(plainPictureOrder("júntalas", [], [])).toBeNull()
   })
 })

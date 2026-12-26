@@ -39,13 +39,33 @@ describe('ImageGenerationEffect', () => {
     expect(screen.getAllByTestId('image-generation-frame')).toHaveLength(3)
   })
 
-  it('puts the pictures of a set two in a row, and a wide one in its own', () => {
-    const shown = (shape: { width: number; height: number }) => {
-      const frame = imageFrame(shape, { several: true }) as Record<string, string>
+  it('puts the pictures of a set two in a row and a wide one in its own; a long set goes in rows of three', () => {
+    const shown = (shape: { width: number; height: number }, count: number) => {
+      const frame = imageFrame(shape, { count }) as Record<string, string>
       return [frame['--image-loader-width'], frame['--image-loader-width-mobile']]
     }
-    expect(shown({ width: 1080, height: 1350 })).toEqual(['min(320px, calc(50% - 0.375rem))', 'calc(50% - 0.375rem)'])
-    expect(shown({ width: 1280, height: 720 })).toEqual(['711px', 'calc(min(27.5rem, 58svh) * 1.7778)'])
+    const [tall, wide] = [{ width: 1080, height: 1350 }, { width: 1280, height: 720 }]
+    expect(shown(tall, 4)).toEqual(['min(320px, calc(50% - 0.375rem))', 'calc(50% - 0.375rem)'])
+    expect(shown(wide, 4)).toEqual(['711px', 'calc(min(27.5rem, 58svh) * 1.7778)'])
+    expect(shown(tall, 12)).toEqual(['min(320px, calc(33.333% - 0.5rem))', 'calc(50% - 0.375rem)'])
+    expect(shown(wide, 12)).toEqual(['min(711px, calc(50% - 0.375rem))', 'calc(50% - 0.375rem)'])
+  })
+
+  it('puts each picture of a set in its place as soon as it is ready, over the one it changes meanwhile', () => {
+    render(<ImageGenerationEffect count={12} formats={[
+      { aspectRatio: '1:1', label: 'Aries', url: '/uploads/images/aries.png', sourceUrl: '/uploads/images/antes.png' },
+      { aspectRatio: '1:1', label: 'Tauro', sourceUrl: '/uploads/images/tauro.png' },
+    ]} />)
+    const [ready, waiting] = screen.getAllByTestId('image-generation-frame')
+    expect(ready.querySelectorAll('img')).toHaveLength(1)
+    expect(screen.getByRole('img', { name: 'Aries' })).toHaveAttribute('src', '/uploads/images/aries.png')
+    expect(ready).toHaveTextContent('')
+    expect(waiting.querySelector('img')).toHaveAttribute('src', '/uploads/images/tauro.png')
+    expect(waiting).toHaveTextContent('Editandoimagen 2 de 2')
+    // A few are all in sight; of a long set, how many there are.
+    expect(screen.queryByRole('status')).toBeNull()
+    render(<ImageGenerationEffect formats={Array.from({ length: 12 }, (_, index) => ({ aspectRatio: '1:1', ...(index < 5 ? { url: `/${index}.png` } : {}) }))} />)
+    expect(screen.getByRole('status')).toHaveTextContent('5 de 12 listas')
   })
 
   it('never shows a picture bigger than it is', () => {
