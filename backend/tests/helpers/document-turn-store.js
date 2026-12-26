@@ -38,7 +38,11 @@ function turnStore(chatId = 'chat-1', owner = 'owner') {
         const chat = { id: chatId, title: 'Plan', userId: owner, createdAt: new Date(0), updatedAt: new Date(),
           model: 'deepseek-v4-flash', customGpt: null, project: null };
         if (include?.messages) return { ...chat, messages: structuredClone(history) };
-        if (select?.messages) return { ...chat, messages: structuredClone(history.slice(-1)), _count: { messages: history.length } };
+        if (select?.messages) {
+          const { where: { role } = {}, take = 1 } = select.messages;
+          const newest = history.filter((row) => !role || row.role === role).reverse().slice(0, take);
+          return { ...chat, messages: structuredClone(newest), _count: { messages: history.length } };
+        }
         return chat;
       },
       update: async () => ({}),

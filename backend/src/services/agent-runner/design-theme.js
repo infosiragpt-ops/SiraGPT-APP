@@ -123,8 +123,10 @@ function hslToRgb([h, s, l]) {
 
 /** Same hue, new lightness (and a floor on saturation so accents read as color). */
 function toneOf(hex, lightness, minSaturation = 0.5) {
-  const [h, s] = rgbToHsl(hexToRgb(hex));
+  const [h, s, l] = rgbToHsl(hexToRgb(hex));
   if (s < 0.08) return null; // white / grey / black: no hue to keep
+  // A pink that is only darkened turns red: its dark tone is raspberry.
+  if (l > 0.75 && h > 0.93 && h < 0.99) return rgbToHex(hslToRgb([0.925, 0.75, lightness]));
   return rgbToHex(hslToRgb([h, Math.max(s, minSaturation), lightness]));
 }
 

@@ -1339,7 +1339,12 @@ test('runAgenticChat sends expanded thread context to the model', async () => {
   assert.match(system, /Capability Contract/);
   assert.match(system, /ongoing autonomous work session/);
   assert.match(system, /Professional minimal cognition profile/);
-  assert.match(system, /cada hilo recuerde la meta completa/);
+  // What was said reaches the model as it was said, each with its speaker.
+  assert.deepEqual(firstCreateArgs.messages.slice(1, 4).map(({ role, content }) => [role, content]), [
+    ['user', 'Quiero que cada hilo recuerde la meta completa.'],
+    ['assistant', 'Entendido.'],
+    ['user', 'continua con eso'],
+  ]);
 });
 
 test('runAgenticChat injects attached-document text directly into the system prompt', async () => {

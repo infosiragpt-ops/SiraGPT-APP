@@ -67,6 +67,9 @@ const ENUM_VALUES = Object.freeze({
     'none', 'pass', 'replace', 'rewrite', 'skip', 'sum_rows', 'transform',
     'unknown',
   ]),
+  // What a message asks about the documents of its chat, and who read it.
+  documentTurn: new Set(['change', 'new', 'words', 'ask']),
+  readBy: new Set(['words', 'model']),
   detectedLanguage: new Set([
     'ar', 'cs', 'da', 'de', 'en', 'es', 'fi', 'fr', 'he', 'hi', 'hu', 'id',
     'it', 'ja', 'ko', 'nl', 'no', 'pl', 'pt', 'ro', 'ru', 'sv', 'th', 'tr',
@@ -197,6 +200,8 @@ const ALLOWED_EVENTS = new Set([
   'documents.reattached',
   'documents.recovered_context_failed',
   'documents.recovered_from_history',
+  'documents.turn_read',
+  'documents.turn_unread',
   'documents.uploaded_context_failed',
   'faithfulness.check_failed',
   'faithfulness.completed',

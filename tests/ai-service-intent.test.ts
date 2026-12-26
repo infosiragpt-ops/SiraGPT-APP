@@ -692,6 +692,30 @@ describe("ai-service · deterministic intent routing", () => {
   })
 })
 
+describe("ai-service · what follows a document in its chat", () => {
+  const talk = [
+    { role: "USER", content: "hola" },
+    { role: "ASSISTANT", content: "¡Hola! ¿En qué trabajamos?" },
+    { role: "USER", content: "dame una PPT de la gestión administrativa" },
+    { role: "ASSISTANT", content: "Listo: preparé la presentación.", files: [{ type: "doc", format: "pptx", filename: "Gestion_administrativa.pptx", artifactId: "abc123abc123" }] },
+  ]
+
+  it("«cámbialo a color rosado» goes to the chat, which has the presentation and the conversation", async () => {
+    for (const prompt of ["cámbialo a color rosado", "hazlo rosado", "en rosado", "la misma pero en rosado", "quiero la ppt en color rosado", "ahora en azul", "ahora en word", "hazlo más corto",
+      "dame la ppt otra vez", "vuelve a la versión anterior", "hazme una ppt"]) {
+      const intent = await aiService.classifyIntent(prompt, talk)
+      assert.ok(intent !== "doc" && intent !== "ppt", `${prompt} → ${intent}`)
+    }
+  })
+
+  it("a document with its own topic is made where documents are made", async () => {
+    for (const prompt of ["dame una ppt de marketing digital", "dame una ppt de producción", "crea una presentación sobre mejora continua", "ahora un informe en word de la célula", "hazme una tabla en excel de gastos"]) {
+      assert.ok(["doc", "ppt"].includes(await aiService.classifyIntent(prompt, talk)), prompt)
+    }
+    assert.ok(["doc", "ppt"].includes(await aiService.classifyIntent("dame una PPT de la gestión administrativa", talk.slice(0, 2))))
+  })
+})
+
 describe("ai-service · computer request and shopping lookups", () => {
   it("routes «abre tu computadora …» to the agentic runtime, never plain text", () => {
     assert.equal(

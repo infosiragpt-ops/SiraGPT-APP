@@ -222,6 +222,7 @@ const conversationUnderstanding = require('../services/conversation-understandin
 const chatAttachmentRecovery = require('../services/chat-attachment-recovery');
 const imageAttachmentVision = require('../services/image-attachment-vision');
 const messageAttachments = require('../services/message-attachments');
+const chatThread = require('../services/chat-thread');
 const {
   MESSAGE_IDEMPOTENCY_HASH_FIELD,
   buildActiveGenerateTurnKey,
@@ -574,6 +575,12 @@ async function pickedModelRuntime(req, { provider, model }) {
   return { client: createProviderClientForRequest(runsOn, req, { model: name }).client, provider: runsOn, model: name };
 }
 
+/** Puts a short question to the model that the person picked. */
+const askPickedModel = (req, { provider, model, signal }) => async (question) => {
+  const runtime = await pickedModelRuntime(req, { provider, model });
+  return runtime && require('../services/ai/short-answer').shortAnswer({ ...runtime, ...question, signal });
+};
+
 /**
  * What the person wants with a picture (media/picture-judge.js), read by the
  * model they picked. Null when nothing has to be asked or it did not answer:
@@ -589,10 +596,7 @@ async function judgePictureForTurn(req, { prompt, chatId, provider, model, repli
       repliedId,
       attachedIds,
       questionId,
-      ask: async (question) => {
-        const runtime = await pickedModelRuntime(req, { provider, model });
-        return runtime && require('../services/ai/short-answer').shortAnswer({ ...runtime, ...question, signal });
-      },
+      ask: askPickedModel(req, { provider, model, signal }),
     });
   } catch (_) { return null; }
 }
@@ -2854,6 +2858,9 @@ router.post(
       } catch {
         rlhfFeedback = null;
       }
+      // «sí», «dale» after «¿la hago en rosado?» is what was offered, not a greeting.
+      req._answersTheChat = !explicitExcerpt && req.body.enableWebGrounding !== true
+        && await chatThread.answersTheChat(prisma, { userId: req.user?.id, chatId, prompt, again: regenerate === true });
       applyTrivialTurnGuards(req, prompt);
       const honoredPick = honorPickerModel(model, { provider });
       const pickerModel = honoredPick.model || String(model || '').trim();
@@ -3466,8 +3473,9 @@ router.post(
               take: 80,
               select: { role: true, content: true },
             });
-            req._earlyHistory80 = recent80; // newest-first; reused by PR-3
-            _filterHistory = recent80.slice(0, 20).reverse().map(m => ({
+            // The words of each: the state of a task is not something that was said.
+            req._earlyHistory80 = recent80.map(m => (m.role === 'ASSISTANT' ? { ...m, content: chatThread.answerWords(m) } : m)); // newest-first; reused by PR-3
+            _filterHistory = req._earlyHistory80.slice(0, 20).reverse().map(m => ({
               role: (m.role || '').toLowerCase(),
               content: m.content || '',
             }));
@@ -4580,12 +4588,12 @@ router.post(
           // ran before this turn's rows existed), re-query directly so an
           // in-thread turn still gets its history instead of threadTurns=0.
           if (__historyMsgs.length === 0) {
-            __historyMsgs = await prisma.message.findMany({
+            __historyMsgs = (await prisma.message.findMany({
               where: { chatId, deletedAt: null, chat: { userId, deletedAt: null } },
               orderBy: { timestamp: 'desc' },
               take: 40,
               select: { role: true, content: true },
-            });
+            })).map(m => (m.role === 'ASSISTANT' ? { ...m, content: chatThread.answerWords(m) } : m));
           }
           // Map oldest → newest, normalized shape for the resolver. Each row
           // is capped: the understanding stack (attribution, saliency, RLCD,
@@ -4686,6 +4694,25 @@ router.post(
           }
         }
       } catch (_pr3CorefErr) { /* swallow */ }
+      // What the message asks about the documents of this chat, read with the
+      // conversation: a change of one, another one, words or a question back.
+      let documentTurn = null;
+      if (isAuth && userId && canPersist && !excerptReview && !verifiedCodingWorkspace && !__publicWebReadonly && !req._trivialTurn
+        && (!pictureIntent || pictureIntent === 'words') && req.body.disableAgentic !== true && customGpt?.capabilities?.documents !== false
+        && !(req.body.chip || req.body.modality || req.body.generationLane || req.body.lane) && !isSiraMiniAlias(actualModel)) {
+        try {
+          documentTurn = await require('../services/document-judge').readDocumentTurn({
+            prisma,
+            userId,
+            chatId,
+            prompt,
+            again: regenerate === true,
+            attachedIds: (Array.isArray(req.body.files) ? req.body.files : []).map(resolveFileId).filter(Boolean),
+            ask: askPickedModel(req, { provider: actualProvider, model: actualModel, signal }),
+          });
+          if (documentTurn) generateLog.info('documents.turn_read', { documentTurn: documentTurn.kind, readBy: documentTurn.source, documentCount: documentTurn.documents.length });
+        } catch (error) { generateLog.warnError('documents.turn_unread', error); }
+      }
       // ─── Request brief ─────────────────────────────────────────────
       try {
         const requestBrief = require('../services/request-brief');
@@ -4714,7 +4741,7 @@ router.post(
             repairDetection: __pr6RepairDetection,
             readerPrompt: requestedReaderPrompt,
           });
-          if (requestBrief.shouldRefineWithLlm(__requestBrief, { hasHistory: (__pr3RecentTurns || []).length > 0 })) {
+          if (!documentTurn && requestBrief.shouldRefineWithLlm(__requestBrief, { hasHistory: (__pr3RecentTurns || []).length > 0 })) {
             __requestBrief = await requestBrief.refineRequestBriefWithLlm(__requestBrief, {
               prompt,
               recentTurns: __pr3RecentTurns || [],
@@ -4722,6 +4749,7 @@ router.post(
               priorArtifact: __priorArtifact,
             });
           }
+          __requestBrief = requestBrief.withDocumentTurn(__requestBrief, documentTurn);
           __requestBriefPublic = requestBrief.publicRequestBrief(__requestBrief);
           __requestBriefBlock = requestBrief.buildRequestBriefPromptBlock(__requestBrief);
           if (__requestBriefBlock) __requestBriefBlock = `\n\n${__requestBriefBlock}`;
@@ -5558,6 +5586,9 @@ router.post(
                 ...(__briefOptions.length >= 2 ? { options: __briefOptions, optionsSource: 'request_brief' } : {}),
               };
               generateLog.info('routing.request_brief_ask', { reason: intentTriageDecision.reason, options: __briefOptions.length });
+            } else if (documentTurn && documentTurn.kind !== 'ask' && intentTriageDecision && intentTriageDecision.action === 'ask') {
+              // Read with the conversation, «en rosado» lacks nothing.
+              intentTriageDecision = { ...intentTriageDecision, action: 'execute', vetoedBy: 'document_turn' };
             }
           } catch (_briefAskErr) { /* advisory */ }
 
@@ -5723,7 +5754,7 @@ router.post(
                   req._rlcdJudge = __judged;
                   const __a = __judged.actions;
                   generateLog.info('rlcd.turn_judged', { lane: __judged.judgement.lane.choice, laneP: __judged.judgement.lane.probability, needsContext: __judged.judgement.needsContext, depth: __judged.judgement.depth && __judged.judgement.depth.label, family: __judged.judgement.modelFamily && __judged.judgement.modelFamily.choice, satisfaction: __judged.satisfactionOutcome, latencyMs: __judged.judgement.latencyMs });
-                  if (__a.ask && __judged.question && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
+                  if (__a.ask && __judged.question && !documentTurn && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
                     intentTriageDecision = { action: 'ask', question: __judged.question, reason: 'jev_needs_context', source: 'rlcd_jev', score: __a.calibrated.ask };
                     generateLog.info('rlcd.jev_ask', { calibrated: __a.calibrated.ask, needsContext: __judged.judgement.needsContext });
                   } else if (__a.vetoAsk && intentTriageDecision && intentTriageDecision.action === 'ask' && intentTriageDecision.source !== 'rlcd_media' && intentTriageDecision.source !== 'request_brief') {
@@ -5801,7 +5832,7 @@ router.post(
               if (__documentEditTurn && req._rlcdMedia.ask) {
                 generateLog.info('rlcd.media_ask_skipped', { reason: 'document_edit_turn' });
               }
-              if (!__documentEditTurn && req._rlcdMedia.ask && req._rlcdMedia.question && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
+              if (!__documentEditTurn && req._rlcdMedia.ask && req._rlcdMedia.question && !documentTurn && (!intentTriageDecision || intentTriageDecision.action !== 'ask')) {
                 intentTriageDecision = { action: 'ask', question: req._rlcdMedia.question, reason: 'rlcd_media_uncertain', source: 'rlcd_media', score: 1 - (req._rlcdMedia.calibrated || 0) };
               }
               if (req._rlcdMedia.kind) {
@@ -6843,6 +6874,8 @@ router.post(
         && (nativeVisionForTurn
           || ((!currentTurnHasNonImageFiles || __chatPictures.length > 0) && routeCanReachVision(actualProvider, actualModel)));
       let messages = [systemInstruction];
+      // The files that an answer delivered, told with the message after it.
+      let __madeBefore = '';
       // «está en inglés», «los nombres son…» said while recordings of this
       // turn or of earlier turns are still in the queue reach their jobs
       // (contract C7). Fire-and-forget, never blocks the turn.
@@ -6865,9 +6898,11 @@ router.post(
           userId: req.user?.id, messages: historyMessages, query: prompt,
         }).catch(() => new Map());
         const inlineImageRows = historyRowsWithInlineImages(historyMessages, isHistoryImageAttachment);
-        const { readablePiece } = require('../services/chat-pieces');
+        const made = await chatThread.deliveryNotes({ prisma, userId, chatId, messages: historyMessages });
         for (const [historyIndex, m] of historyMessages.entries()) {
           const messageRole = m.role === 'USER' ? 'user' : 'assistant';
+          const said = m.role === 'USER' ? [__madeBefore, m.content].filter(Boolean).join('\n\n') : chatThread.answerWords(m);
+          if (m.role === 'USER') __madeBefore = '';
 
           // Parse files if present
           let parsedFiles = [];
@@ -6887,7 +6922,6 @@ router.post(
               ? { ...f, extractedText: historyMediaTranscripts.get(f.id), __mediaTranscript: true,
                 ...(historyMediaTranscripts.windows && historyMediaTranscripts.windows.has(f.id) ? { __mediaWindow: true } : {}) } : f));
           }
-          parsedFiles = parsedFiles.map(readablePiece);
 
           // ✅ Check if message contains images. When the current turn
           // carries a document/spreadsheet/PDF, historical images are
@@ -6899,28 +6933,23 @@ router.post(
           // message; the others are just named.
           const canVision = routeSupportsVision(actualProvider, actualModel);
           const imageFiles = canVision && !currentTurnHasNonImageFiles && inlineImageRows.has(historyIndex)
-            ? historicalImageFiles.filter((f) => f.path && fsSync.existsSync(f.path) && !__recoveredFileRefs?.has(resolveFileId(f)))
+            ? historicalImageFiles.filter((f) => m.role === 'USER' && f.path && fsSync.existsSync(f.path) && !__recoveredFileRefs?.has(resolveFileId(f)))
             : [];
 
+          // Of what an answer made, only a recording is not told by `made`: its words are read apart.
           const nonImageFiles = parsedFiles.filter(f =>
-            !(isImageMime(f.mimeType) || isImageMime(f.type) || f?.type === 'image')
+            !(isImageMime(f.mimeType) || isImageMime(f.type) || f?.type === 'image') && (m.role === 'USER' || f.__mediaTranscript)
           );
 
           const namedImages = m.role === 'USER'
             ? nameSentImages(historicalImageFiles.filter((f) => !imageFiles.includes(f)), keepImagesForVision ? __recoveredFileRefs : null, nativeVisionForTurn) : '';
 
           if (imageFiles.length > 0) {
-            let textContent = m.content + namedImages;
-
-            if (m.role === 'USER') {
-              // Task-first: the user's text is the task, the image is its
-              // content. The old "please transcribe" wording hijacked terse
-              // instructions into bare transcriptions.
-              textContent += '\n\n[Image attached: execute the instruction above on its content; format any math you write in LaTeX ($...$ inline, $$...$$ display). Do not merely transcribe unless asked.]';
-            }
-
+            // Task-first: the user's text is the task, the image is its
+            // content. The old "please transcribe" wording hijacked terse
+            // instructions into bare transcriptions.
             const contentArray = [
-              { type: 'text', text: textContent }
+              { type: 'text', text: `${said}${namedImages}\n\n${chatThread.PICTURE_TASK_NOTE}` }
             ];
 
             for (const imgFile of imageFiles) {
@@ -6966,7 +6995,8 @@ router.post(
               content: contentArray
             });
           } else {
-            let messageContent = m.content + namedImages;
+            let messageContent = said + namedImages;
+            let toldAfter = made[historyIndex];
 
             if (nonImageFiles.length > 0) {
               const fileContext = nonImageFiles.map(f => {
@@ -6981,8 +7011,12 @@ router.post(
                   : capHistoryAttachmentText(preparedContent || f.extractedText || messageAttachments.describeUnextractedAttachment(f));
                 return `\n\nAttached file: ${f.name}\nContent: ${content}`;
               }).join('');
-              messageContent += fileContext;
+              if (m.role === 'USER') messageContent += fileContext;
+              else toldAfter += fileContext;
             }
+            if (m.role !== 'USER') __madeBefore = [__madeBefore, toldAfter.trim()].filter(Boolean).join('\n\n');
+            // An answer that was only its file: the note tells it.
+            if (!messageContent.trim()) continue;
 
             messages.push({
               role: messageRole,
@@ -7147,6 +7181,9 @@ router.post(
       }
 
 
+      // Apart from the request, so that every reader of the thread has it; the
+      // provider receives one message.
+      if (__madeBefore) messages.push({ role: 'user', content: __madeBefore });
       messages.push({
         role: 'user',
         content: finalPrompt,
@@ -7159,7 +7196,7 @@ router.post(
         // An unpersonalized prompt may acquire a memory observation in
         // the tool loop. Its next model call still needs a fresh grant.
         allowToolMemory: checkAutomatic ? allowPreparedMemory : () => false,
-        messages, inferredProfile, __requestBrief, __requestBriefPublic, __requestBriefBlock, __requestBriefHints,
+        messages, inferredProfile, __requestBrief, __requestBriefPublic, __requestBriefBlock, __requestBriefHints, documentTurn,
         __conversationHistoryForUnderstanding, langResolution, promptBundle, directWordCover, directGreeting, memoryBlock,
         crossChatBlock, feedbackBlock, operationalRagContext, evidenceBlock, documentEnrichment,
         documentEnrichmentBlock, universalTaskContract, semanticIntentAnalysis, intentTriageDecision,
@@ -7177,7 +7214,7 @@ router.post(
         )
         : await prepareConversationPrompt();
       const {
-        inferredProfile, __requestBrief, __requestBriefPublic, __requestBriefBlock, __requestBriefHints,
+        inferredProfile, __requestBrief, __requestBriefPublic, __requestBriefBlock, __requestBriefHints, documentTurn,
         __conversationHistoryForUnderstanding, langResolution, promptBundle, directWordCover, directGreeting, memoryBlock,
         crossChatBlock, feedbackBlock, operationalRagContext, evidenceBlock, documentEnrichment,
         documentEnrichmentBlock, universalTaskContract, semanticIntentAnalysis, intentTriageDecision,
@@ -7602,11 +7639,7 @@ router.post(
           ? intentTriageDecision.options.filter(o => o && o.label)
           : [];
         const baseQuestion = String(intentTriageDecision.question);
-        const triageQuestion = triageOptions.length >= 2
-          ? `${baseQuestion}\n\n${triageOptions
-              .map((o, i) => `${i + 1}. ${o.label}`)
-              .join('\n')}\n\nResponde con el número de la opción o describe otra.`
-          : baseQuestion;
+        const triageQuestion = require('../services/agents/intent-triage').questionWithOptions(baseQuestion, triageOptions.map(({ label }) => label));
         // Emit structured clarify options as a side-channel SSE event so
         // future clients can render chips while current clients still see
         // the numbered text in the content stream.
@@ -7715,7 +7748,8 @@ router.post(
       // visualization instead. Falls through to the normal stream on
       // refusal or error so the user never sees a blank reply.
       let artifactHandled = false;
-      if (!excerptReview && !verifiedCodingWorkspace && artifactGenerator.isArtifactRequest(prompt)) {
+      // «agrégale una gráfica», about the presentation that is there, is a change of it.
+      if (!excerptReview && !verifiedCodingWorkspace && !documentTurn?.engine && artifactGenerator.isArtifactRequest(prompt)) {
         turnProgress.settleAll();
         const __artifactHandle = turnProgress.begin('artifact', 'Diseñando la visualización interactiva', { tool: 'plan', kind: 'edit' });
         try {
@@ -7989,6 +8023,11 @@ router.post(
                 createDocRequested = false;
                 generateLog.info('routing.image_turn_veto', { gate: 'agent_runner' });
               }
+              // What was read with the conversation settles both.
+              if (documentTurn && !directWordCover) {
+                if (documentTurn.kind !== 'change') documentEditRequested = false;
+                createDocRequested = documentTurn.engine || (createDocRequested && documentTurn.kind !== 'words');
+              }
               // Tool-calling fallback ladder: 'native' (OpenAI-style
               // tool_calls), 'prompted' (tools described in the system prompt,
               // fenced-JSON calls parsed back — lets ANY model drive the
@@ -8218,6 +8257,7 @@ router.post(
                   // runner claims and rides the loop's system prompt.
                   requestBrief: __requestBriefPublic,
                   requestBriefBlock: __requestBriefBlock ? __requestBriefBlock.trim() : '',
+                  documentTurn,
                   preferenceBlock: feedbackBlock || '',
                   // Who the user is and what they prefer: custom instructions,
                   // inferred profile and the turn's understanding extras
@@ -8568,7 +8608,7 @@ router.post(
               model: actualModel,
               client: openai,
               customConnection,
-              messages,
+              messages: chatThread.oneMessagePerTurn(messages),
               systemBlocks,
               chatId: canPersist ? chatId : null,
               res,
@@ -8598,6 +8638,7 @@ router.post(
                     ? String(_customResolution.catalog.displayName || '')
                     : ''),
               }),
+              answersTheChat: req._answersTheChat === true,
               maxOutputTokens: req._trivialTurn
                 ? Math.min(256, actualMaxOutputTokens || 256)
                 : actualMaxOutputTokens,
